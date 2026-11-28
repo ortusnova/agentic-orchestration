@@ -21,11 +21,14 @@ SUPPORTED_VERSIONS: dict[str, int] = {
     "plan": 1,
     "plan-graph": 2,
     "milestones": 1,
+    "decision": 1,
+    "keys": 1,
 }
 
 # Schemas a store may lack: it then has no file of that kind. A store
-# created before milestones existed has no milestones schema.
-OPTIONAL = frozenset({"milestones"})
+# created before milestones existed has no milestones schema, and one
+# created before signed decisions has no decision or keys schema.
+OPTIONAL = frozenset({"milestones", "decision", "keys"})
 
 
 @dataclass(frozen=True)

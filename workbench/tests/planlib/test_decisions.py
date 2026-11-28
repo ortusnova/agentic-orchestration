@@ -1,0 +1,333 @@
+"""Signed decision records (spec store plan-decisions-in-git, design D1 to D3),
+against real git repositories and SSH signatures. The keys are ed25519,
+which needs no hardware; the tests allow that type in place of the sk-*
+types planlib requires."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from planlib.decisions import DECISIONS_DIR, KEYS_FILE, read_decisions
+from planlib.schemas import Schemas
+from planlib.state import Facts, story_states
+from planlib.store import load_store
+from tests.conftest import breakdown, deliverable
+
+pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen is not installed")
+
+TEST_TYPES = ("ssh-ed25519",)
+
+
+class Repo:
+    """A spec store in a git repository, with people who sign commits."""
+
+    def __init__(self, builder, tmp: Path):
+        self.b = builder
+        self.root = builder.root
+        self.tmp = tmp
+        self.keys: dict[str, Path] = {}
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "t")
+        self.git("config", "user.email", "t@example.com")
+        builder.plan([("billing", [])])
+        builder.change("billing", breakdown(deliverable("a"), deliverable("b"), deliverable("c", supersedes="a")))
+        self.commit("plan")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True).stdout
+
+    def key(self, name: str) -> Path:
+        if name not in self.keys:
+            path = self.tmp / f"key-{name}"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(path)], check=True)
+            self.keys[name] = path
+        return self.keys[name]
+
+    def pub(self, name: str) -> str:
+        return Path(f"{self.key(name)}.pub").read_text().strip()
+
+    def fp(self, name: str) -> str:
+        out = subprocess.run(["ssh-keygen", "-l", "-E", "sha256", "-f", str(self.key(name)) + ".pub"],
+                             check=True, capture_output=True, text=True).stdout
+        return out.split()[1]
+
+    def commit(self, message: str, signer: str | None = None) -> str:
+        self.git("add", "-A")
+        args = ["commit", "-q", "--allow-empty", "-m", message]
+        if signer:
+            args = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key(signer)}", *args, "-S"]
+        self.git(*args)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def write_keys(self, people: dict) -> None:
+        path = self.root / KEYS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump({"schema_version": 1, "people": people}, sort_keys=False))
+
+    def record(self, name: str, decision: str, story: str, by: str, previous: str = "none",
+               digest: str | None = None, reason: str | None = None) -> str:
+        path = f"{DECISIONS_DIR}/{name}.yaml"
+        doc = {"schema_version": 1, "decision": decision, "story": story,
+               "digest": digest or self.digest(story), "previous": previous, "by": by, "at": "2026-11-28T00:00:00Z"}
+        if reason:
+            doc["reason"] = reason
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(yaml.safe_dump(doc, sort_keys=False))
+        return path
+
+    def digest(self, story: str) -> str:
+        from planlib.approval import resolved, story_digest
+        store = load_store(self.root, Schemas.load(self.root))
+        change, _, did = story.partition("/")
+        bd = store.breakdowns[change]
+        d = next(d for d in bd.doc["deliverables"] if d["id"] == did)
+        return story_digest(resolved(bd.doc, d))
+
+    def read(self, root_key: str | None = "alice", facts: Facts = Facts()):
+        schemas = Schemas.load(self.root)
+        store = load_store(self.root, schemas)
+        stories = {f"{c}/{d['id']}" for c, bd in store.breakdowns.items() for d in bd.doc["deliverables"]}
+        log = read_decisions(self.root, schemas, root_key=self.fp(root_key) if root_key else None,
+                             stories=stories, key_types=TEST_TYPES)
+        return log, story_states(store, log, facts)
+
+    def root_keys(self) -> None:
+        """The first keys.yaml: alice holds two admin keys and approves."""
+        self.write_keys({"alice": {"roles": ["admin", "approver"],
+                                   "keys": [{"key": self.pub("alice")}, {"key": self.pub("alice-spare")}]}})
+        self.commit("keys", signer="alice")
+
+
+@pytest.fixture
+def repo(store, tmp_path) -> Repo:
+    return Repo(store, tmp_path)
+
+
+def why(log, path):
+    return next(r.why for r in log.records if r.path == path)
+
+
+def test_a_signed_approval_counts(repo):
+    repo.root_keys()
+    repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    log, states = repo.read()
+    assert log.errors == [] and states["billing/b"].state == "approved"
+    assert states["billing/a"].state == "draft"
+
+
+def test_an_unsigned_or_unregistered_approval_does_not_count(repo):
+    repo.root_keys()
+    p1 = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve unsigned")
+    p2 = repo.record("r2", "approve", "billing/a", "alice")
+    repo.commit("approve by an agent", signer="agent")
+    log, states = repo.read()
+    assert states["billing/b"].state == "draft" and states["billing/a"].state == "draft"
+    assert "not signed" in why(log, p1) and "not signed" in why(log, p2)
+
+
+def test_the_signer_must_be_the_person_named(repo):
+    repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}, {"key": repo.pub("alice-spare")}]},
+                     "bob": {"roles": ["approver"], "keys": [{"key": repo.pub("bob")}]}})
+    repo.commit("keys", signer="alice")
+    p = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("bob signs alice's name", signer="bob")
+    log, states = repo.read()
+    assert states["billing/b"].state == "draft" and "bob signed it" in why(log, p)
+
+
+def test_without_a_root_key_nothing_counts(repo):
+    repo.root_keys()
+    repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    log, states = repo.read(root_key=None)
+    assert states["billing/b"].state == "draft" and not log.checked
+
+
+def test_a_root_signed_by_another_key_does_not_count(repo):
+    repo.root_keys()
+    repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    log, states = repo.read(root_key="mallory")
+    assert [e.code for e in log.errors] == ["keys_untrusted"] and states["billing/b"].state == "draft"
+
+
+def test_the_root_needs_two_admin_keys(repo):
+    repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}]}})
+    repo.commit("keys", signer="alice")
+    log, _ = repo.read()
+    assert [e.code for e in log.errors] == ["keys_untrusted"] and "two admin keys" in log.errors[0].message
+
+
+def test_a_key_type_without_presence_is_refused(repo):
+    repo.root_keys()
+    schemas = Schemas.load(repo.root)
+    log = read_decisions(repo.root, schemas, root_key=repo.fp("alice"), stories=set())
+    assert [e.code for e in log.errors] == ["keys_untrusted"] and "person present" in log.errors[0].message
+
+
+def test_an_approver_cannot_add_a_key(repo):
+    repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}, {"key": repo.pub("alice-spare")}]},
+                     "bob": {"roles": ["approver"], "keys": [{"key": repo.pub("bob")}]}})
+    repo.commit("keys", signer="alice")
+    repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}, {"key": repo.pub("alice-spare")}]},
+                     "bob": {"roles": ["approver"], "keys": [{"key": repo.pub("bob")}]},
+                     "carol": {"roles": ["approver"], "keys": [{"key": repo.pub("carol")}]}})
+    repo.commit("bob adds carol", signer="bob")
+    log, _ = repo.read()
+    assert [e.code for e in log.errors] == ["keys_untrusted"]
+
+
+def test_a_retired_key_counts_for_nothing_after(repo):
+    repo.root_keys()
+    repo.write_keys({"alice": {"roles": ["admin", "approver"],
+                               "keys": [{"key": repo.pub("alice"), "retired": "2026-11-28 lost"},
+                                        {"key": repo.pub("alice-spare")}]}})
+    repo.commit("retire", signer="alice-spare")
+    p = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve with the lost key", signer="alice")
+    log, states = repo.read()
+    assert log.errors == [] and states["billing/b"].state == "draft" and "not signed" in why(log, p)
+
+
+def test_withdraw_needs_revision_and_the_same_text_is_refused(repo):
+    repo.root_keys()
+    a = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    w = repo.record("r2", "withdraw", "billing/b", "alice", previous=a, reason="the deploy moved")
+    repo.commit("withdraw", signer="alice")
+    log, states = repo.read()
+    assert states["billing/b"].state == "needs_revision" and states["billing/b"].reason == "the deploy moved"
+    assert not states["billing/b"].approvable
+    again = repo.record("r3", "approve", "billing/b", "alice", previous=w)
+    repo.commit("approve the same text", signer="alice")
+    log, states = repo.read()
+    assert states["billing/b"].state == "needs_revision" and "withdrawn" in why(log, again)
+
+
+def test_a_stale_record_does_not_count(repo):
+    repo.root_keys()
+    a = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    stale = repo.record("r2", "withdraw", "billing/b", "alice", previous="none", reason="late")
+    repo.commit("withdraw from an old tip", signer="alice")
+    log, states = repo.read()
+    assert states["billing/b"].state == "approved" and "stale" in why(log, stale)
+
+
+def test_a_cancel_is_final(repo):
+    repo.root_keys()
+    c = repo.record("r1", "cancel", "billing/b", "alice", reason="not needed")
+    repo.commit("cancel", signer="alice")
+    late = repo.record("r2", "approve", "billing/b", "alice", previous=c)
+    repo.commit("approve after cancel", signer="alice")
+    log, states = repo.read()
+    assert states["billing/b"].state == "cancelled" and "final" in why(log, late)
+
+
+def test_a_changed_or_deleted_record_makes_the_plan_invalid(repo):
+    repo.root_keys()
+    a = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    (repo.root / a).unlink()
+    repo.commit("delete it")
+    log, _ = repo.read()
+    assert [e.code for e in log.errors] == ["decision_changed"]
+
+
+def test_a_replacement_approval_retires_the_old_story(repo):
+    repo.root_keys()
+    repo.record("r1", "approve", "billing/c", "alice")
+    repo.commit("approve the replacement", signer="alice")
+    _, states = repo.read()
+    assert states["billing/a"].state == "retired" and states["billing/a"].lineage == ["billing/a", "billing/c"]
+
+
+def test_an_edit_to_an_approved_story_reads_draft(repo):
+    repo.root_keys()
+    repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    repo.b.change("billing", breakdown(deliverable("a"), deliverable("b", title="Renamed"),
+                                       deliverable("c", supersedes="a")))
+    repo.commit("edit")
+    _, states = repo.read()
+    assert states["billing/b"].state == "draft" and "earlier text" in states["billing/b"].reason
+
+
+def test_a_started_story_edited_after_its_approval_cannot_be_approved_again(repo):
+    repo.root_keys()
+    a = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    repo.b.change("billing", breakdown(deliverable("a"), deliverable("b", title="Renamed"),
+                                       deliverable("c", supersedes="a")))
+    repo.commit("edit")
+    repo.record("r2", "approve", "billing/b", "alice", previous=a)
+    repo.commit("approve the new text", signer="alice")
+    _, states = repo.read(facts=Facts(started=frozenset({"billing/b"})))
+    assert states["billing/b"].state == "draft" and not states["billing/b"].approvable
+
+
+def test_records_merged_from_a_branch_count_in_arrival_order(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "side")
+    a = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve on a branch", signer="alice")
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "side")
+    log, states = repo.read()
+    assert states["billing/b"].state == "approved", why(log, a)
+
+
+def test_a_record_added_by_a_merge_commit_does_not_count(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "side")
+    repo.commit("empty", signer="alice")
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "--no-commit", "side")
+    p = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("merge that adds a record", signer="alice")
+    log, states = repo.read()
+    assert states["billing/b"].state == "draft" and "merge" in why(log, p)
+
+
+def test_two_records_about_one_story_in_one_commit_do_not_count(repo):
+    repo.root_keys()
+    p1 = repo.record("r1", "approve", "billing/b", "alice")
+    repo.record("r2", "withdraw", "billing/b", "alice", reason="x")
+    repo.commit("two", signer="alice")
+    log, states = repo.read()
+    assert states["billing/b"].state == "draft" and "another record" in why(log, p1)
+
+
+def test_a_key_added_and_used_in_one_merge_does_not_count(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "side")
+    repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}, {"key": repo.pub("alice-spare")}]},
+                     "bob": {"roles": ["approver"], "keys": [{"key": repo.pub("bob")}]}})
+    repo.commit("add bob", signer="alice")
+    p = repo.record("r1", "approve", "billing/b", "bob")
+    repo.commit("bob approves", signer="bob")
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "side")
+    log, states = repo.read()
+    assert log.errors == [] and states["billing/b"].state == "draft" and "not signed" in why(log, p)
+    assert "bob" in log.keys.people
+
+
+def test_a_merge_commit_that_changes_keys_does_not_count(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "side")
+    repo.commit("empty", signer="alice")
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "--no-commit", "side")
+    repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}, {"key": repo.pub("alice-spare")}]},
+                     "mallory": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("mallory")}]}})
+    repo.commit("merge that adds mallory", signer="alice")
+    log, _ = repo.read()
+    assert [e.code for e in log.errors] == ["keys_untrusted"] and "merge commit" in log.errors[0].message
