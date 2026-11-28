@@ -138,7 +138,9 @@ def _walk(git: Git, schemas: Schemas, log: DecisionLog, *, root_key: str | None,
 
         for status, path in changes:
             if path == KEYS_FILE:
-                if keys_broken:
+                if keys_broken or not log.checked:
+                    # Without a root key nothing is checked: no decision
+                    # counts, and that is no fault of the store.
                     continue
                 if status == "D":
                     keys_broken = True
