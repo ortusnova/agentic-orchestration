@@ -66,7 +66,11 @@ def story_states(store: LoadedStore, log: DecisionLog, facts: Facts = Facts()) -
     ever_approved = {key for key, rs in counted.items() if any(r.decision == "approve" for r in rs)}
 
     def is_delivered(key: str) -> bool:
-        return bool(delivered_by[key]) or bool(facts.delivered and key in facts.delivered)
+        # Unknown to the forge, a declared delivery counts: it can only keep
+        # a story from running again.
+        if facts.delivered is None:
+            return bool(delivered_by[key])
+        return key in facts.delivered
 
     out: dict[str, StoryState] = {}
     for key, digest in digests.items():

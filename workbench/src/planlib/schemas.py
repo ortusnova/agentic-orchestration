@@ -19,7 +19,7 @@ SCHEMA_DIR = Path("openspec") / "schemas" / "planning"
 SUPPORTED_VERSIONS: dict[str, int] = {
     "breakdown": 1,
     "plan": 1,
-    "plan-graph": 2,
+    "plan-graph": 3,
     "milestones": 1,
     "decision": 1,
     "keys": 1,

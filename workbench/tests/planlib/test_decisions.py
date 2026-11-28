@@ -16,7 +16,7 @@ from planlib.decisions import DECISIONS_DIR, KEYS_FILE, read_decisions
 from planlib.schemas import Schemas
 from planlib.state import Facts, story_states
 from planlib.store import load_store
-from tests.conftest import breakdown, deliverable
+from tests.conftest import FIXTURES, breakdown, deliverable
 
 pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen is not installed")
 
@@ -31,6 +31,8 @@ class Repo:
         self.root = builder.root
         self.tmp = tmp
         self.keys: dict[str, Path] = {}
+        for f in (FIXTURES / "decisions").glob("*.schema.json"):
+            shutil.copy(f, self.root / "openspec" / "schemas" / "planning" / f.name)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "t")
         self.git("config", "user.email", "t@example.com")
@@ -331,3 +333,64 @@ def test_a_merge_commit_that_changes_keys_does_not_count(repo):
     repo.commit("merge that adds mallory", signer="alice")
     log, _ = repo.read()
     assert [e.code for e in log.errors] == ["keys_untrusted"] and "merge commit" in log.errors[0].message
+
+
+def test_a_version_3_graph_carries_each_story_state(repo):
+    from planlib import validate
+    repo.root_keys()
+    repo.record("r1", "approve", "billing/c", "alice")
+    repo.commit("approve", signer="alice")
+    r = validate(repo.root, show=lambda *_: {}, root_key=repo.fp("alice"), key_types=TEST_TYPES)
+    assert r.errors == [] and r.graph["schema_version"] == 3
+    nodes = {n["plan_key"]: n for n in r.graph["nodes"]}
+    assert nodes["billing/c"]["state"] == "approved" and nodes["billing/c"]["approval"] == "approved"
+    assert nodes["billing/a"]["state"] == "retired" and nodes["billing/a"]["state_reason"] == "replaced by billing/c"
+    assert nodes["billing/c"]["decisions"][0]["by"] == "alice"
+
+
+def test_a_deleted_record_leaves_no_graph(repo):
+    from planlib import validate
+    repo.root_keys()
+    a = repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    (repo.root / a).unlink()
+    repo.commit("delete")
+    r = validate(repo.root, show=lambda *_: {}, root_key=repo.fp("alice"), key_types=TEST_TYPES)
+    assert r.graph is None and [e.code for e in r.errors] == ["decision_changed"]
+
+
+@pytest.mark.skipif(shutil.which("openspec") is None, reason="openspec not installed")
+def test_decide_writes_and_signs_one_commit(repo, tmp_path):
+    from planlib import validate
+    from planlib.decide import DecideError, check_at_tip, decide
+    repo.root_keys()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo.root), str(remote)], check=True)
+    repo.git("remote", "add", "origin", str(remote))
+    repo.git("fetch", "-q", "origin")
+    repo.git("remote", "set-head", "origin", "main")
+    repo.git("config", "gpg.format", "ssh")
+    repo.git("config", "user.signingkey", str(repo.key("alice")))
+    check_at_tip(repo.root)
+    r = validate(repo.root, show=lambda *_: {}, root_key=repo.fp("alice"), key_types=TEST_TYPES)
+    with pytest.raises(DecideError, match="covers no requirement"):
+        decide(r, "approve", ["billing/b"], by="alice", reason=None)
+    repo.b.specs_for_covers = True
+    repo.b.change("billing", breakdown(deliverable("a"), deliverable("b", covers=["billing/x#Thing"]),
+                                       deliverable("c", supersedes="a")))
+    (repo.root / "openspec/changes/billing/proposal.md").write_text("## Why\n\nbilling\n\n## What Changes\n\n- x\n")
+    repo.commit("spec")
+    r = validate(repo.root, root_key=repo.fp("alice"), key_types=TEST_TYPES)
+    done = decide(r, "approve", ["billing/b"], by="alice", reason=None)
+    assert len(done.paths) == 1 and done.paths[0].endswith("-approve-billing--b.yaml")
+    log, states = repo.read()
+    assert states["billing/b"].state == "approved", [x.why for x in log.records]
+    with pytest.raises(DecideError, match="not at the tip"):
+        check_at_tip(repo.root)
+
+
+def test_the_graph_of_a_signed_store_needs_the_forge(repo, capsys):
+    from planlib.cli import main
+    repo.root_keys()
+    assert main(["graph", "--store", str(repo.root)]) == 2
+    assert "--repository" in capsys.readouterr().err
