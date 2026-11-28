@@ -152,6 +152,10 @@ async def sync_project(hub) -> dict[str, Any]:
 
 
 async def _sync(hub) -> dict[str, Any]:
+    if hub.plan.signed:
+        # Sortie reads a store with signed decisions itself (its plan-store
+        # tracker kind): there is nothing to write into a tracker.
+        return {"skipped": "signed_decisions"}
     snap = hub.plan.snapshot()
     if snap["errors"] or snap["graph"] is None:
         raise SyncFailure("plan_invalid", "the plan has validation errors; it syncs once they are fixed", retry=False)

@@ -33,6 +33,7 @@ const STATUS_LABELS: Record<string, string> = {
   needs_spec: "Needs a spec", draft: "Draft", held: "Held", ready: "Ready", released: "Released", frozen: "Started", needs_rereview: "Re-review",
   building: "Building", in_review: "In review", click_proofs: "Waiting for click-proofs", merging: "Merging",
   delivered: "Delivered", delivery_unconfirmed: "Not confirmed",
+  cancelled: "Cancelled", retired: "Retired", needs_revision: "Needs revision",
 };
 
 /** The short label of a plan status. */

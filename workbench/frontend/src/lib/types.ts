@@ -96,6 +96,14 @@ export interface GraphNode {
   approved_at?: number | null;
   review?: "human" | "criteria" | "ui";
   supersedes?: string | null;
+  /** Stories of a store with signed decisions only: the state the plan validator derives from the signed records, why, and the chain of replacements. */
+  state?: "delivered" | "cancelled" | "retired" | "needs_revision" | "approved" | "draft";
+  state_reason?: string;
+  lineage?: string[];
+  /** Stories of a store with signed decisions only: the planlib decide commands a person can run; the workbench never signs. */
+  decide?: { action: "approve" | "withdraw" | "cancel"; command: string }[];
+  /** Why the story cannot be approved again, when it cannot. */
+  decide_blocked?: string;
   /** The pull requests the story names in delivered_by, as GitHub reports them; null when it names none. */
   delivery?: Delivery | null;
   /** A ui story only: the preview of its pull request, once the kit deployed it; null before. */
@@ -146,7 +154,7 @@ export interface Supervisor extends SupervisorStatus {
   total: number;
 }
 
-export type PlanStatus = "needs_spec" | "draft" | "held" | "ready" | "released" | "frozen" | "building" | "in_review" | "click_proofs" | "merging" | "needs_rereview" | "delivered" | "delivery_unconfirmed";
+export type PlanStatus = "needs_spec" | "draft" | "held" | "ready" | "released" | "frozen" | "building" | "in_review" | "click_proofs" | "merging" | "needs_rereview" | "delivered" | "delivery_unconfirmed" | "cancelled" | "retired" | "needs_revision";
 
 /** The preview of a ui story's pull request: its branch's read-only workbench. */
 export interface Preview {

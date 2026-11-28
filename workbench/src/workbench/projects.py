@@ -32,6 +32,46 @@ log = logging.getLogger(__name__)
 SessionFactory = Callable[[Project, Path, Path], SessionManager]
 
 
+class SignedFacts:
+    """What validating a store with signed decisions needs: the pinned root
+    key, and the forge's facts (which stories started, which were
+    delivered), read again at most once per ``ttl`` seconds. When the forge
+    cannot be read, the facts are unknown: the workbench then shows the
+    states for a person to read, as ``planlib graph --offline`` does."""
+
+    def __init__(self, store: Path, config: Config, ttl: float = 120.0, read=None):
+        self.store = store
+        self.config = config
+        self.ttl = ttl
+        self._read = read
+        self._facts = None
+        self._at = 0.0
+        self.error = ""
+
+    def inputs(self) -> dict[str, Any]:
+        return {"root_key": self.config.plan_root_key or None, "facts": self.facts()}
+
+    def facts(self):
+        if not (self.config.plan_repositories or self.config.plan_default_repository):
+            self.error = "no WORKBENCH_PLAN_REPOSITORIES: which stories started and were delivered is unknown"
+            return None
+        if self._facts is not None and time.monotonic() - self._at < self.ttl:
+            return self._facts
+        from planlib.forge import ForgeError, read_facts
+        from planlib.store import load_store
+
+        read = self._read or read_facts
+        try:
+            self._facts = read(load_store(self.store), self.config.plan_repositories,
+                               self.config.plan_default_repository or None)
+            self._at, self.error = time.monotonic(), ""
+        except ForgeError as exc:
+            log.warning("the forge's facts are unknown: %s", exc)
+            self.error = str(exc)
+            self._facts = None
+        return self._facts
+
+
 class ProjectRuntime:
     """One project's live state. Started when the project opens, stopped when
     it closes; its planning session runs apart and survives both."""
@@ -44,7 +84,9 @@ class ProjectRuntime:
         self.store = store
         self.config = config
         self.registry = registry
-        self.plan = PlanState(store, inputs=self.plan_inputs, **({"validate": validate} if validate else {}))
+        self.signed_facts = SignedFacts(store, config)
+        self.plan = PlanState(store, inputs=self.plan_inputs, signed=self.signed_facts.inputs,
+                              **({"validate": validate} if validate else {}))
         # The pull requests the stories name in delivered_by, looked up on GitHub.
         self.deliveries = DeliveryWatch(github or GitHubClient(config.github_api_url, config.github_token),
                                         self.delivered_by, registry=registry, recheck=config.delivery_recheck_seconds)

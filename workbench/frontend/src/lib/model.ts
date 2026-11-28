@@ -55,6 +55,8 @@ export class GraphModel {
   /** A story Sortie cancelled: in the tracker's cancel state. It is closed, but not done. */
   isCancelled(n: GraphNode | undefined): boolean {
     const cancel = this.doc.plan_states?.cancel;
+    // A store with signed decisions says it itself: cancelled, or retired by its replacement.
+    if (n && (n.plan_status === "cancelled" || n.plan_status === "retired")) return true;
     return !!n && n.kind === "story" && !!n.tracker?.terminal && !!cancel && n.tracker.state.toLowerCase() === cancel.toLowerCase();
   }
 
@@ -82,6 +84,9 @@ export class GraphModel {
   statusLabel(n: GraphNode): string {
     if (n.plan_status === "delivered") return "Done";
     if (n.plan_status === "delivery_unconfirmed") return "Delivery not confirmed";
+    if (n.plan_status === "cancelled") return "Cancelled";
+    if (n.plan_status === "retired") return "Retired";
+    if (n.plan_status === "needs_revision") return "Needs revision";
     if (n.tracker) return n.tracker.state;
     return n.status === "draft" ? "Not approved" : "To do";
   }

@@ -148,7 +148,7 @@
               <button type="button" class="chip go" data-act="approve-epic" disabled={!!busy}
                 onclick={() => act("approve", () => actions.approve({ epic: node.change }))}>{busy === "approve" ? "Approving…" : "Approve the epic"}</button>
             {/if}
-            {#if node.kind === "story" && node.review !== "ui" && (node.plan_status === "draft" || node.plan_status === "needs_rereview") && !node.frozen}
+            {#if node.kind === "story" && !node.decide && node.review !== "ui" && (node.plan_status === "draft" || node.plan_status === "needs_rereview") && !node.frozen}
               <button type="button" class="chip go" data-act="approve" disabled={!!busy}
                 onclick={() => act("approve", () => actions.approve({ keys: [node.plan_key] }))}>{busy === "approve" ? "Approving…" : "Approve"}</button>
             {/if}
@@ -160,15 +160,15 @@
             <button type="button" class="chip act" onclick={() => onattach(node.plan_key)}>Attach to message</button>
           {/if}
           {#if approver && actions}
-            {#if node.kind === "story" && node.plan_status === "released"}
+            {#if node.kind === "story" && !node.decide && node.plan_status === "released"}
               <button type="button" class="chip act" data-act="pull-back" disabled={!!busy}
                 onclick={() => act("pull-back", () => actions.pullBack(node.plan_key))}>{busy === "pull-back" ? "Pulling back…" : "Pull back"}</button>
             {/if}
-            {#if node.kind === "story" && node.supersedes && node.plan_status !== "draft"}
+            {#if node.kind === "story" && !node.decide && node.supersedes && node.plan_status !== "draft"}
               <button type="button" class="chip act" data-act="supersede" disabled={!!busy}
                 onclick={() => act("supersede", () => actions.supersede(node.plan_key), { text: `Cancel ${node.supersedes} and move the stories that depend on it to ${node.plan_key}?`, label: `Replace ${node.supersedes}` })}>Confirm: replaces {node.supersedes}</button>
             {/if}
-            {#if node.kind === "story" && node.tracker && !node.tracker.terminal}
+            {#if node.kind === "story" && !node.decide && node.tracker && !node.tracker.terminal}
               <button type="button" class="chip act danger" data-act="cancel" disabled={!!busy}
                 onclick={() => act("cancel", () => actions.cancel(node.plan_key), { text: `Cancel ${node.plan_key}? Its worker stops, its issue is cancelled, and the stories that depend on it need re-review.`, label: "Cancel story" })}>Cancel story</button>
             {/if}
@@ -184,6 +184,19 @@
           </div>
         {/if}
         {#if actError}<p class="err" role="alert">{actError}</p>{/if}
+        {#if node.kind === "story" && node.decide}
+          {#if node.state_reason}<p class="why" class:warn={node.state === "needs_revision"} data-why="state">{planStatusLabel(node.plan_status)}: {node.state_reason}</p>{/if}
+          {#if node.lineage && node.lineage.length > 1}
+            <p class="why" data-why="lineage">Lineage: {#each node.lineage as k, i (k)}{i ? ", then " : ""}<button type="button" class="link" onclick={() => onselect(k)}>{k}</button>{/each}.</p>
+          {/if}
+          {#if node.decide_blocked}<p class="why" data-why="decide-blocked">It cannot be approved again: {node.decide_blocked}.</p>{/if}
+          {#if node.decide.length}
+            <div class="decide" data-decide>
+              <p class="why">Decisions are signed records in the store. Run on your own machine, with your key:</p>
+              {#each node.decide as d (d.action)}<pre data-decide-action={d.action}><code>{d.command}</code></pre>{/each}
+            </div>
+          {/if}
+        {/if}
         {#if node.plan_status === "held" && node.held_by?.length}
           <p class="why" data-why="held">Waits for the approval of {#each node.held_by as k, i (k)}{i ? ", " : ""}<button type="button" class="link" onclick={() => onselect(k)}>{k}</button>{/each}.</p>
         {:else if node.plan_status === "needs_rereview"}
@@ -384,6 +397,7 @@
 
 <style>
   .why { font-size: 12.5px; color: var(--mute); }
+  .decide pre { margin: 4px 0; font-size: 12px; white-space: pre-wrap; user-select: all; }
   .why.warn { color: var(--amber-ink); }
   .approver { font-size: 12px; color: var(--mute); }
   .chip.plan.ready, .chip.plan.released { color: var(--done); }
