@@ -249,3 +249,78 @@ def _rfc3339(ts: int | None) -> str:
     import datetime
 
     return datetime.datetime.fromtimestamp(ts or 0, datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def decide_command(action: str, key: str, reason: bool = False) -> str:
+    """The command a person runs on their own machine to make a decision."""
+    return f"planlib decide {action} {key} --by <you>" + (' --reason "..."' if reason else "")
+
+
+def signed_overlay(graph: dict[str, Any] | None, stories: dict[str, dict], tracker: dict[str, Any] | None,
+                   previews: dict[str, dict[str, Any]] | None = None, phases: dict[str, str] | None = None,
+                   merge_waits: set[str] | None = None) -> dict[str, dict[str, Any]]:
+    """The plan fields of each story of a store with signed decisions (spec
+    store ``plan-decisions-in-git``). The validator derives each story's
+    state from the signed records; the workbench only shows it, and shows
+    the ``planlib decide`` command for each decision a person can make,
+    because the workbench never signs one.
+
+    A story reads ``delivered``, ``cancelled``, ``retired``,
+    ``needs_revision``, ``needs_spec`` or ``draft`` from its state; an
+    approved one ``frozen`` (or its ui phase) once it started, else
+    ``ready`` or ``held`` by its blockers."""
+    if not graph:
+        return {}
+    by_key = tracker_by_key(tracker)
+    plan_states = (tracker or {}).get("plan_states")
+    story_keys = {n["plan_key"] for n in graph["nodes"] if n["kind"] == "story"}
+    nodes = {n["plan_key"]: n for n in graph["nodes"]}
+    state = {k: (stories.get(k) or {}).get("state") or {"state": "draft", "reason": "", "lineage": [k],
+                                                        "approvable": True, "why_not": ""} for k in story_keys}
+    passes = {k for k in story_keys if state[k]["state"] in ("approved", "delivered")}
+    blockers: dict[str, list[str]] = {}
+    for b in graph["blocks"]:
+        if b["blocker"] in story_keys and b["blocked"] in story_keys:
+            blockers.setdefault(b["blocked"], []).append(b["blocker"])
+    out = {}
+    for key in story_keys:
+        s = state[key]
+        t = by_key.get(key)
+        review = (stories.get(key) or {}).get("review", "human")
+        started = is_started(t, plan_states)
+        fields: dict[str, Any] = {
+            "plan_status": None, "held_by": [], "rereview": None, "frozen": started,
+            "approved_by": None, "approved_at": None, "review": review,
+            "supersedes": (stories.get(key) or {}).get("supersedes"),
+            "stale_release": False, "delivery": None, "preview": None,
+            "state": s["state"], "state_reason": s.get("reason", ""), "lineage": s.get("lineage", [key]),
+            "decide": [],
+        }
+        if s["state"] in ("delivered", "cancelled", "retired", "needs_revision"):
+            fields["plan_status"] = s["state"]
+        elif s["state"] == "approved":
+            ident = (t or {}).get("identifier")
+            if started and review == "ui" and not (t or {}).get("terminal"):
+                fields["preview"] = (previews or {}).get(ident or "")
+                fields["plan_status"] = ui_status(t, (phases or {}).get(ident or ""), fields["preview"],
+                                                  bool(ident) and ident in (merge_waits or set()))
+            elif started:
+                fields["plan_status"] = "frozen"
+            else:
+                missing = [b for b in blockers.get(key, []) if b not in passes]
+                fields["plan_status"] = "held" if missing else "ready"
+                fields["held_by"] = missing
+        elif not nodes[key].get("covers"):
+            fields["plan_status"] = "needs_spec"
+        else:
+            fields["plan_status"] = "draft"
+        if s["state"] == "approved":
+            fields["decide"] = [{"action": "withdraw", "command": decide_command("withdraw", key, reason=True)}]
+        elif s.get("approvable") and fields["plan_status"] == "draft":
+            fields["decide"] = [{"action": "approve", "command": decide_command("approve", key)}]
+        elif not s.get("approvable") and s.get("why_not"):
+            fields["decide_blocked"] = s["why_not"]
+        if s["state"] not in ("delivered", "cancelled", "retired"):
+            fields["decide"].append({"action": "cancel", "command": decide_command("cancel", key, reason=True)})
+        out[key] = fields
+    return out

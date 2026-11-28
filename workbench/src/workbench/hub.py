@@ -14,7 +14,7 @@ from .fleet import build_fleet, lanes_summary, merge_waits, run_phases, story_st
 from .leases import leases_of
 from .home import History, build_home
 from .merge import merge
-from .plan_overlay import frozen_set, overlay
+from .plan_overlay import frozen_set, overlay, signed_overlay
 from .plan_state import PlanState
 from .notifications import project_notifications
 from .questions import home_questions, parked, parked_at_of, question
@@ -304,8 +304,12 @@ class Hub:
         doc = merge(snap["graph"], self.tracker)
         approvals, rereviews = self.records()
         states = [s for _, s, _ in self.states()]
-        self.fields = overlay(snap["graph"], self.plan.stories, approvals, rereviews, self.tracker, self.pulls(),
-                              self.previews(), run_phases(states), merge_waits(states))
+        if self.plan.signed:
+            self.fields = signed_overlay(snap["graph"], self.plan.stories, self.tracker, self.previews(),
+                                         run_phases(states), merge_waits(states))
+        else:
+            self.fields = overlay(snap["graph"], self.plan.stories, approvals, rereviews, self.tracker, self.pulls(),
+                                  self.previews(), run_phases(states), merge_waits(states))
         supervisor, acted_on = supervisor_view(self.agent_state, doc["nodes"],
                                                [(p.name, s) for p, s in self._peer_pairs()], self.sortie.name)
         statements = {i: q["statement"] for i, q in self.questions.items() if q["statement"]}

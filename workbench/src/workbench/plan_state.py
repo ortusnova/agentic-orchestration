@@ -28,9 +28,15 @@ class PlanState:
     """
 
     def __init__(self, store: Path, validate: Validator = planlib.validate,
-                 inputs: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None):
+                 inputs: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
+                 signed: Callable[[], dict[str, Any]] | None = None):
         self.store = store
         self._validate = validate
+        # For a store with signed decisions: the root key and the forge's
+        # facts to validate with (``root_key``, ``facts``).
+        self._signed = signed or (lambda: {"root_key": None, "facts": None})
+        # Whether the store keeps signed decisions, from the last refresh.
+        self.signed = False
         # Approved digests and the frozen set, read at every validation.
         self._inputs = inputs or (lambda: ({}, {}))
         # Planning schemas by kind, read in place of the store's own: the
@@ -86,12 +92,24 @@ class PlanState:
         self._seen = self.fingerprint()
         try:
             approvals, frozen = self._inputs()
-            kw = {"schemas": planlib.Schemas.load(self.store, self.replaced_schemas)} if self.replaced_schemas else {}
+            schemas = planlib.Schemas.load(self.store, self.replaced_schemas)
+            kw: dict[str, Any] = {"schemas": schemas} if self.replaced_schemas else {}
+            self.signed = schemas.has("decision")
+            if self.signed:
+                # Approvals come from the store's signed records, never from
+                # the workbench's database.
+                approvals, frozen = {}, {}
+                kw.update(self._signed())
             result = self._validate(self.store, approvals=approvals, frozen=frozen, **kw)
             errors = [e.to_dict() for e in result.errors]
             graph = result.graph
             if graph is not None:
                 self.stories = result.stories
+                for key, st in (getattr(result, "states", None) or {}).items():
+                    if key in self.stories:
+                        self.stories[key]["state"] = {
+                            "state": st.state, "reason": st.reason, "lineage": list(st.lineage),
+                            "approvable": st.approvable, "why_not": st.why_not, "digest": st.digest}
                 self.planning = {"milestones": getattr(result, "milestones", []),
                                  "declared": getattr(result, "milestones_declared", False),
                                  "tasks": getattr(result, "tasks", {})}

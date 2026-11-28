@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from .auth import APPROVER, Identity
 from .faults import fault_of
-from .plan_overlay import needs_spec, tracker_by_key
+from .plan_overlay import decide_command, needs_spec, tracker_by_key
 from .projects import ProjectManager, ProjectRuntime
 from .sortie import SortieError
 
@@ -59,6 +59,17 @@ def story_router(projects: ProjectManager, require_role) -> APIRouter:
             raise HTTPException(status_code=409, detail={"code": "sync_disabled",
                                                          "message": "this workbench does not write to the tracker (WORKBENCH_SYNC=0)"})
 
+    def unsigned(rt: ProjectRuntime, action: str, keys: list[str]) -> None:
+        """Refuse a decision the store must hold as a signed record: the
+        workbench never signs, and never records one in its database."""
+        if not rt.plan.signed:
+            return
+        reason = action in ("withdraw", "cancel")
+        raise HTTPException(status_code=409, detail={
+            "code": "signed_decisions",
+            "message": "this store keeps signed decisions: run the command on your own machine, with your key",
+            "command": decide_command(action, " ".join(keys) or "<change>/<story>", reason=reason)})
+
     def sortie_failure(exc: SortieError) -> HTTPException:
         return HTTPException(status_code=exc.status if exc.status >= 400 else 502, detail={"code": exc.code, "message": exc.message})
 
@@ -76,6 +87,7 @@ def story_router(projects: ProjectManager, require_role) -> APIRouter:
     @router.post("/approve")
     async def approve(slug: str, body: ApproveBody, who: Identity = Depends(approver)) -> dict:
         rt = projects.get(slug)
+        unsigned(rt, "approve", list(body.keys or []))
         snap = rt.plan.snapshot()
         if snap["errors"] or snap["graph"] is None:
             raise HTTPException(status_code=409, detail={"code": "plan_invalid", "message": "fix the plan's validation errors first",
@@ -122,6 +134,7 @@ def story_router(projects: ProjectManager, require_role) -> APIRouter:
     @router.post("/stories/pull-back")
     async def pull_back(slug: str, body: StoryBody, who: Identity = Depends(approver)) -> dict:
         rt = projects.get(slug)
+        unsigned(rt, "withdraw", [body.key])
         writable(rt)
         try:
             await rt.hub.sortie.pull_back(body.key)
@@ -139,6 +152,7 @@ def story_router(projects: ProjectManager, require_role) -> APIRouter:
     @router.post("/stories/cancel")
     async def cancel(slug: str, body: StoryBody, who: Identity = Depends(approver)) -> dict:
         rt = projects.get(slug)
+        unsigned(rt, "cancel", [body.key])
         writable(rt)
         try:
             await rt.hub.sortie.cancel(body.key)
@@ -161,6 +175,7 @@ def story_router(projects: ProjectManager, require_role) -> APIRouter:
         story it replaces. The dependents follow the replacement and keep
         their approval."""
         rt = projects.get(slug)
+        unsigned(rt, "approve", [body.key])
         meta = rt.plan.stories.get(body.key)
         if not meta or not meta.get("supersedes"):
             raise HTTPException(status_code=409, detail={"code": "no_supersedes", "message": f"{body.key} declares no supersedes"})

@@ -78,7 +78,7 @@
   <span class="t">{node.title}</span>
   <span class="pg">{#if node.kind === "epic" || pct === 100}<i style:width="{pct}%"></i>{/if}</span>
   <span class="r3">
-    <span class="meta" class:warn={node.plan_status === "needs_rereview" || node.plan_status === "delivery_unconfirmed"} data-plan-status={node.plan_status ?? null}>{meta}</span>
+    <span class="meta" class:warn={node.plan_status === "needs_rereview" || node.plan_status === "delivery_unconfirmed" || node.plan_status === "needs_revision"} data-plan-status={node.plan_status ?? null}>{meta}</span>
     <span class="tags">
       {#if marked}<span class="tag in-ms">{marked}</span>{/if}
       {#if node.status === "draft"}<span class="tag marker draft-tag">Draft</span>{/if}

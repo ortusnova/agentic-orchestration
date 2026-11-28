@@ -149,7 +149,7 @@ def test_without_a_root_key_nothing_counts(repo):
     repo.record("r1", "approve", "billing/b", "alice")
     repo.commit("approve", signer="alice")
     log, states = repo.read(root_key=None)
-    assert states["billing/b"].state == "draft" and not log.checked
+    assert states["billing/b"].state == "draft" and not log.checked and log.errors == []
 
 
 def test_a_root_signed_by_another_key_does_not_count(repo):

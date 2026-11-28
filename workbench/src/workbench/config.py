@@ -152,6 +152,12 @@ class Config:
     github_api_url: str = "https://api.github.com"
     # How often a pull request that is not merged yet is looked up again.
     delivery_recheck_seconds: float = 300.0
+    # A store with signed decisions (spec store plan-decisions-in-git): the
+    # pinned fingerprint of the first keys.yaml's signer, and the GitHub
+    # repository of each breakdown repository name, for the forge's facts.
+    plan_root_key: str = ""
+    plan_repositories: dict[str, str] = field(default_factory=dict)
+    plan_default_repository: str = ""
     # The previews of the review: ui stories' pull requests, as the kit
     # that deploys them records them (workbench.preview); none when unset.
     previews_file: Path | None = None
@@ -277,6 +283,9 @@ class Config:
             github_token=env.get("WORKBENCH_GITHUB_TOKEN", "").strip(),
             github_api_url=(env.get("WORKBENCH_GITHUB_API_URL", "").strip() or "https://api.github.com").rstrip("/"),
             delivery_recheck_seconds=_recheck(env.get("WORKBENCH_DELIVERY_RECHECK_SECONDS", "")),
+            plan_root_key=env.get("WORKBENCH_PLAN_ROOT_KEY", "").strip(),
+            plan_repositories=_plan_repositories(env.get("WORKBENCH_PLAN_REPOSITORIES", "")),
+            plan_default_repository=env.get("WORKBENCH_PLAN_DEFAULT_REPOSITORY", "").strip(),
             previews_file=Path(env["WORKBENCH_PREVIEWS"].strip()).expanduser() if env.get("WORKBENCH_PREVIEWS", "").strip() else None,
             oidc_issuer=issuer,
             oidc_client_id=env.get("WORKBENCH_OIDC_CLIENT_ID", "").strip(),
@@ -296,3 +305,14 @@ class Config:
             notify_tokens_dir=(Path(env["WORKBENCH_NOTIFY_TOKENS"].strip()).expanduser()
                                if env.get("WORKBENCH_NOTIFY_TOKENS", "").strip() else None),
         )
+
+
+def _plan_repositories(value: str) -> dict[str, str]:
+    """``name=owner/repo`` pairs, separated by commas or white space."""
+    out: dict[str, str] = {}
+    for item in value.replace(",", " ").split():
+        name, sep, repo = item.partition("=")
+        if not sep or "/" not in repo or not name:
+            raise ConfigError(f"WORKBENCH_PLAN_REPOSITORIES: {item!r} is not name=owner/repo")
+        out[name] = repo
+    return out
