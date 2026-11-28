@@ -125,6 +125,7 @@ def _decision_notes(result, facts) -> list[str]:
     if log is None:
         return []
     notes = []
+    notes += log.warnings
     if not log.checked:
         notes.append("no root key was given, so no decision counts: pass --root-key or set PLANLIB_ROOT_KEY")
     elif facts is None:

@@ -76,6 +76,7 @@ class DecisionLog:
     errors: list[PlanError] = field(default_factory=list)
     keys: KeysVersion | None = None   # the version in force at the tip
     checked: bool = False             # False: no root key, nothing was checked
+    warnings: list[str] = field(default_factory=list)
 
     def counted(self, story: str) -> list[Record]:
         return [r for r in self.records if r.counts and r.story == story]
@@ -180,6 +181,15 @@ def _walk(git: Git, schemas: Schemas, log: DecisionLog, *, root_key: str | None,
             pending.append((record, adder or "", in_force))
 
     log.keys = keys
+    if keys is not None:
+        admins = {_key_body(k["key"]) for p in keys.people.values() if "admin" in p.get("roles", [])
+                  for k in p["keys"] if not k.get("retired")}
+        if len(admins) < 2:
+            # The operator accepted one admin key until a second device
+            # arrives (2026-11-28): losing it locks the keys until the
+            # pinned root key is changed.
+            log.warnings.append(f"{KEYS_FILE} has {len(admins)} admin key(s); register a second one on another "
+                                "device, or a lost key means no key can change until the root key is re-pinned")
     if not log.checked:
         for r in log.records:
             r.why = r.why or "no root key was given, so no signature is checked"
@@ -231,10 +241,6 @@ def _keys_version(git: Git, schemas: Schemas, parent: str | None, commit: str, p
     if before is None:
         if root_key is None:
             return None, "no root key was given"
-        admins = [k for p in doc["people"].values() if "admin" in p.get("roles", [])
-                  for k in p["keys"] if not k.get("retired")]
-        if len({_key_body(k["key"]) for k in admins}) < 2:
-            return None, "the first version must list two admin keys, on two devices"
         signers = version
     else:
         signers = before
