@@ -1,23 +1,6 @@
 from __future__ import annotations
 
 
-def test_approve_withdraw_and_cascade(open_registry):
-    reg = open_registry()
-    with reg.reserve("billing", "Billing", "BIL", "projects/billing") as p:
-        pass
-    reg.approve(p.id, {"billing/a": "sha256:1", "billing/b": "sha256:2"}, "iss|ana", "Ana")
-    got = reg.approvals(p.id)
-    assert set(got) == {"billing/a", "billing/b"} and got["billing/a"]["approver_name"] == "Ana"
-
-    reg.withdraw(p.id, ["billing/b"], "blocker_canceled", "billing/a3")
-    assert set(reg.approvals(p.id)) == {"billing/a"}
-    assert reg.rereviews(p.id)["billing/b"]["reason"] == "blocker_canceled"
-
-    reg.approve(p.id, {"billing/b": "sha256:3"}, "iss|bo", "Bo")
-    assert reg.rereviews(p.id) == {} and reg.approvals(p.id)["billing/b"]["digest"] == "sha256:3"
-
-    reg.delete("billing")
-    assert reg.approvals(p.id) == {} and reg.rereviews(p.id) == {}
 
 
 def test_worker_commands_are_kept_per_story_and_deleted_with_the_project(open_registry):

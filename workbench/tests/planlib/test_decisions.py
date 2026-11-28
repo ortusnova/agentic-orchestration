@@ -16,7 +16,12 @@ from planlib.decisions import DECISIONS_DIR, KEYS_FILE, read_decisions
 from planlib.schemas import Schemas
 from planlib.state import Facts, story_states
 from planlib.store import load_store
-from tests.conftest import FIXTURES, breakdown, deliverable
+from tests.conftest import breakdown, deliverable
+
+# The signed-store schemas: decision, keys and the version 3 plan graph, as
+# the workbench's store template ships them.
+SIGNED_SCHEMAS = ("decision", "keys", "plan-graph")
+TEMPLATE_SCHEMAS = Path(__file__).resolve().parents[2] / "src/workbench/store_template/openspec/schemas/planning"
 
 pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen is not installed")
 
@@ -31,8 +36,8 @@ class Repo:
         self.root = builder.root
         self.tmp = tmp
         self.keys: dict[str, Path] = {}
-        for f in (FIXTURES / "decisions").glob("*.schema.json"):
-            shutil.copy(f, self.root / "openspec" / "schemas" / "planning" / f.name)
+        for name in SIGNED_SCHEMAS:
+            shutil.copy(TEMPLATE_SCHEMAS / f"{name}.schema.json", self.root / "openspec" / "schemas" / "planning")
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "t")
         self.git("config", "user.email", "t@example.com")

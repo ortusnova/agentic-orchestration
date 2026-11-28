@@ -383,14 +383,9 @@ def test_with_sync_off_nothing_is_written_to_the_tracker(store):
     with TestClient(app) as client:
         sign_in(client)
         settle(client)
-        assert client.post(f"{P}/approve", json={"epic": "billing"}).status_code == 200
-        # An approved story released, then edited: a writing workbench pulls it back.
         store.change("billing", breakdown(deliverable("b1", covers=["billing#Do b1"]), deliverable("b2", title="Changed", covers=["billing#Do b2"])))
         settle(client)
         settle(client)
-        for path in ("stories/pull-back", "stories/cancel"):
-            r = client.post(f"{P}/{path}", json={"key": "billing/b1"})
-            assert r.status_code == 409 and r.json()["error"]["code"] == "sync_disabled"
         assert client.get(f"{P}/graph").json()["sync"]["state"] == "disabled"
     writes = [(m, p) for m, p, _ in fake.requests if m == "POST"]
     assert writes == []

@@ -12,7 +12,7 @@ import planlib
 from fastapi.testclient import TestClient
 
 from tests.conftest import breakdown, deliverable
-from tests.workbench.conftest import P, make_config, project, settle, sign_in
+from tests.workbench.conftest import make_config, project, settle, sign_in
 from tests.workbench.fake_github import API, GITHUB_TOKEN, FakeGitHub
 from tests.workbench.fake_sortie import FakeSortie
 from tests.workbench.test_watch import specs_on_disk, validate_offline, wait_for
@@ -101,14 +101,8 @@ def test_merged_by_hand(store):
         assert p["url"] == "https://github.test/ortusnova/homelab/pull/85"
         assert p["merge_commit"] == SHA and p["merge_commit_url"] == f"https://github.test/ortusnova/homelab/commit/{SHA}"
 
-        # No Approve: the workbench refuses one, and the epic's approval leaves it out.
-        r = client.post(f"{P}/approve", json={"keys": [IMAGE]})
-        assert r.status_code == 409 and r.json()["error"]["code"] == "delivered_by"
-        assert client.post(f"{P}/approve", json={"epic": C}).json()["approved"] == [SHAPE, PILOT]
-        assert node(app, IMAGE)["plan_status"] == "delivered" and node(app, IMAGE)["approved_by"] is None
-
         # A sync does not release it.
-        assert wait_for(lambda: any(sent(g, PILOT).get("release") for g in sync_graphs(fake)), timeout=3)
+        assert wait_for(lambda: sync_graphs(fake), timeout=3)
         for g in sync_graphs(fake):
             assert sent(g, IMAGE)["approval"] == "draft" and sent(g, IMAGE)["release"] is False
         assert IMAGE not in fake.released and TAICHI not in fake.released
@@ -118,29 +112,6 @@ def test_merged_by_hand(store):
         assert m["progress"]["stories"] == {"done": 2, "total": 4}
 
 
-def test_a_dependent_is_released(store):
-    homelab(store)
-    fake, github = FakeSortie(), FakeGitHub()
-    fake.plan_states = STATES
-    github.merge(PR)
-    github.merge("ortusnova/homelab#90")
-    app = app_for(store, fake, github)
-    with TestClient(app) as client:
-        start(client)
-        assert node(app, TAICHI)["plan_status"] == "delivered"
-        assert client.post(f"{P}/approve", json={"keys": [SHAPE, PILOT]}).status_code == 200
-        assert node(app, SHAPE)["plan_status"] == "ready"
-        pilot = node(app, PILOT)
-        assert pilot["plan_status"] == "ready" and pilot["held_by"] == []
-
-        assert wait_for(lambda: PILOT in fake.released, timeout=3)
-        graph = sync_graphs(fake)[-1]
-        assert sent(graph, PILOT)["release"] is True
-        # Sortie holds no merge record for work done outside it: the delivered
-        # story blocks nothing in the tracker, and is not written there.
-        assert {(b["blocker"], b["blocked"]) for b in graph["blocks"]} == {(SHAPE, PILOT)}
-        assert sent(graph, TAICHI)["approval"] == "draft"
-        assert sent(graph, C)["approval"] == "approved"
 
 
 def test_not_merged_yet(store):
@@ -157,9 +128,7 @@ def test_not_merged_yet(store):
         assert n["delivery"]["state"] == "unconfirmed"
         assert [(p["ref"], p["state"], p["reason"]) for p in n["delivery"]["pulls"]] == [(PR, "open", "it is open")]
 
-        # Not done: the dependent waits, and its epic counts nothing done.
-        client.post(f"{P}/approve", json={"keys": [SHAPE, PILOT]})
-        assert node(app, PILOT)["plan_status"] == "held" and node(app, PILOT)["held_by"] == [TAICHI]
+        # Not done: its epic counts nothing done.
         assert project(app).hub.home["milestones"][0]["progress"]["stories"]["done"] == 0
         assert github.lookups(PR) == 1
 

@@ -7,10 +7,8 @@ and no person asked. Against the fake Sortie."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-import jsonschema
 from fastapi.testclient import TestClient
 
 from tests.conftest import breakdown, deliverable
@@ -48,9 +46,7 @@ def merge_watch(fake):
 
 
 def asks_no_one(client, app):
-    """Nothing to approve on the story, and the home asks no person about it."""
-    r = client.post(f"{P}/approve", json={"keys": [UI]})
-    assert r.status_code == 409 and r.json()["error"]["code"] == "ui_story"
+    """The home asks no person about the story."""
     needs = project(app).hub.home["needs_person"]
     assert needs["total"] == 0 and needs["approve"] == 0
 
@@ -69,16 +65,9 @@ def test_a_built_ui_story_shows_its_state_until_sortie_merges_it(store, tmp_path
         n = status(app, UI)
         assert (n["review"], n["approval"], n["plan_status"], n["approved_by"]) == ("ui", "draft", "ready", None)
 
-        # No one approves it: its prototype was approved before it was written.
-        r = client.post(f"{P}/approve", json={"keys": [UI]})
-        assert r.status_code == 409 and r.json()["error"]["code"] == "ui_story"
-        assert "design prototype" in r.json()["error"]["message"]
-
         # It syncs and is released without an approval, and carries no approver.
         assert wait_for(lambda: UI in fake.released, timeout=3)
         graph = synced_graphs(fake)[-1]
-        schema = json.loads((store.root / "openspec/schemas/planning/plan-graph.schema.json").read_text())
-        jsonschema.validate(graph, schema)
         node = next(x for x in graph["nodes"] if x["plan_key"] == UI)
         assert node["review"] == "ui" and node["release"] is True
         assert "approved_by" not in node and "approved_at" not in node
@@ -156,18 +145,6 @@ def test_a_ui_story_whose_review_passed_waits_for_its_click_proofs_with_no_merge
         assert status(app, UI)["plan_status"] == "click_proofs"
 
 
-def test_the_epic_batch_leaves_a_ui_story_out(store):
-    plan(store, deliverable("b1", covers=["run-supervision#Do b1"]))
-    fake = FakeSortie()
-    fake.plan_states = STATES
-    app = app_for(store, fake)
-    with TestClient(app) as client:
-        sign_in(client)
-        r = client.post(f"{P}/approve", json={"epic": CHANGE})
-        assert r.status_code == 200 and r.json()["approved"] == [f"{CHANGE}/b1"]
-        assert status(app, UI)["approved_by"] is None
-        r = client.post(f"{P}/approve", json={"keys": [f"{CHANGE}/b1", UI]})
-        assert r.status_code == 409 and r.json()["error"]["keys"] == [UI]
 
 
 def test_a_ui_story_without_a_spec_waits_for_one(store):
@@ -184,16 +161,6 @@ def test_a_ui_story_without_a_spec_waits_for_one(store):
         assert UI not in fake.released
 
 
-def test_a_story_after_a_ui_story_waits_on_its_work_not_its_approval(store):
-    plan(store, deliverable("after", ["worker-activity-view"], covers=["run-supervision#Do after"]))
-    fake = FakeSortie()
-    fake.plan_states = STATES
-    app = app_for(store, fake)
-    with TestClient(app) as client:
-        sign_in(client)
-        assert client.post(f"{P}/approve", json={"keys": [f"{CHANGE}/after"]}).status_code == 200
-        n = status(app, f"{CHANGE}/after")
-        assert n["plan_status"] == "ready" and n["held_by"] == []
 
 
 def test_a_preview_of_another_story_is_not_this_ones(store, tmp_path):

@@ -145,7 +145,7 @@ def test_graph_version_follows_the_store_schema(store):
     """A store created before plan graph version 2 keeps its version 1
     schema, and gets version 1 graphs that its schema accepts."""
     two_changes(store)
-    assert validate(store.root, show=no_openspec).graph["schema_version"] == 2
+    assert validate(store.root, show=no_openspec).graph["schema_version"] == 3
 
     schema = store.root / "openspec/schemas/planning/plan-graph.schema.json"
     doc = json.loads(schema.read_text())

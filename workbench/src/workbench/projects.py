@@ -121,9 +121,10 @@ class ProjectRuntime:
         return self.project.slug
 
     def records(self) -> tuple[dict[str, dict], dict[str, dict]]:
-        if self.registry is None:
-            return {}, {}
-        return self.registry.approvals(self.project.id), self.registry.rereviews(self.project.id)
+        """The approvals and re-reviews the workbench holds: none. A
+        person's decision is a signed record in the store, which the graph
+        reads (spec store plan-decisions-in-git, design D11)."""
+        return {}, {}
 
     def delivered_by(self) -> set[str]:
         """Every pull request a story of the plan names."""
@@ -133,27 +134,6 @@ class ProjectRuntime:
         """What the validator needs: approved digests and the frozen set."""
         approvals, _ = self.records()
         return {k: r["digest"] for k, r in approvals.items()}, dict(self.hub.frozen)
-
-    def import_legacy_approvals(self) -> list[str]:
-        """Import approvals made in breakdown files under the old format, once:
-        each still-valid approved breakdown becomes batch 0 of its epic."""
-        if self.registry is None or not (self.store / "openspec").is_dir():
-            return []
-        import planlib
-
-        try:
-            store = planlib.load_store(self.store, planlib.Schemas.load(self.store, self.plan.replaced_schemas))
-        except planlib.PlanLoadError:
-            return []
-        approvals = self.registry.approvals(self.project.id)
-        imported = []
-        for change, bd in sorted(store.breakdowns.items()):
-            keys = {f"{change}/{d['id']}": planlib.story_digest(planlib.resolved(bd.doc, d)) for d in bd.doc["deliverables"]}
-            if planlib.legacy_approved(bd.doc) and not any(k in approvals for k in keys):
-                self.registry.approve(self.project.id, keys, f"migration|{change}", "Imported approval")
-                imported.append(change)
-                log.info("project %s: imported the approval of %s from its breakdown", self.slug, change)
-        return imported
 
     def upgrade_schemas(self) -> SchemaUpgrade | None:
         """Bring the store's planning schemas up to the ones the workbench
@@ -212,7 +192,6 @@ class ProjectRuntime:
         self.hub.bind(asyncio.get_running_loop())
         self.sync.bind(asyncio.get_running_loop())
         await self.propose_schemas(await asyncio.to_thread(self.upgrade_schemas))
-        await asyncio.to_thread(self.import_legacy_approvals)
         await asyncio.to_thread(self.plan.refresh)
         if (self.store / "openspec").is_dir():
             self._tasks.append(asyncio.create_task(watch(self.plan, self.config.debounce_ms, self._stop)))
