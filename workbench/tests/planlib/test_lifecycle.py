@@ -44,6 +44,28 @@ def test_supersede_moves_the_dependents(store):
     assert r.stories["billing/a3b"]["supersedes"] == "billing/a3"
 
 
+def test_supersede_follows_the_whole_chain(store):
+    setup(store, deliverable("a3"), deliverable("a3b", supersedes="a3"), deliverable("a3c", supersedes="a3b"),
+          deliverable("b1", ["a3"]), deliverable("b2", ["a3b"]))
+    r = validate(store.root, show=no_openspec)
+    assert r.errors == []
+    blocks = {(b["blocker"], b["blocked"]) for b in r.graph["blocks"]}
+    assert ("billing/a3c", "billing/b1") in blocks and ("billing/a3c", "billing/b2") in blocks
+    assert not {("billing/a3", "billing/b1"), ("billing/a3b", "billing/b1"), ("billing/a3b", "billing/b2")} & blocks
+
+
+def test_a_replacement_never_waits_on_itself(store):
+    setup(store, deliverable("a3"), deliverable("a3b", supersedes="a3"), deliverable("a3c", ["a3"], supersedes="a3b"))
+    blocks = {(b["blocker"], b["blocked"]) for b in validate(store.root, show=no_openspec).graph["blocks"]}
+    assert ("billing/a3b", "billing/a3c") in blocks and ("billing/a3c", "billing/a3c") not in blocks
+
+
+def test_supersedes_in_a_cycle_is_refused(store):
+    setup(store, deliverable("a", supersedes="b"), deliverable("b", supersedes="a"))
+    errors = validate(store.root, show=no_openspec).errors
+    assert [e.code for e in errors] == ["bad_supersedes"] and set(errors[0].members) == {"billing/a", "billing/b"}
+
+
 def test_bad_supersedes(store):
     setup(store, deliverable("a"), deliverable("self", supersedes="self"), deliverable("ghost", supersedes="nope"),
           deliverable("one", supersedes="a"), deliverable("two", supersedes="a"))

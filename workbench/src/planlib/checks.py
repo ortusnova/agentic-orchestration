@@ -22,6 +22,26 @@ def resolve_ref(change: str, ref: str) -> str:
     return ref if "/" in ref else f"{change}/{ref}"
 
 
+def replacements(store: LoadedStore) -> dict[str, str]:
+    """Map each superseded story to the story that replaces it, one step."""
+    return {
+        resolve_ref(change, d["supersedes"]): f"{change}/{d['id']}"
+        for change, bd in store.breakdowns.items() for d in bd.doc["deliverables"] if d.get("supersedes")
+    }
+
+
+def lineage_end(replaced_by: dict[str, str], key: str, stop: str | None = None) -> str:
+    """The last story of ``key``'s chain of replacements. The walk stops
+    before ``stop``, so a replacement that depends on a story it replaces
+    keeps that dependency, and it stops on a cycle, which
+    ``_check_supersedes`` reports."""
+    seen = {key}
+    while key in replaced_by and replaced_by[key] != stop and replaced_by[key] not in seen:
+        key = replaced_by[key]
+        seen.add(key)
+    return key
+
+
 def plan_graph(store: LoadedStore) -> nx.DiGraph:
     """Epic graph: an edge from each change to every change it depends on."""
     g = nx.DiGraph()
@@ -93,7 +113,26 @@ def _check_supersedes(store: LoadedStore) -> list[PlanError]:
                                         file=bd.file, change=change, deliverable=d["id"], members=(key, seen[target], target)))
             else:
                 seen[target] = key
+    chains = nx.DiGraph(_supersede_edges(store))
+    for members in _cycles(chains):
+        change, _, did = members[0].partition("/")
+        errors.append(PlanError("bad_supersedes", "stories replace each other in a cycle: " + " -> ".join(members),
+                                file=store.breakdowns[change].file if change in store.breakdowns else None,
+                                change=change, deliverable=did, members=tuple(members)))
     return errors
+
+
+def _supersede_edges(store: LoadedStore) -> list[tuple[str, str]]:
+    """(replacement, replaced) for each story that declares ``supersedes``,
+    without the self-references ``_check_supersedes`` reports on their own."""
+    edges = []
+    for change, bd in store.breakdowns.items():
+        for d in bd.doc["deliverables"]:
+            if d.get("supersedes"):
+                key, target = f"{change}/{d['id']}", resolve_ref(change, d["supersedes"])
+                if key != target:
+                    edges.append((key, target))
+    return edges
 
 
 def _check_plan(store: LoadedStore) -> list[PlanError]:

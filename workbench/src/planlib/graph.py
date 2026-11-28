@@ -9,7 +9,7 @@ from typing import Any, Callable
 import networkx as nx
 
 from .approval import resolved, story_digest
-from .checks import NamesFor, resolve_ref
+from .checks import NamesFor, lineage_end, replacements, resolve_ref
 from .errors import PlanError
 from .requirements import RequirementsError, main_requirement_details, renamed_from, requirement_details
 from .schemas import Schemas
@@ -62,11 +62,9 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
             blocks.append({"blocker": dep, "blocked": entry["name"]})
     epic_depth = _depths(epic_graph)
 
-    # A replacement takes over the dependents of the story it supersedes.
-    replaced_by = {
-        resolve_ref(change, d["supersedes"]): f"{change}/{d['id']}"
-        for change, bd in store.breakdowns.items() for d in bd.doc["deliverables"] if d.get("supersedes")
-    }
+    # A replacement takes over the dependents of the story it supersedes,
+    # through every step of a chain of replacements.
+    replaced_by = replacements(store)
 
     for change in planned:
         try:
@@ -107,9 +105,7 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
             key = f"{change}/{d['id']}"
             story_graph.add_node(key)
             for ref in d["depends_on"]:
-                blocker = resolve_ref(change, ref)
-                if blocker in replaced_by and replaced_by[blocker] != key:
-                    blocker = replaced_by[blocker]
+                blocker = lineage_end(replaced_by, resolve_ref(change, ref), stop=key)
                 blocks.append({"blocker": blocker, "blocked": key})
                 if blocker.split("/", 1)[0] == change:
                     story_graph.add_edge(blocker, key)
