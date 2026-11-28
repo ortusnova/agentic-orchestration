@@ -4,11 +4,14 @@
 # kind; GitHub is the forge. deploy/deploy.sh
 # renders the ${ORTUS_NOVA_*} placeholders; secrets stay $VAR references, read from
 # Sortie's environment (deploy/run-sortie.sh), never written here.
+# The spec store is the tracker (spec store plan-decisions-in-git, design
+# D7): Sortie runs the stories the store's signed decisions approve, read
+# through plan-graph.sh, which fetches the store, refuses a rewritten
+# history, and prints planlib's graph with the environment's pinned root key
+# and the repository of each name below. What Sortie writes while a story
+# runs (its states, comments and labels) is kept in the state file.
 tracker:
-  kind: huly
-  endpoint: ${ORTUS_NOVA_HULY_URL}
-  api_key: $ORTUS_NOVA_HULY_TOKEN
-  project: ${ORTUS_NOVA_HULY_PROJECT}
+  kind: plan-store
   active_states: [Todo, In Progress]
   terminal_states: [Done, Canceled]
   in_progress_state: In Progress
@@ -17,6 +20,38 @@ tracker:
   backlog_state: Backlog
   cancel_state: Canceled
   done_state: Done
+
+plan-store:
+  graph_command:
+    - ${ORTUS_NOVA_KIT}/plan-graph.sh
+    - ${ORTUS_NOVA_PLAN_STORE_URL}
+    - --root-key
+    - ${ORTUS_NOVA_PLAN_ROOT_KEY}
+    - --repository
+    - sortie=${ORTUS_NOVA_REPO_PROJECT}
+    - --repository
+    - agentic-orchestration=${ORTUS_NOVA_AO_REPO_PROJECT}
+    - --repository
+    - homelab=${ORTUS_NOVA_HOMELAB_REPO_PROJECT}
+    - --default-repository
+    - ${ORTUS_NOVA_REPO_PROJECT}
+  state_file: ${ORTUS_NOVA_HOME}/plan-store/live.json
+
+# Huly is the mirror people read (spec store tracker-mirror): Sortie writes
+# every epic and story of the plan there, each story's state, and each
+# comment it posts on a story, and takes nothing from it. The project is the
+# one Huly was the tracker of, so its issues are taken over by plan key.
+mirror:
+  kind: huly
+  endpoint: ${ORTUS_NOVA_HULY_URL}
+  api_key: $ORTUS_NOVA_HULY_TOKEN
+  project: ${ORTUS_NOVA_HULY_PROJECT}
+  backlog_state: Backlog
+  release_state: Todo
+  in_progress_state: In Progress
+  handoff_state: In Review
+  done_state: Done
+  cancel_state: Canceled
 
 huly:
   workspace: ${ORTUS_NOVA_HULY_WORKSPACE}
@@ -111,7 +146,8 @@ github:
   api_key: $ORTUS_NOVA_GITHUB_TOKEN
   project: ${ORTUS_NOVA_AO_REPO_PROJECT}
 
-# Comments on the story, so the operator sees in Huly why a run stopped,
+# Comments on the story, which the mirror posts to Huly, so the operator
+# sees there why a run stopped,
 # that Sortie merged its pull request or could not, and that a pull request
 # still fails or conflicts after its fix runs. Then the workbench, the
 # default destination, by Sortie's webhook backend: each question for a
@@ -296,7 +332,7 @@ environment:
         # branch seed/<worktree> (homelab .sortie/forge.yaml).
         - repository: ortusnova/fleet-vm
           permissions: {contents: write, metadata: read}
-    # A story runs in the repository its plan node names (the Huly label
+    # A story runs in the repository its plan node names (its label
     # sortie-repository:<name>), else in sortie. Every one is dispatched here:
     # no other Sortie polls the project.
     repositories:

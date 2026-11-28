@@ -139,11 +139,23 @@ The kit needs smolvm 1.32.4 or later (`SMOLVM_MIN` in `smolvm-version.sh`); `dep
 
 ## How a story runs
 
-The workbench registers the spec store (`ORTUS_NOVA_STORE`), which follows its
-upstream on its own, so a merged plan change reaches it within a minute. About a second
-after a change or an approval it syncs the plan on its own, and an approved story whose
-blockers are approved is released to `Todo`; the workbench then asks Sortie
-to poll at once. Sortie offers the story's job to the workers; the matcher
+Sortie's tracker is the spec store itself (tracker kind `plan-store`; spec
+store `plan-decisions-in-git`, design D7). At each poll it runs
+`plan-graph.sh`, which fetches the store's default branch into a clone of
+its own (`$ORTUS_NOVA_HOME/plan-store/store`, the upstream of
+`ORTUS_NOVA_STORE`), and prints `planlib graph` with the environment's pinned
+root key (`plan.root_key` in `environments/<env>.yml`). A story is a
+candidate, in `Todo`, while the graph reads it approved: its approval is a
+record signed with a person's hardware key, made with `planlib decide` on
+their own machine. A tip that does not descend from the last one read is
+refused, since a force-push could remove a withdrawal, and nothing runs until
+the operator checks what changed and runs `plan-graph.sh accept <tip>`.
+What Sortie writes while a story runs is kept in
+`$ORTUS_NOVA_HOME/plan-store/live.json`. Huly is the mirror people read
+(spec store `tracker-mirror`): Sortie writes every epic and story there,
+each story's state, and each comment it posts, and takes nothing from it.
+The workbench shows each story's state and the `planlib decide` command for
+it. Sortie offers the story's job to the workers; the matcher
 gives it to a worker whose declaration meets what the job requires (see
 Repositories below), whichever host it is on. That worker creates a machine
 from its pack, seeds it from the bundle Sortie serves, and runs the agent,
@@ -266,7 +278,7 @@ by the same Sortie, like any other.
   (`worker-config.sh`, `sortie_agent_cap`). All agents share one Claude
   subscription and its rate limits.
 - **Repositories.** A story runs in the repository its plan node names
-  (plan sync keeps the Huly label `sortie-repository:<name>`), else in
+  (its label `sortie-repository:<name>`), else in
   `sortie`, the default. The workflow lists three, all dispatched by p1's
   Sortie; no other Sortie polls the project. Each names what its job
   requires, never a host:
@@ -281,8 +293,8 @@ by the same Sortie, like any other.
   `nested` (`worker-config.sh`, `host_nested`): taichi. p1's worker never
   does. So any worker may take a sortie or agentic-orchestration story,
   and only taichi a homelab one, or a live proof of the `nested` profile
-  ("Live proofs"). Plan sync refuses a story naming a repository the workflow
-  does not list. A `host.env` written before these settings
+  ("Live proofs"). A story naming a repository the workflow does not list
+  is never dispatched; the mirror reports it. A `host.env` written before these settings
   existed keeps working: `deploy.sh` fills in each missing one with its
   default. To change one, set it in `host.env` and run `deploy.sh` again.
 
