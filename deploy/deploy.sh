@@ -308,6 +308,22 @@ if [[ $ORTUS_NOVA_KIT_ROOT != "$ROOT" ]]; then
   sed -i "s|^$(setting KIT_ROOT)=.*|$(setting KIT_ROOT)=$ROOT|" "$ENV_FILE"
   ORTUS_NOVA_KIT_ROOT=$ROOT
 fi
+# The spec store the control host's Sortie reads its plan from
+# (plan-graph.sh): the upstream of the workbench's store, which a clone of
+# Sortie's own follows, with the environment's pinned root key.
+if [[ $ORTUS_NOVA_PROFILE == control ]]; then
+  if [[ -z ${ORTUS_NOVA_PLAN_STORE_URL:-} ]]; then
+    ORTUS_NOVA_PLAN_STORE_URL=$(git -C "$ORTUS_NOVA_STORE" remote get-url origin) \
+      || die "$ORTUS_NOVA_STORE has no origin: Sortie reads the plan from the store's upstream"
+  fi
+  [[ -n ${ORTUS_NOVA_PLAN_ROOT_KEY:-} ]] || die "environment $ENV_NAME names no plan.root_key ($ORTUS_NOVA_ENV_FILE)"
+  export ORTUS_NOVA_PLAN_STORE_URL ORTUS_NOVA_PLAN_ROOT_KEY
+  # The GitHub repository of each repository name the plan's stories may
+  # carry, as WORKFLOW.md's graph_command passes them to planlib, for the
+  # workbench's planlib (run-workbench.sh).
+  printf 'sortie=%s,agentic-orchestration=%s,homelab=%s\n' "$ORTUS_NOVA_REPO_PROJECT" "$ORTUS_NOVA_AO_REPO_PROJECT" \
+    "$ORTUS_NOVA_HOMELAB_REPO_PROJECT" > "$ORTUS_NOVA_HOME/plan-repositories"
+fi
 export ORTUS_NOVA_PROFILE ORTUS_NOVA_HOME ORTUS_NOVA_HULY_URL ORTUS_NOVA_HULY_WORKSPACE ORTUS_NOVA_HULY_PROJECT ORTUS_NOVA_SORTIE_PORT \
   ORTUS_NOVA_PACK ORTUS_NOVA_REPO_URL ORTUS_NOVA_REPO_BASE ORTUS_NOVA_REPO_PROJECT \
   ORTUS_NOVA_AO_REPO_URL ORTUS_NOVA_AO_REPO_BASE ORTUS_NOVA_AO_REPO_PROJECT \

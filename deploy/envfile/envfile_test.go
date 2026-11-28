@@ -28,6 +28,8 @@ tracker:
   url: http://localhost:9087
   workspace: test
   project: TST
+plan:
+  root_key: SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 local_names:
   workbench: workbench.test-a.example
 `
@@ -106,7 +108,8 @@ func TestValues(t *testing.T) {
 	dir := throwaway(t, map[string]string{"test-a.yml": valid})
 	v := values(t, filepath.Join(dir, "test-a.yml"))
 	if v["ORTUS_NOVA_ENV"] != "test-a" || v["ORTUS_NOVA_ENV_TRACKER_URL"] != "http://localhost:9087" ||
-		v["ORTUS_NOVA_ENV_WORKBENCH_LOCAL_NAME"] != "workbench.test-a.example" || v["ORTUS_NOVA_ENV_PREVIEW_FIRST_PORT"] != "9800" {
+		v["ORTUS_NOVA_ENV_WORKBENCH_LOCAL_NAME"] != "workbench.test-a.example" || v["ORTUS_NOVA_ENV_PREVIEW_FIRST_PORT"] != "9800" ||
+		v["ORTUS_NOVA_ENV_PLAN_ROOT_KEY"] != "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
 		t.Errorf("values: %v", v)
 	}
 	if _, ok := v["ORTUS_NOVA_ENV_HOST_RUNS"]; ok {
@@ -163,6 +166,8 @@ func TestRefusals(t *testing.T) {
 		{"an unknown key", "version: 1\n", "version: 1\npins: {}\n", []string{"/pins"}},
 		{"an unknown version", "version: 1\n", "version: 2\n", []string{"/version"}},
 		{"a missing tracker", "tracker:\n  url: http://localhost:9087\n  workspace: test\n  project: TST\n", "", []string{"/tracker"}},
+		{"a missing plan", "plan:\n  root_key: SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n", "", []string{"/plan"}},
+		{"a root key that is no fingerprint", "root_key: SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "root_key: brian@yubikey", []string{"/plan/root_key"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

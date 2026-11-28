@@ -49,6 +49,9 @@ type Env struct {
 		Workspace string `json:"workspace"`
 		Project   string `json:"project"`
 	} `json:"tracker"`
+	Plan struct {
+		RootKey string `json:"root_key"`
+	} `json:"plan"`
 	LocalNames struct {
 		Workbench string `json:"workbench"`
 	} `json:"local_names"`
@@ -334,6 +337,7 @@ func (e *Env) Assignments(host string) (string, error) {
 		{"ORTUS_NOVA_ENV_TRACKER_URL", e.Tracker.URL},
 		{"ORTUS_NOVA_ENV_TRACKER_WORKSPACE", e.Tracker.Workspace},
 		{"ORTUS_NOVA_ENV_TRACKER_PROJECT", e.Tracker.Project},
+		{"ORTUS_NOVA_ENV_PLAN_ROOT_KEY", e.Plan.RootKey},
 		{"ORTUS_NOVA_ENV_WORKBENCH_LOCAL_NAME", e.LocalNames.Workbench},
 		{"ORTUS_NOVA_ENV_STAGE0_NAMES", fmt.Sprint(e.Stage0Names)},
 	}

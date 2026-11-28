@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from .auth import APPROVER, Identity
 from .faults import fault_of
-from .plan_overlay import decide_command, needs_spec, tracker_by_key
+from .plan_overlay import decide_command
 from .projects import ProjectManager, ProjectRuntime
 from .sortie import SortieError
 
@@ -51,146 +51,45 @@ def story_router(projects: ProjectManager, require_role) -> APIRouter:
     def node(rt: ProjectRuntime, key: str) -> dict[str, Any] | None:
         return next((n for n in (rt.hub.doc.get("nodes") or []) if n.get("plan_key") == key), None)
 
-    async def refreshed(rt: ProjectRuntime) -> None:
-        await asyncio.to_thread(rt.plan.refresh)
-
     def writable(rt: ProjectRuntime) -> None:
         if not rt.config.sync_enabled:
             raise HTTPException(status_code=409, detail={"code": "sync_disabled",
                                                          "message": "this workbench does not write to the tracker (WORKBENCH_SYNC=0)"})
 
-    def unsigned(rt: ProjectRuntime, action: str, keys: list[str]) -> None:
-        """Refuse a decision the store must hold as a signed record: the
-        workbench never signs, and never records one in its database."""
-        if not rt.plan.signed:
-            return
-        reason = action in ("withdraw", "cancel")
-        raise HTTPException(status_code=409, detail={
-            "code": "signed_decisions",
-            "message": "this store keeps signed decisions: run the command on your own machine, with your key",
-            "command": decide_command(action, " ".join(keys) or "<change>/<story>", reason=reason)})
-
     def sortie_failure(exc: SortieError) -> HTTPException:
         return HTTPException(status_code=exc.status if exc.status >= 400 else 502, detail={"code": exc.code, "message": exc.message})
 
-    def without_spec(rt: ProjectRuntime, graph: dict[str, Any], approvals: dict[str, dict], keys: list[str]) -> list[str]:
-        """The keys that read "Needs a spec": no spec, not delivered, and no
-        approval that matches their content."""
-        nodes = {n["plan_key"]: n for n in graph["nodes"]}
-        tracker = tracker_by_key(rt.hub.tracker)
-        plan_states = (rt.hub.tracker or {}).get("plan_states")
-        stories = rt.plan.stories
-        return [k for k in keys
-                if not (k in approvals and approvals[k]["digest"] == stories[k]["digest"])
-                and needs_spec(nodes.get(k, {}), tracker.get(k), plan_states)]
+    def refuse(action: str, keys: list[str]) -> HTTPException:
+        """A person's decision is a signed record in the store: the
+        workbench never signs one, and never records one in its database
+        (spec store plan-decisions-in-git, design D11)."""
+        reason = action in ("withdraw", "cancel")
+        return HTTPException(status_code=409, detail={
+            "code": "signed_decisions",
+            "message": "decisions are signed records in the store: run the command on your own machine, with your key",
+            "command": decide_command(action, " ".join(keys) or "<change>/<story>", reason=reason)})
 
     @router.post("/approve")
     async def approve(slug: str, body: ApproveBody, who: Identity = Depends(approver)) -> dict:
-        rt = projects.get(slug)
-        unsigned(rt, "approve", list(body.keys or []))
-        snap = rt.plan.snapshot()
-        if snap["errors"] or snap["graph"] is None:
-            raise HTTPException(status_code=409, detail={"code": "plan_invalid", "message": "fix the plan's validation errors first",
-                                                         "errors": snap["errors"]})
-        stories = rt.plan.stories
-        approvals, _ = rt.records()
-        if body.epic:
-            # Batch 0: every story of an epic none of whose stories is approved yet.
-            # A story its pull requests deliver is no one's to approve, and
-            # a ui story was approved as its design prototype, before it was written.
-            keys = [k for k in stories if k.split("/", 1)[0] == body.epic and not stories[k].get("delivered_by")
-                    and stories[k].get("review") != "ui"]
-            if not keys:
-                raise HTTPException(status_code=404, detail={"code": "no_stories", "message": f"epic {body.epic} has no stories"})
-            if any(k in approvals and approvals[k]["digest"] == stories[k]["digest"] for k in keys):
-                raise HTTPException(status_code=409, detail={"code": "epic_already_approved",
-                                                             "message": "the epic is approved: approve its new stories one by one or together"})
-        else:
-            keys = list(dict.fromkeys(body.keys))
-            unknown = [k for k in keys if k not in stories]
-            if not keys or unknown:
-                raise HTTPException(status_code=404, detail={"code": "unknown_story", "message": f"no such story: {', '.join(unknown) or '(none)'}"})
-            delivered = [k for k in keys if stories[k].get("delivered_by")]
-            if delivered:
-                raise HTTPException(status_code=409, detail={"code": "delivered_by", "message":
-                                    f"{', '.join(delivered)} names the pull requests that deliver it, so no agent takes it: nothing to approve"})
-            ui = [k for k in keys if stories[k].get("review") == "ui"]
-            if ui:
-                raise HTTPException(status_code=409, detail={"code": "ui_story", "keys": ui, "message":
-                                    f"{', '.join(ui)} has review: ui: it was approved as its design prototype, and Sortie "
-                                    "merges it once its review, CI and click-proofs pass: nothing to approve"})
-        # A story with no spec is never approved; the epic's batch leaves it out.
-        unspecified = without_spec(rt, snap["graph"], approvals, keys)
-        if unspecified and (not body.epic or len(unspecified) == len(keys)):
-            raise HTTPException(status_code=409, detail={"code": "no_spec", "plan_key": unspecified[0], "keys": unspecified,
-                                                         "message": f"{', '.join(unspecified)} covers no requirement: give it a spec first"})
-        keys = [k for k in keys if k not in unspecified]
-        await asyncio.to_thread(rt.registry.approve, rt.project.id, {k: stories[k]["digest"] for k in keys}, who.key, who.name)
-        log.info("project %s: %s approved %s", slug, who.key, ", ".join(keys))
-        await refreshed(rt)
-        rt.sync.trigger("approve")
-        return {"approved": keys, "by": who.public()}
+        projects.get(slug)
+        raise refuse("approve", list(body.keys or []))
 
     @router.post("/stories/pull-back")
     async def pull_back(slug: str, body: StoryBody, who: Identity = Depends(approver)) -> dict:
-        rt = projects.get(slug)
-        unsigned(rt, "withdraw", [body.key])
-        writable(rt)
-        try:
-            await rt.hub.sortie.pull_back(body.key)
-        except SortieError as exc:
-            raise sortie_failure(exc) from exc
-        log.info("project %s: %s pulled back %s", slug, who.key, body.key)
-        await rt.hub.poll_once()
-        rt.sync.trigger("pull-back")
-        return {"pulled_back": body.key, "node": node(rt, body.key)}
-
-    def dependents(rt: ProjectRuntime, key: str) -> list[str]:
-        graph = rt.plan.snapshot()["graph"] or {"blocks": []}
-        return sorted({b["blocked"] for b in graph["blocks"] if b["blocker"] == key and "/" in b["blocked"]})
+        projects.get(slug)
+        raise refuse("withdraw", [body.key])
 
     @router.post("/stories/cancel")
     async def cancel(slug: str, body: StoryBody, who: Identity = Depends(approver)) -> dict:
-        rt = projects.get(slug)
-        unsigned(rt, "cancel", [body.key])
-        writable(rt)
-        try:
-            await rt.hub.sortie.cancel(body.key)
-        except SortieError as exc:
-            raise sortie_failure(exc) from exc
-        # The direct dependents were planned on the cancelled story's work:
-        # a person must look at them again.
-        deps = dependents(rt, body.key)
-        if deps:
-            await asyncio.to_thread(rt.registry.withdraw, rt.project.id, deps, "blocker_canceled", body.key)
-        log.info("project %s: %s cancelled %s; re-review %s", slug, who.key, body.key, deps)
-        await refreshed(rt)  # the withdrawn approvals change the graph
-        await rt.hub.poll_once()
-        rt.sync.trigger("cancel")
-        return {"cancelled": body.key, "rereview": deps}
+        projects.get(slug)
+        raise refuse("cancel", [body.key])
 
     @router.post("/stories/supersede")
     async def supersede(slug: str, body: StoryBody, who: Identity = Depends(approver)) -> dict:
-        """Confirm the supersede that replacement ``key`` declares: cancel the
-        story it replaces. The dependents follow the replacement and keep
-        their approval."""
-        rt = projects.get(slug)
-        unsigned(rt, "approve", [body.key])
-        meta = rt.plan.stories.get(body.key)
-        if not meta or not meta.get("supersedes"):
-            raise HTTPException(status_code=409, detail={"code": "no_supersedes", "message": f"{body.key} declares no supersedes"})
-        if rt.hub.fields.get(body.key, {}).get("plan_status") in ("draft", "needs_spec"):
-            raise HTTPException(status_code=409, detail={"code": "replacement_draft", "message": "approve the replacement first"})
-        replaced = meta["supersedes"]
-        writable(rt)
-        try:
-            await rt.hub.sortie.cancel(replaced)
-        except SortieError as exc:
-            raise sortie_failure(exc) from exc
-        log.info("project %s: %s confirmed %s superseding %s", slug, who.key, body.key, replaced)
-        await rt.hub.poll_once()
-        rt.sync.trigger("supersede")
-        return {"superseded": replaced, "by": body.key}
+        """A replacement retires the story it replaces once its signed
+        approval counts (design D9): there is nothing to confirm here."""
+        projects.get(slug)
+        raise refuse("approve", [body.key])
 
     @router.post("/stories/answer")
     async def answer(slug: str, body: AnswerBody, who: Identity = Depends(approver)) -> dict:

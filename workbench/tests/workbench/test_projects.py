@@ -8,7 +8,7 @@ from workbench.app import create_app
 from tests.conftest import StoreBuilder, breakdown, deliverable
 from tests.workbench.conftest import P, make_config, project, settle, sign_in
 from tests.workbench.fake_sortie import FakeSortie
-from tests.workbench.test_watch import validate_offline, wait_for
+from tests.workbench.test_watch import validate_offline
 
 
 def make(store, fake=None, **config):
@@ -130,11 +130,11 @@ def test_two_projects_plan_and_sync_apart(store):
         assert keys("onboarding") == {"welcome", "welcome/greet"}
         assert keys("store") == {"billing", "billing/invoice"}
 
-        assert client.post("/api/projects/onboarding/approve", json={"epic": "welcome"}).status_code == 200
-        # Each project syncs into its own tracker project, on its own.
-        onb = lambda: [a for a in fake.applied if a["project"] == "ONB"]  # noqa: E731
-        assert wait_for(lambda: any(n.get("approval") == "approved" for a in onb() for n in a["graph"]["nodes"]), timeout=3)
-        assert {n["plan_key"] for n in onb()[-1]["graph"]["nodes"]} == {"welcome", "welcome/greet"}
+        # A store the workbench scaffolds keeps signed decisions: no approval
+        # is made in the workbench, and it syncs nothing into its tracker.
+        r = client.post("/api/projects/onboarding/approve", json={"epic": "welcome"})
+        assert r.status_code == 409 and r.json()["error"]["code"] == "signed_decisions"
+        assert project(app, "onboarding").plan.signed
         assert all(a["project"] in ("ONB", "T") for a in fake.applied)
 
         settle(client, "onboarding")

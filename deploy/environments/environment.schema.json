@@ -5,7 +5,7 @@
   "description": "deploy/environments/<env>.yml: which host runs what, and the environment's own values (spec store deploy-environments, design D2). A key this schema does not define is refused, never ignored.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "hosts", "control", "ports", "tracker"],
+  "required": ["version", "hosts", "control", "ports", "tracker", "plan"],
   "properties": {
     "version": { "const": 1 },
     "stage0_names": {
@@ -69,6 +69,19 @@
         "url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
         "workspace": { "type": "string", "minLength": 1 },
         "project": { "type": "string", "pattern": "^[A-Z][A-Z0-9]*$" }
+      }
+    },
+    "plan": {
+      "description": "The spec store's plan as Sortie reads it (spec store plan-decisions-in-git, design D2). tracker is its mirror.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_key"],
+      "properties": {
+        "root_key": {
+          "description": "The pinned SHA-256 fingerprint (ssh-keygen -lf) of the key that signed the store's first openspec/decisions/keys.yaml: planlib graph --root-key.",
+          "type": "string",
+          "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"
+        }
       }
     },
     "local_names": {

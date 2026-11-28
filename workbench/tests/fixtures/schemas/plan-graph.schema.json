@@ -7,8 +7,8 @@
   "required": ["schema_version", "source_digest", "nodes", "parents", "blocks", "unplanned_changes"],
   "properties": {
     "schema_version": {
-      "description": "Version of this format. Readers refuse versions they do not support. Version 2 adds the optional story fields release, review, approved_by, approved_at, and repository.",
-      "const": 2
+      "description": "Version of this format. Readers refuse versions they do not support. Version 2 adds the optional story fields release, review, approved_by, approved_at, and repository. Version 3 adds each story's state, state_reason, lineage and decisions, derived from the signed decision records (spec store plan-decisions-in-git).",
+      "const": 3
     },
     "source_digest": {
       "description": "sha256 over the plan file and every breakdown file the graph was built from.",
@@ -39,6 +39,19 @@
     "change_name": {
       "type": "string",
       "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "decision", "by", "commit", "digest"],
+      "properties": {
+        "path": { "type": "string" },
+        "decision": { "enum": ["approve", "withdraw", "cancel"] },
+        "by": { "type": "string" },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "reason": { "type": "string" }
+      }
     },
     "plan_key": {
       "description": "<change-name> for an epic, <change-name>/<id> for a story.",
@@ -113,6 +126,24 @@
           "description": "Version 2, stories only, optional. The name of the repository, as the workflow's environment.smolvm.repositories lists it, the story runs in. Absent means the workflow's default repository.",
           "type": "string",
           "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "state": {
+          "description": "Version 3, stories only. The story's state, derived from the store's signed decision records and the forge. Only an approved story may run.",
+          "enum": ["delivered", "cancelled", "retired", "needs_revision", "approved", "draft"]
+        },
+        "state_reason": {
+          "description": "Version 3, stories only. Why the story has its state, for example a withdrawal's reason or the story that replaced it; empty when there is nothing to say.",
+          "type": "string"
+        },
+        "lineage": {
+          "description": "Version 3, stories only. The plan keys of the story's chain of replacements, from the first story to the last.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/plan_key" }
+        },
+        "decisions": {
+          "description": "Version 3, stories only. The decision records that count for the story, in the order they arrived.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/decision" }
         }
       }
     },

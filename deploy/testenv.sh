@@ -45,6 +45,7 @@ testenv_file() {
     echo "control: {front_port: $((base + 43))}"
     echo "ports: {sortie: $((base + 80)), workbench: $((base + 93)), nono: $((base + 90)), nono_live_proof: $((base + 91)), egress_gate: $((base + 92)), previews_from: $((base + 1))}"
     echo "tracker: {url: 'http://localhost:$((base + 87))', workspace: $env, project: TST}"
+    echo "plan: {root_key: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'}"
     echo "local_names: {workbench: $env.homelab.dev}"
   } > "$TESTENV_DIR/environments/$env.yml"
 }

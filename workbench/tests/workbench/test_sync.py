@@ -1,10 +1,10 @@
-"""The approved plan syncs on its own (workbench-auto-sync)."""
+"""The plan syncs on its own into a tracker (workbench-auto-sync), for a
+store without signed decisions; a signed store is not synced."""
 
 from __future__ import annotations
 
 import time
 
-import planlib
 from fastapi.testclient import TestClient
 
 from workbench.app import create_app
@@ -43,41 +43,8 @@ def node(graph, key):
     return next(n for n in graph["nodes"] if n["plan_key"] == key)
 
 
-def test_approval_syncs_and_starts_the_work_within_two_seconds(store):
-    fake = FakeSortie()
-    app = setup(store, fake)
-    with TestClient(app) as client:
-        sign_in(client)
-        assert synced(app)  # the startup sync: nothing approved yet
-        assert fake.refreshes == 0
-        n = len(fake.applied)
-
-        started = time.monotonic()
-        assert client.post(f"{P}/approve", json={"keys": ["billing/invoice"]}).status_code == 200
-        assert wait_for(lambda: len(fake.applied) > n, timeout=2)
-        assert time.monotonic() - started < 2
-        graph = fake.applied[-1]["graph"]
-        assert node(graph, "billing/invoice")["approval"] == "approved"
-        assert node(graph, "billing/invoice")["release"] is True
-        assert node(graph, "billing/invoice")["approved_by"]["name"] == "Local operator"
-
-        assert wait_for(lambda: fake.refreshes == 1)
-        assert synced(app)
-        assert [r["plan_key"] for r in sync_status(app)["result"]["released"]] == ["billing/invoice"]
 
 
-def test_a_failed_refresh_leaves_the_sync_successful(store):
-    fake = FakeSortie()
-    fake.refresh_down = True
-    app = setup(store, fake)
-    with TestClient(app) as client:
-        sign_in(client)
-        assert synced(app)
-        runs = sync_status(app)["runs"]
-        client.post(f"{P}/approve", json={"keys": ["billing/invoice"]})
-        assert wait_for(lambda: fake.refreshes == 1)
-        assert synced(app, runs)
-        assert sync_status(app)["reason"] is None
 
 
 def test_a_stale_preview_is_retried_once(store):
@@ -88,7 +55,7 @@ def test_a_stale_preview_is_retried_once(store):
         assert synced(app)
         runs, tries = sync_status(app)["runs"], len(apply_requests(fake))
         fake.stale_once = True
-        client.post(f"{P}/approve", json={"keys": ["billing/invoice"]})
+        project(app).sync.trigger("test")
         assert synced(app, runs)
         assert len(apply_requests(fake)) == tries + 2
         assert apply_requests(fake)[-1][2]["preview_id"] != apply_requests(fake)[-2][2]["preview_id"]
@@ -123,64 +90,10 @@ def test_an_invalid_plan_is_not_synced(store):
         assert wait_for(lambda: sync_status(app)["state"] == "synced", timeout=3)
 
 
-def test_a_draft_edit_does_not_sync_but_an_approved_story_edit_does(store):
-    fake = FakeSortie()
-    app = setup(store, fake)
-    with TestClient(app) as client:
-        sign_in(client)
-        client.post(f"{P}/approve", json={"epic": "billing"})
-        assert wait_for(lambda: any(node(a["graph"], "billing/tax")["approval"] == "approved" for a in fake.applied), timeout=3)
-        assert synced(app)
-        time.sleep(0.2)
-        n = len(previews(fake))
-
-        doc = planlib.load_store(store.root).breakdowns["billing"].doc
-        doc["deliverables"].append(deliverable("vat", covers=["billing#Do vat"]))
-        store.change("billing", doc)
-        settle(client)
-        time.sleep(0.4)
-        assert len(previews(fake)) == n
-
-        doc["deliverables"][1]["depends_on"] = []
-        store.change("billing", doc)
-        settle(client)
-        assert wait_for(lambda: len(previews(fake)) > n, timeout=2)
 
 
-def test_story_actions_trigger_a_sync(store):
-    fake = FakeSortie()
-    fake.plan_states = {"release": "Todo", "backlog": "Backlog", "cancel": "Canceled", "done": "Done"}
-    app = setup(store, fake)
-    store.change("billing", breakdown(deliverable("invoice", covers=["billing#Do invoice"]), deliverable("tax", ["invoice"], covers=["billing#Do tax"]),
-                                      deliverable("tax2", supersedes="tax", covers=["billing#Do tax2"])))
-    fake.issue("billing/invoice")
-    fake.issue("billing/tax")
-    with TestClient(app) as client:
-        sign_in(client)
-        client.post(f"{P}/approve", json={"epic": "billing"})
-        reasons = []
-        loop = project(app).sync
-        real = loop.trigger
-        loop.trigger = lambda why="": (reasons.append(why), real(why))[1]
-
-        assert client.post(f"{P}/stories/pull-back", json={"key": "billing/invoice"}).status_code == 200
-        assert client.post(f"{P}/stories/supersede", json={"key": "billing/tax2"}).status_code == 200
-        assert client.post(f"{P}/stories/cancel", json={"key": "billing/invoice"}).status_code == 200
-        for why in ("pull-back", "supersede", "cancel"):
-            assert why in reasons, reasons
 
 
-def test_approve_triggers_a_sync(store):
-    fake = FakeSortie()
-    app = setup(store, fake)
-    with TestClient(app) as client:
-        sign_in(client)
-        reasons = []
-        loop = project(app).sync
-        real = loop.trigger
-        loop.trigger = lambda why="": (reasons.append(why), real(why))[1]
-        client.post(f"{P}/approve", json={"keys": ["billing/invoice"]})
-        assert "approve" in reasons
 
 
 def test_sortie_unreachable_then_back(store):

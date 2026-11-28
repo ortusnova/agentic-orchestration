@@ -74,8 +74,14 @@ if (( $# )); then
   # egress gate sets (run-egress-gate.sh): they are its review's, signed in.
   mode=(WORKBENCH_SYNC=0 WORKBENCH_REVIEW_KEY_FILE="$ORTUS_NOVA_HOME/preview-review-key")
 fi
+# A signed store's states (spec store plan-decisions-in-git, design D11):
+# planlib with the environment's pinned root key and the repositories the
+# last deploy.sh wrote, as Sortie's graph command reads them.
+plan=(WORKBENCH_PLAN_ROOT_KEY="${ORTUS_NOVA_PLAN_ROOT_KEY:-}"
+  WORKBENCH_PLAN_REPOSITORIES="$(cat "$ORTUS_NOVA_HOME/plan-repositories" 2>/dev/null || true)"
+  WORKBENCH_PLAN_DEFAULT_REPOSITORY="${ORTUS_NOVA_REPO_PROJECT:-}")
 cd "$WB"
-exec env WORKBENCH_HOME="$home" WORKBENCH_STORE="$ORTUS_NOVA_STORE" WORKBENCH_HULY_PROJECT="$ORTUS_NOVA_HULY_PROJECT" \
+exec env "${plan[@]}" WORKBENCH_HOME="$home" WORKBENCH_STORE="$ORTUS_NOVA_STORE" WORKBENCH_HULY_PROJECT="$ORTUS_NOVA_HULY_PROJECT" \
   WORKBENCH_SORTIE_URL="http://127.0.0.1:$ORTUS_NOVA_SORTIE_PORT" WORKBENCH_SORTIE_TOKEN="$(cat "$ORTUS_NOVA_HOME/sortie-token")" \
   WORKBENCH_PUBLIC_URL="${ORTUS_NOVA_WORKBENCH_PUBLIC_URL:-http://127.0.0.1:$ORTUS_NOVA_WORKBENCH_PORT}" "${notify[@]}" \
   WORKBENCH_PASSWORD_HASH="$(cat "$ORTUS_NOVA_HOME/workbench-password-hash")" \
