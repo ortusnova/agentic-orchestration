@@ -17,9 +17,14 @@ ports:                      # loopback ports on the hosts of this environment
   nono_live_proof: 7691
   egress_gate: 7692
   previews_from: 8800
+# The mirror Sortie writes the plan to: Huly (spec store tracker-mirror).
 tracker:
   url: http://localhost:8087
   workspace: sortie
   project: ONS
+# The plan Sortie runs from: the spec store, read by planlib with this pinned
+# root key, the operator's YubiKey (ssh-keygen -lf ~/.ssh/id_ed25519_sk.pub).
+plan:
+  root_key: "SHA256:hV1eZTF11WOJ5rnnJXm8DZqci5VF+9lYKqNeH0o719U"
 local_names:
   workbench: workbench.homelab.dev
