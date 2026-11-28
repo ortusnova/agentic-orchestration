@@ -9,10 +9,11 @@ from typing import Any, Callable
 import networkx as nx
 
 from .approval import resolved, story_digest
-from .checks import NamesFor, resolve_ref
+from .checks import NamesFor, lineage_end, replacements, resolve_ref
 from .errors import PlanError
 from .requirements import RequirementsError, main_requirement_details, renamed_from, requirement_details
 from .schemas import Schemas
+from .state import APPROVED, StoryState
 from .store import CHANGES_DIR, PLAN_FILE, LoadedStore
 
 _WHY = re.compile(r"^##\s+Why\s*$(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL)
@@ -31,7 +32,8 @@ def source_digest(store: LoadedStore) -> str:
 
 def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
                 approvals: dict[str, str] | None = None,
-                stories: dict[str, dict[str, Any]] | None = None) -> tuple[dict[str, Any] | None, list[PlanError]]:
+                stories: dict[str, dict[str, Any]] | None = None,
+                states: dict[str, StoryState] | None = None) -> tuple[dict[str, Any] | None, list[PlanError]]:
     """Return the graph document, or the errors that prevent building it.
 
     ``stories``, when given, is filled with each story's digest, review
@@ -41,13 +43,16 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
 
     ``approvals`` maps plan keys to the digest each story's approval
     covers; a story is approved while its digest matches. Without
-    approvals every story reads as draft. Call only after every check
-    passed.
+    approvals every story reads as draft. ``states``, when the store keeps
+    signed decisions, replaces ``approvals``: a story is approved when its
+    state is, and a version 3 graph carries each story's state. Call only
+    after every check passed.
     """
     assert store.plan is not None
     approvals = approvals or {}
     stories = {} if stories is None else stories
     graph_v2 = schemas.version("plan-graph") >= 2
+    graph_v3 = schemas.version("plan-graph") >= 3 and states is not None
     errors: list[PlanError] = []
     nodes: list[dict[str, Any]] = []
     parents: list[dict[str, str]] = []
@@ -62,11 +67,9 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
             blocks.append({"blocker": dep, "blocked": entry["name"]})
     epic_depth = _depths(epic_graph)
 
-    # A replacement takes over the dependents of the story it supersedes.
-    replaced_by = {
-        resolve_ref(change, d["supersedes"]): f"{change}/{d['id']}"
-        for change, bd in store.breakdowns.items() for d in bd.doc["deliverables"] if d.get("supersedes")
-    }
+    # A replacement takes over the dependents of the story it supersedes,
+    # through every step of a chain of replacements.
+    replaced_by = replacements(store)
 
     for change in planned:
         try:
@@ -79,7 +82,10 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
         if bd:
             for d in bd.doc["deliverables"]:
                 key = f"{change}/{d['id']}"
-                story_approval[key] = "approved" if approvals.get(key) == story_digest(resolved(bd.doc, d)) else "draft"
+                if states is not None:
+                    story_approval[key] = "approved" if states[key].state == APPROVED else "draft"
+                else:
+                    story_approval[key] = "approved" if approvals.get(key) == story_digest(resolved(bd.doc, d)) else "draft"
         if bd is None:
             approval = "unplanned"
         else:
@@ -107,9 +113,7 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
             key = f"{change}/{d['id']}"
             story_graph.add_node(key)
             for ref in d["depends_on"]:
-                blocker = resolve_ref(change, ref)
-                if blocker in replaced_by and replaced_by[blocker] != key:
-                    blocker = replaced_by[blocker]
+                blocker = lineage_end(replaced_by, resolve_ref(change, ref), stop=key)
                 blocks.append({"blocker": blocker, "blocked": key})
                 if blocker.split("/", 1)[0] == change:
                     story_graph.add_edge(blocker, key)
@@ -133,6 +137,7 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
                     "acceptance_criteria": list(d["acceptance_criteria"]),
                     **({"review": d.get("review", "human")} if graph_v2 else {}),
                     **({"repository": repository} if graph_v2 and repository else {}),
+                    **(_state_fields(states[key]) if graph_v3 else {}),
                 }
             )
             stories[key] = {
@@ -157,6 +162,11 @@ def build_graph(store: LoadedStore, names_for: NamesFor, schemas: Schemas,
     if problems:  # pragma: no cover - a bug in this module, not in the store
         raise AssertionError("built graph does not match plan-graph.schema.json: " + "; ".join(map(str, problems)))
     return doc, []
+
+
+def _state_fields(s: StoryState) -> dict[str, Any]:
+    return {"state": s.state, "state_reason": s.reason, "lineage": list(s.lineage),
+            "decisions": [dict(d) for d in s.decisions]}
 
 
 def _depths(g: nx.DiGraph) -> dict[str, int]:

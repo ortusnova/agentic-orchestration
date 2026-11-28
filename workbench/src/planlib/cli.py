@@ -1,16 +1,39 @@
-"""planlib command line: `planlib validate` and `planlib graph`."""
+"""planlib command line: `planlib validate`, `planlib graph` and `planlib decide`."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from .errors import PlanLoadError
+from .forge import ForgeError, read_facts
+from .schemas import Schemas
+from .store import load_store
 from .validate import validate
 
 EXIT_OK, EXIT_INVALID, EXIT_UNUSABLE = 0, 1, 2
+
+
+def _repositories(values: list[str]) -> dict[str, str]:
+    out = {}
+    for v in values:
+        name, sep, repo = v.partition("=")
+        if not sep or "/" not in repo:
+            raise SystemExit(f"planlib: --repository {v!r}: write NAME=OWNER/REPO")
+        out[name] = repo
+    return out
+
+
+def _decision_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--root-key", default=os.environ.get("PLANLIB_ROOT_KEY"),
+                   help="the pinned SHA256 fingerprint of the first keys.yaml's signer (default: $PLANLIB_ROOT_KEY)")
+    p.add_argument("--repository", action="append", default=[], metavar="NAME=OWNER/REPO",
+                   help="the GitHub repository of a breakdown's repository name; repeat for each")
+    p.add_argument("--default-repository", metavar="OWNER/REPO",
+                   help="the GitHub repository of a story that names none")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,14 +46,42 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--store", default=".", help="spec store root (default: current directory)")
         p.add_argument("--json", action="store_true", help="print errors as JSON")
+        _decision_args(p)
         if name == "graph":
             p.add_argument("-o", "--output", help="write the graph to this file instead of stdout")
+            p.add_argument("--offline", action="store_true",
+                           help="do not read the forge: started and delivered stay unknown; for a person to read, "
+                                "never for Sortie")
+    d = sub.add_parser("decide", help="write decision records about stories and sign them in one commit")
+    d.add_argument("decision", choices=["approve", "withdraw", "cancel"])
+    d.add_argument("stories", nargs="+", metavar="CHANGE/STORY")
+    d.add_argument("--store", default=".", help="spec store root (default: current directory)")
+    d.add_argument("--by", default=os.environ.get("PLANLIB_PERSON"), help="your name in keys.yaml (default: $PLANLIB_PERSON)")
+    d.add_argument("--reason", help="why: required for withdraw and cancel")
+    d.add_argument("--no-fetch", action="store_true", help="do not fetch the store's remote first")
+    _decision_args(d)
     args = parser.parse_args(argv)
+    if args.command == "decide":
+        return _decide(args)
 
+    root = Path(args.store)
     try:
-        result = validate(Path(args.store))
+        facts = None
+        uses_forge = args.repository or args.default_repository
+        signed = Schemas.load(root).has("decision")
+        if signed and args.command == "graph" and not args.offline:
+            if not uses_forge:
+                print("planlib: the store keeps signed decisions: name its repositories with --repository, "
+                      "or pass --offline", file=sys.stderr)
+                return EXIT_UNUSABLE
+        if signed and uses_forge and not getattr(args, "offline", False):
+            facts = read_facts(load_store(root), _repositories(args.repository), args.default_repository)
+        result = validate(root, root_key=args.root_key, facts=facts)
     except PlanLoadError as exc:
         print(f"planlib: {exc}", file=sys.stderr)
+        return EXIT_UNUSABLE
+    except ForgeError as exc:
+        print(f"planlib: the forge cannot be read, so no graph is printed: {exc}", file=sys.stderr)
         return EXIT_UNUSABLE
 
     if result.errors:
@@ -49,11 +100,14 @@ def main(argv: list[str] | None = None) -> int:
         summary = f"plan is valid: {epics} epic(s), {len(nodes) - epics} story(ies)"
         if result.milestones_declared:
             summary += f", {len(result.milestones)} milestone(s)"
+        notes = _decision_notes(result, facts)
         if args.json:
-            json.dump({"ok": True, "errors": [], "summary": summary}, sys.stdout)
+            json.dump({"ok": True, "errors": [], "summary": summary, "notes": notes}, sys.stdout)
             print()
         else:
             print(summary)
+            for n in notes:
+                print(f"note: {n}", file=sys.stderr)
         return EXIT_OK
 
     text = json.dumps(result.graph, indent=2) + "\n"
@@ -61,6 +115,50 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output).write_text(text)
     else:
         sys.stdout.write(text)
+    return EXIT_OK
+
+
+def _decision_notes(result, facts) -> list[str]:
+    """What a person should know about the decision records: each one that
+    does not count, and the facts that are unknown."""
+    log = result.decisions
+    if log is None:
+        return []
+    notes = []
+    if not log.checked:
+        notes.append("no root key was given, so no decision counts: pass --root-key or set PLANLIB_ROOT_KEY")
+    elif facts is None:
+        notes.append("the forge was not read: which stories started is unknown")
+    for r in log.not_counted():
+        if log.checked:
+            notes.append(f"{r.path} does not count: {r.why}")
+    return notes
+
+
+def _decide(args) -> int:
+    from .decide import DecideError, check_at_tip, decide
+
+    root = Path(args.store)
+    if not args.by:
+        print("planlib: name yourself with --by or PLANLIB_PERSON", file=sys.stderr)
+        return EXIT_UNUSABLE
+    try:
+        check_at_tip(root, fetch=not args.no_fetch)
+        facts = None
+        if args.repository or args.default_repository:
+            facts = read_facts(load_store(root), _repositories(args.repository), args.default_repository)
+        result = validate(root, root_key=args.root_key, facts=facts)
+        if facts is None:
+            print("planlib: note: the forge was not read: an approval of a story that started may not count",
+                  file=sys.stderr)
+        done = decide(result, args.decision, args.stories, by=args.by, reason=args.reason)
+    except (DecideError, ForgeError, PlanLoadError) as exc:
+        print(f"planlib: {exc}", file=sys.stderr)
+        return EXIT_UNUSABLE
+    print(f"signed {done.commit[:12]}:")
+    for p in done.paths:
+        print(f"  {p}")
+    print("push it to the default branch, or open a pull request and merge it with a merge commit")
     return EXIT_OK
 
 

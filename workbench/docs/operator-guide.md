@@ -243,6 +243,16 @@ A started story is frozen: the validator refuses an edit to it or its removal, a
 
 Each action needs the `approver` role, and the workbench records who did it. The routes, under `/api/projects/<slug>/`, are `POST approve` (`{"keys": [...]}` or `{"epic": "<change>"}`), `POST stories/pull-back`, `POST stories/cancel`, and `POST stories/supersede` (each `{"key": "<change>/<id>"}`).
 
+A replacement takes over the dependents of the whole chain it ends: when `c` replaces `b`, which replaced `a`, a story that depends on `a` waits on `c`. A chain of `supersedes` that forms a cycle is refused.
+
+### Signed decisions in the store
+
+A store whose `openspec/schemas/planning/` holds `decision.schema.json` keeps each person's decision in git instead (spec store `plan-decisions-in-git`). It is not turned on in a new store yet, and the workbench and Sortie do not read it yet; planlib does:
+
+- Each decision is one file under `openspec/decisions/`, added in a commit that the person signs with a hardware key (`sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`). `openspec/decisions/keys.yaml` lists the people, their roles (`admin`, `approver`) and their keys. Its first version lists two `admin` keys and is signed by one of them, whose fingerprint you pin with `--root-key` (or `PLANLIB_ROOT_KEY`). Each later version counts only when an `admin` of the version before it signed it.
+- `planlib decide approve|withdraw|cancel <change>/<id>... --by <you> [--reason ...]` checks that the checkout is at the tip of the default branch, writes the records, and makes one signed commit, which asks for a touch of the key. Push it, or open a pull request and merge it with a merge commit: a squash or a rebase drops the signature, and the record then counts for nothing.
+- `planlib validate --root-key <fingerprint>` prints each record that does not count, and why. `planlib graph` needs the forge, to see which stories started and which were delivered: name each breakdown repository with `--repository NAME=OWNER/REPO` (and `--default-repository`); it reads GitHub with `PLANLIB_GITHUB_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. `--offline` prints the graph without them, for a person to read. With a store schema of plan graph version 3, each story carries its `state` (`delivered`, `cancelled`, `retired`, `needs_revision`, `approved` or `draft`), `state_reason`, `lineage` and `decisions`.
+
 ### Answer an agent
 
 An agent that cannot go on without a person stops and states why, and Sortie parks its story. The workbench reads each park from Sortie's state at every poll, and the stop statement whole from Sortie's per-issue response. Each one is listed first on the home, under **Answer**: the story, the whole statement, when it stopped, and an answer box. The story's details in the graph show the same, its card reads "asks a question", and the execution verdict names the question (`<story> asks: …`). While a question is open, the project bar and the page title of the home and the graph show the count ("1 question"), live.

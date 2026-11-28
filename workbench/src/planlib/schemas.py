@@ -19,13 +19,16 @@ SCHEMA_DIR = Path("openspec") / "schemas" / "planning"
 SUPPORTED_VERSIONS: dict[str, int] = {
     "breakdown": 1,
     "plan": 1,
-    "plan-graph": 2,
+    "plan-graph": 3,
     "milestones": 1,
+    "decision": 1,
+    "keys": 1,
 }
 
 # Schemas a store may lack: it then has no file of that kind. A store
-# created before milestones existed has no milestones schema.
-OPTIONAL = frozenset({"milestones"})
+# created before milestones existed has no milestones schema, and one
+# created before signed decisions has no decision or keys schema.
+OPTIONAL = frozenset({"milestones", "decision", "keys"})
 
 
 @dataclass(frozen=True)
