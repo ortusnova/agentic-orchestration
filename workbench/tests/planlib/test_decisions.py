@@ -160,11 +160,20 @@ def test_a_root_signed_by_another_key_does_not_count(repo):
     assert [e.code for e in log.errors] == ["keys_untrusted"] and states["billing/b"].state == "draft"
 
 
-def test_the_root_needs_two_admin_keys(repo):
+def test_one_admin_key_counts_with_a_warning(repo):
     repo.write_keys({"alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}]}})
     repo.commit("keys", signer="alice")
+    repo.record("r1", "approve", "billing/b", "alice")
+    repo.commit("approve", signer="alice")
+    log, states = repo.read()
+    assert log.errors == [] and states["billing/b"].state == "approved"
+    assert len(log.warnings) == 1 and "second one" in log.warnings[0]
+
+
+def test_two_admin_keys_need_no_warning(repo):
+    repo.root_keys()
     log, _ = repo.read()
-    assert [e.code for e in log.errors] == ["keys_untrusted"] and "two admin keys" in log.errors[0].message
+    assert log.warnings == []
 
 
 def test_a_key_type_without_presence_is_refused(repo):
