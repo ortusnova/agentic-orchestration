@@ -395,7 +395,13 @@ def test_decide_writes_and_signs_one_commit(repo, tmp_path):
     (repo.root / "openspec/changes/billing/proposal.md").write_text("## Why\n\nbilling\n\n## What Changes\n\n- x\n")
     repo.commit("spec")
     r = validate(repo.root, root_key=repo.fp("alice"), key_types=TEST_TYPES)
-    done = decide(r, "approve", ["billing/b"], by="alice", reason=None)
+    # The person is told that the key may wait for a touch, once, before
+    # the commit exists: git's own output is captured.
+    notes = []
+    head = repo.git("rev-parse", "HEAD")
+    done = decide(r, "approve", ["billing/b"], by="alice", reason=None,
+                  notify=lambda note: notes.append((note, repo.git("rev-parse", "HEAD"))))
+    assert len(notes) == 1 and "touch your security key" in notes[0][0] and notes[0][1] == head, notes
     assert len(done.paths) == 1 and done.paths[0].endswith("-approve-billing--b.yaml")
     log, states = repo.read()
     assert states["billing/b"].state == "approved", [x.why for x in log.records]

@@ -10,6 +10,7 @@ person pushes the commit, or opens a pull request with it.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,9 +56,16 @@ def check_at_tip(root: Path, remote: str = "origin", fetch: bool = True) -> None
         raise DecideError("openspec/ has uncommitted changes: the digest would not be the committed text")
 
 
+# What a person is told before the signed commit: git's own output is
+# captured, so a hardware key's request for a touch would not be seen.
+SIGNING_NOTICE = ("signing the commit: enter the key's passphrase if it asks, then touch your security key "
+                  "when it blinks; nothing more is printed while it waits")
+
+
 def decide(result: ValidationResult, decision: str, keys: list[str], *, by: str, reason: str | None,
-           sign: bool = True, now: datetime | None = None) -> Decided:
-    """Write one record per story and commit them, signed."""
+           sign: bool = True, now: datetime | None = None, notify: Callable[[str], None] | None = None) -> Decided:
+    """Write one record per story and commit them, signed. ``notify`` is
+    told, just before the commit, that the key may wait for a touch."""
     if result.errors or result.states is None:
         raise DecideError("the plan is invalid, or the store keeps no signed decisions: run planlib validate")
     if decision in ("withdraw", "cancel") and not reason:
@@ -112,6 +120,8 @@ def decide(result: ValidationResult, decision: str, keys: list[str], *, by: str,
     args = ["commit", "--quiet", "-m", message, "--", *paths]
     if sign:
         args.insert(1, "-S")
+        if notify is not None:
+            notify(SIGNING_NOTICE)
     proc = _git(root, *args, check=False)
     if proc.returncode != 0:
         _git(root, "reset", "--quiet", "--", *paths, check=False)
