@@ -45,7 +45,8 @@ WAIT=${ORTUS_NOVA_PREVIEW_WAIT:-60}
 cmd=${1:-} ident=${2:-}
 [[ $cmd == up && ($# -eq 6 || $# -eq 7) || $cmd == down && $# -eq 2 ]] \
   || die "usage: $0 up IDENTIFIER BRANCH SHA PORT ADDRESS [PUBLIC] | down IDENTIFIER"
-[[ $ident =~ ^[A-Za-z0-9]+-[0-9]+$ ]] || die "not a tracker identifier: $ident"
+# A tracker identifier (ONS-93), or a plan story's <change>--<story>.
+[[ $ident =~ ^([A-Za-z0-9]+-[0-9]+|[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9]+(-[a-z0-9]+)*)$ ]] || die "not a story identifier: $ident"
 dir=$PREVIEWS/$ident
 unit=${ORTUS_NOVA_UNIT_PREFIX}preview@$ident.service
 

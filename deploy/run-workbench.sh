@@ -65,7 +65,8 @@ WB=$ORTUS_NOVA_KIT_ROOT/workbench
 home=$ORTUS_NOVA_HOME/home sessions=$ORTUS_NOVA_HOME/sessions port=$ORTUS_NOVA_WORKBENCH_PORT
 mode=(WORKBENCH_PREVIEWS="$ORTUS_NOVA_HOME/previews.json")
 if (( $# )); then
-  [[ $1 =~ ^[A-Za-z0-9]+-[0-9]+$ ]] || { echo "run-workbench.sh: not a tracker identifier: $1" >&2; exit 2; }
+  [[ $1 =~ ^([A-Za-z0-9]+-[0-9]+|[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9]+(-[a-z0-9]+)*)$ ]] \
+    || { echo "run-workbench.sh: not a story identifier: $1" >&2; exit 2; }
   preview=$ORTUS_NOVA_HOME/previews/$1
   # shellcheck source=/dev/null
   . "$preview/preview.env"

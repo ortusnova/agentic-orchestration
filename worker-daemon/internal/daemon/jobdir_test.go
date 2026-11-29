@@ -37,3 +37,24 @@ func TestJobDirKeepsEverySocketPathBindable(t *testing.T) {
 	}
 
 }
+
+// A machine's name never has consecutive hyphens, which smolvm refuses,
+// and stays within a DNS label; a short job's name is as before.
+func TestMachineNameIsOneSmolvmTakes(t *testing.T) {
+	t.Parallel()
+	d := &Daemon{cfg: config.Config{MachinePrefix: "wd-"}}
+	long := "repo-declared-egress--kit-credential-egress-rework"
+	name := d.MachineName(long, 2)
+	if strings.Contains(name, "--") || len(name) > maxMachineName {
+		t.Errorf("MachineName = %s (%d bytes), want no consecutive hyphens and at most %d bytes", name, len(name), maxMachineName)
+	}
+	if !strings.HasPrefix(name, "wd-repo-declared-egress-kit") || !strings.HasSuffix(name, "-2") || name != d.MachineName(long, 2) {
+		t.Errorf("MachineName = %s, want a stable name from the prefix, the job and the attempt", name)
+	}
+	if d.MachineName("repo-declared-egress-kit-credential-egress-rework", 2) == name {
+		t.Error("two jobs whose names differ only in a hyphen share a machine name")
+	}
+	if got := d.MachineName("ONS-7", 1); got != "wd-ONS-7-1" {
+		t.Errorf("a short job's machine = %s, want wd-ONS-7-1", got)
+	}
+}

@@ -95,7 +95,7 @@ the start instead of being ignored.
 | `usage_commands` | no | | Maps an agent kind, the base name of `run.command`, to the command run in the machine after each run to read its token usage; `*` covers every other kind. See [Token usage](#token-usage). |
 | `log_level` | no | `info` | `debug`, `info`, `warn` or `error`. Logs go to standard error and never carry a token. |
 | `deploy_env` | no | | The environment this worker serves, a DNS label such as `dev`, declared at every check-in. A control plane whose workflow names another environment refuses the check-in. Unset, the daemon declares none. |
-| `machine_prefix` | no | `wd-` | Starts the name of every machine the daemon creates for a job: `<machine_prefix><job>-<attempt>`. |
+| `machine_prefix` | no | `wd-` | Starts the name of every machine the daemon creates for a job: `<machine_prefix><job>-<attempt>`. A job whose name has consecutive hyphens (a plan story's `<change>--<story>`), or whose machine name would pass 63 bytes, has its hyphens collapsed, is cut, and ends with a hash of its ID. |
 | `machine_label` | no | `worker-daemon.worker=<worker_id>` | The `key=value` label on every machine the daemon creates for a job. At start the daemon adopts or deletes only machines that carry it, so the daemons of two environments on one host leave each other's machines alone. |
 
 ### Reserve, floor and the smallest job

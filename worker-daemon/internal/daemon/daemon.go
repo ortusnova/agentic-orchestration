@@ -480,8 +480,30 @@ func safeName(s string) string {
 	return string(b)
 }
 
+// maxMachineName bounds a machine's name, as a DNS label is bounded.
+const maxMachineName = 63
+
 // MachineName is the name of a job attempt's machine: the configured
-// machine prefix, the job and the attempt.
+// machine prefix, the job and the attempt. smolvm refuses a name with
+// consecutive hyphens, which a plan story's <change>--<story> has, so
+// such a name, or one longer than a DNS label, has its hyphens collapsed
+// and a hash of the job's ID appended, which keeps two jobs apart. The
+// same ID and attempt always give the same name.
 func (d *Daemon) MachineName(id string, attempt int) string {
-	return d.cfg.MachinePrefix + safeName(id) + "-" + fmt.Sprint(attempt)
+	suffix := "-" + fmt.Sprint(attempt)
+	name := safeName(id)
+	if !strings.Contains(name, "--") && len(d.cfg.MachinePrefix)+len(name)+len(suffix) <= maxMachineName {
+		return d.cfg.MachinePrefix + name + suffix
+	}
+	for strings.Contains(name, "--") {
+		name = strings.ReplaceAll(name, "--", "-")
+	}
+	sum := sha256.Sum256([]byte(id))
+	hash := hex.EncodeToString(sum[:])[:12]
+	keep := max(maxMachineName-len(d.cfg.MachinePrefix)-len(suffix)-len(hash)-1, 0)
+	name = strings.Trim(name[:min(keep, len(name))], "-")
+	if name == "" {
+		return d.cfg.MachinePrefix + hash + suffix
+	}
+	return d.cfg.MachinePrefix + name + "-" + hash + suffix
 }
