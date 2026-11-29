@@ -84,7 +84,7 @@ the start instead of being ignored.
 | `reserve.cpu` | no | `0` | CPUs the host keeps for itself. |
 | `floor.disk_gib` | yes | | Disk, in GiB, kept free on `disk_path`'s file system. `free.disk_gib` is what is available there less this, less running jobs' disks. |
 | `smallest_job.cpu`, `mem_gib`, `disk_gib` | no | `0` | What the smallest job this worker should take needs. The daemon does not poll while less than this is free. |
-| `state_dir` | yes | | Absolute. Holds one directory per running job (`jobs/<job>-<attempt>`, mode 0700): the job's record (`job.json`, without its tokens), the workspace seed, the exported bundle and the forwarders' sockets. Removed when the job ends; kept across a restart of the daemon, which adopts the job. Keep the path short: a Unix socket path is limited to 104 bytes on macOS. |
+| `state_dir` | yes | | Absolute. Holds one directory per running job (`jobs/<job>-<attempt>`, mode 0700; when the forwarders' socket paths in it would be too long for a Unix socket, a prefix of the job's name and a hash of its ID take the place of `<job>`): the job's record (`job.json`, without its tokens), the workspace seed, the exported bundle and the forwarders' sockets. Removed when the job ends; kept across a restart of the daemon, which adopts the job. Keep the path short: a Unix socket path is limited to 108 bytes on Linux and 104 on macOS. |
 | `disk_path` | no | `state_dir` | Where free disk is measured: the file system smolvm keeps machines on. |
 | `smolvm.binary` | no | `smolvm` | The smolvm program. |
 | `smolvm.packs` | no | | Maps an image reference (`run.image`) to an absolute pack path. |
