@@ -18,9 +18,11 @@ type liveProofHosts struct {
 	AllowDomain []string `json:"allow_domain"`
 }
 
-// renderProfile returns the live-proof profile: the kit's egress profile
-// (control-plane/nono/egress-profile.json), with its credentials, and every host of extra
-// added to the hosts it allows.
+// renderProfile returns the live-proof profile: nono's profile in force
+// ($ORTUS_NOVA_HOME/nono/egress-profile.json, run-nono.sh; the kit's
+// control-plane/nono/egress-profile.json once no narrowing is pending), with its
+// credentials, and every host of extra added to the hosts it allows, and
+// no other.
 func renderProfile(baseFile, extraFile string) ([]byte, error) {
 	b, err := os.ReadFile(baseFile) // #nosec G304 G703 -- the operator names the file
 	if err != nil {

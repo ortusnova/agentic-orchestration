@@ -3,10 +3,10 @@
 # packs, Sortie and the worker daemon follow it (the homelab pack is named by
 # smolvm's version). Like a deploy, it never drains (spec store
 # agent-platform/run-supervision): it pauses no dispatch and waits for no
-# run. deploy.sh restarts Sortie at once, which re-adopts the runs its
-# workers hold, and restarts the worker daemon only when what it runs
-# changed (unit-restart.sh); a job the restart ends is retried, as for any
-# lost lease.
+# run. deploy.sh restarts Sortie, which re-adopts the runs its workers
+# hold, and the worker daemon only when what they run changed
+# (unit-restart.sh); a job the restart ends is retried, as for any lost
+# lease.
 #
 #   deploy/dev-host-apply.sh ENV              worker host with homelab: `make dev-host` in ORTUS_NOVA_HOMELAB_SRC
 #   deploy/dev-host-apply.sh ENV COMMAND...   any host: run COMMAND as the apply

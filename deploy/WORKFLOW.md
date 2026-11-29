@@ -272,11 +272,17 @@ dispatch:
 # ${ORTUS_NOVA_CP_PUBLIC_URL}, with a client certificate from the control
 # plane's CA (control-plane/, design D18); the stage-1 edge and its tunnels
 # are gone. Pomerium names the worker to Sortie from its certificate. The
-# flows are its routes; egress is the egress gate behind its egress route,
-# then nono on p1, which holds the credentials and allows only the hosts
-# control-plane/nono/egress-profile.json lists, for every repository.
-# The remote kind takes no allow_hosts and no pass_env: the hosts are nono's,
-# and IS_SANDBOX is in each worker image's env (worker-config.sh). The hooks
+# flows are its routes; egress is the egress gate behind its egress route.
+# A job's hosts go three ways (spec store credential-egress, design D19):
+# the hosts of its offer's policy, the harness's (egress, below) and its
+# repository's own (.sortie/egress.yaml on the repository's base branch,
+# which Sortie reads and the kit never does), its machine reaches directly,
+# under the worker's filter; the credential hosts go through the egress
+# flow to nono on p1, which holds the credentials and allows only their
+# hosts (control-plane/nono/egress-profile.json); GitHub goes through the
+# egress flow to the nono the egress gate runs for the attempt
+# (forge_gate). The remote kind takes no allow_hosts and no pass_env:
+# IS_SANDBOX is in each worker image's env (worker-config.sh). The hooks
 # are gone too (above). acp-broker on p1 carries each session, so the
 # workbench can watch and steer it.
 environment:
@@ -301,6 +307,24 @@ environment:
       # nono holds the value and replaces it in the job's egress; Sortie reads
       # none under the remote kind (refresh-token.sh keeps nono's fresh).
       - {name: anthropic, env: CLAUDE_CODE_OAUTH_TOKEN, hosts: [api.anthropic.com]}
+    # The hosts the agent harness reaches in every job, whatever its
+    # repository, each with its reason, declared here once: the ones nono
+    # tunnelled for every repository's jobs while its profile allowed them
+    # (the egress gate's journal, msg="egress tunnel"), and the ones a
+    # worker daemon's refusal records (state_dir/refusals) show a job
+    # reached for once they left nono. Sortie puts them in each offer
+    # (run.egress.harness), and the worker allows each directly, never
+    # through nono. A host only one repository's jobs need belongs in that
+    # repository's .sortie/egress.yaml, never here (workflow/kit_hosts_test.go).
+    # The format is Sortie's docs/egress.schema.json (workflow/egress_test.go).
+    egress:
+      version: 1
+      hosts:
+        - {host: models.opencode.ai, reason: "opencode reads its model catalogue at start"}
+        - {host: registry.npmjs.org, reason: "opencode installs and updates its plugins, and npx runs claude-agent-acp's packages, from npm"}
+        - {host: codeload.github.com, reason: "npm fetches the packages GitHub serves as tarballs"}
+        - {host: "*.githubusercontent.com", reason: "opencode and npm download release assets and raw files GitHub serves"}
+        - {host: mcp.firecrawl.dev, reason: "opencode's websearch calls Firecrawl's keyless MCP (pack/opencode.json)"}
     # Each attempt's GitHub tokens (spec store job-scoped-github-tokens):
     # Sortie mints one per owner of the repository's .sortie/forge.yaml,
     # within the ceiling below, from the App ortus-nova-build-jobs, whose

@@ -193,6 +193,37 @@ func (n *fakeNono) allow(host string) {
 	n.mu.Unlock()
 }
 
+// kitProfile is the control plane's egress profile, the one the shared
+// nono runs once no narrowing is pending (deploy/nono-rollout.sh).
+const kitProfile = "../../nono/egress-profile.json"
+
+// allowProfile lets the fake tunnel exactly the hosts the profile at path
+// allows, on 443, as the shared nono does, and no other.
+func (n *fakeNono) allowProfile(t *testing.T, path string) {
+	t.Helper()
+	b, err := os.ReadFile(path) // #nosec G304 -- the test's own fixture
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Network struct {
+			AllowDomain []string `json:"allow_domain"`
+		} `json:"network"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.allowed = map[string]bool{}
+	for _, h := range p.Network.AllowDomain {
+		if strings.Contains(h, "*") {
+			t.Fatalf("%s allows the pattern %s, which the fake does not serve", path, h)
+		}
+		n.allowed[h+":443"] = true
+	}
+}
+
 func (n *fakeNono) seen() []string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -316,15 +347,26 @@ func TestModelRequestThroughNono(t *testing.T) {
 	}
 }
 
+// credential-egress#nono serves only the credential hosts, scenario
+// Another host: the shared nono, on the kit's profile, allows only the
+// credential hosts, so any other host through the egress flow, a harness
+// host such as registry.npmjs.org too (which the worker allows directly),
+// is refused, and the gate records the worker, the job, the attempt and
+// the host.
 func TestHostNotAllowed(t *testing.T) {
-	h := newHarness(t)
-	status := h.connect("pastebin.com:443", "Bearer "+h.sortie.mint("ONS-7", Flow))
-	if status != http.StatusForbidden {
-		t.Fatalf("status = %d, want nono's 403", status)
-	}
-	want := `msg="egress refused" worker=p1 job=ONS-7 attempt=1 host=pastebin.com:443 status=403`
-	if !strings.Contains(h.log.String(), want) {
-		t.Errorf("the refusal is not logged with its job; want %s in:\n%s", want, h.log)
+	for _, host := range []string{"pastebin.com", "registry.npmjs.org", "mcp.firecrawl.dev"} {
+		t.Run(host, func(t *testing.T) {
+			h := newHarness(t)
+			h.nono.allowProfile(t, kitProfile)
+			status := h.connect(host+":443", "Bearer "+h.sortie.mint("ONS-7", Flow))
+			if status != http.StatusForbidden {
+				t.Fatalf("status = %d, want nono's 403", status)
+			}
+			want := `msg="egress refused" worker=p1 job=ONS-7 attempt=1 host=` + host + `:443 status=403`
+			if !strings.Contains(h.log.String(), want) {
+				t.Errorf("the refusal is not logged with its job; want %s in:\n%s", want, h.log)
+			}
+		})
 	}
 }
 

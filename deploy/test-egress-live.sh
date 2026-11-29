@@ -3,11 +3,15 @@
 # (control-plane/internal/egress/live_test.go): the pinned nono with the
 # control plane's egress profile and the credentials on p1, through the
 # egress gate, with a fake Sortie for introspection. Calls api.anthropic.com
-# once, with the Claude subscription, and Firecrawl's keyless search
-# (mcp.firecrawl.dev) once, for opencode's websearch. Then an attempt's
-# GitHub egress (TestLiveForgeNono): the pinned nono per attempt, with
-# local echo servers in place of GitHub and no credential. Uses its own
-# ports and CA, so the running units are untouched.
+# once, with the Claude subscription, through its placeholder, and checks
+# that nono, which serves the credential hosts alone, refuses every other
+# host: mcp.firecrawl.dev (opencode's websearch, a harness host the worker
+# allows directly), registry.npmjs.org, and GitHub's for an attempt the gate
+# holds no tokens for, each refusal in the gate's log with the job, the
+# attempt and the host. Then an attempt's GitHub egress (TestLiveForgeNono):
+# the pinned nono per attempt, with local echo servers in place of GitHub
+# and no credential. Uses its own ports and CA, so the running units are
+# untouched.
 set -euo pipefail
 
 KIT=$(cd "$(dirname "$0")" && pwd)

@@ -21,12 +21,12 @@ its certificate instead of a tunnel (see
 | `workbench` | `localhost/ortus-nova/workbench:<commit>`, built here | The plan workbench, at `http://127.0.0.1:8793` (`CP_WORKBENCH_PORT`). It shares Sortie's network namespace, so it reaches each session's broker on loopback. |
 | `pomerium` | `docker.io/pomerium/pomerium`, pinned by digest | The only door for worker hosts, on `CP_PUBLIC_PORT` (8443). See [Pomerium](#pomerium). |
 | `egress-gate` | `localhost/ortus-nova/control-plane:<commit>`, built here | Behind Pomerium's egress route: admits each `CONNECT` only with a live egress job token (Sortie's token introspection), logs it with the worker, job and attempt, and tunnels it through nono. |
-| `nono` | `ghcr.io/nolabs-ai/nono`, pinned by digest | Holds the platform's model credential, and no GitHub credential. It allows only the hosts of `nono/egress-profile.json`, replaces a job's placeholder with the credential only on requests to that credential's hosts, and logs every request (`podman logs cp-nono`). A guest sees only placeholders. |
+| `nono` | `ghcr.io/nolabs-ai/nono`, pinned by digest | Holds the platform's model credential, and no GitHub credential. It allows only the hosts of `nono/egress-profile.json`, which are exactly the hosts of the credentials it holds (`api.anthropic.com`); every other host a job reaches is in its offer's policy, which the worker allows directly (see [Which host goes where](#which-host-goes-where)). It replaces a job's placeholder with the credential only on requests to that credential's hosts, and logs every request (`podman logs cp-nono`). A guest sees only placeholders. |
 | `huly` and `huly-*` | `hardcoreeng/*`, CockroachDB, Redpanda, Elasticsearch, Silo (the MinIO fork huly-selfhost runs, as MinIO left Docker Hub) and nginx, each pinned by digest | The tracker. Its entry, nginx, is at `http://huly.cp.internal:8087` (`CP_HULY_HOST`, `CP_HULY_PORT`), published on `127.0.0.1`. |
 
 Two networks: `ortus-cp-internal` has no route out, and every service is on
 it; `ortus-cp-outside` carries the published ports and the egress of Sortie
-(the forge) and nono (the model API, and the hosts jobs reach). Huly's stores are on the
+(the forge) and nono (the model API, the one credential host). Huly's stores are on the
 internal network only.
 
 The images built here are tagged with the commit they were built from
@@ -254,6 +254,43 @@ the control plane's, and restart the daemon. Nothing else on the worker
 host changes, and a remote-kind workflow names the flows by Pomerium's URL
 instead of the tunnel's loopback end.
 
+## Which host goes where
+
+Spec store `credential-egress`, design D19. A job's hosts go three ways,
+and none is the kit's to list for one repository:
+
+| Hosts | Where they are declared | How a job reaches them |
+|---|---|---|
+| Direct hosts | the offer's policy (`run.egress`): the agent harness's hosts, declared once in the workflow under `environment.remote.egress` (on p1, `deploy/WORKFLOW.md`: opencode's models, npm, GitHub's downloads, Firecrawl's search), and the repository's own, in its `.sortie/egress.yaml` on its base branch, which Sortie reads | directly from the job's machine, under the worker's filter; never through the egress flow or nono |
+| Credential hosts | the hosts of the credentials the workflow binds and nono holds: `nono/egress-profile.json` allows exactly these, `api.anthropic.com` today | through the egress flow, the egress gate and the shared nono, which puts the credential in place of the machine's placeholder. The worker keeps them on the egress flow even when a policy names them |
+| GitHub (`github.com`, `api.github.com`) | the repository's `.sortie/forge.yaml`, within the workflow's `forge_ceiling` | through the egress flow to the nono the egress gate runs for the attempt (`environment.remote.forge_gate`, [GitHub tokens per attempt](#github-tokens-per-attempt-what-nono-can-do)). The shared nono allows neither host, and the worker keeps both off the direct path |
+
+Refusals are recorded where they happen. A host that the offer's policy
+does not allow is refused by the worker's filter, and the worker daemon
+keeps the machine's refusals in `state_dir/refusals/<job>/<attempt>.json`
+(the [worker daemon's operator guide](../../worker-daemon/docs/operator-guide.md),
+"The machine's network"). A request through the egress flow to a host the
+shared nono does not allow (a harness or repository host, or GitHub for an
+attempt the gate holds no tokens for) is refused by nono, and the egress
+gate's journal records the worker, the job, the attempt and the host:
+`msg="egress refused" worker=taichi job=ONS-7 attempt=1 host=api.github.com:443 status=403 reason="nono refused"`.
+
+On p1 the deploy kit runs nono on the profile in force,
+`$ORTUS_NOVA_HOME/nono/egress-profile.json`, not on this file itself. A
+change that drops hosts from this profile, as the move of the harness's
+hosts to the offers did, narrows nono only once Sortie's state shows that
+every offer carries them: its workflow check passes with `last_success_at`
+at or after the workflow's install, it has polled since that install and
+since it started, and no running or queued attempt was dispatched before
+the install. Until then the deploy succeeds, nono keeps the union of the
+profile it ran and the new one, the host's deploy state names the pending
+narrowing and its reason, `deploy/deploy.sh dev --check` reports it and
+exits non-zero, and a later `deploy/deploy.sh dev` of the same commit
+narrows nono once the condition holds; a profile that only adds hosts is
+in force at once (design D20; `deploy/README.md`, "A deploy never drains";
+`deploy/nono-rollout.sh`). This compose project has no such rollout: it
+runs this file as it is.
+
 ## GitHub tokens per attempt: what nono can do
 
 Spec store `job-scoped-github-tokens`, story `egress-replaces-forge-tokens`,
@@ -293,8 +330,8 @@ files, best on a tmpfs). The deploy kit on p1 sets them
 (`deploy/run-egress-gate.sh`). This compose project does not: its gate
 image holds no nono, so a Sortie here must not set
 `environment.remote.forge_gate`. Its jobs get no GitHub credential at all:
-nono holds none (`nono/egress-profile.json`), so a job's GitHub request
-reaches GitHub with its placeholder and is refused. A registration to a
+nono holds none and allows neither of GitHub's hosts
+(`nono/egress-profile.json`), so it refuses a job's GitHub request. A registration to a
 gate without the flags answers 404, and Sortie mints nothing it could
 deliver.
 

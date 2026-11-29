@@ -28,7 +28,8 @@
 #   deploy/deploy.sh ENV                  on the control host: deploy this checkout's
 #                                         commit to every host of ENV (push.sh)
 #   deploy/deploy.sh ENV --commit SHA     deploy SHA
-#   deploy/deploy.sh ENV --check          each host's commit and status beside the target
+#   deploy/deploy.sh ENV --check          each host's commit and status beside the target, and
+#                                         a pending narrowing of nono (nono-rollout.sh)
 #   deploy/deploy.sh ENV --this-host      one host's step, from its live kit (bootstrap.sh
 #                                         runs it); with --commit, refuses another commit
 #   ... --rebuild-pack                    also rebuild the smolvm packs, which are
@@ -45,7 +46,7 @@
 #                                         /readyz, the workbench answers, each host's worker
 #                                         checks in, and no row a migration recorded is gone
 #
-# Every step checks first, so a second run changes nothing but a restart.
+# Every step checks first, so a second run changes and restarts nothing.
 # Settings live in $ORTUS_NOVA_HOME/stage0.env, written on the first run (edit it,
 # then run this again). State, tokens and workspaces live in $ORTUS_NOVA_HOME.
 #
@@ -159,6 +160,9 @@ if [[ ${ORTUS_NOVA_KIT_FROM_CHECKOUT:-} != 1 && $ROOT != "$LIVE" ]]; then
 fi
 HEAD_COMMIT=$(git -C "$ROOT" rev-parse -q --verify HEAD 2> /dev/null || true)
 [[ -z $COMMIT || $COMMIT == "$HEAD_COMMIT" ]] || die "the kit at $ROOT holds ${HEAD_COMMIT:0:12}, not ${COMMIT:0:12}"
+# The kit's commit this host ran before, whose nono profile nono may still
+# run (nono-rollout.sh).
+PREV_COMMIT=$(deploy_state_field "$(deploy_state_file)" commit)
 deploy_state_write deploying "$HEAD_COMMIT" "${COMMIT:-$HEAD_COMMIT}"
 # deploy_applied: the deploy applied once every unit whose configuration
 # changed has restarted and runs (unit-restart.sh), the egress gate among
@@ -608,7 +612,17 @@ forge_app_key_ok "$ORTUS_NOVA_GITHUB_APP_KEY" || die "Sortie would not start"
 export ORTUS_NOVA_EGRESS_GATE_PORT
 ORTUS_NOVA_SORTIE_MAX_AGENTS=$(sortie_agent_cap) || die "the Sortie-wide agent cap is wrong ($ENV_FILE)"
 export ORTUS_NOVA_SORTIE_MAX_AGENTS
-ORTUS_NOVA_KIT=$KIT python3 "$ROOT/dev/forge/render.py" "$KIT/WORKFLOW.md" "$ORTUS_NOVA_HOME/sortie/WORKFLOW.md"
+# nono's profile in force and its narrowing (nono-rollout.sh, design D20):
+# the workflow's install is recorded when its content changes; a kit
+# profile that only adds hosts goes in force now, one that drops hosts
+# leaves the union in force and its narrowing pending until Sortie's state
+# shows that every offer carries them.
+# shellcheck source=nono-rollout.sh
+. "$KIT/nono-rollout.sh"
+ORTUS_NOVA_KIT=$KIT python3 "$ROOT/dev/forge/render.py" "$KIT/WORKFLOW.md" "$ORTUS_NOVA_HOME/sortie/WORKFLOW.md.rendered"
+nono_workflow_install "$ORTUS_NOVA_HOME/sortie/WORKFLOW.md.rendered" "$ORTUS_NOVA_HOME/sortie/WORKFLOW.md" \
+  || die "could not install Sortie's workflow"
+nono_stage "$ROOT/control-plane/nono/egress-profile.json" "$PREV_COMMIT" || die "could not put nono's profile in force ($(nono_dir))"
 # The check logs in to Huly, which --no-start leaves as it is: --start
 # checks the workflow before Sortie starts.
 if [[ -z $NO_START ]]; then
@@ -644,6 +658,7 @@ declare_local_name() {
 if [[ -n $NO_START ]]; then
   logs_render "$UNITS"
   declare_local_name
+  nono_hold "--no-start started no Sortie, so none offers the workflow yet: deploy/deploy.sh $ENV_NAME --start starts Sortie, then nono"
   deploy_applied
   say "Installed, nothing started (--no-start): Sortie, the workbench, the front, the worker, the logs and the timers are disabled and stopped, Huly as it was; deploy/deploy.sh $ENV_NAME --start starts them"
   exit 0
@@ -659,20 +674,33 @@ systemctl --user enable -q --now "${ORTUS_NOVA_UNIT_PREFIX}store.timer"
 systemctl --user enable -q --now "${ORTUS_NOVA_UNIT_PREFIX}previews.timer"
 # The supervisor's live-proof requests become jobs (run-live-proofs.sh).
 systemctl --user enable -q --now "${ORTUS_NOVA_UNIT_PREFIX}live-proofs.timer"
-# Sortie restarts at once, whatever runs: it re-adopts each run whose lease a
-# worker still holds (spec store agent-platform/run-supervision); while it
-# restarts, Pomerium and the egress gate answer the workers 503, which they
-# retry. nono, the egress gate, Pomerium and the worker daemon carry the
-# runs, so each restarts only when what it runs changed (unit-restart.sh): a
-# kit change that leaves them as they are cuts no run's egress, stream or
-# machine.
-systemctl --user restart "${ORTUS_NOVA_UNIT_PREFIX}sortie.service"
+# Each unit restarts only when what it runs changed, or when it is not
+# running (unit-restart.sh), so a second deploy of the same commit restarts
+# nothing. Sortie's inputs are everything its unit runs: the binary built
+# above, run-sortie.sh and what it sources or runs, the workflow and the
+# prompt installed beside it, the supervisor's opencode configuration, the
+# settings and secrets run-sortie.sh reads, and its unit. A restarted Sortie
+# re-adopts each run whose lease a worker still holds (spec store
+# agent-platform/run-supervision); while it restarts, Pomerium and the
+# egress gate answer the workers 503, which they retry. nono, the egress
+# gate, Pomerium and the worker daemon carry the runs: a kit change that
+# leaves them as they are cuts no run's egress, stream or machine.
+sortie_inputs=("$ORTUS_NOVA_HOME/bin/sortie" "$KIT/run-sortie.sh" "$KIT/names.sh" "$KIT/notify-channel.sh" "$KIT/anthropic-token.py"
+  "$KIT/supervisor.sh" "$ROOT/dev/huly_project.py" "$ORTUS_NOVA_HOME/sortie/WORKFLOW.md" "$ORTUS_NOVA_HOME/sortie/supervisor.md"
+  "$KIT/supervisor-opencode.json" "$ENV_FILE" "$ORTUS_NOVA_HOME/environment.env" "$ORTUS_NOVA_HOME/path"
+  "$ORTUS_NOVA_HOME/github-token" "$ORTUS_NOVA_HOME/sortie-token" "$ORTUS_NOVA_HOME/supervisor-token" "$ORTUS_NOVA_HOME/notify-tokens"
+  "$ORTUS_NOVA_HOME/notify-credential" "$ORTUS_NOVA_GITHUB_APP_KEY" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}sortie.service")
+restart_changed "${ORTUS_NOVA_UNIT_PREFIX}sortie.service" "${sortie_inputs[@]}"
 # The deploy state lists ortusnova/sortie at the commit of the Sortie that
 # runs now (deploy-state.sh).
 deploy_sortie_ran "$sortie_built"
 for _ in $(seq 60); do curl -sf -o /dev/null "http://127.0.0.1:$ORTUS_NOVA_SORTIE_PORT/readyz" && break; sleep 1; done
+# Sortie runs before nono restarts: nono narrows only once Sortie's state
+# shows the offers carry the hosts it drops, whether Sortie restarted on the
+# workflow or reloaded it by itself; it never waits for a run.
+nono_narrow
 nono_inputs=("$ORTUS_NOVA_HOME/bin/nono" "$KIT/run-nono.sh" "$KIT/egress-credentials.sh" "$KIT/anthropic-token.py"
-  "$ROOT/control-plane/nono/egress-profile.json" "$ORTUS_NOVA_HOME/egress-ca" "$ORTUS_NOVA_HOME/nono-pass" "$ENV_FILE")
+  "$(nono_profile)" "$ORTUS_NOVA_HOME/egress-ca" "$ORTUS_NOVA_HOME/nono-pass" "$ENV_FILE")
 restart_changed "${ORTUS_NOVA_UNIT_PREFIX}nono.service" "${nono_inputs[@]}" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}nono.service"
 # The live-proof nono also runs live-proofs (its source, not its
 # binary, which Go stamps with the kit's commit) on egress-live-proof.json.
@@ -689,7 +717,14 @@ restart_changed "${ORTUS_NOVA_UNIT_PREFIX}egress-gate.service" "$ROOT/control-pl
 restart_changed "${ORTUS_NOVA_UNIT_PREFIX}pomerium.service" "$(pomerium_image)" "$ORTUS_NOVA_CP_HOME/pomerium" "$ORTUS_NOVA_CP_HOME/secrets/cp-pomerium-cert" \
   "$KIT/run-pomerium.sh" "$KIT/front-config.sh" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}pomerium.service"
 restart_worker
-systemctl --user restart "${ORTUS_NOVA_UNIT_PREFIX}workbench.service"
+# The workbench: its backend (source and locked dependencies), its built
+# frontend and prompt, the planning sessions' agent configuration, its run
+# script, the settings and secrets it reads, and its unit.
+restart_changed "${ORTUS_NOVA_UNIT_PREFIX}workbench.service" "$ROOT/workbench/src" "$ROOT/workbench/pyproject.toml" "$ROOT/workbench/uv.lock" \
+  "$ROOT/workbench/prompts" "$ROOT/workbench/frontend/dist" "$ROOT/dev/live/agent-config/opencode/opencode.json" "$KIT/run-workbench.sh" "$KIT/names.sh" \
+  "$ENV_FILE" "$ORTUS_NOVA_HOME/environment.env" "$ORTUS_NOVA_HOME/path" "$ORTUS_NOVA_HOME/plan-repositories" "$ORTUS_NOVA_HOME/sorties" \
+  "$ORTUS_NOVA_HOME/github-token" "$ORTUS_NOVA_HOME/sortie-token" "$ORTUS_NOVA_HOME/workbench-secret" "$ORTUS_NOVA_HOME/workbench-password-hash" \
+  "$ORTUS_NOVA_HOME/notify-credential" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}workbench.service"
 for _ in $(seq 60); do curl -sf -o /dev/null "http://127.0.0.1:$ORTUS_NOVA_WORKBENCH_PORT/api/auth/mode" && break; sleep 1; done
 curl -sf -o /dev/null "http://127.0.0.1:$ORTUS_NOVA_WORKBENCH_PORT/api/auth/mode" || die "the workbench did not start: journalctl --user -u ${ORTUS_NOVA_UNIT_PREFIX}workbench"
 declare_local_name
@@ -697,4 +732,6 @@ for unit in "${ORTUS_NOVA_UNIT_PREFIX}nono" "${ORTUS_NOVA_UNIT_PREFIX}nono-live-
   systemctl --user is-active -q "$unit.service" || die "$unit did not start: journalctl --user -u $unit"
 done
 deploy_applied
+pending=$(nono_pending)
+[[ -z $pending ]] || say "$pending; deploy/deploy.sh $ENV_NAME --check reports it, and deploy/deploy.sh $ENV_NAME again narrows nono once it holds"
 say "Ready: workbench http://127.0.0.1:$ORTUS_NOVA_WORKBENCH_PORT (password in $ORTUS_NOVA_HOME/workbench-password), Sortie 127.0.0.1:$ORTUS_NOVA_SORTIE_PORT, Huly $ORTUS_NOVA_HULY_URL/workbench/$ORTUS_NOVA_HULY_WORKSPACE/tracker, Pomerium $ORTUS_NOVA_CP_PUBLIC_URL for $(front_workers | wc -l) worker(s), p1's own and each worker host's (deploy/worker-host.sh list)"

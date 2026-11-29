@@ -33,7 +33,7 @@ the control host (design D3):
 ```sh
 deploy/deploy.sh dev                   # deploy this checkout's commit to every host of dev
 deploy/deploy.sh dev --commit SHA      # deploy SHA
-deploy/deploy.sh dev --check           # each host's running commit and status beside the target
+deploy/deploy.sh dev --check           # each host's running commit and status beside the target, and a pending narrowing of nono; non-zero unless all match
 deploy/deploy.sh dev --update-sortie   # also move the control host's Sortie checkout to origin/plan-bench first
 deploy/deploy.sh dev --migrate-stage0  # migrate each host still under its stage-0 names first (below)
 deploy/deploy.sh dev --no-start        # install every host's files and units, and start, enable and restart nothing
@@ -45,7 +45,10 @@ runs, units and files, and leaves every `ortus-nova-dev-*` unit disabled
 and stopped: no Sortie, workbench, worker daemon, Pomerium, egress gate,
 nono, logs unit or timer, and Huly as it is (not started, its project not
 prepared). Each host's deploy state then says `"started": "no"`, and
-`--check` reports `installed, nothing started` and fails. `--start` is the
+`--check` reports `installed, nothing started` and fails; a narrowing of
+nono that the commit brings stays pending, since no Sortie offers its
+workflow yet ([A deploy never drains](#a-deploy-never-drains)), and
+`--start` starts Sortie before nono. `--start` is the
 push without it, which enables and starts what it installs, followed, host
 by host, by the checks a start needs: Sortie answers `/readyz` and the
 workbench answers on the control host, no row of an append-only table that
@@ -94,6 +97,8 @@ deploy/test-migrate-stage0.sh     # check the migration from the stage-0 names, 
 deploy/test-dev-host-apply.sh     # check the dev-host apply, with no drain, and the deploy state it writes
 deploy/test-logs.sh               # check the log files' install, follower and rotation, with stubs
 deploy/test-unit-restart.sh       # check that nono, the egress gate, Pomerium and the worker daemon restart only when what they run changed
+deploy/test-nono-rollout.sh       # check that a deploy narrows nono only once Sortie's offers carry the hosts it drops, and needs no homelab checkout, against a stubbed Sortie
+deploy/test-sortie-reload.sh      # check that the pinned Sortie's state API shows a workflow reload, and not a failed one
 deploy/test-worker-restart.sh     # check that a test-only change under worker-daemon/ leaves the daemon running and a code change restarts it
 deploy/test-worker.sh             # check the workers' configuration and the retired Sortie
 deploy/test-front.sh              # check Pomerium's and the egress gate's units on p1, with stubs
@@ -251,8 +256,9 @@ by the same Sortie, like any other.
   (`pack/claude-settings.json`). Sortie refuses consent on unattended runs,
   so a prompt would hold the run until acp-broker's 10-minute timeout.
 - **Web search.** opencode's `websearch` uses Firecrawl's keyless MCP
-  (`websearch.provider` in `pack/opencode.json`), so `control-plane/nono/egress-profile.json`
-  allows `mcp.firecrawl.dev` and no credential is bound. With no provider set,
+  (`websearch.provider` in `pack/opencode.json`), so `WORKFLOW.md` declares
+  `mcp.firecrawl.dev` among the harness's hosts (`environment.remote.egress`),
+  which every job's machine reaches directly, and no credential is bound. With no provider set,
   opencode asks the user to pick one on the first search, and Sortie
   refuses that prompt.
 - **What the agent reads.** The VM has no copy of the spec store and no
@@ -447,7 +453,7 @@ and has one tool, the shell.
 - **Pause it.** `deploy/supervisor.sh dev pause [why]` stops its running
   session and starts no new one; the triggers wait. `deploy/supervisor.sh
   resume` starts a session at once for what waited. Sortie forgets a pause
-  when it restarts, as on each deploy, so the kit records yours in
+  when it restarts, as on a deploy that changes what it runs, so the kit records yours in
   `$ORTUS_NOVA_HOME/supervisor.paused` and the Sortie unit pauses it again after
   each start, until you resume it. Pausing dispatch does not pause the
   supervisor, and pausing the supervisor does not pause dispatch.
@@ -458,7 +464,7 @@ Some acceptance criteria need a live run that the story's own machine
 cannot do: a host its egress refuses, a sandbox, another repository (spec
 store `agent-platform/run-supervision`, "A live criterion a story's machine
 cannot run becomes a live-proof job"). For example, homelab's full vm chain
-needs Let's Encrypt staging, which `control-plane/nono/egress-profile.json` does not allow. The
+needs Let's Encrypt staging, which a story's own job does not reach. The
 review records such a criterion `live-proof` in `.sortie/criteria.json`
 and names it after `live proof needed:`; Sortie then does not merge the
 pull request and comments the criterion on the story. The supervisor
@@ -501,8 +507,8 @@ machine could not run it as its `evidence`. Every minute
 - **The egress.** While the job runs, its identifier is in
   `$ORTUS_NOVA_HOME/live-proofs/active`, and the egress gate sends its CONNECTs to the
   live-proof nono (`ortus-nova-dev-nono-live-proof`, `run-nono.sh live-proof`,
-  on `ORTUS_NOVA_NONO_LIVE_PROOF_PORT`, default 7691). That nono runs the kit's
-  profile, with its credentials, plus the hosts in `egress-live-proof.json`
+  on `ORTUS_NOVA_NONO_LIVE_PROOF_PORT`, default 7691). That nono runs nono's
+  profile in force, with its credentials, plus only the hosts in `egress-live-proof.json`
   (`live-proofs profile` renders it into
   `$ORTUS_NOVA_HOME/egress-profile-live-proof.json`). Add a host a live chain
   needs to that file, not to `control-plane/nono/egress-profile.json`. The
@@ -604,22 +610,37 @@ job profile `nested`:
 
 ## A deploy never drains
 
-A deploy restarts Sortie at once and applies the kit's change at once (spec
-store `agent-platform/run-supervision`, "A Sortie restart interrupts no run,
-and a deploy never drains"): it pauses no dispatch and waits for no run.
-Sortie, on start, re-adopts each run whose lease a worker still holds and
+A deploy applies the kit's change at once (spec store
+`agent-platform/run-supervision`, "A Sortie restart interrupts no run, and a
+deploy never drains"): it pauses no dispatch and waits for no run. Sortie,
+on start, re-adopts each run whose lease a worker still holds and
 follows it to its end, its handoff, review and merge included; a run whose
 worker stopped meanwhile loses its lease and is retried, as for any lost
 lease. On a busy p1 running 2 stories with 9 waiting, a kit merge applies
 within the minute, the 2 go on, and the 9 are dispatched as slots free.
 
-nono, the egress gate, Pomerium and the worker daemon carry the runs (their egress, their
-stream, their machines), so `deploy.sh` restarts each only when what it runs
-changed, when it is not running, or when it runs with no record of what it
-runs, as a unit an earlier kit left running on its own configuration
-(ONS-123) (`unit-restart.sh`; the digest each started with is in
-`$ORTUS_NOVA_HOME/started/`, written once the unit runs after its restart):
-nono for its binary, scripts, profile, egress CA, pass,
+`deploy.sh` restarts each unit only when what it runs changed, when it is
+not running, or when it runs with no record of what it runs, as a unit an
+earlier kit left running on its own configuration (ONS-123)
+(`unit-restart.sh`; the digest each started with is in
+`$ORTUS_NOVA_HOME/started/`, written once the unit runs after its restart),
+so a second `deploy.sh dev` of the same commit restarts nothing. Sortie
+restarts for the `sortie` binary the deploy built, `run-sortie.sh` and
+what it sources or runs (`names.sh`, `notify-channel.sh`,
+`anthropic-token.py`, `supervisor.sh`, `dev/huly_project.py`), the
+rendered `WORKFLOW.md` and `supervisor.md` beside it,
+`supervisor-opencode.json`, `host.env`, `environment.env`, the recorded
+`PATH`, the tokens and keys it reads (`github-token`, `sortie-token`,
+`supervisor-token`, `notify-tokens/`, `notify-credential`, the GitHub App's
+key) or its unit. The Claude token is none of these: Sortie reads it again
+at each launch. The workbench restarts for its backend (`workbench/src`,
+`pyproject.toml`, `uv.lock`), its built frontend (`frontend/dist`) and
+prompts, the planning sessions' agent configuration, `run-workbench.sh`,
+`host.env`, `environment.env`, the recorded `PATH`, `plan-repositories`,
+`sorties/`, its tokens and secrets or its unit.
+nono, the egress gate, Pomerium and the worker daemon carry the runs (their
+egress, their stream, their machines), so a kit change that leaves them as
+they are cuts no run's egress, stream or machine: nono for its binary, scripts, profile, egress CA, pass,
 `host.env` or unit (the live-proof nono also for `egress-live-proof.json`
 and `live-proofs/`); the egress gate for its source and `control-plane/go.mod`,
 its script, `host.env`, the control token, nono's pass, the previews'
@@ -638,6 +659,59 @@ and Sortie keeps their runs (worker-daemon's operator guide, "A restart
 of the daemon ends no job either"). A credential `gh auth token` gives nono
 changes none of these: `systemctl --user restart ortus-nova-dev-nono` picks
 it up.
+
+**A deploy narrows nono only after the offers carry the hosts it drops**
+(spec store `credential-egress`, design D20; `nono-rollout.sh`). A job's
+offer is made when it is dispatched, from the workflow Sortie had loaded
+then, and the job keeps it to its end, across Sortie's restarts. A host
+that leaves nono's profile for the offer's policy, as the harness's hosts
+did, is reached directly only by a job whose offer has it: ONS-122,
+dispatched 4 s before Sortie loaded the workflow that offered the harness's
+hosts, reached them through nono only, which was already cut. So nono runs
+the profile in force, `$ORTUS_NOVA_HOME/nono/egress-profile.json`, never
+the kit's `control-plane/nono/egress-profile.json` itself:
+
+1. `deploy.sh` installs Sortie's rendered workflow and records when its
+   content last changed (`$ORTUS_NOVA_HOME/nono/workflow-installed`).
+2. A kit profile that only adds hosts, or changes none, goes in force at
+   once, as does an earlier commit's wider one.
+3. One that removes hosts waits in `nono/egress-profile.next.json`: the
+   profile in force is the union of the one nono runs (and of the profile
+   of the commit the host ran before, which an earlier kit ran from its
+   checkout) and the kit's, and the narrowing is pending.
+4. After Sortie restarts, when what it runs changed (the workflow among
+   it; `--start` starts it before nono), or else after it reloaded the
+   workflow by itself, the step reads
+   Sortie's state API, waiting at most 30 s for its next poll and never
+   for a run, and narrows nono only when `health.workflow` passes with
+   `last_success_at` at or after the workflow's install (a failed reload
+   leaves it, `test-sortie-reload.sh`), Sortie has polled since that
+   install and since its `started_at` (it re-adopts the runs it restored
+   before its first poll), and no running or queued attempt was
+   dispatched before the install. Then the kit's profile goes in force,
+   and both nonos restart onto it.
+5. Otherwise the deploy succeeds and nono keeps the union. The host's
+   deploy state names the pending narrowing and its reason
+   (`pending_narrowing`, from `$ORTUS_NOVA_HOME/nono/pending`), the push's
+   outcome says it, and `deploy.sh dev --check` reports it and exits
+   non-zero:
+
+   ```
+   p1: nono's narrowing to the kit's profile is pending, and nono keeps *.githubusercontent.com ... registry.npmjs.org: ONS-122, dispatched 2026-11-05T09:59:56Z, runs with an offer from before the workflow installed at 2026-11-05T10:00:00.1Z (deploy/deploy.sh dev again narrows nono once it holds)
+   ```
+
+   A later `deploy.sh dev` of the same commit narrows nono once the
+   condition holds; a second one then restarts no nono. `--no-start`
+   leaves the narrowing pending, and its reason says so.
+
+`test-nono-rollout.sh` runs the control host's step against a stubbed
+Sortie for each case: a job dispatched 4 s before the install, beside one
+dispatched after it; a failed reload; a Sortie that has not polled; a
+queued attempt; nothing running; `--no-start`, then `--start`; and an
+earlier commit. It also checks that a second deploy of the same commit
+restarts neither Sortie nor the workbench, that a changed workflow or
+Sortie binary restarts Sortie, and that a changed workbench build restarts
+the workbench.
 
 - **Deploys.** `deploy.sh dev` on the control host deploys every host at
   once, whatever runs; its output shows each host's step and outcome.
@@ -843,7 +917,7 @@ user units in front of its own Sortie rather than the whole compose project.
 | --- | --- |
 | Pomerium | unit `ortus-nova-dev-pomerium` (`run-pomerium.sh`): the image `control-plane/compose.yaml` pins by digest, under rootless podman on the host's network, on the port of `ORTUS_NOVA_CP_PUBLIC_URL` (default `https://<p1's FQDN>:8443`, written to `host.env` on the first run; its host must resolve to p1 on every worker host, and p1's firewall must admit the port from each of them). Its configuration, `$ORTUS_NOVA_HOME/control-plane/pomerium/config.yaml`, is rendered by `cpctl` from the worker list; its certificate and key enter its container as podman secrets |
 | Egress gate | unit `ortus-nova-dev-egress-gate` (`run-egress-gate.sh`), `$ORTUS_NOVA_HOME/bin/cp-egress` built from `control-plane/cmd/cp-egress`, on `127.0.0.1:7692` (`ORTUS_NOVA_EGRESS_GATE_PORT`), behind Pomerium's egress route |
-| nono | unit `ortus-nova-dev-nono`, `nono proxy` on `127.0.0.1:7690` (`ORTUS_NOVA_NONO_PORT`), with the control plane's `control-plane/nono/egress-profile.json`, the compose project's too. nono is pinned by the SHA-256 of its release archive in `nono-version.sh`; `deploy.sh` installs it into `$ORTUS_NOVA_HOME/bin` and refuses any other archive. `make check-latest` fails once a newer stable release is out |
+| nono | unit `ortus-nova-dev-nono`, `nono proxy` on `127.0.0.1:7690` (`ORTUS_NOVA_NONO_PORT`), on the profile in force, `$ORTUS_NOVA_HOME/nono/egress-profile.json`: the control plane's `control-plane/nono/egress-profile.json` (the compose project's too), the credential hosts alone, once no narrowing is pending ([A deploy never drains](#a-deploy-never-drains)). nono is pinned by the SHA-256 of its release archive in `nono-version.sh`; `deploy.sh` installs it into `$ORTUS_NOVA_HOME/bin` and refuses any other archive. `make check-latest` fails once a newer stable release is out |
 | Live-proof nono | unit `ortus-nova-dev-nono-live-proof` on `127.0.0.1:7691` (`ORTUS_NOVA_NONO_LIVE_PROOF_PORT`); see [Live proofs](#live-proofs) |
 | Workers | `$ORTUS_NOVA_HOME/control-plane/workers.json`, each worker's certificate fingerprint and routes; `deploy/worker-host.sh dev list` |
 
@@ -870,18 +944,46 @@ What a worker's request meets:
   Sortie's `POST /api/v1/tokens/introspect` (with the control token) about
   it and admits it only when it is live and granted for egress; anything
   else gets `407` and never reaches nono. While Sortie cannot answer, as
-  while it restarts, the gate answers `503`, which the worker retries. An
-  admitted `CONNECT` goes through nono, which allows only the hosts in
-  `control-plane/nono/egress-profile.json`, the one list of the hosts a
-  job of any repository may reach, with the forge's and those of the
-  credentials nono holds (`workflow/profile_test.go` checks it holds each
-  credential `WORKFLOW.md` binds). The remote kind takes no `allow_hosts`,
-  so the workflow has none; add a host a chain needs to that profile. For
-  a credential's host nono intercepts TLS with the kit's egress CA and
-  replaces the placeholder Sortie gives the machine
-  (`sortie-credential-<name>`) with the credential. A refusal is recorded
-  in the gate's journal with the worker, job, attempt and host:
-  `msg="egress refused" worker=taichi job=ONS-7 attempt=1 host=pastebin.com:443 status=403`.
+  while it restarts, the gate answers `503`, which the worker retries.
+- **Which host goes where** (spec store `credential-egress`, design D19).
+  A job's hosts go three ways:
+  - *Direct hosts*, from the offer's policy (`run.egress`): the harness's
+    hosts, declared once in `WORKFLOW.md` under
+    `environment.remote.egress`, each with its reason (opencode's models,
+    npm, GitHub's downloads, Firecrawl's search), and the repository's
+    own, from its `.sortie/egress.yaml` on its base branch, which Sortie
+    reads and the kit never does (this repository's is
+    [`.sortie/egress.yaml`](../.sortie/egress.yaml); homelab's is
+    homelab's). The job's machine reaches each directly, under the
+    worker's filter, never through nono. Add a host one repository's jobs
+    need to that repository's file, and one the agent harness needs in
+    every job to `environment.remote.egress`; the kit holds no host only
+    one repository's jobs need (`workflow/kit_hosts_test.go`).
+  - *Credential hosts*, through the egress flow to the shared nono:
+    `control-plane/nono/egress-profile.json` allows exactly the hosts of
+    the credentials `WORKFLOW.md` binds and nono holds, `api.anthropic.com`
+    (`anthropic`) today, and no other (`workflow/profile_test.go`). For
+    them nono intercepts TLS with the kit's egress CA and replaces the
+    placeholder Sortie gives the machine (`sortie-credential-<name>`) with
+    the credential. The worker keeps them on the egress flow even when a
+    policy names them.
+  - *GitHub*, through the egress flow to the attempt's own nono (below):
+    the shared nono allows neither `github.com` nor `api.github.com`, and
+    the worker keeps both off the direct path.
+  - *Refusals.* A host the offer's policy does not allow directly is
+    refused by the worker's filter, and the worker daemon keeps the
+    machine's refusals in `state_dir/refusals/<job>/<attempt>.json` (the
+    [worker daemon's operator guide](../worker-daemon/docs/operator-guide.md),
+    "The machine's network"). A request through the egress flow to a host
+    nono does not allow, a harness or repository host among them, or
+    GitHub for an attempt the gate holds no tokens for, is refused by nono
+    and recorded in the egress gate's journal with the worker, job,
+    attempt and host:
+    `msg="egress refused" worker=taichi job=ONS-7 attempt=1 host=registry.npmjs.org:443 status=403`.
+
+  The remote kind takes no `allow_hosts`, so the workflow has none. A
+  change that moves hosts out of nono's profile narrows nono only once the
+  offers carry them ([A deploy never drains](#a-deploy-never-drains)).
 - **GitHub, per attempt.** Sortie mints each attempt's GitHub tokens, one
   per owner its repository's `.sortie/forge.yaml` names within the
   workflow's `forge_ceiling`, from the App `ortus-nova-build-jobs`
@@ -1010,8 +1112,10 @@ gate's scenarios against a fake Sortie, with a stand-in for nono, and
 `make -C control-plane live-test` every scenario of
 `agent-platform/control-plane` against the real Pomerium. `make -C
 deploy test-live` runs the nono scenarios on p1 through the egress
-gate against the pinned nono, the credentials on p1, `api.anthropic.com`
-and `mcp.firecrawl.dev`, on ports of its own.
+gate against the pinned nono and the credentials on p1, on ports of its
+own: `api.anthropic.com` is served through its placeholder, and nono
+refuses `mcp.firecrawl.dev` and every other host, each refusal in the
+gate's journal with the job, the attempt and the host.
 
 ## The operator's channel
 
@@ -1148,6 +1252,7 @@ machines (spec store `run-homelab-through-sortie`, design D5-D12):
 | Machine | what the job requires (WORKFLOW.md): 8 vCPU, 20 GiB, a 60 GiB disk, nested KVM; and homelab's guest kernel (`lib_dir`, `SMOLVM_LIB_DIR`) |
 | Shared folders | read-only, `~/.cache/homelab-sources`; read-write, `~/.cache/homelab-vmhost`, homelab's uv cache and its Go cache (one folder); per job, `~/.local/state/homelab/sortie-recorder/<job>`, the flight recorder's folder, which stays after the machine is gone; read-only, `~/.local/state/homelab/open-issues` at the same path in the guest (`/home/builder/.local/state/homelab/open-issues`), the open-issue evidence `python3 -m homelab.open_issues capture` keeps on the host, so a job reads the evidence a row of homelab's `docs/open-issues.md` names. A job's own captures go to its recorder folder (`HOMELAB_STATE_HOME=/var/log/homelab-recorder`); the setup gives `~/.local/state` back to `builder`, since the read-only mount leaves its parents to root. Six, beside the daemon's share: on taichi a machine with 8 started (smolvm 1.32.4, nested, 2026-11-04), so one stays spare |
 | vm key | copied alone into `$ORTUS_NOVA_HOME/inputs/vm-age`; reaches every command in the machine as `HOMELAB_VM_AGE_KEY` (`env_files`), never logged |
+| Egress | not the kit's: a homelab job reaches the harness's hosts and the hosts homelab declares in its own `.sortie/egress.yaml`, which Sortie reads from homelab's base branch and puts in the job's offer. The kit reads no egress list from the checkout or `ORTUS_NOVA_HOMELAB_SRC`, and holds none of homelab's hosts ([Worker hosts (p1)](#worker-hosts-p1)); the control host's step needs no homelab checkout (`test-nono-rollout.sh`) |
 | Setup | what the homelab workflow's hooks did, before the agent starts: the vm key where sops looks, `guest-start.sh` (the flight recorder, and swap at `/storage/swapfile`), and `scripts/vmhost/prepare.sh` |
 
 The recorder folders stay until you delete them:

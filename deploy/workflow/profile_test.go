@@ -10,8 +10,10 @@ import (
 	"testing"
 )
 
-// The hosts of the forge credential nono holds besides those the
-// workflow binds: git over HTTPS and the API.
+// GitHub's hosts, git over HTTPS and the API: the egress gate sends an
+// attempt's requests to them to the nono it runs for that attempt
+// (forge_gate), and the worker daemon keeps them off the direct path. The
+// shared nono neither holds a credential for them nor allows them.
 var forgeHosts = []string{"github.com", "api.github.com"}
 
 type egressProfile struct {
@@ -39,9 +41,7 @@ func readProfile(t *testing.T) egressProfile {
 }
 
 // workflowCredentials reads the hosts of each credential p1's workflow
-// binds, from WORKFLOW.md's environment.remote. The hosts a job may reach
-// are nono's alone (control-plane/nono/egress-profile.json): the remote kind takes no
-// allow_hosts.
+// binds, from WORKFLOW.md's environment.remote.credentials.
 func workflowCredentials(t *testing.T) (creds map[string][]string) {
 	t.Helper()
 	b, err := os.ReadFile("../WORKFLOW.md")
@@ -72,10 +72,29 @@ func workflowCredentials(t *testing.T) (creds map[string][]string) {
 	return creds
 }
 
-// nono allows a job only exact hosts and *.domain patterns, among them the
-// forge's and those of the credentials it holds, and holds each credential
-// the workflow binds, for its hosts, read from its process environment
-// (run-nono.sh on p1, the podman secrets in the compose project).
+// credentialHosts is every host of the credentials the workflow binds,
+// sorted, each once.
+func credentialHosts(creds map[string][]string) []string {
+	var hosts []string
+	for _, hs := range creds {
+		for _, h := range hs {
+			if !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	slices.Sort(hosts)
+	return hosts
+}
+
+// credential-egress#nono serves only the credential hosts: nono's profile
+// allows exactly the hosts of the credentials the workflow binds and nono
+// holds (today api.anthropic.com, for anthropic, its only credential), and
+// neither of GitHub's; it holds each credential the workflow binds, for its
+// hosts, read from its process environment (run-nono.sh on p1, the podman
+// secrets in the compose project), and no credential the workflow does not
+// bind. Every other host a job reaches is in its offer's policy, which the
+// worker allows directly.
 func TestEgressProfileFollowsTheWorkflow(t *testing.T) {
 	p := readProfile(t)
 	creds := workflowCredentials(t)
@@ -85,13 +104,14 @@ func TestEgressProfileFollowsTheWorkflow(t *testing.T) {
 			t.Errorf("nono allows %q, which is neither a host nor a *.domain pattern", h)
 		}
 	}
-	want := slices.Clone(forgeHosts)
-	for _, hs := range creds {
-		want = append(want, hs...)
+	allowed := slices.Clone(p.Network.AllowDomain)
+	slices.Sort(allowed)
+	if want := credentialHosts(creds); !slices.Equal(allowed, want) {
+		t.Errorf("nono allows %q, want exactly the hosts of the credentials it holds %q", allowed, want)
 	}
-	for _, h := range want {
-		if !slices.Contains(p.Network.AllowDomain, h) {
-			t.Errorf("nono does not allow %s, a host of a credential it holds", h)
+	for _, h := range forgeHosts {
+		if slices.Contains(p.Network.AllowDomain, h) {
+			t.Errorf("nono allows %s: GitHub goes through the attempt's nono, never the shared one", h)
 		}
 	}
 	for name, hs := range creds {
@@ -106,12 +126,20 @@ func TestEgressProfileFollowsTheWorkflow(t *testing.T) {
 		}
 	}
 	for name, c := range p.Network.CustomCredentials {
+		if _, ok := creds[name]; !ok {
+			t.Errorf("nono holds %s, which the workflow binds no placeholder for", name)
+		}
 		if !strings.HasPrefix(c.CredentialKey, "env://CP_EGRESS_") {
 			t.Errorf("%s reads its credential from %q, not from the environment run-nono.sh and the compose project give nono", name, c.CredentialKey)
 		}
 		u, _ := url.Parse(c.Upstream)
 		if !slices.Contains(p.Network.AllowDomain, u.Hostname()) {
 			t.Errorf("%s's host %s is not allowed", name, u.Hostname())
+		}
+	}
+	for _, name := range p.Network.Credentials {
+		if _, ok := p.Network.CustomCredentials[name]; !ok {
+			t.Errorf("nono lists %s among its credentials but has no route for it", name)
 		}
 	}
 }

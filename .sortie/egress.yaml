@@ -1,0 +1,15 @@
+# The hosts this repository's builds and tests reach (make test, make lint,
+# make check-latest), besides the agent harness's (deploy/WORKFLOW.md,
+# environment.remote.egress) and the credential hosts nono serves. Sortie
+# reads this file from the base branch and puts it in each job's offer
+# (run.egress.repository); the worker allows each host directly. GitHub
+# (github.com, api.github.com) is not here: it goes through the attempt's
+# own nono, with the tokens of .sortie/forge.yaml. Format: Sortie's
+# docs/egress.schema.json (deploy/workflow/egress_test.go checks it).
+version: 1
+hosts:
+  - {host: proxy.golang.org, reason: "go downloads the modules of every Go component, and the toolchain go.work names"}
+  - {host: sum.golang.org, reason: "go checks each module it downloads against the checksum database"}
+  - {host: pypi.org, reason: "uv resolves the workbench's Python packages (workbench/uv.lock)"}
+  - {host: files.pythonhosted.org, reason: "uv downloads the workbench's Python packages"}
+  - {host: deb.debian.org, reason: "apt installs chromium, which the review of a ui story (the workbench's) drives on its preview, and the tools the kit's tests need, such as shellcheck"}

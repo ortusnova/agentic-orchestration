@@ -87,8 +87,8 @@ func newForgeHarness(t *testing.T) *forgeHarness {
 	t.Helper()
 	fh := &forgeHarness{dir: filepath.Join(t.TempDir(), "forge"), nonos: map[string]*forgeNono{}}
 	fh.harness = newHarnessWith(t, func(h *harness, cfg *Config) {
-		h.nono.allow("api.github.com:443")
-		h.nono.allow("github.com:443")
+		// The shared nono on the kit's profile: neither of GitHub's hosts.
+		h.nono.allowProfile(t, kitProfile)
 		cfg.ForgeTokens = &ForgeTokens{Nono: "nono", CACert: "ca.crt", CAKey: "ca.key", Dir: fh.dir, Capture: []string{"cp-egress", CredentialCommand}}
 	})
 	fh.g.forge.start = fh.start
@@ -188,12 +188,16 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 		{"ONS-8 briancappello on the API", eight, "https://api.github.com/repos/briancappello/personal-site/issues", "briancappello", "Bearer ghs_eight_brian"},
 		{"ONS-8 an organization", eight, "https://api.github.com/orgs/ortusnova/repos", "ortusnova", "Bearer ghs_eight_ortusnova"},
 		{"ONS-8 briancappello on git", eight, "https://github.com/briancappello/personal-site.git/info/refs", "briancappello", basicOf("ghs_eight_brian")},
-		{"ONS-9 is not registered", nine, "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova", "Bearer sortie-credential-github-ortusnova"},
 	} {
 		st, got := fh.get(c.token, c.url, c.owner)
 		if st != http.StatusOK || got != c.want {
 			t.Errorf("%s: %d %q, want 200 %q", c.name, st, got, c.want)
 		}
+	}
+	// ONS-9 is not registered: its GitHub request goes to the shared nono,
+	// which refuses it.
+	if st := fh.connect("api.github.com:443", "Bearer "+nine); st != http.StatusForbidden {
+		t.Errorf("ONS-9, not registered, on the API: %d, want the shared nono's 403", st)
 	}
 	// Two owners and a path that names neither: no token at all.
 	if st, got := fh.get(eight, "https://api.github.com/graphql", "ortusnova"); st != http.StatusServiceUnavailable {
@@ -210,7 +214,7 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 	for _, want := range []string{
 		`msg="egress tunnel" worker=p1 job=ONS-7 attempt=1 host=api.github.com:443 profile=forge-tokens`,
 		`msg="egress tunnel" worker=p1 job=ONS-8 attempt=1 host=github.com:443 profile=forge-tokens`,
-		`msg="egress tunnel" worker=p1 job=ONS-9 attempt=1 host=api.github.com:443` + "\n",
+		`msg="egress refused" worker=p1 job=ONS-9 attempt=1 host=api.github.com:443 status=403`,
 		`msg="GitHub tokens registered" job=ONS-8 attempt=1 owners=briancappello,ortusnova`,
 	} {
 		if !strings.Contains(log, want) {
@@ -219,6 +223,42 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 	}
 	if strings.Contains(log, "ghs_") {
 		t.Errorf("the gate logged a token:\n%s", log)
+	}
+}
+
+// credential-egress#nono serves only the credential hosts, scenario GitHub
+// without the attempt's tokens: the shared nono's profile, narrowed to the
+// credential hosts (../../nono/egress-profile.json), refuses github.com and
+// api.github.com for an attempt for which the gate holds no tokens, so no
+// token is added to its request, and the gate's journal records the
+// worker, the job, the attempt and the host; a registered attempt still
+// gets its own tokens, from its own nono.
+func TestGitHubWithoutTheAttemptsTokensIsRefused(t *testing.T) {
+	fh := newForgeHarness(t)
+	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven"})
+	seven, nine := fh.sortie.mint("ONS-7", Flow), fh.sortie.mint("ONS-9", Flow)
+	for _, host := range []string{"api.github.com", "github.com"} {
+		if st := fh.connect(host+":443", "Bearer "+nine); st != http.StatusForbidden {
+			t.Errorf("ONS-9, which the gate holds no tokens for, on %s: %d, want the shared nono's 403", host, st)
+		}
+		want := `msg="egress refused" worker=p1 job=ONS-9 attempt=1 host=` + host + `:443 status=403 reason="nono refused"`
+		if !strings.Contains(fh.log.String(), want) {
+			t.Errorf("the refusal is not in the gate's journal; want %s in:\n%s", want, fh.log)
+		}
+	}
+	if _, ok := fh.nonos["ONS-9#1"]; ok {
+		t.Error("the gate started a nono for ONS-9, which it holds no tokens for")
+	}
+	for _, c := range []struct{ url, want string }{
+		{"https://api.github.com/repos/ortusnova/agentic-orchestration/pulls", "Bearer ghs_seven"},
+		{"https://github.com/ortusnova/agentic-orchestration.git/info/refs", basicOf("ghs_seven")},
+	} {
+		if st, got := fh.get(seven, c.url, "ortusnova"); st != http.StatusOK || got != c.want {
+			t.Errorf("ONS-7, registered, %s: %d %q, want 200 %q", c.url, st, got, c.want)
+		}
+	}
+	if strings.Contains(fh.log.String(), "ghs_") {
+		t.Errorf("the gate logged a token:\n%s", fh.log)
 	}
 }
 
@@ -245,8 +285,8 @@ func TestARefreshReachesTheNextRequest(t *testing.T) {
 
 // agent-platform/forge-tokens#The egress gate replaces an attempt's
 // placeholders with that attempt's tokens, scenario After the attempt:
-// nothing of the attempt is left on disk, and its placeholder goes to the
-// shared nono unreplaced.
+// nothing of the attempt is left on disk, and its GitHub request goes to
+// the shared nono, which refuses it.
 func TestUnregisteringLeavesNothing(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven", "briancappello": "ghs_brian"})
@@ -269,8 +309,8 @@ func TestUnregisteringLeavesNothing(t *testing.T) {
 	if _, err := net.Dial("tcp", fh.nonos["ONS-7#1"].l.Addr().String()); err == nil {
 		t.Error("ONS-7's nono still listens")
 	}
-	if _, got := fh.get(fh.sortie.mint("ONS-7", Flow), "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer sortie-credential-github-ortusnova" {
-		t.Errorf("after the attempt: %q, want the placeholder unreplaced", got)
+	if st := fh.connect("api.github.com:443", "Bearer "+fh.sortie.mint("ONS-7", Flow)); st != http.StatusForbidden {
+		t.Errorf("after the attempt: %d, want the shared nono's 403", st)
 	}
 	if _, got := fh.get(fh.sortie.mint("ONS-8", Flow), "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer ghs_eight" {
 		t.Errorf("ONS-8 after ONS-7's end: %q", got)

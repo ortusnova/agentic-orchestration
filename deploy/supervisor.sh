@@ -25,7 +25,7 @@
 #   deploy/supervisor.sh resume          start it again, at once, for
 #                                            the triggers that waited
 #
-# Sortie keeps a pause in memory only, so a restart (each deploy) would
+# Sortie keeps a pause in memory only, so a restart (a deploy that changes what it runs) would
 # clear it: $ORTUS_NOVA_HOME/supervisor.paused records the operator's pause, and
 # ortus-nova-<env>-sortie.service pauses each restarted Sortie again
 # (`supervisor.sh repause`) until the operator resumes it.

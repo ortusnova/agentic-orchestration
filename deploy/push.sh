@@ -10,7 +10,9 @@
 #                              print every host's outcome, and fail unless
 #                              every host succeeded
 #   push_check COMMIT          print each host's running commit and status
-#                              beside COMMIT; fail when any host differs
+#                              beside COMMIT, and a pending narrowing of
+#                              nono (nono-rollout.sh); fail when any host
+#                              differs or has one
 #   push_commit [COMMIT]       the commit to deploy: COMMIT, else this
 #                              checkout's; refuses one no branch of origin holds
 #
@@ -194,7 +196,7 @@ push_names() {
 }
 
 push_deploy() {
-  local commit=$1 origin host rc outcome state stopped='' out=() failed=0 migrating='' no_start='' was_stage0 since why
+  local commit=$1 origin host rc outcome state stopped='' out=() failed=0 migrating='' no_start='' was_stage0 since why pending
   shift
   [[ " $* " == *" --migrate-stage0 "* ]] && migrating=1
   [[ " $* " == *" --no-start "* ]] && no_start=1
@@ -234,6 +236,8 @@ push_deploy() {
       outcome="$host: installed at ${commit:0:12}, nothing started"
     elif (( rc == 0 )); then
       outcome="$host: succeeded at ${commit:0:12}"
+      pending=$(deploy_state_field <(printf '%s\n' "$state") pending_narrowing)
+      [[ -z $pending ]] || outcome+="; $pending (deploy/deploy.sh $ENV_NAME again narrows nono once it holds)"
     else
       outcome="$host: failed: $(deploy_state_field <(printf '%s\n' "$state") error)"
       [[ -n $state ]] || outcome="$host: failed: unreachable or no deploy state (exit $rc)"
@@ -249,7 +253,7 @@ push_deploy() {
 }
 
 push_check() {
-  local commit=$1 host state running status names differs=0
+  local commit=$1 host state running status names pending differs=0
   for host in $(push_hosts); do
     state=''
     push_state "$host" > "$ORTUS_NOVA_HOME/.check-state" 2> /dev/null && state=$(cat "$ORTUS_NOVA_HOME/.check-state")
@@ -269,6 +273,11 @@ push_check() {
       echo "$host: at ${commit:0:12}, $status$names"
     else
       echo "$host: at ${running:0:12}, $status$names (target ${commit:0:12})"
+      differs=1
+    fi
+    pending=$(deploy_state_field <(printf '%s\n' "$state") pending_narrowing)
+    if [[ -n $pending ]]; then
+      echo "$host: $pending (deploy/deploy.sh $ENV_NAME again narrows nono once it holds)"
       differs=1
     fi
   done

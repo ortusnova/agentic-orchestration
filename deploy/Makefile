@@ -22,7 +22,7 @@ test: check-environments ## Run the loader's, live-proofs' and the workflow's te
 check-environments: ## Check every environments/<env>.yml against the schema, and that no two share a port or a local name
 	cd envfile && go run . check ../environments
 
-test-live: ## On the control host: the egress scenarios against the pinned nono, api.anthropic.com and mcp.firecrawl.dev, and an attempt's GitHub egress
+test-live: ## On the control host: the egress scenarios against the pinned nono: api.anthropic.com served, mcp.firecrawl.dev and every other host refused, and an attempt's GitHub egress
 	./test-egress-live.sh
 
 check-forge-rules: ## Read the rulesets of each repository a forge_ceiling grants write on, and report those that do not bound a minted token, as recommended; fail only on a ruleset the App bypasses (GitHub API, read only)
