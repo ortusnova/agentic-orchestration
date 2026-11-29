@@ -19,6 +19,18 @@ and for the people who plan, watch, steer, and review that work.
 
 See [docs/](docs/README.md) for how the parts fit and every guide.
 
+## A job's egress
+
+The egress of a job of this repository is `.sortie/egress.yaml` on the
+default branch, plus the harness's own hosts, which the platform adds, and
+nothing else: a request to any other host is refused. Work that needs a
+new host adds it to `.sortie/egress.yaml`, with its reason, in a reviewed
+commit, or stops and asks; it never works around a refusal. The file
+arrives with kit-credential-egress-rework
+([agentic-orchestration#196](https://github.com/ortusnova/agentic-orchestration/issues/196))
+and is not yet on `main`. How the worker daemon applies the policy is in
+[worker-daemon/docs/operator-guide.md](worker-daemon/docs/operator-guide.md#the-machines-network).
+
 ## Develop
 
 ```sh
