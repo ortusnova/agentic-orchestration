@@ -120,6 +120,8 @@ for p in "\${pkgs[@]}"; do
   name=\${p##*/}; [[ \$p == . ]] && name=\${PWD##*/}
   target=\$out; [[ \$out == */ ]] && target=\$out\$name
   if [[ \$name == cpctl ]]; then cp "$tmp/cpctl" "\$target"; else printf '#!/bin/sh\nexec "$stub/fake" %s "\$@"\n' "\$name" > "\$target"; fi
+  # Another build of NAME's source: $stub/build-NAME, when it is there.
+  [[ ! -e "$stub/build-\$name" ]] || cat "$stub/build-\$name" >> "\$target"
   chmod +x "\$target"
 done
 EOF
@@ -134,7 +136,10 @@ EOF
 printf '#!/bin/sh\n[ "$1" = --version ] && echo "smolvm 1.32.4"\nexit 0\n' > "$stub/bin/smolvm"
 printf '#!/bin/sh\necho gho_test\n' > "$stub/bin/gh"
 printf '#!/bin/sh\nfor a; do [ "$a" = run ] && echo hash && exit 0; done\nexit 0\n' > "$stub/bin/uv"
-for t in podman npm npx openspec opencode ssh; do printf '#!/bin/sh\nexit 0\n' > "$stub/bin/$t"; done
+# npx vite build: the workbench's frontend, from $stub/vite-build.
+printf '#!/bin/sh\nmkdir -p dist && cat "%s/vite-build" > dist/index.html\n' "$stub" > "$stub/bin/npx"
+echo frontend > "$stub/vite-build"
+for t in podman npm openspec opencode ssh; do printf '#!/bin/sh\nexit 0\n' > "$stub/bin/$t"; done
 # python3: Huly's project script answers with a token, as Huly would.
 printf '#!/bin/sh\ncase "$1" in */huly_project.py) echo huly-token; exit 0 ;; esac\nexec %s "$@"\n' "$real_python" > "$stub/bin/python3"
 # git: every call is recorded, to show nothing reaches homelab.
@@ -284,10 +289,24 @@ deploy --commit "$narrow"
 succeeded && in_force "with nothing running, one deploy narrows nono" "$narrowed" || fail "nothing runs: exit $rc: $(tail -5 "$tmp/out")"
 grep -n "restart ${prefix}sortie.service" "$stub/calls" | cut -d: -f1 > "$tmp/s"; grep -n "restart ${prefix}nono.service" "$stub/calls" | cut -d: -f1 > "$tmp/n"
 [[ -s $tmp/s && -s $tmp/n ]] && (( $(cat "$tmp/s") < $(cat "$tmp/n") )) && ok "Sortie restarts first, then nono, onto the credential hosts" || fail "order: $(calls)"
+restarted workbench && fail "the changed workflow restarted the workbench: $(calls)" || ok "the changed workflow restarts Sortie, not the workbench"
 deploy --commit "$narrow"
 carriers=$(grep -E "^restart $prefix(nono|nono-live-proof|egress-gate|pomerium|worker)\.service$" "$stub/calls" || true)
 succeeded && [[ -z $carriers ]] && ok "a second deploy of the same commit restarts no nono, nor any unit that carries the runs" || fail "second: $carriers"
 in_force "and nono still serves the credential hosts alone" "$narrowed"
+if restarted sortie || restarted workbench; then fail "a second deploy of the same commit restarted Sortie or the workbench: $(calls)"
+else ok "nor Sortie, nor the workbench"; fi
+echo rebuilt > "$stub/build-sortie"
+deploy --commit "$narrow"
+succeeded && restarted sortie && ! restarted workbench && ok "a changed Sortie binary restarts Sortie, not the workbench" || fail "Sortie's build: exit $rc, $(calls)"
+in_force "and nono stays on the credential hosts alone" "$narrowed"
+echo rebuilt > "$stub/vite-build"
+deploy --commit "$narrow"
+succeeded && restarted workbench && ! restarted sortie && ok "a changed workbench build restarts the workbench, not Sortie" || fail "workbench's build: exit $rc, $(calls)"
+deploy --commit "$narrow"
+if restarted sortie || restarted workbench; then fail "a deploy after those restarted Sortie or the workbench again: $(calls)"
+else ok "and the deploy after them restarts neither"; fi
+rm -f "$stub/build-sortie"; echo frontend > "$stub/vite-build"
 
 # --- The deploy of an earlier commit ---------------------------------------
 deploy --commit "$before"

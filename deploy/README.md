@@ -453,7 +453,7 @@ and has one tool, the shell.
 - **Pause it.** `deploy/supervisor.sh dev pause [why]` stops its running
   session and starts no new one; the triggers wait. `deploy/supervisor.sh
   resume` starts a session at once for what waited. Sortie forgets a pause
-  when it restarts, as on each deploy, so the kit records yours in
+  when it restarts, as on a deploy that changes what it runs, so the kit records yours in
   `$ORTUS_NOVA_HOME/supervisor.paused` and the Sortie unit pauses it again after
   each start, until you resume it. Pausing dispatch does not pause the
   supervisor, and pausing the supervisor does not pause dispatch.
@@ -610,22 +610,37 @@ job profile `nested`:
 
 ## A deploy never drains
 
-A deploy restarts Sortie at once and applies the kit's change at once (spec
-store `agent-platform/run-supervision`, "A Sortie restart interrupts no run,
-and a deploy never drains"): it pauses no dispatch and waits for no run.
-Sortie, on start, re-adopts each run whose lease a worker still holds and
+A deploy applies the kit's change at once (spec store
+`agent-platform/run-supervision`, "A Sortie restart interrupts no run, and a
+deploy never drains"): it pauses no dispatch and waits for no run. Sortie,
+on start, re-adopts each run whose lease a worker still holds and
 follows it to its end, its handoff, review and merge included; a run whose
 worker stopped meanwhile loses its lease and is retried, as for any lost
 lease. On a busy p1 running 2 stories with 9 waiting, a kit merge applies
 within the minute, the 2 go on, and the 9 are dispatched as slots free.
 
-nono, the egress gate, Pomerium and the worker daemon carry the runs (their egress, their
-stream, their machines), so `deploy.sh` restarts each only when what it runs
-changed, when it is not running, or when it runs with no record of what it
-runs, as a unit an earlier kit left running on its own configuration
-(ONS-123) (`unit-restart.sh`; the digest each started with is in
-`$ORTUS_NOVA_HOME/started/`, written once the unit runs after its restart):
-nono for its binary, scripts, profile, egress CA, pass,
+`deploy.sh` restarts each unit only when what it runs changed, when it is
+not running, or when it runs with no record of what it runs, as a unit an
+earlier kit left running on its own configuration (ONS-123)
+(`unit-restart.sh`; the digest each started with is in
+`$ORTUS_NOVA_HOME/started/`, written once the unit runs after its restart),
+so a second `deploy.sh dev` of the same commit restarts nothing. Sortie
+restarts for the `sortie` binary the deploy built, `run-sortie.sh` and
+what it sources or runs (`names.sh`, `notify-channel.sh`,
+`anthropic-token.py`, `supervisor.sh`, `dev/huly_project.py`), the
+rendered `WORKFLOW.md` and `supervisor.md` beside it,
+`supervisor-opencode.json`, `host.env`, `environment.env`, the recorded
+`PATH`, the tokens and keys it reads (`github-token`, `sortie-token`,
+`supervisor-token`, `notify-tokens/`, `notify-credential`, the GitHub App's
+key) or its unit. The Claude token is none of these: Sortie reads it again
+at each launch. The workbench restarts for its backend (`workbench/src`,
+`pyproject.toml`, `uv.lock`), its built frontend (`frontend/dist`) and
+prompts, the planning sessions' agent configuration, `run-workbench.sh`,
+`host.env`, `environment.env`, the recorded `PATH`, `plan-repositories`,
+`sorties/`, its tokens and secrets or its unit.
+nono, the egress gate, Pomerium and the worker daemon carry the runs (their
+egress, their stream, their machines), so a kit change that leaves them as
+they are cuts no run's egress, stream or machine: nono for its binary, scripts, profile, egress CA, pass,
 `host.env` or unit (the live-proof nono also for `egress-live-proof.json`
 and `live-proofs/`); the egress gate for its source and `control-plane/go.mod`,
 its script, `host.env`, the control token, nono's pass, the previews'
@@ -664,7 +679,9 @@ the kit's `control-plane/nono/egress-profile.json` itself:
    profile in force is the union of the one nono runs (and of the profile
    of the commit the host ran before, which an earlier kit ran from its
    checkout) and the kit's, and the narrowing is pending.
-4. After Sortie restarts (`--start` starts it before nono), the step reads
+4. After Sortie restarts, when what it runs changed (the workflow among
+   it; `--start` starts it before nono), or else after it reloaded the
+   workflow by itself, the step reads
    Sortie's state API, waiting at most 30 s for its next poll and never
    for a run, and narrows nono only when `health.workflow` passes with
    `last_success_at` at or after the workflow's install (a failed reload
@@ -691,7 +708,10 @@ the kit's `control-plane/nono/egress-profile.json` itself:
 Sortie for each case: a job dispatched 4 s before the install, beside one
 dispatched after it; a failed reload; a Sortie that has not polled; a
 queued attempt; nothing running; `--no-start`, then `--start`; and an
-earlier commit.
+earlier commit. It also checks that a second deploy of the same commit
+restarts neither Sortie nor the workbench, that a changed workflow or
+Sortie binary restarts Sortie, and that a changed workbench build restarts
+the workbench.
 
 - **Deploys.** `deploy.sh dev` on the control host deploys every host at
   once, whatever runs; its output shows each host's step and outcome.

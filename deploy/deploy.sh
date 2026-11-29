@@ -46,7 +46,7 @@
 #                                         /readyz, the workbench answers, each host's worker
 #                                         checks in, and no row a migration recorded is gone
 #
-# Every step checks first, so a second run changes nothing but a restart.
+# Every step checks first, so a second run changes and restarts nothing.
 # Settings live in $ORTUS_NOVA_HOME/stage0.env, written on the first run (edit it,
 # then run this again). State, tokens and workspaces live in $ORTUS_NOVA_HOME.
 #
@@ -674,20 +674,30 @@ systemctl --user enable -q --now "${ORTUS_NOVA_UNIT_PREFIX}store.timer"
 systemctl --user enable -q --now "${ORTUS_NOVA_UNIT_PREFIX}previews.timer"
 # The supervisor's live-proof requests become jobs (run-live-proofs.sh).
 systemctl --user enable -q --now "${ORTUS_NOVA_UNIT_PREFIX}live-proofs.timer"
-# Sortie restarts at once, whatever runs: it re-adopts each run whose lease a
-# worker still holds (spec store agent-platform/run-supervision); while it
-# restarts, Pomerium and the egress gate answer the workers 503, which they
-# retry. nono, the egress gate, Pomerium and the worker daemon carry the
-# runs, so each restarts only when what it runs changed (unit-restart.sh): a
-# kit change that leaves them as they are cuts no run's egress, stream or
-# machine.
-systemctl --user restart "${ORTUS_NOVA_UNIT_PREFIX}sortie.service"
+# Each unit restarts only when what it runs changed, or when it is not
+# running (unit-restart.sh), so a second deploy of the same commit restarts
+# nothing. Sortie's inputs are everything its unit runs: the binary built
+# above, run-sortie.sh and what it sources or runs, the workflow and the
+# prompt installed beside it, the supervisor's opencode configuration, the
+# settings and secrets run-sortie.sh reads, and its unit. A restarted Sortie
+# re-adopts each run whose lease a worker still holds (spec store
+# agent-platform/run-supervision); while it restarts, Pomerium and the
+# egress gate answer the workers 503, which they retry. nono, the egress
+# gate, Pomerium and the worker daemon carry the runs: a kit change that
+# leaves them as they are cuts no run's egress, stream or machine.
+sortie_inputs=("$ORTUS_NOVA_HOME/bin/sortie" "$KIT/run-sortie.sh" "$KIT/names.sh" "$KIT/notify-channel.sh" "$KIT/anthropic-token.py"
+  "$KIT/supervisor.sh" "$ROOT/dev/huly_project.py" "$ORTUS_NOVA_HOME/sortie/WORKFLOW.md" "$ORTUS_NOVA_HOME/sortie/supervisor.md"
+  "$KIT/supervisor-opencode.json" "$ENV_FILE" "$ORTUS_NOVA_HOME/environment.env" "$ORTUS_NOVA_HOME/path"
+  "$ORTUS_NOVA_HOME/github-token" "$ORTUS_NOVA_HOME/sortie-token" "$ORTUS_NOVA_HOME/supervisor-token" "$ORTUS_NOVA_HOME/notify-tokens"
+  "$ORTUS_NOVA_HOME/notify-credential" "$ORTUS_NOVA_GITHUB_APP_KEY" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}sortie.service")
+restart_changed "${ORTUS_NOVA_UNIT_PREFIX}sortie.service" "${sortie_inputs[@]}"
 # The deploy state lists ortusnova/sortie at the commit of the Sortie that
 # runs now (deploy-state.sh).
 deploy_sortie_ran "$sortie_built"
 for _ in $(seq 60); do curl -sf -o /dev/null "http://127.0.0.1:$ORTUS_NOVA_SORTIE_PORT/readyz" && break; sleep 1; done
 # Sortie runs before nono restarts: nono narrows only once Sortie's state
-# shows the offers carry the hosts it drops; it never waits for a run.
+# shows the offers carry the hosts it drops, whether Sortie restarted on the
+# workflow or reloaded it by itself; it never waits for a run.
 nono_narrow
 nono_inputs=("$ORTUS_NOVA_HOME/bin/nono" "$KIT/run-nono.sh" "$KIT/egress-credentials.sh" "$KIT/anthropic-token.py"
   "$(nono_profile)" "$ORTUS_NOVA_HOME/egress-ca" "$ORTUS_NOVA_HOME/nono-pass" "$ENV_FILE")
@@ -707,7 +717,14 @@ restart_changed "${ORTUS_NOVA_UNIT_PREFIX}egress-gate.service" "$ROOT/control-pl
 restart_changed "${ORTUS_NOVA_UNIT_PREFIX}pomerium.service" "$(pomerium_image)" "$ORTUS_NOVA_CP_HOME/pomerium" "$ORTUS_NOVA_CP_HOME/secrets/cp-pomerium-cert" \
   "$KIT/run-pomerium.sh" "$KIT/front-config.sh" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}pomerium.service"
 restart_worker
-systemctl --user restart "${ORTUS_NOVA_UNIT_PREFIX}workbench.service"
+# The workbench: its backend (source and locked dependencies), its built
+# frontend and prompt, the planning sessions' agent configuration, its run
+# script, the settings and secrets it reads, and its unit.
+restart_changed "${ORTUS_NOVA_UNIT_PREFIX}workbench.service" "$ROOT/workbench/src" "$ROOT/workbench/pyproject.toml" "$ROOT/workbench/uv.lock" \
+  "$ROOT/workbench/prompts" "$ROOT/workbench/frontend/dist" "$ROOT/dev/live/agent-config/opencode/opencode.json" "$KIT/run-workbench.sh" "$KIT/names.sh" \
+  "$ENV_FILE" "$ORTUS_NOVA_HOME/environment.env" "$ORTUS_NOVA_HOME/path" "$ORTUS_NOVA_HOME/plan-repositories" "$ORTUS_NOVA_HOME/sorties" \
+  "$ORTUS_NOVA_HOME/github-token" "$ORTUS_NOVA_HOME/sortie-token" "$ORTUS_NOVA_HOME/workbench-secret" "$ORTUS_NOVA_HOME/workbench-password-hash" \
+  "$ORTUS_NOVA_HOME/notify-credential" "$UNITS/${ORTUS_NOVA_UNIT_PREFIX}workbench.service"
 for _ in $(seq 60); do curl -sf -o /dev/null "http://127.0.0.1:$ORTUS_NOVA_WORKBENCH_PORT/api/auth/mode" && break; sleep 1; done
 curl -sf -o /dev/null "http://127.0.0.1:$ORTUS_NOVA_WORKBENCH_PORT/api/auth/mode" || die "the workbench did not start: journalctl --user -u ${ORTUS_NOVA_UNIT_PREFIX}workbench"
 declare_local_name

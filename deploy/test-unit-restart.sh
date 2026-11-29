@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015 # ok and fail always succeed
-# Checks unit-restart.sh with systemctl stubbed: deploy.sh restarts nono, the
-# egress gate, Pomerium and the worker daemon, which carry the runs, only when what they run
-# changed or they are not running, so a deploy that leaves them as they are
-# interrupts no run (spec store agent-platform/run-supervision).
+# Checks unit-restart.sh with systemctl stubbed: deploy.sh restarts Sortie,
+# the workbench, nono, the egress gate, Pomerium and the worker daemon only
+# when what they run changed or they are not running, so a deploy that
+# leaves them as they are interrupts no run and restarts nothing (spec store
+# agent-platform/run-supervision).
 set -euo pipefail
 
 KIT=$(cd "$(dirname "$0")" && pwd)
@@ -71,14 +72,23 @@ echo edge.service > "$tmp/down"; rm -f "$tmp/calls"; restart_changed edge.servic
 [[ $(calls) == "restart edge.service;" ]] && ok "each unit keeps its own record" || fail "other unit: $(calls)"
 rm "$tmp/down"
 
-# deploy.sh restarts Sortie at once and the units that carry runs only
-# through restart_changed.
-# shellcheck disable=SC2016 # the text of deploy.sh
-grep -qxF 'systemctl --user restart "${ORTUS_NOVA_UNIT_PREFIX}sortie.service"' "$KIT/deploy.sh" \
-  && ok "deploy.sh restarts Sortie at once" || fail "deploy.sh does not restart Sortie"
-if grep -E 'systemctl --user restart .*ortus-nova-test-a-(nono|nono-live-proof|egress-gate|pomerium|worker)\.service' "$KIT/deploy.sh"; then
-  fail "deploy.sh restarts a unit that carries runs unconditionally"
+# deploy.sh restarts every unit only through restart_changed: Sortie, the
+# workbench, and the units that carry runs. test-nono-rollout.sh runs
+# deploy.sh itself: a second deploy of the same commit restarts neither
+# Sortie nor the workbench, a changed workflow or Sortie binary restarts
+# Sortie, and a changed workbench build the workbench.
+units='(sortie|workbench|nono|nono-live-proof|egress-gate|pomerium|worker)\.service'
+if grep -nE "systemctl --user restart .*$units" "$KIT/deploy.sh"; then
+  fail "deploy.sh restarts a unit whatever changed"
 else
-  ok "deploy.sh restarts both nonos, the egress gate, Pomerium and the worker daemon only when changed"
+  ok "deploy.sh restarts no unit whatever changed"
 fi
+for u in sortie workbench nono nono-live-proof egress-gate pomerium; do
+  grep -qE "^restart_changed \"\\$\\{ORTUS_NOVA_UNIT_PREFIX\\}$u\\.service\"" "$KIT/deploy.sh" \
+    && ok "deploy.sh restarts $u only when what it runs changed" || fail "deploy.sh does not restart $u through restart_changed"
+done
+rm -rf "$tmp/py"; mkdir -p "$tmp/py/pkg/__pycache__"; echo a > "$tmp/py/pkg/m.py"
+before=$(inputs_sum "$tmp/py"); echo cached > "$tmp/py/pkg/__pycache__/m.pyc"
+[[ $(inputs_sum "$tmp/py") == "$before" ]] && ok "Python's bytecode cache is no input: the workbench's source, run, is as it was" \
+  || fail "a __pycache__ file changed the digest"
 exit $failed
