@@ -62,7 +62,7 @@ mkdir -p "$home/notify-tokens"
 (umask 077; echo p1-notify-token > "$home/notify-tokens/p1.token")
 printf '#!/bin/sh\necho token\n' > "$tmp/kit/dev/huly_project.py"
 printf '#!/bin/sh\necho claude\n' > "$tmp/kit/deploy/anthropic-token.py"
-printf '#!/bin/sh\nenv | grep -E "^(ORTUS_NOVA_SUPERVISOR_TOKEN|OPENCODE_CONFIG|PATH)=" | sort\n' > "$home/bin/sortie"
+printf '#!/bin/sh\nenv | grep -E "^(ORTUS_NOVA_SUPERVISOR_TOKEN|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|PATH)=" | sort\n' > "$home/bin/sortie"
 chmod +x "$tmp/kit/dev/huly_project.py" "$tmp/kit/deploy/anthropic-token.py" "$home/bin/sortie"
 sed -i 's|python3 "$ORTUS_NOVA_KIT_ROOT/dev/huly_project.py"|"$ORTUS_NOVA_KIT_ROOT/dev/huly_project.py"|' "$tmp/kit/deploy/run-sortie.sh"
 echo github > "$home/github-token"
@@ -77,11 +77,22 @@ out=$(ORTUS_NOVA_HOME=$home HOME=$tmp "$tmp/kit/deploy/run-sortie.sh" 2>&1 || tr
 grep -qx "ORTUS_NOVA_SUPERVISOR_TOKEN=$token" <<< "$out" && ok "Sortie gets the supervisor token from its file" || fail "run-sortie.sh: $out"
 grep -qx "OPENCODE_CONFIG=$tmp/kit/deploy/supervisor-opencode.json" <<< "$out" && ok "the supervisor's opencode reads the kit's settings" \
   || fail "run-sortie.sh OPENCODE_CONFIG: $out"
+grep -qx "OPENCODE_CONFIG_DIR=$home/sortie/supervisor-opencode" <<< "$out" && [[ -d $home/sortie/supervisor-opencode && -z $(ls -A "$home/sortie/supervisor-opencode") ]] \
+  && ok "the supervisor's opencode reads an empty directory in place of the operator's ~/.config/opencode" \
+  || fail "run-sortie.sh OPENCODE_CONFIG_DIR: $out"
 grep -q "^PATH=$home/bin:.*:$tmp/tools:/usr/bin$" <<< "$out" && ok "Sortie finds the host's opencode and gh on the recorded PATH, after the kit's tools" \
   || fail "run-sortie.sh PATH: $out"
 python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); assert "@ex-machina/opencode-anthropic-auth@2.0.0-next.6" in c["plugins"]
 assert c["model"] == json.load(open(sys.argv[2]))["model"]' "$KIT/supervisor-opencode.json" "$KIT/pack/opencode.json" \
   && ok "the supervisor's opencode signs in with the kit's Anthropic plugin and runs the stories' model" || fail "supervisor-opencode.json"
+# Its agent replaces opencode's own system prompt and has the shell alone:
+# every other tool's description is tokens each session pays for.
+python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); a = c["agents"][c["default_agent"]]
+assert a["mode"] == "primary" and a["system"].strip()
+rules = [(r["action"], r["resource"], r["effect"]) for r in a["permissions"]]
+assert rules[0] == ("*", "*", "deny"), rules
+assert sorted(r[0] for r in rules[1:] if r[2] == "allow") == ["external_directory", "shell"], rules' "$KIT/supervisor-opencode.json" \
+  && ok "the supervisor's agent has its own short system prompt and the shell as its one tool" || fail "supervisor-opencode.json: the supervisor agent"
 
 # Pause, resume, a pause that outlives a restart, and the status, against a
 # Sortie stubbed as curl: it logs each request (method, path, the token it

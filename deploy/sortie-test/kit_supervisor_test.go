@@ -65,6 +65,10 @@ func TestStage0_TheSupervisorRunsOnTheSortie(t *testing.T) {
 		if sc.SweepIntervalMS != int((30 * time.Minute).Milliseconds()) {
 			t.Errorf("%s: sweep_interval_ms = %d, want 30 minutes", name, sc.SweepIntervalMS)
 		}
+		// A status check runs on the cheap model, never on the stories'.
+		if !strings.Contains(sc.StatusModel, "haiku") {
+			t.Errorf("%s: status_model = %q, want a Haiku model for the sweeps and the other status checks", name, sc.StatusModel)
+		}
 		// The sweeps alone take 48 sessions a day; the events need room too.
 		if sc.MaxSessionsPerDay <= 48 || sc.MaxTokensPerDay <= 0 {
 			t.Errorf("%s: budget = %d sessions, %d tokens a day, want more sessions than the 48 sweeps", name, sc.MaxSessionsPerDay, sc.MaxTokensPerDay)
@@ -128,6 +132,8 @@ func TestStage0_TheSupervisorPromptStatesItsRules(t *testing.T) {
 		"a merged story that stays parked": {"POST /api/v1/<identifier>/merge-record", "POST /api/v1/<identifier>/unpark"},
 		"a question with a false premise":  {"rests on a false premise", "POST /api/v1/<identifier>/answer", "what the forge shows", "what is left to do"},
 		"a pull request nobody moves":      {"POST /api/v1/<identifier>/merge", "POST /api/v1/<identifier>/fix"},
+		"spend little":                     {"do not fetch `http://127.0.0.1:7680/api/v1/state`", "`changed_since_last_session`", "`waits_on_person: true` is a question already asked", "Never print a whole state or a whole issue detail", "end the session in one sentence, with no command at all"},
+		"no issue route under the store":   {"this Sortie refuses `POST /api/v1/issues` (`capability_missing`), so never call it"},
 	} {
 		for _, phrase := range phrases {
 			if !strings.Contains(got, phrase) {
@@ -202,7 +208,7 @@ func TestStage0_AMergedStoryStaysParked(t *testing.T) {
 	var once sync.Once
 	results := make(chan []SupervisorResult, 1)
 	h.sup.setTurn(func(ctx context.Context, prompt string, _ func(domain.AgentEvent)) (domain.TurnResult, error) {
-		if strings.Contains(prompt, `"reason": "agent_blocked"`) &&
+		if strings.Contains(prompt, `"reason":"agent_blocked"`) &&
 			kitSays(prompt, "whose pull request the forge shows merged", "/merge-record", "/unpark") {
 			once.Do(func() {
 				sup := h.o.Supervisor()
@@ -286,7 +292,7 @@ func TestStage0_APullRequestNobodyIsMoving(t *testing.T) {
 		var once sync.Once
 		merged := make(chan SupervisorResult, 1)
 		h.sup.setTurn(func(ctx context.Context, prompt string, _ func(domain.AgentEvent)) (domain.TurnResult, error) {
-			if strings.Contains(prompt, "- sweep") && strings.Contains(prompt, `"pull_request": "owner/repo#41"`) &&
+			if strings.Contains(prompt, "- sweep") && strings.Contains(prompt, `"pull_request":"owner/repo#41"`) &&
 				kitSays(prompt, "Merge only what passed.", "/merge") {
 				once.Do(func() { merged <- h.o.Supervisor().Merge(ctx, "id-41-ident") })
 			}
@@ -294,9 +300,12 @@ func TestStage0_APullRequestNobodyIsMoving(t *testing.T) {
 		})
 		h.run()
 		h.onLoop(func(context.Context) {
-			waiting := newReviewPendingEntry("id-41", 41)
+			waiting := readyReviewEntry("id-41", 41, "head-41")
 			waiting.CreatedAt = time.Now().Add(-31 * time.Minute)
 			h.o.state.PendingReactions[ReactionKey("id-41", ReactionKindReview)] = waiting
+			// The sweep starts a session only once the pull request
+			// waited ready for 30 minutes.
+			h.o.state.supervisor.readySince["owner/repo#41@head-41"] = waiting.CreatedAt
 		})
 		got := waittest.Receive(t, merged, "the supervisor's merge")
 		if got.Status != SupervisorDone || got.MergeCommit != "merge-1" || len(h.forge.merges) != 1 {

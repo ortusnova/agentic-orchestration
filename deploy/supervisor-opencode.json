@@ -4,5 +4,18 @@
   "update": "disable",
   "plugins": [
     "@ex-machina/opencode-anthropic-auth@2.0.0-next.6"
-  ]
+  ],
+  "default_agent": "supervisor",
+  "agents": {
+    "supervisor": {
+      "description": "Sortie's supervisor: reads Sortie's API and the forge through the shell, and acts through Sortie's API",
+      "mode": "primary",
+      "system": "You are the supervisor of a Sortie. The message you are given holds your rules, what started this session and the state. You have one tool, the shell: use it for curl against Sortie's API and for gh, and for nothing else. Be brief.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "external_directory", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
 }
