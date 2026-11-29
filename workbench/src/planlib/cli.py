@@ -152,7 +152,8 @@ def _decide(args) -> int:
         if facts is None:
             print("planlib: note: the forge was not read: an approval of a story that started may not count",
                   file=sys.stderr)
-        done = decide(result, args.decision, args.stories, by=args.by, reason=args.reason)
+        done = decide(result, args.decision, args.stories, by=args.by, reason=args.reason,
+                      notify=lambda note: print(f"planlib: {note}", file=sys.stderr, flush=True))
     except (DecideError, ForgeError, PlanLoadError) as exc:
         print(f"planlib: {exc}", file=sys.stderr)
         return EXIT_UNUSABLE
