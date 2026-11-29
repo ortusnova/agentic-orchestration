@@ -405,7 +405,14 @@ for an hour, on a free slot with nothing to dispatch while stories are
 held, and on a sweep every 30 minutes. It runs on p1, in a slot of its own,
 never one of a story's, with the host's opencode (the stories' model and
 the Anthropic sign-in plugin, from `supervisor-opencode.json`) and `gh`, within 96
-sessions and 3,000,000 tokens a UTC day.
+sessions and 3,000,000 tokens a UTC day. A look costs little: a sweep
+starts no session while everything waits on a run, a check or a person; a
+session that only checks status (a sweep, a free slot, a stalled reaction)
+runs on `supervisor.status_model`, Haiku, and only a park or a failure
+runs on the stories' model; the prompt tells it to read the digest
+Sortie gives it, never the whole state API; and its opencode reads none of
+the operator's own configuration (`OPENCODE_CONFIG_DIR`, `run-sortie.sh`)
+and has one tool, the shell.
 
 - **Its prompt** is `supervisor.md`. `deploy.sh` installs it beside the
   rendered workflow, and Sortie reads it at each session's start, so a
