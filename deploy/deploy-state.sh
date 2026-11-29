@@ -28,6 +28,11 @@
 #                 of the Sortie it runs (deploy_state_sortie)
 #   started       "no" when the deploy installed and started nothing
 #                 (deploy.sh --no-start); absent otherwise
+#   pending_narrowing  on the control host, why nono's narrowing to the
+#                 kit's profile waits (nono-rollout.sh, $ORTUS_NOVA_HOME/nono/pending):
+#                 nono keeps the hosts it drops until Sortie's offers carry
+#                 them; absent when none waits. deploy.sh ENV --check
+#                 reports it, and fails
 #   updated_at    when the kit last wrote it
 #
 # Sortie's deploystate knows the statuses succeeded, failed and deploying,
@@ -84,12 +89,13 @@ deploy_state_field() {
 # host's file; STARTED no records an install that started nothing.
 # behind_since stays what it was while the same commit stays behind main.
 deploy_state_write() {
-  local status=$1 commit=$2 main=$3 error=${4:-} started=${5:-} file now behind=null prev sortie repos=()
+  local status=$1 commit=$2 main=$3 error=${4:-} started=${5:-} file now behind=null prev sortie repos=() pending
   file=$(deploy_state_file)
   [[ -n $commit ]] && repos+=("$(deploy_state_repo_line "$DEPLOY_STATE_KIT_REPO" main "$commit")")
   sortie=$(deploy_state_sortie)
   [[ -n $sortie ]] && repos+=("$(deploy_state_repo_line "$DEPLOY_STATE_SORTIE_REPO" plan-bench "$sortie")")
   now=$(deploy_state_now)
+  pending=$(head -n 1 "$ORTUS_NOVA_HOME/nono/pending" 2> /dev/null || true)
   if [[ -n $main && $commit != "$main" ]]; then
     prev=$(deploy_state_field "$file" behind_since)
     if [[ -n $prev && $(deploy_state_field "$file" commit) == "$commit" ]]; then
@@ -114,6 +120,7 @@ deploy_state_write() {
       echo '  "repositories": {},'
     fi
     [[ $started != no ]] || echo '  "started": "no",'
+    [[ -z $pending ]] || printf '  "pending_narrowing": %s,\n' "$(json_string "$pending")"
     printf '  "updated_at": %s\n' "$(json_string "$now")"
     echo '}'
   } > "$file.tmp" && mv "$file.tmp" "$file"
