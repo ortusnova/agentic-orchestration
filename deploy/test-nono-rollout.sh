@@ -186,8 +186,9 @@ fresh() {
   mkdir -p "$home/bin"
   # nono, pinned and installed: the step downloads nothing.
   printf '#!/bin/sh\nexit 0\n' > "$home/bin/nono"; chmod +x "$home/bin/nono"
-  # run-sortie.sh puts the home's bin first on its PATH.
-  cp "$stub/bin/python3" "$tmp/env/bin/hostname" "$home/bin/"
+  # run-sortie.sh puts the home's bin first on its PATH, before the host's
+  # own gh, which on a CI runner has no login.
+  cp "$stub/bin/python3" "$stub/bin/gh" "$tmp/env/bin/hostname" "$home/bin/"
   (. "$KIT/nono-version.sh"; echo "$NONO_VERSION $(nono_sha256 "$(uname -m)")" > "$home/bin/nono.pin")
 }
 # deploy ARG...: deploy/deploy.sh test-a ARG... on the control host.
