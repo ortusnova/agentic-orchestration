@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: ${{ matrix.module == 'worker-daemon' }}
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
@@ -68,7 +68,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
@@ -77,7 +77,7 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: workbench/frontend/package-lock.json
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The oldest Python that pyproject.toml allows.
           python-version: "3.12"
@@ -105,7 +105,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
@@ -144,7 +144,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
