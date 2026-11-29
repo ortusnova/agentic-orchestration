@@ -59,6 +59,9 @@ func TestTheLiveProofProfile(t *testing.T) {
 			t.Errorf("the live-proof profile does not allow %s", h)
 		}
 	}
+	if want := len(base.Network.AllowDomain) + len(extra.AllowDomain); len(live.Network.AllowDomain) != want {
+		t.Errorf("the live-proof profile allows %v, want only the base's hosts and its own: %d hosts", live.Network.AllowDomain, want)
+	}
 	if !slices.Equal(live.Network.Credentials, base.Network.Credentials) || len(live.Network.CustomCredentials) != len(base.Network.CustomCredentials) {
 		t.Errorf("credentials = %v, want the kit's %v", live.Network.Credentials, base.Network.Credentials)
 	}

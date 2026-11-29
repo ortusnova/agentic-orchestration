@@ -21,10 +21,10 @@ import (
 )
 
 // TestLiveNono runs the nono scenarios against the real thing: the pinned
-// nono with the control plane's egress profile (../../nono) and the real
-// credentials, through the gate, with a fake Sortie for introspection. It
-// reaches api.anthropic.com and mcp.firecrawl.dev, so it runs only from
-// deploy/test-egress-live.sh on p1, which sets CP_EGRESS_LIVE_NONO to
+// nono with the control plane's egress profile (../../nono), the credential
+// hosts alone, and the real credentials, through the gate, with a fake
+// Sortie for introspection. It reaches api.anthropic.com, so it runs only
+// from deploy/test-egress-live.sh on p1, which sets CP_EGRESS_LIVE_NONO to
 // the nono binary and the CP_EGRESS_* credentials as run-nono.sh does.
 func TestLiveNono(t *testing.T) {
 	bin := os.Getenv("CP_EGRESS_LIVE_NONO")
@@ -71,6 +71,8 @@ func TestLiveNono(t *testing.T) {
 		cfg.NonoPassFile = writeSecret(t, "nono-pass", pass)
 	})
 
+	// credential-egress#nono serves only the credential hosts, scenario A
+	// credential host: nono replaces the anthropic placeholder.
 	t.Run("Model request", func(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodGet, "https://api.anthropic.com/v1/models", nil)
 		req.Header.Set("Authorization", "Bearer "+placeholder)
@@ -87,36 +89,24 @@ func TestLiveNono(t *testing.T) {
 		}
 	})
 
-	// opencode's websearch (deploy/pack/opencode.json) calls
-	// Firecrawl's keyless MCP; nono tunnels it without a credential.
-	t.Run("Web search", func(t *testing.T) {
-		call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"firecrawl_search","arguments":{"query":"smolvm","limit":2}}}`
-		req, _ := http.NewRequest(http.MethodPost, "https://mcp.firecrawl.dev/v2/mcp", strings.NewReader(call))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		agent := h.agent(h.sortie.mint("ONS-7", Flow))
-		agent.Transport.(*http.Transport).TLSClientConfig.RootCAs = nil // Firecrawl's own certificate: nono does not intercept it
-		resp, err := agent.Do(req)
-		if err != nil {
-			t.Fatalf("%v\nnono:\n%s", err, out.String())
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `\"web\":[{\"url\"`) {
-			t.Fatalf("mcp.firecrawl.dev answered %d: %.500s\nnono:\n%s", resp.StatusCode, body, out.String())
-		}
-	})
-
-	t.Run("A host not allowed", func(t *testing.T) {
-		status := h.connect("pastebin.com:443", "Bearer "+h.sortie.mint("ONS-7", Flow))
-		if status == http.StatusOK {
-			t.Fatal("nono let the job reach pastebin.com")
-		}
-		want := `msg="egress refused" worker=p1 job=ONS-7 attempt=1 host=pastebin.com:443 status=` + strconv.Itoa(status)
-		if !strings.Contains(h.log.String(), want) {
-			t.Fatalf("the refusal is not logged with its job and attempt; want %s in:\n%s", want, h.log)
-		}
-	})
+	// nono allows only the credential hosts. A harness host, as Firecrawl's
+	// search for opencode's websearch (deploy/WORKFLOW.md,
+	// environment.remote.egress), is the worker's to allow directly, and
+	// GitHub is the attempt's nono's (this gate holds no attempt's tokens):
+	// through the egress flow each is refused like any other host, and the
+	// gate records the refusal with its worker, job, attempt and host.
+	for _, host := range []string{"mcp.firecrawl.dev", "registry.npmjs.org", "api.github.com", "github.com", "pastebin.com"} {
+		t.Run("Another host "+host, func(t *testing.T) {
+			status := h.connect(host+":443", "Bearer "+h.sortie.mint("ONS-7", Flow))
+			if status == http.StatusOK {
+				t.Fatalf("nono let the job reach %s through the egress flow\nnono:\n%s", host, out.String())
+			}
+			want := `msg="egress refused" worker=p1 job=ONS-7 attempt=1 host=` + host + `:443 status=` + strconv.Itoa(status)
+			if !strings.Contains(h.log.String(), want) {
+				t.Fatalf("the refusal is not logged with its job and attempt; want %s in:\n%s", want, h.log)
+			}
+		})
+	}
 }
 
 // files writes the CA's certificate and key, as nono's --proxy-ca-cert
