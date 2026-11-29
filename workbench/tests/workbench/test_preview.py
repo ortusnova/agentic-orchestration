@@ -336,6 +336,24 @@ def test_the_address_is_the_fronts_with_or_without_a_live_name(live, public):
     assert preview_domain(FRONT) == "preview.p1.ortus.example"
 
 
+def test_a_plan_storys_address_is_one_dns_label():
+    """A plan story is named <change>--<story>, often longer than a DNS
+    label: its address and its name for people each take one label of at
+    most 63 bytes, with no "--", the same for the same story and apart for
+    two."""
+    ident = "repo-declared-egress--kit-credential-egress-rework-with-a-long-name"
+    address = preview_address(FRONT, ident)
+    label = address.removeprefix("http://").split(".")[0]
+    assert len(label) <= 63 and "--" not in label and label.startswith("repo-declared-egress-kit")
+    assert address == preview_address(FRONT, ident)
+    assert preview_address(FRONT, ident + "x") != address
+    public = public_address("https://workbench.ortus.example", ident)
+    first = public.removeprefix("https://").split(".")[0]
+    assert len(first) <= 63 and "--" not in first and first.startswith("workbench-repo-declared")
+    short = preview_address(FRONT, "billing--a").removeprefix("http://").split(".")[0]
+    assert short.startswith("billing-a-") and "--" not in short
+
+
 @pytest.mark.parametrize("front", ["", "https://127.0.0.1:8443", "https://localhost:8443", "https://p1:8443"])
 def test_a_front_with_no_domain_name_gives_no_address(front):
     with pytest.raises(PreviewError):

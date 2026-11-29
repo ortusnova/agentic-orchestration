@@ -41,10 +41,12 @@ What is deployed is kept in the record file, which the live workbench reads
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import ssl
 import tempfile
 import time
@@ -144,6 +146,22 @@ def preview_domain(front_url: str) -> str:
     return f"preview.{host.lower()}"
 
 
+def dns_label(identifier: str, room: int = 63) -> str:
+    """The identifier as one DNS label of at most ``room`` bytes, lower
+    case. A plan story's identifier ``<change>--<story>`` is often longer
+    than a label holds, and a label with ``--`` can read as an IDNA one, so
+    such an identifier has its hyphens collapsed, is cut to fit, and ends
+    with a hash of the identifier, which keeps two stories apart."""
+    label = identifier.lower()
+    if "--" not in label and len(label) <= room:
+        return label
+    digest = hashlib.sha256(identifier.encode()).hexdigest()[:12]
+    label = re.sub("-+", "-", label)
+    keep = max(room - len(digest) - 1, 0)
+    label = label[:keep].strip("-")
+    return f"{label}-{digest}" if label else digest
+
+
 def preview_address(front_url: str, identifier: str) -> str:
     """The preview's address, which the kit comments and the review opens:
     a name under the previews' domain, on plain http (``ONS-93`` gives
@@ -153,7 +171,7 @@ def preview_address(front_url: str, identifier: str) -> str:
     worker's certificate and the job's token, to the egress gate, which
     serves it from the preview's port on p1's loopback. That port is never
     opened on p1's network, and the address is never a loopback one."""
-    return f"http://{identifier.lower()}.{preview_domain(front_url)}/"
+    return f"http://{dns_label(identifier)}.{preview_domain(front_url)}/"
 
 
 def public_address(live_url: str, identifier: str) -> str | None:
@@ -166,7 +184,7 @@ def public_address(live_url: str, identifier: str) -> str | None:
     if not host or _is_ip(host) or host == "localhost":
         return None
     first, _, rest = host.partition(".")
-    name = f"{first}-{identifier.lower()}" + (f".{rest}" if rest else "")
+    name = f"{first}-{dns_label(identifier, 63 - len(first) - 1)}" + (f".{rest}" if rest else "")
     return f"{u.scheme or 'https'}://{name}{f':{u.port}' if u.port else ''}/"
 
 
