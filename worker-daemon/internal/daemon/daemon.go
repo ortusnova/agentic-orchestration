@@ -6,7 +6,9 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,7 +17,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -433,9 +437,35 @@ func (d *Daemon) Listeners() []net.Addr {
 	return out
 }
 
-// JobDir is the state directory of a job's attempt.
+// maxSocketPath is the longest path a unix socket can bind: sun_path
+// holds 108 bytes with its terminating NUL on Linux, 104 on macOS.
+var maxSocketPath = map[bool]int{false: 107, true: 103}[runtime.GOOS == "darwin"]
+
+// longestSocket is the longest name of a socket in a job's directory.
+const longestSocket = "egress.sock"
+
+// JobDir is the state directory of a job's attempt: the job's name and
+// the attempt, or, when the forwarder sockets in it would not fit a unix
+// socket path, a prefix of the name and a hash of the job's ID, so a long
+// identifier such as <change>--<story> still runs. The same ID and
+// attempt always give the same directory.
 func (d *Daemon) JobDir(id string, attempt int) string {
-	return filepath.Join(d.jobsDir(), safeName(id)+"-"+fmt.Sprint(attempt))
+	base := d.jobsDir()
+	suffix := "-" + fmt.Sprint(attempt)
+	name := safeName(id)
+	room := maxSocketPath - len(base) - len("/") - len(suffix) - len("/") - len(longestSocket)
+	if len(name) > room {
+		sum := sha256.Sum256([]byte(id))
+		hash := hex.EncodeToString(sum[:])[:12]
+		keep := max(room-len(hash)-1, 0)
+		name = strings.TrimRight(name[:min(keep, len(name))], "-_.")
+		if name == "" {
+			name = hash
+		} else {
+			name += "-" + hash
+		}
+	}
+	return filepath.Join(base, name+suffix)
 }
 
 func safeName(s string) string {
