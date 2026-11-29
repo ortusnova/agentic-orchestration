@@ -38,11 +38,18 @@ die() { printf 'run-sortie.sh: %s\n' "$*" >&2; exit 1; }
 export PATH=$ORTUS_NOVA_HOME/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 # The supervisor session runs on this host with the host's opencode and gh,
 # found where the last deploy.sh found them (it records its PATH), after the
-# kit's own tools. Its opencode reads the kit's configuration on top of the
-# operator's: the stories' model and the Anthropic sign-in plugin
-# (supervisor-opencode.json).
+# kit's own tools. Its opencode reads the kit's configuration
+# (supervisor-opencode.json: the stories' model, the Anthropic sign-in
+# plugin, and an agent with the shell as its one tool) and none of the
+# operator's: OPENCODE_CONFIG_DIR names an empty directory in place of
+# ~/.config/opencode, whose instructions, skills, plugins and MCP servers
+# are the operator's own sessions' and cost every supervisor session
+# 25,000 tokens before its first word. The sign-in itself is in opencode's
+# data directory, which stays the operator's.
 if [[ -s $ORTUS_NOVA_HOME/path ]]; then PATH=$PATH:$(cat "$ORTUS_NOVA_HOME/path"); fi
 export OPENCODE_CONFIG=$ORTUS_NOVA_KIT_ROOT/deploy/supervisor-opencode.json
+export OPENCODE_CONFIG_DIR=$ORTUS_NOVA_HOME/sortie/supervisor-opencode
+mkdir -p "$OPENCODE_CONFIG_DIR"
 export ORTUS_NOVA_HULY_TOKEN
 ORTUS_NOVA_HULY_TOKEN=$(python3 "$ORTUS_NOVA_KIT_ROOT/dev/huly_project.py" "$ORTUS_NOVA_HULY_URL" "$ORTUS_NOVA_HULY_WORKSPACE" \
   "$ORTUS_NOVA_HULY_EMAIL" "$ORTUS_NOVA_HULY_PASSWORD" "$ORTUS_NOVA_HULY_PROJECT") || die "could not log in to Huly"

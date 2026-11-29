@@ -174,7 +174,11 @@ server:
 # session at a time, for what the rules above cannot settle. Sortie starts
 # it on a park, on a stopped failure in no fault class, on a pull request
 # reaction with no progress for an hour, on a free slot with nothing to
-# dispatch while stories are held, and on a sweep every 30 minutes. It runs
+# dispatch while stories are held, and on a sweep every 30 minutes, which
+# starts a session only while the state holds something a rule could act
+# on. A session that only checks status (a sweep, a free slot, a stalled
+# reaction) runs on status_model, the cheap one; a park or a failure runs
+# on the stories' model. It runs
 # on p1, in a slot of its own beside the stories' (never one of
 # max_concurrent_agents), with the host's opencode and the kit's settings
 # for it, model included (run-sortie.sh, supervisor-opencode.json: Sortie
@@ -189,6 +193,7 @@ supervisor:
   sweep_interval_ms: 1800000
   max_sessions_per_day: 96
   max_tokens_per_day: 3000000
+  status_model: anthropic/claude-haiku-5-5
 
 # Each host's deploy state (deploy-state.sh, design D7): each host's step of
 # a push and the dev-host apply write it on every host, and the push keeps
