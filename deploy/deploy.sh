@@ -315,6 +315,11 @@ if [[ $ORTUS_NOVA_PROFILE == control ]]; then
   if [[ -z ${ORTUS_NOVA_PLAN_STORE_URL:-} ]]; then
     ORTUS_NOVA_PLAN_STORE_URL=$(git -C "$ORTUS_NOVA_STORE" remote get-url origin) \
       || die "$ORTUS_NOVA_STORE has no origin: Sortie reads the plan from the store's upstream"
+    # Sortie reaches GitHub over HTTPS with its token (run-sortie.sh), never
+    # with an SSH key.
+    if [[ $ORTUS_NOVA_PLAN_STORE_URL =~ ^(ssh://)?git@github\.com[:/](.+)$ ]]; then
+      ORTUS_NOVA_PLAN_STORE_URL=https://github.com/${BASH_REMATCH[2]%.git}.git
+    fi
   fi
   [[ -n ${ORTUS_NOVA_PLAN_ROOT_KEY:-} ]] || die "environment $ENV_NAME names no plan.root_key ($ORTUS_NOVA_ENV_FILE)"
   export ORTUS_NOVA_PLAN_STORE_URL ORTUS_NOVA_PLAN_ROOT_KEY
