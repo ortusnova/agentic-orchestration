@@ -2,7 +2,7 @@
 # acp-broker, which Sortie starts in front of each session
 # (environment.host_prefix), and cp-probe for the health check.
 # Build from the repository root: make -C control-plane images.
-FROM docker.io/library/golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS build
+FROM docker.io/library/golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 ARG REVISION=unknown
 WORKDIR /src
