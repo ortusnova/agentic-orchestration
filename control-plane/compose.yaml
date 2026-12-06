@@ -197,7 +197,7 @@ services:
   # project the entry is also reached by the name of its public URL, so
   # Sortie follows the URLs Huly's configuration gives browsers.
   huly:
-    image: docker.io/library/nginx:stable-alpine@sha256:0e52bd054126cdc040b1276c0af347aeb02a41b9cfe305d6094767ac30e97949
+    image: docker.io/library/nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
     container_name: cp-huly
     restart: unless-stopped
     depends_on: [huly-front, huly-account, huly-transactor, huly-collaborator, huly-rekoni, huly-stats]
