@@ -7,6 +7,6 @@
 
 ## 2. Sortie fork (ortusnova/sortie, a separate pull request)
 
-- [ ] 2.1 Validation refuses `environment.kind: smolvm` with an error naming `environment.kind`, `smolvm` and `remote`; verify with a config test.
-- [ ] 2.2 Delete `internal/environment/smolvm`, the tool socket and the `/opt/sortie` binary mount, and the SSH-worker check that only the kind needed; verify `go test ./...` and `make lint`.
-- [ ] 2.3 Remove the smolvm guide and the kind from the workflow reference; verify `make lint-docs`.
+- [x] 2.1 Validation refuses `environment.kind: smolvm` with an error naming `environment.kind`, `smolvm` and `remote`; verify with a config test. (Verified merged in `ortusnova/sortie#57`, commit `2f59a2d8`.)
+- [x] 2.2 Delete `internal/environment/smolvm`, the tool socket and the `/opt/sortie` binary mount, and the SSH-worker check that only the kind needed; verify `go test ./...` and `make lint`. (Verified merged in `ortusnova/sortie#57`, commit `2f59a2d8`.)
+- [x] 2.3 Remove the smolvm guide and the kind from the workflow reference; verify `make lint-docs`. (Verified merged in `ortusnova/sortie#57`, commit `2f59a2d8`.)
