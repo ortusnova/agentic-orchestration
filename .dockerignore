@@ -1,0 +1,10 @@
+.git
+**/.git
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+workbench/frontend/dist
+control-plane/bin
+docs/vision.html
