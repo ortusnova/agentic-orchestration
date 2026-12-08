@@ -1,0 +1,130 @@
+package egress
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// ModelPrice holds per-million-token USD rates for one model family.
+type ModelPrice struct {
+	InputPerMTok      float64 `json:"input_per_mtok"`
+	OutputPerMTok     float64 `json:"output_per_mtok"`
+	CacheReadPerMTok  float64 `json:"cache_read_per_mtok"`
+	CacheWritePerMTok float64 `json:"cache_write_per_mtok"`
+}
+
+// PricingConfig is a versioned table of per-model USD token pricing.
+type PricingConfig struct {
+	Version string                `json:"version"`
+	Default ModelPrice            `json:"default"`
+	Models  map[string]ModelPrice `json:"models"`
+}
+
+// UsageTokens holds token counts extracted from one LLM response.
+type UsageTokens struct {
+	Model            string
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+}
+
+// Total returns the total tokens counted for quota accounting.
+func (u UsageTokens) Total() int64 {
+	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
+// DefaultPricing returns sensible built-in USD/MTok defaults for common
+// Anthropic Claude and OpenAI models.
+func DefaultPricing() *PricingConfig {
+	return &PricingConfig{
+		Version: "builtin-2026-01",
+		Default: ModelPrice{
+			InputPerMTok:      3.0,
+			OutputPerMTok:     15.0,
+			CacheReadPerMTok:  0.30,
+			CacheWritePerMTok: 3.75,
+		},
+		Models: map[string]ModelPrice{
+			"claude-opus-4":     {InputPerMTok: 15.0, OutputPerMTok: 75.0, CacheReadPerMTok: 1.50, CacheWritePerMTok: 18.75},
+			"claude-sonnet-4":   {InputPerMTok: 3.0, OutputPerMTok: 15.0, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.75},
+			"claude-haiku-4":    {InputPerMTok: 0.80, OutputPerMTok: 4.0, CacheReadPerMTok: 0.08, CacheWritePerMTok: 1.00},
+			"claude-3-7-sonnet": {InputPerMTok: 3.0, OutputPerMTok: 15.0, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.75},
+			"claude-3-5-sonnet": {InputPerMTok: 3.0, OutputPerMTok: 15.0, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.75},
+			"claude-3-5-haiku":  {InputPerMTok: 0.80, OutputPerMTok: 4.0, CacheReadPerMTok: 0.08, CacheWritePerMTok: 1.00},
+			"gpt-4o-mini":       {InputPerMTok: 0.15, OutputPerMTok: 0.60, CacheReadPerMTok: 0.075, CacheWritePerMTok: 0.15},
+			"gpt-4o":            {InputPerMTok: 2.50, OutputPerMTok: 10.0, CacheReadPerMTok: 1.25, CacheWritePerMTok: 2.50},
+			"gpt-4.1-mini":      {InputPerMTok: 0.40, OutputPerMTok: 1.60, CacheReadPerMTok: 0.10, CacheWritePerMTok: 0.40},
+			"gpt-4.1-nano":      {InputPerMTok: 0.10, OutputPerMTok: 0.40, CacheReadPerMTok: 0.025, CacheWritePerMTok: 0.10},
+			"gpt-4.1":           {InputPerMTok: 2.00, OutputPerMTok: 8.00, CacheReadPerMTok: 0.50, CacheWritePerMTok: 2.00},
+			"o3-mini":           {InputPerMTok: 1.10, OutputPerMTok: 4.40, CacheReadPerMTok: 0.55, CacheWritePerMTok: 1.10},
+			"o3":                {InputPerMTok: 2.00, OutputPerMTok: 8.00, CacheReadPerMTok: 0.50, CacheWritePerMTok: 2.00},
+			"o4-mini":           {InputPerMTok: 1.10, OutputPerMTok: 4.40, CacheReadPerMTok: 0.275, CacheWritePerMTok: 1.10},
+		},
+	}
+}
+
+// LoadPricing reads a versioned JSON pricing file, or returns DefaultPricing
+// when path is empty.
+func LoadPricing(path string) (*PricingConfig, error) {
+	if strings.TrimSpace(path) == "" {
+		return DefaultPricing(), nil
+	}
+	b, err := os.ReadFile(path) // #nosec G304 -- the configuration names the file
+	if err != nil {
+		return nil, fmt.Errorf("llm pricing file: %w", err)
+	}
+	var cfg PricingConfig
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return nil, fmt.Errorf("llm pricing file %s: %w", path, err)
+	}
+	if cfg.Version == "" {
+		cfg.Version = "custom"
+	}
+	if cfg.Models == nil {
+		cfg.Models = map[string]ModelPrice{}
+	}
+	return &cfg, nil
+}
+
+// RateFor looks up the pricing for model using exact match first, then
+// longest lower-cased prefix match, falling back to Default.
+func (p *PricingConfig) RateFor(model string) ModelPrice {
+	if p == nil {
+		return DefaultPricing().RateFor(model)
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m != "" {
+		if r, ok := p.Models[m]; ok {
+			return r
+		}
+		bestLen := 0
+		var best ModelPrice
+		for k, v := range p.Models {
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(m, lk) && len(lk) > bestLen {
+				bestLen = len(lk)
+				best = v
+			}
+		}
+		if bestLen > 0 {
+			return best
+		}
+	}
+	return p.Default
+}
+
+// CostUSD computes USD cost for u using model (or u.Model if model is empty).
+func (p *PricingConfig) CostUSD(model string, u UsageTokens) float64 {
+	if model == "" {
+		model = u.Model
+	}
+	r := p.RateFor(model)
+	const perMTok = 1_000_000.0
+	return (float64(u.InputTokens)*r.InputPerMTok +
+		float64(u.OutputTokens)*r.OutputPerMTok +
+		float64(u.CacheReadTokens)*r.CacheReadPerMTok +
+		float64(u.CacheWriteTokens)*r.CacheWritePerMTok) / perMTok
+}

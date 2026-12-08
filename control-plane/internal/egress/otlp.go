@@ -1,0 +1,282 @@
+package egress
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// otlpEvent is one telemetry event (LLM call or quota/runaway breach) exported
+// via OTLP/HTTP JSON using Go's standard library only.
+type otlpEvent struct {
+	Start      time.Time
+	End        time.Time
+	JobID      string
+	Workstream string
+	Attempt    uint64
+	System     string
+	Model      string
+	StatusCode int
+	Usage      UsageTokens
+	CostUSD    float64
+	StopReason string // non-empty on quota_exceeded / runaway_loop breach
+}
+
+type otlpExporter struct {
+	endpoint  string
+	deployEnv string
+	client    *http.Client
+	log       *slog.Logger
+
+	ch     chan otlpEvent
+	wg     sync.WaitGroup
+	mu     sync.Mutex
+	closed bool
+}
+
+func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter {
+	ep := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if ep == "" {
+		return nil
+	}
+	if deployEnv == "" {
+		deployEnv = "unknown"
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	e := &otlpExporter{
+		endpoint:  ep,
+		deployEnv: deployEnv,
+		client:    &http.Client{Timeout: 5 * time.Second},
+		log:       log,
+		ch:        make(chan otlpEvent, 256),
+	}
+	e.wg.Add(1)
+	go e.loop()
+	return e
+}
+
+func (e *otlpExporter) emit(ev otlpEvent) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return
+	}
+	select {
+	case e.ch <- ev:
+	default:
+		e.log.Warn("otlp export queue full, dropping event", slog.String("job", ev.JobID))
+	}
+}
+
+// close drains queued OTLP events and stops the background worker.
+func (e *otlpExporter) close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	if !e.closed {
+		e.closed = true
+		close(e.ch)
+	}
+	e.mu.Unlock()
+	e.wg.Wait()
+}
+
+func (e *otlpExporter) loop() {
+	defer e.wg.Done()
+	for ev := range e.ch {
+		e.sendEvent(ev)
+	}
+}
+
+func (e *otlpExporter) sendEvent(ev otlpEvent) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e.postJSON(ctx, e.endpoint+"/v1/metrics", e.buildMetricsPayload(ev))
+	e.postJSON(ctx, e.endpoint+"/v1/traces", e.buildTracesPayload(ev))
+}
+
+func (e *otlpExporter) postJSON(ctx context.Context, url string, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.client.Do(req)
+	if err != nil {
+		e.log.Warn("otlp export failed", slog.String("url", url), slog.String("error", err.Error()))
+		return
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		e.log.Warn("otlp collector returned error", slog.String("url", url), slog.Int("status", resp.StatusCode))
+	}
+}
+
+type otlpKV struct {
+	Key   string       `json:"key"`
+	Value otlpAnyValue `json:"value"`
+}
+
+type otlpAnyValue struct {
+	StringValue *string  `json:"stringValue,omitempty"`
+	IntValue    *string  `json:"intValue,omitempty"`
+	DoubleValue *float64 `json:"doubleValue,omitempty"`
+}
+
+func kvStr(k, v string) otlpKV {
+	return otlpKV{Key: k, Value: otlpAnyValue{StringValue: &v}}
+}
+
+func kvInt(k string, v int64) otlpKV {
+	s := strconv.FormatInt(v, 10)
+	return otlpKV{Key: k, Value: otlpAnyValue{IntValue: &s}}
+}
+
+func kvFloat(k string, v float64) otlpKV {
+	return otlpKV{Key: k, Value: otlpAnyValue{DoubleValue: &v}}
+}
+
+func (e *otlpExporter) resourceAttrs() []otlpKV {
+	return []otlpKV{
+		kvStr("service.name", "cp-egress"),
+		kvStr("deploy.env", e.deployEnv),
+	}
+}
+
+func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
+	attrs := []otlpKV{
+		kvStr("workstream.id", ev.Workstream),
+		kvStr("job.id", ev.JobID),
+		kvInt("attempt", int64(ev.Attempt)), // #nosec G115 -- attempt counter is small
+		kvStr("deploy.env", e.deployEnv),
+	}
+	if ev.System != "" {
+		attrs = append(attrs, kvStr("gen_ai.system", ev.System))
+	}
+	if ev.Model != "" {
+		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Model))
+	}
+	if ev.StopReason != "" {
+		attrs = append(attrs, kvStr("egress.stop_reason", ev.StopReason))
+	}
+	return attrs
+}
+
+func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
+	startNano := strconv.FormatInt(ev.Start.UnixNano(), 10)
+	endNano := strconv.FormatInt(ev.End.UnixNano(), 10)
+	attrs := e.baseAttrs(ev)
+
+	sumInt := func(name, unit string, val int64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"sum": map[string]any{
+				"aggregationTemporality": 1, // DELTA
+				"isMonotonic":            true,
+				"dataPoints": []map[string]any{{
+					"attributes":        attrs,
+					"startTimeUnixNano": startNano,
+					"timeUnixNano":      endNano,
+					"asInt":             strconv.FormatInt(val, 10),
+				}},
+			},
+		}
+	}
+	sumDouble := func(name, unit string, val float64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"sum": map[string]any{
+				"aggregationTemporality": 1, // DELTA
+				"isMonotonic":            true,
+				"dataPoints": []map[string]any{{
+					"attributes":        attrs,
+					"startTimeUnixNano": startNano,
+					"timeUnixNano":      endNano,
+					"asDouble":          val,
+				}},
+			},
+		}
+	}
+
+	var metrics []map[string]any
+	if ev.StopReason != "" {
+		metrics = append(metrics, sumInt("egress.quota.breaches", "1", 1))
+	} else {
+		metrics = append(metrics,
+			sumInt("egress.llm.tokens.input", "{token}", ev.Usage.InputTokens+ev.Usage.CacheReadTokens+ev.Usage.CacheWriteTokens),
+			sumInt("egress.llm.tokens.output", "{token}", ev.Usage.OutputTokens),
+			sumDouble("egress.llm.cost.usd", "USD", ev.CostUSD),
+		)
+	}
+
+	return map[string]any{
+		"resourceMetrics": []map[string]any{{
+			"resource": map[string]any{"attributes": e.resourceAttrs()},
+			"scopeMetrics": []map[string]any{{
+				"scope":   map[string]any{"name": "cp-egress"},
+				"metrics": metrics,
+			}},
+		}},
+	}
+}
+
+func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
+	attrs := e.baseAttrs(ev)
+	attrs = append(attrs,
+		kvInt("http.response.status_code", int64(ev.StatusCode)),
+		kvInt("gen_ai.usage.input_tokens", ev.Usage.InputTokens),
+		kvInt("gen_ai.usage.output_tokens", ev.Usage.OutputTokens),
+		kvInt("gen_ai.usage.cache_read_input_tokens", ev.Usage.CacheReadTokens),
+		kvInt("gen_ai.usage.cache_creation_input_tokens", ev.Usage.CacheWriteTokens),
+		kvFloat("egress.llm.cost.usd", ev.CostUSD),
+	)
+	status := map[string]any{"code": 1} // OK
+	if ev.StopReason != "" || ev.StatusCode >= 400 {
+		status = map[string]any{"code": 2, "message": ev.StopReason} // ERROR
+	}
+	span := map[string]any{
+		"traceId":           randomHex(16),
+		"spanId":            randomHex(8),
+		"name":              "gen_ai.chat",
+		"kind":              3, // SPAN_KIND_CLIENT
+		"startTimeUnixNano": strconv.FormatInt(ev.Start.UnixNano(), 10),
+		"endTimeUnixNano":   strconv.FormatInt(ev.End.UnixNano(), 10),
+		"attributes":        attrs,
+		"status":            status,
+	}
+	return map[string]any{
+		"resourceSpans": []map[string]any{{
+			"resource": map[string]any{"attributes": e.resourceAttrs()},
+			"scopeSpans": []map[string]any{{
+				"scope": map[string]any{"name": "cp-egress"},
+				"spans": []map[string]any{span},
+			}},
+		}},
+	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
