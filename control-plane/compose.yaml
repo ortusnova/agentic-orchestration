@@ -380,7 +380,7 @@ services:
     networks: [internal]
 
   huly-elastic:
-    image: docker.io/library/elasticsearch:7.14.2@sha256:f05ab7f4d2aa5040813a0ea4eb76fa99bb31459937a4539efe2f2c2dbb2109fb
+    image: docker.io/library/elasticsearch:9.5.5@sha256:8baa90f33c54cbe3c964401d8263c696e7ce2f2a74b12143d7e9e51d5e931168
     container_name: cp-huly-elastic
     restart: unless-stopped
     environment:
