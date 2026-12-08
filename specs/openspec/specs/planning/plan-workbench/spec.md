@@ -100,14 +100,6 @@ Selecting a node SHALL also offer it to the chat as context. With nothing select
 - **WHEN** a person selects a story whose worker runs and whose broker reported
 - **THEN** its details offer to watch the worker
 
-### Requirement: Sync with preview
-The workbench SHALL offer a sync action. It SHALL request a preview from Sortie and show the writes listed there, releases and approvals included. The graph it sends SHALL carry, for each story, its approval, `release`, `review`, `approved_by`, and `approved_at`. The sync SHALL apply only after the person confirms. When the configured tracker lacks a needed capability, the workbench SHALL show which capability is missing and SHALL NOT offer to apply.
-
-#### Scenario: Confirming a sync
-- **WHEN** the person starts a sync
-- **THEN** the workbench shows how many issues will be created and updated, how many relations will be added and removed, and how many stories will be released
-- **AND** nothing reaches the tracker until the person confirms
-
 ### Requirement: Access
 The workbench SHALL require a person to sign in before showing any plan or chat. Sign-in and roles SHALL follow `planning/workbench-identity`. It SHALL use its own server-side credentials for Sortie and `acp-broker`, and SHALL never expose those credentials, or any identity provider token, to the browser.
 
@@ -118,3 +110,62 @@ The workbench SHALL require a person to sign in before showing any plan or chat.
 #### Scenario: Signed out
 - **WHEN** a person without a session opens a project
 - **THEN** the workbench shows no plan or chat before they sign in
+
+### Requirement: The approved plan syncs on its own
+The workbench SHALL sync a project's plan to the tracker, through Sortie's preview and apply, without asking for confirmation. It SHALL start a sync no more than 2 seconds after any of these: an approval, a pull-back, a cancel, a confirmed supersede, or a change to the project's validated graph. It SHALL run at most one sync of a project at a time. A trigger during a sync SHALL cause exactly one more sync after it. The graph it sends SHALL carry, for each story, its approval, `release`, `review`, `approved_by`, and `approved_at`. While the plan is invalid, the workbench SHALL NOT sync it. When Sortie reports a missing tracker capability, it SHALL NOT apply.
+
+#### Scenario: Approval starts the work
+- **WHEN** an approver approves story `billing/b1`, whose blockers are all approved or merged
+- **THEN** within 2 seconds the workbench syncs, and `billing/b1` is released
+- **AND** no dialog asks the person to confirm
+
+#### Scenario: Several approvals in a row
+- **WHEN** an approver approves three stories, one after another, while a sync runs
+- **THEN** the workbench runs one more sync after the running one, and that sync carries all three approvals
+
+#### Scenario: An invalid plan
+- **WHEN** the planning agent leaves the plan invalid
+- **THEN** no sync runs until the plan is valid again
+- **AND** the top bar says the tracker is not updated because the plan is invalid
+
+### Requirement: A release asks Sortie to poll at once
+After a sync that released at least one story, the workbench SHALL ask Sortie to poll its tracker at once (`POST /api/v1/refresh`, with Sortie's control token). A failure of that request SHALL NOT fail the sync; the story then starts at Sortie's next poll.
+
+#### Scenario: A released story starts without waiting for the poll
+- **WHEN** a sync releases `billing/b1`
+- **THEN** the workbench calls Sortie's refresh once
+- **AND** Sortie dispatches `billing/b1` on that poll, not on the next timed poll
+
+### Requirement: The tracker is never shown out of date
+Syncing SHALL be invisible. The workbench SHALL NOT show a sync status, a sync time, or the word "sync" while the tracker matches the plan, or while a sync runs. A story that is not approved SHALL read "Not approved", never "Not synced". When a sync fails, the top bar SHALL say that the tracker is not updated, and why, in words a person acts on; opening it SHALL show the failed write, if any, and when the next try runs. A failed sync SHALL be retried with backoff of at most 60 seconds, and at the next trigger. A person with the `planner` role SHALL be able to retry a failed sync at once. The notice SHALL disappear when a sync succeeds. A read-only workbench SHALL say it is read-only.
+
+#### Scenario: Sortie is unreachable
+- **WHEN** a sync fails because Sortie does not answer
+- **THEN** the top bar says the tracker is not updated, because Sortie is unreachable
+- **AND** the workbench retries within 60 seconds, and the notice disappears once a sync succeeds
+
+#### Scenario: Nothing to say
+- **WHEN** the last sync succeeded, or a sync is running, or none has run yet
+- **THEN** the top bar shows nothing about the tracker
+
+#### Scenario: A story nobody approved
+- **WHEN** `billing/tax` is a draft
+- **THEN** its node reads "Not approved"
+
+### Requirement: A delivered story reads as done
+The workbench SHALL look up each pull request a story names, on GitHub, with a token from its environment. When every one is merged, the story SHALL read as Done, with a link to each pull request and its merge commit, wherever and however the work was done. It SHALL count as done for its epic's progress and as approved and done for the release gate, so a story that depends on it can be released. It SHALL offer no Approve, and a sync SHALL NOT release it. When a pull request is open, closed without merging, or cannot be looked up, the story SHALL read "Delivery not confirmed", with the pull request and the reason, and SHALL count as not done. The workbench SHALL look a pull request up again at least every ten minutes until it is merged, and never again after.
+
+#### Scenario: Merged by hand
+- **WHEN** `homelab-image` names `ortusnova/homelab#85`, which is merged
+- **THEN** its node reads Done, links to `ortusnova/homelab#85`, and offers no Approve
+- **AND** a sync does not release it
+
+#### Scenario: A dependent is released
+- **WHEN** `homelab-pilot` is approved and depends on `taichi-instance` and `smolvm-machine-shape`
+- **AND** `taichi-instance` is delivered and `smolvm-machine-shape` is approved
+- **THEN** `homelab-pilot` is ready
+
+#### Scenario: Not merged yet
+- **WHEN** a story names a pull request that is still open
+- **THEN** it reads "Delivery not confirmed", naming the pull request and that it is open
+- **AND** it reads Done within ten minutes of the merge, without a reload

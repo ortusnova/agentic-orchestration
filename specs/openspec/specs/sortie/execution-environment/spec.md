@@ -6,7 +6,7 @@ Lets a workflow choose where workspace code runs. Every operation that runs code
 ## Requirements
 
 ### Requirement: Workflow selects an execution environment kind
-Sortie SHALL read `environment.kind` from the workflow front matter. The accepted values are `local` and `smolvm`. When `environment` or `environment.kind` is absent, the kind SHALL be `local`. An unknown kind SHALL fail validation with an error that names the setting and the value.
+Sortie SHALL read `environment.kind` from the workflow front matter. The accepted values are `local` and `remote`. Under `remote`, Sortie hands each run to worker hosts (the Ortus Nova spec store's `agent-platform/worker-dispatch`). When `environment` or `environment.kind` is absent, the kind SHALL be `local`. The retired kind `smolvm` SHALL fail validation with an error that names `environment.kind`, `smolvm` and `remote`. Any other unknown kind SHALL fail validation with an error that names the setting and the value.
 
 At startup, a validation failure SHALL stop Sortie. On reload, Sortie SHALL keep the previous configuration and report the failure through `LastLoadError()`.
 
@@ -18,6 +18,14 @@ At startup, a validation failure SHALL stop Sortie. On reload, Sortie SHALL keep
 - **WHEN** a running Sortie reloads a workflow that sets `environment.kind: firecracker`
 - **THEN** Sortie keeps running with the previous configuration
 - **AND** `LastLoadError()` reports an error that names `environment.kind` and `firecracker`
+
+#### Scenario: The remote kind
+- **WHEN** a workflow sets `environment.kind: remote`
+- **THEN** validation accepts it
+
+#### Scenario: Retired
+- **WHEN** a workflow sets `environment.kind: smolvm`
+- **THEN** validation fails with an error that names `environment.kind`, `smolvm` and the `remote` kind
 
 ### Requirement: The local kind preserves current behavior
 With the `local` kind, Sortie SHALL run agents, hooks, verification commands, reaction triage, and git inspection exactly as it does without this change, on the host, in the host workspace directory.
@@ -59,13 +67,6 @@ When `environment.host_prefix` is set to a non-empty list of strings, Sortie SHA
 - **AND** the agent command is `opencode acp`
 - **THEN** the `acp-broker` process runs on the host and receives `SORTIE_SESSION_TOKEN`
 - **AND** `opencode acp` runs inside the issue's VM
-
-### Requirement: smolvm excludes SSH workers
-Validation SHALL fail when `environment.kind` is `smolvm` and `worker.ssh_hosts` is non-empty. The error SHALL name both settings.
-
-#### Scenario: Both configured
-- **WHEN** a workflow sets `environment.kind: smolvm` and lists one SSH host
-- **THEN** validation fails with an error naming `environment.kind` and `worker.ssh_hosts`
 
 ### Requirement: No fallback to local execution
 When an issue's environment cannot be prepared, Sortie SHALL fail that workspace preparation and handle it as it handles any preparation failure today. It SHALL NOT run the issue's hooks or agent on the host instead.

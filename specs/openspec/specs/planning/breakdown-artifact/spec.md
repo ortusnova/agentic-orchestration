@@ -20,6 +20,7 @@ A change that uses the planning schema SHALL have a `breakdown.yaml` artifact in
 ### Requirement: Published schema
 The breakdown format SHALL be defined by a versioned JSON Schema file, checked into the spec store. Every breakdown SHALL carry `schema_version`. The schema SHALL define these fields:
 - the top-level `status` and `approved_digest`, both optional and deprecated: they are read only to import approvals made before approvals moved to the workbench;
+- the top-level `repository`, optional and kebab-case: the repository every deliverable lands in, by the name Sortie's workflow lists it under;
 - a list `deliverables`.
 
 Each deliverable SHALL have these fields:
@@ -31,7 +32,8 @@ Each deliverable SHALL have these fields:
 - `acceptance_criteria`, a list of at least one string;
 - `notes`, an optional string;
 - `review`, optional, `human` or `criteria`;
-- `supersedes`, optional, a ref to the deliverable it replaces.
+- `supersedes`, optional, a ref to the deliverable it replaces;
+- `repository`, optional and kebab-case, which overrides the top-level `repository`.
 
 Unknown fields SHALL be rejected.
 
@@ -48,6 +50,11 @@ Unknown fields SHALL be rejected.
 - **WHEN** a breakdown has no `status`
 - **THEN** it passes the schema
 
+#### Scenario: A repository name with a space
+- **WHEN** a deliverable has `repository: Not OK`
+- **THEN** checking the file against the schema fails
+- **AND** the error names the deliverable and `repository`
+
 ### Requirement: Story approval before sync
 Approval SHALL be recorded per story by the plan workbench (`planning/story-approval`), never in the breakdown file. Only stories that read as approved SHALL be synced. A breakdown's `status` SHALL NOT approve anything.
 
@@ -58,3 +65,18 @@ Approval SHALL be recorded per story by the plan workbench (`planning/story-appr
 #### Scenario: A status in the file
 - **WHEN** a breakdown says `status: approved` and the workbench holds no approval for its stories, after the one-time import
 - **THEN** its stories read as draft
+
+### Requirement: A story names the pull request that delivered it
+A breakdown's deliverable SHALL accept an optional `delivered_by`: a list of one or more pull requests, each `owner/repo#number`. The plan validator SHALL refuse any other form, naming the deliverable and the value. The breakdown schema SHALL declare the field. `delivered_by` SHALL NOT count toward the digest a story's approval covers, so naming the pull request neither returns an approved story to draft nor counts as an edit to a started one.
+
+#### Scenario: Built by hand
+- **WHEN** `run-homelab-through-sortie/homelab-image` carries `delivered_by: [ortusnova/homelab#85]`
+- **THEN** the plan validates
+
+#### Scenario: Not a pull request
+- **WHEN** a deliverable carries `delivered_by: [homelab#85]`
+- **THEN** validation fails, naming the deliverable and `homelab#85`
+
+#### Scenario: A store whose schema predates the field
+- **WHEN** the workbench opens a project whose store holds the workbench's older breakdown schema
+- **THEN** it writes the current schema into the store, and `delivered_by` validates
