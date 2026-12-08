@@ -10,8 +10,9 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from .auth import (
-    APPROVER, COOKIE_NAME, LOGIN_COOKIE_NAME, LOGIN_MAX_AGE, PLANNER, REVIEW_JOB_HEADER, REVIEW_KEY_HEADER, Identity,
-    Sessions, local_identity, review_identity, roles_from_groups, safe_next, verify_password,
+    APPROVER, COOKIE_NAME, DEFAULT_PROXY_USER_HEADER, LOGIN_COOKIE_NAME, LOGIN_MAX_AGE, PLANNER, REVIEW_JOB_HEADER,
+    REVIEW_KEY_HEADER, Identity, Sessions, local_identity, proxy_identity, review_identity, roles_from_groups,
+    safe_next, verify_password,
 )
 from .config import Config
 from .oidc import OIDCClient, OIDCError, pkce_pair
@@ -21,13 +22,40 @@ class LoginBody(BaseModel):
     password: str
 
 
-def make_checks(sessions: Sessions, review_key: str = "") -> tuple[Callable, Callable[[str], Callable]]:
+def make_checks(
+    sessions: Sessions,
+    review_key: str = "",
+    config: Config | None = None,
+) -> tuple[Callable, Callable[[str], Callable]]:
     """``current_identity``, a dependency that returns the signed-in person or
     answers 401, and ``require_role(role)``, one that also answers 403. With
     ``review_key``, a preview's, a request that carries it in
-    ``REVIEW_KEY_HEADER`` is its review's (``review_identity``)."""
+    ``REVIEW_KEY_HEADER`` is its review's (``review_identity``).
+
+    When ``config.proxy_auth`` is enabled, every request authenticates strictly
+    from the trusted reverse-proxy headers (e.g. Authentik forward-auth) rather
+    than session cookies.
+    """
 
     def current_identity(request: Request) -> Identity:
+        if config is not None and config.proxy_auth:
+            user_header = config.proxy_auth_user_header or DEFAULT_PROXY_USER_HEADER
+            identity = proxy_identity(
+                user=request.headers.get(user_header),
+                groups=request.headers.get(config.proxy_auth_groups_header) if config.proxy_auth_groups_header else None,
+                email=request.headers.get(config.proxy_auth_email_header) if config.proxy_auth_email_header else None,
+                name=request.headers.get(config.proxy_auth_name_header) if config.proxy_auth_name_header else None,
+                uid=request.headers.get(config.proxy_auth_uid_header) if config.proxy_auth_uid_header else None,
+                approver_group=config.proxy_auth_approver_group,
+                planner_group=config.proxy_auth_planner_group,
+            )
+            if identity is None and review_key:
+                identity = review_identity(review_key, request.headers.get(REVIEW_KEY_HEADER),
+                                           request.headers.get(REVIEW_JOB_HEADER))
+            if identity is None:
+                raise HTTPException(status_code=401, detail="missing proxy authentication header")
+            return identity
+
         identity = sessions.identity(request.cookies.get(COOKIE_NAME))
         if identity is None and review_key:
             identity = review_identity(review_key, request.headers.get(REVIEW_KEY_HEADER),
@@ -60,6 +88,8 @@ def auth_router(config: Config, sessions: Sessions, oidc: OIDCClient | None, cur
     @router.get("/auth/mode")
     def mode() -> dict:
         """Public: how a person signs in here."""
+        if config.proxy_auth:
+            return {"mode": "proxy"}
         return {"mode": "oidc" if oidc else "local"}
 
     @router.get("/about")
@@ -70,6 +100,8 @@ def auth_router(config: Config, sessions: Sessions, oidc: OIDCClient | None, cur
 
     @router.post("/login")
     def login(body: LoginBody, response: Response) -> dict:
+        if config.proxy_auth:
+            raise HTTPException(status_code=404, detail="local password login is disabled in proxy auth mode")
         if oidc is not None:
             raise HTTPException(status_code=404, detail="sign in through the identity provider")
         if not verify_password(body.password, config.password_hash):

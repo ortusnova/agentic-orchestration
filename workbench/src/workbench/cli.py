@@ -71,9 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"workbench: {exc}", file=sys.stderr)
         return 2
-    if not config.oidc and not is_loopback(args.host) and not config.allow_local_mode:
+    if not config.oidc and not config.proxy_auth and not is_loopback(args.host) and not config.allow_local_mode:
         print(f"workbench: local mode (one shared password) on {args.host}, which is not a loopback address: "
-              "set WORKBENCH_OIDC_ISSUER, or WORKBENCH_ALLOW_LOCAL_MODE=1 to accept it", file=sys.stderr)
+              "set WORKBENCH_OIDC_ISSUER, WORKBENCH_AUTH_MODE=proxy, or WORKBENCH_ALLOW_LOCAL_MODE=1 to accept it",
+              file=sys.stderr)
         return 2
     src = Path(__file__).resolve().parents[1]
     uvicorn.run(

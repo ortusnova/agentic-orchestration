@@ -2,7 +2,7 @@
   import { api, ApiError } from "../lib/api";
   import { SIGN_IN_ERRORS, session } from "../lib/identity.svelte";
 
-  let { mode, error: signInError = "", onsignedin }: { mode: "oidc" | "local"; error?: string; onsignedin: () => void } = $props();
+  let { mode, error: signInError = "", onsignedin }: { mode: "oidc" | "local" | "proxy"; error?: string; onsignedin: () => void } = $props();
   let password = $state("");
   let error = $state("");
   let busy = $state(false);
@@ -34,6 +34,12 @@
       <p>Sign in with your team account to see the plan and talk to the planning agent.</p>
       {#if shown}<p class="error" role="alert">{shown}</p>{/if}
       <a class="button" {href}>Sign in</a>
+    </div>
+  {:else if mode === "proxy"}
+    <div class="box">
+      <h1>Plan workbench</h1>
+      <p>Authentication is managed by the access proxy. Reload after signing in through Authentik.</p>
+      {#if shown}<p class="error" role="alert">{shown}</p>{/if}
     </div>
   {:else}
     <form class="box" onsubmit={submit}>

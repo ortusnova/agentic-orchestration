@@ -22,6 +22,13 @@ LOGIN_MAX_AGE = 600
 PLANNER = "planner"
 APPROVER = "approver"
 LOCAL_ISSUER = "local"
+PROXY_ISSUER = "proxy"
+DEFAULT_PROXY_USER_HEADER = "X-authentik-username"
+DEFAULT_PROXY_GROUPS_HEADER = "X-authentik-groups"
+DEFAULT_PROXY_EMAIL_HEADER = "X-authentik-email"
+DEFAULT_PROXY_NAME_HEADER = "X-authentik-name"
+DEFAULT_PROXY_UID_HEADER = "X-authentik-uid"
+DEFAULT_PROXY_APPROVER_GROUP = "approvers"
 # A preview's review (workbench.preview): the control plane's egress gate
 # gives each request of a review job to a preview the previews' review key
 # and the job, in these headers, and drops any value the job sent.
@@ -90,6 +97,59 @@ def review_identity(key: str, header_key: str | None, job: str | None) -> Identi
         return None
     job = (job or "").strip()[:64] or "review"
     return Identity(iss=REVIEW_ISSUER, sub=job, name=f"Review of {job}", email="", roles=(PLANNER, APPROVER), mode="local")
+
+
+def parse_proxy_groups(raw: str | None) -> tuple[str, ...]:
+    """Parse a reverse-proxy group header (Authentik uses ``|``; commas are also accepted)."""
+    if not raw:
+        return ()
+    parts: list[str] = []
+    for chunk in raw.replace("|", ",").split(","):
+        name = chunk.strip()
+        if name:
+            parts.append(name)
+    return tuple(parts)
+
+
+def proxy_identity(
+    *,
+    user: str | None,
+    groups: str | None = None,
+    email: str | None = None,
+    name: str | None = None,
+    uid: str | None = None,
+    approver_group: str = DEFAULT_PROXY_APPROVER_GROUP,
+    planner_group: str = "",
+) -> Identity | None:
+    """Build an identity from trusted reverse-proxy forward-auth headers (e.g. Authentik).
+
+    Returns ``None`` when the user header is missing or blank. Group membership is
+    mapped to ``approver`` (which includes ``planner``) vs ``planner``. When
+    ``planner_group`` is empty, any authenticated proxy user receives ``planner``;
+    when ``planner_group`` is set, users outside both groups receive no roles.
+    """
+    username = (user or "").strip()
+    if not username:
+        return None
+    member_groups = set(parse_proxy_groups(groups))
+    approver_groups = set(parse_proxy_groups(approver_group))
+    planner_groups = set(parse_proxy_groups(planner_group))
+    if approver_groups and member_groups & approver_groups:
+        roles: tuple[str, ...] = (PLANNER, APPROVER)
+    elif planner_groups:
+        roles = (PLANNER,) if member_groups & planner_groups else ()
+    else:
+        roles = (PLANNER,)
+    sub = (uid or "").strip() or username
+    display_name = (name or "").strip() or username
+    return Identity(
+        iss=PROXY_ISSUER,
+        sub=sub,
+        name=display_name,
+        email=(email or "").strip(),
+        roles=roles,
+        mode="proxy",
+    )
 
 
 def roles_from_groups(groups: object, planner_group: str, approver_group: str) -> tuple[str, ...]:
