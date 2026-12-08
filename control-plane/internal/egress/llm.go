@@ -61,8 +61,8 @@ type LLMMetering struct {
 }
 
 type cachedLeaf struct {
-	cert      *tls.Certificate
-	notAfter  time.Time
+	cert     *tls.Certificate
+	notAfter time.Time
 }
 
 type nonoConnectError struct {
@@ -439,8 +439,7 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 
 	resp, err := g.llmTransportFor(nono).RoundTrip(outReq)
 	if err != nil {
-		var nce *nonoConnectError
-		if errors.As(err, &nce) {
+		if nce, ok := errors.AsType[*nonoConnectError](err); ok {
 			g.log.Info("egress refused", append(attrs, slog.Int("status", nce.status), slog.String("reason", "nono refused"))...)
 			if nce.contentType != "" {
 				w.Header().Set("Content-Type", nce.contentType)
