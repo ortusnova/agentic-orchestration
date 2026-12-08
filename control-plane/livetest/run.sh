@@ -32,7 +32,7 @@ export CP_LIVE_DIR=${CP_LIVE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/cp-live.XXXXXX")}
 export CP_HOME=$CP_LIVE_DIR/home
 export CP_SORTIE_CONFIG_DIR=$CP_LIVE_DIR/sortie
 export CP_NONO_DIR=$CP_LIVE_DIR/nono
-export CP_COMPOSE_FILES=$LIVE/compose.test.yaml
+export CP_COMPOSE_FILES="$LIVE/compose.test.yaml${CP_COMPOSE_FILES:+ $CP_COMPOSE_FILES}"
 export CP_PUBLIC_BIND=127.0.0.1 CP_PUBLIC_PORT=${CP_PUBLIC_PORT:-8443}
 export CPCTL=$CP_LIVE_DIR/bin/cpctl
 
