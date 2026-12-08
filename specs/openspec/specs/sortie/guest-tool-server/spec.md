@@ -6,9 +6,9 @@ Lets an agent running inside an execution environment use Sortie's MCP tools, wh
 ## Requirements
 
 ### Requirement: Tools are served from the host
-For a session in a `smolvm` environment, Sortie SHALL listen on a per-issue Unix socket on the host, outside the workspace, and make it reachable in the guest at `/run/sortie/tools.sock`. For each connection, Sortie SHALL run its MCP tool server on the host, with the session's environment, connected to that socket.
+For an agent session in a `smolvm` environment, Sortie SHALL run its MCP tool server on the host, over Streamable HTTP on a loopback port, with a bearer valid only for that session, as it does for an SSH worker. While the session runs, Sortie SHALL listen on the issue's tool channel socket on the host, outside the workspace and mounted in the guest at `/run/sortie/tools.sock`, and SHALL join each connection to the tool server's port.
 
-The MCP configuration Sortie generates for the session SHALL launch, in the guest, a relay that connects to the socket. That relay SHALL be the Sortie binary from the read-only directory, run as `mcp-relay /run/sortie/tools.sock`. Agent kinds that read the MCP configuration from a path SHALL receive its guest path.
+The agent SHALL receive Sortie's tool server as the HTTP server `http://127.0.0.1:47800/mcp`, declared inline, never as a file path. The bearer SHALL reach the agent by variable name, with a value that never appears on a command line. Stdio servers from the operator's `mcp_config` SHALL be left out, and the session SHALL declare the gap. The generated MCP configuration SHALL be written to the host-only `.sortie-host` directory, not to the shared `.sortie`.
 
 #### Scenario: Agent calls a Sortie tool
 - **WHEN** an agent in the VM calls the `sortie_status` tool
@@ -18,25 +18,14 @@ The MCP configuration Sortie generates for the session SHALL launch, in the gues
 #### Scenario: Tracker credentials stay on the host
 - **WHEN** an agent session runs in the VM
 - **THEN** no guest file or guest process environment holds the tracker credentials or the workflow file
+- **AND** `/workspace/.sortie/mcp.json` does not exist in the guest
 
-### Requirement: Relay fails fast when no server listens
-When the socket accepts a connection but no tool server answers, `mcp-relay` SHALL write `tool server unavailable` to standard error and exit with a non-zero status. It SHALL NOT wait for input indefinitely.
-
-#### Scenario: Sortie not listening
-- **WHEN** the host listener for the issue is not running
-- **AND** the agent starts the relay
-- **THEN** the relay exits non-zero with `tool server unavailable` on standard error
-
-### Requirement: Tools survive a Sortie restart
-After Sortie restarts, it SHALL listen again on the same socket path for every workspace that has a VM. A VM that was running SHALL reach the new listener without being restarted.
-
-#### Scenario: Restart while a VM runs
-- **WHEN** Sortie restarts while the VM of issue `VM-1` keeps running
-- **AND** an agent in that VM starts the relay afterwards
-- **THEN** the tool call succeeds
+#### Scenario: A request without the bearer
+- **WHEN** a guest process connects to `127.0.0.1:47800` without the session's bearer
+- **THEN** the tool server refuses the request
 
 ### Requirement: Socket scoped to its issue
-Each socket SHALL serve only its own issue. The tool server started for a connection SHALL carry that issue's identity and that issue's workspace.
+Each socket SHALL serve only its own issue, and only while one of its agent sessions runs. It SHALL lead only to that session's tool server, which carries that issue's identity and that issue's workspace.
 
 #### Scenario: Two issues
 - **WHEN** issues `VM-1` and `VM-2` both have running VMs
