@@ -43,8 +43,9 @@ export function renderQuestion(text: string): string {
   let fenced = false;
   for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
     const t = line.trim();
-    if (t.startsWith("```")) fenced = !fenced;
-    const structural = fenced || /^([-*+] |\d+[.)] |\||#|>)/.test(t) || /^\s/.test(line);
+    const isFence = t.startsWith("```");
+    if (isFence) fenced = !fenced;
+    const structural = isFence || fenced || /^([-*+] |\d+[.)] |\||#|>)/.test(t) || /^\s/.test(line);
     const prev = out.length ? out[out.length - 1] : "";
     if (!structural && t && prev.trim()) out.push("");
     out.push(line);
