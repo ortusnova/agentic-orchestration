@@ -352,7 +352,7 @@ services:
 
   # Huly's stores, reachable only on the internal network.
   huly-cockroach:
-    image: docker.io/cockroachdb/cockroach:latest-v24.3@sha256:c26f6eca2ce7ab783862cca4a88f6b8b0da006864e16109b1bb3e30d7670bab9
+    image: docker.io/cockroachdb/cockroach:latest-v26.4@sha256:13331054ac7b815bcf7d4396e3416d3ef53522be308b5c4a8155079f35fe58a1
     container_name: cp-huly-cockroach
     restart: unless-stopped
     command: ["start-single-node", "--insecure"]
