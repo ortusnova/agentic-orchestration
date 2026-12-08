@@ -1,0 +1,155 @@
+"""HTTP routes proxying cp-egress's live LLM spend usage and operator budget overrides."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from .auth import APPROVER, PLANNER, Identity
+from .egress import EgressClient, EgressError
+from .projects import ProjectManager
+
+log = logging.getLogger(__name__)
+
+
+class BudgetOverrideBody(BaseModel):
+    job: str = ""
+    workstream_id: str = ""
+    add_usd: float = 0.0
+    add_tokens: int = 0
+    reset_runaway: bool = False
+    reason: str = ""
+
+
+def egress_router(projects: ProjectManager, egress: EgressClient | None, require_role) -> APIRouter:
+    router = APIRouter()
+    planner = require_role(PLANNER)
+    approver = require_role(APPROVER)
+
+    def _egress_failure(exc: EgressError) -> HTTPException:
+        status = exc.status if 400 <= exc.status < 500 else 502
+        return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+    def _validate_override(body: BudgetOverrideBody) -> tuple[str, str, str]:
+        job = body.job.strip()
+        ws = body.workstream_id.strip()
+        reason = body.reason.strip()
+        if (not job and not ws) or (job and ws):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_override", "message": "specify exactly one of job or workstream_id"},
+            )
+        if not reason:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_override", "message": "reason is required"},
+            )
+        if body.add_usd < 0 or body.add_tokens < 0:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_override", "message": "add_usd and add_tokens must be non-negative"},
+            )
+        if body.add_usd == 0 and body.add_tokens == 0 and not body.reset_runaway:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_override", "message": "specify add_usd, add_tokens, or reset_runaway"},
+            )
+        return job, ws, reason
+
+    async def _fetch_usage(job: str | None = None, workstream_id: str | None = None) -> dict[str, Any]:
+        if egress is None:
+            return {"configured": False, "jobs": {}, "workstreams": {}, "overrides": []}
+        try:
+            data = await egress.usage(job=job, workstream_id=workstream_id)
+        except EgressError as exc:
+            raise _egress_failure(exc) from exc
+        return {"configured": True, **data}
+
+    async def _apply_override(body: BudgetOverrideBody, who: Identity) -> dict[str, Any]:
+        if egress is None:
+            raise HTTPException(
+                status_code=501,
+                detail={"code": "egress_unconfigured", "message": "WORKBENCH_EGRESS_URL is not configured"},
+            )
+        job, ws, reason = _validate_override(body)
+        operator = who.name or who.email or who.key
+        try:
+            result = await egress.budget_override(
+                job=job,
+                workstream_id=ws,
+                add_usd=body.add_usd,
+                add_tokens=body.add_tokens,
+                reset_runaway=body.reset_runaway,
+                operator=operator,
+                reason=reason,
+            )
+        except EgressError as exc:
+            raise _egress_failure(exc) from exc
+        log.info(
+            "egress budget override by %s for %s: add_usd=%.4f add_tokens=%d reset_runaway=%s",
+            who.key,
+            job or ws,
+            body.add_usd,
+            body.add_tokens,
+            body.reset_runaway,
+        )
+        return {"ok": True, "by": who.public(), **result}
+
+    @router.get("/api/egress/usage")
+    async def global_usage(
+        job: str | None = None,
+        workstream_id: str | None = None,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        return await _fetch_usage(job=job, workstream_id=workstream_id)
+
+    @router.post("/api/egress/budget-override")
+    async def global_override(body: BudgetOverrideBody, who: Identity = Depends(approver)) -> dict[str, Any]:
+        return await _apply_override(body, who)
+
+    @router.get("/api/projects/{slug}/egress/usage")
+    async def project_usage(
+        slug: str,
+        job: str | None = None,
+        workstream_id: str | None = None,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        projects.get(slug)
+        return await _fetch_usage(job=job, workstream_id=workstream_id)
+
+    @router.post("/api/projects/{slug}/egress/budget-override")
+    async def project_override(
+        slug: str,
+        body: BudgetOverrideBody,
+        who: Identity = Depends(approver),
+    ) -> dict[str, Any]:
+        rt = projects.get(slug)
+        if not rt.config.sync_enabled:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "sync_disabled", "message": "this workbench is read-only (WORKBENCH_SYNC=0)"},
+            )
+        result = await _apply_override(body, who)
+        if rt.registry is not None and body.job.strip():
+            summary = f"+${body.add_usd:.2f}" if body.add_usd else ""
+            if body.add_tokens:
+                summary = f"{summary} +{body.add_tokens} tok".strip()
+            if body.reset_runaway:
+                summary = f"{summary} reset_runaway".strip()
+            await asyncio.to_thread(
+                rt.registry.record_command,
+                rt.project.id,
+                body.job.strip(),
+                None,
+                "budget_override",
+                f"{summary}: {body.reason.strip()}".strip(": "),
+                who.key,
+                who.name,
+            )
+        return result
+
+    return router

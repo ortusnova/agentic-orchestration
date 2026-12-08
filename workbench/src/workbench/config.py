@@ -198,6 +198,10 @@ class Config:
     # posts its notifications with (workbench.notifications). None: the
     # notifications endpoint takes none.
     notify_tokens_dir: Path | None = None
+    # Optional cp-egress control API base URL (WORKBENCH_EGRESS_URL) for
+    # live LLM spend/quota visibility and audited operator budget overrides.
+    egress_url: str = ""
+    egress_token: str = field(default="", repr=False)
 
     @property
     def oidc(self) -> bool:
@@ -304,6 +308,8 @@ class Config:
             review_key=review_key,
             notify_tokens_dir=(Path(env["WORKBENCH_NOTIFY_TOKENS"].strip()).expanduser()
                                if env.get("WORKBENCH_NOTIFY_TOKENS", "").strip() else None),
+            egress_url=env.get("WORKBENCH_EGRESS_URL", "").strip().rstrip("/"),
+            egress_token=env.get("WORKBENCH_EGRESS_TOKEN", "").strip() or env.get("WORKBENCH_SORTIE_TOKEN", ""),
         )
 
 

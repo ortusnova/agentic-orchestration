@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import type { BudgetOverrideBody, EgressSubjectUsage, EgressUsage } from "../lib/api";
+  import { can } from "../lib/identity.svelte";
   import { ACTION_TEXT, capacityText, duration, missingText, releaseText, WAIT_TEXT, WORKER_VERDICT_TEXT, type Fleet } from "../lib/fleet";
   import { graphHref, watchHref } from "../lib/router";
   import TopBar, { type Tab } from "./TopBar.svelte";
@@ -8,17 +10,54 @@
    * phase, step and time, what waits on it and why, the machines no Sortie
    * started; and every open pull request of a story with what it waits on.
    * It follows the graph's stream, so it updates live. */
-  let { fleet, slug, projectName = "", tabs = [], actions }: {
+  let { fleet, slug, projectName = "", tabs = [], egress = null, onoverride, actions }: {
     fleet: Fleet | null | undefined;
     slug: string;
     projectName?: string;
     tabs?: Tab[];
+    egress?: EgressUsage | null;
+    onoverride?: (body: BudgetOverrideBody) => Promise<string | null>;
     actions?: Snippet;
   } = $props();
 
   const now = $derived(fleet?.generated_at ?? Date.now() / 1000);
   const storyHref = (key: string) => graphHref(slug, { epic: key.split("/")[0], selected: key });
   const ago = (t: number | null) => (t == null ? "" : `${duration(now - t)} ago`);
+  const canAct = $derived(can("approver"));
+  const jobSpend: EgressSubjectUsage[] = $derived(
+    Object.values(egress?.jobs ?? {}).sort((a, b) => b.cost_usd - a.cost_usd || a.id.localeCompare(b.id)),
+  );
+  const workstreamSpend: EgressSubjectUsage[] = $derived(
+    Object.values(egress?.workstreams ?? {}).sort((a, b) => b.cost_usd - a.cost_usd || a.id.localeCompare(b.id)),
+  );
+
+  let overrideBusy = $state<string | null>(null);
+  let overrideErr = $state("");
+  let overrideMsg = $state("");
+
+  function fmtUSD(v: number): string {
+    return `$${v.toFixed(v < 0.01 && v > 0 ? 4 : 2)}`;
+  }
+
+  async function grantOverride(sub: EgressSubjectUsage, opts: { add_usd?: number; reset_runaway?: boolean }) {
+    if (!onoverride || overrideBusy) return;
+    const key = `${sub.scope}:${sub.id}`;
+    overrideBusy = key;
+    overrideErr = "";
+    overrideMsg = "";
+    const body: BudgetOverrideBody = {
+      ...(sub.scope === "job" ? { job: sub.id } : { workstream_id: sub.id }),
+      ...opts,
+      reason: opts.reset_runaway ? "operator reset runaway lock from workbench" : `operator granted +$${opts.add_usd ?? 0} from workbench`,
+    };
+    const err = await onoverride(body);
+    overrideBusy = null;
+    if (err) {
+      overrideErr = err;
+    } else {
+      overrideMsg = `Updated ${sub.scope} ${sub.id}.`;
+    }
+  }
 </script>
 
 <TopBar crumbs={[{ label: "Projects", href: "#/" }, { label: projectName || slug, href: `#/p/${encodeURIComponent(slug)}` }, { label: "Workers" }]} {tabs}>
@@ -123,6 +162,96 @@
           {/each}
         </tbody>
       </table>
+    </section>
+  {/if}
+
+  {#if egress?.configured}
+    <section class="row" data-egress-usage aria-labelledby="egress-h">
+      <h2 id="egress-h">LLM spend &amp; quotas</h2>
+      {#if overrideErr}<p class="cap warn" role="alert">{overrideErr}</p>{/if}
+      {#if overrideMsg}<p class="cap" role="status">{overrideMsg}</p>{/if}
+      {#if jobSpend.length || workstreamSpend.length}
+        {#if jobSpend.length}
+          <h3>By job</h3>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Job</th>
+                <th scope="col">Workstream</th>
+                <th scope="col" class="n">Tokens</th>
+                <th scope="col" class="n">Spend / limit</th>
+                <th scope="col">Status</th>
+                {#if canAct && onoverride}<th scope="col">Override</th>{/if}
+              </tr>
+            </thead>
+            <tbody>
+              {#each jobSpend as j (j.id)}
+                <tr data-egress-job={j.id} class:held={j.blocked}>
+                  <td class="mono">{j.id}</td>
+                  <td class="mono">{j.workstream_id || j.id}</td>
+                  <td class="n">{j.total_tokens.toLocaleString()}</td>
+                  <td class="n">{fmtUSD(j.cost_usd)}{#if j.limit_usd > 0} / {fmtUSD(j.limit_usd)}{/if}</td>
+                  <td>
+                    {#if j.blocked}
+                      <span class="chip stuck">{j.stop_reason || "blocked"}</span>
+                    {:else}
+                      <span class="chip moving">ok</span>
+                    {/if}
+                  </td>
+                  {#if canAct && onoverride}
+                    <td>
+                      <button type="button" class="btn" data-act="grant-budget" disabled={overrideBusy === `job:${j.id}`}
+                        onclick={() => grantOverride(j, { add_usd: 5, reset_runaway: j.runaway_locked })}>
+                        {j.runaway_locked ? "Reset lock +$5" : "+$5 budget"}
+                      </button>
+                    </td>
+                  {/if}
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+        {#if workstreamSpend.length}
+          <h3>By workstream</h3>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Workstream</th>
+                <th scope="col" class="n">Tokens</th>
+                <th scope="col" class="n">Spend / limit</th>
+                <th scope="col">Status</th>
+                {#if canAct && onoverride}<th scope="col">Override</th>{/if}
+              </tr>
+            </thead>
+            <tbody>
+              {#each workstreamSpend as ws (ws.id)}
+                <tr data-egress-workstream={ws.id} class:held={ws.blocked}>
+                  <td class="mono">{ws.id}</td>
+                  <td class="n">{ws.total_tokens.toLocaleString()}</td>
+                  <td class="n">{fmtUSD(ws.cost_usd)}{#if ws.limit_usd > 0} / {fmtUSD(ws.limit_usd)}{/if}</td>
+                  <td>
+                    {#if ws.blocked}
+                      <span class="chip stuck">{ws.stop_reason || "blocked"}</span>
+                    {:else}
+                      <span class="chip moving">ok</span>
+                    {/if}
+                  </td>
+                  {#if canAct && onoverride}
+                    <td>
+                      <button type="button" class="btn" data-act="grant-ws-budget" disabled={overrideBusy === `workstream:${ws.id}`}
+                        onclick={() => grantOverride(ws, { add_usd: 10, reset_runaway: ws.runaway_locked })}>
+                        {ws.runaway_locked ? "Reset lock +$10" : "+$10 budget"}
+                      </button>
+                    </td>
+                  {/if}
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      {:else}
+        <p class="cap">No metered LLM requests recorded yet.</p>
+      {/if}
     </section>
   {/if}
 </main>

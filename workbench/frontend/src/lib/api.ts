@@ -61,6 +61,9 @@ export function projectApi(slug: string) {
     faultDone: (id: string) =>
       request<{ done: string; resolved: boolean; released: string[]; last_check_error: string | null }>("POST", `${p}/faults/done`, { id }),
     workers: () => request<Fleet>("GET", `${p}/workers`),
+    egressUsage: () => request<EgressUsage>("GET", `${p}/egress/usage`),
+    egressBudgetOverride: (body: BudgetOverrideBody) =>
+      request<{ ok: boolean; subject: EgressSubjectUsage; override: EgressOverrideRecord }>("POST", `${p}/egress/budget-override`, body),
     session: () => request<SessionStatus>("GET", `${p}/session`),
     startSession: (message: string) => request<SessionStatus>("POST", `${p}/session`, { message }),
     stopSession: () => request<SessionStatus>("DELETE", `${p}/session`),
@@ -73,6 +76,57 @@ export function projectApi(slug: string) {
     workerEvents: (id: string) => `${p}/workers/${encodeURIComponent(id)}/events`,
     events: `${p}/events`,
   };
+}
+
+/** One job or workstream's cumulative LLM usage and quota status from cp-egress. */
+export interface EgressSubjectUsage {
+  id: string;
+  scope: "job" | "workstream";
+  workstream_id?: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  requests: number;
+  limit_usd: number;
+  limit_tokens: number;
+  override_usd: number;
+  override_tokens: number;
+  soft_warned: boolean;
+  runaway_locked: boolean;
+  blocked: boolean;
+  stop_reason?: string;
+  breaches: number;
+}
+
+export interface EgressOverrideRecord {
+  scope: string;
+  id: string;
+  add_usd?: number;
+  add_tokens?: number;
+  reset_runaway?: boolean;
+  operator: string;
+  reason: string;
+  at: string;
+}
+
+export interface EgressUsage {
+  configured: boolean;
+  pricing_version?: string;
+  jobs: Record<string, EgressSubjectUsage>;
+  workstreams: Record<string, EgressSubjectUsage>;
+  overrides: EgressOverrideRecord[];
+}
+
+export interface BudgetOverrideBody {
+  job?: string;
+  workstream_id?: string;
+  add_usd?: number;
+  add_tokens?: number;
+  reset_runaway?: boolean;
+  reason: string;
 }
 
 /** A command a person sent to a worker, and who sent it. */

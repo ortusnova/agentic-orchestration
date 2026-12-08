@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { api, ApiError, projectApi, subscribeGraph } from "../lib/api";
+  import { api, ApiError, projectApi, subscribeGraph, type BudgetOverrideBody, type EgressUsage } from "../lib/api";
   import { changedStories } from "../lib/home";
   import { openQuestions, pageTitle } from "../lib/questions";
   import { graphHref, homeHref, workersHref, type ProjectPage } from "../lib/router";
@@ -20,6 +20,7 @@
   let { slug, page = "home", view = $bindable(), onmissing }: { slug: string; page?: ProjectPage; view: ViewState; onmissing: () => void } = $props();
 
   let doc: MergedGraph = $state(emptyGraph());
+  let egress: EgressUsage | null = $state(null);
   let name = $state("");
   let tracker: TrackerProject | null = $state(null);
   // The tracker identifier of the worker shown in the chat pane, if any.
@@ -120,6 +121,31 @@
     }
   }
 
+  async function refreshEgress() {
+    try {
+      egress = await projectApi(slug).egressUsage();
+    } catch {
+      egress = null;
+    }
+  }
+
+  async function egressOverride(body: BudgetOverrideBody): Promise<string | null> {
+    try {
+      await projectApi(slug).egressBudgetOverride(body);
+      await refreshEgress();
+      return null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) return "Granting a budget override needs the approver role.";
+      return err instanceof Error ? err.message : "The budget override did not go through.";
+    }
+  }
+
+  $effect(() => {
+    if (page === "workers") {
+      refreshEgress();
+    }
+  });
+
   // A link that names a worker (Open on a job) opens its session in the chat pane.
   $effect(() => {
     if (page === "graph" && view.watch) watching = view.watch;
@@ -170,7 +196,7 @@
   </div>
 {:else if page === "workers"}
   <div class="home-page">
-    <WorkersPage fleet={doc.fleet} {slug} projectName={name} {tabs}>
+    <WorkersPage fleet={doc.fleet} {slug} projectName={name} {tabs} {egress} onoverride={egressOverride}>
       {#snippet actions()}
         <QuestionCount count={questions} href={homeHref(slug)} />
         <SyncStatus status={doc.sync} onretry={() => sync.retry()} />
