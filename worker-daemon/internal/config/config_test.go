@@ -78,20 +78,23 @@ func TestSlotsFollowTheHost(t *testing.T) {
 
 func TestParseRefuses(t *testing.T) {
 	for name, tc := range map[string]struct{ doc, field string }{
-		"no reserve":     {`{"worker_id":"w","control_plane":{"url":"http://h"},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve.mem_gib"},
-		"no floor":       {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"state_dir":"/s"}`, "floor.disk_gib"},
-		"no url":         {`{"worker_id":"w","reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
-		"user in url":    {`{"worker_id":"w","control_plane":{"url":"https://u:p@h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
-		"cert over http": {`{"worker_id":"w","control_plane":{"url":"http://h","tls":{"cert_file":"/c","key_file":"/k"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
-		"cert, no key":   {`{"worker_id":"w","control_plane":{"url":"https://h","tls":{"cert_file":"/c"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
-		"negative":       {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":-1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve"},
-		"unknown field":  {`{"worker_id":"w","model_key":"x"}`, "model_key"},
-		"bad worker id":  {`{"worker_id":"a b"}`, "worker_id"},
-		"bad deploy_env": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"Dev_1"`, 1), "deploy_env"},
-		"bad prefix":     {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_prefix":"wd dev"`, 1), "machine_prefix"},
-		"label, no '='":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker"`, 1), "machine_label"},
-		"label, empty":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker="`, 1), "machine_label"},
-		"relative state": {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
+		"no reserve":             {`{"worker_id":"w","control_plane":{"url":"http://h"},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve.mem_gib"},
+		"no floor":               {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"state_dir":"/s"}`, "floor.disk_gib"},
+		"no url":                 {`{"worker_id":"w","reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
+		"user in url":            {`{"worker_id":"w","control_plane":{"url":"https://u:p@h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
+		"cert over http":         {`{"worker_id":"w","control_plane":{"url":"http://h","tls":{"cert_file":"/c","key_file":"/k"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
+		"cert, no key":           {`{"worker_id":"w","control_plane":{"url":"https://h","tls":{"cert_file":"/c"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
+		"negative":               {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":-1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve"},
+		"unknown field":          {`{"worker_id":"w","model_key":"x"}`, "model_key"},
+		"bad worker id":          {`{"worker_id":"a b"}`, "worker_id"},
+		"bad deploy_env":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"Dev_1"`, 1), "deploy_env"},
+		"bad prefix":             {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_prefix":"wd dev"`, 1), "machine_prefix"},
+		"label, no '='":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker"`, 1), "machine_label"},
+		"label, empty":           {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker="`, 1), "machine_label"},
+		"relative state":         {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
+		"hatchet no env":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
+		"hatchet rel tok":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
+		"hatchet reserved label": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.doc))
