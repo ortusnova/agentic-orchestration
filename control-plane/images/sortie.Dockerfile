@@ -22,12 +22,13 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --user-group --home-dir /var/lib/sortie --create-home sortie \
- && install -d -o sortie -g sortie -m 0700 /var/lib/sortie/run
+ && install -d -o 10001 -g 10001 -m 0700 /var/lib/sortie /var/lib/sortie/run \
+ && install -d -m 1777 /tmp
 # Git reaches the forge over HTTPS with Sortie's token, read from its
 # environment at each call; the file holds no secret.
 COPY control-plane/images/sortie-gitconfig /etc/gitconfig
 COPY --from=build /out/ /usr/local/bin/
-ENV HOME=/var/lib/sortie XDG_RUNTIME_DIR=/var/lib/sortie/run
-USER sortie
+ENV HOME=/var/lib/sortie XDG_RUNTIME_DIR=/var/lib/sortie/run TMPDIR=/tmp
+USER 10001:10001
 WORKDIR /var/lib/sortie
 ENTRYPOINT ["/usr/local/bin/sortie"]
