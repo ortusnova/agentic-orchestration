@@ -64,6 +64,10 @@ type Config struct {
 	// ForgeTokens, when set, takes Sortie's registrations of attempts'
 	// GitHub tokens and runs a nono for each registered attempt.
 	ForgeTokens *ForgeTokens
+	// LLMMetering, when set, intercepts TLS on declared LLM hosts to meter
+	// token/USD spend, enforce hard quotas and runaway circuit-breakers,
+	// export OTLP telemetry, and serve authenticated usage/override APIs.
+	LLMMetering *LLMMetering
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -80,9 +84,19 @@ type LiveProof struct {
 
 // Grant is what Sortie's introspection says a live token grants.
 type Grant struct {
-	Job     string `json:"job"`
-	Attempt uint64 `json:"attempt"`
-	Flow    string `json:"flow"`
+	Job          string `json:"job"`
+	Attempt      uint64 `json:"attempt"`
+	Flow         string `json:"flow"`
+	WorkstreamID string `json:"workstream_id,omitempty"`
+}
+
+// Workstream returns the authoritative workstream identifier for this grant,
+// falling back to Job when Sortie did not assign a separate workstream_id.
+func (gr Grant) Workstream() string {
+	if ws := strings.TrimSpace(gr.WorkstreamID); ws != "" {
+		return ws
+	}
+	return gr.Job
 }
 
 // Gate serves the egress route.
@@ -95,6 +109,7 @@ type Gate struct {
 	client         *http.Client
 	log            *slog.Logger
 	forge          *forge
+	meter          *llmMeter
 }
 
 // New reads the secret files and builds the gate.
@@ -147,15 +162,39 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		f.restore(time.Now())
 		g.forge = f
 	}
+	if cfg.LLMMetering != nil {
+		m, err := newLLMMeter(*cfg.LLMMetering, log)
+		if err != nil {
+			if g.forge != nil {
+				g.forge.close()
+			}
+			return nil, err
+		}
+		g.meter = m
+	}
 	return g, nil
+}
+
+// Close releases background resources (LLM OTLP worker and idle transports).
+func (g *Gate) Close() {
+	if g.meter != nil {
+		g.meter.close()
+	}
+	if g.forge != nil {
+		g.forge.close()
+	}
 }
 
 // Run unregisters, once a minute, each attempt whose GitHub tokens were
 // not refreshed within their hour, until ctx ends; then it stops every
-// attempt's nono, keeping their registrations for the next gate.
+// attempt's nono, keeping their registrations for the next gate, and
+// flushes OTLP telemetry.
 func (g *Gate) Run(ctx context.Context) {
 	if g.forge == nil {
 		<-ctx.Done()
+		if g.meter != nil {
+			g.meter.close()
+		}
 		return
 	}
 	t := time.NewTicker(time.Minute)
@@ -164,6 +203,9 @@ func (g *Gate) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			g.forge.close()
+			if g.meter != nil {
+				g.meter.close()
+			}
 			return
 		case now := <-t.C:
 			g.forge.sweep(now)
@@ -191,6 +233,14 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveForge(w, r)
 		return
 	}
+	if r.Method != http.MethodConnect && r.URL.Path == UsagePath {
+		g.serveUsage(w, r)
+		return
+	}
+	if r.Method != http.MethodConnect && r.URL.Path == BudgetOverridePath {
+		g.serveBudgetOverride(w, r)
+		return
+	}
 	if r.Method != http.MethodConnect {
 		g.log.Info("egress refused", slog.String("worker", worker), slog.String("method", r.Method), slog.String("reason", "not CONNECT"))
 		http.Error(w, "the egress flow takes CONNECT only", http.StatusMethodNotAllowed)
@@ -214,6 +264,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	attrs := []any{slog.String("worker", worker), slog.String("job", grant.Job), slog.Uint64("attempt", grant.Attempt), slog.String("host", host)}
 	nono, profile := g.route(grant, host)
+	if g.meter.matches(host) {
+		g.serveLLM(w, r, worker, grant, host, nono, profile)
+		return
+	}
 	if profile != "" {
 		attrs = append(attrs, slog.String("profile", profile))
 	}

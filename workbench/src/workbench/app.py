@@ -18,6 +18,8 @@ from .auth import PLANNER, Sessions
 from .auth_routes import auth_router, make_checks
 from .config import Config
 from .delivery import GitHubClient
+from .egress import EgressClient
+from .egress_routes import egress_router
 from .hub import sse
 from .notification_routes import notification_router
 from .notifications import HostTokens, redact_access_log
@@ -54,6 +56,9 @@ def create_app(config: Config, **services) -> FastAPI:
     if peers is None:
         peers = {name: SortieClient(url, token) for name, url, token in config.peer_sorties}
     github = services.get("github") or GitHubClient(config.github_api_url, config.github_token)
+    egress = services.get("egress")
+    if egress is None and config.egress_url:
+        egress = EgressClient(config.egress_url, config.egress_token or config.sortie_token)
     channel = services.get("channel")
     if channel is None and config.notify_kind:
         channel = Channel(config.notify_kind, config.notify_secret, config.notify_chat_id)
@@ -76,6 +81,8 @@ def create_app(config: Config, **services) -> FastAPI:
                 await peer.aclose()
             if channel is not None:
                 await channel.aclose()
+            if egress is not None:
+                await egress.aclose()
             await github.aclose()
             if app.state.oidc is not None:
                 await app.state.oidc.aclose()
@@ -84,6 +91,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app = FastAPI(title="plan workbench", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.projects = projects
     app.state.sortie = sortie
+    app.state.egress = egress
     sessions = Sessions(config.secret_key, config.session_max_age)
     app.state.config = config
     app.state.sessions = sessions
@@ -94,7 +102,7 @@ def create_app(config: Config, **services) -> FastAPI:
         oidc = OIDCClient(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_redirect_url,
                           scopes=config.oidc_scopes)
     app.state.oidc = oidc
-    current_identity, require_role = make_checks(sessions, config.review_key)
+    current_identity, require_role = make_checks(sessions, config.review_key, config=config)
     # Every signed-in person holds at least the planner role.
     require_operator = require_role(PLANNER)
     app.state.require_operator = require_operator
@@ -163,6 +171,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(supervisor_router(projects, require_role))
     app.include_router(session_router(projects, require_operator))
     app.include_router(worker_router(projects, require_role))
+    app.include_router(egress_router(projects, egress, require_role))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.
     redact_access_log()
     app.include_router(notification_router(projects, registry, HostTokens(config.notify_tokens_dir), require_operator, clock))

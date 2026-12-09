@@ -3,7 +3,7 @@
 # certificates and fake credentials, run every scenario of
 # agent-platform/control-plane against it (livetest/*_test.go), and take it
 # down. CI runs this; so can an operator's VM with podman and podman-compose.
-# The images must be built first: make -C control-plane images.
+# Missing local images for CP_TAG are built automatically via make images.
 #
 #   control-plane/livetest/run.sh            start, test, stop
 #   CP_LIVE_KEEP=1 control-plane/livetest/run.sh   leave the project running
@@ -15,11 +15,24 @@ die() { printf 'livetest: %s\n' "$*" >&2; exit 1; }
 say() { printf 'livetest: %s\n' "$*" >&2; }
 
 export CP_TAG=${CP_TAG:-$(git -C "$CP" rev-parse HEAD)}
+
+# Build any missing local images for CP_TAG so running live-test directly
+# never tries to pull localhost/ortus-nova/* from a registry.
+missing_images=()
+for img in sortie acp-broker workbench control-plane; do
+  if ! podman image exists "localhost/ortus-nova/$img:$CP_TAG"; then
+    missing_images+=("$img")
+  fi
+done
+if [[ ${#missing_images[@]} -gt 0 ]]; then
+  say "building missing images for $CP_TAG: ${missing_images[*]}"
+  "${MAKE:-make}" -C "$CP" TAG="$CP_TAG" IMAGES="${missing_images[*]}" images
+fi
 export CP_LIVE_DIR=${CP_LIVE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/cp-live.XXXXXX")}
 export CP_HOME=$CP_LIVE_DIR/home
 export CP_SORTIE_CONFIG_DIR=$CP_LIVE_DIR/sortie
 export CP_NONO_DIR=$CP_LIVE_DIR/nono
-export CP_COMPOSE_FILES=$LIVE/compose.test.yaml
+export CP_COMPOSE_FILES="$LIVE/compose.test.yaml${CP_COMPOSE_FILES:+ $CP_COMPOSE_FILES}"
 export CP_PUBLIC_BIND=127.0.0.1 CP_PUBLIC_PORT=${CP_PUBLIC_PORT:-8443}
 export CPCTL=$CP_LIVE_DIR/bin/cpctl
 
@@ -37,7 +50,7 @@ fake() { printf '%s-%s\n' "$1" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d 
 fake ghp_livetest cp-github-token
 fake sk-ant-livetest cp-anthropic-token
 fake huly-livetest cp-huly-token
-printf 'live-test-password\n' | podman run --rm -i "localhost/ortus-nova/workbench:$CP_TAG" workbench hash-password \
+printf 'live-test-password\n' | podman run --rm -i --pull=never "localhost/ortus-nova/workbench:$CP_TAG" workbench hash-password \
   | tail -n 1 > "$CP_HOME/secrets/cp-workbench-password-hash"
 chmod 600 "$CP_HOME/secrets/cp-workbench-password-hash"
 for w in p1 taichi; do "$CPCTL" -home "$CP_HOME" worker issue "$w" > /dev/null; done

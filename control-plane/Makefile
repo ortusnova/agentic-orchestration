@@ -39,6 +39,10 @@ check-latest: ## Fail when Pomerium or nono has a stable release newer than the 
 
 images: ## Build the images built here, tagged with the commit (TAG), with podman
 	@set -e; for img in $(IMAGES); do \
+	  if [[ $$img == sortie && ! -f "$(ROOT)/sortie/go.mod" ]]; then \
+	    echo "== initializing sortie submodule"; \
+	    git -C "$(ROOT)" submodule update --init sortie; \
+	  fi; \
 	  echo "== localhost/ortus-nova/$$img:$(TAG)"; \
 	  podman build -f images/$$img.Dockerfile --build-arg REVISION=$(TAG) -t localhost/ortus-nova/$$img:$(TAG) $(ROOT); \
 	done

@@ -1,17 +1,29 @@
-# The control plane's own tools: cpctl, the egress gate (cp-egress) and
-# cp-probe. Build from the repository root: make -C control-plane images.
+# The control plane's own tools: cpctl, the egress gate (cp-egress),
+# cp-probe, and the pinned unmodified upstream nono binary for per-attempt
+# GitHub forge-token subprocesses (-forge-nono).
+# Build from the repository root: make -C control-plane images.
 FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY control-plane/ control-plane/
 RUN cd control-plane && go build -ldflags "-s -w" -o /out/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe
 
-FROM gcr.io/distroless/base-nossl-debian12:nonroot@sha256:be40c00dfabd86576d92666e87e406714d5618342de1a0c213ad232de255172e
+FROM ghcr.io/nolabs-ai/nono:0.82.0@sha256:a1b6d0f8ab477b640ff05f33718faee3096879df96b78e03c1bdfbcf3dc7bcfb AS nono
+
+FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="control-plane" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
       org.opencontainers.image.revision="${REVISION}"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --user-group --home-dir /tmp --no-create-home cp-egress \
+ && install -d -o 10001 -g 10001 -m 0700 /run/forge-tokens \
+ && install -d -m 1777 /tmp
 COPY --from=build /out/ /usr/local/bin/
-ENV PATH=/usr/local/bin
+COPY --from=nono /usr/bin/nono /usr/local/bin/nono
+ENV PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp TMPDIR=/tmp NONO_NO_UPDATE_CHECK=1
+USER 10001:10001
 ENTRYPOINT []
 CMD ["cp-egress"]

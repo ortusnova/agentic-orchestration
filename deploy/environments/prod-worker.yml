@@ -1,0 +1,49 @@
+# Production worker environment template for the isolated `taichi` prod worker
+# slice dialing the Talos K8s `agent-factory` control plane (openspec
+# prod-factory-on-talos, design D5).
+#
+# Checked against deploy/environments/environment.schema.json by
+# `make -C deploy check-environments` so ports and names stay strictly disjoint
+# from deploy/environments/dev.yml on shared worker hosts.
+#
+# Architecture & isolation on `taichi`:
+#   - Control plane runs on Talos K8s (`homelab-estate/catalog/agent-factory/`)
+#     with Pomerium `downstream_mtls` exposed via `service_ports` NodePort 30443
+#     restricted to `sources: [mgmt, dev_hosts]`.
+#   - `taichi` runs ONLY the worker slice (`ortus-nova-prod-worker.service` when
+#     enrolled as `deploy_env: prod`), with completely separate OS directories
+#     from `dev` (`~/.local/share/ortus-nova/prod`, `~/.config/ortus-nova/prod`,
+#     `~/.local/state/ortus-nova/prod/logs`), distinct machine prefix/label
+#     (`wd-prod-` / `ortus-nova.worker=prod/taichi`), and a client certificate
+#     signed exclusively by the Talos prod Pomerium CA.
+#   - Recommended `~/.local/share/ortus-nova/prod/host.env` resource reserves so
+#     the `prod` slice coexists safely alongside `dev` on `taichi`:
+#       ORTUS_NOVA_WORKER_RESERVE_MEM_GIB=16
+#       ORTUS_NOVA_WORKER_RESERVE_CPU=4
+#       ORTUS_NOVA_WORKER_FLOOR_DISK_GIB=80
+#       ORTUS_NOVA_WORKER_SLOTS=4
+#   - Zero Huly in prod: Talos `sortie` runs `plan-decisions-in-git` directly
+#     with no Huly mirror. Worker-only hosts never read `tracker:`; the sentinel
+#     block below satisfies environment.schema.json v1.
+version: 1
+hosts:
+  # Talos K8s prod control plane (resolved on `taichi` to the Talos cluster
+  # node/VIP serving Pomerium mTLS on NodePort 30443).
+  talos-prod: {runs: [control]}
+  taichi:     {runs: [worker]}
+control:
+  front_port: 30443           # Talos Pomerium mTLS NodePort -> https://talos-prod:30443
+ports:                        # Disjoint from dev.yml; unused on worker-only `taichi`
+  sortie: 17680
+  workbench: 18793
+  nono: 17690
+  nono_live_proof: 17691
+  egress_gate: 17692
+  previews_from: 18800
+# Zero Huly in prod (plan-decisions-in-git); unused sentinel for schema v1.
+tracker:
+  url: http://127.0.0.1:9
+  workspace: none
+  project: NONE
+plan:
+  root_key: "SHA256:hV1eZTF11WOJ5rnnJXm8DZqci5VF+9lYKqNeH0o719U"

@@ -161,7 +161,7 @@ class Config:
     # The previews of the review: ui stories' pull requests, as the kit
     # that deploys them records them (workbench.preview); none when unset.
     previews_file: Path | None = None
-    # OpenID Connect. With no issuer, the workbench runs in local mode.
+    # OpenID Connect. With no issuer (and no proxy auth), the workbench runs in local mode.
     oidc_issuer: str = ""
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
@@ -171,6 +171,16 @@ class Config:
     oidc_scopes: str = "openid profile email"
     oidc_planner_group: str = ""
     oidc_approver_group: str = ""
+    # Trusted reverse-proxy forward-auth mode (e.g. Authentik nginx outpost).
+    # Enabled when auth_mode == "proxy" or proxy_auth_user_header is set.
+    auth_mode: str = ""
+    proxy_auth_user_header: str = ""
+    proxy_auth_groups_header: str = "X-authentik-groups"
+    proxy_auth_email_header: str = "X-authentik-email"
+    proxy_auth_name_header: str = "X-authentik-name"
+    proxy_auth_uid_header: str = "X-authentik-uid"
+    proxy_auth_planner_group: str = ""
+    proxy_auth_approver_group: str = "approvers"
     # The name of the Sortie at sortie_url, as the workbench shows its host,
     # and the other Sorties whose workers it shows: (name, url, token).
     sortie_name: str = "sortie"
@@ -198,10 +208,26 @@ class Config:
     # posts its notifications with (workbench.notifications). None: the
     # notifications endpoint takes none.
     notify_tokens_dir: Path | None = None
+    # Optional cp-egress control API base URL (WORKBENCH_EGRESS_URL) for
+    # live LLM spend/quota visibility and audited operator budget overrides.
+    egress_url: str = ""
+    egress_token: str = field(default="", repr=False)
+
+    @property
+    def proxy_auth(self) -> bool:
+        return self.auth_mode == "proxy" or bool(self.proxy_auth_user_header)
 
     @property
     def oidc(self) -> bool:
-        return bool(self.oidc_issuer)
+        return not self.proxy_auth and bool(self.oidc_issuer)
+
+    @property
+    def effective_auth_mode(self) -> str:
+        if self.proxy_auth:
+            return "proxy"
+        if self.oidc:
+            return "oidc"
+        return "local"
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Config":
@@ -223,20 +249,42 @@ class Config:
                 raise ConfigError(f"WORKBENCH_STORE {store} has no openspec/ directory")
             if not huly_project:
                 raise ConfigError("WORKBENCH_HULY_PROJECT is required with WORKBENCH_STORE: the Huly project the store syncs into")
+        auth_mode = env.get("WORKBENCH_AUTH_MODE", "").strip().lower()
+        if auth_mode not in ("", "local", "oidc", "proxy"):
+            raise ConfigError(f"WORKBENCH_AUTH_MODE {auth_mode!r} is not one of local, oidc, proxy")
+        proxy_user_header = env.get("WORKBENCH_PROXY_AUTH_USER_HEADER", "").strip()
+        proxy_groups_header = env.get("WORKBENCH_PROXY_AUTH_GROUPS_HEADER", "").strip() or "X-authentik-groups"
+        proxy_email_header = env.get("WORKBENCH_PROXY_AUTH_EMAIL_HEADER", "").strip() or "X-authentik-email"
+        proxy_name_header = env.get("WORKBENCH_PROXY_AUTH_NAME_HEADER", "").strip() or "X-authentik-name"
+        proxy_uid_header = env.get("WORKBENCH_PROXY_AUTH_UID_HEADER", "").strip() or "X-authentik-uid"
+        proxy_planner_group = env.get("WORKBENCH_PROXY_AUTH_PLANNER_GROUP", "").strip()
+        proxy_approver_group = env.get("WORKBENCH_PROXY_AUTH_APPROVER_GROUP", "").strip() or "approvers"
         issuer = env.get("WORKBENCH_OIDC_ISSUER", "").strip().rstrip("/")
+        proxy_enabled = auth_mode == "proxy" or (not auth_mode and bool(proxy_user_header))
+        if proxy_enabled:
+            if issuer:
+                raise ConfigError("proxy auth mode cannot be combined with WORKBENCH_OIDC_ISSUER")
+            if not proxy_user_header:
+                proxy_user_header = "X-authentik-username"
+            auth_mode = "proxy"
+        elif auth_mode == "local":
+            if issuer or proxy_user_header:
+                raise ConfigError("WORKBENCH_AUTH_MODE=local cannot be combined with OIDC or proxy auth settings")
+        elif auth_mode == "oidc" and not issuer:
+            raise ConfigError("WORKBENCH_OIDC_ISSUER is required with WORKBENCH_AUTH_MODE=oidc")
         secret = env.get("WORKBENCH_OIDC_CLIENT_SECRET", "").strip()
         if not secret and env.get("WORKBENCH_OIDC_CLIENT_SECRET_FILE", "").strip():
             try:
                 secret = Path(env["WORKBENCH_OIDC_CLIENT_SECRET_FILE"].strip()).expanduser().read_text().strip()
             except OSError as exc:
                 raise ConfigError(f"WORKBENCH_OIDC_CLIENT_SECRET_FILE: {exc}") from exc
-        if issuer:
+        if issuer and not proxy_enabled:
             for key in ("WORKBENCH_OIDC_CLIENT_ID", "WORKBENCH_OIDC_REDIRECT_URL", "WORKBENCH_OIDC_PLANNER_GROUP", "WORKBENCH_OIDC_APPROVER_GROUP"):
                 need(key)
             if not secret:
                 raise ConfigError("WORKBENCH_OIDC_CLIENT_SECRET (or WORKBENCH_OIDC_CLIENT_SECRET_FILE) is required with WORKBENCH_OIDC_ISSUER")
         password_hash = env.get("WORKBENCH_PASSWORD_HASH", "").strip()
-        if not issuer and not password_hash:
+        if not proxy_enabled and not issuer and not password_hash:
             raise ConfigError("WORKBENCH_PASSWORD_HASH is required without WORKBENCH_OIDC_ISSUER (local mode)")
         notify_kind = env.get("WORKBENCH_NOTIFY_KIND", "").strip()
         notify_secret, notify_chat_id = "", env.get("WORKBENCH_NOTIFY_CHAT_ID", "").strip()
@@ -295,6 +343,14 @@ class Config:
             oidc_scopes=env.get("WORKBENCH_OIDC_SCOPES", "").strip() or "openid profile email",
             oidc_planner_group=env.get("WORKBENCH_OIDC_PLANNER_GROUP", "").strip(),
             oidc_approver_group=env.get("WORKBENCH_OIDC_APPROVER_GROUP", "").strip(),
+            auth_mode=auth_mode,
+            proxy_auth_user_header=proxy_user_header,
+            proxy_auth_groups_header=proxy_groups_header,
+            proxy_auth_email_header=proxy_email_header,
+            proxy_auth_name_header=proxy_name_header,
+            proxy_auth_uid_header=proxy_uid_header,
+            proxy_auth_planner_group=proxy_planner_group,
+            proxy_auth_approver_group=proxy_approver_group,
             allow_local_mode=env.get("WORKBENCH_ALLOW_LOCAL_MODE", "") == "1",
             source_url=env.get("WORKBENCH_SOURCE_URL", "").strip() or SOURCE_URL,
             notify_kind=notify_kind,
@@ -304,6 +360,8 @@ class Config:
             review_key=review_key,
             notify_tokens_dir=(Path(env["WORKBENCH_NOTIFY_TOKENS"].strip()).expanduser()
                                if env.get("WORKBENCH_NOTIFY_TOKENS", "").strip() else None),
+            egress_url=env.get("WORKBENCH_EGRESS_URL", "").strip().rstrip("/"),
+            egress_token=env.get("WORKBENCH_EGRESS_TOKEN", "").strip() or env.get("WORKBENCH_SORTIE_TOKEN", ""),
         )
 
 

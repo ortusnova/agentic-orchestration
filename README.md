@@ -11,7 +11,7 @@ and for the people who plan, watch, steer, and review that work.
 | `acp-broker/` | Sits between an orchestrator and an Agent Client Protocol (ACP) agent. One session, two inputs: the autonomous driver and people, who can watch, steer, take over, hand back, and answer permission requests. | Go |
 | `smol-builder/` | Builds the smolvm machine images that agents run in. | Go |
 | `worker-daemon/` | Runs on a worker host: dials the control plane's worker API, runs each job in a smolvm machine, and carries its flows. Linux and macOS. | Go |
-| `control-plane/` | The control plane as one compose project under rootless podman: the images of Sortie, acp-broker and the workbench, Pomerium (the only door for worker hosts, by client certificate), nono (the platform credentials) and Huly. | Go, compose |
+| `control-plane/` | The control plane as one compose project under rootless podman: the images of Sortie, acp-broker and the workbench, Pomerium (the only door for worker hosts, by client certificate), `cp-egress` (egress gate + LLM metering/quotas), unmodified upstream `nono` (platform credentials), and legacy dev-only Huly (deprecated/retired from prod per `factory-repo-boundaries`). | Go, compose |
 | `specs/` | The OpenSpec store: the requirements of every component, and the record of each change. | Markdown |
 | `docs/` | Documentation for the whole system. | Markdown |
 | `dev/` | The development setup: runs every component locally against a local tracker and forge, and the stage-0 kit. | Shell, Python, Go |

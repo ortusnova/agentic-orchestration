@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -56,6 +57,23 @@ func run() error {
 	flag.StringVar(&pv.Domain, "preview-domain", "", "the previews' domain: a CONNECT for a name under it is served from the preview's loopback port; empty: no previews")
 	flag.StringVar(&pv.RoutesFile, "previews-file", "", "the deployed previews, one \"NAME PORT\" line each")
 	flag.StringVar(&pv.ReviewKeyFile, "preview-review-key-file", "", "the key the gate gives a job's requests to a preview, which signs its review in")
+	var llmHosts string
+	var llm egress.LLMMetering
+	flag.StringVar(&llmHosts, "llm-hosts", "", "comma-separated LLM provider hosts to meter via TLS interception (e.g. api.anthropic.com,api.openai.com); empty: blind CONNECT")
+	flag.StringVar(&llm.CACert, "llm-ca-cert", "", "the CA certificate for LLM TLS interception and upstream nono verification (defaults to -forge-ca-cert)")
+	flag.StringVar(&llm.CAKey, "llm-ca-key", "", "the CA key for LLM TLS interception (defaults to -forge-ca-key)")
+	flag.StringVar(&llm.PricingFile, "llm-pricing-file", "", "optional versioned JSON model pricing config")
+	flag.StringVar(&llm.StateFile, "llm-state-file", "", "optional persistent quota/override state file")
+	flag.StringVar(&llm.OTLPEndpoint, "otlp-endpoint", "", "optional OTLP/HTTP collector endpoint (e.g. http://otel-collector:4318)")
+	flag.StringVar(&llm.DeployEnv, "deploy-env", os.Getenv("DEPLOY_ENV"), "deployment environment tag (deploy.env) for OTLP telemetry")
+	flag.Float64Var(&llm.Limits.JobMaxUSD, "llm-job-max-usd", 0, "hard per-job LLM USD ceiling (0: unlimited)")
+	flag.Float64Var(&llm.Limits.JobSoftUSD, "llm-job-soft-usd", 0, "soft per-job LLM USD warning threshold")
+	flag.Int64Var(&llm.Limits.JobMaxTokens, "llm-job-max-tokens", 0, "hard per-job LLM token ceiling (0: unlimited)")
+	flag.Float64Var(&llm.Limits.WorkstreamMaxUSD, "llm-workstream-max-usd", 0, "hard per-workstream LLM USD ceiling (0: unlimited)")
+	flag.Float64Var(&llm.Limits.WorkstreamSoftUSD, "llm-workstream-soft-usd", 0, "soft per-workstream LLM USD warning threshold")
+	flag.Int64Var(&llm.Limits.WorkstreamMaxTokens, "llm-workstream-max-tokens", 0, "hard per-workstream LLM token ceiling (0: unlimited)")
+	flag.IntVar(&llm.Limits.MaxRequestsPerMin, "llm-max-rpm", 0, "sliding-window max LLM requests per minute per job (0: disabled)")
+	flag.IntVar(&llm.Limits.MaxIdenticalLoops, "llm-max-identical-loops", 0, "max consecutive identical LLM requests or errors per job (0: disabled)")
 	flag.Parse()
 	if lp.Nono != "" || lp.JobsFile != "" {
 		cfg.LiveProof = &lp
@@ -65,6 +83,20 @@ func run() error {
 	}
 	if ft.Nono != "" || ft.CACert != "" || ft.CAKey != "" || ft.Dir != "" {
 		cfg.ForgeTokens = &ft
+	}
+	if strings.TrimSpace(llmHosts) != "" {
+		for h := range strings.SplitSeq(llmHosts, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				llm.Hosts = append(llm.Hosts, h)
+			}
+		}
+		if llm.CACert == "" {
+			llm.CACert = ft.CACert
+		}
+		if llm.CAKey == "" {
+			llm.CAKey = ft.CAKey
+		}
+		cfg.LLMMetering = &llm
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g, err := egress.New(cfg, log)

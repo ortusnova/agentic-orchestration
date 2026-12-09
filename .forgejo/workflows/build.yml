@@ -1,0 +1,24 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+jobs:
+  image:
+    runs-on: p1-buildkit
+    timeout-minutes: 45
+    steps:
+      - name: Checkout with Git LFS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMPANION_GIT_TOKEN: ${{ secrets.COMPANION_GIT_TOKEN }}
+        run: ci-build checkout
+      - name: Build and push
+        working-directory: src
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: ci-build push

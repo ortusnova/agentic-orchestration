@@ -16,7 +16,7 @@ export interface About {
   source_url: string;
 }
 
-export const session = $state<{ identity: Identity | null; mode: "oidc" | "local"; about: About | null }>({
+export const session = $state<{ identity: Identity | null; mode: "oidc" | "local" | "proxy"; about: About | null }>({
   identity: null,
   mode: "local",
   about: null,

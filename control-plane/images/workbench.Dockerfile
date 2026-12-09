@@ -37,11 +37,13 @@ LABEL org.opencontainers.image.title="workbench" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
       org.opencontainers.image.revision="${REVISION}"
 RUN npm install -g --no-audit --no-fund @fission-ai/openspec@1.13.0 \
- && useradd --system --uid 10002 --user-group --home-dir /var/lib/workbench --create-home workbench
+ && useradd --system --uid 10001 --user-group --home-dir /var/lib/workbench --create-home workbench \
+ && install -d -o 10001 -g 10001 -m 0700 /var/lib/workbench /var/lib/workbench/run /var/lib/workbench/home /var/lib/workbench/sessions \
+ && install -d -m 1777 /tmp
 COPY --from=wheel /opt/python/ /opt/python/
 COPY --from=wheel /opt/workbench/ /opt/workbench/
 COPY --from=go /out/ /usr/local/bin/
-ENV PATH=/opt/workbench/bin:/usr/local/bin:/usr/bin:/bin HOME=/var/lib/workbench XDG_RUNTIME_DIR=/var/lib/workbench/run
-USER workbench
+ENV PATH=/opt/workbench/bin:/usr/local/bin:/usr/bin:/bin HOME=/var/lib/workbench XDG_RUNTIME_DIR=/var/lib/workbench/run TMPDIR=/tmp
+USER 10001:10001
 WORKDIR /var/lib/workbench
 CMD ["workbench", "serve", "--host", "0.0.0.0", "--port", "8793"]

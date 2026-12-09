@@ -155,7 +155,7 @@ func (j *job) flowprobe(ctx context.Context, args ...string) *exec.Cmd {
 	}
 	w := filepath.Join(j.l.home, "workers", "p1")
 	argv := []string{"run", "--rm", "-i", "--network", "host", "--add-host", publicHost + ":127.0.0.1", "--user", "0",
-		"-v", dir + ":" + dir + ":ro", "--entrypoint", filepath.Join(dir, "bin", "flowprobe"),
+		"-v", dir + ":" + dir + ":ro,z", "--entrypoint", filepath.Join(dir, "bin", "flowprobe"),
 		"localhost/ortus-nova/control-plane:" + os.Getenv("CP_TAG"),
 		"-offer", offerFile, "-cert", filepath.Join(w, "worker.crt"), "-key", filepath.Join(w, "worker.key"),
 		"-ca", filepath.Join(j.l.home, "ca", "ca.crt")}
