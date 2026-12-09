@@ -212,7 +212,7 @@ func (f *FileStore) sessionDir(workstreamID, sessionID string) (string, error) {
 
 func atomicWriteFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil { // #nosec G703 -- path validated by sessionDir
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -222,18 +222,18 @@ func atomicWriteFile(path string, data []byte) error {
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		_ = os.Remove(tmpName) // #nosec G703 -- temp file created in validated dir
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+		_ = os.Remove(tmpName) // #nosec G703 -- temp file created in validated dir
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
+	if err := os.Chmod(tmpName, 0o600); err != nil { // #nosec G703 -- temp file created in validated dir
+		_ = os.Remove(tmpName) // #nosec G703 -- temp file created in validated dir
 		return err
 	}
-	return os.Rename(tmpName, path)
+	return os.Rename(tmpName, path) // #nosec G703 -- path validated by sessionDir
 }
 
 // SaveMetadata atomically writes session metadata.
@@ -272,12 +272,12 @@ func (f *FileStore) Append(_ context.Context, workstreamID, sessionID string, ev
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil { // #nosec G703 -- validated safe IDs under f.root
 		return err
 	}
 	metaPath := filepath.Join(dir, "meta.json")
 	var meta Metadata
-	if raw, err := os.ReadFile(metaPath); err == nil { // #nosec G304 -- validated safe IDs under f.root
+	if raw, err := os.ReadFile(metaPath); err == nil { // #nosec G304,G703 -- validated safe IDs under f.root
 		_ = json.Unmarshal(raw, &meta)
 	} else {
 		meta = Metadata{
@@ -307,7 +307,7 @@ func (f *FileStore) Append(_ context.Context, workstreamID, sessionID string, ev
 		}
 	}
 	logPath := filepath.Join(dir, "events.ndjson")
-	fh, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- validated path
+	fh, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304,G703 -- validated path
 	if err != nil {
 		return err
 	}
@@ -335,7 +335,7 @@ func (f *FileStore) Load(_ context.Context, workstreamID, sessionID string) (Ses
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	rawMeta, err := os.ReadFile(filepath.Join(dir, "meta.json")) // #nosec G304 -- validated path
+	rawMeta, err := os.ReadFile(filepath.Join(dir, "meta.json")) // #nosec G304,G703 -- validated path
 	if errors.Is(err, os.ErrNotExist) {
 		return Session{}, ErrNotFound
 	}
@@ -347,7 +347,7 @@ func (f *FileStore) Load(_ context.Context, workstreamID, sessionID string) (Ses
 		return Session{}, err
 	}
 	var events []Event
-	if rawLog, err := os.ReadFile(filepath.Join(dir, "events.ndjson")); err == nil { // #nosec G304 -- validated path
+	if rawLog, err := os.ReadFile(filepath.Join(dir, "events.ndjson")); err == nil { // #nosec G304,G703 -- validated path
 		events, err = DecodeNDJSON(bytes.NewReader(rawLog))
 		if err != nil {
 			return Session{}, err
@@ -379,7 +379,7 @@ func (f *FileStore) ListByWorkstream(_ context.Context, workstreamID string) ([]
 		if !e.IsDir() {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(wsDir, e.Name(), "meta.json")) // #nosec G304 -- validated path
+		raw, err := os.ReadFile(filepath.Join(wsDir, e.Name(), "meta.json")) // #nosec G304,G703 -- validated path
 		if err != nil {
 			continue
 		}

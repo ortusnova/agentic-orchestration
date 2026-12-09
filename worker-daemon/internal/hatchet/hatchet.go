@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -72,9 +73,7 @@ func BuildLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabels {
 		sticky = cfg.Hatchet.Sticky
 		if len(cfg.Hatchet.ExtraLabels) > 0 {
 			extra = make(map[string]string, len(cfg.Hatchet.ExtraLabels))
-			for k, v := range cfg.Hatchet.ExtraLabels {
-				extra[k] = v
-			}
+			maps.Copy(extra, cfg.Hatchet.ExtraLabels)
 		}
 	}
 	return WorkerLabels{
