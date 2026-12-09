@@ -8,7 +8,7 @@
 #
 # Architecture & isolation on `taichi`:
 #   - Control plane runs on Talos K8s (`homelab-estate/catalog/agent-factory/`)
-#     with Pomerium `downstream_mtls` exposed via `service_ports` NodePort 30443
+#     with Pomerium `downstream_mtls` exposed via `service_ports` NodePort 31443
 #     restricted to `sources: [mgmt, dev_hosts]`.
 #   - `taichi` runs ONLY the worker slice (`ortus-nova-prod-worker.service` when
 #     enrolled as `deploy_env: prod`), with completely separate OS directories
@@ -28,11 +28,11 @@
 version: 1
 hosts:
   # Talos K8s prod control plane (resolved on `taichi` to the Talos cluster
-  # node/VIP serving Pomerium mTLS on NodePort 30443).
+  # node/VIP serving Pomerium mTLS on NodePort 31443).
   talos-prod: {runs: [control]}
   taichi:     {runs: [worker]}
 control:
-  front_port: 30443           # Talos Pomerium mTLS NodePort -> https://talos-prod:30443
+  front_port: 31443           # Talos Pomerium mTLS NodePort -> https://talos-prod:31443
 ports:                        # Disjoint from dev.yml; unused on worker-only `taichi`
   sortie: 17680
   workbench: 18793
