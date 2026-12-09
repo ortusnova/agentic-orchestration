@@ -75,6 +75,36 @@ type Config struct {
 	// so the daemons of two environments on one host leave each other's
 	// machines alone. Default: [machine.LabelWorker]=<worker_id>.
 	MachineLabel string `json:"machine_label"`
+
+	// Hatchet optionally configures durable Hatchet v1 worker registration
+	// over Pomerium downstream_mtls (openspec hatchet-durable-deliverable-layer).
+	Hatchet *Hatchet `json:"hatchet,omitempty"`
+}
+
+// Hatchet configures durable Hatchet worker registration over Pomerium mTLS.
+// No credential is kept in the config file: TokenFile names the deploy_env-scoped
+// Hatchet tenant token file on disk.
+type Hatchet struct {
+	// URL is Pomerium's mTLS endpoint fronting Hatchet gRPC/HTTP2.
+	// Defaults to ControlPlane.URL when empty.
+	URL string `json:"url"`
+
+	// TokenFile is the absolute path to the Hatchet tenant bearer token.
+	TokenFile string `json:"token_file"`
+
+	// TenantID optionally pins the expected Hatchet tenant identifier.
+	TenantID string `json:"tenant_id,omitempty"`
+
+	// Sticky advertises sticky worker affinity for same-host session continuity.
+	Sticky bool `json:"sticky,omitempty"`
+
+	// GPU optionally declares a GPU capability label (e.g. "rtx-4090").
+	GPU string `json:"gpu,omitempty"`
+
+	// ExtraLabels adds optional static worker labels without overriding
+	// reserved capability keys (deploy_env, worker_id, nested, gpu, cpu,
+	// mem_gib, disk_gib, os, arch, sticky).
+	ExtraLabels map[string]string `json:"extra_labels,omitempty"`
 }
 
 // ControlPlane is where and how the daemon dials the control plane.
@@ -318,6 +348,53 @@ func (c *Config) normalize() error {
 		c.MachineLabel = machine.LabelWorker + "=" + c.WorkerID
 	} else if k, v, ok := strings.Cut(c.MachineLabel, "="); !ok || !labelKeyPattern.MatchString(k) || !labelValuePattern.MatchString(v) {
 		return fieldError("machine_label", fmt.Sprintf("must be key=value, the key lower-case letters, digits, '.', '_' or '-', the value also '/', got %q", c.MachineLabel))
+	}
+	if c.Hatchet != nil {
+		if err := c.Hatchet.normalize(c.ControlPlane.URL, c.DeployEnv); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var reservedHatchetLabels = map[string]bool{
+	"deploy_env": true,
+	"worker_id":  true,
+	"nested":     true,
+	"gpu":        true,
+	"cpu":        true,
+	"mem_gib":    true,
+	"disk_gib":   true,
+	"os":         true,
+	"arch":       true,
+	"sticky":     true,
+}
+
+func (h *Hatchet) normalize(defaultURL, deployEnv string) error {
+	if h.URL == "" {
+		h.URL = defaultURL
+	}
+	u, err := url.Parse(h.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return fieldError("hatchet.url", fmt.Sprintf("must be an absolute http or https URL without user information, got %q", h.URL))
+	}
+	h.URL = strings.TrimRight(h.URL, "/")
+	if h.TokenFile == "" || !filepath.IsAbs(h.TokenFile) {
+		return fieldError("hatchet.token_file", "must be an absolute path")
+	}
+	if deployEnv == "" {
+		return fieldError("hatchet", "requires deploy_env to isolate prod and dev workers")
+	}
+	if h.GPU != "" && !labelValuePattern.MatchString(h.GPU) {
+		return fieldError("hatchet.gpu", fmt.Sprintf("invalid GPU label %q", h.GPU))
+	}
+	for k, v := range h.ExtraLabels {
+		if reservedHatchetLabels[k] {
+			return fieldError("hatchet.extra_labels."+k, "overrides a reserved capability label")
+		}
+		if !labelKeyPattern.MatchString(k) || !labelValuePattern.MatchString(v) {
+			return fieldError("hatchet.extra_labels."+k, fmt.Sprintf("invalid label %q=%q", k, v))
+		}
 	}
 	return nil
 }
