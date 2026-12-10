@@ -189,6 +189,14 @@ func newSandboxTunnelHandler(srv *sandboxmcp.Server, jobFlows *flows.Job, forwar
 		}
 		if mcpForward != nil {
 			if stripped, ok := stripSortieMCPPrefix(r.URL.Path); ok {
+				if len(r.Header.Values("Origin")) > 0 {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+				if strings.Contains(r.URL.RequestURI(), "..") || strings.Contains(stripped, "..") {
+					http.NotFound(w, r)
+					return
+				}
 				if !srv.Authorized(r) {
 					w.Header().Set("WWW-Authenticate", `Bearer realm="sandboxmcp"`)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)

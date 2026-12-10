@@ -645,9 +645,9 @@ func DialSandboxTunnel(ctx context.Context, rawURL string, header http.Header, t
 		_ = nc.Close()
 		return nil, fmt.Errorf("flows: sandbox tunnel: server switched to %q, want %s", resp.Header.Get("Upgrade"), TunnelProtocol)
 	}
-	if ctx.Err() != nil {
+	if !stop() {
 		_ = nc.Close()
-		return nil, ctx.Err()
+		return nil, cmp.Or(ctx.Err(), context.Canceled)
 	}
 	return NewTunnelMux(nc, br, true, nil), nil
 }

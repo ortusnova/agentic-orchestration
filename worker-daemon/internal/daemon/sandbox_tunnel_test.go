@@ -536,6 +536,28 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 		if unauthResp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauth /sortie-mcp status = %d, want 401", unauthResp.StatusCode)
 		}
+		// Path traversal and browser Origin on /sortie-mcp must be rejected.
+		travReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp/..%2fsecret", strings.NewReader(`{}`))
+		travReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
+		travResp, err := cli.Do(travReq)
+		if err != nil {
+			t.Fatalf("traversal /sortie-mcp: %v", err)
+		}
+		_ = travResp.Body.Close()
+		if travResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("traversal /sortie-mcp status = %d, want 404", travResp.StatusCode)
+		}
+		origReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{}`))
+		origReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
+		origReq.Header.Set("Origin", "https://evil.example")
+		origResp, err := cli.Do(origReq)
+		if err != nil {
+			t.Fatalf("origin /sortie-mcp: %v", err)
+		}
+		_ = origResp.Body.Close()
+		if origResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("origin /sortie-mcp status = %d, want 403", origResp.StatusCode)
+		}
 		// Authorized with sandbox_token forwards to fakecp's mcp flow with job mcp token.
 		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
 		authReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
