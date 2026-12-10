@@ -130,7 +130,7 @@ func (s *agySession) runACPBridge(ctx context.Context, init acpclient.Initialize
 				return err
 			}
 		case "session/new":
-			if err := s.handleBridgeNewSession(ctx, msg, fl.end); err != nil {
+			if err := s.handleBridgeNewSession(ctx, init, msg, fl.end); err != nil {
 				return err
 			}
 		case "session/set_model":
@@ -203,7 +203,7 @@ func (s *agySession) handleBridgeInitialize(msg rpcEnvelope, init acpclient.Init
 	return nil
 }
 
-func (s *agySession) handleBridgeNewSession(ctx context.Context, msg rpcEnvelope, end int) error {
+func (s *agySession) handleBridgeNewSession(ctx context.Context, init acpclient.InitializeResult, msg rpcEnvelope, end int) error {
 	var params struct {
 		CWD        string            `json:"cwd"`
 		MCPServers []json.RawMessage `json:"mcpServers"`
@@ -222,16 +222,21 @@ func (s *agySession) handleBridgeNewSession(ctx context.Context, msg rpcEnvelope
 		return err
 	}
 
-	sess, err := s.cli.NewSession(ctx, acpclient.NewSessionOptions{
+	sessOpts := acpclient.NewSessionOptions{
 		CWD:        machine.GuestWorkspace,
 		MCPServers: mcpServers,
-	})
+	}
+	if init.SupportsSystemPromptAppend() {
+		sessOpts.SystemPromptAppend = workspaceSystemPromptAppend(mcpServers)
+	}
+	sess, err := s.cli.NewSession(ctx, sessOpts)
 	if err != nil {
 		if fallbackOf(err) == nil && ctx.Err() == nil && msg.hasID() {
 			_ = s.writeRPCError(msg.ID, -32603, "session/new failed")
 		}
 		return fmt.Errorf("session: %w", err)
 	}
+	s.setPermissionScope(sess.SessionID, mcpServers)
 
 	model := ""
 	if sess.Models != nil {

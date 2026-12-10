@@ -304,9 +304,12 @@ guest. A loopback `sandboxmcp` server, on `127.0.0.1` and a port the kernel
 picks, with a fresh 256-bit bearer token for the job, is agy's workspace
 MCP server: each file and shell tool call runs through `machine.Machine.Exec`
 in the machine's `/workspace`. The client advertises no host filesystem or
-terminal capability and refuses every host request (`fs/*`, `terminal/*`,
-`session/request_permission`, an unknown method) fail-closed, so agy cannot
-read or run anything on the host. It runs with `--sandbox`,
+terminal capability, refuses every host RPC (`fs/*`, `terminal/*`, any unknown
+method) fail-closed, and denies `session/request_permission` fail-closed by
+default—selectively approving `allow_once` only for `call_mcp_tool` calls
+targeting declared session MCP servers (`sandbox` and Sortie's forwarded MCP
+servers), never host built-in tools (`run_command`, host `read_file`,
+`write_file`, etc.). It runs with `--sandbox`,
 `--include-default-customizations=false`, and `--disable-telemetry`. The
 result bundle is the workspace branch, as for every job.
 

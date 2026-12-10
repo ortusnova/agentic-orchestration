@@ -72,6 +72,16 @@ const (
 	ToolRunCommand = "run_command"
 )
 
+// IsKnownTool reports whether name is one of the tools served by this package.
+func IsKnownTool(name string) bool {
+	switch name {
+	case ToolReadFile, ToolWriteFile, ToolEditFile, ToolListFiles, ToolRunCommand:
+		return true
+	default:
+		return false
+	}
+}
+
 // errNotConfined is returned for a path outside the workspace.
 var errNotConfined = errors.New("path is outside the workspace")
 
@@ -374,6 +384,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) (rpcResponse, bool)
 			"protocolVersion": ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": serverName, "version": "1"},
+			"instructions":    "All tools execute strictly inside the isolated job microVM workspace (" + machine.GuestWorkspace + "). Use these tools instead of any host filesystem or shell tools.",
 		}
 	case "notifications/initialized", "notifications/cancelled":
 		return rpcResponse{}, false

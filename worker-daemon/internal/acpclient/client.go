@@ -6,10 +6,12 @@
 // processes cannot survive as zombies or orphans.
 //
 // Security posture: the client advertises minimal clientCapabilities
-// (no host fs or terminal capabilities) and fails closed on every
-// incoming server-to-client RPC (session/request_permission, fs/*,
-// terminal/*, or any unexpected method). Prompt text, completion text,
-// and authorization tokens or headers are never logged.
+// (no host fs or terminal capabilities), fails closed on every non-permission
+// server-to-client RPC (fs/*, terminal/*, or any unexpected method), and denies
+// session/request_permission fail-closed by default unless an explicit opt-in
+// PermissionHandler returns PermissionAllowOnce (selecting allow_once only).
+// Prompt text, completion text, raw tool input values, and authorization tokens
+// or headers are never logged.
 package acpclient
 
 import (
@@ -122,9 +124,10 @@ type Client struct {
 
 	promptMu sync.Mutex
 
-	closing        atomic.Bool
-	closeOnce      sync.Once
-	deniedRequests atomic.Int64
+	closing         atomic.Bool
+	closeOnce       sync.Once
+	deniedRequests  atomic.Int64
+	allowedRequests atomic.Int64
 }
 
 // Start spawns an isolated agy acp subprocess using opts and starts its
@@ -271,6 +274,12 @@ func (c *Client) DeniedRequests() int64 {
 	return c.deniedRequests.Load()
 }
 
+// AllowedRequests returns how many session/request_permission RPCs were
+// approved via PermissionAllowOnce by this client.
+func (c *Client) AllowedRequests() int64 {
+	return c.allowedRequests.Load()
+}
+
 // Done returns a channel closed once the subprocess has exited and its
 // process group has been torn down.
 func (c *Client) Done() <-chan struct{} {
@@ -334,6 +343,15 @@ func (c *Client) NewSession(ctx context.Context, opts NewSessionOptions) (Sessio
 	params := map[string]any{
 		"cwd":        cwd,
 		"mcpServers": servers,
+	}
+	if opts.SystemPromptAppend != "" {
+		params["_meta"] = map[string]any{
+			"antigravity": map[string]any{
+				"systemPrompt": map[string]any{
+					"append": opts.SystemPromptAppend,
+				},
+			},
+		}
 	}
 	out, err := c.call(ctx, methodSessionNew, params, c.controlTimeout)
 	if err != nil {
@@ -793,67 +811,134 @@ func (c *Client) routeMessage(msg rpcMessage) {
 
 // handleServerRequest enforces fail-closed security on every incoming
 // server-to-client RPC so host-side agy can never access host files or
-// execute host commands.
+// execute host commands. Non-permission RPCs (fs/*, terminal/*, etc.) are
+// always denied; session/request_permission is denied by default unless an
+// explicit PermissionHandler approves a single allow_once call.
 func (c *Client) handleServerRequest(msg rpcMessage) {
-	c.deniedRequests.Add(1)
-	c.logger.Warn("acpclient: denied server request",
-		slog.String("method", msg.Method),
-	)
-
-	var resp rpcMessage
 	if msg.Method == methodRequestPermission {
-		outcome := denyPermissionOutcome(msg.Params)
-		resp = rpcMessage{
+		outcome := c.evaluatePermissionRequest(msg)
+		_ = c.writeJSON(rpcMessage{
 			JSONRPC: "2.0",
 			ID:      msg.ID,
 			Result:  mustMarshalJSON(outcome),
-		}
-	} else {
-		resp = rpcMessage{
-			JSONRPC: "2.0",
-			ID:      msg.ID,
-			Error: &rpcWireError{
-				Code:    codeMethodNotFound,
-				Message: "host capability disabled: method not allowed",
-			},
+		})
+		return
+	}
+
+	c.deniedRequests.Add(1)
+	c.logger.Warn("acpclient: denied server request",
+		slog.String("method", redactSecrets(msg.Method)),
+	)
+	_ = c.writeJSON(rpcMessage{
+		JSONRPC: "2.0",
+		ID:      msg.ID,
+		Error: &rpcWireError{
+			Code:    codeMethodNotFound,
+			Message: "host capability disabled: method not allowed",
+		},
+	})
+}
+
+func (c *Client) evaluatePermissionRequest(msg rpcMessage) map[string]any {
+	var req PermissionRequest
+	if len(msg.Params) == 0 || json.Unmarshal(msg.Params, &req) != nil {
+		c.deniedRequests.Add(1)
+		c.logger.Warn("acpclient: denied permission request",
+			slog.String("method", methodRequestPermission),
+			slog.String("reason", "invalid_params"),
+		)
+		return denyPermissionOutcome(msg.Params)
+	}
+	req.Raw = slices.Clone(msg.Params)
+
+	denyReason := "no_permission_handler"
+	if c.opts.PermissionHandler != nil {
+		if c.opts.PermissionHandler(req) == PermissionAllowOnce {
+			if optionID := selectAllowOnceOption(req.Options); optionID != "" {
+				c.allowedRequests.Add(1)
+				c.logger.Debug("acpclient: allowed permission request",
+					slog.String("method", methodRequestPermission),
+					slog.String("session_id", redactSecrets(req.SessionID)),
+					slog.String("tool_call_id", redactSecrets(req.ToolCall.ToolCallID)),
+					slog.String("tool_name", redactSecrets(req.ToolCall.Name)),
+					slog.String("tool_kind", redactSecrets(req.ToolCall.Kind)),
+					slog.String("tool_title", redactSecrets(req.ToolCall.Title)),
+					slog.String("option_id", redactSecrets(optionID)),
+				)
+				return map[string]any{
+					"outcome": map[string]any{
+						"outcome":  "selected",
+						"optionId": optionID,
+					},
+				}
+			}
+			denyReason = "missing_allow_once"
+		} else {
+			denyReason = "policy_denied"
 		}
 	}
-	_ = c.writeJSON(resp)
+
+	c.deniedRequests.Add(1)
+	c.logger.Warn("acpclient: denied permission request",
+		slog.String("method", methodRequestPermission),
+		slog.String("reason", denyReason),
+		slog.String("session_id", redactSecrets(req.SessionID)),
+		slog.String("tool_call_id", redactSecrets(req.ToolCall.ToolCallID)),
+		slog.String("tool_name", redactSecrets(req.ToolCall.Name)),
+		slog.String("tool_kind", redactSecrets(req.ToolCall.Kind)),
+		slog.String("tool_title", redactSecrets(req.ToolCall.Title)),
+	)
+	return denyPermissionOptions(req.Options)
+}
+
+func selectAllowOnceOption(options []PermissionOption) string {
+	for _, opt := range options {
+		if opt.Kind == "allow_once" && opt.OptionID != "" {
+			return opt.OptionID
+		}
+	}
+	return ""
 }
 
 func denyPermissionOutcome(raw json.RawMessage) map[string]any {
 	var p struct {
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
+		Options []PermissionOption `json:"options"`
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &p) == nil {
-		var hasAllow bool
-		var rejectOnce, rejectAlways string
-		for _, opt := range p.Options {
-			switch opt.Kind {
-			case "allow_once", "allow_always":
-				hasAllow = true
-			case "reject_once":
-				if rejectOnce == "" && opt.OptionID != "" {
-					rejectOnce = opt.OptionID
-				}
-			case "reject_always":
-				if rejectAlways == "" && opt.OptionID != "" {
-					rejectAlways = opt.OptionID
-				}
+		return denyPermissionOptions(p.Options)
+	}
+	return cancelledPermissionOutcome()
+}
+
+func denyPermissionOptions(options []PermissionOption) map[string]any {
+	var hasAllow bool
+	var rejectOnce, rejectAlways string
+	for _, opt := range options {
+		switch opt.Kind {
+		case "allow_once", "allow_always":
+			hasAllow = true
+		case "reject_once":
+			if rejectOnce == "" && opt.OptionID != "" {
+				rejectOnce = opt.OptionID
 			}
-		}
-		if chosen := cmp.Or(rejectOnce, rejectAlways); hasAllow && chosen != "" {
-			return map[string]any{
-				"outcome": map[string]any{
-					"outcome":  "selected",
-					"optionId": chosen,
-				},
+		case "reject_always":
+			if rejectAlways == "" && opt.OptionID != "" {
+				rejectAlways = opt.OptionID
 			}
 		}
 	}
+	if chosen := cmp.Or(rejectOnce, rejectAlways); hasAllow && chosen != "" {
+		return map[string]any{
+			"outcome": map[string]any{
+				"outcome":  "selected",
+				"optionId": chosen,
+			},
+		}
+	}
+	return cancelledPermissionOutcome()
+}
+
+func cancelledPermissionOutcome() map[string]any {
 	return map[string]any{
 		"outcome": map[string]any{
 			"outcome": "cancelled",

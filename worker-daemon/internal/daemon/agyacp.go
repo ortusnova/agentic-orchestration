@@ -201,27 +201,34 @@ type agySession struct {
 
 	bridgeMu sync.Mutex
 	bridge   acpBridgeState
+
+	permMu            sync.RWMutex
+	permSessionID     string
+	allowedMCPServers map[string]struct{}
 }
 
 // startAgy starts agy acp on this host with `--sandbox`,
 // `--include-default-customizations=false`, `--disable-telemetry`, and an
 // isolated empty job workdir. Its client advertises no host filesystem or
-// terminal capability and fails every server request closed.
+// terminal capability, refuses every non-permission server RPC fail-closed,
+// and permits session/request_permission (allow_once only) strictly for
+// declared session MCP servers.
 func (s *agySession) startAgy(ctx context.Context) error {
 	cfg := s.j.d.cfg.AgyACP
 	cli, err := acpclient.Start(ctx, acpclient.Options{
-		Binary:         cfg.Binary,
-		AppDataDir:     cfg.AppDataDir,
-		GeminiDir:      cfg.GeminiDir,
-		Sandbox:        true,
-		WorkDir:        s.workDir,
-		Env:            s.j.agyACPEnv(cfg),
-		RequestTimeout: acpInitTimeout,
-		PromptTimeout:  time.Duration(cfg.PromptTimeout.Nanoseconds()),
-		StopGrace:      time.Duration(cfg.StopGrace.Nanoseconds()),
-		ClientInfo:     acpclient.ClientInfo{Name: "worker-daemon", Version: "1"},
-		Logger:         s.j.log,
-		OnUpdate:       s.updates,
+		Binary:            cfg.Binary,
+		AppDataDir:        cfg.AppDataDir,
+		GeminiDir:         cfg.GeminiDir,
+		Sandbox:           true,
+		WorkDir:           s.workDir,
+		Env:               s.j.agyACPEnv(cfg),
+		RequestTimeout:    acpInitTimeout,
+		PromptTimeout:     time.Duration(cfg.PromptTimeout.Nanoseconds()),
+		StopGrace:         time.Duration(cfg.StopGrace.Nanoseconds()),
+		ClientInfo:        acpclient.ClientInfo{Name: "worker-daemon", Version: "1"},
+		Logger:            s.j.log,
+		OnUpdate:          s.updates,
+		PermissionHandler: s.evaluatePermission,
 	})
 	if err != nil {
 		return fmt.Errorf("agy acp: %w", err)
@@ -263,22 +270,28 @@ func (s *agySession) run(ctx context.Context) error {
 	if mode == inputModeACP {
 		return s.runACPBridge(ctx, init)
 	}
-	return s.runPlainText(ctx)
+	return s.runPlainText(ctx, init)
 }
 
-func (s *agySession) runPlainText(ctx context.Context) error {
-	sess, err := s.cli.NewSession(ctx, acpclient.NewSessionOptions{
-		CWD: machine.GuestWorkspace,
-		MCPServers: []acpclient.MCPServer{{
-			Type:    "http",
-			Name:    SandboxMCPName,
-			URL:     s.srv.URL(),
-			Headers: []acpclient.HTTPHeader{{Name: "Authorization", Value: "Bearer " + s.tok}},
-		}},
-	})
+func (s *agySession) runPlainText(ctx context.Context, init acpclient.InitializeResult) error {
+	mcpServers := []acpclient.MCPServer{{
+		Type:    "http",
+		Name:    SandboxMCPName,
+		URL:     s.srv.URL(),
+		Headers: []acpclient.HTTPHeader{{Name: "Authorization", Value: "Bearer " + s.tok}},
+	}}
+	sessOpts := acpclient.NewSessionOptions{
+		CWD:        machine.GuestWorkspace,
+		MCPServers: mcpServers,
+	}
+	if init.SupportsSystemPromptAppend() {
+		sessOpts.SystemPromptAppend = workspaceSystemPromptAppend(mcpServers)
+	}
+	sess, err := s.cli.NewSession(ctx, sessOpts)
 	if err != nil {
 		return fmt.Errorf("session: %w", err)
 	}
+	s.setPermissionScope(sess.SessionID, mcpServers)
 	model := ""
 	if sess.Models != nil {
 		model = sess.Models.CurrentModelID
@@ -292,6 +305,160 @@ func (s *agySession) runPlainText(ctx context.Context) error {
 	s.j.log.Info("agy acp session open", slog.String("agent", protocol.HarnessAgyACP), slog.String("session_id", sess.SessionID),
 		slog.String("model", model), slog.String("cwd", machine.GuestWorkspace))
 	return s.turns(ctx, sess.SessionID)
+}
+
+func (s *agySession) setPermissionScope(sessionID string, servers []acpclient.MCPServer) {
+	allowed := make(map[string]struct{}, len(servers))
+	for _, srv := range servers {
+		if srv.Name != "" {
+			allowed[srv.Name] = struct{}{}
+		}
+	}
+	s.permMu.Lock()
+	s.permSessionID = sessionID
+	s.allowedMCPServers = allowed
+	s.permMu.Unlock()
+}
+
+// evaluatePermission enforces strict fail-closed allowlisting on incoming
+// session/request_permission RPCs: only `call_mcp_tool` invocations targeting
+// a declared MCP server of the active session (with an allow_once option) are
+// permitted. Host built-in tools (run_command, read_file, write_file,
+// edit_file, search_web, etc.), spoofed fields, and undeclared servers are
+// always denied.
+func (s *agySession) evaluatePermission(req acpclient.PermissionRequest) acpclient.PermissionDecision {
+	if req.ToolCall.Name != "call_mcp_tool" ||
+		req.ToolCall.Kind != "execute" ||
+		len(req.ToolCall.Locations) != 0 {
+		return acpclient.PermissionDeny
+	}
+
+	serverName, toolName, rawCanon, ok := parseMCPToolInput(req.ToolCall.RawInput)
+	if !ok {
+		return acpclient.PermissionDeny
+	}
+	if trimmedArgs := bytes.TrimSpace(req.ToolCall.Args); len(trimmedArgs) > 0 && !bytes.Equal(trimmedArgs, []byte("null")) {
+		argServer, argTool, argCanon, argOK := parseMCPToolInput(trimmedArgs)
+		if !argOK || argServer != serverName || argTool != toolName || argCanon != rawCanon {
+			return acpclient.PermissionDeny
+		}
+	}
+
+	s.permMu.RLock()
+	activeSession := s.permSessionID
+	_, serverAllowed := s.allowedMCPServers[serverName]
+	s.permMu.RUnlock()
+
+	if activeSession == "" || req.SessionID != activeSession || !serverAllowed {
+		return acpclient.PermissionDeny
+	}
+	if serverName == SandboxMCPName && !sandboxmcp.IsKnownTool(toolName) {
+		return acpclient.PermissionDeny
+	}
+	if !hasAllowOnceOption(req.Options) {
+		return acpclient.PermissionDeny
+	}
+	return acpclient.PermissionAllowOnce
+}
+
+func parseMCPToolInput(raw json.RawMessage) (string, string, string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", "", "", false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil || len(fields) == 0 {
+		return "", "", "", false
+	}
+	for k := range fields {
+		switch k {
+		case "ServerName", "ToolName", "Arguments":
+		default:
+			return "", "", "", false
+		}
+	}
+	rawServer, hasServer := fields["ServerName"]
+	rawTool, hasTool := fields["ToolName"]
+	if !hasServer || !hasTool {
+		return "", "", "", false
+	}
+	var serverName, toolName string
+	if json.Unmarshal(rawServer, &serverName) != nil || !validMCPIdentifier(serverName, false) {
+		return "", "", "", false
+	}
+	if json.Unmarshal(rawTool, &toolName) != nil || !validMCPIdentifier(toolName, true) {
+		return "", "", "", false
+	}
+	canonArgs, ok := canonicalMCPArguments(fields["Arguments"])
+	if !ok {
+		return "", "", "", false
+	}
+	return serverName, toolName, canonArgs, true
+}
+
+func validMCPIdentifier(s string, allowSlash bool) bool {
+	if s == "" || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '\\' {
+			return false
+		}
+		if !allowSlash && r == '/' {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalMCPArguments(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "{}", true
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return "", false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return "", false
+	}
+	canon, err := json.Marshal(obj)
+	if err != nil {
+		return "", false
+	}
+	return string(canon), true
+}
+
+func hasAllowOnceOption(options []acpclient.PermissionOption) bool {
+	for _, opt := range options {
+		if opt.Kind == "allow_once" && opt.OptionID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func workspaceSystemPromptAppend(servers []acpclient.MCPServer) string {
+	var extra []string
+	for _, srv := range servers {
+		if srv.Name != "" && srv.Name != SandboxMCPName {
+			extra = append(extra, srv.Name)
+		}
+	}
+	msg := "WORKSPACE EXECUTION POLICY: The job workspace at " + machine.GuestWorkspace +
+		" lives inside an isolated microVM, NOT on this host filesystem. " +
+		"For ALL workspace file reads, writes, edits, directory listings, and shell commands, " +
+		"you MUST call the `" + SandboxMCPName + "` MCP server via `call_mcp_tool` " +
+		"(`ServerName: \"" + SandboxMCPName + "\"`, tools: `read_file`, `write_file`, `edit_file`, `list_files`, `run_command`). " +
+		"NEVER use built-in `read_file`, `write_file`, `edit_file`, or `run_command` on repository paths or workspace commands — they target the host machine and are blocked."
+	if len(extra) > 0 {
+		msg += " For control-plane tools on declared MCP servers (" + strings.Join(extra, ", ") + "), also invoke them via `call_mcp_tool` with their exact `ServerName`."
+	}
+	return msg
 }
 
 // turns runs one ACP turn per plain-text input message until input closes

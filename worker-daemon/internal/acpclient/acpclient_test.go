@@ -392,6 +392,191 @@ func TestFailClosedServerRequests(t *testing.T) {
 	}
 }
 
+func TestPermissionHandlerSelectiveAllowOnceAndFailClosed(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rawSecretInput = "RAW_INPUT_SECRET_DO_NOT_LOG_12345"
+		titleBearer    = "curl -H Authorization: Bearer topsecretbearervalue999"
+	)
+
+	tmp := t.TempDir()
+	recordPath := filepath.Join(tmp, "trace.json")
+	var logBuf safeBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var seenRequests []acpclient.PermissionRequest
+	var seenMu sync.Mutex
+
+	client, err := acpclient.Start(ctx, acpclient.Options{
+		Binary: testExecutable(t),
+		Env:    fakeEnv("selective_permissions", "ACPCLIENT_RECORD_PATH="+recordPath, "ACPCLIENT_FAKE_PERM_SECRET="+rawSecretInput, "ACPCLIENT_FAKE_TITLE_SECRET="+titleBearer),
+		Logger: logger,
+		PermissionHandler: func(req acpclient.PermissionRequest) acpclient.PermissionDecision {
+			seenMu.Lock()
+			seenRequests = append(seenRequests, req)
+			seenMu.Unlock()
+			if req.ToolCall.Name == "call_mcp_tool" {
+				return acpclient.PermissionAllowOnce
+			}
+			return acpclient.PermissionDeny
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := client.NewSession(ctx, acpclient.NewSessionOptions{CWD: tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := client.Prompt(ctx, acpclient.PromptRequest{
+		SessionID: sess.SessionID,
+		Text:      "run selective check",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if res.StopReason != "end_turn" {
+		t.Fatalf("StopReason = %q, want end_turn", res.StopReason)
+	}
+	_ = client.Close()
+
+	// Allowed: perm-mcp-allow-once (1)
+	// Denied: perm-mcp-allow-always-only (missing allow_once), perm-host-cmd,
+	//         perm-invalid-params (not passed to handler), fs-read, term-create (5)
+	if got := client.AllowedRequests(); got != 1 {
+		t.Fatalf("AllowedRequests = %d, want 1", got)
+	}
+	if got := client.DeniedRequests(); got != 5 {
+		t.Fatalf("DeniedRequests = %d, want 5", got)
+	}
+
+	seenMu.Lock()
+	seenCount := len(seenRequests)
+	seenMu.Unlock()
+	// fs/*, terminal/*, and invalid JSON params must not invoke PermissionHandler.
+	if seenCount != 3 {
+		t.Fatalf("PermissionHandler called %d times, want 3", seenCount)
+	}
+
+	trace := readFakeTrace(t, recordPath)
+	byID := map[string]map[string]any{}
+	for _, raw := range trace.Requests {
+		var m map[string]any
+		if json.Unmarshal([]byte(raw), &m) == nil && m["method"] == nil && m["id"] != nil {
+			byID[fmt.Sprint(m["id"])] = m
+		}
+	}
+
+	// Must pick allow_once even if allow_always appears first in options.
+	allowOut := byID["perm-mcp-allow-once"]["result"].(map[string]any)["outcome"].(map[string]any)
+	if allowOut["outcome"] != "selected" || allowOut["optionId"] != "allow-once-id" {
+		t.Fatalf("perm-mcp-allow-once = %v, want allow-once-id", byID["perm-mcp-allow-once"])
+	}
+	// Missing allow_once (only allow_always offered) must still deny fail-closed!
+	alwaysOut := byID["perm-mcp-allow-always-only"]["result"].(map[string]any)["outcome"].(map[string]any)
+	if alwaysOut["outcome"] != "selected" || alwaysOut["optionId"] != "reject-once-id" {
+		t.Fatalf("perm-mcp-allow-always-only = %v, want reject-once-id", byID["perm-mcp-allow-always-only"])
+	}
+	// Host tool denied via policy.
+	hostOut := byID["perm-host-cmd"]["result"].(map[string]any)["outcome"].(map[string]any)
+	if hostOut["outcome"] != "selected" || hostOut["optionId"] != "reject-once-id" {
+		t.Fatalf("perm-host-cmd = %v, want reject-once-id", byID["perm-host-cmd"])
+	}
+	// Malformed params denied fail-closed.
+	badOut := byID["perm-invalid-params"]["result"].(map[string]any)["outcome"].(map[string]any)
+	if badOut["outcome"] != "cancelled" {
+		t.Fatalf("perm-invalid-params = %v, want cancelled", byID["perm-invalid-params"])
+	}
+	// Non-permission RPCs still return -32601.
+	for _, id := range []string{"fs-read", "term-create"} {
+		errObj := byID[id]["error"].(map[string]any)
+		if errObj["code"] != float64(-32601) {
+			t.Fatalf("%s = %v, want -32601", id, byID[id])
+		}
+	}
+
+	logs := logBuf.String()
+	if strings.Contains(logs, rawSecretInput) {
+		t.Fatalf("logs leaked rawInput secret:\n%s", logs)
+	}
+	if strings.Contains(logs, "topsecretbearervalue999") {
+		t.Fatalf("logs leaked bearer secret in title:\n%s", logs)
+	}
+	if !strings.Contains(logs, `"tool_name":"run_command"`) || !strings.Contains(logs, `"tool_kind":"execute"`) || !strings.Contains(logs, `"tool_title":"curl -H Authorization:[REDACTED] [REDACTED]"`) {
+		t.Fatalf("WARN log missing expected redacted tool metadata:\n%s", logs)
+	}
+}
+
+func TestSystemPromptAppendHandshakeAndSessionNew(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	recordPath := filepath.Join(tmp, "trace.json")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := acpclient.Start(ctx, acpclient.Options{
+		Binary: testExecutable(t),
+		Env:    fakeEnv("system_prompt_meta", "ACPCLIENT_RECORD_PATH="+recordPath),
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !initRes.SupportsSystemPromptAppend() {
+		t.Fatalf("SupportsSystemPromptAppend = false, want true: %+v", initRes)
+	}
+	if (acpclient.InitializeResult{}).SupportsSystemPromptAppend() {
+		t.Fatal("zero InitializeResult.SupportsSystemPromptAppend = true, want false")
+	}
+
+	const directive = "Use sandbox MCP tools only."
+	if _, err := client.NewSession(ctx, acpclient.NewSessionOptions{
+		CWD:                tmp,
+		SystemPromptAppend: directive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+
+	trace := readFakeTrace(t, recordPath)
+	if len(trace.Requests) < 2 {
+		t.Fatalf("requests = %v", trace.Requests)
+	}
+	var sessionReq struct {
+		Params struct {
+			Meta struct {
+				Antigravity struct {
+					SystemPrompt struct {
+						Append string `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(trace.Requests[1]), &sessionReq); err != nil {
+		t.Fatalf("decode session/new request: %v", err)
+	}
+	if sessionReq.Params.Meta.Antigravity.SystemPrompt.Append != directive {
+		t.Fatalf("systemPrompt.append = %q, want %q", sessionReq.Params.Meta.Antigravity.SystemPrompt.Append, directive)
+	}
+}
+
 func TestErrorClassification(t *testing.T) {
 	t.Parallel()
 
@@ -1003,16 +1188,24 @@ func runFakeAgy() {
 		method, _ := msg["method"].(string)
 		switch method {
 		case "initialize":
+			caps := map[string]any{
+				"loadSession":     true,
+				"mcpCapabilities": map[string]any{"http": true},
+			}
+			if mode == "system_prompt_meta" {
+				caps["_meta"] = map[string]any{
+					"antigravity": map[string]any{
+						"systemPrompt": map[string]any{"append": true},
+					},
+				}
+			}
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
 				"result": map[string]any{
-					"protocolVersion": 1,
-					"agentCapabilities": map[string]any{
-						"loadSession":     true,
-						"mcpCapabilities": map[string]any{"http": true},
-					},
-					"agentInfo": map[string]any{"name": "Fake Antigravity ACP Server", "version": "1.5.28"},
+					"protocolVersion":   1,
+					"agentCapabilities": caps,
+					"agentInfo":         map[string]any{"name": "Fake Antigravity ACP Server", "version": "1.5.28"},
 					"authMethods": []any{
 						map[string]any{"id": "oauth-personal", "name": "Log in with Google"},
 					},
@@ -1178,6 +1371,85 @@ func runFakeAgy() {
 					}},
 				})
 				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+			case "selective_permissions":
+				rawSecret := os.Getenv("ACPCLIENT_FAKE_PERM_SECRET")
+				titleSecret := os.Getenv("ACPCLIENT_FAKE_TITLE_SECRET")
+				reqs := []map[string]any{
+					{
+						"jsonrpc": "2.0", "id": "perm-mcp-allow-once", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "sess-1",
+							"toolCall": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-mcp-1",
+								"name":          "call_mcp_tool",
+								"kind":          "execute",
+								"title":         "MCP Tool read_file",
+								"status":        "pending",
+								"args":          map[string]any{"ServerName": "sandbox", "ToolName": "read_file", "Arguments": map[string]any{"path": "README.md"}},
+								"rawInput":      map[string]any{"ServerName": "sandbox", "ToolName": "read_file", "Arguments": map[string]any{"path": "README.md"}},
+							},
+							"options": []any{
+								map[string]any{"optionId": "allow-always-id", "name": "Always Allow", "kind": "allow_always"},
+								map[string]any{"optionId": "allow-once-id", "name": "Allow", "kind": "allow_once"},
+								map[string]any{"optionId": "reject-once-id", "name": "Deny", "kind": "reject_once"},
+							},
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "perm-mcp-allow-always-only", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "sess-1",
+							"toolCall": map[string]any{
+								"toolCallId": "tc-mcp-2",
+								"name":       "call_mcp_tool",
+								"kind":       "execute",
+								"title":      "MCP Tool run_command",
+								"rawInput":   map[string]any{"ServerName": "sandbox", "ToolName": "run_command", "Arguments": map[string]any{"command": "pwd"}},
+							},
+							"options": []any{
+								map[string]any{"optionId": "allow-always-id", "name": "Always Allow", "kind": "allow_always"},
+								map[string]any{"optionId": "reject-once-id", "name": "Deny", "kind": "reject_once"},
+							},
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "perm-host-cmd", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "sess-1",
+							"toolCall": map[string]any{
+								"toolCallId": "tc-host-1",
+								"name":       "run_command",
+								"kind":       "execute",
+								"title":      titleSecret,
+								"rawInput":   map[string]any{"CommandLine": "echo " + rawSecret},
+							},
+							"options": []any{
+								map[string]any{"optionId": "allow-once-id", "name": "Allow", "kind": "allow_once"},
+								map[string]any{"optionId": "reject-once-id", "name": "Deny", "kind": "reject_once"},
+							},
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "perm-invalid-params", "method": "session/request_permission",
+						"params": "not-an-object",
+					},
+					{"jsonrpc": "2.0", "id": "fs-read", "method": "fs/read_text_file", "params": map[string]any{"path": "/etc/passwd"}},
+					{"jsonrpc": "2.0", "id": "term-create", "method": "terminal/create", "params": map[string]any{"command": "id"}},
+				}
+				for _, r := range reqs {
+					writeMsg(r)
+					_, rraw, rerr := readLine()
+					if rraw != "" {
+						trace.Requests = append(trace.Requests, rraw)
+						saveTrace()
+					}
+					if rerr != nil && rraw == "" {
+						os.Exit(1)
+					}
+				}
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+
 			case "prompt_secret_leak":
 				writeMsg(map[string]any{
 					"jsonrpc": "2.0", "method": "session/update",
