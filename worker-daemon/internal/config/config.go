@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -64,7 +65,15 @@ type Config struct {
 	// written there.
 	StateDir string `json:"state_dir"`
 
+	// Backend selects the machine backend: "smolvm" (default when unset)
+	// or opt-in "k8s-sandbox".
+	Backend string `json:"backend,omitempty"`
+
 	Smolvm Smolvm `json:"smolvm"`
+
+	// K8sSandbox optionally configures the Kubernetes agent-sandbox (gVisor)
+	// backend when Backend is "k8s-sandbox". Absent when using smolvm.
+	K8sSandbox *K8sSandbox `json:"k8s_sandbox,omitempty"`
 
 	// UsageCommands maps an agent kind, the base name of the run's
 	// command, to the command run in the machine after the run to read
@@ -235,6 +244,10 @@ type Hatchet struct {
 	// gpu_arch, backend, kvm, cpu, mem_gib, disk_gib, os, arch, sticky, pressure,
 	// psi_*_avg10, pressure_gate_open, deferral_reason).
 	ExtraLabels map[string]string `json:"extra_labels,omitempty"`
+
+	// ReleaseStewardConfig optionally names an absolute path to the JSON
+	// deployment configuration for the release-steward Hatchet workflow.
+	ReleaseStewardConfig string `json:"release_steward_config,omitempty"`
 }
 
 // ControlPlane is where and how the daemon dials the control plane.
@@ -384,6 +397,141 @@ type Size struct {
 	CPU     float64 `json:"cpu"`
 	MemGiB  float64 `json:"mem_gib"`
 	DiskGiB float64 `json:"disk_gib"`
+}
+
+// Supported machine backends.
+const (
+	// BackendSmolvm is the default local KVM microVM backend.
+	BackendSmolvm = "smolvm"
+	// BackendK8sSandbox is the opt-in Kubernetes agent-sandbox (gVisor) backend.
+	BackendK8sSandbox = "k8s-sandbox"
+)
+
+// Defaults of the Kubernetes agent-sandbox backend block.
+const (
+	DefaultK8sContainerName = "sandbox"
+	DefaultK8sReadyTimeout  = 2 * time.Minute
+)
+
+// K8sSandbox configures the opt-in Kubernetes agent-sandbox (gVisor) backend.
+// No raw credential is kept in the config file: authentication uses either
+// in-cluster service-account credentials or kubeconfig / client-cert paths.
+type K8sSandbox struct {
+	// APIServer is an explicit https:// Kubernetes API server URL.
+	// When empty, Kubeconfig or in-cluster configuration is used.
+	APIServer string `json:"api_server,omitempty"`
+	// Kubeconfig is the absolute path to a kubeconfig file.
+	// When empty and APIServer is empty, in-cluster config is used.
+	Kubeconfig string `json:"kubeconfig,omitempty"`
+	// Namespace is the Kubernetes namespace for Sandbox and SandboxClaim
+	// resources. Empty falls back to kubeconfig/in-cluster namespace or "default".
+	Namespace string `json:"namespace,omitempty"`
+	// Template optionally names a SandboxTemplate to claim via SandboxClaim
+	// instead of creating a Sandbox directly.
+	Template string `json:"template,omitempty"`
+	// Image is the default container image used for direct Sandbox creation
+	// when a job offer does not specify one.
+	Image string `json:"image,omitempty"`
+	// ContainerName names the container targeted by pod exec.
+	// Default: [DefaultK8sContainerName].
+	ContainerName string `json:"container_name,omitempty"`
+	// RunAsUser sets the non-root UID for PodSecurity: restricted pods (> 0).
+	RunAsUser *int64 `json:"run_as_user,omitempty"`
+	// RunAsGroup sets the non-root GID for PodSecurity: restricted pods (> 0).
+	RunAsGroup *int64 `json:"run_as_group,omitempty"`
+	// TLS holds optional CA and client certificate paths for APIServer.
+	TLS TLS `json:"tls,omitempty"`
+	// TokenFile is an optional absolute path to a bearer token file.
+	TokenFile string `json:"token_file,omitempty"`
+	// ReadyTimeout bounds waiting for a Sandbox/SandboxClaim to become ready.
+	// Default: [DefaultK8sReadyTimeout].
+	ReadyTimeout Duration `json:"ready_timeout,omitempty"`
+	// ForwarderHost is the cluster-reachable host/IP exposing the daemon's
+	// forwarders to sandbox pods.
+	ForwarderHost string `json:"forwarder_host,omitempty"`
+	// ForwarderAddrs maps a flow name ("egress", "mcp", "llm") to its
+	// host:port endpoint reachable from sandbox pods.
+	ForwarderAddrs map[string]string `json:"forwarder_addrs,omitempty"`
+}
+
+// K8sSandboxSettings returns the k8s_sandbox block, or its defaults when absent.
+func (c Config) K8sSandboxSettings() K8sSandbox {
+	if c.K8sSandbox != nil {
+		return *c.K8sSandbox
+	}
+	k := K8sSandbox{}
+	_ = k.normalize()
+	return k
+}
+
+var (
+	k8sDNSLabelPattern     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	k8sDNSSubdomainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
+)
+
+func (k *K8sSandbox) normalize() error {
+	if k == nil {
+		return nil
+	}
+	if k.APIServer != "" {
+		u, err := url.Parse(k.APIServer)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return fieldError("k8s_sandbox.api_server", fmt.Sprintf("must be an https URL without user information, got %q", k.APIServer))
+		}
+		k.APIServer = strings.TrimRight(k.APIServer, "/")
+	}
+	if k.Kubeconfig != "" && (!filepath.IsAbs(k.Kubeconfig) || strings.ContainsRune(k.Kubeconfig, 0)) {
+		return fieldError("k8s_sandbox.kubeconfig", "must be an absolute path")
+	}
+	if k.Namespace != "" && !k8sDNSLabelPattern.MatchString(k.Namespace) {
+		return fieldError("k8s_sandbox.namespace", fmt.Sprintf("must be a DNS label, got %q", k.Namespace))
+	}
+	if k.Template != "" && (!k8sDNSSubdomainPattern.MatchString(k.Template) || strings.Contains(k.Template, "..")) {
+		return fieldError("k8s_sandbox.template", fmt.Sprintf("must be a DNS subdomain, got %q", k.Template))
+	}
+	if k.ContainerName == "" {
+		k.ContainerName = DefaultK8sContainerName
+	} else if !k8sDNSLabelPattern.MatchString(k.ContainerName) {
+		return fieldError("k8s_sandbox.container_name", fmt.Sprintf("must be a DNS label, got %q", k.ContainerName))
+	}
+	if k.RunAsUser != nil && *k.RunAsUser <= 0 {
+		return fieldError("k8s_sandbox.run_as_user", "must be > 0 (PodSecurity: restricted requires runAsNonRoot)")
+	}
+	if k.RunAsGroup != nil && *k.RunAsGroup <= 0 {
+		return fieldError("k8s_sandbox.run_as_group", "must be > 0")
+	}
+	if (k.TLS.CertFile == "") != (k.TLS.KeyFile == "") {
+		return fieldError("k8s_sandbox.tls", "cert_file and key_file go together")
+	}
+	for _, f := range []struct {
+		name, path string
+	}{
+		{"k8s_sandbox.tls.cert_file", k.TLS.CertFile},
+		{"k8s_sandbox.tls.key_file", k.TLS.KeyFile},
+		{"k8s_sandbox.tls.ca_file", k.TLS.CAFile},
+		{"k8s_sandbox.token_file", k.TokenFile},
+	} {
+		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
+			return fieldError(f.name, "must be an absolute path")
+		}
+	}
+	if err := normalizeOptionalDuration("k8s_sandbox.ready_timeout", &k.ReadyTimeout, DefaultK8sReadyTimeout); err != nil {
+		return err
+	}
+	if k.ForwarderHost != "" && strings.ContainsAny(k.ForwarderHost, " \t\r\n/\x00") {
+		return fieldError("k8s_sandbox.forwarder_host", fmt.Sprintf("invalid host %q", k.ForwarderHost))
+	}
+	for name, addr := range k.ForwarderAddrs {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil || host == "" {
+			return fieldError("k8s_sandbox.forwarder_addrs."+name, fmt.Sprintf("must be host:port, got %q", addr))
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fieldError("k8s_sandbox.forwarder_addrs."+name, fmt.Sprintf("invalid port in %q", addr))
+		}
+	}
+	return nil
 }
 
 // Smolvm configures the smolvm backend.
@@ -555,6 +703,16 @@ func (c *Config) normalize() error {
 	if c.DiskPath == "" {
 		c.DiskPath = c.StateDir
 	}
+	switch c.Backend {
+	case "":
+		c.Backend = BackendSmolvm
+	case BackendSmolvm, BackendK8sSandbox:
+	default:
+		return fieldError("backend", fmt.Sprintf("must be %q or %q, got %q", BackendSmolvm, BackendK8sSandbox, c.Backend))
+	}
+	if err := c.K8sSandbox.normalize(); err != nil {
+		return err
+	}
 	if c.Smolvm.Binary == "" {
 		c.Smolvm.Binary = "smolvm"
 	}
@@ -681,6 +839,9 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		if !labelKeyPattern.MatchString(k) || !labelValuePattern.MatchString(v) {
 			return fieldError("hatchet.extra_labels."+k, fmt.Sprintf("invalid label %q=%q", k, v))
 		}
+	}
+	if h.ReleaseStewardConfig != "" && (!filepath.IsAbs(h.ReleaseStewardConfig) || strings.ContainsRune(h.ReleaseStewardConfig, 0)) {
+		return fieldError("hatchet.release_steward_config", "must be an absolute path")
 	}
 	return nil
 }

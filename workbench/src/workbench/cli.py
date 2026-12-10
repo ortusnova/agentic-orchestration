@@ -238,7 +238,7 @@ def metrics_command(args) -> int:
         github_token=(args.github_token or env.get("WORKBENCH_GITHUB_TOKEN", "")).strip(),
         github_api_url=(args.github_api_url or env.get("WORKBENCH_GITHUB_API_URL", "") or "https://api.github.com").strip(),
         store_path=(args.store or env.get("WORKBENCH_STORE", "")).strip(),
-        plan_root_key=(args.plan_root_key or env.get("WORKBENCH_PLAN_ROOT_KEY", "")).strip(),
+        plan_root_key=(args.plan_root_key or env.get("WORKBENCH_PLAN_ROOT_KEY", "") or env.get("PLANLIB_ROOT_KEY", "")).strip(),
         openobserve_url=(args.openobserve_url or env.get("WORKBENCH_OPENOBSERVE_URL", "")).strip(),
         openobserve_org=(args.openobserve_org or env.get("WORKBENCH_OPENOBSERVE_ORG", "") or "default").strip(),
         openobserve_stream=(args.openobserve_stream or env.get("WORKBENCH_OPENOBSERVE_STREAM", "") or "default").strip(),
@@ -251,7 +251,7 @@ def metrics_command(args) -> int:
     )
     scorecard = asyncio.run(collect_metrics(config))
     if args.json:
-        print(json.dumps(scorecard.as_dict(), indent=2))
+        print(json.dumps(scorecard.as_dict(), indent=2, allow_nan=False))
     else:
         print(scorecard.render_terminal())
     return 0

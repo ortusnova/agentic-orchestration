@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
 func (e *hatchetEngine) Register(ctx context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
@@ -278,5 +281,107 @@ func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
 	}
 	if err := ctx.Err(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type noopFleetSCM struct{}
+
+func (noopFleetSCM) GetCurrentPins(context.Context, string, string, []string) (map[string]releasesteward.DigestPin, error) {
+	return nil, nil
+}
+func (noopFleetSCM) UpsertPromotionPR(context.Context, releasesteward.PromotionPRRequest) (releasesteward.PullRequestInfo, error) {
+	return releasesteward.PullRequestInfo{}, nil
+}
+func (noopFleetSCM) GetPullRequest(context.Context, string, int) (releasesteward.PullRequestInfo, error) {
+	return releasesteward.PullRequestInfo{}, nil
+}
+func (noopFleetSCM) OpenRollbackPR(context.Context, releasesteward.RollbackPRRequest) (releasesteward.PullRequestInfo, error) {
+	return releasesteward.PullRequestInfo{}, nil
+}
+
+// TestNewHatchetRuntimeRegistersReleaseStewardSteps verifies that supplying a
+// release-steward workflow registers its four Hatchet actions alongside the
+// four engineering actions without altering the unconfigured default.
+func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
+	engine := newHatchetEngine(t)
+	cfg := parseConfig(t, hatchetConfig(engine, t.TempDir()))
+
+	wf, err := releasesteward.New(releasesteward.Config{
+		DeployEnv:         "prod",
+		TargetEnvironment: "metal-prod",
+		Fleet:             releasesteward.FleetConfig{Repository: "acme/fleet"},
+	}, releasesteward.Dependencies{
+		FactoryState: releasesteward.NewMCPFactoryStateClient(releasesteward.MCPEndpoint{URL: "https://fs.example/mcp"}, nil),
+		Zot:          releasesteward.NewHTTPZotClient(releasesteward.ZotConfig{BaseURL: "https://zot.example"}, nil),
+		OpenObserve:  releasesteward.NewMCPOpenObserveClient(releasesteward.MCPEndpoint{URL: "https://oo.example/mcp"}, nil),
+		FleetSCM:     noopFleetSCM{},
+		Log:          quietLog(),
+	})
+	if err != nil {
+		t.Fatalf("releasesteward.New: %v", err)
+	}
+
+	r, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
+		PlanStore:     &engineering.PlanStore{Dir: t.TempDir(), Signer: approveAll},
+		WorkspaceRoot: filepath.Join(cfg.StateDir, "workspaces"),
+		Gates:         gateStub{},
+		SCM:           scmStub{},
+	}, HatchetWorkerOptions{
+		Probe:          &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Log:            quietLog(),
+		ReleaseSteward: wf,
+	})
+	if err != nil {
+		t.Fatalf("NewHatchetRuntimeWith: %v", err)
+	}
+	if r.ReleaseSteward != wf {
+		t.Fatal("runtime did not record ReleaseSteward workflow")
+	}
+	if got := r.Worker.Actions(); len(got) != 8 {
+		t.Fatalf("expected 8 actions (4 engineering + 4 release-steward), got %d: %v", len(got), got)
+	}
+}
+
+// TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig verifies that setting
+// hatchet.release_steward_config wires the live release-steward workflow into
+// NewDefaultHatchetRuntime and refuses deploy_env mismatches fail-closed.
+func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
+	engine := newHatchetEngine(t)
+	dir := t.TempDir()
+	rsPath := filepath.Join(dir, "release-steward.json")
+	rsJSON := `{
+		"deploy_env": "prod",
+		"target_environment": "metal-prod",
+		"fleet": {"repository": "acme/fleet", "scm": {"url": "https://scm.example/mcp"}},
+		"zot": {"base_url": "https://zot.example"},
+		"factory_state": {"url": "https://fs.example/mcp"},
+		"openobserve": {"url": "https://oo.example/mcp"}
+	}`
+	if err := os.WriteFile(rsPath, []byte(rsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := parseConfig(t, hatchetConfig(engine, dir))
+	cfg.Hatchet.ReleaseStewardConfig = rsPath
+
+	r, err := NewDefaultHatchetRuntime(cfg, nil, quietLog())
+	if err != nil {
+		t.Fatalf("NewDefaultHatchetRuntime with release_steward_config: %v", err)
+	}
+	if r == nil || r.ReleaseSteward == nil {
+		t.Fatal("expected ReleaseSteward workflow loaded from config file")
+	}
+	if got := r.Worker.Actions(); len(got) != 8 {
+		t.Fatalf("expected 8 actions (4 engineering + 4 release-steward), got %d: %v", len(got), got)
+	}
+
+	// Mismatched deploy_env in release_steward_config must fail closed.
+	badPath := filepath.Join(dir, "release-steward-dev.json")
+	if err := os.WriteFile(badPath, []byte(strings.Replace(rsJSON, `"deploy_env": "prod"`, `"deploy_env": "dev"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Hatchet.ReleaseStewardConfig = badPath
+	if _, err := NewDefaultHatchetRuntime(cfg, nil, quietLog()); err == nil {
+		t.Fatal("expected deploy_env mismatch between worker and release_steward_config to fail closed")
 	}
 }

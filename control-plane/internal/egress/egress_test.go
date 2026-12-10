@@ -25,6 +25,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 )
 
 const (
@@ -499,5 +501,41 @@ func TestLiveProofConfig(t *testing.T) {
 	lp := &LiveProof{Nono: "127.0.0.1:7691", JobsFile: "/x/active"}
 	if _, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler)); err != nil {
 		t.Errorf("a live-proof nono: %v", err)
+	}
+}
+
+func TestWorkClassPolicyWiring(t *testing.T) {
+	control := writeSecret(t, "control-token", controlToken)
+	pass := writeSecret(t, "nono-pass", "pass")
+	baseCfg := Config{
+		Sortie:           "http://127.0.0.1:7680",
+		ControlTokenFile: control,
+		Nono:             "127.0.0.1:7690",
+		NonoPassFile:     pass,
+	}
+
+	gUnset, err := New(baseCfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("New without WorkClasses: %v", err)
+	}
+	if gUnset.WorkClassPolicy() != nil {
+		t.Fatalf("WorkClassPolicy() = %v, want nil when unset", gUnset.WorkClassPolicy())
+	}
+
+	cat, err := workclass.LoadPresets()
+	if err != nil {
+		t.Fatalf("LoadPresets: %v", err)
+	}
+	baseCfg.WorkClasses = cat
+	gSet, err := New(baseCfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("New with WorkClasses: %v", err)
+	}
+	ev := gSet.WorkClassPolicy()
+	if ev == nil || ev.Catalog() == nil {
+		t.Fatal("WorkClassPolicy() not wired when Config.WorkClasses is set")
+	}
+	if d := ev.CheckTrigger(workclass.TriggerRequest{WorkClassID: workclass.PresetOpsTriage, Trigger: workclass.TriggerAlert}); !d.Allowed {
+		t.Fatalf("expected ops-triage alert allowed, got %+v", d)
 	}
 }

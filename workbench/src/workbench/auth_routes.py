@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from .auth import (
     APPROVER, COOKIE_NAME, DEFAULT_PROXY_USER_HEADER, LOGIN_COOKIE_NAME, LOGIN_MAX_AGE, PLANNER, REVIEW_JOB_HEADER,
     REVIEW_KEY_HEADER, Identity, Sessions, local_identity, proxy_identity, review_identity, roles_from_groups,
-    safe_next, verify_password,
+    safe_next, token_identity, verify_password,
 )
 from .config import Config
 from .oidc import OIDCClient, OIDCError, pkce_pair
@@ -38,6 +38,10 @@ def make_checks(
     """
 
     def current_identity(request: Request) -> Identity:
+        if config is not None and config.operator_token:
+            tok_id = token_identity(config.operator_token, request.headers.get("authorization"))
+            if tok_id is not None:
+                return tok_id
         if config is not None and config.proxy_auth:
             user_header = config.proxy_auth_user_header or DEFAULT_PROXY_USER_HEADER
             identity = proxy_identity(

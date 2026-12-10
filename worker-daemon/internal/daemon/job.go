@@ -544,6 +544,13 @@ func (j *job) serveForwarders(dir string) error {
 	return nil
 }
 
+// shareFromGuestSyncer is implemented by remote machine backends (such as
+// k8s-sandbox) whose /run/worker directory is not a host bind mount and must
+// be copied back into the job's host share directory before result upload.
+type shareFromGuestSyncer interface {
+	SyncShareFromGuest(ctx context.Context, name string) error
+}
+
 func sizedAxisInt(granted, minVal, maxVal float64) int {
 	if granted <= 0 && minVal <= 0 {
 		return 0
@@ -575,22 +582,39 @@ func sizedAxisMiB(grantedGiB, minGiB, maxGiB float64) int {
 // CPUs, MemMiB, and DiskGiB between {min, max} using protocol.SolveAllocation
 // and populates the configured Linux cgroup v2 back-seat settings.
 func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
-	pack, err := j.d.resolveImagePack(j.offer.Run.Image)
-	if err != nil {
-		return machine.Spec{}, config.Image{}, err
-	}
 	r := j.offer.Job.Requires
 	if reason := protocol.RequireRefusal(r); reason != "" {
 		return machine.Spec{}, config.Image{}, errors.New(reason)
 	}
-	img := j.d.cfg.Smolvm.Images[j.offer.Run.Image]
-	user := j.d.cfg.Smolvm.User
-	if img.User != "" {
-		user = img.User
-	}
-	mounts, err := j.mounts(img)
-	if err != nil {
-		return machine.Spec{}, config.Image{}, fmt.Errorf("host folders: %w", err)
+	nested := offerRequiresNested(r)
+	var (
+		pack   string
+		img    config.Image
+		user   string
+		mounts []machine.Mount
+		err    error
+	)
+	if j.d.isK8sSandbox() {
+		if nested {
+			return machine.Spec{}, config.Image{}, errors.New("k8s-sandbox backend does not support nested virtualization")
+		}
+		// Waive local smolvm pack lookup and smolvm host mounts/env_files for
+		// k8s-sandbox jobs; pass run.image straight through as the image ref.
+		pack = j.offer.Run.Image
+	} else {
+		pack, err = j.d.cfg.Smolvm.Pack(j.offer.Run.Image)
+		if err != nil {
+			return machine.Spec{}, config.Image{}, err
+		}
+		img = j.d.cfg.Smolvm.Images[j.offer.Run.Image]
+		user = j.d.cfg.Smolvm.User
+		if img.User != "" {
+			user = img.User
+		}
+		mounts, err = j.mounts(img)
+		if err != nil {
+			return machine.Spec{}, config.Image{}, fmt.Errorf("host folders: %w", err)
+		}
 	}
 
 	snap, snapErr := j.d.probe.Snapshot(j.d.cfg.DiskPath)
@@ -618,8 +642,6 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 	}
 
 	labelKey, labelValue := j.d.cfg.Label()
-	nested := slices.Contains(r.Capabilities, CapabilityNested) ||
-		(r.Predicates != nil && r.Predicates.Nested != nil && *r.Predicates.Nested)
 	spec := machine.Spec{
 		Name:    j.d.MachineName(j.id(), j.attempt()),
 		Pack:    pack,
@@ -643,7 +665,7 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 			MemTotalBytes:  memTotalBytes,
 		},
 	}
-	if img.LibDir != "" {
+	if !j.d.isK8sSandbox() && img.LibDir != "" {
 		spec.HostEnv = []string{"SMOLVM_LIB_DIR=" + img.LibDir}
 	}
 	network, plan, err := offerNetwork(j.offer)
@@ -1225,6 +1247,11 @@ func (j *job) returnResult(ctx context.Context, m machine.Machine, share string,
 		}
 		if _, err := j.guest(ctx, m, argv...); err != nil {
 			return "", err
+		}
+		if syncer, ok := m.(shareFromGuestSyncer); ok {
+			if err := syncer.SyncShareFromGuest(ctx, "result.bundle"); err != nil {
+				return "", err
+			}
 		}
 		bundle = filepath.Join(share, "result.bundle")
 	}

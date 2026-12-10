@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 )
 
 const (
@@ -79,6 +80,9 @@ type Config struct {
 	// model aliases GET /v1/llm/models serves and the named upstream backends
 	// they resolve to. Nil keeps the gate as it was, serving no catalog.
 	LLMGateway *LLMGatewayConfig
+	// WorkClasses, when set, holds the validated WorkClass policy catalog
+	// loaded from -workclass-config. Nil leaves gate behavior unchanged.
+	WorkClasses *workclass.Catalog
 	// ReadOnlyMCP, when set, mounts the read-only openobserve-ro, cluster-ro,
 	// and factory-state MCP JSON-RPC 2.0 servers under /mcp/ro/* behind
 	// Pomerium worker identity and Sortie job-token introspection. Nil keeps
@@ -128,10 +132,11 @@ type Gate struct {
 	forge          *forge
 	meter          *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
-	breakers *gatewayBreakers
-	romcp    *romcp.Router
-	directMu sync.Mutex
-	directTr *http.Transport
+	breakers        *gatewayBreakers
+	workclassPolicy *workclass.PolicyEvaluator
+	romcp           *romcp.Router
+	directMu        sync.Mutex
+	directTr        *http.Transport
 }
 
 // New reads the secret files and builds the gate.
@@ -213,6 +218,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			g.breakers = newGatewayBreakers(g.meter.cfg.Now)
 		}
 	}
+	if cfg.WorkClasses != nil {
+		g.workclassPolicy = workclass.NewPolicyEvaluator(cfg.WorkClasses)
+	}
 	if cfg.ReadOnlyMCP != nil {
 		roCfg := *cfg.ReadOnlyMCP
 		if roCfg.Logger == nil {
@@ -250,6 +258,15 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		g.romcp = rt
 	}
 	return g, nil
+}
+
+// WorkClassPolicy returns the loaded WorkClass PolicyEvaluator, or nil when
+// -workclass-config was not configured.
+func (g *Gate) WorkClassPolicy() *workclass.PolicyEvaluator {
+	if g == nil {
+		return nil
+	}
+	return g.workclassPolicy
 }
 
 // Close releases background resources (LLM OTLP worker and idle transports).

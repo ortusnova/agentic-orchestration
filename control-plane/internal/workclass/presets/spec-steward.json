@@ -1,0 +1,50 @@
+{
+  "id": "spec-steward",
+  "description": "Maintains specifications and reconciles spec drift via pull requests for human review.",
+  "deliverable_adapter": "planning",
+  "triggers": [
+    "drift",
+    "manual",
+    "schedule",
+    "pr_review"
+  ],
+  "lifecycle": [
+    "prepare_workspace",
+    "execute_session",
+    "verify_gate",
+    "ship_deliverable"
+  ],
+  "gates": {
+    "pre_execute": "auto",
+    "ship": "pr_review"
+  },
+  "verification_bar": {
+    "require_lint": true,
+    "require_criteria_review": true
+  },
+  "scope": {
+    "repos": [],
+    "protected_paths": [
+      "**/workclass*.json",
+      "**/workclass*.yaml",
+      "**/workclass*.yml",
+      "control-plane/internal/workclass/**",
+      ".github/workflows/**",
+      ".forgejo/workflows/**",
+      "**/nono/**"
+    ]
+  },
+  "budget": {
+    "max_usd": 8.0,
+    "max_wall_clock": "40m",
+    "max_retries": 2,
+    "max_open_prs": 3,
+    "max_spawn_depth": 1,
+    "concurrency": 2
+  },
+  "escalation": {
+    "on_failure": "notify",
+    "on_budget_exceed": "halt",
+    "on_policy_denial": "human_review"
+  }
+}

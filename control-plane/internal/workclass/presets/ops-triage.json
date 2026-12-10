@@ -1,0 +1,47 @@
+{
+  "id": "ops-triage",
+  "description": "Read-only operational diagnostics and incident triage producing a report or spawning a repair workstream.",
+  "deliverable_adapter": "ops",
+  "triggers": [
+    "alert",
+    "manual",
+    "schedule",
+    "webhook"
+  ],
+  "lifecycle": [
+    "prepare_workspace",
+    "execute_session",
+    "verify_gate",
+    "ship_deliverable"
+  ],
+  "gates": {
+    "pre_execute": "auto",
+    "ship": "report_only"
+  },
+  "verification_bar": {},
+  "scope": {
+    "repos": [],
+    "protected_paths": [
+      "**/workclass*.json",
+      "**/workclass*.yaml",
+      "**/workclass*.yml",
+      "control-plane/internal/workclass/**",
+      ".github/workflows/**",
+      ".forgejo/workflows/**",
+      "**/nono/**"
+    ]
+  },
+  "budget": {
+    "max_usd": 5.0,
+    "max_wall_clock": "20m",
+    "max_retries": 2,
+    "max_open_prs": 1,
+    "max_spawn_depth": 2,
+    "concurrency": 4
+  },
+  "escalation": {
+    "on_failure": "notify",
+    "on_budget_exceed": "notify",
+    "on_policy_denial": "human_review"
+  }
+}

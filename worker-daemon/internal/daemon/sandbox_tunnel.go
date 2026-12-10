@@ -32,22 +32,6 @@ const (
 	sandboxDeregisterTimeout       = 5 * time.Second
 )
 
-// resolveImagePack resolves run.image to a backend pack or OCI image reference.
-// smolvm requires a configured pack file; non-smolvm backends such as
-// k8s-sandbox / gvisor accept OCI image references directly when not mapped.
-func (d *Daemon) resolveImagePack(image string) (string, error) {
-	if d.backend.Name() == "smolvm" {
-		return d.cfg.Smolvm.Pack(image)
-	}
-	if pack, err := d.cfg.Smolvm.Pack(image); err == nil {
-		return pack, nil
-	}
-	if strings.TrimSpace(image) == "" {
-		return "", errors.New("run.image is required")
-	}
-	return image, nil
-}
-
 // validateSandboxTunnelOffer checks control-plane ACP gateway parameters on an
 // incoming offer before starting a machine so misconfigured offers fail fast.
 func validateSandboxTunnelOffer(o *protocol.Offer) error {

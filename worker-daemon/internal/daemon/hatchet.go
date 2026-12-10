@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,18 +19,21 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
-// HatchetRuntime binds the Deliverable Adapter registry and the concrete
-// engineering runtime to Hatchet's four workflow steps: prepare_workspace,
-// execute_session, verify_gate and ship_deliverable. A daemon whose
-// configuration names no Hatchet leaves it nil, and its Sortie polling runs
-// exactly as before.
+// HatchetRuntime binds the Deliverable Adapter registry, the concrete
+// engineering runtime, and optional steward workflows (such as
+// release-steward) to the Hatchet worker. A daemon whose configuration names
+// no Hatchet leaves it nil, and its Sortie polling runs exactly as before.
 type HatchetRuntime struct {
 	// Deliverables holds every adapter a step may run.
 	Deliverables *deliverable.Registry
 	// Engineering is the concrete engineering adapter.
 	Engineering *engineering.Adapter
+	// ReleaseSteward is the optional release-steward workflow registered on
+	// this worker when configured.
+	ReleaseSteward *releasesteward.Workflow
 	// Worker is the Hatchet worker.
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
@@ -61,6 +65,9 @@ type HatchetWorkerOptions struct {
 	TLS *tls.Config
 	// Log receives the runtime's diagnostics.
 	Log *slog.Logger
+	// ReleaseSteward optionally registers the release-steward workflow steps
+	// on this Hatchet worker alongside the engineering steps.
+	ReleaseSteward *releasesteward.Workflow
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -108,6 +115,13 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
+	if wopt.ReleaseSteward != nil {
+		rsSteps, rerr := releasesteward.Steps(wopt.ReleaseSteward)
+		if rerr != nil {
+			return nil, rerr
+		}
+		steps = append(steps, rsSteps...)
+	}
 	registry := hatchet.NewRegistry()
 	if err := registry.Register(steps...); err != nil {
 		return nil, err
@@ -130,7 +144,13 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
-	return &HatchetRuntime{Deliverables: deliverables, Engineering: adapter, Worker: worker, Steps: steps}, nil
+	return &HatchetRuntime{
+		Deliverables:   deliverables,
+		Engineering:    adapter,
+		ReleaseSteward: wopt.ReleaseSteward,
+		Worker:         worker,
+		Steps:          steps,
+	}, nil
 }
 
 // Run runs the worker until ctx ends.
@@ -193,12 +213,33 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 	wsRoot := filepath.Join(cfg.StateDir, "workspaces")
 	scm := engineering.NewGitHubSCM(githubTokenFile, &http.Client{Timeout: 30 * time.Second})
 	scm.WorkspaceRoot = wsRoot
-	return NewHatchetRuntime(cfg, EngineeringOptions{
+	wopt := HatchetWorkerOptions{TLS: tlsConfig, Log: log}
+	if cfg.Hatchet.ReleaseStewardConfig != "" {
+		rsCfg, err := releasesteward.LoadConfigFile(cfg.Hatchet.ReleaseStewardConfig)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: load release_steward_config: %w", err)
+		}
+		if rsCfg.DeployEnv != cfg.DeployEnv {
+			return nil, fmt.Errorf("daemon: release_steward_config deploy_env %q does not match worker deploy_env %q", rsCfg.DeployEnv, cfg.DeployEnv)
+		}
+		rsTLS := tlsConfig
+		if rsTLS == nil {
+			if rsTLS, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
+				return nil, err
+			}
+		}
+		wf, err := releasesteward.NewFromConfig(rsCfg, cp.HTTPClient(rsTLS), log)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init release-steward workflow: %w", err)
+		}
+		wopt.ReleaseSteward = wf
+	}
+	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
 		PlanStore:     &engineering.PlanStore{Dir: filepath.Join(cfg.StateDir, "plan-store")},
 		WorkspaceRoot: wsRoot,
 		Gates:         &engineering.CIGate{},
 		SCM:           scm,
-	}, tlsConfig, log)
+	}, wopt)
 }
 
 // HTTPClient returns the daemon's HTTP client for a TLS configuration.

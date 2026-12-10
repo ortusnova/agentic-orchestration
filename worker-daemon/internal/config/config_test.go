@@ -128,6 +128,7 @@ func TestParseRefuses(t *testing.T) {
 		"relative state":          {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
 		"hatchet no env":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
 		"hatchet rel tok":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
+		"hatchet rel rs config":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","release_steward_config":"rel.json"}`, 1), "hatchet.release_steward_config"},
 		"hatchet reserved label":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
 		"agy relative home":       {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"rel"}`, 1), "agy_acp.home_dir"},
 		"agy abs app data":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"/tmp/abs"}`, 1), "agy_acp.app_data_dir"},
@@ -452,5 +453,71 @@ func TestConfigOutOfBox4C16GAndEdgeGuards(t *testing.T) {
 	}
 	if ns := (Duration{Seconds: math.NaN()}).Nanoseconds(); ns != 0 {
 		t.Errorf("Duration(NaN).Nanoseconds() = %d, want 0", ns)
+	}
+}
+
+func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
+	// Default config leaves smolvm 100% unchanged and k8s_sandbox absent.
+	def, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Backend != BackendSmolvm {
+		t.Fatalf("default Backend = %q, want %q", def.Backend, BackendSmolvm)
+	}
+	if def.K8sSandbox != nil {
+		t.Fatalf("default K8sSandbox = %+v, want nil", def.K8sSandbox)
+	}
+	if def.Smolvm.Binary != "smolvm" {
+		t.Fatalf("default Smolvm.Binary = %q, want smolvm", def.Smolvm.Binary)
+	}
+
+	// Opt-in k8s-sandbox with full settings parses and fills defaults.
+	doc := strings.Replace(minimal, `"state_dir"`,
+		`"backend":"k8s-sandbox","k8s_sandbox":{`+
+			`"api_server":"https://k8s.internal:6443/",`+
+			`"namespace":"agent-sandboxes",`+
+			`"template":"gvisor-restricted",`+
+			`"image":"ghcr.io/ortusnova/agent:v1",`+
+			`"run_as_user":1000,"run_as_group":1000,`+
+			`"tls":{"ca_file":"/etc/k8s/ca.crt","cert_file":"/etc/k8s/client.crt","key_file":"/etc/k8s/client.key"},`+
+			`"token_file":"/var/run/secrets/kubernetes.io/serviceaccount/token",`+
+			`"ready_timeout":"90s",`+
+			`"forwarder_host":"10.244.0.9",`+
+			`"forwarder_addrs":{"egress":"cp-egress.sandboxes.svc:47801"}`+
+			`},"state_dir"`, 1)
+	cfg, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse(k8s-sandbox) = %v", err)
+	}
+	if cfg.Backend != BackendK8sSandbox {
+		t.Fatalf("Backend = %q, want %q", cfg.Backend, BackendK8sSandbox)
+	}
+	ks := cfg.K8sSandboxSettings()
+	if ks.APIServer != "https://k8s.internal:6443" || ks.Namespace != "agent-sandboxes" ||
+		ks.Template != "gvisor-restricted" || ks.ContainerName != DefaultK8sContainerName ||
+		ks.ReadyTimeout.Seconds != 90 || ks.ForwarderHost != "10.244.0.9" ||
+		ks.ForwarderAddrs["egress"] != "cp-egress.sandboxes.svc:47801" {
+		t.Fatalf("k8s_sandbox settings = %+v", ks)
+	}
+
+	// Validation refusals.
+	for name, tc := range map[string]struct{ patch, field string }{
+		"unknown backend":       {`"backend":"docker"`, "backend"},
+		"http api_server":       {`"backend":"k8s-sandbox","k8s_sandbox":{"api_server":"http://127.0.0.1:8080"}`, "k8s_sandbox.api_server"},
+		"relative kubeconfig":   {`"backend":"k8s-sandbox","k8s_sandbox":{"kubeconfig":"rel/kubeconfig"}`, "k8s_sandbox.kubeconfig"},
+		"bad namespace":         {`"backend":"k8s-sandbox","k8s_sandbox":{"namespace":"Bad_NS"}`, "k8s_sandbox.namespace"},
+		"root run_as_user":      {`"backend":"k8s-sandbox","k8s_sandbox":{"run_as_user":0}`, "k8s_sandbox.run_as_user"},
+		"negative run_as_group": {`"backend":"k8s-sandbox","k8s_sandbox":{"run_as_group":-1}`, "k8s_sandbox.run_as_group"},
+		"cert without key":      {`"backend":"k8s-sandbox","k8s_sandbox":{"tls":{"cert_file":"/c"}}`, "k8s_sandbox.tls"},
+		"relative token_file":   {`"backend":"k8s-sandbox","k8s_sandbox":{"token_file":"tok"}`, "k8s_sandbox.token_file"},
+		"bad forwarder_addrs":   {`"backend":"k8s-sandbox","k8s_sandbox":{"forwarder_addrs":{"egress":"not-a-host-port"}}`, "k8s_sandbox.forwarder_addrs.egress"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			badDoc := strings.Replace(minimal, `"state_dir"`, tc.patch+`,"state_dir"`, 1)
+			if _, err := Parse([]byte(badDoc)); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Errorf("err = %v, want one naming %s", err, tc.field)
+			}
+		})
 	}
 }

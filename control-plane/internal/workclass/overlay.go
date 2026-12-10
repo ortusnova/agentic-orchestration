@@ -1,0 +1,470 @@
+package workclass
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+)
+
+// SchemaVersionV1 is the current declarative WorkClass overlay schema version.
+const SchemaVersionV1 = "v1"
+
+// maxOverlayConfigBytes caps a deployment overlay file size.
+const maxOverlayConfigBytes = 1 << 20
+
+// overlayFile is the declarative JSON shape of a node's deployment overlay.
+type overlayFile struct {
+	Version        string                     `json:"version,omitempty"`
+	Node           string                     `json:"node,omitempty"`
+	PlanningStore  *planningStorePatch        `json:"planning_store,omitempty"`
+	ProtectedPaths []string                   `json:"protected_paths,omitempty"`
+	WorkClasses    map[string]*workClassPatch `json:"workclasses,omitempty"`
+}
+
+type planningStorePatch struct {
+	Repo                 string `json:"repo"`
+	Branch               string `json:"branch,omitempty"`
+	SpecsPath            string `json:"specs_path,omitempty"`
+	RequireSignedCommits *bool  `json:"require_signed_commits,omitempty"`
+	AllowedSignersFile   string `json:"allowed_signers_file,omitempty"`
+}
+
+type workClassPatch struct {
+	ID                 *string               `json:"id,omitempty"`
+	Description        *string               `json:"description,omitempty"`
+	DeliverableAdapter *DeliverableAdapter   `json:"deliverable_adapter,omitempty"`
+	Triggers           *[]Trigger            `json:"triggers,omitempty"`
+	Lifecycle          *[]LifecycleStage     `json:"lifecycle,omitempty"`
+	Gates              *gatesPatch           `json:"gates,omitempty"`
+	VerificationBar    *verificationBarPatch `json:"verification_bar,omitempty"`
+	Scope              *scopePatch           `json:"scope,omitempty"`
+	Budget             *budgetPatch          `json:"budget,omitempty"`
+	Escalation         *escalationPatch      `json:"escalation,omitempty"`
+}
+
+type gatesPatch struct {
+	PreExecute *GatePolicy `json:"pre_execute,omitempty"`
+	Ship       *GatePolicy `json:"ship,omitempty"`
+}
+
+type verificationBarPatch struct {
+	RequireTests          *bool     `json:"require_tests,omitempty"`
+	RequireLint           *bool     `json:"require_lint,omitempty"`
+	RequireCI             *bool     `json:"require_ci,omitempty"`
+	RequireCriteriaReview *bool     `json:"require_criteria_review,omitempty"`
+	RequireLiveProof      *bool     `json:"require_live_proof,omitempty"`
+	RequiredChecks        *[]string `json:"required_checks,omitempty"`
+}
+
+type scopePatch struct {
+	Repos                *[]string `json:"repos,omitempty"`
+	ProtectedPaths       *[]string `json:"protected_paths,omitempty"`
+	AddProtectedPaths    []string  `json:"add_protected_paths,omitempty"`
+	RemoveProtectedPaths []string  `json:"remove_protected_paths,omitempty"`
+}
+
+type budgetPatch struct {
+	MaxUSD        *float64  `json:"max_usd,omitempty"`
+	MaxWallClock  *Duration `json:"max_wall_clock,omitempty"`
+	MaxRetries    *int      `json:"max_retries,omitempty"`
+	MaxOpenPRs    *int      `json:"max_open_prs,omitempty"`
+	MaxSpawnDepth *int      `json:"max_spawn_depth,omitempty"`
+	Concurrency   *int      `json:"concurrency,omitempty"`
+}
+
+type escalationPatch struct {
+	OnFailure       *EscalationAction `json:"on_failure,omitempty"`
+	OnBudgetExceed  *EscalationAction `json:"on_budget_exceed,omitempty"`
+	OnPolicyDenial  *EscalationAction `json:"on_policy_denial,omitempty"`
+	Channel         *string           `json:"channel,omitempty"`
+	TargetWorkClass *string           `json:"target_workclass,omitempty"`
+}
+
+// LoadOverlay loads a node's deployment overlay JSON file and merges it on top
+// of the embedded generic upstream presets. When path is empty, LoadOverlay
+// returns (nil, nil) so callers with an unset optional flag keep existing
+// behavior unchanged.
+func LoadOverlay(path string) (*Catalog, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator CLI flag specifies config path
+	if err != nil {
+		return nil, fmt.Errorf("workclass overlay: read %s: %w", path, err)
+	}
+	if len(raw) > maxOverlayConfigBytes {
+		return nil, fmt.Errorf("workclass overlay: %s exceeds %d bytes", path, maxOverlayConfigBytes)
+	}
+	return ParseOverlay(raw)
+}
+
+// ParseOverlay parses a deployment overlay JSON document, merges it onto the
+// embedded upstream presets, and validates every WorkClass and hard invariant.
+func ParseOverlay(raw []byte) (*Catalog, error) {
+	base, err := LoadPresets()
+	if err != nil {
+		return nil, err
+	}
+	if err := requireJSONObjectRoot(raw, "overlay"); err != nil {
+		return nil, err
+	}
+	if err := rejectDuplicateJSONKeys(raw, "overlay"); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var ov overlayFile
+	if err := dec.Decode(&ov); err != nil {
+		return nil, fmt.Errorf("workclass overlay: decode JSON: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("workclass overlay: trailing data after JSON object")
+	}
+
+	version := strings.TrimSpace(ov.Version)
+	if version == "" {
+		version = SchemaVersionV1
+	} else if version != SchemaVersionV1 {
+		return nil, fmt.Errorf("workclass overlay: unsupported version %q (want %q)", version, SchemaVersionV1)
+	}
+
+	node := strings.TrimSpace(ov.Node)
+	if node != "" && !slugPattern.MatchString(node) {
+		return nil, fmt.Errorf("workclass overlay: invalid node %q: must match %s", ov.Node, slugPattern.String())
+	}
+
+	ps, err := validatePlanningStore(ov.PlanningStore)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, pat := range ov.ProtectedPaths {
+		if err := ValidateGlob(pat); err != nil {
+			return nil, fmt.Errorf("workclass overlay: invalid global protected_paths glob %q: %w", pat, err)
+		}
+	}
+
+	classes := make(map[string]WorkClass, len(base.classes)+len(ov.WorkClasses))
+	for id, wc := range base.classes {
+		classes[id] = wc.Clone()
+	}
+
+	patchIDs := make([]string, 0, len(ov.WorkClasses))
+	for id := range ov.WorkClasses {
+		patchIDs = append(patchIDs, id)
+	}
+	slices.Sort(patchIDs)
+
+	for _, id := range patchIDs {
+		if !slugPattern.MatchString(id) {
+			return nil, fmt.Errorf("workclass overlay: invalid workclass key %q: must match %s", id, slugPattern.String())
+		}
+		patch := ov.WorkClasses[id]
+		if patch == nil {
+			return nil, fmt.Errorf("workclass overlay: workclass %q must be a JSON object, not null", id)
+		}
+		if patch.ID != nil && *patch.ID != id {
+			return nil, fmt.Errorf("workclass overlay: workclass %q declares mismatched id %q", id, *patch.ID)
+		}
+		wc, exists := classes[id]
+		if !exists {
+			wc = WorkClass{
+				ID: id,
+				Scope: Scope{
+					ProtectedPaths: MandatoryProtectedPaths(),
+				},
+			}
+		}
+		merged, err := applyWorkClassPatch(wc, *patch)
+		if err != nil {
+			return nil, err
+		}
+		classes[id] = merged
+	}
+
+	// Apply estate-wide global protected_paths to every resolved WorkClass and
+	// run full fail-closed validation in deterministic sorted order.
+	allIDs := make([]string, 0, len(classes))
+	for id := range classes {
+		allIDs = append(allIDs, id)
+	}
+	slices.Sort(allIDs)
+
+	for _, id := range allIDs {
+		wc := classes[id]
+		if len(ov.ProtectedPaths) > 0 {
+			wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, ov.ProtectedPaths)
+		}
+		if err := wc.Validate(); err != nil {
+			return nil, fmt.Errorf("workclass overlay: %w", err)
+		}
+		classes[id] = wc
+	}
+	if err := validateCatalogCrossRefs(classes); err != nil {
+		return nil, fmt.Errorf("workclass overlay: %w", err)
+	}
+
+	return &Catalog{
+		version:       version,
+		node:          node,
+		planningStore: ps,
+		classes:       classes,
+	}, nil
+}
+
+func validatePlanningStore(p *planningStorePatch) (*PlanningStoreConfig, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if p.Repo == "*" {
+		return nil, errors.New("workclass overlay: planning_store.repo must name a concrete repository, not '*'")
+	}
+	if err := validateRepoBinding(p.Repo); err != nil {
+		return nil, fmt.Errorf("workclass overlay: planning_store.repo: %w", err)
+	}
+	branch := strings.TrimSpace(p.Branch)
+	if branch == "" {
+		branch = "main"
+	} else if branch != p.Branch || hasControlChars(branch) || strings.ContainsAny(branch, " \t\\") ||
+		strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") || strings.Contains(branch, "..") {
+		return nil, fmt.Errorf("workclass overlay: planning_store.branch %q is invalid", p.Branch)
+	}
+	specsPath := ""
+	if p.SpecsPath != "" {
+		clean, err := CanonicalizePath(p.SpecsPath)
+		if err != nil {
+			return nil, fmt.Errorf("workclass overlay: planning_store.specs_path: %w", err)
+		}
+		specsPath = clean
+	}
+	if p.AllowedSignersFile != "" && (strings.TrimSpace(p.AllowedSignersFile) != p.AllowedSignersFile || hasControlChars(p.AllowedSignersFile)) {
+		return nil, fmt.Errorf("workclass overlay: planning_store.allowed_signers_file %q is invalid", p.AllowedSignersFile)
+	}
+	requireSigned := true
+	if p.RequireSignedCommits != nil {
+		requireSigned = *p.RequireSignedCommits
+	}
+	return &PlanningStoreConfig{
+		Repo:                 p.Repo,
+		Branch:               branch,
+		SpecsPath:            specsPath,
+		RequireSignedCommits: requireSigned,
+		AllowedSignersFile:   p.AllowedSignersFile,
+	}, nil
+}
+
+func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
+	wc := base.Clone()
+	if p.Description != nil {
+		wc.Description = *p.Description
+	}
+	if p.DeliverableAdapter != nil {
+		wc.DeliverableAdapter = *p.DeliverableAdapter
+	}
+	if p.Triggers != nil {
+		wc.Triggers = slices.Clone(*p.Triggers)
+	}
+	if p.Lifecycle != nil {
+		wc.Lifecycle = slices.Clone(*p.Lifecycle)
+	}
+	if p.Gates != nil {
+		if p.Gates.PreExecute != nil {
+			wc.Gates.PreExecute = *p.Gates.PreExecute
+		}
+		if p.Gates.Ship != nil {
+			wc.Gates.Ship = *p.Gates.Ship
+		}
+	}
+	if p.VerificationBar != nil {
+		if p.VerificationBar.RequireTests != nil {
+			wc.VerificationBar.RequireTests = *p.VerificationBar.RequireTests
+		}
+		if p.VerificationBar.RequireLint != nil {
+			wc.VerificationBar.RequireLint = *p.VerificationBar.RequireLint
+		}
+		if p.VerificationBar.RequireCI != nil {
+			wc.VerificationBar.RequireCI = *p.VerificationBar.RequireCI
+		}
+		if p.VerificationBar.RequireCriteriaReview != nil {
+			wc.VerificationBar.RequireCriteriaReview = *p.VerificationBar.RequireCriteriaReview
+		}
+		if p.VerificationBar.RequireLiveProof != nil {
+			wc.VerificationBar.RequireLiveProof = *p.VerificationBar.RequireLiveProof
+		}
+		if p.VerificationBar.RequiredChecks != nil {
+			wc.VerificationBar.RequiredChecks = slices.Clone(*p.VerificationBar.RequiredChecks)
+		}
+	}
+	if p.Scope != nil {
+		if p.Scope.Repos != nil {
+			wc.Scope.Repos = slices.Clone(*p.Scope.Repos)
+		}
+		for _, rem := range p.Scope.RemoveProtectedPaths {
+			if err := ValidateGlob(rem); err != nil {
+				return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: invalid remove_protected_paths glob %q: %w", wc.ID, rem, err)
+			}
+			if slices.Contains(mandatoryProtectedPaths, rem) {
+				return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: hard invariant violation: cannot remove mandatory protected_paths pattern %q", wc.ID, rem)
+			}
+		}
+		if p.Scope.ProtectedPaths != nil {
+			wc.Scope.ProtectedPaths = slices.Clone(*p.Scope.ProtectedPaths)
+		}
+		if len(p.Scope.RemoveProtectedPaths) > 0 {
+			filtered := make([]string, 0, len(wc.Scope.ProtectedPaths))
+			for _, existing := range wc.Scope.ProtectedPaths {
+				if !slices.Contains(p.Scope.RemoveProtectedPaths, existing) {
+					filtered = append(filtered, existing)
+				}
+			}
+			wc.Scope.ProtectedPaths = filtered
+		}
+		if len(p.Scope.AddProtectedPaths) > 0 {
+			for _, add := range p.Scope.AddProtectedPaths {
+				if err := ValidateGlob(add); err != nil {
+					return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: invalid add_protected_paths glob %q: %w", wc.ID, add, err)
+				}
+			}
+			wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, p.Scope.AddProtectedPaths)
+		}
+	}
+	if p.Budget != nil {
+		if p.Budget.MaxUSD != nil {
+			wc.Budget.MaxUSD = *p.Budget.MaxUSD
+		}
+		if p.Budget.MaxWallClock != nil {
+			wc.Budget.MaxWallClock = *p.Budget.MaxWallClock
+		}
+		if p.Budget.MaxRetries != nil {
+			wc.Budget.MaxRetries = *p.Budget.MaxRetries
+		}
+		if p.Budget.MaxOpenPRs != nil {
+			wc.Budget.MaxOpenPRs = *p.Budget.MaxOpenPRs
+		}
+		if p.Budget.MaxSpawnDepth != nil {
+			wc.Budget.MaxSpawnDepth = *p.Budget.MaxSpawnDepth
+		}
+		if p.Budget.Concurrency != nil {
+			wc.Budget.Concurrency = *p.Budget.Concurrency
+		}
+	}
+	if p.Escalation != nil {
+		if p.Escalation.OnFailure != nil {
+			wc.Escalation.OnFailure = *p.Escalation.OnFailure
+		}
+		if p.Escalation.OnBudgetExceed != nil {
+			wc.Escalation.OnBudgetExceed = *p.Escalation.OnBudgetExceed
+		}
+		if p.Escalation.OnPolicyDenial != nil {
+			wc.Escalation.OnPolicyDenial = *p.Escalation.OnPolicyDenial
+		}
+		if p.Escalation.Channel != nil {
+			wc.Escalation.Channel = *p.Escalation.Channel
+		}
+		if p.Escalation.TargetWorkClass != nil {
+			wc.Escalation.TargetWorkClass = *p.Escalation.TargetWorkClass
+		}
+	}
+	return wc, nil
+}
+
+func appendUniqueStrings(base, extra []string) []string {
+	out := slices.Clone(base)
+	for _, s := range extra {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// requireJSONObjectRoot rejects top-level JSON values that are not objects
+// (such as "null", which encoding/json would otherwise decode into a zero
+// struct without error).
+func requireJSONObjectRoot(raw []byte, label string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		// Let the typed decoder report malformed JSON syntax or EOF.
+		return nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("workclass %s: root JSON value must be an object", label)
+	}
+	return nil
+}
+
+// rejectDuplicateJSONKeys recursively checks every JSON object in raw for
+// duplicate keys (case-insensitively, matching encoding/json struct field
+// resolution), because encoding/json silently keeps the last key.
+func rejectDuplicateJSONKeys(raw []byte, label string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		// Let the typed decoder report malformed JSON syntax.
+		return nil
+	}
+	return checkJSONTokenDuplicates(dec, tok, label, "")
+}
+
+func checkJSONTokenDuplicates(dec *json.Decoder, first json.Token, label, pathPrefix string) error {
+	delim, ok := first.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil
+			}
+			normKey := strings.ToLower(key)
+			if seen[normKey] {
+				loc := "root"
+				if pathPrefix != "" {
+					loc = pathPrefix
+				}
+				return fmt.Errorf("workclass %s: duplicate key %q in %s", label, key, loc)
+			}
+			seen[normKey] = true
+			valTok, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			childPath := key
+			if pathPrefix != "" {
+				childPath = pathPrefix + "." + key
+			}
+			if err := checkJSONTokenDuplicates(dec, valTok, label, childPath); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // consume closing '}'
+	case '[':
+		idx := 0
+		for dec.More() {
+			valTok, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			childPath := fmt.Sprintf("%s[%d]", pathPrefix, idx)
+			if err := checkJSONTokenDuplicates(dec, valTok, label, childPath); err != nil {
+				return err
+			}
+			idx++
+		}
+		_, _ = dec.Token() // consume closing ']'
+	}
+	return nil
+}
