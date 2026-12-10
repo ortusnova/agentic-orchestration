@@ -182,7 +182,7 @@ func assertWorkspace(t *testing.T, payload string) {
 // gitRun runs git in dir for a test, failing on error.
 func gitRun(t *testing.T, dir string, argv ...string) {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, argv...)...)
+	cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-C", dir}, argv...)...)
 	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v: %s", argv, err, out)
