@@ -72,12 +72,72 @@ type Options struct {
 	// initialize.
 	ClientInfo ClientInfo
 	// Logger receives structured lifecycle diagnostics with secrets,
-	// prompts, and completions omitted. Nil discards logs.
+	// prompts, completions, and raw tool inputs omitted. Nil discards logs.
 	Logger *slog.Logger
 	// OnUpdate receives session/update notifications when no per-prompt
 	// UpdateHandler is active.
 	OnUpdate UpdateHandler
+	// PermissionHandler optionally evaluates incoming
+	// session/request_permission RPCs. When nil, every permission request
+	// is denied fail-closed. Non-permission server-to-client RPCs (such as
+	// fs/* and terminal/*) are always denied regardless of PermissionHandler.
+	PermissionHandler PermissionHandler
 }
+
+// PermissionDecision is the action returned by a [PermissionHandler] for
+// an incoming session/request_permission RPC.
+type PermissionDecision int
+
+const (
+	// PermissionDeny refuses the permission request (selecting
+	// reject_once/reject_always if offered alongside an allow option, or
+	// returning outcome "cancelled").
+	PermissionDeny PermissionDecision = iota
+	// PermissionAllowOnce approves the single tool call by selecting an
+	// allow_once option. If no allow_once option is offered, the client
+	// denies fail-closed.
+	PermissionAllowOnce
+)
+
+// PermissionLocation describes a filesystem path referenced by a toolCall.
+type PermissionLocation struct {
+	Path string `json:"path,omitempty"`
+}
+
+// PermissionToolCall describes the toolCall object inside a
+// session/request_permission request.
+type PermissionToolCall struct {
+	SessionUpdate string               `json:"sessionUpdate,omitempty"`
+	ToolCallID    string               `json:"toolCallId,omitempty"`
+	Name          string               `json:"name,omitempty"`
+	Title         string               `json:"title,omitempty"`
+	Kind          string               `json:"kind,omitempty"`
+	Status        string               `json:"status,omitempty"`
+	Args          json.RawMessage      `json:"args,omitempty"`
+	RawInput      json.RawMessage      `json:"rawInput,omitempty"`
+	Locations     []PermissionLocation `json:"locations,omitempty"`
+}
+
+// PermissionOption describes one selectable option in a
+// session/request_permission request.
+type PermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name,omitempty"`
+	Kind     string `json:"kind"`
+}
+
+// PermissionRequest is the parsed payload of an incoming
+// session/request_permission server-to-client RPC.
+type PermissionRequest struct {
+	SessionID string             `json:"sessionId"`
+	ToolCall  PermissionToolCall `json:"toolCall"`
+	Options   []PermissionOption `json:"options"`
+	Raw       json.RawMessage    `json:"-"`
+}
+
+// PermissionHandler evaluates an incoming session/request_permission RPC.
+// Returning anything other than [PermissionAllowOnce] denies fail-closed.
+type PermissionHandler func(PermissionRequest) PermissionDecision
 
 // AgentInfo describes the ACP agent returned by initialize.
 type AgentInfo struct {
@@ -98,11 +158,29 @@ type PromptCapabilities struct {
 	EmbeddedContext bool `json:"embeddedContext"`
 }
 
+// AntigravitySystemPromptCapability describes agent support for
+// session/new _meta.antigravity.systemPrompt extensions.
+type AntigravitySystemPromptCapability struct {
+	Append bool `json:"append,omitempty"`
+}
+
+// AntigravityCapabilities describes Antigravity-specific capabilities
+// reported under agentCapabilities._meta.antigravity.
+type AntigravityCapabilities struct {
+	SystemPrompt AntigravitySystemPromptCapability `json:"systemPrompt,omitempty"`
+}
+
+// AgentMeta describes extension metadata under agentCapabilities._meta.
+type AgentMeta struct {
+	Antigravity *AntigravityCapabilities `json:"antigravity,omitempty"`
+}
+
 // AgentCapabilities describes capabilities returned by initialize.
 type AgentCapabilities struct {
 	LoadSession        bool               `json:"loadSession"`
 	PromptCapabilities PromptCapabilities `json:"promptCapabilities"`
 	MCPCapabilities    MCPCapabilities    `json:"mcpCapabilities"`
+	Meta               *AgentMeta         `json:"_meta,omitempty"`
 }
 
 // AuthMethod describes an authentication method advertised by the agent.
@@ -118,6 +196,14 @@ type InitializeResult struct {
 	AgentCapabilities AgentCapabilities `json:"agentCapabilities"`
 	AgentInfo         AgentInfo         `json:"agentInfo"`
 	AuthMethods       []AuthMethod      `json:"authMethods"`
+}
+
+// SupportsSystemPromptAppend reports whether the agent advertised support
+// for _meta.antigravity.systemPrompt.append in session/new.
+func (r InitializeResult) SupportsSystemPromptAppend() bool {
+	return r.AgentCapabilities.Meta != nil &&
+		r.AgentCapabilities.Meta.Antigravity != nil &&
+		r.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
 }
 
 // HTTPHeader is one HTTP header entry for an HTTP MCP server in session/new.
@@ -136,8 +222,9 @@ type MCPServer struct {
 
 // NewSessionOptions configures session/new.
 type NewSessionOptions struct {
-	CWD        string
-	MCPServers []MCPServer
+	CWD                string
+	MCPServers         []MCPServer
+	SystemPromptAppend string
 }
 
 // ModelInfo describes one available model returned by session/new.
