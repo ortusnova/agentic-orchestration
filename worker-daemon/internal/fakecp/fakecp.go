@@ -41,6 +41,7 @@ type Event struct {
 type Job struct {
 	ID       string
 	Attempt  int
+	Priority *int
 	Requires protocol.Requires
 	Run      protocol.Run
 	// Egress, when not nil, is served as run.egress, in the form of
@@ -535,6 +536,15 @@ func (f *Fake) checkIn(w http.ResponseWriter, id string, body []byte) {
 	if v, ok := raw["deploy_env"]; ok {
 		_ = json.Unmarshal(v, &d.DeployEnv)
 	}
+	if v, ok := raw["pressure"]; ok {
+		_ = json.Unmarshal(v, &d.Pressure)
+	}
+	if v, ok := raw["pressure_gate_open"]; ok {
+		_ = json.Unmarshal(v, &d.PressureGateOpen)
+	}
+	if v, ok := raw["deferral_reason"]; ok {
+		_ = json.Unmarshal(v, &d.DeferralReason)
+	}
 	if len(missing) > 0 || len(invalid) > 0 {
 		reply(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "invalid_checkin", "message": "bad declaration"},
 			"missing": append([]string{}, missing...), "invalid": append([]string{}, invalid...)})
@@ -623,7 +633,7 @@ func (f *Fake) poll(w http.ResponseWriter, id string) {
 	f.jobs[k] = stored
 	f.mu.Unlock()
 	reply(w, http.StatusOK, wireOffer{
-		Job:   protocol.Job{ID: j.ID, Attempt: j.Attempt, Issue: protocol.Issue{ID: "id-" + j.ID, Identifier: j.ID, Title: "fake " + j.ID}, Requires: j.Requires},
+		Job:   protocol.Job{ID: j.ID, Attempt: j.Attempt, Priority: j.Priority, Issue: protocol.Issue{ID: "id-" + j.ID, Identifier: j.ID, Title: "fake " + j.ID}, Requires: j.Requires},
 		Lease: protocol.Lease{Expires: exp.UTC()}, Run: run, Flows: flowsOut,
 	})
 	// The event's body is the run.egress served, if any.
@@ -725,7 +735,7 @@ func (f *Fake) resume(w http.ResponseWriter, id, job string, attempt int) {
 	exp := l.expires
 	f.mu.Unlock()
 	reply(w, http.StatusOK, wireOffer{
-		Job:   protocol.Job{ID: j.ID, Attempt: j.Attempt, Issue: protocol.Issue{ID: "id-" + j.ID, Identifier: j.ID, Title: "fake " + j.ID}, Requires: j.Requires},
+		Job:   protocol.Job{ID: j.ID, Attempt: j.Attempt, Priority: j.Priority, Issue: protocol.Issue{ID: "id-" + j.ID, Identifier: j.ID, Title: "fake " + j.ID}, Requires: j.Requires},
 		Lease: protocol.Lease{Expires: exp.UTC()}, Run: j.Run, Flows: flowsOut,
 	})
 	f.record(Event{Kind: "resume", Job: job, Attempt: attempt, Status: http.StatusOK})

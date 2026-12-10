@@ -402,6 +402,16 @@ type setup struct {
 	machines *fakemachine.Backend
 	// agyACP, when set, is the configuration's agy_acp block.
 	agyACP map[string]any
+	// runSlots, when > 0, overrides the default run_slots=1.
+	runSlots int
+	// pressure, when set, is the configuration's pressure block.
+	pressure map[string]any
+	// cgroup, when set, is the configuration's cgroup block.
+	cgroup map[string]any
+	// yieldHook, when set, is injected into daemon.Options.YieldHook.
+	yieldHook daemon.YieldHook
+	// now, when set, is injected into daemon.Options.Now.
+	now func() time.Time
 }
 
 func defaults() setup {
@@ -438,10 +448,14 @@ func newHarness(t *testing.T, s setup) *harness {
 	if workerID == "" {
 		workerID = "taichi"
 	}
+	runSlots := s.runSlots
+	if runSlots <= 0 {
+		runSlots = 1
+	}
 	doc := map[string]any{
 		"worker_id":     workerID,
 		"control_plane": map[string]any{"url": fake.URL()},
-		"run_slots":     1,
+		"run_slots":     runSlots,
 		"reserve":       map[string]any{"mem_gib": s.reserveMem},
 		"floor":         map[string]any{"disk_gib": s.floorDisk},
 		"smallest_job":  s.smallest,
@@ -463,6 +477,12 @@ func newHarness(t *testing.T, s setup) *harness {
 	if s.agyACP != nil {
 		doc["agy_acp"] = s.agyACP
 	}
+	if s.pressure != nil {
+		doc["pressure"] = s.pressure
+	}
+	if s.cgroup != nil {
+		doc["cgroup"] = s.cgroup
+	}
 	raw, _ := json.Marshal(doc)
 	cfg, err := config.Parse(raw)
 	if err != nil {
@@ -478,8 +498,14 @@ func newHarness(t *testing.T, s setup) *harness {
 	if s.backend != nil {
 		mb = s.backend
 	}
-	d, err := daemon.New(daemon.Options{Config: cfg, Probe: probe, Backend: mb,
-		Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	d, err := daemon.New(daemon.Options{
+		Config:    cfg,
+		Probe:     probe,
+		Backend:   mb,
+		Log:       slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		YieldHook: s.yieldHook,
+		Now:       s.now,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
