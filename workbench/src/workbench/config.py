@@ -49,6 +49,27 @@ SORTIE_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The channels the workbench can push questions to: the kinds of Sortie's
 # own notifications.
 NOTIFY_KINDS = ("slack", "discord", "telegram", "webhook")
+# Pluggable escalation push backends for human-attention inbox items.
+ESCALATION_KINDS = ("webhook", "ntfy", "pushover")
+
+
+def _secret_from_env_or_file(env: dict[str, str], var: str) -> str:
+    value = env.get(var, "").strip()
+    if value:
+        return value
+    raw_file = env.get(f"{var}_FILE", "").strip()
+    if not raw_file:
+        return ""
+    path = Path(raw_file).expanduser()
+    try:
+        if path.stat().st_mode & 0o022:
+            raise ConfigError(f"{var}_FILE {path} is writable by others than its owner; chmod 600 it")
+        secret = path.read_text().strip()
+    except OSError as exc:
+        raise ConfigError(f"{var}_FILE: {exc}") from exc
+    if not secret:
+        raise ConfigError(f"{var}_FILE {path} is empty")
+    return secret
 
 
 def _notify_secret(env: dict[str, str]) -> str:
@@ -212,6 +233,15 @@ class Config:
     # live LLM spend/quota visibility and audited operator budget overrides.
     egress_url: str = ""
     egress_token: str = field(default="", repr=False)
+    # Optional bearer token for thin `ao` CLI operator authentication.
+    operator_token: str = field(default="", repr=False)
+    # Optional escalation push notification emitter (webhook, ntfy, pushover).
+    escalation_kind: str = ""
+    escalation_url: str = ""
+    escalation_token: str = field(default="", repr=False)
+    escalation_user: str = ""
+    escalation_max_retries: int = 3
+    escalation_dedup_seconds: float = 3600.0
 
     @property
     def proxy_auth(self) -> bool:
@@ -307,6 +337,34 @@ class Config:
                 raise ConfigError("WORKBENCH_REVIEW_KEY_FILE is empty")
             if env.get("WORKBENCH_SYNC", "1").strip() != "0":
                 raise ConfigError("WORKBENCH_REVIEW_KEY_FILE is for a preview: it needs WORKBENCH_SYNC=0")
+        escalation_kind = env.get("WORKBENCH_ESCALATION_KIND", "").strip().lower()
+        escalation_url = env.get("WORKBENCH_ESCALATION_URL", "").strip()
+        escalation_token = _secret_from_env_or_file(env, "WORKBENCH_ESCALATION_TOKEN")
+        escalation_user = env.get("WORKBENCH_ESCALATION_USER", "").strip()
+        escalation_max_retries = 3
+        if env.get("WORKBENCH_ESCALATION_MAX_RETRIES", "").strip():
+            try:
+                escalation_max_retries = int(env["WORKBENCH_ESCALATION_MAX_RETRIES"].strip())
+            except ValueError as exc:
+                raise ConfigError("WORKBENCH_ESCALATION_MAX_RETRIES must be an integer") from exc
+            if escalation_max_retries < 0:
+                raise ConfigError("WORKBENCH_ESCALATION_MAX_RETRIES must be >= 0")
+        escalation_dedup_seconds = 3600.0
+        if env.get("WORKBENCH_ESCALATION_DEDUP_SECONDS", "").strip():
+            try:
+                escalation_dedup_seconds = float(env["WORKBENCH_ESCALATION_DEDUP_SECONDS"].strip())
+            except ValueError as exc:
+                raise ConfigError("WORKBENCH_ESCALATION_DEDUP_SECONDS must be a number") from exc
+            if escalation_dedup_seconds < 0:
+                raise ConfigError("WORKBENCH_ESCALATION_DEDUP_SECONDS must be >= 0")
+        if escalation_kind:
+            if escalation_kind not in ESCALATION_KINDS:
+                raise ConfigError(f"WORKBENCH_ESCALATION_KIND {escalation_kind!r} is not one of {', '.join(ESCALATION_KINDS)}")
+            if escalation_kind in ("webhook", "ntfy") and not escalation_url.startswith(("http://", "https://")):
+                raise ConfigError(f"WORKBENCH_ESCALATION_URL is required with WORKBENCH_ESCALATION_KIND={escalation_kind}")
+            if escalation_kind == "pushover" and (not escalation_token or not escalation_user):
+                raise ConfigError("WORKBENCH_ESCALATION_TOKEN and WORKBENCH_ESCALATION_USER are required with WORKBENCH_ESCALATION_KIND=pushover")
+        operator_token = _secret_from_env_or_file(env, "WORKBENCH_OPERATOR_TOKEN")
         prompt = env.get("WORKBENCH_PROMPT_FILE") or str(bundled("prompts/planning-session.md", "prompts/planning-session.md"))
         frontend = env.get("WORKBENCH_FRONTEND_DIR") or str(bundled("frontend", "frontend/dist"))
         return cls(
@@ -362,6 +420,13 @@ class Config:
                                if env.get("WORKBENCH_NOTIFY_TOKENS", "").strip() else None),
             egress_url=env.get("WORKBENCH_EGRESS_URL", "").strip().rstrip("/"),
             egress_token=env.get("WORKBENCH_EGRESS_TOKEN", "").strip() or env.get("WORKBENCH_SORTIE_TOKEN", ""),
+            operator_token=operator_token,
+            escalation_kind=escalation_kind,
+            escalation_url=escalation_url,
+            escalation_token=escalation_token,
+            escalation_user=escalation_user,
+            escalation_max_retries=escalation_max_retries,
+            escalation_dedup_seconds=escalation_dedup_seconds,
         )
 
 
