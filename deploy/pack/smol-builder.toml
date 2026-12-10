@@ -1,4 +1,5 @@
-# The stage-0 pack: Go and Node, with opencode (base layer) and Claude Code
-# behind ACP. Built by deploy/deploy.sh with smol-builder --repo deploy/pack.
-layers = ["go", "node"]
+# The stage-0 pack: Go, Node, and Python (python3 + uv), with opencode (base
+# layer), Claude Code behind ACP, golangci-lint, and shellcheck. Built by
+# deploy/deploy.sh with smol-builder --repo deploy/pack.
+layers = ["go", "node", "python"]
 project_layer = "agent.Dockerfile"
