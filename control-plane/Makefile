@@ -17,8 +17,8 @@ STAGE_DIR := $(CURDIR)/bin/linux-$(TARGET_ARCH)
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
 
-build: ## Build bin/cpctl, bin/cp-egress, bin/cp-probe and bin/acp-gateway for this host
-	CGO_ENABLED=0 GOWORK=off go build -o bin/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe ./cmd/acp-gateway
+build: ## Build bin/cpctl, bin/cp-egress, bin/cp-probe, bin/acp-gateway and bin/acp-gateway-relay for this host
+	CGO_ENABLED=0 GOWORK=off go build -o bin/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe ./cmd/acp-gateway ./cmd/acp-gateway-relay
 
 test: ## Run the tests (the live scenarios skip; live-test runs them)
 	go test -race -count=1 $(if $(RUN),-run '$(RUN)') ./...
@@ -74,6 +74,8 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	  (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/acp-gateway" ./cmd/acp-gateway); \
 	fi; \
 	if [[ $$need_sortie == 1 ]]; then \
+	  echo "== building linux/$(TARGET_ARCH) acp-gateway-relay"; \
+	  (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/acp-gateway-relay" ./cmd/acp-gateway-relay); \
 	  echo "== building linux/$(TARGET_ARCH) sortie"; \
 	  (cd "$(ROOT)/sortie" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -tags osusergo,netgo -ldflags "-s -w -X main.Commit=$(TAG)" -o "$(STAGE_DIR)/sortie" ./cmd/sortie); \
 	fi; \

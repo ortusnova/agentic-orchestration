@@ -1,4 +1,4 @@
-# Composite-CI Dockerfile for Sortie + acp-broker + cp-probe.
+# Composite-CI Dockerfile for Sortie + acp-broker + acp-gateway-relay + cp-probe.
 #
 # Matches homelab's composite multi-image checkout layout (`--local context=.`
 # inside `src/`):
@@ -17,7 +17,8 @@ RUN cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-brok
 COPY agentic-orchestration/control-plane/go.mod control-plane/
 RUN cd control-plane && go mod download
 COPY agentic-orchestration/control-plane/ control-plane/
-RUN cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe
+RUN cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe \
+ && go build -ldflags "-s -w" -o /out/acp-gateway-relay ./cmd/acp-gateway-relay
 COPY sortie/go.mod sortie/go.sum sortie/
 RUN cd sortie && go mod download
 COPY sortie/ sortie/
