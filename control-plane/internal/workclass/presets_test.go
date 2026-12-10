@@ -1,0 +1,156 @@
+package workclass
+
+import (
+	"encoding/json"
+	"io/fs"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadPresets(t *testing.T) {
+	cat, err := LoadPresets()
+	if err != nil {
+		t.Fatalf("LoadPresets() failed: %v", err)
+	}
+	if cat.Version() != SchemaVersionV1 {
+		t.Fatalf("Version() = %q, want %q", cat.Version(), SchemaVersionV1)
+	}
+	if cat.Node() != "" {
+		t.Fatalf("Node() = %q, want empty for upstream presets", cat.Node())
+	}
+	if cat.PlanningStore() != nil {
+		t.Fatalf("PlanningStore() = %+v, want nil for upstream presets", cat.PlanningStore())
+	}
+
+	wantIDs := []string{
+		"arch-boundary",
+		"autonomous-feature",
+		"ops-repair",
+		"ops-triage",
+		"planner-steward",
+		"release-steward",
+		"research-spike",
+		"spec-steward",
+		"upstream-contribution",
+	}
+	gotIDs := cat.IDs()
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("IDs() = %v, want %v", gotIDs, wantIDs)
+	}
+	all := cat.All()
+	if len(all) != len(wantIDs) {
+		t.Fatalf("len(All()) = %d, want %d", len(all), len(wantIDs))
+	}
+
+	// Verify deep-copy isolation: mutating a returned WorkClass must not affect catalog state.
+	wc, ok := cat.Get(PresetAutonomousFeature)
+	if !ok {
+		t.Fatalf("preset %q not found", PresetAutonomousFeature)
+	}
+	wc.Triggers[0] = TriggerAlert
+	wc.Scope.ProtectedPaths = nil
+	again, ok := cat.Get(PresetAutonomousFeature)
+	if !ok {
+		t.Fatalf("preset %q not found on second lookup", PresetAutonomousFeature)
+	}
+	if again.Triggers[0] == TriggerAlert {
+		t.Fatalf("Catalog.Get returned aliased Triggers slice")
+	}
+	if len(again.Scope.ProtectedPaths) < len(MandatoryProtectedPaths()) {
+		t.Fatalf("Catalog.Get returned aliased ProtectedPaths slice")
+	}
+}
+
+func TestPresetsIncludeMandatoryProtectedPaths(t *testing.T) {
+	cat, err := LoadPresets()
+	if err != nil {
+		t.Fatalf("LoadPresets() failed: %v", err)
+	}
+	mandatory := MandatoryProtectedPaths()
+	if len(mandatory) == 0 {
+		t.Fatal("MandatoryProtectedPaths() must not be empty")
+	}
+	for _, wc := range cat.All() {
+		for _, req := range mandatory {
+			if !slices.Contains(wc.Scope.ProtectedPaths, req) {
+				t.Errorf("preset %q missing mandatory protected_paths pattern %q", wc.ID, req)
+			}
+		}
+		if err := wc.Validate(); err != nil {
+			t.Errorf("preset %q failed Validate(): %v", wc.ID, err)
+		}
+	}
+}
+
+func TestPresetsContainZeroDeploymentHardcoding(t *testing.T) {
+	forbiddenSubstrings := []string{
+		"ortus",
+		"ortusnova",
+		"homelab",
+		"taichi",
+		".local",
+		"forgejo.",
+		"github.com/",
+		"http://",
+		"https://",
+	}
+	entries, err := fs.ReadDir(PresetsFS(), "presets")
+	if err != nil {
+		t.Fatalf("ReadDir presets: %v", err)
+	}
+	if len(entries) != 9 {
+		t.Fatalf("embedded presets count = %d, want 9", len(entries))
+	}
+	for _, e := range entries {
+		raw, err := fs.ReadFile(PresetsFS(), "presets/"+e.Name())
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", e.Name(), err)
+		}
+		lower := strings.ToLower(string(raw))
+		for _, bad := range forbiddenSubstrings {
+			if strings.Contains(lower, bad) {
+				t.Errorf("embedded preset %s contains deployment-specific token %q", e.Name(), bad)
+			}
+		}
+	}
+
+	cat, err := LoadPresets()
+	if err != nil {
+		t.Fatalf("LoadPresets(): %v", err)
+	}
+	for _, wc := range cat.All() {
+		if len(wc.Scope.Repos) != 0 {
+			t.Errorf("upstream preset %q must not hardcode scope.repos (got %v)", wc.ID, wc.Scope.Repos)
+		}
+		if wc.Escalation.Channel != "" {
+			t.Errorf("upstream preset %q must not hardcode escalation.channel (got %q)", wc.ID, wc.Escalation.Channel)
+		}
+	}
+}
+
+func TestDurationJSONRoundTrip(t *testing.T) {
+	type box struct {
+		D Duration `json:"d"`
+	}
+	in := box{D: Duration(90 * time.Minute)}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var out box
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("Unmarshal(%s): %v", raw, err)
+	}
+	if out.D != in.D {
+		t.Fatalf("roundtrip = %v, want %v", out.D, in.D)
+	}
+
+	for _, bad := range []string{`{"d": 1000}`, `{"d": ""}`, `{"d": "not-a-duration"}`} {
+		var tmp box
+		if err := json.Unmarshal([]byte(bad), &tmp); err == nil {
+			t.Errorf("Unmarshal(%s) succeeded, want error", bad)
+		}
+	}
+}

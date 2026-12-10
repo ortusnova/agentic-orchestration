@@ -1,0 +1,50 @@
+{
+  "id": "autonomous-feature",
+  "description": "Approved feature and story implementation delivered through automated verification and merge gates.",
+  "deliverable_adapter": "engineering",
+  "triggers": [
+    "human_signed",
+    "spawned"
+  ],
+  "lifecycle": [
+    "prepare_workspace",
+    "execute_session",
+    "verify_gate",
+    "ship_deliverable"
+  ],
+  "gates": {
+    "pre_execute": "signed_approval",
+    "ship": "auto_merge"
+  },
+  "verification_bar": {
+    "require_tests": true,
+    "require_lint": true,
+    "require_ci": true,
+    "require_criteria_review": true
+  },
+  "scope": {
+    "repos": [],
+    "protected_paths": [
+      "**/workclass*.json",
+      "**/workclass*.yaml",
+      "**/workclass*.yml",
+      "control-plane/internal/workclass/**",
+      ".github/workflows/**",
+      ".forgejo/workflows/**",
+      "**/nono/**"
+    ]
+  },
+  "budget": {
+    "max_usd": 15.0,
+    "max_wall_clock": "1h30m",
+    "max_retries": 3,
+    "max_open_prs": 5,
+    "max_spawn_depth": 2,
+    "concurrency": 3
+  },
+  "escalation": {
+    "on_failure": "human_review",
+    "on_budget_exceed": "halt",
+    "on_policy_denial": "human_review"
+  }
+}

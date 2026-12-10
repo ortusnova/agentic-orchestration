@@ -32,6 +32,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 )
 
 const (
@@ -77,6 +79,9 @@ type Config struct {
 	// model aliases GET /v1/llm/models serves and the named upstream backends
 	// they resolve to. Nil keeps the gate as it was, serving no catalog.
 	LLMGateway *LLMGatewayConfig
+	// WorkClasses, when set, holds the validated WorkClass policy catalog
+	// loaded from -workclass-config. Nil leaves gate behavior unchanged.
+	WorkClasses *workclass.Catalog
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -120,9 +125,10 @@ type Gate struct {
 	forge          *forge
 	meter          *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
-	breakers *gatewayBreakers
-	directMu sync.Mutex
-	directTr *http.Transport
+	breakers        *gatewayBreakers
+	workclassPolicy *workclass.PolicyEvaluator
+	directMu        sync.Mutex
+	directTr        *http.Transport
 }
 
 // New reads the secret files and builds the gate.
@@ -204,7 +210,19 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			g.breakers = newGatewayBreakers(g.meter.cfg.Now)
 		}
 	}
+	if cfg.WorkClasses != nil {
+		g.workclassPolicy = workclass.NewPolicyEvaluator(cfg.WorkClasses)
+	}
 	return g, nil
+}
+
+// WorkClassPolicy returns the loaded WorkClass PolicyEvaluator, or nil when
+// -workclass-config was not configured.
+func (g *Gate) WorkClassPolicy() *workclass.PolicyEvaluator {
+	if g == nil {
+		return nil
+	}
+	return g.workclassPolicy
 }
 
 // Close releases background resources (LLM OTLP worker and idle transports).
