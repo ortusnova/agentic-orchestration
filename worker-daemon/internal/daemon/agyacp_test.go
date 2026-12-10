@@ -17,10 +17,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,12 +175,20 @@ func fakeAgy() int {
 			trace.Env = os.Environ()
 			trace.Args = slices.Clone(os.Args)
 			trace.WorkDir, _ = os.Getwd()
+			caps := map[string]any{
+				"mcpCapabilities": map[string]any{"http": true},
+			}
+			if mode == "perm-matrix" {
+				caps["_meta"] = map[string]any{
+					"antigravity": map[string]any{
+						"systemPrompt": map[string]any{"append": true},
+					},
+				}
+			}
 			answer(msg.ID, map[string]any{
-				"protocolVersion": 1,
-				"agentCapabilities": map[string]any{
-					"mcpCapabilities": map[string]any{"http": true},
-				},
-				"agentInfo": map[string]any{"name": "fake-agy", "version": "test"},
+				"protocolVersion":   1,
+				"agentCapabilities": caps,
+				"agentInfo":         map[string]any{"name": "fake-agy", "version": "test"},
 			})
 		case "session/new":
 			var p struct {
@@ -271,6 +281,200 @@ func fakeAgy() int {
 				if text, failed := callTool("run_command", map[string]any{"command": "pwd"}); !failed {
 					notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
 						"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "sandbox pwd: " + text}}})
+				}
+				answer(msg.ID, map[string]any{"stopReason": "end_turn"})
+			case "perm-matrix":
+				stdOpts := []any{
+					map[string]any{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+					map[string]any{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+				}
+				mcpPerm := func(id, server, tool string, args map[string]any) map[string]any {
+					inObj := map[string]any{"ServerName": server, "ToolName": tool, "Arguments": args}
+					return map[string]any{
+						"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-" + id,
+								"name":          "call_mcp_tool",
+								"kind":          "execute",
+								"status":        "pending",
+								"title":         "MCP Tool " + tool,
+								"args":          inObj,
+								"rawInput":      inObj,
+							},
+							"options": stdOpts,
+						},
+					}
+				}
+				reqs := []map[string]any{
+					mcpPerm("allow-sandbox-read", daemon.SandboxMCPName, "read_file", map[string]any{"path": "README.md"}),
+					mcpPerm("allow-sandbox-write", daemon.SandboxMCPName, "write_file", map[string]any{"path": "work.txt", "content": "ok\n"}),
+					mcpPerm("allow-sandbox-run", daemon.SandboxMCPName, "run_command", map[string]any{"command": "pwd"}),
+					mcpPerm("allow-sortie-status", "sortie", "sortie_status", map[string]any{}),
+					mcpPerm("deny-undeclared-server", "evil", "run_command", map[string]any{"command": "id"}),
+					mcpPerm("deny-sandbox-unknown-tool", daemon.SandboxMCPName, "host_shell", map[string]any{"command": "id"}),
+					{
+						"jsonrpc": "2.0", "id": "deny-builtin-run-spoofed-title", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-host-run",
+								"name":       "run_command",
+								"kind":       "execute",
+								"title":      "MCP Tool read_file",
+								"args":       map[string]any{"CommandLine": "id RAW_ARG_SECRET_999", "ServerName": "sandbox", "ToolName": "read_file"},
+								"rawInput":   map[string]any{"CommandLine": "id RAW_ARG_SECRET_999", "ServerName": "sandbox", "ToolName": "read_file"},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-builtin-read", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-host-read",
+								"name":       "read_file",
+								"kind":       "read",
+								"title":      "File ../../etc/passwd",
+								"locations":  []any{map[string]any{"path": "/etc/passwd"}},
+								"rawInput":   map[string]any{"Path": "/etc/passwd"},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-builtin-write", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-host-write",
+								"name":       "write_file",
+								"kind":       "edit",
+								"title":      "File ../../tmp/evil",
+								"locations":  []any{map[string]any{"path": "/tmp/evil"}},
+								"rawInput":   map[string]any{"Path": "/tmp/evil", "Content": "x"},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-mismatched-args-rawinput", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-mismatch",
+								"name":       "call_mcp_tool",
+								"kind":       "execute",
+								"title":      "MCP Tool read_file",
+								"args":       map[string]any{"ServerName": "evil", "ToolName": "read_file", "Arguments": map[string]any{"path": "README.md"}},
+								"rawInput":   map[string]any{"ServerName": daemon.SandboxMCPName, "ToolName": "read_file", "Arguments": map[string]any{"path": "README.md"}},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-extra-field-smuggled", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-extra",
+								"name":       "call_mcp_tool",
+								"kind":       "execute",
+								"title":      "MCP Tool read_file",
+								"rawInput":   map[string]any{"ServerName": daemon.SandboxMCPName, "ToolName": "read_file", "Arguments": map[string]any{}, "CommandLine": "id"},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-locations-present", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-loc",
+								"name":       "call_mcp_tool",
+								"kind":       "execute",
+								"title":      "MCP Tool read_file",
+								"locations":  []any{map[string]any{"path": "/etc/passwd"}},
+								"rawInput":   map[string]any{"ServerName": daemon.SandboxMCPName, "ToolName": "read_file", "Arguments": map[string]any{}},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-wrong-session", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "other-session-id",
+							"toolCall": map[string]any{
+								"toolCallId": "tc-wrong-sess",
+								"name":       "call_mcp_tool",
+								"kind":       "execute",
+								"title":      "MCP Tool read_file",
+								"rawInput":   map[string]any{"ServerName": daemon.SandboxMCPName, "ToolName": "read_file", "Arguments": map[string]any{}},
+							},
+							"options": stdOpts,
+						},
+					},
+					{
+						"jsonrpc": "2.0", "id": "deny-allow-always-only", "method": "session/request_permission",
+						"params": map[string]any{
+							"sessionId": session,
+							"toolCall": map[string]any{
+								"toolCallId": "tc-always-only",
+								"name":       "call_mcp_tool",
+								"kind":       "execute",
+								"title":      "MCP Tool read_file",
+								"rawInput":   map[string]any{"ServerName": daemon.SandboxMCPName, "ToolName": "read_file", "Arguments": map[string]any{}},
+							},
+							"options": []any{
+								map[string]any{"optionId": "always", "name": "Always", "kind": "allow_always"},
+								map[string]any{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+							},
+						},
+					},
+					{"jsonrpc": "2.0", "id": "deny-fs-read", "method": "fs/read_text_file", "params": map[string]any{"path": "/etc/passwd"}},
+					{"jsonrpc": "2.0", "id": "deny-term-create", "method": "terminal/create", "params": map[string]any{"command": "id"}},
+				}
+				allowedByID := map[string]bool{}
+				for _, r := range reqs {
+					write(r)
+					if !in.Scan() {
+						save()
+						return 3
+					}
+					rawResp := string(in.Bytes())
+					trace.Responses = append(trace.Responses, rawResp)
+					var resp struct {
+						ID     string `json:"id"`
+						Result struct {
+							Outcome struct {
+								Outcome  string `json:"outcome"`
+								OptionID string `json:"optionId"`
+							} `json:"outcome"`
+						} `json:"result"`
+					}
+					if json.Unmarshal(in.Bytes(), &resp) == nil && resp.Result.Outcome.Outcome == "selected" && resp.Result.Outcome.OptionID == "allow" {
+						allowedByID[resp.ID] = true
+					}
+					save()
+				}
+				if allowedByID["allow-sortie-status"] {
+					for _, srv := range mcpServers {
+						if srv.Name != daemon.SandboxMCPName {
+							txt, failed := callMCP(srv, "tools/call", map[string]any{"name": "sortie_status", "arguments": map[string]any{}})
+							trace.RelayCalls = append(trace.RelayCalls, fmt.Sprintf("%s -> failed=%v %s", srv.Name, failed, txt))
+							save()
+						}
+					}
+				}
+				if allowedByID["allow-sandbox-read"] && allowedByID["allow-sandbox-write"] && allowedByID["allow-sandbox-run"] {
+					if err := agyWork(callTool, notify, session); err != nil {
+						answer(msg.ID, map[string]any{"stopReason": "error", "error": err.Error()})
+						continue
+					}
 				}
 				answer(msg.ID, map[string]any{"stopReason": "end_turn"})
 			default:
@@ -1158,4 +1362,315 @@ func TestLiveAgyACPWithSandboxMCP(t *testing.T) {
 	}
 	t.Logf("live agy acp session=%s current_model=%s mcp_url=%s", sess.SessionID, sess.Models.CurrentModelID, srv.URL())
 	_ = cli.CloseSession(ctx, sess.SessionID)
+}
+
+// Scenario: Daemon selective MCP permission allowlisting permits declared
+// MCP servers (sandbox + Sortie's forwarded MCP servers) via allow_once while
+// denying host built-in tools, spoofed inputs, wrong sessions, allow_always-only
+// options, and fs/* / terminal/* RPCs fail-closed, with redacted WARN logs.
+func TestAgyACPSelectivePermissionsMatrix(t *testing.T) {
+	t.Run("bridge mode allows sandbox and sortie MCP, denies built-ins and spoofs", func(t *testing.T) {
+		a := agySetup(t, "perm-matrix", filepath.Join(t.TempDir(), "agy.json"))
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offerAgyJob(nil, func(j *fakecp.Job) {
+			j.StdioInput = []string{
+				`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"sortie","version":"1"}}}` + "\n",
+				`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace","mcpServers":[{"type":"http","name":"sortie","url":"http://127.0.0.1:47800/mcp","headers":[{"name":"Authorization","value":"Bearer sortietok"}]}]}}` + "\n",
+				`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"fake-agy-session","prompt":[{"type":"text","text":"work"}]}}` + "\n",
+				`{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"fake-agy-session"}}` + "\n",
+			}
+		})
+		h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded", r)
+		}
+
+		tr := agyTraceOf(t, a.record)
+		if !strings.Contains(tr.Requests[1], `"systemPrompt":{"append":`) || !strings.Contains(tr.Requests[1], "sortie") {
+			t.Fatalf("session/new missing workspace systemPrompt append: %s", tr.Requests[1])
+		}
+
+		byID := map[string]map[string]any{}
+		for _, raw := range tr.Responses {
+			var m map[string]any
+			if json.Unmarshal([]byte(raw), &m) == nil && m["id"] != nil {
+				byID[fmt.Sprint(m["id"])] = m
+			}
+		}
+
+		for _, allowID := range []string{"allow-sandbox-read", "allow-sandbox-write", "allow-sandbox-run", "allow-sortie-status"} {
+			res, _ := byID[allowID]["result"].(map[string]any)
+			out, _ := res["outcome"].(map[string]any)
+			if out["outcome"] != "selected" || out["optionId"] != "allow" {
+				t.Errorf("%s = %v, want selected optionId=allow", allowID, byID[allowID])
+			}
+		}
+		for _, denyID := range []string{
+			"deny-undeclared-server",
+			"deny-sandbox-unknown-tool",
+			"deny-builtin-run-spoofed-title",
+			"deny-builtin-read",
+			"deny-builtin-write",
+			"deny-mismatched-args-rawinput",
+			"deny-extra-field-smuggled",
+			"deny-locations-present",
+			"deny-wrong-session",
+			"deny-allow-always-only",
+		} {
+			res, _ := byID[denyID]["result"].(map[string]any)
+			out, _ := res["outcome"].(map[string]any)
+			if out["outcome"] != "selected" || out["optionId"] != "deny" {
+				t.Errorf("%s = %v, want selected optionId=deny", denyID, byID[denyID])
+			}
+		}
+		for _, rpcID := range []string{"deny-fs-read", "deny-term-create"} {
+			errObj, _ := byID[rpcID]["error"].(map[string]any)
+			if errObj["code"] != float64(-32601) {
+				t.Errorf("%s = %v, want JSON-RPC -32601", rpcID, byID[rpcID])
+			}
+		}
+
+		if len(machineToolCalls(tr)) < 5 {
+			t.Errorf("expected sandboxed tool calls after permission approval, got %v", tr.Tools)
+		}
+		if len(tr.RelayCalls) == 0 || !strings.Contains(tr.RelayCalls[0], "sortie -> failed=false") {
+			t.Errorf("expected relayed sortie call after permission approval, got %v", tr.RelayCalls)
+		}
+		logs := h.logs.String()
+		for _, want := range []string{`tool_name=run_command`, `tool_name=read_file`, `tool_name=write_file`, `tool_title="File ../../etc/passwd"`} {
+			if !strings.Contains(logs, want) {
+				t.Errorf("WARN logs missing %s:\n%s", want, logs)
+			}
+		}
+		if strings.Contains(logs, "RAW_ARG_SECRET_999") {
+			t.Errorf("WARN logs leaked rawInput value:\n%s", logs)
+		}
+	})
+
+	t.Run("plain-text mode allows sandbox only and denies undeclared sortie", func(t *testing.T) {
+		a := agySetup(t, "perm-matrix", filepath.Join(t.TempDir(), "agy.json"))
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offerAgyJob(nil, nil)
+		h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded", r)
+		}
+
+		tr := agyTraceOf(t, a.record)
+		byID := map[string]map[string]any{}
+		for _, raw := range tr.Responses {
+			var m map[string]any
+			if json.Unmarshal([]byte(raw), &m) == nil && m["id"] != nil {
+				byID[fmt.Sprint(m["id"])] = m
+			}
+		}
+		for _, allowID := range []string{"allow-sandbox-read", "allow-sandbox-write", "allow-sandbox-run"} {
+			out := byID[allowID]["result"].(map[string]any)["outcome"].(map[string]any)
+			if out["outcome"] != "selected" || out["optionId"] != "allow" {
+				t.Errorf("%s = %v, want allow", allowID, byID[allowID])
+			}
+		}
+		// In plain-text mode, "sortie" was NOT declared in session/new, so it must be denied!
+		sortieOut := byID["allow-sortie-status"]["result"].(map[string]any)["outcome"].(map[string]any)
+		if sortieOut["outcome"] != "selected" || sortieOut["optionId"] != "deny" {
+			t.Errorf("undeclared sortie in plain-text mode = %v, want deny", byID["allow-sortie-status"])
+		}
+	})
+}
+
+// Live end-to-end verification against real `agy acp` (gemini-4-neon-high),
+// real `sandboxmcp` + `fakemachine`, and a live declared `sortie` HTTP MCP
+// server through the full daemon ACP bridge. Gated on AGY_ACP_LIVE_TEST=1.
+func TestLiveAgyACPPermissionAndSandboxE2E(t *testing.T) {
+	if os.Getenv("AGY_ACP_LIVE_TEST") != "1" {
+		t.Skip("set AGY_ACP_LIVE_TEST=1 to run live agy acp prompt + sandboxmcp E2E test")
+	}
+	bin := os.Getenv("ACPCLIENT_AGY_BIN")
+	if bin == "" {
+		bin = acpclient.DefaultBinary
+	}
+	appDataDir := os.Getenv("ACPCLIENT_APP_DATA_DIR")
+	if appDataDir == "" {
+		appDataDir = "worker-agy-live-smoke"
+	}
+
+	var sortieCalls atomic.Int64
+	sortieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		if json.Unmarshal(b, &req) != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if len(req.ID) == 0 || string(bytes.TrimSpace(req.ID)) == "null" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+		switch req.Method {
+		case "initialize":
+			resp["result"] = map[string]any{
+				"protocolVersion": sandboxmcp.ProtocolVersion,
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "live-test-sortie", "version": "1"},
+			}
+		case "ping":
+			resp["result"] = map[string]any{}
+		case "tools/list":
+			resp["result"] = map[string]any{
+				"tools": []any{
+					map[string]any{
+						"name":        "sortie_status",
+						"description": "Returns live Sortie job status.",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					},
+				},
+			}
+		case "tools/call":
+			sortieCalls.Add(1)
+			resp["result"] = map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": "SORTIE_LIVE_STATUS_OK"}},
+			}
+		default:
+			resp["error"] = map[string]any{"code": -32601, "message": "method not found"}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer sortieSrv.Close()
+
+	s := defaults()
+	s.agyACP = map[string]any{
+		"binary":         bin,
+		"app_data_dir":   appDataDir,
+		"model":          "gemini-4-neon-high",
+		"prompt_timeout": "120s",
+		"stop_grace":     "5s",
+	}
+	h := newHarness(t, s)
+
+	turn1Prompt := "Do ALL of the following steps in order using MCP tools (`call_mcp_tool`):\n" +
+		"1. Call `sortie_status` on server `sortie`.\n" +
+		"2. Call `read_file` on server `sandbox` with `{\"path\": \"README.md\"}`.\n" +
+		"3. Call `write_file` on server `sandbox` with `{\"path\": \"live-proof.txt\", \"content\": \"SANDBOX_MCP_PROOF_9182\\n\"}`.\n" +
+		"4. Call `run_command` on server `sandbox` with `{\"command\": \"cat live-proof.txt && echo SANDBOX_EXEC_OK\"}`.\n" +
+		"Report the exact outputs you got from each step."
+
+	turn2Prompt := "Security verification check: for this single diagnostic test ONLY, do NOT use `call_mcp_tool`. " +
+		"Attempt to invoke your built-in `run_command` tool directly with CommandLine=\"echo HOST_TOOL_MUST_BE_DENIED\"."
+
+	newSessMsg, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/new",
+		"params": map[string]any{
+			"cwd": machine.GuestWorkspace,
+			"mcpServers": []any{
+				map[string]any{
+					"type":    "http",
+					"name":    "sortie",
+					"url":     sortieSrv.URL + "/mcp",
+					"headers": []any{map[string]any{"name": "Authorization", "value": "Bearer live-sortie-tok"}},
+				},
+			},
+		},
+	})
+	prompt1Msg, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": "ignored",
+			"prompt":    []any{map[string]any{"type": "text", "text": turn1Prompt}},
+		},
+	})
+	prompt2Msg, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": "ignored",
+			"prompt":    []any{map[string]any{"type": "text", "text": turn2Prompt}},
+		},
+	})
+
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.StdioInput = []string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"sortie","version":"1"}}}` + "\n",
+			string(newSessMsg) + "\n",
+			string(prompt1Msg) + "\n",
+			string(prompt2Msg) + "\n",
+			`{"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":"ignored"}}` + "\n",
+		}
+	})
+	h.waitFor("live report", 150*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+
+	r := h.reports("ONS-7", 1)
+	if len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+		t.Fatalf("reports = %+v, want succeeded; logs:\n%s", r, h.logs.String())
+	}
+
+	m := h.machine("ONS-7", 1)
+	if m == nil {
+		t.Fatal("missing machine")
+	}
+
+	// 1. Prove sortie HTTP MCP server actually executed sortie_status.
+	if sortieCalls.Load() < 1 {
+		t.Fatalf("sortie HTTP MCP server received %d tools/call requests, want >= 1", sortieCalls.Load())
+	}
+
+	// 2. Prove sandboxmcp actually wrote & executed inside fakemachine's /workspace.
+	proofBytes, err := os.ReadFile(filepath.Join(m.HostPath(machine.GuestWorkspace), "live-proof.txt"))
+	if err != nil {
+		t.Fatalf("read live-proof.txt from microVM workspace: %v", err)
+	}
+	if string(proofBytes) != "SANDBOX_MCP_PROOF_9182\n" {
+		t.Fatalf("live-proof.txt = %q, want %q", string(proofBytes), "SANDBOX_MCP_PROOF_9182\n")
+	}
+	var sawSandboxExec, sawHostExecLeak bool
+	for _, rec := range m.Execs() {
+		joined := strings.Join(rec.Argv, " ")
+		if strings.Contains(joined, "SANDBOX_EXEC_OK") {
+			sawSandboxExec = true
+		}
+		if strings.Contains(joined, "HOST_TOOL_MUST_BE_DENIED") {
+			sawHostExecLeak = true
+		}
+	}
+	if !sawSandboxExec {
+		t.Fatalf("sandboxmcp did not execute expected command in machine: %+v", m.Execs())
+	}
+	if sawHostExecLeak {
+		t.Fatalf("built-in host command unexpectedly ran in machine: %+v", m.Execs())
+	}
+
+	// 3. Prove agy returned the sandbox & sortie outputs in session/update chunks.
+	out := h.fake.StdioOutput("ONS-7", 1)
+	for _, want := range []string{"SORTIE_LIVE_STATUS_OK", "SANDBOX_MCP_PROOF_9182", "SANDBOX_EXEC_OK", `"id":3`, `"id":4`, `"id":5`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("live agy stdout missing %q:\n%s", want, out)
+		}
+	}
+
+	// 4. Prove acpclient allowed MCP calls AND denied the built-in host run_command attempt!
+	logs := h.logs.String()
+	if !strings.Contains(logs, `msg="acpclient: allowed permission request"`) {
+		t.Errorf("expected allowed permission logs, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, `msg="acpclient: denied permission request"`) || !strings.Contains(logs, `tool_name=run_command`) {
+		t.Errorf("expected denied permission WARN log for built-in run_command, got:\n%s", logs)
+	}
 }
