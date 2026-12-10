@@ -43,3 +43,5 @@ does, and the flows on the wire.
 | `internal/hostinfo` | Memory, disk, KVM and nested virtualization, per OS. |
 | `internal/stdio` | The framed stream of the stdio flow (`sortie-stdio/2`, or `sortie-stdio/1`). |
 | `internal/egress` | An offer's `run.egress`: its strict check, and the machine's smolvm network (designs D8, D15 and D16). |
+| `internal/acpclient` | A Go-stdlib ACP stdio client for the opt-in host-side `agy acp` harness. |
+| `internal/sandboxmcp` | The per-job loopback MCP server whose tools run in the job's machine. |

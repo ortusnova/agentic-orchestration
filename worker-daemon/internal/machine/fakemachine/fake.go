@@ -34,6 +34,30 @@ type Backend struct {
 	machines []*Machine
 	foreign  []machine.Listed
 	refused  map[string][]string
+	// sandboxTokens holds, per machine name, every bearer token a
+	// host-side tool server that is not given to the guest was started
+	// with; a test reads them to prove the guest never holds one.
+	sandboxTokens map[string][]string
+}
+
+// RecordSandboxToken records that the host-side tool server of the
+// machine named name was started with token. The fake keeps it apart from
+// the spec and the guest's environment, so a test can look for it there.
+func (b *Backend) RecordSandboxToken(name, token string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sandboxTokens == nil {
+		b.sandboxTokens = map[string][]string{}
+	}
+	b.sandboxTokens[name] = append(b.sandboxTokens[name], token)
+}
+
+// SandboxTokens returns the host-side tool server tokens recorded for the
+// machine named name.
+func (b *Backend) SandboxTokens(name string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.sandboxTokens[name]...)
 }
 
 // Refuse records that the machine named name, now or once it exists,

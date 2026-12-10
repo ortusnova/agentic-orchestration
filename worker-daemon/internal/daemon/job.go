@@ -68,6 +68,14 @@ type job struct {
 	servers []*flows.Server
 	egress  *flows.Egress
 	llm     *flows.LLM
+	// sandbox, when set, is the forward that joins the job's loopback
+	// sandbox tool server to the machine: only an agy-acp job has one.
+	sandbox *sandboxForward
+	// stopCause and fallbackHarness are set when an opt-in harness stopped
+	// short and the job went on with the gateway-backed harness; they go
+	// in the report.
+	stopCause       string
+	fallbackHarness string
 }
 
 func (j *job) id() string   { return j.offer.Job.ID }
@@ -238,7 +246,12 @@ func (j *job) finish(work func(dir string) (string, string)) {
 	if errors.Is(context.Cause(j.ctx), errSilent) {
 		outcome, reason = protocol.OutcomeFailed, errSilent.Error()
 	}
-	j.d.report(j.log, j.id(), j.attempt(), protocol.Report{Outcome: outcome, Reason: reason, Machine: machineState})
+	rep := protocol.Report{Outcome: outcome, Reason: reason, Machine: machineState}
+	if j.stopCause != "" && outcome == protocol.OutcomeSucceeded {
+		rep.StopCause = j.stopCause
+		rep.FallbackHarness = j.fallbackHarness
+	}
+	j.d.report(j.log, j.id(), j.attempt(), rep)
 }
 
 // dispose deletes the machine and returns the state it is left in.
@@ -299,6 +312,12 @@ func (j *job) forwards(dir string) []machine.Forward {
 	if j.hasLLM() {
 		out = append(out, machine.Forward{Name: protocol.FlowLLM, HostSocket: filepath.Join(dir, "llm.sock"), GuestPort: LLMGuestPort})
 	}
+	if j.wantsAgyACP() {
+		// The fallback harness reaches the same sandboxed tools the
+		// host-side agy used through this forward; the host-side agy never
+		// needs it.
+		out = append(out, machine.Forward{Name: SandboxMCPForward, HostSocket: filepath.Join(dir, "sandboxmcp.sock"), GuestPort: SandboxMCPGuestPort})
+	}
 	return out
 }
 
@@ -314,7 +333,14 @@ func (j *job) serveForwarders(dir string) error {
 		handlers[protocol.FlowLLM] = j.llm
 	}
 	for _, f := range j.forwards(dir) {
-		s, err := flows.Serve(f.HostSocket, handlers[f.Name])
+		var h http.Handler
+		if f.Name == SandboxMCPForward {
+			j.sandbox = &sandboxForward{}
+			h = j.sandbox
+		} else {
+			h = handlers[f.Name]
+		}
+		s, err := flows.Serve(f.HostSocket, h)
 		if err != nil {
 			return err
 		}
@@ -803,6 +829,9 @@ func (j *job) tries(ctx context.Context, what string, bounded bool, try func() (
 // broke before the control plane closed the agent's input.
 func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.Conn) (int, bool, error) {
 	run := j.offer.Run
+	if j.wantsAgyACP() {
+		return j.runAgyACPAgent(ctx, m, conn)
+	}
 	defer func() { _ = conn.Close() }()
 	agentCtx, stopAgent := context.WithCancel(ctx)
 	defer stopAgent()

@@ -26,6 +26,31 @@ func TestParseDefaults(t *testing.T) {
 	}
 }
 
+// Scenario: the agy-acp harness is opt-in in the configuration. Absent, the
+// daemon runs every job's command in its machine as before; present, it
+// fills the harness's defaults and keeps the login on the host.
+func TestParseAgyACPHarness(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AgyACP != nil {
+		t.Errorf("agy_acp = %+v, want absent by default", c.AgyACP)
+	}
+	c, err = Parse([]byte(strings.Replace(minimal, `"worker_id":"taichi"`,
+		`"worker_id":"taichi","agy_acp":{"home_dir":"/home/brian","gemini_dir":"/home/brian/.gemini","model":"gemini-3-pro"}`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := c.AgyACP
+	if a == nil || a.Binary != "agy" || a.HomeDir != "/home/brian" || a.GeminiDir != "/home/brian/.gemini" || a.Model != "gemini-3-pro" {
+		t.Fatalf("agy_acp = %+v", a)
+	}
+	if a.PromptTimeout.Seconds != DefaultAgyACPPromptTimeout.Seconds() || a.StopGrace.Seconds != DefaultAgyACPStopGrace.Seconds() {
+		t.Errorf("agy_acp defaults: prompt_timeout %v, stop_grace %v", a.PromptTimeout, a.StopGrace)
+	}
+}
+
 func TestParseEnvironment(t *testing.T) {
 	doc := strings.Replace(minimal, `"worker_id":"taichi"`,
 		`"worker_id":"taichi","deploy_env":"test-a","machine_prefix":"wd-test-a-","machine_label":"ortus-nova.worker=test-a/taichi"`, 1)
@@ -96,6 +121,9 @@ func TestParseRefuses(t *testing.T) {
 		"hatchet no env":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
 		"hatchet rel tok":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
 		"hatchet reserved label": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
+		"agy relative home":      {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"rel"}`, 1), "agy_acp.home_dir"},
+		"agy relative app data":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"rel"}`, 1), "agy_acp.app_data_dir"},
+		"agy negative timeout":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"prompt_timeout":-1}`, 1), "agy_acp.prompt_timeout"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.doc))

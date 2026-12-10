@@ -272,6 +272,54 @@ carries `X-Sortie-Worker-Protocol: 1`. For an offer whose `run.backend` is
    because once Sortie has the result it finishes the attempt and closes
    its flows.
 
+### The opt-in agy-acp harness
+
+A job whose run names `"harness": "agy-acp"` (`run.harness`, the
+acp-bridge-gateway design D1) runs `agy acp` on the worker host instead of
+`run.command` in the machine, and only when this worker configures it:
+
+```json
+"agy_acp": {
+  "binary": "agy",
+  "home_dir": "/home/brian",
+  "model": "gemini-3-pro",
+  "prompt_timeout": "2h"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `binary` | The `agy` program. Default: `agy` on PATH. |
+| `home_dir` | `HOME` of the subprocess: where the worker's Antigravity login (`.gemini`, `.config`) lives. Default: the daemon user's home. |
+| `app_data_dir`, `gemini_dir` | `--app-data-dir` and `--gemini-dir`, on this host. |
+| `model` | The model each session selects before its first turn. |
+| `prompt_timeout`, `stop_grace` | One turn's bound, and how long `agy` gets to stop before it is killed. |
+
+The harness keeps the machine every job gets: it provisions the ephemeral
+`smolvm` microVM, seeds it and checks out the issue branch as usual, and it
+adds no mount and no environment value, so the login never reaches the
+guest. A loopback `sandboxmcp` server, on `127.0.0.1` and a port the kernel
+picks, with a fresh 256-bit bearer token for the job, is agy's only MCP
+server: each file and shell tool call runs through `machine.Machine.Exec`
+in the machine's `/workspace`. The client advertises no host filesystem or
+terminal capability and refuses every host request (`fs/*`, `terminal/*`,
+`session/request_permission`, an unknown method) fail-closed, so agy cannot
+read or run anything on the host. It runs with
+`--include-default-customizations=false` and `--disable-telemetry`. The
+result bundle is the workspace branch, as for every job.
+
+When agy fails because the Antigravity subscription's quota is exhausted
+(`429`, `RESOURCE_EXHAUSTED`) or because its login expired, the daemon
+stops the subprocess and its process group, and the job's `opencode` (or
+other) command carries it in the same machine and workspace, calling the
+same sandbox tool server over a forward at `127.0.0.1:47804`. The report
+then carries `"stop_cause": "quota_exceeded"` (or `"auth_required"`) and
+`"fallback_harness": "opencode"`, so the control plane can take the job
+again with the gateway-backed harness.
+
+A job that names a harness this worker does not configure runs its command
+in the machine, unchanged.
+
 A restart of Sortie ends no job. When the `stdio` stream breaks before
 the control plane closed the agent's input, as it does when Sortie
 stops, the daemon keeps the machine, stops the agent, and dials the
