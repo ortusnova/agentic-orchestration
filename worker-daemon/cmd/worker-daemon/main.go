@@ -97,11 +97,23 @@ func serve(cfg config.Config, stderr io.Writer) int {
 	var level slog.Level
 	_ = level.UnmarshalText([]byte(cfg.LogLevel))
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	cg := cfg.CgroupSettings()
 	d, err := daemon.New(daemon.Options{
-		Config:  cfg,
-		Probe:   hostinfo.Host{},
-		Backend: &machine.Smolvm{Binary: cfg.Smolvm.Binary},
-		Log:     log.With(slog.String("version", version)),
+		Config: cfg,
+		Probe:  &hostinfo.Sampler{Slice: cg.Slice},
+		Backend: &machine.Smolvm{
+			Binary: cfg.Smolvm.Binary,
+			Cgroup: &machine.Cgroup{
+				Slice:          cg.Slice,
+				CPUWeight:      cg.CPUWeight,
+				IOWeight:       cg.IOWeight,
+				Nice:           cg.Nice,
+				OOMScoreAdjust: cg.OOMScoreAdjust,
+				MemoryHighPct:  cg.MemoryHighPct,
+			},
+			Log: log.With(slog.String("version", version)),
+		},
+		Log: log.With(slog.String("version", version)),
 	})
 	if err != nil {
 		log.Error("cannot start", slog.String("error", err.Error()))
