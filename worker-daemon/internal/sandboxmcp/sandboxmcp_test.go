@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -400,19 +401,61 @@ func TestSymlinkEscapeIsRefused(t *testing.T) {
 	if err := os.Symlink(h.hostFile("outside.txt"), filepath.Join(ws, "outside-link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(h.hostFile("secret"), filepath.Join(ws, "secret-link")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("/etc", filepath.Join(ws, "etc")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(ws, "dir"), filepath.Join(ws, "inside-link")); err != nil {
 		t.Fatal(err)
 	}
+	if got := h.mustRefuse(ToolReadFile, map[string]any{"path": "secret-link"}); !strings.Contains(got, "outside") {
+		t.Fatalf("read through secret-link: %q", got)
+	}
 
-	// Writing through a symlink that leaves the workspace is refused.
+	// Writing through a symlink that leaves the workspace is refused —
+	// both parent-directory symlinks and direct file/dangling symlinks.
 	if got := h.mustRefuse(ToolWriteFile, map[string]any{"path": "escape/pwned", "content": "x"}); !strings.Contains(got, "outside") {
 		t.Fatalf("write through escape: %q", got)
 	}
 	if got := h.mustRefuse(ToolWriteFile, map[string]any{"path": "etc/pwned", "content": "x"}); !strings.Contains(got, "outside") {
 		t.Fatalf("write through /etc: %q", got)
+	}
+	if got := h.mustRefuse(ToolWriteFile, map[string]any{"path": "outside-link", "content": "pwned"}); !strings.Contains(got, "outside") {
+		t.Fatalf("write through leaf outside-link: %q", got)
+	}
+	danglingTarget := filepath.Join(h.fake.Root(), "home", "dangling-new.txt")
+	if err := os.Symlink(danglingTarget, filepath.Join(ws, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+	danglingDeepTarget := filepath.Join(h.fake.Root(), "home", "missing-dir", "pwned.txt")
+	if err := os.Symlink(danglingDeepTarget, filepath.Join(ws, "dangling-deep")); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.mustRefuse(ToolWriteFile, map[string]any{"path": "dangling-link", "content": "pwned"}); !strings.Contains(got, "outside") {
+		t.Fatalf("write through dangling leaf symlink: %q", got)
+	}
+	if got := h.mustRefuse(ToolWriteFile, map[string]any{"path": "dangling-deep/sub/pwned", "content": "pwned"}); !strings.Contains(got, "outside") {
+		t.Fatalf("write through dangling dir symlink: %q", got)
+	}
+	if got := h.mustRefuse(ToolReadFile, map[string]any{"path": "dangling-link"}); !strings.Contains(got, "outside") {
+		t.Fatalf("read through dangling symlink: %q", got)
+	}
+	if got := h.mustRefuse(ToolEditFile, map[string]any{"path": "dangling-link", "old_string": "a", "new_string": "b"}); !strings.Contains(got, "outside") {
+		t.Fatalf("edit through dangling symlink: %q", got)
+	}
+	if got := h.mustRefuse(ToolListFiles, map[string]any{"path": "escape"}); !strings.Contains(got, "outside") {
+		t.Fatalf("list_files on escape: %q", got)
+	}
+	if got := h.mustRefuse(ToolListFiles, map[string]any{"path": "escape/"}); !strings.Contains(got, "outside") {
+		t.Fatalf("list_files on escape/: %q", got)
+	}
+	if got := h.mustRefuse(ToolListFiles, map[string]any{"path": "escape/home"}); !strings.Contains(got, "outside") {
+		t.Fatalf("list_files on escape/home: %q", got)
+	}
+	if got := h.mustRefuse(ToolListFiles, map[string]any{"path": "dangling-link"}); !strings.Contains(got, "outside") {
+		t.Fatalf("list_files on dangling symlink: %q", got)
 	}
 	if got := h.mustRefuse(ToolRunCommand, map[string]any{"command": "pwd", "cwd": "escape"}); !strings.Contains(got, "outside") {
 		t.Fatalf("command in escape: %q", got)
@@ -426,13 +469,18 @@ func TestSymlinkEscapeIsRefused(t *testing.T) {
 	if err != nil || string(b) != "outside\n" {
 		t.Fatalf("host file after a refused edit: %q, %v", b, err)
 	}
-	if _, err := os.Stat(filepath.Join(h.fake.Root(), "pwned")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a file was written outside the workspace")
+	for _, p := range []string{filepath.Join(h.fake.Root(), "pwned"), danglingTarget, danglingDeepTarget} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was created outside the workspace", p)
+		}
 	}
 	// A symlink that stays inside is followed: the workspace is the
 	// boundary, not the link.
 	if got := h.mustCall(ToolReadFile, map[string]any{"path": "inside-link/nested.txt"}); got != "nested\n" {
 		t.Fatalf("read through an inside link: %q", got)
+	}
+	if got := h.mustCall(ToolListFiles, map[string]any{"path": "inside-link"}); !strings.Contains(got, "workspace/dir/nested.txt") {
+		t.Fatalf("list through an inside link: %q", got)
 	}
 	// A file symlink inside the workspace reads its target.
 	if err := os.Symlink("hello.txt", filepath.Join(ws, "hello-link")); err != nil {
@@ -440,6 +488,116 @@ func TestSymlinkEscapeIsRefused(t *testing.T) {
 	}
 	if got := h.mustCall(ToolReadFile, map[string]any{"path": "hello-link"}); got != "hello world\n" {
 		t.Fatalf("read of a link: %q", got)
+	}
+}
+
+func TestEditEdgeCases(t *testing.T) {
+	h := newHarness(t, Options{})
+	ws := filepath.Join(h.fake.Root(), "workspace")
+
+	// Multiline old_string / new_string.
+	multi := "func alpha() int {\n\treturn 1\n}\n\nfunc beta() int {\n\treturn 2\n}\n"
+	h.mustCall(ToolWriteFile, map[string]any{"path": "multi.go", "content": multi})
+	h.mustCall(ToolEditFile, map[string]any{
+		"path":       "multi.go",
+		"old_string": "func alpha() int {\n\treturn 1\n}",
+		"new_string": "func alpha() int {\n\treturn 42\n}",
+	})
+	if got := h.mustCall(ToolReadFile, map[string]any{"path": "multi.go"}); !strings.Contains(got, "return 42") || !strings.Contains(got, "return 2") {
+		t.Fatalf("multiline edit result = %q", got)
+	}
+
+	// Shell glob metacharacters, quotes, $, and SOH (\x01) bytes.
+	tricky := "val=\x01*[?]$USER'\"\\end\n"
+	h.mustCall(ToolWriteFile, map[string]any{"path": "tricky.txt", "content": tricky})
+	h.mustCall(ToolEditFile, map[string]any{
+		"path":       "tricky.txt",
+		"old_string": "*[?]$USER'\"\\",
+		"new_string": "SAFE\x01OK",
+	})
+	if got := h.mustCall(ToolReadFile, map[string]any{"path": "tricky.txt"}); got != "val=\x01SAFE\x01OKend\n" {
+		t.Fatalf("tricky edit result = %q", got)
+	}
+
+	// Large (>128 KiB MAX_ARG_STRLEN) and >1 MiB file edits honor MaxWriteFile.
+	bigPrefix := strings.Repeat("a", 150<<10)
+	bigFile := bigPrefix + "\nMARKER\n" + strings.Repeat("b", 1<<20)
+	h.mustCall(ToolWriteFile, map[string]any{"path": "large.txt", "content": bigFile})
+	h.mustCall(ToolEditFile, map[string]any{
+		"path":       "large.txt",
+		"old_string": bigPrefix + "\nMARKER\n",
+		"new_string": bigPrefix + "\nUPDATED\n",
+	})
+	b, err := os.ReadFile(filepath.Join(ws, "large.txt"))
+	if err != nil || !strings.Contains(string(b), "\nUPDATED\n") {
+		t.Fatalf("large edit failed: %v", err)
+	}
+
+	// Executable bit is preserved across write_file and edit_file, and a
+	// pre-existing .tmp symlink cannot be hijacked.
+	scriptPath := filepath.Join(ws, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho one\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(h.hostFile("outside.txt"), filepath.Join(ws, "run.sh.tmp")); err != nil {
+		t.Fatal(err)
+	}
+	h.mustCall(ToolEditFile, map[string]any{"path": "run.sh", "old_string": "echo one", "new_string": "echo two"})
+	info, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("executable bit lost on edit: %v", info.Mode())
+	}
+	outsideBytes, err := os.ReadFile(h.hostFile("outside.txt"))
+	if err != nil || string(outsideBytes) != "outside\n" {
+		t.Fatalf(".tmp symlink was overwritten: %q, %v", outsideBytes, err)
+	}
+}
+
+func TestMissingAndWrongTypeAreToolErrors(t *testing.T) {
+	h := newHarness(t, Options{})
+	ws := filepath.Join(h.fake.Root(), "workspace")
+
+	// Missing nested files/dirs must return MCP isError:true, not JSON-RPC -32603.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{ToolReadFile, map[string]any{"path": "no-such-dir/file.txt"}},
+		{ToolReadFile, map[string]any{"path": "dir"}},
+		{ToolReadFile, map[string]any{"path": "/workspace"}},
+		{ToolReadFile, map[string]any{"path": "dir/"}},
+		{ToolWriteFile, map[string]any{"path": "/workspace", "content": "x"}},
+		{ToolWriteFile, map[string]any{"path": "/workspace/", "content": "x"}},
+		{ToolWriteFile, map[string]any{"path": "newdir/", "content": "x"}},
+		{ToolWriteFile, map[string]any{"path": ".", "content": "x"}},
+		{ToolWriteFile, map[string]any{"path": "dir", "content": "x"}},
+		{ToolEditFile, map[string]any{"path": "no-such-dir/file.txt", "old_string": "a", "new_string": "b"}},
+		{ToolEditFile, map[string]any{"path": "dir", "old_string": "a", "new_string": "b"}},
+		{ToolListFiles, map[string]any{"path": "no-such-dir"}},
+		{ToolListFiles, map[string]any{"path": "hello.txt"}},
+		{ToolRunCommand, map[string]any{"command": "pwd", "cwd": "no-such-dir"}},
+		{ToolRunCommand, map[string]any{"command": "pwd", "cwd": "hello.txt"}},
+		{ToolRunCommand, map[string]any{"command": "echo\x00bad"}},
+	} {
+		h.mustRefuse(tc.tool, tc.args)
+	}
+
+	// FIFOs must be refused cleanly without hanging.
+	fifo := filepath.Join(ws, "pipe")
+	if err := exec.CommandContext(context.Background(), "mkfifo", fifo).Run(); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	h.mustRefuse(ToolReadFile, map[string]any{"path": "pipe"})
+	h.mustRefuse(ToolWriteFile, map[string]any{"path": "pipe", "content": "x"})
+	h.mustRefuse(ToolEditFile, map[string]any{"path": "pipe", "old_string": "a", "new_string": "b"})
+
+	// A user command exiting with 4 is not confused with errNotConfined.
+	res, isErr := h.call(ToolRunCommand, map[string]any{"command": "exit 4"})
+	if !isErr || !strings.Contains(res["text"].(string), "exit status 4") {
+		t.Fatalf("command exit 4 = %v %q", isErr, res["text"])
 	}
 }
 
@@ -467,7 +625,7 @@ func TestEveryCallRunsInTheMachine(t *testing.T) {
 	// The client's command is the script's argument, not its text.
 	var ran bool
 	for _, e := range execs {
-		if len(e.Argv) == 5 && e.Argv[2] == commandCmd && e.Argv[4] == "true" {
+		if len(e.Argv) == 7 && e.Argv[2] == commandCmd && e.Argv[4] == "true" {
 			ran = true
 		}
 		if len(e.Argv) > 2 && e.Argv[2] == "true" {
@@ -619,7 +777,7 @@ func TestShutdownEndsAnInFlightCommand(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 60"}}}`
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"exec sleep 60"}}}`
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL(), bytes.NewBufferString(body))
 		if err != nil {
 			return
@@ -632,6 +790,7 @@ func TestShutdownEndsAnInFlightCommand(t *testing.T) {
 	})
 	// The command is running in the machine before the cancel.
 	waitFor(t, func() bool { return len(m.Execs()) > 0 })
+	start := time.Now()
 	cancel()
 	finished := make(chan struct{})
 	go func() { wg.Wait(); close(finished) }()
@@ -640,8 +799,125 @@ func TestShutdownEndsAnInFlightCommand(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the in-flight command outlived the shutdown")
 	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("shutdown stalled for %s", elapsed)
+	}
 	if err := srv.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
+	}
+}
+
+func TestCloseWithoutCancel(t *testing.T) {
+	b := &fakemachine.Backend{Dir: t.TempDir()}
+	m, err := b.Create(context.Background(), machine.Spec{Name: "wd-TS-4-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := Start(context.Background(), Options{Machine: m, Token: testToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestHTTPHardening(t *testing.T) {
+	h := newHarness(t, Options{})
+	body := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+
+	// Foreign Origin is rejected with 403; loopback Origins are permitted.
+	for _, tc := range []struct {
+		origin string
+		want   int
+	}{
+		{"https://evil.example", http.StatusForbidden},
+		{"null", http.StatusForbidden},
+		{"http://127.0.0.1:8080", http.StatusOK},
+		{"http://localhost:3000", http.StatusOK},
+		{"http://[::1]:5173", http.StatusOK},
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.srv.URL(), strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Origin", tc.origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("Origin %q status = %d, want %d", tc.origin, resp.StatusCode, tc.want)
+		}
+	}
+
+	// Multiple Authorization headers are refused with 401.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.srv.URL(), strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Add("Authorization", "Bearer "+testToken)
+	req.Header.Add("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("duplicate Authorization status = %d, want 401", resp.StatusCode)
+	}
+
+	// GET returns 405 with Allow: POST, DELETE; DELETE returns 200.
+	getReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, h.srv.URL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getReq.Header.Set("Authorization", "Bearer "+testToken)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed || getResp.Header.Get("Allow") != "POST, DELETE" {
+		t.Fatalf("GET = %d Allow=%q", getResp.StatusCode, getResp.Header.Get("Allow"))
+	}
+	delReq, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, h.srv.URL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delReq.Header.Set("Authorization", "Bearer "+testToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE = %d, want 200", delResp.StatusCode)
+	}
+
+	// Oversized request returns 413.
+	bigBody := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"` + strings.Repeat("a", MaxRequest) + `"}}`
+	status, _ := h.rpc(testToken, bigBody)
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", status)
+	}
+
+	// Batch requests and invalid JSON-RPC IDs return -32600 Invalid Request.
+	for _, bad := range []string{
+		`[{"jsonrpc":"2.0","id":1,"method":"ping"}]`,
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
+	} {
+		status, rpcResp := h.rpc(testToken, bad)
+		errObj, _ := rpcResp["error"].(map[string]any)
+		if status != http.StatusOK || errObj["code"] != float64(codeInvalidRequest) {
+			t.Fatalf("bad request %s: %d %v", bad, status, rpcResp)
+		}
 	}
 }
 
@@ -689,6 +965,8 @@ func TestConfine(t *testing.T) {
 		{"/workspace2/x", "", false},
 		{"", "", false},
 		{"a\x00b", "", false},
+		{"a\nb", "", false},
+		{"a\rb", "", false},
 		{"a//b", "/workspace/a//b", true},
 	} {
 		got, err := Confine(tc.in)
@@ -706,8 +984,7 @@ func TestConfine(t *testing.T) {
 
 func TestLimitedWriter(t *testing.T) {
 	var b strings.Builder
-	var lw limitedWriter
-	lw = limitedWriter{w: &b, max: 5}
+	lw := &limitedWriter{w: &b, max: 5}
 	n, err := lw.Write([]byte("abcdefgh"))
 	if err != nil || n != 8 {
 		t.Fatalf("Write = %d, %v", n, err)
@@ -716,9 +993,27 @@ func TestLimitedWriter(t *testing.T) {
 		t.Fatalf("bounded write = %q, truncated %v", b.String(), lw.truncated)
 	}
 	b.Reset()
-	lw = limitedWriter{w: &b, max: 100, maxLines: 2}
+	lw = &limitedWriter{w: &b, max: 100, maxLines: 2}
 	_, _ = lw.Write([]byte("a\nb\nc\nd\n"))
 	if b.String() != "a\nb\n" || !lw.truncated {
 		t.Fatalf("bounded lines = %q, truncated %v", b.String(), lw.truncated)
+	}
+	b.Reset()
+	lw = &limitedWriter{w: &b, max: 100, maxLines: 2}
+	_, _ = lw.Write([]byte("a\nb\nc"))
+	if b.String() != "a\nb\n" || !lw.truncated {
+		t.Fatalf("trailing partial line = %q, truncated %v", b.String(), lw.truncated)
+	}
+	b.Reset()
+	lw = &limitedWriter{w: &b, max: 100}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_, _ = lw.Write([]byte("0123456789abcdef"))
+		})
+	}
+	wg.Wait()
+	if !lw.truncated || len(b.String()) != 100 {
+		t.Fatalf("concurrent limitedWriter = len %d, truncated %v", len(b.String()), lw.truncated)
 	}
 }
