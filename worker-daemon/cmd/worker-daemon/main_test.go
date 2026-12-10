@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 )
 
 // Scenario: Version. An operator runs `worker-daemon version`; it
@@ -21,6 +23,44 @@ func TestVersion(t *testing.T) {
 	}
 	if !strings.Contains(got, "worker API protocol 1\n") {
 		t.Errorf("output %q does not name protocol 1", got)
+	}
+}
+
+// TestLoadConfigEnablesHatchetFromTheHostsToken checks that an operator's
+// configuration with no Hatchet block keeps Sortie polling alone, and that a
+// host-prepared token file enables the worker without a configuration change.
+func TestLoadConfigEnablesHatchetFromTheHostsToken(t *testing.T) {
+	old := daemon.HatchetTokenFilePath()
+	t.Cleanup(func() { daemon.SetHatchetTokenFile(old) })
+	daemon.SetHatchetTokenFile(filepath.Join(t.TempDir(), "absent"))
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	doc := `{"worker_id":"taichi","deploy_env":"prod","control_plane":{"url":"https://pomerium.example"},
+		"reserve":{"mem_gib":16},"floor":{"disk_gib":50},"state_dir":"` + dir + `"}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hatchet != nil {
+		t.Fatalf("a host with no Hatchet token leaves Hatchet unset: %+v", cfg.Hatchet)
+	}
+
+	token := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(token, []byte("token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	daemon.SetHatchetTokenFile(token)
+	cfg, err = loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hatchet == nil || cfg.Hatchet.TokenFile != token {
+		t.Fatalf("a prepared token enables the worker with that file: %+v", cfg.Hatchet)
 	}
 }
 
