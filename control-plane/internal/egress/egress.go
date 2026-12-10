@@ -68,6 +68,10 @@ type Config struct {
 	// token/USD spend, enforce hard quotas and runaway circuit-breakers,
 	// export OTLP telemetry, and serve authenticated usage/override APIs.
 	LLMMetering *LLMMetering
+	// LLMGateway, when set, is the declarative gateway's config: the logical
+	// model aliases GET /v1/llm/models serves and the named upstream backends
+	// they resolve to. Nil keeps the gate as it was, serving no catalog.
+	LLMGateway *LLMGatewayConfig
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -172,6 +176,10 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		}
 		g.meter = m
 	}
+	if cfg.LLMGateway == nil && cfg.LLMMetering != nil {
+		cfg.LLMGateway = cfg.LLMMetering.Gateway
+	}
+	g.cfg.LLMGateway = cfg.LLMGateway
 	return g, nil
 }
 
@@ -239,6 +247,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodConnect && r.URL.Path == BudgetOverridePath {
 		g.serveBudgetOverride(w, r)
+		return
+	}
+	if r.Method != http.MethodConnect && r.URL.Path == GatewayPath {
+		g.serveGatewayModels(w, r)
 		return
 	}
 	if r.Method != http.MethodConnect {

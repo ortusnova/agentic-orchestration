@@ -56,6 +56,10 @@ type LLMMetering struct {
 	// Limits configures per-job and per-workstream soft/hard caps and
 	// runaway-loop thresholds.
 	Limits QuotaLimits
+	// Gateway, when set, is the declarative gateway config the MITM path
+	// resolves model aliases against, failing closed on any other. Nil
+	// leaves the tunnel's requests as they were.
+	Gateway *LLMGatewayConfig
 	// Now optionally overrides the clock for deterministic tests.
 	Now func() time.Time
 }
@@ -382,6 +386,24 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 	reqModel, preparedBody := prepareLLMRequest(targetHost, r.URL.Path, bodyBytes)
 	reqHash := hashPromptRequest(r.Method, r.URL.Path, bodyBytes)
 
+	// Fail closed on any undeclared alias or raw upstream model ID BEFORE
+	// dialing nono, when the gateway's aliases are configured; a declared
+	// alias's model is rewritten to its first target's upstream model ID.
+	if g.cfg.LLMGateway != nil && isGatewayModelRequest(r, bodyBytes) {
+		alias, target, ok := g.gatewayRefusal(w, r, reqModel)
+		if !ok {
+			return
+		}
+		rewritten, err := g.rewriteGatewayTarget(alias, target, targetHost, bodyBytes)
+		if err != nil {
+			writeGatewayError(w, err)
+			return
+		}
+		bodyBytes = rewritten
+		preparedBody = bodyBytes
+		reqHash = hashPromptRequest(r.Method, r.URL.Path, bodyBytes)
+	}
+
 	// Fail-closed quota & runaway watchdog check BEFORE dialing nono.
 	if breach := g.meter.store.checkAndTrack(grant, reqHash); breach != nil {
 		end := time.Now().UTC()
@@ -535,6 +557,63 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 			slog.Int64("cache_write_tokens", parsed.usage.CacheWriteTokens),
 			slog.Float64("cost_usd", costUSD),
 		)...)
+}
+
+// gatewayModelEndpoints are the request paths that name a model the gateway
+// resolves against its aliases.
+var gatewayModelEndpoints = []string{"/chat/completions", "/responses"}
+
+// rewriteGatewayTarget rewrites body's model to the alias's first target's
+// upstream model ID, after checking the CONNECT reached the target's own
+// backend host: a target on another host (another backend, or direct) is a
+// routing cp-egress does not do, so the gateway refuses it with a 400 before
+// dialing anything rather than send it to the wrong upstream.
+func (g *Gate) rewriteGatewayTarget(alias *GatewayAlias, target *GatewayTarget, targetHost string, body []byte) ([]byte, error) {
+	if target == nil {
+		return body, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "model_not_found", Message: "the gateway resolved no target"}
+	}
+	be, ok := g.cfg.LLMGateway.Lookup(target.Backend)
+	if !ok {
+		return body, &GatewayError{
+			Status:  http.StatusInternalServerError,
+			Type:    "server_error",
+			Message: fmt.Sprintf("the alias %q names the undefined backend %q", alias.Name, target.Backend),
+		}
+	}
+	u, err := url.Parse(be.BaseURL)
+	if err != nil || !sameGatewayHost(u.Hostname(), targetHost) {
+		return body, &GatewayError{
+			Status:  http.StatusBadRequest,
+			Type:    "invalid_request_error",
+			Code:    "unsupported_route",
+			Message: (&gatewayAliasReroute{Alias: alias.Name, Target: *target, Host: targetHost}).Error(),
+		}
+	}
+	out, err := rewriteGatewayModel(body, target.Model)
+	if err != nil {
+		return body, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()}
+	}
+	return out, nil
+}
+
+// sameGatewayHost reports whether an upstream host names the same host as the
+// gateway's CONNECT reached, case-insensitively.
+func sameGatewayHost(a, b string) bool {
+	return a != "" && strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
+}
+
+// isGatewayModelRequest reports whether r is a request whose model the gateway
+// resolves: a POST to a completions or responses path with a JSON body.
+func isGatewayModelRequest(r *http.Request, body []byte) bool {
+	if r.Method != http.MethodPost || len(body) == 0 {
+		return false
+	}
+	for _, ep := range gatewayModelEndpoints {
+		if strings.HasSuffix(r.URL.Path, ep) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeBreachResponse(w http.ResponseWriter, b *Breach) {
