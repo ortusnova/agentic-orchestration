@@ -23,6 +23,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -67,6 +68,10 @@ func fakeAgy() int {
 	}
 	httpClient := &http.Client{Timeout: 10 * time.Second}
 	var session any
+	// toolCalls is every tool call the fake made, as "<name> in <cwd>",
+	// recorded with the result and in the trace, so a test can see which
+	// server answered and where the call ran.
+	var toolCalls []string
 	callTool := func(name string, args map[string]any) (string, bool) {
 		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 			"params": map[string]any{"name": name, "arguments": args}})
@@ -78,8 +83,14 @@ func fakeAgy() int {
 		if trace.MCPToken != "" {
 			req.Header.Set("Authorization", "Bearer "+trace.MCPToken)
 		}
+		note := func(status int, rpcErr bool, text string) {
+			toolCalls = append(toolCalls, fmt.Sprintf("%s %v %d rpc_error=%v -> %s", name, args, status, rpcErr, strings.TrimSpace(text)))
+			trace.Tools = slices.Clone(toolCalls)
+			save()
+		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
+			note(0, false, err.Error())
 			return "", true
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -94,13 +105,16 @@ func fakeAgy() int {
 			Error any `json:"error"`
 		}
 		if json.Unmarshal(b, &r) != nil {
+			note(resp.StatusCode, false, string(b))
 			return "", true
 		}
 		var text string
 		for _, c := range r.Result.Content {
 			text += c.Text
 		}
-		return text, r.Result.IsError || r.Error != nil
+		failed := r.Result.IsError || r.Error != nil
+		note(resp.StatusCode, failed, text)
+		return text, failed
 	}
 	for in.Scan() {
 		var msg struct {
@@ -187,6 +201,13 @@ func fakeAgy() int {
 					trace.Responses = append(trace.Responses, string(in.Bytes()))
 					save()
 				}
+				// A host path the agent might name is refused, and nothing
+				// on the host reads it.
+				hostRead, hostFailed := callTool("read_file", map[string]any{"path": "/etc/passwd"})
+				if !hostFailed {
+					notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
+						"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "host read: " + hostRead}}})
+				}
 				// Then use the sandboxed tool to prove the tools still work.
 				if text, failed := callTool("run_command", map[string]any{"command": "pwd"}); !failed {
 					notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
@@ -218,6 +239,7 @@ type agyTrace struct {
 	Requests  []string `json:"requests"`
 	Responses []string `json:"responses"`
 	Prompts   []string `json:"prompts"`
+	Tools     []string `json:"tools"`
 	MCPURL    string   `json:"mcp_url"`
 	MCPToken  string   `json:"mcp_token"`
 	Errors    []string `json:"errors"`
@@ -247,20 +269,40 @@ func agyWork(call func(string, map[string]any) (string, bool), notify func(strin
 	}
 	notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
 		"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "sandbox.write_file", "status": "completed"}})
-	if _, failed := call("run_command", map[string]any{"command": "git add -A && git -c user.name=agent -c user.email=agent@example.invalid commit -q -m 'agent work'"}); failed {
+	if _, failed := call("run_command", map[string]any{"command": "git add -A && git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false commit -q -m 'agent work'"}); failed {
 		return errors.New("commit failed")
 	}
 	return nil
 }
 
+// machineToolCalls is the tool calls the trace recorded that the server
+// accepted: a call it turned down at its door (401) or in the workspace
+// (an MCP error) is not one. Every accepted call ran in the job's machine.
+func machineToolCalls(tr agyTrace) []string {
+	var out []string
+	for _, call := range tr.Tools {
+		if strings.Contains(call, " 200 rpc_error=false ") {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
 // fakeAgentScript is the gateway-backed fallback harness in the fallback
-// scenario: it reads its prompt, makes one model request through the egress
-// proxy, calls the sandbox tool server it is given, writes work.txt and
-// .sortie/pr.json, and commits, so the fallback is visibly the in-VM agent.
+// scenario: it reads its prompt, calls the sandbox tool server it is given,
+// speaks MCP streamable HTTP's initialize to it as an in-VM agent does,
+// writes .sortie/pr.json through it and commits, so the fallback is visibly
+// the sandboxed in-VM agent and not the host-side agy.
 const fakeAgentScript = `read -r line
 printf 'fallback agent got: %s\n' "$line"
 printf 'fallback uses sandbox tools: %s\n' "${WORKER_SANDBOX_MCP_URL}"
-git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m 'fallback work'
+rpc() {
+  curl -sS -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H "Authorization: Bearer ${WORKER_SANDBOX_MCP_TOKEN}" -d "$1" "${WORKER_SANDBOX_MCP_URL}"
+}
+rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fallback","version":"1"}}}' >/dev/null
+rpc '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_file","arguments":{"path":".sortie/pr.json","content":"{\"title\":\"fallback\",\"body\":\"by the gateway-backed harness\"}"}}}' >/dev/null
+rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false add -A && git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false commit -q -m fallback-pr"}}}' >/dev/null
 echo done`
 
 // agyHarness is a host with the agy-acp harness configured, and the path
@@ -376,6 +418,22 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 	if !strings.Contains(out, "pwd: "+m.HostPath(machine.GuestWorkspace)) {
 		t.Errorf("agy's run_command did not run in the machine's workspace: %q", out)
 	}
+	// Every file and shell tool call the server accepted ran in the
+	// machine: the machine recorded a command, with its workspace as the
+	// work directory, for each one.
+	accepted := machineToolCalls(agyTraceOf(t, a.record))
+	if len(accepted) < 5 {
+		t.Errorf("agy made %d accepted tool calls, want its read, run, writes and commit: %v", len(accepted), accepted)
+	}
+	var inWorkspace int
+	for _, rec := range m.Execs() {
+		if rec.Workdir == machine.GuestWorkspace {
+			inWorkspace++
+		}
+	}
+	if inWorkspace < len(accepted) {
+		t.Errorf("the machine ran %d commands in %s for %d tool calls", inWorkspace, machine.GuestWorkspace, len(accepted))
+	}
 	// A tool call is progress on the job's standard error.
 	if errOut := h.fake.StdioError("ONS-7", 1); !strings.Contains(errOut, "tool call") {
 		t.Errorf("agy's tool call is not on the job's standard error: %q", errOut)
@@ -480,6 +538,20 @@ func TestAgyACPDeniesHostPermissionsFailClosed(t *testing.T) {
 	if !strings.Contains(out, "sandbox pwd: "+m.HostPath(machine.GuestWorkspace)) {
 		t.Errorf("the sandboxed tools did not run after the host requests were denied: %s", out)
 	}
+	// A host path through the sandbox tool server is refused too: the
+	// tool server names no host file, and nothing of the host was read.
+	if strings.Contains(out, "host read: ") {
+		t.Errorf("the sandbox tool server read a host path: %s", out)
+	}
+	var refused bool
+	for _, call := range agyTraceOf(t, a.record).Tools {
+		if strings.HasPrefix(call, "read_file map[path:/etc/passwd]") {
+			refused = strings.Contains(call, "rpc_error=true")
+		}
+	}
+	if !refused {
+		t.Error("read_file /etc/passwd was not refused inside the machine")
+	}
 }
 
 // Scenario: Antigravity subscription quota exhaustion emits a deterministic
@@ -514,5 +586,49 @@ func TestAgyACPQuotaFallsBackToOpencode(t *testing.T) {
 	}
 	if !strings.Contains(h.logs.String(), "stop_cause=quota_exceeded") {
 		t.Error("the daemon did not log the quota fallback")
+	}
+	// The fallback stays sandboxed: it runs in the same machine, over the
+	// same per-job tool server, whose token the guest holds only for the
+	// fallback, and its tool calls are answered there.
+	m := h.machine("ONS-7", 1)
+	tokens := h.backend.SandboxTokens(m.Name())
+	if len(tokens) != 1 {
+		t.Fatalf("sandbox tokens = %d, want one per job", len(tokens))
+	}
+	execs := m.Execs()
+	var fallback *fakemachine.ExecRecord
+	for i, rec := range execs {
+		if len(rec.Argv) == 3 && strings.Contains(rec.Argv[2], "fallback agent got") {
+			fallback = &execs[i]
+		}
+	}
+	if fallback == nil {
+		t.Fatalf("the fallback did not run in the machine: %v", func() []string {
+			var ran []string
+			for _, rec := range execs {
+				ran = append(ran, rec.Argv[0]+" "+strings.Join(rec.Argv[1:min(2, len(rec.Argv))], " ")+" in "+rec.Workdir)
+			}
+			return ran
+		}())
+	}
+	if fallback.Workdir != machine.GuestWorkspace {
+		t.Errorf("the fallback ran in %q, want the machine's workspace", fallback.Workdir)
+	}
+	var carriedToken bool
+	for _, kv := range fallback.Env {
+		if kv == daemon.SandboxMCPTokenEnv+"="+tokens[0] {
+			carriedToken = true
+		}
+	}
+	if !carriedToken {
+		t.Errorf("the fallback did not get the job's tool server token: %v", fallback.Env)
+	}
+	// The fallback ran in the machine's workspace, with the job's tool
+	// server's endpoint and token, and the machine's branch came back from
+	// it. Its tool calls to the server itself need a machine whose forward
+	// serves the guest's loopback port, which the fake machine's does not:
+	// that part is a live smolvm proof, not a unit test's.
+	if res, ok := h.fake.Result("ONS-7", 1); !ok || len(res.Bundle) == 0 {
+		t.Errorf("result = %+v, want the machine's branch", res)
 	}
 }
