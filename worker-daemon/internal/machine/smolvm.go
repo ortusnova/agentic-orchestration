@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"maps"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +33,44 @@ type Smolvm struct {
 	// commands after a start.
 	ReadyTries int
 	ReadyWait  time.Duration
+	// Cgroup, when non-nil, configures the Linux cgroup v2 back-seat slice
+	// for sandboxes started by this backend (overridden by Spec.Cgroup).
+	Cgroup *Cgroup
+	// Log receives warnings when cgroup v2 delegation degrades gracefully.
+	Log *slog.Logger
+
+	// Optional overrides for unit testing the Linux back-seat launcher.
+	CgroupRoot        string
+	SystemdRun        string
+	DisableSystemdRun bool
+	IsCgroupV2        func(string) bool
+	MemTotal          func() uint64
+}
+
+func (s *Smolvm) logger() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
+func (s *Smolvm) cgroupRootPath() string {
+	if s.CgroupRoot != "" {
+		return s.CgroupRoot
+	}
+	return "/sys/fs/cgroup"
+}
+
+func (s *Smolvm) effectiveCgroup(spec Spec) *Cgroup {
+	if spec.Cgroup != nil {
+		cp := spec.Cgroup.normalized()
+		return &cp
+	}
+	if s.Cgroup != nil {
+		cp := s.Cgroup.normalized()
+		return &cp
+	}
+	return nil
 }
 
 // Name implements [Backend].
@@ -258,15 +300,32 @@ func (s *Smolvm) Create(ctx context.Context, spec Spec) (Machine, error) {
 	if err := s.run(ctx, spec.HostEnv, args); err != nil {
 		return nil, err
 	}
-	m := &smolvmMachine{s: s, name: spec.Name, env: spec.HostEnv, addrs: map[string]string{}}
+	m := &smolvmMachine{
+		s:        s,
+		name:     spec.Name,
+		env:      spec.HostEnv,
+		addrs:    map[string]string{},
+		shareDir: spec.Share,
+	}
 	fail := func(err error) (Machine, error) {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
 		_ = m.Delete(dctx)
 		return nil, err
 	}
-	if err := s.run(ctx, m.env, machineArgs("start", "--name", spec.Name)); err != nil {
-		return fail(err)
+	startArgs := machineArgs("start", "--name", spec.Name)
+	if cg := s.effectiveCgroup(spec); cg != nil {
+		m.cgroupSlice = cg.Slice
+		cgDir, ownDir, err := s.runInBackseat(ctx, m.env, startArgs, spec.Name, *cg)
+		m.cgroupDir = cgDir
+		m.ownCgroupDir = ownDir
+		if err != nil {
+			return fail(err)
+		}
+	} else {
+		if err := s.run(ctx, m.env, startArgs); err != nil {
+			return fail(err)
+		}
 	}
 	if err := s.waitReady(ctx, m); err != nil {
 		return fail(err)
@@ -292,7 +351,17 @@ func (s *Smolvm) Reopen(ctx context.Context, spec Spec) (Machine, error) {
 		if l.Name != spec.Name {
 			continue
 		}
-		m := &smolvmMachine{s: s, name: spec.Name, env: spec.HostEnv, addrs: map[string]string{}}
+		m := &smolvmMachine{
+			s:        s,
+			name:     spec.Name,
+			env:      spec.HostEnv,
+			addrs:    map[string]string{},
+			shareDir: spec.Share,
+		}
+		if cg := s.effectiveCgroup(spec); cg != nil {
+			m.cgroupSlice = cg.Slice
+			m.cgroupDir = resolveMachineCgroupDir(s.cgroupRootPath(), cg.Slice, CgroupScopeUnit(spec.Name))
+		}
 		for _, f := range spec.Forwards {
 			m.addrs[f.Name] = net.JoinHostPort("127.0.0.1", strconv.Itoa(f.GuestPort))
 		}
@@ -329,15 +398,110 @@ func (s *Smolvm) waitReady(ctx context.Context, m *smolvmMachine) error {
 }
 
 type smolvmMachine struct {
-	s     *Smolvm
-	name  string
-	env   []string
-	addrs map[string]string
+	s            *Smolvm
+	name         string
+	env          []string
+	addrs        map[string]string
+	shareDir     string
+	cgroupSlice  string
+	cgroupDir    string
+	ownCgroupDir bool
+
+	mu           sync.Mutex
+	prevCPUTotal time.Duration
+	prevSampleAt time.Time
+	hasPrevCPU   bool
+	peakCPU      float64
+	peakMem      uint64
+	peakDisk     uint64
 }
+
+var _ ResourceMeter = (*smolvmMachine)(nil)
 
 func (m *smolvmMachine) Name() string { return m.name }
 
 func (m *smolvmMachine) GuestAddr(forward string) string { return m.addrs[forward] }
+
+// ResourceStats implements [ResourceMeter] by reading live RSS, memory.peak,
+// CPU usage from the machine's cgroup v2 directory (when present) and disk
+// usage from its share directory.
+func (m *smolvmMachine) ResourceStats(_ context.Context) (ResourceStats, error) {
+	m.mu.Lock()
+	dir := m.cgroupDir
+	slice := m.cgroupSlice
+	m.mu.Unlock()
+
+	if dir == "" && slice != "" {
+		dir = resolveMachineCgroupDir(m.s.cgroupRootPath(), slice, CgroupScopeUnit(m.name))
+		if dir != "" {
+			m.mu.Lock()
+			if m.cgroupDir == "" {
+				m.cgroupDir = dir
+			}
+			m.mu.Unlock()
+		}
+	}
+
+	rssBytes, peakMemBytes, cpuTotal, cgOK := readCgroupResourceStats(dir)
+	diskBytes := dirDiskUsage(m.shareDir)
+	now := time.Now()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var cpuRate float64
+	if cgOK {
+		if m.hasPrevCPU && now.After(m.prevSampleAt) && cpuTotal >= m.prevCPUTotal {
+			dt := now.Sub(m.prevSampleAt).Seconds()
+			if dt > 0 {
+				cpuRate = (cpuTotal - m.prevCPUTotal).Seconds() / dt
+			}
+		}
+		m.prevCPUTotal = cpuTotal
+		m.prevSampleAt = now
+		m.hasPrevCPU = true
+	}
+	if cpuRate > m.peakCPU {
+		m.peakCPU = cpuRate
+	}
+	if rssBytes > m.peakMem {
+		m.peakMem = rssBytes
+	}
+	if peakMemBytes > m.peakMem {
+		m.peakMem = peakMemBytes
+	}
+	if diskBytes > m.peakDisk {
+		m.peakDisk = diskBytes
+	}
+	return ResourceStats{
+		RSSBytes:      rssBytes,
+		PeakMemBytes:  m.peakMem,
+		CPUUsage:      cpuRate,
+		CPUPeak:       m.peakCPU,
+		CPUUsageTotal: cpuTotal,
+		DiskBytes:     diskBytes,
+		PeakDiskBytes: m.peakDisk,
+	}, nil
+}
+
+func dirDiskUsage(root string) uint64 {
+	if root == "" {
+		return 0
+	}
+	var total uint64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			if size := info.Size(); size > 0 {
+				total += uint64(size)
+			}
+		}
+		return nil
+	})
+	return total
+}
 
 func (m *smolvmMachine) Exec(ctx context.Context, e Exec) (int, error) {
 	cmd := exec.CommandContext(ctx, m.s.Binary, ExecArgs(m.name, e)...) // #nosec G204 -- argv, no shell
@@ -377,5 +541,9 @@ func (m *smolvmMachine) Stop(ctx context.Context) error {
 }
 
 func (m *smolvmMachine) Delete(ctx context.Context) error {
-	return m.s.run(ctx, m.env, machineArgs("delete", "-f", "--name", m.name))
+	err := m.s.run(ctx, m.env, machineArgs("delete", "-f", "--name", m.name))
+	if m.ownCgroupDir {
+		cleanupCgroupDir(m.cgroupDir)
+	}
+	return err
 }

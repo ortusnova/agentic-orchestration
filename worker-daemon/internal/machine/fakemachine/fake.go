@@ -38,6 +38,29 @@ type Backend struct {
 	// host-side tool server that is not given to the guest was started
 	// with; a test reads them to prove the guest never holds one.
 	sandboxTokens map[string][]string
+	// stats holds per-machine ResourceStats configured before or during a run.
+	stats map[string]machine.ResourceStats
+}
+
+// SetResourceStats configures the live and peak ResourceStats reported by
+// the machine named name (whether already created or created later).
+func (b *Backend) SetResourceStats(name string, stats machine.ResourceStats) {
+	b.mu.Lock()
+	if b.stats == nil {
+		b.stats = map[string]machine.ResourceStats{}
+	}
+	b.stats[name] = stats
+	var target *Machine
+	for _, m := range b.machines {
+		if m.spec.Name == name {
+			target = m
+			break
+		}
+	}
+	b.mu.Unlock()
+	if target != nil {
+		target.SetResourceStats(stats)
+	}
 }
 
 // RecordSandboxToken records that the host-side tool server of the
@@ -165,6 +188,9 @@ func (b *Backend) Create(_ context.Context, spec machine.Spec) (machine.Machine,
 		go serveForward(ln, f.HostSocket)
 	}
 	b.mu.Lock()
+	if preset, ok := b.stats[spec.Name]; ok {
+		m.stats = preset
+	}
 	b.machines = append(b.machines, m)
 	b.mu.Unlock()
 	return m, nil
@@ -214,6 +240,34 @@ type Machine struct {
 	execs     []ExecRecord
 	stoppedAt time.Time
 	deleted   bool
+	stats     machine.ResourceStats
+	statsErr  error
+}
+
+var _ machine.ResourceMeter = (*Machine)(nil)
+
+// SetResourceStats sets the live and peak resource stats reported by this machine.
+func (m *Machine) SetResourceStats(stats machine.ResourceStats) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stats = stats
+}
+
+// SetResourceStatsError configures an error returned by ResourceStats.
+func (m *Machine) SetResourceStatsError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.statsErr = err
+}
+
+// ResourceStats implements [machine.ResourceMeter].
+func (m *Machine) ResourceStats(context.Context) (machine.ResourceStats, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.statsErr != nil {
+		return machine.ResourceStats{}, m.statsErr
+	}
+	return m.stats, nil
 }
 
 // Spec returns the spec the machine was created with.
