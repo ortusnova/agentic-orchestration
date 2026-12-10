@@ -109,14 +109,14 @@ func (p *brokerProcess) prompt(t *testing.T, id int, text string) []string {
 	}
 }
 
-// terminate sends SIGTERM, as a worker losing its run would, and returns
-// the exit code.
-func (p *brokerProcess) terminate(t *testing.T) int {
+// terminate sends SIGTERM, as a worker losing its run would, and waits for
+// the broker to exit.
+func (p *brokerProcess) terminate(t *testing.T) {
 	t.Helper()
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	return p.exitCode(t)
+	p.exitCode(t)
 }
 
 // waitTranscript waits until the central transcript matches.
@@ -202,7 +202,7 @@ func TestResume_TwoWorkersHandOffThroughTheCentralStore(t *testing.T) {
 	waitTranscript(t, central.transcripts, func(s transcript.Session) bool {
 		return s.Metadata.LastWorkerID == "worker-b" && len(s.Events) > 0
 	})
-	if got := readResumeFile(t, workB, "feature.txt"); got != "committed step 1\nwip edit from worker A\n" {
+	if got := readResumeFile(t, workB); got != "committed step 1\nwip edit from worker A\n" {
 		t.Fatalf("worker-b workspace = %q, want worker A's edits", got)
 	}
 	pB.openSession(t)
@@ -272,4 +272,98 @@ func eventsOf(s transcript.Session) []string {
 		out[i] = fmt.Sprintf("%s@%s", ev.Kind, ev.WorkerID)
 	}
 	return out
+}
+
+// TestResume_WorkerBLoadsTheSessionUnderItsOwnID runs the story's other
+// rehydration path through the broker binary: worker A checkpoints, and
+// worker B restores the workspace and resumes with the agent's own
+// session/load, whose session ID survives onto the new host.
+func TestResume_WorkerBLoadsTheSessionUnderItsOwnID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix sockets, signals, and process groups")
+	}
+	url, central, closeFn := startCentral(t)
+	defer closeFn()
+	tokenFile := writeTokenFile(t, shortTempDir(t), "central-token")
+	storeFlags := []string{
+		"-transcript-store", url, "-snapshot-store", url, "-resume-token-file", tokenFile,
+		"-resume-workstream", "ws-e2e", "-resume-session", "sess-e2e",
+	}
+
+	// Worker A records a turn and is interrupted.
+	workA := initResumeRepo(t)
+	pA := resumedAgent(t, shortTempDir(t), workA, append([]string{
+		"-resume-worker", "worker-a", "-resume-harness", "acp_session_load",
+	}, storeFlags...))
+	pA.openSession(t)
+	if echo := pA.prompt(t, 3, "work on feature.txt"); len(echo) != 1 || echo[0] != "work on feature.txt" {
+		t.Fatalf("worker-a turn echoed %q", echo)
+	}
+	waitTranscript(t, central.transcripts, func(s transcript.Session) bool {
+		for _, ev := range s.Events {
+			if ev.Kind == transcript.KindStop {
+				return true
+			}
+		}
+		return false
+	})
+	makeEdits(t, workA)
+	pA.terminate(t)
+	sess := waitTranscript(t, central.transcripts, func(s transcript.Session) bool {
+		seenStop, ref := false, ""
+		for _, ev := range s.Events {
+			if ev.Kind == transcript.KindStop {
+				seenStop = true
+			}
+			if ev.Kind == transcript.KindCheckpointInterrupted {
+				if i := strings.Index(ev.Summary, crossHostResumeRefPrefix); i >= 0 {
+					ref = strings.Fields(ev.Summary[i:])[0]
+				}
+			}
+		}
+		return seenStop && ref != "" && s.Metadata.WorkspaceSnapshotRef == ref
+	})
+	ref := sess.Metadata.WorkspaceSnapshotRef
+
+	// Worker B has none of worker A's disk: it starts in the empty directory
+	// the restore fills.
+	if err := os.RemoveAll(workA); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(shortTempDir(t), "worker-b")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pB := resumedAgent(t, shortTempDir(t), parent, append([]string{
+		"-resume-worker", "worker-b",
+		"-resume-harness", "acp_session_load",
+		"-resume-snapshot", ref,
+	}, storeFlags...))
+	waitTranscript(t, central.transcripts, func(s transcript.Session) bool {
+		for _, ev := range s.Events {
+			if strings.Contains(ev.Summary, "rehydrated from worker-a onto worker-b") {
+				return true
+			}
+		}
+		return false
+	})
+	if got := readResumeFile(t, parent); got != "committed step 1\nwip edit from worker A\n" {
+		t.Fatalf("worker-b workspace = %q, want worker A's edits", got)
+	}
+	pB.openSession(t)
+	// The agent loads the session under its own ID, so the driver's prompt
+	// arrives unchanged: no handoff context is replayed.
+	if echo := pB.prompt(t, 4, "continue where worker A stopped"); len(echo) != 1 || echo[0] != "continue where worker A stopped" {
+		t.Fatalf("worker-b first prompt echoed %q, want the driver's text alone", echo)
+	}
+	_ = pB.stdin.Close()
+	waitTranscript(t, central.transcripts, func(s transcript.Session) bool {
+		for _, ev := range s.Events {
+			if ev.Kind == transcript.KindPrompt && ev.WorkerID == "worker-b" {
+				return true
+			}
+		}
+		return false
+	})
+	_ = pB.exitCode(t)
 }

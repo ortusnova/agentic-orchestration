@@ -135,6 +135,10 @@ func fakeAgent(args []string) int {
 	}
 }
 
+// crossHostResumeRefPrefix is where the resume end-to-end tests' snapshots
+// live: workstream ws-e2e, session sess-e2e.
+const crossHostResumeRefPrefix = "ws-e2e/sess-e2e/"
+
 // customReply is deliberately formatted the way no JSON encoder would
 // write it, so a re-encoded copy cannot pass for the original.
 const customReply = `{ "id" : 9,  "result":{"z":1,"a":[ 2 ]}, "jsonrpc":"2.0" }` + "\n"

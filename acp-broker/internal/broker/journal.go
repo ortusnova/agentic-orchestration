@@ -435,6 +435,23 @@ func (j *Journal) recordPrompt(blocks []string) {
 	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(text[0]), Payload: payload})
 }
 
+// recordDecision appends the answer to a permission request the agent
+// raised, which is the key decision the session made. A cancelled answer is
+// reported as such: it is not a decision the agent may rely on after a
+// handoff.
+func (j *Journal) recordDecision(subject string, outcome map[string]string, why string) {
+	if j == nil {
+		return
+	}
+	decision := outcome["outcome"]
+	if decision == "" {
+		decision = "forwarded"
+	}
+	summary := fmt.Sprintf("%s: %s (%s)", cmp.Or(strings.TrimSpace(subject), "permission request"), decision, why)
+	payload, _ := json.Marshal(map[string]any{"subject": subject, "outcome": decision, "why": why})
+	j.record(transcript.Event{Kind: transcript.KindDecision, Summary: clip(summary), Payload: payload})
+}
+
 // recordStop appends the end of a turn the driver or a human ran.
 func (j *Journal) recordStop(result []byte) {
 	var res struct {

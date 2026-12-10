@@ -818,6 +818,7 @@ func (b *Broker) forwardPermission(key, why string, toDriver func([]byte)) {
 	}
 	b.dropPermission(key, p)
 	toDriver(p.line)
+	b.cfg.Journal.recordDecision(p.params.ToolCall.Title, nil, "forwarded to driver: "+why)
 	b.broadcast(Event{Type: "permission_resolved", ID: key, Message: "forwarded to driver: " + why})
 }
 
@@ -830,6 +831,7 @@ func (b *Broker) answerPermission(key string, outcome map[string]string, why str
 	b.dropPermission(key, p)
 	result, _ := json.Marshal(map[string]any{"outcome": outcome})
 	toAgent(encode(message{ID: json.RawMessage(key), Result: result}))
+	b.cfg.Journal.recordDecision(p.params.ToolCall.Title, outcome, why)
 	b.broadcast(Event{Type: "permission_resolved", ID: key, Message: why})
 }
 

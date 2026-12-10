@@ -311,7 +311,7 @@ func TestOpenResumption_WorkerAStoresWorkerBRestoresViaSessionLoad(t *testing.T)
 	if b.harness.handoffPrompt() != "" {
 		t.Fatalf("a session/load resume carries a handoff prompt: %q", b.harness.handoffPrompt())
 	}
-	if got := readResumeFile(t, workB, "feature.txt"); got != "committed step 1\nwip edit from worker A\n" {
+	if got := readResumeFile(t, workB); got != "committed step 1\nwip edit from worker A\n" {
 		t.Fatalf("worker-b workspace = %q, want worker A's committed and uncommitted work", got)
 	}
 	b.close(false)
@@ -385,7 +385,7 @@ func TestOpenResumption_WorkerBReplaysTheCanonicalHandoff(t *testing.T) {
 			t.Errorf("handoff prompt missing %q:\n%s", want, handoff)
 		}
 	}
-	if got := readResumeFile(t, workB, "feature.txt"); got != "committed step 1\nwip edit from worker A\n" {
+	if got := readResumeFile(t, workB); got != "committed step 1\nwip edit from worker A\n" {
 		t.Fatalf("worker-b workspace = %q", got)
 	}
 	b.close(false)
@@ -439,10 +439,10 @@ func runResumeGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// readResumeFile reads a file of a restored workspace.
-func readResumeFile(t *testing.T, dir, name string) string {
+// readResumeFile reads the feature file of a restored workspace.
+func readResumeFile(t *testing.T, dir string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(dir, name))
+	data, err := os.ReadFile(filepath.Join(dir, "feature.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}

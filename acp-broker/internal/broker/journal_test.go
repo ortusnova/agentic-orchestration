@@ -195,6 +195,7 @@ func TestJournal_RecordsSessionMetadataAsTheAgentReports(t *testing.T) {
 	t.Parallel()
 
 	journal, store := testJournal(t)
+	t.Cleanup(func() { journal.Close(context.Background(), false) })
 	driverInR, driverInW := io.Pipe()
 	driverOutR, driverOutW := io.Pipe()
 	agentInR, agentInW := io.Pipe()
@@ -386,6 +387,67 @@ func TestJournal_OutsideGitRecordsTheSessionWithoutCheckpoints(t *testing.T) {
 	}
 	if got.Metadata.WorkspaceSnapshotRef != "" {
 		t.Fatalf("a session outside Git recorded a checkpoint: %+v", got.Metadata)
+	}
+}
+
+func TestJournal_RecordsADecisionTheSessionMade(t *testing.T) {
+	t.Parallel()
+
+	journal, store := testJournal(t)
+	t.Cleanup(func() { journal.Close(context.Background(), false) })
+	s := startBroker(t, broker.Config{Journal: journal})
+	initialize(t, s, false)
+	startDriverTurn(t, s, 2)
+	s.agent.send(permissionRequest("p1"))
+	s.b.Do(broker.Command{Op: "permit", ID: "p1", Option: "allow-once"})
+	s.agent.nextWhere(func(m map[string]any) bool { return m["id"] == "p1" })
+	s.agent.send(endTurn(2))
+	s.driver.next()
+
+	got := loaded(t, store, 1)
+	var decision *transcript.Event
+	for i := range got.Events {
+		if got.Events[i].Kind == transcript.KindDecision {
+			decision = &got.Events[i]
+		}
+	}
+	if decision == nil {
+		t.Fatalf("events = %v, want a recorded decision", kinds(got))
+	}
+	if !strings.Contains(decision.Summary, "Write progress.txt") || !strings.Contains(decision.Summary, "selected") {
+		t.Fatalf("decision = %q, want the tool the session decided about and its outcome", decision.Summary)
+	}
+	// The decision is what a cross-host handoff replays, so it reaches the
+	// canonical handoff prompt.
+	if handoff := transcript.RenderHandoffPrompt(got, ""); !strings.Contains(handoff, "## Prior Decisions") || !strings.Contains(handoff, "Write progress.txt") {
+		t.Fatalf("the handoff prompt lost the decision:\n%s", handoff)
+	}
+}
+
+func TestJournal_ReportsACancelledAnswerAsCancelled(t *testing.T) {
+	t.Parallel()
+
+	journal, store := testJournal(t)
+	t.Cleanup(func() { journal.Close(context.Background(), false) })
+	s := startBroker(t, broker.Config{Journal: journal})
+	ve := viewerEvents{t, s.b.Attach()}
+	initialize(t, s, false)
+	startDriverTurn(t, s, 2)
+	s.agent.send(permissionRequest("p1"))
+	ve.nextWhere(eventType("permission"))
+	s.b.Do(broker.Command{Op: "cancel"})
+	ve.nextWhere(eventType("permission_resolved"))
+	s.agent.send(endTurn(2))
+
+	got := loaded(t, store, 1)
+	var decision string
+	for _, ev := range got.Events {
+		if ev.Kind == transcript.KindDecision {
+			decision = ev.Summary
+		}
+	}
+	if !strings.Contains(decision, "cancelled") {
+		t.Fatalf("decision = %q, want the cancelled answer reported as cancelled", decision)
 	}
 }
 
