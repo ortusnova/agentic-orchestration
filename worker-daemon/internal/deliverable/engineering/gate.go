@@ -155,7 +155,7 @@ func (g *CIGate) verdict(ctx context.Context, spec StorySpec, kind, headSHA stri
 			argv = append(argv, "-C", g.RepoDir)
 		}
 	} else if g.Run == nil {
-		argv = append(argv, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never")
+		argv = append(argv, hostGitArgs("")...)
 	}
 	argv = append(argv, "notes", "show", "--ref", "sortie-"+kind, spec.StoryID)
 	out, err := g.run(ctx, argv...)

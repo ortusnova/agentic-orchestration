@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Offline unit tests for .github/scripts/ci-changes.py."""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT_PATH = pathlib.Path(__file__).resolve().with_name("ci-changes.py")
+SPEC = importlib.util.spec_from_file_location("ci_changes", SCRIPT_PATH)
+assert SPEC and SPEC.loader
+ci_changes = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ci_changes)
+
+
+def git(cwd: str, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": "/usr/bin:/bin:/usr/local/bin",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        },
+    )
+    return res.stdout.strip()
+
+
+def write(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+class TestCIChanges(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = pathlib.Path(self.tmp.name)
+        git(str(self.repo), "init", "-b", "main")
+        for d in ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "deploy", "specs"]:
+            write(self.repo / d / "README.md", f"{d}\n")
+        write(self.repo / "LICENSE", "AGPL\n")
+        write(self.repo / "Makefile", "all:\n")
+        write(self.repo / "go.work", "go 1.27.3\n")
+        write(self.repo / ".github" / "workflows" / "ci.yml", "name: CI\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "init")
+        self.main_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_push_runs_everything(self) -> None:
+        plan = ci_changes.build_plan(repo_dir=str(self.repo), event_name="push")
+        self.assertTrue(all(v["run"] is True for v in plan.values()))
+
+    def test_worker_daemon_only_pr_skips_control_plane_and_siblings(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/wd")
+        write(self.repo / "worker-daemon" / "internal" / "deliverable" / "x.go", "package d\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "wd change")
+        head_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            base_sha=self.main_sha,
+            head_sha=head_sha,
+            gh_api_fn=lambda _: {"workflow_runs": []},
+        )
+        self.assertTrue(plan["worker-daemon"]["run"])
+        self.assertTrue(plan["deploy"]["run"])  # deploy tests build worker-daemon
+        self.assertFalse(plan["control-plane-live"]["run"])
+        self.assertFalse(plan["acp-broker"]["run"])
+        self.assertFalse(plan["control-plane"]["run"])
+        self.assertFalse(plan["smol-builder"]["run"])
+        self.assertFalse(plan["workbench"]["run"])
+        self.assertFalse(plan["repo"]["run"])
+
+    def test_fix_push_reuses_passing_run_for_unchanged_components(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/fix")
+        write(self.repo / "control-plane" / "Makefile", "all:\n")
+        write(self.repo / "worker-daemon" / "internal" / "deliverable" / "x.go", "package d // v1\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "c1")
+        c1_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        write(self.repo / "worker-daemon" / "internal" / "deliverable" / "x.go", "package d // v2\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "c2 fix lint")
+        c2_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        created_at = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_api(path: str) -> dict:
+            if "workflows/ci.yml/runs" in path:
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 9001,
+                            "head_sha": c1_sha,
+                            "head_branch": "pr/fix",
+                            "head_repository": {"full_name": "o/r"},
+                            "pull_requests": [{"number": 42}],
+                            "created_at": created_at,
+                        }
+                    ]
+                }
+            if "runs/9001/jobs" in path:
+                return {
+                    "jobs": [
+                        {
+                            "name": "Control plane (images, compose project, live scenarios)",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "name": "Go (control-plane)",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "name": "Go (worker-daemon)",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                    ]
+                }
+            raise AssertionError(f"unexpected path: {path}")
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            repo="o/r",
+            current_run_id="9002",
+            pr_number=42,
+            base_sha=self.main_sha,
+            head_sha=c2_sha,
+            head_ref="pr/fix",
+            head_repo="o/r",
+            gh_api_fn=fake_api,
+        )
+        self.assertTrue(plan["worker-daemon"]["run"])
+        self.assertFalse(plan["control-plane-live"]["run"])
+        self.assertIn("9001", str(plan["control-plane-live"]["reason"]))
+        self.assertFalse(plan["control-plane"]["run"])
+        self.assertIn("9001", str(plan["control-plane"]["reason"]))
+
+    def test_ci_workflow_edit_invalidates_all_jobs(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/ci")
+        write(self.repo / ".github" / "workflows" / "ci.yml", "name: CI v2\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "ci change")
+        head_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            base_sha=self.main_sha,
+            head_sha=head_sha,
+            gh_api_fn=lambda _: {"workflow_runs": []},
+        )
+        self.assertTrue(all(v["run"] is True for v in plan.values()))
+
+    def test_merge_commit_and_main_advancing_safety(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/merge")
+        write(self.repo / "control-plane" / "a.txt", "v1\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "pr c1")
+        c1_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        write(self.repo / "worker-daemon" / "b.txt", "v2\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "pr c2")
+        c2_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        # Advance main on control-plane AFTER the passing run timestamp -> must NOT skip control-plane.
+        git(str(self.repo), "checkout", "main")
+        write(self.repo / "control-plane" / "main.txt", "changed on main\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "main change")
+        main_new_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        # Simulate GitHub's refs/pull/N/merge commit (HEAD^1=main, HEAD^2=c2_sha).
+        git(str(self.repo), "checkout", "-b", "merge-sim", main_new_sha)
+        git(str(self.repo), "merge", "--no-ff", "-m", "merge pr", c2_sha)
+
+        past_run_time = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fake_api(path: str) -> dict:
+            if "workflows/ci.yml/runs" in path:
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 777,
+                            "head_sha": c1_sha,
+                            "head_branch": "pr/merge",
+                            "head_repository": {"full_name": "o/r"},
+                            "pull_requests": [{"number": 99}],
+                            "created_at": past_run_time,
+                        }
+                    ]
+                }
+            if "runs/777/jobs" in path:
+                return {
+                    "jobs": [
+                        {
+                            "name": "Control plane (images, compose project, live scenarios)",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                }
+            raise AssertionError(path)
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            repo="o/r",
+            current_run_id="778",
+            pr_number=99,
+            base_sha=self.main_sha,
+            head_sha=c2_sha,
+            head_ref="pr/merge",
+            head_repo="o/r",
+            gh_api_fn=fake_api,
+        )
+        self.assertTrue(plan["control-plane-live"]["run"])
+
+
+if __name__ == "__main__":
+    unittest.main()

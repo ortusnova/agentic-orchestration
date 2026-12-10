@@ -18,7 +18,7 @@ import (
 // git runs git in dir for a test, and fails the test on error.
 func git(t *testing.T, dir string, argv ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, argv...)...)
+	cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-C", dir}, argv...)...)
 	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
 	out, err := cmd.CombinedOutput()
 	if err != nil {

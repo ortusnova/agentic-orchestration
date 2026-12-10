@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -21,8 +21,51 @@ env:
   OPENSPEC_VERSION: 1.13.0
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      plan: ${{ steps.detect.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check placeholder policy and detect changed components
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            make no-placeholder
+            python3 .github/scripts/ci-changes.py
+          else
+            python3 - <<'PY'
+          import json, os
+          keys = ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "deploy", "repo", "control-plane-live"]
+          reason = f"full run ({os.environ.get('GITHUB_EVENT_NAME', 'push')})"
+          plan = {k: {"run": True, "reason": reason, "hash": ""} for k in keys}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"plan={json.dumps(plan, separators=(',', ':'))}\n")
+          PY
+          fi
+
   go:
     name: Go (${{ matrix.module }})
+    needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
@@ -35,26 +78,39 @@ jobs:
       # they must run, not skip.
       WORKER_DAEMON_E2E_NO_SKIP: ${{ matrix.module == 'worker-daemon' && '1' || '' }}
     steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
           persist-credentials: false
           submodules: ${{ matrix.module == 'worker-daemon' }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           install-only: true
-      - run: make -C ${{ matrix.module }} test
-      - run: make -C ${{ matrix.module }} lint LINTER=golangci-lint
+      - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
+        run: make -C ${{ matrix.module }} test
+      - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
+        run: make -C ${{ matrix.module }} lint LINTER=golangci-lint
       # The worker daemon ships for linux/amd64, linux/arm64 and darwin/arm64.
-      - if: matrix.module == 'worker-daemon'
+      - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run && matrix.module == 'worker-daemon' }}
         run: make -C worker-daemon cross
 
   workbench:
     name: Workbench
+    needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
@@ -64,35 +120,53 @@ jobs:
       WORKBENCH_TEST_NO_SKIP: "1"
       PYTEST_ADDOPTS: -rs
     steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan).workbench.run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan).workbench.reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           persist-credentials: false
           submodules: true
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: workbench/frontend/package-lock.json
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           # The oldest Python that pyproject.toml allows.
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: workbench/uv.lock
-      - run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
-      - run: make -C acp-broker build
-      - run: npm ci
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: make -C acp-broker build
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: npm ci
         working-directory: workbench/frontend
-      - run: make -C workbench test
-      - run: make -C workbench lint
-      - run: make -C workbench wheel
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: make -C workbench test
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: make -C workbench lint
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: make -C workbench wheel
 
   deploy:
     name: Deploy kit
+    needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
@@ -101,35 +175,60 @@ jobs:
       # nono and api.anthropic.com on the control host: `make test` leaves it to test-live.
       ORTUS_NOVA_TEST_NO_SKIP: "1"
     steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan).deploy.run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan).deploy.reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
           persist-credentials: false
           submodules: true
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           install-only: true
-      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends shellcheck jq
-      - run: make -C deploy test
-      - run: make -C deploy lint
+      - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends shellcheck jq
+      - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
+        run: make -C deploy test
+      - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
+        run: make -C deploy lint
 
   repo:
     name: Licenses and specs
+    needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan).repo.run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan).repo.reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
         with:
           node-version-file: .nvmrc
-      - run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
-      - run: make licenses no-placeholder specs
+      - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
+        run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
+      - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
+        run: make licenses no-placeholder specs
 
   # The control plane's images, built here and tagged with the commit, and
   # its whole compose project started under rootless podman, as the runner's
@@ -137,21 +236,43 @@ jobs:
   # every scenario of agent-platform/control-plane runs against it.
   control-plane:
     name: Control plane (images, compose project, live scenarios)
+    needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
           persist-credentials: false
           submodules: true
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
           enable-cache: true
+      - name: Cache npm and uv for workbench image
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/cp-build-npm
+            ~/.cache/cp-build-uv
+          key: cp-workbench-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'workbench/uv.lock') }}
+          restore-keys: |
+            cp-workbench-deps-${{ runner.os }}-
       - name: Install podman and podman-compose
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q podman
@@ -164,8 +285,14 @@ jobs:
           podman-compose --version
           podman info --format 'rootless: {{.Host.Security.Rootless}}'
       - name: Check every upstream image is pinned by digest
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: make -C control-plane pins
       - name: Build the images, tagged with the commit
-        run: make -C control-plane images
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
+        run: |
+          CP_NPM_CACHE="$HOME/.cache/cp-build-npm" \
+          CP_UV_CACHE="$HOME/.cache/cp-build-uv" \
+          make -C control-plane images
       - name: Start the project and run the scenarios
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: make -C control-plane live-test

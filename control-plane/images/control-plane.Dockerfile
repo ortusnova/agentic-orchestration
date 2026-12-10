@@ -5,8 +5,14 @@
 FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
+COPY control-plane/go.mod control-plane/
+RUN cd control-plane && (([ -x /staged/cpctl ] && [ -x /staged/cp-egress ] && [ -x /staged/cp-probe ]) || go mod download)
 COPY control-plane/ control-plane/
-RUN cd control-plane && go build -ldflags "-s -w" -o /out/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe
+RUN mkdir -p /out && if [ -x /staged/cpctl ] && [ -x /staged/cp-egress ] && [ -x /staged/cp-probe ]; then \
+      cp /staged/cpctl /staged/cp-egress /staged/cp-probe /out/; \
+    else \
+      cd control-plane && go build -ldflags "-s -w" -o /out/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe; \
+    fi
 
 FROM ghcr.io/nolabs-ai/nono:0.82.0@sha256:a1b6d0f8ab477b640ff05f33718faee3096879df96b78e03c1bdfbcf3dc7bcfb AS nono
 
