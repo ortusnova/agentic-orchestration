@@ -17,15 +17,22 @@
 package sandboxmcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -36,7 +43,7 @@ import (
 const (
 	// DefaultMaxOutput bounds the bytes one tool result carries.
 	DefaultMaxOutput = 256 << 10
-	// DefaultCommandTimeout bounds one run_command.
+	// DefaultCommandTimeout bounds one tool execution.
 	DefaultCommandTimeout = 2 * time.Minute
 	// DefaultMaxReadFile bounds the bytes read_file returns as text.
 	DefaultMaxReadFile = 256 << 10
@@ -87,12 +94,13 @@ type Options struct {
 
 // Server is one job's MCP server.
 type Server struct {
-	opts     Options
-	http     *http.Server
-	token    []byte
-	addr     string
-	done     chan struct{}
-	closeErr error
+	opts        Options
+	http        *http.Server
+	tokenDigest [sha256.Size]byte
+	addr        string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	closeErr    error
 }
 
 // Start listens on 127.0.0.1 and a port the kernel picks, and serves
@@ -107,27 +115,40 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 		return nil, errors.New("sandboxmcp: no token")
 	}
 	s := newServer(opts)
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	s.cancel = srvCancel
 	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	ln, err := lc.Listen(srvCtx, "tcp", "127.0.0.1:0")
 	if err != nil {
+		srvCancel()
 		return nil, fmt.Errorf("sandboxmcp: listen: %w", err)
 	}
 	s.addr = ln.Addr().String()
-	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	s.http = &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		BaseContext:       func(net.Listener) context.Context { return srvCtx },
+	}
 	go func() {
 		err := s.http.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
 		s.closeErr = err
+		srvCancel()
 		close(s.done)
 	}()
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_ = s.http.Shutdown(shutdownCtx)
-		_ = s.http.Close()
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = s.http.Shutdown(shutdownCtx)
+			_ = s.http.Close()
+		case <-s.done:
+		}
 	}()
 	return s, nil
 }
@@ -148,7 +169,11 @@ func newServer(opts Options) *Server {
 	if opts.CommandTimeout <= 0 {
 		opts.CommandTimeout = DefaultCommandTimeout
 	}
-	return &Server{opts: opts, token: []byte(opts.Token), done: make(chan struct{})}
+	return &Server{
+		opts:        opts,
+		tokenDigest: sha256.Sum256([]byte(opts.Token)),
+		done:        make(chan struct{}),
+	}
 }
 
 // Addr is the server's host:port.
@@ -169,6 +194,9 @@ func (s *Server) Wait() error {
 
 // Close shuts the server down and waits for it.
 func (s *Server) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
 	if s.http == nil {
 		return nil
 	}
@@ -177,11 +205,15 @@ func (s *Server) Close() error {
 	return s.closeErr
 }
 
-// Handler is the server's HTTP handler: the MCP endpoint at /mcp, and a
+// ServeHTTP is the server's HTTP handler: the MCP endpoint at /mcp, and a
 // 404 elsewhere.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/mcp" {
 		http.NotFound(w, r)
+		return
+	}
+	if !originAllowed(r.Header.Values("Origin")) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
 	if !s.authorized(r) {
@@ -192,34 +224,51 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		s.post(w, r)
-	case http.MethodGet, http.MethodDelete:
-		// Streamable HTTP lets a client open a server-to-client stream
-		// with GET and end a session with DELETE. The server sends no
-		// unsolicited messages and keeps no session, so both are held
-		// to nothing.
-		if r.Method == http.MethodGet {
-			w.Header().Set("Allow", "POST")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
+	case http.MethodDelete:
+		// Streamable HTTP lets a client end a session with DELETE. The server
+		// keeps no session, so DELETE succeeds immediately.
 		w.WriteHeader(http.StatusOK)
 	default:
-		w.Header().Set("Allow", "POST, GET, DELETE")
+		w.Header().Set("Allow", "POST, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-// authorized compares the bearer token in constant time.
+// originAllowed permits requests with no Origin header (non-browser clients)
+// and otherwise restricts Origin to loopback hosts to block DNS rebinding.
+func originAllowed(origins []string) bool {
+	return !slices.ContainsFunc(origins, func(origin string) bool {
+		return !loopbackOrigin(origin)
+	})
+}
+
+func loopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// authorized compares the SHA-256 digest of the bearer token in constant time
+// so neither token bytes nor token length leaks through timing.
 func (s *Server) authorized(r *http.Request) bool {
-	h := r.Header.Get("Authorization")
+	vals := r.Header.Values("Authorization")
+	if len(vals) != 1 {
+		return false
+	}
+	h := vals[0]
 	const prefix = "Bearer "
 	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
 		return false
 	}
-	// Compare as bytes of equal length: ConstantTimeCompare returns 0
-	// at once when the lengths differ, which a caller could time.
-	got := []byte(h[len(prefix):])
-	return subtle.ConstantTimeCompare(got, s.token) == 1
+	gotDigest := sha256.Sum256([]byte(h[len(prefix):]))
+	return subtle.ConstantTimeCompare(gotDigest[:], s.tokenDigest[:]) == 1
 }
 
 // rpcRequest is one JSON-RPC 2.0 request. Notifications carry no id.
@@ -255,22 +304,34 @@ type rpcResponse struct {
 }
 
 func (s *Server) post(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, MaxRequest+1))
+	r.Body = http.MaxBytesReader(w, r.Body, MaxRequest)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeRPC(w, http.StatusRequestEntityTooLarge, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: codeInvalidRequest, Message: "request too large"}})
+			return
+		}
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if len(body) > MaxRequest {
-		writeRPC(w, http.StatusRequestEntityTooLarge, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: codeInvalidRequest, Message: "request too large"}})
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: codeInvalidRequest, Message: "batch requests are not supported"}})
 		return
 	}
 	var req rpcRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := json.Unmarshal(trimmed, &req); err != nil {
 		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: codeParse, Message: "parse error"}})
 		return
 	}
-	if req.JSONRPC != "2.0" || req.Method == "" {
-		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeInvalidRequest, Message: "invalid request"}})
+	idValid := validRPCID(req.ID)
+	if req.JSONRPC != "2.0" || req.Method == "" || !idValid {
+		id := req.ID
+		if !idValid {
+			id = nil
+		}
+		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: codeInvalidRequest, Message: "invalid request"}})
 		return
 	}
 	resp, ok := s.handle(r.Context(), req)
@@ -280,6 +341,22 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRPC(w, http.StatusOK, resp)
+}
+
+func validRPCID(id json.RawMessage) bool {
+	if len(id) == 0 {
+		return true
+	}
+	var v any
+	if err := json.Unmarshal(id, &v); err != nil {
+		return false
+	}
+	switch v.(type) {
+	case nil, string, float64:
+		return true
+	default:
+		return false
+	}
 }
 
 func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
@@ -436,23 +513,26 @@ var (
 	errUnknownTool = errors.New("unknown tool")
 )
 
-// guestWorkspace is the workspace every path is confined to, with a
+// guestWorkspaceRoot is the workspace every path is confined to, with a
 // trailing slash, so a prefix test cannot match a sibling such as
 // "/workspace-evil".
 var guestWorkspaceRoot = machine.GuestWorkspace + "/"
 
 // Confine turns a client path into an absolute guest path inside
-// [machine.GuestWorkspace]. It refuses an empty path, a path with an
-// element "..", and an absolute path outside the workspace; a relative
-// path is taken from the workspace root. The result is never a symlink
-// resolved here: resolution happens inside the machine, and the
-// commands that write check it again there ([resolveCmd]).
+// [machine.GuestWorkspace]. It refuses an empty path, control characters
+// (NUL/CR/LF that could truncate or alias in shell command substitutions),
+// a path with an element "..", and an absolute path outside the workspace; a
+// relative path is taken from the workspace root. Symlink resolution happens
+// atomically inside the machine for every tool call.
 func Confine(p string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("%w: empty path", errBadArgs)
 	}
 	if strings.ContainsRune(p, 0) {
 		return "", fmt.Errorf("%w: path holds a NUL", errBadArgs)
+	}
+	if strings.ContainsAny(p, "\r\n") {
+		return "", fmt.Errorf("%w: path holds a newline", errBadArgs)
 	}
 	if strings.HasPrefix(p, "/") {
 		// An absolute host path, such as /etc/passwd or /usr/bin/sh,
@@ -473,56 +553,127 @@ func Confine(p string) (string, error) {
 	return p, nil
 }
 
-// Commands run in the machine. Each is sh with a fixed script and the
-// client's strings as positional arguments, so a path or a command is
-// data to the shell and never code: it is quoted with shQuote.
+func rejectDirTarget(raw, gp string) error {
+	if gp == machine.GuestWorkspace || strings.HasSuffix(gp, "/") || gp == guestWorkspaceRoot+"." || strings.HasSuffix(gp, "/.") {
+		return fmt.Errorf("%w: %q names a directory", errBadArgs, raw)
+	}
+	return nil
+}
+
+// Guest shell scripts run through [machine.Machine.Exec] (`sh -c`). Every
+// client string is passed as a positional argument (`$1`, `$2`, ...), never
+// interpolated into code. Symlink resolution and confinement checks run inside
+// the same invocation as the filesystem operation to avoid inter-exec TOCTOU.
 const (
-	// resolveCmd prints a path with every symlink resolved, or fails
-	// when the path, or one of its parents, resolves outside the
-	// workspace. Its second argument is the workspace as the machine
-	// sees it, so a test backend that maps the guest into a host
-	// directory resolves and checks against its own workspace.
-	resolveCmd = `p=$1 ws=$2; r=$(readlink -f -- "$p") || exit 3; ` +
-		`case "$r" in "$ws"|"$ws"/*) ;; *) exit 4;; esac; printf '%s' "$r"`
-	// resolveForWriteCmd is resolveCmd for a path a write makes: a
-	// prefix of its parent that does not exist yet is resolved up to
-	// where it does, and the tail the write would make is refused when
-	// it holds "..".
-	resolveForWriteCmd = `p=$1 ws=$2; rest=; q=$p; ` +
-		`while [ ! -e "$q" ]; do rest=/$(basename -- "$q")$rest; q=$(dirname -- "$q"); done; ` +
+	// confinedPrelude resolves $1 against workspace $2, refusing dangling
+	// symlinks (exit 4), missing targets (exit 9), resolution failures (exit 3),
+	// and symlinks resolving outside $ws (exit 4).
+	confinedPrelude = `p=$1 ws=$(readlink -f -- "$2") || exit 3; ` +
+		`if [ -L "$p" ] && [ ! -e "$p" ]; then exit 4; fi; ` +
+		`[ -e "$p" ] || exit 9; ` +
+		`r=$(readlink -f -- "$p") || exit 3; ` +
+		`case "$r" in "$ws"|"$ws"/*) ;; *) exit 4;; esac`
+
+	// readCappedCmd verifies confinement and regular file type, then emits
+	// at most $3 bytes via head -c so multi-GB files cannot stream unboundedly.
+	readCappedCmd = confinedPrelude + `; [ -f "$r" ] || exit 8; exec head -c "$3" -- "$r"`
+
+	// atomicWriteTail atomically writes stdin to $r inside $ws while preserving
+	// an existing file's executable bit and avoiding .tmp symlink attacks.
+	atomicWriteTail = `dir=$(dirname -- "$r"); ` +
+		`t=$(mktemp -- "$dir/.sandboxmcp.XXXXXX") || exit 6; ` +
+		`if cat > "$t"; then ` +
+		`if [ -x "$r" ]; then chmod +x -- "$t" 2>/dev/null || true; fi; ` +
+		`if mv -f -- "$t" "$r"; then exit 0; fi; ` +
+		`fi; ` +
+		`rm -f -- "$t"; exit 6`
+
+	// writeCmd walks non-existent, non-symlink parent segments, stops at any
+	// symlink (including dangling symlinks -> exit 4), verifies confinement of
+	// the deepest existing ancestor or target, refuses non-regular targets
+	// (exit 8), and atomically writes stdin via mktemp + mv.
+	writeCmd = `p=$1 ws=$(readlink -f -- "$2") || exit 3; ` +
+		`rest=; q=$p; ` +
+		`while [ ! -e "$q" ] && [ ! -L "$q" ]; do ` +
+		`[ "$q" = "/" ] && exit 3; ` +
+		`rest=/$(basename -- "$q")$rest; q=$(dirname -- "$q"); ` +
+		`done; ` +
+		`if [ -L "$q" ] && [ ! -e "$q" ]; then exit 4; fi; ` +
 		`r=$(readlink -f -- "$q") || exit 3; ` +
 		`case "$r" in "$ws"|"$ws"/*) ;; *) exit 4;; esac; ` +
-		`case "$rest" in *"/../"*) exit 4;; esac; printf '%s' "$r$rest"`
-	// readCmd reads one file.
-	readCmd = `exec cat -- "$1"`
-	// commandCmd runs the client's command, given as a value and not as
-	// the script: the server's argv holds no client text but arguments.
-	commandCmd = `exec sh -c "$1" sh`
-	// listCmd lists a directory's entries, its hidden ones too. find
-	// prints the path it was given, so entries read as the client's
-	// paths, not the machine's real ones.
-	listCmd = `exec find "$1" -mindepth 1 -maxdepth 1 -print`
-	// writeCmd creates the file's directory and writes its stdin.
-	writeCmd = `exec sh -c 'mkdir -p -- "$1" && cat > "$2"' sh "$1" "$2"`
-	// editCmd replaces one exact string in a file that holds it once,
-	// whether a line is the string or only holds it. The file is read
-	// as one line with tr, and replaced in place through a temporary
-	// file next to it.
-	editCmd = `f=$1 old=$2 new=$3; ` +
-		`[ -f "$f" ] || exit 3; ` +
-		`c=$(grep -c -F -- "$old" "$f") || :; ` +
-		`case "$c" in 0) exit 4;; 1) ;; *) exit 5;; esac; ` +
-		`t=$(wc -c < "$f") || exit 6; ` +
-		`case $t in ""|*[!0-9]*) exit 6;; esac; ` +
-		`[ "$t" -le 1048576 ] || exit 7; ` +
-		`a=$(tr '\n' '\001' < "$f"; printf x) || exit 6; ` +
-		`b=$(printf '%s' "$old" | tr '\n' '\001') || exit 6; ` +
-		`w=$(printf '%s' "$new" | tr '\n' '\001') || exit 6; ` +
-		`h=${a%%"$b"*}; r=${a#*"$b"}; ` +
-		`[ "$h" = "$a" ] && exit 4; ` +
-		`p=${r%%"$b"*}; [ "${#p}" -lt $((${#r} - 1)) ] && exit 5; ` +
-		`{ printf '%s' "$h"; printf '%s' "$w"; printf '%s' "${r%x}"; } | tr '\001' '\n' > "$f.tmp" && mv -f -- "$f.tmp" "$f"`
+		`r=$r$rest; ` +
+		`if [ -e "$r" ] && [ ! -f "$r" ]; then exit 8; fi; ` +
+		`mkdir -p -- "$(dirname -- "$r")" || exit 6; ` +
+		atomicWriteTail
+
+	// editWriteCmd re-verifies confinement of an existing regular file and
+	// atomically replaces its contents from stdin while preserving +x.
+	editWriteCmd = confinedPrelude + `; [ -f "$r" ] || exit 8; ` + atomicWriteTail
+
+	// listCmd verifies confinement and directory type, then lists entries.
+	listCmd = confinedPrelude + `; [ -d "$r" ] || exit 8; exec find "$r" -mindepth 1 -maxdepth 1 -print`
+
+	// resolveDirCmd verifies directory confinement for run_command's cwd.
+	resolveDirCmd = confinedPrelude + `; [ -d "$r" ] || exit 8`
+
+	// commandCmd re-verifies cwd confinement inside the same invocation right
+	// before cd and executing the client's command as positional data.
+	commandCmd = `ws=$(readlink -f -- "$3") || exit 126; ` +
+		`if [ -L "$2" ] && [ ! -e "$2" ]; then exit 126; fi; ` +
+		`[ -e "$2" ] || exit 126; ` +
+		`r=$(readlink -f -- "$2") || exit 126; ` +
+		`case "$r" in "$ws"|"$ws"/*) ;; *) exit 126;; esac; ` +
+		`[ -d "$r" ] || exit 126; ` +
+		`cd -- "$r" || exit 126; ` +
+		`exec sh -c "$1" sh`
 )
+
+const (
+	exitResolveErr = 3
+	exitUnconfined = 4
+	exitBadType    = 8
+	exitNotFound   = 9
+)
+
+func (s *Server) mapExecStatus(tool, gp string, code int, isDir bool) (toolResult, error) {
+	switch code {
+	case exitUnconfined:
+		return toolResult{}, fmt.Errorf("%w: %q resolves outside %s", errNotConfined, gp, machine.GuestWorkspace)
+	case exitNotFound:
+		kind := "file"
+		if isDir {
+			kind = "directory"
+		}
+		return errResult("%s %s: no such %s", tool, gp, kind), nil
+	case exitBadType:
+		if isDir {
+			return errResult("%s %s: not a directory", tool, gp), nil
+		}
+		return errResult("%s %s: not a regular file", tool, gp), nil
+	case exitResolveErr:
+		return errResult("%s %s: cannot resolve path", tool, gp), nil
+	default:
+		return errResult("%s %s: exit status %d", tool, gp, code), nil
+	}
+}
+
+func (s *Server) execTimeoutErr(ctx, tctx context.Context, tool, partial string, err error) (toolResult, error) {
+	if errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		msg := fmt.Sprintf("%s timed out after %s", tool, s.opts.CommandTimeout)
+		if partial != "" {
+			msg = partial + "\n[" + msg + "]"
+		}
+		return errResult("%s", msg), nil
+	}
+	return toolResult{}, err
+}
+
+func cappedReadLimit(limit int) string {
+	if limit < math.MaxInt {
+		limit++
+	}
+	return strconv.Itoa(limit)
+}
 
 func (s *Server) readFile(ctx context.Context, args map[string]any) (toolResult, error) {
 	p, err := argString(args, "path")
@@ -533,23 +684,23 @@ func (s *Server) readFile(ctx context.Context, args map[string]any) (toolResult,
 	if err != nil {
 		return toolResult{}, err
 	}
-	// The file's target is resolved: a symlink may leave the workspace.
-	rp, err := s.resolve(ctx, gp)
-	if err != nil {
+	if err := rejectDirTarget(p, gp); err != nil {
 		return toolResult{}, err
 	}
+	tctx, cancel := context.WithTimeout(ctx, s.opts.CommandTimeout)
+	defer cancel()
 	var out strings.Builder
 	lw := &limitedWriter{w: &out, max: s.opts.MaxReadFile}
-	code, err := s.exec(ctx, machine.Exec{
-		Argv:    []string{"sh", "-c", readCmd, "sh", rp},
+	code, err := s.exec(tctx, machine.Exec{
+		Argv:    []string{"sh", "-c", readCappedCmd, "sh", gp, machine.GuestWorkspace, cappedReadLimit(s.opts.MaxReadFile)},
 		Workdir: machine.GuestWorkspace,
 		Stdout:  lw,
 	})
 	if err != nil {
-		return toolResult{}, err
+		return s.execTimeoutErr(ctx, tctx, ToolReadFile, "", err)
 	}
 	if code != 0 {
-		return errResult("read_file %s: exit status %d", gp, code), nil
+		return s.mapExecStatus(ToolReadFile, gp, code, false)
 	}
 	written := out.String()
 	if lw.truncated {
@@ -574,27 +725,22 @@ func (s *Server) writeFile(ctx context.Context, args map[string]any) (toolResult
 	if err != nil {
 		return toolResult{}, err
 	}
-	dir := gp[:strings.LastIndex(gp, "/")]
-	if dir == "" {
-		dir = machine.GuestWorkspace
-	}
-	// Resolve the directory inside the machine: a symlink there may
-	// point out of the workspace, which the client path cannot tell.
-	rdir, err := s.resolveForWrite(ctx, dir)
-	if err != nil {
+	if err := rejectDirTarget(p, gp); err != nil {
 		return toolResult{}, err
 	}
-	code, err := s.exec(ctx, machine.Exec{
-		Argv:    []string{"sh", "-c", writeCmd, "sh", rdir, rdir + gp[len(dir):]},
+	tctx, cancel := context.WithTimeout(ctx, s.opts.CommandTimeout)
+	defer cancel()
+	code, err := s.exec(tctx, machine.Exec{
+		Argv:    []string{"sh", "-c", writeCmd, "sh", gp, machine.GuestWorkspace},
 		Workdir: machine.GuestWorkspace,
 		Stdin:   strings.NewReader(data),
 		Stderr:  &limitedWriter{w: io.Discard, max: 8 << 10},
 	})
 	if err != nil {
-		return toolResult{}, err
+		return s.execTimeoutErr(ctx, tctx, ToolWriteFile, "", err)
 	}
 	if code != 0 {
-		return errResult("write_file %s: exit status %d", gp, code), nil
+		return s.mapExecStatus(ToolWriteFile, gp, code, false)
 	}
 	return textResult(fmt.Sprintf("wrote %d bytes to %s", len(data), gp)), nil
 }
@@ -622,32 +768,52 @@ func (s *Server) editFile(ctx context.Context, args map[string]any) (toolResult,
 	if err != nil {
 		return toolResult{}, err
 	}
-	rgp, err := s.resolve(ctx, gp)
-	if err != nil {
+	if err := rejectDirTarget(p, gp); err != nil {
 		return toolResult{}, err
 	}
-	code, err := s.exec(ctx, machine.Exec{
-		Argv:    []string{"sh", "-c", editCmd, "sh", rgp, old, repl},
+	tctx, cancel := context.WithTimeout(ctx, s.opts.CommandTimeout)
+	defer cancel()
+	var out strings.Builder
+	lw := &limitedWriter{w: &out, max: s.opts.MaxWriteFile}
+	code, err := s.exec(tctx, machine.Exec{
+		Argv:    []string{"sh", "-c", readCappedCmd, "sh", gp, machine.GuestWorkspace, cappedReadLimit(s.opts.MaxWriteFile)},
 		Workdir: machine.GuestWorkspace,
+		Stdout:  lw,
 		Stderr:  &limitedWriter{w: io.Discard, max: 8 << 10},
 	})
 	if err != nil {
-		return toolResult{}, err
+		return s.execTimeoutErr(ctx, tctx, ToolEditFile, "", err)
 	}
-	switch code {
-	case 0:
-		return textResult(fmt.Sprintf("edited %s", gp)), nil
-	case 3:
-		return errResult("edit_file %s: no such file", gp), nil
-	case 4:
+	if code != 0 {
+		return s.mapExecStatus(ToolEditFile, gp, code, false)
+	}
+	if lw.truncated {
+		return errResult("edit_file %s: file is over %d bytes; write_file replaces it whole", gp, s.opts.MaxWriteFile), nil
+	}
+	content := out.String()
+	switch count := strings.Count(content, old); {
+	case count == 0:
 		return errResult("edit_file %s: old_string not found", gp), nil
-	case 5:
+	case count > 1:
 		return errResult("edit_file %s: old_string appears more than once", gp), nil
-	case 7:
-		return errResult("edit_file %s: file is over 1 MiB; write_file replaces it whole", gp), nil
-	default:
-		return errResult("edit_file %s: exit status %d", gp, code), nil
 	}
+	updated := strings.Replace(content, old, repl, 1)
+	if len(updated) > s.opts.MaxWriteFile {
+		return toolResult{}, fmt.Errorf("%w: edited file is %d bytes, over %d", errTooLarge, len(updated), s.opts.MaxWriteFile)
+	}
+	code, err = s.exec(tctx, machine.Exec{
+		Argv:    []string{"sh", "-c", editWriteCmd, "sh", gp, machine.GuestWorkspace},
+		Workdir: machine.GuestWorkspace,
+		Stdin:   strings.NewReader(updated),
+		Stderr:  &limitedWriter{w: io.Discard, max: 8 << 10},
+	})
+	if err != nil {
+		return s.execTimeoutErr(ctx, tctx, ToolEditFile, "", err)
+	}
+	if code != 0 {
+		return s.mapExecStatus(ToolEditFile, gp, code, false)
+	}
+	return textResult(fmt.Sprintf("edited %s", gp)), nil
 }
 
 func (s *Server) listFiles(ctx context.Context, args map[string]any) (toolResult, error) {
@@ -662,18 +828,20 @@ func (s *Server) listFiles(ctx context.Context, args map[string]any) (toolResult
 	if err != nil {
 		return toolResult{}, err
 	}
+	tctx, cancel := context.WithTimeout(ctx, s.opts.CommandTimeout)
+	defer cancel()
 	var out strings.Builder
 	lw := &limitedWriter{w: &out, max: s.opts.MaxOutput, maxLines: s.opts.MaxListFiles}
-	code, err := s.exec(ctx, machine.Exec{
-		Argv:    []string{"sh", "-c", listCmd, "sh", gp},
+	code, err := s.exec(tctx, machine.Exec{
+		Argv:    []string{"sh", "-c", listCmd, "sh", gp, machine.GuestWorkspace},
 		Workdir: machine.GuestWorkspace,
 		Stdout:  lw,
 	})
 	if err != nil {
-		return toolResult{}, err
+		return s.execTimeoutErr(ctx, tctx, ToolListFiles, "", err)
 	}
 	if code != 0 {
-		return errResult("list_files %s: exit status %d", gp, code), nil
+		return s.mapExecStatus(ToolListFiles, gp, code, true)
 	}
 	text := out.String()
 	if lw.truncated {
@@ -686,6 +854,9 @@ func (s *Server) runCommand(ctx context.Context, args map[string]any) (toolResul
 	cmd, err := argString(args, "command")
 	if err != nil {
 		return toolResult{}, err
+	}
+	if strings.ContainsRune(cmd, 0) {
+		return toolResult{}, fmt.Errorf("%w: command holds a NUL", errBadArgs)
 	}
 	if strings.TrimSpace(cmd) == "" {
 		return toolResult{}, fmt.Errorf("%w: command is empty", errBadArgs)
@@ -701,26 +872,31 @@ func (s *Server) runCommand(ctx context.Context, args map[string]any) (toolResul
 	if err != nil {
 		return toolResult{}, err
 	}
-	rcwd, err := s.resolve(ctx, gcwd)
-	if err != nil {
-		return toolResult{}, err
-	}
 	cctx, cancel := context.WithTimeout(ctx, s.opts.CommandTimeout)
 	defer cancel()
+	if gcwd != machine.GuestWorkspace {
+		code, err := s.exec(cctx, machine.Exec{
+			Argv:    []string{"sh", "-c", resolveDirCmd, "sh", gcwd, machine.GuestWorkspace},
+			Workdir: machine.GuestWorkspace,
+		})
+		if err != nil {
+			return s.execTimeoutErr(ctx, cctx, ToolRunCommand, "", err)
+		}
+		if code != 0 {
+			return s.mapExecStatus(ToolRunCommand, gcwd, code, true)
+		}
+	}
 	var out strings.Builder
-	size := s.opts.MaxOutput / 2
+	size := max(1, s.opts.MaxOutput/2)
 	w := &limitedWriter{w: &out, max: size}
 	code, err := s.exec(cctx, machine.Exec{
-		Argv:    []string{"sh", "-c", commandCmd, "sh", cmd},
-		Workdir: rcwd,
+		Argv:    []string{"sh", "-c", commandCmd, "sh", cmd, gcwd, machine.GuestWorkspace},
+		Workdir: machine.GuestWorkspace,
 		Stdout:  w,
 		Stderr:  w,
 	})
 	if err != nil {
-		if cctx.Err() != nil {
-			return errResult("run_command timed out after %s", s.opts.CommandTimeout), nil
-		}
-		return toolResult{}, err
+		return s.execTimeoutErr(ctx, cctx, ToolRunCommand, out.String(), err)
 	}
 	text := out.String()
 	if w.truncated {
@@ -730,44 +906,6 @@ func (s *Server) runCommand(ctx context.Context, args map[string]any) (toolResul
 		return toolResult{Content: []content{{Type: "text", Text: text + fmt.Sprintf("\n[exit status %d]", code)}}, IsError: true}, nil
 	}
 	return textResult(text), nil
-}
-
-// resolve asks the machine for the real path of gp, with symlinks
-// followed, and refuses one that leaves the workspace.
-func (s *Server) resolve(ctx context.Context, gp string) (string, error) {
-	return s.resolveWith(ctx, resolveCmd, gp)
-}
-
-// resolveForWrite resolves a path a write would create, up to the
-// deepest parent that exists.
-func (s *Server) resolveForWrite(ctx context.Context, gp string) (string, error) {
-	return s.resolveWith(ctx, resolveForWriteCmd, gp)
-}
-
-// resolveWith runs script, which prints a path with every symlink
-// followed or fails when the path, or one of its parents, resolves
-// outside the workspace. It answers the guest path: only the machine,
-// not this host, may name a path outside its own filesystem, so the
-// real path is checked inside the machine and replaced by the path the
-// caller gave, which is as the guest sees it.
-func (s *Server) resolveWith(ctx context.Context, script, gp string) (string, error) {
-	var out strings.Builder
-	code, err := s.exec(ctx, machine.Exec{
-		Argv:    []string{"sh", "-c", script, "sh", gp, machine.GuestWorkspace},
-		Workdir: machine.GuestWorkspace,
-		Stdout:  &limitedWriter{w: &out, max: 8 << 10},
-	})
-	if err != nil {
-		return "", err
-	}
-	switch code {
-	case 0:
-	case 4:
-		return "", fmt.Errorf("%w: %q resolves outside %s", errNotConfined, gp, machine.GuestWorkspace)
-	default:
-		return "", fmt.Errorf("resolve %q: exit status %d", gp, code)
-	}
-	return gp, nil
 }
 
 // exec runs e in the machine, under ctx. A nil machine is a machine that
@@ -783,6 +921,7 @@ func (s *Server) exec(ctx context.Context, e machine.Exec) (int, error) {
 // max bytes, and, when maxLines is positive, that many lines. What it
 // refuses is dropped, and truncated says so.
 type limitedWriter struct {
+	mu        sync.Mutex
 	w         io.Writer
 	max       int
 	maxLines  int
@@ -793,6 +932,11 @@ type limitedWriter struct {
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
 	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.truncated {
 		return n, nil
 	}
@@ -803,18 +947,19 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 		p = p[:max(0, l.max-l.n)]
 		l.truncated = true
 	}
-	if _, err := l.w.Write(p); err != nil {
-		return n, err
+	if len(p) > 0 {
+		if _, err := l.w.Write(p); err != nil {
+			return n, err
+		}
+		l.n += len(p)
 	}
-	l.n += len(p)
 	// A writer is handed every byte and told so, even when it keeps a
 	// prefix: what it drops is the bound, not a failure.
 	return n, nil
 }
 
-// cutLines keeps at most maxLines complete lines of p, and reports
-// whether it dropped any: what follows the last newline kept goes with
-// the partial line it starts.
+// cutLines keeps at most maxLines complete lines of p, and marks
+// truncated if any lines or trailing bytes past maxLines are dropped.
 func (l *limitedWriter) cutLines(p []byte) []byte {
 	remaining := l.maxLines - l.lines
 	if remaining <= 0 {
@@ -832,7 +977,7 @@ func (l *limitedWriter) cutLines(p []byte) []byte {
 			cut = i + 1
 		}
 	}
-	if seen <= remaining {
+	if seen < remaining || (seen == remaining && cut == len(p)) {
 		l.lines += seen
 		return p
 	}
