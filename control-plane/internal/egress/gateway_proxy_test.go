@@ -1438,13 +1438,13 @@ func TestGatewayClientCancellationDoesNotTripBreakerOrDialFallback(t *testing.T)
 		ctx, cancel := context.WithCancel(context.Background())
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, env.gate.URL+GatewayChatPath, strings.NewReader(`{"model":"build","stream":false,"messages":[]}`))
 		req.Header.Set("Authorization", "Bearer "+tok)
-		done := make(chan error, 1)
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			r, err := http.DefaultClient.Do(req)
 			if err == nil {
 				_ = r.Body.Close()
 			}
-			done <- err
 		}()
 		<-entered
 		cancel()

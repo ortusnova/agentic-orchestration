@@ -69,17 +69,6 @@ func newGatewayBreakers(now func() time.Time) *gatewayBreakers {
 	return &gatewayBreakers{state: map[string]*gatewayBreaker{}, now: now}
 }
 
-// available reports whether key is currently closed or ready to probe.
-func (b *gatewayBreakers) available(key string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	st, ok := b.state[key]
-	if !ok || st.openUntil.IsZero() {
-		return true
-	}
-	return !b.now().Before(st.openUntil) && !st.probing
-}
-
 // acquire checks whether key may be dialed now and reserves the single
 // in-flight half-open probe slot when the cooldown has elapsed.
 func (b *gatewayBreakers) acquire(key string) (allowed, probing bool) {

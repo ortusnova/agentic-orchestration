@@ -288,13 +288,13 @@ func TestOutwardAuthConfigErrorFailsOverAtOnce(t *testing.T) {
 	if got := ClassifyError(&AuthConfigError{Backend: "oauth", Detail: "no credential"}); got != FailureAuthConfigError {
 		t.Fatalf("class = %q, want auth_config_error", got)
 	}
-	if !breakers.available("k") {
+	if ok, _ := breakers.acquire("k"); !ok {
 		t.Fatal("a fresh circuit must be closed")
 	}
 	if opened := breakers.failureOfClass("k", FailureAuthConfigError); !opened {
 		t.Fatal("an auth error must open the target's circuit at once")
 	}
-	if breakers.available("k") {
+	if ok, _ := breakers.acquire("k"); ok {
 		t.Fatal("an open circuit must skip the target")
 	}
 	// A transient failure takes the full threshold, and fails over too.
@@ -303,12 +303,15 @@ func TestOutwardAuthConfigErrorFailsOverAtOnce(t *testing.T) {
 		if other.failureOfClass("k", FailureRetryableFailover) {
 			t.Fatalf("circuit opened at failure %d, want %d", i, gatewayBreakerThreshold)
 		}
-		if !other.available("k") {
+		if ok, _ := other.acquire("k"); !ok {
 			t.Fatalf("circuit opened at failure %d, want it closed", i)
 		}
 	}
-	if !other.failureOfClass("k", FailureRetryableFailover) || other.available("k") {
+	if !other.failureOfClass("k", FailureRetryableFailover) {
 		t.Fatalf("circuit did not open at failure %d", gatewayBreakerThreshold)
+	}
+	if ok, _ := other.acquire("k"); ok {
+		t.Fatalf("circuit stayed closed after failure %d", gatewayBreakerThreshold)
 	}
 	if !FailureAuthConfigError.FailsOver() || !FailureRetryableFailover.FailsOver() {
 		t.Fatal("auth and transient failures must both fail over")
