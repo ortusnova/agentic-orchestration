@@ -9,9 +9,12 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
-// A job whose {min, max} bounds are valid starts its machine at the
-// minimum on each axis: the bounds ask for no more than that.
-func TestRequiresBoundsStartAtMin(t *testing.T) {
+// A job whose {min, max} bounds are valid is dynamically sized between
+// {min, max} from live surplus via protocol.SolveAllocation: on an idle
+// 8 CPU / 24 GiB free mem / 190 GiB free disk host, {1..8} CPU scales to
+// 1 + 0.5*(8-1) = 4.5 (4 vCPUs), {2..16} GiB mem scales to 2 + 0.5*(24-2)
+// = 13 GiB (13312 MiB), and {4..40} GiB disk scales to cap 40 GiB.
+func TestRequiresBoundsDynamicSizing(t *testing.T) {
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Requires = protocol.Requires{
@@ -26,8 +29,9 @@ func TestRequiresBoundsStartAtMin(t *testing.T) {
 	if m == nil {
 		t.Fatalf("no machine: %s", h.describe())
 	}
-	if m.Spec().CPUs != 1 || m.Spec().MemMiB != 2*1024 || m.Spec().DiskGiB != 4 {
-		t.Fatalf("machine sized %d CPU, %d MiB, %d GiB; want the mins 1, 2048, 4", m.Spec().CPUs, m.Spec().MemMiB, m.Spec().DiskGiB)
+	if m.Spec().CPUs != 4 || m.Spec().MemMiB != 13*1024 || m.Spec().DiskGiB != 40 {
+		t.Fatalf("machine sized %d CPU, %d MiB, %d GiB; want dynamic solver grant 4, 13312, 40",
+			m.Spec().CPUs, m.Spec().MemMiB, m.Spec().DiskGiB)
 	}
 }
 
@@ -72,8 +76,9 @@ func TestRequiresPredicatesNestedStartsNestedMachine(t *testing.T) {
 	if !m.Spec().Nested {
 		t.Fatal("machine.Spec().Nested = false, want true from Predicates.Nested")
 	}
-	if m.Spec().CPUs != 1 {
-		t.Fatalf("machine.Spec().CPUs = %d, want ceil(0.5)=1", m.Spec().CPUs)
+	// On an idle 8-CPU host, Range(0.5, 4) scales up to its max of 4 CPUs.
+	if m.Spec().CPUs != 4 {
+		t.Fatalf("machine.Spec().CPUs = %d, want 4 from dynamic solver", m.Spec().CPUs)
 	}
 }
 

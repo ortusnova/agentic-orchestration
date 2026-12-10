@@ -27,6 +27,65 @@ type Forward struct {
 	GuestPort  int
 }
 
+// Cgroup configures the Linux cgroup v2 back-seat slice and scheduling
+// priority for sandboxes (design D3). On non-Linux hosts or hosts lacking
+// cgroup v2 delegation, sandbox launch degrades gracefully with a warning.
+type Cgroup struct {
+	// Slice is the cgroup v2 slice, relative to /sys/fs/cgroup.
+	// Default: "ortus-sandboxes.slice".
+	Slice string
+	// CPUWeight is cpu.weight (1..10000). Default: 15.
+	CPUWeight int
+	// IOWeight is io.weight (1..10000). Default: 15.
+	IOWeight int
+	// Nice is the task niceness (-20..19). Default: 10.
+	Nice int
+	// OOMScoreAdjust is /proc/<pid>/oom_score_adj (-1000..1000). Default: 500.
+	OOMScoreAdjust int
+	// MemoryHighPct is the soft memory.high limit as a percentage of host
+	// memory, set below the host swap threshold. Default: 90.
+	MemoryHighPct float64
+	// MemTotalBytes is the host's total memory in bytes, used to compute
+	// memory.high from MemoryHighPct. When zero, the Linux launcher reads
+	// MemTotal from /proc/meminfo.
+	MemTotalBytes uint64
+}
+
+// DefaultCgroup returns the default back-seat cgroup v2 slice settings.
+func DefaultCgroup() Cgroup {
+	return Cgroup{
+		Slice:          "ortus-sandboxes.slice",
+		CPUWeight:      15,
+		IOWeight:       15,
+		Nice:           10,
+		OOMScoreAdjust: 500,
+		MemoryHighPct:  90,
+	}
+}
+
+func (c Cgroup) normalized() Cgroup {
+	def := DefaultCgroup()
+	if c.Slice == "" {
+		c.Slice = def.Slice
+	}
+	if c.CPUWeight <= 0 {
+		c.CPUWeight = def.CPUWeight
+	}
+	if c.IOWeight <= 0 {
+		c.IOWeight = def.IOWeight
+	}
+	if c.Nice == 0 {
+		c.Nice = def.Nice
+	}
+	if c.OOMScoreAdjust == 0 {
+		c.OOMScoreAdjust = def.OOMScoreAdjust
+	}
+	if c.MemoryHighPct <= 0 {
+		c.MemoryHighPct = def.MemoryHighPct
+	}
+	return c
+}
+
 // Spec describes a machine.
 type Spec struct {
 	Name string
@@ -52,6 +111,33 @@ type Spec struct {
 	// Network, when not nil, gives the machine a network that reaches
 	// only what it allows; nil gives it none.
 	Network *Network
+	// Cgroup, when not nil, overrides the backend's cgroup v2 back-seat
+	// slice settings for this machine.
+	Cgroup *Cgroup
+}
+
+// ResourceStats reports a machine's live and peak CPU, memory, and disk usage.
+type ResourceStats struct {
+	// RSSBytes is the machine's live resident memory in bytes (cgroup memory.current).
+	RSSBytes uint64
+	// PeakMemBytes is the machine's peak memory in bytes (cgroup memory.peak).
+	PeakMemBytes uint64
+	// CPUUsage is the machine's live CPU usage in CPUs (cores).
+	CPUUsage float64
+	// CPUPeak is the peak CPU usage in CPUs observed for the machine.
+	CPUPeak float64
+	// CPUUsageTotal is cumulative CPU time consumed by the machine.
+	CPUUsageTotal time.Duration
+	// DiskBytes is the machine's live disk usage in bytes.
+	DiskBytes uint64
+	// PeakDiskBytes is the machine's peak disk usage in bytes.
+	PeakDiskBytes uint64
+}
+
+// ResourceMeter is implemented by machines that can report live RSS, peak
+// memory (memory.peak), CPU usage, and disk usage.
+type ResourceMeter interface {
+	ResourceStats(ctx context.Context) (ResourceStats, error)
 }
 
 // Network is a machine's egress allowlist (designs D8 and D15): smolvm's

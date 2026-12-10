@@ -24,6 +24,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/stdio"
@@ -58,9 +59,10 @@ type job struct {
 	// kept before it is deleted.
 	networked bool
 
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	done   chan struct{}
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+	startedAt time.Time
 
 	mu      sync.Mutex
 	m       machine.Machine
@@ -73,10 +75,133 @@ type job struct {
 	// not fall back); they go in the report.
 	stopCause       string
 	fallbackHarness string
+
+	// Adaptive resource allocation, live peak tracking, and pressure yield state.
+	allocated         protocol.Term
+	hasAllocated      bool
+	peak              protocol.Peak
+	peakMeasured      bool
+	yielding          bool
+	yieldReason       string
+	resumeSnapshotRef string
+	yieldDone         chan struct{}
 }
 
 func (j *job) id() string   { return j.offer.Job.ID }
 func (j *job) attempt() int { return j.offer.Job.Attempt }
+
+func (j *job) machine() machine.Machine {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.m
+}
+
+func (j *job) getAllocated() protocol.Term {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.hasAllocated {
+		return j.allocated
+	}
+	return j.offer.Job.Requires.Grants()
+}
+
+func (j *job) setAllocated(t protocol.Term) {
+	j.mu.Lock()
+	j.allocated = t
+	j.hasAllocated = true
+	j.mu.Unlock()
+}
+
+func (j *job) observeStats(st machine.ResourceStats) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.peakMeasured = true
+	cpu := max(nonNegFinite(st.CPUPeak), nonNegFinite(st.CPUUsage))
+	if cpu > j.peak.CPUPeak {
+		j.peak.CPUPeak = cpu
+	}
+	memGiB := float64(max(st.PeakMemBytes, st.RSSBytes)) / hostinfo.GiB
+	if memGiB > j.peak.MemPeakGiB {
+		j.peak.MemPeakGiB = memGiB
+	}
+	diskGiB := float64(max(st.PeakDiskBytes, st.DiskBytes)) / hostinfo.GiB
+	if diskGiB > j.peak.DiskPeakGiB {
+		j.peak.DiskPeakGiB = diskGiB
+	}
+}
+
+func (j *job) captureFinalPeak(ctx context.Context) {
+	m := j.machine()
+	if m == nil {
+		return
+	}
+	meter, ok := m.(machine.ResourceMeter)
+	if !ok {
+		return
+	}
+	mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if st, err := meter.ResourceStats(mctx); err == nil {
+		j.observeStats(st)
+	}
+}
+
+func (j *job) getPeak() (protocol.Peak, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.peak, j.peakMeasured
+}
+
+func (j *job) isYielding() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.yielding
+}
+
+func (j *job) markYielding(reason string) chan struct{} {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.yielding = true
+	if j.yieldReason == "" {
+		j.yieldReason = reason
+	}
+	if j.yieldDone == nil {
+		j.yieldDone = make(chan struct{})
+	}
+	return j.yieldDone
+}
+
+func (j *job) waitYieldDone() {
+	j.mu.Lock()
+	ch := j.yieldDone
+	j.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+func (j *job) setYieldResult(reason, resumeRef string) {
+	j.mu.Lock()
+	j.yielding = true
+	if reason != "" {
+		j.yieldReason = reason
+	}
+	j.resumeSnapshotRef = resumeRef
+	j.mu.Unlock()
+}
+
+func (j *job) yieldState() (bool, string, string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.yielding, j.yieldReason, j.resumeSnapshotRef
+}
+
+func nonNegFinite(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	return v
+}
 
 func (j *job) listeners() []net.Addr {
 	j.mu.Lock()
@@ -231,24 +356,105 @@ func (j *job) finish(work func(dir string) (string, string)) {
 		j.log.Info("job left running for the daemon's next start", slog.String("machine", name))
 		return
 	}
+	// If a sustained-pressure yield checkpoint is in progress, let it finish
+	// before reading final peak metrics and deleting the sandbox.
+	j.waitYieldDone()
+	j.captureFinalPeak(context.Background())
+
 	machineState := j.dispose()
+	alloc := j.getAllocated()
+	peak, peakMeasured := j.getPeak()
+	yielded, yieldReason, resumeRef := j.yieldState()
+	if errors.Is(context.Cause(j.ctx), errYield) {
+		yielded = true
+	}
+
 	if errors.Is(context.Cause(j.ctx), errJobGone) {
+		j.emitExitTelemetry(protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
 		j.log.Info("job released: the control plane no longer wants the job; not reporting", slog.String("machine", machineState))
 		return
 	}
 	if j.lost() {
+		j.emitExitTelemetry(protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
 		j.log.Info("attempt ended by the control plane; not reporting", slog.String("machine", machineState))
 		return
 	}
 	if errors.Is(context.Cause(j.ctx), errSilent) {
 		outcome, reason = protocol.OutcomeFailed, errSilent.Error()
 	}
-	rep := protocol.Report{Outcome: outcome, Reason: reason, Machine: machineState}
+	if yielded {
+		outcome = protocol.OutcomeFailed
+		if yieldReason != "" {
+			reason = fmt.Sprintf("yielded under sustained host pressure (%s)", yieldReason)
+		} else {
+			reason = "yielded under sustained host pressure"
+		}
+	}
+
+	j.emitExitTelemetry(outcome, yielded, yieldReason, resumeRef, alloc, peak)
+
+	rep := protocol.Report{
+		Outcome:   outcome,
+		Reason:    reason,
+		Machine:   machineState,
+		Allocated: &alloc,
+	}
+	if peakMeasured {
+		p := peak
+		rep.Peak = &p
+	}
+	if yielded {
+		rep.Yielded = true
+		rep.YieldReason = yieldReason
+		rep.ResumeSnapshotRef = resumeRef
+	}
 	if j.stopCause != "" {
 		rep.StopCause = j.stopCause
 		rep.FallbackHarness = j.fallbackHarness
 	}
 	j.d.report(j.log, j.id(), j.attempt(), rep)
+}
+
+func (j *job) emitExitTelemetry(outcome string, yielded bool, yieldReason, resumeRef string, alloc protocol.Term, peak protocol.Peak) {
+	req := j.offer.Job.Requires
+	telemetryOutcome := outcome
+	if yielded {
+		telemetryOutcome = "yielded"
+	}
+	attrs := []slog.Attr{
+		slog.String("resource_event", "attempt_resources"),
+		slog.String("job_id", j.id()),
+		slog.Int("attempt", j.attempt()),
+		slog.String("worker_id", j.d.cfg.WorkerID),
+		slog.String("deploy_env", j.d.cfg.DeployEnv),
+		slog.String("outcome", telemetryOutcome),
+		slog.Group("requested",
+			slog.Float64("cpu", nonNegFinite(req.CPU.Min)),
+			slog.Float64("mem_gib", nonNegFinite(req.MemGiB.Min)),
+			slog.Float64("disk_gib", nonNegFinite(req.DiskGiB.Min)),
+		),
+		slog.Group("max",
+			slog.Float64("cpu", nonNegFinite(req.CPU.Max)),
+			slog.Float64("mem_gib", nonNegFinite(req.MemGiB.Max)),
+			slog.Float64("disk_gib", nonNegFinite(req.DiskGiB.Max)),
+		),
+		slog.Group("allocated",
+			slog.Float64("cpu", nonNegFinite(alloc.CPU)),
+			slog.Float64("mem_gib", nonNegFinite(alloc.MemGiB)),
+			slog.Float64("disk_gib", nonNegFinite(alloc.DiskGiB)),
+		),
+		slog.Float64("cpu_peak", nonNegFinite(peak.CPUPeak)),
+		slog.Float64("mem_peak_gib", nonNegFinite(peak.MemPeakGiB)),
+		slog.Float64("disk_peak_gib", nonNegFinite(peak.DiskPeakGiB)),
+	}
+	if yielded {
+		attrs = append(attrs,
+			slog.Bool("yielded", true),
+			slog.String("yield_reason", yieldReason),
+			slog.String("resume_snapshot_ref", resumeRef),
+		)
+	}
+	j.d.log.LogAttrs(context.Background(), slog.LevelInfo, "job exit resource telemetry", attrs...)
 }
 
 // dispose deletes the machine and returns the state it is left in.
@@ -335,7 +541,36 @@ func (j *job) serveForwarders(dir string) error {
 	return nil
 }
 
-// spec is the spec of the job's machine, its state in dir.
+func sizedAxisInt(granted, minVal, maxVal float64) int {
+	if granted <= 0 && minVal <= 0 {
+		return 0
+	}
+	minInt := int(math.Ceil(minVal))
+	if minVal > 0 && minInt < 1 {
+		minInt = 1
+	}
+	v := max(int(math.Floor(granted+1e-9)), minInt)
+	if maxInt := int(math.Ceil(maxVal)); maxInt > 0 && v > maxInt {
+		v = maxInt
+	}
+	return v
+}
+
+func sizedAxisMiB(grantedGiB, minGiB, maxGiB float64) int {
+	if grantedGiB <= 0 && minGiB <= 0 {
+		return 0
+	}
+	minMiB := int(math.Ceil(minGiB * 1024))
+	v := max(int(math.Floor(grantedGiB*1024+1e-9)), minMiB)
+	if maxMiB := int(math.Ceil(maxGiB * 1024)); maxMiB > 0 && v > maxMiB {
+		v = maxMiB
+	}
+	return v
+}
+
+// spec is the spec of the job's machine, its state in dir. It dynamically sizes
+// CPUs, MemMiB, and DiskGiB between {min, max} using protocol.SolveAllocation
+// and populates the configured Linux cgroup v2 back-seat settings.
 func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 	pack, err := j.d.cfg.Smolvm.Pack(j.offer.Run.Image)
 	if err != nil {
@@ -354,16 +589,56 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 	if err != nil {
 		return machine.Spec{}, config.Image{}, fmt.Errorf("host folders: %w", err)
 	}
+
+	snap, snapErr := j.d.probe.Snapshot(j.d.cfg.DiskPath)
+	j.mu.Lock()
+	hasAlloc := j.hasAllocated
+	j.mu.Unlock()
+	if !hasAlloc {
+		if snapErr == nil {
+			h, _, _ := j.d.headroom(context.Background(), snap)
+			if alloc := j.d.solveFor(r, h); alloc.Admitted() {
+				j.setAllocated(alloc.Grant())
+			} else {
+				j.setAllocated(r.Grants())
+			}
+		} else {
+			j.setAllocated(r.Grants())
+		}
+	}
+	grant := j.getAllocated()
+
+	cgCfg := j.d.cfg.CgroupSettings()
+	var memTotalBytes uint64
+	if snapErr == nil && snap.MemTotalGiB > 0 {
+		memTotalBytes = uint64(snap.MemTotalGiB * hostinfo.GiB)
+	}
+
 	labelKey, labelValue := j.d.cfg.Label()
 	nested := slices.Contains(r.Capabilities, CapabilityNested) ||
 		(r.Predicates != nil && r.Predicates.Nested != nil && *r.Predicates.Nested)
 	spec := machine.Spec{
-		Name: j.d.MachineName(j.id(), j.attempt()), Pack: pack, User: user,
-		CPUs: int(math.Ceil(r.CPU.Min)), MemMiB: int(math.Ceil(r.MemGiB.Min * 1024)), DiskGiB: int(math.Ceil(r.DiskGiB.Min)),
+		Name:    j.d.MachineName(j.id(), j.attempt()),
+		Pack:    pack,
+		User:    user,
+		CPUs:    sizedAxisInt(grant.CPU, r.CPU.Min, r.CPU.Max),
+		MemMiB:  sizedAxisMiB(grant.MemGiB, r.MemGiB.Min, r.MemGiB.Max),
+		DiskGiB: sizedAxisInt(grant.DiskGiB, r.DiskGiB.Min, r.DiskGiB.Max),
 		Labels: map[string]string{machine.LabelJob: j.id(), "worker-daemon.attempt": strconv.Itoa(j.attempt()),
 			labelKey: labelValue},
-		Share: filepath.Join(dir, "share"), Forwards: j.forwards(dir),
-		Nested: nested, Mounts: mounts,
+		Share:    filepath.Join(dir, "share"),
+		Forwards: j.forwards(dir),
+		Nested:   nested,
+		Mounts:   mounts,
+		Cgroup: &machine.Cgroup{
+			Slice:          cgCfg.Slice,
+			CPUWeight:      cgCfg.CPUWeight,
+			IOWeight:       cgCfg.IOWeight,
+			Nice:           cgCfg.Nice,
+			OOMScoreAdjust: cgCfg.OOMScoreAdjust,
+			MemoryHighPct:  cgCfg.MemoryHighPct,
+			MemTotalBytes:  memTotalBytes,
+		},
 	}
 	if img.LibDir != "" {
 		spec.HostEnv = []string{"SMOLVM_LIB_DIR=" + img.LibDir}
