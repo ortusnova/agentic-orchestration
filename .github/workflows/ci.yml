@@ -148,13 +148,18 @@ jobs:
         with:
           go-version-file: go.work
           cache-dependency-path: "*/go.sum"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
       - name: Install podman and podman-compose
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q podman pipx
+          sudo apt-get install -y -q podman
           # 1.5 or later runs each health check as its command, not
           # through /bin/sh, which the images built here do not have.
-          pipx install podman-compose==1.6.0
+          uv tool install podman-compose==1.6.0
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           podman --version
           podman-compose --version
           podman info --format 'rootless: {{.Host.Security.Rootless}}'
