@@ -519,7 +519,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	// Protected-path modifications ALWAYS escalate to arch-boundary regardless
 	// of green CI or review.
 	archSigned := a.hasArchBoundarySignedApproval(ctx, wc, spec.StoryID)
-	pr := PullRequest{Number: ev.PullRequestNumber, URL: ev.PullRequestURL, HeadSHA: headSHA}
+	pr := PullRequest{Number: ev.PullRequestNumber, URL: ev.PullRequestURL}
 	diff, diffErr := a.inspectDiff(ctx, spec, pr, space, headSHA, &ev)
 	if diffErr != nil {
 		evidence["protected_paths_checked"] = "false"
@@ -646,14 +646,18 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 				Evidence:      evidence,
 			}, nil
 		}
+		evidence["check:"+ch] = "passed"
 	}
-	if spec.ReviewMode == "ui" && ev.ClickProofsHead != headSHA {
-		return deliverable.GateResult{
-			Passed:        false,
-			GateName:      "ui-click-proofs",
-			VerdictReason: fmt.Sprintf("click-proofs head %q does not match PR head %q", ev.ClickProofsHead, headSHA),
-			Evidence:      evidence,
-		}, nil
+	if spec.ReviewMode == "ui" {
+		if ev.ClickProofsHead != headSHA {
+			return deliverable.GateResult{
+				Passed:        false,
+				GateName:      "ui-click-proofs",
+				VerdictReason: fmt.Sprintf("click-proofs head %q does not match PR head %q", ev.ClickProofsHead, headSHA),
+				Evidence:      evidence,
+			}, nil
+		}
+		evidence["click_proofs_head"] = ev.ClickProofsHead
 	}
 
 	// 3. Cross-model AdversarialReviewer stage.
@@ -877,10 +881,10 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	if headSHA == "" {
 		return deliverable.ShipResult{}, errors.New("engineering: session produced no head commit SHA")
 	}
-	if gateHead := gate.Evidence["head_sha"]; gateHead != "" && gateHead != headSHA {
-		return deliverable.ShipResult{}, fmt.Errorf("%w: gate-verified head %s does not match session head %s", deliverable.ErrGateFailed, gateHead, headSHA)
+	if gateHead := gate.Evidence["head_sha"]; gateHead != headSHA {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: gate-verified head %q does not match session head %q", deliverable.ErrGateFailed, gateHead, headSHA)
 	}
-	if gateWC := gate.Evidence["work_class"]; gateWC != "" && gateWC != wc.ID {
+	if gateWC := gate.Evidence["work_class"]; gateWC != wc.ID {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: gate work_class %q does not match active work_class %q", deliverable.ErrGateFailed, gateWC, wc.ID)
 	}
 
@@ -1012,7 +1016,7 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	}
 	res.Metadata["protected_paths_clean"] = "true"
 
-	verificationPassed := verifyShipProofEvidence(wc, gate.Evidence)
+	verificationPassed := verifyShipProofEvidence(spec, wc, headSHA, gate.Evidence)
 
 	switch wc.Gates.Ship {
 	case GateAutoMergeMain, GateAutoMerge:
@@ -1129,14 +1133,25 @@ func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullReques
 		return inspector.InspectPRDiff(ctx, spec, pr, headSHA)
 	}
 	if space.RootDir != "" {
-		if _, err := os.Lstat(filepath.Join(space.RootDir, ".git")); err == nil {
+		rootDir := space.RootDir
+		gitBin := ""
+		if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil {
+			gitBin = gw.Git
+			if gw.Root != "" {
+				confined, err := confineDir(gw.Root, rootDir)
+				if err != nil {
+					return PRDiff{}, fmt.Errorf("engineering: invalid workspace root for diff inspection: %w", err)
+				}
+				rootDir = confined
+			}
+		}
+		if dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil {
+			if dotGitInfo.Mode()&os.ModeSymlink != 0 {
+				return PRDiff{}, errors.New("engineering: refusing workspace with symlink .git")
+			}
 			baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
 			if baseRef != "" && headSHA != "" {
-				gitBin := ""
-				if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil {
-					gitBin = gw.Git
-				}
-				return InspectLocalGitDiff(ctx, gitBin, space.RootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
+				return InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
 			}
 		}
 	}
@@ -1184,11 +1199,11 @@ func devVMProofPassed(ev GateEvidence) bool {
 	return false
 }
 
-func verifyShipProofEvidence(wc WorkClass, evidence map[string]string) bool {
+func verifyShipProofEvidence(spec StorySpec, wc WorkClass, headSHA string, evidence map[string]string) bool {
 	if evidence["verification_bar_passed"] != "true" {
 		return false
 	}
-	if wc.VerificationBar.RequireCI && evidence["ci_status"] != "passed" {
+	if (wc.VerificationBar.RequireCI || spec.RequireCI) && evidence["ci_status"] != "passed" {
 		return false
 	}
 	if wc.VerificationBar.RequireTests && evidence["tests_passed"] != "true" {
@@ -1201,6 +1216,18 @@ func verifyShipProofEvidence(wc WorkClass, evidence map[string]string) bool {
 		return false
 	}
 	if wc.RequiresDevVMProof() && evidence["live_proof_passed"] != "true" {
+		return false
+	}
+	for _, ch := range wc.VerificationBar.RequiredChecks {
+		switch ch {
+		case "adversarial_review", "live_proof", "dev_proof", "vm_proof", "dev_vm_proof":
+			continue
+		}
+		if evidence["check:"+ch] != "passed" {
+			return false
+		}
+	}
+	if spec.ReviewMode == "ui" && evidence["click_proofs_head"] != headSHA {
 		return false
 	}
 	if wc.RequiresAdversarialReview() && evidence["adversarial_review_status"] != "passed" {

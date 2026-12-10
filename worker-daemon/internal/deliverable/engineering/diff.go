@@ -42,10 +42,13 @@ func (g *GitHubSCM) InspectPRDiff(ctx context.Context, spec StorySpec, pr PullRe
 	if !validRepository(spec.Repository) {
 		return PRDiff{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
 	}
-	if pr.Number <= 0 {
+	if pr.Number <= 0 || (headSHA != "" && pr.HeadSHA == "") {
 		found, err := g.findPullRequest(ctx, spec)
 		if err != nil {
 			return PRDiff{}, fmt.Errorf("engineering: resolve PR for diff inspection: %w", err)
+		}
+		if pr.Number > 0 && found.Number != pr.Number {
+			return PRDiff{}, fmt.Errorf("engineering: expected PR #%d for branch %s, found #%d", pr.Number, spec.Branch, found.Number)
 		}
 		pr = found
 	}
@@ -151,7 +154,7 @@ func InspectLocalGitDiff(ctx context.Context, gitBin, dir, baseRef, headRef stri
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	rangeSpec := baseRef + ".." + headRef
+	rangeSpec := baseRef + "..." + headRef
 	nameArgs := append(hostGitArgs(dir), "diff", "--name-status", "-z", "-M", "-C", rangeSpec)
 	cmd := exec.CommandContext(cctx, gitBin, nameArgs...) // #nosec G204 -- validated refs and host git flags
 	var nameOut, nameErr bytes.Buffer

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -560,6 +561,21 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 			wantRsn: ReasonProtectedPath,
 		},
 		{
+			name:    "repo_sortie_egress_allowlist",
+			entries: []DiffEntry{{Operation: DiffModify, Path: ".sortie/egress.yaml"}},
+			wantRsn: ReasonProtectedPath,
+		},
+		{
+			name:    "repo_sortie_forge_auth",
+			entries: []DiffEntry{{Operation: DiffModify, Path: ".sortie/forge.yaml"}},
+			wantRsn: ReasonProtectedPath,
+		},
+		{
+			name:    "nono_rollout_script",
+			entries: []DiffEntry{{Operation: DiffModify, Path: "deploy/nono-rollout.sh"}},
+			wantRsn: ReasonProtectedPath,
+		},
+		{
 			name:    "workclass_policy_file",
 			entries: []DiffEntry{{Operation: DiffModify, Path: "deploy/workclass-overlay.json"}},
 			wantRsn: ReasonProtectedPath,
@@ -1050,6 +1066,177 @@ func TestGitHubSCMInspectPRDiffAndLocalGitRenameIntegration(t *testing.T) {
 		}
 		if !gateRes.NeedsHuman || gateRes.GateName != WorkClassArchBoundary {
 			t.Fatalf("unexpected gateRes: %+v", gateRes)
+		}
+	})
+}
+
+func TestWorkClassHardeningEdgeCases(t *testing.T) {
+	t.Run("ship_rejects_missing_head_sha_workclass_or_custom_required_check", func(t *testing.T) {
+		wc := autonomousFeatureWorkClass()
+		wc.VerificationBar.RequiredChecks = append(wc.VerificationBar.RequiredChecks, "security_scan")
+
+		scm := &fakeSCM{}
+		adapter := &Adapter{
+			Workspaces: &fakeWorkspaces{},
+			SCM:        scm,
+			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-hard", Files: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/internal/deliverable/engineering/ok.go"}}}},
+		}
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-hard", RunID: "run-hard", Deliverable: Kind, DeployEnv: "dev",
+			Input: mustJSON(t, StorySpec{
+				StoryID: "ONS-960", Repository: "ortusnova/agentic-orchestration", BaseBranch: "main", Branch: "feat/hard",
+				WorkClass: wc,
+			}),
+		}
+		session := deliverable.SessionResult{Metadata: map[string]string{"head_sha": "head-hard"}}
+
+		// Missing head_sha in GateResult.Evidence must fail closed.
+		missingHead := deliverable.GateResult{
+			Passed: true,
+			Evidence: map[string]string{
+				"work_class": WorkClassAutonomousFeature,
+			},
+		}
+		if _, err := adapter.ShipDeliverable(context.Background(), ws, deliverable.Workspace{}, session, missingHead); !errors.Is(err, deliverable.ErrGateFailed) {
+			t.Fatalf("missing gate head_sha must fail with ErrGateFailed, got %v", err)
+		}
+
+		// Missing work_class in GateResult.Evidence must fail closed.
+		missingWC := deliverable.GateResult{
+			Passed: true,
+			Evidence: map[string]string{
+				"head_sha": "head-hard",
+			},
+		}
+		if _, err := adapter.ShipDeliverable(context.Background(), ws, deliverable.Workspace{}, session, missingWC); !errors.Is(err, deliverable.ErrGateFailed) {
+			t.Fatalf("missing gate work_class must fail with ErrGateFailed, got %v", err)
+		}
+
+		// Missing custom required check proof must block auto-merge.
+		missingCheck := deliverable.GateResult{
+			Passed: true,
+			Evidence: map[string]string{
+				"work_class":                WorkClassAutonomousFeature,
+				"head_sha":                  "head-hard",
+				"ci_status":                 "passed",
+				"tests_passed":              "true",
+				"lint_passed":               "true",
+				"criteria_passed":           "true",
+				"live_proof_passed":         "true",
+				"adversarial_review_status": "passed",
+				"verification_bar_passed":   "true",
+			},
+		}
+		if _, err := adapter.ShipDeliverable(context.Background(), ws, deliverable.Workspace{}, session, missingCheck); !errors.Is(err, deliverable.ErrGateFailed) {
+			t.Fatalf("missing custom required check must fail with ErrGateFailed, got %v", err)
+		}
+		if scm.merged != 0 {
+			t.Fatalf("MergePullRequest must not run on missing gate evidence, merged=%d", scm.merged)
+		}
+	})
+
+	t.Run("github_scm_inspect_diff_detects_live_head_drift_when_pr_head_unset", func(t *testing.T) {
+		expectedHead := "0123456789abcdef0123456789abcdef01234567"
+		driftedHead := "fedcba9876543210fedcba9876543210fedcba98"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/ortusnova/agentic-orchestration/pulls":
+				_, _ = w.Write([]byte(`[{"number":88,"html_url":"https://github.com/ortusnova/agentic-orchestration/pull/88","head":{"sha":"` + driftedHead + `"}}]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tokFile := filepath.Join(t.TempDir(), "gh-token")
+		writeFile(t, tokFile, "gh-test-token\n")
+		scm := NewGitHubSCM(tokFile, srv.Client())
+		scm.API = srv.URL
+
+		ev := greenWorkClassEvidence()
+		ev.PullRequestNumber = 88
+		adapter := &Adapter{
+			Gates:    &fakeGates{ev: ev},
+			SCM:      scm,
+			Reviewer: &fakeAdversarialReviewer{res: AdversarialReviewResult{Passed: true, ModelAlias: "review"}},
+		}
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-drift", RunID: "run-drift", Deliverable: Kind, DeployEnv: "dev",
+			Input: mustJSON(t, StorySpec{
+				StoryID: "ONS-961", Repository: "ortusnova/agentic-orchestration", BaseBranch: "main", Branch: "feat/drift",
+				WorkClass: autonomousFeatureWorkClass(),
+			}),
+		}
+		_, err := adapter.VerifyGate(context.Background(), ws, deliverable.Workspace{}, deliverable.SessionResult{
+			Metadata: map[string]string{"head_sha": expectedHead},
+		})
+		if !errors.Is(err, deliverable.ErrHumanWait) {
+			t.Fatalf("live PR head drift must fail closed with ErrHumanWait, got %v", err)
+		}
+		var esc *ArchBoundaryEscalationError
+		if !errors.As(err, &esc) || esc.Reason != ReasonDiffInspectionError {
+			t.Fatalf("expected ArchBoundaryEscalationError(diff_inspection_failed), got %+v (%v)", esc, err)
+		}
+	})
+
+	t.Run("local_git_diff_uses_merge_base_when_main_advances", func(t *testing.T) {
+		repoDir := t.TempDir()
+		git(t, repoDir, "init", "--quiet", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "worker-daemon", "a.go"), "package a\n")
+		git(t, repoDir, "add", "-A")
+		git(t, repoDir, "commit", "--quiet", "-m", "initial")
+
+		git(t, repoDir, "checkout", "--quiet", "-b", "feat/clean")
+		writeFile(t, filepath.Join(repoDir, "worker-daemon", "b.go"), "package b\n")
+		git(t, repoDir, "add", "-A")
+		git(t, repoDir, "commit", "--quiet", "-m", "feature commit")
+		headSHA := strings.TrimSpace(git(t, repoDir, "rev-parse", "HEAD"))
+
+		// Advance main with an unrelated protected-path commit.
+		git(t, repoDir, "checkout", "--quiet", "main")
+		writeFile(t, filepath.Join(repoDir, ".sortie", "egress.yaml"), "version: 1\n")
+		git(t, repoDir, "add", "-A")
+		git(t, repoDir, "commit", "--quiet", "-m", "main egress update")
+		git(t, repoDir, "checkout", "--quiet", "feat/clean")
+
+		diff, err := InspectLocalGitDiff(context.Background(), "", repoDir, "main", headSHA, 0)
+		if err != nil {
+			t.Fatalf("InspectLocalGitDiff failed: %v", err)
+		}
+		if len(diff.Files) != 1 || diff.Files[0].Path != "worker-daemon/b.go" {
+			t.Fatalf("merge-base diff should only include PR changes, got %+v", diff.Files)
+		}
+	})
+
+	t.Run("local_git_fallback_refuses_symlink_dot_git", func(t *testing.T) {
+		root := t.TempDir()
+		fakeGit := t.TempDir()
+		if err := os.Symlink(fakeGit, filepath.Join(root, ".git")); err != nil {
+			t.Fatalf("symlink .git: %v", err)
+		}
+		adapter := &Adapter{
+			Gates:    &fakeGates{ev: greenWorkClassEvidence()},
+			Reviewer: &fakeAdversarialReviewer{res: AdversarialReviewResult{Passed: true, ModelAlias: "review"}},
+		}
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-sym", RunID: "run-sym", Deliverable: Kind, DeployEnv: "dev",
+			Input: mustJSON(t, StorySpec{
+				StoryID: "ONS-962", Repository: "ortusnova/agentic-orchestration", BaseBranch: "main", Branch: "feat/sym",
+				WorkClass: autonomousFeatureWorkClass(),
+			}),
+		}
+		_, err := adapter.VerifyGate(
+			context.Background(),
+			ws,
+			deliverable.Workspace{RootDir: root, Metadata: map[string]string{"base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+			deliverable.SessionResult{Metadata: map[string]string{"head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+		)
+		if !errors.Is(err, deliverable.ErrHumanWait) {
+			t.Fatalf("symlink .git must fail closed with ErrHumanWait, got %v", err)
+		}
+		var esc *ArchBoundaryEscalationError
+		if !errors.As(err, &esc) || esc.Reason != ReasonDiffInspectionError {
+			t.Fatalf("expected ArchBoundaryEscalationError(diff_inspection_failed), got %+v (%v)", esc, err)
 		}
 	})
 }
