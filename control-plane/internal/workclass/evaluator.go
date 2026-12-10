@@ -323,6 +323,17 @@ func checkPreExecuteGate(wc WorkClass, req GateRequest) Decision {
 
 func checkShipGate(wc WorkClass, req GateRequest) Decision {
 	policy := wc.Gates.Ship
+	if req.ShipAction != "" && (!req.ShipAction.ValidForShip() || req.ShipAction == GateDeny) {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonGateDenied,
+			Message:     fmt.Sprintf("workclass %q: invalid ship action %q", wc.ID, req.ShipAction),
+			GatePolicy:  policy,
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
 	if req.TouchesProtectedPaths && !req.ArchBoundarySignedApproval {
 		return Decision{
 			Allowed:     false,
@@ -586,10 +597,13 @@ func extractDiffPaths(entry DiffEntry) ([]string, error) {
 		if entry.OldPath == "" || entry.NewPath == "" {
 			return nil, fmt.Errorf("%s diff entry requires both old_path and new_path", entry.Operation)
 		}
-		if entry.OldPath == entry.NewPath {
-			return []string{entry.OldPath}, nil
+		out := []string{entry.OldPath}
+		for _, p := range []string{entry.NewPath, entry.Path} {
+			if p != "" && !slices.Contains(out, p) {
+				out = append(out, p)
+			}
 		}
-		return []string{entry.OldPath, entry.NewPath}, nil
+		return out, nil
 	default:
 		return nil, fmt.Errorf("unknown diff operation %q", entry.Operation)
 	}

@@ -364,6 +364,32 @@ func TestCheckGateResolution(t *testing.T) {
 			wantAction: GateActionDeny,
 		},
 		{
+			name: "ship_unknown_action_fails_closed",
+			req: GateRequest{
+				WorkClassID:        PresetOpsRepair,
+				Phase:              GatePhaseShip,
+				VerificationPassed: true,
+				PRReviewed:         true,
+				ShipAction:         GatePolicy("force_push"),
+			},
+			wantAllow:  false,
+			wantReason: ReasonGateDenied,
+			wantAction: GateActionDeny,
+		},
+		{
+			name: "ship_deny_action_fails_closed",
+			req: GateRequest{
+				WorkClassID:        PresetReleaseSteward,
+				Phase:              GatePhaseShip,
+				VerificationPassed: true,
+				SignedApproved:     true,
+				ShipAction:         GateDeny,
+			},
+			wantAllow:  false,
+			wantReason: ReasonGateDenied,
+			wantAction: GateActionDeny,
+		},
+		{
 			name: "unknown_gate_phase_fails_closed",
 			req: GateRequest{
 				WorkClassID: PresetAutonomousFeature,
@@ -518,6 +544,20 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 		})
 		if dBadRename.Allowed || dBadRename.Reason != ReasonMalformedPath {
 			t.Fatalf("incomplete rename = %+v, want denied/%s", dBadRename, ReasonMalformedPath)
+		}
+
+		// Rename with smuggled protected Path field is still inspected.
+		dSmuggled := ev.CheckPaths(PathCheckRequest{
+			WorkClassID: PresetAutonomousFeature,
+			Entries: []DiffEntry{{
+				Operation: DiffRename,
+				OldPath:   "docs/a.md",
+				NewPath:   "docs/b.md",
+				Path:      "workclass.json",
+			}},
+		})
+		if dSmuggled.Allowed || dSmuggled.Reason != ReasonProtectedPath {
+			t.Fatalf("rename with smuggled Path = %+v, want denied/%s", dSmuggled, ReasonProtectedPath)
 		}
 	})
 

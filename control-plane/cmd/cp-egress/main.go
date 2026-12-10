@@ -41,6 +41,9 @@ func main() {
 func run() error {
 	listen, cfg, err := parseFlags(os.Args[1:])
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))

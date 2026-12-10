@@ -19,11 +19,11 @@ const maxOverlayConfigBytes = 1 << 20
 
 // overlayFile is the declarative JSON shape of a node's deployment overlay.
 type overlayFile struct {
-	Version        string                    `json:"version,omitempty"`
-	Node           string                    `json:"node,omitempty"`
-	PlanningStore  *planningStorePatch       `json:"planning_store,omitempty"`
-	ProtectedPaths []string                  `json:"protected_paths,omitempty"`
-	WorkClasses    map[string]workClassPatch `json:"workclasses,omitempty"`
+	Version        string                     `json:"version,omitempty"`
+	Node           string                     `json:"node,omitempty"`
+	PlanningStore  *planningStorePatch        `json:"planning_store,omitempty"`
+	ProtectedPaths []string                   `json:"protected_paths,omitempty"`
+	WorkClasses    map[string]*workClassPatch `json:"workclasses,omitempty"`
 }
 
 type planningStorePatch struct {
@@ -110,6 +110,9 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := requireJSONObjectRoot(raw, "overlay"); err != nil {
+		return nil, err
+	}
 	if err := rejectDuplicateJSONKeys(raw, "overlay"); err != nil {
 		return nil, err
 	}
@@ -162,6 +165,9 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 			return nil, fmt.Errorf("workclass overlay: invalid workclass key %q: must match %s", id, slugPattern.String())
 		}
 		patch := ov.WorkClasses[id]
+		if patch == nil {
+			return nil, fmt.Errorf("workclass overlay: workclass %q must be a JSON object, not null", id)
+		}
 		if patch.ID != nil && *patch.ID != id {
 			return nil, fmt.Errorf("workclass overlay: workclass %q declares mismatched id %q", id, *patch.ID)
 		}
@@ -174,7 +180,7 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 				},
 			}
 		}
-		merged, err := applyWorkClassPatch(wc, patch)
+		merged, err := applyWorkClassPatch(wc, *patch)
 		if err != nil {
 			return nil, err
 		}
@@ -377,8 +383,25 @@ func appendUniqueStrings(base, extra []string) []string {
 	return out
 }
 
+// requireJSONObjectRoot rejects top-level JSON values that are not objects
+// (such as "null", which encoding/json would otherwise decode into a zero
+// struct without error).
+func requireJSONObjectRoot(raw []byte, label string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		// Let the typed decoder report malformed JSON syntax or EOF.
+		return nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("workclass %s: root JSON value must be an object", label)
+	}
+	return nil
+}
+
 // rejectDuplicateJSONKeys recursively checks every JSON object in raw for
-// duplicate keys, because encoding/json silently keeps the last key.
+// duplicate keys (case-insensitively, matching encoding/json struct field
+// resolution), because encoding/json silently keeps the last key.
 func rejectDuplicateJSONKeys(raw []byte, label string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
@@ -406,14 +429,15 @@ func checkJSONTokenDuplicates(dec *json.Decoder, first json.Token, label, pathPr
 			if !ok {
 				return nil
 			}
-			if seen[key] {
+			normKey := strings.ToLower(key)
+			if seen[normKey] {
 				loc := "root"
 				if pathPrefix != "" {
 					loc = pathPrefix
 				}
 				return fmt.Errorf("workclass %s: duplicate key %q in %s", label, key, loc)
 			}
-			seen[key] = true
+			seen[normKey] = true
 			valTok, err := dec.Token()
 			if err != nil {
 				return nil

@@ -358,6 +358,21 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 			wantErr: "duplicate key",
 		},
 		{
+			name:    "case_folded_duplicate_json_key",
+			json:    `{"workclasses":{"autonomous-feature":{"gates":{"ship":"pr_review","SHIP":"auto_merge"}}}}`,
+			wantErr: "duplicate key",
+		},
+		{
+			name:    "null_root_json_rejected",
+			json:    `null`,
+			wantErr: "root JSON value must be an object",
+		},
+		{
+			name:    "null_workclass_entry_rejected",
+			json:    `{"workclasses":{"ops-triage":null}}`,
+			wantErr: "must be a JSON object, not null",
+		},
+		{
 			name:    "trailing_json_data",
 			json:    `{"version":"v1"}{"extra":true}`,
 			wantErr: "trailing data",

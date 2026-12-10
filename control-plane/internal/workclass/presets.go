@@ -90,6 +90,9 @@ func loadPresetsFromFS(fsys fs.FS) (*Catalog, error) {
 }
 
 func decodeStrictWorkClass(raw []byte, label string) (WorkClass, error) {
+	if err := requireJSONObjectRoot(raw, label); err != nil {
+		return WorkClass{}, err
+	}
 	if err := rejectDuplicateJSONKeys(raw, label); err != nil {
 		return WorkClass{}, err
 	}
