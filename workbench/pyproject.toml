@@ -24,6 +24,7 @@ Source = "https://github.com/ortusnova/agentic-orchestration"
 [project.scripts]
 planlib = "planlib.cli:main"
 workbench = "workbench.cli:main"
+ao = "workbench.ao_cli:main"
 
 [dependency-groups]
 dev = [
