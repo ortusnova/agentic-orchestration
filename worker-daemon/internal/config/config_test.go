@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -293,6 +294,7 @@ func TestPressureDefaultsAndHysteresis(t *testing.T) {
 		"high over 100":            {`{"high_pct":101}`, "pressure.high_pct"},
 		"negative swap-in":         {`{"swap_in_pages_per_sec":-1}`, "pressure.swap_in_pages_per_sec"},
 		"yield_after too short":    {`{"yield_after":0.5}`, "pressure.yield_after"},
+		"yield_after overflows":    {`{"yield_after":1e12}`, "pressure.yield_after"},
 		"yield_after a bad string": {`{"yield_after":"soon"}`, "pressure.yield_after"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -337,6 +339,10 @@ func TestCgroupDefaultsAndValidation(t *testing.T) {
 
 	for name, tc := range map[string]struct{ block, field string }{
 		"bare name":      {`{"slice":"sandboxes"}`, "cgroup.slice"},
+		"dot slice":      {`{"slice":".slice"}`, "cgroup.slice"},
+		"dotdot slice":   {`{"slice":"..slice"}`, "cgroup.slice"},
+		"hidden slice":   {`{"slice":"ortus.slice/.hidden.slice"}`, "cgroup.slice"},
+		"inner dotdot":   {`{"slice":"a..b.slice"}`, "cgroup.slice"},
 		"absolute":       {`{"slice":"/ortus-sandboxes.slice"}`, "cgroup.slice"},
 		"bad cpu weight": {`{"cpu_weight":20000}`, "cgroup.cpu_weight"},
 		"bad io weight":  {`{"io_weight":-1}`, "cgroup.io_weight"},
@@ -376,5 +382,31 @@ func TestRecommendedReserves(t *testing.T) {
 		if got := c.FloorDiskFor(tc.disk); got != tc.wantDsk {
 			t.Errorf("%s: disk %g, want %g", tc.name, got, tc.wantDsk)
 		}
+	}
+}
+
+func TestConfigOutOfBox4C16GAndEdgeGuards(t *testing.T) {
+	// 4C / 16 GiB host with proportional-plus-floor reserves and run_slots: 0.
+	c, err := Parse([]byte(`{"worker_id":"laptop","control_plane":{"url":"http://h"},
+		"reserve":{"cpu":1,"cpu_pct":15,"mem_gib":4,"mem_pct":15},
+		"floor":{"disk_gib":10,"disk_pct":10},
+		"smallest_job":{"cpu":2,"mem_gib":4,"disk_gib":20},"state_dir":"/s"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RunSlots != 0 {
+		t.Fatalf("RunSlots = %d, want 0", c.RunSlots)
+	}
+	if got := c.Slots(4, 16); got != 1 {
+		t.Errorf("4C/16G Slots = %d, want 1", got)
+	}
+	if c.ReserveCPU(math.NaN()) != 1 || c.ReserveMemFor(math.Inf(1)) != 4 {
+		t.Errorf("non-finite totals leaked: cpu=%v mem=%v", c.ReserveCPU(math.NaN()), c.ReserveMemFor(math.Inf(1)))
+	}
+	if ns := (Duration{Seconds: 1e12}).Nanoseconds(); ns != math.MaxInt64 {
+		t.Errorf("Duration(1e12).Nanoseconds() = %d, want MaxInt64", ns)
+	}
+	if ns := (Duration{Seconds: math.NaN()}).Nanoseconds(); ns != 0 {
+		t.Errorf("Duration(NaN).Nanoseconds() = %d, want 0", ns)
 	}
 }

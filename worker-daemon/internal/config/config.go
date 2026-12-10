@@ -353,8 +353,8 @@ var (
 	labelKeyPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 	labelValuePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 	// slicePattern is a cgroup v2 slice: one or more components, each a
-	// name and ".slice", such as ortus-nova.slice/agents.slice.
-	slicePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.slice(/[A-Za-z0-9_.-]+\.slice)*$`)
+	// non-dot-leading name and ".slice", such as ortus-nova.slice/agents.slice.
+	slicePattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.slice(/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.slice)*$`)
 )
 
 // Label returns the machine label's key and value.
@@ -425,8 +425,8 @@ func (c *Config) normalize() error {
 		return err
 	}
 	s := c.SmallestJob
-	if s.CPU < 0 || s.MemGiB < 0 || s.DiskGiB < 0 {
-		return fieldError("smallest_job", "must not be negative")
+	if !isFiniteNonNeg(s.CPU) || !isFiniteNonNeg(s.MemGiB) || !isFiniteNonNeg(s.DiskGiB) {
+		return fieldError("smallest_job", "must be a non-negative finite number")
 	}
 	if c.StateDir == "" {
 		return fieldError("state_dir", "is required")
@@ -599,13 +599,26 @@ func (c Config) Slots(cpus, memTotalGiB float64) int {
 	if c.RunSlots > 0 {
 		return c.RunSlots
 	}
+	if !isFiniteNonNeg(cpus) {
+		cpus = 0
+	}
+	if !isFiniteNonNeg(memTotalGiB) {
+		memTotalGiB = 0
+	}
 	n, sized := math.MaxInt, false
 	for _, d := range [][2]float64{{cpus - c.ReserveCPU(cpus), c.SmallestJob.CPU}, {memTotalGiB - c.ReserveMemFor(memTotalGiB), c.SmallestJob.MemGiB}} {
-		if d[1] <= 0 {
+		if !isFiniteNonNeg(d[1]) || d[1] <= 0 {
 			continue
 		}
 		sized = true
-		n = min(n, int(math.Floor(d[0]/d[1]+1e-9)))
+		ratio := math.Floor(d[0]/d[1] + 1e-9)
+		if math.IsNaN(ratio) || ratio < 1 {
+			return 1
+		}
+		if ratio >= float64(math.MaxInt) {
+			continue
+		}
+		n = min(n, int(ratio))
 	}
 	if !sized || n < 1 {
 		return 1
@@ -662,16 +675,33 @@ func (c Config) FloorDiskFor(diskTotalGiB float64) float64 {
 	return proportional(c.Floor.DiskGiB, c.Floor.DiskPct, diskTotalGiB)
 }
 
-// proportional is max(fixed, pct% of total), never negative. A pct of
-// zero keeps no share, so a fixed reserve that names none is exactly
-// itself, and a negative total is no information.
+func isFiniteNonNeg(x float64) bool {
+	return !math.IsNaN(x) && !math.IsInf(x, 0) && x >= 0
+}
+
+// proportional is max(fixed, pct% of total), never negative or non-finite.
+// A pct of zero keeps no share, so a fixed reserve that names none is
+// exactly itself, and a negative or non-finite total is no information.
 func proportional(fixed *float64, pct, total float64) float64 {
 	f := 0.0
-	if fixed != nil {
+	if fixed != nil && isFiniteNonNeg(*fixed) {
 		f = *fixed
 	}
-	return max(0, f, pct/100*total)
+	if !isFiniteNonNeg(pct) {
+		pct = 0
+	}
+	if !isFiniteNonNeg(total) {
+		total = 0
+	}
+	share := pct / 100 * total
+	if !isFiniteNonNeg(share) {
+		share = 0
+	}
+	return max(0, f, share)
 }
+
+// maxDurationSeconds is the largest Duration representable in int64 nanoseconds (~292 years).
+const maxDurationSeconds = float64(math.MaxInt64 / 1e9)
 
 // Duration is a length of time in the configuration, as seconds. It
 // keeps this package from importing time just to hold a number, and
@@ -686,8 +716,20 @@ type Duration struct {
 	err error
 }
 
-// Nanoseconds is the length in nanoseconds, as time.Duration counts.
-func (d Duration) Nanoseconds() int64 { return int64(d.Seconds * 1e9) }
+// Nanoseconds is the length in nanoseconds, as time.Duration counts,
+// clamped to [math.MinInt64, math.MaxInt64] (0 for NaN).
+func (d Duration) Nanoseconds() int64 {
+	if math.IsNaN(d.Seconds) {
+		return 0
+	}
+	if d.Seconds >= maxDurationSeconds {
+		return math.MaxInt64
+	}
+	if d.Seconds <= -maxDurationSeconds {
+		return math.MinInt64
+	}
+	return int64(d.Seconds * 1e9)
+}
 
 // MarshalJSON writes the length in seconds.
 func (d Duration) MarshalJSON() ([]byte, error) {
@@ -727,7 +769,7 @@ func (r *Reserve) normalize() error {
 	if r.MemGiB == nil && r.MemPct == 0 {
 		return fieldError("reserve.mem_gib", "is required: the memory this host keeps for itself, in GiB, or a share in reserve.mem_pct")
 	}
-	if (r.MemGiB != nil && *r.MemGiB < 0) || r.CPU < 0 {
+	if (r.MemGiB != nil && !isFiniteNonNeg(*r.MemGiB)) || !isFiniteNonNeg(r.CPU) {
 		return fieldError("reserve", "must not be negative")
 	}
 	if err := percentInRange("reserve.mem_pct", r.MemPct); err != nil {
@@ -747,7 +789,7 @@ func (f *Floor) normalize() error {
 	if f.DiskGiB == nil && f.DiskPct == 0 {
 		return fieldError("floor.disk_gib", "is required: the disk this host keeps free, in GiB, or a share in floor.disk_pct")
 	}
-	if f.DiskGiB != nil && *f.DiskGiB < 0 {
+	if f.DiskGiB != nil && !isFiniteNonNeg(*f.DiskGiB) {
 		return fieldError("floor.disk_gib", "must not be negative")
 	}
 	if err := percentInRange("floor.disk_pct", f.DiskPct); err != nil {
@@ -757,7 +799,7 @@ func (f *Floor) normalize() error {
 }
 
 func percentInRange(field string, pct float64) error {
-	if pct < 0 || pct > 100 {
+	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 || pct > 100 {
 		return fieldError(field, "must be a percentage from 0 to 100")
 	}
 	return nil
@@ -792,14 +834,14 @@ func (p *Pressure) normalize() error {
 	if p.SwapInPagesPerSec == 0 {
 		p.SwapInPagesPerSec = DefaultSwapInPagesPerSec
 	}
-	if p.SwapInPagesPerSec < 0 {
+	if !isFiniteNonNeg(p.SwapInPagesPerSec) {
 		return fieldError("pressure.swap_in_pages_per_sec", "must not be negative")
 	}
 	if p.YieldAfter == (Duration{}) {
 		p.YieldAfter = DefaultYieldAfter
 	}
-	if p.YieldAfter.Seconds < minimumYieldAfter.Seconds {
-		return fieldError("pressure.yield_after", fmt.Sprintf("must be at least %gs", minimumYieldAfter.Seconds))
+	if math.IsNaN(p.YieldAfter.Seconds) || math.IsInf(p.YieldAfter.Seconds, 0) || p.YieldAfter.Seconds < minimumYieldAfter.Seconds || p.YieldAfter.Seconds > maxDurationSeconds {
+		return fieldError("pressure.yield_after", fmt.Sprintf("must be from %gs to %gs", minimumYieldAfter.Seconds, maxDurationSeconds))
 	}
 	return nil
 }
@@ -811,7 +853,7 @@ func (g *Cgroup) normalize() error {
 	}
 	if g.Slice == "" {
 		g.Slice = DefaultCgroupSlice
-	} else if !slicePattern.MatchString(g.Slice) {
+	} else if strings.Contains(g.Slice, "..") || !slicePattern.MatchString(g.Slice) {
 		return fieldError("cgroup.slice", fmt.Sprintf("must be one or more '.slice' names such as %s, got %q", DefaultCgroupSlice, g.Slice))
 	}
 	if g.CPUWeight == 0 {
