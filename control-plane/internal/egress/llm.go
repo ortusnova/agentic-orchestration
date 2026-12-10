@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -112,26 +113,41 @@ func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 	if len(hosts) == 0 && cfg.Gateway == nil {
 		return nil, errors.New("llm metering: at least one host, or a gateway, is required")
 	}
-	if cfg.CACert == "" || cfg.CAKey == "" {
-		return nil, errors.New("llm metering: CA certificate and key are required")
-	}
-	pair, err := tls.LoadX509KeyPair(cfg.CACert, cfg.CAKey)
-	if err != nil {
-		return nil, fmt.Errorf("llm metering CA: %w", err)
-	}
-	caCert, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return nil, fmt.Errorf("llm metering CA cert: %w", err)
-	}
-	signer, ok := pair.PrivateKey.(crypto.Signer)
-	if !ok {
-		return nil, errors.New("llm metering CA key does not implement crypto.Signer")
-	}
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
-	pool.AddCert(caCert)
+	var (
+		caCert *x509.Certificate
+		signer crypto.Signer
+	)
+	if len(hosts) > 0 || cfg.CAKey != "" {
+		if cfg.CACert == "" || cfg.CAKey == "" {
+			return nil, errors.New("llm metering: CA certificate and key are required")
+		}
+		pair, err := tls.LoadX509KeyPair(cfg.CACert, cfg.CAKey)
+		if err != nil {
+			return nil, fmt.Errorf("llm metering CA: %w", err)
+		}
+		caCert, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("llm metering CA cert: %w", err)
+		}
+		var ok bool
+		signer, ok = pair.PrivateKey.(crypto.Signer)
+		if !ok {
+			return nil, errors.New("llm metering CA key does not implement crypto.Signer")
+		}
+		pool.AddCert(caCert)
+	} else if cfg.CACert != "" {
+		pemBytes, err := os.ReadFile(cfg.CACert) // #nosec G304 -- operator-configured CA cert path
+		if err != nil {
+			return nil, fmt.Errorf("llm metering CA cert: %w", err)
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("llm metering CA cert: no PEM certificates found in %s", cfg.CACert)
+		}
+	}
 
 	pricing, err := LoadPricing(cfg.PricingFile)
 	if err != nil {

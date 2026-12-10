@@ -810,3 +810,44 @@ func TestOutwardUpstream401OpensCircuitAndFailsOver(t *testing.T) {
 		t.Fatalf("primary saw %d requests across 2 calls, want 1 (401 must open circuit immediately)", got)
 	}
 }
+
+// TestGatewayOnlyStartsWithoutMITMCA proves a gateway-only cp-egress instance
+// (no -llm-hosts TLS interception, as in compose.yaml) starts cleanly without a
+// MITM CA keypair and serves its configured gateway aliases.
+func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
+	dir := t.TempDir()
+	ctrlFile := filepath.Join(dir, "ctrl")
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(ctrlFile, []byte("ctrl-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(passFile, []byte("nono-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(gatewayStreamHandler("local-model", "10", "5"))
+	t.Cleanup(local.Close)
+
+	cfg := mustParseGateway(t, `{
+	  "backends": {"local": {"base_url": "`+local.URL+`", "transport": "direct", "allow_http": true}},
+	  "aliases": {"local": [{"backend": "local", "model": "local-model"}]}
+	}`)
+	g, err := New(Config{
+		Sortie:           "http://127.0.0.1:7680",
+		ControlTokenFile: ctrlFile,
+		Nono:             "127.0.0.1:7690",
+		NonoPassFile:     passFile,
+		LLMGateway:       cfg,
+		LLMMetering:      &LLMMetering{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("gateway-only New() failed without MITM CA: %v", err)
+	}
+	t.Cleanup(g.Close)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, GatewayPath, nil)
+	g.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"local"`) {
+		t.Fatalf("GET %s = %d %s, want 200 with local alias", GatewayPath, rec.Code, rec.Body.String())
+	}
+}
