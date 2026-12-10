@@ -152,12 +152,14 @@ services:
       # model API; a direct backend names a declared internal endpoint.
       - -llm-gateway-config=/etc/cp-egress/llm-gateway.json
       - -llm-pricing-file=/etc/cp-egress/pricing.json
+      - -llm-ca-cert=/run/secrets/cp-egress-ca-cert
     volumes:
       - ./egress/llm-gateway.json:/etc/cp-egress/llm-gateway.json:ro,z
       - ./egress/pricing.json:/etc/cp-egress/pricing.json:ro,z
     secrets:
       - cp-sortie-control-token
       - cp-nono-pass
+      - cp-egress-ca-cert
     networks: [internal]
     healthcheck:
       test: ["CMD", "/usr/local/bin/cp-probe", "tcp://127.0.0.1:7691"]

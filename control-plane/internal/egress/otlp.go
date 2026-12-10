@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -45,6 +46,15 @@ type otlpEvent struct {
 	Served    string
 	// Fallbacks is how many ordered targets failed before this one served.
 	Fallbacks int
+	// Protocol, AuthMode and Billing name the serving target's outward
+	// provider: its protocol driver, auth/transport and billing mode.
+	Protocol     GatewayProtocol
+	AuthMode     string
+	Billing      GatewayBillingMode
+	FailureClass string
+	// Estimated: the metered usage is the gateway's conservative estimate,
+	// because the serving backend does not report usage.
+	Estimated bool
 }
 
 // responseModel is the resolved upstream model a gen_ai.response.model
@@ -157,6 +167,7 @@ func (e *otlpExporter) postJSON(ctx context.Context, url string, payload any) {
 		e.log.Warn("otlp export failed", slog.String("url", url), slog.String("error", err.Error()))
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		e.log.Warn("otlp collector returned error", slog.String("url", url), slog.Int("status", resp.StatusCode))
@@ -218,6 +229,21 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 	}
 	if ev.Backend != "" {
 		attrs = append(attrs, kvStr("llm.gateway.backend", ev.Backend))
+	}
+	if ev.Protocol != "" {
+		attrs = append(attrs, kvStr("llm.gateway.provider_protocol", string(ev.Protocol)))
+	}
+	if ev.AuthMode != "" {
+		attrs = append(attrs, kvStr("llm.gateway.auth_mode", ev.AuthMode))
+	}
+	if ev.Billing != "" {
+		attrs = append(attrs, kvStr("llm.gateway.billing_mode", string(ev.Billing)))
+	}
+	if ev.FailureClass != "" {
+		attrs = append(attrs, kvStr("llm.gateway.failure_class", ev.FailureClass))
+	}
+	if ev.Estimated {
+		attrs = append(attrs, kvStr("llm.gateway.usage_estimated", "true"))
 	}
 	if ev.Fallbacks > 0 {
 		attrs = append(attrs, kvInt("llm.gateway.fallback_count", int64(ev.Fallbacks))) // #nosec G115 -- a target list bounds it
@@ -291,6 +317,12 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 			sumInt("egress.llm.tokens.output", "{token}", ev.Usage.OutputTokens),
 			sumDouble("egress.llm.cost.usd", "USD", ev.CostUSD),
 		)
+		// The warning metric of a backend that reports no usage: its tokens
+		// are this gate's conservative estimate, so the series is visible to
+		// whoever watches the billing.
+		if ev.Estimated {
+			metrics = append(metrics, sumInt("egress.llm.usage.estimated", "1", 1))
+		}
 	}
 
 	return map[string]any{

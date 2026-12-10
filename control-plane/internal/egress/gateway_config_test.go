@@ -194,6 +194,31 @@ func TestGatewayConfigRejectsInvalid(t *testing.T) {
 			want: `proxy credential`,
 		},
 		{
+			name: "reserved Host header",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "headers": {"Host": "evil.example"}}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `reserved proxy credential or framing header`,
+		},
+		{
+			name: "invalid header name",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "headers": {"X Bad": "1"}}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `is not a valid HTTP header name`,
+		},
+		{
+			name: "upstream_host with CRLF",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "upstream_host": "api.example.com\r\nX-Evil: 1"}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `is not a host or host:port`,
+		},
+		{
+			name: "upstream_host with invalid port",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "upstream_host": "api.example.com:99999"}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `is not a host or host:port`,
+		},
+		{
+			name: "empty alias list with system backend",
+			raw:  `{"backends": {"system": {"base_url": "https://b.example/v1"}}, "aliases": {"a": []}, "system": {"model": "m"}}`,
+			want: `alias "a" has no targets`,
+		},
+		{
 			name: "empty alias list",
 			raw:  valid(okBackend, `"a": []`),
 			want: `alias "a" has no targets`,
@@ -351,13 +376,14 @@ func TestGatewayConfigResolveFailsClosed(t *testing.T) {
 
 // newGatewayTestGate builds a gate with the declarative gateway configured and
 // no other optional subsystem.
-func newGatewayTestGate(t *testing.T, raw string) (*Gate, *syncBuffer) {
+func newGatewayTestGate(t *testing.T, raw string) (*Gate, *fakeSortie, *syncBuffer) {
 	t.Helper()
+	sortie := newFakeSortie(t)
 	cfg := mustParseGateway(t, raw)
 	certFile, keyFile := writeTestCAPEM(t, newTestCA(t))
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		Sortie:           "http://sortie.example",
+		Sortie:           sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             "nono:7690",
 		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
@@ -368,11 +394,12 @@ func newGatewayTestGate(t *testing.T, raw string) (*Gate, *syncBuffer) {
 		t.Fatal(err)
 	}
 	t.Cleanup(g.Close)
-	return g, logBuf
+	return g, sortie, logBuf
 }
 
 func TestGatewayModelsEndpointDeterministic(t *testing.T) {
-	g, _ := newGatewayTestGate(t, gatewayTestJSON)
+	g, sortie, _ := newGatewayTestGate(t, gatewayTestJSON)
+	tok := sortie.mint("ONS-MODELS", Flow)
 
 	want := `{"object":"list","data":[` +
 		`{"id":"build","object":"model","owned_by":"control-plane"},` +
@@ -384,6 +411,7 @@ func TestGatewayModelsEndpointDeterministic(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, GatewayPath, nil)
 		req.Header.Set(DefaultIdentityHeader, "worker-1")
+		req.Header.Set("Authorization", "Bearer "+tok)
 		g.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d, body %s", GatewayPath, rec.Code, rec.Body.String())
@@ -403,9 +431,13 @@ func TestGatewayModelsEndpointDeterministic(t *testing.T) {
 }
 
 func TestGatewayModelsEndpointWhenUnconfigured(t *testing.T) {
-	g, _ := newGatewayTestGate(t, `{"backends": {}, "aliases": {}}`)
+	g, sortie, _ := newGatewayTestGate(t, `{"backends": {}, "aliases": {}}`)
+	tok := sortie.mint("ONS-EMPTY", Flow)
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, GatewayPath, nil))
+	req := httptest.NewRequest(http.MethodGet, GatewayPath, nil)
+	req.Header.Set(DefaultIdentityHeader, "worker-1")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
@@ -426,16 +458,19 @@ func TestGatewayModelsEndpointWhenUnconfigured(t *testing.T) {
 }
 
 func TestGatewayModelsEndpointRejectsPost(t *testing.T) {
-	g, _ := newGatewayTestGate(t, gatewayTestJSON)
+	g, sortie, _ := newGatewayTestGate(t, gatewayTestJSON)
 	rec := httptest.NewRecorder()
-	g.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, GatewayPath, strings.NewReader(`{}`)))
+	req := httptest.NewRequest(http.MethodPost, GatewayPath, strings.NewReader(`{}`))
+	req.Header.Set(DefaultIdentityHeader, "worker-1")
+	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-POST", Flow))
+	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST %s = %d, want 405", GatewayPath, rec.Code)
 	}
 }
 
 func TestGatewayResolutionRejectsUnknownAlias(t *testing.T) {
-	g, logBuf := newGatewayTestGate(t, gatewayTestJSON)
+	g, _, logBuf := newGatewayTestGate(t, gatewayTestJSON)
 	for _, model := range []string{"upstream-build-model", "local-build-model", "gpt-4o", "unconfigured", ""} {
 		rec := httptest.NewRecorder()
 		g.gatewayRefusal(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), model)
@@ -465,7 +500,7 @@ func TestGatewayResolutionRejectsUnknownAlias(t *testing.T) {
 }
 
 func TestGatewayResolutionAcceptsDeclaredAlias(t *testing.T) {
-	g, _ := newGatewayTestGate(t, gatewayTestJSON)
+	g, _, _ := newGatewayTestGate(t, gatewayTestJSON)
 	for _, model := range []string{"build", "review", "fast", "local"} {
 		rec := httptest.NewRecorder()
 		alias, target, ok := g.gatewayRefusal(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), model)
@@ -479,7 +514,7 @@ func TestGatewayResolutionAcceptsDeclaredAlias(t *testing.T) {
 }
 
 func TestGatewayUnconfiguredRefusesEveryModel(t *testing.T) {
-	g, _ := newGatewayTestGate(t, `{"backends": {}, "aliases": {}}`)
+	g, _, _ := newGatewayTestGate(t, `{"backends": {}, "aliases": {}}`)
 	rec := httptest.NewRecorder()
 	if _, _, ok := g.gatewayRefusal(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), "build"); ok {
 		t.Fatal("an unconfigured gateway resolved an alias")
@@ -607,6 +642,10 @@ func TestGatewayRewritesAliasOnMITMPath(t *testing.T) {
 	_ = json.Unmarshal([]byte(seen[1]), &streamed)
 	if streamed["stream"] != true {
 		t.Errorf("streaming request lost stream=true: %s", seen[1])
+	}
+	opts, _ := streamed["stream_options"].(map[string]any)
+	if opts == nil || opts["include_usage"] != true {
+		t.Errorf("streaming request lost stream_options.include_usage=true: %s", seen[1])
 	}
 }
 

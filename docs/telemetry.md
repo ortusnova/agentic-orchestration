@@ -36,9 +36,14 @@ Requests served by the OpenAI-compatible gateway (`/v1/llm/chat/completions`, `/
 | `gen_ai.request.model` | the logical alias the worker asked for (`build`, `local`) |
 | `gen_ai.response.model` | the upstream model ID of the serving target (never a name an upstream echoes back) |
 | `llm.gateway.backend` | the serving backend's configured identifier |
+| `llm.gateway.provider_protocol` | the serving backend's protocol driver: `openai-chat`, `openai-responses`, and the outward kinds a follow-up story implements (`anthropic-messages`, `gemini-generate`, `acp-bridge`) |
+| `llm.gateway.auth_mode` | the serving backend's auth/transport kind: `nono`, `direct`, `nono-oauth`, `acp-endpoint` |
+| `llm.gateway.billing_mode` | the serving backend's billing mode: `metered`, `local`, `subscription` |
+| `llm.gateway.failure_class` | a failed request's normalized class: `retryable_failover`, `auth_config_error`, `client_error`, `quota_or_runaway_stop` |
+| `llm.gateway.usage_estimated` | `true` when the backend reports no usage (`supports_usage_reporting: false`) and its tokens are the gate's conservative estimate |
 | `llm.gateway.fallback_count` | how many ordered targets failed before the serving one (absent when none did) |
 
-`gen_ai.usage.*`, `egress.llm.cost.usd` and the correlation attributes (`workstream.id`, `job.id`, `attempt`, `deploy.env`) apply unchanged; cost is priced at the serving backend's model, so a fallback is billed at its own price. No attribute carries a backend URL or a credential.
+`gen_ai.usage.*`, `egress.llm.cost.usd` and the correlation attributes (`workstream.id`, `job.id`, `attempt`, `deploy.env`) apply unchanged; cost is priced at the serving backend's model, so a fallback is billed at its own price. A `local` or `subscription` backend's marginal cost is `$0.00`, and its tokens are still counted. A backend that reports no usage adds the `egress.llm.usage.estimated` metric to every request it serves. No attribute carries a backend URL or a credential.
 
 ## Remote Worker Forwarding Path
 
