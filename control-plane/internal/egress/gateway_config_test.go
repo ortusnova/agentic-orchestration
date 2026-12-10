@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -433,7 +434,7 @@ func TestGatewayRefusesUnknownAliasInMITMPath(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"model":"upstream-build-model","usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 	}, func(m *LLMMetering) {
-		m.Gateway = mustParseGateway(t, gatewayTestJSON)
+		m.Gateway = mustParseGateway(t, gatewayHostJSON("api.openai.com", "upstream-build-model"))
 	})
 
 	tok := env.sortie.mintWithWorkstream("ONS-GW", "ws-gw")
@@ -468,9 +469,212 @@ func TestGatewayRefusesUnknownAliasInMITMPath(t *testing.T) {
 		t.Fatalf("nono saw %d upstream requests, want 0: the refusal must dial nothing", n)
 	}
 
-	// A declared alias still goes through the tunnel unchanged.
+	// The tunnel is untouched by the refusal: it saw no request at all.
+	if n := env.nono.connects.Load(); n != 0 {
+		t.Fatalf("nono saw %d CONNECTs while refusing, want 0", n)
+	}
+}
+
+// gatewayHostJSON declares one nono-transport backend on one host, so the MITM
+// path can resolve an alias to a target whose model is rewritten.
+func gatewayHostJSON(host, upstreamModel string) string {
+	return `{
+	  "backends": {
+	    "cloud": {"base_url": "https://` + host + `/v1", "transport": "nono"}
+	  },
+	  "aliases": {
+	    "build": [{"backend": "cloud", "model": "` + upstreamModel + `"}]
+	  }
+	}`
+}
+
+// TestGatewayRewritesAliasOnMITMPath proves a declared alias's request reaches
+// the upstream with its model rewritten to the mapped upstream model ID, both
+// non-streaming and streaming, and that the alias itself never leaves cp-egress.
+func TestGatewayRewritesAliasOnMITMPath(t *testing.T) {
+	env := newLLMTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"upstream-build-model","usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}, func(m *LLMMetering) {
+		m.Gateway = mustParseGateway(t, gatewayHostJSON("api.openai.com", "upstream-build-model"))
+	})
+
+	tok := env.sortie.mintWithWorkstream("ONS-GW2", "ws-gw2")
+	client := env.agentClient(tok)
+
+	for _, body := range []string{
+		`{"model":"build","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+placeholder)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("body %s: status = %d", body, resp.StatusCode)
+		}
+	}
+
+	env.nono.mu.Lock()
+	seen := append([]string(nil), env.nono.seenBodies...)
+	env.nono.mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("nono saw %d requests, want 2: %v", len(seen), seen)
+	}
+	for i, b := range seen {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(b), &obj); err != nil {
+			t.Fatalf("upstream body %d = %q: %v", i, b, err)
+		}
+		if obj["model"] != "upstream-build-model" {
+			t.Errorf("upstream body %d model = %v, want the mapped upstream model ID", i, obj["model"])
+		}
+		if strings.Contains(b, `"build"`) || strings.Contains(b, `"local"`) {
+			t.Errorf("upstream body %d still names the alias: %s", i, b)
+		}
+		if msgs, _ := obj["messages"].([]any); len(msgs) != 1 {
+			t.Errorf("upstream body %d lost its messages: %s", i, b)
+		}
+	}
+	var streamed map[string]any
+	_ = json.Unmarshal([]byte(seen[1]), &streamed)
+	if streamed["stream"] != true {
+		t.Errorf("streaming request lost stream=true: %s", seen[1])
+	}
+}
+
+// TestGatewayDefaultStartupUnchanged proves the gate started without
+// -llm-gateway-config (LoadLLMGatewayConfig("") == nil, as in cmd/cp-egress)
+// keeps its earlier behaviour: no catalog endpoint, and a worker's model
+// reaches the upstream exactly as it was, unre-written and unrefused.
+func TestGatewayDefaultStartupUnchanged(t *testing.T) {
+	cfg, err := LoadLLMGatewayConfig("")
+	if err != nil || cfg != nil {
+		t.Fatalf("LoadLLMGatewayConfig(\"\") = %v, %v", cfg, err)
+	}
+	env := newLLMTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"upstream-model","usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}, nil)
+	if env.g.cfg.LLMGateway != nil {
+		t.Fatal("the gate took a gateway config without the flag")
+	}
+
+	resp, err := http.Get(env.gate.URL + GatewayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET %s without -llm-gateway-config = %d, want 404", GatewayPath, resp.StatusCode)
+	}
+
+	want := `{"model":"upstream-model","messages":[{"role":"user","content":"hi"}]}`
+	tok := env.sortie.mintWithWorkstream("ONS-GW0", "ws-gw0")
+	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", strings.NewReader(want))
+	req.Header.Set("Authorization", "Bearer "+placeholder)
+	r, err := env.agentClient(tok).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, r.Body)
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", r.StatusCode)
+	}
+	env.nono.mu.Lock()
+	seen := append([]string(nil), env.nono.seenBodies...)
+	env.nono.mu.Unlock()
+	if len(seen) != 1 {
+		t.Fatalf("nono saw %d requests, want 1", len(seen))
+	}
+	var got, wantObj map[string]any
+	if err := json.Unmarshal([]byte(seen[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(want), &wantObj); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, wantObj) {
+		t.Errorf("upstream body = %s, want the worker's own body unchanged", seen[0])
+	}
+}
+
+// TestGatewayRefusesTargetOnAnotherHost proves the gateway fails closed with a
+// 400, dialing nothing, when an alias's first target is a host the CONNECT did
+// not reach: forwarding a logical alias to another upstream is not done behind
+// its back.
+func TestGatewayRefusesTargetOnAnotherHost(t *testing.T) {
+	env := newLLMTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}, func(m *LLMMetering) {
+		m.Gateway = mustParseGateway(t, gatewayHostJSON("llm.elsewhere.internal", "upstream-build-model"))
+	})
+
+	tok := env.sortie.mintWithWorkstream("ONS-GW3", "ws-gw3")
 	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
 		strings.NewReader(`{"model":"build","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+placeholder)
+	resp, err := env.agentClient(tok).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body %s", resp.StatusCode, body)
+	}
+	var parsed struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Error.Code != "unsupported_route" {
+		t.Fatalf("body = %s (err %v)", body, err)
+	}
+	if n := env.nono.requests.Load(); n != 0 {
+		t.Fatalf("nono saw %d upstream requests, want 0", n)
+	}
+}
+
+// TestGatewayRewriteModelKeepsBody proves the rewrite changes the model and
+// nothing else.
+func TestGatewayRewriteModelKeepsBody(t *testing.T) {
+	out, err := rewriteGatewayModel([]byte(`{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "upstream-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["model"] != "upstream-x" || obj["stream"] != true || obj["messages"] == nil {
+		t.Fatalf("rewritten body = %s", out)
+	}
+	if _, err := rewriteGatewayModel([]byte(`not json`), "m"); err == nil {
+		t.Fatal("rewriteGatewayModel accepted a non-object body")
+	}
+}
+
+// TestGatewayConfiguredRefusesWhatTheDefaultForwards proves the only earlier-
+// gate behaviour a configured gateway changes is the MITM path's model
+// resolution: the same raw upstream model ID the unconfigured gate
+// (TestGatewayDefaultStartupUnchanged) forwards untouched is refused, dialing
+// nothing, once the gateway is set.
+func TestGatewayConfiguredRefusesWhatTheDefaultForwards(t *testing.T) {
+	env := newLLMTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"upstream-model","usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}, func(m *LLMMetering) {
+		m.Gateway = mustParseGateway(t, gatewayHostJSON("api.openai.com", "build-model"))
+	})
+	client := env.agentClient(env.sortie.mintWithWorkstream("ONS-GW5", "ws-gw5"))
+	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
+		strings.NewReader(`{"model":"upstream-model","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer "+placeholder)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -478,10 +682,10 @@ func TestGatewayRefusesUnknownAliasInMITMPath(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("declared alias status = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status with a gateway = %d, want 400", resp.StatusCode)
 	}
-	if n := env.nono.requests.Load(); n != 1 {
-		t.Fatalf("nono saw %d upstream requests, want 1", n)
+	if n := env.nono.requests.Load(); n != 0 {
+		t.Fatalf("nono saw %d requests, want 0", n)
 	}
 }
