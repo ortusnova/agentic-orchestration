@@ -65,7 +65,7 @@ compose() {
   local files=(-f "$CP/compose.yaml") f
   for f in ${CP_COMPOSE_FILES:-}; do files+=(-f "$f"); done
   command -v podman-compose > /dev/null || die "podman-compose is not installed"
-  compose_version_ok || die "podman-compose $(compose_version) is too old: the health checks need 1.5 or later (pipx install podman-compose)"
+  compose_version_ok || die "podman-compose $(compose_version) is too old: the health checks need 1.5 or later (uv tool install podman-compose)"
   podman-compose -p ortus-cp "${files[@]}" "$@"
 }
 

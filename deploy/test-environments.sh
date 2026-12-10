@@ -301,4 +301,21 @@ sys.exit(0 if (c["deploy_env"], c["machine_prefix"], c["machine_label"], c["run_
 PY
 "$daemon" check -config "$h/.local/share/ortus-nova/prod/worker.json" > "$tmp/check" 2>&1 \
   && ok "and the worker daemon accepts prod worker.json" || fail "prod check: $(cat "$tmp/check")"
+# --- p1 deploys prod without hardcoded ORTUS_NOVA_WORKER_SLOTS -----------
+h=$tmp/prod-p1
+mkdir -p "$h/.local/share/ortus-nova/prod" "$h/.config/ortus-nova/prod"
+for f in egress-ca.crt cp-worker.crt cp-worker.key cp-ca.crt; do echo "$f" > "$h/.config/ortus-nova/prod/$f"; done
+echo https://talos-prod:31443 > "$h/.config/ortus-nova/prod/control-plane-url"
+rc=0
+(export HOME=$h ORTUS_NOVA_KIT_FROM_CHECKOUT=1 ORTUS_NOVA_HOST_ROOT=$tmp/nohost TESTENV_HOST=p1
+  unset ORTUS_NOVA_ENVIRONMENTS
+  "$KIT/deploy.sh" prod --this-host) > "$h/out" 2>&1 || rc=$?
+(( rc == 0 )) && ok "p1's prod step deploys with dynamic slot sizing and no KIT_ROOT" || fail "prod p1: exit $rc, $(cat "$h/out")"
+python3 - "$h/.local/share/ortus-nova/prod/worker.json" <<'PY' && ok "p1 prod worker.json declares prod, wd-prod-, ortus-nova.worker=prod/p1, and omits fixed run_slots" || fail "prod p1 worker.json: $(cat "$h/.local/share/ortus-nova/prod/worker.json")"
+import json, sys
+c = json.load(open(sys.argv[1]))
+sys.exit(0 if (c["deploy_env"], c["machine_prefix"], c["machine_label"]) == ("prod", "wd-prod-", "ortus-nova.worker=prod/p1") and "run_slots" not in c else 1)
+PY
+"$daemon" check -config "$h/.local/share/ortus-nova/prod/worker.json" > "$tmp/check" 2>&1 \
+  && ok "and the worker daemon accepts p1 prod worker.json" || fail "prod p1 check: $(cat "$tmp/check")"
 exit $failed

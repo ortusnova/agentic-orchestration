@@ -40,7 +40,7 @@ test` fails while one is not (see [Pin the upstream images](#pin-the-upstream-im
 On the control-plane host, as the user that will run it (never root):
 
 - podman 4.7 or later, rootless (`podman info` says `rootless: true`), and
-  podman-compose 1.5 or later (`pipx install podman-compose`), which runs
+  podman-compose 1.5 or later (`uv tool install podman-compose`), which runs
   each health check as the command it names rather than through `/bin/sh`:
   the images built here have no shell.
 - This repository, with the `sortie/` submodule, to build the images
