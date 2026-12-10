@@ -34,7 +34,7 @@ Requests served by the OpenAI-compatible gateway (`/v1/llm/chat/completions`, `/
 | Attribute | Semantics |
 | --- | --- |
 | `gen_ai.request.model` | the logical alias the worker asked for (`build`, `local`) |
-| `gen_ai.response.model` | the upstream model ID the serving target resolved it to |
+| `gen_ai.response.model` | the upstream model ID of the serving target (never a name an upstream echoes back) |
 | `llm.gateway.backend` | the serving backend's configured identifier |
 | `llm.gateway.fallback_count` | how many ordered targets failed before the serving one (absent when none did) |
 

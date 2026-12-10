@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -25,10 +26,45 @@ func TestGatewayConfigComposeMountsIsValid(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(b)
-	for _, name := range []string{"sk-", "Bearer ", "xoxb-", "api_key"} {
+	for _, name := range []string{"sk-", "xoxb-", "api_key", "sk-ant-"} {
 		if strings.Contains(text, name) {
 			t.Errorf("%s names %q: a gateway config carries only placeholders", file, name)
 		}
+	}
+	// No Authorization header may carry anything but the non-secret
+	// placeholder: a real external key stays in nono.
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `"Authorization"`) && !strings.Contains(trimmed, "cp-egress-placeholder") {
+			t.Errorf("%s declares an Authorization header that is not the placeholder: %s", file, trimmed)
+		}
+	}
+	// The vendor-neutral default backend is every alias's last ordered
+	// target, so a worker can reach the system model without naming it.
+	system, ok := cfg.Lookup("system")
+	if !ok {
+		t.Fatalf("%s declares no %q default backend", file, "system")
+	}
+	for _, alias := range cfg.Aliases() {
+		targets := alias.Targets
+		if len(targets) == 0 || targets[len(targets)-1].Backend != "system" {
+			t.Errorf("alias %q does not end with the default backend: %+v", alias.Name, targets)
+		}
+	}
+	// No alias is declared in the file under the reserved name: "system" is
+	// the default backend's, added to the catalog. A declared alias would be
+	// `"system": [ {...} ]`, unlike the `"system": {"model": ...}` object.
+	var raw struct {
+		Aliases map[string]json.RawMessage `json:"aliases"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw.Aliases["system"]; ok {
+		t.Errorf("%s declares the reserved alias system itself", file)
+	}
+	if system.BaseURL == "" {
+		t.Error("the default backend has no base URL")
 	}
 	if _, err := egress.LoadPricing("../../egress/pricing.json"); err != nil {
 		t.Fatalf("LoadPricing: %v", err)

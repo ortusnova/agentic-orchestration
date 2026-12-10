@@ -100,13 +100,24 @@ type gatewayConfigFile struct {
 		Backend string `json:"backend"`
 		Model   string `json:"model"`
 	} `json:"aliases"`
+	System struct {
+		Model string `json:"model"`
+	} `json:"system"`
 }
+
+// gatewaySystemSection is the configuration key of the vendor-neutral default
+// backend: the backend named "system" that every alias ends with, with the
+// model named by the top-level "system" object.
+const gatewaySystemSection = "system"
 
 // LLMGatewayConfig is a loaded and validated declarative gateway configuration:
 // named upstream backends and the logical aliases that map onto them.
 type LLMGatewayConfig struct {
 	backends map[string]GatewayBackend
 	aliases  map[string]GatewayAlias
+	// systemModel is the upstream model of the default backend, empty
+	// without one.
+	systemModel string
 }
 
 // LoadLLMGatewayConfig reads path, folds a repeatable JSON object into one, and
@@ -142,8 +153,25 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 	}
 
 	cfg := &LLMGatewayConfig{
-		backends: make(map[string]GatewayBackend, len(f.Backends)),
-		aliases:  make(map[string]GatewayAlias, len(f.Aliases)),
+		backends:    make(map[string]GatewayBackend, len(f.Backends)),
+		aliases:     make(map[string]GatewayAlias, len(f.Aliases)),
+		systemModel: strings.TrimSpace(f.System.Model),
+	}
+	// system is the configuration key of the vendor-neutral default backend:
+	// it names a backend and a model, and no alias target, so the gate alone
+	// places it in every alias's order.
+	if _, ok := f.Backends[gatewaySystemSection]; !ok && cfg.systemModel != "" {
+		return nil, fmt.Errorf("llm gateway config: system names the model %q but no backend %q is declared", cfg.systemModel, gatewaySystemSection)
+	}
+	if _, ok := f.Aliases[gatewaySystemSection]; ok {
+		return nil, fmt.Errorf("llm gateway config: %q is reserved for the vendor-neutral default backend and cannot name an alias", gatewaySystemSection)
+	}
+	for name, steps := range f.Aliases {
+		for i, s := range steps {
+			if strings.TrimSpace(s.Backend) == gatewaySystemSection {
+				return nil, fmt.Errorf("llm gateway config: alias %q target %d names backend %q: the default backend is every alias's last target", name, i+1, gatewaySystemSection)
+			}
+		}
 	}
 	for name, b := range f.Backends {
 		if err := validateGatewayName("backend", name); err != nil {
@@ -159,7 +187,7 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 		if err := validateGatewayName("alias", name); err != nil {
 			return nil, err
 		}
-		if len(steps) == 0 {
+		if len(steps) == 0 && cfg.systemModel == "" {
 			return nil, fmt.Errorf("llm gateway config: alias %q has no targets", name)
 		}
 		alias := GatewayAlias{Name: name, Targets: make([]GatewayTarget, 0, len(steps))}
@@ -179,7 +207,39 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 		}
 		cfg.aliases[name] = alias
 	}
+	if err := cfg.appendSystemTargets(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// appendSystemTargets appends the vendor-neutral default backend to every
+// alias as its last ordered target, and declares it as the alias "system", so
+// a worker reaches the configured default (whatever it is, external or local)
+// without naming an upstream model ID, and a harness's system model resolves
+// without a story hardcoding a provider. Without a "system" declaration
+// aliases keep exactly the targets they declare.
+func (c *LLMGatewayConfig) appendSystemTargets() error {
+	if _, ok := c.backends[gatewaySystemSection]; !ok {
+		return nil
+	}
+	model := strings.TrimSpace(c.systemModel)
+	if model == "" {
+		return fmt.Errorf("llm gateway config: backend %q declares no model: the default backend names the model every alias falls back to", gatewaySystemSection)
+	}
+	for name, alias := range c.aliases {
+		alias.Targets = append(alias.Targets, GatewayTarget{Backend: gatewaySystemSection, Model: model})
+		c.aliases[name] = alias
+	}
+	// The default backend is also an alias of its own name, as if declared
+	// last, so a harness's system call reaches it the same way.
+	if _, ok := c.aliases[gatewaySystemSection]; !ok {
+		c.aliases[gatewaySystemSection] = GatewayAlias{
+			Name:    gatewaySystemSection,
+			Targets: []GatewayTarget{{Backend: gatewaySystemSection, Model: model}},
+		}
+	}
+	return nil
 }
 
 // rejectDuplicateKeys reports a config that names the same key twice in the top

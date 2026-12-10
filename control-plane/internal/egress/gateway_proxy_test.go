@@ -908,3 +908,319 @@ func TestGatewayWithoutConfigIs404(t *testing.T) {
 		}
 	}
 }
+
+// TestGatewayTryGatewayTargetsFailsOver proves the ordered, per-alias failover
+// unit by unit: each transient pre-stream cause (a dial error, the target's
+// timeout, HTTP 5xx, an upstream 429) passes to the next healthy target and
+// counts one fallback, a client 4xx is served as it is, and a target whose
+// circuit is open is skipped without a dial.
+func TestGatewayTryGatewayTargetsFailsOver(t *testing.T) {
+	cases := []struct {
+		name        string
+		fail        bool
+		status      int
+		want        int
+		wantBackend string
+		wantFalls   int
+	}{
+		{name: "http 503 fails over", fail: true, status: http.StatusServiceUnavailable, want: http.StatusOK, wantBackend: "local", wantFalls: 1},
+		{name: "http 429 fails over", fail: true, status: http.StatusTooManyRequests, want: http.StatusOK, wantBackend: "local", wantFalls: 1},
+		{name: "client 400 does not fail over", fail: true, status: http.StatusBadRequest, want: http.StatusBadRequest, wantBackend: "cloud", wantFalls: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			local := httptest.NewServer(gatewayStreamHandler("local-build", "1", "1"))
+			t.Cleanup(local.Close)
+			env := newGatewayEnv(t, mustParseGateway(t, `{
+			  "backends": {
+			    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"},
+			    "local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}
+			  },
+			  "aliases": {"build": [{"backend": "cloud", "model": "cloud-build"}, {"backend": "local", "model": "local-build"}]}
+			}`), func(w http.ResponseWriter, r *http.Request) {
+				if !tc.fail {
+					gatewayStreamHandler("cloud-build", "1", "1")(w, r)
+					return
+				}
+				w.WriteHeader(tc.status)
+			}, nil)
+			cfg := env.g.cfg.LLMGateway
+			alias, _ := cfg.Alias("build")
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, GatewayChatPath, strings.NewReader(gatewayChatBody))
+			req.Header.Set(DefaultIdentityHeader, "worker-1")
+			grant := Grant{Job: "ONS-U", Attempt: 1, Flow: Flow}
+			out := env.g.tryGatewayTargets(rec, req, grant, alias, nil,
+				[]byte(`{"model":"local-build","stream":false}`), "/chat/completions", time.Now().UTC())
+			if out == nil {
+				t.Fatalf("no outcome; recorder status %d", rec.Code)
+			}
+			if out.status != tc.want {
+				t.Fatalf("status = %d, want %d", out.status, tc.want)
+			}
+			if out.backend != tc.wantBackend {
+				t.Fatalf("serving backend = %q, want %q", out.backend, tc.wantBackend)
+			}
+			if out.fallbacks != tc.wantFalls {
+				t.Fatalf("fallbacks = %d, want %d", out.fallbacks, tc.wantFalls)
+			}
+		})
+	}
+
+	t.Run("a dial error fails over", func(t *testing.T) {
+		local := httptest.NewServer(gatewayStreamHandler("local-build", "1", "1"))
+		t.Cleanup(local.Close)
+		env := newGatewayEnv(t, mustParseGateway(t, `{
+		  "backends": {
+		    "dead": {"base_url": "http://127.0.0.1:1/v1", "transport": "direct", "allow_http": true},
+		    "local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}
+		  },
+		  "aliases": {"build": [{"backend": "dead", "model": "dead-build"}, {"backend": "local", "model": "local-build"}]}
+		}`), nil, nil)
+		alias, _ := env.g.cfg.LLMGateway.Alias("build")
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, GatewayChatPath, strings.NewReader(gatewayChatBody))
+		out := env.g.tryGatewayTargets(rec, req, Grant{Job: "ONS-U", Flow: Flow}, alias, nil,
+			[]byte(`{"model":"local-build","stream":false}`), "/chat/completions", time.Now().UTC())
+		if out == nil || out.status != http.StatusOK || out.backend != "local" || out.fallbacks != 1 {
+			t.Fatalf("outcome = %+v, want the local fallback after one dial error", out)
+		}
+	})
+
+	t.Run("an open circuit skips the target without a dial", func(t *testing.T) {
+		var cloud atomic.Int64
+		local := httptest.NewServer(gatewayStreamHandler("local-build", "1", "1"))
+		t.Cleanup(local.Close)
+		env := newGatewayEnv(t, mustParseGateway(t, `{
+		  "backends": {
+		    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"},
+		    "local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}
+		  },
+		  "aliases": {"build": [{"backend": "cloud", "model": "cloud-build"}, {"backend": "local", "model": "local-build"}]}
+		}`), func(w http.ResponseWriter, r *http.Request) {
+			cloud.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}, nil)
+		alias, _ := env.g.cfg.LLMGateway.Alias("build")
+		call := func() {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, GatewayChatPath, strings.NewReader(gatewayChatBody))
+			env.g.tryGatewayTargets(rec, req, Grant{Job: "ONS-U", Flow: Flow}, alias, nil,
+				[]byte(`{"model":"local-build","stream":false}`), "/chat/completions", time.Now().UTC())
+		}
+		for range gatewayBreakerThreshold {
+			call()
+		}
+		if got := cloud.Load(); got != gatewayBreakerThreshold {
+			t.Fatalf("primary dials = %d, want %d", got, gatewayBreakerThreshold)
+		}
+		call()
+		if got := cloud.Load(); got != gatewayBreakerThreshold {
+			t.Fatalf("primary dials = %d: an open circuit must skip it", got)
+		}
+	})
+}
+
+// TestGatewayResponseModelIsTheServingTarget proves gen_ai.response.model names
+// the serving target's upstream model, not whatever an upstream echoes back as
+// model, and that the same model is billed.
+func TestGatewayResponseModelIsTheServingTarget(t *testing.T) {
+	var mu sync.Mutex
+	var exported []string
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		exported = append(exported, string(b))
+		mu.Unlock()
+	}))
+	t.Cleanup(collector.Close)
+
+	pricingFile := filepath.Join(t.TempDir(), "pricing.json")
+	if err := os.WriteFile(pricingFile, []byte(`{
+	  "version": "echo-test",
+	  "default": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
+	  "models": {
+	    "cloud-build": {"input_per_mtok": 10.0, "output_per_mtok": 10.0},
+	    "some-echoed-name": {"input_per_mtok": 1000.0, "output_per_mtok": 1000.0}
+	  }
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := newGatewayEnv(t, mustParseGateway(t, `{
+	  "backends": {"cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"}},
+	  "aliases": {"build": [{"backend": "cloud", "model": "cloud-build"}]}
+	}`), gatewayStreamHandler("some-echoed-name", "1000", "1000"), func(m *LLMMetering) {
+		m.OTLPEndpoint = collector.URL
+		m.PricingFile = pricingFile
+	})
+	body := env.post(env.sortie.mintWithWorkstream("ONS-E", "ws-e"), GatewayChatPath,
+		`{"model":"build","stream":false,"messages":[]}`)
+	if body.Status != http.StatusOK {
+		t.Fatalf("status = %d, body %s", body.Status, body.Body)
+	}
+	env.g.Close()
+	// 1000 input + 1000 output at $10/MTok each: $0.02, at the declared
+	// target's price, not the echoed model's $2.
+	_, snap := env.getUsage(t)
+	if got := snap.Jobs["ONS-E"].CostUSD; math.Abs(got-0.02) > 1e-9 {
+		t.Fatalf("job cost = %f, want 0.02 at the serving target's model", got)
+	}
+	mu.Lock()
+	all := strings.Join(exported, "\n")
+	mu.Unlock()
+	if !strings.Contains(all, `"gen_ai.response.model"`) || !strings.Contains(all, `"cloud-build"`) ||
+		!strings.Contains(all, `"build"`) || !strings.Contains(all, "gen_ai.chat") {
+		t.Fatalf("OTLP export lacks the alias and resolved model:\n%s", all)
+	}
+	if strings.Contains(all, "some-echoed-name") {
+		t.Fatalf("OTLP export names the echoed model:\n%s", all)
+	}
+}
+
+// TestGatewaySystemAliasReachesTheDeclaredDefault proves the vendor-neutral
+// default backend is every alias's last ordered target: alias "system" reaches
+// the default backend with its configured model, without a worker naming an
+// upstream model ID, and no provider is hardcoded in the gate.
+func TestGatewaySystemAliasReachesTheDeclaredDefault(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gatewayStreamHandler(body.Model, "2", "3")(w, r)
+	}))
+	t.Cleanup(local.Close)
+	cfg := mustParseGateway(t, `{
+	  "backends": {
+	    "local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true},
+	    "system": {"base_url": "https://llm.internal.example/v1", "transport": "nono",
+	               "headers": {"Authorization": "Bearer cp-egress-placeholder"}}
+	  },
+	  "aliases": {"local": [{"backend": "local", "model": "local-model"}]},
+	  "system": {"model": "system-model"}
+	}`)
+	alias, ok := cfg.Alias("system")
+	if !ok || len(alias.Targets) != 1 || alias.Targets[0] != (GatewayTarget{Backend: "system", Model: "system-model"}) {
+		t.Fatalf("alias system = %+v, want the default backend alone", alias)
+	}
+	modelAlias, _ := cfg.Alias("local")
+	if len(modelAlias.Targets) != 2 || modelAlias.Targets[1] != (GatewayTarget{Backend: "system", Model: "system-model"}) {
+		t.Fatalf("alias local = %+v, want the default backend last", modelAlias.Targets)
+	}
+
+	// The default backend answers 5xx, which opens its circuit after
+	// gatewayBreakerThreshold requests, so the "local" alias's own target
+	// serves without dialing it again.
+	var systemDials atomic.Int64
+	env := newGatewayEnv(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		systemDials.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}, nil)
+	tok := env.sortie.mintWithWorkstream("ONS-S", "ws-s")
+	for range gatewayBreakerThreshold {
+		body := env.post(tok, GatewayChatPath, `{"model":"system","stream":false,"messages":[]}`)
+		if body.Status != http.StatusBadGateway {
+			t.Fatalf("system alias status = %d, want the 5xx as 502 (body %s)", body.Status, body.Body)
+		}
+	}
+	if got := systemDials.Load(); got != gatewayBreakerThreshold {
+		t.Fatalf("the default backend saw %d requests, want %d", got, gatewayBreakerThreshold)
+	}
+	// The alias "local" fails over to the (now open) default backend: its
+	// own target served, so the default was not dialed.
+	before := systemDials.Load()
+	body := env.post(tok, GatewayChatPath, `{"model":"local","stream":false,"messages":[]}`)
+	if body.Status != http.StatusOK || !strings.Contains(body.Body, "local-model") {
+		t.Fatalf("local alias status = %d, body %s", body.Status, body.Body)
+	}
+	if got := systemDials.Load(); got != before {
+		t.Fatalf("the default backend saw %d more requests, want none", got-before)
+	}
+
+	for _, raw := range []string{
+		`{"backends": {"system": {"base_url": "https://llm.internal/v1", "transport": "nono"}}, "aliases": {"build": [{"backend": "system", "model": "m"}]}}`,
+		`{"backends": {"system": {"base_url": "https://llm.internal/v1", "transport": "nono"}}, "aliases": {}}`,
+		`{"backends": {}, "aliases": {}, "system": {"model": "m"}}`,
+	} {
+		if _, err := ParseLLMGatewayConfig([]byte(raw)); err == nil {
+			t.Errorf("config %s parsed, want a refusal", raw)
+		}
+	}
+}
+
+// TestGenAISystemNamesNoVendor proves the gen_ai.system value is the declared
+// host or backend name itself: no provider name is hardcoded in the gate.
+func TestGenAISystemNamesNoVendor(t *testing.T) {
+	for in, want := range map[string]string{
+		"API.OpenAI.com:443": "api.openai.com",
+		"llm.cloud.internal": "llm.cloud.internal",
+		"taichi":             "taichi",
+		"localhost:8000":     "localhost",
+	} {
+		if got := genAISystem(in); got != want {
+			t.Errorf("genAISystem(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestGatewayResponsesStreamsUnderThePrefix proves POST /v1/llm/responses
+// reaches the backend at its own /responses path, with the alias rewritten and
+// the stream flushed chunk by chunk before the upstream finished.
+func TestGatewayResponsesStreamsUnderThePrefix(t *testing.T) {
+	release := make(chan struct{})
+	var gotPath, gotModel string
+	nonoHandler := func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel = body.Model
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n")
+		fl.Flush()
+		<-release
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"cloud-review\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n")
+	}
+	env := newGatewayEnv(t, mustParseGateway(t, `{
+	  "backends": {"cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"}},
+	  "aliases": {"review": [{"backend": "cloud", "model": "cloud-review"}]}
+	}`), nonoHandler, nil)
+	tok := env.sortie.mintWithWorkstream("ONS-RS", "ws-rs")
+	req, _ := http.NewRequest(http.MethodPost, env.gate.URL+GatewayResponsesPath, strings.NewReader(`{"model":"review","stream":true,"input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body %s", resp.StatusCode, b)
+	}
+	br := bufio.NewReader(resp.Body)
+	var first string
+	for range 2 { // the event line, then its data line
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading the first event: %v", err)
+		}
+		first += line
+	}
+	if !strings.Contains(first, "first") {
+		t.Fatalf("first event = %q, want the first chunk before the upstream finished", first)
+	}
+	close(release)
+	_, _ = io.Copy(io.Discard, br)
+	if gotPath != "/v1/responses" {
+		t.Fatalf("backend path = %q, want /v1/responses", gotPath)
+	}
+	if gotModel != "cloud-review" {
+		t.Fatalf("backend model = %q, want the rewritten upstream model", gotModel)
+	}
+	_, snap := env.getUsage(t)
+	if got := snap.Jobs["ONS-RS"].OutputTokens; got != 2 {
+		t.Fatalf("job output tokens = %d, want the stream's 2", got)
+	}
+}

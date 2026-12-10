@@ -315,15 +315,26 @@ backends and the logical aliases that map onto them, tried in order:
   "backends": {
     "cloud": {"base_url": "https://api.anthropic.com/v1", "transport": "nono",
               "headers": {"x-api-key": "cp-egress-placeholder"}, "timeout": "30s"},
-    "taichi": {"base_url": "http://taichi:8000/v1", "transport": "direct", "allow_http": true}
+    "taichi": {"base_url": "http://taichi:8000/v1", "transport": "direct", "allow_http": true},
+    "system": {"base_url": "https://api.openai.com/v1", "transport": "nono",
+               "headers": {"Authorization": "Bearer cp-egress-placeholder"}}
   },
   "aliases": {
     "build": [{"backend": "cloud", "model": "claude-sonnet-4"},
               {"backend": "taichi", "model": "qwen3-coder"}],
     "local": [{"backend": "taichi", "model": "qwen3-coder"}]
-  }
+  },
+  "system": {"model": "gpt-4.1"}
 }
 ```
+
+- A backend named `system`, with a top-level `"system": {"model": ...}`, is
+  the vendor-neutral default: every alias gets it as its last ordered
+  target, and it is also the alias `system`, so a harness's system model
+  reaches the configured default without a worker naming an upstream model
+  ID and without the gate hardcoding a provider. Without it, aliases have
+  exactly the targets they declare; a harness then names one of them
+  everywhere.
 
 - A worker names an alias, never an upstream model ID: an unconfigured
   alias or a raw upstream model ID is refused `400` (`model_not_found`)
@@ -351,8 +362,9 @@ backends and the logical aliases that map onto them, tried in order:
   the runaway breaker **before dialing** (`429` with
   `X-Egress-Stop-Reason: quota_exceeded` or `runaway_loop` until an
   authenticated `POST /v1/budget-override`), and metered for input, output
-  and cached tokens and USD cost priced at the **serving** backend's model,
-  streaming or not.
+  and cached tokens and USD cost priced at the **serving** backend's
+  declared model (the target's `model`, never a name an upstream echoes
+  back), streaming or not.
 - Each call exports OTLP metrics and a `gen_ai.*` span tagged with
   `workstream.id`, `job.id`, `attempt`, `deploy.env`,
   `gen_ai.request.model` (the alias), `gen_ai.response.model` (the upstream
