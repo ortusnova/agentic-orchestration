@@ -352,7 +352,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	return nil
 }
 
-func (g *Gate) gatewayTargetFailed(attrs []any, alias GatewayAlias, target GatewayTarget, key, cause, detail string) { //nolint:unused // the caller is tryGatewayTargets; kept for its log line
+func (g *Gate) gatewayTargetFailed(attrs []any, alias GatewayAlias, target GatewayTarget, key, cause, detail string) {
 	opened := g.breakers.failure(key)
 	g.log.Warn("egress gateway failover", append(attrs,
 		slog.String("alias", alias.Name),
