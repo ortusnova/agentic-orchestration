@@ -890,12 +890,16 @@ async def _run_attach(
         if reader_fd is not None:
             loop.remove_reader(reader_fd)
         for task in (stream_task, stop_waiter, input_task):
-            if task is not None and not task.done():
+            if task is None:
+                continue
+            if not task.done():
                 task.cancel()
                 try:
                     await task
                 except (asyncio.CancelledError, KeyboardInterrupt):
                     pass
+            elif not task.cancelled():
+                task.exception()
 
     if interrupted:
         if not args.read_only:

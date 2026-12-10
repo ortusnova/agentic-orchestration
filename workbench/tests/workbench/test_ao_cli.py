@@ -680,15 +680,20 @@ async def test_escalation_emitter_ntfy_pushover_and_custom_pluggable_backend():
                 json_body={"alert": payload["title"]},
             )
 
+    from workbench import escalations as esc_mod
+
     register_backend("custom_pager", lambda **_kw: CustomBackend())
-    custom = EscalationEmitter(build_backend("custom_pager"), transport=httpx.MockTransport(handler))
     try:
-        res = await custom.emit(item)
-        assert res.sent is True
-        assert seen[-1][0] == "https://pager.example.test/trigger"
-        assert json.loads(seen[-1][2]) == {"alert": "Prod cutover ready"}
+        custom = EscalationEmitter(build_backend("custom_pager"), transport=httpx.MockTransport(handler))
+        try:
+            res = await custom.emit(item)
+            assert res.sent is True
+            assert seen[-1][0] == "https://pager.example.test/trigger"
+            assert json.loads(seen[-1][2]) == {"alert": "Prod cutover ready"}
+        finally:
+            await custom.aclose()
     finally:
-        await custom.aclose()
+        esc_mod._BACKENDS.pop("custom_pager", None)
 
 
 @pytest.mark.anyio
@@ -948,7 +953,7 @@ async def test_end_to_end_scenario_goal_inbox_approve_attach_and_escalation(stor
         assert dec["status"] == "resolved" and dec["decision"] == "approve"
         assert len(app.state.ao_store.gate_audits("gate-prod-210")) == 1
 
-        # 4. Signed-git arch-boundary proposal hands off to planlib decide
+        # 4. Signed-git arch-boundary proposal hands off to planlib decide (approve and reject)
         out, err = io.StringIO(), io.StringIO()
         rc = await run_async(
             ["approve", "gate-arch-e2e", "--json"],
@@ -961,6 +966,43 @@ async def test_end_to_end_scenario_goal_inbox_approve_attach_and_escalation(stor
         handoff = json.loads(out.getvalue())
         assert handoff["status"] == "handoff_required"
         assert handoff["command"] == "planlib decide approve billing/b1 --by <you>"
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = await run_async(
+            ["reject", "gate-arch-e2e", "--json"],
+            env=cli_env,
+            transport=asgi_transport,
+            stdout=out,
+            stderr=err,
+        )
+        assert rc == EXIT_OK
+        reject_handoff = json.loads(out.getvalue())
+        assert reject_handoff["status"] == "handoff_required"
+        assert reject_handoff["command"] == 'planlib decide withdraw billing/b1 --by <you> --reason "..."'
+
+        # Escalation kind is accepted by /api/ao/inbox, fires push, and filters in `ao inbox --kind escalation`
+        r_esc = tc.post(
+            "/api/ao/inbox",
+            headers=headers,
+            json={
+                "id": "esc-e2e",
+                "kind": "escalation",
+                "source": "ops-triage",
+                "severity": "critical",
+                "title": "Budget circuit breaker tripped",
+            },
+        )
+        assert r_esc.status_code == 201 and r_esc.json()["escalation"]["sent"] is True
+        out, err = io.StringIO(), io.StringIO()
+        rc = await run_async(
+            ["inbox", "--kind", "escalation", "--json"],
+            env=cli_env,
+            transport=asgi_transport,
+            stdout=out,
+            stderr=err,
+        )
+        assert rc == EXIT_OK
+        assert [i["id"] for i in json.loads(out.getvalue())["items"]] == ["esc-e2e"]
 
         # 5. Attach & steer live acp-broker session through control plane
         out, err = io.StringIO(), io.StringIO()

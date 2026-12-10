@@ -20,9 +20,9 @@ from typing import Any, Callable
 from .escalations import normalize_severity
 from .plan_overlay import decide_command
 
-INBOX_KINDS = ("hitl_gate", "arch_boundary", "release_promotion", "incident_brief")
+INBOX_KINDS = ("hitl_gate", "arch_boundary", "release_promotion", "incident_brief", "escalation")
 SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-KIND_RANK = {"incident_brief": 0, "hitl_gate": 1, "release_promotion": 2, "arch_boundary": 3}
+KIND_RANK = {"incident_brief": 0, "escalation": 0, "hitl_gate": 1, "release_promotion": 2, "arch_boundary": 3}
 GOAL_STATUSES = ("active", "paused", "completed", "cancelled")
 
 _SCHEMA = """
@@ -395,11 +395,20 @@ class AoStore:
                 raise AoStoreError(404, "gate_not_found", f"no pending gate {gate_id!r} was found")
             item = _inbox_row(row)
             if item["decision_mode"] == "signed_git":
-                cmd = item["decision_command"] or decide_command(
-                    "approve" if action == "approve" else "withdraw",
-                    item.get("metadata", {}).get("story_key") or item["id"],
-                    reason=(action == "reject"),
-                )
+                stored_cmd = item["decision_command"]
+                story_key = (item.get("metadata") or {}).get("story_key") or ""
+                if not story_key and stored_cmd.startswith("planlib decide approve "):
+                    parts = stored_cmd.split()
+                    if len(parts) >= 4:
+                        story_key = parts[3]
+                story_key = story_key or item["id"]
+                if action == "reject":
+                    if stored_cmd and not stored_cmd.startswith("planlib decide approve "):
+                        cmd = stored_cmd
+                    else:
+                        cmd = decide_command("withdraw", story_key, reason=True)
+                else:
+                    cmd = stored_cmd or decide_command("approve", story_key, reason=False)
                 raise AoStoreError(
                     409,
                     "signed_decisions",
