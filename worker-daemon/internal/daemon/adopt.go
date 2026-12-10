@@ -129,7 +129,7 @@ func (d *Daemon) adoptJob(ctx context.Context, dir string, rec record) bool {
 		})
 	}
 	jctx, cancel := context.WithCancelCause(context.Background())
-	j := &job{d: d, offer: o, key: jobKey(o.Job.ID, o.Job.Attempt), log: log, ctx: jctx, cancel: cancel, done: make(chan struct{})}
+	j := &job{d: d, offer: o, key: jobKey(o.Job.ID, o.Job.Attempt), log: log, ctx: jctx, cancel: cancel, done: make(chan struct{}), startedAt: d.now()}
 	spec, img, err := j.spec(dir)
 	if err != nil {
 		cancel(nil)

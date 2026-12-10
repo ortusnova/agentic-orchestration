@@ -92,12 +92,16 @@ func TestBuildBackendSelectsSmolvmByDefaultAndK8sSandboxOnOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := buildBackend(defCfg)
+	b, err := buildBackend(defCfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := b.(*machine.Smolvm); !ok || b.Name() != "smolvm" {
+	smol, ok := b.(*machine.Smolvm)
+	if !ok || b.Name() != "smolvm" {
 		t.Fatalf("default buildBackend = %T (%q), want *machine.Smolvm", b, b.Name())
+	}
+	if smol.Cgroup == nil || smol.Cgroup.Slice != defCfg.CgroupSettings().Slice {
+		t.Fatalf("default smolvm Cgroup = %+v, want slice %q", smol.Cgroup, defCfg.CgroupSettings().Slice)
 	}
 
 	// Opt-in k8s-sandbox builds *k8ssandbox.Backend.
@@ -107,7 +111,7 @@ func TestBuildBackendSelectsSmolvmByDefaultAndK8sSandboxOnOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kb, err := buildBackend(k8sCfg)
+	kb, err := buildBackend(k8sCfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

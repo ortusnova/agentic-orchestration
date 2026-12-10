@@ -95,10 +95,22 @@ func printVersion(w io.Writer) {
 	fmt.Fprintf(w, "worker-daemon %s\nworker API protocol %s\n", version, strings.Join(vs, ", "))
 }
 
-func buildBackend(cfg config.Config) (machine.Backend, error) {
+func buildBackend(cfg config.Config, log *slog.Logger) (machine.Backend, error) {
 	switch cfg.Backend {
 	case "", config.BackendSmolvm:
-		return &machine.Smolvm{Binary: cfg.Smolvm.Binary}, nil
+		cg := cfg.CgroupSettings()
+		return &machine.Smolvm{
+			Binary: cfg.Smolvm.Binary,
+			Cgroup: &machine.Cgroup{
+				Slice:          cg.Slice,
+				CPUWeight:      cg.CPUWeight,
+				IOWeight:       cg.IOWeight,
+				Nice:           cg.Nice,
+				OOMScoreAdjust: cg.OOMScoreAdjust,
+				MemoryHighPct:  cg.MemoryHighPct,
+			},
+			Log: log,
+		}, nil
 	case config.BackendK8sSandbox:
 		kcfg := cfg.K8sSandboxSettings()
 		var (
@@ -156,16 +168,18 @@ func serve(cfg config.Config, stderr io.Writer) int {
 	var level slog.Level
 	_ = level.UnmarshalText([]byte(cfg.LogLevel))
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
-	backend, err := buildBackend(cfg)
+	versionedLog := log.With(slog.String("version", version))
+	backend, err := buildBackend(cfg, versionedLog)
 	if err != nil {
 		log.Error("cannot initialize machine backend", slog.String("backend", cfg.Backend), slog.String("error", err.Error()))
 		return 1
 	}
+	cg := cfg.CgroupSettings()
 	d, err := daemon.New(daemon.Options{
 		Config:  cfg,
-		Probe:   hostinfo.Host{},
+		Probe:   &hostinfo.Sampler{Slice: cg.Slice},
 		Backend: backend,
-		Log:     log.With(slog.String("version", version)),
+		Log:     versionedLog,
 	})
 	if err != nil {
 		log.Error("cannot start", slog.String("error", err.Error()))
