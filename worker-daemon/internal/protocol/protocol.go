@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
@@ -96,7 +98,10 @@ type Declaration struct {
 // HasVRAM reports whether the worker's GPU has at least n GiB of VRAM.
 // A host that reports no GPU has none.
 func (d Declaration) HasVRAM(n float64) bool {
-	if d.GPU != nil && !*d.GPU {
+	if d.GPU == nil || !*d.GPU {
+		return false
+	}
+	if n < 0 || !isFinite(n) || !isFinite(d.GPUVRAMGiB) {
 		return false
 	}
 	return d.GPUVRAMGiB > 0 && d.GPUVRAMGiB >= n
@@ -159,21 +164,41 @@ type Requires struct {
 // Validate reports every reason the requirement is malformed, one
 // [Shortfall] per failing axis, or nil when it is well formed.
 func (r Requires) Validate() []Shortfall {
+	short, _ := r.validationIssues()
+	return short
+}
+
+func (r Requires) validationIssues() ([]Shortfall, []string) {
 	var short []Shortfall
+	var reasons []string
 	for _, a := range []struct {
 		axis   string
 		bounds AxisBounds
 	}{{AxisCPU, r.CPU}, {AxisMem, r.MemGiB}, {AxisDisk, r.DiskGiB}} {
 		if err := a.bounds.Validate(); err != nil {
-			short = append(short, Shortfall{Reason: ReasonInvalidRequires, Axis: a.axis, Need: a.bounds.Min, Have: a.bounds.Max})
+			short = append(short, Shortfall{
+				Reason: ReasonInvalidRequires,
+				Axis:   a.axis,
+				Need:   finiteOrZero(a.bounds.Min),
+				Have:   finiteOrZero(a.bounds.Max),
+			})
+			reasons = append(reasons, fmt.Sprintf("%s: %s: %s", ReasonInvalidRequires, a.axis, err))
 		}
 	}
 	if r.Predicates != nil {
 		if err := r.Predicates.Validate(); err != nil {
 			short = append(short, Shortfall{Reason: ReasonInvalidRequires})
+			reasons = append(reasons, fmt.Sprintf("%s: predicates: %s", ReasonInvalidRequires, err))
+		} else if r.Predicates.Nested != nil && !*r.Predicates.Nested && slices.Contains(r.Capabilities, "nested") {
+			short = append(short, Shortfall{Reason: ReasonInvalidRequires})
+			reasons = append(reasons, ReasonInvalidRequires+`: predicates.nested=false conflicts with capabilities "nested"`)
 		}
 	}
-	return short
+	if slices.ContainsFunc(r.Capabilities, func(c string) bool { return strings.TrimSpace(c) == "" }) {
+		short = append(short, Shortfall{Reason: ReasonInvalidRequires})
+		reasons = append(reasons, ReasonInvalidRequires+": capabilities must not contain blank entries")
+	}
+	return short, reasons
 }
 
 // Grants is the least the job needs on each axis: each axis's min.

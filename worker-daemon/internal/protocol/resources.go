@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 )
@@ -39,12 +40,32 @@ const (
 	AxisDisk = "disk_gib"
 )
 
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+func normalizeZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func finiteOrZero(v float64) float64 {
+	if !isFinite(v) {
+		return 0
+	}
+	return normalizeZero(v)
+}
+
 // scalarBounds reads b as a flat scalar, the protocol 1 shape.
 func scalarBounds(b []byte) (AxisBounds, error) {
+	if bytes.Equal(b, []byte("null")) {
+		return AxisBounds{}, fmt.Errorf("resource bound %s is neither a number nor a {min, max} object", b)
+	}
 	var v float64
 	if err := json.Unmarshal(b, &v); err != nil {
 		return AxisBounds{}, fmt.Errorf("resource bound %s is neither a number nor a {min, max} object", b)
 	}
+	v = normalizeZero(v)
 	return AxisBounds{Min: v, Max: v}, nil
 }
 
@@ -68,16 +89,24 @@ func (a *AxisBounds) UnmarshalJSON(b []byte) error {
 		Min *float64 `json:"min"`
 		Max *float64 `json:"max"`
 	}
-	if err := json.Unmarshal(b, &obj); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&obj); err != nil {
 		return fmt.Errorf("resource bounds %s: %w", b, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("resource bounds %s: unexpected trailing token", b)
 	}
 	switch {
 	case obj.Min != nil && obj.Max != nil:
-		a.Min, a.Max = *obj.Min, *obj.Max
+		a.Min, a.Max = normalizeZero(*obj.Min), normalizeZero(*obj.Max)
 	case obj.Min != nil:
-		a.Min, a.Max = *obj.Min, *obj.Min
+		v := normalizeZero(*obj.Min)
+		a.Min, a.Max = v, v
 	case obj.Max != nil:
-		a.Min, a.Max = *obj.Max, *obj.Max
+		v := normalizeZero(*obj.Max)
+		a.Min, a.Max = v, v
 	default:
 		*a = AxisBounds{}
 	}
@@ -90,14 +119,16 @@ func (a *AxisBounds) UnmarshalJSON(b []byte) error {
 // back. A reader of either protocol, and the workbench beside it, then
 // reads a job that never scales exactly as it read it before.
 func (a AxisBounds) MarshalJSON() ([]byte, error) {
-	if a.Min == a.Max {
-		return json.Marshal(a.Min)
+	minV := normalizeZero(a.Min)
+	maxV := normalizeZero(a.Max)
+	if minV == maxV {
+		return json.Marshal(minV)
 	}
 	type bounds struct {
 		Min float64 `json:"min"`
 		Max float64 `json:"max"`
 	}
-	return json.Marshal(bounds(a))
+	return json.Marshal(bounds{Min: minV, Max: maxV})
 }
 
 // Valid reports whether a is a bound a job may ask for: finite, with
@@ -107,12 +138,12 @@ func (a AxisBounds) Valid() bool { return a.Validate() == nil }
 // Validate reports why a is not a bound a job may ask for, or nil.
 func (a AxisBounds) Validate() error {
 	switch {
+	case !isFinite(a.Min):
+		return fmt.Errorf("min %g is not a finite number", a.Min)
+	case !isFinite(a.Max):
+		return fmt.Errorf("max %g is not a finite number", a.Max)
 	case a.Min < 0:
 		return fmt.Errorf("min %g is negative", a.Min)
-	case math.IsNaN(a.Min) || math.IsInf(a.Min, 0):
-		return fmt.Errorf("min %g is not a finite number", a.Min)
-	case math.IsNaN(a.Max) || math.IsInf(a.Max, 0):
-		return fmt.Errorf("max %g is not a finite number", a.Max)
 	case a.Max < a.Min:
 		return fmt.Errorf("max %g is below min %g", a.Max, a.Min)
 	}
@@ -151,6 +182,31 @@ type CapabilityPredicates struct {
 	DeployEnv string `json:"deploy_env,omitempty"`
 }
 
+// UnmarshalJSON decodes capability predicates while rejecting unknown
+// fields so typos fail closed instead of silently matching any worker.
+func (c *CapabilityPredicates) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 {
+		return errors.New("empty capability predicates")
+	}
+	if b[0] != '{' {
+		return fmt.Errorf("capability predicates %s must be a JSON object", b)
+	}
+	type plain CapabilityPredicates
+	var out plain
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		return fmt.Errorf("capability predicates %s: %w", b, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("capability predicates %s: unexpected trailing token", b)
+	}
+	*c = CapabilityPredicates(out)
+	return nil
+}
+
 // Empty reports whether no predicate is set.
 func (c CapabilityPredicates) Empty() bool {
 	return c == CapabilityPredicates{}
@@ -176,8 +232,10 @@ func (c CapabilityPredicates) Matches(d Declaration) bool {
 	if c.GPUVRAMGiB != nil && !d.HasVRAM(*c.GPUVRAMGiB) {
 		return false
 	}
-	if (c.GPUArch != "" && d.GPUArch != c.GPUArch) ||
-		(c.OS != "" && d.OS != c.OS) ||
+	if c.GPUArch != "" && (d.GPU == nil || !*d.GPU || d.GPUArch != c.GPUArch) {
+		return false
+	}
+	if (c.OS != "" && d.OS != c.OS) ||
 		(c.Arch != "" && d.Arch != c.Arch) ||
 		(c.DeployEnv != "" && d.DeployEnv != c.DeployEnv) {
 		return false
@@ -188,8 +246,25 @@ func (c CapabilityPredicates) Matches(d Declaration) bool {
 // Validate reports why the predicates are not ones a job may ask for,
 // or nil.
 func (c CapabilityPredicates) Validate() error {
-	if c.GPUVRAMGiB != nil && (*c.GPUVRAMGiB < 0 || math.IsNaN(*c.GPUVRAMGiB) || math.IsInf(*c.GPUVRAMGiB, 0)) {
+	if c.GPUVRAMGiB != nil && (*c.GPUVRAMGiB < 0 || !isFinite(*c.GPUVRAMGiB)) {
 		return fmt.Errorf("gpu_vram_gib %g is not a size", *c.GPUVRAMGiB)
+	}
+	if c.GPU != nil && !*c.GPU {
+		if (c.GPUVRAMGiB != nil && *c.GPUVRAMGiB > 0) || c.GPUArch != "" {
+			return errors.New("gpu=false cannot be combined with gpu_vram_gib or gpu_arch")
+		}
+	}
+	for _, f := range []struct {
+		name, val string
+	}{
+		{"gpu_arch", c.GPUArch},
+		{"os", c.OS},
+		{"arch", c.Arch},
+		{"deploy_env", c.DeployEnv},
+	} {
+		if f.val != "" && strings.TrimSpace(f.val) == "" {
+			return fmt.Errorf("%s must not be blank whitespace", f.name)
+		}
 	}
 	return nil
 }
@@ -292,6 +367,12 @@ type Shortfall struct {
 
 // String writes the shortfall as a line a log can hold.
 func (s Shortfall) String() string {
+	if s.Reason == ReasonInvalidRequires {
+		if s.Axis == "" {
+			return s.Reason
+		}
+		return fmt.Sprintf("%s: %s bounds (%g..%g) are invalid", s.Reason, s.Axis, s.Need, s.Have)
+	}
 	if s.Axis == "" {
 		return s.Reason
 	}
@@ -307,18 +388,11 @@ func (a Allocation) Grant() Term { return Term{CPU: a.CPU, MemGiB: a.MemGiB, Dis
 // RequireRefusal says why the solver admits a job with requirement r to
 // no host, or "" when every axis is valid: one line per failing axis.
 func RequireRefusal(r Requires) string {
-	short := r.Validate()
-	if len(short) == 0 {
+	_, reasons := r.validationIssues()
+	if len(reasons) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	for i, s := range short {
-		if i > 0 {
-			b.WriteString("; ")
-		}
-		b.WriteString(s.String())
-	}
-	return "cannot size the job: " + b.String()
+	return "cannot size the job: " + strings.Join(reasons, "; ")
 }
 
 // alloc is the requirement of r as the solver reads it: the axes
@@ -337,7 +411,7 @@ func normalize(a AxisBounds) AxisBounds {
 }
 
 // grant is the non-greedy grant on one axis: min, plus the fraction f
-// of the surplus the headroom has above min, capped at max - min.
+// of the surplus the headroom has above min, capped at min(max, headroom).
 // Budgets at or below min grant min exactly.
 func grant(b AxisBounds, headroom, f float64) float64 {
 	surplus := headroom - b.Min
@@ -345,10 +419,24 @@ func grant(b AxisBounds, headroom, f float64) float64 {
 		return b.Min
 	}
 	g := b.Min + f*surplus
-	if g > b.Max {
-		g = b.Max
+	limit := min(b.Max, headroom)
+	if g > limit {
+		g = limit
+	}
+	if g < b.Min {
+		g = b.Min
 	}
 	return g
+}
+
+func checkAxis(axis, reason string, need, headroom float64) (float64, *Shortfall) {
+	if !isFinite(headroom) {
+		return 0, &Shortfall{Reason: reason, Axis: axis, Need: need, Have: 0}
+	}
+	if headroom < need {
+		return 0, &Shortfall{Reason: reason, Axis: axis, Need: need, Have: math.Max(headroom, 0)}
+	}
+	return math.Max(headroom, 0), nil
 }
 
 // SolveAllocation decides whether a job runs on a host and how much of
@@ -371,33 +459,45 @@ func SolveAllocation(in AllocationInput) Allocation {
 	}
 	cpu, mem, disk := alloc(in.Requires)
 	headroom := in.Headroom
-	// The job needs a sandbox CPU, so the CPUs that cannot run a sandbox
-	// are no headroom to it, and the share it keeps is a share of what is
-	// left. Once it is admitted, though, nothing else competes for them
-	// during its run, so its grant may count them: that is what scales
-	// it on a host whose spare CPUs are reserved from sandboxes.
-	cpuFree := math.Max(headroom.CPU-math.Max(in.Policy.NonSandboxCPU, 0), 0)
 	var deferred []Shortfall
-	if cpuFree < cpu.Min {
+
+	// The job needs a sandbox CPU, so the CPUs that cannot run a sandbox
+	// (such as non-sandbox host load) are no headroom to it for either
+	// admission or sizing: granting above cpuFree would oversubscribe them.
+	var cpuFree float64
+	switch {
+	case !isFinite(headroom.CPU):
+		deferred = append(deferred, Shortfall{Reason: ReasonReserveCPU, Axis: AxisCPU, Need: cpu.Min, Have: 0})
+	case !isFinite(in.Policy.NonSandboxCPU):
+		deferred = append(deferred, Shortfall{Reason: ReasonNonSandboxCPU, Axis: AxisCPU, Need: cpu.Min, Have: 0})
+	default:
+		rawCPUFree := headroom.CPU - math.Max(in.Policy.NonSandboxCPU, 0)
 		reason := ReasonReserveCPU
 		if in.Policy.NonSandboxCPU > 0 {
 			reason = ReasonNonSandboxCPU
 		}
-		deferred = append(deferred, Shortfall{Reason: reason, Axis: AxisCPU, Need: cpu.Min, Have: cpuFree})
+		var sf *Shortfall
+		cpuFree, sf = checkAxis(AxisCPU, reason, cpu.Min, rawCPUFree)
+		if sf != nil {
+			deferred = append(deferred, *sf)
+		}
 	}
-	if headroom.MemGiB < mem.Min {
-		deferred = append(deferred, Shortfall{Reason: ReasonReserveMem, Axis: AxisMem, Need: mem.Min, Have: math.Max(headroom.MemGiB, 0)})
+
+	memFree, memSF := checkAxis(AxisMem, ReasonReserveMem, mem.Min, headroom.MemGiB)
+	if memSF != nil {
+		deferred = append(deferred, *memSF)
 	}
-	if headroom.DiskGiB < disk.Min {
-		deferred = append(deferred, Shortfall{Reason: ReasonReserveDisk, Axis: AxisDisk, Need: disk.Min, Have: math.Max(headroom.DiskGiB, 0)})
+	diskFree, diskSF := checkAxis(AxisDisk, ReasonReserveDisk, disk.Min, headroom.DiskGiB)
+	if diskSF != nil {
+		deferred = append(deferred, *diskSF)
 	}
 	if len(deferred) > 0 {
 		return Allocation{Deferred: deferred}
 	}
 	f := in.Policy.fraction()
 	return Allocation{
-		CPU:     grant(cpu, math.Max(headroom.CPU, 0), f),
-		MemGiB:  grant(mem, headroom.MemGiB, f),
-		DiskGiB: grant(disk, headroom.DiskGiB, f),
+		CPU:     grant(cpu, cpuFree, f),
+		MemGiB:  grant(mem, memFree, f),
+		DiskGiB: grant(disk, diskFree, f),
 	}
 }

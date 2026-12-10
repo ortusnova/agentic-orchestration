@@ -58,11 +58,35 @@ func TestAxisBoundsJSON(t *testing.T) {
 // TestAxisBoundsJSONErrors reads what is not a bound at all.
 func TestAxisBoundsJSONErrors(t *testing.T) {
 	t.Parallel()
-	for _, in := range []string{`"4"`, `true`, `[]`, `{"min": "2"}`, ``, `nope`, `{"min": 1,}`, `{"min": [1]}`} {
+	for _, in := range []string{
+		`"4"`, `true`, `[]`, `null`, `{"min": "2"}`, ``, `nope`, `{"min": 1,}`, `{"min": [1]}`,
+		`{"min": 2, "maxx": 12}`, `{"minimum": 4, "maximum": 16}`, `{"min": 1} extra`,
+		`1e309`, `{"min": 1e309}`, `NaN`, `Infinity`, `-Infinity`,
+	} {
 		var a protocol.AxisBounds
 		if err := json.Unmarshal([]byte(in), &a); err == nil {
-			t.Errorf("unmarshal %q: want an error", in)
+			t.Errorf("unmarshal %q: want an error, got %+v", in, a)
 		}
+	}
+}
+
+// TestAxisBoundsNegativeZeroNormalized ensures -0 does not leak onto the wire.
+func TestAxisBoundsNegativeZeroNormalized(t *testing.T) {
+	t.Parallel()
+	var a protocol.AxisBounds
+	if err := json.Unmarshal([]byte(`{"min": -0, "max": -0}`), &a); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if math.Signbit(a.Min) || math.Signbit(a.Max) {
+		t.Fatalf("unmarshaled negative zero signbit: %+v", a)
+	}
+	neg := math.Copysign(0, -1)
+	out, err := json.Marshal(protocol.AxisBounds{Min: neg, Max: neg})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(out) != "0" {
+		t.Fatalf("marshal -0 = %s, want 0", out)
 	}
 }
 
@@ -86,6 +110,8 @@ func TestAxisBoundsValidate(t *testing.T) {
 		{"nan min", protocol.AxisBounds{Min: math.NaN(), Max: 2}, false, "finite"},
 		{"nan max", protocol.AxisBounds{Min: 1, Max: math.NaN()}, false, "finite"},
 		{"infinite max", protocol.AxisBounds{Min: 1, Max: math.Inf(1)}, false, "finite"},
+		{"neg infinite min", protocol.AxisBounds{Min: math.Inf(-1), Max: 2}, false, "finite"},
+		{"neg infinite max", protocol.AxisBounds{Min: 1, Max: math.Inf(-1)}, false, "finite"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -274,6 +300,11 @@ func TestRequiresValidate(t *testing.T) {
 		{"negative disk", `{"cpu": 1, "mem_gib": 1, "disk_gib": {"min": -2, "max": 3}}`, []string{"disk_gib:" + protocol.ReasonInvalidRequires}},
 		{"two bad axes", `{"cpu": {"min": 4, "max": 2}, "mem_gib": 1, "disk_gib": -3}`, []string{"cpu:" + protocol.ReasonInvalidRequires, "disk_gib:" + protocol.ReasonInvalidRequires}},
 		{"bad vram", `{"predicates": {"gpu_vram_gib": -1}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`, []string{":" + protocol.ReasonInvalidRequires}},
+		{"gpu false with positive vram", `{"predicates": {"gpu": false, "gpu_vram_gib": 24}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`, []string{":" + protocol.ReasonInvalidRequires}},
+		{"gpu false with arch", `{"predicates": {"gpu": false, "gpu_arch": "sm_90"}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`, []string{":" + protocol.ReasonInvalidRequires}},
+		{"blank os predicate", `{"predicates": {"os": "   "}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`, []string{":" + protocol.ReasonInvalidRequires}},
+		{"nested capability conflict", `{"capabilities": ["nested"], "predicates": {"nested": false}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`, []string{":" + protocol.ReasonInvalidRequires}},
+		{"blank capability entry", `{"capabilities": ["smolvm", " "], "cpu": 1, "mem_gib": 1, "disk_gib": 1}`, []string{":" + protocol.ReasonInvalidRequires}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -365,6 +396,77 @@ func TestPredicatesMatchDeclaration(t *testing.T) {
 	}
 	if !(protocol.CapabilityPredicates{}).Empty() {
 		t.Error("the zero predicates are not empty")
+	}
+
+	// Workers with missing or false GPU must fail closed even if stale VRAM/arch is populated,
+	// and non-finite/negative VRAM requests fail closed.
+	staleNoGPU := protocol.Declaration{OS: "linux", Arch: "amd64", GPU: &no, GPUVRAMGiB: 24, GPUArch: "sm_90"}
+	staleNilGPU := protocol.Declaration{OS: "linux", Arch: "amd64", GPUVRAMGiB: 24, GPUArch: "sm_90"}
+	for _, d := range []protocol.Declaration{staleNoGPU, staleNilGPU} {
+		if d.HasVRAM(8) {
+			t.Errorf("HasVRAM succeeded without gpu=true: %+v", d)
+		}
+		if (protocol.CapabilityPredicates{GPUVRAMGiB: new(8.0)}).Matches(d) {
+			t.Errorf("GPUVRAMGiB matched declaration without gpu=true: %+v", d)
+		}
+		if (protocol.CapabilityPredicates{GPUArch: "sm_90"}).Matches(d) {
+			t.Errorf("GPUArch matched declaration without gpu=true: %+v", d)
+		}
+	}
+	for _, bad := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if worker.HasVRAM(bad) {
+			t.Errorf("HasVRAM(%v) succeeded, want false", bad)
+		}
+	}
+}
+
+// TestCapabilityPredicatesJSONErrors rejects unknown fields and malformed predicate payloads.
+func TestCapabilityPredicatesJSONErrors(t *testing.T) {
+	t.Parallel()
+	for _, in := range []string{
+		`{"predicates": {"gpu_vram": 24}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`,
+		`{"predicates": {"require_nested": true}, "cpu": 1, "mem_gib": 1, "disk_gib": 1}`,
+		`{"predicates": "linux", "cpu": 1, "mem_gib": 1, "disk_gib": 1}`,
+		`{"predicates": [], "cpu": 1, "mem_gib": 1, "disk_gib": 1}`,
+	} {
+		var r protocol.Requires
+		if err := json.Unmarshal([]byte(in), &r); err == nil {
+			t.Errorf("unmarshal %s: want error for malformed predicates, got %+v", in, r.Predicates)
+		}
+	}
+	var p protocol.CapabilityPredicates
+	if err := json.Unmarshal([]byte(`{"nested": true} extra`), &p); err == nil {
+		t.Error("expected trailing token error on direct CapabilityPredicates unmarshal")
+	}
+}
+
+// TestRequiresInvalidShortfallJSONSafeAndDescriptive checks that non-finite bounds
+// sanitize Shortfall values for JSON marshaling and RequireRefusal explains predicate errors.
+func TestRequiresInvalidShortfallJSONSafeAndDescriptive(t *testing.T) {
+	t.Parallel()
+	r := protocol.Requires{
+		CPU:        protocol.AxisBounds{Min: math.NaN(), Max: math.Inf(1)},
+		MemGiB:     protocol.Range(8, 2),
+		DiskGiB:    protocol.Min(1),
+		Predicates: &protocol.CapabilityPredicates{GPUVRAMGiB: new(-1.0)},
+	}
+	short := r.Validate()
+	if len(short) != 3 {
+		t.Fatalf("Validate = %+v, want 3 shortfalls", short)
+	}
+	if _, err := json.Marshal(short); err != nil {
+		t.Fatalf("Shortfall JSON marshal failed on NaN/Inf bounds: %v", err)
+	}
+	for _, s := range short {
+		if strings.Contains(s.String(), "free") {
+			t.Errorf("invalid_requires shortfall %q should not claim free resources", s.String())
+		}
+	}
+	refusal := protocol.RequireRefusal(r)
+	for _, want := range []string{protocol.ReasonInvalidRequires, protocol.AxisCPU, protocol.AxisMem, "gpu_vram_gib"} {
+		if !strings.Contains(refusal, want) {
+			t.Errorf("RequireRefusal(%q) missing %q", refusal, want)
+		}
 	}
 }
 
