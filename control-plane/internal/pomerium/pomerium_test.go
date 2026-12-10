@@ -238,3 +238,52 @@ func TestRefusalsAreLoggedWithTheWorkerTheJobAndTheHost(t *testing.T) {
 		}
 	}
 }
+
+func TestReadOnlyMCPRouteIsOptInAndAuthenticated(t *testing.T) {
+	// Default (ReadOnlyMCP == "") leaves existing routes unchanged.
+	baseCfg, err := Build(settings(), list())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(baseCfg.Routes) != len(workers.Flows) {
+		t.Fatalf("default route count = %d, want %d", len(baseCfg.Routes), len(workers.Flows))
+	}
+
+	// Opt-in ReadOnlyMCP adds the authenticated /mcp/ro/ route scoped to mcp flow workers.
+	s := settings()
+	s.ReadOnlyMCP = "http://egress-gate:7691"
+	cfg, err := Build(s, list())
+	if err != nil {
+		t.Fatalf("Build with ReadOnlyMCP: %v", err)
+	}
+	if len(cfg.Routes) != len(workers.Flows)+1 {
+		t.Fatalf("opt-in route count = %d, want %d", len(cfg.Routes), len(workers.Flows)+1)
+	}
+	var ro *Route
+	for i := range cfg.Routes {
+		if cfg.Routes[i].Name == "mcp-ro" {
+			ro = &cfg.Routes[i]
+			break
+		}
+	}
+	if ro == nil {
+		t.Fatal("missing mcp-ro route when ReadOnlyMCP is set")
+	}
+	if ro.Prefix != "/mcp/ro/" || ro.To != "http://egress-gate:7691" {
+		t.Errorf("mcp-ro route = %+v, want prefix /mcp/ro/ to http://egress-gate:7691", *ro)
+	}
+	if ro.SetRequestHeaders[Defaults.IdentityHeader] != IdentityValue || ro.PassIdentityHeaders {
+		t.Errorf("mcp-ro identity headers = %v pass=%v", ro.SetRequestHeaders, ro.PassIdentityHeaders)
+	}
+	// Only p1 has the "mcp" flow in list(); taichi does not.
+	if got := allowed(t, *ro); !slices.Equal(got, []string{fpP1}) {
+		t.Errorf("mcp-ro allows %v, want [%s]", got, fpP1)
+	}
+
+	// Invalid ReadOnlyMCP URL is rejected.
+	bad := settings()
+	bad.ReadOnlyMCP = "http://user:pass@egress-gate:7691"
+	if _, err := Build(bad, list()); err == nil {
+		t.Error("expected error for ReadOnlyMCP URL with embedded credentials")
+	}
+}

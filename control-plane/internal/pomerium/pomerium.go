@@ -32,6 +32,11 @@ type Settings struct {
 	Sortie string
 	// Egress is the base URL of the egress gate on the internal network.
 	Egress string
+	// ReadOnlyMCP is the optional base URL of the read-only MCP gateway
+	// (serving /mcp/ro/openobserve-ro, /mcp/ro/cluster-ro, and
+	// /mcp/ro/factory-state). Empty disables the route and leaves existing
+	// Pomerium routes unchanged.
+	ReadOnlyMCP string
 	// IdentityHeader is Sortie's worker.identity_header.
 	IdentityHeader string
 	// CAFile is the control plane's CA certificate.
@@ -191,6 +196,20 @@ func Build(s Settings, l *workers.List) (*Config, error) {
 	egress.PreserveHostHeader = true
 	egress.To = strings.TrimRight(s.Egress, "/")
 
+	routes := []Route{control, stdio, mcp, bundles, usage, egress}
+	if ro := strings.TrimSpace(s.ReadOnlyMCP); ro != "" {
+		roURL, err := url.Parse(ro)
+		if err != nil || (roURL.Scheme != "http" && roURL.Scheme != "https") || roURL.Host == "" || roURL.User != nil || (roURL.Path != "" && roURL.Path != "/") || roURL.RawQuery != "" || roURL.Fragment != "" {
+			return nil, fmt.Errorf("readonly MCP URL %q: want http(s)://host[:port] with nothing after the host", s.ReadOnlyMCP)
+		}
+		roMCP := route("mcp")
+		roMCP.Name = "mcp-ro"
+		roMCP.To = strings.TrimRight(ro, "/")
+		roMCP.Prefix = "/mcp/ro/"
+		roMCP.Timeout = "30s"
+		routes = append(routes, roMCP)
+	}
+
 	cfg := &Config{
 		Address:            s.Address,
 		CertificateFile:    s.CertFile,
@@ -199,7 +218,7 @@ func Build(s Settings, l *workers.List) (*Config, error) {
 		SkipXffAppend:      true,
 		AuthorizeLogFields: slices.Clone(AuthorizeLogFields),
 		AccessLogFields:    slices.Clone(AccessLogFields),
-		Routes:             []Route{control, stdio, mcp, bundles, usage, egress},
+		Routes:             routes,
 	}
 	return cfg, nil
 }
