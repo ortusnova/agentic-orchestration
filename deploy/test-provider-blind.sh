@@ -14,10 +14,13 @@ KIT=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$KIT/.." && pwd)
 tmp=$(mktemp -d)
 pids=()
-# shellcheck disable=SC2329 # EXIT trap runs cleanup
+# shellcheck disable=SC2317,SC2329 # EXIT trap runs cleanup
 cleanup() {
   local p
-  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${pids[@]}"; do
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  done
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -103,7 +106,10 @@ for _ in $(seq 50); do [[ -s $gw_port && -s $trap_port ]] && break; sleep 0.1; d
 [[ -s $gw_port && -s $trap_port ]] || { echo "FAIL: mock servers did not start"; exit 1; }
 
 # --- 3. Provider-blind harness smoke run with external/catalog blocked -------
+node_bin=$(command -v node || true)
+[[ -x $node_bin ]] || { echo "FAIL: node binary not found in PATH"; exit 1; }
 mkdir -p "$tmp/bin" "$tmp/home" "$tmp/ws"
+ln -sf "$node_bin" "$tmp/bin/node"
 cat > "$tmp/bin/opencode" <<'EOF'
 #!/usr/bin/env node
 import fs from "node:fs"
@@ -175,20 +181,23 @@ grep -q 'GET /v1/models' "$gw_log" && grep -q 'POST /v1/chat/completions' "$gw_l
   || fail "blocked external request escaped: $(cat "$trap_log")"
 
 # --- 4. Real opencode ACP smoke run when opencode is installed ---------------
-if command -v opencode >/dev/null 2>&1; then
+opencode_bin=$(command -v opencode || true)
+if [[ -n $opencode_bin ]]; then
   rm -f "$gw_log" "$trap_log"
   mkdir -p "$tmp/realhome/.config/opencode/plugins" "$tmp/realbin"
   cp "$KIT/pack/opencode.json" "$tmp/realhome/.config/opencode/opencode.json"
   cp "$KIT/pack/sortie-usage.js" "$tmp/realhome/.config/opencode/plugins/sortie-usage.js"
   cp "$KIT/pack/agent-acp" "$tmp/realbin/"
   chmod +x "$tmp/realbin/agent-acp"
+  ln -sf "$node_bin" "$tmp/realbin/node"
+  ln -sf "$opencode_bin" "$tmp/realbin/opencode"
   (cd "$tmp/ws" && env -i \
     HOME="$tmp/realhome" \
     XDG_CONFIG_HOME="$tmp/realhome/.config" \
     XDG_DATA_HOME="$tmp/realdata" \
     XDG_STATE_HOME="$tmp/realstate" \
     XDG_CACHE_HOME="$tmp/realcache" \
-    PATH="$tmp/realbin:$(dirname "$(command -v opencode)"):/usr/bin:/bin" \
+    PATH="$tmp/realbin:/usr/bin:/bin" \
     SORTIE_RULE=build \
     WORKER_LLM_URL="http://127.0.0.1:$(cat "$gw_port")/v1" \
     HTTPS_PROXY="http://127.0.0.1:$(cat "$trap_port")" \
