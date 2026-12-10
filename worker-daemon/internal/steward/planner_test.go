@@ -703,3 +703,59 @@ goals:
 		t.Fatalf("expected already_in_inbox for g2, got %q", reasons["goal:g2"])
 	}
 }
+
+func TestOpenSpecTaskDecomposerDistinctProseTasksDoNotCollide(t *testing.T) {
+	now := time.Date(2026, 12, 10, 17, 0, 0, 0, time.UTC)
+	goalsYAML := `
+schema_version: 1
+node: ortus-nova
+autonomy_defaults:
+  default_work_class: test
+  max_spawns_per_tick: 5
+goals:
+  - id: g-prose
+    priority: 1
+    status: active
+    default_work_class: test
+    outcome: Expand steward test coverage
+    linked_changes: [c-prose]
+`
+	store := &fakePlanningStore{
+		goals: goalsYAML,
+		changes: []ChangeSnapshot{
+			{
+				ID:   "c-prose",
+				Path: "openspec/changes/c-prose",
+				TasksMarkdown: strings.Join([]string{
+					"- [ ] Add unit tests for goals parser",
+					"- [ ] Add integration tests for spec steward",
+					"- [ ] parser: handle block scalar apostrophes",
+					"",
+				}, "\n"),
+			},
+		},
+	}
+	spawner := &recordingSpawner{}
+	planner := &PlannerSteward{
+		Config:       PlannerConfig{DeployEnv: "prod", Clock: func() time.Time { return now }, Logger: discardSlog()},
+		Store:        store,
+		FactoryState: fakeFactoryState{state: FactoryState{}},
+		Spawner:      spawner,
+	}
+	report, err := planner.Run(context.Background(), PlannerInput{Trigger: "schedule"})
+	if err != nil {
+		t.Fatalf("planner.Run failed: %v", err)
+	}
+	if len(report.Spawned) != 3 || spawner.count() != 3 {
+		t.Fatalf("expected 3 distinct tasks to spawn without false collision, got spawned=%d skipped=%+v", len(report.Spawned), report.SkippedSlices)
+	}
+	if spawner.requests[0].SliceKey != "Add unit tests for goals parser" {
+		t.Fatalf("first prose task slice key = %q", spawner.requests[0].SliceKey)
+	}
+	if spawner.requests[1].SliceKey != "Add integration tests for spec steward" {
+		t.Fatalf("second prose task slice key = %q", spawner.requests[1].SliceKey)
+	}
+	if spawner.requests[2].SliceKey != "parser" {
+		t.Fatalf("colon-delimited task slice key = %q, want parser", spawner.requests[2].SliceKey)
+	}
+}

@@ -365,7 +365,16 @@ func (s *GitPlanningStore) OpenHygienePR(ctx context.Context, req PRRequest) (PR
 	if err := s.git(ctx, "checkout", "-B", req.Branch, base); err != nil {
 		return PRResult{}, fmt.Errorf("steward: checkout hygiene branch %s: %w", req.Branch, err)
 	}
+	committed := false
+	var createdPaths []string
 	defer func() {
+		if !committed {
+			_ = s.git(ctx, "reset", "--hard", base)
+			for _, p := range createdPaths {
+				_ = os.Remove(p)
+				pruneEmptyParents(filepath.Dir(p), s.Dir)
+			}
+		}
 		_ = s.git(ctx, "checkout", origRef)
 	}()
 
@@ -374,13 +383,21 @@ func (s *GitPlanningStore) OpenHygienePR(ctx context.Context, req PRRequest) (PR
 		if err != nil {
 			return PRResult{}, err
 		}
+		if err := rejectSymlinkTarget(s.Dir, m.Path); err != nil {
+			return PRResult{}, err
+		}
 		switch m.Kind {
 		case MutationWrite:
+			_, statErr := os.Lstat(full)
+			existed := statErr == nil
 			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 				return PRResult{}, fmt.Errorf("steward: mkdir %s: %w", m.Path, err)
 			}
 			if err := os.WriteFile(full, m.Content, 0o600); err != nil {
 				return PRResult{}, fmt.Errorf("steward: write %s: %w", m.Path, err)
+			}
+			if !existed {
+				createdPaths = append(createdPaths, full)
 			}
 		case MutationDelete:
 			if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -431,6 +448,7 @@ func (s *GitPlanningStore) OpenHygienePR(ctx context.Context, req PRRequest) (PR
 	if err := s.git(ctx, "-c", "user.name="+authorName, "-c", "user.email="+authorEmail, "commit", "-m", commitMsg); err != nil {
 		return PRResult{}, fmt.Errorf("steward: git commit: %w", err)
 	}
+	committed = true
 	shaOut, err := s.gitOutput(ctx, "rev-parse", "HEAD")
 	if err != nil {
 		return PRResult{}, fmt.Errorf("steward: git rev-parse: %w", err)
@@ -500,6 +518,32 @@ func safeJoin(root, rel string) (string, error) {
 		return "", fmt.Errorf("%w: path escapes planning_store root %q", ErrProtectedPathMutation, rel)
 	}
 	return full, nil
+}
+
+func rejectSymlinkTarget(root, rel string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+	cur := absRoot
+	for seg := range strings.SplitSeq(cleaned, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q cannot be mutated", ErrProtectedPathMutation, rel)
+		}
+	}
+	return nil
 }
 
 func pruneEmptyParents(dir, stopAt string) {
@@ -839,7 +883,7 @@ func parseOpenObserveSearchResponse(body []byte, window time.Duration) (Observab
 			snap.WarnCount++
 		}
 		fp := stringField(hit, "plan_fingerprint")
-		if fp != "" && (level == "error" || level == "err" || level == "fatal" || level == "critical" || stringField(hit, "status") == "failed") {
+		if fp != "" && (level == "error" || level == "err" || level == "fatal" || level == "critical" || strings.EqualFold(stringField(hit, "status"), "failed")) {
 			ts := timestampField(hit)
 			existing, ok := failuresByFP[fp]
 			if !ok {

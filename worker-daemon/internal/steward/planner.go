@@ -682,7 +682,7 @@ var (
 	uncheckedTaskRE      = regexp.MustCompile(`^\s*[-*]\s+\[\s\]\s+(.+)$`)
 	checkedTaskRE        = regexp.MustCompile(`^\s*[-*]\s+\[[xX]\]\s+(.+)$`)
 	inlineWorkClassTagRE = regexp.MustCompile(`(?i)(?:\[work_class\s*:\s*([a-z][a-z0-9-]*)\]|\(work_class\s*:\s*([a-z][a-z0-9-]*)\)|\[(arch-boundary)\])`)
-	taskIDPrefixRE       = regexp.MustCompile(`^(?:\*\*|)?([A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)(?:\*\*|)?[\s:.-]+(.+)$`)
+	taskIDPrefixRE       = regexp.MustCompile(`^(\*\*)?([A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)(\*\*)?([\s:.-]+)(.+)$`)
 	protectedHintRE      = regexp.MustCompile(`(?i)\b(openspec/decisions(?:/[^\s` + "`" + `,;)]*)?|keys\.ya?ml|allowed_signers|decision\.json)\b`)
 )
 
@@ -720,10 +720,7 @@ func (OpenSpecTaskDecomposer) DecomposeGoal(_ context.Context, goal Goal, change
 				wc = WorkClassArchBoundary
 			}
 
-			sliceKey := taskText
-			if pm := taskIDPrefixRE.FindStringSubmatch(taskText); len(pm) == 3 && len(pm[1]) <= 32 {
-				sliceKey = pm[1]
-			}
+			sliceKey := extractTaskSliceKey(taskText)
 			slicesOut = append(slicesOut, CandidateSlice{
 				GoalID:      goal.ID,
 				ChangeID:    changeID,
@@ -758,6 +755,25 @@ func (OpenSpecTaskDecomposer) DecomposeGoal(_ context.Context, goal Goal, change
 		})
 	}
 	return slicesOut, nil
+}
+
+func extractTaskSliceKey(taskText string) string {
+	pm := taskIDPrefixRE.FindStringSubmatch(taskText)
+	if len(pm) != 6 || len(pm[2]) > 32 {
+		return taskText
+	}
+	id := pm[2]
+	sep := pm[4]
+	bolded := pm[1] == "**" && pm[3] == "**"
+	// Treat the leading token as a structured task ID only when it contains a
+	// digit (e.g. 1.1, P.1, A.1, T-42) or is explicitly formatted with bold or
+	// a colon delimiter (e.g. **parser**: ... or parser: ...). Plain prose
+	// tasks starting with ordinary words ("Add unit tests", "Add docs") keep
+	// their full task text as the slice key to prevent false deduplication.
+	if strings.ContainsAny(id, "0123456789") || bolded || strings.Contains(sep, ":") {
+		return id
+	}
+	return taskText
 }
 
 func extractProtectedPathHints(text string) []string {

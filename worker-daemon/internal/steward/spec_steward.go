@@ -243,9 +243,17 @@ func (s *SpecSteward) InspectStore(ctx context.Context, in SpecStewardInput) (Sp
 		return SpecSnapshot{}, fmt.Errorf("steward: list planning_store changes: %w", err)
 	}
 
+	openSpecDir := strings.TrimSpace(s.Config.OpenSpecDir)
+	if openSpecDir == "" {
+		openSpecDir = "openspec"
+	}
 	triagePath := strings.TrimSpace(s.Config.TriageReportPath)
 	if triagePath == "" {
-		triagePath = DefaultTriageReportPath
+		if openSpecDir == "openspec" {
+			triagePath = DefaultTriageReportPath
+		} else {
+			triagePath = path.Join(openSpecDir, "triage", "spec-steward-report.md")
+		}
 	}
 	if err := ValidateMutablePlanningPath(triagePath); err != nil {
 		return SpecSnapshot{}, fmt.Errorf("steward: invalid triage_report_path: %w", err)
@@ -296,10 +304,6 @@ func (s *SpecSteward) InspectStore(ctx context.Context, in SpecStewardInput) (Sp
 	baseBranch := strings.TrimSpace(s.Config.BaseBranch)
 	if baseBranch == "" {
 		baseBranch = "main"
-	}
-	openSpecDir := strings.TrimSpace(s.Config.OpenSpecDir)
-	if openSpecDir == "" {
-		openSpecDir = "openspec"
 	}
 	stale := s.Config.StaleThreshold
 	if stale <= 0 {
@@ -594,8 +598,12 @@ func buildDeliveryEvidenceIndex(snap SpecSnapshot) deliveryEvidenceIndex {
 		if pr.MergeSHA != "" {
 			tokens = append(tokens, pr.MergeSHA)
 		}
+		changeID := strings.TrimSpace(pr.ChangeID)
+		if changeID == "" {
+			changeID = inferChangeID(pr.StoryID, pr.Branch)
+		}
 		idx.items = append(idx.items, deliveryEvidenceItem{
-			changeID:    strings.TrimSpace(pr.ChangeID),
+			changeID:    changeID,
 			tokens:      tokens,
 			allInChange: slices.Contains(pr.TaskRefs, "*"),
 			evidenceRef: ref,
@@ -620,8 +628,12 @@ func buildDeliveryEvidenceIndex(snap SpecSnapshot) deliveryEvidenceIndex {
 		if rel.Tag != "" {
 			tokens = append(tokens, rel.Tag)
 		}
+		changeID := strings.TrimSpace(rel.ChangeID)
+		if changeID == "" {
+			changeID = inferCommonChangeID(rel.StoryIDs)
+		}
 		idx.items = append(idx.items, deliveryEvidenceItem{
-			changeID:    strings.TrimSpace(rel.ChangeID),
+			changeID:    changeID,
 			tokens:      tokens,
 			allInChange: slices.Contains(rel.TaskRefs, "*"),
 			evidenceRef: ref,
@@ -665,6 +677,37 @@ func isVerifiedPR(pr MergedPR) bool {
 
 func isVerifiedRelease(rel PromotedRelease) bool {
 	return rel.Verified || strings.TrimSpace(rel.Digest) != ""
+}
+
+func inferChangeID(storyID, branch string) string {
+	if s := strings.TrimSpace(storyID); s != "" {
+		if ch, slug, ok := strings.Cut(s, "--"); ok && ch != "" && slug != "" {
+			return ch
+		}
+	}
+	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "sortie/") {
+		rest := strings.TrimPrefix(b, "sortie/")
+		if ch, slug, ok := strings.Cut(rest, "--"); ok && ch != "" && slug != "" {
+			return ch
+		}
+	}
+	return ""
+}
+
+func inferCommonChangeID(storyIDs []string) string {
+	common := ""
+	for _, sid := range storyIDs {
+		ch := inferChangeID(sid, "")
+		if ch == "" {
+			return ""
+		}
+		if common == "" {
+			common = ch
+		} else if common != ch {
+			return ""
+		}
+	}
+	return common
 }
 
 func collectEvidenceTokens(storyID string, taskRefs []string, branch, title string) []string {

@@ -558,3 +558,96 @@ goals:
 		t.Fatalf("unexpected triage counts: %+v", report.Triage)
 	}
 }
+
+func TestSpecStewardInfersChangeIDFromBranchWithoutCrossChangeFalseTicks(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	repoDir := initTestPlanningRepo(t, map[string]string{
+		"goals.yaml": `
+schema_version: 1
+node: ortus-nova
+goals:
+  - id: g-both
+    priority: 1
+    status: active
+    default_work_class: bugfix
+    outcome: Keep change attribution isolated
+    linked_changes: [alpha-change, beta-change]
+`,
+		"openspec/changes/alpha-change/proposal.md": "# Alpha\n",
+		"openspec/changes/alpha-change/tasks.md":    "- [ ] 1.1 Deliver story-1 in alpha\n- [ ] 1.2 Followup\n",
+		"openspec/changes/beta-change/proposal.md":  "# Beta\n",
+		"openspec/changes/beta-change/tasks.md":     "- [ ] 1.1 Deliver story-1 in beta\n",
+	}, nil)
+
+	prCreator := &recordingPRCreator{}
+	store := &GitPlanningStore{Dir: repoDir, PRCreator: prCreator}
+	steward := &SpecSteward{
+		Config: SpecStewardConfig{
+			DeployEnv: "prod",
+			Clock:     func() time.Time { return now },
+			Logger:    discardSlog(),
+		},
+		Store:        store,
+		Writer:       store,
+		FactoryState: fakeFactoryState{state: FactoryState{}},
+	}
+
+	// MergedPR omits ChangeID and carries only a sortie/<change>--<story> branch.
+	report, err := steward.Run(context.Background(), SpecStewardInput{
+		Trigger: TriggerPRMerged,
+		MergedPR: &MergedPR{
+			Repository: "ortusnova/agentic-orchestration",
+			Number:     310,
+			Branch:     "sortie/alpha-change--story-1",
+			Verified:   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("spec-steward failed: %v", err)
+	}
+	if len(report.TickedTasks) != 1 || report.TickedTasks[0].ChangeID != "alpha-change" {
+		t.Fatalf("expected only alpha-change task ticked, got %+v", report.TickedTasks)
+	}
+	betaTasks := runGitOutput(t, repoDir, "show", report.PR.Branch+":openspec/changes/beta-change/tasks.md")
+	if !strings.Contains(betaTasks, "- [ ] 1.1 Deliver story-1 in beta") {
+		t.Fatalf("beta-change task was falsely ticked:\n%s", betaTasks)
+	}
+}
+
+func TestSpecStewardRejectsSymlinkMutationToProtectedFile(t *testing.T) {
+	keysYAML := "signers:\n  - name: operator\n    key: ssh-ed25519 DDDD\n"
+	repoDir := initTestPlanningRepo(t, map[string]string{
+		"keys.yaml":                           keysYAML,
+		"openspec/changes/tricky/proposal.md": "# Tricky\n",
+	}, nil)
+
+	linkPath := filepath.Join(repoDir, "openspec", "changes", "tricky", "tasks.md")
+	if err := os.Symlink("../../../keys.yaml", linkPath); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	runGit(t, repoDir, time.Time{}, "add", "openspec/changes/tricky/tasks.md")
+	runGit(t, repoDir, time.Time{}, "commit", "-m", "add symlink fixture")
+
+	store := &GitPlanningStore{Dir: repoDir}
+	_, err := store.OpenHygienePR(context.Background(), PRRequest{
+		Branch: "steward/symlink-test",
+		Title:  "symlink test",
+		Mutations: []FileMutation{
+			{Kind: MutationWrite, Path: "openspec/changes/tricky/tasks.md", Content: []byte("tampered\n")},
+		},
+	})
+	if !errors.Is(err, ErrProtectedPathMutation) {
+		t.Fatalf("expected ErrProtectedPathMutation for symlink write, got %v", err)
+	}
+
+	gotKeys, err := os.ReadFile(filepath.Join(repoDir, "keys.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotKeys) != keysYAML {
+		t.Fatalf("keys.yaml was mutated through symlink: %q", string(gotKeys))
+	}
+	if status := strings.TrimSpace(runGitOutput(t, repoDir, "status", "--porcelain")); status != "" {
+		t.Fatalf("working tree left dirty after rejected symlink mutation:\n%s", status)
+	}
+}

@@ -57,6 +57,8 @@ func parseYAML(data []byte) (*yamlNode, error) {
 
 	rawLines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	lines := make([]yamlLine, 0, len(rawLines))
+	inBlockScalar := false
+	blockParentIndent := 0
 	for i, raw := range rawLines {
 		lineNum := i + 1
 		// Check leading whitespace for tabs (forbidden by YAML spec).
@@ -72,6 +74,17 @@ func parseYAML(data []byte) (*yamlNode, error) {
 			break
 		}
 		rest := raw[indent:]
+		if inBlockScalar {
+			if rest == "" {
+				continue
+			}
+			if indent > blockParentIndent {
+				// Block scalar body lines are read verbatim from rawLines by
+				// parseBlockScalar; do not strip comments or parse quotes here.
+				continue
+			}
+			inBlockScalar = false
+		}
 		if rest == "" || rest[0] == '#' {
 			continue
 		}
@@ -96,6 +109,10 @@ func parseYAML(data []byte) (*yamlNode, error) {
 			text:   cleaned,
 			raw:    rest,
 		})
+		if parentIndent, ok := detectBlockScalarHeader(cleaned, indent, lineNum); ok {
+			inBlockScalar = true
+			blockParentIndent = parentIndent
+		}
 	}
 	if len(lines) == 0 {
 		return nil, fmt.Errorf("yaml: empty document")
@@ -184,7 +201,11 @@ func (p *yamlParser) parseSequence(indent int) (*yamlNode, error) {
 				line:   cur.num,
 				fields: make(map[string]*yamlNode),
 			}
-			vnode, err := p.parseValue(val, cur.num, itemIndent, cur.indent)
+			parentIndent := cur.indent
+			if isBlockScalarHeader(val) {
+				parentIndent = itemIndent
+			}
+			vnode, err := p.parseValue(val, cur.num, itemIndent, parentIndent)
 			if err != nil {
 				return nil, err
 			}
@@ -268,7 +289,7 @@ func (p *yamlParser) parseValue(val string, lineNum, keyIndent, parentIndent int
 	}
 
 	// Block scalar: |, |-, |+, >, >-, >+
-	if val == "|" || val == "|-" || val == "|+" || val == ">" || val == ">-" || val == ">+" {
+	if isBlockScalarHeader(val) {
 		return p.parseBlockScalar(val, lineNum, parentIndent)
 	}
 
@@ -389,6 +410,51 @@ func (n *yamlNode) addField(key string, val *yamlNode, lineNum int) error {
 	return nil
 }
 
+func isBlockScalarHeader(val string) bool {
+	switch strings.TrimSpace(val) {
+	case "|", "|-", "|+", ">", ">-", ">+":
+		return true
+	default:
+		return false
+	}
+}
+
+func detectBlockScalarHeader(cleaned string, indent, lineNum int) (int, bool) {
+	if isSequenceLine(cleaned) {
+		afterDash := strings.TrimSpace(strings.TrimPrefix(cleaned, "-"))
+		if isBlockScalarHeader(afterDash) {
+			return indent, true
+		}
+		if _, val, ok, err := splitMappingEntry(afterDash, lineNum); err == nil && ok && isBlockScalarHeader(val) {
+			itemIndent := indent + 2
+			for idx := 1; idx < len(cleaned) && cleaned[idx] == ' '; idx++ {
+				itemIndent = indent + idx + 1
+			}
+			return itemIndent, true
+		}
+		return 0, false
+	}
+	if _, val, ok, err := splitMappingEntry(cleaned, lineNum); err == nil && ok && isBlockScalarHeader(val) {
+		return indent, true
+	}
+	return 0, false
+}
+
+// isQuoteStart reports whether a quote character at s[i] begins a YAML quoted
+// scalar rather than appearing mid-word inside a plain scalar (such as
+// "worker's" or "don't").
+func isQuoteStart(s string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	switch s[i-1] {
+	case ' ', '\t', '[', '{', ',', ':':
+		return true
+	default:
+		return false
+	}
+}
+
 func splitMappingEntry(text string, lineNum int) (string, string, bool, error) {
 	inSingle := false
 	inDouble := false
@@ -420,9 +486,13 @@ func splitMappingEntry(text string, lineNum int) (string, string, bool, error) {
 		}
 		switch c {
 		case '"':
-			inDouble = true
+			if isQuoteStart(text, i) {
+				inDouble = true
+			}
 		case '\'':
-			inSingle = true
+			if isQuoteStart(text, i) {
+				inSingle = true
+			}
 		case ':':
 			if i+1 == len(text) || text[i+1] == ' ' || text[i+1] == '\t' {
 				rawKey := strings.TrimSpace(text[:i])
@@ -474,9 +544,13 @@ func stripInlineComment(s string, lineNum int) (string, error) {
 		}
 		switch c {
 		case '"':
-			inDouble = true
+			if isQuoteStart(s, i) {
+				inDouble = true
+			}
 		case '\'':
-			inSingle = true
+			if isQuoteStart(s, i) {
+				inSingle = true
+			}
 		case '#':
 			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' {
 				return s[:i], nil
@@ -626,9 +700,13 @@ func splitFlowItems(s string, lineNum int) ([]string, error) {
 		}
 		switch c {
 		case '"':
-			inDouble = true
+			if isQuoteStart(s, i) {
+				inDouble = true
+			}
 		case '\'':
-			inSingle = true
+			if isQuoteStart(s, i) {
+				inSingle = true
+			}
 		case '[':
 			depthBracket++
 		case ']':

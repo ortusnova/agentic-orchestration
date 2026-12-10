@@ -184,6 +184,47 @@ func TestParseGoalsYAMLAcceptsJSONSubset(t *testing.T) {
 	}
 }
 
+func TestParseGoalsYAMLPlainAndBlockScalarsWithApostrophesAndQuotes(t *testing.T) {
+	raw := `
+schema_version: 1
+node: ortus-nova
+goals:
+  - id: g-plain
+    priority: 1
+    status: active
+    default_work_class: bugfix
+    outcome: Keep the worker's cgroup slice healthy so it doesn't thrash
+  - id: g-block
+    priority: 2
+    status: active
+    default_work_class: maintenance
+    outcome: |
+      Don't regress the worker's labels.
+      # Literal heading inside block scalar
+      Keep "unclosed quote prose intact.
+    linked_changes: [c-block]
+`
+	doc, err := ParseGoalsYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseGoalsYAML failed on apostrophes/block prose: %v", err)
+	}
+	if len(doc.Goals) != 2 {
+		t.Fatalf("got %d goals, want 2", len(doc.Goals))
+	}
+	if doc.Goals[0].Outcome != "Keep the worker's cgroup slice healthy so it doesn't thrash" {
+		t.Fatalf("unexpected plain outcome: %q", doc.Goals[0].Outcome)
+	}
+	if !strings.Contains(doc.Goals[1].Outcome, "# Literal heading inside block scalar") {
+		t.Fatalf("block scalar lost literal # line: %q", doc.Goals[1].Outcome)
+	}
+	if !strings.Contains(doc.Goals[1].Outcome, `Keep "unclosed quote prose intact.`) {
+		t.Fatalf("block scalar lost prose quote line: %q", doc.Goals[1].Outcome)
+	}
+	if !slices.Equal(doc.Goals[1].LinkedChanges, []string{"c-block"}) {
+		t.Fatalf("linked_changes after block scalar = %v, want [c-block]", doc.Goals[1].LinkedChanges)
+	}
+}
+
 func TestParseGoalsYAMLRejectsInvalidDocuments(t *testing.T) {
 	cases := []struct {
 		name    string
