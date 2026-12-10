@@ -1119,6 +1119,9 @@ func (j *job) tries(ctx context.Context, what string, bounded bool, try func() (
 		if bounded && time.Since(start) > j.d.leaseDuration() {
 			return fmt.Errorf("%s: not served within a lease (%s): %w", what, j.d.leaseDuration(), err)
 		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: %w (%w)", what, context.Cause(ctx), err)
+		}
 		j.log.Debug("retrying", slog.String("what", what), slog.String("error", err.Error()), slog.Duration("in", wait))
 		select {
 		case <-ctx.Done():

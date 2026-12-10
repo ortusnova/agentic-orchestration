@@ -85,8 +85,8 @@ func validateSandboxTunnelOffer(o *protocol.Offer) error {
 		}
 		if endpointURL != "" {
 			u, err := url.Parse(endpointURL)
-			if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-				return fmt.Errorf("run.sandbox_tunnel.endpoint_url %q must be an http:// URL without userinfo, query, or fragment", endpointURL)
+			if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Contains(u.Path, "..") {
+				return fmt.Errorf("run.sandbox_tunnel.endpoint_url %q must be an http:// URL without userinfo, query, fragment, or path traversal", endpointURL)
 			}
 		}
 	default:
@@ -234,7 +234,6 @@ type sandboxExposure struct {
 	httpSrv      *http.Server
 	mux          *flows.TunnelMux
 	endpointURL  string
-	registered   bool
 	closeOnce    sync.Once
 	stopKeepCh   chan struct{}
 	bgWG         sync.WaitGroup
@@ -473,6 +472,8 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 			}
 			if se.Status >= 500 {
 				maybeRegistered = true
+			} else if se.Status >= 400 && se.Status < 500 {
+				maybeRegistered = false
 			}
 			return retryableSandboxRegisterStatus(se.Status), err
 		}
@@ -494,7 +495,6 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 		return nil, regErr
 	}
 
-	exp.registered = true
 	exp.deregisterFn = deregister
 
 	j.log.Info("cluster-internal sandboxmcp registered",

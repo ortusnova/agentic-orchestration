@@ -1123,6 +1123,16 @@ func TestSandboxTunnelInvalidOffersRefusedFast(t *testing.T) {
 			},
 		},
 		{
+			name: "bad_endpoint_url_traversal",
+			adjust: func(j *fakecp.Job) {
+				j.Run.SandboxTunnel = &protocol.SandboxTunnel{
+					Mode:        protocol.SandboxTunnelModeHTTP,
+					EndpointURL: "http://10.244.0.9:8080/mcp/../secret",
+				}
+				j.SandboxFlowURL = "http://acp-gateway.default.svc.cluster.local:8080"
+			},
+		},
+		{
 			name: "negative_ttl",
 			adjust: func(j *fakecp.Job) {
 				j.Run.SandboxTunnel = &protocol.SandboxTunnel{
@@ -1229,5 +1239,56 @@ func TestSandboxTunnelHTTPRegisterCanceledInFlightDeregisters(t *testing.T) {
 		if postResp.StatusCode == http.StatusOK {
 			t.Fatal("gVisor sandboxmcp endpoint still served 200 after in-flight cancel teardown")
 		}
+	}
+}
+
+// TestSandboxTunnelClusterHTTPPreserves409Owner verifies that a non-reconnecting
+// 409 Conflict from POST /v1/sandbox/register never deletes or clobbers the
+// existing owner's registration during teardown.
+func TestSandboxTunnelClusterHTTPPreserves409Owner(t *testing.T) {
+	s := defaults()
+	s.noUsage = true
+	s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: "k8s-sandbox"}
+	h, gw := newMTLSHarness(t, s)
+
+	key := mockGatewayKey{DispatchID: "disp-conflict-409", JobID: "ONS-7", Attempt: 1}
+	gw.mu.Lock()
+	gw.entries[key] = &mockGatewayEntry{
+		key:          key,
+		mode:         protocol.SandboxTunnelModeHTTP,
+		endpointURL:  "http://10.244.0.99:9999/mcp",
+		sandboxToken: "existing-owner-token",
+	}
+	gw.mu.Unlock()
+
+	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+		j.Requires.Capabilities = []string{"k8s-sandbox"}
+		j.Run.Backend = "k8s-sandbox"
+		j.Run.Harness = protocol.HarnessACPGateway
+		j.Run.Command = ""
+		j.Run.Args = nil
+		j.Run.SandboxTunnel = &protocol.SandboxTunnel{
+			Mode:          protocol.SandboxTunnelModeHTTP,
+			DispatchID:    key.DispatchID,
+			ListenAddr:    "127.0.0.1:0",
+			AdvertiseHost: "127.0.0.1",
+		}
+		j.SandboxFlowURL = gw.URL()
+		j.StdioInput = nil
+		j.AlwaysKeepInputOpen = true
+	})
+
+	h.waitFor("409 refusal report", 20*time.Second, func() bool {
+		return h.fake.Count("report", "ONS-7", 1) > 0
+	})
+	reports := h.reports("ONS-7", 1)
+	if len(reports) != 1 || reports[0].Outcome != protocol.OutcomeFailed {
+		t.Fatalf("reports = %+v, want failed on 409 conflict", reports)
+	}
+	if gw.deregisters() != 0 {
+		t.Fatalf("deregister calls = %d, want 0 so existing owner is not clobbered", gw.deregisters())
+	}
+	if cur := gw.active(key); cur == nil || cur.sandboxToken != "existing-owner-token" {
+		t.Fatalf("existing registration was clobbered: %+v", cur)
 	}
 }
