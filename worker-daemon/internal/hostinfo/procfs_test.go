@@ -11,9 +11,10 @@ func almost(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func TestParseProcStat(t *testing.T) {
 	// user nice system idle iowait irq softirq steal guest guest_nice:
-	// only idle and iowait are not work.
-	stat := "cpu  1000 20 300 5000 40 5 15 10 0 0\n" +
-		"cpu0 500 10 150 2500 20 2 8 5 0 0\n"
+	// only idle and iowait are not work, and guest/guest_nice are
+	// already included in user/nice so they must not be counted twice.
+	stat := "cpu  1000 20 300 5000 40 5 15 10 400 10\n" +
+		"cpu0 500 10 150 2500 20 2 8 5 200 5\n"
 	got, ok, err := parseProcStat([]byte(stat), 7)
 	if err != nil || !ok {
 		t.Fatalf("parse: %v, %v", ok, err)
@@ -21,11 +22,21 @@ func TestParseProcStat(t *testing.T) {
 	if got.Total.Value != 6390 || got.Busy.Value != 6390-5040 || got.Total.At != 7 {
 		t.Errorf("got total %d busy %d at %d, want 6390 and 1350 at 7", got.Total.Value, got.Busy.Value, got.Total.At)
 	}
+	// Overflow in /proc/stat jiffy sum clamps rather than wrapping negative.
+	big, ok, err := parseProcStat([]byte("cpu  9223372036854775807 100 0 10 0 0 0 0 0 0\n"), 9)
+	if err != nil || !ok {
+		t.Fatalf("big parse: %v, %v", ok, err)
+	}
+	if big.Total.Value != math.MaxInt64 || big.Busy.Value != math.MaxInt64 {
+		t.Errorf("clamped big stat = total %d busy %d, want MaxInt64", big.Total.Value, big.Busy.Value)
+	}
 	if _, ok, err := parseProcStat([]byte("intr 1 2 3\n"), 0); ok || err != nil {
 		t.Errorf("a fixture without a cpu line: ok %v, err %v", ok, err)
 	}
-	if _, _, err := parseProcStat([]byte("cpu 1 x 3\n"), 0); err == nil {
-		t.Error("a non-numeric field should be an error")
+	for _, bad := range []string{"cpu 1 x 3\n", "cpu 1 -5 3\n"} {
+		if _, _, err := parseProcStat([]byte(bad), 0); err == nil {
+			t.Errorf("%q: bad field should be an error", bad)
+		}
 	}
 }
 
@@ -82,6 +93,10 @@ full avg10=0.75 avg60=0.25 avg300=0.05 total=654321
 		"empty":        "",
 		"neither line": "cpu avg10=1\n",
 		"bad value":    "some avg10=x avg60=0 avg300=0 total=0\n",
+		"nan":          "some avg10=NaN avg60=0 avg300=0 total=0\n",
+		"inf":          "some avg10=Inf avg60=0 avg300=0 total=0\n",
+		"negative":     "some avg10=-0.1 avg60=0 avg300=0 total=0\n",
+		"over 100":     "some avg10=100.1 avg60=0 avg300=0 total=0\n",
 	} {
 		if _, err := parsePSI([]byte(doc)); err == nil {
 			t.Errorf("%s: want an error", name)
@@ -122,6 +137,10 @@ func TestValidSlice(t *testing.T) {
 		"ortus-nova.slice/agents.slice": true,
 		"workdir":                       false,
 		"":                              false,
+		".slice":                        false,
+		"..slice":                       false,
+		".hidden.slice":                 false,
+		"a..b.slice":                    false,
 		"/ortus-sandboxes.slice":        false,
 		"../etc.slice":                  false,
 		"ortus-sandboxes.slice/../x":    false,

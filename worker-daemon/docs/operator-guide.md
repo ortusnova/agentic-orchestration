@@ -84,9 +84,9 @@ the start instead of being ignored.
 | `run_slots` | no | from the host | How many jobs run at once. Unset or `0`: as many `smallest_job`s as the host's CPUs and memory hold above `reserve`, at least one. See [Run slots](#run-slots). |
 | `reserve.mem_gib` | one of | | Memory, in GiB, the host keeps for itself. `free.mem_gib` is what the host has available less this, less what running jobs were promised. Required unless `reserve.mem_pct` is set. |
 | `reserve.cpu` | no | `0` | CPUs the host keeps for itself. |
-| `reserve.mem_pct`, `reserve.cpu_pct` | no | `0` | The share of the host's memory and CPUs it keeps, a percentage. With a fixed figure too, the larger of the two is kept on each axis: `max(fixed, pct * total)`, so a laptop keeps its floor and a big host its share. Setting only the share defaults it to `10`. |
+| `reserve.mem_pct`, `reserve.cpu_pct` | no | `0` | The share of the host's memory and CPUs it keeps, a percentage. With a fixed figure too, the larger of the two is kept on each axis: `max(fixed, pct * total)`, so a laptop keeps its floor and a big host its share. Without a fixed reserve, the host keeps only this share (for example, `10`). |
 | `floor.disk_gib` | one of | | Disk, in GiB, kept free on `disk_path`'s file system. `free.disk_gib` is what is available there less this, less running jobs' disks. Required unless `floor.disk_pct` is set. |
-| `floor.disk_pct` | no | `0` | The share of the file system kept free, a percentage; `max(disk_gib, disk_pct * total)`. Setting only the share defaults it to `5`. |
+| `floor.disk_pct` | no | `0` | The share of the file system kept free, a percentage; `max(disk_gib, disk_pct * total)`. Without `floor.disk_gib`, the host keeps only this share (for example, `5`). |
 | `pressure.high_pct` | no | `20` | The pressure-stall percentage, in any window, at which the host stops taking new work (Linux PSI; no effect where the kernel has none). |
 | `pressure.recovery_pct` | no | half of `high_pct` | The percentage pressure must fall below to take work again: the hysteresis that keeps a host hovering at the watermark from flapping. Below `high_pct`. |
 | `pressure.swap_in_pages_per_sec` | no | `100` | Pages a second the host may swap in before it counts as thrashing. |

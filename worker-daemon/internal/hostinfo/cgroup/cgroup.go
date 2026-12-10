@@ -7,6 +7,7 @@ package cgroup
 
 import (
 	"fmt"
+	"math"
 	"syscall"
 )
 
@@ -69,8 +70,19 @@ func (s Settings) Files(memTotalBytes uint64) map[string]string {
 		"cpu.weight": fmt.Sprintf("%d", s.CPUWeight),
 		"io.weight":  fmt.Sprintf("default %d", s.IOWeight),
 	}
-	if s.MemoryHighPct > 0 && memTotalBytes > 0 {
-		files["memory.high"] = fmt.Sprintf("%d", uint64(float64(memTotalBytes)*s.MemoryHighPct/100))
+	if !math.IsNaN(s.MemoryHighPct) && !math.IsInf(s.MemoryHighPct, 0) && s.MemoryHighPct > 0 && s.MemoryHighPct <= 100 && memTotalBytes > 0 {
+		var limit uint64
+		if s.MemoryHighPct == 100 {
+			limit = memTotalBytes
+		} else {
+			raw := float64(memTotalBytes) * s.MemoryHighPct / 100
+			if raw >= float64(memTotalBytes) {
+				limit = memTotalBytes
+			} else {
+				limit = uint64(raw)
+			}
+		}
+		files["memory.high"] = fmt.Sprintf("%d", limit)
 	}
 	return files
 }

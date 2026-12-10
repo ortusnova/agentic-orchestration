@@ -1,6 +1,13 @@
 package hostinfo
 
-import "testing"
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+)
 
 // Reserves used across the headroom cases: 10% of CPU with a 2-CPU
 // floor, 10% of memory with a 4-GiB floor, and 5% of disk with a 50-GiB
@@ -274,8 +281,8 @@ func TestSamplerReadsAKernelHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 2 CPU-seconds over the 2 s interval is 1 CPU, on average.
-	if !almost(snap3.NonSandboxCPU, 1) || snap3.SwapInPages != 6 {
-		t.Errorf("host work: %g CPUs, %d pages; want 1 and 6", snap3.NonSandboxCPU, snap3.SwapInPages)
+	if !almost(snap3.NonSandboxCPU, 1) || snap3.SwapInPages != 6 || !almost(snap3.SwapInPagesPerSec, 3) {
+		t.Errorf("host work: %g CPUs, %d pages (%g/s); want 1, 6, 3", snap3.NonSandboxCPU, snap3.SwapInPages, snap3.SwapInPagesPerSec)
 	}
 	// And the headroom the daemon would declare from it.
 	h := snap3.Headroom(Reserves{CPU: Axis{Floor: 2}, Mem: Axis{Floor: 4}, Disk: Axis{Floor: 50}}.For(snap3.Totals()),
@@ -377,5 +384,233 @@ func TestHostSnapshot(t *testing.T) {
 	if snap.CPUs < 1 || snap.MemAvailableGiB <= 0 || snap.MemTotalGiB < snap.MemAvailableGiB ||
 		snap.DiskAvailableGiB <= 0 || snap.DiskTotalGiB < snap.DiskAvailableGiB {
 		t.Errorf("implausible snapshot %+v", snap)
+	}
+}
+
+func TestHeadroomAndReservesRejectNaNInfAndNegativeRSS(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	if got := (Axis{Floor: nan, Pct: inf}).For(nan); got != 0 {
+		t.Errorf("Axis.For(NaN) = %v, want 0", got)
+	}
+	if got := (Axis{Floor: 2, Pct: 0.1}).For(inf); got != 2 {
+		t.Errorf("Axis.For(+Inf) = %v, want 2", got)
+	}
+	snap := Snapshot{
+		CPUs:             4,
+		NonSandboxCPU:    nan,
+		MemTotalGiB:      16,
+		MemAvailableGiB:  12,
+		DiskTotalGiB:     100,
+		DiskAvailableGiB: 80,
+	}
+	jobs := []Job{
+		{AllocatedCPU: nan, MinMemGiB: 4, ActualRSSGiB: -5, MinDiskGiB: 20, ActualDiskGiB: -10},
+		{AllocatedCPU: 1, MinMemGiB: inf, ActualRSSGiB: 2, MinDiskGiB: 10, ActualDiskGiB: nan},
+	}
+	h := snap.Headroom(Reserve{CPU: nan, MemGiB: 4, DiskGiB: 10}, jobs)
+	if math.IsNaN(h.CPU) || math.IsInf(h.CPU, 0) || !almost(h.CPU, 3) {
+		t.Errorf("h.CPU = %v, want 3", h.CPU)
+	}
+	// Negative ActualRSSGiB must clamp to 0 (unfaulted = MinMemGiB = 4), not inflate to 9.
+	if math.IsNaN(h.MemGiB) || math.IsInf(h.MemGiB, 0) || !almost(h.MemGiB, 4) {
+		t.Errorf("h.MemGiB = %v, want 4", h.MemGiB)
+	}
+	if math.IsNaN(h.DiskGiB) || math.IsInf(h.DiskGiB, 0) || !almost(h.DiskGiB, 40) {
+		t.Errorf("h.DiskGiB = %v, want 40", h.DiskGiB)
+	}
+}
+
+func TestNonSandboxCPUClampedAndGuestNotDoubleCounted(t *testing.T) {
+	src := &fakeSource{
+		now:  100e9,
+		disk: map[string][2]uint64{"/s": {100 * GiB, 90 * GiB}},
+		mem:  [2]uint64{12 * GiB, 16 * GiB},
+		stat: []byte("cpu  100 0 50 1000 20 5 5 0 0 0\n"),
+		cgroup: map[string][]byte{
+			"cpu.stat": []byte("usage_usec 5000000\n"),
+		},
+	}
+	s := Sampler{Source: src, Env: src.env(4)}
+	if _, _, err := s.Sample("/s"); err != nil {
+		t.Fatal(err)
+	}
+
+	// KVM sandbox uses 2 CPUs for 2s (200 jiffies added to both user AND guest,
+	// and 2_000_000 usec added to sandbox cpu.stat): NonSandboxCPU must be 0.
+	src.now = 102e9
+	src.stat = []byte("cpu  300 0 50 1000 20 5 5 0 200 0\n")
+	src.cgroup["cpu.stat"] = []byte("usage_usec 7000000\n")
+	snap, _, err := s.Sample("/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !almost(snap.NonSandboxCPU, 0) {
+		t.Errorf("KVM guest CPU double-counted: NonSandboxCPU = %g, want 0", snap.NonSandboxCPU)
+	}
+
+	// Short interval tick skew where busy/interval > CPUs must clamp cleanly to total CPUs (4).
+	src.now = 102_010_000_000 // +10ms
+	src.stat = []byte("cpu  320 0 50 1000 20 5 5 0 200 0\n")
+	snap2, _, err := s.Sample("/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !almost(snap2.NonSandboxCPU, 4) {
+		t.Errorf("NonSandboxCPU = %g, want clamped to 4", snap2.NonSandboxCPU)
+	}
+
+	// Sub-tick call with identical BootTime must not wipe the baseline.
+	snapSame, _, err := s.Sample("/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapSame.NonSandboxCPU != 0 {
+		t.Errorf("same-tick NonSandboxCPU = %g, want 0", snapSame.NonSandboxCPU)
+	}
+	src.now = 104_010_000_000 // +2s after 102.01s
+	src.stat = []byte("cpu  520 0 50 1000 20 5 5 0 200 0\n")
+	snapAfter, _, err := s.Sample("/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !almost(snapAfter.NonSandboxCPU, 1) {
+		t.Errorf("baseline wiped by same-tick call: NonSandboxCPU = %g, want 1", snapAfter.NonSandboxCPU)
+	}
+}
+
+func TestBetweenMissingPrevProcStatAndNegativeCounters(t *testing.T) {
+	// Transition from missing /proc/stat to present /proc/stat must not emit a
+	// bogus since-boot CPU spike.
+	prev := &Readings{At: 10e9, ProcRunning: false}
+	now := &Readings{At: 12e9, ProcRunning: true, CPU: CPUTicks{Total: SampledJiffies{Value: 10000}, Busy: SampledJiffies{Value: 8000}}}
+	if got := Between(now, prev); got.NonSandbox != 0 {
+		t.Errorf("missing prev /proc/stat produced NonSandbox = %g, want 0", got.NonSandbox)
+	}
+	if got := (SampledMicros{Value: 10}).Since(SampledMicros{Value: -5}); got != 0 {
+		t.Errorf("negative prev Micros Since = %d, want 0", got)
+	}
+	if got := (SampledJiffies{Value: 10}).Since(SampledJiffies{Value: -5}); got != 0 {
+		t.Errorf("negative prev Jiffies Since = %d, want 0", got)
+	}
+}
+
+func TestSamplerMemInfoErrorAndSingleDiskCall(t *testing.T) {
+	diskCalls := 0
+	src := &countingDiskSource{
+		fakeSource: fakeSource{
+			now:  1e9,
+			disk: map[string][2]uint64{"/s": {100 * GiB, 90 * GiB}},
+		},
+		onDisk: func() { diskCalls++ },
+	}
+	s := Sampler{
+		Source: src,
+		Env: &Environment{
+			OS: "linux", Arch: "amd64", CPUs: 4,
+			MemInfo: func() (uint64, uint64, error) { return 0, 0, errors.New("meminfo failed") },
+		},
+	}
+	if _, err := s.Snapshot("/s"); err == nil {
+		t.Fatal("MemInfo error must fail probe")
+	}
+	if _, err := (&Sampler{Source: src, Env: &Environment{CPUs: 4}}).Snapshot("/s"); err == nil {
+		t.Fatal("nil MemInfo must fail probe")
+	}
+	s.Env = src.env(4)
+	if _, err := s.Snapshot("/s"); err != nil {
+		t.Fatal(err)
+	}
+	if diskCalls != 1 {
+		t.Errorf("Disk called %d times for one sample, want 1", diskCalls)
+	}
+}
+
+type countingDiskSource struct {
+	fakeSource
+	onDisk func()
+}
+
+func (c *countingDiskSource) Disk(path string) (uint64, uint64, error) {
+	if c.onDisk != nil {
+		c.onDisk()
+	}
+	return c.fakeSource.Disk(path)
+}
+
+func TestSamplerConcurrentAccessRaceSafe(t *testing.T) {
+	src := laptop()
+	var mu sync.Mutex
+	safeSrc := &lockedSource{inner: src, mu: &mu}
+	var p Probe = &Sampler{Source: safeSrc, Env: src.env(4)}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 20 {
+				mu.Lock()
+				src.now += 1e9
+				if j%2 == 0 {
+					src.stat = []byte("cpu  500 0 50 1000 20 5 5 0 0 0\n")
+				}
+				mu.Unlock()
+				snap, err := p.Snapshot("/s")
+				if err != nil {
+					t.Errorf("goroutine %d: %v", id, err)
+					return
+				}
+				if math.IsNaN(snap.NonSandboxCPU) || snap.NonSandboxCPU < 0 || snap.NonSandboxCPU > snap.CPUs {
+					t.Errorf("goroutine %d: invalid NonSandboxCPU %v", id, snap.NonSandboxCPU)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+type lockedSource struct {
+	inner Source
+	mu    *sync.Mutex
+}
+
+func (l *lockedSource) BootTime() Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.BootTime()
+}
+func (l *lockedSource) Stat() (CPUTicks, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Stat()
+}
+func (l *lockedSource) Pressure(res string) (Pressure, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Pressure(res)
+}
+func (l *lockedSource) SwapIn() (uint64, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.SwapIn()
+}
+func (l *lockedSource) Cgroup(path string) (Cgroup, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Cgroup(path)
+}
+func (l *lockedSource) Disk(path string) (uint64, uint64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Disk(path)
+}
+
+func TestPressureJSONTags(t *testing.T) {
+	b, err := json.Marshal(Pressure{Some10: 1.5, Full300: 0.25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"some10":1.5`) || !strings.Contains(string(b), `"full300":0.25`) {
+		t.Errorf("unexpected Pressure JSON: %s", b)
 	}
 }
