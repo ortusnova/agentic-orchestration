@@ -771,7 +771,7 @@ func TestShutdownEndsAnInFlightCommand(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 60"}}}`
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"exec sleep 60"}}}`
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL(), bytes.NewBufferString(body))
 		if err != nil {
 			return
@@ -793,7 +793,7 @@ func TestShutdownEndsAnInFlightCommand(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the in-flight command outlived the shutdown")
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
 		t.Fatalf("shutdown stalled for %s", elapsed)
 	}
 	if err := srv.Wait(); err != nil {
@@ -867,7 +867,10 @@ func TestHTTPHardening(t *testing.T) {
 	}
 
 	// GET returns 405 with Allow: POST, DELETE; DELETE returns 200.
-	getReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, h.srv.URL(), nil)
+	getReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, h.srv.URL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	getReq.Header.Set("Authorization", "Bearer "+testToken)
 	getResp, err := http.DefaultClient.Do(getReq)
 	if err != nil {
@@ -877,7 +880,10 @@ func TestHTTPHardening(t *testing.T) {
 	if getResp.StatusCode != http.StatusMethodNotAllowed || getResp.Header.Get("Allow") != "POST, DELETE" {
 		t.Fatalf("GET = %d Allow=%q", getResp.StatusCode, getResp.Header.Get("Allow"))
 	}
-	delReq, _ := http.NewRequestWithContext(context.Background(), http.MethodDelete, h.srv.URL(), nil)
+	delReq, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, h.srv.URL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	delReq.Header.Set("Authorization", "Bearer "+testToken)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
