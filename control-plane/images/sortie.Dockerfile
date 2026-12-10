@@ -1,6 +1,6 @@
 # Sortie, from the sortie/ submodule (the fork's plan-bench), with
 # acp-broker, which Sortie starts in front of each session
-# (environment.host_prefix), and cp-probe for the health check.
+# (environment.host_prefix), acp-gateway-relay, and cp-probe for the health check.
 # Build from the repository root: make -C control-plane images.
 FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
@@ -14,12 +14,17 @@ RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
       cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-broker; \
     fi
 COPY control-plane/go.mod control-plane/
-RUN cd control-plane && ([ -x /staged/cp-probe ] || go mod download)
+RUN cd control-plane && (([ -x /staged/cp-probe ] && [ -x /staged/acp-gateway-relay ]) || go mod download)
 COPY control-plane/ control-plane/
 RUN if [ -x /staged/cp-probe ]; then \
       cp /staged/cp-probe /out/cp-probe; \
     else \
       cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe; \
+    fi
+RUN if [ -x /staged/acp-gateway-relay ]; then \
+      cp /staged/acp-gateway-relay /out/acp-gateway-relay; \
+    else \
+      cd control-plane && go build -ldflags "-s -w" -o /out/acp-gateway-relay ./cmd/acp-gateway-relay; \
     fi
 COPY sortie/go.mod sortie/go.sum sortie/
 RUN cd sortie && ([ -x /staged/sortie ] || go mod download)

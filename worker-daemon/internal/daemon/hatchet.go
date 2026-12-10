@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -19,6 +21,8 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
@@ -49,6 +53,13 @@ type EngineeringOptions struct {
 	WorkspaceRoot string
 	// Bundles fetch a workstream's seed and snapshots.
 	Bundles engineering.BundleFetcher
+	// Sessions overrides the session executor when non-nil. When nil and
+	// cfg.Hatchet.ACPGateway is configured, an [engineering.ACPGatewayExecutor]
+	// is constructed automatically; otherwise [engineering.SandboxExecutor].
+	Sessions engineering.SessionExecutor
+	// MachineFactory optionally provisions a per-session sandbox machine for
+	// Hatchet ACP gateway execution.
+	MachineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error)
 	// Gates read CI and review evidence.
 	Gates engineering.GateEvaluator
 	// SCM delivers branches and pull requests.
@@ -100,10 +111,21 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if opt.WorkspaceRoot == "" {
 		opt.WorkspaceRoot = filepath.Join(cfg.StateDir, "workspaces")
 	}
+	var err error
+	tlsConfig := wopt.TLS
+	if tlsConfig == nil {
+		if tlsConfig, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
+			return nil, err
+		}
+	}
+	sessions := opt.Sessions
+	if sessions == nil {
+		sessions = defaultHatchetSessions(cfg, tlsConfig, opt.MachineFactory)
+	}
 	adapter := &engineering.Adapter{
 		Decisions:  opt.PlanStore,
 		Workspaces: &engineering.GitWorkspaces{Root: opt.WorkspaceRoot, Bundles: opt.Bundles},
-		Sessions:   &engineering.SandboxExecutor{},
+		Sessions:   sessions,
 		Gates:      opt.Gates,
 		SCM:        opt.SCM,
 	}
@@ -125,12 +147,6 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	registry := hatchet.NewRegistry()
 	if err := registry.Register(steps...); err != nil {
 		return nil, err
-	}
-	tlsConfig := wopt.TLS
-	if tlsConfig == nil {
-		if tlsConfig, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
-			return nil, err
-		}
 	}
 	worker, err := hatchet.NewWorker(hatchet.Options{
 		Config:       cfg,
@@ -288,3 +304,34 @@ func (d *Daemon) setHatchet(r *HatchetRuntime) {
 
 // ErrNoHatchetWorker is a Hatchet runtime that was built with no worker.
 var ErrNoHatchetWorker = errors.New("daemon: the hatchet runtime has no worker")
+
+func defaultHatchetSessions(cfg config.Config, tlsConfig *tls.Config, machineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error)) engineering.SessionExecutor {
+	if cfg.Hatchet == nil || cfg.Hatchet.ACPGateway == nil {
+		return &engineering.SandboxExecutor{}
+	}
+	gw := cfg.Hatchet.ACPGateway
+	ks := cfg.K8sSandboxSettings()
+	mode := gw.SandboxMode
+	if mode == "" && cfg.Backend == config.BackendK8sSandbox && (ks.SandboxRegisterURL != "" || strings.HasPrefix(gw.URL, "http://")) {
+		mode = protocol.SandboxTunnelModeHTTP
+	}
+	sandboxURL := gw.SandboxURL
+	if sandboxURL == "" && mode == protocol.SandboxTunnelModeHTTP {
+		sandboxURL = ks.SandboxRegisterURL
+	}
+	return &engineering.ACPGatewayExecutor{
+		GatewayURL:      gw.URL,
+		SandboxURL:      sandboxURL,
+		TokenFile:       gw.TokenFile,
+		TLS:             tlsConfig,
+		HTTPClient:      cp.HTTPClient(tlsConfig),
+		IdentityHeader:  cfg.ControlPlane.IdentityHeader,
+		WorkerID:        cfg.WorkerID,
+		Policy:          gw.Policy,
+		SandboxMode:     mode,
+		ListenAddr:      gw.ListenAddr,
+		AdvertiseHost:   cmp.Or(gw.AdvertiseHost, ks.ForwarderHost),
+		FallbackCommand: append([]string(nil), gw.FallbackCommand...),
+		MachineFactory:  machineFactory,
+	}
+}

@@ -487,8 +487,8 @@ const (
 // Harness names an execution harness a run may opt into. The empty name is
 // the in-VM harness: run.command in the job's machine.
 const (
-	// HarnessAgyACP runs agy acp on the worker host, over the job's
-	// sandboxed microVM tools (acp-bridge-gateway, design D1).
+	// HarnessAgyACP identifies legacy host-side agy-acp offers, now refused
+	// fail-closed by worker-daemon in favor of centralized acp-gateway.
 	HarnessAgyACP = "agy-acp"
 	// HarnessACPGateway runs the worker in pure-compute sandboxmcp tunnel
 	// mode while centralized control-plane acp-gateway runs agy acp
@@ -501,15 +501,15 @@ const (
 	HarnessOpencode = "opencode"
 )
 
-// Why the opt-in agy-acp harness stopped before the job's work was done,
-// in the report's stop cause. The harness falls back to the gateway-backed
-// opencode harness, in the same sandboxed machine, on both.
+// Why the control-plane ACP gateway harness stopped before the job's work was
+// done, in the report's stop cause. Both signals fall back cleanly to the
+// gateway-backed opencode harness in the same sandboxed machine.
 const (
 	// StopQuotaExceeded is an Antigravity subscription quota or rate-limit
 	// failure (429, RESOURCE_EXHAUSTED).
 	StopQuotaExceeded = "quota_exceeded"
-	// StopAuthRequired is an Antigravity authentication failure: the
-	// worker host's agy login is missing or expired.
+	// StopAuthRequired is an Antigravity authentication failure: centralized
+	// acp-gateway Antigravity credentials are missing or expired.
 	StopAuthRequired = "auth_required"
 )
 

@@ -32,12 +32,64 @@ const (
 	sandboxDeregisterTimeout       = 5 * time.Second
 )
 
+// hasACPGatewaySandboxFlag inspects run.Args (prior to "--") for Sortie's
+// --acp-gateway-sandbox and optional --acp-gateway-url flags.
+func hasACPGatewaySandboxFlag(args []string) (active bool, gatewayURL string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--acp-gateway-sandbox":
+			active = true
+		case strings.HasPrefix(arg, "--acp-gateway-sandbox="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--acp-gateway-sandbox="))
+			switch val {
+			case "true", "1":
+				active = true
+			case "false", "0":
+				active = false
+			default:
+				return false, "", fmt.Errorf("run.args: invalid --acp-gateway-sandbox value %q", val)
+			}
+		case arg == "--acp-gateway-url":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return false, "", errors.New("run.args: --acp-gateway-url requires a non-empty URL")
+			}
+			i++
+			gatewayURL = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--acp-gateway-url="):
+			gatewayURL = strings.TrimSpace(strings.TrimPrefix(arg, "--acp-gateway-url="))
+			if gatewayURL == "" {
+				return false, "", errors.New("run.args: --acp-gateway-url requires a non-empty URL")
+			}
+		case arg == "--provider", arg == "--base-url", arg == "--model", arg == "--api-key-env":
+			if i+1 < len(args) {
+				i++
+			}
+		}
+	}
+	if gatewayURL != "" {
+		u, uerr := url.Parse(gatewayURL)
+		if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return false, "", fmt.Errorf("run.args: --acp-gateway-url %q must be an absolute http or https URL without userinfo, query, or fragment", gatewayURL)
+		}
+		gatewayURL = strings.TrimRight(gatewayURL, "/")
+	}
+	return active, gatewayURL, nil
+}
+
 // validateSandboxTunnelOffer checks control-plane ACP gateway parameters on an
 // incoming offer before starting a machine so misconfigured offers fail fast.
 func validateSandboxTunnelOffer(o *protocol.Offer) error {
 	run := o.Run
+	flagActive, flagURL, flagErr := hasACPGatewaySandboxFlag(run.Args)
+	if flagErr != nil {
+		return flagErr
+	}
 	st := run.SandboxTunnel
-	explicit := st != nil || run.Harness == protocol.HarnessACPGateway || run.Harness == protocol.HarnessSandboxTunnel
+	explicit := st != nil || run.Harness == protocol.HarnessACPGateway || run.Harness == protocol.HarnessSandboxTunnel || (flagActive && run.Harness != protocol.HarnessOpencode)
 	if !explicit {
 		return nil
 	}
@@ -68,19 +120,30 @@ func validateSandboxTunnelOffer(o *protocol.Offer) error {
 		}
 		return false
 	}
+	hasEgressFlow := func() bool {
+		if preferredFlow != "" {
+			return false
+		}
+		_, ok := o.Flows[protocol.FlowEgress]
+		return ok
+	}
 
 	switch mode {
 	case protocol.SandboxTunnelModeTunnel:
-		if !hasSandboxFlow() {
-			return errors.New("sandbox tunnel mode requires a sandbox, sandbox-tunnel, or acp flow in the offer")
+		if hasSandboxFlow() {
+			break
 		}
+		if flagActive && (flagURL != "" || hasEgressFlow()) {
+			break
+		}
+		return errors.New("sandbox tunnel mode requires a sandbox, sandbox-tunnel, or acp flow in the offer")
 	case protocol.SandboxTunnelModeHTTP:
 		if registerURL != "" {
 			u, err := url.Parse(registerURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 				return fmt.Errorf("run.sandbox_tunnel.register_url %q must be an absolute http or https URL without userinfo", registerURL)
 			}
-		} else if !hasSandboxFlow() {
+		} else if !hasSandboxFlow() && (!flagActive || (flagURL == "" && !hasEgressFlow())) {
 			return errors.New("sandbox http registration mode requires register_url or a sandbox flow in the offer")
 		}
 		if endpointURL != "" {
@@ -109,7 +172,10 @@ func (j *job) wantsSandboxTunnel() bool {
 	if run.SandboxTunnel != nil {
 		return true
 	}
-	if !j.wantsAgyACP() && j.flows != nil {
+	if active, _, err := hasACPGatewaySandboxFlag(run.Args); err == nil && active {
+		return true
+	}
+	if j.flows != nil {
 		if _, _, ok := j.flows.SandboxFlow(""); ok {
 			return true
 		}
@@ -118,19 +184,22 @@ func (j *job) wantsSandboxTunnel() bool {
 }
 
 type resolvedSandboxTunnel struct {
-	mode          string
-	dispatchID    string
-	flow          string
-	registerURL   string
-	endpointURL   string
-	listenAddr    string
-	advertiseHost string
-	forwardMCP    bool
-	ttlSeconds    int64
+	mode                string
+	dispatchID          string
+	flow                string
+	tunnelURL           string
+	registerURL         string
+	endpointURL         string
+	listenAddr          string
+	advertiseHost       string
+	allowEgressFallback bool
+	forwardMCP          bool
+	ttlSeconds          int64
 }
 
 func (j *job) resolveSandboxTunnel() resolvedSandboxTunnel {
 	run := j.offer.Run
+	flagActive, flagURL, _ := hasACPGatewaySandboxFlag(run.Args)
 	res := resolvedSandboxTunnel{
 		mode: protocol.SandboxTunnelModeTunnel,
 	}
@@ -146,6 +215,31 @@ func (j *job) resolveSandboxTunnel() resolvedSandboxTunnel {
 		res.advertiseHost = strings.TrimSpace(st.AdvertiseHost)
 		res.forwardMCP = st.ForwardMCP
 		res.ttlSeconds = st.TTLSeconds
+	} else {
+		if j.flows != nil {
+			if _, ok := j.flows.Flows[protocol.FlowMCP]; ok {
+				res.forwardMCP = true
+			}
+		}
+		k8sCfg := j.d.cfg.K8sSandboxSettings()
+		if j.d.isK8sSandbox() && (k8sCfg.SandboxRegisterURL != "" || strings.HasPrefix(flagURL, "http://")) {
+			res.mode = protocol.SandboxTunnelModeHTTP
+			res.registerURL = cmp.Or(flagURL, k8sCfg.SandboxRegisterURL)
+			res.advertiseHost = cmp.Or(res.advertiseHost, k8sCfg.ForwarderHost)
+		} else if flagURL != "" {
+			res.tunnelURL = flagURL
+		}
+	}
+	if res.flow == "" && flagActive {
+		res.allowEgressFallback = true
+	}
+	if st := run.SandboxTunnel; st != nil && res.mode == protocol.SandboxTunnelModeHTTP && res.registerURL == "" && j.d.isK8sSandbox() {
+		if _, _, ok := j.flows.SandboxFlow(res.flow); !ok {
+			k8sCfg := j.d.cfg.K8sSandboxSettings()
+			res.registerURL = cmp.Or(flagURL, k8sCfg.SandboxRegisterURL)
+			res.advertiseHost = cmp.Or(res.advertiseHost, k8sCfg.ForwarderHost)
+			res.allowEgressFallback = true
+		}
 	}
 	if res.dispatchID == "" {
 		res.dispatchID = strings.TrimSpace(run.DispatchID)
@@ -313,11 +407,13 @@ func (j *job) startReverseTunnelExposure(ctx context.Context, cfg resolvedSandbo
 		dialCtx, cancel := context.WithTimeout(ctx, max(j.d.heartbeatInterval()+5*time.Second, 15*time.Second))
 		defer cancel()
 		m, derr := j.flows.DialSandboxTunnel(dialCtx, flows.SandboxTunnelDialOptions{
-			Flow:           cfg.flow,
-			DispatchID:     cfg.dispatchID,
-			SandboxToken:   string(tokBytes),
-			IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
-			WorkerID:       j.d.cfg.WorkerID,
+			Flow:                cfg.flow,
+			TunnelURL:           cfg.tunnelURL,
+			AllowEgressFallback: cfg.allowEgressFallback,
+			DispatchID:          cfg.dispatchID,
+			SandboxToken:        string(tokBytes),
+			IdentityHeader:      j.d.cfg.ControlPlane.IdentityHeader,
+			WorkerID:            j.d.cfg.WorkerID,
 		})
 		if derr != nil {
 			if ctx.Err() != nil {
@@ -422,11 +518,12 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 		dctx, cancel := context.WithTimeout(context.Background(), sandboxDeregisterTimeout)
 		defer cancel()
 		if derr := j.flows.DeregisterSandboxHTTP(dctx, flows.SandboxHTTPDeregisterOptions{
-			Flow:           cfg.flow,
-			RegisterURL:    cfg.registerURL,
-			DispatchID:     cfg.dispatchID,
-			IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
-			WorkerID:       j.d.cfg.WorkerID,
+			Flow:                cfg.flow,
+			RegisterURL:         cfg.registerURL,
+			AllowEgressFallback: cfg.allowEgressFallback,
+			DispatchID:          cfg.dispatchID,
+			IdentityHeader:      j.d.cfg.ControlPlane.IdentityHeader,
+			WorkerID:            j.d.cfg.WorkerID,
 		}); derr != nil {
 			j.log.Warn("sandbox deregister failed during teardown",
 				slog.String("dispatch_id", cfg.dispatchID),
@@ -441,14 +538,15 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 		rctx, cancel := context.WithTimeout(ctx, max(j.d.heartbeatInterval()+5*time.Second, 15*time.Second))
 		defer cancel()
 		err := j.flows.RegisterSandboxHTTP(rctx, flows.SandboxHTTPRegisterOptions{
-			Flow:           cfg.flow,
-			RegisterURL:    cfg.registerURL,
-			DispatchID:     cfg.dispatchID,
-			EndpointURL:    endpointURL,
-			SandboxToken:   string(tokBytes),
-			TTLSeconds:     cfg.ttlSeconds,
-			IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
-			WorkerID:       j.d.cfg.WorkerID,
+			Flow:                cfg.flow,
+			RegisterURL:         cfg.registerURL,
+			AllowEgressFallback: cfg.allowEgressFallback,
+			DispatchID:          cfg.dispatchID,
+			EndpointURL:         endpointURL,
+			SandboxToken:        string(tokBytes),
+			TTLSeconds:          cfg.ttlSeconds,
+			IdentityHeader:      j.d.cfg.ControlPlane.IdentityHeader,
+			WorkerID:            j.d.cfg.WorkerID,
 		})
 		if err == nil {
 			maybeRegistered = true
@@ -461,11 +559,12 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 				conflictRecovered = true
 				dctx, dcancel := context.WithTimeout(ctx, sandboxDeregisterTimeout)
 				_ = j.flows.DeregisterSandboxHTTP(dctx, flows.SandboxHTTPDeregisterOptions{
-					Flow:           cfg.flow,
-					RegisterURL:    cfg.registerURL,
-					DispatchID:     cfg.dispatchID,
-					IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
-					WorkerID:       j.d.cfg.WorkerID,
+					Flow:                cfg.flow,
+					RegisterURL:         cfg.registerURL,
+					AllowEgressFallback: cfg.allowEgressFallback,
+					DispatchID:          cfg.dispatchID,
+					IdentityHeader:      j.d.cfg.ControlPlane.IdentityHeader,
+					WorkerID:            j.d.cfg.WorkerID,
 				})
 				dcancel()
 				return true, err

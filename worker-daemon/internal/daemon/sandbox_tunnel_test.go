@@ -126,7 +126,7 @@ func (g *mockACPGateway) verifyFlowToken(jobID string, attempt int, authHeader s
 		return false
 	}
 	tokens := g.fake.Tokens(jobID, attempt)
-	for _, name := range []string{protocol.FlowSandbox, protocol.FlowSandboxTunnel, protocol.FlowACP} {
+	for _, name := range []string{protocol.FlowSandbox, protocol.FlowSandboxTunnel, protocol.FlowACP, protocol.FlowEgress} {
 		if tokens[name] != "" && tokens[name] == tok {
 			return true
 		}
@@ -430,8 +430,6 @@ func newMTLSHarness(t *testing.T, s setup) (*harness, *mockACPGateway) {
 func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 	s := defaults()
 	s.noUsage = true
-	// Explicitly zero agy_acp config on the pure-compute worker.
-	s.agyACP = nil
 	h, gw := newMTLSHarness(t, s)
 	beforeTCP := snapshotTCPListenerCount(t)
 
@@ -1070,7 +1068,6 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 // in-sandbox fallback agent (opencode via WORKER_LLM_URL) in the SAME /workspace.
 func TestSandboxTunnelTransparentInSandboxFallback(t *testing.T) {
 	s := defaults()
-	s.agyACP = nil
 	h, gw := newMTLSHarness(t, s)
 
 	key := mockGatewayKey{DispatchID: "disp-fallback-1", JobID: "ONS-7", Attempt: 1}
@@ -1359,4 +1356,161 @@ func TestSandboxTunnelClusterHTTPPreserves409Owner(t *testing.T) {
 	if cur := gw.active(key); cur == nil || cur.sandboxToken != "existing-owner-token" {
 		t.Fatalf("existing registration was clobbered: %+v", cur)
 	}
+}
+
+// TestSandboxTunnelFrozenSortieFlagAndFallback verifies frozen Sortie
+// offers carrying --acp-gateway-sandbox in run.Args (without run.harness or a
+// separate sandbox flow): external workers dial --acp-gateway-url or derive
+// Pomerium /acp-tunnel/ with the egress flow token and forward Sortie mcp by
+// default, k8s-sandbox workers use k8s_sandbox.sandbox_register_url in HTTP
+// mode, and invalid --acp-gateway-url values fail fast before starting a machine.
+func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
+	t.Run("smolvm_flag_and_mcp_forward", func(t *testing.T) {
+		s := defaults()
+		s.noUsage = true
+		h, gw := newMTLSHarness(t, s)
+
+		rewritten := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/acp-tunnel") {
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = protocol.SandboxTunnelPath
+				gw.serveHTTP(w, r2)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		rewritten.TLS = gw.srv.TLS
+		rewritten.StartTLS()
+		defer rewritten.Close()
+
+		h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+			j.Run.Command = "fake-agent"
+			j.Run.Args = []string{"--acp-gateway-sandbox", "--acp-gateway-url", rewritten.URL + "/acp-tunnel", "--model", "build"}
+			j.Run.Harness = ""
+			j.Run.SandboxTunnel = nil
+			j.SandboxFlowURL = ""
+			j.StdioInput = nil
+			j.AlwaysKeepInputOpen = true
+		})
+
+		key := mockGatewayKey{DispatchID: "ONS-7-1", JobID: "ONS-7", Attempt: 1}
+		var entry *mockGatewayEntry
+		h.waitFor("frozen sortie flag tunnel", 15*time.Second, func() bool {
+			entry = gw.active(key)
+			return entry != nil
+		})
+		// Default forwardMCP when run.SandboxTunnel == nil routes /sortie-mcp.
+		cli := gw.clientFor(entry)
+		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
+		authReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
+		authReq.Header.Set("Content-Type", "application/json")
+		authResp, err := cli.Do(authReq)
+		if err != nil {
+			t.Fatalf("/sortie-mcp: %v", err)
+		}
+		mcpBody, _ := io.ReadAll(authResp.Body)
+		_ = authResp.Body.Close()
+		if authResp.StatusCode != http.StatusOK || !bytes.Contains(mcpBody, []byte("tool ok")) {
+			t.Fatalf("forwarded /sortie-mcp = %d %s, want 200 tool ok", authResp.StatusCode, mcpBody)
+		}
+
+		if err := h.fake.CloseStdioInput("ONS-7", 1); err != nil {
+			t.Fatal(err)
+		}
+		h.waitFor("frozen sortie report", 15*time.Second, func() bool {
+			return h.fake.Count("report", "ONS-7", 1) > 0
+		})
+		reports := h.reports("ONS-7", 1)
+		if len(reports) != 1 || reports[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded", reports)
+		}
+	})
+
+	t.Run("k8s_sandbox_uses_config_register_url", func(t *testing.T) {
+		s := defaults()
+		s.noUsage = true
+		s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: config.BackendK8sSandbox}
+		pki := newFrontPKI(t, "taichi")
+		tlsCfg, err := cp.TLSConfig(config.TLS{
+			CertFile: pki.certFile,
+			KeyFile:  pki.keyFile,
+			CAFile:   pki.caFile,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.tls = tlsCfg
+		gw := startMockACPGateway(t, pki, nil)
+		s.configPatch = func(doc map[string]any) {
+			doc["backend"] = config.BackendK8sSandbox
+			doc["k8s_sandbox"] = map[string]any{
+				"forwarder_host":       "127.0.0.1",
+				"sandbox_register_url": gw.URL(),
+			}
+		}
+		h := newHarness(t, s)
+		gw.fake = h.fake
+
+		h.offerJob("ONS-8", 1, nil, func(j *fakecp.Job) {
+			j.Requires.Capabilities = []string{config.BackendK8sSandbox}
+			j.Run.Backend = config.BackendK8sSandbox
+			j.Run.Command = "fake-agent"
+			j.Run.Args = []string{"--acp-gateway-sandbox", "--model", "build"}
+			j.Run.Harness = ""
+			j.Run.SandboxTunnel = nil
+			j.SandboxFlowURL = ""
+			j.StdioInput = nil
+			j.AlwaysKeepInputOpen = true
+		})
+
+		key := mockGatewayKey{DispatchID: "ONS-8-1", JobID: "ONS-8", Attempt: 1}
+		h.waitFor("k8s-sandbox HTTP registration from config", 15*time.Second, func() bool {
+			return gw.active(key) != nil
+		})
+		if err := h.fake.CloseStdioInput("ONS-8", 1); err != nil {
+			t.Fatal(err)
+		}
+		h.waitFor("k8s-sandbox report", 15*time.Second, func() bool {
+			return h.fake.Count("report", "ONS-8", 1) > 0
+		})
+		if gw.deregisters() < 1 {
+			t.Errorf("expected DELETE /v1/sandbox/register teardown, got %d", gw.deregisters())
+		}
+	})
+
+	t.Run("bad_acp_gateway_url_flag_refused_fast", func(t *testing.T) {
+		h := newHarness(t, defaults())
+		h.offerJob("ONS-9", 1, nil, func(j *fakecp.Job) {
+			j.Run.Command = "fake-agent"
+			j.Run.Args = []string{"--acp-gateway-sandbox", "--acp-gateway-url", "ftp://bad.example"}
+		})
+		h.waitFor("refusal report", 10*time.Second, func() bool {
+			return h.fake.Count("report", "ONS-9", 1) > 0
+		})
+		reports := h.reports("ONS-9", 1)
+		if len(reports) != 1 || !strings.HasPrefix(reports[0].Reason, "not started:") {
+			t.Fatalf("reports = %+v, want not started refusal", reports)
+		}
+		if len(h.backend.Machines()) != 0 {
+			t.Errorf("created %d machines for invalid --acp-gateway-url", len(h.backend.Machines()))
+		}
+	})
+
+	t.Run("deprecated_agy_acp_harness_refused_fast", func(t *testing.T) {
+		h := newHarness(t, defaults())
+		h.offerJob("ONS-10", 1, nil, func(j *fakecp.Job) {
+			j.Run.Harness = protocol.HarnessAgyACP
+			j.Run.Command = "fake-agent"
+		})
+		h.waitFor("deprecated harness refusal report", 10*time.Second, func() bool {
+			return h.fake.Count("report", "ONS-10", 1) > 0
+		})
+		reports := h.reports("ONS-10", 1)
+		if len(reports) != 1 || reports[0].Outcome != protocol.OutcomeFailed || !strings.Contains(reports[0].Reason, "control-plane-acp-gateway") {
+			t.Fatalf("reports = %+v, want refusal referencing control-plane-acp-gateway", reports)
+		}
+		if len(h.backend.Machines()) != 0 {
+			t.Errorf("created %d machines for deprecated agy-acp harness", len(h.backend.Machines()))
+		}
+	})
 }

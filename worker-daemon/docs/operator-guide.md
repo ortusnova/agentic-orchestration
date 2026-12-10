@@ -272,58 +272,34 @@ carries `X-Sortie-Worker-Protocol: 1`. For an offer whose `run.backend` is
    because once Sortie has the result it finishes the attempt and closes
    its flows.
 
-### The opt-in agy-acp harness
+### Centralized ACP gateway sandbox mode (`acp-gateway`)
 
-A job whose run names `"harness": "agy-acp"` (`run.harness`, the
-acp-bridge-gateway design D1) runs `agy acp` on the worker host instead of
-`run.command` in the machine, and only when this worker configures it:
+Worker hosts stay 100% stateless and credential-free: `worker-daemon` holds no
+`agy` binary, no Antigravity OAuth state, and no ACP model policy. Any
+deprecated `agy_acp` key in `config.json` fails configuration parsing
+fail-closed (`control-plane-acp-gateway`).
 
-```json
-"agy_acp": {
-  "binary": "agy",
-  "home_dir": "/home/brian",
-  "model": "gemini-4-neon-high",
-  "prompt_timeout": "2h"
-}
-```
+When a Sortie offer selects control-plane ACP gateway execution (via
+`--acp-gateway-sandbox` in `agent.command`, `run.harness: "acp-gateway"`, or
+`run.sandbox_tunnel`), `worker-daemon` still provisions and seeds the job's
+ephemeral sandbox (`smolvm` or `k8s-sandbox` `gVisor`), exposes
+`/workspace`-confined `sandboxmcp` (plus optional `mcp` forwarding on
+`/sortie-mcp/*`) authenticated by a freshly minted 256-bit single-use
+`sandbox_token` that never enters the guest, and either:
 
-| Key | Meaning |
-|---|---|
-| `binary` | The `agy` program. Default: `agy` on PATH. |
-| `home_dir` | `HOME` of the subprocess: where the worker's Antigravity login (`.gemini`, `.config`) lives. Default: the daemon user's home. |
-| `app_data_dir` | Relative `--app-data-dir` name under `HOME/.gemini` on this host (for example `"antigravity-cli"`); `agy acp` rejects absolute paths. |
-| `gemini_dir` | Absolute `--gemini-dir` path on this host, when overriding `.gemini`. |
-| `model` | The model each session selects before its first turn (such as `gemini-4-neon-high`, from `agy models`). |
-| `default` | When `true`, route jobs whose offer leaves `run.harness` empty (`""`) through host-side `agy-acp` (explicit harnesses such as `"opencode"` are untouched). Default: `false`. |
-| `prompt_timeout`, `stop_grace` | One turn's bound, and how long `agy` gets to stop before it is killed. |
+- opens an outbound Pomerium `downstream_mtls` reverse tunnel
+  (`Upgrade: ortus-sandbox-tunnel/1` to `/acp-tunnel/...`, with zero inbound
+  worker ports), or
+- registers a cluster-internal `gVisor` HTTP endpoint (`POST /v1/sandbox/register`
+  at `k8s_sandbox.sandbox_register_url`) for in-cluster Kubernetes sandboxes.
 
-The harness keeps the machine every job gets: it provisions the ephemeral
-`smolvm` microVM, seeds it and checks out the issue branch as usual, and it
-adds no mount and no environment value, so the login never reaches the
-guest. A loopback `sandboxmcp` server, on `127.0.0.1` and a port the kernel
-picks, with a fresh 256-bit bearer token for the job, is agy's workspace
-MCP server: each file and shell tool call runs through `machine.Machine.Exec`
-in the machine's `/workspace`. The client advertises no host filesystem or
-terminal capability, refuses every host RPC (`fs/*`, `terminal/*`, any unknown
-method) fail-closed, and denies `session/request_permission` fail-closed by
-default—selectively approving `allow_once` only for `call_mcp_tool` calls
-targeting declared session MCP servers (`sandbox` and Sortie's forwarded MCP
-servers), never host built-in tools (`run_command`, host `read_file`,
-`write_file`, etc.). It runs with `--sandbox`,
-`--include-default-customizations=false`, and `--disable-telemetry`. The
-result bundle is the workspace branch, as for every job.
-
-When agy fails because the Antigravity subscription's quota is exhausted
-(`429`, `RESOURCE_EXHAUSTED`) or because its login expired, the daemon
-stops the subprocess and its process group, closes the host-side
-`sandboxmcp` server (whose bearer token never enters the microVM), and
-falls back to running `run.command` inside the ephemeral microVM in the
-same `/workspace`. The report then carries `"stop_cause": "quota_exceeded"`
-(or `"auth_required"`) and `"fallback_harness": "opencode"` when the fallback
-command ran.
-
-A job that names a harness this worker does not configure runs its command
-in the machine, unchanged.
+`worker-daemon` maintains the `sortie-stdio/2` stream for `.sortie/*` snapshots
+between turns, tears down the tunnel/registration and purges `sandbox_token`
+immediately on `StdinClosed` (`'C'`), cancel, `409`, or `410`, and launches the
+in-sandbox fallback agent (`opencode` via `WORKER_LLM_URL` or gateway egress) in
+the same `/workspace` if fallback ACP input arrives on `stdio`. Hatchet
+deliverables configured with `hatchet.acp_gateway` use the same centralized
+gateway and fallback contract during `engineering:execute_session`.
 
 A restart of Sortie ends no job. When the `stdio` stream breaks before
 the control plane closed the agent's input, as it does when Sortie

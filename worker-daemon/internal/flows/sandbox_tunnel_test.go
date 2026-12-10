@@ -400,3 +400,56 @@ func TestSandboxFlowURLHelpers(t *testing.T) {
 		t.Fatalf("SandboxRegisterURL = %q", got)
 	}
 }
+
+func TestSandboxEgressFallbackTunnelAndRegister(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		mux, err := flows.AcceptSandboxTunnel(w, r, nil)
+		if err != nil {
+			return
+		}
+		<-mux.Done()
+	}))
+	defer srv.Close()
+
+	offer := &protocol.Offer{
+		Job: protocol.Job{ID: "ONS-11", Attempt: 1},
+		Flows: map[string]protocol.FlowAccess{
+			protocol.FlowStdio:   {URL: srv.URL + "/stdio", Token: secret.New("s")},
+			protocol.FlowEgress:  {URL: srv.URL, Token: secret.New("egress-job-token")},
+			protocol.FlowMCP:     {URL: srv.URL + "/mcp", Token: secret.New("m")},
+			protocol.FlowBundles: {URL: srv.URL + "/bundles", Token: secret.New("b")},
+			protocol.FlowUsage:   {URL: srv.URL + "/usage", Token: secret.New("u")},
+		},
+	}
+	fj, err := flows.New(offer, srv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mux, err := fj.DialSandboxTunnel(ctx, flows.SandboxTunnelDialOptions{
+		AllowEgressFallback: true,
+		DispatchID:          "disp-egr-1",
+		SandboxToken:        "sb-tok-1",
+	})
+	if err != nil {
+		t.Fatalf("DialSandboxTunnel egress fallback: %v", err)
+	}
+	_ = mux.Close()
+
+	mu.Lock()
+	if gotPath != "/acp-tunnel/v1/sandbox/tunnel" {
+		t.Errorf("derived tunnel path = %q, want /acp-tunnel/v1/sandbox/tunnel", gotPath)
+	}
+	if gotAuth != "Bearer egress-job-token" {
+		t.Errorf("tunnel auth = %q, want Bearer egress-job-token", gotAuth)
+	}
+	mu.Unlock()
+}

@@ -1181,3 +1181,354 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		controlToken = "ctrl-flow-reg-token"
+		goodSandbox  = "flow-tok-sandbox-1"
+		goodEgress   = "flow-tok-egress-1"
+		badFlow      = "flow-tok-bundles-1"
+		sandboxTok   = "gvisor-flow-sandbox-tok-123"
+		tunnelTok    = "tunnel-sortie-fwd-tok-456"
+	)
+
+	var failIntrospect bool
+	var introspectMu sync.Mutex
+	grants := map[string]SortieGrant{
+		goodSandbox: {Job: "ONS-101", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-flow"},
+		goodEgress:  {Job: "ONS-102", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"},
+		badFlow:     {Job: "ONS-101", Attempt: 2, Flow: "bundles", WorkstreamID: "ws-flow"},
+	}
+	sortie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/tokens/introspect" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+controlToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		introspectMu.Lock()
+		failNow := failIntrospect
+		introspectMu.Unlock()
+		if failNow {
+			http.Error(w, "introspect down", http.StatusInternalServerError)
+			return
+		}
+		var req struct {
+			Token string `json:"token"`
+		}
+		if derr := json.NewDecoder(r.Body).Decode(&req); derr != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		g, ok := grants[req.Token]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(g)
+	}))
+	defer sortie.Close()
+
+	cfgFile := filepath.Join(t.TempDir(), "acp-gateway.json")
+	writePolicyFile(t, cfgFile, exe, "flow-model", "normal", nil)
+
+	gw, err := New(Config{
+		ConfigFile:              cfgFile,
+		SortieURL:               sortie.URL,
+		ControlToken:            controlToken,
+		AllowLoopbackSandboxURL: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	gwSrv := httptest.NewServer(gw)
+	defer func() {
+		gwSrv.Close()
+		gw.Close()
+	}()
+
+	// Mock sandbox endpoint serving BOTH /mcp and /sortie-mcp/mcp while enforcing
+	// single-use sandbox_token authorization.
+	startCombinedSandbox := func(t *testing.T, wantTok string) (*httptest.Server, func() []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var paths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+wantTok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			paths = append(paths, r.URL.RequestURI())
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			var payload string
+			switch {
+			case r.URL.Path == "/mcp":
+				payload = "COMBINED_SANDBOX_MCP"
+			case strings.HasPrefix(r.URL.Path, "/sortie-mcp"):
+				payload = "GUEST_SORTIE_TOOLS_FORWARD_OK:" + r.URL.RequestURI()
+			default:
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": payload}},
+				},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(paths)
+		}
+	}
+
+	httpMCP, getHTTPPaths := startCombinedSandbox(t, sandboxTok)
+
+	doReq := func(method, url string, headers map[string]string, body string) int {
+		var rbody io.Reader
+		if body != "" {
+			rbody = strings.NewReader(body)
+		}
+		req, rerr := http.NewRequest(method, url, rbody)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, derr := http.DefaultClient.Do(req)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Wrong HTTP method -> 405.
+	if st := doReq(http.MethodGet, gwSrv.URL+PathSandboxRegister, nil, ""); st != http.StatusMethodNotAllowed {
+		t.Fatalf("GET register = %d, want 405", st)
+	}
+	// Unknown token -> 401.
+	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
+		"Authorization": "Bearer unknown-tok",
+		"Content-Type":  "application/json",
+	}, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusUnauthorized {
+		t.Fatalf("unknown token POST = %d, want 401", st)
+	}
+	// Introspect down -> 503.
+	introspectMu.Lock()
+	failIntrospect = true
+	introspectMu.Unlock()
+	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
+		"Authorization": "Bearer " + goodSandbox,
+		"Content-Type":  "application/json",
+	}, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusServiceUnavailable {
+		t.Fatalf("introspect outage POST = %d, want 503", st)
+	}
+	introspectMu.Lock()
+	failIntrospect = false
+	introspectMu.Unlock()
+
+	// Wrong job / attempt / disallowed flow -> 403.
+	for _, tc := range []struct {
+		name  string
+		token string
+		body  string
+	}{
+		{"wrong_job", goodSandbox, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-OTHER","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)},
+		{"wrong_attempt", goodSandbox, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":1,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)},
+		{"disallowed_flow", badFlow, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)},
+	} {
+		if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
+			"Authorization": "Bearer " + tc.token,
+			"Content-Type":  "application/json",
+		}, tc.body); st != http.StatusForbidden {
+			t.Fatalf("%s POST = %d, want 403", tc.name, st)
+		}
+	}
+
+	// Conflicting header/body job_id -> 400.
+	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
+		"Authorization":        "Bearer " + goodSandbox,
+		"Content-Type":         "application/json",
+		HeaderJobID:            "ONS-WRONG",
+		HeaderSortieDispatchID: "d1",
+	}, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusBadRequest {
+		t.Fatalf("conflicting header POST = %d, want 400", st)
+	}
+
+	// Valid worker flow token POST -> 201 Created, DELETE by other job token -> 403,
+	// DELETE by matching flow token -> 200 OK.
+	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
+		"Authorization":        "Bearer " + goodSandbox,
+		"Content-Type":         "application/json",
+		HeaderSortieDispatchID: "d-flow-1",
+		HeaderDispatchID:       "d-flow-1",
+		HeaderJobID:            "ONS-101",
+		HeaderAttempt:          "2",
+	}, fmt.Sprintf(`{"dispatch_id":"d-flow-1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusCreated {
+		t.Fatalf("valid flow token POST = %d, want 201", st)
+	}
+	if st := doReq(http.MethodDelete, gwSrv.URL+PathSandboxRegister+"?dispatch_id=d-flow-1&job_id=ONS-101&attempt=2", map[string]string{
+		"Authorization": "Bearer " + goodEgress,
+	}, ""); st != http.StatusForbidden {
+		t.Fatalf("wrong flow DELETE = %d, want 403", st)
+	}
+	if st := doReq(http.MethodDelete, gwSrv.URL+PathSandboxRegister+"?dispatch_id=d-flow-1&job_id=ONS-101&attempt=2", map[string]string{
+		"Authorization": "Bearer " + goodSandbox,
+	}, ""); st != http.StatusOK {
+		t.Fatalf("matching flow DELETE = %d, want 200", st)
+	}
+	if gw.sandboxes.HasActive(SandboxKey{DispatchID: "d-flow-1", JobID: "ONS-101", Attempt: 2}) {
+		t.Fatal("registration still active after flow-token DELETE")
+	}
+
+	// Re-register with matching egress flow token AND verify session/new guest-loopback
+	// http://127.0.0.1:47800/mcp forwards cleanly to /sortie-mcp/mcp over HTTP sandbox!
+	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
+		"Authorization": "Bearer " + goodEgress,
+		"Content-Type":  "application/json",
+	}, fmt.Sprintf(`{"dispatch_id":"d-flow-2","job_id":"ONS-102","attempt":1,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusCreated {
+		t.Fatalf("egress flow POST = %d, want 201", st)
+	}
+
+	runGuestSortieSession := func(dispatchID, jobID string, attempt uint64, guestURL string) string {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		sc, derr := DialSession(ctx, fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=%d", gwSrv.URL, PathACPSession, dispatchID, jobID, attempt), http.Header{
+			"Authorization": {"Bearer " + controlToken},
+		}, nil)
+		if derr != nil {
+			t.Fatalf("DialSession: %v", derr)
+		}
+		defer func() { _ = sc.Close() }()
+		writeRPC := func(v any) {
+			b, _ := json.Marshal(v)
+			b = append(b, '\n')
+			if _, werr := sc.Conn.Write(b); werr != nil {
+				t.Fatalf("write rpc: %v", werr)
+			}
+		}
+		readRPC := func() map[string]any {
+			line, rerr := sc.Reader.ReadBytes('\n')
+			if rerr != nil {
+				t.Fatalf("read rpc: %v", rerr)
+			}
+			var m map[string]any
+			if uerr := json.Unmarshal(bytes.TrimSpace(line), &m); uerr != nil {
+				t.Fatalf("unmarshal: %v", uerr)
+			}
+			return m
+		}
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		_ = readRPC()
+		writeRPC(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "session/new",
+			"params": map[string]any{
+				"cwd": "/workspace",
+				"mcpServers": []map[string]any{{
+					"type": "http",
+					"name": "sortie-tools",
+					"url":  guestURL,
+				}},
+			},
+		})
+		newResp := readRPC()
+		sid := newResp["result"].(map[string]any)["sessionId"].(string)
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": sid, "text": "go"}})
+		var out strings.Builder
+		for {
+			m := readRPC()
+			if m["method"] == "session/update" {
+				upd := m["params"].(map[string]any)["update"].(map[string]any)
+				if c, ok := upd["content"].(map[string]any); ok {
+					if txt, ok := c["text"].(string); ok {
+						out.WriteString(txt)
+					}
+				}
+				continue
+			}
+			if m["id"] != nil {
+				break
+			}
+		}
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": map[string]any{"sessionId": sid}})
+		_ = readRPC()
+		return out.String()
+	}
+
+	httpReport := runGuestSortieSession("d-flow-2", "ONS-102", 1, "http://127.0.0.1:47800/mcp?from=sortie")
+	if !strings.Contains(httpReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp?from=sortie") {
+		t.Fatalf("HTTP sandbox did not forward guest 47800 URL through /sortie-mcp: %s", httpReport)
+	}
+	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp?from=sortie") {
+		t.Fatalf("httpPaths = %v, want /mcp and /sortie-mcp/mcp?from=sortie", paths)
+	}
+	if strings.Contains(httpReport, sandboxTok) {
+		t.Fatal("sandbox_token leaked into agy on forwarded sortie-tools")
+	}
+
+	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /sortie-mcp/mcp!
+	tunnelMCP, getTunPaths := startCombinedSandbox(t, tunnelTok)
+	tunnelAddr := strings.TrimPrefix(tunnelMCP.URL, "http://")
+	grants["tunnel-egress"] = SortieGrant{Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
+	mux, err := DialTunnel(context.Background(), gwSrv.URL+PathSandboxTunnel+"?dispatch_id=d-tun-fwd&job_id=ONS-103&attempt=1", http.Header{
+		DefaultIdentityHeader: {"p1"},
+		"Authorization":       {"Bearer tunnel-egress"},
+		HeaderSandboxToken:    {tunnelTok},
+	}, nil)
+	if err != nil {
+		t.Fatalf("DialTunnel: %v", err)
+	}
+	defer func() { _ = mux.Close() }()
+	go func() {
+		for {
+			st, aerr := mux.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			go func(stream net.Conn) {
+				defer func() { _ = stream.Close() }()
+				local, derr := (&net.Dialer{Timeout: 5 * time.Second}).Dial("tcp", tunnelAddr)
+				if derr != nil {
+					return
+				}
+				defer func() { _ = local.Close() }()
+				pipeBidirectional(stream, stream, local, local)
+			}(st)
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if gw.sandboxes.HasActive(SandboxKey{DispatchID: "d-tun-fwd", JobID: "ONS-103", Attempt: 1}) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	tunReport := runGuestSortieSession("d-tun-fwd", "ONS-103", 1, "http://127.0.0.1:47802/mcp")
+	if !strings.Contains(tunReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp") {
+		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /sortie-mcp: %s", tunReport)
+	}
+	if paths := getTunPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp") {
+		t.Fatalf("tunPaths = %v, want /mcp and /sortie-mcp/mcp", paths)
+	}
+	if strings.Contains(tunReport, tunnelTok) {
+		t.Fatal("tunnel sandbox_token leaked into agy")
+	}
+}
