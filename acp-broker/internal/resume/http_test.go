@@ -355,6 +355,25 @@ func TestHTTPSnapshotStore_DoesNotSendTheTokenAcrossARedirect(t *testing.T) {
 	}
 }
 
+func TestHTTPSnapshotStore_RefusesSchemeDowngradeRedirect(t *testing.T) {
+	serverCert, _, roots := testCerts(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downgrade := "http://" + r.Host + r.URL.Path
+		http.Redirect(w, r, downgrade, http.StatusFound)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := srv.Client()
+	client.Transport.(*http.Transport).TLSClientConfig.RootCAs = roots
+	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: "downgrade-token", Client: client}
+	_, _, _, err := store.Get(context.Background(), "ws/sess/snap-1")
+	if err == nil || !strings.Contains(err.Error(), "refusing to follow a redirect") {
+		t.Fatalf("Get across scheme downgrade = %v, want redirect refusal", err)
+	}
+}
+
 // startSnapshotAPIWithTranscripts serves both the transcript and the
 // snapshot APIs of the central store over one authenticated HTTP server.
 func startCentralStore(t *testing.T, token string) (*transcriptStoreAPI, *httptest.Server) {

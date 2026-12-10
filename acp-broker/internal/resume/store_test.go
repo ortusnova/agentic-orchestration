@@ -1,8 +1,11 @@
 package resume
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
@@ -137,6 +141,106 @@ func TestHTTPSnapshotStore_RefusesAMalformedBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTPSnapshotStore_MultipartAndBoundsAndRefChecks(t *testing.T) {
+	t.Run("multipart round trip fills empty ref", func(t *testing.T) {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		metaBytes, _ := json.Marshal(Snapshot{WorkstreamID: "ws", SessionID: "sess", WorkerID: "worker-a"})
+		for _, p := range []struct {
+			name string
+			data []byte
+		}{
+			{"metadata", metaBytes},
+			{"bundle", []byte("BUNDLE")},
+			{"dirty", []byte("DIFF")},
+		} {
+			w, err := mw.CreateFormFile(p.name, p.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(p.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = mw.Close()
+		ct := mw.FormDataContentType()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", ct)
+			_, _ = w.Write(body.Bytes())
+		}))
+		defer srv.Close()
+
+		store := &HTTPSnapshotStore{BaseURL: srv.URL, Client: srv.Client()}
+		snap, bundle, dirty, err := store.Get(context.Background(), "ws/sess/snap-1")
+		if err != nil {
+			t.Fatalf("Get multipart failed: %v", err)
+		}
+		if snap.Ref != "ws/sess/snap-1" || string(bundle) != "BUNDLE" || string(dirty) != "DIFF" || !snap.HasDirtyDiff {
+			t.Fatalf("unexpected multipart result: snap=%+v bundle=%q dirty=%q", snap, bundle, dirty)
+		}
+	})
+
+	t.Run("readSnapshotBody rejects oversized multipart part instead of truncating", func(t *testing.T) {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		w, _ := mw.CreateFormFile("bundle", "bundle")
+		_, _ = w.Write([]byte("12345678901")) // 11 bytes > limit 10
+		_ = mw.Close()
+		resp := &http.Response{
+			Header: http.Header{"Content-Type": {mw.FormDataContentType()}},
+			Body:   http.NoBody,
+		}
+		resp.Body = newReadCloser(body.Bytes())
+		if _, _, _, err := readSnapshotBody(resp, "ws/sess/snap-1", []string{"ws", "sess", "snap-1"}, 10); err == nil {
+			t.Fatal("expected oversized multipart part to error")
+		}
+	})
+
+	t.Run("rejects mismatched metadata ref and workstream", func(t *testing.T) {
+		for _, badSnap := range []Snapshot{
+			{Ref: "other/sess/snap-1", WorkstreamID: "ws", SessionID: "sess"},
+			{Ref: "ws/sess/snap-1", WorkstreamID: "other", SessionID: "sess"},
+			{Ref: "ws/sess/snap-1", WorkstreamID: "ws", SessionID: "other"},
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"snapshot": badSnap, "bundle": []byte("B")})
+			}))
+			store := &HTTPSnapshotStore{BaseURL: srv.URL, Client: srv.Client()}
+			_, _, _, err := store.Get(context.Background(), "ws/sess/snap-1")
+			srv.Close()
+			if err == nil {
+				t.Fatalf("accepted mismatched snapshot metadata: %+v", badSnap)
+			}
+		}
+	})
+
+	t.Run("masks secret in ErrStatus body", func(t *testing.T) {
+		const tok = "snap-err-secret-token"
+		secrets.Add("test-snap-token", tok)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "denied "+tok, http.StatusForbidden)
+		}))
+		defer srv.Close()
+		store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: tok, Client: srv.Client()}
+		_, _, _, err := store.Get(context.Background(), "ws/sess/snap-1")
+		if err == nil || strings.Contains(err.Error(), tok) {
+			t.Fatalf("ErrStatus leaked token: %v", err)
+		}
+	})
+}
+
+type bytesReadCloser struct {
+	*bytes.Reader
+}
+
+func (bytesReadCloser) Close() error { return nil }
+
+func newReadCloser(b []byte) *bytesReadCloser {
+	return &bytesReadCloser{Reader: bytes.NewReader(b)}
 }
 
 func writeFile(dir, name, content string) error {
