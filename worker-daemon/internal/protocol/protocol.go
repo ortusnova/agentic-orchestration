@@ -246,6 +246,10 @@ type Run struct {
 	// kept as sent so that the daemon checks it strictly; absent, the
 	// machine gets no network. See [Egress].
 	Egress json.RawMessage `json:"egress,omitempty"`
+	// Harness optionally names the execution harness, such as
+	// [HarnessAgyACP]. Empty runs Command in the machine, as every job
+	// did before.
+	Harness string `json:"harness,omitempty"`
 	// Forge is the job's GitHub access as Sortie read it
 	// (agent-platform/forge-access): repositories and permissions by
 	// owner, never a token. Absent from a Sortie that sends none.
@@ -401,6 +405,29 @@ const (
 	MachineDeleted = "deleted"
 )
 
+// Harness names an execution harness a run may opt into. The empty name is
+// the in-VM harness: run.command in the job's machine.
+const (
+	// HarnessAgyACP runs agy acp on the worker host, over the job's
+	// sandboxed microVM tools (acp-bridge-gateway, design D1).
+	HarnessAgyACP = "agy-acp"
+	// HarnessOpencode is the gateway-backed opencode harness, the
+	// fallback: run.command in the job's machine.
+	HarnessOpencode = "opencode"
+)
+
+// Why the opt-in agy-acp harness stopped before the job's work was done,
+// in the report's stop cause. The harness falls back to the gateway-backed
+// opencode harness, in the same sandboxed machine, on both.
+const (
+	// StopQuotaExceeded is an Antigravity subscription quota or rate-limit
+	// failure (429, RESOURCE_EXHAUSTED).
+	StopQuotaExceeded = "quota_exceeded"
+	// StopAuthRequired is an Antigravity authentication failure: the
+	// worker host's agy login is missing or expired.
+	StopAuthRequired = "auth_required"
+)
+
 // Report is the report body. Every member past Machine is optional: a
 // control plane that does not know it ignores it, as Sortie ignores
 // every unknown member, so the report stays protocol 1 compatible.
@@ -423,6 +450,14 @@ type Report struct {
 	// ResumeSnapshotRef names where the worker kept what the attempt
 	// needs to resume it.
 	ResumeSnapshotRef string `json:"resume_snapshot_ref,omitempty"`
+	// StopCause says why an opt-in harness stopped before the job's work
+	// was done, such as [StopQuotaExceeded]: the attempt can be taken
+	// again with the fallback harness. Omitted otherwise.
+	StopCause string `json:"stop_cause,omitempty"`
+	// FallbackHarness names the harness that carried the attempt after
+	// StopCause, so the work it did is not mistaken for the named
+	// harness's.
+	FallbackHarness string `json:"fallback_harness,omitempty"`
 }
 
 // Peak is the highest use of each axis an attempt made.

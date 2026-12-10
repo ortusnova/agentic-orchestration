@@ -91,6 +91,81 @@ type Config struct {
 	// Hatchet optionally configures durable Hatchet v1 worker registration
 	// over Pomerium downstream_mtls (openspec hatchet-durable-deliverable-layer).
 	Hatchet *Hatchet `json:"hatchet,omitempty"`
+
+	// AgyACP optionally enables the host-side agy-acp harness for jobs
+	// that opt in (design D1). Absent, every job runs its command in the
+	// machine exactly as before.
+	AgyACP *AgyACP `json:"agy_acp,omitempty"`
+}
+
+// AgyACP is the host-side agy-acp harness (acp-bridge-gateway, design D1):
+// a job that names the harness runs `agy acp` on this host, where the
+// worker's Antigravity OAuth login is, while every file and shell tool
+// call runs in the job's machine. The credentials never leave the host:
+// the machine is not given them, and the harness adds no mount.
+type AgyACP struct {
+	// Binary is the agy program. Default: agy on this host's PATH.
+	Binary string `json:"binary"`
+	// HomeDir is the HOME the subprocess gets, the directory holding its
+	// Antigravity login (.gemini and .config). Default: the daemon user's
+	// home. It is never read into the machine.
+	HomeDir string `json:"home_dir"`
+	// AppDataDir passes `--app-data-dir` when non-empty: where agy keeps
+	// its application data, on this host.
+	AppDataDir string `json:"app_data_dir"`
+	// GeminiDir passes `--gemini-dir` when non-empty: where agy keeps its
+	// credentials, on this host.
+	GeminiDir string `json:"gemini_dir"`
+	// Model, when set, is the model each session selects before its
+	// first turn. Empty keeps the agent's own choice.
+	Model string `json:"model"`
+	// PromptTimeout bounds one ACP turn. Default: [DefaultAgyACPPromptTimeout].
+	PromptTimeout Duration `json:"prompt_timeout"`
+	// StopGrace bounds how long agy gets to stop before it is killed.
+	// Default: [DefaultAgyACPStopGrace].
+	StopGrace Duration `json:"stop_grace"`
+}
+
+// Defaults of the agy-acp harness.
+const (
+	// DefaultAgyACPPromptTimeout bounds one ACP turn: a coding or review
+	// turn may take a while, and a hung one is not held forever.
+	DefaultAgyACPPromptTimeout = 2 * time.Hour
+	// DefaultAgyACPStopGrace is how long agy gets to stop before it is
+	// killed, and its process group with it.
+	DefaultAgyACPStopGrace = 5 * time.Second
+)
+
+// normalize validates the optional agy-acp harness block and fills its
+// defaults. Absent, it changes nothing.
+func (a *AgyACP) normalize() error {
+	if a == nil {
+		return nil
+	}
+	if a.Binary == "" {
+		a.Binary = "agy"
+	}
+	if a.HomeDir != "" && !filepath.IsAbs(a.HomeDir) {
+		return fieldError("agy_acp.home_dir", "must be an absolute path")
+	}
+	for field, p := range map[string]string{"agy_acp.app_data_dir": a.AppDataDir, "agy_acp.gemini_dir": a.GeminiDir} {
+		if p != "" && !filepath.IsAbs(p) {
+			return fieldError(field, "must be an absolute path")
+		}
+	}
+	if a.PromptTimeout.Seconds < 0 {
+		return fieldError("agy_acp.prompt_timeout", "must not be negative")
+	}
+	if a.PromptTimeout == (Duration{}) {
+		a.PromptTimeout = Duration{Seconds: DefaultAgyACPPromptTimeout.Seconds()}
+	}
+	if a.StopGrace.Seconds < 0 {
+		return fieldError("agy_acp.stop_grace", "must not be negative")
+	}
+	if a.StopGrace == (Duration{}) {
+		a.StopGrace = Duration{Seconds: DefaultAgyACPStopGrace.Seconds()}
+	}
+	return nil
 }
 
 // Hatchet configures durable Hatchet worker registration over Pomerium mTLS.
@@ -482,6 +557,9 @@ func (c *Config) normalize() error {
 		if err := c.Hatchet.normalize(c.ControlPlane.URL, c.DeployEnv); err != nil {
 			return err
 		}
+	}
+	if err := c.AgyACP.normalize(); err != nil {
+		return err
 	}
 	return nil
 }

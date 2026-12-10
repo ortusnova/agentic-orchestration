@@ -549,6 +549,25 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// Stop terminates the subprocess and its process group now, before the
+// stop grace is up, and waits for it to go. It is how a runner ends agy
+// when the agent has failed for good, such as on quota exhaustion, so no
+// child survives and no further turn reaches the provider. Stop is safe
+// to call after Close.
+func (c *Client) Stop() error {
+	c.closeOnce.Do(func() {
+		c.closing.Store(true)
+		c.closeStdin()
+		_ = c.signal(true)
+		c.procCancel()
+		<-c.procDone
+		<-c.stderrDone
+		<-c.readerDone
+		<-c.updaterDone
+	})
+	return nil
+}
+
 func (c *Client) call(ctx context.Context, method, promptSessionID string, params any, timeout time.Duration) (rpcOutcome, error) {
 	callCtx := ctx
 	cancel := func() {}

@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "fake-acp-agent":
 			os.Exit(fakeACPAgent())
+		case "fake-agy":
+			os.Exit(fakeAgy())
 		case "fake-usage":
 			os.Exit(fakeUsage())
 		}
@@ -398,6 +400,8 @@ type setup struct {
 	// machines, when set, is the fake host's machines, shared with
 	// another harness: two daemons on one host.
 	machines *fakemachine.Backend
+	// agyACP, when set, is the configuration's agy_acp block.
+	agyACP map[string]any
 }
 
 func defaults() setup {
@@ -455,6 +459,9 @@ func newHarness(t *testing.T, s setup) *harness {
 	}
 	if !s.noUsage {
 		doc["usage_commands"] = map[string][]string{"*": usage}
+	}
+	if s.agyACP != nil {
+		doc["agy_acp"] = s.agyACP
 	}
 	raw, _ := json.Marshal(doc)
 	cfg, err := config.Parse(raw)

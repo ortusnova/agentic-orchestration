@@ -48,6 +48,10 @@ type Egress struct {
 // Requests is how many requests the forwarder carried.
 func (e *Egress) Requests() int64 { return e.requests.Load() }
 
+// ProxyURL is the forwarder's proxy URL as a client names it in
+// HTTPS_PROXY.
+func (e *Egress) ProxyURL() string { return "http://" + e.Upstream.Host }
+
 func (e *Egress) proxyAuth() string {
 	if e.Token.Empty() {
 		return ""
