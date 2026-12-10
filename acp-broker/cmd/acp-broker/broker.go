@@ -24,6 +24,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sortieclient"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transport"
 )
 
@@ -147,18 +148,12 @@ func runBroker(args []string) int {
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	// The final checkpoint below waits for no signal: a second one ends a
-	// broker that a store keeps waiting. stop therefore runs after it,
-	// though this defer is registered first.
+	// The final checkpoint below waits for no signal: stop runs first on
+	// return so a second signal ends a broker that a store keeps waiting.
 	var (
 		interrupted bool
 		resumption  *sessionResumption
 	)
-	defer func() {
-		if interrupted {
-			stop()
-		}
-	}()
 	defer func() {
 		if resumption != nil {
 			resumption.close(interrupted)
@@ -180,15 +175,18 @@ func runBroker(args []string) int {
 	// broker relays exactly as it always has.
 	resumeCfg, err := resumeFromFlags(f, workspaceDir())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "acp-broker:", err)
+		fmt.Fprintln(os.Stderr, "acp-broker:", secrets.Mask(err.Error()))
 		return 2
+	}
+	if !passThrough {
+		registerBrokerSecrets(session, viewerToken, resumeCfg, telCfg)
 	}
 	if resumeCfg != nil && !passThrough {
 		openCtx, cancelOpen := context.WithTimeout(context.Background(), resumeBound)
 		resumption, err = openResumption(openCtx, resumeCfg, logger)
 		cancelOpen()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "acp-broker:", err)
+			fmt.Fprintln(os.Stderr, "acp-broker:", secrets.Mask(err.Error()))
 			return 1
 		}
 	}
@@ -304,7 +302,7 @@ func runBroker(args []string) int {
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		logger.Warn("broker stopped", slog.Any("error", runErr))
 	}
-	interrupted = errors.Is(runErr, context.Canceled)
+	interrupted = errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
 	code := agent.wait()
 	logger.Info("agent exited", slog.Int("exit_code", code))
 	return code
@@ -413,6 +411,20 @@ func readToken(path string) (string, error) {
 		return "", fmt.Errorf("%s is empty", path)
 	}
 	return token, nil
+}
+
+func registerBrokerSecrets(session sortieclient.Session, viewerToken string, resumeCfg *resumeConfig, telCfg *telemetryConfig) {
+	var headers http.Header
+	if telCfg != nil {
+		headers = telCfg.headers
+	}
+	otlp.RegisterSecrets(session.Token, os.Environ(), headers)
+	if viewerToken != "" {
+		secrets.Add("viewer token", viewerToken)
+	}
+	if resumeCfg != nil && resumeCfg.token != "" {
+		secrets.Add("resume token", resumeCfg.token)
+	}
 }
 
 // serveHTTP starts the HTTP viewer transport on addr.

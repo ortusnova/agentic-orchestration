@@ -32,6 +32,10 @@ func TestResumeFromFlags_ValidatesTheConfiguration(t *testing.T) {
 	if err := os.WriteFile(token, []byte("store-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	badPEM := filepath.Join(dir, "bad.pem")
+	if err := os.WriteFile(badPEM, []byte("not-a-pem\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	base := brokerFlags{transcriptStore: dir + "/transcripts", snapshotStore: dir + "/snapshots", resumeWorkstream: "ws-1"}
 
 	for _, tc := range []struct {
@@ -42,6 +46,8 @@ func TestResumeFromFlags_ValidatesTheConfiguration(t *testing.T) {
 		{"resume flags alone", brokerFlags{resumeWorkstream: "ws-1"}, "-transcript-store or -snapshot-store"},
 		{"token alone", brokerFlags{resumeTokenFile: token}, "-resume-token-file needs"},
 		{"snapshot alone", brokerFlags{resumeSnapshot: "ws/sess/one"}, "-resume-snapshot needs -snapshot-store"},
+		{"snapshot without transcript store", brokerFlags{snapshotStore: dir + "/s", resumeWorkstream: "ws", resumeSession: "s", resumeSnapshot: "ws/s/one"}, "-resume-snapshot needs -transcript-store"},
+		{"snapshot outside workstream", brokerFlags{transcriptStore: dir + "/t", snapshotStore: dir + "/s", resumeWorkstream: "ws", resumeSession: "s", resumeSnapshot: "other/s/one"}, "outside ws/s"},
 		{"http store without a token", brokerFlags{transcriptStore: "https://store.example", resumeWorkstream: "w"}, "-resume-token-file"},
 		{"http store with credentials", brokerFlags{transcriptStore: "https://user:pass@store.example", resumeWorkstream: "w", resumeTokenFile: token}, "no credentials"},
 		{"a non-http URL", brokerFlags{transcriptStore: "s3://bucket/transcripts", resumeWorkstream: "w", resumeTokenFile: token}, "http or https URL, or a directory"},
@@ -51,6 +57,8 @@ func TestResumeFromFlags_ValidatesTheConfiguration(t *testing.T) {
 		{"unknown harness", brokerFlags{transcriptStore: dir + "/t", resumeWorkstream: "ws", resumeHarness: "magic"}, "want acp_session_load or canonical_handoff_replay"},
 		{"traversing snapshot ref", brokerFlags{transcriptStore: dir + "/t", snapshotStore: dir + "/s", resumeWorkstream: "ws", resumeSession: "s", resumeSnapshot: "ws/../../etc"}, "want WORKSTREAM/SESSION/SNAPSHOT"},
 		{"half an mTLS pair", brokerFlags{transcriptStore: dir + "/t", resumeWorkstream: "ws", resumeClientCert: dir + "/c.pem"}, "go together"},
+		{"bad resume CA", brokerFlags{transcriptStore: dir + "/t", resumeWorkstream: "ws", resumeCA: badPEM}, "-resume-ca"},
+		{"missing resume client cert", brokerFlags{transcriptStore: dir + "/t", resumeWorkstream: "ws", resumeClientCert: filepath.Join(dir, "missing.pem"), resumeClientKey: badPEM}, "-resume-client-cert/-resume-client-key"},
 		{"snapshots need a session", brokerFlags{snapshotStore: dir + "/s", resumeWorkstream: "ws"}, "-resume-session"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
@@ -48,7 +49,8 @@ type JournalConfig struct {
 
 	// Restored names the snapshot a cross-host restore already applied to
 	// the workspace. It seeds the session metadata instead of a checkpoint.
-	Restored string
+	Restored        string
+	RestoredHeadSHA string
 
 	// Harness and SupportsSessionLoad describe the agent before it has
 	// answered initialize, until the broker learns them.
@@ -86,8 +88,9 @@ type Journal struct {
 	cfg JournalConfig
 	log *slog.Logger
 
-	// events and checkpoints are the queues the loop writes to.
+	// events, sessions, and checkpoints are the queues the loop writes to.
 	events      chan transcript.Event
+	sessions    chan SessionInfo
 	checkpoints chan checkpointRequest
 
 	// lastRef is the checkpoint the session metadata names, owned here.
@@ -99,6 +102,9 @@ type Journal struct {
 	mu      sync.Mutex
 	stopped bool
 	broken  error
+
+	runCtx    context.Context
+	cancelRun context.CancelFunc
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -126,7 +132,7 @@ func NewJournal(ctx context.Context, cfg JournalConfig) (*Journal, error) {
 		return nil, errors.New("broker: a journal needs a workspace locator")
 	}
 	j := NewJournalOffline(cfg)
-	if err := j.recordSession(ctx, &SessionInfo{AgentName: cfg.Harness, SupportsSessionLoad: cfg.SupportsSessionLoad}); err != nil {
+	if err := j.recordSession(ctx, SessionInfo{AgentName: cfg.Harness, SupportsSessionLoad: cfg.SupportsSessionLoad}); err != nil {
 		return nil, fmt.Errorf("broker: open session metadata: %w", err)
 	}
 	return j, nil
@@ -152,12 +158,17 @@ func NewJournalOffline(cfg JournalConfig) *Journal {
 	if log == nil {
 		log = slog.Default()
 	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
 	return &Journal{
 		cfg:         cfg,
 		log:         log,
 		events:      make(chan transcript.Event, cfg.Events),
+		sessions:    make(chan SessionInfo, 16),
 		checkpoints: make(chan checkpointRequest, 8),
 		lastRef:     cfg.Restored,
+		lastSHA:     cfg.RestoredHeadSHA,
+		runCtx:      runCtx,
+		cancelRun:   cancelRun,
 		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
 	}
@@ -171,38 +182,60 @@ func (j *Journal) Start() {
 	j.startOnce.Do(func() { go j.run() })
 }
 
-// sessionOpened records the agent and how the driver opened the session,
-// which decides supports_session_load in the metadata.
+// sessionOpened queues updated session metadata so the journal goroutine
+// persists it without blocking the broker relay loop.
 func (j *Journal) sessionOpened(info SessionInfo) {
 	if j == nil {
 		return
 	}
-	j.cfg.SupportsSessionLoad = info.SupportsSessionLoad
-	err := j.retry(j.ctx(), "session metadata", func(ctx context.Context) error {
-		return j.recordSession(ctx, &info)
-	})
-	if err != nil {
-		j.log.Warn("session resumption metadata not stored", slog.Any("error", err))
+	j.mu.Lock()
+	stopped := j.stopped
+	j.mu.Unlock()
+	if stopped {
+		return
+	}
+	j.Start()
+	for {
+		select {
+		case j.sessions <- info:
+			return
+		default:
+		}
+		select {
+		case <-j.sessions:
+		default:
+		}
 	}
 }
 
-// Close stops the journal: on an interrupt it takes a final checkpoint of
-// the workspace first, then writes what is still queued and returns.
+// Close stops the journal: it first waits for the background worker to drain
+// queued events, session updates, and checkpoints (bounded by ctx), and then
+// takes a final interrupted checkpoint if requested.
 func (j *Journal) Close(ctx context.Context, interrupted bool) {
 	if j == nil {
 		return
 	}
-	j.Start()
-	if interrupted {
-		// The final checkpoint goes in before the queue drains, so the
-		// session's metadata names it.
-		j.checkpointNow(transcript.KindCheckpointInterrupted)
-	}
+	j.mu.Lock()
+	j.stopped = true
+	j.mu.Unlock()
 	j.stopOnce.Do(func() { close(j.stop) })
-	select {
-	case <-j.done:
-	case <-ctx.Done():
+	closedInline := false
+	j.startOnce.Do(func() {
+		closedInline = true
+		close(j.done)
+	})
+	if !closedInline {
+		select {
+		case <-j.done:
+		case <-ctx.Done():
+			j.cancelRun()
+			return
+		}
 	}
+	if interrupted && ctx.Err() == nil {
+		j.checkpointNow(ctx, transcript.KindCheckpointInterrupted)
+	}
+	j.cancelRun()
 }
 
 // Broken returns the error that stopped the journal from writing, if any.
@@ -245,33 +278,44 @@ func (j *Journal) record(ev transcript.Event) {
 	}
 }
 
-// run writes queued events and settles checkpoint requests, then, once
-// stopped, drains what is queued.
+// run writes queued events, session updates, and settles checkpoint requests,
+// then, once stopped, drains what is queued.
 func (j *Journal) run() {
 	defer close(j.done)
 	defer j.finish()
 	for {
 		select {
+		case info := <-j.sessions:
+			j.writeSession(j.runCtx, info)
 		case ev := <-j.events:
-			j.write(ev)
+			j.writeBatch(j.runCtx, ev)
 		case req := <-j.checkpoints:
-			j.settle(req)
+			j.settle(j.runCtx, req)
 		case <-j.stop:
 			return
 		}
 	}
 }
 
-// finish marks the journal stopped, writes the events still queued, and
-// settles the checkpoints still waiting.
+// finish marks the journal stopped, writes the session updates and events
+// still queued, and settles the checkpoints still waiting.
 func (j *Journal) finish() {
 	j.mu.Lock()
 	j.stopped = true
 	j.mu.Unlock()
 	for {
 		select {
+		case info := <-j.sessions:
+			j.writeSession(j.runCtx, info)
+			continue
+		default:
+		}
+		break
+	}
+	for {
+		select {
 		case ev := <-j.events:
-			j.write(ev)
+			j.writeBatch(j.runCtx, ev)
 			continue
 		default:
 		}
@@ -280,7 +324,7 @@ func (j *Journal) finish() {
 	for {
 		select {
 		case req := <-j.checkpoints:
-			j.settle(req)
+			j.settle(j.runCtx, req)
 			continue
 		default:
 		}
@@ -288,10 +332,30 @@ func (j *Journal) finish() {
 	}
 }
 
-// write appends ev to the central transcript, retrying a failed write.
-func (j *Journal) write(ev transcript.Event) {
-	err := j.retry(j.ctx(), "event "+ev.Kind, func(ctx context.Context) error {
-		return j.cfg.Transcripts.Append(ctx, j.cfg.WorkstreamID, j.cfg.SessionID, ev)
+func (j *Journal) writeSession(ctx context.Context, info SessionInfo) {
+	err := j.retry(ctx, "session metadata", func(rctx context.Context) error {
+		return j.recordSession(rctx, info)
+	})
+	if err != nil {
+		j.log.Warn("session resumption metadata not stored", slog.Any("error", err))
+	}
+}
+
+// writeBatch appends first plus any queued events (up to 64) in one batch.
+func (j *Journal) writeBatch(ctx context.Context, first transcript.Event) {
+	const maxBatch = 64
+	batch := make([]transcript.Event, 1, maxBatch)
+	batch[0] = first
+	for draining := true; draining && len(batch) < maxBatch; {
+		select {
+		case ev := <-j.events:
+			batch = append(batch, ev)
+		default:
+			draining = false
+		}
+	}
+	err := j.retry(ctx, "event "+first.Kind, func(rctx context.Context) error {
+		return j.cfg.Transcripts.Append(rctx, j.cfg.WorkstreamID, j.cfg.SessionID, batch...)
 	})
 	if err == nil {
 		return
@@ -299,14 +363,12 @@ func (j *Journal) write(ev transcript.Event) {
 	j.mu.Lock()
 	j.broken = err
 	j.mu.Unlock()
-	j.log.Warn("transcript event not stored", slog.String("kind", ev.Kind), slog.Any("error", err))
+	j.log.Warn("transcript event not stored", slog.String("kind", first.Kind), slog.Any("error", err))
 }
 
-func (j *Journal) ctx() context.Context { return context.Background() }
-
 // settle runs one checkpoint request and reports its failure.
-func (j *Journal) settle(req checkpointRequest) {
-	if err := j.checkpoint(req.kind); err != nil && req.onError != nil {
+func (j *Journal) settle(ctx context.Context, req checkpointRequest) {
+	if err := j.checkpoint(ctx, req.kind); err != nil && req.onError != nil {
 		req.onError(err)
 	}
 }
@@ -335,8 +397,7 @@ func (j *Journal) retry(ctx context.Context, what string, write func(context.Con
 
 // recordSession writes the session's metadata: the agent that runs it,
 // whether it can be loaded on another host, and the worker holding it now.
-func (j *Journal) recordSession(ctx context.Context, info *SessionInfo) error {
-	j.Start()
+func (j *Journal) recordSession(ctx context.Context, info SessionInfo) error {
 	var meta transcript.Metadata
 	if sess, err := j.cfg.Transcripts.Load(ctx, j.cfg.WorkstreamID, j.cfg.SessionID); err == nil {
 		meta = sess.Metadata
@@ -359,7 +420,9 @@ func (j *Journal) recordSession(ctx context.Context, info *SessionInfo) error {
 	j.mu.Lock()
 	if j.lastRef != "" {
 		meta.WorkspaceSnapshotRef = j.lastRef
-		meta.WorkspaceHeadSHA = j.lastSHA
+		if j.lastSHA != "" {
+			meta.WorkspaceHeadSHA = j.lastSHA
+		}
 	}
 	j.mu.Unlock()
 	return j.cfg.Transcripts.SaveMetadata(ctx, meta)
@@ -376,6 +439,7 @@ func (j *Journal) Checkpoint(kind string, onError func(error)) {
 	if stopped {
 		return
 	}
+	j.Start()
 	select {
 	case j.checkpoints <- checkpointRequest{kind: kind, onError: onError}:
 	default:
@@ -385,11 +449,11 @@ func (j *Journal) Checkpoint(kind string, onError func(error)) {
 
 // checkpointNow takes and stores a workspace checkpoint on the caller's
 // goroutine, as the journal stops.
-func (j *Journal) checkpointNow(kind string) {
+func (j *Journal) checkpointNow(ctx context.Context, kind string) {
 	if j.cfg.Snapshots == nil {
 		return
 	}
-	if err := j.checkpoint(kind); err != nil {
+	if err := j.checkpoint(ctx, kind); err != nil {
 		j.log.Warn("final checkpoint not stored", slog.Any("error", err))
 	}
 }
@@ -397,18 +461,18 @@ func (j *Journal) checkpointNow(kind string) {
 // checkpoint captures the workspace and stores it, then records the
 // transcript event that names it. It reads the repository and writes only
 // to central storage, so it never disturbs the relay.
-func (j *Journal) checkpoint(kind string) error {
-	repo := resume.GitRepository(j.ctx(), j.cfg.Locator)
+func (j *Journal) checkpoint(ctx context.Context, kind string) error {
+	repo := resume.GitRepository(ctx, j.cfg.Locator)
 	if repo == "" {
 		return ErrNoWorkspace
 	}
-	snap, bundle, dirty, err := resume.Capture(j.ctx(), j.cfg.WorkstreamID, j.cfg.SessionID, j.cfg.WorkerID, repo)
+	snap, bundle, dirty, err := resume.Capture(ctx, j.cfg.WorkstreamID, j.cfg.SessionID, j.cfg.WorkerID, repo)
 	if err != nil {
 		return err
 	}
-	err = j.retry(j.ctx(), "workspace checkpoint", func(context.Context) error {
+	err = j.retry(ctx, "workspace checkpoint", func(rctx context.Context) error {
 		var storeErr error
-		snap, storeErr = resume.Store(j.ctx(), j.cfg.Transcripts, j.cfg.Snapshots, snap, bundle, dirty, kind)
+		snap, storeErr = resume.Store(rctx, j.cfg.Transcripts, j.cfg.Snapshots, snap, bundle, dirty, kind)
 		return storeErr
 	})
 	if err != nil {
@@ -422,17 +486,20 @@ func (j *Journal) checkpoint(kind string) error {
 
 // recordPrompt appends the prompt blocks a driver or a human sent.
 func (j *Journal) recordPrompt(blocks []string) {
+	if j == nil {
+		return
+	}
 	var text []string
 	for _, b := range blocks {
-		if strings.TrimSpace(b) != "" {
-			text = append(text, b)
+		masked := secrets.Mask(b)
+		if strings.TrimSpace(masked) != "" {
+			text = append(text, masked)
 		}
 	}
 	if len(text) == 0 {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{"prompt": text})
-	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(text[0]), Payload: payload})
+	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(text[0]), Payload: promptPayload(text)})
 }
 
 // recordDecision appends the answer to a permission request the agent
@@ -443,7 +510,9 @@ func (j *Journal) recordDecision(subject string, outcome map[string]string, why 
 	if j == nil {
 		return
 	}
-	decision := outcome["outcome"]
+	subject = secrets.Mask(subject)
+	why = secrets.Mask(why)
+	decision := secrets.Mask(outcome["outcome"])
 	if decision == "" {
 		decision = "forwarded"
 	}
@@ -453,7 +522,10 @@ func (j *Journal) recordDecision(subject string, outcome map[string]string, why 
 }
 
 // recordStop appends the end of a turn the driver or a human ran.
-func (j *Journal) recordStop(result []byte) {
+func (j *Journal) recordStop(result, rpcErr []byte) {
+	if j == nil {
+		return
+	}
 	var res struct {
 		StopReason string `json:"stopReason"`
 		Usage      *struct {
@@ -461,7 +533,11 @@ func (j *Journal) recordStop(result []byte) {
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(result, &res)
-	stop := cmp.Or(res.StopReason, "unknown")
+	stop := res.StopReason
+	if stop == "" && hasRPCError(rpcErr) {
+		stop = "error"
+	}
+	stop = secrets.Mask(cmp.Or(stop, "unknown"))
 	var tokens int64
 	if res.Usage != nil && res.Usage.Total != nil {
 		tokens = *res.Usage.Total

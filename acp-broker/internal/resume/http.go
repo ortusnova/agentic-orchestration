@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 )
 
 // Defaults for the HTTP snapshot store.
@@ -20,8 +22,14 @@ const (
 	// DefaultSnapshotTimeout bounds one upload or download.
 	DefaultSnapshotTimeout = 2 * time.Minute
 
-	// maxSnapshotBytes bounds the download of one snapshot part.
+	// maxSnapshotBytes bounds the upload or download of one snapshot part.
 	maxSnapshotBytes = 1 << 30
+
+	// maxMetadataBytes bounds the JSON metadata of a snapshot.
+	maxMetadataBytes = 1 << 20
+
+	// maxMultipartParts bounds the parts of one multipart snapshot response.
+	maxMultipartParts = 16
 )
 
 // ErrStatus is returned when the HTTP snapshot endpoint answers with a
@@ -77,16 +85,24 @@ func validateRef(ref string) ([]string, error) {
 }
 
 // refURL builds the endpoint of one snapshot from its validated ref.
-func (h *HTTPSnapshotStore) refURL(ref string) (string, error) {
+func (h *HTTPSnapshotStore) refURL(ref string) (string, []string, error) {
 	parts, err := validateRef(ref)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	escaped := make([]string, len(parts))
 	for i, p := range parts {
 		escaped[i] = url.PathEscape(p)
 	}
-	return strings.TrimRight(h.BaseURL, "/") + "/v1/snapshots/" + strings.Join(escaped, "/"), nil
+	return strings.TrimRight(h.BaseURL, "/") + "/v1/snapshots/" + strings.Join(escaped, "/"), parts, nil
+}
+
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return u.Redacted()
 }
 
 // A store's HTTP client also must not answer an authentication challenge:
@@ -95,12 +111,18 @@ func (h *HTTPSnapshotStore) refURL(ref string) (string, error) {
 // reaching a third party. See fetch.
 
 // fetch sends req and returns its response. A redirect to another origin,
-// or any redirect for a non-idempotent request, is reported rather than
-// followed, so the bearer token never leaves the store's origin.
+// scheme downgrade, or any redirect for a non-idempotent request, is reported
+// rather than followed, so the bearer token never leaves the store's origin.
 func (h *HTTPSnapshotStore) fetch(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Host == "" {
+		return nil, fmt.Errorf("resume: invalid snapshot store URL %q", redactURL(req.URL.String()))
+	}
 	client := *h.httpClient()
+	if client.Timeout <= 0 {
+		client.Timeout = DefaultSnapshotTimeout
+	}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if len(via) > 0 && (next.Method != http.MethodGet || next.URL.Host != via[0].URL.Host) {
+		if len(via) > 0 && (next.Method != http.MethodGet || next.URL.Scheme != via[0].URL.Scheme || next.URL.Host != via[0].URL.Host) {
 			return fmt.Errorf("resume: refusing to follow a redirect to %s", next.URL.Redacted())
 		}
 		if len(via) >= 10 {
@@ -122,6 +144,9 @@ func (h *HTTPSnapshotStore) Put(ctx context.Context, snap Snapshot, bundleBytes,
 	}
 	if len(bundleBytes) == 0 {
 		return "", errors.New("resume: empty git bundle")
+	}
+	if len(bundleBytes) > maxSnapshotBytes || len(dirtyPatch) > maxSnapshotBytes {
+		return "", fmt.Errorf("resume: snapshot part exceeds %d bytes", maxSnapshotBytes)
 	}
 	if snap.CreatedAt.IsZero() {
 		snap.CreatedAt = time.Now().UTC()
@@ -172,12 +197,12 @@ func (h *HTTPSnapshotStore) Put(ctx context.Context, snap Snapshot, bundleBytes,
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &ErrStatus{Method: http.MethodPost, Ref: endpoint, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+		return "", &ErrStatus{Method: http.MethodPost, Ref: redactURL(endpoint), StatusCode: resp.StatusCode, Body: secrets.Mask(strings.TrimSpace(string(raw)))}
 	}
 	var created struct {
 		Ref string `json:"ref"`
@@ -204,7 +229,7 @@ func (h *HTTPSnapshotStore) Put(ctx context.Context, snap Snapshot, bundleBytes,
 // dirty diff patch. A ref outside the store's namespace, or one that could
 // step outside it, is refused before any request is made.
 func (h *HTTPSnapshotStore) Get(ctx context.Context, ref string) (Snapshot, []byte, []byte, error) {
-	endpoint, err := h.refURL(ref)
+	endpoint, parts, err := h.refURL(ref)
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}
@@ -221,71 +246,155 @@ func (h *HTTPSnapshotStore) Get(ctx context.Context, ref string) (Snapshot, []by
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return Snapshot{}, nil, nil, ErrSnapshotNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return Snapshot{}, nil, nil, &ErrStatus{Method: http.MethodGet, Ref: ref, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
+		return Snapshot{}, nil, nil, &ErrStatus{Method: http.MethodGet, Ref: ref, StatusCode: resp.StatusCode, Body: secrets.Mask(strings.TrimSpace(string(raw)))}
 	}
-	return readSnapshotBody(resp)
+	return readSnapshotBody(resp, ref, parts, maxSnapshotBytes)
+}
+
+func readBounded(r io.Reader, limit int64, name string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("resume: snapshot %s exceeds %d bytes", name, limit)
+	}
+	return data, nil
+}
+
+func validateReturnedSnapshot(snap *Snapshot, ref string, refParts []string) error {
+	if snap.Ref == "" {
+		snap.Ref = ref
+	} else if snap.Ref != ref {
+		return fmt.Errorf("resume: snapshot metadata ref %q does not match %q", snap.Ref, ref)
+	}
+	if snap.WorkstreamID != "" && snap.WorkstreamID != refParts[0] {
+		return fmt.Errorf("resume: snapshot metadata workstream %q does not match %q", snap.WorkstreamID, refParts[0])
+	}
+	if snap.SessionID != "" && snap.SessionID != refParts[1] {
+		return fmt.Errorf("resume: snapshot metadata session %q does not match %q", snap.SessionID, refParts[1])
+	}
+	return nil
 }
 
 // readSnapshotBody reads the parts of a downloaded snapshot: form-data when
 // the server sends it, one JSON object otherwise, whose fields carry the
 // files base64-encoded.
-func readSnapshotBody(resp *http.Response) (Snapshot, []byte, []byte, error) {
+func readSnapshotBody(resp *http.Response, ref string, refParts []string, partLimit int64) (Snapshot, []byte, []byte, error) {
 	mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}
 	if !strings.HasPrefix(mediaType, "multipart/") {
+		jsonLimit := (2*partLimit*4)/3 + 4*maxMetadataBytes
+		lr := &io.LimitedReader{R: resp.Body, N: jsonLimit + 1}
 		var body struct {
 			Snapshot Snapshot `json:"snapshot"`
 			Bundle   []byte   `json:"bundle"`
 			Dirty    []byte   `json:"dirty,omitempty"`
 		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxSnapshotBytes)).Decode(&body); err != nil {
+		if err := json.NewDecoder(lr).Decode(&body); err != nil {
+			if lr.N == 0 {
+				return Snapshot{}, nil, nil, fmt.Errorf("resume: snapshot body exceeds %d bytes", jsonLimit)
+			}
 			return Snapshot{}, nil, nil, fmt.Errorf("resume: decode snapshot: %w", err)
 		}
 		if len(body.Bundle) == 0 {
 			return Snapshot{}, nil, nil, errors.New("resume: snapshot has no git bundle")
 		}
+		if int64(len(body.Bundle)) > partLimit || int64(len(body.Dirty)) > partLimit {
+			return Snapshot{}, nil, nil, fmt.Errorf("resume: snapshot part exceeds %d bytes", partLimit)
+		}
 		snap := body.Snapshot
-		if snap.Ref == "" {
-			snap.Ref = ""
+		if err := validateReturnedSnapshot(&snap, ref, refParts); err != nil {
+			return Snapshot{}, nil, nil, err
 		}
 		snap.HasDirtyDiff = len(body.Dirty) > 0
 		return snap, body.Bundle, body.Dirty, nil
 	}
-	mr := multipart.NewReader(resp.Body, params["boundary"])
+	bodyLimit := 2*partLimit + 4*maxMetadataBytes
+	lr := &io.LimitedReader{R: resp.Body, N: bodyLimit + 1}
+	mr := multipart.NewReader(lr, params["boundary"])
 	var snap Snapshot
 	var bundle, dirty []byte
-	for {
+	var seenMeta, seenBundle, seenDirty bool
+	for partCount := 0; ; partCount++ {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			if lr.N == 0 {
+				return Snapshot{}, nil, nil, fmt.Errorf("resume: multipart snapshot body exceeds %d bytes", bodyLimit)
+			}
 			return Snapshot{}, nil, nil, err
 		}
-		data, err := io.ReadAll(io.LimitReader(part, maxSnapshotBytes))
-		_ = part.Close()
-		if err != nil {
-			return Snapshot{}, nil, nil, err
+		if partCount >= maxMultipartParts {
+			_ = part.Close()
+			return Snapshot{}, nil, nil, fmt.Errorf("resume: multipart snapshot exceeds %d parts", maxMultipartParts)
 		}
-		switch part.FormName() {
+		name := part.FormName()
+		var data []byte
+		switch name {
 		case "metadata":
+			if seenMeta {
+				_ = part.Close()
+				return Snapshot{}, nil, nil, errors.New("resume: duplicate metadata part")
+			}
+			seenMeta = true
+			data, err = readBounded(part, maxMetadataBytes, "metadata")
+			_ = part.Close()
+			if err != nil {
+				return Snapshot{}, nil, nil, err
+			}
 			if err := json.Unmarshal(data, &snap); err != nil {
 				return Snapshot{}, nil, nil, fmt.Errorf("resume: decode snapshot metadata: %w", err)
 			}
 		case "bundle":
+			if seenBundle {
+				_ = part.Close()
+				return Snapshot{}, nil, nil, errors.New("resume: duplicate bundle part")
+			}
+			seenBundle = true
+			data, err = readBounded(part, partLimit, "bundle")
+			_ = part.Close()
+			if err != nil {
+				return Snapshot{}, nil, nil, err
+			}
 			bundle = data
 		case "dirty":
+			if seenDirty {
+				_ = part.Close()
+				return Snapshot{}, nil, nil, errors.New("resume: duplicate dirty part")
+			}
+			seenDirty = true
+			data, err = readBounded(part, partLimit, "dirty")
+			_ = part.Close()
+			if err != nil {
+				return Snapshot{}, nil, nil, err
+			}
 			dirty = data
+		default:
+			_, err = io.Copy(io.Discard, part)
+			_ = part.Close()
+			if err != nil {
+				return Snapshot{}, nil, nil, err
+			}
 		}
+	}
+	if lr.N == 0 {
+		return Snapshot{}, nil, nil, fmt.Errorf("resume: multipart snapshot body exceeds %d bytes", bodyLimit)
 	}
 	if len(bundle) == 0 {
 		return Snapshot{}, nil, nil, errors.New("resume: snapshot has no git bundle")
+	}
+	if err := validateReturnedSnapshot(&snap, ref, refParts); err != nil {
+		return Snapshot{}, nil, nil, err
 	}
 	snap.HasDirtyDiff = len(dirty) > 0
 	return snap, bundle, dirty, nil

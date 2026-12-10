@@ -80,6 +80,32 @@ func (s *FileSnapshotStore) resolveRef(ref string) (string, error) {
 	return filepath.Join(s.root, parts[0], parts[1], parts[2]), nil
 }
 
+func atomicWriteFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil { // #nosec G703 -- path validated by resolveRef
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName) // #nosec G703 -- temp file created in validated dir
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName) // #nosec G703 -- temp file created in validated dir
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil { // #nosec G703 -- temp file created in validated dir
+		_ = os.Remove(tmpName) // #nosec G703 -- temp file created in validated dir
+		return err
+	}
+	return os.Rename(tmpName, path) // #nosec G703 -- path validated by sessionDir/resolveRef
+}
+
 // Put stores a Git bundle, optional dirty diff patch, and JSON metadata.
 func (s *FileSnapshotStore) Put(_ context.Context, snap Snapshot, bundleBytes, dirtyPatch []byte) (string, error) {
 	if err := checkID("workstream_id", snap.WorkstreamID); err != nil {
@@ -106,11 +132,11 @@ func (s *FileSnapshotStore) Put(_ context.Context, snap Snapshot, bundleBytes, d
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "repo.bundle"), bundleBytes, 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(dir, "repo.bundle"), bundleBytes); err != nil {
 		return "", err
 	}
 	if len(dirtyPatch) > 0 {
-		if err := os.WriteFile(filepath.Join(dir, "dirty.patch"), dirtyPatch, 0o600); err != nil {
+		if err := atomicWriteFile(filepath.Join(dir, "dirty.patch"), dirtyPatch); err != nil {
 			return "", err
 		}
 	}
@@ -118,7 +144,7 @@ func (s *FileSnapshotStore) Put(_ context.Context, snap Snapshot, bundleBytes, d
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), meta, 0o600); err != nil { // #nosec G703 -- dir validated by resolveRef
+	if err := atomicWriteFile(filepath.Join(dir, "snapshot.json"), meta); err != nil {
 		return "", err
 	}
 	return ref, nil
@@ -313,6 +339,72 @@ type Result struct {
 	HandoffPrompt    string
 }
 
+var safeHeadSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+func validateGitRefArgs(ctx context.Context, dir string, snap Snapshot) error {
+	if snap.HeadSHA != "" && !safeHeadSHA.MatchString(snap.HeadSHA) {
+		return fmt.Errorf("resume: invalid head_sha %q", snap.HeadSHA)
+	}
+	if snap.Branch != "" && snap.Branch != "HEAD" {
+		if strings.HasPrefix(snap.Branch, "-") || strings.ContainsRune(snap.Branch, 0) {
+			return fmt.Errorf("resume: invalid branch %q", snap.Branch)
+		}
+		if _, err := runGit(ctx, dir, "check-ref-format", "refs/heads/"+snap.Branch); err != nil {
+			return fmt.Errorf("resume: invalid branch %q: %w", snap.Branch, err)
+		}
+	}
+	return nil
+}
+
+func validatePatchPath(p string) error {
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) || filepath.IsAbs(p) {
+		return fmt.Errorf("resume: unsafe patch path %q", p)
+	}
+	if len(p) >= 2 && p[1] == ':' {
+		return fmt.Errorf("resume: unsafe patch path %q", p)
+	}
+	for seg := range strings.FieldsFuncSeq(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == "." || seg == ".." || strings.EqualFold(seg, ".git") {
+			return fmt.Errorf("resume: unsafe patch path %q", p)
+		}
+	}
+	return nil
+}
+
+func validatePatch(ctx context.Context, repoDir, patchPath string) error {
+	out, err := runGit(ctx, repoDir, "apply", "--numstat", "-z", "--", patchPath)
+	if err != nil {
+		return err
+	}
+	tokens := bytes.Split(out, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		if len(tokens[i]) == 0 {
+			continue
+		}
+		parts := bytes.SplitN(tokens[i], []byte{'\t'}, 3)
+		if len(parts) != 3 {
+			return fmt.Errorf("resume: unexpected patch stat line %q", tokens[i])
+		}
+		if len(parts[2]) == 0 {
+			if i+2 >= len(tokens) {
+				return errors.New("resume: truncated rename in patch stat")
+			}
+			if err := validatePatchPath(string(tokens[i+1])); err != nil {
+				return err
+			}
+			if err := validatePatchPath(string(tokens[i+2])); err != nil {
+				return err
+			}
+			i += 2
+			continue
+		}
+		if err := validatePatchPath(string(parts[2])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Rehydrate restores the checkpointed workspace snapshot onto targetWorkspaceDir
 // on targetWorkerID and resumes via ACP session/load when both the original
 // session and target harness support it, or falls back to deterministic
@@ -321,6 +413,12 @@ type Result struct {
 func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, targetWorkerID, snapshotRef, targetWorkspaceDir string, driver HarnessDriver) (Result, error) {
 	if driver == nil {
 		return Result{}, errors.New("resume: harness driver is required")
+	}
+	if err := checkID("workstream_id", workstreamID); err != nil {
+		return Result{}, err
+	}
+	if err := checkID("session_id", sessionID); err != nil {
+		return Result{}, err
 	}
 	sess, err := transcripts.Load(ctx, workstreamID, sessionID)
 	if err != nil {
@@ -333,12 +431,27 @@ func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots Snap
 	if ref == "" {
 		return Result{}, errors.New("resume: session has no workspace snapshot checkpoint")
 	}
+	parts, err := validateRef(ref)
+	if err != nil {
+		return Result{}, err
+	}
+	if parts[0] != workstreamID || parts[1] != sessionID {
+		return Result{}, fmt.Errorf("resume: snapshot ref %q is outside %s/%s", ref, workstreamID, sessionID)
+	}
 	snap, bundleBytes, dirtyPatch, err := snapshots.Get(ctx, ref)
 	if err != nil {
 		return Result{}, err
 	}
 	if snap.Ref == "" {
 		snap.Ref = ref
+	} else if snap.Ref != ref {
+		return Result{}, fmt.Errorf("resume: snapshot ref %q does not match requested %q", snap.Ref, ref)
+	}
+	if snap.WorkstreamID != "" && snap.WorkstreamID != workstreamID {
+		return Result{}, fmt.Errorf("resume: snapshot workstream %q does not match %q", snap.WorkstreamID, workstreamID)
+	}
+	if snap.SessionID != "" && snap.SessionID != sessionID {
+		return Result{}, fmt.Errorf("resume: snapshot session %q does not match %q", snap.SessionID, sessionID)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "acp-rehydrate-*")
@@ -347,6 +460,10 @@ func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots Snap
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
+	if err := validateGitRefArgs(ctx, tmpDir, snap); err != nil {
+		return Result{}, err
+	}
+
 	bundlePath := filepath.Join(tmpDir, "repo.bundle")
 	if err := os.WriteFile(bundlePath, bundleBytes, 0o600); err != nil {
 		return Result{}, err
@@ -354,17 +471,31 @@ func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots Snap
 	if err := os.MkdirAll(filepath.Dir(targetWorkspaceDir), 0o700); err != nil {
 		return Result{}, err
 	}
-	if _, err := runGit(ctx, tmpDir, "clone", bundlePath, targetWorkspaceDir); err != nil {
+	if _, err := runGit(ctx, tmpDir, "clone", "--", bundlePath, targetWorkspaceDir); err != nil {
 		return Result{}, err
 	}
 	if snap.Branch != "" && snap.Branch != "HEAD" {
 		if _, err := runGit(ctx, targetWorkspaceDir, "checkout", snap.Branch); err != nil {
+			if snap.HeadSHA == "" {
+				return Result{}, err
+			}
 			if _, err2 := runGit(ctx, targetWorkspaceDir, "checkout", "-B", snap.Branch, snap.HeadSHA); err2 != nil {
 				return Result{}, err2
 			}
 		}
+		if snap.HeadSHA != "" {
+			headOut, err := runGit(ctx, targetWorkspaceDir, "rev-parse", "HEAD")
+			if err != nil {
+				return Result{}, err
+			}
+			if strings.TrimSpace(string(headOut)) != snap.HeadSHA {
+				if _, err := runGit(ctx, targetWorkspaceDir, "checkout", "-B", snap.Branch, snap.HeadSHA); err != nil {
+					return Result{}, err
+				}
+			}
+		}
 	} else if snap.HeadSHA != "" {
-		if _, err := runGit(ctx, targetWorkspaceDir, "checkout", snap.HeadSHA); err != nil {
+		if _, err := runGit(ctx, targetWorkspaceDir, "checkout", "--detach", snap.HeadSHA); err != nil {
 			return Result{}, err
 		}
 	}
@@ -373,7 +504,10 @@ func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots Snap
 		if err := os.WriteFile(patchPath, dirtyPatch, 0o600); err != nil {
 			return Result{}, err
 		}
-		if _, err := runGit(ctx, targetWorkspaceDir, "apply", "--whitespace=nowarn", patchPath); err != nil {
+		if err := validatePatch(ctx, targetWorkspaceDir, patchPath); err != nil {
+			return Result{}, err
+		}
+		if _, err := runGit(ctx, targetWorkspaceDir, "apply", "--whitespace=nowarn", "--", patchPath); err != nil {
 			return Result{}, err
 		}
 	}

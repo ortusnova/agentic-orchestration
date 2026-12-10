@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 )
 
 func TestFileStoreRoundTripAndDeterministicHandoff(t *testing.T) {
@@ -203,5 +205,52 @@ func TestHTTPStoreRoundTrip(t *testing.T) {
 	list, err := client.ListByWorkstream(ctx, "ws-http")
 	if err != nil || len(list) != 1 {
 		t.Fatalf("HTTPStore list = %+v err=%v", list, err)
+	}
+}
+
+func TestHTTPStore_RefusesRedirectsAndBoundsResponses(t *testing.T) {
+	const token = "transcript-secret-token"
+	secrets.Add("test-transcript-token", token)
+
+	var leaked bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leaked = true
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	store := &HTTPStore{BaseURL: redirector.URL, Token: token, Client: redirector.Client()}
+	if _, err := store.Load(context.Background(), "ws", "sess"); err == nil {
+		t.Fatal("Load followed a cross-origin redirect")
+	}
+	if leaked {
+		t.Fatal("Authorization reached redirect target")
+	}
+
+	// Empty Append is a no-op without hitting the wire.
+	if err := store.Append(context.Background(), "ws", "sess"); err != nil {
+		t.Fatalf("empty Append returned error: %v", err)
+	}
+
+	// Error response masks registered secrets and redacts URL userinfo.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad token: "+token, http.StatusBadRequest)
+	}))
+	defer errSrv.Close()
+	withUser := strings.Replace(errSrv.URL, "http://", "http://user:pwsecret@", 1)
+	errStore := &HTTPStore{BaseURL: withUser, Token: token, Client: errSrv.Client()}
+	_, err := errStore.Load(context.Background(), "ws", "sess")
+	if err == nil {
+		t.Fatal("expected HTTP 400 error")
+	}
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "pwsecret") {
+		t.Fatalf("error leaked credentials: %v", err)
 	}
 }

@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 )
 
 // SchemaVersion identifies the canonical transcript wire and storage format.
@@ -407,11 +409,25 @@ type HTTPStore struct {
 	Client  *http.Client
 }
 
+const (
+	defaultHTTPTimeout    = 30 * time.Second
+	maxHTTPResponseBytes  = 16 << 20
+	maxHTTPErrorBodyBytes = 1 << 20
+)
+
 func (h *HTTPStore) httpClient() *http.Client {
 	if h.Client != nil {
 		return h.Client
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: defaultHTTPTimeout}
+}
+
+func redactEndpoint(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return u.Redacted()
 }
 
 func (h *HTTPStore) sessionURL(workstreamID, sessionID, suffix string) (string, error) {
@@ -426,6 +442,10 @@ func (h *HTTPStore) sessionURL(workstreamID, sessionID, suffix string) (string, 
 }
 
 func (h *HTTPStore) do(ctx context.Context, method, endpoint string, body any, out any) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("transcript: invalid endpoint URL %q", redactEndpoint(endpoint))
+	}
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -444,20 +464,38 @@ func (h *HTTPStore) do(ctx context.Context, method, endpoint string, body any, o
 	if h.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.Token)
 	}
-	resp, err := h.httpClient().Do(req)
+	client := *h.httpClient()
+	if client.Timeout <= 0 {
+		client.Timeout = defaultHTTPTimeout
+	}
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) > 0 && (next.Method != http.MethodGet || next.URL.Scheme != via[0].URL.Scheme || next.URL.Host != via[0].URL.Host) {
+			return fmt.Errorf("transcript: refusing to follow a redirect to %s", next.URL.Redacted())
+		}
+		if len(via) >= 10 {
+			return errors.New("transcript: stopped after 10 redirects")
+		}
+		return nil
+	}
+	resp, err := client.Do(req) //nolint:gosec // the operator names the transcript store URL
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return ErrNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("transcript: %s %s: HTTP %d: %s", method, endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+		return fmt.Errorf("transcript: %s %s: HTTP %d: %s", method, redactEndpoint(endpoint), resp.StatusCode, secrets.Mask(strings.TrimSpace(string(raw))))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxHTTPResponseBytes {
+		return fmt.Errorf("transcript: response from %s %s exceeds %d bytes", method, redactEndpoint(endpoint), maxHTTPResponseBytes)
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)
@@ -479,6 +517,9 @@ func (h *HTTPStore) Append(ctx context.Context, workstreamID, sessionID string, 
 	u, err := h.sessionURL(workstreamID, sessionID, "/events")
 	if err != nil {
 		return err
+	}
+	if len(events) == 0 {
+		return nil
 	}
 	return h.do(ctx, http.MethodPost, u, map[string]any{"events": events}, nil)
 }

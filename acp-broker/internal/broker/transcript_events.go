@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
@@ -22,6 +23,9 @@ const clipText = 200
 // assistant message chunk, a tool call, or the result of one. It only
 // records; the relay above it is unaffected.
 func (b *Broker) noteUpdate(update json.RawMessage) {
+	if b.cfg.Journal == nil {
+		return
+	}
 	var u struct {
 		Kind       string `json:"sessionUpdate"`
 		ToolCallID string `json:"toolCallId"`
@@ -40,7 +44,7 @@ func (b *Broker) noteUpdate(update json.RawMessage) {
 		if u.Content.Type != "text" || strings.TrimSpace(u.Content.Text) == "" {
 			return
 		}
-		b.cfg.Journal.record(transcript.Event{Kind: transcript.KindAssistant, Summary: clip(u.Content.Text)})
+		b.cfg.Journal.record(transcript.Event{Kind: transcript.KindAssistant, Summary: clip(secrets.Mask(u.Content.Text))})
 	case updateToolCall:
 		if u.ToolCallID == "" {
 			return
@@ -48,13 +52,19 @@ func (b *Broker) noteUpdate(update json.RawMessage) {
 		if u.Title != "" {
 			b.toolCalls[u.ToolCallID] = u.Title
 		}
-		summary := fmt.Sprintf("tool %s: %s", u.ToolCallID, clip(u.Title))
+		maskedID := secrets.Mask(u.ToolCallID)
+		maskedTitle := secrets.Mask(u.Title)
+		maskedStatus := secrets.Mask(u.Status)
+		summary := fmt.Sprintf("tool %s: %s", maskedID, clip(maskedTitle))
 		b.cfg.Journal.record(transcript.Event{
 			Kind: transcript.KindToolCall, Summary: strings.TrimRight(summary, ": "),
-			Payload: toolPayload(u.ToolCallID, u.Title, u.Status),
+			Payload: toolPayload(maskedID, maskedTitle, maskedStatus),
 		})
 		b.noteToolResult(u.ToolCallID, u.Status)
 	case updateToolCallUpdate:
+		if u.ToolCallID != "" && u.Title != "" {
+			b.toolCalls[u.ToolCallID] = u.Title
+		}
 		b.noteToolResult(u.ToolCallID, u.Status)
 	}
 }
@@ -67,13 +77,16 @@ func (b *Broker) noteToolResult(id, status string) {
 	}
 	title := b.toolCalls[id]
 	delete(b.toolCalls, id)
-	summary := fmt.Sprintf("tool %s %s", id, status)
-	if title != "" {
-		summary = fmt.Sprintf("tool %s: %s", id, clip(title))
+	maskedID := secrets.Mask(id)
+	maskedTitle := secrets.Mask(title)
+	maskedStatus := secrets.Mask(status)
+	summary := fmt.Sprintf("tool %s %s", maskedID, maskedStatus)
+	if maskedTitle != "" {
+		summary = fmt.Sprintf("tool %s: %s", maskedID, clip(maskedTitle))
 	}
 	b.cfg.Journal.record(transcript.Event{
 		Kind: transcript.KindToolResult, Summary: summary,
-		Payload: toolPayload(id, title, status),
+		Payload: toolPayload(maskedID, maskedTitle, maskedStatus),
 	})
 }
 
