@@ -20,6 +20,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/agentproc"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/registry"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sortieclient"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
@@ -45,6 +46,11 @@ type brokerFlags struct {
 	otlpEndpoint, otlpHeadersFile string
 	telemetryContent              bool
 	telemetryContentMax           int
+
+	transcriptStore, snapshotStore                 string
+	resumeWorkstream, resumeSession, resumeWorker  string
+	resumeHarness, resumeSnapshot, resumeTokenFile string
+	resumeClientCert, resumeClientKey, resumeCA    string
 }
 
 func parseBrokerFlags(args []string) (brokerFlags, []string, error) {
@@ -68,6 +74,17 @@ func parseBrokerFlags(args []string) (brokerFlags, []string, error) {
 	fs.StringVar(&f.otlpHeadersFile, "otlp-headers-file", "", "file of \"Name: value\" lines sent as headers with every export, such as credentials for the collector")
 	fs.BoolVar(&f.telemetryContent, "telemetry-content", false, "also export prompt text, agent messages, and tool input and output, masked and cut to -telemetry-content-max")
 	fs.IntVar(&f.telemetryContentMax, "telemetry-content-max", telemetry.DefaultContentMax, "bytes of each transcript value exported with -telemetry-content")
+	fs.StringVar(&f.transcriptStore, "transcript-store", "", "directory or http(s) URL of the central canonical transcript store, so the session can resume on another host (default: no transcript)")
+	fs.StringVar(&f.snapshotStore, "snapshot-store", "", "directory or http(s) URL of the workspace snapshot store holding Git bundles and dirty diffs (default: no checkpoints)")
+	fs.StringVar(&f.resumeWorkstream, "resume-workstream", "", "workstream.id transcripts and snapshots are keyed by")
+	fs.StringVar(&f.resumeSession, "resume-session", "", "session.id transcripts and snapshots are keyed by (default: "+DefaultResumeSessionID+")")
+	fs.StringVar(&f.resumeWorker, "resume-worker", "", "ID of this worker host in checkpoints and session metadata (default: the host name)")
+	fs.StringVar(&f.resumeHarness, "resume-harness", "", "how another host rehydrates the session: "+resume.ModeSessionLoad+", when the agent loads it under the same ID, or "+resume.ModeHandoffReplay+" (default: "+DefaultResumeHarness+")")
+	fs.StringVar(&f.resumeSnapshot, "resume-snapshot", "", "WORKSTREAM/SESSION/SNAPSHOT to restore into the workspace before relaying, for a cross-host resume")
+	fs.StringVar(&f.resumeTokenFile, "resume-token-file", "", "file holding the bearer token the central stores require; required for an http(s) store")
+	fs.StringVar(&f.resumeClientCert, "resume-client-cert", "", "client certificate the central stores are reached with, for mTLS")
+	fs.StringVar(&f.resumeClientKey, "resume-client-key", "", "key of -resume-client-cert")
+	fs.StringVar(&f.resumeCA, "resume-ca", "", "PEM file of extra certificate authorities the central stores' certificates chain to")
 	if err := fs.Parse(args); err != nil {
 		return f, nil, err
 	}
@@ -130,6 +147,23 @@ func runBroker(args []string) int {
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	// The final checkpoint below waits for no signal: a second one ends a
+	// broker that a store keeps waiting. stop therefore runs after it,
+	// though this defer is registered first.
+	var (
+		interrupted bool
+		resumption  *sessionResumption
+	)
+	defer func() {
+		if interrupted {
+			stop()
+		}
+	}()
+	defer func() {
+		if resumption != nil {
+			resumption.close(interrupted)
+		}
+	}()
 	defer stop()
 
 	var ln net.Listener
@@ -140,6 +174,23 @@ func runBroker(args []string) int {
 			return 1
 		}
 		defer ln.Close() //nolint:errcheck // closing the listener only stops accepting viewers
+	}
+
+	// The transcript and snapshot stores are optional. Without them the
+	// broker relays exactly as it always has.
+	resumeCfg, err := resumeFromFlags(f, workspaceDir())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "acp-broker:", err)
+		return 2
+	}
+	if resumeCfg != nil && !passThrough {
+		openCtx, cancelOpen := context.WithTimeout(context.Background(), resumeBound)
+		resumption, err = openResumption(openCtx, resumeCfg, logger)
+		cancelOpen()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "acp-broker:", err)
+			return 1
+		}
 	}
 
 	var sortie *sortieclient.Client
@@ -183,20 +234,13 @@ func runBroker(args []string) int {
 	if sortie != nil {
 		supervisor = sortieSupervisor{sortie}
 	}
-	b := broker.New(broker.Config{
-		Supervisor: supervisor,
-		DriverIn:   os.Stdin,
-		DriverOut:  os.Stdout,
-		AgentIn:    agent.Stdin,
-		AgentOut:   agent.Stdout,
-		Logger:     logger,
-		OnSession: func(info broker.SessionInfo) {
-			select {
-			case records <- info:
-			default:
-			}
-		},
-
+	bCfg := broker.Config{
+		Supervisor:    supervisor,
+		DriverIn:      os.Stdin,
+		DriverOut:     os.Stdout,
+		AgentIn:       agent.Stdin,
+		AgentOut:      agent.Stdout,
+		Logger:        logger,
 		PassThrough:   passThrough,
 		EscalateAfter: f.escalateAfter,
 		AnswerTimeout: f.permTimeout,
@@ -205,7 +249,19 @@ func runBroker(args []string) int {
 		ReplayEvents:  f.replayEvents,
 		ReplayBytes:   f.replayBytes,
 		Telemetry:     recorder,
-	})
+		OnSession: func(info broker.SessionInfo) {
+			select {
+			case records <- info:
+			default:
+			}
+		},
+	}
+	if resumption != nil {
+		bCfg.Journal = resumption.journal
+		bCfg.SupportsSessionLoad = resumeCfg.harness == resume.ModeSessionLoad
+		bCfg.ReplayPrompt = resumption.harness.handoffPrompt()
+	}
+	b := broker.New(bCfg)
 
 	if !passThrough {
 		go func() { _ = transport.ServeUnix(ln, b) }()
@@ -248,9 +304,39 @@ func runBroker(args []string) int {
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		logger.Warn("broker stopped", slog.Any("error", runErr))
 	}
+	interrupted = errors.Is(runErr, context.Canceled)
 	code := agent.wait()
 	logger.Info("agent exited", slog.Int("exit_code", code))
 	return code
+}
+
+// handoffPrompt is the restored session's canonical handoff, empty when the
+// session was not replayed on this host.
+func (o *sessionResumption) handoffPrompt() string {
+	if o == nil || o.restore == nil {
+		return ""
+	}
+	return o.restore.HandoffPrompt
+}
+
+// close takes the interrupted final checkpoint and stops the journal.
+func (o *sessionResumption) close(interrupted bool) {
+	if o == nil || o.journal == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), resumeBound)
+	defer cancel()
+	o.journal.Close(closeCtx, interrupted)
+}
+
+// workspaceDir is where the agent runs: the directory a checkpoint captures
+// and a restore fills.
+func workspaceDir() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	return cwd
 }
 
 // keepRecord rewrites the registry record as the session ID and the agent

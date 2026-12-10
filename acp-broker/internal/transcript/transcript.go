@@ -36,6 +36,11 @@ const (
 	KindDecision   = "decision"
 	KindCheckpoint = "checkpoint"
 	KindStop       = "stop"
+
+	// KindCheckpointInterrupted records the workspace checkpoint taken
+	// when the session stops on a signal rather than finishing, so a
+	// reader can tell a graceful interrupt from a turn boundary.
+	KindCheckpointInterrupted = "checkpoint_interrupted"
 )
 
 // ErrNotFound is returned when no transcript exists for the given keys.

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
 // Config wires a broker to its three parties.
@@ -71,6 +72,21 @@ type Config struct {
 	// nothing.
 	Telemetry *telemetry.Recorder
 
+	// Journal persists the session's canonical transcript and workspace
+	// checkpoints to central storage for cross-host resumption. Nil
+	// journals nothing.
+	Journal *Journal
+
+	// SupportsSessionLoad reports that the harness can resume this
+	// session on another host under the same ID, as -resume-harness does:
+	// it decides supports_session_load in the transcript metadata.
+	SupportsSessionLoad bool
+
+	// ReplayPrompt is the canonical handoff context the broker sends as
+	// the first prompt of a fresh session, for a driver that resumed the
+	// session on this host without session/load. Empty sends none.
+	ReplayPrompt string
+
 	Logger *slog.Logger
 }
 
@@ -91,6 +107,11 @@ type SessionInfo struct {
 	SessionID    string
 	AgentName    string
 	AgentVersion string
+
+	// SupportsSessionLoad reports whether the agent loaded this session
+	// with session/load or adopted an ID the driver supplied to
+	// session/new, so another host can load it under the same ID.
+	SupportsSessionLoad bool
 
 	// Model is the session's current model as the agent reports it in its
 	// session configuration, empty when it reports none.
@@ -178,6 +199,11 @@ type Broker struct {
 	log    *slog.Logger
 	events chan event
 
+	// replayPrompt is the canonical handoff context a driver that resumed
+	// the session on this host starts with, empty when none was restored.
+	// Run sets it from Config before the loop starts.
+	replayPrompt string
+
 	// done is closed when Run returns, so a post from a transport or a
 	// timer never blocks on a loop that is gone.
 	done     chan struct{}
@@ -252,6 +278,16 @@ type Broker struct {
 	agentName, agentVersion string
 	model                   string
 
+	// sessionLoad and stableSession report how the driver opened the
+	// session, so the journal knows whether its ID survives onto another
+	// host.
+	stableSession bool
+	sessionLoad   bool
+
+	// toolCalls maps the ID of each running tool call to its title, so the
+	// transcript can name the call its result completes.
+	toolCalls map[string]string
+
 	evlog *eventLog
 }
 
@@ -310,6 +346,7 @@ func New(cfg Config) *Broker {
 		ownPending:    map[string]string{},
 		permissions:   map[string]*pendingPermission{},
 		viewers:       map[*Viewer]struct{}{},
+		toolCalls:     map[string]string{},
 		evlog:         newEventLog(cfg.ReplayEvents, cfg.ReplayBytes),
 	}
 }
@@ -332,6 +369,10 @@ func (b *Broker) Run(ctx context.Context) error {
 	defer b.doneOnce.Do(func() { close(b.done) })
 	// Turns still open when the broker stops end as unfinished.
 	defer b.cfg.Telemetry.Stop()
+	// The journal records the session, and stays open past the loop so a
+	// final checkpoint can name the turn that ended it.
+	b.replayPrompt = b.cfg.ReplayPrompt
+	b.cfg.Journal.Start()
 	go b.readLines(b.cfg.DriverIn, evDriverLine, evDriverClosed)
 	go b.readLines(b.cfg.AgentOut, evAgentLine, evAgentClosed)
 
@@ -353,11 +394,13 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			_ = agentIn.Close()
 			b.closeViewers()
+			b.checkpoint(transcript.KindCheckpointInterrupted)
 			return ctx.Err()
 		case ev := <-b.events:
 			if ev.kind == evAgentClosed {
 				b.log.Info("agent closed its output", slog.Any("error", ev.err))
 				b.closeViewers()
+				b.checkpoint(transcript.KindCheckpoint)
 				return nil
 			}
 			if ev.kind == evDriverClosed {
@@ -376,6 +419,62 @@ func (b *Broker) Run(ctx context.Context) error {
 			b.syncInfo()
 		}
 	}
+}
+
+// checkpoint asks the journal for a workspace checkpoint of kind, which it
+// takes beside the loop. Without a journal it does nothing.
+func (b *Broker) checkpoint(kind string) {
+	if b.cfg.Journal == nil {
+		return
+	}
+	b.cfg.Journal.Checkpoint(kind, nil)
+}
+
+// sessionOpened records how the driver opened the session, so the journal
+// knows whether its ID survives onto another host.
+func (b *Broker) sessionOpened(method string) {
+	b.stableSession = true
+	b.sessionLoad = method == methodSessionLoad
+	if b.sessionLoad && b.replayPrompt != "" {
+		// The agent loaded the session under its own ID: the canonical
+		// transcript is its context, and no fresh prompt is needed.
+		b.replayPrompt = ""
+	}
+}
+
+// replay reports whether the driver's next session/prompt carries the
+// canonical handoff context: the driver started a fresh session in place of
+// the resumed one, which the agent did not load under its own ID.
+func (b *Broker) replay() bool {
+	return b.replayPrompt != "" && b.stableSession && !b.sessionLoad
+}
+
+// withHandoff returns the session/prompt line with the canonical handoff
+// context prepended to its prompt blocks, so the agent starts with the
+// prior transcript, decisions, and workspace diff. A line the broker cannot
+// decode is returned unchanged.
+func (b *Broker) withHandoff(line []byte) []byte {
+	var m message
+	if err := json.Unmarshal(line, &m); err != nil || m.Method != methodSessionPrompt {
+		return line
+	}
+	var p struct {
+		SessionID string            `json:"sessionId"`
+		Prompt    []json.RawMessage `json:"prompt"`
+	}
+	if err := json.Unmarshal(m.Params, &p); err != nil {
+		return line
+	}
+	handoff, _ := json.Marshal(map[string]string{"type": "text", "text": b.replayPrompt})
+	params := map[string]any{"sessionId": p.SessionID, "prompt": append([]json.RawMessage{handoff}, p.Prompt...)}
+	if b.cfg.Journal != nil {
+		b.cfg.Journal.recordPrompt([]string{b.replayPrompt})
+	}
+	if raw, err := json.Marshal(params); err == nil {
+		m.Params = raw
+		return encode(m)
+	}
+	return line
 }
 
 // handle applies one event on the loop.
@@ -532,10 +631,19 @@ func (b *Broker) fromDriver(line []byte, toDriver, toAgent func([]byte)) {
 		if m.Method == methodSessionPrompt {
 			b.activePrompt = m.idKey()
 			b.cfg.Telemetry.TurnStarted(driverTurnKey(m.idKey()), telemetry.OriginDriver, m.Params, 0)
+			b.cfg.Journal.recordPrompt(promptBlocks(m.Params))
+			// A session the driver started fresh in place of a resumed one
+			// carries the canonical handoff context first.
+			if b.replay() {
+				line = b.withHandoff(line)
+			}
 			b.broadcast(b.stateEvent())
 		}
 		if m.Method == methodSessionLoad {
 			b.sessionID = sessionIDFrom(m.Params)
+		}
+		if m.Method == methodSessionNew || m.Method == methodSessionLoad {
+			b.sessionOpened(m.Method)
 		}
 		toAgent(line)
 	case m.isNotification() && m.Method == methodSessionCancel:
@@ -581,6 +689,8 @@ func (b *Broker) fromAgent(line []byte, toDriver func([]byte)) {
 			switch op {
 			case opPrompt, opSteerTurn:
 				b.cfg.Telemetry.TurnEnded(ownTurnKey(key), m.Result, m.Error)
+				b.cfg.Journal.recordStop(m.Result)
+				b.checkpoint(transcript.KindCheckpoint)
 			case opSteer:
 				b.cfg.Telemetry.SteerAnswered(len(b.nativeBatch), m.Result, m.Error)
 			}
@@ -600,12 +710,17 @@ func (b *Broker) fromAgent(line []byte, toDriver func([]byte)) {
 		case methodSessionNew:
 			if id := sessionIDFrom(m.Result); id != "" {
 				b.sessionID = id
+				if !b.sessionLoad {
+					b.sessionOpened(methodSessionNew)
+				}
 			}
 			b.noteModel(m.Result)
 		case methodSessionLoad, methodSetConfigOption:
 			b.noteModel(m.Result)
 		case methodSessionPrompt:
 			b.cfg.Telemetry.TurnEnded(driverTurnKey(key), m.Result, m.Error)
+			b.cfg.Journal.recordStop(m.Result)
+			b.checkpoint(transcript.KindCheckpoint)
 			if key == b.activePrompt {
 				b.activePrompt = ""
 				cancelledByDriver := key == b.driverCancelled
@@ -637,6 +752,7 @@ func (b *Broker) fromAgent(line []byte, toDriver func([]byte)) {
 				b.noteModel(p.Update)
 			}
 			b.cfg.Telemetry.Update(p.Update)
+			b.noteUpdate(p.Update)
 		}
 		b.broadcast(Event{Type: "update", Update: m.Params})
 		if b.driverTurnOpen() {
@@ -786,6 +902,7 @@ func (b *Broker) onCommand(ev event, toDriver, toAgent func([]byte)) {
 		}
 		// A steer is never refused for the session's state: it joins the
 		// queue and lands as soon as the session can take it.
+		b.cfg.Journal.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(cmd.Text), Payload: promptPayload([]string{cmd.Text})})
 		b.steers = append(b.steers, cmd.Text)
 		b.deliverSteers(toAgent)
 		b.broadcast(b.stateEvent())
@@ -818,6 +935,7 @@ func (b *Broker) onCommand(ev event, toDriver, toAgent func([]byte)) {
 			fail("a human turn is already running")
 			return
 		}
+		b.cfg.Journal.recordPrompt([]string{cmd.Text})
 		b.sendPrompt(cmd.Op, []string{cmd.Text}, toAgent)
 
 	case "permit":
@@ -990,7 +1108,11 @@ func (b *Broker) releaseDriver(toDriver, toAgent func([]byte)) {
 		b.driverPending[q.idKey()] = q.Method
 		b.activePrompt = q.idKey()
 		b.cfg.Telemetry.TurnStarted(driverTurnKey(q.idKey()), telemetry.OriginDriver, q.Params, 0)
-		toAgent(encode(*q))
+		out := encode(*q)
+		if b.replay() {
+			out = b.withHandoff(out)
+		}
+		toAgent(out)
 		changed = true
 	}
 	if changed {
@@ -1118,9 +1240,18 @@ func sessionIDFrom(raw json.RawMessage) string {
 
 // syncInfo reports newly learned session information.
 func (b *Broker) syncInfo() {
-	info := SessionInfo{SessionID: b.sessionID, AgentName: b.agentName, AgentVersion: b.agentVersion, Model: b.model}
+	supportsLoad := b.stableSession && (b.cfg.SupportsSessionLoad || b.sessionLoad)
+	info := SessionInfo{
+		SessionID: b.sessionID, AgentName: b.agentName, AgentVersion: b.agentVersion,
+		SupportsSessionLoad: supportsLoad, Model: b.model,
+	}
 	if info == b.info {
 		return
+	}
+	// The journal is told whenever the agent or the resume mode becomes
+	// known, so the metadata another host reads is already accurate.
+	if info.SessionID != "" && (info.SupportsSessionLoad != b.info.SupportsSessionLoad || b.info.SessionID == "" || info.AgentName != b.info.AgentName) {
+		b.cfg.Journal.sessionOpened(info)
 	}
 	b.info = info
 	b.cfg.Telemetry.SetSession(info.SessionID, info.AgentName, info.AgentVersion)

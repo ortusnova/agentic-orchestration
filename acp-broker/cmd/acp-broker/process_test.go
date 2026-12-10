@@ -18,10 +18,14 @@ import (
 	"time"
 )
 
-// The test binary plays two more roles, chosen before any test runs: the
-// broker itself when ACP_BROKER_TEST_ROLE is "broker", and a fake agent
-// when its first argument is "fake-agent".
+// The test binary plays more roles, chosen before any test runs: the
+// broker itself when ACP_BROKER_TEST_ROLE is "broker", a fake agent that
+// replays one prompt when its first argument is "fake-agent-replay", and
+// otherwise a fake agent when its first argument is "fake-agent".
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "fake-agent-replay" {
+		os.Exit(fakeAgentReplay(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "fake-agent" {
 		os.Exit(fakeAgent(os.Args[2:]))
 	}
@@ -29,6 +33,60 @@ func TestMain(m *testing.M) {
 		os.Exit(run(os.Args[1:]))
 	}
 	os.Exit(m.Run())
+}
+
+// fakeAgentReplay speaks ACP far enough for a turn: it records every line
+// it reads to the file args[0], answers every prompt by echoing its first
+// text block back as an agent message, and on end of input writes
+// "stdin-closed" to the record.
+func fakeAgentReplay(args []string) int {
+	record, err := os.OpenFile(args[0], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return 90
+	}
+	defer record.Close() //nolint:errcheck // test fixture
+	r := bufio.NewReader(os.Stdin)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			_, _ = record.Write(line)
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params struct {
+					SessionID string `json:"sessionId"`
+					Prompt    []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(line, &msg)
+			switch msg.Method {
+			case "initialize":
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-replay","version":"1.0.0"}}}`+"\n", msg.ID)
+			case "session/new", "session/load":
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-fake"}}`+"\n", msg.ID)
+			case "session/prompt":
+				echo := ""
+				if len(msg.Params.Prompt) > 0 {
+					echo = msg.Params.Prompt[0].Text
+				}
+				update, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0", "method": "session/update",
+					"params": map[string]any{"sessionId": msg.Params.SessionID, "update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": echo},
+					}},
+				})
+				_, _ = os.Stdout.Write(append(update, '\n'))
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", msg.ID)
+			}
+		}
+		if err != nil {
+			_, _ = record.WriteString("stdin-closed\n")
+			return 0
+		}
+	}
 }
 
 // fakeAgent records every line it reads to the file args[0], answers a

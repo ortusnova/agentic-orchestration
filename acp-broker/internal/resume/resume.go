@@ -73,14 +73,9 @@ func NewFileSnapshotStore(dir string) (*FileSnapshotStore, error) {
 }
 
 func (s *FileSnapshotStore) resolveRef(ref string) (string, error) {
-	parts := strings.Split(ref, "/")
-	if len(parts) != 3 {
-		return "", fmt.Errorf("resume: invalid snapshot ref %q", ref)
-	}
-	for i, p := range parts {
-		if err := checkID(fmt.Sprintf("ref[%d]", i), p); err != nil {
-			return "", err
-		}
+	parts, err := validateRef(ref)
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(s.root, parts[0], parts[1], parts[2]), nil
 }
@@ -92,6 +87,9 @@ func (s *FileSnapshotStore) Put(_ context.Context, snap Snapshot, bundleBytes, d
 	}
 	if err := checkID("session_id", snap.SessionID); err != nil {
 		return "", err
+	}
+	if len(bundleBytes) == 0 {
+		return "", errors.New("resume: empty git bundle")
 	}
 	if snap.CreatedAt.IsZero() {
 		snap.CreatedAt = time.Now().UTC()
@@ -132,7 +130,7 @@ func (s *FileSnapshotStore) Get(_ context.Context, ref string) (Snapshot, []byte
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}
-	rawMeta, err := os.ReadFile(filepath.Join(dir, "snapshot.json")) // #nosec G304 -- validated ref segments
+	rawMeta, err := os.ReadFile(filepath.Join(dir, "snapshot.json")) // #nosec G304,G703 -- validated ref segments
 	if errors.Is(err, os.ErrNotExist) {
 		return Snapshot{}, nil, nil, ErrSnapshotNotFound
 	}
@@ -143,13 +141,13 @@ func (s *FileSnapshotStore) Get(_ context.Context, ref string) (Snapshot, []byte
 	if err := json.Unmarshal(rawMeta, &snap); err != nil {
 		return Snapshot{}, nil, nil, err
 	}
-	bundleBytes, err := os.ReadFile(filepath.Join(dir, "repo.bundle")) // #nosec G304 -- validated ref segments
+	bundleBytes, err := os.ReadFile(filepath.Join(dir, "repo.bundle")) // #nosec G304,G703 -- validated ref segments
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}
 	var dirtyPatch []byte
 	if snap.HasDirtyDiff {
-		dirtyPatch, err = os.ReadFile(filepath.Join(dir, "dirty.patch")) // #nosec G304 -- validated ref segments
+		dirtyPatch, err = os.ReadFile(filepath.Join(dir, "dirty.patch")) // #nosec G304,G703 -- validated ref segments
 		if err != nil {
 			return Snapshot{}, nil, nil, err
 		}
@@ -169,43 +167,64 @@ func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// Checkpoint captures the current Git repository bundle and working-tree diff
-// on workerID, stores it in snapshots, and updates the central transcript store.
-func Checkpoint(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, workerID, repoDir string) (Snapshot, error) {
+// GitRepository reports the path of the Git work tree containing dir,
+// following a work tree to its common directory when dir is a linked
+// worktree or a submodule, and "" when dir is not in a Git repository.
+func GitRepository(ctx context.Context, dir string) string {
+	out, err := runGit(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return ""
+	}
+	top := strings.TrimSpace(string(out))
+	common, err := runGit(ctx, dir, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return ""
+	}
+	commonDir := strings.TrimSpace(string(common))
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(top, commonDir)
+	}
+	return filepath.Dir(filepath.Clean(commonDir))
+}
+
+// Capture bundles the Git repository at repoDir and records its working-tree
+// diff, without touching any store. It reads the repository only, so it may
+// run beside a broker loop that is still relaying.
+func Capture(ctx context.Context, workstreamID, sessionID, workerID, repoDir string) (Snapshot, []byte, []byte, error) {
 	headOut, err := runGit(ctx, repoDir, "rev-parse", "HEAD")
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 	headSHA := strings.TrimSpace(string(headOut))
 
 	branchOut, err := runGit(ctx, repoDir, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 	branch := strings.TrimSpace(string(branchOut))
 
 	tmpDir, err := os.MkdirTemp("", "acp-checkpoint-*")
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	bundlePath := filepath.Join(tmpDir, "repo.bundle")
 	if _, err := runGit(ctx, repoDir, "bundle", "create", bundlePath, "--all"); err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 	bundleBytes, err := os.ReadFile(bundlePath) // #nosec G304 -- temp file created above
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 
 	dirtyPatch, err := runGit(ctx, repoDir, "diff", "--binary", "HEAD")
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 	statusOut, err := runGit(ctx, repoDir, "status", "--short")
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
 
 	snap := Snapshot{
@@ -217,6 +236,14 @@ func Checkpoint(ctx context.Context, transcripts transcript.Store, snapshots Sna
 		DiffSummary:  strings.TrimSpace(string(statusOut)),
 		CreatedAt:    time.Now().UTC(),
 	}
+	return snap, bundleBytes, dirtyPatch, nil
+}
+
+// Store writes snap, with its bundle and dirty diff, to snapshots and points
+// the session's central transcript metadata at it. kind is the transcript
+// event kind recording the checkpoint, such as KindCheckpoint or
+// KindCheckpointInterrupted.
+func Store(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, snap Snapshot, bundleBytes, dirtyPatch []byte, kind string) (Snapshot, error) {
 	ref, err := snapshots.Put(ctx, snap, bundleBytes, dirtyPatch)
 	if err != nil {
 		return Snapshot{}, err
@@ -224,7 +251,7 @@ func Checkpoint(ctx context.Context, transcripts transcript.Store, snapshots Sna
 	snap.Ref = ref
 	snap.HasDirtyDiff = len(dirtyPatch) > 0
 
-	sess, err := transcripts.Load(ctx, workstreamID, sessionID)
+	sess, err := transcripts.Load(ctx, snap.WorkstreamID, snap.SessionID)
 	if err != nil && !errors.Is(err, transcript.ErrNotFound) {
 		return Snapshot{}, err
 	}
@@ -232,24 +259,38 @@ func Checkpoint(ctx context.Context, transcripts transcript.Store, snapshots Sna
 	if meta.WorkstreamID == "" {
 		meta = transcript.Metadata{
 			SchemaVersion: transcript.SchemaVersion,
-			WorkstreamID:  workstreamID,
-			SessionID:     sessionID,
+			WorkstreamID:  snap.WorkstreamID,
+			SessionID:     snap.SessionID,
 		}
 	}
-	meta.LastWorkerID = workerID
+	meta.LastWorkerID = snap.WorkerID
 	meta.WorkspaceSnapshotRef = ref
-	meta.WorkspaceHeadSHA = headSHA
+	meta.WorkspaceHeadSHA = snap.HeadSHA
 	if err := transcripts.SaveMetadata(ctx, meta); err != nil {
 		return Snapshot{}, err
 	}
-	if err := transcripts.Append(ctx, workstreamID, sessionID, transcript.Event{
-		Kind:     transcript.KindCheckpoint,
-		WorkerID: workerID,
-		Summary:  fmt.Sprintf("workspace checkpoint %s at %s (%s)", ref, headSHA, branch),
+	summary := fmt.Sprintf("workspace checkpoint %s at %s (%s)", ref, snap.HeadSHA, snap.Branch)
+	if kind != transcript.KindCheckpoint {
+		summary = fmt.Sprintf("%s %s at %s (%s)", strings.TrimPrefix(kind, "checkpoint_"), ref, snap.HeadSHA, snap.Branch)
+	}
+	if err := transcripts.Append(ctx, snap.WorkstreamID, snap.SessionID, transcript.Event{
+		Kind:     kind,
+		WorkerID: snap.WorkerID,
+		Summary:  summary,
 	}); err != nil {
 		return Snapshot{}, err
 	}
 	return snap, nil
+}
+
+// Checkpoint captures the current Git repository bundle and working-tree diff
+// on workerID, stores it in snapshots, and updates the central transcript store.
+func Checkpoint(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, workerID, repoDir string) (Snapshot, error) {
+	snap, bundleBytes, dirtyPatch, err := Capture(ctx, workstreamID, sessionID, workerID, repoDir)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Store(ctx, transcripts, snapshots, snap, bundleBytes, dirtyPatch, transcript.KindCheckpoint)
 }
 
 // HarnessDriver abstracts the harness-specific session resumption mechanism on
@@ -275,8 +316,9 @@ type Result struct {
 // Rehydrate restores the checkpointed workspace snapshot onto targetWorkspaceDir
 // on targetWorkerID and resumes via ACP session/load when both the original
 // session and target harness support it, or falls back to deterministic
-// canonical-transcript handoff replay.
-func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, targetWorkerID, targetWorkspaceDir string, driver HarnessDriver) (Result, error) {
+// canonical-transcript handoff replay. A snapshotRef other than "" restores
+// that checkpoint; otherwise the session's latest one is used.
+func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, targetWorkerID, snapshotRef, targetWorkspaceDir string, driver HarnessDriver) (Result, error) {
 	if driver == nil {
 		return Result{}, errors.New("resume: harness driver is required")
 	}
@@ -284,12 +326,19 @@ func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots Snap
 	if err != nil {
 		return Result{}, err
 	}
-	if sess.Metadata.WorkspaceSnapshotRef == "" {
+	ref := snapshotRef
+	if ref == "" {
+		ref = sess.Metadata.WorkspaceSnapshotRef
+	}
+	if ref == "" {
 		return Result{}, errors.New("resume: session has no workspace snapshot checkpoint")
 	}
-	snap, bundleBytes, dirtyPatch, err := snapshots.Get(ctx, sess.Metadata.WorkspaceSnapshotRef)
+	snap, bundleBytes, dirtyPatch, err := snapshots.Get(ctx, ref)
 	if err != nil {
 		return Result{}, err
+	}
+	if snap.Ref == "" {
+		snap.Ref = ref
 	}
 
 	tmpDir, err := os.MkdirTemp("", "acp-rehydrate-*")

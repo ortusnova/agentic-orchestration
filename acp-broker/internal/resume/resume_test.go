@@ -123,7 +123,7 @@ func TestTwoWorkerCrossHostRehydration(t *testing.T) {
 		// Worker B rehydrates into a fresh directory via ACP session/load.
 		workerBDir := filepath.Join(t.TempDir(), "worker-b-repo")
 		driver := &fakeHarness{supportsLoad: true}
-		res, err := Rehydrate(ctx, tStore, sStore, "ws-migrate-1", "sess-a1", "worker-b", workerBDir, driver)
+		res, err := Rehydrate(ctx, tStore, sStore, "ws-migrate-1", "sess-a1", "worker-b", "", workerBDir, driver)
 		if err != nil {
 			t.Fatalf("Rehydrate on worker-b failed: %v", err)
 		}
@@ -176,7 +176,7 @@ func TestTwoWorkerCrossHostRehydration(t *testing.T) {
 
 		workerBDir := filepath.Join(t.TempDir(), "worker-b-fallback")
 		driver := &fakeHarness{supportsLoad: false}
-		res, err := Rehydrate(ctx, tStore, sStore, "ws-migrate-2", "sess-a2", "worker-b", workerBDir, driver)
+		res, err := Rehydrate(ctx, tStore, sStore, "ws-migrate-2", "sess-a2", "worker-b", "", workerBDir, driver)
 		if err != nil {
 			t.Fatalf("fallback Rehydrate failed: %v", err)
 		}
