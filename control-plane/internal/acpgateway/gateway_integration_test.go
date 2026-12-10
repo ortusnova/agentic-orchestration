@@ -105,6 +105,7 @@ func runFakeGatewayAgy(mode string) int {
 	}
 
 	var sandboxURL string
+	var sortieToolsURL string
 	var appliedModel string
 	var gotSysPrompt string
 	var rawNewSession string
@@ -151,8 +152,11 @@ func runFakeGatewayAgy(mode string) int {
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			for _, s := range p.MCPServers {
-				if s.Name == "sandbox" {
+				switch s.Name {
+				case "sandbox":
 					sandboxURL = s.URL
+				case "sortie-tools":
+					sortieToolsURL = s.URL
 				}
 			}
 			if p.Meta != nil && p.Meta.Antigravity != nil && p.Meta.Antigravity.SystemPrompt != nil {
@@ -248,6 +252,21 @@ func runFakeGatewayAgy(mode string) int {
 				}
 			}
 
+			// 3b. Call declared sortie-tools MCP server via the gateway's internal loopback relay (no token in agy!).
+			var sortieMCPRespBody string
+			if sortieToolsURL != "" {
+				httpClient := &http.Client{Timeout: 5 * time.Second}
+				reqBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sortie_status","arguments":{}}}`
+				resp, err := httpClient.Post(sortieToolsURL, "application/json", strings.NewReader(reqBody))
+				if err != nil {
+					sortieMCPRespBody = "ERR:" + err.Error()
+				} else {
+					b, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					sortieMCPRespBody = string(bytes.TrimSpace(b))
+				}
+			}
+
 			// 4. Test L7 CONNECT proxy from child HTTPS_PROXY env.
 			var proxyAllowedOK, proxyBlockedOK bool
 			if pURLStr := os.Getenv("HTTPS_PROXY"); pURLStr != "" {
@@ -283,6 +302,7 @@ func runFakeGatewayAgy(mode string) int {
 				"perm_ok":          permOK.Result,
 				"perm_bad":         permBad.Result,
 				"mcp_resp":         mcpRespBody,
+				"sortie_mcp_resp":  sortieMCPRespBody,
 				"proxy_allowed_ok": proxyAllowedOK,
 				"proxy_blocked_ok": proxyBlockedOK,
 				"new_session_raw":  rawNewSession,
@@ -474,7 +494,11 @@ func runSimpleSessionTurn(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 		t.Fatalf("initialize error: %v", initResp)
 	}
 
-	// session/new with a declared Sortie MCP server
+	// session/new with a declared Sortie MCP server backed by a mock server requiring an auth header
+	const sortieMCPTok = "sortie-mcp-secret-tok-777"
+	sortieMCPSrv := startMockSandboxMCP(t, sortieMCPTok, "SORTIE_TOOLS_RELAY_OK")
+	defer sortieMCPSrv.Close()
+
 	writeMsg(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -482,7 +506,14 @@ func runSimpleSessionTurn(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 		"params": map[string]any{
 			"cwd": "/workspace",
 			"mcpServers": []map[string]any{
-				{"type": "http", "name": "sortie-tools", "url": "http://127.0.0.1:47800/mcp"},
+				{
+					"type": "http",
+					"name": "sortie-tools",
+					"url":  sortieMCPSrv.URL + "/mcp",
+					"headers": []map[string]any{
+						{"name": "Authorization", "value": "Bearer " + sortieMCPTok},
+					},
+				},
 			},
 		},
 	})
@@ -704,6 +735,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 		PermOK         json.RawMessage `json:"perm_ok"`
 		PermBad        json.RawMessage `json:"perm_bad"`
 		MCPResp        string          `json:"mcp_resp"`
+		SortieMCPResp  string          `json:"sortie_mcp_resp"`
 		ProxyAllowedOK bool            `json:"proxy_allowed_ok"`
 		ProxyBlockedOK bool            `json:"proxy_blocked_ok"`
 		NewSessionRaw  string          `json:"new_session_raw"`
@@ -732,11 +764,14 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	if !strings.Contains(report.MCPResp, "WORKSPACE_FROM_TUNNEL") {
 		t.Fatalf("expected MCP response over reverse tunnel, got %q", report.MCPResp)
 	}
+	if !strings.Contains(report.SortieMCPResp, "SORTIE_TOOLS_RELAY_OK") {
+		t.Fatalf("expected declared sortie-tools MCP response via loopback relay, got %q", report.SortieMCPResp)
+	}
 	if !report.ProxyAllowedOK || !report.ProxyBlockedOK || !report.EnvHasProxy {
 		t.Fatalf("proxy checks failed: allowed=%v blocked=%v env=%v", report.ProxyAllowedOK, report.ProxyBlockedOK, report.EnvHasProxy)
 	}
-	// Crucial security invariant: agy NEVER sees sandbox_token or control_token!
-	for _, secret := range []string{sandboxTok1, controlToken} {
+	// Crucial security invariant: agy NEVER sees sandbox_token, control_token, or sortie MCP bearer token!
+	for _, secret := range []string{sandboxTok1, controlToken, "sortie-mcp-secret-tok-777"} {
 		if strings.Contains(report.NewSessionRaw, secret) || strings.Contains(report.ArgsJoined, secret) || strings.Contains(report.EnvJoined, secret) {
 			t.Fatalf("secret %q leaked into agy subprocess", secret)
 		}

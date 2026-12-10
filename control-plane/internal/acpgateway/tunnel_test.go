@@ -6,6 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -103,6 +106,8 @@ func TestValidateClusterInternalHTTPURL(t *testing.T) {
 		"http://user:pass@10.244.1.12:47890/mcp",
 		"http://10.244.1.12/mcp",
 		"http://10.244.1.12:47890/mcp?token=leak",
+		"http://..svc.cluster.local:47890/mcp",
+		"http://.svc.cluster.local:47890/mcp",
 	}
 	for _, u := range invalid {
 		if _, err := ValidateClusterInternalHTTPURL(u, DefaultClusterInternalSuffixes, false); err == nil {
@@ -153,5 +158,77 @@ func TestSandboxRegistrySingleUseAndSweep(t *testing.T) {
 	reg.Sweep(now)
 	if reg.Stats().Registered != 0 {
 		t.Fatalf("expected sweep to purge expired entry, stats = %+v", reg.Stats())
+	}
+
+	// Verify releasing an old lease never deletes a newer re-registered entry for the same key.
+	key3 := SandboxKey{DispatchID: "disp-3", JobID: "ONS-11", Attempt: 1}
+	if err := reg.RegisterHTTP(key3, "http://10.244.0.7:47890/mcp", "tok-old", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	oldLease, err := reg.Claim(key3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reg.Delete(key3) {
+		t.Fatal("Delete(key3) returned false")
+	}
+	if err := reg.RegisterHTTP(key3, "http://10.244.0.8:47890/mcp", "tok-new", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	oldLease.Release()
+	if !reg.HasActive(key3) {
+		t.Fatal("oldLease.Release() clobbered newly registered entry for key3")
+	}
+	newLease, err := reg.Claim(key3)
+	if err != nil {
+		t.Fatalf("Claim(key3) after oldLease.Release(): %v", err)
+	}
+	if hdr, ok := newLease.bearerHeader(); !ok || hdr != "Bearer tok-new" {
+		t.Fatalf("newLease.bearerHeader() = %q, %v", hdr, ok)
+	}
+	newLease.Release()
+}
+
+func TestSandboxRelayRefusesHTTPRedirects(t *testing.T) {
+	redirected := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	evilMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/secret", http.StatusFound)
+	}))
+	defer evilMCP.Close()
+
+	reg := NewSandboxRegistry(SandboxRegistryConfig{AllowLoopbackURL: true})
+	key := SandboxKey{DispatchID: "disp-redir", JobID: "ONS-12", Attempt: 1}
+	if err := reg.RegisterHTTP(key, evilMCP.URL+"/mcp", "redir-tok", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := reg.Claim(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	relay, err := startSandboxRelay(context.Background(), lease, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	client := &http.Client{CheckRedirect: refuseRedirect}
+	resp, err := client.Post(relay.URL(), "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("relay status = %d, want 302 (unfollowed)", resp.StatusCode)
+	}
+	if redirected {
+		t.Fatal("sandboxRelay followed HTTP redirect to another endpoint")
 	}
 }

@@ -49,10 +49,8 @@ var (
 	reservedEnv  = map[string]bool{
 		"HTTPS_PROXY": true,
 		"HTTP_PROXY":  true,
-		"https_proxy": true,
-		"http_proxy":  true,
 		"NO_PROXY":    true,
-		"no_proxy":    true,
+		"ALL_PROXY":   true,
 	}
 )
 
@@ -266,7 +264,7 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 				if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
 					return nil, fmt.Errorf("acp-gateway config: agent %q has invalid env entry %q", name, k)
 				}
-				if reservedEnv[k] {
+				if reservedEnv[strings.ToUpper(k)] {
 					return nil, fmt.Errorf("acp-gateway config: agent %q may not override proxy env %q", name, k)
 				}
 				cleanEnv[k] = v

@@ -357,7 +357,9 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	// Guarantee immediate token purge and connection teardown on every exit path.
+	// Guarantee immediate token purge, subprocess teardown, workdir cleanup,
+	// and connection close on every exit path.
+	var workDir string
 	defer func() {
 		s.permScope.Clear()
 		if s.agent != nil {
@@ -368,6 +370,9 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		}
 		s.lease.Release()
 		_ = s.conn.Close()
+		if workDir != "" {
+			_ = os.RemoveAll(workDir)
+		}
 	}()
 
 	stopCause := "completed"
@@ -388,7 +393,8 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		})
 	}()
 
-	workDir, err := os.MkdirTemp(s.gw.workBaseDir, "acp-session-*")
+	var err error
+	workDir, err = os.MkdirTemp(s.gw.workBaseDir, "acp-session-*")
 	if err != nil {
 		stopCause = "error"
 		errored = true
@@ -399,7 +405,6 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		)
 		return
 	}
-	defer func() { _ = os.RemoveAll(workDir) }()
 
 	relay, err := startSandboxRelay(ctx, s.lease, s.gw.log)
 	if err != nil {
@@ -648,7 +653,10 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 	}
 
 	// Prepend the internal token-isolated sandbox relay (NO sandbox_token in
-	// agy arguments or headers) and preserve declared HTTP Sortie MCP servers.
+	// agy arguments or headers) and relay declared HTTP Sortie MCP servers over
+	// loopback so agy reaches them even with HTTP_PROXY set and without seeing
+	// upstream MCP auth headers.
+	s.relay.ResetExternal()
 	mcpServers := []acpclient.MCPServer{{
 		Type: "http",
 		Name: SandboxMCPName,
@@ -663,16 +671,20 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 		if srv.Type != "" && srv.Type != "http" {
 			continue
 		}
-		if srv.Name == "" || seenNames[srv.Name] || srv.URL == "" {
+		if !validMCPIdentifier(srv.Name, false) || seenNames[srv.Name] || srv.URL == "" {
 			continue
 		}
 		u, err := url.Parse(srv.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			continue
 		}
-		srv.Type = "http"
+		relayURL := s.relay.RegisterExternal(srv)
 		seenNames[srv.Name] = true
-		mcpServers = append(mcpServers, srv)
+		mcpServers = append(mcpServers, acpclient.MCPServer{
+			Type: "http",
+			Name: srv.Name,
+			URL:  relayURL,
+		})
 	}
 
 	sessOpts := acpclient.NewSessionOptions{
@@ -792,6 +804,10 @@ func (s *acpBridgeSession) handleSetConfigOption(ctx context.Context, msg rpcEnv
 func (s *acpBridgeSession) handleCloseSession(ctx context.Context, msg rpcEnvelope) error {
 	if sid := s.activeSessionID(); sid != "" {
 		s.permScope.Clear()
+		s.mu.Lock()
+		s.sessionID = ""
+		s.sessionSent = false
+		s.mu.Unlock()
 		if err := s.agent.CloseSession(ctx, sid); err != nil {
 			if _, fb := ClassifyFallback(err); fb {
 				return err

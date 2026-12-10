@@ -1,6 +1,7 @@
 package acpgateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -119,7 +120,14 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	host, port, err := net.SplitHostPort(r.Host)
+	if r.URL.Host != "" && r.Host != "" && !strings.EqualFold(r.URL.Host, r.Host) {
+		p.blocked.Add(1)
+		p.log.Warn("acp-gateway proxy: rejected mismatched CONNECT authority and Host header")
+		http.Error(w, "mismatched CONNECT target", http.StatusBadRequest)
+		return
+	}
+	authority := cmp.Or(r.URL.Host, r.Host)
+	host, port, err := net.SplitHostPort(authority)
 	if err != nil || host == "" || port == "" {
 		p.blocked.Add(1)
 		p.log.Warn("acp-gateway proxy: rejected malformed CONNECT target")

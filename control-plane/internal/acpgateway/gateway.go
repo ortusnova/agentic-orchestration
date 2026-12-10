@@ -417,6 +417,14 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
+	// Guard against the peer closing between AcceptTunnel and RegisterTunnel,
+	// before the map entry existed for onClose to delete.
+	select {
+	case <-mux.Done():
+		g.sandboxes.DeleteIfMux(key, mux)
+		return
+	default:
+	}
 	g.log.Info("acp-gateway tunnel: sandbox registered",
 		slog.String("worker", worker),
 		slog.String("job_id", key.JobID),
@@ -507,6 +515,10 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 			var req deleteSandboxRequest
 			if derr := dec.Decode(&req); derr != nil {
 				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if _, terr := dec.Token(); !errors.Is(terr, io.EOF) {
+				writeJSONError(w, http.StatusBadRequest, "trailing data in delete body")
 				return
 			}
 			key = SandboxKey{

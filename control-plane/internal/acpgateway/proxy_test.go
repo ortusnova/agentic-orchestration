@@ -88,11 +88,23 @@ func TestConnectProxyL7DomainAllowlist(t *testing.T) {
 		t.Fatalf("plain GET status = %d, want 405", resp.StatusCode)
 	}
 
+	// Smuggled Host header on disallowed CONNECT authority is rejected with 403.
+	rawConn, err := (&net.Dialer{}).Dial("tcp", proxyURL.Host)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	_, _ = io.WriteString(rawConn, "CONNECT evil.example.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n")
+	rawResp, _ := io.ReadAll(rawConn)
+	_ = rawConn.Close()
+	if !strings.Contains(string(rawResp), "403 Forbidden") {
+		t.Fatalf("smuggled CONNECT response = %q, want 403 Forbidden", rawResp)
+	}
+
 	stats := proxy.Stats()
 	if stats.AllowedConnects != int64(len(PermittedEgressHosts)) {
 		t.Fatalf("allowed connects = %d, want %d", stats.AllowedConnects, len(PermittedEgressHosts))
 	}
-	if stats.BlockedConnects < int64(len(blocked)+1) {
-		t.Fatalf("blocked connects = %d, want >= %d", stats.BlockedConnects, len(blocked)+1)
+	if stats.BlockedConnects < int64(len(blocked)+2) {
+		t.Fatalf("blocked connects = %d, want >= %d", stats.BlockedConnects, len(blocked)+2)
 	}
 }

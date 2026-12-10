@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 )
 
 const (
@@ -237,7 +240,7 @@ func (l *SandboxLease) Release() {
 		return
 	}
 	l.once.Do(func() {
-		l.registry.Delete(l.entry.key)
+		l.registry.deleteEntry(l.entry)
 	})
 }
 
@@ -306,6 +309,25 @@ func (r *SandboxRegistry) DeleteIfMux(key SandboxKey, mux *TunnelMux) {
 		r.purgeLocked(key, e)
 	}
 	r.mu.Unlock()
+}
+
+// deleteEntry removes e from r.entries only if e is still the active entry for
+// its key, while always wiping e's token and closing its tunnel.
+func (r *SandboxRegistry) deleteEntry(e *sandboxEntry) {
+	var mux *TunnelMux
+	r.mu.Lock()
+	if cur, ok := r.entries[e.key]; ok && cur == e {
+		r.purgeLocked(e.key, e)
+		mux = e.mux
+	} else if !e.closed {
+		e.closed = true
+		e.wipeToken()
+		mux = e.mux
+	}
+	r.mu.Unlock()
+	if mux != nil {
+		_ = mux.Close()
+	}
 }
 
 // Sweep purges expired registrations and zeroes their tokens.
@@ -409,7 +431,7 @@ func ValidateClusterInternalHTTPURL(rawURL string, clusterSuffixes []string, all
 		return u.String(), nil
 	}
 
-	if strings.ContainsAny(host, " \t\r\n/\\") {
+	if strings.ContainsAny(host, " \t\r\n/\\") || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
 		return "", fmt.Errorf("endpoint_url host %q is invalid", host)
 	}
 	allowedHost := false
@@ -448,19 +470,36 @@ func isAllowedClusterIP(addr netip.Addr, allowLoopback bool) bool {
 	return false
 }
 
+type externalMCPTarget struct {
+	name    string
+	url     string
+	headers []acpclient.HTTPHeader
+}
+
 // sandboxRelay is a per-session internal loopback HTTP server given to agy acp
-// as the `sandbox` MCP server. agy never receives sandbox_token; the relay
-// injects Authorization: Bearer <sandbox_token> solely inside acp-gateway when
-// forwarding over the matched reverse tunnel or cluster-internal HTTP endpoint.
+// as the `sandbox` MCP server (and for relaying declared Sortie MCP servers
+// without exposing auth headers or colliding with agy's HTTP_PROXY). agy never
+// receives sandbox_token; the relay injects Authorization: Bearer <sandbox_token>
+// solely inside acp-gateway when forwarding over the matched reverse tunnel or
+// cluster-internal HTTP endpoint.
 type sandboxRelay struct {
-	lease  *SandboxLease
-	client *http.Client
-	srv    *http.Server
-	url    string
-	log    *slog.Logger
+	lease     *SandboxLease
+	client    *http.Client
+	extClient *http.Client
+	srv       *http.Server
+	baseURL   string
+	url       string
+	log       *slog.Logger
+
+	extMu      sync.RWMutex
+	extTargets map[string]externalMCPTarget
 
 	closeOnce sync.Once
 	done      chan struct{}
+}
+
+func refuseRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logger) (*sandboxRelay, error) {
@@ -510,16 +549,25 @@ func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logge
 		return nil, fmt.Errorf("acp-gateway relay: unknown sandbox mode %q", lease.entry.mode)
 	}
 
+	extTr := &http.Transport{
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Minute,
+	}
+
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("acp-gateway relay: listen: %w", err)
 	}
+	baseURL := "http://" + ln.Addr().String()
 	sr := &sandboxRelay{
-		lease:  lease,
-		client: &http.Client{Transport: tr},
-		url:    "http://" + ln.Addr().String() + "/mcp",
-		log:    log,
-		done:   make(chan struct{}),
+		lease:      lease,
+		client:     &http.Client{Transport: tr, CheckRedirect: refuseRedirect},
+		extClient:  &http.Client{Transport: extTr, CheckRedirect: refuseRedirect},
+		baseURL:    baseURL,
+		url:        baseURL + "/mcp",
+		log:        log,
+		extTargets: make(map[string]externalMCPTarget),
+		done:       make(chan struct{}),
 	}
 	sr.srv = &http.Server{
 		Handler:           sr,
@@ -535,13 +583,35 @@ func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logge
 
 func (sr *sandboxRelay) URL() string { return sr.url }
 
+func (sr *sandboxRelay) ResetExternal() {
+	sr.extMu.Lock()
+	clear(sr.extTargets)
+	sr.extMu.Unlock()
+}
+
+func (sr *sandboxRelay) RegisterExternal(srv acpclient.MCPServer) string {
+	sr.extMu.Lock()
+	defer sr.extMu.Unlock()
+	path := fmt.Sprintf("/mcp/ext/%d", len(sr.extTargets))
+	sr.extTargets[path] = externalMCPTarget{
+		name:    srv.Name,
+		url:     srv.URL,
+		headers: slices.Clone(srv.Headers),
+	}
+	return sr.baseURL + path
+}
+
 func (sr *sandboxRelay) Close() {
 	if sr == nil {
 		return
 	}
 	sr.closeOnce.Do(func() {
+		sr.ResetExternal()
 		_ = sr.srv.Close()
 		if tr, ok := sr.client.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+		if tr, ok := sr.extClient.Transport.(*http.Transport); ok {
 			tr.CloseIdleConnections()
 		}
 		<-sr.done
@@ -549,10 +619,21 @@ func (sr *sandboxRelay) Close() {
 }
 
 func (sr *sandboxRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/mcp" {
-		http.NotFound(w, r)
+	if r.URL.Path == "/mcp" {
+		sr.serveSandboxMCP(w, r)
 		return
 	}
+	sr.extMu.RLock()
+	target, ok := sr.extTargets[r.URL.Path]
+	sr.extMu.RUnlock()
+	if ok {
+		sr.serveExternalMCP(w, r, target)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (sr *sandboxRelay) serveSandboxMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 		w.Header().Set("Allow", "POST, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -570,14 +651,10 @@ func (sr *sandboxRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad relay request", http.StatusBadGateway)
 		return
 	}
-	if ct := r.Header.Get("Content-Type"); ct != "" {
-		req.Header.Set("Content-Type", ct)
-	}
-	if accept := r.Header.Get("Accept"); accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
-		req.Header.Set("Mcp-Session-Id", sid)
+	for _, hdr := range []string{"Content-Type", "Accept", "Mcp-Session-Id"} {
+		if v := r.Header.Get(hdr); v != "" {
+			req.Header.Set(hdr, v)
+		}
 	}
 	// Attach the single-use sandbox_token strictly inside acp-gateway.
 	req.Header.Set("Authorization", authHeader)
@@ -591,6 +668,50 @@ func (sr *sandboxRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.String("error", err.Error()),
 		)
 		http.Error(w, "sandboxmcp unreachable", http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	for _, hdr := range []string{"Content-Type", "Mcp-Session-Id", "Cache-Control"} {
+		if v := resp.Header.Get(hdr); v != "" {
+			w.Header().Set(hdr, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxSandboxRelayBodyBytes))
+}
+
+func (sr *sandboxRelay) serveExternalMCP(w http.ResponseWriter, r *http.Request, target externalMCPTarget) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET, POST, DELETE")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSandboxRelayBodyBytes)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target.url, r.Body)
+	if err != nil {
+		http.Error(w, "bad relay request", http.StatusBadGateway)
+		return
+	}
+	for _, hdr := range []string{"Content-Type", "Accept", "Mcp-Session-Id", "Last-Event-ID"} {
+		if v := r.Header.Get(hdr); v != "" {
+			req.Header.Set(hdr, v)
+		}
+	}
+	for _, h := range target.headers {
+		if h.Name != "" {
+			req.Header.Set(h.Name, h.Value)
+		}
+	}
+	resp, err := sr.extClient.Do(req) // #nosec G704 -- declared by control-token-authenticated Sortie/Hatchet session/new
+	if err != nil {
+		sr.log.Warn("acp-gateway relay: upstream declared MCP failed",
+			slog.String("server", target.name),
+			slog.String("job_id", sr.lease.entry.key.JobID),
+			slog.Uint64("attempt", sr.lease.entry.key.Attempt),
+			slog.String("error", err.Error()),
+		)
+		http.Error(w, "declared mcp server unreachable", http.StatusBadGateway)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()

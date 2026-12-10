@@ -25,6 +25,10 @@ const (
 	// MaxTunnelFrameBytes bounds a single multiplexed tunnel frame payload.
 	MaxTunnelFrameBytes = 1 << 20
 
+	// maxStreamBufferBytes caps unread bytes buffered per virtual stream so a
+	// misbehaving peer cannot exhaust gateway memory.
+	maxStreamBufferBytes = 16 << 20
+
 	tunnelHeaderBytes = 9
 )
 
@@ -41,6 +45,9 @@ const (
 var (
 	// ErrTunnelClosed is returned when operating on a closed reverse tunnel.
 	ErrTunnelClosed = errors.New("acp-gateway tunnel: closed")
+	// ErrTunnelBufferExceeded is returned when a virtual stream's unread buffer
+	// exceeds maxStreamBufferBytes.
+	ErrTunnelBufferExceeded = errors.New("acp-gateway tunnel: stream receive buffer exceeded")
 )
 
 // TunnelMux multiplexes independent bidirectional virtual net.Conn streams
@@ -241,7 +248,10 @@ func (m *TunnelMux) readLoop() {
 			st := m.streams[streamID]
 			m.mu.Unlock()
 			if st != nil {
-				st.pushData(payload)
+				if !st.pushData(payload) {
+					m.removeStream(streamID)
+					_ = m.writeFrame(frameReset, streamID, nil)
+				}
 			} else {
 				_ = m.writeFrame(frameReset, streamID, nil)
 			}
@@ -301,13 +311,22 @@ func newTunnelStream(mux *TunnelMux, id uint32) *tunnelStream {
 	return st
 }
 
-func (s *tunnelStream) pushData(p []byte) {
+func (s *tunnelStream) pushData(p []byte) bool {
 	s.mu.Lock()
-	if !s.localClosed && s.abortErr == nil && !s.eof {
-		s.buf = append(s.buf, p...)
-		s.cond.Broadcast()
+	defer s.mu.Unlock()
+	if s.localClosed || s.abortErr != nil || s.eof {
+		return true
 	}
-	s.mu.Unlock()
+	if len(s.buf)+len(p) > maxStreamBufferBytes {
+		s.abortErr = ErrTunnelBufferExceeded
+		s.eof = true
+		s.buf = nil
+		s.cond.Broadcast()
+		return false
+	}
+	s.buf = append(s.buf, p...)
+	s.cond.Broadcast()
+	return true
 }
 
 func (s *tunnelStream) remoteEOF() {
