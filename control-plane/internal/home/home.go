@@ -97,11 +97,13 @@ type Upstreams struct {
 	Sortie string `json:"sortie,omitempty"`
 	// Egress is the base URL of the egress gate.
 	Egress string `json:"egress,omitempty"`
+	// ReadOnlyMCP is the optional base URL for /mcp/ro/* read-only MCP routes.
+	ReadOnlyMCP string `json:"readonly_mcp,omitempty"`
 }
 
 // validate checks each upstream that is set.
 func (u Upstreams) validate() error {
-	for _, f := range []struct{ name, v string }{{"sortie", u.Sortie}, {"egress", u.Egress}} {
+	for _, f := range []struct{ name, v string }{{"sortie", u.Sortie}, {"egress", u.Egress}, {"readonly MCP", u.ReadOnlyMCP}} {
 		if f.v == "" {
 			continue
 		}
@@ -128,6 +130,9 @@ func (u Upstreams) apply(s *pomerium.Settings) {
 	}
 	if u.Egress != "" {
 		s.Egress = u.Egress
+	}
+	if u.ReadOnlyMCP != "" {
+		s.ReadOnlyMCP = u.ReadOnlyMCP
 	}
 }
 
