@@ -113,32 +113,13 @@ func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 // then meters it and exports its telemetry.
 func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string) {
 	start := time.Now().UTC()
+	worker, grant, ok := g.authenticateGateway(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeGatewayError(w, &GatewayError{Status: http.StatusMethodNotAllowed, Type: "invalid_request_error", Message: "POST only"})
-		return
-	}
-	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
-	if worker == "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		writeGatewayError(w, &GatewayError{Status: http.StatusUnauthorized, Type: "invalid_request_error", Message: "the gateway needs Pomerium's worker identity: the identity header is missing or empty"})
-		return
-	}
-	token := bearer(r.Header.Get("Authorization"))
-	if token == "" {
-		token = proxyToken(r)
-	}
-	grant, ok, err := g.admit(r.Context(), token)
-	if err != nil {
-		unavailable(w)
-		return
-	}
-	if !ok {
-		g.log.Info("egress gateway refused", slog.String("worker", worker), slog.String("path", r.URL.Path), slog.String("reason", "no live egress token"))
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		writeGatewayError(w, &GatewayError{Status: http.StatusUnauthorized, Type: "invalid_request_error", Message: "the job token does not admit the egress flow"})
 		return
 	}
 
@@ -557,7 +538,7 @@ func (g *Gate) dialGatewayTarget(ctx context.Context, client *http.Request, be G
 	if be.Auth() == GatewayTransportKindNono {
 		upstreamHost = gatewayUpstreamHost(be)
 	}
-	outReq, err := gatewayRequest(dctx, client, outURL, body, upstreamHost)
+	outReq, err := g.gatewayRequest(dctx, client, outURL, body, upstreamHost)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -630,21 +611,31 @@ func applyGatewayHeaders(out *http.Request, be GatewayBackend) {
 }
 
 // gatewayRequest builds the upstream request from the worker's, keeping the
-// request's headers but neither its body nor the gate's own credentials.
-func gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, body []byte, upstreamHost string) (*http.Request, error) {
+// request's safe headers while stripping hop-by-hop, identity, and credential headers.
+func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, body []byte, upstreamHost string) (*http.Request, error) {
 	// The URL is a declared backend's base_url, a configuration value.
 	out, err := http.NewRequestWithContext(ctx, http.MethodPost, outURL.String(), bytes.NewReader(body)) // #nosec G704 -- a declared backend, never a worker's URL
 	if err != nil {
 		return nil, err
 	}
+	connHop := connectionHeaderTokens(client.Header)
 	for k, vals := range client.Header {
+		lk := strings.ToLower(k)
 		switch {
 		case isHopByHop(k),
+			connHop[lk],
 			strings.EqualFold(k, "Content-Length"),
 			strings.EqualFold(k, "Accept-Encoding"),
 			strings.EqualFold(k, "Host"),
 			strings.EqualFold(k, "Authorization"),
-			strings.EqualFold(k, DefaultIdentityHeader):
+			strings.EqualFold(k, "X-Api-Key"),
+			strings.EqualFold(k, "Api-Key"),
+			strings.EqualFold(k, "X-Goog-Api-Key"),
+			strings.EqualFold(k, "Cookie"),
+			strings.EqualFold(k, "X-Sortie-Job"),
+			strings.EqualFold(k, g.identityHeader),
+			strings.EqualFold(k, DefaultIdentityHeader),
+			strings.HasPrefix(lk, "x-pomerium-"):
 			continue
 		}
 		for _, v := range vals {
@@ -660,6 +651,23 @@ func gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, 
 		out.Host = upstreamHost
 	}
 	return out, nil
+}
+
+func connectionHeaderTokens(h http.Header) map[string]bool {
+	var out map[string]bool
+	for _, v := range h.Values("Connection") {
+		for tok := range strings.SplitSeq(v, ",") {
+			t := strings.ToLower(strings.TrimSpace(tok))
+			if t == "" {
+				continue
+			}
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[t] = true
+		}
+	}
+	return out
 }
 
 // gatewayRoundTrip returns the transport a backend's requests take: nono's

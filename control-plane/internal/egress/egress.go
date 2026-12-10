@@ -150,6 +150,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nono credential: %w", err)
 	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
 	g := &Gate{
 		cfg:            cfg,
 		sortie:         u,

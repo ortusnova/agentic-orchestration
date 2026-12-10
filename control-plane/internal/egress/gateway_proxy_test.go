@@ -300,31 +300,123 @@ func TestGatewayAuthenticatesWorkerAndToken(t *testing.T) {
 	env := newGatewayEnv(t, mustParseGateway(t, gatewayTwoTargetJSON(localSrv.URL+"/v1", "cloud-build", "local-build")), nil, nil)
 
 	// No identity header, as when Pomerium did not authenticate the worker:
-	// the gate refuses, with or without a live token.
-	for _, withToken := range []bool{false, true} {
-		req, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayChatPath, strings.NewReader(gatewayChatBody))
-		if withToken {
-			req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-GW", Flow))
+	// the gate refuses, with or without a live token, across all /v1/llm/* routes.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, GatewayModelsPath},
+		{http.MethodPost, GatewayChatPath},
+		{http.MethodPost, GatewayResponsesPath},
+	} {
+		for _, withToken := range []bool{false, true} {
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(gatewayChatBody)
+			}
+			req, _ := http.NewRequest(tc.method, env.raw.URL+tc.path, body)
+			if withToken {
+				req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-GW", Flow))
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s without identity header (token %v) = %d, want 401", tc.method, tc.path, withToken, resp.StatusCode)
+			}
 		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("status without the identity header (token %v) = %d, want 401", withToken, resp.StatusCode)
-		}
-	}
 
-	// A token that ended, one of another flow, and none at all.
-	for _, token := range []string{"unknown-token", env.sortie.mint("ONS-GW", "control"), ""} {
-		body := env.post(token, GatewayChatPath, gatewayChatBody)
-		if body.Status != http.StatusUnauthorized {
-			t.Fatalf("token %q: status = %d, want 401 (body %s)", token, body.Status, body.Body)
+		// A token that ended, one of another flow, and none at all.
+		for _, token := range []string{"unknown-token", env.sortie.mint("ONS-GW", "control"), ""} {
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(gatewayChatBody)
+			}
+			req, _ := http.NewRequest(tc.method, env.gate.URL+tc.path, body)
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s token %q: status = %d, want 401", tc.method, tc.path, token, resp.StatusCode)
+			}
 		}
 	}
 	if env.nono.connects.Load() != 0 || env.nono.requests.Load() != 0 {
 		t.Fatal("nono was dialed for an unauthenticated request")
+	}
+}
+
+// TestGatewayStripsSensitiveAndIdentityHeaders proves custom identity headers,
+// guest-supplied API keys, cookies, Pomerium headers, and Connection-listed
+// headers never leak to an upstream backend.
+func TestGatewayStripsSensitiveAndIdentityHeaders(t *testing.T) {
+	var gotHeaders http.Header
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		gatewayStreamHandler("local-build", "1", "1")(w, r)
+	}))
+	t.Cleanup(local.Close)
+
+	sortie := newFakeSortie(t)
+	ca := newTestCA(t)
+	certFile, keyFile := writeTestCAPEM(t, ca)
+	nono := startMockLLMNono(t, ca, "sk-real", nil)
+	g, err := New(Config{
+		Sortie:           sortie.URL,
+		ControlTokenFile: writeSecret(t, "control-token", controlToken),
+		IdentityHeader:   "X-Custom-Worker",
+		Nono:             nono.addr,
+		NonoPassFile:     writeSecret(t, "nono-pass", nono.pass),
+		LLMMetering:      &LLMMetering{CACert: certFile, CAKey: keyFile},
+		LLMGateway: mustParseGateway(t, `{
+		  "backends": {"local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}},
+		  "aliases": {"build": [{"backend": "local", "model": "local-build"}]}
+		}`),
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"build","stream":false,"messages":[]}`))
+	req.Header.Set("X-Custom-Worker", "worker-custom")
+	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-H", Flow))
+	req.Header.Set("X-Api-Key", "sk-guest-forged")
+	req.Header.Set("X-Goog-Api-Key", "goog-guest-forged")
+	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("X-Sortie-Job", "ONS-H")
+	req.Header.Set("X-Pomerium-Jwt", "pomerium-internal")
+	req.Header.Set("Connection", "X-Hop-Secret")
+	req.Header.Set("X-Hop-Secret", "drop-me")
+	req.Header.Set("X-Request-Id", "keep-me")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	for _, forbidden := range []string{
+		"X-Custom-Worker", "X-Sortie-Worker-Identity", "Authorization",
+		"X-Api-Key", "X-Goog-Api-Key", "Cookie", "X-Sortie-Job",
+		"X-Pomerium-Jwt", "X-Hop-Secret",
+	} {
+		if got := gotHeaders.Get(forbidden); got != "" {
+			t.Errorf("upstream received forbidden header %s=%q", forbidden, got)
+		}
+	}
+	if got := gotHeaders.Get("X-Request-Id"); got != "keep-me" {
+		t.Errorf("upstream X-Request-Id = %q, want keep-me", got)
 	}
 }
 
@@ -874,14 +966,22 @@ func TestGatewayDirectBackendOnDeclaredEndpoint(t *testing.T) {
 }
 
 // TestGatewayModelsCatalogUnderThePrefix proves GET /v1/llm/models lists only
-// the configured aliases, the same catalog the gate's other path serves.
+// the configured aliases when authenticated, the same catalog the gate's other path serves.
 func TestGatewayModelsCatalogUnderThePrefix(t *testing.T) {
 	env := newGatewayEnv(t, mustParseGateway(t, gatewayTwoTargetJSON("http://127.0.0.1:1/v1", "cloud-build", "local-build")), nil, nil)
-	resp, err := http.Get(env.gate.URL + GatewayModelsPath)
+	req, err := http.NewRequest(http.MethodGet, env.gate.URL+GatewayModelsPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-CAT", Flow))
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
 	var list gatewayModelList
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		t.Fatal(err)
