@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
 )
 
 func main() {
@@ -156,6 +158,24 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.StringVar(&roMCP.FactoryState.HatchetTokenFile, "hatchet-token-file", "", "optional Hatchet bearer token secret file")
 	fs.StringVar(&roMCP.FactoryState.EgressUsageURL, "egress-usage-url", "", "optional external egress usage URL for factory-state MCP")
 	fs.StringVar(&roMCP.FactoryState.EgressUsageTokenFile, "egress-usage-token-file", "", "optional egress usage bearer token secret file")
+	var eventIntakeEnable bool
+	var eventIntakeTokenFile string
+	var eventIntakeCooldown time.Duration
+	var eventIntakeAllowMTLS bool
+	var eventIntakeRequireMTLS bool
+	var eventIntakeMTLSIDs string
+	fs.BoolVar(&eventIntakeEnable, "event-intake-enable", false, "opt-in: enable POST /v1/events/intake internal event intake endpoint; also via CP_EVENT_INTAKE_ENABLE=true")
+	fs.StringVar(&eventIntakeTokenFile, "event-intake-token-file", "", "optional dedicated bearer token secret file for POST /v1/events/intake (defaults to control token when mTLS is not sole auth)")
+	fs.DurationVar(&eventIntakeCooldown, "event-intake-cooldown", 0, "optional per-(source, fingerprint) dedupe cooldown duration (default 5m)")
+	fs.BoolVar(&eventIntakeAllowMTLS, "event-intake-allow-mtls", false, "allow verified mTLS client certificates on POST /v1/events/intake")
+	fs.BoolVar(&eventIntakeRequireMTLS, "event-intake-require-mtls", false, "require verified mTLS client certificates on POST /v1/events/intake")
+	fs.StringVar(&eventIntakeMTLSIDs, "event-intake-mtls-identities", "", "optional comma-separated allowed mTLS client certificate SAN/CN identities")
+	var wsMCPEnable bool
+	var wsMCPPath string
+	var wsMCPAllowedFlows string
+	fs.BoolVar(&wsMCPEnable, "workstream-mcp-enable", false, "opt-in: enable policy-checked spawn_workstream MCP endpoint (/mcp/workstream); also via CP_WORKSTREAM_MCP_ENABLE=true")
+	fs.StringVar(&wsMCPPath, "workstream-mcp-path", "", "optional URL path for workstream MCP endpoint (default /mcp/workstream)")
+	fs.StringVar(&wsMCPAllowedFlows, "workstream-mcp-allowed-flows", "", "optional comma-separated job-token flows admitted for workstream MCP (default mcp,egress)")
 	if err := fs.Parse(args); err != nil {
 		return "", egress.Config{}, err
 	}
@@ -203,7 +223,127 @@ func parseFlags(args []string) (string, egress.Config, error) {
 		return "", egress.Config{}, err
 	}
 	cfg.ReadOnlyMCP = roCfg
+
+	hatchetURL := firstNonEmptyStr(roMCP.FactoryState.HatchetURL, os.Getenv("CP_HATCHET_URL"))
+	hatchetTenant := firstNonEmptyStr(roMCP.FactoryState.HatchetTenant, os.Getenv("CP_HATCHET_TENANT"))
+	hatchetTokenFile := firstNonEmptyStr(roMCP.FactoryState.HatchetTokenFile, os.Getenv("CP_HATCHET_TOKEN_FILE"))
+	var hatchetClient *workstream.HTTPHatchetClient
+
+	intakeEnabled, err := resolveBoolOptIn(eventIntakeEnable, "CP_EVENT_INTAKE_ENABLE")
+	if err != nil {
+		return "", egress.Config{}, err
+	}
+	wsEnabled, err := resolveBoolOptIn(wsMCPEnable, "CP_WORKSTREAM_MCP_ENABLE")
+	if err != nil {
+		return "", egress.Config{}, err
+	}
+	if (intakeEnabled || wsEnabled) && (hatchetURL != "" || hatchetTenant != "" || hatchetTokenFile != "") {
+		hc, hcErr := workstream.NewHTTPHatchetClient(workstream.HTTPHatchetConfig{
+			BaseURL:   hatchetURL,
+			Tenant:    hatchetTenant,
+			TokenFile: hatchetTokenFile,
+		})
+		if hcErr != nil {
+			return "", egress.Config{}, fmt.Errorf("workstream hatchet client: %w", hcErr)
+		}
+		hatchetClient = hc
+	}
+	if intakeEnabled {
+		tokenFile := firstNonEmptyStr(eventIntakeTokenFile, os.Getenv("CP_EVENT_INTAKE_TOKEN_FILE"))
+		cooldown := eventIntakeCooldown
+		if cooldown < 0 {
+			return "", egress.Config{}, fmt.Errorf("-event-intake-cooldown=%s: want positive duration", cooldown)
+		}
+		if cooldown == 0 {
+			if raw := strings.TrimSpace(os.Getenv("CP_EVENT_INTAKE_COOLDOWN")); raw != "" {
+				d, parseErr := time.ParseDuration(raw)
+				if parseErr != nil || d <= 0 {
+					return "", egress.Config{}, fmt.Errorf("CP_EVENT_INTAKE_COOLDOWN=%q: want positive duration", raw)
+				}
+				cooldown = d
+			}
+		}
+		allowMTLS, err := resolveBoolOptIn(eventIntakeAllowMTLS, "CP_EVENT_INTAKE_ALLOW_MTLS")
+		if err != nil {
+			return "", egress.Config{}, err
+		}
+		requireMTLS, err := resolveBoolOptIn(eventIntakeRequireMTLS, "CP_EVENT_INTAKE_REQUIRE_MTLS")
+		if err != nil {
+			return "", egress.Config{}, err
+		}
+		mtlsIDs := splitCSV(firstNonEmptyStr(eventIntakeMTLSIDs, os.Getenv("CP_EVENT_INTAKE_MTLS_IDENTITIES")))
+		intakeCfg := &workstream.IntakeConfig{
+			TokenFile:             tokenFile,
+			UseControlToken:       tokenFile == "" && !allowMTLS && !requireMTLS && len(mtlsIDs) == 0,
+			AllowMTLS:             allowMTLS,
+			RequireMTLS:           requireMTLS,
+			AllowedMTLSIdentities: mtlsIDs,
+			Cooldown:              cooldown,
+			DeployEnv:             llm.DeployEnv,
+		}
+		if hatchetClient != nil {
+			intakeCfg.Emitter = hatchetClient
+		}
+		cfg.EventIntake = intakeCfg
+	}
+	if wsEnabled {
+		if cfg.WorkClasses == nil {
+			presets, presetErr := workclass.LoadPresets()
+			if presetErr != nil {
+				return "", egress.Config{}, fmt.Errorf("workstream mcp default workclasses: %w", presetErr)
+			}
+			cfg.WorkClasses = presets
+		}
+		wsCfg := &workstream.MCPConfig{
+			RoutePath:    firstNonEmptyStr(wsMCPPath, os.Getenv("CP_WORKSTREAM_MCP_PATH")),
+			AllowedFlows: splitCSV(firstNonEmptyStr(wsMCPAllowedFlows, os.Getenv("CP_WORKSTREAM_MCP_ALLOWED_FLOWS"))),
+			SpawnerConfig: workstream.SpawnerConfig{
+				DeployEnv: llm.DeployEnv,
+			},
+		}
+		if hatchetClient != nil {
+			wsCfg.SpawnerConfig.Submitter = hatchetClient
+		}
+		cfg.WorkstreamMCP = wsCfg
+	}
 	return *listen, cfg, nil
+}
+
+func resolveBoolOptIn(flagVal bool, envKey string) (bool, error) {
+	if flagVal {
+		return true, nil
+	}
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s=%q: %w", envKey, raw, err)
+	}
+	return b, nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func resolveReadOnlyMCPConfig(enableFlag bool, configFile, allowedFlowsCSV string, cli romcp.Config) (*romcp.Config, error) {

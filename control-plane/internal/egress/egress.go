@@ -35,6 +35,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
 )
 
 const (
@@ -88,6 +89,14 @@ type Config struct {
 	// Pomerium worker identity and Sortie job-token introspection. Nil keeps
 	// existing routes completely unchanged.
 	ReadOnlyMCP *romcp.Config
+	// EventIntake, when set, mounts POST /v1/events/intake for authenticated
+	// deduplicated OpenObserve, Forgejo/GitHub, Hatchet, and cron event intake.
+	// Nil keeps existing routes unchanged.
+	EventIntake *workstream.IntakeConfig
+	// WorkstreamMCP, when set, mounts the policy-checked spawn_workstream MCP
+	// server (default /mcp/workstream) behind Pomerium worker identity and
+	// Sortie job-token introspection. Nil keeps existing routes unchanged.
+	WorkstreamMCP *workstream.MCPConfig
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -108,6 +117,8 @@ type Grant struct {
 	Attempt      uint64   `json:"attempt"`
 	Flow         string   `json:"flow"`
 	WorkstreamID string   `json:"workstream_id,omitempty"`
+	WorkClass    string   `json:"workclass,omitempty"`
+	SpawnDepth   int      `json:"spawn_depth,omitempty"`
 	AllowedMCP   []string `json:"allowed_mcp,omitempty"`
 }
 
@@ -135,6 +146,8 @@ type Gate struct {
 	breakers        *gatewayBreakers
 	workclassPolicy *workclass.PolicyEvaluator
 	romcp           *romcp.Router
+	eventIntake     *workstream.IntakeHandler
+	workstreamMCP   *workstream.MCPServer
 	directMu        sync.Mutex
 	directTr        *http.Transport
 }
@@ -257,6 +270,78 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		}
 		g.romcp = rt
 	}
+	if cfg.WorkstreamMCP != nil {
+		wsCfg := *cfg.WorkstreamMCP
+		if wsCfg.Logger == nil {
+			wsCfg.Logger = log
+		}
+		if wsCfg.Authenticator == nil {
+			wsCfg.Authenticator = &workstream.IntrospectAuthenticator{
+				IdentityHeader: g.identityHeader,
+				AllowedFlows:   wsCfg.AllowedFlows,
+				Introspect: func(ctx context.Context, token string) (*workstream.TokenGrant, error) {
+					grant, err := g.introspect(ctx, token)
+					if err != nil || grant == nil {
+						return nil, err
+					}
+					return &workstream.TokenGrant{
+						Job:          grant.Job,
+						Attempt:      grant.Attempt,
+						Flow:         grant.Flow,
+						WorkstreamID: grant.WorkstreamID,
+						WorkClass:    grant.WorkClass,
+						SpawnDepth:   grant.SpawnDepth,
+						AllowedMCP:   grant.AllowedMCP,
+					}, nil
+				},
+			}
+		}
+		if wsCfg.Spawner == nil {
+			if wsCfg.SpawnerConfig.Policy == nil {
+				wsCfg.SpawnerConfig.Policy = g.workclassPolicy
+			}
+			if wsCfg.SpawnerConfig.Budget == nil && g.meter != nil {
+				wsCfg.SpawnerConfig.Budget = &gateBudgetProvider{store: g.meter.store}
+			}
+			if wsCfg.SpawnerConfig.Logger == nil {
+				wsCfg.SpawnerConfig.Logger = log
+			}
+		}
+		srv, err := workstream.NewMCPServer(wsCfg)
+		if err != nil {
+			g.Close()
+			return nil, fmt.Errorf("workstream mcp: %w", err)
+		}
+		g.workstreamMCP = srv
+	}
+	if cfg.EventIntake != nil {
+		intakeCfg := *cfg.EventIntake
+		if intakeCfg.Logger == nil {
+			intakeCfg.Logger = log
+		}
+		if intakeCfg.UseControlToken && intakeCfg.Token == "" && intakeCfg.TokenFile == "" && len(intakeCfg.Tokens) == 0 {
+			intakeCfg.Token = g.controlToken
+		}
+		if g.workstreamMCP != nil {
+			if rec, ok := g.workstreamMCP.Spawner().RuntimeState().(workstream.SpawnRecorder); ok {
+				userHook := intakeCfg.OnEvent
+				intakeCfg.OnEvent = func(ctx context.Context, ev workstream.NormalizedEvent) {
+					if (ev.EventType == workstream.EventWorkstreamCompleted || ev.EventType == workstream.EventWorkstreamFailed) && ev.WorkstreamID != "" {
+						rec.RecordComplete(ev.WorkstreamID)
+					}
+					if userHook != nil {
+						userHook(ctx, ev)
+					}
+				}
+			}
+		}
+		ih, err := workstream.NewIntakeHandler(intakeCfg)
+		if err != nil {
+			g.Close()
+			return nil, fmt.Errorf("event intake: %w", err)
+		}
+		g.eventIntake = ih
+	}
 	return g, nil
 }
 
@@ -267,6 +352,105 @@ func (g *Gate) WorkClassPolicy() *workclass.PolicyEvaluator {
 		return nil
 	}
 	return g.workclassPolicy
+}
+
+// EventIntake returns the mounted internal event intake handler, or nil when
+// event intake is disabled.
+func (g *Gate) EventIntake() *workstream.IntakeHandler {
+	if g == nil {
+		return nil
+	}
+	return g.eventIntake
+}
+
+// WorkstreamMCP returns the mounted policy-checked spawn_workstream MCP server,
+// or nil when disabled.
+func (g *Gate) WorkstreamMCP() *workstream.MCPServer {
+	if g == nil {
+		return nil
+	}
+	return g.workstreamMCP
+}
+
+type gateBudgetProvider struct {
+	store *quotaStore
+}
+
+func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
+	if p == nil || p.store == nil {
+		return workstream.BudgetSnapshot{WorkstreamID: workstreamID}, nil
+	}
+	out := workstream.BudgetSnapshot{
+		WorkstreamID: workstreamID,
+	}
+	var defaults QuotaLimits
+	var wsUsage SubjectUsage
+	var hasWS bool
+	if workstreamID != "" {
+		wsSnap := p.store.snapshot("", workstreamID)
+		defaults = wsSnap.Defaults
+		wsUsage, hasWS = wsSnap.Workstreams[workstreamID]
+	}
+	var jobUsage SubjectUsage
+	var hasJob bool
+	if job != "" {
+		jobSnap := p.store.snapshot(job, "")
+		defaults = jobSnap.Defaults
+		jobUsage, hasJob = jobSnap.Jobs[job]
+	}
+	if workstreamID == "" && job == "" {
+		defaults = p.store.snapshot("", "").Defaults
+	}
+
+	if hasWS {
+		out.SpentUSD = wsUsage.CostUSD
+		out.LimitUSD = wsUsage.LimitUSD
+		out.TotalTokens = wsUsage.TotalTokens
+		out.LimitTokens = wsUsage.LimitTokens
+		if wsUsage.Blocked {
+			out.Blocked = true
+			out.StopReason = wsUsage.StopReason
+		}
+	} else {
+		if defaults.WorkstreamMaxUSD > 0 {
+			out.LimitUSD = defaults.WorkstreamMaxUSD
+		}
+		if defaults.WorkstreamMaxTokens > 0 {
+			out.LimitTokens = defaults.WorkstreamMaxTokens
+		}
+	}
+	if hasJob {
+		if jobUsage.Blocked {
+			out.Blocked = true
+			if out.StopReason == "" {
+				out.StopReason = jobUsage.StopReason
+			}
+		}
+		if jobUsage.CostUSD > out.SpentUSD {
+			out.SpentUSD = jobUsage.CostUSD
+		}
+		if jobUsage.TotalTokens > out.TotalTokens {
+			out.TotalTokens = jobUsage.TotalTokens
+		}
+		if jobUsage.LimitUSD > 0 && (out.LimitUSD == 0 || jobUsage.LimitUSD-jobUsage.CostUSD < out.LimitUSD-out.SpentUSD) {
+			out.LimitUSD = jobUsage.LimitUSD
+			out.SpentUSD = jobUsage.CostUSD
+		}
+		if jobUsage.LimitTokens > 0 && (out.LimitTokens == 0 || jobUsage.LimitTokens-jobUsage.TotalTokens < out.LimitTokens-out.TotalTokens) {
+			out.LimitTokens = jobUsage.LimitTokens
+			out.TotalTokens = jobUsage.TotalTokens
+		}
+	} else if out.LimitUSD == 0 && defaults.JobMaxUSD > 0 {
+		out.LimitUSD = defaults.JobMaxUSD
+	}
+	if out.LimitUSD > 0 {
+		rem := out.LimitUSD - out.SpentUSD
+		if rem < 0 {
+			rem = 0
+		}
+		out.RemainingUSD = rem
+	}
+	return out, nil
 }
 
 // Close releases background resources (LLM OTLP worker and idle transports).
@@ -361,6 +545,14 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if g.romcp != nil && r.Method != http.MethodConnect && g.romcp.MatchesPath(r.URL.Path) {
 		g.romcp.ServeHTTP(w, r)
+		return
+	}
+	if g.eventIntake != nil && r.Method != http.MethodConnect && r.URL.Path == workstream.EventIntakePath {
+		g.eventIntake.ServeHTTP(w, r)
+		return
+	}
+	if g.workstreamMCP != nil && r.Method != http.MethodConnect && g.workstreamMCP.MatchesPath(r.URL.Path) {
+		g.workstreamMCP.ServeHTTP(w, r)
 		return
 	}
 	if r.Method != http.MethodConnect {
