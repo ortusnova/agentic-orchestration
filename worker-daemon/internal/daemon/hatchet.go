@@ -18,18 +18,21 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
-// HatchetRuntime binds the Deliverable Adapter registry and the concrete
-// engineering runtime to Hatchet's four workflow steps: prepare_workspace,
-// execute_session, verify_gate and ship_deliverable. A daemon whose
-// configuration names no Hatchet leaves it nil, and its Sortie polling runs
-// exactly as before.
+// HatchetRuntime binds the Deliverable Adapter registry, the concrete
+// engineering runtime, and optional steward workflows (such as
+// release-steward) to the Hatchet worker. A daemon whose configuration names
+// no Hatchet leaves it nil, and its Sortie polling runs exactly as before.
 type HatchetRuntime struct {
 	// Deliverables holds every adapter a step may run.
 	Deliverables *deliverable.Registry
 	// Engineering is the concrete engineering adapter.
 	Engineering *engineering.Adapter
+	// ReleaseSteward is the optional release-steward workflow registered on
+	// this worker when configured.
+	ReleaseSteward *releasesteward.Workflow
 	// Worker is the Hatchet worker.
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
@@ -61,6 +64,9 @@ type HatchetWorkerOptions struct {
 	TLS *tls.Config
 	// Log receives the runtime's diagnostics.
 	Log *slog.Logger
+	// ReleaseSteward optionally registers the release-steward workflow steps
+	// on this Hatchet worker alongside the engineering steps.
+	ReleaseSteward *releasesteward.Workflow
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -108,6 +114,13 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
+	if wopt.ReleaseSteward != nil {
+		rsSteps, rerr := releasesteward.Steps(wopt.ReleaseSteward)
+		if rerr != nil {
+			return nil, rerr
+		}
+		steps = append(steps, rsSteps...)
+	}
 	registry := hatchet.NewRegistry()
 	if err := registry.Register(steps...); err != nil {
 		return nil, err
@@ -130,7 +143,13 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
-	return &HatchetRuntime{Deliverables: deliverables, Engineering: adapter, Worker: worker, Steps: steps}, nil
+	return &HatchetRuntime{
+		Deliverables:   deliverables,
+		Engineering:    adapter,
+		ReleaseSteward: wopt.ReleaseSteward,
+		Worker:         worker,
+		Steps:          steps,
+	}, nil
 }
 
 // Run runs the worker until ctx ends.

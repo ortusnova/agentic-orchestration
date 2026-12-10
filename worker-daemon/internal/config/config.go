@@ -235,6 +235,10 @@ type Hatchet struct {
 	// gpu_arch, backend, kvm, cpu, mem_gib, disk_gib, os, arch, sticky, pressure,
 	// psi_*_avg10, pressure_gate_open, deferral_reason).
 	ExtraLabels map[string]string `json:"extra_labels,omitempty"`
+
+	// ReleaseStewardConfig optionally names an absolute path to the JSON
+	// deployment configuration for the release-steward Hatchet workflow.
+	ReleaseStewardConfig string `json:"release_steward_config,omitempty"`
 }
 
 // ControlPlane is where and how the daemon dials the control plane.
@@ -681,6 +685,9 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		if !labelKeyPattern.MatchString(k) || !labelValuePattern.MatchString(v) {
 			return fieldError("hatchet.extra_labels."+k, fmt.Sprintf("invalid label %q=%q", k, v))
 		}
+	}
+	if h.ReleaseStewardConfig != "" && (!filepath.IsAbs(h.ReleaseStewardConfig) || strings.ContainsRune(h.ReleaseStewardConfig, 0)) {
+		return fieldError("hatchet.release_steward_config", "must be an absolute path")
 	}
 	return nil
 }

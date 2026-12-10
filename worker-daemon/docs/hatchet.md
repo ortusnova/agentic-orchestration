@@ -150,6 +150,19 @@ The engineering runtime's services are:
   read directly from `/etc/worker-daemon/github-token` (never copied into
   `state_dir` or a machine).
 
+## The release-steward workflow
+
+`internal/releasesteward` implements the generic `release-steward` Hatchet
+workflow (zero hardcoded repository names; driven by deployment config and
+the `factory-state` and `openobserve-ro` MCPs):
+
+| Action | Responsibility |
+| --- | --- |
+| `release-steward:collect_and_verify` | Reacts to `pr.merged` events and batch windows (with `urgent` fast-path for `ops-repair`), verifies signed `zot` image digests and required `dev`/`ENV=vm` checks |
+| `release-steward:stage_promotion` | Opens or updates a single batched fleet promotion PR pinning exact digests with a Markdown proof bundle and captured prior rollback digests |
+| `release-steward:human_approval_gate` | Pauses on the human Flux approval gate (`ErrorKindHumanWait`, never auto-merging metal prod in v1); preserves the disabled-by-default `CanaryAutoPromote` extension point (`g4-low-risk-canary-prod-autopromote`) |
+| `release-steward:soak_watch` | Polls `openobserve-ro` error-rate, pod-crashloop/readiness, and active-alert queries over the soak window; opens a clean rollback PR restoring exact prior digests with correlated logs/traces and emits an urgent operator escalation on regression |
+
 ## Tests
 
 `make -C worker-daemon test` runs the worker against an in-process mTLS
