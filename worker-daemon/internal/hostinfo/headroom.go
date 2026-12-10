@@ -96,21 +96,32 @@ type Headroom struct {
 //
 // Disk: s.DiskAvailableGiB less the reserve, less only the disk the
 // jobs must still write, for the same reason.
+//
+// Every term is taken as at least zero, so a host or a job that reports
+// a negative figure on one axis cannot hand back headroom on it.
 func (s Snapshot) Headroom(res Reserve, jobs []Job) Headroom {
+	// A negative figure from a host is no capacity, never a term that
+	// would add headroom back.
+	totalCPU := max(0, s.CPUs)
+	nonSandbox := max(0, s.NonSandboxCPU)
+	memAvailable := max(0, s.MemAvailableGiB)
+	diskAvailable := max(0, s.DiskAvailableGiB)
+	res = Reserve{CPU: max(0, res.CPU), MemGiB: max(0, res.MemGiB), DiskGiB: max(0, res.DiskGiB)}
+
 	h := Headroom{
-		Reserve: res, TotalCPU: s.CPUs,
-		NonSandboxCPU:    s.NonSandboxCPU,
-		MemAvailableGiB:  s.MemAvailableGiB,
-		DiskAvailableGiB: s.DiskAvailableGiB,
+		Reserve: res, TotalCPU: totalCPU,
+		NonSandboxCPU:    nonSandbox,
+		MemAvailableGiB:  memAvailable,
+		DiskAvailableGiB: diskAvailable,
 	}
 	for _, j := range jobs {
 		h.AllocatedCPU += max(0, j.AllocatedCPU)
 		h.UnfaultedMemGiB += max(0, j.MinMemGiB-j.ActualRSSGiB)
 		h.UnfaultedDiskGiB += max(0, j.MinDiskGiB-j.ActualDiskGiB)
 	}
-	h.CPU = max(0, s.CPUs-res.CPU-h.NonSandboxCPU-h.AllocatedCPU)
-	h.MemGiB = max(0, s.MemAvailableGiB-res.MemGiB-h.UnfaultedMemGiB)
-	h.DiskGiB = max(0, s.DiskAvailableGiB-res.DiskGiB-h.UnfaultedDiskGiB)
+	h.CPU = max(0, totalCPU-res.CPU-nonSandbox-h.AllocatedCPU)
+	h.MemGiB = max(0, memAvailable-res.MemGiB-h.UnfaultedMemGiB)
+	h.DiskGiB = max(0, diskAvailable-res.DiskGiB-h.UnfaultedDiskGiB)
 	return h
 }
 

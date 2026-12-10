@@ -106,6 +106,15 @@ func TestHeadroomNeverDoubleCounts(t *testing.T) {
 			wantCPU: 4, wantMem: 16, wantDisk: 250,
 		},
 		{
+			name: "a negative figure from a host adds no headroom",
+			// A probe that read a counter backwards reports -5 CPUs
+			// busy and a negative availability: each term reads as zero.
+			snap: Snapshot{CPUs: 8, MemTotalGiB: 32, MemAvailableGiB: -2, DiskTotalGiB: 500, DiskAvailableGiB: -1,
+				NonSandboxCPU: -5},
+			jobs:    []Job{{AllocatedCPU: 2, MinMemGiB: 4, ActualRSSGiB: 6, MinDiskGiB: 10, ActualDiskGiB: 15}},
+			wantCPU: 8 - 2 - 0 - 2, wantMem: 0, wantDisk: 0,
+		},
+		{
 			name: "headroom never goes negative",
 			snap: Snapshot{CPUs: 2, MemTotalGiB: 8, MemAvailableGiB: 1, DiskTotalGiB: 60, DiskAvailableGiB: 10,
 				NonSandboxCPU: 2},
