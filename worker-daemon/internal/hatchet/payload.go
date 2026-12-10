@@ -87,18 +87,9 @@ func (e *StepEnvelope) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// unmarshalLoose reads a step's requirements and the loose payload it
-// carries, supporting StepEnvelope, bare payloads, and Hatchet v1 V1StepRunData
-// (input, parents, user_data, additional_metadata).
-func unmarshalLoose(b []byte, req *StepRequirements) error {
-	parsed, _, err := decodePayloadBytes(b, "")
-	if err != nil {
-		return err
-	}
-	*req = parsed
-	return nil
-}
-
+// decodePayloadBytes reads a step's requirements and loose payload, supporting
+// StepEnvelope, bare payloads, and Hatchet v1 V1StepRunData (input, parents,
+// user_data, additional_metadata).
 func decodePayloadBytes(b []byte, additionalMeta string) (StepRequirements, map[string]any, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(b, &top); err != nil {
