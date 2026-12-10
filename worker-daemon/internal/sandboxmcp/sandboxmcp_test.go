@@ -401,11 +401,17 @@ func TestSymlinkEscapeIsRefused(t *testing.T) {
 	if err := os.Symlink(h.hostFile("outside.txt"), filepath.Join(ws, "outside-link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(h.hostFile("secret"), filepath.Join(ws, "secret-link")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("/etc", filepath.Join(ws, "etc")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(ws, "dir"), filepath.Join(ws, "inside-link")); err != nil {
 		t.Fatal(err)
+	}
+	if got := h.mustRefuse(ToolReadFile, map[string]any{"path": "secret-link"}); !strings.Contains(got, "outside") {
+		t.Fatalf("read through secret-link: %q", got)
 	}
 
 	// Writing through a symlink that leaves the workspace is refused —
