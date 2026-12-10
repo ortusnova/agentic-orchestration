@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -124,6 +125,11 @@ type AgyACP struct {
 	// StopGrace bounds how long agy gets to stop before it is killed.
 	// Default: [DefaultAgyACPStopGrace].
 	StopGrace Duration `json:"stop_grace"`
+	// Default, when true, opts jobs whose offer names no run.harness
+	// (run.harness == "") into the host-side agy-acp harness while
+	// preserving explicit run.harness values (such as "opencode").
+	// Default: false.
+	Default bool `json:"default,omitempty"`
 }
 
 // Defaults of the agy-acp harness.
@@ -144,26 +150,52 @@ func (a *AgyACP) normalize() error {
 	}
 	if a.Binary == "" {
 		a.Binary = "agy"
+	} else if strings.ContainsRune(a.Binary, 0) {
+		return fieldError("agy_acp.binary", "must not contain NUL")
 	}
-	if a.HomeDir != "" && !filepath.IsAbs(a.HomeDir) {
+	if a.HomeDir != "" && (!filepath.IsAbs(a.HomeDir) || strings.ContainsRune(a.HomeDir, 0)) {
 		return fieldError("agy_acp.home_dir", "must be an absolute path")
 	}
-	for field, p := range map[string]string{"agy_acp.app_data_dir": a.AppDataDir, "agy_acp.gemini_dir": a.GeminiDir} {
-		if p != "" && !filepath.IsAbs(p) {
-			return fieldError(field, "must be an absolute path")
-		}
+	// Real `agy acp` resolves --app-data-dir relative to $HOME/.gemini and
+	// rejects absolute paths ("must not be absolute"), whereas --gemini-dir
+	// requires an absolute path.
+	if a.AppDataDir != "" && !validRelativeSubdir(a.AppDataDir) {
+		return fieldError("agy_acp.app_data_dir", "must be a relative directory name without '..'")
 	}
-	if a.PromptTimeout.Seconds < 0 {
-		return fieldError("agy_acp.prompt_timeout", "must not be negative")
+	if a.GeminiDir != "" && (!filepath.IsAbs(a.GeminiDir) || strings.ContainsRune(a.GeminiDir, 0)) {
+		return fieldError("agy_acp.gemini_dir", "must be an absolute path")
 	}
-	if a.PromptTimeout == (Duration{}) {
-		a.PromptTimeout = Duration{Seconds: DefaultAgyACPPromptTimeout.Seconds()}
+	if err := normalizeOptionalDuration("agy_acp.prompt_timeout", &a.PromptTimeout, DefaultAgyACPPromptTimeout); err != nil {
+		return err
 	}
-	if a.StopGrace.Seconds < 0 {
-		return fieldError("agy_acp.stop_grace", "must not be negative")
+	if err := normalizeOptionalDuration("agy_acp.stop_grace", &a.StopGrace, DefaultAgyACPStopGrace); err != nil {
+		return err
 	}
-	if a.StopGrace == (Duration{}) {
-		a.StopGrace = Duration{Seconds: DefaultAgyACPStopGrace.Seconds()}
+	return nil
+}
+
+func validRelativeSubdir(p string) bool {
+	if p == "" || strings.ContainsRune(p, 0) || filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return false
+	}
+	slash := filepath.ToSlash(p)
+	if slices.Contains(strings.Split(slash, "/"), "..") {
+		return false
+	}
+	clean := filepath.Clean(p)
+	return clean != "." && clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator))
+}
+
+func normalizeOptionalDuration(field string, d *Duration, def time.Duration) error {
+	if d.err != nil {
+		return fieldError(field, d.err.Error())
+	}
+	if *d == (Duration{}) {
+		*d = Duration{Seconds: def.Seconds()}
+		return nil
+	}
+	if !isFiniteNonNeg(d.Seconds) || d.Seconds > maxDurationSeconds {
+		return fieldError(field, fmt.Sprintf("must be a non-negative finite duration up to %gs", maxDurationSeconds))
 	}
 	return nil
 }

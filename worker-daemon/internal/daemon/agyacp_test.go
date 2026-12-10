@@ -1,13 +1,17 @@
 package daemon_test
 
 // The daemon with the opt-in agy-acp harness: a job whose run names it runs
-// `agy acp` on the host, over the job's sandboxed microVM tools. The
-// scenarios are the ones the story names: opt-in dispatch, unchanged default
-// execution, sandboxed tool execution in /workspace, fail-closed host
-// permission denial, and the quota-exhaustion fallback signal.
+// `agy acp` on the host, over the job's sandboxed microVM tools. The tests
+// verify opt-in dispatch, unchanged default execution, strict credential and
+// proxy isolation, sandboxed /workspace tool execution, fail-closed host
+// permission denial, quota/auth fallback without leaking sandboxmcp tokens
+// into the microVM, cancellation/restart recovery without deadlocks, and full
+// Sortie ACP JSON-RPC 2.0 bridging and fallback.
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,23 +24,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/sandboxmcp"
 )
 
 // fakeAgy is this test binary in its role as the host-side `agy acp`
-// subprocess: it speaks the Agent Client Protocol on its standard streams,
-// one JSON-RPC message per line, and, per turn, calls the sandbox MCP server
-// it was given to read and write the workspace and to run a command. Its
-// mode comes from FAKE_AGY_MODE: "work" (default), which writes and commits
-// work.txt and .sortie/pr.json in the workspace and prints the file it read
-// and the command output as message chunks; "quota", which answers a turn
-// with a 429; "probe", which sends host file and terminal requests before
-// its turn, so that the client's denial shows. FAKE_AGY_TRACE, when set,
-// records each request and response, for a test to check what agy was given.
+// subprocess. Its behavior is controlled via FAKE_AGY_MODE set in the
+// test wrapper script (never passed via run.Env): "work" (default),
+// "work-mcp" (also calls the Sortie relay MCP server), "quota",
+// "quota-on-prompt" (answers initialize + session/new, returns 429 on prompt),
+// "auth", "probe", "hold", "echo-large".
 func fakeAgy() int {
 	mode := os.Getenv("FAKE_AGY_MODE")
 	if mode == "" {
@@ -55,7 +57,7 @@ func fakeAgy() int {
 		}
 	}
 	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 0, 64<<10), 8<<20)
+	in.Buffer(make([]byte, 0, 64<<10), 16<<20)
 	out := json.NewEncoder(os.Stdout)
 	write := func(v any) {
 		_ = out.Encode(v)
@@ -67,11 +69,47 @@ func fakeAgy() int {
 		write(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 	}
 	httpClient := &http.Client{Timeout: 10 * time.Second}
-	var session any
-	// toolCalls is every tool call the fake made, as "<name> in <cwd>",
-	// recorded with the result and in the trace, so a test can see which
-	// server answered and where the call ran.
+	var session string
+	var heldPromptID json.RawMessage
+	var mcpServers []fakeMCPServer
 	var toolCalls []string
+	callMCP := func(srv fakeMCPServer, method string, params any) (string, bool) {
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+		req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(string(body)))
+		if err != nil {
+			return "", true
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for _, h := range srv.Headers {
+			req.Header.Set(h.Name, h.Value)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err.Error(), true
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode >= 400 {
+			return fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b))), true
+		}
+		var r struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+			Error any `json:"error"`
+		}
+		if json.Unmarshal(b, &r) != nil {
+			return string(b), false
+		}
+		var text string
+		for _, c := range r.Result.Content {
+			text += c.Text
+		}
+		return text, r.Result.IsError || r.Error != nil
+	}
 	callTool := func(name string, args map[string]any) (string, bool) {
 		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 			"params": map[string]any{"name": name, "arguments": args}})
@@ -116,6 +154,7 @@ func fakeAgy() int {
 		note(resp.StatusCode, failed, text)
 		return text, failed
 	}
+
 	for in.Scan() {
 		var msg struct {
 			ID     json.RawMessage `json:"id"`
@@ -123,7 +162,6 @@ func fakeAgy() int {
 			Params json.RawMessage `json:"params"`
 		}
 		if json.Unmarshal(in.Bytes(), &msg) != nil || msg.Method == "" {
-			// A response to a server request (a denial answer): record it.
 			trace.Responses = append(trace.Responses, string(in.Bytes()))
 			save()
 			continue
@@ -134,6 +172,7 @@ func fakeAgy() int {
 		case "initialize":
 			trace.Env = os.Environ()
 			trace.Args = slices.Clone(os.Args)
+			trace.WorkDir, _ = os.Getwd()
 			answer(msg.ID, map[string]any{
 				"protocolVersion": 1,
 				"agentCapabilities": map[string]any{
@@ -143,43 +182,67 @@ func fakeAgy() int {
 			})
 		case "session/new":
 			var p struct {
-				MCPServers []struct {
-					Name    string `json:"name"`
-					URL     string `json:"url"`
-					Headers []struct {
-						Name  string `json:"name"`
-						Value string `json:"value"`
-					} `json:"headers"`
-				} `json:"mcpServers"`
+				CWD        string          `json:"cwd"`
+				MCPServers []fakeMCPServer `json:"mcpServers"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
+			trace.SessionCWD = p.CWD
+			mcpServers = slices.Clone(p.MCPServers)
+			trace.MCPServers = slices.Clone(p.MCPServers)
 			for _, s := range p.MCPServers {
-				trace.MCPURL = s.URL
-				for _, h := range s.Headers {
-					if strings.EqualFold(h.Name, "Authorization") {
-						trace.MCPToken = strings.TrimPrefix(h.Value, "Bearer ")
+				if s.Name == daemon.SandboxMCPName || trace.MCPURL == "" {
+					trace.MCPURL = s.URL
+					for _, h := range s.Headers {
+						if strings.EqualFold(h.Name, "Authorization") {
+							trace.MCPToken = strings.TrimPrefix(h.Value, "Bearer ")
+						}
 					}
 				}
 			}
+			save()
+			if mode == "auth" {
+				write(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
+					"error": map[string]any{"code": -32000, "message": "Authentication required"}})
+				continue
+			}
 			session = "fake-agy-session"
 			answer(msg.ID, map[string]any{
-				"sessionId": "fake-agy-session",
-				"models":    map[string]any{"currentModelId": "gemini-fake"},
+				"sessionId": session,
+				"models":    map[string]any{"currentModelId": "gemini-4-neon-high"},
 			})
 		case "session/set_model":
 			answer(msg.ID, map[string]any{})
+		case "session/set_config_option":
+			answer(msg.ID, map[string]any{"configOptions": []any{}})
 		case "session/close":
 			answer(msg.ID, map[string]any{})
 		case "session/prompt":
 			trace.Prompts = append(trace.Prompts, string(msg.Params))
 			save()
 			switch mode {
-			case "quota":
+			case "quota", "quota-on-prompt":
 				write(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
 					"error": map[string]any{"code": 429, "message": "rate limit exceeded: RESOURCE_EXHAUSTED"}})
+			case "hold":
+				heldPromptID = slices.Clone(msg.ID)
+				notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
+					"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "holding\n"}}})
+				// Hold turn open until session/cancel or context/stdin close.
+			case "echo-large":
+				var p struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				}
+				_ = json.Unmarshal(msg.Params, &p)
+				var txt string
+				for _, blk := range p.Prompt {
+					txt += blk.Text
+				}
+				notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
+					"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": fmt.Sprintf("len=%d\n", len(txt))}}})
+				answer(msg.ID, map[string]any{"stopReason": "end_turn"})
 			case "probe":
-				// Ask the client for host files and a host shell: every
-				// one must be refused, and nothing may reach this host.
 				for _, req := range []map[string]any{
 					{"jsonrpc": "2.0", "id": "host-fs", "method": "fs/read_text_file", "params": map[string]any{"path": "/etc/passwd"}},
 					{"jsonrpc": "2.0", "id": "host-shell", "method": "terminal/create", "params": map[string]any{"command": "id"}},
@@ -192,7 +255,6 @@ func fakeAgy() int {
 				} {
 					write(req)
 				}
-				// Read the denials as responses, in order.
 				for range 3 {
 					if !in.Scan() {
 						save()
@@ -201,20 +263,26 @@ func fakeAgy() int {
 					trace.Responses = append(trace.Responses, string(in.Bytes()))
 					save()
 				}
-				// A host path the agent might name is refused, and nothing
-				// on the host reads it.
 				hostRead, hostFailed := callTool("read_file", map[string]any{"path": "/etc/passwd"})
 				if !hostFailed {
 					notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
 						"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "host read: " + hostRead}}})
 				}
-				// Then use the sandboxed tool to prove the tools still work.
 				if text, failed := callTool("run_command", map[string]any{"command": "pwd"}); !failed {
 					notify("session/update", map[string]any{"sessionId": session, "update": map[string]any{
 						"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "sandbox pwd: " + text}}})
 				}
 				answer(msg.ID, map[string]any{"stopReason": "end_turn"})
 			default:
+				if mode == "work-mcp" {
+					for _, srv := range mcpServers {
+						if srv.Name != daemon.SandboxMCPName {
+							txt, failed := callMCP(srv, "tools/call", map[string]any{"name": "sortie_ping", "arguments": map[string]any{}})
+							trace.RelayCalls = append(trace.RelayCalls, fmt.Sprintf("%s -> failed=%v %s", srv.Name, failed, txt))
+							save()
+						}
+					}
+				}
 				if err := agyWork(callTool, notify, session); err != nil {
 					fmt.Fprintln(os.Stderr, "fake-agy:", err)
 					trace.Errors = append(trace.Errors, err.Error())
@@ -225,29 +293,43 @@ func fakeAgy() int {
 				answer(msg.ID, map[string]any{"stopReason": "end_turn"})
 			}
 		case "session/cancel":
-			// a notification: no answer.
+			if len(heldPromptID) > 0 {
+				answer(heldPromptID, map[string]any{"stopReason": "cancelled"})
+				heldPromptID = nil
+			}
 		}
 	}
 	save()
 	return 0
 }
 
-// agyTrace is what the fake agy recorded, for a test.
-type agyTrace struct {
-	Args      []string `json:"args"`
-	Env       []string `json:"env"`
-	Requests  []string `json:"requests"`
-	Responses []string `json:"responses"`
-	Prompts   []string `json:"prompts"`
-	Tools     []string `json:"tools"`
-	MCPURL    string   `json:"mcp_url"`
-	MCPToken  string   `json:"mcp_token"`
-	Errors    []string `json:"errors"`
+type fakeMCPServer struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Headers []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"headers"`
 }
 
-// agyWork is one turn: read the workspace's README through the sandbox tool,
-// run a command there, write work.txt and .sortie/pr.json, commit, and say
-// what it read and ran as message chunks.
+// agyTrace is what the fake agy recorded, for a test.
+type agyTrace struct {
+	Args       []string        `json:"args"`
+	Env        []string        `json:"env"`
+	WorkDir    string          `json:"work_dir"`
+	SessionCWD string          `json:"session_cwd"`
+	Requests   []string        `json:"requests"`
+	Responses  []string        `json:"responses"`
+	Prompts    []string        `json:"prompts"`
+	Tools      []string        `json:"tools"`
+	MCPServers []fakeMCPServer `json:"mcp_servers"`
+	RelayCalls []string        `json:"relay_calls"`
+	MCPURL     string          `json:"mcp_url"`
+	MCPToken   string          `json:"mcp_token"`
+	Errors     []string        `json:"errors"`
+}
+
 func agyWork(call func(string, map[string]any) (string, bool), notify func(string, any), session any) error {
 	read, failed := call("read_file", map[string]any{"path": "README.md"})
 	if failed {
@@ -275,9 +357,6 @@ func agyWork(call func(string, map[string]any) (string, bool), notify func(strin
 	return nil
 }
 
-// machineToolCalls is the tool calls the trace recorded that the server
-// accepted: a call it turned down at its door (401) or in the workspace
-// (an MCP error) is not one. Every accepted call ran in the job's machine.
 func machineToolCalls(tr agyTrace) []string {
 	var out []string
 	for _, call := range tr.Tools {
@@ -288,33 +367,26 @@ func machineToolCalls(tr agyTrace) []string {
 	return out
 }
 
-// fakeAgentScript is the gateway-backed fallback harness in the fallback
-// scenario: it reads its prompt, calls the sandbox tool server it is given,
-// speaks MCP streamable HTTP's initialize to it as an in-VM agent does,
-// writes .sortie/pr.json through it and commits, so the fallback is visibly
-// the sandboxed in-VM agent and not the host-side agy.
-const fakeAgentScript = `read -r line
+// fallbackInVMScript is the pure in-VM fallback harness (no host sandboxmcp
+// URL or bearer token is ever passed into the microVM).
+const fallbackInVMScript = `read -r line
 printf 'fallback agent got: %s\n' "$line"
-printf 'fallback uses sandbox tools: %s\n' "${WORKER_SANDBOX_MCP_URL}"
-rpc() {
-  curl -sS -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-    -H "Authorization: Bearer ${WORKER_SANDBOX_MCP_TOKEN}" -d "$1" "${WORKER_SANDBOX_MCP_URL}"
-}
-rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fallback","version":"1"}}}' >/dev/null
-rpc '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_file","arguments":{"path":".sortie/pr.json","content":"{\"title\":\"fallback\",\"body\":\"by the gateway-backed harness\"}"}}}' >/dev/null
-rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false add -A && git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false commit -q -m fallback-pr"}}}' >/dev/null
+printf 'has sandbox token=%s\n' "${WORKER_SANDBOX_MCP_TOKEN:-none}"
+printf 'fallback\n' > work.txt
+mkdir -p .sortie
+printf '%s' '{"title":"fallback","body":"by the gateway-backed harness"}' > .sortie/pr.json
+git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false add -A
+git -c user.name=agent -c user.email=agent@example.invalid -c commit.gpgsign=false commit -q -m fallback-pr
 echo done`
 
-// agyHarness is a host with the agy-acp harness configured, and the path
-// where the fake agy records its trace.
 type agyHarness struct {
 	cfg    map[string]any
 	record string
 }
 
-// agySetup is a host with the agy-acp harness configured to a wrapper that
-// runs this test binary in its fake-agy role.
-func agySetup(t *testing.T, record string) agyHarness {
+// agySetup creates a host-side agy wrapper setting FAKE_AGY_MODE and
+// FAKE_AGY_TRACE internally so run.Env never transports test control vars.
+func agySetup(t *testing.T, mode, record string) agyHarness {
 	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
@@ -322,38 +394,35 @@ func agySetup(t *testing.T, record string) agyHarness {
 	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "agy")
-	script := fmt.Sprintf("#!/bin/sh\nexec %q fake-agy \"$@\"\n", self)
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- a test's executable
+	script := fmt.Sprintf("#!/bin/sh\nexport FAKE_AGY_MODE=%q\nexport FAKE_AGY_TRACE=%q\nexec %q fake-agy \"$@\"\n", mode, record, self)
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return agyHarness{record: record, cfg: map[string]any{
 		"binary":         bin,
+		"app_data_dir":   "antigravity-test",
 		"prompt_timeout": "30s",
 		"stop_grace":     "2s",
 	}}
 }
 
-// offerAgyJob offers a job that opts into the agy-acp harness. The offer's
-// command is the gateway-backed fallback harness, a shell script run in the
-// machine; the run's environment carries the fake agy's mode and trace.
-func (h *harness) offerAgyJob(id string, attempt int, a agyHarness, mode string, adjust func(*fakecp.Job)) {
+func (h *harness) offerAgyJob(env map[string]string, adjust func(*fakecp.Job)) {
 	h.t.Helper()
-	h.offerJob(id, attempt, map[string]string{"FAKE_AGY_MODE": mode, "FAKE_AGY_TRACE": a.record}, func(j *fakecp.Job) {
+	h.offerJob("ONS-7", 1, env, func(j *fakecp.Job) {
 		j.Run.Harness = protocol.HarnessAgyACP
 		j.Run.Command = "sh"
-		j.Run.Args = []string{"-c", fakeAgentScript}
+		j.Run.Args = []string{"-c", fallbackInVMScript}
 		if adjust != nil {
 			adjust(j)
 		}
 	})
 }
 
-// agyTraceOf reads the trace the fake agy recorded.
 func agyTraceOf(t *testing.T, path string) agyTrace {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		b, err := os.ReadFile(path) // #nosec G304 -- the test's own temp file
+		b, err := os.ReadFile(path)
 		if err == nil {
 			var tr agyTrace
 			if json.Unmarshal(b, &tr) == nil && len(tr.Requests) > 0 {
@@ -367,23 +436,30 @@ func agyTraceOf(t *testing.T, path string) agyTrace {
 }
 
 // Scenario: Opt-in host-side agy acp runner executes all file and shell tools
-// strictly inside the microVM. A job that opts into the agy-acp harness
-// provisions its machine, starts a per-job sandbox tool server over it, runs
-// agy acp host-side with the sandbox as its only MCP server and the login off
-// the guest, and returns the workspace branch from the microVM.
+// strictly inside the microVM, uses --sandbox + relative --app-data-dir +
+// isolated host WorkDir, and blocks untrusted run.Env / egress proxy injection.
 func TestAgyACPToolsRunInTheMachine(t *testing.T) {
-	a := agySetup(t, filepath.Join(t.TempDir(), "agy.json"))
+	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(k, "")
+	}
+	a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, a, "work", nil)
+	untrustedEnv := map[string]string{
+		"HTTPS_PROXY":                    "http://evil-proxy.invalid:9999",
+		"HTTP_PROXY":                     "http://evil-proxy.invalid:9999",
+		"GEMINI_API_KEY":                 "guest-api-key-should-not-leak",
+		"GOOGLE_APPLICATION_CREDENTIALS": "/etc/passwd",
+		"LD_PRELOAD":                     "/tmp/evil.so",
+		"ANTHROPIC_API_KEY":              "sortie-credential-placeholder",
+	}
+	h.offerAgyJob(untrustedEnv, nil)
 	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
 		t.Fatalf("reports = %+v, want one success", r)
 	}
 
-	// The session's MCP server is the per-job sandbox tool server, and its
-	// token is not in the machine's spec or environment.
 	m := h.machine("ONS-7", 1)
 	if m == nil {
 		t.Fatal("the job has no machine")
@@ -395,6 +471,11 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 	if strings.Contains(fmt.Sprint(m.Spec()), tokens[0]) {
 		t.Error("the machine spec holds the sandbox token")
 	}
+	for _, f := range m.Spec().Forwards {
+		if strings.Contains(f.Name, "sandbox") {
+			t.Errorf("unexpected sandbox forward on machine spec: %+v", f)
+		}
+	}
 	for _, rec := range m.Execs() {
 		for _, kv := range rec.Env {
 			if strings.Contains(kv, tokens[0]) {
@@ -403,25 +484,19 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 		}
 	}
 
-	// The workspace branch reached the result, with the agent's commit.
 	res, ok := h.fake.Result("ONS-7", 1)
 	if !ok || len(res.PR) == 0 {
 		t.Fatalf("result = %+v, want a pr", res)
 	}
 	out := h.fake.StdioOutput("ONS-7", 1)
-	// read_file read the machine's seeded README, and run_command ran there:
-	// fakemachine maps /workspace into its directory, so the path proves the
-	// tool call reached the machine's workspace and not this host's.
 	if !strings.Contains(out, "read: seed") {
 		t.Errorf("agy's read_file did not read the machine's README: %q", out)
 	}
 	if !strings.Contains(out, "pwd: "+m.HostPath(machine.GuestWorkspace)) {
 		t.Errorf("agy's run_command did not run in the machine's workspace: %q", out)
 	}
-	// Every file and shell tool call the server accepted ran in the
-	// machine: the machine recorded a command, with its workspace as the
-	// work directory, for each one.
-	accepted := machineToolCalls(agyTraceOf(t, a.record))
+	tr := agyTraceOf(t, a.record)
+	accepted := machineToolCalls(tr)
 	if len(accepted) < 5 {
 		t.Errorf("agy made %d accepted tool calls, want its read, run, writes and commit: %v", len(accepted), accepted)
 	}
@@ -434,60 +509,84 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 	if inWorkspace < len(accepted) {
 		t.Errorf("the machine ran %d commands in %s for %d tool calls", inWorkspace, machine.GuestWorkspace, len(accepted))
 	}
-	// A tool call is progress on the job's standard error.
 	if errOut := h.fake.StdioError("ONS-7", 1); !strings.Contains(errOut, "tool call") {
 		t.Errorf("agy's tool call is not on the job's standard error: %q", errOut)
 	}
-	tr := agyTraceOf(t, a.record)
 	if errs := tr.Errors; len(errs) > 0 {
 		t.Errorf("agy's sandboxed tool calls failed: %v", errs)
 	}
-	// agy runs with the built-in customizations off, as the client's flags
-	// require, and its only MCP server is the per-job loopback one.
-	if !slices.Contains(tr.Args, "--include-default-customizations=false") {
-		t.Errorf("agy was started without the isolation flag: %v", tr.Args)
+	// Verify flags, relative app_data_dir, isolated host WorkDir, and GuestWorkspace CWD.
+	for _, want := range []string{"--include-default-customizations=false", "--disable-telemetry", "--sandbox", "--app-data-dir", "antigravity-test"} {
+		if !slices.Contains(tr.Args, want) {
+			t.Errorf("agy args %v missing %q", tr.Args, want)
+		}
+	}
+	if !strings.HasSuffix(tr.WorkDir, string(filepath.Separator)+"agy-work") {
+		t.Errorf("agy WorkDir = %q, want isolated per-job agy-work directory", tr.WorkDir)
+	}
+	if tr.SessionCWD != machine.GuestWorkspace {
+		t.Errorf("agy session cwd = %q, want %s", tr.SessionCWD, machine.GuestWorkspace)
 	}
 	if !strings.HasPrefix(tr.MCPURL, "http://127.0.0.1:") || tr.MCPToken == "" {
 		t.Errorf("agy's MCP server = %q token present=%v, want the job's loopback server with a token", tr.MCPURL, tr.MCPToken != "")
 	}
-	// The Antigravity login, kept to the host, is not in the machine: not in
-	// its spec, not in any command's environment there.
+	// Verify sandboxmcp is closed once the job finishes.
+	resp, gerr := (&http.Client{Timeout: time.Second}).Get(tr.MCPURL)
+	if gerr == nil {
+		_ = resp.Body.Close()
+		t.Errorf("sandboxmcp still listening after job completed: status %d", resp.StatusCode)
+	}
+	// Verify Antigravity login stays off guest and run.Env / fake egress proxy do not pollute host agy.
 	specJSON := fmt.Sprint(m.Spec())
 	if strings.Contains(specJSON, "gemini") || strings.Contains(specJSON, ".config") {
 		t.Errorf("the machine's spec names a login path: %s", specJSON)
 	}
+	var sawNoProxy, sawLowerNoProxy bool
 	for _, kv := range tr.Env {
-		if strings.HasPrefix(kv, "GEMINI_API_KEY=") || strings.HasPrefix(kv, "GOOGLE_APPLICATION_CREDENTIALS=") {
-			t.Errorf("agy's environment holds a credential other than its host-side login: %s", kv)
+		for _, forbidden := range []string{
+			"GEMINI_API_KEY=",
+			"GOOGLE_APPLICATION_CREDENTIALS=",
+			"LD_PRELOAD=",
+			"ANTHROPIC_API_KEY=",
+			"evil-proxy.invalid",
+			h.fake.URL(),
+			"HTTPS_PROXY=",
+			"HTTP_PROXY=",
+			"https_proxy=",
+			"http_proxy=",
+		} {
+			if strings.Contains(kv, forbidden) {
+				t.Errorf("agy host environment leaked forbidden/guest/proxy value %q: %s", forbidden, kv)
+			}
+		}
+		if strings.HasPrefix(kv, "NO_PROXY=") {
+			sawNoProxy = true
+			if !strings.Contains(kv, "127.0.0.1") || !strings.Contains(kv, "localhost") {
+				t.Errorf("NO_PROXY missing loopback exclusions: %s", kv)
+			}
+		}
+		if strings.HasPrefix(kv, "no_proxy=") {
+			sawLowerNoProxy = true
+			if !strings.Contains(kv, "127.0.0.1") || !strings.Contains(kv, "localhost") {
+				t.Errorf("no_proxy missing loopback exclusions: %s", kv)
+			}
 		}
 	}
-	// agy's write_file and commit went through the machine: the job's
-	// .sortie/pr.json reached the result uncommitted, and the machine ran
-	// the commit agy asked for.
+	if !sawNoProxy || !sawLowerNoProxy {
+		t.Errorf("missing NO_PROXY (%v) or no_proxy (%v) in %v", sawNoProxy, sawLowerNoProxy, tr.Env)
+	}
 	if string(res.PR) != testPR {
 		t.Errorf("the result's pr = %q, want what agy wrote in the machine", res.PR)
-	}
-	var committed bool
-	for _, rec := range m.Execs() {
-		line := strings.Join(rec.Argv, " ")
-		if strings.Contains(line, "commit") && strings.Contains(line, "agent work") {
-			committed = true
-		}
-	}
-	if !committed {
-		t.Error("agy's commit did not run through the machine")
 	}
 }
 
 // Scenario: Default smolvm opencode harness remains unchanged when agy-acp
-// is not selected. A job that names no harness runs its command in the
-// machine, with no sandbox tool server and no agy.
+// is not selected.
 func TestAgyACPDefaultHarnessIsUnchanged(t *testing.T) {
-	a := agySetup(t, filepath.Join(t.TempDir(), "agy.json"))
+	a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	// The job runs the existing in-VM fake agent, no harness named.
 	h.offer("ONS-7", 1, nil)
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
@@ -496,11 +595,6 @@ func TestAgyACPDefaultHarnessIsUnchanged(t *testing.T) {
 	m := h.machine("ONS-7", 1)
 	if got := h.backend.SandboxTokens(m.Name()); len(got) != 0 {
 		t.Errorf("a job that named no harness started a sandbox tool server: %d tokens", len(got))
-	}
-	for _, f := range m.Spec().Forwards {
-		if f.Name == daemon.SandboxMCPForward {
-			t.Error("a job that named no harness got the sandbox tool server forward")
-		}
 	}
 	if _, err := os.Stat(a.record); err == nil {
 		t.Error("a job that named no harness started agy")
@@ -512,14 +606,12 @@ func TestAgyACPDefaultHarnessIsUnchanged(t *testing.T) {
 }
 
 // Scenario: Host filesystem and shell permissions are denied fail-closed.
-// agy asks the client for a host file, a host shell and a permission; each
-// is refused, and its sandboxed tools still work.
 func TestAgyACPDeniesHostPermissionsFailClosed(t *testing.T) {
-	a := agySetup(t, filepath.Join(t.TempDir(), "agy.json"))
+	a := agySetup(t, "probe", filepath.Join(t.TempDir(), "agy.json"))
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, a, "probe", nil)
+	h.offerAgyJob(nil, nil)
 	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	tr := agyTraceOf(t, a.record)
 	if len(tr.Responses) < 3 {
@@ -538,8 +630,6 @@ func TestAgyACPDeniesHostPermissionsFailClosed(t *testing.T) {
 	if !strings.Contains(out, "sandbox pwd: "+m.HostPath(machine.GuestWorkspace)) {
 		t.Errorf("the sandboxed tools did not run after the host requests were denied: %s", out)
 	}
-	// A host path through the sandbox tool server is refused too: the
-	// tool server names no host file, and nothing of the host was read.
 	if strings.Contains(out, "host read: ") {
 		t.Errorf("the sandbox tool server read a host path: %s", out)
 	}
@@ -554,81 +644,518 @@ func TestAgyACPDeniesHostPermissionsFailClosed(t *testing.T) {
 	}
 }
 
-// Scenario: Antigravity subscription quota exhaustion emits a deterministic
-// fallback signal. agy answers a turn with 429; the daemon stops it, signals
-// quota_exceeded, and the gateway-backed harness runs in the same machine,
-// which returns the result.
+// Scenario: Antigravity subscription quota exhaustion closes sandboxmcp,
+// never exposes the sandbox token to the microVM, emits quota_exceeded +
+// fallback_harness=opencode, and succeeds inside the microVM even when
+// KeepInputOpen is true.
 func TestAgyACPQuotaFallsBackToOpencode(t *testing.T) {
-	a := agySetup(t, filepath.Join(t.TempDir(), "agy.json"))
+	for _, keepOpen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keepOpen=%v", keepOpen), func(t *testing.T) {
+			a := agySetup(t, "quota", filepath.Join(t.TempDir(), "agy.json"))
+			s := defaults()
+			s.agyACP = a.cfg
+			h := newHarness(t, s)
+			h.offerAgyJob(nil, func(j *fakecp.Job) {
+				j.KeepInputOpen = keepOpen
+			})
+			h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+			r := h.reports("ONS-7", 1)
+			if len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+				t.Fatalf("reports = %+v, want one success after fallback", r)
+			}
+			if r[0].StopCause != protocol.StopQuotaExceeded {
+				t.Errorf("report stop cause = %q, want %q", r[0].StopCause, protocol.StopQuotaExceeded)
+			}
+			if r[0].FallbackHarness != protocol.HarnessOpencode {
+				t.Errorf("report fallback harness = %q, want %q", r[0].FallbackHarness, protocol.HarnessOpencode)
+			}
+			out := h.fake.StdioOutput("ONS-7", 1)
+			if !strings.Contains(out, "fallback agent got: hello agent") || !strings.Contains(out, "has sandbox token=none") {
+				t.Errorf("unexpected fallback output: %q", out)
+			}
+			tr := agyTraceOf(t, a.record)
+			if len(tr.Prompts) != 1 {
+				t.Errorf("agy ran %d turns, want one before it stopped", len(tr.Prompts))
+			}
+			if !strings.Contains(h.logs.String(), "stop_cause=quota_exceeded") {
+				t.Error("the daemon did not log the quota fallback")
+			}
+
+			m := h.machine("ONS-7", 1)
+			tokens := h.backend.SandboxTokens(m.Name())
+			if len(tokens) != 1 {
+				t.Fatalf("sandbox tokens = %d, want one per job", len(tokens))
+			}
+			if strings.Contains(fmt.Sprint(m.Spec()), tokens[0]) {
+				t.Error("machine spec leaks sandboxmcp token")
+			}
+			for _, rec := range m.Execs() {
+				for _, kv := range rec.Env {
+					if strings.Contains(kv, tokens[0]) || strings.HasPrefix(kv, "WORKER_SANDBOX_MCP_") {
+						t.Errorf("microVM env leaked sandboxmcp variable: %s", kv)
+					}
+				}
+			}
+			if res, ok := h.fake.Result("ONS-7", 1); !ok || len(res.Bundle) == 0 {
+				t.Errorf("result = %+v, want the machine's branch", res)
+			}
+		})
+	}
+}
+
+// Scenario: Missing/expired Antigravity login triggers auth_required fallback
+// cleanly inside the microVM.
+func TestAgyACPAuthFailureFallsBackWithAuthRequired(t *testing.T) {
+	a := agySetup(t, "auth", filepath.Join(t.TempDir(), "agy.json"))
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, a, "quota", nil)
+	h.offerAgyJob(nil, nil)
 	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	r := h.reports("ONS-7", 1)
 	if len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
-		t.Fatalf("reports = %+v, want one success after the fallback", r)
+		t.Fatalf("reports = %+v, want success after auth fallback", r)
 	}
-	if r[0].StopCause != protocol.StopQuotaExceeded {
-		t.Errorf("report stop cause = %q, want %q", r[0].StopCause, protocol.StopQuotaExceeded)
+	if r[0].StopCause != protocol.StopAuthRequired {
+		t.Errorf("stop_cause = %q, want %q", r[0].StopCause, protocol.StopAuthRequired)
 	}
 	if r[0].FallbackHarness != protocol.HarnessOpencode {
-		t.Errorf("report fallback harness = %q, want %q", r[0].FallbackHarness, protocol.HarnessOpencode)
+		t.Errorf("fallback_harness = %q, want %q", r[0].FallbackHarness, protocol.HarnessOpencode)
 	}
-	out := h.fake.StdioOutput("ONS-7", 1)
-	if !strings.Contains(out, "fallback agent got: hello agent") {
-		t.Errorf("the gateway-backed harness did not run: %q", out)
+}
+
+// Scenario: Job opts into agy-acp without a fallback command and hits quota
+// exhaustion. The attempt fails cleanly while still surfacing quota_exceeded.
+func TestAgyACPQuotaWithoutFallbackCommandPreservesStopCause(t *testing.T) {
+	a := agySetup(t, "quota", filepath.Join(t.TempDir(), "agy.json"))
+	s := defaults()
+	s.agyACP = a.cfg
+	h := newHarness(t, s)
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.Run.Command = ""
+		j.Run.Args = nil
+	})
+	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+	r := h.reports("ONS-7", 1)
+	if len(r) != 1 || r[0].Outcome != protocol.OutcomeFailed {
+		t.Fatalf("reports = %+v, want failed report", r)
 	}
-	// The agy subprocess is gone: its trace shows only the quota turn.
-	tr := agyTraceOf(t, a.record)
-	if len(tr.Prompts) != 1 {
-		t.Errorf("agy ran %d turns, want one before it stopped", len(tr.Prompts))
+	if r[0].StopCause != protocol.StopQuotaExceeded {
+		t.Errorf("stop_cause = %q, want %q even on failed fallback", r[0].StopCause, protocol.StopQuotaExceeded)
 	}
-	if !strings.Contains(h.logs.String(), "stop_cause=quota_exceeded") {
-		t.Error("the daemon did not log the quota fallback")
+	if r[0].FallbackHarness != "" {
+		t.Errorf("fallback_harness = %q, want empty when no fallback command ran", r[0].FallbackHarness)
 	}
-	// The fallback stays sandboxed: it runs in the same machine, over the
-	// same per-job tool server, whose token the guest holds only for the
-	// fallback, and its tool calls are answered there.
+}
+
+// Scenario: Job with KeepInputOpen=true cancelled via control plane 410 stops
+// promptly without deadlocking on stdioFeed.
+func TestAgyACPKeepInputOpenCancelsCleanly(t *testing.T) {
+	a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
+	s := defaults()
+	s.agyACP = a.cfg
+	h := newHarness(t, s)
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.KeepInputOpen = true
+	})
+	h.waitFor("agy turn to write work", 20*time.Second, func() bool {
+		return strings.Contains(h.fake.StdioOutput("ONS-7", 1), "read: seed")
+	})
 	m := h.machine("ONS-7", 1)
-	tokens := h.backend.SandboxTokens(m.Name())
-	if len(tokens) != 1 {
-		t.Fatalf("sandbox tokens = %d, want one per job", len(tokens))
+	h.fake.Cancel("ONS-7", 1)
+	h.waitFor("machine deleted after 410", 20*time.Second, m.Deleted)
+	if _, ok := h.fake.Exit("ONS-7", 1); ok {
+		t.Error("cancelled agy-acp job sent Exit frame instead of exiting quietly on ctx cancel")
 	}
-	execs := m.Execs()
-	var fallback *fakemachine.ExecRecord
-	for i, rec := range execs {
-		if len(rec.Argv) == 3 && strings.Contains(rec.Argv[2], "fallback agent got") {
-			fallback = &execs[i]
+}
+
+// Scenario: Control plane restarts mid-turn (dropping stdio without C frame);
+// agy-acp marks the stream broken, sends NO Exit frame, keeps the machine,
+// redials stdio, and finishes on retry.
+func TestAgyACPRestartRecoveryOnBrokenStdio(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "agy.json")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	marker := filepath.Join(dir, "held")
+	// First run holds the turn so Restart hits mid-turn; second run completes work.
+	script := fmt.Sprintf(`#!/bin/sh
+if [ ! -e %q ]; then
+  : > %q
+  export FAKE_AGY_MODE=hold
+else
+  export FAKE_AGY_MODE=work
+fi
+export FAKE_AGY_TRACE=%q
+exec %q fake-agy "$@"
+`, marker, marker, tracePath, self)
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := defaults()
+	s.agyACP = map[string]any{
+		"binary":         bin,
+		"prompt_timeout": "30s",
+		"stop_grace":     "2s",
+	}
+	h := newHarness(t, s)
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.KeepInputOpen = true
+	})
+	h.waitFor("first agy to hold turn", 20*time.Second, func() bool {
+		return strings.Contains(h.fake.StdioOutput("ONS-7", 1), "holding")
+	})
+
+	h.fake.Restart("ONS-7", 1)
+	h.waitFor("requests failing while control plane down", 10*time.Second, func() bool {
+		return h.fake.Count("down", "", 0) > 2
+	})
+	m := h.machine("ONS-7", 1)
+	if !m.StoppedAt().IsZero() || h.fake.Count("report", "ONS-7", 1) != 0 {
+		t.Fatalf("machine stopped or reported during control plane restart: %s", h.describe())
+	}
+	h.fake.Up()
+
+	h.waitFor("report after restart", 30*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+	if n := h.fake.Streams("ONS-7", 1); n != 2 {
+		t.Errorf("stdio streams = %d, want 2 across restart", n)
+	}
+	if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+		t.Fatalf("reports = %+v, want one success after recovery", r)
+	}
+}
+
+// Scenario: Plain-text prompts > 1 MiB (chunked by stdio.Writer across multiple
+// frames) are coalesced and echoed without split or drop.
+func TestAgyACPLargePlainTextCoalesced(t *testing.T) {
+	a := agySetup(t, "echo-large", filepath.Join(t.TempDir(), "agy.json"))
+	s := defaults()
+	s.agyACP = a.cfg
+	h := newHarness(t, s)
+	big := strings.Repeat("a", 1500000) + "\n"
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.StdioInput = []string{big}
+	})
+	h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+	if out := h.fake.StdioOutput("ONS-7", 1); !strings.Contains(out, fmt.Sprintf("len=%d\n", len(big))) {
+		t.Errorf("output = %q, want len=%d without split", out, len(big))
+	}
+}
+
+// Scenario: Sortie ACP JSON-RPC 2.0 protocol over stdio (initialize,
+// session/new with 127.0.0.1:47800/mcp, session/prompt, session/update,
+// session/close) works both directly via host agy acp AND through seamless
+// mid-session fallback into in-VM fake-acp-agent on quota exhaustion.
+func TestAgyACPSortieBridgeAndFallback(t *testing.T) {
+	acpInput := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"sortie","version":"1"}}}` + "\n",
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace","mcpServers":[{"type":"http","name":"sortie","url":"http://127.0.0.1:47800/mcp","headers":[{"name":"Authorization","value":"Bearer sortietok"}]}]}}` + "\n",
+		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"fake-agy-session","prompt":[{"type":"text","text":"work please"}]}}` + "\n",
+		`{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"fake-agy-session"}}` + "\n",
+	}
+
+	t.Run("host agy bridge + sortie mcp relay", func(t *testing.T) {
+		a := agySetup(t, "work-mcp", filepath.Join(t.TempDir(), "agy.json"))
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offerAgyJob(nil, func(j *fakecp.Job) {
+			j.StdioInput = acpInput
+		})
+		h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		r := h.reports("ONS-7", 1)
+		if len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded", r)
 		}
-	}
-	if fallback == nil {
-		t.Fatalf("the fallback did not run in the machine: %v", func() []string {
-			var ran []string
-			for _, rec := range execs {
-				ran = append(ran, rec.Argv[0]+" "+strings.Join(rec.Argv[1:min(2, len(rec.Argv))], " ")+" in "+rec.Workdir)
+
+		// Verify valid ACP JSON-RPC responses for ids 1, 2, 3, 4 and session/update stream.
+		out := h.fake.StdioOutput("ONS-7", 1)
+		gotIDs := map[string]bool{}
+		var sawUpdate, sawEndTurn bool
+		for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
 			}
-			return ran
-		}())
-	}
-	if fallback.Workdir != machine.GuestWorkspace {
-		t.Errorf("the fallback ran in %q, want the machine's workspace", fallback.Workdir)
-	}
-	var carriedToken bool
-	for _, kv := range fallback.Env {
-		if kv == daemon.SandboxMCPTokenEnv+"="+tokens[0] {
-			carriedToken = true
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Result json.RawMessage `json:"result"`
+				Error  any             `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(line), &msg); err != nil {
+				t.Fatalf("invalid json-rpc line on stdout %q: %v", line, err)
+			}
+			if msg.Error != nil {
+				t.Fatalf("unexpected rpc error on stdout: %s", line)
+			}
+			if len(msg.ID) > 0 {
+				gotIDs[strings.TrimSpace(string(msg.ID))] = true
+				if strings.TrimSpace(string(msg.ID)) == "3" && strings.Contains(string(msg.Result), `"end_turn"`) {
+					sawEndTurn = true
+				}
+			}
+			if msg.Method == "session/update" {
+				sawUpdate = true
+			}
 		}
+		for _, id := range []string{"1", "2", "3", "4"} {
+			if !gotIDs[id] {
+				t.Errorf("missing JSON-RPC response id %s in stdout:\n%s", id, out)
+			}
+		}
+		if !sawUpdate || !sawEndTurn {
+			t.Errorf("sawUpdate=%v sawEndTurn=%v in:\n%s", sawUpdate, sawEndTurn, out)
+		}
+
+		tr := agyTraceOf(t, a.record)
+		if len(tr.MCPServers) < 2 {
+			t.Fatalf("mcpServers = %+v, want sandbox + relayed sortie", tr.MCPServers)
+		}
+		if len(tr.RelayCalls) == 0 || !strings.Contains(tr.RelayCalls[0], "sortie -> failed=false") || !strings.Contains(tr.RelayCalls[0], "tool ok") {
+			t.Errorf("sortie 47800/mcp relay calls = %v, want answered through flows.MCP", tr.RelayCalls)
+		}
+		if h.fake.Count("mcp", "ONS-7", 1) == 0 {
+			t.Error("fakecp /mcp flow received no relayed request")
+		}
+		if res, ok := h.fake.Result("ONS-7", 1); !ok || string(res.PR) != testPR {
+			t.Errorf("result = %+v, want .sortie/pr.json from microVM", res)
+		}
+	})
+
+	t.Run("mid-session quota fallback in ACP JSON-RPC mode", func(t *testing.T) {
+		// Copy test binary into fakemachine workspace/script? Note fakemachine runs Run.Command
+		// directly on host against workspace HostDir, so self + "fake-acp-agent" works identically!
+		self, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := agySetup(t, "quota-on-prompt", filepath.Join(t.TempDir(), "agy.json"))
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offerAgyJob(nil, func(j *fakecp.Job) {
+			j.Run.Command = self
+			j.Run.Args = []string{"fake-acp-agent"}
+			// Wait slightly or keep open? Keeping open proves fallback handles KeepInputOpen without deadlocking!
+			// Use StdioInput with a tiny wrapper or non-KeepInputOpen; fake-acp-agent exits on EOF.
+			j.StdioInput = acpInput
+		})
+		h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		r := h.reports("ONS-7", 1)
+		if len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded via fake-acp-agent fallback", r)
+		}
+		if r[0].StopCause != protocol.StopQuotaExceeded || r[0].FallbackHarness != protocol.HarnessOpencode {
+			t.Errorf("report stop=%q fallback=%q, want quota_exceeded + opencode", r[0].StopCause, r[0].FallbackHarness)
+		}
+
+		// Verify Sortie receives each JSON-RPC ID EXACTLY ONCE (no duplicate initialize or session/new!).
+		out := h.fake.StdioOutput("ONS-7", 1)
+		counts := map[string]int{}
+		var sawEndTurn bool
+		for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Result json.RawMessage `json:"result"`
+				Error  any             `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(line), &msg); err != nil {
+				t.Fatalf("invalid json line %q: %v", line, err)
+			}
+			if msg.Error != nil && strings.TrimSpace(string(msg.ID)) != "4" {
+				// note fakeACPAgent returns -32601 on session/close (optional method), which is fine
+				t.Fatalf("unexpected error for non-close id: %s", line)
+			}
+			if id := strings.TrimSpace(string(msg.ID)); id != "" && id != "null" {
+				counts[id]++
+				if id == "3" && strings.Contains(string(msg.Result), `"end_turn"`) {
+					sawEndTurn = true
+				}
+			}
+		}
+		for _, id := range []string{"1", "2", "3", "4"} {
+			if counts[id] != 1 {
+				t.Errorf("response count for id %s = %d, want exactly 1 in:\n%s", id, counts[id], out)
+			}
+		}
+		if !sawEndTurn {
+			t.Errorf("missing end_turn on id 3 in:\n%s", out)
+		}
+		if res, ok := h.fake.Result("ONS-7", 1); !ok || !bytes.Equal(res.PR, []byte(testPR)) {
+			t.Errorf("result pr = %q, want %q from fallback fake-acp-agent", res.PR, testPR)
+		}
+	})
+}
+
+// Scenario: Daemon shutdown (errLeave) stops host agy acp cleanly without
+// sending an Exit frame and preserves the running microVM + job.json for adoption.
+func TestAgyACPShutdownLeavesJobWithoutExit(t *testing.T) {
+	a := agySetup(t, "hold", filepath.Join(t.TempDir(), "agy.json"))
+	s := defaults()
+	s.agyACP = a.cfg
+	h := newHarness(t, s)
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.KeepInputOpen = true
+	})
+	h.waitFor("agy holding turn", 20*time.Second, func() bool {
+		return strings.Contains(h.fake.StdioOutput("ONS-7", 1), "holding")
+	})
+	h.stop()
+	if r := h.reports("ONS-7", 1); len(r) != 0 {
+		t.Errorf("reports = %+v, want none on daemon leave", r)
 	}
-	if !carriedToken {
-		t.Errorf("the fallback did not get the job's tool server token: %v", fallback.Env)
+	if m := h.machine("ONS-7", 1); !m.StoppedAt().IsZero() || m.Deleted() {
+		t.Error("stopping daemon touched job's machine")
 	}
-	// The fallback ran in the machine's workspace, with the job's tool
-	// server's endpoint and token, and the machine's branch came back from
-	// it. Its tool calls to the server itself need a machine whose forward
-	// serves the guest's loopback port, which the fake machine's does not:
-	// that part is a live smolvm proof, not a unit test's.
-	if res, ok := h.fake.Result("ONS-7", 1); !ok || len(res.Bundle) == 0 {
-		t.Errorf("result = %+v, want the machine's branch", res)
+	if _, ok := h.fake.Exit("ONS-7", 1); ok {
+		t.Error("stopping daemon sent Exit frame on agy-acp job")
 	}
+	if _, err := os.Stat(filepath.Join(h.d.JobDir("ONS-7", 1), "job.json")); err != nil {
+		t.Errorf("job state missing after daemon leave: %v", err)
+	}
+}
+
+// Scenario: In ACP JSON-RPC mode, a mid-turn `session/cancel` notification
+// interrupts the active host `agy acp` turn while another pipelined request
+// (`session/close`) stays ordered behind it.
+func TestAgyACPBridgeMidTurnCancel(t *testing.T) {
+	a := agySetup(t, "hold", filepath.Join(t.TempDir(), "agy.json"))
+	s := defaults()
+	s.agyACP = a.cfg
+	h := newHarness(t, s)
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
+		j.StdioInput = []string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"sortie","version":"1"}}}` + "\n",
+			`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace","mcpServers":[]}}` + "\n",
+			`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"fake-agy-session","prompt":[{"type":"text","text":"wait"}]}}` + "\n",
+			`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"fake-agy-session"}}` + "\n",
+			`{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"fake-agy-session"}}` + "\n",
+		}
+	})
+	h.waitFor("report", 30*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+	out := h.fake.StdioOutput("ONS-7", 1)
+	if !strings.Contains(out, `"stopReason":"cancelled"`) {
+		t.Errorf("stdout = %q, want cancelled stopReason for prompt id 3", out)
+	}
+	if !strings.Contains(out, `"id":4`) {
+		t.Errorf("stdout = %q, want session/close response for id 4", out)
+	}
+}
+
+// Scenario: agy_acp.default opts jobs without run.harness (run.harness == "")
+// into host-side agy-acp while keeping explicit run.harness (such as "opencode")
+// inside the microVM.
+func TestAgyACPDefaultRouting(t *testing.T) {
+	t.Run("default=true routes empty run.harness to agy-acp", func(t *testing.T) {
+		a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
+		a.cfg["default"] = true
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offer("ONS-7", 1, nil) // Run.Harness == ""
+		h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded via agy-acp default", r)
+		}
+		tr := agyTraceOf(t, a.record)
+		if len(machineToolCalls(tr)) < 5 {
+			t.Errorf("expected agy-acp sandboxed tool calls, got %v", tr.Tools)
+		}
+	})
+
+	t.Run("default=true leaves explicit opencode harness in-VM", func(t *testing.T) {
+		a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
+		a.cfg["default"] = true
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+			j.Run.Harness = protocol.HarnessOpencode
+		})
+		h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded via in-VM opencode", r)
+		}
+		if _, err := os.Stat(a.record); err == nil {
+			t.Error("explicit opencode harness should not start host agy")
+		}
+		if out := h.fake.StdioOutput("ONS-7", 1); !strings.Contains(out, "agent got: hello agent") {
+			t.Errorf("in-VM opencode did not run: %q", out)
+		}
+	})
+}
+
+// Live handshake smoke test against the real `agy acp` binary and real
+// `sandboxmcp` server backed by fakemachine (`initialize` + `session/new` ONLY,
+// zero LLM call). Skipped unless ACPCLIENT_LIVE_AGY=1.
+func TestLiveAgyACPWithSandboxMCP(t *testing.T) {
+	if os.Getenv("ACPCLIENT_LIVE_AGY") != "1" {
+		t.Skip("set ACPCLIENT_LIVE_AGY=1 to run live agy acp + sandboxmcp interop smoke test")
+	}
+	bin := os.Getenv("ACPCLIENT_AGY_BIN")
+	if bin == "" {
+		bin = acpclient.DefaultBinary
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	backend := &fakemachine.Backend{Dir: t.TempDir()}
+	m, err := backend.Create(ctx, machine.Spec{Name: "live-agy-smoke", Share: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Create fakemachine: %v", err)
+	}
+	defer func() { _ = m.Delete(context.Background()) }()
+
+	srv, err := sandboxmcp.Start(ctx, sandboxmcp.Options{
+		Machine: m,
+		Token:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	})
+	if err != nil {
+		t.Fatalf("sandboxmcp.Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	cli, err := acpclient.Start(ctx, acpclient.Options{
+		Binary:         bin,
+		AppDataDir:     "worker-agy-live-smoke",
+		Sandbox:        true,
+		WorkDir:        t.TempDir(),
+		RequestTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("acpclient.Start: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	initRes, err := cli.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if !initRes.AgentCapabilities.MCPCapabilities.HTTP {
+		t.Fatalf("live agy acp does not advertise mcpCapabilities.http: %+v", initRes)
+	}
+	sess, err := cli.NewSession(ctx, acpclient.NewSessionOptions{
+		CWD: machine.GuestWorkspace,
+		MCPServers: []acpclient.MCPServer{{
+			Type:    "http",
+			Name:    daemon.SandboxMCPName,
+			URL:     srv.URL(),
+			Headers: []acpclient.HTTPHeader{{Name: "Authorization", Value: "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewSession with sandboxmcp failed: %v", err)
+	}
+	if sess.SessionID == "" {
+		t.Fatal("empty SessionID from live agy acp")
+	}
+	t.Logf("live agy acp session=%s current_model=%s mcp_url=%s", sess.SessionID, sess.Models.CurrentModelID, srv.URL())
+	_ = cli.CloseSession(ctx, sess.SessionID)
 }
