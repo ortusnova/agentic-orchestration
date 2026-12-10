@@ -3,14 +3,18 @@ package engineering
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -27,6 +31,8 @@ import (
 type CIGate struct {
 	// Run runs argv and returns its standard output.
 	Run func(ctx context.Context, argv ...string) (string, error)
+	// RepoDir optionally names the git checkout holding review notes.
+	RepoDir string
 	// Timeout bounds one command. Default: 2 minutes.
 	Timeout time.Duration
 	// HumanApproval, when set, hears whether an operator approved the
@@ -40,18 +46,47 @@ type CIGate struct {
 // ErrEvidenceUnavailable is a gate whose evidence a worker could not read.
 var ErrEvidenceUnavailable = errors.New("engineering: gate evidence is unavailable")
 
-var shaPrefix = regexp.MustCompile(`[0-9a-f]{7,40}`)
-
 // Evaluate reads the head's CI status and the story's review evidence.
 func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, headSHA string) (GateEvidence, error) {
-	if g == nil || g.Run == nil {
+	if g == nil {
 		return GateEvidence{}, errors.New("engineering: no gate evidence source is configured")
 	}
+	if spec.Repository != "" && !validRepository(spec.Repository) {
+		return GateEvidence{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
+	}
+	if spec.Branch != "" && !validBranchName(spec.Branch) {
+		return GateEvidence{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
+	}
+	if g.Run == nil && (spec.Repository == "" || spec.Branch == "") {
+		return GateEvidence{}, errors.New("engineering: repository and branch are required to evaluate CI gates")
+	}
 	ev := GateEvidence{CIStatus: "pending"}
-	out, err := g.run(ctx, "pr", "checks", "--repo", spec.Repository, "--json", "bucket,name,state", "--jq", `.[] | "\(.bucket) \(.name) \(.state)"`, "--head", headSHA)
+	pr, perr := g.pullRequest(ctx, spec)
+	if perr == nil {
+		ev.PullRequestURL, ev.PullRequestNumber = pr.URL, pr.Number
+	}
+
+	checksArgv := []string{"gh", "pr", "checks"}
+	switch {
+	case spec.Branch != "":
+		checksArgv = append(checksArgv, spec.Branch)
+	case perr == nil && pr.Number > 0:
+		checksArgv = append(checksArgv, strconv.Itoa(pr.Number))
+	}
+	if spec.Repository != "" {
+		checksArgv = append(checksArgv, "--repo", spec.Repository)
+	}
+	checksArgv = append(checksArgv, "--json", "bucket,name,state", "--jq", `.[] | "\(.bucket) \(.name) \(.state)"`)
+
+	out, err := g.run(ctx, checksArgv...)
 	switch {
 	case err == nil:
 		ev.CIStatus = checkStatus(out)
+		if perr == nil && pr.HeadSHA != "" && headSHA != "" && !shaPrefixMatches(pr.HeadSHA, headSHA) {
+			if ev.CIStatus == "passed" {
+				ev.CIStatus = "pending"
+			}
+		}
 	case g.RequireCI:
 		return ev, fmt.Errorf("%w: CI checks for %s: %v", ErrEvidenceUnavailable, headSHA, err)
 	}
@@ -61,9 +96,6 @@ func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext,
 	ev.CriteriaPassed, ev.CriteriaSummary = g.verdict(ctx, spec, "criteria", headSHA)
 	if spec.ReviewMode == "ui" && g.verdictPassed(ctx, spec, "click-proofs", headSHA) {
 		ev.ClickProofsHead = headSHA
-	}
-	if pr, perr := g.pullRequest(ctx, spec); perr == nil {
-		ev.PullRequestURL, ev.PullRequestNumber = pr.URL, pr.Number
 	}
 	if spec.ReviewMode == "human" && g.HumanApproval != nil {
 		approved, aerr := g.HumanApproval(ctx, ws, spec)
@@ -75,18 +107,23 @@ func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext,
 	return ev, nil
 }
 
-var workstreamKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,127}$`)
-
 func (g *CIGate) run(ctx context.Context, argv ...string) (string, error) {
 	if g.Run != nil {
 		return g.Run(ctx, argv...)
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.timeout())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- the gate's operator sets the command
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- the gate's command is fixed to gh or git with validated flags
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	if err := cmd.Run(); err != nil {
+		// `gh pr checks` exits with status 8 while still emitting check rows when
+		// one or more checks are pending.
+		if argv[0] == "gh" && len(argv) >= 3 && argv[1] == "pr" && argv[2] == "checks" {
+			if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee != nil && ee.ExitCode() == 8 && strings.TrimSpace(out.String()) != "" {
+				return out.String(), nil
+			}
+		}
 		return "", fmt.Errorf("%s: %w: %s", argv[0], err, strings.TrimSpace(errOut.String()))
 	}
 	return out.String(), nil
@@ -107,25 +144,68 @@ func (g *CIGate) verdictPassed(ctx context.Context, spec StorySpec, kind, headSH
 // verdict reports whether the story's review note of kind records a pass on
 // headSHA, and the note it read.
 func (g *CIGate) verdict(ctx context.Context, spec StorySpec, kind, headSHA string) (bool, string) {
-	if !workstreamKeyPattern.MatchString(spec.StoryID) {
+	if !validStoryID(spec.StoryID) {
 		return false, "the story id cannot name a note"
 	}
-	out, err := g.run(ctx, "git", "notes", "show", "--ref", "sortie-"+kind, spec.StoryID)
+	argv := []string{"git"}
+	if g.RepoDir != "" {
+		if g.Run == nil {
+			argv = append(argv, hostGitArgs(g.RepoDir)...)
+		} else {
+			argv = append(argv, "-C", g.RepoDir)
+		}
+	} else if g.Run == nil {
+		argv = append(argv, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never")
+	}
+	argv = append(argv, "notes", "show", "--ref", "sortie-"+kind, spec.StoryID)
+	out, err := g.run(ctx, argv...)
 	if err != nil {
 		return false, fmt.Sprintf("no %s note for %s: %v", kind, spec.StoryID, err)
 	}
-	line := strings.TrimSpace(out)
-	sha := shaPrefix.FindString(strings.ToLower(line))
-	if sha == "" { // a note without a commit judges the head it was written on
-		sha = headSHA
+	return parseReviewVerdict(kind, out, headSHA), strings.TrimSpace(out)
+}
+
+func parseReviewVerdict(kind, out, headSHA string) bool {
+	head := strings.ToLower(strings.TrimSpace(headSHA))
+	if !validCommitRef(head) {
+		return false
 	}
-	passed := strings.Contains(strings.ToLower(line), "passed") && strings.HasPrefix(headSHA, sha)
-	return passed, line
+	wantPrefix := "sortie:" + strings.ToLower(kind)
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		if strings.ToLower(fields[0]) == wantPrefix && strings.ToLower(fields[1]) == "passed" &&
+			validCommitRef(fields[2]) && shaPrefixMatches(head, fields[2]) {
+			return true
+		}
+	}
+	return false
+}
+
+func shaPrefixMatches(full, prefix string) bool {
+	a, b := strings.ToLower(strings.TrimSpace(full)), strings.ToLower(strings.TrimSpace(prefix))
+	if len(a) < 7 || len(b) < 7 {
+		return false
+	}
+	if len(a) >= len(b) {
+		return strings.HasPrefix(a, b)
+	}
+	return strings.HasPrefix(b, a)
 }
 
 // pullRequest reads the pull request the story's branch heads.
 func (g *CIGate) pullRequest(ctx context.Context, spec StorySpec) (PullRequest, error) {
-	out, err := g.run(ctx, "pr", "view", spec.Branch, "--repo", spec.Repository, "--json", "number,url,headRefOid")
+	argv := []string{"gh", "pr", "view"}
+	if spec.Branch != "" {
+		argv = append(argv, spec.Branch)
+	}
+	if spec.Repository != "" {
+		argv = append(argv, "--repo", spec.Repository)
+	}
+	argv = append(argv, "--json", "number,url,headRefOid")
+	out, err := g.run(ctx, argv...)
 	if err != nil {
 		return PullRequest{}, err
 	}
@@ -146,24 +226,30 @@ func parsePRView(out string) (PullRequest, error) {
 }
 
 // checkStatus maps the checks' buckets to passed, failed or pending: any
-// failure fails the gate, any pending check holds it.
+// failure fails the gate, any pending/unknown or empty result holds it.
 func checkStatus(out string) string {
-	status := "passed"
-	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
-		bucket := strings.ToLower(strings.Fields(line)[0])
-		if strings.Contains(line, " ") {
-			bucket = strings.ToLower(strings.TrimSpace(strings.SplitN(line, " ", 2)[0]))
+	seen := 0
+	pending := false
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
 		}
-		switch bucket {
+		seen++
+		switch strings.ToLower(fields[0]) {
 		case "fail", "cancel", "cancelled", "canceled", "action_required", "timed_out", "error":
 			return "failed"
-		case "pending", "in_progress", "queued", "waiting", "skipped":
-			if status != "failed" {
-				status = "pending"
-			}
+		case "pass":
+		case "pending", "in_progress", "queued", "waiting", "skipped", "skipping":
+			pending = true
+		default:
+			pending = true
 		}
 	}
-	return status
+	if seen == 0 || pending {
+		return "pending"
+	}
+	return "passed"
 }
 
 // ReviewNote is the note a reviewer commits for a story: a line naming the
@@ -181,10 +267,12 @@ func ReviewNote(kind, verdict, sha string) string {
 type GitHubSCM struct {
 	// TokenFile holds the worker host's GitHub token.
 	TokenFile string
-	// EnvFile, when set, also names a git-credential helper's environment
-	// file; the token is never written to it.
-	API string
+	// WorkspaceRoot optionally restricts spec.RemoteDir to directories inside
+	// the worker's managed workspace root.
+	WorkspaceRoot string
 	// API is the REST API root. Default: https://api.github.com.
+	API string
+	// HTTP is the HTTP client used for REST calls (never a Pomerium mTLS client).
 	HTTP *http.Client
 	// Git is the git command. Default: git on PATH.
 	Git string
@@ -200,7 +288,23 @@ func NewGitHubSCM(tokenFile string, client *http.Client) *GitHubSCM {
 	return &GitHubSCM{TokenFile: tokenFile, HTTP: client}
 }
 
-var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+var (
+	repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	ghTokenRE         = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b`)
+	bearerRE          = regexp.MustCompile(`(?i)(bearer\s+|basic\s+)[A-Za-z0-9._+/=-]+`)
+	urlCredRE         = regexp.MustCompile(`(://)[^:@/\s]+:[^@/\s]+@`)
+)
+
+func validRepository(repo string) bool {
+	if !repositoryPattern.MatchString(repo) || strings.HasPrefix(repo, "-") {
+		return false
+	}
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" || owner == "." || owner == ".." || name == "." || name == ".." {
+		return false
+	}
+	return true
+}
 
 // EnsurePullRequest pushes the story's branch to the repository and returns
 // the pull request that heads it, opening one when none exists.
@@ -208,8 +312,14 @@ func (g *GitHubSCM) EnsurePullRequest(ctx context.Context, spec StorySpec, headS
 	if g == nil {
 		return PullRequest{}, errors.New("engineering: no SCM client is configured")
 	}
-	if !repositoryPattern.MatchString(spec.Repository) {
+	if !validRepository(spec.Repository) {
 		return PullRequest{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
+	}
+	if !validBranchName(spec.Branch) {
+		return PullRequest{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
+	}
+	if spec.BaseBranch != "" && !validBranchName(spec.BaseBranch) {
+		return PullRequest{}, fmt.Errorf("engineering: invalid base_branch %q", spec.BaseBranch)
 	}
 	if spec.RemoteDir != "" {
 		if err := g.push(ctx, spec); err != nil {
@@ -218,6 +328,9 @@ func (g *GitHubSCM) EnsurePullRequest(ctx context.Context, spec StorySpec, headS
 	}
 	pr, err := g.findPullRequest(ctx, spec)
 	if err == nil {
+		if headSHA != "" && pr.HeadSHA != "" && pr.HeadSHA != headSHA {
+			return PullRequest{}, fmt.Errorf("engineering: open PR #%d head %s does not match verified head %s", pr.Number, pr.HeadSHA, headSHA)
+		}
 		return pr, nil
 	}
 	if !errors.Is(err, errNoPullRequest) {
@@ -229,6 +342,21 @@ func (g *GitHubSCM) EnsurePullRequest(ctx context.Context, spec StorySpec, headS
 var errNoPullRequest = errors.New("engineering: no pull request heads the branch")
 
 func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
+	tok, err := g.token()
+	if err != nil {
+		return err
+	}
+	remoteDir := spec.RemoteDir
+	if g.WorkspaceRoot != "" {
+		confined, err := confineDir(g.WorkspaceRoot, remoteDir)
+		if err != nil {
+			return fmt.Errorf("engineering: invalid remote_dir: %w", err)
+		}
+		remoteDir = confined
+	}
+	if dotGitInfo, err := os.Lstat(filepath.Join(remoteDir, ".git")); err == nil && dotGitInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("engineering: refusing remote_dir with symlink .git")
+	}
 	remote := g.remote(spec.Repository)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -236,13 +364,32 @@ func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
 	if git == "" {
 		git = "git"
 	}
-	cmd := exec.CommandContext(ctx, git, "-C", spec.RemoteDir, "push", "--quiet", remote, "refs/heads/"+spec.Branch+":refs/heads/"+spec.Branch) // #nosec G204 -- the adapter's operator sets the workspace
+	args := append(hostGitArgs(remoteDir), "push", "--quiet", "--no-verify", remote, "refs/heads/"+spec.Branch+":refs/heads/"+spec.Branch)
+	cmd := exec.CommandContext(ctx, git, args...) // #nosec G204 -- validated remote and host git flags
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if headerKey, ok := gitExtraHeaderKey(remote); ok {
+		env = append(env,
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0="+headerKey,
+			"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
+		)
+	}
+	cmd.Env = env
 	var errOut strings.Builder
 	cmd.Stderr = &errOut
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("engineering: push %s: %w: %s", spec.Branch, err, redactToken(strings.TrimSpace(errOut.String()), g.tokenOrEmpty()))
+		return fmt.Errorf("engineering: push %s: %w: %s", spec.Branch, err, redactSecret(strings.TrimSpace(errOut.String()), tok, basic))
 	}
 	return nil
+}
+
+func gitExtraHeaderKey(remote string) (string, bool) {
+	u, err := url.Parse(remote)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", false
+	}
+	return fmt.Sprintf("http.%s://%s/.extraheader", u.Scheme, u.Host), true
 }
 
 func (g *GitHubSCM) remote(repository string) string {
@@ -300,6 +447,15 @@ func (g *GitHubSCM) openPullRequest(ctx context.Context, spec StorySpec, headSHA
 // MergePullRequest merges a verified pull request: merge, squash or rebase,
 // by the adapter's rule.
 func (g *GitHubSCM) MergePullRequest(ctx context.Context, spec StorySpec, pr PullRequest, strategy string) (string, error) {
+	if g == nil {
+		return "", errors.New("engineering: no SCM client is configured")
+	}
+	if !validRepository(spec.Repository) {
+		return "", fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
+	}
+	if pr.Number <= 0 {
+		return "", errors.New("engineering: pull request number must be positive")
+	}
 	method := "merge"
 	switch strategy {
 	case "squash", "rebase":
@@ -360,30 +516,22 @@ func (g *GitHubSCM) call(ctx context.Context, method, path string, body, out any
 	req.Header.Set("Authorization", "Bearer "+tok)
 	client := g.HTTP
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: timeout}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("engineering: github %s %s: %w", method, path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw := new(strings.Builder)
-	buf := make([]byte, 4096)
-	for {
-		n, rerr := resp.Body.Read(buf)
-		raw.Write(buf[:n])
-		if rerr != nil {
-			break
-		}
-		if raw.Len() > 1<<20 {
-			break
-		}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("engineering: github %s %s: read body: %w", method, path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("engineering: github %s %s: HTTP %d: %s", method, path, resp.StatusCode, redactToken(strings.TrimSpace(raw.String()), tok))
+		return fmt.Errorf("engineering: github %s %s: HTTP %d: %s", method, path, resp.StatusCode, redactSecret(strings.TrimSpace(string(raw)), tok))
 	}
-	if out != nil && raw.Len() > 0 {
-		if err := json.Unmarshal([]byte(raw.String()), out); err != nil {
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
 			return fmt.Errorf("engineering: github %s %s: decode: %w", method, path, err)
 		}
 	}
@@ -405,17 +553,17 @@ func (g *GitHubSCM) token() (string, error) {
 	return tok, nil
 }
 
-func (g *GitHubSCM) tokenOrEmpty() string {
-	tok, _ := g.token()
-	return tok
-}
-
-// redactToken removes a token from a diagnostic.
-func redactToken(s, tok string) string {
-	if tok == "" {
-		return s
+// redactSecret removes explicit secrets, bearer/basic auth headers, GitHub
+// tokens, and embedded URL credentials from diagnostics.
+func redactSecret(s string, secrets ...string) string {
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[redacted]")
+		}
 	}
-	s = strings.ReplaceAll(s, tok, "[redacted]")
+	s = ghTokenRE.ReplaceAllString(s, "[redacted]")
+	s = bearerRE.ReplaceAllString(s, "${1}[redacted]")
+	s = urlCredRE.ReplaceAllString(s, "${1}[redacted]@")
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return ' '

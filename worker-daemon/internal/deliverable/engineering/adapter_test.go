@@ -252,4 +252,49 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 			t.Fatalf("expected snapshot restore instead of fresh seed: seeded=%d restored=%v ws=%+v", wsMgr.seeded, wsMgr.restored, out.Workspace)
 		}
 	})
+
+	t.Run("spec_validation_and_pr_head_parity", func(t *testing.T) {
+		for _, bad := range []StorySpec{
+			{StoryID: "-bad", Repository: "o/r", Branch: "feat/x"},
+			{StoryID: "ONS-1", Repository: "o/..", Branch: "feat/x"},
+			{StoryID: "ONS-1", Repository: "o/r", Branch: "--exec=evil"},
+			{StoryID: "ONS-1", Repository: "o/r", Branch: "feat/x", MergeStrategy: "fast-forward"},
+		} {
+			if _, err := parseSpec(mustJSON(t, bad)); err == nil {
+				t.Fatalf("expected parseSpec to reject %+v", bad)
+			}
+		}
+		staleSCM := &mismatchedHeadSCM{head: "old-unverified-sha"}
+		adapter := &Adapter{
+			Decisions:  &fakeDecisions{stateByStory: map[string]StoryDecision{"ONS-400": {StoryID: "ONS-400", State: "approved", SignedBy: "sk-ssh-ed25519:brian"}}},
+			Workspaces: &fakeWorkspaces{},
+			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s", HeadSHA: "new-verified-sha"}},
+			Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true}},
+			SCM:        staleSCM,
+		}
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws", RunID: "run", Deliverable: Kind, DeployEnv: "prod",
+			Input: mustJSON(t, StorySpec{StoryID: "ONS-400", Repository: "o/r", Branch: "feat/x", AutoMerge: true}),
+		}
+		if _, err := adapter.ShipDeliverable(context.Background(), ws, deliverable.Workspace{}, deliverable.SessionResult{Metadata: map[string]string{"head_sha": "new-verified-sha"}}, deliverable.GateResult{Passed: true}); err == nil {
+			t.Fatal("ShipDeliverable must fail when PR head SHA != gate-verified head SHA")
+		}
+		if staleSCM.merged != 0 {
+			t.Fatal("MergePullRequest must not run when PR head SHA mismatches")
+		}
+	})
+}
+
+type mismatchedHeadSCM struct {
+	head   string
+	merged int
+}
+
+func (m *mismatchedHeadSCM) EnsurePullRequest(context.Context, StorySpec, string, string) (PullRequest, error) {
+	return PullRequest{Number: 12, URL: "https://github.com/o/r/pull/12", HeadSHA: m.head}, nil
+}
+
+func (m *mismatchedHeadSCM) MergePullRequest(context.Context, StorySpec, PullRequest, string) (string, error) {
+	m.merged++
+	return "merge", nil
 }

@@ -96,8 +96,8 @@ The engineering runtime's services are:
 - `engineering.CIGate` — `gh pr checks`, `gh pr view` and the reviewer's
   `git notes` for criteria and click proofs.
 - `engineering.GitHubSCM` — the GitHub REST API with the host's token,
-  read from `/etc/worker-daemon/github-token` (copied beside the state
-  directory, never into a machine).
+  read directly from `/etc/worker-daemon/github-token` (never copied into
+  `state_dir` or a machine).
 
 ## Tests
 

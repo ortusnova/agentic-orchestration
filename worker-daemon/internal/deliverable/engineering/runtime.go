@@ -19,7 +19,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +45,9 @@ type PlanStore struct {
 	// signer's allowed key. A decision is approved only when its commit is
 	// signed, and a decision file's own "signed_by" is never trusted.
 	Signer func(ctx context.Context, storyID, sha string) (signer string, verified bool)
+	// AllowedSignersFile optionally names a git gpg.ssh.allowedSignersFile
+	// used to verify SSH commit signatures when Signer is nil.
+	AllowedSignersFile string
 	// Timeout bounds one checkout or read. Default: 30 seconds.
 	Timeout time.Duration
 
@@ -62,13 +64,27 @@ func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecisi
 	if s == nil || s.Dir == "" {
 		return StoryDecision{}, errors.New("engineering: the plan store has no directory")
 	}
-	if !storyIDPattern.MatchString(storyID) {
+	if !validStoryID(storyID) {
 		return StoryDecision{}, fmt.Errorf("engineering: %q is not a story id", storyID)
+	}
+	if !validBranchName(s.ref()) {
+		return StoryDecision{}, fmt.Errorf("engineering: %q is not a valid plan store ref", s.ref())
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Remote != "" {
-		if err := s.git(ctx, "fetch", "--quiet", "--no-tags", s.Remote, s.ref()+":refs/heads/"+s.ref()); err != nil {
+		if strings.HasPrefix(s.Remote, "-") {
+			return StoryDecision{}, fmt.Errorf("engineering: invalid plan store remote %q", s.Remote)
+		}
+		if _, err := os.Lstat(filepath.Join(s.Dir, ".git")); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+				return StoryDecision{}, fmt.Errorf("engineering: create plan store dir: %w", err)
+			}
+			if err := s.git(ctx, "init", "--quiet"); err != nil {
+				return StoryDecision{}, fmt.Errorf("engineering: init the plan store: %w", err)
+			}
+		}
+		if err := s.git(ctx, "fetch", "--quiet", "--no-tags", "--", s.Remote, "+"+s.ref()+":refs/heads/"+s.ref()); err != nil {
 			return StoryDecision{}, fmt.Errorf("engineering: fetch the plan store: %w", err)
 		}
 		if err := s.git(ctx, "checkout", "--quiet", "--force", s.ref()); err != nil {
@@ -80,7 +96,7 @@ func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecisi
 	}
 	rel := filepath.Join("decisions", storyID, "decision.json")
 	path := filepath.Join(s.Dir, rel)
-	raw, err := os.ReadFile(path) // #nosec G304 -- the story id is restricted to a DNS-like name
+	raw, err := readRegularFile(path, 1<<20)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return StoryDecision{StoryID: storyID, State: "draft"}, nil
@@ -97,21 +113,56 @@ func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecisi
 	if d.StoryID != storyID {
 		return StoryDecision{}, fmt.Errorf("engineering: %s holds the decision of %s", rel, d.StoryID)
 	}
-	if d.CommitSHA == "" {
-		sha, err := s.gitOutput(ctx, "log", "-1", "--format=%H", "--", rel)
-		if err == nil {
-			d.CommitSHA = strings.TrimSpace(sha)
-		}
+	// Resolve commit SHA strictly from Git history; never trust commit_sha inside
+	// decision.json, which could point at an unrelated signed commit.
+	d.CommitSHA = ""
+	if sha, lerr := s.gitOutput(ctx, "log", "-1", "--format=%H", "--", rel); lerr == nil {
+		d.CommitSHA = strings.TrimSpace(sha)
 	}
 	// The signer is whoever signed the decision's commit, as this worker
 	// verifies it; the file's own field is left out of the decision.
 	d.SignedBy = ""
-	if s.Signer != nil && d.CommitSHA != "" {
-		if signer, ok := s.Signer(ctx, d.StoryID, d.CommitSHA); ok {
-			d.SignedBy = signer
+	if d.CommitSHA != "" {
+		signerFn := s.Signer
+		if signerFn == nil && s.AllowedSignersFile != "" {
+			signerFn = s.verifySSHCommit
+		}
+		if signerFn != nil {
+			if signer, ok := signerFn(ctx, d.StoryID, d.CommitSHA); ok {
+				d.SignedBy = signer
+			}
 		}
 	}
 	return d, nil
+}
+
+func (s *PlanStore) verifySSHCommit(ctx context.Context, _ string, sha string) (string, bool) {
+	if s.AllowedSignersFile == "" || !validCommitRef(sha) {
+		return "", false
+	}
+	out, err := s.gitOutput(ctx, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile="+s.AllowedSignersFile,
+		"log", "-1", "--no-walk", "--format=%G?%x00%GS", sha, "--")
+	if err != nil {
+		return "", false
+	}
+	statusCode, signer, ok := strings.Cut(strings.TrimSpace(out), "\x00")
+	if !ok || statusCode != "G" || strings.TrimSpace(signer) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(signer), true
+}
+
+func validCommitRef(sha string) bool {
+	if len(sha) < 7 || len(sha) > 64 {
+		return false
+	}
+	for i := range len(sha) {
+		c := sha[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 var storyIDPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,127}$`)
@@ -139,7 +190,7 @@ func (s *PlanStore) gitOutput(ctx context.Context, argv ...string) (string, erro
 	if git == "" {
 		git = "git"
 	}
-	cmd := exec.CommandContext(cctx, git, append([]string{"-C", s.Dir}, argv...)...) // #nosec G204 -- the store's operator sets the path and ref
+	cmd := exec.CommandContext(cctx, git, append(hostGitArgs(s.Dir), argv...)...) // #nosec G204 -- the store's operator sets the path and ref
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	if err := cmd.Run(); err != nil {
@@ -205,13 +256,41 @@ func (b Bundles) FetchBundle(ctx context.Context, ws WorkstreamKey, snapshotRef 
 // checks out the branch it names, and returns the workspace and the
 // branch's base commit.
 func (g *GitWorkspaces) SeedBundle(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec) (string, string, error) {
+	return g.prepareBundle(ctx, ws, spec, "")
+}
+
+// RestoreSnapshot restores an earlier turn's snapshot into the workspace
+// and returns it: the snapshot's head is the branch's tip again, so the
+// session continues where the other worker's machine stopped.
+func (g *GitWorkspaces) RestoreSnapshot(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, snapshotRef string) (string, error) {
+	if snapshotRef == "" {
+		return "", errors.New("engineering: snapshot ref is required")
+	}
+	root, _, err := g.prepareBundle(ctx, ws, spec, snapshotRef)
+	return root, err
+}
+
+func (g *GitWorkspaces) prepareBundle(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, snapshotRef string) (string, string, error) {
+	if !validBranchName(spec.Branch) {
+		return "", "", fmt.Errorf("engineering: invalid branch %q", spec.Branch)
+	}
+	if spec.BaseBranch != "" && !validBranchName(spec.BaseBranch) {
+		return "", "", fmt.Errorf("engineering: invalid base_branch %q", spec.BaseBranch)
+	}
 	root, err := g.workdir(ws, spec)
 	if err != nil {
 		return "", "", err
 	}
+	kind := "seed"
+	fallback := spec.ResumeSnapshotRef
+	if snapshotRef != "" {
+		kind = "snapshot"
+		fallback = ""
+	}
 	key := WorkstreamKey{WorkstreamID: ws.WorkstreamID, RunID: ws.RunID, Branch: spec.Branch}
-	bundle := filepath.Join(filepath.Dir(root), "seed.bundle") + g.unique("seed")
-	if err := g.fetch(ctx, key, "", bundle, spec.ResumeSnapshotRef); err != nil {
+	bundle := filepath.Join(filepath.Dir(root), kind+".bundle") + g.unique(kind)
+	defer func() { _ = os.Remove(bundle) }()
+	if err := g.fetch(ctx, key, snapshotRef, bundle, fallback); err != nil {
 		return "", "", err
 	}
 	base, err := g.seed(ctx, root, bundle, spec.Branch, spec.BaseBranch)
@@ -219,25 +298,6 @@ func (g *GitWorkspaces) SeedBundle(ctx context.Context, ws deliverable.Workstrea
 		return "", "", err
 	}
 	return root, base, nil
-}
-
-// RestoreSnapshot restores an earlier turn's snapshot into the workspace
-// and returns it: the snapshot's head is the branch's tip again, so the
-// session continues where the other worker's machine stopped.
-func (g *GitWorkspaces) RestoreSnapshot(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, snapshotRef string) (string, error) {
-	root, err := g.workdir(ws, spec)
-	if err != nil {
-		return "", err
-	}
-	key := WorkstreamKey{WorkstreamID: ws.WorkstreamID, RunID: ws.RunID, Branch: spec.Branch}
-	bundle := filepath.Join(filepath.Dir(root), "snapshot.bundle") + g.unique("snapshot")
-	if err := g.fetch(ctx, key, snapshotRef, bundle, ""); err != nil {
-		return "", err
-	}
-	if _, err := g.seed(ctx, root, bundle, spec.Branch, spec.BaseBranch); err != nil {
-		return "", err
-	}
-	return root, nil
 }
 
 func (g *GitWorkspaces) workdir(ws deliverable.WorkstreamContext, spec StorySpec) (string, error) {
@@ -289,7 +349,10 @@ func (g *GitWorkspaces) fetch(ctx context.Context, key WorkstreamKey, snapshotRe
 
 // seed initializes the workspace from a bundle and checks out branch.
 func (g *GitWorkspaces) seed(ctx context.Context, root, bundle, branch, baseBranch string) (string, error) {
-	heads, err := g.git(ctx, "bundle", "list-heads", bundle)
+	if _, err := g.gitIn(ctx, root, "init", "--quiet"); err != nil {
+		return "", fmt.Errorf("engineering: seed the workspace: %w", err)
+	}
+	heads, err := g.gitIn(ctx, root, "bundle", "list-heads", bundle)
 	if err != nil {
 		return "", fmt.Errorf("engineering: read the bundle: %w", err)
 	}
@@ -308,10 +371,10 @@ func (g *GitWorkspaces) seed(ctx context.Context, root, bundle, branch, baseBran
 		return "", fmt.Errorf("engineering: the bundle names no %s or HEAD branch", branch)
 	}
 	for _, argv := range [][]string{
-		{"init", "--quiet"},
 		{"fetch", "--quiet", "--update-head-ok", bundle, "+refs/*:refs/*"},
 		{"checkout", "--quiet", "--force", "-B", branch, tip},
 		{"reset", "--quiet", "--hard"},
+		{"clean", "-fdq"},
 		{"config", "user.name", "worker-daemon"},
 		{"config", "user.email", "worker-daemon@localhost"},
 	} {
@@ -326,10 +389,6 @@ func (g *GitWorkspaces) seed(ctx context.Context, root, bundle, branch, baseBran
 	return base, nil
 }
 
-func (g *GitWorkspaces) git(ctx context.Context, argv ...string) (string, error) {
-	return g.gitIn(ctx, "", argv...)
-}
-
 func (g *GitWorkspaces) gitIn(ctx context.Context, dir string, argv ...string) (string, error) {
 	timeout := g.Timeout
 	if timeout <= 0 {
@@ -341,10 +400,7 @@ func (g *GitWorkspaces) gitIn(ctx context.Context, dir string, argv ...string) (
 	if git == "" {
 		git = "git"
 	}
-	args := argv
-	if dir != "" {
-		args = append([]string{"-C", dir}, argv...)
-	}
+	args := append(hostGitArgs(dir), argv...)
 	cmd := exec.CommandContext(cctx, git, args...) // #nosec G204 -- the workspace's operator sets the root
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut
@@ -386,7 +442,10 @@ func (g *GitWorkspaces) Commit(ctx context.Context, root, message string) (strin
 	} else {
 		return g.Head(ctx, root)
 	}
-	if _, err := g.gitIn(ctx, root, "commit", "--quiet", "-m", message); err != nil {
+	if message == "" {
+		message = "worker-daemon commit"
+	}
+	if _, err := g.gitIn(ctx, root, "commit", "--quiet", "--no-verify", "-m", message); err != nil {
 		return "", err
 	}
 	return g.Head(ctx, root)
@@ -395,8 +454,71 @@ func (g *GitWorkspaces) Commit(ctx context.Context, root, message string) (strin
 // Export writes the workspace's branch into bundle as a Git bundle whose
 // history reaches every commit, so another host can fetch it.
 func (g *GitWorkspaces) Export(ctx context.Context, root, branch, bundle string) error {
+	if !validBranchName(branch) {
+		return fmt.Errorf("engineering: invalid branch %q", branch)
+	}
+	if bundle == "" || strings.HasPrefix(bundle, "-") {
+		return fmt.Errorf("engineering: invalid bundle path %q", bundle)
+	}
 	_, err := g.gitIn(ctx, root, "bundle", "create", "--quiet", bundle, "refs/heads/"+branch)
 	return err
+}
+
+func hostGitArgs(dir string) []string {
+	args := []string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.ext.allow=never",
+	}
+	if dir != "" {
+		args = append(args, "-C", dir)
+	}
+	return args
+}
+
+func readRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.Open(path) // #nosec G304 -- validated path and non-symlink regular file
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func confineDir(root, candidate string) (string, error) {
+	if root == "" || candidate == "" {
+		return "", errors.New("root and candidate directories are required")
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = resolved
+	}
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	resolvedCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absRoot, resolvedCand)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace root", candidate)
+	}
+	return resolvedCand, nil
 }
 
 func safe(s string) string {
@@ -423,5 +545,3 @@ func firstNonEmpty(vs ...string) string {
 	}
 	return ""
 }
-
-var _ = slices.Equal[[]string]

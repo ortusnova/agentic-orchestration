@@ -76,6 +76,83 @@ func TestPlanStoreReadsSignedDecisions(t *testing.T) {
 	if _, err := store.CheckStory(context.Background(), "../../etc/passwd"); err == nil {
 		t.Fatal("a story id may not name a path")
 	}
+	// Spoofed commit_sha in decision.json must NEVER redirect signing verification
+	// to an unrelated signed commit.
+	signedStoryDir := filepath.Join(store.Dir, "decisions", "ONS-9")
+	writeFile(t, filepath.Join(signedStoryDir, "decision.json"), `{"story_id":"ONS-9","state":"approved","commit_sha":"deadbeef1234"}`)
+	git(t, store.Dir, "add", "-A")
+	git(t, store.Dir, "commit", "--quiet", "-m", "ons-9")
+	realSHA := git(t, store.Dir, "log", "-1", "--format=%H", "--", "decisions/ONS-9/decision.json")
+	var checkedSHA string
+	spoofStore := &PlanStore{
+		Dir: store.Dir,
+		Signer: func(_ context.Context, _ string, sha string) (string, bool) {
+			checkedSHA = sha
+			return "attacker", sha == "deadbeef1234"
+		},
+	}
+	spoofDec, err := spoofStore.CheckStory(context.Background(), "ONS-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkedSHA != realSHA || spoofDec.CommitSHA != realSHA || spoofDec.SignedBy != "" {
+		t.Fatalf("spoofed commit_sha bypassed verification: checked=%q want=%q dec=%+v", checkedSHA, realSHA, spoofDec)
+	}
+	// Symlink decision.json must be refused.
+	targetSecret := filepath.Join(t.TempDir(), "secret.json")
+	writeFile(t, targetSecret, `{"story_id":"ONS-SYM","state":"approved"}`)
+	symDir := filepath.Join(store.Dir, "decisions", "ONS-SYM")
+	if err := os.MkdirAll(symDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetSecret, filepath.Join(symDir, "decision.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spoofStore.CheckStory(context.Background(), "ONS-SYM"); err == nil {
+		t.Fatal("symlink decision.json must be rejected")
+	}
+	// Real SSH commit signature verification via AllowedSignersFile when ssh-keygen is available.
+	if _, err := exec.LookPath("ssh-keygen"); err == nil {
+		sshDir := t.TempDir()
+		keyPath := filepath.Join(sshDir, "signer")
+		keygen := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath)
+		if out, kerr := keygen.CombinedOutput(); kerr != nil {
+			t.Fatalf("ssh-keygen: %v: %s", kerr, out)
+		}
+		pubBytes, rerr := os.ReadFile(keyPath + ".pub")
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		allowedPath := filepath.Join(sshDir, "allowed_signers")
+		writeFile(t, allowedPath, "brian@example.com "+strings.TrimSpace(string(pubBytes))+"\n")
+
+		signedRepo := t.TempDir()
+		git(t, signedRepo, "init", "--quiet", "-b", "main")
+		writeFile(t, filepath.Join(signedRepo, "decisions", "ONS-SSH", "decision.json"), `{"story_id":"ONS-SSH","state":"approved"}`)
+		git(t, signedRepo, "add", "-A")
+		git(t, signedRepo, "-c", "gpg.format=ssh", "-c", "user.signingkey="+keyPath, "commit", "--quiet", "-S", "-m", "signed decision")
+
+		verifiedStore := &PlanStore{Dir: signedRepo, AllowedSignersFile: allowedPath}
+		dec, err := verifiedStore.CheckStory(context.Background(), "ONS-SSH")
+		if err != nil {
+			t.Fatalf("SSH verified CheckStory failed: %v", err)
+		}
+		if dec.SignedBy != "brian@example.com" {
+			t.Fatalf("SignedBy = %q, want brian@example.com", dec.SignedBy)
+		}
+
+		// Untrusted key fails closed.
+		wrongAllowed := filepath.Join(sshDir, "wrong_allowed_signers")
+		writeFile(t, wrongAllowed, "")
+		untrustedStore := &PlanStore{Dir: signedRepo, AllowedSignersFile: wrongAllowed}
+		dec, err = untrustedStore.CheckStory(context.Background(), "ONS-SSH")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.SignedBy != "" {
+			t.Fatalf("untrusted allowed_signers must yield empty SignedBy, got %q", dec.SignedBy)
+		}
+	}
 }
 
 // memoryBundles serves a seed bundle and, when asked, a resume snapshot of
@@ -226,6 +303,24 @@ func TestSandboxExecutorMapsQuotaAndReadsStatus(t *testing.T) {
 	if err != nil || out.HeadSHA == "" || out.StopReason != "" {
 		t.Fatalf("a finished session commits and names its head: %+v %v", out, err)
 	}
+	// Uncommitted .sortie/status overrides committed HEAD:.sortie/status.
+	uncommittedWS := seededWorkspace(t, "done")
+	writeFile(t, filepath.Join(uncommittedWS, ".sortie", "status"), "quota_exceeded\n")
+	out, err = (&SandboxExecutor{}).RunSession(context.Background(), ws, spec, deliverable.Workspace{RootDir: uncommittedWS})
+	if err != nil || out.StopReason != "quota_exceeded" || out.HeadSHA != "" {
+		t.Fatalf("uncommitted status must override committed done: %+v %v", out, err)
+	}
+	// Symlink .sortie/status pointing to host secrets must be rejected cleanly.
+	symWS := seededWorkspace(t, "done")
+	secretFile := filepath.Join(t.TempDir(), "host-secret")
+	writeFile(t, secretFile, "TOP_SECRET_VALUE\n")
+	_ = os.Remove(filepath.Join(symWS, ".sortie", "status"))
+	if err := os.Symlink(secretFile, filepath.Join(symWS, ".sortie", "status")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&SandboxExecutor{}).RunSession(context.Background(), ws, spec, deliverable.Workspace{RootDir: symWS}); err == nil || strings.Contains(err.Error(), "TOP_SECRET_VALUE") {
+		t.Fatalf("symlink .sortie/status must fail without leaking target contents: %v", err)
+	}
 }
 
 // seededWorkspace is a bundle's checkout with the agent's .sortie/status
@@ -276,6 +371,23 @@ func TestGitWorkspacesRestoreSnapshot(t *testing.T) {
 	}
 	if len(bundles.fetched) != 1 || bundles.fetched[0] != "s3://snapshots/ws-1/turn-1.bundle" {
 		t.Fatalf("the resume fetched its snapshot: %v", bundles.fetched)
+	}
+	// Temporary bundle files are cleaned up after SeedBundle / RestoreSnapshot.
+	leftovers, err := filepath.Glob(filepath.Join(g.Root, "*.bundle*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("expected temporary bundles cleaned up, found %v (err=%v)", leftovers, err)
+	}
+	// Stale untracked files left in workspace are removed on re-seed.
+	writeFile(t, filepath.Join(root, "stale-leftover.txt"), "stale\n")
+	if _, _, err := g.SeedBundle(context.Background(), deliverable.WorkstreamContext{WorkstreamID: "ws-1"}, StorySpec{StoryID: "ONS-1", Branch: "sortie/ONS-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "stale-leftover.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale untracked file should be removed on re-seed, stat err=%v", err)
+	}
+	// Flag-injecting branch is rejected.
+	if _, _, err := g.SeedBundle(context.Background(), deliverable.WorkstreamContext{WorkstreamID: "ws-1"}, StorySpec{StoryID: "ONS-1", Branch: "--upload-pack=evil"}); err == nil {
+		t.Fatal("invalid branch must be rejected")
 	}
 }
 

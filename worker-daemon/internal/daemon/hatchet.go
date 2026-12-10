@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -153,6 +154,12 @@ func SetHatchetTokenFile(path string) { hatchetTokenFile = path }
 // githubTokenFile is where the worker host keeps its GitHub token.
 var githubTokenFile = "/etc/worker-daemon/github-token" // #nosec G101 -- a path, not a credential
 
+// GitHubTokenFilePath is the GitHub token path used by NewDefaultHatchetRuntime.
+func GitHubTokenFilePath() string { return githubTokenFile }
+
+// SetGitHubTokenFile is GitHubTokenFilePath's setter, for tests.
+func SetGitHubTokenFile(path string) { githubTokenFile = path }
+
 // HatchetConfigured returns cfg with Hatchet enabled when a host prepared a
 // Hatchet token for this worker's deploy_env and cfg names no Hatchet block;
 // cfg unchanged otherwise, so a host without Hatchet keeps Sortie polling
@@ -161,7 +168,8 @@ func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)
 	if cfg.Hatchet != nil || cfg.DeployEnv == "" {
 		return cfg
 	}
-	if _, err := stat(hatchetTokenFile); err != nil {
+	info, err := stat(hatchetTokenFile)
+	if err != nil || info == nil || info.IsDir() {
 		return cfg
 	}
 	next := cfg
@@ -173,40 +181,23 @@ func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)
 	return next
 }
 
-// githubTokenFor returns the state directory's copy of the host's GitHub
-// token, copied once from githubTokenFile. A host without one still gets a
-// path, whose absence fails delivery loudly rather than guessing.
-func githubTokenFor(stateDir string) string {
-	path := filepath.Join(stateDir, "github-token")
-	if _, err := os.Stat(path); err == nil {
-		return path
-	}
-	b, err := os.ReadFile(githubTokenFile) // #nosec G304 -- a fixed operator path
-	if err != nil {
-		return path
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return path
-	}
-	if err := os.WriteFile(path, b, 0o600); err != nil { // #nosec G703 -- a path inside the operator's state_dir
-		return path
-	}
-	return path
-}
-
 // NewDefaultHatchetRuntime wires the runtime an operator command uses: the
 // plan store and workspace root under state_dir, GitHub delivery through the
-// host's token, and gh for gate evidence. It is nil, nil when cfg names no
-// Hatchet.
+// host's token (never copied into state_dir and never sharing Pomerium mTLS
+// client certificates), and gh for gate evidence. It is nil, nil when cfg
+// names no Hatchet.
 func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
+	wsRoot := filepath.Join(cfg.StateDir, "workspaces")
+	scm := engineering.NewGitHubSCM(githubTokenFile, &http.Client{Timeout: 30 * time.Second})
+	scm.WorkspaceRoot = wsRoot
 	return NewHatchetRuntime(cfg, EngineeringOptions{
 		PlanStore:     &engineering.PlanStore{Dir: filepath.Join(cfg.StateDir, "plan-store")},
-		WorkspaceRoot: filepath.Join(cfg.StateDir, "workspaces"),
+		WorkspaceRoot: wsRoot,
 		Gates:         &engineering.CIGate{},
-		SCM:           engineering.NewGitHubSCM(githubTokenFor(cfg.StateDir), HTTPClient(tlsConfig)),
+		SCM:           scm,
 	}, tlsConfig, log)
 }
 
