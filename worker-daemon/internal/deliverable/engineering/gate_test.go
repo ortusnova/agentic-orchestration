@@ -3,11 +3,13 @@ package engineering
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,11 +23,14 @@ func fakeHost(t *testing.T, head string) func(context.Context, ...string) (strin
 	t.Helper()
 	return func(_ context.Context, argv ...string) (string, error) {
 		switch {
-		case argv[0] == "pr" && argv[1] == "checks":
+		case len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "checks":
+			if slices.Contains(argv, "--head") {
+				return "", errors.New("gh pr checks does not accept --head")
+			}
 			return "pass build success\npass lint success\n", nil
-		case argv[0] == "pr" && argv[1] == "view":
+		case len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "view":
 			return `{"number":7,"url":"https://github.com/o/r/pull/7","headRefOid":"` + head + `"}`, nil
-		case argv[0] == "git" && argv[1] == "notes":
+		case len(argv) >= 5 && argv[0] == "git" && argv[1] == "notes":
 			return ReviewNote(strings.TrimPrefix(argv[4], "sortie-"), "passed", head[:7]), nil
 		}
 		return "", errors.New("no " + strings.Join(argv, " "))
@@ -49,7 +54,7 @@ func TestCIGateReadsChecksAndReviewNotes(t *testing.T) {
 	// A failed check fails the gate, and a stale click-proof does not pass
 	// it.
 	gate.Run = func(_ context.Context, argv ...string) (string, error) {
-		if argv[0] == "pr" && argv[1] == "checks" {
+		if len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "checks" {
 			return "fail test failure\n", nil
 		}
 		return "", errors.New("none")
@@ -65,6 +70,95 @@ func TestCIGateReadsChecksAndReviewNotes(t *testing.T) {
 	}
 	if _, err := gate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, StorySpec{StoryID: "ONS-1"}, head); !errors.Is(err, ErrEvidenceUnavailable) {
 		t.Fatalf("an unread CI status fails a required gate, got %v", err)
+	}
+}
+
+func TestCIGateHardeningEmptyChecksStrictNotesAndRealExec(t *testing.T) {
+	head := "0123456789abcdef0123456789abcdef01234567"
+
+	// checkStatus never panics on blank/empty output and stays pending unless
+	// at least one check actually passed and none are pending/skipping/failed.
+	for _, empty := range []string{"", "   ", "\n\n"} {
+		if got := checkStatus(empty); got != "pending" {
+			t.Fatalf("checkStatus(%q) = %q, want pending", empty, got)
+		}
+	}
+	if got := checkStatus("pass build success\n\nskipping e2e skipped\n"); got != "pending" {
+		t.Fatalf("checkStatus with skipping = %q, want pending", got)
+	}
+	if got := checkStatus("pass build success\n\nfail lint failure\n"); got != "failed" {
+		t.Fatalf("checkStatus with blank line + fail = %q, want failed", got)
+	}
+
+	// parseReviewVerdict rejects negated phrasing, missing SHA, empty headSHA,
+	// or short non-commit SHAs.
+	for _, bad := range []string{
+		"sortie:criteria not passed " + head[:7],
+		"sortie:criteria failed (previously passed) " + head[:7],
+		"sortie:criteria passed",
+		"sortie:click-proofs passed " + head[:7],
+		"sortie:criteria passed abc",
+	} {
+		if parseReviewVerdict("criteria", bad, head) {
+			t.Fatalf("parseReviewVerdict unexpectedly accepted %q", bad)
+		}
+	}
+	if parseReviewVerdict("criteria", "sortie:criteria passed", "") {
+		t.Fatal("parseReviewVerdict must reject empty headSHA")
+	}
+	if !parseReviewVerdict("criteria", ReviewNote("criteria", "passed", head[:7]), head) {
+		t.Fatal("parseReviewVerdict must accept matching ReviewNote")
+	}
+
+	// Stale PR headRefOid must keep CIStatus from passing against a different SHA.
+	staleGate := &CIGate{Run: func(_ context.Context, argv ...string) (string, error) {
+		switch {
+		case len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "checks":
+			return "pass build success\n", nil
+		case len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "view":
+			return `{"number":7,"url":"https://github.com/o/r/pull/7","headRefOid":"ffffffffffffffffffffffffffffffffffffffff"}`, nil
+		case len(argv) >= 2 && argv[0] == "git":
+			return ReviewNote("criteria", "passed", head[:7]), nil
+		}
+		return "", nil
+	}}
+	ev, err := staleGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, StorySpec{StoryID: "ONS-1", Repository: "o/r", Branch: "feat/x"}, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.CIStatus != "pending" {
+		t.Fatalf("CIStatus on stale PR head = %q, want pending", ev.CIStatus)
+	}
+
+	// CIGate with Run == nil works directly via PATH commands (handling gh exit code 8
+	// as pending checks and using RepoDir for git notes).
+	binDir := t.TempDir()
+	ghScript := filepath.Join(binDir, "gh")
+	writeFile(t, ghScript, "#!/bin/sh\nif [ \"$2\" = \"checks\" ]; then\n  printf 'pending build queued\\n'\n  exit 8\nfi\nif [ \"$2\" = \"view\" ]; then\n  printf '{\"number\":9,\"url\":\"https://github.com/o/r/pull/9\",\"headRefOid\":\"%s\"}\\n'\n  exit 0\nfi\nexit 1\n")
+	if err := os.Chmod(ghScript, 0o700); err != nil { // #nosec G302 -- test script
+		t.Fatal(err)
+	}
+	repoDir := t.TempDir()
+	git(t, repoDir, "init", "--quiet", "-b", "main")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	realGate := &CIGate{RepoDir: repoDir, RequireCI: true}
+	ev, err = realGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, StorySpec{StoryID: "ONS-1", Repository: "o/r", Branch: "feat/x"}, head)
+	if err != nil {
+		t.Fatalf("CIGate with Run == nil failed on pending exit 8: %v", err)
+	}
+	if ev.CIStatus != "pending" {
+		t.Fatalf("expected pending CI status on exit 8, got %q", ev.CIStatus)
+	}
+
+	// Reject repository/branch traversal or flag injection.
+	for _, bad := range []StorySpec{
+		{StoryID: "ONS-1", Repository: "o/..", Branch: "feat/x"},
+		{StoryID: "ONS-1", Repository: "--upload-pack=x/repo", Branch: "feat/x"},
+		{StoryID: "ONS-1", Repository: "o/r", Branch: "--exec=bad"},
+	} {
+		if _, err := (&CIGate{Run: fakeHost(t, head)}).Evaluate(context.Background(), deliverable.WorkstreamContext{}, bad, head); err == nil {
+			t.Fatalf("expected CIGate to reject %+v", bad)
+		}
 	}
 }
 
@@ -130,6 +224,53 @@ func TestGitHubSCMPushesOpensAndMerges(t *testing.T) {
 	// A missing token is a delivery failure, never an anonymous call.
 	if _, err := NewGitHubSCM(filepath.Join(t.TempDir(), "absent"), srv.Client()).EnsurePullRequest(context.Background(), spec, head, ""); err == nil {
 		t.Fatal("delivery without a token must fail")
+	}
+	// Path traversal in repository or RemoteDir escaping WorkspaceRoot fails.
+	scm.WorkspaceRoot = t.TempDir()
+	outside := t.TempDir()
+	if _, err := scm.EnsurePullRequest(context.Background(), StorySpec{StoryID: "ONS-1", Repository: "o/..", Branch: "feat/x"}, head, ""); err == nil {
+		t.Fatal("repository traversal must fail")
+	}
+	if _, err := scm.EnsurePullRequest(context.Background(), StorySpec{StoryID: "ONS-1", Repository: "o/r", Branch: "feat/x", RemoteDir: outside}, head, ""); err == nil {
+		t.Fatal("remote_dir outside workspace_root must fail")
+	}
+}
+
+func TestGitHubSCMPushUsesGitExtraHeaderAndRedactsSecrets(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "ONS-1")
+	git(t, wsRoot, "init", "--quiet", "-b", "feat/x", repoDir)
+	writeFile(t, filepath.Join(repoDir, "a.txt"), "hi\n")
+	git(t, repoDir, "add", "-A")
+	git(t, repoDir, "commit", "--quiet", "-m", "work")
+
+	var gotAuth string
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		http.Error(w, "denied for token ghp_SecretLeak12345", http.StatusForbidden)
+	}))
+	defer remoteSrv.Close()
+
+	tokFile := filepath.Join(t.TempDir(), "gh-token")
+	writeFile(t, tokFile, "ghp_SecretLeak12345\n")
+	scm := NewGitHubSCM(tokFile, nil)
+	scm.WorkspaceRoot = wsRoot
+	scm.Remote = func(repo string) string { return remoteSrv.URL + "/" + repo + ".git" }
+	_, err := scm.EnsurePullRequest(context.Background(), StorySpec{
+		StoryID:    "ONS-1",
+		Repository: "o/r",
+		Branch:     "feat/x",
+		RemoteDir:  repoDir,
+	}, "head", "summary")
+	if err == nil {
+		t.Fatal("expected push error on HTTP 403")
+	}
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghp_SecretLeak12345"))
+	if gotAuth != wantAuth {
+		t.Fatalf("git push Authorization header = %q, want %q", gotAuth, wantAuth)
+	}
+	if strings.Contains(err.Error(), "ghp_SecretLeak12345") || strings.Contains(err.Error(), base64.StdEncoding.EncodeToString([]byte("x-access-token:ghp_SecretLeak12345"))) {
+		t.Fatalf("push error leaked credential: %v", err)
 	}
 }
 

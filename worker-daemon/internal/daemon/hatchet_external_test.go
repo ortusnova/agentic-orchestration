@@ -1,11 +1,15 @@
 package daemon_test
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
-	"sort"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,10 +131,71 @@ func TestHatchetConfiguredFollowsTheHostsToken(t *testing.T) {
 	if keep := daemon.HatchetConfigured(named, os.Stat); keep.Hatchet == nil || !keep.Hatchet.Sticky {
 		t.Fatalf("an explicit Hatchet block is kept: %+v", keep.Hatchet)
 	}
+	// A directory at HatchetTokenFilePath does not enable Hatchet.
+	dirToken := t.TempDir()
+	daemon.SetHatchetTokenFile(dirToken)
+	if got := daemon.HatchetConfigured(cfg, os.Stat); got.Hatchet != nil {
+		t.Fatalf("a directory must not enable Hatchet: %+v", got.Hatchet)
+	}
+}
+
+// TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS verifies
+// that NewDefaultHatchetRuntime uses the host GitHub token path directly
+// (without copying secrets into StateDir) and gives GitHubSCM a clean
+// system-CA HTTP client without Pomerium's mTLS certificates or RootCAs.
+func TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS(t *testing.T) {
+	dir := t.TempDir()
+	hatchetTok := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(hatchetTok, []byte("hatchet-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostGHTokDir := t.TempDir()
+	hostGHTok := filepath.Join(hostGHTokDir, "github-token")
+	if err := os.WriteFile(hostGHTok, []byte("ghp_HostOnlySecret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldGH := daemon.GitHubTokenFilePath()
+	t.Cleanup(func() { daemon.SetGitHubTokenFile(oldGH) })
+	daemon.SetGitHubTokenFile(hostGHTok)
+
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := parse(t, baseDoc(stateDir, map[string]any{
+		"deploy_env": "prod",
+		"hatchet":    map[string]any{"token_file": hatchetTok},
+	}))
+	pomeriumTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		ServerName:   "pomerium.internal",
+		RootCAs:      x509.NewCertPool(),
+		Certificates: []tls.Certificate{{Certificate: [][]byte{{1}}}},
+	}
+	r, err := daemon.NewDefaultHatchetRuntime(cfg, pomeriumTLS, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "github-token")); !os.IsNotExist(err) {
+		t.Fatalf("StateDir must not store a copy of github-token, stat err=%v", err)
+	}
+	scm, ok := r.Engineering.SCM.(*engineering.GitHubSCM)
+	if !ok {
+		t.Fatalf("unexpected SCM type: %T", r.Engineering.SCM)
+	}
+	if scm.TokenFile != hostGHTok {
+		t.Fatalf("SCM TokenFile = %q, want %q", scm.TokenFile, hostGHTok)
+	}
+	if scm.WorkspaceRoot != filepath.Join(stateDir, "workspaces") {
+		t.Fatalf("SCM WorkspaceRoot = %q, want %q", scm.WorkspaceRoot, filepath.Join(stateDir, "workspaces"))
+	}
+	if tr, ok := scm.HTTP.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+		t.Fatalf("GitHubSCM HTTP client must not carry Pomerium TLSClientConfig: %+v", tr.TLSClientConfig)
+	}
 }
 
 func sortedCopy(s []string) []string {
 	out := append([]string(nil), s...)
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }

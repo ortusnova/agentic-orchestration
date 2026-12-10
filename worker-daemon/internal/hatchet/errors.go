@@ -1,6 +1,7 @@
 package hatchet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
@@ -89,20 +91,41 @@ type StepErrorEvent struct {
 	Retryable  bool      `json:"retryable"`
 }
 
-var sensitive = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._+/-]+`)
+var (
+	sensitive       = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._+/=-]+`)
+	githubTokenRE   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b`)
+	urlUserinfoRE   = regexp.MustCompile(`(://)[^:@/\s]+:[^@/\s]+@`)
+	nullEscapeBytes = []byte(`\u0000`)
+	replEscapeBytes = []byte(`\ufffd`)
+)
 
-// Redact removes anything that looks like a bearer token from a message
-// bound for the engine, so a refused RPC's diagnostics carry no credential.
+// Redact removes anything that looks like a bearer token, GitHub token, or
+// embedded URL credential from a message bound for the engine, and ensures
+// valid UTF-8 without control characters so Postgres JSONB accepts it.
 func Redact(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	s = sensitive.ReplaceAllString(s, "${1}[redacted]")
+	s = githubTokenRE.ReplaceAllString(s, "[redacted]")
+	s = urlUserinfoRE.ReplaceAllString(s, "${1}[redacted]@")
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return ' '
 		}
 		return r
 	}, s)
-	if len(s) > 2000 {
-		s = s[:2000] + "…"
+	if utf8.RuneCountInString(s) > 2000 {
+		var b strings.Builder
+		b.Grow(2004)
+		count := 0
+		for _, r := range s {
+			if count >= 2000 {
+				break
+			}
+			b.WriteRune(r)
+			count++
+		}
+		b.WriteRune('…')
+		s = b.String()
 	}
 	return strings.TrimSpace(s)
 }
@@ -131,14 +154,40 @@ func completedPayload(v any) (string, error) {
 			return "{}", nil
 		}
 		if json.Valid(b) {
-			return string(b), nil
+			return string(sanitizeJSONNulls(b)), nil
 		}
-		out, err := json.Marshal(string(b))
-		return string(out), err
+		out, err := json.Marshal(strings.ToValidUTF8(string(b), "\uFFFD"))
+		return string(sanitizeJSONNulls(out)), err
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return "", fmt.Errorf("hatchet: encode step output: %w", err)
 	}
-	return string(b), nil
+	return string(sanitizeJSONNulls(b)), nil
+}
+
+// sanitizeJSONNulls replaces unescaped JSON \u0000 escapes (which PostgreSQL
+// jsonb rejects) while leaving escaped \\u0000 literals untouched.
+func sanitizeJSONNulls(b []byte) []byte {
+	if !bytes.Contains(b, nullEscapeBytes) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\\' {
+			if i+6 <= len(b) && bytes.Equal(b[i:i+6], nullEscapeBytes) {
+				out = append(out, replEscapeBytes...)
+				i += 5
+				continue
+			}
+			out = append(out, b[i])
+			if i+1 < len(b) {
+				i++
+				out = append(out, b[i])
+			}
+			continue
+		}
+		out = append(out, b[i])
+	}
+	return out
 }

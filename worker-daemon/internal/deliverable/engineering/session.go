@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,6 +47,9 @@ var quotaWord = regexp.MustCompile(`(?i)quota|runaway`)
 func (e *SandboxExecutor) RunSession(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (ExecutionOutput, error) {
 	if space.RootDir == "" {
 		return ExecutionOutput{}, errors.New("engineering: the workspace is not prepared")
+	}
+	if spec.Branch != "" && !validBranchName(spec.Branch) {
+		return ExecutionOutput{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
 	}
 	if err := ctx.Err(); err != nil {
 		return ExecutionOutput{}, err
@@ -123,20 +127,47 @@ func (e *SandboxExecutor) head(ctx context.Context, spec StorySpec, root string)
 	return strings.TrimSpace(out), nil
 }
 
-// status reads the agent's .sortie/status: from its head commit, or, when
-// it left it uncommitted, from the workspace.
+// status reads the agent's .sortie/status: checking the workspace's
+// working tree first (through an open root so symlinks cannot escape to host
+// files) before falling back to HEAD:.sortie/status.
 func (e *SandboxExecutor) status(ctx context.Context, root string) (string, error) {
+	dirInfo, err := os.Lstat(filepath.Join(root, ".sortie"))
+	if err == nil {
+		if !dirInfo.IsDir() {
+			return "", errors.New("engineering: .sortie is not a directory")
+		}
+		r, oerr := os.OpenRoot(root)
+		if oerr != nil {
+			return "", fmt.Errorf("engineering: open workspace root: %w", oerr)
+		}
+		defer func() { _ = r.Close() }()
+		statusRel := filepath.Join(".sortie", "status")
+		info, serr := r.Lstat(statusRel)
+		if serr == nil {
+			if !info.Mode().IsRegular() {
+				return "", errors.New("engineering: .sortie/status is not a regular file")
+			}
+			f, ferr := r.Open(statusRel)
+			if ferr != nil {
+				return "", fmt.Errorf("engineering: read .sortie/status: %w", ferr)
+			}
+			b, rerr := io.ReadAll(io.LimitReader(f, 4096))
+			_ = f.Close()
+			if rerr != nil {
+				return "", fmt.Errorf("engineering: read .sortie/status: %w", rerr)
+			}
+			return strings.TrimSpace(string(b)), nil
+		}
+		if !errors.Is(serr, os.ErrNotExist) {
+			return "", fmt.Errorf("engineering: stat .sortie/status: %w", serr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("engineering: stat .sortie: %w", err)
+	}
 	if out, err := e.git(ctx, root, "show", "HEAD:.sortie/status"); err == nil {
 		return strings.TrimSpace(out), nil
 	}
-	b, err := os.ReadFile(filepath.Join(root, ".sortie", "status")) // #nosec G304 -- the workspace's own control directory
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
-		}
-		return "", fmt.Errorf("engineering: read .sortie/status: %w", err)
-	}
-	return strings.TrimSpace(string(b)), nil
+	return "", nil
 }
 
 func (e *SandboxExecutor) git(ctx context.Context, root string, argv ...string) (string, error) {
@@ -146,7 +177,7 @@ func (e *SandboxExecutor) git(ctx context.Context, root string, argv ...string) 
 	if git == "" {
 		git = "git"
 	}
-	cmd := exec.CommandContext(ctx, git, append([]string{"-C", root}, argv...)...) // #nosec G204 -- the executor's operator sets the workspace
+	cmd := exec.CommandContext(ctx, git, append(hostGitArgs(root), argv...)...) // #nosec G204 -- the executor's operator sets the workspace
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr != nil {

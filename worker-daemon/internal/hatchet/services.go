@@ -26,7 +26,7 @@ type Services struct {
 }
 
 // Services returns the engine's services over this worker's connection.
-func (w *Worker) Services() *Services { return &Services{conn: w.conn} }
+func (w *Worker) Services() *Services { return &Services{conn: w.Conn()} }
 
 // FromConn builds Services over an established connection.
 func FromConn(conn *grpc.ClientConn) *Services { return &Services{conn: conn} }

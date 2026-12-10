@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -88,7 +89,7 @@ func (r *Registry) Names() []string {
 	for name := range r.steps {
 		out = append(out, name)
 	}
-	sortStrings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -163,7 +164,7 @@ func StepInputPayload(in StepInput) InputPayload {
 		rest := make(map[string]any, len(in.Payload))
 		for k, v := range in.Payload {
 			switch k {
-			case "workspace", "session", "gate", "deploy_env":
+			case "workspace", "session", "gate", "deploy_env", "parents", "triggers", "triggered_by", "user_data", "step_run_errors", "additional_metadata":
 			default:
 				rest[k] = v
 			}
@@ -175,16 +176,34 @@ func StepInputPayload(in StepInput) InputPayload {
 		}
 	}
 	for _, f := range []struct {
-		name string
-		out  any
+		parentKeys []string
+		payloadKey string
+		out        any
 	}{
-		{"workspace", &p.Workspace},
-		{"session", &p.Session},
-		{"gate", &p.Gate},
+		{[]string{deliverable.StepPrepareWorkspace, "workspace"}, "workspace", &p.Workspace},
+		{[]string{deliverable.StepExecuteSession, "session"}, "session", &p.Session},
+		{[]string{deliverable.StepVerifyGate, "gate"}, "gate", &p.Gate},
 	} {
-		if raw, ok := in.Payload[f.name]; ok {
-			_ = remarshal(raw, f.out)
+		loaded := false
+		for _, pk := range f.parentKeys {
+			if raw, ok := in.Parents[pk]; ok && raw != nil {
+				if remarshal(raw, f.out) == nil {
+					loaded = true
+					break
+				}
+			}
 		}
+		if !loaded {
+			if raw, ok := in.Payload[f.payloadKey]; ok && raw != nil {
+				_ = remarshal(raw, f.out)
+			}
+		}
+	}
+	if p.Session.Metadata["head_sha"] == "" && p.Gate.Evidence["head_sha"] != "" {
+		if p.Session.Metadata == nil {
+			p.Session.Metadata = map[string]string{}
+		}
+		p.Session.Metadata["head_sha"] = p.Gate.Evidence["head_sha"]
 	}
 	return p
 }

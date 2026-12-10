@@ -126,9 +126,13 @@ func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
 	if reg.GetWorkerName() != "taichi-prod" {
 		t.Fatalf("registration names the worker: %+v", reg)
 	}
+	if reg.GetSlotConfig()["default"] <= 0 {
+		t.Fatalf("registration must advertise slot_config: %+v", reg.GetSlotConfig())
+	}
 	if reg.GetLabels()["deploy_env"].GetStrValue() != "prod" || reg.GetLabels()["nested"].GetStrValue() != "true" ||
-		reg.GetLabels()["sticky"].GetStrValue() != "true" || reg.GetLabels()["cpu"].GetStrValue() == "" {
-		t.Fatalf("registration must advertise the capability and sticky labels: %+v", reg.GetLabels())
+		reg.GetLabels()["sticky"].GetStrValue() != "true" || reg.GetLabels()["cpu"].GetIntValue() <= 0 ||
+		reg.GetLabels()["mem_gib"].GetIntValue() <= 0 || reg.GetLabels()["disk_gib"].GetIntValue() <= 0 {
+		t.Fatalf("registration must advertise capability string and int labels: %+v", reg.GetLabels())
 	}
 	if len(reg.GetActions()) != 4 {
 		t.Fatalf("registration advertises the four lifecycle actions: %v", reg.GetActions())
@@ -222,9 +226,13 @@ func TestProductionDialBuildsMTLSAndBearerFromConfig(t *testing.T) {
 	waitFor(t, "registration over the production dial path", func() bool { return w.WorkerID() != "" })
 	e.mu.Lock()
 	sans, tokens := append([]string(nil), e.clientSANs...), append([]string(nil), e.tokens...)
+	envs, wids := append([]string(nil), e.deployEnvs...), append([]string(nil), e.workerIDs...)
 	e.mu.Unlock()
 	if len(sans) == 0 || sans[0] != "taichi-prod" {
 		t.Fatalf("the engine sees the configuration's client certificate, saw %v", sans)
+	}
+	if len(envs) == 0 || envs[0] != "prod" || len(wids) == 0 || wids[0] != "taichi-prod" {
+		t.Fatalf("the engine must see x-hatchet-deploy-env and x-worker-id metadata, saw envs=%v wids=%v", envs, wids)
 	}
 	for _, tok := range tokens {
 		if tok != "hatchet-prod-token" {

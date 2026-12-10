@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,6 +56,9 @@ type StepInput struct {
 	Requirements StepRequirements
 	// Payload is the step's action payload, decoded loosely.
 	Payload map[string]any
+	// Parents holds upstream parent task outputs keyed by parent readable_id
+	// when delivered in Hatchet v1 V1StepRunData.
+	Parents map[string]any
 }
 
 // Options configure a Worker.
@@ -86,16 +92,18 @@ type Worker struct {
 	labels WorkerLabels
 	slots  int
 
-	conn *grpc.ClientConn
-
 	mu       sync.Mutex
+	conn     *grpc.ClientConn
 	workerID string
 	tenantID string
+	cancels  map[string]context.CancelCauseFunc
 	running  sync.WaitGroup
 
-	listenStarted atomic.Int64
-	heartbeats    atomic.Int64
-	steps         atomic.Int64
+	listenReset     chan struct{}
+	useLegacyListen atomic.Bool
+	listenStarted   atomic.Int64
+	heartbeats      atomic.Int64
+	steps           atomic.Int64
 }
 
 // NewWorker builds the worker for opt.Config. It reads the host for the
@@ -126,10 +134,12 @@ func NewWorker(opt Options) (*Worker, error) {
 		return nil, err
 	}
 	return &Worker{
-		opts:   opt,
-		log:    opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
-		labels: BuildLabels(cfg, snap),
-		slots:  max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
+		opts:        opt,
+		log:         opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
+		labels:      BuildLabels(cfg, snap),
+		slots:       max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
+		cancels:     map[string]context.CancelCauseFunc{},
+		listenReset: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -164,7 +174,17 @@ func (w *Worker) Steps() int64 { return w.steps.Load() }
 
 // Conn returns the gRPC connection, for the services this worker does not
 // itself call: WorkflowService, EventsService, and v1.V1Dispatcher.
-func (w *Worker) Conn() *grpc.ClientConn { return w.conn }
+func (w *Worker) Conn() *grpc.ClientConn {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.conn
+}
+
+func (w *Worker) setConn(c *grpc.ClientConn) {
+	w.mu.Lock()
+	w.conn = c
+	w.mu.Unlock()
+}
 
 // Actions are the step actions this worker registered.
 func (w *Worker) Actions() []string { return w.opts.Registry.Names() }
@@ -191,13 +211,24 @@ func (w *Worker) Connect(context.Context) error {
 	if err != nil {
 		return fmt.Errorf("hatchet: dial %s: %w", w.opts.Config.Hatchet.URL, err)
 	}
-	w.conn = conn
+	w.setConn(conn)
 	return nil
 }
 
-// target is the gRPC target for a Hatchet or Pomerium URL: its host, so the
-// URL's scheme and port do not confuse the resolver.
+// target is the gRPC target for a Hatchet or Pomerium URL: host:port, adding
+// standard HTTP/HTTPS default ports when the URL omits one.
 func target(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		if u.Port() == "" {
+			switch u.Scheme {
+			case "https":
+				return net.JoinHostPort(u.Hostname(), "443")
+			case "http":
+				return net.JoinHostPort(u.Hostname(), "80")
+			}
+		}
+		return u.Host
+	}
 	s := strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://")
 	if i := strings.IndexByte(s, '/'); i >= 0 {
 		s = s[:i]
@@ -208,29 +239,20 @@ func target(raw string) string {
 // Run registers, listens, heartbeats and deregisters until ctx ends. It
 // returns nil on a clean shutdown.
 func (w *Worker) Run(ctx context.Context) error {
-	if w.conn == nil {
+	if w.Conn() == nil {
 		if err := w.Connect(ctx); err != nil {
 			return err
 		}
 	}
 	defer func() {
-		if w.conn != nil {
-			_ = w.conn.Close()
+		if c := w.Conn(); c != nil {
+			w.setConn(nil)
+			_ = c.Close()
 		}
 	}()
-	client := dispatcher.NewDispatcherClient(w.conn)
-
-	listenCtx, stopListen := context.WithCancel(ctx)
-	defer stopListen()
-	listenDone := make(chan struct{})
-	go func() {
-		defer close(listenDone)
-		w.listenLoop(listenCtx, client)
-	}()
+	client := dispatcher.NewDispatcherClient(w.Conn())
 
 	if err := w.registerUntilReady(ctx, client); err != nil {
-		stopListen()
-		<-listenDone
 		return err
 	}
 	w.log.Info("registered with hatchet",
@@ -240,6 +262,14 @@ func (w *Worker) Run(ctx context.Context) error {
 		slog.Any("actions", w.Actions()),
 		slog.Int("slots", w.slots))
 
+	listenCtx, stopListen := context.WithCancel(ctx)
+	defer stopListen()
+	listenDone := make(chan struct{})
+	go func() {
+		defer close(listenDone)
+		w.listenLoop(ctx, listenCtx, client)
+	}()
+
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -248,10 +278,10 @@ func (w *Worker) Run(ctx context.Context) error {
 
 	<-ctx.Done()
 	stopListen()
+	<-listenDone
 	w.running.Wait()
 	w.deregister(client)
 	<-heartbeatDone
-	<-listenDone
 	w.log.Info("deregistered from hatchet")
 	return nil
 }
@@ -301,19 +331,31 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 	req := &dispatcher.WorkerRegisterRequest{
 		WorkerName: cfg.WorkerID,
 		Actions:    w.Actions(),
-		Slots:      new(int32(w.slots)), // #nosec G115 -- a host's run slots fit an int32
+		SlotConfig: map[string]int32{"default": int32(w.slots)}, // #nosec G115 -- a host's run slots fit an int32
 		Labels:     w.protoLabels(),
+		RuntimeInfo: &dispatcher.RuntimeInfo{
+			Language: dispatcher.SDKS_GO.Enum(),
+			Os:       &w.labels.OS,
+		},
 	}
 	cctx, cancel := callContext(ctx, HeartbeatTimeout)
-	defer cancel()
 	resp, err := client.Register(cctx, req)
+	cancel()
+	if status.Code(err) == codes.InvalidArgument {
+		// Older engines before v0.78.23 reject slot_config and accept deprecated slots.
+		req.SlotConfig = nil
+		req.Slots = new(int32(w.slots)) // #nosec G115 -- a host's run slots fit an int32
+		cctx, cancel = callContext(ctx, HeartbeatTimeout)
+		resp, err = client.Register(cctx, req)
+		cancel()
+	}
 	if err != nil {
 		return fmt.Errorf("hatchet: register: %w", err)
 	}
 	if resp.GetWorkerId() == "" {
 		return errors.New("hatchet: register: the engine named no worker")
 	}
-	if cfg.Hatchet.TenantID != "" && resp.GetTenantId() != "" && resp.GetTenantId() != cfg.Hatchet.TenantID {
+	if cfg.Hatchet.TenantID != "" && resp.GetTenantId() != cfg.Hatchet.TenantID {
 		return fmt.Errorf("hatchet: registered to tenant %q, not the configured %q", resp.GetTenantId(), cfg.Hatchet.TenantID)
 	}
 	w.mu.Lock()
@@ -322,16 +364,47 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 	return nil
 }
 
-// protoLabels renders the capability and sticky labels for the engine.
+// protoLabels renders the capability and sticky labels for the engine,
+// preserving numeric types as IntValue so Hatchet's >=/<= comparators match.
 func (w *Worker) protoLabels() map[string]*dispatcher.WorkerLabels {
 	flat := w.labels.Map()
 	out := make(map[string]*dispatcher.WorkerLabels, len(flat))
 	for k, v := range flat {
-		s := fmt.Sprint(v)
-		label := &dispatcher.WorkerLabels{StrValue: &s}
-		out[k] = label
+		switch n := v.(type) {
+		case int:
+			iv := clampInt32(int64(n))
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+		case int32:
+			out[k] = &dispatcher.WorkerLabels{IntValue: &n}
+		case int64:
+			iv := clampInt32(n)
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+		default:
+			s := fmt.Sprint(v)
+			out[k] = &dispatcher.WorkerLabels{StrValue: &s}
+		}
 	}
 	return out
+}
+
+func clampInt32(n int64) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n)
+}
+
+func (w *Worker) triggerListenReset() {
+	if w.listenReset == nil {
+		return
+	}
+	select {
+	case w.listenReset <- struct{}{}:
+	default:
+	}
 }
 
 // heartbeatLoop renews the worker's presence until ctx ends.
@@ -351,8 +424,17 @@ func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.Dispatcher
 		})
 		cancel()
 		if err != nil {
-			if status.Code(err) == codes.Unimplemented {
+			code := status.Code(err)
+			if code == codes.Unimplemented {
 				return
+			}
+			if code == codes.FailedPrecondition || code == codes.NotFound {
+				if ctx.Err() == nil {
+					w.log.Warn("hatchet heartbeat rejected; restarting action listener",
+						slog.String("code", code.String()), slog.String("error", Redact(err.Error())))
+					w.triggerListenReset()
+				}
+				continue
 			}
 			if ctx.Err() == nil {
 				w.log.Warn("hatchet heartbeat failed", slog.String("error", Redact(err.Error())))

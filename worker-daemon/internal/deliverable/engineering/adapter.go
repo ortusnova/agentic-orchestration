@@ -11,6 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
@@ -122,14 +125,27 @@ func parseSpec(raw json.RawMessage) (StorySpec, error) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return StorySpec{}, fmt.Errorf("engineering: decode story spec: %w", err)
 	}
-	if spec.StoryID == "" || spec.Repository == "" || spec.Branch == "" {
-		return StorySpec{}, errors.New("engineering: story_id, repository, and branch are required")
+	if !validStoryID(spec.StoryID) {
+		return StorySpec{}, fmt.Errorf("engineering: invalid story_id %q", spec.StoryID)
+	}
+	if !validRepository(spec.Repository) {
+		return StorySpec{}, fmt.Errorf("engineering: invalid repository %q", spec.Repository)
+	}
+	if !validBranchName(spec.Branch) {
+		return StorySpec{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
 	}
 	if spec.BaseBranch == "" {
 		spec.BaseBranch = "main"
+	} else if !validBranchName(spec.BaseBranch) {
+		return StorySpec{}, fmt.Errorf("engineering: invalid base_branch %q", spec.BaseBranch)
 	}
 	if spec.MergeStrategy == "" {
 		spec.MergeStrategy = "squash"
+	}
+	switch spec.MergeStrategy {
+	case "merge", "squash", "rebase":
+	default:
+		return StorySpec{}, fmt.Errorf("engineering: unknown merge strategy %q", spec.MergeStrategy)
 	}
 	return spec, nil
 }
@@ -299,7 +315,7 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 
 // ShipDeliverable re-checks signed plan-decisions-in-git custody, opens or
 // updates the pull request, and merges only when AutoMerge is enabled.
-func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.WorkstreamContext, _ deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
 	if !gate.Passed {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: cannot ship unverified gate %s", deliverable.ErrGateFailed, gate.GateName)
 	}
@@ -316,9 +332,33 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		return deliverable.ShipResult{}, errors.New("engineering: SCM client is not configured")
 	}
 	headSHA := session.Metadata["head_sha"]
+	if headSHA == "" {
+		return deliverable.ShipResult{}, errors.New("engineering: session produced no head commit SHA")
+	}
+	if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil && gw.Root != "" {
+		if spec.RemoteDir != "" {
+			cleanDir, err := confineDir(gw.Root, spec.RemoteDir)
+			if err != nil {
+				return deliverable.ShipResult{}, fmt.Errorf("engineering: invalid remote_dir: %w", err)
+			}
+			spec.RemoteDir = cleanDir
+		} else if scm, ok := a.SCM.(*GitHubSCM); ok && scm != nil && scm.WorkspaceRoot != "" && space.RootDir != "" {
+			if cleanDir, err := confineDir(gw.Root, space.RootDir); err == nil {
+				if _, serr := os.Lstat(filepath.Join(cleanDir, ".git")); serr == nil {
+					spec.RemoteDir = cleanDir
+				}
+			}
+		}
+	}
 	pr, err := a.SCM.EnsurePullRequest(ctx, spec, headSHA, session.Summary)
 	if err != nil {
 		return deliverable.ShipResult{}, err
+	}
+	if pr.HeadSHA != "" && pr.HeadSHA != headSHA {
+		return deliverable.ShipResult{}, fmt.Errorf("engineering: PR #%d head %s does not match gate-verified head %s", pr.Number, pr.HeadSHA, headSHA)
+	}
+	if pr.HeadSHA == "" {
+		pr.HeadSHA = headSHA
 	}
 	res := deliverable.ShipResult{
 		Shipped:     true,
@@ -339,4 +379,28 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		res.Metadata["merge_strategy"] = spec.MergeStrategy
 	}
 	return res, nil
+}
+
+func validStoryID(id string) bool {
+	return storyIDPattern.MatchString(id) && !strings.Contains(id, "..")
+}
+
+func validBranchName(b string) bool {
+	if b == "" || strings.HasPrefix(b, "-") || strings.HasPrefix(b, "/") || strings.HasSuffix(b, "/") ||
+		strings.HasSuffix(b, ".") || strings.HasSuffix(b, ".lock") ||
+		strings.Contains(b, "..") || strings.Contains(b, "//") || strings.Contains(b, "@{") ||
+		b == "@" {
+		return false
+	}
+	for i := range len(b) {
+		c := b[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return false
+		}
+	}
+	return true
 }

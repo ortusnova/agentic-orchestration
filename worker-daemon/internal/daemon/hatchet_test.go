@@ -37,6 +37,9 @@ func (e *hatchetEngine) ListenV2(req *dispatcher.WorkerListenRequest, stream dis
 	if err := e.auth(stream.Context()); err != nil {
 		return err
 	}
+	if req.GetWorkerId() == "" {
+		return status.Error(codes.InvalidArgument, "invalid worker ID format: empty")
+	}
 	<-stream.Context().Done()
 	return nil
 }
