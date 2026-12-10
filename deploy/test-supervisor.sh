@@ -83,8 +83,8 @@ grep -qx "OPENCODE_CONFIG_DIR=$home/sortie/supervisor-opencode" <<< "$out" && [[
 grep -q "^PATH=$home/bin:.*:$tmp/tools:/usr/bin$" <<< "$out" && ok "Sortie finds the host's opencode and gh on the recorded PATH, after the kit's tools" \
   || fail "run-sortie.sh PATH: $out"
 python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); assert "@ex-machina/opencode-anthropic-auth@2.0.0-next.6" in c["plugins"]
-assert c["model"] == json.load(open(sys.argv[2]))["model"]' "$KIT/supervisor-opencode.json" "$KIT/pack/opencode.json" \
-  && ok "the supervisor's opencode signs in with the kit's Anthropic plugin and runs the stories' model" || fail "supervisor-opencode.json"
+assert c["model"] == "anthropic/claude-opus-5-5"' "$KIT/supervisor-opencode.json" \
+  && ok "the supervisor's opencode signs in with the kit's Anthropic plugin and runs its configured model" || fail "supervisor-opencode.json"
 # Its agent replaces opencode's own system prompt and has the shell alone:
 # every other tool's description is tokens each session pays for.
 python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); a = c["agents"][c["default_agent"]]
