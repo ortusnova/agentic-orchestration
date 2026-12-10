@@ -86,12 +86,23 @@ func run() error {
 	if ft.Nono != "" || ft.CACert != "" || ft.CAKey != "" || ft.Dir != "" {
 		cfg.ForgeTokens = &ft
 	}
+	gateway, err := egress.LoadLLMGatewayConfig(gatewayConfig)
+	if err != nil {
+		return err
+	}
+	cfg.LLMGateway = gateway
+	// The TLS-MITM path needs its intercepted hosts; the gateway does not:
+	// it dials its declared backends, and needs only the meter, the CA and
+	// nono. A gate configured with -llm-gateway-config alone serves the
+	// OpenAI-compatible endpoints without intercepting any host.
 	if strings.TrimSpace(llmHosts) != "" {
 		for h := range strings.SplitSeq(llmHosts, ",") {
 			if h = strings.TrimSpace(h); h != "" {
 				llm.Hosts = append(llm.Hosts, h)
 			}
 		}
+	}
+	if len(llm.Hosts) > 0 || gateway != nil {
 		if llm.CACert == "" {
 			llm.CACert = ft.CACert
 		}
@@ -100,11 +111,6 @@ func run() error {
 		}
 		cfg.LLMMetering = &llm
 	}
-	gateway, err := egress.LoadLLMGatewayConfig(gatewayConfig)
-	if err != nil {
-		return err
-	}
-	cfg.LLMGateway = gateway
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g, err := egress.New(cfg, log)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -124,18 +125,24 @@ func (n *mockLLMNono) serve(c net.Conn) {
 		origAuth := r.Header.Get("Authorization")
 		origKey := r.Header.Get("x-api-key")
 		// Simulate nono replacing placeholder with real provider secret before upstream.
-		r.Header.Set("Authorization", strings.ReplaceAll(origAuth, placeholder, n.secretKey))
+		r.Header.Set("Authorization", strings.ReplaceAll(strings.ReplaceAll(origAuth, placeholder, n.secretKey), PlaceholderCredential, n.secretKey))
 		if origKey != "" {
-			r.Header.Set("x-api-key", strings.ReplaceAll(origKey, placeholder, n.secretKey))
+			r.Header.Set("x-api-key", strings.ReplaceAll(strings.ReplaceAll(origKey, placeholder, n.secretKey), PlaceholderCredential, n.secretKey))
 		}
 		n.mu.Lock()
 		n.seenAuths = append(n.seenAuths, origAuth)
 		n.seenEncodings = append(n.seenEncodings, r.Header.Get("Accept-Encoding"))
 		n.seenBodies = append(n.seenBodies, string(body))
 		n.mu.Unlock()
-		n.handler(w, r)
+		ctx := context.WithValue(r.Context(), mockNonoAuthKey{}, r.Header.Get("Authorization"))
+		n.handler(w, r.WithContext(ctx))
 	}))
 }
+
+// mockNonoAuthKey carries, on a mock nono's upstream request, the
+// Authorization the upstream saw after nono injected its key: the request's
+// Header was overwritten, so the original is kept here for assertions.
+type mockNonoAuthKey struct{}
 
 // mintWithWorkstream registers an egress job token with an authoritative workstream_id.
 func (f *fakeSortie) mintWithWorkstream(job, workstreamID string) string {

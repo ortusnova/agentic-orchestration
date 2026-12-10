@@ -291,6 +291,87 @@ in force at once (design D20; `deploy/README.md`, "A deploy never drains";
 `deploy/nono-rollout.sh`). This compose project has no such rollout: it
 runs this file as it is.
 
+## The OpenAI-compatible LLM gateway
+
+Spec store `control-plane-llm-gateway`. Besides its TLS-MITM path
+(`-llm-hosts`, unchanged), the egress gate can serve an OpenAI-compatible
+API of its own at a fixed internal endpoint:
+
+| Path | Serves |
+|---|---|
+| `POST /v1/llm/chat/completions` | the OpenAI chat completions API, streamed or not |
+| `POST /v1/llm/responses` | the OpenAI responses API, streamed or not |
+| `GET /v1/llm/models` | the catalog of the configured logical aliases only |
+
+A worker is pointed at `http://<egress gate>/v1/llm` (its OpenAI client
+then asks for `/v1/llm/chat/completions`). Each request is admitted by
+Pomerium's worker identity header and its job token, introspected by Sortie
+for the `egress` flow; without either it is refused and nothing is dialed.
+The gate is configured by `-llm-gateway-config`, a JSON file of named
+backends and the logical aliases that map onto them, tried in order:
+
+```json
+{
+  "backends": {
+    "cloud": {"base_url": "https://api.anthropic.com/v1", "transport": "nono",
+              "headers": {"x-api-key": "cp-egress-placeholder"}, "timeout": "30s"},
+    "taichi": {"base_url": "http://taichi:8000/v1", "transport": "direct", "allow_http": true},
+    "system": {"base_url": "https://api.openai.com/v1", "transport": "nono",
+               "headers": {"Authorization": "Bearer cp-egress-placeholder"}}
+  },
+  "aliases": {
+    "build": [{"backend": "cloud", "model": "claude-sonnet-4"},
+              {"backend": "taichi", "model": "qwen3-coder"}],
+    "local": [{"backend": "taichi", "model": "qwen3-coder"}]
+  },
+  "system": {"model": "gpt-4.1"}
+}
+```
+
+- A backend named `system`, with a top-level `"system": {"model": ...}`, is
+  the vendor-neutral default: every alias gets it as its last ordered
+  target, and it is also the alias `system`, so a harness's system model
+  reaches the configured default without a worker naming an upstream model
+  ID and without the gate hardcoding a provider. Without it, aliases have
+  exactly the targets they declare; a harness then names one of them
+  everywhere.
+
+- A worker names an alias, never an upstream model ID: an unconfigured
+  alias or a raw upstream model ID is refused `400` (`model_not_found`)
+  before any backend or nono is dialed. The gate rewrites `model` to the
+  serving target's upstream model ID.
+- `transport: nono` (the default) dials the backend through the shared
+  nono, which injects the real provider key; `cp-egress` sends only the
+  `headers` the config declares, or the non-secret `Authorization: Bearer
+  cp-egress-placeholder` when it declares none. `cp-egress` never holds,
+  stores or logs a real external key. A `nono` backend must be `https`.
+- `transport: direct` dials the backend at its own `base_url` from the gate
+  itself, for a declared internal endpoint; a plain-`http` one needs
+  `allow_http: true`.
+- `timeout` bounds the dial until the upstream's response headers, over the
+  worker's request; it defaults to 60s.
+- Ordered failover: on a transport or dial error, that timeout, HTTP `5xx`
+  or an upstream HTTP `429` **before any response headers reach the worker**,
+  the gate tries the alias's next target; the metric
+  `llm.gateway.fallback_count` counts the targets it passed. A client `4xx`
+  and the gate's own quota or runaway `429` are returned as they are, never
+  failed over. A target that fails three times in a row opens its circuit
+  for 30 seconds, skipped until one probe succeeds.
+- Every request is attributed from the introspected grant (`job.id`,
+  `attempt`, `workstream.id`), checked against the hard USD/token quotas and
+  the runaway breaker **before dialing** (`429` with
+  `X-Egress-Stop-Reason: quota_exceeded` or `runaway_loop` until an
+  authenticated `POST /v1/budget-override`), and metered for input, output
+  and cached tokens and USD cost priced at the **serving** backend's
+  declared model (the target's `model`, never a name an upstream echoes
+  back), streaming or not.
+- Each call exports OTLP metrics and a `gen_ai.*` span tagged with
+  `workstream.id`, `job.id`, `attempt`, `deploy.env`,
+  `gen_ai.request.model` (the alias), `gen_ai.response.model` (the upstream
+  model that served), `llm.gateway.backend` and `llm.gateway.fallback_count`
+  ([telemetry](../../docs/telemetry.md)); it never names a backend URL or a
+  credential.
+
 ## GitHub tokens per attempt: what nono can do
 
 Spec store `job-scoped-github-tokens`, story `egress-replaces-forge-tokens`,

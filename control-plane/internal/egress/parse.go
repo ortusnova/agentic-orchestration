@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"io"
+	"net"
 	"strings"
 )
 
@@ -13,17 +14,16 @@ import (
 // JSON usage extraction so a huge unexpected body never exhausts memory.
 const maxNonStreamParseBytes = 4 << 20
 
-// genAISystem maps an LLM host name to the OpenTelemetry gen_ai.system value.
+// genAISystem is the OpenTelemetry gen_ai.system value of a declared LLM
+// host or gateway backend: its name as it is, lower-cased and without a port.
+// It assumes nothing about the vendor behind a name, so no provider is
+// hardcoded here.
 func genAISystem(host string) string {
-	h := strings.ToLower(host)
-	switch {
-	case strings.Contains(h, "anthropic"):
-		return "anthropic"
-	case strings.Contains(h, "openai"):
-		return "openai"
-	default:
-		return h
+	h := strings.ToLower(strings.TrimSpace(host))
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil && hostOnly != "" {
+		h = hostOnly
 	}
+	return strings.TrimSuffix(h, ".")
 }
 
 // normalizeAcceptEncoding returns a parseable Accept-Encoding header value:

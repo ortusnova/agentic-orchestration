@@ -1,0 +1,36 @@
+{
+  "backends": {
+    "cloud": {
+      "base_url": "https://api.anthropic.com/v1",
+      "transport": "nono",
+      "headers": {
+        "x-api-key": "cp-egress-placeholder"
+      },
+      "timeout": "60s"
+    },
+    "taichi": {
+      "base_url": "http://taichi:8000/v1",
+      "transport": "direct",
+      "allow_http": true,
+      "timeout": "30s"
+    },
+    "system": {
+      "base_url": "https://api.openai.com/v1",
+      "transport": "nono",
+      "headers": {
+        "Authorization": "Bearer cp-egress-placeholder"
+      },
+      "timeout": "60s"
+    }
+  },
+  "aliases": {
+    "build": [
+      {"backend": "cloud", "model": "claude-sonnet-4"},
+      {"backend": "taichi", "model": "qwen3-coder"}
+    ],
+    "local": [
+      {"backend": "taichi", "model": "qwen3-coder"}
+    ]
+  },
+  "system": {"model": "gpt-4.1"}
+}

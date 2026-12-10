@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // gatewayTestJSON is a valid declarative gateway config: named backends of both
@@ -24,7 +25,8 @@ const gatewayTestJSON = `{
     },
     "local": {
       "base_url": "http://127.0.0.1:8000/v1",
-      "transport": "direct"
+      "transport": "direct",
+      "allow_http": true
     }
   },
   "aliases": {
@@ -96,6 +98,40 @@ func TestGatewayConfigLoadsValidConfig(t *testing.T) {
 	}
 }
 
+// TestGatewayConfigBackendHeadersTimeoutAndHTTP proves a backend may declare
+// the non-secret placeholder headers it sets, its own pre-stream timeout, and
+// that a direct internal endpoint may be plain http.
+func TestGatewayConfigBackendHeadersTimeoutAndHTTP(t *testing.T) {
+	cfg := mustParseGateway(t, `{
+	  "backends": {
+	    "cloud": {
+	      "base_url": "https://llm.cloud.internal/v1",
+	      "headers": {"x-provider-key": "cp-egress-placeholder", "X-Tenant": "ortus"},
+	      "timeout": "2.5s"
+	    },
+	    "taichi": {"base_url": "http://taichi:8080/v1", "transport": "direct", "allow_http": true}
+	  },
+	  "aliases": {"build": [{"backend": "cloud", "model": "m"}, {"backend": "taichi", "model": "n"}]}
+	}`)
+	cloud, ok := cfg.Lookup("cloud")
+	if !ok {
+		t.Fatal("backend cloud is not defined")
+	}
+	if cloud.Headers["X-Provider-Key"] != "cp-egress-placeholder" || cloud.Headers["X-Tenant"] != "ortus" {
+		t.Errorf("cloud headers = %+v, want canonical names kept", cloud.Headers)
+	}
+	if cloud.Timeout != 2500*time.Millisecond {
+		t.Errorf("cloud timeout = %v, want 2.5s", cloud.Timeout)
+	}
+	if cloud.AllowHTTP {
+		t.Error("a https backend took allow_http")
+	}
+	taichi, ok := cfg.Lookup("taichi")
+	if !ok || !taichi.AllowHTTP || taichi.Transport != GatewayTransportDirect {
+		t.Errorf("backend taichi = %+v, want a direct plain-http internal endpoint", taichi)
+	}
+}
+
 func TestGatewayConfigDefaultTransportIsNono(t *testing.T) {
 	cfg := mustParseGateway(t, `{
 	  "backends": {"b": {"base_url": "https://b.example/"}},
@@ -131,6 +167,31 @@ func TestGatewayConfigRejectsInvalid(t *testing.T) {
 			name: "unknown transport",
 			raw:  valid(`"b": {"base_url": "https://b.example/v1", "transport": "smtp"}`, `"a": [{"backend": "b", "model": "m"}]`),
 			want: `unknown transport "smtp"`,
+		},
+		{
+			name: "plain http without allow_http",
+			raw:  valid(`"b": {"base_url": "http://b.example/v1", "transport": "direct"}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `set allow_http`,
+		},
+		{
+			name: "plain http for a nono backend",
+			raw:  valid(`"b": {"base_url": "http://b.example/v1", "transport": "nono", "allow_http": true}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `an external backend must be https`,
+		},
+		{
+			name: "malformed timeout",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "timeout": "soon"}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `is not a duration`,
+		},
+		{
+			name: "header with a line break",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "headers": {"Authorization": "Bearer x\r\nX-Evil: 1"}}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `carries a line break`,
+		},
+		{
+			name: "the gate's own proxy credential as a header",
+			raw:  valid(`"b": {"base_url": "https://b.example/v1", "headers": {"Proxy-Authorization": "Basic x"}}`, `"a": [{"backend": "b", "model": "m"}]`),
+			want: `proxy credential`,
 		},
 		{
 			name: "empty alias list",
@@ -293,12 +354,14 @@ func TestGatewayConfigResolveFailsClosed(t *testing.T) {
 func newGatewayTestGate(t *testing.T, raw string) (*Gate, *syncBuffer) {
 	t.Helper()
 	cfg := mustParseGateway(t, raw)
+	certFile, keyFile := writeTestCAPEM(t, newTestCA(t))
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
 		Sortie:           "http://sortie.example",
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             "nono:7690",
 		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
+		LLMMetering:      &LLMMetering{CACert: certFile, CAKey: keyFile},
 		LLMGateway:       cfg,
 	}, slog.New(slog.NewTextHandler(logBuf, nil)))
 	if err != nil {

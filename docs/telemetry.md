@@ -25,6 +25,20 @@ All factory components (`cp-egress`, `acp-broker`, `sortie`, `worker-daemon`, an
 - `egress.llm.tokens.output`
 - `egress.llm.cost.usd`
 - `egress.quota.breaches`
+- `llm.gateway.fallback_count` (the OpenAI-compatible gateway: ordered targets a request passed before one served)
+
+### Gateway attributes
+
+Requests served by the OpenAI-compatible gateway (`/v1/llm/chat/completions`, `/v1/llm/responses`) carry, on their metrics and `gen_ai.*` spans:
+
+| Attribute | Semantics |
+| --- | --- |
+| `gen_ai.request.model` | the logical alias the worker asked for (`build`, `local`) |
+| `gen_ai.response.model` | the upstream model ID of the serving target (never a name an upstream echoes back) |
+| `llm.gateway.backend` | the serving backend's configured identifier |
+| `llm.gateway.fallback_count` | how many ordered targets failed before the serving one (absent when none did) |
+
+`gen_ai.usage.*`, `egress.llm.cost.usd` and the correlation attributes (`workstream.id`, `job.id`, `attempt`, `deploy.env`) apply unchanged; cost is priced at the serving backend's model, so a fallback is billed at its own price. No attribute carries a backend URL or a credential.
 
 ## Remote Worker Forwarding Path
 

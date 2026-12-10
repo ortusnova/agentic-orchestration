@@ -28,7 +28,40 @@ type otlpEvent struct {
 	Usage      UsageTokens
 	CostUSD    float64
 	StopReason string // non-empty on quota_exceeded / runaway_loop breach
+
+	// Channel is the meter that answered: empty for the TLS-MITM path, and
+	// GatewayChannel for the OpenAI-compatible gateway.
+	Channel string
+	// Alias is the logical model alias the worker requested, which the
+	// gateway rewrote to Usage.Model before dialing a backend.
+	Alias string
+	// Backend is the identifier of the backend that served the request.
+	Backend string
+	// Requested is the upstream model ID the alias resolved to (the
+	// serving target's), and Served the model the gateway rewrote the
+	// request's model to: gen_ai.response.model is Served when set, else
+	// Requested.
+	Requested string
+	Served    string
+	// Fallbacks is how many ordered targets failed before this one served.
+	Fallbacks int
 }
+
+// responseModel is the resolved upstream model a gen_ai.response.model
+// attribute names.
+func (ev otlpEvent) responseModel() string {
+	if ev.Served != "" {
+		return ev.Served
+	}
+	if ev.Requested != "" {
+		return ev.Requested
+	}
+	return ev.Model
+}
+
+// GatewayChannel tags telemetry of requests the OpenAI-compatible gateway
+// served, apart from the TLS-MITM path's.
+const GatewayChannel = "gateway"
 
 type otlpExporter struct {
 	endpoint  string
@@ -171,8 +204,23 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 	if ev.System != "" {
 		attrs = append(attrs, kvStr("gen_ai.system", ev.System))
 	}
-	if ev.Model != "" {
+	if ev.Alias != "" {
+		// The gateway: the worker named a logical alias, which the
+		// rewrite replaced in the upstream request; both are kept, and
+		// the resolved model is the serving target's, whatever the
+		// upstream echoes back.
+		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Alias))
+		if model := ev.responseModel(); model != "" {
+			attrs = append(attrs, kvStr("gen_ai.response.model", model))
+		}
+	} else if ev.Model != "" {
 		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Model))
+	}
+	if ev.Backend != "" {
+		attrs = append(attrs, kvStr("llm.gateway.backend", ev.Backend))
+	}
+	if ev.Fallbacks > 0 {
+		attrs = append(attrs, kvInt("llm.gateway.fallback_count", int64(ev.Fallbacks))) // #nosec G115 -- a target list bounds it
 	}
 	if ev.StopReason != "" {
 		attrs = append(attrs, kvStr("egress.stop_reason", ev.StopReason))
@@ -219,6 +267,22 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 	}
 
 	var metrics []map[string]any
+	if ev.Channel == GatewayChannel {
+		metrics = append(metrics, map[string]any{
+			"name": "llm.gateway.fallback_count",
+			"unit": "1",
+			"sum": map[string]any{
+				"aggregationTemporality": 1, // DELTA
+				"isMonotonic":            true,
+				"dataPoints": []map[string]any{{
+					"attributes":        attrs,
+					"startTimeUnixNano": startNano,
+					"timeUnixNano":      endNano,
+					"asInt":             strconv.Itoa(ev.Fallbacks),
+				}},
+			},
+		})
+	}
 	if ev.StopReason != "" {
 		metrics = append(metrics, sumInt("egress.quota.breaches", "1", 1))
 	} else {

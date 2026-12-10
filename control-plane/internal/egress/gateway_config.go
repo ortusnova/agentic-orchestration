@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // GatewayPath is where cp-egress serves the OpenAI-compatible model catalog of
@@ -54,6 +55,17 @@ type GatewayBackend struct {
 	// it differs from BaseURL's host, as for a name that resolves on the
 	// gate but is dialed by its own name.
 	UpstreamHost string
+	// Headers are non-secret headers the gateway sets on every request to
+	// this backend, such as the placeholder a nono route replaces with the
+	// backend's real credential. They never carry a real credential.
+	Headers map[string]string
+	// Timeout bounds one dial to this backend, over the client request's
+	// context; 0 keeps DefaultGatewayTimeout.
+	Timeout time.Duration
+	// AllowHTTP permits a plain-HTTP base_url. Only a direct backend on a
+	// declared internal network may use one: a nono-transport backend is
+	// external and must be https.
+	AllowHTTP bool
 }
 
 // GatewayTarget is one step of an alias's ordered resolution: the backend and
@@ -77,21 +89,35 @@ type GatewayAlias struct {
 // gatewayConfigFile is the declarative JSON shape of a gateway configuration.
 type gatewayConfigFile struct {
 	Backends map[string]struct {
-		BaseURL      string `json:"base_url"`
-		Transport    string `json:"transport"`
-		UpstreamHost string `json:"upstream_host"`
+		BaseURL      string            `json:"base_url"`
+		Transport    string            `json:"transport"`
+		UpstreamHost string            `json:"upstream_host"`
+		Headers      map[string]string `json:"headers"`
+		Timeout      string            `json:"timeout"`
+		AllowHTTP    bool              `json:"allow_http"`
 	} `json:"backends"`
 	Aliases map[string][]struct {
 		Backend string `json:"backend"`
 		Model   string `json:"model"`
 	} `json:"aliases"`
+	System struct {
+		Model string `json:"model"`
+	} `json:"system"`
 }
+
+// gatewaySystemSection is the configuration key of the vendor-neutral default
+// backend: the backend named "system" that every alias ends with, with the
+// model named by the top-level "system" object.
+const gatewaySystemSection = "system"
 
 // LLMGatewayConfig is a loaded and validated declarative gateway configuration:
 // named upstream backends and the logical aliases that map onto them.
 type LLMGatewayConfig struct {
 	backends map[string]GatewayBackend
 	aliases  map[string]GatewayAlias
+	// systemModel is the upstream model of the default backend, empty
+	// without one.
+	systemModel string
 }
 
 // LoadLLMGatewayConfig reads path, folds a repeatable JSON object into one, and
@@ -127,14 +153,31 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 	}
 
 	cfg := &LLMGatewayConfig{
-		backends: make(map[string]GatewayBackend, len(f.Backends)),
-		aliases:  make(map[string]GatewayAlias, len(f.Aliases)),
+		backends:    make(map[string]GatewayBackend, len(f.Backends)),
+		aliases:     make(map[string]GatewayAlias, len(f.Aliases)),
+		systemModel: strings.TrimSpace(f.System.Model),
+	}
+	// system is the configuration key of the vendor-neutral default backend:
+	// it names a backend and a model, and no alias target, so the gate alone
+	// places it in every alias's order.
+	if _, ok := f.Backends[gatewaySystemSection]; !ok && cfg.systemModel != "" {
+		return nil, fmt.Errorf("llm gateway config: system names the model %q but no backend %q is declared", cfg.systemModel, gatewaySystemSection)
+	}
+	if _, ok := f.Aliases[gatewaySystemSection]; ok {
+		return nil, fmt.Errorf("llm gateway config: %q is reserved for the vendor-neutral default backend and cannot name an alias", gatewaySystemSection)
+	}
+	for name, steps := range f.Aliases {
+		for i, s := range steps {
+			if strings.TrimSpace(s.Backend) == gatewaySystemSection {
+				return nil, fmt.Errorf("llm gateway config: alias %q target %d names backend %q: the default backend is every alias's last target", name, i+1, gatewaySystemSection)
+			}
+		}
 	}
 	for name, b := range f.Backends {
 		if err := validateGatewayName("backend", name); err != nil {
 			return nil, err
 		}
-		be, err := validateGatewayBackend(name, b.BaseURL, b.Transport, b.UpstreamHost)
+		be, err := validateGatewayBackend(name, b.BaseURL, b.Transport, b.UpstreamHost, b.Headers, b.Timeout, b.AllowHTTP)
 		if err != nil {
 			return nil, err
 		}
@@ -144,7 +187,7 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 		if err := validateGatewayName("alias", name); err != nil {
 			return nil, err
 		}
-		if len(steps) == 0 {
+		if len(steps) == 0 && cfg.systemModel == "" {
 			return nil, fmt.Errorf("llm gateway config: alias %q has no targets", name)
 		}
 		alias := GatewayAlias{Name: name, Targets: make([]GatewayTarget, 0, len(steps))}
@@ -164,7 +207,39 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 		}
 		cfg.aliases[name] = alias
 	}
+	if err := cfg.appendSystemTargets(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// appendSystemTargets appends the vendor-neutral default backend to every
+// alias as its last ordered target, and declares it as the alias "system", so
+// a worker reaches the configured default (whatever it is, external or local)
+// without naming an upstream model ID, and a harness's system model resolves
+// without a story hardcoding a provider. Without a "system" declaration
+// aliases keep exactly the targets they declare.
+func (c *LLMGatewayConfig) appendSystemTargets() error {
+	if _, ok := c.backends[gatewaySystemSection]; !ok {
+		return nil
+	}
+	model := strings.TrimSpace(c.systemModel)
+	if model == "" {
+		return fmt.Errorf("llm gateway config: backend %q declares no model: the default backend names the model every alias falls back to", gatewaySystemSection)
+	}
+	for name, alias := range c.aliases {
+		alias.Targets = append(alias.Targets, GatewayTarget{Backend: gatewaySystemSection, Model: model})
+		c.aliases[name] = alias
+	}
+	// The default backend is also an alias of its own name, as if declared
+	// last, so a harness's system call reaches it the same way.
+	if _, ok := c.aliases[gatewaySystemSection]; !ok {
+		c.aliases[gatewaySystemSection] = GatewayAlias{
+			Name:    gatewaySystemSection,
+			Targets: []GatewayTarget{{Backend: gatewaySystemSection, Model: model}},
+		}
+	}
+	return nil
 }
 
 // rejectDuplicateKeys reports a config that names the same key twice in the top
@@ -230,7 +305,7 @@ func validateGatewayName(kind, name string) error {
 	return nil
 }
 
-func validateGatewayBackend(name, rawURL, transport, upstreamHost string) (GatewayBackend, error) {
+func validateGatewayBackend(name, rawURL, transport, upstreamHost string, headers map[string]string, timeout string, allowHTTP bool) (GatewayBackend, error) {
 	be := GatewayBackend{Transport: GatewayTransportNono}
 	t := strings.TrimSpace(transport)
 	switch GatewayTransport(t) {
@@ -250,6 +325,16 @@ func validateGatewayBackend(name, rawURL, transport, upstreamHost string) (Gatew
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return be, fmt.Errorf("llm gateway config: backend %q base_url %q is not an http(s) URL without user information, query or fragment", name, rawURL)
 	}
+	switch {
+	case u.Scheme == "https":
+	case allowHTTP:
+		be.AllowHTTP = true
+		if be.Transport != GatewayTransportDirect {
+			return be, fmt.Errorf("llm gateway config: backend %q is a %q backend with a plain-http base_url: an external backend must be https", name, be.Transport)
+		}
+	default:
+		return be, fmt.Errorf("llm gateway config: backend %q base_url %q is plain http: set allow_http to declare it an internal endpoint", name, rawURL)
+	}
 	if u.Hostname() == "" {
 		return be, fmt.Errorf("llm gateway config: backend %q base_url %q names no host", name, rawURL)
 	}
@@ -265,6 +350,28 @@ func validateGatewayBackend(name, rawURL, transport, upstreamHost string) (Gatew
 			}
 		}
 		be.UpstreamHost = h
+	}
+	if len(headers) > 0 {
+		be.Headers = make(map[string]string, len(headers))
+		for k, v := range headers {
+			if strings.TrimSpace(k) == "" {
+				return be, fmt.Errorf("llm gateway config: backend %q has an empty header name", name)
+			}
+			if strings.ContainsAny(v, "\r\n") {
+				return be, fmt.Errorf("llm gateway config: backend %q header %q carries a line break", name, k)
+			}
+			if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Connection") {
+				return be, fmt.Errorf("llm gateway config: backend %q header %q is the gate's own proxy credential or connection framing", name, k)
+			}
+			be.Headers[http.CanonicalHeaderKey(k)] = v
+		}
+	}
+	if strings.TrimSpace(timeout) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(timeout))
+		if err != nil || d < 0 {
+			return be, fmt.Errorf("llm gateway config: backend %q timeout %q is not a duration", name, timeout)
+		}
+		be.Timeout = d
 	}
 	return be, nil
 }
