@@ -96,7 +96,7 @@ func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecisi
 	}
 	rel := filepath.Join("decisions", storyID, "decision.json")
 	path := filepath.Join(s.Dir, rel)
-	raw, err := readRegularFile(path, 1<<20)
+	raw, err := readRegularFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return StoryDecision{StoryID: storyID, State: "draft"}, nil
@@ -125,7 +125,9 @@ func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecisi
 	if d.CommitSHA != "" {
 		signerFn := s.Signer
 		if signerFn == nil && s.AllowedSignersFile != "" {
-			signerFn = s.verifySSHCommit
+			signerFn = func(c context.Context, _ string, sha string) (string, bool) {
+				return s.verifySSHCommit(c, sha)
+			}
 		}
 		if signerFn != nil {
 			if signer, ok := signerFn(ctx, d.StoryID, d.CommitSHA); ok {
@@ -136,7 +138,7 @@ func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecisi
 	return d, nil
 }
 
-func (s *PlanStore) verifySSHCommit(ctx context.Context, _ string, sha string) (string, bool) {
+func (s *PlanStore) verifySSHCommit(ctx context.Context, sha string) (string, bool) {
 	if s.AllowedSignersFile == "" || !validCommitRef(sha) {
 		return "", false
 	}
@@ -476,7 +478,9 @@ func hostGitArgs(dir string) []string {
 	return args
 }
 
-func readRegularFile(path string, maxBytes int64) ([]byte, error) {
+const maxDecisionBytes = 1 << 20
+
+func readRegularFile(path string) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -489,7 +493,7 @@ func readRegularFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, maxBytes))
+	return io.ReadAll(io.LimitReader(f, maxDecisionBytes))
 }
 
 func confineDir(root, candidate string) (string, error) {

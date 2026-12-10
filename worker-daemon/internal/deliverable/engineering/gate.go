@@ -364,7 +364,7 @@ func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
 	if git == "" {
 		git = "git"
 	}
-	args := append(hostGitArgs(remoteDir), "push", "--quiet", "--no-verify", remote, "refs/heads/"+spec.Branch+":refs/heads/"+spec.Branch)
+	args := append(hostGitArgs(remoteDir), "push", "--quiet", "--no-verify", "--", remote, "refs/heads/"+spec.Branch+":refs/heads/"+spec.Branch)
 	cmd := exec.CommandContext(ctx, git, args...) // #nosec G204 -- validated remote and host git flags
 	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
