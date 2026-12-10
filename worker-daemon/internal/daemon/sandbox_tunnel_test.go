@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
@@ -876,37 +878,39 @@ func TestSandboxTunnelTeardownOnLeaseLoss409Withdrawal410AndCancel(t *testing.T)
 	}
 }
 
-// TestSandboxTunnelDaemonRestartAdoptionReRegisters verifies that restarting
-// worker-daemon mid-job cleanly tears down the old tunnel/registration, adopts
-// the running /workspace machine, rotates both the sandbox flow token and the
-// 256-bit single-use sandbox_token, re-establishes the tunnel/registration
-// (including recovering from a 409 stale HTTP registration), and completes.
+// TestSandboxTunnelDaemonRestartAdoptionReRegisters verifies reconnect and
+// adoption across:
+//   - graceful smolvm daemon restarts (errLeave -> adopt/resume/re-register, clean
+//     and stale 409 DELETE + retry POST recovery),
+//   - live Sortie restarts on k8s-sandbox gVisor workers (stdio break -> redial ->
+//     stale 409 DELETE + retry POST with rotated sandbox_token), and
+//   - unclean k8s-sandbox daemon crash adoption (persisted job.json + Reopenable
+//     running sandbox + stale gateway entry -> adopt/resume/409 recovery).
 func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 	cases := []struct {
 		name               string
 		mode               string
 		backend            string
+		kind               string // "daemon_restart", "sortie_restart", "unclean_crash"
 		simulateCrashStale bool
+		expectFlowRotate   bool
 	}{
-		{"tunnel", protocol.SandboxTunnelModeTunnel, "smolvm", false},
-		{"gvisor_http_clean_restart", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", false},
-		{"gvisor_http_stale_409_recovery", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", true},
+		{"tunnel", protocol.SandboxTunnelModeTunnel, "smolvm", "daemon_restart", false, true},
+		{"http_smolvm_clean_restart", protocol.SandboxTunnelModeHTTP, "smolvm", "daemon_restart", false, true},
+		{"http_smolvm_stale_409_recovery", protocol.SandboxTunnelModeHTTP, "smolvm", "daemon_restart", true, true},
+		{"gvisor_http_sortie_restart_409_recovery", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", "sortie_restart", true, false},
+		{"gvisor_http_unclean_crash_adoption_409_recovery", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", "unclean_crash", true, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := restartSetup()
+			if tc.kind == "unclean_crash" {
+				s.leaseMS = 10000
+			}
 			s.noUsage = true
 			s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: tc.backend}
 			h, gw := newMTLSHarness(t, s)
-
-			if tc.simulateCrashStale {
-				// Ignore the shutdown DELETE so the restarted daemon hits 409
-				// on POST /v1/sandbox/register and recovers via DELETE + retry POST.
-				gw.mu.Lock()
-				gw.ignoreNextDeletes = 1
-				gw.mu.Unlock()
-			}
 
 			key := mockGatewayKey{DispatchID: "disp-restart-" + tc.name, JobID: "ONS-7", Attempt: 1}
 			h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
@@ -943,8 +947,73 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 			}
 			firstFlowTok := h.fake.Tokens("ONS-7", 1)[protocol.FlowSandbox]
 
-			// Restart the daemon on the same host & state directory.
-			h.restartDaemon()
+			switch tc.kind {
+			case "daemon_restart":
+				if tc.simulateCrashStale {
+					// Ignore the shutdown DELETE so the restarted daemon hits 409
+					// on POST /v1/sandbox/register and recovers via DELETE + retry POST.
+					gw.mu.Lock()
+					gw.ignoreNextDeletes = 1
+					gw.mu.Unlock()
+				}
+				h.restartDaemon()
+			case "sortie_restart":
+				if tc.simulateCrashStale {
+					gw.mu.Lock()
+					gw.ignoreNextDeletes = 1
+					gw.mu.Unlock()
+				}
+				h.fake.Restart("ONS-7", 1)
+				h.waitFor("stdio disconnected during sortie restart", 10*time.Second, func() bool {
+					return gw.deregisters() >= 1
+				})
+				h.fake.Up()
+			case "unclean_crash":
+				// Graceful k8s-sandbox shutdown disposes the pod and removes
+				// job.json; snapshot both + stale gateway state beforehand to
+				// exercise crash adoption on restart.
+				jobDir := h.d.JobDir("ONS-7", 1)
+				jobJSON, err := os.ReadFile(filepath.Join(jobDir, "job.json"))
+				if err != nil {
+					t.Fatalf("read job.json: %v", err)
+				}
+				wsBackup := t.TempDir()
+				if err := os.CopyFS(wsBackup, os.DirFS(filepath.Join(h.machine("ONS-7", 1).Root(), "workspace"))); err != nil {
+					t.Fatalf("snapshot workspace: %v", err)
+				}
+				machineName := h.d.MachineName("ONS-7", 1)
+				h.stop()
+
+				if err := os.MkdirAll(filepath.Join(jobDir, "share"), 0o750); err != nil {
+					t.Fatalf("mkdir share: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(jobDir, "job.json"), jobJSON, 0o600); err != nil {
+					t.Fatalf("restore job.json: %v", err)
+				}
+				crashBackend := &fakemachine.Backend{Dir: t.TempDir(), BackendName: tc.backend}
+				if _, err := crashBackend.Create(context.Background(), machine.Spec{
+					Name:  machineName,
+					Share: filepath.Join(jobDir, "share"),
+				}); err != nil {
+					t.Fatalf("recreate live sandbox: %v", err)
+				}
+				wsDst := filepath.Join(crashBackend.Machine(machineName).Root(), "workspace")
+				_ = os.RemoveAll(wsDst)
+				if err := os.CopyFS(wsDst, os.DirFS(wsBackup)); err != nil {
+					t.Fatalf("restore workspace: %v", err)
+				}
+				h.backend = crashBackend
+
+				stale := *first
+				stale.closed = false
+				gw.mu.Lock()
+				gw.entries[key] = &stale
+				gw.mu.Unlock()
+
+				h.startNewDaemon()
+			default:
+				t.Fatalf("unknown test kind %q", tc.kind)
+			}
 
 			var second *mockGatewayEntry
 			h.waitFor("re-established registration after restart", 20*time.Second, func() bool {
@@ -953,15 +1022,14 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 					return false
 				}
 				second = gw.active(key)
-				return second != nil && second != first
+				return second != nil && second != first && second.sandboxToken != first.sandboxToken
 			})
 
-			if second.sandboxToken == first.sandboxToken {
-				t.Error("expected a fresh 256-bit sandbox_token after daemon restart")
-			}
-			secondFlowTok := h.fake.Tokens("ONS-7", 1)[protocol.FlowSandbox]
-			if secondFlowTok == "" || secondFlowTok == firstFlowTok {
-				t.Error("expected rotated sandbox flow token after resume")
+			if tc.expectFlowRotate {
+				secondFlowTok := h.fake.Tokens("ONS-7", 1)[protocol.FlowSandbox]
+				if secondFlowTok == "" || secondFlowTok == firstFlowTok {
+					t.Error("expected rotated sandbox flow token after resume")
+				}
 			}
 
 			// Verify same /workspace survived restart and is reachable via new registration.
