@@ -7,16 +7,22 @@
 #
 # For local single-repo builds with the git submodule populated, use
 # `control-plane/images/sortie.Dockerfile` via `make -C control-plane images`.
-FROM docker.io/library/golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS build
+FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
-ARG REVISION=unknown
 WORKDIR /src
-COPY sortie/ sortie/
+COPY agentic-orchestration/acp-broker/go.mod acp-broker/
+RUN cd acp-broker && go mod download
 COPY agentic-orchestration/acp-broker/ acp-broker/
-COPY agentic-orchestration/control-plane/ control-plane/
-RUN cd sortie && go build -tags osusergo,netgo -ldflags "-s -w -X main.Commit=${REVISION}" -o /out/sortie ./cmd/sortie
 RUN cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-broker
+COPY agentic-orchestration/control-plane/go.mod control-plane/
+RUN cd control-plane && go mod download
+COPY agentic-orchestration/control-plane/ control-plane/
 RUN cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe
+COPY sortie/go.mod sortie/go.sum sortie/
+RUN cd sortie && go mod download
+COPY sortie/ sortie/
+ARG REVISION=unknown
+RUN cd sortie && go build -tags osusergo,netgo -ldflags "-s -w -X main.Commit=${REVISION}" -o /out/sortie ./cmd/sortie
 
 FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
 ARG REVISION=unknown

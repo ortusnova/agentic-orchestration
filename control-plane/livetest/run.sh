@@ -36,12 +36,29 @@ export CP_COMPOSE_FILES="$LIVE/compose.test.yaml${CP_COMPOSE_FILES:+ $CP_COMPOSE
 export CP_PUBLIC_BIND=127.0.0.1 CP_PUBLIC_PORT=${CP_PUBLIC_PORT:-8443}
 export CPCTL=$CP_LIVE_DIR/bin/cpctl
 
-mkdir -p "$CP_LIVE_DIR/bin" "$CP_LIVE_DIR/model" "$CP_SORTIE_CONFIG_DIR" "$CP_NONO_DIR"
-(cd "$CP" && go build -o "$CP_LIVE_DIR/bin/" ./cmd/cpctl ./livetest/fakemodel)
+mkdir -p "$CP_LIVE_DIR/bin" "$CP_LIVE_DIR/linux-bin" "$CP_LIVE_DIR/model" "$CP_SORTIE_CONFIG_DIR" "$CP_NONO_DIR"
+host_os=$(go env GOOS)
+host_arch=$(go env GOARCH)
+staged_cpctl="$CP/bin/linux-$host_arch/cpctl"
+staged_tag_file="$CP/bin/linux-$host_arch/.tag"
+if [[ $host_os == linux && -x $staged_cpctl && -f $staged_tag_file ]] \
+  && [[ $(<"$staged_tag_file") == "$CP_TAG" ]] \
+  && [[ -z $(git -C "$CP" status --porcelain -- cmd/cpctl internal/ go.mod 2>/dev/null) ]]; then
+  cp "$staged_cpctl" "$CP_LIVE_DIR/bin/cpctl"
+else
+  (cd "$CP" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$CP_LIVE_DIR/bin/" ./cmd/cpctl)
+fi
+if [[ $host_os == linux ]]; then
+  (cd "$CP" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$CP_LIVE_DIR/linux-bin/" ./livetest/fakemodel)
+  cp "$CP_LIVE_DIR/linux-bin/fakemodel" "$CP_LIVE_DIR/bin/fakemodel"
+else
+  (cd "$CP" && go build -trimpath -ldflags "-s -w" -o "$CP_LIVE_DIR/bin/" ./livetest/fakemodel)
+  (cd "$CP" && CGO_ENABLED=0 GOOS=linux GOARCH="$host_arch" go build -trimpath -ldflags "-s -w" -o "$CP_LIVE_DIR/linux-bin/" ./livetest/fakemodel)
+fi
 # The worker daemon's own flow clients, which the scenarios drive through
 # Pomerium (livetest/jobs_test.go, flowprobe), static for the image they run in.
-(cd "$CP/../worker-daemon" && CGO_ENABLED=0 go build -o "$CP_LIVE_DIR/bin/" ./internal/flows/flowprobe)
-podman build -q -f "$LIVE/fakemodel.Dockerfile" -t "localhost/ortus-nova/cp-fakemodel:$CP_TAG" "$CP/.." > /dev/null
+(cd "$CP/../worker-daemon" && CGO_ENABLED=0 GOOS=linux GOARCH="$host_arch" go build -trimpath -ldflags "-s -w" -o "$CP_LIVE_DIR/bin/" ./internal/flows/flowprobe)
+podman build -q -v "$CP_LIVE_DIR/linux-bin:/staged:ro,z" -f "$LIVE/fakemodel.Dockerfile" -t "localhost/ortus-nova/cp-fakemodel:$CP_TAG" "$CP/.." > /dev/null
 
 # The control plane's CA, Pomerium's certificate for cp.test, the generated
 # secrets, and fake values for what an operator provides.

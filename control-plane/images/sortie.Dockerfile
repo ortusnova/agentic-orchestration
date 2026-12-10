@@ -4,14 +4,32 @@
 # Build from the repository root: make -C control-plane images.
 FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
-ARG REVISION=unknown
 WORKDIR /src
-COPY sortie/ sortie/
+COPY acp-broker/go.mod acp-broker/
+RUN cd acp-broker && ([ -x /staged/acp-broker ] || go mod download)
 COPY acp-broker/ acp-broker/
+RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
+      cp /staged/acp-broker /out/acp-broker; \
+    else \
+      cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-broker; \
+    fi
+COPY control-plane/go.mod control-plane/
+RUN cd control-plane && ([ -x /staged/cp-probe ] || go mod download)
 COPY control-plane/ control-plane/
-RUN cd sortie && go build -tags osusergo,netgo -ldflags "-s -w -X main.Commit=${REVISION}" -o /out/sortie ./cmd/sortie
-RUN cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-broker
-RUN cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe
+RUN if [ -x /staged/cp-probe ]; then \
+      cp /staged/cp-probe /out/cp-probe; \
+    else \
+      cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe; \
+    fi
+COPY sortie/go.mod sortie/go.sum sortie/
+RUN cd sortie && ([ -x /staged/sortie ] || go mod download)
+COPY sortie/ sortie/
+ARG REVISION=unknown
+RUN if [ -x /staged/sortie ]; then \
+      cp /staged/sortie /out/sortie; \
+    else \
+      cd sortie && go build -tags osusergo,netgo -ldflags "-s -w -X main.Commit=${REVISION}" -o /out/sortie ./cmd/sortie; \
+    fi
 
 FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG REVISION=unknown
