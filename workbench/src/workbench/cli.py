@@ -40,7 +40,19 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--first-port", type=int, default=8800)
     pv.add_argument("--handoff-state", default="In Review", help="the state a story waits in once its review passed")
     pv.add_argument("--branch-prefix", default="sortie/")
+    rt = sub.add_parser("resource-telemetry",
+                        help="aggregate admission deferrals and calibrate {min, max} resource bounds from run telemetry")
+    rt.add_argument("--sortie-state", action="append", default=[], metavar="PATH",
+                    help="a Sortie state file (its workers' pressure and deferral labels, and any run telemetry); repeatable")
+    rt.add_argument("--openobserve", action="append", default=[], metavar="PATH",
+                    help="an OpenObserve answer or NDJSON export holding attempt_resources records; repeatable")
+    rt.add_argument("--log", action="append", default=[], metavar="PATH",
+                    help="worker-daemon structured logs (JSON or key=value), for deferrals and peaks; repeatable")
+    rt.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
+
+    if args.command == "resource-telemetry":
+        return resource_telemetry(args)
 
     if args.command == "preview-sync":
         return preview_sync(args)
@@ -137,6 +149,29 @@ def preview_sync(args) -> int:
             await github.aclose()
 
     return asyncio.run(run())
+
+
+def resource_telemetry(args) -> int:
+    """Aggregate admission-deferral counts by typed reason and calibrate
+    {min, max} resource bounds from closed-loop run telemetry
+    (adaptive-resource-allocation). It reads the sources named, and writes
+    nothing."""
+    import json
+
+    from .resource_telemetry import analyze, read_documents, read_logs
+
+    try:
+        documents = read_documents([*args.sortie_state, *args.openobserve])
+        logs = [read_logs(path) for path in args.log]
+    except OSError as exc:
+        print(f"workbench: resource-telemetry: {exc}", file=sys.stderr)
+        return 2
+    report = analyze(documents, logs)
+    if args.json:
+        print(json.dumps(report.as_dict(), indent=2))
+    else:
+        print(report.terminal())
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover
