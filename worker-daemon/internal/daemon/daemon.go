@@ -198,14 +198,15 @@ func (d *Daemon) signal() {
 }
 
 // reserved is what the running jobs were promised.
-func (d *Daemon) reserved() (n int, r protocol.Requires) {
+func (d *Daemon) reserved() (n int, r protocol.Term) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, j := range d.jobs {
 		n++
-		r.CPU += j.offer.Job.Requires.CPU
-		r.MemGiB += j.offer.Job.Requires.MemGiB
-		r.DiskGiB += j.offer.Job.Requires.DiskGiB
+		g := j.offer.Job.Requires.Grants()
+		r.CPU += g.CPU
+		r.MemGiB += g.MemGiB
+		r.DiskGiB += g.DiskGiB
 	}
 	return n, r
 }
@@ -246,7 +247,7 @@ func (d *Daemon) Declaration(s hostinfo.Snapshot) protocol.Declaration {
 	_, r := d.reserved()
 	return protocol.Declaration{OS: s.OS, Arch: s.Arch, KVM: s.KVM, Nested: s.Nested && (d.cfg.Smolvm.Nested == nil || *d.cfg.Smolvm.Nested), Backends: backends,
 		RunSlots: d.runSlots(s), Running: running, Free: d.Free(s),
-		Used:      protocol.Free{CPU: r.CPU, MemGiB: r.MemGiB, DiskGiB: r.DiskGiB},
+		Used:      protocol.Free(r),
 		Unmanaged: d.unmanagedSeen(), DeployEnv: d.cfg.DeployEnv}
 }
 
@@ -332,7 +333,10 @@ func (d *Daemon) refusal(o *protocol.Offer) string {
 	if n, _ := d.reserved(); n >= d.runSlots(s) {
 		return fmt.Sprintf("all %d run slots are in use", d.runSlots(s))
 	}
-	f, r := d.Free(s), o.Job.Requires
+	if reason := protocol.RequireRefusal(o.Job.Requires); reason != "" {
+		return reason
+	}
+	f, r := d.Free(s), o.Job.Requires.Grants()
 	switch {
 	case r.MemGiB > f.MemGiB:
 		return fmt.Sprintf("the job needs %g GiB memory; %g GiB is free above the %g GiB reserve", r.MemGiB, f.MemGiB, d.cfg.ReserveMemGiB())

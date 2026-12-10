@@ -599,7 +599,7 @@ func (h *harness) offerJob(id string, attempt int, env map[string]string, adjust
 	env["GIT_CONFIG_GLOBAL"] = "/dev/null"
 	j := fakecp.Job{
 		ID: id, Attempt: attempt,
-		Requires: protocol.Requires{Capabilities: []string{"smolvm"}, CPU: 2, MemGiB: 4, DiskGiB: 10},
+		Requires: protocol.Requires{Capabilities: []string{"smolvm"}, CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10)},
 		Run: protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-agent"}, Env: env,
 			Credentials: []protocol.RunCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "sortie-credential-anthropic", Hosts: []string{"api.anthropic.com"}}}},
 		Seed:       seedBundle(h.t, "sortie/"+id),

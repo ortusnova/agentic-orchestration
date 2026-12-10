@@ -60,7 +60,7 @@ func TestSmolvmEndToEnd(t *testing.T) {
 	h := newHarness(t, s)
 	h.fake.Offer(fakecp.Job{
 		ID: id, Attempt: 1,
-		Requires: protocol.Requires{CPU: 1, MemGiB: 1, DiskGiB: 2},
+		Requires: protocol.Requires{CPU: protocol.Min(1), MemGiB: protocol.Min(1), DiskGiB: protocol.Min(2)},
 		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: "sh", Args: []string{"-c", e2eAgent}, Env: map[string]string{"SORTIE_ISSUE_IDENTIFIER": id}},
 		Seed:     seedBundle(t, "sortie/"+id), StdioInput: []string{"hello agent\n"},
 	})
@@ -198,7 +198,7 @@ func TestSmolvmEgressEndToEnd(t *testing.T) {
 		}
 	})
 	h = newHarness(t, s)
-	requires := protocol.Requires{CPU: 2, MemGiB: 4, DiskGiB: 10}
+	requires := protocol.Requires{CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10)}
 	if nested != "" {
 		requires.Capabilities = []string{daemon.CapabilityNested}
 	}
