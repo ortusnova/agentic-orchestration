@@ -1,24 +1,19 @@
 package hatchet
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -87,14 +82,7 @@ func newTestPKI(t *testing.T) *testPKI {
 	}
 	srvCert := tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}
 
-	return &testPKI{
-		caCert:     caCert,
-		caKey:      caKey,
-		caPEM:      caPEM,
-		caPool:     pool,
-		caFile:     caFile,
-		serverCert: srvCert,
-	}
+	return &testPKI{caCert: caCert, caKey: caKey, caPEM: caPEM, caPool: pool, caFile: caFile, serverCert: srvCert}
 }
 
 func (p *testPKI) issueWorker(t *testing.T, workerDNS string) (certFile, keyFile string) {
@@ -221,172 +209,27 @@ func TestBuildLabelsAndMatchIsolation(t *testing.T) {
 	}
 }
 
-func TestClientMTLSRegisterHeartbeatAndDeployEnvRejection(t *testing.T) {
-	pki := newTestPKI(t)
-	prodCert, prodKey := pki.issueWorker(t, "taichi-prod")
-	devCert, devKey := pki.issueWorker(t, "taichi-dev")
-	otherPKI := newTestPKI(t)
-	rogueCert, rogueKey := otherPKI.issueWorker(t, "rogue-worker")
-
-	const expectedToken = "hatchet-prod-secret-token"
-	tokenFile := filepath.Join(t.TempDir(), "hatchet-token")
-	if err := os.WriteFile(tokenFile, []byte(expectedToken+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+func TestBuildLabelsHonoursExtraAndReserved(t *testing.T) {
+	reserveMem := 4.0
+	floorDisk := 10.0
+	cfg := config.Config{
+		WorkerID: "taichi-dev", DeployEnv: "dev",
+		Reserve: &config.Reserve{MemGiB: &reserveMem, CPU: 1},
+		Floor:   &config.Floor{DiskGiB: &floorDisk},
+		Hatchet: &config.Hatchet{
+			// An extra label may not override a capability label: config
+			// refuses it, and the map keeps the capability's value.
+			ExtraLabels: map[string]string{"pool": "dev", "nested": "true"},
+		},
 	}
-
-	var mu sync.Mutex
-	var gotReg RegistrationRequest
-	var gotHeartbeat HeartbeatRequest
-	var unregistered string
-	var gotClientSAN string
-	var gotProto string
-
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-			http.Error(w, "client cert required", http.StatusUnauthorized)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
-			http.Error(w, "invalid token", http.StatusUnauthorized)
-			return
-		}
-		san := r.TLS.PeerCertificates[0].DNSNames[0]
-		switch r.URL.Path {
-		case RegisterPath:
-			var req RegistrationRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			// Prod Hatchet tenant refuses non-prod workers.
-			if req.DeployEnv != "prod" {
-				http.Error(w, "dev worker refused by prod Hatchet tenant", http.StatusForbidden)
-				return
-			}
-			mu.Lock()
-			gotReg = req
-			gotClientSAN = san
-			gotProto = r.Proto
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(RegistrationResponse{
-				WorkerID:   "w-" + san,
-				TenantID:   "tenant-prod",
-				DeployEnv:  "prod",
-				Registered: true,
-			})
-		case HeartbeatPath:
-			var req HeartbeatRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			gotHeartbeat = req
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		case UnregisterPath:
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			unregistered = body["worker_id"]
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	srv.EnableHTTP2 = true
-	srv.TLS = &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{pki.serverCert},
-		ClientCAs:    pki.caPool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
+	labels := BuildLabels(cfg, hostinfo.Snapshot{OS: "linux", Arch: "arm64", CPUs: 4, MemAvailableGiB: 2, DiskAvailableGiB: 20})
+	if labels.GPU != "none" {
+		t.Fatalf("a worker without a configured GPU advertises none, got %q", labels.GPU)
 	}
-	srv.StartTLS()
-	defer srv.Close()
-
-	reserveMem := 16.0
-	floorDisk := 50.0
-	makeCfg := func(workerID, deployEnv, certFile, keyFile string) config.Config {
-		return config.Config{
-			WorkerID:  workerID,
-			DeployEnv: deployEnv,
-			ControlPlane: config.ControlPlane{
-				URL: srv.URL,
-				TLS: config.TLS{
-					CertFile:   certFile,
-					KeyFile:    keyFile,
-					CAFile:     pki.caFile,
-					ServerName: "pomerium.test",
-				},
-			},
-			Reserve: &config.Reserve{MemGiB: &reserveMem, CPU: 4},
-			Floor:   &config.Floor{DiskGiB: &floorDisk},
-			Hatchet: &config.Hatchet{
-				URL:       srv.URL,
-				TokenFile: tokenFile,
-				TenantID:  "tenant-prod",
-				Sticky:    true,
-				GPU:       "rtx-4090",
-			},
-		}
+	if labels.Map()["pool"] != "dev" || labels.Map()["deploy_env"] != "dev" {
+		t.Fatalf("the extra label is advertised beside the capabilities: %v", labels.Map())
 	}
-
-	snap := hostinfo.Snapshot{
-		OS: "linux", Arch: "amd64", KVM: true, Nested: true,
-		CPUs: 32, MemTotalGiB: 96, MemAvailableGiB: 80, DiskAvailableGiB: 500,
-	}
-
-	// 1. Authorized prod worker registers over HTTP/2 mTLS, heartbeats, and unregisters.
-	prodCfg := makeCfg("taichi-prod", "prod", prodCert, prodKey)
-	client, err := NewClient(prodCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	labels := BuildLabels(prodCfg, snap)
-	regResp, err := client.Register(context.Background(), labels, 4, []string{"engineering:prepare", "engineering:execute"})
-	if err != nil {
-		t.Fatalf("prod Register failed: %v", err)
-	}
-	if !regResp.Registered || regResp.WorkerID != "w-taichi-prod" || regResp.DeployEnv != "prod" {
-		t.Fatalf("unexpected regResp: %+v", regResp)
-	}
-	if err := client.Heartbeat(context.Background(), regResp.WorkerID, labels, 4); err != nil {
-		t.Fatalf("Heartbeat failed: %v", err)
-	}
-	if err := client.Unregister(context.Background(), regResp.WorkerID); err != nil {
-		t.Fatalf("Unregister failed: %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if gotClientSAN != "taichi-prod" || gotProto != "HTTP/2.0" {
-		t.Fatalf("mTLS SAN=%q proto=%q, want taichi-prod HTTP/2.0", gotClientSAN, gotProto)
-	}
-	if gotReg.DeployEnv != "prod" || gotReg.Labels["nested"] != "true" || gotReg.Labels["gpu"] != "rtx-4090" || gotReg.Labels["sticky"] != "true" {
-		t.Fatalf("unexpected registration payload: %+v", gotReg)
-	}
-	if gotHeartbeat.WorkerID != "w-taichi-prod" || unregistered != "w-taichi-prod" {
-		t.Fatalf("heartbeat=%+v unregistered=%q", gotHeartbeat, unregistered)
-	}
-
-	// 2. Dev worker is rejected by prod Hatchet tenant.
-	devCfg := makeCfg("taichi-dev", "dev", devCert, devKey)
-	devClient, err := NewClient(devCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := devClient.Register(context.Background(), BuildLabels(devCfg, snap), 2, []string{"engineering:execute"}); err == nil || !strings.Contains(err.Error(), "403") {
-		t.Fatalf("dev worker must be refused by prod Hatchet tenant, got err=%v", err)
-	}
-
-	// 3. Rogue worker with untrusted CA cert fails mTLS handshake.
-	rogueCfg := makeCfg("rogue", "prod", rogueCert, rogueKey)
-	rogueClient, err := NewClient(rogueCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rogueClient.Register(context.Background(), BuildLabels(rogueCfg, snap), 1, []string{"engineering:execute"}); err == nil {
-		t.Fatalf("rogue CA worker must fail mTLS handshake")
+	if labels.Extra["pool"] != "dev" || len(labels.Extra) != 2 {
+		t.Fatalf("extra labels carry the operator's map: %v", labels.Extra)
 	}
 }

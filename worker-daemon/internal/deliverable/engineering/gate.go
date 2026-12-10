@@ -1,0 +1,431 @@
+package engineering
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+)
+
+// CIGate collects CI, criteria-review, click-proof and human-approval
+// evidence for a pull request head from the Forge the repository lives on.
+//
+// Every command runs on the worker host, authenticated there (a gh/forgejo
+// credential the operator gave the host, never the guest), so the evidence a
+// gate reads is never a credential an agent could see.
+type CIGate struct {
+	// Run runs argv and returns its standard output.
+	Run func(ctx context.Context, argv ...string) (string, error)
+	// Timeout bounds one command. Default: 2 minutes.
+	Timeout time.Duration
+	// HumanApproval, when set, hears whether an operator approved the
+	// story's human-review gate.
+	HumanApproval func(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec) (bool, error)
+	// RequireCI fails the gate when the CI status cannot be read, rather
+	// than letting it pass unread.
+	RequireCI bool
+}
+
+// ErrEvidenceUnavailable is a gate whose evidence a worker could not read.
+var ErrEvidenceUnavailable = errors.New("engineering: gate evidence is unavailable")
+
+var shaPrefix = regexp.MustCompile(`[0-9a-f]{7,40}`)
+
+// Evaluate reads the head's CI status and the story's review evidence.
+func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, headSHA string) (GateEvidence, error) {
+	if g == nil || g.Run == nil {
+		return GateEvidence{}, errors.New("engineering: no gate evidence source is configured")
+	}
+	ev := GateEvidence{CIStatus: "pending"}
+	out, err := g.run(ctx, "pr", "checks", "--repo", spec.Repository, "--json", "bucket,name,state", "--jq", `.[] | "\(.bucket) \(.name) \(.state)"`, "--head", headSHA)
+	switch {
+	case err == nil:
+		ev.CIStatus = checkStatus(out)
+	case g.RequireCI:
+		return ev, fmt.Errorf("%w: CI checks for %s: %v", ErrEvidenceUnavailable, headSHA, err)
+	}
+	// Criteria review and click proofs are the reviewer's verdicts on the
+	// head, committed beside the story: "sortie:criteria passed <sha>" and
+	// "sortie:click-proofs passed <sha>".
+	ev.CriteriaPassed, ev.CriteriaSummary = g.verdict(ctx, spec, "criteria", headSHA)
+	if spec.ReviewMode == "ui" && g.verdictPassed(ctx, spec, "click-proofs", headSHA) {
+		ev.ClickProofsHead = headSHA
+	}
+	if pr, perr := g.pullRequest(ctx, spec); perr == nil {
+		ev.PullRequestURL, ev.PullRequestNumber = pr.URL, pr.Number
+	}
+	if spec.ReviewMode == "human" && g.HumanApproval != nil {
+		approved, aerr := g.HumanApproval(ctx, ws, spec)
+		if aerr != nil {
+			return ev, fmt.Errorf("engineering: human approval: %w", aerr)
+		}
+		ev.HumanApproved = approved
+	}
+	return ev, nil
+}
+
+var workstreamKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,127}$`)
+
+func (g *CIGate) run(ctx context.Context, argv ...string) (string, error) {
+	if g.Run != nil {
+		return g.Run(ctx, argv...)
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.timeout())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- the gate's operator sets the command
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%s: %w: %s", argv[0], err, strings.TrimSpace(errOut.String()))
+	}
+	return out.String(), nil
+}
+
+func (g *CIGate) timeout() time.Duration {
+	if g.Timeout <= 0 {
+		return 2 * time.Minute
+	}
+	return g.Timeout
+}
+
+func (g *CIGate) verdictPassed(ctx context.Context, spec StorySpec, kind, headSHA string) bool {
+	passed, _ := g.verdict(ctx, spec, kind, headSHA)
+	return passed
+}
+
+// verdict reports whether the story's review note of kind records a pass on
+// headSHA, and the note it read.
+func (g *CIGate) verdict(ctx context.Context, spec StorySpec, kind, headSHA string) (bool, string) {
+	if !workstreamKeyPattern.MatchString(spec.StoryID) {
+		return false, "the story id cannot name a note"
+	}
+	out, err := g.run(ctx, "git", "notes", "show", "--ref", "sortie-"+kind, spec.StoryID)
+	if err != nil {
+		return false, fmt.Sprintf("no %s note for %s: %v", kind, spec.StoryID, err)
+	}
+	line := strings.TrimSpace(out)
+	sha := shaPrefix.FindString(strings.ToLower(line))
+	if sha == "" { // a note without a commit judges the head it was written on
+		sha = headSHA
+	}
+	passed := strings.Contains(strings.ToLower(line), "passed") && strings.HasPrefix(headSHA, sha)
+	return passed, line
+}
+
+// pullRequest reads the pull request the story's branch heads.
+func (g *CIGate) pullRequest(ctx context.Context, spec StorySpec) (PullRequest, error) {
+	out, err := g.run(ctx, "pr", "view", spec.Branch, "--repo", spec.Repository, "--json", "number,url,headRefOid")
+	if err != nil {
+		return PullRequest{}, err
+	}
+	return parsePRView(out)
+}
+
+// parsePRView reads `gh pr view --json number,url,headRefOid`.
+func parsePRView(out string) (PullRequest, error) {
+	var v struct {
+		Number     int    `json:"number"`
+		URL        string `json:"url"`
+		HeadRefOid string `json:"headRefOid"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &v); err != nil {
+		return PullRequest{}, fmt.Errorf("engineering: decode the pull request: %w", err)
+	}
+	return PullRequest{Number: v.Number, URL: v.URL, HeadSHA: v.HeadRefOid}, nil
+}
+
+// checkStatus maps the checks' buckets to passed, failed or pending: any
+// failure fails the gate, any pending check holds it.
+func checkStatus(out string) string {
+	status := "passed"
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		bucket := strings.ToLower(strings.Fields(line)[0])
+		if strings.Contains(line, " ") {
+			bucket = strings.ToLower(strings.TrimSpace(strings.SplitN(line, " ", 2)[0]))
+		}
+		switch bucket {
+		case "fail", "cancel", "cancelled", "canceled", "action_required", "timed_out", "error":
+			return "failed"
+		case "pending", "in_progress", "queued", "waiting", "skipped":
+			if status != "failed" {
+				status = "pending"
+			}
+		}
+	}
+	return status
+}
+
+// ReviewNote is the note a reviewer commits for a story: a line naming the
+// kind, the verdict and the head it judged.
+func ReviewNote(kind, verdict, sha string) string {
+	return fmt.Sprintf("sortie:%s %s %s", kind, verdict, sha)
+}
+
+// ---- GitHub SCM -----------------------------------------------------------
+
+// GitHubSCM is the SCMClient over the GitHub REST API: it pushes the story's
+// branch, opens or updates its pull request, and merges it when the adapter's
+// rules allow. The token is the worker host's GitHub credential, read from a
+// file at each call: it never enters a machine and is never logged.
+type GitHubSCM struct {
+	// TokenFile holds the worker host's GitHub token.
+	TokenFile string
+	// EnvFile, when set, also names a git-credential helper's environment
+	// file; the token is never written to it.
+	API string
+	// API is the REST API root. Default: https://api.github.com.
+	HTTP *http.Client
+	// Git is the git command. Default: git on PATH.
+	Git string
+	// Remote, when set, maps a repository to the URL git pushes to;
+	// default: https://github.com/<repository>.git.
+	Remote func(repository string) string
+	// Timeout bounds one API call. Default: 30 seconds.
+	Timeout time.Duration
+}
+
+// NewGitHubSCM returns the GitHub SCM for a host token file.
+func NewGitHubSCM(tokenFile string, client *http.Client) *GitHubSCM {
+	return &GitHubSCM{TokenFile: tokenFile, HTTP: client}
+}
+
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// EnsurePullRequest pushes the story's branch to the repository and returns
+// the pull request that heads it, opening one when none exists.
+func (g *GitHubSCM) EnsurePullRequest(ctx context.Context, spec StorySpec, headSHA, summary string) (PullRequest, error) {
+	if g == nil {
+		return PullRequest{}, errors.New("engineering: no SCM client is configured")
+	}
+	if !repositoryPattern.MatchString(spec.Repository) {
+		return PullRequest{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
+	}
+	if spec.RemoteDir != "" {
+		if err := g.push(ctx, spec); err != nil {
+			return PullRequest{}, err
+		}
+	}
+	pr, err := g.findPullRequest(ctx, spec)
+	if err == nil {
+		return pr, nil
+	}
+	if !errors.Is(err, errNoPullRequest) {
+		return PullRequest{}, err
+	}
+	return g.openPullRequest(ctx, spec, headSHA, summary)
+}
+
+var errNoPullRequest = errors.New("engineering: no pull request heads the branch")
+
+func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
+	remote := g.remote(spec.Repository)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	git := g.Git
+	if git == "" {
+		git = "git"
+	}
+	cmd := exec.CommandContext(ctx, git, "-C", spec.RemoteDir, "push", "--quiet", remote, "refs/heads/"+spec.Branch+":refs/heads/"+spec.Branch) // #nosec G204 -- the adapter's operator sets the workspace
+	var errOut strings.Builder
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("engineering: push %s: %w: %s", spec.Branch, err, redactToken(strings.TrimSpace(errOut.String()), g.tokenOrEmpty()))
+	}
+	return nil
+}
+
+func (g *GitHubSCM) remote(repository string) string {
+	if g.Remote != nil {
+		return g.Remote(repository)
+	}
+	return "https://github.com/" + repository + ".git"
+}
+
+// findPullRequest returns the open pull request whose head is the story's
+// branch.
+func (g *GitHubSCM) findPullRequest(ctx context.Context, spec StorySpec) (PullRequest, error) {
+	var prs []struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		Head    struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	query := url.Values{"state": {"open"}, "head": {spec.RepositoryOwner() + ":" + spec.Branch}}
+	path := "/repos/" + spec.Repository + "/pulls?" + query.Encode()
+	if err := g.call(ctx, http.MethodGet, path, nil, &prs); err != nil {
+		return PullRequest{}, err
+	}
+	if len(prs) == 0 {
+		return PullRequest{}, errNoPullRequest
+	}
+	return PullRequest{Number: prs[0].Number, URL: prs[0].HTMLURL, HeadSHA: prs[0].Head.SHA}, nil
+}
+
+func (g *GitHubSCM) openPullRequest(ctx context.Context, spec StorySpec, headSHA, summary string) (PullRequest, error) {
+	body := map[string]any{
+		"title": firstNonEmpty(spec.Title, spec.StoryID),
+		"head":  spec.Branch,
+		"base":  firstNonEmpty(spec.BaseBranch, "main"),
+		"body":  firstNonEmpty(summary, spec.Title, spec.StoryID),
+	}
+	var pr struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		Head    struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := g.call(ctx, http.MethodPost, "/repos/"+spec.Repository+"/pulls", body, &pr); err != nil {
+		return PullRequest{}, err
+	}
+	sha := pr.Head.SHA
+	if sha == "" {
+		sha = headSHA
+	}
+	return PullRequest{Number: pr.Number, URL: pr.HTMLURL, HeadSHA: sha}, nil
+}
+
+// MergePullRequest merges a verified pull request: merge, squash or rebase,
+// by the adapter's rule.
+func (g *GitHubSCM) MergePullRequest(ctx context.Context, spec StorySpec, pr PullRequest, strategy string) (string, error) {
+	method := "merge"
+	switch strategy {
+	case "squash", "rebase":
+		method = strategy
+	case "", "merge":
+	default:
+		return "", fmt.Errorf("engineering: unknown merge strategy %q", strategy)
+	}
+	body := map[string]any{"merge_method": method, "sha": pr.HeadSHA}
+	var out struct {
+		SHA     string `json:"sha"`
+		Merged  bool   `json:"merged"`
+		Message string `json:"message"`
+	}
+	if err := g.call(ctx, http.MethodPut, fmt.Sprintf("/repos/%s/pulls/%d/merge", spec.Repository, pr.Number), body, &out); err != nil {
+		return "", err
+	}
+	if !out.Merged && out.SHA == "" {
+		return "", fmt.Errorf("engineering: the pull request did not merge: %s", out.Message)
+	}
+	return out.SHA, nil
+}
+
+func (g *GitHubSCM) call(ctx context.Context, method, path string, body, out any) error {
+	api := g.API
+	if api == "" {
+		api = "https://api.github.com"
+	}
+	var r *bytes.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		r = bytes.NewReader(b)
+	} else {
+		r = bytes.NewReader(nil)
+	}
+	timeout := g.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(api, "/")+path, r)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	tok, err := g.token()
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	client := g.HTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("engineering: github %s %s: %w", method, path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw := new(strings.Builder)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		raw.Write(buf[:n])
+		if rerr != nil {
+			break
+		}
+		if raw.Len() > 1<<20 {
+			break
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("engineering: github %s %s: HTTP %d: %s", method, path, resp.StatusCode, redactToken(strings.TrimSpace(raw.String()), tok))
+	}
+	if out != nil && raw.Len() > 0 {
+		if err := json.Unmarshal([]byte(raw.String()), out); err != nil {
+			return fmt.Errorf("engineering: github %s %s: decode: %w", method, path, err)
+		}
+	}
+	return nil
+}
+
+func (g *GitHubSCM) token() (string, error) {
+	if g.TokenFile == "" {
+		return "", errors.New("engineering: the SCM client has no token file")
+	}
+	b, err := os.ReadFile(g.TokenFile) // #nosec G304 -- the operator names the token file
+	if err != nil {
+		return "", fmt.Errorf("engineering: read the github token: %w", err)
+	}
+	tok := strings.TrimSpace(string(b))
+	if tok == "" {
+		return "", errors.New("engineering: the github token file is empty")
+	}
+	return tok, nil
+}
+
+func (g *GitHubSCM) tokenOrEmpty() string {
+	tok, _ := g.token()
+	return tok
+}
+
+// redactToken removes a token from a diagnostic.
+func redactToken(s, tok string) string {
+	if tok == "" {
+		return s
+	}
+	s = strings.ReplaceAll(s, tok, "[redacted]")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// RepositoryOwner is the owner of the story's repository.
+func (spec StorySpec) RepositoryOwner() string {
+	owner, _, _ := strings.Cut(spec.Repository, "/")
+	return owner
+}

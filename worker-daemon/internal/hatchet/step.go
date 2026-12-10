@@ -1,0 +1,298 @@
+package hatchet
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
+)
+
+// listenLoop listens for steps, dialing the engine again after a break with
+// backoff, until ctx ends.
+func (w *Worker) listenLoop(ctx context.Context, client dispatcher.DispatcherClient) {
+	backoff := ListenReconnectMin
+	for ctx.Err() == nil {
+		err := w.listenOnce(ctx, client)
+		if ctx.Err() != nil {
+			return
+		}
+		if status.Code(err) == codes.Unimplemented {
+			w.log.Error("the engine serves no worker listener", slog.String("error", Redact(errString(err))))
+			return
+		}
+		w.log.Warn("hatchet action listener broke; dialing again",
+			slog.String("error", Redact(errString(err))), slog.Duration("in", backoff))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, ListenReconnectMax)
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "the stream ended"
+	}
+	return err.Error()
+}
+
+// listenOnce opens one action stream and runs what it carries: ListenV2,
+// which the SDKs use from v0.18.1, or Listen, which carries the heartbeats
+// itself, for an older engine.
+func (w *Worker) listenOnce(ctx context.Context, client dispatcher.DispatcherClient) error {
+	w.listenStarted.Add(1)
+	id := &dispatcher.WorkerListenRequest{WorkerId: w.WorkerID()}
+	stream, err := client.ListenV2(ctx, id, grpc.WaitForReady(true))
+	if err != nil {
+		if status.Code(err) != codes.Unimplemented {
+			return fmt.Errorf("hatchet: listen: %w", err)
+		}
+		older, lerr := client.Listen(ctx, id, grpc.WaitForReady(true))
+		if lerr != nil {
+			return fmt.Errorf("hatchet: listen: %w", lerr)
+		}
+		for {
+			action, rerr := older.Recv()
+			if rerr != nil {
+				return w.endOfStream(ctx, rerr)
+			}
+			w.dispatch(ctx, client, action)
+		}
+	}
+	for {
+		action, err := stream.Recv()
+		if err != nil {
+			return w.endOfStream(ctx, err)
+		}
+		w.dispatch(ctx, client, action)
+	}
+}
+
+func (w *Worker) endOfStream(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	return fmt.Errorf("hatchet: listen: %w", err)
+}
+
+// dispatch runs one assigned action: a step run, through its registered
+// action, or says it cannot.
+func (w *Worker) dispatch(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction) {
+	if a.GetActionType() != dispatcher.ActionType_START_STEP_RUN {
+		w.log.Debug("ignoring an action this worker does not run",
+			slog.String("action_type", a.GetActionType().String()), slog.String("task", a.GetTaskName()))
+		return
+	}
+	w.steps.Add(1)
+	stepCtx, stop := context.WithCancel(ctx)
+	w.running.Go(func() {
+		defer stop()
+		w.runStep(stepCtx, client, a)
+	})
+}
+
+// runStep reports a step's start, runs it, and reports its output or its
+// failure. Every step is verified against this worker's labels before it
+// runs, so a misrouted prod step never executes on a dev worker.
+func (w *Worker) runStep(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction) {
+
+	log := w.log.With(
+		slog.String("task_run", a.GetTaskRunExternalId()),
+		slog.String("workflow_run", a.GetWorkflowRunId()),
+		slog.String("action", a.GetActionId()),
+		slog.String("task", a.GetTaskName()),
+		slog.Int("retry", int(a.GetRetryCount())),
+	)
+	req, err := decodeRequirements(a.GetActionPayload())
+	if err != nil {
+		// The step declares no requirements, so it cannot be verified: it
+		// never runs here, and Hatchet must not offer it to this worker
+		// again.
+		log.Warn("not running a step whose payload cannot be read", slog.String("error", err.Error()))
+		refused := fmt.Errorf("%w: task run %s: %v", ErrStepRefused, a.GetTaskRunExternalId(), err)
+		w.sendFailed(ctx, client, a, failurePayload(ErrorKindRefused, "", "", refused), ErrorKindRefused, nil)
+		return
+	}
+	if res, verr := VerifyAssignment(w.labels, Assignment{
+		RunID:        a.GetWorkflowRunId(),
+		StepID:       a.GetTaskRunExternalId(),
+		WorkstreamID: req.WorkstreamID,
+		Action:       a.GetActionId(),
+		Requirements: req,
+	}); verr != nil {
+		log.Warn("refusing a step this worker may not run", slog.String("reason", res.Reason))
+		w.sendFailed(ctx, client, a, failurePayload(ErrorKindRefused, "", req.WorkstreamID, verr), ErrorKindRefused, nil)
+		return
+	}
+
+	action, ok := w.opts.Registry.Get(a.GetActionId())
+	if !ok {
+		log.Warn("refusing a step of no action this worker registers")
+		err := errors.New("hatchet: no step action " + a.GetActionId())
+		w.sendFailed(ctx, client, a, failurePayload(ErrorKindFail, "", req.WorkstreamID, err), ErrorKindFail, nil)
+		return
+	}
+	in := StepInput{
+		WorkerID:          w.WorkerID(),
+		TaskRunExternalID: a.GetTaskRunExternalId(),
+		WorkflowRunID:     a.GetWorkflowRunId(),
+		RetryCount:        a.GetRetryCount(),
+		Requirements:      req,
+		Payload:           req.Raw,
+	}
+	if !w.send(ctx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_STARTED, "{}", nil, nil) {
+		log.Warn("the engine did not take the step's start; not running it")
+		return
+	}
+	log.Info("step started", slog.String("deliverable_step", action.Step))
+
+	started := time.Now()
+	out, err := action.Run(ctx, in)
+	if err != nil {
+		kind := Classify(err)
+		var retryAfterMs *int64
+		if after, ok := RetryAfter(err); ok {
+			ms := int64(after / time.Millisecond)
+			retryAfterMs = &ms
+		}
+		log.Warn("step failed", slog.String("kind", string(kind)), slog.String("error", Redact(err.Error())),
+			slog.Duration("took", time.Since(started)))
+		w.sendFailed(ctx, client, a, failurePayload(kind, action.Step, req.WorkstreamID, err), kind, retryAfterMs)
+		return
+	}
+	payload, perr := completedPayload(out)
+	if perr != nil {
+		w.sendFailed(ctx, client, a, failurePayload(ErrorKindFail, action.Step, req.WorkstreamID, perr), ErrorKindFail, nil)
+		return
+	}
+	if wait, reason := humanWait(out); wait {
+		// A gate that needs a person parks the durable task: the step
+		// reports its verdict, and the engine must not retry it in place.
+		log.Info("step parked for a human", slog.String("deliverable_step", action.Step), slog.String("reason", reason))
+		w.sendFailed(ctx, client, a, payload, ErrorKindHumanWait, nil)
+		return
+	}
+	if !w.send(ctx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED, payload, nil, nil) {
+		log.Warn("the engine did not take the step's output")
+		return
+	}
+	log.Info("step completed", slog.String("deliverable_step", action.Step), slog.Duration("took", time.Since(started)))
+}
+
+// humanWait reports whether a step's output is a gate that waits for a
+// person, and why: any output whose needs_human is true, whatever the step
+// that produced it.
+func humanWait(out any) (bool, string) {
+	if out == nil {
+		return false, ""
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return false, ""
+	}
+	var gate struct {
+		NeedsHuman    bool   `json:"needs_human"`
+		VerdictReason string `json:"verdict_reason"`
+	}
+	if err := json.Unmarshal(b, &gate); err != nil || !gate.NeedsHuman {
+		return false, ""
+	}
+	return true, gate.VerdictReason
+}
+
+// sendFailed reports a failed step with its kind's retry policy: a refusal,
+// a quota stop, a human wait or a plain failure is never retried.
+func (w *Worker) sendFailed(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction, payload string, kind ErrorKind, retryAfterMs *int64) {
+	notRetry := ShouldNotRetry(kind)
+	if !w.send(ctx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED, payload, &notRetry, retryAfterMs) {
+		w.log.Warn("the engine did not take the step's failure", slog.String("kind", string(kind)))
+	}
+}
+
+// send reports one step event, retrying a failure the engine may take again
+// for about two seconds.
+func (w *Worker) send(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction, typ dispatcher.StepActionEventType, payload string, shouldNotRetry *bool, retryAfterMs *int64) bool {
+	retry := a.GetRetryCount()
+	ev := &dispatcher.StepActionEvent{
+		WorkerId:          w.WorkerID(),
+		JobId:             a.GetJobId(),
+		JobRunId:          a.GetJobRunId(),
+		TaskId:            a.GetTaskId(),
+		TaskRunExternalId: a.GetTaskRunExternalId(),
+		ActionId:          a.GetActionId(),
+		EventTimestamp:    timestamppb.Now(),
+		EventType:         typ,
+		EventPayload:      payload,
+		RetryCount:        &retry,
+		ShouldNotRetry:    shouldNotRetry,
+		RetryAfterMs:      retryAfterMs,
+	}
+	backoff := 100 * time.Millisecond
+	for {
+		cctx, cancel := callContext(ctx, HeartbeatTimeout)
+		_, err := client.SendStepActionEvent(cctx, ev)
+		cancel()
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil || !retryable(status.Code(err)) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		if backoff >= 2*time.Second {
+			return false
+		}
+		backoff *= 2
+	}
+}
+
+// deregister unsubscribes this worker from the engine so it takes no step
+// after shutdown.
+func (w *Worker) deregister(client dispatcher.DispatcherClient) {
+	id := w.WorkerID()
+	if id == "" {
+		return
+	}
+	if client == nil {
+		client = dispatcher.NewDispatcherClient(w.conn)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), DeregisterTimeout)
+	defer cancel()
+	if _, err := client.Unsubscribe(ctx, &dispatcher.WorkerUnsubscribeRequest{WorkerId: id}); err != nil {
+		w.log.Warn("deregistering from hatchet failed", slog.String("error", Redact(err.Error())))
+	}
+}
+
+// decodeRequirements reads a step's scheduling requirements and loose
+// payload from its action payload.
+func decodeRequirements(raw string) (StepRequirements, error) {
+	req := StepRequirements{}
+	if raw == "" {
+		return req, errors.New("hatchet: the step's action payload is empty; it must declare deploy_env")
+	}
+	if err := unmarshalLoose([]byte(raw), &req); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// sortStrings sorts in place.
+func sortStrings(s []string) { sort.Strings(s) }
+
+var _ = grpc.WaitForReady

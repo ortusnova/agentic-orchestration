@@ -1,0 +1,258 @@
+package hatchet
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
+)
+
+// countingSteps are four steps that count how often they run.
+func countingSteps(runs *map[string]int) []Step {
+	var out []Step
+	for _, name := range StepActions {
+		step := name
+		out = append(out, Step{
+			Name:        Action(EngKind, step),
+			Deliverable: EngKind,
+			Step:        step,
+			Run: func(context.Context, StepInput) (any, error) {
+				(*runs)[step]++
+				return map[string]string{"step": step}, nil
+			},
+		})
+	}
+	return out
+}
+
+func assignedStep(action, payload string) *dispatcher.AssignedAction {
+	return &dispatcher.AssignedAction{
+		WorkflowRunId:     "run-1",
+		JobId:             "job-1",
+		JobRunId:          "job-run-1",
+		TaskId:            "task-1",
+		TaskRunExternalId: "step-run-1",
+		ActionId:          action,
+		ActionType:        dispatcher.ActionType_START_STEP_RUN,
+		ActionPayload:     payload,
+		TaskName:          action,
+	}
+}
+
+func envelope(t *testing.T, deployEnv string) string {
+	t.Helper()
+	s, err := EncodeEnvelope(StepEnvelope{
+		WorkstreamID: "ws-1",
+		DeployEnv:    deployEnv,
+		Input:        []byte(`{"story_id":"ONS-1"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestEnvelopeReadsWrapperAndBarePayloads(t *testing.T) {
+	wrapped := `{"workstream_id":"ws-9","deploy_env":"prod","nested":true,"input":{"story_id":"ONS-9","branch":"feat/x"}}`
+	req, err := decodeRequirements(wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.DeployEnv != "prod" || !req.Nested || req.WorkstreamID != "ws-9" {
+		t.Fatalf("wrapped envelope read wrong: %+v", req)
+	}
+	if req.Raw["story_id"] != "ONS-9" {
+		t.Fatalf("the handler reads the run's input: %+v", req.Raw)
+	}
+	bare := `{"workstream_id":"ws-9","deploy_env":"dev","story_id":"ONS-9","branch":"feat/x"}`
+	req, err = decodeRequirements(bare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.DeployEnv != "dev" || req.Raw["story_id"] != "ONS-9" || req.WorkstreamID != "ws-9" {
+		t.Fatalf("bare payload read wrong: %+v raw=%+v", req, req.Raw)
+	}
+	if _, err := decodeRequirements(""); err == nil {
+		t.Fatal("a step without a payload declares no deploy_env and must not run")
+	}
+}
+
+func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
+	f, e := newFixtures(t, "taichi-prod")
+	e.deployEn = "prod"
+	cfg := f.config(e)
+	runs := map[string]int{}
+	w := testWorker(t, cfg, f, countingSteps(&runs)...)
+	stop := runWorker(t, w)
+
+	waitFor(t, "the action listener", func() bool { return w.ListenStarted() > 0 })
+	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
+
+	// A dev step must never run on the prod worker: it is refused, and the
+	// engine is told not to retry it here.
+	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "dev")))
+	waitFor(t, "the refusal", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 1 })
+	if runs[deliverable.StepPrepareWorkspace] != 0 {
+		t.Fatal("a dev step must never run on a prod worker")
+	}
+
+	// A prod step runs.
+	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "prod")))
+	waitFor(t, "the step's output", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
+	if runs[deliverable.StepPrepareWorkspace] != 1 {
+		t.Fatalf("the prod step ran %d times", runs[deliverable.StepPrepareWorkspace])
+	}
+
+	// Every RPC carried the Pomerium client certificate and the bearer
+	// token, never in the config, only in the token file.
+	e.mu.Lock()
+	if len(e.clientSANs) == 0 || e.clientSANs[0] != "taichi-prod" {
+		t.Fatalf("the engine must see the Pomerium client certificate, saw %v", e.clientSANs)
+	}
+	for _, tok := range e.tokens {
+		if tok != "hatchet-prod-token" {
+			t.Fatalf("the engine saw token %q", tok)
+		}
+	}
+	reg := e.registered[0]
+	e.mu.Unlock()
+	if reg.GetWorkerName() != "taichi-prod" {
+		t.Fatalf("registration names the worker: %+v", reg)
+	}
+	if reg.GetLabels()["deploy_env"].GetStrValue() != "prod" || reg.GetLabels()["nested"].GetStrValue() != "true" ||
+		reg.GetLabels()["sticky"].GetStrValue() != "true" || reg.GetLabels()["cpu"].GetStrValue() == "" {
+		t.Fatalf("registration must advertise the capability and sticky labels: %+v", reg.GetLabels())
+	}
+	if len(reg.GetActions()) != 4 {
+		t.Fatalf("registration advertises the four lifecycle actions: %v", reg.GetActions())
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("a clean shutdown returns nil: %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.unscribed) != 1 || e.unscribed[0] != "w-taichi-prod" {
+		t.Fatalf("the worker deregisters on shutdown: %v", e.unscribed)
+	}
+}
+
+func TestWorkerRefusesNonProdTenantAndUntrustedCertificate(t *testing.T) {
+	backoffShort(t)
+	f, e := newFixtures(t, "taichi-dev")
+	e.deployEn = "prod"
+	devCfg := f.config(e)
+	devCfg.WorkerID = "taichi-dev"
+	devCfg.DeployEnv = "dev"
+	// The dev worker's own labels say dev, but the prod tenant refuses it:
+	// the worker must surface that refusal, not start.
+	probe := staticProbe{snapOn(32, 96)}
+	runs := map[string]int{}
+	w, err := NewWorker(Options{Config: devCfg, Registry: mustRegistry(t, countingSteps(&runs)...), Probe: probe, TLS: f.tlsConfig(t), DialOptions: dialFor(t, f)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = w.Run(ctx)
+	if err == nil || !strings.Contains(err.Error(), "not the tenant") {
+		t.Fatalf("a dev worker must not register with the prod tenant, got %v", err)
+	}
+
+	// A worker whose certificate another CA signed fails the handshake.
+	otherPKI := newTestPKI(t)
+	certFile, keyFile := otherPKI.issueWorker(t, "rogue")
+	rogue := f
+	rogue.certFile, rogue.keyFile = certFile, keyFile
+	rogueCfg := rogue.config(e)
+	runs2 := map[string]int{}
+	rw, err := NewWorker(Options{Config: rogueCfg, Registry: mustRegistry(t, countingSteps(&runs2)...), Probe: staticProbe{snap}, TLS: f.tlsConfig(t), DialOptions: dialFor(t, rogue)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Run(ctx); err == nil {
+		t.Fatal("a worker whose certificate Pomerium does not trust must not start")
+	}
+}
+
+// backoffShort makes registration and listener retries fast.
+func backoffShort(t *testing.T) {
+	t.Helper()
+	oldReg, oldMin, oldMax := RegisterBackoffMax, ListenReconnectMin, ListenReconnectMax
+	oldBeat := HeartbeatInterval
+	HeartbeatInterval = 20 * time.Millisecond
+	RegisterBackoffMax, ListenReconnectMin, ListenReconnectMax = 20*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() {
+		RegisterBackoffMax, ListenReconnectMin, ListenReconnectMax = oldReg, oldMin, oldMax
+		HeartbeatInterval = oldBeat
+	})
+}
+
+func TestRPCWithoutBearerTokenIsRefused(t *testing.T) {
+	f, e := newFixtures(t, "taichi-prod")
+	// Drop the bearer interceptor: the client certificate alone is not
+	// enough.
+	conn, err := newClient(f, e, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	cl := dispatcher.NewDispatcherClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := cl.Register(ctx, &dispatcher.WorkerRegisterRequest{WorkerName: "taichi-prod"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("a call without the bearer token must be refused, got %v", err)
+	}
+}
+
+func TestClassifyMapsDeliverableSentinelErrors(t *testing.T) {
+	cases := map[string]struct {
+		err  error
+		kind ErrorKind
+	}{
+		"quota":          {deliverable.ErrQuotaStopped, ErrorKindQuota},
+		"human wait":     {deliverable.ErrHumanWait, ErrorKindHumanWait},
+		"not authorized": {deliverable.ErrNotAuthorized, ErrorKindNotAuthorized},
+		"refused":        {ErrStepRefused, ErrorKindRefused},
+		"gate":           {deliverable.ErrGateFailed, ErrorKindFail},
+		"transient":      {errors.New("provider hiccup"), ErrorKindRetry},
+	}
+	for name, c := range cases {
+		wrapped := errorf("execute_session: %w", c.err)
+		if got := Classify(wrapped); got != c.kind {
+			t.Fatalf("%s: Classify = %q, want %q", name, got, c.kind)
+		}
+	}
+	if ShouldNotRetry(ErrorKindRetry) {
+		t.Fatal("a transient failure is retried")
+	}
+	for _, k := range []ErrorKind{ErrorKindQuota, ErrorKindHumanWait, ErrorKindNotAuthorized, ErrorKindRefused, ErrorKindFail, ErrorKindCancel} {
+		if !ShouldNotRetry(k) {
+			t.Fatalf("%q must not be retried", k)
+		}
+	}
+}
+
+func TestFailurePayloadCarriesNoCredential(t *testing.T) {
+	payload := failurePayload(ErrorKindQuota, "execute_session", "ws-1", errorf("cp-egress: stopped: Authorization: Bearer sk-live-SECRET123 quota exceeded"))
+	if strings.Contains(payload, "SECRET123") {
+		t.Fatalf("the engine never receives a token: %s", payload)
+	}
+	var ev StepErrorEvent
+	if err := jsonUnmarshal(payload, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Kind != ErrorKindQuota || ev.Retryable || ev.Step != "execute_session" {
+		t.Fatalf("unexpected failure event: %+v", ev)
+	}
+}

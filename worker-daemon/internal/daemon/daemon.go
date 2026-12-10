@@ -42,6 +42,9 @@ type Options struct {
 	// TLS is the client TLS of the control plane and the flows; nil
 	// builds it from the configuration.
 	TLS *tls.Config
+	// HatchetRuntimeFactory builds the Hatchet worker when the
+	// configuration enables it; nil builds NewDefaultHatchetRuntime.
+	HatchetRuntimeFactory HatchetRuntimeFactory
 }
 
 // Daemon is one worker.
@@ -72,6 +75,15 @@ type Daemon struct {
 	unmanaged []protocol.Unmanaged
 	firstSeen map[string]time.Time
 	listedAt  time.Time
+
+	// hatchet is the Hatchet worker beside Sortie polling, nil when the
+	// configuration leaves Hatchet unset.
+	hatchetMu sync.Mutex
+	hatchet   *HatchetRuntime
+
+	// HatchetRuntimeFactory builds the Hatchet worker when the
+	// configuration enables it; nil builds NewDefaultHatchetRuntime.
+	HatchetRuntimeFactory HatchetRuntimeFactory
 }
 
 // DefaultHeartbeat is used until the first check-in answers.
@@ -103,6 +115,7 @@ func New(opt Options) (*Daemon, error) {
 		wake: make(chan struct{}, 1),
 		jobs: map[string]*job{},
 	}
+	d.HatchetRuntimeFactory = opt.HatchetRuntimeFactory
 	d.heartbeat.Store(int64(DefaultHeartbeat))
 	d.lease.Store(int64(3 * DefaultHeartbeat))
 	return d, nil
@@ -128,6 +141,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.log.Info("worker daemon starting", slog.String("worker", d.cfg.WorkerID), slog.String("control_plane", d.cfg.ControlPlane.URL))
 	d.adopt(ctx)
+	if d.cfg.Hatchet != nil {
+		if err := d.startHatchet(ctx); err != nil {
+			return err
+		}
+	}
 	backoff := time.Second
 	for {
 		err := d.checkIn(ctx)
