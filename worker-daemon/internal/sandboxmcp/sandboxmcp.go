@@ -106,11 +106,28 @@ type Options struct {
 type Server struct {
 	opts        Options
 	http        *http.Server
+	authMu      sync.RWMutex
 	tokenDigest [sha256.Size]byte
+	tokenPurged bool
 	addr        string
 	cancel      context.CancelFunc
+	doneOnce    sync.Once
 	done        chan struct{}
 	closeErr    error
+}
+
+// New builds a [Server] HTTP handler without binding a network listener, for
+// example when serving sandboxmcp over a reverse-tunnel [net.Listener].
+// Calling [Server.PurgeToken] or [Server.Close] zeroes the token digest and
+// rejects all further requests.
+func New(opts Options) (*Server, error) {
+	if opts.Machine == nil {
+		return nil, errors.New("sandboxmcp: no machine")
+	}
+	if opts.Token == "" {
+		return nil, errors.New("sandboxmcp: no token")
+	}
+	return newServer(opts), nil
 }
 
 // Start listens on 127.0.0.1 and a port the kernel picks, and serves
@@ -118,21 +135,43 @@ type Server struct {
 // [Server.URL] and [Server.Addr] are ready. The server shuts down, and
 // [Server.Wait] returns, when ctx is cancelled.
 func Start(ctx context.Context, opts Options) (*Server, error) {
+	return StartListen(ctx, "tcp", "127.0.0.1:0", opts)
+}
+
+// StartListen listens on network and addr (such as "tcp", "127.0.0.1:0" or a
+// cluster-internal pod address) and serves until ctx is cancelled.
+func StartListen(ctx context.Context, network, addr string, opts Options) (*Server, error) {
 	if opts.Machine == nil {
 		return nil, errors.New("sandboxmcp: no machine")
 	}
 	if opts.Token == "" {
 		return nil, errors.New("sandboxmcp: no token")
 	}
-	s := newServer(opts)
-	srvCtx, srvCancel := context.WithCancel(ctx)
-	s.cancel = srvCancel
 	var lc net.ListenConfig
-	ln, err := lc.Listen(srvCtx, "tcp", "127.0.0.1:0")
+	ln, err := lc.Listen(ctx, network, addr)
 	if err != nil {
-		srvCancel()
 		return nil, fmt.Errorf("sandboxmcp: listen: %w", err)
 	}
+	srv, err := StartOn(ctx, ln, opts)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return srv, nil
+}
+
+// StartOn serves sandboxmcp on ln until ctx is cancelled or ln closes.
+// Closing the server purges its single-use bearer token digest immediately.
+func StartOn(ctx context.Context, ln net.Listener, opts Options) (*Server, error) {
+	if ln == nil {
+		return nil, errors.New("sandboxmcp: no listener")
+	}
+	s, err := New(opts)
+	if err != nil {
+		return nil, err
+	}
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	s.cancel = srvCancel
 	s.addr = ln.Addr().String()
 	s.http = &http.Server{
 		Handler:           s,
@@ -143,16 +182,18 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	}
 	go func() {
 		err := s.http.Serve(ln)
-		if errors.Is(err, http.ErrServerClosed) {
+		if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 			err = nil
 		}
 		s.closeErr = err
+		s.PurgeToken()
 		srvCancel()
-		close(s.done)
+		s.markDone()
 	}()
 	go func() {
 		select {
 		case <-ctx.Done():
+			s.PurgeToken()
 			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_ = s.http.Shutdown(shutdownCtx)
@@ -179,11 +220,29 @@ func newServer(opts Options) *Server {
 	if opts.CommandTimeout <= 0 {
 		opts.CommandTimeout = DefaultCommandTimeout
 	}
+	digest := sha256.Sum256([]byte(opts.Token))
+	// Never retain the plaintext bearer token in memory after hashing.
+	opts.Token = ""
 	return &Server{
 		opts:        opts,
-		tokenDigest: sha256.Sum256([]byte(opts.Token)),
+		tokenDigest: digest,
 		done:        make(chan struct{}),
 	}
+}
+
+func (s *Server) markDone() {
+	s.doneOnce.Do(func() {
+		close(s.done)
+	})
+}
+
+// PurgeToken zeroes the in-memory bearer token digest and causes all further
+// requests to fail with 401 Unauthorized.
+func (s *Server) PurgeToken() {
+	s.authMu.Lock()
+	clear(s.tokenDigest[:])
+	s.tokenPurged = true
+	s.authMu.Unlock()
 }
 
 // Addr is the server's host:port.
@@ -202,12 +261,14 @@ func (s *Server) Wait() error {
 	return s.closeErr
 }
 
-// Close shuts the server down and waits for it.
+// Close purges the bearer token, shuts the server down, and waits for it.
 func (s *Server) Close() error {
+	s.PurgeToken()
 	if s.cancel != nil {
 		s.cancel()
 	}
 	if s.http == nil {
+		s.markDone()
 		return nil
 	}
 	_ = s.http.Close()
@@ -226,7 +287,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
-	if !s.authorized(r) {
+	if !s.Authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="sandboxmcp"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -265,9 +326,11 @@ func loopbackOrigin(origin string) bool {
 	}
 }
 
-// authorized compares the SHA-256 digest of the bearer token in constant time
-// so neither token bytes nor token length leaks through timing.
-func (s *Server) authorized(r *http.Request) bool {
+// Authorized compares the SHA-256 digest of the bearer token in constant time
+// so neither token bytes nor token length leaks through timing. Once
+// [Server.PurgeToken] or [Server.Close] has run, Authorized always returns
+// false.
+func (s *Server) Authorized(r *http.Request) bool {
 	vals := r.Header.Values("Authorization")
 	if len(vals) != 1 {
 		return false
@@ -278,7 +341,14 @@ func (s *Server) authorized(r *http.Request) bool {
 		return false
 	}
 	gotDigest := sha256.Sum256([]byte(h[len(prefix):]))
-	return subtle.ConstantTimeCompare(gotDigest[:], s.tokenDigest[:]) == 1
+	s.authMu.RLock()
+	purged := s.tokenPurged
+	wantDigest := s.tokenDigest
+	s.authMu.RUnlock()
+	if purged {
+		return false
+	}
+	return subtle.ConstantTimeCompare(gotDigest[:], wantDigest[:]) == 1
 }
 
 // rpcRequest is one JSON-RPC 2.0 request. Notifications carry no id.

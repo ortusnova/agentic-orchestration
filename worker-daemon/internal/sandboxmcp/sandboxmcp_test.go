@@ -1030,3 +1030,105 @@ func TestLimitedWriter(t *testing.T) {
 		t.Fatalf("concurrent limitedWriter = len %d, truncated %v", len(b.String()), lw.truncated)
 	}
 }
+
+func TestNewAndPurgeTokenFailsClosed(t *testing.T) {
+	b := &fakemachine.Backend{Dir: t.TempDir()}
+	m, err := b.Create(context.Background(), machine.Spec{Name: "purge-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Options{Machine: m, Token: testToken})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if srv.Addr() != "" {
+		t.Fatalf("New unexpectedly bound listener %q", srv.Addr())
+	}
+	if srv.opts.Token != "" {
+		t.Fatal("New retained plaintext token in opts")
+	}
+
+	makeReq := func() *http.Request {
+		req, _ := http.NewRequest(http.MethodPost, "http://sandboxmcp.tunnel/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		return req
+	}
+	if !srv.Authorized(makeReq()) {
+		t.Fatal("expected valid bearer token to be authorized before purge")
+	}
+
+	srv.PurgeToken()
+	if srv.Authorized(makeReq()) {
+		t.Fatal("expected purged token to be rejected")
+	}
+	for i, v := range srv.tokenDigest {
+		if v != 0 {
+			t.Fatalf("tokenDigest[%d] = %d, want 0 after PurgeToken", i, v)
+		}
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close after New: %v", err)
+	}
+}
+
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+func TestStartOnCustomListenerZeroPorts(t *testing.T) {
+	b := &fakemachine.Backend{Dir: t.TempDir()}
+	m, err := b.Create(context.Background(), machine.Spec{Name: "custom-ln-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &pipeListener{ch: make(chan net.Conn, 4), closed: make(chan struct{})}
+	srv, err := StartOn(t.Context(), ln, Options{Machine: m, Token: testToken})
+	if err != nil {
+		t.Fatalf("StartOn: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	cli := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				ln.ch <- c2
+				return c1, nil
+			},
+		},
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://sandboxmcp.tunnel/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("POST /mcp over pipe listener: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if srv.Authorized(req) {
+		t.Fatal("token remained authorized after Close")
+	}
+}

@@ -507,7 +507,10 @@ func (d *Daemon) refusal(o *protocol.Offer) (protocol.Allocation, string) {
 	if o.Run.Backend != d.backend.Name() {
 		return protocol.Allocation{}, fmt.Sprintf("run.backend %q is not served by this worker (it runs %s)", o.Run.Backend, d.backend.Name())
 	}
-	if _, err := d.cfg.Smolvm.Pack(o.Run.Image); err != nil {
+	if _, err := d.resolveImagePack(o.Run.Image); err != nil {
+		return protocol.Allocation{}, err.Error()
+	}
+	if err := validateSandboxTunnelOffer(o); err != nil {
 		return protocol.Allocation{}, err.Error()
 	}
 	s, err := d.probe.Snapshot(d.cfg.DiskPath)

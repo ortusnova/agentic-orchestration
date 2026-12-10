@@ -243,6 +243,9 @@ func gone(err error) bool {
 	if re, ok := errors.AsType[*stdio.RefusedError](err); ok && re.Status == http.StatusGone {
 		return true
 	}
+	if te, ok := errors.AsType[*flows.TunnelRefusedError](err); ok && te.Status == http.StatusGone {
+		return true
+	}
 	return false
 }
 
@@ -408,7 +411,7 @@ func (j *job) finish(work func(dir string) (string, string)) {
 		rep.YieldReason = yieldReason
 		rep.ResumeSnapshotRef = resumeRef
 	}
-	if j.stopCause != "" {
+	if j.stopCause != "" || j.fallbackHarness != "" {
 		rep.StopCause = j.stopCause
 		rep.FallbackHarness = j.fallbackHarness
 	}
@@ -572,7 +575,7 @@ func sizedAxisMiB(grantedGiB, minGiB, maxGiB float64) int {
 // CPUs, MemMiB, and DiskGiB between {min, max} using protocol.SolveAllocation
 // and populates the configured Linux cgroup v2 back-seat settings.
 func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
-	pack, err := j.d.cfg.Smolvm.Pack(j.offer.Run.Image)
+	pack, err := j.d.resolveImagePack(j.offer.Run.Image)
 	if err != nil {
 		return machine.Spec{}, config.Image{}, err
 	}
@@ -966,7 +969,7 @@ func (j *job) setup(ctx context.Context, m machine.Machine, script string) error
 // agent again in the same workspace, where the restarted control plane
 // resumes the agent's session.
 func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (int, error) {
-	if j.offer.Run.Command == "" && !j.wantsAgyACP() {
+	if j.offer.Run.Command == "" && !j.wantsAgyACP() && !j.wantsSandboxTunnel() {
 		return -1, errors.New("the run names no command")
 	}
 	var conn *stdio.Conn
@@ -979,8 +982,9 @@ func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (in
 	if err != nil {
 		return -1, j.releaseIfGone(err)
 	}
+	reconnecting := adopted
 	for {
-		code, broken, err := j.runAgentOnce(ctx, m, conn)
+		code, broken, err := j.runAgentOnce(ctx, m, conn, reconnecting)
 		if !broken || ctx.Err() != nil {
 			return code, err
 		}
@@ -988,6 +992,7 @@ func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (in
 		if conn, err = j.redialStdio(ctx); err != nil {
 			return -1, err
 		}
+		reconnecting = true
 		j.log.Info("stdio stream open again; starting the agent again")
 	}
 }
@@ -1086,8 +1091,11 @@ func (j *job) tries(ctx context.Context, what string, bounded bool, try func() (
 
 // runAgentOnce runs the agent over conn, and reports whether the stream
 // broke before the control plane closed the agent's input.
-func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.Conn) (int, bool, error) {
+func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.Conn, reconnecting bool) (int, bool, error) {
 	run := j.offer.Run
+	if j.wantsSandboxTunnel() {
+		return j.runSandboxTunnelAgent(ctx, m, conn, reconnecting)
+	}
 	if j.wantsAgyACP() {
 		return j.runAgyACPAgent(ctx, m, conn)
 	}

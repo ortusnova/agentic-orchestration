@@ -34,6 +34,27 @@ const (
 	// It is a claim: the egress gate admits by the job token, and logs
 	// the claim only beside a refusal, as the job it was meant for.
 	JobHeader = "X-Sortie-Job"
+	// DispatchIDHeader carries the Sortie dispatch identifier on outbound
+	// control-plane ACP gateway reverse tunnels and registrations.
+	DispatchIDHeader = "X-Sortie-Dispatch-ID"
+	// OrtusDispatchIDHeader, OrtusJobIDHeader, OrtusAttemptHeader, and
+	// OrtusSandboxTokenHeader carry acp-gateway sandbox tunnel metadata.
+	OrtusDispatchIDHeader   = "X-Ortus-Dispatch-ID"
+	OrtusJobIDHeader        = "X-Ortus-Job-ID"
+	OrtusAttemptHeader      = "X-Ortus-Attempt"
+	OrtusSandboxTokenHeader = "X-Ortus-Sandbox-Token" // #nosec G101 -- HTTP header name, not a credential
+)
+
+// Control-plane ACP gateway sandbox endpoints and upgrade protocol.
+const (
+	// SandboxTunnelProtocol is the HTTP/1.1 Upgrade token for outbound worker
+	// sandboxmcp reverse tunnels through Pomerium mTLS.
+	SandboxTunnelProtocol = "ortus-sandbox-tunnel/1"
+	// SandboxTunnelPath is acp-gateway's outbound reverse tunnel route.
+	SandboxTunnelPath = "/v1/sandbox/tunnel"
+	// SandboxRegisterPath is acp-gateway's cluster-internal gVisor HTTP
+	// registration route (POST to register, DELETE to deregister).
+	SandboxRegisterPath = "/v1/sandbox/register"
 )
 
 // Routes of the control plane, under its URL.
@@ -247,13 +268,65 @@ type Run struct {
 	// machine gets no network. See [Egress].
 	Egress json.RawMessage `json:"egress,omitempty"`
 	// Harness optionally names the execution harness, such as
-	// [HarnessAgyACP]. Empty runs Command in the machine, as every job
-	// did before.
+	// [HarnessAgyACP] or [HarnessACPGateway]. Empty runs Command in the
+	// machine, as every job did before.
 	Harness string `json:"harness,omitempty"`
+	// DispatchID binds this run's control-plane ACP gateway sandbox tunnel or
+	// cluster-internal registration to a single dispatch (D1, D2, D4).
+	DispatchID string `json:"dispatch_id,omitempty"`
+	// SandboxTunnel configures pure-compute sandboxmcp exposure to the
+	// control-plane acp-gateway when non-nil (D1, D2, D4). It holds no
+	// credentials.
+	SandboxTunnel *SandboxTunnel `json:"sandbox_tunnel,omitempty"`
 	// Forge is the job's GitHub access as Sortie read it
 	// (agent-platform/forge-access): repositories and permissions by
 	// owner, never a token. Absent from a Sortie that sends none.
 	Forge *Forge `json:"forge,omitempty"`
+}
+
+// SandboxTunnelMode values select how worker-daemon exposes per-job
+// sandboxmcp to the control-plane acp-gateway.
+const (
+	// SandboxTunnelModeTunnel opens an outbound Pomerium downstream_mtls
+	// reverse tunnel (Upgrade: ortus-sandbox-tunnel/1) with zero inbound
+	// host ports on external compute workers.
+	SandboxTunnelModeTunnel = "tunnel"
+	// SandboxTunnelModeHTTP registers a cluster-internal gVisor sandboxmcp
+	// HTTP endpoint via POST/DELETE /v1/sandbox/register.
+	SandboxTunnelModeHTTP = "http"
+)
+
+// SandboxTunnel carries offer/run parameters for pure-compute control-plane
+// ACP gateway execution. It never holds credentials.
+type SandboxTunnel struct {
+	// Mode is [SandboxTunnelModeTunnel] (default) or [SandboxTunnelModeHTTP].
+	Mode string `json:"mode,omitempty"`
+	// DispatchID optionally overrides Run.DispatchID for this sandbox exposure.
+	DispatchID string `json:"dispatch_id,omitempty"`
+	// Flow optionally selects which offer flow carries the acp-gateway URL and
+	// bearer token (defaults to sandbox, sandbox-tunnel, or acp).
+	Flow string `json:"flow,omitempty"`
+	// RegisterURL optionally overrides the /v1/sandbox/register URL when Mode
+	// is [SandboxTunnelModeHTTP].
+	RegisterURL string `json:"register_url,omitempty"`
+	// EndpointURL optionally sets the cluster-internal http:// URL registered
+	// with acp-gateway in [SandboxTunnelModeHTTP]. When empty, the daemon
+	// derives it from its cluster-internal sandboxmcp listener and
+	// AdvertiseHost.
+	EndpointURL string `json:"endpoint_url,omitempty"`
+	// ListenAddr optionally sets the bind address for cluster-internal
+	// [SandboxTunnelModeHTTP] (e.g. "<pod-ip>:0" or "0.0.0.0:0"). Ignored in
+	// [SandboxTunnelModeTunnel], which opens zero inbound listeners.
+	ListenAddr string `json:"listen_addr,omitempty"`
+	// AdvertiseHost optionally sets the cluster-internal IP or DNS hostname
+	// placed in endpoint_url when ListenAddr binds an ephemeral port.
+	AdvertiseHost string `json:"advertise_host,omitempty"`
+	// ForwardMCP enables sandbox_token-authenticated Sortie mcp flow
+	// forwarding over the reverse tunnel alongside /mcp.
+	ForwardMCP bool `json:"forward_mcp,omitempty"`
+	// TTLSeconds optionally overrides the registration lease TTL in
+	// [SandboxTunnelModeHTTP].
+	TTLSeconds int64 `json:"ttl_seconds,omitempty"`
 }
 
 // Forge is run.forge: where Sortie read the job's GitHub access, and the
@@ -390,6 +463,12 @@ const (
 	// FlowLLM is the optional OpenAI-compatible control-plane LLM gateway flow.
 	// Workflows that omit it retain legacy egress/credential behavior unchanged.
 	FlowLLM = "llm"
+	// FlowSandbox, FlowSandboxTunnel, and FlowACP are optional control-plane
+	// ACP gateway flows admitted for outbound sandboxmcp reverse tunnels and
+	// cluster-internal sandbox registrations.
+	FlowSandbox       = "sandbox"
+	FlowSandboxTunnel = "sandbox-tunnel"
+	FlowACP           = "acp"
 )
 
 // Flows lists every required flow an offer carries.
@@ -411,6 +490,12 @@ const (
 	// HarnessAgyACP runs agy acp on the worker host, over the job's
 	// sandboxed microVM tools (acp-bridge-gateway, design D1).
 	HarnessAgyACP = "agy-acp"
+	// HarnessACPGateway runs the worker in pure-compute sandboxmcp tunnel
+	// mode while centralized control-plane acp-gateway runs agy acp
+	// (control-plane-acp-gateway, design D1/D2/D4).
+	HarnessACPGateway = "acp-gateway"
+	// HarnessSandboxTunnel is an alias for [HarnessACPGateway].
+	HarnessSandboxTunnel = "sandbox-tunnel"
 	// HarnessOpencode is the gateway-backed opencode harness, the
 	// fallback: run.command in the job's machine.
 	HarnessOpencode = "opencode"

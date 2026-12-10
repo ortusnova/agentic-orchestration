@@ -42,9 +42,9 @@ type Job struct {
 	TLS     *tls.Config
 }
 
-// New checks an offer's required flows (and the optional llm flow when
-// present): each declared flow must carry an absolute http, https, ws or wss
-// URL without user information.
+// New checks an offer's required flows (and the optional llm and sandbox
+// tunnel flows when present): each declared flow must carry an absolute http,
+// https, ws or wss URL without user information.
 func New(o *protocol.Offer, client *http.Client, tlsConfig *tls.Config) (*Job, error) {
 	j := &Job{ID: o.Job.ID, Attempt: o.Job.Attempt, Flows: map[string]Access{}, HTTP: client, TLS: tlsConfig}
 	for _, name := range protocol.Flows {
@@ -58,12 +58,28 @@ func New(o *protocol.Offer, client *http.Client, tlsConfig *tls.Config) (*Job, e
 		}
 		j.Flows[name] = Access{URL: u, Token: fa.Token}
 	}
-	if fa, ok := o.Flows[protocol.FlowLLM]; ok {
-		u, err := parseFlowURL(protocol.FlowLLM, fa.URL)
+	optional := []string{
+		protocol.FlowLLM,
+		protocol.FlowSandbox,
+		protocol.FlowSandboxTunnel,
+		protocol.FlowACP,
+	}
+	if o.Run.SandboxTunnel != nil && o.Run.SandboxTunnel.Flow != "" {
+		optional = append(optional, o.Run.SandboxTunnel.Flow)
+	}
+	for _, name := range optional {
+		if _, exists := j.Flows[name]; exists {
+			continue
+		}
+		fa, ok := o.Flows[name]
+		if !ok {
+			continue
+		}
+		u, err := parseFlowURL(name, fa.URL)
 		if err != nil {
 			return nil, err
 		}
-		j.Flows[protocol.FlowLLM] = Access{URL: u, Token: fa.Token}
+		j.Flows[name] = Access{URL: u, Token: fa.Token}
 	}
 	return j, nil
 }
@@ -75,6 +91,26 @@ func (j *Job) HasLLM() bool {
 	}
 	_, ok := j.Flows[protocol.FlowLLM]
 	return ok
+}
+
+// SandboxFlow returns the flow access used for control-plane ACP gateway
+// sandbox tunnel dialing or HTTP registration. When preferred is non-empty,
+// only that flow is matched; otherwise sandbox, sandbox-tunnel, and acp are
+// tried in order.
+func (j *Job) SandboxFlow(preferred string) (string, Access, bool) {
+	if j == nil {
+		return "", Access{}, false
+	}
+	if preferred != "" {
+		a, ok := j.Flows[preferred]
+		return preferred, a, ok
+	}
+	for _, name := range []string{protocol.FlowSandbox, protocol.FlowSandboxTunnel, protocol.FlowACP} {
+		if a, ok := j.Flows[name]; ok {
+			return name, a, true
+		}
+	}
+	return "", Access{}, false
 }
 
 func parseFlowURL(name, raw string) (*url.URL, error) {
