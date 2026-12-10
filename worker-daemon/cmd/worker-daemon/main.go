@@ -55,7 +55,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		cfg, err := config.Load(*path)
+		cfg, err := loadConfig(*path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -71,6 +71,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	usage(stderr)
 	return 2
+}
+
+// loadConfig reads an operator's configuration file and enables the Hatchet
+// worker when a host prepared its token. A host that mounted only
+// /run/worker/hatchet-token needs no other change: the worker starts when one
+// is present, and Sortie polling alone runs when none is.
+func loadConfig(path string) (config.Config, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return config.Config{}, err
+	}
+	return daemon.HatchetConfigured(cfg, os.Stat), nil
 }
 
 func printVersion(w io.Writer) {

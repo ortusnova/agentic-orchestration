@@ -40,6 +40,9 @@ type StorySpec struct {
 	MergeStrategy      string `json:"merge_strategy,omitempty"`
 	ResumeSnapshotRef  string `json:"resume_snapshot_ref,omitempty"`
 	ResumeFromWorkerID string `json:"resume_from_worker_id,omitempty"`
+	// RemoteDir, when set, is the worker's checkout the branch is pushed
+	// from, and through which a review note is read.
+	RemoteDir string `json:"remote_dir,omitempty"`
 }
 
 // DecisionChecker verifies signed story approval state from plan-decisions-in-git.

@@ -212,6 +212,11 @@ type Mount struct {
 	PerJob bool `json:"per_job"`
 }
 
+// DefaultHatchetTokenFile is where the Hatchet tenant token lives when the
+// configuration names no other file: a host script mounts it for the
+// worker's deploy_env.
+const DefaultHatchetTokenFile = "/run/worker/hatchet-token" // #nosec G101 -- a path, not a credential
+
 // Defaults.
 const (
 	DefaultLogLevel = "info"
@@ -371,6 +376,20 @@ var reservedHatchetLabels = map[string]bool{
 }
 
 func (h *Hatchet) normalize(defaultURL, deployEnv string) error {
+	if err := h.Normalize(defaultURL, deployEnv); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Normalize validates a Hatchet block against the control plane's URL and
+// the worker's deploy_env, filling the default token file. An operator
+// command or a test that builds a configuration programmatically calls it,
+// as Parse does for a file.
+func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
+	if h.TokenFile == "" {
+		h.TokenFile = DefaultHatchetTokenFile
+	}
 	if h.URL == "" {
 		h.URL = defaultURL
 	}

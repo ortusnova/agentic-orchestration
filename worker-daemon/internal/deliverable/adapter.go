@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // Lifecycle stage names mapped 1:1 to Hatchet workflow steps.
@@ -30,6 +31,19 @@ var (
 	ErrHumanWait      = errors.New("deliverable: waiting for human approval")
 	ErrQuotaStopped   = errors.New("deliverable: stopped by egress quota or runaway breaker")
 )
+
+// RetryAfterError asks Hatchet to wait before another attempt. A step
+// that returns one wraps the failure's cause.
+type RetryAfterError struct {
+	After time.Duration
+	Err   error
+}
+
+// Error implements error.
+func (e *RetryAfterError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the cause.
+func (e *RetryAfterError) Unwrap() error { return e.Err }
 
 // WorkstreamContext carries immutable universal Hatchet metadata through every
 // stage of a deliverable lifecycle.

@@ -1,0 +1,279 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
+	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
+)
+
+func (e *hatchetEngine) Register(ctx context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
+	if err := e.auth(ctx); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	e.registers++
+	e.mu.Unlock()
+	return &dispatcher.WorkerRegisterResponse{TenantId: "tenant-prod", WorkerId: "w-" + req.GetWorkerName()}, nil
+}
+
+func (e *hatchetEngine) ListenV2(req *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenV2Server) error {
+	if err := e.auth(stream.Context()); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+func (e *hatchetEngine) Heartbeat(ctx context.Context, _ *dispatcher.HeartbeatRequest) (*dispatcher.HeartbeatResponse, error) {
+	if err := e.auth(ctx); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	e.beats++
+	e.mu.Unlock()
+	return &dispatcher.HeartbeatResponse{}, nil
+}
+
+func (e *hatchetEngine) Unsubscribe(context.Context, *dispatcher.WorkerUnsubscribeRequest) (*dispatcher.WorkerUnsubscribeResponse, error) {
+	return &dispatcher.WorkerUnsubscribeResponse{}, nil
+}
+
+// auth requires the Pomerium client certificate and the tenant's token.
+func (e *hatchetEngine) auth(ctx context.Context) error {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return status.Error(codes.Unauthenticated, "no peer")
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(info.State.VerifiedChains) == 0 {
+		return status.Error(codes.Unauthenticated, "a client certificate is required")
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer "+e.token {
+		return status.Error(codes.Unauthenticated, "the token is required")
+	}
+	e.mu.Lock()
+	e.sans = append(e.sans, info.State.PeerCertificates[0].Subject.CommonName)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *hatchetEngine) counts() (int, int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.registers, e.beats
+}
+
+// parseConfig parses a test's configuration document.
+func parseConfig(t *testing.T, doc map[string]any) config.Config {
+	t.Helper()
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// waitFor polls cond until it holds or the timeout passes.
+func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// gateStub passes every gate.
+type gateStub struct{}
+
+func (gateStub) Evaluate(context.Context, deliverable.WorkstreamContext, engineering.StorySpec, string) (engineering.GateEvidence, error) {
+	return engineering.GateEvidence{CIStatus: "passed", CriteriaPassed: true}, nil
+}
+
+// scmStub opens and merges a pull request.
+type scmStub struct{}
+
+func (scmStub) EnsurePullRequest(_ context.Context, spec engineering.StorySpec, headSHA, _ string) (engineering.PullRequest, error) {
+	return engineering.PullRequest{Number: 1, URL: "https://github.com/" + spec.Repository + "/pull/1", HeadSHA: headSHA}, nil
+}
+
+func (scmStub) MergePullRequest(context.Context, engineering.StorySpec, engineering.PullRequest, string) (string, error) {
+	return "merge-sha", nil
+}
+
+// TestDaemonRunsHatchetWorkerWhenConfigured starts the daemon with a Hatchet
+// block: it registers over Pomerium mTLS with the bearer token, heartbeats,
+// and wires the four engineering steps onto the worker beside Sortie
+// polling.
+func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
+	engine := newHatchetEngine(t)
+	dir := t.TempDir()
+	cfg := parseConfig(t, hatchetConfig(engine, dir))
+
+	var built int
+	d, err := New(Options{
+		Config:  cfg,
+		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Backend: &fakemachine.Backend{Dir: t.TempDir()},
+		Log:     quietLog(),
+		HatchetRuntimeFactory: func(c config.Config) (*HatchetRuntime, error) {
+			built++
+			return NewHatchetRuntimeWith(c, EngineeringOptions{
+				PlanStore:     &engineering.PlanStore{Dir: t.TempDir(), Signer: approveAll},
+				WorkspaceRoot: filepath.Join(c.StateDir, "workspaces"),
+				Gates:         gateStub{},
+				SCM:           scmStub{},
+			}, HatchetWorkerOptions{
+				Probe: &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+				Log:   quietLog(),
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}()
+	waitFor(t, 20*time.Second, "the worker to register", func() bool {
+		registers, _ := engine.counts()
+		return registers == 1
+	})
+	waitFor(t, 20*time.Second, "a heartbeat", func() bool {
+		_, beats := engine.counts()
+		return beats > 0
+	})
+	if built != 1 {
+		t.Fatalf("the daemon built the runtime once, built %d", built)
+	}
+	r := d.HatchetRuntime()
+	if r == nil || r.Worker == nil {
+		t.Fatal("the daemon records the runtime it started")
+	}
+	if got := r.Worker.Actions(); len(got) != 4 {
+		t.Fatalf("the four engineering steps are wired: %v", got)
+	}
+	if r.Worker.WorkerID() != "w-taichi" {
+		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.sans) == 0 || engine.sans[0] != "taichi" {
+		t.Fatalf("every RPC carries the client certificate: %v", engine.sans)
+	}
+}
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.DiscardHandler)
+}
+
+// approveAll is the host's `git verify-commit`: this test's decisions are
+// signed.
+func approveAll(context.Context, string, string) (string, bool) { return "sk-ssh-ed25519:test", true }
+
+// fakeProbe is a host with fixed figures.
+type fakeProbe struct{ s hostinfo.Snapshot }
+
+func (p *fakeProbe) Snapshot(string) (hostinfo.Snapshot, error) { return p.s, nil }
+
+// hatchetConfig is a prod worker whose Hatchet block reaches the engine
+// through Pomerium mTLS with the token file beside its files.
+func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
+	return map[string]any{
+		"worker_id": "taichi",
+		"control_plane": map[string]any{
+			"url": "https://" + e.addr,
+			"tls": map[string]any{"cert_file": e.certFile, "key_file": e.keyFile, "ca_file": e.caFile, "server_name": "pomerium.test"},
+		},
+		"run_slots":  1,
+		"reserve":    map[string]any{"mem_gib": 16},
+		"floor":      map[string]any{"disk_gib": 10},
+		"state_dir":  dir,
+		"log_level":  "debug",
+		"deploy_env": "prod",
+		"smolvm":     map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
+		"hatchet":    map[string]any{"url": "https://" + e.addr, "token_file": e.tokenFile, "tenant_id": "tenant-prod", "sticky": true},
+	}
+}
+
+// TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset starts a daemon whose
+// configuration names no Hatchet: it decides no runtime, and its Sortie
+// check-in runs exactly as before.
+func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
+	fake := fakecp.New()
+	t.Cleanup(fake.Close)
+	cfg := parseConfig(t, map[string]any{
+		"worker_id":     "taichi",
+		"control_plane": map[string]any{"url": fake.URL()},
+		"run_slots":     1,
+		"reserve":       map[string]any{"mem_gib": 16},
+		"floor":         map[string]any{"disk_gib": 10},
+		"state_dir":     t.TempDir(),
+		"deploy_env":    "dev",
+		"smolvm":        map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
+	})
+	var built int
+	d, err := New(Options{
+		Config:  cfg,
+		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Backend: &fakemachine.Backend{Dir: t.TempDir()},
+		Log:     quietLog(),
+		HatchetRuntimeFactory: func(config.Config) (*HatchetRuntime, error) {
+			built++
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}()
+	waitFor(t, 20*time.Second, "the Sortie check-in", func() bool { return fake.Count("checkin", "", 0) > 0 })
+	if built != 0 {
+		t.Fatal("a daemon without Hatchet builds no Hatchet runtime")
+	}
+	if d.HatchetRuntime() != nil {
+		t.Fatal("a daemon without Hatchet has no Hatchet worker")
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
+}

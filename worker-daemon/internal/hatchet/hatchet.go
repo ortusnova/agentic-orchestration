@@ -114,7 +114,9 @@ func (l WorkerLabels) Map() map[string]any {
 // StepRequirements declares the scheduling and isolation requirements of a
 // Hatchet workflow step.
 type StepRequirements struct {
-	DeployEnv         string            `json:"deploy_env"`
+	DeployEnv string `json:"deploy_env"`
+	// WorkstreamID names the workstream, for logs and events.
+	WorkstreamID      string            `json:"workstream_id,omitempty"`
 	Nested            bool              `json:"nested,omitempty"`
 	GPU               string            `json:"gpu,omitempty"`
 	MinCPU            int               `json:"min_cpu,omitempty"`
@@ -123,6 +125,8 @@ type StepRequirements struct {
 	PreferredWorkerID string            `json:"preferred_worker_id,omitempty"`
 	StickyRequired    bool              `json:"sticky_required,omitempty"`
 	RequiredLabels    map[string]string `json:"required_labels,omitempty"`
+	// Raw is the step's payload decoded loosely, for the handler.
+	Raw map[string]any `json:"-"`
 }
 
 // MatchResult describes whether a worker can claim a step and whether sticky
