@@ -270,7 +270,7 @@ func (j *job) heartbeats() {
 			return
 		case <-time.After(interval):
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), interval)
+		ctx, cancel := context.WithTimeout(j.ctx, interval)
 		_, err := j.d.cp.Heartbeat(ctx, j.id(), j.attempt(), j.beat())
 		cancel()
 		select {
@@ -361,12 +361,22 @@ func (j *job) finish(work func(dir string) (string, string)) {
 	j.waitYieldDone()
 	j.captureFinalPeak(context.Background())
 
+	if errors.Is(context.Cause(j.ctx), errDaemonShutdown) {
+		j.stopMachine()
+	}
+
 	machineState := j.dispose()
 	alloc := j.getAllocated()
 	peak, peakMeasured := j.getPeak()
 	yielded, yieldReason, resumeRef := j.yieldState()
 	if errors.Is(context.Cause(j.ctx), errYield) {
 		yielded = true
+	}
+
+	if errors.Is(context.Cause(j.ctx), errDaemonShutdown) {
+		j.emitExitTelemetry(protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
+		j.log.Info("job stopped on daemon shutdown; machine disposed", slog.String("machine", machineState))
+		return
 	}
 
 	if errors.Is(context.Cause(j.ctx), errJobGone) {
@@ -906,7 +916,15 @@ func (j *job) agentEnv(m machine.Machine) []string {
 	}
 	// What the machine reaches directly bypasses the proxy; a credential
 	// host and every undeclared host go to the egress forward.
-	noProxy := strings.Join(append([]string{"127.0.0.1", "localhost"}, j.noProxy...), ",")
+	noProxyList := append([]string{"127.0.0.1", "localhost"}, j.noProxy...)
+	for _, flowName := range []string{protocol.FlowMCP, protocol.FlowLLM} {
+		if addr := m.GuestAddr(flowName); addr != "" {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" && !slices.Contains(noProxyList, host) {
+				noProxyList = append(noProxyList, host)
+			}
+		}
+	}
+	noProxy := strings.Join(noProxyList, ",")
 	env = append(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy,
 		MCPURLEnv+"=http://"+m.GuestAddr(protocol.FlowMCP)+"/",
 		StepFileEnv+"="+machine.GuestShare+"/"+StepFile)
@@ -1113,12 +1131,59 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 	if j.wantsAgyACP() {
 		return j.runAgyACPAgent(ctx, m, conn)
 	}
-	defer func() { _ = conn.Close() }()
+	stdin, stdinW := io.Pipe()
+	stdinDone := make(chan struct{})
+	defer func() {
+		_ = stdin.Close()
+		_ = conn.Close()
+		<-stdinDone
+	}()
 	agentCtx, stopAgent := context.WithCancel(ctx)
 	defer stopAgent()
+	var markActivity func()
+	if run.StallTimeoutMS > 0 {
+		stallTimeout := time.Duration(run.StallTimeoutMS) * time.Millisecond
+		touch := make(chan struct{}, 1)
+		markActivity = func() {
+			select {
+			case touch <- struct{}{}:
+			default:
+			}
+		}
+		watchdogDone := make(chan struct{})
+		defer func() {
+			stopAgent()
+			<-watchdogDone
+		}()
+		go func() {
+			defer close(watchdogDone)
+			timer := time.NewTimer(stallTimeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-agentCtx.Done():
+					return
+				case <-touch:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(stallTimeout)
+				case <-timer.C:
+					j.log.Warn("agent stalled past stall_timeout_ms: stopping the machine",
+						slog.Int("stall_timeout_ms", run.StallTimeoutMS))
+					j.cancel(fmt.Errorf("%w: no agent output for %s", errJobTimeout, stallTimeout))
+					j.stopMachine()
+					return
+				}
+			}
+		}()
+	}
 	var broken atomic.Bool
-	stdin, stdinW := io.Pipe()
 	go func() {
+		defer close(stdinDone)
 		closed, err := pumpStdin(conn, stdinW, func() []byte { return j.sortieFiles(ctx, m) })
 		if !closed {
 			broken.Store(true)
@@ -1134,12 +1199,20 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 		_ = stdinW.Close()
 	}()
 	var stderr bytes.Buffer
+	var execStdin io.Reader = stdin
+	var execStdout io.Writer = stdio.Writer{C: conn, Type: stdio.Stdout}
+	execStderr := io.MultiWriter(&limited{w: &stderr, n: 64 << 10}, lenient{stdio.Writer{C: conn, Type: stdio.Stderr}})
+	if markActivity != nil {
+		execStdin = activityReader{r: execStdin, onRead: markActivity}
+		execStdout = activityWriter{w: execStdout, onWrite: markActivity}
+		execStderr = activityWriter{w: execStderr, onWrite: markActivity}
+	}
 	j.log.Info("agent starting", slog.String("command", run.Command))
 	code, err := m.Exec(agentCtx, machine.Exec{
 		Argv: append([]string{run.Command}, run.Args...), Env: j.agentEnv(m), Workdir: machine.GuestWorkspace,
-		Stdin:  stdin,
-		Stdout: stdio.Writer{C: conn, Type: stdio.Stdout},
-		Stderr: io.MultiWriter(&limited{w: &stderr, n: 64 << 10}, lenient{stdio.Writer{C: conn, Type: stdio.Stderr}}),
+		Stdin:  execStdin,
+		Stdout: execStdout,
+		Stderr: execStderr,
 	})
 	_ = stdin.Close()
 	if broken.Load() {
@@ -1157,6 +1230,31 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 		}
 	}
 	return code, false, err
+}
+
+type activityWriter struct {
+	w       io.Writer
+	onWrite func()
+}
+
+func (a activityWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		a.onWrite()
+	}
+	return a.w.Write(p)
+}
+
+type activityReader struct {
+	r      io.Reader
+	onRead func()
+}
+
+func (a activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.onRead()
+	}
+	return n, err
 }
 
 // pumpStdin feeds the agent's standard input from the stream's I frames
