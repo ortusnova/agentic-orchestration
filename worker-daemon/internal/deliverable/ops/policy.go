@@ -7,6 +7,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // WorkClass classifies the safety policy tier an ops workflow runs under.
@@ -44,6 +45,7 @@ type PolicyEvaluator interface {
 func DefaultProtectedPaths() []string {
 	return []string{
 		"deploy/environments/metal.yml",
+		"deploy/environments/metal.yaml",
 		"deploy/environments/prod*.yml",
 		"deploy/environments/prod*.yaml",
 		"deploy/environments/*prod*",
@@ -175,7 +177,13 @@ func (e *PathPolicyEvaluator) CheckPaths(ctx context.Context, class WorkClass, p
 
 		var hitRule string
 		for _, rule := range rules {
-			if matchGlob(rule, clean) {
+			ok, merr := matchGlob(rule, clean)
+			if merr != nil {
+				// Fail closed if any protected_paths glob rule is malformed.
+				hitRule = "invalid_rule:" + rule
+				break
+			}
+			if ok {
 				hitRule = rule
 				break
 			}
@@ -214,8 +222,13 @@ func (e *PathPolicyEvaluator) CheckPaths(ctx context.Context, class WorkClass, p
 // sanitizeRepoPath normalizes a repository-relative path and rejects absolute
 // paths, parent-directory traversals, empty paths, and control/NUL bytes.
 func sanitizeRepoPath(raw string) (string, error) {
-	if strings.ContainsRune(raw, '\x00') {
-		return "", errors.New("null byte in path")
+	for _, r := range raw {
+		if r == '\x00' {
+			return "", errors.New("null byte in path")
+		}
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("control character in path")
+		}
 	}
 	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
 	if s == "" {
@@ -256,43 +269,65 @@ func matchesAnyPrefix(clean string, prefixes []string) bool {
 
 // matchGlob matches target against pattern using POSIX path semantics with
 // support for recursive "**" segments (matching zero or more path segments).
-func matchGlob(pattern, target string) bool {
+// It returns an error if any segment contains a malformed path.Match pattern.
+func matchGlob(pattern, target string) (bool, error) {
 	pattern = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/"), "./")
 	target = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(target), "\\", "/"), "./")
 	if pattern == "" || target == "" {
-		return false
+		return false, nil
 	}
 	// Normalize trailing slash on directory prefix patterns like "talos/".
 	if strings.HasSuffix(pattern, "/") {
 		pattern += "**"
 	}
 	patSegs := strings.Split(pattern, "/")
+	// Validate every non-"**" pattern segment up front so malformed rules
+	// always fail closed regardless of whether an earlier segment matched.
+	for _, seg := range patSegs {
+		if seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return false, err
+		}
+	}
 	tgtSegs := strings.Split(target, "/")
-	return matchSegments(patSegs, tgtSegs)
+	return matchSegments(patSegs, tgtSegs), nil
 }
 
 func matchSegments(pat, tgt []string) bool {
-	if len(pat) == 0 {
-		return len(tgt) == 0
-	}
-	if pat[0] == "**" {
-		// Match zero segments (skip "**") or consume one target segment and keep "**".
-		if matchSegments(pat[1:], tgt) {
-			return true
+	// Collapse consecutive "**" segments and match with O(len(pat)*len(tgt)) DP.
+	collapsed := make([]string, 0, len(pat))
+	for _, seg := range pat {
+		if seg == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1] == "**" {
+			continue
 		}
-		if len(tgt) > 0 {
-			return matchSegments(pat, tgt[1:])
+		collapsed = append(collapsed, seg)
+	}
+	m, n := len(collapsed), len(tgt)
+	dp := make([][]bool, m+1)
+	for i := range dp {
+		dp[i] = make([]bool, n+1)
+	}
+	dp[m][n] = true
+	for i := m - 1; i >= 0; i-- {
+		if collapsed[i] == "**" {
+			dp[i][n] = dp[i+1][n]
 		}
-		return false
 	}
-	if len(tgt) == 0 {
-		return false
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if collapsed[i] == "**" {
+				dp[i][j] = dp[i+1][j] || dp[i][j+1]
+				continue
+			}
+			ok, err := path.Match(collapsed[i], tgt[j])
+			if err == nil && ok {
+				dp[i][j] = dp[i+1][j+1]
+			}
+		}
 	}
-	ok, err := path.Match(pat[0], tgt[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchSegments(pat[1:], tgt[1:])
+	return dp[0][0]
 }
 
 // ErrMutatingToolForbidden is returned when a read-only ops-triage workflow
@@ -319,22 +354,46 @@ var (
 // ops-triage: a tool is permitted only if it carries an explicit read-only
 // prefix and contains no mutating verb segment.
 func CheckReadOnlyTool(toolName string) error {
-	name := strings.ToLower(strings.TrimSpace(toolName))
-	if name == "" {
+	trimmed := strings.TrimSpace(toolName)
+	if trimmed == "" {
 		return fmt.Errorf("%w: empty tool name", ErrMutatingToolForbidden)
 	}
-	words := strings.FieldsFunc(name, func(r rune) bool {
-		return r == '_' || r == '-' || r == '.' || r == '/' || r == ':' || r == ' '
-	})
-	for _, w := range words {
+	for _, w := range splitToolWords(trimmed) {
 		if _, bad := mutatingToolWords[w]; bad {
 			return fmt.Errorf("%w: %q", ErrMutatingToolForbidden, toolName)
 		}
 	}
+	name := strings.ToLower(trimmed)
 	for _, prefix := range readOnlyToolPrefixes {
 		if strings.HasPrefix(name, prefix) {
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: %q is not an allowlisted read-only tool", ErrMutatingToolForbidden, toolName)
+}
+
+func splitToolWords(name string) []string {
+	var words []string
+	var cur strings.Builder
+	var prev rune
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, strings.ToLower(cur.String()))
+			cur.Reset()
+		}
+	}
+	for _, r := range name {
+		if r == '_' || r == '-' || r == '.' || r == '/' || r == ':' || r == ' ' {
+			flush()
+			prev = 0
+			continue
+		}
+		if prev != 0 && unicode.IsLower(prev) && unicode.IsUpper(r) {
+			flush()
+		}
+		cur.WriteRune(r)
+		prev = r
+	}
+	flush()
+	return words
 }

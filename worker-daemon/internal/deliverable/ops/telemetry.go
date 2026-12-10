@@ -312,6 +312,9 @@ func (e *OTLPHTTPExporter) RecordSpan(ctx context.Context, span OTLPSpan) {
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
+	if resp.StatusCode >= http.StatusBadRequest && e.Log != nil {
+		e.Log.Warn("ops otlp trace export rejected", slog.Int("status", resp.StatusCode))
+	}
 }
 
 // StepTelemetryObserver implements deliverable.StepObserver so deliverable.Run

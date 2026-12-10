@@ -1156,4 +1156,108 @@ func TestOpsSafetyEdgeCases(t *testing.T) {
 			t.Fatalf("RepairSteps = %d, %v", len(rs), err)
 		}
 	})
+
+	t.Run("ops_repair_preflight_blocks_brief_prod_mutation_and_unknown_work_class", func(t *testing.T) {
+		repairExec := &mockRepairExecutor{}
+		inbox := &mockInbox{}
+		adapter := &Adapter{
+			Policy: DefaultPolicyEvaluator(),
+			Repair: repairExec,
+			Inbox:  inbox,
+		}
+		reg := deliverable.NewRegistry()
+		_ = reg.Register(adapter)
+
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-brief-prod",
+			RunID:        "run-1",
+			Deliverable:  Kind,
+			DeployEnv:    "dev",
+			Input: mustJSON(t, OpsSpec{
+				Workflow:        WorkflowRepair,
+				Repository:      "ortusnova/agentic-orchestration",
+				TargetPaths:     []string{"worker-daemon/internal/flows/forward.go"},
+				VerificationEnv: "dev",
+				EnvMode:         "vm",
+				IncidentBrief: &IncidentBrief{
+					IncidentFingerprint: "inc-prod-from-brief",
+					RecommendedAction: RecommendedAction{
+						Kind:                 ActionProdClusterMutation,
+						RequiresProdMutation: true,
+						Summary:              "Needs direct prod intervention",
+					},
+				},
+			}),
+		}
+		if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrHumanWait) {
+			t.Fatalf("expected ErrHumanWait when attached brief requires prod mutation, got %v", err)
+		}
+		if repairExec.called != 0 || len(inbox.items) != 1 || inbox.items[0].EscalationKind != EscalationProdMutation {
+			t.Fatalf("repair must not run on prod-mutation brief: called=%d inbox=%+v", repairExec.called, inbox.items)
+		}
+
+		wsUnknownClass := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-unknown-class",
+			RunID:        "run-2",
+			Deliverable:  Kind,
+			DeployEnv:    "dev",
+			Input: mustJSON(t, OpsSpec{
+				Workflow:        WorkflowRepair,
+				WorkClass:       WorkClass("custom-unsafe"),
+				Repository:      "ortusnova/agentic-orchestration",
+				VerificationEnv: "dev",
+				EnvMode:         "vm",
+			}),
+		}
+		if _, err := deliverable.Run(context.Background(), reg, wsUnknownClass, nil); !errors.Is(err, deliverable.ErrHumanWait) {
+			t.Fatalf("expected ErrHumanWait for unknown work_class, got %v", err)
+		}
+		if repairExec.called != 0 {
+			t.Fatalf("repair must not run for unknown work_class, called=%d", repairExec.called)
+		}
+	})
+
+	t.Run("ops_triage_escalates_non_dev_verification_env_to_inbox", func(t *testing.T) {
+		oo, cl := sampleObservabilityEvidence()
+		spawner := &mockSpawner{}
+		inbox := &mockInbox{}
+		adapter := &Adapter{
+			OpenObserve: oo,
+			Cluster:     cl,
+			Policy:      DefaultPolicyEvaluator(),
+			Spawner:     spawner,
+			Inbox:       inbox,
+		}
+		reg := deliverable.NewRegistry()
+		_ = reg.Register(adapter)
+
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-triage-prod-verify",
+			RunID:        "run-1",
+			Deliverable:  Kind,
+			DeployEnv:    "prod",
+			Input: mustJSON(t, OpsSpec{
+				Workflow:        WorkflowTriage,
+				EventKind:       EventAlertFired,
+				Repository:      "ortusnova/agentic-orchestration",
+				VerificationEnv: "prod",
+				Alert:           &AlertInput{AlertName: "WorkerFlowProxy5xx", Service: "worker-daemon", Namespace: "factory"},
+			}),
+		}
+		if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrHumanWait) {
+			t.Fatalf("expected ErrHumanWait for prod verification_env in triage, got %v", err)
+		}
+		if len(spawner.reqs) != 0 || len(inbox.items) != 1 || inbox.items[0].EscalationKind != EscalationProdMutation {
+			t.Fatalf("expected prod_mutation inbox escalation with zero spawns: spawns=%d inbox=%+v", len(spawner.reqs), inbox.items)
+		}
+	})
+
+	t.Run("repair_branch_name_sanitizes_crafted_fingerprint", func(t *testing.T) {
+		for _, fp := range []string{"--evil..fp.lock", "..", "inc/a..b"} {
+			branch := repairBranchName(OpsSpec{IncidentFingerprint: fp})
+			if !validBranchName(branch) {
+				t.Fatalf("repairBranchName(%q) = %q is not a valid git branch name", fp, branch)
+			}
+		}
+	})
 }

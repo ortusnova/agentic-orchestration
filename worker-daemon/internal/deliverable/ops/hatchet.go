@@ -108,9 +108,16 @@ func ensureWorkflowField(raw json.RawMessage, workflow string) (json.RawMessage,
 	if obj == nil {
 		obj = map[string]any{}
 	}
-	if cur, ok := obj["workflow"].(string); !ok || cur == "" {
-		obj["workflow"] = workflow
+	if rawWF, exists := obj["workflow"]; exists && rawWF != nil {
+		cur, ok := rawWF.(string)
+		if !ok {
+			return nil, fmt.Errorf("ops: workflow input field must be a string, got %T", rawWF)
+		}
+		if cur != "" && cur != workflow {
+			return nil, fmt.Errorf("%w: step requires workflow %q, got %q", deliverable.ErrNotAuthorized, workflow, cur)
+		}
 	}
+	obj["workflow"] = workflow
 	return json.Marshal(obj)
 }
 
@@ -146,14 +153,14 @@ func TriageWorkflowDefinition() *v1.CreateWorkflowVersionRequest {
 			{
 				ReadableId: deliverable.StepVerifyGate,
 				Action:     hatchet.Action(WorkflowTriage, deliverable.StepVerifyGate),
-				Parents:    []string{deliverable.StepExecuteSession},
+				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
 				Timeout:    "5m",
 				IsDurable:  true,
 			},
 			{
 				ReadableId: deliverable.StepShipDeliverable,
 				Action:     hatchet.Action(WorkflowTriage, deliverable.StepShipDeliverable),
-				Parents:    []string{deliverable.StepVerifyGate},
+				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
 				Timeout:    "5m",
 			},
 		},
@@ -192,14 +199,14 @@ func RepairWorkflowDefinition() *v1.CreateWorkflowVersionRequest {
 			{
 				ReadableId: deliverable.StepVerifyGate,
 				Action:     hatchet.Action(WorkflowRepair, deliverable.StepVerifyGate),
-				Parents:    []string{deliverable.StepExecuteSession},
+				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
 				Timeout:    "15m",
 				IsDurable:  true,
 			},
 			{
 				ReadableId: deliverable.StepShipDeliverable,
 				Action:     hatchet.Action(WorkflowRepair, deliverable.StepShipDeliverable),
-				Parents:    []string{deliverable.StepVerifyGate},
+				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
 				Timeout:    "5m",
 			},
 		},

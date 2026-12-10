@@ -100,6 +100,140 @@ func (c *ReadOnlyMCPClient) Call(ctx context.Context, tool string, args any) (js
 	return c.Caller.CallTool(ctx, c.Server, tool, args)
 }
 
+// Canonical MCP server identifiers consumed by read-only ops-triage.
+const (
+	MCPServerOpenObserveRO = "openobserve-ro"
+	MCPServerClusterRO     = "cluster-ro"
+)
+
+// OpenObserveMCPClient implements OpenObserveRO over a ReadOnlyMCPClient
+// targeting the "openobserve-ro" MCP server.
+type OpenObserveMCPClient struct {
+	Client *ReadOnlyMCPClient
+}
+
+// NewOpenObserveMCPClient constructs a read-only OpenObserveRO client backed
+// by caller and gated through CheckReadOnlyTool.
+func NewOpenObserveMCPClient(caller MCPToolCaller) *OpenObserveMCPClient {
+	return &OpenObserveMCPClient{
+		Client: &ReadOnlyMCPClient{Server: MCPServerOpenObserveRO, Caller: caller},
+	}
+}
+
+// QueryAlerts invokes query_alerts on openobserve-ro.
+func (c *OpenObserveMCPClient) QueryAlerts(ctx context.Context, q AlertQuery) ([]AlertRecord, error) {
+	if c == nil || c.Client == nil {
+		return nil, errors.New("ops: openobserve-ro MCP client is not configured")
+	}
+	raw, err := c.Client.Call(ctx, "query_alerts", q)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMCPList[AlertRecord](raw, "alerts", "items")
+}
+
+// QueryLogs invokes query_logs on openobserve-ro.
+func (c *OpenObserveMCPClient) QueryLogs(ctx context.Context, q LogQuery) ([]LogEntry, error) {
+	if c == nil || c.Client == nil {
+		return nil, errors.New("ops: openobserve-ro MCP client is not configured")
+	}
+	raw, err := c.Client.Call(ctx, "query_logs", q)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMCPList[LogEntry](raw, "logs", "hits", "items")
+}
+
+// QueryTraces invokes query_traces on openobserve-ro.
+func (c *OpenObserveMCPClient) QueryTraces(ctx context.Context, q TraceQuery) ([]TraceSpan, error) {
+	if c == nil || c.Client == nil {
+		return nil, errors.New("ops: openobserve-ro MCP client is not configured")
+	}
+	raw, err := c.Client.Call(ctx, "query_traces", q)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMCPList[TraceSpan](raw, "traces", "spans", "items")
+}
+
+// ClusterROMCPClient implements ClusterRO over a ReadOnlyMCPClient targeting
+// the "cluster-ro" MCP server.
+type ClusterROMCPClient struct {
+	Client *ReadOnlyMCPClient
+}
+
+// NewClusterROMCPClient constructs a read-only ClusterRO client backed by
+// caller and gated through CheckReadOnlyTool.
+func NewClusterROMCPClient(caller MCPToolCaller) *ClusterROMCPClient {
+	return &ClusterROMCPClient{
+		Client: &ReadOnlyMCPClient{Server: MCPServerClusterRO, Caller: caller},
+	}
+}
+
+// ListPodEvents invokes list_pod_events on cluster-ro.
+func (c *ClusterROMCPClient) ListPodEvents(ctx context.Context, q ClusterQuery) ([]PodEvent, error) {
+	if c == nil || c.Client == nil {
+		return nil, errors.New("ops: cluster-ro MCP client is not configured")
+	}
+	raw, err := c.Client.Call(ctx, "list_pod_events", q)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMCPList[PodEvent](raw, "pod_events", "events", "items")
+}
+
+// ListFluxEvents invokes list_flux_events on cluster-ro.
+func (c *ClusterROMCPClient) ListFluxEvents(ctx context.Context, q ClusterQuery) ([]FluxEvent, error) {
+	if c == nil || c.Client == nil {
+		return nil, errors.New("ops: cluster-ro MCP client is not configured")
+	}
+	raw, err := c.Client.Call(ctx, "list_flux_events", q)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMCPList[FluxEvent](raw, "flux_events", "events", "items")
+}
+
+// RecentCommits invokes get_recent_commits on cluster-ro.
+func (c *ClusterROMCPClient) RecentCommits(ctx context.Context, q CommitQuery) ([]CommitRef, error) {
+	if c == nil || c.Client == nil {
+		return nil, errors.New("ops: cluster-ro MCP client is not configured")
+	}
+	raw, err := c.Client.Call(ctx, "get_recent_commits", q)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMCPList[CommitRef](raw, "commits", "recent_commits", "items")
+}
+
+func decodeMCPList[T any](raw json.RawMessage, keys ...string) ([]T, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var out []T
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, fmt.Errorf("ops: decode MCP array payload: %w", err)
+		}
+		return out, nil
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("ops: decode MCP object payload: %w", err)
+	}
+	for _, k := range keys {
+		if field, ok := env[k]; ok {
+			var out []T
+			if err := json.Unmarshal(field, &out); err != nil {
+				return nil, fmt.Errorf("ops: decode MCP field %q: %w", k, err)
+			}
+			return out, nil
+		}
+	}
+	return nil, nil
+}
+
 // SpawnWorkstreamRequest is the bounded child workstream request sent to
 // spawn_workstream when ops-triage triggers a dev/VM-verified ops-repair run.
 type SpawnWorkstreamRequest struct {

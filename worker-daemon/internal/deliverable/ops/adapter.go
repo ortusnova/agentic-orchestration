@@ -134,9 +134,12 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 	brief := a.briefFromRepairSpec(ws, spec, dryRun)
 	plan := a.planFromRepairSpec(spec, brief, verifyEnv, envMode)
 
-	if spec.RequiresProdMutation || spec.AllowClusterMutation || workClass == WorkClassProdMutation || strings.EqualFold(verifyEnv, "prod") {
+	if spec.RequiresProdMutation || spec.AllowClusterMutation || workClass == WorkClassProdMutation ||
+		plan.RequiresProdMutation || plan.ActionKind == ActionProdClusterMutation ||
+		brief.RecommendedAction.RequiresProdMutation || brief.RecommendedAction.Kind == ActionProdClusterMutation ||
+		strings.EqualFold(verifyEnv, "prod") || strings.EqualFold(plan.VerificationEnv, "prod") {
 		reason := "ops-repair cannot execute direct production cluster mutation or prod verification; escalating fail-closed to human inbox"
-		_, escErr := a.deliverEscalation(ctx, ws, spec, workClass, brief, plan, EscalationProdMutation, reason, nil, []string{"requires_prod_mutation"}, dryRun)
+		_, escErr := a.deliverEscalation(ctx, ws, spec, WorkClassProdMutation, brief, plan, EscalationProdMutation, reason, candidateRepairPaths(spec), []string{"requires_prod_mutation"}, dryRun)
 		if escErr != nil {
 			return deliverable.Workspace{}, fmt.Errorf("ops: deliver prod-mutation escalation: %w", escErr)
 		}
@@ -145,6 +148,21 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 			StrAttr(AttrOpsWorkClass, string(workClass)),
 			BoolAttr(AttrOpsEscalated, true),
 			StrAttr(AttrOpsEscalationKind, string(EscalationProdMutation)),
+			BoolAttr(AttrOpsDryRun, dryRun),
+		)
+		return deliverable.Workspace{}, waitErr
+	}
+	if workClass != WorkClassOpsRepair {
+		reason := fmt.Sprintf("ops-repair requires work_class=%q, got %q (fail-closed)", WorkClassOpsRepair, workClass)
+		_, escErr := a.deliverEscalation(ctx, ws, spec, workClass, brief, plan, EscalationPolicyError, reason, candidateRepairPaths(spec), []string{"work_class:invalid"}, dryRun)
+		if escErr != nil {
+			return deliverable.Workspace{}, fmt.Errorf("ops: deliver invalid-work-class escalation: %w", escErr)
+		}
+		waitErr := fmt.Errorf("%w: %s", deliverable.ErrHumanWait, reason)
+		a.recordSpan(ctx, ws, spec, "ops.repair.prepare_workspace", started, waitErr,
+			StrAttr(AttrOpsWorkClass, string(workClass)),
+			BoolAttr(AttrOpsEscalated, true),
+			StrAttr(AttrOpsEscalationKind, string(EscalationPolicyError)),
 			BoolAttr(AttrOpsDryRun, dryRun),
 		)
 		return deliverable.Workspace{}, waitErr
@@ -244,12 +262,16 @@ func (a *Adapter) executeTriageSession(ctx context.Context, ws deliverable.Works
 	if spec.LookbackMinutes > 0 {
 		lookback = time.Duration(spec.LookbackMinutes) * time.Minute
 	}
-	var service, namespace, cluster, alertName string
+	var service, namespace, cluster, alertName, logQuery string
 	if spec.Alert != nil {
 		service = spec.Alert.Service
 		namespace = spec.Alert.Namespace
 		cluster = spec.Alert.Cluster
 		alertName = spec.Alert.AlertName
+		logQuery = firstNonEmpty(spec.Alert.Summary, spec.Alert.Message)
+	} else if spec.CI != nil {
+		alertName = firstNonEmpty(spec.CI.JobName, spec.CI.WorkflowName)
+		logQuery = firstNonEmpty(spec.CI.FailureSummary, spec.CI.JobName, spec.CI.WorkflowName)
 	}
 
 	alerts, err := a.OpenObserve.QueryAlerts(ctx, AlertQuery{
@@ -268,6 +290,7 @@ func (a *Adapter) executeTriageSession(ctx context.Context, ws deliverable.Works
 	logs, err := a.OpenObserve.QueryLogs(ctx, LogQuery{
 		Service:      service,
 		Namespace:    namespace,
+		Query:        logQuery,
 		WorkstreamID: ws.WorkstreamID,
 		Lookback:     lookback,
 		Limit:        100,
@@ -583,9 +606,17 @@ func (a *Adapter) verifyTriageGate(ctx context.Context, ws deliverable.Workstrea
 		"dry_run":              strconv.FormatBool(dryRun),
 	}
 
-	// Safety rail 1: direct prod cluster mutation escalates fail-closed.
-	if brief.RecommendedAction.RequiresProdMutation || plan.RequiresProdMutation || brief.RecommendedAction.Kind == ActionProdClusterMutation || spec.RequiresProdMutation {
+	// Safety rail 1: direct prod cluster mutation or prod verification env escalates fail-closed.
+	verifyEnv := firstNonEmpty(brief.RecommendedAction.VerificationEnv, plan.VerificationEnv, a.verificationEnv(spec))
+	envMode := firstNonEmpty(brief.RecommendedAction.EnvMode, plan.EnvMode, a.envMode(spec))
+	if brief.RecommendedAction.RequiresProdMutation || plan.RequiresProdMutation ||
+		brief.RecommendedAction.Kind == ActionProdClusterMutation || plan.ActionKind == ActionProdClusterMutation ||
+		spec.RequiresProdMutation || strings.EqualFold(verifyEnv, "prod") {
 		reason := "remediation requires direct production cluster mutation; escalating fail-closed to operator inbox"
+		if strings.EqualFold(verifyEnv, "prod") && !brief.RecommendedAction.RequiresProdMutation && !plan.RequiresProdMutation &&
+			brief.RecommendedAction.Kind != ActionProdClusterMutation && plan.ActionKind != ActionProdClusterMutation && !spec.RequiresProdMutation {
+			reason = "ops-repair verification_env must never be prod; escalating fail-closed to operator inbox"
+		}
 		receipt, escErr := a.deliverEscalation(ctx, ws, spec, WorkClassProdMutation, brief, plan, EscalationProdMutation, reason, targetPaths, []string{"requires_prod_mutation"}, dryRun)
 		if escErr != nil {
 			return deliverable.GateResult{}, fmt.Errorf("ops: deliver prod-mutation escalation: %w", escErr)
@@ -639,11 +670,40 @@ func (a *Adapter) verifyTriageGate(ctx context.Context, ws deliverable.Workstrea
 		}
 	}
 
-	// Safety rail 3: manual investigation or low-confidence diagnoses pause for operator review.
-	if brief.RecommendedAction.Kind == ActionManualInvestigation || ((brief.RecommendedAction.Kind == ActionCodeFix || brief.RecommendedAction.Kind == ActionManifestFix) && brief.Confidence < a.minRepairConfidence()) {
+	// Safety rail 2b: autonomous code/manifest remediation must target dev/ENV=vm.
+	if (brief.RecommendedAction.Kind == ActionCodeFix || brief.RecommendedAction.Kind == ActionManifestFix) &&
+		(!strings.EqualFold(verifyEnv, "dev") || !strings.EqualFold(envMode, "vm")) {
+		reason := fmt.Sprintf("ops-repair requires dev/ENV=vm verification target, got env=%q mode=%q; escalating fail-closed", verifyEnv, envMode)
+		receipt, escErr := a.deliverEscalation(ctx, ws, spec, WorkClassOpsRepair, brief, plan, EscalationInvalidVerify, reason, targetPaths, []string{"invalid_verification_env"}, dryRun)
+		if escErr != nil {
+			return deliverable.GateResult{}, fmt.Errorf("ops: deliver invalid-verify-env escalation: %w", escErr)
+		}
+		evidence["escalation_kind"] = string(EscalationInvalidVerify)
+		evidence["inbox_item_id"] = receipt.ItemID
+		a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, nil,
+			BoolAttr(AttrOpsEscalated, true),
+			StrAttr(AttrOpsEscalationKind, string(EscalationInvalidVerify)),
+			BoolAttr(AttrOpsDryRun, dryRun),
+		)
+		return deliverable.GateResult{
+			Passed:        false,
+			NeedsHuman:    true,
+			GateName:      "ops-safety-gate",
+			VerdictReason: reason,
+			Evidence:      evidence,
+		}, nil
+	}
+
+	// Safety rail 3: manual investigation, unknown action kinds, or low-confidence diagnoses pause for operator review.
+	unknownAction := brief.RecommendedAction.Kind != ActionCodeFix &&
+		brief.RecommendedAction.Kind != ActionManifestFix &&
+		brief.RecommendedAction.Kind != ActionNoOp
+	if brief.RecommendedAction.Kind == ActionManualInvestigation || unknownAction || ((brief.RecommendedAction.Kind == ActionCodeFix || brief.RecommendedAction.Kind == ActionManifestFix) && brief.Confidence < a.minRepairConfidence()) {
 		escKind := EscalationHumanRequired
 		reason := "incident requires human investigation before spawning remediation"
-		if brief.RecommendedAction.Kind != ActionManualInvestigation {
+		if unknownAction && brief.RecommendedAction.Kind != ActionManualInvestigation {
+			reason = fmt.Sprintf("unsupported recommended action %q requires human review (fail-closed)", brief.RecommendedAction.Kind)
+		} else if brief.RecommendedAction.Kind != ActionManualInvestigation {
 			escKind = EscalationLowConfidence
 			reason = fmt.Sprintf("triage confidence %.2f is below autonomous repair threshold %.2f", brief.Confidence, a.minRepairConfidence())
 		}
@@ -695,7 +755,7 @@ func (a *Adapter) verifyRepairGate(ctx context.Context, ws deliverable.Workstrea
 	if plan.Summary == "" {
 		plan = a.planFromRepairSpec(spec, brief, verifyEnv, envMode)
 	}
-	allPaths := uniqueSortedStrings(append(slices.Clone(candidateRepairPaths(spec)), out.ChangedPaths...))
+	allPaths := uniqueSortedStrings(append(append(slices.Clone(candidateRepairPaths(spec)), out.ChangedPaths...), out.Plan.TargetPaths...))
 	evidence := map[string]string{
 		"workflow":             WorkflowRepair,
 		"incident_fingerprint": spec.IncidentFingerprint,
@@ -709,7 +769,9 @@ func (a *Adapter) verifyRepairGate(ctx context.Context, ws deliverable.Workstrea
 	}
 
 	// Safety rail 1: prod mutation or prod verification env escalates fail-closed.
-	if out.RequiresProdMutation || plan.RequiresProdMutation || spec.RequiresProdMutation || spec.AllowClusterMutation || strings.EqualFold(verifyEnv, "prod") {
+	if out.RequiresProdMutation || plan.RequiresProdMutation || plan.ActionKind == ActionProdClusterMutation ||
+		spec.RequiresProdMutation || spec.AllowClusterMutation || workClass == WorkClassProdMutation ||
+		strings.EqualFold(verifyEnv, "prod") || strings.EqualFold(plan.VerificationEnv, "prod") {
 		reason := "ops-repair determined remediation requires direct production cluster mutation; escalating fail-closed to operator inbox"
 		receipt, escErr := a.deliverEscalation(ctx, ws, spec, WorkClassProdMutation, brief, plan, EscalationProdMutation, reason, allPaths, []string{"requires_prod_mutation"}, dryRun)
 		if escErr != nil {
@@ -720,6 +782,27 @@ func (a *Adapter) verifyRepairGate(ctx context.Context, ws deliverable.Workstrea
 		a.recordSpan(ctx, ws, spec, "ops.repair.verify_gate", started, nil,
 			BoolAttr(AttrOpsEscalated, true),
 			StrAttr(AttrOpsEscalationKind, string(EscalationProdMutation)),
+			BoolAttr(AttrOpsDryRun, dryRun),
+		)
+		return deliverable.GateResult{
+			Passed:        false,
+			NeedsHuman:    true,
+			GateName:      "ops-safety-gate",
+			VerdictReason: reason,
+			Evidence:      evidence,
+		}, nil
+	}
+	if !strings.EqualFold(verifyEnv, "dev") || !strings.EqualFold(envMode, "vm") {
+		reason := fmt.Sprintf("ops-repair requires dev/ENV=vm verification target, got env=%q mode=%q; escalating fail-closed", verifyEnv, envMode)
+		receipt, escErr := a.deliverEscalation(ctx, ws, spec, workClass, brief, plan, EscalationInvalidVerify, reason, allPaths, []string{"invalid_verification_env"}, dryRun)
+		if escErr != nil {
+			return deliverable.GateResult{}, fmt.Errorf("ops: deliver invalid-verify-env escalation: %w", escErr)
+		}
+		evidence["escalation_kind"] = string(EscalationInvalidVerify)
+		evidence["inbox_item_id"] = receipt.ItemID
+		a.recordSpan(ctx, ws, spec, "ops.repair.verify_gate", started, nil,
+			BoolAttr(AttrOpsEscalated, true),
+			StrAttr(AttrOpsEscalationKind, string(EscalationInvalidVerify)),
 			BoolAttr(AttrOpsDryRun, dryRun),
 		)
 		return deliverable.GateResult{
@@ -836,7 +919,8 @@ func (a *Adapter) shipTriage(ctx context.Context, ws deliverable.WorkstreamConte
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}
-	if brief.RecommendedAction.RequiresProdMutation || brief.ProposedPlan.RequiresProdMutation || brief.RecommendedAction.Kind == ActionProdClusterMutation {
+	if brief.RecommendedAction.RequiresProdMutation || brief.ProposedPlan.RequiresProdMutation ||
+		brief.RecommendedAction.Kind == ActionProdClusterMutation || brief.ProposedPlan.ActionKind == ActionProdClusterMutation {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: refusing to ship prod-mutation incident without human approval", deliverable.ErrHumanWait)
 	}
 	markdown := firstNonEmpty(session.Metadata["brief_markdown"], brief.RenderMarkdown())
@@ -916,12 +1000,15 @@ func (a *Adapter) shipTriage(ctx context.Context, ws deliverable.WorkstreamConte
 		return deliverable.ShipResult{}, fmt.Errorf("ops: invalid target repository %q for ops-repair spawn", repo)
 	}
 	baseBranch := firstNonEmpty(brief.RecommendedAction.TargetBaseBranch, brief.ProposedPlan.BaseBranch, spec.BaseBranch, "main")
-	verifyEnv := a.verificationEnv(spec)
+	verifyEnv := firstNonEmpty(brief.RecommendedAction.VerificationEnv, brief.ProposedPlan.VerificationEnv, a.verificationEnv(spec))
+	envMode := firstNonEmpty(brief.RecommendedAction.EnvMode, brief.ProposedPlan.EnvMode, a.envMode(spec))
 	if strings.EqualFold(verifyEnv, "prod") {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: ops-repair verification_env must never be prod", deliverable.ErrHumanWait)
 	}
-	envMode := a.envMode(spec)
-	branch := fmt.Sprintf("ops-repair/%s", safeName(brief.IncidentFingerprint))
+	if !strings.EqualFold(verifyEnv, "dev") || !strings.EqualFold(envMode, "vm") {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: ops-repair requires dev/ENV=vm verification target, got env=%q mode=%q", deliverable.ErrHumanWait, verifyEnv, envMode)
+	}
+	branch := repairBranchName(OpsSpec{IncidentFingerprint: brief.IncidentFingerprint})
 
 	spawnReq := SpawnWorkstreamRequest{
 		ParentWorkstreamID:  ws.WorkstreamID,
@@ -954,7 +1041,9 @@ func (a *Adapter) shipTriage(ctx context.Context, ws deliverable.WorkstreamConte
 		return deliverable.ShipResult{}, fmt.Errorf("ops: spawn_workstream: %w", err)
 	}
 	if a.Briefs != nil && spawned.WorkstreamID != "" {
-		_ = a.Briefs.MarkRepairSpawned(ctx, brief.IncidentFingerprint, spawned.WorkstreamID)
+		if merr := a.Briefs.MarkRepairSpawned(ctx, brief.IncidentFingerprint, spawned.WorkstreamID); merr != nil && a.Log != nil {
+			a.Log.Warn("ops failed to mark repair workstream spawned", slog.String("incident_fingerprint", brief.IncidentFingerprint), slog.String("error", merr.Error()))
+		}
 	}
 	a.recordSpan(ctx, ws, spec, "ops.triage.ship_deliverable", started, nil,
 		BoolAttr(AttrOpsDryRun, false),
@@ -987,8 +1076,8 @@ func (a *Adapter) shipRepair(ctx context.Context, ws deliverable.WorkstreamConte
 	if workClass == "" {
 		workClass = WorkClassOpsRepair
 	}
-	allPaths := uniqueSortedStrings(append(slices.Clone(candidateRepairPaths(spec)), out.ChangedPaths...))
-	if out.RequiresProdMutation || out.Plan.RequiresProdMutation || spec.RequiresProdMutation {
+	allPaths := uniqueSortedStrings(append(append(slices.Clone(candidateRepairPaths(spec)), out.ChangedPaths...), out.Plan.TargetPaths...))
+	if out.RequiresProdMutation || out.Plan.RequiresProdMutation || out.Plan.ActionKind == ActionProdClusterMutation || spec.RequiresProdMutation || workClass == WorkClassProdMutation {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: refusing to ship prod-mutation repair", deliverable.ErrHumanWait)
 	}
 	// Defense-in-depth policy re-check before calling SCMClient.
@@ -1030,6 +1119,9 @@ func (a *Adapter) shipRepair(ctx context.Context, ws deliverable.WorkstreamConte
 
 	brief := a.briefFromRepairSpec(ws, spec, dryRun)
 	branch := firstNonEmpty(out.Branch, repairBranchName(spec))
+	if !validBranchName(branch) {
+		return deliverable.ShipResult{}, fmt.Errorf("ops: invalid repair branch %q", branch)
+	}
 	prBody := renderRepairPRBody(ws, spec, brief, out, gate)
 	prTitle := fmt.Sprintf("fix(ops): remediate %s", firstNonEmpty(brief.Trigger.AlertName, spec.IncidentFingerprint))
 
@@ -1336,7 +1428,17 @@ func repairBranchName(spec OpsSpec) string {
 	if spec.Branch != "" {
 		return spec.Branch
 	}
-	return "ops-repair/" + safeName(spec.IncidentFingerprint)
+	suffix := safeName(spec.IncidentFingerprint)
+	for strings.Contains(suffix, "..") {
+		suffix = strings.ReplaceAll(suffix, "..", "_")
+	}
+	suffix = strings.TrimLeft(suffix, "-")
+	suffix = strings.TrimSuffix(suffix, ".lock")
+	suffix = strings.Trim(suffix, ".")
+	if suffix == "" || !validBranchName("ops-repair/"+suffix) {
+		suffix = "incident"
+	}
+	return "ops-repair/" + suffix
 }
 
 func decodeBriefFromSession(session deliverable.SessionResult) (IncidentBrief, error) {

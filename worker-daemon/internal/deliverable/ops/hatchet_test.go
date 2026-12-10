@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 
@@ -46,6 +47,12 @@ func TestHatchetWorkflowDefinitionsAndRegistration(t *testing.T) {
 	if len(triage.GetTasks()) != 4 || !triage.GetTasks()[2].GetIsDurable() {
 		t.Fatalf("ops-triage must have 4 lifecycle tasks with durable verify_gate: %+v", triage.GetTasks())
 	}
+	if !slices.Equal(triage.GetTasks()[2].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
+		t.Fatalf("ops-triage verify_gate parents = %v, want [prepare_workspace execute_session]", triage.GetTasks()[2].GetParents())
+	}
+	if !slices.Equal(triage.GetTasks()[3].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
+		t.Fatalf("ops-triage ship_deliverable parents = %v, want [prepare_workspace execute_session verify_gate]", triage.GetTasks()[3].GetParents())
+	}
 
 	repair := admin.workflows[1]
 	if repair.GetName() != WorkflowRepair {
@@ -56,6 +63,82 @@ func TestHatchetWorkflowDefinitionsAndRegistration(t *testing.T) {
 	}
 	if len(repair.GetTasks()) != 4 || !repair.GetTasks()[2].GetIsDurable() {
 		t.Fatalf("ops-repair must have 4 lifecycle tasks with durable verify_gate: %+v", repair.GetTasks())
+	}
+	if !slices.Equal(repair.GetTasks()[2].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
+		t.Fatalf("ops-repair verify_gate parents = %v, want [prepare_workspace execute_session]", repair.GetTasks()[2].GetParents())
+	}
+	if !slices.Equal(repair.GetTasks()[3].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
+		t.Fatalf("ops-repair ship_deliverable parents = %v, want [prepare_workspace execute_session verify_gate]", repair.GetTasks()[3].GetParents())
+	}
+}
+
+func TestHatchetStepsEnforceWorkflowIsolationAndHumanWait(t *testing.T) {
+	deliverables := deliverable.NewRegistry()
+	inbox := &mockInbox{}
+	oo, cl := sampleObservabilityEvidence()
+	if err := deliverables.Register(&Adapter{
+		OpenObserve: oo,
+		Cluster:     cl,
+		Policy:      DefaultPolicyEvaluator(),
+		Inbox:       inbox,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opsSteps, err := Steps(deliverables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepReg := hatchet.NewRegistry()
+	if err := stepReg.Register(opsSteps...); err != nil {
+		t.Fatal(err)
+	}
+
+	// Crafted ops-repair payload sent to read-only ops-triage step must be rejected.
+	triagePrepare, ok := stepReg.Get(hatchet.Action(WorkflowTriage, deliverable.StepPrepareWorkspace))
+	if !ok {
+		t.Fatal("missing ops-triage:prepare_workspace step")
+	}
+	_, err = triagePrepare.Run(context.Background(), hatchet.StepInput{
+		WorkerID:      "taichi-prod",
+		WorkflowRunID: "run-spoof-1",
+		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-spoof-1", DeployEnv: "prod"},
+		Payload: map[string]any{
+			"input": map[string]any{
+				"workflow":   WorkflowRepair,
+				"repository": "ortusnova/agentic-orchestration",
+			},
+		},
+	})
+	if !errors.Is(err, deliverable.ErrNotAuthorized) {
+		t.Fatalf("workflow spoofing on ops-triage step must return ErrNotAuthorized, got %v", err)
+	}
+
+	// Protected-path ops-repair preflight through Hatchet step pauses on ErrHumanWait (non-retryable).
+	repairPrepare, ok := stepReg.Get(hatchet.Action(WorkflowRepair, deliverable.StepPrepareWorkspace))
+	if !ok {
+		t.Fatal("missing ops-repair:prepare_workspace step")
+	}
+	_, err = repairPrepare.Run(context.Background(), hatchet.StepInput{
+		WorkerID:      "taichi-dev",
+		WorkflowRunID: "run-prot-1",
+		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-prot-1", DeployEnv: "dev"},
+		Payload: map[string]any{
+			"input": map[string]any{
+				"repository":       "ortusnova/agentic-orchestration",
+				"target_paths":     []string{"deploy/environments/metal.yml"},
+				"verification_env": "dev",
+				"env_mode":         "vm",
+			},
+		},
+	})
+	if !errors.Is(err, deliverable.ErrHumanWait) {
+		t.Fatalf("protected path on ops-repair:prepare_workspace must return ErrHumanWait, got %v", err)
+	}
+	if kind := hatchet.Classify(err); kind != hatchet.ErrorKindHumanWait || !hatchet.ShouldNotRetry(kind) {
+		t.Fatalf("hatchet classification = %q (shouldNotRetry=%t), want human_wait/true", kind, hatchet.ShouldNotRetry(kind))
+	}
+	if len(inbox.items) != 1 || inbox.items[0].EscalationKind != EscalationProtectedPaths {
+		t.Fatalf("expected protected_paths inbox escalation, got %+v", inbox.items)
 	}
 }
 

@@ -30,6 +30,7 @@ func TestPathPolicyEvaluatorProtectedPaths(t *testing.T) {
 
 	protectedCases := []string{
 		"deploy/environments/metal.yml",
+		"deploy/environments/metal.yaml",
 		"deploy/environments/prod.yml",
 		"deploy/environments/prod-us.yaml",
 		"talos/controlplane.yaml",
@@ -74,6 +75,9 @@ func TestPathPolicyEvaluatorProtectedPaths(t *testing.T) {
 			"/etc/shadow",
 			"C:/Windows/System32/drivers/etc/hosts",
 			"foo\x00bar.go",
+			"foo\nbar.go",
+			"foo\rbar.go",
+			"foo\x1fbar.go",
 			"",
 		}
 		for _, bp := range badPaths {
@@ -84,6 +88,17 @@ func TestPathPolicyEvaluatorProtectedPaths(t *testing.T) {
 			if res.Allowed {
 				t.Fatalf("expected invalid path %q to be blocked fail-closed", bp)
 			}
+		}
+	})
+
+	t.Run("malformed_protected_paths_glob_fails_closed", func(t *testing.T) {
+		badEval := DefaultPolicyEvaluator("deploy/[unclosed/**")
+		res, err := badEval.CheckPaths(ctx, WorkClassOpsRepair, []string{"worker-daemon/internal/flows/forward.go"})
+		if err != nil {
+			t.Fatalf("CheckPaths error: %v", err)
+		}
+		if res.Allowed {
+			t.Fatalf("malformed protected_paths rule must fail closed, got %+v", res)
 		}
 	})
 
@@ -148,6 +163,8 @@ func TestCheckReadOnlyToolAndMCPClient(t *testing.T) {
 		"delete_pod",
 		"flux_reconcile",
 		"get_and_delete",
+		"get_deletePod",
+		"list_applyManifest",
 		"scale_replicas",
 		"exec_command",
 		"restart_pod",
@@ -176,5 +193,69 @@ func TestCheckReadOnlyToolAndMCPClient(t *testing.T) {
 	}
 	if caller.called != 1 {
 		t.Fatalf("expected 1 read-only call, got %d", caller.called)
+	}
+}
+
+type recordingMCPCaller struct {
+	calls     []string
+	responses map[string]json.RawMessage
+}
+
+func (r *recordingMCPCaller) CallTool(_ context.Context, server, tool string, _ any) (json.RawMessage, error) {
+	r.calls = append(r.calls, server+":"+tool)
+	return r.responses[server+":"+tool], nil
+}
+
+func TestReadOnlyMCPAdaptersForOpenObserveAndCluster(t *testing.T) {
+	caller := &recordingMCPCaller{
+		responses: map[string]json.RawMessage{
+			"openobserve-ro:query_alerts":   json.RawMessage(`{"alerts":[{"name":"High5xx","service":"api","namespace":"factory"}]}`),
+			"openobserve-ro:query_logs":     json.RawMessage(`[{"level":"ERROR","service":"api","message":"boom"}]`),
+			"openobserve-ro:query_traces":   json.RawMessage(`{"spans":[{"trace_id":"t1","span_id":"s1","service":"api","status":"error"}]}`),
+			"cluster-ro:list_pod_events":    json.RawMessage(`{"pod_events":[{"namespace":"factory","pod":"api-1","reason":"BackOff","message":"crash"}]}`),
+			"cluster-ro:list_flux_events":   json.RawMessage(`[{"namespace":"flux-system","kind":"Kustomization","name":"api","reason":"Ready","ready":true}]`),
+			"cluster-ro:get_recent_commits": json.RawMessage(`{"commits":[{"sha":"abc1234","subject":"fix: bug","files":["worker-daemon/internal/flows/forward.go"]}]}`),
+		},
+	}
+
+	oo := NewOpenObserveMCPClient(caller)
+	cl := NewClusterROMCPClient(caller)
+	ctx := context.Background()
+
+	alerts, err := oo.QueryAlerts(ctx, AlertQuery{Service: "api"})
+	if err != nil || len(alerts) != 1 || alerts[0].Name != "High5xx" {
+		t.Fatalf("QueryAlerts = %+v, %v", alerts, err)
+	}
+	logs, err := oo.QueryLogs(ctx, LogQuery{Service: "api"})
+	if err != nil || len(logs) != 1 || logs[0].Message != "boom" {
+		t.Fatalf("QueryLogs = %+v, %v", logs, err)
+	}
+	traces, err := oo.QueryTraces(ctx, TraceQuery{Service: "api"})
+	if err != nil || len(traces) != 1 || traces[0].TraceID != "t1" {
+		t.Fatalf("QueryTraces = %+v, %v", traces, err)
+	}
+	pods, err := cl.ListPodEvents(ctx, ClusterQuery{Namespace: "factory"})
+	if err != nil || len(pods) != 1 || pods[0].Pod != "api-1" {
+		t.Fatalf("ListPodEvents = %+v, %v", pods, err)
+	}
+	flux, err := cl.ListFluxEvents(ctx, ClusterQuery{Namespace: "flux-system"})
+	if err != nil || len(flux) != 1 || !flux[0].Ready {
+		t.Fatalf("ListFluxEvents = %+v, %v", flux, err)
+	}
+	commits, err := cl.RecentCommits(ctx, CommitQuery{Repository: "ortusnova/agentic-orchestration"})
+	if err != nil || len(commits) != 1 || commits[0].SHA != "abc1234" {
+		t.Fatalf("RecentCommits = %+v, %v", commits, err)
+	}
+
+	want := []string{
+		"openobserve-ro:query_alerts",
+		"openobserve-ro:query_logs",
+		"openobserve-ro:query_traces",
+		"cluster-ro:list_pod_events",
+		"cluster-ro:list_flux_events",
+		"cluster-ro:get_recent_commits",
+	}
+	if !slices.Equal(caller.calls, want) {
+		t.Fatalf("MCP calls = %v, want %v", caller.calls, want)
 	}
 }
