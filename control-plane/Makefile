@@ -9,7 +9,7 @@ SHELL := bash
 # The commit the images are built from, and their tag.
 TAG ?= $(shell git rev-parse HEAD)
 ROOT := $(abspath ..)
-IMAGES := sortie acp-broker workbench control-plane
+IMAGES := sortie acp-broker workbench control-plane acp-gateway
 IMAGE_JOBS ?= 4
 TARGET_ARCH ?= $(shell go env GOARCH)
 STAGE_DIR := $(CURDIR)/bin/linux-$(TARGET_ARCH)
@@ -17,8 +17,8 @@ STAGE_DIR := $(CURDIR)/bin/linux-$(TARGET_ARCH)
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
 
-build: ## Build bin/cpctl, bin/cp-egress and bin/cp-probe for this host
-	CGO_ENABLED=0 go build -o bin/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe
+build: ## Build bin/cpctl, bin/cp-egress, bin/cp-probe and bin/acp-gateway for this host
+	CGO_ENABLED=0 GOWORK=off go build -o bin/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe ./cmd/acp-gateway
 
 test: ## Run the tests (the live scenarios skip; live-test runs them)
 	go test -race -count=1 $(if $(RUN),-run '$(RUN)') ./...
@@ -44,13 +44,14 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	@set -euo pipefail; \
 	mkdir -p "$(STAGE_DIR)"; \
 	rm -f "$(STAGE_DIR)/.tag"; \
-	need_sortie=0; need_broker=0; need_cp=0; need_probe=0; \
+	need_sortie=0; need_broker=0; need_cp=0; need_probe=0; need_acp_gateway=0; \
 	for img in $(IMAGES); do \
 	  case $$img in \
 	    sortie) need_sortie=1; need_broker=1; need_probe=1 ;; \
 	    acp-broker) need_broker=1 ;; \
 	    workbench) need_broker=1; need_probe=1 ;; \
 	    control-plane) need_cp=1; need_probe=1 ;; \
+	    acp-gateway) need_acp_gateway=1; need_probe=1 ;; \
 	  esac; \
 	done; \
 	if [[ $$need_sortie == 1 && ! -f "$(ROOT)/sortie/go.mod" ]]; then \
@@ -67,6 +68,10 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	elif [[ $$need_probe == 1 ]]; then \
 	  echo "== building linux/$(TARGET_ARCH) cp-probe"; \
 	  (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/cp-probe" ./cmd/cp-probe); \
+	fi; \
+	if [[ $$need_acp_gateway == 1 ]]; then \
+	  echo "== building linux/$(TARGET_ARCH) acp-gateway"; \
+	  (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/acp-gateway" ./cmd/acp-gateway); \
 	fi; \
 	if [[ $$need_sortie == 1 ]]; then \
 	  echo "== building linux/$(TARGET_ARCH) sortie"; \

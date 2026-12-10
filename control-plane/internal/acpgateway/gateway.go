@@ -1,0 +1,587 @@
+package acpgateway
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Route paths exposed by acp-gateway.
+const (
+	PathHealthz         = "/healthz"
+	PathACPStatus       = "/v1/acp/status"
+	PathACPBreakerReset = "/v1/acp/breaker/reset"
+	PathACPSession      = "/v1/acp/session"
+	PathSandboxTunnel   = "/v1/sandbox/tunnel"
+	PathSandboxRegister = "/v1/sandbox/register"
+)
+
+// Config configures a [Gateway] instance.
+type Config struct {
+	// ConfigFile is the path to declarative acp-gateway.json (required unless
+	// PolicyStore is pre-supplied in tests).
+	ConfigFile string
+	// PolicyStore overrides loading ConfigFile when non-nil (for tests).
+	PolicyStore *PolicyStore
+	// Drivers overrides DefaultDrivers() when non-nil.
+	Drivers *DriverRegistry
+	// SortieURL is Sortie's internal base URL for /api/v1/tokens/introspect.
+	SortieURL string
+	// ControlToken is the shared control token authenticating /v1/acp/session,
+	// /v1/acp/breaker/reset, /v1/sandbox/register, and Sortie introspection.
+	ControlToken string
+	// ControlTokenFile is read when ControlToken is empty.
+	ControlTokenFile string
+	// IdentityHeader is Pomerium's worker identity header (defaults to
+	// DefaultIdentityHeader).
+	IdentityHeader string
+	// AllowedTunnelFlows overrides DefaultTunnelFlows when non-empty.
+	AllowedTunnelFlows []string
+	// ClusterSuffixes overrides DefaultClusterInternalSuffixes when non-empty.
+	ClusterSuffixes []string
+	// AllowLoopbackSandboxURL permits 127.0.0.1/::1 gVisor HTTP URLs in tests.
+	AllowLoopbackSandboxURL bool
+	// OTLPEndpoint is the OpenObserve OTLP/HTTP collector base URL
+	// (e.g. http://otel-collector:4318). Empty disables OTLP export.
+	OTLPEndpoint string
+	// DeployEnv tags all OTLP telemetry (deploy.env).
+	DeployEnv string
+	// WorkBaseDir is the base directory for per-session empty workdirs.
+	// Defaults to os.TempDir().
+	WorkBaseDir string
+	// ProxyDial optionally overrides outbound dialing for the loopback CONNECT
+	// proxy (for tests).
+	ProxyDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// SortieHTTPClient optionally overrides the HTTP client used to call Sortie.
+	SortieHTTPClient *http.Client
+	// Now optionally overrides the clock for circuit breaker & lease tests.
+	Now func() time.Time
+}
+
+// Gateway is the centralized control-plane ACP gateway HTTP service.
+type Gateway struct {
+	policy         *PolicyStore
+	drivers        *DriverRegistry
+	proxy          *ConnectProxy
+	sandboxes      *SandboxRegistry
+	breaker        *CircuitBreaker
+	otlp           *otlpExporter
+	introspector   *SortieIntrospector
+	controlDigest  [sha256.Size]byte
+	identityHeader string
+	workBaseDir    string
+	now            func() time.Time
+	log            *slog.Logger
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
+	activeSessions   atomic.Int64
+	totalSessions    atomic.Int64
+	fallbackSessions atomic.Int64
+	sessionsWG       sync.WaitGroup
+
+	closeOnce sync.Once
+}
+
+// New validates configuration, loads declarative policy, starts the internal
+// loopback CONNECT proxy, and returns a ready [Gateway].
+func New(cfg Config, log *slog.Logger) (*Gateway, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	drivers := cfg.Drivers
+	if drivers == nil {
+		drivers = DefaultDrivers()
+	}
+
+	var store *PolicyStore
+	if cfg.PolicyStore != nil {
+		store = cfg.PolicyStore
+	} else {
+		var err error
+		store, err = NewPolicyStoreFromFile(cfg.ConfigFile, drivers)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	controlToken := strings.TrimSpace(cfg.ControlToken)
+	if controlToken == "" {
+		if strings.TrimSpace(cfg.ControlTokenFile) == "" {
+			return nil, errors.New("acp-gateway: control_token or control_token_file is required")
+		}
+		tok, err := ReadSecret(cfg.ControlTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("acp-gateway: control token: %w", err)
+		}
+		controlToken = tok
+	}
+
+	introspector, err := NewSortieIntrospector(cfg.SortieURL, controlToken, cfg.AllowedTunnelFlows, cfg.SortieHTTPClient)
+	if err != nil {
+		return nil, err
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	proxy, err := StartConnectProxy(baseCtx, store, cfg.ProxyDial, log)
+	if err != nil {
+		baseCancel()
+		return nil, fmt.Errorf("acp-gateway: start loopback proxy: %w", err)
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	workBase := strings.TrimSpace(cfg.WorkBaseDir)
+	if workBase == "" {
+		workBase = os.TempDir()
+	}
+
+	g := &Gateway{
+		policy:         store,
+		drivers:        drivers,
+		proxy:          proxy,
+		sandboxes:      NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
+		breaker:        NewCircuitBreaker(nowFn),
+		otlp:           newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
+		introspector:   introspector,
+		controlDigest:  sha256.Sum256([]byte(controlToken)),
+		identityHeader: cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
+		workBaseDir:    workBase,
+		now:            nowFn,
+		log:            log,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+	}
+	return g, nil
+}
+
+// ReadSecret reads and trims a secret file, failing closed on empty files.
+func ReadSecret(path string) (string, error) {
+	b, err := os.ReadFile(path) // #nosec G304 -- trusted operator secret path
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	return s, nil
+}
+
+// ProxyURL returns the internal loopback HTTP CONNECT proxy URL.
+func (g *Gateway) ProxyURL() string { return g.proxy.URL() }
+
+// ReloadPolicy reloads acp-gateway.json atomically (invoked on SIGHUP).
+// If validation fails, the previous valid policy stays active.
+func (g *Gateway) ReloadPolicy() error {
+	pol, err := g.policy.Reload()
+	if err != nil {
+		g.log.Error("acp-gateway: policy reload rejected, keeping active policy",
+			slog.String("error", err.Error()),
+		)
+		return err
+	}
+	g.log.Info("acp-gateway: reloaded policy",
+		slog.Int64("version", pol.Version),
+		slog.String("default_policy", pol.DefaultPolicy),
+		slog.Int("policy_count", len(pol.Policies)),
+	)
+	return nil
+}
+
+// Run sweeps expired sandbox leases until ctx is cancelled, then closes the
+// gateway cleanly.
+func (g *Gateway) Run(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			g.Close()
+			return
+		case <-ticker.C:
+			g.sandboxes.Sweep(g.now())
+		}
+	}
+}
+
+// Close tears down active sessions, the loopback CONNECT proxy, in-memory
+// sandbox registrations/tokens, and flushes OTLP telemetry.
+func (g *Gateway) Close() {
+	g.closeOnce.Do(func() {
+		g.baseCancel()
+		g.sessionsWG.Wait()
+		_ = g.proxy.Close()
+		g.sandboxes.Close()
+		g.otlp.close()
+	})
+}
+
+// ServeHTTP dispatches all acp-gateway HTTP and upgrade routes.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case PathHealthz:
+		g.serveHealthz(w, r)
+	case PathACPStatus:
+		g.serveStatus(w, r)
+	case PathACPBreakerReset:
+		g.serveBreakerReset(w, r)
+	case PathACPSession:
+		g.serveACPSession(w, r)
+	case PathSandboxTunnel:
+		g.serveSandboxTunnel(w, r)
+	case PathSandboxRegister:
+		g.serveSandboxRegister(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (g *Gateway) serveHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET or HEAD only")
+		return
+	}
+	st := g.breaker.Status()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"breaker_state": st.State,
+	})
+}
+
+// StatusResponse is the non-secret payload of GET /v1/acp/status.
+type StatusResponse struct {
+	Policy  PolicySummary     `json:"policy"`
+	Breaker BreakerStatus     `json:"breaker"`
+	Sandbox SandboxStats      `json:"sandboxes"`
+	Proxy   ConnectProxyStats `json:"proxy"`
+	Session SessionStats      `json:"sessions"`
+}
+
+// SessionStats summarizes ACP gateway session counts.
+type SessionStats struct {
+	Active    int64 `json:"active"`
+	Total     int64 `json:"total"`
+	Fallbacks int64 `json:"fallbacks"`
+}
+
+func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	pol := g.policy.Current()
+	writeJSON(w, http.StatusOK, StatusResponse{
+		Policy:  pol.Summary(),
+		Breaker: g.breaker.Status(),
+		Sandbox: g.sandboxes.Stats(),
+		Proxy:   g.proxy.Stats(),
+		Session: SessionStats{
+			Active:    g.activeSessions.Load(),
+			Total:     g.totalSessions.Load(),
+			Fallbacks: g.fallbackSessions.Load(),
+		},
+	})
+}
+
+func (g *Gateway) serveBreakerReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !matchesTokenDigest(r, g.controlDigest) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	snap := g.breaker.Reset()
+	g.log.Info("acp-gateway: circuit breaker reset by operator")
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), TunnelProtocol) {
+		w.Header().Set("Upgrade", TunnelProtocol)
+		http.Error(w, "sandbox tunnel requires Upgrade: "+TunnelProtocol, http.StatusUpgradeRequired)
+		return
+	}
+	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
+	if worker == "" {
+		writeJSONError(w, http.StatusUnauthorized, "missing Pomerium worker identity header")
+		return
+	}
+	// Never accept sandbox_token in URL query parameters to avoid URL log leaks.
+	if r.URL.Query().Has("sandbox_token") {
+		writeJSONError(w, http.StatusBadRequest, "sandbox_token must be passed via "+HeaderSandboxToken+" header, not query string")
+		return
+	}
+	sandboxTok := strings.TrimSpace(r.Header.Get(HeaderSandboxToken))
+	if sandboxTok == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing "+HeaderSandboxToken+" header")
+		return
+	}
+	key, err := parseSandboxKeyFromRequest(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	jobTok := bearerToken(r.Header.Get("Authorization"))
+	if jobTok == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-job"`)
+		writeJSONError(w, http.StatusUnauthorized, "missing job bearer token")
+		return
+	}
+	grant, err := g.introspector.Introspect(r.Context(), jobTok)
+	if err != nil {
+		g.log.Warn("acp-gateway tunnel: sortie introspection unavailable",
+			slog.String("worker", worker),
+			slog.String("job_id", key.JobID),
+			slog.String("error", err.Error()),
+		)
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusServiceUnavailable, "sortie token introspection unavailable")
+		return
+	}
+	if grant == nil {
+		writeJSONError(w, http.StatusUnauthorized, "invalid or expired job token")
+		return
+	}
+	if grant.Job != key.JobID || grant.Attempt != key.Attempt || !g.introspector.FlowAllowed(grant.Flow) {
+		g.log.Warn("acp-gateway tunnel: job token scope mismatch",
+			slog.String("worker", worker),
+			slog.String("job_id", key.JobID),
+			slog.Uint64("attempt", key.Attempt),
+			slog.String("grant_job", grant.Job),
+			slog.Uint64("grant_attempt", grant.Attempt),
+			slog.String("grant_flow", grant.Flow),
+		)
+		writeJSONError(w, http.StatusForbidden, "job token does not match requested job, attempt, or flow")
+		return
+	}
+
+	if g.sandboxes.HasActive(key) {
+		writeJSONError(w, http.StatusConflict, ErrSandboxConflict.Error())
+		return
+	}
+
+	var muxRef *TunnelMux
+	var muxMu sync.Mutex
+	mux, err := AcceptTunnel(w, r, func() {
+		muxMu.Lock()
+		m := muxRef
+		muxMu.Unlock()
+		if m != nil {
+			g.sandboxes.DeleteIfMux(key, m)
+		}
+	})
+	if err != nil {
+		return
+	}
+	muxMu.Lock()
+	muxRef = mux
+	muxMu.Unlock()
+
+	if err := g.sandboxes.RegisterTunnel(key, worker, sandboxTok, mux, DefaultSandboxTTL); err != nil {
+		_ = mux.Close()
+		g.log.Warn("acp-gateway tunnel: registration rejected",
+			slog.String("worker", worker),
+			slog.String("job_id", key.JobID),
+			slog.Uint64("attempt", key.Attempt),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
+	// Guard against the peer closing between AcceptTunnel and RegisterTunnel,
+	// before the map entry existed for onClose to delete.
+	select {
+	case <-mux.Done():
+		g.sandboxes.DeleteIfMux(key, mux)
+		return
+	default:
+	}
+	g.log.Info("acp-gateway tunnel: sandbox registered",
+		slog.String("worker", worker),
+		slog.String("job_id", key.JobID),
+		slog.Uint64("attempt", key.Attempt),
+	)
+	// Keep the HTTP handler goroutine alive until the tunnel terminates or the
+	// gateway shuts down so http.Server tracks the hijacked lifecycle cleanly.
+	select {
+	case <-mux.Done():
+	case <-g.baseCtx.Done():
+		_ = mux.Close()
+	}
+}
+
+type registerSandboxRequest struct {
+	DispatchID   string `json:"dispatch_id"`
+	JobID        string `json:"job_id"`
+	Attempt      uint64 `json:"attempt"`
+	EndpointURL  string `json:"endpoint_url"`
+	SandboxToken string `json:"sandbox_token"`
+	TTLSeconds   int64  `json:"ttl_seconds"`
+}
+
+type deleteSandboxRequest struct {
+	DispatchID string `json:"dispatch_id"`
+	JobID      string `json:"job_id"`
+	Attempt    uint64 `json:"attempt"`
+}
+
+func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
+	if !matchesTokenDigest(r, g.controlDigest) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		var req registerSandboxRequest
+		if err := dec.Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid register body: "+err.Error())
+			return
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "trailing data in register body")
+			return
+		}
+		key := SandboxKey{
+			DispatchID: strings.TrimSpace(req.DispatchID),
+			JobID:      strings.TrimSpace(req.JobID),
+			Attempt:    req.Attempt,
+		}
+		var ttl time.Duration
+		if req.TTLSeconds < 0 {
+			writeJSONError(w, http.StatusBadRequest, "ttl_seconds must be non-negative")
+			return
+		}
+		if req.TTLSeconds > 0 {
+			ttl = time.Duration(req.TTLSeconds) * time.Second
+		}
+		if err := g.sandboxes.RegisterHTTP(key, req.EndpointURL, req.SandboxToken, ttl); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrSandboxConflict) {
+				status = http.StatusConflict
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		g.log.Info("acp-gateway sandbox: cluster-internal http endpoint registered",
+			slog.String("job_id", key.JobID),
+			slog.Uint64("attempt", key.Attempt),
+		)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"status":      "registered",
+			"dispatch_id": key.DispatchID,
+			"job_id":      key.JobID,
+			"attempt":     key.Attempt,
+		})
+
+	case http.MethodDelete:
+		key, err := parseSandboxKeyFromRequest(r)
+		if err != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			var req deleteSandboxRequest
+			if derr := dec.Decode(&req); derr != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if _, terr := dec.Token(); !errors.Is(terr, io.EOF) {
+				writeJSONError(w, http.StatusBadRequest, "trailing data in delete body")
+				return
+			}
+			key = SandboxKey{
+				DispatchID: strings.TrimSpace(req.DispatchID),
+				JobID:      strings.TrimSpace(req.JobID),
+				Attempt:    req.Attempt,
+			}
+			if verr := key.Validate(); verr != nil {
+				writeJSONError(w, http.StatusBadRequest, verr.Error())
+				return
+			}
+		}
+		if !g.sandboxes.Delete(key) {
+			writeJSONError(w, http.StatusNotFound, "sandbox registration not found")
+			return
+		}
+		g.log.Info("acp-gateway sandbox: registration deleted",
+			slog.String("job_id", key.JobID),
+			slog.Uint64("attempt", key.Attempt),
+		)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"deleted":     true,
+			"dispatch_id": key.DispatchID,
+			"job_id":      key.JobID,
+			"attempt":     key.Attempt,
+		})
+
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST or DELETE only")
+	}
+}
+
+func parseSandboxKeyFromRequest(r *http.Request) (SandboxKey, error) {
+	q := r.URL.Query()
+	dispatchID := cmp.Or(strings.TrimSpace(q.Get("dispatch_id")), strings.TrimSpace(r.Header.Get(HeaderDispatchID)))
+	jobID := cmp.Or(strings.TrimSpace(q.Get("job_id")), strings.TrimSpace(r.Header.Get(HeaderJobID)))
+	attemptStr := cmp.Or(strings.TrimSpace(q.Get("attempt")), strings.TrimSpace(r.Header.Get(HeaderAttempt)))
+	if attemptStr == "" {
+		return SandboxKey{}, errors.New("attempt is required")
+	}
+	attempt, err := strconv.ParseUint(attemptStr, 10, 64)
+	if err != nil || attempt == 0 {
+		return SandboxKey{}, fmt.Errorf("invalid attempt %q", attemptStr)
+	}
+	key := SandboxKey{
+		DispatchID: dispatchID,
+		JobID:      jobID,
+		Attempt:    attempt,
+	}
+	if err := key.Validate(); err != nil {
+		return SandboxKey{}, err
+	}
+	return key, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
