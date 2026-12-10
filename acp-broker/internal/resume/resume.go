@@ -1,0 +1,369 @@
+// Package resume implements v1 cross-machine session resumption: checkpointing
+// workspace Git bundles + uncommitted diffs to shared central storage and
+// rehydrating on a different worker host via ACP session/load (when supported)
+// or deterministic canonical-transcript handoff replay fallback
+// (openspec hatchet-durable-deliverable-layer, design D4).
+package resume
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+)
+
+// Rehydration modes recorded on cross-host handoff.
+const (
+	ModeSessionLoad   = "acp_session_load"
+	ModeHandoffReplay = "canonical_handoff_replay"
+)
+
+// ErrSnapshotNotFound is returned when a referenced workspace snapshot does not exist.
+var ErrSnapshotNotFound = errors.New("resume: workspace snapshot not found")
+
+var safeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+func checkID(name, value string) error {
+	if !safeID.MatchString(value) {
+		return fmt.Errorf("resume: invalid %s %q", name, value)
+	}
+	return nil
+}
+
+// Snapshot describes one checkpointed workspace Git bundle and working-tree diff.
+type Snapshot struct {
+	Ref          string    `json:"ref"`
+	WorkstreamID string    `json:"workstream_id"`
+	SessionID    string    `json:"session_id"`
+	WorkerID     string    `json:"worker_id"`
+	Branch       string    `json:"branch"`
+	HeadSHA      string    `json:"head_sha"`
+	HasDirtyDiff bool      `json:"has_dirty_diff"`
+	DiffSummary  string    `json:"diff_summary,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// SnapshotStore persists and retrieves workspace Git bundles and dirty diffs
+// (backed by MinIO or shared object storage in production, local disk in tests).
+type SnapshotStore interface {
+	Put(ctx context.Context, snap Snapshot, bundleBytes, dirtyPatch []byte) (ref string, err error)
+	Get(ctx context.Context, ref string) (snap Snapshot, bundleBytes, dirtyPatch []byte, err error)
+}
+
+// FileSnapshotStore implements SnapshotStore on a local/shared directory.
+type FileSnapshotStore struct {
+	root string
+}
+
+// NewFileSnapshotStore creates a FileSnapshotStore rooted at dir.
+func NewFileSnapshotStore(dir string) (*FileSnapshotStore, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &FileSnapshotStore{root: dir}, nil
+}
+
+func (s *FileSnapshotStore) resolveRef(ref string) (string, error) {
+	parts := strings.Split(ref, "/")
+	if len(parts) != 3 {
+		return "", fmt.Errorf("resume: invalid snapshot ref %q", ref)
+	}
+	for i, p := range parts {
+		if err := checkID(fmt.Sprintf("ref[%d]", i), p); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Join(s.root, parts[0], parts[1], parts[2]), nil
+}
+
+// Put stores a Git bundle, optional dirty diff patch, and JSON metadata.
+func (s *FileSnapshotStore) Put(_ context.Context, snap Snapshot, bundleBytes, dirtyPatch []byte) (string, error) {
+	if err := checkID("workstream_id", snap.WorkstreamID); err != nil {
+		return "", err
+	}
+	if err := checkID("session_id", snap.SessionID); err != nil {
+		return "", err
+	}
+	if snap.CreatedAt.IsZero() {
+		snap.CreatedAt = time.Now().UTC()
+	}
+	id := fmt.Sprintf("snap-%d", snap.CreatedAt.UnixNano())
+	ref := fmt.Sprintf("%s/%s/%s", snap.WorkstreamID, snap.SessionID, id)
+	snap.Ref = ref
+	snap.HasDirtyDiff = len(dirtyPatch) > 0
+
+	dir, err := s.resolveRef(ref)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "repo.bundle"), bundleBytes, 0o600); err != nil {
+		return "", err
+	}
+	if len(dirtyPatch) > 0 {
+		if err := os.WriteFile(filepath.Join(dir, "dirty.patch"), dirtyPatch, 0o600); err != nil {
+			return "", err
+		}
+	}
+	meta, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), meta, 0o600); err != nil { // #nosec G703 -- dir validated by resolveRef
+		return "", err
+	}
+	return ref, nil
+}
+
+// Get retrieves a previously stored snapshot by ref.
+func (s *FileSnapshotStore) Get(_ context.Context, ref string) (Snapshot, []byte, []byte, error) {
+	dir, err := s.resolveRef(ref)
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	rawMeta, err := os.ReadFile(filepath.Join(dir, "snapshot.json")) // #nosec G304 -- validated ref segments
+	if errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, nil, nil, ErrSnapshotNotFound
+	}
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(rawMeta, &snap); err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	bundleBytes, err := os.ReadFile(filepath.Join(dir, "repo.bundle")) // #nosec G304 -- validated ref segments
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	var dirtyPatch []byte
+	if snap.HasDirtyDiff {
+		dirtyPatch, err = os.ReadFile(filepath.Join(dir, "dirty.patch")) // #nosec G304 -- validated ref segments
+		if err != nil {
+			return Snapshot{}, nil, nil, err
+		}
+	}
+	return snap, bundleBytes, dirtyPatch, nil
+}
+
+func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- fixed git binary
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// Checkpoint captures the current Git repository bundle and working-tree diff
+// on workerID, stores it in snapshots, and updates the central transcript store.
+func Checkpoint(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, workerID, repoDir string) (Snapshot, error) {
+	headOut, err := runGit(ctx, repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+
+	branchOut, err := runGit(ctx, repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	branch := strings.TrimSpace(string(branchOut))
+
+	tmpDir, err := os.MkdirTemp("", "acp-checkpoint-*")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	bundlePath := filepath.Join(tmpDir, "repo.bundle")
+	if _, err := runGit(ctx, repoDir, "bundle", "create", bundlePath, "--all"); err != nil {
+		return Snapshot{}, err
+	}
+	bundleBytes, err := os.ReadFile(bundlePath) // #nosec G304 -- temp file created above
+	if err != nil {
+		return Snapshot{}, err
+	}
+
+	dirtyPatch, err := runGit(ctx, repoDir, "diff", "--binary", "HEAD")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	statusOut, err := runGit(ctx, repoDir, "status", "--short")
+	if err != nil {
+		return Snapshot{}, err
+	}
+
+	snap := Snapshot{
+		WorkstreamID: workstreamID,
+		SessionID:    sessionID,
+		WorkerID:     workerID,
+		Branch:       branch,
+		HeadSHA:      headSHA,
+		DiffSummary:  strings.TrimSpace(string(statusOut)),
+		CreatedAt:    time.Now().UTC(),
+	}
+	ref, err := snapshots.Put(ctx, snap, bundleBytes, dirtyPatch)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap.Ref = ref
+	snap.HasDirtyDiff = len(dirtyPatch) > 0
+
+	sess, err := transcripts.Load(ctx, workstreamID, sessionID)
+	if err != nil && !errors.Is(err, transcript.ErrNotFound) {
+		return Snapshot{}, err
+	}
+	meta := sess.Metadata
+	if meta.WorkstreamID == "" {
+		meta = transcript.Metadata{
+			SchemaVersion: transcript.SchemaVersion,
+			WorkstreamID:  workstreamID,
+			SessionID:     sessionID,
+		}
+	}
+	meta.LastWorkerID = workerID
+	meta.WorkspaceSnapshotRef = ref
+	meta.WorkspaceHeadSHA = headSHA
+	if err := transcripts.SaveMetadata(ctx, meta); err != nil {
+		return Snapshot{}, err
+	}
+	if err := transcripts.Append(ctx, workstreamID, sessionID, transcript.Event{
+		Kind:     transcript.KindCheckpoint,
+		WorkerID: workerID,
+		Summary:  fmt.Sprintf("workspace checkpoint %s at %s (%s)", ref, headSHA, branch),
+	}); err != nil {
+		return Snapshot{}, err
+	}
+	return snap, nil
+}
+
+// HarnessDriver abstracts the harness-specific session resumption mechanism on
+// the destination worker.
+type HarnessDriver interface {
+	SupportsSessionLoad() bool
+	LoadSession(ctx context.Context, sessionID, workspaceDir string) error
+	StartFreshWithHandoff(ctx context.Context, workstreamID, workspaceDir, handoffPrompt string) (newSessionID string, err error)
+}
+
+// Result summarizes how a session was rehydrated on the destination worker.
+type Result struct {
+	Mode             string
+	SessionID        string
+	PreviousWorkerID string
+	TargetWorkerID   string
+	WorkspaceDir     string
+	SnapshotRef      string
+	HeadSHA          string
+	HandoffPrompt    string
+}
+
+// Rehydrate restores the checkpointed workspace snapshot onto targetWorkspaceDir
+// on targetWorkerID and resumes via ACP session/load when both the original
+// session and target harness support it, or falls back to deterministic
+// canonical-transcript handoff replay.
+func Rehydrate(ctx context.Context, transcripts transcript.Store, snapshots SnapshotStore, workstreamID, sessionID, targetWorkerID, targetWorkspaceDir string, driver HarnessDriver) (Result, error) {
+	if driver == nil {
+		return Result{}, errors.New("resume: harness driver is required")
+	}
+	sess, err := transcripts.Load(ctx, workstreamID, sessionID)
+	if err != nil {
+		return Result{}, err
+	}
+	if sess.Metadata.WorkspaceSnapshotRef == "" {
+		return Result{}, errors.New("resume: session has no workspace snapshot checkpoint")
+	}
+	snap, bundleBytes, dirtyPatch, err := snapshots.Get(ctx, sess.Metadata.WorkspaceSnapshotRef)
+	if err != nil {
+		return Result{}, err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "acp-rehydrate-*")
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	bundlePath := filepath.Join(tmpDir, "repo.bundle")
+	if err := os.WriteFile(bundlePath, bundleBytes, 0o600); err != nil {
+		return Result{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(targetWorkspaceDir), 0o700); err != nil {
+		return Result{}, err
+	}
+	if _, err := runGit(ctx, tmpDir, "clone", bundlePath, targetWorkspaceDir); err != nil {
+		return Result{}, err
+	}
+	if snap.Branch != "" && snap.Branch != "HEAD" {
+		if _, err := runGit(ctx, targetWorkspaceDir, "checkout", snap.Branch); err != nil {
+			if _, err2 := runGit(ctx, targetWorkspaceDir, "checkout", "-B", snap.Branch, snap.HeadSHA); err2 != nil {
+				return Result{}, err2
+			}
+		}
+	} else if snap.HeadSHA != "" {
+		if _, err := runGit(ctx, targetWorkspaceDir, "checkout", snap.HeadSHA); err != nil {
+			return Result{}, err
+		}
+	}
+	if len(dirtyPatch) > 0 {
+		patchPath := filepath.Join(tmpDir, "dirty.patch")
+		if err := os.WriteFile(patchPath, dirtyPatch, 0o600); err != nil {
+			return Result{}, err
+		}
+		if _, err := runGit(ctx, targetWorkspaceDir, "apply", "--whitespace=nowarn", patchPath); err != nil {
+			return Result{}, err
+		}
+	}
+
+	res := Result{
+		PreviousWorkerID: sess.Metadata.LastWorkerID,
+		TargetWorkerID:   targetWorkerID,
+		WorkspaceDir:     targetWorkspaceDir,
+		SnapshotRef:      snap.Ref,
+		HeadSHA:          snap.HeadSHA,
+	}
+
+	if sess.Metadata.SupportsSessionLoad && driver.SupportsSessionLoad() {
+		if err := driver.LoadSession(ctx, sessionID, targetWorkspaceDir); err != nil {
+			return Result{}, err
+		}
+		res.Mode = ModeSessionLoad
+		res.SessionID = sessionID
+	} else {
+		handoff := transcript.RenderHandoffPrompt(sess, snap.DiffSummary)
+		newID, err := driver.StartFreshWithHandoff(ctx, workstreamID, targetWorkspaceDir, handoff)
+		if err != nil {
+			return Result{}, err
+		}
+		res.Mode = ModeHandoffReplay
+		res.SessionID = newID
+		res.HandoffPrompt = handoff
+	}
+
+	sess.Metadata.LastWorkerID = targetWorkerID
+	if err := transcripts.SaveMetadata(ctx, sess.Metadata); err != nil {
+		return Result{}, err
+	}
+	if err := transcripts.Append(ctx, workstreamID, sessionID, transcript.Event{
+		Kind:     transcript.KindCheckpoint,
+		WorkerID: targetWorkerID,
+		Summary:  fmt.Sprintf("rehydrated from %s onto %s via %s", res.PreviousWorkerID, targetWorkerID, res.Mode),
+	}); err != nil {
+		return Result{}, err
+	}
+	return res, nil
+}
