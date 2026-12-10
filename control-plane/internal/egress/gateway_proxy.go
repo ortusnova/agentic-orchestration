@@ -201,16 +201,22 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 		return
 	}
-	servedModel, prepared := prepareLLMRequest(r.Header.Get("X-Original-Host"), path, kept)
+	// The path is the fixed gateway endpoint, never an upstream host: the
+	// rewrite only adds the streaming usage option OpenAI-compatible
+	// clients need, and prepares the targets' bodies the same way.
+	_, prepared := prepareLLMRequest("", path, kept)
 	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, prepared, path, start)
 	if out == nil {
 		return
 	}
 
+	// Price at the serving target's upstream model, not at whatever the
+	// upstream's chunks echo back as model: a fallback is billed its own
+	// price, and the alias is never billed as an upstream model.
 	usage := out.usage
-	model := servedModel
-	if usage.Model != "" {
-		model = usage.Model
+	model := out.requested
+	if model == "" {
+		model = target.Model
 	}
 	usage.Model = model
 	costUSD := g.meter.pricing.CostUSD(model, usage)
@@ -226,9 +232,11 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		JobID:      grant.Job,
 		Workstream: grant.Workstream(),
 		Attempt:    grant.Attempt,
-		System:     genAISystem(target.Backend),
+		System:     genAISystem(out.backend),
 		Model:      model,
 		Alias:      alias.Name,
+		Requested:  out.requested,
+		Served:     model,
 		Backend:    out.backend,
 		Fallbacks:  out.fallbacks,
 		Channel:    GatewayChannel,
@@ -257,7 +265,9 @@ type gatewayOutcome struct {
 	errSnippet string
 	status     int
 	backend    string
-	fallbacks  int
+	// requested is the upstream model ID the serving target declares.
+	requested string
+	fallbacks int
 }
 
 // tryGatewayTargets dials the alias's targets in order, failing over to the
@@ -318,7 +328,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		}
 		g.breakers.success(key)
 		usage, errSnippet := commitGatewayResponse(w, resp)
-		return &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode, backend: target.Backend, fallbacks: tried}
+		return &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode, backend: target.Backend, requested: target.Model, fallbacks: tried}
 	}
 
 	reason := lastErr

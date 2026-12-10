@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +37,26 @@ type otlpEvent struct {
 	Alias string
 	// Backend is the identifier of the backend that served the request.
 	Backend string
+	// Requested is the upstream model ID the alias resolved to (the
+	// serving target's), and Served the model the gateway rewrote the
+	// request's model to: gen_ai.response.model is Served when set, else
+	// Requested.
+	Requested string
+	Served    string
 	// Fallbacks is how many ordered targets failed before this one served.
 	Fallbacks int
+}
+
+// responseModel is the resolved upstream model a gen_ai.response.model
+// attribute names.
+func (ev otlpEvent) responseModel() string {
+	if ev.Served != "" {
+		return ev.Served
+	}
+	if ev.Requested != "" {
+		return ev.Requested
+	}
+	return ev.Model
 }
 
 // GatewayChannel tags telemetry of requests the OpenAI-compatible gateway
@@ -189,10 +206,12 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 	}
 	if ev.Alias != "" {
 		// The gateway: the worker named a logical alias, which the
-		// rewrite replaced in the upstream request; both are kept.
+		// rewrite replaced in the upstream request; both are kept, and
+		// the resolved model is the serving target's, whatever the
+		// upstream echoes back.
 		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Alias))
-		if ev.Model != "" {
-			attrs = append(attrs, kvStr("gen_ai.response.model", ev.Model))
+		if model := ev.responseModel(); model != "" {
+			attrs = append(attrs, kvStr("gen_ai.response.model", model))
 		}
 	} else if ev.Model != "" {
 		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Model))
@@ -247,14 +266,6 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 		}
 	}
 
-	fallbackAttrs := func() []otlpKV {
-		a := slices.Clone(attrs)
-		if ev.Backend != "" {
-			a = append(a, kvStr("llm.gateway.backend", ev.Backend))
-		}
-		return a
-	}
-
 	var metrics []map[string]any
 	if ev.Channel == GatewayChannel {
 		metrics = append(metrics, map[string]any{
@@ -264,7 +275,7 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 				"aggregationTemporality": 1, // DELTA
 				"isMonotonic":            true,
 				"dataPoints": []map[string]any{{
-					"attributes":        fallbackAttrs(),
+					"attributes":        attrs,
 					"startTimeUnixNano": startNano,
 					"timeUnixNano":      endNano,
 					"asInt":             strconv.Itoa(ev.Fallbacks),
