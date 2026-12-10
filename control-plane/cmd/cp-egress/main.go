@@ -251,7 +251,10 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	if intakeEnabled {
 		tokenFile := firstNonEmptyStr(eventIntakeTokenFile, os.Getenv("CP_EVENT_INTAKE_TOKEN_FILE"))
 		cooldown := eventIntakeCooldown
-		if cooldown <= 0 {
+		if cooldown < 0 {
+			return "", egress.Config{}, fmt.Errorf("-event-intake-cooldown=%s: want positive duration", cooldown)
+		}
+		if cooldown == 0 {
 			if raw := strings.TrimSpace(os.Getenv("CP_EVENT_INTAKE_COOLDOWN")); raw != "" {
 				d, parseErr := time.ParseDuration(raw)
 				if parseErr != nil || d <= 0 {

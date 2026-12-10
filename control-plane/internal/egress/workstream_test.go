@@ -231,4 +231,38 @@ func TestGate_EventIntakeAndSpawnWorkstreamEndToEnd(t *testing.T) {
 	if r5.Code != http.StatusOK {
 		t.Fatalf("spawn 5 after override = %d, want 200; body=%s", r5.Code, r5.Body.String())
 	}
+
+	// 7. A new job under an already-exhausted workstream (that has not made any
+	//    LLM calls under its own job ID yet) must still see the workstream's
+	//    exhausted cp-egress budget and fail closed.
+	gate.meter.store.recordResponse(Grant{Job: "ONS-800-prev", WorkstreamID: "ws-shared-exhausted"}, UsageTokens{InputTokens: 1000}, 4.0, 200, "")
+	newJobTok := sortie.mintGrant(Grant{
+		Job:          "ONS-801-fresh",
+		Attempt:      1,
+		Flow:         "mcp",
+		WorkstreamID: "ws-shared-exhausted",
+		WorkClass:    workclass.PresetOpsTriage,
+		SpawnDepth:   0,
+	})
+	freshBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": workstream.ToolSpawnWorkstream,
+			"arguments": map[string]any{
+				"workclass":     workclass.PresetResearchSpike,
+				"title":         "Should fail shared workstream budget",
+				"estimated_usd": 0.5,
+			},
+		},
+	})
+	freshReq := httptest.NewRequest(http.MethodPost, workstream.DefaultMCPRoutePath, bytes.NewReader(freshBody))
+	freshReq.Header.Set(DefaultIdentityHeader, "worker-1")
+	freshReq.Header.Set("Authorization", "Bearer "+newJobTok)
+	freshRec := httptest.NewRecorder()
+	gate.ServeHTTP(freshRec, freshReq)
+	if freshRec.Code != http.StatusTooManyRequests || !strings.Contains(freshRec.Body.String(), string(workstream.ErrCodeBudgetExceeded)) {
+		t.Fatalf("fresh job on exhausted workstream = %d %s, want 429 budget_usd_exceeded", freshRec.Code, freshRec.Body.String())
+	}
 }

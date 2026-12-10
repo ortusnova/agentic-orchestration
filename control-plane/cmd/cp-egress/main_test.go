@@ -170,4 +170,12 @@ func TestWorkstreamIntakeAndMCPFlags(t *testing.T) {
 	if cfg.WorkClasses == nil {
 		t.Fatal("expected default WorkClasses presets to be loaded when -workstream-mcp-enable is set")
 	}
+
+	// Negative cooldown must fail closed.
+	if _, _, err := parseFlags([]string{
+		"-event-intake-enable",
+		"-event-intake-cooldown", "-5s",
+	}); err == nil {
+		t.Fatal("expected error for negative -event-intake-cooldown")
+	}
 }

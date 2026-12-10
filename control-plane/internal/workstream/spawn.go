@@ -523,7 +523,20 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		}
 	}
 
-	// 4. Enforce optional caller-to-target allowlist and PolicyEvaluator.CheckTrigger.
+	// 4. Enforce optional caller-to-target allowlist, workflow_name binding,
+	//    and PolicyEvaluator.CheckTrigger.
+	wfName := strings.TrimSpace(req.WorkflowName)
+	if wfName == "" {
+		wfName = string(targetWC.DeliverableAdapter)
+	} else if wfName != string(targetWC.DeliverableAdapter) && wfName != targetWC.ID {
+		return SpawnWorkstreamResponse{}, &TypedError{
+			Code:        ErrCodePrivilegeEscalation,
+			HTTPStatus:  http.StatusForbidden,
+			Message:     fmt.Sprintf("workflow_name %q is not bound to target workclass %q (allowed: %q or %q)", wfName, targetID, targetWC.DeliverableAdapter, targetWC.ID),
+			WorkClassID: targetID,
+		}
+	}
+
 	if allowTargets, hasCustom := s.callerTargetAllowlist[callerWCID]; hasCustom && !slices.Contains(allowTargets, targetID) {
 		return SpawnWorkstreamResponse{}, &TypedError{
 			Code:         ErrCodeTriggerNotAllowed,
@@ -535,9 +548,14 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		}
 	}
 
+	effectiveTrigger := workclass.TriggerSpawned
+	if targetID == workclass.PresetArchBoundary && serverSignedApproved {
+		effectiveTrigger = workclass.TriggerHumanSigned
+	}
+
 	trigDec := s.policy.CheckTrigger(workclass.TriggerRequest{
 		WorkClassID: targetID,
-		Trigger:     workclass.TriggerSpawned,
+		Trigger:     effectiveTrigger,
 		Repo:        repo,
 	})
 	if !trigDec.Allowed {
@@ -690,10 +708,6 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	// 8. Stamp authoritative child workstream.id, parent lineage, depth, and
 	//    correlation metadata (overwriting any colliding caller metadata keys).
 	childWSID := buildChildWorkstreamID(targetID, req.GoalID, req.PlanFingerprint)
-	wfName := strings.TrimSpace(req.WorkflowName)
-	if wfName == "" {
-		wfName = string(targetWC.DeliverableAdapter)
-	}
 
 	corr := CorrelationMeta{
 		CorrelationID:      corrID,
@@ -727,7 +741,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	stampedMeta["caller_workclass"] = callerWCID
 	stampedMeta["workstream.caller_worker"] = caller.Worker
 	stampedMeta["workstream.caller_job"] = caller.Job
-	stampedMeta["workstream.trigger"] = string(workclass.TriggerSpawned)
+	stampedMeta["workstream.trigger"] = string(effectiveTrigger)
 	stampedMeta["correlation_id"] = corrID
 	if s.deployEnv != "" {
 		stampedMeta["deploy_env"] = s.deployEnv
@@ -740,7 +754,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		WorkClassID:        targetID,
 		DeliverableAdapter: string(targetWC.DeliverableAdapter),
 		WorkflowName:       wfName,
-		Trigger:            workclass.TriggerSpawned,
+		Trigger:            effectiveTrigger,
 		Title:              title,
 		Description:        strings.TrimSpace(req.Description),
 		Repo:               repo,

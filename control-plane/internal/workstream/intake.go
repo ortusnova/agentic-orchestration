@@ -574,7 +574,11 @@ func (h *IntakeHandler) reserveDedupe(key dedupeKey, eventType EventType, now ti
 	if entry, ok := h.dedupe[key]; ok {
 		if entry.emitting[eventType] {
 			entry.suppressedCount++
-			return true, entry.suppressedCount, entry.cooldownUntil, "in_flight_duplicate"
+			cu := entry.cooldownUntil
+			if cu.Before(now) {
+				cu = now.Add(h.cooldown)
+			}
+			return true, entry.suppressedCount, cu, "in_flight_duplicate"
 		}
 		isResolutionTransition := eventType == EventAlertResolved &&
 			(entry.emitting[EventAlertFired] || entry.lastEventType == EventAlertFired)
@@ -694,8 +698,19 @@ func (h *IntakeHandler) normalizeRequest(hdr http.Header, body []byte, now time.
 		strField(raw, "delivery_id"),
 	)
 
-	// 1. Explicit normalized envelope (event_type or type matches canonical event).
-	if rawType := firstNonEmpty(strField(raw, "event_type"), strField(raw, "type")); rawType != "" {
+	// 1. Explicit normalized envelope (explicit event_type, or top-level type
+	//    matching a canonical event type so source-specific webhooks that happen
+	//    to carry a "type" field such as OpenObserve "realtime" still route to
+	//    their source normalizer).
+	if rawEventType := strField(raw, "event_type"); rawEventType != "" {
+		ev, te := h.normalizeEnvelope(raw, rawEventType, headerCorr, deliveryID, now)
+		if te != nil {
+			return nil, "", te
+		}
+		return []NormalizedEvent{ev}, "", nil
+	}
+	rawType := strField(raw, "type")
+	if rawType != "" && canonicalizeEventType(rawType).Valid() {
 		ev, te := h.normalizeEnvelope(raw, rawType, headerCorr, deliveryID, now)
 		if te != nil {
 			return nil, "", te
@@ -738,6 +753,10 @@ func (h *IntakeHandler) normalizeRequest(hdr http.Header, body []byte, now time.
 			return nil, "", te
 		}
 		return []NormalizedEvent{ev}, "", nil
+	}
+
+	if rawType != "" {
+		return nil, "", newTypedError(http.StatusBadRequest, ErrCodeInvalidRequest, fmt.Sprintf("unsupported event_type %q", rawType))
 	}
 
 	return nil, "", newTypedError(http.StatusBadRequest, ErrCodeInvalidRequest, "unrecognized event intake payload")
@@ -964,8 +983,8 @@ func (h *IntakeHandler) normalizeForgeWebhook(source EventSource, eventHeader st
 			return nil, "", newTypedError(http.StatusBadRequest, ErrCodeInvalidRequest, "pull_request webhook missing pull_request object")
 		}
 		action := strings.ToLower(strings.TrimSpace(strField(raw, "action")))
-		merged := boolField(pr, "merged")
-		if action != "closed" || !merged {
+		merged := boolField(pr, "merged") || action == "merged"
+		if (action != "closed" && action != "merged") || !merged {
 			return nil, fmt.Sprintf("pull_request action=%q merged=%t is not pr.merged", action, merged), nil
 		}
 		prNum := intField(pr, "number")

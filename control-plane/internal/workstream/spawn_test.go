@@ -616,9 +616,70 @@ func TestSpawnWorkstream_PrivilegeEscalationAndArchBoundaryDeferredToPendingAppr
 		t.Fatalf("depth downgrade = %d %s, want 403 privilege_escalation", rec6.Code, rec6.Body.String())
 	}
 
+	// 7. Workflow-name privilege escalation (claiming research-spike while targeting
+	//    engineering, arch-boundary, or traversal workflow_name) -> 403 privilege_escalation
+	for _, badWF := range []string{"arch-boundary", "engineering", "../admin"} {
+		rec7, resp7 := callSpawnMCP(t, srv, "w1", "tok-planner", map[string]any{
+			"workclass":     workclass.PresetResearchSpike,
+			"title":         "Escalated workflow override",
+			"workflow_name": badWF,
+		})
+		if rec7.Code != http.StatusForbidden || decodeTypedError(t, resp7).Code != ErrCodePrivilegeEscalation {
+			t.Fatalf("workflow_name=%q = %d %s, want 403 privilege_escalation", badWF, rec7.Code, rec7.Body.String())
+		}
+	}
+
 	// ZERO executions reached Hatchet across all escalation attempts.
 	if len(sub.list()) != 0 {
 		t.Fatalf("escalation attempts submitted %d workstreams, want 0", len(sub.list()))
+	}
+}
+
+func TestSpawnWorkstream_ServerVerifiedArchBoundaryApprovalAndWorkflowBinding(t *testing.T) {
+	grants := map[string]TokenGrant{
+		"tok-planner": {
+			Job: "ONS-350", Attempt: 1, Flow: "mcp",
+			WorkstreamID: "ws-planner-signed", WorkClass: workclass.PresetPlannerSteward, SpawnDepth: 0,
+		},
+	}
+	var approved atomic.Bool
+	srv, sub, _, _, approvals := newTestMCPServer(t, grants, SpawnerConfig{
+		VerifySignedApproval: func(_ context.Context, _ CallerIdentity, req SpawnWorkstreamRequest) (bool, error) {
+			return approved.Load() && req.PlanFingerprint == "signed-commit-abc", nil
+		},
+	})
+
+	// Unverified arch-boundary still defers to pending human approval.
+	rec, resp := callSpawnMCP(t, srv, "w1", "tok-planner", map[string]any{
+		"workclass":        workclass.PresetArchBoundary,
+		"title":            "Unverified boundary change",
+		"plan_fingerprint": "unsigned",
+	})
+	if rec.Code != http.StatusForbidden || decodeTypedError(t, resp).Code != ErrCodeArchBoundaryApproval {
+		t.Fatalf("unverified arch-boundary = %d %s, want 403 arch_boundary_approval_required", rec.Code, rec.Body.String())
+	}
+	if len(approvals.List()) != 1 || len(sub.list()) != 0 {
+		t.Fatalf("expected 1 pending approval and 0 submissions, got %d / %d", len(approvals.List()), len(sub.list()))
+	}
+
+	// Server-verified signed approval allows arch-boundary with human_signed trigger and target workflow_name.
+	approved.Store(true)
+	rec2, resp2 := callSpawnMCP(t, srv, "w1", "tok-planner", map[string]any{
+		"workclass":        workclass.PresetArchBoundary,
+		"title":            "Verified boundary change",
+		"plan_fingerprint": "signed-commit-abc",
+		"workflow_name":    workclass.PresetArchBoundary,
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("verified arch-boundary status = %d, want 200; body=%s", rec2.Code, rec2.Body.String())
+	}
+	out := decodeSpawnResult(t, resp2)
+	if out.WorkClassID != workclass.PresetArchBoundary || out.WorkflowName != workclass.PresetArchBoundary || out.Metadata["workstream.trigger"] != string(workclass.TriggerHumanSigned) {
+		t.Fatalf("unexpected verified arch-boundary output: %+v", out)
+	}
+	subs := sub.list()
+	if len(subs) != 1 || subs[0].Trigger != workclass.TriggerHumanSigned {
+		t.Fatalf("expected 1 submission with human_signed trigger, got %+v", subs)
 	}
 }
 

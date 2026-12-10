@@ -380,12 +380,27 @@ func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, j
 	if p == nil || p.store == nil {
 		return workstream.BudgetSnapshot{WorkstreamID: workstreamID}, nil
 	}
-	snap := p.store.snapshot(job, workstreamID)
 	out := workstream.BudgetSnapshot{
 		WorkstreamID: workstreamID,
 	}
-	wsUsage, hasWS := snap.Workstreams[workstreamID]
-	jobUsage, hasJob := snap.Jobs[job]
+	var defaults QuotaLimits
+	var wsUsage SubjectUsage
+	var hasWS bool
+	if workstreamID != "" {
+		wsSnap := p.store.snapshot("", workstreamID)
+		defaults = wsSnap.Defaults
+		wsUsage, hasWS = wsSnap.Workstreams[workstreamID]
+	}
+	var jobUsage SubjectUsage
+	var hasJob bool
+	if job != "" {
+		jobSnap := p.store.snapshot(job, "")
+		defaults = jobSnap.Defaults
+		jobUsage, hasJob = jobSnap.Jobs[job]
+	}
+	if workstreamID == "" && job == "" {
+		defaults = p.store.snapshot("", "").Defaults
+	}
 
 	if hasWS {
 		out.SpentUSD = wsUsage.CostUSD
@@ -397,11 +412,11 @@ func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, j
 			out.StopReason = wsUsage.StopReason
 		}
 	} else {
-		if snap.Defaults.WorkstreamMaxUSD > 0 {
-			out.LimitUSD = snap.Defaults.WorkstreamMaxUSD
+		if defaults.WorkstreamMaxUSD > 0 {
+			out.LimitUSD = defaults.WorkstreamMaxUSD
 		}
-		if snap.Defaults.WorkstreamMaxTokens > 0 {
-			out.LimitTokens = snap.Defaults.WorkstreamMaxTokens
+		if defaults.WorkstreamMaxTokens > 0 {
+			out.LimitTokens = defaults.WorkstreamMaxTokens
 		}
 	}
 	if hasJob {
@@ -425,8 +440,8 @@ func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, j
 			out.LimitTokens = jobUsage.LimitTokens
 			out.TotalTokens = jobUsage.TotalTokens
 		}
-	} else if out.LimitUSD == 0 && snap.Defaults.JobMaxUSD > 0 {
-		out.LimitUSD = snap.Defaults.JobMaxUSD
+	} else if out.LimitUSD == 0 && defaults.JobMaxUSD > 0 {
+		out.LimitUSD = defaults.JobMaxUSD
 	}
 	if out.LimitUSD > 0 {
 		rem := out.LimitUSD - out.SpentUSD

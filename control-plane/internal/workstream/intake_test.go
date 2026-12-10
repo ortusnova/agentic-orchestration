@@ -522,6 +522,22 @@ func TestIntakeHandler_NormalizationAllSources(t *testing.T) {
 	if got[7].Key != string(EventCronTriggered) || got[7].Source != SourceCron || got[7].Trigger != workclass.TriggerSchedule {
 		t.Errorf("event[7] = %+v, want cron.triggered", got[7])
 	}
+
+	// 10. OpenObserve payload carrying a non-canonical top-level "type" field
+	//     (e.g. "realtime") must still route to OpenObserve normalizer, not 400.
+	rec = post(nil, `{
+		"type": "realtime",
+		"alert_name": "RealtimeErrorSpike",
+		"alert_status": "firing",
+		"org_name": "default",
+		"stream_name": "logs"
+	}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("openobserve with type=realtime status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+	if all := emitter.list(); len(all) != 10 || all[9].Key != string(EventAlertFired) || all[9].Source != SourceOpenObserve {
+		t.Fatalf("expected 10th event openobserve alert.fired, got %d: %+v", len(all), all[len(all)-1])
+	}
 }
 
 func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
