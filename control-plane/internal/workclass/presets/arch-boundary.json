@@ -1,0 +1,49 @@
+{
+  "id": "arch-boundary",
+  "description": "Architecture, security-boundary, and policy-governance changes requiring signed human approval.",
+  "deliverable_adapter": "engineering",
+  "triggers": [
+    "human_signed"
+  ],
+  "lifecycle": [
+    "prepare_workspace",
+    "execute_session",
+    "verify_gate",
+    "ship_deliverable"
+  ],
+  "gates": {
+    "pre_execute": "signed_approval",
+    "ship": "signed_approval"
+  },
+  "verification_bar": {
+    "require_tests": true,
+    "require_lint": true,
+    "require_ci": true,
+    "require_criteria_review": true
+  },
+  "scope": {
+    "repos": [],
+    "protected_paths": [
+      "**/workclass*.json",
+      "**/workclass*.yaml",
+      "**/workclass*.yml",
+      "control-plane/internal/workclass/**",
+      ".github/workflows/**",
+      ".forgejo/workflows/**",
+      "**/nono/**"
+    ]
+  },
+  "budget": {
+    "max_usd": 25.0,
+    "max_wall_clock": "2h",
+    "max_retries": 2,
+    "max_open_prs": 2,
+    "max_spawn_depth": 1,
+    "concurrency": 1
+  },
+  "escalation": {
+    "on_failure": "human_review",
+    "on_budget_exceed": "halt",
+    "on_policy_denial": "halt"
+  }
+}
