@@ -68,6 +68,7 @@ type mockFactoryState struct {
 	promotions  map[string]PromotionRecord
 	activeID    string
 	escalations []Escalation
+	escalateErr error
 }
 
 func newMockFactoryState() *mockFactoryState {
@@ -175,6 +176,9 @@ func (m *mockFactoryState) MarkBuildsPromoted(_ context.Context, buildIDs []stri
 func (m *mockFactoryState) EmitEscalation(_ context.Context, esc Escalation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.escalateErr != nil {
+		return m.escalateErr
+	}
 	m.escalations = append(m.escalations, esc)
 	return nil
 }
@@ -349,6 +353,7 @@ type mockOpenObserve struct {
 	corrLogs  []LogEntry
 	corrTrace []TraceSummary
 	corrCalls int
+	windows   []TimeRange
 }
 
 func (o *mockOpenObserve) currentPollLocked() soakPollFixture {
@@ -362,29 +367,33 @@ func (o *mockOpenObserve) currentPollLocked() soakPollFixture {
 	return o.polls[idx]
 }
 
-func (o *mockOpenObserve) QueryErrorRate(_ context.Context, _ string, _ TimeRange) (ErrorRateSample, error) {
+func (o *mockOpenObserve) QueryErrorRate(_ context.Context, _ string, win TimeRange) (ErrorRateSample, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.windows = append(o.windows, win)
 	return o.currentPollLocked().errRate, nil
 }
 
-func (o *mockOpenObserve) QueryPodHealth(_ context.Context, _ string, _ TimeRange) (PodHealthSample, error) {
+func (o *mockOpenObserve) QueryPodHealth(_ context.Context, _ string, win TimeRange) (PodHealthSample, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.windows = append(o.windows, win)
 	return o.currentPollLocked().pods, nil
 }
 
-func (o *mockOpenObserve) QueryActiveAlerts(_ context.Context, _ string, _ TimeRange) ([]ActiveAlert, error) {
+func (o *mockOpenObserve) QueryActiveAlerts(_ context.Context, _ string, win TimeRange) ([]ActiveAlert, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.windows = append(o.windows, win)
 	alerts := slices.Clone(o.currentPollLocked().alerts)
 	o.pollIdx++
 	return alerts, nil
 }
 
-func (o *mockOpenObserve) QueryCorrelatedEvidence(_ context.Context, _ string, _ TimeRange, _ int) ([]LogEntry, []TraceSummary, error) {
+func (o *mockOpenObserve) QueryCorrelatedEvidence(_ context.Context, _ string, win TimeRange, _ int) ([]LogEntry, []TraceSummary, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.windows = append(o.windows, win)
 	o.corrCalls++
 	return slices.Clone(o.corrLogs), slices.Clone(o.corrTrace), nil
 }
@@ -1208,5 +1217,212 @@ func TestConfigValidationAndZeroHardcodedRepoNames(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestArtifactRuleCannotBeOverriddenByEventPayload(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		art  BuildArtifact
+	}{
+		{
+			name: "mismatched manifest_path",
+			art: BuildArtifact{
+				Component:    "api",
+				Image:        "zot.example.internal/acme/api",
+				Digest:       digestAPIv1,
+				ManifestPath: "clusters/prod/rbac/admin.yaml",
+			},
+		},
+		{
+			name: "mismatched image",
+			art: BuildArtifact{
+				Component: "api",
+				Image:     "evil.example/acme/api",
+				Digest:    digestAPIv1,
+			},
+		},
+		{
+			name: "mismatched registry_host",
+			art: BuildArtifact{
+				Component:    "api",
+				Image:        "zot.example.internal/acme/api",
+				Digest:       digestAPIv1,
+				RegistryHost: "evil.example",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wf, fs, _, _, scm, clk := newTestHarness(t, testConfig())
+			b := MergedBuild{
+				BuildID:    "b-override",
+				Repository: "acme/platform",
+				PRNumber:   910,
+				Title:      "override attempt",
+				CommitSHA:  "9109109109109109",
+				MergedAt:   clk.Now().Add(-20 * time.Minute),
+				Artifacts:  []BuildArtifact{tc.art},
+			}
+			fs.setChecks(b.Repository, b.CommitSHA, passingChecks(b.CommitSHA)...)
+			out, err := wf.CollectAndVerify(ctx, CollectAndVerifyInput{DeployEnv: "prod", Build: &b})
+			if !errors.Is(err, ErrVerificationRefused) {
+				t.Fatalf("expected ErrVerificationRefused, got err=%v", err)
+			}
+			if len(out.RefusedBuilds) != 1 || out.RefusedBuilds[0].Code != RefusalUnmappedArtifact {
+				t.Fatalf("expected RefusalUnmappedArtifact, got %+v", out.RefusedBuilds)
+			}
+			if len(scm.promotionReqs) != 0 {
+				t.Fatal("refused build must not open promotion PR")
+			}
+		})
+	}
+}
+
+func TestCrossEnvAuthorizationRefusedAcrossAllSteps(t *testing.T) {
+	ctx := context.Background()
+	wf, _, _, _, _, _ := newTestHarness(t, testConfig())
+
+	if _, err := wf.StagePromotion(ctx, BatchVerificationOutput{
+		DeployEnv: "dev", TargetEnvironment: "metal-prod", Ready: true,
+		VerifiedPins: []DigestPin{{Component: "api", Digest: digestAPIv1}},
+	}); !errors.Is(err, deliverable.ErrNotAuthorized) {
+		t.Fatalf("StagePromotion must refuse mismatched deploy_env, got %v", err)
+	}
+	if _, err := wf.EvaluateHumanGate(ctx, HumanGateInput{DeployEnv: "dev", PromotionID: "promo-1"}); !errors.Is(err, deliverable.ErrNotAuthorized) {
+		t.Fatalf("EvaluateHumanGate must refuse mismatched deploy_env, got %v", err)
+	}
+	if _, err := wf.RunSoakWatch(ctx, SoakWatchInput{DeployEnv: "dev", PromotionID: "promo-1"}); !errors.Is(err, deliverable.ErrNotAuthorized) {
+		t.Fatalf("RunSoakWatch must refuse mismatched deploy_env, got %v", err)
+	}
+}
+
+func TestStagePromotionOpensNewPRWhenActivePRClosedExternally(t *testing.T) {
+	ctx := context.Background()
+	wf, fs, _, _, scm, clk := newTestHarness(t, testConfig())
+
+	b1 := MergedBuild{
+		BuildID: "b-ext-1", Repository: "acme/platform", PRNumber: 920,
+		Title: "first", CommitSHA: "9209209209209209",
+		MergedAt:  clk.Now().Add(-20 * time.Minute),
+		Artifacts: []BuildArtifact{{Component: "api", Image: "zot.example.internal/acme/api", Digest: digestAPIv1}},
+	}
+	fs.setChecks(b1.Repository, b1.CommitSHA, passingChecks(b1.CommitSHA)...)
+	batch1, err := wf.CollectAndVerify(ctx, CollectAndVerifyInput{DeployEnv: "prod", Build: &b1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged1, err := wf.StagePromotion(ctx, batch1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Operator closes PR #50 externally before next batch arrives.
+	scm.closePRWithoutMerge(staged1.PR.Number)
+
+	clk.Advance(time.Minute)
+	b2 := MergedBuild{
+		BuildID: "b-ext-2", Repository: "acme/platform", PRNumber: 921,
+		Title: "second", CommitSHA: "9219219219219219",
+		MergedAt:  clk.Now().Add(-20 * time.Minute),
+		Artifacts: []BuildArtifact{{Component: "api", Image: "zot.example.internal/acme/api", Digest: digestAPIv2}},
+	}
+	fs.setChecks(b2.Repository, b2.CommitSHA, passingChecks(b2.CommitSHA)...)
+	batch2, err := wf.CollectAndVerify(ctx, CollectAndVerifyInput{DeployEnv: "prod", Build: &b2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged2, err := wf.StagePromotion(ctx, batch2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged2.UpdatedExistingPR || staged2.PR.Number == staged1.PR.Number {
+		t.Fatalf("expected fresh promotion PR when prior PR was closed externally; got %+v vs %+v", staged2.PR, staged1.PR)
+	}
+}
+
+func TestSoakWatchNonZeroQueryWindowsAndEscalationRetry(t *testing.T) {
+	ctx := context.Background()
+	wf, fs, _, oo, scm, clk := newTestHarness(t, testConfig())
+
+	b := MergedBuild{
+		BuildID: "b-win", Repository: "acme/platform", PRNumber: 930,
+		Title: "regression on poll 1", CommitSHA: "9309309309309309",
+		MergedAt:  clk.Now().Add(-20 * time.Minute),
+		Artifacts: []BuildArtifact{{Component: "api", Image: "zot.example.internal/acme/api", Digest: digestAPIv1}},
+	}
+	fs.setChecks(b.Repository, b.CommitSHA, passingChecks(b.CommitSHA)...)
+	batch, err := wf.CollectAndVerify(ctx, CollectAndVerifyInput{DeployEnv: "prod", Build: &b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := wf.StagePromotion(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scm.humanMergePR(staged.PR.Number, "operator", clk.Now())
+	if _, err := wf.EvaluateHumanGate(ctx, HumanGateInput{DeployEnv: "prod", PromotionID: staged.PromotionID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regression trips immediately on poll 1 AND escalation transiently fails.
+	oo.polls = []soakPollFixture{{
+		errRate: ErrorRateSample{ErrorRatePct: 25.0, ErrorCount: 25, TotalCount: 100},
+	}}
+	fs.escalateErr = errors.New("transient inbox unavailable")
+
+	firstOut, err := wf.RunSoakWatch(ctx, SoakWatchInput{DeployEnv: "prod", PromotionID: staged.PromotionID})
+	if err == nil {
+		t.Fatal("expected escalation error on first attempt")
+	}
+	if firstOut.RollbackPR == nil || len(scm.rollbackReqs) != 1 {
+		t.Fatalf("expected rollback PR opened once before escalation failure, got %d", len(scm.rollbackReqs))
+	}
+	for i, w := range oo.windows {
+		if !w.Start.Before(w.End) {
+			t.Fatalf("OpenObserve query window[%d] must have Start < End, got %+v", i, w)
+		}
+	}
+
+	// Retry after escalation recovers: must emit escalation WITHOUT opening a duplicate rollback PR.
+	fs.escalateErr = nil
+	retryOut, err := wf.RunSoakWatch(ctx, SoakWatchInput{DeployEnv: "prod", PromotionID: staged.PromotionID})
+	if err != nil {
+		t.Fatalf("retry RunSoakWatch: %v", err)
+	}
+	if !retryOut.EscalationEmitted || len(fs.escalations) != 1 {
+		t.Fatalf("expected escalation emitted on retry, got %+v (count=%d)", retryOut, len(fs.escalations))
+	}
+	if len(scm.rollbackReqs) != 1 {
+		t.Fatalf("retry must not open duplicate rollback PR, got %d", len(scm.rollbackReqs))
+	}
+}
+
+func TestSoakWatchAutoRollbackDisabledMarksFailed(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	f := false
+	cfg.Soak.AutoRollback = &f
+	wf, fs, _, oo, scm, clk := newTestHarness(t, cfg)
+
+	b := MergedBuild{
+		BuildID: "b-no-rb", Repository: "acme/platform", PRNumber: 940,
+		Title: "no auto rollback", CommitSHA: "9409409409409409",
+		MergedAt:  clk.Now().Add(-20 * time.Minute),
+		Artifacts: []BuildArtifact{{Component: "api", Image: "zot.example.internal/acme/api", Digest: digestAPIv1}},
+	}
+	fs.setChecks(b.Repository, b.CommitSHA, passingChecks(b.CommitSHA)...)
+	batch, _ := wf.CollectAndVerify(ctx, CollectAndVerifyInput{DeployEnv: "prod", Build: &b})
+	staged, _ := wf.StagePromotion(ctx, batch)
+	scm.humanMergePR(staged.PR.Number, "operator", clk.Now())
+	_, _ = wf.EvaluateHumanGate(ctx, HumanGateInput{DeployEnv: "prod", PromotionID: staged.PromotionID})
+
+	oo.polls = []soakPollFixture{{errRate: ErrorRateSample{ErrorRatePct: 20.0, ErrorCount: 20, TotalCount: 100}}}
+	out, err := wf.RunSoakWatch(ctx, SoakWatchInput{DeployEnv: "prod", PromotionID: staged.PromotionID})
+	if err != nil {
+		t.Fatalf("RunSoakWatch: %v", err)
+	}
+	if out.Status != PromotionStatusFailed || out.RollbackPR != nil || len(scm.rollbackReqs) != 0 || !out.EscalationEmitted {
+		t.Fatalf("expected failed status without rollback PR and with escalation, got %+v", out)
 	}
 }

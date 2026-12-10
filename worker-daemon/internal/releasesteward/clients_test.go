@@ -234,4 +234,138 @@ func TestHTTPZotClientVerifySignedDigest(t *testing.T) {
 	if err != nil || vTag.Exists || vTag.Signed {
 		t.Fatalf("expected invalid tag rejected, got %+v err=%v", vTag, err)
 	}
+
+	// 6. Traversal image path rejected without HTTP call.
+	vTrav, err := zot.VerifySignedDigest(ctx, "zot.example.internal", "zot.example.internal/acme/../secret", digestAPIv1)
+	if err != nil || vTrav.Exists || vTrav.Signed {
+		t.Fatalf("expected traversal image path rejected, got %+v err=%v", vTrav, err)
+	}
+}
+
+func TestMCPClientIsErrorSSEAndFleetSCM(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Write tools with out==nil must NOT swallow MCP result.isError=true.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			http.Error(w, "missing event-stream accept", http.StatusNotAcceptable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"isError": true,
+				"content": []map[string]string{{"type": "text", "text": "db down with Bearer leak-tok-42"}},
+			},
+		})
+	}))
+	defer errSrv.Close()
+
+	fsErr := NewMCPFactoryStateClient(MCPEndpoint{URL: errSrv.URL, Timeout: 5 * time.Second}, errSrv.Client())
+	err := fsErr.SavePromotion(ctx, PromotionRecord{PromotionID: "p-1"})
+	if err == nil {
+		t.Fatal("expected error when MCP write tool returns isError=true")
+	}
+	if strings.Contains(err.Error(), "leak-tok-42") {
+		t.Fatalf("error leaked bearer token: %v", err)
+	}
+
+	// 2. Streamable HTTP text/event-stream responses and MCPFleetSCMClient tools.
+	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64 `json:"id"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var structured any
+		switch req.Params.Name {
+		case "get_current_pins":
+			structured = map[string]any{"pins": map[string]DigestPin{"api": {Component: "api", Digest: digestAPIOld}}}
+		case "upsert_promotion_pr":
+			structured = PullRequestInfo{Number: 77, URL: "https://git.example/acme/fleet/pulls/77", State: "open"}
+		case "get_pull_request":
+			structured = PullRequestInfo{Number: 77, State: "merged", Merged: true, MergedBy: "op"}
+		case "open_rollback_pr":
+			structured = PullRequestInfo{Number: 78, URL: "https://git.example/acme/fleet/pulls/78", State: "open"}
+		default:
+			http.Error(w, "unknown tool", http.StatusNotFound)
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result":  map[string]any{"structuredContent": structured},
+		})
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: message\ndata: " + string(payload) + "\n\n"))
+	}))
+	defer sseSrv.Close()
+
+	scm := NewMCPFleetSCMClient(MCPEndpoint{URL: sseSrv.URL, Timeout: 5 * time.Second}, sseSrv.Client())
+	pins, err := scm.GetCurrentPins(ctx, "acme/fleet", "main", []string{"api"})
+	if err != nil || pins["api"].Digest != digestAPIOld {
+		t.Fatalf("GetCurrentPins SSE: %+v err=%v", pins, err)
+	}
+	pr, err := scm.UpsertPromotionPR(ctx, PromotionPRRequest{FleetRepo: "acme/fleet"})
+	if err != nil || pr.Number != 77 {
+		t.Fatalf("UpsertPromotionPR SSE: %+v err=%v", pr, err)
+	}
+	gotPR, err := scm.GetPullRequest(ctx, "acme/fleet", 77)
+	if err != nil || !gotPR.Merged {
+		t.Fatalf("GetPullRequest SSE: %+v err=%v", gotPR, err)
+	}
+	rbPR, err := scm.OpenRollbackPR(ctx, RollbackPRRequest{FleetRepo: "acme/fleet"})
+	if err != nil || rbPR.Number != 78 {
+		t.Fatalf("OpenRollbackPR SSE: %+v err=%v", rbPR, err)
+	}
+}
+
+func TestHTTPZotClientReturnsTransientErrorsOnReferrersAndSigTag(t *testing.T) {
+	ctx := context.Background()
+
+	// Referrers returns 503 -> must return error, not signed=false.
+	refErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/acme/api/manifests/" + digestAPIv1:
+			w.Header().Set("Docker-Content-Digest", digestAPIv1)
+			w.WriteHeader(http.StatusOK)
+		case "/v2/acme/api/referrers/" + digestAPIv1:
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer refErrSrv.Close()
+
+	z1 := NewHTTPZotClient(ZotConfig{BaseURL: refErrSrv.URL}, refErrSrv.Client())
+	if _, err := z1.VerifySignedDigest(ctx, "zot.example.internal", "zot.example.internal/acme/api", digestAPIv1); err == nil {
+		t.Fatal("expected transient error on HTTP 503 from zot referrers")
+	}
+
+	// Referrers returns 404, .sig tag returns 503 -> must return error, not signed=false.
+	sigErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/acme/api/manifests/" + digestAPIv1:
+			w.Header().Set("Docker-Content-Digest", digestAPIv1)
+			w.WriteHeader(http.StatusOK)
+		case "/v2/acme/api/referrers/" + digestAPIv1:
+			http.NotFound(w, r)
+		case "/v2/acme/api/manifests/" + strings.Replace(digestAPIv1, ":", "-", 1) + ".sig":
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sigErrSrv.Close()
+
+	z2 := NewHTTPZotClient(ZotConfig{BaseURL: sigErrSrv.URL}, sigErrSrv.Client())
+	if _, err := z2.VerifySignedDigest(ctx, "zot.example.internal", "zot.example.internal/acme/api", digestAPIv1); err == nil {
+		t.Fatal("expected transient error on HTTP 503 from zot .sig tag")
+	}
 }

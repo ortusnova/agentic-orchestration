@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -118,6 +119,44 @@ func New(cfg Config, deps Dependencies) (*Workflow, error) {
 
 // Config returns the normalized workflow configuration.
 func (w *Workflow) Config() Config { return w.cfg }
+
+// NewFromConfig builds a live release-steward Workflow wired to the HTTP/MCP
+// endpoints named in cfg. It fails closed if any required endpoint URL is unset.
+func NewFromConfig(cfg Config, httpClient *http.Client, log *slog.Logger) (*Workflow, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(norm.FactoryState.URL) == "" {
+		return nil, errors.New("release-steward: factory_state.url is required")
+	}
+	if strings.TrimSpace(norm.OpenObserve.URL) == "" {
+		return nil, errors.New("release-steward: openobserve.url is required")
+	}
+	if strings.TrimSpace(norm.Zot.BaseURL) == "" {
+		return nil, errors.New("release-steward: zot.base_url is required")
+	}
+	if strings.TrimSpace(norm.Fleet.SCM.URL) == "" {
+		return nil, errors.New("release-steward: fleet.scm.url is required")
+	}
+	return New(norm, Dependencies{
+		FactoryState: NewMCPFactoryStateClient(norm.FactoryState, httpClient),
+		Zot:          NewHTTPZotClient(norm.Zot, httpClient),
+		OpenObserve:  NewMCPOpenObserveClient(norm.OpenObserve, httpClient),
+		FleetSCM:     NewMCPFleetSCMClient(norm.Fleet.SCM, httpClient),
+		Log:          log,
+	})
+}
+
+// NewFromConfigFile loads a deployment JSON config file from disk and builds a
+// live release-steward Workflow.
+func NewFromConfigFile(filePath string, httpClient *http.Client, log *slog.Logger) (*Workflow, error) {
+	cfg, err := LoadConfigFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	return NewFromConfig(cfg, httpClient, log)
+}
 
 // CollectAndVerify ingests an optional pr.merged build into factory-state,
 // evaluates the batch window (bypassing it on urgent ops-repair fast-paths),
@@ -315,6 +354,12 @@ func (w *Workflow) CollectAndVerify(ctx context.Context, in CollectAndVerifyInpu
 // records the awaiting-approval promotion in factory-state, and never
 // auto-merges prod fleet manifests in v1.
 func (w *Workflow) StagePromotion(ctx context.Context, batch BatchVerificationOutput) (StagePromotionOutput, error) {
+	if batch.DeployEnv != "" && batch.DeployEnv != w.cfg.DeployEnv {
+		return StagePromotionOutput{}, fmt.Errorf("%w: deploy_env %q does not match workflow %q", deliverable.ErrNotAuthorized, batch.DeployEnv, w.cfg.DeployEnv)
+	}
+	if batch.TargetEnvironment != "" && batch.TargetEnvironment != w.cfg.TargetEnvironment {
+		return StagePromotionOutput{}, fmt.Errorf("%w: target_environment %q does not match workflow %q", deliverable.ErrNotAuthorized, batch.TargetEnvironment, w.cfg.TargetEnvironment)
+	}
 	if !batch.Ready || len(batch.VerifiedPins) == 0 {
 		return StagePromotionOutput{
 			Skipped:           true,
@@ -333,6 +378,15 @@ func (w *Workflow) StagePromotion(ctx context.Context, batch BatchVerificationOu
 	updating := active != nil &&
 		(active.Status == PromotionStatusStaging || active.Status == PromotionStatusAwaitingApproval) &&
 		active.PR.Number > 0 && !active.PR.Merged
+	if updating {
+		livePR, perr := w.fleetSCM.GetPullRequest(ctx, w.cfg.Fleet.Repository, active.PR.Number)
+		if perr != nil {
+			return StagePromotionOutput{}, fmt.Errorf("release-steward: inspect active promotion PR #%d: %w", active.PR.Number, perr)
+		}
+		if livePR.Merged || strings.EqualFold(livePR.State, "closed") {
+			updating = false
+		}
+	}
 
 	promotionID := fmt.Sprintf("promo-%s-%s", sanitizeBranchToken(w.cfg.TargetEnvironment), now.UTC().Format("20060102T150405Z"))
 	branch := w.cfg.Fleet.PromotionBranchPrefix + promotionID
@@ -523,6 +577,18 @@ func (w *Workflow) StagePromotion(ctx context.Context, batch BatchVerificationOu
 // it returns NeedsHuman=true so hatchet.Worker parks the durable step without
 // retrying or auto-merging.
 func (w *Workflow) EvaluateHumanGate(ctx context.Context, in HumanGateInput) (HumanGateOutput, error) {
+	if in.DeployEnv != "" && in.DeployEnv != w.cfg.DeployEnv {
+		return HumanGateOutput{}, fmt.Errorf("%w: deploy_env %q does not match workflow %q", deliverable.ErrNotAuthorized, in.DeployEnv, w.cfg.DeployEnv)
+	}
+	if in.Skipped {
+		return HumanGateOutput{
+			Skipped:       true,
+			SkipReason:    in.SkipReason,
+			Approved:      false,
+			NeedsHuman:    false,
+			VerdictReason: in.SkipReason,
+		}, nil
+	}
 	rec, err := w.loadPromotion(ctx, in.PromotionID)
 	if err != nil {
 		return HumanGateOutput{}, err
@@ -610,6 +676,21 @@ func (w *Workflow) EvaluateHumanGate(ctx context.Context, in HumanGateInput) (Hu
 // and traces, automatically opens a clean rollback PR restoring exact prior
 // pinned digests, and emits an urgent operator escalation.
 func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWatchOutput, error) {
+	if in.DeployEnv != "" && in.DeployEnv != w.cfg.DeployEnv {
+		return SoakWatchOutput{}, fmt.Errorf("%w: deploy_env %q does not match workflow %q", deliverable.ErrNotAuthorized, in.DeployEnv, w.cfg.DeployEnv)
+	}
+	if in.Skipped {
+		summary := in.SkipReason
+		if summary == "" {
+			summary = "soak watch skipped because no promotion was staged"
+		}
+		return SoakWatchOutput{
+			Skipped:    true,
+			SkipReason: in.SkipReason,
+			Healthy:    true,
+			Summary:    summary,
+		}, nil
+	}
 	rec, err := w.loadPromotion(ctx, in.PromotionID)
 	if err != nil {
 		return SoakWatchOutput{}, err
@@ -623,16 +704,26 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 		}, nil
 	}
 	if rec.Status == PromotionStatusRolledBack && rec.RollbackPR != nil {
-		return SoakWatchOutput{
+		out := SoakWatchOutput{
 			PromotionID:        rec.PromotionID,
 			Status:             PromotionStatusRolledBack,
 			Healthy:            false,
 			RegressionDetected: true,
 			RollbackPR:         rec.RollbackPR,
 			RestoredPins:       rec.RollbackPins,
-			EscalationEmitted:  true,
+			EscalationEmitted:  rec.EscalationEmitted,
 			Summary:            fmt.Sprintf("rollback PR #%d already opened for promotion %s", rec.RollbackPR.Number, rec.PromotionID),
-		}, nil
+		}
+		if !rec.EscalationEmitted && w.cfg.Soak.EscalateOnRegressionEnabled() {
+			if eerr := w.emitRegressionEscalation(ctx, *rec, out, rec.RollbackPR.URL); eerr != nil {
+				return out, fmt.Errorf("release-steward: emit urgent escalation: %w", eerr)
+			}
+			rec.EscalationEmitted = true
+			rec.UpdatedAt = w.clock.Now()
+			_ = w.factoryState.SavePromotion(ctx, *rec)
+			out.EscalationEmitted = true
+		}
+		return out, nil
 	}
 
 	prNumber := in.PRNumber
@@ -674,9 +765,12 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 
 	for {
 		pollNow := w.clock.Now()
-		windowStart := soakStart
-		if pollStart := pollNow.Add(-w.cfg.Soak.PollInterval); pollStart.After(soakStart) {
-			windowStart = pollStart
+		windowStart := pollNow.Add(-w.cfg.Soak.PollInterval)
+		if !rec.PR.MergedAt.IsZero() && rec.PR.MergedAt.After(windowStart) && rec.PR.MergedAt.Before(pollNow) {
+			windowStart = rec.PR.MergedAt
+		}
+		if !windowStart.Before(pollNow) {
+			windowStart = pollNow.Add(-time.Second)
 		}
 		window := TimeRange{Start: windowStart, End: pollNow}
 
@@ -750,7 +844,14 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 	}
 
 	// Regression detected: collect correlated error logs & traces from openobserve-ro.
-	corrWindow := TimeRange{Start: soakStart, End: finishedAt}
+	corrStart := soakStart
+	if !corrStart.Before(finishedAt) {
+		corrStart = finishedAt.Add(-w.cfg.Soak.PollInterval)
+	}
+	if !corrStart.Before(finishedAt) {
+		corrStart = finishedAt.Add(-time.Second)
+	}
+	corrWindow := TimeRange{Start: corrStart, End: finishedAt}
 	corrLogs, corrTraces, corrErr := w.openObserve.QueryCorrelatedEvidence(
 		ctx, w.cfg.Soak.TraceCorrelationQuery, corrWindow, w.cfg.Soak.CorrelatedEvidenceLimit,
 	)
@@ -764,9 +865,16 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 		corrLogs = slices.Clone(lastTopErrors)
 	}
 
+	outStatus := PromotionStatusFailed
+	var restoredPins []DigestPin
+	if w.cfg.Soak.AutoRollbackEnabled() {
+		outStatus = PromotionStatusRolledBack
+		restoredPins = slices.Clone(rec.RollbackPins)
+	}
+
 	out := SoakWatchOutput{
 		PromotionID:        rec.PromotionID,
-		Status:             PromotionStatusRolledBack,
+		Status:             outStatus,
 		Healthy:            false,
 		RegressionDetected: true,
 		PollsCompleted:     polls,
@@ -778,15 +886,16 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 		ActiveAlerts:       lastAlerts,
 		CorrelatedLogs:     corrLogs,
 		CorrelatedTraces:   corrTraces,
-		RestoredPins:       slices.Clone(rec.RollbackPins),
+		RestoredPins:       restoredPins,
 	}
 
 	var rollbackPR *PullRequestInfo
 	if w.cfg.Soak.AutoRollbackEnabled() {
 		if len(rec.RollbackPins) == 0 {
 			if w.cfg.Soak.EscalateOnRegressionEnabled() {
-				_ = w.emitRegressionEscalation(ctx, *rec, out, "")
-				out.EscalationEmitted = true
+				if eerr := w.emitRegressionEscalation(ctx, *rec, out, ""); eerr == nil {
+					out.EscalationEmitted = true
+				}
 			}
 			return out, fmt.Errorf("%w: promotion %s regressed but has no rollback pins", ErrNoRollbackPins, rec.PromotionID)
 		}
@@ -816,8 +925,9 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 		})
 		if rerr != nil {
 			if w.cfg.Soak.EscalateOnRegressionEnabled() {
-				_ = w.emitRegressionEscalation(ctx, *rec, out, "")
-				out.EscalationEmitted = true
+				if eerr := w.emitRegressionEscalation(ctx, *rec, out, ""); eerr == nil {
+					out.EscalationEmitted = true
+				}
 			}
 			return out, fmt.Errorf("release-steward: open rollback PR: %w", rerr)
 		}
@@ -826,7 +936,7 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 		rec.RollbackPR = rollbackPR
 	}
 
-	rec.Status = PromotionStatusRolledBack
+	rec.Status = outStatus
 	rec.UpdatedAt = finishedAt
 	if err := w.factoryState.SavePromotion(ctx, *rec); err != nil {
 		return out, fmt.Errorf("release-steward: save rollback state: %w", err)
@@ -841,10 +951,18 @@ func (w *Workflow) RunSoakWatch(ctx context.Context, in SoakWatchInput) (SoakWat
 			return out, fmt.Errorf("release-steward: emit urgent escalation: %w", err)
 		}
 		out.EscalationEmitted = true
+		rec.EscalationEmitted = true
+		rec.UpdatedAt = w.clock.Now()
+		_ = w.factoryState.SavePromotion(ctx, *rec)
 	}
 
-	out.Summary = fmt.Sprintf("post-rollout regression detected (%d breach(es)); opened rollback PR restoring %d prior digest(s)",
-		len(lastBreaches), len(rec.RollbackPins))
+	if rollbackPR != nil {
+		out.Summary = fmt.Sprintf("post-rollout regression detected (%d breach(es)); opened rollback PR restoring %d prior digest(s)",
+			len(lastBreaches), len(rec.RollbackPins))
+	} else {
+		out.Summary = fmt.Sprintf("post-rollout regression detected (%d breach(es)); automatic rollback disabled by policy",
+			len(lastBreaches))
+	}
 	w.log.Warn("post-rollout regression triggered automated rollback PR",
 		slog.String("promotion_id", rec.PromotionID),
 		slog.String("rollback_pr_url", rollbackURL),
@@ -975,27 +1093,61 @@ func (w *Workflow) verifyBuild(ctx context.Context, build MergedBuild) ([]Digest
 		requireSigned := w.cfg.RequireSignatures()
 
 		if hasRule {
-			if manifestPath == "" {
-				manifestPath = rule.ManifestPath
+			if art.ManifestPath != "" && art.ManifestPath != rule.ManifestPath {
+				return nil, nil, nil, &RefusedBuild{
+					BuildID:    build.BuildID,
+					Repository: build.Repository,
+					PRNumber:   build.PRNumber,
+					CommitSHA:  build.CommitSHA,
+					Code:       RefusalUnmappedArtifact,
+					Reason:     fmt.Sprintf("artifact %q manifest_path %q does not match configured %q", rule.Component, art.ManifestPath, rule.ManifestPath),
+				}, nil
 			}
-			if component == "" {
-				component = rule.Component
+			if art.Image != "" && art.Image != rule.Image {
+				return nil, nil, nil, &RefusedBuild{
+					BuildID:    build.BuildID,
+					Repository: build.Repository,
+					PRNumber:   build.PRNumber,
+					CommitSHA:  build.CommitSHA,
+					Code:       RefusalUnmappedArtifact,
+					Reason:     fmt.Sprintf("artifact %q image %q does not match configured %q", rule.Component, art.Image, rule.Image),
+				}, nil
 			}
-			if image == "" {
-				image = rule.Image
+			expectedHost := rule.RegistryHost
+			if expectedHost == "" {
+				expectedHost = w.cfg.Zot.RegistryHost
 			}
-			if registryHost == "" {
-				registryHost = rule.RegistryHost
+			if art.RegistryHost != "" && expectedHost != "" && art.RegistryHost != expectedHost {
+				return nil, nil, nil, &RefusedBuild{
+					BuildID:    build.BuildID,
+					Repository: build.Repository,
+					PRNumber:   build.PRNumber,
+					CommitSHA:  build.CommitSHA,
+					Code:       RefusalUnmappedArtifact,
+					Reason:     fmt.Sprintf("artifact %q registry_host %q does not match configured %q", rule.Component, art.RegistryHost, expectedHost),
+				}, nil
 			}
+			manifestPath = rule.ManifestPath
+			component = rule.Component
+			image = rule.Image
+			registryHost = expectedHost
 			if len(rule.RequiredChecks) > 0 {
 				reqChecks = rule.RequiredChecks
 			}
 			if rule.RequireSigned != nil {
 				requireSigned = *rule.RequireSigned
 			}
-		}
-		if registryHost == "" {
+		} else if registryHost == "" {
 			registryHost = w.cfg.Zot.RegistryHost
+		} else if w.cfg.Zot.RegistryHost != "" && registryHost != w.cfg.Zot.RegistryHost {
+			return nil, nil, nil, &RefusedBuild{
+				BuildID:    build.BuildID,
+				Repository: build.Repository,
+				PRNumber:   build.PRNumber,
+				CommitSHA:  build.CommitSHA,
+				Code:       RefusalUnmappedArtifact,
+				Reason:     fmt.Sprintf("artifact %q registry_host %q does not match configured %q", component, registryHost, w.cfg.Zot.RegistryHost),
+			}, nil
 		}
 		if !ValidRelativeManifestPath(manifestPath) {
 			return nil, nil, nil, &RefusedBuild{
@@ -1150,6 +1302,12 @@ func (w *Workflow) loadPromotion(ctx context.Context, promotionID string) (*Prom
 	}
 	if rec == nil {
 		return nil, fmt.Errorf("release-steward: promotion %q not found", promotionID)
+	}
+	if rec.DeployEnv != "" && rec.DeployEnv != w.cfg.DeployEnv {
+		return nil, fmt.Errorf("%w: promotion %q deploy_env %q does not match workflow %q", deliverable.ErrNotAuthorized, rec.PromotionID, rec.DeployEnv, w.cfg.DeployEnv)
+	}
+	if rec.TargetEnvironment != "" && rec.TargetEnvironment != w.cfg.TargetEnvironment {
+		return nil, fmt.Errorf("%w: promotion %q target_environment %q does not match workflow %q", deliverable.ErrNotAuthorized, rec.PromotionID, rec.TargetEnvironment, w.cfg.TargetEnvironment)
 	}
 	return rec, nil
 }

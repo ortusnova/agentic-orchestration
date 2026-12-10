@@ -199,6 +199,7 @@ type PromotionRecord struct {
 	CheckResults        map[string][]CheckResult `json:"check_results,omitempty"`
 	ProofBundle         string                   `json:"proof_bundle"`
 	PolicyDecision      PromotionPolicyDecision  `json:"policy_decision"`
+	EscalationEmitted   bool                     `json:"escalation_emitted,omitempty"`
 	CreatedAt           time.Time                `json:"created_at"`
 	UpdatedAt           time.Time                `json:"updated_at"`
 }
@@ -225,12 +226,16 @@ type HumanGateInput struct {
 	DeployEnv   string `json:"deploy_env"`
 	PromotionID string `json:"promotion_id,omitempty"`
 	PRNumber    int    `json:"pr_number,omitempty"`
+	Skipped     bool   `json:"skipped,omitempty"`
+	SkipReason  string `json:"skip_reason,omitempty"`
 }
 
 // HumanGateOutput is the output of StepHumanApprovalGate. When NeedsHuman is
 // true, hatchet.Worker automatically parks the step as ErrorKindHumanWait with
 // ShouldNotRetry=true.
 type HumanGateOutput struct {
+	Skipped        bool                    `json:"skipped,omitempty"`
+	SkipReason     string                  `json:"skip_reason,omitempty"`
 	Approved       bool                    `json:"approved"`
 	NeedsHuman     bool                    `json:"needs_human"`
 	VerdictReason  string                  `json:"verdict_reason,omitempty"`
@@ -245,6 +250,8 @@ type SoakWatchInput struct {
 	DeployEnv   string `json:"deploy_env"`
 	PromotionID string `json:"promotion_id,omitempty"`
 	PRNumber    int    `json:"pr_number,omitempty"`
+	Skipped     bool   `json:"skipped,omitempty"`
+	SkipReason  string `json:"skip_reason,omitempty"`
 }
 
 // TimeRange defines an OpenObserve query window.
@@ -321,6 +328,8 @@ type ThresholdBreach struct {
 
 // SoakWatchOutput is the output of StepSoakWatch.
 type SoakWatchOutput struct {
+	Skipped            bool              `json:"skipped,omitempty"`
+	SkipReason         string            `json:"skip_reason,omitempty"`
 	PromotionID        string            `json:"promotion_id"`
 	Status             PromotionStatus   `json:"status"` // "promoted" or "rolled_back"
 	Healthy            bool              `json:"healthy"`

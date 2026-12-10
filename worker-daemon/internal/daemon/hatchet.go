@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -212,12 +213,33 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 	wsRoot := filepath.Join(cfg.StateDir, "workspaces")
 	scm := engineering.NewGitHubSCM(githubTokenFile, &http.Client{Timeout: 30 * time.Second})
 	scm.WorkspaceRoot = wsRoot
-	return NewHatchetRuntime(cfg, EngineeringOptions{
+	wopt := HatchetWorkerOptions{TLS: tlsConfig, Log: log}
+	if cfg.Hatchet.ReleaseStewardConfig != "" {
+		rsCfg, err := releasesteward.LoadConfigFile(cfg.Hatchet.ReleaseStewardConfig)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: load release_steward_config: %w", err)
+		}
+		if rsCfg.DeployEnv != cfg.DeployEnv {
+			return nil, fmt.Errorf("daemon: release_steward_config deploy_env %q does not match worker deploy_env %q", rsCfg.DeployEnv, cfg.DeployEnv)
+		}
+		rsTLS := tlsConfig
+		if rsTLS == nil {
+			if rsTLS, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
+				return nil, err
+			}
+		}
+		wf, err := releasesteward.NewFromConfig(rsCfg, cp.HTTPClient(rsTLS), log)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init release-steward workflow: %w", err)
+		}
+		wopt.ReleaseSteward = wf
+	}
+	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
 		PlanStore:     &engineering.PlanStore{Dir: filepath.Join(cfg.StateDir, "plan-store")},
 		WorkspaceRoot: wsRoot,
 		Gates:         &engineering.CIGate{},
 		SCM:           scm,
-	}, tlsConfig, log)
+	}, wopt)
 }
 
 // HTTPClient returns the daemon's HTTP client for a TLS configuration.

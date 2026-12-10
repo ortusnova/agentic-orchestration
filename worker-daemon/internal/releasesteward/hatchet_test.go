@@ -431,3 +431,123 @@ func TestReleaseStewardWorkflowRunsOnHatchetWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("LoadConfigFile: %+v err=%v", loaded, err)
 	}
 }
+
+// TestSkippedBatchWindowCompletesFourStepDAGCleanly verifies that when a
+// pr.merged event queues a build inside an open batch window, all four Hatchet
+// DAG steps complete cleanly with Skipped=true rather than failing or hijacking
+// an unrelated active promotion.
+func TestSkippedBatchWindowCompletesFourStepDAGCleanly(t *testing.T) {
+	token := "hatchet-prod-steward-skip-token"
+	tokenFile := writeTempToken(t, token)
+
+	srvTLS, cliTLS := selfSignedTLS(t, "hatchet.example.internal")
+	engine := newFakeHatchetEngine(token)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(srvTLS)))
+	dispatcher.RegisterDispatcherServer(srv, engine)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
+
+	wfCfg := testConfig()
+	wf, fs, _, _, scm, clk := newTestHarness(t, wfCfg)
+	steps, err := Steps(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := hatchet.NewRegistry()
+	if err := reg.Register(steps...); err != nil {
+		t.Fatal(err)
+	}
+
+	workerCfg := config.Config{
+		WorkerID:     "steward-worker-skip",
+		DeployEnv:    "prod",
+		RunSlots:     2,
+		StateDir:     t.TempDir(),
+		DiskPath:     t.TempDir(),
+		ControlPlane: config.ControlPlane{URL: "https://" + lis.Addr().String()},
+		Hatchet:      &config.Hatchet{URL: "https://" + lis.Addr().String(), TokenFile: tokenFile, TenantID: "tenant-prod"},
+	}
+	w, err := hatchet.NewWorker(hatchet.Options{
+		Config: workerCfg, Registry: reg, Probe: stubProbe{}, Log: slog.New(slog.DiscardHandler), TLS: cliTLS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("worker Run: %v", err)
+		}
+	})
+	waitCond(t, "worker registration", func() bool { return w.WorkerID() == "w-steward" })
+
+	b := MergedBuild{
+		BuildID:    "b-wait-1",
+		Repository: "acme/platform",
+		PRNumber:   950,
+		Title:      "standard build inside batch window",
+		CommitSHA:  "9509509509509509",
+		MergedAt:   clk.Now(),
+		Artifacts:  []BuildArtifact{{Component: "api", Image: "zot.example.internal/acme/api", Digest: digestAPIv1}},
+	}
+	fs.setChecks(b.Repository, b.CommitSHA, passingChecks(b.CommitSHA)...)
+
+	// 1. collect_and_verify -> waiting_batch_window
+	p1, _ := json.Marshal(map[string]any{"deploy_env": "prod", "input": CollectAndVerifyInput{DeployEnv: "prod", Build: &b}})
+	engine.queue <- &dispatcher.AssignedAction{
+		ActionType: dispatcher.ActionType_START_STEP_RUN, ActionId: ActionName(StepCollectAndVerify),
+		TaskRunExternalId: "skip-1", WorkflowRunId: "wf-skip", ActionPayload: string(p1),
+	}
+	waitCond(t, "collect_and_verify waiting", func() bool {
+		return len(engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1
+	})
+	out1 := engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[0].GetEventPayload()
+
+	// 2. stage_promotion -> skipped
+	p2, _ := json.Marshal(map[string]any{"deploy_env": "prod", "parents": map[string]json.RawMessage{StepCollectAndVerify: json.RawMessage(out1)}})
+	engine.queue <- &dispatcher.AssignedAction{
+		ActionType: dispatcher.ActionType_START_STEP_RUN, ActionId: ActionName(StepStagePromotion),
+		TaskRunExternalId: "skip-2", WorkflowRunId: "wf-skip", ActionPayload: string(p2),
+	}
+	waitCond(t, "stage_promotion skipped", func() bool {
+		return len(engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2
+	})
+	out2 := engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[1].GetEventPayload()
+
+	// 3. human_approval_gate -> skipped cleanly (not failed, not parked)
+	p3, _ := json.Marshal(map[string]any{"deploy_env": "prod", "parents": map[string]json.RawMessage{StepStagePromotion: json.RawMessage(out2)}})
+	engine.queue <- &dispatcher.AssignedAction{
+		ActionType: dispatcher.ActionType_START_STEP_RUN, ActionId: ActionName(StepHumanApprovalGate),
+		TaskRunExternalId: "skip-3", WorkflowRunId: "wf-skip", ActionPayload: string(p3),
+	}
+	waitCond(t, "human_approval_gate skipped", func() bool {
+		return len(engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3
+	})
+	out3 := engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[2].GetEventPayload()
+
+	// 4. soak_watch -> skipped cleanly
+	p4, _ := json.Marshal(map[string]any{"deploy_env": "prod", "parents": map[string]json.RawMessage{StepHumanApprovalGate: json.RawMessage(out3)}})
+	engine.queue <- &dispatcher.AssignedAction{
+		ActionType: dispatcher.ActionType_START_STEP_RUN, ActionId: ActionName(StepSoakWatch),
+		TaskRunExternalId: "skip-4", WorkflowRunId: "wf-skip", ActionPayload: string(p4),
+	}
+	waitCond(t, "soak_watch skipped", func() bool {
+		return len(engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4
+	})
+	if failed := engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
+		t.Fatalf("expected zero failed events for skipped DAG run, got %+v", failed)
+	}
+	if len(scm.promotionReqs) != 0 {
+		t.Fatalf("expected zero fleet PRs while batch window is open")
+	}
+}

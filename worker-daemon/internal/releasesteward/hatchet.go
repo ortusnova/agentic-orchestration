@@ -197,6 +197,12 @@ func decodeHumanGateInput(in hatchet.StepInput, cfg Config) (HumanGateInput, err
 	if raw, ok := parentOrPayload(in, StepStagePromotion, "stage"); ok {
 		var staged StagePromotionOutput
 		if err := remarshal(raw, &staged); err == nil {
+			if staged.Skipped {
+				req.Skipped = true
+				if req.SkipReason == "" {
+					req.SkipReason = staged.SkipReason
+				}
+			}
 			if req.PromotionID == "" {
 				req.PromotionID = staged.PromotionID
 			}
@@ -222,6 +228,12 @@ func decodeSoakWatchInput(in hatchet.StepInput, cfg Config) (SoakWatchInput, err
 	if raw, ok := parentOrPayload(in, StepHumanApprovalGate, "human_gate"); ok {
 		var gate HumanGateOutput
 		if err := remarshal(raw, &gate); err == nil {
+			if gate.Skipped {
+				req.Skipped = true
+				if req.SkipReason == "" {
+					req.SkipReason = gate.SkipReason
+				}
+			}
 			if req.PromotionID == "" {
 				req.PromotionID = gate.PromotionID
 			}
@@ -230,10 +242,16 @@ func decodeSoakWatchInput(in hatchet.StepInput, cfg Config) (SoakWatchInput, err
 			}
 		}
 	}
-	if req.PromotionID == "" {
+	if req.PromotionID == "" && !req.Skipped {
 		if raw, ok := parentOrPayload(in, StepStagePromotion, "stage"); ok {
 			var staged StagePromotionOutput
 			if err := remarshal(raw, &staged); err == nil {
+				if staged.Skipped {
+					req.Skipped = true
+					if req.SkipReason == "" {
+						req.SkipReason = staged.SkipReason
+					}
+				}
 				req.PromotionID = staged.PromotionID
 				if req.PRNumber == 0 {
 					req.PRNumber = staged.PR.Number

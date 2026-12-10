@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -337,5 +339,49 @@ func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
 	}
 	if got := r.Worker.Actions(); len(got) != 8 {
 		t.Fatalf("expected 8 actions (4 engineering + 4 release-steward), got %d: %v", len(got), got)
+	}
+}
+
+// TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig verifies that setting
+// hatchet.release_steward_config wires the live release-steward workflow into
+// NewDefaultHatchetRuntime and refuses deploy_env mismatches fail-closed.
+func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
+	engine := newHatchetEngine(t)
+	dir := t.TempDir()
+	rsPath := filepath.Join(dir, "release-steward.json")
+	rsJSON := `{
+		"deploy_env": "prod",
+		"target_environment": "metal-prod",
+		"fleet": {"repository": "acme/fleet", "scm": {"url": "https://scm.example/mcp"}},
+		"zot": {"base_url": "https://zot.example"},
+		"factory_state": {"url": "https://fs.example/mcp"},
+		"openobserve": {"url": "https://oo.example/mcp"}
+	}`
+	if err := os.WriteFile(rsPath, []byte(rsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := parseConfig(t, hatchetConfig(engine, dir))
+	cfg.Hatchet.ReleaseStewardConfig = rsPath
+
+	r, err := NewDefaultHatchetRuntime(cfg, nil, quietLog())
+	if err != nil {
+		t.Fatalf("NewDefaultHatchetRuntime with release_steward_config: %v", err)
+	}
+	if r == nil || r.ReleaseSteward == nil {
+		t.Fatal("expected ReleaseSteward workflow loaded from config file")
+	}
+	if got := r.Worker.Actions(); len(got) != 8 {
+		t.Fatalf("expected 8 actions (4 engineering + 4 release-steward), got %d: %v", len(got), got)
+	}
+
+	// Mismatched deploy_env in release_steward_config must fail closed.
+	badPath := filepath.Join(dir, "release-steward-dev.json")
+	if err := os.WriteFile(badPath, []byte(strings.Replace(rsJSON, `"deploy_env": "prod"`, `"deploy_env": "dev"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Hatchet.ReleaseStewardConfig = badPath
+	if _, err := NewDefaultHatchetRuntime(cfg, nil, quietLog()); err == nil {
+		t.Fatal("expected deploy_env mismatch between worker and release_steward_config to fail closed")
 	}
 }

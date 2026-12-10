@@ -151,6 +151,9 @@ type FleetConfig struct {
 	PromotionLabels []string `json:"promotion_labels,omitempty"`
 	// RollbackLabels are attached to rollback PRs.
 	RollbackLabels []string `json:"rollback_labels,omitempty"`
+	// SCM optionally configures the fleet SCM MCP endpoint used by
+	// NewFromConfig/NewFromConfigFile when constructing a live workflow.
+	SCM MCPEndpoint `json:"scm,omitempty"`
 }
 
 // ZotConfig configures the zot OCI registry checked for signed image digests.
@@ -308,8 +311,14 @@ func (cfg Config) Normalize() (Config, error) {
 	if strings.TrimSpace(out.DeployEnv) == "" {
 		return Config{}, errors.New("release-steward: deploy_env is required")
 	}
+	if !componentPattern.MatchString(out.DeployEnv) {
+		return Config{}, fmt.Errorf("release-steward: deploy_env %q contains invalid characters", out.DeployEnv)
+	}
 	if strings.TrimSpace(out.TargetEnvironment) == "" {
 		return Config{}, errors.New("release-steward: target_environment is required")
+	}
+	if !componentPattern.MatchString(out.TargetEnvironment) {
+		return Config{}, fmt.Errorf("release-steward: target_environment %q contains invalid characters", out.TargetEnvironment)
 	}
 	if out.EventTrigger == "" {
 		out.EventTrigger = DefaultEventTrigger
@@ -326,8 +335,17 @@ func (cfg Config) Normalize() (Config, error) {
 	if out.Fleet.PromotionBranchPrefix == "" {
 		out.Fleet.PromotionBranchPrefix = DefaultPromotionBranchPrefix
 	}
+	if !ValidBranchName(out.Fleet.PromotionBranchPrefix + "check") {
+		return Config{}, fmt.Errorf("release-steward: invalid fleet.promotion_branch_prefix %q", out.Fleet.PromotionBranchPrefix)
+	}
 	if out.Fleet.RollbackBranchPrefix == "" {
 		out.Fleet.RollbackBranchPrefix = DefaultRollbackBranchPrefix
+	}
+	if !ValidBranchName(out.Fleet.RollbackBranchPrefix + "check") {
+		return Config{}, fmt.Errorf("release-steward: invalid fleet.rollback_branch_prefix %q", out.Fleet.RollbackBranchPrefix)
+	}
+	if err := validateMCPEndpoint("fleet.scm", &out.Fleet.SCM); err != nil {
+		return Config{}, err
 	}
 	if out.Zot.BaseURL != "" {
 		if err := validateHTTPURL("zot.base_url", out.Zot.BaseURL); err != nil {

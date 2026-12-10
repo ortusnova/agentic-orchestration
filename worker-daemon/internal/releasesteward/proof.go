@@ -2,6 +2,7 @@ package releasesteward
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -35,8 +36,8 @@ func RenderPromotionProofBundle(rec PromotionRecord, now time.Time) string {
 		b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
 		for _, build := range rec.IncludedBuilds {
 			prCell := fmt.Sprintf("#%d", build.PRNumber)
-			if build.PRURL != "" {
-				prCell = fmt.Sprintf("[#%d](%s)", build.PRNumber, sanitizeCell(build.PRURL))
+			if safeURL, ok := sanitizeLinkURL(build.PRURL); ok {
+				prCell = fmt.Sprintf("[#%d](%s)", build.PRNumber, safeURL)
 			}
 			src := build.SourceWorkflow
 			if src == "" {
@@ -96,8 +97,8 @@ func RenderPromotionProofBundle(rec PromotionRecord, now time.Time) string {
 			})
 			for _, chk := range checks {
 				summary := defaultDash(chk.Summary)
-				if chk.URL != "" {
-					summary = fmt.Sprintf("[%s](%s)", sanitizeCell(summary), sanitizeCell(chk.URL))
+				if safeURL, ok := sanitizeLinkURL(chk.URL); ok {
+					summary = fmt.Sprintf("[%s](%s)", sanitizeCell(summary), safeURL)
 				} else {
 					summary = sanitizeCell(summary)
 				}
@@ -284,8 +285,24 @@ func sanitizeCell(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "`", "'")
 	s = strings.ReplaceAll(s, "|", `\|`)
 	return strings.TrimSpace(s)
+}
+
+func sanitizeLinkURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	s := sanitizeCell(u.String())
+	s = strings.ReplaceAll(s, "(", "%28")
+	s = strings.ReplaceAll(s, ")", "%29")
+	return s, true
 }
 
 func defaultDash(s string) string {

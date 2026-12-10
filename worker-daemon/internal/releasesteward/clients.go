@@ -130,7 +130,7 @@ func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any
 		return fmt.Errorf("release-steward: build mcp %s request: %w", tool, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
 	if c.TokenFile != "" {
 		tok, terr := readTokenFile(c.TokenFile)
 		if terr != nil {
@@ -160,12 +160,33 @@ func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any
 		return fmt.Errorf("release-steward: mcp %s: %w", tool, errEmptyResponse)
 	}
 
+	payload := raw
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		extracted, ok := extractSSEJSONPayload(raw)
+		if !ok {
+			return fmt.Errorf("release-steward: decode mcp %s sse response: no JSON data event", tool)
+		}
+		payload = extracted
+	}
+
 	var rpcResp jsonRPCResponse
-	if err := json.Unmarshal(raw, &rpcResp); err != nil {
+	if err := json.Unmarshal(payload, &rpcResp); err != nil {
 		return fmt.Errorf("release-steward: decode mcp %s rpc response: %w", tool, err)
 	}
 	if rpcResp.Error != nil {
 		return fmt.Errorf("release-steward: mcp %s error %d: %s", tool, rpcResp.Error.Code, hatchet.Redact(rpcResp.Error.Message))
+	}
+
+	var toolRes mcpToolResult
+	hasToolRes := len(bytes.TrimSpace(rpcResp.Result)) > 0 &&
+		json.Unmarshal(rpcResp.Result, &toolRes) == nil &&
+		(toolRes.IsError || len(toolRes.StructuredContent) > 0 || len(toolRes.Content) > 0)
+	if hasToolRes && toolRes.IsError {
+		msg := "tool reported error"
+		if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
+			msg = toolRes.Content[0].Text
+		}
+		return fmt.Errorf("release-steward: mcp %s failed: %s", tool, hatchet.Redact(msg))
 	}
 	if out == nil {
 		return nil
@@ -174,15 +195,7 @@ func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any
 		return fmt.Errorf("release-steward: mcp %s: %w", tool, errEmptyResponse)
 	}
 
-	var toolRes mcpToolResult
-	if err := json.Unmarshal(rpcResp.Result, &toolRes); err == nil && (toolRes.IsError || len(toolRes.StructuredContent) > 0 || len(toolRes.Content) > 0) {
-		if toolRes.IsError {
-			msg := "tool reported error"
-			if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
-				msg = toolRes.Content[0].Text
-			}
-			return fmt.Errorf("release-steward: mcp %s failed: %s", tool, hatchet.Redact(msg))
-		}
+	if hasToolRes {
 		if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
 			if err := json.Unmarshal(toolRes.StructuredContent, out); err != nil {
 				return fmt.Errorf("release-steward: decode mcp %s structuredContent: %w", tool, err)
@@ -203,6 +216,33 @@ func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any
 		return fmt.Errorf("release-steward: decode mcp %s result: %w", tool, err)
 	}
 	return nil
+}
+
+func extractSSEJSONPayload(raw []byte) ([]byte, bool) {
+	var dataLines []string
+	var last []byte
+	flush := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		candidate := bytes.TrimSpace([]byte(strings.Join(dataLines, "\n")))
+		dataLines = dataLines[:0]
+		if len(candidate) > 0 && json.Valid(candidate) {
+			last = candidate
+		}
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimSpace(rest))
+		}
+	}
+	flush()
+	return last, len(last) > 0
 }
 
 // MCPFactoryStateClient implements FactoryStateClient over the factory-state
@@ -370,6 +410,62 @@ func (c *MCPOpenObserveClient) QueryCorrelatedEvidence(ctx context.Context, quer
 	return resp.Logs, resp.Traces, err
 }
 
+// MCPFleetSCMClient implements FleetSCMClient over a Streamable HTTP MCP
+// endpoint for the configured GitOps fleet repository. By design it exposes no
+// auto-merge tool in v1.
+type MCPFleetSCMClient struct {
+	Client *MCPClient
+}
+
+// NewMCPFleetSCMClient constructs a FleetSCMClient from MCPEndpoint.
+func NewMCPFleetSCMClient(ep MCPEndpoint, httpClient *http.Client) *MCPFleetSCMClient {
+	return &MCPFleetSCMClient{
+		Client: &MCPClient{
+			Endpoint:  ep.URL,
+			TokenFile: ep.TokenFile,
+			HTTP:      httpClient,
+			Timeout:   ep.Timeout,
+		},
+	}
+}
+
+// GetCurrentPins implements FleetSCMClient.
+func (c *MCPFleetSCMClient) GetCurrentPins(ctx context.Context, fleetRepo, baseBranch string, components []string) (map[string]DigestPin, error) {
+	var resp struct {
+		Pins map[string]DigestPin `json:"pins"`
+	}
+	err := c.Client.CallTool(ctx, "get_current_pins", map[string]any{
+		"fleet_repo":  fleetRepo,
+		"base_branch": baseBranch,
+		"components":  components,
+	}, &resp)
+	return resp.Pins, err
+}
+
+// UpsertPromotionPR implements FleetSCMClient.
+func (c *MCPFleetSCMClient) UpsertPromotionPR(ctx context.Context, req PromotionPRRequest) (PullRequestInfo, error) {
+	var pr PullRequestInfo
+	err := c.Client.CallTool(ctx, "upsert_promotion_pr", map[string]any{"request": req}, &pr)
+	return pr, err
+}
+
+// GetPullRequest implements FleetSCMClient.
+func (c *MCPFleetSCMClient) GetPullRequest(ctx context.Context, fleetRepo string, prNumber int) (PullRequestInfo, error) {
+	var pr PullRequestInfo
+	err := c.Client.CallTool(ctx, "get_pull_request", map[string]any{
+		"fleet_repo": fleetRepo,
+		"pr_number":  prNumber,
+	}, &pr)
+	return pr, err
+}
+
+// OpenRollbackPR implements FleetSCMClient.
+func (c *MCPFleetSCMClient) OpenRollbackPR(ctx context.Context, req RollbackPRRequest) (PullRequestInfo, error) {
+	var pr PullRequestInfo
+	err := c.Client.CallTool(ctx, "open_rollback_pr", map[string]any{"request": req}, &pr)
+	return pr, err
+}
+
 // HTTPZotClient verifies immutable OCI digests and Forgejo/BuildKit signatures
 // against a zot OCI Distribution v2 registry.
 type HTTPZotClient struct {
@@ -418,8 +514,8 @@ func (z *HTTPZotClient) VerifySignedDigest(ctx context.Context, registryHost, im
 		return ver, errors.New("release-steward: zot base_url is not configured")
 	}
 	repoPath := stripRegistryHost(image, registryHost)
-	if repoPath == "" {
-		ver.Reason = "empty image repository"
+	if !validOCIRepoPath(repoPath) {
+		ver.Reason = "invalid image repository path"
 		return ver, nil
 	}
 
@@ -455,19 +551,36 @@ func (z *HTTPZotClient) VerifySignedDigest(ctx context.Context, registryHost, im
 	if err != nil {
 		return ver, err
 	}
-	if refStatus >= 200 && refStatus < 300 && len(refBody) > 0 {
-		var idx ociReferrersIndex
-		if err := json.Unmarshal(refBody, &idx); err == nil {
+	if refStatus >= 200 && refStatus < 300 {
+		if len(refBody) > 0 {
+			var idx ociReferrersIndex
+			if err := json.Unmarshal(refBody, &idx); err != nil {
+				return ver, fmt.Errorf("release-steward: decode zot referrers index: %w", err)
+			}
+			var fallback *DigestVerification
 			for _, m := range idx.Manifests {
-				if isSignatureDescriptor(m.ArtifactType, m.MediaType, m.Annotations) {
-					ver.Signed = true
-					ver.SignatureRef = m.Digest
-					ver.Annotations = m.Annotations
-					ver.SignerIdentity = extractSignerIdentity(m.Annotations)
-					return ver, nil
+				if !isSignatureDescriptor(m.ArtifactType, m.MediaType, m.Annotations) {
+					continue
+				}
+				cand := ver
+				cand.Signed = true
+				cand.SignatureRef = m.Digest
+				cand.Annotations = m.Annotations
+				cand.SignerIdentity = extractSignerIdentity(m.Annotations)
+				if cand.SignerIdentity != "" {
+					return cand, nil
+				}
+				if fallback == nil {
+					cp := cand
+					fallback = &cp
 				}
 			}
+			if fallback != nil {
+				return *fallback, nil
+			}
 		}
+	} else if refStatus != http.StatusNotFound && refStatus != http.StatusMethodNotAllowed {
+		return ver, fmt.Errorf("release-steward: zot referrers check returned HTTP %d", refStatus)
 	}
 
 	// Step 3: Fallback to cosign .sig tag convention (`sha256-<hex>.sig`).
@@ -487,6 +600,9 @@ func (z *HTTPZotClient) VerifySignedDigest(ctx context.Context, registryHost, im
 			ver.SignerIdentity = signer
 		}
 		return ver, nil
+	}
+	if sigStatus != http.StatusNotFound {
+		return ver, fmt.Errorf("release-steward: zot signature tag check returned HTTP %d", sigStatus)
 	}
 
 	ver.Reason = "no signature artifact found in zot referrers or cosign tag"
@@ -538,6 +654,20 @@ func stripRegistryHost(image, registryHost string) string {
 		}
 	}
 	return strings.Trim(trimmed, "/")
+}
+
+func validOCIRepoPath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || strings.Contains(p, "//") || strings.Contains(p, "..") {
+		return false
+	}
+	for i := range len(p) {
+		c := p[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isSignatureDescriptor(artifactType, mediaType string, annotations map[string]string) bool {
