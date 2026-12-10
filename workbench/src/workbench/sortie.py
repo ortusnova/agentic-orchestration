@@ -129,10 +129,16 @@ class SortieClient:
         """The agent events Sortie kept of one run, oldest first."""
         return await self._request("GET", f"/api/v1/runs/{quote(dispatch_id, safe='')}/events")
 
-    async def runs(self, *, since: str | None = None, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    async def runs(self, *, since: str | None = None, status: str | None = None, limit: int = 50,
+                   cursor: str | None = None) -> dict[str, Any]:
         """Finished runs, newest first: those that started at ``since`` or
         later, of ``status`` only when given."""
-        params = {"limit": str(limit), **({"since": since} if since else {}), **({"status": status} if status else {})}
+        params = {
+            "limit": str(limit),
+            **({"since": since} if since else {}),
+            **({"status": status} if status else {}),
+            **({"cursor": cursor} if cursor else {}),
+        }
         return await self._request("GET", "/api/v1/runs", params=params)
 
     def bind(self, project: str, name: str = "sortie") -> "ProjectSortie":

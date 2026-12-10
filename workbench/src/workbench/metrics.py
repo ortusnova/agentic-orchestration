@@ -22,10 +22,10 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
@@ -53,13 +53,29 @@ _UNIT_SECONDS = {
     "w": 604800.0,
 }
 
-_FAILED_STATUSES = frozenset({"failed", "error", "errored", "timed_out", "timeout"})
-_STOPPED_STATUSES = frozenset({"stopped", "canceled", "cancelled", "killed", "aborted", "interrupted"})
+_FAILED_STATUSES = frozenset({"failed", "ci_failed", "error", "errored", "timed_out", "timeout"})
+_STOPPED_STATUSES = frozenset(
+    {
+        "stopped",
+        "needs_person",
+        "budget_stopped",
+        "usage_limited",
+        "canceled",
+        "cancelled",
+        "killed",
+        "aborted",
+        "interrupted",
+    }
+)
 _SUCCEEDED_STATUSES = frozenset({"succeeded", "success", "completed", "done"})
-_CI_RETRY_TOKENS = ("ci", "check", "workflow", "fix", "recheck")
+_CI_RETRY_TOKENS = ("ci", "check", "workflow", "recheck")
+
+# Sortie GET /api/v1/runs enforces 1 <= limit <= 200.
+_SORTIE_MAX_RUNS_PAGE = 200
 
 # Maximum pull requests per window for which commit check-runs are queried.
 _MAX_PR_CHECK_LOOKUPS = 50
+_MAX_GITHUB_PULL_PAGES = 5
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +122,7 @@ class TimeWindow:
 
 def format_iso(dt: datetime) -> str:
     """Format a datetime as UTC RFC3339 with trailing ``Z``."""
-    utc = dt.astimezone(timezone.utc)
+    utc = dt.astimezone(UTC)
     if utc.microsecond:
         return utc.isoformat().replace("+00:00", "Z")
     return utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -118,7 +134,7 @@ def parse_timestamp(value: Any) -> float | None:
     Treats Go's zero time (year <= 1) and non-positive epochs as absent.
     """
     if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
         ts = dt.timestamp()
         return ts if ts > 0 else None
     if not isinstance(value, str):
@@ -127,11 +143,11 @@ def parse_timestamp(value: Any) -> float | None:
     if not raw:
         return None
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(raw)
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     ts = dt.timestamp()
     return ts if ts > 0 else None
 
@@ -146,7 +162,7 @@ def parse_since(spec: str, now: datetime | None = None) -> TimeWindow:
     raw = (spec or "").strip()
     if not raw:
         raise ValueError("--since must not be empty")
-    end = (now or datetime.now(timezone.utc).replace(microsecond=0)).astimezone(timezone.utc)
+    end = (now or datetime.now(UTC).replace(microsecond=0)).astimezone(UTC)
 
     if _DURATION_FULL.match(raw):
         total_seconds = 0.0
@@ -155,11 +171,14 @@ def parse_since(spec: str, now: datetime | None = None) -> TimeWindow:
             total_seconds += amount * _UNIT_SECONDS[unit.lower()]
         if not math.isfinite(total_seconds) or total_seconds <= 0:
             raise ValueError(f"--since duration must be positive: {spec!r}")
-        start = end - timedelta(seconds=total_seconds)
+        try:
+            start = end - timedelta(seconds=total_seconds)
+        except OverflowError as exc:
+            raise ValueError(f"--since duration is out of range: {spec!r}") from exc
         return TimeWindow(since_spec=raw, start=start, end=end)
 
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(raw)
     except ValueError as exc:
         raise ValueError(
             f"invalid --since value {spec!r}: expected a duration like 12h/24h/7d or an RFC3339 timestamp"
@@ -168,7 +187,7 @@ def parse_since(spec: str, now: datetime | None = None) -> TimeWindow:
         raise ValueError(
             f"invalid --since timestamp {spec!r}: RFC3339 timestamps must include a timezone (e.g. Z or +00:00)"
         )
-    start = dt.astimezone(timezone.utc)
+    start = dt.astimezone(UTC)
     if start >= end:
         raise ValueError(f"--since timestamp {spec!r} must be earlier than current time {format_iso(end)}")
     return TimeWindow(since_spec=raw, start=start, end=end)
@@ -218,7 +237,7 @@ def format_duration(seconds: float | None) -> str:
     """Format seconds as a concise human-readable duration (e.g. ``14m 20s``, ``2h 05m``)."""
     if seconds is None or not math.isfinite(seconds):
         return "n/a"
-    total = max(0, int(round(seconds)))
+    total = max(0, round(seconds))
     if total < 60:
         return f"{total}s"
     mins, secs = divmod(total, 60)
@@ -246,6 +265,24 @@ def _norm_key(value: str | None) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", s).strip("-")
 
 
+def _sanitize_url(raw_url: str) -> str:
+    """Strip embedded userinfo credentials from a URL before placing it in reports."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if parts.username is None and parts.password is None:
+        return cleaned
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+
+
 # ---------------------------------------------------------------------------
 # Configuration & data source models
 # ---------------------------------------------------------------------------
@@ -257,9 +294,9 @@ class MetricsConfig:
 
     since: str = "24h"
     sortie_url: str = ""
-    sortie_token: str = ""
+    sortie_token: str = field(default="", repr=False)
     repo: str = ""
-    github_token: str = ""
+    github_token: str = field(default="", repr=False)
     github_api_url: str = "https://api.github.com"
     store_path: str = ""
     plan_root_key: str = ""
@@ -267,8 +304,8 @@ class MetricsConfig:
     openobserve_org: str = "default"
     openobserve_stream: str = "default"
     openobserve_user: str = ""
-    openobserve_password: str = ""
-    openobserve_token: str = ""
+    openobserve_password: str = field(default="", repr=False)
+    openobserve_token: str = field(default="", repr=False)
     branch_prefix: str = "sortie/"
     run_limit: int = 500
     top: int = 5
@@ -415,22 +452,47 @@ async def fetch_sortie(
             warnings.append("Sortie /api/v1/state returned a non-object payload")
     except SortieError as exc:
         warnings.append(f"Sortie /api/v1/state failed: {exc}")
-    except Exception as exc:  # pragma: no cover - defensive guard
+    except Exception as exc:  # noqa: BLE001 - defensive guard
         warnings.append(f"Sortie /api/v1/state unexpected error: {exc}")
 
+    target_limit = max(1, run_limit)
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    truncated = False
     try:
-        raw_runs = await client.runs(since=window.start_iso, limit=max(1, run_limit))
-        if isinstance(raw_runs, dict) and isinstance(raw_runs.get("runs"), list):
-            runs = [r for r in raw_runs["runs"] if isinstance(r, dict)]
+        while len(runs) < target_limit:
+            page_limit = min(_SORTIE_MAX_RUNS_PAGE, target_limit - len(runs))
+            if cursor:
+                raw_runs = await client.runs(since=window.start_iso, limit=page_limit, cursor=cursor)
+            else:
+                raw_runs = await client.runs(since=window.start_iso, limit=page_limit)
+            if not isinstance(raw_runs, dict) or not isinstance(raw_runs.get("runs"), list):
+                if not runs_ok:
+                    warnings.append("Sortie /api/v1/runs returned a malformed payload")
+                else:
+                    warnings.append("Sortie /api/v1/runs pagination returned a malformed payload")
+                break
+            page = [r for r in raw_runs["runs"] if isinstance(r, dict)]
+            runs.extend(page)
             runs_ok = True
-        else:
-            warnings.append("Sortie /api/v1/runs returned a malformed payload")
+            next_cursor_raw = raw_runs.get("next_cursor")
+            next_cursor = str(next_cursor_raw).strip() if next_cursor_raw else ""
+            if not next_cursor or not page or next_cursor in seen_cursors:
+                break
+            if len(runs) >= target_limit:
+                truncated = True
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
     except SortieError as exc:
         warnings.append(f"Sortie /api/v1/runs failed: {exc}")
-    except Exception as exc:  # pragma: no cover - defensive guard
+    except Exception as exc:  # noqa: BLE001 - defensive guard
         warnings.append(f"Sortie /api/v1/runs unexpected error: {exc}")
 
-    if state_ok and runs_ok:
+    if truncated:
+        warnings.append(f"Sortie /api/v1/runs reached --run-limit={target_limit}; older runs in window may be omitted")
+
+    if state_ok and runs_ok and not truncated:
         status_code = "ok"
         available = True
     elif state_ok or runs_ok:
@@ -444,8 +506,11 @@ async def fetch_sortie(
         "runs_fetched": len(runs),
         "running_now": len((state or {}).get("running") or []) if state_ok else None,
     }
-    if sortie_url:
-        details["url"] = sortie_url
+    if truncated:
+        details["truncated"] = True
+    clean_url = _sanitize_url(sortie_url)
+    if clean_url:
+        details["url"] = clean_url
 
     return SortieSnapshot(
         state=state,
@@ -477,10 +542,13 @@ def _pull_relevant_to_window(pr: dict[str, Any], window: TimeWindow) -> bool:
         ts = parse_timestamp(pr.get(key))
         if ts is not None and window.start_ts <= ts <= window.end_ts:
             return True
+    created = parse_timestamp(pr.get("created_at"))
+    closed = parse_timestamp(pr.get("closed_at")) or parse_timestamp(pr.get("merged_at"))
     if pr.get("state") == "open":
-        created = parse_timestamp(pr.get("created_at"))
         if created is None or created <= window.end_ts:
             return True
+    elif created is not None and created <= window.end_ts and (closed is None or closed >= window.start_ts):
+        return True
     return False
 
 
@@ -527,50 +595,85 @@ async def fetch_github(
     base = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
     warnings: list[str] = []
     pulls: list[dict[str, Any]] = []
+    seen_pr_numbers: set[int] = set()
     check_runs_by_sha: dict[str, list[dict[str, Any]]] = {}
     workflow_runs: list[dict[str, Any]] = []
     pulls_ok = False
 
     try:
-        raw_pulls = await client._call(
-            "GET",
-            base + "/pulls",
-            params={"state": "all", "sort": "updated", "direction": "desc", "per_page": "100"},
-        )
-        if isinstance(raw_pulls, list):
-            pulls = [p for p in raw_pulls if isinstance(p, dict) and _pull_relevant_to_window(p, window)]
+        for page_num in range(1, _MAX_GITHUB_PULL_PAGES + 1):
+            params: dict[str, str] = {"state": "all", "sort": "updated", "direction": "desc", "per_page": "100"}
+            if page_num > 1:
+                params["page"] = str(page_num)
+            raw_pulls = await client._call("GET", base + "/pulls", params=params)
+            if not isinstance(raw_pulls, list):
+                if not pulls_ok:
+                    warnings.append("GitHub /pulls returned a non-list payload")
+                break
             pulls_ok = True
-        else:
-            warnings.append("GitHub /pulls returned a non-list payload")
+            for pr in raw_pulls:
+                if not isinstance(pr, dict):
+                    continue
+                num = pr.get("number")
+                if isinstance(num, int) and not isinstance(num, bool):
+                    if num in seen_pr_numbers:
+                        continue
+                    seen_pr_numbers.add(num)
+                if _pull_relevant_to_window(pr, window):
+                    pulls.append(pr)
+            if len(raw_pulls) < 100:
+                break
+            last_updated = parse_timestamp(
+                raw_pulls[-1].get("updated_at") if isinstance(raw_pulls[-1], dict) else None
+            )
+            if last_updated is not None and last_updated < window.start_ts:
+                break
     except GitHubError as exc:
         warnings.append(f"GitHub /pulls failed: {exc}")
-    except Exception as exc:  # pragma: no cover - defensive guard
+    except Exception as exc:  # noqa: BLE001 - defensive guard
         warnings.append(f"GitHub /pulls unexpected error: {exc}")
 
+    check_lookups_capped = False
     if pulls_ok:
+        # Prioritize open and merged PRs over closed-unmerged PRs when capping check-run lookups.
+        ordered_pulls = sorted(
+            pulls,
+            key=lambda p: (0 if (p.get("merged_at") or p.get("state") == "open") else 1),
+        )
         seen_shas: list[str] = []
-        for pr in pulls:
+        for pr in ordered_pulls:
             sha = ((pr.get("head") or {}).get("sha") if isinstance(pr.get("head"), dict) else None) or ""
             sha = sha.strip()
             if sha and sha not in seen_shas:
                 seen_shas.append(sha)
             if len(seen_shas) >= max_pr_check_lookups:
+                check_lookups_capped = len(ordered_pulls) > len(seen_shas)
                 break
 
+        sem = asyncio.Semaphore(8)
+
+        async def _fetch_checks(sha: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+            async with sem:
+                try:
+                    body = await client._call(
+                        "GET",
+                        f"{base}/commits/{quote(sha, safe='')}/check-runs",
+                        params={"per_page": "100"},
+                    )
+                    if isinstance(body, dict) and isinstance(body.get("check_runs"), list):
+                        return sha, [c for c in body["check_runs"] if isinstance(c, dict)], None
+                    return sha, None, None
+                except GitHubError as exc:
+                    return sha, None, str(exc)
+
         check_errors = 0
-        for sha in seen_shas:
-            try:
-                body = await client._call(
-                    "GET",
-                    f"{base}/commits/{quote(sha, safe='')}/check-runs",
-                    params={"per_page": "100"},
-                )
-                if isinstance(body, dict) and isinstance(body.get("check_runs"), list):
-                    check_runs_by_sha[sha] = [c for c in body["check_runs"] if isinstance(c, dict)]
-            except GitHubError as exc:
+        for sha, checks, err in await asyncio.gather(*(_fetch_checks(s) for s in seen_shas)):
+            if checks is not None:
+                check_runs_by_sha[sha] = checks
+            if err is not None:
                 check_errors += 1
                 if check_errors == 1:
-                    warnings.append(f"GitHub check-runs lookup failed: {exc}")
+                    warnings.append(f"GitHub check-runs lookup failed: {err}")
 
     # Optional workflow runs endpoint for workflow-level timings & reruns.
     wf_ok = False
@@ -595,6 +698,14 @@ async def fetch_github(
         available = False
 
     total_checks = sum(len(v) for v in check_runs_by_sha.values())
+    details: dict[str, Any] = {
+        "repo": f"{owner}/{name}",
+        "pulls_in_window": len(pulls),
+        "check_runs": total_checks,
+        "workflow_runs": len(workflow_runs),
+    }
+    if check_lookups_capped:
+        details["check_lookups_capped"] = True
     return GitHubSnapshot(
         pulls=pulls,
         check_runs_by_sha=check_runs_by_sha,
@@ -604,12 +715,101 @@ async def fetch_github(
             status=status_code,
             available=available,
             warnings=warnings,
-            details={
-                "repo": f"{owner}/{name}",
-                "pulls_in_window": len(pulls),
-                "check_runs": total_checks,
-                "workflow_runs": len(workflow_runs),
-            },
+            details=details,
+        ),
+    )
+
+
+def _discover_repos_from_sortie(sortie: SortieSnapshot) -> list[str]:
+    """Extract valid ``owner/repo`` repositories referenced by Sortie state or run history."""
+    repos: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Any) -> None:
+        if not isinstance(candidate, str):
+            return
+        parts = _split_repo(candidate)
+        if parts is None:
+            return
+        norm = f"{parts[0]}/{parts[1]}"
+        if norm not in seen:
+            seen.add(norm)
+            repos.append(norm)
+
+    if isinstance(sortie.state, dict):
+        for p in sortie.state.get("pulls") or []:
+            if isinstance(p, dict):
+                _add(p.get("repository"))
+        for key in ("running", "pending_reactions"):
+            for entry in sortie.state.get(key) or []:
+                if isinstance(entry, dict) and isinstance(entry.get("pull_request"), dict):
+                    _add(entry["pull_request"].get("repository"))
+    for run in sortie.runs:
+        outcome = run.get("issue_outcome")
+        if isinstance(outcome, dict) and isinstance(outcome.get("pull_request"), dict):
+            _add(outcome["pull_request"].get("repository"))
+        pr = run.get("pull_request")
+        if isinstance(pr, dict):
+            _add(pr.get("repository"))
+    return repos
+
+
+def _merge_github_snapshots(snapshots: Sequence[GitHubSnapshot]) -> GitHubSnapshot:
+    """Merge per-repository :class:`GitHubSnapshot` results into a single snapshot."""
+    if not snapshots:
+        return GitHubSnapshot()
+    if len(snapshots) == 1:
+        return snapshots[0]
+
+    pulls: list[dict[str, Any]] = []
+    check_runs_by_sha: dict[str, list[dict[str, Any]]] = {}
+    workflow_runs: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    repos: list[str] = []
+    statuses: list[str] = []
+    any_avail = False
+
+    for snap in snapshots:
+        pulls.extend(snap.pulls)
+        for sha, checks in snap.check_runs_by_sha.items():
+            check_runs_by_sha.setdefault(sha, []).extend(checks)
+        workflow_runs.extend(snap.workflow_runs)
+        repo_name = snap.status.details.get("repo")
+        if isinstance(repo_name, str) and repo_name:
+            repos.append(repo_name)
+        for w in snap.status.warnings:
+            msg = f"{repo_name}: {w}" if repo_name else w
+            warnings.append(msg)
+        statuses.append(snap.status.status)
+        if snap.status.available:
+            any_avail = True
+
+    if any_avail and all(s == "ok" for s in statuses):
+        status_code = "ok"
+    elif any_avail:
+        status_code = "partial"
+    else:
+        status_code = "error"
+
+    merged_details: dict[str, Any] = {
+        "repos": repos,
+        "pulls_in_window": len(pulls),
+        "check_runs": sum(len(v) for v in check_runs_by_sha.values()),
+        "workflow_runs": len(workflow_runs),
+    }
+    if any(snap.status.details.get("check_lookups_capped") for snap in snapshots):
+        merged_details["check_lookups_capped"] = True
+
+    return GitHubSnapshot(
+        pulls=pulls,
+        check_runs_by_sha=check_runs_by_sha,
+        workflow_runs=workflow_runs,
+        status=SourceStatus(
+            name="github",
+            status=status_code,
+            available=any_avail,
+            warnings=warnings,
+            details=merged_details,
         ),
     )
 
@@ -678,7 +878,12 @@ def load_spec_store_snapshot(
     signed = schemas.has("decision")
     derived_states = None
     if signed:
-        keys = {f"{c}/{d['id']}" for c, bd in loaded.breakdowns.items() for d in bd.doc["deliverables"]}
+        keys = {
+            f"{c}/{d['id']}"
+            for c, bd in loaded.breakdowns.items()
+            for d in (bd.doc.get("deliverables") or [])
+            if isinstance(d, dict) and d.get("id")
+        }
         rk = (root_key or "").strip() or None
         log = read_decisions(
             root,
@@ -687,6 +892,11 @@ def load_spec_store_snapshot(
             stories=keys,
             **({"key_types": key_types} if key_types else {}),
         )
+        if not log.checked and log.records:
+            warnings.append(
+                "spec store uses signed decisions without --plan-root-key / WORKBENCH_PLAN_ROOT_KEY; "
+                "approved stories report as unapproved"
+            )
         warnings.extend(log.warnings)
         for err in log.errors:
             warnings.append(f"spec store decision issue: {err}")
@@ -862,6 +1072,7 @@ async def fetch_openobserve(
         )
 
     base = raw_url.rstrip("/")
+    display_url = _sanitize_url(raw_url)
     org_clean = (org or "default").strip() or "default"
     stream_clean = (stream or "default").strip() or "default"
     if base.endswith("/_search"):
@@ -899,7 +1110,7 @@ async def fetch_openobserve(
                     status="error",
                     available=False,
                     warnings=[f"OpenObserve answered {response.status_code}: {detail}"],
-                    details={"url": raw_url, "org": org_clean, "stream": stream_clean},
+                    details={"url": display_url, "org": org_clean, "stream": stream_clean},
                 )
             )
         try:
@@ -911,7 +1122,7 @@ async def fetch_openobserve(
                     status="error",
                     available=False,
                     warnings=[f"OpenObserve returned invalid JSON: {exc}"],
-                    details={"url": raw_url, "org": org_clean, "stream": stream_clean},
+                    details={"url": display_url, "org": org_clean, "stream": stream_clean},
                 )
             )
     except httpx.HTTPError as exc:
@@ -921,7 +1132,7 @@ async def fetch_openobserve(
                 status="error",
                 available=False,
                 warnings=[f"OpenObserve is unreachable: {exc}"],
-                details={"url": raw_url, "org": org_clean, "stream": stream_clean},
+                details={"url": display_url, "org": org_clean, "stream": stream_clean},
             )
         )
     finally:
@@ -936,7 +1147,7 @@ async def fetch_openobserve(
             status="ok",
             available=True,
             details={
-                "url": raw_url,
+                "url": display_url,
                 "org": org_clean,
                 "stream": stream_clean,
                 "total_hits": summary.total_hits,
@@ -954,32 +1165,45 @@ def _run_identity(run: dict[str, Any]) -> tuple[str, ...]:
     dispatch_id = str(run.get("dispatch_id") or "").strip()
     if dispatch_id:
         return ("dispatch", dispatch_id)
+    run_id = run.get("run_id")
+    if isinstance(run_id, int) and not isinstance(run_id, bool):
+        return ("run_id", str(run_id))
     ident = str(run.get("issue_identifier") or "").strip()
     started = str(run.get("started_at") or "").strip()
-    return ("fallback", ident, started)
+    status = str(run.get("status") or "").strip()
+    return ("fallback", ident, started, status)
 
 
 def _is_ci_retry_run(run: dict[str, Any], prior_ci_failure_ts: float | None) -> bool:
+    status = str(run.get("status") or "").strip().lower()
+    if status == "ci_failed":
+        # Sortie ci_failed rows record a CI verdict, not a CI-fix agent retry run.
+        return False
     reaction = str(run.get("reaction_kind") or "").strip().lower()
     if reaction and any(tok in reaction for tok in _CI_RETRY_TOKENS):
         return True
     rule = str(run.get("rule_name") or "").strip().lower()
-    if any(tok in rule for tok in ("ci-fix", "ci_fix", "fix-ci", "fix_ci", "ci-retry", "ci_retry", "fix")):
+    if any(tok in rule for tok in ("ci-fix", "ci_fix", "fix-ci", "fix_ci", "ci-retry", "ci_retry")):
         return True
     reason = " ".join(str(run.get(k) or "") for k in ("trigger", "reason", "retry_reason", "error")).lower()
     if "ci" in reason and any(w in reason for w in ("retry", "fail", "fix", "check")):
         return True
     attempt = run.get("attempt")
     started = parse_timestamp(run.get("started_at"))
-    if (
+    return bool(
         isinstance(attempt, int)
+        and not isinstance(attempt, bool)
         and attempt > 1
         and prior_ci_failure_ts is not None
         and started is not None
         and started >= prior_ci_failure_ts
-    ):
-        return True
-    return False
+    )
+
+
+def _strip_branch_prefix(branch: str, branch_prefix: str) -> str:
+    if branch_prefix and branch.lower().startswith(branch_prefix.lower()):
+        return branch[len(branch_prefix):]
+    return branch
 
 
 def _match_pr_story(
@@ -990,7 +1214,7 @@ def _match_pr_story(
 ) -> str | None:
     """Resolve a GitHub PR to a Sortie story identifier if possible."""
     number = pr.get("number")
-    if isinstance(number, int) and number in pr_to_story:
+    if isinstance(number, int) and not isinstance(number, bool) and number in pr_to_story:
         return pr_to_story[number]
 
     head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
@@ -1000,25 +1224,22 @@ def _match_pr_story(
     norm_map = {_norm_key(s): s for s in known_stories if _norm_key(s)}
 
     if branch:
-        stripped = branch
-        if branch_prefix and stripped.lower().startswith(branch_prefix.lower()):
-            stripped = stripped[len(branch_prefix):]
+        stripped = _strip_branch_prefix(branch, branch_prefix)
         key = _norm_key(stripped)
         if key in norm_map:
             return norm_map[key]
-        # Match when branch is "<change>--<story>" or ends with "-<story>"
+        # Match when branch is "<change>--<story>" or ends with "--<story>"
         for nk, orig in sorted(norm_map.items()):
             if key == nk or key.endswith("--" + nk) or nk.endswith("--" + key):
                 return orig
 
     if title:
-        title_lower = title.lower()
         for orig in sorted(known_stories, key=lambda s: (-len(s), s)):
-            if orig.lower() in title_lower:
+            if re.search(rf"(?<![a-z0-9]){re.escape(orig)}(?![a-z0-9])", title, re.IGNORECASE):
                 return orig
 
     if branch:
-        stripped = branch[len(branch_prefix):] if branch_prefix and branch.lower().startswith(branch_prefix.lower()) else branch
+        stripped = _strip_branch_prefix(branch, branch_prefix)
         return stripped or f"PR#{number}"
     return f"PR#{number}" if number is not None else None
 
@@ -1043,6 +1264,8 @@ def _compute_ci_metrics(
             start = parse_timestamp(chk.get("started_at"))
             end = parse_timestamp(chk.get("completed_at"))
             conclusion = str(chk.get("conclusion") or "").strip().lower()
+            if conclusion == "skipped":
+                continue
             if start is not None and end is not None and end >= start:
                 if end <= window.start_ts or start >= window.end_ts:
                     continue
@@ -1062,10 +1285,15 @@ def _compute_ci_metrics(
 
     # 2. Supplementary Actions workflow runs (only for SHAs lacking check-runs, or standalone workflows)
     for wf in github.workflow_runs:
+        wf_status = str(wf.get("status") or "").strip().lower()
+        if wf_status and wf_status != "completed" and not wf.get("completed_at"):
+            continue
         sha = str(wf.get("head_sha") or "").strip()
         start = parse_timestamp(wf.get("run_started_at") or wf.get("created_at"))
         end = parse_timestamp(wf.get("updated_at") or wf.get("completed_at"))
         conclusion = str(wf.get("conclusion") or "").strip().lower()
+        if conclusion == "skipped":
+            continue
         if start is None or end is None or end < start:
             continue
         if end <= window.start_ts or start >= window.end_ts:
@@ -1125,6 +1353,8 @@ def _compute_worker_utilization(
         if ident in seen_ids:
             continue
         seen_ids.add(ident)
+        if str(r.get("status") or "").strip().lower() == "ci_failed":
+            continue
         start = parse_timestamp(r.get("started_at"))
         end = parse_timestamp(r.get("completed_at"))
         if start is None or end is None or end <= start:
@@ -1520,8 +1750,10 @@ def _rank_choke_points(
                 "slow_ci_job",
                 job["name"],
                 severity,
-                f"Slow CI job '{job['name']}': median {format_duration(med)}, p90 {format_duration(p90)} "
-                f"({job['count']} run(s), {job['failure_count']} failed)",
+                (
+                    f"Slow CI job '{job['name']}': median {format_duration(med)}, p90 {format_duration(p90)} "
+                    f"({job['count']} run(s), {job['failure_count']} failed)"
+                ),
                 f"median {format_duration(med)} / p90 {format_duration(p90)}",
                 dict(job),
             )
@@ -1551,7 +1783,7 @@ def _rank_choke_points(
 
     # 6. Slowest story outlier
     if story_cycles:
-        slowest_id, slowest_sec = sorted(story_cycles, key=lambda x: (-x[1], x[0]))[0]
+        slowest_id, slowest_sec = min(story_cycles, key=lambda x: (-x[1], x[0]))
         med_cycle = cycle_time.get("median_seconds") or 0.0
         if slowest_sec > 0 and (len(story_cycles) == 1 or slowest_sec >= max(300.0, med_cycle * 1.5)):
             score = min(80.0, 15.0 + (slowest_sec / 180.0))
@@ -1643,8 +1875,10 @@ class Scorecard:
     def render_terminal(self) -> str:
         """Render a concise, deterministic, human-readable scorecard table."""
         lines: list[str] = [
-            f"Factory Throughput Scorecard (window: {self.window.since_spec} | "
-            f"{self.window.start_iso} .. {self.window.end_iso})",
+            (
+                f"Factory Throughput Scorecard (window: {self.window.since_spec} | "
+                f"{self.window.start_iso} .. {self.window.end_iso})"
+            ),
             "=" * 78,
         ]
 
@@ -1858,8 +2092,10 @@ def _source_detail_text(st: SourceStatus) -> str:
 
 def _format_table(headers: list[str], rows: list[list[str]], *, right_align: set[int] | None = None) -> list[str]:
     right = right_align or set()
-    widths = [len(h) for h in headers]
-    for row in rows:
+    clean_headers = [" ".join(str(h).splitlines()).strip() for h in headers]
+    clean_rows = [[" ".join(str(cell).splitlines()).strip() for cell in row] for row in rows]
+    widths = [len(h) for h in clean_headers]
+    for row in clean_rows:
         for i, cell in enumerate(row):
             widths[i] = max(widths[i], len(cell))
 
@@ -1870,8 +2106,8 @@ def _format_table(headers: list[str], rows: list[list[str]], *, right_align: set
         ]
         return "  " + "  ".join(formatted).rstrip()
 
-    out = [fmt_row(headers), "  " + "  ".join("-" * w for w in widths)]
-    for row in rows:
+    out = [fmt_row(clean_headers), "  " + "  ".join("-" * w for w in widths)]
+    for row in clean_rows:
         out.append(fmt_row(row))
     return out
 
@@ -1918,32 +2154,57 @@ def compute_scorecard(
             all_runs_by_story.setdefault(story, []).append(r)
         start = parse_timestamp(r.get("started_at"))
         end = parse_timestamp(r.get("completed_at"))
-        if start is None:
+        if start is None and end is None:
             continue
-        if end is not None:
+        if start is not None and end is not None:
             if end <= window.start_ts or start >= window.end_ts:
                 continue
-        elif start < window.start_ts or start >= window.end_ts:
+        elif start is not None:
+            if start < window.start_ts or start >= window.end_ts:
+                continue
+        elif end is not None and (end <= window.start_ts or end > window.end_ts):
             continue
         window_runs.append(r)
 
-    # Map PR numbers to Sortie stories when Sortie state exposes `pulls`.
+    # Map PR numbers to Sortie stories from Sortie state and run history.
     pr_to_story: dict[int, str] = {}
+
+    def _record_pr_mapping(pr_obj: Any, story_name: Any) -> None:
+        story_str = str(story_name or "").strip()
+        if not story_str:
+            return
+        if isinstance(pr_obj, dict):
+            num = pr_obj.get("number")
+            if isinstance(num, int) and not isinstance(num, bool):
+                pr_to_story.setdefault(num, story_str)
+        elif isinstance(pr_obj, int) and not isinstance(pr_obj, bool):
+            pr_to_story.setdefault(pr_obj, story_str)
+
     if sortie_snap.state is not None:
         for p in sortie_snap.state.get("pulls") or []:
-            if isinstance(p, dict) and isinstance(p.get("number"), int) and p.get("issue_identifier"):
-                pr_to_story[p["number"]] = str(p["issue_identifier"]).strip()
+            if isinstance(p, dict):
+                _record_pr_mapping(p, p.get("issue_identifier"))
+        for key in ("running", "pending_reactions"):
+            for entry in sortie_snap.state.get(key) or []:
+                if isinstance(entry, dict):
+                    _record_pr_mapping(entry.get("pull_request"), entry.get("issue_identifier"))
     for r in sortie_snap.runs:
-        num = r.get("pr_number") or (r.get("pull_request") if isinstance(r.get("pull_request"), int) else None)
-        if isinstance(num, int) and r.get("issue_identifier"):
-            pr_to_story.setdefault(num, str(r["issue_identifier"]).strip())
+        story_id = r.get("issue_identifier")
+        outcome = r.get("issue_outcome")
+        if isinstance(outcome, dict):
+            _record_pr_mapping(outcome.get("pull_request"), story_id)
+        _record_pr_mapping(r.get("pr_number"), story_id)
+        _record_pr_mapping(r.get("pull_request"), story_id)
 
     known_stories = set(all_runs_by_story.keys())
     if sortie_snap.state is not None:
-        for key in ("running", "retrying"):
+        for key in ("running", "retrying", "pending_reactions", "between_stages", "parked", "budget_exhausted"):
             for r in sortie_snap.state.get(key) or []:
                 if isinstance(r, dict) and r.get("issue_identifier"):
                     known_stories.add(str(r["issue_identifier"]).strip())
+    for s in store_snap.stories:
+        known_stories.add(s.plan_key)
+        known_stories.add(s.story_id)
 
     # CI metrics from GitHub
     ci_intervals_by_sha, earliest_fail_by_sha, ci_jobs = _compute_ci_metrics(github_snap, window)
@@ -1953,6 +2214,7 @@ def compute_scorecard(
     story_ci_end: dict[str, float] = {}
     story_ci_fail_ts: dict[str, float] = {}
     merged_prs_by_story: dict[str, dict[str, Any]] = {}
+    open_pr_stories: set[str] = set()
     delivered_story_norms: set[str] = set()
 
     for pr in github_snap.pulls:
@@ -1975,11 +2237,17 @@ def compute_scorecard(
         merged_ts = parse_timestamp(pr.get("merged_at"))
         if merged_ts is not None:
             delivered_story_norms.add(_norm_key(story))
+            head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+            branch_ref = str(head.get("ref") or "").strip()
+            if branch_ref:
+                delivered_story_norms.add(_norm_key(_strip_branch_prefix(branch_ref, branch_prefix)))
             if window.start_ts <= merged_ts <= window.end_ts:
                 prev_pr = merged_prs_by_story.get(story)
                 prev_m = parse_timestamp(prev_pr.get("merged_at")) if prev_pr else None
                 if prev_m is None or merged_ts > prev_m:
                     merged_prs_by_story[story] = pr
+        elif str(pr.get("state") or "").strip().lower() == "open":
+            open_pr_stories.add(story)
 
     # Per-story build and Sortie-review run durations in the window.
     story_build_seconds: dict[str, float] = {}
@@ -1987,6 +2255,7 @@ def compute_scorecard(
     story_last_build_end: dict[str, float] = {}
     story_first_run_start: dict[str, float] = {}
     story_last_succeeded_end: dict[str, float] = {}
+    sortie_merged_end: dict[str, float] = {}
 
     for story, runs in all_runs_by_story.items():
         for r in runs:
@@ -1995,6 +2264,14 @@ def compute_scorecard(
                 prev = story_first_run_start.get(story)
                 if prev is None or s < prev:
                     story_first_run_start[story] = s
+            outcome = r.get("issue_outcome")
+            if isinstance(outcome, dict) and str(outcome.get("kind") or "").strip().lower() == "merged":
+                delivered_story_norms.add(_norm_key(story))
+                obs_ts = parse_timestamp(outcome.get("observed_at"))
+                if obs_ts is not None and window.start_ts <= obs_ts <= window.end_ts:
+                    prev_m = sortie_merged_end.get(story)
+                    if prev_m is None or obs_ts > prev_m:
+                        sortie_merged_end[story] = obs_ts
 
     for r in window_runs:
         story = str(r.get("issue_identifier") or "").strip()
@@ -2003,6 +2280,8 @@ def compute_scorecard(
         start = parse_timestamp(r.get("started_at"))
         end = parse_timestamp(r.get("completed_at"))
         status = str(r.get("status") or "").strip().lower()
+        if status == "ci_failed":
+            continue
         if start is not None and end is not None and end >= start:
             dur = end - start
             p = phase_of(r)
@@ -2036,13 +2315,24 @@ def compute_scorecard(
         story_cycles.append((story, cycle_sec))
         completed_story_ids.add(story)
 
-    # Completed via Sortie succeeded run in window (when no merged PR already counted it)
+    # Completed via Sortie recorded merge outcome in window (when GitHub PR was not already counted)
+    for story, end_ts in sorted(sortie_merged_end.items()):
+        if story in completed_story_ids:
+            continue
+        start_ts = story_first_run_start.get(story)
+        if start_ts is None:
+            continue
+        cycle_sec = max(0.0, end_ts - start_ts)
+        story_cycles.append((story, cycle_sec))
+        completed_story_ids.add(story)
+
+    # Completed via Sortie succeeded run in window (when no merged PR / open PR / live state remains)
     active_story_ids = {
         str(r.get("issue_identifier") or "").strip()
-        for key in ("running", "retrying")
+        for key in ("running", "retrying", "pending_reactions", "between_stages", "parked", "budget_exhausted")
         for r in ((sortie_snap.state or {}).get(key) or [])
         if isinstance(r, dict) and r.get("issue_identifier")
-    }
+    } | open_pr_stories
     for story, end_ts in sorted(story_last_succeeded_end.items()):
         if story in completed_story_ids or story in active_story_ids:
             continue
@@ -2163,7 +2453,8 @@ def compute_scorecard(
     ][: max(1, top)]
 
     completed_count = len(completed_story_ids)
-    retrying_now = len((sortie_snap.state or {}).get("retrying") or []) if sortie_snap.state is not None else 0
+    raw_retrying = (sortie_snap.state or {}).get("retrying") if sortie_snap.state is not None else None
+    retrying_now = len([r for r in raw_retrying if isinstance(r, dict)]) if isinstance(raw_retrying, list) else 0
 
     retry_rework = {
         "total_runs": total_runs,
@@ -2203,7 +2494,7 @@ def compute_scorecard(
 
     return Scorecard(
         window=window,
-        generated_at=(generated_at or window.end).astimezone(timezone.utc),
+        generated_at=(generated_at or window.end).astimezone(UTC),
         sources=sources,
         warnings=warnings,
         cycle_time=cycle_time,
@@ -2239,8 +2530,9 @@ async def collect_metrics(
         effective_sortie = own_sortie
 
     has_github_token = bool(config.github_token.strip()) or github_client is not None
+    explicit_repo = config.repo.strip()
     effective_github = github_client
-    if effective_github is None and config.repo.strip() and config.github_token.strip():
+    if effective_github is None and config.github_token.strip():
         api_url = (config.github_api_url.strip() or "https://api.github.com").rstrip("/")
         own_github = GitHubClient(api_url, config.github_token.strip())
         effective_github = own_github
@@ -2251,12 +2543,6 @@ async def collect_metrics(
             window,
             sortie_url=config.sortie_url.strip(),
             run_limit=config.run_limit,
-        )
-        github_task = fetch_github(
-            effective_github,
-            config.repo.strip(),
-            window,
-            has_token=has_github_token,
         )
         oo_task = fetch_openobserve(
             config.openobserve_url.strip(),
@@ -2275,9 +2561,39 @@ async def collect_metrics(
             approvals=approvals,
             key_types=key_types,
         )
-        sortie_snap, github_snap, oo_snap, store_snap = await asyncio.gather(
-            sortie_task, github_task, oo_task, store_task
-        )
+        if explicit_repo or not has_github_token:
+            github_task = fetch_github(
+                effective_github,
+                explicit_repo,
+                window,
+                has_token=has_github_token,
+            )
+            sortie_snap, github_snap, oo_snap, store_snap = await asyncio.gather(
+                sortie_task, github_task, oo_task, store_task
+            )
+        else:
+            sortie_snap, oo_snap, store_snap = await asyncio.gather(sortie_task, oo_task, store_task)
+            discovered_repos = _discover_repos_from_sortie(sortie_snap)
+            if discovered_repos:
+                repo_snaps = await asyncio.gather(
+                    *(
+                        fetch_github(
+                            effective_github,
+                            r,
+                            window,
+                            has_token=has_github_token,
+                        )
+                        for r in discovered_repos
+                    )
+                )
+                github_snap = _merge_github_snapshots(repo_snaps)
+            else:
+                github_snap = await fetch_github(
+                    effective_github,
+                    "",
+                    window,
+                    has_token=has_github_token,
+                )
     finally:
         if own_sortie is not None:
             await own_sortie.aclose()

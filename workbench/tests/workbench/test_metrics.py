@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import datetime, timedelta, timezone
+import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,10 @@ from workbench import cli
 from workbench.delivery import GitHubClient
 from workbench.metrics import (
     SCHEMA_VERSION,
+    GitHubSnapshot,
     MetricsConfig,
+    SortieSnapshot,
+    SourceStatus,
     clip_interval,
     collect_metrics,
     compute_scorecard,
@@ -35,7 +39,7 @@ from workbench.metrics import (
 )
 from workbench.sortie import SortieClient
 
-NOW = datetime(2026, 12, 10, 18, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 10, 18, 0, 0, tzinfo=UTC)
 
 
 def iso_at(delta_seconds: float) -> str:
@@ -1155,6 +1159,7 @@ def test_workflow_runs_fallback_and_review_stage_and_holds():
     "bad_args",
     [
         ["metrics", "--since", "not-a-duration"],
+        ["metrics", "--since", "999999999d"],
         ["metrics", "--top", "0"],
         ["metrics", "--run-limit", "0"],
     ],
@@ -1164,3 +1169,441 @@ def test_cli_metrics_rejects_invalid_flags(bad_args: list[str], capsys):
     assert rc == 2
     err = capsys.readouterr().err
     assert "workbench: metrics:" in err
+
+
+def test_sortie_runs_pagination_and_limit_200_cap():
+    window = parse_since("24h", now=NOW)
+    all_runs = [
+        {
+            "run_id": 1000 - i,
+            "dispatch_id": f"d-{i}",
+            "issue_identifier": f"ONS-{i % 10}",
+            "rule_name": "implement",
+            "status": "succeeded",
+            "started_at": iso_at(-3600 + i),
+            "completed_at": iso_at(-3500 + i),
+        }
+        for i in range(250)
+    ]
+    seen_limits: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/state":
+            return httpx.Response(
+                200,
+                json={"running": [], "retrying": [], "platform_faults": [], "config": {"agent": {"max_concurrent_agents": 4}}},
+            )
+        if request.url.path == "/api/v1/runs":
+            lim = int(request.url.params.get("limit") or 50)
+            seen_limits.append(lim)
+            if lim < 1 or lim > 200:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "invalid_parameter", "message": 'parameter "limit" must be an integer from 1 to 200'}},
+                )
+            cursor = request.url.params.get("cursor")
+            offset = int(cursor) if cursor else 0
+            page = all_runs[offset : offset + lim]
+            next_off = offset + len(page)
+            next_cursor = str(next_off) if next_off < len(all_runs) else None
+            return httpx.Response(200, json={"runs": page, "next_cursor": next_cursor})
+        return httpx.Response(404, json={})
+
+    async def run():
+        client = SortieClient("http://sortie.test", "tok", transport=httpx.MockTransport(handler))
+        try:
+            full = await fetch_sortie(client, window, sortie_url="http://sortie.test", run_limit=500)
+            capped = await fetch_sortie(client, window, sortie_url="http://sortie.test", run_limit=220)
+            return full, capped
+        finally:
+            await client.aclose()
+
+    full, capped = asyncio.run(run())
+    assert seen_limits == [200, 200, 200, 20]
+    assert full.status.status == "ok"
+    assert len(full.runs) == 250
+    assert full.status.details.get("truncated") is None
+
+    assert capped.status.status == "partial"
+    assert len(capped.runs) == 220
+    assert capped.status.details["truncated"] is True
+    assert any("--run-limit=220" in w for w in capped.status.warnings)
+
+
+def test_sortie_real_statuses_ci_failed_and_label_fix_classification():
+    window = parse_since("24h", now=NOW)
+    snap = SortieSnapshot(
+        state={"running": [], "retrying": [], "config": {"agent": {"max_concurrent_agents": 2}}},
+        runs=[
+            # Build run succeeded
+            {
+                "run_id": 1,
+                "dispatch_id": "d-1",
+                "issue_identifier": "ONS-1",
+                "rule_name": "implement",
+                "status": "succeeded",
+                "started_at": iso_at(-3600),
+                "completed_at": iso_at(-3000),
+            },
+            # Two Sortie ci_failed verdict rows in the same second with empty dispatch_id -> unique by run_id
+            {
+                "run_id": 2,
+                "dispatch_id": "",
+                "issue_identifier": "ONS-1",
+                "status": "ci_failed",
+                "error": "CI checks failed on ref main",
+                "started_at": iso_at(-2900),
+                "completed_at": iso_at(-2900),
+            },
+            {
+                "run_id": 3,
+                "dispatch_id": "",
+                "issue_identifier": "ONS-1",
+                "status": "ci_failed",
+                "error": "CI checks failed on ref main",
+                "started_at": iso_at(-2900),
+                "completed_at": iso_at(-2900),
+            },
+            # Real CI reaction run (reaction_kind == "ci")
+            {
+                "run_id": 4,
+                "dispatch_id": "d-2",
+                "issue_identifier": "ONS-1",
+                "reaction_kind": "ci",
+                "status": "succeeded",
+                "started_at": iso_at(-2800),
+                "completed_at": iso_at(-2500),
+            },
+            # Review label-fix reaction run must NOT count as a CI retry
+            {
+                "run_id": 5,
+                "dispatch_id": "d-3",
+                "issue_identifier": "ONS-2",
+                "reaction_kind": "label-fix",
+                "rule_name": "hotfix",
+                "status": "needs_person",
+                "started_at": iso_at(-2400),
+                "completed_at": iso_at(-2100),
+            },
+            # Budget & usage stops map to stopped_runs
+            {
+                "run_id": 6,
+                "dispatch_id": "d-4",
+                "issue_identifier": "ONS-3",
+                "rule_name": "implement",
+                "status": "budget_stopped",
+                "started_at": iso_at(-2000),
+                "completed_at": iso_at(-1800),
+            },
+            {
+                "run_id": 7,
+                "dispatch_id": "d-5",
+                "issue_identifier": "ONS-4",
+                "rule_name": "implement",
+                "status": "usage_limited",
+                "started_at": iso_at(-1700),
+                "completed_at": iso_at(-1500),
+            },
+        ],
+        status=SourceStatus("sortie", "ok", True),
+    )
+
+    doc = compute_scorecard(window, sortie=snap).as_dict()
+    rr = doc["retry_rework"]
+    assert rr["total_runs"] == 7
+    assert rr["succeeded_runs"] == 2
+    assert rr["failed_runs"] == 2  # both ci_failed rows counted uniquely
+    assert rr["stopped_runs"] == 3  # needs_person, budget_stopped, usage_limited
+    assert rr["ci_retry_runs"] == 1  # only d-2 (reaction_kind="ci"), NOT ci_failed or label-fix/hotfix
+
+
+def test_sortie_issue_outcome_pr_mapping_and_open_pr_not_completed(tmp_path: Path):
+    window = parse_since("24h", now=NOW)
+    sb = StoreBuilder(tmp_path / "store", specs_for_covers=True)
+    sb.plan([("feat", [])])
+    sb.change(
+        "feat",
+        breakdown(
+            deliverable("story-x"),
+            deliverable("story-y"),
+            status="approved",
+        ),
+    )
+    store_snap = load_spec_store_snapshot(sb.root)
+
+    sortie_snap = SortieSnapshot(
+        state={
+            "running": [],
+            "retrying": [],
+            "pending_reactions": [
+                {
+                    "issue_identifier": "ON-4",
+                    "kind": "ci",
+                    "pull_request": {"number": 40, "repository": "org/repo", "branch": "sortie/feat--story-y"},
+                }
+            ],
+            "config": {"agent": {"max_concurrent_agents": 2}},
+        },
+        runs=[
+            # Merged story mapped via Sortie issue_outcome.pull_request (different identifier from branch!)
+            {
+                "run_id": 10,
+                "dispatch_id": "d-42",
+                "issue_identifier": "ON-42",
+                "rule_name": "implement",
+                "status": "succeeded",
+                "started_at": iso_at(-3600),
+                "completed_at": iso_at(-3000),
+                "issue_outcome": {
+                    "kind": "merged",
+                    "observed_at": iso_at(-1800),
+                    "pull_request": {"number": 42, "repository": "org/repo"},
+                },
+            },
+            # Open story with succeeded build run + open PR #40 -> NOT completed!
+            {
+                "run_id": 11,
+                "dispatch_id": "d-4",
+                "issue_identifier": "ON-4",
+                "rule_name": "implement",
+                "status": "succeeded",
+                "started_at": iso_at(-1500),
+                "completed_at": iso_at(-1000),
+            },
+        ],
+        status=SourceStatus("sortie", "ok", True),
+    )
+    gh_snap = GitHubSnapshot(
+        pulls=[
+            {
+                "number": 42,
+                "title": "feat: story-x",
+                "state": "closed",
+                "head": {"ref": "sortie/feat--story-x", "sha": "sha42"},
+                "created_at": iso_at(-3000),
+                "updated_at": iso_at(-1800),
+                "merged_at": iso_at(-1800),
+            },
+            {
+                "number": 40,
+                "title": "ON-40: unrelated numeric prefix shouldn't steal ON-4",
+                "state": "open",
+                "head": {"ref": "sortie/feat--story-y", "sha": "sha40"},
+                "created_at": iso_at(-1000),
+                "updated_at": iso_at(-500),
+                "merged_at": None,
+            },
+        ],
+        status=SourceStatus("github", "ok", True),
+    )
+
+    doc = compute_scorecard(window, sortie=sortie_snap, github=gh_snap, spec_store=store_snap).as_dict()
+    # Only ON-42 completed; ON-4 has an open PR & pending_reaction so it's not counted as completed
+    assert doc["cycle_time"]["count"] == 1
+    assert doc["cycle_time"]["median_seconds"] == 1800.0
+    # feat/story-x was matched via branch norm on merged PR #42 and excluded from approved_ready
+    assert doc["queue_depth"]["approved_ready"] == 1
+
+    # Also verify Sortie-only (without GitHub) uses issue_outcome.observed_at for merged completion!
+    doc_no_gh = compute_scorecard(window, sortie=sortie_snap, spec_store=store_snap).as_dict()
+    assert doc_no_gh["cycle_time"]["count"] == 1
+    assert doc_no_gh["cycle_time"]["median_seconds"] == 1800.0
+    assert doc_no_gh["queue_depth"]["approved_ready"] == 2
+
+
+def test_github_pagination_skipped_checks_and_repo_autodiscovery():
+    page1_pulls = [
+        {
+            "number": 200 + i,
+            "title": f"PR {i}",
+            "state": "closed",
+            "head": {"ref": f"sortie/s-{i}", "sha": f"sha-{i}"},
+            "created_at": iso_at(-4000),
+            "updated_at": iso_at(-3000),
+            "merged_at": None,
+        }
+        for i in range(100)
+    ]
+    page2_pulls = [
+        {
+            "number": 301,
+            "title": "ONS-301",
+            "state": "closed",
+            "head": {"ref": "sortie/ons-301", "sha": "sha-301"},
+            "created_at": iso_at(-2000),
+            "updated_at": iso_at(-1000),
+            "merged_at": iso_at(-1000),
+        }
+    ]
+    pull_pages_seen: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/org/auto-repo/pulls":
+            page = request.url.params.get("page", "1")
+            pull_pages_seen.append(page)
+            return httpx.Response(200, json=page1_pulls if page == "1" else page2_pulls)
+        if path.startswith("/repos/org/auto-repo/commits/") and path.endswith("/check-runs"):
+            sha = path.split("/")[-2]
+            if sha == "sha-301":
+                return httpx.Response(
+                    200,
+                    json={
+                        "check_runs": [
+                            {"name": "real-test", "status": "completed", "conclusion": "success", "started_at": iso_at(-1500), "completed_at": iso_at(-1200)},
+                            {"name": "skipped-job", "status": "completed", "conclusion": "skipped", "started_at": iso_at(-1500), "completed_at": iso_at(-1500)},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"check_runs": []})
+        if path == "/repos/org/auto-repo/actions/runs":
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_runs": [
+                        {
+                            "id": 1,
+                            "name": "still-running",
+                            "head_sha": "sha-999",
+                            "status": "in_progress",
+                            "conclusion": None,
+                            "run_started_at": iso_at(-1000),
+                            "updated_at": iso_at(-100),
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={})
+
+    sortie = FakeSortie()
+    sortie.extra_state["pulls"] = [{"number": 301, "issue_identifier": "ONS-301", "repository": "org/auto-repo"}]
+    sortie.runs = [
+        {
+            "dispatch_id": "d-301",
+            "issue_identifier": "ONS-301",
+            "status": "succeeded",
+            "started_at": iso_at(-2400),
+            "completed_at": iso_at(-1800),
+        }
+    ]
+
+    async def run():
+        s_client = sortie.client()
+        g_client = GitHubClient("https://github.test", "tok", transport=httpx.MockTransport(gh_handler))
+        try:
+            cfg = MetricsConfig(since="24h", sortie_url="http://sortie.test", sortie_token=sortie.token)
+            return await collect_metrics(cfg, now=NOW, sortie_client=s_client, github_client=g_client)
+        finally:
+            await s_client.aclose()
+            await g_client.aclose()
+
+    doc = asyncio.run(run()).as_dict()
+    assert pull_pages_seen == ["1", "2"]
+    assert doc["sources"]["github"]["available"] is True
+    assert doc["sources"]["github"]["details"]["repo"] == "org/auto-repo"
+    # Skipped check-run and in_progress workflow must be excluded from ci_jobs
+    assert [j["name"] for j in doc["ci_jobs"]] == ["real-test"]
+
+
+def test_edge_cases_empty_timestamps_hygiene_and_signed_store_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    # 1. Token repr hygiene and URL credential scrubbing
+    cfg = MetricsConfig(
+        sortie_url="https://user:supersecret@sortie.test:8080",
+        sortie_token="tok-sortie",
+        github_token="tok-gh",
+        openobserve_password="oo-pw",
+        openobserve_token="oo-tok",
+    )
+    cfg_repr = repr(cfg)
+    for secret in ("tok-sortie", "tok-gh", "oo-pw", "oo-tok"):
+        assert secret not in cfg_repr
+
+    window = parse_since("24h", now=NOW)
+    sortie = FakeSortie()
+    sortie.max_agents = 0  # invalid/zero slots -> no division by zero
+    sortie.platform_fault("pf-nl", ["ONS-1"], "line1\nline2")
+    sortie.runs = []
+
+    oo = FakeOpenObserveAPI(hits=[])
+
+    async def run():
+        s_client = sortie.client()
+        o_client = oo.client()
+        try:
+            s_snap = await fetch_sortie(s_client, window, sortie_url="https://u:supersecret@sortie.test")
+            o_snap = await fetch_openobserve("https://adm:oonewssecret@oo.test", window, client=o_client)
+            return s_snap, o_snap
+        finally:
+            await s_client.aclose()
+            await o_client.aclose()
+
+    s_snap, o_snap = asyncio.run(run())
+    # Empty runs + 0 max_agents degrades gracefully with zero NaN/div-by-zero
+    empty_sc = compute_scorecard(window, sortie=s_snap, openobserve=o_snap)
+    empty_doc = empty_sc.as_dict()
+    assert empty_doc["sources"]["sortie"]["details"]["url"] == "https://sortie.test"
+    assert empty_doc["sources"]["openobserve"]["details"]["url"] == "https://oo.test"
+    dumped = json.dumps(empty_doc, allow_nan=False)
+    assert "supersecret" not in dumped
+    assert "oonewssecret" not in dumped
+    assert empty_doc["retry_rework"]["total_runs"] == 0
+    assert empty_doc["worker_utilization"]["utilization_pct"] is None
+    assert "line1 line2" in empty_sc.render_terminal()
+
+    # Malformed / Go-zero / inverted / missing started_at timestamps handled cleanly
+    bad_ts_snap = SortieSnapshot(
+        state=s_snap.state,
+        runs=[
+            {"dispatch_id": "d-bad-ts", "issue_identifier": "ONS-BAD", "started_at": "0001-01-01T00:00:00Z", "completed_at": "invalid"},
+            {"dispatch_id": "d-inv", "issue_identifier": "ONS-INV", "status": "succeeded", "started_at": iso_at(-100), "completed_at": iso_at(-200)},
+            {"dispatch_id": "d-no-start", "issue_identifier": "ONS-NOSTART", "status": "failed", "started_at": None, "completed_at": iso_at(-50)},
+            {"run_id": 99, "dispatch_id": "", "issue_identifier": "ONS-CIFAIL", "status": "ci_failed", "started_at": iso_at(-300), "completed_at": iso_at(-100)},
+        ],
+        status=s_snap.status,
+    )
+    bad_doc = compute_scorecard(window, sortie=bad_ts_snap, openobserve=o_snap).as_dict()
+    assert bad_doc["retry_rework"]["total_runs"] == 3  # d-inv, d-no-start, and ci_failed verdict (d-bad-ts ignored)
+    assert bad_doc["retry_rework"]["failed_runs"] == 2
+    assert bad_doc["worker_utilization"]["active_run_seconds"] == 0.0
+
+    # 2. Signed spec store without root key emits explicit warning, and PLANLIB_ROOT_KEY env is honored
+    sb = StoreBuilder(tmp_path / "signed-store", specs_for_covers=True)
+    sb.plan([("chg", [])])
+    sb.change("chg", breakdown(deliverable("s1")))
+    schema_dir = sb.root / "openspec" / "schemas" / "planning"
+    (schema_dir / "decision.schema.json").write_text(
+        json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "required": ["schema_version"],
+                "properties": {"schema_version": {"const": 1}},
+            }
+        )
+    )
+    dec_dir = sb.root / "openspec" / "decisions"
+    dec_dir.mkdir(parents=True)
+    (dec_dir / "20261210T000000Z-approve-chg--s1.yaml").write_text("schema_version: 1\n")
+    subprocess.run(["git", "-C", str(sb.root), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(sb.root), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(sb.root), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(sb.root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(sb.root), "commit", "-q", "-m", "init"], check=True)
+
+    snap_no_key = load_spec_store_snapshot(sb.root)
+    assert snap_no_key.signed is True
+    assert any("WORKBENCH_PLAN_ROOT_KEY" in w for w in snap_no_key.status.warnings)
+
+    captured: list[MetricsConfig] = []
+
+    async def fake_collect(mcfg: MetricsConfig, **_kw):
+        captured.append(mcfg)
+        return compute_scorecard(parse_since(mcfg.since, now=NOW))
+
+    monkeypatch.delenv("WORKBENCH_PLAN_ROOT_KEY", raising=False)
+    monkeypatch.setenv("PLANLIB_ROOT_KEY", "SHA256:test-root-key")
+    monkeypatch.setattr("workbench.metrics.collect_metrics", fake_collect)
+    rc = cli.main(["metrics", "--json"])
+    assert rc == 0
+    capsys.readouterr()
+    assert captured[0].plan_root_key == "SHA256:test-root-key"
