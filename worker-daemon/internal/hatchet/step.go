@@ -227,7 +227,7 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		w.sendFailed(workerCtx, client, a, failurePayload(ErrorKindRefused, "", "", refused), ErrorKindRefused, nil)
 		return
 	}
-	if res, verr := VerifyAssignment(w.labels, Assignment{
+	if res, verr := VerifyAssignment(w.Labels(), Assignment{
 		RunID:        a.GetWorkflowRunId(),
 		StepID:       a.GetTaskRunExternalId(),
 		WorkstreamID: req.WorkstreamID,
@@ -286,7 +286,13 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		}
 		log.Warn("step failed", slog.String("kind", string(kind)), slog.String("error", Redact(err.Error())),
 			slog.Duration("took", time.Since(started)))
-		w.sendFailed(workerCtx, client, a, failurePayload(kind, action.Step, req.WorkstreamID, err), kind, retryAfterMs)
+		if y, ok := AsPressureYield(err); ok {
+			// The host yielded the step: Hatchet must not retry it here,
+			// but reschedule it on another host from its snapshot.
+			log.Info("step yielded under pressure; the engine may resume it elsewhere",
+				slog.String("yield_reason", Redact(y.Reason)), slog.String("resume_snapshot_ref", Redact(y.SnapshotRef)))
+		}
+		w.sendFailed(workerCtx, client, a, failurePayloadFor(kind, action.Step, req.WorkstreamID, err), kind, retryAfterMs)
 		return
 	}
 	payload, perr := completedPayload(out)

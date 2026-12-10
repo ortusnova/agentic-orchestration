@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 )
 
@@ -20,33 +21,104 @@ type StepEnvelope struct {
 	Branch string `json:"branch,omitempty"`
 	// Input is the run's input as given.
 	Input json.RawMessage `json:"input,omitempty"`
-	// DeployEnv, Nested, GPU and the resource minimums are the step's
+	// DeployEnv, Nested, GPU and the resource bounds are the step's
 	// scheduling requirements, matched against this worker's labels.
+	// Capability predicates (deploy_env, nested, gpu, gpu_vram_gib,
+	// gpu_arch, os, arch, backend, required_labels) are hard eligibility
+	// tests; the resource bounds are three independent {min, max} axes.
+	// An axis may be the flat protocol 1 min_cpu, min_mem_gib or
+	// min_disk_gib, a {min, max} object, or both.
 	DeployEnv         string            `json:"deploy_env"`
 	Nested            bool              `json:"nested,omitempty"`
 	GPU               string            `json:"gpu,omitempty"`
-	MinCPU            int               `json:"min_cpu,omitempty"`
-	MinMemGiB         int               `json:"min_mem_gib,omitempty"`
-	MinDiskGiB        int               `json:"min_disk_gib,omitempty"`
+	GPUVRAMGiB        float64           `json:"gpu_vram_gib,omitempty"`
+	GPUArch           string            `json:"gpu_arch,omitempty"`
+	OS                string            `json:"os,omitempty"`
+	Arch              string            `json:"arch,omitempty"`
+	Backend           string            `json:"backend,omitempty"`
+	MinCPU            json.RawMessage   `json:"min_cpu,omitempty"`
+	MaxCPU            int               `json:"max_cpu,omitempty"`
+	MinMemGiB         json.RawMessage   `json:"min_mem_gib,omitempty"`
+	MaxMemGiB         int               `json:"max_mem_gib,omitempty"`
+	MinDiskGiB        json.RawMessage   `json:"min_disk_gib,omitempty"`
+	MaxDiskGiB        int               `json:"max_disk_gib,omitempty"`
 	PreferredWorkerID string            `json:"preferred_worker_id,omitempty"`
 	StickyRequired    bool              `json:"sticky_required,omitempty"`
 	RequiredLabels    map[string]string `json:"required_labels,omitempty"`
 }
 
-// Requirements is the envelope's scheduling requirements.
+// Requirements is the envelope's scheduling requirements. If any axis
+// fails to parse, that axis stays zero (failing closed on [RequirementsErr]).
 func (e StepEnvelope) Requirements() StepRequirements {
-	return StepRequirements{
+	req, _ := e.RequirementsErr()
+	return req
+}
+
+// RequirementsErr returns the envelope's scheduling requirements, failing on
+// malformed bounds or conflicting min/max values.
+func (e StepEnvelope) RequirementsErr() (StepRequirements, error) {
+	req := StepRequirements{
 		DeployEnv:         e.DeployEnv,
 		WorkstreamID:      e.WorkstreamID,
 		Nested:            e.Nested,
 		GPU:               e.GPU,
-		MinCPU:            e.MinCPU,
-		MinMemGiB:         e.MinMemGiB,
-		MinDiskGiB:        e.MinDiskGiB,
+		GPUVRAMGiB:        e.GPUVRAMGiB,
+		GPUArch:           e.GPUArch,
+		OS:                e.OS,
+		Arch:              e.Arch,
+		Backend:           e.Backend,
+		MaxCPU:            e.MaxCPU,
+		MaxMemGiB:         e.MaxMemGiB,
+		MaxDiskGiB:        e.MaxDiskGiB,
 		PreferredWorkerID: e.PreferredWorkerID,
 		StickyRequired:    e.StickyRequired,
 		RequiredLabels:    e.RequiredLabels,
 	}
+	for _, a := range []struct {
+		name string
+		raw  json.RawMessage
+		min  *int
+		max  *int
+	}{
+		{"min_cpu", e.MinCPU, &req.MinCPU, &req.MaxCPU},
+		{"min_mem_gib", e.MinMemGiB, &req.MinMemGiB, &req.MaxMemGiB},
+		{"min_disk_gib", e.MinDiskGiB, &req.MinDiskGiB, &req.MaxDiskGiB},
+	} {
+		lo, hi, has, err := parseEnvelopeAxis(a.raw)
+		if err != nil {
+			return StepRequirements{}, fmt.Errorf("%s: %w", a.name, err)
+		}
+		if !has {
+			continue
+		}
+		*a.min = lo
+		if *a.max == 0 {
+			*a.max = hi
+		} else if hi > *a.min && *a.max != hi {
+			return StepRequirements{}, fmt.Errorf("%s: conflicting max (%d vs %d)", a.name, hi, *a.max)
+		}
+	}
+	if err := req.Validate(); err != nil {
+		return StepRequirements{}, err
+	}
+	return req, nil
+}
+
+// parseEnvelopeAxis reads one envelope axis: a flat scalar min, a {min, max}
+// object, or empty/null (has=false).
+func parseEnvelopeAxis(raw json.RawMessage) (lo, hi int, has bool, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, 0, false, nil
+	}
+	lo, hi, isRange, err := parseAxisBounds(trimmed)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if isRange {
+		return lo, hi, true, nil
+	}
+	return lo, lo, true, nil
 }
 
 // Payload is what a step's handler reads: the run's input as given, and the
@@ -137,6 +209,9 @@ func decodePayloadBytes(b []byte, additionalMeta string) (StepRequirements, map[
 	if rawParents, ok := top["parents"]; ok && isJSONObject(rawParents) {
 		_ = json.Unmarshal(rawParents, &parents)
 	}
+	if err := req.Validate(); err != nil {
+		return StepRequirements{}, nil, fmt.Errorf("hatchet: invalid step requirements: %w", err)
+	}
 	return req, parents, nil
 }
 
@@ -179,6 +254,32 @@ func mergeRequirements(dst *StepRequirements, layer StepRequirements) error {
 		}
 		dst.GPU = layer.GPU
 	}
+	for _, s := range []struct {
+		name     string
+		dst, set *string
+	}{
+		{"gpu_arch", &dst.GPUArch, &layer.GPUArch},
+		{"os", &dst.OS, &layer.OS},
+		{"arch", &dst.Arch, &layer.Arch},
+		{"backend", &dst.Backend, &layer.Backend},
+	} {
+		if *s.set == "" {
+			continue
+		}
+		if *s.dst != "" && *s.dst != *s.set {
+			return fmt.Errorf("conflicting %s (%q vs %q)", s.name, *s.dst, *s.set)
+		}
+		*s.dst = *s.set
+	}
+	if math.IsNaN(layer.GPUVRAMGiB) || math.IsInf(layer.GPUVRAMGiB, 0) || layer.GPUVRAMGiB < 0 {
+		return fmt.Errorf("invalid gpu_vram_gib %g", layer.GPUVRAMGiB)
+	}
+	if layer.GPUVRAMGiB != 0 {
+		if dst.GPUVRAMGiB != 0 && dst.GPUVRAMGiB != layer.GPUVRAMGiB {
+			return fmt.Errorf("conflicting gpu_vram_gib (%g vs %g)", dst.GPUVRAMGiB, layer.GPUVRAMGiB)
+		}
+		dst.GPUVRAMGiB = layer.GPUVRAMGiB
+	}
 	if layer.PreferredWorkerID != "" {
 		if dst.PreferredWorkerID != "" && dst.PreferredWorkerID != layer.PreferredWorkerID {
 			return fmt.Errorf("conflicting preferred_worker_id (%q vs %q)", dst.PreferredWorkerID, layer.PreferredWorkerID)
@@ -187,9 +288,27 @@ func mergeRequirements(dst *StepRequirements, layer StepRequirements) error {
 	}
 	dst.Nested = dst.Nested || layer.Nested
 	dst.StickyRequired = dst.StickyRequired || layer.StickyRequired
+	if layer.MinCPU < 0 || layer.MaxCPU < 0 || layer.MinMemGiB < 0 || layer.MaxMemGiB < 0 || layer.MinDiskGiB < 0 || layer.MaxDiskGiB < 0 {
+		return errors.New("negative resource bound")
+	}
 	dst.MinCPU = max(dst.MinCPU, layer.MinCPU)
 	dst.MinMemGiB = max(dst.MinMemGiB, layer.MinMemGiB)
 	dst.MinDiskGiB = max(dst.MinDiskGiB, layer.MinDiskGiB)
+	dst.MaxCPU = max(dst.MaxCPU, layer.MaxCPU)
+	dst.MaxMemGiB = max(dst.MaxMemGiB, layer.MaxMemGiB)
+	dst.MaxDiskGiB = max(dst.MaxDiskGiB, layer.MaxDiskGiB)
+	for _, a := range []struct {
+		name     string
+		min, max int
+	}{
+		{"cpu", dst.MinCPU, dst.MaxCPU},
+		{"mem_gib", dst.MinMemGiB, dst.MaxMemGiB},
+		{"disk_gib", dst.MinDiskGiB, dst.MaxDiskGiB},
+	} {
+		if a.max != 0 && a.max < a.min {
+			return fmt.Errorf("conflicting %s bounds: max %d is below min %d", a.name, a.max, a.min)
+		}
+	}
 	if len(layer.RequiredLabels) > 0 {
 		if dst.RequiredLabels == nil {
 			dst.RequiredLabels = make(map[string]string, len(layer.RequiredLabels))

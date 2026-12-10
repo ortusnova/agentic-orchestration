@@ -124,6 +124,9 @@ func TestParseRefuses(t *testing.T) {
 		"agy relative home":      {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"rel"}`, 1), "agy_acp.home_dir"},
 		"agy relative app data":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"rel"}`, 1), "agy_acp.app_data_dir"},
 		"agy negative timeout":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"prompt_timeout":-1}`, 1), "agy_acp.prompt_timeout"},
+		"hatchet reserved gate":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"pressure_gate_open":"true"}}`, 1), "hatchet.extra_labels.pressure_gate_open"},
+		"hatchet bad vram":       {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu_vram_gib":-1}`, 1), "hatchet.gpu_vram_gib"},
+		"hatchet gpu none vram":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu":"none","gpu_vram_gib":24}`, 1), "hatchet.gpu_vram_gib"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.doc))

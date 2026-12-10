@@ -188,9 +188,20 @@ type Hatchet struct {
 	// GPU optionally declares a GPU capability label (e.g. "rtx-4090").
 	GPU string `json:"gpu,omitempty"`
 
+	// GPUVRAMGiB optionally declares GPU VRAM in GiB.
+	GPUVRAMGiB float64 `json:"gpu_vram_gib,omitempty"`
+
+	// GPUArch optionally declares GPU architecture (e.g. "sm_89").
+	GPUArch string `json:"gpu_arch,omitempty"`
+
+	// Backend optionally overrides the advertised sandbox backend label
+	// ("gvisor", "smolvm", "k8s-sandbox", "fake").
+	Backend string `json:"backend,omitempty"`
+
 	// ExtraLabels adds optional static worker labels without overriding
-	// reserved capability keys (deploy_env, worker_id, nested, gpu, cpu,
-	// mem_gib, disk_gib, os, arch, sticky).
+	// reserved capability keys (deploy_env, worker_id, nested, gpu, gpu_vram_gib,
+	// gpu_arch, backend, kvm, cpu, mem_gib, disk_gib, os, arch, sticky, pressure,
+	// psi_*_avg10, pressure_gate_open, deferral_reason).
 	ExtraLabels map[string]string `json:"extra_labels,omitempty"`
 }
 
@@ -565,16 +576,26 @@ func (c *Config) normalize() error {
 }
 
 var reservedHatchetLabels = map[string]bool{
-	"deploy_env": true,
-	"worker_id":  true,
-	"nested":     true,
-	"gpu":        true,
-	"cpu":        true,
-	"mem_gib":    true,
-	"disk_gib":   true,
-	"os":         true,
-	"arch":       true,
-	"sticky":     true,
+	"deploy_env":         true,
+	"worker_id":          true,
+	"nested":             true,
+	"gpu":                true,
+	"gpu_vram_gib":       true,
+	"gpu_arch":           true,
+	"backend":            true,
+	"kvm":                true,
+	"cpu":                true,
+	"mem_gib":            true,
+	"disk_gib":           true,
+	"os":                 true,
+	"arch":               true,
+	"sticky":             true,
+	"pressure":           true,
+	"psi_cpu_avg10":      true,
+	"psi_mem_avg10":      true,
+	"psi_io_avg10":       true,
+	"pressure_gate_open": true,
+	"deferral_reason":    true,
 }
 
 func (h *Hatchet) normalize(defaultURL, deployEnv string) error {
@@ -608,6 +629,18 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	}
 	if h.GPU != "" && !labelValuePattern.MatchString(h.GPU) {
 		return fieldError("hatchet.gpu", fmt.Sprintf("invalid GPU label %q", h.GPU))
+	}
+	if !isFiniteNonNeg(h.GPUVRAMGiB) {
+		return fieldError("hatchet.gpu_vram_gib", "must be a non-negative finite number")
+	}
+	if h.GPUVRAMGiB > 0 && h.GPU == "none" {
+		return fieldError("hatchet.gpu_vram_gib", "cannot be set when hatchet.gpu is \"none\"")
+	}
+	if h.GPUArch != "" && !labelValuePattern.MatchString(h.GPUArch) {
+		return fieldError("hatchet.gpu_arch", fmt.Sprintf("invalid GPU arch %q", h.GPUArch))
+	}
+	if h.Backend != "" && !labelValuePattern.MatchString(h.Backend) {
+		return fieldError("hatchet.backend", fmt.Sprintf("invalid backend %q", h.Backend))
 	}
 	for k, v := range h.ExtraLabels {
 		if reservedHatchetLabels[k] {
