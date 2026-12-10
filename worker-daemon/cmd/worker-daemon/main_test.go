@@ -7,7 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/k8ssandbox"
 )
 
 // Scenario: Version. An operator runs `worker-daemon version`; it
@@ -78,5 +81,41 @@ func TestCheckConfig(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{"check", "-config", bad}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "reserve.mem_gib") {
 		t.Errorf("exit %d, %q; want 1 naming reserve.mem_gib", code, errOut.String())
+	}
+}
+
+func TestBuildBackendSelectsSmolvmByDefaultAndK8sSandboxOnOptIn(t *testing.T) {
+	dir := t.TempDir()
+	// Default (unset backend) produces *machine.Smolvm unchanged.
+	defCfg, err := config.Parse([]byte(`{"worker_id":"taichi","control_plane":{"url":"http://127.0.0.1:7690"},
+		"reserve":{"mem_gib":16},"floor":{"disk_gib":50},"state_dir":"` + dir + `"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := buildBackend(defCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smol, ok := b.(*machine.Smolvm)
+	if !ok || b.Name() != "smolvm" {
+		t.Fatalf("default buildBackend = %T (%q), want *machine.Smolvm", b, b.Name())
+	}
+	if smol.Cgroup == nil || smol.Cgroup.Slice != defCfg.CgroupSettings().Slice {
+		t.Fatalf("default smolvm Cgroup = %+v, want slice %q", smol.Cgroup, defCfg.CgroupSettings().Slice)
+	}
+
+	// Opt-in k8s-sandbox builds *k8ssandbox.Backend.
+	k8sCfg, err := config.Parse([]byte(`{"worker_id":"k8s-w1","backend":"k8s-sandbox",
+		"k8s_sandbox":{"api_server":"https://127.0.0.1:6443","namespace":"sandboxes","image":"ghcr.io/ortusnova/agent:v1"},
+		"control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":4},"floor":{"disk_gib":10},"state_dir":"` + dir + `"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, err := buildBackend(k8sCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := kb.(*k8ssandbox.Backend); !ok || kb.Name() != "k8s-sandbox" {
+		t.Fatalf("k8s-sandbox buildBackend = %T (%q), want *k8ssandbox.Backend", kb, kb.Name())
 	}
 }

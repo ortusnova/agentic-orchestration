@@ -1,0 +1,886 @@
+package k8ssandbox
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+)
+
+// Compile-time interface assertions.
+var (
+	_ machine.Backend  = (*Backend)(nil)
+	_ machine.Reopener = (*Backend)(nil)
+	_ machine.Lister   = (*Backend)(nil)
+	_ machine.Machine  = (*Machine)(nil)
+)
+
+// Defaults for sandbox readiness polling.
+const (
+	DefaultReadyTimeout = 2 * time.Minute
+	DefaultPollInterval = 250 * time.Millisecond
+)
+
+// Options configures a [Backend].
+type Options struct {
+	// Client is a pre-built Kubernetes API client. When nil, ClientConfig is
+	// used to construct one.
+	Client *Client
+	// ClientConfig constructs a Client when Client is nil.
+	ClientConfig ClientConfig
+	// Namespace is the Kubernetes namespace for Sandbox and SandboxClaim
+	// resources. Defaults to ClientConfig.Namespace, then [DefaultNamespace].
+	Namespace string
+	// Template optionally names an agent-sandbox SandboxTemplate. When set,
+	// Create creates a SandboxClaim referencing this template and validates
+	// the bound Sandbox's gVisor + PodSecurity: restricted settings.
+	Template string
+	// Image is the default container image used for direct Sandbox creation
+	// when spec.Pack does not supply a container image reference.
+	Image string
+	// ContainerName names the container targeted by pod exec.
+	// Default: [DefaultContainerName].
+	ContainerName string
+	// WorkerID is stamped as machine.LabelWorker when spec.Labels omits it.
+	WorkerID string
+	// RunAsUser and RunAsGroup set the non-root UID/GID for PodSecurity:
+	// restricted sandboxes. Both default to 1000 and must be > 0 if set.
+	RunAsUser  int64
+	RunAsGroup int64
+	// ReadyTimeout bounds waiting for a Sandbox or SandboxClaim to become Ready.
+	ReadyTimeout time.Duration
+	// PollInterval sets the interval between readiness polls.
+	PollInterval time.Duration
+	// ForwarderHost is the cluster-reachable host/IP exposing the worker's
+	// forwarders to sandbox pods (used with machine.Forward.GuestPort when
+	// ForwarderAddrs has no explicit override for a flow).
+	ForwarderHost string
+	// ForwarderAddrs maps a flow name ("egress", "mcp", "llm") to its
+	// host:port endpoint reachable from inside the sandbox pod.
+	ForwarderAddrs map[string]string
+}
+
+// Backend implements [machine.Backend], [machine.Reopener], and
+// [machine.Lister] over the Kubernetes agents.x-k8s.io/v1beta1 API.
+type Backend struct {
+	client         *Client
+	namespace      string
+	template       string
+	image          string
+	containerName  string
+	workerID       string
+	runAsUser      int64
+	runAsGroup     int64
+	readyTimeout   time.Duration
+	pollInterval   time.Duration
+	forwarderHost  string
+	forwarderAddrs map[string]string
+}
+
+// New constructs a validated Kubernetes agent-sandbox backend.
+func New(opt Options) (*Backend, error) {
+	client := opt.Client
+	if client == nil {
+		var err error
+		client, err = NewClient(opt.ClientConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ns := opt.Namespace
+	if ns == "" {
+		ns = opt.ClientConfig.Namespace
+	}
+	if ns == "" {
+		ns = DefaultNamespace
+	}
+	container := opt.ContainerName
+	if container == "" {
+		container = DefaultContainerName
+	}
+	uid := opt.RunAsUser
+	if uid == 0 {
+		uid = DefaultRunAsUser
+	} else if uid < 0 {
+		return nil, fmt.Errorf("k8s-sandbox: run_as_user must be positive, got %d", uid)
+	}
+	gid := opt.RunAsGroup
+	if gid == 0 {
+		gid = DefaultRunAsGroup
+	} else if gid < 0 {
+		return nil, fmt.Errorf("k8s-sandbox: run_as_group must be positive, got %d", gid)
+	}
+	readyTimeout := opt.ReadyTimeout
+	if readyTimeout <= 0 {
+		readyTimeout = DefaultReadyTimeout
+	}
+	pollInterval := opt.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultPollInterval
+	}
+	var addrs map[string]string
+	if len(opt.ForwarderAddrs) > 0 {
+		addrs = make(map[string]string, len(opt.ForwarderAddrs))
+		for k, v := range opt.ForwarderAddrs {
+			if err := validateHostPort(v); err != nil {
+				return nil, fmt.Errorf("k8s-sandbox: forwarder_addrs.%s: %w", k, err)
+			}
+			addrs[k] = v
+		}
+	}
+	return &Backend{
+		client:         client,
+		namespace:      ns,
+		template:       opt.Template,
+		image:          opt.Image,
+		containerName:  container,
+		workerID:       opt.WorkerID,
+		runAsUser:      uid,
+		runAsGroup:     gid,
+		readyTimeout:   readyTimeout,
+		pollInterval:   pollInterval,
+		forwarderHost:  opt.ForwarderHost,
+		forwarderAddrs: addrs,
+	}, nil
+}
+
+func validateHostPort(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return fmt.Errorf("must be host:port, got %q", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid port in %q", addr)
+	}
+	return nil
+}
+
+// Name implements [machine.Backend].
+func (b *Backend) Name() string { return BackendName }
+
+// Available implements [machine.Backend] by discovering agents.x-k8s.io/v1beta1.
+func (b *Backend) Available(ctx context.Context) error {
+	return b.client.DiscoverAgentSandbox(ctx, b.template != "")
+}
+
+// Create implements [machine.Backend]. It refuses spec.Nested fail-closed,
+// enforces runtimeClassName: gvisor and PodSecurity: restricted, stamps
+// machine.LabelJob and machine.LabelWorker, waits for readiness, and syncs
+// seed files from spec.Share into /run/worker inside the pod.
+func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
+	if spec.Nested {
+		return nil, ErrNestedUnsupported
+	}
+	if spec.Name == "" {
+		return nil, errors.New("k8s-sandbox: machine name is required")
+	}
+	k8sName := sanitizeK8sName(spec.Name)
+	labels, annotations := b.buildMetadata(spec)
+
+	var (
+		sb        *Sandbox
+		claimName string
+		err       error
+	)
+	if b.template != "" {
+		claimName = k8sName
+		annotations[AnnotationClaimName] = claimName
+		sb, err = b.createViaClaim(ctx, claimName, labels, annotations)
+	} else {
+		sb, err = b.createDirectSandbox(ctx, k8sName, spec, labels, annotations)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	m := &Machine{
+		b:             b,
+		name:          spec.Name,
+		sandboxName:   sb.Metadata.Name,
+		claimName:     claimName,
+		podName:       resolvePodName(sb),
+		containerName: b.resolveContainerName(sb),
+		shareDir:      spec.Share,
+		addrs:         b.forwardAddrs(spec.Forwards),
+	}
+
+	if spec.Share != "" {
+		if err := m.SyncAllToGuest(ctx); err != nil {
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			_ = m.Delete(dctx)
+			cancel()
+			return nil, fmt.Errorf("k8s-sandbox: copy share files to %s: %w", machine.GuestShare, err)
+		}
+	}
+	return m, nil
+}
+
+func (b *Backend) createViaClaim(ctx context.Context, claimName string, labels, annotations map[string]string) (*Sandbox, error) {
+	claim := &SandboxClaim{
+		APIVersion: GroupVersion,
+		Kind:       "SandboxClaim",
+		Metadata: ObjectMeta{
+			Name:        claimName,
+			Namespace:   b.namespace,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Spec: SandboxClaimSpec{
+			SandboxTemplateRef: SandboxTemplateRef{Name: b.template},
+		},
+	}
+	if _, err := b.client.CreateSandboxClaim(ctx, b.namespace, claim); err != nil {
+		return nil, err
+	}
+	cleanup := func(sandboxName string) {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		_ = b.client.DeleteSandboxClaim(dctx, b.namespace, claimName)
+		if sandboxName != "" {
+			_ = b.client.DeleteSandbox(dctx, b.namespace, sandboxName)
+		}
+	}
+
+	boundName, err := b.waitClaimBound(ctx, claimName)
+	if err != nil {
+		cleanup("")
+		return nil, err
+	}
+	sb, err := b.waitSandboxReady(ctx, boundName)
+	if err != nil {
+		cleanup(boundName)
+		return nil, err
+	}
+	if err := ValidateSandboxSecurity(sb); err != nil {
+		cleanup(boundName)
+		return nil, err
+	}
+	return sb, nil
+}
+
+func (b *Backend) createDirectSandbox(ctx context.Context, k8sName string, spec machine.Spec, labels, annotations map[string]string) (*Sandbox, error) {
+	image := b.resolveImage(spec.Pack)
+	if image == "" {
+		return nil, errors.New("k8s-sandbox: no container image configured (set run.image or k8s_sandbox.image)")
+	}
+	sb := b.buildSandbox(k8sName, spec, image, labels, annotations)
+	if err := ValidateSandboxSecurity(sb); err != nil {
+		return nil, err
+	}
+	if _, err := b.client.CreateSandbox(ctx, b.namespace, sb); err != nil {
+		return nil, err
+	}
+	ready, err := b.waitSandboxReady(ctx, k8sName)
+	if err != nil {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		_ = b.client.DeleteSandbox(dctx, b.namespace, k8sName)
+		cancel()
+		return nil, err
+	}
+	if err := ValidateSandboxSecurity(ready); err != nil {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		_ = b.client.DeleteSandbox(dctx, b.namespace, k8sName)
+		cancel()
+		return nil, err
+	}
+	return ready, nil
+}
+
+func (b *Backend) resolveImage(pack string) string {
+	if pack != "" && !strings.HasSuffix(pack, ".smolmachine") {
+		return pack
+	}
+	return b.image
+}
+
+func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, labels, annotations map[string]string) *Sandbox {
+	runtimeClass := RuntimeClassGVisor
+	automount := false
+	runAsNonRoot := true
+	allowPrivEsc := false
+	privileged := false
+	uid := b.runAsUser
+	gid := b.runAsGroup
+	replicas := int32(1)
+
+	podLabels := make(map[string]string, len(labels))
+	maps.Copy(podLabels, labels)
+
+	var resources *ResourceRequirements
+	if spec.CPUs > 0 || spec.MemMiB > 0 || spec.DiskGiB > 0 {
+		req := map[string]string{}
+		lim := map[string]string{}
+		if spec.CPUs > 0 {
+			v := strconv.Itoa(spec.CPUs)
+			req["cpu"] = v
+			lim["cpu"] = v
+		}
+		if spec.MemMiB > 0 {
+			v := strconv.Itoa(spec.MemMiB) + "Mi"
+			req["memory"] = v
+			lim["memory"] = v
+		}
+		if spec.DiskGiB > 0 {
+			v := strconv.Itoa(spec.DiskGiB) + "Gi"
+			req["ephemeral-storage"] = v
+			lim["ephemeral-storage"] = v
+		}
+		resources = &ResourceRequirements{Requests: req, Limits: lim}
+	}
+
+	// Never inject raw credentials or host secrets into pod env.
+	return &Sandbox{
+		APIVersion: GroupVersion,
+		Kind:       "Sandbox",
+		Metadata: ObjectMeta{
+			Name:        k8sName,
+			Namespace:   b.namespace,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Spec: SandboxSpec{
+			Replicas: &replicas,
+			PodTemplate: PodTemplateSpec{
+				Metadata: ObjectMeta{
+					Labels: podLabels,
+				},
+				Spec: PodSpec{
+					RuntimeClassName:             &runtimeClass,
+					AutomountServiceAccountToken: &automount,
+					SecurityContext: &PodSecurityContext{
+						RunAsNonRoot:   &runAsNonRoot,
+						RunAsUser:      &uid,
+						RunAsGroup:     &gid,
+						FSGroup:        &gid,
+						SeccompProfile: &SeccompProfile{Type: SeccompRuntimeDefault},
+					},
+					Containers: []Container{
+						{
+							Name:       b.containerName,
+							Image:      image,
+							WorkingDir: machine.GuestWorkspace,
+							Resources:  resources,
+							VolumeMounts: []VolumeMount{
+								{Name: "workspace", MountPath: machine.GuestWorkspace},
+								{Name: "worker-share", MountPath: machine.GuestShare},
+							},
+							SecurityContext: &SecurityContext{
+								RunAsNonRoot:             &runAsNonRoot,
+								RunAsUser:                &uid,
+								RunAsGroup:               &gid,
+								AllowPrivilegeEscalation: &allowPrivEsc,
+								Privileged:               &privileged,
+								Capabilities:             &Capabilities{Drop: []string{CapabilityAll}},
+								SeccompProfile:           &SeccompProfile{Type: SeccompRuntimeDefault},
+							},
+						},
+					},
+					Volumes: []Volume{
+						{Name: "workspace", EmptyDir: &EmptyDirVolumeSource{}},
+						{Name: "worker-share", EmptyDir: &EmptyDirVolumeSource{}},
+					},
+				},
+			},
+		},
+	}
+}
+
+func (b *Backend) waitClaimBound(ctx context.Context, claimName string) (string, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, b.readyTimeout)
+	defer cancel()
+	for {
+		claim, err := b.client.GetSandboxClaim(waitCtx, b.namespace, claimName)
+		if err != nil {
+			return "", err
+		}
+		if claim.Status.Sandbox != nil && claim.Status.Sandbox.Name != "" {
+			if status, reason, msg, found := readyCondition(claim.Status.Conditions); found && status == "False" && isTerminalCondition(reason) {
+				return "", fmt.Errorf("k8s-sandbox: claim %q failed (%s): %s", claimName, reason, msg)
+			}
+			return claim.Status.Sandbox.Name, nil
+		}
+		if status, reason, msg, found := readyCondition(claim.Status.Conditions); found && status == "False" && isTerminalCondition(reason) {
+			return "", fmt.Errorf("k8s-sandbox: claim %q failed (%s): %s", claimName, reason, msg)
+		}
+		select {
+		case <-waitCtx.Done():
+			return "", fmt.Errorf("k8s-sandbox: waiting for claim %q to bind: %w", claimName, waitCtx.Err())
+		case <-time.After(b.pollInterval):
+		}
+	}
+}
+
+func (b *Backend) waitSandboxReady(ctx context.Context, sandboxName string) (*Sandbox, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, b.readyTimeout)
+	defer cancel()
+	for {
+		sb, err := b.client.GetSandbox(waitCtx, b.namespace, sandboxName)
+		if err != nil {
+			return nil, err
+		}
+		status, reason, msg, found := readyCondition(sb.Status.Conditions)
+		if found && strings.EqualFold(status, "True") {
+			return sb, nil
+		}
+		if found && strings.EqualFold(status, "False") && isTerminalCondition(reason) {
+			return nil, fmt.Errorf("k8s-sandbox: sandbox %q failed (%s): %s", sandboxName, reason, msg)
+		}
+		select {
+		case <-waitCtx.Done():
+			return nil, fmt.Errorf("k8s-sandbox: waiting for sandbox %q to become ready: %w", sandboxName, waitCtx.Err())
+		case <-time.After(b.pollInterval):
+		}
+	}
+}
+
+func isTerminalCondition(reason string) bool {
+	switch strings.ToLower(reason) {
+	case "failed", "error", "invalid", "templateinvalid", "templatenotfound", "podfailed":
+		return true
+	}
+	return false
+}
+
+// Reopen implements [machine.Reopener]: returns a handle on the existing
+// Sandbox (or SandboxClaim-bound Sandbox), or nil when it is gone.
+func (b *Backend) Reopen(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
+	if spec.Nested {
+		return nil, ErrNestedUnsupported
+	}
+	if spec.Name == "" {
+		return nil, nil
+	}
+	k8sName := sanitizeK8sName(spec.Name)
+	var claimName string
+	sb, err := b.client.GetSandbox(ctx, b.namespace, k8sName)
+	if err != nil {
+		if !IsNotFound(err) {
+			return nil, err
+		}
+		// If created via a SandboxClaim whose bound Sandbox has another name,
+		// follow the claim binding.
+		claim, cerr := b.client.GetSandboxClaim(ctx, b.namespace, k8sName)
+		if cerr != nil {
+			if IsNotFound(cerr) {
+				return nil, nil
+			}
+			return nil, cerr
+		}
+		if claim.Status.Sandbox == nil || claim.Status.Sandbox.Name == "" {
+			return nil, nil
+		}
+		claimName = claim.Metadata.Name
+		sb, err = b.client.GetSandbox(ctx, b.namespace, claim.Status.Sandbox.Name)
+		if err != nil {
+			if IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+	}
+	if err := ValidateSandboxSecurity(sb); err != nil {
+		return nil, err
+	}
+	if claimName == "" {
+		claimName = sb.Metadata.Annotations[AnnotationClaimName]
+	}
+	return &Machine{
+		b:             b,
+		name:          spec.Name,
+		sandboxName:   sb.Metadata.Name,
+		claimName:     claimName,
+		podName:       resolvePodName(sb),
+		containerName: b.resolveContainerName(sb),
+		shareDir:      spec.Share,
+		addrs:         b.forwardAddrs(spec.Forwards),
+	}, nil
+}
+
+// List implements [machine.Lister], returning all Sandboxes in the backend's
+// namespace.
+func (b *Backend) List(ctx context.Context) ([]machine.Listed, error) {
+	list, err := b.client.ListSandboxes(ctx, b.namespace)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]machine.Listed, 0, len(list.Items))
+	for i := range list.Items {
+		sb := &list.Items[i]
+		name := sb.Metadata.Name
+		if orig := sb.Metadata.Annotations[AnnotationMachineName]; orig != "" {
+			name = orig
+		}
+		labels := make(map[string]string, len(sb.Metadata.Labels))
+		maps.Copy(labels, sb.Metadata.Labels)
+		if jobID := sb.Metadata.Annotations[AnnotationJobID]; jobID != "" {
+			labels[machine.LabelJob] = jobID
+		}
+		if workerID := sb.Metadata.Annotations[AnnotationWorkerID]; workerID != "" {
+			labels[machine.LabelWorker] = workerID
+		}
+		var created time.Time
+		if sb.Metadata.CreationTimestamp != "" {
+			if t, err := time.Parse(time.RFC3339Nano, sb.Metadata.CreationTimestamp); err == nil {
+				created = t
+			}
+		}
+		state := sandboxState(sb)
+		out = append(out, machine.Listed{
+			Name:    name,
+			Labels:  labels,
+			Created: created,
+			State:   state,
+		})
+	}
+	return out, nil
+}
+
+func sandboxState(sb *Sandbox) string {
+	if sb.Spec.Replicas != nil && *sb.Spec.Replicas == 0 {
+		return "stopped"
+	}
+	if status, _, _, found := readyCondition(sb.Status.Conditions); found && strings.EqualFold(status, "True") {
+		return "running"
+	}
+	return "pending"
+}
+
+func (b *Backend) resolveContainerName(sb *Sandbox) string {
+	if sb != nil && len(sb.Spec.PodTemplate.Spec.Containers) > 0 {
+		for _, c := range sb.Spec.PodTemplate.Spec.Containers {
+			if c.Name == b.containerName {
+				return c.Name
+			}
+		}
+		if sb.Spec.PodTemplate.Spec.Containers[0].Name != "" {
+			return sb.Spec.PodTemplate.Spec.Containers[0].Name
+		}
+	}
+	return b.containerName
+}
+
+func (b *Backend) forwardAddrs(forwards []machine.Forward) map[string]string {
+	addrs := make(map[string]string, len(forwards)+len(b.forwarderAddrs))
+	host := b.forwarderHost
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	for _, f := range forwards {
+		if override, ok := b.forwarderAddrs[f.Name]; ok {
+			addrs[f.Name] = override
+			continue
+		}
+		addrs[f.Name] = net.JoinHostPort(host, strconv.Itoa(f.GuestPort))
+	}
+	for name, addr := range b.forwarderAddrs {
+		if _, exists := addrs[name]; !exists {
+			addrs[name] = addr
+		}
+	}
+	return addrs
+}
+
+func (b *Backend) buildMetadata(spec machine.Spec) (labels, annotations map[string]string) {
+	labels = make(map[string]string, len(spec.Labels)+2)
+	annotations = map[string]string{
+		AnnotationMachineName: spec.Name,
+	}
+	for k, v := range spec.Labels {
+		if !validK8sLabelKey(k) {
+			continue
+		}
+		labels[k] = sanitizeK8sLabelValue(v)
+	}
+	if jobID, ok := spec.Labels[machine.LabelJob]; ok && jobID != "" {
+		labels[machine.LabelJob] = sanitizeK8sLabelValue(jobID)
+		annotations[AnnotationJobID] = jobID
+	}
+	workerID := spec.Labels[machine.LabelWorker]
+	if workerID == "" {
+		workerID = b.workerID
+	}
+	if workerID != "" {
+		labels[machine.LabelWorker] = sanitizeK8sLabelValue(workerID)
+		annotations[AnnotationWorkerID] = workerID
+	}
+	return labels, annotations
+}
+
+// Machine is a running Kubernetes gVisor Sandbox implementing [machine.Machine].
+type Machine struct {
+	b             *Backend
+	name          string
+	sandboxName   string
+	claimName     string
+	podName       string
+	containerName string
+	shareDir      string
+	addrs         map[string]string
+}
+
+// Name implements [machine.Machine].
+func (m *Machine) Name() string { return m.name }
+
+// SandboxName returns the Kubernetes Sandbox resource name backing this machine.
+func (m *Machine) SandboxName() string { return m.sandboxName }
+
+// PodName returns the Kubernetes Pod name targeted by exec.
+func (m *Machine) PodName() string { return m.podName }
+
+// GuestAddr implements [machine.Machine], returning the host:port endpoint for
+// forward inside the sandbox without injecting raw credentials.
+func (m *Machine) GuestAddr(forward string) string { return m.addrs[forward] }
+
+// Exec implements [machine.Machine] over the Kubernetes pod exec WebSocket API.
+func (m *Machine) Exec(ctx context.Context, e machine.Exec) (int, error) {
+	return m.b.client.Exec(ctx, m.b.namespace, m.podName, m.containerName, e)
+}
+
+// SyncAllToGuest copies every regular file in the job's host share directory
+// into machine.GuestShare (/run/worker) inside the sandbox pod.
+func (m *Machine) SyncAllToGuest(ctx context.Context) error {
+	if m.shareDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(m.shareDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		if err := m.SyncShareToGuest(ctx, entry.Name()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncShareToGuest copies a single file from the host share directory to
+// /run/worker/<name> inside the sandbox pod via Kubernetes exec.
+func (m *Machine) SyncShareToGuest(ctx context.Context, name string) error {
+	if m.shareDir == "" {
+		return errors.New("k8s-sandbox: machine has no share directory configured")
+	}
+	if err := validateShareFileName(name); err != nil {
+		return err
+	}
+	hostPath := filepath.Join(m.shareDir, name)
+	f, err := os.Open(hostPath) // #nosec G304 -- validated filename inside job share directory
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("k8s-sandbox: share path %q is not a regular file", name)
+	}
+	guestPath := machine.GuestShare + "/" + name
+	var stderr bytes.Buffer
+	code, err := m.Exec(ctx, machine.Exec{
+		Argv:   []string{"sh", "-c", `mkdir -p -- "$1" && cat > "$2"`, "sh", machine.GuestShare, guestPath},
+		Stdin:  f,
+		Stdout: io.Discard,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("k8s-sandbox: copy %s to %s exited %d: %s", name, guestPath, code, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// SyncShareFromGuest copies /run/worker/<name> from the sandbox pod back into
+// the host share directory atomically via Kubernetes exec.
+func (m *Machine) SyncShareFromGuest(ctx context.Context, name string) error {
+	if m.shareDir == "" {
+		return errors.New("k8s-sandbox: machine has no share directory configured")
+	}
+	if err := validateShareFileName(name); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(m.shareDir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(m.shareDir, ".k8s-share-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	guestPath := machine.GuestShare + "/" + name
+	var stderr bytes.Buffer
+	code, err := m.Exec(ctx, machine.Exec{
+		Argv:   []string{"sh", "-c", `test -f "$1" || exit 3; exec cat -- "$1"`, "sh", guestPath},
+		Stdout: tmp,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return err
+	}
+	if code == 3 {
+		return fmt.Errorf("k8s-sandbox: %s: %w", guestPath, os.ErrNotExist)
+	}
+	if code != 0 {
+		return fmt.Errorf("k8s-sandbox: copy %s from pod exited %d: %s", guestPath, code, strings.TrimSpace(stderr.String()))
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(m.shareDir, name)); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func validateShareFileName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("k8s-sandbox: invalid share file name %q", name)
+	}
+	return nil
+}
+
+// Stop implements [machine.Machine], scaling the Sandbox replicas to 0.
+// Stopping an already-deleted Sandbox is idempotent and returns nil.
+func (m *Machine) Stop(ctx context.Context) error {
+	if err := m.b.client.PatchSandboxReplicas(ctx, m.b.namespace, m.sandboxName, 0); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// Delete implements [machine.Machine], deleting the SandboxClaim (if any) and
+// Sandbox. Deleting an already-deleted Sandbox is idempotent and returns nil.
+func (m *Machine) Delete(ctx context.Context) error {
+	if m.claimName != "" {
+		if err := m.b.client.DeleteSandboxClaim(ctx, m.b.namespace, m.claimName); err != nil && !IsNotFound(err) {
+			return err
+		}
+	}
+	if err := m.b.client.DeleteSandbox(ctx, m.b.namespace, m.sandboxName); err != nil && !IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+var (
+	dns1123LabelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	k8sLabelNamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+	k8sLabelValPattern  = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
+)
+
+// sanitizeK8sName converts a machine name into a valid RFC 1123 DNS label
+// (lowercase alphanumeric and '-', max 63 chars), appending a short hash when
+// normalization alters or truncates the name so distinct names never collide.
+func sanitizeK8sName(name string) string {
+	if dns1123LabelPattern.MatchString(name) {
+		return name
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash && b.Len() > 0 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	clean := strings.Trim(b.String(), "-")
+	sum := sha256.Sum256([]byte(name))
+	hash := hex.EncodeToString(sum[:])[:8]
+	maxPrefix := 63 - 1 - len(hash)
+	if len(clean) > maxPrefix {
+		clean = strings.TrimRight(clean[:maxPrefix], "-")
+	}
+	if clean == "" {
+		return "sb-" + hash
+	}
+	return clean + "-" + hash
+}
+
+func validK8sLabelKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	prefix, name, hasPrefix := strings.Cut(k, "/")
+	if !hasPrefix {
+		return k8sLabelNamePattern.MatchString(k)
+	}
+	if len(prefix) == 0 || len(prefix) > 253 {
+		return false
+	}
+	for part := range strings.SplitSeq(prefix, ".") {
+		if !dns1123LabelPattern.MatchString(part) {
+			return false
+		}
+	}
+	return k8sLabelNamePattern.MatchString(name)
+}
+
+func sanitizeK8sLabelValue(v string) string {
+	if k8sLabelValPattern.MatchString(v) {
+		return v
+	}
+	var b strings.Builder
+	for _, r := range v {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	clean := strings.Trim(b.String(), "-_.")
+	sum := sha256.Sum256([]byte(v))
+	hash := hex.EncodeToString(sum[:])[:8]
+	maxPrefix := 63 - 1 - len(hash)
+	if len(clean) > maxPrefix {
+		clean = strings.TrimRight(clean[:maxPrefix], "-_.")
+	}
+	if clean == "" {
+		return hash
+	}
+	return clean + "-" + hash
+}

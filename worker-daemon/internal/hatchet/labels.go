@@ -29,6 +29,9 @@ const (
 	// BackendGVisor is a Talos host whose sandboxes run on gVisor (runsc),
 	// with no KVM and no nesting.
 	BackendGVisor = "gvisor"
+	// BackendK8sSandbox is a Kubernetes agent-sandbox (gVisor) worker,
+	// with no KVM and no nesting.
+	BackendK8sSandbox = "k8s-sandbox"
 	// BackendSmolvm is a host whose sandboxes run under smolvm on KVM.
 	BackendSmolvm = "smolvm"
 	// BackendFake is a test or dry-run backend.
@@ -168,11 +171,21 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 		vramGiB = 0
 		gpuArch = ""
 	}
+	kvm := snap.KVM
 	backend := BackendSmolvm
+	if cfg.Backend == config.BackendK8sSandbox {
+		backend = BackendK8sSandbox
+		kvm = false
+		nested = false
+	}
 	if backendOverride != "" {
 		backend = backendOverride
-	} else if !snap.KVM && strings.Contains(strings.ToLower(snap.OS), "talos") {
+	} else if cfg.Backend != config.BackendK8sSandbox && !snap.KVM && strings.Contains(strings.ToLower(snap.OS), "talos") {
 		backend = BackendGVisor
+	}
+	if backend == BackendK8sSandbox {
+		kvm = false
+		nested = false
 	}
 	return WorkerLabels{
 		DeployEnv:  cfg.DeployEnv,
@@ -184,7 +197,7 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 		GPUVRAMGiB: vramGiB,
 		GPUArch:    gpuArch,
 		Backend:    backend,
-		KVM:        snap.KVM,
+		KVM:        kvm,
 		Sticky:     sticky,
 		Extra:      extra,
 	}

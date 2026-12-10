@@ -20,11 +20,13 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/k8ssandbox"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -93,15 +95,11 @@ func printVersion(w io.Writer) {
 	fmt.Fprintf(w, "worker-daemon %s\nworker API protocol %s\n", version, strings.Join(vs, ", "))
 }
 
-func serve(cfg config.Config, stderr io.Writer) int {
-	var level slog.Level
-	_ = level.UnmarshalText([]byte(cfg.LogLevel))
-	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
-	cg := cfg.CgroupSettings()
-	d, err := daemon.New(daemon.Options{
-		Config: cfg,
-		Probe:  &hostinfo.Sampler{Slice: cg.Slice},
-		Backend: &machine.Smolvm{
+func buildBackend(cfg config.Config, log *slog.Logger) (machine.Backend, error) {
+	switch cfg.Backend {
+	case "", config.BackendSmolvm:
+		cg := cfg.CgroupSettings()
+		return &machine.Smolvm{
 			Binary: cfg.Smolvm.Binary,
 			Cgroup: &machine.Cgroup{
 				Slice:          cg.Slice,
@@ -111,9 +109,77 @@ func serve(cfg config.Config, stderr io.Writer) int {
 				OOMScoreAdjust: cg.OOMScoreAdjust,
 				MemoryHighPct:  cg.MemoryHighPct,
 			},
-			Log: log.With(slog.String("version", version)),
-		},
-		Log: log.With(slog.String("version", version)),
+			Log: log,
+		}, nil
+	case config.BackendK8sSandbox:
+		kcfg := cfg.K8sSandboxSettings()
+		var (
+			clientCfg k8ssandbox.ClientConfig
+			err       error
+		)
+		switch {
+		case kcfg.APIServer != "":
+			clientCfg = k8ssandbox.ClientConfig{
+				APIServer:       kcfg.APIServer,
+				CAFile:          kcfg.TLS.CAFile,
+				CertFile:        kcfg.TLS.CertFile,
+				KeyFile:         kcfg.TLS.KeyFile,
+				ServerName:      kcfg.TLS.ServerName,
+				BearerTokenFile: kcfg.TokenFile,
+				Namespace:       kcfg.Namespace,
+			}
+		case kcfg.Kubeconfig != "":
+			clientCfg, err = k8ssandbox.LoadKubeconfig(kcfg.Kubeconfig)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			clientCfg, err = k8ssandbox.LoadInClusterConfig()
+			if err != nil {
+				return nil, err
+			}
+		}
+		var runAsUser, runAsGroup int64
+		if kcfg.RunAsUser != nil {
+			runAsUser = *kcfg.RunAsUser
+		}
+		if kcfg.RunAsGroup != nil {
+			runAsGroup = *kcfg.RunAsGroup
+		}
+		return k8ssandbox.New(k8ssandbox.Options{
+			ClientConfig:   clientCfg,
+			Namespace:      kcfg.Namespace,
+			Template:       kcfg.Template,
+			Image:          kcfg.Image,
+			ContainerName:  kcfg.ContainerName,
+			WorkerID:       cfg.WorkerID,
+			RunAsUser:      runAsUser,
+			RunAsGroup:     runAsGroup,
+			ReadyTimeout:   time.Duration(kcfg.ReadyTimeout.Nanoseconds()),
+			ForwarderHost:  kcfg.ForwarderHost,
+			ForwarderAddrs: kcfg.ForwarderAddrs,
+		})
+	default:
+		return nil, fmt.Errorf("unknown backend %q", cfg.Backend)
+	}
+}
+
+func serve(cfg config.Config, stderr io.Writer) int {
+	var level slog.Level
+	_ = level.UnmarshalText([]byte(cfg.LogLevel))
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	versionedLog := log.With(slog.String("version", version))
+	backend, err := buildBackend(cfg, versionedLog)
+	if err != nil {
+		log.Error("cannot initialize machine backend", slog.String("backend", cfg.Backend), slog.String("error", err.Error()))
+		return 1
+	}
+	cg := cfg.CgroupSettings()
+	d, err := daemon.New(daemon.Options{
+		Config:  cfg,
+		Probe:   &hostinfo.Sampler{Slice: cg.Slice},
+		Backend: backend,
+		Log:     versionedLog,
 	})
 	if err != nil {
 		log.Error("cannot start", slog.String("error", err.Error()))
