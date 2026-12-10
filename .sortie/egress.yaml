@@ -10,6 +10,7 @@ version: 1
 hosts:
   - {host: proxy.golang.org, reason: "go downloads the modules of every Go component, and the toolchain go.work names"}
   - {host: sum.golang.org, reason: "go checks each module it downloads against the checksum database"}
+  - {host: storage.googleapis.com, reason: "proxy.golang.org redirects Go module zip downloads to storage.googleapis.com"}
   - {host: pypi.org, reason: "uv resolves the workbench's Python packages (workbench/uv.lock)"}
   - {host: files.pythonhosted.org, reason: "uv downloads the workbench's Python packages"}
   - {host: deb.debian.org, reason: "apt installs chromium, which the review of a ui story (the workbench's) drives on its preview, and the tools the kit's tests need, such as shellcheck"}

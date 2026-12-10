@@ -173,7 +173,7 @@ func TestThisRepositoryDeclaresItsOwnHosts(t *testing.T) {
 	for _, h := range p.Hosts {
 		hosts = append(hosts, h.Host)
 	}
-	for _, want := range []string{"proxy.golang.org", "sum.golang.org", "pypi.org", "files.pythonhosted.org"} {
+	for _, want := range []string{"proxy.golang.org", "sum.golang.org", "storage.googleapis.com", "pypi.org", "files.pythonhosted.org"} {
 		if !slices.Contains(hosts, want) {
 			t.Errorf(".sortie/egress.yaml does not declare %s", want)
 		}
