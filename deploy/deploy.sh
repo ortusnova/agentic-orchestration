@@ -307,9 +307,14 @@ ORTUS_NOVA_AO_REPO_PROJECT=${ORTUS_NOVA_AO_REPO_PROJECT:-ortusnova/agentic-orche
 ORTUS_NOVA_HOMELAB_REPO_URL=${ORTUS_NOVA_HOMELAB_REPO_URL:-https://github.com/ortusnova/homelab.git}
 ORTUS_NOVA_HOMELAB_REPO_BASE=${ORTUS_NOVA_HOMELAB_REPO_BASE:-master}
 ORTUS_NOVA_HOMELAB_REPO_PROJECT=${ORTUS_NOVA_HOMELAB_REPO_PROJECT:-ortusnova/homelab}
-if [[ $ORTUS_NOVA_KIT_ROOT != "$ROOT" ]]; then
-  say "The units now run the kit from $ROOT, not $ORTUS_NOVA_KIT_ROOT ($ENV_FILE)"
-  sed -i "s|^$(setting KIT_ROOT)=.*|$(setting KIT_ROOT)=$ROOT|" "$ENV_FILE"
+if [[ ${ORTUS_NOVA_KIT_ROOT:-} != "$ROOT" ]]; then
+  if grep -q "^$(setting KIT_ROOT)=" "$ENV_FILE"; then
+    say "The units now run the kit from $ROOT, not ${ORTUS_NOVA_KIT_ROOT:-unset} ($ENV_FILE)"
+    sed -i "s|^$(setting KIT_ROOT)=.*|$(setting KIT_ROOT)=$ROOT|" "$ENV_FILE"
+  else
+    say "Recording $(setting KIT_ROOT)=$ROOT in $ENV_FILE"
+    printf '%s=%s\n' "$(setting KIT_ROOT)" "$ROOT" >> "$ENV_FILE"
+  fi
   ORTUS_NOVA_KIT_ROOT=$ROOT
 fi
 # The spec store the control host's Sortie reads its plan from
@@ -457,12 +462,12 @@ if [[ $ORTUS_NOVA_PROFILE == worker ]]; then
   systemctl --user is-active -q "${ORTUS_NOVA_UNIT_PREFIX}worker.service" || die "the worker daemon did not start: journalctl --user -u ${ORTUS_NOVA_UNIT_PREFIX}worker"
   # Pomerium answers a listed worker's certificate on its control route;
   # it rejects a connection without one in the handshake (000).
-  code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "${worker_tls[2]}" --cert "${worker_tls[0]}" --key "${worker_tls[1]}" \
+  code=$(curl -s --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' --cacert "${worker_tls[2]}" --cert "${worker_tls[0]}" --key "${worker_tls[1]}" \
     "$ORTUS_NOVA_CP_PUBLIC_URL/api/v1/workers/" || true)
   [[ $code != 000 && $code != 403 && -n $code ]] \
-    || say "p1's Pomerium does not admit this worker at $ORTUS_NOVA_CP_PUBLIC_URL yet (HTTP $code): $add_command"
+    || say "$ORTUS_NOVA_ENV_CONTROL_HOST's Pomerium does not admit this worker at $ORTUS_NOVA_CP_PUBLIC_URL yet (HTTP $code): $add_command"
   deploy_applied
-  say "Ready: worker $ORTUS_NOVA_WORKER_NAME dials p1's Pomerium at $ORTUS_NOVA_CP_PUBLIC_URL (journalctl --user -u ${ORTUS_NOVA_UNIT_PREFIX}worker)"
+  say "Ready: worker $ORTUS_NOVA_WORKER_NAME dials $ORTUS_NOVA_ENV_CONTROL_HOST's Pomerium at $ORTUS_NOVA_CP_PUBLIC_URL (journalctl --user -u ${ORTUS_NOVA_UNIT_PREFIX}worker)"
   exit 0
 fi
 
