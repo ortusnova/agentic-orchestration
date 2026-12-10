@@ -3,6 +3,7 @@ package k8ssandbox
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha1" // #nosec G505 -- RFC 6455 section 1.3 mandates SHA-1 for Sec-WebSocket-Accept
@@ -300,12 +301,18 @@ func (c *Client) dialExecWebSocket(ctx context.Context, pathAndQuery string) (*w
 
 	if err := req.Write(tc); err != nil {
 		_ = tc.Close()
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, fmt.Errorf("k8s-sandbox: exec upgrade request: %w", err)
 	}
 	br := bufio.NewReader(tc)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		_ = tc.Close()
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, fmt.Errorf("k8s-sandbox: exec upgrade response: %w", err)
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
@@ -340,9 +347,9 @@ func (c *Client) dialExecWebSocket(ctx context.Context, pathAndQuery string) (*w
 		_ = tc.Close()
 		return nil, fmt.Errorf("k8s-sandbox: exec negotiated unsupported subprotocol %q", proto)
 	}
-	if err := ctx.Err(); err != nil {
+	if !stop() {
 		_ = tc.Close()
-		return nil, err
+		return nil, cmp.Or(ctx.Err(), context.Canceled)
 	}
 	return &wsConn{conn: tc, br: br, protocol: proto}, nil
 }
