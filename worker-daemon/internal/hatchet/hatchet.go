@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -73,7 +72,11 @@ func BuildLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabels {
 		sticky = cfg.Hatchet.Sticky
 		if len(cfg.Hatchet.ExtraLabels) > 0 {
 			extra = make(map[string]string, len(cfg.Hatchet.ExtraLabels))
-			maps.Copy(extra, cfg.Hatchet.ExtraLabels)
+			for k, v := range cfg.Hatchet.ExtraLabels {
+				if !reservedLabelKey(k) {
+					extra[k] = v
+				}
+			}
 		}
 	}
 	return WorkerLabels{
@@ -91,6 +94,14 @@ func BuildLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabels {
 	}
 }
 
+func reservedLabelKey(k string) bool {
+	switch k {
+	case "deploy_env", "worker_id", "os", "arch", "nested", "gpu", "cpu", "mem_gib", "disk_gib", "sticky":
+		return true
+	}
+	return false
+}
+
 // Map renders Hatchet worker affinity labels (string and int values).
 func (l WorkerLabels) Map() map[string]any {
 	m := map[string]any{
@@ -106,7 +117,9 @@ func (l WorkerLabels) Map() map[string]any {
 		"sticky":     fmt.Sprintf("%t", l.Sticky),
 	}
 	for k, v := range l.Extra {
-		m[k] = v
+		if _, reserved := m[k]; !reserved {
+			m[k] = v
+		}
 	}
 	return m
 }

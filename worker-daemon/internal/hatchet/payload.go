@@ -1,8 +1,12 @@
 package hatchet
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"strings"
 )
 
 // StepEnvelope is the action payload the durable wrapper gives every step of
@@ -84,22 +88,149 @@ func (e *StepEnvelope) UnmarshalJSON(b []byte) error {
 }
 
 // unmarshalLoose reads a step's requirements and the loose payload it
-// carries.
+// carries, supporting StepEnvelope, bare payloads, and Hatchet v1 V1StepRunData
+// (input, parents, user_data, additional_metadata).
 func unmarshalLoose(b []byte, req *StepRequirements) error {
-	var env StepEnvelope
-	if err := json.Unmarshal(b, &env); err != nil {
-		return fmt.Errorf("hatchet: decode the step's payload: %w", err)
+	parsed, _, err := decodePayloadBytes(b, "")
+	if err != nil {
+		return err
 	}
-	*req = env.Requirements()
-	if len(env.Input) > 0 {
+	*req = parsed
+	return nil
+}
+
+func decodePayloadBytes(b []byte, additionalMeta string) (StepRequirements, map[string]any, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
+		return StepRequirements{}, nil, fmt.Errorf("hatchet: decode the step's payload: %w", err)
+	}
+
+	var req StepRequirements
+	if meta := strings.TrimSpace(additionalMeta); meta != "" {
+		if err := mergeRequirementJSON([]byte(meta), &req); err != nil {
+			return StepRequirements{}, nil, fmt.Errorf("hatchet: decode additional_metadata: %w", err)
+		}
+	}
+	if rawMeta, ok := top["additional_metadata"]; ok {
+		if metaBytes := unwrapObjectOrJSONString(rawMeta); len(metaBytes) > 0 {
+			if err := mergeRequirementJSON(metaBytes, &req); err != nil {
+				return StepRequirements{}, nil, fmt.Errorf("hatchet: decode payload additional_metadata: %w", err)
+			}
+		}
+	}
+	if rawUserData, ok := top["user_data"]; ok && isJSONObject(rawUserData) {
+		if err := mergeRequirementJSON(rawUserData, &req); err != nil {
+			return StepRequirements{}, nil, fmt.Errorf("hatchet: decode user_data: %w", err)
+		}
+	}
+	if err := mergeRequirementJSON(b, &req); err != nil {
+		return StepRequirements{}, nil, fmt.Errorf("hatchet: decode the step's payload: %w", err)
+	}
+	rawInput, hasInput := top["input"]
+	if hasInput && isJSONObject(rawInput) {
+		if err := mergeRequirementJSON(rawInput, &req); err != nil {
+			return StepRequirements{}, nil, fmt.Errorf("hatchet: decode step input: %w", err)
+		}
 		raw := map[string]any{}
-		if err := json.Unmarshal(env.Input, &raw); err == nil {
+		if err := json.Unmarshal(rawInput, &raw); err == nil {
 			req.Raw = raw
 		}
 	} else {
 		raw := map[string]any{}
 		if err := json.Unmarshal(b, &raw); err == nil {
 			req.Raw = raw
+		}
+	}
+
+	var parents map[string]any
+	if rawParents, ok := top["parents"]; ok && isJSONObject(rawParents) {
+		_ = json.Unmarshal(rawParents, &parents)
+	}
+	return req, parents, nil
+}
+
+func mergeRequirementJSON(b []byte, dst *StepRequirements) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(b, &obj); err != nil {
+		return err
+	}
+	var layer StepRequirements
+	if err := json.Unmarshal(b, &layer); err != nil {
+		return err
+	}
+	if layer.WorkstreamID == "" {
+		if raw, ok := obj["workstream"]; ok {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && s != "" {
+				layer.WorkstreamID = s
+			}
+		}
+	}
+	return mergeRequirements(dst, layer)
+}
+
+func mergeRequirements(dst *StepRequirements, layer StepRequirements) error {
+	if layer.DeployEnv != "" {
+		if dst.DeployEnv != "" && dst.DeployEnv != layer.DeployEnv {
+			return fmt.Errorf("conflicting deploy_env (%q vs %q)", dst.DeployEnv, layer.DeployEnv)
+		}
+		dst.DeployEnv = layer.DeployEnv
+	}
+	if layer.WorkstreamID != "" {
+		if dst.WorkstreamID != "" && dst.WorkstreamID != layer.WorkstreamID {
+			return fmt.Errorf("conflicting workstream_id (%q vs %q)", dst.WorkstreamID, layer.WorkstreamID)
+		}
+		dst.WorkstreamID = layer.WorkstreamID
+	}
+	if layer.GPU != "" {
+		if dst.GPU != "" && dst.GPU != layer.GPU {
+			return fmt.Errorf("conflicting gpu (%q vs %q)", dst.GPU, layer.GPU)
+		}
+		dst.GPU = layer.GPU
+	}
+	if layer.PreferredWorkerID != "" {
+		if dst.PreferredWorkerID != "" && dst.PreferredWorkerID != layer.PreferredWorkerID {
+			return fmt.Errorf("conflicting preferred_worker_id (%q vs %q)", dst.PreferredWorkerID, layer.PreferredWorkerID)
+		}
+		dst.PreferredWorkerID = layer.PreferredWorkerID
+	}
+	dst.Nested = dst.Nested || layer.Nested
+	dst.StickyRequired = dst.StickyRequired || layer.StickyRequired
+	dst.MinCPU = max(dst.MinCPU, layer.MinCPU)
+	dst.MinMemGiB = max(dst.MinMemGiB, layer.MinMemGiB)
+	dst.MinDiskGiB = max(dst.MinDiskGiB, layer.MinDiskGiB)
+	if len(layer.RequiredLabels) > 0 {
+		if dst.RequiredLabels == nil {
+			dst.RequiredLabels = make(map[string]string, len(layer.RequiredLabels))
+		}
+		for k, v := range layer.RequiredLabels {
+			if prev, ok := dst.RequiredLabels[k]; ok && prev != v {
+				return fmt.Errorf("conflicting required_labels[%q] (%q vs %q)", k, prev, v)
+			}
+		}
+		maps.Copy(dst.RequiredLabels, layer.RequiredLabels)
+	}
+	return nil
+}
+
+func isJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+func unwrapObjectOrJSONString(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		return trimmed
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "{") {
+			return []byte(s)
 		}
 	}
 	return nil
@@ -110,7 +241,7 @@ func unmarshalLoose(b []byte, req *StepRequirements) error {
 // in a task's inputs.
 func EncodeEnvelope(env StepEnvelope) (string, error) {
 	if env.DeployEnv == "" {
-		return "", fmt.Errorf("hatchet: an envelope needs deploy_env")
+		return "", errors.New("hatchet: an envelope needs deploy_env")
 	}
 	b, err := json.Marshal(env)
 	if err != nil {

@@ -58,6 +58,8 @@ type engine struct {
 	registered []*dispatcher.WorkerRegisterRequest
 	clientSANs []string
 	tokens     []string
+	workerIDs  []string
+	deployEnvs []string
 	heartbeats int
 	events     []*dispatcher.StepActionEvent
 	unscribed  []string
@@ -69,11 +71,18 @@ type engine struct {
 	listenCalls int
 	// noListenV2 makes ListenV2 unimplemented, so the worker falls back.
 	noListenV2 bool
+	// rejectNextBeat makes the next Heartbeat return FailedPrecondition once.
+	rejectNextBeat bool
+	listenOnceSync sync.Once
+	lastWorkerID   string
 }
 
 func (e *engine) Register(ctx context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
 	if err := e.authenticate(ctx); err != nil {
 		return nil, err
+	}
+	if len(req.GetSlotConfig()) > 0 && req.Slots != nil {
+		return nil, status.Error(codes.InvalidArgument, "either slot_config or slots must be provided, not both")
 	}
 	e.mu.Lock()
 	e.registered = append(e.registered, req)
@@ -98,11 +107,11 @@ func (e *engine) ListenV2(req *dispatcher.WorkerListenRequest, stream dispatcher
 	if e.noListenV2 {
 		return status.Error(codes.Unimplemented, "ListenV2 is not served")
 	}
-	return e.listen(stream)
+	return e.listen(req, stream)
 }
 
 func (e *engine) Listen(req *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenServer) error {
-	return e.listen(stream)
+	return e.listen(req, stream)
 }
 
 type actionStream interface {
@@ -110,15 +119,19 @@ type actionStream interface {
 	Send(*dispatcher.AssignedAction) error
 }
 
-func (e *engine) listen(stream actionStream) error {
+func (e *engine) listen(req *dispatcher.WorkerListenRequest, stream actionStream) error {
 	if err := e.authenticate(stream.Context()); err != nil {
 		return err
 	}
+	if req.GetWorkerId() == "" {
+		return status.Error(codes.InvalidArgument, "invalid worker ID format: empty")
+	}
 	e.mu.Lock()
 	e.listenCalls++
+	e.lastWorkerID = req.GetWorkerId()
 	q := e.queue
 	e.mu.Unlock()
-	defer close(e.listenDone)
+	defer e.listenOnceSync.Do(func() { close(e.listenDone) })
 	for {
 		select {
 		case <-stream.Context().Done():
@@ -135,9 +148,20 @@ func (e *engine) Heartbeat(ctx context.Context, req *dispatcher.HeartbeatRequest
 	if err := e.authenticate(ctx); err != nil {
 		return nil, err
 	}
+	if req.GetWorkerId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "invalid worker ID format: empty")
+	}
 	e.mu.Lock()
-	e.heartbeats++
+	reject := e.rejectNextBeat
+	if reject {
+		e.rejectNextBeat = false
+	} else {
+		e.heartbeats++
+	}
 	e.mu.Unlock()
+	if reject {
+		return nil, status.Error(codes.FailedPrecondition, "Heartbeat rejected: worker stream is not active")
+	}
 	return &dispatcher.HeartbeatResponse{}, nil
 }
 
@@ -218,12 +242,18 @@ func (e *engine) authenticate(ctx context.Context) error {
 	if len(auth) != 1 || auth[0] != "Bearer "+e.token {
 		return status.Error(codes.Unauthenticated, "the Hatchet tenant token is required")
 	}
-	env := md.Get("x-hatchet-deploy-env")
+	env := md.Get(DeployEnvHeaderKey)
+	wid := md.Get(IdentityHeaderKey)
 	e.mu.Lock()
 	e.clientSANs = append(e.clientSANs, san)
 	e.tokens = append(e.tokens, strings.TrimPrefix(auth[0], "Bearer "))
+	if len(env) > 0 {
+		e.deployEnvs = append(e.deployEnvs, env[0])
+	}
+	if len(wid) > 0 {
+		e.workerIDs = append(e.workerIDs, wid[0])
+	}
 	e.mu.Unlock()
-	_ = env
 	return nil
 }
 
@@ -500,22 +530,29 @@ type staticProbe struct{ s hostinfo.Snapshot }
 func (p staticProbe) Snapshot(string) (hostinfo.Snapshot, error) { return p.s, nil }
 
 // runWorker runs w until stop is called, and waits for it to deregister.
+// It also registers t.Cleanup so early test failures never leak goroutines
+// into subsequent tests.
 func runWorker(t *testing.T, w *Worker) (stop func() error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 	var once sync.Once
-	return func() error {
-		once.Do(cancel)
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(10 * time.Second):
-			t.Fatal("the worker did not stop")
-			return nil
-		}
+	var stopErr error
+	stop = func() error {
+		once.Do(func() {
+			cancel()
+			select {
+			case stopErr = <-done:
+			case <-time.After(10 * time.Second):
+				stopErr = errors.New("the worker did not stop")
+				t.Error(stopErr)
+			}
+		})
+		return stopErr
 	}
+	t.Cleanup(func() { _ = stop() })
+	return stop
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

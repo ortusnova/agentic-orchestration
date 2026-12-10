@@ -20,31 +20,39 @@ import (
 )
 
 // BearerCredentials puts this worker's Hatchet tenant token on every RPC as
-// Authorization: Bearer <token>. The token is read from config.Hatchet.
-// TokenFile, never from the configuration document, and is held only in
-// memory: it is never logged and never written to a job's directory, so no
-// smolvm guest can read it.
+// Authorization: Bearer <token> alongside worker identity and deploy_env
+// metadata. The token is read from config.Hatchet.TokenFile, never from the
+// configuration document, and is held only in memory: it is never logged and
+// never written to a job's directory, so no smolvm guest can read it.
 type BearerCredentials struct {
 	TokenFile string
+	WorkerID  string
+	DeployEnv string
 }
 
 // GetRequestMetadata implements credentials.PerRPCCredentials.
 func (b BearerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	tok := strings.TrimSpace(string(mustRead(b.TokenFile)))
+	raw, err := os.ReadFile(b.TokenFile) // #nosec G304 -- operator configures token_file
+	if err != nil {
+		return nil, &AuthError{Reason: fmt.Sprintf("hatchet: token_file %s cannot be read", b.TokenFile), Err: err}
+	}
+	tok := strings.TrimSpace(string(raw))
 	if tok == "" {
 		return nil, &AuthError{Reason: fmt.Sprintf("hatchet: token_file %s is empty", b.TokenFile)}
 	}
-	return map[string]string{"authorization": "Bearer " + tok}, nil
+	md := map[string]string{"authorization": "Bearer " + tok}
+	if b.WorkerID != "" {
+		md[IdentityHeaderKey] = b.WorkerID
+	}
+	if b.DeployEnv != "" {
+		md[DeployEnvHeaderKey] = b.DeployEnv
+	}
+	return md, nil
 }
 
 // RequireTransportSecurity implements credentials.PerRPCCredentials: the
 // token crosses only a TLS connection, the Pomerium downstream_mtls one.
 func (b BearerCredentials) RequireTransportSecurity() bool { return true }
-
-func mustRead(path string) []byte {
-	b, _ := os.ReadFile(path) // #nosec G304 -- operator configures token_file
-	return b
-}
 
 // AuthError is a token file that cannot be read or is empty.
 type AuthError struct {
@@ -77,14 +85,20 @@ func dialOptions(cfg config.Config, tlsCfg *tls.Config) ([]grpc.DialOption, erro
 	if cfg.Hatchet == nil {
 		return nil, errors.New("hatchet: config.hatchet is nil")
 	}
+	u, err := url.Parse(cfg.Hatchet.URL)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("hatchet: invalid url %q", cfg.Hatchet.URL)
+	}
 	if tlsCfg == nil {
-		tlsCfg, _ = cp.TLSConfig(cfg.ControlPlane.TLS)
+		tlsCfg, err = cp.TLSConfig(cfg.ControlPlane.TLS)
+		if err != nil {
+			return nil, fmt.Errorf("hatchet: %w", err)
+		}
 	}
 	var o []grpc.DialOption
 	var trans credentials.TransportCredentials
-	if tlsCfg != nil && len(tlsCfg.Certificates) > 0 {
-		trans = credentials.NewTLS(tlsCfg)
-	} else if u, err := url.Parse(cfg.Hatchet.URL); err == nil && u.Scheme == "https" {
+	switch {
+	case u.Scheme == "https":
 		tc := &tls.Config{MinVersion: tls.VersionTLS12}
 		if tlsCfg != nil {
 			tc = tlsCfg.Clone()
@@ -93,14 +107,20 @@ func dialOptions(cfg config.Config, tlsCfg *tls.Config) ([]grpc.DialOption, erro
 			tc.ServerName = u.Hostname()
 		}
 		trans = credentials.NewTLS(tc)
-	} else {
+	case tlsCfg != nil && len(tlsCfg.Certificates) > 0:
+		trans = credentials.NewTLS(tlsCfg)
+	default:
 		// Plaintext is only ever a test or a loopback operator's choice. The
 		// bearer token refuses it, so the dial fails rather than leaking.
 		trans = insecure.NewCredentials()
 	}
 	o = append(o,
 		grpc.WithTransportCredentials(trans),
-		grpc.WithPerRPCCredentials(BearerCredentials{TokenFile: cfg.Hatchet.TokenFile}),
+		grpc.WithPerRPCCredentials(BearerCredentials{
+			TokenFile: cfg.Hatchet.TokenFile,
+			WorkerID:  cfg.WorkerID,
+			DeployEnv: cfg.DeployEnv,
+		}),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                30 * time.Second,
 			Timeout:             10 * time.Second,
@@ -110,10 +130,8 @@ func dialOptions(cfg config.Config, tlsCfg *tls.Config) ([]grpc.DialOption, erro
 	)
 	// An http(s) URL reaches a Pomerium or engine behind a name; the gRPC
 	// authority is that URL's host, unless the TLS names the server.
-	if u, err := url.Parse(cfg.Hatchet.URL); err == nil && u.Host != "" {
-		if tlsCfg == nil || tlsCfg.ServerName == "" {
-			o = append(o, grpc.WithAuthority(u.Host))
-		}
+	if tlsCfg == nil || tlsCfg.ServerName == "" {
+		o = append(o, grpc.WithAuthority(u.Host))
 	}
 	return o, nil
 }

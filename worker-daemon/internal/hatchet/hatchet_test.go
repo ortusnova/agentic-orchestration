@@ -281,7 +281,10 @@ func TestBuildLabelsHonoursExtraAndReserved(t *testing.T) {
 	if labels.Map()["pool"] != "dev" || labels.Map()["deploy_env"] != "dev" {
 		t.Fatalf("the extra label is advertised beside the capabilities: %v", labels.Map())
 	}
-	if labels.Extra["pool"] != "dev" || len(labels.Extra) != 2 {
-		t.Fatalf("extra labels carry the operator's map: %v", labels.Extra)
+	if labels.Map()["nested"] != "false" {
+		t.Fatalf("an extra label may never override a capability label: got nested=%v", labels.Map()["nested"])
+	}
+	if labels.Extra["pool"] != "dev" || len(labels.Extra) != 1 {
+		t.Fatalf("reserved keys must be stripped from extra labels: %v", labels.Extra)
 	}
 }

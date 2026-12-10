@@ -94,6 +94,80 @@ func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
 	}
 }
 
+// TestEngineeringDeliverableV1StepRunDataDAG drives the real engineering adapter
+// with Hatchet v1's actual V1StepRunData wire payload format ({"input":...,
+// "parents":{"prepare_workspace":..., "execute_session":..., "verify_gate":...}}).
+func TestEngineeringDeliverableV1StepRunDataDAG(t *testing.T) {
+	f, e := newFixtures(t, "taichi-prod")
+	e.deployEn = "prod"
+	cfg := f.config(e)
+
+	scm := &realSCM{}
+	adapter := &engineering.Adapter{
+		Decisions:  approvedStore(t),
+		Workspaces: &engineering.GitWorkspaces{Root: t.TempDir(), Bundles: seedBundle(t)},
+		Sessions:   &engineering.SandboxExecutor{},
+		Gates:      passingGate{},
+		SCM:        scm,
+	}
+	deliverables := deliverable.NewRegistry()
+	if err := deliverables.Register(adapter); err != nil {
+		t.Fatal(err)
+	}
+	steps, err := EngineerSteps(deliverables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewWorker(Options{
+		Config: cfg, Registry: mustRegistry(t, steps...), Deliverables: deliverables,
+		Probe: staticProbe{snap}, Log: discardLogger(), TLS: f.tlsConfig(t), DialOptions: dialFor(t, f),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backoffShort(t)
+	stop := runWorker(t, w)
+	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
+
+	baseInput := `{"deploy_env":"prod","workstream_id":"ws-dag-1","story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship via V1StepRunData","require_ci":true,"auto_merge":true}`
+
+	// Step 1: prepare_workspace receives {"input": <workflow input>, "parents": {}}.
+	p1 := `{"input":` + baseInput + `,"parents":{}}`
+	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), p1))
+	waitFor(t, "prepare_workspace", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
+	space := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[0].GetEventPayload()
+	assertWorkspace(t, space)
+
+	// Step 2: execute_session receives workspace under parents.prepare_workspace.
+	p2 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `}}`
+	e.step(assignedStep(Action(EngKind, deliverable.StepExecuteSession), p2))
+	waitFor(t, "execute_session", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2 })
+	session := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[1].GetEventPayload()
+
+	// Step 3: verify_gate receives workspace and session under parents.
+	p3 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `,"execute_session":` + session + `}}`
+	e.step(assignedStep(Action(EngKind, deliverable.StepVerifyGate), p3))
+	waitFor(t, "verify_gate", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3 })
+	gate := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[2].GetEventPayload()
+
+	// Step 4: ship_deliverable receives all three parent outputs under parents.
+	p4 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `,"execute_session":` + session + `,"verify_gate":` + gate + `}}`
+	e.step(assignedStep(Action(EngKind, deliverable.StepShipDeliverable), p4))
+	waitFor(t, "ship_deliverable", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4 })
+
+	if failed := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
+		t.Fatalf("no step failed: %+v", failed)
+	}
+	scm.mu.Lock()
+	defer scm.mu.Unlock()
+	if scm.opened != 1 || scm.merged != 1 {
+		t.Fatalf("expected 1 PR opened and merged via V1StepRunData, got opened=%d merged=%d", scm.opened, scm.merged)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("clean shutdown: %v", err)
+	}
+}
+
 func assertWorkspace(t *testing.T, payload string) {
 	t.Helper()
 	var ws deliverable.Workspace
