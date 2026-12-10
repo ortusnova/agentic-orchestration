@@ -1,0 +1,292 @@
+package resume
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Defaults for the HTTP snapshot store.
+const (
+	// DefaultSnapshotTimeout bounds one upload or download.
+	DefaultSnapshotTimeout = 2 * time.Minute
+
+	// maxSnapshotBytes bounds the download of one snapshot part.
+	maxSnapshotBytes = 1 << 30
+)
+
+// ErrStatus is returned when the HTTP snapshot endpoint answers with a
+// status other than success or 404.
+type ErrStatus struct {
+	Method     string
+	Ref        string
+	StatusCode int
+	Body       string
+}
+
+func (e *ErrStatus) Error() string {
+	return fmt.Sprintf("resume: %s %s: HTTP %d: %s", e.Method, e.Ref, e.StatusCode, e.Body)
+}
+
+// HTTPSnapshotStore implements SnapshotStore against a shared object store
+// reached over HTTP, such as the control-plane snapshot API backed by
+// MinIO. One snapshot is one multipart/form-data body holding the JSON
+// metadata, the Git bundle, and the optional dirty diff patch:
+//
+//	POST {BaseURL}/v1/snapshots
+//	GET  {BaseURL}/v1/snapshots/{workstreamID}/{sessionID}/{snapshotID}
+//
+// Every request carries Token as a bearer credential. Client may hold a
+// custom transport, such as one presenting an mTLS certificate.
+type HTTPSnapshotStore struct {
+	BaseURL string
+	Token   string
+	Client  *http.Client
+}
+
+func (h *HTTPSnapshotStore) httpClient() *http.Client {
+	if h.Client != nil {
+		return h.Client
+	}
+	return &http.Client{Timeout: DefaultSnapshotTimeout}
+}
+
+// validateRef checks a snapshot ref strictly before it reaches a URL or a
+// path: three segments of safe IDs, so no segment can step outside the
+// store's namespace.
+func validateRef(ref string) ([]string, error) {
+	parts := strings.Split(ref, "/")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("resume: invalid snapshot ref %q", ref)
+	}
+	for i, p := range parts {
+		if err := checkID(fmt.Sprintf("ref[%d]", i), p); err != nil {
+			return nil, err
+		}
+	}
+	return parts, nil
+}
+
+// refURL builds the endpoint of one snapshot from its validated ref.
+func (h *HTTPSnapshotStore) refURL(ref string) (string, error) {
+	parts, err := validateRef(ref)
+	if err != nil {
+		return "", err
+	}
+	escaped := make([]string, len(parts))
+	for i, p := range parts {
+		escaped[i] = url.PathEscape(p)
+	}
+	return strings.TrimRight(h.BaseURL, "/") + "/v1/snapshots/" + strings.Join(escaped, "/"), nil
+}
+
+// A store's HTTP client also must not answer an authentication challenge:
+// a request without a bearer token has none to leak, and a client holding
+// an mTLS certificate is not asked. Both rules keep Token from ever
+// reaching a third party. See fetch.
+
+// fetch sends req and returns its response. A redirect to another origin,
+// or any redirect for a non-idempotent request, is reported rather than
+// followed, so the bearer token never leaves the store's origin.
+func (h *HTTPSnapshotStore) fetch(req *http.Request) (*http.Response, error) {
+	client := *h.httpClient()
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) > 0 && (next.Method != http.MethodGet || next.URL.Host != via[0].URL.Host) {
+			return fmt.Errorf("resume: refusing to follow a redirect to %s", next.URL.Redacted())
+		}
+		if len(via) >= 10 {
+			return errors.New("resume: stopped after 10 redirects")
+		}
+		return nil
+	}
+	return client.Do(req) //nolint:gosec // the operator names the snapshot store's URL
+}
+
+// Put uploads snap with its Git bundle and optional dirty diff patch, and
+// returns the ref the store assigned it.
+func (h *HTTPSnapshotStore) Put(ctx context.Context, snap Snapshot, bundleBytes, dirtyPatch []byte) (string, error) {
+	if err := checkID("workstream_id", snap.WorkstreamID); err != nil {
+		return "", err
+	}
+	if err := checkID("session_id", snap.SessionID); err != nil {
+		return "", err
+	}
+	if len(bundleBytes) == 0 {
+		return "", errors.New("resume: empty git bundle")
+	}
+	if snap.CreatedAt.IsZero() {
+		snap.CreatedAt = time.Now().UTC()
+	}
+	snap.Ref = ""
+	snap.HasDirtyDiff = len(dirtyPatch) > 0
+
+	meta, err := json.Marshal(snap)
+	if err != nil {
+		return "", err
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for _, part := range []struct {
+		name string
+		data []byte
+	}{
+		{"metadata", meta},
+		{"bundle", bundleBytes},
+		{"dirty", dirtyPatch},
+	} {
+		if len(part.data) == 0 && part.name == "dirty" {
+			continue
+		}
+		w, err := mw.CreateFormFile(part.name, part.name)
+		if err != nil {
+			return "", err
+		}
+		if _, err := w.Write(part.data); err != nil {
+			return "", err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+
+	endpoint := strings.TrimRight(h.BaseURL, "/") + "/v1/snapshots"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if h.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.Token)
+	}
+	resp, err := h.fetch(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", &ErrStatus{Method: http.MethodPost, Ref: endpoint, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+	}
+	var created struct {
+		Ref string `json:"ref"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &created); err != nil {
+			return "", fmt.Errorf("resume: decode snapshot response: %w", err)
+		}
+	}
+	if created.Ref != "" {
+		parts, err := validateRef(created.Ref)
+		if err != nil {
+			return "", err
+		}
+		if parts[0] != snap.WorkstreamID || parts[1] != snap.SessionID {
+			return "", fmt.Errorf("resume: store returned ref %q outside %s/%s", created.Ref, snap.WorkstreamID, snap.SessionID)
+		}
+		return created.Ref, nil
+	}
+	return fmt.Sprintf("%s/%s/%s", snap.WorkstreamID, snap.SessionID, fmt.Sprintf("snap-%d", snap.CreatedAt.UnixNano())), nil
+}
+
+// Get downloads the snapshot named by ref: its metadata, Git bundle, and
+// dirty diff patch. A ref outside the store's namespace, or one that could
+// step outside it, is refused before any request is made.
+func (h *HTTPSnapshotStore) Get(ctx context.Context, ref string) (Snapshot, []byte, []byte, error) {
+	endpoint, err := h.refURL(ref)
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	if h.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.Token)
+	}
+	resp, err := h.fetch(req)
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return Snapshot{}, nil, nil, ErrSnapshotNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return Snapshot{}, nil, nil, &ErrStatus{Method: http.MethodGet, Ref: ref, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+	}
+	return readSnapshotBody(resp)
+}
+
+// readSnapshotBody reads the parts of a downloaded snapshot: form-data when
+// the server sends it, one JSON object otherwise, whose fields carry the
+// files base64-encoded.
+func readSnapshotBody(resp *http.Response) (Snapshot, []byte, []byte, error) {
+	mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		return Snapshot{}, nil, nil, err
+	}
+	if !strings.HasPrefix(mediaType, "multipart/") {
+		var body struct {
+			Snapshot Snapshot `json:"snapshot"`
+			Bundle   []byte   `json:"bundle"`
+			Dirty    []byte   `json:"dirty,omitempty"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxSnapshotBytes)).Decode(&body); err != nil {
+			return Snapshot{}, nil, nil, fmt.Errorf("resume: decode snapshot: %w", err)
+		}
+		if len(body.Bundle) == 0 {
+			return Snapshot{}, nil, nil, errors.New("resume: snapshot has no git bundle")
+		}
+		snap := body.Snapshot
+		if snap.Ref == "" {
+			snap.Ref = ""
+		}
+		snap.HasDirtyDiff = len(body.Dirty) > 0
+		return snap, body.Bundle, body.Dirty, nil
+	}
+	mr := multipart.NewReader(resp.Body, params["boundary"])
+	var snap Snapshot
+	var bundle, dirty []byte
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return Snapshot{}, nil, nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(part, maxSnapshotBytes))
+		_ = part.Close()
+		if err != nil {
+			return Snapshot{}, nil, nil, err
+		}
+		switch part.FormName() {
+		case "metadata":
+			if err := json.Unmarshal(data, &snap); err != nil {
+				return Snapshot{}, nil, nil, fmt.Errorf("resume: decode snapshot metadata: %w", err)
+			}
+		case "bundle":
+			bundle = data
+		case "dirty":
+			dirty = data
+		}
+	}
+	if len(bundle) == 0 {
+		return Snapshot{}, nil, nil, errors.New("resume: snapshot has no git bundle")
+	}
+	snap.HasDirtyDiff = len(dirty) > 0
+	return snap, bundle, dirty, nil
+}

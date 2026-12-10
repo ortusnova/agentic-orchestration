@@ -98,6 +98,16 @@ environment:
 | `-otlp-headers-file PATH` | none | File of `Name: value` lines sent as headers with every export, for example the Collector's credentials. Blank lines and lines starting with `#` are skipped. Keep it at mode `0600`. |
 | `-telemetry-content` | off | Also export prompt text, agent messages, and tool input and output, masked and cut. |
 | `-telemetry-content-max N` | `4096` | Bytes of each transcript value exported with `-telemetry-content`. |
+| `-transcript-store DIR\|URL` | off | Central canonical transcript store: a directory, or an `http(s)` URL of the control-plane transcript API. Off, the broker keeps no transcript and relays as it always has. See [Resumption](#resumption). |
+| `-snapshot-store DIR\|URL` | off | Workspace snapshot store: a directory, or an `http(s)` URL of the shared snapshot API. Each checkpoint uploads the workspace's Git bundle and its uncommitted diff. |
+| `-resume-workstream ID` | none | `workstream.id` the transcript and snapshots are keyed by. Required with either store. |
+| `-resume-session ID` | `session` | `session.id` the transcript and snapshots are keyed by. Required with `-snapshot-store`. |
+| `-resume-worker ID` | the host name | This host's ID in checkpoints and session metadata. |
+| `-resume-harness MODE` | `canonical_handoff_replay` | How another host rehydrates the session: `acp_session_load` when the agent loads it under the same ID, else `canonical_handoff_replay`. |
+| `-resume-snapshot REF` | none | `WORKSTREAM/SESSION/SNAPSHOT` to restore into the workspace before relaying, on a cross-host start. |
+| `-resume-token-file PATH` | none | Bearer token the central stores require. Required for an `http(s)` store. Keep it at mode `0600`. |
+| `-resume-client-cert PATH`, `-resume-client-key PATH` | none | Client certificate for mTLS to the central stores. |
+| `-resume-ca PATH` | none | PEM file of extra authorities the central stores' certificates chain to. |
 
 ## Tokens
 
@@ -227,6 +237,16 @@ The usage keys are `input`, `output`, `cache_read_input_tokens`, `cache_creation
 - the values in `-otlp-headers-file`.
 
 Tool titles are exported, masked and cut to 200 characters. Some agents put the command in the title. Transcript content is not exported unless you add `-telemetry-content`; it then goes out masked and cut to `-telemetry-content-max` bytes. Masking matches known values only, not secret-looking patterns: a credential the agent reads from a file is not known to the broker. Keep content off unless the agent runs where it cannot reach secrets, such as a sandbox. Viewers always see the session unmasked.
+
+## Resumption
+
+With `-transcript-store` and `-snapshot-store`, the broker records each session so it can continue on another host. Without them it relays exactly as it always has and writes nothing.
+
+**What is recorded.** The broker appends every prompt, agent message, tool call and its result, and every turn's stop to the central canonical transcript, with session metadata: the workstream, the session, the agent, whether it can load a session under the same ID, and the host holding it now. At each turn boundary, and on a `SIGTERM` or `SIGINT` when the session is interrupted, it also uploads the workspace's Git bundle and its uncommitted diff to the snapshot store, and points the metadata at them. A checkpoint runs beside the relay on a goroutine of its own: it never stalls the session, and a store that is slow or down costs a retried write, not the run.
+
+**What a worker restores.** On the other host, start the broker in the directory the workspace belongs in with `-resume-snapshot` naming the last checkpoint, and the same `-resume-workstream` and `-resume-session`. It restores the Git bundle and uncommitted diff, reads the transcript, and either sends the driver the agent's own `session/load` (`-resume-harness acp_session_load`) or, with `canonical_handoff_replay`, prepends the canonical handoff — the prior decisions, the transcript timeline, and the restored diff — as the first prompt block of the driver's first turn. A store that refuses a ref that could escape its namespace, or a snapshot without a bundle, fails the start before the agent runs.
+
+When the transcript and snapshot stores are `http(s)` URLs, one `-resume-token-file` authenticates both, and the store must refuse any other request. The clients follow no redirect to another host and answer no authentication challenge, so the token stays with the store named.
 
 ## Isolate the agent's own configuration
 
