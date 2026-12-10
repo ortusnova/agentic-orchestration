@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 )
 
@@ -119,6 +120,42 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.StringVar(&gatewayConfig, "llm-gateway-config", "", "optional declarative JSON LLM gateway config of model aliases and backends; empty: no gateway catalog")
 	var workclassConfig string
 	fs.StringVar(&workclassConfig, "workclass-config", "", "optional declarative JSON WorkClass deployment overlay config; empty: disabled")
+	var roMCPEnable bool
+	var roMCPConfigFile string
+	var roMCP romcp.Config
+	var roMCPAllowedFlows string
+	fs.BoolVar(&roMCPEnable, "readonly-mcp-enable", false, "opt-in: enable read-only MCP routes (/mcp/ro/{openobserve-ro,cluster-ro,factory-state}); also via CP_READONLY_MCP_ENABLE=true")
+	fs.StringVar(&roMCPConfigFile, "readonly-mcp-config", os.Getenv("CP_READONLY_MCP_CONFIG"), "opt-in: JSON config file for read-only MCP servers (enables /mcp/ro/* when non-empty)")
+	fs.StringVar(&roMCP.RoutePrefix, "readonly-mcp-prefix", "", "optional URL path prefix for read-only MCP routes (default /mcp/ro)")
+	fs.StringVar(&roMCPAllowedFlows, "readonly-mcp-allowed-flows", "", "optional comma-separated job-token flows admitted for read-only MCP (default mcp,egress)")
+	fs.IntVar(&roMCP.MaxResponseBytes, "readonly-mcp-max-response-bytes", 0, "optional max JSON payload bytes per read-only MCP tool response (default 65536)")
+	fs.DurationVar(&roMCP.RequestTimeout, "readonly-mcp-timeout", 0, "optional upstream timeout for read-only MCP tool calls (default 15s)")
+	fs.StringVar(&roMCP.OpenObserve.BaseURL, "openobserve-url", "", "optional OpenObserve base URL for openobserve-ro MCP")
+	fs.StringVar(&roMCP.OpenObserve.Org, "openobserve-org", "", "optional OpenObserve organization (default default)")
+	fs.StringVar(&roMCP.OpenObserve.LogsStream, "openobserve-logs-stream", "", "optional OpenObserve default logs stream")
+	fs.StringVar(&roMCP.OpenObserve.TracesStream, "openobserve-traces-stream", "", "optional OpenObserve default traces stream")
+	fs.StringVar(&roMCP.OpenObserve.TokenFile, "openobserve-token-file", "", "optional OpenObserve bearer token secret file")
+	fs.StringVar(&roMCP.OpenObserve.Username, "openobserve-user", "", "optional OpenObserve basic auth username")
+	fs.StringVar(&roMCP.OpenObserve.PasswordFile, "openobserve-password-file", "", "optional OpenObserve basic auth password secret file")
+	fs.StringVar(&roMCP.Cluster.APIServerURL, "k8s-api-url", "", "optional Kubernetes API server URL for cluster-ro MCP")
+	fs.StringVar(&roMCP.Cluster.TokenFile, "k8s-token-file", "", "optional Kubernetes bearer token secret file")
+	fs.StringVar(&roMCP.Cluster.CAFile, "k8s-ca-file", "", "optional Kubernetes CA certificate file")
+	fs.StringVar(&roMCP.Cluster.DefaultNamespace, "k8s-default-namespace", "", "optional default Kubernetes namespace for cluster-ro MCP")
+	fs.StringVar(&roMCP.FactoryState.PlanningStore, "planning-store", "", "optional planning_store directory or HTTP URL for factory-state MCP")
+	fs.StringVar(&roMCP.FactoryState.PlanningStoreTokenFile, "planning-store-token-file", "", "optional planning_store bearer token secret file")
+	fs.StringVar(&roMCP.FactoryState.ForgeURL, "forge-url", "", "optional Forgejo or GitHub API base URL for factory-state MCP")
+	fs.StringVar(&roMCP.FactoryState.ForgeKind, "forge-kind", "", "optional forge kind (github or forgejo)")
+	fs.StringVar(&roMCP.FactoryState.ForgeDefaultRepo, "forge-repo", "", "optional default forge repository (owner/repo)")
+	fs.StringVar(&roMCP.FactoryState.ForgeTokenFile, "forge-token-file", "", "optional forge API token secret file")
+	fs.StringVar(&roMCP.FactoryState.ZotURL, "zot-url", "", "optional zot OCI registry URL for factory-state MCP")
+	fs.StringVar(&roMCP.FactoryState.ZotTokenFile, "zot-token-file", "", "optional zot bearer token secret file")
+	fs.StringVar(&roMCP.FactoryState.ZotUsername, "zot-user", "", "optional zot basic auth username")
+	fs.StringVar(&roMCP.FactoryState.ZotPasswordFile, "zot-password-file", "", "optional zot basic auth password secret file")
+	fs.StringVar(&roMCP.FactoryState.HatchetURL, "hatchet-url", "", "optional Hatchet API URL for factory-state MCP")
+	fs.StringVar(&roMCP.FactoryState.HatchetTenant, "hatchet-tenant", "", "optional default Hatchet tenant ID")
+	fs.StringVar(&roMCP.FactoryState.HatchetTokenFile, "hatchet-token-file", "", "optional Hatchet bearer token secret file")
+	fs.StringVar(&roMCP.FactoryState.EgressUsageURL, "egress-usage-url", "", "optional external egress usage URL for factory-state MCP")
+	fs.StringVar(&roMCP.FactoryState.EgressUsageTokenFile, "egress-usage-token-file", "", "optional egress usage bearer token secret file")
 	if err := fs.Parse(args); err != nil {
 		return "", egress.Config{}, err
 	}
@@ -161,5 +198,78 @@ func parseFlags(args []string) (string, egress.Config, error) {
 		}
 		cfg.LLMMetering = &llm
 	}
+	roCfg, err := resolveReadOnlyMCPConfig(roMCPEnable, roMCPConfigFile, roMCPAllowedFlows, roMCP)
+	if err != nil {
+		return "", egress.Config{}, err
+	}
+	cfg.ReadOnlyMCP = roCfg
 	return *listen, cfg, nil
+}
+
+func resolveReadOnlyMCPConfig(enableFlag bool, configFile, allowedFlowsCSV string, cli romcp.Config) (*romcp.Config, error) {
+	var merged romcp.Config
+	if strings.TrimSpace(configFile) != "" {
+		loaded, err := romcp.LoadConfig(configFile)
+		if err != nil {
+			return nil, err
+		}
+		if loaded != nil {
+			merged = *loaded
+		}
+	}
+	overlayString := func(dst *string, src string) {
+		if strings.TrimSpace(src) != "" {
+			*dst = strings.TrimSpace(src)
+		}
+	}
+	overlayString(&merged.RoutePrefix, cli.RoutePrefix)
+	if cli.MaxResponseBytes > 0 {
+		merged.MaxResponseBytes = cli.MaxResponseBytes
+	}
+	if cli.RequestTimeout > 0 {
+		merged.RequestTimeout = cli.RequestTimeout
+	}
+	if strings.TrimSpace(allowedFlowsCSV) != "" {
+		merged.AllowedFlows = nil
+		for f := range strings.SplitSeq(allowedFlowsCSV, ",") {
+			if f = strings.TrimSpace(f); f != "" {
+				merged.AllowedFlows = append(merged.AllowedFlows, f)
+			}
+		}
+	}
+	overlayString(&merged.OpenObserve.BaseURL, cli.OpenObserve.BaseURL)
+	overlayString(&merged.OpenObserve.Org, cli.OpenObserve.Org)
+	overlayString(&merged.OpenObserve.LogsStream, cli.OpenObserve.LogsStream)
+	overlayString(&merged.OpenObserve.TracesStream, cli.OpenObserve.TracesStream)
+	overlayString(&merged.OpenObserve.TokenFile, cli.OpenObserve.TokenFile)
+	overlayString(&merged.OpenObserve.Username, cli.OpenObserve.Username)
+	overlayString(&merged.OpenObserve.PasswordFile, cli.OpenObserve.PasswordFile)
+	overlayString(&merged.Cluster.APIServerURL, cli.Cluster.APIServerURL)
+	overlayString(&merged.Cluster.TokenFile, cli.Cluster.TokenFile)
+	overlayString(&merged.Cluster.CAFile, cli.Cluster.CAFile)
+	overlayString(&merged.Cluster.DefaultNamespace, cli.Cluster.DefaultNamespace)
+	overlayString(&merged.FactoryState.PlanningStore, cli.FactoryState.PlanningStore)
+	overlayString(&merged.FactoryState.PlanningStoreTokenFile, cli.FactoryState.PlanningStoreTokenFile)
+	overlayString(&merged.FactoryState.ForgeURL, cli.FactoryState.ForgeURL)
+	overlayString(&merged.FactoryState.ForgeKind, cli.FactoryState.ForgeKind)
+	overlayString(&merged.FactoryState.ForgeDefaultRepo, cli.FactoryState.ForgeDefaultRepo)
+	overlayString(&merged.FactoryState.ForgeTokenFile, cli.FactoryState.ForgeTokenFile)
+	overlayString(&merged.FactoryState.ZotURL, cli.FactoryState.ZotURL)
+	overlayString(&merged.FactoryState.ZotTokenFile, cli.FactoryState.ZotTokenFile)
+	overlayString(&merged.FactoryState.ZotUsername, cli.FactoryState.ZotUsername)
+	overlayString(&merged.FactoryState.ZotPasswordFile, cli.FactoryState.ZotPasswordFile)
+	overlayString(&merged.FactoryState.HatchetURL, cli.FactoryState.HatchetURL)
+	overlayString(&merged.FactoryState.HatchetTenant, cli.FactoryState.HatchetTenant)
+	overlayString(&merged.FactoryState.HatchetTokenFile, cli.FactoryState.HatchetTokenFile)
+	overlayString(&merged.FactoryState.EgressUsageURL, cli.FactoryState.EgressUsageURL)
+	overlayString(&merged.FactoryState.EgressUsageTokenFile, cli.FactoryState.EgressUsageTokenFile)
+
+	envEnabled, err := merged.ApplyEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	if !enableFlag && !envEnabled && strings.TrimSpace(configFile) == "" {
+		return nil, nil
+	}
+	return &merged, nil
 }

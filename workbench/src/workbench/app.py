@@ -14,12 +14,15 @@ from fastapi.staticfiles import StaticFiles
 from planlib.requirements import requirement_details
 
 from .alerts import Alerts, Channel
+from .ao_routes import ao_router
+from .ao_store import AoStore
 from .auth import PLANNER, Sessions
 from .auth_routes import auth_router, make_checks
 from .config import Config
 from .delivery import GitHubClient
 from .egress import EgressClient
 from .egress_routes import egress_router
+from .escalations import EscalationEmitter, build_backend
 from .hub import sse
 from .notification_routes import notification_router
 from .notifications import HostTokens, redact_access_log
@@ -64,6 +67,22 @@ def create_app(config: Config, **services) -> FastAPI:
         channel = Channel(config.notify_kind, config.notify_secret, config.notify_chat_id)
     clock = services.get("clock") or time.time
     alerts = Alerts(channel, config.public_url, config.home / "alerts.json", clock=clock) if channel else None
+    ao_store = services.get("ao_store") or AoStore(config.home / "ao.db", clock=clock)
+    escalation_emitter = services.get("escalation_emitter")
+    if escalation_emitter is None and config.escalation_kind:
+        backend = build_backend(
+            config.escalation_kind,
+            url=config.escalation_url,
+            token=config.escalation_token,
+            user=config.escalation_user,
+        )
+        escalation_emitter = EscalationEmitter(
+            backend,
+            max_retries=config.escalation_max_retries,
+            dedup_ttl_seconds=config.escalation_dedup_seconds,
+            dedup_path=config.home / "escalations.json",
+            clock=clock,
+        )
     registry = Registry(config.home / "workbench.db")
     projects = ProjectManager(config, registry, sortie, services.get("sessions"), services.get("validate"),
                               broker_transport=services.get("broker_transport"), github=github, peers=peers, alerts=alerts,
@@ -83,15 +102,20 @@ def create_app(config: Config, **services) -> FastAPI:
                 await channel.aclose()
             if egress is not None:
                 await egress.aclose()
+            if escalation_emitter is not None:
+                await escalation_emitter.aclose()
             await github.aclose()
             if app.state.oidc is not None:
                 await app.state.oidc.aclose()
+            ao_store.close()
             registry.close()
 
     app = FastAPI(title="plan workbench", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.projects = projects
     app.state.sortie = sortie
     app.state.egress = egress
+    app.state.ao_store = ao_store
+    app.state.escalation_emitter = escalation_emitter
     sessions = Sessions(config.secret_key, config.session_max_age)
     app.state.config = config
     app.state.sessions = sessions
@@ -172,6 +196,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(session_router(projects, require_operator))
     app.include_router(worker_router(projects, require_role))
     app.include_router(egress_router(projects, egress, require_role))
+    app.include_router(ao_router(projects, ao_store, require_role, escalation_emitter=escalation_emitter))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.
     redact_access_log()
     app.include_router(notification_router(projects, registry, HostTokens(config.notify_tokens_dir), require_operator, clock))

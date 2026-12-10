@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 )
 
@@ -82,6 +83,11 @@ type Config struct {
 	// WorkClasses, when set, holds the validated WorkClass policy catalog
 	// loaded from -workclass-config. Nil leaves gate behavior unchanged.
 	WorkClasses *workclass.Catalog
+	// ReadOnlyMCP, when set, mounts the read-only openobserve-ro, cluster-ro,
+	// and factory-state MCP JSON-RPC 2.0 servers under /mcp/ro/* behind
+	// Pomerium worker identity and Sortie job-token introspection. Nil keeps
+	// existing routes completely unchanged.
+	ReadOnlyMCP *romcp.Config
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -98,10 +104,11 @@ type LiveProof struct {
 
 // Grant is what Sortie's introspection says a live token grants.
 type Grant struct {
-	Job          string `json:"job"`
-	Attempt      uint64 `json:"attempt"`
-	Flow         string `json:"flow"`
-	WorkstreamID string `json:"workstream_id,omitempty"`
+	Job          string   `json:"job"`
+	Attempt      uint64   `json:"attempt"`
+	Flow         string   `json:"flow"`
+	WorkstreamID string   `json:"workstream_id,omitempty"`
+	AllowedMCP   []string `json:"allowed_mcp,omitempty"`
 }
 
 // Workstream returns the authoritative workstream identifier for this grant,
@@ -127,6 +134,7 @@ type Gate struct {
 	// breakers are the gateway's per-target circuit breakers.
 	breakers        *gatewayBreakers
 	workclassPolicy *workclass.PolicyEvaluator
+	romcp           *romcp.Router
 	directMu        sync.Mutex
 	directTr        *http.Transport
 }
@@ -212,6 +220,42 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	}
 	if cfg.WorkClasses != nil {
 		g.workclassPolicy = workclass.NewPolicyEvaluator(cfg.WorkClasses)
+	}
+	if cfg.ReadOnlyMCP != nil {
+		roCfg := *cfg.ReadOnlyMCP
+		if roCfg.Logger == nil {
+			roCfg.Logger = log
+		}
+		if roCfg.Authenticator == nil {
+			roCfg.Authenticator = &romcp.IntrospectAuthenticator{
+				IdentityHeader: g.identityHeader,
+				AllowedFlows:   roCfg.AllowedFlows,
+				Introspect: func(ctx context.Context, token string) (*romcp.TokenGrant, error) {
+					grant, err := g.introspect(ctx, token)
+					if err != nil || grant == nil {
+						return nil, err
+					}
+					return &romcp.TokenGrant{
+						Job:          grant.Job,
+						Attempt:      grant.Attempt,
+						Flow:         grant.Flow,
+						WorkstreamID: grant.WorkstreamID,
+						AllowedMCP:   grant.AllowedMCP,
+					}, nil
+				},
+			}
+		}
+		if roCfg.FactoryState.EgressUsageProvider == nil && roCfg.FactoryState.EgressUsageURL == "" && g.meter != nil {
+			roCfg.FactoryState.EgressUsageProvider = func(_ context.Context, job, workstreamID string) (any, error) {
+				return g.meter.store.snapshot(job, workstreamID), nil
+			}
+		}
+		rt, err := romcp.NewRouter(roCfg)
+		if err != nil {
+			g.Close()
+			return nil, fmt.Errorf("readonly mcp: %w", err)
+		}
+		g.romcp = rt
 	}
 	return g, nil
 }
@@ -313,6 +357,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g.serveGateway(w, r, path)
+		return
+	}
+	if g.romcp != nil && r.Method != http.MethodConnect && g.romcp.MatchesPath(r.URL.Path) {
+		g.romcp.ServeHTTP(w, r)
 		return
 	}
 	if r.Method != http.MethodConnect {

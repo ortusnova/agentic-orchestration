@@ -35,6 +35,7 @@ DEFAULT_PROXY_APPROVER_GROUP = "approvers"
 REVIEW_ISSUER = "review"
 REVIEW_KEY_HEADER = "X-Workbench-Review-Key"
 REVIEW_JOB_HEADER = "X-Workbench-Review-Job"
+TOKEN_ISSUER = "token"
 
 _N, _R, _P = 2**14, 8, 1
 
@@ -97,6 +98,19 @@ def review_identity(key: str, header_key: str | None, job: str | None) -> Identi
         return None
     job = (job or "").strip()[:64] or "review"
     return Identity(iss=REVIEW_ISSUER, sub=job, name=f"Review of {job}", email="", roles=(PLANNER, APPROVER), mode="local")
+
+
+def token_identity(expected_token: str, authorization_header: str | None) -> Identity | None:
+    """Authenticate a thin operator CLI presenting ``Authorization: Bearer <token>``
+    when ``WORKBENCH_OPERATOR_TOKEN`` is configured on the server."""
+    if not expected_token or not authorization_header:
+        return None
+    scheme, _, token = authorization_header.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None
+    if not hmac.compare_digest(expected_token.encode(), token.strip().encode()):
+        return None
+    return Identity(iss=TOKEN_ISSUER, sub="operator", name="API operator", email="", roles=(PLANNER, APPROVER), mode="token")
 
 
 def parse_proxy_groups(raw: str | None) -> tuple[str, ...]:
