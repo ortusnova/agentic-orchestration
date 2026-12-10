@@ -127,3 +127,55 @@ func TestResolveReadOnlyMCPConfig_OptInBehavior(t *testing.T) {
 		t.Fatalf("unexpected allowed flows: %+v", got.AllowedFlows)
 	}
 }
+
+func TestWorkstreamIntakeAndMCPFlags(t *testing.T) {
+	t.Setenv("CP_EVENT_INTAKE_ENABLE", "")
+	t.Setenv("CP_WORKSTREAM_MCP_ENABLE", "")
+	t.Setenv("CP_HATCHET_URL", "")
+	t.Setenv("CP_HATCHET_TENANT", "")
+	t.Setenv("CP_HATCHET_TOKEN_FILE", "")
+
+	// Disabled by default -> nil configs.
+	_, cfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(nil): %v", err)
+	}
+	if cfg.EventIntake != nil || cfg.WorkstreamMCP != nil {
+		t.Fatalf("expected nil EventIntake and WorkstreamMCP by default, got %+v / %+v", cfg.EventIntake, cfg.WorkstreamMCP)
+	}
+
+	// Enabled via flags with Hatchet client secret file.
+	dir := t.TempDir()
+	hatchetTokFile := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(hatchetTokFile, []byte("hatchet-secret-tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg, err = parseFlags([]string{
+		"-event-intake-enable",
+		"-event-intake-cooldown", "2m",
+		"-workstream-mcp-enable",
+		"-hatchet-url", "http://hatchet.internal:8080",
+		"-hatchet-tenant", "tenant-prod",
+		"-hatchet-token-file", hatchetTokFile,
+	})
+	if err != nil {
+		t.Fatalf("parseFlags enabled: %v", err)
+	}
+	if cfg.EventIntake == nil || !cfg.EventIntake.UseControlToken || cfg.EventIntake.Emitter == nil {
+		t.Fatalf("unexpected EventIntake config: %+v", cfg.EventIntake)
+	}
+	if cfg.WorkstreamMCP == nil || cfg.WorkstreamMCP.SpawnerConfig.Submitter == nil {
+		t.Fatalf("unexpected WorkstreamMCP config: %+v", cfg.WorkstreamMCP)
+	}
+	if cfg.WorkClasses == nil {
+		t.Fatal("expected default WorkClasses presets to be loaded when -workstream-mcp-enable is set")
+	}
+
+	// Negative cooldown must fail closed.
+	if _, _, err := parseFlags([]string{
+		"-event-intake-enable",
+		"-event-intake-cooldown", "-5s",
+	}); err == nil {
+		t.Fatal("expected error for negative -event-intake-cooldown")
+	}
+}

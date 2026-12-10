@@ -730,9 +730,11 @@ func (d *Daemon) report(log *slog.Logger, id string, attempt int, r protocol.Rep
 }
 
 var (
-	errLeaseLost = errors.New("the control plane ended the attempt: lease lost")
-	errJobGone   = errors.New("the control plane no longer wants the job")
-	errSilent    = errors.New("no heartbeat accepted for longer than the lease")
+	errLeaseLost      = errors.New("the control plane ended the attempt: lease lost")
+	errJobGone        = errors.New("the control plane no longer wants the job")
+	errSilent         = errors.New("no heartbeat accepted for longer than the lease")
+	errJobTimeout     = errors.New("job timed out")
+	errDaemonShutdown = errors.New("worker daemon shutting down")
 )
 
 func (d *Daemon) shutdown() {
@@ -743,7 +745,11 @@ func (d *Daemon) shutdown() {
 	}
 	d.mu.Unlock()
 	for _, j := range jobs {
-		j.cancel(errLeave)
+		if d.isK8sSandbox() {
+			j.cancel(errDaemonShutdown)
+		} else {
+			j.cancel(errLeave)
+		}
 	}
 	done := make(chan struct{})
 	go func() { d.wg.Wait(); close(done) }()
