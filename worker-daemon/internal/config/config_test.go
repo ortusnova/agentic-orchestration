@@ -128,6 +128,7 @@ func TestParseRefuses(t *testing.T) {
 		"relative state":          {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
 		"hatchet no env":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
 		"hatchet rel tok":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
+		"hatchet rel rs config":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","release_steward_config":"rel.json"}`, 1), "hatchet.release_steward_config"},
 		"hatchet reserved label":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
 		"agy relative home":       {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"rel"}`, 1), "agy_acp.home_dir"},
 		"agy abs app data":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"/tmp/abs"}`, 1), "agy_acp.app_data_dir"},
