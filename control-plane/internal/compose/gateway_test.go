@@ -79,6 +79,8 @@ func TestGatewayConfigComposeMountsIsValid(t *testing.T) {
 	}
 	for _, want := range []string{
 		"-llm-gateway-config=/etc/cp-egress/llm-gateway.json",
+		"-llm-pricing-file=/etc/cp-egress/pricing.json",
+		"-llm-ca-cert=/run/secrets/cp-egress-ca-cert",
 		"./egress/llm-gateway.json:/etc/cp-egress/llm-gateway.json:ro,z",
 		"./egress/pricing.json:/etc/cp-egress/pricing.json:ro,z",
 	} {
@@ -87,7 +89,13 @@ func TestGatewayConfigComposeMountsIsValid(t *testing.T) {
 		}
 	}
 	if services["egress-gate"] == nil {
-		t.Error("no egress-gate service")
+		t.Fatal("no egress-gate service")
+	}
+	if !services["egress-gate"].SecretFiles["cp-egress-ca-cert"] {
+		t.Error("egress-gate does not mount cp-egress-ca-cert")
+	}
+	if services["egress-gate"].SecretFiles["cp-egress-ca-key"] {
+		t.Error("egress-gate must not hold cp-egress-ca-key in gateway-only mode")
 	}
 }
 
