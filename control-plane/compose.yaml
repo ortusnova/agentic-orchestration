@@ -146,6 +146,15 @@ services:
       - -control-token-file=/run/secrets/cp-sortie-control-token
       - -nono=nono:7690
       - -nono-pass-file=/run/secrets/cp-nono-pass
+      # The OpenAI-compatible gateway (docs/operator-guide.md): its aliases
+      # map to the backends in the mounted config. A nono backend is dialed
+      # through nono, the only service of this project that reaches a public
+      # model API; a direct backend names a declared internal endpoint.
+      - -llm-gateway-config=/etc/cp-egress/llm-gateway.json
+      - -llm-pricing-file=/etc/cp-egress/pricing.json
+    volumes:
+      - ./egress/llm-gateway.json:/etc/cp-egress/llm-gateway.json:ro,z
+      - ./egress/pricing.json:/etc/cp-egress/pricing.json:ro,z
     secrets:
       - cp-sortie-control-token
       - cp-nono-pass

@@ -1,0 +1,16 @@
+{
+  "version": "cp-egress-2026-12",
+  "default": {
+    "input_per_mtok": 3.0,
+    "output_per_mtok": 15.0,
+    "cache_read_per_mtok": 0.30,
+    "cache_write_per_mtok": 3.75
+  },
+  "models": {
+    "claude-sonnet-4": {"input_per_mtok": 3.0, "output_per_mtok": 15.0, "cache_read_per_mtok": 0.30, "cache_write_per_mtok": 3.75},
+    "claude-haiku-4": {"input_per_mtok": 0.80, "output_per_mtok": 4.0, "cache_read_per_mtok": 0.08, "cache_write_per_mtok": 1.00},
+    "gpt-4o-mini": {"input_per_mtok": 0.15, "output_per_mtok": 0.60, "cache_read_per_mtok": 0.075, "cache_write_per_mtok": 0.15},
+    "gpt-4.1": {"input_per_mtok": 2.00, "output_per_mtok": 8.00, "cache_read_per_mtok": 0.50, "cache_write_per_mtok": 2.00},
+    "qwen3-coder": {"input_per_mtok": 0.0, "output_per_mtok": 0.0}
+  }
+}
