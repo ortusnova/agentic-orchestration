@@ -157,6 +157,9 @@ func TestOutwardACPBridgeServesStreamedWithoutTools(t *testing.T) {
 	if reply.Status != http.StatusOK {
 		t.Fatalf("status = %d, body %s", reply.Status, reply.Body)
 	}
+	if ct := reply.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q, want text/event-stream for translated SSE", ct)
+	}
 	var deltas []string
 	var sawDone bool
 	for _, line := range sseDataLines(reply.Body) {
@@ -438,6 +441,20 @@ func TestOutwardSubscriptionRunawayStillEnforced(t *testing.T) {
 	if first.Status != http.StatusOK {
 		t.Fatalf("first status = %d, body %s", first.Status, first.Body)
 	}
+	var decoded struct {
+		Object  string `json:"object"`
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(first.Body), &decoded); err != nil {
+		t.Fatalf("non-streaming acp-bridge reply is not JSON: %v (body %s)", err, first.Body)
+	}
+	if decoded.Object != "chat.completion" || len(decoded.Choices) != 1 || decoded.Choices[0].Message.Content != "ok" {
+		t.Fatalf("non-streaming acp-bridge reply was not translated by DecodeResponse: %s", first.Body)
+	}
 	second := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"two"}]}`)
 	if second.Status != http.StatusTooManyRequests || second.Header.Get(StopReasonHeader) != StopReasonRunawayLoop {
 		t.Fatalf("second status = %d (%s), want the runaway 429", second.Status, second.Header.Get(StopReasonHeader))
@@ -581,6 +598,7 @@ func TestOutwardFailureClasses(t *testing.T) {
 	}
 	for status, want := range map[int]FailureClass{
 		503: FailureRetryableFailover, 500: FailureRetryableFailover, 429: FailureRetryableFailover,
+		401: FailureAuthConfigError,
 		400: FailureClientError, 404: FailureClientError, 408: FailureClientError,
 		200: FailureNone, 302: FailureNone,
 	} {
@@ -695,5 +713,100 @@ func TestOutwardDefaultGateStillRefusesReservedKinds(t *testing.T) {
 	}
 	if _, err := ParseLLMGatewayConfig([]byte(`{"backends": {"b": {"base_url": "https://b.example", "protocol": "acp-bridge"}}, "aliases": {"a": [{"backend": "b", "model": "m"}]}}`)); err == nil || !strings.Contains(err.Error(), "no registered protocol driver") {
 		t.Fatalf("the default gate accepted an acp-bridge driver: %v", err)
+	}
+}
+
+// TestOutwardStreamOptionsInjectedOnlyWhenSupported proves an openai-chat
+// backend declaring supports_stream_options: false (such as a local llama-swap
+// server) still serves normal streaming requests without stream_options being
+// injected by the gateway, while a target with supports_stream_options: true
+// receives stream_options: {"include_usage": true}.
+func TestOutwardStreamOptionsInjectedOnlyWhenSupported(t *testing.T) {
+	var localSawStreamOpts atomic.Bool
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, ok := body["stream_options"]; ok {
+			localSawStreamOpts.Store(true)
+			http.Error(w, "stream_options not supported", http.StatusBadRequest)
+			return
+		}
+		gatewayStreamHandler("local-llama", "0", "0")(w, r)
+	}))
+	t.Cleanup(local.Close)
+
+	var cloudSawStreamOpts atomic.Bool
+	env := newGatewayEnv(t, mustParseGateway(t, `{
+	  "backends": {
+	    "taichi": {"base_url": "`+local.URL+`", "transport": "direct", "allow_http": true,
+	               "billing_mode": "local", "capabilities": {"supports_stream_options": false, "supports_usage_reporting": false}},
+	    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"}
+	  },
+	  "aliases": {
+	    "local": [{"backend": "taichi", "model": "local-llama"}],
+	    "build": [{"backend": "cloud", "model": "cloud-build"}]
+	  }
+	}`), func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if opts, ok := body["stream_options"].(map[string]any); ok && opts["include_usage"] == true {
+			cloudSawStreamOpts.Store(true)
+		}
+		gatewayStreamHandler("cloud-build", "10", "5")(w, r)
+	}, nil)
+
+	tok := env.sortie.mintWithWorkstream("ONS-SOPT", "ws-sopt")
+	localReply := env.post(tok, GatewayChatPath, `{"model":"local","stream":true,"messages":[{"role":"user","content":"`+strings.Repeat("a", 80)+`"}]}`)
+	if localReply.Status != http.StatusOK {
+		t.Fatalf("local stream status = %d, want 200 (body %s)", localReply.Status, localReply.Body)
+	}
+	if localSawStreamOpts.Load() {
+		t.Fatal("gateway injected stream_options into a backend with supports_stream_options: false")
+	}
+	_, snap := env.getUsage(t)
+	if got := snap.Jobs["ONS-SOPT"]; got.CostUSD != 0 || got.TotalTokens < 20 {
+		t.Fatalf("local streaming estimate = %+v, want $0.00 and request+response token estimate >= 20", got)
+	}
+
+	cloudReply := env.post(tok, GatewayChatPath, `{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if cloudReply.Status != http.StatusOK {
+		t.Fatalf("cloud stream status = %d, want 200 (body %s)", cloudReply.Status, cloudReply.Body)
+	}
+	if !cloudSawStreamOpts.Load() {
+		t.Fatal("gateway did not inject stream_options.include_usage for a backend with supports_stream_options: true")
+	}
+}
+
+// TestOutwardUpstream401OpensCircuitAndFailsOver proves an upstream HTTP 401
+// classifies as FailureAuthConfigError, opens the primary's circuit at once,
+// and fails over to the next compatible target.
+func TestOutwardUpstream401OpensCircuitAndFailsOver(t *testing.T) {
+	var primaryHits atomic.Int64
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		primaryHits.Add(1)
+		http.Error(w, "invalid api key", http.StatusUnauthorized)
+	}))
+	t.Cleanup(primary.Close)
+
+	fallback := httptest.NewServer(gatewayStreamHandler("fallback-model", "10", "5"))
+	t.Cleanup(fallback.Close)
+
+	env := newGatewayEnv(t, mustParseGateway(t, `{
+	  "backends": {
+	    "primary": {"base_url": "`+primary.URL+`", "transport": "direct", "allow_http": true},
+	    "fallback": {"base_url": "`+fallback.URL+`", "transport": "direct", "allow_http": true}
+	  },
+	  "aliases": {"build": [{"backend": "primary", "model": "m1"}, {"backend": "fallback", "model": "fallback-model"}]}
+	}`), nil, nil)
+
+	tok := env.sortie.mintWithWorkstream("ONS-401", "ws-401")
+	for i := range 2 {
+		reply := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+		if reply.Status != http.StatusOK || !strings.Contains(reply.Body, "fallback-model") {
+			t.Fatalf("request %d: status = %d, body %s; want fallback", i, reply.Status, reply.Body)
+		}
+	}
+	if got := primaryHits.Load(); got != 1 {
+		t.Fatalf("primary saw %d requests across 2 calls, want 1 (401 must open circuit immediately)", got)
 	}
 }

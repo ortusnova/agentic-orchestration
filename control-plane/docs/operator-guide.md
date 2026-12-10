@@ -359,14 +359,6 @@ backends and the logical aliases that map onto them, tried in order:
   for 30 seconds, skipped until one probe succeeds; a target whose credential
   or configuration is wrong (an `auth_config_error`) opens it at once, since
   no retry fixes that.
-- Each call exports OTLP metrics and a `gen_ai.*` span tagged with
-  `workstream.id`, `job.id`, `attempt`, `deploy.env`,
-  `gen_ai.request.model` (the alias), `gen_ai.response.model` (the upstream
-  model that served), `llm.gateway.backend`, `llm.gateway.provider_protocol`,
-  `llm.gateway.auth_mode`, `llm.gateway.billing_mode`,
-  `llm.gateway.failure_class` and `llm.gateway.fallback_count`
-  ([telemetry](../../docs/telemetry.md)); it never names a backend URL or a
-  credential.
 
 ### Outward providers: protocol, auth, capabilities and billing
 

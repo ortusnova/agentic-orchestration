@@ -197,11 +197,7 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 		return
 	}
-	// The path is the fixed gateway endpoint, never an upstream host: the
-	// rewrite only adds the streaming usage option OpenAI-compatible
-	// clients need, and prepares the targets' bodies the same way.
-	_, prepared := prepareLLMRequest("", path, kept)
-	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, prepared, path, start)
+	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, kept, path, start)
 	if out == nil {
 		return
 	}
@@ -314,10 +310,11 @@ type gatewayCandidate struct {
 // a backend, before anything is dialed, and returns the request body the
 // target's driver accepts. The router never sends a target a request it cannot
 // honour (and so never silently drops client tools): a driver that cannot carry
-// an OpenAI option (a stream_options the gateway added) drops it, and a worker's
-// declared requirement the backend lacks (client tools, streaming, the responses
-// API) returns the lacking capability's name.
-func gatewayPrepareTarget(driver OutwardDriver, be GatewayBackend, body []byte, needs RequestNeeds) ([]byte, RequestNeeds, string) {
+// an OpenAI option drops it if it implements OutwardOptionDriver, a worker's
+// declared requirement the backend lacks returns the lacking capability's name,
+// and OpenAI stream_options: {"include_usage": true} is injected only when the
+// target advertises supports_stream_options and the client omitted it.
+func gatewayPrepareTarget(driver OutwardDriver, be GatewayBackend, path string, body []byte, needs RequestNeeds) ([]byte, RequestNeeds, string) {
 	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
 	if s, ok := driver.(OutwardOptionDriver); ok && !caps.SupportsStreamOptions && needs.StreamOptions {
 		sanitized, sanitizedNeeds, err := s.Sanitize(body, needs)
@@ -326,7 +323,13 @@ func gatewayPrepareTarget(driver OutwardDriver, be GatewayBackend, body []byte, 
 		}
 		body, needs = sanitized, sanitizedNeeds
 	}
-	return body, needs, needs.Unsupported(caps)
+	if lacking := needs.Unsupported(caps); lacking != "" {
+		return body, needs, lacking
+	}
+	if needs.Stream && caps.SupportsStreamOptions && !needs.StreamOptions {
+		_, body = prepareLLMRequest("", path, body)
+	}
+	return body, needs, ""
 }
 
 // gatewaySkip is one target the capability filter passed over.
@@ -382,12 +385,12 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		if !hasDriver {
 			continue
 		}
-		body, targetNeeds, lacking := gatewayPrepareTarget(driver, be, body, needs)
+		candidateBody, targetNeeds, lacking := gatewayPrepareTarget(driver, be, path, body, needs)
 		if lacking != "" {
 			skipped = append(skipped, gatewaySkip{Target: target, Lacking: lacking})
 			continue
 		}
-		candidates = append(candidates, gatewayCandidate{target: target, backend: be, driver: driver, body: body, needs: targetNeeds})
+		candidates = append(candidates, gatewayCandidate{target: target, backend: be, driver: driver, body: candidateBody, needs: targetNeeds})
 	}
 	for _, s := range skipped {
 		g.log.Info("egress gateway skips an incompatible target", append(attrs,
@@ -402,6 +405,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 
 	var lastErr string
 	var lastStatus int
+	lastFailure := FailureRetryableFailover
 	tried := 0
 	for _, candidate := range candidates {
 		target, be, driver := candidate.target, candidate.backend, candidate.driver
@@ -449,6 +453,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 				return &gatewayOutcome{status: status, backend: target.Backend, protocol: protocol, authMode: gatewayAuthMode(be), billing: be.BillingMode, fallbacks: tried, errSnippet: string(errBody), failure: failure}
 			}
 			lastErr = err.Error()
+			lastFailure = failure
 			tried++
 			g.gatewayTargetFailed(attrs, alias, target, key, string(failure), lastErr)
 			continue
@@ -457,6 +462,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			snippet := reapGatewayResponse(resp)
 			lastErr = fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet)
 			lastStatus = resp.StatusCode
+			lastFailure = failure
 			tried++
 			// Trip the target's circuit, so a target that answered a
 			// pre-stream failure is not dialed again until its cooldown.
@@ -464,7 +470,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			continue
 		}
 		g.breakers.success(key)
-		out := g.commitGatewayResponse(w, resp, be, driver, needs)
+		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, candidate.body)
 		out.backend = target.Backend
 		out.requested = target.Model
 		out.protocol = protocol
@@ -493,7 +499,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		Alias:        alias.Name,
 		Channel:      GatewayChannel,
 		StatusCode:   status,
-		FailureClass: string(FailureRetryableFailover),
+		FailureClass: string(lastFailure),
 		Fallbacks:    tried,
 	})
 	w.Header().Set("Content-Type", "application/json")
@@ -710,24 +716,35 @@ func reapGatewayResponse(resp *http.Response) string {
 // commitGatewayResponse copies resp's headers and status to the worker,
 // streaming the body unbuffered (flushing every read) while a tee parses its
 // token usage. A backend that reports no usage (supports_usage_reporting:
-// false) is metered by a conservative estimate, and a driver whose stream is
-// not OpenAI's translates it into canonical events first. A streamed answer
-// whose backend reported no usage is counted at its input alone, never zero.
-func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds) *gatewayOutcome {
+// false) is metered by a conservative estimate over request and response bytes,
+// and a driver whose response or stream is not OpenAI's translates it into
+// canonical events first.
+func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, reqBody []byte) *gatewayOutcome {
 	defer func() { _ = resp.Body.Close() }()
 	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
-	_, translates := driver.(OutwardStreamDriver)
-	if needs.Stream && translates {
-		// Another protocol's stream: the driver translates the whole body
-		// into canonical events, framed as the worker's OpenAI stream.
+	flusher, canFlush := w.(http.Flusher)
+
+	if streamDriver, translates := driver.(OutwardStreamDriver); needs.Stream && translates {
 		body := drainBody(resp.Body)
-		events, err := driver.(OutwardStreamDriver).DecodeStream(bytes.NewReader(body))
 		copyHeaders(w.Header(), resp.Header)
-		if err == nil {
-			w.Header().Del("Content-Length")
+		w.Header().Del("Content-Length")
+		if resp.StatusCode >= 400 {
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(body)
+			if canFlush {
+				flusher.Flush()
+			}
+			return &gatewayOutcome{
+				status:     resp.StatusCode,
+				errSnippet: strings.TrimSpace(string(body)),
+				failure:    ClassifyStatus(resp.StatusCode),
+			}
+		}
+		events, err := streamDriver.DecodeStream(bytes.NewReader(body))
+		if err == nil && hasSSEEvent(events) {
+			w.Header().Set("Content-Type", "text/event-stream")
 		}
 		w.WriteHeader(resp.StatusCode)
-		flusher, canFlush := w.(http.Flusher)
 		if canFlush {
 			flusher.Flush()
 		}
@@ -737,74 +754,104 @@ func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response,
 				flusher.Flush()
 			}
 		}
-		out := &gatewayOutcome{status: resp.StatusCode}
-		if resp.StatusCode >= 400 {
-			out.errSnippet = strings.TrimSpace(string(body))
-			out.failure = ClassifyStatus(resp.StatusCode)
-			return out
-		}
 		// The driver's translation is the answer the worker saw: a backend
 		// that reports usage says so through it; one that reports none is
-		// counted at its translated answer's estimate.
+		// counted at the conservative estimate of request and answer bytes.
 		reported := usageOfEvents(events)
-		estimate := EstimateTokens(nil, body)
+		estimate := EstimateTokens(reqBody, body)
 		if !caps.SupportsUsageReporting {
 			g.log.Warn("egress gateway estimates usage of a backend that reports none",
 				slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false))
 		}
+		out := &gatewayOutcome{status: resp.StatusCode}
 		out.usage, out.estimated = countedTokens(reported, caps.SupportsUsageReporting, &estimate)
 		return out
 	}
 
-	copyHeaders(w.Header(), resp.Header)
-	// Chunked framing: every chunk is flushed as it arrives, and EOF is
-	// delivered only after usage accounting has the whole body.
-	w.Header().Del("Content-Length")
-	w.WriteHeader(resp.StatusCode)
-	flusher, canFlush := w.(http.Flusher)
-	if canFlush {
-		flusher.Flush()
-	}
-
-	if needs.Stream && caps.SupportsUsageReporting {
-		usage, errSnippet := streamParseUsage(w, resp)
-		return &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode}
-	}
-	if needs.Stream && !caps.SupportsUsageReporting {
-		// A streamed answer the backend does not account for: it reaches
-		// the worker unbuffered, and is counted at one token at least, with
-		// the warning, so it still adds to the token ceiling and runaway
-		// detector it is enforced against.
-		_, errSnippet := streamParseUsage(w, resp)
-		g.log.Warn("egress gateway estimates usage of a backend that reports none",
-			slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false),
-			slog.Bool("streamed", true))
-		usage, estimated := countedTokens(UsageTokens{}, false, nil)
-		return &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode, estimated: estimated}
+	if needs.Stream {
+		copyHeaders(w.Header(), resp.Header)
+		// Chunked framing: every chunk is flushed as it arrives, and EOF is
+		// delivered only after usage accounting has the whole body.
+		w.Header().Del("Content-Length")
+		w.WriteHeader(resp.StatusCode)
+		if canFlush {
+			flusher.Flush()
+		}
+		usage, errSnippet, streamedBytes := streamParseUsage(w, resp)
+		out := &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode}
+		if resp.StatusCode >= 400 {
+			out.failure = ClassifyStatus(resp.StatusCode)
+		}
+		if !caps.SupportsUsageReporting {
+			g.log.Warn("egress gateway estimates usage of a backend that reports none",
+				slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false),
+				slog.Bool("streamed", true))
+			estimate := estimateTokensFromLengths(int64(len(reqBody)), streamedBytes)
+			out.usage, out.estimated = countedTokens(UsageTokens{}, false, &estimate)
+		}
+		return out
 	}
 
 	body := drainBody(resp.Body)
-	var snippet string
+	copyHeaders(w.Header(), resp.Header)
+	w.Header().Del("Content-Length")
 	if resp.StatusCode >= 400 {
-		snippet = strings.TrimSpace(string(body))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+		if canFlush {
+			flusher.Flush()
+		}
+		return &gatewayOutcome{
+			errSnippet: strings.TrimSpace(string(body)),
+			status:     resp.StatusCode,
+			failure:    ClassifyStatus(resp.StatusCode),
+		}
 	}
-	reported, _ := parseResponseUsage(bytes.NewReader(body), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
-	_, _ = w.Write(body)
+
+	events, decErr := driver.DecodeResponse(&OutwardResponse{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Body:        body,
+	})
+	if decErr == nil && len(events) > 0 {
+		if hasSSEEvent(events) {
+			w.Header().Set("Content-Type", "text/event-stream")
+		} else if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(resp.StatusCode)
+		for _, ev := range events {
+			writeCanonicalEvent(w, ev)
+		}
+	} else {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+	}
 	if canFlush {
 		flusher.Flush()
 	}
-	out := &gatewayOutcome{usage: reported, errSnippet: snippet, status: resp.StatusCode}
-	if resp.StatusCode < 400 {
-		if !caps.SupportsUsageReporting {
-			g.log.Warn("egress gateway estimates usage of a backend that reports none",
-				slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false))
-			estimate := EstimateTokens(nil, body)
-			out.usage, out.estimated = countedTokens(reported, false, &estimate)
-		}
-	} else if !caps.SupportsUsageReporting {
-		out.usage, out.estimated = countedTokens(reported, false, nil)
+
+	reported := usageOfEvents(events)
+	if reported.Total() == 0 {
+		reported, _ = parseResponseUsage(bytes.NewReader(body), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
+	}
+	out := &gatewayOutcome{usage: reported, status: resp.StatusCode}
+	if !caps.SupportsUsageReporting {
+		g.log.Warn("egress gateway estimates usage of a backend that reports none",
+			slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false))
+		estimate := EstimateTokens(reqBody, body)
+		out.usage, out.estimated = countedTokens(reported, false, &estimate)
 	}
 	return out
+}
+
+func hasSSEEvent(events []CanonicalStreamEvent) bool {
+	for _, ev := range events {
+		if ev.SSE {
+			return true
+		}
+	}
+	return false
 }
 
 // writeCanonicalEvent frames one canonical event for the worker: each is a
@@ -833,8 +880,8 @@ func usageOfEvents(events []CanonicalStreamEvent) UsageTokens {
 }
 
 // streamParseUsage streams resp's body to w unbuffered while a tee parses its
-// token usage, and returns the usage once the body ends.
-func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, string) {
+// token usage, and returns the usage, error snippet, and total bytes streamed.
+func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, string, int64) {
 	flusher, canFlush := w.(http.Flusher)
 	pr, pw := io.Pipe()
 	type parseResult struct {
@@ -848,10 +895,12 @@ func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, 
 		done <- parseResult{usage: u, errSnippet: errSnippet}
 	}()
 
+	var streamedBytes int64
 	buf := make([]byte, 8<<10)
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			streamedBytes += int64(n)
 			_, _ = w.Write(buf[:n])
 			if canFlush {
 				flusher.Flush()
@@ -864,7 +913,7 @@ func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, 
 	}
 	_ = pw.Close()
 	parsed := <-done
-	return parsed.usage, parsed.errSnippet
+	return parsed.usage, parsed.errSnippet, streamedBytes
 }
 
 // gatewayRequestBodyModel is the model a body names, for the telemetry of a

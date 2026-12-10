@@ -600,7 +600,7 @@ func (g *Gate) mitmGatewayTarget(r *http.Request, alias *GatewayAlias, host stri
 		if !ok {
 			continue
 		}
-		if _, _, lacking := gatewayPrepareTarget(driver, be, body, needs); lacking != "" {
+		if _, _, lacking := gatewayPrepareTarget(driver, be, r.URL.Path, body, needs); lacking != "" {
 			skipped = append(skipped, gatewaySkip{Target: target, Lacking: lacking})
 			continue
 		}

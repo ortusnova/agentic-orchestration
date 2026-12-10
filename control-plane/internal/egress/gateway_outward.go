@@ -559,10 +559,15 @@ func isTransportKind(k GatewayTransportKind) bool {
 }
 
 // ClassifyStatus normalizes the HTTP status a backend answered before its body
-// was committed to a FailureClass: 5xx and 429 fail over; 408 is the worker's
-// own timeout, as any other 4xx is the worker's error, served as it is.
+// was committed to a FailureClass: 401 is an upstream auth/config error (the
+// worker already authenticated to cp-egress, so an upstream 401 means the
+// backend's credential or session failed); 5xx and 429 fail over; 408 is the
+// worker's own timeout, as any other 4xx is the worker's error, served as it
+// is.
 func ClassifyStatus(status int) FailureClass {
 	switch {
+	case status == http.StatusUnauthorized:
+		return FailureAuthConfigError
 	case status == http.StatusRequestTimeout:
 		return FailureClientError
 	case status >= 500, status == http.StatusTooManyRequests:
@@ -603,29 +608,40 @@ func ClassifyError(err error) FailureClass {
 	return FailureRetryableFailover
 }
 
+// estimateTokensFromLengths conservatively estimates input and output tokens
+// from byte lengths at four bytes per token, rounded up, so the estimate never
+// under-counts.
+func estimateTokensFromLengths(requestBytes, responseBytes int64) UsageTokens {
+	const bytesPerToken = 4
+	var input, output int64
+	if requestBytes > 0 {
+		input = (requestBytes + bytesPerToken - 1) / bytesPerToken
+	}
+	if responseBytes > 0 {
+		output = (responseBytes + bytesPerToken - 1) / bytesPerToken
+	}
+	return UsageTokens{InputTokens: input, OutputTokens: output}
+}
+
 // EstimateTokens conservatively estimates the usage of a request and its
 // answer from their byte lengths, for a backend that does not report usage
 // (supports_usage_reporting: false): roughly four bytes per token, rounded up,
 // so the estimate never under-counts. A stream's answer length may be unknown
 // in advance; an empty response is counted as the request alone.
 func EstimateTokens(requestBody, responseBody []byte) UsageTokens {
-	const bytesPerToken = 4
-	input := int64((len(requestBody) + bytesPerToken - 1) / bytesPerToken)
-	output := int64((len(responseBody) + bytesPerToken - 1) / bytesPerToken)
-	return UsageTokens{InputTokens: input, OutputTokens: output}
+	return estimateTokensFromLengths(int64(len(requestBody)), int64(len(responseBody)))
 }
 
 // countedTokens returns the tokens a served request is accounted. A backend
 // that reports usage is counted exactly; one that reports none is counted at a
-// conservative at-least count: the answer's estimate when the gateway read the
-// whole answer, and one token per answer otherwise (a streamed answer), so a
-// subscription or local backend always adds to the token ceiling it is
-// enforced against, and runaway loops are always visible.
+// conservative at-least count: the estimate when non-zero, and one token
+// otherwise, so a subscription or local backend always adds to the token
+// ceiling it is enforced against, and runaway loops are always visible.
 func countedTokens(reported UsageTokens, supportsUsageReporting bool, estimate *UsageTokens) (UsageTokens, bool) {
 	if supportsUsageReporting {
 		return reported, false
 	}
-	if estimate != nil {
+	if estimate != nil && estimate.Total() > 0 {
 		return *estimate, true
 	}
 	return UsageTokens{OutputTokens: 1}, true
