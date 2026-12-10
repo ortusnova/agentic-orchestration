@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -409,7 +410,7 @@ func (s *Server) dispatchRPC(ctx context.Context, id Identity, req rpcRequest) (
 		status, result, rpcErr := s.callTool(ctx, id, req.Params)
 		if rpcErr != nil {
 			resp.Error = rpcErr
-			if notification {
+			if notification && status != http.StatusForbidden {
 				return http.StatusAccepted, rpcResponse{}, false
 			}
 			return status, resp, true
@@ -517,21 +518,23 @@ func formatBoundedJSON(redactor *Redactor, maxBytes int, val any) string {
 		cp["original_bytes"] = origLen
 		cp["max_bytes"] = maxBytes
 
-		// 1. Try truncating large text fields (e.g. pod logs).
+		// 1. Try truncating large text fields (e.g. pod logs), shrinking if
+		// JSON escaping expands newlines/quotes beyond maxBytes.
 		for _, field := range []string{"logs", "output", "content", "body"} {
 			if txt, ok := cp[field].(string); ok && len(txt) > 0 {
 				cp[field] = ""
 				overhead, _ := json.Marshal(cp)
-				budget := maxBytes - len(overhead) - 32
-				if budget > 0 {
-					cut := txt
-					if len(cut) > budget {
-						cut = cut[:budget]
-					}
-					cp[field] = cut
+				budget := maxBytes - len(overhead) - 16
+				for budget > 0 {
+					cp[field] = truncateUTF8(txt, budget)
 					if out, err := json.Marshal(cp); err == nil && len(out) <= maxBytes {
 						return string(out)
 					}
+					next := budget * 3 / 4
+					if next >= budget {
+						next = budget - 1
+					}
+					budget = next
 				}
 				// Restore empty string and continue to fallback if still too big.
 				cp[field] = ""
@@ -584,11 +587,7 @@ func formatBoundedJSON(redactor *Redactor, maxBytes int, val any) string {
 	base, _ := json.Marshal(env)
 	budget := maxBytes - len(base) - 16
 	if budget > 0 {
-		preview := string(b)
-		if len(preview) > budget {
-			preview = preview[:budget]
-		}
-		env["preview"] = preview
+		env["preview"] = truncateUTF8(string(b), budget)
 		if out, err := json.Marshal(env); err == nil && len(out) <= maxBytes {
 			return string(out)
 		}
@@ -596,11 +595,7 @@ func formatBoundedJSON(redactor *Redactor, maxBytes int, val any) string {
 	// If JSON escaping expanded preview past maxBytes, shrink until it fits.
 	for budget > 0 {
 		budget = budget * 3 / 4
-		preview := string(b)
-		if len(preview) > budget {
-			preview = preview[:budget]
-		}
-		env["preview"] = preview
+		env["preview"] = truncateUTF8(string(b), budget)
 		if out, err := json.Marshal(env); err == nil && len(out) <= maxBytes {
 			return string(out)
 		}
@@ -608,6 +603,20 @@ func formatBoundedJSON(redactor *Redactor, maxBytes int, val any) string {
 	delete(env, "preview")
 	out, _ := json.Marshal(env)
 	return string(out)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func validRPCID(id json.RawMessage) bool {

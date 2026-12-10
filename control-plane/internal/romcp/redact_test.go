@@ -46,6 +46,17 @@ func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
 	if out := r.String("pat=github_pat_11ABCDEF1234567890"); strings.Contains(out, "11ABCDEF") {
 		t.Errorf("GitHub PAT not redacted: %q", out)
 	}
+	// Quoted and JSON-embedded secrets in free-form log strings, plus idempotency.
+	quoted := `slog msg="db connect" password="quoted-secret-value" api_key: 'single-quoted-key' body={"client_secret":"embedded-json-secret"}`
+	scrubbed := r.String(quoted)
+	for _, secret := range []string{"quoted-secret-value", "single-quoted-key", "embedded-json-secret"} {
+		if strings.Contains(scrubbed, secret) {
+			t.Errorf("quoted/JSON secret %q not redacted in %q", secret, scrubbed)
+		}
+	}
+	if twice := r.String(scrubbed); twice != scrubbed {
+		t.Errorf("Redactor.String is not idempotent:\nfirst:  %q\nsecond: %q", scrubbed, twice)
+	}
 
 	nested := r.Value(map[string]any{
 		"total_tokens":  9001,
@@ -120,5 +131,53 @@ func TestFactoryState_MutatingVerbsRefusedWithoutDialing(t *testing.T) {
 
 	if hits.Load() != 0 {
 		t.Fatalf("upstream hit %d times on refused calls, want 0", hits.Load())
+	}
+}
+
+func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
+	var targetHits atomic.Int32
+	otherHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherHost.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherHost.URL+"/api/default/alerts", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	auth := newTestAuth()
+	srv, err := NewOpenObserveServer(OpenObserveConfig{
+		BaseURL:       redirector.URL,
+		Token:         "oo-redirect-secret",
+		Authenticator: auth.authenticator(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenObserveServer: %v", err)
+	}
+
+	// Cross-origin redirect must be rejected with 403 and must never dial otherHost.
+	rec, _ := doMCPRequest(t, srv, http.MethodPost, "/mcp/ro/openobserve-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_alerts", "arguments": map[string]any{}},
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("cross-origin redirect status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("cross-origin redirect target hit %d times, want 0", targetHits.Load())
+	}
+
+	// Notification-style tools/call (no "id") for a forbidden action must still fail closed with 403.
+	rec, _ = doMCPRequest(t, srv, http.MethodPost, "/mcp/ro/openobserve-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "search_logs", "arguments": map[string]any{"sql": "DELETE FROM default"}},
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("notification forbidden status = %d, want 403", rec.Code)
 	}
 }

@@ -56,6 +56,16 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 		case "/api/v1/namespaces/factory/pods/sortie-0/log":
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte("line1 ok\nline2 Authorization: Bearer super-secret-jwt-token\nline3 leaked=" + k8sToken + "\nline4 api_key=sk-ant-998877665544\n"))
+		case "/api/v1/namespaces/external-secrets/pods":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []any{
+					map[string]any{
+						"metadata": map[string]any{"name": "external-secrets-0", "namespace": "external-secrets"},
+						"status":   map[string]any{"phase": "Running"},
+					},
+				},
+			})
 		case "/api/v1/namespaces/factory/events":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -244,11 +254,26 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 		t.Errorf("workload health = %+v, want healthy=true ready=2", wl)
 	}
 
+	// 6. Non-Secret resource (pods) inside a namespace named "external-secrets" is allowed.
+	rec, rpc = doMCPRequest(t, srv, http.MethodPost, "/mcp/ro/cluster-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_pods", "arguments": map[string]any{"namespace": "external-secrets"}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list_pods in external-secrets namespace status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	parsed, _, isErr = decodeToolResult(t, rpc)
+	if isErr || len(parsed["pods"].([]any)) != 1 {
+		t.Fatalf("list_pods in external-secrets namespace unexpected: isErr=%v parsed=%+v", isErr, parsed)
+	}
+
 	// Verify strictly HTTP GET was sent to Kubernetes API and server-side Bearer token was injected.
 	mu.Lock()
 	defer mu.Unlock()
-	if len(methods) != 5 {
-		t.Errorf("k8s request count = %d, want 5", len(methods))
+	if len(methods) != 6 {
+		t.Errorf("k8s request count = %d, want 6", len(methods))
 	}
 	for _, m := range methods {
 		if m != http.MethodGet {
@@ -400,6 +425,9 @@ func TestClusterRO_LogTruncationTLSCAAndUnconfigured(t *testing.T) {
 	}
 	if parsed["truncated"] != true {
 		t.Errorf("expected truncated=true, got %+v", parsed)
+	}
+	if logsVal, ok := parsed["logs"].(string); !ok || len(logsVal) == 0 {
+		t.Errorf("expected non-empty structured truncated logs field, got %+v", parsed)
 	}
 
 	// 2. Unconfigured cluster-ro degrades gracefully while still refusing Secret reads.

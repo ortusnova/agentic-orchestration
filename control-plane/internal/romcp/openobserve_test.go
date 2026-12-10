@@ -551,4 +551,35 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("unconfigured mutating SQL status = %d, want 403", rec.Code)
 	}
+
+	// 4. BaseURL with path prefix works for allowlisted read-only routes while still forbidding admin routes.
+	prefixedOO := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/openobserve/api/default/alerts" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"list": []any{}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer prefixedOO.Close()
+
+	prefixedSrv, err := NewOpenObserveServer(OpenObserveConfig{
+		BaseURL:       prefixedOO.URL + "/openobserve",
+		Authenticator: auth.authenticator(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenObserveServer prefixed: %v", err)
+	}
+	rec, rpc = doMCPRequest(t, prefixedSrv, http.MethodPost, "/mcp/ro/openobserve-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_alerts", "arguments": map[string]any{}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prefixed list_alerts status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	parsed, _, isErr = decodeToolResult(t, rpc)
+	if isErr || parsed["available"] != true {
+		t.Errorf("prefixed list_alerts unexpected: isErr=%v parsed=%+v", isErr, parsed)
+	}
 }

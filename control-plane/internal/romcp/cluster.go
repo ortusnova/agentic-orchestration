@@ -80,15 +80,69 @@ func validateK8sHTTPRequest(method string, u *url.URL) error {
 	if strings.Contains(decoded, "..") || strings.Contains(rawPath, "..") {
 		return fmt.Errorf("%w: path traversal is forbidden on cluster-ro", ErrForbidden)
 	}
-	for _, seg := range splitNonEmpty(decoded) {
-		if isSecretKindOrResource(seg) {
-			return fmt.Errorf("%w: Kubernetes Secret access (%q) is strictly prohibited on cluster-ro", ErrForbidden, seg)
-		}
+	segs := splitNonEmpty(decoded)
+	if err := checkK8sPathSegments(segs); err != nil {
+		return err
 	}
 	if fs := u.Query().Get("fieldSelector"); fs != "" && referencesSecret(fs) {
 		return fmt.Errorf("%w: querying Kubernetes Secret objects via fieldSelector is strictly prohibited", ErrForbidden)
 	}
 	return nil
+}
+
+// checkK8sPathSegments rejects any Kubernetes API group, resource, or
+// subresource matching Secret/Secrets (case-insensitive) while permitting
+// non-Secret resources inside namespaces whose names happen to contain
+// "secret" (for example pods in the external-secrets namespace).
+func checkK8sPathSegments(segs []string) error {
+	rejectSeg := func(seg string) error {
+		if isSecretKindOrResource(seg) {
+			return fmt.Errorf("%w: Kubernetes Secret access (%q) is strictly prohibited on cluster-ro", ErrForbidden, seg)
+		}
+		return nil
+	}
+	rejectRange := func(start int) error {
+		for i := start; i < len(segs); i++ {
+			if err := rejectSeg(segs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if len(segs) >= 3 && segs[0] == "api" {
+		if err := rejectSeg(segs[1]); err != nil {
+			return err
+		}
+		if segs[2] == "namespaces" && len(segs) >= 5 {
+			if err := rejectSeg(segs[4]); err != nil {
+				return err
+			}
+			return rejectRange(6)
+		}
+		if err := rejectSeg(segs[2]); err != nil {
+			return err
+		}
+		return rejectRange(4)
+	}
+	if len(segs) >= 4 && segs[0] == "apis" {
+		if err := rejectSeg(segs[1]); err != nil {
+			return err
+		}
+		if err := rejectSeg(segs[2]); err != nil {
+			return err
+		}
+		if segs[3] == "namespaces" && len(segs) >= 6 {
+			if err := rejectSeg(segs[5]); err != nil {
+				return err
+			}
+			return rejectRange(7)
+		}
+		if err := rejectSeg(segs[3]); err != nil {
+			return err
+		}
+		return rejectRange(5)
+	}
+	return rejectRange(0)
 }
 
 // isSecretKindOrResource reports whether s names Kubernetes Secret objects
@@ -186,8 +240,9 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 	}
 
 	httpClient := &http.Client{
-		Timeout:   timeout,
-		Transport: &k8sGuardTransport{base: baseTransport},
+		Timeout:       timeout,
+		Transport:     &k8sGuardTransport{base: baseTransport},
+		CheckRedirect: sameOriginCheckRedirect,
 	}
 
 	maxResp := cfg.MaxResponseBytes

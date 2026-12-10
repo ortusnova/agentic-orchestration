@@ -26,7 +26,7 @@ var (
 	reAWSKey       = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	reJWT          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 	rePEMKey       = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reKVSecret     = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization)\s*([:=])\s*([^\s"',;&}\]]+)`)
+	reKVSecret     = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization)(["']?\s*[:=]\s*["']?)([^\s"',;&}\]]+)`)
 	reURLUserInfo  = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
 )
 
@@ -96,7 +96,13 @@ func (r *Redactor) String(s string) string {
 	out = reSlackToken.ReplaceAllString(out, redactedValue)
 	out = reAWSKey.ReplaceAllString(out, redactedValue)
 	out = reJWT.ReplaceAllString(out, redactedValue)
-	out = reKVSecret.ReplaceAllString(out, "${1}${2}"+redactedValue)
+	out = reKVSecret.ReplaceAllStringFunc(out, func(match string) string {
+		sub := reKVSecret.FindStringSubmatch(match)
+		if len(sub) < 4 || sub[3] == redactedValue || strings.HasPrefix(sub[3], "[REDACTED") {
+			return match
+		}
+		return sub[1] + sub[2] + redactedValue
+	})
 	return out
 }
 

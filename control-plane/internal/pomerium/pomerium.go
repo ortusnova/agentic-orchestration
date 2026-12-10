@@ -199,7 +199,7 @@ func Build(s Settings, l *workers.List) (*Config, error) {
 	routes := []Route{control, stdio, mcp, bundles, usage, egress}
 	if ro := strings.TrimSpace(s.ReadOnlyMCP); ro != "" {
 		roURL, err := url.Parse(ro)
-		if err != nil || (roURL.Scheme != "http" && roURL.Scheme != "https") || roURL.Host == "" || roURL.User != nil || (roURL.Path != "" && roURL.Path != "/") {
+		if err != nil || (roURL.Scheme != "http" && roURL.Scheme != "https") || roURL.Host == "" || roURL.User != nil || (roURL.Path != "" && roURL.Path != "/") || roURL.RawQuery != "" || roURL.Fragment != "" {
 			return nil, fmt.Errorf("readonly MCP URL %q: want http(s)://host[:port] with nothing after the host", s.ReadOnlyMCP)
 		}
 		roMCP := route("mcp")

@@ -210,6 +210,7 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 			return nil, fmt.Errorf("forge_kind %q: want github or forgejo", cfg.ForgeKind)
 		}
 	}
+	var zotBasicB64 string
 	if strings.TrimSpace(cfg.ZotURL) != "" {
 		u, err := parseHTTPURL(cfg.ZotURL)
 		if err != nil {
@@ -219,7 +220,8 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		if zotToken != "" {
 			fc.zotAuth = "Bearer " + zotToken
 		} else if strings.TrimSpace(cfg.ZotUsername) != "" {
-			fc.zotAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(cfg.ZotUsername)+":"+zotPass))
+			zotBasicB64 = base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(cfg.ZotUsername) + ":" + zotPass))
+			fc.zotAuth = "Basic " + zotBasicB64
 		}
 	}
 	if strings.TrimSpace(cfg.HatchetURL) != "" {
@@ -243,6 +245,7 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		forgeToken,
 		zotToken,
 		zotPass,
+		zotBasicB64,
 		fc.zotAuth,
 		hatchetToken,
 		egressToken,
@@ -257,8 +260,9 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		baseTransport = cfg.HTTPClient.Transport
 	}
 	fc.httpClient = &http.Client{
-		Timeout:   timeout,
-		Transport: &factoryReadOnlyTransport{base: baseTransport},
+		Timeout:       timeout,
+		Transport:     &factoryReadOnlyTransport{base: baseTransport},
+		CheckRedirect: sameOriginCheckRedirect,
 	}
 	maxResp := cfg.MaxResponseBytes
 	if maxResp <= 0 {
@@ -1249,6 +1253,9 @@ func loadPlanFromDir(root, changeFilter, storyFilter string, limit int) ([]map[s
 			continue
 		}
 		changes = append(changes, ch)
+		if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+			continue
+		}
 		bdPath := filepath.Join(root, "openspec", "changes", name, "breakdown.yaml")
 		bdBytes, err := os.ReadFile(bdPath) // #nosec G304 -- path derived from plan.yaml change name
 		if err != nil {

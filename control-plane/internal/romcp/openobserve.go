@@ -83,11 +83,12 @@ var forbiddenOpenObserveSegments = map[string]bool{
 // allowlisting at the HTTP transport layer so mutating/delete/admin requests
 // can never be dialed upstream.
 type openObserveGuardTransport struct {
-	base http.RoundTripper
+	base     http.RoundTripper
+	basePath string
 }
 
 func (t *openObserveGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := validateOpenObserveHTTPRequest(req.Method, req.URL); err != nil {
+	if err := validateOpenObserveHTTPRequestWithBase(req.Method, req.URL, t.basePath); err != nil {
 		return nil, err
 	}
 	base := t.base
@@ -97,7 +98,7 @@ func (t *openObserveGuardTransport) RoundTrip(req *http.Request) (*http.Response
 	return base.RoundTrip(req)
 }
 
-func validateOpenObserveHTTPRequest(method string, u *url.URL) error {
+func validateOpenObserveHTTPRequestWithBase(method string, u *url.URL, basePath string) error {
 	if u == nil {
 		return fmt.Errorf("%w: empty OpenObserve request URL", ErrForbidden)
 	}
@@ -114,7 +115,13 @@ func validateOpenObserveHTTPRequest(method string, u *url.URL) error {
 	if strings.Contains(decoded, "..") || strings.Contains(rawPath, "..") {
 		return fmt.Errorf("%w: path traversal is forbidden on openobserve-ro", ErrForbidden)
 	}
-	segs := splitNonEmpty(decoded)
+	relPath := decoded
+	if bp := strings.TrimRight(strings.TrimSpace(basePath), "/"); bp != "" {
+		if strings.HasPrefix(relPath, bp+"/") {
+			relPath = strings.TrimPrefix(relPath, bp)
+		}
+	}
+	segs := splitNonEmpty(relPath)
 	for _, seg := range segs {
 		if forbiddenOpenObserveSegments[strings.ToLower(seg)] {
 			return fmt.Errorf("%w: OpenObserve admin/mutating endpoint segment %q is forbidden", ErrForbidden, seg)
@@ -172,7 +179,7 @@ func validateReadOnlySQL(sql string) error {
 		return fmt.Errorf("%w: SQL comments are forbidden on openobserve-ro", ErrForbidden)
 	}
 	upper := strings.ToUpper(trimmed)
-	if !strings.HasPrefix(upper, "SELECT ") && !strings.HasPrefix(upper, "SELECT\t") && !strings.HasPrefix(upper, "SELECT\n") {
+	if !strings.HasPrefix(upper, "SELECT ") && !strings.HasPrefix(upper, "SELECT\t") && !strings.HasPrefix(upper, "SELECT\n") && !strings.HasPrefix(upper, "SELECT\r") {
 		return fmt.Errorf("%w: only read-only SELECT queries are permitted on openobserve-ro", ErrForbidden)
 	}
 	if m := reSQLMutate.FindString(trimmed); m != "" {
@@ -229,13 +236,15 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 		tracesStream = "default"
 	}
 	authHeader := ""
+	basicB64 := ""
 	if token != "" {
 		authHeader = "Bearer " + token
 	} else if strings.TrimSpace(cfg.Username) != "" {
 		raw := strings.TrimSpace(cfg.Username) + ":" + password
-		authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(raw))
+		basicB64 = base64.StdEncoding.EncodeToString([]byte(raw))
+		authHeader = "Basic " + basicB64
 	}
-	redactor := NewRedactor(token, password, authHeader)
+	redactor := NewRedactor(token, password, basicB64, authHeader)
 
 	timeout := cfg.RequestTimeout
 	if timeout <= 0 {
@@ -245,9 +254,14 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
 		baseTransport = cfg.HTTPClient.Transport
 	}
+	basePath := ""
+	if baseURL != nil {
+		basePath = strings.TrimRight(baseURL.Path, "/")
+	}
 	httpClient := &http.Client{
-		Timeout:   timeout,
-		Transport: &openObserveGuardTransport{base: baseTransport},
+		Timeout:       timeout,
+		Transport:     &openObserveGuardTransport{base: baseTransport, basePath: basePath},
+		CheckRedirect: sameOriginCheckRedirect,
 	}
 
 	maxResp := cfg.MaxResponseBytes

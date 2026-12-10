@@ -298,3 +298,22 @@ func splitNonEmpty(p string) []string {
 	}
 	return out
 }
+
+// sameOriginCheckRedirect allows bounded same-origin redirects (e.g. renamed
+// GitHub repositories) while refusing cross-host, scheme-downgrading, or
+// credential-bearing redirects fail-closed to prevent SSRF and secret leakage.
+func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("%w: too many upstream redirects", ErrForbidden)
+	}
+	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.User != nil {
+		return fmt.Errorf("%w: unsafe upstream redirect target", ErrForbidden)
+	}
+	if len(via) > 0 && via[0].URL != nil {
+		orig := via[0].URL
+		if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+			return fmt.Errorf("%w: cross-origin upstream redirect to %s is forbidden", ErrForbidden, req.URL.Host)
+		}
+	}
+	return nil
+}
