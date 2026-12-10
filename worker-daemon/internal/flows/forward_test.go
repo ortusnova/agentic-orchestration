@@ -398,17 +398,17 @@ func TestMCPCallFromAGuestThatHalfCloses(t *testing.T) {
 	}
 }
 
-func baseRequiredFlows(urlPrefix string) map[string]protocol.FlowAccess {
+func baseRequiredFlows() map[string]protocol.FlowAccess {
 	return map[string]protocol.FlowAccess{
 		protocol.FlowStdio:   {URL: "wss://edge/stdio"},
 		protocol.FlowEgress:  {URL: "https://egress:3128"},
-		protocol.FlowMCP:     {URL: urlPrefix + "/mcp"},
+		protocol.FlowMCP:     {URL: "https://edge/mcp"},
 		protocol.FlowBundles: {URL: "https://edge/bundles"},
 		protocol.FlowUsage:   {URL: "https://edge/usage"},
 	}
 }
 
-func newTestMTLS(t *testing.T, clientCN string, h http.Handler) (*httptest.Server, *tls.Config) {
+func newTestMTLS(t *testing.T, h http.Handler) (*httptest.Server, *tls.Config) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -456,7 +456,7 @@ func newTestMTLS(t *testing.T, clientCN string, h http.Handler) (*httptest.Serve
 		return pair
 	}
 	srvCert := issue(2, "pomerium", x509.ExtKeyUsageServerAuth)
-	cliCert := issue(3, clientCN, x509.ExtKeyUsageClientAuth)
+	cliCert := issue(3, "taichi", x509.ExtKeyUsageClientAuth)
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
 
@@ -479,7 +479,7 @@ func newTestMTLS(t *testing.T, clientCN string, h http.Handler) (*httptest.Serve
 }
 
 func TestNewOptionalLLMFlow(t *testing.T) {
-	o := &protocol.Offer{Job: protocol.Job{ID: "ONS-9", Attempt: 1}, Flows: baseRequiredFlows("https://edge")}
+	o := &protocol.Offer{Job: protocol.Job{ID: "ONS-9", Attempt: 1}, Flows: baseRequiredFlows()}
 	j, err := New(o, http.DefaultClient, nil)
 	if err != nil {
 		t.Fatalf("offer without llm flow failed: %v", err)
@@ -498,7 +498,7 @@ func TestNewOptionalLLMFlow(t *testing.T) {
 	}
 
 	for _, bad := range []string{"", "ftp://cp.example.org/v1/llm", "https://user:pass@cp.example.org/v1/llm", "/v1/llm"} {
-		oBad := &protocol.Offer{Job: protocol.Job{ID: "ONS-9", Attempt: 1}, Flows: baseRequiredFlows("https://edge")}
+		oBad := &protocol.Offer{Job: protocol.Job{ID: "ONS-9", Attempt: 1}, Flows: baseRequiredFlows()}
 		oBad.Flows[protocol.FlowLLM] = protocol.FlowAccess{URL: bad}
 		if _, err := New(oBad, http.DefaultClient, nil); err == nil {
 			t.Errorf("bad llm URL %q was accepted", bad)
@@ -545,7 +545,7 @@ func TestLLMForwarderMTLSHeadersAndStreaming(t *testing.T) {
 	releaseSSE := make(chan struct{})
 
 	const wantCN = "taichi"
-	up, clientTLS := newTestMTLS(t, wantCN, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up, clientTLS := newTestMTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		peerCN := ""
 		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
@@ -582,7 +582,7 @@ func TestLLMForwarderMTLSHeadersAndStreaming(t *testing.T) {
 	}))
 
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS}}
-	flowsMap := baseRequiredFlows("https://edge")
+	flowsMap := baseRequiredFlows()
 	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: up.URL + "/v1/llm/", Token: secret.New("llm-scoped-secret-token")}
 	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-10", Attempt: 3}, Flows: flowsMap}, client, clientTLS)
 	if err != nil {
@@ -696,7 +696,7 @@ func TestLLMRejectsUnknownPathsWithoutDialingUpstream(t *testing.T) {
 	}))
 	defer up.Close()
 
-	flowsMap := baseRequiredFlows("https://edge")
+	flowsMap := baseRequiredFlows()
 	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: up.URL + "/v1/llm", Token: secret.New("llm-tok")}
 	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-11", Attempt: 1}, Flows: flowsMap}, http.DefaultClient, nil)
 	if err != nil {
@@ -731,7 +731,7 @@ func TestLLMSanitizedErrorNeverLeaksUpstreamURLOrToken(t *testing.T) {
 	_ = ln.Close()
 
 	const tok = "secret-llm-flow-token-never-in-guest"
-	flowsMap := baseRequiredFlows("https://edge")
+	flowsMap := baseRequiredFlows()
 	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: deadURL, Token: secret.New(tok)}
 	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-12", Attempt: 1}, Flows: flowsMap}, &http.Client{Transport: &http.Transport{}}, nil)
 	if err != nil {
@@ -765,7 +765,7 @@ func TestLLMCallFromAGuestThatHalfCloses(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		_, _ = io.WriteString(w, "ok "+r.URL.Path+" "+string(b))
 	}))
-	flowsMap := baseRequiredFlows("https://edge")
+	flowsMap := baseRequiredFlows()
 	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: up.URL + "/v1/llm", Token: secret.New("llm-tok")}
 	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-7", Attempt: 2}, Flows: flowsMap}, &http.Client{Transport: &http.Transport{}}, nil)
 	if err != nil {
