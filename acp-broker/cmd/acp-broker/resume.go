@@ -366,6 +366,7 @@ func openResumption(ctx context.Context, cfg *resumeConfig, logger *slog.Logger)
 			WorkerID:            cfg.workerID,
 			Locator:             cfg.workspace,
 			Restored:            restoredRef(open.restore),
+			RestoredHeadSHA:     restoredHeadSHA(open.restore),
 			Harness:             cfg.harness,
 			SupportsSessionLoad: cfg.harness == resume.ModeSessionLoad,
 			Logger:              logger,
@@ -387,6 +388,13 @@ func restoredRef(res *resume.Result) string {
 		return ""
 	}
 	return res.SnapshotRef
+}
+
+func restoredHeadSHA(res *resume.Result) string {
+	if res == nil {
+		return ""
+	}
+	return res.HeadSHA
 }
 
 // brokerHarness is the resume.HarnessDriver of a broker: it records how the

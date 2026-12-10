@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -516,5 +517,106 @@ func TestJournal_MasksRegisteredSecretsInEventsAndHandoffs(t *testing.T) {
 	handoff := transcript.RenderHandoffPrompt(got, "")
 	if strings.Contains(handoff, secretVal) {
 		t.Fatalf("handoff leaked secret:\n%s", handoff)
+	}
+}
+
+type blockingMetaStore struct {
+	transcript.Store
+	block   atomic.Bool
+	release chan struct{}
+}
+
+func (b *blockingMetaStore) SaveMetadata(ctx context.Context, meta transcript.Metadata) error {
+	if b.block.Load() {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return b.Store.SaveMetadata(ctx, meta)
+}
+
+func TestJournal_SessionOpenedDoesNotBlockBrokerAndPreservesRestoredSHA(t *testing.T) {
+	t.Parallel()
+
+	inner, err := transcript.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantSHA = "0123456789abcdef0123456789abcdef01234567"
+	const wantRef = "ws-r/sess-r/snap-1"
+	if err := inner.SaveMetadata(t.Context(), transcript.Metadata{
+		WorkstreamID: "ws-r", SessionID: "sess-r",
+		WorkspaceSnapshotRef: wantRef, WorkspaceHeadSHA: wantSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &blockingMetaStore{Store: inner, release: make(chan struct{})}
+	journal, err := broker.NewJournal(t.Context(), broker.JournalConfig{
+		Transcripts: store, WorkstreamID: "ws-r", SessionID: "sess-r",
+		WorkerID: "worker-b", Locator: t.TempDir(),
+		Restored: wantRef, RestoredHeadSHA: wantSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-store.release:
+		default:
+			close(store.release)
+		}
+		journal.Close(context.Background(), false)
+	})
+
+	got, err := inner.Load(t.Context(), "ws-r", "sess-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metadata.WorkspaceHeadSHA != wantSHA || got.Metadata.WorkspaceSnapshotRef != wantRef {
+		t.Fatalf("NewJournal clobbered restored metadata: %+v", got.Metadata)
+	}
+
+	// Block SaveMetadata while the broker opens the session; the relay must not stall.
+	store.block.Store(true)
+	s := startBroker(t, broker.Config{Journal: journal})
+	initialize(t, s, false)
+	startDriverTurn(t, s, 2)
+	s.agent.send(endTurn(2))
+	s.driver.next()
+	close(store.release)
+}
+
+func TestJournal_CloseHonorsContextDeadline(t *testing.T) {
+	t.Parallel()
+
+	inner, err := transcript.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshots, err := resume.NewFileSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	store := &blockingMetaStore{Store: inner, release: release}
+	journal, err := broker.NewJournal(t.Context(), broker.JournalConfig{
+		Transcripts: store, Snapshots: snapshots,
+		WorkstreamID: "ws-dl", SessionID: "sess-dl", WorkerID: "worker-a",
+		Locator: initGitRepo(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.block.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	journal.Close(ctx, true)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Journal.Close took %v, ignored ctx deadline", elapsed)
 	}
 }

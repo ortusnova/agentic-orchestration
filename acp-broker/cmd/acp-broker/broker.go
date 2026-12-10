@@ -148,18 +148,12 @@ func runBroker(args []string) int {
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	// The final checkpoint below waits for no signal: a second one ends a
-	// broker that a store keeps waiting. stop therefore runs after it,
-	// though this defer is registered first.
+	// The final checkpoint below waits for no signal: stop runs first on
+	// return so a second signal ends a broker that a store keeps waiting.
 	var (
 		interrupted bool
 		resumption  *sessionResumption
 	)
-	defer func() {
-		if interrupted {
-			stop()
-		}
-	}()
 	defer func() {
 		if resumption != nil {
 			resumption.close(interrupted)
@@ -308,7 +302,7 @@ func runBroker(args []string) int {
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		logger.Warn("broker stopped", slog.Any("error", runErr))
 	}
-	interrupted = errors.Is(runErr, context.Canceled)
+	interrupted = errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
 	code := agent.wait()
 	logger.Info("agent exited", slog.Int("exit_code", code))
 	return code

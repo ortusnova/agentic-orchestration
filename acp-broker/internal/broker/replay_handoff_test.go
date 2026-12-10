@@ -109,3 +109,49 @@ func TestBroker_DefaultRunWritesNoTranscript(t *testing.T) {
 	}
 	_ = strings.TrimSpace
 }
+
+func TestBroker_ReplayInjectedOnlyOnFirstTurn(t *testing.T) {
+	t.Parallel()
+
+	s := startBrokerWith(t, broker.Config{ReplayPrompt: handoffContext, SupportsSessionLoad: false})
+	openSession(t, s, "session/new")
+
+	first := sendPrompt(t, s, "turn one")
+	if texts := promptTexts(first); len(texts) != 2 || texts[0] != handoffContext || texts[1] != "turn one" {
+		t.Fatalf("first turn blocks = %q, want handoff then turn one", texts)
+	}
+	s.agent.send(endTurn(200))
+	s.driver.next()
+
+	second := sendPrompt(t, s, "turn two")
+	if texts := promptTexts(second); len(texts) != 1 || texts[0] != "turn two" {
+		t.Fatalf("second turn blocks = %q, want turn two without repeated handoff", texts)
+	}
+}
+
+func TestBroker_FailedSessionLoadFallsBackToSessionNewWithHandoff(t *testing.T) {
+	t.Parallel()
+
+	s := startBrokerWith(t, broker.Config{ReplayPrompt: handoffContext, SupportsSessionLoad: false})
+	s.driver.send(map[string]any{"jsonrpc": "2.0", "id": 100, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	s.agent.nextWhere(isMethod("initialize"))
+	s.agent.send(map[string]any{"jsonrpc": "2.0", "id": 100, "result": map[string]any{"protocolVersion": 1}})
+	s.driver.next()
+
+	// Driver tries session/load, which the agent refuses.
+	s.driver.send(map[string]any{"jsonrpc": "2.0", "id": 101, "method": "session/load", "params": map[string]any{"sessionId": "s1", "cwd": "/w"}})
+	s.agent.nextWhere(isMethod("session/load"))
+	s.agent.send(map[string]any{"jsonrpc": "2.0", "id": 101, "error": map[string]any{"code": -32000, "message": "not found"}})
+	s.driver.next()
+
+	// Driver falls back to session/new; the canonical handoff must still be injected.
+	s.driver.send(map[string]any{"jsonrpc": "2.0", "id": 102, "method": "session/new", "params": map[string]any{"cwd": "/w"}})
+	s.agent.nextWhere(isMethod("session/new"))
+	s.agent.send(map[string]any{"jsonrpc": "2.0", "id": 102, "result": map[string]any{"sessionId": "s-new"}})
+	s.driver.next()
+
+	texts := promptTexts(sendPrompt(t, s, "continue"))
+	if len(texts) != 2 || texts[0] != handoffContext || texts[1] != "continue" {
+		t.Fatalf("fallback prompt blocks = %q, want handoff then continue", texts)
+	}
+}

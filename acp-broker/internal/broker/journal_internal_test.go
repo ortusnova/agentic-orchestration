@@ -5,20 +5,51 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
+type blockingAppendStore struct {
+	transcript.Store
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingAppendStore) Append(ctx context.Context, ws, id string, events ...transcript.Event) error {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.Store.Append(ctx, ws, id, events...)
+}
+
 func TestJournalDropsTheOldestEventWhenItsQueueIsFull(t *testing.T) {
-	store := newFileStore(t)
+	store := &blockingAppendStore{
+		Store:   newFileStore(t),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
 	j := NewJournalOffline(JournalConfig{
 		Transcripts: store, WorkstreamID: "w", SessionID: "s", Locator: t.TempDir(),
 		Events: 1, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
-	defer j.Close(context.Background(), false)
+	defer func() {
+		select {
+		case <-store.release:
+		default:
+			close(store.release)
+		}
+		j.Close(context.Background(), false)
+	}()
+	// Prime the worker so it blocks inside Append while the 1-slot queue overflows.
+	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: "prime"})
+	<-store.entered
 	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: "first"})
 	j.record(transcript.Event{Kind: transcript.KindStop, Summary: "second"})
+	close(store.release)
 	j.Close(context.Background(), false)
 	got, err := store.Load(context.Background(), "w", "s")
 	if err != nil {
@@ -28,8 +59,8 @@ func TestJournalDropsTheOldestEventWhenItsQueueIsFull(t *testing.T) {
 	for _, ev := range got.Events {
 		summaries = append(summaries, ev.Summary)
 	}
-	if strings.Join(summaries, ",") != "second" {
-		t.Fatalf("events = %v, want the newest event alone", summaries)
+	if strings.Join(summaries, ",") != "prime,second" {
+		t.Fatalf("events = %v, want prime then second (with first dropped)", summaries)
 	}
 }
 

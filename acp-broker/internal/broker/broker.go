@@ -218,6 +218,10 @@ type Broker struct {
 	// answered to its method.
 	driverPending map[string]string
 
+	// pendingLoadID remembers the sessionId carried by each in-flight
+	// session/load request, because ACP session/load responses may omit it.
+	pendingLoadID map[string]string
+
 	// activePrompt is the ID of the driver's session/prompt the agent is
 	// running, empty when none is.
 	activePrompt string
@@ -343,6 +347,7 @@ func New(cfg Config) *Broker {
 		done:          make(chan struct{}),
 		floor:         FloorDriver,
 		driverPending: map[string]string{},
+		pendingLoadID: map[string]string{},
 		ownPending:    map[string]string{},
 		permissions:   map[string]*pendingPermission{},
 		viewers:       map[*Viewer]struct{}{},
@@ -400,6 +405,10 @@ func (b *Broker) Run(ctx context.Context) error {
 			if ev.kind == evAgentClosed {
 				b.log.Info("agent closed its output", slog.Any("error", ev.err))
 				b.closeViewers()
+				if ctx.Err() != nil {
+					b.checkpoint(transcript.KindCheckpointInterrupted)
+					return ctx.Err()
+				}
 				b.checkpoint(transcript.KindCheckpoint)
 				return nil
 			}
@@ -450,31 +459,36 @@ func (b *Broker) replay() bool {
 }
 
 // withHandoff returns the session/prompt line with the canonical handoff
-// context prepended to its prompt blocks, so the agent starts with the
-// prior transcript, decisions, and workspace diff. A line the broker cannot
-// decode is returned unchanged.
+// context prepended to its prompt blocks once, so the agent starts with the
+// prior transcript, decisions, and workspace diff without repeating it on later
+// turns. A line the broker cannot decode is returned unchanged.
 func (b *Broker) withHandoff(line []byte) []byte {
 	var m message
 	if err := json.Unmarshal(line, &m); err != nil || m.Method != methodSessionPrompt {
 		return line
 	}
-	var p struct {
-		SessionID string            `json:"sessionId"`
-		Prompt    []json.RawMessage `json:"prompt"`
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal(m.Params, &params); err != nil {
+		return line
 	}
-	if err := json.Unmarshal(m.Params, &p); err != nil {
+	var existing []json.RawMessage
+	if err := json.Unmarshal(params["prompt"], &existing); err != nil {
 		return line
 	}
 	handoff, _ := json.Marshal(map[string]string{"type": "text", "text": b.replayPrompt})
-	params := map[string]any{"sessionId": p.SessionID, "prompt": append([]json.RawMessage{handoff}, p.Prompt...)}
-	if b.cfg.Journal != nil {
-		b.cfg.Journal.recordPrompt([]string{b.replayPrompt})
+	updatedPrompt, err := json.Marshal(append([]json.RawMessage{handoff}, existing...))
+	if err != nil {
+		return line
 	}
-	if raw, err := json.Marshal(params); err == nil {
-		m.Params = raw
-		return encode(m)
+	params["prompt"] = updatedPrompt
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return line
 	}
-	return line
+	b.cfg.Journal.recordPrompt([]string{b.replayPrompt})
+	b.replayPrompt = ""
+	m.Params = raw
+	return encode(m)
 }
 
 // handle applies one event on the loop.
@@ -640,10 +654,7 @@ func (b *Broker) fromDriver(line []byte, toDriver, toAgent func([]byte)) {
 			b.broadcast(b.stateEvent())
 		}
 		if m.Method == methodSessionLoad {
-			b.sessionID = sessionIDFrom(m.Params)
-		}
-		if m.Method == methodSessionNew || m.Method == methodSessionLoad {
-			b.sessionOpened(m.Method)
+			b.pendingLoadID[m.idKey()] = sessionIDFrom(m.Params)
 		}
 		toAgent(line)
 	case m.isNotification() && m.Method == methodSessionCancel:
@@ -689,7 +700,7 @@ func (b *Broker) fromAgent(line []byte, toDriver func([]byte)) {
 			switch op {
 			case opPrompt, opSteerTurn:
 				b.cfg.Telemetry.TurnEnded(ownTurnKey(key), m.Result, m.Error)
-				b.cfg.Journal.recordStop(m.Result)
+				b.cfg.Journal.recordStop(m.Result, m.Error)
 				b.checkpoint(transcript.KindCheckpoint)
 			case opSteer:
 				b.cfg.Telemetry.SteerAnswered(len(b.nativeBatch), m.Result, m.Error)
@@ -708,18 +719,30 @@ func (b *Broker) fromAgent(line []byte, toDriver func([]byte)) {
 			b.steering = steeringAdvertised(m.Result)
 			b.agentName, b.agentVersion = agentInfo(m.Result)
 		case methodSessionNew:
-			if id := sessionIDFrom(m.Result); id != "" {
-				b.sessionID = id
+			if !hasRPCError(m.Error) {
+				if id := sessionIDFrom(m.Result); id != "" {
+					b.sessionID = id
+				}
 				if !b.sessionLoad {
 					b.sessionOpened(methodSessionNew)
 				}
+				b.noteModel(m.Result)
 			}
-			b.noteModel(m.Result)
-		case methodSessionLoad, methodSetConfigOption:
+		case methodSessionLoad:
+			loadID := b.pendingLoadID[key]
+			delete(b.pendingLoadID, key)
+			if !hasRPCError(m.Error) {
+				if id := cmp.Or(sessionIDFrom(m.Result), loadID); id != "" {
+					b.sessionID = id
+				}
+				b.sessionOpened(methodSessionLoad)
+				b.noteModel(m.Result)
+			}
+		case methodSetConfigOption:
 			b.noteModel(m.Result)
 		case methodSessionPrompt:
 			b.cfg.Telemetry.TurnEnded(driverTurnKey(key), m.Result, m.Error)
-			b.cfg.Journal.recordStop(m.Result)
+			b.cfg.Journal.recordStop(m.Result, m.Error)
 			b.checkpoint(transcript.KindCheckpoint)
 			if key == b.activePrompt {
 				b.activePrompt = ""
@@ -1110,6 +1133,7 @@ func (b *Broker) releaseDriver(toDriver, toAgent func([]byte)) {
 		b.driverPending[q.idKey()] = q.Method
 		b.activePrompt = q.idKey()
 		b.cfg.Telemetry.TurnStarted(driverTurnKey(q.idKey()), telemetry.OriginDriver, q.Params, 0)
+		b.cfg.Journal.recordPrompt(promptBlocks(q.Params))
 		out := encode(*q)
 		if b.replay() {
 			out = b.withHandoff(out)
@@ -1320,4 +1344,8 @@ func updateKind(update json.RawMessage) string {
 	}
 	_ = json.Unmarshal(update, &u)
 	return u.Kind
+}
+
+func hasRPCError(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
 }
