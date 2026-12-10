@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -112,26 +113,41 @@ func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 	if len(hosts) == 0 && cfg.Gateway == nil {
 		return nil, errors.New("llm metering: at least one host, or a gateway, is required")
 	}
-	if cfg.CACert == "" || cfg.CAKey == "" {
-		return nil, errors.New("llm metering: CA certificate and key are required")
-	}
-	pair, err := tls.LoadX509KeyPair(cfg.CACert, cfg.CAKey)
-	if err != nil {
-		return nil, fmt.Errorf("llm metering CA: %w", err)
-	}
-	caCert, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return nil, fmt.Errorf("llm metering CA cert: %w", err)
-	}
-	signer, ok := pair.PrivateKey.(crypto.Signer)
-	if !ok {
-		return nil, errors.New("llm metering CA key does not implement crypto.Signer")
-	}
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
-	pool.AddCert(caCert)
+	var (
+		caCert *x509.Certificate
+		signer crypto.Signer
+	)
+	if len(hosts) > 0 || cfg.CAKey != "" {
+		if cfg.CACert == "" || cfg.CAKey == "" {
+			return nil, errors.New("llm metering: CA certificate and key are required")
+		}
+		pair, err := tls.LoadX509KeyPair(cfg.CACert, cfg.CAKey)
+		if err != nil {
+			return nil, fmt.Errorf("llm metering CA: %w", err)
+		}
+		caCert, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("llm metering CA cert: %w", err)
+		}
+		var ok bool
+		signer, ok = pair.PrivateKey.(crypto.Signer)
+		if !ok {
+			return nil, errors.New("llm metering CA key does not implement crypto.Signer")
+		}
+		pool.AddCert(caCert)
+	} else if cfg.CACert != "" {
+		pemBytes, err := os.ReadFile(cfg.CACert) // #nosec G304 -- operator-configured CA cert path
+		if err != nil {
+			return nil, fmt.Errorf("llm metering CA cert: %w", err)
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("llm metering CA cert: no PEM certificates found in %s", cfg.CACert)
+		}
+	}
 
 	pricing, err := LoadPricing(cfg.PricingFile)
 	if err != nil {
@@ -394,6 +410,20 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		if !ok {
 			return
 		}
+		// The TLS-MITM path forwards only to the host the CONNECT reached,
+		// so the target is the alias's first compatible one on that host: a
+		// target that lacks what the request needs (client tools, streaming,
+		// the responses API) is skipped, and an alias with no compatible
+		// target at all fails closed rather than dropping what the worker
+		// declared.
+		compatible, skipErr := g.mitmGatewayTarget(r, alias, targetHost, bodyBytes)
+		if skipErr != nil {
+			writeGatewayError(w, skipErr)
+			return
+		}
+		if compatible != nil {
+			target = compatible
+		}
 		rewritten, err := g.rewriteGatewayTarget(alias, target, targetHost, bodyBytes)
 		if err != nil {
 			writeGatewayError(w, err)
@@ -562,6 +592,49 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 // gatewayModelEndpoints are the request paths that name a model the gateway
 // resolves against its aliases.
 var gatewayModelEndpoints = []string{"/chat/completions", "/responses"}
+
+// mitmGatewayTarget picks the alias's first target compatible with a request's
+// needs, among those whose backend is on host (the CONNECT's): the TLS-MITM
+// path forwards only to the host it reached, so a target elsewhere is not a
+// route it can take. A compatible target on the host is returned; an alias
+// with a compatible target only elsewhere is nil, so the first target's
+// rewrite refuses it unsupported_route as before; an alias with no compatible
+// target at all fails closed with unsupported_capability.
+func (g *Gate) mitmGatewayTarget(r *http.Request, alias *GatewayAlias, host string, body []byte) (*GatewayTarget, error) {
+	if g.cfg.LLMGateway == nil || g.cfg.LLMGateway.transports == nil {
+		return nil, nil
+	}
+	needs := requestBodyNeeds(r.URL.Path, body)
+	var skipped []gatewaySkip
+	var onHost *GatewayTarget
+	for _, target := range alias.Targets {
+		be, ok := g.cfg.LLMGateway.Lookup(target.Backend)
+		if !ok {
+			continue
+		}
+		driver, ok := gatewayDriver(g.cfg.LLMGateway.protocols, be)
+		if !ok {
+			continue
+		}
+		if _, _, lacking := gatewayPrepareTarget(driver, be, r.URL.Path, body, needs); lacking != "" {
+			skipped = append(skipped, gatewaySkip{Target: target, Lacking: lacking})
+			continue
+		}
+		if onHost == nil {
+			if u, err := url.Parse(be.BaseURL); err == nil && sameGatewayHost(u.Hostname(), host) {
+				t := target
+				onHost = &t
+			}
+		}
+	}
+	if onHost == nil && len(skipped) > 0 {
+		compatible := len(alias.Targets) > len(skipped)
+		if !compatible {
+			return nil, unsupportedCapabilityError(alias.Name, needs, skipped)
+		}
+	}
+	return onHost, nil
+}
 
 // rewriteGatewayTarget rewrites body's model to the alias's first target's
 // upstream model ID, after checking the CONNECT reached the target's own

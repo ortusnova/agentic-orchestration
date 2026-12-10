@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,9 +84,9 @@ func (b *gatewayBreakers) success(key string) {
 	delete(b.state, key)
 }
 
-// failure records one pre-stream failure and reports whether the circuit just
-// opened.
-func (b *gatewayBreakers) failure(key string) bool {
+// failureOfClass records one pre-stream failure of class c and reports whether
+// the circuit just opened.
+func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.state[key]
@@ -94,20 +95,15 @@ func (b *gatewayBreakers) failure(key string) bool {
 		b.state[key] = st
 	}
 	st.failures++
-	if st.failures < gatewayBreakerThreshold {
+	threshold := gatewayBreakerThreshold
+	if c == FailureAuthConfigError {
+		threshold = 1
+	}
+	if st.failures < threshold {
 		return false
 	}
 	st.openUntil = b.now().Add(gatewayBreakerCooldown)
 	return true
-}
-
-func rerouteError(alias string, target GatewayTarget, detail string) error {
-	return &GatewayError{
-		Status:  http.StatusBadRequest,
-		Type:    "invalid_request_error",
-		Code:    "unsupported_route",
-		Message: fmt.Sprintf("the alias %q's target on backend %q cannot be routed from the gateway's fixed endpoints: %s", alias, target.Backend, detail),
-	}
 }
 
 // serveGateway serves one request of the OpenAI-compatible gateway: it admits
@@ -201,32 +197,28 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 		return
 	}
-	// The path is the fixed gateway endpoint, never an upstream host: the
-	// rewrite only adds the streaming usage option OpenAI-compatible
-	// clients need, and prepares the targets' bodies the same way.
-	_, prepared := prepareLLMRequest("", path, kept)
-	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, prepared, path, start)
+	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, kept, path, start)
 	if out == nil {
 		return
 	}
 
-	// Price at the serving target's upstream model, not at whatever the
-	// upstream's chunks echo back as model: a fallback is billed its own
-	// price, and the alias is never billed as an upstream model.
+	// Bill and meter at the serving target, not at whatever the upstream's
+	// chunks echo back as model: a fallback is billed its own price and
+	// mode, and the alias is never billed as an upstream model.
 	usage := out.usage
 	model := out.requested
 	if model == "" {
 		model = target.Model
 	}
 	usage.Model = model
-	costUSD := g.meter.pricing.CostUSD(model, usage)
+	costUSD := g.gatewayCost(out, model)
 
 	var errHash string
 	if out.status >= 400 {
 		errHash = hashErrorSignature(out.status, out.errSnippet)
 	}
 	g.meter.store.recordResponse(grant, usage, costUSD, out.status, errHash)
-	g.meter.otlp.emit(otlpEvent{
+	ev := otlpEvent{
 		Start:      start,
 		End:        time.Now().UTC(),
 		JobID:      grant.Job,
@@ -238,25 +230,48 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		Requested:  out.requested,
 		Served:     model,
 		Backend:    out.backend,
+		Protocol:   out.protocol,
+		AuthMode:   out.authMode,
+		Billing:    out.billing,
 		Fallbacks:  out.fallbacks,
 		Channel:    GatewayChannel,
 		StatusCode: out.status,
 		Usage:      usage,
 		CostUSD:    costUSD,
-	})
-	g.log.Info("egress gateway request",
-		append(attrs,
-			slog.String("alias", alias.Name),
-			slog.String("backend", out.backend),
-			slog.String("model", model),
-			slog.Int("status", out.status),
-			slog.Int("fallbacks", out.fallbacks),
-			slog.Int64("input_tokens", usage.InputTokens),
-			slog.Int64("output_tokens", usage.OutputTokens),
-			slog.Int64("cache_read_tokens", usage.CacheReadTokens),
-			slog.Int64("cache_write_tokens", usage.CacheWriteTokens),
-			slog.Float64("cost_usd", costUSD),
-		)...)
+		Estimated:  out.estimated,
+	}
+	if out.failure != "" {
+		ev.FailureClass = string(out.failure)
+	}
+	g.meter.otlp.emit(ev)
+	logAttrs := append(attrs,
+		slog.String("alias", alias.Name),
+		slog.String("backend", out.backend),
+		slog.String("protocol", string(out.protocol)),
+		slog.String("auth_mode", out.authMode),
+		slog.String("billing_mode", string(out.billing)),
+		slog.String("model", model),
+		slog.Int("status", out.status),
+		slog.Int("fallbacks", out.fallbacks),
+		slog.Int64("input_tokens", usage.InputTokens),
+		slog.Int64("output_tokens", usage.OutputTokens),
+		slog.Int64("cache_read_tokens", usage.CacheReadTokens),
+		slog.Int64("cache_write_tokens", usage.CacheWriteTokens),
+		slog.Float64("cost_usd", costUSD),
+	)
+	if out.estimated {
+		logAttrs = append(logAttrs, slog.Bool("usage_estimated", true))
+	}
+	g.log.Info("egress gateway request", logAttrs...)
+}
+
+// gatewayCost is the marginal USD of a served request: $0.00 for a local or
+// subscription backend, the serving model's priced tokens for a metered one.
+func (g *Gate) gatewayCost(out *gatewayOutcome, model string) float64 {
+	if out.billing != "" && out.billing.Normalize() != BillingMetered {
+		return 0
+	}
+	return g.meter.pricing.CostUSD(model, out.usage)
 }
 
 // gatewayOutcome is what served a gateway request, once its body is complete.
@@ -268,67 +283,201 @@ type gatewayOutcome struct {
 	// requested is the upstream model ID the serving target declares.
 	requested string
 	fallbacks int
+	// protocol, authMode and billing name the serving target's outward
+	// provider, for telemetry.
+	protocol GatewayProtocol
+	authMode string
+	billing  GatewayBillingMode
+	// failure is the normalized class of a response that failed.
+	failure FailureClass
+	// estimated: the backend reports no usage and usage is the gateway's
+	// conservative estimate.
+	estimated bool
+}
+
+// gatewayCandidate is one target the router may dial for a request: its
+// backend and driver, the body its driver's Sanitize made of the request, and
+// what that body requires of it.
+type gatewayCandidate struct {
+	target  GatewayTarget
+	backend GatewayBackend
+	driver  OutwardDriver
+	body    []byte
+	needs   RequestNeeds
+}
+
+// gatewayPrepareTarget checks one target against what the request requires of
+// a backend, before anything is dialed, and returns the request body the
+// target's driver accepts. The router never sends a target a request it cannot
+// honour (and so never silently drops client tools): a driver that cannot carry
+// an OpenAI option drops it if it implements OutwardOptionDriver, a worker's
+// declared requirement the backend lacks returns the lacking capability's name,
+// and OpenAI stream_options: {"include_usage": true} is injected only when the
+// target advertises supports_stream_options and the client omitted it.
+func gatewayPrepareTarget(driver OutwardDriver, be GatewayBackend, path string, body []byte, needs RequestNeeds) ([]byte, RequestNeeds, string) {
+	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
+	if s, ok := driver.(OutwardOptionDriver); ok && !caps.SupportsStreamOptions && needs.StreamOptions {
+		sanitized, sanitizedNeeds, err := s.Sanitize(body, needs)
+		if err != nil {
+			return body, needs, "supports_stream_options"
+		}
+		body, needs = sanitized, sanitizedNeeds
+	}
+	if lacking := needs.Unsupported(caps); lacking != "" {
+		return body, needs, lacking
+	}
+	if needs.Stream && caps.SupportsStreamOptions && !needs.StreamOptions {
+		_, body = prepareLLMRequest("", path, body)
+	}
+	return body, needs, ""
+}
+
+// gatewaySkip is one target the capability filter passed over.
+type gatewaySkip struct {
+	Target  GatewayTarget
+	Lacking string
+}
+
+// unsupportedCapabilityError is the fail-closed 400 of an alias with no
+// target compatible with the request's needs: it names what no target
+// supports, and never drops what the worker declared.
+func unsupportedCapabilityError(alias string, needs RequestNeeds, skipped []gatewaySkip) *GatewayError {
+	lacking := map[string]bool{}
+	for _, s := range skipped {
+		lacking[s.Lacking] = true
+	}
+	names := make([]string, 0, len(lacking))
+	for k := range lacking {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	request := "the request"
+	if needs.ClientTools {
+		request = "the request's client-defined tools"
+	}
+	return &GatewayError{
+		Status:  http.StatusBadRequest,
+		Type:    "invalid_request_error",
+		Code:    "unsupported_capability",
+		Message: fmt.Sprintf("no configured target of the alias %q supports %s (%s): the gateway does not drop what the request declares", alias, request, strings.Join(names, ", ")),
+	}
 }
 
 // tryGatewayTargets dials the alias's targets in order, failing over to the
-// next healthy one while no response headers are committed: a transport or
-// dial error, the target's timeout, HTTP 5xx or an upstream HTTP 429. The first
-// status that is neither (any other 4xx, a 2xx/3xx) is served as it is, so a
-// client error never fails over. It answers the worker itself and returns nil
-// when no target could be dialed.
+// next compatible one while no response headers are committed. Each target's
+// failure is normalized to a FailureClass: a RetryableFailover or
+// AuthConfigError passes to the next target and counts against the target's
+// circuit (an auth/config error opens it at once), a ClientError is served as
+// it is. The first status that is neither is served, and its answer is billed
+// and metered at that target's own billing mode. It answers the worker itself
+// and returns nil when no target served.
 func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant Grant, alias GatewayAlias, attrs []any, body []byte, path string, start time.Time) *gatewayOutcome {
-	var lastErr string
-	var lastStatus int
-	tried := 0
+	needs := requestNeeds(path, body)
+	cfg := g.cfg.LLMGateway
+	candidates := make([]gatewayCandidate, 0, len(alias.Targets))
+	var skipped []gatewaySkip
 	for _, target := range alias.Targets {
-		be, ok := g.cfg.LLMGateway.Lookup(target.Backend)
+		be, ok := cfg.Lookup(target.Backend)
 		if !ok {
 			continue
 		}
+		driver, hasDriver := gatewayDriver(cfg.protocols, be)
+		if !hasDriver {
+			continue
+		}
+		candidateBody, targetNeeds, lacking := gatewayPrepareTarget(driver, be, path, body, needs)
+		if lacking != "" {
+			skipped = append(skipped, gatewaySkip{Target: target, Lacking: lacking})
+			continue
+		}
+		candidates = append(candidates, gatewayCandidate{target: target, backend: be, driver: driver, body: candidateBody, needs: targetNeeds})
+	}
+	for _, s := range skipped {
+		g.log.Info("egress gateway skips an incompatible target", append(attrs,
+			slog.String("alias", alias.Name),
+			slog.String("backend", s.Target.Backend),
+			slog.String("lacking", s.Lacking))...)
+	}
+	if len(candidates) == 0 {
+		writeGatewayError(w, unsupportedCapabilityError(alias.Name, needs, skipped))
+		return nil
+	}
+
+	var lastErr string
+	var lastStatus int
+	lastFailure := FailureRetryableFailover
+	tried := 0
+	for _, candidate := range candidates {
+		target, be, driver := candidate.target, candidate.backend, candidate.driver
 		key := alias.Name + "\x00" + target.Backend + "\x00" + target.Model
 		if !g.breakers.available(key) {
 			g.log.Info("egress gateway skips an unhealthy target", append(attrs,
 				slog.String("alias", alias.Name), slog.String("backend", target.Backend))...)
 			continue
 		}
-		outURL, err := gatewayTargetURL(be, path)
+		outURL, protocol, err := gatewayServiceTarget(be, driver, path)
 		if err != nil {
-			writeGatewayError(w, rerouteError(alias.Name, target, err.Error()))
+			writeGatewayError(w, err)
+			return nil
+		}
+		encoded, err := driver.EncodeRequest(&CanonicalRequest{Method: r.Method, Path: path, Body: candidate.body, Header: r.Header, Needs: candidate.needs}, target.Model)
+		if err != nil {
+			writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 			return nil
 		}
 		// Every path below closes resp's body: the failover paths reap it,
 		// the served path streams it to the worker.
-		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, body) //nolint:bodyclose
+		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded) //nolint:bodyclose
 		if err != nil {
-			if nce, ok := errors.AsType[*nonoConnectError](err); ok && nce.status < 500 && nce.status != http.StatusTooManyRequests {
-				// nono refused the request itself (its policy, its credential):
-				// the worker's error, not a target to fail over from.
+			failure := ClassifyError(err)
+			if failure == FailureClientError {
+				// nono refused the request itself (its policy): the
+				// worker's error, not a target to fail over from.
+				nce, _ := errors.AsType[*nonoConnectError](err)
 				g.log.Info("egress gateway refused by nono", append(attrs,
-					slog.String("backend", target.Backend), slog.Int("status", nce.status))...)
-				if nce.contentType != "" {
-					w.Header().Set("Content-Type", nce.contentType)
+					slog.String("backend", target.Backend), slog.String("failure_class", string(failure)))...)
+				status := http.StatusBadGateway
+				contentType := ""
+				var errBody []byte
+				if nce != nil {
+					status = nce.status
+					contentType = nce.contentType
+					errBody = nce.body
+				}
+				if contentType != "" {
+					w.Header().Set("Content-Type", contentType)
 				}
 				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(nce.status)
-				_, _ = w.Write(nce.body)
-				return &gatewayOutcome{status: nce.status, backend: target.Backend, fallbacks: tried, errSnippet: string(nce.body)}
+				w.WriteHeader(status)
+				_, _ = w.Write(errBody)
+				return &gatewayOutcome{status: status, backend: target.Backend, protocol: protocol, authMode: gatewayAuthMode(be), billing: be.BillingMode, fallbacks: tried, errSnippet: string(errBody), failure: failure}
 			}
 			lastErr = err.Error()
+			lastFailure = failure
 			tried++
-			g.gatewayTargetFailed(attrs, alias, target, key, "transport", lastErr)
+			g.gatewayTargetFailed(attrs, alias, target, key, string(failure), lastErr)
 			continue
 		}
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		if failure := ClassifyStatus(resp.StatusCode); failure.FailsOver() {
 			snippet := reapGatewayResponse(resp)
 			lastErr = fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet)
 			lastStatus = resp.StatusCode
+			lastFailure = failure
 			tried++
-			g.gatewayTargetFailed(attrs, alias, target, key, fmt.Sprintf("HTTP %d", resp.StatusCode), snippet)
+			// Trip the target's circuit, so a target that answered a
+			// pre-stream failure is not dialed again until its cooldown.
+			g.gatewayTargetFailed(attrs, alias, target, key, string(failure), snippet)
 			continue
 		}
 		g.breakers.success(key)
-		usage, errSnippet := commitGatewayResponse(w, resp)
-		return &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode, backend: target.Backend, requested: target.Model, fallbacks: tried}
+		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, candidate.body)
+		out.backend = target.Backend
+		out.requested = target.Model
+		out.protocol = protocol
+		out.authMode = gatewayAuthMode(be)
+		out.billing = be.BillingMode
+		out.fallbacks = tried
+		return out
 	}
 
 	reason := lastErr
@@ -342,14 +491,16 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		status = http.StatusServiceUnavailable
 	}
 	g.meter.otlp.emit(otlpEvent{
-		Start:      start,
-		End:        time.Now().UTC(),
-		JobID:      grant.Job,
-		Workstream: grant.Workstream(),
-		Attempt:    grant.Attempt,
-		Alias:      alias.Name,
-		Channel:    GatewayChannel,
-		StatusCode: status,
+		Start:        start,
+		End:          time.Now().UTC(),
+		JobID:        grant.Job,
+		Workstream:   grant.Workstream(),
+		Attempt:      grant.Attempt,
+		Alias:        alias.Name,
+		Channel:      GatewayChannel,
+		StatusCode:   status,
+		FailureClass: string(lastFailure),
+		Fallbacks:    tried,
 	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -362,19 +513,19 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	return nil
 }
 
-func (g *Gate) gatewayTargetFailed(attrs []any, alias GatewayAlias, target GatewayTarget, key, cause, detail string) {
-	opened := g.breakers.failure(key)
+func (g *Gate) gatewayTargetFailed(attrs []any, alias GatewayAlias, target GatewayTarget, key, failure, detail string) {
+	opened := g.breakers.failureOfClass(key, FailureClass(failure))
 	g.log.Warn("egress gateway failover", append(attrs,
 		slog.String("alias", alias.Name),
 		slog.String("backend", target.Backend),
-		slog.String("cause", cause),
+		slog.String("failure_class", failure),
 		slog.String("error", detail),
 		slog.Bool("breaker_open", opened),
 	)...)
 }
 
-// gatewayTargetURL joins the backend's base URL with the OpenAI path a worker
-// asked for, keeping the backend's own path prefix.
+// gatewayTargetURL joins the backend's base URL with the service endpoint path
+// a worker asked for, keeping the backend's own path prefix.
 func gatewayTargetURL(be GatewayBackend, path string) (*url.URL, error) {
 	base, err := url.Parse(be.BaseURL)
 	if err != nil {
@@ -383,38 +534,47 @@ func gatewayTargetURL(be GatewayBackend, path string) (*url.URL, error) {
 	if base.Scheme == "http" && !be.AllowHTTP {
 		return nil, fmt.Errorf("backend %q has no https base URL", be.BaseURL)
 	}
+	if !strings.HasPrefix(path, "/") {
+		return nil, fmt.Errorf("backend %q has no service path for %q", be.BaseURL, path)
+	}
 	out := *base
 	out.Path = strings.TrimRight(base.Path, "/") + path
 	out.RawPath = ""
 	return &out, nil
 }
 
-// dialGatewayTarget sends the rewritten body to one backend and returns its
-// response once its headers arrive. A nono backend is dialed through
-// unmodified nono with the config's non-secret placeholder headers; a direct
-// backend is dialed at its own base URL. The timeout bounds headers only.
+// dialGatewayTarget sends the driver-encoded body to one backend and returns
+// its response once its headers arrive. The backend's registered transport
+// decides how: through unmodified nono, with the config's non-secret headers,
+// or at its own base URL from the gate. The timeout bounds headers only.
 func (g *Gate) dialGatewayTarget(ctx context.Context, client *http.Request, be GatewayBackend, outURL *url.URL, body []byte) (*http.Response, error) {
 	timeout := be.Timeout
 	if timeout <= 0 {
 		timeout = DefaultGatewayTimeout
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
-	var outReq *http.Request
-	var err error
-	if be.Transport == GatewayTransportNono {
-		outReq, err = gatewayRequest(dctx, client, outURL, body, gatewayUpstreamHost(be))
-	} else {
-		outReq, err = gatewayRequest(dctx, client, outURL, body, "")
+	upstreamHost := ""
+	if be.Auth() == GatewayTransportKindNono {
+		upstreamHost = gatewayUpstreamHost(be)
 	}
+	outReq, err := gatewayRequest(dctx, client, outURL, body, upstreamHost)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	applyGatewayHeaders(outReq, be)
-	resp, err := g.gatewayRoundTrip(be).RoundTrip(outReq)
+	transport, ok := gatewayTransport(g.cfg.LLMGateway.transports, be)
+	if !ok {
+		cancel()
+		return nil, &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("no transport is registered for %q", be.TransportKind)}
+	}
+	resp, err := transport.RoundTrip(dctx, g, be, outReq)
 	if err != nil {
 		cancel()
 		if _, ok := errors.AsType[*nonoConnectError](err); ok {
+			return nil, err
+		}
+		if _, ok := errors.AsType[*AuthConfigError](err); ok {
 			return nil, err
 		}
 		if dctx.Err() != nil {
@@ -458,7 +618,7 @@ func applyGatewayHeaders(out *http.Request, be GatewayBackend) {
 		}
 		out.Header.Set(k, v)
 	}
-	if be.Transport != GatewayTransportNono {
+	if be.Auth() != GatewayTransportKindNono {
 		return
 	}
 	// The worker's own Authorization was its job token, which no upstream may
@@ -506,7 +666,7 @@ func gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, 
 // tunnel through unmodified nono, or cp-egress's own to a declared internal
 // endpoint.
 func (g *Gate) gatewayRoundTrip(be GatewayBackend) http.RoundTripper {
-	if be.Transport == GatewayTransportNono {
+	if be.Auth() == GatewayTransportKindNono {
 		return g.llmTransportFor(g.cfg.Nono)
 	}
 	return g.directTransport()
@@ -555,19 +715,174 @@ func reapGatewayResponse(resp *http.Response) string {
 
 // commitGatewayResponse copies resp's headers and status to the worker,
 // streaming the body unbuffered (flushing every read) while a tee parses its
-// token usage. It returns the usage once the body ends.
-func commitGatewayResponse(w http.ResponseWriter, resp *http.Response) (UsageTokens, string) {
+// token usage. A backend that reports no usage (supports_usage_reporting:
+// false) is metered by a conservative estimate over request and response bytes,
+// and a driver whose response or stream is not OpenAI's translates it into
+// canonical events first.
+func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, reqBody []byte) *gatewayOutcome {
 	defer func() { _ = resp.Body.Close() }()
-	copyHeaders(w.Header(), resp.Header)
-	// Chunked framing: every chunk is flushed as it arrives, and EOF is
-	// delivered only after usage accounting has the whole body.
-	w.Header().Del("Content-Length")
-	w.WriteHeader(resp.StatusCode)
+	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
 	flusher, canFlush := w.(http.Flusher)
+
+	if streamDriver, translates := driver.(OutwardStreamDriver); needs.Stream && translates {
+		body := drainBody(resp.Body)
+		copyHeaders(w.Header(), resp.Header)
+		w.Header().Del("Content-Length")
+		if resp.StatusCode >= 400 {
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(body)
+			if canFlush {
+				flusher.Flush()
+			}
+			return &gatewayOutcome{
+				status:     resp.StatusCode,
+				errSnippet: strings.TrimSpace(string(body)),
+				failure:    ClassifyStatus(resp.StatusCode),
+			}
+		}
+		events, err := streamDriver.DecodeStream(bytes.NewReader(body))
+		if err == nil && hasSSEEvent(events) {
+			w.Header().Set("Content-Type", "text/event-stream")
+		}
+		w.WriteHeader(resp.StatusCode)
+		if canFlush {
+			flusher.Flush()
+		}
+		for _, ev := range events {
+			writeCanonicalEvent(w, ev)
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		// The driver's translation is the answer the worker saw: a backend
+		// that reports usage says so through it; one that reports none is
+		// counted at the conservative estimate of request and answer bytes.
+		reported := usageOfEvents(events)
+		estimate := EstimateTokens(reqBody, body)
+		if !caps.SupportsUsageReporting {
+			g.log.Warn("egress gateway estimates usage of a backend that reports none",
+				slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false))
+		}
+		out := &gatewayOutcome{status: resp.StatusCode}
+		out.usage, out.estimated = countedTokens(reported, caps.SupportsUsageReporting, &estimate)
+		return out
+	}
+
+	if needs.Stream {
+		copyHeaders(w.Header(), resp.Header)
+		// Chunked framing: every chunk is flushed as it arrives, and EOF is
+		// delivered only after usage accounting has the whole body.
+		w.Header().Del("Content-Length")
+		w.WriteHeader(resp.StatusCode)
+		if canFlush {
+			flusher.Flush()
+		}
+		usage, errSnippet, streamedBytes := streamParseUsage(w, resp)
+		out := &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode}
+		if resp.StatusCode >= 400 {
+			out.failure = ClassifyStatus(resp.StatusCode)
+		}
+		if !caps.SupportsUsageReporting {
+			g.log.Warn("egress gateway estimates usage of a backend that reports none",
+				slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false),
+				slog.Bool("streamed", true))
+			estimate := estimateTokensFromLengths(int64(len(reqBody)), streamedBytes)
+			out.usage, out.estimated = countedTokens(UsageTokens{}, false, &estimate)
+		}
+		return out
+	}
+
+	body := drainBody(resp.Body)
+	copyHeaders(w.Header(), resp.Header)
+	w.Header().Del("Content-Length")
+	if resp.StatusCode >= 400 {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+		if canFlush {
+			flusher.Flush()
+		}
+		return &gatewayOutcome{
+			errSnippet: strings.TrimSpace(string(body)),
+			status:     resp.StatusCode,
+			failure:    ClassifyStatus(resp.StatusCode),
+		}
+	}
+
+	events, decErr := driver.DecodeResponse(&OutwardResponse{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Body:        body,
+	})
+	if decErr == nil && len(events) > 0 {
+		if hasSSEEvent(events) {
+			w.Header().Set("Content-Type", "text/event-stream")
+		} else if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(resp.StatusCode)
+		for _, ev := range events {
+			writeCanonicalEvent(w, ev)
+		}
+	} else {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+	}
 	if canFlush {
 		flusher.Flush()
 	}
 
+	reported := usageOfEvents(events)
+	if reported.Total() == 0 {
+		reported, _ = parseResponseUsage(bytes.NewReader(body), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
+	}
+	out := &gatewayOutcome{usage: reported, status: resp.StatusCode}
+	if !caps.SupportsUsageReporting {
+		g.log.Warn("egress gateway estimates usage of a backend that reports none",
+			slog.String("backend", be.Name), slog.Bool("supports_usage_reporting", false))
+		estimate := EstimateTokens(reqBody, body)
+		out.usage, out.estimated = countedTokens(reported, false, &estimate)
+	}
+	return out
+}
+
+func hasSSEEvent(events []CanonicalStreamEvent) bool {
+	for _, ev := range events {
+		if ev.SSE {
+			return true
+		}
+	}
+	return false
+}
+
+// writeCanonicalEvent frames one canonical event for the worker: each is a
+// server-sent event of its own.
+func writeCanonicalEvent(w io.Writer, ev CanonicalStreamEvent) {
+	if ev.Event != "" {
+		_, _ = io.WriteString(w, "event: "+ev.Event+"\n")
+	}
+	if !ev.SSE {
+		_, _ = w.Write(ev.Data)
+		return
+	}
+	_, _ = io.WriteString(w, "data: ")
+	_, _ = w.Write(ev.Data)
+	_, _ = io.WriteString(w, "\n\n")
+}
+
+// usageOfEvents returns the usage the first event reporting any carries.
+func usageOfEvents(events []CanonicalStreamEvent) UsageTokens {
+	for _, ev := range events {
+		if ev.Usage != nil {
+			return *ev.Usage
+		}
+	}
+	return UsageTokens{}
+}
+
+// streamParseUsage streams resp's body to w unbuffered while a tee parses its
+// token usage, and returns the usage, error snippet, and total bytes streamed.
+func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, string, int64) {
+	flusher, canFlush := w.(http.Flusher)
 	pr, pw := io.Pipe()
 	type parseResult struct {
 		usage      UsageTokens
@@ -580,10 +895,12 @@ func commitGatewayResponse(w http.ResponseWriter, resp *http.Response) (UsageTok
 		done <- parseResult{usage: u, errSnippet: errSnippet}
 	}()
 
+	var streamedBytes int64
 	buf := make([]byte, 8<<10)
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			streamedBytes += int64(n)
 			_, _ = w.Write(buf[:n])
 			if canFlush {
 				flusher.Flush()
@@ -596,7 +913,7 @@ func commitGatewayResponse(w http.ResponseWriter, resp *http.Response) (UsageTok
 	}
 	_ = pw.Close()
 	parsed := <-done
-	return parsed.usage, parsed.errSnippet
+	return parsed.usage, parsed.errSnippet, streamedBytes
 }
 
 // gatewayRequestBodyModel is the model a body names, for the telemetry of a

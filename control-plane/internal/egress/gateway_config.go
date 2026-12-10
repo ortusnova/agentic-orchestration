@@ -37,6 +37,26 @@ const (
 	GatewayTransportDirect GatewayTransport = "direct"
 )
 
+// The transport kinds are the OutwardTransport registry's kinds: the two
+// Story 2 shipped, and the two reserved for outward providers whose credential
+// or process lives outside cp-egress (an OAuth-managed endpoint, and an
+// isolated ACP endpoint such as an "agy acp" bridge). Their transports are
+// follow-up stories' implementations; declaring one before it is registered
+// fails closed at startup, naming the backend.
+const (
+	// GatewayTransportKindNono is unmodified nono, which injects the key.
+	GatewayTransportKindNono GatewayTransportKind = GatewayTransportKind(GatewayTransportNono)
+	// GatewayTransportKindDirect is cp-egress's own dial to an internal
+	// endpoint with no credential of the gate's.
+	GatewayTransportKindDirect GatewayTransportKind = GatewayTransportKind(GatewayTransportDirect)
+	// GatewayTransportKindNonoOAuth is nono holding and refreshing an OAuth
+	// credential; cp-egress never sees the refresh token.
+	GatewayTransportKindNonoOAuth GatewayTransportKind = "nono-oauth"
+	// GatewayTransportKindACPEndpoint is an isolated ACP endpoint that runs
+	// its own agent process; cp-egress never spawns a CLI.
+	GatewayTransportKindACPEndpoint GatewayTransportKind = "acp-endpoint"
+)
+
 // gatewayName is the shape a backend or alias name takes: lower-case letters,
 // digits, '.', '_' and '-' only, so a name is never a URL, a host or a model ID
 // of some vendor.
@@ -46,11 +66,26 @@ var gatewayName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 // or a local inference server. It carries no vendor assumption: only a base URL
 // and how the traffic reaches it.
 type GatewayBackend struct {
+	// Name is the backend's declared name.
+	Name string
 	// BaseURL is the backend's base URL, e.g. "https://llm.internal/v1".
 	BaseURL string
+	// Protocol is the wire protocol its driver speaks: openai-chat (the
+	// default) or openai-responses, or a first-class outward kind whose
+	// driver a follow-up story registers.
+	Protocol GatewayProtocol
 	// Transport is nono (through unmodified nono, which injects the
 	// credential) or direct (from cp-egress itself).
 	Transport GatewayTransport
+	// TransportKind is the auth/transport strategy, of which Transport is
+	// the Story 2 spelling.
+	TransportKind GatewayTransportKind
+	// BillingMode is how its usage is priced: metered (the default), local
+	// or subscription.
+	BillingMode GatewayBillingMode
+	// DeclaredCapabilities are the capabilities the config declares; any it
+	// omits keep the driver's default.
+	DeclaredCapabilities declaresCapabilities
 	// UpstreamHost is the host nono's CONNECT and TLS verification use when
 	// it differs from BaseURL's host, as for a name that resolves on the
 	// gate but is dialed by its own name.
@@ -66,6 +101,25 @@ type GatewayBackend struct {
 	// declared internal network may use one: a nono-transport backend is
 	// external and must be https.
 	AllowHTTP bool
+}
+
+// Auth returns the backend's auth/transport kind: how its request reaches it,
+// and who holds its credential. A backend built without one (a test's, or an
+// older value) is Story 2's nono backend.
+func (be GatewayBackend) Auth() GatewayTransportKind {
+	if be.TransportKind == "" {
+		if be.Transport == GatewayTransportDirect {
+			return GatewayTransportKindDirect
+		}
+		return GatewayTransportKindNono
+	}
+	return be.TransportKind
+}
+
+// Capabilities returns the backend's effective capabilities: its driver's
+// defaults, folded over by the declared fields.
+func (be GatewayBackend) Capabilities() BackendCapabilities {
+	return gatewayOutwardCapabilities(builtinProtocols, be)
 }
 
 // GatewayTarget is one step of an alias's ordered resolution: the backend and
@@ -89,12 +143,16 @@ type GatewayAlias struct {
 // gatewayConfigFile is the declarative JSON shape of a gateway configuration.
 type gatewayConfigFile struct {
 	Backends map[string]struct {
-		BaseURL      string            `json:"base_url"`
-		Transport    string            `json:"transport"`
-		UpstreamHost string            `json:"upstream_host"`
-		Headers      map[string]string `json:"headers"`
-		Timeout      string            `json:"timeout"`
-		AllowHTTP    bool              `json:"allow_http"`
+		BaseURL      string               `json:"base_url"`
+		Protocol     string               `json:"protocol"`
+		Transport    string               `json:"transport"`
+		Auth         string               `json:"auth"`
+		BillingMode  string               `json:"billing_mode"`
+		Capabilities declaresCapabilities `json:"capabilities"`
+		UpstreamHost string               `json:"upstream_host"`
+		Headers      map[string]string    `json:"headers"`
+		Timeout      string               `json:"timeout"`
+		AllowHTTP    bool                 `json:"allow_http"`
 	} `json:"backends"`
 	Aliases map[string][]struct {
 		Backend string `json:"backend"`
@@ -118,6 +176,13 @@ type LLMGatewayConfig struct {
 	// systemModel is the upstream model of the default backend, empty
 	// without one.
 	systemModel string
+	// protocols and transports are the registries the config was validated
+	// against: the process-wide built-ins, or a test's.
+	protocols  *protocolRegistry
+	transports *transportRegistry
+	// declaration is the file shape the config was parsed from, kept for
+	// revalidation.
+	declaration gatewayConfigFile
 }
 
 // LoadLLMGatewayConfig reads path, folds a repeatable JSON object into one, and
@@ -137,8 +202,16 @@ func LoadLLMGatewayConfig(path string) (*LLMGatewayConfig, error) {
 	return ParseLLMGatewayConfig(b)
 }
 
-// ParseLLMGatewayConfig parses and validates a declarative gateway config.
+// ParseLLMGatewayConfig parses and validates a declarative gateway config
+// against the process-wide protocol driver and transport registries: a backend
+// naming a protocol or transport no driver or transport answers fails closed
+// with an error naming the backend and the kind.
 func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
+	return parseLLMGatewayConfig(raw, builtinProtocols, builtinTransports)
+}
+
+// parseLLMGatewayConfig parses and validates raw against the given registries.
+func parseLLMGatewayConfig(raw []byte, protocols *protocolRegistry, transports *transportRegistry) (*LLMGatewayConfig, error) {
 	if err := rejectDuplicateKeys(raw); err != nil {
 		return nil, err
 	}
@@ -156,6 +229,9 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 		backends:    make(map[string]GatewayBackend, len(f.Backends)),
 		aliases:     make(map[string]GatewayAlias, len(f.Aliases)),
 		systemModel: strings.TrimSpace(f.System.Model),
+		protocols:   protocols,
+		transports:  transports,
+		declaration: f,
 	}
 	// system is the configuration key of the vendor-neutral default backend:
 	// it names a backend and a model, and no alias target, so the gate alone
@@ -177,7 +253,7 @@ func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
 		if err := validateGatewayName("backend", name); err != nil {
 			return nil, err
 		}
-		be, err := validateGatewayBackend(name, b.BaseURL, b.Transport, b.UpstreamHost, b.Headers, b.Timeout, b.AllowHTTP)
+		be, err := validateGatewayBackend(name, b.BaseURL, b.Protocol, b.Transport, b.Auth, b.BillingMode, b.Capabilities, b.UpstreamHost, b.Headers, b.Timeout, b.AllowHTTP, protocols, transports)
 		if err != nil {
 			return nil, err
 		}
@@ -298,6 +374,76 @@ func orTop(section string) string {
 	return section
 }
 
+// protocolKinds returns every first-class protocol kind, sorted.
+func protocolKinds() []GatewayProtocol {
+	out := []GatewayProtocol{
+		GatewayProtocolACPBridge,
+		GatewayProtocolAnthropicMessages,
+		GatewayProtocolGeminiGenerate,
+		GatewayProtocolOpenAIChat,
+		GatewayProtocolOpenAIResponses,
+	}
+	slices.Sort(out)
+	return out
+}
+
+// transportKinds returns every first-class transport kind, sorted.
+func transportKinds() []GatewayTransportKind {
+	out := []GatewayTransportKind{
+		GatewayTransportKindACPEndpoint,
+		GatewayTransportKindDirect,
+		GatewayTransportKindNono,
+		GatewayTransportKindNonoOAuth,
+	}
+	slices.Sort(out)
+	return out
+}
+
+// billingModeKinds returns every declared billing mode as a kind string.
+func billingModeKinds() []string {
+	modes := BillingModes()
+	out := make([]string, 0, len(modes))
+	for _, m := range modes {
+		out = append(out, string(m))
+	}
+	return out
+}
+
+// joinKinds renders kinds as "a", "b" or "c".
+func joinKinds[T ~string](kinds []T) string {
+	quoted := make([]string, len(kinds))
+	for i, k := range kinds {
+		quoted[i] = fmt.Sprintf("%q", string(k))
+	}
+	if len(quoted) == 1 {
+		return quoted[0]
+	}
+	return strings.Join(quoted[:len(quoted)-1], ", ") + " or " + quoted[len(quoted)-1]
+}
+
+// unregisteredProtocolError names the backend and the protocol kind no driver
+// is registered for, listing the kinds that are: the fail-closed startup error
+// of an unimplemented outward protocol.
+func unregisteredProtocolError(backend string, p GatewayProtocol, r *protocolRegistry) error {
+	registered := r.Protocols()
+	registeredText := "none"
+	if len(registered) > 0 {
+		registeredText = joinKinds(registered)
+	}
+	return fmt.Errorf("llm gateway config: backend %q declares protocol %q, which no registered protocol driver implements (registered: %s): the backend cannot be served until a driver for it is registered", backend, p, registeredText)
+}
+
+// unregisteredTransportError names the backend and the transport kind no
+// transport is registered for, listing the kinds that are.
+func unregisteredTransportError(backend string, k GatewayTransportKind, r *transportRegistry) error {
+	registered := r.Kinds()
+	registeredText := "none"
+	if len(registered) > 0 {
+		registeredText = joinKinds(registered)
+	}
+	return fmt.Errorf("llm gateway config: backend %q declares transport %q, which no registered transport implements (registered: %s): the backend cannot be served until a transport for it is registered", backend, k, registeredText)
+}
+
 func validateGatewayName(kind, name string) error {
 	if !gatewayName.MatchString(name) {
 		return fmt.Errorf("llm gateway config: %s name %q is not 1-64 lower-case letters, digits, '.', '_' or '-' starting with a letter or digit", kind, name)
@@ -305,19 +451,68 @@ func validateGatewayName(kind, name string) error {
 	return nil
 }
 
-func validateGatewayBackend(name, rawURL, transport, upstreamHost string, headers map[string]string, timeout string, allowHTTP bool) (GatewayBackend, error) {
-	be := GatewayBackend{Transport: GatewayTransportNono}
-	t := strings.TrimSpace(transport)
-	switch GatewayTransport(t) {
+// isGateLocal reports whether a transport reaches the network from the gate's
+// own host — cp-egress's dial to an internal endpoint, and an isolated ACP
+// endpoint, which its own bridge serves on the gate's network — and so may be
+// declared a plain-http internal endpoint. A proxy transport (nono, or a
+// nono-managed OAuth endpoint) is external and must be https.
+func (k GatewayTransportKind) isGateLocal() bool {
+	return k == GatewayTransportKindDirect || k == GatewayTransportKindACPEndpoint
+}
+
+func validateGatewayBackend(name, rawURL, protocol, transport, auth, billingMode string, caps declaresCapabilities, upstreamHost string, headers map[string]string, timeout string, allowHTTP bool, protocols *protocolRegistry, transports *transportRegistry) (GatewayBackend, error) {
+	be := GatewayBackend{
+		Name:          name,
+		Protocol:      GatewayProtocolOpenAIChat,
+		Transport:     GatewayTransportNono,
+		TransportKind: GatewayTransportKindNono,
+		BillingMode:   DefaultGatewayBillingMode,
+	}
+	if p := strings.TrimSpace(protocol); p != "" {
+		if !isProtocolKind(GatewayProtocol(p)) {
+			return be, fmt.Errorf("llm gateway config: backend %q has unknown protocol %q: want one of %s", name, protocol, joinKinds(protocolKinds()))
+		}
+		if _, ok := protocols.Lookup(GatewayProtocol(p)); !ok {
+			return be, unregisteredProtocolError(name, GatewayProtocol(p), protocols)
+		}
+		be.Protocol = GatewayProtocol(p)
+	}
+	// transport and auth are two spellings of one choice: a backend names
+	// exactly one of them, never two that disagree.
+	t, a := strings.TrimSpace(transport), strings.TrimSpace(auth)
+	switch {
+	case t != "" && a != "" && !strings.EqualFold(t, a):
+		return be, fmt.Errorf("llm gateway config: backend %q declares both transport %q and auth %q: declare one, or the same kind twice", name, t, a)
+	case t == "" && a != "":
+		t = a
+	}
+	switch kind := GatewayTransportKind(t); kind {
 	case "":
 		// An omitted transport is nono's: the declared default.
-	case GatewayTransportNono:
+		be.TransportKind = GatewayTransportKindNono
 		be.Transport = GatewayTransportNono
-	case GatewayTransportDirect:
-		be.Transport = GatewayTransportDirect
 	default:
-		return be, fmt.Errorf("llm gateway config: backend %q has unknown transport %q: want %q or %q", name, transport, GatewayTransportNono, GatewayTransportDirect)
+		if !isTransportKind(kind) {
+			return be, fmt.Errorf("llm gateway config: backend %q has unknown transport %q: want one of %s", name, t, joinKinds(transportKinds()))
+		}
+		if _, ok := transports.Lookup(kind); !ok {
+			return be, unregisteredTransportError(name, kind, transports)
+		}
+		be.TransportKind = kind
+		// Story 2's nono/direct backends keep their spelling; any other
+		// kind routes by its transport, never by the default.
+		be.Transport = GatewayTransport(kind)
 	}
+	switch mode := GatewayBillingMode(strings.TrimSpace(billingMode)); mode {
+	case "":
+		be.BillingMode = DefaultGatewayBillingMode
+	default:
+		if !mode.Valid() {
+			return be, fmt.Errorf("llm gateway config: backend %q has unknown billing_mode %q: want one of %s", name, billingMode, joinKinds(billingModeKinds()))
+		}
+		be.BillingMode = mode
+	}
+	be.DeclaredCapabilities = caps
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return be, fmt.Errorf("llm gateway config: backend %q base_url %q is malformed: %w", name, rawURL, err)
@@ -329,8 +524,8 @@ func validateGatewayBackend(name, rawURL, transport, upstreamHost string, header
 	case u.Scheme == "https":
 	case allowHTTP:
 		be.AllowHTTP = true
-		if be.Transport != GatewayTransportDirect {
-			return be, fmt.Errorf("llm gateway config: backend %q is a %q backend with a plain-http base_url: an external backend must be https", name, be.Transport)
+		if !be.TransportKind.isGateLocal() {
+			return be, fmt.Errorf("llm gateway config: backend %q is a %q backend with a plain-http base_url: an external backend must be https", name, be.TransportKind)
 		}
 	default:
 		return be, fmt.Errorf("llm gateway config: backend %q base_url %q is plain http: set allow_http to declare it an internal endpoint", name, rawURL)
