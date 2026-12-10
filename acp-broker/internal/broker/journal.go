@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
@@ -422,17 +423,20 @@ func (j *Journal) checkpoint(kind string) error {
 
 // recordPrompt appends the prompt blocks a driver or a human sent.
 func (j *Journal) recordPrompt(blocks []string) {
+	if j == nil {
+		return
+	}
 	var text []string
 	for _, b := range blocks {
-		if strings.TrimSpace(b) != "" {
-			text = append(text, b)
+		masked := secrets.Mask(b)
+		if strings.TrimSpace(masked) != "" {
+			text = append(text, masked)
 		}
 	}
 	if len(text) == 0 {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{"prompt": text})
-	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(text[0]), Payload: payload})
+	j.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(text[0]), Payload: promptPayload(text)})
 }
 
 // recordDecision appends the answer to a permission request the agent
@@ -443,7 +447,9 @@ func (j *Journal) recordDecision(subject string, outcome map[string]string, why 
 	if j == nil {
 		return
 	}
-	decision := outcome["outcome"]
+	subject = secrets.Mask(subject)
+	why = secrets.Mask(why)
+	decision := secrets.Mask(outcome["outcome"])
 	if decision == "" {
 		decision = "forwarded"
 	}
@@ -454,6 +460,9 @@ func (j *Journal) recordDecision(subject string, outcome map[string]string, why 
 
 // recordStop appends the end of a turn the driver or a human ran.
 func (j *Journal) recordStop(result []byte) {
+	if j == nil {
+		return
+	}
 	var res struct {
 		StopReason string `json:"stopReason"`
 		Usage      *struct {
@@ -461,7 +470,7 @@ func (j *Journal) recordStop(result []byte) {
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(result, &res)
-	stop := cmp.Or(res.StopReason, "unknown")
+	stop := secrets.Mask(cmp.Or(res.StopReason, "unknown"))
 	var tokens int64
 	if res.Usage != nil && res.Usage.Total != nil {
 		tokens = *res.Usage.Total

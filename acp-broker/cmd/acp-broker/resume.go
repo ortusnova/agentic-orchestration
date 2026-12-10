@@ -103,6 +103,7 @@ type resumeConfig struct {
 	workspace string
 
 	cert, key, ca string
+	client        *http.Client
 }
 
 // journaled reports whether a transcript store is configured.
@@ -149,8 +150,13 @@ func resumeFromFlags(f brokerFlags, workspace string) (*resumeConfig, error) {
 			return nil, fmt.Errorf("%s needs -transcript-store or -snapshot-store", lone.name)
 		}
 	}
-	if f.resumeSnapshot != "" && !snapshots.configured() {
-		return nil, errors.New("-resume-snapshot needs -snapshot-store")
+	if f.resumeSnapshot != "" {
+		if !snapshots.configured() {
+			return nil, errors.New("-resume-snapshot needs -snapshot-store")
+		}
+		if !transcripts.configured() {
+			return nil, errors.New("-resume-snapshot needs -transcript-store")
+		}
 	}
 	if !transcripts.configured() && !snapshots.configured() {
 		return nil, nil
@@ -206,24 +212,37 @@ func resumeFromFlags(f brokerFlags, workspace string) (*resumeConfig, error) {
 	if (cfg.cert == "") != (cfg.key == "") {
 		return nil, errors.New("-resume-client-cert and -resume-client-key go together")
 	}
-	if cfg.restoreRef != "" && !validSnapshotRef(cfg.restoreRef) {
-		return nil, fmt.Errorf("-resume-snapshot %q: want WORKSTREAM/SESSION/SNAPSHOT", cfg.restoreRef)
+	if cfg.transcripts.kind == storeHTTP || cfg.snapshots.kind == storeHTTP || cfg.ca != "" || cfg.cert != "" {
+		client, err := buildResumeHTTPClient(cfg.ca, cfg.cert, cfg.key)
+		if err != nil {
+			return nil, err
+		}
+		cfg.client = client
+	}
+	if cfg.restoreRef != "" {
+		parts, ok := validSnapshotRef(cfg.restoreRef)
+		if !ok {
+			return nil, fmt.Errorf("-resume-snapshot %q: want WORKSTREAM/SESSION/SNAPSHOT", cfg.restoreRef)
+		}
+		if parts[0] != cfg.workstreamID || parts[1] != cfg.sessionID {
+			return nil, fmt.Errorf("-resume-snapshot %q: outside %s/%s", cfg.restoreRef, cfg.workstreamID, cfg.sessionID)
+		}
 	}
 	return cfg, nil
 }
 
-// validSnapshotRef reports whether ref is three safe path segments.
-func validSnapshotRef(ref string) bool {
+// validSnapshotRef reports whether ref is three safe path segments and returns them.
+func validSnapshotRef(ref string) ([]string, bool) {
 	parts := strings.Split(ref, "/")
 	if len(parts) != 3 {
-		return false
+		return nil, false
 	}
 	for _, p := range parts {
 		if !safeResumeValue.MatchString(p) {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return parts, true
 }
 
 // transcriptStore returns the central transcript store, or nil when none
@@ -253,16 +272,31 @@ func (c *resumeConfig) snapshotStore() (resume.SnapshotStore, error) {
 // httpClient is the client the central stores use: mTLS when a client
 // certificate is configured, and the system's roots extended by -resume-ca.
 func (c *resumeConfig) httpClient() *http.Client {
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if c.ca != "" {
-		if pool, err := loadCertPool(c.ca); err == nil {
-			tlsCfg.RootCAs = pool
-		}
+	if c.client != nil {
+		return c.client
 	}
-	if c.cert != "" {
-		if cert, err := tls.LoadX509KeyPair(c.cert, c.key); err == nil {
-			tlsCfg.Certificates = []tls.Certificate{cert}
+	client, err := buildResumeHTTPClient(c.ca, c.cert, c.key)
+	if err != nil {
+		return &http.Client{Timeout: resume.DefaultSnapshotTimeout}
+	}
+	return client
+}
+
+func buildResumeHTTPClient(caPath, certPath, keyPath string) (*http.Client, error) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caPath != "" {
+		pool, err := loadCertPool(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("-resume-ca: %w", err)
 		}
+		tlsCfg.RootCAs = pool
+	}
+	if certPath != "" {
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("-resume-client-cert/-resume-client-key: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 	return &http.Client{
 		Timeout: resume.DefaultSnapshotTimeout,
@@ -272,7 +306,7 @@ func (c *resumeConfig) httpClient() *http.Client {
 			ResponseHeaderTimeout: 30 * time.Second,
 			DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		},
-	}
+	}, nil
 }
 
 // loadCertPool reads PEM certificates into a pool.

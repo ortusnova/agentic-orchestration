@@ -904,7 +904,7 @@ func (b *Broker) onCommand(ev event, toDriver, toAgent func([]byte)) {
 		}
 		// A steer is never refused for the session's state: it joins the
 		// queue and lands as soon as the session can take it.
-		b.cfg.Journal.record(transcript.Event{Kind: transcript.KindPrompt, Summary: clip(cmd.Text), Payload: promptPayload([]string{cmd.Text})})
+		b.cfg.Journal.recordPrompt([]string{cmd.Text})
 		b.steers = append(b.steers, cmd.Text)
 		b.deliverSteers(toAgent)
 		b.broadcast(b.stateEvent())

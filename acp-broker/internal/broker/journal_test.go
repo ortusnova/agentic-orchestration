@@ -14,6 +14,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
@@ -467,5 +468,53 @@ func TestJournal_RefusesAnIncompleteConfiguration(t *testing.T) {
 		if _, err := broker.NewJournal(t.Context(), cfg); err == nil {
 			t.Errorf("%s: NewJournal accepted %+v", name, cfg)
 		}
+	}
+}
+
+func TestJournal_MasksRegisteredSecretsInEventsAndHandoffs(t *testing.T) {
+	t.Parallel()
+
+	const secretVal = "journalMaskSecret-88f9e0a1"
+	secrets.Add("test-journal-secret", secretVal)
+
+	journal, store := testJournal(t)
+	t.Cleanup(func() { journal.Close(context.Background(), false) })
+	s := startBroker(t, broker.Config{Journal: journal})
+	initialize(t, s, false)
+
+	// Driver prompt carrying a secret, plus tool call, assistant message, and permission decision.
+	s.driver.send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+		"params": map[string]any{"sessionId": "s1", "prompt": []map[string]string{{"type": "text", "text": "use token " + secretVal}}},
+	})
+	s.agent.nextWhere(isMethod("session/prompt"))
+	s.agent.send(toolUpdate("tool_call", "call-sec", map[string]any{"title": "curl -H " + secretVal, "status": "completed"}))
+	s.agent.send(agentText("reply with " + secretVal))
+	s.agent.send(map[string]any{
+		"jsonrpc": "2.0", "id": "psec", "method": "session/request_permission",
+		"params": map[string]any{
+			"toolCall": map[string]any{"title": "run " + secretVal},
+			"options":  []map[string]string{{"optionId": "allow-once", "name": "Allow", "kind": "allow_once"}},
+		},
+	})
+	s.b.Do(broker.Command{Op: "permit", ID: "psec", Option: "allow-once"})
+	s.agent.nextWhere(func(m map[string]any) bool { return m["id"] == "psec" })
+	s.agent.send(endTurn(2))
+	s.driver.next()
+
+	got := loaded(t, store, 6)
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), secretVal) {
+		t.Fatalf("transcript leaked secret: %s", raw)
+	}
+	if !strings.Contains(string(raw), secrets.Marker) {
+		t.Fatalf("transcript did not contain redaction marker: %s", raw)
+	}
+	handoff := transcript.RenderHandoffPrompt(got, "")
+	if strings.Contains(handoff, secretVal) {
+		t.Fatalf("handoff leaked secret:\n%s", handoff)
 	}
 }
