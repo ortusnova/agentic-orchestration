@@ -56,6 +56,10 @@ type LLMMetering struct {
 	// Limits configures per-job and per-workstream soft/hard caps and
 	// runaway-loop thresholds.
 	Limits QuotaLimits
+	// Gateway, when set, is the declarative gateway config the MITM path
+	// resolves model aliases against, failing closed on any other. Nil
+	// leaves the tunnel's requests as they were.
+	Gateway *LLMGatewayConfig
 	// Now optionally overrides the clock for deterministic tests.
 	Now func() time.Time
 }
@@ -382,6 +386,14 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 	reqModel, preparedBody := prepareLLMRequest(targetHost, r.URL.Path, bodyBytes)
 	reqHash := hashPromptRequest(r.Method, r.URL.Path, bodyBytes)
 
+	// Fail closed on any undeclared alias or raw upstream model ID BEFORE
+	// dialing nono, when the gateway's aliases are configured.
+	if g.cfg.LLMGateway != nil && isGatewayModelRequest(r, bodyBytes) {
+		if _, _, ok := g.gatewayRefusal(w, r, reqModel); !ok {
+			return
+		}
+	}
+
 	// Fail-closed quota & runaway watchdog check BEFORE dialing nono.
 	if breach := g.meter.store.checkAndTrack(grant, reqHash); breach != nil {
 		end := time.Now().UTC()
@@ -535,6 +547,24 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 			slog.Int64("cache_write_tokens", parsed.usage.CacheWriteTokens),
 			slog.Float64("cost_usd", costUSD),
 		)...)
+}
+
+// gatewayModelEndpoints are the request paths that name a model the gateway
+// resolves against its aliases.
+var gatewayModelEndpoints = []string{"/chat/completions", "/responses"}
+
+// isGatewayModelRequest reports whether r is a request whose model the gateway
+// resolves: a POST to a completions or responses path with a JSON body.
+func isGatewayModelRequest(r *http.Request, body []byte) bool {
+	if r.Method != http.MethodPost || len(body) == 0 {
+		return false
+	}
+	for _, ep := range gatewayModelEndpoints {
+		if strings.HasSuffix(r.URL.Path, ep) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeBreachResponse(w http.ResponseWriter, b *Breach) {

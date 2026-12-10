@@ -1,0 +1,366 @@
+package egress
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// GatewayPath is where cp-egress serves the OpenAI-compatible model catalog of
+// its configured logical aliases, and where a worker checks the aliases exist.
+// It never lists upstream model IDs, backend URLs or vendor names.
+const GatewayPath = "/v1/llm/models"
+
+// maxGatewayConfigBytes caps the declarative gateway configuration file.
+const maxGatewayConfigBytes = 1 << 20
+
+// GatewayTransport names how a backend's requests reach it.
+type GatewayTransport string
+
+const (
+	// GatewayTransportNono sends the backend's traffic through unmodified
+	// nono, which injects the backend's credential: the default.
+	GatewayTransportNono GatewayTransport = "nono"
+	// GatewayTransportDirect sends the backend's traffic from cp-egress
+	// itself, without nono.
+	GatewayTransportDirect GatewayTransport = "direct"
+)
+
+// gatewayName is the shape a backend or alias name takes: lower-case letters,
+// digits, '.', '_' and '-' only, so a name is never a URL, a host or a model ID
+// of some vendor.
+var gatewayName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// GatewayBackend is a named upstream the gateway forwards to: an external API
+// or a local inference server. It carries no vendor assumption: only a base URL
+// and how the traffic reaches it.
+type GatewayBackend struct {
+	// BaseURL is the backend's base URL, e.g. "https://llm.internal/v1".
+	BaseURL string
+	// Transport is nono (through unmodified nono, which injects the
+	// credential) or direct (from cp-egress itself).
+	Transport GatewayTransport
+	// UpstreamHost is the host nono's CONNECT and TLS verification use when
+	// it differs from BaseURL's host, as for a name that resolves on the
+	// gate but is dialed by its own name.
+	UpstreamHost string
+}
+
+// GatewayTarget is one step of an alias's ordered resolution: the backend and
+// the upstream model ID there.
+type GatewayTarget struct {
+	// Backend names a declared backend.
+	Backend string
+	// Model is the upstream model ID the alias rewrites the request's model to.
+	Model string
+}
+
+// GatewayAlias maps a logical model alias (build, review, fast, local, ...) to
+// an ordered, non-empty list of targets. Resolution tries them in order.
+type GatewayAlias struct {
+	// Name is the logical alias the worker requests.
+	Name string
+	// Targets are the declared steps, in order.
+	Targets []GatewayTarget
+}
+
+// gatewayConfigFile is the declarative JSON shape of a gateway configuration.
+type gatewayConfigFile struct {
+	Backends map[string]struct {
+		BaseURL      string `json:"base_url"`
+		Transport    string `json:"transport"`
+		UpstreamHost string `json:"upstream_host"`
+	} `json:"backends"`
+	Aliases map[string][]struct {
+		Backend string `json:"backend"`
+		Model   string `json:"model"`
+	} `json:"aliases"`
+}
+
+// LLMGatewayConfig is a loaded and validated declarative gateway configuration:
+// named upstream backends and the logical aliases that map onto them.
+type LLMGatewayConfig struct {
+	backends map[string]GatewayBackend
+	aliases  map[string]GatewayAlias
+}
+
+// LoadLLMGatewayConfig reads path, folds a repeatable JSON object into one, and
+// validates it. An empty path loads nothing (nil, nil): cp-egress behaves as
+// without the flag.
+func LoadLLMGatewayConfig(path string) (*LLMGatewayConfig, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path) // #nosec G304 -- the configuration names the file
+	if err != nil {
+		return nil, fmt.Errorf("llm gateway config: %w", err)
+	}
+	if len(b) > maxGatewayConfigBytes {
+		return nil, fmt.Errorf("llm gateway config: %s is larger than %d bytes", path, maxGatewayConfigBytes)
+	}
+	return ParseLLMGatewayConfig(b)
+}
+
+// ParseLLMGatewayConfig parses and validates a declarative gateway config.
+func ParseLLMGatewayConfig(raw []byte) (*LLMGatewayConfig, error) {
+	if err := rejectDuplicateKeys(raw); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var f gatewayConfigFile
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("llm gateway config: not the JSON object it wants: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("llm gateway config: want one JSON object and nothing after it")
+	}
+
+	cfg := &LLMGatewayConfig{
+		backends: make(map[string]GatewayBackend, len(f.Backends)),
+		aliases:  make(map[string]GatewayAlias, len(f.Aliases)),
+	}
+	for name, b := range f.Backends {
+		if err := validateGatewayName("backend", name); err != nil {
+			return nil, err
+		}
+		be, err := validateGatewayBackend(name, b.BaseURL, b.Transport, b.UpstreamHost)
+		if err != nil {
+			return nil, err
+		}
+		cfg.backends[name] = be
+	}
+	for name, steps := range f.Aliases {
+		if err := validateGatewayName("alias", name); err != nil {
+			return nil, err
+		}
+		if len(steps) == 0 {
+			return nil, fmt.Errorf("llm gateway config: alias %q has no targets", name)
+		}
+		alias := GatewayAlias{Name: name, Targets: make([]GatewayTarget, 0, len(steps))}
+		for i, s := range steps {
+			backend := strings.TrimSpace(s.Backend)
+			if backend == "" {
+				return nil, fmt.Errorf("llm gateway config: alias %q target %d names no backend", name, i+1)
+			}
+			if _, ok := cfg.backends[backend]; !ok {
+				return nil, fmt.Errorf("llm gateway config: alias %q target %d references undefined backend %q", name, i+1, backend)
+			}
+			model := strings.TrimSpace(s.Model)
+			if model == "" {
+				return nil, fmt.Errorf("llm gateway config: alias %q target %d names no model", name, i+1)
+			}
+			alias.Targets = append(alias.Targets, GatewayTarget{Backend: backend, Model: model})
+		}
+		cfg.aliases[name] = alias
+	}
+	return cfg, nil
+}
+
+// rejectDuplicateKeys reports a config that names the same key twice in the top
+// object, backends or aliases: encoding/json would silently keep the last, and
+// a name declared twice is ambiguous. Targets are a list, so their keys repeat.
+func rejectDuplicateKeys(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		// The typed decoder reports the malformed JSON with its own message.
+		return nil
+	}
+	if err := checkDuplicateKeys(raw, ""); err != nil {
+		return err
+	}
+	for _, section := range []string{"backends", "aliases"} {
+		body, ok := top[section]
+		if !ok || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+			continue
+		}
+		if err := checkDuplicateKeys(body, section); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkDuplicateKeys(body []byte, section string) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, _ := keyTok.(string)
+		if seen[key] {
+			return fmt.Errorf("llm gateway config: duplicate key %q in %s", key, orTop(section))
+		}
+		seen[key] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+func orTop(section string) string {
+	if section == "" {
+		return "the config"
+	}
+	return section
+}
+
+func validateGatewayName(kind, name string) error {
+	if !gatewayName.MatchString(name) {
+		return fmt.Errorf("llm gateway config: %s name %q is not 1-64 lower-case letters, digits, '.', '_' or '-' starting with a letter or digit", kind, name)
+	}
+	return nil
+}
+
+func validateGatewayBackend(name, rawURL, transport, upstreamHost string) (GatewayBackend, error) {
+	be := GatewayBackend{Transport: GatewayTransportNono}
+	t := strings.TrimSpace(transport)
+	switch GatewayTransport(t) {
+	case "":
+		// An omitted transport is nono's: the declared default.
+	case GatewayTransportNono:
+		be.Transport = GatewayTransportNono
+	case GatewayTransportDirect:
+		be.Transport = GatewayTransportDirect
+	default:
+		return be, fmt.Errorf("llm gateway config: backend %q has unknown transport %q: want %q or %q", name, transport, GatewayTransportNono, GatewayTransportDirect)
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return be, fmt.Errorf("llm gateway config: backend %q base_url %q is malformed: %w", name, rawURL, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return be, fmt.Errorf("llm gateway config: backend %q base_url %q is not an http(s) URL without user information, query or fragment", name, rawURL)
+	}
+	if u.Hostname() == "" {
+		return be, fmt.Errorf("llm gateway config: backend %q base_url %q names no host", name, rawURL)
+	}
+	be.BaseURL = strings.TrimRight(u.String(), "/")
+	if strings.TrimSpace(upstreamHost) != "" {
+		h := strings.TrimSpace(upstreamHost)
+		if strings.ContainsAny(h, "/@?# ") {
+			return be, fmt.Errorf("llm gateway config: backend %q upstream_host %q is not a host or host:port", name, upstreamHost)
+		}
+		if host, port, err := net.SplitHostPort(h); err == nil {
+			if host == "" || port == "" {
+				return be, fmt.Errorf("llm gateway config: backend %q upstream_host %q is not a host or host:port", name, upstreamHost)
+			}
+		}
+		be.UpstreamHost = h
+	}
+	return be, nil
+}
+
+// Lookup returns the declared backend named name.
+func (c *LLMGatewayConfig) Lookup(name string) (GatewayBackend, bool) {
+	if c == nil {
+		return GatewayBackend{}, false
+	}
+	be, ok := c.backends[name]
+	return be, ok
+}
+
+// Aliases returns the declared aliases in lexicographic order: the model
+// catalog's deterministic order.
+func (c *LLMGatewayConfig) Aliases() []GatewayAlias {
+	if c == nil {
+		return nil
+	}
+	out := make([]GatewayAlias, 0, len(c.aliases))
+	for _, a := range c.aliases {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Alias returns the declared alias named name.
+func (c *LLMGatewayConfig) Alias(name string) (GatewayAlias, bool) {
+	if c == nil {
+		return GatewayAlias{}, false
+	}
+	a, ok := c.aliases[name]
+	return a, ok
+}
+
+// Resolve maps a requested model to its alias's first target, failing closed
+// with a *GatewayError on any undeclared alias or raw upstream model ID, before
+// any upstream or nono is dialed.
+func (c *LLMGatewayConfig) Resolve(model string) (GatewayAlias, GatewayTarget, error) {
+	a, ok := c.Alias(model)
+	if !ok || len(a.Targets) == 0 {
+		return GatewayAlias{}, GatewayTarget{}, &GatewayError{
+			Status: http.StatusBadRequest,
+			Type:   "invalid_request_error",
+			Code:   "model_not_found",
+			Message: fmt.Sprintf("the model %q is not a configured alias: the gateway serves "+
+				"only its configured aliases (%s)", model, strings.Join(c.aliasNames(), ", ")),
+		}
+	}
+	return a, a.Targets[0], nil
+}
+
+func (c *LLMGatewayConfig) aliasNames() []string {
+	if c == nil || len(c.aliases) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.aliases))
+	for name := range c.aliases {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// GatewayError is a gateway refusal in the shape of an OpenAI error: cp-egress
+// answers it as HTTP status with an {"error": {...}} body and dials nothing.
+type GatewayError struct {
+	// Status is the HTTP status: 400 for an unknown alias.
+	Status int
+	// Type, Code and Message are the OpenAI error fields.
+	Type    string
+	Code    string
+	Message string
+}
+
+func (e *GatewayError) Error() string { return e.Message }
+
+// gatewayModelList is the OpenAI-compatible GET /v1/llm/models body.
+type gatewayModelList struct {
+	Object string               `json:"object"`
+	Data   []gatewayModelRecord `json:"data"`
+}
+
+type gatewayModelRecord struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	OwnedBy string `json:"owned_by"`
+}
+
+// gatewayModels returns the model catalog of the configured aliases only, in
+// deterministic sorted order, naming no upstream URL, host or vendor.
+func (c *LLMGatewayConfig) gatewayModels() gatewayModelList {
+	list := gatewayModelList{Object: "list", Data: []gatewayModelRecord{}}
+	for _, a := range c.Aliases() {
+		list.Data = append(list.Data, gatewayModelRecord{ID: a.Name, Object: "model", OwnedBy: "control-plane"})
+	}
+	return list
+}

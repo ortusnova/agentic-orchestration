@@ -74,6 +74,8 @@ func run() error {
 	flag.Int64Var(&llm.Limits.WorkstreamMaxTokens, "llm-workstream-max-tokens", 0, "hard per-workstream LLM token ceiling (0: unlimited)")
 	flag.IntVar(&llm.Limits.MaxRequestsPerMin, "llm-max-rpm", 0, "sliding-window max LLM requests per minute per job (0: disabled)")
 	flag.IntVar(&llm.Limits.MaxIdenticalLoops, "llm-max-identical-loops", 0, "max consecutive identical LLM requests or errors per job (0: disabled)")
+	var gatewayConfig string
+	flag.StringVar(&gatewayConfig, "llm-gateway-config", "", "optional declarative JSON LLM gateway config of model aliases and backends; empty: no gateway catalog")
 	flag.Parse()
 	if lp.Nono != "" || lp.JobsFile != "" {
 		cfg.LiveProof = &lp
@@ -98,6 +100,11 @@ func run() error {
 		}
 		cfg.LLMMetering = &llm
 	}
+	gateway, err := egress.LoadLLMGatewayConfig(gatewayConfig)
+	if err != nil {
+		return err
+	}
+	cfg.LLMGateway = gateway
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g, err := egress.New(cfg, log)
 	if err != nil {
