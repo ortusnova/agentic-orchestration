@@ -29,7 +29,7 @@ import (
 
 // Event is one thing the fake saw.
 type Event struct {
-	Kind    string // checkin, poll, heartbeat, report, seed, bundle, usage, stdio, egress, mcp
+	Kind    string // checkin, poll, heartbeat, report, seed, bundle, usage, stdio, egress, mcp, llm
 	Job     string
 	Attempt int
 	Status  int
@@ -47,6 +47,12 @@ type Job struct {
 	// agent-platform/job-egress-policy. Run.Egress, when set, is served
 	// as it is instead, such as a malformed policy.
 	Egress *protocol.Egress
+	// IncludeLLM adds the optional llm flow to this job's offer and serves
+	// /v1/llm/* with its scoped token.
+	IncludeLLM bool
+	// LLMHandler optionally overrides the default /v1/llm/* responses once
+	// the llm flow token and protocol header have been verified.
+	LLMHandler http.HandlerFunc
 	// Seed is the bundle served at the run's seed path.
 	Seed []byte
 	// StdioInput is sent to the agent, one message each, once the
@@ -408,6 +414,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.workerAPI(w, r)
 	case strings.HasPrefix(r.URL.Path, "/flows/"):
 		f.flow(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/llm/"):
+		f.llm(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -557,6 +565,24 @@ type wireOffer struct {
 	Flows map[string]map[string]string `json:"flows"`
 }
 
+func (f *Fake) issueFlows(j Job) (map[string]string, map[string]map[string]string) {
+	toks := map[string]string{}
+	flowsOut := map[string]map[string]string{}
+	for _, name := range protocol.Flows {
+		toks[name] = newToken()
+		u := f.Server.URL + "/flows/" + name
+		if name == protocol.FlowEgress {
+			u = f.Server.URL
+		}
+		flowsOut[name] = map[string]string{"url": u, "token": toks[name]}
+	}
+	if j.IncludeLLM {
+		toks[protocol.FlowLLM] = newToken()
+		flowsOut[protocol.FlowLLM] = map[string]string{"url": f.Server.URL + "/v1/llm", "token": toks[protocol.FlowLLM]}
+	}
+	return toks, flowsOut
+}
+
 func (f *Fake) poll(w http.ResponseWriter, id string) {
 	f.mu.Lock()
 	if _, ok := f.workers[id]; !ok {
@@ -575,16 +601,7 @@ func (f *Fake) poll(w http.ResponseWriter, id string) {
 	f.pending = f.pending[1:]
 	k := key(j.ID, j.Attempt)
 	f.jobs[k] = j
-	toks := map[string]string{}
-	flowsOut := map[string]map[string]string{}
-	for _, name := range protocol.Flows {
-		toks[name] = newToken()
-		u := f.Server.URL + "/flows/" + name
-		if name == protocol.FlowEgress {
-			u = f.Server.URL
-		}
-		flowsOut[name] = map[string]string{"url": u, "token": toks[name]}
-	}
+	toks, flowsOut := f.issueFlows(j)
 	f.tokens[k] = toks
 	exp := time.Now().Add(time.Duration(f.LeaseMS) * time.Millisecond)
 	f.leases[k] = &lease{worker: id, expires: exp}
@@ -703,16 +720,7 @@ func (f *Fake) resume(w http.ResponseWriter, id, job string, attempt int) {
 	}
 	l.expires = time.Now().Add(time.Duration(f.LeaseMS) * time.Millisecond)
 	j := f.jobs[k]
-	toks := map[string]string{}
-	flowsOut := map[string]map[string]string{}
-	for _, name := range protocol.Flows {
-		toks[name] = newToken()
-		u := f.Server.URL + "/flows/" + name
-		if name == protocol.FlowEgress {
-			u = f.Server.URL
-		}
-		flowsOut[name] = map[string]string{"url": u, "token": toks[name]}
-	}
+	toks, flowsOut := f.issueFlows(j)
 	f.tokens[k] = toks
 	exp := l.expires
 	f.mu.Unlock()
@@ -1102,6 +1110,79 @@ func (f *Fake) egress(w http.ResponseWriter, r *http.Request) {
 		if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(resp), resp); err != nil {
 			return
 		}
+	}
+}
+
+// llm serves /v1/llm/* for jobs offering the llm flow, admitting only
+// the attempt's scoped llm flow token and recording each call.
+func (f *Fake) llm(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get(protocol.ProtocolHeader) != "1" {
+		problem(w, http.StatusBadRequest, "unsupported_protocol", "send "+protocol.ProtocolHeader+": 1")
+		f.record(Event{Kind: "bad-protocol", Status: http.StatusBadRequest})
+		return
+	}
+	job, attempt, ok := f.tokenJob(protocol.FlowLLM, r.Header.Get("Authorization"))
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-job"`)
+		problem(w, http.StatusUnauthorized, "invalid_token", "the request carries no live llm token of this job's attempt")
+		f.record(Event{Kind: "llm", Status: http.StatusUnauthorized})
+		return
+	}
+	k := key(job, attempt)
+	f.mu.Lock()
+	l := f.leases[k]
+	gone := l != nil && l.gone
+	j := f.jobs[k]
+	f.mu.Unlock()
+	if gone {
+		problem(w, http.StatusGone, "job_gone", "the job's attempt has ended; release its machine")
+		f.record(Event{Kind: "llm", Job: job, Attempt: attempt, Status: http.StatusGone})
+		return
+	}
+	b, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	f.record(Event{Kind: "llm", Job: job, Attempt: attempt, Status: http.StatusOK, Body: append([]byte(r.Method+" "+r.URL.Path+"\n"), b...)})
+	if j.LLMHandler != nil {
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		j.LLMHandler(w, r)
+		return
+	}
+	switch r.URL.Path {
+	case "/v1/llm/models":
+		reply(w, http.StatusOK, map[string]any{
+			"object": "list",
+			"data": []map[string]any{
+				{"id": "build", "object": "model", "owned_by": "control-plane"},
+				{"id": "fast", "object": "model", "owned_by": "control-plane"},
+				{"id": "local", "object": "model", "owned_by": "control-plane"},
+				{"id": "review", "object": "model", "owned_by": "control-plane"},
+			},
+		})
+	case "/v1/llm/chat/completions":
+		var req struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		_ = json.Unmarshal(b, &req)
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"c-1\",\"model\":%q,\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n", req.Model)
+			if fl != nil {
+				fl.Flush()
+			}
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"c-1\",\"model\":%q,\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n", req.Model)
+			return
+		}
+		reply(w, http.StatusOK, map[string]any{
+			"id":      "c-1",
+			"model":   req.Model,
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]int{"prompt_tokens": 3, "completion_tokens": 2},
+		})
+	case "/v1/llm/responses":
+		reply(w, http.StatusOK, map[string]any{"id": "resp-1", "usage": map[string]int{"input_tokens": 3, "output_tokens": 2}})
+	default:
+		http.NotFound(w, r)
 	}
 }
 

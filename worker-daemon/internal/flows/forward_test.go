@@ -2,8 +2,17 @@ package flows
 
 import (
 	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -386,5 +395,384 @@ func TestMCPCallFromAGuestThatHalfCloses(t *testing.T) {
 	got := halfClosed(t, &MCP{Job: j}, "POST / HTTP/1.1\r\nHost: mcp\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", release)
 	if !strings.HasPrefix(got, "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(got, "ok /mcp/jobs/ONS-7/attempts/2/ {}") {
 		t.Errorf("the guest got %q, want the mcp flow's answer", got)
+	}
+}
+
+func baseRequiredFlows() map[string]protocol.FlowAccess {
+	return map[string]protocol.FlowAccess{
+		protocol.FlowStdio:   {URL: "wss://edge/stdio"},
+		protocol.FlowEgress:  {URL: "https://egress:3128"},
+		protocol.FlowMCP:     {URL: "https://edge/mcp"},
+		protocol.FlowBundles: {URL: "https://edge/bundles"},
+		protocol.FlowUsage:   {URL: "https://edge/usage"},
+	}
+}
+
+func newTestMTLS(t *testing.T, h http.Handler) (*httptest.Server, *tls.Config) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(serial int64, cn string, usage x509.ExtKeyUsage) tls.Certificate {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kder, _ := x509.MarshalECPrivateKey(k)
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder})
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pair
+	}
+	srvCert := issue(2, "pomerium", x509.ExtKeyUsageServerAuth)
+	cliCert := issue(3, "taichi", x509.ExtKeyUsageClientAuth)
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+
+	srv := httptest.NewUnstartedServer(h)
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pool,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	clientTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cliCert},
+		RootCAs:      pool,
+	}
+	return srv, clientTLS
+}
+
+func TestNewOptionalLLMFlow(t *testing.T) {
+	o := &protocol.Offer{Job: protocol.Job{ID: "ONS-9", Attempt: 1}, Flows: baseRequiredFlows()}
+	j, err := New(o, http.DefaultClient, nil)
+	if err != nil {
+		t.Fatalf("offer without llm flow failed: %v", err)
+	}
+	if j.HasLLM() {
+		t.Fatal("HasLLM = true when offer omits llm flow")
+	}
+
+	o.Flows[protocol.FlowLLM] = protocol.FlowAccess{URL: "https://cp.example.org/v1/llm", Token: secret.New("llm-tok")}
+	j, err = New(o, http.DefaultClient, nil)
+	if err != nil {
+		t.Fatalf("offer with valid llm flow failed: %v", err)
+	}
+	if !j.HasLLM() {
+		t.Fatal("HasLLM = false when offer declares llm flow")
+	}
+
+	for _, bad := range []string{"", "ftp://cp.example.org/v1/llm", "https://user:pass@cp.example.org/v1/llm", "/v1/llm"} {
+		oBad := &protocol.Offer{Job: protocol.Job{ID: "ONS-9", Attempt: 1}, Flows: baseRequiredFlows()}
+		oBad.Flows[protocol.FlowLLM] = protocol.FlowAccess{URL: bad}
+		if _, err := New(oBad, http.DefaultClient, nil); err == nil {
+			t.Errorf("bad llm URL %q was accepted", bad)
+		}
+	}
+}
+
+func TestLLMUpstreamURLMapping(t *testing.T) {
+	cases := []struct {
+		base     string
+		endpoint string
+		rawQuery string
+		want     string
+	}{
+		{"https://cp.example.org:8443", "/models", "", "https://cp.example.org:8443/v1/llm/models"},
+		{"https://cp.example.org:8443/", "/chat/completions", "", "https://cp.example.org:8443/v1/llm/chat/completions"},
+		{"https://cp.example.org:8443/v1", "/responses", "a=1", "https://cp.example.org:8443/v1/llm/responses?a=1"},
+		{"https://cp.example.org:8443/v1/llm", "/chat/completions", "", "https://cp.example.org:8443/v1/llm/chat/completions"},
+		{"https://cp.example.org:8443/v1/llm/", "/models", "", "https://cp.example.org:8443/v1/llm/models"},
+		{"https://cp.example.org:8443/llm", "/chat/completions", "", "https://cp.example.org:8443/llm/chat/completions"},
+		{"https://cp.example.org:8443/prefix", "/models", "", "https://cp.example.org:8443/prefix/v1/llm/models"},
+	}
+	for _, tc := range cases {
+		u, err := url.Parse(tc.base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := llmUpstreamURL(u, tc.endpoint, tc.rawQuery).String()
+		if got != tc.want {
+			t.Errorf("llmUpstreamURL(%q, %q) = %q, want %q", tc.base, tc.endpoint, got, tc.want)
+		}
+	}
+}
+
+func TestLLMForwarderMTLSHeadersAndStreaming(t *testing.T) {
+	type seenReq struct {
+		Method  string
+		URI     string
+		Headers http.Header
+		PeerCN  string
+		Body    string
+	}
+	seen := make(chan seenReq, 8)
+	releaseSSE := make(chan struct{})
+
+	const wantCN = "taichi"
+	up, clientTLS := newTestMTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		peerCN := ""
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			peerCN = r.TLS.PeerCertificates[0].Subject.CommonName
+		}
+		seen <- seenReq{Method: r.Method, URI: r.URL.RequestURI(), Headers: r.Header.Clone(), PeerCN: peerCN, Body: string(body)}
+
+		switch r.URL.Path {
+		case "/v1/llm/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"build","object":"model","owned_by":"control-plane"}]}`)
+		case "/v1/llm/chat/completions":
+			var req struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.Unmarshal(body, &req)
+			if req.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl := w.(http.Flusher)
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"he\"}}]}\n\n")
+				fl.Flush()
+				<-releaseSSE
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"llo\"}}]}\n\ndata: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"hi"}}]}`)
+		case "/v1/llm/responses":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp-1","output_text":"ok"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS}}
+	flowsMap := baseRequiredFlows()
+	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: up.URL + "/v1/llm/", Token: secret.New("llm-scoped-secret-token")}
+	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-10", Attempt: 3}, Flows: flowsMap}, client, clientTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	llmFwd := &LLM{Job: j}
+	fwd := httptest.NewServer(llmFwd)
+	defer fwd.Close()
+
+	// 1. /v1/models + verify guest dummy credentials and forged headers are stripped.
+	req, _ := http.NewRequest(http.MethodGet, fwd.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer guest-dummy-bearer")
+	req.Header.Set("X-Api-Key", "guest-x-api-key")
+	req.Header.Set("Api-Key", "guest-api-key")
+	req.Header.Set("X-Goog-Api-Key", "guest-goog-key")
+	req.Header.Set("Cookie", "session=forged")
+	req.Header.Set(protocol.DefaultIdentityHeader, "forged-worker")
+	req.Header.Set("X-Pomerium-Jwt", "forged-jwt")
+	req.Header.Set(protocol.JobHeader, "FORGED-JOB")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"id":"build"`) {
+		t.Fatalf("/v1/models = %d %s", resp.StatusCode, b)
+	}
+	got := <-seen
+	if got.PeerCN != wantCN || got.URI != "/v1/llm/models" {
+		t.Fatalf("upstream saw peer=%q uri=%q", got.PeerCN, got.URI)
+	}
+	if got.Headers.Get("Authorization") != "Bearer llm-scoped-secret-token" {
+		t.Errorf("upstream Authorization = %q", got.Headers.Get("Authorization"))
+	}
+	if got.Headers.Get(protocol.ProtocolHeader) != "1" || got.Headers.Get(protocol.JobHeader) != "ONS-10" {
+		t.Errorf("upstream protocol=%q job=%q", got.Headers.Get(protocol.ProtocolHeader), got.Headers.Get(protocol.JobHeader))
+	}
+	for _, h := range []string{"X-Api-Key", "Api-Key", "X-Goog-Api-Key", "Cookie", protocol.DefaultIdentityHeader, "X-Pomerium-Jwt"} {
+		if v := got.Headers.Get(h); v != "" {
+			t.Errorf("forged guest header %s=%q leaked upstream", h, v)
+		}
+	}
+
+	// 2. Non-streaming /v1/chat/completions.
+	resp, err = http.Post(fwd.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"build","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"chatcmpl-1"`) {
+		t.Fatalf("non-stream chat = %d %s", resp.StatusCode, b)
+	}
+	if got := <-seen; got.URI != "/v1/llm/chat/completions" {
+		t.Errorf("chat URI = %q", got.URI)
+	}
+
+	// 3. Streaming SSE /v1/chat/completions flushes first chunk immediately (FlushInterval: -1).
+	sseResp, err := http.Post(fwd.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	<-seen
+	br := bufio.NewReader(sseResp.Body)
+	firstLineCh := make(chan string, 1)
+	go func() {
+		line, _ := br.ReadString('\n')
+		firstLineCh <- line
+	}()
+	select {
+	case line := <-firstLineCh:
+		if !strings.Contains(line, `"he"`) {
+			t.Errorf("first SSE line = %q, want first chunk before release", line)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseSSE)
+		t.Fatal("first SSE chunk did not stream before upstream completed")
+	}
+	close(releaseSSE)
+	rest, _ := io.ReadAll(br)
+	if !strings.Contains(string(rest), "[DONE]") {
+		t.Errorf("SSE tail = %q, want [DONE]", rest)
+	}
+
+	// 4. /v1/responses.
+	resp, err = http.Post(fwd.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"build","input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"resp-1"`) {
+		t.Fatalf("/v1/responses = %d %s", resp.StatusCode, b)
+	}
+	if got := <-seen; got.URI != "/v1/llm/responses" {
+		t.Errorf("responses URI = %q", got.URI)
+	}
+
+	if llmFwd.Requests() != 4 {
+		t.Errorf("Requests() = %d, want 4", llmFwd.Requests())
+	}
+}
+
+func TestLLMRejectsUnknownPathsWithoutDialingUpstream(t *testing.T) {
+	dialed := false
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dialed = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	flowsMap := baseRequiredFlows()
+	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: up.URL + "/v1/llm", Token: secret.New("llm-tok")}
+	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-11", Attempt: 1}, Flows: flowsMap}, http.DefaultClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	llmFwd := &LLM{Job: j}
+	fwd := httptest.NewServer(llmFwd)
+	defer fwd.Close()
+
+	for _, bad := range []string{"/v1/embeddings", "/api/v1/workers/poll", "/v1/models/extra", "/v1/../api/v1/workers/poll", "/"} {
+		resp, err := http.Get(fwd.URL + bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(b), "invalid_request_error") {
+			t.Errorf("GET %s = %d %s, want 404 JSON error", bad, resp.StatusCode, b)
+		}
+	}
+	if dialed || llmFwd.Requests() != 0 {
+		t.Errorf("unexpected upstream dial=%v requests=%d", dialed, llmFwd.Requests())
+	}
+}
+
+func TestLLMSanitizedErrorNeverLeaksUpstreamURLOrToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadURL := "http://" + ln.Addr().String() + "/secret-upstream-prefix/v1/llm"
+	_ = ln.Close()
+
+	const tok = "secret-llm-flow-token-never-in-guest"
+	flowsMap := baseRequiredFlows()
+	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: deadURL, Token: secret.New(tok)}
+	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-12", Attempt: 1}, Flows: flowsMap}, &http.Client{Transport: &http.Transport{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwd := httptest.NewServer(&LLM{Job: j})
+	defer fwd.Close()
+
+	resp, err := http.Get(fwd.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	body := string(b)
+	for _, secretStr := range []string{tok, deadURL, ln.Addr().String(), "secret-upstream-prefix"} {
+		if strings.Contains(body, secretStr) {
+			t.Errorf("guest error body leaked %q: %s", secretStr, body)
+		}
+	}
+	if !strings.Contains(body, "llm_upstream_unavailable") {
+		t.Errorf("error body = %s, want OpenAI-compatible JSON error", body)
+	}
+}
+
+func TestLLMCallFromAGuestThatHalfCloses(t *testing.T) {
+	up, release := heldUpstream(t, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_, _ = io.WriteString(w, "ok "+r.URL.Path+" "+string(b))
+	}))
+	flowsMap := baseRequiredFlows()
+	flowsMap[protocol.FlowLLM] = protocol.FlowAccess{URL: up.URL + "/v1/llm", Token: secret.New("llm-tok")}
+	j, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-7", Attempt: 2}, Flows: flowsMap}, &http.Client{Transport: &http.Transport{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := halfClosed(t, &LLM{Job: j}, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", release)
+	if !strings.HasPrefix(got, "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(got, "ok /v1/llm/chat/completions {}") {
+		t.Errorf("the guest got %q, want the llm flow's answer", got)
 	}
 }

@@ -28,14 +28,19 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	// Flow is the job-token flow the gate admits.
+	// Flow is the job-token flow the gate admits for CONNECT tunnels.
 	Flow = "egress"
+
+	// GatewayFlow is the job-token flow the OpenAI-compatible gateway admits
+	// alongside Flow.
+	GatewayFlow = "llm"
 
 	// DefaultIdentityHeader is Sortie's default worker.identity_header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
@@ -373,6 +378,16 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // An error means Sortie could not answer, as while it restarts: nothing
 // is admitted, but the token is not refused either.
 func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
+	return g.admitFlow(ctx, token, Flow)
+}
+
+// admitGateway asks Sortie what token grants for /v1/llm/* gateway calls,
+// admitting scoped llm flow tokens as well as egress flow tokens.
+func (g *Gate) admitGateway(ctx context.Context, token string) (Grant, bool, error) {
+	return g.admitFlow(ctx, token, GatewayFlow, Flow)
+}
+
+func (g *Gate) admitFlow(ctx context.Context, token string, allowed ...string) (Grant, bool, error) {
 	if token == "" {
 		return Grant{}, false, nil
 	}
@@ -381,7 +396,7 @@ func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
 		g.log.Warn("introspection failed", slog.String("error", err.Error()))
 		return Grant{}, false, err
 	}
-	if grant == nil || grant.Flow != Flow {
+	if grant == nil || !slices.Contains(allowed, grant.Flow) {
 		return Grant{}, false, nil
 	}
 	return *grant, true, nil

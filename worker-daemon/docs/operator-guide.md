@@ -195,16 +195,19 @@ lease every `heartbeat_ms`, and reports each attempt once. Every request
 carries `X-Sortie-Worker-Protocol: 1`. For an offer whose `run.backend` is
 `smolvm`:
 
-1. It serves the job's two forwarders on Unix sockets in the job's
-   directory: **egress**, an HTTP proxy, and **mcp**, the tool server.
+1. It serves the job's forwarders on Unix sockets in the job's
+   directory: **egress**, an HTTP proxy, **mcp**, the tool server, and,
+   when the offer declares an `llm` flow, **llm**, an OpenAI-compatible
+   gateway forwarder.
 2. It fetches the workspace seed from `{bundles}{run.seed_path}`, which
    is `/jobs/{job}/attempts/{attempt}/seed`.
 3. It creates the machine `<machine_prefix><job>-<attempt>` (`wd-<job>-<attempt>` by default) from the image's pack, with
    the job's CPUs, memory and disk, the job's `share` directory at
-   `/run/worker`, the two sockets mounted with `--mount-socket`, and the
+   `/run/worker`, the sockets mounted with `--mount-socket`, and the
    image's host inputs, if this host configures any. It gives no
    credential binding. `socat` in the guest serves the sockets on guest
-   loopback, `127.0.0.1:47801` (egress) and `127.0.0.1:47802` (mcp). When
+   loopback, `127.0.0.1:47801` (egress), `127.0.0.1:47802` (mcp), and,
+   when the `llm` flow is declared, `127.0.0.1:47803` (llm). When
    the offer has no `run.egress`, the machine gets no network flag or
    allowlist, so smolvm gives it no network and the forwards are its only
    way out. When it has one, the machine also gets the network of
@@ -219,8 +222,11 @@ carries `X-Sortie-Worker-Protocol: 1`. For an offer whose `run.backend` is
 5. It runs `run.command` with `run.args` in `/workspace`, with `run.env`
    plus `HTTPS_PROXY`/`HTTP_PROXY` (and lower-case forms) at the egress
    forwarder, `NO_PROXY=127.0.0.1,localhost` (and `no_proxy`), followed by
-   the hosts the machine's network allows directly, and `WORKER_MCP_URL` at the
-   mcp forwarder. The agent's standard input, output and error travel on
+   the hosts the machine's network allows directly, `WORKER_MCP_URL` at the
+   mcp forwarder, and (when the `llm` flow is declared) `WORKER_LLM_URL` at
+   `http://127.0.0.1:47803/v1`, stripping guest dummy auth headers and
+   injecting the `llm` flow token host-side. The agent's standard input,
+   output and error travel on
    the `stdio` flow; its standard error also goes to the daemon's log when
    it fails. When the control plane closes the agent's input (Sortie does
    when it stops the session), the agent's standard input closes.

@@ -155,4 +155,43 @@ check "a Claude Code run leaves no earlier run's usage file" test ! -e "$usage"
 echo '{"input_tokens": 1}' > "$usage"
 env -i HOME="$fake/home" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build sh "$KIT/pack/agent-acp" --which > /dev/null
 check "agent-acp --which, which agent-usage runs, leaves the usage file" test -e "$usage"
+
+# --- Provider-blind WORKER_LLM_URL gateway mode (zero provider env vars) ----
+rm -f "$fake/acp-env" "$fake/imported" "$fake/logout" "$fake/import-config"
+echo '{"input_tokens": 1}' > "$usage"
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build \
+  WORKER_LLM_URL=http://127.0.0.1:47803/v1 \
+  OPENAI_API_KEY=stale-oai ANTHROPIC_API_KEY=stale-ant DEEPINFRA_API_KEY=stale-di CLAUDE_CODE_OAUTH_TOKEN=stale-oauth \
+  sh "$KIT/pack/agent-acp" 2> /dev/null
+
+check "gateway: defaults model to logical alias build and disables remote model fetches" \
+  python3 -c 'import json, sys
+c = json.load(open(sys.argv[1]))
+assert c["model"] == "llm/build", c
+assert c.get("plugins") == [], c
+p = c["providers"]["llm"]
+assert p["settings"]["baseURL"] == "http://127.0.0.1:47803/v1", p
+assert p["env"] == [], p
+for alias in ("build", "review", "fast", "local"):
+    assert p["models"][alias]["modelID"] == alias, p
+    assert p["models"][alias]["capabilities"]["tools"] is True, p' "$fake/import-config"
+check "gateway: OPENCODE_DISABLE_MODELS_FETCH=1 and OPENCODE_DISABLE_AUTOUPDATE=1 are set" \
+  sh -c "grep -qx 'OPENCODE_DISABLE_MODELS_FETCH=1' '$fake/acp-env' && grep -qx 'OPENCODE_DISABLE_AUTOUPDATE=1' '$fake/acp-env'"
+check "gateway: strips all provider API keys and OAuth tokens from opencode acp env" \
+  sh -c "! grep -qE '^(OPENAI_API_KEY|ANTHROPIC_API_KEY|DEEPINFRA_API_KEY|LLM_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)=' '$fake/acp-env'"
+check "gateway: imports non-secret gateway placeholder into standalone auth store" \
+  python3 -c 'import json, sys
+c = json.load(open(sys.argv[1]))
+assert len(c) == 1 and c[0]["integrationID"] == "llm" and c[0]["value"] == {"type": "key", "key": "gateway-placeholder"}, c' \
+  "$fake/imported"
+
+# Custom logical alias (review) via --model alongside WORKER_LLM_URL
+rm -f "$fake/acp-env" "$fake/import-config"
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=review \
+  WORKER_LLM_URL=http://127.0.0.1:47803/v1 \
+  sh "$KIT/pack/agent-acp" --model review 2> /dev/null
+check "gateway: --model review selects llm/review with zero provider env vars" \
+  python3 -c 'import json, sys
+c = json.load(open(sys.argv[1]))
+assert c["model"] == "llm/review", c' "$fake/import-config"
 exit $failed
