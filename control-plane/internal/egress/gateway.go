@@ -35,12 +35,51 @@ func writeGatewayError(w http.ResponseWriter, err error) {
 	_ = json.NewEncoder(w).Encode(gatewayErrorBody{Error: detail})
 }
 
+// authenticateGateway verifies Pomerium's worker identity header and a live
+// Sortie job token admitting the egress flow before serving any /v1/llm/* route.
+func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (string, Grant, bool) {
+	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
+	if worker == "" {
+		writeGatewayError(w, &GatewayError{
+			Status:  http.StatusUnauthorized,
+			Type:    "invalid_request_error",
+			Message: "the gateway needs Pomerium's worker identity: the identity header is missing or empty",
+		})
+		return "", Grant{}, false
+	}
+	token := bearer(r.Header.Get("Authorization"))
+	if token == "" {
+		token = proxyToken(r)
+	}
+	grant, ok, err := g.admit(r.Context(), token)
+	if err != nil {
+		unavailable(w)
+		return "", Grant{}, false
+	}
+	if !ok {
+		g.log.Info("egress gateway refused",
+			slog.String("worker", worker),
+			slog.String("path", r.URL.Path),
+			slog.String("reason", "no live egress token"))
+		writeGatewayError(w, &GatewayError{
+			Status:  http.StatusUnauthorized,
+			Type:    "invalid_request_error",
+			Message: "the job token does not admit the egress flow",
+		})
+		return "", Grant{}, false
+	}
+	return worker, grant, true
+}
+
 // serveGatewayModels serves GET /v1/llm/models: the OpenAI-compatible catalog of
 // the configured logical aliases only, in deterministic sorted order, never
 // fetching an upstream catalog or naming an upstream URL, host or vendor.
 func (g *Gate) serveGatewayModels(w http.ResponseWriter, r *http.Request) {
 	if g.cfg.LLMGateway == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if _, _, ok := g.authenticateGateway(w, r); !ok {
 		return
 	}
 	if r.Method != http.MethodGet {

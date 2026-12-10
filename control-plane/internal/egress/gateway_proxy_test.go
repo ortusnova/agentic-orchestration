@@ -2,11 +2,14 @@ package egress
 
 import (
 	"bufio"
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -300,31 +303,123 @@ func TestGatewayAuthenticatesWorkerAndToken(t *testing.T) {
 	env := newGatewayEnv(t, mustParseGateway(t, gatewayTwoTargetJSON(localSrv.URL+"/v1", "cloud-build", "local-build")), nil, nil)
 
 	// No identity header, as when Pomerium did not authenticate the worker:
-	// the gate refuses, with or without a live token.
-	for _, withToken := range []bool{false, true} {
-		req, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayChatPath, strings.NewReader(gatewayChatBody))
-		if withToken {
-			req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-GW", Flow))
+	// the gate refuses, with or without a live token, across all /v1/llm/* routes.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, GatewayModelsPath},
+		{http.MethodPost, GatewayChatPath},
+		{http.MethodPost, GatewayResponsesPath},
+	} {
+		for _, withToken := range []bool{false, true} {
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(gatewayChatBody)
+			}
+			req, _ := http.NewRequest(tc.method, env.raw.URL+tc.path, body)
+			if withToken {
+				req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-GW", Flow))
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s without identity header (token %v) = %d, want 401", tc.method, tc.path, withToken, resp.StatusCode)
+			}
 		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("status without the identity header (token %v) = %d, want 401", withToken, resp.StatusCode)
-		}
-	}
 
-	// A token that ended, one of another flow, and none at all.
-	for _, token := range []string{"unknown-token", env.sortie.mint("ONS-GW", "control"), ""} {
-		body := env.post(token, GatewayChatPath, gatewayChatBody)
-		if body.Status != http.StatusUnauthorized {
-			t.Fatalf("token %q: status = %d, want 401 (body %s)", token, body.Status, body.Body)
+		// A token that ended, one of another flow, and none at all.
+		for _, token := range []string{"unknown-token", env.sortie.mint("ONS-GW", "control"), ""} {
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(gatewayChatBody)
+			}
+			req, _ := http.NewRequest(tc.method, env.gate.URL+tc.path, body)
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s token %q: status = %d, want 401", tc.method, tc.path, token, resp.StatusCode)
+			}
 		}
 	}
 	if env.nono.connects.Load() != 0 || env.nono.requests.Load() != 0 {
 		t.Fatal("nono was dialed for an unauthenticated request")
+	}
+}
+
+// TestGatewayStripsSensitiveAndIdentityHeaders proves custom identity headers,
+// guest-supplied API keys, cookies, Pomerium headers, and Connection-listed
+// headers never leak to an upstream backend.
+func TestGatewayStripsSensitiveAndIdentityHeaders(t *testing.T) {
+	var gotHeaders http.Header
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		gatewayStreamHandler("local-build", "1", "1")(w, r)
+	}))
+	t.Cleanup(local.Close)
+
+	sortie := newFakeSortie(t)
+	ca := newTestCA(t)
+	certFile, keyFile := writeTestCAPEM(t, ca)
+	nono := startMockLLMNono(t, ca, "sk-real", nil)
+	g, err := New(Config{
+		Sortie:           sortie.URL,
+		ControlTokenFile: writeSecret(t, "control-token", controlToken),
+		IdentityHeader:   "X-Custom-Worker",
+		Nono:             nono.addr,
+		NonoPassFile:     writeSecret(t, "nono-pass", nono.pass),
+		LLMMetering:      &LLMMetering{CACert: certFile, CAKey: keyFile},
+		LLMGateway: mustParseGateway(t, `{
+		  "backends": {"local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}},
+		  "aliases": {"build": [{"backend": "local", "model": "local-build"}]}
+		}`),
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"build","stream":false,"messages":[]}`))
+	req.Header.Set("X-Custom-Worker", "worker-custom")
+	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-H", Flow))
+	req.Header.Set("X-Api-Key", "sk-guest-forged")
+	req.Header.Set("X-Goog-Api-Key", "goog-guest-forged")
+	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("X-Sortie-Job", "ONS-H")
+	req.Header.Set("X-Pomerium-Jwt", "pomerium-internal")
+	req.Header.Set("Connection", "X-Hop-Secret")
+	req.Header.Set("X-Hop-Secret", "drop-me")
+	req.Header.Set("X-Request-Id", "keep-me")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	for _, forbidden := range []string{
+		"X-Custom-Worker", "X-Sortie-Worker-Identity", "Authorization",
+		"X-Api-Key", "X-Goog-Api-Key", "Cookie", "X-Sortie-Job",
+		"X-Pomerium-Jwt", "X-Hop-Secret",
+	} {
+		if got := gotHeaders.Get(forbidden); got != "" {
+			t.Errorf("upstream received forbidden header %s=%q", forbidden, got)
+		}
+	}
+	if got := gotHeaders.Get("X-Request-Id"); got != "keep-me" {
+		t.Errorf("upstream X-Request-Id = %q, want keep-me", got)
 	}
 }
 
@@ -874,14 +969,22 @@ func TestGatewayDirectBackendOnDeclaredEndpoint(t *testing.T) {
 }
 
 // TestGatewayModelsCatalogUnderThePrefix proves GET /v1/llm/models lists only
-// the configured aliases, the same catalog the gate's other path serves.
+// the configured aliases when authenticated, the same catalog the gate's other path serves.
 func TestGatewayModelsCatalogUnderThePrefix(t *testing.T) {
 	env := newGatewayEnv(t, mustParseGateway(t, gatewayTwoTargetJSON("http://127.0.0.1:1/v1", "cloud-build", "local-build")), nil, nil)
-	resp, err := http.Get(env.gate.URL + GatewayModelsPath)
+	req, err := http.NewRequest(http.MethodGet, env.gate.URL+GatewayModelsPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-CAT", Flow))
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
 	var list gatewayModelList
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		t.Fatal(err)
@@ -1222,5 +1325,413 @@ func TestGatewayResponsesStreamsUnderThePrefix(t *testing.T) {
 	_, snap := env.getUsage(t)
 	if got := snap.Jobs["ONS-RS"].OutputTokens; got != 2 {
 		t.Fatalf("job output tokens = %d, want the stream's 2", got)
+	}
+}
+
+// TestGatewayFailoverRewritesModelForFallbackTarget proves failover rewrites
+// the request's model field to each attempted target's upstream model ID, not
+// just the primary target's model.
+func TestGatewayFailoverRewritesModelForFallbackTarget(t *testing.T) {
+	var localSeenModel string
+	var localHasIncludeUsage bool
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model         string `json:"model"`
+			StreamOptions *struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		localSeenModel = body.Model
+		localHasIncludeUsage = body.StreamOptions != nil && body.StreamOptions.IncludeUsage
+		if body.Model != "local-build-model" {
+			http.Error(w, "wrong model "+body.Model, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(local.Close)
+
+	var cloudSeenModel string
+	env := newGatewayEnv(t, mustParseGateway(t, gatewayTwoTargetJSON(local.URL+"/v1", "cloud-build-model", "local-build-model")), func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cloudSeenModel = body.Model
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}, nil)
+
+	resp := env.post(env.sortie.mintWithWorkstream("ONS-RW", "ws-rw"), GatewayChatPath, `{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.Status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", resp.Status, resp.Body)
+	}
+	if cloudSeenModel != "cloud-build-model" {
+		t.Errorf("cloud saw model %q, want cloud-build-model", cloudSeenModel)
+	}
+	if localSeenModel != "local-build-model" {
+		t.Errorf("fallback local saw model %q, want local-build-model", localSeenModel)
+	}
+	if !localHasIncludeUsage {
+		t.Errorf("fallback local did not receive stream_options.include_usage=true")
+	}
+}
+
+// TestGatewayStreamingSurvivesHeaderTimeout proves backend timeout bounds
+// pre-stream response headers only and never kills a slow SSE stream mid-body.
+func TestGatewayStreamingSurvivesHeaderTimeout(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"part1\"}}]}\n\n")
+		fl.Flush()
+		time.Sleep(250 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n")
+		fl.Flush()
+	}))
+	t.Cleanup(local.Close)
+
+	env := newGatewayEnv(t, mustParseGateway(t, `{
+	  "backends": {"local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true, "timeout": "100ms"}},
+	  "aliases": {"build": [{"backend": "local", "model": "local-build"}]}
+	}`), nil, nil)
+
+	resp := env.post(env.sortie.mintWithWorkstream("ONS-SLOW", "ws-slow"), GatewayChatPath, `{"model":"build","stream":true,"messages":[]}`)
+	if resp.Status != http.StatusOK {
+		t.Fatalf("status = %d, body %s", resp.Status, resp.Body)
+	}
+	if !strings.Contains(resp.Body, "part1") || !strings.Contains(resp.Body, "[DONE]") {
+		t.Fatalf("stream truncated by header timeout: %q", resp.Body)
+	}
+	_, snap := env.getUsage(t)
+	if got := snap.Jobs["ONS-SLOW"].OutputTokens; got != 3 {
+		t.Fatalf("output tokens = %d, want 3", got)
+	}
+}
+
+// TestGatewayClientCancellationDoesNotTripBreakerOrDialFallback proves worker
+// request cancellation neither blames the backend's circuit breaker nor dials
+// fallback targets.
+func TestGatewayClientCancellationDoesNotTripBreakerOrDialFallback(t *testing.T) {
+	var localDials atomic.Int64
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localDials.Add(1)
+		gatewayStreamHandler("local-build", "1", "1")(w, r)
+	}))
+	t.Cleanup(local.Close)
+
+	var cloudHold atomic.Bool
+	cloudHold.Store(true)
+	entered := make(chan struct{}, 10)
+	env := newGatewayEnv(t, mustParseGateway(t, gatewayTwoTargetJSON(local.URL+"/v1", "cloud-build", "local-build")), func(w http.ResponseWriter, r *http.Request) {
+		if cloudHold.Load() {
+			entered <- struct{}{}
+			<-r.Context().Done()
+			return
+		}
+		gatewayStreamHandler("cloud-build", "2", "3")(w, r)
+	}, nil)
+
+	tok := env.sortie.mintWithWorkstream("ONS-CAN", "ws-can")
+	for range gatewayBreakerThreshold + 1 {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, env.gate.URL+GatewayChatPath, strings.NewReader(`{"model":"build","stream":false,"messages":[]}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = r.Body.Close()
+			}
+		}()
+		<-entered
+		cancel()
+		<-done
+	}
+	if got := localDials.Load(); got != 0 {
+		t.Fatalf("fallback local dialed %d times on client cancel, want 0", got)
+	}
+
+	// Primary must still be healthy (breaker NOT tripped by client cancels).
+	cloudHold.Store(false)
+	resp := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[]}`)
+	if resp.Status != http.StatusOK || !strings.Contains(resp.Body, "cloud-build") {
+		t.Fatalf("primary after client cancellations: status=%d body=%s", resp.Status, resp.Body)
+	}
+}
+
+// TestGatewayBreakerSingleHalfOpenProbeAndSharedAcrossAliases proves a tripped
+// backend breaker is shared across aliases and allows strictly one half-open
+// probe concurrently once cooldown elapses.
+func TestGatewayBreakerSingleHalfOpenProbeAndSharedAcrossAliases(t *testing.T) {
+	var now atomic.Int64
+	clock := func() time.Time { return time.Unix(now.Load(), 0) }
+	now.Store(1_000_000)
+
+	local := httptest.NewServer(gatewayStreamHandler("local-model", "1", "1"))
+	t.Cleanup(local.Close)
+
+	var cloudDials atomic.Int64
+	var probeMode atomic.Bool
+	probeEntered := make(chan struct{}, 1)
+	probeRelease := make(chan struct{})
+	env := newGatewayEnv(t, mustParseGateway(t, `{
+	  "backends": {
+	    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"},
+	    "local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}
+	  },
+	  "aliases": {
+	    "build": [{"backend": "cloud", "model": "cloud-build"}, {"backend": "local", "model": "local-model"}],
+	    "review": [{"backend": "cloud", "model": "cloud-review"}, {"backend": "local", "model": "local-model"}]
+	  }
+	}`), func(w http.ResponseWriter, r *http.Request) {
+		cloudDials.Add(1)
+		if !probeMode.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		select {
+		case probeEntered <- struct{}{}:
+		default:
+		}
+		<-probeRelease
+		gatewayStreamHandler("cloud-build", "1", "1")(w, r)
+	}, func(m *LLMMetering) { m.Now = clock })
+
+	tok := env.sortie.mintWithWorkstream("ONS-HALF", "ws-half")
+	for i := range gatewayBreakerThreshold {
+		env.post(tok, GatewayChatPath, fmt.Sprintf(`{"model":"build","stream":false,"messages":[{"role":"user","content":"%d"}]}`, i))
+	}
+	if got := cloudDials.Load(); got != gatewayBreakerThreshold {
+		t.Fatalf("cloud dials = %d, want %d", got, gatewayBreakerThreshold)
+	}
+	// Another alias sharing backend "cloud" must immediately skip it.
+	rReview := env.post(tok, GatewayChatPath, `{"model":"review","stream":false,"messages":[]}`)
+	if rReview.Status != http.StatusOK {
+		t.Fatalf("review status = %d, body %s", rReview.Status, rReview.Body)
+	}
+	if got := cloudDials.Load(); got != gatewayBreakerThreshold {
+		t.Fatalf("review dialed open backend cloud (%d total), want %d", got, gatewayBreakerThreshold)
+	}
+
+	// Advance past cooldown and send 5 concurrent requests while probe is held:
+	// strictly 1 probe may dial cloud while the remaining 4 use local.
+	probeMode.Store(true)
+	now.Add(int64(gatewayBreakerCooldown/time.Second) + 1)
+	const callers = 5
+	results := make(chan gatewayReply, callers)
+	go func() {
+		results <- env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"probe"}]}`)
+	}()
+	<-probeEntered
+	var wg sync.WaitGroup
+	for i := range callers - 1 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			results <- env.post(tok, GatewayChatPath, fmt.Sprintf(`{"model":"build","stream":false,"messages":[{"role":"user","content":"concurrent-%d"}]}`, id))
+		}(i)
+	}
+	wg.Wait()
+	close(probeRelease)
+	for range callers {
+		res := <-results
+		if res.Status != http.StatusOK {
+			t.Fatalf("concurrent status = %d, body %s", res.Status, res.Body)
+		}
+	}
+	if got := cloudDials.Load(); got != gatewayBreakerThreshold+1 {
+		t.Fatalf("cloud dials during half-open window = %d, want %d (single probe)", got, gatewayBreakerThreshold+1)
+	}
+}
+
+// TestGatewayUpstreamHostOverridesNonoConnectAndSNI proves upstream_host controls
+// nono's CONNECT host, TLS ServerName, and HTTP Host header.
+func TestGatewayUpstreamHostOverridesNonoConnectAndSNI(t *testing.T) {
+	ca := newTestCA(t)
+	certFile, keyFile := writeTestCAPEM(t, ca)
+	sortie := newFakeSortie(t)
+	l2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l2.Close() })
+	var mu sync.Mutex
+	var gotConnect, gotSNI, gotHTTPHost string
+	go func() {
+		for {
+			c, err := l2.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_ = req.Body.Close()
+				mu.Lock()
+				gotConnect = req.Host
+				mu.Unlock()
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+				tc := tls.Server(&bufConn{Conn: c, r: br}, &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					NextProtos: []string{"http/1.1"},
+					GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+						mu.Lock()
+						gotSNI = chi.ServerName
+						mu.Unlock()
+						return ca.leaf(chi.ServerName)
+					},
+				})
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				serveConn(tc, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					gotHTTPHost = r.Host
+					mu.Unlock()
+					gatewayStreamHandler("m", "1", "1")(w, r)
+				}))
+			}(c)
+		}
+	}()
+
+	g, err := New(Config{
+		Sortie:           sortie.URL,
+		ControlTokenFile: writeSecret(t, "control-token", controlToken),
+		Nono:             l2.Addr().String(),
+		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
+		LLMMetering:      &LLMMetering{CACert: certFile, CAKey: keyFile},
+		LLMGateway: mustParseGateway(t, `{
+		  "backends": {"cloud": {"base_url": "https://internal-alias.invalid/v1", "transport": "nono", "upstream_host": "llm.cloud.internal"}},
+		  "aliases": {"build": [{"backend": "cloud", "model": "m"}]}
+		}`),
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set(DefaultIdentityHeader, "worker-1")
+		g.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"build","stream":false,"messages":[]}`))
+	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-SNI", Flow))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotConnect != "llm.cloud.internal:443" {
+		t.Errorf("nono CONNECT host = %q, want llm.cloud.internal:443", gotConnect)
+	}
+	if gotSNI != "llm.cloud.internal" {
+		t.Errorf("TLS SNI = %q, want llm.cloud.internal", gotSNI)
+	}
+	if gotHTTPHost != "llm.cloud.internal" {
+		t.Errorf("HTTP Host = %q, want llm.cloud.internal", gotHTTPHost)
+	}
+}
+
+// TestGatewayNonoConnectRefusalFailsOverWithoutLeakingBody proves a nono
+// CONNECT refusal (e.g. 403 host policy) fails over to the next healthy target
+// and never leaks nono's internal denial to a provider-blind worker.
+func TestGatewayNonoConnectRefusalFailsOverWithoutLeakingBody(t *testing.T) {
+	ca := newTestCA(t)
+	certFile, keyFile := writeTestCAPEM(t, ca)
+	sortie := newFakeSortie(t)
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_ = req.Body.Close()
+				_, _ = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 31\r\n\r\nhost secret.vendor not allowed!")
+			}(c)
+		}
+	}()
+
+	local := httptest.NewServer(gatewayStreamHandler("local-model", "1", "1"))
+	t.Cleanup(local.Close)
+
+	g, err := New(Config{
+		Sortie:           sortie.URL,
+		ControlTokenFile: writeSecret(t, "control-token", controlToken),
+		Nono:             l.Addr().String(),
+		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
+		LLMMetering:      &LLMMetering{CACert: certFile, CAKey: keyFile},
+		LLMGateway: mustParseGateway(t, `{
+		  "backends": {
+		    "cloud": {"base_url": "https://secret.vendor/v1", "transport": "nono"},
+		    "local": {"base_url": "`+local.URL+`/v1", "transport": "direct", "allow_http": true}
+		  },
+		  "aliases": {
+		    "build": [{"backend": "cloud", "model": "m"}, {"backend": "local", "model": "local-model"}],
+		    "cloud-only": [{"backend": "cloud", "model": "m"}]
+		  }
+		}`),
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set(DefaultIdentityHeader, "worker-1")
+		g.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	tok := sortie.mint("ONS-NC", Flow)
+	req1, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"build","stream":false,"messages":[]}`))
+	req1.Header.Set("Authorization", "Bearer "+tok)
+	r1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || !strings.Contains(string(b1), "local-model") {
+		t.Fatalf("failover after nono 403 = %d %s, want 200 local-model", r1.StatusCode, b1)
+	}
+
+	req2, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"cloud-only","stream":false,"messages":[]}`))
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	r2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("cloud-only status = %d, want 502 (body %s)", r2.StatusCode, b2)
+	}
+	if strings.Contains(string(b2), "secret.vendor") {
+		t.Fatalf("gateway leaked nono refusal body: %s", b2)
 	}
 }

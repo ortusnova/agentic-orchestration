@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -166,6 +167,7 @@ func (e *otlpExporter) postJSON(ctx context.Context, url string, payload any) {
 		e.log.Warn("otlp export failed", slog.String("url", url), slog.String("error", err.Error()))
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		e.log.Warn("otlp collector returned error", slog.String("url", url), slog.Int("status", resp.StatusCode))

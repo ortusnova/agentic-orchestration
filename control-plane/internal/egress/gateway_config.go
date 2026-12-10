@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -263,7 +263,7 @@ func parseLLMGatewayConfig(raw []byte, protocols *protocolRegistry, transports *
 		if err := validateGatewayName("alias", name); err != nil {
 			return nil, err
 		}
-		if len(steps) == 0 && cfg.systemModel == "" {
+		if len(steps) == 0 {
 			return nil, fmt.Errorf("llm gateway config: alias %q has no targets", name)
 		}
 		alias := GatewayAlias{Name: name, Targets: make([]GatewayTarget, 0, len(steps))}
@@ -460,6 +460,44 @@ func (k GatewayTransportKind) isGateLocal() bool {
 	return k == GatewayTransportKindDirect || k == GatewayTransportKindACPEndpoint
 }
 
+func validGatewayHostPort(h string) bool {
+	if h == "" || strings.HasSuffix(h, ":") || strings.ContainsAny(h, "/@?# \t\r\n") {
+		return false
+	}
+	for _, r := range h {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse("https://" + h)
+	if err != nil || u.Host != h || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if p := u.Port(); p != "" {
+		port, err := strconv.Atoi(p)
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') {
+			continue
+		}
+		if strings.IndexByte("!#$%&'*+-.^_`|~", c) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func validateGatewayBackend(name, rawURL, protocol, transport, auth, billingMode string, caps declaresCapabilities, upstreamHost string, headers map[string]string, timeout string, allowHTTP bool, protocols *protocolRegistry, transports *transportRegistry) (GatewayBackend, error) {
 	be := GatewayBackend{
 		Name:          name,
@@ -536,13 +574,8 @@ func validateGatewayBackend(name, rawURL, protocol, transport, auth, billingMode
 	be.BaseURL = strings.TrimRight(u.String(), "/")
 	if strings.TrimSpace(upstreamHost) != "" {
 		h := strings.TrimSpace(upstreamHost)
-		if strings.ContainsAny(h, "/@?# ") {
+		if !validGatewayHostPort(h) {
 			return be, fmt.Errorf("llm gateway config: backend %q upstream_host %q is not a host or host:port", name, upstreamHost)
-		}
-		if host, port, err := net.SplitHostPort(h); err == nil {
-			if host == "" || port == "" {
-				return be, fmt.Errorf("llm gateway config: backend %q upstream_host %q is not a host or host:port", name, upstreamHost)
-			}
 		}
 		be.UpstreamHost = h
 	}
@@ -552,11 +585,16 @@ func validateGatewayBackend(name, rawURL, protocol, transport, auth, billingMode
 			if strings.TrimSpace(k) == "" {
 				return be, fmt.Errorf("llm gateway config: backend %q has an empty header name", name)
 			}
+			if !validHeaderName(k) {
+				return be, fmt.Errorf("llm gateway config: backend %q header name %q is not a valid HTTP header name", name, k)
+			}
 			if strings.ContainsAny(v, "\r\n") {
 				return be, fmt.Errorf("llm gateway config: backend %q header %q carries a line break", name, k)
 			}
-			if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Connection") {
-				return be, fmt.Errorf("llm gateway config: backend %q header %q is the gate's own proxy credential or connection framing", name, k)
+			if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") ||
+				strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Host") ||
+				strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") {
+				return be, fmt.Errorf("llm gateway config: backend %q header %q is a reserved proxy credential or framing header", name, k)
 			}
 			be.Headers[http.CanonicalHeaderKey(k)] = v
 		}

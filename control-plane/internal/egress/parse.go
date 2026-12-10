@@ -141,6 +141,9 @@ func parseSSEUsage(r io.Reader) UsageTokens {
 				flushEvent()
 			case bytes.HasPrefix(trimmed, []byte("data:")):
 				chunk := bytes.TrimSpace(trimmed[len("data:"):])
+				if dataBuf.Len()+len(chunk) >= maxNonStreamParseBytes {
+					continue
+				}
 				if dataBuf.Len() > 0 {
 					dataBuf.WriteByte('\n')
 				}

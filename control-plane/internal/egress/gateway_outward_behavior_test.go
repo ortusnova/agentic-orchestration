@@ -288,13 +288,13 @@ func TestOutwardAuthConfigErrorFailsOverAtOnce(t *testing.T) {
 	if got := ClassifyError(&AuthConfigError{Backend: "oauth", Detail: "no credential"}); got != FailureAuthConfigError {
 		t.Fatalf("class = %q, want auth_config_error", got)
 	}
-	if !breakers.available("k") {
+	if ok, _ := breakers.acquire("k"); !ok {
 		t.Fatal("a fresh circuit must be closed")
 	}
 	if opened := breakers.failureOfClass("k", FailureAuthConfigError); !opened {
 		t.Fatal("an auth error must open the target's circuit at once")
 	}
-	if breakers.available("k") {
+	if ok, _ := breakers.acquire("k"); ok {
 		t.Fatal("an open circuit must skip the target")
 	}
 	// A transient failure takes the full threshold, and fails over too.
@@ -303,12 +303,15 @@ func TestOutwardAuthConfigErrorFailsOverAtOnce(t *testing.T) {
 		if other.failureOfClass("k", FailureRetryableFailover) {
 			t.Fatalf("circuit opened at failure %d, want %d", i, gatewayBreakerThreshold)
 		}
-		if !other.available("k") {
+		if ok, _ := other.acquire("k"); !ok {
 			t.Fatalf("circuit opened at failure %d, want it closed", i)
 		}
 	}
-	if !other.failureOfClass("k", FailureRetryableFailover) || other.available("k") {
+	if !other.failureOfClass("k", FailureRetryableFailover) {
 		t.Fatalf("circuit did not open at failure %d", gatewayBreakerThreshold)
+	}
+	if ok, _ := other.acquire("k"); ok {
+		t.Fatalf("circuit stayed closed after failure %d", gatewayBreakerThreshold)
 	}
 	if !FailureAuthConfigError.FailsOver() || !FailureRetryableFailover.FailsOver() {
 		t.Fatal("auth and transient failures must both fail over")
@@ -607,7 +610,7 @@ func TestOutwardFailureClasses(t *testing.T) {
 		}
 	}
 	for status, want := range map[int]FailureClass{
-		407: FailureAuthConfigError, 502: FailureRetryableFailover, 429: FailureRetryableFailover, 403: FailureClientError,
+		407: FailureAuthConfigError, 502: FailureRetryableFailover, 429: FailureRetryableFailover, 403: FailureAuthConfigError,
 	} {
 		if got := ClassifyError(&nonoConnectError{status: status}); got != want {
 			t.Errorf("ClassifyError(nono %d) = %q, want %q", status, got, want)
@@ -818,7 +821,7 @@ func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
 	dir := t.TempDir()
 	ctrlFile := filepath.Join(dir, "ctrl")
 	passFile := filepath.Join(dir, "pass")
-	if err := os.WriteFile(ctrlFile, []byte("ctrl-token\n"), 0o600); err != nil {
+	if err := os.WriteFile(ctrlFile, []byte(controlToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(passFile, []byte("nono-pass\n"), 0o600); err != nil {
@@ -827,12 +830,13 @@ func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
 	local := httptest.NewServer(gatewayStreamHandler("local-model", "10", "5"))
 	t.Cleanup(local.Close)
 
+	sortie := newFakeSortie(t)
 	cfg := mustParseGateway(t, `{
 	  "backends": {"local": {"base_url": "`+local.URL+`", "transport": "direct", "allow_http": true}},
 	  "aliases": {"local": [{"backend": "local", "model": "local-model"}]}
 	}`)
 	g, err := New(Config{
-		Sortie:           "http://127.0.0.1:7680",
+		Sortie:           sortie.URL,
 		ControlTokenFile: ctrlFile,
 		Nono:             "127.0.0.1:7690",
 		NonoPassFile:     passFile,
@@ -846,6 +850,8 @@ func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, GatewayPath, nil)
+	req.Header.Set(DefaultIdentityHeader, "worker-1")
+	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-NO-CA", Flow))
 	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"local"`) {
 		t.Fatalf("GET %s = %d %s, want 200 with local alias", GatewayPath, rec.Code, rec.Body.String())

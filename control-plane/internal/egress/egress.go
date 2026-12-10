@@ -150,6 +150,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nono credential: %w", err)
 	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
 	g := &Gate{
 		cfg:            cfg,
 		sortie:         u,
@@ -206,6 +209,14 @@ func (g *Gate) Close() {
 	}
 	if g.forge != nil {
 		g.forge.close()
+	}
+	g.directMu.Lock()
+	if g.directTr != nil {
+		g.directTr.CloseIdleConnections()
+	}
+	g.directMu.Unlock()
+	if g.client != nil {
+		g.client.CloseIdleConnections()
 	}
 }
 

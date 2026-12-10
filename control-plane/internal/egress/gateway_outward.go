@@ -579,9 +579,10 @@ func ClassifyStatus(status int) FailureClass {
 }
 
 // ClassifyError normalizes a transport or dial error, a driver's error or a
-// stream's to its FailureClass. A nono refusal below 500 and other than 429 is
-// the gate's policy refusing the request itself (not a target to fail over
-// from), except the proxy's own 407, an auth/config error of the target.
+// stream's to its FailureClass. A nono CONNECT refusal for a gateway backend
+// (such as 403 host policy or 407 proxy auth) is an auth/configuration error of
+// that backend target, not the provider-blind worker's client error, so it
+// opens the target's circuit and fails over without leaking nono internals.
 func ClassifyError(err error) FailureClass {
 	if err == nil {
 		return FailureNone
@@ -591,12 +592,10 @@ func ClassifyError(err error) FailureClass {
 	}
 	if nce, ok := errors.AsType[*nonoConnectError](err); ok {
 		switch {
-		case nce.status == http.StatusProxyAuthRequired:
-			return FailureAuthConfigError
 		case nce.status >= 500, nce.status == http.StatusTooManyRequests:
 			return FailureRetryableFailover
 		default:
-			return FailureClientError
+			return FailureAuthConfigError
 		}
 	}
 	if ge, ok := errors.AsType[*GatewayError](err); ok {
