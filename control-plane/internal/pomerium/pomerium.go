@@ -37,6 +37,10 @@ type Settings struct {
 	// /mcp/ro/factory-state). Empty disables the route and leaves existing
 	// Pomerium routes unchanged.
 	ReadOnlyMCP string
+	// WorkstreamMCP is the optional base URL of the policy-checked workstream
+	// MCP gateway (serving /mcp/workstream). Empty disables the route and
+	// leaves existing Pomerium routes unchanged.
+	WorkstreamMCP string
 	// IdentityHeader is Sortie's worker.identity_header.
 	IdentityHeader string
 	// CAFile is the control plane's CA certificate.
@@ -208,6 +212,18 @@ func Build(s Settings, l *workers.List) (*Config, error) {
 		roMCP.Prefix = "/mcp/ro/"
 		roMCP.Timeout = "30s"
 		routes = append(routes, roMCP)
+	}
+	if ws := strings.TrimSpace(s.WorkstreamMCP); ws != "" {
+		wsURL, err := url.Parse(ws)
+		if err != nil || (wsURL.Scheme != "http" && wsURL.Scheme != "https") || wsURL.Host == "" || wsURL.User != nil || (wsURL.Path != "" && wsURL.Path != "/") || wsURL.RawQuery != "" || wsURL.Fragment != "" {
+			return nil, fmt.Errorf("workstream MCP URL %q: want http(s)://host[:port] with nothing after the host", s.WorkstreamMCP)
+		}
+		wsMCP := route("mcp")
+		wsMCP.Name = "mcp-workstream"
+		wsMCP.To = strings.TrimRight(ws, "/")
+		wsMCP.Prefix = "/mcp/workstream/"
+		wsMCP.Timeout = "30s"
+		routes = append(routes, wsMCP)
 	}
 
 	cfg := &Config{

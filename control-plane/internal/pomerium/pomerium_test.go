@@ -287,3 +287,37 @@ func TestReadOnlyMCPRouteIsOptInAndAuthenticated(t *testing.T) {
 		t.Error("expected error for ReadOnlyMCP URL with embedded credentials")
 	}
 }
+
+func TestWorkstreamMCPRouteIsOptInAndAuthenticated(t *testing.T) {
+	s := settings()
+	s.WorkstreamMCP = "http://egress-gate:7691"
+	cfg, err := Build(s, list())
+	if err != nil {
+		t.Fatalf("Build with WorkstreamMCP: %v", err)
+	}
+	if len(cfg.Routes) != len(workers.Flows)+1 {
+		t.Fatalf("opt-in route count = %d, want %d", len(cfg.Routes), len(workers.Flows)+1)
+	}
+	var ws *Route
+	for i := range cfg.Routes {
+		if cfg.Routes[i].Name == "mcp-workstream" {
+			ws = &cfg.Routes[i]
+			break
+		}
+	}
+	if ws == nil {
+		t.Fatal("missing mcp-workstream route when WorkstreamMCP is set")
+	}
+	if ws.Prefix != "/mcp/workstream/" || ws.To != "http://egress-gate:7691" {
+		t.Errorf("mcp-workstream route = %+v, want prefix /mcp/workstream/ to http://egress-gate:7691", *ws)
+	}
+	if got := allowed(t, *ws); !slices.Equal(got, []string{fpP1}) {
+		t.Errorf("mcp-workstream allows %v, want [%s]", got, fpP1)
+	}
+
+	bad := settings()
+	bad.WorkstreamMCP = "http://user:pass@egress-gate:7691"
+	if _, err := Build(bad, list()); err == nil {
+		t.Error("expected error for WorkstreamMCP URL with embedded credentials")
+	}
+}
