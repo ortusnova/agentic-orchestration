@@ -1,6 +1,7 @@
 package cgroup
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -26,11 +27,23 @@ func TestSettingsFiles(t *testing.T) {
 		t.Errorf("memory.high = %q, want 15461882265", got)
 	}
 	// The soft limit is omitted where the configuration does not ask
-	// for one, or the host's memory is unknown.
-	for _, s := range []Settings{{MemoryHighPct: 0}, Defaults()} {
-		if _, ok := s.Files(0)["memory.high"]; ok {
-			t.Errorf("memory.high written from %+v and no memory", s)
+	// for one, is non-finite/out-of-range, or the host's memory is unknown.
+	for _, tc := range []struct {
+		s   Settings
+		mem uint64
+	}{
+		{Settings{MemoryHighPct: 0}, 16 << 30},
+		{Settings{MemoryHighPct: math.NaN()}, 16 << 30},
+		{Settings{MemoryHighPct: math.Inf(1)}, 16 << 30},
+		{Settings{MemoryHighPct: 105}, 16 << 30},
+		{Defaults(), 0},
+	} {
+		if _, ok := tc.s.Files(tc.mem)["memory.high"]; ok {
+			t.Errorf("memory.high written from %+v and mem %d", tc.s, tc.mem)
 		}
+	}
+	if got := (Settings{MemoryHighPct: 100}).Files(math.MaxUint64)["memory.high"]; got != "18446744073709551615" {
+		t.Errorf("100%% of MaxUint64 = %q, want 18446744073709551615", got)
 	}
 }
 

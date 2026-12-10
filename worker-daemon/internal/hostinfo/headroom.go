@@ -1,5 +1,16 @@
 package hostinfo
 
+import "math"
+
+// nonNegFinite clamps negative, NaN, and infinite values to 0 so
+// malformed probe figures can never inject NaN, Inf, or phantom capacity.
+func nonNegFinite(x float64) float64 {
+	if math.IsNaN(x) || math.IsInf(x, 0) || x <= 0 {
+		return 0
+	}
+	return x
+}
+
 // This file is the live headroom calculator: what another job can take
 // on this host now, on each of three axes, without double-counting what
 // is already in use. It is pure, so that a test states a host and its
@@ -34,10 +45,13 @@ type Axis struct {
 // For is the reserve on an axis of total: max(Floor, Pct * total),
 // never negative.
 func (a Axis) For(total float64) float64 {
-	if total <= 0 {
-		return max(0, a.Floor)
+	floor := nonNegFinite(a.Floor)
+	pct := nonNegFinite(a.Pct)
+	t := nonNegFinite(total)
+	if t <= 0 {
+		return floor
 	}
-	return max(0, a.Floor, a.Pct*total)
+	return max(floor, nonNegFinite(pct*t))
 }
 
 // Reserves is the reserve of each axis: CPU in CPUs, memory and disk in
@@ -100,13 +114,17 @@ type Headroom struct {
 // Every term is taken as at least zero, so a host or a job that reports
 // a negative figure on one axis cannot hand back headroom on it.
 func (s Snapshot) Headroom(res Reserve, jobs []Job) Headroom {
-	// A negative figure from a host is no capacity, never a term that
-	// would add headroom back.
-	totalCPU := max(0, s.CPUs)
-	nonSandbox := max(0, s.NonSandboxCPU)
-	memAvailable := max(0, s.MemAvailableGiB)
-	diskAvailable := max(0, s.DiskAvailableGiB)
-	res = Reserve{CPU: max(0, res.CPU), MemGiB: max(0, res.MemGiB), DiskGiB: max(0, res.DiskGiB)}
+	// A negative or non-finite figure from a host is no capacity, never
+	// a term that would add headroom back.
+	totalCPU := nonNegFinite(s.CPUs)
+	nonSandbox := nonNegFinite(s.NonSandboxCPU)
+	memAvailable := nonNegFinite(s.MemAvailableGiB)
+	diskAvailable := nonNegFinite(s.DiskAvailableGiB)
+	res = Reserve{
+		CPU:     nonNegFinite(res.CPU),
+		MemGiB:  nonNegFinite(res.MemGiB),
+		DiskGiB: nonNegFinite(res.DiskGiB),
+	}
 
 	h := Headroom{
 		Reserve: res, TotalCPU: totalCPU,
@@ -115,13 +133,13 @@ func (s Snapshot) Headroom(res Reserve, jobs []Job) Headroom {
 		DiskAvailableGiB: diskAvailable,
 	}
 	for _, j := range jobs {
-		h.AllocatedCPU += max(0, j.AllocatedCPU)
-		h.UnfaultedMemGiB += max(0, j.MinMemGiB-j.ActualRSSGiB)
-		h.UnfaultedDiskGiB += max(0, j.MinDiskGiB-j.ActualDiskGiB)
+		h.AllocatedCPU += nonNegFinite(j.AllocatedCPU)
+		h.UnfaultedMemGiB += max(0, nonNegFinite(j.MinMemGiB)-nonNegFinite(j.ActualRSSGiB))
+		h.UnfaultedDiskGiB += max(0, nonNegFinite(j.MinDiskGiB)-nonNegFinite(j.ActualDiskGiB))
 	}
-	h.CPU = max(0, totalCPU-res.CPU-nonSandbox-h.AllocatedCPU)
-	h.MemGiB = max(0, memAvailable-res.MemGiB-h.UnfaultedMemGiB)
-	h.DiskGiB = max(0, diskAvailable-res.DiskGiB-h.UnfaultedDiskGiB)
+	h.CPU = nonNegFinite(totalCPU - res.CPU - nonSandbox - h.AllocatedCPU)
+	h.MemGiB = nonNegFinite(memAvailable - res.MemGiB - h.UnfaultedMemGiB)
+	h.DiskGiB = nonNegFinite(diskAvailable - res.DiskGiB - h.UnfaultedDiskGiB)
 	return h
 }
 
@@ -142,14 +160,27 @@ type Elapsed struct {
 // NonSandboxCPUs is the host's own CPU work as a rate: the CPUs it kept
 // busy over the interval, on average. Zero when no time passed.
 func (e Elapsed) NonSandboxCPUs() float64 {
-	if e.Interval <= 0 {
+	if math.IsNaN(e.Interval) || math.IsInf(e.Interval, 0) || e.Interval <= 0 {
 		return 0
 	}
-	return e.NonSandbox / e.Interval
+	return nonNegFinite(e.NonSandbox) / e.Interval
+}
+
+// SwapInPagesPerSec is the pages swapped in per second over the
+// interval. Zero when no time passed.
+func (e Elapsed) SwapInPagesPerSec() float64 {
+	if math.IsNaN(e.Interval) || math.IsInf(e.Interval, 0) || e.Interval <= 0 {
+		return 0
+	}
+	return float64(e.SwapInPages) / e.Interval
 }
 
 // userHz is the kernel's USER_HZ: the ticks /proc/stat counts in.
 const userHz = 100
+
+func hasCPUReading(r *Readings) bool {
+	return r != nil && (r.ProcRunning || r.CPU.Total.Value > 0 || r.CPU.Busy.Value > 0)
+}
 
 // Between is what happened between the readings r (this one) and prev
 // (the one before). A nil prev, or one after r, measures nothing: a
@@ -159,7 +190,10 @@ func Between(r, prev *Readings) Elapsed {
 		return Elapsed{}
 	}
 	e := Elapsed{Interval: float64(r.At-prev.At) / 1e9}
-	busy := float64(r.CPU.Busy.Since(prev.CPU.Busy)) / userHz
+	var busy float64
+	if hasCPUReading(r) && hasCPUReading(prev) {
+		busy = float64(r.CPU.Busy.Since(prev.CPU.Busy)) / userHz
+	}
 	var sandbox float64
 	if r.CgroupOK && prev.CgroupOK && r.Cgroup != nil && prev.Cgroup != nil {
 		sandbox = float64(r.Cgroup.Usage.Since(prev.Cgroup.Usage)) / 1e6

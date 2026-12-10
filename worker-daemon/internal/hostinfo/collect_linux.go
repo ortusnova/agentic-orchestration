@@ -1,6 +1,7 @@
 package hostinfo
 
 import (
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -40,10 +41,14 @@ func (hostSource) BootTime() Duration {
 	}
 	secs, _, _ := strings.Cut(strings.TrimSpace(string(b)), " ")
 	f, err := strconv.ParseFloat(secs, 64)
-	if err != nil || f < 0 {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 		return 0
 	}
-	return Duration(f * 1e9)
+	ns := f * 1e9
+	if ns >= float64(math.MaxInt64) {
+		return Duration(math.MaxInt64)
+	}
+	return Duration(ns)
 }
 
 // Stat reads /proc/stat's aggregated cpu line.
@@ -58,24 +63,29 @@ func (hs hostSource) Stat() (CPUTicks, bool, error) {
 // Pressure reads /proc/pressure/<res>, or the sandbox slice's own
 // <res>.pressure where the kernel keeps no /proc/pressure: a host whose
 // kernel was built without system-wide pressure still reports its
-// sandboxes' stalls.
+// sandboxes' stalls. Unreadable or empty stub files degrade cleanly to
+// absent instead of failing the host probe.
 func (hs hostSource) Pressure(res string) (Pressure, bool, error) {
 	if !pressureResource(res) {
 		return Pressure{}, false, nil
 	}
 	if b, err := os.ReadFile("/proc/pressure/" + res); err == nil { // #nosec G304 -- res is one of pressureResources
-		p, err := parsePSI(b)
-		return p, err == nil, err
+		if p, err := parsePSI(b); err == nil {
+			return p, true, nil
+		}
 	}
-	if !cgroup.V2() {
+	if !cgroup.V2() || !validSlice(hs.slice) {
 		return Pressure{}, false, nil
 	}
-	b, err := os.ReadFile(cgroup.Root + "/" + hs.slice + "/" + res + ".pressure") // #nosec G304 -- a fixed layout under the slice
+	b, err := os.ReadFile(cgroup.Root + "/" + hs.slice + "/" + res + ".pressure") // #nosec G304 -- validSlice verified above
 	if err != nil {
 		return Pressure{}, false, nil
 	}
 	p, err := parsePSI(b)
-	return p, err == nil, err
+	if err != nil {
+		return Pressure{}, false, nil
+	}
+	return p, true, nil
 }
 
 // SwapIn reads /proc/vmstat's pswpin, in pages.

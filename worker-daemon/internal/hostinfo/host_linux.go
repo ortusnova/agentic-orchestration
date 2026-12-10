@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -33,7 +34,14 @@ func parseMeminfo(b []byte) (available, total uint64, err error) {
 		if err != nil {
 			return 0, 0, fmt.Errorf("hostinfo: %s %q: %w", strings.TrimSuffix(fields[0], ":"), fields[1], err)
 		}
-		got[fields[0]] = kb * 1024
+		if kb > math.MaxUint64/1024 {
+			got[fields[0]] = math.MaxUint64
+		} else {
+			got[fields[0]] = kb * 1024
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, 0, fmt.Errorf("hostinfo: /proc/meminfo: %w", err)
 	}
 	for _, k := range []string{"MemAvailable:", "MemTotal:"} {
 		if _, ok := got[k]; !ok {

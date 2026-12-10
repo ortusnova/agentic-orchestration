@@ -6,6 +6,11 @@
 // live headroom left for another job.
 package hostinfo
 
+import (
+	"errors"
+	"sync"
+)
+
 // GiB is a gibibyte in bytes.
 const GiB = 1 << 30
 
@@ -48,19 +53,19 @@ type (
 // interval that is known to have advanced: two readings of one value
 // measure none, and a counter that reset measures none either.
 func (v SampledMicros) Since(prev SampledMicros) Micros {
-	if dv := int64(v.Value) - int64(prev.Value); dv > 0 {
-		return Micros(dv)
+	if v.Value < 0 || prev.Value < 0 || v.Value <= prev.Value {
+		return 0
 	}
-	return 0
+	return v.Value - prev.Value
 }
 
 // Since returns the jiffy work since an earlier reading, never
 // negative.
 func (v SampledJiffies) Since(prev SampledJiffies) Jiffies {
-	if dv := int64(v.Value) - int64(prev.Value); dv > 0 {
-		return Jiffies(dv)
+	if v.Value < 0 || prev.Value < 0 || v.Value <= prev.Value {
+		return 0
 	}
-	return 0
+	return v.Value - prev.Value
 }
 
 // Pressure is a Linux pressure stall information reading, from
@@ -68,8 +73,12 @@ func (v SampledJiffies) Since(prev SampledJiffies) Jiffies {
 // resource was unavailable to some (Some) or every (Full) task.
 // Percentages are 0-100.
 type Pressure struct {
-	Some10, Some60, Some300 float64
-	Full10, Full60, Full300 float64
+	Some10  float64 `json:"some10"`
+	Some60  float64 `json:"some60"`
+	Some300 float64 `json:"some300"`
+	Full10  float64 `json:"full10"`
+	Full60  float64 `json:"full60"`
+	Full300 float64 `json:"full300"`
 }
 
 // Cgroup is what one cgroup v2 slice tracks about itself.
@@ -131,6 +140,9 @@ type Snapshot struct {
 	// reading: memory pressure that already forced data out to disk.
 	// Zero where the host cannot tell, and on a first reading.
 	SwapInPages uint64 `json:"swap_in_pages"`
+	// SwapInPagesPerSec is the swap-in rate over the previous reading.
+	// Zero where the host cannot tell, and on a first reading.
+	SwapInPagesPerSec float64 `json:"swap_in_pages_per_sec"`
 	// NonSandboxCPU is the CPUs busy over the previous reading, less
 	// the sandbox slice's own, as a rate: the work the host ran for
 	// itself. Zero where the host cannot tell, and on a first reading.
@@ -186,15 +198,16 @@ type Readings struct {
 	// the slice.
 	Cgroup   *Cgroup `json:"cgroup,omitempty"`
 	CgroupOK bool    `json:"cgroup_ok"`
-	// DiskAvailableBytes is the file system's free space at At.
+	// DiskTotalBytes and DiskAvailableBytes are the file system's space at At.
+	DiskTotalBytes     uint64 `json:"-"`
 	DiskAvailableBytes uint64 `json:"-"`
 }
 
 // Sampler reads snapshots of a host and keeps the counters one reading
 // is a delta from, so that the pages swapped in and the CPU seconds
 // run outside the sandbox slice are those of the interval since the
-// last reading. Its zero value samples this host. A Sampler is not safe
-// for concurrent use.
+// last reading. Its zero value samples this host. A Sampler is safe for
+// concurrent use.
 type Sampler struct {
 	// Source is the host's counters; nil reads this host.
 	Source Source
@@ -206,13 +219,24 @@ type Sampler struct {
 	// restart measures from it and not from now.
 	Prev *Readings
 
+	mu    sync.Mutex
 	prev  Readings
 	valid bool
+}
+
+// Snapshot implements [Probe] by sampling diskPath and updating the
+// sampler's baseline reading.
+func (s *Sampler) Snapshot(diskPath string) (Snapshot, error) {
+	snap, _, err := s.Sample(diskPath)
+	return snap, err
 }
 
 // Sample reads diskPath and returns the host's snapshot, and the
 // reading the next sample measures from.
 func (s *Sampler) Sample(diskPath string) (Snapshot, Readings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	slice := s.Slice
 	if slice == "" {
 		slice = DefaultSlice
@@ -225,6 +249,13 @@ func (s *Sampler) Sample(diskPath string) (Snapshot, Readings, error) {
 	if s.Env != nil {
 		env = *s.Env
 	}
+	if env.MemInfo == nil {
+		return Snapshot{}, Readings{}, errors.New("hostinfo: no memory info probe")
+	}
+	mem, memTotal, err := env.MemInfo()
+	if err != nil {
+		return Snapshot{}, Readings{}, err
+	}
 	r, err := Read(src, slice, diskPath)
 	if err != nil {
 		return Snapshot{}, Readings{}, err
@@ -235,8 +266,10 @@ func (s *Sampler) Sample(diskPath string) (Snapshot, Readings, error) {
 	} else if s.Prev != nil && s.Prev.At > 0 && s.Prev.At < r.At {
 		prev = s.Prev
 	}
-	snap := r.Snapshot(src, env, prev, diskPath)
-	s.prev, s.valid = r, true
+	snap := r.snapshot(env, mem, memTotal, r.DiskTotalBytes, prev)
+	if !s.valid || r.At != s.prev.At || r.At == 0 {
+		s.prev, s.valid = r, true
+	}
 	return snap, r, nil
 }
 
@@ -324,10 +357,11 @@ func Read(src Source, cgroupPath, diskPath string) (Readings, error) {
 	} else if r.CgroupOK = ok; ok {
 		r.Cgroup = &cg
 	}
-	_, avail, err := src.Disk(diskPath)
+	diskTotal, avail, err := src.Disk(diskPath)
 	if err != nil {
 		return Readings{}, err
 	}
+	r.DiskTotalBytes = diskTotal
 	r.DiskAvailableBytes = avail
 	return r, nil
 }
@@ -339,25 +373,44 @@ var pressureResources = []string{"cpu", "memory", "io"}
 // read at before this one (nil on a first reading): the deltas are
 // between the two readings.
 func (r Readings) Snapshot(src Source, env Environment, prev *Readings, diskPath string) Snapshot {
-	mem, total, _ := env.MemInfo()
-	diskTotal, _, _ := src.Disk(diskPath)
+	var mem, total uint64
+	if env.MemInfo != nil {
+		mem, total, _ = env.MemInfo()
+	}
+	diskTotal := r.DiskTotalBytes
+	if diskTotal == 0 && src != nil {
+		diskTotal, _, _ = src.Disk(diskPath)
+	}
+	return r.snapshot(env, mem, total, diskTotal, prev)
+}
+
+func (r Readings) snapshot(env Environment, mem, total, diskTotal uint64, prev *Readings) Snapshot {
 	d := Between(&r, prev)
+	nonSandbox := nonNegFinite(d.NonSandboxCPUs())
+	if env.CPUs > 0 {
+		nonSandbox = min(nonSandbox, float64(env.CPUs))
+	}
 	s := Snapshot{
 		OS: env.OS, Arch: env.Arch, KVM: env.KVM, Nested: env.Nested,
 		ArchCapabilities: env.ArchCapabilities, GPUs: env.GPUs,
-		CPUs:        float64(env.CPUs),
-		MemTotalGiB: float64(total) / GiB, MemAvailableGiB: float64(mem) / GiB,
-		DiskTotalGiB: float64(diskTotal) / GiB, DiskAvailableGiB: float64(r.DiskAvailableBytes) / GiB,
-		PSIAvailable: r.PSI,
-		CPU:          r.CPUPSI, Memory: r.MemPSI, IO: r.IOPSI,
-		SwapInPages:   d.SwapInPages,
-		NonSandboxCPU: d.NonSandboxCPUs(),
-		At:            r.At,
+		CPUs:              float64(max(0, env.CPUs)),
+		MemTotalGiB:       float64(total) / GiB,
+		MemAvailableGiB:   float64(mem) / GiB,
+		DiskTotalGiB:      float64(diskTotal) / GiB,
+		DiskAvailableGiB:  float64(r.DiskAvailableBytes) / GiB,
+		PSIAvailable:      r.PSI,
+		CPU:               r.CPUPSI,
+		Memory:            r.MemPSI,
+		IO:                r.IOPSI,
+		SwapInPages:       d.SwapInPages,
+		SwapInPagesPerSec: nonNegFinite(d.SwapInPagesPerSec()),
+		NonSandboxCPU:     nonSandbox,
+		At:                r.At,
 	}
 	if r.ProcRunning && r.CPU.Total.Value > 0 {
 		s.CPUTotalJiffies, s.CPUBusyJiffies = r.CPU.Total.Value, r.CPU.Busy.Value
 	}
-	if r.CgroupOK {
+	if r.CgroupOK && r.Cgroup != nil {
 		cg := *r.Cgroup
 		s.SandboxCgroup = &cg
 	}

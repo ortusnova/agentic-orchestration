@@ -4,6 +4,7 @@ package hostinfo
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,7 +101,8 @@ func vendorName(id string) string {
 func vramMiB(dev string) int {
 	for _, f := range []string{"mem_info_vram_total", "tile0/mem_info_vram_total"} {
 		if n, err := readUintFile(filepath.Join(dev, f)); err == nil {
-			return int(n / (1 << 20)) //nolint:gosec // VRAM does not overflow an int
+			mib := min(n/(1<<20), math.MaxInt)
+			return int(mib) //nolint:gosec // clamped to MaxInt
 		}
 	}
 	return 0
