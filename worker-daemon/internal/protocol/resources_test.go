@@ -20,15 +20,15 @@ func TestAxisBoundsJSON(t *testing.T) {
 		want protocol.AxisBounds
 		out  string
 	}{
-		{"flat zero", "0", protocol.AxisBounds{}, `{"min":0,"max":0}`},
-		{"flat scalar", "4", protocol.AxisBounds{Min: 4, Max: 4}, `{"min":4,"max":4}`},
-		{"flat fraction", "1.5", protocol.AxisBounds{Min: 1.5, Max: 1.5}, `{"min":1.5,"max":1.5}`},
+		{"flat zero", "0", protocol.AxisBounds{}, `0`},
+		{"flat scalar", "4", protocol.AxisBounds{Min: 4, Max: 4}, `4`},
+		{"flat fraction", "1.5", protocol.AxisBounds{Min: 1.5, Max: 1.5}, `1.5`},
 		{"bounds", `{"min": 2, "max": 12}`, protocol.AxisBounds{Min: 2, Max: 12}, `{"min":2,"max":12}`},
-		{"omitted max defaults to min", `{"min": 2}`, protocol.AxisBounds{Min: 2, Max: 2}, `{"min":2,"max":2}`},
-		{"null max defaults to min", `{"min": 2, "max": null}`, protocol.AxisBounds{Min: 2, Max: 2}, `{"min":2,"max":2}`},
-		{"omitted min defaults to max", `{"max": 3}`, protocol.AxisBounds{Min: 3, Max: 3}, `{"min":3,"max":3}`},
-		{"empty object", `{}`, protocol.AxisBounds{}, `{"min":0,"max":0}`},
-		{"flat scalar in whitespace", " 7\n", protocol.AxisBounds{Min: 7, Max: 7}, `{"min":7,"max":7}`},
+		{"omitted max defaults to min", `{"min": 2}`, protocol.AxisBounds{Min: 2, Max: 2}, `2`},
+		{"null max defaults to min", `{"min": 2, "max": null}`, protocol.AxisBounds{Min: 2, Max: 2}, `2`},
+		{"omitted min defaults to max", `{"max": 3}`, protocol.AxisBounds{Min: 3, Max: 3}, `3`},
+		{"empty object", `{}`, protocol.AxisBounds{}, `0`},
+		{"flat scalar in whitespace", " 7\n", protocol.AxisBounds{Min: 7, Max: 7}, `7`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -134,15 +134,21 @@ func TestRequiresFlatScalarsBackwardCompatible(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	// The bounds marshal as {min, max}, which every reader of the new
-	// protocol reads back to the same flat scalar; predicates it did not
-	// set are absent.
+	// The bounds marshal back as the flat scalars protocol 1 sent, so a
+	// reader of either protocol, the workbench among them, still reads a
+	// job that asks for exactly one size; the predicates it did not set
+	// are absent.
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(out, &m); err != nil {
 		t.Fatalf("marshal %s: %v", out, err)
 	}
 	if _, ok := m["predicates"]; ok {
 		t.Fatalf("marshaled unset predicates: %s", out)
+	}
+	// A job that asks for exactly one size writes protocol 1's flat
+	// scalars back, byte for byte, so an older reader still reads it.
+	if want := `{"capabilities":["smolvm","nested"],"cpu":4,"mem_gib":8,"disk_gib":20}`; string(out) != want {
+		t.Fatalf("marshaled %s, want the protocol 1 shape %s", out, want)
 	}
 	var back protocol.Requires
 	if err := json.Unmarshal(out, &back); err != nil {
@@ -336,6 +342,14 @@ func TestPredicatesMatchDeclaration(t *testing.T) {
 				t.Fatalf("matching altered the declaration: %+v", worker)
 			}
 		})
+	}
+
+	// A job that asks for no GPU runs on a worker without one; it does
+	// not run on a worker that has one, since that worker cannot give it
+	// none.
+	noGPU := protocol.Declaration{OS: "linux", Arch: "amd64"}
+	if !(protocol.CapabilityPredicates{GPU: &no}).Matches(noGPU) {
+		t.Error("a no-gpu job did not match a worker with no GPU")
 	}
 
 	bare := protocol.Declaration{OS: "linux", Arch: "amd64"}

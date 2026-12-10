@@ -300,3 +300,79 @@ func TestSolveAllocationDeterministic(t *testing.T) {
 		t.Fatalf("solving altered its input: %+v", in.Requires)
 	}
 }
+
+// TestSolveAllocationIdleLargeHost is the 32C/91G host with nothing
+// running on it: the whole host is headroom. A job scales well past its
+// min, but well short of the host, and leaves enough for a peer.
+func TestSolveAllocationIdleLargeHost(t *testing.T) {
+	t.Parallel()
+	in := protocol.AllocationInput{
+		Requires: job(),
+		Headroom: protocol.Term{CPU: 32, MemGiB: 91, DiskGiB: 2000},
+	}
+	got := protocol.SolveAllocation(in)
+	if !got.Admitted() {
+		t.Fatalf("deferred on an idle host: %+v", got.Deferred)
+	}
+	// Every axis scales: past min, and no further than max.
+	for _, a := range []struct {
+		name      string
+		b         protocol.AxisBounds
+		grant, hd float64
+	}{{"cpu", in.Requires.CPU, got.CPU, in.Headroom.CPU}, {"mem", in.Requires.MemGiB, got.MemGiB, in.Headroom.MemGiB}, {"disk", in.Requires.DiskGiB, got.DiskGiB, in.Headroom.DiskGiB}} {
+		if a.grant <= a.b.Min {
+			t.Errorf("%s grant %g did not scale past min %g on an idle host", a.name, a.grant, a.b.Min)
+		}
+		if a.grant > a.b.Max {
+			t.Errorf("%s grant %g exceeds max %g", a.name, a.grant, a.b.Max)
+		}
+		if a.grant >= a.hd {
+			t.Errorf("%s grant %g takes the whole idle headroom %g", a.name, a.grant, a.hd)
+		}
+		// Formula: min + clamp(fraction*(headroom-min), 0, max-min).
+		surplus := a.hd - a.b.Min
+		want := min(a.b.Min+protocol.SurplusFraction*surplus, a.b.Max)
+		if !close(a.grant, want) {
+			t.Errorf("%s grant %g, want %g", a.name, a.grant, want)
+		}
+	}
+	// Memory is close enough to its max that it fits the cap; cpu is
+	// capped by max too; a peer still has room for its min afterwards.
+	peer := protocol.Requires{CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(8)}
+	rest := protocol.Term{CPU: in.Headroom.CPU - got.CPU, MemGiB: in.Headroom.MemGiB - got.MemGiB, DiskGiB: in.Headroom.DiskGiB - got.DiskGiB}
+	if p := protocol.SolveAllocation(protocol.AllocationInput{Requires: peer, Headroom: rest}); !p.Admitted() {
+		t.Fatalf("a peer was starved by the first job: %+v left, %+v deferred", rest, p.Deferred)
+	}
+}
+
+// TestSolveAllocationSmallLaptop is the 4C/16G laptop: the host is just
+// above the job's mins, so the job runs cleanly, granted above min but
+// bounded by what little headroom there is, never the whole of it.
+func TestSolveAllocationSmallLaptop(t *testing.T) {
+	t.Parallel()
+	in := protocol.AllocationInput{
+		Requires: job(),
+		Headroom: protocol.Term{CPU: 4, MemGiB: 16, DiskGiB: 200},
+	}
+	got := protocol.SolveAllocation(in)
+	if !got.Admitted() {
+		t.Fatalf("deferred on a 4C/16G laptop: %+v", got.Deferred)
+	}
+	want := protocol.Term{CPU: 2 + 0.5*(4-2), MemGiB: 4 + 0.5*(16-4), DiskGiB: 40}
+	if !sameTerm(got.Grant(), want) {
+		t.Fatalf("grant %+v, want %+v on a 4C/16G laptop", got.Grant(), want)
+	}
+	if got.CPU < in.Requires.CPU.Min || got.MemGiB < in.Requires.MemGiB.Min {
+		t.Fatalf("grant %+v is below min", got.Grant())
+	}
+	// A copy of the very same job on this host is deferred: the laptop
+	// has no second share of its CPUs at the job's min.
+	rest := protocol.Term{CPU: in.Headroom.CPU - got.CPU, MemGiB: in.Headroom.MemGiB - got.MemGiB, DiskGiB: in.Headroom.DiskGiB - got.DiskGiB}
+	second := protocol.SolveAllocation(protocol.AllocationInput{Requires: in.Requires, Headroom: rest})
+	if second.Admitted() {
+		t.Fatalf("a second full job was admitted to 4C/16G: %+v", second.Grant())
+	}
+	if second.Deferred[0].Reason != protocol.ReasonReserveCPU {
+		t.Fatalf("second job deferred for %+v, want reserve_cpu", second.Deferred)
+	}
+}

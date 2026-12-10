@@ -84,11 +84,15 @@ func (a *AxisBounds) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// MarshalJSON writes a {min, max} object. An axis that asks for exactly
-// one size writes the object too, {min: v, max: v}, which every reader
-// of this protocol, old or new, accepts: it is the normalized form of
-// the flat scalar v.
+// MarshalJSON writes a {min, max} object when the axis scales, and the
+// flat scalar min when it does not: an axis that asks for exactly one
+// size, whatever shape it was read from, writes the protocol 1 scalar
+// back. A reader of either protocol, and the workbench beside it, then
+// reads a job that never scales exactly as it read it before.
 func (a AxisBounds) MarshalJSON() ([]byte, error) {
+	if a.Min == a.Max {
+		return json.Marshal(a.Min)
+	}
 	type bounds struct {
 		Min float64 `json:"min"`
 		Max float64 `json:"max"`
