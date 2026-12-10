@@ -336,6 +336,9 @@ func (d *Daemon) refusal(o *protocol.Offer) string {
 	if reason := protocol.RequireRefusal(o.Job.Requires); reason != "" {
 		return reason
 	}
+	if o.Job.Requires.Predicates != nil && !o.Job.Requires.Predicates.Matches(d.Declaration(s)) {
+		return "the job's capability predicates do not match this worker"
+	}
 	f, r := d.Free(s), o.Job.Requires.Grants()
 	switch {
 	case r.MemGiB > f.MemGiB:

@@ -332,6 +332,9 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 		return machine.Spec{}, config.Image{}, err
 	}
 	r := j.offer.Job.Requires
+	if reason := protocol.RequireRefusal(r); reason != "" {
+		return machine.Spec{}, config.Image{}, errors.New(reason)
+	}
 	img := j.d.cfg.Smolvm.Images[j.offer.Run.Image]
 	user := j.d.cfg.Smolvm.User
 	if img.User != "" {
@@ -342,13 +345,15 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 		return machine.Spec{}, config.Image{}, fmt.Errorf("host folders: %w", err)
 	}
 	labelKey, labelValue := j.d.cfg.Label()
+	nested := slices.Contains(r.Capabilities, CapabilityNested) ||
+		(r.Predicates != nil && r.Predicates.Nested != nil && *r.Predicates.Nested)
 	spec := machine.Spec{
 		Name: j.d.MachineName(j.id(), j.attempt()), Pack: pack, User: user,
 		CPUs: int(math.Ceil(r.CPU.Min)), MemMiB: int(math.Ceil(r.MemGiB.Min * 1024)), DiskGiB: int(math.Ceil(r.DiskGiB.Min)),
 		Labels: map[string]string{machine.LabelJob: j.id(), "worker-daemon.attempt": strconv.Itoa(j.attempt()),
 			labelKey: labelValue},
 		Share: filepath.Join(dir, "share"), Forwards: j.forwards(dir),
-		Nested: slices.Contains(r.Capabilities, CapabilityNested), Mounts: mounts,
+		Nested: nested, Mounts: mounts,
 	}
 	if img.LibDir != "" {
 		spec.HostEnv = []string{"SMOLVM_LIB_DIR=" + img.LibDir}
