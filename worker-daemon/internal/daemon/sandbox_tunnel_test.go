@@ -55,12 +55,14 @@ type mockACPGateway struct {
 	srv  *httptest.Server
 	fake *fakecp.Fake
 
-	mu                sync.Mutex
-	entries           map[mockGatewayKey]*mockGatewayEntry
-	history           []*mockGatewayEntry
-	deregisterCalls   int
-	keepStaleOnClose  bool
-	ignoreNextDeletes int
+	mu                  sync.Mutex
+	entries             map[mockGatewayKey]*mockGatewayEntry
+	history             []*mockGatewayEntry
+	deregisterCalls     int
+	keepStaleOnClose    bool
+	ignoreNextDeletes   int
+	registerStoredCh    chan mockGatewayKey
+	releaseRegisterResp chan struct{}
 }
 
 func startMockACPGateway(t *testing.T, pki *frontPKI, fake *fakecp.Fake) *mockACPGateway {
@@ -167,13 +169,11 @@ func (g *mockACPGateway) serveTunnel(w http.ResponseWriter, r *http.Request, cer
 	g.mu.Unlock()
 
 	var muxRef *flows.TunnelMux
-	var refMu sync.Mutex
+	var earlyClosed bool
 	mux, err := flows.AcceptSandboxTunnel(w, r, func() {
-		refMu.Lock()
-		m := muxRef
-		refMu.Unlock()
 		g.mu.Lock()
-		if cur, ok := g.entries[key]; ok && cur.mux == m {
+		earlyClosed = true
+		if cur, ok := g.entries[key]; ok && cur.mux == muxRef {
 			cur.closed = true
 			if !g.keepStaleOnClose {
 				delete(g.entries, key)
@@ -184,9 +184,6 @@ func (g *mockACPGateway) serveTunnel(w http.ResponseWriter, r *http.Request, cer
 	if err != nil {
 		return
 	}
-	refMu.Lock()
-	muxRef = mux
-	refMu.Unlock()
 
 	entry := &mockGatewayEntry{
 		key:            key,
@@ -200,8 +197,16 @@ func (g *mockACPGateway) serveTunnel(w http.ResponseWriter, r *http.Request, cer
 		mux:            mux,
 	}
 	g.mu.Lock()
-	g.entries[key] = entry
+	muxRef = mux
 	g.history = append(g.history, entry)
+	if earlyClosed {
+		entry.closed = true
+		if g.keepStaleOnClose {
+			g.entries[key] = entry
+		}
+	} else {
+		g.entries[key] = entry
+	}
 	g.mu.Unlock()
 
 	<-mux.Done()
@@ -252,7 +257,22 @@ func (g *mockACPGateway) serveRegister(w http.ResponseWriter, r *http.Request, c
 		}
 		g.entries[key] = entry
 		g.history = append(g.history, entry)
+		storedCh := g.registerStoredCh
+		releaseCh := g.releaseRegisterResp
 		g.mu.Unlock()
+		if storedCh != nil {
+			select {
+			case storedCh <- key:
+			default:
+			}
+		}
+		if releaseCh != nil {
+			select {
+			case <-releaseCh:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "registered"})
@@ -1128,5 +1148,86 @@ func TestSandboxTunnelInvalidOffersRefusedFast(t *testing.T) {
 				t.Errorf("created %d machines for invalid offer, want 0", len(h.backend.Machines()))
 			}
 		})
+	}
+}
+
+// TestSandboxTunnelHTTPRegisterCanceledInFlightDeregisters deterministically
+// reproduces daemon shutdown/cancellation after acp-gateway persists
+// POST /v1/sandbox/register but before the HTTP 201 response reaches the
+// worker, verifying that worker-daemon still issues DELETE /v1/sandbox/register,
+// closes the local sandboxmcp listener, and purges the single-use sandbox_token.
+func TestSandboxTunnelHTTPRegisterCanceledInFlightDeregisters(t *testing.T) {
+	s := defaults()
+	s.noUsage = true
+	s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: "k8s-sandbox"}
+	h, gw := newMTLSHarness(t, s)
+
+	storedCh := make(chan mockGatewayKey, 1)
+	releaseCh := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseCh:
+		default:
+			close(releaseCh)
+		}
+	})
+	gw.mu.Lock()
+	gw.registerStoredCh = storedCh
+	gw.releaseRegisterResp = releaseCh
+	gw.mu.Unlock()
+
+	key := mockGatewayKey{DispatchID: "disp-inflight-cancel", JobID: "ONS-7", Attempt: 1}
+	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+		j.Requires.Capabilities = []string{"k8s-sandbox"}
+		j.Run.Backend = "k8s-sandbox"
+		j.Run.Harness = protocol.HarnessACPGateway
+		j.Run.Command = ""
+		j.Run.Args = nil
+		j.Run.SandboxTunnel = &protocol.SandboxTunnel{
+			Mode:          protocol.SandboxTunnelModeHTTP,
+			DispatchID:    key.DispatchID,
+			ListenAddr:    "127.0.0.1:0",
+			AdvertiseHost: "127.0.0.1",
+		}
+		j.SandboxFlowURL = gw.URL()
+		j.StdioInput = nil
+		j.AlwaysKeepInputOpen = true
+	})
+
+	select {
+	case got := <-storedCh:
+		if got != key {
+			t.Fatalf("stored key = %+v, want %+v", got, key)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for POST /v1/sandbox/register to store entry; events: %s", h.describe())
+	}
+
+	entry := gw.active(key)
+	if entry == nil {
+		t.Fatal("expected active gateway registration before in-flight cancellation")
+	}
+	savedEndpoint := entry.endpointURL
+	savedTok := entry.sandboxToken
+
+	// Cancel the daemon while POST /v1/sandbox/register is still waiting for
+	// its HTTP response from the gateway.
+	h.stop()
+
+	if gw.active(key) != nil {
+		t.Fatal("gateway registration remained active after in-flight cancellation")
+	}
+	if gw.deregisters() < 1 {
+		t.Fatalf("deregister calls = %d, want >= 1", gw.deregisters())
+	}
+
+	// Local sandboxmcp HTTP endpoint must be closed / unreachable after teardown.
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, savedEndpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Authorization", "Bearer "+savedTok)
+	if postResp, err := http.DefaultClient.Do(req); err == nil {
+		_ = postResp.Body.Close()
+		if postResp.StatusCode == http.StatusOK {
+			t.Fatal("gVisor sandboxmcp endpoint still served 200 after in-flight cancel teardown")
+		}
 	}
 }

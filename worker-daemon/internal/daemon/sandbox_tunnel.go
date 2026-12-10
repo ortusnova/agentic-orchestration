@@ -308,6 +308,9 @@ func (j *job) startSandboxExposure(ctx context.Context, m machine.Machine, cfg r
 func (j *job) startReverseTunnelExposure(ctx context.Context, cfg resolvedSandboxTunnel, srv *sandboxmcp.Server, handler http.Handler, tokBytes []byte) (*sandboxExposure, error) {
 	var mux *flows.TunnelMux
 	err := j.retryWhileLeased(ctx, "sandbox tunnel", func() (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, context.Cause(ctx)
+		}
 		dialCtx, cancel := context.WithTimeout(ctx, max(j.d.heartbeatInterval()+5*time.Second, 15*time.Second))
 		defer cancel()
 		m, derr := j.flows.DialSandboxTunnel(dialCtx, flows.SandboxTunnelDialOptions{
@@ -318,6 +321,9 @@ func (j *job) startReverseTunnelExposure(ctx context.Context, cfg resolvedSandbo
 			WorkerID:       j.d.cfg.WorkerID,
 		})
 		if derr != nil {
+			if ctx.Err() != nil {
+				return false, fmt.Errorf("%w (%w)", context.Cause(ctx), derr)
+			}
 			if ref, ok := errors.AsType[*flows.TunnelRefusedError](derr); ok {
 				return retryableSandboxTunnelStatus(ref.Status), derr
 			}
@@ -412,7 +418,27 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 	})
 
 	conflictRecovered := false
+	maybeRegistered := false
+	deregister := func() {
+		dctx, cancel := context.WithTimeout(context.Background(), sandboxDeregisterTimeout)
+		defer cancel()
+		if derr := j.flows.DeregisterSandboxHTTP(dctx, flows.SandboxHTTPDeregisterOptions{
+			Flow:           cfg.flow,
+			RegisterURL:    cfg.registerURL,
+			DispatchID:     cfg.dispatchID,
+			IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
+			WorkerID:       j.d.cfg.WorkerID,
+		}); derr != nil {
+			j.log.Warn("sandbox deregister failed during teardown",
+				slog.String("dispatch_id", cfg.dispatchID),
+				slog.String("error", derr.Error()),
+			)
+		}
+	}
 	regErr := j.retryWhileLeased(ctx, "sandbox register", func() (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, context.Cause(ctx)
+		}
 		rctx, cancel := context.WithTimeout(ctx, max(j.d.heartbeatInterval()+5*time.Second, 15*time.Second))
 		defer cancel()
 		err := j.flows.RegisterSandboxHTTP(rctx, flows.SandboxHTTPRegisterOptions{
@@ -426,6 +452,7 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 			WorkerID:       j.d.cfg.WorkerID,
 		})
 		if err == nil {
+			maybeRegistered = true
 			return false, nil
 		}
 		if se, ok := errors.AsType[*flows.StatusError](err); ok {
@@ -444,32 +471,31 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 				dcancel()
 				return true, err
 			}
+			if se.Status >= 500 {
+				maybeRegistered = true
+			}
 			return retryableSandboxRegisterStatus(se.Status), err
+		}
+		// Transport, timeout, or context cancellation while POST /v1/sandbox/register
+		// was in flight: the gateway may have already stored the registration
+		// before the client read the response, so teardown must issue a
+		// best-effort DELETE /v1/sandbox/register.
+		maybeRegistered = true
+		if ctx.Err() != nil {
+			return false, fmt.Errorf("%w (%w)", context.Cause(ctx), err)
 		}
 		return true, err
 	})
 	if regErr != nil {
+		if maybeRegistered {
+			exp.deregisterFn = deregister
+		}
 		exp.Close()
 		return nil, regErr
 	}
 
 	exp.registered = true
-	exp.deregisterFn = func() {
-		dctx, cancel := context.WithTimeout(context.Background(), sandboxDeregisterTimeout)
-		defer cancel()
-		if derr := j.flows.DeregisterSandboxHTTP(dctx, flows.SandboxHTTPDeregisterOptions{
-			Flow:           cfg.flow,
-			RegisterURL:    cfg.registerURL,
-			DispatchID:     cfg.dispatchID,
-			IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
-			WorkerID:       j.d.cfg.WorkerID,
-		}); derr != nil {
-			j.log.Warn("sandbox deregister failed during teardown",
-				slog.String("dispatch_id", cfg.dispatchID),
-				slog.String("error", derr.Error()),
-			)
-		}
-	}
+	exp.deregisterFn = deregister
 
 	j.log.Info("cluster-internal sandboxmcp registered",
 		slog.String("dispatch_id", cfg.dispatchID),
