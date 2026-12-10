@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -237,6 +238,19 @@ func (d *Daemon) Free(s hostinfo.Snapshot) protocol.Free {
 // runSlots is how many jobs run at once on the host of snapshot s.
 func (d *Daemon) runSlots(s hostinfo.Snapshot) int { return d.cfg.Slots(s.CPUs, s.MemTotalGiB) }
 
+// isK8sSandbox reports whether this daemon runs the Kubernetes agent-sandbox
+// (gVisor) backend rather than local smolvm.
+func (d *Daemon) isK8sSandbox() bool {
+	return d.cfg.Backend == config.BackendK8sSandbox || d.backend.Name() == config.BackendK8sSandbox
+}
+
+// offerRequiresNested reports whether r asks for nested virtualization via
+// either legacy capabilities or structured predicates.
+func offerRequiresNested(r protocol.Requires) bool {
+	return slices.Contains(r.Capabilities, CapabilityNested) ||
+		(r.Predicates != nil && r.Predicates.Nested != nil && *r.Predicates.Nested)
+}
+
 // Declaration is the check-in body for snapshot s.
 func (d *Daemon) Declaration(s hostinfo.Snapshot) protocol.Declaration {
 	running, _ := d.reserved()
@@ -245,7 +259,13 @@ func (d *Daemon) Declaration(s hostinfo.Snapshot) protocol.Declaration {
 		backends = append(backends, d.backend.Name())
 	}
 	_, r := d.reserved()
-	return protocol.Declaration{OS: s.OS, Arch: s.Arch, KVM: s.KVM, Nested: s.Nested && (d.cfg.Smolvm.Nested == nil || *d.cfg.Smolvm.Nested), Backends: backends,
+	kvm := s.KVM
+	nested := s.Nested && (d.cfg.Smolvm.Nested == nil || *d.cfg.Smolvm.Nested)
+	if d.isK8sSandbox() {
+		kvm = false
+		nested = false
+	}
+	return protocol.Declaration{OS: s.OS, Arch: s.Arch, KVM: kvm, Nested: nested, Backends: backends,
 		RunSlots: d.runSlots(s), Running: running, Free: d.Free(s),
 		Used:      protocol.Free(r),
 		Unmanaged: d.unmanagedSeen(), DeployEnv: d.cfg.DeployEnv}
@@ -323,8 +343,14 @@ func (d *Daemon) refusal(o *protocol.Offer) string {
 	if o.Run.Backend != d.backend.Name() {
 		return fmt.Sprintf("run.backend %q is not served by this worker (it runs %s)", o.Run.Backend, d.backend.Name())
 	}
-	if _, err := d.cfg.Smolvm.Pack(o.Run.Image); err != nil {
-		return err.Error()
+	if d.isK8sSandbox() {
+		if offerRequiresNested(o.Job.Requires) {
+			return "k8s-sandbox backend does not support nested virtualization"
+		}
+	} else {
+		if _, err := d.cfg.Smolvm.Pack(o.Run.Image); err != nil {
+			return err.Error()
+		}
 	}
 	s, err := d.probe.Snapshot(d.cfg.DiskPath)
 	if err != nil {
