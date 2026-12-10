@@ -30,15 +30,16 @@ const (
 	// HeaderDispatchID, HeaderJobID, HeaderAttempt, HeaderWorkstreamID,
 	// HeaderPolicy, HeaderWorker, HeaderRole, HeaderHarness, and
 	// HeaderSandboxToken carry session and sandbox metadata.
-	HeaderDispatchID   = "X-Ortus-Dispatch-ID"
-	HeaderJobID        = "X-Ortus-Job-ID"
-	HeaderAttempt      = "X-Ortus-Attempt"
-	HeaderWorkstreamID = "X-Ortus-Workstream-ID"
-	HeaderPolicy       = "X-Ortus-Policy"
-	HeaderWorker       = "X-Ortus-Worker"
-	HeaderRole         = "X-Ortus-Role"
-	HeaderHarness      = "X-Ortus-Harness"
-	HeaderSandboxToken = "X-Ortus-Sandbox-Token" // #nosec G101 -- HTTP header name, not a credential
+	HeaderDispatchID       = "X-Ortus-Dispatch-ID"
+	HeaderSortieDispatchID = "X-Sortie-Dispatch-ID"
+	HeaderJobID            = "X-Ortus-Job-ID"
+	HeaderAttempt          = "X-Ortus-Attempt"
+	HeaderWorkstreamID     = "X-Ortus-Workstream-ID"
+	HeaderPolicy           = "X-Ortus-Policy"
+	HeaderWorker           = "X-Ortus-Worker"
+	HeaderRole             = "X-Ortus-Role"
+	HeaderHarness          = "X-Ortus-Harness"
+	HeaderSandboxToken     = "X-Ortus-Sandbox-Token" // #nosec G101 -- HTTP header name, not a credential
 
 	// Fallback signaling headers returned on 503 when the central breaker is open.
 	HeaderStopCause       = "X-ACP-Stop-Cause"
@@ -678,7 +679,12 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			continue
 		}
-		relayURL := s.relay.RegisterExternal(srv)
+		var relayURL string
+		if isGuestLoopbackSortieMCPURL(u) {
+			relayURL = s.relay.RegisterSandboxForward(srv, u)
+		} else {
+			relayURL = s.relay.RegisterExternal(srv)
+		}
 		seenNames[srv.Name] = true
 		mcpServers = append(mcpServers, acpclient.MCPServer{
 			Type: "http",

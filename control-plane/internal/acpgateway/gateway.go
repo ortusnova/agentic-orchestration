@@ -455,11 +455,16 @@ type deleteSandboxRequest struct {
 }
 
 func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
-	if !matchesTokenDigest(r, g.controlDigest) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST or DELETE only")
 		return
 	}
+	grant, ok := g.authenticateSandboxRegister(w, r)
+	if !ok {
+		return
+	}
+
 	switch r.Method {
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -479,6 +484,14 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 			JobID:      strings.TrimSpace(req.JobID),
 			Attempt:    req.Attempt,
 		}
+		if err := key.Validate(); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateSandboxKeyConsistency(r, key); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		var ttl time.Duration
 		if req.TTLSeconds < 0 {
 			writeJSONError(w, http.StatusBadRequest, "ttl_seconds must be non-negative")
@@ -486,6 +499,9 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.TTLSeconds > 0 {
 			ttl = time.Duration(req.TTLSeconds) * time.Second
+		}
+		if !g.authorizeSandboxRegisterScope(w, r, grant, key) {
+			return
 		}
 		if err := g.sandboxes.RegisterHTTP(key, req.EndpointURL, req.SandboxToken, ttl); err != nil {
 			status := http.StatusBadRequest
@@ -507,29 +523,13 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodDelete:
-		key, err := parseSandboxKeyFromRequest(r)
+		key, err := parseDeleteSandboxKey(w, r)
 		if err != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			var req deleteSandboxRequest
-			if derr := dec.Decode(&req); derr != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			if _, terr := dec.Token(); !errors.Is(terr, io.EOF) {
-				writeJSONError(w, http.StatusBadRequest, "trailing data in delete body")
-				return
-			}
-			key = SandboxKey{
-				DispatchID: strings.TrimSpace(req.DispatchID),
-				JobID:      strings.TrimSpace(req.JobID),
-				Attempt:    req.Attempt,
-			}
-			if verr := key.Validate(); verr != nil {
-				writeJSONError(w, http.StatusBadRequest, verr.Error())
-				return
-			}
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !g.authorizeSandboxRegisterScope(w, r, grant, key) {
+			return
 		}
 		if !g.sandboxes.Delete(key) {
 			writeJSONError(w, http.StatusNotFound, "sandbox registration not found")
@@ -545,16 +545,106 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 			"job_id":      key.JobID,
 			"attempt":     key.Attempt,
 		})
-
-	default:
-		w.Header().Set("Allow", "POST, DELETE")
-		writeJSONError(w, http.StatusMethodNotAllowed, "POST or DELETE only")
 	}
+}
+
+func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Request) (*SortieGrant, bool) {
+	tok := bearerToken(r.Header.Get("Authorization"))
+	if tok == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	if matchesTokenDigest(r, g.controlDigest) {
+		return nil, true
+	}
+	grant, err := g.introspector.Introspect(r.Context(), tok)
+	if err != nil {
+		g.log.Warn("acp-gateway sandbox: sortie introspection unavailable",
+			slog.String("method", r.Method),
+			slog.String("error", err.Error()),
+		)
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusServiceUnavailable, "sortie token introspection unavailable")
+		return nil, false
+	}
+	if grant == nil {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
+		writeJSONError(w, http.StatusUnauthorized, "invalid or expired token")
+		return nil, false
+	}
+	return grant, true
+}
+
+func (g *Gateway) authorizeSandboxRegisterScope(w http.ResponseWriter, r *http.Request, grant *SortieGrant, key SandboxKey) bool {
+	if grant == nil {
+		return true
+	}
+	if grant.Job != key.JobID || grant.Attempt != key.Attempt || !g.introspector.FlowAllowed(grant.Flow) {
+		g.log.Warn("acp-gateway sandbox: register token scope mismatch",
+			slog.String("method", r.Method),
+			slog.String("job_id", key.JobID),
+			slog.Uint64("attempt", key.Attempt),
+			slog.String("grant_job", grant.Job),
+			slog.Uint64("grant_attempt", grant.Attempt),
+			slog.String("grant_flow", grant.Flow),
+		)
+		writeJSONError(w, http.StatusForbidden, "job token does not match requested job, attempt, or flow")
+		return false
+	}
+	return true
+}
+
+func parseDeleteSandboxKey(w http.ResponseWriter, r *http.Request) (SandboxKey, error) {
+	if hasSandboxKeyInRequest(r) {
+		return parseSandboxKeyFromRequest(r)
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var req deleteSandboxRequest
+	if err := dec.Decode(&req); err != nil {
+		return SandboxKey{}, fmt.Errorf("invalid delete body: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return SandboxKey{}, errors.New("trailing data in delete body")
+	}
+	key := SandboxKey{
+		DispatchID: strings.TrimSpace(req.DispatchID),
+		JobID:      strings.TrimSpace(req.JobID),
+		Attempt:    req.Attempt,
+	}
+	if err := key.Validate(); err != nil {
+		return SandboxKey{}, err
+	}
+	if err := validateSandboxKeyConsistency(r, key); err != nil {
+		return SandboxKey{}, err
+	}
+	return key, nil
+}
+
+func hasSandboxKeyInRequest(r *http.Request) bool {
+	q := r.URL.Query()
+	for _, k := range []string{"dispatch_id", "job_id", "attempt"} {
+		if strings.TrimSpace(q.Get(k)) != "" {
+			return true
+		}
+	}
+	for _, h := range []string{HeaderDispatchID, HeaderSortieDispatchID, HeaderJobID, HeaderAttempt} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseSandboxKeyFromRequest(r *http.Request) (SandboxKey, error) {
 	q := r.URL.Query()
-	dispatchID := cmp.Or(strings.TrimSpace(q.Get("dispatch_id")), strings.TrimSpace(r.Header.Get(HeaderDispatchID)))
+	dispatchID := cmp.Or(
+		strings.TrimSpace(q.Get("dispatch_id")),
+		strings.TrimSpace(r.Header.Get(HeaderDispatchID)),
+		strings.TrimSpace(r.Header.Get(HeaderSortieDispatchID)),
+	)
 	jobID := cmp.Or(strings.TrimSpace(q.Get("job_id")), strings.TrimSpace(r.Header.Get(HeaderJobID)))
 	attemptStr := cmp.Or(strings.TrimSpace(q.Get("attempt")), strings.TrimSpace(r.Header.Get(HeaderAttempt)))
 	if attemptStr == "" {
@@ -572,7 +662,46 @@ func parseSandboxKeyFromRequest(r *http.Request) (SandboxKey, error) {
 	if err := key.Validate(); err != nil {
 		return SandboxKey{}, err
 	}
+	if err := validateSandboxKeyConsistency(r, key); err != nil {
+		return SandboxKey{}, err
+	}
 	return key, nil
+}
+
+func validateSandboxKeyConsistency(r *http.Request, key SandboxKey) error {
+	q := r.URL.Query()
+	for _, chk := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"query dispatch_id", q.Get("dispatch_id"), key.DispatchID},
+		{HeaderDispatchID, r.Header.Get(HeaderDispatchID), key.DispatchID},
+		{HeaderSortieDispatchID, r.Header.Get(HeaderSortieDispatchID), key.DispatchID},
+		{"query job_id", q.Get("job_id"), key.JobID},
+		{HeaderJobID, r.Header.Get(HeaderJobID), key.JobID},
+	} {
+		if v := strings.TrimSpace(chk.got); v != "" && v != chk.want {
+			return fmt.Errorf("conflicting %s %q", chk.name, v)
+		}
+	}
+	for _, chk := range []struct {
+		name string
+		got  string
+	}{
+		{"query attempt", q.Get("attempt")},
+		{HeaderAttempt, r.Header.Get(HeaderAttempt)},
+	} {
+		v := strings.TrimSpace(chk.got)
+		if v == "" {
+			continue
+		}
+		a, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || a == 0 || a != key.Attempt {
+			return fmt.Errorf("conflicting %s %q", chk.name, v)
+		}
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
