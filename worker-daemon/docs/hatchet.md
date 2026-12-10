@@ -106,5 +106,7 @@ Hatchet engine (`internal/hatchet/mockengine_test.go` and
 `internal/daemon/hatchetengine_test.go`) that requires the Pomerium client
 certificate and the bearer token on every RPC. They cover registration and
 label advertising, deploy_env isolation refusals, the four-step engineering
-run, the quota and human-wait stop mapping, and Sortie-only startup when
-the configuration omits Hatchet.
+run through the concrete `engineering.Adapter` (signed plan store, Git
+bundle workspace and sandbox executor), the worker's real dial path
+(`cp.TLSConfig` plus the token file), the quota and human-wait stop mapping,
+and Sortie-only startup when the configuration omits Hatchet.

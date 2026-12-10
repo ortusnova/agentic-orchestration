@@ -209,6 +209,58 @@ func TestBuildLabelsAndMatchIsolation(t *testing.T) {
 	}
 }
 
+// TestMatchEnforcesEachCapability checks every capability label Match applies
+// beyond deploy_env: nested, GPU, CPU, mem_gib, disk_gib and the operator's
+// extra_labels. A worker short of any one refuses the step, and a worker that
+// has them all claims it.
+func TestMatchEnforcesEachCapability(t *testing.T) {
+	labels := WorkerLabels{
+		DeployEnv: "prod", WorkerID: "taichi-prod", Nested: true, GPU: "rtx-4090",
+		CPU: 28, MemGiB: 64, DiskGiB: 450, Sticky: true,
+		Extra: map[string]string{"pool": "bare-metal"},
+	}
+	cases := map[string]struct {
+		req     StepRequirements
+		allowed bool
+	}{
+		"within every capability": {req: StepRequirements{DeployEnv: "prod"}, allowed: true},
+		"nested":                  {req: StepRequirements{DeployEnv: "prod", Nested: true}, allowed: true},
+		"gpu exact":               {req: StepRequirements{DeployEnv: "prod", GPU: "rtx-4090"}, allowed: true},
+		"gpu any":                 {req: StepRequirements{DeployEnv: "prod", GPU: "any"}, allowed: true},
+		"cpu enough":              {req: StepRequirements{DeployEnv: "prod", MinCPU: 16}, allowed: true},
+		"mem enough":              {req: StepRequirements{DeployEnv: "prod", MinMemGiB: 32}, allowed: true},
+		"disk enough":             {req: StepRequirements{DeployEnv: "prod", MinDiskGiB: 100}, allowed: true},
+		"extra label match":       {req: StepRequirements{DeployEnv: "prod", RequiredLabels: map[string]string{"pool": "bare-metal"}}, allowed: true},
+
+		"gpu mismatch":         {req: StepRequirements{DeployEnv: "prod", GPU: "a100"}},
+		"cpu short":            {req: StepRequirements{DeployEnv: "prod", MinCPU: 64}},
+		"mem short":            {req: StepRequirements{DeployEnv: "prod", MinMemGiB: 128}},
+		"disk short":           {req: StepRequirements{DeployEnv: "prod", MinDiskGiB: 1000}},
+		"extra label absent":   {req: StepRequirements{DeployEnv: "prod", RequiredLabels: map[string]string{"pool": "spot"}}},
+		"extra label unknown":  {req: StepRequirements{DeployEnv: "prod", RequiredLabels: map[string]string{"zone": "eu"}}},
+		"deploy_env mismatch":  {req: StepRequirements{DeployEnv: "dev"}},
+		"deploy_env unlabeled": {req: StepRequirements{}},
+	}
+	for name, c := range cases {
+		if got := Match(labels, c.req); got.Allowed != c.allowed {
+			t.Fatalf("%s: Match = %+v, want allowed=%v", name, got, c.allowed)
+		}
+	}
+
+	// A worker without a GPU is not "any" GPU.
+	noGPU := labels
+	noGPU.GPU = "none"
+	if got := Match(noGPU, StepRequirements{DeployEnv: "prod", GPU: "any"}); got.Allowed {
+		t.Fatalf("a worker without a GPU cannot claim a GPU step: %+v", got)
+	}
+	// A worker without nesting cannot claim a nested step.
+	notNested := labels
+	notNested.Nested = false
+	if got := Match(notNested, StepRequirements{DeployEnv: "prod", Nested: true}); got.Allowed || got.Reason != "step requires nested=true" {
+		t.Fatalf("a worker without nesting cannot claim a nested step: %+v", got)
+	}
+}
+
 func TestBuildLabelsHonoursExtraAndReserved(t *testing.T) {
 	reserveMem := 4.0
 	floorDisk := 10.0

@@ -198,6 +198,44 @@ func backoffShort(t *testing.T) {
 	})
 }
 
+// TestProductionDialBuildsMTLSAndBearerFromConfig checks the worker's real
+// dial path: a configuration with no test dial options dials the engine with
+// cp.TLSConfig's client certificate and the bearer token read from
+// config.Hatchet.TokenFile, so it registers against Pomerium downstream_mtls.
+func TestProductionDialBuildsMTLSAndBearerFromConfig(t *testing.T) {
+	backoffShort(t)
+	f, e := newFixtures(t, "taichi-prod")
+	e.deployEn = "prod"
+	cfg := f.config(e)
+	// No TLS override and no DialOptions: the worker builds both from the
+	// configuration, exactly as a deployed host does.
+	w, err := NewWorker(Options{
+		Config:   cfg,
+		Registry: mustRegistry(t, countingSteps(&map[string]int{})...),
+		Probe:    staticProbe{snap},
+		Log:      discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := runWorker(t, w)
+	waitFor(t, "registration over the production dial path", func() bool { return w.WorkerID() != "" })
+	e.mu.Lock()
+	sans, tokens := append([]string(nil), e.clientSANs...), append([]string(nil), e.tokens...)
+	e.mu.Unlock()
+	if len(sans) == 0 || sans[0] != "taichi-prod" {
+		t.Fatalf("the engine sees the configuration's client certificate, saw %v", sans)
+	}
+	for _, tok := range tokens {
+		if tok != "hatchet-prod-token" {
+			t.Fatalf("the engine saw token %q", tok)
+		}
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("a clean shutdown returns nil: %v", err)
+	}
+}
+
 func TestRPCWithoutBearerTokenIsRefused(t *testing.T) {
 	f, e := newFixtures(t, "taichi-prod")
 	// Drop the bearer interceptor: the client certificate alone is not
