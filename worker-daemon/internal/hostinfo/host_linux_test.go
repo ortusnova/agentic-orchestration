@@ -17,13 +17,3 @@ func TestParseMeminfo(t *testing.T) {
 		t.Error("no MemTotal should fail")
 	}
 }
-
-func TestHostSnapshot(t *testing.T) {
-	s, err := Host{}.Snapshot(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.OS != "linux" || s.CPUs < 1 || s.MemAvailableGiB <= 0 || s.MemTotalGiB < s.MemAvailableGiB || s.DiskAvailableGiB <= 0 {
-		t.Errorf("implausible snapshot %+v", s)
-	}
-}

@@ -54,9 +54,11 @@ the start instead of being ignored.
     "identity_header": "X-Sortie-Worker-Identity",
     "tls": { "cert_file": "", "key_file": "", "ca_file": "", "server_name": "" }
   },
-  "run_slots": 2,
-  "reserve": { "mem_gib": 16, "cpu": 2 },
-  "floor": { "disk_gib": 50 },
+  "run_slots": 0,
+  "reserve": { "mem_gib": 16, "cpu": 2, "mem_pct": 10, "cpu_pct": 10 },
+  "floor": { "disk_gib": 50, "disk_pct": 5 },
+  "pressure": { "high_pct": 20, "recovery_pct": 10, "swap_in_pages_per_sec": 100, "yield_after": "30s" },
+  "cgroup": { "slice": "ortus-sandboxes.slice", "cpu_weight": 15, "io_weight": 15, "nice": 10, "oom_score_adjust": 500, "memory_high_pct": 90 },
   "smallest_job": { "cpu": 2, "mem_gib": 8, "disk_gib": 20 },
   "state_dir": "/var/lib/worker-daemon",
   "disk_path": "/var/lib/smolvm",
@@ -80,9 +82,20 @@ the start instead of being ignored.
 | `control_plane.tls.ca_file` | no | system roots | The CA that signs the control plane's (and the flows') server certificates. |
 | `control_plane.tls.server_name` | no | the URL's host | The name to verify the server certificate against. |
 | `run_slots` | no | from the host | How many jobs run at once. Unset or `0`: as many `smallest_job`s as the host's CPUs and memory hold above `reserve`, at least one. See [Run slots](#run-slots). |
-| `reserve.mem_gib` | yes | | Memory, in GiB, the host keeps for itself. `free.mem_gib` is what the host has available less this, less what running jobs were promised. |
+| `reserve.mem_gib` | one of | | Memory, in GiB, the host keeps for itself. `free.mem_gib` is what the host has available less this, less what running jobs were promised. Required unless `reserve.mem_pct` is set. |
 | `reserve.cpu` | no | `0` | CPUs the host keeps for itself. |
-| `floor.disk_gib` | yes | | Disk, in GiB, kept free on `disk_path`'s file system. `free.disk_gib` is what is available there less this, less running jobs' disks. |
+| `reserve.mem_pct`, `reserve.cpu_pct` | no | `0` | The share of the host's memory and CPUs it keeps, a percentage. With a fixed figure too, the larger of the two is kept on each axis: `max(fixed, pct * total)`, so a laptop keeps its floor and a big host its share. Setting only the share defaults it to `10`. |
+| `floor.disk_gib` | one of | | Disk, in GiB, kept free on `disk_path`'s file system. `free.disk_gib` is what is available there less this, less running jobs' disks. Required unless `floor.disk_pct` is set. |
+| `floor.disk_pct` | no | `0` | The share of the file system kept free, a percentage; `max(disk_gib, disk_pct * total)`. Setting only the share defaults it to `5`. |
+| `pressure.high_pct` | no | `20` | The pressure-stall percentage, in any window, at which the host stops taking new work (Linux PSI; no effect where the kernel has none). |
+| `pressure.recovery_pct` | no | half of `high_pct` | The percentage pressure must fall below to take work again: the hysteresis that keeps a host hovering at the watermark from flapping. Below `high_pct`. |
+| `pressure.swap_in_pages_per_sec` | no | `100` | Pages a second the host may swap in before it counts as thrashing. |
+| `pressure.yield_after` | no | `30s` | How long pressure or thrashing must hold before a running job is yielded rather than merely declining new ones. Seconds (`30`) or a duration string (`"1m"`); at least `1s`. |
+| `cgroup.slice` | no | `ortus-sandboxes.slice` | The cgroup v2 slice the sandboxes run in, relative to `/sys/fs/cgroup`. One or more `.slice` names. Ignored where the host has no cgroup v2. |
+| `cgroup.cpu_weight`, `cgroup.io_weight` | no | `15` | `cpu.weight` and the default of `io.weight`: the slice's share of contended CPU and IO, `1`–`10000`. |
+| `cgroup.nice` | no | `10` | The niceness the slice's tasks run at, `-20`–`19`. |
+| `cgroup.oom_score_adjust` | no | `500` | How much likelier the kernel is to kill a sandbox than other work, `-1000`–`1000`. |
+| `cgroup.memory_high_pct` | no | `90` | The slice's soft memory limit as a percentage of the host's memory: it is throttled before the host is squeezed. |
 | `smallest_job.cpu`, `mem_gib`, `disk_gib` | no | `0` | What the smallest job this worker should take needs. The daemon does not poll while less than this is free. |
 | `state_dir` | yes | | Absolute. Holds one directory per running job (`jobs/<job>-<attempt>`, mode 0700; when the forwarders' socket paths in it would be too long for a Unix socket, a prefix of the job's name and a hash of its ID take the place of `<job>`): the job's record (`job.json`, without its tokens), the workspace seed, the exported bundle and the forwarders' sockets. Removed when the job ends; kept across a restart of the daemon, which adopts the job. Keep the path short: a Unix socket path is limited to 108 bytes on Linux and 104 on macOS. |
 | `disk_path` | no | `state_dir` | Where free disk is measured: the file system smolvm keeps machines on. |
@@ -107,6 +120,24 @@ running jobs were promised, rounded down and never below zero. With
 `free.mem_gib: 4`. A machine takes its memory and disk as it uses them, so
 counting a running job's whole share can count part of it twice; that errs
 toward keeping the reserve.
+
+With `reserve.cpu_pct`, `reserve.mem_pct` or `floor.disk_pct`, each axis
+reserve is `max(fixed, pct * total)` of the host's own figures, read at
+every check-in. A file that names only `reserve.cpu`, `reserve.mem_gib` and
+`floor.disk_gib` keeps exactly those, as it always has.
+
+### Pressure and the cgroup slice
+
+On Linux the daemon also reads `/proc/pressure/*` (the share of time the
+CPU, memory or IO was stalled), `/proc/vmstat`'s swap-ins, `/proc/stat` and
+the sandbox slice's cgroup v2 `cpu.stat`, so the host's own work (a
+desktop, an LLM server) is not mistaken for free CPU. The `pressure` block
+sets when that pressure declines new work and, after `yield_after`, yields
+a running one. The `cgroup` block sets the slice's weights and soft memory
+limit, so a full set of sandboxes stays polite to the rest of the host. A
+host without PSI or cgroup v2, including macOS, keeps working: those
+figures read zero, and memory and disk fall back to `MemAvailable` and the
+free space of `disk_path`.
 
 The daemon polls only while a run slot is free and what it would declare
 holds `smallest_job`. When an offered job's `requires` exceeds what is free
