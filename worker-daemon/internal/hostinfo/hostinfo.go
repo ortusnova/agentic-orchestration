@@ -26,6 +26,13 @@ type Snapshot struct {
 	// DiskAvailableGiB is the space an unprivileged writer has left on
 	// the file system of the disk path.
 	DiskAvailableGiB float64
+	// PSICPUAvg10, PSIMemAvg10 and PSIIOAvg10 are the host's pressure
+	// stall information, in percent: the share of the last ten seconds
+	// at least one task stalled on CPU, memory or I/O. They are NaN on a
+	// host that measures none (adaptive-resource-allocation).
+	PSICPUAvg10 float64
+	PSIMemAvg10 float64
+	PSIIOAvg10  float64
 }
 
 // Probe reads a snapshot.
@@ -46,10 +53,14 @@ func (Host) Snapshot(diskPath string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	// A host that measures no pressure, or fails to read it, is no
+	// reason to refuse a snapshot: its pressure axes stay NaN.
+	pc, pm, pi, _ := psiAvg10()
 	return Snapshot{
 		OS: runtime.GOOS, Arch: runtime.GOARCH,
 		KVM: hasKVM(), Nested: hasNested(),
 		CPUs:        float64(runtime.NumCPU()),
 		MemTotalGiB: float64(total) / GiB, MemAvailableGiB: float64(mem) / GiB, DiskAvailableGiB: float64(disk) / GiB,
+		PSICPUAvg10: pc, PSIMemAvg10: pm, PSIIOAvg10: pi,
 	}, nil
 }

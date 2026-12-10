@@ -59,13 +59,59 @@ daemon polls Sortie exactly as before, and no Hatchet worker runs.
    `not_authorized`, `quota_stopped`, `human_wait`, `refused`, `fail`,
    `cancel` or `retry`. Every kind but `retry` sets `should_not_retry`:
    a quota stop, a human wait and a refusal are not retried in place.
-5. **Heartbeat** on `Dispatcher/Heartbeat` every four seconds.
+5. **Heartbeat** on `Dispatcher/Heartbeat` every four seconds. Each beat
+   re-reads the host and refreshes the labels that move: the free
+   `cpu`, `mem_gib` and `disk_gib`, the PSI figures `psi_cpu_avg10`,
+   `psi_mem_avg10` and `psi_io_avg10`, the `pressure` level, the
+   `pressure_gate_open` gate and its typed `deferral_reason`
+   (`psi_cpu`, `psi_mem`, `psi_io`). A host at or above `hatchet.PSICritical`
+   percent pressure closes its gate; a high-pressure host keeps it open and
+   placement steers away from it. Labels never read at startup stay what
+   they are: only headroom and pressure move.
 6. **Deregister** with `Dispatcher/Unsubscribe` on shutdown, after the
    steps in flight finish.
 
 The worker's own Pomerium connection also serves the engine's other v1
 services: `WorkflowService`, `EventsService`, `v1.AdminService` and
 `v1.V1Dispatcher` (`internal/hatchet.Services`).
+
+## Placement: capability predicates and resource axes
+
+A step's requirements strictly separate **capability predicates** —
+`deploy_env`, `nested`, `gpu`, `gpu_vram_gib`, `gpu_arch`, `os`, `arch`,
+`backend`/`gvisor`, and `required_labels` — from three independent
+**resource axes**, each a `{min, max}` bound: `min_cpu`/`max_cpu`,
+`min_mem_gib`/`max_mem_gib` and `min_disk_gib`/`max_disk_gib`. The flat
+`min_cpu`, `min_mem_gib` and `min_disk_gib` of protocol 1 still read; an
+axis may also be `{"min": 2, "max": 12}`.
+
+Placement is two-phase and deterministic (`internal/hatchet/placement.go`):
+
+- **Phase 1** (`FilterEligible`, which `Match` and `VerifyAssignment` use)
+  hard-filters every host by all capability predicates, by an open pressure
+  gate, then by all three min axes. A host with abundant headroom but no
+  `nested` or GPU capability is excluded with a structured `Refusal`
+  (`capability`, `pressure` or `resource`, and the failing code).
+- **Phase 2** (`ScoreCandidate`, then `SelectWorker`) ranks the eligible
+  hosts: a capability-free step prefers a host whose scarce capability it
+  does not need — a Talos `gVisor` host over a nested KVM or GPU
+  workstation, keeping those for the steps that need them — then prefers
+  more free slots, the step's preferred worker, the lowest live PSI, and
+  more headroom. The order is total: the same hosts and step always give
+  the same decision.
+
+A step that finds its host under pressure returns `hatchet.YieldFor(reason,
+worker, snapshotRef)`, which wraps `ErrPressureYield` and carries
+`ResumeSnapshotRef`. Hatchet reports it with kind `pressure_yield` and
+`should_not_retry`, so the step is rescheduled on another host and resumed
+from that snapshot rather than retried in place.
+
+Every attempt logs `ResourceTelemetry` — `requested`, `max`, `allocated`
+and `peak` (`peak_cpu`, `peak_mem_gib`, `peak_disk_gib`) — under flat
+OpenObserve attributes, and reports `allocated` and `peak` on protocol 1's
+`Report`. `workbench resource-telemetry` calibrates `{min, max}` bounds
+from those records.
+
 
 ## The engineering deliverable
 

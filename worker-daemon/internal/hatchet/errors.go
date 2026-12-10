@@ -40,6 +40,11 @@ const (
 	// ErrorKindRefused maps hatchet.ErrStepRefused: this worker's
 	// deploy_env or capability labels do not match the step's.
 	ErrorKindRefused ErrorKind = "refused"
+	// ErrorKindPressureYield maps hatchet.ErrPressureYield: the worker
+	// stopped the step because its host ran out of pressure headroom.
+	// The step is not retried here; the engine reschedules it on another
+	// host, resuming from the snapshot the error names.
+	ErrorKindPressureYield ErrorKind = "pressure_yield"
 )
 
 // Classify returns how a step's error should be reported to Hatchet.
@@ -55,6 +60,8 @@ func Classify(err error) ErrorKind {
 		return ErrorKindHumanWait
 	case errors.Is(err, ErrStepRefused):
 		return ErrorKindRefused
+	case errors.Is(err, ErrPressureYield):
+		return ErrorKindPressureYield
 	case errors.Is(err, deliverable.ErrGateFailed):
 		return ErrorKindFail
 	case errors.Is(err, deliverable.ErrUnknownAdapter):

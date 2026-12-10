@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,17 +88,20 @@ type Options struct {
 // listens for its steps, heartbeats, reports each step's start and outcome,
 // and deregisters on shutdown.
 type Worker struct {
-	opts   Options
-	log    *slog.Logger
-	labels WorkerLabels
-	slots  int
+	opts  Options
+	log   *slog.Logger
+	slots int
 
 	mu       sync.Mutex
 	conn     *grpc.ClientConn
 	workerID string
 	tenantID string
-	cancels  map[string]context.CancelCauseFunc
-	running  sync.WaitGroup
+	// labels are the labels a heartbeat advertises now; capability are
+	// the labels that never change. Both are guarded by mu.
+	labels     WorkerLabels
+	capability WorkerLabels
+	cancels    map[string]context.CancelCauseFunc
+	running    sync.WaitGroup
 
 	listenReset     chan struct{}
 	useLegacyListen atomic.Bool
@@ -137,17 +141,51 @@ func NewWorker(opt Options) (*Worker, error) {
 		opts:        opt,
 		log:         opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
 		labels:      BuildLabels(cfg, snap),
+		capability:  BuildCapabilityLabels(cfg, snap),
 		slots:       max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
 		cancels:     map[string]context.CancelCauseFunc{},
 		listenReset: make(chan struct{}, 1),
 	}, nil
 }
 
-// Labels is what this worker advertises.
-func (w *Worker) Labels() WorkerLabels { return w.labels }
+// Labels is what this worker advertises now: its capabilities, and the
+// headroom and pressure its newest heartbeat carried.
+func (w *Worker) Labels() WorkerLabels {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.labels
+}
+
+// CapabilityLabels is what this worker is, apart from how full it is: the
+// labels a step's capability predicates are matched against.
+func (w *Worker) CapabilityLabels() WorkerLabels { return w.capability }
 
 // Slots is how many steps it runs at once.
 func (w *Worker) Slots() int { return w.slots }
+
+// RefreshLabels reads the host and re-advertises what changes as it fills
+// up: the free CPU, memory and disk, and the live PSI pressure and gate.
+// A host that cannot be read keeps the labels it had, and returns why. It
+// is what each periodic heartbeat calls, so a worker that filled up since
+// it registered no longer claims headroom, and a worker whose gate closed
+// no longer claims to take work.
+func (w *Worker) RefreshLabels() (WorkerLabels, error) {
+	snap, err := w.opts.Probe.Snapshot(w.opts.Config.DiskPath)
+	if err != nil {
+		return w.Labels(), fmt.Errorf("hatchet: refresh the host's labels: %w", err)
+	}
+	return w.RefreshLabelsFrom(snap), nil
+}
+
+// RefreshLabelsFrom re-advertises the host as the caller already read it,
+// for a heartbeat that probes once for both the daemon and the engine.
+func (w *Worker) RefreshLabelsFrom(snap hostinfo.Snapshot) WorkerLabels {
+	fresh := ApplyHeadroom(w.capability, w.opts.Config, snap)
+	w.mu.Lock()
+	w.labels = fresh
+	w.mu.Unlock()
+	return fresh
+}
 
 // WorkerID is the engine's name for this worker, once registered.
 func (w *Worker) WorkerID() string {
@@ -258,7 +296,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.log.Info("registered with hatchet",
 		slog.String("worker_id", w.WorkerID()),
 		slog.String("tenant_id", w.TenantID()),
-		slog.Any("labels", w.labels.Map()),
+		slog.Any("labels", w.Labels().Map()),
 		slog.Any("actions", w.Actions()),
 		slog.Int("slots", w.slots))
 
@@ -325,17 +363,18 @@ func retryable(code codes.Code) bool {
 // deploy_env and, when configured, its tenant.
 func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClient) error {
 	cfg := w.opts.Config
-	if w.labels.DeployEnv != cfg.DeployEnv {
-		return fmt.Errorf("hatchet: worker deploy_env mismatch (%q vs %q)", w.labels.DeployEnv, cfg.DeployEnv)
+	labels := w.Labels()
+	if labels.DeployEnv != cfg.DeployEnv {
+		return fmt.Errorf("hatchet: worker deploy_env mismatch (%q vs %q)", labels.DeployEnv, cfg.DeployEnv)
 	}
 	req := &dispatcher.WorkerRegisterRequest{
 		WorkerName: cfg.WorkerID,
 		Actions:    w.Actions(),
 		SlotConfig: map[string]int32{"default": int32(w.slots)}, // #nosec G115 -- a host's run slots fit an int32
-		Labels:     w.protoLabels(),
+		Labels:     protoLabelsOf(labels),
 		RuntimeInfo: &dispatcher.RuntimeInfo{
 			Language: dispatcher.SDKS_GO.Enum(),
-			Os:       &w.labels.OS,
+			Os:       &labels.OS,
 		},
 	}
 	cctx, cancel := callContext(ctx, HeartbeatTimeout)
@@ -364,10 +403,10 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 	return nil
 }
 
-// protoLabels renders the capability and sticky labels for the engine,
-// preserving numeric types as IntValue so Hatchet's >=/<= comparators match.
-func (w *Worker) protoLabels() map[string]*dispatcher.WorkerLabels {
-	flat := w.labels.Map()
+// protoLabelsOf renders labels for the engine, preserving numeric types as
+// IntValue so Hatchet's >=/<= comparators match.
+func protoLabelsOf(labels WorkerLabels) map[string]*dispatcher.WorkerLabels {
+	flat := labels.Map()
 	out := make(map[string]*dispatcher.WorkerLabels, len(flat))
 	for k, v := range flat {
 		switch n := v.(type) {
@@ -379,6 +418,11 @@ func (w *Worker) protoLabels() map[string]*dispatcher.WorkerLabels {
 		case int64:
 			iv := clampInt32(n)
 			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+		case float64:
+			// A label the proto carries as a string, in its shortest
+			// decimal form: each heartbeat refreshes it.
+			s := strconv.FormatFloat(n, 'f', -1, 64)
+			out[k] = &dispatcher.WorkerLabels{StrValue: &s}
 		default:
 			s := fmt.Sprint(v)
 			out[k] = &dispatcher.WorkerLabels{StrValue: &s}
@@ -407,7 +451,9 @@ func (w *Worker) triggerListenReset() {
 	}
 }
 
-// heartbeatLoop renews the worker's presence until ctx ends.
+// heartbeatLoop renews the worker's presence until ctx ends, advertising
+// the host's live headroom and PSI pressure on every beat rather than only
+// the labels it registered with (adaptive-resource-allocation).
 func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.DispatcherClient) {
 	t := time.NewTicker(HeartbeatInterval)
 	defer t.Stop()
@@ -416,6 +462,17 @@ func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.Dispatcher
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+		labels, rerr := w.RefreshLabels()
+		if rerr != nil && ctx.Err() == nil {
+			w.log.Warn("heartbeat keeps the labels it had", slog.String("error", Redact(rerr.Error())))
+		}
+		// The engine's HeartbeatRequest carries no labels: the live
+		// headroom and pressure go to an engine that serves label
+		// upserts, and are logged for every beat regardless.
+		w.log.Debug("heartbeat", slog.Any("labels", labels.Map()))
+		if err := w.upsertLabels(ctx, client, labels); err != nil && ctx.Err() == nil {
+			w.log.Warn("hatchet did not take the live labels", slog.String("error", Redact(err.Error())))
 		}
 		cctx, cancel := callContext(ctx, HeartbeatTimeout)
 		_, err := client.Heartbeat(cctx, &dispatcher.HeartbeatRequest{
@@ -443,4 +500,19 @@ func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.Dispatcher
 		}
 		w.heartbeats.Add(1)
 	}
+}
+
+// upsertLabels publishes the worker's live labels to the engine, when it
+// serves label upserts; an engine that does not is not an error.
+func (w *Worker) upsertLabels(ctx context.Context, client dispatcher.DispatcherClient, labels WorkerLabels) error {
+	cctx, cancel := callContext(ctx, HeartbeatTimeout)
+	defer cancel()
+	_, err := client.UpsertWorkerLabels(cctx, &dispatcher.UpsertWorkerLabelsRequest{
+		WorkerId: w.WorkerID(),
+		Labels:   protoLabelsOf(labels),
+	})
+	if status.Code(err) == codes.Unimplemented || status.Code(err) == codes.NotFound {
+		return nil
+	}
+	return err
 }
