@@ -2,8 +2,9 @@
 // Hatchet steps (openspec hatchet-durable-deliverable-layer, design D3).
 //
 // It isolates Git bundles, signed plan-decisions-in-git authorization checks,
-// PR creation, CI checks, criteria review, UI click-proofs, and human/auto
-// merge rules so zero Git/PR semantics leak into Hatchet core.
+// WorkClass policy enforcement, cross-model adversarial review, PR diff
+// protected-path inspection, CI checks, criteria review, UI click-proofs, and
+// human/auto merge rules so zero Git/PR semantics leak into Hatchet core.
 package engineering
 
 import (
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -37,6 +39,7 @@ type StorySpec struct {
 	BaseBranch         string `json:"base_branch"`
 	Branch             string `json:"branch"`
 	Title              string `json:"title"`
+	AcceptanceCriteria string `json:"acceptance_criteria,omitempty"`
 	ReviewMode         string `json:"review_mode,omitempty"` // "", "criteria", "ui", "human"
 	RequireCI          bool   `json:"require_ci,omitempty"`
 	AutoMerge          bool   `json:"auto_merge,omitempty"`
@@ -46,6 +49,14 @@ type StorySpec struct {
 	// RemoteDir, when set, is the worker's checkout the branch is pushed
 	// from, and through which a review note is read.
 	RemoteDir string `json:"remote_dir,omitempty"`
+	// WorkClass carries the resolved WorkClass policy for this workstream.
+	// When nil and neither WorkClassID nor WorkstreamContext.Labels["work_class"]
+	// is set, the adapter keeps default plan-decisions-in-git behavior unchanged.
+	WorkClass   *WorkClass `json:"work_class,omitempty"`
+	WorkClassID string     `json:"work_class_id,omitempty"`
+	// HumanApproved optionally signals that a human pre_execute approval gate
+	// was granted for a WorkClass whose pre_execute gate is human_approval.
+	HumanApproved bool `json:"human_approved,omitempty"`
 }
 
 // DecisionChecker verifies signed story approval state from plan-decisions-in-git.
@@ -76,7 +87,8 @@ type SessionExecutor interface {
 	RunSession(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (ExecutionOutput, error)
 }
 
-// GateEvidence captures CI, criteria review, and UI click-proof results for a PR head.
+// GateEvidence captures CI, criteria review, UI click-proofs, and structured
+// WorkClass verification evidence for a PR head.
 type GateEvidence struct {
 	CIStatus          string // "passed", "failed", "pending"
 	CriteriaPassed    bool
@@ -85,6 +97,15 @@ type GateEvidence struct {
 	HumanApproved     bool
 	PullRequestURL    string
 	PullRequestNumber int
+	// Structured verification evidence evaluated when a WorkClass is attached.
+	TestsPassed        bool
+	LintPassed         bool
+	LiveProofPassed    bool
+	LiveProofRef       string
+	Checks             map[string]string
+	VerificationOutput string
+	ChangedFiles       []DiffEntry
+	DiffPatch          string
 }
 
 // GateEvaluator inspects CI, criteria review, and click-proof verdicts.
@@ -107,15 +128,26 @@ type SCMClient interface {
 
 // Adapter implements deliverable.Adapter for Kind == "engineering".
 type Adapter struct {
-	Decisions  DecisionChecker
-	Workspaces WorkspaceManager
-	Sessions   SessionExecutor
-	Gates      GateEvaluator
-	SCM        SCMClient
+	Decisions   DecisionChecker
+	Workspaces  WorkspaceManager
+	Sessions    SessionExecutor
+	Gates       GateEvaluator
+	SCM         SCMClient
+	Policy      PolicyEvaluator
+	WorkClasses WorkClassResolver
+	Reviewer    AdversarialReviewer
+	Diffs       PRDiffInspector
 }
 
 // Kind implements deliverable.Adapter.
 func (*Adapter) Kind() string { return Kind }
+
+func (a *Adapter) policyEvaluator() PolicyEvaluator {
+	if a.Policy != nil {
+		return a.Policy
+	}
+	return NewPolicyEvaluator()
+}
 
 func parseSpec(raw json.RawMessage) (StorySpec, error) {
 	if len(raw) == 0 {
@@ -150,6 +182,52 @@ func parseSpec(raw json.RawMessage) (StorySpec, error) {
 	return spec, nil
 }
 
+func (a *Adapter) resolveWorkClass(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec) (*WorkClass, error) {
+	labelID := ""
+	if ws.Labels != nil {
+		labelID = strings.TrimSpace(ws.Labels["work_class"])
+	}
+	specID := strings.TrimSpace(spec.WorkClassID)
+	if spec.WorkClass == nil && specID == "" && labelID == "" {
+		return nil, nil
+	}
+	if specID != "" && labelID != "" && specID != labelID {
+		return nil, fmt.Errorf("%w: conflicting work_class_id %q and label %q", deliverable.ErrNotAuthorized, specID, labelID)
+	}
+	if spec.WorkClass != nil {
+		wc := spec.WorkClass.Clone()
+		if err := wc.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", deliverable.ErrNotAuthorized, err)
+		}
+		if specID != "" && specID != wc.ID {
+			return nil, fmt.Errorf("%w: work_class_id %q does not match work_class.id %q", deliverable.ErrNotAuthorized, specID, wc.ID)
+		}
+		if labelID != "" && labelID != wc.ID {
+			return nil, fmt.Errorf("%w: work_class label %q does not match work_class.id %q", deliverable.ErrNotAuthorized, labelID, wc.ID)
+		}
+		return &wc, nil
+	}
+	id := firstNonEmpty(specID, labelID)
+	if a.WorkClasses == nil {
+		return nil, fmt.Errorf("%w: work_class %q requested but no WorkClass resolver is configured", deliverable.ErrNotAuthorized, id)
+	}
+	wc, ok, err := a.WorkClasses.ResolveWorkClass(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve work_class %q: %w", deliverable.ErrNotAuthorized, id, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown work_class %q", deliverable.ErrNotAuthorized, id)
+	}
+	if wc.ID != id {
+		return nil, fmt.Errorf("%w: resolved work_class id %q does not match requested %q", deliverable.ErrNotAuthorized, wc.ID, id)
+	}
+	if err := wc.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", deliverable.ErrNotAuthorized, err)
+	}
+	cloned := wc.Clone()
+	return &cloned, nil
+}
+
 func (a *Adapter) requireApproved(ctx context.Context, storyID string) (StoryDecision, error) {
 	if a.Decisions == nil {
 		return StoryDecision{}, errors.New("engineering: decision checker is not configured")
@@ -168,16 +246,31 @@ func (a *Adapter) requireApproved(ctx context.Context, storyID string) (StoryDec
 }
 
 // PrepareWorkspace verifies signed story authorization in plan-decisions-in-git
-// and either restores a cross-host workspace snapshot or seeds a fresh Git bundle.
+// (or evaluates the attached WorkClass pre_execute gate) and either restores a
+// cross-host workspace snapshot or seeds a fresh Git bundle.
 func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.WorkstreamContext) (deliverable.Workspace, error) {
 	spec, err := parseSpec(ws.Input)
 	if err != nil {
 		return deliverable.Workspace{}, err
 	}
-	dec, err := a.requireApproved(ctx, spec.StoryID)
+	wc, err := a.resolveWorkClass(ctx, ws, spec)
 	if err != nil {
 		return deliverable.Workspace{}, err
 	}
+
+	var dec StoryDecision
+	if wc == nil {
+		dec, err = a.requireApproved(ctx, spec.StoryID)
+		if err != nil {
+			return deliverable.Workspace{}, err
+		}
+	} else {
+		dec, err = a.authorizePreExecute(ctx, *wc, spec)
+		if err != nil {
+			return deliverable.Workspace{}, err
+		}
+	}
+
 	if a.Workspaces == nil {
 		return deliverable.Workspace{}, errors.New("engineering: workspace manager is not configured")
 	}
@@ -186,32 +279,90 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 		if err != nil {
 			return deliverable.Workspace{}, err
 		}
+		meta := map[string]string{
+			"story_id":        spec.StoryID,
+			"decision_commit": dec.CommitSHA,
+			"repository":      spec.Repository,
+			"branch":          spec.Branch,
+		}
+		if wc != nil {
+			meta["work_class"] = wc.ID
+		}
+		if dec.SignedBy != "" {
+			meta["signed_by"] = dec.SignedBy
+		}
 		return deliverable.Workspace{
 			RootDir:     root,
 			SnapshotRef: spec.ResumeSnapshotRef,
 			ResumedFrom: spec.ResumeFromWorkerID,
-			Metadata: map[string]string{
-				"story_id":        spec.StoryID,
-				"decision_commit": dec.CommitSHA,
-				"repository":      spec.Repository,
-				"branch":          spec.Branch,
-			},
+			Metadata:    meta,
 		}, nil
 	}
 	root, baseSHA, err := a.Workspaces.SeedBundle(ctx, ws, spec)
 	if err != nil {
 		return deliverable.Workspace{}, err
 	}
+	meta := map[string]string{
+		"story_id":        spec.StoryID,
+		"decision_commit": dec.CommitSHA,
+		"repository":      spec.Repository,
+		"branch":          spec.Branch,
+		"base_sha":        baseSHA,
+	}
+	if wc != nil {
+		meta["work_class"] = wc.ID
+	}
+	if dec.SignedBy != "" {
+		meta["signed_by"] = dec.SignedBy
+	}
 	return deliverable.Workspace{
-		RootDir: root,
-		Metadata: map[string]string{
-			"story_id":        spec.StoryID,
-			"decision_commit": dec.CommitSHA,
-			"repository":      spec.Repository,
-			"branch":          spec.Branch,
-			"base_sha":        baseSHA,
-		},
+		RootDir:  root,
+		Metadata: meta,
 	}, nil
+}
+
+func (a *Adapter) authorizePreExecute(ctx context.Context, wc WorkClass, spec StorySpec) (StoryDecision, error) {
+	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
+		return StoryDecision{}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos",
+			deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
+	}
+	var (
+		dec            StoryDecision
+		signedApproved bool
+		humanApproved  = spec.HumanApproved
+		archSigned     bool
+	)
+	if a.Decisions != nil {
+		d, err := a.Decisions.CheckStory(ctx, spec.StoryID)
+		if err != nil {
+			return StoryDecision{}, fmt.Errorf("engineering: check decision for %s: %w", spec.StoryID, err)
+		}
+		dec = d
+		if dec.State == "withdrawn" || dec.State == "canceled" {
+			return dec, fmt.Errorf("%w: story %s decision state is %q", deliverable.ErrNotAuthorized, spec.StoryID, dec.State)
+		}
+		if dec.State == "approved" && dec.SignedBy != "" {
+			signedApproved = true
+			humanApproved = true
+			if wc.ID == WorkClassArchBoundary {
+				archSigned = true
+			}
+		}
+	}
+
+	gateDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
+		Phase:                      GatePhasePreExecute,
+		HumanApproved:              humanApproved,
+		SignedApproved:             signedApproved,
+		ArchBoundarySignedApproval: archSigned,
+	})
+	if !gateDec.Allowed {
+		if gateDec.GateAction == GateActionWaitHuman {
+			return dec, fmt.Errorf("%w: %s", deliverable.ErrHumanWait, gateDec.Message)
+		}
+		return dec, fmt.Errorf("%w: %s", deliverable.ErrNotAuthorized, gateDec.Message)
+	}
+	return dec, nil
 }
 
 // ExecuteSession invokes the sandboxed agent session and translates egress
@@ -251,8 +402,15 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 
 // VerifyGate enforces CI checks, criteria review, UI click-proofs (exact head
 // SHA parity with sortie), and explicit human review waits before shipping.
-func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamContext, _ deliverable.Workspace, session deliverable.SessionResult) (deliverable.GateResult, error) {
+// When a WorkClass is attached, it also enforces PolicyEvaluator.CheckPaths,
+// the WorkClass verification_bar (CI, tests, lint, dev/VM proofs, required
+// checks), and the cross-model AdversarialReviewer stage.
+func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace, session deliverable.SessionResult) (deliverable.GateResult, error) {
 	spec, err := parseSpec(ws.Input)
+	if err != nil {
+		return deliverable.GateResult{}, err
+	}
+	wc, err := a.resolveWorkClass(ctx, ws, spec)
 	if err != nil {
 		return deliverable.GateResult{}, err
 	}
@@ -260,6 +418,15 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 		return deliverable.GateResult{}, errors.New("engineering: gate evaluator is not configured")
 	}
 	headSHA := session.Metadata["head_sha"]
+	if wc == nil {
+		return a.verifyGateDefault(ctx, ws, spec, headSHA)
+	}
+	return a.verifyGateWorkClass(ctx, ws, spec, *wc, space, headSHA)
+}
+
+// verifyGateDefault preserves 100% unchanged default plan-decisions-in-git
+// behavior when no WorkClass is attached.
+func (a *Adapter) verifyGateDefault(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, headSHA string) (deliverable.GateResult, error) {
 	ev, err := a.Gates.Evaluate(ctx, ws, spec, headSHA)
 	if err != nil {
 		return deliverable.GateResult{}, err
@@ -313,9 +480,331 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 	}, nil
 }
 
+func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, wc WorkClass, space deliverable.Workspace, headSHA string) (deliverable.GateResult, error) {
+	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
+		return deliverable.GateResult{
+			Passed:        false,
+			GateName:      "scope",
+			VerdictReason: fmt.Sprintf("workclass %q: repository %q is outside scope.repos", wc.ID, spec.Repository),
+			Evidence:      map[string]string{"work_class": wc.ID, "head_sha": headSHA},
+		}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos", deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
+	}
+
+	ev, err := a.Gates.Evaluate(ctx, ws, spec, headSHA)
+	if err != nil {
+		return deliverable.GateResult{}, err
+	}
+
+	evidence := map[string]string{
+		"work_class":        wc.ID,
+		"head_sha":          headSHA,
+		"ci_status":         ev.CIStatus,
+		"tests_passed":      strconv.FormatBool(checkPassed(ev, "tests")),
+		"lint_passed":       strconv.FormatBool(checkPassed(ev, "lint")),
+		"criteria_passed":   strconv.FormatBool(ev.CriteriaPassed),
+		"live_proof_passed": strconv.FormatBool(devVMProofPassed(ev)),
+		"human_approved":    strconv.FormatBool(ev.HumanApproved),
+	}
+	if ev.PullRequestURL != "" {
+		evidence["pr_url"] = ev.PullRequestURL
+	}
+	if ev.PullRequestNumber > 0 {
+		evidence["pr_number"] = strconv.Itoa(ev.PullRequestNumber)
+	}
+	if ev.LiveProofRef != "" {
+		evidence["live_proof_ref"] = ev.LiveProofRef
+	}
+
+	// 1. Inspect PR diff and enforce PolicyEvaluator.CheckPaths fail-closed.
+	// Protected-path modifications ALWAYS escalate to arch-boundary regardless
+	// of green CI or review.
+	archSigned := a.hasArchBoundarySignedApproval(ctx, wc, spec.StoryID)
+	pr := PullRequest{Number: ev.PullRequestNumber, URL: ev.PullRequestURL}
+	diff, diffErr := a.inspectDiff(ctx, spec, pr, space, headSHA, &ev)
+	if diffErr != nil {
+		evidence["protected_paths_checked"] = "false"
+		evidence["protected_paths_clean"] = "false"
+		evidence["escalated_workclass"] = WorkClassArchBoundary
+		evidence["policy_reason"] = string(ReasonDiffInspectionError)
+		esc := &ArchBoundaryEscalationError{
+			WorkClassID:     wc.ID,
+			TargetWorkClass: WorkClassArchBoundary,
+			Reason:          ReasonDiffInspectionError,
+			Message:         fmt.Sprintf("PR diff inspection failed: %v", diffErr),
+			Cause:           diffErr,
+		}
+		return deliverable.GateResult{
+			Passed:        false,
+			NeedsHuman:    true,
+			GateName:      WorkClassArchBoundary,
+			VerdictReason: esc.Message,
+			Evidence:      evidence,
+		}, esc
+	}
+	if diff.HeadSHA != "" && headSHA != "" && diff.HeadSHA != headSHA {
+		evidence["protected_paths_checked"] = "false"
+		evidence["protected_paths_clean"] = "false"
+		evidence["escalated_workclass"] = WorkClassArchBoundary
+		evidence["policy_reason"] = string(ReasonDiffInspectionError)
+		esc := &ArchBoundaryEscalationError{
+			WorkClassID:     wc.ID,
+			TargetWorkClass: WorkClassArchBoundary,
+			Reason:          ReasonDiffInspectionError,
+			Message:         fmt.Sprintf("PR diff head %s does not match verified head %s", diff.HeadSHA, headSHA),
+		}
+		return deliverable.GateResult{
+			Passed:        false,
+			NeedsHuman:    true,
+			GateName:      WorkClassArchBoundary,
+			VerdictReason: esc.Message,
+			Evidence:      evidence,
+		}, esc
+	}
+
+	pathDec := a.policyEvaluator().CheckPaths(wc, PathCheckRequest{
+		Repo:                       spec.Repository,
+		Entries:                    diff.Files,
+		ArchBoundarySignedApproval: archSigned,
+	})
+	evidence["protected_paths_checked"] = "true"
+	evidence["changed_files_count"] = strconv.Itoa(len(diff.Files))
+	if !pathDec.Allowed {
+		evidence["protected_paths_clean"] = "false"
+		evidence["escalated_workclass"] = WorkClassArchBoundary
+		evidence["policy_reason"] = string(pathDec.Reason)
+		if len(pathDec.Violations) > 0 {
+			evidence["protected_path_violations"] = marshalCompactJSON(pathDec.Violations)
+		}
+		esc := &ArchBoundaryEscalationError{
+			WorkClassID:     wc.ID,
+			TargetWorkClass: WorkClassArchBoundary,
+			Reason:          pathDec.Reason,
+			Message:         pathDec.Message,
+			Violations:      pathDec.Violations,
+		}
+		return deliverable.GateResult{
+			Passed:        false,
+			NeedsHuman:    true,
+			GateName:      WorkClassArchBoundary,
+			VerdictReason: pathDec.Message,
+			Evidence:      evidence,
+		}, esc
+	}
+	evidence["protected_paths_clean"] = "true"
+
+	// 2. Enforce WorkClass verification_bar requirements.
+	if (wc.VerificationBar.RequireCI || spec.RequireCI) && ev.CIStatus != "passed" {
+		return deliverable.GateResult{
+			Passed:        false,
+			GateName:      "ci",
+			VerdictReason: fmt.Sprintf("CI status is %q for %s", ev.CIStatus, headSHA),
+			Evidence:      evidence,
+		}, nil
+	}
+	if wc.VerificationBar.RequireTests && !checkPassed(ev, "tests") {
+		return deliverable.GateResult{
+			Passed:        false,
+			GateName:      "tests",
+			VerdictReason: fmt.Sprintf("workclass %q requires passing tests", wc.ID),
+			Evidence:      evidence,
+		}, nil
+	}
+	if wc.VerificationBar.RequireLint && !checkPassed(ev, "lint") {
+		return deliverable.GateResult{
+			Passed:        false,
+			GateName:      "lint",
+			VerdictReason: fmt.Sprintf("workclass %q requires passing lint", wc.ID),
+			Evidence:      evidence,
+		}, nil
+	}
+	if wc.VerificationBar.RequireCriteriaReview && !ev.CriteriaPassed {
+		return deliverable.GateResult{
+			Passed:        false,
+			GateName:      "criteria",
+			VerdictReason: fmt.Sprintf("criteria review did not pass: %s", ev.CriteriaSummary),
+			Evidence:      evidence,
+		}, nil
+	}
+	if wc.RequiresDevVMProof() && !devVMProofPassed(ev) {
+		return deliverable.GateResult{
+			Passed:        false,
+			GateName:      "dev-vm-proof",
+			VerdictReason: fmt.Sprintf("workclass %q requires passing dev/VM proof", wc.ID),
+			Evidence:      evidence,
+		}, nil
+	}
+	for _, ch := range wc.VerificationBar.RequiredChecks {
+		switch ch {
+		case "adversarial_review", "live_proof", "dev_proof", "vm_proof", "dev_vm_proof":
+			continue
+		}
+		if !checkPassed(ev, ch) {
+			return deliverable.GateResult{
+				Passed:        false,
+				GateName:      "check:" + ch,
+				VerdictReason: fmt.Sprintf("workclass %q required check %q did not pass", wc.ID, ch),
+				Evidence:      evidence,
+			}, nil
+		}
+		evidence["check:"+ch] = "passed"
+	}
+	if spec.ReviewMode == "ui" {
+		if ev.ClickProofsHead != headSHA {
+			return deliverable.GateResult{
+				Passed:        false,
+				GateName:      "ui-click-proofs",
+				VerdictReason: fmt.Sprintf("click-proofs head %q does not match PR head %q", ev.ClickProofsHead, headSHA),
+				Evidence:      evidence,
+			}, nil
+		}
+		evidence["click_proofs_head"] = ev.ClickProofsHead
+	}
+
+	// 3. Cross-model AdversarialReviewer stage.
+	var reviewRes *AdversarialReviewResult
+	if wc.RequiresAdversarialReview() {
+		alias := wc.AdversarialReviewModelAlias()
+		evidence["adversarial_review_model"] = alias
+		if a.Reviewer == nil {
+			evidence["adversarial_review_status"] = "missing"
+			return deliverable.GateResult{
+				Passed:        false,
+				GateName:      "adversarial-review",
+				VerdictReason: fmt.Sprintf("workclass %q requires adversarial review on alias %q but no reviewer is configured", wc.ID, alias),
+				Evidence:      evidence,
+			}, nil
+		}
+		revReq := AdversarialReviewRequest{
+			WorkstreamID:       ws.WorkstreamID,
+			RunID:              ws.RunID,
+			Attempt:            ws.Attempt,
+			WorkClassID:        wc.ID,
+			StoryID:            spec.StoryID,
+			Repository:         spec.Repository,
+			Branch:             spec.Branch,
+			BaseBranch:         spec.BaseBranch,
+			HeadSHA:            headSHA,
+			ModelAlias:         alias,
+			AcceptanceCriteria: spec.AcceptanceCriteria,
+			DiffPatch:          firstNonEmpty(diff.Patch, ev.DiffPatch),
+			ChangedFiles:       diff.Files,
+			VerificationOutput: ev.VerificationOutput,
+		}
+		rev, err := a.Reviewer.Review(ctx, revReq)
+		if err != nil {
+			evidence["adversarial_review_status"] = "error"
+			return deliverable.GateResult{
+				Passed:        false,
+				GateName:      "adversarial-review",
+				VerdictReason: fmt.Sprintf("adversarial review error on alias %q: %v", alias, err),
+				Evidence:      evidence,
+			}, fmt.Errorf("%w: adversarial review: %w", deliverable.ErrGateFailed, err)
+		}
+		reviewRes = &rev
+		evidence["adversarial_review_model"] = firstNonEmpty(rev.ModelAlias, alias)
+		if rev.ReviewID != "" {
+			evidence["adversarial_review_id"] = rev.ReviewID
+		}
+		if rev.Summary != "" {
+			evidence["adversarial_review_summary"] = rev.Summary
+		}
+		blocking := rev.BlockingFindings()
+		evidence["adversarial_review_blocking_count"] = strconv.Itoa(len(blocking))
+		if len(rev.Findings) > 0 {
+			evidence["adversarial_review_findings"] = marshalCompactJSON(rev.Findings)
+		}
+		if !rev.EffectivePassed() {
+			evidence["adversarial_review_status"] = "failed"
+			reason := fmt.Sprintf("adversarial review failed with %d blocking finding(s)", len(blocking))
+			if len(blocking) > 0 {
+				reason = fmt.Sprintf("%s: %s", reason, blocking[0].Message)
+			} else if rev.Summary != "" {
+				reason = fmt.Sprintf("adversarial review failed: %s", rev.Summary)
+			}
+			maxRework := wc.VerificationBar.MaxReworkAttempts
+			if maxRework > 0 && ws.Attempt >= maxRework {
+				evidence["rework_exhausted"] = "true"
+				evidence["rework_max_attempts"] = strconv.Itoa(maxRework)
+				if wc.Escalation.OnFailure == EscalationHumanReview {
+					evidence["escalation_action"] = string(EscalationHumanReview)
+					return deliverable.GateResult{
+						Passed:        false,
+						NeedsHuman:    true,
+						GateName:      "adversarial-review",
+						VerdictReason: reason + " (rework bound exhausted; escalating to human review)",
+						Evidence:      evidence,
+					}, nil
+				}
+			} else if maxRework > 0 {
+				evidence["rework_eligible"] = "true"
+				evidence["rework_attempt"] = strconv.Itoa(ws.Attempt)
+				evidence["rework_max_attempts"] = strconv.Itoa(maxRework)
+			}
+			return deliverable.GateResult{
+				Passed:        false,
+				GateName:      "adversarial-review",
+				VerdictReason: reason,
+				Evidence:      evidence,
+			}, nil
+		}
+		evidence["adversarial_review_status"] = "passed"
+	}
+
+	// 4. Explicit human-review gate when required.
+	if (spec.ReviewMode == "human" || wc.Gates.Ship == GateHumanApproval) && !ev.HumanApproved {
+		return deliverable.GateResult{
+			Passed:        false,
+			NeedsHuman:    true,
+			GateName:      "human-review",
+			VerdictReason: "waiting for operator review approval",
+			Evidence:      evidence,
+		}, nil
+	}
+
+	evidence["verification_bar_passed"] = "true"
+	proofBundle := map[string]any{
+		"work_class":              wc.ID,
+		"head_sha":                headSHA,
+		"ci_status":               ev.CIStatus,
+		"tests_passed":            checkPassed(ev, "tests"),
+		"lint_passed":             checkPassed(ev, "lint"),
+		"criteria_passed":         ev.CriteriaPassed,
+		"live_proof_passed":       devVMProofPassed(ev),
+		"live_proof_ref":          ev.LiveProofRef,
+		"protected_paths_checked": true,
+		"protected_paths_clean":   true,
+		"changed_files_count":     len(diff.Files),
+	}
+	if reviewRes != nil {
+		proofBundle["adversarial_review"] = map[string]any{
+			"status":         "passed",
+			"model_alias":    evidence["adversarial_review_model"],
+			"review_id":      reviewRes.ReviewID,
+			"summary":        reviewRes.Summary,
+			"blocking_count": 0,
+			"findings_count": len(reviewRes.Findings),
+		}
+	}
+	evidence["proof_bundle"] = marshalCompactJSON(proofBundle)
+
+	return deliverable.GateResult{
+		Passed:        true,
+		GateName:      "engineering-workclass-gates",
+		VerdictReason: "all required WorkClass engineering gates passed",
+		Evidence:      evidence,
+	}, nil
+}
+
 // ShipDeliverable re-checks signed plan-decisions-in-git custody, opens or
-// updates the pull request, and merges only when AutoMerge is enabled.
+// updates the pull request, and merges only when allowed. When a WorkClass is
+// attached, it enforces PolicyEvaluator.CheckPaths against the PR's full
+// changed-file list fail-closed before any merge, auto-merging to main only
+// when Gates.Ship permits auto-merge, every proof passes, and zero
+// protected_paths are touched.
 func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+	if gate.NeedsHuman {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: cannot ship gate %s awaiting human approval", deliverable.ErrHumanWait, gate.GateName)
+	}
 	if !gate.Passed {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: cannot ship unverified gate %s", deliverable.ErrGateFailed, gate.GateName)
 	}
@@ -323,6 +812,19 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}
+	wc, err := a.resolveWorkClass(ctx, ws, spec)
+	if err != nil {
+		return deliverable.ShipResult{}, err
+	}
+	if wc == nil {
+		return a.shipDeliverableDefault(ctx, spec, space, session)
+	}
+	return a.shipDeliverableWorkClass(ctx, spec, *wc, space, session, gate)
+}
+
+// shipDeliverableDefault preserves 100% unchanged default plan-decisions-in-git
+// behavior when no WorkClass is attached.
+func (a *Adapter) shipDeliverableDefault(ctx context.Context, spec StorySpec, space deliverable.Workspace, session deliverable.SessionResult) (deliverable.ShipResult, error) {
 	// Re-verify signed Git approval before mutating the target repository so a
 	// withdrawn/canceled story cannot merge after execution started.
 	if _, err := a.requireApproved(ctx, spec.StoryID); err != nil {
@@ -335,20 +837,9 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 	if headSHA == "" {
 		return deliverable.ShipResult{}, errors.New("engineering: session produced no head commit SHA")
 	}
-	if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil && gw.Root != "" {
-		if spec.RemoteDir != "" {
-			cleanDir, err := confineDir(gw.Root, spec.RemoteDir)
-			if err != nil {
-				return deliverable.ShipResult{}, fmt.Errorf("engineering: invalid remote_dir: %w", err)
-			}
-			spec.RemoteDir = cleanDir
-		} else if scm, ok := a.SCM.(*GitHubSCM); ok && scm != nil && scm.WorkspaceRoot != "" && space.RootDir != "" {
-			if cleanDir, err := confineDir(gw.Root, space.RootDir); err == nil {
-				if _, serr := os.Lstat(filepath.Join(cleanDir, ".git")); serr == nil {
-					spec.RemoteDir = cleanDir
-				}
-			}
-		}
+	spec, err := a.resolveRemoteDir(spec, space)
+	if err != nil {
+		return deliverable.ShipResult{}, err
 	}
 	pr, err := a.SCM.EnsurePullRequest(ctx, spec, headSHA, session.Summary)
 	if err != nil {
@@ -365,7 +856,7 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		ArtifactURL: pr.URL,
 		CommitSHA:   headSHA,
 		Metadata: map[string]string{
-			"pr_number": fmt.Sprintf("%d", pr.Number),
+			"pr_number": strconv.Itoa(pr.Number),
 			"merged":    "false",
 		},
 	}
@@ -379,6 +870,400 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		res.Metadata["merge_strategy"] = spec.MergeStrategy
 	}
 	return res, nil
+}
+
+func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, wc WorkClass, space deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos",
+			deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
+	}
+	headSHA := session.Metadata["head_sha"]
+	if headSHA == "" {
+		return deliverable.ShipResult{}, errors.New("engineering: session produced no head commit SHA")
+	}
+	if gateHead := gate.Evidence["head_sha"]; gateHead != headSHA {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: gate-verified head %q does not match session head %q", deliverable.ErrGateFailed, gateHead, headSHA)
+	}
+	if gateWC := gate.Evidence["work_class"]; gateWC != wc.ID {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: gate work_class %q does not match active work_class %q", deliverable.ErrGateFailed, gateWC, wc.ID)
+	}
+
+	// Refuse deny / report_only before mutating SCM.
+	if wc.Gates.Ship == GateDeny {
+		return deliverable.ShipResult{}, fmt.Errorf("%w: workclass %q ship gate is set to deny", deliverable.ErrNotAuthorized, wc.ID)
+	}
+	if wc.Gates.Ship == GateReportOnly {
+		return deliverable.ShipResult{
+			Shipped:   false,
+			CommitSHA: headSHA,
+			Metadata: map[string]string{
+				"work_class": wc.ID,
+				"ship_gate":  string(GateReportOnly),
+				"merged":     "false",
+			},
+		}, nil
+	}
+
+	// Re-verify custody / signed approval before mutating target repository.
+	var signedApproved, archSigned bool
+	if wc.Gates.PreExecute == GateSignedApproval || wc.Gates.Ship == GateSignedApproval || wc.ID == WorkClassArchBoundary {
+		if _, err := a.requireApproved(ctx, spec.StoryID); err != nil {
+			return deliverable.ShipResult{}, err
+		}
+		signedApproved = true
+		if wc.ID == WorkClassArchBoundary {
+			archSigned = true
+		}
+	} else if a.Decisions != nil {
+		dec, err := a.Decisions.CheckStory(ctx, spec.StoryID)
+		if err != nil {
+			return deliverable.ShipResult{}, fmt.Errorf("engineering: check decision for %s: %w", spec.StoryID, err)
+		}
+		if dec.State == "withdrawn" || dec.State == "canceled" {
+			return deliverable.ShipResult{}, fmt.Errorf("%w: story %s decision state is %q", deliverable.ErrNotAuthorized, spec.StoryID, dec.State)
+		}
+		if dec.State == "approved" && dec.SignedBy != "" {
+			signedApproved = true
+		}
+	}
+
+	if a.SCM == nil {
+		return deliverable.ShipResult{}, errors.New("engineering: SCM client is not configured")
+	}
+	spec, err := a.resolveRemoteDir(spec, space)
+	if err != nil {
+		return deliverable.ShipResult{}, err
+	}
+	pr, err := a.SCM.EnsurePullRequest(ctx, spec, headSHA, session.Summary)
+	if err != nil {
+		return deliverable.ShipResult{}, err
+	}
+	if pr.HeadSHA != "" && pr.HeadSHA != headSHA {
+		return deliverable.ShipResult{}, fmt.Errorf("engineering: PR #%d head %s does not match gate-verified head %s", pr.Number, pr.HeadSHA, headSHA)
+	}
+	if pr.HeadSHA == "" {
+		pr.HeadSHA = headSHA
+	}
+
+	res := deliverable.ShipResult{
+		Shipped:     true,
+		ArtifactURL: pr.URL,
+		CommitSHA:   headSHA,
+		Metadata: map[string]string{
+			"work_class":               wc.ID,
+			"ship_gate":                string(wc.Gates.Ship),
+			"pr_number":                strconv.Itoa(pr.Number),
+			"target_branch":            spec.BaseBranch,
+			"merged":                   "false",
+			"prod_flux_pins_untouched": "true",
+		},
+	}
+	copyProofEvidence(res.Metadata, gate.Evidence)
+
+	// Mandatory fail-closed PR diff inspection + PolicyEvaluator.CheckPaths
+	// immediately before any merge (closes any TOCTOU gap after verify_gate).
+	diff, diffErr := a.inspectDiff(ctx, spec, pr, space, headSHA, nil)
+	if diffErr != nil {
+		res.Shipped = false
+		res.Metadata["protected_paths_checked"] = "false"
+		res.Metadata["protected_paths_clean"] = "false"
+		res.Metadata["escalated_workclass"] = WorkClassArchBoundary
+		res.Metadata["policy_reason"] = string(ReasonDiffInspectionError)
+		return res, &ArchBoundaryEscalationError{
+			WorkClassID:     wc.ID,
+			TargetWorkClass: WorkClassArchBoundary,
+			Reason:          ReasonDiffInspectionError,
+			Message:         fmt.Sprintf("PR diff inspection failed before merge: %v", diffErr),
+			Cause:           diffErr,
+		}
+	}
+	if diff.HeadSHA != "" && diff.HeadSHA != headSHA {
+		res.Shipped = false
+		res.Metadata["protected_paths_checked"] = "false"
+		res.Metadata["protected_paths_clean"] = "false"
+		res.Metadata["escalated_workclass"] = WorkClassArchBoundary
+		res.Metadata["policy_reason"] = string(ReasonDiffInspectionError)
+		return res, &ArchBoundaryEscalationError{
+			WorkClassID:     wc.ID,
+			TargetWorkClass: WorkClassArchBoundary,
+			Reason:          ReasonDiffInspectionError,
+			Message:         fmt.Sprintf("PR diff head %s does not match verified head %s", diff.HeadSHA, headSHA),
+		}
+	}
+
+	pathDec := a.policyEvaluator().CheckPaths(wc, PathCheckRequest{
+		Repo:                       spec.Repository,
+		Entries:                    diff.Files,
+		ArchBoundarySignedApproval: archSigned,
+	})
+	res.Metadata["protected_paths_checked"] = "true"
+	res.Metadata["changed_files_count"] = strconv.Itoa(len(diff.Files))
+	if !pathDec.Allowed {
+		res.Shipped = false
+		res.Metadata["protected_paths_clean"] = "false"
+		res.Metadata["escalated_workclass"] = WorkClassArchBoundary
+		res.Metadata["policy_reason"] = string(pathDec.Reason)
+		if len(pathDec.Violations) > 0 {
+			res.Metadata["protected_path_violations"] = marshalCompactJSON(pathDec.Violations)
+		}
+		return res, &ArchBoundaryEscalationError{
+			WorkClassID:     wc.ID,
+			TargetWorkClass: WorkClassArchBoundary,
+			Reason:          pathDec.Reason,
+			Message:         pathDec.Message,
+			Violations:      pathDec.Violations,
+		}
+	}
+	res.Metadata["protected_paths_clean"] = "true"
+
+	verificationPassed := verifyShipProofEvidence(spec, wc, headSHA, gate.Evidence)
+
+	switch wc.Gates.Ship {
+	case GateAutoMergeMain, GateAutoMerge:
+		if wc.Gates.Ship == GateAutoMergeMain && spec.BaseBranch != "main" {
+			res.Shipped = false
+			return res, fmt.Errorf("%w: workclass %q ship gate %q only permits merging to main (got %q)",
+				deliverable.ErrGateFailed, wc.ID, wc.Gates.Ship, spec.BaseBranch)
+		}
+		shipDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
+			Phase:                      GatePhaseShip,
+			ShipAction:                 wc.Gates.Ship,
+			VerificationPassed:         verificationPassed,
+			TouchesProtectedPaths:      false,
+			SignedApproved:             signedApproved,
+			ArchBoundarySignedApproval: archSigned,
+		})
+		if !shipDec.Allowed {
+			res.Shipped = false
+			return res, fmt.Errorf("%w: %s", deliverable.ErrGateFailed, shipDec.Message)
+		}
+		mergeSHA, err := a.SCM.MergePullRequest(ctx, spec, pr, spec.MergeStrategy)
+		if err != nil {
+			res.Shipped = false
+			return res, err
+		}
+		res.CommitSHA = mergeSHA
+		res.Metadata["merged"] = "true"
+		res.Metadata["merge_strategy"] = spec.MergeStrategy
+		res.Metadata["merge_sha"] = mergeSHA
+		res.Metadata["proof_bundle"] = marshalCompactJSON(map[string]any{
+			"work_class":               wc.ID,
+			"head_sha":                 headSHA,
+			"merge_sha":                mergeSHA,
+			"pr_number":                pr.Number,
+			"target_branch":            spec.BaseBranch,
+			"ci_status":                res.Metadata["ci_status"],
+			"adversarial_review":       res.Metadata["adversarial_review_status"],
+			"adversarial_review_model": res.Metadata["adversarial_review_model"],
+			"adversarial_review_id":    res.Metadata["adversarial_review_id"],
+			"live_proof_passed":        res.Metadata["live_proof_passed"] == "true",
+			"live_proof_ref":           res.Metadata["live_proof_ref"],
+			"protected_paths_checked":  true,
+			"protected_paths_clean":    true,
+			"changed_files_count":      len(diff.Files),
+			"prod_flux_pins_untouched": true,
+		})
+		return res, nil
+
+	case GatePRReview:
+		// Open/update PR for review; never auto-merge.
+		return res, nil
+
+	case GateHumanApproval:
+		if gate.Evidence["human_approved"] != "true" && !spec.HumanApproved {
+			res.Shipped = false
+			return res, fmt.Errorf("%w: workclass %q ship gate requires human approval", deliverable.ErrHumanWait, wc.ID)
+		}
+		return res, nil
+
+	case GateSignedApproval:
+		shipDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
+			Phase:                      GatePhaseShip,
+			ShipAction:                 GateSignedApproval,
+			VerificationPassed:         verificationPassed,
+			SignedApproved:             signedApproved,
+			ArchBoundarySignedApproval: archSigned,
+		})
+		if !shipDec.Allowed {
+			res.Shipped = false
+			return res, fmt.Errorf("%w: %s", deliverable.ErrNotAuthorized, shipDec.Message)
+		}
+		// Signed approval workclasses (such as arch-boundary) open/update the PR
+		// without autonomous merge.
+		return res, nil
+
+	default:
+		res.Shipped = false
+		return res, fmt.Errorf("%w: workclass %q unsupported ship gate %q", deliverable.ErrNotAuthorized, wc.ID, wc.Gates.Ship)
+	}
+}
+
+func (a *Adapter) resolveRemoteDir(spec StorySpec, space deliverable.Workspace) (StorySpec, error) {
+	if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil && gw.Root != "" {
+		if spec.RemoteDir != "" {
+			cleanDir, err := confineDir(gw.Root, spec.RemoteDir)
+			if err != nil {
+				return spec, fmt.Errorf("engineering: invalid remote_dir: %w", err)
+			}
+			spec.RemoteDir = cleanDir
+		} else if scm, ok := a.SCM.(*GitHubSCM); ok && scm != nil && scm.WorkspaceRoot != "" && space.RootDir != "" {
+			if cleanDir, err := confineDir(gw.Root, space.RootDir); err == nil {
+				if _, serr := os.Lstat(filepath.Join(cleanDir, ".git")); serr == nil {
+					spec.RemoteDir = cleanDir
+				}
+			}
+		}
+	}
+	return spec, nil
+}
+
+func (a *Adapter) hasArchBoundarySignedApproval(ctx context.Context, wc WorkClass, storyID string) bool {
+	if wc.ID != WorkClassArchBoundary || a.Decisions == nil {
+		return false
+	}
+	dec, err := a.Decisions.CheckStory(ctx, storyID)
+	return err == nil && dec.State == "approved" && dec.SignedBy != ""
+}
+
+func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {
+	if a.Diffs != nil {
+		return a.Diffs.InspectPRDiff(ctx, spec, pr, headSHA)
+	}
+	if inspector, ok := a.SCM.(PRDiffInspector); ok && inspector != nil && pr.Number > 0 {
+		return inspector.InspectPRDiff(ctx, spec, pr, headSHA)
+	}
+	if space.RootDir != "" {
+		rootDir := space.RootDir
+		gitBin := ""
+		if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil {
+			gitBin = gw.Git
+			if gw.Root != "" {
+				confined, err := confineDir(gw.Root, rootDir)
+				if err != nil {
+					return PRDiff{}, fmt.Errorf("engineering: invalid workspace root for diff inspection: %w", err)
+				}
+				rootDir = confined
+			}
+		}
+		if dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil {
+			if dotGitInfo.Mode()&os.ModeSymlink != 0 {
+				return PRDiff{}, errors.New("engineering: refusing workspace with symlink .git")
+			}
+			baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
+			if baseRef != "" && headSHA != "" {
+				return InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
+			}
+		}
+	}
+	if ev != nil && len(ev.ChangedFiles) > 0 {
+		return PRDiff{
+			HeadSHA: headSHA,
+			Files:   ev.ChangedFiles,
+			Patch:   ev.DiffPatch,
+		}, nil
+	}
+	if inspector, ok := a.SCM.(PRDiffInspector); ok && inspector != nil {
+		return inspector.InspectPRDiff(ctx, spec, pr, headSHA)
+	}
+	return PRDiff{}, errors.New("engineering: no PR diff inspector is available")
+}
+
+func checkPassed(ev GateEvidence, name string) bool {
+	if ev.Checks != nil && strings.EqualFold(strings.TrimSpace(ev.Checks[name]), "passed") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ci":
+		return ev.CIStatus == "passed"
+	case "tests":
+		return ev.TestsPassed
+	case "lint":
+		return ev.LintPassed
+	case "criteria", "criteria_review":
+		return ev.CriteriaPassed
+	case "live_proof", "dev_proof", "vm_proof", "dev_vm_proof":
+		return devVMProofPassed(ev)
+	}
+	return false
+}
+
+func devVMProofPassed(ev GateEvidence) bool {
+	if ev.LiveProofPassed {
+		return true
+	}
+	for _, k := range []string{"live_proof", "dev_proof", "vm_proof", "dev_vm_proof"} {
+		if ev.Checks != nil && strings.EqualFold(strings.TrimSpace(ev.Checks[k]), "passed") {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyShipProofEvidence(spec StorySpec, wc WorkClass, headSHA string, evidence map[string]string) bool {
+	if evidence["verification_bar_passed"] != "true" {
+		return false
+	}
+	if (wc.VerificationBar.RequireCI || spec.RequireCI) && evidence["ci_status"] != "passed" {
+		return false
+	}
+	if wc.VerificationBar.RequireTests && evidence["tests_passed"] != "true" {
+		return false
+	}
+	if wc.VerificationBar.RequireLint && evidence["lint_passed"] != "true" {
+		return false
+	}
+	if wc.VerificationBar.RequireCriteriaReview && evidence["criteria_passed"] != "true" {
+		return false
+	}
+	if wc.RequiresDevVMProof() && evidence["live_proof_passed"] != "true" {
+		return false
+	}
+	for _, ch := range wc.VerificationBar.RequiredChecks {
+		switch ch {
+		case "adversarial_review", "live_proof", "dev_proof", "vm_proof", "dev_vm_proof":
+			continue
+		}
+		if evidence["check:"+ch] != "passed" {
+			return false
+		}
+	}
+	if spec.ReviewMode == "ui" && evidence["click_proofs_head"] != headSHA {
+		return false
+	}
+	if wc.RequiresAdversarialReview() && evidence["adversarial_review_status"] != "passed" {
+		return false
+	}
+	return true
+}
+
+func copyProofEvidence(dst, src map[string]string) {
+	for _, k := range []string{
+		"ci_status",
+		"tests_passed",
+		"lint_passed",
+		"criteria_passed",
+		"live_proof_passed",
+		"live_proof_ref",
+		"adversarial_review_status",
+		"adversarial_review_model",
+		"adversarial_review_id",
+		"adversarial_review_summary",
+		"adversarial_review_blocking_count",
+		"verification_bar_passed",
+		"proof_bundle",
+	} {
+		if v, ok := src[k]; ok && v != "" {
+			dst[k] = v
+		}
+	}
+}
+
+func marshalCompactJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 func validStoryID(id string) bool {
