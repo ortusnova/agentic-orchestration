@@ -565,7 +565,26 @@ func (c *Client) Stop() error {
 		<-c.readerDone
 		<-c.updaterDone
 	})
+	c.drainUpdates()
 	return nil
+}
+
+// drainUpdates ends the update queue, and waits, for at most eofCloseGrace,
+// for the handler already started to return, so a handler that writes the
+// agent's stream (as a runner's does) has ended when Stop returns. Without
+// it the subprocess's last update could race the caller's next write, such
+// as the fallback harness's output, on the same stream.
+func (c *Client) drainUpdates() {
+	c.updateMu.Lock()
+	if !c.updateClosed {
+		c.updateClosed = true
+		c.updateCond.Broadcast()
+	}
+	c.updateMu.Unlock()
+	select {
+	case <-c.updaterDone:
+	case <-time.After(eofCloseGrace):
+	}
 }
 
 func (c *Client) call(ctx context.Context, method, promptSessionID string, params any, timeout time.Duration) (rpcOutcome, error) {

@@ -172,8 +172,8 @@ type agySession struct {
 	srv  *sandboxmcp.Server
 	tok  string
 	cli  *acpclient.Client
-	// feed is the job's input, read once, so the fallback harness reads
-	// what agy did not.
+	// feed is the job's input: agy reads it a turn at a time, and the
+	// fallback harness reads all of it, as the input agy had.
 	feed *stdioFeed
 	// fallbackName is the harness the fallback ran: the run's command, as
 	// the gateway-backed opencode harness.
@@ -379,7 +379,8 @@ func (j *job) runAgyACP(ctx context.Context, m machine.Machine, conn *stdio.Conn
 
 // runFallback runs the gateway-backed harness over the job's machine: the
 // run's command, its environment and the sandbox tool server's endpoint,
-// its input the input agy did not read, and its output the job's flow. Its
+// its input the whole of the job's, since the agent that falls back is not
+// the one that read agy's turns, and its output the job's flow. Its
 // tool calls reach the same sandboxed tool server the host-side agy used,
 // through the forward the machine's spec carries, so the work stays in the
 // ephemeral microVM.
@@ -389,6 +390,10 @@ func (s *agySession) runFallback(ctx context.Context) error {
 		return errNoFallbackCommand
 	}
 	s.fallbackName = protocol.HarnessOpencode
+	// The guest reaches the tool server on its loopback port, which the
+	// machine's forward serves. The request's body comes from the input,
+	// which the machine may read only as agy has gone, so the server is
+	// still its address.
 	env := []string{
 		SandboxMCPURLEnv + "=" + "http://" + net.JoinHostPort("127.0.0.1", fmt.Sprint(SandboxMCPGuestPort)) + "/mcp",
 		SandboxMCPTokenEnv + "=" + s.tok,
@@ -397,7 +402,7 @@ func (s *agySession) runFallback(ctx context.Context) error {
 		Argv:    append([]string{run.Command}, run.Args...),
 		Env:     append(s.j.agentEnv(s.m), env...),
 		Workdir: machine.GuestWorkspace,
-		Stdin:   s.feed.replay(),
+		Stdin:   s.feed.input(ctx),
 		Stdout:  stdio.Writer{C: s.conn, Type: stdio.Stdout},
 		Stderr:  io.MultiWriter(lenient{stdio.Writer{C: s.conn, Type: stdio.Stderr}}),
 	})
@@ -470,7 +475,7 @@ type stdioFeed struct {
 	// started is once the reader runs.
 	started sync.Once
 	// all is every stdin frame's bytes, in order, for the fallback harness
-	// to read the whole input again: agy read it once already.
+	// to read as its whole input.
 	all []byte
 
 	wake chan struct{}
@@ -521,12 +526,30 @@ func (f *stdioFeed) push(fr fedFrame) {
 	f.signal()
 }
 
-// replay returns the whole input, as one reader, in the bytes it came in:
-// what the fallback harness gets, since agy read it before it fell back.
-func (f *stdioFeed) replay() io.Reader {
+// input returns the whole input, as one reader, in the bytes it came in.
+// It waits for the input to close, as a fallback harness started from
+// [job.runAgyACP] runs while the reader is still reading: the input that
+// ends a turn is no turn's first line to the agent that replaced agy.
+func (f *stdioFeed) input(ctx context.Context) io.Reader {
+	for !f.finished() {
+		select {
+		case <-f.wake:
+		case <-ctx.Done():
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return bytes.NewReader(f.all)
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return bytes.NewReader(f.all)
+}
+
+// finished reports whether the input closed, or the stream broke.
+func (f *stdioFeed) finished() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.eof || f.err != nil
 }
 
 func (f *stdioFeed) finish(err error) {
