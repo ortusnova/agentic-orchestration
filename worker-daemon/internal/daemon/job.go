@@ -68,12 +68,9 @@ type job struct {
 	servers []*flows.Server
 	egress  *flows.Egress
 	llm     *flows.LLM
-	// sandbox, when set, is the forward that joins the job's loopback
-	// sandbox tool server to the machine: only an agy-acp job has one.
-	sandbox *sandboxForward
 	// stopCause and fallbackHarness are set when an opt-in harness stopped
-	// short and the job went on with the gateway-backed harness; they go
-	// in the report.
+	// short and the job went on with the gateway-backed harness (or could
+	// not fall back); they go in the report.
 	stopCause       string
 	fallbackHarness string
 }
@@ -247,7 +244,7 @@ func (j *job) finish(work func(dir string) (string, string)) {
 		outcome, reason = protocol.OutcomeFailed, errSilent.Error()
 	}
 	rep := protocol.Report{Outcome: outcome, Reason: reason, Machine: machineState}
-	if j.stopCause != "" && outcome == protocol.OutcomeSucceeded {
+	if j.stopCause != "" {
 		rep.StopCause = j.stopCause
 		rep.FallbackHarness = j.fallbackHarness
 	}
@@ -312,12 +309,6 @@ func (j *job) forwards(dir string) []machine.Forward {
 	if j.hasLLM() {
 		out = append(out, machine.Forward{Name: protocol.FlowLLM, HostSocket: filepath.Join(dir, "llm.sock"), GuestPort: LLMGuestPort})
 	}
-	if j.wantsAgyACP() {
-		// The fallback harness reaches the same sandboxed tools the
-		// host-side agy used through this forward; the host-side agy never
-		// needs it.
-		out = append(out, machine.Forward{Name: SandboxMCPForward, HostSocket: filepath.Join(dir, "sandboxmcp.sock"), GuestPort: SandboxMCPGuestPort})
-	}
 	return out
 }
 
@@ -333,14 +324,7 @@ func (j *job) serveForwarders(dir string) error {
 		handlers[protocol.FlowLLM] = j.llm
 	}
 	for _, f := range j.forwards(dir) {
-		var h http.Handler
-		if f.Name == SandboxMCPForward {
-			j.sandbox = &sandboxForward{}
-			h = j.sandbox
-		} else {
-			h = handlers[f.Name]
-		}
-		s, err := flows.Serve(f.HostSocket, h)
+		s, err := flows.Serve(f.HostSocket, handlers[f.Name])
 		if err != nil {
 			return err
 		}
@@ -707,7 +691,7 @@ func (j *job) setup(ctx context.Context, m machine.Machine, script string) error
 // agent again in the same workspace, where the restarted control plane
 // resumes the agent's session.
 func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (int, error) {
-	if j.offer.Run.Command == "" {
+	if j.offer.Run.Command == "" && !j.wantsAgyACP() {
 		return -1, errors.New("the run names no command")
 	}
 	var conn *stdio.Conn

@@ -282,7 +282,7 @@ acp-bridge-gateway design D1) runs `agy acp` on the worker host instead of
 "agy_acp": {
   "binary": "agy",
   "home_dir": "/home/brian",
-  "model": "gemini-3-pro",
+  "model": "gemini-4-neon-high",
   "prompt_timeout": "2h"
 }
 ```
@@ -291,31 +291,32 @@ acp-bridge-gateway design D1) runs `agy acp` on the worker host instead of
 |---|---|
 | `binary` | The `agy` program. Default: `agy` on PATH. |
 | `home_dir` | `HOME` of the subprocess: where the worker's Antigravity login (`.gemini`, `.config`) lives. Default: the daemon user's home. |
-| `app_data_dir`, `gemini_dir` | `--app-data-dir` and `--gemini-dir`, on this host. |
-| `model` | The model each session selects before its first turn. |
+| `app_data_dir` | Relative `--app-data-dir` name under `HOME/.gemini` on this host (for example `"antigravity-cli"`); `agy acp` rejects absolute paths. |
+| `gemini_dir` | Absolute `--gemini-dir` path on this host, when overriding `.gemini`. |
+| `model` | The model each session selects before its first turn (such as `gemini-4-neon-high`, from `agy models`). |
 | `prompt_timeout`, `stop_grace` | One turn's bound, and how long `agy` gets to stop before it is killed. |
 
 The harness keeps the machine every job gets: it provisions the ephemeral
 `smolvm` microVM, seeds it and checks out the issue branch as usual, and it
 adds no mount and no environment value, so the login never reaches the
 guest. A loopback `sandboxmcp` server, on `127.0.0.1` and a port the kernel
-picks, with a fresh 256-bit bearer token for the job, is agy's only MCP
-server: each file and shell tool call runs through `machine.Machine.Exec`
+picks, with a fresh 256-bit bearer token for the job, is agy's workspace
+MCP server: each file and shell tool call runs through `machine.Machine.Exec`
 in the machine's `/workspace`. The client advertises no host filesystem or
 terminal capability and refuses every host request (`fs/*`, `terminal/*`,
 `session/request_permission`, an unknown method) fail-closed, so agy cannot
-read or run anything on the host. It runs with
-`--include-default-customizations=false` and `--disable-telemetry`. The
+read or run anything on the host. It runs with `--sandbox`,
+`--include-default-customizations=false`, and `--disable-telemetry`. The
 result bundle is the workspace branch, as for every job.
 
 When agy fails because the Antigravity subscription's quota is exhausted
 (`429`, `RESOURCE_EXHAUSTED`) or because its login expired, the daemon
-stops the subprocess and its process group, and the job's `opencode` (or
-other) command carries it in the same machine and workspace, calling the
-same sandbox tool server over a forward at `127.0.0.1:47804`. The report
-then carries `"stop_cause": "quota_exceeded"` (or `"auth_required"`) and
-`"fallback_harness": "opencode"`, so the control plane can take the job
-again with the gateway-backed harness.
+stops the subprocess and its process group, closes the host-side
+`sandboxmcp` server (whose bearer token never enters the microVM), and
+falls back to running `run.command` inside the ephemeral microVM in the
+same `/workspace`. The report then carries `"stop_cause": "quota_exceeded"`
+(or `"auth_required"`) and `"fallback_harness": "opencode"` when the fallback
+command ran.
 
 A job that names a harness this worker does not configure runs its command
 in the machine, unchanged.

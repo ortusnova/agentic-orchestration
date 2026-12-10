@@ -4,36 +4,35 @@ package daemon
 // run names protocol.HarnessAgyACP runs `agy acp` on the worker host, where
 // its Antigravity OAuth login lives, while every file and shell tool call
 // runs in the job's ephemeral machine: a per-job loopback
-// [sandboxmcp.Server] is given to agy as its only MCP server, and the
-// server runs each call through [machine.Machine.Exec] in the machine's
+// [sandboxmcp.Server] is given to agy as its only workspace tool server, and
+// the server runs each call through [machine.Machine.Exec] in the machine's
 // /workspace. The login never reaches the machine: the harness adds no
-// mount or env value, and the machine's spec is the one every job gets.
+// mount or env value, and the machine's spec is identical to normal jobs.
 //
 // The default in-VM harness is untouched: a run that names no harness runs
-// run.command in the machine as before. When agy cannot go on (its
+// run.command in the machine as before. When agy cannot continue (its
 // subscription quota is exhausted, or its login expired), the harness stops
-// the subprocess and reports a fallback stop cause, and the attempt goes on
-// with the gateway-backed harness in the same machine and workspace over
-// the job's sandbox tool server, so no isolation is lost.
+// the subprocess immediately, closes the host sandbox tool server (whose
+// bearer token never enters the microVM), records the stop cause, and runs
+// the fallback run.command inside the ephemeral microVM.
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/acpclient"
@@ -45,18 +44,16 @@ import (
 )
 
 const (
-	// SandboxMCPForward is the forward that joins the job's loopback sandbox
-	// tool server to the machine, for the fallback harness to call.
-	SandboxMCPForward = "sandboxmcp"
-	// SandboxMCPGuestPort is that forwarder's guest loopback port.
-	SandboxMCPGuestPort = 47804
-	// SandboxMCPURLEnv names the sandbox tool server's MCP endpoint in the
-	// fallback harness's environment.
-	SandboxMCPURLEnv = "WORKER_SANDBOX_MCP_URL"
-	// SandboxMCPTokenEnv names its per-job bearer token there.
-	SandboxMCPTokenEnv = "WORKER_SANDBOX_MCP_TOKEN"
 	// SandboxMCPName is the MCP server name agy acp is given.
 	SandboxMCPName = "sandbox"
+
+	// acpInitTimeout bounds the initial handshake with host-side agy acp
+	// (including cold startup of the Antigravity language server).
+	acpInitTimeout = 60 * time.Second
+
+	// maxACPBridgeLineBytes bounds one incoming ACP JSON-RPC line on stdio,
+	// matching Sortie's 10 MiB clientProtocolMaxLineBytes bound.
+	maxACPBridgeLineBytes = 10 << 20
 )
 
 // wantsAgyACP reports whether the job opted into the host-side harness and
@@ -67,7 +64,7 @@ func (j *job) wantsAgyACP() bool {
 }
 
 // sandboxToken returns a fresh 256-bit bearer token for one job's tool
-// server.
+// server. It never leaves the host.
 func sandboxToken() (string, error) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -76,52 +73,71 @@ func sandboxToken() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// inheritedAgyEnv is what the host-side agy inherits of the daemon's
-// environment: how to find its programs, its network's resolvers and trust
-// store, and its locale. The login is its HOME, set separately, and the job's
-// tokens are never here.
-var inheritedAgyEnv = []string{"PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG", "LC_ALL", "TZ"}
+// inheritedAgyEnv is the minimal host runtime environment inherited by
+// host-side `agy acp`. Guest variables (`j.offer.Run.Env`) and guest egress
+// forwarders are never passed into host `agy acp` so untrusted job offers
+// cannot inject proxy overrides, API keys, or loader preloads into host
+// execution.
+var inheritedAgyEnv = []string{
+	"PATH",
+	"TMPDIR",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+	"LANG",
+	"LC_ALL",
+	"TZ",
+	"HTTPS_PROXY",
+	"HTTP_PROXY",
+	"https_proxy",
+	"http_proxy",
+}
 
-// agyACPEnv is the environment the host-side agy gets: only what a program
-// needs to run, PATH included, then the run's variables, the egress proxy for
-// its model traffic so the job's egress policy still admits its models, and
-// HOME at the login's directory. Nothing else of the daemon's environment
-// leaks into it, and it never holds a job or sandbox token.
+// agyACPEnv constructs the host-side environment for `agy acp`: safe OS
+// runtime variables from the worker host, HOME pointing to the Antigravity
+// login directory, and NO_PROXY ensuring loopback addresses (including
+// sandboxmcp) always bypass any host proxy.
 func (j *job) agyACPEnv(cfg *config.AgyACP) []string {
-	run := j.offer.Run.Env
-	env := make([]string, 0, len(inheritedAgyEnv)+len(run)+8)
+	env := make([]string, 0, len(inheritedAgyEnv)+4)
 	for _, k := range inheritedAgyEnv {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
-	}
-	keys := make([]string, 0, len(run))
-	for k := range run {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		env = append(env, k+"="+run[k])
 	}
 	if home := cfg.HomeDir; home != "" {
 		env = append(env, "HOME="+home)
 	} else if home := os.Getenv("HOME"); home != "" {
 		env = append(env, "HOME="+home)
 	}
-	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
-		env = append(env, k+"="+j.egress.ProxyURL())
-	}
-	np := strings.Join(append([]string{"127.0.0.1", "localhost"}, j.noProxy...), ",")
+	np := mergeNoProxy(os.Getenv("NO_PROXY"), os.Getenv("no_proxy"))
 	return append(env, "NO_PROXY="+np, "no_proxy="+np)
+}
+
+func mergeNoProxy(existing ...string) string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(entry string) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || seen[entry] {
+			return
+		}
+		seen[entry] = true
+		out = append(out, entry)
+	}
+	add("127.0.0.1")
+	add("localhost")
+	add("::1")
+	for _, list := range existing {
+		for item := range strings.SplitSeq(list, ",") {
+			add(item)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 // fallback is why the opt-in harness stopped before the job's work was done
 // and the attempt goes on with the gateway-backed harness.
 type fallback struct {
-	// cause is the report's stop cause: protocol.StopQuotaExceeded or
-	// protocol.StopAuthRequired.
-	cause string
-	// reason is the report's text: the failure, never a credential.
+	cause  string
 	reason string
 }
 
@@ -141,7 +157,7 @@ func fallbackOf(err error) *fallback {
 
 // startSandboxTools starts the job's loopback tool server over m, with a
 // fresh token, and records the token with a backend that keeps host-side
-// secrets apart from the guest, as fakemachine does, so a test can prove
+// secrets apart from the guest (as fakemachine does), so tests can prove
 // the machine never holds it.
 func (j *job) startSandboxTools(ctx context.Context, m machine.Machine) (*sandboxmcp.Server, string, error) {
 	token, err := sandboxToken()
@@ -172,33 +188,37 @@ type agySession struct {
 	srv  *sandboxmcp.Server
 	tok  string
 	cli  *acpclient.Client
-	// feed is the job's input: agy reads it a turn at a time, and the
-	// fallback harness reads all of it, as the input agy had.
 	feed *stdioFeed
-	// fallbackName is the harness the fallback ran: the run's command, as
-	// the gateway-backed opencode harness.
-	fallbackName string
+
+	workDir     string
+	mcpRelay    *http.Server
+	mcpRelayURL string
+
+	stdoutMu sync.Mutex
+
+	bridgeMu sync.Mutex
+	bridge   acpBridgeState
 }
 
-// startAgy starts agy acp on this host. Its client advertises no host
-// filesystem or terminal capability and fails every server request closed,
-// so its only tools are the sandbox tool server's.
+// startAgy starts agy acp on this host with `--sandbox`,
+// `--include-default-customizations=false`, `--disable-telemetry`, and an
+// isolated empty job workdir. Its client advertises no host filesystem or
+// terminal capability and fails every server request closed.
 func (s *agySession) startAgy(ctx context.Context) error {
 	cfg := s.j.d.cfg.AgyACP
 	cli, err := acpclient.Start(ctx, acpclient.Options{
-		Binary:     cfg.Binary,
-		AppDataDir: cfg.AppDataDir,
-		GeminiDir:  cfg.GeminiDir,
-		// The subprocess runs on this host, in the daemon's own working
-		// directory: the job's workspace is the machine's /workspace, given
-		// to the session as its cwd, and no host directory is its work
-		// directory.
-		Env:           s.j.agyACPEnv(cfg),
-		PromptTimeout: time.Duration(cfg.PromptTimeout.Nanoseconds()),
-		StopGrace:     time.Duration(cfg.StopGrace.Nanoseconds()),
-		ClientInfo:    acpclient.ClientInfo{Name: "worker-daemon", Version: "1"},
-		Logger:        s.j.log,
-		OnUpdate:      s.updates,
+		Binary:         cfg.Binary,
+		AppDataDir:     cfg.AppDataDir,
+		GeminiDir:      cfg.GeminiDir,
+		Sandbox:        true,
+		WorkDir:        s.workDir,
+		Env:            s.j.agyACPEnv(cfg),
+		RequestTimeout: acpInitTimeout,
+		PromptTimeout:  time.Duration(cfg.PromptTimeout.Nanoseconds()),
+		StopGrace:      time.Duration(cfg.StopGrace.Nanoseconds()),
+		ClientInfo:     acpclient.ClientInfo{Name: "worker-daemon", Version: "1"},
+		Logger:         s.j.log,
+		OnUpdate:       s.updates,
 	})
 	if err != nil {
 		return fmt.Errorf("agy acp: %w", err)
@@ -209,10 +229,23 @@ func (s *agySession) startAgy(ctx context.Context) error {
 	return nil
 }
 
-// open performs the ACP handshake and opens the session: cwd is the
-// machine's workspace, and the only MCP server is the sandbox tool server.
-// It returns the errors that end the harness or the job.
-func (s *agySession) open(ctx context.Context) error {
+func (s *agySession) stopAgy() {
+	if s.cli != nil {
+		_ = s.cli.Stop()
+	}
+}
+
+func (s *agySession) closeMCP() {
+	if s.mcpRelay != nil {
+		_ = s.mcpRelay.Close()
+		s.mcpRelay = nil
+		s.mcpRelayURL = ""
+	}
+}
+
+// run performs the host-side ACP handshake, sniffs whether stdio carries
+// Sortie's ACP JSON-RPC protocol or plain-text turns, and drives the session.
+func (s *agySession) run(ctx context.Context) error {
 	init, err := s.cli.Initialize(ctx)
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
@@ -220,6 +253,17 @@ func (s *agySession) open(ctx context.Context) error {
 	if !init.AgentCapabilities.MCPCapabilities.HTTP {
 		return errors.New("agy acp: the agent does not support HTTP MCP servers, which the sandboxed tools need")
 	}
+	mode, err := s.feed.peekMode(ctx)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if mode == inputModeACP {
+		return s.runACPBridge(ctx, init)
+	}
+	return s.runPlainText(ctx)
+}
+
+func (s *agySession) runPlainText(ctx context.Context) error {
 	sess, err := s.cli.NewSession(ctx, acpclient.NewSessionOptions{
 		CWD: machine.GuestWorkspace,
 		MCPServers: []acpclient.MCPServer{{
@@ -247,11 +291,11 @@ func (s *agySession) open(ctx context.Context) error {
 	return s.turns(ctx, sess.SessionID)
 }
 
-// turns runs one ACP turn per input message until the input closes, the
-// stream breaks, or agy fails.
+// turns runs one ACP turn per plain-text input message until input closes
+// cleanly, the stream breaks, or agy fails.
 func (s *agySession) turns(ctx context.Context, sessionID string) error {
 	for {
-		text, err := s.feed.next()
+		text, err := s.feed.nextFrame(ctx)
 		if errors.Is(err, io.EOF) {
 			s.j.log.Info("agy acp: input closed", slog.String("agent", protocol.HarnessAgyACP))
 			return nil
@@ -267,26 +311,68 @@ func (s *agySession) turns(ctx context.Context, sessionID string) error {
 	}
 }
 
-// updates streams a turn's session updates to the job: a message as the
-// agent's standard output, a thought and a tool call as progress on its
-// standard error.
+// updates routes session updates according to the active stdio mode:
+// plain text streams chunks/progress, while ACP bridge forwards raw
+// JSON-RPC session/update notifications.
 func (s *agySession) updates(u acpclient.SessionUpdate) {
+	s.bridgeMu.Lock()
+	active := s.bridge.active
+	sessionSent := s.bridge.sessionSent
+	sessionID := s.bridge.agySessionID
+	s.bridgeMu.Unlock()
+
+	if active {
+		if !sessionSent || len(u.Raw) == 0 {
+			return
+		}
+		sid := cmp.Or(u.SessionID, sessionID)
+		_ = s.writeRPC(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": sid,
+				"update":    u.Raw,
+			},
+		})
+		return
+	}
+
 	switch u.Kind {
 	case "agent_message_chunk":
 		if u.Content != nil && u.Content.Text != "" {
-			_ = s.conn.WriteFrame(stdio.Stdout, []byte(u.Content.Text))
+			_ = s.writeStdout([]byte(u.Content.Text))
 		}
 	case "agent_thought_chunk":
 		if u.Content != nil && u.Content.Text != "" {
-			_ = s.conn.WriteFrame(stdio.Stderr, progress("thought", u.Content.Text))
+			s.writeStderr(progress("thought", u.Content.Text))
 		}
 	case "tool_call":
-		_ = s.conn.WriteFrame(stdio.Stderr, progress("tool call", u.Title))
+		s.writeStderr(progress("tool call", u.Title))
 	case "tool_call_update":
 		if u.Status != "" {
-			_ = s.conn.WriteFrame(stdio.Stderr, progress("tool call", u.ToolCallID+" "+u.Status))
+			s.writeStderr(progress("tool call", u.ToolCallID+" "+u.Status))
 		}
 	}
+}
+
+func (s *agySession) writeStdout(p []byte) error {
+	s.stdoutMu.Lock()
+	defer s.stdoutMu.Unlock()
+	_, err := (stdio.Writer{C: s.conn, Type: stdio.Stdout}).Write(p)
+	return err
+}
+
+func (s *agySession) writeStderr(p []byte) {
+	_, _ = (stdio.Writer{C: s.conn, Type: stdio.Stderr}).Write(p)
+}
+
+func (s *agySession) writeRPC(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return s.writeStdout(b)
 }
 
 // progress renders one line of an agent's progress, without control
@@ -308,146 +394,167 @@ func progress(kind, detail string) []byte {
 	return []byte(kind + ": " + detail + "\n")
 }
 
-// runAgyACPAgent is runAgentOnce's opt-in branch. It runs the job with the
-// host-side agy-acp harness and, on a quota or auth failure, the
-// gateway-backed harness in the same machine and workspace; the fallback
-// stop cause goes to the report. It returns the exit status the flow's last
-// X frame carried and whether the stream broke first.
+// runAgyACPAgent is runAgentOnce's opt-in branch.
 func (j *job) runAgyACPAgent(ctx context.Context, m machine.Machine, conn *stdio.Conn) (int, bool, error) {
 	return j.runAgyACP(ctx, m, conn)
 }
 
-// runAgyACP runs the job with the host-side harness. It returns the exit
-// status the flow's last frame carried and the error that ends the attempt:
-// nil when agy or its fallback carried the job, and any other error when the
-// job failed.
+// runAgyACP runs the job with the host-side harness and handles cancellation,
+// broken streams (for Sortie restart recovery), and quota/auth fallback.
 func (j *job) runAgyACP(ctx context.Context, m machine.Machine, conn *stdio.Conn) (int, bool, error) {
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+
+	feed := newStdioFeed(runCtx, j, conn, m, func() { cancelRun(errStreamBroken) })
+	// Wait for feed.read after closing conn so no reader outlives runAgyACP.
+	defer feed.wait()
 	defer func() { _ = conn.Close() }()
-	srv, token, err := j.startSandboxTools(ctx, m)
+
+	workDir := filepath.Join(j.d.JobDir(j.id(), j.attempt()), "agy-work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		if ctx.Err() == nil {
+			j.exit(conn, 1)
+		}
+		return 1, false, fmt.Errorf("agy acp workdir: %w", err)
+	}
+
+	srv, token, err := j.startSandboxTools(runCtx, m)
 	if err != nil {
-		j.exit(conn, 1)
+		if ctx.Err() == nil {
+			j.exit(conn, 1)
+		}
 		return 1, false, err
 	}
 	defer func() { _ = srv.Close() }()
-	if j.sandbox != nil {
-		if err := j.sandbox.set(srv.URL()); err != nil {
-			j.exit(conn, 1)
-			return 1, false, err
-		}
-	}
-	s := &agySession{j: j, m: m, conn: conn, srv: srv, tok: token, feed: newStdioFeed(ctx, j, conn, m)}
-	defer func() {
-		if s.cli != nil {
-			_ = s.cli.Stop()
-		}
-	}()
 
-	err = s.startAgy(ctx)
+	s := &agySession{j: j, m: m, conn: conn, srv: srv, tok: token, feed: feed, workDir: workDir}
+	defer s.closeMCP()
+	defer s.stopAgy()
+
+	err = s.startAgy(runCtx)
 	if err == nil {
-		err = s.open(ctx)
+		err = s.run(runCtx)
 	}
+	// Stop host agy and auxiliary host listeners before touching anything else.
+	s.stopAgy()
+	s.closeMCP()
+
 	if err == nil {
-		j.exit(conn, 0)
+		if (feed.isBroken() || errors.Is(context.Cause(runCtx), errStreamBroken)) && ctx.Err() == nil {
+			return -1, true, nil
+		}
+		if ctx.Err() == nil {
+			j.exit(conn, 0)
+		}
 		return 0, false, nil
 	}
-	// agy is stopped before anything else touches the workspace, so no
-	// turn of its reaches the provider after the harness has ended.
-	if s.cli != nil {
-		_ = s.cli.Stop()
+
+	if errors.Is(err, errStreamBroken) || errors.Is(context.Cause(runCtx), errStreamBroken) || (feed.isBroken() && ctx.Err() == nil) {
+		return -1, true, nil
 	}
 	if ctx.Err() != nil {
-		j.exit(conn, 1)
 		return 1, false, fmt.Errorf("agy acp: %w", context.Cause(ctx))
 	}
+
 	fb := fallbackOf(err)
 	if fb == nil {
 		j.exit(conn, 1)
 		return 1, false, err
 	}
+
+	// Preserve stopCause on every fallback outcome (even if run.Command == ""
+	// or the fallback harness fails) and close sandboxmcp before guest exec
+	// so the host tool server and bearer token never outlive host agy.
+	j.stopCause = fb.cause
+	_ = srv.Close()
+
 	j.log.Warn("agy acp stopped: falling back to the gateway-backed harness",
 		slog.String("agent", protocol.HarnessAgyACP), slog.String("stop_cause", fb.cause), slog.String("error", err.Error()))
-	if ferr := s.runFallback(ctx); ferr != nil {
-		j.exit(conn, 1)
-		return 1, false, fmt.Errorf("%w; the fallback failed: %w", fb, ferr)
+
+	code, broken, ferr := s.runFallback(ctx)
+	if broken {
+		return -1, true, nil
 	}
-	// runFallback sent the fallback harness's exit; the job goes on to its
-	// result and its report, with the fallback's stop cause in both.
-	j.stopCause = fb.cause
-	j.fallbackHarness = s.fallbackName
+	if ctx.Err() != nil {
+		return 1, false, fmt.Errorf("%w: %w", fb, context.Cause(ctx))
+	}
+	if ferr != nil {
+		if code == 0 {
+			code = 1
+		}
+		j.exit(conn, code)
+		return code, false, fmt.Errorf("%w; the fallback failed: %w", fb, ferr)
+	}
+	j.exit(conn, 0)
 	return 0, false, nil
 }
 
-// runFallback runs the gateway-backed harness over the job's machine: the
-// run's command, its environment and the sandbox tool server's endpoint,
-// its input the whole of the job's, since the agent that falls back is not
-// the one that read agy's turns, and its output the job's flow. Its
-// tool calls reach the same sandboxed tool server the host-side agy used,
-// through the forward the machine's spec carries, so the work stays in the
-// ephemeral microVM.
-func (s *agySession) runFallback(ctx context.Context) error {
+// runFallback runs the gateway-backed harness strictly inside the job's
+// ephemeral microVM with normal guest environment and NO sandboxmcp token.
+func (s *agySession) runFallback(ctx context.Context) (int, bool, error) {
 	run := s.j.offer.Run
 	if run.Command == "" {
-		return errNoFallbackCommand
+		return 1, false, errNoFallbackCommand
 	}
-	s.fallbackName = protocol.HarnessOpencode
-	// The guest reaches the tool server on its loopback port, which the
-	// machine's forward serves. The request's body comes from the input,
-	// which the machine may read only as agy has gone, so the server is
-	// still its address.
-	env := []string{
-		SandboxMCPURLEnv + "=" + "http://" + net.JoinHostPort("127.0.0.1", fmt.Sprint(SandboxMCPGuestPort)) + "/mcp",
-		SandboxMCPTokenEnv + "=" + s.tok,
+	s.j.fallbackHarness = protocol.HarnessOpencode
+
+	s.bridgeMu.Lock()
+	bridge := s.bridge
+	s.bridgeMu.Unlock()
+
+	if bridge.active {
+		return s.runACPFallback(ctx, bridge)
 	}
-	code, err := s.m.Exec(ctx, machine.Exec{
+	return s.runPlainFallback(ctx)
+}
+
+func (s *agySession) runPlainFallback(ctx context.Context) (int, bool, error) {
+	run := s.j.offer.Run
+	agentCtx, stopAgent := context.WithCancel(ctx)
+	defer stopAgent()
+
+	stdin, stdinW := io.Pipe()
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		broken := s.feed.pumpFallback(agentCtx, 0, func(chunk []byte) bool {
+			_, werr := stdinW.Write(chunk)
+			return werr == nil
+		})
+		if broken {
+			stopAgent()
+			_ = stdinW.CloseWithError(errStreamBroken)
+			return
+		}
+		_ = stdinW.Close()
+	}()
+
+	var stderr bytes.Buffer
+	code, err := s.m.Exec(agentCtx, machine.Exec{
 		Argv:    append([]string{run.Command}, run.Args...),
-		Env:     append(s.j.agentEnv(s.m), env...),
+		Env:     s.j.agentEnv(s.m),
 		Workdir: machine.GuestWorkspace,
-		Stdin:   s.feed.input(ctx),
+		Stdin:   stdin,
 		Stdout:  stdio.Writer{C: s.conn, Type: stdio.Stdout},
-		Stderr:  io.MultiWriter(lenient{stdio.Writer{C: s.conn, Type: stdio.Stderr}}),
+		Stderr:  io.MultiWriter(&limited{w: &stderr, n: 64 << 10}, lenient{stdio.Writer{C: s.conn, Type: stdio.Stderr}}),
 	})
-	if err != nil {
-		return err
+	_ = stdin.Close()
+	stopAgent()
+	<-pumpDone
+
+	if s.feed.isBroken() && ctx.Err() == nil {
+		return -1, true, nil
 	}
-	s.j.exit(s.conn, code)
+	if err != nil {
+		return 1, false, err
+	}
 	if code != 0 {
-		return fmt.Errorf("the fallback harness exited with status %d", code)
+		if stderr.Len() > 0 {
+			s.j.log.Info("fallback agent standard error", slog.String("tail", tailString(stderr.String(), 2048)))
+		}
+		return code, false, fmt.Errorf("the fallback harness exited with status %d", code)
 	}
-	return nil
-}
-
-// sandboxForward is the forward that joins the job's loopback sandbox tool
-// server to the machine. Its host socket is served before the machine is
-// created, so the forward can be in the machine's spec; the loopback URL is
-// set once the job starts its tool server over the running machine, and a
-// request before then is answered 503, which no harness makes.
-type sandboxForward struct{ upstream atomic.Pointer[url.URL] }
-
-// set records the loopback tool server's URL.
-func (f *sandboxForward) set(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return err
-	}
-	f.upstream.Store(u)
-	return nil
-}
-
-// ServeHTTP forwards one request to the loopback tool server, keeping only
-// its path and query: the machine's requests cannot name another host.
-func (f *sandboxForward) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	u := f.upstream.Load()
-	if u == nil {
-		http.Error(w, "the sandbox tool server is not running", http.StatusServiceUnavailable)
-		return
-	}
-	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.Out.URL.Scheme = u.Scheme
-		pr.Out.URL.Host = u.Host
-		pr.Out.URL.Path = u.Path
-		pr.Out.Host = u.Host
-	}}
-	rp.ServeHTTP(w, r)
+	return 0, false, nil
 }
 
 // exit sends the exit status, the flow's last frame.
@@ -457,128 +564,219 @@ func (j *job) exit(c *stdio.Conn, code int) {
 	}
 }
 
-// stdioFeed is one ordered read of the job's stdio flow: it answers the
-// control plane's files requests on the way, and hands on the stdin frames'
-// payloads as the agent's input, in the order they came. The host-side
-// harness reads it a message at a time; the fallback harness reads the rest
-// as its standard input, so no frame is read twice.
-type stdioFeed struct {
-	j      *job
-	m      machine.Machine
-	conn   *stdio.Conn
-	mu     sync.Mutex
-	frames []fedFrame
-	// eof is set when the control plane closed the input (C), or the
-	// stream broke.
-	eof bool
-	err error
-	// started is once the reader runs.
-	started sync.Once
-	// all is every stdin frame's bytes, in order, for the fallback harness
-	// to read as its whole input.
-	all []byte
+var (
+	errStreamBroken      = errors.New("stdio stream broke before input closed")
+	errNoFallbackCommand = errors.New("the run names no command to fall back to")
+)
 
-	wake chan struct{}
-}
+type inputMode int
 
-// fedFrame is one element of the agent's input: a stdin frame's bytes, and
-// its text, which is empty for a frame that is not text (such as a binary
-// payload), and so starts no turn.
+const (
+	inputModePlain inputMode = iota + 1
+	inputModeACP
+)
+
 type fedFrame struct {
 	raw  []byte
 	text string
 }
 
-func newStdioFeed(ctx context.Context, j *job, conn *stdio.Conn, m machine.Machine) *stdioFeed {
-	f := &stdioFeed{j: j, m: m, conn: conn, wake: make(chan struct{}, 1)}
-	f.started.Do(func() { go f.read(ctx) })
+// stdioFeed reads one ordered stream of the job's stdio flow, safely
+// supporting both plain-text turn frames and newline-delimited ACP JSON-RPC
+// 2.0 messages, coalescing 1 MiB frames, handling sortie-stdio/2 S/F requests,
+// distinguishing explicit StdinClosed from broken connections, and cancelling
+// cleanly with ctx.
+type stdioFeed struct {
+	j        *job
+	m        machine.Machine
+	conn     *stdio.Conn
+	onBroken func()
+
+	done    chan struct{}
+	filesWG sync.WaitGroup
+
+	mu            sync.Mutex
+	changed       chan struct{}
+	frames        []fedFrame
+	pendingChunk  []byte
+	all           []byte
+	lineOffset    int
+	closedCleanly bool
+	err           error
+}
+
+func newStdioFeed(ctx context.Context, j *job, conn *stdio.Conn, m machine.Machine, onBroken func()) *stdioFeed {
+	f := &stdioFeed{
+		j:        j,
+		m:        m,
+		conn:     conn,
+		onBroken: onBroken,
+		done:     make(chan struct{}),
+		changed:  make(chan struct{}),
+	}
+	go f.read(ctx)
 	return f
 }
 
-// read reads the flow once, in order.
+func (f *stdioFeed) wait() {
+	<-f.done
+}
+
+func (f *stdioFeed) notifyLocked() {
+	close(f.changed)
+	f.changed = make(chan struct{})
+}
+
 func (f *stdioFeed) read(ctx context.Context) {
-	defer f.signal()
+	readCtx, stopRead := context.WithCancel(ctx)
+	defer func() {
+		stopRead()
+		f.filesWG.Wait()
+		close(f.done)
+	}()
 	for {
 		typ, payload, err := f.conn.ReadFrame()
 		if err != nil {
-			f.finish(err)
+			f.mu.Lock()
+			f.flushPendingLocked()
+			f.err = err
+			f.notifyLocked()
+			f.mu.Unlock()
+			if f.onBroken != nil && readCtx.Err() == nil {
+				f.onBroken()
+			}
 			return
 		}
 		switch typ {
 		case stdio.SortieFilesRequest:
 			if f.conn.Files() {
-				go func() { _ = f.conn.WriteFrame(stdio.SortieFiles, f.j.sortieFiles(ctx, f.m)) }()
+				f.filesWG.Go(func() {
+					_ = f.conn.WriteFrame(stdio.SortieFiles, f.j.sortieFiles(readCtx, f.m))
+				})
 			}
 		case stdio.Stdin:
-			f.push(fedFrame{raw: payload, text: stdinText(payload)})
+			f.push(payload)
 		case stdio.StdinClosed:
-			f.finish(nil)
+			f.mu.Lock()
+			f.flushPendingLocked()
+			f.closedCleanly = true
+			f.notifyLocked()
+			f.mu.Unlock()
+			return
+		default:
+			f.mu.Lock()
+			f.flushPendingLocked()
+			f.closedCleanly = true
+			f.err = fmt.Errorf("unexpected stdio frame type %q from the control plane", typ)
+			f.notifyLocked()
+			f.mu.Unlock()
 			return
 		}
 	}
 }
 
-func (f *stdioFeed) push(fr fedFrame) {
-	f.mu.Lock()
-	f.frames = append(f.frames, fr)
-	f.all = append(f.all, fr.raw...)
-	f.mu.Unlock()
-	f.signal()
-}
-
-// input returns the whole input, as one reader, in the bytes it came in.
-// It waits for the input to close, as a fallback harness started from
-// [job.runAgyACP] runs while the reader is still reading: the input that
-// ends a turn is no turn's first line to the agent that replaced agy.
-func (f *stdioFeed) input(ctx context.Context) io.Reader {
-	for !f.finished() {
-		select {
-		case <-f.wake:
-		case <-ctx.Done():
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			return bytes.NewReader(f.all)
-		}
-	}
+func (f *stdioFeed) push(payload []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return bytes.NewReader(f.all)
+	f.all = append(f.all, payload...)
+	if len(payload) == stdio.MaxPayload {
+		// stdio.Writer splits writes > 1 MiB across consecutive MaxPayload
+		// frames; coalesce them before emitting one coherent message.
+		f.pendingChunk = append(f.pendingChunk, payload...)
+		f.notifyLocked()
+		return
+	}
+	var combined []byte
+	if len(f.pendingChunk) > 0 {
+		combined = append(f.pendingChunk, payload...)
+		f.pendingChunk = nil
+	} else {
+		combined = payload
+	}
+	f.frames = append(f.frames, fedFrame{raw: combined, text: stdinText(combined)})
+	f.notifyLocked()
 }
 
-// finished reports whether the input closed, or the stream broke.
-func (f *stdioFeed) finished() bool {
+func (f *stdioFeed) flushPendingLocked() {
+	if len(f.pendingChunk) == 0 {
+		return
+	}
+	b := f.pendingChunk
+	f.pendingChunk = nil
+	f.frames = append(f.frames, fedFrame{raw: b, text: stdinText(b)})
+}
+
+func (f *stdioFeed) isBroken() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.eof || f.err != nil
+	return !f.closedCleanly && f.err != nil
 }
 
-func (f *stdioFeed) finish(err error) {
-	f.mu.Lock()
-	f.eof = true
-	if err != nil {
-		f.err = err
-	}
-	f.mu.Unlock()
-	f.signal()
-}
-
-func (f *stdioFeed) signal() {
-	select {
-	case f.wake <- struct{}{}:
-	default:
-	}
-}
-
-// next returns the next message's text: the next stdin frame that is text.
-// It returns io.EOF at the close of the input and the end of the stream.
-func (f *stdioFeed) next() (string, error) {
+// peekMode waits until enough input (or EOF) arrives to tell whether the
+// caller speaks ACP JSON-RPC 2.0 (`initialize`) or plain-text prompts. It
+// leaves all buffered bytes intact for whichever reader takes over.
+func (f *stdioFeed) peekMode(ctx context.Context) (inputMode, error) {
 	for {
 		f.mu.Lock()
-		for len(f.frames) == 0 && !f.eof {
-			f.mu.Unlock()
-			<-f.wake
-			f.mu.Lock()
+		ch := f.changed
+		trimmed := bytes.TrimLeft(f.all, " \t\r\n")
+		closedCleanly := f.closedCleanly
+		readErr := f.err
+		f.mu.Unlock()
+
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				return inputModePlain, nil
+			}
+			if idx := bytes.IndexByte(trimmed, '\n'); idx >= 0 {
+				if isACPInitializeLine(trimmed[:idx]) {
+					return inputModeACP, nil
+				}
+				return inputModePlain, nil
+			}
+			if closedCleanly {
+				if isACPInitializeLine(trimmed) {
+					return inputModeACP, nil
+				}
+				return inputModePlain, nil
+			}
 		}
+
+		if closedCleanly {
+			if readErr != nil {
+				return inputModePlain, readErr
+			}
+			return inputModePlain, io.EOF
+		}
+		if readErr != nil {
+			return inputModePlain, errStreamBroken
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return inputModePlain, context.Cause(ctx)
+		}
+	}
+}
+
+func isACPInitializeLine(line []byte) bool {
+	var head struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(line), &head) != nil {
+		return false
+	}
+	id := strings.TrimSpace(string(head.ID))
+	return head.JSONRPC == "2.0" && head.Method == "initialize" && id != "" && id != "null"
+}
+
+// nextFrame pops the next coherent plain-text message, respecting ctx.
+func (f *stdioFeed) nextFrame(ctx context.Context) (string, error) {
+	for {
+		f.mu.Lock()
 		if len(f.frames) > 0 {
 			fr := f.frames[0]
 			f.frames = f.frames[1:]
@@ -588,17 +786,124 @@ func (f *stdioFeed) next() (string, error) {
 			}
 			continue
 		}
-		err := f.err
+		closedCleanly := f.closedCleanly
+		readErr := f.err
+		ch := f.changed
 		f.mu.Unlock()
-		if err != nil {
-			return "", err
+
+		if closedCleanly {
+			if readErr != nil {
+				return "", readErr
+			}
+			return "", io.EOF
 		}
-		return "", io.EOF
+		if readErr != nil {
+			return "", errStreamBroken
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return "", context.Cause(ctx)
+		}
 	}
 }
 
-// stdinText is a stdin frame's text, or "" when it is not utf-8 text or
-// holds a NUL.
+// nextJSONLine reads the next newline-delimited JSON-RPC line from f.all,
+// returning the trimmed line plus its [startOffset, endOffset] span in f.all.
+func (f *stdioFeed) nextJSONLine(ctx context.Context) ([]byte, int, int, error) {
+	for {
+		f.mu.Lock()
+		ch := f.changed
+		buf := f.all[f.lineOffset:]
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			if nl > maxACPBridgeLineBytes {
+				f.mu.Unlock()
+				return nil, 0, 0, fmt.Errorf("acp line exceeds %d bytes", maxACPBridgeLineBytes)
+			}
+			start := f.lineOffset
+			end := start + nl + 1
+			line := slices.Clone(bytes.TrimSpace(buf[:nl]))
+			f.lineOffset = end
+			f.mu.Unlock()
+			if len(line) == 0 {
+				continue
+			}
+			return line, start, end, nil
+		}
+		if len(buf) > maxACPBridgeLineBytes {
+			f.mu.Unlock()
+			return nil, 0, 0, fmt.Errorf("acp line exceeds %d bytes", maxACPBridgeLineBytes)
+		}
+		closedCleanly := f.closedCleanly
+		readErr := f.err
+		if closedCleanly && len(bytes.TrimSpace(buf)) > 0 {
+			start := f.lineOffset
+			end := len(f.all)
+			line := slices.Clone(bytes.TrimSpace(buf))
+			f.lineOffset = end
+			f.mu.Unlock()
+			return line, start, end, nil
+		}
+		f.mu.Unlock()
+
+		if closedCleanly {
+			if readErr != nil {
+				return nil, 0, 0, readErr
+			}
+			return nil, 0, 0, io.EOF
+		}
+		if readErr != nil {
+			return nil, 0, 0, errStreamBroken
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, 0, 0, context.Cause(ctx)
+		}
+	}
+}
+
+// pumpFallback streams all incoming bytes from f.all[startOffset:] sequentially
+// to emit, continuing live until explicit StdinClosed, stream break, or ctx.
+// It returns true if the stdio stream broke before StdinClosed.
+func (f *stdioFeed) pumpFallback(ctx context.Context, startOffset int, emit func([]byte) bool) bool {
+	offset := startOffset
+	for {
+		f.mu.Lock()
+		ch := f.changed
+		var chunk []byte
+		if offset < len(f.all) {
+			chunk = slices.Clone(f.all[offset:])
+			offset = len(f.all)
+		}
+		closedCleanly := f.closedCleanly
+		readErr := f.err
+		f.mu.Unlock()
+
+		if len(chunk) > 0 {
+			if !emit(chunk) {
+				return false
+			}
+			continue
+		}
+		if closedCleanly {
+			return false
+		}
+		if readErr != nil {
+			return true
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// stdinText is a stdin frame's text, or "" when it holds a NUL.
 func stdinText(payload []byte) string {
 	s := strings.ToValidUTF8(string(payload), "")
 	if strings.ContainsRune(s, 0) {
@@ -606,7 +911,3 @@ func stdinText(payload []byte) string {
 	}
 	return s
 }
-
-// errNoFallbackCommand is a job that opted into the harness but names no
-// fallback command.
-var errNoFallbackCommand = errors.New("the run names no command to fall back to")
