@@ -110,3 +110,49 @@ func TestRunSIGHUPReloadUpdatesPolicyLive(t *testing.T) {
 	}
 	t.Fatalf("SIGHUP did not reload policy; last model = %q", fetchModel())
 }
+
+func TestRunRejectsLoopbackSandboxByDefault(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "control-token")
+	if err := os.WriteFile(tokFile, []byte("test-control-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(dir, "acp-gateway.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"agents":{"agy":{"driver":"agy"}},"policies":{"default":{"agent":"agy","model":"m1"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stderr bytes.Buffer
+	go func() {
+		errCh <- runWithSignals(ctx, []string{
+			"-listen", "127.0.0.1:0",
+			"-acp-gateway-config", cfgFile,
+			"-control-token-file", tokFile,
+			"-sortie", "http://127.0.0.1:1",
+		}, &stderr, nil, func(addr string) { ready <- addr })
+	}()
+	addr := <-ready
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+acpgateway.PathSandboxRegister, strings.NewReader(`{"dispatch_id":"d-1","job_id":"J-1","attempt":1,"endpoint_url":"http://127.0.0.1:19999/mcp","sandbox_token":"tok"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-control-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST loopback sandbox without flag status = %d, want 400", resp.StatusCode)
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("runWithSignals: %v", err)
+	}
+}
