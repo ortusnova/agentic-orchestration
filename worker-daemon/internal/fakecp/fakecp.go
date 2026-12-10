@@ -63,6 +63,16 @@ type Job struct {
 	// KeepInputOpen leaves the agent's input open after StdioInput:
 	// no C frame is sent.
 	KeepInputOpen bool
+	// AlwaysKeepInputOpen leaves the agent's input open even after stream
+	// reconnects and S/F snapshots so tests can drive multi-turn snapshots,
+	// restart adoption, fallback input, and explicit C completion.
+	AlwaysKeepInputOpen bool
+	// SandboxFlowURL, when non-empty, adds the optional sandbox tunnel flow
+	// (default name protocol.FlowSandbox) to the offer with a rotating token.
+	SandboxFlowURL string
+	// SandboxFlowName overrides the flow name when SandboxFlowURL is set
+	// (defaults to protocol.FlowSandbox).
+	SandboxFlowName string
 	// AskFilesAfter, once the agent's standard output holds it, has the
 	// fake ask a sortie-stdio/2 worker for the agent's .sortie files (S),
 	// as Sortie does after a turn; on the answer (F) it closes the input.
@@ -386,7 +396,59 @@ func (f *Fake) SortieFiles(job string, attempt int) (map[string][]byte, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	files := f.data(key(job, attempt)).sortieFiles
-	return files, files != nil
+	if files == nil {
+		return nil, false
+	}
+	out := make(map[string][]byte, len(files))
+	for k, v := range files {
+		out[k] = slices.Clone(v)
+	}
+	return out, true
+}
+
+// StdioOpen reports whether the attempt currently has an open stdio stream.
+func (f *Fake) StdioOpen(job string, attempt int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.data(key(job, attempt))
+	return a.stream != nil && a.streamOpened
+}
+
+// RequestSortieFiles sends an S frame on the attempt's open sortie-stdio/2
+// stream to snapshot .sortie/{pr.json,status,criteria.json}.
+func (f *Fake) RequestSortieFiles(job string, attempt int) error {
+	f.mu.Lock()
+	a := f.data(key(job, attempt))
+	a.sortieFiles = nil
+	c := a.stream
+	f.mu.Unlock()
+	if c == nil {
+		return errors.New("fakecp: stdio stream is not open")
+	}
+	return c.WriteFrame(stdio.SortieFilesRequest, nil)
+}
+
+// SendStdioInput sends payload as I frame(s) on the attempt's open stdio stream.
+func (f *Fake) SendStdioInput(job string, attempt int, payload []byte) error {
+	f.mu.Lock()
+	c := f.data(key(job, attempt)).stream
+	f.mu.Unlock()
+	if c == nil {
+		return errors.New("fakecp: stdio stream is not open")
+	}
+	_, err := (stdio.Writer{C: c, Type: stdio.Stdin}).Write(payload)
+	return err
+}
+
+// CloseStdioInput sends the C (StdinClosed) frame on the attempt's open stdio stream.
+func (f *Fake) CloseStdioInput(job string, attempt int) error {
+	f.mu.Lock()
+	c := f.data(key(job, attempt)).stream
+	f.mu.Unlock()
+	if c == nil {
+		return errors.New("fakecp: stdio stream is not open")
+	}
+	return c.WriteFrame(stdio.StdinClosed, nil)
 }
 
 // Usage is the latest usage the worker reported for the attempt: its
@@ -604,6 +666,14 @@ func (f *Fake) issueFlows(j Job) (map[string]string, map[string]map[string]strin
 	if j.IncludeLLM {
 		toks[protocol.FlowLLM] = newToken()
 		flowsOut[protocol.FlowLLM] = map[string]string{"url": f.Server.URL + "/v1/llm", "token": toks[protocol.FlowLLM]}
+	}
+	if j.SandboxFlowURL != "" {
+		flowName := j.SandboxFlowName
+		if flowName == "" {
+			flowName = protocol.FlowSandbox
+		}
+		toks[flowName] = newToken()
+		flowsOut[flowName] = map[string]string{"url": j.SandboxFlowURL, "token": toks[flowName]}
 	}
 	return toks, flowsOut
 }
@@ -1035,7 +1105,7 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 	j := f.jobs[k]
 	a.streamOpened = true
 	a.stream = c
-	keepOpen := j.KeepInputOpen && a.breaks == 0
+	keepOpen := j.AlwaysKeepInputOpen || (j.KeepInputOpen && a.breaks == 0)
 	f.mu.Unlock()
 	f.record(Event{Kind: "stdio", Job: job, Attempt: attempt, Status: 101})
 	go func() {
@@ -1093,7 +1163,9 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 			return
 		}
 		if typ == stdio.SortieFiles && c.Files() {
-			_ = c.WriteFrame(stdio.StdinClosed, nil)
+			if !j.AlwaysKeepInputOpen {
+				_ = c.WriteFrame(stdio.StdinClosed, nil)
+			}
 			continue
 		}
 		if typ != stdio.Stdout && typ != stdio.Stderr {

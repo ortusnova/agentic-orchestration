@@ -536,6 +536,9 @@ func (d *Daemon) refusal(o *protocol.Offer) (protocol.Allocation, string) {
 			return protocol.Allocation{}, err.Error()
 		}
 	}
+	if err := validateSandboxTunnelOffer(o); err != nil {
+		return protocol.Allocation{}, err.Error()
+	}
 	s, err := d.probe.Snapshot(d.cfg.DiskPath)
 	if err != nil {
 		return protocol.Allocation{}, "cannot read the host: " + err.Error()

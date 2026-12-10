@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -370,6 +371,7 @@ type harness struct {
 	fake    *fakecp.Fake
 	backend *fakemachine.Backend
 	probe   *fakeProbe
+	tls     *tls.Config
 	d       *daemon.Daemon
 	cfg     config.Config
 	logs    *syncBuffer
@@ -416,6 +418,8 @@ type setup struct {
 	yieldHook daemon.YieldHook
 	// now, when set, is injected into daemon.Options.Now.
 	now func() time.Time
+	// tls, when set, is injected into daemon.Options.TLS.
+	tls *tls.Config
 }
 
 func defaults() setup {
@@ -506,6 +510,7 @@ func newHarness(t *testing.T, s setup) *harness {
 		Config:    cfg,
 		Probe:     probe,
 		Backend:   mb,
+		TLS:       s.tls,
 		Log:       slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		YieldHook: s.yieldHook,
 		Now:       s.now,
@@ -513,7 +518,7 @@ func newHarness(t *testing.T, s setup) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, fake: fake, backend: backend, probe: probe, d: d, cfg: cfg, logs: logs, done: make(chan struct{})}
+	h := &harness{t: t, fake: fake, backend: backend, probe: probe, tls: s.tls, d: d, cfg: cfg, logs: logs, done: make(chan struct{})}
 	if !s.noStart {
 		h.start()
 	}
@@ -549,7 +554,7 @@ func (h *harness) restartDaemon() {
 // startNewDaemon starts a new daemon on the host, after h.stop.
 func (h *harness) startNewDaemon() {
 	h.t.Helper()
-	d, err := daemon.New(daemon.Options{Config: h.cfg, Probe: h.probe, Backend: h.backend,
+	d, err := daemon.New(daemon.Options{Config: h.cfg, Probe: h.probe, Backend: h.backend, TLS: h.tls,
 		Log: slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err != nil {
 		h.t.Fatal(err)

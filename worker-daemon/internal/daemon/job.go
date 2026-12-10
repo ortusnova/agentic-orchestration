@@ -243,6 +243,9 @@ func gone(err error) bool {
 	if re, ok := errors.AsType[*stdio.RefusedError](err); ok && re.Status == http.StatusGone {
 		return true
 	}
+	if te, ok := errors.AsType[*flows.TunnelRefusedError](err); ok && te.Status == http.StatusGone {
+		return true
+	}
 	return false
 }
 
@@ -418,7 +421,7 @@ func (j *job) finish(work func(dir string) (string, string)) {
 		rep.YieldReason = yieldReason
 		rep.ResumeSnapshotRef = resumeRef
 	}
-	if j.stopCause != "" {
+	if j.stopCause != "" || j.fallbackHarness != "" {
 		rep.StopCause = j.stopCause
 		rep.FallbackHarness = j.fallbackHarness
 	}
@@ -1006,7 +1009,7 @@ func (j *job) setup(ctx context.Context, m machine.Machine, script string) error
 // agent again in the same workspace, where the restarted control plane
 // resumes the agent's session.
 func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (int, error) {
-	if j.offer.Run.Command == "" && !j.wantsAgyACP() {
+	if j.offer.Run.Command == "" && !j.wantsAgyACP() && !j.wantsSandboxTunnel() {
 		return -1, errors.New("the run names no command")
 	}
 	var conn *stdio.Conn
@@ -1019,8 +1022,9 @@ func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (in
 	if err != nil {
 		return -1, j.releaseIfGone(err)
 	}
+	reconnecting := adopted
 	for {
-		code, broken, err := j.runAgentOnce(ctx, m, conn)
+		code, broken, err := j.runAgentOnce(ctx, m, conn, reconnecting)
 		if !broken || ctx.Err() != nil {
 			return code, err
 		}
@@ -1028,6 +1032,7 @@ func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (in
 		if conn, err = j.redialStdio(ctx); err != nil {
 			return -1, err
 		}
+		reconnecting = true
 		j.log.Info("stdio stream open again; starting the agent again")
 	}
 }
@@ -1114,6 +1119,9 @@ func (j *job) tries(ctx context.Context, what string, bounded bool, try func() (
 		if bounded && time.Since(start) > j.d.leaseDuration() {
 			return fmt.Errorf("%s: not served within a lease (%s): %w", what, j.d.leaseDuration(), err)
 		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: %w (%w)", what, context.Cause(ctx), err)
+		}
 		j.log.Debug("retrying", slog.String("what", what), slog.String("error", err.Error()), slog.Duration("in", wait))
 		select {
 		case <-ctx.Done():
@@ -1126,8 +1134,11 @@ func (j *job) tries(ctx context.Context, what string, bounded bool, try func() (
 
 // runAgentOnce runs the agent over conn, and reports whether the stream
 // broke before the control plane closed the agent's input.
-func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.Conn) (int, bool, error) {
+func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.Conn, reconnecting bool) (int, bool, error) {
 	run := j.offer.Run
+	if j.wantsSandboxTunnel() {
+		return j.runSandboxTunnelAgent(ctx, m, conn, reconnecting)
+	}
 	if j.wantsAgyACP() {
 		return j.runAgyACPAgent(ctx, m, conn)
 	}
