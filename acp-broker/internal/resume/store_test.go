@@ -243,6 +243,86 @@ func newReadCloser(b []byte) *bytesReadCloser {
 	return &bytesReadCloser{Reader: bytes.NewReader(b)}
 }
 
+// staticSnapshotStore returns a caller-crafted snapshot, bundle, and patch
+// for testing Rehydrate's validation against untrusted store metadata.
+type staticSnapshotStore struct {
+	snap   Snapshot
+	bundle []byte
+	dirty  []byte
+}
+
+func (s *staticSnapshotStore) Put(_ context.Context, _ Snapshot, _, _ []byte) (string, error) {
+	return s.snap.Ref, nil
+}
+
+func (s *staticSnapshotStore) Get(_ context.Context, _ string) (Snapshot, []byte, []byte, error) {
+	return s.snap, s.bundle, s.dirty, nil
+}
+
+func TestRehydrate_RejectsCrossWorkstreamAndUnsafeGitInputs(t *testing.T) {
+	ctx := context.Background()
+	transcripts, err := transcript.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshots, err := NewFileSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := initTestRepo(t)
+	if err := transcripts.SaveMetadata(ctx, transcript.Metadata{WorkstreamID: "ws-1", SessionID: "sess-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcripts.SaveMetadata(ctx, transcript.Metadata{WorkstreamID: "ws-2", SessionID: "sess-2"}); err != nil {
+		t.Fatal(err)
+	}
+	snap, bundle, dirty, err := Capture(ctx, "ws-2", "sess-2", "worker-a", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref2, err := snapshots.Put(ctx, snap, bundle, dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Rehydrate(ctx, transcripts, snapshots, "ws-1", "sess-1", "worker-b", ref2, filepath.Join(t.TempDir(), "out"), &fakeHarness{}); err == nil {
+		t.Fatal("Rehydrate accepted a snapshot ref from another workstream")
+	}
+
+	// Reject option injection in Branch / HeadSHA and unsafe paths in dirty patch.
+	for _, tc := range []struct {
+		name  string
+		snap  Snapshot
+		patch []byte
+	}{
+		{
+			name: "branch leading dash",
+			snap: Snapshot{Ref: "ws-1/sess-1/s1", WorkstreamID: "ws-1", SessionID: "sess-1", Branch: "--orphan=evil", HeadSHA: snap.HeadSHA},
+		},
+		{
+			name: "invalid head sha",
+			snap: Snapshot{Ref: "ws-1/sess-1/s1", WorkstreamID: "ws-1", SessionID: "sess-1", Branch: "main", HeadSHA: "--orphan=evil"},
+		},
+		{
+			name:  "case variant .GIT hook in patch",
+			snap:  Snapshot{Ref: "ws-1/sess-1/s1", WorkstreamID: "ws-1", SessionID: "sess-1", Branch: snap.Branch, HeadSHA: snap.HeadSHA},
+			patch: []byte("diff --git a/.GIT/hooks/post-checkout b/.GIT/hooks/post-checkout\nnew file mode 100755\n--- /dev/null\n+++ b/.GIT/hooks/post-checkout\n@@ -0,0 +1 @@\n+#!/bin/sh\necho pwn\n"),
+		},
+		{
+			name:  "traversal in patch",
+			snap:  Snapshot{Ref: "ws-1/sess-1/s1", WorkstreamID: "ws-1", SessionID: "sess-1", Branch: snap.Branch, HeadSHA: snap.HeadSHA},
+			patch: []byte("diff --git a/../escape b/../escape\nnew file mode 100644\n--- /dev/null\n+++ b/../escape\n@@ -0,0 +1 @@\n+pwn\n"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &staticSnapshotStore{snap: tc.snap, bundle: bundle, dirty: tc.patch}
+			target := filepath.Join(t.TempDir(), "restored")
+			if _, err := Rehydrate(ctx, transcripts, st, "ws-1", "sess-1", "worker-b", "ws-1/sess-1/s1", target, &fakeHarness{}); err == nil {
+				t.Fatalf("%s: Rehydrate succeeded; want rejection", tc.name)
+			}
+		})
+	}
+}
+
 func writeFile(dir, name, content string) error {
 	return os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600)
 }
