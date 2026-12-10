@@ -248,6 +248,19 @@ func TestHandshake(t *testing.T) {
 	if info["name"] != serverName {
 		t.Errorf("serverInfo = %v", info)
 	}
+	if instr, _ := result["instructions"].(string); !strings.Contains(instr, machine.GuestWorkspace) {
+		t.Errorf("instructions = %q, want mention of %s", instr, machine.GuestWorkspace)
+	}
+	for _, known := range []string{ToolReadFile, ToolWriteFile, ToolEditFile, ToolListFiles, ToolRunCommand} {
+		if !IsKnownTool(known) {
+			t.Errorf("IsKnownTool(%q) = false, want true", known)
+		}
+	}
+	for _, unknown := range []string{"", "delete_file", "bash", "sandbox.read_file"} {
+		if IsKnownTool(unknown) {
+			t.Errorf("IsKnownTool(%q) = true, want false", unknown)
+		}
+	}
 
 	// A notification is answered with 202 and no body.
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.srv.URL(), strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
