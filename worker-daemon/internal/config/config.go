@@ -248,6 +248,38 @@ type Hatchet struct {
 	// ReleaseStewardConfig optionally names an absolute path to the JSON
 	// deployment configuration for the release-steward Hatchet workflow.
 	ReleaseStewardConfig string `json:"release_steward_config,omitempty"`
+
+	// ACPGateway optionally routes Hatchet engineering:execute_session steps
+	// centrally through agent-factory-acp-gateway (control-plane-acp-gateway).
+	ACPGateway *HatchetACPGateway `json:"acp_gateway,omitempty"`
+}
+
+// HatchetACPGateway configures centralized ACP gateway session execution for
+// Hatchet deliverables without keeping credentials or model policy in config.
+type HatchetACPGateway struct {
+	// URL is the acp-gateway HTTP base URL (cluster-internal http:// or
+	// Pomerium https:// URL serving /v1/acp/session).
+	URL string `json:"url"`
+	// TokenFile is the absolute path to the bearer token authenticating
+	// /v1/acp/session and sandbox tunnel/registration calls.
+	TokenFile string `json:"token_file"`
+	// Policy optionally selects the declarative acp-gateway policy name.
+	Policy string `json:"policy,omitempty"`
+	// SandboxMode selects how per-job sandboxmcp reaches acp-gateway: "tunnel"
+	// (outbound reverse tunnel Upgrade: ortus-sandbox-tunnel/1) or "http"
+	// (cluster-internal POST /v1/sandbox/register). Empty defaults to "http"
+	// when k8s_sandbox.sandbox_register_url or SandboxURL is http://, else "tunnel".
+	SandboxMode string `json:"sandbox_mode,omitempty"`
+	// SandboxURL optionally overrides URL for /v1/sandbox/tunnel or
+	// /v1/sandbox/register calls.
+	SandboxURL string `json:"sandbox_url,omitempty"`
+	// ListenAddr optionally sets the cluster-internal bind address for "http" mode.
+	ListenAddr string `json:"listen_addr,omitempty"`
+	// AdvertiseHost optionally sets the host placed in endpoint_url for "http" mode.
+	AdvertiseHost string `json:"advertise_host,omitempty"`
+	// FallbackCommand optionally names the workspace fallback argv (for example
+	// ["agent-acp", "--model", "build"]) run if acp-gateway signals quota/auth fallback.
+	FallbackCommand []string `json:"fallback_command,omitempty"`
 }
 
 // ControlPlane is where and how the daemon dials the control plane.
@@ -452,6 +484,10 @@ type K8sSandbox struct {
 	// ForwarderAddrs maps a flow name ("egress", "mcp", "llm") to its
 	// host:port endpoint reachable from sandbox pods.
 	ForwarderAddrs map[string]string `json:"forwarder_addrs,omitempty"`
+	// SandboxRegisterURL optionally configures the cluster-internal
+	// acp-gateway base or /v1/sandbox/register URL used by k8s-sandbox pods
+	// when Sortie dispatches --acp-gateway-sandbox runs.
+	SandboxRegisterURL string `json:"sandbox_register_url,omitempty"`
 }
 
 // K8sSandboxSettings returns the k8s_sandbox block, or its defaults when absent.
@@ -530,6 +566,13 @@ func (k *K8sSandbox) normalize() error {
 		if err != nil || port < 1 || port > 65535 {
 			return fieldError("k8s_sandbox.forwarder_addrs."+name, fmt.Sprintf("invalid port in %q", addr))
 		}
+	}
+	if k.SandboxRegisterURL != "" {
+		u, err := validateGatewayHTTPURL("k8s_sandbox.sandbox_register_url", k.SandboxRegisterURL)
+		if err != nil {
+			return err
+		}
+		k.SandboxRegisterURL = u
 	}
 	return nil
 }
@@ -843,7 +886,60 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	if h.ReleaseStewardConfig != "" && (!filepath.IsAbs(h.ReleaseStewardConfig) || strings.ContainsRune(h.ReleaseStewardConfig, 0)) {
 		return fieldError("hatchet.release_steward_config", "must be an absolute path")
 	}
+	if h.ACPGateway != nil {
+		if err := h.ACPGateway.normalize(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (g *HatchetACPGateway) normalize() error {
+	if g == nil {
+		return nil
+	}
+	u, err := validateGatewayHTTPURL("hatchet.acp_gateway.url", g.URL)
+	if err != nil {
+		return err
+	}
+	g.URL = u
+	if g.TokenFile == "" || !filepath.IsAbs(g.TokenFile) || strings.ContainsRune(g.TokenFile, 0) {
+		return fieldError("hatchet.acp_gateway.token_file", "must be an absolute path")
+	}
+	switch g.SandboxMode {
+	case "", protocol.SandboxTunnelModeTunnel, protocol.SandboxTunnelModeHTTP:
+	default:
+		return fieldError("hatchet.acp_gateway.sandbox_mode", fmt.Sprintf("must be %q or %q, got %q", protocol.SandboxTunnelModeTunnel, protocol.SandboxTunnelModeHTTP, g.SandboxMode))
+	}
+	if g.SandboxURL != "" {
+		su, err := validateGatewayHTTPURL("hatchet.acp_gateway.sandbox_url", g.SandboxURL)
+		if err != nil {
+			return err
+		}
+		g.SandboxURL = su
+	}
+	if g.ListenAddr != "" {
+		if _, _, err := net.SplitHostPort(g.ListenAddr); err != nil {
+			return fieldError("hatchet.acp_gateway.listen_addr", fmt.Sprintf("must be host:port, got %q", g.ListenAddr))
+		}
+	}
+	if g.AdvertiseHost != "" && strings.ContainsAny(g.AdvertiseHost, " \t\r\n/\x00") {
+		return fieldError("hatchet.acp_gateway.advertise_host", fmt.Sprintf("invalid host %q", g.AdvertiseHost))
+	}
+	for i, arg := range g.FallbackCommand {
+		if (i == 0 && strings.TrimSpace(arg) == "") || strings.ContainsRune(arg, 0) {
+			return fieldError("hatchet.acp_gateway.fallback_command", "must not contain empty binary or NUL bytes")
+		}
+	}
+	return nil
+}
+
+func validateGatewayHTTPURL(field, raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fieldError(field, fmt.Sprintf("must be an absolute http or https URL without userinfo, query, or fragment, got %q", raw))
+	}
+	return strings.TrimRight(raw, "/"), nil
 }
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

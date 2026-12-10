@@ -420,6 +420,8 @@ type setup struct {
 	now func() time.Time
 	// tls, when set, is injected into daemon.Options.TLS.
 	tls *tls.Config
+	// configPatch, when set, mutates the raw JSON config map before parsing.
+	configPatch func(map[string]any)
 }
 
 func defaults() setup {
@@ -490,6 +492,9 @@ func newHarness(t *testing.T, s setup) *harness {
 	}
 	if s.cgroup != nil {
 		doc["cgroup"] = s.cgroup
+	}
+	if s.configPatch != nil {
+		s.configPatch(doc)
 	}
 	raw, _ := json.Marshal(doc)
 	cfg, err := config.Parse(raw)

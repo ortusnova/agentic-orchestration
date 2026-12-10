@@ -194,6 +194,50 @@ func TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS(t *testi
 	}
 }
 
+func TestHatchetRuntimeWiresACPGatewayExecutor(t *testing.T) {
+	dir := t.TempDir()
+	hatTok := filepath.Join(dir, "hatchet-tok")
+	gwTok := filepath.Join(dir, "gw-tok")
+	for _, p := range []string{hatTok, gwTok} {
+		if err := os.WriteFile(p, []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := parse(t, baseDoc(dir, map[string]any{
+		"deploy_env": "prod",
+		"backend":    config.BackendK8sSandbox,
+		"k8s_sandbox": map[string]any{
+			"forwarder_host":       "10.244.0.9",
+			"sandbox_register_url": "http://agent-factory-acp-gateway.homelab.svc:7692",
+		},
+		"hatchet": map[string]any{
+			"token_file": hatTok,
+			"acp_gateway": map[string]any{
+				"url":              "http://agent-factory-acp-gateway.homelab.svc:7692",
+				"token_file":       gwTok,
+				"policy":           "build",
+				"fallback_command": []string{"agent-acp", "--model", "build"},
+			},
+		},
+	}))
+	r, err := daemon.NewHatchetRuntime(cfg, daemon.EngineeringOptions{}, nil, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec, ok := r.Engineering.Sessions.(*engineering.ACPGatewayExecutor)
+	if !ok {
+		t.Fatalf("Sessions type = %T, want *engineering.ACPGatewayExecutor", r.Engineering.Sessions)
+	}
+	if exec.GatewayURL != "http://agent-factory-acp-gateway.homelab.svc:7692" ||
+		exec.SandboxMode != "http" ||
+		exec.SandboxURL != "http://agent-factory-acp-gateway.homelab.svc:7692" ||
+		exec.AdvertiseHost != "10.244.0.9" ||
+		exec.Policy != "build" ||
+		len(exec.FallbackCommand) != 3 {
+		t.Fatalf("unexpected wired ACPGatewayExecutor: %+v", exec)
+	}
+}
+
 func sortedCopy(s []string) []string {
 	out := append([]string(nil), s...)
 	slices.Sort(out)

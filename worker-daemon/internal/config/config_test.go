@@ -4,6 +4,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 const minimal = `{"worker_id":"taichi","control_plane":{"url":"http://127.0.0.1:7690/"},
@@ -484,7 +486,8 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 			`"token_file":"/var/run/secrets/kubernetes.io/serviceaccount/token",`+
 			`"ready_timeout":"90s",`+
 			`"forwarder_host":"10.244.0.9",`+
-			`"forwarder_addrs":{"egress":"cp-egress.sandboxes.svc:47801"}`+
+			`"forwarder_addrs":{"egress":"cp-egress.sandboxes.svc:47801"},`+
+			`"sandbox_register_url":"http://agent-factory-acp-gateway.homelab.svc:7692/"`+
 			`},"state_dir"`, 1)
 	cfg, err := Parse([]byte(doc))
 	if err != nil {
@@ -497,8 +500,21 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 	if ks.APIServer != "https://k8s.internal:6443" || ks.Namespace != "agent-sandboxes" ||
 		ks.Template != "gvisor-restricted" || ks.ContainerName != DefaultK8sContainerName ||
 		ks.ReadyTimeout.Seconds != 90 || ks.ForwarderHost != "10.244.0.9" ||
-		ks.ForwarderAddrs["egress"] != "cp-egress.sandboxes.svc:47801" {
+		ks.ForwarderAddrs["egress"] != "cp-egress.sandboxes.svc:47801" ||
+		ks.SandboxRegisterURL != "http://agent-factory-acp-gateway.homelab.svc:7692" {
 		t.Fatalf("k8s_sandbox settings = %+v", ks)
+	}
+
+	// Hatchet acp_gateway block validates cleanly.
+	hatDoc := strings.Replace(minimal, `"state_dir"`,
+		`"deploy_env":"prod","hatchet":{"token_file":"/tok","acp_gateway":{"url":"http://acp-gateway.homelab.svc:7692/","token_file":"/run/secrets/gw-token","policy":"build","sandbox_mode":"tunnel","sandbox_url":"https://talos-prod:31443/acp-tunnel/","fallback_command":["agent-acp","--model","build"]}},"state_dir"`, 1)
+	hatCfg, err := Parse([]byte(hatDoc))
+	if err != nil {
+		t.Fatalf("Parse(hatchet.acp_gateway) = %v", err)
+	}
+	gw := hatCfg.Hatchet.ACPGateway
+	if gw == nil || gw.URL != "http://acp-gateway.homelab.svc:7692" || gw.SandboxURL != "https://talos-prod:31443/acp-tunnel" || gw.Policy != "build" || gw.SandboxMode != protocol.SandboxTunnelModeTunnel || len(gw.FallbackCommand) != 3 {
+		t.Fatalf("hatchet.acp_gateway = %+v", gw)
 	}
 
 	// Validation refusals.
@@ -512,6 +528,11 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 		"cert without key":      {`"backend":"k8s-sandbox","k8s_sandbox":{"tls":{"cert_file":"/c"}}`, "k8s_sandbox.tls"},
 		"relative token_file":   {`"backend":"k8s-sandbox","k8s_sandbox":{"token_file":"tok"}`, "k8s_sandbox.token_file"},
 		"bad forwarder_addrs":   {`"backend":"k8s-sandbox","k8s_sandbox":{"forwarder_addrs":{"egress":"not-a-host-port"}}`, "k8s_sandbox.forwarder_addrs.egress"},
+		"bad sandbox_reg_url":   {`"backend":"k8s-sandbox","k8s_sandbox":{"sandbox_register_url":"ftp://bad"}`, "k8s_sandbox.sandbox_register_url"},
+		"hatchet gw bad url":    {`"deploy_env":"prod","hatchet":{"token_file":"/tok","acp_gateway":{"url":"ftp://bad","token_file":"/gw"}}`, "hatchet.acp_gateway.url"},
+		"hatchet gw rel token":  {`"deploy_env":"prod","hatchet":{"token_file":"/tok","acp_gateway":{"url":"http://gw:7692","token_file":"rel"}}`, "hatchet.acp_gateway.token_file"},
+		"hatchet gw bad mode":   {`"deploy_env":"prod","hatchet":{"token_file":"/tok","acp_gateway":{"url":"http://gw:7692","token_file":"/gw","sandbox_mode":"bogus"}}`, "hatchet.acp_gateway.sandbox_mode"},
+		"hatchet gw empty fb":   {`"deploy_env":"prod","hatchet":{"token_file":"/tok","acp_gateway":{"url":"http://gw:7692","token_file":"/gw","fallback_command":[""]}}`, "hatchet.acp_gateway.fallback_command"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			badDoc := strings.Replace(minimal, `"state_dir"`, tc.patch+`,"state_dir"`, 1)

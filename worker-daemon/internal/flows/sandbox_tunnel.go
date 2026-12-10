@@ -657,6 +657,13 @@ type SandboxTunnelDialOptions struct {
 	// Flow optionally selects which offer flow carries the tunnel URL and
 	// bearer token; empty selects sandbox, sandbox-tunnel, or acp.
 	Flow string
+	// TunnelURL optionally overrides the gateway base or tunnel URL (used
+	// when --acp-gateway-url is passed by a frozen Sortie workflow).
+	TunnelURL string
+	// AllowEgressFallback admits the job's egress flow token (and derived
+	// /acp-tunnel URL on Pomerium when TunnelURL and SandboxFlow are empty)
+	// when frozen Sortie omits an explicit sandbox flow.
+	AllowEgressFallback bool
 	// DispatchID binds the reverse tunnel to one control-plane dispatch.
 	DispatchID string
 	// SandboxToken is the freshly generated 256-bit single-use bearer token
@@ -678,14 +685,14 @@ func (j *Job) DialSandboxTunnel(ctx context.Context, opts SandboxTunnelDialOptio
 	if strings.TrimSpace(opts.SandboxToken) == "" {
 		return nil, errors.New("flows: sandbox tunnel: sandbox_token is required")
 	}
-	_, access, ok := j.SandboxFlow(opts.Flow)
-	if !ok || access.URL == nil {
-		return nil, errors.New("flows: sandbox tunnel: offer has no sandbox tunnel flow")
+	baseURL, token, err := j.resolveTunnelTarget(opts.Flow, opts.TunnelURL, opts.AllowEgressFallback)
+	if err != nil {
+		return nil, err
 	}
-	target := SandboxTunnelURL(access.URL, opts.DispatchID, j.ID, j.Attempt)
+	target := SandboxTunnelURL(baseURL, opts.DispatchID, j.ID, j.Attempt)
 	h := http.Header{}
-	if !access.Token.Empty() {
-		h.Set("Authorization", "Bearer "+access.Token.Reveal())
+	if token != "" {
+		h.Set("Authorization", "Bearer "+token)
 	}
 	h.Set(protocol.ProtocolHeader, strconv.Itoa(protocol.Version))
 	h.Set(protocol.DispatchIDHeader, opts.DispatchID)
@@ -703,23 +710,25 @@ func (j *Job) DialSandboxTunnel(ctx context.Context, opts SandboxTunnelDialOptio
 // SandboxHTTPRegisterOptions configures [Job.RegisterSandboxHTTP] for
 // cluster-internal Talos gVisor sandboxmcp registration.
 type SandboxHTTPRegisterOptions struct {
-	Flow           string
-	RegisterURL    string
-	DispatchID     string
-	EndpointURL    string
-	SandboxToken   string
-	TTLSeconds     int64
-	IdentityHeader string
-	WorkerID       string
+	Flow                string
+	RegisterURL         string
+	AllowEgressFallback bool
+	DispatchID          string
+	EndpointURL         string
+	SandboxToken        string
+	TTLSeconds          int64
+	IdentityHeader      string
+	WorkerID            string
 }
 
 // SandboxHTTPDeregisterOptions configures [Job.DeregisterSandboxHTTP].
 type SandboxHTTPDeregisterOptions struct {
-	Flow           string
-	RegisterURL    string
-	DispatchID     string
-	IdentityHeader string
-	WorkerID       string
+	Flow                string
+	RegisterURL         string
+	AllowEgressFallback bool
+	DispatchID          string
+	IdentityHeader      string
+	WorkerID            string
 }
 
 type sandboxRegisterPayload struct {
@@ -746,7 +755,7 @@ func (j *Job) RegisterSandboxHTTP(ctx context.Context, opts SandboxHTTPRegisterO
 	if j.Attempt <= 0 {
 		return fmt.Errorf("flows: sandbox register: invalid attempt %d", j.Attempt)
 	}
-	flowName, targetURL, token, err := j.resolveRegisterTarget(opts.Flow, opts.RegisterURL)
+	flowName, targetURL, token, err := j.resolveRegisterTarget(opts.Flow, opts.RegisterURL, opts.AllowEgressFallback)
 	if err != nil {
 		return err
 	}
@@ -800,7 +809,7 @@ func (j *Job) DeregisterSandboxHTTP(ctx context.Context, opts SandboxHTTPDeregis
 	if strings.TrimSpace(opts.DispatchID) == "" {
 		return errors.New("flows: sandbox deregister: dispatch_id is required")
 	}
-	flowName, baseURL, token, err := j.resolveRegisterTarget(opts.Flow, opts.RegisterURL)
+	flowName, baseURL, token, err := j.resolveRegisterTarget(opts.Flow, opts.RegisterURL, opts.AllowEgressFallback)
 	if err != nil {
 		return err
 	}
@@ -850,11 +859,61 @@ func (j *Job) httpClient() *http.Client {
 	return http.DefaultClient
 }
 
-func (j *Job) resolveRegisterTarget(preferredFlow, registerURL string) (string, string, string, error) {
+func (j *Job) resolveTunnelTarget(preferredFlow, explicitURL string, allowEgressFallback bool) (*url.URL, string, error) {
+	_, access, hasFlow := j.SandboxFlow(preferredFlow)
+	token := ""
+	if hasFlow && !access.Token.Empty() {
+		token = access.Token.Reveal()
+	}
+	if !hasFlow && preferredFlow == "" && allowEgressFallback {
+		if egress, ok := j.Flows[protocol.FlowEgress]; ok {
+			if !egress.Token.Empty() {
+				token = egress.Token.Reveal()
+			}
+			if strings.TrimSpace(explicitURL) == "" && egress.URL != nil {
+				return deriveTunnelURLFromEgress(egress.URL), token, nil
+			}
+		}
+	}
+	if raw := strings.TrimSpace(explicitURL); raw != "" {
+		u, err := parseFlowURL("sandbox_tunnel", raw)
+		if err != nil {
+			return nil, "", err
+		}
+		return u, token, nil
+	}
+	if !hasFlow || access.URL == nil {
+		return nil, "", errors.New("flows: sandbox tunnel: offer has no sandbox tunnel flow")
+	}
+	return access.URL, token, nil
+}
+
+func deriveTunnelURLFromEgress(egressURL *url.URL) *url.URL {
+	u := *httpScheme(egressURL)
+	p := strings.TrimRight(u.Path, "/")
+	switch {
+	case p == "" || p == "/egress":
+		p = "/acp-tunnel"
+	case strings.HasSuffix(p, "/acp-tunnel") || strings.HasSuffix(p, protocol.SandboxTunnelPath):
+	default:
+		p += "/acp-tunnel"
+	}
+	u.Path = p
+	u.RawPath = ""
+	u.RawQuery = ""
+	return &u
+}
+
+func (j *Job) resolveRegisterTarget(preferredFlow, registerURL string, allowEgressFallback bool) (string, string, string, error) {
 	flowName, access, hasFlow := j.SandboxFlow(preferredFlow)
 	token := ""
 	if hasFlow && !access.Token.Empty() {
 		token = access.Token.Reveal()
+	} else if !hasFlow && preferredFlow == "" && allowEgressFallback {
+		if egress, ok := j.Flows[protocol.FlowEgress]; ok && !egress.Token.Empty() {
+			token = egress.Token.Reveal()
+			flowName = protocol.FlowEgress
+		}
 	}
 	if raw := strings.TrimSpace(registerURL); raw != "" {
 		u, err := parseFlowURL("sandbox_register", raw)

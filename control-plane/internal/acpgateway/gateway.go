@@ -357,32 +357,34 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "missing job bearer token")
 		return
 	}
-	grant, err := g.introspector.Introspect(r.Context(), jobTok)
-	if err != nil {
-		g.log.Warn("acp-gateway tunnel: sortie introspection unavailable",
-			slog.String("worker", worker),
-			slog.String("job_id", key.JobID),
-			slog.String("error", err.Error()),
-		)
-		w.Header().Set("Retry-After", "1")
-		writeJSONError(w, http.StatusServiceUnavailable, "sortie token introspection unavailable")
-		return
-	}
-	if grant == nil {
-		writeJSONError(w, http.StatusUnauthorized, "invalid or expired job token")
-		return
-	}
-	if grant.Job != key.JobID || grant.Attempt != key.Attempt || !g.introspector.FlowAllowed(grant.Flow) {
-		g.log.Warn("acp-gateway tunnel: job token scope mismatch",
-			slog.String("worker", worker),
-			slog.String("job_id", key.JobID),
-			slog.Uint64("attempt", key.Attempt),
-			slog.String("grant_job", grant.Job),
-			slog.Uint64("grant_attempt", grant.Attempt),
-			slog.String("grant_flow", grant.Flow),
-		)
-		writeJSONError(w, http.StatusForbidden, "job token does not match requested job, attempt, or flow")
-		return
+	if !matchesTokenDigest(r, g.controlDigest) {
+		grant, err := g.introspector.Introspect(r.Context(), jobTok)
+		if err != nil {
+			g.log.Warn("acp-gateway tunnel: sortie introspection unavailable",
+				slog.String("worker", worker),
+				slog.String("job_id", key.JobID),
+				slog.String("error", err.Error()),
+			)
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusServiceUnavailable, "sortie token introspection unavailable")
+			return
+		}
+		if grant == nil {
+			writeJSONError(w, http.StatusUnauthorized, "invalid or expired job token")
+			return
+		}
+		if grant.Job != key.JobID || grant.Attempt != key.Attempt || !g.introspector.FlowAllowed(grant.Flow) {
+			g.log.Warn("acp-gateway tunnel: job token scope mismatch",
+				slog.String("worker", worker),
+				slog.String("job_id", key.JobID),
+				slog.Uint64("attempt", key.Attempt),
+				slog.String("grant_job", grant.Job),
+				slog.Uint64("grant_attempt", grant.Attempt),
+				slog.String("grant_flow", grant.Flow),
+			)
+			writeJSONError(w, http.StatusForbidden, "job token does not match requested job, attempt, or flow")
+			return
+		}
 	}
 
 	if g.sandboxes.HasActive(key) {

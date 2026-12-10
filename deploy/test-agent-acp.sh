@@ -194,4 +194,12 @@ check "gateway: --model review selects llm/review with zero provider env vars" \
   python3 -c 'import json, sys
 c = json.load(open(sys.argv[1]))
 assert c["model"] == "llm/review", c' "$fake/import-config"
+
+# Fallback mode: agent-acp --acp-gateway-sandbox --model build strips acp-gateway flags cleanly
+rm -f "$fake/acp-env" "$fake/import-config" "$fake/acp-args"
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build \
+  WORKER_LLM_URL=http://127.0.0.1:47803/v1 \
+  sh "$KIT/pack/agent-acp" --acp-gateway-sandbox --acp-gateway-url http://agent-factory-acp-gateway.homelab.svc:7692 --model build -- --extra-acp 2> /dev/null
+check "acp-gateway fallback: strips --acp-gateway-sandbox/--acp-gateway-url and launches opencode acp" \
+  sh -c "grep -qx -- 'acp --extra-acp' '$fake/acp-args' && python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))[\"model\"] == \"llm/build\"' '$fake/import-config'"
 exit $failed

@@ -38,6 +38,10 @@ need_val() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --acp-gateway-sandbox) shift ;;
+    --acp-gateway-sandbox=*) shift ;;
+    --acp-gateway-url) need_val "$@"; shift 2 ;;
+    --acp-gateway-url=*) shift ;;
     --provider) need_val "$@"; provider=$2; shift 2 ;;
     --provider=*) provider=${1#*=}; shift ;;
     --base-url) need_val "$@"; base_url=$2; explicit_base=1; shift 2 ;;
