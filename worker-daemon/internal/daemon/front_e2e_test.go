@@ -36,11 +36,12 @@ import (
 // gate. The real Pomerium runs in control-plane/livetest.
 type front struct {
 	*httptest.Server
-	sortie *url.URL
-	gate   string
-	mu     sync.Mutex
-	flows  map[string]int
-	ids    []string
+	sortie     *url.URL
+	acpGateway *url.URL
+	gate       string
+	mu         sync.Mutex
+	flows      map[string]int
+	ids        []string
 }
 
 // The control plane's CA and the files a worker host is given.
@@ -95,9 +96,17 @@ func newFrontPKI(t *testing.T, worker string) *frontPKI {
 }
 
 func startFront(t *testing.T, p *frontPKI, sortieAPI, gate string) *front {
+	return startFrontWithACPGateway(t, p, sortieAPI, gate, "")
+}
+
+func startFrontWithACPGateway(t *testing.T, p *frontPKI, sortieAPI, gate, acpGatewayAPI string) *front {
 	t.Helper()
 	u, _ := url.Parse(sortieAPI)
-	f := &front{sortie: u, gate: gate, flows: map[string]int{}}
+	var gw *url.URL
+	if acpGatewayAPI != "" {
+		gw, _ = url.Parse(acpGatewayAPI)
+	}
+	f := &front{sortie: u, acpGateway: gw, gate: gate, flows: map[string]int{}}
 	f.Server = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
 	f.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{p.server},
 		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: p.pool}
@@ -135,8 +144,13 @@ func (f *front) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var flow, path string
+	upstream := f.sortie
 	p := r.URL.Path
 	switch {
+	case strings.HasPrefix(p, "/acp-tunnel/") && f.acpGateway != nil:
+		flow = "acp-tunnel"
+		path = strings.TrimPrefix(p, "/acp-tunnel")
+		upstream = f.acpGateway
 	case strings.HasPrefix(p, "/api/v1/workers/"):
 		flow, path = "control", p
 	case strings.HasPrefix(p, "/stdio/"), strings.HasPrefix(p, "/bundles/"), strings.HasPrefix(p, "/usage/"):
@@ -150,7 +164,7 @@ func (f *front) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.count(flow, id)
 	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(f.sortie)
+		pr.SetURL(upstream)
 		pr.Out.URL.Path, pr.Out.URL.RawPath = path, ""
 		pr.Out.Header.Set("X-Sortie-Worker-Identity", id)
 	}, FlushInterval: -1}

@@ -43,6 +43,10 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "fake-acp-agent":
 			os.Exit(fakeACPAgent())
+		case "acp":
+			os.Exit(fakeE2EAgy())
+		case "fake-acp-gateway-fallback":
+			os.Exit(fakeACPGatewayFallback())
 		case "fake-usage":
 			os.Exit(fakeUsage())
 		}
@@ -50,6 +54,9 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if sortieBinDir != "" {
 		_ = os.RemoveAll(sortieBinDir)
+	}
+	if acpGatewayBinDir != "" {
+		_ = os.RemoveAll(acpGatewayBinDir)
 	}
 	os.Exit(code)
 }
