@@ -188,7 +188,11 @@ const testPR = `{"title": "Agent work", "body": "Adds work.txt."}`
 // through the proxy, then HTTP inside the tunnel (the fake egress flow
 // answers in clear).
 func modelRequest() error {
-	if llmURL := os.Getenv(daemon.LLMURLEnv); llmURL != "" && os.Getenv("AGENT_USE_LLM_FLOW") == "1" {
+	if llmURL := os.Getenv(daemon.LLMURLEnv); llmURL != "" && os.Getenv("AGENT_USE_BOTH_EGRESS_AND_LLM") == "1" {
+		if err := llmGatewayRequest(llmURL); err != nil {
+			return err
+		}
+	} else if llmURL := os.Getenv(daemon.LLMURLEnv); llmURL != "" && os.Getenv("AGENT_USE_LLM_FLOW") == "1" {
 		return llmGatewayRequest(llmURL)
 	}
 	host := os.Getenv("AGENT_MODEL_HOST")

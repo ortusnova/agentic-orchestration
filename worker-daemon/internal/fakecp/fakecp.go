@@ -30,6 +30,7 @@ import (
 // Event is one thing the fake saw.
 type Event struct {
 	Kind    string // checkin, poll, heartbeat, report, seed, bundle, usage, stdio, egress, mcp, llm
+	Worker  string
 	Job     string
 	Attempt int
 	Status  int
@@ -87,6 +88,10 @@ type Fake struct {
 	IdentityHeader string
 	// NoResume answers the resume route 404, as a Sortie that has none.
 	NoResume bool
+	// MatchWorker optionally filters which pending job a polling worker
+	// may claim based on its identity and latest Declaration. When nil,
+	// pending jobs are handed out FIFO to any checked-in worker.
+	MatchWorker func(workerID string, decl protocol.Declaration, j Job) bool
 	// checkInDelay holds each check-in's answer this long.
 	checkInDelay time.Duration
 
@@ -186,6 +191,16 @@ func (f *Fake) Declaration(worker string) (protocol.Declaration, bool) {
 	defer f.mu.Unlock()
 	d, ok := f.workers[worker]
 	return d, ok
+}
+
+// LeaseWorker returns the worker ID that leased the attempt, or "" if none.
+func (f *Fake) LeaseWorker(job string, attempt int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if l := f.leases[key(job, attempt)]; l != nil {
+		return l.worker
+	}
+	return ""
 }
 
 // Beats returns the bodies of the attempt's accepted heartbeats, in order.
@@ -595,20 +610,29 @@ func (f *Fake) issueFlows(j Job) (map[string]string, map[string]map[string]strin
 
 func (f *Fake) poll(w http.ResponseWriter, id string) {
 	f.mu.Lock()
-	if _, ok := f.workers[id]; !ok {
+	decl, ok := f.workers[id]
+	if !ok {
 		f.mu.Unlock()
 		problem(w, http.StatusConflict, "not_checked_in", "check in before polling")
-		f.record(Event{Kind: "poll", Status: 409})
+		f.record(Event{Kind: "poll", Worker: id, Status: 409})
 		return
 	}
-	if len(f.pending) == 0 {
+	match := f.MatchWorker
+	idx := -1
+	for i := range f.pending {
+		if match == nil || match(id, decl, f.pending[i]) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
-		f.record(Event{Kind: "poll", Status: 204})
+		f.record(Event{Kind: "poll", Worker: id, Status: 204})
 		return
 	}
-	j := f.pending[0]
-	f.pending = f.pending[1:]
+	j := f.pending[idx]
+	f.pending = append(f.pending[:idx], f.pending[idx+1:]...)
 	k := key(j.ID, j.Attempt)
 	f.jobs[k] = j
 	toks, flowsOut := f.issueFlows(j)
@@ -637,7 +661,7 @@ func (f *Fake) poll(w http.ResponseWriter, id string) {
 		Lease: protocol.Lease{Expires: exp.UTC()}, Run: run, Flows: flowsOut,
 	})
 	// The event's body is the run.egress served, if any.
-	f.record(Event{Kind: "poll", Status: 200, Job: j.ID, Attempt: j.Attempt, Body: run.Egress})
+	f.record(Event{Kind: "poll", Worker: id, Status: 200, Job: j.ID, Attempt: j.Attempt, Body: run.Egress})
 }
 
 // wireEgress is e as Sortie sends it: a source, both policies, and
