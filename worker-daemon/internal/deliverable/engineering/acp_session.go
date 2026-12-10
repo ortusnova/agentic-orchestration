@@ -746,11 +746,19 @@ func (e *ACPGatewayExecutor) runCommandFallback(ctx context.Context, m machine.M
 
 	sessID, transcript, _, convErr := runACPConversation(ctx, inW, bufio.NewReader(outR), ws, spec)
 	_ = inW.Close()
-	_ = outR.Close()
-	res := <-doneCh
 	if convErr != nil {
+		_ = outR.Close()
+		<-doneCh
 		return sessID, transcript, convErr
 	}
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		_, _ = io.Copy(io.Discard, outR)
+	}()
+	res := <-doneCh
+	_ = outR.Close()
+	<-drainDone
 	if res.err != nil {
 		return sessID, transcript, res.err
 	}
