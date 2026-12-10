@@ -356,7 +356,72 @@ backends and the logical aliases that map onto them, tried in order:
   `llm.gateway.fallback_count` counts the targets it passed. A client `4xx`
   and the gate's own quota or runaway `429` are returned as they are, never
   failed over. A target that fails three times in a row opens its circuit
-  for 30 seconds, skipped until one probe succeeds.
+  for 30 seconds, skipped until one probe succeeds; a target whose credential
+  or configuration is wrong (an `auth_config_error`) opens it at once, since
+  no retry fixes that.
+- Each call exports OTLP metrics and a `gen_ai.*` span tagged with
+  `workstream.id`, `job.id`, `attempt`, `deploy.env`,
+  `gen_ai.request.model` (the alias), `gen_ai.response.model` (the upstream
+  model that served), `llm.gateway.backend`, `llm.gateway.provider_protocol`,
+  `llm.gateway.auth_mode`, `llm.gateway.billing_mode`,
+  `llm.gateway.failure_class` and `llm.gateway.fallback_count`
+  ([telemetry](../../docs/telemetry.md)); it never names a backend URL or a
+  credential.
+
+### Outward providers: protocol, auth, capabilities and billing
+
+A backend also declares which *outward provider* it is. The four axes are
+independent, so a new provider plugs into failover, metering, runaway
+protection and telemetry without a change to the router:
+
+| Field | Declares | Values |
+|---|---|---|
+| `protocol` | the wire protocol its driver speaks (the default: `openai-chat`) | `openai-chat`, `openai-responses`, and the first-class, extensible kinds `anthropic-messages`, `gemini-generate` and `acp-bridge` |
+| `transport` (or its synonym `auth`) | how the request reaches it, and who holds its credential (the default: `nono`) | `nono`, `direct`, and the extensible kinds `nono-oauth` and `acp-endpoint` |
+| `billing_mode` | how its usage is priced (the default: `metered`) | `metered`, `local`, `subscription` |
+| `capabilities` | what it can do (each field optional; omitted fields keep the driver's default) | `supports_streaming`, `supports_stream_options`, `supports_responses_api`, `supports_client_tools`, `supports_usage_reporting` |
+
+A backend naming a `protocol` or `transport` kind no driver or transport is
+registered for fails closed **at startup**, with an error naming the backend
+and the kind: this release ships the `openai-chat` and `openai-responses`
+drivers and the `nono` and `direct` transports, and the concrete
+`anthropic-messages`, `gemini-generate`, `acp-bridge`, `nono-oauth` and
+`acp-endpoint` implementations are follow-up stories that register theirs.
+`cp-egress` never holds a raw API key, an OAuth refresh or subscription
+token, or spawns an external CLI: a transport that needs a credential sends
+the request through unmodified nono, which injects it, or to an endpoint on
+the gate's own network.
+
+```json
+{
+  "backends": {
+    "agent": {"base_url": "https://agy-bridge.internal:8443", "protocol": "acp-bridge",
+              "auth": "acp-endpoint", "billing_mode": "subscription",
+              "capabilities": {"supports_client_tools": false, "supports_usage_reporting": false}}
+  },
+  "aliases": {"build": [{"backend": "agent", "model": "agent-model"}]}
+}
+```
+
+- **Capabilities filter targets before dialing.** A request declaring
+  OpenAI `tools` never reaches a target advertising
+  `supports_client_tools: false` (an ACP bridge whose agent brings its own):
+  the gate skips it for the alias's next compatible target, and when none is
+  compatible it fails closed `400` (`unsupported_capability`) rather than
+  silently dropping what the worker declared. The same holds for streaming,
+  `stream_options` and the responses API.
+- **Billing modes.** A `local` or `subscription` backend is billed `$0.00`
+  marginal USD, but its tokens still count against the hard token/quota
+  ceilings and the runaway breaker. A backend declaring
+  `supports_usage_reporting: false` is metered by a conservative estimate (at
+  most four bytes per token on the answer the gate saw, so never an
+  under-count) and warns on every request; `egress.llm.usage.estimated`
+  counts them.
+- **Failure classes.** Every pre-stream failure is normalized to
+  `retryable_failover` (fail over; open the circuit at the threshold),
+  `auth_config_error` (fail over; open the circuit at once), `client_error`
+  (the worker's own: served as it is) or `quota_or_runaway_stop` (the gate's
+  `429`), and exported as `llm.gateway.failure_class`.
 - Every request is attributed from the introspected grant (`job.id`,
   `attempt`, `workstream.id`), checked against the hard USD/token quotas and
   the runaway breaker **before dialing** (`429` with
@@ -368,9 +433,11 @@ backends and the logical aliases that map onto them, tried in order:
 - Each call exports OTLP metrics and a `gen_ai.*` span tagged with
   `workstream.id`, `job.id`, `attempt`, `deploy.env`,
   `gen_ai.request.model` (the alias), `gen_ai.response.model` (the upstream
-  model that served), `llm.gateway.backend` and `llm.gateway.fallback_count`
-  ([telemetry](../../docs/telemetry.md)); it never names a backend URL or a
-  credential.
+  model that served), `llm.gateway.backend`,
+  `llm.gateway.provider_protocol`, `llm.gateway.auth_mode`,
+  `llm.gateway.billing_mode`, `llm.gateway.failure_class` and
+  `llm.gateway.fallback_count` ([telemetry](../../docs/telemetry.md)); it
+  never names a backend URL or a credential.
 
 ## GitHub tokens per attempt: what nono can do
 
