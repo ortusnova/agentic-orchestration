@@ -294,6 +294,7 @@ acp-bridge-gateway design D1) runs `agy acp` on the worker host instead of
 | `app_data_dir` | Relative `--app-data-dir` name under `HOME/.gemini` on this host (for example `"antigravity-cli"`); `agy acp` rejects absolute paths. |
 | `gemini_dir` | Absolute `--gemini-dir` path on this host, when overriding `.gemini`. |
 | `model` | The model each session selects before its first turn (such as `gemini-4-neon-high`, from `agy models`). |
+| `default` | When `true`, route jobs whose offer leaves `run.harness` empty (`""`) through host-side `agy-acp` (explicit harnesses such as `"opencode"` are untouched). Default: `false`. |
 | `prompt_timeout`, `stop_grace` | One turn's bound, and how long `agy` gets to stop before it is killed. |
 
 The harness keeps the machine every job gets: it provisions the ephemeral

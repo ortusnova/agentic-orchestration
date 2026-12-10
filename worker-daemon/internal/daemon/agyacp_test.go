@@ -406,9 +406,9 @@ func agySetup(t *testing.T, mode, record string) agyHarness {
 	}}
 }
 
-func (h *harness) offerAgyJob(id string, attempt int, env map[string]string, adjust func(*fakecp.Job)) {
+func (h *harness) offerAgyJob(env map[string]string, adjust func(*fakecp.Job)) {
 	h.t.Helper()
-	h.offerJob(id, attempt, env, func(j *fakecp.Job) {
+	h.offerJob("ONS-7", 1, env, func(j *fakecp.Job) {
 		j.Run.Harness = protocol.HarnessAgyACP
 		j.Run.Command = "sh"
 		j.Run.Args = []string{"-c", fallbackInVMScript}
@@ -439,6 +439,9 @@ func agyTraceOf(t *testing.T, path string) agyTrace {
 // strictly inside the microVM, uses --sandbox + relative --app-data-dir +
 // isolated host WorkDir, and blocks untrusted run.Env / egress proxy injection.
 func TestAgyACPToolsRunInTheMachine(t *testing.T) {
+	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(k, "")
+	}
 	a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
 	s := defaults()
 	s.agyACP = a.cfg
@@ -451,7 +454,7 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 		"LD_PRELOAD":                     "/tmp/evil.so",
 		"ANTHROPIC_API_KEY":              "sortie-credential-placeholder",
 	}
-	h.offerAgyJob("ONS-7", 1, untrustedEnv, nil)
+	h.offerAgyJob(untrustedEnv, nil)
 	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
 		t.Fatalf("reports = %+v, want one success", r)
@@ -538,6 +541,7 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 	if strings.Contains(specJSON, "gemini") || strings.Contains(specJSON, ".config") {
 		t.Errorf("the machine's spec names a login path: %s", specJSON)
 	}
+	var sawNoProxy, sawLowerNoProxy bool
 	for _, kv := range tr.Env {
 		for _, forbidden := range []string{
 			"GEMINI_API_KEY=",
@@ -546,16 +550,30 @@ func TestAgyACPToolsRunInTheMachine(t *testing.T) {
 			"ANTHROPIC_API_KEY=",
 			"evil-proxy.invalid",
 			h.fake.URL(),
+			"HTTPS_PROXY=",
+			"HTTP_PROXY=",
+			"https_proxy=",
+			"http_proxy=",
 		} {
 			if strings.Contains(kv, forbidden) {
-				t.Errorf("agy host environment leaked forbidden/guest value %q: %s", forbidden, kv)
+				t.Errorf("agy host environment leaked forbidden/guest/proxy value %q: %s", forbidden, kv)
 			}
 		}
-		if strings.HasPrefix(strings.ToUpper(kv), "NO_PROXY=") {
+		if strings.HasPrefix(kv, "NO_PROXY=") {
+			sawNoProxy = true
 			if !strings.Contains(kv, "127.0.0.1") || !strings.Contains(kv, "localhost") {
 				t.Errorf("NO_PROXY missing loopback exclusions: %s", kv)
 			}
 		}
+		if strings.HasPrefix(kv, "no_proxy=") {
+			sawLowerNoProxy = true
+			if !strings.Contains(kv, "127.0.0.1") || !strings.Contains(kv, "localhost") {
+				t.Errorf("no_proxy missing loopback exclusions: %s", kv)
+			}
+		}
+	}
+	if !sawNoProxy || !sawLowerNoProxy {
+		t.Errorf("missing NO_PROXY (%v) or no_proxy (%v) in %v", sawNoProxy, sawLowerNoProxy, tr.Env)
 	}
 	if string(res.PR) != testPR {
 		t.Errorf("the result's pr = %q, want what agy wrote in the machine", res.PR)
@@ -593,7 +611,7 @@ func TestAgyACPDeniesHostPermissionsFailClosed(t *testing.T) {
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, nil)
+	h.offerAgyJob(nil, nil)
 	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	tr := agyTraceOf(t, a.record)
 	if len(tr.Responses) < 3 {
@@ -637,7 +655,7 @@ func TestAgyACPQuotaFallsBackToOpencode(t *testing.T) {
 			s := defaults()
 			s.agyACP = a.cfg
 			h := newHarness(t, s)
-			h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+			h.offerAgyJob(nil, func(j *fakecp.Job) {
 				j.KeepInputOpen = keepOpen
 			})
 			h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -692,7 +710,7 @@ func TestAgyACPAuthFailureFallsBackWithAuthRequired(t *testing.T) {
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, nil)
+	h.offerAgyJob(nil, nil)
 	h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	r := h.reports("ONS-7", 1)
 	if len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
@@ -713,7 +731,7 @@ func TestAgyACPQuotaWithoutFallbackCommandPreservesStopCause(t *testing.T) {
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
 		j.Run.Command = ""
 		j.Run.Args = nil
 	})
@@ -737,7 +755,7 @@ func TestAgyACPKeepInputOpenCancelsCleanly(t *testing.T) {
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
 		j.KeepInputOpen = true
 	})
 	h.waitFor("agy turn to write work", 20*time.Second, func() bool {
@@ -784,7 +802,7 @@ exec %q fake-agy "$@"
 		"stop_grace":     "2s",
 	}
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
 		j.KeepInputOpen = true
 	})
 	h.waitFor("first agy to hold turn", 20*time.Second, func() bool {
@@ -818,7 +836,7 @@ func TestAgyACPLargePlainTextCoalesced(t *testing.T) {
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
 	big := strings.Repeat("a", 1500000) + "\n"
-	h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
 		j.StdioInput = []string{big}
 	})
 	h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -844,7 +862,7 @@ func TestAgyACPSortieBridgeAndFallback(t *testing.T) {
 		s := defaults()
 		s.agyACP = a.cfg
 		h := newHarness(t, s)
-		h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+		h.offerAgyJob(nil, func(j *fakecp.Job) {
 			j.StdioInput = acpInput
 		})
 		h.waitFor("report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -918,7 +936,7 @@ func TestAgyACPSortieBridgeAndFallback(t *testing.T) {
 		s := defaults()
 		s.agyACP = a.cfg
 		h := newHarness(t, s)
-		h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+		h.offerAgyJob(nil, func(j *fakecp.Job) {
 			j.Run.Command = self
 			j.Run.Args = []string{"fake-acp-agent"}
 			// Wait slightly or keep open? Keeping open proves fallback handles KeepInputOpen without deadlocking!
@@ -969,7 +987,7 @@ func TestAgyACPSortieBridgeAndFallback(t *testing.T) {
 		if !sawEndTurn {
 			t.Errorf("missing end_turn on id 3 in:\n%s", out)
 		}
-		if res, ok := h.fake.Result("ONS-7", 1); !ok || bytes.Compare(res.PR, []byte(testPR)) != 0 {
+		if res, ok := h.fake.Result("ONS-7", 1); !ok || !bytes.Equal(res.PR, []byte(testPR)) {
 			t.Errorf("result pr = %q, want %q from fallback fake-acp-agent", res.PR, testPR)
 		}
 	})
@@ -982,7 +1000,7 @@ func TestAgyACPShutdownLeavesJobWithoutExit(t *testing.T) {
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
 		j.KeepInputOpen = true
 	})
 	h.waitFor("agy holding turn", 20*time.Second, func() bool {
@@ -1011,7 +1029,7 @@ func TestAgyACPBridgeMidTurnCancel(t *testing.T) {
 	s := defaults()
 	s.agyACP = a.cfg
 	h := newHarness(t, s)
-	h.offerAgyJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+	h.offerAgyJob(nil, func(j *fakecp.Job) {
 		j.StdioInput = []string{
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"sortie","version":"1"}}}` + "\n",
 			`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace","mcpServers":[]}}` + "\n",
@@ -1028,6 +1046,49 @@ func TestAgyACPBridgeMidTurnCancel(t *testing.T) {
 	if !strings.Contains(out, `"id":4`) {
 		t.Errorf("stdout = %q, want session/close response for id 4", out)
 	}
+}
+
+// Scenario: agy_acp.default opts jobs without run.harness (run.harness == "")
+// into host-side agy-acp while keeping explicit run.harness (such as "opencode")
+// inside the microVM.
+func TestAgyACPDefaultRouting(t *testing.T) {
+	t.Run("default=true routes empty run.harness to agy-acp", func(t *testing.T) {
+		a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
+		a.cfg["default"] = true
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offer("ONS-7", 1, nil) // Run.Harness == ""
+		h.waitFor("the report", 60*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded via agy-acp default", r)
+		}
+		tr := agyTraceOf(t, a.record)
+		if len(machineToolCalls(tr)) < 5 {
+			t.Errorf("expected agy-acp sandboxed tool calls, got %v", tr.Tools)
+		}
+	})
+
+	t.Run("default=true leaves explicit opencode harness in-VM", func(t *testing.T) {
+		a := agySetup(t, "work", filepath.Join(t.TempDir(), "agy.json"))
+		a.cfg["default"] = true
+		s := defaults()
+		s.agyACP = a.cfg
+		h := newHarness(t, s)
+		h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
+			j.Run.Harness = protocol.HarnessOpencode
+		})
+		h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
+		if r := h.reports("ONS-7", 1); len(r) != 1 || r[0].Outcome != protocol.OutcomeSucceeded {
+			t.Fatalf("reports = %+v, want succeeded via in-VM opencode", r)
+		}
+		if _, err := os.Stat(a.record); err == nil {
+			t.Error("explicit opencode harness should not start host agy")
+		}
+		if out := h.fake.StdioOutput("ONS-7", 1); !strings.Contains(out, "agent got: hello agent") {
+			t.Errorf("in-VM opencode did not run: %q", out)
+		}
+	})
 }
 
 // Live handshake smoke test against the real `agy acp` binary and real

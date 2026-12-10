@@ -56,11 +56,14 @@ const (
 	maxACPBridgeLineBytes = 10 << 20
 )
 
-// wantsAgyACP reports whether the job opted into the host-side harness and
-// this daemon has it configured. A job that names it on a daemon without
-// the block runs its command in the machine, unchanged.
+// wantsAgyACP reports whether the job opted into the host-side harness
+// explicitly (run.harness == "agy-acp") or via worker default
+// (agy_acp.default == true when run.harness == "") while this daemon has
+// agy_acp configured.
 func (j *job) wantsAgyACP() bool {
-	return j.offer.Run.Harness == protocol.HarnessAgyACP && j.d.cfg.AgyACP != nil
+	return j.d.cfg.AgyACP != nil &&
+		(j.offer.Run.Harness == protocol.HarnessAgyACP ||
+			(j.offer.Run.Harness == "" && j.d.cfg.AgyACP.Default))
 }
 
 // sandboxToken returns a fresh 256-bit bearer token for one job's tool
@@ -99,7 +102,7 @@ var inheritedAgyEnv = []string{
 func (j *job) agyACPEnv(cfg *config.AgyACP) []string {
 	env := make([]string, 0, len(inheritedAgyEnv)+4)
 	for _, k := range inheritedAgyEnv {
-		if v, ok := os.LookupEnv(k); ok {
+		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
 	}
@@ -728,8 +731,8 @@ func (f *stdioFeed) peekMode(ctx context.Context) (inputMode, error) {
 			if trimmed[0] != '{' {
 				return inputModePlain, nil
 			}
-			if idx := bytes.IndexByte(trimmed, '\n'); idx >= 0 {
-				if isACPInitializeLine(trimmed[:idx]) {
+			if line, _, ok := bytes.Cut(trimmed, []byte{'\n'}); ok {
+				if isACPInitializeLine(line) {
 					return inputModeACP, nil
 				}
 				return inputModePlain, nil

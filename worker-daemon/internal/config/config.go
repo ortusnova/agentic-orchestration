@@ -125,6 +125,11 @@ type AgyACP struct {
 	// StopGrace bounds how long agy gets to stop before it is killed.
 	// Default: [DefaultAgyACPStopGrace].
 	StopGrace Duration `json:"stop_grace"`
+	// Default, when true, opts jobs whose offer names no run.harness
+	// (run.harness == "") into the host-side agy-acp harness while
+	// preserving explicit run.harness values (such as "opencode").
+	// Default: false.
+	Default bool `json:"default,omitempty"`
 }
 
 // Defaults of the agy-acp harness.

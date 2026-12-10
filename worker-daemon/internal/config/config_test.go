@@ -43,8 +43,16 @@ func TestParseAgyACPHarness(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := c.AgyACP
-	if a == nil || a.Binary != "agy" || a.HomeDir != "/home/brian" || a.AppDataDir != "antigravity-sortie" || a.GeminiDir != "/home/brian/.gemini" || a.Model != "gemini-4-neon-high" {
+	if a == nil || a.Binary != "agy" || a.HomeDir != "/home/brian" || a.AppDataDir != "antigravity-sortie" || a.GeminiDir != "/home/brian/.gemini" || a.Model != "gemini-4-neon-high" || a.Default {
 		t.Fatalf("agy_acp = %+v", a)
+	}
+	defCfg, err := Parse([]byte(strings.Replace(minimal, `"worker_id":"taichi"`,
+		`"worker_id":"taichi","agy_acp":{"default":true,"model":"gemini-4-neon-high"}`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defCfg.AgyACP == nil || !defCfg.AgyACP.Default || defCfg.AgyACP.Model != "gemini-4-neon-high" {
+		t.Fatalf("agy_acp default=true parsed as %+v", defCfg.AgyACP)
 	}
 	if a.PromptTimeout.Seconds != DefaultAgyACPPromptTimeout.Seconds() || a.StopGrace.Seconds != DefaultAgyACPStopGrace.Seconds() {
 		t.Errorf("agy_acp defaults: prompt_timeout %v, stop_grace %v", a.PromptTimeout, a.StopGrace)
