@@ -315,7 +315,7 @@ func TestInputClosedEndsTheInput(t *testing.T) {
 	self, _ := os.Executable()
 	h.fake.Offer(fakecp.Job{
 		ID: "ONS-7", Attempt: 1,
-		Requires: protocol.Requires{CPU: 1, MemGiB: 1, DiskGiB: 1},
+		Requires: protocol.Requires{CPU: protocol.Min(1), MemGiB: protocol.Min(1), DiskGiB: protocol.Min(1)},
 		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-echo"}, Env: map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"}},
 		Seed:     seedBundle(t, "sortie/ONS-7"), StdioInput: []string{"one\n", "two\n", strings.Repeat("x", 3<<20) + "\n"},
 	})
@@ -611,7 +611,7 @@ func TestUsageNoModelRequests(t *testing.T) {
 	self, _ := os.Executable()
 	h.fake.Offer(fakecp.Job{
 		ID: "ONS-7", Attempt: 1,
-		Requires: protocol.Requires{CPU: 1, MemGiB: 1, DiskGiB: 1},
+		Requires: protocol.Requires{CPU: protocol.Min(1), MemGiB: protocol.Min(1), DiskGiB: protocol.Min(1)},
 		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-echo"}, Env: map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"}},
 		Seed:     seedBundle(t, "sortie/ONS-7"), StdioInput: []string{"hi\n"},
 	})

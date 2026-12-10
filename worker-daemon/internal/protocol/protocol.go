@@ -75,6 +75,37 @@ type Declaration struct {
 	// whose workflow names another refuses the check-in. Omitted when the
 	// worker names none.
 	DeployEnv string `json:"deploy_env,omitempty"`
+	// Pressure is the host's live pressure level, such as "ok", "high"
+	// or "critical", when the worker measures one (adaptive-resource-
+	// allocation).
+	Pressure string `json:"pressure,omitempty"`
+	// PressureGateOpen says whether the worker takes new work under that
+	// pressure: false refuses every job, whatever it needs.
+	PressureGateOpen *bool `json:"pressure_gate_open,omitempty"`
+	// DeferralReason says why the worker is taking no work now: a
+	// [Shortfall.Reason], such as "reserve_mem", or a worker's own.
+	DeferralReason string `json:"deferral_reason,omitempty"`
+	// GPU says whether the host has a GPU, GPUVRAMGiB how much VRAM it
+	// has, and GPUArch its architecture. Omitted when the worker does not
+	// report them.
+	GPU        *bool   `json:"gpu,omitempty"`
+	GPUVRAMGiB float64 `json:"gpu_vram_gib,omitempty"`
+	GPUArch    string  `json:"gpu_arch,omitempty"`
+}
+
+// HasVRAM reports whether the worker's GPU has at least n GiB of VRAM.
+// A host that reports no GPU has none.
+func (d Declaration) HasVRAM(n float64) bool {
+	if d.GPU != nil && !*d.GPU {
+		return false
+	}
+	return d.GPUVRAMGiB > 0 && d.GPUVRAMGiB >= n
+}
+
+// AcceptsWork reports whether the worker's pressure gate, when it reports
+// one, is open. A worker that reports no gate accepts work.
+func (d Declaration) AcceptsWork() bool {
+	return d.PressureGateOpen == nil || *d.PressureGateOpen
 }
 
 // Unmanaged is a machine on the worker that no Sortie started: neither
@@ -103,12 +134,51 @@ type Timings struct {
 	LeaseMS     int64 `json:"lease_ms"`
 }
 
-// Requires is what a job needs of a worker.
+// Requires is what a job needs of a worker (adaptive-resource-allocation).
+//
+// Its capabilities and its resources are strictly separate. Capabilities
+// are hard eligibility predicates: a worker either has them or the job
+// never runs there, and neither form says anything about how much CPU,
+// memory or disk a job needs. The three resources are independent axes,
+// each with its own {min, max} bounds. A flat scalar, the protocol 1
+// shape, reads as min == max: a job that asks for exactly one size.
 type Requires struct {
+	// Capabilities is the legacy capability list: names such as "smolvm"
+	// or "nested" the worker must carry.
 	Capabilities []string `json:"capabilities"`
-	CPU          float64  `json:"cpu"`
-	MemGiB       float64  `json:"mem_gib"`
-	DiskGiB      float64  `json:"disk_gib"`
+	// Predicates are the same kind of test in a structured form. They do
+	// not replace Capabilities, and carry no resource size. Nil when the
+	// job sets none.
+	Predicates *CapabilityPredicates `json:"predicates,omitempty"`
+	// CPU, MemGiB and DiskGiB are the axes of the job's machine.
+	CPU     AxisBounds `json:"cpu"`
+	MemGiB  AxisBounds `json:"mem_gib"`
+	DiskGiB AxisBounds `json:"disk_gib"`
+}
+
+// Validate reports every reason the requirement is malformed, one
+// [Shortfall] per failing axis, or nil when it is well formed.
+func (r Requires) Validate() []Shortfall {
+	var short []Shortfall
+	for _, a := range []struct {
+		axis   string
+		bounds AxisBounds
+	}{{AxisCPU, r.CPU}, {AxisMem, r.MemGiB}, {AxisDisk, r.DiskGiB}} {
+		if err := a.bounds.Validate(); err != nil {
+			short = append(short, Shortfall{Reason: ReasonInvalidRequires, Axis: a.axis, Need: a.bounds.Min, Have: a.bounds.Max})
+		}
+	}
+	if r.Predicates != nil {
+		if err := r.Predicates.Validate(); err != nil {
+			short = append(short, Shortfall{Reason: ReasonInvalidRequires})
+		}
+	}
+	return short
+}
+
+// Grants is the least the job needs on each axis: each axis's min.
+func (r Requires) Grants() Term {
+	return Term{CPU: r.CPU.Min, MemGiB: r.MemGiB.Min, DiskGiB: r.DiskGiB.Min}
 }
 
 // Issue names the issue a job runs.
@@ -306,11 +376,35 @@ const (
 	MachineDeleted = "deleted"
 )
 
-// Report is the report body.
+// Report is the report body. Every member past Machine is optional: a
+// control plane that does not know it ignores it, as Sortie ignores
+// every unknown member, so the report stays protocol 1 compatible.
 type Report struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
 	Machine string `json:"machine"`
+	// Allocated is what the attempt was granted per axis
+	// (adaptive-resource-allocation). Omitted when the worker measured
+	// none.
+	Allocated *Term `json:"allocated,omitempty"`
+	// Peak is the highest the attempt used per axis, nil when the worker
+	// measured none.
+	Peak *Peak `json:"peak,omitempty"`
+	// Yielded says the attempt stopped early to give its share back.
+	Yielded bool `json:"yielded,omitempty"`
+	// YieldReason says why it yielded: "pressure", a [Shortfall.Reason],
+	// or a worker's own.
+	YieldReason string `json:"yield_reason,omitempty"`
+	// ResumeSnapshotRef names where the worker kept what the attempt
+	// needs to resume it.
+	ResumeSnapshotRef string `json:"resume_snapshot_ref,omitempty"`
+}
+
+// Peak is the highest use of each axis an attempt made.
+type Peak struct {
+	CPUPeak     float64 `json:"cpu_peak"`
+	MemPeakGiB  float64 `json:"mem_peak_gib"`
+	DiskPeakGiB float64 `json:"disk_peak_gib"`
 }
 
 // ErrorBody is the control plane's error answer.

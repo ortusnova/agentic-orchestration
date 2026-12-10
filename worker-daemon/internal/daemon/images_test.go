@@ -49,7 +49,7 @@ func (h *harness) offerNested(id string) {
 	self, _ := os.Executable()
 	h.fake.Offer(fakecp.Job{
 		ID: id, Attempt: 1,
-		Requires: protocol.Requires{Capabilities: []string{"smolvm", "nested"}, CPU: 8, MemGiB: 20, DiskGiB: 100},
+		Requires: protocol.Requires{Capabilities: []string{"smolvm", "nested"}, CPU: protocol.Min(8), MemGiB: protocol.Min(20), DiskGiB: protocol.Min(100)},
 		Run: protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-agent"},
 			Env: map[string]string{"SORTIE_ISSUE_BRANCH": "sortie/" + id, "GIT_CONFIG_GLOBAL": "/dev/null"}},
 		Seed:       seedBundle(h.t, "sortie/"+id),

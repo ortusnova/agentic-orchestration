@@ -344,7 +344,7 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 	labelKey, labelValue := j.d.cfg.Label()
 	spec := machine.Spec{
 		Name: j.d.MachineName(j.id(), j.attempt()), Pack: pack, User: user,
-		CPUs: int(math.Ceil(r.CPU)), MemMiB: int(math.Ceil(r.MemGiB * 1024)), DiskGiB: int(math.Ceil(r.DiskGiB)),
+		CPUs: int(math.Ceil(r.CPU.Min)), MemMiB: int(math.Ceil(r.MemGiB.Min * 1024)), DiskGiB: int(math.Ceil(r.DiskGiB.Min)),
 		Labels: map[string]string{machine.LabelJob: j.id(), "worker-daemon.attempt": strconv.Itoa(j.attempt()),
 			labelKey: labelValue},
 		Share: filepath.Join(dir, "share"), Forwards: j.forwards(dir),
