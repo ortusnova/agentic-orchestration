@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,22 @@ type otlpEvent struct {
 	Usage      UsageTokens
 	CostUSD    float64
 	StopReason string // non-empty on quota_exceeded / runaway_loop breach
+
+	// Channel is the meter that answered: empty for the TLS-MITM path, and
+	// GatewayChannel for the OpenAI-compatible gateway.
+	Channel string
+	// Alias is the logical model alias the worker requested, which the
+	// gateway rewrote to Usage.Model before dialing a backend.
+	Alias string
+	// Backend is the identifier of the backend that served the request.
+	Backend string
+	// Fallbacks is how many ordered targets failed before this one served.
+	Fallbacks int
 }
+
+// GatewayChannel tags telemetry of requests the OpenAI-compatible gateway
+// served, apart from the TLS-MITM path's.
+const GatewayChannel = "gateway"
 
 type otlpExporter struct {
 	endpoint  string
@@ -171,8 +187,21 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 	if ev.System != "" {
 		attrs = append(attrs, kvStr("gen_ai.system", ev.System))
 	}
-	if ev.Model != "" {
+	if ev.Alias != "" {
+		// The gateway: the worker named a logical alias, which the
+		// rewrite replaced in the upstream request; both are kept.
+		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Alias))
+		if ev.Model != "" {
+			attrs = append(attrs, kvStr("gen_ai.response.model", ev.Model))
+		}
+	} else if ev.Model != "" {
 		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Model))
+	}
+	if ev.Backend != "" {
+		attrs = append(attrs, kvStr("llm.gateway.backend", ev.Backend))
+	}
+	if ev.Fallbacks > 0 {
+		attrs = append(attrs, kvInt("llm.gateway.fallback_count", int64(ev.Fallbacks))) // #nosec G115 -- a target list bounds it
 	}
 	if ev.StopReason != "" {
 		attrs = append(attrs, kvStr("egress.stop_reason", ev.StopReason))
@@ -218,7 +247,31 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 		}
 	}
 
+	fallbackAttrs := func() []otlpKV {
+		a := slices.Clone(attrs)
+		if ev.Backend != "" {
+			a = append(a, kvStr("llm.gateway.backend", ev.Backend))
+		}
+		return a
+	}
+
 	var metrics []map[string]any
+	if ev.Channel == GatewayChannel {
+		metrics = append(metrics, map[string]any{
+			"name": "llm.gateway.fallback_count",
+			"unit": "1",
+			"sum": map[string]any{
+				"aggregationTemporality": 1, // DELTA
+				"isMonotonic":            true,
+				"dataPoints": []map[string]any{{
+					"attributes":        fallbackAttrs(),
+					"startTimeUnixNano": startNano,
+					"timeUnixNano":      endNano,
+					"asInt":             strconv.Itoa(ev.Fallbacks),
+				}},
+			},
+		})
+	}
 	if ev.StopReason != "" {
 		metrics = append(metrics, sumInt("egress.quota.breaches", "1", 1))
 	} else {

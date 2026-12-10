@@ -109,8 +109,8 @@ func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 			hosts[hostOnly] = true
 		}
 	}
-	if len(hosts) == 0 {
-		return nil, errors.New("llm metering: at least one host is required")
+	if len(hosts) == 0 && cfg.Gateway == nil {
+		return nil, errors.New("llm metering: at least one host, or a gateway, is required")
 	}
 	if cfg.CACert == "" || cfg.CAKey == "" {
 		return nil, errors.New("llm metering: CA certificate and key are required")

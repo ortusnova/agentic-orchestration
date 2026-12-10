@@ -114,6 +114,10 @@ type Gate struct {
 	log            *slog.Logger
 	forge          *forge
 	meter          *llmMeter
+	// breakers are the gateway's per-target circuit breakers.
+	breakers *gatewayBreakers
+	directMu sync.Mutex
+	directTr *http.Transport
 }
 
 // New reads the secret files and builds the gate.
@@ -154,6 +158,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		identityHeader: cfg.IdentityHeader,
 		client:         &http.Client{Timeout: 10 * time.Second},
 		log:            log,
+		breakers:       newGatewayBreakers(nil),
 	}
 	if g.identityHeader == "" {
 		g.identityHeader = DefaultIdentityHeader
@@ -167,6 +172,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		g.forge = f
 	}
 	if cfg.LLMMetering != nil {
+		if cfg.LLMMetering.Gateway == nil {
+			cfg.LLMMetering.Gateway = cfg.LLMGateway
+		}
 		m, err := newLLMMeter(*cfg.LLMMetering, log)
 		if err != nil {
 			if g.forge != nil {
@@ -180,6 +188,14 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		cfg.LLMGateway = cfg.LLMMetering.Gateway
 	}
 	g.cfg.LLMGateway = cfg.LLMGateway
+	if g.cfg.LLMGateway != nil {
+		if g.meter == nil {
+			return nil, errors.New("llm gateway: the gateway needs LLM metering: the request paths, quotas and OTLP export live there")
+		}
+		if g.meter.cfg.Now != nil {
+			g.breakers = newGatewayBreakers(g.meter.cfg.Now)
+		}
+	}
 	return g, nil
 }
 
@@ -249,8 +265,20 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveBudgetOverride(w, r)
 		return
 	}
-	if r.Method != http.MethodConnect && r.URL.Path == GatewayPath {
+	if r.Method != http.MethodConnect && (r.URL.Path == GatewayPath || r.URL.Path == GatewayModelsPath) {
 		g.serveGatewayModels(w, r)
+		return
+	}
+	if r.Method != http.MethodConnect && (r.URL.Path == GatewayChatPath || r.URL.Path == GatewayResponsesPath) {
+		path := strings.TrimPrefix(r.URL.Path, "/v1/llm")
+		if g.cfg.LLMGateway == nil {
+			g.log.Info("egress gateway refused", slog.String("worker", worker), slog.String("path", r.URL.Path), slog.String("reason", "no gateway configured"))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			writeGatewayError(w, &GatewayError{Status: http.StatusNotFound, Type: "invalid_request_error", Message: "the gateway has no aliases configured"})
+			return
+		}
+		g.serveGateway(w, r, path)
 		return
 	}
 	if r.Method != http.MethodConnect {
