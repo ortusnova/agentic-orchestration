@@ -289,7 +289,7 @@ func (c *Client) Initialize(ctx context.Context) (InitializeResult, error) {
 			"version": c.clientVersion,
 		},
 	}
-	out, err := c.call(ctx, methodInitialize, "", params, c.controlTimeout)
+	out, err := c.call(ctx, methodInitialize, params, c.controlTimeout)
 	if err != nil {
 		return InitializeResult{}, err
 	}
@@ -335,7 +335,7 @@ func (c *Client) NewSession(ctx context.Context, opts NewSessionOptions) (Sessio
 		"cwd":        cwd,
 		"mcpServers": servers,
 	}
-	out, err := c.call(ctx, methodSessionNew, "", params, c.controlTimeout)
+	out, err := c.call(ctx, methodSessionNew, params, c.controlTimeout)
 	if err != nil {
 		return SessionInfo{}, err
 	}
@@ -365,7 +365,7 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error 
 	if modelID == "" {
 		return errors.New("acpclient: modelID is required")
 	}
-	_, err := c.call(ctx, methodSessionSetModel, "", map[string]any{
+	_, err := c.call(ctx, methodSessionSetModel, map[string]any{
 		"sessionId": sessionID,
 		"modelId":   modelID,
 	}, c.controlTimeout)
@@ -402,7 +402,7 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 	if configID == "" {
 		return nil, errors.New("acpclient: configID is required")
 	}
-	out, err := c.call(ctx, methodSessionSetConfig, "", map[string]any{
+	out, err := c.call(ctx, methodSessionSetConfig, map[string]any{
 		"sessionId": sessionID,
 		"configId":  configID,
 		"value":     value,
@@ -556,7 +556,7 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return errors.New("acpclient: sessionID is required")
 	}
-	_, err := c.call(ctx, methodSessionClose, "", map[string]any{
+	_, err := c.call(ctx, methodSessionClose, map[string]any{
 		"sessionId": sessionID,
 	}, c.controlTimeout)
 	return err
@@ -629,8 +629,8 @@ func (c *Client) drainUpdates() {
 	}
 }
 
-func (c *Client) call(ctx context.Context, method, promptSessionID string, params any, timeout time.Duration) (rpcOutcome, error) {
-	waitCall, err := c.startCall(ctx, method, promptSessionID, params, timeout)
+func (c *Client) call(ctx context.Context, method string, params any, timeout time.Duration) (rpcOutcome, error) {
+	waitCall, err := c.startCall(ctx, method, "", params, timeout)
 	if err != nil {
 		return rpcOutcome{}, err
 	}
