@@ -1,40 +1,39 @@
-# Production environment for the isolated `taichi` prod worker slice dialing
-# the Talos K8s `agent-factory` control plane (openspec prod-factory-on-talos,
-# design D5).
+# Production environment for the isolated `prod` worker slices (`taichi`, `p1`)
+# dialing the Talos K8s `agent-factory` control plane (openspec
+# prod-factory-on-talos, design D5).
 #
 # Checked against deploy/environments/environment.schema.json by
 # `make -C deploy check-environments` so ports and names stay strictly disjoint
 # from deploy/environments/dev.yml on shared worker hosts.
 #
-# Architecture & isolation on `taichi`:
+# Architecture & isolation on `prod` worker hosts (`taichi`, `p1`):
 #   - Control plane runs on Talos K8s (`homelab-estate/catalog/agent-factory/`)
 #     with Pomerium `downstream_mtls` exposed via `service_ports` NodePort 31443
-#     restricted to `sources: [mgmt, dev_hosts]`.
-#   - `taichi` runs ONLY the worker slice (`ortus-nova-prod-worker.service`
+#     restricted to `sources: [mgmt, dev_hosts]`. (`taichi` connects over Home LAN
+#     as a `dev_host`; `p1` connects over `mgmt` WireGuard via `mgmt-up`.)
+#   - Each worker host runs ONLY the worker slice (`ortus-nova-prod-worker.service`
 #     installed via `ORTUS_NOVA_KIT_FROM_CHECKOUT=1 deploy/deploy.sh prod --this-host`),
 #     with completely separate OS directories from `dev`
 #     (`~/.local/share/ortus-nova/prod`, `~/.config/ortus-nova/prod`,
 #     `~/.local/state/ortus-nova/prod/logs`), distinct machine prefix/label
-#     (`wd-prod-` / `ortus-nova.worker=prod/taichi`), and a client certificate
+#     (`wd-prod-` / `ortus-nova.worker=prod/<host>`), and a client certificate
 #     signed exclusively by the Talos prod Pomerium CA.
-#   - Recommended `~/.local/share/ortus-nova/prod/host.env` resource reserves so
-#     the `prod` slice coexists safely alongside `dev` on `taichi`:
-#       ORTUS_NOVA_WORKER_RESERVE_MEM_GIB=16
-#       ORTUS_NOVA_WORKER_RESERVE_CPU=4
-#       ORTUS_NOVA_WORKER_FLOOR_DISK_GIB=80
-#       ORTUS_NOVA_WORKER_SLOTS=4
+#   - Optional `~/.local/share/ortus-nova/prod/host.env` resource reserves can
+#     protect coexisting workloads on shared hosts; omit `ORTUS_NOVA_WORKER_SLOTS`
+#     so the worker daemon auto-sizes slots from live host capacity & headroom.
 #   - Zero Huly in prod: Talos `sortie` runs `plan-decisions-in-git` directly
 #     with no Huly mirror. Worker-only hosts never read `tracker:`; the sentinel
 #     block below satisfies environment.schema.json v1.
 version: 1
 hosts:
-  # Talos K8s prod control plane (resolved on `taichi` to the Talos cluster
+  # Talos K8s prod control plane (resolved on worker hosts to the Talos cluster
   # node/VIP serving Pomerium mTLS on NodePort 31443).
   talos-prod: {runs: [control]}
   taichi:     {runs: [worker]}
+  p1:         {runs: [worker]}
 control:
   front_port: 31443           # Talos Pomerium mTLS NodePort -> https://talos-prod:31443
-ports:                        # Disjoint from dev.yml; unused on worker-only `taichi`
+ports:                        # Disjoint from dev.yml; unused on worker-only hosts
   sortie: 17680
   workbench: 18793
   nono: 17690
