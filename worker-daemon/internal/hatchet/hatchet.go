@@ -1,7 +1,3 @@
-// Package hatchet integrates worker-daemon with Hatchet v1 over Pomerium
-// downstream_mtls, advertising host capability and sticky affinity labels
-// (deploy_env, nested, gpu, cpu, mem_gib, disk_gib) and enforcing strict
-// deploy_env isolation so dev workers can never claim prod steps.
 package hatchet
 
 import (
@@ -11,15 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -34,173 +29,10 @@ const (
 // deploy_env or capability requirements do not match this worker.
 var ErrStepRefused = errors.New("hatchet: step refused by worker")
 
-// WorkerLabels captures the structured capability and affinity labels a
-// worker advertises to Hatchet.
-type WorkerLabels struct {
-	DeployEnv string            `json:"deploy_env"`
-	WorkerID  string            `json:"worker_id"`
-	OS        string            `json:"os"`
-	Arch      string            `json:"arch"`
-	Nested    bool              `json:"nested"`
-	GPU       string            `json:"gpu"`
-	CPU       int               `json:"cpu"`
-	MemGiB    int               `json:"mem_gib"`
-	DiskGiB   int               `json:"disk_gib"`
-	Sticky    bool              `json:"sticky"`
-	Extra     map[string]string `json:"extra,omitempty"`
-}
-
-// BuildLabels computes the authoritative capability labels for this worker
-// from its validated Config and live hostinfo.Snapshot, honoring reserves,
-// disk floors, and explicit Smolvm.Nested overrides.
-func BuildLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabels {
-	nested := snap.Nested
-	if cfg.Smolvm.Nested != nil {
-		nested = *cfg.Smolvm.Nested
-	}
-	freeCPU := max(0, int(math.Floor(snap.CPUs-cfg.Reserve.CPU+1e-9)))
-	freeMem := max(0, int(math.Floor(snap.MemAvailableGiB-cfg.ReserveMemGiB()+1e-9)))
-	freeDisk := max(0, int(math.Floor(snap.DiskAvailableGiB-cfg.FloorDiskGiB()+1e-9)))
-
-	gpu := "none"
-	sticky := false
-	var extra map[string]string
-	if cfg.Hatchet != nil {
-		if cfg.Hatchet.GPU != "" {
-			gpu = cfg.Hatchet.GPU
-		}
-		sticky = cfg.Hatchet.Sticky
-		if len(cfg.Hatchet.ExtraLabels) > 0 {
-			extra = make(map[string]string, len(cfg.Hatchet.ExtraLabels))
-			for k, v := range cfg.Hatchet.ExtraLabels {
-				if !reservedLabelKey(k) {
-					extra[k] = v
-				}
-			}
-		}
-	}
-	return WorkerLabels{
-		DeployEnv: cfg.DeployEnv,
-		WorkerID:  cfg.WorkerID,
-		OS:        snap.OS,
-		Arch:      snap.Arch,
-		Nested:    nested,
-		GPU:       gpu,
-		CPU:       freeCPU,
-		MemGiB:    freeMem,
-		DiskGiB:   freeDisk,
-		Sticky:    sticky,
-		Extra:     extra,
-	}
-}
-
-func reservedLabelKey(k string) bool {
-	switch k {
-	case "deploy_env", "worker_id", "os", "arch", "nested", "gpu", "cpu", "mem_gib", "disk_gib", "sticky":
-		return true
-	}
-	return false
-}
-
-// Map renders Hatchet worker affinity labels (string and int values).
-func (l WorkerLabels) Map() map[string]any {
-	m := map[string]any{
-		"deploy_env": l.DeployEnv,
-		"worker_id":  l.WorkerID,
-		"os":         l.OS,
-		"arch":       l.Arch,
-		"nested":     fmt.Sprintf("%t", l.Nested),
-		"gpu":        l.GPU,
-		"cpu":        l.CPU,
-		"mem_gib":    l.MemGiB,
-		"disk_gib":   l.DiskGiB,
-		"sticky":     fmt.Sprintf("%t", l.Sticky),
-	}
-	for k, v := range l.Extra {
-		if _, reserved := m[k]; !reserved {
-			m[k] = v
-		}
-	}
-	return m
-}
-
-// StepRequirements declares the scheduling and isolation requirements of a
-// Hatchet workflow step.
-type StepRequirements struct {
-	DeployEnv string `json:"deploy_env"`
-	// WorkstreamID names the workstream, for logs and events.
-	WorkstreamID      string            `json:"workstream_id,omitempty"`
-	Nested            bool              `json:"nested,omitempty"`
-	GPU               string            `json:"gpu,omitempty"`
-	MinCPU            int               `json:"min_cpu,omitempty"`
-	MinMemGiB         int               `json:"min_mem_gib,omitempty"`
-	MinDiskGiB        int               `json:"min_disk_gib,omitempty"`
-	PreferredWorkerID string            `json:"preferred_worker_id,omitempty"`
-	StickyRequired    bool              `json:"sticky_required,omitempty"`
-	RequiredLabels    map[string]string `json:"required_labels,omitempty"`
-	// Raw is the step's payload decoded loosely, for the handler.
-	Raw map[string]any `json:"-"`
-}
-
-// MatchResult describes whether a worker can claim a step and whether sticky
-// host affinity was satisfied.
-type MatchResult struct {
-	Allowed   bool
-	StickyHit bool
-	Reason    string
-}
-
-// Match evaluates whether a worker advertising labels may claim a step with
-// req. Enforces strict deploy_env isolation: a dev worker can never claim a
-// prod step, and a prod worker refuses unlabeled or non-prod steps.
-func Match(labels WorkerLabels, req StepRequirements) MatchResult {
-	if req.DeployEnv == "" {
-		return MatchResult{Allowed: false, Reason: "step omits required deploy_env"}
-	}
-	if labels.DeployEnv == "" {
-		return MatchResult{Allowed: false, Reason: "worker declares no deploy_env"}
-	}
-	if labels.DeployEnv != req.DeployEnv {
-		return MatchResult{
-			Allowed: false,
-			Reason:  fmt.Sprintf("deploy_env mismatch: worker=%q step=%q", labels.DeployEnv, req.DeployEnv),
-		}
-	}
-	if req.Nested && !labels.Nested {
-		return MatchResult{Allowed: false, Reason: "step requires nested=true"}
-	}
-	if req.GPU != "" {
-		if req.GPU == "any" {
-			if labels.GPU == "" || labels.GPU == "none" {
-				return MatchResult{Allowed: false, Reason: "step requires a GPU worker"}
-			}
-		} else if labels.GPU != req.GPU {
-			return MatchResult{Allowed: false, Reason: fmt.Sprintf("gpu mismatch: worker=%q step=%q", labels.GPU, req.GPU)}
-		}
-	}
-	if req.MinCPU > 0 && labels.CPU < req.MinCPU {
-		return MatchResult{Allowed: false, Reason: fmt.Sprintf("insufficient cpu: have=%d need=%d", labels.CPU, req.MinCPU)}
-	}
-	if req.MinMemGiB > 0 && labels.MemGiB < req.MinMemGiB {
-		return MatchResult{Allowed: false, Reason: fmt.Sprintf("insufficient mem_gib: have=%d need=%d", labels.MemGiB, req.MinMemGiB)}
-	}
-	if req.MinDiskGiB > 0 && labels.DiskGiB < req.MinDiskGiB {
-		return MatchResult{Allowed: false, Reason: fmt.Sprintf("insufficient disk_gib: have=%d need=%d", labels.DiskGiB, req.MinDiskGiB)}
-	}
-	for k, want := range req.RequiredLabels {
-		if got, ok := labels.Extra[k]; !ok || got != want {
-			return MatchResult{Allowed: false, Reason: fmt.Sprintf("missing required label %s=%s", k, want)}
-		}
-	}
-	stickyHit := labels.Sticky && req.PreferredWorkerID != "" && labels.WorkerID == req.PreferredWorkerID
-	if req.StickyRequired && req.PreferredWorkerID != "" && labels.WorkerID != req.PreferredWorkerID {
-		return MatchResult{
-			Allowed: false,
-			Reason:  fmt.Sprintf("sticky worker required: want=%q have=%q", req.PreferredWorkerID, labels.WorkerID),
-		}
-	}
-	return MatchResult{Allowed: true, StickyHit: stickyHit}
-}
+// ErrPressureYield is returned when a step stops itself because its host's
+// pressure gate closed: the engine should reschedule the step elsewhere,
+// resuming from ResumeSnapshotRef rather than retrying it in place.
+var ErrPressureYield = errors.New("hatchet: step yielded under pressure")
 
 // RegistrationRequest is sent by worker-daemon when registering with Hatchet
 // over Pomerium downstream_mtls.
@@ -380,11 +212,23 @@ func (c *Client) Unregister(ctx context.Context, workerID string) error {
 
 // VerifyAssignment performs client-side defense-in-depth validation before
 // executing an assigned Hatchet step so a misrouted prod step can never run
-// on a dev worker (or vice versa).
+// on a dev worker (or vice versa), and a step this worker's gate or headroom
+// cannot take is never started here.
 func VerifyAssignment(labels WorkerLabels, a Assignment) (MatchResult, error) {
 	res := Match(labels, a.Requirements)
 	if !res.Allowed {
 		return res, fmt.Errorf("%w: run=%s step=%s: %s", ErrStepRefused, a.RunID, a.StepID, res.Reason)
 	}
 	return res, nil
+}
+
+// sortedKeys returns m's keys, sorted, so a refusal or a rendered label map
+// is deterministic.
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }

@@ -217,7 +217,8 @@ func TestMatchEnforcesEachCapability(t *testing.T) {
 	labels := WorkerLabels{
 		DeployEnv: "prod", WorkerID: "taichi-prod", Nested: true, GPU: "rtx-4090",
 		CPU: 28, MemGiB: 64, DiskGiB: 450, Sticky: true,
-		Extra: map[string]string{"pool": "bare-metal"},
+		PressureGateOpen: true,
+		Extra:            map[string]string{"pool": "bare-metal"},
 	}
 	cases := map[string]struct {
 		req     StepRequirements
