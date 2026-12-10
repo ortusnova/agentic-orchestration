@@ -288,9 +288,12 @@ const (
 	FlowMCP     = "mcp"
 	FlowBundles = "bundles"
 	FlowUsage   = "usage"
+	// FlowLLM is the optional OpenAI-compatible control-plane LLM gateway flow.
+	// Workflows that omit it retain legacy egress/credential behavior unchanged.
+	FlowLLM = "llm"
 )
 
-// Flows lists every flow an offer carries.
+// Flows lists every required flow an offer carries.
 var Flows = []string{FlowStdio, FlowEgress, FlowMCP, FlowBundles, FlowUsage}
 
 // Report outcomes and machine states.

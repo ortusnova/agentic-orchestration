@@ -128,9 +128,11 @@ func fakeAgent() int {
 		fmt.Fprintln(os.Stderr, "model request:", err)
 		return 4
 	}
-	if err := toolCall(); err != nil {
-		fmt.Fprintln(os.Stderr, "tool call:", err)
-		return 5
+	if os.Getenv("AGENT_SKIP_MCP") != "1" {
+		if err := toolCall(); err != nil {
+			fmt.Fprintln(os.Stderr, "tool call:", err)
+			return 5
+		}
 	}
 	fmt.Fprintln(os.Stderr, "agent: working")
 	if err := os.WriteFile("work.txt", []byte("done by the agent\n"), 0o600); err != nil {
@@ -184,6 +186,9 @@ const testPR = `{"title": "Agent work", "body": "Adds work.txt."}`
 // through the proxy, then HTTP inside the tunnel (the fake egress flow
 // answers in clear).
 func modelRequest() error {
+	if llmURL := os.Getenv(daemon.LLMURLEnv); llmURL != "" && os.Getenv("AGENT_USE_LLM_FLOW") == "1" {
+		return llmGatewayRequest(llmURL)
+	}
 	host := os.Getenv("AGENT_MODEL_HOST")
 	if host == "" {
 		host = "model.example"
@@ -239,6 +244,62 @@ func proxyFor(host string) string {
 		return ""
 	}
 	return u.String()
+}
+
+func llmGatewayRequest(llmURL string) error {
+	base := strings.TrimRight(llmURL, "/")
+	parsed, err := url.Parse(base)
+	if err != nil {
+		return err
+	}
+	if p, err := http.ProxyFromEnvironment(&http.Request{URL: parsed}); err != nil || p != nil {
+		return fmt.Errorf("%s would use proxy %v (err=%v), want direct to fixed forwarder", base, p, err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	modelsReq, _ := http.NewRequest(http.MethodGet, base+"/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer guest-dummy-key")
+	modelsReq.Header.Set("X-Api-Key", "guest-dummy-key")
+	resp, err := client.Do(modelsReq)
+	if err != nil {
+		return err
+	}
+	modelsBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(modelsBody, []byte(`"build"`)) {
+		return fmt.Errorf("GET /models: %s: %s", resp.Status, modelsBody)
+	}
+
+	chatReq, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
+		strings.NewReader(`{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set("Authorization", "Bearer guest-dummy-key")
+	chatReq.Header.Set("X-Api-Key", "guest-secret")
+	chatReq.Header.Set("Api-Key", "guest-secret")
+	chatReq.Header.Set("X-Goog-Api-Key", "guest-secret")
+	resp, err = client.Do(chatReq)
+	if err != nil {
+		return err
+	}
+	chatBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(chatBody, []byte("[DONE]")) {
+		return fmt.Errorf("POST /chat/completions: %s: %s", resp.Status, chatBody)
+	}
+
+	respReq, _ := http.NewRequest(http.MethodPost, base+"/responses", strings.NewReader(`{"model":"build","input":"hi"}`))
+	respReq.Header.Set("Content-Type", "application/json")
+	respReq.Header.Set("Authorization", "Bearer guest-dummy-key")
+	resp, err = client.Do(respReq)
+	if err != nil {
+		return err
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("POST /responses: %s: %s", resp.Status, respBody)
+	}
+	return nil
 }
 
 func toolCall() error {

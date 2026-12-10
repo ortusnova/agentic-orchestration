@@ -42,8 +42,9 @@ type Job struct {
 	TLS     *tls.Config
 }
 
-// New checks an offer's flows: each one present, with an absolute
-// http, https, ws or wss URL.
+// New checks an offer's required flows (and the optional llm flow when
+// present): each declared flow must carry an absolute http, https, ws or wss
+// URL without user information.
 func New(o *protocol.Offer, client *http.Client, tlsConfig *tls.Config) (*Job, error) {
 	j := &Job{ID: o.Job.ID, Attempt: o.Job.Attempt, Flows: map[string]Access{}, HTTP: client, TLS: tlsConfig}
 	for _, name := range protocol.Flows {
@@ -51,18 +52,42 @@ func New(o *protocol.Offer, client *http.Client, tlsConfig *tls.Config) (*Job, e
 		if !ok {
 			return nil, fmt.Errorf("flows: the offer has no %s flow", name)
 		}
-		u, err := url.Parse(fa.URL)
-		if err != nil || u.Host == "" || u.User != nil {
-			return nil, fmt.Errorf("flows: %s: %q is not an absolute URL without user information", name, fa.URL)
-		}
-		switch u.Scheme {
-		case "http", "https", "ws", "wss":
-		default:
-			return nil, fmt.Errorf("flows: %s: scheme %q is not http, https, ws or wss", name, u.Scheme)
+		u, err := parseFlowURL(name, fa.URL)
+		if err != nil {
+			return nil, err
 		}
 		j.Flows[name] = Access{URL: u, Token: fa.Token}
 	}
+	if fa, ok := o.Flows[protocol.FlowLLM]; ok {
+		u, err := parseFlowURL(protocol.FlowLLM, fa.URL)
+		if err != nil {
+			return nil, err
+		}
+		j.Flows[protocol.FlowLLM] = Access{URL: u, Token: fa.Token}
+	}
 	return j, nil
+}
+
+// HasLLM reports whether the job declares the optional llm flow.
+func (j *Job) HasLLM() bool {
+	if j == nil {
+		return false
+	}
+	_, ok := j.Flows[protocol.FlowLLM]
+	return ok
+}
+
+func parseFlowURL(name, raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return nil, fmt.Errorf("flows: %s: %q is not an absolute URL without user information", name, raw)
+	}
+	switch u.Scheme {
+	case "http", "https", "ws", "wss":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("flows: %s: scheme %q is not http, https, ws or wss", name, u.Scheme)
+	}
 }
 
 // Join returns base with path appended to its path.

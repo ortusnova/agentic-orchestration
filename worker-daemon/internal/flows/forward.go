@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -295,6 +297,151 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r, cancel := detached(r)
 	defer cancel()
 	m.rp.ServeHTTP(w, r)
+}
+
+// LLM carries the guest's OpenAI-compatible inference requests (/v1/models,
+// /v1/chat/completions, /v1/responses) to the job's llm flow upstream over
+// Pomerium downstream_mtls. Any guest dummy Authorization or API-key header,
+// cookie, and control-plane identity header is stripped, and the job's scoped
+// llm flow token is injected host-side; upstream URLs and tokens never appear
+// in error responses.
+type LLM struct {
+	Job      *Job
+	requests atomic.Int64
+	once     sync.Once
+	ok       bool
+	rp       *httputil.ReverseProxy
+}
+
+// Requests is how many gateway requests the forwarder carried.
+func (l *LLM) Requests() int64 {
+	if l == nil {
+		return 0
+	}
+	return l.requests.Load()
+}
+
+func (l *LLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.Contains(r.URL.RequestURI(), "..") {
+		writeLLMError(w, http.StatusNotFound, "invalid_request_error", "invalid_request_error", "unknown llm gateway endpoint")
+		return
+	}
+	if _, ok := llmGatewayEndpoint(r.URL.Path); !ok {
+		writeLLMError(w, http.StatusNotFound, "invalid_request_error", "invalid_request_error", "unknown llm gateway endpoint")
+		return
+	}
+	l.once.Do(func() {
+		if l.Job == nil {
+			return
+		}
+		a, has := l.Job.Flows[protocol.FlowLLM]
+		if !has || a.URL == nil {
+			return
+		}
+		base := httpScheme(a.URL)
+		tr := http.DefaultTransport
+		if l.Job.HTTP != nil && l.Job.HTTP.Transport != nil {
+			tr = l.Job.HTTP.Transport
+		}
+		l.ok = true
+		l.rp = &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				ep, _ := llmGatewayEndpoint(pr.In.URL.Path)
+				target := llmUpstreamURL(base, ep, pr.In.URL.RawQuery)
+				pr.Out.URL = target
+				pr.Out.Host = target.Host
+				stripLLMGuestHeaders(pr.Out.Header)
+				if !a.Token.Empty() {
+					pr.Out.Header.Set("Authorization", "Bearer "+a.Token.Reveal())
+				}
+				pr.Out.Header.Set(protocol.ProtocolHeader, strconv.Itoa(protocol.Version))
+				if l.Job.ID != "" {
+					pr.Out.Header.Set(protocol.JobHeader, l.Job.ID)
+				}
+			},
+			Transport:     tr,
+			FlushInterval: -1,
+			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+				// Never leak upstream URLs, hostnames, or tokens to the guest.
+				writeLLMError(w, http.StatusBadGateway, "server_error", "llm_upstream_unavailable", "the llm flow upstream is unavailable")
+			},
+		}
+	})
+	if !l.ok {
+		writeLLMError(w, http.StatusBadGateway, "server_error", "llm_not_configured", "the llm flow is not configured")
+		return
+	}
+	l.requests.Add(1)
+	r, cancel := detached(r)
+	defer cancel()
+	l.rp.ServeHTTP(w, r)
+}
+
+func llmGatewayEndpoint(path string) (string, bool) {
+	switch path {
+	case "/v1/models", "/models":
+		return "/models", true
+	case "/v1/chat/completions", "/chat/completions":
+		return "/chat/completions", true
+	case "/v1/responses", "/responses":
+		return "/responses", true
+	default:
+		return "", false
+	}
+}
+
+func llmUpstreamURL(base *url.URL, endpoint, rawQuery string) *url.URL {
+	u := *base
+	basePath := strings.TrimRight(u.Path, "/")
+	switch {
+	case strings.HasSuffix(basePath, "/v1/llm"), strings.HasSuffix(basePath, "/llm"):
+		u.Path = basePath + endpoint
+	case strings.HasSuffix(basePath, "/v1"):
+		u.Path = basePath + "/llm" + endpoint
+	default:
+		u.Path = basePath + "/v1/llm" + endpoint
+	}
+	u.RawPath = ""
+	u.RawQuery = rawQuery
+	return &u
+}
+
+func stripLLMGuestHeaders(h http.Header) {
+	for _, k := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Api-Key",
+		"Api-Key",
+		"X-Goog-Api-Key",
+		"Cookie",
+		"Forwarded",
+		"X-Forwarded-For",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+		protocol.JobHeader,
+		protocol.ProtocolHeader,
+		protocol.DefaultIdentityHeader,
+	} {
+		h.Del(k)
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-pomerium-") {
+			h.Del(k)
+		}
+	}
+}
+
+func writeLLMError(w http.ResponseWriter, status int, errType, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{
+			"message": msg,
+			"type":    errType,
+			"code":    code,
+		},
+	})
 }
 
 // Server serves one forwarder on a Unix socket, which only the job's

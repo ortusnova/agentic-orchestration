@@ -33,11 +33,14 @@ import (
 const (
 	EgressGuestPort = 47801
 	MCPGuestPort    = 47802
+	LLMGuestPort    = 47803
 )
 
-// MCPURLEnv names the variable that tells the agent where its tool
-// server is.
-const MCPURLEnv = "WORKER_MCP_URL"
+// Guest environment variables naming the local forwarders.
+const (
+	MCPURLEnv = "WORKER_MCP_URL"
+	LLMURLEnv = "WORKER_LLM_URL"
+)
 
 type job struct {
 	d     *Daemon
@@ -64,6 +67,7 @@ type job struct {
 	state   string
 	servers []*flows.Server
 	egress  *flows.Egress
+	llm     *flows.LLM
 }
 
 func (j *job) id() string   { return j.offer.Job.ID }
@@ -277,22 +281,39 @@ func failed(format string, args ...any) (string, string) {
 	return protocol.OutcomeFailed, fmt.Sprintf(format, args...)
 }
 
+func (j *job) hasLLM() bool {
+	_, ok := j.offer.Flows[protocol.FlowLLM]
+	return ok
+}
+
+func (j *job) modelRequests() int64 {
+	return j.egress.Requests() + j.llm.Requests()
+}
+
 // forwards are the job's forwarders, each a host socket in dir.
-func forwards(dir string) []machine.Forward {
-	return []machine.Forward{
+func (j *job) forwards(dir string) []machine.Forward {
+	out := []machine.Forward{
 		{Name: protocol.FlowEgress, HostSocket: filepath.Join(dir, "egress.sock"), GuestPort: EgressGuestPort},
 		{Name: protocol.FlowMCP, HostSocket: filepath.Join(dir, "mcp.sock"), GuestPort: MCPGuestPort},
 	}
+	if j.hasLLM() {
+		out = append(out, machine.Forward{Name: protocol.FlowLLM, HostSocket: filepath.Join(dir, "llm.sock"), GuestPort: LLMGuestPort})
+	}
+	return out
 }
 
-// serveForwarders serves the job's egress and mcp forwarders on their
-// host sockets in dir.
+// serveForwarders serves the job's egress, mcp, and optional llm forwarders on
+// their host sockets in dir.
 func (j *job) serveForwarders(dir string) error {
 	eg := j.flows.Flows[protocol.FlowEgress]
 	j.egress = &flows.Egress{Upstream: eg.URL, Token: eg.Token, TLS: j.d.tls, Job: j.id()}
 	mcp := &flows.MCP{Job: j.flows}
 	handlers := map[string]http.Handler{protocol.FlowEgress: j.egress, protocol.FlowMCP: mcp}
-	for _, f := range forwards(dir) {
+	if j.hasLLM() {
+		j.llm = &flows.LLM{Job: j.flows}
+		handlers[protocol.FlowLLM] = j.llm
+	}
+	for _, f := range j.forwards(dir) {
 		s, err := flows.Serve(f.HostSocket, handlers[f.Name])
 		if err != nil {
 			return err
@@ -326,7 +347,7 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 		CPUs: int(math.Ceil(r.CPU)), MemMiB: int(math.Ceil(r.MemGiB * 1024)), DiskGiB: int(math.Ceil(r.DiskGiB)),
 		Labels: map[string]string{machine.LabelJob: j.id(), "worker-daemon.attempt": strconv.Itoa(j.attempt()),
 			labelKey: labelValue},
-		Share: filepath.Join(dir, "share"), Forwards: forwards(dir),
+		Share: filepath.Join(dir, "share"), Forwards: j.forwards(dir),
 		Nested: slices.Contains(r.Capabilities, CapabilityNested), Mounts: mounts,
 	}
 	if img.LibDir != "" {
@@ -577,6 +598,9 @@ func (j *job) agentEnv(m machine.Machine) []string {
 	env = append(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy,
 		MCPURLEnv+"=http://"+m.GuestAddr(protocol.FlowMCP)+"/",
 		StepFileEnv+"="+machine.GuestShare+"/"+StepFile)
+	if j.hasLLM() {
+		env = append(env, LLMURLEnv+"=http://"+m.GuestAddr(protocol.FlowLLM)+"/v1")
+	}
 	return append(env, j.inputEnv...)
 }
 
@@ -807,7 +831,7 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 		return -1, true, nil
 	}
 	if err == nil {
-		j.log.Info("agent exited", slog.Int("status", code), slog.Int64("egress_requests", j.egress.Requests()))
+		j.log.Info("agent exited", slog.Int("status", code), slog.Int64("egress_requests", j.egress.Requests()), slog.Int64("llm_requests", j.llm.Requests()))
 	}
 	if code != 0 && stderr.Len() > 0 {
 		j.log.Info("agent standard error", slog.String("tail", tailString(stderr.String(), 2048)))
@@ -996,7 +1020,7 @@ type usageAnswer struct {
 // spend occurred, amount unknown, never zero. A run that made no model
 // request and whose amount cannot be read spent nothing: zero, measured.
 func (j *job) readUsage(ctx context.Context, m machine.Machine) (protocol.Usage, string) {
-	requests := j.egress.Requests()
+	requests := j.modelRequests()
 	unknown := func(why string) (protocol.Usage, string) {
 		if requests == 0 {
 			return protocol.Usage{Measured: true}, "no model requests; " + why
@@ -1045,7 +1069,7 @@ func (j *job) reportUsage(ctx context.Context, m machine.Machine) {
 		return
 	}
 	j.log.Info("usage reported", slog.Bool("measured", u.Measured), slog.Int64("input_tokens", u.InputTokens),
-		slog.Int64("output_tokens", u.OutputTokens), slog.Int64("model_requests", j.egress.Requests()), slog.String("why", why))
+		slog.Int64("output_tokens", u.OutputTokens), slog.Int64("model_requests", j.modelRequests()), slog.String("why", why))
 }
 
 // limited keeps the first n bytes written and drops the rest.
