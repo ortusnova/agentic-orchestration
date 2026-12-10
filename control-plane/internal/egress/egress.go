@@ -210,6 +210,14 @@ func (g *Gate) Close() {
 	if g.forge != nil {
 		g.forge.close()
 	}
+	g.directMu.Lock()
+	if g.directTr != nil {
+		g.directTr.CloseIdleConnections()
+	}
+	g.directMu.Unlock()
+	if g.client != nil {
+		g.client.CloseIdleConnections()
+	}
 }
 
 // Run unregisters, once a minute, each attempt whose GitHub tokens were

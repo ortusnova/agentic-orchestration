@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -50,7 +49,7 @@ const gatewayBreakerCooldown = 30 * time.Second
 // on its way upstream, so cp-egress never holds, stores or logs the key.
 const PlaceholderCredential = "cp-egress-placeholder" // #nosec G101 -- a placeholder, not a credential
 
-// gatewayBreakers tracks each target's per-alias circuit breaker.
+// gatewayBreakers tracks each backend's circuit breaker.
 type gatewayBreakers struct {
 	mu    sync.Mutex
 	state map[string]*gatewayBreaker
@@ -60,6 +59,7 @@ type gatewayBreakers struct {
 type gatewayBreaker struct {
 	failures  int
 	openUntil time.Time
+	probing   bool
 }
 
 func newGatewayBreakers(now func() time.Time) *gatewayBreakers {
@@ -69,13 +69,39 @@ func newGatewayBreakers(now func() time.Time) *gatewayBreakers {
 	return &gatewayBreakers{state: map[string]*gatewayBreaker{}, now: now}
 }
 
-// available reports whether key may be dialed now: closed, or open and past
-// its cooldown (the single probe).
+// available reports whether key is currently closed or ready to probe.
 func (b *gatewayBreakers) available(key string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.state[key]
-	return !ok || !b.now().Before(st.openUntil)
+	if !ok || st.openUntil.IsZero() {
+		return true
+	}
+	return !b.now().Before(st.openUntil) && !st.probing
+}
+
+// acquire checks whether key may be dialed now and reserves the single
+// in-flight half-open probe slot when the cooldown has elapsed.
+func (b *gatewayBreakers) acquire(key string) (allowed, probing bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.state[key]
+	if !ok || st.openUntil.IsZero() {
+		return true, false
+	}
+	if b.now().Before(st.openUntil) || st.probing {
+		return false, false
+	}
+	st.probing = true
+	return true, true
+}
+
+func (b *gatewayBreakers) releaseProbe(key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st, ok := b.state[key]; ok {
+		st.probing = false
+	}
 }
 
 func (b *gatewayBreakers) success(key string) {
@@ -94,6 +120,7 @@ func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 		st = &gatewayBreaker{}
 		b.state[key] = st
 	}
+	st.probing = false
 	st.failures++
 	threshold := gatewayBreakerThreshold
 	if c == FailureAuthConfigError {
@@ -105,6 +132,8 @@ func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 	st.openUntil = b.now().Add(gatewayBreakerCooldown)
 	return true
 }
+
+var errClientCanceled = errors.New("gateway client context canceled")
 
 // serveGateway serves one request of the OpenAI-compatible gateway: it admits
 // the worker by Pomerium's identity header and the introspected job token, maps
@@ -131,15 +160,19 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		slog.String("path", r.URL.Path),
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxLLMRequestBody+1))
-	_ = r.Body.Close()
-	if err != nil {
-		writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: "the request body cannot be read"})
-		return
-	}
-	if len(body) > maxLLMRequestBody {
-		writeGatewayError(w, &GatewayError{Status: http.StatusRequestEntityTooLarge, Type: "invalid_request_error", Message: "the request body exceeds the gateway's metering limit"})
-		return
+	var body []byte
+	if r.Body != nil {
+		var err error
+		body, err = io.ReadAll(io.LimitReader(r.Body, maxLLMRequestBody+1))
+		_ = r.Body.Close()
+		if err != nil {
+			writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: "the request body cannot be read"})
+			return
+		}
+		if len(body) > maxLLMRequestBody {
+			writeGatewayError(w, &GatewayError{Status: http.StatusRequestEntityTooLarge, Type: "invalid_request_error", Message: "the request body exceeds the gateway's metering limit"})
+			return
+		}
 	}
 	// Fail-closed quota & runaway watchdog check BEFORE dialing nono or any
 	// local backend, over the body exactly as the worker sent it.
@@ -390,12 +423,6 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	tried := 0
 	for _, candidate := range candidates {
 		target, be, driver := candidate.target, candidate.backend, candidate.driver
-		key := alias.Name + "\x00" + target.Backend + "\x00" + target.Model
-		if !g.breakers.available(key) {
-			g.log.Info("egress gateway skips an unhealthy target", append(attrs,
-				slog.String("alias", alias.Name), slog.String("backend", target.Backend))...)
-			continue
-		}
 		outURL, protocol, err := gatewayServiceTarget(be, driver, path)
 		if err != nil {
 			writeGatewayError(w, err)
@@ -406,32 +433,34 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 			return nil
 		}
+		key := target.Backend
+		allowed, probing := g.breakers.acquire(key)
+		if !allowed {
+			g.log.Info("egress gateway skips an unhealthy target", append(attrs,
+				slog.String("alias", alias.Name), slog.String("backend", target.Backend))...)
+			continue
+		}
 		// Every path below closes resp's body: the failover paths reap it,
 		// the served path streams it to the worker.
 		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded) //nolint:bodyclose
 		if err != nil {
+			if errors.Is(err, errClientCanceled) || r.Context().Err() != nil {
+				if probing {
+					g.breakers.releaseProbe(key)
+				}
+				g.log.Info("egress gateway request canceled by client", append(attrs,
+					slog.String("alias", alias.Name), slog.String("backend", target.Backend))...)
+				return nil
+			}
 			failure := ClassifyError(err)
 			if failure == FailureClientError {
-				// nono refused the request itself (its policy): the
-				// worker's error, not a target to fail over from.
-				nce, _ := errors.AsType[*nonoConnectError](err)
-				g.log.Info("egress gateway refused by nono", append(attrs,
+				if probing {
+					g.breakers.releaseProbe(key)
+				}
+				g.log.Info("egress gateway refused request", append(attrs,
 					slog.String("backend", target.Backend), slog.String("failure_class", string(failure)))...)
-				status := http.StatusBadGateway
-				contentType := ""
-				var errBody []byte
-				if nce != nil {
-					status = nce.status
-					contentType = nce.contentType
-					errBody = nce.body
-				}
-				if contentType != "" {
-					w.Header().Set("Content-Type", contentType)
-				}
-				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(status)
-				_, _ = w.Write(errBody)
-				return &gatewayOutcome{status: status, backend: target.Backend, protocol: protocol, authMode: gatewayAuthMode(be), billing: be.BillingMode, fallbacks: tried, errSnippet: string(errBody), failure: failure}
+				writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
+				return &gatewayOutcome{status: http.StatusBadRequest, backend: target.Backend, protocol: protocol, authMode: gatewayAuthMode(be), billing: be.BillingMode, fallbacks: tried, errSnippet: err.Error(), failure: failure}
 			}
 			lastErr = err.Error()
 			lastFailure = failure
@@ -527,65 +556,60 @@ func gatewayTargetURL(be GatewayBackend, path string) (*url.URL, error) {
 // dialGatewayTarget sends the driver-encoded body to one backend and returns
 // its response once its headers arrive. The backend's registered transport
 // decides how: through unmodified nono, with the config's non-secret headers,
-// or at its own base URL from the gate. The timeout bounds headers only.
+// or at its own base URL from the gate. The timeout bounds headers only so
+// long streaming responses are not aborted mid-stream.
 func (g *Gate) dialGatewayTarget(ctx context.Context, client *http.Request, be GatewayBackend, outURL *url.URL, body []byte) (*http.Response, error) {
 	timeout := be.Timeout
 	if timeout <= 0 {
 		timeout = DefaultGatewayTimeout
 	}
-	dctx, cancel := context.WithTimeout(ctx, timeout)
-	upstreamHost := ""
-	if be.Auth() == GatewayTransportKindNono {
-		upstreamHost = gatewayUpstreamHost(be)
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(timeout, dialCancel)
+
+	dialURL := outURL
+	if be.Auth() == GatewayTransportKindNono && be.UpstreamHost != "" {
+		copied := *outURL
+		copied.Host = be.UpstreamHost
+		dialURL = &copied
 	}
-	outReq, err := g.gatewayRequest(dctx, client, outURL, body, upstreamHost)
+	outReq, err := g.gatewayRequest(dialCtx, client, dialURL, body)
 	if err != nil {
-		cancel()
+		timer.Stop()
+		dialCancel()
 		return nil, err
 	}
 	applyGatewayHeaders(outReq, be)
 	transport, ok := gatewayTransport(g.cfg.LLMGateway.transports, be)
 	if !ok {
-		cancel()
+		timer.Stop()
+		dialCancel()
 		return nil, &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("no transport is registered for %q", be.TransportKind)}
 	}
-	resp, err := transport.RoundTrip(dctx, g, be, outReq)
+	resp, err := transport.RoundTrip(dialCtx, g, be, outReq)
+	stopped := timer.Stop()
 	if err != nil {
-		cancel()
+		dialCancel()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", errClientCanceled, ctx.Err())
+		}
 		if _, ok := errors.AsType[*nonoConnectError](err); ok {
 			return nil, err
 		}
 		if _, ok := errors.AsType[*AuthConfigError](err); ok {
 			return nil, err
 		}
-		if dctx.Err() != nil {
-			return nil, fmt.Errorf("backend %q timed out: %w", be.BaseURL, dctx.Err())
+		if !stopped {
+			return nil, fmt.Errorf("backend %q timed out: %w", be.BaseURL, context.DeadlineExceeded)
 		}
 		return nil, err
 	}
-	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	if !stopped {
+		_ = resp.Body.Close()
+		dialCancel()
+		return nil, fmt.Errorf("backend %q timed out: %w", be.BaseURL, context.DeadlineExceeded)
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: dialCancel}
 	return resp, nil
-}
-
-// gatewayUpstreamHost is the host nono's CONNECT names for a backend: its
-// declared upstream_host, else its base URL's host.
-func gatewayUpstreamHost(be GatewayBackend) string {
-	if be.UpstreamHost != "" {
-		return be.UpstreamHost
-	}
-	u, err := url.Parse(be.BaseURL)
-	if err != nil {
-		return ""
-	}
-	host := u.Host
-	if u.Port() == "" {
-		if u.Scheme == "https" {
-			host = net.JoinHostPort(u.Hostname(), "443")
-		} else {
-			host = net.JoinHostPort(u.Hostname(), "80")
-		}
-	}
-	return host
 }
 
 // applyGatewayHeaders sets the backend's declared non-secret headers on out,
@@ -612,7 +636,7 @@ func applyGatewayHeaders(out *http.Request, be GatewayBackend) {
 
 // gatewayRequest builds the upstream request from the worker's, keeping the
 // request's safe headers while stripping hop-by-hop, identity, and credential headers.
-func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, body []byte, upstreamHost string) (*http.Request, error) {
+func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, body []byte) (*http.Request, error) {
 	// The URL is a declared backend's base_url, a configuration value.
 	out, err := http.NewRequestWithContext(ctx, http.MethodPost, outURL.String(), bytes.NewReader(body)) // #nosec G704 -- a declared backend, never a worker's URL
 	if err != nil {
@@ -647,9 +671,6 @@ func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL 
 	out.Header.Set("Accept-Encoding", "identity")
 	out.Header.Set("Content-Type", "application/json")
 	out.ContentLength = int64(len(body))
-	if upstreamHost != "" {
-		out.Host = upstreamHost
-	}
 	return out, nil
 }
 

@@ -643,6 +643,10 @@ func TestGatewayRewritesAliasOnMITMPath(t *testing.T) {
 	if streamed["stream"] != true {
 		t.Errorf("streaming request lost stream=true: %s", seen[1])
 	}
+	opts, _ := streamed["stream_options"].(map[string]any)
+	if opts == nil || opts["include_usage"] != true {
+		t.Errorf("streaming request lost stream_options.include_usage=true: %s", seen[1])
+	}
 }
 
 // TestGatewayDefaultStartupUnchanged proves the gate started without

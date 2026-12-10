@@ -424,14 +424,16 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		if compatible != nil {
 			target = compatible
 		}
-		rewritten, err := g.rewriteGatewayTarget(alias, target, targetHost, bodyBytes)
+		rewritten, err := g.rewriteGatewayTarget(alias, target, targetHost, preparedBody)
 		if err != nil {
 			writeGatewayError(w, err)
 			return
 		}
-		bodyBytes = rewritten
-		preparedBody = bodyBytes
-		reqHash = hashPromptRequest(r.Method, r.URL.Path, bodyBytes)
+		preparedBody = rewritten
+		if target != nil && target.Model != "" {
+			reqModel = target.Model
+		}
+		reqHash = hashPromptRequest(r.Method, r.URL.Path, rewritten)
 	}
 
 	// Fail-closed quota & runaway watchdog check BEFORE dialing nono.
