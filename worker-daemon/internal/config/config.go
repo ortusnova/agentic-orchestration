@@ -13,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
@@ -32,11 +34,21 @@ type Config struct {
 	// the host's capacity: see [Config.Slots].
 	RunSlots int `json:"run_slots"`
 
-	// Reserve is what the daemon never declares free: memory, and CPUs.
+	// Reserve is what the daemon never declares free: memory and CPUs as
+	// fixed amounts, and optionally a share of each.
 	Reserve *Reserve `json:"reserve"`
 
-	// Floor is the disk the daemon never declares free.
+	// Floor is the disk the daemon never declares free, and its share.
 	Floor *Floor `json:"floor"`
+
+	// Pressure optionally configures how the daemon reads the kernel's
+	// pressure stalls: when to yield, how it recovers and where the
+	// swap-in watermark sits (design D2).
+	Pressure *Pressure `json:"pressure,omitempty"`
+
+	// Cgroup optionally configures the cgroup v2 slice the sandboxes
+	// run in, so they stay polite to the host's own work (design D3).
+	Cgroup *Cgroup `json:"cgroup,omitempty"`
 
 	// DiskPath is the file system whose free space is declared: where
 	// smolvm keeps its machines. Default: StateDir.
@@ -129,16 +141,125 @@ type TLS struct {
 	ServerName string `json:"server_name"`
 }
 
-// Reserve is held back from the free memory and CPUs.
+// Reserve is held back from the free memory and CPUs. MemGiB and CPU
+// are fixed amounts, what a host keeps for itself whatever its size;
+// MemPct and CPUPct are shares of its memory and CPUs. An axis's
+// reserve is the larger of the two, max(fixed, pct * total), so a small
+// host keeps its floor and a large one keeps its share.
 type Reserve struct {
 	MemGiB *float64 `json:"mem_gib"`
 	CPU    float64  `json:"cpu"`
+	// MemPct and CPUPct are percentages: 10 keeps 10%.
+	MemPct float64 `json:"mem_pct"`
+	CPUPct float64 `json:"cpu_pct"`
 }
 
-// Floor is held back from the free disk.
+// Floor is held back from the free disk: DiskGiB, a fixed amount, and
+// DiskPct, a percentage of the whole file system, whichever is larger.
 type Floor struct {
 	DiskGiB *float64 `json:"disk_gib"`
+	DiskPct float64  `json:"disk_pct"`
 }
+
+// Recommended shares of a host: what a laptop and a big host alike keep
+// for themselves with the proportional reserves. They are what the
+// operator guide's example names.
+const (
+	// DefaultReserveCPUPct keeps a tenth of the CPUs.
+	DefaultReserveCPUPct = 10.0
+	// DefaultReserveMemPct keeps a tenth of the memory.
+	DefaultReserveMemPct = 10.0
+	// DefaultFloorDiskPct keeps a twentieth of the disk.
+	DefaultFloorDiskPct = 5.0
+)
+
+// RecommendedReserves is the proportional-plus-floor reserve the
+// operator guide recommends: a tenth of the CPUs and memory, a
+// twentieth of the disk, with the fixed floors of the taichi desktop so
+// a small host keeps no less.
+func RecommendedReserves() (Reserve, Floor) {
+	mem := 16.0
+	disk := 50.0
+	return Reserve{CPU: 2, MemGiB: &mem, MemPct: DefaultReserveMemPct, CPUPct: DefaultReserveCPUPct},
+		Floor{DiskGiB: &disk, DiskPct: DefaultFloorDiskPct}
+}
+
+// Pressure is how the daemon reads the kernel's pressure stalls and
+// swap-ins: when a host is under pressure enough to yield, and when it
+// has recovered enough to take work again.
+type Pressure struct {
+	// HighPct is the PSI percentage, in any window, at which the host
+	// is under pressure enough to stop taking new work. Default:
+	// [DefaultPressureHighPct].
+	HighPct float64 `json:"high_pct"`
+	// RecoveryPct is the PSI percentage it must fall below to take work
+	// again: the hysteresis that keeps a host hovering at the
+	// watermark from flapping. Default: half of HighPct.
+	RecoveryPct float64 `json:"recovery_pct"`
+	// SwapInPagesPerSec is how many pages a second the host may swap
+	// in before it counts as thrashing. Default:
+	// [DefaultSwapInPagesPerSec].
+	SwapInPagesPerSec float64 `json:"swap_in_pages_per_sec"`
+	// YieldAfter is how long the pressure or thrashing must hold before
+	// the daemon yields a running job rather than merely declining new
+	// ones. Default: [DefaultYieldAfter].
+	YieldAfter Duration `json:"yield_after"`
+}
+
+// Defaults of the pressure block.
+const (
+	DefaultPressureHighPct   = 20.0
+	DefaultSwapInPagesPerSec = 100.0
+)
+
+// DefaultYieldAfter is how long pressure or thrashing must hold before
+// the daemon yields a running job.
+var DefaultYieldAfter = Duration{Seconds: 30}
+
+// minimumYieldAfter is the shortest yield_after the daemon accepts: a
+// shorter one would yield on a single noisy sample.
+var minimumYieldAfter = Duration{Seconds: 1}
+
+// Cgroup is the cgroup v2 slice the sandboxes run in, with the weights
+// and limits that keep them polite to the host.
+type Cgroup struct {
+	// Slice is the cgroup v2 slice, relative to /sys/fs/cgroup.
+	// Default: [DefaultCgroupSlice].
+	Slice string `json:"slice"`
+	// CPUWeight is cpu.weight: the slice's share of a contended CPU.
+	// Default: [DefaultCPUWeight].
+	CPUWeight int `json:"cpu_weight"`
+	// IOWeight is io.weight's default: its share of contended IO.
+	// Default: [DefaultIOWeight].
+	IOWeight int `json:"io_weight"`
+	// Nice is the niceness the slice's tasks run at.
+	// Default: [DefaultNice].
+	Nice int `json:"nice"`
+	// OOMScoreAdjust is how much likelier the kernel is to kill a
+	// sandbox than other work. Default: [DefaultOOMScoreAdjust].
+	OOMScoreAdjust int `json:"oom_score_adjust"`
+	// MemoryHighPct is the slice's soft memory limit, a percentage of
+	// the host's memory. Default: [DefaultMemoryHighPct].
+	MemoryHighPct float64 `json:"memory_high_pct"`
+}
+
+// Defaults of the cgroup block.
+const (
+	DefaultCgroupSlice    = "ortus-sandboxes.slice"
+	DefaultCPUWeight      = 15
+	DefaultIOWeight       = 15
+	DefaultNice           = 10
+	DefaultOOMScoreAdjust = 500
+	DefaultMemoryHighPct  = 90.0
+)
+
+// cpuWeightRange and ioWeightRange are the ranges cgroup v2 accepts.
+const (
+	minCPUWeight = 1
+	maxCPUWeight = 10000
+	minIOWeight  = 1
+	maxIOWeight  = 10000
+)
 
 // Size is a job's CPUs, memory and disk.
 type Size struct {
@@ -231,6 +352,9 @@ var (
 	machinePrefixPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	labelKeyPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 	labelValuePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	// slicePattern is a cgroup v2 slice: one or more components, each a
+	// name and ".slice", such as ortus-nova.slice/agents.slice.
+	slicePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.slice(/[A-Za-z0-9_.-]+\.slice)*$`)
 )
 
 // Label returns the machine label's key and value.
@@ -288,17 +412,17 @@ func (c *Config) normalize() error {
 	if c.RunSlots < 0 {
 		return fieldError("run_slots", "must be positive")
 	}
-	if c.Reserve == nil || c.Reserve.MemGiB == nil {
-		return fieldError("reserve.mem_gib", "is required: the memory this host keeps for itself, in GiB")
+	if err := c.Reserve.normalize(); err != nil {
+		return err
 	}
-	if *c.Reserve.MemGiB < 0 || c.Reserve.CPU < 0 {
-		return fieldError("reserve", "must not be negative")
+	if err := c.Floor.normalize(); err != nil {
+		return err
 	}
-	if c.Floor == nil || c.Floor.DiskGiB == nil {
-		return fieldError("floor.disk_gib", "is required: the disk this host keeps free, in GiB")
+	if err := c.Pressure.normalize(); err != nil {
+		return err
 	}
-	if *c.Floor.DiskGiB < 0 {
-		return fieldError("floor.disk_gib", "must not be negative")
+	if err := c.Cgroup.normalize(); err != nil {
+		return err
 	}
 	s := c.SmallestJob
 	if s.CPU < 0 || s.MemGiB < 0 || s.DiskGiB < 0 {
@@ -476,7 +600,7 @@ func (c Config) Slots(cpus, memTotalGiB float64) int {
 		return c.RunSlots
 	}
 	n, sized := math.MaxInt, false
-	for _, d := range [][2]float64{{cpus - c.Reserve.CPU, c.SmallestJob.CPU}, {memTotalGiB - c.ReserveMemGiB(), c.SmallestJob.MemGiB}} {
+	for _, d := range [][2]float64{{cpus - c.ReserveCPU(cpus), c.SmallestJob.CPU}, {memTotalGiB - c.ReserveMemFor(memTotalGiB), c.SmallestJob.MemGiB}} {
 		if d[1] <= 0 {
 			continue
 		}
@@ -489,11 +613,261 @@ func (c Config) Slots(cpus, memTotalGiB float64) int {
 	return n
 }
 
-// ReserveMemGiB is the memory reserve.
-func (c Config) ReserveMemGiB() float64 { return *c.Reserve.MemGiB }
+// ReserveMemGiB is the memory reserve a host keeps whatever its size:
+// reserve.mem_gib, or 0 when the configuration names none and keeps a
+// share instead. See [Config.ReserveMemFor] for the reserve on a host
+// of a given size.
+func (c Config) ReserveMemGiB() float64 {
+	if c.Reserve == nil || c.Reserve.MemGiB == nil {
+		return 0
+	}
+	return max(0, *c.Reserve.MemGiB)
+}
 
-// FloorDiskGiB is the disk floor.
-func (c Config) FloorDiskGiB() float64 { return *c.Floor.DiskGiB }
+// FloorDiskGiB is the fixed disk floor: floor.disk_gib, or 0 when the
+// configuration names none and keeps a share instead. See
+// [Config.FloorDiskFor] for the floor on a host of a given size.
+func (c Config) FloorDiskGiB() float64 {
+	if c.Floor == nil || c.Floor.DiskGiB == nil {
+		return 0
+	}
+	return max(0, *c.Floor.DiskGiB)
+}
+
+// ReserveCPU is the CPU reserve of a host with cpus CPUs:
+// max(reserve.cpu, reserve.cpu_pct% of them).
+func (c Config) ReserveCPU(cpus float64) float64 {
+	if c.Reserve == nil {
+		return 0
+	}
+	fixed := c.Reserve.CPU
+	return proportional(&fixed, c.Reserve.CPUPct, cpus)
+}
+
+// ReserveMemFor is the memory reserve of a host with memTotalGiB
+// memory: max(reserve.mem_gib, reserve.mem_pct% of it).
+func (c Config) ReserveMemFor(memTotalGiB float64) float64 {
+	if c.Reserve == nil {
+		return 0
+	}
+	return proportional(c.Reserve.MemGiB, c.Reserve.MemPct, memTotalGiB)
+}
+
+// FloorDiskFor is the disk floor of a host whose disk holds
+// diskTotalGiB: max(floor.disk_gib, floor.disk_pct% of it).
+func (c Config) FloorDiskFor(diskTotalGiB float64) float64 {
+	if c.Floor == nil {
+		return 0
+	}
+	return proportional(c.Floor.DiskGiB, c.Floor.DiskPct, diskTotalGiB)
+}
+
+// proportional is max(fixed, pct% of total), never negative. A pct of
+// zero keeps no share, so a fixed reserve that names none is exactly
+// itself, and a negative total is no information.
+func proportional(fixed *float64, pct, total float64) float64 {
+	f := 0.0
+	if fixed != nil {
+		f = *fixed
+	}
+	return max(0, f, pct/100*total)
+}
+
+// Duration is a length of time in the configuration, as seconds. It
+// keeps this package from importing time just to hold a number, and
+// reads in JSON as a number of seconds or a Go duration string such as
+// "30s".
+type Duration struct {
+	// Seconds is the length in seconds.
+	Seconds float64
+
+	// err is what UnmarshalJSON could not read; normalize reports it
+	// against the field the block names it in.
+	err error
+}
+
+// Nanoseconds is the length in nanoseconds, as time.Duration counts.
+func (d Duration) Nanoseconds() int64 { return int64(d.Seconds * 1e9) }
+
+// MarshalJSON writes the length in seconds.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return []byte(strconv.FormatFloat(d.Seconds, 'f', -1, 64)), nil
+}
+
+// UnmarshalJSON reads a number of seconds, or a duration string such as
+// "30s" or "1m30s".
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var secs float64
+	if err := json.Unmarshal(b, &secs); err == nil {
+		d.Seconds = secs
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		d.err = errors.New("must be seconds or a duration string such as \"30s\"")
+		return nil
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		d.err = fmt.Errorf("%q is not a duration such as \"30s\"", s)
+		return nil
+	}
+	d.Seconds = parsed.Seconds()
+	return nil
+}
+
+// normalize validates the reserve and checks the shares it names.
+// mem_gib and the fixed CPU reserve stay required and optional as
+// before, so every existing file still parses with the same figures: a
+// share is only added where the configuration names one as well.
+func (r *Reserve) normalize() error {
+	if r == nil {
+		return fieldError("reserve.mem_gib", "is required: the memory this host keeps for itself, in GiB, or a share in reserve.mem_pct")
+	}
+	if r.MemGiB == nil && r.MemPct == 0 {
+		return fieldError("reserve.mem_gib", "is required: the memory this host keeps for itself, in GiB, or a share in reserve.mem_pct")
+	}
+	if (r.MemGiB != nil && *r.MemGiB < 0) || r.CPU < 0 {
+		return fieldError("reserve", "must not be negative")
+	}
+	if err := percentInRange("reserve.mem_pct", r.MemPct); err != nil {
+		return err
+	}
+	if err := percentInRange("reserve.cpu_pct", r.CPUPct); err != nil {
+		return err
+	}
+	return nil
+}
+
+// normalize validates the disk floor and checks its share.
+func (f *Floor) normalize() error {
+	if f == nil {
+		return fieldError("floor.disk_gib", "is required: the disk this host keeps free, in GiB, or a share in floor.disk_pct")
+	}
+	if f.DiskGiB == nil && f.DiskPct == 0 {
+		return fieldError("floor.disk_gib", "is required: the disk this host keeps free, in GiB, or a share in floor.disk_pct")
+	}
+	if f.DiskGiB != nil && *f.DiskGiB < 0 {
+		return fieldError("floor.disk_gib", "must not be negative")
+	}
+	if err := percentInRange("floor.disk_pct", f.DiskPct); err != nil {
+		return err
+	}
+	return nil
+}
+
+func percentInRange(field string, pct float64) error {
+	if pct < 0 || pct > 100 {
+		return fieldError(field, "must be a percentage from 0 to 100")
+	}
+	return nil
+}
+
+// normalize validates the optional pressure block, filling its
+// defaults when it is present but partly unset. Absent, it reads as the
+// defaults without being created, so nothing changes for a file that
+// does not name it.
+func (p *Pressure) normalize() error {
+	if p == nil {
+		return nil
+	}
+	if p.YieldAfter.err != nil {
+		return fieldError("pressure.yield_after", p.YieldAfter.err.Error())
+	}
+	if err := percentInRange("pressure.high_pct", p.HighPct); err != nil {
+		return err
+	}
+	if p.HighPct == 0 {
+		p.HighPct = DefaultPressureHighPct
+	}
+	if p.RecoveryPct == 0 {
+		p.RecoveryPct = p.HighPct / 2
+	}
+	if err := percentInRange("pressure.recovery_pct", p.RecoveryPct); err != nil {
+		return err
+	}
+	if p.RecoveryPct >= p.HighPct {
+		return fieldError("pressure.recovery_pct", fmt.Sprintf("must be below pressure.high_pct (%g): that is the recovery hysteresis", p.HighPct))
+	}
+	if p.SwapInPagesPerSec == 0 {
+		p.SwapInPagesPerSec = DefaultSwapInPagesPerSec
+	}
+	if p.SwapInPagesPerSec < 0 {
+		return fieldError("pressure.swap_in_pages_per_sec", "must not be negative")
+	}
+	if p.YieldAfter == (Duration{}) {
+		p.YieldAfter = DefaultYieldAfter
+	}
+	if p.YieldAfter.Seconds < minimumYieldAfter.Seconds {
+		return fieldError("pressure.yield_after", fmt.Sprintf("must be at least %gs", minimumYieldAfter.Seconds))
+	}
+	return nil
+}
+
+// normalize validates the optional cgroup block and fills its defaults.
+func (g *Cgroup) normalize() error {
+	if g == nil {
+		return nil
+	}
+	if g.Slice == "" {
+		g.Slice = DefaultCgroupSlice
+	} else if !slicePattern.MatchString(g.Slice) {
+		return fieldError("cgroup.slice", fmt.Sprintf("must be one or more '.slice' names such as %s, got %q", DefaultCgroupSlice, g.Slice))
+	}
+	if g.CPUWeight == 0 {
+		g.CPUWeight = DefaultCPUWeight
+	}
+	if g.CPUWeight < minCPUWeight || g.CPUWeight > maxCPUWeight {
+		return fieldError("cgroup.cpu_weight", fmt.Sprintf("must be from %d to %d", minCPUWeight, maxCPUWeight))
+	}
+	if g.IOWeight == 0 {
+		g.IOWeight = DefaultIOWeight
+	}
+	if g.IOWeight < minIOWeight || g.IOWeight > maxIOWeight {
+		return fieldError("cgroup.io_weight", fmt.Sprintf("must be from %d to %d", minIOWeight, maxIOWeight))
+	}
+	if g.Nice == 0 {
+		g.Nice = DefaultNice
+	}
+	if g.Nice < -20 || g.Nice > 19 {
+		return fieldError("cgroup.nice", "must be from -20 to 19")
+	}
+	if g.OOMScoreAdjust == 0 {
+		g.OOMScoreAdjust = DefaultOOMScoreAdjust
+	}
+	if g.OOMScoreAdjust < -1000 || g.OOMScoreAdjust > 1000 {
+		return fieldError("cgroup.oom_score_adjust", "must be from -1000 to 1000")
+	}
+	if g.MemoryHighPct == 0 {
+		g.MemoryHighPct = DefaultMemoryHighPct
+	}
+	if err := percentInRange("cgroup.memory_high_pct", g.MemoryHighPct); err != nil {
+		return err
+	}
+	return nil
+}
+
+// PressureSettings is the pressure block, or its defaults when the
+// configuration names none.
+func (c Config) PressureSettings() Pressure {
+	if c.Pressure != nil {
+		return *c.Pressure
+	}
+	p := Pressure{}
+	_ = p.normalize() // only fills defaults: no error without a file
+	return p
+}
+
+// CgroupSettings is the cgroup block, or its defaults when the
+// configuration names none.
+func (c Config) CgroupSettings() Cgroup {
+	if c.Cgroup != nil {
+		return *c.Cgroup
+	}
+	g := Cgroup{}
+	_ = g.normalize()
+	return g
+}
 
 // UsageCommand returns the usage command of an agent command, or nil.
 func (c Config) UsageCommand(agentCommand string) []string {

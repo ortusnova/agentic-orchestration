@@ -164,3 +164,217 @@ func TestParseImages(t *testing.T) {
 		})
 	}
 }
+
+// Scenario: proportional-plus-floor reserves. An axis reserve is
+// max(fixed, pct * total) on the shapes the fleet runs; the default
+// shares keep a tenth of the CPUs and memory and a twentieth of the
+// disk when a host names no fixed figures or shares.
+func TestReservesProportionalPlusFloor(t *testing.T) {
+	c, err := Parse([]byte(`{"worker_id":"w","control_plane":{"url":"http://h"},
+		"reserve":{"cpu_pct":10,"mem_pct":10},"floor":{"disk_pct":5},"state_dir":"/s"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                  string
+		cpus, mem, disk       float64
+		cpu, wantMem, wantDsk float64
+	}{
+		{"4C/16G laptop, 500G disk", 4, 16, 500, 0.4, 1.6, 25},
+		{"32C/91G taichi, 2T disk", 32, 91, 2000, 3.2, 9.1, 100},
+		{"a Talos node, 16C/64G, 1T", 16, 64, 1000, 1.6, 6.4, 50},
+	} {
+		if got := c.ReserveCPU(tc.cpus); got != tc.cpu {
+			t.Errorf("%s: cpu reserve %g, want %g", tc.name, got, tc.cpu)
+		}
+		if got := c.ReserveMemFor(tc.mem); got != tc.wantMem {
+			t.Errorf("%s: mem reserve %g, want %g", tc.name, got, tc.wantMem)
+		}
+		if got := c.FloorDiskFor(tc.disk); got != tc.wantDsk {
+			t.Errorf("%s: disk floor %g, want %g", tc.name, got, tc.wantDsk)
+		}
+	}
+
+	// A floor and a share together: whichever is larger wins on each
+	// host size.
+	p, err := Parse([]byte(`{"worker_id":"w","control_plane":{"url":"http://h"},
+		"reserve":{"cpu":8,"cpu_pct":10,"mem_gib":16,"mem_pct":10},
+		"floor":{"disk_gib":50,"disk_pct":5},"state_dir":"/s"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cpus, mem, disk       float64
+		cpu, wantMem, wantDsk float64
+	}{
+		{4, 16, 500, 8, 16, 50},       // the floors win
+		{32, 91, 2000, 8, 16, 100},    // the CPU and memory floors, the disk share
+		{160, 400, 4000, 16, 40, 200}, // the shares win
+	} {
+		if got := p.ReserveCPU(tc.cpus); got != tc.cpu {
+			t.Errorf("%g CPUs: %g, want %g", tc.cpus, got, tc.cpu)
+		}
+		if got := p.ReserveMemFor(tc.mem); got != tc.wantMem {
+			t.Errorf("%g GiB: %g, want %g", tc.mem, got, tc.wantMem)
+		}
+		if got := p.FloorDiskFor(tc.disk); got != tc.wantDsk {
+			t.Errorf("%g GiB disk: %g, want %g", tc.disk, got, tc.wantDsk)
+		}
+	}
+}
+
+// A configuration written before the proportional reserves keeps
+// exactly its fixed figures: no share is added behind its back, and
+// run_slots stays capacity driven at 0.
+func TestReservesAreBackwardCompatible(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Reserve.CPUPct != 0 || c.Reserve.MemPct != 0 || c.Floor.DiskPct != 0 {
+		t.Errorf("shares invented: %+v %+v", c.Reserve, c.Floor)
+	}
+	for _, cpus := range []float64{4, 32, 160} {
+		if got := c.ReserveCPU(cpus); got != 0 {
+			t.Errorf("%g CPUs: fixed reserve %g, want 0", cpus, got)
+		}
+	}
+	if got := c.ReserveMemFor(91); got != 16 {
+		t.Errorf("memory reserve %g, want 16", got)
+	}
+	if got := c.FloorDiskFor(2000); got != 50 {
+		t.Errorf("disk floor %g, want 50", got)
+	}
+	if c.RunSlots != 0 {
+		t.Errorf("run_slots %d, want 0 (capacity driven)", c.RunSlots)
+	}
+	// Slots stay what they were: capacity driven on the host's own
+	// figures.
+	if got := c.Slots(32, 91.8); got != 1 {
+		t.Errorf("no smallest_job: %d slots, want 1", got)
+	}
+}
+
+// Scenario: the pressure block. Its recovery watermark defaults below
+// its high one, and a sustained yield defaults to 30 s.
+func TestPressureDefaultsAndHysteresis(t *testing.T) {
+	c, err := Parse([]byte(strings.Replace(minimal, `"state_dir"`, `"pressure":{"high_pct":25},"state_dir"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.PressureSettings()
+	if p.HighPct != 25 || p.RecoveryPct != 12.5 {
+		t.Errorf("watermarks: high %g recovery %g, want 25 and 12.5", p.HighPct, p.RecoveryPct)
+	}
+	if p.SwapInPagesPerSec != DefaultSwapInPagesPerSec {
+		t.Errorf("swap-in threshold %g", p.SwapInPagesPerSec)
+	}
+	if p.YieldAfter.Seconds != 30 || p.YieldAfter.Nanoseconds() != 30_000_000_000 {
+		t.Errorf("yield_after %g s, want 30", p.YieldAfter.Seconds)
+	}
+
+	// An absent block reads as the defaults without being created.
+	if c, err := Parse([]byte(minimal)); err != nil || c.Pressure != nil || c.PressureSettings().HighPct != DefaultPressureHighPct {
+		t.Errorf("absent pressure block: %+v, %v", c.Pressure, err)
+	}
+
+	// A duration string is read as well as a number of seconds.
+	d, err := Parse([]byte(strings.Replace(minimal, `"state_dir"`, `"pressure":{"yield_after":"1m30s","swap_in_pages_per_sec":5},"state_dir"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.PressureSettings().YieldAfter.Seconds; got != 90 {
+		t.Errorf(`yield_after "1m30s" = %g s, want 90`, got)
+	}
+
+	for name, tc := range map[string]struct{ block, field string }{
+		"recovery not below high":  {`{"high_pct":20,"recovery_pct":20}`, "pressure.recovery_pct"},
+		"negative high":            {`{"high_pct":-1}`, "pressure.high_pct"},
+		"high over 100":            {`{"high_pct":101}`, "pressure.high_pct"},
+		"negative swap-in":         {`{"swap_in_pages_per_sec":-1}`, "pressure.swap_in_pages_per_sec"},
+		"yield_after too short":    {`{"yield_after":0.5}`, "pressure.yield_after"},
+		"yield_after a bad string": {`{"yield_after":"soon"}`, "pressure.yield_after"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(minimal, `"state_dir"`, `"pressure":`+tc.block+`,"state_dir"`, 1)
+			if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Errorf("err = %v, want one naming %s", err, tc.field)
+			}
+		})
+	}
+}
+
+// Scenario: the cgroup block. It defaults to the ortus-sandboxes.slice
+// at low weights, a nice task, a first-to-kill sandbox and a soft
+// memory limit.
+func TestCgroupDefaultsAndValidation(t *testing.T) {
+	c, err := Parse([]byte(strings.Replace(minimal, `"state_dir"`, `"cgroup":{},"state_dir"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := c.CgroupSettings()
+	if g.Slice != "ortus-sandboxes.slice" || g.CPUWeight != 15 || g.IOWeight != 15 || g.Nice != 10 ||
+		g.OOMScoreAdjust != 500 || g.MemoryHighPct != 90 {
+		t.Errorf("cgroup defaults: %+v", g)
+	}
+	if c.Cgroup == nil {
+		t.Error("an explicit block should be filled in")
+	}
+	// Absent, it reads as the defaults without being created.
+	if plain, err := Parse([]byte(minimal)); err != nil || plain.Cgroup != nil || plain.CgroupSettings().Slice != DefaultCgroupSlice {
+		t.Errorf("absent cgroup block: %+v, %v", plain.Cgroup, err)
+	}
+
+	custom, err := Parse([]byte(strings.Replace(minimal, `"state_dir"`,
+		`"cgroup":{"slice":"ortus-nova.slice/agents.slice","cpu_weight":10,"io_weight":5,"nice":5,
+		"oom_score_adjust":800,"memory_high_pct":80},"state_dir"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := custom.CgroupSettings(); g.Slice != "ortus-nova.slice/agents.slice" || g.CPUWeight != 10 || g.Nice != 5 {
+		t.Errorf("custom cgroup: %+v", g)
+	}
+
+	for name, tc := range map[string]struct{ block, field string }{
+		"bare name":      {`{"slice":"sandboxes"}`, "cgroup.slice"},
+		"absolute":       {`{"slice":"/ortus-sandboxes.slice"}`, "cgroup.slice"},
+		"bad cpu weight": {`{"cpu_weight":20000}`, "cgroup.cpu_weight"},
+		"bad io weight":  {`{"io_weight":-1}`, "cgroup.io_weight"},
+		"bad nice":       {`{"nice":20}`, "cgroup.nice"},
+		"bad oom score":  {`{"oom_score_adjust":2000}`, "cgroup.oom_score_adjust"},
+		"bad memory pct": {`{"memory_high_pct":101}`, "cgroup.memory_high_pct"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(minimal, `"state_dir"`, `"cgroup":`+tc.block+`,"state_dir"`, 1)
+			if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Errorf("err = %v, want one naming %s", err, tc.field)
+			}
+		})
+	}
+}
+
+// The operator guide's recommended reserve is proportional-plus-floor:
+// a laptop keeps its floors, a big host its shares.
+func TestRecommendedReserves(t *testing.T) {
+	reserve, floor := RecommendedReserves()
+	c := Config{Reserve: &reserve, Floor: &floor}
+	for _, tc := range []struct {
+		name                  string
+		cpus, mem, disk       float64
+		cpu, wantMem, wantDsk float64
+	}{
+		{"4C/16G laptop", 4, 16, 500, 2, 16, 50},
+		{"32C/91G taichi, 2T disk", 32, 91, 2000, 3.2, 16, 100},
+		{"160C/400G host", 160, 400, 4000, 16, 40, 200},
+	} {
+		if got := c.ReserveCPU(tc.cpus); got != tc.cpu {
+			t.Errorf("%s: cpu %g, want %g", tc.name, got, tc.cpu)
+		}
+		if got := c.ReserveMemFor(tc.mem); got != tc.wantMem {
+			t.Errorf("%s: mem %g, want %g", tc.name, got, tc.wantMem)
+		}
+		if got := c.FloorDiskFor(tc.disk); got != tc.wantDsk {
+			t.Errorf("%s: disk %g, want %g", tc.name, got, tc.wantDsk)
+		}
+	}
+}
