@@ -1,6 +1,6 @@
-# Production worker environment template for the isolated `taichi` prod worker
-# slice dialing the Talos K8s `agent-factory` control plane (openspec
-# prod-factory-on-talos, design D5).
+# Production environment for the isolated `taichi` prod worker slice dialing
+# the Talos K8s `agent-factory` control plane (openspec prod-factory-on-talos,
+# design D5).
 #
 # Checked against deploy/environments/environment.schema.json by
 # `make -C deploy check-environments` so ports and names stay strictly disjoint
@@ -10,9 +10,10 @@
 #   - Control plane runs on Talos K8s (`homelab-estate/catalog/agent-factory/`)
 #     with Pomerium `downstream_mtls` exposed via `service_ports` NodePort 31443
 #     restricted to `sources: [mgmt, dev_hosts]`.
-#   - `taichi` runs ONLY the worker slice (`ortus-nova-prod-worker.service` when
-#     enrolled as `deploy_env: prod`), with completely separate OS directories
-#     from `dev` (`~/.local/share/ortus-nova/prod`, `~/.config/ortus-nova/prod`,
+#   - `taichi` runs ONLY the worker slice (`ortus-nova-prod-worker.service`
+#     installed via `ORTUS_NOVA_KIT_FROM_CHECKOUT=1 deploy/deploy.sh prod --this-host`),
+#     with completely separate OS directories from `dev`
+#     (`~/.local/share/ortus-nova/prod`, `~/.config/ortus-nova/prod`,
 #     `~/.local/state/ortus-nova/prod/logs`), distinct machine prefix/label
 #     (`wd-prod-` / `ortus-nova.worker=prod/taichi`), and a client certificate
 #     signed exclusively by the Talos prod Pomerium CA.

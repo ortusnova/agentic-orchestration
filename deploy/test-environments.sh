@@ -279,4 +279,26 @@ rc=0
 (( rc != 0 )) && grep -q 'STAGE0_PROFILE=worker' "$tmp/p1.out" && grep -q 'control' "$tmp/p1.out" && [[ ! -e $h/.config/systemd ]] \
   && [[ $(ls -A "$s0") == stage0.env ]] && grep -qx 'STAGE0_PROFILE=worker' "$s0/stage0.env" \
   && ok "a stage-0 profile the environment file contradicts is refused, naming both, and no unit is written" || fail "p1: exit $rc, $(cat "$tmp/p1.out")"
+# --- A worker host with pre-existing host.env reserves (prod.yml) --------
+h=$tmp/prod-taichi
+mkdir -p "$h/.local/share/ortus-nova/prod" "$h/.config/ortus-nova/prod"
+for f in egress-ca.crt cp-worker.crt cp-worker.key cp-ca.crt; do echo "$f" > "$h/.config/ortus-nova/prod/$f"; done
+echo https://talos-prod:31443 > "$h/.config/ortus-nova/prod/control-plane-url"
+printf 'ORTUS_NOVA_WORKER_RESERVE_MEM_GIB=16\nORTUS_NOVA_WORKER_SLOTS=4\n' > "$h/.local/share/ortus-nova/prod/host.env"
+rc=0
+(export HOME=$h ORTUS_NOVA_KIT_FROM_CHECKOUT=1 ORTUS_NOVA_HOST_ROOT=$tmp/nohost TESTENV_HOST=taichi
+  unset ORTUS_NOVA_ENVIRONMENTS
+  "$KIT/deploy.sh" prod --this-host) > "$h/out" 2>&1 || rc=$?
+(( rc == 0 )) && ok "taichi's prod step deploys with pre-existing host.env reserves and no KIT_ROOT" || fail "prod taichi: exit $rc, $(cat "$h/out")"
+grep -qx "ORTUS_NOVA_KIT_ROOT=$ROOT" "$h/.local/share/ortus-nova/prod/host.env" \
+  && ok "deploy.sh records ORTUS_NOVA_KIT_ROOT in a pre-existing host.env" || fail "host.env: $(cat "$h/.local/share/ortus-nova/prod/host.env")"
+[[ $(units "$h") == "ortus-nova-prod-logs-rotate.service ortus-nova-prod-logs-rotate.timer ortus-nova-prod-logs.service ortus-nova-prod-worker.service " ]] \
+  && ok "prod installs ortus-nova-prod-worker.service and its logs" || fail "prod units: $(units "$h")"
+python3 - "$h/.local/share/ortus-nova/prod/worker.json" <<'PY' && ok "prod worker.json declares prod, wd-prod-, ortus-nova.worker=prod/taichi, and honors host.env reserves" || fail "prod worker.json: $(cat "$h/.local/share/ortus-nova/prod/worker.json")"
+import json, sys
+c = json.load(open(sys.argv[1]))
+sys.exit(0 if (c["deploy_env"], c["machine_prefix"], c["machine_label"], c["run_slots"], c["reserve"]["mem_gib"]) == ("prod", "wd-prod-", "ortus-nova.worker=prod/taichi", 4, 16) else 1)
+PY
+"$daemon" check -config "$h/.local/share/ortus-nova/prod/worker.json" > "$tmp/check" 2>&1 \
+  && ok "and the worker daemon accepts prod worker.json" || fail "prod check: $(cat "$tmp/check")"
 exit $failed
