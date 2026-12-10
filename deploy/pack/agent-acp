@@ -3,17 +3,17 @@
 # dispatch rule a run was dispatched under: a rule whose name starts with
 # "claude" runs Claude Code (claude-agent-acp), anything else opencode.
 #
-# The pack's opencode.json carries NO hardcoded model provider or model ID.
-# A workflow selects any OpenAI-compatible provider at launch time via flags
-# on agent.command (or ORTUS_LLM_* env vars):
+# The pack's opencode.json carries NO hardcoded model provider, model ID, or
+# plugin. When WORKER_LLM_URL is set (provider-blind gateway mode) or an
+# OpenAI-compatible base URL is selected via flags (--base-url, --model,
+# --api-key-env, --provider) or ORTUS_LLM_* env vars, agent-acp synthesizes a
+# runtime OPENCODE_CONFIG_CONTENT pointing at that endpoint and disables remote
+# model catalog fetches (OPENCODE_DISABLE_MODELS_FETCH=1).
 #
-#   agent-acp --base-url URL --model MODEL [--api-key-env VAR] [--provider ID]
-#
-# Credentials in the VM hold only smolvm/egress placeholders; the egress proxy
-# swaps in the real secret on requests to the upstream provider. Importing the
-# placeholder into opencode's standalone store and unsetting its env var keeps
-# it out of every shell command the agent runs (smolvm refuses a session if a
-# model request carries more than one placeholder).
+# In gateway mode (WORKER_LLM_URL or loopback gateway with no API key env var),
+# zero provider credentials or provider env vars are needed in the guest: the
+# host-side worker-daemon llm forwarder strips any dummy bearer token and injects
+# the job's scoped flow token over Pomerium downstream_mtls.
 case "${SORTIE_RULE:-}" in
   claude*) agent=claude ;;
   *) agent=opencode ;;
@@ -24,6 +24,10 @@ provider=${ORTUS_LLM_PROVIDER:-llm}
 base_url=${ORTUS_LLM_BASE_URL:-}
 model=${ORTUS_LLM_MODEL:-}
 api_key_env=${ORTUS_LLM_API_KEY_ENV:-}
+explicit_base=0
+if [ -n "$base_url" ]; then
+  explicit_base=1
+fi
 
 need_val() {
   if [ $# -lt 2 ] || [ -z "$2" ]; then
@@ -36,8 +40,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --provider) need_val "$@"; provider=$2; shift 2 ;;
     --provider=*) provider=${1#*=}; shift ;;
-    --base-url) need_val "$@"; base_url=$2; shift 2 ;;
-    --base-url=*) base_url=${1#*=}; shift ;;
+    --base-url) need_val "$@"; base_url=$2; explicit_base=1; shift 2 ;;
+    --base-url=*) base_url=${1#*=}; explicit_base=1; shift ;;
     --model) need_val "$@"; model=$2; shift 2 ;;
     --model=*) model=${1#*=}; shift ;;
     --api-key-env) need_val "$@"; api_key_env=$2; shift 2 ;;
@@ -67,10 +71,22 @@ case "$agent" in
   claude) exec claude-agent-acp "$@" ;;
   *)
     umask 077
+    export OPENCODE_DISABLE_MODELS_FETCH=1
+    export OPENCODE_DISABLE_AUTOUPDATE=1
+
+    worker_gateway=0
+    if [ -z "$base_url" ] && [ -n "${WORKER_LLM_URL:-}" ]; then
+      base_url=$WORKER_LLM_URL
+      worker_gateway=1
+    fi
+
     if [ -n "$base_url" ]; then
       if [ -z "$model" ]; then
-        echo "agent-acp: --model (or ORTUS_LLM_MODEL) is required with --base-url" >&2
-        exit 1
+        if [ "$explicit_base" = 1 ]; then
+          echo "agent-acp: --model (or ORTUS_LLM_MODEL) is required with --base-url" >&2
+          exit 1
+        fi
+        model=build
       fi
       case "$provider" in
         ''|*[!a-z0-9_-]*)
@@ -79,37 +95,76 @@ case "$agent" in
       esac
       check_json_safe "--base-url" "$base_url"
       check_json_safe "--model" "$model"
+
+      is_loopback=0
+      case "$base_url" in
+        http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) is_loopback=1 ;;
+      esac
+
       if [ -z "$api_key_env" ]; then
-        if [ -n "${LLM_API_KEY:-}" ]; then
+        if [ "$worker_gateway" = 1 ]; then
+          api_key_env=
+        elif [ -n "${LLM_API_KEY:-}" ]; then
           api_key_env=LLM_API_KEY
         elif [ -n "${OPENAI_API_KEY:-}" ]; then
           api_key_env=OPENAI_API_KEY
+        elif [ "$is_loopback" = 1 ]; then
+          api_key_env=
         else
           echo "agent-acp: no API key env var found (pass --api-key-env or set LLM_API_KEY / OPENAI_API_KEY)" >&2
           exit 1
         fi
       fi
-      case "$api_key_env" in
-        [A-Za-z_]*)
-          case "$api_key_env" in
-            *[!A-Za-z0-9_]*)
-              echo "agent-acp: invalid --api-key-env '$api_key_env'" >&2
-              exit 1 ;;
-          esac ;;
-        *)
-          echo "agent-acp: invalid --api-key-env '$api_key_env'" >&2
-          exit 1 ;;
-      esac
-      eval "api_key=\${$api_key_env:-}"
-      if [ -z "$api_key" ]; then
-        echo "agent-acp: credential env var $api_key_env is unset or empty" >&2
-        exit 1
+
+      if [ -n "$api_key_env" ]; then
+        case "$api_key_env" in
+          [A-Za-z_]*)
+            case "$api_key_env" in
+              *[!A-Za-z0-9_]*)
+                echo "agent-acp: invalid --api-key-env '$api_key_env'" >&2
+                exit 1 ;;
+            esac ;;
+          *)
+            echo "agent-acp: invalid --api-key-env '$api_key_env'" >&2
+            exit 1 ;;
+        esac
+        eval "api_key=\${$api_key_env:-}"
+        if [ -z "$api_key" ]; then
+          echo "agent-acp: credential env var $api_key_env is unset or empty" >&2
+          exit 1
+        fi
+        check_json_safe "$api_key_env" "$api_key"
+        env_json=$(printf '["%s"]' "$api_key_env")
+        models_json=$(printf '"%s":{"modelID":"%s","name":"%s","capabilities":{"tools":true}}' "$model" "$model" "$model")
+        # Deep-merge a runtime OpenAI-compatible provider definition over the
+        # provider-neutral opencode.json, without placing any secret in the JSON.
+        OPENCODE_CONFIG_CONTENT=$(printf '{"model":"%s/%s","plugins":[],"providers":{"%s":{"name":"%s","env":%s,"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"%s"},"models":{%s}}}}' \
+          "$provider" "$model" "$provider" "$provider" "$env_json" "$base_url" "$models_json")
+        unset "$api_key_env"
+      else
+        # Pure provider-blind gateway mode: no real credential or API key env
+        # var exists inside the guest. Use a static non-secret dummy token that
+        # worker-daemon replaces host-side with the scoped flow token.
+        api_key="gateway-placeholder"
+        unset LLM_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY DEEPINFRA_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+        models_json=''
+        seen_models=' '
+        for m_alias in "$model" build review fast local; do
+          case "$seen_models" in
+            *" $m_alias "*) continue ;;
+          esac
+          seen_models="${seen_models}${m_alias} "
+          entry=$(printf '"%s":{"modelID":"%s","name":"%s","capabilities":{"tools":true}}' "$m_alias" "$m_alias" "$m_alias")
+          if [ -z "$models_json" ]; then
+            models_json=$entry
+          else
+            models_json="${models_json},${entry}"
+          fi
+        done
+        OPENCODE_CONFIG_CONTENT=$(printf '{"model":"%s/%s","plugins":[],"providers":{"%s":{"name":"%s","env":[],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"%s"},"models":{%s}}}}' \
+          "$provider" "$model" "$provider" "$provider" "$base_url" "$models_json")
       fi
-      check_json_safe "$api_key_env" "$api_key"
-      # Deep-merge a runtime OpenAI-compatible provider definition over the
-      # provider-neutral opencode.json, without placing any secret in the JSON.
-      OPENCODE_CONFIG_CONTENT=$(printf '{"model":"%s/%s","providers":{"%s":{"name":"%s","env":["%s"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"%s"},"models":{"%s":{"modelID":"%s","name":"%s"}}}}}' \
-        "$provider" "$model" "$provider" "$provider" "$api_key_env" "$base_url" "$model" "$model" "$model")
+
       export OPENCODE_CONFIG_CONTENT
       id="cred_000000000000stage0$provider"
       opencode auth logout --standalone "$provider" "$id" </dev/null >&2 || true
@@ -118,7 +173,7 @@ case "$agent" in
         "$id" "$provider" "$api_key" > "$cred"
       opencode auth import --standalone "$cred" >&2 || { rm -f "$cred"; exit 1; }
       rm -f "$cred"
-      unset "$api_key_env" api_key
+      unset api_key
     elif [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
       # Legacy/optional Anthropic subscription login (dev workflows).
       id=cred_000000000000stage0anthropic
@@ -135,7 +190,7 @@ case "$agent" in
         export OPENCODE_CONFIG_CONTENT
       fi
     else
-      echo "agent-acp: no model provider configured (pass --base-url and --model with an API key env var, or set CLAUDE_CODE_OAUTH_TOKEN)" >&2
+      echo "agent-acp: no model provider configured (pass --base-url and --model with an API key env var, set WORKER_LLM_URL, or set CLAUDE_CODE_OAUTH_TOKEN)" >&2
       exit 1
     fi
     export SORTIE_USAGE_FILE="$usage"

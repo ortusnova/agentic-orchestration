@@ -16,9 +16,12 @@ RUN curl -fsSLo /tmp/oc.tgz "https://github.com/anomalyco/opencode/releases/down
  && rm /tmp/oc.tgz \
  && opencode --version
 
-# Agent config carries policy only. Credentials are bound per ticket by the
-# sandbox (placeholders), never baked into an image.
+# Agent config carries policy only. Remote model catalog and auto-update
+# fetches stay disabled; model credentials and upstream URLs are never baked
+# into an image.
 COPY opencode.json /root/.config/opencode/opencode.json
 
+ENV OPENCODE_DISABLE_MODELS_FETCH=1
+ENV OPENCODE_DISABLE_AUTOUPDATE=1
 ENV SORTIE_STACK_LAYERS=base
 WORKDIR /workspace

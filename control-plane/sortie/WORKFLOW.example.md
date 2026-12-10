@@ -44,7 +44,9 @@ db_path: /var/lib/sortie/sortie.db
 
 agent:
   kind: agent-client-protocol
-  command: agent-acp
+  # Provider-blind gateway mode: agent-acp targets WORKER_LLM_URL with logical
+  # aliases (build, review, fast, local) mapped server-side by cp-egress.
+  command: agent-acp --model build
   max_turns: 20
   max_concurrent_agents: 3
   turn_timeout_ms: 3600000
@@ -65,16 +67,16 @@ environment:
     image: agent.smolmachine
     backend: smolvm
     requires: {cpu: 4, mem_gib: 8, disk_gib: 20}
-    # The machine sees only placeholders; nono, behind the egress route,
-    # holds each credential and replaces its placeholder on its hosts.
-    credentials:
-      - {name: anthropic, env: CLAUDE_CODE_OAUTH_TOKEN, hosts: [api.anthropic.com]}
+    # Provider-blind worker VMs hold zero upstream LLM URLs, provider keys, or
+    # placeholders: worker-daemon forwards WORKER_LLM_URL host-side over mTLS
+    # to the llm flow with the job's scoped token.
     flows:
       stdio: {url: "https://cp.example.org:8443/stdio"}
       egress: {url: "https://cp.example.org:8443"}
       mcp: {url: "https://cp.example.org:8443/mcp"}
       bundles: {url: "https://cp.example.org:8443/bundles"}
       usage: {url: "https://cp.example.org:8443/usage"}
+      llm: {url: "https://cp.example.org:8443/v1/llm"}
     repository:
       url: https://github.com/ortusnova/agentic-orchestration.git
       base: main
