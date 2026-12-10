@@ -425,42 +425,84 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 	return res.ConfigOptions, nil
 }
 
-// Prompt runs one session/prompt turn, streaming ordered session/update
-// notifications to onUpdate until the turn completes or ctx is cancelled.
-func (c *Client) Prompt(ctx context.Context, req PromptRequest, onUpdate UpdateHandler) (PromptResult, error) {
+// PromptOutcome is the asynchronous result returned on the channel from [Client.StartPrompt].
+type PromptOutcome struct {
+	Result PromptResult
+	Err    error
+}
+
+// StartPrompt sends one session/prompt request synchronously on stdin and
+// returns a channel that delivers the final turn outcome once all preceding
+// session/update notifications have been dispatched. Because the request is
+// already written to stdin when StartPrompt returns, a subsequent [Client.Cancel]
+// cannot race ahead of session/prompt.
+func (c *Client) StartPrompt(ctx context.Context, req PromptRequest, onUpdate UpdateHandler) (<-chan PromptOutcome, error) {
 	if req.SessionID == "" {
-		return PromptResult{}, errors.New("acpclient: sessionID is required")
+		return nil, errors.New("acpclient: sessionID is required")
 	}
 	blocks := slices.Clone(req.Prompt)
 	if len(blocks) == 0 {
 		if req.Text == "" {
-			return PromptResult{}, errors.New("acpclient: prompt text or blocks are required")
+			return nil, errors.New("acpclient: prompt text or blocks are required")
 		}
 		blocks = []ContentBlock{{Type: "text", Text: req.Text}}
 	}
 
 	if !c.promptMu.TryLock() {
-		return PromptResult{}, fmt.Errorf("%w: prompt already in progress", ErrProcess)
+		return nil, fmt.Errorf("%w: prompt already in progress", ErrProcess)
 	}
-	defer c.promptMu.Unlock()
 
 	start := time.Now()
 	c.updateMu.Lock()
 	c.activePrompt = &promptState{sessionID: req.SessionID, handler: onUpdate}
 	c.updateMu.Unlock()
-	defer func() {
+
+	clearPrompt := func() {
 		c.updateMu.Lock()
 		c.activePrompt = nil
 		c.updateMu.Unlock()
-	}()
+		c.promptMu.Unlock()
+	}
 
-	out, err := c.call(ctx, methodSessionPrompt, req.SessionID, map[string]any{
+	waitCall, err := c.startCall(ctx, methodSessionPrompt, req.SessionID, map[string]any{
 		"sessionId": req.SessionID,
 		"prompt":    blocks,
 	}, c.promptTimeout)
 	if err != nil {
+		clearPrompt()
 		c.logger.Warn("acpclient: prompt failed",
 			slog.String("session_id", req.SessionID),
+			slog.String("error_class", errorClass(err)),
+			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+		)
+		return nil, err
+	}
+
+	done := make(chan PromptOutcome, 1)
+	go func() {
+		defer clearPrompt()
+		res, perr := c.finishPrompt(ctx, req.SessionID, start, waitCall)
+		done <- PromptOutcome{Result: res, Err: perr}
+	}()
+	return done, nil
+}
+
+// Prompt runs one session/prompt turn, streaming ordered session/update
+// notifications to onUpdate until the turn completes or ctx is cancelled.
+func (c *Client) Prompt(ctx context.Context, req PromptRequest, onUpdate UpdateHandler) (PromptResult, error) {
+	done, err := c.StartPrompt(ctx, req, onUpdate)
+	if err != nil {
+		return PromptResult{}, err
+	}
+	out := <-done
+	return out.Result, out.Err
+}
+
+func (c *Client) finishPrompt(ctx context.Context, sessionID string, start time.Time, waitCall func() (rpcOutcome, error)) (PromptResult, error) {
+	out, err := waitCall()
+	if err != nil {
+		c.logger.Warn("acpclient: prompt failed",
+			slog.String("session_id", sessionID),
 			slog.String("error_class", errorClass(err)),
 			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 		)
@@ -490,7 +532,7 @@ func (c *Client) Prompt(ctx context.Context, req PromptRequest, onUpdate UpdateH
 	}
 
 	c.logger.Debug("acpclient: prompt completed",
-		slog.String("session_id", req.SessionID),
+		slog.String("session_id", sessionID),
 		slog.String("stop_reason", raw.StopReason),
 		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 	)
@@ -588,15 +630,23 @@ func (c *Client) drainUpdates() {
 }
 
 func (c *Client) call(ctx context.Context, method, promptSessionID string, params any, timeout time.Duration) (rpcOutcome, error) {
+	waitCall, err := c.startCall(ctx, method, promptSessionID, params, timeout)
+	if err != nil {
+		return rpcOutcome{}, err
+	}
+	return waitCall()
+}
+
+func (c *Client) startCall(ctx context.Context, method, promptSessionID string, params any, timeout time.Duration) (func() (rpcOutcome, error), error) {
 	callCtx := ctx
 	cancel := func() {}
 	if timeout > 0 {
 		callCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
-	defer cancel()
 
 	if err := callCtx.Err(); err != nil {
-		return rpcOutcome{}, fmt.Errorf("%w: %w", ErrProcess, err)
+		cancel()
+		return nil, fmt.Errorf("%w: %w", ErrProcess, err)
 	}
 
 	id := c.nextID.Add(1)
@@ -607,7 +657,8 @@ func (c *Client) call(ctx context.Context, method, promptSessionID string, param
 	if c.closedErr != nil {
 		err := c.closedErr
 		c.pendingMu.Unlock()
-		return rpcOutcome{}, err
+		cancel()
+		return nil, err
 	}
 	c.pending[idKey] = ch
 	c.pendingMu.Unlock()
@@ -619,9 +670,10 @@ func (c *Client) call(ctx context.Context, method, promptSessionID string, param
 		Params:  mustMarshalJSON(params),
 	}
 	if err := c.writeJSON(msg); err != nil {
+		cancel()
 		c.deletePending(idKey)
 		if c.closing.Load() {
-			return rpcOutcome{}, fmt.Errorf("%w: client closed", ErrProcess)
+			return nil, fmt.Errorf("%w: client closed", ErrProcess)
 		}
 		// If the process exited just before stdin write, wait briefly for
 		// readLoop to finish classifying stderr (e.g. ErrAuth / ErrQuotaExceeded).
@@ -629,31 +681,34 @@ func (c *Client) call(ctx context.Context, method, promptSessionID string, param
 		select {
 		case <-c.readerDone:
 			timer.Stop()
-			return rpcOutcome{}, c.transportErr()
+			return nil, c.transportErr()
 		case <-timer.C:
-			return rpcOutcome{}, fmt.Errorf("%w: write %s: %w", ErrProcess, method, err)
+			return nil, fmt.Errorf("%w: write %s: %w", ErrProcess, method, err)
 		}
 	}
 
-	select {
-	case out, ok := <-ch:
-		if !ok {
-			return rpcOutcome{}, c.transportErr()
+	return func() (rpcOutcome, error) {
+		defer cancel()
+		select {
+		case out, ok := <-ch:
+			if !ok {
+				return rpcOutcome{}, c.transportErr()
+			}
+			if out.err != nil {
+				return rpcOutcome{}, out.err
+			}
+			if out.resp.Error != nil {
+				return rpcOutcome{}, newRPCError(out.resp.Error)
+			}
+			return out, nil
+		case <-callCtx.Done():
+			c.deletePending(idKey)
+			if promptSessionID != "" {
+				_ = c.Cancel(promptSessionID)
+			}
+			return rpcOutcome{}, fmt.Errorf("%w: %w", ErrProcess, callCtx.Err())
 		}
-		if out.err != nil {
-			return rpcOutcome{}, out.err
-		}
-		if out.resp.Error != nil {
-			return rpcOutcome{}, newRPCError(out.resp.Error)
-		}
-		return out, nil
-	case <-callCtx.Done():
-		c.deletePending(idKey)
-		if promptSessionID != "" {
-			_ = c.Cancel(promptSessionID)
-		}
-		return rpcOutcome{}, fmt.Errorf("%w: %w", ErrProcess, callCtx.Err())
-	}
+	}, nil
 }
 
 func (c *Client) deletePending(idKey string) {

@@ -741,6 +741,72 @@ func TestPromptCancelSendsSessionCancel(t *testing.T) {
 	}
 }
 
+func TestStartPromptThenImmediateCancelOrder(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	recordPath := filepath.Join(tmp, "trace.json")
+	clientCtx, clientCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer clientCancel()
+
+	client, err := acpclient.Start(clientCtx, acpclient.Options{
+		Binary:    testExecutable(t),
+		StopGrace: 100 * time.Millisecond,
+		Env:       fakeEnv("hang_prompt", "ACPCLIENT_RECORD_PATH="+recordPath),
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.Initialize(clientCtx); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := client.NewSession(clientCtx, acpclient.NewSessionOptions{CWD: tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done, err := client.StartPrompt(clientCtx, acpclient.PromptRequest{
+		SessionID: sess.SessionID,
+		Text:      "cancel immediately",
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartPrompt: %v", err)
+	}
+	if err := client.Cancel(sess.SessionID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var promptIdx, cancelIdx int
+	for time.Now().Before(deadline) {
+		promptIdx, cancelIdx = -1, -1
+		raw, rerr := os.ReadFile(recordPath)
+		var tr fakeTrace
+		if rerr == nil && json.Unmarshal(raw, &tr) == nil {
+			for i, req := range tr.Requests {
+				if strings.Contains(req, `"method":"session/prompt"`) && promptIdx == -1 {
+					promptIdx = i
+				}
+				if strings.Contains(req, `"method":"session/cancel"`) && cancelIdx == -1 {
+					cancelIdx = i
+				}
+			}
+			if promptIdx >= 0 && cancelIdx >= 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if promptIdx < 0 || cancelIdx < 0 || cancelIdx <= promptIdx {
+		t.Fatalf("order mismatch: promptIdx=%d cancelIdx=%d, want cancel strictly after prompt", promptIdx, cancelIdx)
+	}
+
+	_ = client.Close()
+	<-done
+}
+
 func TestLiveAgyACPSmoke(t *testing.T) {
 	if os.Getenv("ACPCLIENT_LIVE_AGY") != "1" {
 		t.Skip("set ACPCLIENT_LIVE_AGY=1 to run live agy acp smoke test")
