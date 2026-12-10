@@ -373,51 +373,95 @@ func TestFilterEligibleFailsClosedOnCorruptAndEdgeInputs(t *testing.T) {
 		code string
 	}{
 		"missing worker_id": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.WorkerID = ""; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.WorkerID = ""
+				return l, r
+			},
 			code: "worker_id",
 		},
 		"negative cpu headroom": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.CPU = -1; r.MinCPU = 0; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.CPU = -1
+				r.MinCPU = 0
+				return l, r
+			},
 			code: "min_cpu",
 		},
 		"inf pressure": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.PSIMemAvg10 = math.Inf(1); return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.PSIMemAvg10 = math.Inf(1)
+				return l, r
+			},
 			code: "pressure_invalid",
 		},
 		"negative pressure": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.PSICPUAvg10 = -0.1; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.PSICPUAvg10 = -0.1
+				return l, r
+			},
 			code: "pressure_invalid",
 		},
 		"nan pressure with known true": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.PressureKnown = true; l.PSIIOAvg10 = math.NaN(); return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.PressureKnown = true
+				l.PSIIOAvg10 = math.NaN()
+				return l, r
+			},
 			code: "pressure_invalid",
 		},
 		"nan pressure with blank level": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.Pressure = ""; l.PSICPUAvg10 = math.NaN(); return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.Pressure = ""
+				l.PSICPUAvg10 = math.NaN()
+				return l, r
+			},
 			code: "pressure_invalid",
 		},
 		"critical psi with open gate": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.PSIMemAvg10 = PSICritical; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.PSIMemAvg10 = PSICritical
+				return l, r
+			},
 			code: "pressure_gate",
 		},
 		"nan worker gpu vram": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.GPUVRAMGiB = math.NaN(); r.GPUVRAMGiB = 16; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.GPUVRAMGiB = math.NaN()
+				r.GPUVRAMGiB = 16
+				return l, r
+			},
 			code: "gpu_vram_gib",
 		},
 		"stale gpu vram with gpu none": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.GPU = "none"; r.GPUVRAMGiB = 16; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.GPU = "none"
+				r.GPUVRAMGiB = 16
+				return l, r
+			},
 			code: "gpu_vram_gib",
 		},
 		"stale gpu arch with gpu none": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { l.GPU = "none"; r.GPUArch = "sm_89"; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				l.GPU = "none"
+				r.GPUArch = "sm_89"
+				return l, r
+			},
 			code: "gpu_arch",
 		},
 		"invalid req max below min": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { r.MinCPU = 8; r.MaxCPU = 4; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				r.MinCPU = 8
+				r.MaxCPU = 4
+				return l, r
+			},
 			code: "invalid_requires",
 		},
 		"invalid req gpu none with vram": {
-			mod:  func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) { r.GPU = "none"; r.GPUVRAMGiB = 8; return l, r },
+			mod: func(l WorkerLabels, r StepRequirements) (WorkerLabels, StepRequirements) {
+				r.GPU = "none"
+				r.GPUVRAMGiB = 8
+				return l, r
+			},
 			code: "invalid_requires",
 		},
 		"invalid req blank os": {

@@ -153,11 +153,6 @@ func cmpScore(a, b CandidateScore) int {
 	return 0
 }
 
-// better reports whether s ranks above o.
-func (s CandidateScore) better(o CandidateScore) bool {
-	return cmpScore(s, o) < 0
-}
-
 func scarcityPenalty(l WorkerLabels, req StepRequirements) int {
 	penalty := 0
 	if (l.hasGPU() || l.GPUVRAMGiB > 0) && !req.NeedsGPU() {
