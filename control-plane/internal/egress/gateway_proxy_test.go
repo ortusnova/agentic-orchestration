@@ -332,7 +332,7 @@ func TestGatewayAuthenticatesWorkerAndToken(t *testing.T) {
 		}
 
 		// A token that ended, one of another flow, and none at all.
-		for _, token := range []string{"unknown-token", env.sortie.mint("ONS-GW", "control"), ""} {
+		for _, token := range []string{"unknown-token", env.sortie.mint("ONS-GW", "control"), env.sortie.mint("ONS-GW", "mcp"), ""} {
 			var body io.Reader
 			if tc.method == http.MethodPost {
 				body = strings.NewReader(gatewayChatBody)
@@ -353,6 +353,73 @@ func TestGatewayAuthenticatesWorkerAndToken(t *testing.T) {
 	}
 	if env.nono.connects.Load() != 0 || env.nono.requests.Load() != 0 {
 		t.Fatal("nono was dialed for an unauthenticated request")
+	}
+}
+
+// TestGatewayAdmitsLLMFlowTokenAndRefusesItOnConnect proves a scoped llm flow
+// token is admitted on GET /v1/llm/models, POST /v1/llm/chat/completions, and
+// POST /v1/llm/responses, while still being refused on CONNECT tunnels.
+func TestGatewayAdmitsLLMFlowTokenAndRefusesItOnConnect(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp-1","usage":{"input_tokens":4,"output_tokens":2}}`)
+		default:
+			gatewayStreamHandler("local-build", "4", "2")(w, r)
+		}
+	}))
+	t.Cleanup(local.Close)
+
+	cfgJSON := `{
+	  "backends": {
+	    "local": {"base_url": "` + local.URL + `/v1", "transport": "direct", "allow_http": true}
+	  },
+	  "aliases": {
+	    "build": [{"backend": "local", "model": "local-build"}]
+	  }
+	}`
+	env := newGatewayEnv(t, mustParseGateway(t, cfgJSON), nil, nil)
+	llmTok := env.sortie.mintWithWorkstream("ONS-LLM", "ws-llm")
+	env.sortie.mu.Lock()
+	g := env.sortie.grants[llmTok]
+	g.Flow = GatewayFlow
+	env.sortie.grants[llmTok] = g
+	env.sortie.mu.Unlock()
+
+	getReq, _ := http.NewRequest(http.MethodGet, env.gate.URL+GatewayModelsPath, nil)
+	getReq.Header.Set("Authorization", "Bearer "+llmTok)
+	resp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s with llm token = %d, want 200", GatewayModelsPath, resp.StatusCode)
+	}
+
+	if rep := env.post(llmTok, GatewayChatPath, `{"model":"build","messages":[{"role":"user","content":"hi"}]}`); rep.Status != http.StatusOK {
+		t.Fatalf("POST %s with llm token = %d (%s), want 200", GatewayChatPath, rep.Status, rep.Body)
+	}
+	if rep := env.post(llmTok, GatewayResponsesPath, `{"model":"build","input":"hi"}`); rep.Status != http.StatusOK {
+		t.Fatalf("POST %s with llm token = %d (%s), want 200", GatewayResponsesPath, rep.Status, rep.Body)
+	}
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(env.gate.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := fmt.Fprintf(conn, "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Bearer %s\r\n\r\n", llmTok); err != nil {
+		t.Fatal(err)
+	}
+	connectResp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = connectResp.Body.Close()
+	if connectResp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("CONNECT with llm flow token = %d, want 407", connectResp.StatusCode)
 	}
 }
 

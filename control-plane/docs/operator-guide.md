@@ -306,7 +306,7 @@ API of its own at a fixed internal endpoint:
 A worker is pointed at `http://<egress gate>/v1/llm` (its OpenAI client
 then asks for `/v1/llm/chat/completions`). Each request is admitted by
 Pomerium's worker identity header and its job token, introspected by Sortie
-for the `egress` flow; without either it is refused and nothing is dialed.
+for the `llm` or `egress` flow; without either it is refused and nothing is dialed.
 The gate is configured by `-llm-gateway-config`, a JSON file of named
 backends and the logical aliases that map onto them, tried in order:
 

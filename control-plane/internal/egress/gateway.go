@@ -36,7 +36,7 @@ func writeGatewayError(w http.ResponseWriter, err error) {
 }
 
 // authenticateGateway verifies Pomerium's worker identity header and a live
-// Sortie job token admitting the egress flow before serving any /v1/llm/* route.
+// Sortie job token admitting the llm or egress flow before serving any /v1/llm/* route.
 func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (string, Grant, bool) {
 	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
 	if worker == "" {
@@ -51,7 +51,7 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (stri
 	if token == "" {
 		token = proxyToken(r)
 	}
-	grant, ok, err := g.admit(r.Context(), token)
+	grant, ok, err := g.admitGateway(r.Context(), token)
 	if err != nil {
 		unavailable(w)
 		return "", Grant{}, false
@@ -60,11 +60,11 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (stri
 		g.log.Info("egress gateway refused",
 			slog.String("worker", worker),
 			slog.String("path", r.URL.Path),
-			slog.String("reason", "no live egress token"))
+			slog.String("reason", "no live llm or egress token"))
 		writeGatewayError(w, &GatewayError{
 			Status:  http.StatusUnauthorized,
 			Type:    "invalid_request_error",
-			Message: "the job token does not admit the egress flow",
+			Message: "the job token does not admit the llm or egress flow",
 		})
 		return "", Grant{}, false
 	}
