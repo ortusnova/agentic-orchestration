@@ -1009,7 +1009,7 @@ func (j *job) setup(ctx context.Context, m machine.Machine, script string) error
 // agent again in the same workspace, where the restarted control plane
 // resumes the agent's session.
 func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (int, error) {
-	if j.offer.Run.Command == "" && !j.wantsAgyACP() && !j.wantsSandboxTunnel() {
+	if j.offer.Run.Command == "" && !j.wantsSandboxTunnel() {
 		return -1, errors.New("the run names no command")
 	}
 	var conn *stdio.Conn
@@ -1138,9 +1138,6 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 	run := j.offer.Run
 	if j.wantsSandboxTunnel() {
 		return j.runSandboxTunnelAgent(ctx, m, conn, reconnecting)
-	}
-	if j.wantsAgyACP() {
-		return j.runAgyACPAgent(ctx, m, conn)
 	}
 	stdin, stdinW := io.Pipe()
 	stdinDone := make(chan struct{})

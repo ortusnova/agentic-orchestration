@@ -430,8 +430,6 @@ func newMTLSHarness(t *testing.T, s setup) (*harness, *mockACPGateway) {
 func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 	s := defaults()
 	s.noUsage = true
-	// Explicitly zero agy_acp config on the pure-compute worker.
-	s.agyACP = nil
 	h, gw := newMTLSHarness(t, s)
 	beforeTCP := snapshotTCPListenerCount(t)
 
@@ -1070,7 +1068,6 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 // in-sandbox fallback agent (opencode via WORKER_LLM_URL) in the SAME /workspace.
 func TestSandboxTunnelTransparentInSandboxFallback(t *testing.T) {
 	s := defaults()
-	s.agyACP = nil
 	h, gw := newMTLSHarness(t, s)
 
 	key := mockGatewayKey{DispatchID: "disp-fallback-1", JobID: "ONS-7", Attempt: 1}
@@ -1371,7 +1368,6 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 	t.Run("smolvm_flag_and_mcp_forward", func(t *testing.T) {
 		s := defaults()
 		s.noUsage = true
-		s.agyACP = nil
 		h, gw := newMTLSHarness(t, s)
 
 		rewritten := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1433,7 +1429,6 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 	t.Run("k8s_sandbox_uses_config_register_url", func(t *testing.T) {
 		s := defaults()
 		s.noUsage = true
-		s.agyACP = nil
 		s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: config.BackendK8sSandbox}
 		pki := newFrontPKI(t, "taichi")
 		tlsCfg, err := cp.TLSConfig(config.TLS{
@@ -1498,6 +1493,24 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 		}
 		if len(h.backend.Machines()) != 0 {
 			t.Errorf("created %d machines for invalid --acp-gateway-url", len(h.backend.Machines()))
+		}
+	})
+
+	t.Run("deprecated_agy_acp_harness_refused_fast", func(t *testing.T) {
+		h := newHarness(t, defaults())
+		h.offerJob("ONS-10", 1, nil, func(j *fakecp.Job) {
+			j.Run.Harness = protocol.HarnessAgyACP
+			j.Run.Command = "fake-agent"
+		})
+		h.waitFor("deprecated harness refusal report", 10*time.Second, func() bool {
+			return h.fake.Count("report", "ONS-10", 1) > 0
+		})
+		reports := h.reports("ONS-10", 1)
+		if len(reports) != 1 || reports[0].Outcome != protocol.OutcomeFailed || !strings.Contains(reports[0].Reason, "control-plane-acp-gateway") {
+			t.Fatalf("reports = %+v, want refusal referencing control-plane-acp-gateway", reports)
+		}
+		if len(h.backend.Machines()) != 0 {
+			t.Errorf("created %d machines for deprecated agy-acp harness", len(h.backend.Machines()))
 		}
 	})
 }

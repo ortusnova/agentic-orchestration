@@ -28,36 +28,29 @@ func TestParseDefaults(t *testing.T) {
 	}
 }
 
-// Scenario: the agy-acp harness is opt-in in the configuration. Absent, the
-// daemon runs every job's command in its machine as before; present, it
-// fills the harness's defaults and keeps the login on the host.
-func TestParseAgyACPHarness(t *testing.T) {
-	c, err := Parse([]byte(minimal))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.AgyACP != nil {
-		t.Errorf("agy_acp = %+v, want absent by default", c.AgyACP)
-	}
-	c, err = Parse([]byte(strings.Replace(minimal, `"worker_id":"taichi"`,
-		`"worker_id":"taichi","agy_acp":{"home_dir":"/home/brian","app_data_dir":"antigravity-sortie","gemini_dir":"/home/brian/.gemini","model":"gemini-4-neon-high"}`, 1)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := c.AgyACP
-	if a == nil || a.Binary != "agy" || a.HomeDir != "/home/brian" || a.AppDataDir != "antigravity-sortie" || a.GeminiDir != "/home/brian/.gemini" || a.Model != "gemini-4-neon-high" || a.Default {
-		t.Fatalf("agy_acp = %+v", a)
-	}
-	defCfg, err := Parse([]byte(strings.Replace(minimal, `"worker_id":"taichi"`,
-		`"worker_id":"taichi","agy_acp":{"default":true,"model":"gemini-4-neon-high"}`, 1)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if defCfg.AgyACP == nil || !defCfg.AgyACP.Default || defCfg.AgyACP.Model != "gemini-4-neon-high" {
-		t.Fatalf("agy_acp default=true parsed as %+v", defCfg.AgyACP)
-	}
-	if a.PromptTimeout.Seconds != DefaultAgyACPPromptTimeout.Seconds() || a.StopGrace.Seconds != DefaultAgyACPStopGrace.Seconds() {
-		t.Errorf("agy_acp defaults: prompt_timeout %v, stop_grace %v", a.PromptTimeout, a.StopGrace)
+// Scenario: worker-side agy_acp configuration was decommissioned under
+// control-plane-acp-gateway; any presence of agy_acp fails closed with an
+// actionable migration diagnostic referencing control-plane-acp-gateway.
+func TestParseRejectsDeprecatedAgyACP(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"populated", `"agy_acp":{"home_dir":"/home/brian","model":"gemini-4-neon-high","default":true}`},
+		{"empty object", `"agy_acp":{}`},
+		{"null", `"agy_acp":null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi",`+tc.raw, 1)
+			_, err := Parse([]byte(doc))
+			if err == nil {
+				t.Fatalf("expected error rejecting deprecated agy_acp (%s)", tc.name)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "agy_acp") || !strings.Contains(msg, "control-plane-acp-gateway") || !strings.Contains(msg, "agent-factory-acp-gateway") {
+				t.Errorf("error = %q, want diagnostic naming agy_acp, control-plane-acp-gateway, and agent-factory-acp-gateway", msg)
+			}
+		})
 	}
 }
 
@@ -114,35 +107,28 @@ func TestSlotsFollowTheHost(t *testing.T) {
 
 func TestParseRefuses(t *testing.T) {
 	for name, tc := range map[string]struct{ doc, field string }{
-		"no reserve":              {`{"worker_id":"w","control_plane":{"url":"http://h"},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve.mem_gib"},
-		"no floor":                {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"state_dir":"/s"}`, "floor.disk_gib"},
-		"no url":                  {`{"worker_id":"w","reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
-		"user in url":             {`{"worker_id":"w","control_plane":{"url":"https://u:p@h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
-		"cert over http":          {`{"worker_id":"w","control_plane":{"url":"http://h","tls":{"cert_file":"/c","key_file":"/k"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
-		"cert, no key":            {`{"worker_id":"w","control_plane":{"url":"https://h","tls":{"cert_file":"/c"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
-		"negative":                {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":-1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve"},
-		"unknown field":           {`{"worker_id":"w","model_key":"x"}`, "model_key"},
-		"bad worker id":           {`{"worker_id":"a b"}`, "worker_id"},
-		"bad deploy_env":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"Dev_1"`, 1), "deploy_env"},
-		"bad prefix":              {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_prefix":"wd dev"`, 1), "machine_prefix"},
-		"label, no '='":           {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker"`, 1), "machine_label"},
-		"label, empty":            {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker="`, 1), "machine_label"},
-		"relative state":          {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
-		"hatchet no env":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
-		"hatchet rel tok":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
-		"hatchet rel rs config":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","release_steward_config":"rel.json"}`, 1), "hatchet.release_steward_config"},
-		"hatchet reserved label":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
-		"agy relative home":       {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"rel"}`, 1), "agy_acp.home_dir"},
-		"agy abs app data":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"/tmp/abs"}`, 1), "agy_acp.app_data_dir"},
-		"agy traversal app data":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"../escape"}`, 1), "agy_acp.app_data_dir"},
-		"agy dot app data":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"app_data_dir":"."}`, 1), "agy_acp.app_data_dir"},
-		"agy relative gemini dir": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"gemini_dir":"rel"}`, 1), "agy_acp.gemini_dir"},
-		"agy negative timeout":    {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"prompt_timeout":-1}`, 1), "agy_acp.prompt_timeout"},
-		"agy bad timeout string":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"prompt_timeout":"2hours"}`, 1), "agy_acp.prompt_timeout"},
-		"agy overflow stop grace": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"stop_grace":1e12}`, 1), "agy_acp.stop_grace"},
-		"hatchet reserved gate":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"pressure_gate_open":"true"}}`, 1), "hatchet.extra_labels.pressure_gate_open"},
-		"hatchet bad vram":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu_vram_gib":-1}`, 1), "hatchet.gpu_vram_gib"},
-		"hatchet gpu none vram":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu":"none","gpu_vram_gib":24}`, 1), "hatchet.gpu_vram_gib"},
+		"no reserve":             {`{"worker_id":"w","control_plane":{"url":"http://h"},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve.mem_gib"},
+		"no floor":               {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"state_dir":"/s"}`, "floor.disk_gib"},
+		"no url":                 {`{"worker_id":"w","reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
+		"user in url":            {`{"worker_id":"w","control_plane":{"url":"https://u:p@h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.url"},
+		"cert over http":         {`{"worker_id":"w","control_plane":{"url":"http://h","tls":{"cert_file":"/c","key_file":"/k"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
+		"cert, no key":           {`{"worker_id":"w","control_plane":{"url":"https://h","tls":{"cert_file":"/c"}},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "control_plane.tls"},
+		"negative":               {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":-1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve"},
+		"unknown field":          {`{"worker_id":"w","model_key":"x"}`, "model_key"},
+		"bad worker id":          {`{"worker_id":"a b"}`, "worker_id"},
+		"bad deploy_env":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"Dev_1"`, 1), "deploy_env"},
+		"bad prefix":             {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_prefix":"wd dev"`, 1), "machine_prefix"},
+		"label, no '='":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker"`, 1), "machine_label"},
+		"label, empty":           {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker="`, 1), "machine_label"},
+		"relative state":         {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
+		"hatchet no env":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
+		"hatchet rel tok":        {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
+		"hatchet rel rs config":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","release_steward_config":"rel.json"}`, 1), "hatchet.release_steward_config"},
+		"hatchet reserved label": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
+		"deprecated agy_acp":     {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"/home/brian"}`, 1), "control-plane-acp-gateway"},
+		"hatchet reserved gate":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"pressure_gate_open":"true"}}`, 1), "hatchet.extra_labels.pressure_gate_open"},
+		"hatchet bad vram":       {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu_vram_gib":-1}`, 1), "hatchet.gpu_vram_gib"},
+		"hatchet gpu none vram":  {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu":"none","gpu_vram_gib":24}`, 1), "hatchet.gpu_vram_gib"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.doc))

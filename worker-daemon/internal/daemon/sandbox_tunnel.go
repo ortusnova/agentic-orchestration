@@ -175,7 +175,7 @@ func (j *job) wantsSandboxTunnel() bool {
 	if active, _, err := hasACPGatewaySandboxFlag(run.Args); err == nil && active {
 		return true
 	}
-	if !j.wantsAgyACP() && j.flows != nil {
+	if j.flows != nil {
 		if _, _, ok := j.flows.SandboxFlow(""); ok {
 			return true
 		}
