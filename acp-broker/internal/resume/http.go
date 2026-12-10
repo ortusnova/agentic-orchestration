@@ -30,12 +30,6 @@ const (
 
 	// maxMultipartParts bounds the parts of one multipart snapshot response.
 	maxMultipartParts = 16
-
-	// maxMultipartBodyBytes bounds the total multipart response body.
-	maxMultipartBodyBytes = 2*maxSnapshotBytes + 4*maxMetadataBytes
-
-	// maxJSONBodyBytes bounds a base64-encoded JSON snapshot response.
-	maxJSONBodyBytes = (2*maxSnapshotBytes*4)/3 + 4*maxMetadataBytes
 )
 
 // ErrStatus is returned when the HTTP snapshot endpoint answers with a
