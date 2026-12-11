@@ -152,10 +152,11 @@ class FakeControlPlane:
                 goal["status_reason"] = parsed_body.get("reason", "")
                 return httpx.Response(200, json={"goal": goal})
 
-        # Inbox
-        if path == "/api/ao/inbox" and method == "GET":
+        # Inbox (unified /api/v1/inbox and legacy /api/ao/inbox)
+        if path in ("/api/v1/inbox", "/api/ao/inbox") and method == "GET":
             items = list(self.inbox)
             kind_f = request.url.params.get("kind")
+            cat_f = request.url.params.get("category")
             sev_f = request.url.params.get("severity")
             proj_f = request.url.params.get("project")
             inc = request.url.params.get("include_resolved") == "true"
@@ -163,6 +164,8 @@ class FakeControlPlane:
                 items = [i for i in items if i.get("status", "pending") == "pending"]
             if kind_f:
                 items = [i for i in items if i["kind"] == kind_f]
+            if cat_f:
+                items = [i for i in items if i.get("category", "runtime") == cat_f]
             if sev_f:
                 items = [i for i in items if i["severity"] == sev_f]
             if proj_f:
@@ -932,12 +935,35 @@ async def test_end_to_end_scenario_goal_inbox_approve_attach_and_escalation(stor
         assert json.loads(out.getvalue())["priority"] == 1
         assert len(webhook_posts) == 3
 
-        # 2. Review ranked inbox
+        # 2. Review unified ranked inbox (runtime + projected backlog)
         out, err = io.StringIO(), io.StringIO()
         rc = await run_async(["inbox", "--json"], env=cli_env, transport=asgi_transport, stdout=out, stderr=err)
         assert rc == EXIT_OK
         ranked_ids = [item["id"] for item in json.loads(out.getvalue())["items"]]
-        assert ranked_ids == ["inc-e2e", "promo-prod", "arch-e2e", "promo-stg"]
+        assert ranked_ids == [
+            "inc-e2e",
+            "promo-prod",
+            "backlog:store:draft-batch:accounts",
+            "arch-e2e",
+            "promo-stg",
+        ]
+
+        # Runtime-only filter isolates runtime execution items
+        out, err = io.StringIO(), io.StringIO()
+        rc = await run_async(
+            ["inbox", "--category", "runtime", "--json"],
+            env=cli_env,
+            transport=asgi_transport,
+            stdout=out,
+            stderr=err,
+        )
+        assert rc == EXIT_OK
+        assert [item["id"] for item in json.loads(out.getvalue())["items"]] == [
+            "inc-e2e",
+            "promo-prod",
+            "arch-e2e",
+            "promo-stg",
+        ]
 
         # 3. Approve runtime HITL promotion gate (audited)
         out, err = io.StringIO(), io.StringIO()

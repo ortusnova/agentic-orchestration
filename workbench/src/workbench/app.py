@@ -18,11 +18,14 @@ from .ao_routes import ao_router
 from .ao_store import AoStore
 from .auth import PLANNER, Sessions
 from .auth_routes import auth_router, make_checks
+from .backlog_projection import sync_backlog_attention
 from .config import Config
 from .delivery import GitHubClient
 from .egress import EgressClient
 from .egress_routes import egress_router
 from .escalations import EscalationEmitter, build_backend
+from .execution_store import ExecutionStore
+from .forge_sync import ForgeSyncService
 from .hub import sse
 from .notification_routes import notification_router
 from .notifications import HostTokens, redact_access_log
@@ -35,6 +38,7 @@ from .session_routes import session_router
 from .story_routes import story_router
 from .supervisor_routes import supervisor_router
 from .sync import sync_router
+from .v1_routes import v1_router
 from .worker_routes import worker_router
 
 # A change name, as the planning schemas define it; it also keeps the path inside the store.
@@ -67,7 +71,12 @@ def create_app(config: Config, **services) -> FastAPI:
         channel = Channel(config.notify_kind, config.notify_secret, config.notify_chat_id)
     clock = services.get("clock") or time.time
     alerts = Alerts(channel, config.public_url, config.home / "alerts.json", clock=clock) if channel else None
-    ao_store = services.get("ao_store") or AoStore(config.home / "ao.db", clock=clock)
+    execution_store = services.get("execution_store") or ExecutionStore(
+        config.database_url,
+        fallback_path=config.home / "execution.db",
+        clock=clock,
+    )
+    ao_store = services.get("ao_store") or AoStore(execution_store=execution_store, clock=clock)
     escalation_emitter = services.get("escalation_emitter")
     if escalation_emitter is None and config.escalation_kind:
         backend = build_backend(
@@ -84,16 +93,73 @@ def create_app(config: Config, **services) -> FastAPI:
             clock=clock,
         )
     registry = Registry(config.home / "workbench.db")
-    projects = ProjectManager(config, registry, sortie, services.get("sessions"), services.get("validate"),
-                              broker_transport=services.get("broker_transport"), github=github, peers=peers, alerts=alerts,
-                              clock=clock)
+    projects = ProjectManager(
+        config,
+        registry,
+        sortie,
+        services.get("sessions"),
+        services.get("validate"),
+        broker_transport=services.get("broker_transport"),
+        github=github,
+        peers=peers,
+        alerts=alerts,
+        clock=clock,
+        delivered_keys=lambda slug: execution_store.delivered_plan_keys(project=slug),
+    )
+
+    def _delivered_by_map() -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        for rt in list(projects.runtimes.values()):
+            for key, meta in (rt.plan.stories or {}).items():
+                for ref in meta.get("delivered_by") or []:
+                    out.setdefault(ref, set()).add(key)
+        return out
+
+    def _project_for_plan_key(plan_key: str, _repository: str) -> str:
+        for slug, rt in list(projects.runtimes.items()):
+            if plan_key in (rt.plan.stories or {}):
+                return slug
+        return ""
+
+    def _on_deliveries_changed(_keys: set[str]) -> None:
+        for rt in list(projects.runtimes.values()):
+            rt.signed_facts.invalidate()
+            rt.plan.refresh()
+        sync_backlog_attention(projects, execution_store)
+
+    forge_sync = services.get("forge_sync") or ForgeSyncService(
+        execution_store,
+        config=config,
+        forge=services.get("forge"),
+        delivered_by_provider=_delivered_by_map,
+        project_for_plan_key=_project_for_plan_key,
+        on_deliveries_changed=_on_deliveries_changed,
+        clock=clock,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await projects.start()
+        await asyncio.to_thread(sync_backlog_attention, projects, execution_store)
+        forge_stop = asyncio.Event()
+        forge_task: asyncio.Task | None = None
+        should_poll_forge = (
+            config.forge_poll_seconds > 0
+            and bool(forge_sync.configured_repositories())
+            and (
+                services.get("forge") is not None
+                or bool(config.forge_url or config.forge_token or config.github_token)
+            )
+        )
+        if should_poll_forge:
+            forge_task = asyncio.create_task(forge_sync.poll_loop(config.forge_poll_seconds, forge_stop))
         try:
             yield
         finally:
+            if forge_task is not None:
+                forge_stop.set()
+                forge_task.cancel()
+                await asyncio.gather(forge_task, return_exceptions=True)
             await projects.stop()
             await sortie.aclose()
             for peer in peers.values():
@@ -108,12 +174,15 @@ def create_app(config: Config, **services) -> FastAPI:
             if app.state.oidc is not None:
                 await app.state.oidc.aclose()
             ao_store.close()
+            execution_store.close()
             registry.close()
 
     app = FastAPI(title="plan workbench", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.projects = projects
     app.state.sortie = sortie
     app.state.egress = egress
+    app.state.execution_store = execution_store
+    app.state.forge_sync = forge_sync
     app.state.ao_store = ao_store
     app.state.escalation_emitter = escalation_emitter
     sessions = Sessions(config.secret_key, config.session_max_age)
@@ -197,6 +266,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(worker_router(projects, require_role))
     app.include_router(egress_router(projects, egress, require_role))
     app.include_router(ao_router(projects, ao_store, require_role, escalation_emitter=escalation_emitter))
+    app.include_router(v1_router(projects, execution_store, forge_sync, require_role, escalation_emitter=escalation_emitter))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.
     redact_access_log()
     app.include_router(notification_router(projects, registry, HostTokens(config.notify_tokens_dir), require_operator, clock))
