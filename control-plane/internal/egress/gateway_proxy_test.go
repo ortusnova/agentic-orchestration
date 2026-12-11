@@ -592,11 +592,11 @@ func TestGatewayFallbackAttributesTelemetry(t *testing.T) {
 
 	_, snap := env.getUsage(t)
 	// 200k input at $1000/MTok + 100k output at $2000/MTok = $200 + $200.
-	if got := snap.Jobs["ONS-FB"].CostUSD; math.Abs(got-400.0) > 1e-6 {
-		t.Fatalf("job cost = %f, want 400 (the fallback model's price), job %+v", got, snap.Jobs["ONS-FB"])
+	if got := snap.Jobs["ONS-FB"].CostUSD; got == nil || math.Abs(*got-400.0) > 1e-6 {
+		t.Fatalf("job cost = %v, want 400 (the fallback model's price), job %+v", got, snap.Jobs["ONS-FB"])
 	}
-	if got := snap.Workstreams["ws-fb"].CostUSD; math.Abs(got-400.0) > 1e-6 {
-		t.Fatalf("workstream cost = %f, want 400", got)
+	if got := snap.Workstreams["ws-fb"].CostUSD; got == nil || math.Abs(*got-400.0) > 1e-6 {
+		t.Fatalf("workstream cost = %v, want 400", got)
 	}
 
 	mu.Lock()
@@ -1232,8 +1232,8 @@ func TestGatewayResponseModelIsTheServingTarget(t *testing.T) {
 	// 1000 input + 1000 output at $10/MTok each: $0.02, at the declared
 	// target's price, not the echoed model's $2.
 	_, snap := env.getUsage(t)
-	if got := snap.Jobs["ONS-E"].CostUSD; math.Abs(got-0.02) > 1e-9 {
-		t.Fatalf("job cost = %f, want 0.02 at the serving target's model", got)
+	if got := snap.Jobs["ONS-E"].CostUSD; got == nil || math.Abs(*got-0.02) > 1e-9 {
+		t.Fatalf("job cost = %v, want 0.02 at the serving target's model", got)
 	}
 	mu.Lock()
 	all := strings.Join(exported, "\n")

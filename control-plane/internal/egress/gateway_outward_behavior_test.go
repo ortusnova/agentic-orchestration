@@ -193,8 +193,11 @@ func TestOutwardACPBridgeServesStreamedWithoutTools(t *testing.T) {
 
 	_, snap := env.getUsage(t)
 	job := snap.Jobs["ONS-ACP"]
-	if job.CostUSD != 0 {
-		t.Fatalf("subscription job cost = %f, want $0.00 marginal USD", job.CostUSD)
+	if job.CostUSD != nil {
+		t.Fatalf("subscription job cost = %v, want nil (omitted, never fake $0.0000)", *job.CostUSD)
+	}
+	if job.BillingMode != BillingSubscription {
+		t.Fatalf("subscription job billing_mode = %q, want subscription", job.BillingMode)
 	}
 	if job.TotalTokens <= 0 {
 		t.Fatalf("subscription job tokens = %d, want the conservative estimate counted", job.TotalTokens)
@@ -203,6 +206,9 @@ func TestOutwardACPBridgeServesStreamedWithoutTools(t *testing.T) {
 	env.g.Close()
 	if !collected.hasOneWith("llm.gateway.provider_protocol", "acp-bridge", "llm.gateway.auth_mode", "acp-endpoint", "llm.gateway.billing_mode", "subscription") {
 		t.Fatalf("OTLP export lacks the outward provider's attributes:\n%s", collected.all())
+	}
+	if strings.Contains(collected.all(), "egress.llm.cost.usd") {
+		t.Fatalf("subscription OTLP export must omit egress.llm.cost.usd:\n%s", collected.all())
 	}
 	if !strings.Contains(collected.all(), "egress.llm.usage.estimated") {
 		t.Fatalf("OTLP export lacks the estimation warning metric:\n%s", collected.all())
@@ -247,16 +253,16 @@ func TestOutwardSubscriptionQuotaFailsOverToMetered(t *testing.T) {
 
 	_, snap := env.getUsage(t)
 	// 400k input + 100k output at $1000/MTok: $500 for the first request,
-	// the metered fallback's own price, twice.
-	if got := snap.Jobs["ONS-SUB"].CostUSD; math.Abs(got-1000.0) > 1e-6 {
-		t.Fatalf("job cost = %f, want 1000 at the metered serving target's price", got)
+	// the api fallback's own price, twice.
+	if got := snap.Jobs["ONS-SUB"].CostUSD; got == nil || math.Abs(*got-1000.0) > 1e-6 {
+		t.Fatalf("job cost = %v, want 1000 at the api serving target's price", got)
 	}
 	if got := snap.Jobs["ONS-SUB"].TotalTokens; got != 2*500000 {
 		t.Fatalf("job tokens = %d, want both requests' 1000000", got)
 	}
 
 	env.g.Close()
-	if !collected.hasOneWith("llm.gateway.provider_protocol", "openai-chat", "llm.gateway.auth_mode", "nono", "llm.gateway.billing_mode", "metered", "llm.gateway.fallback_count") {
+	if !collected.hasOneWith("llm.gateway.provider_protocol", "openai-chat", "llm.gateway.auth_mode", "nono", "llm.gateway.billing_mode", "api", "llm.gateway.fallback_count") {
 		t.Fatalf("OTLP export lacks the serving target's outward attributes:\n%s", collected.all())
 	}
 	if strings.Contains(collected.all(), "acp-bridge") {
@@ -414,8 +420,8 @@ func TestOutwardNonoOAuthServesSubscription(t *testing.T) {
 		t.Fatalf("nono saw %q, want only the placeholder", seen)
 	}
 	_, snap := env.getUsage(t)
-	if got := snap.Jobs["ONS-OAUTH2"].CostUSD; got != 0 {
-		t.Fatalf("subscription cost = %f, want $0.00", got)
+	if got := snap.Jobs["ONS-OAUTH2"].CostUSD; got != nil {
+		t.Fatalf("subscription cost = %v, want nil", *got)
 	}
 	if got := snap.Jobs["ONS-OAUTH2"].TotalTokens; got != 50000 {
 		t.Fatalf("subscription tokens = %d, want the reported 50000", got)
@@ -423,6 +429,9 @@ func TestOutwardNonoOAuthServesSubscription(t *testing.T) {
 	env.g.Close()
 	if !collected.hasOneWith("llm.gateway.provider_protocol", "openai-chat", "llm.gateway.auth_mode", "nono-oauth", "llm.gateway.billing_mode", "subscription") {
 		t.Fatalf("OTLP export lacks the nono-oauth provider's attributes:\n%s", collected.all())
+	}
+	if strings.Contains(collected.all(), "egress.llm.cost.usd") {
+		t.Fatalf("subscription OTLP export must omit egress.llm.cost.usd:\n%s", collected.all())
 	}
 	for _, leak := range []string{"sk-real-provider-key", "oauth.llm.internal"} {
 		if strings.Contains(collected.all(), leak) || strings.Contains(env.log.String(), leak) {
@@ -482,8 +491,8 @@ func TestOutwardSubscriptionTokenQuotaStillEnforced(t *testing.T) {
 		t.Fatalf("first status = %d, body %s", first.Status, first.Body)
 	}
 	_, snap := env.getUsage(t)
-	if got := snap.Jobs["ONS-TOKENS"]; got.CostUSD != 0 || got.TotalTokens < 10 {
-		t.Fatalf("job = %+v, want $0.00 with the estimate counted", got)
+	if got := snap.Jobs["ONS-TOKENS"]; got.CostUSD != nil || got.TotalTokens < 10 {
+		t.Fatalf("job = %+v, want nil CostUSD with the estimate counted", got)
 	}
 	second := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"again"}]}`)
 	if second.Status != http.StatusTooManyRequests || second.Header.Get(StopReasonHeader) != StopReasonQuotaExceeded {
@@ -576,7 +585,7 @@ func TestOutwardMeteredDefaultTagsTelemetry(t *testing.T) {
 		t.Fatalf("status = %d, body %s", reply.Status, reply.Body)
 	}
 	env.g.Close()
-	if !collected.hasOneWith("llm.gateway.provider_protocol", "openai-chat", "llm.gateway.auth_mode", "nono", "llm.gateway.billing_mode", "metered") {
+	if !collected.hasOneWith("llm.gateway.provider_protocol", "openai-chat", "llm.gateway.auth_mode", "nono", "llm.gateway.billing_mode", "api") {
 		t.Fatalf("OTLP export lacks a default backend's outward attributes:\n%s", collected.all())
 	}
 	if strings.Contains(collected.all(), "egress.llm.usage.estimated") {
@@ -628,25 +637,28 @@ func TestOutwardFailureClasses(t *testing.T) {
 }
 
 // TestOutwardUsageReportCost proves the billing modes' pricing: local and
-// subscription are $0.00 marginal USD, metered follows the pricing table, and
-// a mode is normalized to metered.
+// subscription return nil CostUSD (never fake $0.0000), api (and legacy
+// metered) follows the pricing table, and unknown/empty modes normalize to api.
 func TestOutwardUsageReportCost(t *testing.T) {
 	pricing := &PricingConfig{Default: ModelPrice{InputPerMTok: 1_000_000, OutputPerMTok: 0}}
 	usage := UsageTokens{InputTokens: 2}
-	if got := (UsageReport{Usage: usage, Billing: BillingSubscription}).CostUSD(pricing, "m"); got != 0 {
-		t.Fatalf("subscription cost = %f, want 0", got)
+	if got := (UsageReport{Usage: usage, Billing: BillingSubscription}).CostUSD(pricing, "m"); got != nil {
+		t.Fatalf("subscription cost = %v, want nil", *got)
 	}
-	if got := (UsageReport{Usage: usage, Billing: BillingLocal}).CostUSD(pricing, "m"); got != 0 {
-		t.Fatalf("local cost = %f, want 0", got)
+	if got := (UsageReport{Usage: usage, Billing: BillingLocal}).CostUSD(pricing, "m"); got != nil {
+		t.Fatalf("local cost = %v, want nil", *got)
 	}
-	if got := (UsageReport{Usage: usage, Billing: BillingMetered}).CostUSD(pricing, "m"); math.Abs(got-2) > 1e-9 {
-		t.Fatalf("metered cost = %f, want 2", got)
+	if got := (UsageReport{Usage: usage, Billing: BillingAPI}).CostUSD(pricing, "m"); got == nil || math.Abs(*got-2) > 1e-9 {
+		t.Fatalf("api cost = %v, want 2", got)
 	}
-	if got := (UsageReport{Usage: usage}).CostUSD(pricing, "m"); math.Abs(got-2) > 1e-9 {
-		t.Fatalf("an empty mode's cost = %f, want metered", got)
+	if got := (UsageReport{Usage: usage, Billing: BillingMetered}).CostUSD(pricing, "m"); got == nil || math.Abs(*got-2) > 1e-9 {
+		t.Fatalf("legacy metered cost = %v, want 2", got)
 	}
-	if GatewayBillingMode("").Normalize() != BillingMetered || GatewayBillingMode("bogus").Normalize() != BillingMetered {
-		t.Error("an unknown billing mode must normalize to metered")
+	if got := (UsageReport{Usage: usage}).CostUSD(pricing, "m"); got == nil || math.Abs(*got-2) > 1e-9 {
+		t.Fatalf("an empty mode's cost = %v, want api", got)
+	}
+	if GatewayBillingMode("").Normalize() != BillingAPI || GatewayBillingMode("metered").Normalize() != BillingAPI || GatewayBillingMode("bogus").Normalize() != BillingAPI {
+		t.Error("empty, legacy metered, and unknown billing modes must normalize to api")
 	}
 }
 
@@ -767,8 +779,8 @@ func TestOutwardStreamOptionsInjectedOnlyWhenSupported(t *testing.T) {
 		t.Fatal("gateway injected stream_options into a backend with supports_stream_options: false")
 	}
 	_, snap := env.getUsage(t)
-	if got := snap.Jobs["ONS-SOPT"]; got.CostUSD != 0 || got.TotalTokens < 20 {
-		t.Fatalf("local streaming estimate = %+v, want $0.00 and request+response token estimate >= 20", got)
+	if got := snap.Jobs["ONS-SOPT"]; got.CostUSD != nil || got.TotalTokens < 20 {
+		t.Fatalf("local streaming estimate = %+v, want nil CostUSD and request+response token estimate >= 20", got)
 	}
 
 	cloudReply := env.post(tok, GatewayChatPath, `{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`)

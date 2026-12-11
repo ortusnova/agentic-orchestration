@@ -80,9 +80,18 @@ type GatewayBackend struct {
 	// TransportKind is the auth/transport strategy, of which Transport is
 	// the Story 2 spelling.
 	TransportKind GatewayTransportKind
-	// BillingMode is how its usage is priced: metered (the default), local
-	// or subscription.
+	// BillingMode is how its usage is priced: api (the default, accepting
+	// legacy "metered" normalized to "api"), local or subscription.
 	BillingMode GatewayBillingMode
+	// SubscriptionWindow optionally configures the rolling token accounting
+	// window duration for subscription-billed backends (e.g., 5h).
+	SubscriptionWindow time.Duration
+	// EstimatedWindowTokens optionally seeds an expected per-window token
+	// capacity hint for subscription-billed backends.
+	EstimatedWindowTokens int64
+	// Account optionally labels the non-secret provider account (e.g. "work"
+	// or "primary") for per-(provider, account, model) token windows.
+	Account string
 	// DeclaredCapabilities are the capabilities the config declares; any it
 	// omits keep the driver's default.
 	DeclaredCapabilities declaresCapabilities
@@ -140,21 +149,26 @@ type GatewayAlias struct {
 	Targets []GatewayTarget
 }
 
+type gatewayBackendFileEntry struct {
+	BaseURL               string               `json:"base_url"`
+	Protocol              string               `json:"protocol"`
+	Transport             string               `json:"transport"`
+	Auth                  string               `json:"auth"`
+	BillingMode           string               `json:"billing_mode"`
+	SubscriptionWindow    string               `json:"subscription_window"`
+	EstimatedWindowTokens int64                `json:"estimated_window_tokens"`
+	Account               string               `json:"account"`
+	Capabilities          declaresCapabilities `json:"capabilities"`
+	UpstreamHost          string               `json:"upstream_host"`
+	Headers               map[string]string    `json:"headers"`
+	Timeout               string               `json:"timeout"`
+	AllowHTTP             bool                 `json:"allow_http"`
+}
+
 // gatewayConfigFile is the declarative JSON shape of a gateway configuration.
 type gatewayConfigFile struct {
-	Backends map[string]struct {
-		BaseURL      string               `json:"base_url"`
-		Protocol     string               `json:"protocol"`
-		Transport    string               `json:"transport"`
-		Auth         string               `json:"auth"`
-		BillingMode  string               `json:"billing_mode"`
-		Capabilities declaresCapabilities `json:"capabilities"`
-		UpstreamHost string               `json:"upstream_host"`
-		Headers      map[string]string    `json:"headers"`
-		Timeout      string               `json:"timeout"`
-		AllowHTTP    bool                 `json:"allow_http"`
-	} `json:"backends"`
-	Aliases map[string][]struct {
+	Backends map[string]gatewayBackendFileEntry `json:"backends"`
+	Aliases  map[string][]struct {
 		Backend string `json:"backend"`
 		Model   string `json:"model"`
 	} `json:"aliases"`
@@ -253,7 +267,7 @@ func parseLLMGatewayConfig(raw []byte, protocols *protocolRegistry, transports *
 		if err := validateGatewayName("backend", name); err != nil {
 			return nil, err
 		}
-		be, err := validateGatewayBackend(name, b.BaseURL, b.Protocol, b.Transport, b.Auth, b.BillingMode, b.Capabilities, b.UpstreamHost, b.Headers, b.Timeout, b.AllowHTTP, protocols, transports)
+		be, err := validateGatewayBackend(name, b, protocols, transports)
 		if err != nil {
 			return nil, err
 		}
@@ -498,7 +512,33 @@ func validHeaderName(name string) bool {
 	return true
 }
 
-func validateGatewayBackend(name, rawURL, protocol, transport, auth, billingMode string, caps declaresCapabilities, upstreamHost string, headers map[string]string, timeout string, allowHTTP bool, protocols *protocolRegistry, transports *transportRegistry) (GatewayBackend, error) {
+// ValidateAccountLabel trims and validates an optional non-secret account
+// label, rejecting control characters or oversized values.
+func ValidateAccountLabel(raw string) (string, error) {
+	acct := strings.TrimSpace(raw)
+	if len(acct) > 128 {
+		return "", errors.New("account label exceeds 128 characters")
+	}
+	for _, r := range acct {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("account label contains control characters")
+		}
+	}
+	return acct, nil
+}
+
+func validateGatewayBackend(name string, entry gatewayBackendFileEntry, protocols *protocolRegistry, transports *transportRegistry) (GatewayBackend, error) {
+	rawURL := entry.BaseURL
+	protocol := entry.Protocol
+	transport := entry.Transport
+	auth := entry.Auth
+	billingMode := entry.BillingMode
+	caps := entry.Capabilities
+	upstreamHost := entry.UpstreamHost
+	headers := entry.Headers
+	timeout := entry.Timeout
+	allowHTTP := entry.AllowHTTP
+
 	be := GatewayBackend{
 		Name:          name,
 		Protocol:      GatewayProtocolOpenAIChat,
@@ -541,15 +581,31 @@ func validateGatewayBackend(name, rawURL, protocol, transport, auth, billingMode
 		// kind routes by its transport, never by the default.
 		be.Transport = GatewayTransport(kind)
 	}
-	switch mode := GatewayBillingMode(strings.TrimSpace(billingMode)); mode {
-	case "":
+	if bm := strings.TrimSpace(billingMode); bm == "" {
 		be.BillingMode = DefaultGatewayBillingMode
-	default:
-		if !mode.Valid() {
+	} else {
+		mode, ok := ParseBillingMode(bm)
+		if !ok {
 			return be, fmt.Errorf("llm gateway config: backend %q has unknown billing_mode %q: want one of %s", name, billingMode, joinKinds(billingModeKinds()))
 		}
 		be.BillingMode = mode
 	}
+	if sw := strings.TrimSpace(entry.SubscriptionWindow); sw != "" {
+		d, err := time.ParseDuration(sw)
+		if err != nil || d <= 0 {
+			return be, fmt.Errorf("llm gateway config: backend %q subscription_window %q must be a positive duration", name, entry.SubscriptionWindow)
+		}
+		be.SubscriptionWindow = d
+	}
+	if entry.EstimatedWindowTokens < 0 {
+		return be, fmt.Errorf("llm gateway config: backend %q estimated_window_tokens %d must be non-negative", name, entry.EstimatedWindowTokens)
+	}
+	be.EstimatedWindowTokens = entry.EstimatedWindowTokens
+	acct, err := ValidateAccountLabel(entry.Account)
+	if err != nil {
+		return be, fmt.Errorf("llm gateway config: backend %q %w", name, err)
+	}
+	be.Account = acct
 	be.DeclaredCapabilities = caps
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {

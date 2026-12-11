@@ -212,7 +212,14 @@ func TestGate_EventIntakeAndSpawnWorkstreamEndToEnd(t *testing.T) {
 
 	// 5. Exhaust live cp-egress quotaStore spend for ws-triage-gate ($4.00 limit reached) ->
 	//    spawn_workstream must fail closed with budget_usd_exceeded!
-	gate.meter.store.recordResponse(Grant{Job: "ONS-700", WorkstreamID: "ws-triage-gate"}, UsageTokens{InputTokens: 1000}, 4.0, 200, "")
+	fourUSD := 4.0
+	gate.meter.store.recordResponse(responseRecord{
+		Grant:       Grant{Job: "ONS-700", WorkstreamID: "ws-triage-gate"},
+		Usage:       UsageTokens{InputTokens: 1000},
+		CostUSD:     &fourUSD,
+		BillingMode: BillingAPI,
+		StatusCode:  200,
+	})
 	r4 := callSpawn("Repair 4 over budget", 0.5)
 	if r4.Code != http.StatusTooManyRequests || !strings.Contains(r4.Body.String(), string(workstream.ErrCodeBudgetExceeded)) {
 		t.Fatalf("spawn 4 over budget = %d %s, want 429 budget_usd_exceeded", r4.Code, r4.Body.String())
@@ -235,7 +242,13 @@ func TestGate_EventIntakeAndSpawnWorkstreamEndToEnd(t *testing.T) {
 	// 7. A new job under an already-exhausted workstream (that has not made any
 	//    LLM calls under its own job ID yet) must still see the workstream's
 	//    exhausted cp-egress budget and fail closed.
-	gate.meter.store.recordResponse(Grant{Job: "ONS-800-prev", WorkstreamID: "ws-shared-exhausted"}, UsageTokens{InputTokens: 1000}, 4.0, 200, "")
+	gate.meter.store.recordResponse(responseRecord{
+		Grant:       Grant{Job: "ONS-800-prev", WorkstreamID: "ws-shared-exhausted"},
+		Usage:       UsageTokens{InputTokens: 1000},
+		CostUSD:     &fourUSD,
+		BillingMode: BillingAPI,
+		StatusCode:  200,
+	})
 	newJobTok := sortie.mintGrant(Grant{
 		Job:          "ONS-801-fresh",
 		Attempt:      1,
