@@ -74,7 +74,7 @@ def detect_goals_drift(root: Path, active_changes: list[str]) -> dict[str, Any]:
             "unlinked_changes": [],
         }
 
-    active = {c for c in active_changes if c and c != "archive" and not c.startswith(".")}
+    active = {c for c in active_changes if ms._is_active_change_name(c)}
     missing_linked: list[dict[str, str]] = []
     done_active: list[dict[str, str]] = []
     linked_all: set[str] = set()
@@ -179,6 +179,9 @@ def build_backlog(result: ValidationResult, *, facts: Facts | None = None, offli
         for t in m["tasks"]:
             task_milestones.setdefault(t["id"], []).append(m["id"])
 
+    def _change_unfinished(dep: str) -> bool:
+        return dep in nb_set or any(s in open_stories for s in by_change_all.get(dep, []))
+
     ready: list[dict[str, Any]] = []
     for n in nodes:
         if n["kind"] != "story":
@@ -189,7 +192,7 @@ def build_backlog(result: ValidationResult, *, facts: Facts | None = None, offli
         if any(b in open_stories for b in story_graph.predecessors(key)):
             continue
         change = n["change"]
-        if change in epic_graph and any(dep in nb_set for dep in nx.ancestors(epic_graph, change)):
+        if change in epic_graph and any(_change_unfinished(dep) for dep in nx.ancestors(epic_graph, change)):
             continue
         entry: dict[str, Any] = {
             "plan_key": key,
@@ -209,9 +212,6 @@ def build_backlog(result: ValidationResult, *, facts: Facts | None = None, offli
             entry["repository"] = n["repository"]
         ready.append(entry)
 
-    def _change_unfinished(dep: str) -> bool:
-        return dep in nb_set or any(s in open_stories for s in by_change_all.get(dep, []))
-
     ordered_changes = list(dict.fromkeys(planned_order + list(store.changes)))
     operator_tasks: list[dict[str, Any]] = []
     metal_tasks: list[dict[str, Any]] = []
@@ -223,7 +223,8 @@ def build_backlog(result: ValidationResult, *, facts: Facts | None = None, offli
                 continue
             mids = task_milestones.get(t["id"]) or []
             if mids and all(
-                any(not by_mid[b]["done"] for b in _milestones_before(mid, by_mid))
+                by_mid[mid].get("declared_done")
+                or any(not by_mid[b]["done"] for b in _milestones_before(mid, by_mid))
                 for mid in mids
             ):
                 continue

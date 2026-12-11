@@ -378,3 +378,84 @@ def test_planlib_next_unblocks_later_milestone_person_tasks_once_predecessor_don
     assert [s["plan_key"] for s in doc["ready"]] == ["m2-work/b"]
     assert [(t["id"], t["text"]) for t in doc["operator_tasks"]] == [("m2-work#1.1", "Cut over prod")]
     assert [(t["id"], t["text"]) for t in doc["metal_tasks"]] == [("m2-work#1.2", "Rack server")]
+
+
+def test_signed_v3_graph_stays_strictly_sortie_compatible_with_homelab_estate_delivery(store, monkeypatch, capsys):
+    """A store with decision/keys schemas emits full v3 story state fields
+    (state, state_reason, lineage, decisions) from automatic forge delivery
+    while remaining strictly accepted by Sortie's DisallowUnknownFields() v3 decoder."""
+    import shutil
+    from pathlib import Path
+    from planlib import forge as forge_mod
+
+    template_schemas = Path(__file__).resolve().parents[2] / "src" / "workbench" / "store_template" / "openspec" / "schemas" / "planning"
+    dest_schemas = store.root / "openspec" / "schemas" / "planning"
+    for name in ("decision.schema.json", "keys.schema.json"):
+        shutil.copy(template_schemas / name, dest_schemas / name)
+
+    store.plan([("estate-net", [])])
+    store.change(
+        "estate-net",
+        breakdown(
+            deliverable("dns", repository="homelab-estate"),
+            deliverable("firewall", repository="homelab-estate"),
+            deliverable("ingress", ["dns", "firewall"], repository="homelab-estate"),
+            repository="homelab-estate",
+        ),
+    )
+    forge = fake_github(
+        {"ortusnova/homelab-estate": ["main"]},
+        {
+            "ortusnova/homelab-estate": [
+                pr(10, "sortie/estate-net--dns", True),
+                pr(11, "feat/fw-rules", True, body="Shipped rules.\n\nStory: estate-net/firewall\n"),
+            ]
+        },
+    )
+    real_read_facts = forge_mod.read_facts
+    monkeypatch.setattr(
+        "planlib.cli.read_facts",
+        lambda st, repositories, default, f=None: real_read_facts(st, repositories, default, forge),
+    )
+
+    assert main([
+        "graph",
+        "--store", str(store.root),
+        "--repository", "homelab-estate=ortusnova/homelab-estate",
+    ]) == 0
+    graph = json.loads(capsys.readouterr().out)
+    _assert_strict_sortie_v3(graph, store.root)
+    nodes = {n["plan_key"]: n for n in graph["nodes"]}
+    assert nodes["estate-net/dns"]["state"] == "delivered"
+    assert nodes["estate-net/firewall"]["state"] == "delivered"
+    assert nodes["estate-net/ingress"]["state"] == "draft"
+    assert "lineage" in nodes["estate-net/dns"] and "decisions" in nodes["estate-net/dns"]
+
+    assert main([
+        "next",
+        "--store", str(store.root),
+        "--repository", "homelab-estate=ortusnova/homelab-estate",
+        "--json",
+    ]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert [s["plan_key"] for s in doc["ready"]] == ["estate-net/ingress"]
+    assert doc["ready"][0]["state"] == "draft"
+
+
+def test_ready_blocks_transitively_through_empty_change_and_skips_declared_done_tasks(store, capsys):
+    store.plan([("done-ms", []), ("first", []), ("empty-mid", ["first"]), ("final", ["empty-mid"])])
+    store.change("done-ms", breakdown(deliverable("legacy")))
+    store.tasks("done-ms", "- [ ] 1.1 [operator] Old manual step\n")
+    store.change("first", breakdown(deliverable("a")))
+    store.change("empty-mid", breakdown())
+    store.change("final", breakdown(deliverable("z")))
+    store.milestones([
+        milestone("m0", [{"change": "done-ms"}], done=True),
+        milestone("m1", [{"change": "first"}, {"change": "empty-mid"}, {"change": "final"}], depends_on=["m0"]),
+    ])
+    assert main(["next", "--store", str(store.root), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    # final/z must remain blocked while first/a is still open across empty-mid.
+    assert [s["plan_key"] for s in doc["ready"]] == ["first/a"]
+    # done-ms belongs exclusively to a declared_done milestone -> its operator task is settled.
+    assert doc["operator_tasks"] == []
