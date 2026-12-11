@@ -1,0 +1,173 @@
+"""Tests for versioned Postgres SQL migrations and migration runner behavior."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from org_context import (
+    DEFAULT_EMBEDDING_DIMENSION,
+    MigrationError,
+    PostgresContextStore,
+    SQLiteContextStore,
+    discover_migrations,
+)
+
+
+class _FakePgCursor:
+    def __init__(self, conn: _FakePgConn) -> None:
+        self._conn = conn
+        self._rows: list[tuple[Any, ...]] = []
+
+    def __enter__(self) -> _FakePgCursor:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        self._conn.executed.append((sql.strip(), params))
+        if self._conn.fail_on_sql and self._conn.fail_on_sql in sql:
+            raise RuntimeError("simulated SQL failure")
+
+        normalized = " ".join(sql.split()).lower()
+        if normalized.startswith("select version, checksum from org_context_migrations"):
+            self._rows = sorted(self._conn.applied.items())
+        elif normalized.startswith("select version from org_context_migrations"):
+            self._rows = [(v,) for v in sorted(self._conn.applied)]
+        elif normalized.startswith("insert into org_context_migrations"):
+            assert params is not None
+            version, _name, checksum = params
+            self._conn.applied[str(version)] = str(checksum)
+            self._rows = []
+        else:
+            self._rows = []
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+
+class _FakePgConn:
+    def __init__(self, *, fail_on_sql: str | None = None) -> None:
+        self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
+        self.applied: dict[str, str] = {}
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+        self.fail_on_sql = fail_on_sql
+
+    def cursor(self) -> _FakePgCursor:
+        return _FakePgCursor(self)
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_discover_migrations_contains_001_init_pgvector_and_fts_schema() -> None:
+    migrations = discover_migrations()
+    assert len(migrations) >= 1
+    first = migrations[0]
+    assert first.version == "001"
+    assert first.filename == "001_init.sql"
+    assert len(first.checksum) == 64
+
+    sql = first.sql
+    assert "CREATE EXTENSION IF NOT EXISTS vector;" in sql
+    assert "CREATE TABLE IF NOT EXISTS org_context_migrations" in sql
+    assert "CREATE TABLE IF NOT EXISTS context_sources" in sql
+    assert "CREATE TABLE IF NOT EXISTS context_documents" in sql
+    assert "CREATE TABLE IF NOT EXISTS context_chunks" in sql
+    assert f"embedding   vector({DEFAULT_EMBEDDING_DIMENSION})" in sql
+    assert "USING hnsw (embedding vector_cosine_ops)" in sql
+    assert "content_tsv tsvector GENERATED ALWAYS AS" in sql
+    assert "USING gin (content_tsv)" in sql
+    assert "acl_scope IN ('public', 'operator-private')" in sql
+    assert "acl_scope LIKE 'workstream:%'" in sql
+    assert "idx_context_chunks_acl_scope" in sql
+    assert "idx_context_chunks_acl_namespace" in sql
+
+
+def test_discover_migrations_custom_dimension_rewrites_vector_column() -> None:
+    default_mig = discover_migrations()[0]
+    custom_mig = discover_migrations(embedding_dimension=768)[0]
+
+    assert "vector(768)" in custom_mig.sql
+    assert "vector(1536)" not in custom_mig.sql
+    assert custom_mig.checksum != default_mig.checksum
+
+
+@pytest.mark.parametrize("bad_dim", [0, -1, 16001, True, "768"])
+def test_discover_migrations_rejects_invalid_dimension(bad_dim: Any) -> None:
+    with pytest.raises(ValueError):
+        discover_migrations(embedding_dimension=bad_dim)
+
+
+def test_sqlite_store_migrations_are_idempotent() -> None:
+    with SQLiteContextStore(":memory:", auto_migrate=False) as store:
+        assert store.migrate() == ["001"]
+        assert store.applied_migrations() == ["001"]
+        # Second call is a no-op.
+        assert store.migrate() == []
+        assert store.applied_migrations() == ["001"]
+
+
+def test_postgres_store_applies_001_init_idempotently() -> None:
+    fake_conn = _FakePgConn()
+    with PostgresContextStore(
+        "postgresql://orgctx:secret@cnpg-rw:5432/orgctx",
+        embedding_dimension=768,
+        auto_migrate=False,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        assert store.migrate() == ["001"]
+        assert store.applied_migrations() == ["001"]
+        assert fake_conn.commits == 1
+        assert any("CREATE EXTENSION IF NOT EXISTS vector;" in sql for sql, _ in fake_conn.executed)
+        assert any("vector(768)" in sql for sql, _ in fake_conn.executed)
+
+        # Second migrate is idempotent and does not re-execute 001_init.sql.
+        prev_count = len(fake_conn.executed)
+        assert store.migrate() == []
+        assert fake_conn.commits == 2
+        new_sqls = [sql for sql, _ in fake_conn.executed[prev_count:]]
+        assert not any("CREATE EXTENSION IF NOT EXISTS vector;" in sql for sql in new_sqls)
+
+    assert fake_conn.closed is True
+
+
+def test_postgres_store_detects_migration_checksum_drift() -> None:
+    fake_conn = _FakePgConn()
+    fake_conn.applied["001"] = "tampered-checksum"
+
+    with PostgresContextStore(
+        "postgresql://cnpg-rw:5432/orgctx",
+        auto_migrate=False,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        with pytest.raises(MigrationError, match="Checksum mismatch"):
+            store.migrate()
+        assert fake_conn.rollbacks == 1
+
+
+def test_postgres_store_rolls_back_on_migration_sql_error() -> None:
+    fake_conn = _FakePgConn(fail_on_sql="CREATE EXTENSION IF NOT EXISTS vector")
+
+    with PostgresContextStore(
+        "postgresql://cnpg-rw:5432/orgctx",
+        auto_migrate=False,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        with pytest.raises(RuntimeError, match="simulated SQL failure"):
+            store.migrate()
+        assert fake_conn.rollbacks == 1
+        assert fake_conn.commits == 0
