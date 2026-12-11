@@ -2789,9 +2789,10 @@ def compute_scorecard(
                 billing_modes = run_bm
     else:
         run_bm = _billing_modes_from_runs(window_runs)
-        if run_bm:
+        sortie_quotas = extract_subscription_quotas(sortie_snap.state, source="sortie")
+        if run_bm or sortie_quotas:
             billing_modes = run_bm
-            subscription_quotas = extract_subscription_quotas(sortie_snap.state, source="sortie")
+            subscription_quotas = sortie_quotas
 
     return Scorecard(
         window=window,

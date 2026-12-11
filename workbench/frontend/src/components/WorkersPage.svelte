@@ -38,12 +38,14 @@
   const canAct = $derived(can("approver"));
 
   const subscriptionQuotas: SubscriptionQuota[] = $derived(
-    egress?.subscription_quotas ?? fleet?.subscription_quotas ?? [],
+    egress?.subscription_quotas?.length ? egress.subscription_quotas : (fleet?.subscription_quotas ?? []),
   );
   const billingModeEntries: BillingModeSummary[] = $derived(
-    Object.values(egress?.billing_modes ?? fleet?.billing_modes ?? {}).sort((a, b) =>
-      a.billing_mode.localeCompare(b.billing_mode),
-    ),
+    Object.values(
+      egress?.billing_modes && Object.keys(egress.billing_modes).length
+        ? egress.billing_modes
+        : (fleet?.billing_modes ?? {}),
+    ).sort((a, b) => a.billing_mode.localeCompare(b.billing_mode)),
   );
   const subQuotaAggregate = $derived(aggregateSubscriptionQuota(subscriptionQuotas));
   const jobSpend: EgressSubjectUsage[] = $derived(

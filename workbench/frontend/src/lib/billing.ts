@@ -195,12 +195,16 @@ export function formatSubscriptionQuota(q: SubscriptionQuotaLike): string {
  * null-cost (subscription/local) rows sorted by total_tokens descending,
  * tie-breaking by id ascending.
  */
-export function compareSubjectUsage<T extends { id: string; cost_usd?: number | null; total_tokens?: number | null }>(
+export function compareSubjectUsage<
+  T extends { id: string; billing_mode?: string | null; cost_usd?: number | null; total_tokens?: number | null },
+>(
   a: T,
   b: T,
 ): number {
-  const aCost = a.cost_usd != null && Number.isFinite(a.cost_usd) ? a.cost_usd : null;
-  const bCost = b.cost_usd != null && Number.isFinite(b.cost_usd) ? b.cost_usd : null;
+  const aMode = a.billing_mode != null ? normalizeBillingMode(a.billing_mode) : "api";
+  const bMode = b.billing_mode != null ? normalizeBillingMode(b.billing_mode) : "api";
+  const aCost = aMode === "api" && a.cost_usd != null && Number.isFinite(a.cost_usd) ? a.cost_usd : null;
+  const bCost = bMode === "api" && b.cost_usd != null && Number.isFinite(b.cost_usd) ? b.cost_usd : null;
   if (aCost != null && bCost == null) return -1;
   if (aCost == null && bCost != null) return 1;
   if (aCost != null && bCost != null && aCost !== bCost) return bCost - aCost;

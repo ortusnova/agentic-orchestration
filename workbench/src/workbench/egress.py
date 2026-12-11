@@ -142,7 +142,8 @@ def subject_usage_sort_key(entry: Mapping[str, Any]) -> tuple[int, float, int, s
     by null-cost (``subscription`` / ``local``) entries sorted by ``total_tokens``
     descending, tie-breaking by ``id``.
     """
-    cost = _as_opt_float(entry.get("cost_usd"))
+    mode = normalize_billing_mode(entry.get("billing_mode"), default="api")
+    cost = _as_opt_float(entry.get("cost_usd")) if mode == "api" else None
     has_cost = 0 if cost is not None else 1
     cost_val = -(cost if cost is not None else 0.0)
     tok_val = -max(0, _as_int(entry.get("total_tokens")))

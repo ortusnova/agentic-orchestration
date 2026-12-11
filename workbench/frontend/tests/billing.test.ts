@@ -328,12 +328,12 @@ describe("Shared billing formatters and null-safe sorting", () => {
 
   it("sorts mixed api and null cost_usd rows deterministically without NaN", () => {
     const rows = [
-      { id: "loc-small", cost_usd: null, total_tokens: 18100 },
-      { id: "api-low", cost_usd: 0.42, total_tokens: 12000 },
-      { id: "sub-big", cost_usd: null, total_tokens: 90000 },
-      { id: "api-high", cost_usd: 2.5, total_tokens: 60000 },
-      { id: "sub-b", cost_usd: null, total_tokens: 42300 },
-      { id: "sub-a", cost_usd: null, total_tokens: 42300 },
+      { id: "loc-small", billing_mode: "local", cost_usd: 0, total_tokens: 18100 },
+      { id: "api-low", billing_mode: "api", cost_usd: 0.42, total_tokens: 12000 },
+      { id: "sub-big", billing_mode: "subscription", cost_usd: null, total_tokens: 90000 },
+      { id: "api-high", billing_mode: "api", cost_usd: 2.5, total_tokens: 60000 },
+      { id: "sub-b", billing_mode: "subscription", cost_usd: 0, total_tokens: 42300 },
+      { id: "sub-a", billing_mode: "subscription", cost_usd: null, total_tokens: 42300 },
     ];
     const sorted = [...rows].sort(compareSubjectUsage).map((r) => r.id);
     expect(sorted).toEqual(["api-high", "api-low", "sub-big", "sub-a", "sub-b", "loc-small"]);
@@ -631,5 +631,60 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
     await settle();
     expect(text("[data-billing-modes] [data-billing-mode='subscription'] [data-mode-value]")).toBe("42.3k tok · calibrating");
     expect(document.body.textContent).not.toContain("$");
+  });
+
+  it("falls back to fleet subscription_quotas and billing_modes when egress returns empty collections", async () => {
+    const emptyEgress: EgressUsage = {
+      configured: true,
+      billing_modes: {},
+      subscription_quotas: [],
+      jobs: {},
+      workstreams: {},
+      overrides: [],
+    };
+    const fleet: Fleet = {
+      generated_at: NOW,
+      sorties: [],
+      workers: [],
+      pulls: [],
+      billing_modes: {
+        subscription: {
+          billing_mode: "subscription",
+          input_tokens: 35000,
+          output_tokens: 7300,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          total_tokens: 42300,
+          requests: 4,
+          job_count: 1,
+          cost_usd: null,
+        },
+      },
+      subscription_quotas: [
+        {
+          provider: "agy",
+          account: "seeded-zero",
+          model: "claude-sonnet-4",
+          billing_mode: "subscription",
+          tokens_consumed_in_window: 42300,
+          window_tokens_used: 42300,
+          total_tokens: 42300,
+          estimated_window_capacity_tokens: 235000,
+          estimated_quota_used_pct: 18.0,
+          calibration_samples: 0,
+          confidence: "uncalibrated",
+        },
+      ],
+    };
+    app = mount(WorkersPage, {
+      target: document.body,
+      props: { fleet, slug: "core", egress: emptyEgress },
+    });
+    await settle();
+    expect(text("[data-billing-modes] [data-billing-mode='subscription'] [data-mode-value]")).toBe("42.3k tok · ~18% est. quota");
+    const seededRow = $("[data-subscription-quota='agy/seeded-zero/claude-sonnet-4']")!;
+    expect(seededRow.dataset.quotaCalibrating).toBeUndefined();
+    expect(seededRow.querySelector("[data-quota-usage]")!.textContent).toContain("42.3k tok · ~18% est. quota");
+    expect(document.body.textContent).not.toContain("$0.0000");
   });
 });

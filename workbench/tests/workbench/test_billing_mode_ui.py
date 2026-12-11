@@ -292,12 +292,13 @@ def test_shared_billing_formatters_and_null_cost_sorting():
     assert format_billing_usage("local", cost_usd=None, total_tokens=18100) == "local · 18.1k tok"
 
     # Null-safe deterministic sorting: finite API costs desc, then null-cost by total_tokens desc, then id asc.
+    # Stray cost_usd=0.0 on subscription/local entries is ignored so non-API rows never sort as API spend.
     rows = [
-        {"id": "loc-small", "billing_mode": "local", "cost_usd": None, "total_tokens": 18100},
+        {"id": "loc-small", "billing_mode": "local", "cost_usd": 0.0, "total_tokens": 18100},
         {"id": "api-low", "billing_mode": "api", "cost_usd": 0.42, "total_tokens": 12000},
         {"id": "sub-big", "billing_mode": "subscription", "cost_usd": None, "total_tokens": 90000},
         {"id": "api-high", "billing_mode": "api", "cost_usd": 2.50, "total_tokens": 60000},
-        {"id": "sub-tie-b", "billing_mode": "subscription", "cost_usd": None, "total_tokens": 42300},
+        {"id": "sub-tie-b", "billing_mode": "subscription", "cost_usd": 0.0, "total_tokens": 42300},
         {"id": "sub-tie-a", "billing_mode": "subscription", "cost_usd": None, "total_tokens": 42300},
     ]
     ordered = [r["id"] for r in sorted(rows, key=subject_usage_sort_key)]
@@ -594,3 +595,34 @@ def test_ao_cli_usage_and_quotas_table_and_json_output():
 
     # Unconfigured response renders a clean message
     assert "not configured" in format_usage_report({"configured": False, "jobs": {}, "workstreams": {}, "overrides": []})
+
+
+def test_workbench_metrics_surfaces_sortie_state_subscription_quotas_without_completed_runs():
+    now_dt = datetime(2026, 12, 11, 16, 0, 0, tzinfo=UTC)
+    window = parse_since("24h", now=now_dt)
+    sortie_snap = SortieSnapshot(
+        state={
+            "running": [],
+            "retrying": [],
+            "subscription_quotas": [
+                {
+                    "provider": "agy",
+                    "account": "seeded-zero",
+                    "model": "claude-sonnet-4",
+                    "window_tokens_used": 42300,
+                    "estimated_window_tokens": 235000,
+                    "calibration_samples": 0,
+                },
+            ],
+        },
+        runs=[],
+        status=SourceStatus("sortie", "ok", True),
+    )
+    sc = compute_scorecard(window, sortie=sortie_snap)
+    doc = sc.as_dict()
+    assert len(doc["subscription_quotas"]) == 1
+    assert doc["subscription_quotas"][0]["calibration_samples"] == 0
+    assert doc["subscription_quotas"][0]["estimated_quota_used_pct"] == 18.0
+    rendered = sc.render_terminal()
+    assert "~18% est. quota" in rendered
+    assert "$0.0000" not in rendered
