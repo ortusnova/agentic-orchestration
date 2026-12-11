@@ -27,12 +27,14 @@ from .escalations import EscalationEmitter, build_backend
 from .execution_store import ExecutionStore
 from .forge_sync import ForgeSyncService
 from .hub import sse
+from .mcp_remote import RemoteMCPConfig, RemoteSubagentService
 from .notification_routes import notification_router
 from .notifications import HostTokens, redact_access_log
 from .oidc import OIDCClient
 from .project_routes import project_router
 from .projects import ProjectManager
 from .registry import Registry, RegistryError
+from .remote_mcp_routes import remote_mcp_router
 from .sortie import SortieClient
 from .session_routes import session_router
 from .story_routes import story_router
@@ -82,6 +84,16 @@ def create_app(config: Config, **services) -> FastAPI:
         fallback_path=config.home / "execution.db",
         clock=clock,
     )
+    remote_mcp = services.get("remote_mcp")
+    if remote_mcp is None:
+        remote_mcp_cfg = services.get("remote_mcp_config") or RemoteMCPConfig.from_env()
+        remote_mcp = RemoteSubagentService(
+            execution_store=execution_store,
+            config=remote_mcp_cfg,
+            clock=clock,
+        )
+    if config.operator_token:
+        remote_mcp.redactor.add(config.operator_token)
     ao_store = services.get("ao_store") or AoStore(execution_store=execution_store, clock=clock)
     escalation_emitter = services.get("escalation_emitter")
     if escalation_emitter is None and config.escalation_kind:
@@ -184,6 +196,7 @@ def create_app(config: Config, **services) -> FastAPI:
             await github.aclose()
             if app.state.oidc is not None:
                 await app.state.oidc.aclose()
+            await remote_mcp.aclose()
             ao_store.close()
             execution_store.close()
             registry.close()
@@ -194,6 +207,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.state.egress = egress
     app.state.acp_gateway = acp_gateway
     app.state.execution_store = execution_store
+    app.state.remote_mcp = remote_mcp
     app.state.forge_sync = forge_sync
     app.state.ao_store = ao_store
     app.state.escalation_emitter = escalation_emitter
@@ -279,6 +293,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(egress_router(projects, egress, require_role, acp_gateway=acp_gateway))
     app.include_router(ao_router(projects, ao_store, require_role, escalation_emitter=escalation_emitter))
     app.include_router(v1_router(projects, execution_store, forge_sync, require_role, escalation_emitter=escalation_emitter))
+    app.include_router(remote_mcp_router(remote_mcp, require_role, current_identity))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.
     redact_access_log()
     app.include_router(notification_router(projects, registry, HostTokens(config.notify_tokens_dir), require_operator, clock))
