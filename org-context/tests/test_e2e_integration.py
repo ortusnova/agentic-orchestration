@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
+import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -497,3 +500,180 @@ def test_e2e_cli_index_uses_v1_llm_embeddings_and_sortie_control_token(
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()
+
+
+def test_e2e_cli_serve_starts_when_initial_index_fails_or_embeddings_unavailable(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _write(repo / "guide.md", "# Guide\n\nFallback full text query phrase.\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+
+    # 1. Serve with failing cp-egress embeddings must still index FTS and answer /readyz + MCP.
+    sources_cfg = tmp_path / "sources-embed-down.json"
+    sources_cfg.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {
+                        "id": "svc-docs",
+                        "name": "Service Docs",
+                        "repo_url": str(repo),
+                        "branch": "main",
+                        "acl_scope": "public",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DownEmbedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            raw = json.dumps({"error": "embeddings down"}).encode("utf-8")
+            self.send_response(HTTPStatus.BAD_GATEWAY)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    down_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DownEmbedHandler)
+    down_srv.daemon_threads = True
+    threading.Thread(target=down_srv.serve_forever, daemon=True).start()
+    down_url = f"http://{down_srv.server_address[0]}:{down_srv.server_address[1]}/v1/llm"
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    serve_env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "ORG_CONTEXT_SQLITE_PATH": str(tmp_path / "serve.sqlite3"),
+        "ORG_CONTEXT_WORKDIR": str(tmp_path / "repos"),
+        "ORG_CONTEXT_EGRESS_URL": down_url,
+        "ORG_CONTEXT_EMBED_MODEL": "local",
+        "ORG_CONTEXT_EMBED_DIM": "4",
+        "ORG_CONTEXT_OPERATOR_TOKEN": "op-serve-tok",
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "org_context.cli",
+            "serve",
+            "--host=127.0.0.1",
+            f"--port={port}",
+            f"--index-config={sources_cfg}",
+            "--index-interval=0",
+        ],
+        env={**serve_env, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                r = httpx.get(f"{base}/readyz", timeout=1.0)
+                if r.status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            assert time.monotonic() < deadline, "org-context serve did not become ready"
+            time.sleep(0.1)
+
+        r_search = httpx.post(
+            f"{base}/mcp/org-context",
+            headers={"Authorization": "Bearer op-serve-tok"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_org_context",
+                    "arguments": {"query": "Fallback full text"},
+                },
+            },
+            timeout=5.0,
+        )
+        assert r_search.status_code == 200
+        hits_payload = json.loads(r_search.json()["result"]["content"][0]["text"])
+        assert [h["doc_id"] for h in hits_payload["hits"]] == ["svc-docs:guide.md"]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        down_srv.shutdown()
+        down_srv.server_close()
+
+    # 2. Serve must still bind /readyz even when initial git clone raises IndexerError.
+    bad_cfg = tmp_path / "sources-bad-git.json"
+    bad_cfg.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {
+                        "id": "bad-git",
+                        "name": "Bad Git",
+                        "repo_url": "http://127.0.0.1:9/nonexistent.git",
+                        "branch": "main",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port2 = sock.getsockname()[1]
+
+    proc2 = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "org_context.cli",
+            "serve",
+            "--host=127.0.0.1",
+            f"--port={port2}",
+            f"--index-config={bad_cfg}",
+            "--index-interval=0",
+            "--no-embed",
+        ],
+        env={
+            "PATH": "/usr/bin:/bin:/usr/local/bin",
+            "ORG_CONTEXT_SQLITE_PATH": str(tmp_path / "serve2.sqlite3"),
+            "ORG_CONTEXT_WORKDIR": str(tmp_path / "repos2"),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        base2 = f"http://127.0.0.1:{port2}"
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                r = httpx.get(f"{base2}/readyz", timeout=1.0)
+                if r.status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            assert (
+                time.monotonic() < deadline
+            ), "org-context serve did not recover from initial git error"
+            time.sleep(0.1)
+    finally:
+        proc2.terminate()
+        proc2.wait(timeout=10)
+        if proc2.stdout is not None:
+            proc2.stdout.close()

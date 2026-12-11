@@ -286,10 +286,9 @@ class ProjectRuntime:
         self.sync.bind(asyncio.get_running_loop())
         await self.propose_schemas(await asyncio.to_thread(self.upgrade_schemas))
         await asyncio.to_thread(self.plan.refresh)
-        if (self.store / "openspec").is_dir():
-            self._tasks.append(asyncio.create_task(watch(self.plan, self.config.debounce_ms, self._stop)))
-        else:
-            log.warning("project %s: store %s has no openspec/ directory; not watching it", self.slug, self.store)
+        if not (self.store / "openspec").is_dir():
+            log.warning("project %s: store %s has no openspec/ directory yet; waiting before watching it", self.slug, self.store)
+        self._tasks.append(asyncio.create_task(watch(self.plan, self.config.debounce_ms, self._stop)))
         self._tasks.append(asyncio.create_task(self.hub.poll_loop(self.config.poll_seconds, self._stop)))
         self._tasks.append(asyncio.create_task(self.deliveries.run(self._stop, self.config.poll_seconds)))
         if self.config.sync_enabled:

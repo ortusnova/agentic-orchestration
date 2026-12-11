@@ -204,6 +204,37 @@ def test_config_from_env(tmp_path):
     cfg = Config.from_env({**base, "WORKBENCH_STORE": str(tmp_path / "s"), "WORKBENCH_HULY_PROJECT": "DEV"})
     assert (cfg.store, cfg.huly_project) == ((tmp_path / "s").resolve(), "DEV")
 
+    # Missing openspec/ directory is permitted (for initial boot before plan-sync clones).
+    empty_store = tmp_path / "pending-store"
+    cfg_pending = Config.from_env({**base, "WORKBENCH_STORE": str(empty_store), "WORKBENCH_HULY_PROJECT": "ONS"})
+    assert cfg_pending.store == empty_store.resolve()
+
+
+def test_app_starts_without_openspec_and_picks_it_up_once_populated(tmp_path):
+    from tests.workbench.test_watch import wait_for
+
+    pending_store = tmp_path / "pending-plan-store"
+    pending_store.mkdir()
+    fake = FakeSortie()
+    cfg = make_config(pending_store, poll_seconds=0.05, debounce_ms=20)
+    app = create_app(cfg, validate=validate_offline, sortie=fake.client())
+
+    with TestClient(app) as client:
+        assert client.get("/api/auth/mode").json() == {"mode": "local"}
+        sign_in(client)
+        validation = client.get("/api/projects/pending-plan-store/validation").json()
+        assert validation["valid"] is False and validation["has_graph"] is False
+        assert client.get("/api/projects/pending-plan-store/home").status_code == 200
+        assert client.get("/api/v1/backlog/next").status_code == 200
+        assert client.get("/api/v1/inbox").status_code == 200
+
+        sb = StoreBuilder(pending_store, specs_for_covers=True)
+        sb.plan([("billing", [])])
+        sb.change("billing", breakdown(deliverable("invoice")))
+        assert wait_for(lambda: project(app, "pending-plan-store").plan.graph is not None, timeout=5.0)
+        graph = client.get("/api/projects/pending-plan-store/graph").json()
+        assert {n["plan_key"] for n in graph["nodes"]} == {"billing", "billing/invoice"}
+
 
 def test_a_changes_requirements_for_the_story_card(store):
     spec = store.change("billing") / "specs" / "billing"

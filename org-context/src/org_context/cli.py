@@ -316,11 +316,17 @@ def _run_serve(args: argparse.Namespace, env: Mapping[str, str]) -> int:
                     workdir=workdir,
                     env=merged_env,
                 )
-                initial_report = indexer.index_all(index_sources)
-                logger.info(
-                    "initial git index completed: %s",
-                    json.dumps(initial_report.as_dict()["totals"]),
-                )
+                try:
+                    initial_report = indexer.index_all(index_sources)
+                    logger.info(
+                        "initial git index completed: %s",
+                        json.dumps(initial_report.as_dict()["totals"]),
+                    )
+                except IndexerError as exc:
+                    logger.error(
+                        "initial git index failed (continuing to serve and retry periodically): %s",
+                        mcp_app.redactor.scrub_text(str(exc)),
+                    )
                 if args.index_interval > 0:
                     def _loop() -> None:
                         while not stop_event.wait(args.index_interval):

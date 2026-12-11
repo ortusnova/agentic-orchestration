@@ -413,3 +413,27 @@ def test_end_to_end_index_and_search_with_cp_egress_embedder() -> None:
         hits = searcher.search("pgvector tuning", acl=CallerACL.for_public(), limit=5)
         assert [h.chunk.id for h in hits] == ["d1::chunk-0", "d1::chunk-1"]
         assert all(call["model"] == "local" for call in calls)
+
+
+def test_hybrid_search_falls_back_to_fts_on_embedding_error_and_enforces_acl() -> None:
+    def failing_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, json={"error": "embeddings gateway down"})
+
+    cfg = EmbeddingConfig(base_url="http://cp-egress:8080", model="local", dimension=4)
+    with (
+        SQLiteContextStore(":memory:", embedding_dimension=4) as store,
+        CpEgressEmbedder(cfg, transport=httpx.MockTransport(failing_handler)) as embedder,
+    ):
+        _seed_multi_acl_corpus(store)
+        searcher = HybridSearcher(store, embedder=embedder)
+
+        hits = searcher.search(
+            "CNPG failover",
+            acl=CallerACL.for_workstream("ws-1", include_public=True),
+            limit=10,
+        )
+        hit_ids = [h.chunk.id for h in hits]
+        assert hit_ids
+        assert "ws2-exact" not in hit_ids
+        assert "op-private-exact" not in hit_ids
+        assert all(h.vector_score is None and h.fts_score is not None for h in hits)
