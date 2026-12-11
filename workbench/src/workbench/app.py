@@ -21,7 +21,7 @@ from .auth_routes import auth_router, make_checks
 from .backlog_projection import sync_backlog_attention
 from .config import Config
 from .delivery import GitHubClient
-from .egress import EgressClient
+from .egress import ACPGatewayClient, EgressClient
 from .egress_routes import egress_router
 from .escalations import EscalationEmitter, build_backend
 from .execution_store import ExecutionStore
@@ -66,6 +66,12 @@ def create_app(config: Config, **services) -> FastAPI:
     egress = services.get("egress")
     if egress is None and config.egress_url:
         egress = EgressClient(config.egress_url, config.egress_token or config.sortie_token)
+    acp_gateway = services.get("acp_gateway")
+    if acp_gateway is None and config.acp_gateway_url:
+        acp_gateway = ACPGatewayClient(
+            config.acp_gateway_url,
+            config.acp_gateway_token or config.egress_token or config.sortie_token,
+        )
     channel = services.get("channel")
     if channel is None and config.notify_kind:
         channel = Channel(config.notify_kind, config.notify_secret, config.notify_chat_id)
@@ -171,6 +177,8 @@ def create_app(config: Config, **services) -> FastAPI:
                 await channel.aclose()
             if egress is not None:
                 await egress.aclose()
+            if acp_gateway is not None:
+                await acp_gateway.aclose()
             if escalation_emitter is not None:
                 await escalation_emitter.aclose()
             await github.aclose()
@@ -184,6 +192,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.state.projects = projects
     app.state.sortie = sortie
     app.state.egress = egress
+    app.state.acp_gateway = acp_gateway
     app.state.execution_store = execution_store
     app.state.forge_sync = forge_sync
     app.state.ao_store = ao_store
@@ -267,7 +276,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(supervisor_router(projects, require_role))
     app.include_router(session_router(projects, require_operator))
     app.include_router(worker_router(projects, require_role))
-    app.include_router(egress_router(projects, egress, require_role))
+    app.include_router(egress_router(projects, egress, require_role, acp_gateway=acp_gateway))
     app.include_router(ao_router(projects, ao_store, require_role, escalation_emitter=escalation_emitter))
     app.include_router(v1_router(projects, execution_store, forge_sync, require_role, escalation_emitter=escalation_emitter))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.

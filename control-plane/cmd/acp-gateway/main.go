@@ -45,6 +45,7 @@ func runWithSignals(ctx context.Context, args []string, stderr io.Writer, sighup
 	fs.StringVar(&cfg.IdentityHeader, "identity-header", acpgateway.DefaultIdentityHeader, "Pomerium worker identity header")
 	fs.StringVar(&cfg.OTLPEndpoint, "otlp-endpoint", "", "optional OpenObserve OTLP/HTTP collector endpoint (e.g. http://otel-collector:4318)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", os.Getenv("DEPLOY_ENV"), "deployment environment tag (deploy.env) for OTLP telemetry")
+	fs.StringVar(&cfg.QuotaStateFile, "quota-state-file", "", "optional persistent JSON file for subscription quota rolling windows and 429 calibration state")
 	fs.StringVar(&cfg.WorkBaseDir, "work-dir", "", "base directory for isolated empty per-session workdirs (defaults to TMPDIR)")
 	fs.BoolVar(&cfg.AllowLoopbackSandboxURL, "allow-loopback-sandbox", false, "permit loopback sandboxmcp http:// URLs (for offline tests only)")
 

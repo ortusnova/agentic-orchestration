@@ -8,7 +8,6 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -333,12 +332,14 @@ type BudgetOverrideRequest struct {
 
 // UsageSnapshot is the JSON response for GET /v1/usage.
 type UsageSnapshot struct {
-	PricingVersion      string                    `json:"pricing_version"`
-	Defaults            QuotaLimits               `json:"defaults"`
-	Jobs                map[string]SubjectUsage   `json:"jobs"`
-	Workstreams         map[string]SubjectUsage   `json:"workstreams"`
-	Overrides           []OverrideRecord          `json:"overrides"`
-	SubscriptionWindows []SubscriptionWindowUsage `json:"subscription_windows,omitempty"`
+	PricingVersion      string                             `json:"pricing_version"`
+	Defaults            QuotaLimits                        `json:"defaults"`
+	Jobs                map[string]SubjectUsage            `json:"jobs"`
+	Workstreams         map[string]SubjectUsage            `json:"workstreams"`
+	Overrides           []OverrideRecord                   `json:"overrides"`
+	BillingModes        map[string]BillingModeUsageSummary `json:"billing_modes"`
+	SubscriptionWindows []SubscriptionWindowUsage          `json:"subscription_windows,omitempty"`
+	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
 // Breach describes why an LLM request was refused fail-closed before dialing nono.
@@ -364,11 +365,13 @@ type runawayState struct {
 }
 
 type persistedQuotaState struct {
-	Version             int                       `json:"version"`
-	Jobs                map[string]*SubjectUsage  `json:"jobs"`
-	Workstreams         map[string]*SubjectUsage  `json:"workstreams"`
-	Overrides           []OverrideRecord          `json:"overrides"`
-	SubscriptionWindows []SubscriptionWindowUsage `json:"subscription_windows,omitempty"`
+	Version             int                                 `json:"version"`
+	Jobs                map[string]*SubjectUsage            `json:"jobs"`
+	Workstreams         map[string]*SubjectUsage            `json:"workstreams"`
+	Overrides           []OverrideRecord                    `json:"overrides"`
+	BillingModes        map[string]*BillingModeUsageSummary `json:"billing_modes,omitempty"`
+	SubscriptionWindows []SubscriptionWindowUsage           `json:"subscription_windows,omitempty"`
+	SubscriptionQuotas  []PersistedQuotaEntry               `json:"subscription_quotas,omitempty"`
 }
 
 type responseRecord struct {
@@ -383,6 +386,8 @@ type responseRecord struct {
 	EstimatedWindowTokens int64
 	StatusCode            int
 	ErrHash               string
+	QuotaTrip             bool
+	ObservedCooldown      time.Duration
 }
 
 type quotaStore struct {
@@ -392,12 +397,14 @@ type quotaStore struct {
 	log            *slog.Logger
 	nowFn          func() time.Time
 
-	mu          sync.Mutex
-	jobs        map[string]*SubjectUsage
-	workstreams map[string]*SubjectUsage
-	overrides   []OverrideRecord
-	runaway     map[string]*runawayState
-	windows     *RollingWindowTracker
+	mu              sync.Mutex
+	jobs            map[string]*SubjectUsage
+	workstreams     map[string]*SubjectUsage
+	overrides       []OverrideRecord
+	runaway         map[string]*runawayState
+	billingModes    map[GatewayBillingMode]*BillingModeUsageSummary
+	billingModeJobs map[GatewayBillingMode]map[string]struct{}
+	estimator       *SubscriptionQuotaEstimator
 }
 
 func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn func() time.Time, log *slog.Logger) (*quotaStore, error) {
@@ -410,16 +417,25 @@ func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn f
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	est, err := NewSubscriptionQuotaEstimator(QuotaEstimatorOptions{
+		Now:    nowFn,
+		Logger: log,
+	})
+	if err != nil {
+		return nil, err
+	}
 	s := &quotaStore{
-		limits:         limits,
-		stateFile:      stateFile,
-		pricingVersion: pricingVersion,
-		log:            log,
-		nowFn:          nowFn,
-		jobs:           map[string]*SubjectUsage{},
-		workstreams:    map[string]*SubjectUsage{},
-		runaway:        map[string]*runawayState{},
-		windows:        NewRollingWindowTracker(nowFn),
+		limits:          limits,
+		stateFile:       stateFile,
+		pricingVersion:  pricingVersion,
+		log:             log,
+		nowFn:           nowFn,
+		jobs:            map[string]*SubjectUsage{},
+		workstreams:     map[string]*SubjectUsage{},
+		runaway:         map[string]*runawayState{},
+		billingModes:    map[GatewayBillingMode]*BillingModeUsageSummary{},
+		billingModeJobs: map[GatewayBillingMode]map[string]struct{}{},
+		estimator:       est,
 	}
 	if stateFile != "" {
 		if err := s.load(); err != nil {
@@ -451,8 +467,11 @@ func (s *quotaStore) load() error {
 		s.workstreams = st.Workstreams
 	}
 	s.overrides = st.Overrides
+	if len(st.SubscriptionQuotas) > 0 {
+		s.estimator.LoadEntries(st.SubscriptionQuotas)
+	}
 	if len(st.SubscriptionWindows) > 0 {
-		s.windows.Load(st.SubscriptionWindows)
+		s.estimator.LoadLegacyWindows(st.SubscriptionWindows)
 	}
 	for id, u := range s.jobs {
 		u.ID = id
@@ -470,51 +489,103 @@ func (s *quotaStore) load() error {
 		}
 		s.refreshSubjectLocked(u)
 	}
+	if len(st.BillingModes) > 0 {
+		for k, bm := range st.BillingModes {
+			if bm == nil {
+				continue
+			}
+			mode := bm.BillingMode
+			if mode == "" {
+				mode = GatewayBillingMode(k)
+			}
+			mode = mode.Normalize()
+			cp := bm.Clone()
+			cp.BillingMode = mode
+			if mode != BillingAPI {
+				cp.CostUSD = nil
+			}
+			s.billingModes[mode] = &cp
+		}
+		for id, u := range s.jobs {
+			mode := u.BillingMode.Normalize()
+			if u.BillingMode == "" {
+				mode = BillingAPI
+			}
+			if s.billingModeJobs[mode] == nil {
+				s.billingModeJobs[mode] = map[string]struct{}{}
+			}
+			s.billingModeJobs[mode][id] = struct{}{}
+		}
+	} else {
+		for id, u := range s.jobs {
+			mode := u.BillingMode.Normalize()
+			if u.BillingMode == "" {
+				mode = BillingAPI
+			}
+			s.accumulateBillingModeLocked(mode, id, UsageTokens{
+				InputTokens:      u.InputTokens,
+				OutputTokens:     u.OutputTokens,
+				CacheReadTokens:  u.CacheReadTokens,
+				CacheWriteTokens: u.CacheWriteTokens,
+			}, u.Requests, u.CostUSD)
+		}
+	}
 	return nil
+}
+
+func (s *quotaStore) accumulateBillingModeLocked(mode GatewayBillingMode, jobID string, usage UsageTokens, requests int64, costUSD *float64) {
+	mode = mode.Normalize()
+	bm, ok := s.billingModes[mode]
+	if !ok {
+		bm = &BillingModeUsageSummary{BillingMode: mode}
+		s.billingModes[mode] = bm
+	}
+	bm.InputTokens += usage.InputTokens
+	bm.OutputTokens += usage.OutputTokens
+	bm.CacheReadTokens += usage.CacheReadTokens
+	bm.CacheWriteTokens += usage.CacheWriteTokens
+	bm.TotalTokens += usage.Total()
+	bm.Requests += requests
+	if mode == BillingAPI && costUSD != nil {
+		var cur float64
+		if bm.CostUSD != nil {
+			cur = *bm.CostUSD
+		}
+		next := cur + *costUSD
+		bm.CostUSD = &next
+	}
+	if jobID != "" {
+		if s.billingModeJobs[mode] == nil {
+			s.billingModeJobs[mode] = map[string]struct{}{}
+		}
+		s.billingModeJobs[mode][jobID] = struct{}{}
+		bm.JobCount = len(s.billingModeJobs[mode])
+	}
 }
 
 func (s *quotaStore) saveLocked() {
 	if s.stateFile == "" {
 		return
 	}
+	bms := make(map[string]*BillingModeUsageSummary, len(s.billingModes))
+	for mode, bm := range s.billingModes {
+		cp := bm.Clone()
+		if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
+			cp.JobCount = len(jobs)
+		}
+		bms[string(mode)] = &cp
+	}
 	st := persistedQuotaState{
-		Version:             1,
+		Version:             2,
 		Jobs:                s.jobs,
 		Workstreams:         s.workstreams,
 		Overrides:           s.overrides,
-		SubscriptionWindows: s.windows.Snapshot(),
+		BillingModes:        bms,
+		SubscriptionWindows: s.estimator.WindowSnapshots(),
+		SubscriptionQuotas:  s.estimator.ExportState(),
 	}
-	b, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		s.log.Warn("llm state marshal failed", slog.String("error", err.Error()))
-		return
-	}
-	dir := filepath.Dir(s.stateFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		s.log.Warn("llm state dir create failed", slog.String("error", err.Error()))
-		return
-	}
-	tmp, err := os.CreateTemp(dir, ".llm-state-*.tmp")
-	if err != nil {
-		s.log.Warn("llm state temp file failed", slog.String("error", err.Error()))
-		return
-	}
-	tmpName := tmp.Name()
-	_, werr := tmp.Write(b)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(tmpName)
-		s.log.Warn("llm state write failed", slog.Any("write_err", werr), slog.Any("close_err", cerr))
-		return
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		s.log.Warn("llm state chmod failed", slog.String("error", err.Error()))
-		return
-	}
-	if err := os.Rename(tmpName, s.stateFile); err != nil {
-		_ = os.Remove(tmpName)
-		s.log.Warn("llm state rename failed", slog.String("error", err.Error()))
+	if err := WriteJSONAtomic(s.stateFile, st, ".llm-state-*.tmp"); err != nil {
+		s.log.Warn("llm state save failed", slog.String("error", err.Error()))
 	}
 }
 
@@ -710,11 +781,12 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 	}
 }
 
-// recordResponse updates cumulative token/USD spend, rolling subscription token
-// windows, soft warnings, consecutive identical-error loop detection, and
-// persists state. When BillingMode is subscription, it returns the updated
-// rolling window snapshot for (provider, account, model).
-func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionWindowUsage {
+// recordResponse updates cumulative token/USD spend, per-billing-mode totals,
+// rolling subscription token windows, empirical 429 quota calibration, soft
+// warnings, consecutive identical-error loop detection, and persists state.
+// When BillingMode is subscription, it returns the updated quota status for
+// (provider, account, model).
+func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus {
 	now := s.nowFn().UTC()
 	ws := rec.Grant.Workstream()
 	billingMode := rec.BillingMode.Normalize()
@@ -751,15 +823,22 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionWindowUsage
 	}
 	apply(j)
 	apply(w)
+	s.accumulateBillingModeLocked(billingMode, rec.Grant.Job, rec.Usage, 1, rec.CostUSD)
 
-	var winSnap *SubscriptionWindowUsage
+	var quotaSnap *SubscriptionQuotaStatus
 	if billingMode == BillingSubscription {
 		model := rec.Model
 		if model == "" {
 			model = rec.Usage.Model
 		}
-		snap := s.windows.Record(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.Usage)
-		winSnap = &snap
+		var st SubscriptionQuotaStatus
+		if !rec.QuotaTrip || rec.Usage.Total() > 0 {
+			st = s.estimator.RecordUsage(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.Usage)
+		}
+		if rec.QuotaTrip {
+			st = s.estimator.RecordQuotaTrip(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.ObservedCooldown)
+		}
+		quotaSnap = &st
 	}
 
 	// Track consecutive identical upstream errors for runaway error-loop detection.
@@ -784,7 +863,23 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionWindowUsage
 	}
 
 	s.saveLocked()
-	return winSnap
+	return quotaSnap
+}
+
+// recordQuotaTrip records a real upstream 429 / RESOURCE_EXHAUSTED quota trip
+// for a subscription-billed (provider, account, model) tuple and persists state.
+func (s *quotaStore) recordQuotaTrip(
+	provider, account, model string,
+	window time.Duration,
+	estimatedWindowTokens int64,
+	observedCooldown time.Duration,
+) SubscriptionQuotaStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st := s.estimator.RecordQuotaTrip(provider, account, model, window, estimatedWindowTokens, observedCooldown)
+	s.saveLocked()
+	return st
 }
 
 // snapshot returns a consistent copy of usage, optionally filtered by job or workstream.
@@ -792,13 +887,23 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	quotas := s.estimator.Snapshot()
+	var windows []SubscriptionWindowUsage
+	if len(quotas) > 0 {
+		windows = make([]SubscriptionWindowUsage, 0, len(quotas))
+		for _, q := range quotas {
+			windows = append(windows, q.WindowUsage())
+		}
+	}
 	out := UsageSnapshot{
 		PricingVersion:      s.pricingVersion,
 		Defaults:            s.limits,
 		Jobs:                map[string]SubjectUsage{},
 		Workstreams:         map[string]SubjectUsage{},
 		Overrides:           slices.Clone(s.overrides),
-		SubscriptionWindows: s.windows.Snapshot(),
+		BillingModes:        map[string]BillingModeUsageSummary{},
+		SubscriptionWindows: windows,
+		SubscriptionQuotas:  quotas,
 	}
 	if out.Overrides == nil {
 		out.Overrides = []OverrideRecord{}
@@ -824,6 +929,41 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 		}
 		s.refreshSubjectLocked(u)
 		out.Workstreams[id] = cloneSubjectUsage(u)
+	}
+	if jobFilter == "" && wsFilter == "" {
+		for mode, bm := range s.billingModes {
+			cp := bm.Clone()
+			if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
+				cp.JobCount = len(jobs)
+			}
+			out.BillingModes[string(mode)] = cp
+		}
+	} else {
+		for _, j := range out.Jobs {
+			mode := j.BillingMode.Normalize()
+			if j.BillingMode == "" {
+				mode = BillingAPI
+			}
+			key := string(mode)
+			bm := out.BillingModes[key]
+			bm.BillingMode = mode
+			bm.InputTokens += j.InputTokens
+			bm.OutputTokens += j.OutputTokens
+			bm.CacheReadTokens += j.CacheReadTokens
+			bm.CacheWriteTokens += j.CacheWriteTokens
+			bm.TotalTokens += j.TotalTokens
+			bm.Requests += j.Requests
+			bm.JobCount++
+			if mode == BillingAPI && j.CostUSD != nil {
+				var cur float64
+				if bm.CostUSD != nil {
+					cur = *bm.CostUSD
+				}
+				next := cur + *j.CostUSD
+				bm.CostUSD = &next
+			}
+			out.BillingModes[key] = bm
+		}
 	}
 	return out
 }

@@ -586,7 +586,12 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 	if resp.StatusCode >= 400 {
 		errHash = hashErrorSignature(resp.StatusCode, parsed.errSnippet)
 	}
-	winSnap := g.meter.store.recordResponse(responseRecord{
+	quotaTrip := billingMode == BillingSubscription && IsUpstreamQuotaTrip(resp.StatusCode, parsed.errSnippet)
+	var observedCooldown time.Duration
+	if quotaTrip {
+		observedCooldown = ParseRetryAfter(resp.Header.Get("Retry-After"), g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+	}
+	quotaSnap := g.meter.store.recordResponse(responseRecord{
 		Grant:                 grant,
 		Usage:                 parsed.usage,
 		CostUSD:               costUSD,
@@ -598,6 +603,8 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		EstimatedWindowTokens: estimatedWindowTokens,
 		StatusCode:            resp.StatusCode,
 		ErrHash:               errHash,
+		QuotaTrip:             quotaTrip,
+		ObservedCooldown:      observedCooldown,
 	})
 
 	end := time.Now().UTC()
@@ -615,10 +622,13 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		Usage:      parsed.usage,
 		CostUSD:    costUSD,
 	}
-	if winSnap != nil {
-		ev.WindowTokens = winSnap.TotalTokens
-		ev.WindowEstimatedTokens = winSnap.EstimatedWindowTokens
-		ev.WindowSeconds = winSnap.WindowSeconds
+	if quotaSnap != nil {
+		ev.WindowTokens = quotaSnap.TotalTokens
+		ev.WindowEstimatedTokens = quotaSnap.EstimatedWindowTokens
+		ev.WindowSeconds = quotaSnap.WindowSeconds
+		ev.QuotaUsedPct = cloneFloat64Ptr(quotaSnap.EstimatedQuotaUsedPct)
+		ev.CalibrationSamples = quotaSnap.CalibrationSamples
+		ev.Confidence = quotaSnap.Confidence
 	}
 	g.meter.otlp.emit(ev)
 

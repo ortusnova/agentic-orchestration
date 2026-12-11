@@ -38,6 +38,9 @@ type OTLPEvent struct {
 	WindowTokens          int64
 	WindowEstimatedTokens int64
 	WindowSeconds         int64
+	QuotaUsedPct          *float64
+	CalibrationSamples    int
+	Confidence            QuotaConfidence
 	StopCause             string
 	FallbackCount         int64
 	Errored               bool
@@ -94,6 +97,10 @@ func (e *otlpExporter) emit(ev OTLPEvent) {
 	if ev.CostUSD != nil {
 		c := *ev.CostUSD
 		ev.CostUSD = &c
+	}
+	if ev.QuotaUsedPct != nil {
+		p := *ev.QuotaUsedPct
+		ev.QuotaUsedPct = &p
 	}
 
 	e.mu.Lock()
@@ -289,6 +296,19 @@ func (e *otlpExporter) buildMetricsPayload(ev OTLPEvent) map[string]any {
 			},
 		}
 	}
+	gaugeDouble := func(name, unit string, val float64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"gauge": map[string]any{
+				"dataPoints": []map[string]any{{
+					"attributes":   attrs,
+					"timeUnixNano": endNano,
+					"asDouble":     val,
+				}},
+			},
+		}
+	}
 
 	metrics := []map[string]any{
 		sumInt("acp.sessions", "1", 1),
@@ -312,6 +332,9 @@ func (e *otlpExporter) buildMetricsPayload(ev OTLPEvent) map[string]any {
 	}
 	if billing == BillingModeSubscription && ev.WindowSeconds > 0 {
 		metrics = append(metrics, gaugeInt("acp.subscription.window_tokens", "{token}", ev.WindowTokens))
+		if ev.QuotaUsedPct != nil {
+			metrics = append(metrics, gaugeDouble("acp.subscription.estimated_quota_used_pct", "%", *ev.QuotaUsedPct))
+		}
 	}
 
 	return map[string]any{
@@ -352,6 +375,15 @@ func (e *otlpExporter) buildTracesPayload(ev OTLPEvent) map[string]any {
 		)
 		if ev.WindowEstimatedTokens > 0 {
 			attrs = append(attrs, kvInt("acp.subscription.estimated_window_tokens", ev.WindowEstimatedTokens))
+		}
+		if ev.Confidence != "" {
+			attrs = append(attrs,
+				kvStr("acp.subscription.confidence", string(ev.Confidence)),
+				kvInt("acp.subscription.calibration_samples", int64(ev.CalibrationSamples)),
+			)
+		}
+		if ev.QuotaUsedPct != nil {
+			attrs = append(attrs, kvFloat("acp.subscription.estimated_quota_used_pct", *ev.QuotaUsedPct))
 		}
 	}
 	span := map[string]any{

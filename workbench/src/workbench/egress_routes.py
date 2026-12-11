@@ -10,7 +10,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .auth import APPROVER, PLANNER, Identity
-from .egress import EgressClient, EgressError
+from .egress import (
+    ACPGatewayClient,
+    EgressClient,
+    EgressError,
+    extract_billing_modes,
+    extract_subscription_quotas,
+    merge_billing_modes,
+)
 from .projects import ProjectManager
 
 log = logging.getLogger(__name__)
@@ -25,7 +32,13 @@ class BudgetOverrideBody(BaseModel):
     reason: str = ""
 
 
-def egress_router(projects: ProjectManager, egress: EgressClient | None, require_role) -> APIRouter:
+def egress_router(
+    projects: ProjectManager,
+    egress: EgressClient | None,
+    require_role,
+    *,
+    acp_gateway: ACPGatewayClient | None = None,
+) -> APIRouter:
     router = APIRouter()
     planner = require_role(PLANNER)
     approver = require_role(APPROVER)
@@ -61,13 +74,60 @@ def egress_router(projects: ProjectManager, egress: EgressClient | None, require
         return job, ws, reason
 
     async def _fetch_usage(job: str | None = None, workstream_id: str | None = None) -> dict[str, Any]:
-        if egress is None:
+        if egress is None and acp_gateway is None:
             return {"configured": False, "jobs": {}, "workstreams": {}, "overrides": []}
-        try:
-            data = await egress.usage(job=job, workstream_id=workstream_id)
-        except EgressError as exc:
-            raise _egress_failure(exc) from exc
-        return {"configured": True, **data}
+        data: dict[str, Any] = {}
+        warnings: list[str] = []
+        egress_exc: EgressError | None = None
+        if egress is not None:
+            try:
+                data = await egress.usage(job=job, workstream_id=workstream_id)
+            except EgressError as exc:
+                egress_exc = exc
+                if acp_gateway is None:
+                    raise _egress_failure(exc) from exc
+                warnings.append(f"cp-egress: {exc}")
+
+        acp_data: dict[str, Any] | None = None
+        if acp_gateway is not None:
+            try:
+                acp_data = await acp_gateway.status()
+            except EgressError as exc:
+                if egress is None or egress_exc is not None:
+                    raise _egress_failure(egress_exc or exc) from exc
+                warnings.append(f"acp-gateway: {exc}")
+
+        if acp_gateway is None:
+            out: dict[str, Any] = {"configured": True, **data}
+            if "subscription_quotas" not in out:
+                out["subscription_quotas"] = extract_subscription_quotas(data, source="cp-egress")
+            if "billing_modes" not in out:
+                out["billing_modes"] = extract_billing_modes(data)
+            return out
+
+        quotas = extract_subscription_quotas(data if data else None, source="cp-egress") + extract_subscription_quotas(
+            acp_data, source="acp-gateway"
+        )
+        quotas.sort(key=lambda q: (q.get("source", ""), q["provider"], q["account"], q["model"]))
+        billing_modes = merge_billing_modes(
+            extract_billing_modes(data if data else None),
+            extract_billing_modes(acp_data),
+        )
+        out = {
+            "configured": egress is not None,
+            "acp_gateway_configured": True,
+            "jobs": {},
+            "workstreams": {},
+            "overrides": [],
+            **data,
+            "subscription_quotas": quotas,
+            "billing_modes": billing_modes,
+        }
+        if isinstance(acp_data, dict) and isinstance(acp_data.get("breaker"), dict):
+            out["acp_breaker"] = acp_data["breaker"]
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     async def _apply_override(body: BudgetOverrideBody, who: Identity) -> dict[str, Any]:
         if egress is None:

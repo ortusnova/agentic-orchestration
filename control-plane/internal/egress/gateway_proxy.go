@@ -221,7 +221,12 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 	if out.status >= 400 {
 		errHash = hashErrorSignature(out.status, out.errSnippet)
 	}
-	winSnap := g.meter.store.recordResponse(responseRecord{
+	quotaTrip := billing == BillingSubscription && IsUpstreamQuotaTrip(out.status, out.errSnippet)
+	var observedCooldown time.Duration
+	if quotaTrip {
+		observedCooldown = ParseRetryAfter(out.retryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+	}
+	quotaSnap := g.meter.store.recordResponse(responseRecord{
 		Grant:                 grant,
 		Usage:                 usage,
 		CostUSD:               costUSD,
@@ -233,6 +238,8 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		EstimatedWindowTokens: out.estimatedWindowTokens,
 		StatusCode:            out.status,
 		ErrHash:               errHash,
+		QuotaTrip:             quotaTrip,
+		ObservedCooldown:      observedCooldown,
 	})
 	ev := otlpEvent{
 		Start:      start,
@@ -257,10 +264,13 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		CostUSD:    costUSD,
 		Estimated:  out.estimated,
 	}
-	if winSnap != nil {
-		ev.WindowTokens = winSnap.TotalTokens
-		ev.WindowEstimatedTokens = winSnap.EstimatedWindowTokens
-		ev.WindowSeconds = winSnap.WindowSeconds
+	if quotaSnap != nil {
+		ev.WindowTokens = quotaSnap.TotalTokens
+		ev.WindowEstimatedTokens = quotaSnap.EstimatedWindowTokens
+		ev.WindowSeconds = quotaSnap.WindowSeconds
+		ev.QuotaUsedPct = cloneFloat64Ptr(quotaSnap.EstimatedQuotaUsedPct)
+		ev.CalibrationSamples = quotaSnap.CalibrationSamples
+		ev.Confidence = quotaSnap.Confidence
 	}
 	if out.failure != "" {
 		ev.FailureClass = string(out.failure)
@@ -303,6 +313,7 @@ func (g *Gate) gatewayCost(out *gatewayOutcome, model string) *float64 {
 type gatewayOutcome struct {
 	usage      UsageTokens
 	errSnippet string
+	retryAfter string
 	status     int
 	backend    string
 	// requested is the upstream model ID the serving target declares.
@@ -495,7 +506,35 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			continue
 		}
 		if failure := ClassifyStatus(resp.StatusCode); failure.FailsOver() {
+			retryAfter := resp.Header.Get("Retry-After")
 			snippet := reapGatewayResponse(resp)
+			if IsUpstreamQuotaTrip(resp.StatusCode, snippet) {
+				billing := g.meter.pricing.EffectiveBillingMode(be.BillingMode, target.Model)
+				if billing == BillingSubscription {
+					cooldown := ParseRetryAfter(retryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+					qSnap := g.meter.store.recordQuotaTrip(
+						be.Name,
+						be.Account,
+						target.Model,
+						be.SubscriptionWindow,
+						be.EstimatedWindowTokens,
+						cooldown,
+					)
+					logTripAttrs := append(attrs,
+						slog.String("provider", qSnap.Provider),
+						slog.String("account", qSnap.Account),
+						slog.String("model", qSnap.Model),
+						slog.Int("calibration_samples", qSnap.CalibrationSamples),
+						slog.String("confidence", string(qSnap.Confidence)),
+						slog.Int64("tokens_consumed_in_window", qSnap.TokensConsumedInWindow),
+						slog.Int64("observed_cooldown_seconds", int64(cooldown/time.Second)),
+					)
+					if qSnap.EstimatedWindowCapacityTokens != nil {
+						logTripAttrs = append(logTripAttrs, slog.Int64("estimated_window_capacity_tokens", *qSnap.EstimatedWindowCapacityTokens))
+					}
+					g.log.Warn("egress subscription quota trip calibrated", logTripAttrs...)
+				}
+			}
 			lastErr = fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet)
 			lastStatus = resp.StatusCode
 			lastFailure = failure
@@ -506,7 +545,9 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			continue
 		}
 		g.breakers.success(key)
+		retryAfter := resp.Header.Get("Retry-After")
 		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, candidate.body)
+		out.retryAfter = retryAfter
 		out.backend = target.Backend
 		out.requested = target.Model
 		out.protocol = protocol

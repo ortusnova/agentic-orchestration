@@ -209,7 +209,7 @@ type acpBridgeSession struct {
 	sessUsage       egress.UsageTokens
 	sessCostUSD     *float64
 	sessEstimated   bool
-	lastWindowSnap  *egress.SubscriptionWindowUsage
+	lastQuotaSnap   *SubscriptionQuotaStatus
 }
 
 func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
@@ -404,10 +404,14 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 			costCopy = &c
 		}
 		estimated := s.sessEstimated
-		var winCopy *egress.SubscriptionWindowUsage
-		if s.lastWindowSnap != nil {
-			w := *s.lastWindowSnap
-			winCopy = &w
+		var quotaCopy *SubscriptionQuotaStatus
+		if s.lastQuotaSnap != nil {
+			q := *s.lastQuotaSnap
+			if q.EstimatedQuotaUsedPct != nil {
+				p := *q.EstimatedQuotaUsedPct
+				q.EstimatedQuotaUsedPct = &p
+			}
+			quotaCopy = &q
 		}
 		s.usageMu.Unlock()
 
@@ -432,10 +436,13 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 			FallbackCount:    fallbackCount,
 			Errored:          errored,
 		}
-		if winCopy != nil {
-			ev.WindowTokens = winCopy.TotalTokens
-			ev.WindowEstimatedTokens = winCopy.EstimatedWindowTokens
-			ev.WindowSeconds = winCopy.WindowSeconds
+		if quotaCopy != nil {
+			ev.WindowTokens = quotaCopy.TotalTokens
+			ev.WindowEstimatedTokens = quotaCopy.EstimatedWindowTokens
+			ev.WindowSeconds = quotaCopy.WindowSeconds
+			ev.QuotaUsedPct = quotaCopy.EstimatedQuotaUsedPct
+			ev.CalibrationSamples = quotaCopy.CalibrationSamples
+			ev.Confidence = quotaCopy.Confidence
 		}
 		s.gw.otlp.emit(ev)
 	}()
@@ -637,6 +644,29 @@ func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, e
 
 	tripped, _ := s.gw.breaker.Trip(cause, err.Error(), cooldown)
 	s.gw.fallbackSessions.Add(1)
+	if cause == StopQuotaExceeded {
+		observedCooldown := ParseQuotaCooldown(err, s.gw.now().UTC(), cooldown)
+		if qSnap := s.gw.recordQuotaTrip(s.resolved, s.currentModel(), observedCooldown); qSnap != nil {
+			s.usageMu.Lock()
+			q := *qSnap
+			s.lastQuotaSnap = &q
+			s.usageMu.Unlock()
+			tripAttrs := []any{
+				slog.String("job_id", s.key.JobID),
+				slog.String("provider", qSnap.Provider),
+				slog.String("account", qSnap.Account),
+				slog.String("model", qSnap.Model),
+				slog.Int64("tokens_consumed_in_window", qSnap.TokensConsumedInWindow),
+				slog.Int("calibration_samples", qSnap.CalibrationSamples),
+				slog.String("confidence", string(qSnap.Confidence)),
+				slog.Int64("observed_cooldown_seconds", qSnap.LastObservedCooldownSeconds),
+			}
+			if qSnap.EstimatedWindowCapacityTokens != nil {
+				tripAttrs = append(tripAttrs, slog.Int64("estimated_window_capacity_tokens", *qSnap.EstimatedWindowCapacityTokens))
+			}
+			s.gw.log.Warn("acp-gateway subscription quota trip calibrated", tripAttrs...)
+		}
+	}
 	s.gw.log.Warn("acp-gateway session: fallback triggered",
 		slog.String("job_id", s.key.JobID),
 		slog.Uint64("attempt", s.key.Attempt),
@@ -1035,7 +1065,7 @@ func (s *acpBridgeSession) recordCompletedTurn() {
 	s.usageMu.Unlock()
 
 	model := s.currentModel()
-	costUSD, winSnap := s.gw.recordUsage(s.workstreamID, s.key.JobID, s.resolved, model, turnUsage)
+	costUSD, quotaSnap := s.gw.recordUsage(s.workstreamID, s.key.JobID, s.resolved, model, turnUsage)
 
 	s.usageMu.Lock()
 	s.sessUsage.InputTokens += turnUsage.InputTokens
@@ -1053,9 +1083,9 @@ func (s *acpBridgeSession) recordCompletedTurn() {
 		next := cur + *costUSD
 		s.sessCostUSD = &next
 	}
-	if winSnap != nil {
-		w := *winSnap
-		s.lastWindowSnap = &w
+	if quotaSnap != nil {
+		q := *quotaSnap
+		s.lastQuotaSnap = &q
 	}
 	s.usageMu.Unlock()
 }
