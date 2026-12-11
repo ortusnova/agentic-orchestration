@@ -133,8 +133,10 @@ for p in "$@"; do
 		fi
 		fsize="$(wc -c < "./$p" | tr -d '[:space:]')"
 		if [ "$fsize" -gt "$max_bytes" ] 2>/dev/null; then
-			printf 'T %s\n%s' "$plen" "$p"
-			continue
+			if [ "$fsize" -gt 16777216 ] 2>/dev/null || ! git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+				printf 'T %s\n%s' "$plen" "$p"
+				continue
+			fi
 		fi
 	fi
 	if [ -e "./$p" ] || [ -L "./$p" ]; then
@@ -152,7 +154,7 @@ for p in "$@"; do
 			continue
 			;;
 	esac
-	git -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --cached --no-color --no-ext-diff --no-renames "$base" -- "$p" > "$tmpdiff" 2>/dev/null || true
+	git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false diff --cached --no-color --no-ext-diff --no-textconv --no-renames "$base" -- "$p" > "$tmpdiff" 2>/dev/null || true
 	dlen="$(wc -c < "$tmpdiff" | tr -d '[:space:]')"
 	if [ -z "$dlen" ] || [ "$dlen" -eq 0 ] 2>/dev/null; then
 		continue
@@ -214,8 +216,12 @@ func probeWorkspaceDetail(ctx context.Context, m machine.Machine, s seed) (proto
 
 func parseWorkspaceProbeOutput(raw []byte, branch string) (protocol.WorkspaceState, []string) {
 	st := protocol.WorkspaceState{Branch: branch}
-	const statusMarker = "STATUS_BEGIN\n"
-	headerBytes, statusBytes, _ := bytes.Cut(raw, []byte(statusMarker))
+	var headerBytes, statusBytes []byte
+	if bytes.HasPrefix(raw, []byte("STATUS_BEGIN\n")) {
+		statusBytes = raw[len("STATUS_BEGIN\n"):]
+	} else {
+		headerBytes, statusBytes, _ = bytes.Cut(raw, []byte("\nSTATUS_BEGIN\n"))
+	}
 
 	for line := range strings.SplitSeq(string(headerBytes), "\n") {
 		line = strings.TrimSuffix(line, "\r")
@@ -486,6 +492,13 @@ func matchExcludePattern(clean string, segs []string, base, rawPattern string) b
 		}
 		if prefix, ok := strings.CutSuffix(pat, "/**"); ok && !strings.Contains(prefix, "**") {
 			return clean == prefix || strings.HasPrefix(clean, prefix+"/")
+		}
+		if prefix, suffix, ok := strings.Cut(pat, "/**/"); ok && !strings.Contains(prefix, "*") {
+			if rest, ok := strings.CutPrefix(clean, prefix+"/"); ok {
+				restSegs := strings.Split(rest, "/")
+				return matchExcludePattern(rest, restSegs, base, "**/"+suffix)
+			}
+			return false
 		}
 	}
 	if !strings.Contains(pat, "/") {

@@ -701,3 +701,86 @@ sleep 60
 		})
 	}
 }
+
+func TestWorkspaceProbeStatusMarkerAndLargeTrackedFileEdit(t *testing.T) {
+	t.Run("commit subject containing STATUS_BEGIN does not corrupt dirty status", func(t *testing.T) {
+		h := newHarness(t, defaults())
+		script := `
+set -eu
+read first_turn
+printf "hello\n" > marker.txt
+git add marker.txt
+git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "feat: handle STATUS_BEGIN"
+echo "dirty after marker commit" >> README.md
+echo "ready-probe"
+cat >/dev/null
+`
+		offerShellJob(t, h, "ONS-MARKER", script, func(j *fakecp.Job) {
+			j.KeepInputOpen = true
+			j.AskWorkspaceAfter = "ready-probe"
+		})
+		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-MARKER", 1) > 0 })
+
+		ws, ok := h.fake.WorkspaceState("ONS-MARKER", 1)
+		if !ok {
+			t.Fatal("missing workspace probe state")
+		}
+		if ws.CommitsAhead != 1 || !slices.Equal(ws.RecentCommits, []string{"feat: handle STATUS_BEGIN"}) {
+			t.Errorf("commits = (%d, %q), want (1, [feat: handle STATUS_BEGIN])", ws.CommitsAhead, ws.RecentCommits)
+		}
+		if ws.DirtyCount != 1 || !slices.Equal(ws.DirtyFiles, []string{"README.md"}) {
+			t.Errorf("dirty = (%d, %v), want (1, [README.md])", ws.DirtyCount, ws.DirtyFiles)
+		}
+	})
+
+	t.Run("small edit to large tracked file is captured while oversized untracked file is truncated", func(t *testing.T) {
+		h := newHarness(t, defaults())
+		seed := seedBundle(t, "sortie/ONS-LARGETRACKED")
+		// Create and commit a >2 MiB tracked file, then append one line to it
+		// (tiny unified diff), plus create a >2 MiB untracked file (must be
+		// truncated) and a middle-glob excluded path.
+		script := `
+set -eu
+read line
+awk 'BEGIN { line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"; for (i = 0; i < 36000; i++) print line }' > large_tracked.txt
+git add large_tracked.txt
+git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "chore: add large tracked file"
+printf "one small appended line\n" >> large_tracked.txt
+cp large_tracked.txt large_untracked.txt
+mkdir -p pkg/a/b
+printf "skip me\n" > pkg/a/b/ignored.txt
+`
+		offerShellJob(t, h, "ONS-LARGETRACKED", script, func(j *fakecp.Job) {
+			j.Seed = seed
+			j.Run.WIPExclude = []string{"pkg/**/ignored.txt"}
+		})
+		h.waitFor("report", 25*time.Second, func() bool { return h.fake.Count("report", "ONS-LARGETRACKED", 1) > 0 })
+
+		res, ok := h.fake.Result("ONS-LARGETRACKED", 1)
+		if !ok || len(res.WIPPatch) == 0 {
+			t.Fatalf("want non-empty wip_patch, got %+v (%v)", res, ok)
+		}
+		if len(res.WIPPatch) > protocol.MaxWIPPatchFile {
+			t.Fatalf("len(WIPPatch) = %d exceeds MaxWIPPatchFile", len(res.WIPPatch))
+		}
+		reps := h.reports("ONS-LARGETRACKED", 1)
+		if len(reps) != 1 || reps[0].WIP == nil {
+			t.Fatalf("reports = %+v, want WIP summary", reps)
+		}
+		wip := reps[0].WIP
+		if !wip.Captured || !wip.Uploaded || !wip.Truncated || !slices.Contains(wip.TruncatedFiles, "large_untracked.txt") {
+			t.Errorf("wip = %+v, want captured+uploaded+truncated with large_untracked.txt", wip)
+		}
+		if wip.ExcludedCount < 1 || strings.Contains(string(res.WIPPatch), "ignored.txt") {
+			t.Errorf("expected pkg/a/b/ignored.txt excluded; wip=%+v", wip)
+		}
+		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-LARGETRACKED")
+		got, err := os.ReadFile(filepath.Join(appliedDir, "large_tracked.txt"))
+		if err != nil || !strings.HasSuffix(string(got), "one small appended line\n") {
+			t.Errorf("large_tracked.txt did not preserve appended edit (err=%v, len=%d)", err, len(got))
+		}
+		if _, err := os.Stat(filepath.Join(appliedDir, "large_untracked.txt")); !os.IsNotExist(err) {
+			t.Errorf("large_untracked.txt should have been truncated")
+		}
+	})
+}
