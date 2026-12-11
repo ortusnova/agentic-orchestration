@@ -25,6 +25,8 @@ const (
 	GatewayChatPath = "/v1/llm/chat/completions"
 	// GatewayResponsesPath serves POST /v1/llm/responses.
 	GatewayResponsesPath = "/v1/llm/responses"
+	// GatewayEmbeddingsPath serves POST /v1/llm/embeddings.
+	GatewayEmbeddingsPath = "/v1/llm/embeddings"
 	// GatewayModelsPath is the same catalog as GatewayPath, under the
 	// prefix a worker's OpenAI client is pointed at.
 	GatewayModelsPath = "/v1/llm/models"
@@ -124,17 +126,26 @@ func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 
 var errClientCanceled = errors.New("gateway client context canceled")
 
+func gatewaySpanName(path string) string {
+	if path == "/embeddings" {
+		return "gen_ai.embeddings"
+	}
+	return "gen_ai.chat"
+}
+
 // serveGateway serves one request of the OpenAI-compatible gateway: it admits
-// the worker by Pomerium's identity header and the introspected job token, maps
-// the logical alias to its ordered targets, refuses fail-closed before dialing
-// anything, dials the first healthy backend and streams its answer unbuffered,
-// then meters it and exports its telemetry.
+// the caller by Pomerium's identity header and introspected job token (or, when
+// absent, an internal control-plane bearer token), maps the logical alias to
+// its ordered targets, refuses fail-closed before dialing anything, dials the
+// first healthy backend and streams its answer unbuffered, then meters it and
+// exports its telemetry.
 func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string) {
 	start := time.Now().UTC()
-	worker, grant, ok := g.authenticateGateway(w, r)
+	caller, ok := g.authenticateGateway(w, r)
 	if !ok {
 		return
 	}
+	worker, grant := caller.worker, caller.grant
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeGatewayError(w, &GatewayError{Status: http.StatusMethodNotAllowed, Type: "invalid_request_error", Message: "POST only"})
@@ -164,14 +175,19 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		}
 	}
 	// Fail-closed quota & runaway watchdog check BEFORE dialing nono or any
-	// local backend, over the body exactly as the worker sent it.
-	if breach := g.meter.store.checkAndTrack(grant, hashPromptRequest(r.Method, r.URL.Path, body)); breach != nil {
+	// local backend, over the body exactly as the worker sent it. Trusted
+	// cluster-internal control-plane services still record request counts
+	// without applying per-job runaway loop or budget lockouts.
+	if caller.internal {
+		g.meter.store.recordRequest(grant)
+	} else if breach := g.meter.store.checkAndTrack(grant, hashPromptRequest(r.Method, r.URL.Path, body)); breach != nil {
 		g.log.Warn("egress gateway blocked",
 			append(attrs, slog.String("stop_reason", breach.StopReason), slog.String("scope", breach.Scope))...)
 		model, _ := gatewayRequestBodyModel(body)
 		g.meter.otlp.emit(otlpEvent{
 			Start:      start,
 			End:        time.Now().UTC(),
+			SpanName:   gatewaySpanName(path),
 			JobID:      grant.Job,
 			Workstream: grant.Workstream(),
 			Attempt:    grant.Attempt,
@@ -240,10 +256,12 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		ErrHash:               errHash,
 		QuotaTrip:             quotaTrip,
 		ObservedCooldown:      observedCooldown,
+		Internal:              caller.internal,
 	})
 	ev := otlpEvent{
 		Start:      start,
 		End:        time.Now().UTC(),
+		SpanName:   gatewaySpanName(path),
 		JobID:      grant.Job,
 		Workstream: grant.Workstream(),
 		Attempt:    grant.Attempt,
@@ -573,6 +591,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	g.meter.otlp.emit(otlpEvent{
 		Start:        start,
 		End:          time.Now().UTC(),
+		SpanName:     gatewaySpanName(path),
 		JobID:        grant.Job,
 		Workstream:   grant.Workstream(),
 		Attempt:      grant.Attempt,

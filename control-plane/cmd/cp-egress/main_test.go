@@ -178,4 +178,18 @@ func TestWorkstreamIntakeAndMCPFlags(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for negative -event-intake-cooldown")
 	}
+
+	// Gateway internal token flag / env var binds GatewayInternalTokenFile.
+	tokFile := filepath.Join(dir, "gateway-internal-token")
+	if err := os.WriteFile(tokFile, []byte("internal-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CP_LLM_GATEWAY_INTERNAL_TOKEN_FILE", tokFile)
+	_, cfg, err = parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags with CP_LLM_GATEWAY_INTERNAL_TOKEN_FILE: %v", err)
+	}
+	if cfg.GatewayInternalTokenFile != tokFile {
+		t.Fatalf("GatewayInternalTokenFile = %q, want %q", cfg.GatewayInternalTokenFile, tokFile)
+	}
 }

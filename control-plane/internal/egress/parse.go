@@ -12,7 +12,7 @@ import (
 
 // maxNonStreamParseBytes bounds how many bytes we buffer for non-streaming
 // JSON usage extraction so a huge unexpected body never exhausts memory.
-const maxNonStreamParseBytes = 4 << 20
+const maxNonStreamParseBytes = 16 << 20
 
 // genAISystem is the OpenTelemetry gen_ai.system value of a declared LLM
 // host or gateway backend: its name as it is, lower-cased and without a port.
@@ -175,6 +175,7 @@ type usagePayload struct {
 	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 	PromptTokens             int64 `json:"prompt_tokens"`
 	CompletionTokens         int64 `json:"completion_tokens"`
+	TotalTokens              int64 `json:"total_tokens"`
 	PromptTokensDetails      *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
@@ -244,6 +245,10 @@ func applyUsagePayload(dst *UsageTokens, u *usagePayload) {
 		if u.CompletionTokens > dst.OutputTokens {
 			dst.OutputTokens = u.CompletionTokens
 		}
+		return
+	}
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadInputTokens == 0 && u.CacheCreationInputTokens == 0 && u.TotalTokens > dst.InputTokens {
+		dst.InputTokens = u.TotalTokens
 		return
 	}
 	// Anthropic / OpenAI Responses API style fields.

@@ -29,6 +29,7 @@ type otlpEvent struct {
 	Usage      UsageTokens
 	CostUSD    *float64
 	StopReason string // non-empty on quota_exceeded / runaway_loop breach
+	SpanName   string // optional OTLP span name (defaults to "gen_ai.chat")
 
 	// Channel is the meter that answered: empty for the TLS-MITM path, and
 	// GatewayChannel for the OpenAI-compatible gateway.
@@ -435,10 +436,14 @@ func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
 	if ev.StopReason != "" || ev.StatusCode >= 400 {
 		status = map[string]any{"code": 2, "message": ev.StopReason} // ERROR
 	}
+	spanName := ev.SpanName
+	if spanName == "" {
+		spanName = "gen_ai.chat"
+	}
 	span := map[string]any{
 		"traceId":           randomHex(16),
 		"spanId":            randomHex(8),
-		"name":              "gen_ai.chat",
+		"name":              spanName,
 		"kind":              3, // SPAN_KIND_CLIENT
 		"startTimeUnixNano": strconv.FormatInt(ev.Start.UnixNano(), 10),
 		"endTimeUnixNano":   strconv.FormatInt(ev.End.UnixNano(), 10),

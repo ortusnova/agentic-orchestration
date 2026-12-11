@@ -311,6 +311,7 @@ func TestGatewayAuthenticatesWorkerAndToken(t *testing.T) {
 		{http.MethodGet, GatewayModelsPath},
 		{http.MethodPost, GatewayChatPath},
 		{http.MethodPost, GatewayResponsesPath},
+		{http.MethodPost, GatewayEmbeddingsPath},
 	} {
 		for _, withToken := range []bool{false, true} {
 			var body io.Reader
@@ -1065,7 +1066,7 @@ func TestGatewayModelsCatalogUnderThePrefix(t *testing.T) {
 // gateway config.
 func TestGatewayWithoutConfigIs404(t *testing.T) {
 	env := newLLMTestEnv(t, nil, nil)
-	for _, p := range []string{GatewayChatPath, GatewayResponsesPath} {
+	for _, p := range []string{GatewayChatPath, GatewayResponsesPath, GatewayEmbeddingsPath} {
 		req, _ := http.NewRequest(http.MethodPost, env.gate.URL+p, strings.NewReader(gatewayChatBody))
 		req.Header.Set("Authorization", "Bearer "+env.sortie.mint("ONS-N", Flow))
 		resp, err := http.DefaultClient.Do(req)
@@ -1800,5 +1801,262 @@ func TestGatewayNonoConnectRefusalFailsOverWithoutLeakingBody(t *testing.T) {
 	}
 	if strings.Contains(string(b2), "secret.vendor") {
 		t.Fatalf("gateway leaked nono refusal body: %s", b2)
+	}
+}
+
+// TestGatewayEmbeddingsRoutingBillingAndOTLP proves POST /v1/llm/embeddings
+// resolves configured aliases (local/embed), rewrites the upstream model,
+// preserves OpenAI embeddings request/response fields, enforces billing_mode
+// (null cost_usd for local, priced cost_usd for api), and emits OTLP telemetry.
+func TestGatewayEmbeddingsRoutingBillingAndOTLP(t *testing.T) {
+	var (
+		gotPaths  []string
+		gotModels []string
+		mu        sync.Mutex
+	)
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		mu.Lock()
+		gotPaths = append(gotPaths, r.URL.Path)
+		if m, _ := body["model"].(string); m != "" {
+			gotModels = append(gotModels, m)
+		}
+		mu.Unlock()
+		if body["encoding_format"] != "float" || body["dimensions"] != float64(4) {
+			http.Error(w, "missing embeddings fields", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"object":"list","model":%q,"data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3,0.4]}],"usage":{"prompt_tokens":25,"total_tokens":25}}`, body["model"])
+	}))
+	t.Cleanup(localSrv.Close)
+
+	collectorURL, collected := newOTLPCollector(t)
+	pricing := writePricing(t, `{
+	  "version": "embed-test",
+	  "default": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
+	  "models": {
+	    "text-embedding-3-small": {"billing_mode": "api", "input_per_mtok": 20.0},
+	    "bge-m3": {"billing_mode": "local"}
+	  }
+	}`)
+
+	cfg := mustParseGateway(t, `{
+	  "backends": {
+	    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono", "billing_mode": "api",
+	              "headers": {"Authorization": "Bearer cp-egress-placeholder"}},
+	    "local": {"base_url": "`+localSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "local": [{"backend": "local", "model": "bge-m3"}],
+	    "embed": [{"backend": "cloud", "model": "text-embedding-3-small"}, {"backend": "local", "model": "bge-m3"}]
+	  }
+	}`)
+
+	nonoHandler := func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPaths = append(gotPaths, r.URL.Path)
+		mu.Unlock()
+		var body map[string]any
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		mu.Lock()
+		if m, _ := body["model"].(string); m != "" {
+			gotModels = append(gotModels, m)
+		}
+		mu.Unlock()
+		if wireAuthorization(r) != "Bearer sk-real-provider-key-never-in-egress" {
+			http.Error(w, "nono did not inject credential", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"object":"list","model":%q,"data":[{"object":"embedding","index":0,"embedding":[0.5,0.6,0.7,0.8]}],"usage":{"prompt_tokens":100000,"total_tokens":100000}}`, body["model"])
+	}
+
+	env := newGatewayEnv(t, cfg, nonoHandler, func(m *LLMMetering) {
+		m.OTLPEndpoint = collectorURL
+		m.PricingFile = pricing
+		m.DeployEnv = "prod"
+	})
+
+	// 1. Worker with Flow/GatewayFlow token requests alias "local".
+	localTok := env.sortie.mintWithWorkstream("ONS-EMB-LOCAL", "ws-emb-local")
+	rep1 := env.post(localTok, GatewayEmbeddingsPath, `{"model":"local","input":["hello world"],"encoding_format":"float","dimensions":4}`)
+	if rep1.Status != http.StatusOK {
+		t.Fatalf("POST %s (local) status = %d, body = %s", GatewayEmbeddingsPath, rep1.Status, rep1.Body)
+	}
+	if !strings.Contains(rep1.Body, `"embedding":[0.1,0.2,0.3,0.4]`) {
+		t.Fatalf("unexpected local embeddings body: %s", rep1.Body)
+	}
+
+	// 2. Worker requests alias "embed" (API-billed).
+	apiTok := env.sortie.mintWithWorkstream("ONS-EMB-API", "ws-emb-api")
+	rep2 := env.post(apiTok, GatewayEmbeddingsPath, `{"model":"embed","input":["hello cloud"],"encoding_format":"float","dimensions":4}`)
+	if rep2.Status != http.StatusOK {
+		t.Fatalf("POST %s (embed) status = %d, body = %s", GatewayEmbeddingsPath, rep2.Status, rep2.Body)
+	}
+
+	// 3. Unknown alias / raw upstream model ID fails closed 400 before dialing any backend.
+	bad := env.post(localTok, GatewayEmbeddingsPath, `{"model":"bge-m3","input":["nope"]}`)
+	if bad.Status != http.StatusBadRequest {
+		t.Fatalf("raw upstream model status = %d, want 400", bad.Status)
+	}
+
+	env.g.Close()
+	_, snap := env.getUsage(t)
+	if job := snap.Jobs["ONS-EMB-LOCAL"]; job.BillingMode != BillingLocal || job.CostUSD != nil || job.InputTokens != 25 {
+		t.Fatalf("local embedding usage = %+v, want billing_mode=local, cost_usd=nil, input_tokens=25", job)
+	}
+	if job := snap.Jobs["ONS-EMB-API"]; job.BillingMode != BillingAPI || job.CostUSD == nil || math.Abs(*job.CostUSD-2.0) > 1e-6 || job.InputTokens != 100000 {
+		t.Fatalf("api embedding usage = %+v, want billing_mode=api, cost_usd=2.0, input_tokens=100000", job)
+	}
+
+	mu.Lock()
+	pathsCopy := append([]string(nil), gotPaths...)
+	modelsCopy := append([]string(nil), gotModels...)
+	mu.Unlock()
+	if strings.Join(pathsCopy, ",") != "/v1/embeddings,/v1/embeddings" {
+		t.Fatalf("upstream paths = %v, want [/v1/embeddings /v1/embeddings]", pathsCopy)
+	}
+	if strings.Join(modelsCopy, ",") != "bge-m3,text-embedding-3-small" {
+		t.Fatalf("upstream models = %v, want [bge-m3 text-embedding-3-small]", modelsCopy)
+	}
+
+	allTelemetry := collected.all()
+	for _, want := range []string{
+		"gen_ai.embeddings",
+		`"gen_ai.request.model"`, `"local"`, `"embed"`,
+		`"gen_ai.response.model"`, `"bge-m3"`, `"text-embedding-3-small"`,
+		`"llm.gateway.billing_mode"`, `"billing_mode"`,
+	} {
+		if !strings.Contains(allTelemetry, want) {
+			t.Fatalf("OTLP telemetry missing %s:\n%s", want, allTelemetry)
+		}
+	}
+}
+
+// TestGatewayInternalControlServiceAuthPreservesWorkerIsolation proves that
+// cluster-internal control-plane services (such as org-context) can call
+// /v1/llm/embeddings without X-Sortie-Worker-Identity using SORTIE_CONTROL_TOKEN
+// (or a dedicated internal token) without tripping per-job loop lockouts, while
+// worker job isolation remains strictly fail-closed.
+func TestGatewayInternalControlServiceAuthPreservesWorkerIsolation(t *testing.T) {
+	var seenAuth atomic.Value
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "" {
+			seenAuth.Store(got)
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"object":"list","model":%q,"data":[{"object":"embedding","index":0,"embedding":[0.25,0.5,0.75,1.0]}],"usage":{"total_tokens":12}}`, body.Model)
+	}))
+	t.Cleanup(localSrv.Close)
+
+	dedicatedInternalToken := "dedicated-org-context-token"
+	cfg := mustParseGateway(t, `{
+	  "backends": {
+	    "local": {"base_url": "`+localSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "local": [{"backend": "local", "model": "nomic-embed"}]
+	  }
+	}`)
+	env := newGatewayEnv(t, cfg, nil, func(m *LLMMetering) {
+		m.Limits = QuotaLimits{
+			MaxRequestsPerMin: 2,
+			MaxIdenticalLoops: 2,
+		}
+	})
+	env.g.gatewayInternalTokens = []string{dedicatedInternalToken}
+
+	// 1. Cluster-internal caller using SORTIE_CONTROL_TOKEN without X-Sortie-Worker-Identity
+	//    succeeds repeatedly across identical requests (org-context search/index bursts).
+	for i := range 4 {
+		req, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["same query"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+controlToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("internal request %d with controlToken = %d (%s), want 200", i, resp.StatusCode, b)
+		}
+	}
+
+	// 2. Dedicated internal token also succeeds without X-Sortie-Worker-Identity.
+	reqDed, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["dedicated"]}`))
+	reqDed.Header.Set("Content-Type", "application/json")
+	reqDed.Header.Set("Authorization", "Bearer "+dedicatedInternalToken)
+	respDed, err := http.DefaultClient.Do(reqDed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respDed.Body.Close()
+	if respDed.StatusCode != http.StatusOK {
+		t.Fatalf("internal request with dedicated token = %d, want 200", respDed.StatusCode)
+	}
+	if got, _ := seenAuth.Load().(string); got != "" {
+		t.Fatalf("control/internal bearer token leaked to upstream backend: %q", got)
+	}
+
+	// 3. Worker job isolation remains strict:
+	//    a) job token WITHOUT X-Sortie-Worker-Identity is refused 401.
+	jobTok := env.sortie.mintWithWorkstream("ONS-ISO", "ws-iso")
+	reqNoID, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["x"]}`))
+	reqNoID.Header.Set("Authorization", "Bearer "+jobTok)
+	respNoID, err := http.DefaultClient.Do(reqNoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respNoID.Body.Close()
+	if respNoID.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("job token without worker identity = %d, want 401", respNoID.StatusCode)
+	}
+
+	//    b) controlToken WITH X-Sortie-Worker-Identity still runs Sortie introspection and is refused 401.
+	reqSpoof, _ := http.NewRequest(http.MethodPost, env.gate.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["x"]}`))
+	reqSpoof.Header.Set("Authorization", "Bearer "+controlToken)
+	respSpoof, err := http.DefaultClient.Do(reqSpoof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respSpoof.Body.Close()
+	if respSpoof.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("controlToken with worker identity header = %d, want 401", respSpoof.StatusCode)
+	}
+
+	//    c) duplicate Authorization headers without identity header are refused 401.
+	reqDup, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["x"]}`))
+	reqDup.Header.Add("Authorization", "Bearer "+controlToken)
+	reqDup.Header.Add("Authorization", "Bearer "+controlToken)
+	respDup, err := http.DefaultClient.Do(reqDup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respDup.Body.Close()
+	if respDup.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("duplicate Authorization headers = %d, want 401", respDup.StatusCode)
+	}
+
+	//    d) worker request still enforces MaxIdenticalLoops = 2 on /v1/llm/embeddings.
+	if first := env.post(jobTok, GatewayEmbeddingsPath, `{"model":"local","input":["loop"]}`); first.Status != http.StatusOK {
+		t.Fatalf("first worker embedding = %d, want 200", first.Status)
+	}
+	if second := env.post(jobTok, GatewayEmbeddingsPath, `{"model":"local","input":["loop"]}`); second.Status != http.StatusTooManyRequests {
+		t.Fatalf("second identical worker embedding = %d, want 429 runaway_loop", second.Status)
+	}
+
+	_, snap := env.getUsage(t)
+	ctrlUsage := snap.Jobs["control-plane"]
+	if ctrlUsage.Requests != 5 || ctrlUsage.InputTokens != 60 || ctrlUsage.BillingMode != BillingLocal || ctrlUsage.CostUSD != nil {
+		t.Fatalf("control-plane usage = %+v, want requests=5, input_tokens=60, billing_mode=local, cost_usd=nil", ctrlUsage)
 	}
 }

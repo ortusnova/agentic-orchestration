@@ -94,8 +94,10 @@ def _build_env_overrides(
         env["ORG_CONTEXT_EGRESS_TOKEN"] = (
             Path(args.egress_token_file).read_text(encoding="utf-8").strip()
         )
+        env.pop("ORG_CONTEXT_EGRESS_TOKEN_FILE", None)
     elif getattr(args, "egress_token", ""):
         env["ORG_CONTEXT_EGRESS_TOKEN"] = args.egress_token
+        env.pop("ORG_CONTEXT_EGRESS_TOKEN_FILE", None)
     return env
 
 
@@ -227,8 +229,10 @@ def _serve_env_overrides(
         env[ENV_SORTIE_URL] = args.sortie_url
     if args.sortie_control_token_file:
         env[ENV_SORTIE_CONTROL_TOKEN_FILE] = args.sortie_control_token_file
+        env.pop(ENV_SORTIE_CONTROL_TOKEN, None)
     elif args.sortie_control_token:
         env[ENV_SORTIE_CONTROL_TOKEN] = args.sortie_control_token
+        env.pop(ENV_SORTIE_CONTROL_TOKEN_FILE, None)
     if args.identity_header:
         env[ENV_IDENTITY_HEADER] = args.identity_header
     if args.allowed_flows:

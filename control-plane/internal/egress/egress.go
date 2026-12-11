@@ -93,6 +93,14 @@ type Config struct {
 	// deduplicated OpenObserve, Forgejo/GitHub, Hatchet, and cron event intake.
 	// Nil keeps existing routes unchanged.
 	EventIntake *workstream.IntakeConfig
+	// GatewayInternalTokenFile optionally points to a bearer token secret file
+	// authenticating cluster-internal control-plane services (such as org-context)
+	// on /v1/llm/* routes without X-Sortie-Worker-Identity. SORTIE_CONTROL_TOKEN
+	// (ControlTokenFile) is always accepted for internal /v1/llm/* callers.
+	GatewayInternalTokenFile string
+	// GatewayInternalTokens optionally supplies in-memory internal gateway bearer
+	// tokens (used by tests or callers that already loaded the secret).
+	GatewayInternalTokens []string
 	// WorkstreamMCP, when set, mounts the policy-checked spawn_workstream MCP
 	// server (default /mcp/workstream) behind Pomerium worker identity and
 	// Sortie job-token introspection. Nil keeps existing routes unchanged.
@@ -133,15 +141,16 @@ func (gr Grant) Workstream() string {
 
 // Gate serves the egress route.
 type Gate struct {
-	cfg            Config
-	sortie         *url.URL
-	controlToken   string
-	nonoAuth       string
-	identityHeader string
-	client         *http.Client
-	log            *slog.Logger
-	forge          *forge
-	meter          *llmMeter
+	cfg                   Config
+	sortie                *url.URL
+	controlToken          string
+	gatewayInternalTokens []string
+	nonoAuth              string
+	identityHeader        string
+	client                *http.Client
+	log                   *slog.Logger
+	forge                 *forge
+	meter                 *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
 	breakers        *gatewayBreakers
 	workclassPolicy *workclass.PolicyEvaluator
@@ -178,6 +187,19 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("control token: %w", err)
 	}
+	var internalGatewayTokens []string
+	for _, tok := range cfg.GatewayInternalTokens {
+		if trimmed := strings.TrimSpace(tok); trimmed != "" {
+			internalGatewayTokens = append(internalGatewayTokens, trimmed)
+		}
+	}
+	if strings.TrimSpace(cfg.GatewayInternalTokenFile) != "" {
+		tok, err := ReadSecret(cfg.GatewayInternalTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("gateway internal token: %w", err)
+		}
+		internalGatewayTokens = append(internalGatewayTokens, tok)
+	}
 	pass, err := ReadSecret(cfg.NonoPassFile)
 	if err != nil {
 		return nil, fmt.Errorf("nono credential: %w", err)
@@ -186,14 +208,15 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	g := &Gate{
-		cfg:            cfg,
-		sortie:         u,
-		controlToken:   control,
-		nonoAuth:       "Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass)),
-		identityHeader: cfg.IdentityHeader,
-		client:         &http.Client{Timeout: 10 * time.Second},
-		log:            log,
-		breakers:       newGatewayBreakers(nil),
+		cfg:                   cfg,
+		sortie:                u,
+		controlToken:          control,
+		gatewayInternalTokens: internalGatewayTokens,
+		nonoAuth:              "Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass)),
+		identityHeader:        cfg.IdentityHeader,
+		client:                &http.Client{Timeout: 10 * time.Second},
+		log:                   log,
+		breakers:              newGatewayBreakers(nil),
 	}
 	if g.identityHeader == "" {
 		g.identityHeader = DefaultIdentityHeader
@@ -532,7 +555,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveGatewayModels(w, r)
 		return
 	}
-	if r.Method != http.MethodConnect && (r.URL.Path == GatewayChatPath || r.URL.Path == GatewayResponsesPath) {
+	if r.Method != http.MethodConnect && (r.URL.Path == GatewayChatPath || r.URL.Path == GatewayResponsesPath || r.URL.Path == GatewayEmbeddingsPath) {
 		path := strings.TrimPrefix(r.URL.Path, "/v1/llm")
 		if g.cfg.LLMGateway == nil {
 			g.log.Info("egress gateway refused", slog.String("worker", worker), slog.String("path", r.URL.Path), slog.String("reason", "no gateway configured"))

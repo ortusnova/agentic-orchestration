@@ -388,6 +388,7 @@ type responseRecord struct {
 	ErrHash               string
 	QuotaTrip             bool
 	ObservedCooldown      time.Duration
+	Internal              bool
 }
 
 type quotaStore struct {
@@ -674,6 +675,23 @@ func (s *quotaStore) runawayLocked(job string) *runawayState {
 	return rs
 }
 
+// recordRequest counts an internal control-plane request in usage metrics
+// without applying per-job quota or runaway-loop locks.
+func (s *quotaStore) recordRequest(grant Grant) {
+	now := s.nowFn().UTC()
+	ws := grant.Workstream()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	j := s.jobLocked(grant.Job, ws)
+	w := s.workstreamLocked(ws)
+	j.Requests++
+	j.UpdatedAt = now
+	w.Requests++
+	w.UpdatedAt = now
+}
+
 // checkAndTrack evaluates hard caps and runaway detectors before dialing nono.
 // When nil is returned, the request is permitted and tracked in the sliding window.
 func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
@@ -841,25 +859,28 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 		quotaSnap = &st
 	}
 
-	// Track consecutive identical upstream errors for runaway error-loop detection.
-	rs := s.runawayLocked(rec.Grant.Job)
-	if rec.StatusCode >= 400 && rec.ErrHash != "" {
-		if rs.lastErrHash == rec.ErrHash {
-			rs.identicalErrCount++
-		} else {
-			rs.lastErrHash = rec.ErrHash
-			rs.identicalErrCount = 1
+	// Track consecutive identical upstream errors for runaway error-loop detection
+	// for job-scoped worker requests only.
+	if !rec.Internal {
+		rs := s.runawayLocked(rec.Grant.Job)
+		if rec.StatusCode >= 400 && rec.ErrHash != "" {
+			if rs.lastErrHash == rec.ErrHash {
+				rs.identicalErrCount++
+			} else {
+				rs.lastErrHash = rec.ErrHash
+				rs.identicalErrCount = 1
+			}
+			if s.limits.MaxIdenticalLoops > 0 && rs.identicalErrCount >= s.limits.MaxIdenticalLoops {
+				j.RunawayLocked = true
+				s.refreshSubjectLocked(j)
+				s.log.Warn("egress runaway error loop locked job",
+					slog.String("job", rec.Grant.Job), slog.String("workstream_id", ws),
+					slog.Int("status", rec.StatusCode), slog.Int("consecutive", rs.identicalErrCount))
+			}
+		} else if rec.StatusCode > 0 && rec.StatusCode < 400 {
+			rs.lastErrHash = ""
+			rs.identicalErrCount = 0
 		}
-		if s.limits.MaxIdenticalLoops > 0 && rs.identicalErrCount >= s.limits.MaxIdenticalLoops {
-			j.RunawayLocked = true
-			s.refreshSubjectLocked(j)
-			s.log.Warn("egress runaway error loop locked job",
-				slog.String("job", rec.Grant.Job), slog.String("workstream_id", ws),
-				slog.Int("status", rec.StatusCode), slog.Int("consecutive", rs.identicalErrCount))
-		}
-	} else if rec.StatusCode > 0 && rec.StatusCode < 400 {
-		rs.lastErrHash = ""
-		rs.identicalErrCount = 0
 	}
 
 	s.saveLocked()

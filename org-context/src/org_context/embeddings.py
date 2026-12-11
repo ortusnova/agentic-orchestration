@@ -14,6 +14,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
@@ -28,6 +29,7 @@ ENV_EMBED_DIM = "ORG_CONTEXT_EMBED_DIM"
 ENV_EMBED_BATCH_SIZE = "ORG_CONTEXT_EMBED_BATCH_SIZE"
 ENV_EMBED_TIMEOUT = "ORG_CONTEXT_EMBED_TIMEOUT"
 ENV_EGRESS_TOKEN = "ORG_CONTEXT_EGRESS_TOKEN"
+ENV_EGRESS_TOKEN_FILE = "ORG_CONTEXT_EGRESS_TOKEN_FILE"
 
 DEFAULT_EGRESS_URL = "http://cp-egress:8080"
 DEFAULT_EMBED_MODEL = "embed"
@@ -157,6 +159,19 @@ def _validate_egress_token(token: str | None) -> str | None:
     return stripped
 
 
+def _read_token_value(direct: str | None, file_path: str | None) -> str | None:
+    if direct:
+        cleaned = direct.strip()
+        if cleaned:
+            return cleaned
+    if file_path:
+        cleaned_path = file_path.strip()
+        if cleaned_path:
+            val = Path(cleaned_path).read_text(encoding="utf-8").strip()
+            return val or None
+    return None
+
+
 @dataclass(frozen=True)
 class EmbeddingConfig:
     """Configuration for ``CpEgressEmbedder`` (zero upstream provider keys)."""
@@ -260,7 +275,15 @@ class EmbeddingConfig:
                     f"{ENV_EMBED_TIMEOUT} must be a number, got {raw_timeout!r}"
                 ) from exc
 
-        egress_token = env_map.get(ENV_EGRESS_TOKEN)
+        egress_token = _read_token_value(
+            env_map.get(ENV_EGRESS_TOKEN),
+            env_map.get(ENV_EGRESS_TOKEN_FILE),
+        )
+        if egress_token is None:
+            egress_token = _read_token_value(
+                env_map.get("ORG_CONTEXT_SORTIE_CONTROL_TOKEN"),
+                env_map.get("ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"),
+            )
         return cls(
             base_url=base_url,
             model=model,
