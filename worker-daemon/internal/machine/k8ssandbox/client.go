@@ -640,7 +640,8 @@ func (c *Client) doJSON(ctx context.Context, method, path, contentType string, r
 }
 
 // DiscoverAgentSandbox verifies that the cluster serves agents.x-k8s.io/v1beta1
-// with sandboxes (and sandboxclaims when requireClaims is true).
+// with sandboxes, and when requireClaims is true, extensions.agents.x-k8s.io/v1beta1
+// with sandboxclaims.
 func (c *Client) DiscoverAgentSandbox(ctx context.Context, requireClaims bool) error {
 	var list APIResourceList
 	if err := c.doJSON(ctx, http.MethodGet, "/apis/"+GroupVersion, "", nil, &list); err != nil {
@@ -653,11 +654,15 @@ func (c *Client) DiscoverAgentSandbox(ctx context.Context, requireClaims bool) e
 		return fmt.Errorf("k8s-sandbox: API %s does not expose sandboxes resource", GroupVersion)
 	}
 	if requireClaims {
-		hasClaims := slices.ContainsFunc(list.Resources, func(r APIResource) bool {
+		var extList APIResourceList
+		if err := c.doJSON(ctx, http.MethodGet, "/apis/"+ExtensionsGroupVersion, "", nil, &extList); err != nil {
+			return err
+		}
+		hasClaims := slices.ContainsFunc(extList.Resources, func(r APIResource) bool {
 			return r.Name == "sandboxclaims"
 		})
 		if !hasClaims {
-			return fmt.Errorf("k8s-sandbox: API %s does not expose sandboxclaims resource", GroupVersion)
+			return fmt.Errorf("k8s-sandbox: API %s does not expose sandboxclaims resource", ExtensionsGroupVersion)
 		}
 	}
 	return nil
@@ -672,11 +677,15 @@ func sandboxItemPath(ns, name string) string {
 }
 
 func claimCollectionPath(ns string) string {
-	return "/apis/" + GroupVersion + "/namespaces/" + url.PathEscape(ns) + "/sandboxclaims"
+	return "/apis/" + ExtensionsGroupVersion + "/namespaces/" + url.PathEscape(ns) + "/sandboxclaims"
 }
 
 func claimItemPath(ns, name string) string {
 	return claimCollectionPath(ns) + "/" + url.PathEscape(name)
+}
+
+func warmPoolCollectionPath(ns string) string {
+	return "/apis/" + ExtensionsGroupVersion + "/namespaces/" + url.PathEscape(ns) + "/sandboxwarmpools"
 }
 
 // CreateSandbox creates a Sandbox resource in namespace ns.
@@ -706,11 +715,11 @@ func (c *Client) ListSandboxes(ctx context.Context, ns string) (*SandboxList, er
 	return &out, nil
 }
 
-// PatchSandboxReplicas patches spec.replicas on a Sandbox using JSON merge patch.
-func (c *Client) PatchSandboxReplicas(ctx context.Context, ns, name string, replicas int32) error {
+// PatchSandboxOperatingMode patches spec.operatingMode on a Sandbox using JSON merge patch.
+func (c *Client) PatchSandboxOperatingMode(ctx context.Context, ns, name, mode string) error {
 	patch := map[string]any{
 		"spec": map[string]any{
-			"replicas": replicas,
+			"operatingMode": mode,
 		},
 	}
 	return c.doJSON(ctx, http.MethodPatch, sandboxItemPath(ns, name), "application/merge-patch+json", patch, nil)
@@ -734,6 +743,24 @@ func (c *Client) CreateSandboxClaim(ctx context.Context, ns string, claim *Sandb
 func (c *Client) GetSandboxClaim(ctx context.Context, ns, name string) (*SandboxClaim, error) {
 	var out SandboxClaim
 	if err := c.doJSON(ctx, http.MethodGet, claimItemPath(ns, name), "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListSandboxClaims lists all SandboxClaims in namespace ns.
+func (c *Client) ListSandboxClaims(ctx context.Context, ns string) (*SandboxClaimList, error) {
+	var out SandboxClaimList
+	if err := c.doJSON(ctx, http.MethodGet, claimCollectionPath(ns), "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListSandboxWarmPools lists all SandboxWarmPools in namespace ns.
+func (c *Client) ListSandboxWarmPools(ctx context.Context, ns string) (*SandboxWarmPoolList, error) {
+	var out SandboxWarmPoolList
+	if err := c.doJSON(ctx, http.MethodGet, warmPoolCollectionPath(ns), "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

@@ -86,7 +86,8 @@ func startInClusterFakeK8s(t *testing.T) *inClusterFakeK8s {
 			return
 		}
 
-		claimsPrefix := "/apis/" + k8ssandbox.GroupVersion + "/namespaces/" + fk.namespace + "/sandboxclaims"
+		claimsPrefix := "/apis/" + k8ssandbox.ExtensionsGroupVersion + "/namespaces/" + fk.namespace + "/sandboxclaims"
+		warmPoolsPrefix := "/apis/" + k8ssandbox.ExtensionsGroupVersion + "/namespaces/" + fk.namespace + "/sandboxwarmpools"
 		sandboxesPrefix := "/apis/" + k8ssandbox.GroupVersion + "/namespaces/" + fk.namespace + "/sandboxes"
 		podsPrefix := "/api/v1/namespaces/" + fk.namespace + "/pods/"
 
@@ -96,9 +97,38 @@ func startInClusterFakeK8s(t *testing.T) *inClusterFakeK8s {
 				GroupVersion: k8ssandbox.GroupVersion,
 				Resources: []k8ssandbox.APIResource{
 					{Name: "sandboxes", Namespaced: true, Kind: "Sandbox"},
-					{Name: "sandboxclaims", Namespaced: true, Kind: "SandboxClaim"},
 				},
 			})
+
+		case r.URL.Path == "/apis/"+k8ssandbox.ExtensionsGroupVersion && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(k8ssandbox.APIResourceList{
+				GroupVersion: k8ssandbox.ExtensionsGroupVersion,
+				Resources: []k8ssandbox.APIResource{
+					{Name: "sandboxclaims", Namespaced: true, Kind: "SandboxClaim"},
+					{Name: "sandboxwarmpools", Namespaced: true, Kind: "SandboxWarmPool"},
+				},
+			})
+
+		case r.URL.Path == warmPoolsPrefix && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(k8ssandbox.SandboxWarmPoolList{
+				APIVersion: k8ssandbox.ExtensionsGroupVersion,
+				Kind:       "SandboxWarmPoolList",
+				Items: []k8ssandbox.SandboxWarmPool{{
+					APIVersion: k8ssandbox.ExtensionsGroupVersion,
+					Kind:       "SandboxWarmPool",
+					Metadata:   k8ssandbox.ObjectMeta{Name: fk.template + "-warm", Namespace: fk.namespace},
+					Spec:       k8ssandbox.SandboxWarmPoolSpec{SandboxTemplateRef: k8ssandbox.SandboxTemplateRef{Name: fk.template}},
+				}},
+			})
+
+		case r.URL.Path == claimsPrefix && r.Method == http.MethodGet:
+			fk.mu.Lock()
+			items := make([]k8ssandbox.SandboxClaim, 0, len(fk.claims))
+			for _, cl := range fk.claims {
+				items = append(items, *cl)
+			}
+			fk.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(k8ssandbox.SandboxClaimList{Items: items})
 
 		case r.URL.Path == claimsPrefix && r.Method == http.MethodPost:
 			var claim k8ssandbox.SandboxClaim
@@ -417,6 +447,7 @@ func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentia
 		"control_plane": {"url": %q},
 		"k8s_sandbox": {
 			"template": "agent-gvisor",
+			"warm_pool": "agent-gvisor-warm",
 			"sandbox_register_url": %q
 		},
 		"reserve": {"mem_gib": 1},
@@ -840,6 +871,7 @@ func TestInClusterK8sSandboxAcceptsACPGatewayHarnessWithoutSandboxFlow(t *testin
 		"control_plane": {"url": %q},
 		"k8s_sandbox": {
 			"template": "agent-gvisor",
+			"warm_pool": "agent-gvisor-warm",
 			"sandbox_register_url": %q
 		},
 		"reserve": {"mem_gib": 1},

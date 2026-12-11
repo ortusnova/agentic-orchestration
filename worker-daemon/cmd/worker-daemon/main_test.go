@@ -133,7 +133,7 @@ func TestLoadConfigAndCheckInClusterK8sSandbox(t *testing.T) {
 	cfgPath := filepath.Join(roDir, "config.json")
 	doc := `{"worker_id":"k8s-incluster-0","deploy_env":"prod","backend":"k8s-sandbox",` +
 		`"control_plane":{"url":"http://sortie.agent-factory.svc.cluster.local:7690"},` +
-		`"k8s_sandbox":{"template":"agent-gvisor","sandbox_register_url":"http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"},` +
+		`"k8s_sandbox":{"template":"agent-gvisor","warm_pool":"agent-gvisor-warm","sandbox_register_url":"http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"},` +
 		`"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"` + stateDir + `"}`
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o400); err != nil {
 		t.Fatal(err)

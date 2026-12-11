@@ -90,6 +90,7 @@ func NewK8sSandboxBackend(cfg config.Config, opt InClusterBackendOptions) (*k8ss
 		ClientConfig:   clientCfg,
 		Namespace:      kcfg.Namespace,
 		Template:       kcfg.Template,
+		WarmPool:       kcfg.WarmPool,
 		Image:          kcfg.Image,
 		ContainerName:  kcfg.ContainerName,
 		WorkerID:       cfg.WorkerID,

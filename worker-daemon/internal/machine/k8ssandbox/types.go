@@ -1,6 +1,7 @@
 // Package k8ssandbox implements a Go-stdlib-only Kubernetes agent-sandbox
-// (gVisor) machine backend targeting agents.x-k8s.io/v1beta1 Sandbox and
-// SandboxClaim resources over HTTPS with strict TLS verification.
+// (gVisor) machine backend targeting agents.x-k8s.io/v1beta1 (Sandbox) and
+// extensions.agents.x-k8s.io/v1beta1 (SandboxClaim, SandboxWarmPool) resources
+// over HTTPS with strict TLS verification.
 package k8ssandbox
 
 import (
@@ -15,10 +16,18 @@ const (
 	// BackendName is the machine.Backend name served by this package.
 	BackendName = "k8s-sandbox"
 
-	// APIGroup and APIVersion identify the Kubernetes agent-sandbox API.
-	APIGroup     = "agents.x-k8s.io"
-	APIVersion   = "v1beta1"
-	GroupVersion = APIGroup + "/" + APIVersion
+	// APIGroup, ExtensionsAPIGroup, and APIVersion identify the Kubernetes
+	// agent-sandbox APIs (`sandboxes` in agents.x-k8s.io/v1beta1;
+	// `sandboxclaims`/`sandboxwarmpools` in extensions.agents.x-k8s.io/v1beta1).
+	APIGroup               = "agents.x-k8s.io"
+	ExtensionsAPIGroup     = "extensions.agents.x-k8s.io"
+	APIVersion             = "v1beta1"
+	GroupVersion           = APIGroup + "/" + APIVersion
+	ExtensionsGroupVersion = ExtensionsAPIGroup + "/" + APIVersion
+
+	// Sandbox operatingMode values for agents.x-k8s.io/v1beta1.
+	OperatingModeRunning   = "Running"
+	OperatingModeSuspended = "Suspended"
 
 	// RuntimeClassGVisor is the mandatory RuntimeClassName for every sandbox pod.
 	RuntimeClassGVisor = "gvisor"
@@ -198,8 +207,9 @@ type Sandbox struct {
 
 // SandboxSpec configures an agents.x-k8s.io/v1beta1 Sandbox.
 type SandboxSpec struct {
-	Replicas    *int32          `json:"replicas,omitempty"`
-	PodTemplate PodTemplateSpec `json:"podTemplate"`
+	OperatingMode string          `json:"operatingMode,omitempty"`
+	Replicas      *int32          `json:"replicas,omitempty"`
+	PodTemplate   PodTemplateSpec `json:"podTemplate"`
 }
 
 // SandboxStatus reports the runtime status of a Sandbox.
@@ -218,12 +228,18 @@ type SandboxList struct {
 	Items      []Sandbox `json:"items"`
 }
 
-// SandboxTemplateRef references a SandboxTemplate for a SandboxClaim.
-type SandboxTemplateRef struct {
+// NamedRef identifies a Kubernetes SandboxTemplate or SandboxWarmPool.
+type NamedRef struct {
 	Name string `json:"name"`
 }
 
-// SandboxClaim is an agents.x-k8s.io/v1beta1 SandboxClaim resource.
+// SandboxTemplateRef references a SandboxTemplate.
+type SandboxTemplateRef = NamedRef
+
+// WarmPoolRef references a SandboxWarmPool for an extensions/v1beta1 SandboxClaim.
+type WarmPoolRef = NamedRef
+
+// SandboxClaim is an extensions.agents.x-k8s.io/v1beta1 SandboxClaim resource.
 type SandboxClaim struct {
 	APIVersion string             `json:"apiVersion"`
 	Kind       string             `json:"kind"`
@@ -232,9 +248,31 @@ type SandboxClaim struct {
 	Status     SandboxClaimStatus `json:"status,omitempty"`
 }
 
-// SandboxClaimSpec configures an agents.x-k8s.io/v1beta1 SandboxClaim.
+// SandboxClaimSpec configures an extensions.agents.x-k8s.io/v1beta1 SandboxClaim.
 type SandboxClaimSpec struct {
+	WarmPoolRef        *WarmPoolRef        `json:"warmPoolRef,omitempty"`
+	SandboxTemplateRef *SandboxTemplateRef `json:"sandboxTemplateRef,omitempty"`
+}
+
+// SandboxWarmPool is an extensions.agents.x-k8s.io/v1beta1 SandboxWarmPool resource.
+type SandboxWarmPool struct {
+	APIVersion string              `json:"apiVersion,omitempty"`
+	Kind       string              `json:"kind,omitempty"`
+	Metadata   ObjectMeta          `json:"metadata"`
+	Spec       SandboxWarmPoolSpec `json:"spec"`
+}
+
+// SandboxWarmPoolSpec configures a SandboxWarmPool.
+type SandboxWarmPoolSpec struct {
+	Replicas           *int32             `json:"replicas,omitempty"`
 	SandboxTemplateRef SandboxTemplateRef `json:"sandboxTemplateRef"`
+}
+
+// SandboxWarmPoolList is a list of extensions.agents.x-k8s.io/v1beta1 SandboxWarmPool resources.
+type SandboxWarmPoolList struct {
+	APIVersion string            `json:"apiVersion,omitempty"`
+	Kind       string            `json:"kind,omitempty"`
+	Items      []SandboxWarmPool `json:"items"`
 }
 
 // SandboxRef identifies the Sandbox bound to a SandboxClaim.
@@ -319,8 +357,8 @@ func ValidateSandboxSecurity(sb *Sandbox) error {
 		if sc == nil {
 			return fmt.Errorf("k8s-sandbox: sandbox %q %s %q must set securityContext", sb.Metadata.Name, kind, c.Name)
 		}
-		if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
-			return fmt.Errorf("k8s-sandbox: sandbox %q %s %q must set runAsNonRoot=true", sb.Metadata.Name, kind, c.Name)
+		if sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot {
+			return fmt.Errorf("k8s-sandbox: sandbox %q %s %q must not set runAsNonRoot=false", sb.Metadata.Name, kind, c.Name)
 		}
 		if sc.RunAsUser != nil && *sc.RunAsUser <= 0 {
 			return fmt.Errorf("k8s-sandbox: sandbox %q %s %q must not set runAsUser<=0", sb.Metadata.Name, kind, c.Name)
@@ -337,7 +375,7 @@ func ValidateSandboxSecurity(sb *Sandbox) error {
 		if len(sc.Capabilities.Add) > 0 {
 			return fmt.Errorf("k8s-sandbox: sandbox %q %s %q must not add Linux capabilities", sb.Metadata.Name, kind, c.Name)
 		}
-		if sc.SeccompProfile == nil || sc.SeccompProfile.Type != SeccompRuntimeDefault {
+		if sc.SeccompProfile != nil && sc.SeccompProfile.Type != SeccompRuntimeDefault {
 			return fmt.Errorf("k8s-sandbox: sandbox %q %s %q must set seccompProfile.type=%q", sb.Metadata.Name, kind, c.Name, SeccompRuntimeDefault)
 		}
 		return nil

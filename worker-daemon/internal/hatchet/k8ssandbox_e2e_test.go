@@ -330,7 +330,16 @@ func (k *fakeHatchetK8sAPI) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			GroupVersion: k8ssandbox.GroupVersion,
 			Resources: []k8ssandbox.APIResource{
 				{Name: "sandboxes", Namespaced: true, Kind: "Sandbox"},
+			},
+		})
+		return
+	}
+	if p == "/apis/"+k8ssandbox.ExtensionsGroupVersion && r.Method == http.MethodGet {
+		_ = json.NewEncoder(w).Encode(k8ssandbox.APIResourceList{
+			GroupVersion: k8ssandbox.ExtensionsGroupVersion,
+			Resources: []k8ssandbox.APIResource{
 				{Name: "sandboxclaims", Namespaced: true, Kind: "SandboxClaim"},
+				{Name: "sandboxwarmpools", Namespaced: true, Kind: "SandboxWarmPool"},
 			},
 		})
 		return
@@ -346,6 +355,27 @@ func (k *fakeHatchetK8sAPI) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if rest, ok := strings.CutPrefix(p, "/apis/"+k8ssandbox.ExtensionsGroupVersion+"/namespaces/"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) < 2 || len(parts) > 3 {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		ns, res := parts[0], parts[1]
+		name := ""
+		if len(parts) == 3 {
+			name = parts[2]
+		}
+		switch res {
+		case "sandboxclaims":
+			k.handleClaims(w, r, ns, name)
+		case "sandboxwarmpools":
+			k.handleWarmPools(w, r, ns)
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
 		return
 	}
 	rest, ok := strings.CutPrefix(p, "/apis/"+k8ssandbox.GroupVersion+"/namespaces/")
@@ -364,13 +394,42 @@ func (k *fakeHatchetK8sAPI) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		name = parts[2]
 	}
 	switch res {
-	case "sandboxclaims":
-		k.handleClaims(w, r, ns, name)
 	case "sandboxes":
 		k.handleSandboxes(w, r, ns, name)
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}
+}
+
+func (k *fakeHatchetK8sAPI) handleWarmPools(w http.ResponseWriter, r *http.Request, ns string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	k.mu.Lock()
+	pools := make([]k8ssandbox.SandboxWarmPool, 0, len(k.templateRuntime)+1)
+	seen := map[string]bool{}
+	for tmpl := range k.templateRuntime {
+		seen[tmpl] = true
+		pools = append(pools, k8ssandbox.SandboxWarmPool{
+			APIVersion: k8ssandbox.ExtensionsGroupVersion,
+			Kind:       "SandboxWarmPool",
+			Metadata:   k8ssandbox.ObjectMeta{Name: tmpl + "-warm", Namespace: ns},
+			Spec:       k8ssandbox.SandboxWarmPoolSpec{SandboxTemplateRef: k8ssandbox.SandboxTemplateRef{Name: tmpl}},
+		})
+	}
+	k.mu.Unlock()
+	for _, tmpl := range []string{"agent-sandbox-gvisor", "agent-sandbox-insecure"} {
+		if !seen[tmpl] {
+			pools = append(pools, k8ssandbox.SandboxWarmPool{
+				APIVersion: k8ssandbox.ExtensionsGroupVersion,
+				Kind:       "SandboxWarmPool",
+				Metadata:   k8ssandbox.ObjectMeta{Name: tmpl + "-warm", Namespace: ns},
+				Spec:       k8ssandbox.SandboxWarmPoolSpec{SandboxTemplateRef: k8ssandbox.SandboxTemplateRef{Name: tmpl}},
+			})
+		}
+	}
+	_ = json.NewEncoder(w).Encode(k8ssandbox.SandboxWarmPoolList{APIVersion: k8ssandbox.ExtensionsGroupVersion, Kind: "SandboxWarmPoolList", Items: pools})
 }
 
 func (k *fakeHatchetK8sAPI) ensurePodRoot(podKey string) string {
@@ -396,13 +455,19 @@ func (k *fakeHatchetK8sAPI) handleClaims(w http.ResponseWriter, r *http.Request,
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if claim.Spec.WarmPoolRef == nil || claim.Spec.WarmPoolRef.Name == "" {
+			http.Error(w, "warmPoolRef.name is required", http.StatusBadRequest)
+			return
+		}
+		poolName := claim.Spec.WarmPoolRef.Name
+		tmplName := strings.TrimSuffix(poolName, "-warm")
 		claim.Metadata.Namespace = ns
 		n := k.seq.Add(1)
-		sbName := fmt.Sprintf("warm-%s-%d", claim.Spec.SandboxTemplateRef.Name, n)
+		sbName := fmt.Sprintf("warm-%s-%d", poolName, n)
 		podName := sbName + "-pod"
 		rcVal := k8ssandbox.RuntimeClassGVisor
 		rc := &rcVal
-		if override, has := k.templateRuntime[claim.Spec.SandboxTemplateRef.Name]; has {
+		if override, has := k.templateRuntime[tmplName]; has {
 			rc = override
 		}
 		automount := false
@@ -513,10 +578,17 @@ func (k *fakeHatchetK8sAPI) handleSandboxes(w http.ResponseWriter, r *http.Reque
 		}
 		var patch struct {
 			Spec struct {
-				Replicas *int32 `json:"replicas"`
+				OperatingMode string `json:"operatingMode"`
+				Replicas      *int32 `json:"replicas"`
 			} `json:"spec"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&patch)
+		if patch.Spec.OperatingMode != "" {
+			sb.Spec.OperatingMode = patch.Spec.OperatingMode
+			if strings.EqualFold(patch.Spec.OperatingMode, k8ssandbox.OperatingModeSuspended) {
+				k.stoppedSandboxes = append(k.stoppedSandboxes, key)
+			}
+		}
 		if patch.Spec.Replicas != nil {
 			rVal := *patch.Spec.Replicas
 			sb.Spec.Replicas = &rVal

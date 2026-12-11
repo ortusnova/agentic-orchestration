@@ -152,6 +152,14 @@ func TestK8sSandboxRejectsTraversalRepoMountBeforeAPICall(t *testing.T) {
 
 func TestK8sSandboxClaimTeardownDeletesClaimAndSandbox(t *testing.T) {
 	fk := newFakeK8sServer(t, "claim-sa-token")
+	fk.mu.Lock()
+	fk.warmPools["sandboxes/gvisor-restricted-pool"] = &SandboxWarmPool{
+		APIVersion: ExtensionsGroupVersion,
+		Kind:       "SandboxWarmPool",
+		Metadata:   ObjectMeta{Name: "gvisor-restricted-pool", Namespace: "sandboxes"},
+		Spec:       SandboxWarmPoolSpec{SandboxTemplateRef: SandboxTemplateRef{Name: "gvisor-restricted"}},
+	}
+	fk.mu.Unlock()
 	b, err := New(Options{
 		ClientConfig: fk.clientConfig("sandboxes"),
 		Namespace:    "sandboxes",
