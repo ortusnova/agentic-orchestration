@@ -69,6 +69,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		if *registerWorkflows {
+			cfg.Workflows.RegisterOnStart = true
+		}
 		log := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 		deps := steward.RunnerDependencies{
 			Log:            log,
@@ -102,18 +105,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 
-		if (*registerWorkflows || cfg.Workflows.RegisterOnStart) && runner.Worker() != nil {
-			log.Info("steward-worker configured to register workflows with Hatchet",
-				slog.Any("workflows", runner.Workflows()),
-				slog.Bool("dry_run", cfg.Workflows.DryRun || cfg.ForceDryRun),
-			)
-		}
 		log.Info("starting steward-worker",
 			slog.String("version", version),
 			slog.String("deploy_env", cfg.Workflows.DeployEnv),
 			slog.String("worker_id", cfg.Workflows.WorkerID),
 			slog.Any("workflows", runner.Workflows()),
 			slog.Int("actions", len(runner.ActionNames())),
+			slog.Bool("register_on_start", cfg.Workflows.RegisterOnStart),
 			slog.Bool("dry_run", cfg.Workflows.DryRun || cfg.ForceDryRun),
 		)
 		if err := runner.Run(ctx); err != nil && ctx.Err() == nil {

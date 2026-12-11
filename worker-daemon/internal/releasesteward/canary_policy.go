@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -23,10 +24,13 @@ import (
 //   - Component allowlist and MaxBlastRadius bounds.
 //   - Mandatory signed zot digests and passing dev/ENV=vm checks.
 //   - Optional clean canary soak requirement.
-//   - Per-fingerprint anti-thrash cooldowns.
+//   - Per-fingerprint anti-thrash cooldowns (idempotent per PromotionID).
 type G4LowRiskCanaryPolicy struct {
 	Cooldown ops.CooldownTracker
 	Clock    func() time.Time
+
+	mu       sync.Mutex
+	reserved map[string]struct{}
 }
 
 // NewG4LowRiskCanaryPolicy constructs a G4LowRiskCanaryPolicy with an in-memory
@@ -34,6 +38,7 @@ type G4LowRiskCanaryPolicy struct {
 func NewG4LowRiskCanaryPolicy() *G4LowRiskCanaryPolicy {
 	return &G4LowRiskCanaryPolicy{
 		Cooldown: ops.NewMemoryCooldownTracker(),
+		reserved: make(map[string]struct{}),
 	}
 }
 
@@ -46,6 +51,7 @@ func (p *G4LowRiskCanaryPolicy) now() time.Time {
 
 var hardBlockedSecurityComponents = []string{
 	"cp-egress",
+	"quota",
 	"nono",
 	"auth",
 	"rbac",
@@ -192,7 +198,9 @@ func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolic
 		}, nil
 	}
 
-	// 9. Per-fingerprint anti-thrash cooldown enforcement.
+	// 9. Per-fingerprint anti-thrash cooldown enforcement (idempotent across
+	// repeated evaluations of the same PromotionID, e.g. StagePromotion ->
+	// EvaluateHumanGate).
 	if p != nil && p.Cooldown != nil {
 		fp := canaryFingerprint(req)
 		pol := ops.BoundedRemediationPolicy{
@@ -201,7 +209,7 @@ func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolic
 			AntiThrashWindow:     req.Policy.AntiThrashWindow,
 			MaxAttemptsPerWindow: req.Policy.MaxAttemptsPerWindow,
 		}
-		if err := p.Cooldown.CheckAndRecord(fp, p.now(), pol); err != nil {
+		if err := p.checkAndReserveCooldown(fp, req.PromotionID, pol); err != nil {
 			return PromotionPolicyDecision{
 				PolicyID:         policyID,
 				AllowAutoPromote: false,
@@ -217,6 +225,27 @@ func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolic
 		RequireHumanGate: false,
 		Reason:           fmt.Sprintf("%s approved low-risk canary auto-promotion (%d component(s), signed digests and dev/ENV=vm checks verified)", policyID, len(req.Pins)),
 	}, nil
+}
+
+func (p *G4LowRiskCanaryPolicy) checkAndReserveCooldown(fp, promotionID string, pol ops.BoundedRemediationPolicy) error {
+	promoID := strings.TrimSpace(promotionID)
+	if promoID == "" {
+		return p.Cooldown.CheckAndRecord(fp, p.now(), pol)
+	}
+	resKey := fp + "\x00" + promoID
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reserved == nil {
+		p.reserved = make(map[string]struct{})
+	}
+	if _, already := p.reserved[resKey]; already {
+		return nil
+	}
+	if err := p.Cooldown.CheckAndRecord(fp, p.now(), pol); err != nil {
+		return err
+	}
+	p.reserved[resKey] = struct{}{}
+	return nil
 }
 
 func checkCanarySecurityBoundaries(ctx context.Context, req PromotionPolicyRequest) (blocked []string, rules []string, reason string) {

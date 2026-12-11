@@ -744,18 +744,18 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	// Shared planning store + readers for spec-steward and planner-steward.
 	store := deps.PlanningStore
 	writer := deps.PlanningWriter
+	openSpecDir := wfCfg.PlanningStore.OpenSpecDir
+	if openSpecDir == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
+		openSpecDir = cfg.WorkClasses.PlanningStore.SpecsPath
+	}
+	baseBranch := wfCfg.PlanningStore.BaseBranch
+	if baseBranch == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
+		baseBranch = cfg.WorkClasses.PlanningStore.Branch
+	}
 	if (specEnabled || plannerEnabled) && store == nil {
 		psDir := wfCfg.PlanningStore.Dir
 		if psDir == "" {
 			psDir = filepath.Join(wfCfg.StateDir, "planning-store")
-		}
-		openSpecDir := wfCfg.PlanningStore.OpenSpecDir
-		if openSpecDir == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
-			openSpecDir = cfg.WorkClasses.PlanningStore.SpecsPath
-		}
-		baseBranch := wfCfg.PlanningStore.BaseBranch
-		if baseBranch == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
-			baseBranch = cfg.WorkClasses.PlanningStore.Branch
 		}
 		gitStore := &GitPlanningStore{
 			Dir:         psDir,
@@ -797,8 +797,8 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			Config: SpecStewardConfig{
 				DeployEnv:         wfCfg.DeployEnv,
 				PlanningStoreRepo: planRepo,
-				BaseBranch:        wfCfg.PlanningStore.BaseBranch,
-				OpenSpecDir:       wfCfg.PlanningStore.OpenSpecDir,
+				BaseBranch:        baseBranch,
+				OpenSpecDir:       openSpecDir,
 				DryRun:            specDryRun,
 				Clock:             deps.Clock,
 				Logger:            log,
@@ -982,11 +982,38 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceCli
 	return registered, nil
 }
 
-// Run starts the Hatchet worker and optionally registers all enabled workflow
-// definitions once connected.
+// Run starts the Hatchet worker and registers all enabled workflow definitions
+// via Hatchet v1.AdminService on startup when register_on_start is enabled.
 func (r *Runner) Run(ctx context.Context) error {
 	if r.worker == nil {
 		return errors.New("steward: hatchet worker is not configured (set hatchet.url and hatchet.token_file)")
+	}
+	if r.cfg.Workflows.RegisterOnStart {
+		connectedHere := false
+		if r.worker.Conn() == nil {
+			if err := r.worker.Connect(ctx); err != nil {
+				return err
+			}
+			connectedHere = true
+		}
+		admin, err := r.worker.Services().AdminService()
+		if err != nil {
+			if connectedHere && r.worker.Conn() != nil {
+				_ = r.worker.Conn().Close()
+			}
+			return fmt.Errorf("steward: acquire hatchet admin service: %w", err)
+		}
+		regNames, err := r.RegisterWorkflows(ctx, admin)
+		if err != nil {
+			if connectedHere && r.worker.Conn() != nil {
+				_ = r.worker.Conn().Close()
+			}
+			return err
+		}
+		r.log.Info("registered steward workflows with hatchet",
+			slog.Any("workflows", regNames),
+			slog.Bool("dry_run", r.cfg.Workflows.DryRun || r.cfg.ForceDryRun),
+		)
 	}
 	return r.worker.Run(ctx)
 }

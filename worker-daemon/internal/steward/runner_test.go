@@ -3,17 +3,21 @@ package steward
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
+	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
@@ -76,10 +80,10 @@ func (s *spyOpsSpawner) SpawnWorkstream(_ context.Context, _ ops.SpawnWorkstream
 	return ops.SpawnWorkstreamResponse{WorkstreamID: "ws-spawned"}, nil
 }
 
-func writeTestStewardConfigFiles(t *testing.T, dryRun bool) (wfPath, rsPath, wcPath, tokPath string) {
+func writeTestStewardConfigFiles(t *testing.T, dryRun bool) (wfPath, rsPath, wcPath string) {
 	t.Helper()
 	dir := t.TempDir()
-	tokPath = filepath.Join(dir, "hatchet-token")
+	tokPath := filepath.Join(dir, "hatchet-token")
 	if err := os.WriteFile(tokPath, []byte("test-hatchet-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -164,11 +168,11 @@ workflows:
 	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return wfPath, rsPath, wcPath, tokPath
+	return wfPath, rsPath, wcPath
 }
 
 func TestStewardRunnerRegistersAllFiveWorkflowsAndHonorsDryRun(t *testing.T) {
-	wfPath, rsPath, wcPath, _ := writeTestStewardConfigFiles(t, true)
+	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, true)
 
 	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, false)
 	if err != nil {
@@ -301,5 +305,103 @@ func TestStewardRunnerRegistersAllFiveWorkflowsAndHonorsDryRun(t *testing.T) {
 	}
 	if runRes.Ship.Metadata["dry_run"] != "true" || runRes.Ship.Metadata["repair_spawned"] != "false" || spawner.calls != 0 {
 		t.Fatalf("dry_run ops-triage must never spawn repair: ship=%+v spawner.calls=%d", runRes.Ship, spawner.calls)
+	}
+	if runner.SpecSteward().Config.BaseBranch != "main" || runner.SpecSteward().Config.OpenSpecDir != "openspec" {
+		t.Fatalf("workclasses.json planning_store metadata not propagated to SpecSteward: %+v", runner.SpecSteward().Config)
+	}
+}
+
+type mockHatchetAdminServer struct {
+	v1.UnimplementedAdminServiceServer
+	mu         sync.Mutex
+	registered []string
+}
+
+func (m *mockHatchetAdminServer) PutWorkflow(_ context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.registered = append(m.registered, req.GetName())
+	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + req.GetName()}, nil
+}
+
+type mockHatchetDispatcherServer struct {
+	dispatcher.UnimplementedDispatcherServer
+	onRegister func()
+}
+
+func (m *mockHatchetDispatcherServer) Register(_ context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
+	if m.onRegister != nil {
+		m.onRegister()
+	}
+	return &dispatcher.WorkerRegisterResponse{
+		TenantId:   "tenant-1",
+		WorkerId:   "worker-1",
+		WorkerName: req.GetWorkerName(),
+	}, nil
+}
+
+func (m *mockHatchetDispatcherServer) ListenV2(_ *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenV2Server) error {
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func (m *mockHatchetDispatcherServer) Heartbeat(context.Context, *dispatcher.HeartbeatRequest) (*dispatcher.HeartbeatResponse, error) {
+	return &dispatcher.HeartbeatResponse{}, nil
+}
+
+func (m *mockHatchetDispatcherServer) Unsubscribe(context.Context, *dispatcher.WorkerUnsubscribeRequest) (*dispatcher.WorkerUnsubscribeResponse, error) {
+	return &dispatcher.WorkerUnsubscribeResponse{TenantId: "tenant-1", WorkerId: "worker-1"}, nil
+}
+
+func TestStewardRunnerRegisterOnStartInvokesAdminPutWorkflow(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	adminSrv := &mockHatchetAdminServer{}
+	dispSrv := &mockHatchetDispatcherServer{onRegister: cancel}
+	v1.RegisterAdminServiceServer(srv, adminSrv)
+	dispatcher.RegisterDispatcherServer(srv, dispSrv)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, true)
+	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, true)
+	if err != nil {
+		t.Fatalf("LoadRunnerConfigFiles: %v", err)
+	}
+	cfg.Workflows.RegisterOnStart = true
+	cfg.Workflows.Hatchet.URL = "http://" + lis.Addr().String()
+
+	runner, err := NewRunner(cfg, RunnerDependencies{
+		Probe: fakeProbe{},
+		DialOptions: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
+		t.Fatalf("runner.Run failed: %v", err)
+	}
+
+	adminSrv.mu.Lock()
+	got := slices.Clone(adminSrv.registered)
+	adminSrv.mu.Unlock()
+	want := []string{
+		WorkflowOpsTriage,
+		WorkflowOpsRepair,
+		WorkflowReleaseSteward,
+		WorkflowSpecSteward,
+		WorkflowPlannerSteward,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("RegisterOnStart registered workflows = %v, want %v", got, want)
 	}
 }

@@ -159,6 +159,26 @@ func TestG4LowRiskCanaryPolicyEvaluationAndCooldown(t *testing.T) {
 	if approved.Load() != 1 || cooled.Load() != 7 {
 		t.Fatalf("concurrent g4 policy: approved=%d cooled=%d, want 1 and 7", approved.Load(), cooled.Load())
 	}
+
+	// 4. Same PromotionID re-evaluation (StagePromotion -> EvaluateHumanGate)
+	// must be idempotent on cooldown, while a distinct PromotionID hits cooldown.
+	reqPromo1 := reqOK
+	reqPromo1.Fingerprint = "canary-workbench-promo-idempotency"
+	reqPromo1.PromotionID = "promo-1"
+	dec1, err := pol.Evaluate(ctx, reqPromo1)
+	if err != nil || !dec1.AllowAutoPromote || dec1.RequireHumanGate {
+		t.Fatalf("first promo-1 evaluation must approve: dec=%+v err=%v", dec1, err)
+	}
+	dec1Again, err := pol.Evaluate(ctx, reqPromo1)
+	if err != nil || !dec1Again.AllowAutoPromote || dec1Again.RequireHumanGate {
+		t.Fatalf("repeat promo-1 evaluation (EvaluateHumanGate) must remain approved: dec=%+v err=%v", dec1Again, err)
+	}
+	reqPromo2 := reqPromo1
+	reqPromo2.PromotionID = "promo-2"
+	dec2, err := pol.Evaluate(ctx, reqPromo2)
+	if err != nil || dec2.AllowAutoPromote || !dec2.RequireHumanGate {
+		t.Fatalf("distinct promo-2 on same fingerprint must hit cooldown: dec=%+v err=%v", dec2, err)
+	}
 }
 
 func TestG4LowRiskCanaryPolicyHardBlocksSecurityBoundariesFailClosed(t *testing.T) {
@@ -181,6 +201,7 @@ func TestG4LowRiskCanaryPolicyHardBlocksSecurityBoundariesFailClosed(t *testing.
 		{"signing_keys", "workbench", "zot/acme/workbench", "openspec/keys.yaml"},
 		{"networkpolicy", "workbench", "zot/acme/workbench", "k8s/canary/NetworkPolicy.yaml"},
 		{"cp_egress_component", "cp-egress", "zot/acme/cp-egress", "apps/canary/egress.yaml"},
+		{"quota_component", "quota-enforcer", "zot/acme/quota-enforcer", "apps/canary/service.yaml"},
 		{"quotas_manifest", "workbench", "zot/acme/workbench", "deploy/canary/quotas.yaml"},
 		{"workclasses_json", "workbench", "zot/acme/workbench", "workclasses.json"},
 		{"boundaries_md", "workbench", "zot/acme/workbench", "BOUNDARIES.md"},

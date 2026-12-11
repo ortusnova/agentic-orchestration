@@ -492,7 +492,7 @@ func (w *Workflow) StagePromotion(ctx context.Context, batch BatchVerificationOu
 		return strings.Compare(a.BuildID, b.BuildID)
 	})
 
-	decision, err := w.evaluatePolicy(ctx, finalPins, checksByBuild, urgent)
+	decision, err := w.evaluatePolicy(ctx, promotionID, finalPins, checksByBuild, urgent)
 	if err != nil {
 		return StagePromotionOutput{}, fmt.Errorf("release-steward: evaluate canary auto-promote policy: %w", err)
 	}
@@ -606,7 +606,7 @@ func (w *Workflow) EvaluateHumanGate(ctx context.Context, in HumanGateInput) (Hu
 		return HumanGateOutput{}, errors.New("release-steward: promotion record has no PR number")
 	}
 
-	decision, err := w.evaluatePolicy(ctx, rec.Pins, rec.CheckResults, rec.Urgent)
+	decision, err := w.evaluatePolicy(ctx, rec.PromotionID, rec.Pins, rec.CheckResults, rec.Urgent)
 	if err != nil {
 		return HumanGateOutput{}, fmt.Errorf("release-steward: evaluate canary policy: %w", err)
 	}
@@ -1265,10 +1265,11 @@ func (w *Workflow) resolveArtifactRule(sourceRepo string, art BuildArtifact) (Ar
 	return ArtifactRule{}, false
 }
 
-func (w *Workflow) evaluatePolicy(ctx context.Context, pins []DigestPin, checks map[string][]CheckResult, urgent bool) (PromotionPolicyDecision, error) {
+func (w *Workflow) evaluatePolicy(ctx context.Context, promotionID string, pins []DigestPin, checks map[string][]CheckResult, urgent bool) (PromotionPolicyDecision, error) {
 	req := PromotionPolicyRequest{
 		DeployEnv:         w.cfg.DeployEnv,
 		TargetEnvironment: w.cfg.TargetEnvironment,
+		PromotionID:       promotionID,
 		Policy:            w.cfg.CanaryAutoPromote,
 		Pins:              slices.Clone(pins),
 		CheckResults:      checks,

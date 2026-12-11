@@ -289,6 +289,7 @@ func (p *CanaryAutoPromotePolicy) UnmarshalJSON(data []byte) error {
 type PromotionPolicyRequest struct {
 	DeployEnv         string                   `json:"deploy_env"`
 	TargetEnvironment string                   `json:"target_environment"`
+	PromotionID       string                   `json:"promotion_id,omitempty"`
 	Fingerprint       string                   `json:"fingerprint,omitempty"`
 	Policy            CanaryAutoPromotePolicy  `json:"policy"`
 	Pins              []DigestPin              `json:"pins"`

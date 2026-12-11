@@ -863,6 +863,21 @@ func (e *RemediationEngine) ValidatePaths(ctx context.Context, paths []string) (
 	if !res.Allowed {
 		return res, fmt.Errorf("%w: %s", ErrSecurityBoundaryBlocked, res.Reason)
 	}
+	// Defense in depth: if a custom PolicyEvaluator (not *PathPolicyEvaluator)
+	// was injected alongside Policy.ProtectedPaths, enforce Policy.ProtectedPaths
+	// fail-closed as well so workclasses.json protected_paths are never skipped.
+	pol := e.policy()
+	if len(pol.ProtectedPaths) > 0 && e != nil && e.PolicyEval != nil {
+		if _, isPathEval := e.PolicyEval.(*PathPolicyEvaluator); !isPathEval {
+			polRes, polErr := DefaultPolicyEvaluator(pol.ProtectedPaths...).CheckPaths(ctx, WorkClassOpsRepair, paths)
+			if polErr != nil {
+				return polRes, fmt.Errorf("%w: protected_paths evaluation error: %v", ErrSecurityBoundaryBlocked, polErr)
+			}
+			if !polRes.Allowed {
+				return polRes, fmt.Errorf("%w: %s", ErrSecurityBoundaryBlocked, polRes.Reason)
+			}
+		}
+	}
 	return res, nil
 }
 
@@ -1056,7 +1071,13 @@ func (e *RemediationEngine) ExecuteBoundedFix(ctx context.Context, req BoundedFi
 	now := e.now()
 	pol := e.policy()
 	fp := firstNonEmpty(req.Spec.IncidentFingerprint, req.RepairSpec.IncidentFingerprint, req.Brief.IncidentFingerprint)
-	allPaths := uniqueSortedStrings(append(append(slices.Clone(candidateRepairPaths(req.Spec)), req.RepairOutput.ChangedPaths...), req.RepairOutput.Plan.TargetPaths...))
+	allPaths := slices.Clone(candidateRepairPaths(req.Spec))
+	allPaths = append(allPaths, req.RepairSpec.TargetPaths...)
+	allPaths = append(allPaths, req.Brief.RecommendedAction.TargetPaths...)
+	allPaths = append(allPaths, req.Brief.ProposedPlan.TargetPaths...)
+	allPaths = append(allPaths, req.RepairOutput.ChangedPaths...)
+	allPaths = append(allPaths, req.RepairOutput.Plan.TargetPaths...)
+	allPaths = uniqueSortedStrings(allPaths)
 
 	report := AfterActionReport{
 		ReportID:            fmt.Sprintf("aar-%s-%s", safeName(fp), safeName(firstNonEmpty(req.Workstream.RunID, now.Format("20060102T150405Z")))),

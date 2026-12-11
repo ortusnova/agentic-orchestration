@@ -955,4 +955,42 @@ func TestNegativeHardBlockedSecurityBoundaries(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("custom_policy_evaluator_still_enforces_workclasses_protected_paths", func(t *testing.T) {
+		eng := &RemediationEngine{
+			Policy: BoundedRemediationPolicy{
+				Enabled:             true,
+				AllowBoundedPRMerge: true,
+				ProtectedPaths:      []string{"deploy/custom-locked/**"},
+			},
+			PolicyEval: allowAllPolicyEvaluator{},
+			Cooldown:   NewMemoryCooldownTracker(),
+			Now:        func() time.Time { return now },
+		}
+		_, err := eng.ExecuteBoundedFix(context.Background(), BoundedFixRequest{
+			Workstream: deliverable.WorkstreamContext{WorkstreamID: "ws-neg-custom", RunID: "r1", DeployEnv: "dev"},
+			Spec: OpsSpec{
+				Workflow:            WorkflowRepair,
+				IncidentFingerprint: "inc-neg-custom",
+				Repository:          "ortusnova/agentic-orchestration",
+			},
+			RepairSpec: RepairSpec{
+				TargetPaths: []string{"deploy/custom-locked/override.yaml"},
+			},
+			RepairOutput: RepairOutput{
+				HeadSHA:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				ChangedPaths: []string{"worker-daemon/internal/flows/forward.go"},
+			},
+			AutoMergeRequested: true,
+		})
+		if !errors.Is(err, deliverable.ErrHumanWait) {
+			t.Fatalf("protected path in RepairSpec.TargetPaths with custom PolicyEvaluator MUST fail closed with ErrHumanWait, got %v", err)
+		}
+	})
+}
+
+type allowAllPolicyEvaluator struct{}
+
+func (allowAllPolicyEvaluator) CheckPaths(_ context.Context, class WorkClass, paths []string) (PathCheckResult, error) {
+	return PathCheckResult{Allowed: true, WorkClass: class, CheckedPaths: paths}, nil
 }

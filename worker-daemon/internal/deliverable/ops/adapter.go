@@ -1225,9 +1225,6 @@ func (a *Adapter) shipRepair(ctx context.Context, ws deliverable.WorkstreamConte
 		}, nil
 	}
 
-	if a.SCM == nil {
-		return deliverable.ShipResult{}, errors.New("ops: SCM client is not configured")
-	}
 	if out.HeadSHA == "" {
 		return deliverable.ShipResult{}, errors.New("ops: repair session produced no head commit SHA")
 	}
@@ -1302,6 +1299,10 @@ func (a *Adapter) shipRepair(ctx context.Context, ws deliverable.WorkstreamConte
 				"dry_run":                "false",
 			},
 		}, nil
+	}
+
+	if a.SCM == nil {
+		return deliverable.ShipResult{}, errors.New("ops: SCM client is not configured")
 	}
 
 	pr, err := a.SCM.EnsurePullRequest(ctx, PullRequestRequest{
