@@ -59,11 +59,42 @@ type ForgeTokens struct {
 	Capture []string
 }
 
-// ForgeRegistration is Sortie's registration of an attempt's tokens.
+// ForgeAccess declares the repository access mode enforced by cp-egress.
+const (
+	// ForgeAccessRead permits read-only Git fetch/clone and read-only GitHub API
+	// requests while refusing git-receive-pack pushes and API write mutations.
+	ForgeAccessRead = "read"
+	// ForgeAccessWrite permits authorized Git pushes and API write mutations
+	// scoped to the repository's granted permissions.
+	ForgeAccessWrite = "write"
+)
+
+// ForgeRepository declares per-repository least-privilege access (and optional
+// repository-scoped installation token) for a registered attempt.
+type ForgeRepository struct {
+	// Repository is "owner/name".
+	Repository string `json:"repository"`
+	// Access is [ForgeAccessRead] ("read") or [ForgeAccessWrite] ("write").
+	// When omitted, derived from Permissions (any "write" permission implies
+	// write; otherwise read).
+	Access string `json:"access,omitempty"`
+	// Permissions maps GitHub permission names (for example "contents",
+	// "pull_requests", "issues", "metadata") to "read", "write", or "none".
+	Permissions map[string]string `json:"permissions,omitempty"`
+	// Token optionally supplies a repository-scoped GitHub token used strictly
+	// for requests targeting this repository, taking precedence over any
+	// owner-level token in [ForgeRegistration.Tokens] so RO and RW repositories
+	// sharing the same owner carry distinct least-privilege tokens.
+	Token string `json:"token,omitempty"`
+}
+
+// ForgeRegistration is Sortie's registration of an attempt's tokens and
+// optional per-repository access policy.
 type ForgeRegistration struct {
-	Job     string            `json:"job"`
-	Attempt uint64            `json:"attempt"`
-	Tokens  map[string]string `json:"tokens"`
+	Job          string            `json:"job"`
+	Attempt      uint64            `json:"attempt"`
+	Tokens       map[string]string `json:"tokens,omitempty"`
+	Repositories []ForgeRepository `json:"repositories,omitempty"`
 }
 
 // forgeUpstreams are the hosts an attempt's nono serves, as nono's
@@ -73,12 +104,14 @@ type forgeUpstreams struct{ API, Git string }
 
 var github = forgeUpstreams{API: "https://api.github.com", Git: "https://github.com"}
 
-// The cache scopes nono derives from a request's path: the owner of
-// /repos/<owner>/..., /orgs/<owner>/... or /<owner>/... on the API, and
-// of /<owner>/<repository>.git/... on git.
+// The cache scopes nono derives from a request's path: owner-scoped for legacy
+// owner-only attempts, and owner/repository-scoped when per-repository policy
+// is registered.
 const (
-	apiScope = `^/(?:repos/|orgs/)?([^/]+)`
-	gitScope = `^/([^/]+)/`
+	apiScope     = `^/(?:repos/|orgs/)?([^/]+)`
+	gitScope     = `^/([^/]+)/`
+	repoAPIScope = `^/repos/([^/]+/[^/]+)`
+	repoGitScope = `^/([^/]+/[^/]+)`
 )
 
 // forgeIdle is how long a registration lives after its tokens were last
@@ -89,17 +122,20 @@ const forgeIdle = 70 * time.Minute
 
 var (
 	ownerName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
+	repoPart  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	permName  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	tokenText = regexp.MustCompile(`^[\x21-\x7e]+$`)
 )
 
 // attemptNono is a registered attempt and the nono that serves it.
 type attemptNono struct {
-	key  string
-	job  string
-	att  uint64
-	dir  string
-	addr string
-	stop func()
+	key    string
+	job    string
+	att    uint64
+	dir    string
+	addr   string
+	stop   func()
+	policy *forgePolicy
 }
 
 // forge is the gate's registry of attempts that hold tokens.
@@ -115,6 +151,12 @@ type forge struct {
 	ops sync.Mutex // one registration or unregistration at a time
 	mu  sync.RWMutex
 	reg map[string]*attemptNono
+
+	caMu sync.Mutex
+	ca   *forgeCA
+
+	trMu       sync.Mutex
+	transports map[string]*http.Transport
 }
 
 func newForge(cfg ForgeTokens, pass string, log *slog.Logger) (*forge, error) {
@@ -134,7 +176,14 @@ func newForge(cfg ForgeTokens, pass string, log *slog.Logger) (*forge, error) {
 	if err := os.Chmod(cfg.Dir, 0o700); err != nil { // #nosec G302 -- a directory: its owner needs to enter it
 		return nil, fmt.Errorf("forge tokens: %w", err)
 	}
-	f := &forge{cfg: cfg, upstreams: github, pass: pass, log: log, reg: map[string]*attemptNono{}}
+	f := &forge{
+		cfg:        cfg,
+		upstreams:  github,
+		pass:       pass,
+		log:        log,
+		reg:        map[string]*attemptNono{},
+		transports: map[string]*http.Transport{},
+	}
 	f.start = f.startNono
 	return f, nil
 }
@@ -221,38 +270,76 @@ func (reg ForgeRegistration) validate() error {
 	if strings.TrimSpace(reg.Job) == "" || reg.Attempt == 0 {
 		return errors.New("the registration needs its job and attempt")
 	}
-	if len(reg.Tokens) == 0 {
-		return errors.New("the registration holds no token")
-	}
-	seen := map[string]bool{}
+	seenOwners := map[string]bool{}
 	for owner, tok := range reg.Tokens {
 		if !ownerName.MatchString(owner) {
 			return fmt.Errorf("%q is not a GitHub account name", owner)
 		}
-		if seen[strings.ToLower(owner)] {
+		lo := strings.ToLower(owner)
+		if seenOwners[lo] {
 			return fmt.Errorf("the owner %q is named twice", owner)
 		}
-		seen[strings.ToLower(owner)] = true
+		seenOwners[lo] = true
 		if !tokenText.MatchString(tok) {
 			return fmt.Errorf("the token of %q is empty or holds a space or a control character", owner)
 		}
 	}
+	hasRepoToken := false
+	seenRepos := map[string]bool{}
+	for i, r := range reg.Repositories {
+		owner, repo, err := splitGitHubRepo(r.Repository)
+		if err != nil {
+			return fmt.Errorf("repositories[%d]: %w", i, err)
+		}
+		repoKey := owner + "/" + repo
+		if seenRepos[repoKey] {
+			return fmt.Errorf("repositories[%d]: repository %q is named twice", i, r.Repository)
+		}
+		seenRepos[repoKey] = true
+		if _, err := normalizeForgeRepo(r); err != nil {
+			return fmt.Errorf("repositories[%d]: %w", i, err)
+		}
+		if r.Token != "" {
+			if !tokenText.MatchString(r.Token) {
+				return fmt.Errorf("repositories[%d]: token for %q holds a space or control character", i, r.Repository)
+			}
+			hasRepoToken = true
+		} else if !seenOwners[owner] {
+			return fmt.Errorf("repositories[%d]: repository %q has neither a repository token nor an owner token for %q", i, r.Repository, owner)
+		}
+	}
+	if len(reg.Tokens) == 0 && !hasRepoToken {
+		return errors.New("the registration holds no token")
+	}
 	return nil
 }
 
-func ownersOf(tokens map[string]string) string {
-	owners := make([]string, 0, len(tokens))
-	for o := range tokens {
-		owners = append(owners, strings.ToLower(o))
+func ownersOf(reg ForgeRegistration) string {
+	seen := map[string]struct{}{}
+	for o := range reg.Tokens {
+		seen[strings.ToLower(o)] = struct{}{}
+	}
+	for _, r := range reg.Repositories {
+		if o, _, err := splitGitHubRepo(r.Repository); err == nil {
+			seen[o] = struct{}{}
+		}
+	}
+	owners := make([]string, 0, len(seen))
+	for o := range seen {
+		owners = append(owners, o)
 	}
 	slices.Sort(owners)
 	return strings.Join(owners, ",")
 }
 
-// register writes the attempt's tokens and starts its nono, or, for an
-// attempt already registered, rewrites its tokens, which its nono reads
-// for the next request.
+// register writes the attempt's tokens and optional per-repository policy and
+// starts its nono, or, for an attempt already registered, rewrites its tokens
+// and policy, which its nono and policy gate read for the next request.
 func (f *forge) register(reg ForgeRegistration) error {
+	policy, err := buildForgePolicy(reg.Repositories)
+	if err != nil {
+		return err
+	}
 	f.ops.Lock()
 	defer f.ops.Unlock()
 	key := attemptKey(reg.Job, reg.Attempt)
@@ -260,15 +347,38 @@ func (f *forge) register(reg ForgeRegistration) error {
 	a, ok := f.reg[key]
 	f.mu.RUnlock()
 	if ok {
-		if err := writeTokens(a.dir, reg.Tokens); err != nil {
+		hadPolicy := a.policy != nil
+		hasPolicy := policy != nil
+		if err := writeAttemptTokens(a.dir, reg.Tokens, reg.Repositories, policy); err != nil {
 			return err
 		}
-		f.log.Info("GitHub tokens refreshed", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg.Tokens)))
+		if hadPolicy != hasPolicy {
+			// Switching between owner-scoped and repo-scoped capture regex requires
+			// rewriting profile.json and restarting this attempt's nono.
+			if a.stop != nil {
+				a.stop()
+			}
+			f.dropTransport(a.addr)
+			f.mu.Lock()
+			a.policy = policy
+			f.mu.Unlock()
+			if err := f.launch(a); err != nil {
+				f.mu.Lock()
+				delete(f.reg, key)
+				f.mu.Unlock()
+				return err
+			}
+		} else {
+			f.mu.Lock()
+			a.policy = policy
+			f.mu.Unlock()
+		}
+		f.log.Info("GitHub tokens refreshed", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg)), slog.Int("repositories", len(reg.Repositories)))
 		return nil
 	}
 	sum := sha256.Sum256([]byte(key))
-	a = &attemptNono{key: key, job: reg.Job, att: reg.Attempt, dir: filepath.Join(f.cfg.Dir, "a-"+hex.EncodeToString(sum[:12]))}
-	if err := f.prepare(a, reg.Tokens); err != nil {
+	a = &attemptNono{key: key, job: reg.Job, att: reg.Attempt, dir: filepath.Join(f.cfg.Dir, "a-"+hex.EncodeToString(sum[:12])), policy: policy}
+	if err := f.prepare(a, reg.Tokens, reg.Repositories, policy); err != nil {
 		_ = os.RemoveAll(a.dir)
 		return err
 	}
@@ -276,17 +386,17 @@ func (f *forge) register(reg ForgeRegistration) error {
 		_ = os.RemoveAll(a.dir)
 		return err
 	}
-	f.log.Info("GitHub tokens registered", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg.Tokens)), slog.String("nono", a.addr))
+	f.log.Info("GitHub tokens registered", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg)), slog.Int("repositories", len(reg.Repositories)), slog.String("nono", a.addr))
 	return nil
 }
 
-// prepare makes the attempt's directory: its job, its token files and
-// the directories its nono keeps its state in.
-func (f *forge) prepare(a *attemptNono, tokens map[string]string) error {
+// prepare makes the attempt's directory: its job, its token files, its
+// per-repository policy (if any), and the directories its nono keeps its state in.
+func (f *forge) prepare(a *attemptNono, tokens map[string]string, repos []ForgeRepository, policy *forgePolicy) error {
 	if err := os.RemoveAll(a.dir); err != nil {
 		return err
 	}
-	for _, d := range []string{a.dir, filepath.Join(a.dir, "tokens"), filepath.Join(a.dir, "home")} {
+	for _, d := range []string{a.dir, filepath.Join(a.dir, "tokens"), filepath.Join(a.dir, "repo-tokens"), filepath.Join(a.dir, "home")} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return err
 		}
@@ -298,14 +408,22 @@ func (f *forge) prepare(a *attemptNono, tokens map[string]string) error {
 	if err := os.WriteFile(filepath.Join(a.dir, "attempt.json"), meta, 0o600); err != nil {
 		return err
 	}
-	return writeTokens(a.dir, tokens)
+	return writeAttemptTokens(a.dir, tokens, repos, policy)
 }
 
-// writeTokens replaces the attempt's token files, one per owner, each
-// by a rename, so a capture never reads half a token; an owner no
-// longer named loses its file.
+// writeTokens replaces the attempt's owner token files atomically by rename.
 func writeTokens(dir string, tokens map[string]string) error {
+	return writeAttemptTokens(dir, tokens, nil, nil)
+}
+
+// writeAttemptTokens replaces the attempt's owner token files, per-repository
+// token files, and optional policy.json atomically by rename, so a capture or
+// proxy never reads half a token or stale policy.
+func writeAttemptTokens(dir string, tokens map[string]string, repos []ForgeRepository, policy *forgePolicy) error {
 	tdir := filepath.Join(dir, "tokens")
+	if err := os.MkdirAll(tdir, 0o700); err != nil {
+		return err
+	}
 	keep := map[string]bool{}
 	for owner, tok := range tokens {
 		name := strings.ToLower(owner)
@@ -329,14 +447,71 @@ func writeTokens(dir string, tokens map[string]string) error {
 			}
 		}
 	}
-	return nil
+
+	rdir := filepath.Join(dir, "repo-tokens")
+	if err := os.MkdirAll(rdir, 0o700); err != nil {
+		return err
+	}
+	keepRepo := map[string]bool{}
+	for _, r := range repos {
+		if r.Token == "" {
+			continue
+		}
+		owner, repo, err := splitGitHubRepo(r.Repository)
+		if err != nil {
+			return err
+		}
+		fname := repoTokenFilename(owner, repo)
+		keepRepo[fname] = true
+		tmp := filepath.Join(rdir, "."+fname+".new")
+		if err := os.WriteFile(tmp, []byte(r.Token), 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, filepath.Join(rdir, fname)); err != nil {
+			return err
+		}
+	}
+	rentries, err := os.ReadDir(rdir)
+	if err != nil {
+		return err
+	}
+	for _, e := range rentries {
+		if !keepRepo[e.Name()] {
+			if err := os.Remove(filepath.Join(rdir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+
+	policyPath := filepath.Join(dir, "policy.json")
+	if policy == nil {
+		if err := os.Remove(policyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	pb, err := policy.marshalJSON()
+	if err != nil {
+		return err
+	}
+	tmpPolicy := filepath.Join(dir, ".policy.json.new")
+	if err := os.WriteFile(tmpPolicy, pb, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpPolicy, policyPath)
 }
 
 // launch writes the attempt's nono profile, starts its nono and adds
 // the attempt to the routes.
 func (f *forge) launch(a *attemptNono) error {
 	profile := filepath.Join(a.dir, "profile.json")
-	if err := os.WriteFile(profile, forgeProfile(f.upstreams, f.cfg.Capture, a.dir), 0o600); err != nil {
+	var content []byte
+	if a.policy != nil {
+		content = forgeProfileScoped(f.upstreams, f.cfg.Capture, a.dir, repoAPIScope, repoGitScope)
+	} else {
+		content = forgeProfile(f.upstreams, f.cfg.Capture, a.dir)
+	}
+	if err := os.WriteFile(profile, content, 0o600); err != nil {
 		return err
 	}
 	addr, stop, err := f.start(a, profile)
@@ -369,6 +544,7 @@ func (f *forge) drop(a *attemptNono, why string) {
 	if a.stop != nil {
 		a.stop()
 	}
+	f.dropTransport(a.addr)
 	if err := os.RemoveAll(a.dir); err != nil {
 		f.log.Warn("GitHub tokens of an ended attempt not deleted", slog.String("job", a.job), slog.Uint64("attempt", a.att), slog.String("error", err.Error()))
 	}
@@ -414,16 +590,22 @@ func readAttempt(dir string) (*attemptNono, error) {
 	if err := json.Unmarshal(b, &meta); err != nil || meta.Job == "" || meta.Attempt == 0 {
 		return nil, errors.New("attempt.json does not name the attempt")
 	}
-	return &attemptNono{key: attemptKey(meta.Job, meta.Attempt), job: meta.Job, att: meta.Attempt, dir: dir}, nil
+	policy, err := loadForgePolicy(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &attemptNono{key: attemptKey(meta.Job, meta.Attempt), job: meta.Job, att: meta.Attempt, dir: dir, policy: policy}, nil
 }
 
 // tokensWritten is when the newest token file of dir was written.
 func tokensWritten(dir string) time.Time {
 	var newest time.Time
-	entries, _ := os.ReadDir(filepath.Join(dir, "tokens"))
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.ModTime().After(newest) {
-			newest = info.ModTime()
+	for _, sub := range []string{"tokens", "repo-tokens"} {
+		entries, _ := os.ReadDir(filepath.Join(dir, sub))
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil && info.ModTime().After(newest) {
+				newest = info.ModTime()
+			}
 		}
 	}
 	return newest
@@ -451,17 +633,27 @@ func (f *forge) close() {
 	f.ops.Lock()
 	defer f.ops.Unlock()
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	for k, a := range f.reg {
 		if a.stop != nil {
 			a.stop()
 		}
 		delete(f.reg, k)
 	}
+	f.mu.Unlock()
+	f.trMu.Lock()
+	for k, tr := range f.transports {
+		tr.CloseIdleConnections()
+		delete(f.transports, k)
+	}
+	f.trMu.Unlock()
 }
 
 // forgeProfile is the nono profile of an attempt whose directory is dir.
 func forgeProfile(up forgeUpstreams, capture []string, dir string) []byte {
+	return forgeProfileScoped(up, capture, dir, apiScope, gitScope)
+}
+
+func forgeProfileScoped(up forgeUpstreams, capture []string, dir, apiRegex, gitRegex string) []byte {
 	cmd := func(mode string) []string { return append(slices.Clone(capture), dir, mode) }
 	host := func(upstream string) string {
 		h, _, _ := net.SplitHostPort(hostport(upstream))
@@ -470,7 +662,7 @@ func forgeProfile(up forgeUpstreams, capture []string, dir string) []byte {
 	p := map[string]any{
 		"meta": map[string]any{
 			"name":        "ortus-forge-attempt",
-			"description": "An attempt's GitHub egress (cp-egress, ForgeTokens): its tokens, by the owner the request path names",
+			"description": "An attempt's GitHub egress (cp-egress, ForgeTokens): its tokens, by the owner or repository the request path names",
 		},
 		"network": map[string]any{
 			"allow_domain": []string{host(up.API), host(up.Git)},
@@ -487,8 +679,8 @@ func forgeProfile(up forgeUpstreams, capture []string, dir string) []byte {
 			},
 		},
 		"credential_capture": map[string]any{
-			"github_api": map[string]any{"command": cmd("bearer"), "timeout_secs": 5, "cache_ttl_secs": 0, "cache_path_regex": apiScope},
-			"github_git": map[string]any{"command": cmd("basic"), "timeout_secs": 5, "cache_ttl_secs": 0, "cache_path_regex": gitScope},
+			"github_api": map[string]any{"command": cmd("bearer"), "timeout_secs": 5, "cache_ttl_secs": 0, "cache_path_regex": apiRegex},
+			"github_git": map[string]any{"command": cmd("basic"), "timeout_secs": 5, "cache_ttl_secs": 0, "cache_path_regex": gitRegex},
 		},
 	}
 	b, _ := json.MarshalIndent(p, "", "  ")
@@ -565,15 +757,53 @@ func (f *forge) startNono(a *attemptNono, profile string) (string, func(), error
 }
 
 // Credential prints, for nono's capture of an attempt whose directory is
-// dir, the token of the owner scope names: the owner the request path
-// names, as nono's cache_path_regex derives it. An attempt with one
-// owner gets its token whatever the path; an attempt with two gets none
-// for a path that names neither. mode basic prints it as git's
-// x-access-token:<token>.
+// dir, the token of the repository or owner scope names: the owner/repo (or
+// owner) the request path names, as nono's cache_path_regex derives it. When
+// per-repository policy is registered (policy.json), undeclared repositories
+// and non-repository scopes fail closed and repository-scoped tokens take
+// precedence over owner tokens. For legacy owner-only attempts (no
+// policy.json), an attempt with one owner gets its token whatever the path;
+// an attempt with two gets none for a path that names neither. mode basic
+// prints it as git's x-access-token:<token>.
 func Credential(dir, mode, scope string, out io.Writer) error {
 	if mode != "bearer" && mode != "basic" {
 		return fmt.Errorf("mode %q: want bearer or basic", mode)
 	}
+	ownerScope, repoScope := parseCredentialScope(scope)
+
+	policy, err := loadForgePolicy(dir)
+	if err != nil {
+		return err
+	}
+	if policy != nil {
+		if ownerScope == "" || repoScope == "" {
+			return fmt.Errorf("repository scope required under per-repository policy, got %q", scope)
+		}
+		repoKey := ownerScope + "/" + repoScope
+		if _, allowed := policy.repos[repoKey]; !allowed {
+			return fmt.Errorf("repository %q is not granted to this attempt", repoKey)
+		}
+		if tok, ok, err := readRepoToken(dir, ownerScope, repoScope); err != nil {
+			return err
+		} else if ok {
+			return writeCredentialToken(mode, tok, out)
+		}
+		if tok, ok, err := readOwnerToken(dir, ownerScope); err != nil {
+			return err
+		} else if ok {
+			return writeCredentialToken(mode, tok, out)
+		}
+		return fmt.Errorf("the attempt holds no token for repository %q", repoKey)
+	}
+
+	if ownerScope != "" && repoScope != "" {
+		if tok, ok, err := readRepoToken(dir, ownerScope, repoScope); err != nil {
+			return err
+		} else if ok {
+			return writeCredentialToken(mode, tok, out)
+		}
+	}
+
 	entries, err := os.ReadDir(filepath.Join(dir, "tokens"))
 	if err != nil {
 		return err
@@ -585,9 +815,9 @@ func Credential(dir, mode, scope string, out io.Writer) error {
 		}
 	}
 	owner := ""
-	switch s := strings.ToLower(scope); {
-	case slices.Contains(owners, s):
-		owner = s
+	switch {
+	case ownerScope != "" && slices.Contains(owners, ownerScope):
+		owner = ownerScope
 	case len(owners) == 1:
 		owner = owners[0]
 	default:
@@ -597,10 +827,68 @@ func Credential(dir, mode, scope string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	return writeCredentialToken(mode, tok, out)
+}
+
+func writeCredentialToken(mode string, tok []byte, out io.Writer) error {
 	if mode == "basic" {
-		_, err = fmt.Fprintf(out, "x-access-token:%s", tok)
+		_, err := fmt.Fprintf(out, "x-access-token:%s", tok)
 		return err
 	}
-	_, err = out.Write(tok)
+	_, err := out.Write(tok)
 	return err
+}
+
+func parseCredentialScope(scope string) (owner, repo string) {
+	s := strings.ToLower(strings.TrimSpace(scope))
+	s = strings.TrimPrefix(s, "/")
+	if s == "" {
+		return "", ""
+	}
+	o, r, hasSlash := strings.Cut(s, "/")
+	if !ownerName.MatchString(o) {
+		return "", ""
+	}
+	if !hasSlash || r == "" {
+		return o, ""
+	}
+	r = strings.TrimSuffix(r, ".git")
+	if !repoPart.MatchString(r) || r == "." || r == ".." {
+		return o, ""
+	}
+	return o, r
+}
+
+func repoTokenFilename(owner, repo string) string {
+	return strings.ToLower(owner) + "--" + strings.ToLower(repo)
+}
+
+func readRepoToken(dir, owner, repo string) ([]byte, bool, error) {
+	if !ownerName.MatchString(owner) || !repoPart.MatchString(repo) || repo == "." || repo == ".." {
+		return nil, false, nil
+	}
+	p := filepath.Join(dir, "repo-tokens", repoTokenFilename(owner, repo))
+	b, err := os.ReadFile(p) // #nosec G304 -- validated owner/repo name inside the attempt's own directory
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return b, true, nil
+}
+
+func readOwnerToken(dir, owner string) ([]byte, bool, error) {
+	if !ownerName.MatchString(owner) {
+		return nil, false, nil
+	}
+	p := filepath.Join(dir, "tokens", strings.ToLower(owner))
+	b, err := os.ReadFile(p) // #nosec G304 -- validated owner name inside the attempt's own directory
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return b, true, nil
 }

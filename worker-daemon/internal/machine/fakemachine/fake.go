@@ -168,6 +168,9 @@ func (b *Backend) Reopen(_ context.Context, spec machine.Spec) (machine.Machine,
 
 // Create implements [machine.Backend].
 func (b *Backend) Create(_ context.Context, spec machine.Spec) (machine.Machine, error) {
+	if err := machine.ValidateRepoMounts(spec.RepoMounts); err != nil {
+		return nil, fmt.Errorf("fakemachine: %w", err)
+	}
 	root := filepath.Join(b.Dir, spec.Name)
 	for _, d := range []string{"workspace", "home"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o750); err != nil {
@@ -398,9 +401,23 @@ func (m *Machine) EgressEvents(context.Context) ([]byte, error) {
 }
 
 // Delete implements [machine.Machine]. The directory stays, so a test
-// can read what the guest held.
+// can read what the guest held. Directory write permissions inside the
+// workspace are restored so temporary test directories clean up cleanly.
 func (m *Machine) Delete(ctx context.Context) error {
 	_ = m.Stop(ctx)
+	wsRoot := filepath.Join(m.root, "workspace")
+	if r, err := os.OpenRoot(wsRoot); err == nil {
+		_ = filepath.WalkDir(wsRoot, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || !d.IsDir() || p == wsRoot {
+				return nil
+			}
+			if rel, rerr := filepath.Rel(wsRoot, p); rerr == nil && rel != "." {
+				_ = r.Chmod(rel, 0o750) // #nosec G302 -- test workspace directory needs rwx for traversal and cleanup
+			}
+			return nil
+		})
+		_ = r.Close()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.deleted = true

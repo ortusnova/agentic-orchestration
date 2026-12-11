@@ -282,6 +282,12 @@ type Run struct {
 	// (agent-platform/forge-access): repositories and permissions by
 	// owner, never a token. Absent from a Sortie that sends none.
 	Forge *Forge `json:"forge,omitempty"`
+	// Repositories optionally declares multi-repo sandbox checkouts (primary
+	// at /workspace plus sibling repositories at /workspace/.repos/<name> or a
+	// validated relative path inside /workspace), with per-repository RO/RW
+	// access and optional env binding hints (such as HOMELAB_DIR). Omitted on
+	// single-repo runs for 100% backward compatibility.
+	Repositories []RunRepository `json:"repositories,omitempty"`
 	// WIPExclude optionally lists additional path or glob patterns (beyond
 	// .git/, .sortie/, binaries, and standard build artifacts) to exclude
 	// from pre-teardown uncommitted WIP patch capture.
@@ -666,6 +672,17 @@ func ResultPath(job string, attempt int) string {
 // attempt is fetched, when the run descriptor names no seed_path.
 func SeedPath(job string, attempt int) string {
 	return AttemptSuffix(job, attempt) + "/seed"
+}
+
+// RepoSeedPath is where, on the bundles flow, a sibling repository's seed
+// bundle is fetched when its [RunRepository] names no seed_path:
+// /jobs/{job}/attempts/{attempt}/repos/{owner}/{name}/seed.
+func RepoSeedPath(job string, attempt int, repo string) string {
+	owner, name, ok := strings.Cut(repo, "/")
+	if ok && owner != "" && name != "" {
+		return AttemptSuffix(job, attempt) + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name) + "/seed"
+	}
+	return AttemptSuffix(job, attempt) + "/repos/" + url.PathEscape(repo) + "/seed"
 }
 
 // Result parts and their limit.

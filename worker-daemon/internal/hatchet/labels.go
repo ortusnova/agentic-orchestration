@@ -22,6 +22,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // Well-known values of a worker's Backend label.
@@ -422,6 +423,10 @@ type StepRequirements struct {
 
 	PreferredWorkerID string `json:"preferred_worker_id,omitempty"`
 	StickyRequired    bool   `json:"sticky_required,omitempty"`
+	// Repositories optionally declares multi-repo sandbox checkouts (primary +
+	// read/write siblings and optional env binding hints). Omitted on single-repo
+	// steps for 100% backward compatibility.
+	Repositories []protocol.RunRepository `json:"repositories,omitempty"`
 	// Raw is the step's payload decoded loosely, for the handler.
 	Raw map[string]any `json:"-"`
 }
@@ -608,6 +613,9 @@ func (r StepRequirements) Validate() error {
 		if s.val != "" && strings.TrimSpace(s.val) == "" {
 			return fmt.Errorf("%s must not be blank whitespace", s.name)
 		}
+	}
+	if err := protocol.ValidateRepositories(r.Repositories); err != nil {
+		return err
 	}
 	return nil
 }

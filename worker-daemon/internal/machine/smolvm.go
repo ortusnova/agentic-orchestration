@@ -122,6 +122,9 @@ func CreateArgs(spec Spec) ([]string, error) {
 		return nil, err
 	}
 	args = append(args, netArgs...)
+	if err := ValidateRepoMounts(spec.RepoMounts); err != nil {
+		return nil, fmt.Errorf("smolvm: %w", err)
+	}
 	var paths []string
 	if spec.Share != "" {
 		paths = append(paths, spec.Share)
@@ -131,6 +134,11 @@ func CreateArgs(spec Spec) ([]string, error) {
 	}
 	for _, m := range spec.Mounts {
 		paths = append(paths, m.Host, m.Guest)
+	}
+	for _, rm := range spec.RepoMounts {
+		if rm.HostPath != "" {
+			paths = append(paths, rm.HostPath, rm.ResolvedGuestPath())
+		}
 	}
 	for _, p := range paths {
 		if p == "" || strings.Contains(p, ":") {
@@ -143,6 +151,16 @@ func CreateArgs(spec Spec) ([]string, error) {
 	for _, m := range spec.Mounts {
 		v := m.Host + ":" + m.Guest
 		if m.ReadOnly {
+			v += ":ro"
+		}
+		args = append(args, "-v", v)
+	}
+	for _, rm := range spec.RepoMounts {
+		if rm.HostPath == "" {
+			continue
+		}
+		v := rm.HostPath + ":" + rm.ResolvedGuestPath()
+		if rm.ReadOnly {
 			v += ":ro"
 		}
 		args = append(args, "-v", v)

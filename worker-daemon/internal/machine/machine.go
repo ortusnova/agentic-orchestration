@@ -4,8 +4,11 @@ package machine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os/exec"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -105,6 +108,10 @@ type Spec struct {
 	Nested bool
 	// Mounts are the image's host folders (config smolvm.images).
 	Mounts []Mount
+	// RepoMounts are declarative sibling repository mounts inside
+	// [GuestWorkspace]. Backends validate every mount strictly inside
+	// /workspace before machine start and clean them up on Delete.
+	RepoMounts []RepoMount
 	// HostEnv holds KEY=VALUE entries for every backend command on this
 	// machine, such as SMOLVM_LIB_DIR for an image's guest kernel.
 	HostEnv []string
@@ -168,6 +175,105 @@ type Mount struct {
 	Host     string
 	Guest    string
 	ReadOnly bool
+}
+
+// RepoMount declares one sibling repository mounted strictly inside
+// [GuestWorkspace] (for example "/workspace/.repos/homelab").
+type RepoMount struct {
+	// Name is the short repository name (e.g. "homelab").
+	Name string
+	// Repo is the declared repository identifier (e.g. "ortusnova/homelab").
+	Repo string
+	// RelPath is the validated relative path inside GuestWorkspace (e.g. ".repos/homelab").
+	RelPath string
+	// GuestPath is the absolute path inside the guest, strictly inside
+	// GuestWorkspace (e.g. "/workspace/.repos/homelab").
+	GuestPath string
+	// HostPath optionally names a host directory bind-mounted into the guest
+	// (used by smolvm when host-staged; empty when seeded in-guest from share).
+	HostPath string
+	// ReadOnly enforces read-only guest access when true.
+	ReadOnly bool
+}
+
+// ResolvedGuestPath returns the normalized absolute guest path for rm,
+// deriving it from [GuestWorkspace] and RelPath when GuestPath is empty.
+func (rm RepoMount) ResolvedGuestPath() string {
+	if rm.GuestPath != "" {
+		return path.Clean(rm.GuestPath)
+	}
+	if rm.RelPath != "" {
+		return GuestWorkspace + "/" + path.Clean(rm.RelPath)
+	}
+	return ""
+}
+
+// ValidateRepoMounts checks that every RepoMount stays strictly inside
+// [GuestWorkspace], rejects ".." traversal, reserved control paths (.git,
+// .sortie), forbidden characters (':', '\', NUL), and duplicate or overlapping
+// mounts fail-closed.
+func ValidateRepoMounts(mounts []RepoMount) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	seen := make(map[string]int, len(mounts))
+	for i, rm := range mounts {
+		raw := rm.GuestPath
+		if raw == "" && rm.RelPath != "" {
+			raw = GuestWorkspace + "/" + rm.RelPath
+		}
+		if raw == "" {
+			return fmt.Errorf("repo_mounts[%d]: mount path is required", i)
+		}
+		if strings.ContainsRune(raw, 0) || strings.ContainsAny(raw, "\r\n:\\") {
+			return fmt.Errorf("repo_mounts[%d]: mount path %q contains forbidden characters", i, raw)
+		}
+		if strings.TrimSpace(raw) != raw {
+			return fmt.Errorf("repo_mounts[%d]: mount path %q must not have leading or trailing whitespace", i, raw)
+		}
+		for seg := range strings.SplitSeq(raw, "/") {
+			if seg == ".." {
+				return fmt.Errorf("repo_mounts[%d]: mount path %q contains traversal '..' escaping %s", i, raw, GuestWorkspace)
+			}
+		}
+		rel, ok := strings.CutPrefix(raw, GuestWorkspace+"/")
+		if !ok {
+			return fmt.Errorf("repo_mounts[%d]: mount path %q must be strictly inside %s", i, raw, GuestWorkspace)
+		}
+		clean := path.Clean(rel)
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+			return fmt.Errorf("repo_mounts[%d]: mount path %q escapes %s", i, raw, GuestWorkspace)
+		}
+		if clean == ".git" || strings.HasPrefix(clean, ".git/") || clean == ".sortie" || strings.HasPrefix(clean, ".sortie/") {
+			return fmt.Errorf("repo_mounts[%d]: mount path %q targets reserved workspace control path", i, raw)
+		}
+		if rm.RelPath != "" {
+			if strings.ContainsRune(rm.RelPath, 0) || strings.ContainsAny(rm.RelPath, "\r\n:\\") {
+				return fmt.Errorf("repo_mounts[%d]: rel_path %q contains forbidden characters", i, rm.RelPath)
+			}
+			for seg := range strings.SplitSeq(rm.RelPath, "/") {
+				if seg == ".." {
+					return fmt.Errorf("repo_mounts[%d]: rel_path %q contains traversal '..'", i, rm.RelPath)
+				}
+			}
+			if path.Clean(rm.RelPath) != clean {
+				return fmt.Errorf("repo_mounts[%d]: rel_path %q does not match guest_path %q", i, rm.RelPath, raw)
+			}
+		}
+		if rm.HostPath != "" && (strings.ContainsRune(rm.HostPath, 0) || strings.ContainsAny(rm.HostPath, "\r\n:")) {
+			return fmt.Errorf("repo_mounts[%d]: host_path %q contains forbidden characters", i, rm.HostPath)
+		}
+		if prev, dup := seen[clean]; dup {
+			return fmt.Errorf("repo_mounts[%d]: duplicate mount %q (already declared at index %d)", i, clean, prev)
+		}
+		for existing, prev := range seen {
+			if strings.HasPrefix(clean, existing+"/") || strings.HasPrefix(existing, clean+"/") {
+				return fmt.Errorf("repo_mounts[%d]: mount %q overlaps %q at index %d", i, clean, existing, prev)
+			}
+		}
+		seen[clean] = i
+	}
+	return nil
 }
 
 // Exec is one command in the machine.

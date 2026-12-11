@@ -57,6 +57,9 @@ type Job struct {
 	LLMHandler http.HandlerFunc
 	// Seed is the bundle served at the run's seed path.
 	Seed []byte
+	// RepoSeeds maps declarative sibling repository names ("owner/name") to
+	// their seed bundles served at /jobs/{job}/attempts/{attempt}/repos/{owner}/{name}/seed.
+	RepoSeeds map[string][]byte
 	// StdioInput is sent to the agent, one message each, once the
 	// stdio stream opens.
 	StdioInput []string
@@ -1008,6 +1011,20 @@ func (f *Fake) flow(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(seed)))
 		_, _ = w.Write(seed)
 		f.record(Event{Kind: "seed", Job: job, Attempt: attempt, Status: 200})
+	case flow == protocol.FlowBundles && r.Method == http.MethodGet && strings.HasPrefix(rest, "repos/") && strings.HasSuffix(rest, "/seed"):
+		repoName := strings.TrimSuffix(strings.TrimPrefix(rest, "repos/"), "/seed")
+		f.mu.Lock()
+		seed, ok := f.jobs[k].RepoSeeds[repoName]
+		f.mu.Unlock()
+		if !ok {
+			problem(w, http.StatusNotFound, "seed_not_found", "no seed bundle for repository "+repoName)
+			f.record(Event{Kind: "repo-seed", Job: job, Attempt: attempt, Status: http.StatusNotFound, Body: []byte(repoName)})
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-git-bundle")
+		w.Header().Set("Content-Length", strconv.Itoa(len(seed)))
+		_, _ = w.Write(seed)
+		f.record(Event{Kind: "repo-seed", Job: job, Attempt: attempt, Status: 200, Body: []byte(repoName)})
 	case flow == protocol.FlowBundles && r.Method == http.MethodPost && rest == "result":
 		f.result(w, r, job, attempt)
 	case flow == protocol.FlowUsage && r.Method == http.MethodPost && rest == "":

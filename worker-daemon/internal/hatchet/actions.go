@@ -205,6 +205,19 @@ func StepInputPayload(in StepInput) InputPayload {
 		}
 		p.Session.Metadata["head_sha"] = p.Gate.Evidence["head_sha"]
 	}
+	if len(in.Requirements.Repositories) > 0 && len(p.Input) > 0 {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(p.Input, &obj) == nil && obj != nil {
+			if _, exists := obj["repositories"]; !exists {
+				if rawRepos, err := json.Marshal(in.Requirements.Repositories); err == nil {
+					obj["repositories"] = rawRepos
+					if merged, err := json.Marshal(obj); err == nil {
+						p.Input = merged
+					}
+				}
+			}
+		}
+	}
 	return p
 }
 
