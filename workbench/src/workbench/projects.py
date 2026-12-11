@@ -13,8 +13,15 @@ from fastapi import HTTPException
 
 from .alerts import Alerts
 from .autosync import SyncLoop, sync_project
+from .backlog_projection import (
+    build_project_backlog_from_result,
+    list_project_attention_items,
+    list_project_deliveries,
+    project_backlog_to_attention_items,
+)
 from .config import Config
 from .delivery import DeliveryWatch, GitHubClient, GitHubError
+from .execution_store import ExecutionStore
 from .hub import Hub
 from .plan_state import PlanState, watch
 from .preview import read_previews
@@ -129,11 +136,15 @@ class ProjectRuntime:
                  sessions: SessionManager, validate=None, registry: Registry | None = None, broker_transport=None,
                  github: GitHubClient | None = None, peers: dict[str, SortieClient] | None = None,
                  alerts: Alerts | None = None, clock: Callable[[], float] = time.time,
-                 delivered_keys: Callable[[], set[str]] | None = None):
+                 delivered_keys: Callable[[], set[str]] | None = None,
+                 execution_store: ExecutionStore | None = None):
         self.project = project
         self.store = store
         self.config = config
         self.registry = registry
+        self.execution_store = execution_store
+        if delivered_keys is None and execution_store is not None:
+            delivered_keys = lambda: execution_store.delivered_plan_keys(project=project.slug)
         self.signed_facts = SignedFacts(store, config, delivered_keys=delivered_keys)
         self.plan = PlanState(store, inputs=self.plan_inputs, signed=self.signed_facts.inputs,
                               **({"validate": validate} if validate else {}))
@@ -146,7 +157,10 @@ class ProjectRuntime:
                        previews=lambda: read_previews(config.previews_file),
                        alerts=(lambda qs: alerts.observe(project.slug, qs)) if alerts is not None else None,
                        history=RunHistory(RunWorkers(config.home / "run-workers" / f"{project.slug}.json")),
-                       notifications=registry.notifications if registry is not None else None, clock=clock)
+                       notifications=registry.notifications if registry is not None else None, clock=clock,
+                       cnpg_deliveries=self._cnpg_deliveries if execution_store is not None else None,
+                       attention_items=self._attention_items if execution_store is not None else None,
+                       backlog_provider=self._project_backlog if execution_store is not None else None)
         self.deliveries.on_change = self.hub.rebuild
         self._own_github = github is None
         self.sessions = sessions
@@ -169,6 +183,35 @@ class ProjectRuntime:
     @property
     def slug(self) -> str:
         return self.project.slug
+
+    def _cnpg_deliveries(self) -> list[dict[str, Any]]:
+        if self.execution_store is None:
+            return []
+        return list_project_deliveries(
+            self.execution_store,
+            self.slug,
+            story_keys=(self.plan.stories or {}).keys(),
+        )
+
+    def _project_backlog(self, result: Any) -> dict[str, Any] | None:
+        if self.execution_store is None:
+            return None
+        delivered = self.execution_store.delivered_plan_keys(project=self.slug)
+        doc = build_project_backlog_from_result(
+            self.slug,
+            result,
+            delivered,
+            signed_facts=self.signed_facts.last_facts,
+        )
+        if doc is not None:
+            projected = project_backlog_to_attention_items(self.slug, doc)
+            self.execution_store.reconcile_backlog_items(self.slug, projected)
+        return doc
+
+    def _attention_items(self) -> list[dict[str, Any]]:
+        if self.execution_store is None:
+            return []
+        return list_project_attention_items(self.execution_store, self.slug)
 
     def records(self) -> tuple[dict[str, dict], dict[str, dict]]:
         """The approvals and re-reviews the workbench holds: none. A
@@ -287,7 +330,8 @@ class ProjectManager:
                  session_factory: SessionFactory | None = None, validate=None, broker_transport=None,
                  github: GitHubClient | None = None, peers: dict[str, SortieClient] | None = None,
                  alerts: Alerts | None = None, clock: Callable[[], float] = time.time,
-                 delivered_keys: Callable[[str], set[str]] | None = None):
+                 delivered_keys: Callable[[str], set[str]] | None = None,
+                 execution_store: ExecutionStore | None = None):
         self.config = config
         self.clock = clock
         self.github = github
@@ -298,9 +342,21 @@ class ProjectManager:
         self.sortie = sortie
         self.validate = validate
         self._delivered_keys = delivered_keys
+        self.execution_store = execution_store
         self.session_factory = session_factory or self._default_sessions
         self.runtimes: dict[str, ProjectRuntime] = {}
         self._lock = asyncio.Lock()
+
+    def rebuild_hubs(self, project: str = "") -> None:
+        """Rebuild and fan out SSE updates for one project or all open projects."""
+        slug = (project or "").strip()
+        if slug:
+            rt = self.runtimes.get(slug)
+            if rt is not None:
+                rt.hub.rebuild()
+            return
+        for rt in list(self.runtimes.values()):
+            rt.hub.rebuild()
 
     def _default_sessions(self, project: Project, store: Path, runtime_dir: Path) -> SessionManager:
         c = self.config
@@ -342,7 +398,7 @@ class ProjectManager:
         dk = (lambda slug=project.slug: self._delivered_keys(slug)) if self._delivered_keys is not None else None
         rt = ProjectRuntime(project, store, self.config, self.sortie, sessions, self.validate, self.registry,
                             broker_transport=self.broker_transport, github=self.github, peers=self.peers, alerts=self.alerts,
-                            clock=self.clock, delivered_keys=dk)
+                            clock=self.clock, delivered_keys=dk, execution_store=self.execution_store)
         self.runtimes[project.slug] = rt
         await rt.start()
         return rt

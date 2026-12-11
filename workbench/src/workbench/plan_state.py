@@ -62,7 +62,8 @@ class PlanState:
         self._listeners.append(listener)
 
     def fingerprint(self) -> tuple:
-        """The path, modification time and size of every file under openspec/."""
+        """The path, modification time and size of every file under openspec/
+        plus root ``goals.yaml`` when present."""
         root = self.store / "openspec"
         out = []
         for dirpath, dirnames, filenames in os.walk(root):
@@ -74,6 +75,13 @@ class PlanState:
                 except FileNotFoundError:
                     continue
                 out.append((os.path.relpath(path, root), st.st_mtime_ns, st.st_size))
+        goals = self.store / "goals.yaml"
+        try:
+            st = os.stat(goals)
+        except FileNotFoundError:
+            pass
+        else:
+            out.append(("../goals.yaml", st.st_mtime_ns, st.st_size))
         return tuple(out)
 
     def stale(self) -> bool:

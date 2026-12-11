@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from typing import Any, Iterable
 
 import networkx as nx
 
 from planlib import milestones as ms
 
+from .backlog_projection import project_backlog_to_attention_items
 from .delivery import pull_url
+from .execution_store import rank_attention_items
 from .faults import fault_text
 from .leases import expired_text, holder
+from .plan_overlay import decide_command, delivery_commit_url
 from .questions import statement_of
 
 # Slack, in stories, up to which an item is "soon" rather than "later".
@@ -30,9 +33,22 @@ SAMPLE_EVERY = 30.0
 
 # The reasons a unit of work is not ready to execute, in the order they apply.
 REASONS = ("no_breakdown", "no_spec", "needs_rereview", "not_approved", "held_for_approval", "waits_on_person",
-           "waits_on_work", "operator_task")
+           "waits_on_work", "operator_task", "metal_task")
 COLUMN = {"no_breakdown": "spec", "no_spec": "spec", "needs_rereview": "approve", "not_approved": "approve",
-          "held_for_approval": "approve", "waits_on_person": "operator", "operator_task": "operator", "waits_on_work": None}
+          "held_for_approval": "approve", "waits_on_person": "operator", "operator_task": "operator",
+          "metal_task": "operator", "waits_on_work": None}
+
+# Canonical ranked Attention Inbox groups (Design D4).
+ATTENTION_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("runtime", "Runtime HITL & incidents", ("incident_brief", "escalation", "hitl_gate", "release_promotion", "arch_boundary")),
+    ("approve", "Approve", ("draft_approval_batch",)),
+    ("needs_breakdown", "Needs breakdown", ("needs_breakdown", "unattached_change")),
+    ("operator_metal", "Operator / Metal tasks", ("operator_task", "metal_task")),
+    ("goals_drift", "Goals drift", ("goals_drift",)),
+)
+_ATTENTION_KIND_TO_GROUP: dict[str, str] = {
+    kind: group_id for group_id, _title, kinds in ATTENTION_GROUPS for kind in kinds
+}
 
 
 # Story states ----------------------------------------------------------------
@@ -433,37 +449,58 @@ def not_ready(milestones: list[dict[str, Any]], graph: dict[str, Any], fields: d
         stories_before = [s for b in before if not by_id[b]["done"] for s in by_id[b]["stories"] if p.open(s)]
         open_person = [t for t in m["tasks"] if not t["done"] and t["kind"] in ms.PERSON_KINDS]
 
+        nb_set = set(m.get("needs_breakdown") or [])
         for inc in m["includes"]:
             change = inc.get("change")
             if not change or change in seen or inc["tasks"] not in ms.STORIES_WITH:
                 continue
             epic = p.nodes.get(change)
-            if not epic or epic.get("approval") != "unplanned":
+            is_unplanned = bool(epic and epic.get("approval") == "unplanned")
+            is_nb = change in nb_set
+            if not is_unplanned and not is_nb:
                 continue
             agent = [t for t in m["tasks"] if t["change"] == change and t["kind"] == "agent"]
-            if agent and all(t["done"] for t in agent):
+            if not is_nb and agent and all(t["done"] for t in agent):
                 continue
             seen.add(change)
-            ahead = {s for dep in nx.ancestors(p.epics, change) for s in p.stories_of(dep) if p.open(s)}
-            later = {d for dep in nx.descendants(p.epics, change) for d in p.stories_of(dep) if p.open(d)}
-            items.append(_item("change", change, change, change, m, "no_breakdown", queue_slack(p.size(ahead)),
-                               False, len(later), p.order.get(change, 0), action={"kind": "plan", "epic": change}))
+            ahead = ({s for dep in nx.ancestors(p.epics, change) for s in p.stories_of(dep) if p.open(s)}
+                     if change in p.epics else set())
+            later = ({d for dep in nx.descendants(p.epics, change) for d in p.stories_of(dep) if p.open(d)}
+                     if change in p.epics else set())
+            unchecked = sum(1 for t in m["tasks"] if t["change"] == change and not t["done"])
+            nb_item = _item("change", change, change, change, m, "no_breakdown", queue_slack(p.size(ahead)),
+                            False, len(later), p.order.get(change, 0), action={"kind": "plan", "epic": change})
+            if unchecked:
+                nb_item["unchecked_tasks"] = unchecked
+            items.append(nb_item)
 
         for key in m["stories"]:
             if key in seen or not p.open(key) or key not in p.nodes:
                 continue
-            reason = _story_reason(p, key, fields.get(key, {}), open_person if key == m.get("gate") else None)
+            story_fields = fields.get(key, {})
+            reason = _story_reason(p, key, story_fields, open_person if key == m.get("gate") else None)
             if reason is None:
                 continue
             seen.add(key)
             n = p.nodes[key]
             ahead = p.ancestors(key)
             blockers = [b for b in p.stories.predecessors(key) if p.open(b)]
+            signed_story = "decide" in story_fields
             action: dict[str, Any]
-            if reason == "not_approved":
+            if reason == "not_approved" and signed_story:
+                cmd = decide_command("approve", key)
+                approve_stories_cmd = f"approve-stories {n['change']}"
+                action = {
+                    "kind": "handoff",
+                    "epic": n["change"],
+                    "keys": [key],
+                    "command": cmd,
+                    "approve_stories_command": approve_stories_cmd,
+                }
+            elif reason == "not_approved":
                 action = {"kind": "approve", "keys": [key]}
             elif reason == "held_for_approval":
-                held_by = fields.get(key, {}).get("held_by") or blockers
+                held_by = story_fields.get("held_by") or blockers
                 action = {"kind": "review", "story": held_by[0] if held_by else key}
             elif reason == "needs_rereview":
                 action = {"kind": "review", "story": key}
@@ -476,6 +513,10 @@ def not_ready(milestones: list[dict[str, Any]], graph: dict[str, Any], fields: d
             item["change"] = n["change"]
             item["after"] = blockers
             item["has_spec"] = bool(n.get("covers")) or n.get("deliverable_kind") != "story"
+            if reason == "not_approved" and signed_story:
+                item["decision_mode"] = "signed_git"
+                item["decision_command"] = action["command"]
+                item["approve_stories_command"] = action["approve_stories_command"]
             if reason == "waits_on_person":
                 item["task"] = _task_ref(open_person[0])
             items.append(item)
@@ -483,11 +524,12 @@ def not_ready(milestones: list[dict[str, Any]], graph: dict[str, Any], fields: d
         gate = m.get("gate")
         gate_ahead = p.ancestors(gate) | ({gate} - p.done - p.dropped) if gate else set()
         for t in m["tasks"]:
-            if t["done"] or t["kind"] != "operator" or t["id"] in seen:
+            if t["done"] or t["kind"] not in ms.PERSON_KINDS or t["id"] in seen:
                 continue
             seen.add(t["id"])
             ahead = set(stories_before) | (p.ancestors(gate) if gate else set())
-            item = _item("task", t["id"], t["number"] or t["id"], t["text"], m, "operator_task", p.size(ahead),
+            task_reason = "metal_task" if t["kind"] == "metal" else "operator_task"
+            item = _item("task", t["id"], t["number"] or t["id"], t["text"], m, task_reason, p.size(ahead),
                          bool(gate) and gate in crit, len(gate_ahead), 10_000_000 + mi * 10_000 + t["line"],
                          action={"kind": "task", "epic": t["change"], "task": t["id"]})
             item["change"] = t["change"]
@@ -540,12 +582,32 @@ def _group_reviews(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if change in no_spec or len(group) < 2:
             continue
         first = min(group, key=lambda i: (i["slack"], i["order"]))
+        keys = [i["key"] for i in group]
+        signed_batch = all(i.get("decision_mode") == "signed_git" for i in group)
+        if signed_batch:
+            cmd = f"planlib decide approve {' '.join(keys)} --by <you>"
+            approve_stories_cmd = f"approve-stories {change}"
+            action: dict[str, Any] = {
+                "kind": "handoff",
+                "epic": change,
+                "keys": keys,
+                "command": cmd,
+                "approve_stories_command": approve_stories_cmd,
+            }
+            extra: dict[str, Any] = {
+                "decision_mode": "signed_git",
+                "decision_command": cmd,
+                "approve_stories_command": approve_stories_cmd,
+            }
+        else:
+            action = {"kind": "review", "epic": change, "keys": keys}
+            extra = {}
         out.append({
-            **first, "kind": "change", "key": change, "label": change, "title": change,
+            **first, **extra, "kind": "change", "key": change, "label": change, "title": change,
             "slack": min(i["slack"] for i in group), "urgency": urgency(min(i["slack"] for i in group)),
             "critical": any(i["critical"] for i in group), "dependents": max(i["dependents"] for i in group),
-            "order": min(i["order"] for i in group), "stories": [i["key"] for i in group], "after": [],
-            "action": {"kind": "review", "epic": change, "keys": [i["key"] for i in group]},
+            "order": min(i["order"] for i in group), "stories": keys, "after": [],
+            "action": action,
         })
     return out
 
@@ -580,7 +642,8 @@ def timeline(milestones: list[dict[str, Any]], goal: str | None, items: list[dic
 
     def work(m: dict[str, Any]) -> tuple[float, float]:
         stories = m["stories"]
-        story_total = sum(estimates[s] for s in stories) if use_estimates else len(stories)
+        nb_count = len(m.get("needs_breakdown") or [])
+        story_total = (sum(estimates[s] for s in stories) if use_estimates else len(stories)) + nb_count
         story_done = (sum(estimates[s] for s in stories if s in done_keys) if use_estimates
                       else m["progress"]["stories"]["done"])
         tasks = len(m["tasks"])
@@ -608,6 +671,96 @@ def timeline(milestones: list[dict[str, Any]], goal: str | None, items: list[dic
             "axis": "estimates" if use_estimates else "stories_and_tasks"}
 
 
+# CNPG deliveries & ranked Attention Inbox (Design D4) ----------------------------
+
+
+def format_deliveries(cnpg_deliveries: Iterable[dict[str, Any]], nodes: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enrich CNPG ``deliveries`` rows with story metadata and PR/commit attribution links."""
+    by_key = {n["plan_key"]: n for n in nodes if n.get("kind") == "story" and n.get("plan_key")}
+    out: list[dict[str, Any]] = []
+    for row in cnpg_deliveries:
+        plan_key = str(row.get("plan_key") or "").strip()
+        if not plan_key:
+            continue
+        node = by_key.get(plan_key) or {}
+        change = str(row.get("change") or row.get("change_name") or plan_key.split("/", 1)[0])
+        story = str(row.get("story") or row.get("story_id") or plan_key.split("/", 1)[-1])
+        forge_kind = str(row.get("forge_kind") or "github")
+        repository = str(row.get("repository") or "")
+        pr_number = int(row.get("pr_number") or 0)
+        pr_ref = str(row.get("pr_ref") or (f"{repository}#{pr_number}" if repository and pr_number else ""))
+        pr_url = str(row.get("pr_url") or pull_url(pr_ref) or "")
+        sha = str(row.get("merge_commit_sha") or "").strip()
+        out.append({
+            "id": row.get("id"),
+            "project": row.get("project") or "",
+            "plan_key": plan_key,
+            "change": change,
+            "story": story,
+            "label": story,
+            "story_title": node.get("title") or plan_key,
+            "forge_kind": forge_kind,
+            "repository": repository,
+            "pr_number": pr_number,
+            "pr_ref": pr_ref,
+            "pr_url": pr_url or None,
+            "pr_title": row.get("pr_title") or "",
+            "head_branch": row.get("head_branch") or "",
+            "merge_commit_sha": sha or None,
+            "commit_short": sha[:7] if sha else None,
+            "commit_url": delivery_commit_url(pr_url, repository, sha, forge_kind),
+            "attribution": row.get("attribution") or "branch",
+            "source": row.get("source") or "webhook",
+            "merged_at": row.get("merged_at") or None,
+            "recorded_at": float(row.get("recorded_at") or 0.0),
+        })
+    return out
+
+
+def group_attention_inbox(items: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministically rank CNPG ``attention_items`` into the five canonical UI groups."""
+    ranked_raw = rank_attention_items([dict(i) for i in items])
+    ranked: list[dict[str, Any]] = []
+    buckets: dict[str, list[dict[str, Any]]] = {gid: [] for gid, _title, _kinds in ATTENTION_GROUPS}
+    for idx, item in enumerate(ranked_raw, start=1):
+        kind = str(item.get("kind") or "").lower()
+        group_id = _ATTENTION_KIND_TO_GROUP.get(kind, "runtime")
+        enriched = {**item, "rank": idx, "group": group_id}
+        ranked.append(enriched)
+        buckets[group_id].append(enriched)
+
+    groups = [
+        {
+            "id": gid,
+            "title": title,
+            "count": len(buckets[gid]),
+            "items": buckets[gid],
+        }
+        for gid, title, _kinds in ATTENTION_GROUPS
+    ]
+    return {
+        "items": ranked,
+        "groups": groups,
+        "counts": {
+            "total": len(ranked),
+            "by_group": {gid: len(buckets[gid]) for gid, _title, _kinds in ATTENTION_GROUPS},
+            "by_kind": dict(Counter(str(i.get("kind") or "") for i in ranked)),
+            "by_severity": dict(Counter(str(i.get("severity") or "") for i in ranked)),
+            "by_category": dict(Counter(str(i.get("category") or "") for i in ranked)),
+        },
+    }
+
+
+def _goals_drift_from(backlog: dict[str, Any] | None, inbox_items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if isinstance(backlog, dict) and isinstance(backlog.get("goals_drift"), dict):
+        gd = backlog["goals_drift"]
+        return dict(gd) if gd.get("present") else None
+    for item in inbox_items:
+        if item.get("kind") == "goals_drift" and isinstance(item.get("metadata"), dict):
+            return dict(item["metadata"])
+    return None
+
+
 # The document --------------------------------------------------------------------
 
 
@@ -615,22 +768,29 @@ def build_home(*, graph: dict[str, Any] | None, nodes: list[dict[str, Any]], fie
                planning: dict[str, Any], plan_states: dict[str, str] | None, tracker_known: bool, valid: bool,
                errors: int, health_inputs: dict[str, Any], history: History | None = None,
                estimates: dict[str, float] | None = None, questions: list[dict[str, Any]] | None = None,
-               faults: list[dict[str, Any]] | None = None, fault_held: set[str] | None = None) -> dict[str, Any]:
+               faults: list[dict[str, Any]] | None = None, fault_held: set[str] | None = None,
+               deliveries: list[dict[str, Any]] | None = None,
+               attention_items: list[dict[str, Any]] | None = None,
+               backlog: dict[str, Any] | None = None) -> dict[str, Any]:
     """The home document. ``graph`` is the last valid plan graph; ``nodes`` the
     merged graph's nodes, with tracker state and plan fields; ``questions``
     the open questions of its stories, and ``faults`` the platform faults
     that hold its stories and only a person can clear: both are asked of a
     person, ranked together oldest first, before everything else that needs
     one. ``fault_held`` holds the plan keys of the stories any platform
-    fault holds out of dispatch."""
+    fault holds out of dispatch. ``deliveries``, ``attention_items`` and
+    ``backlog`` bring CNPG-backed automatic deliveries, ranked Attention Inbox
+    groups, and ``goals.yaml`` <-> ``changes`` drift into the home view."""
     estimates = estimates or {}
     questions = questions or []
     faults = faults or []
     fault_held = fault_held or set()
+    formatted_deliveries = format_deliveries(deliveries or [], nodes)
     _rank_asks(questions, faults)
     done, dropped = tracker_states(nodes, plan_states)
-    # A story its pull requests delivered is done, wherever the work was done.
+    # A story its pull requests or CNPG automatic merge sync delivered is done.
     done |= {k for k, f in fields.items() if f.get("plan_status") == "delivered"}
+    done |= {d["plan_key"] for d in formatted_deliveries if d.get("plan_key")}
     key_of = {n["tracker"]["identifier"]: n["plan_key"] for n in nodes if n.get("tracker")}
     stories = [n for n in nodes if n.get("kind") == "story" and n.get("status") != "orphaned"]
     running_keys = {n["plan_key"] for n in stories if n.get("runtime")}
@@ -639,6 +799,12 @@ def build_home(*, graph: dict[str, Any] | None, nodes: list[dict[str, Any]], fie
                  and n["plan_key"] not in running_keys and n["plan_key"] not in done and n["plan_key"] not in fault_held)
     remaining = sum(1 for n in stories if n["plan_key"] not in done and n["plan_key"] not in dropped)
 
+    out = (ms.progress(planning.get("milestones") or [], graph, planning.get("tasks") or {}, done, dropped, estimates)
+           if graph is not None else None)
+    if out is not None:
+        # Active changes needing breakdown keep the plan unfinished.
+        remaining += sum(len(m.get("needs_breakdown") or []) for m in out["milestones"] if not m.get("declared_done"))
+
     waits = waits_of(nodes, plan_states, done | dropped, health_inputs.get("state"), health_inputs.get("statements"),
                      health_inputs.get("leases"))
     health = execution_health(runway=runway, remaining=remaining, key_of=key_of, waits=waits, faults=faults, **health_inputs)
@@ -646,21 +812,33 @@ def build_home(*, graph: dict[str, Any] | None, nodes: list[dict[str, Any]], fie
         history.add(health["busy"], health["runway"])
         health["history"] = history.buckets()
 
+    if attention_items is not None:
+        raw_inbox = list(attention_items)
+    elif backlog is not None:
+        proj_name = str(backlog.get("project") or health_inputs.get("project") or "")
+        raw_inbox = project_backlog_to_attention_items(proj_name, backlog)
+    else:
+        raw_inbox = []
+    attention_inbox = group_attention_inbox(raw_inbox)
+    goals_drift = _goals_drift_from(backlog, attention_inbox["items"])
+
     base = {
         "generated_at": time.time(),
         "plan": {"valid": valid, "errors": errors, "has_graph": graph is not None},
         "milestones_declared": bool(planning.get("declared")),
-        "story_progress": "live" if health_inputs["reachable"] else ("last_known" if tracker_known else "unknown"),
+        "story_progress": "live" if health_inputs["reachable"] else ("last_known" if tracker_known or formatted_deliveries else "unknown"),
         "health": health,
         "questions": questions,
         "faults": faults,
         "expired_holds": (expired_holds := _expired_holds(nodes, health_inputs.get("leases"))),
+        "deliveries": formatted_deliveries,
+        "goals_drift": goals_drift,
+        "attention_inbox": attention_inbox,
     }
-    if graph is None:
+    if graph is None or out is None:
         return {**base, "milestones": [], "goal": None, "next": None, "critical_path": None, "not_ready": [],
-                "needs_person": _needs([], questions, expired_holds, faults), "timeline": None}
+                "needs_person": _needs([], questions, expired_holds, faults, attention_inbox), "timeline": None}
 
-    out = ms.progress(planning.get("milestones") or [], graph, planning.get("tasks") or {}, done, dropped, estimates)
     # A milestone declared done was finished by hand: its stories are not
     # work still ahead of anything, whatever the tracker says.
     settled = done | {s for m in out["milestones"] if m.get("declared_done") for s in m["stories"]}
@@ -685,16 +863,31 @@ def build_home(*, graph: dict[str, Any] | None, nodes: list[dict[str, Any]], fie
         }
     milestones = []
     for m in out["milestones"]:
+        nb_changes = list(m.get("needs_breakdown") or [])
+        nb_progress = m["progress"].get("needs_breakdown") or {"done": 0, "total": len(nb_changes)}
+        nb_count = max(len(nb_changes), int(nb_progress.get("total") or 0))
+        progress = {**m["progress"], "needs_breakdown": {"done": 0, "total": nb_count}}
+        # Never mark a milestone done or falsely show stories done == total when needs_breakdown > 0.
+        is_done = bool(m["done"]) and (bool(m.get("declared_done")) or nb_count == 0)
+        if nb_count > 0 and progress["stories"]["done"] >= progress["stories"]["total"]:
+            progress = {
+                **progress,
+                "stories": {"done": progress["stories"]["done"], "total": progress["stories"]["done"] + nb_count},
+            }
         milestones.append({
             "id": m["id"], "title": m["title"], "short": _short(m), "goal": m["id"] == out["goal"],
-            "next": m["id"] == out["next"], "done": m["done"], "implicit": m["implicit"],
+            "next": m["id"] == out["next"], "done": is_done, "implicit": m["implicit"],
             "depends_on": m["depends_on"], "gate": m.get("gate"), "changes": m["changes"],
-            "waits_on": m["waits_on"], "progress": m["progress"],
+            "waits_on": m["waits_on"],
+            "needs_breakdown": nb_changes,
+            "needs_breakdown_count": nb_count,
+            "progress": progress,
         })
     return {
         **base,
         "milestones": milestones, "goal": out["goal"], "next": out["next"], "critical_path": path,
-        "not_ready": items, "needs_person": _needs(items, questions, expired_holds, faults), "timeline": line,
+        "not_ready": items, "needs_person": _needs(items, questions, expired_holds, faults, attention_inbox),
+        "timeline": line,
     }
 
 
@@ -727,11 +920,13 @@ def _rank_asks(questions: list[dict[str, Any]], faults: list[dict[str, Any]]) ->
 
 
 def _needs(items: list[dict[str, Any]], questions: list[dict[str, Any]],
-           expired_holds: list[dict[str, Any]] | None = None, faults: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+           expired_holds: list[dict[str, Any]] | None = None, faults: list[dict[str, Any]] | None = None,
+           attention_inbox: dict[str, Any] | None = None) -> dict[str, Any]:
     person = [i for i in items if i["column"] is not None]
     approve = [i for i in person if i["column"] == "approve"]
     expired_holds = expired_holds or []
     faults = faults or []
+    by_group = ((attention_inbox or {}).get("counts") or {}).get("by_group") or {}
     for rank, h in enumerate(expired_holds, len(questions) + len(faults) + 1):
         h["rank"] = rank
     first = min(questions + faults, key=lambda a: a["rank"], default=None)
@@ -744,6 +939,11 @@ def _needs(items: list[dict[str, Any]], questions: list[dict[str, Any]],
         "approve_stories": sum(len(i.get("stories") or [i["key"]]) for i in approve),
         "spec": sum(1 for i in person if i["column"] == "spec"),
         "operator": sum(1 for i in person if i["column"] == "operator"),
+        "metal": sum(1 for i in person if i["reason"] == "metal_task"),
+        "needs_breakdown": int(by_group.get("needs_breakdown") or 0),
+        "goals_drift": int(by_group.get("goals_drift") or 0),
+        "inbox_runtime": int(by_group.get("runtime") or 0),
+        "inbox_total": int(((attention_inbox or {}).get("counts") or {}).get("total") or 0),
         "nearest": (first["key"] if first else expired_holds[0]["key"] if expired_holds
                     else person[0]["key"] if person else None),
     }

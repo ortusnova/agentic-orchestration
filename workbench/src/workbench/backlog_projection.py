@@ -16,13 +16,15 @@ any Git YAML files.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any, Iterable
 
 from planlib.backlog import build_backlog
 from planlib.state import DELIVERED, Facts
 
-from .execution_store import ExecutionStore
-from .projects import ProjectManager, ProjectRuntime
+from .execution_store import ExecutionStore, rank_attention_items
+
+if TYPE_CHECKING:
+    from .projects import ProjectManager, ProjectRuntime
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +55,74 @@ def empty_backlog(*, project: str = "") -> dict[str, Any]:
     }
 
 
+def build_project_backlog_from_result(
+    project: str,
+    result: Any,
+    cnpg_delivered: Iterable[str],
+    *,
+    signed_facts: Facts | None = None,
+) -> dict[str, Any] | None:
+    """Pure, non-reentrant ``planlib next`` projection from an already validated ``result``.
+
+    Safe to call from ``Hub.rebuild()`` without triggering ``PlanState.refresh()``.
+    """
+    if result is None or getattr(result, "graph", None) is None or getattr(result, "store", None) is None:
+        return None
+
+    delivered_set = set(cnpg_delivered)
+    if getattr(result, "states", None) is not None:
+        offline = signed_facts is None and not delivered_set
+        doc = build_backlog(result, facts=signed_facts, offline=offline)
+    else:
+        stories = getattr(result, "stories", None) or {}
+        delivered_by_done = {k for k, meta in stories.items() if meta.get("delivered_by")}
+        combined = frozenset(delivered_by_done | delivered_set)
+        facts = Facts(started=combined, delivered=combined)
+        doc = build_backlog(result, facts=facts, offline=not bool(delivered_set))
+
+    stories_map = getattr(result, "stories", None) or {}
+    return {
+        "project": project,
+        **doc,
+        "deliveries_recorded": sorted(delivered_set & set(stories_map)),
+    }
+
+
+def list_project_deliveries(
+    store: ExecutionStore,
+    project: str,
+    *,
+    story_keys: Iterable[str] | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Return CNPG deliveries for ``project``, including unscoped rows matching its stories."""
+    keys = set(story_keys or ())
+    rows = store.list_deliveries(limit=max(limit, 200))
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        row_proj = (row.get("project") or "").strip()
+        if row_proj == project or (not row_proj and row.get("plan_key") in keys):
+            out.append(row)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def list_project_attention_items(
+    store: ExecutionStore,
+    project: str,
+    *,
+    include_resolved: bool = False,
+) -> list[dict[str, Any]]:
+    """Return CNPG attention items for ``project`` plus global (project-less) runtime items."""
+    rows = store.list_attention_items(include_resolved=include_resolved)
+    scoped = [
+        item for item in rows
+        if (item.get("project") or "").strip() in ("", project)
+    ]
+    return rank_attention_items(scoped)
+
+
 def compute_project_backlog(rt: ProjectRuntime, store: ExecutionStore) -> dict[str, Any]:
     """Compute canonical ``planlib next`` backlog for ``rt`` merged with CNPG ``deliveries``."""
     cnpg_delivered = store.delivered_plan_keys(project=rt.slug)
@@ -73,26 +143,17 @@ def compute_project_backlog(rt: ProjectRuntime, store: ExecutionStore) -> dict[s
             rt.plan.refresh()
             result = rt.plan.last_result
 
-    if result is None or result.graph is None:
-        doc = empty_backlog(project=rt.slug)
-        doc["errors"] = list(rt.plan.errors)
-        return doc
-
-    if result.states is not None:
-        facts = rt.signed_facts.last_facts
-        offline = facts is None and not cnpg_delivered
-        doc = build_backlog(result, facts=facts, offline=offline)
-    else:
-        delivered_by_done = {k for k, meta in result.stories.items() if meta.get("delivered_by")}
-        combined = frozenset(delivered_by_done | cnpg_delivered)
-        facts = Facts(started=combined, delivered=combined)
-        doc = build_backlog(result, facts=facts, offline=not bool(cnpg_delivered))
-
-    return {
-        "project": rt.slug,
-        **doc,
-        "deliveries_recorded": sorted(cnpg_delivered & set(result.stories)),
-    }
+    doc = build_project_backlog_from_result(
+        rt.slug,
+        result,
+        cnpg_delivered,
+        signed_facts=rt.signed_facts.last_facts,
+    )
+    if doc is None:
+        empty = empty_backlog(project=rt.slug)
+        empty["errors"] = list(rt.plan.errors)
+        return empty
+    return doc
 
 
 def project_backlog_to_attention_items(project: str, backlog: dict[str, Any]) -> list[dict[str, Any]]:

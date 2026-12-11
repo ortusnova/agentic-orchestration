@@ -37,6 +37,7 @@ from .forge_sync import (
     WebhookAuthError,
     WebhookPayloadError,
 )
+from .home import group_attention_inbox
 from .projects import ProjectManager
 
 log = logging.getLogger(__name__)
@@ -182,13 +183,16 @@ def v1_router(
             project=project,
             include_resolved=include_resolved,
         )
+        grouped = group_attention_inbox(items)
         by_kind = dict(Counter(item["kind"] for item in items))
         by_severity = dict(Counter(item["severity"] for item in items))
         by_category = dict(Counter(item["category"] for item in items))
         return {
-            "items": items,
+            "items": grouped["items"],
+            "groups": grouped["groups"],
             "counts": {
                 "total": len(items),
+                "by_group": grouped["counts"]["by_group"],
                 "by_kind": by_kind,
                 "by_severity": by_severity,
                 "by_category": by_category,
@@ -232,6 +236,7 @@ def v1_router(
             emit_result = await escalation_emitter.emit(notify_payload, event="created")
             emit_info = emit_result.to_dict()
         log.info("v1 inbox: %s recorded %s (%s, created=%s)", who.key, item["id"], item["kind"], created)
+        projects.rebuild_hubs(item.get("project") or "")
         return JSONResponse(
             {"item": item, "created": created, "escalation": emit_info},
             status_code=201 if created else 200,
