@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
@@ -315,12 +316,25 @@ type mockHatchetAdminServer struct {
 	v1.UnimplementedAdminServiceServer
 	mu         sync.Mutex
 	registered []string
+	auths      []string
+	workerIDs  []string
+	deployEnvs []string
 }
 
-func (m *mockHatchetAdminServer) PutWorkflow(_ context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
+func (m *mockHatchetAdminServer) PutWorkflow(ctx context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.registered = append(m.registered, req.GetName())
+	if vals := md.Get("authorization"); len(vals) > 0 {
+		m.auths = append(m.auths, vals[0])
+	}
+	if vals := md.Get(hatchet.IdentityHeaderKey); len(vals) > 0 {
+		m.workerIDs = append(m.workerIDs, vals[0])
+	}
+	if vals := md.Get(hatchet.DeployEnvHeaderKey); len(vals) > 0 {
+		m.deployEnvs = append(m.deployEnvs, vals[0])
+	}
 	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + req.GetName()}, nil
 }
 
@@ -403,5 +417,70 @@ func TestStewardRunnerRegisterOnStartInvokesAdminPutWorkflow(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("RegisterOnStart registered workflows = %v, want %v", got, want)
+	}
+}
+
+func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	adminSrv := &mockHatchetAdminServer{}
+	dispSrv := &mockHatchetDispatcherServer{onRegister: cancel}
+	v1.RegisterAdminServiceServer(srv, adminSrv)
+	dispatcher.RegisterDispatcherServer(srv, dispSrv)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, true)
+	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, true)
+	if err != nil {
+		t.Fatalf("LoadRunnerConfigFiles: %v", err)
+	}
+	cfg.Workflows.RegisterOnStart = true
+	cfg.Workflows.Hatchet.URL = "http://" + lis.Addr().String()
+
+	// No DialOptions override: steward-worker production dial path must handle
+	// plaintext h2c and send BearerCredentials over insecure transport.
+	runner, err := NewRunner(cfg, RunnerDependencies{
+		Probe: fakeProbe{},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
+		t.Fatalf("runner.Run failed: %v", err)
+	}
+
+	adminSrv.mu.Lock()
+	got := slices.Clone(adminSrv.registered)
+	auths := slices.Clone(adminSrv.auths)
+	workerIDs := slices.Clone(adminSrv.workerIDs)
+	deployEnvs := slices.Clone(adminSrv.deployEnvs)
+	adminSrv.mu.Unlock()
+
+	want := []string{
+		WorkflowOpsTriage,
+		WorkflowOpsRepair,
+		WorkflowReleaseSteward,
+		WorkflowSpecSteward,
+		WorkflowPlannerSteward,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("RegisterOnStart registered workflows = %v, want %v", got, want)
+	}
+	if len(auths) != len(want) || auths[0] != "Bearer test-hatchet-token" {
+		t.Fatalf("unexpected authorization metadata on plaintext h2c RPCs: %v", auths)
+	}
+	if len(workerIDs) != len(want) || workerIDs[0] != "steward-worker-prod-test" {
+		t.Fatalf("unexpected x-worker-id metadata: %v", workerIDs)
+	}
+	if len(deployEnvs) != len(want) || deployEnvs[0] != "prod" {
+		t.Fatalf("unexpected x-hatchet-deploy-env metadata: %v", deployEnvs)
 	}
 }

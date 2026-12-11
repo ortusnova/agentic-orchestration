@@ -57,6 +57,7 @@ def _write(path: Path, content: str) -> None:
 class _MockBackendState:
     def __init__(self) -> None:
         self.embed_requests: list[dict[str, Any]] = []
+        self.embed_headers: list[dict[str, str]] = []
         self.introspect_requests: list[str] = []
 
 
@@ -64,6 +65,7 @@ def _start_mock_cp_egress_and_sortie(
     state: _MockBackendState,
     *,
     sortie_control_token: str,
+    require_embed_auth: bool = False,
 ) -> tuple[ThreadingHTTPServer, str]:
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -73,10 +75,17 @@ def _start_mock_cp_egress_and_sortie(
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
 
-            if self.path == "/v1/embeddings":
+            if self.path in ("/v1/embeddings", "/v1/llm/embeddings"):
                 # Verify zero upstream provider API keys arrive in cp-egress requests.
-                assert "x-api-key" not in {k.lower() for k in self.headers}
+                lower_hdrs = {k.lower(): v for k, v in self.headers.items()}
+                assert "x-api-key" not in lower_hdrs
+                if require_embed_auth and lower_hdrs.get("authorization") != (
+                    f"Bearer {sortie_control_token}"
+                ):
+                    self._write_json(HTTPStatus.UNAUTHORIZED, '{"error":"unauthorized"}')
+                    return
                 state.embed_requests.append(body)
+                state.embed_headers.append(lower_hdrs)
                 inputs = body["input"]
                 data = []
                 for idx, text in enumerate(inputs):
@@ -421,6 +430,70 @@ def test_e2e_multi_commit_git_cli_index_and_http_mcp_server(
         )
         assert rc == 2
         assert "forbidden" in capsys.readouterr().err.lower()
+    finally:
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def test_e2e_cli_index_uses_v1_llm_embeddings_and_sortie_control_token(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _write(repo / "README.md", "# Service Docs\n\nDeployment runbook.\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+
+    sources_cfg = tmp_path / "sources.json"
+    sources_cfg.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {
+                        "id": "svc-docs",
+                        "name": "Service Docs",
+                        "repo_url": str(repo),
+                        "branch": "main",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    tok_file = tmp_path / "sortie-control-token"
+    tok_file.write_text("ctrl-tok-embed-1234\n", encoding="utf-8")
+
+    state = _MockBackendState()
+    mock_srv, mock_url = _start_mock_cp_egress_and_sortie(
+        state,
+        sortie_control_token="ctrl-tok-embed-1234",
+        require_embed_auth=True,
+    )
+    try:
+        rc = cli_main(
+            [
+                "index",
+                "--config",
+                str(sources_cfg),
+                "--egress-url",
+                f"{mock_url}/v1/llm",
+                "--embed-model",
+                "local",
+                "--embed-dim",
+                "4",
+            ],
+            env={
+                "ORG_CONTEXT_SQLITE_PATH": str(tmp_path / "idx.sqlite3"),
+                "ORG_CONTEXT_WORKDIR": str(tmp_path / "repos"),
+                "ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE": str(tok_file),
+            },
+        )
+        assert rc == 0
+        assert len(state.embed_requests) == 1
+        assert state.embed_requests[0]["model"] == "local"
+        assert state.embed_headers[0]["authorization"] == "Bearer ctrl-tok-embed-1234"
+        assert "x-sortie-worker-identity" not in state.embed_headers[0]
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()

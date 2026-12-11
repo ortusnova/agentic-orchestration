@@ -120,6 +120,7 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.IntVar(&llm.Limits.MaxIdenticalLoops, "llm-max-identical-loops", 0, "max consecutive identical LLM requests or errors per job (0: disabled)")
 	var gatewayConfig string
 	fs.StringVar(&gatewayConfig, "llm-gateway-config", "", "optional declarative JSON LLM gateway config of model aliases and backends; empty: no gateway catalog")
+	fs.StringVar(&cfg.GatewayInternalTokenFile, "llm-gateway-internal-token-file", os.Getenv("CP_LLM_GATEWAY_INTERNAL_TOKEN_FILE"), "optional dedicated bearer token file authenticating cluster-internal services on /v1/llm/* without worker identity")
 	var workclassConfig string
 	fs.StringVar(&workclassConfig, "workclass-config", "", "optional declarative JSON WorkClass deployment overlay config; empty: disabled")
 	var roMCPEnable bool

@@ -137,6 +137,47 @@ def test_zero_upstream_provider_keys_enforced_in_env_and_config() -> None:
     assert seen_auth == ["Bearer cp-egress-service-token-42"]
 
 
+def test_embedding_config_from_env_reads_egress_file_and_sortie_fallback(tmp_path) -> None:
+    egress_file = tmp_path / "egress-tok"
+    egress_file.write_text("egress-file-tok\n", encoding="utf-8")
+    sortie_file = tmp_path / "sortie-tok"
+    sortie_file.write_text("sortie-control-tok\n", encoding="utf-8")
+
+    # 1. Explicit ORG_CONTEXT_EGRESS_TOKEN_FILE is used when ORG_CONTEXT_EGRESS_TOKEN is unset.
+    cfg_file = EmbeddingConfig.from_env(
+        env={
+            "ORG_CONTEXT_EGRESS_URL": "http://agent-factory-egress.homelab.svc:7691/v1/llm",
+            "ORG_CONTEXT_EMBED_MODEL": "local",
+            "ORG_CONTEXT_EGRESS_TOKEN_FILE": str(egress_file),
+            "ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE": str(sortie_file),
+        }
+    )
+    assert cfg_file.egress_token == "egress-file-tok"
+    assert cfg_file.embeddings_url == "http://agent-factory-egress.homelab.svc:7691/v1/llm/embeddings"
+
+    # 2. Falls back to ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE when egress token is unset
+    #    (matching catalog/org-context/base/deployment.yaml).
+    cfg_fallback = EmbeddingConfig.from_env(
+        env={
+            "ORG_CONTEXT_EGRESS_URL": "http://agent-factory-egress.homelab.svc:7691/v1/llm",
+            "ORG_CONTEXT_EMBED_MODEL": "local",
+            "ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE": str(sortie_file),
+        }
+    )
+    assert cfg_fallback.egress_token == "sortie-control-tok"
+
+    # 3. Direct ORG_CONTEXT_EGRESS_TOKEN overrides fallback.
+    cfg_direct = EmbeddingConfig.from_env(
+        env={
+            "ORG_CONTEXT_EGRESS_URL": "http://agent-factory-egress.homelab.svc:7691/v1/llm",
+            "ORG_CONTEXT_EMBED_MODEL": "local",
+            "ORG_CONTEXT_EGRESS_TOKEN": "explicit-egress-tok",
+            "ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE": str(sortie_file),
+        }
+    )
+    assert cfg_direct.egress_token == "explicit-egress-tok"
+
+
 @pytest.mark.parametrize(
     "bad_model",
     [

@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,17 +36,48 @@ func writeGatewayError(w http.ResponseWriter, err error) {
 	_ = json.NewEncoder(w).Encode(gatewayErrorBody{Error: detail})
 }
 
+type gatewayCaller struct {
+	worker   string
+	grant    Grant
+	internal bool
+}
+
+func (g *Gate) matchesInternalGatewayToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	matched := subtle.ConstantTimeCompare([]byte(token), []byte(g.controlToken)) == 1
+	for _, expected := range g.gatewayInternalTokens {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
+			matched = true
+		}
+	}
+	return matched
+}
+
 // authenticateGateway verifies Pomerium's worker identity header and a live
-// Sortie job token admitting the llm or egress flow before serving any /v1/llm/* route.
-func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (string, Grant, bool) {
+// Sortie job token admitting the llm or egress flow before serving any /v1/llm/* route,
+// or (strictly when the worker identity header is absent) an internal control-plane
+// bearer token for cluster-internal services such as org-context.
+func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gatewayCaller, bool) {
 	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
 	if worker == "" {
+		authVals := r.Header.Values("Authorization")
+		if len(authVals) == 1 {
+			if token := bearer(authVals[0]); g.matchesInternalGatewayToken(token) {
+				return gatewayCaller{
+					worker:   "control-plane",
+					grant:    Grant{Job: "control-plane", Attempt: 1, Flow: GatewayFlow, WorkstreamID: "control-plane"},
+					internal: true,
+				}, true
+			}
+		}
 		writeGatewayError(w, &GatewayError{
 			Status:  http.StatusUnauthorized,
 			Type:    "invalid_request_error",
 			Message: "the gateway needs Pomerium's worker identity: the identity header is missing or empty",
 		})
-		return "", Grant{}, false
+		return gatewayCaller{}, false
 	}
 	token := bearer(r.Header.Get("Authorization"))
 	if token == "" {
@@ -54,7 +86,7 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (stri
 	grant, ok, err := g.admitGateway(r.Context(), token)
 	if err != nil {
 		unavailable(w)
-		return "", Grant{}, false
+		return gatewayCaller{}, false
 	}
 	if !ok {
 		g.log.Info("egress gateway refused",
@@ -66,9 +98,9 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (stri
 			Type:    "invalid_request_error",
 			Message: "the job token does not admit the llm or egress flow",
 		})
-		return "", Grant{}, false
+		return gatewayCaller{}, false
 	}
-	return worker, grant, true
+	return gatewayCaller{worker: worker, grant: grant}, true
 }
 
 // serveGatewayModels serves GET /v1/llm/models: the OpenAI-compatible catalog of
@@ -79,7 +111,7 @@ func (g *Gate) serveGatewayModels(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, _, ok := g.authenticateGateway(w, r); !ok {
+	if _, ok := g.authenticateGateway(w, r); !ok {
 		return
 	}
 	if r.Method != http.MethodGet {

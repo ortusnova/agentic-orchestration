@@ -654,7 +654,7 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 
 // gatewayModelEndpoints are the request paths that name a model the gateway
 // resolves against its aliases.
-var gatewayModelEndpoints = []string{"/chat/completions", "/responses"}
+var gatewayModelEndpoints = []string{"/chat/completions", "/responses", "/embeddings"}
 
 // mitmGatewayTarget picks the alias's first target compatible with a request's
 // needs, among those whose backend is on host (the CONNECT's): the TLS-MITM
