@@ -54,7 +54,9 @@ func MemoryHighBytes(memTotalBytes uint64, pct float64) uint64 {
 }
 
 // SystemdRunArgs builds the systemd-run --user --scope argv that launches
-// binary args inside cfg's back-seat cgroup v2 slice.
+// binary args inside cfg's back-seat cgroup v2 slice. Only properties valid
+// on transient .scope units are emitted here; Nice and OOMScoreAdjust are
+// .service-only in systemd and are applied directly to the process.
 func SystemdRunArgs(cfg Cgroup, unitName string, memTotalBytes uint64, binary string, args []string) []string {
 	cfg = cfg.normalized()
 	out := []string{
@@ -65,8 +67,6 @@ func SystemdRunArgs(cfg Cgroup, unitName string, memTotalBytes uint64, binary st
 		"--unit=" + unitName,
 		"-p", fmt.Sprintf("CPUWeight=%d", cfg.CPUWeight),
 		"-p", fmt.Sprintf("IOWeight=%d", cfg.IOWeight),
-		"-p", fmt.Sprintf("Nice=%d", cfg.Nice),
-		"-p", fmt.Sprintf("OOMScoreAdjust=%d", cfg.OOMScoreAdjust),
 	}
 	if memHigh := MemoryHighBytes(memTotalBytes, cfg.MemoryHighPct); memHigh > 0 {
 		out = append(out, "-p", fmt.Sprintf("MemoryHigh=%d", memHigh))
@@ -145,6 +145,71 @@ func (s *Smolvm) hostMemTotalBytes(cfg Cgroup) uint64 {
 	return readMemTotalBytes()
 }
 
+// prioritySyncScript pauses the child shell on fd 3 until the parent applies
+// setpriority, oom_score_adj, and any cgroup placement, then closes fd 3 and
+// execs the target command with no shell interpolation.
+const prioritySyncScript = `read -r _ <&3 || true; exec 3<&-; exec "$@"`
+
+func applyProcessPriority(pid int, cfg Cgroup, log *slog.Logger) {
+	if pid <= 0 {
+		return
+	}
+	if err := syscall.Setpriority(syscall.PRIO_PROCESS, pid, cfg.Nice); err != nil && log != nil {
+		log.Debug("could not set sandbox process priority",
+			slog.Int("pid", pid),
+			slog.Int("nice", cfg.Nice),
+			slog.String("error", err.Error()))
+	}
+	oomPath := fmt.Sprintf("/proc/%d/oom_score_adj", pid)
+	if err := os.WriteFile(oomPath, []byte(strconv.Itoa(cfg.OOMScoreAdjust)+"\n"), 0o600); err != nil && log != nil {
+		log.Debug("could not set sandbox oom_score_adj",
+			slog.Int("pid", pid),
+			slog.Int("oom_score_adj", cfg.OOMScoreAdjust),
+			slog.String("error", err.Error()))
+	}
+}
+
+func runWithPriority(ctx context.Context, env []string, sysAttr *syscall.SysProcAttr, cfg Cgroup, log *slog.Logger, binary string, args []string, onStart func(pid int)) (started bool, stderr string, err error) {
+	var cmd *exec.Cmd
+	var pr, pw *os.File
+	if shBin, shErr := exec.LookPath("sh"); shErr == nil {
+		if r, w, pipeErr := os.Pipe(); pipeErr == nil {
+			pr, pw = r, w
+			shArgs := make([]string, 0, 4+len(args))
+			shArgs = append(shArgs, "-c", prioritySyncScript, "sh", binary)
+			shArgs = append(shArgs, args...)
+			cmd = exec.CommandContext(ctx, shBin, shArgs...) // #nosec G204 -- constant wrapper script; binary and argv passed positionally
+			cmd.ExtraFiles = []*os.File{pr}
+		}
+	}
+	if cmd == nil {
+		cmd = exec.CommandContext(ctx, binary, args...) // #nosec G204 -- argv, no shell
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Env = withEnv(env)
+	cmd.Stderr = &stderrBuf
+	cmd.SysProcAttr = sysAttr
+	if err := cmd.Start(); err != nil {
+		if pr != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+		}
+		return false, stderrBuf.String(), err
+	}
+	if pr != nil {
+		_ = pr.Close()
+	}
+	if onStart != nil {
+		onStart(cmd.Process.Pid)
+	}
+	applyProcessPriority(cmd.Process.Pid, cfg, log)
+	if pw != nil {
+		_ = pw.Close()
+	}
+	waitErr := cmd.Wait()
+	return true, stderrBuf.String(), waitErr
+}
+
 func (s *Smolvm) runInBackseat(ctx context.Context, env, args []string, machineName string, cfg Cgroup) (cgroupDir string, ownDir bool, err error) {
 	cfg = cfg.normalized()
 	if !validCgroupSlice(cfg.Slice) {
@@ -169,19 +234,15 @@ func (s *Smolvm) runInBackseat(ctx context.Context, env, args []string, machineN
 		}
 		if systemdBin != "" {
 			sdArgs := SystemdRunArgs(cfg, unitName, memTotal, s.Binary, args)
-			cmd := exec.CommandContext(ctx, systemdBin, sdArgs...) // #nosec G204 -- argv, no shell
-			cmd.Env = withEnv(env)
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			runErr := cmd.Run()
+			_, sdStderr, runErr := runWithPriority(ctx, env, nil, cfg, s.logger(), systemdBin, sdArgs, nil)
 			if runErr == nil {
 				dir := resolveMachineCgroupDir(s.cgroupRootPath(), cfg.Slice, unitName)
 				return dir, false, nil
 			}
-			if !isSystemdUnavailable(stderr.String()) {
-				return "", false, fmt.Errorf("smolvm %s %s (systemd-run): %w: %s", args[0], args[1], runErr, tail(stderr.String()))
+			if !isSystemdUnavailable(sdStderr) {
+				return "", false, fmt.Errorf("smolvm %s %s (systemd-run): %w: %s", args[0], args[1], runErr, tail(sdStderr))
 			}
-			systemdErr = tail(stderr.String())
+			systemdErr = tail(sdStderr)
 			s.logger().Debug("systemd-run unavailable; attempting cgroupfs fallback",
 				slog.String("machine", machineName),
 				slog.String("error", systemdErr))
@@ -238,19 +299,15 @@ func (s *Smolvm) runInCgroupFS(ctx context.Context, env, args []string, root str
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, s.Binary, args...) // #nosec G204 -- argv, no shell
-	cmd.Env = withEnv(env)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
 	// Use atomic clone3 cgroup placement when scopeDir is a real kernel cgroup2fs directory.
 	var cgFD *os.File
+	var sysAttr *syscall.SysProcAttr
 	if hostcgroup.V2At(scopeDir) {
 		f, err := os.Open(scopeDir) // #nosec G304 -- validated slice and unit name
 		if err == nil {
 			if fd := f.Fd(); fd <= math.MaxInt {
 				cgFD = f
-				cmd.SysProcAttr = &syscall.SysProcAttr{
+				sysAttr = &syscall.SysProcAttr{
 					UseCgroupFD: true,
 					CgroupFD:    int(fd),
 				}
@@ -260,44 +317,68 @@ func (s *Smolvm) runInCgroupFS(ctx context.Context, env, args []string, root str
 		}
 	}
 
-	if err := cmd.Start(); err != nil {
+	started, stderrStr, runErr := runWithPriority(ctx, env, sysAttr, cfg, s.logger(), s.Binary, args, func(pid int) {
 		if cgFD != nil {
 			_ = cgFD.Close()
+			cgFD = nil
+			return
 		}
-		_ = os.Remove(scopeDir)
-		return "", false, fmt.Errorf("start in cgroupfs %s: %w", scopeDir, err)
-	}
+		// Non-cgroup2fs (for example, test fixture directory) or fallback: write PID to cgroup.procs.
+		pidBytes := []byte(strconv.Itoa(pid) + "\n")
+		_ = os.WriteFile(filepath.Join(scopeDir, "cgroup.procs"), pidBytes, 0o600)
+	})
 	if cgFD != nil {
 		_ = cgFD.Close()
-	} else {
-		// Non-cgroup2fs (for example, test fixture directory) or fallback: write PID to cgroup.procs.
-		pidBytes := []byte(strconv.Itoa(cmd.Process.Pid) + "\n")
-		_ = os.WriteFile(filepath.Join(scopeDir, "cgroup.procs"), pidBytes, 0o600)
 	}
-
-	// Best-effort task nice and oom_score_adj for cgroupfs-launched process.
-	_ = syscall.Setpriority(syscall.PRIO_PROCESS, cmd.Process.Pid, cfg.Nice)
-	oomPath := fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid)
-	_ = os.WriteFile(oomPath, []byte(strconv.Itoa(cfg.OOMScoreAdjust)+"\n"), 0o600)
-
-	if err := cmd.Wait(); err != nil {
-		return scopeDir, true, fmt.Errorf("smolvm %s %s: %w: %s", args[0], args[1], err, tail(stderr.String()))
+	if !started {
+		_ = os.Remove(scopeDir)
+		return "", false, fmt.Errorf("start in cgroupfs %s: %w", scopeDir, runErr)
+	}
+	if runErr != nil {
+		return scopeDir, true, fmt.Errorf("smolvm %s %s: %w: %s", args[0], args[1], runErr, tail(stderrStr))
 	}
 	return scopeDir, true, nil
 }
 
+// systemdSlicePath expands a systemd slice unit name's dash-separated
+// parent hierarchy into the relative cgroup v2 directory path systemd
+// creates (e.g. "ortus-sandboxes.slice" -> "ortus.slice/ortus-sandboxes.slice").
+func systemdSlicePath(slice string) string {
+	if strings.Contains(slice, "/") || !strings.HasSuffix(slice, ".slice") {
+		return slice
+	}
+	stem := strings.TrimSuffix(slice, ".slice")
+	parts := strings.Split(stem, "-")
+	if len(parts) <= 1 {
+		return slice
+	}
+	elems := make([]string, 0, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return slice
+		}
+		elems = append(elems, strings.Join(parts[:i+1], "-")+".slice")
+	}
+	return filepath.Join(elems...)
+}
+
 func resolveMachineCgroupDir(cgroupRoot, slice, unitName string) string {
+	sdSlice := systemdSlicePath(slice)
 	candidates := []string{
 		filepath.Join(cgroupRoot, slice, unitName),
 	}
-	if cgroupRoot == hostcgroup.Root {
-		uid := os.Getuid()
-		userBase := filepath.Join(cgroupRoot, "user.slice", fmt.Sprintf("user-%d.slice", uid), fmt.Sprintf("user@%d.service", uid))
-		candidates = append(candidates,
-			filepath.Join(userBase, slice, unitName),
-			filepath.Join(userBase, unitName),
-		)
+	if sdSlice != slice {
+		candidates = append(candidates, filepath.Join(cgroupRoot, sdSlice, unitName))
 	}
+	uid := os.Getuid()
+	userBase := filepath.Join(cgroupRoot, "user.slice", fmt.Sprintf("user-%d.slice", uid), fmt.Sprintf("user@%d.service", uid))
+	if sdSlice != slice {
+		candidates = append(candidates, filepath.Join(userBase, sdSlice, unitName))
+	}
+	candidates = append(candidates,
+		filepath.Join(userBase, slice, unitName),
+		filepath.Join(userBase, unitName),
+	)
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && info.IsDir() {
 			return c
