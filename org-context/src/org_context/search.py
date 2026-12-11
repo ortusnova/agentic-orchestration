@@ -231,6 +231,14 @@ class HybridSearcher:
                 source_ids=source_ids,
             )
 
+        # Defense-in-depth ACL verification on all retrieved candidates before fusion
+        # so out-of-scope rows can neither leak nor perturb RRF rankings.
+        for candidate in (*vector_hits, *fts_hits):
+            if not caller_acl.allows(candidate.chunk.acl_scope, candidate.chunk.namespace):
+                raise ACLError(
+                    f"Defense-in-depth ACL violation on candidate chunk {candidate.chunk.id!r}"
+                )
+
         fused = fuse_rrf(
             vector_hits,
             fts_hits,
@@ -239,11 +247,4 @@ class HybridSearcher:
             fts_weight=eff_fts_w,
             limit=limit,
         )
-
-        # Defense-in-depth ACL verification after fusion.
-        for hit in fused:
-            if not caller_acl.allows(hit.chunk.acl_scope, hit.chunk.namespace):
-                raise ACLError(
-                    f"Defense-in-depth ACL violation after RRF fusion on chunk {hit.chunk.id!r}"
-                )
         return fused

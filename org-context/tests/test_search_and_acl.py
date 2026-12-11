@@ -335,15 +335,21 @@ def test_hybrid_searcher_defense_in_depth_blocks_leaky_store() -> None:
         embedding_dimension = 2
 
         def vector_search(self, *args: Any, **kwargs: Any) -> list[RankedChunk]:
+            allowed = _chunk("ok", acl_scope="public")
             leaked = _chunk("leak", acl_scope="operator-private")
-            return [RankedChunk(chunk=leaked, score=1.0, rank=1)]
+            return [
+                RankedChunk(chunk=allowed, score=1.0, rank=1),
+                RankedChunk(chunk=leaked, score=0.5, rank=2),
+            ]
 
         def fts_search(self, *args: Any, **kwargs: Any) -> list[RankedChunk]:
             return []
 
     searcher = HybridSearcher(_LeakyStore())  # type: ignore[arg-type]
+    # Even with limit=1 (where the leaked candidate would be truncated after fusion),
+    # defense-in-depth fails closed before RRF fusion.
     with pytest.raises(ACLError, match="Defense-in-depth ACL violation"):
-        searcher.search("secret", acl=CallerACL.for_public(), query_embedding=[1.0, 0.0])
+        searcher.search("secret", acl=CallerACL.for_public(), query_embedding=[1.0, 0.0], limit=1)
 
 
 def test_end_to_end_index_and_search_with_cp_egress_embedder() -> None:

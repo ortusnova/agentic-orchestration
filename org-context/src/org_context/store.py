@@ -438,11 +438,15 @@ class PostgresContextStore:
     def applied_migrations(self) -> list[str]:
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT version FROM org_context_migrations ORDER BY version ASC"
-                )
-                return [str(row[0]) for row in cur.fetchall()]
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT version FROM org_context_migrations ORDER BY version ASC"
+                    )
+                    return [str(row[0]) for row in cur.fetchall()]
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
 
     def upsert_source(self, source: ContextSource) -> ContextSource:
         acl_scope = validate_acl_scope(source.acl_scope)
@@ -456,36 +460,40 @@ class PostgresContextStore:
 
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO context_sources (
-                        id, name, source_type, uri, acl_scope, namespace, metadata
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO context_sources (
+                            id, name, source_type, uri, acl_scope, namespace, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            source_type = EXCLUDED.source_type,
+                            uri = EXCLUDED.uri,
+                            acl_scope = EXCLUDED.acl_scope,
+                            namespace = EXCLUDED.namespace,
+                            metadata = EXCLUDED.metadata,
+                            updated_at = NOW()
+                        RETURNING id, name, source_type, uri, acl_scope, namespace,
+                                  metadata, created_at, updated_at
+                        """,
+                        (
+                            source.id,
+                            source.name,
+                            source.source_type,
+                            source.uri,
+                            acl_scope,
+                            namespace,
+                            json.dumps(source.metadata),
+                        ),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
-                    ON CONFLICT (id) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        source_type = EXCLUDED.source_type,
-                        uri = EXCLUDED.uri,
-                        acl_scope = EXCLUDED.acl_scope,
-                        namespace = EXCLUDED.namespace,
-                        metadata = EXCLUDED.metadata,
-                        updated_at = NOW()
-                    RETURNING id, name, source_type, uri, acl_scope, namespace,
-                              metadata, created_at, updated_at
-                    """,
-                    (
-                        source.id,
-                        source.name,
-                        source.source_type,
-                        source.uri,
-                        acl_scope,
-                        namespace,
-                        json.dumps(source.metadata),
-                    ),
-                )
-                row = cur.fetchone()
-            conn.commit()
+                    row = cur.fetchone()
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         return _row_to_source(row)
 
     def get_source(self, source_id: str, *, acl: CallerACL) -> ContextSource | None:
@@ -506,9 +514,13 @@ class PostgresContextStore:
         )
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                row = cur.fetchone()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         if row is None:
             return None
         src = _row_to_source(row)
@@ -542,9 +554,13 @@ class PostgresContextStore:
         )
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                rows = cur.fetchall()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         sources = [_row_to_source(row) for row in rows]
         for src in sources:
             if not caller_acl.allows(src.acl_scope, src.namespace):
@@ -563,41 +579,45 @@ class PostgresContextStore:
 
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO context_documents (
-                        id, source_id, external_id, title, uri, content_hash,
-                        acl_scope, namespace, metadata
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO context_documents (
+                            id, source_id, external_id, title, uri, content_hash,
+                            acl_scope, namespace, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                        ON CONFLICT (id) DO UPDATE SET
+                            source_id = EXCLUDED.source_id,
+                            external_id = EXCLUDED.external_id,
+                            title = EXCLUDED.title,
+                            uri = EXCLUDED.uri,
+                            content_hash = EXCLUDED.content_hash,
+                            acl_scope = EXCLUDED.acl_scope,
+                            namespace = EXCLUDED.namespace,
+                            metadata = EXCLUDED.metadata,
+                            updated_at = NOW()
+                        RETURNING id, source_id, external_id, title, uri, content_hash,
+                                  acl_scope, namespace, metadata, created_at, updated_at
+                        """,
+                        (
+                            document.id,
+                            document.source_id,
+                            document.external_id,
+                            document.title,
+                            document.uri,
+                            document.content_hash,
+                            acl_scope,
+                            namespace,
+                            json.dumps(document.metadata),
+                        ),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                    ON CONFLICT (id) DO UPDATE SET
-                        source_id = EXCLUDED.source_id,
-                        external_id = EXCLUDED.external_id,
-                        title = EXCLUDED.title,
-                        uri = EXCLUDED.uri,
-                        content_hash = EXCLUDED.content_hash,
-                        acl_scope = EXCLUDED.acl_scope,
-                        namespace = EXCLUDED.namespace,
-                        metadata = EXCLUDED.metadata,
-                        updated_at = NOW()
-                    RETURNING id, source_id, external_id, title, uri, content_hash,
-                              acl_scope, namespace, metadata, created_at, updated_at
-                    """,
-                    (
-                        document.id,
-                        document.source_id,
-                        document.external_id,
-                        document.title,
-                        document.uri,
-                        document.content_hash,
-                        acl_scope,
-                        namespace,
-                        json.dumps(document.metadata),
-                    ),
-                )
-                row = cur.fetchone()
-            conn.commit()
+                    row = cur.fetchone()
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         return _row_to_document(row)
 
     def get_document(self, document_id: str, *, acl: CallerACL) -> ContextDocument | None:
@@ -618,9 +638,13 @@ class PostgresContextStore:
         )
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                row = cur.fetchone()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         if row is None:
             return None
         doc = _row_to_document(row)
@@ -641,13 +665,17 @@ class PostgresContextStore:
 
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"DELETE FROM context_documents WHERE {' AND '.join(clauses)}",
-                    tuple(params),
-                )
-                deleted = cur.rowcount > 0
-            conn.commit()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"DELETE FROM context_documents WHERE {' AND '.join(clauses)}",
+                        tuple(params),
+                    )
+                    deleted = cur.rowcount > 0
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         return deleted
 
     def upsert_chunks(
@@ -769,9 +797,13 @@ class PostgresContextStore:
         )
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                row = cur.fetchone()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
         if row is None:
             return None
         chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
@@ -823,9 +855,13 @@ class PostgresContextStore:
         )
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                rows = cur.fetchall()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
 
         results: list[RankedChunk] = []
         for idx, row in enumerate(rows, start=1):
@@ -875,9 +911,13 @@ class PostgresContextStore:
         )
         with self._lock:
             conn = self._require_conn()
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                rows = cur.fetchall()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
 
         results: list[RankedChunk] = []
         for idx, row in enumerate(rows, start=1):

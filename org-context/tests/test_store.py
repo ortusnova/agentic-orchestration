@@ -373,3 +373,37 @@ def test_postgres_defense_in_depth_raises_if_driver_returns_out_of_scope_row() -
         pytest.raises(ACLError, match="Defense-in-depth ACL violation"),
     ):
         store.vector_search([1.0, 0.0, 0.0], acl=CallerACL.for_workstream("ws-1"))
+
+
+def test_postgres_rolls_back_failed_statement_to_avoid_aborted_transaction() -> None:
+    class _FailingCursor(_RecordingCursor):
+        def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+            super().execute(sql, params)
+            raise RuntimeError("simulated foreign key violation")
+
+    class _FailingPgConn(_RecordingPgConn):
+        def cursor(self) -> _RecordingCursor:
+            return _FailingCursor(self)
+
+    fake_conn = _FailingPgConn()
+    with PostgresContextStore(
+        "postgresql://cnpg-rw:5432/orgctx",
+        embedding_dimension=3,
+        auto_migrate=False,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        with pytest.raises(RuntimeError, match="simulated foreign key violation"):
+            store.upsert_document(
+                ContextDocument(
+                    id="d1",
+                    source_id="missing-src",
+                    external_id="a.md",
+                    acl_scope="public",
+                )
+            )
+        assert fake_conn.rollbacks == 1
+        assert fake_conn.commits == 0
+
+        with pytest.raises(RuntimeError, match="simulated foreign key violation"):
+            store.vector_search([1.0, 0.0, 0.0], acl=CallerACL.for_public())
+        assert fake_conn.rollbacks == 2
