@@ -100,6 +100,9 @@ func parseCooldownJSON(raw json.RawMessage, now time.Time) time.Duration {
 				continue
 			}
 			if d, err := time.ParseDuration(s); err == nil && d > 0 {
+				if d < time.Second {
+					return time.Second
+				}
 				return d.Truncate(time.Second)
 			}
 			if d := egress.ParseRetryAfter(s, now, 0); d > 0 {

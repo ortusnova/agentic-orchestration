@@ -452,3 +452,58 @@ func TestParseRetryAfterAndUpstreamQuotaTripDetection(t *testing.T) {
 		t.Fatal("200 OK should never be classified as quota trip")
 	}
 }
+
+func TestGatewayNonFailoverResourceExhaustedCalibratesQuota(t *testing.T) {
+	var calls atomic.Int32
+	nonoHandler := func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Host, "sub.cloud.internal") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"ok-1","object":"chat.completion","model":"claude-sonnet-4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"input_tokens":60000,"output_tokens":15000}}`)
+			return
+		}
+		// Non-failover 403 with RESOURCE_EXHAUSTED must still calibrate subscription capacity.
+		w.Header().Set("Retry-After", "240")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"status":"RESOURCE_EXHAUSTED","message":"subscription quota exhausted"}}`)
+	}
+
+	cfg := testGatewayConfig(t, `{
+	  "backends": {
+	    "cloud-sub": {"base_url": "https://sub.cloud.internal/v1", "transport": "nono-oauth", "billing_mode": "subscription", "subscription_window": "5h", "account": "team-pro"}
+	  },
+	  "aliases": {
+	    "work": [{"backend": "cloud-sub", "model": "claude-sonnet-4"}]
+	  }
+	}`)
+	env := newGatewayEnv(t, cfg, nonoHandler, nil)
+	tok := env.sortie.mintWithWorkstream("JOB-403-RE", "ws-403")
+
+	reply1 := env.post(tok, GatewayChatPath, `{"model":"work","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	if reply1.Status != http.StatusOK {
+		t.Fatalf("call 1 status = %d, body = %s", reply1.Status, reply1.Body)
+	}
+	reply2 := env.post(tok, GatewayChatPath, `{"model":"work","stream":false,"messages":[{"role":"user","content":"hi2"}]}`)
+	if reply2.Status != http.StatusForbidden {
+		t.Fatalf("call 2 status = %d, want 403", reply2.Status)
+	}
+
+	_, snap := env.getUsage(t)
+	if len(snap.SubscriptionQuotas) != 1 {
+		t.Fatalf("SubscriptionQuotas = %+v, want 1", snap.SubscriptionQuotas)
+	}
+	q := snap.SubscriptionQuotas[0]
+	if q.CalibrationSamples != 1 || q.Confidence != QuotaConfidenceLow {
+		t.Fatalf("calibration = (samples=%d, conf=%q), want (1, low)", q.CalibrationSamples, q.Confidence)
+	}
+	if q.EstimatedWindowCapacityTokens == nil || *q.EstimatedWindowCapacityTokens != 75_000 {
+		t.Fatalf("capacity = %v, want 75000", q.EstimatedWindowCapacityTokens)
+	}
+	if q.LastObservedCooldownSeconds != 240 {
+		t.Fatalf("cooldown = %ds, want 240s", q.LastObservedCooldownSeconds)
+	}
+}

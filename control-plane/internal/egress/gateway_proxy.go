@@ -221,6 +221,11 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 	if out.status >= 400 {
 		errHash = hashErrorSignature(out.status, out.errSnippet)
 	}
+	quotaTrip := billing == BillingSubscription && IsUpstreamQuotaTrip(out.status, out.errSnippet)
+	var observedCooldown time.Duration
+	if quotaTrip {
+		observedCooldown = ParseRetryAfter(out.retryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+	}
 	quotaSnap := g.meter.store.recordResponse(responseRecord{
 		Grant:                 grant,
 		Usage:                 usage,
@@ -233,6 +238,8 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		EstimatedWindowTokens: out.estimatedWindowTokens,
 		StatusCode:            out.status,
 		ErrHash:               errHash,
+		QuotaTrip:             quotaTrip,
+		ObservedCooldown:      observedCooldown,
 	})
 	ev := otlpEvent{
 		Start:      start,
@@ -306,6 +313,7 @@ func (g *Gate) gatewayCost(out *gatewayOutcome, model string) *float64 {
 type gatewayOutcome struct {
 	usage      UsageTokens
 	errSnippet string
+	retryAfter string
 	status     int
 	backend    string
 	// requested is the upstream model ID the serving target declares.
@@ -537,7 +545,9 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			continue
 		}
 		g.breakers.success(key)
+		retryAfter := resp.Header.Get("Retry-After")
 		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, candidate.body)
+		out.retryAfter = retryAfter
 		out.backend = target.Backend
 		out.requested = target.Model
 		out.protocol = protocol

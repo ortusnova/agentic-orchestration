@@ -151,6 +151,15 @@ func TestParseQuotaCooldown(t *testing.T) {
 	if got := ParseQuotaCooldown(plainErr, now, fallback); got != fallback {
 		t.Fatalf("fallback cooldown = %v, want %v", got, fallback)
 	}
+
+	subSecondJSON := &acpclient.RPCError{
+		Code:    429,
+		Message: "RESOURCE_EXHAUSTED",
+		Data:    json.RawMessage(`{"cooldown": "500ms"}`),
+	}
+	if got := ParseQuotaCooldown(subSecondJSON, now, fallback); got != time.Second {
+		t.Fatalf("sub-second json cooldown = %v, want 1s", got)
+	}
 }
 
 func TestGatewayStatusUncalibratedSeedAndUnseededNullPct(t *testing.T) {
