@@ -245,6 +245,7 @@ func ResolveRepositories(repos []RunRepository) ([]ResolvedRepository, error) {
 	}
 	out := make([]ResolvedRepository, 0, len(repos))
 	primaryIdx := -1
+	seenRepos := make(map[string]int, len(repos))
 	seenMounts := make(map[string]int, len(repos))
 	seenEnv := make(map[string]string)
 
@@ -252,6 +253,11 @@ func ResolveRepositories(repos []RunRepository) ([]ResolvedRepository, error) {
 		if !ValidRepository(r.Repo) {
 			return nil, fmt.Errorf("repositories[%d].repo: invalid repository %q (want owner/name)", i, r.Repo)
 		}
+		repoKey := strings.ToLower(r.Repo)
+		if prev, dup := seenRepos[repoKey]; dup {
+			return nil, fmt.Errorf("repositories[%d].repo: duplicate repository %q (already declared at index %d)", i, r.Repo, prev)
+		}
+		seenRepos[repoKey] = i
 		if r.Ref != "" && !validRepoRef(r.Ref) {
 			return nil, fmt.Errorf("repositories[%d].ref: invalid ref %q", i, r.Ref)
 		}

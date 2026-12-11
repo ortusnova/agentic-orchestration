@@ -98,13 +98,24 @@ func TestGitWorkspacesMultiRepoSeedingExcludesSiblingAndCleansUp(t *testing.T) {
 	if baseSHA == "" {
 		t.Fatal("expected non-empty baseSHA")
 	}
-	// Verify sibling checkout exists at .repos/homelab.
-	got, err := os.ReadFile(filepath.Join(root, ".repos", "homelab", "lib", "fleet-baseline", "policy.txt"))
+	// Verify sibling checkout exists at .repos/homelab and enforces read-only permissions.
+	sibFile := filepath.Join(root, ".repos", "homelab", "lib", "fleet-baseline", "policy.txt")
+	got, err := os.ReadFile(sibFile)
 	if err != nil {
 		t.Fatalf("read sibling file: %v", err)
 	}
 	if string(got) != "baseline=v1\n" {
 		t.Fatalf("sibling file = %q, want baseline=v1", got)
+	}
+	if info, err := os.Stat(sibFile); err != nil {
+		t.Fatalf("stat sibling file: %v", err)
+	} else if info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("read-only sibling file still writable: mode=%04o", info.Mode().Perm())
+	}
+	if info, err := os.Stat(filepath.Join(root, ".repos", "homelab")); err != nil {
+		t.Fatalf("stat sibling dir: %v", err)
+	} else if info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("read-only sibling dir still writable: mode=%04o", info.Mode().Perm())
 	}
 
 	// Make a primary commit and export bundle: sibling tree MUST be excluded from primary repo & bundle.

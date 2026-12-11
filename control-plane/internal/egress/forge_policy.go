@@ -165,12 +165,18 @@ func loadForgePolicy(dir string) (*forgePolicy, error) {
 	}
 	rules := make(map[string]forgeRepoRule, len(persisted.Repositories))
 	for _, r := range persisted.Repositories {
-		owner, repo, err := splitGitHubRepo(r.Repository)
+		norm, err := normalizeForgeRepo(ForgeRepository{
+			Repository:  r.Repository,
+			Access:      r.Access,
+			Permissions: r.Permissions,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("policy.json: %w", err)
 		}
-		r.Repository = owner + "/" + repo
-		rules[r.Repository] = r
+		if _, dup := rules[norm.Repository]; dup {
+			return nil, fmt.Errorf("policy.json: duplicate repository %q", norm.Repository)
+		}
+		rules[norm.Repository] = norm
 	}
 	return &forgePolicy{repos: rules}, nil
 }
@@ -182,12 +188,15 @@ func (r forgeRepoRule) canWrite(scopes ...string) bool {
 	if len(r.Permissions) == 0 {
 		return true
 	}
+	if len(scopes) == 0 {
+		return false
+	}
 	for _, s := range scopes {
-		if r.Permissions[s] == "write" {
-			return true
+		if r.Permissions[s] != "write" {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // rejectSuspiciousPath fails closed on any path traversal, double slash,
@@ -280,13 +289,30 @@ func isGitPushOrMutation(req *http.Request, subPath string) (bool, string) {
 	if lowerSub == "/git-receive-pack" || strings.HasSuffix(lowerSub, "/git-receive-pack") {
 		return true, "git-receive-pack"
 	}
-	rawQuery := strings.ToLower(req.URL.RawQuery)
-	if strings.Contains(rawQuery, "git-receive-pack") {
-		return true, "git-receive-pack"
-	}
-	for _, svc := range req.URL.Query()["service"] {
-		if strings.EqualFold(strings.TrimSpace(svc), "git-receive-pack") {
+	if req.URL.RawQuery != "" {
+		if strings.Contains(req.URL.RawQuery, ";") {
 			return true, "git-receive-pack"
+		}
+		unescaped, err := url.QueryUnescape(req.URL.RawQuery)
+		if err != nil {
+			return true, "git-receive-pack"
+		}
+		if strings.Contains(strings.ToLower(req.URL.RawQuery), "git-receive-pack") ||
+			strings.Contains(strings.ToLower(unescaped), "git-receive-pack") {
+			return true, "git-receive-pack"
+		}
+		q, err := url.ParseQuery(req.URL.RawQuery)
+		if err != nil {
+			return true, "git-receive-pack"
+		}
+		for k, vals := range q {
+			if strings.EqualFold(k, "service") {
+				for _, svc := range vals {
+					if !strings.EqualFold(strings.TrimSpace(svc), "git-upload-pack") {
+						return true, "git-receive-pack"
+					}
+				}
+			}
 		}
 	}
 	switch req.Method {
@@ -357,7 +383,12 @@ func requiredAPIPermissions(subParts []string) []string {
 		return []string{"administration"}
 	}
 	switch strings.ToLower(subParts[0]) {
-	case "contents", "git", "merges", "releases", "branches", "tags", "tarball", "zipball":
+	case "contents", "git", "merges", "releases", "tags", "tarball", "zipball", "comments":
+		return []string{"contents"}
+	case "branches":
+		if len(subParts) >= 3 && strings.EqualFold(subParts[2], "protection") {
+			return []string{"administration"}
+		}
 		return []string{"contents"}
 	case "pulls":
 		if len(subParts) >= 3 && strings.EqualFold(subParts[2], "merge") {
@@ -367,13 +398,22 @@ func requiredAPIPermissions(subParts []string) []string {
 	case "issues", "labels", "milestones":
 		return []string{"issues"}
 	case "actions":
+		if len(subParts) >= 2 && strings.EqualFold(subParts[1], "secrets") {
+			return []string{"secrets"}
+		}
 		return []string{"actions"}
 	case "statuses":
 		return []string{"statuses"}
 	case "check-runs", "check-suites":
 		return []string{"checks"}
+	case "deployments":
+		return []string{"deployments"}
+	case "environments":
+		return []string{"environments"}
+	case "pages":
+		return []string{"pages"}
 	default:
-		return []string{"contents"}
+		return []string{"administration"}
 	}
 }
 
@@ -658,6 +698,32 @@ func (g *Gate) handleForgeHTTP(
 	rootCAs *x509.CertPool,
 	attrs []any,
 ) {
+	if r.Host != "" && !hostMatchesTarget(r.Host, targetHostPort) {
+		g.log.Warn("forge egress refused",
+			append(attrs,
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+				slog.String("req_host", r.Host),
+				slog.String("code", "invalid_host"),
+				slog.String("reason", "request Host header does not match CONNECT target"),
+			)...)
+		writeForgeForbidden(w, "invalid_host", "request Host header does not match CONNECT target", "")
+		return
+	}
+	for _, hdr := range []string{"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method"} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			g.log.Warn("forge egress refused",
+				append(attrs,
+					slog.String("method", r.Method),
+					slog.String("path", r.URL.Path),
+					slog.String("code", "method_override_forbidden"),
+					slog.String("reason", "HTTP method override headers are forbidden"),
+				)...)
+			writeForgeForbidden(w, "method_override_forbidden", "HTTP method override headers are forbidden", "")
+			return
+		}
+	}
+
 	policy := g.forge.policyFor(grant.Job, grant.Attempt)
 	decision := policy.check(hostKind, r)
 	if !decision.Allowed {
@@ -669,14 +735,7 @@ func (g *Gate) handleForgeHTTP(
 				slog.String("code", decision.Code),
 				slog.String("reason", decision.Reason),
 			)...)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"error":      decision.Code,
-			"message":    decision.Reason,
-			"repository": decision.Repository,
-		})
+		writeForgeForbidden(w, decision.Code, decision.Reason, decision.Repository)
 		return
 	}
 
@@ -720,4 +779,32 @@ func (g *Gate) handleForgeHTTP(
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func writeForgeForbidden(w http.ResponseWriter, code, reason, repo string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error":      code,
+		"message":    reason,
+		"repository": repo,
+	})
+}
+
+func hostMatchesTarget(reqHost, targetHostPort string) bool {
+	rh := strings.ToLower(strings.TrimSpace(reqHost))
+	th := strings.ToLower(strings.TrimSpace(targetHostPort))
+	if rh == th {
+		return true
+	}
+	rHost, rPort, rErr := net.SplitHostPort(rh)
+	if rErr != nil {
+		rHost, rPort = rh, "443"
+	}
+	tHost, tPort, tErr := net.SplitHostPort(th)
+	if tErr != nil {
+		tHost, tPort = th, "443"
+	}
+	return rHost != "" && rHost == tHost && rPort == tPort
 }

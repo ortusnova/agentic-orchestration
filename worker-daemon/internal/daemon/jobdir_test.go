@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // A job's forwarder sockets fit a unix socket path whatever the job's ID:
@@ -56,5 +57,22 @@ func TestMachineNameIsOneSmolvmTakes(t *testing.T) {
 	}
 	if got := d.MachineName("ONS-7", 1); got != "wd-ONS-7-1" {
 		t.Errorf("a short job's machine = %s, want wd-ONS-7-1", got)
+	}
+}
+
+func TestConfiguredWIPExcludesAnchorsReadOnlySiblingMount(t *testing.T) {
+	t.Parallel()
+	run := protocol.Run{
+		Repositories: []protocol.RunRepository{
+			{Repo: "ortusnova/homelab-estate", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+			{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: "homelab"},
+		},
+	}
+	excludes := configuredWIPExcludes(run)
+	if !shouldExcludeWIPPath("homelab/lib/fleet-baseline/policy.txt", excludes) {
+		t.Fatalf("expected RO sibling path homelab/lib/fleet-baseline/policy.txt to be excluded; excludes=%v", excludes)
+	}
+	if shouldExcludeWIPPath("tests/homelab/test.py", excludes) {
+		t.Fatalf("nested primary repo path tests/homelab/test.py must not be excluded by root-anchored RO sibling mount; excludes=%v", excludes)
 	}
 }

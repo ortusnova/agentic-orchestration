@@ -363,6 +363,9 @@ func (f *forge) register(reg ForgeRegistration) error {
 			a.policy = policy
 			f.mu.Unlock()
 			if err := f.launch(a); err != nil {
+				f.mu.Lock()
+				delete(f.reg, key)
+				f.mu.Unlock()
 				return err
 			}
 		} else {

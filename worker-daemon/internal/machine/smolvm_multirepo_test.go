@@ -35,6 +35,25 @@ func TestSmolvmCreateArgsRepoMountsAndTraversalRejection(t *testing.T) {
 		t.Fatalf("args = %v, want RO virtiofs mount for sibling repo", args)
 	}
 
+	// Host-staged RepoMount with RelPath only (empty GuestPath) resolves to /workspace/<RelPath>.
+	sRel := base
+	sRel.RepoMounts = []machine.RepoMount{
+		{
+			Name:     "homelab",
+			Repo:     "ortusnova/homelab",
+			RelPath:  ".repos/homelab",
+			HostPath: "/tmp/repos/homelab",
+			ReadOnly: true,
+		},
+	}
+	argsRel, err := machine.CreateArgs(sRel)
+	if err != nil {
+		t.Fatalf("CreateArgs with RelPath-only host RepoMount: %v", err)
+	}
+	if !slices.Contains(argsRel, "/tmp/repos/homelab:/workspace/.repos/homelab:ro") {
+		t.Fatalf("argsRel = %v, want RO virtiofs mount derived from RelPath", argsRel)
+	}
+
 	// Guest-seeded sibling repo (HostPath empty) validates without emitting broken -v flag.
 	s2 := base
 	s2.RepoMounts = []machine.RepoMount{

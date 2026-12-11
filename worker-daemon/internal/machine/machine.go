@@ -196,6 +196,18 @@ type RepoMount struct {
 	ReadOnly bool
 }
 
+// ResolvedGuestPath returns the normalized absolute guest path for rm,
+// deriving it from [GuestWorkspace] and RelPath when GuestPath is empty.
+func (rm RepoMount) ResolvedGuestPath() string {
+	if rm.GuestPath != "" {
+		return path.Clean(rm.GuestPath)
+	}
+	if rm.RelPath != "" {
+		return GuestWorkspace + "/" + path.Clean(rm.RelPath)
+	}
+	return ""
+}
+
 // ValidateRepoMounts checks that every RepoMount stays strictly inside
 // [GuestWorkspace], rejects ".." traversal, reserved control paths (.git,
 // .sortie), forbidden characters (':', '\', NUL), and duplicate or overlapping

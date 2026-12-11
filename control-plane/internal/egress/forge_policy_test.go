@@ -115,6 +115,10 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 	}{
 		{"RO git info/refs receive-pack", http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?service=git-receive-pack", "read_only_repository"},
 		{"RO git info/refs receive-pack uppercase", http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?service=GIT-RECEIVE-PACK", "read_only_repository"},
+		{"RO git info/refs receive-pack url-encoded", http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?service=git-%72eceive-pack", "read_only_repository"},
+		{"RO git info/refs receive-pack uppercase key", http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?SERVICE=git-%72eceive-pack", "read_only_repository"},
+		{"RO git info/refs semicolon smuggling", http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?foo=1;service=git-%72eceive-pack", "read_only_repository"},
+		{"RO git info/refs unknown service", http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?service=git-unknown", "read_only_repository"},
 		{"RO git POST receive-pack", http.MethodPost, "https://github.com/ortusnova/homelab.git/git-receive-pack", "read_only_repository"},
 		{"RO git POST arbitrary mutation", http.MethodPost, "https://github.com/ortusnova/homelab.git/objects/push", "read_only_repository"},
 		{"RO API POST pulls", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab/pulls", "read_only_repository"},
@@ -123,6 +127,9 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 		{"RO API DELETE git ref", http.MethodDelete, "https://api.github.com/repos/ortusnova/homelab/git/refs/heads/main", "read_only_repository"},
 		{"RW API ungranted actions write", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/actions/workflows/ci.yml/dispatches", "insufficient_permission"},
 		{"RW API ungranted issues write", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/issues", "insufficient_permission"},
+		{"RW API ungranted hooks admin write", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/hooks", "insufficient_permission"},
+		{"RW API ungranted branch protection write", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab-estate/branches/main/protection", "insufficient_permission"},
+		{"RW API ungranted actions secrets write", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab-estate/actions/secrets/DEPLOY_KEY", "insufficient_permission"},
 		{"undeclared same-owner git read", http.MethodGet, "https://github.com/ortusnova/other-repo.git/info/refs?service=git-upload-pack", "undeclared_repository"},
 		{"undeclared same-owner git push", http.MethodPost, "https://github.com/ortusnova/other-repo.git/git-receive-pack", "undeclared_repository"},
 		{"undeclared same-owner API read", http.MethodGet, "https://api.github.com/repos/ortusnova/other-repo/contents/README.md", "undeclared_repository"},
@@ -149,6 +156,39 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 		if errObj["error"] != tc.wantCode {
 			t.Errorf("%s: error code = %v, want %q (body=%q)", tc.name, errObj["error"], tc.wantCode, body)
 		}
+	}
+
+	// 4. Verify Host header mismatch and HTTP method override headers fail closed.
+	hostMismatchReq, err := http.NewRequest(http.MethodGet, "https://github.com/ortusnova/homelab.git/info/refs?service=git-upload-pack", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostMismatchReq.Host = "api.github.com"
+	hostMismatchReq.Header.Set("Authorization", "Bearer sortie-credential-github-ortusnova")
+	resp, err := fh.agent(tok).Do(hostMismatchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "invalid_host") {
+		t.Errorf("mismatched Host header = (%d, %q), want 403 invalid_host", resp.StatusCode, string(body))
+	}
+
+	overrideReq, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/ortusnova/homelab/contents/README.md", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overrideReq.Header.Set("Authorization", "Bearer sortie-credential-github-ortusnova")
+	overrideReq.Header.Set("X-HTTP-Method-Override", "DELETE")
+	resp2, err := fh.agent(tok).Do(overrideReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden || !strings.Contains(string(body2), "method_override_forbidden") {
+		t.Errorf("method override header = (%d, %q), want 403 method_override_forbidden", resp2.StatusCode, string(body2))
 	}
 
 	// Verify zero raw forge tokens ever appear in control-plane logs.

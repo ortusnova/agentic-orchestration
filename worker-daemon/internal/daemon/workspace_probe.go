@@ -419,7 +419,7 @@ func configuredWIPExcludes(run protocol.Run) []string {
 	if resolved, err := protocol.ResolveRepositories(run.Repositories); err == nil {
 		for _, r := range resolved {
 			if !r.IsPrimary && r.RelMount != "" && r.Access == protocol.RepoAccessRead {
-				out = append(out, r.RelMount+"/", r.RelMount+"/**")
+				out = append(out, r.RelMount+"/**")
 			}
 		}
 	}

@@ -137,7 +137,7 @@ func CreateArgs(spec Spec) ([]string, error) {
 	}
 	for _, rm := range spec.RepoMounts {
 		if rm.HostPath != "" {
-			paths = append(paths, rm.HostPath, rm.GuestPath)
+			paths = append(paths, rm.HostPath, rm.ResolvedGuestPath())
 		}
 	}
 	for _, p := range paths {
@@ -159,7 +159,7 @@ func CreateArgs(spec Spec) ([]string, error) {
 		if rm.HostPath == "" {
 			continue
 		}
-		v := rm.HostPath + ":" + rm.GuestPath
+		v := rm.HostPath + ":" + rm.ResolvedGuestPath()
 		if rm.ReadOnly {
 			v += ":ro"
 		}

@@ -354,10 +354,7 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 		{Name: "worker-share", EmptyDir: &EmptyDirVolumeSource{}},
 	}
 	for i, rm := range spec.RepoMounts {
-		guestPath := rm.GuestPath
-		if guestPath == "" && rm.RelPath != "" {
-			guestPath = machine.GuestWorkspace + "/" + rm.RelPath
-		}
+		guestPath := rm.ResolvedGuestPath()
 		volName := fmt.Sprintf("repo-%d", i)
 		volumes = append(volumes, Volume{Name: volName, EmptyDir: &EmptyDirVolumeSource{}})
 		volumeMounts = append(volumeMounts, VolumeMount{Name: volName, MountPath: guestPath})

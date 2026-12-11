@@ -114,6 +114,10 @@ func TestResolveRepositoriesRejectsTraversalAndInvalidSpecs(t *testing.T) {
 			{Repo: "ortusnova/a", Access: protocol.RepoAccessRead, Env: "HOMELAB_DIR"},
 			{Repo: "ortusnova/b", Access: protocol.RepoAccessRead, Env: "HOMELAB_DIR"},
 		},
+		"duplicate repo case-insensitive": {
+			{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: ".repos/homelab"},
+			{Repo: "OrtusNova/HomeLab", Access: protocol.RepoAccessWrite, Mount: ".repos/homelab-rw"},
+		},
 	}
 	for name, repos := range cases {
 		t.Run(name, func(t *testing.T) {

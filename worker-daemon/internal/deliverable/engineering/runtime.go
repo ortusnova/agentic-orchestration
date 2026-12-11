@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -373,6 +374,11 @@ func (g *GitWorkspaces) seedSiblingRepository(ctx context.Context, root string, 
 	if err := appendGitExclude(root, "/"+repo.RelMount); err != nil {
 		return fmt.Errorf("engineering: exclude sibling %s: %w", repo.Repo, err)
 	}
+	if repo.Access == protocol.RepoAccessRead {
+		if err := makeTreeReadOnly(target); err != nil {
+			return fmt.Errorf("engineering: enforce read-only sibling %s: %w", repo.Repo, err)
+		}
+	}
 	return nil
 }
 
@@ -511,6 +517,57 @@ func appendGitExclude(root, pattern string) error {
 		werr = cerr
 	}
 	return werr
+}
+
+func makeTreeReadOnly(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	type entry struct {
+		rel  string
+		mode os.FileMode
+	}
+	var dirs []entry
+	err = filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if p == root {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil || rel == "." {
+			return rerr
+		}
+		roMode := info.Mode().Perm() &^ 0o222
+		if d.IsDir() {
+			dirs = append(dirs, entry{rel: rel, mode: roMode})
+			return nil
+		}
+		return r.Chmod(rel, roMode) // #nosec G302 -- read-only sibling file mode strips write bits
+	})
+	if err != nil {
+		return err
+	}
+	for _, d := range slices.Backward(dirs) {
+		if err := r.Chmod(d.rel, d.mode); err != nil { // #nosec G302 -- read-only sibling dir mode strips write bits
+			return err
+		}
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	return os.Chmod(root, info.Mode().Perm()&^0o222) // #nosec G302 -- read-only sibling root mode strips write bits
 }
 
 func makeTreeWritable(root string) error {
