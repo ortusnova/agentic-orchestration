@@ -1,6 +1,9 @@
 /** What each worker host does and what waits on it, as the backend computes it
  * from every Sortie's state (agent-platform/run-supervision). */
 
+import type { BillingModeSummary, SubscriptionQuota } from "./api";
+import type { BillingMode, QuotaConfidence } from "./billing";
+
 export type Phase = "build" | "review" | "fix" | "live_proof" | "deploy";
 export type WorkerVerdict = "stuck" | "moving" | "idle" | "draining";
 export type HoldKind = "question" | "budget" | "permission" | "hold_expired";
@@ -55,6 +58,16 @@ export interface Job extends StoryRef {
   pull: { number: number; repository: string | null; url: string | null } | null;
   slot?: number;
   status_text?: string | null;
+  billing_mode?: BillingMode | null;
+  cost_usd?: number | null;
+  total_tokens?: number | null;
+  estimated_quota_used_pct?: number | null;
+  calibration_samples?: number | null;
+  confidence?: QuotaConfidence | null;
+  window_tokens_used?: number | null;
+  provider?: string | null;
+  account?: string | null;
+  model?: string | null;
 }
 
 export interface Stuck extends StoryRef {
@@ -69,6 +82,16 @@ export interface Stuck extends StoryRef {
   phase?: Phase | null;
   /** The supervisor's lease that ran out, for a hold_expired story. */
   lease?: Lease | null;
+  billing_mode?: BillingMode | null;
+  cost_usd?: number | null;
+  total_tokens?: number | null;
+  estimated_quota_used_pct?: number | null;
+  calibration_samples?: number | null;
+  confidence?: QuotaConfidence | null;
+  window_tokens_used?: number | null;
+  provider?: string | null;
+  account?: string | null;
+  model?: string | null;
 }
 
 /** A run a slot ran before now, from its Sortie's run history. Times in Unix seconds. */
@@ -184,6 +207,8 @@ export interface Fleet {
   sorties: { name: string; reachable: boolean; error: string | null; missing?: Missing[]; cap?: { limit: number; running: number } | null }[];
   workers: Worker[];
   pulls: Pull[];
+  billing_modes?: Record<string, BillingModeSummary>;
+  subscription_quotas?: SubscriptionQuota[];
   error?: string;
 }
 
@@ -220,6 +245,16 @@ export interface RunState {
   pull: (PullRef & { waits_text: string; reason: string | null; stuck: boolean }) | null;
   /** The supervisor's lease on it, live or expired; absent from an older backend. */
   lease?: Lease | null;
+  billing_mode?: BillingMode | null;
+  cost_usd?: number | null;
+  total_tokens?: number | null;
+  estimated_quota_used_pct?: number | null;
+  calibration_samples?: number | null;
+  confidence?: QuotaConfidence | null;
+  window_tokens_used?: number | null;
+  provider?: string | null;
+  account?: string | null;
+  model?: string | null;
 }
 
 export const WORKER_VERDICT_TEXT: Record<WorkerVerdict, string> = {

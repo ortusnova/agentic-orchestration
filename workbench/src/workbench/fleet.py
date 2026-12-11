@@ -19,9 +19,22 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Iterable
 
+from .egress import (
+    VALID_QUOTA_CONFIDENCE,
+    _as_int,
+    _as_opt_float,
+    _confidence_for_samples,
+    extract_billing_modes,
+    extract_subscription_quotas,
+    match_subscription_quota,
+    merge_billing_modes,
+    normalize_billing_mode,
+    normalize_usage_subjects,
+)
 from .leases import clock, expired_text, waiting_text
 from .timeline import past_runs, project
 
@@ -291,9 +304,136 @@ def _hold(r: dict[str, Any]) -> dict[str, Any] | None:
             "since": ts(r.get("held_since")), "action": "open"}
 
 
+_BILLING_SIGNAL_KEYS = (
+    "billing_mode",
+    "cost_usd",
+    "total_tokens",
+    "tokens",
+    "input_tokens",
+    "output_tokens",
+    "estimated_quota_used_pct",
+    "window_tokens_used",
+    "tokens_consumed_in_window",
+)
+
+_RUN_BILLING_FIELDS = (
+    "billing_mode",
+    "cost_usd",
+    "total_tokens",
+    "estimated_quota_used_pct",
+    "calibration_samples",
+    "confidence",
+    "window_tokens_used",
+    "provider",
+    "account",
+    "model",
+)
+
+
+def _billing_sources(entry: Mapping[str, Any], lease: Mapping[str, Any] | None = None,
+                     egress_job: Mapping[str, Any] | None = None) -> list[Mapping[str, Any]]:
+    """Ordered candidate mappings that may carry billing/token telemetry for a run."""
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(egress_job, Mapping):
+        sources.append(egress_job)
+    for obj in (entry, lease):
+        if not isinstance(obj, Mapping):
+            continue
+        sources.append(obj)
+        for nested in ("billing", "usage"):
+            sub = obj.get(nested)
+            if isinstance(sub, Mapping):
+                sources.append(sub)
+    return sources
+
+
+def _first_present(sources: Sequence[Mapping[str, Any]], *keys: str) -> Any:
+    for src in sources:
+        for key in keys:
+            if key in src and src[key] is not None:
+                return src[key]
+    return None
+
+
+def _billing_of(
+    entry: Mapping[str, Any],
+    *,
+    lease: Mapping[str, Any] | None = None,
+    egress_job: Mapping[str, Any] | None = None,
+    quotas: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Extract normalized billing-mode telemetry for one run without coercing null cost_usd to 0."""
+    sources = _billing_sources(entry, lease, egress_job)
+    has_signal = any(
+        any(k in src and src[k] is not None for k in _BILLING_SIGNAL_KEYS)
+        for src in sources
+    )
+    if not has_signal:
+        return None
+
+    raw_mode = _first_present(sources, "billing_mode")
+    mode = normalize_billing_mode(raw_mode, default="api")
+
+    in_tok = max(0, _as_int(_first_present(sources, "input_tokens")))
+    out_tok = max(0, _as_int(_first_present(sources, "output_tokens")))
+    cr_tok = max(0, _as_int(_first_present(sources, "cache_read_tokens")))
+    cw_tok = max(0, _as_int(_first_present(sources, "cache_write_tokens")))
+    computed_total = in_tok + out_tok + cr_tok + cw_tok
+    raw_total = _first_present(sources, "total_tokens", "tokens")
+    total_tokens = max(0, _as_int(raw_total, computed_total))
+    cost_usd = None if mode in ("subscription", "local") else _as_opt_float(_first_present(sources, "cost_usd"))
+
+    out: dict[str, Any] = {
+        "billing_mode": mode,
+        "cost_usd": cost_usd,
+        "total_tokens": total_tokens,
+    }
+    provider = _first_present(sources, "provider")
+    account = _first_present(sources, "account")
+    model = _first_present(sources, "model")
+    if isinstance(provider, str) and provider.strip():
+        out["provider"] = provider.strip()
+    if isinstance(account, str) and account.strip():
+        out["account"] = account.strip()
+    if isinstance(model, str) and model.strip():
+        out["model"] = model.strip()
+
+    if mode == "subscription":
+        matched = match_subscription_quota(out, quotas)
+        raw_pct = _first_present(sources, "estimated_quota_used_pct")
+        if raw_pct is None and matched is not None:
+            raw_pct = matched.get("estimated_quota_used_pct")
+        pct = _as_opt_float(raw_pct)
+        raw_samples = _first_present(sources, "calibration_samples")
+        if raw_samples is None and matched is not None:
+            raw_samples = matched.get("calibration_samples")
+        samples = max(0, _as_int(raw_samples))
+        raw_conf = _first_present(sources, "confidence")
+        if raw_conf is None and matched is not None:
+            raw_conf = matched.get("confidence")
+        conf_str = str(raw_conf or "").strip().lower()
+        confidence = conf_str if conf_str in VALID_QUOTA_CONFIDENCE else _confidence_for_samples(samples)
+        raw_win = _first_present(sources, "window_tokens_used", "tokens_consumed_in_window")
+        if raw_win is None and matched is not None:
+            raw_win = matched.get("window_tokens_used")
+            if raw_win is None:
+                raw_win = matched.get("tokens_consumed_in_window")
+        window_tokens_used = max(0, _as_int(raw_win, total_tokens))
+        out["estimated_quota_used_pct"] = round(pct, 2) if pct is not None else None
+        out["calibration_samples"] = samples
+        out["confidence"] = confidence
+        out["window_tokens_used"] = window_tokens_used
+    return out
+
+
+def _copy_billing(src: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: src[k] for k in _RUN_BILLING_FIELDS if k in src}
+
+
 def build_fleet(states: list[tuple[str, dict[str, Any] | None, str | None]], nodes: list[dict[str, Any]],
                 statements: dict[str, str] | None = None, now: float | None = None,
-                leases: dict[str, dict[str, Any]] | None = None, history: Any = None) -> dict[str, Any]:
+                leases: dict[str, dict[str, Any]] | None = None, history: Any = None,
+                egress: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The fleet document. ``states`` holds, per Sortie, its name, its state
     (None when it could not be read) and why not; ``nodes`` the merged
     graph's nodes; ``statements`` the full question of each parked story;
@@ -313,6 +453,23 @@ def build_fleet(states: list[tuple[str, dict[str, Any] | None, str | None]], nod
     # Per Sortie: the jobs that wait for a slot, in the order they began to
     # wait, and what estimates their length.
     forecasts: dict[str, dict[str, Any]] = {}
+    egress_jobs = normalize_usage_subjects((egress or {}).get("jobs"), default_scope="job")
+    subscription_quotas: list[dict[str, Any]] = extract_subscription_quotas(egress)
+    billing_mode_sources: list[dict[str, dict[str, Any]]] = []
+    if egress:
+        bm = extract_billing_modes(egress)
+        if bm:
+            billing_mode_sources.append(bm)
+    for name, state, _error in states:
+        if not isinstance(state, Mapping):
+            continue
+        sq = extract_subscription_quotas(state, source=name)
+        if sq:
+            subscription_quotas.extend(sq)
+        bm = extract_billing_modes(state)
+        if bm:
+            billing_mode_sources.append(bm)
+    subscription_quotas.sort(key=lambda q: (q.get("source", ""), q["provider"], q["account"], q["model"]))
 
     for name, state, error in states:
         if state is None:
@@ -378,6 +535,7 @@ def build_fleet(states: list[tuple[str, dict[str, Any] | None, str | None]], nod
             phase = phase_of({**lease, **r} if lease.get("phase") and not r.get("phase") else r)
             started = ts(r.get("started_at")) or ts(r.get("dispatched_at")) or now
             ends = ts(r.get("estimated_end"))
+            billing = _billing_of(r, lease=lease, egress_job=egress_jobs.get(ident), quotas=subscription_quotas)
             w.jobs.append({
                 **stories.ref(ident, r.get("issue_title")), "sortie": name, "worker": w.name,
                 "phase": phase, "phase_text": PHASE_TEXT[phase], "stage": r.get("rule_name") or None,
@@ -386,6 +544,7 @@ def build_fleet(states: list[tuple[str, dict[str, Any] | None, str | None]], nod
                 "session_id": r.get("session_id") or None, "watchable": bool((r.get("broker") or {}).get("http_url")),
                 "hold": _hold(r), "pull": _pull(r), "turn": r.get("turn_count") or None,
                 "status_text": r.get("status_text") or r.get("last_message") or None,
+                **(billing or {}),
             })
 
         for ident, held in supervised.items():
@@ -432,11 +591,13 @@ def build_fleet(states: list[tuple[str, dict[str, Any] | None, str | None]], nod
                 reason = f"used {used} of its {budget} sessions"
             elif not sessions:
                 reason = f"{reason} exhausted"
+            billing = _billing_of(b, egress_job=egress_jobs.get(ident), quotas=subscription_quotas)
             w.stuck.append({**stories.ref(ident, b.get("issue_title")), "sortie": name, "worker": w.name,
                             "kind": "budget", "since": ts(b.get("exhausted_at")), "phase": phase_of(b),
                             "reason": reason, "budget": {"used_sessions": used, "budget_sessions": budget,
                                                          "session_budget": sessions},
-                            "action": "sessions" if sessions else "story"})
+                            "action": "sessions" if sessions else "story",
+                            **(billing or {})})
         for r in state.get("retrying") or []:
             ident = r.get("issue_identifier")
             if ours(ident):
@@ -603,8 +764,26 @@ def build_fleet(states: list[tuple[str, dict[str, Any] | None, str | None]], nod
             resume = max([now] + [j["ends_at"] for w in docs if w["sortie"] == s["name"] for j in w["jobs"]])
         waiting += project(s["name"], queue, docs, estimate, now, resume_at=resume)
 
-    return {"generated_at": now, "sorties": sorties, "workers": docs, "pulls": pulls, "where": where,
-            "waiting": waiting}
+    billing_modes = merge_billing_modes(*billing_mode_sources) if billing_mode_sources else {}
+    if not billing_modes:
+        run_entries: dict[str, dict[str, Any]] = {}
+        for w in workers:
+            for item in (*w.jobs, *w.stuck):
+                if "billing_mode" in item:
+                    key = f"{item.get('sortie', '')}:{item.get('identifier') or len(run_entries)}"
+                    run_entries[key] = item
+        if run_entries:
+            billing_modes = extract_billing_modes({"jobs": run_entries})
+
+    fleet_doc: dict[str, Any] = {
+        "generated_at": now, "sorties": sorties, "workers": docs, "pulls": pulls, "where": where,
+        "waiting": waiting,
+    }
+    if billing_modes:
+        fleet_doc["billing_modes"] = billing_modes
+    if subscription_quotas:
+        fleet_doc["subscription_quotas"] = subscription_quotas
+    return fleet_doc
 
 
 class _estimator:
@@ -823,10 +1002,15 @@ def lanes_summary(fleet: dict[str, Any], health: dict[str, Any] | None) -> dict[
         reasons = [{**r, "worker": None, "identifier": None, "action": None} for r in (health or {}).get("reasons") or []]
     missing = [{**m, "sortie": s["name"]} for s in fleet.get("sorties") or [] for m in s.get("missing") or []]
     caps = [s["cap"]["limit"] for s in fleet.get("sorties") or [] if s.get("cap")]
-    return {"verdict": verdict, "reasons": reasons, "busy": busy, "slots": slots, "cap": sum(caps) if caps else None, "missing": missing,
-            "runway": (health or {}).get("runway"), "generated_at": fleet.get("generated_at"),
-            "waiting": fleet.get("waiting") or [],
-            "unattributed": sum(s.get("unattributed") or 0 for s in fleet.get("sorties") or [])}
+    summary = {"verdict": verdict, "reasons": reasons, "busy": busy, "slots": slots, "cap": sum(caps) if caps else None, "missing": missing,
+               "runway": (health or {}).get("runway"), "generated_at": fleet.get("generated_at"),
+               "waiting": fleet.get("waiting") or [],
+               "unattributed": sum(s.get("unattributed") or 0 for s in fleet.get("sorties") or [])}
+    if fleet.get("billing_modes"):
+        summary["billing_modes"] = fleet["billing_modes"]
+    if fleet.get("subscription_quotas"):
+        summary["subscription_quotas"] = fleet["subscription_quotas"]
+    return summary
 
 
 def _release(s: dict[str, Any]) -> str | None:
@@ -858,17 +1042,19 @@ def story_states(fleet: dict[str, Any], held: dict[str, dict[str, Any]] | None =
             if s:
                 put(s["identifier"], {"status": "stuck", "worker": w["name"], "sortie": s["sortie"], "slot": lane["slot"],
                                       "why": s["reason"], "release": _release(s), "lease": s.get("lease"),
-                                      "kind": s["kind"], "action": s["action"], "phase": s.get("phase"), "step": None})
+                                      "kind": s["kind"], "action": s["action"], "phase": s.get("phase"), "step": None,
+                                      **_copy_billing(s)})
         for s in w["stuck"]:
             if s["slot"] is None:
                 put(s["identifier"], {"status": "stuck", "worker": w["name"], "sortie": s["sortie"], "slot": None, "why": s["reason"],
                                       "release": _release(s), "lease": s.get("lease"),
-                                      "kind": s["kind"], "action": s["action"], "phase": s.get("phase"), "step": None})
+                                      "kind": s["kind"], "action": s["action"], "phase": s.get("phase"), "step": None,
+                                      **_copy_billing(s)})
         for j in w["jobs"]:
             put(j["identifier"], {"status": "running", "worker": w["name"], "sortie": j["sortie"], "slot": j.get("slot"),
                                   "why": f"{j['phase_text']} runs on {w['name']}" + (f", at {j['step']}" if j["step"] else ""),
                                   "release": None, "kind": None, "action": "open", "phase": j["phase"], "step": j["step"],
-                                  "started_at": j["started_at"]})
+                                  "started_at": j["started_at"], **_copy_billing(j)})
         for x in w["waits"]:
             if x["kind"] == "drain":
                 continue

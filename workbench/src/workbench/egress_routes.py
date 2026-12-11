@@ -17,6 +17,8 @@ from .egress import (
     extract_billing_modes,
     extract_subscription_quotas,
     merge_billing_modes,
+    normalize_subject_usage,
+    normalize_usage_subjects,
 )
 from .projects import ProjectManager
 
@@ -97,29 +99,37 @@ def egress_router(
                     raise _egress_failure(egress_exc or exc) from exc
                 warnings.append(f"acp-gateway: {exc}")
 
-        if acp_gateway is None:
-            out: dict[str, Any] = {"configured": True, **data}
-            if "subscription_quotas" not in out:
-                out["subscription_quotas"] = extract_subscription_quotas(data, source="cp-egress")
-            if "billing_modes" not in out:
-                out["billing_modes"] = extract_billing_modes(data)
-            return out
+        normalized_jobs = normalize_usage_subjects(data.get("jobs"), default_scope="job")
+        normalized_workstreams = normalize_usage_subjects(data.get("workstreams"), default_scope="workstream")
+        normalized_data = {
+            **data,
+            "jobs": normalized_jobs,
+            "workstreams": normalized_workstreams,
+            "overrides": list(data.get("overrides") or []) if isinstance(data.get("overrides"), list) else [],
+        }
 
-        quotas = extract_subscription_quotas(data if data else None, source="cp-egress") + extract_subscription_quotas(
+        if acp_gateway is None:
+            quotas = extract_subscription_quotas(normalized_data, source="cp-egress")
+            billing_modes = extract_billing_modes(normalized_data)
+            return {
+                "configured": True,
+                **normalized_data,
+                "subscription_quotas": quotas,
+                "billing_modes": billing_modes,
+            }
+
+        quotas = extract_subscription_quotas(normalized_data if data else None, source="cp-egress") + extract_subscription_quotas(
             acp_data, source="acp-gateway"
         )
         quotas.sort(key=lambda q: (q.get("source", ""), q["provider"], q["account"], q["model"]))
         billing_modes = merge_billing_modes(
-            extract_billing_modes(data if data else None),
+            extract_billing_modes(normalized_data if data else None),
             extract_billing_modes(acp_data),
         )
-        out = {
+        out: dict[str, Any] = {
             "configured": egress is not None,
             "acp_gateway_configured": True,
-            "jobs": {},
-            "workstreams": {},
-            "overrides": [],
-            **data,
+            **normalized_data,
             "subscription_quotas": quotas,
             "billing_modes": billing_modes,
         }
@@ -157,6 +167,16 @@ def egress_router(
             body.add_tokens,
             body.reset_runaway,
         )
+        if isinstance(result.get("subject"), dict):
+            scope = "job" if job else "workstream"
+            result = {
+                **result,
+                "subject": normalize_subject_usage(
+                    result["subject"],
+                    default_id=job or ws,
+                    default_scope=scope,
+                ),
+            }
         return {"ok": True, "by": who.public(), **result}
 
     @router.get("/api/egress/usage")

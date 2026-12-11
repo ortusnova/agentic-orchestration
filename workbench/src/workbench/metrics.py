@@ -41,9 +41,16 @@ from .egress import (
     ACPGatewayClient,
     EgressClient,
     EgressError,
+    _as_int,
+    _as_opt_float,
+    aggregate_subscription_quota_pct,
     extract_billing_modes,
     extract_subscription_quotas,
+    format_billing_usage,
+    format_quota_status,
+    format_tokens,
     merge_billing_modes,
+    normalize_billing_mode,
 )
 from .faults import faults_of
 from .fleet import phase_of
@@ -2207,7 +2214,7 @@ class Scorecard:
                 )
             )
 
-        # Subscription Quotas & Billing Modes (when egress or acp-gateway is configured)
+        # Subscription Quotas & Billing Modes (when egress, acp-gateway, or run billing telemetry is present)
         if self.subscription_quotas:
             lines.append("")
             lines.append("Subscription Quotas")
@@ -2215,41 +2222,51 @@ class Scorecard:
             for q in self.subscription_quotas:
                 cap = q.get("estimated_window_capacity_tokens")
                 pct = q.get("estimated_quota_used_pct")
+                samples = q.get("calibration_samples", 0)
+                win_tokens = q.get("window_tokens_used", q.get("tokens_consumed_in_window", 0))
                 q_rows.append(
                     [
                         f"{q['provider']}/{q['account']}/{q['model']}",
-                        str(q.get("tokens_consumed_in_window", 0)),
-                        str(cap) if cap is not None else "n/a",
-                        f"{pct:.1f}%" if pct is not None else "n/a",
+                        format_tokens(win_tokens),
+                        format_tokens(cap) if cap is not None else "n/a",
+                        format_quota_status(pct, samples),
                         str(q.get("confidence", "uncalibrated")),
-                        str(q.get("calibration_samples", 0)),
+                        str(samples),
                     ]
                 )
             lines.extend(
                 _format_table(
-                    ["Bucket", "Window Tokens", "Est. Capacity", "Used %", "Confidence", "Samples"],
+                    ["Bucket", "Window Tokens", "Est. Capacity", "Quota Status", "Confidence", "Samples"],
                     q_rows,
-                    right_align={1, 2, 3, 5},
+                    right_align={1, 2, 5},
                 )
             )
 
         if self.billing_modes:
             lines.append("")
             lines.append("Billing Modes")
+            sub_pct, sub_samples = aggregate_subscription_quota_pct(self.subscription_quotas)
             bm_rows: list[list[str]] = []
             for mode, bm in sorted(self.billing_modes.items()):
-                cost = bm.get("cost_usd")
+                tokens = bm.get("total_tokens", 0)
+                usage_str = format_billing_usage(
+                    mode,
+                    cost_usd=bm.get("cost_usd"),
+                    total_tokens=tokens,
+                    estimated_quota_used_pct=sub_pct if mode == "subscription" else None,
+                    calibration_samples=sub_samples if mode == "subscription" else 0,
+                )
                 bm_rows.append(
                     [
                         mode,
-                        str(bm.get("total_tokens", 0)),
+                        format_tokens(tokens),
                         str(bm.get("requests", 0)),
-                        f"${cost:.4f}" if cost is not None else "n/a",
+                        usage_str,
                     ]
                 )
             lines.extend(
                 _format_table(
-                    ["Billing Mode", "Total Tokens", "Requests", "API Cost USD"],
+                    ["Billing Mode", "Total Tokens", "Requests", "Usage / Spend"],
                     bm_rows,
                     right_align={1, 2, 3},
                 )
@@ -2319,6 +2336,49 @@ def _format_table(headers: list[str], rows: list[list[str]], *, right_align: set
     for row in clean_rows:
         out.append(fmt_row(row))
     return out
+
+
+def _billing_modes_from_runs(runs: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Aggregate billing_mode totals from Sortie runs that carry billing telemetry."""
+    out: dict[str, dict[str, Any]] = {}
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        raw_mode = run.get("billing_mode")
+        raw_cost = _as_opt_float(run.get("cost_usd"))
+        raw_tokens = run.get("total_tokens")
+        if raw_mode is None and raw_cost is None and raw_tokens is None:
+            continue
+        mode = normalize_billing_mode(raw_mode, default="api")
+        entry = out.setdefault(
+            mode,
+            {
+                "billing_mode": mode,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 0,
+                "requests": 0,
+                "job_count": 0,
+                "cost_usd": None,
+            },
+        )
+        in_tok = max(0, _as_int(run.get("input_tokens")))
+        out_tok = max(0, _as_int(run.get("output_tokens")))
+        cr_tok = max(0, _as_int(run.get("cache_read_tokens")))
+        cw_tok = max(0, _as_int(run.get("cache_write_tokens")))
+        total_tok = max(0, _as_int(raw_tokens, in_tok + out_tok + cr_tok + cw_tok))
+        entry["input_tokens"] += in_tok
+        entry["output_tokens"] += out_tok
+        entry["cache_read_tokens"] += cr_tok
+        entry["cache_write_tokens"] += cw_tok
+        entry["total_tokens"] += total_tok
+        entry["requests"] += max(0, _as_int(run.get("requests"), 1))
+        entry["job_count"] += 1
+        if mode == "api" and raw_cost is not None:
+            entry["cost_usd"] = round((entry["cost_usd"] or 0.0) + raw_cost, 6)
+    return dict(sorted(out.items()))
 
 
 def compute_scorecard(
@@ -2723,6 +2783,16 @@ def compute_scorecard(
             egress.billing_modes if egress is not None else {},
             acp_gateway.billing_modes if acp_gateway is not None else {},
         )
+        if not billing_modes:
+            run_bm = _billing_modes_from_runs(window_runs)
+            if run_bm:
+                billing_modes = run_bm
+    else:
+        run_bm = _billing_modes_from_runs(window_runs)
+        sortie_quotas = extract_subscription_quotas(sortie_snap.state, source="sortie")
+        if run_bm or sortie_quotas:
+            billing_modes = run_bm
+            subscription_quotas = sortie_quotas
 
     return Scorecard(
         window=window,
