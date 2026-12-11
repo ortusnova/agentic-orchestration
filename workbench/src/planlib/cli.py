@@ -1,4 +1,4 @@
-"""planlib command line: `planlib validate`, `planlib graph` and `planlib decide`."""
+"""planlib command line: `planlib validate`, `planlib graph`, `planlib next` and `planlib decide`."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+from .backlog import build_backlog, format_backlog
 from .errors import PlanLoadError
 from .forge import ForgeError, read_facts
 from .schemas import Schemas
@@ -42,13 +43,16 @@ def main(argv: list[str] | None = None) -> int:
     for name, help_text in (
         ("validate", "check plan.yaml and every breakdown.yaml; list every problem"),
         ("graph", "print the validated plan graph as JSON; print nothing but errors when invalid"),
+        ("next", "print the canonical backlog projection (ready stories, needs_breakdown, person tasks, drift)"),
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--store", default=".", help="spec store root (default: current directory)")
-        p.add_argument("--json", action="store_true", help="print errors as JSON")
+        p.add_argument("--json", action="store_true",
+                       help="print output (or errors) as JSON" if name == "next" else "print errors as JSON")
         _decision_args(p)
         if name == "graph":
             p.add_argument("-o", "--output", help="write the graph to this file instead of stdout")
+        if name in ("graph", "next"):
             p.add_argument("--offline", action="store_true",
                            help="do not read the forge: started and delivered stay unknown; for a person to read, "
                                 "never for Sortie")
@@ -74,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("planlib: the store keeps signed decisions: name its repositories with --repository, "
                       "or pass --offline", file=sys.stderr)
                 return EXIT_UNUSABLE
-        if signed and uses_forge and not getattr(args, "offline", False):
+        if (signed or args.command == "next") and uses_forge and not getattr(args, "offline", False):
             facts = read_facts(load_store(root), _repositories(args.repository), args.default_repository)
         result = validate(root, root_key=args.root_key, facts=facts)
     except PlanLoadError as exc:
@@ -93,6 +97,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(e)
             print(f"planlib: {len(result.errors)} problem(s) found", file=sys.stderr)
         return EXIT_INVALID
+
+    if args.command == "next":
+        doc = build_backlog(result, facts=facts, offline=facts is None)
+        if args.json:
+            sys.stdout.write(json.dumps(doc, indent=2) + "\n")
+        else:
+            sys.stdout.write(format_backlog(doc))
+            if signed and facts is None and not args.offline:
+                print("note: the forge was not read: which stories started and were delivered is unknown",
+                      file=sys.stderr)
+        return EXIT_OK
 
     if args.command == "validate":
         nodes = result.graph["nodes"]

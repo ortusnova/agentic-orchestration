@@ -77,6 +77,6 @@ def validate(root: str | Path, *, show=openspec_show, schemas: Schemas | None = 
         errors=errors, store=store, graph=graph, stories=stories,
         milestones=normalize(store.milestones) if declared else implicit(store.plan),
         milestones_declared=declared,
-        tasks={e["name"]: read_tasks(root, e["name"]) for e in store.plan["changes"]},
+        tasks={c: read_tasks(root, c) for c in store.changes},
         decisions=log, states=states,
     )
