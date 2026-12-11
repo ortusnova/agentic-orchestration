@@ -311,3 +311,105 @@ def test_a_cancelled_story_and_another_milestones_gate_are_not_waited_on(store):
     m1, m2 = ms.progress(r.milestones, r.graph, r.tasks, done=set(), dropped={"feed/b"})["milestones"]
     assert m1["waits_on"] == [] and m1["stories"] == ["work/g"]
     assert m2["waits_on"] == ["feed/c"]
+
+
+# Leading & trailing task tags, needs_breakdown, and unattached changes -------
+
+
+def test_leading_and_trailing_operator_and_metal_tags_parse_identically():
+    text = (
+        "- [ ] 1.1 [operator] Enroll the key.\n"
+        "- [ ] [operator] 1.1 Enroll the key.\n"
+        "- [ ] 1.1 Enroll the key. [operator]\n"
+        "- [ ] 1.2 [metal] Apply rules on metal.\n"
+        "- [ ] [metal] 1.2 Apply rules on metal.\n"
+        "- [ ] 1.2 Apply rules on metal. [metal]\n"
+        "- [x] [operator] Provision vault token\n"
+        "- [ ] [metal] Rack compute node\n"
+        "- [ ] 1.3. [operator] Verify DNS record.\n"
+    )
+    tasks = ms.parse_tasks(text, "ops")
+    op_variants = [(t["id"], t["number"], t["kind"], t["text"], t["done"]) for t in tasks[:3]]
+    assert op_variants == [("ops#1.1", "1.1", "operator", "Enroll the key.", False)] * 3
+
+    metal_variants = [(t["id"], t["number"], t["kind"], t["text"], t["done"]) for t in tasks[3:6]]
+    assert metal_variants == [("ops#1.2", "1.2", "metal", "Apply rules on metal.", False)] * 3
+
+    assert (tasks[6]["kind"], tasks[6]["text"], tasks[6]["done"], tasks[6]["number"]) == (
+        "operator", "Provision vault token", True, None
+    )
+    assert (tasks[7]["kind"], tasks[7]["text"], tasks[7]["done"], tasks[7]["number"]) == (
+        "metal", "Rack compute node", False, None
+    )
+    assert (tasks[8]["kind"], tasks[8]["text"], tasks[8]["number"]) == (
+        "operator", "Verify DNS record.", "1.3"
+    )
+    assert ms.task_counts(tasks) == {
+        "agent": {"done": 0, "total": 0},
+        "metal": {"done": 0, "total": 4},
+        "operator": {"done": 1, "total": 5},
+    }
+
+
+def test_milestone_with_needs_breakdown_change_never_reports_done_or_full_completion(store):
+    store.plan([("shipped", []), ("unbroken-missing", []), ("unbroken-empty", []), ("checked-only", [])])
+    store.change("shipped", breakdown(*(deliverable(f"s{i}") for i in range(10))))
+    store.change("unbroken-missing")
+    store.tasks("unbroken-missing", "- [ ] 1.1 Write service\n- [x] 1.2 Draft design\n")
+    store.change("unbroken-empty", breakdown())
+    store.tasks("unbroken-empty", "- [ ] 2.1 Implement adapter\n")
+    store.change("checked-only")
+    store.tasks("checked-only", "- [x] 1.1 Already finished by hand\n")
+    store.milestones([
+        milestone("m1", [
+            {"change": "shipped"},
+            {"change": "unbroken-missing"},
+            {"change": "checked-only"},
+        ], gate="shipped/s9"),
+        milestone("m2", [{"change": "unbroken-empty"}], ["m1"]),
+    ])
+    r = check(store)
+    assert r.errors == []
+
+    all_ten_done = {f"shipped/s{i}" for i in range(10)}
+    out = ms.progress(r.milestones, r.graph, r.tasks, done=all_ten_done)
+    m1, m2 = out["milestones"]
+
+    # m1 has 10/10 real stories delivered and its gate done, yet unbroken-missing
+    # needs breakdown -> never done: true, never 10/10 complete.
+    assert m1["needs_breakdown"] == ["unbroken-missing"]
+    assert m1["done"] is False
+    assert m1["progress"]["stories"] == {"done": 10, "total": 11}
+    assert m1["progress"]["needs_breakdown"] == {"done": 0, "total": 1}
+    assert out["next"] == "m1"
+
+    # m2 has empty deliverables: [] + unchecked task -> also needs_breakdown.
+    assert m2["needs_breakdown"] == ["unbroken-empty"]
+    assert m2["done"] is False
+    assert m2["progress"]["stories"] == {"done": 0, "total": 1}
+    assert m2["progress"]["needs_breakdown"] == {"done": 0, "total": 1}
+
+
+def test_unattached_active_changes_exclude_archive(store):
+    store.plan([("attached", []), ("planned-unattached", [])])
+    store.change("attached", breakdown(deliverable("a")))
+    store.change("planned-unattached")
+    store.change("unplanned-orphan")
+    # Create an archived change with unchecked tasks — must be ignored everywhere.
+    archived = store.root / "openspec" / "changes" / "archive" / "2026-12-01-old-work"
+    archived.mkdir(parents=True)
+    (archived / "tasks.md").write_text("- [ ] 1.1 Stale archived item\n")
+    store.milestones([milestone("m1", [{"change": "attached"}])])
+
+    r = check(store)
+    assert r.errors == []
+    assert "archive" not in r.store.changes
+    assert ms.unattached_changes(r.milestones, r.store.changes) == ["planned-unattached", "unplanned-orphan"]
+    assert ms.change_milestones(r.milestones, r.store.changes) == {
+        "attached": ["m1"],
+        "planned-unattached": [],
+        "unplanned-orphan": [],
+    }
+    # Even if a caller passes "archive" or "archive/foo" explicitly, it is excluded.
+    assert ms.unattached_changes(r.milestones, ["attached", "archive", "archive/2026-12-01-old-work"]) == []
+
