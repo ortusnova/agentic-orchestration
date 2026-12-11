@@ -386,3 +386,31 @@ func EncodeEnvelope(env StepEnvelope) (string, error) {
 	}
 	return string(b), nil
 }
+
+// CronInput returns the JSON workflow input payload attached to scheduled
+// Hatchet CronTriggers so cron runs carry the required deploy_env and
+// trigger="schedule" fields through V1StepRunData validation. Returns nil
+// when deployEnv is empty.
+func CronInput(deployEnv string, extra ...map[string]any) *string {
+	env := strings.TrimSpace(deployEnv)
+	if env == "" {
+		return nil
+	}
+	payload := map[string]any{
+		"deploy_env": env,
+		"trigger":    "schedule",
+	}
+	for _, m := range extra {
+		for k, v := range m {
+			if k != "" && k != "deploy_env" && k != "trigger" && v != nil {
+				payload[k] = v
+			}
+		}
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil
+	}
+	s := string(b)
+	return &s
+}

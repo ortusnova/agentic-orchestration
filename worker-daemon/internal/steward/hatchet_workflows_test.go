@@ -174,6 +174,10 @@ func TestWorkflowDefinitionsMetadata(t *testing.T) {
 	if len(pDef.GetCronTriggers()) != 1 || pDef.GetCronTriggers()[0] != DefaultPlannerCron {
 		t.Fatalf("planner cron triggers = %v", pDef.GetCronTriggers())
 	}
+	var pCron map[string]string
+	if err := json.Unmarshal([]byte(pDef.GetCronInput()), &pCron); err != nil || pCron["deploy_env"] != "prod" || pCron["trigger"] != "schedule" {
+		t.Fatalf("planner cron input = %q (%v), want deploy_env=prod trigger=schedule", pDef.GetCronInput(), err)
+	}
 	if len(pDef.GetTasks()) != 3 {
 		t.Fatalf("planner tasks = %d, want 3", len(pDef.GetTasks()))
 	}
@@ -190,6 +194,10 @@ func TestWorkflowDefinitionsMetadata(t *testing.T) {
 	}
 	if len(sDef.GetCronTriggers()) != 1 || sDef.GetCronTriggers()[0] != DefaultSpecCron {
 		t.Fatalf("spec cron triggers = %v", sDef.GetCronTriggers())
+	}
+	var sCron map[string]string
+	if err := json.Unmarshal([]byte(sDef.GetCronInput()), &sCron); err != nil || sCron["deploy_env"] != "prod" || sCron["trigger"] != "schedule" {
+		t.Fatalf("spec cron input = %q (%v), want deploy_env=prod trigger=schedule", sDef.GetCronInput(), err)
 	}
 	if len(sDef.GetTasks()) != 3 {
 		t.Fatalf("spec tasks = %d, want 3", len(sDef.GetTasks()))
@@ -524,6 +532,29 @@ goals:
 		t.Fatalf("unexpected spec-steward output: %+v", specReport)
 	}
 	assertZeroProtectedDiff(t, repoDir, specReport.PR.Branch, decHash, keysHash)
+
+	// 2b. Hatchet CronTriggers deliver V1StepRunData wrapping CronInput without a top-level deploy_env.
+	// Both planner-steward and spec-steward must accept their CronInput without deploy_env refusal.
+	pCronDef := PlannerWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"})
+	sCronDef := SpecWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"})
+	eng.queue <- &dispatcher.AssignedAction{
+		ActionType:        dispatcher.ActionType_START_STEP_RUN,
+		ActionId:          ActionPlannerLoadContext,
+		TaskName:          StepPlannerLoadContext,
+		TaskRunExternalId: "plan-cron-1",
+		WorkflowRunId:     "wf-plan-cron",
+		ActionPayload:     `{"input":` + pCronDef.GetCronInput() + `,"parents":{}}`,
+	}
+	_ = eng.waitEvent(t, "plan-cron-1", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+	eng.queue <- &dispatcher.AssignedAction{
+		ActionType:        dispatcher.ActionType_START_STEP_RUN,
+		ActionId:          ActionSpecInspectStore,
+		TaskName:          StepSpecInspectStore,
+		TaskRunExternalId: "spec-cron-1",
+		WorkflowRunId:     "wf-spec-cron",
+		ActionPayload:     `{"input":` + sCronDef.GetCronInput() + `,"parents":{}}`,
+	}
+	_ = eng.waitEvent(t, "spec-cron-1", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
 
 	// 3. Invalid goals.yaml must report FAILED with should_not_retry = true.
 	if err := os.WriteFile(filepath.Join(repoDir, "goals.yaml"), []byte("schema_version: 99\nnode: bad\ngoals: []\n"), 0o600); err != nil {

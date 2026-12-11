@@ -92,8 +92,12 @@ func WorkflowDefinition(cfg Config) (*v1.CreateWorkflowVersionRequest, error) {
 		return nil, err
 	}
 	var crons []string
+	var cronInput *string
 	if norm.CronTrigger != "" {
 		crons = []string{norm.CronTrigger}
+		cronInput = hatchet.CronInput(norm.DeployEnv, map[string]any{
+			"target_environment": norm.TargetEnvironment,
+		})
 	}
 	maxRuns := int32(1)
 	strategy := v1.ConcurrencyLimitStrategy_GROUP_ROUND_ROBIN
@@ -104,6 +108,7 @@ func WorkflowDefinition(cfg Config) (*v1.CreateWorkflowVersionRequest, error) {
 		Description:   "Generic release-steward workflow: batches verified signed zot image digests into fleet promotion PRs, pauses on human Flux approval, and runs OpenObserve soak watch with automated rollback PRs.",
 		EventTriggers: []string{norm.EventTrigger},
 		CronTriggers:  crons,
+		CronInput:     cronInput,
 		ConcurrencyArr: []*v1.Concurrency{
 			{
 				Expression:    concKey,

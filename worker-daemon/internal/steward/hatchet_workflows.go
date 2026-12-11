@@ -78,6 +78,7 @@ func PlannerWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionRe
 		Version:       version,
 		EventTriggers: []string{EventGoalUpdated, EventMilestoneCompleted},
 		CronTriggers:  []string{cron},
+		CronInput:     hatchet.CronInput(opts.DeployEnv),
 		ConcurrencyArr: []*v1.Concurrency{
 			{
 				Expression:    "'planner-steward'",
@@ -135,6 +136,7 @@ func SpecWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionReque
 		Version:       version,
 		EventTriggers: []string{EventPRMerged, EventReleasePromoted},
 		CronTriggers:  []string{cron},
+		CronInput:     hatchet.CronInput(opts.DeployEnv),
 		ConcurrencyArr: []*v1.Concurrency{
 			{
 				Expression:    "'spec-steward'",
