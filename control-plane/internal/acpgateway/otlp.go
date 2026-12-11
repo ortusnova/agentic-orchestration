@@ -19,16 +19,28 @@ import (
 // exported to OpenObserve via OTLP/HTTP JSON (/v1/metrics and /v1/traces).
 // Prompt text, completion text, tool inputs, and tokens are never included.
 type OTLPEvent struct {
-	Start         time.Time
-	End           time.Time
-	WorkstreamID  string
-	JobID         string
-	Attempt       uint64
-	Agent         string
-	Model         string
-	StopCause     string
-	FallbackCount int64
-	Errored       bool
+	Start                 time.Time
+	End                   time.Time
+	WorkstreamID          string
+	JobID                 string
+	Attempt               uint64
+	Agent                 string
+	Model                 string
+	BillingMode           BillingMode
+	Account               string
+	InputTokens           int64
+	OutputTokens          int64
+	CacheReadTokens       int64
+	CacheWriteTokens      int64
+	TotalTokens           int64
+	CostUSD               *float64
+	Estimated             bool
+	WindowTokens          int64
+	WindowEstimatedTokens int64
+	WindowSeconds         int64
+	StopCause             string
+	FallbackCount         int64
+	Errored               bool
 }
 
 type otlpExporter struct {
@@ -78,6 +90,10 @@ func (e *otlpExporter) emit(ev OTLPEvent) {
 	}
 	if strings.TrimSpace(ev.WorkstreamID) == "" {
 		ev.WorkstreamID = ev.JobID
+	}
+	if ev.CostUSD != nil {
+		c := *ev.CostUSD
+		ev.CostUSD = &c
 	}
 
 	e.mu.Lock()
@@ -169,6 +185,10 @@ func kvInt(k string, v int64) otlpKV {
 	return otlpKV{Key: k, Value: otlpAnyValue{IntValue: &s}}
 }
 
+func kvFloat(k string, v float64) otlpKV {
+	return otlpKV{Key: k, Value: otlpAnyValue{DoubleValue: &v}}
+}
+
 func (e *otlpExporter) resourceAttrs() []otlpKV {
 	return []otlpKV{
 		kvStr("service.name", "acp-gateway"),
@@ -177,7 +197,7 @@ func (e *otlpExporter) resourceAttrs() []otlpKV {
 }
 
 func (e *otlpExporter) eventAttrs(ev OTLPEvent) []otlpKV {
-	return []otlpKV{
+	attrs := []otlpKV{
 		kvStr("workstream.id", ev.WorkstreamID),
 		kvStr("job.id", ev.JobID),
 		kvInt("attempt", int64(ev.Attempt)), // #nosec G115 -- attempt counter is small
@@ -187,6 +207,34 @@ func (e *otlpExporter) eventAttrs(ev OTLPEvent) []otlpKV {
 		kvStr("acp.stop_cause", ev.StopCause),
 		kvInt("acp.fallback_count", ev.FallbackCount),
 	}
+	if ev.BillingMode != "" {
+		norm := ev.BillingMode.Normalize()
+		attrs = append(attrs,
+			kvStr("billing_mode", string(norm)),
+			kvStr("acp.billing_mode", string(norm)),
+		)
+	}
+	if ev.Account != "" {
+		attrs = append(attrs, kvStr("acp.account", ev.Account))
+	}
+	if ev.Estimated {
+		attrs = append(attrs, kvStr("acp.usage_estimated", "true"))
+	}
+	return attrs
+}
+
+func (ev OTLPEvent) totalTokens() int64 {
+	if ev.TotalTokens > 0 {
+		return ev.TotalTokens
+	}
+	return ev.InputTokens + ev.OutputTokens + ev.CacheReadTokens + ev.CacheWriteTokens
+}
+
+func (ev OTLPEvent) normalizedBilling() BillingMode {
+	if ev.BillingMode == "" {
+		return ""
+	}
+	return ev.BillingMode.Normalize()
 }
 
 func (e *otlpExporter) buildMetricsPayload(ev OTLPEvent) map[string]any {
@@ -228,10 +276,42 @@ func (e *otlpExporter) buildMetricsPayload(ev OTLPEvent) map[string]any {
 		}
 	}
 
+	gaugeInt := func(name, unit string, val int64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"gauge": map[string]any{
+				"dataPoints": []map[string]any{{
+					"attributes":   attrs,
+					"timeUnixNano": endNano,
+					"asInt":        strconv.FormatInt(val, 10),
+				}},
+			},
+		}
+	}
+
 	metrics := []map[string]any{
 		sumInt("acp.sessions", "1", 1),
 		sumInt("acp.fallback_count", "1", ev.FallbackCount),
 		sumDouble("acp.session.duration_ms", "ms", durMs),
+	}
+
+	total := ev.totalTokens()
+	billing := ev.normalizedBilling()
+	if !ev.Errored || total > 0 {
+		metrics = append(metrics,
+			sumInt("acp.tokens.input", "{token}", ev.InputTokens),
+			sumInt("acp.tokens.output", "{token}", ev.OutputTokens),
+			sumInt("acp.tokens.cache_read", "{token}", ev.CacheReadTokens),
+			sumInt("acp.tokens.cache_write", "{token}", ev.CacheWriteTokens),
+			sumInt("acp.tokens.total", "{token}", total),
+		)
+	}
+	if billing == BillingModeAPI && ev.CostUSD != nil {
+		metrics = append(metrics, sumDouble("egress.llm.cost.usd", "USD", *ev.CostUSD))
+	}
+	if billing == BillingModeSubscription && ev.WindowSeconds > 0 {
+		metrics = append(metrics, gaugeInt("acp.subscription.window_tokens", "{token}", ev.WindowTokens))
 	}
 
 	return map[string]any{
@@ -250,6 +330,30 @@ func (e *otlpExporter) buildTracesPayload(ev OTLPEvent) map[string]any {
 	if ev.Errored || ev.FallbackCount > 0 {
 		status = map[string]any{"code": 2, "message": ev.StopCause} // ERROR
 	}
+	attrs := e.eventAttrs(ev)
+	total := ev.totalTokens()
+	billing := ev.normalizedBilling()
+	if !ev.Errored || total > 0 {
+		attrs = append(attrs,
+			kvInt("gen_ai.usage.input_tokens", ev.InputTokens),
+			kvInt("gen_ai.usage.output_tokens", ev.OutputTokens),
+			kvInt("gen_ai.usage.cache_read_input_tokens", ev.CacheReadTokens),
+			kvInt("gen_ai.usage.cache_creation_input_tokens", ev.CacheWriteTokens),
+			kvInt("gen_ai.usage.total_tokens", total),
+		)
+	}
+	if billing == BillingModeAPI && ev.CostUSD != nil {
+		attrs = append(attrs, kvFloat("egress.llm.cost.usd", *ev.CostUSD))
+	}
+	if billing == BillingModeSubscription && ev.WindowSeconds > 0 {
+		attrs = append(attrs,
+			kvInt("acp.subscription.window_tokens", ev.WindowTokens),
+			kvInt("acp.subscription.window_seconds", ev.WindowSeconds),
+		)
+		if ev.WindowEstimatedTokens > 0 {
+			attrs = append(attrs, kvInt("acp.subscription.estimated_window_tokens", ev.WindowEstimatedTokens))
+		}
+	}
 	span := map[string]any{
 		"traceId":           randomHex(16),
 		"spanId":            randomHex(8),
@@ -257,7 +361,7 @@ func (e *otlpExporter) buildTracesPayload(ev OTLPEvent) map[string]any {
 		"kind":              2, // SPAN_KIND_SERVER
 		"startTimeUnixNano": strconv.FormatInt(ev.Start.UnixNano(), 10),
 		"endTimeUnixNano":   strconv.FormatInt(ev.End.UnixNano(), 10),
-		"attributes":        e.eventAttrs(ev),
+		"attributes":        attrs,
 		"status":            status,
 	}
 	return map[string]any{

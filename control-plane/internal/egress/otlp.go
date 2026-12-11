@@ -27,7 +27,7 @@ type otlpEvent struct {
 	Model      string
 	StatusCode int
 	Usage      UsageTokens
-	CostUSD    float64
+	CostUSD    *float64
 	StopReason string // non-empty on quota_exceeded / runaway_loop breach
 
 	// Channel is the meter that answered: empty for the TLS-MITM path, and
@@ -51,10 +51,16 @@ type otlpEvent struct {
 	Protocol     GatewayProtocol
 	AuthMode     string
 	Billing      GatewayBillingMode
+	Account      string
 	FailureClass string
 	// Estimated: the metered usage is the gateway's conservative estimate,
 	// because the serving backend does not report usage.
 	Estimated bool
+	// WindowTokens, WindowEstimatedTokens and WindowSeconds carry rolling
+	// window state for subscription-billed providers.
+	WindowTokens          int64
+	WindowEstimatedTokens int64
+	WindowSeconds         int64
 }
 
 // responseModel is the resolved upstream model a gen_ai.response.model
@@ -112,6 +118,7 @@ func (e *otlpExporter) emit(ev otlpEvent) {
 	if e == nil {
 		return
 	}
+	ev.CostUSD = cloneFloat64Ptr(ev.CostUSD)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -237,7 +244,14 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 		attrs = append(attrs, kvStr("llm.gateway.auth_mode", ev.AuthMode))
 	}
 	if ev.Billing != "" {
-		attrs = append(attrs, kvStr("llm.gateway.billing_mode", string(ev.Billing)))
+		norm := ev.Billing.Normalize()
+		attrs = append(attrs,
+			kvStr("billing_mode", string(norm)),
+			kvStr("llm.gateway.billing_mode", string(norm)),
+		)
+	}
+	if ev.Account != "" {
+		attrs = append(attrs, kvStr("llm.account", ev.Account))
 	}
 	if ev.FailureClass != "" {
 		attrs = append(attrs, kvStr("llm.gateway.failure_class", ev.FailureClass))
@@ -292,6 +306,20 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 		}
 	}
 
+	gaugeInt := func(name, unit string, val int64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"gauge": map[string]any{
+				"dataPoints": []map[string]any{{
+					"attributes":   attrs,
+					"timeUnixNano": endNano,
+					"asInt":        strconv.FormatInt(val, 10),
+				}},
+			},
+		}
+	}
+
 	var metrics []map[string]any
 	if ev.Channel == GatewayChannel {
 		metrics = append(metrics, map[string]any{
@@ -312,11 +340,23 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 	if ev.StopReason != "" {
 		metrics = append(metrics, sumInt("egress.quota.breaches", "1", 1))
 	} else {
+		billing := BillingAPI
+		if ev.Billing != "" {
+			billing = ev.Billing.Normalize()
+		}
 		metrics = append(metrics,
 			sumInt("egress.llm.tokens.input", "{token}", ev.Usage.InputTokens+ev.Usage.CacheReadTokens+ev.Usage.CacheWriteTokens),
 			sumInt("egress.llm.tokens.output", "{token}", ev.Usage.OutputTokens),
-			sumDouble("egress.llm.cost.usd", "USD", ev.CostUSD),
+			sumInt("egress.llm.tokens.cache_read", "{token}", ev.Usage.CacheReadTokens),
+			sumInt("egress.llm.tokens.cache_write", "{token}", ev.Usage.CacheWriteTokens),
+			sumInt("egress.llm.tokens.total", "{token}", ev.Usage.Total()),
 		)
+		if billing == BillingAPI && ev.CostUSD != nil {
+			metrics = append(metrics, sumDouble("egress.llm.cost.usd", "USD", *ev.CostUSD))
+		}
+		if billing == BillingSubscription && ev.WindowSeconds > 0 {
+			metrics = append(metrics, gaugeInt("egress.llm.subscription.window_tokens", "{token}", ev.WindowTokens))
+		}
 		// The warning metric of a backend that reports no usage: its tokens
 		// are this gate's conservative estimate, so the series is visible to
 		// whoever watches the billing.
@@ -344,8 +384,24 @@ func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
 		kvInt("gen_ai.usage.output_tokens", ev.Usage.OutputTokens),
 		kvInt("gen_ai.usage.cache_read_input_tokens", ev.Usage.CacheReadTokens),
 		kvInt("gen_ai.usage.cache_creation_input_tokens", ev.Usage.CacheWriteTokens),
-		kvFloat("egress.llm.cost.usd", ev.CostUSD),
+		kvInt("gen_ai.usage.total_tokens", ev.Usage.Total()),
 	)
+	billing := BillingAPI
+	if ev.Billing != "" {
+		billing = ev.Billing.Normalize()
+	}
+	if ev.StopReason == "" && billing == BillingAPI && ev.CostUSD != nil {
+		attrs = append(attrs, kvFloat("egress.llm.cost.usd", *ev.CostUSD))
+	}
+	if billing == BillingSubscription && ev.WindowSeconds > 0 {
+		attrs = append(attrs,
+			kvInt("llm.subscription.window_tokens", ev.WindowTokens),
+			kvInt("llm.subscription.window_seconds", ev.WindowSeconds),
+		)
+		if ev.WindowEstimatedTokens > 0 {
+			attrs = append(attrs, kvInt("llm.subscription.estimated_window_tokens", ev.WindowEstimatedTokens))
+		}
+	}
 	status := map[string]any{"code": 1} // OK
 	if ev.StopReason != "" || ev.StatusCode >= 400 {
 		status = map[string]any{"code": 2, "message": ev.StopReason} // ERROR

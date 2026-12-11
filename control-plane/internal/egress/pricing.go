@@ -7,12 +7,14 @@ import (
 	"strings"
 )
 
-// ModelPrice holds per-million-token USD rates for one model family.
+// ModelPrice holds per-million-token USD rates and optional billing_mode for
+// one model family.
 type ModelPrice struct {
-	InputPerMTok      float64 `json:"input_per_mtok"`
-	OutputPerMTok     float64 `json:"output_per_mtok"`
-	CacheReadPerMTok  float64 `json:"cache_read_per_mtok"`
-	CacheWritePerMTok float64 `json:"cache_write_per_mtok"`
+	BillingMode       GatewayBillingMode `json:"billing_mode,omitempty"`
+	InputPerMTok      float64            `json:"input_per_mtok"`
+	OutputPerMTok     float64            `json:"output_per_mtok"`
+	CacheReadPerMTok  float64            `json:"cache_read_per_mtok"`
+	CacheWritePerMTok float64            `json:"cache_write_per_mtok"`
 }
 
 // PricingConfig is a versioned table of per-model USD token pricing.
@@ -83,8 +85,25 @@ func LoadPricing(path string) (*PricingConfig, error) {
 	if cfg.Version == "" {
 		cfg.Version = "custom"
 	}
+	if cfg.Default.BillingMode != "" {
+		norm, ok := ParseBillingMode(string(cfg.Default.BillingMode))
+		if !ok {
+			return nil, fmt.Errorf("llm pricing file %s: default has unknown billing_mode %q", path, cfg.Default.BillingMode)
+		}
+		cfg.Default.BillingMode = norm
+	}
 	if cfg.Models == nil {
 		cfg.Models = map[string]ModelPrice{}
+	}
+	for name, mp := range cfg.Models {
+		if mp.BillingMode != "" {
+			norm, ok := ParseBillingMode(string(mp.BillingMode))
+			if !ok {
+				return nil, fmt.Errorf("llm pricing file %s: model %q has unknown billing_mode %q", path, name, mp.BillingMode)
+			}
+			mp.BillingMode = norm
+			cfg.Models[name] = mp
+		}
 	}
 	return &cfg, nil
 }
@@ -116,6 +135,21 @@ func (p *PricingConfig) RateFor(model string) ModelPrice {
 	return p.Default
 }
 
+// EffectiveBillingMode resolves the canonical billing mode for a request:
+// an explicitly declared mode wins (normalized so legacy "metered" becomes
+// "api"), otherwise the model's pricing table billing_mode applies, falling
+// back to BillingAPI.
+func (p *PricingConfig) EffectiveBillingMode(declared GatewayBillingMode, model string) GatewayBillingMode {
+	if strings.TrimSpace(string(declared)) != "" {
+		return declared.Normalize()
+	}
+	r := p.RateFor(model)
+	if strings.TrimSpace(string(r.BillingMode)) != "" {
+		return r.BillingMode.Normalize()
+	}
+	return BillingAPI
+}
+
 // CostUSD computes USD cost for u using model (or u.Model if model is empty).
 func (p *PricingConfig) CostUSD(model string, u UsageTokens) float64 {
 	if model == "" {
@@ -127,4 +161,18 @@ func (p *PricingConfig) CostUSD(model string, u UsageTokens) float64 {
 		float64(u.OutputTokens)*r.OutputPerMTok +
 		float64(u.CacheReadTokens)*r.CacheReadPerMTok +
 		float64(u.CacheWriteTokens)*r.CacheWritePerMTok) / perMTok
+}
+
+// CostUSDForBilling returns a non-nil pointer to the computed USD cost when
+// the effective billing mode is BillingAPI, and nil for subscription or local
+// providers (never emitting a fake $0.0000).
+func (p *PricingConfig) CostUSDForBilling(mode GatewayBillingMode, model string, u UsageTokens) *float64 {
+	if model == "" {
+		model = u.Model
+	}
+	if p.EffectiveBillingMode(mode, model) != BillingAPI {
+		return nil
+	}
+	c := p.CostUSD(model, u)
+	return &c
 }

@@ -15,6 +15,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+)
+
+// BillingMode names how an ACP agent or policy's usage is billed: "api"
+// (accepting legacy "metered" normalized to "api"), "subscription", or "local".
+type BillingMode = egress.GatewayBillingMode
+
+const (
+	BillingModeAPI          = egress.BillingAPI
+	BillingModeSubscription = egress.BillingSubscription
+	BillingModeLocal        = egress.BillingLocal
+	BillingModeMetered      = egress.BillingMetered
 )
 
 const (
@@ -56,26 +69,35 @@ var (
 
 // AgentConfig is one declared ACP agent runtime entry in acp-gateway.json.
 type AgentConfig struct {
-	Name           string
-	Driver         string
-	Binary         string
-	AppDataDir     string
-	GeminiDir      string
-	HomeDir        string
-	Sandbox        bool
-	ExtraArgs      []string
-	Env            map[string]string
-	RequestTimeout time.Duration
-	PromptTimeout  time.Duration
-	StopGrace      time.Duration
+	Name                  string
+	Driver                string
+	Binary                string
+	AppDataDir            string
+	GeminiDir             string
+	HomeDir               string
+	Sandbox               bool
+	ExtraArgs             []string
+	Env                   map[string]string
+	RequestTimeout        time.Duration
+	PromptTimeout         time.Duration
+	StopGrace             time.Duration
+	BillingMode           BillingMode
+	SubscriptionWindow    time.Duration
+	EstimatedWindowTokens int64
+	Account               string
 }
 
 // PolicyTarget is the resolved logical policy target.
 type PolicyTarget struct {
-	Name            string `json:"name"`
-	Agent           string `json:"agent"`
-	Model           string `json:"model"`
-	FallbackHarness string `json:"fallback_harness"`
+	Name                      string        `json:"name"`
+	Agent                     string        `json:"agent"`
+	Model                     string        `json:"model"`
+	FallbackHarness           string        `json:"fallback_harness"`
+	BillingMode               BillingMode   `json:"billing_mode,omitempty"`
+	SubscriptionWindow        time.Duration `json:"-"`
+	SubscriptionWindowSeconds int64         `json:"subscription_window_seconds,omitempty"`
+	EstimatedWindowTokens     int64         `json:"estimated_window_tokens,omitempty"`
+	Account                   string        `json:"account,omitempty"`
 }
 
 // RuleMatch specifies optional predicates for a declarative routing rule.
@@ -92,12 +114,16 @@ type RuleMatch struct {
 // PolicyRule maps matching session attributes to a logical policy or explicit
 // {agent, model, fallback_harness} override.
 type PolicyRule struct {
-	Name            string
-	Match           RuleMatch
-	Policy          string
-	Agent           string
-	Model           string
-	FallbackHarness string
+	Name                  string
+	Match                 RuleMatch
+	Policy                string
+	Agent                 string
+	Model                 string
+	FallbackHarness       string
+	BillingMode           BillingMode
+	SubscriptionWindow    time.Duration
+	EstimatedWindowTokens int64
+	Account               string
 }
 
 // BreakerPolicy configures central circuit-breaker cooldown durations.
@@ -131,42 +157,58 @@ type SessionContext struct {
 
 // ResolvedPolicy is the effective routing decision for one ACP session.
 type ResolvedPolicy struct {
-	PolicyName      string
-	RuleName        string
-	AgentName       string
-	Agent           AgentConfig
-	Model           string
-	FallbackHarness string
+	PolicyName            string
+	RuleName              string
+	AgentName             string
+	Agent                 AgentConfig
+	Model                 string
+	FallbackHarness       string
+	BillingMode           BillingMode
+	SubscriptionWindow    time.Duration
+	EstimatedWindowTokens int64
+	Account               string
 }
 
 // rawPolicyFile defines the strict JSON schema of acp-gateway.json.
 type rawPolicyFile struct {
 	DefaultPolicy string `json:"default_policy"`
 	Agents        map[string]struct {
-		Driver         string            `json:"driver"`
-		Binary         string            `json:"binary"`
-		AppDataDir     string            `json:"app_data_dir"`
-		GeminiDir      string            `json:"gemini_dir"`
-		HomeDir        string            `json:"home_dir"`
-		Sandbox        bool              `json:"sandbox"`
-		ExtraArgs      []string          `json:"extra_args"`
-		Env            map[string]string `json:"env"`
-		RequestTimeout string            `json:"request_timeout"`
-		PromptTimeout  string            `json:"prompt_timeout"`
-		StopGrace      string            `json:"stop_grace"`
+		Driver                string            `json:"driver"`
+		Binary                string            `json:"binary"`
+		AppDataDir            string            `json:"app_data_dir"`
+		GeminiDir             string            `json:"gemini_dir"`
+		HomeDir               string            `json:"home_dir"`
+		Sandbox               bool              `json:"sandbox"`
+		ExtraArgs             []string          `json:"extra_args"`
+		Env                   map[string]string `json:"env"`
+		RequestTimeout        string            `json:"request_timeout"`
+		PromptTimeout         string            `json:"prompt_timeout"`
+		StopGrace             string            `json:"stop_grace"`
+		BillingMode           string            `json:"billing_mode"`
+		SubscriptionWindow    string            `json:"subscription_window"`
+		EstimatedWindowTokens int64             `json:"estimated_window_tokens"`
+		Account               string            `json:"account"`
 	} `json:"agents"`
 	Policies map[string]struct {
-		Agent           string `json:"agent"`
-		Model           string `json:"model"`
-		FallbackHarness string `json:"fallback_harness"`
+		Agent                 string `json:"agent"`
+		Model                 string `json:"model"`
+		FallbackHarness       string `json:"fallback_harness"`
+		BillingMode           string `json:"billing_mode"`
+		SubscriptionWindow    string `json:"subscription_window"`
+		EstimatedWindowTokens int64  `json:"estimated_window_tokens"`
+		Account               string `json:"account"`
 	} `json:"policies"`
 	Rules []struct {
-		Name            string    `json:"name"`
-		Match           RuleMatch `json:"match"`
-		Policy          string    `json:"policy"`
-		Agent           string    `json:"agent"`
-		Model           string    `json:"model"`
-		FallbackHarness string    `json:"fallback_harness"`
+		Name                  string    `json:"name"`
+		Match                 RuleMatch `json:"match"`
+		Policy                string    `json:"policy"`
+		Agent                 string    `json:"agent"`
+		Model                 string    `json:"model"`
+		FallbackHarness       string    `json:"fallback_harness"`
+		BillingMode           string    `json:"billing_mode"`
+		SubscriptionWindow    string    `json:"subscription_window"`
+		EstimatedWindowTokens int64     `json:"estimated_window_tokens"`
+		Account               string    `json:"account"`
 	} `json:"rules"`
 	Egress *struct {
 		AllowedHosts []string `json:"allowed_hosts"`
@@ -270,19 +312,42 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 				cleanEnv[k] = v
 			}
 		}
+		defaultBilling := BillingModeAPI
+		if driverName == DriverNameAgy {
+			defaultBilling = BillingModeSubscription
+		}
+		billingMode, err := parseOptionalBillingMode("agent "+name+" billing_mode", a.BillingMode, defaultBilling)
+		if err != nil {
+			return nil, err
+		}
+		subWindow, err := parseOptionalPositiveDuration("agent "+name+" subscription_window", a.SubscriptionWindow)
+		if err != nil {
+			return nil, err
+		}
+		if a.EstimatedWindowTokens < 0 {
+			return nil, fmt.Errorf("acp-gateway config: agent %q estimated_window_tokens %d must be non-negative", name, a.EstimatedWindowTokens)
+		}
+		acct, err := egress.ValidateAccountLabel(a.Account)
+		if err != nil {
+			return nil, fmt.Errorf("acp-gateway config: agent %q %w", name, err)
+		}
 		cfg := AgentConfig{
-			Name:           name,
-			Driver:         driverName,
-			Binary:         strings.TrimSpace(a.Binary),
-			AppDataDir:     strings.TrimSpace(a.AppDataDir),
-			GeminiDir:      strings.TrimSpace(a.GeminiDir),
-			HomeDir:        strings.TrimSpace(a.HomeDir),
-			Sandbox:        a.Sandbox,
-			ExtraArgs:      slices.Clone(a.ExtraArgs),
-			Env:            cleanEnv,
-			RequestTimeout: reqTimeout,
-			PromptTimeout:  promptTimeout,
-			StopGrace:      stopGrace,
+			Name:                  name,
+			Driver:                driverName,
+			Binary:                strings.TrimSpace(a.Binary),
+			AppDataDir:            strings.TrimSpace(a.AppDataDir),
+			GeminiDir:             strings.TrimSpace(a.GeminiDir),
+			HomeDir:               strings.TrimSpace(a.HomeDir),
+			Sandbox:               a.Sandbox,
+			ExtraArgs:             slices.Clone(a.ExtraArgs),
+			Env:                   cleanEnv,
+			RequestTimeout:        reqTimeout,
+			PromptTimeout:         promptTimeout,
+			StopGrace:             stopGrace,
+			BillingMode:           billingMode,
+			SubscriptionWindow:    subWindow,
+			EstimatedWindowTokens: a.EstimatedWindowTokens,
+			Account:               acct,
 		}
 		if err := drv.ValidateAgent(cfg); err != nil {
 			return nil, fmt.Errorf("acp-gateway config: %w", err)
@@ -298,7 +363,8 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if agentName == "" {
 			return nil, fmt.Errorf("acp-gateway config: policy %q has empty agent", name)
 		}
-		if _, ok := pol.Agents[agentName]; !ok {
+		agentCfg, ok := pol.Agents[agentName]
+		if !ok {
 			return nil, fmt.Errorf("acp-gateway config: policy %q references undefined agent %q", name, agentName)
 		}
 		model := strings.TrimSpace(p.Model)
@@ -312,11 +378,41 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if !policyNameRe.MatchString(fb) {
 			return nil, fmt.Errorf("acp-gateway config: policy %q has invalid fallback_harness %q", name, fb)
 		}
+		billingMode, err := parseOptionalBillingMode("policy "+name+" billing_mode", p.BillingMode, agentCfg.BillingMode)
+		if err != nil {
+			return nil, err
+		}
+		subWindow, err := parseOptionalPositiveDuration("policy "+name+" subscription_window", p.SubscriptionWindow)
+		if err != nil {
+			return nil, err
+		}
+		if subWindow == 0 {
+			subWindow = agentCfg.SubscriptionWindow
+		}
+		if p.EstimatedWindowTokens < 0 {
+			return nil, fmt.Errorf("acp-gateway config: policy %q estimated_window_tokens %d must be non-negative", name, p.EstimatedWindowTokens)
+		}
+		estTokens := p.EstimatedWindowTokens
+		if estTokens == 0 {
+			estTokens = agentCfg.EstimatedWindowTokens
+		}
+		acct, err := egress.ValidateAccountLabel(p.Account)
+		if err != nil {
+			return nil, fmt.Errorf("acp-gateway config: policy %q %w", name, err)
+		}
+		if acct == "" {
+			acct = agentCfg.Account
+		}
 		pol.Policies[name] = PolicyTarget{
-			Name:            name,
-			Agent:           agentName,
-			Model:           model,
-			FallbackHarness: fb,
+			Name:                      name,
+			Agent:                     agentName,
+			Model:                     model,
+			FallbackHarness:           fb,
+			BillingMode:               billingMode,
+			SubscriptionWindow:        subWindow,
+			SubscriptionWindowSeconds: int64(subWindow / time.Second),
+			EstimatedWindowTokens:     estTokens,
+			Account:                   acct,
 		}
 	}
 
@@ -335,13 +431,32 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if r.Match == (RuleMatch{}) {
 			return nil, fmt.Errorf("acp-gateway config: rule %d has empty match predicates", i+1)
 		}
+		ruleBilling, err := parseOptionalBillingMode(fmt.Sprintf("rule %d billing_mode", i+1), r.BillingMode, "")
+		if err != nil {
+			return nil, err
+		}
+		ruleWindow, err := parseOptionalPositiveDuration(fmt.Sprintf("rule %d subscription_window", i+1), r.SubscriptionWindow)
+		if err != nil {
+			return nil, err
+		}
+		if r.EstimatedWindowTokens < 0 {
+			return nil, fmt.Errorf("acp-gateway config: rule %d estimated_window_tokens %d must be non-negative", i+1, r.EstimatedWindowTokens)
+		}
+		ruleAcct, err := egress.ValidateAccountLabel(r.Account)
+		if err != nil {
+			return nil, fmt.Errorf("acp-gateway config: rule %d %w", i+1, err)
+		}
 		rule := PolicyRule{
-			Name:            strings.TrimSpace(r.Name),
-			Match:           r.Match,
-			Policy:          strings.TrimSpace(r.Policy),
-			Agent:           strings.TrimSpace(r.Agent),
-			Model:           strings.TrimSpace(r.Model),
-			FallbackHarness: strings.TrimSpace(r.FallbackHarness),
+			Name:                  strings.TrimSpace(r.Name),
+			Match:                 r.Match,
+			Policy:                strings.TrimSpace(r.Policy),
+			Agent:                 strings.TrimSpace(r.Agent),
+			Model:                 strings.TrimSpace(r.Model),
+			FallbackHarness:       strings.TrimSpace(r.FallbackHarness),
+			BillingMode:           ruleBilling,
+			SubscriptionWindow:    ruleWindow,
+			EstimatedWindowTokens: r.EstimatedWindowTokens,
+			Account:               ruleAcct,
 		}
 		var base PolicyTarget
 		if rule.Policy != "" {
@@ -469,13 +584,65 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 		if fb == "" {
 			fb = DefaultFallbackHarness
 		}
+		agentCfg := p.Agents[agentName]
+		agentSwitched := r.Agent != "" && r.Agent != target.Agent
+		var billingMode BillingMode
+		var subWindow time.Duration
+		var estTokens int64
+		var acct string
+		if agentSwitched {
+			billingMode = agentCfg.BillingMode
+			subWindow = agentCfg.SubscriptionWindow
+			estTokens = agentCfg.EstimatedWindowTokens
+			acct = agentCfg.Account
+		} else {
+			billingMode = target.BillingMode
+			if billingMode == "" {
+				billingMode = agentCfg.BillingMode
+			}
+			subWindow = target.SubscriptionWindow
+			if subWindow == 0 {
+				subWindow = agentCfg.SubscriptionWindow
+			}
+			estTokens = target.EstimatedWindowTokens
+			if estTokens == 0 {
+				estTokens = agentCfg.EstimatedWindowTokens
+			}
+			acct = target.Account
+			if acct == "" {
+				acct = agentCfg.Account
+			}
+		}
+		if r.BillingMode != "" {
+			billingMode = r.BillingMode
+		}
+		if billingMode == "" {
+			if agentCfg.Driver == DriverNameAgy {
+				billingMode = BillingModeSubscription
+			} else {
+				billingMode = BillingModeAPI
+			}
+		}
+		if r.SubscriptionWindow > 0 {
+			subWindow = r.SubscriptionWindow
+		}
+		if r.EstimatedWindowTokens > 0 {
+			estTokens = r.EstimatedWindowTokens
+		}
+		if r.Account != "" {
+			acct = r.Account
+		}
 		return ResolvedPolicy{
-			PolicyName:      r.Policy,
-			RuleName:        r.Name,
-			AgentName:       agentName,
-			Agent:           p.Agents[agentName],
-			Model:           model,
-			FallbackHarness: fb,
+			PolicyName:            r.Policy,
+			RuleName:              r.Name,
+			AgentName:             agentName,
+			Agent:                 agentCfg,
+			Model:                 model,
+			FallbackHarness:       fb,
+			BillingMode:           billingMode,
+			SubscriptionWindow:    subWindow,
+			EstimatedWindowTokens: estTokens,
+			Account:               acct,
 		}, nil
 	}
 
@@ -491,12 +658,40 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 	if !ok {
 		return ResolvedPolicy{}, fmt.Errorf("acp-gateway: unknown policy %q", name)
 	}
+	agentCfg := p.Agents[target.Agent]
+	billingMode := target.BillingMode
+	if billingMode == "" {
+		billingMode = agentCfg.BillingMode
+	}
+	if billingMode == "" {
+		if agentCfg.Driver == DriverNameAgy {
+			billingMode = BillingModeSubscription
+		} else {
+			billingMode = BillingModeAPI
+		}
+	}
+	subWindow := target.SubscriptionWindow
+	if subWindow == 0 {
+		subWindow = agentCfg.SubscriptionWindow
+	}
+	estTokens := target.EstimatedWindowTokens
+	if estTokens == 0 {
+		estTokens = agentCfg.EstimatedWindowTokens
+	}
+	acct := target.Account
+	if acct == "" {
+		acct = agentCfg.Account
+	}
 	return ResolvedPolicy{
-		PolicyName:      target.Name,
-		AgentName:       target.Agent,
-		Agent:           p.Agents[target.Agent],
-		Model:           target.Model,
-		FallbackHarness: target.FallbackHarness,
+		PolicyName:            target.Name,
+		AgentName:             target.Agent,
+		Agent:                 agentCfg,
+		Model:                 target.Model,
+		FallbackHarness:       target.FallbackHarness,
+		BillingMode:           billingMode,
+		SubscriptionWindow:    subWindow,
+		EstimatedWindowTokens: estTokens,
+		Account:               acct,
 	}, nil
 }
 
@@ -630,6 +825,30 @@ func parseOptionalDuration(field, raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("acp-gateway config: %s %q is not a valid non-negative duration", field, raw)
 	}
 	return d, nil
+}
+
+func parseOptionalPositiveDuration(field, raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("acp-gateway config: %s %q must be a positive duration", field, raw)
+	}
+	return d, nil
+}
+
+func parseOptionalBillingMode(field, raw string, fallback BillingMode) (BillingMode, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback, nil
+	}
+	mode, ok := egress.ParseBillingMode(trimmed)
+	if !ok {
+		return "", fmt.Errorf("acp-gateway config: %s %q is invalid: want one of %q, %q or %q", field, raw, BillingModeAPI, BillingModeLocal, BillingModeSubscription)
+	}
+	return mode, nil
 }
 
 func rejectDuplicatePolicyKeys(raw []byte) error {

@@ -137,8 +137,8 @@ func TestGatewayConfigProtocolCapabilitiesBilling(t *testing.T) {
 	}`)
 	cloud, _ := cfg.Lookup("cloud")
 	if cloud.Protocol != GatewayProtocolOpenAIChat || cloud.TransportKind != GatewayTransportKindNono ||
-		cloud.BillingMode != BillingMetered || cloud.Auth() != GatewayTransportKindNono {
-		t.Fatalf("a Story 2 backend = %+v, want openai-chat/nono/metered", cloud)
+		cloud.BillingMode != BillingAPI || cloud.Auth() != GatewayTransportKindNono {
+		t.Fatalf("a Story 2 backend = %+v, want openai-chat/nono/api", cloud)
 	}
 	if got := cloud.Capabilities(); got != driverDefaultCapabilities() {
 		t.Fatalf("a Story 2 backend's capabilities = %+v, want the full driver profile", got)

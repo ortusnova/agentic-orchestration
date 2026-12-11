@@ -405,6 +405,7 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 	// Fail closed on any undeclared alias or raw upstream model ID BEFORE
 	// dialing nono, when the gateway's aliases are configured; a declared
 	// alias's model is rewritten to its first target's upstream model ID.
+	var resolvedBackend *GatewayBackend
 	if g.cfg.LLMGateway != nil && isGatewayModelRequest(r, bodyBytes) {
 		alias, target, ok := g.gatewayRefusal(w, r, reqModel)
 		if !ok {
@@ -430,8 +431,14 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 			return
 		}
 		preparedBody = rewritten
-		if target != nil && target.Model != "" {
-			reqModel = target.Model
+		if target != nil {
+			if target.Model != "" {
+				reqModel = target.Model
+			}
+			if be, ok := g.cfg.LLMGateway.Lookup(target.Backend); ok {
+				beCopy := be
+				resolvedBackend = &beCopy
+			}
 		}
 		reqHash = hashPromptRequest(r.Method, r.URL.Path, rewritten)
 	}
@@ -439,15 +446,17 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 	// Fail-closed quota & runaway watchdog check BEFORE dialing nono.
 	if breach := g.meter.store.checkAndTrack(grant, reqHash); breach != nil {
 		end := time.Now().UTC()
-		g.log.Warn("egress llm blocked",
-			append(attrs,
-				slog.String("stop_reason", breach.StopReason),
-				slog.String("scope", breach.Scope),
-				slog.Float64("spend_usd", breach.SpendUSD),
-				slog.Float64("limit_usd", breach.LimitUSD),
-				slog.Int64("total_tokens", breach.TotalTokens),
-				slog.Int64("limit_tokens", breach.LimitTokens),
-			)...)
+		breachAttrs := append(attrs,
+			slog.String("stop_reason", breach.StopReason),
+			slog.String("scope", breach.Scope),
+			slog.Float64("limit_usd", breach.LimitUSD),
+			slog.Int64("total_tokens", breach.TotalTokens),
+			slog.Int64("limit_tokens", breach.LimitTokens),
+		)
+		if breach.SpendUSD != nil {
+			breachAttrs = append(breachAttrs, slog.Float64("spend_usd", *breach.SpendUSD))
+		}
+		g.log.Warn("egress llm blocked", breachAttrs...)
 		g.meter.otlp.emit(otlpEvent{
 			Start:      start,
 			End:        end,
@@ -555,16 +564,44 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		model = reqModel
 	}
 	parsed.usage.Model = model
-	costUSD := g.meter.pricing.CostUSD(model, parsed.usage)
+
+	var (
+		declaredMode          GatewayBillingMode
+		provider              = system
+		account               string
+		subWindow             time.Duration
+		estimatedWindowTokens int64
+	)
+	if resolvedBackend != nil {
+		declaredMode = resolvedBackend.BillingMode
+		provider = resolvedBackend.Name
+		account = resolvedBackend.Account
+		subWindow = resolvedBackend.SubscriptionWindow
+		estimatedWindowTokens = resolvedBackend.EstimatedWindowTokens
+	}
+	billingMode := g.meter.pricing.EffectiveBillingMode(declaredMode, model)
+	costUSD := g.meter.pricing.CostUSDForBilling(billingMode, model, parsed.usage)
 
 	var errHash string
 	if resp.StatusCode >= 400 {
 		errHash = hashErrorSignature(resp.StatusCode, parsed.errSnippet)
 	}
-	g.meter.store.recordResponse(grant, parsed.usage, costUSD, resp.StatusCode, errHash)
+	winSnap := g.meter.store.recordResponse(responseRecord{
+		Grant:                 grant,
+		Usage:                 parsed.usage,
+		CostUSD:               costUSD,
+		BillingMode:           billingMode,
+		Provider:              provider,
+		Account:               account,
+		Model:                 model,
+		SubscriptionWindow:    subWindow,
+		EstimatedWindowTokens: estimatedWindowTokens,
+		StatusCode:            resp.StatusCode,
+		ErrHash:               errHash,
+	})
 
 	end := time.Now().UTC()
-	g.meter.otlp.emit(otlpEvent{
+	ev := otlpEvent{
 		Start:      start,
 		End:        end,
 		JobID:      grant.Job,
@@ -572,23 +609,37 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		Attempt:    grant.Attempt,
 		System:     system,
 		Model:      model,
+		Billing:    billingMode,
+		Account:    account,
 		StatusCode: resp.StatusCode,
 		Usage:      parsed.usage,
 		CostUSD:    costUSD,
-	})
+	}
+	if winSnap != nil {
+		ev.WindowTokens = winSnap.TotalTokens
+		ev.WindowEstimatedTokens = winSnap.EstimatedWindowTokens
+		ev.WindowSeconds = winSnap.WindowSeconds
+	}
+	g.meter.otlp.emit(ev)
 
-	g.log.Info("egress llm request",
-		append(attrs,
-			slog.String("method", r.Method),
-			slog.String("path", r.URL.Path),
-			slog.Int("status", resp.StatusCode),
-			slog.String("model", model),
-			slog.Int64("input_tokens", parsed.usage.InputTokens),
-			slog.Int64("output_tokens", parsed.usage.OutputTokens),
-			slog.Int64("cache_read_tokens", parsed.usage.CacheReadTokens),
-			slog.Int64("cache_write_tokens", parsed.usage.CacheWriteTokens),
-			slog.Float64("cost_usd", costUSD),
-		)...)
+	logAttrs := append(attrs,
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.Path),
+		slog.Int("status", resp.StatusCode),
+		slog.String("model", model),
+		slog.String("billing_mode", string(billingMode)),
+		slog.Int64("input_tokens", parsed.usage.InputTokens),
+		slog.Int64("output_tokens", parsed.usage.OutputTokens),
+		slog.Int64("cache_read_tokens", parsed.usage.CacheReadTokens),
+		slog.Int64("cache_write_tokens", parsed.usage.CacheWriteTokens),
+	)
+	if account != "" {
+		logAttrs = append(logAttrs, slog.String("account", account))
+	}
+	if costUSD != nil {
+		logAttrs = append(logAttrs, slog.Float64("cost_usd", *costUSD))
+	}
+	g.log.Info("egress llm request", logAttrs...)
 }
 
 // gatewayModelEndpoints are the request paths that name a model the gateway
@@ -705,10 +756,12 @@ func writeBreachResponse(w http.ResponseWriter, b *Breach) {
 		"subject_id":    b.SubjectID,
 		"job":           b.Job,
 		"workstream_id": b.WorkstreamID,
-		"spend_usd":     b.SpendUSD,
 		"limit_usd":     b.LimitUSD,
 		"total_tokens":  b.TotalTokens,
 		"limit_tokens":  b.LimitTokens,
+	}
+	if b.SpendUSD != nil {
+		payload["spend_usd"] = *b.SpendUSD
 	}
 	_ = json.NewEncoder(w).Encode(payload)
 }
