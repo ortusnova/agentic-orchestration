@@ -8,7 +8,6 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +26,14 @@ const (
 	UsagePath = "/v1/usage"
 	// BudgetOverridePath accepts authenticated operator budget grants & runaway resets.
 	BudgetOverridePath = "/v1/budget-override"
+
+	// DefaultSubscriptionWindow is the fallback rolling token window duration
+	// used when a subscription-billed provider omits subscription_window.
+	DefaultSubscriptionWindow = 5 * time.Hour
+
+	// DefaultAccountLabel is the default non-secret account label used in
+	// per-(provider, account, model) rolling windows when account is omitted.
+	DefaultAccountLabel = "default"
 )
 
 // QuotaLimits configures per-job/workstream ceilings and runaway detection.
@@ -43,29 +50,261 @@ type QuotaLimits struct {
 }
 
 // SubjectUsage records cumulative usage, overrides, and stop status for one
-// job or one workstream.
+// job or one workstream. CostUSD is non-nil only when API-billed usage has
+// been recorded; subscription and local providers omit/null CostUSD.
 type SubjectUsage struct {
-	ID               string    `json:"id"`
-	Scope            string    `json:"scope"` // "job" or "workstream"
-	WorkstreamID     string    `json:"workstream_id,omitempty"`
-	InputTokens      int64     `json:"input_tokens"`
-	OutputTokens     int64     `json:"output_tokens"`
-	CacheReadTokens  int64     `json:"cache_read_tokens"`
-	CacheWriteTokens int64     `json:"cache_write_tokens"`
-	TotalTokens      int64     `json:"total_tokens"`
-	CostUSD          float64   `json:"cost_usd"`
-	Requests         int64     `json:"requests"`
-	LimitUSD         float64   `json:"limit_usd"`
-	LimitTokens      int64     `json:"limit_tokens"`
-	OverrideUSD      float64   `json:"override_usd"`
-	OverrideTokens   int64     `json:"override_tokens"`
-	SoftWarned       bool      `json:"soft_warned"`
-	RunawayLocked    bool      `json:"runaway_locked"`
-	Blocked          bool      `json:"blocked"`
-	StopReason       string    `json:"stop_reason,omitempty"`
-	Breaches         int64     `json:"breaches"`
-	LastBreachAt     time.Time `json:"last_breach_at,omitzero"`
-	UpdatedAt        time.Time `json:"updated_at,omitzero"`
+	ID               string             `json:"id"`
+	Scope            string             `json:"scope"` // "job" or "workstream"
+	WorkstreamID     string             `json:"workstream_id,omitempty"`
+	BillingMode      GatewayBillingMode `json:"billing_mode,omitempty"`
+	InputTokens      int64              `json:"input_tokens"`
+	OutputTokens     int64              `json:"output_tokens"`
+	CacheReadTokens  int64              `json:"cache_read_tokens"`
+	CacheWriteTokens int64              `json:"cache_write_tokens"`
+	TotalTokens      int64              `json:"total_tokens"`
+	CostUSD          *float64           `json:"cost_usd,omitempty"`
+	Requests         int64              `json:"requests"`
+	LimitUSD         float64            `json:"limit_usd"`
+	LimitTokens      int64              `json:"limit_tokens"`
+	OverrideUSD      float64            `json:"override_usd"`
+	OverrideTokens   int64              `json:"override_tokens"`
+	SoftWarned       bool               `json:"soft_warned"`
+	RunawayLocked    bool               `json:"runaway_locked"`
+	Blocked          bool               `json:"blocked"`
+	StopReason       string             `json:"stop_reason,omitempty"`
+	Breaches         int64              `json:"breaches"`
+	LastBreachAt     time.Time          `json:"last_breach_at,omitzero"`
+	UpdatedAt        time.Time          `json:"updated_at,omitzero"`
+}
+
+// CostUSDValue returns the recorded API USD cost, or 0 when CostUSD is nil
+// (subscription or local billing modes).
+func (u SubjectUsage) CostUSDValue() float64 {
+	if u.CostUSD == nil {
+		return 0
+	}
+	return *u.CostUSD
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneSubjectUsage(u *SubjectUsage) SubjectUsage {
+	if u == nil {
+		return SubjectUsage{}
+	}
+	cp := *u
+	cp.CostUSD = cloneFloat64Ptr(u.CostUSD)
+	return cp
+}
+
+// TokenWindowKey uniquely identifies one subscription provider's rolling token
+// accounting bucket: (provider, account, model).
+type TokenWindowKey struct {
+	Provider string
+	Account  string
+	Model    string
+}
+
+// SubscriptionWindowUsage tracks rolling token consumption for one
+// (provider, account, model) tuple under a subscription billing_mode.
+// CostUSD is intentionally absent so subscription telemetry never reports a
+// fake USD spend.
+type SubscriptionWindowUsage struct {
+	Provider              string             `json:"provider"`
+	Account               string             `json:"account"`
+	Model                 string             `json:"model"`
+	BillingMode           GatewayBillingMode `json:"billing_mode"`
+	Window                string             `json:"window"`
+	WindowSeconds         int64              `json:"window_seconds"`
+	WindowStartedAt       time.Time          `json:"window_started_at,omitzero"`
+	WindowResetsAt        time.Time          `json:"window_resets_at,omitzero"`
+	Active                bool               `json:"active"`
+	InputTokens           int64              `json:"input_tokens"`
+	OutputTokens          int64              `json:"output_tokens"`
+	CacheReadTokens       int64              `json:"cache_read_tokens"`
+	CacheWriteTokens      int64              `json:"cache_write_tokens"`
+	TotalTokens           int64              `json:"total_tokens"`
+	EstimatedWindowTokens int64              `json:"estimated_window_tokens,omitempty"`
+	Requests              int64              `json:"requests"`
+	UpdatedAt             time.Time          `json:"updated_at,omitzero"`
+
+	windowDuration time.Duration
+}
+
+// RollingWindowTracker maintains thread-safe per-(provider, account, model)
+// rolling token windows for subscription-billed providers.
+type RollingWindowTracker struct {
+	mu      sync.Mutex
+	nowFn   func() time.Time
+	windows map[TokenWindowKey]*SubscriptionWindowUsage
+}
+
+// NewRollingWindowTracker creates a rolling token window tracker using nowFn
+// (defaulting to time.Now when nil).
+func NewRollingWindowTracker(nowFn func() time.Time) *RollingWindowTracker {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &RollingWindowTracker{
+		nowFn:   nowFn,
+		windows: map[TokenWindowKey]*SubscriptionWindowUsage{},
+	}
+}
+
+func normalizeWindowKey(provider, account, model string) TokenWindowKey {
+	p := strings.TrimSpace(provider)
+	if p == "" {
+		p = "default"
+	}
+	a := strings.TrimSpace(account)
+	if a == "" {
+		a = DefaultAccountLabel
+	}
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = "unknown"
+	}
+	return TokenWindowKey{Provider: p, Account: a, Model: m}
+}
+
+// Record accumulates usage tokens into the active (provider, account, model)
+// rolling window, resetting the window automatically once window elapses.
+func (t *RollingWindowTracker) Record(provider, account, model string, window time.Duration, estimatedWindowTokens int64, usage UsageTokens) SubscriptionWindowUsage {
+	if window <= 0 {
+		window = DefaultSubscriptionWindow
+	}
+	now := t.nowFn().UTC()
+	key := normalizeWindowKey(provider, account, model)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	w, ok := t.windows[key]
+	if !ok {
+		w = &SubscriptionWindowUsage{
+			Provider:        key.Provider,
+			Account:         key.Account,
+			Model:           key.Model,
+			BillingMode:     BillingSubscription,
+			Window:          window.String(),
+			WindowSeconds:   int64(window / time.Second),
+			WindowStartedAt: now,
+			WindowResetsAt:  now.Add(window),
+			Active:          true,
+			windowDuration:  window,
+		}
+		t.windows[key] = w
+	} else {
+		if w.windowDuration != window {
+			w.windowDuration = window
+			w.Window = window.String()
+			w.WindowSeconds = int64(window / time.Second)
+			if !w.WindowStartedAt.IsZero() {
+				w.WindowResetsAt = w.WindowStartedAt.Add(window)
+			}
+		}
+		if w.WindowStartedAt.IsZero() || !now.Before(w.WindowResetsAt) {
+			w.WindowStartedAt = now
+			w.WindowResetsAt = now.Add(window)
+			w.InputTokens = 0
+			w.OutputTokens = 0
+			w.CacheReadTokens = 0
+			w.CacheWriteTokens = 0
+			w.TotalTokens = 0
+			w.Requests = 0
+		}
+		w.Active = true
+	}
+	w.InputTokens += usage.InputTokens
+	w.OutputTokens += usage.OutputTokens
+	w.CacheReadTokens += usage.CacheReadTokens
+	w.CacheWriteTokens += usage.CacheWriteTokens
+	w.TotalTokens += usage.Total()
+	w.Requests++
+	if estimatedWindowTokens > 0 {
+		w.EstimatedWindowTokens = estimatedWindowTokens
+	}
+	w.UpdatedAt = now
+	return *w
+}
+
+// Snapshot returns a deterministic copy of all tracked subscription windows,
+// resetting any window whose duration has elapsed as of nowFn().
+func (t *RollingWindowTracker) Snapshot() []SubscriptionWindowUsage {
+	if t == nil {
+		return nil
+	}
+	now := t.nowFn().UTC()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if len(t.windows) == 0 {
+		return nil
+	}
+	out := make([]SubscriptionWindowUsage, 0, len(t.windows))
+	for _, w := range t.windows {
+		if !w.WindowResetsAt.IsZero() && !now.Before(w.WindowResetsAt) {
+			w.WindowStartedAt = time.Time{}
+			w.WindowResetsAt = time.Time{}
+			w.Active = false
+			w.InputTokens = 0
+			w.OutputTokens = 0
+			w.CacheReadTokens = 0
+			w.CacheWriteTokens = 0
+			w.TotalTokens = 0
+			w.Requests = 0
+		} else {
+			w.Active = !w.WindowStartedAt.IsZero() && now.Before(w.WindowResetsAt)
+		}
+		out = append(out, *w)
+	}
+	slices.SortFunc(out, func(a, b SubscriptionWindowUsage) int {
+		if a.Provider != b.Provider {
+			return strings.Compare(a.Provider, b.Provider)
+		}
+		if a.Account != b.Account {
+			return strings.Compare(a.Account, b.Account)
+		}
+		return strings.Compare(a.Model, b.Model)
+	})
+	return out
+}
+
+// Load restores persisted rolling windows into the tracker.
+func (t *RollingWindowTracker) Load(windows []SubscriptionWindowUsage) {
+	if t == nil || len(windows) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for _, w := range windows {
+		key := normalizeWindowKey(w.Provider, w.Account, w.Model)
+		dur := DefaultSubscriptionWindow
+		if w.Window != "" {
+			if parsed, err := time.ParseDuration(w.Window); err == nil && parsed > 0 {
+				dur = parsed
+			}
+		} else if w.WindowSeconds > 0 {
+			dur = time.Duration(w.WindowSeconds) * time.Second
+		}
+		cp := w
+		cp.Provider = key.Provider
+		cp.Account = key.Account
+		cp.Model = key.Model
+		cp.BillingMode = BillingSubscription
+		cp.Window = dur.String()
+		cp.WindowSeconds = int64(dur / time.Second)
+		cp.windowDuration = dur
+		t.windows[key] = &cp
+	}
 }
 
 // OverrideRecord is one audited operator budget-override or runaway-reset event.
@@ -93,25 +332,28 @@ type BudgetOverrideRequest struct {
 
 // UsageSnapshot is the JSON response for GET /v1/usage.
 type UsageSnapshot struct {
-	PricingVersion string                  `json:"pricing_version"`
-	Defaults       QuotaLimits             `json:"defaults"`
-	Jobs           map[string]SubjectUsage `json:"jobs"`
-	Workstreams    map[string]SubjectUsage `json:"workstreams"`
-	Overrides      []OverrideRecord        `json:"overrides"`
+	PricingVersion      string                             `json:"pricing_version"`
+	Defaults            QuotaLimits                        `json:"defaults"`
+	Jobs                map[string]SubjectUsage            `json:"jobs"`
+	Workstreams         map[string]SubjectUsage            `json:"workstreams"`
+	Overrides           []OverrideRecord                   `json:"overrides"`
+	BillingModes        map[string]BillingModeUsageSummary `json:"billing_modes"`
+	SubscriptionWindows []SubscriptionWindowUsage          `json:"subscription_windows,omitempty"`
+	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
 // Breach describes why an LLM request was refused fail-closed before dialing nono.
 type Breach struct {
-	StopReason   string  `json:"stop_reason"`
-	Scope        string  `json:"scope"`
-	SubjectID    string  `json:"subject_id"`
-	Job          string  `json:"job"`
-	WorkstreamID string  `json:"workstream_id"`
-	SpendUSD     float64 `json:"spend_usd"`
-	LimitUSD     float64 `json:"limit_usd"`
-	TotalTokens  int64   `json:"total_tokens"`
-	LimitTokens  int64   `json:"limit_tokens"`
-	Message      string  `json:"message"`
+	StopReason   string   `json:"stop_reason"`
+	Scope        string   `json:"scope"`
+	SubjectID    string   `json:"subject_id"`
+	Job          string   `json:"job"`
+	WorkstreamID string   `json:"workstream_id"`
+	SpendUSD     *float64 `json:"spend_usd,omitempty"`
+	LimitUSD     float64  `json:"limit_usd"`
+	TotalTokens  int64    `json:"total_tokens"`
+	LimitTokens  int64    `json:"limit_tokens"`
+	Message      string   `json:"message"`
 }
 
 type runawayState struct {
@@ -123,10 +365,29 @@ type runawayState struct {
 }
 
 type persistedQuotaState struct {
-	Version     int                      `json:"version"`
-	Jobs        map[string]*SubjectUsage `json:"jobs"`
-	Workstreams map[string]*SubjectUsage `json:"workstreams"`
-	Overrides   []OverrideRecord         `json:"overrides"`
+	Version             int                                 `json:"version"`
+	Jobs                map[string]*SubjectUsage            `json:"jobs"`
+	Workstreams         map[string]*SubjectUsage            `json:"workstreams"`
+	Overrides           []OverrideRecord                    `json:"overrides"`
+	BillingModes        map[string]*BillingModeUsageSummary `json:"billing_modes,omitempty"`
+	SubscriptionWindows []SubscriptionWindowUsage           `json:"subscription_windows,omitempty"`
+	SubscriptionQuotas  []PersistedQuotaEntry               `json:"subscription_quotas,omitempty"`
+}
+
+type responseRecord struct {
+	Grant                 Grant
+	Usage                 UsageTokens
+	CostUSD               *float64
+	BillingMode           GatewayBillingMode
+	Provider              string
+	Account               string
+	Model                 string
+	SubscriptionWindow    time.Duration
+	EstimatedWindowTokens int64
+	StatusCode            int
+	ErrHash               string
+	QuotaTrip             bool
+	ObservedCooldown      time.Duration
 }
 
 type quotaStore struct {
@@ -136,11 +397,14 @@ type quotaStore struct {
 	log            *slog.Logger
 	nowFn          func() time.Time
 
-	mu          sync.Mutex
-	jobs        map[string]*SubjectUsage
-	workstreams map[string]*SubjectUsage
-	overrides   []OverrideRecord
-	runaway     map[string]*runawayState
+	mu              sync.Mutex
+	jobs            map[string]*SubjectUsage
+	workstreams     map[string]*SubjectUsage
+	overrides       []OverrideRecord
+	runaway         map[string]*runawayState
+	billingModes    map[GatewayBillingMode]*BillingModeUsageSummary
+	billingModeJobs map[GatewayBillingMode]map[string]struct{}
+	estimator       *SubscriptionQuotaEstimator
 }
 
 func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn func() time.Time, log *slog.Logger) (*quotaStore, error) {
@@ -153,15 +417,25 @@ func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn f
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	est, err := NewSubscriptionQuotaEstimator(QuotaEstimatorOptions{
+		Now:    nowFn,
+		Logger: log,
+	})
+	if err != nil {
+		return nil, err
+	}
 	s := &quotaStore{
-		limits:         limits,
-		stateFile:      stateFile,
-		pricingVersion: pricingVersion,
-		log:            log,
-		nowFn:          nowFn,
-		jobs:           map[string]*SubjectUsage{},
-		workstreams:    map[string]*SubjectUsage{},
-		runaway:        map[string]*runawayState{},
+		limits:          limits,
+		stateFile:       stateFile,
+		pricingVersion:  pricingVersion,
+		log:             log,
+		nowFn:           nowFn,
+		jobs:            map[string]*SubjectUsage{},
+		workstreams:     map[string]*SubjectUsage{},
+		runaway:         map[string]*runawayState{},
+		billingModes:    map[GatewayBillingMode]*BillingModeUsageSummary{},
+		billingModeJobs: map[GatewayBillingMode]map[string]struct{}{},
+		estimator:       est,
 	}
 	if stateFile != "" {
 		if err := s.load(); err != nil {
@@ -193,60 +467,125 @@ func (s *quotaStore) load() error {
 		s.workstreams = st.Workstreams
 	}
 	s.overrides = st.Overrides
+	if len(st.SubscriptionQuotas) > 0 {
+		s.estimator.LoadEntries(st.SubscriptionQuotas)
+	}
+	if len(st.SubscriptionWindows) > 0 {
+		s.estimator.LoadLegacyWindows(st.SubscriptionWindows)
+	}
 	for id, u := range s.jobs {
 		u.ID = id
 		u.Scope = "job"
+		if u.BillingMode != "" {
+			u.BillingMode = u.BillingMode.Normalize()
+		}
 		s.refreshSubjectLocked(u)
 	}
 	for id, u := range s.workstreams {
 		u.ID = id
 		u.Scope = "workstream"
+		if u.BillingMode != "" {
+			u.BillingMode = u.BillingMode.Normalize()
+		}
 		s.refreshSubjectLocked(u)
 	}
+	if len(st.BillingModes) > 0 {
+		for k, bm := range st.BillingModes {
+			if bm == nil {
+				continue
+			}
+			mode := bm.BillingMode
+			if mode == "" {
+				mode = GatewayBillingMode(k)
+			}
+			mode = mode.Normalize()
+			cp := bm.Clone()
+			cp.BillingMode = mode
+			if mode != BillingAPI {
+				cp.CostUSD = nil
+			}
+			s.billingModes[mode] = &cp
+		}
+		for id, u := range s.jobs {
+			mode := u.BillingMode.Normalize()
+			if u.BillingMode == "" {
+				mode = BillingAPI
+			}
+			if s.billingModeJobs[mode] == nil {
+				s.billingModeJobs[mode] = map[string]struct{}{}
+			}
+			s.billingModeJobs[mode][id] = struct{}{}
+		}
+	} else {
+		for id, u := range s.jobs {
+			mode := u.BillingMode.Normalize()
+			if u.BillingMode == "" {
+				mode = BillingAPI
+			}
+			s.accumulateBillingModeLocked(mode, id, UsageTokens{
+				InputTokens:      u.InputTokens,
+				OutputTokens:     u.OutputTokens,
+				CacheReadTokens:  u.CacheReadTokens,
+				CacheWriteTokens: u.CacheWriteTokens,
+			}, u.Requests, u.CostUSD)
+		}
+	}
 	return nil
+}
+
+func (s *quotaStore) accumulateBillingModeLocked(mode GatewayBillingMode, jobID string, usage UsageTokens, requests int64, costUSD *float64) {
+	mode = mode.Normalize()
+	bm, ok := s.billingModes[mode]
+	if !ok {
+		bm = &BillingModeUsageSummary{BillingMode: mode}
+		s.billingModes[mode] = bm
+	}
+	bm.InputTokens += usage.InputTokens
+	bm.OutputTokens += usage.OutputTokens
+	bm.CacheReadTokens += usage.CacheReadTokens
+	bm.CacheWriteTokens += usage.CacheWriteTokens
+	bm.TotalTokens += usage.Total()
+	bm.Requests += requests
+	if mode == BillingAPI && costUSD != nil {
+		var cur float64
+		if bm.CostUSD != nil {
+			cur = *bm.CostUSD
+		}
+		next := cur + *costUSD
+		bm.CostUSD = &next
+	}
+	if jobID != "" {
+		if s.billingModeJobs[mode] == nil {
+			s.billingModeJobs[mode] = map[string]struct{}{}
+		}
+		s.billingModeJobs[mode][jobID] = struct{}{}
+		bm.JobCount = len(s.billingModeJobs[mode])
+	}
 }
 
 func (s *quotaStore) saveLocked() {
 	if s.stateFile == "" {
 		return
 	}
+	bms := make(map[string]*BillingModeUsageSummary, len(s.billingModes))
+	for mode, bm := range s.billingModes {
+		cp := bm.Clone()
+		if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
+			cp.JobCount = len(jobs)
+		}
+		bms[string(mode)] = &cp
+	}
 	st := persistedQuotaState{
-		Version:     1,
-		Jobs:        s.jobs,
-		Workstreams: s.workstreams,
-		Overrides:   s.overrides,
+		Version:             2,
+		Jobs:                s.jobs,
+		Workstreams:         s.workstreams,
+		Overrides:           s.overrides,
+		BillingModes:        bms,
+		SubscriptionWindows: s.estimator.WindowSnapshots(),
+		SubscriptionQuotas:  s.estimator.ExportState(),
 	}
-	b, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		s.log.Warn("llm state marshal failed", slog.String("error", err.Error()))
-		return
-	}
-	dir := filepath.Dir(s.stateFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		s.log.Warn("llm state dir create failed", slog.String("error", err.Error()))
-		return
-	}
-	tmp, err := os.CreateTemp(dir, ".llm-state-*.tmp")
-	if err != nil {
-		s.log.Warn("llm state temp file failed", slog.String("error", err.Error()))
-		return
-	}
-	tmpName := tmp.Name()
-	_, werr := tmp.Write(b)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(tmpName)
-		s.log.Warn("llm state write failed", slog.Any("write_err", werr), slog.Any("close_err", cerr))
-		return
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		s.log.Warn("llm state chmod failed", slog.String("error", err.Error()))
-		return
-	}
-	if err := os.Rename(tmpName, s.stateFile); err != nil {
-		_ = os.Remove(tmpName)
-		s.log.Warn("llm state rename failed", slog.String("error", err.Error()))
+	if err := WriteJSONAtomic(s.stateFile, st, ".llm-state-*.tmp"); err != nil {
+		s.log.Warn("llm state save failed", slog.String("error", err.Error()))
 	}
 }
 
@@ -301,7 +640,7 @@ func (s *quotaStore) refreshSubjectLocked(u *SubjectUsage) {
 	case u.RunawayLocked:
 		u.Blocked = true
 		u.StopReason = StopReasonRunawayLoop
-	case maxUSD > 0 && u.CostUSD >= maxUSD-1e-12:
+	case maxUSD > 0 && u.CostUSD != nil && *u.CostUSD >= maxUSD-1e-12:
 		u.Blocked = true
 		u.StopReason = StopReasonQuotaExceeded
 	case maxTok > 0 && u.TotalTokens >= maxTok:
@@ -311,6 +650,19 @@ func (s *quotaStore) refreshSubjectLocked(u *SubjectUsage) {
 		u.Blocked = false
 		u.StopReason = ""
 	}
+}
+
+func formatSubjectSpendDetail(u *SubjectUsage) string {
+	if u.CostUSD != nil {
+		if u.LimitUSD > 0 {
+			return fmt.Sprintf("spend $%.4f / limit $%.4f", *u.CostUSD, u.LimitUSD)
+		}
+		return fmt.Sprintf("spend $%.4f", *u.CostUSD)
+	}
+	if u.LimitTokens > 0 {
+		return fmt.Sprintf("tokens %d / limit %d", u.TotalTokens, u.LimitTokens)
+	}
+	return fmt.Sprintf("tokens %d", u.TotalTokens)
 }
 
 func (s *quotaStore) runawayLocked(job string) *runawayState {
@@ -337,11 +689,11 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	// 1. Check runaway locks first.
 	if j.RunawayLocked {
 		return s.recordBreachLocked(j, grant, StopReasonRunawayLoop,
-			fmt.Sprintf("egress runaway_loop lock active for job %s (spend $%.4f / limit $%.4f)", grant.Job, j.CostUSD, j.LimitUSD), now)
+			fmt.Sprintf("egress runaway_loop lock active for job %s (%s)", grant.Job, formatSubjectSpendDetail(j)), now)
 	}
 	if w.RunawayLocked {
 		return s.recordBreachLocked(w, grant, StopReasonRunawayLoop,
-			fmt.Sprintf("egress runaway_loop lock active for workstream %s (spend $%.4f / limit $%.4f)", ws, w.CostUSD, w.LimitUSD), now)
+			fmt.Sprintf("egress runaway_loop lock active for workstream %s (%s)", ws, formatSubjectSpendDetail(w)), now)
 	}
 
 	// 2. Check hard USD and token ceilings for job and workstream.
@@ -365,7 +717,7 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	if s.limits.MaxRequestsPerMin > 0 && len(rs.timestamps) >= s.limits.MaxRequestsPerMin {
 		j.RunawayLocked = true
 		return s.recordBreachLocked(j, grant, StopReasonRunawayLoop,
-			fmt.Sprintf("egress runaway_loop: job %s exceeded %d requests per %s (spend $%.4f)", grant.Job, s.limits.MaxRequestsPerMin, s.limits.Window, j.CostUSD), now)
+			fmt.Sprintf("egress runaway_loop: job %s exceeded %d requests per %s (%s)", grant.Job, s.limits.MaxRequestsPerMin, s.limits.Window, formatSubjectSpendDetail(j)), now)
 	}
 
 	// 4. Check identical consecutive prompt loop.
@@ -379,7 +731,7 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 			rs.identicalReqCount = nextCount
 			j.RunawayLocked = true
 			return s.recordBreachLocked(j, grant, StopReasonRunawayLoop,
-				fmt.Sprintf("egress runaway_loop: job %s sent %d identical consecutive requests (spend $%.4f)", grant.Job, nextCount, j.CostUSD), now)
+				fmt.Sprintf("egress runaway_loop: job %s sent %d identical consecutive requests (%s)", grant.Job, nextCount, formatSubjectSpendDetail(j)), now)
 		}
 		rs.lastReqHash = reqHash
 		rs.identicalReqCount = nextCount
@@ -395,13 +747,16 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 }
 
 func (s *quotaStore) checkQuotaLocked(u *SubjectUsage, grant Grant, now time.Time) *Breach {
-	if u.LimitUSD > 0 && u.CostUSD >= u.LimitUSD-1e-12 {
+	if u.LimitUSD > 0 && u.CostUSD != nil && *u.CostUSD >= u.LimitUSD-1e-12 {
 		return s.recordBreachLocked(u, grant, StopReasonQuotaExceeded,
-			fmt.Sprintf("egress quota_exceeded: %s %s spend $%.4f reached limit $%.4f", u.Scope, u.ID, u.CostUSD, u.LimitUSD), now)
+			fmt.Sprintf("egress quota_exceeded: %s %s spend $%.4f reached limit $%.4f", u.Scope, u.ID, *u.CostUSD, u.LimitUSD), now)
 	}
 	if u.LimitTokens > 0 && u.TotalTokens >= u.LimitTokens {
-		return s.recordBreachLocked(u, grant, StopReasonQuotaExceeded,
-			fmt.Sprintf("egress quota_exceeded: %s %s tokens %d reached limit %d (spend $%.4f)", u.Scope, u.ID, u.TotalTokens, u.LimitTokens, u.CostUSD), now)
+		msg := fmt.Sprintf("egress quota_exceeded: %s %s tokens %d reached limit %d", u.Scope, u.ID, u.TotalTokens, u.LimitTokens)
+		if u.CostUSD != nil {
+			msg = fmt.Sprintf("%s (spend $%.4f)", msg, *u.CostUSD)
+		}
+		return s.recordBreachLocked(u, grant, StopReasonQuotaExceeded, msg, now)
 	}
 	return nil
 }
@@ -418,7 +773,7 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 		SubjectID:    u.ID,
 		Job:          grant.Job,
 		WorkstreamID: grant.Workstream(),
-		SpendUSD:     u.CostUSD,
+		SpendUSD:     cloneFloat64Ptr(u.CostUSD),
 		LimitUSD:     u.LimitUSD,
 		TotalTokens:  u.TotalTokens,
 		LimitTokens:  u.LimitTokens,
@@ -426,60 +781,105 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 	}
 }
 
-// recordResponse updates cumulative token/USD spend, checks soft warnings,
-// updates consecutive identical-error loop detection, and persists state.
-func (s *quotaStore) recordResponse(grant Grant, usage UsageTokens, costUSD float64, statusCode int, errHash string) {
+// recordResponse updates cumulative token/USD spend, per-billing-mode totals,
+// rolling subscription token windows, empirical 429 quota calibration, soft
+// warnings, consecutive identical-error loop detection, and persists state.
+// When BillingMode is subscription, it returns the updated quota status for
+// (provider, account, model).
+func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus {
 	now := s.nowFn().UTC()
-	ws := grant.Workstream()
+	ws := rec.Grant.Workstream()
+	billingMode := rec.BillingMode.Normalize()
+	if strings.TrimSpace(string(rec.BillingMode)) == "" {
+		billingMode = BillingAPI
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j := s.jobLocked(grant.Job, ws)
+	j := s.jobLocked(rec.Grant.Job, ws)
 	w := s.workstreamLocked(ws)
 
 	apply := func(u *SubjectUsage) {
-		u.InputTokens += usage.InputTokens
-		u.OutputTokens += usage.OutputTokens
-		u.CacheReadTokens += usage.CacheReadTokens
-		u.CacheWriteTokens += usage.CacheWriteTokens
-		u.TotalTokens += usage.Total()
-		u.CostUSD += costUSD
+		u.BillingMode = billingMode
+		u.InputTokens += rec.Usage.InputTokens
+		u.OutputTokens += rec.Usage.OutputTokens
+		u.CacheReadTokens += rec.Usage.CacheReadTokens
+		u.CacheWriteTokens += rec.Usage.CacheWriteTokens
+		u.TotalTokens += rec.Usage.Total()
+		if billingMode == BillingAPI && rec.CostUSD != nil {
+			next := u.CostUSDValue() + *rec.CostUSD
+			u.CostUSD = &next
+		}
 		u.UpdatedAt = now
 		_, _, softUSD := s.effectiveLimits(u.Scope, u)
-		if softUSD > 0 && !u.SoftWarned && u.CostUSD >= softUSD {
+		if softUSD > 0 && !u.SoftWarned && u.CostUSD != nil && *u.CostUSD >= softUSD {
 			u.SoftWarned = true
 			s.log.Warn("egress llm soft budget threshold reached",
 				slog.String("scope", u.Scope), slog.String("id", u.ID),
-				slog.Float64("spend_usd", u.CostUSD), slog.Float64("soft_usd", softUSD))
+				slog.Float64("spend_usd", *u.CostUSD), slog.Float64("soft_usd", softUSD))
 		}
 		s.refreshSubjectLocked(u)
 	}
 	apply(j)
 	apply(w)
+	s.accumulateBillingModeLocked(billingMode, rec.Grant.Job, rec.Usage, 1, rec.CostUSD)
+
+	var quotaSnap *SubscriptionQuotaStatus
+	if billingMode == BillingSubscription {
+		model := rec.Model
+		if model == "" {
+			model = rec.Usage.Model
+		}
+		var st SubscriptionQuotaStatus
+		if !rec.QuotaTrip || rec.Usage.Total() > 0 {
+			st = s.estimator.RecordUsage(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.Usage)
+		}
+		if rec.QuotaTrip {
+			st = s.estimator.RecordQuotaTrip(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.ObservedCooldown)
+		}
+		quotaSnap = &st
+	}
 
 	// Track consecutive identical upstream errors for runaway error-loop detection.
-	rs := s.runawayLocked(grant.Job)
-	if statusCode >= 400 && errHash != "" {
-		if rs.lastErrHash == errHash {
+	rs := s.runawayLocked(rec.Grant.Job)
+	if rec.StatusCode >= 400 && rec.ErrHash != "" {
+		if rs.lastErrHash == rec.ErrHash {
 			rs.identicalErrCount++
 		} else {
-			rs.lastErrHash = errHash
+			rs.lastErrHash = rec.ErrHash
 			rs.identicalErrCount = 1
 		}
 		if s.limits.MaxIdenticalLoops > 0 && rs.identicalErrCount >= s.limits.MaxIdenticalLoops {
 			j.RunawayLocked = true
 			s.refreshSubjectLocked(j)
 			s.log.Warn("egress runaway error loop locked job",
-				slog.String("job", grant.Job), slog.String("workstream_id", ws),
-				slog.Int("status", statusCode), slog.Int("consecutive", rs.identicalErrCount))
+				slog.String("job", rec.Grant.Job), slog.String("workstream_id", ws),
+				slog.Int("status", rec.StatusCode), slog.Int("consecutive", rs.identicalErrCount))
 		}
-	} else if statusCode > 0 && statusCode < 400 {
+	} else if rec.StatusCode > 0 && rec.StatusCode < 400 {
 		rs.lastErrHash = ""
 		rs.identicalErrCount = 0
 	}
 
 	s.saveLocked()
+	return quotaSnap
+}
+
+// recordQuotaTrip records a real upstream 429 / RESOURCE_EXHAUSTED quota trip
+// for a subscription-billed (provider, account, model) tuple and persists state.
+func (s *quotaStore) recordQuotaTrip(
+	provider, account, model string,
+	window time.Duration,
+	estimatedWindowTokens int64,
+	observedCooldown time.Duration,
+) SubscriptionQuotaStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st := s.estimator.RecordQuotaTrip(provider, account, model, window, estimatedWindowTokens, observedCooldown)
+	s.saveLocked()
+	return st
 }
 
 // snapshot returns a consistent copy of usage, optionally filtered by job or workstream.
@@ -487,12 +887,23 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	quotas := s.estimator.Snapshot()
+	var windows []SubscriptionWindowUsage
+	if len(quotas) > 0 {
+		windows = make([]SubscriptionWindowUsage, 0, len(quotas))
+		for _, q := range quotas {
+			windows = append(windows, q.WindowUsage())
+		}
+	}
 	out := UsageSnapshot{
-		PricingVersion: s.pricingVersion,
-		Defaults:       s.limits,
-		Jobs:           map[string]SubjectUsage{},
-		Workstreams:    map[string]SubjectUsage{},
-		Overrides:      slices.Clone(s.overrides),
+		PricingVersion:      s.pricingVersion,
+		Defaults:            s.limits,
+		Jobs:                map[string]SubjectUsage{},
+		Workstreams:         map[string]SubjectUsage{},
+		Overrides:           slices.Clone(s.overrides),
+		BillingModes:        map[string]BillingModeUsageSummary{},
+		SubscriptionWindows: windows,
+		SubscriptionQuotas:  quotas,
 	}
 	if out.Overrides == nil {
 		out.Overrides = []OverrideRecord{}
@@ -505,7 +916,7 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 			continue
 		}
 		s.refreshSubjectLocked(u)
-		out.Jobs[id] = *u
+		out.Jobs[id] = cloneSubjectUsage(u)
 	}
 	for id, u := range s.workstreams {
 		if wsFilter != "" && id != wsFilter {
@@ -517,7 +928,42 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 			}
 		}
 		s.refreshSubjectLocked(u)
-		out.Workstreams[id] = *u
+		out.Workstreams[id] = cloneSubjectUsage(u)
+	}
+	if jobFilter == "" && wsFilter == "" {
+		for mode, bm := range s.billingModes {
+			cp := bm.Clone()
+			if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
+				cp.JobCount = len(jobs)
+			}
+			out.BillingModes[string(mode)] = cp
+		}
+	} else {
+		for _, j := range out.Jobs {
+			mode := j.BillingMode.Normalize()
+			if j.BillingMode == "" {
+				mode = BillingAPI
+			}
+			key := string(mode)
+			bm := out.BillingModes[key]
+			bm.BillingMode = mode
+			bm.InputTokens += j.InputTokens
+			bm.OutputTokens += j.OutputTokens
+			bm.CacheReadTokens += j.CacheReadTokens
+			bm.CacheWriteTokens += j.CacheWriteTokens
+			bm.TotalTokens += j.TotalTokens
+			bm.Requests += j.Requests
+			bm.JobCount++
+			if mode == BillingAPI && j.CostUSD != nil {
+				var cur float64
+				if bm.CostUSD != nil {
+					cur = *bm.CostUSD
+				}
+				next := cur + *j.CostUSD
+				bm.CostUSD = &next
+			}
+			out.BillingModes[key] = bm
+		}
 	}
 	return out
 }
@@ -595,7 +1041,7 @@ func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 		slog.String("operator", req.Operator), slog.String("reason", req.Reason),
 		slog.Bool("blocked", target.Blocked))
 
-	return *target, rec, nil
+	return cloneSubjectUsage(target), rec, nil
 }
 
 // copyMap is unused helper guard — keep maps imported for snapshot sorting if needed.

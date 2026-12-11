@@ -10,6 +10,8 @@ export interface MilestoneProgress {
   person_tasks: Count;
   metal_tasks: Count;
   operator_tasks: Count;
+  /** Active changes included in this milestone with zero stories and unchecked tasks. */
+  needs_breakdown?: Count;
 }
 
 export interface HomeMilestone {
@@ -26,6 +28,10 @@ export interface HomeMilestone {
   changes: string[];
   /** The stories it waits on that no milestone, or only a later one, includes; absent from an older backend. */
   waits_on?: string[];
+  /** Active changes in this milestone that still need breakdown into stories. */
+  needs_breakdown?: string[];
+  /** Explicit count of needs_breakdown changes in this milestone. */
+  needs_breakdown_count?: number;
   progress: MilestoneProgress;
 }
 
@@ -89,7 +95,7 @@ export interface ExpiredHold {
 
 export type Reason =
   | "no_breakdown" | "no_spec" | "needs_rereview" | "not_approved" | "held_for_approval"
-  | "waits_on_person" | "waits_on_work" | "operator_task";
+  | "waits_on_person" | "waits_on_work" | "operator_task" | "metal_task";
 
 export type Column = "approve" | "spec" | "operator";
 
@@ -114,7 +120,105 @@ export interface NotReadyItem {
   after_milestones?: string[];
   stories?: string[];
   task?: TaskRef;
-  action: { kind: "approve" | "review" | "plan" | "task"; keys?: string[]; epic?: string; story?: string; task?: string };
+  unchecked_tasks?: number;
+  decision_mode?: "signed_git" | "runtime_hitl" | "informational";
+  decision_command?: string;
+  approve_stories_command?: string;
+  action: {
+    kind: "approve" | "review" | "plan" | "task" | "handoff";
+    keys?: string[];
+    epic?: string;
+    story?: string;
+    task?: string;
+    command?: string;
+    approve_stories_command?: string;
+  };
+}
+
+/** One CNPG-backed automatic merged PR delivery with PR/commit attribution. */
+export interface HomeDelivery {
+  id?: number | null;
+  project: string;
+  plan_key: string;
+  change: string;
+  story: string;
+  label: string;
+  story_title: string;
+  forge_kind: "github" | "forgejo" | string;
+  repository: string;
+  pr_number: number;
+  pr_ref: string;
+  pr_url: string | null;
+  pr_title: string;
+  head_branch: string;
+  merge_commit_sha: string | null;
+  commit_short: string | null;
+  commit_url: string | null;
+  attribution: "branch" | "trailer" | "delivered_by" | string;
+  source: "webhook" | "poll" | string;
+  merged_at: string | null;
+  recorded_at: number;
+}
+
+/** ``goals.yaml`` <-> ``changes`` drift summary from ``planlib next``. */
+export interface GoalsDrift {
+  present: boolean;
+  path: string | null;
+  has_drift: boolean;
+  error?: string;
+  missing_linked_changes: { goal: string; status: string; change: string }[];
+  done_goal_active_changes: { goal: string; status: string; change: string }[];
+  unlinked_changes: string[];
+}
+
+export type AttentionGroupId = "runtime" | "approve" | "needs_breakdown" | "operator_metal" | "goals_drift";
+
+/** One ranked human-attention item from CNPG ``attention_items`` (runtime or backlog). */
+export interface AttentionItem {
+  id: string;
+  kind: string;
+  category: "runtime" | "backlog" | string;
+  source: string;
+  severity: "critical" | "high" | "medium" | "low" | string;
+  title: string;
+  summary: string;
+  status: "pending" | "approved" | "rejected" | "resolved" | string;
+  decision_mode: "runtime_hitl" | "signed_git" | "informational" | string;
+  decision_command: string;
+  workstream_id: string;
+  gate_id: string;
+  project: string;
+  environment: string;
+  url: string;
+  dedup_key?: string;
+  metadata: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+  resolved_at?: number | null;
+  resolved_by?: string | null;
+  resolution?: string | null;
+  resolution_reason?: string | null;
+  rank?: number;
+  group?: AttentionGroupId;
+}
+
+export interface AttentionGroup {
+  id: AttentionGroupId;
+  title: string;
+  count: number;
+  items: AttentionItem[];
+}
+
+export interface AttentionInbox {
+  items: AttentionItem[];
+  groups: AttentionGroup[];
+  counts: {
+    total: number;
+    by_group: Partial<Record<AttentionGroupId, number>>;
+    by_kind: Record<string, number>;
+    by_severity: Record<string, number>;
+    by_category: Record<string, number>;
+  };
 }
 
 /** An open question on the home, ranked before everything else that needs a person. */
@@ -243,7 +347,29 @@ export interface HomeDoc {
   expired_holds?: ExpiredHold[];
   /** What the Sorties' notifications sent: every unread one, and every one of an open question. Absent from an older backend. */
   notifications?: HomeNotification[];
-  needs_person: { total: number; questions?: number; faults?: number; expired_holds?: number; unread?: number; approve: number; approve_stories: number; spec: number; operator: number; nearest: string | null };
+  /** CNPG-backed automatic merged PR deliveries with PR/commit attribution. */
+  deliveries?: HomeDelivery[];
+  /** ``goals.yaml`` <-> ``changes`` drift summary when a goals file is present. */
+  goals_drift?: GoalsDrift | null;
+  /** Ranked Attention Inbox combining runtime HITL/incidents with backlog items. */
+  attention_inbox?: AttentionInbox | null;
+  needs_person: {
+    total: number;
+    questions?: number;
+    faults?: number;
+    expired_holds?: number;
+    unread?: number;
+    approve: number;
+    approve_stories: number;
+    spec: number;
+    operator: number;
+    metal?: number;
+    needs_breakdown?: number;
+    goals_drift?: number;
+    inbox_runtime?: number;
+    inbox_total?: number;
+    nearest: string | null;
+  };
   timeline: { spans: Span[]; here: number; to_goal: number; axis: string } | null;
   /** The workers as slot lanes, and what they say of the whole. Absent from an older backend. */
   lanes?: Lanes | null;
@@ -258,6 +384,7 @@ export const REASON_TEXT: Record<Reason, string> = {
   waits_on_person: "waits on a person",
   waits_on_work: "waits on work",
   operator_task: "operator task",
+  metal_task: "metal task",
 };
 
 export const VERDICT_TEXT: Record<Verdict, string> = {
@@ -293,11 +420,84 @@ export function slackWidth(slack: number): number {
 
 export const share = (c: Count) => (c.total ? c.done / c.total : 0);
 
+/** Count of active changes needing breakdown in a milestone. */
+export function needsBreakdownCount(m: HomeMilestone): number {
+  return Math.max(m.needs_breakdown_count ?? 0, m.needs_breakdown?.length ?? 0, m.progress.needs_breakdown?.total ?? 0);
+}
+
+/** A milestone is never done while active changes still need breakdown. */
+export function milestoneDone(m: HomeMilestone): boolean {
+  return m.done && needsBreakdownCount(m) === 0;
+}
+
+/** Story counts for a milestone, never falsely reporting done == total when needs_breakdown > 0. */
+export function milestoneStories(m: HomeMilestone): Count {
+  const nb = needsBreakdownCount(m);
+  const done = m.progress.stories.done;
+  const rawTotal = m.progress.stories.total;
+  const total = nb > 0 && rawTotal <= done ? done + nb : rawTotal;
+  return { done, total };
+}
+
+/** Human-readable attribution badge text for a CNPG delivery record. */
+export function attributionLabel(attribution: string): string {
+  if (attribution === "branch") return "sortie branch";
+  if (attribution === "trailer") return "Story trailer";
+  if (attribution === "delivered_by") return "delivered_by";
+  return attribution;
+}
+
+/** Human-readable badge text for a CNPG attention item kind. */
+export function attentionKindLabel(kind: string): string {
+  const labels: Record<string, string> = {
+    incident_brief: "Incident brief",
+    escalation: "Escalation",
+    hitl_gate: "HITL gate",
+    release_promotion: "Release promotion",
+    arch_boundary: "Arch boundary",
+    draft_approval_batch: "Draft batch",
+    needs_breakdown: "Needs breakdown",
+    unattached_change: "Unattached change",
+    operator_task: "[operator]",
+    metal_task: "[metal]",
+    goals_drift: "Goals drift",
+  };
+  return labels[kind] ?? kind.replace(/_/g, " ");
+}
+
+const CANONICAL_GROUPS: { id: AttentionGroupId; title: string; kinds: string[] }[] = [
+  { id: "runtime", title: "Runtime HITL & incidents", kinds: ["incident_brief", "escalation", "hitl_gate", "release_promotion", "arch_boundary"] },
+  { id: "approve", title: "Approve", kinds: ["draft_approval_batch"] },
+  { id: "needs_breakdown", title: "Needs breakdown", kinds: ["needs_breakdown", "unattached_change"] },
+  { id: "operator_metal", title: "Operator / Metal tasks", kinds: ["operator_task", "metal_task"] },
+  { id: "goals_drift", title: "Goals drift", kinds: ["goals_drift"] },
+];
+
+/** Canonical ordered Attention Inbox groups, normalizing pre-grouped or flat payloads. */
+export function attentionGroupsOf(inbox: AttentionInbox | null | undefined): AttentionGroup[] {
+  if (!inbox) return [];
+  if (inbox.groups?.length) return inbox.groups;
+  const byId = new Map<AttentionGroupId, AttentionItem[]>(CANONICAL_GROUPS.map((g) => [g.id, []]));
+  const kindToGroup = new Map<string, AttentionGroupId>();
+  for (const g of CANONICAL_GROUPS) for (const k of g.kinds) kindToGroup.set(k, g.id);
+  for (const item of inbox.items ?? []) {
+    const gid = item.group ?? kindToGroup.get(item.kind) ?? "runtime";
+    byId.get(gid)!.push(item);
+  }
+  return CANONICAL_GROUPS.map((g) => {
+    const items = byId.get(g.id)!;
+    return { id: g.id, title: g.title, count: items.length, items };
+  });
+}
+
 /** A milestone's measures in words, never summed (D3). */
 export function progressLines(m: HomeMilestone, storiesKnown = true): string[] {
   const p = m.progress;
+  const stories = milestoneStories(m);
+  const nb = needsBreakdownCount(m);
   const out: string[] = [];
-  if (p.stories.total) out.push(`${storiesKnown ? p.stories.done : "?"} / ${n(p.stories.total, "story", "stories")}`);
+  if (stories.total) out.push(`${storiesKnown ? stories.done : "?"} / ${n(stories.total, "story", "stories")}`);
+  if (nb > 0) out.push(`${nb} needs breakdown`);
   if (p.agent_tasks.total) out.push(`${p.agent_tasks.done} / ${n(p.agent_tasks.total, "agent task", "agent tasks")}`);
   if (p.person_tasks.total) out.push(`${p.person_tasks.done} / ${n(p.person_tasks.total, "person task", "person tasks")}`);
   if (!out.length) out.push("nothing counted yet");
@@ -341,7 +541,15 @@ export function mapShare(share: number, spans: Span[], visual: { x0: number; x1:
 
 /** What about a story the home shows: a change in it marks the story briefly (D9). */
 export function storySignature(n: GraphNode): string {
-  return [n.tracker?.state ?? "", n.plan_status ?? "", n.runtime?.status ?? "", n.approval ?? "", n.question ? "asks" : ""].join("|");
+  return [
+    n.tracker?.state ?? "",
+    n.plan_status ?? "",
+    n.runtime?.status ?? "",
+    n.approval ?? "",
+    n.question ? "asks" : "",
+    n.delivery?.state ?? "",
+    String(n.delivery?.pulls?.length ?? 0),
+  ].join("|");
 }
 
 /** The stories whose state changed between two graphs. */

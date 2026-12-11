@@ -34,12 +34,19 @@ class Hub:
                  alerts: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
                  history: RunHistory | None = None,
                  notifications: Callable[[list[str]], list[dict[str, Any]]] | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 cnpg_deliveries: Callable[[], list[dict[str, Any]]] | None = None,
+                 attention_items: Callable[[], list[dict[str, Any]]] | None = None,
+                 backlog_provider: Callable[[Any], dict[str, Any] | None] | None = None):
         self.plan = plan
         # What the Sorties' notifications sent of these identifiers, as kept
         # (workbench.notifications), and the time their repeats count in.
         self.notifications = notifications
         self.clock = clock
+        # CNPG execution state callbacks (deliveries, attention inbox, backlog projection).
+        self.cnpg_deliveries = cnpg_deliveries
+        self.attention_items = attention_items
+        self.backlog_provider = backlog_provider
         # The other Sorties whose workers this project's stories may run on,
         # and the last state each gave, or why it gave none.
         self.peers = list(peers or [])
@@ -299,17 +306,52 @@ class Hub:
             except TimeoutError:
                 pass
 
+    def _read_cnpg_deliveries(self) -> list[dict[str, Any]]:
+        if self.cnpg_deliveries is None:
+            return []
+        try:
+            return list(self.cnpg_deliveries() or [])
+        except Exception:
+            log.exception("could not read CNPG deliveries")
+            return []
+
+    def _read_backlog(self) -> dict[str, Any] | None:
+        if self.backlog_provider is None:
+            return None
+        try:
+            return self.backlog_provider(self.plan.last_result)
+        except Exception:
+            log.exception("could not compute backlog projection")
+            return None
+
+    def _read_attention_items(self) -> list[dict[str, Any]] | None:
+        if self.attention_items is None:
+            return None
+        try:
+            return list(self.attention_items() or [])
+        except Exception:
+            log.exception("could not read CNPG attention items")
+            return None
+
     def rebuild(self) -> None:
         snap = self.plan.snapshot()
         doc = merge(snap["graph"], self.tracker)
         approvals, rereviews = self.records()
         states = [s for _, s, _ in self.states()]
+        cnpg_deliveries = self._read_cnpg_deliveries()
+        deliveries_by_key: dict[str, list[dict[str, Any]]] = {}
+        for row in cnpg_deliveries:
+            pk = str(row.get("plan_key") or "").strip()
+            if pk:
+                deliveries_by_key.setdefault(pk, []).append(row)
         if self.plan.signed:
             self.fields = signed_overlay(snap["graph"], self.plan.stories, self.tracker, self.previews(),
-                                         run_phases(states), merge_waits(states))
+                                         run_phases(states), merge_waits(states),
+                                         cnpg_deliveries=deliveries_by_key)
         else:
             self.fields = overlay(snap["graph"], self.plan.stories, approvals, rereviews, self.tracker, self.pulls(),
-                                  self.previews(), run_phases(states), merge_waits(states))
+                                  self.previews(), run_phases(states), merge_waits(states),
+                                  cnpg_deliveries=deliveries_by_key)
         supervisor, acted_on = supervisor_view(self.agent_state, doc["nodes"],
                                                [(p.name, s) for p, s in self._peer_pairs()], self.sortie.name)
         statements = {i: q["statement"] for i, q in self.questions.items() if q["statement"]}
@@ -367,7 +409,7 @@ class Hub:
         doc["supervisor"] = supervisor
         doc["sync"] = self.sync_status
         doc["fleet"] = self.fleet
-        doc["home"] = self.home = self._home(doc, snap)
+        doc["home"] = self.home = self._home(doc, snap, cnpg_deliveries=cnpg_deliveries)
         self.doc = doc
         self._publish(doc)
         approved = approved_digest(snap["graph"], self.fields) if snap["valid"] else None
@@ -386,8 +428,12 @@ class Hub:
         self.doc["home"] = self.home = self._home(self.doc, self.plan.snapshot())
         self._publish(self.doc)
 
-    def _home(self, doc: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
+    def _home(self, doc: dict[str, Any], snap: dict[str, Any],
+              cnpg_deliveries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         sortie = doc.get("sortie") or {}
+        deliveries = self._read_cnpg_deliveries() if cnpg_deliveries is None else cnpg_deliveries
+        backlog = self._read_backlog()
+        attention = self._read_attention_items()
         try:
             home = build_home(
                 graph=snap["graph"], nodes=doc.get("nodes") or [], fields=self.fields, planning=self.plan.planning,
@@ -395,6 +441,9 @@ class Hub:
                 errors=len(snap["errors"]), history=self.history,
                 questions=home_questions(self.open_questions(), doc.get("nodes") or []),
                 faults=home_faults(self.faults), fault_held={k for f in self.faults for k in f["keys"]},
+                deliveries=deliveries,
+                attention_items=attention,
+                backlog=backlog,
                 health_inputs={
                     "reachable": bool(sortie.get("reachable")), "sortie_error": sortie.get("error"),
                     "dispatched": bool(sortie.get("dispatched")), "project": self.sortie.project,

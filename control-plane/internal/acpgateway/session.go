@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 )
 
 const (
@@ -198,6 +199,17 @@ type acpBridgeSession struct {
 	mu          sync.Mutex
 	sessionID   string
 	sessionSent bool
+	activeModel string
+
+	usageMu         sync.Mutex
+	turnUsage       egress.UsageTokens
+	turnHasExplicit bool
+	turnPromptBytes int64
+	turnOutputBytes int64
+	sessUsage       egress.UsageTokens
+	sessCostUSD     *float64
+	sessEstimated   bool
+	lastQuotaSnap   *SubscriptionQuotaStatus
 }
 
 func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
@@ -257,6 +269,8 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 			Attempt:       key.Attempt,
 			Agent:         resolved.AgentName,
 			Model:         resolved.Model,
+			BillingMode:   resolved.BillingMode,
+			Account:       resolved.Account,
 			StopCause:     snap.StopCause,
 			FallbackCount: 1,
 			Errored:       true,
@@ -341,6 +355,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		driver:       drv,
 		conn:         conn,
 		reader:       rw.Reader,
+		activeModel:  resolved.Model,
 	}
 	g.totalSessions.Add(1)
 	g.activeSessions.Add(1)
@@ -380,18 +395,56 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 	var fallbackCount int64
 	errored := false
 	defer func() {
-		s.gw.otlp.emit(OTLPEvent{
-			Start:         startTime,
-			End:           s.gw.now().UTC(),
-			WorkstreamID:  s.workstreamID,
-			JobID:         s.key.JobID,
-			Attempt:       s.key.Attempt,
-			Agent:         s.resolved.AgentName,
-			Model:         s.resolved.Model,
-			StopCause:     stopCause,
-			FallbackCount: fallbackCount,
-			Errored:       errored,
-		})
+		model := s.currentModel()
+		s.usageMu.Lock()
+		u := s.sessUsage
+		var costCopy *float64
+		if s.sessCostUSD != nil {
+			c := *s.sessCostUSD
+			costCopy = &c
+		}
+		estimated := s.sessEstimated
+		var quotaCopy *SubscriptionQuotaStatus
+		if s.lastQuotaSnap != nil {
+			q := *s.lastQuotaSnap
+			if q.EstimatedQuotaUsedPct != nil {
+				p := *q.EstimatedQuotaUsedPct
+				q.EstimatedQuotaUsedPct = &p
+			}
+			quotaCopy = &q
+		}
+		s.usageMu.Unlock()
+
+		ev := OTLPEvent{
+			Start:            startTime,
+			End:              s.gw.now().UTC(),
+			WorkstreamID:     s.workstreamID,
+			JobID:            s.key.JobID,
+			Attempt:          s.key.Attempt,
+			Agent:            s.resolved.AgentName,
+			Model:            model,
+			BillingMode:      s.resolved.BillingMode,
+			Account:          s.resolved.Account,
+			InputTokens:      u.InputTokens,
+			OutputTokens:     u.OutputTokens,
+			CacheReadTokens:  u.CacheReadTokens,
+			CacheWriteTokens: u.CacheWriteTokens,
+			TotalTokens:      u.Total(),
+			CostUSD:          costCopy,
+			Estimated:        estimated,
+			StopCause:        stopCause,
+			FallbackCount:    fallbackCount,
+			Errored:          errored,
+		}
+		if quotaCopy != nil {
+			ev.WindowTokens = quotaCopy.TotalTokens
+			ev.WindowEstimatedTokens = quotaCopy.EstimatedWindowTokens
+			ev.WindowSeconds = quotaCopy.WindowSeconds
+			ev.QuotaUsedPct = quotaCopy.EstimatedQuotaUsedPct
+			ev.CalibrationSamples = quotaCopy.CalibrationSamples
+			ev.Confidence = quotaCopy.Confidence
+		}
+		s.gw.otlp.emit(ev)
 	}()
 
 	var err error
@@ -591,6 +644,29 @@ func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, e
 
 	tripped, _ := s.gw.breaker.Trip(cause, err.Error(), cooldown)
 	s.gw.fallbackSessions.Add(1)
+	if cause == StopQuotaExceeded {
+		observedCooldown := ParseQuotaCooldown(err, s.gw.now().UTC(), cooldown)
+		if qSnap := s.gw.recordQuotaTrip(s.resolved, s.currentModel(), observedCooldown); qSnap != nil {
+			s.usageMu.Lock()
+			q := *qSnap
+			s.lastQuotaSnap = &q
+			s.usageMu.Unlock()
+			tripAttrs := []any{
+				slog.String("job_id", s.key.JobID),
+				slog.String("provider", qSnap.Provider),
+				slog.String("account", qSnap.Account),
+				slog.String("model", qSnap.Model),
+				slog.Int64("tokens_consumed_in_window", qSnap.TokensConsumedInWindow),
+				slog.Int("calibration_samples", qSnap.CalibrationSamples),
+				slog.String("confidence", string(qSnap.Confidence)),
+				slog.Int64("observed_cooldown_seconds", qSnap.LastObservedCooldownSeconds),
+			}
+			if qSnap.EstimatedWindowCapacityTokens != nil {
+				tripAttrs = append(tripAttrs, slog.Int64("estimated_window_capacity_tokens", *qSnap.EstimatedWindowCapacityTokens))
+			}
+			s.gw.log.Warn("acp-gateway subscription quota trip calibrated", tripAttrs...)
+		}
+	}
 	s.gw.log.Warn("acp-gateway session: fallback triggered",
 		slog.String("job_id", s.key.JobID),
 		slog.Uint64("attempt", s.key.Attempt),
@@ -777,6 +853,9 @@ func (s *acpBridgeSession) handleSetModel(ctx context.Context, msg rpcEnvelope) 
 		}
 		return err
 	}
+	s.mu.Lock()
+	s.activeModel = p.ModelID
+	s.mu.Unlock()
 	return s.writeRPC(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 }
 
@@ -850,6 +929,20 @@ func (s *acpBridgeSession) handlePrompt(ctx context.Context, msg rpcEnvelope, li
 			return err
 		}
 	}
+	var promptBytes int64
+	if p.Text != "" {
+		promptBytes += int64(len(p.Text))
+	}
+	for _, blk := range p.Prompt {
+		promptBytes += int64(len(blk.Text))
+	}
+	s.usageMu.Lock()
+	s.turnUsage = egress.UsageTokens{}
+	s.turnHasExplicit = false
+	s.turnPromptBytes = promptBytes
+	s.turnOutputBytes = 0
+	s.usageMu.Unlock()
+
 	done, err := s.agent.StartPrompt(ctx, acpclient.PromptRequest{
 		SessionID: sid,
 		Prompt:    p.Prompt,
@@ -872,6 +965,7 @@ func (s *acpBridgeSession) handlePrompt(ctx context.Context, msg rpcEnvelope, li
 				}
 				return out.Err
 			}
+			s.recordCompletedTurn()
 			stopReason := cmp.Or(out.Result.StopReason, "end_turn")
 			return s.writeRPC(map[string]any{
 				"jsonrpc": "2.0",
@@ -908,6 +1002,8 @@ func (s *acpBridgeSession) handlePrompt(ctx context.Context, msg rpcEnvelope, li
 }
 
 func (s *acpBridgeSession) onUpdate(u acpclient.SessionUpdate) {
+	s.captureUpdateUsage(u)
+
 	s.mu.Lock()
 	sent := s.sessionSent
 	sid := s.sessionID
@@ -923,6 +1019,157 @@ func (s *acpBridgeSession) onUpdate(u acpclient.SessionUpdate) {
 			"update":    u.Raw,
 		},
 	})
+}
+
+func (s *acpBridgeSession) captureUpdateUsage(u acpclient.SessionUpdate) {
+	var outBytes int64
+	if u.Content != nil && u.Content.Text != "" {
+		outBytes = int64(len(u.Content.Text))
+	}
+	parsed, hasExplicit := extractUpdateUsage(u.Raw)
+	if outBytes == 0 && !hasExplicit {
+		return
+	}
+	s.usageMu.Lock()
+	s.turnOutputBytes += outBytes
+	if hasExplicit {
+		s.turnHasExplicit = true
+		if parsed.InputTokens > s.turnUsage.InputTokens {
+			s.turnUsage.InputTokens = parsed.InputTokens
+		}
+		if parsed.OutputTokens > s.turnUsage.OutputTokens {
+			s.turnUsage.OutputTokens = parsed.OutputTokens
+		}
+		if parsed.CacheReadTokens > s.turnUsage.CacheReadTokens {
+			s.turnUsage.CacheReadTokens = parsed.CacheReadTokens
+		}
+		if parsed.CacheWriteTokens > s.turnUsage.CacheWriteTokens {
+			s.turnUsage.CacheWriteTokens = parsed.CacheWriteTokens
+		}
+	}
+	s.usageMu.Unlock()
+}
+
+func (s *acpBridgeSession) recordCompletedTurn() {
+	s.usageMu.Lock()
+	turnUsage := s.turnUsage
+	estimated := false
+	if !s.turnHasExplicit && (s.turnPromptBytes > 0 || s.turnOutputBytes > 0) {
+		turnUsage = egress.EstimateTokensFromLengths(s.turnPromptBytes, s.turnOutputBytes)
+		estimated = true
+	}
+	s.turnUsage = egress.UsageTokens{}
+	s.turnHasExplicit = false
+	s.turnPromptBytes = 0
+	s.turnOutputBytes = 0
+	s.usageMu.Unlock()
+
+	model := s.currentModel()
+	costUSD, quotaSnap := s.gw.recordUsage(s.workstreamID, s.key.JobID, s.resolved, model, turnUsage)
+
+	s.usageMu.Lock()
+	s.sessUsage.InputTokens += turnUsage.InputTokens
+	s.sessUsage.OutputTokens += turnUsage.OutputTokens
+	s.sessUsage.CacheReadTokens += turnUsage.CacheReadTokens
+	s.sessUsage.CacheWriteTokens += turnUsage.CacheWriteTokens
+	if estimated {
+		s.sessEstimated = true
+	}
+	if costUSD != nil {
+		var cur float64
+		if s.sessCostUSD != nil {
+			cur = *s.sessCostUSD
+		}
+		next := cur + *costUSD
+		s.sessCostUSD = &next
+	}
+	if quotaSnap != nil {
+		q := *quotaSnap
+		s.lastQuotaSnap = &q
+	}
+	s.usageMu.Unlock()
+}
+
+func (s *acpBridgeSession) currentModel() string {
+	s.mu.Lock()
+	m := s.activeModel
+	s.mu.Unlock()
+	if m != "" {
+		return m
+	}
+	return s.resolved.Model
+}
+
+type acpUsageFields struct {
+	InputTokens               int64 `json:"input_tokens"`
+	InputTokensCamel          int64 `json:"inputTokens"`
+	PromptTokens              int64 `json:"prompt_tokens"`
+	PromptTokensCamel         int64 `json:"promptTokens"`
+	OutputTokens              int64 `json:"output_tokens"`
+	OutputTokensCamel         int64 `json:"outputTokens"`
+	CompletionTokens          int64 `json:"completion_tokens"`
+	CompletionTokensCamel     int64 `json:"completionTokens"`
+	CacheReadInputTokens      int64 `json:"cache_read_input_tokens"`
+	CacheReadInputTokensCamel int64 `json:"cacheReadInputTokens"`
+	CacheReadTokens           int64 `json:"cache_read_tokens"`
+	CacheReadTokensCamel      int64 `json:"cacheReadTokens"`
+	CachedTokens              int64 `json:"cached_tokens"`
+	CachedTokensCamel         int64 `json:"cachedTokens"`
+	CacheCreationInputTokens  int64 `json:"cache_creation_input_tokens"`
+	CacheCreationCamel        int64 `json:"cacheCreationInputTokens"`
+	CacheWriteTokens          int64 `json:"cache_write_tokens"`
+	CacheWriteTokensCamel     int64 `json:"cacheWriteTokens"`
+}
+
+func (f acpUsageFields) toUsageTokens() (egress.UsageTokens, bool) {
+	inTok := max(f.InputTokens, f.InputTokensCamel, f.PromptTokens, f.PromptTokensCamel)
+	outTok := max(f.OutputTokens, f.OutputTokensCamel, f.CompletionTokens, f.CompletionTokensCamel)
+	cacheRead := max(f.CacheReadInputTokens, f.CacheReadInputTokensCamel, f.CacheReadTokens, f.CacheReadTokensCamel, f.CachedTokens, f.CachedTokensCamel)
+	cacheWrite := max(f.CacheCreationInputTokens, f.CacheCreationCamel, f.CacheWriteTokens, f.CacheWriteTokensCamel)
+	u := egress.UsageTokens{
+		InputTokens:      max(inTok, 0),
+		OutputTokens:     max(outTok, 0),
+		CacheReadTokens:  max(cacheRead, 0),
+		CacheWriteTokens: max(cacheWrite, 0),
+	}
+	return u, u.Total() > 0
+}
+
+// extractUpdateUsage extracts numeric token counters from a session/update JSON
+// payload without retaining any prompt, completion, or credential strings.
+func extractUpdateUsage(raw json.RawMessage) (egress.UsageTokens, bool) {
+	if len(raw) == 0 {
+		return egress.UsageTokens{}, false
+	}
+	var env struct {
+		acpUsageFields
+		Usage      *acpUsageFields `json:"usage"`
+		TokenUsage *acpUsageFields `json:"tokenUsage"`
+		Meta       *struct {
+			Usage      *acpUsageFields `json:"usage"`
+			TokenUsage *acpUsageFields `json:"tokenUsage"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return egress.UsageTokens{}, false
+	}
+	for _, candidate := range []*acpUsageFields{env.Usage, env.TokenUsage} {
+		if candidate != nil {
+			if u, ok := candidate.toUsageTokens(); ok {
+				return u, true
+			}
+		}
+	}
+	if env.Meta != nil {
+		for _, candidate := range []*acpUsageFields{env.Meta.Usage, env.Meta.TokenUsage} {
+			if candidate != nil {
+				if u, ok := candidate.toUsageTokens(); ok {
+					return u, true
+				}
+			}
+		}
+	}
+	return env.toUsageTokens()
 }
 
 func (s *acpBridgeSession) activeSessionID() string {

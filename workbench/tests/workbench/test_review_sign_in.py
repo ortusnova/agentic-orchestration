@@ -18,13 +18,12 @@ KEY = "the-previews-review-key"
 
 
 def test_the_review_key_signs_the_review_in(tmp_path):
-    client = TestClient(create_app(make_config(None, home=tmp_path / "home", review_key=KEY, sync_enabled=False)))
+    with TestClient(create_app(make_config(None, home=tmp_path / "home", review_key=KEY, sync_enabled=False))) as client:
+        r = client.get("/api/me", headers={REVIEW_KEY_HEADER: KEY, REVIEW_JOB_HEADER: "ONS-125"})
 
-    r = client.get("/api/me", headers={REVIEW_KEY_HEADER: KEY, REVIEW_JOB_HEADER: "ONS-125"})
-
-    assert r.status_code == 200
-    assert r.json()["identity"]["name"] == "Review of ONS-125"
-    assert client.get("/api/projects", headers={REVIEW_KEY_HEADER: KEY}).status_code == 200
+        assert r.status_code == 200
+        assert r.json()["identity"]["name"] == "Review of ONS-125"
+        assert client.get("/api/projects", headers={REVIEW_KEY_HEADER: KEY}).status_code == 200
 
 
 @pytest.mark.parametrize("headers", [{}, {REVIEW_KEY_HEADER: "made-up"}, {REVIEW_KEY_HEADER: ""}])

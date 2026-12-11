@@ -3,6 +3,7 @@
     "cloud": {
       "base_url": "https://api.anthropic.com/v1",
       "transport": "nono",
+      "billing_mode": "api",
       "headers": {
         "x-api-key": "cp-egress-placeholder"
       },
@@ -11,12 +12,14 @@
     "taichi": {
       "base_url": "http://taichi:8000/v1",
       "transport": "direct",
+      "billing_mode": "local",
       "allow_http": true,
       "timeout": "30s"
     },
     "system": {
       "base_url": "https://api.openai.com/v1",
       "transport": "nono",
+      "billing_mode": "api",
       "headers": {
         "Authorization": "Bearer cp-egress-placeholder"
       },

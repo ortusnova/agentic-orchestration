@@ -33,9 +33,58 @@ No one approves it, so it never reads ``draft``.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from .delivery import pending
+from .delivery import pending, pull_url
+
+_PR_URL_SUFFIX = re.compile(r"/(?:pull|pulls)/\d+/?$")
+
+
+def delivery_commit_url(
+    pr_url: str | None,
+    repository: str | None,
+    merge_commit_sha: str | None,
+    forge_kind: str = "github",
+) -> str | None:
+    """Derive a commit attribution link for a CNPG delivery record."""
+    sha = (merge_commit_sha or "").strip()
+    if not sha:
+        return None
+    url = (pr_url or "").strip()
+    if url and _PR_URL_SUFFIX.search(url):
+        return _PR_URL_SUFFIX.sub(f"/commit/{sha}", url)
+    repo = (repository or "").strip().strip("/")
+    if repo and forge_kind == "github":
+        return f"https://github.com/{repo}/commit/{sha}"
+    return None
+
+
+def cnpg_delivery_overlay(rows: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Convert CNPG ``deliveries`` rows for one story into a ``delivery`` overlay."""
+    if not rows:
+        return None
+    pulls = []
+    for row in rows:
+        ref = row.get("pr_ref") or f"{row.get('repository', '')}#{row.get('pr_number', '')}"
+        pr_url = row.get("pr_url") or pull_url(ref) or ""
+        sha = (row.get("merge_commit_sha") or "").strip() or None
+        forge_kind = row.get("forge_kind") or "github"
+        pulls.append({
+            "ref": ref,
+            "state": "merged",
+            "url": pr_url,
+            "merge_commit": sha,
+            "merge_commit_url": delivery_commit_url(pr_url, row.get("repository"), sha, forge_kind),
+            "merged_at": row.get("merged_at") or None,
+            "reason": None,
+            "attribution": row.get("attribution") or None,
+            "source": row.get("source") or None,
+            "forge_kind": forge_kind,
+            "head_branch": row.get("head_branch") or None,
+            "pr_title": row.get("pr_title") or None,
+        })
+    return {"state": "delivered", "pulls": pulls}
 
 
 def tracker_by_key(tracker: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -129,13 +178,15 @@ def overlay(graph: dict[str, Any] | None, stories: dict[str, dict], approvals: d
             rereviews: dict[str, dict], tracker: dict[str, Any] | None,
             pulls: dict[str, dict[str, Any]] | None = None,
             previews: dict[str, dict[str, Any]] | None = None, phases: dict[str, str] | None = None,
-            merge_waits: set[str] | None = None) -> dict[str, dict[str, Any]]:
+            merge_waits: set[str] | None = None,
+            cnpg_deliveries: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, dict[str, Any]]:
     """The plan fields of each story node, by plan key. ``pulls`` holds what
     GitHub reported of each pull request a story names, ``previews`` the
     preview of each ``review: ui`` story's pull request, ``phases`` the
-    phase of each story's run in Sortie's state, and ``merge_waits`` the
+    phase of each story's run in Sortie's state, ``merge_waits`` the
     stories whose pull request Sortie's merge watch holds, all by tracker
-    identifier."""
+    identifier, and ``cnpg_deliveries`` holds automatic merged PR deliveries
+    recorded in CNPG by plan key."""
     if not graph:
         return {}
     by_key = tracker_by_key(tracker)
@@ -145,7 +196,16 @@ def overlay(graph: dict[str, Any] | None, stories: dict[str, dict], approvals: d
     nodes = {n["plan_key"]: n for n in graph["nodes"]}
     approved = {n["plan_key"] for n in graph["nodes"] if n["kind"] == "story" and n["approval"] == "approved"}
     ui = {key for key in story_keys if built_unapproved(nodes[key], (stories.get(key) or {}).get("review"))}
-    deliveries = {key: delivery((stories.get(key) or {}).get("delivered_by"), pulls) for key in story_keys}
+    deliveries: dict[str, dict[str, Any] | None] = {}
+    for key in story_keys:
+        declared = delivery((stories.get(key) or {}).get("delivered_by"), pulls)
+        cnpg_del = cnpg_delivery_overlay((cnpg_deliveries or {}).get(key))
+        if declared and declared["state"] == "delivered":
+            deliveries[key] = declared
+        elif cnpg_del is not None:
+            deliveries[key] = cnpg_del
+        else:
+            deliveries[key] = declared
     delivered = {key for key, d in deliveries.items() if d and d["state"] == "delivered"}
     # What lets a dependent go: approved, built before its approval, or
     # delivered. A story whose pull requests do not confirm its delivery is
@@ -258,7 +318,8 @@ def decide_command(action: str, key: str, reason: bool = False) -> str:
 
 def signed_overlay(graph: dict[str, Any] | None, stories: dict[str, dict], tracker: dict[str, Any] | None,
                    previews: dict[str, dict[str, Any]] | None = None, phases: dict[str, str] | None = None,
-                   merge_waits: set[str] | None = None) -> dict[str, dict[str, Any]]:
+                   merge_waits: set[str] | None = None,
+                   cnpg_deliveries: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, dict[str, Any]]:
     """The plan fields of each story of a store with signed decisions (spec
     store ``plan-decisions-in-git``). The validator derives each story's
     state from the signed records; the workbench only shows it, and shows
@@ -277,7 +338,8 @@ def signed_overlay(graph: dict[str, Any] | None, stories: dict[str, dict], track
     nodes = {n["plan_key"]: n for n in graph["nodes"]}
     state = {k: (stories.get(k) or {}).get("state") or {"state": "draft", "reason": "", "lineage": [k],
                                                         "approvable": True, "why_not": ""} for k in story_keys}
-    passes = {k for k in story_keys if state[k]["state"] in ("approved", "delivered")}
+    cnpg_map = {k: cnpg_delivery_overlay((cnpg_deliveries or {}).get(k)) for k in story_keys}
+    passes = {k for k in story_keys if state[k]["state"] in ("approved", "delivered") or cnpg_map[k] is not None}
     blockers: dict[str, list[str]] = {}
     for b in graph["blocks"]:
         if b["blocker"] in story_keys and b["blocked"] in story_keys:
@@ -288,17 +350,19 @@ def signed_overlay(graph: dict[str, Any] | None, stories: dict[str, dict], track
         t = by_key.get(key)
         review = (stories.get(key) or {}).get("review", "human")
         started = is_started(t, plan_states)
+        cnpg_del = cnpg_map[key]
+        effective_state = "delivered" if cnpg_del is not None else s["state"]
         fields: dict[str, Any] = {
             "plan_status": None, "held_by": [], "rereview": None, "frozen": started,
             "approved_by": None, "approved_at": None, "review": review,
             "supersedes": (stories.get(key) or {}).get("supersedes"),
-            "stale_release": False, "delivery": None, "preview": None,
-            "state": s["state"], "state_reason": s.get("reason", ""), "lineage": s.get("lineage", [key]),
+            "stale_release": False, "delivery": cnpg_del, "preview": None,
+            "state": effective_state, "state_reason": s.get("reason", ""), "lineage": s.get("lineage", [key]),
             "decide": [],
         }
-        if s["state"] in ("delivered", "cancelled", "retired", "needs_revision"):
-            fields["plan_status"] = s["state"]
-        elif s["state"] == "approved":
+        if effective_state in ("delivered", "cancelled", "retired", "needs_revision"):
+            fields["plan_status"] = effective_state
+        elif effective_state == "approved":
             ident = (t or {}).get("identifier")
             if started and review == "ui" and not (t or {}).get("terminal"):
                 fields["preview"] = (previews or {}).get(ident or "")
@@ -314,13 +378,13 @@ def signed_overlay(graph: dict[str, Any] | None, stories: dict[str, dict], track
             fields["plan_status"] = "needs_spec"
         else:
             fields["plan_status"] = "draft"
-        if s["state"] == "approved":
+        if effective_state == "approved":
             fields["decide"] = [{"action": "withdraw", "command": decide_command("withdraw", key, reason=True)}]
         elif s.get("approvable") and fields["plan_status"] == "draft":
             fields["decide"] = [{"action": "approve", "command": decide_command("approve", key)}]
         elif not s.get("approvable") and s.get("why_not"):
             fields["decide_blocked"] = s["why_not"]
-        if s["state"] not in ("delivered", "cancelled", "retired"):
+        if effective_state not in ("delivered", "cancelled", "retired"):
             fields["decide"].append({"action": "cancel", "command": decide_command("cancel", key, reason=True)})
         out[key] = fields
     return out

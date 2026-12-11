@@ -51,6 +51,31 @@ SORTIE_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 NOTIFY_KINDS = ("slack", "discord", "telegram", "webhook")
 # Pluggable escalation push backends for human-attention inbox items.
 ESCALATION_KINDS = ("webhook", "ntfy", "pushover")
+FORGE_KINDS = ("github", "forgejo")
+SUPPORTED_DB_SCHEMES = ("postgres://", "postgresql://", "sqlite://")
+
+
+def _database_url(env: dict[str, str]) -> str:
+    url = _secret_from_env_or_file(env, "WORKBENCH_DATABASE_URL")
+    if not url:
+        return ""
+    if not url.startswith(SUPPORTED_DB_SCHEMES):
+        raise ConfigError(
+            "WORKBENCH_DATABASE_URL must start with postgresql://, postgres://, or sqlite://"
+        )
+    return url
+
+
+def _forge_poll_seconds(value: str) -> float:
+    if not value.strip():
+        return 60.0
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise ConfigError(f"WORKBENCH_FORGE_POLL_SECONDS is not a number: {value!r}") from exc
+    if seconds < 0:
+        raise ConfigError("WORKBENCH_FORGE_POLL_SECONDS must be >= 0")
+    return seconds
 
 
 def _secret_from_env_or_file(env: dict[str, str], var: str) -> str:
@@ -233,6 +258,10 @@ class Config:
     # live LLM spend/quota visibility and audited operator budget overrides.
     egress_url: str = ""
     egress_token: str = field(default="", repr=False)
+    # Optional acp-gateway base URL (WORKBENCH_ACP_GATEWAY_URL) for live
+    # subscription quota calibration and circuit-breaker status ingestion.
+    acp_gateway_url: str = ""
+    acp_gateway_token: str = field(default="", repr=False)
     # Optional bearer token for thin `ao` CLI operator authentication.
     operator_token: str = field(default="", repr=False)
     # Optional escalation push notification emitter (webhook, ntfy, pushover).
@@ -242,6 +271,14 @@ class Config:
     escalation_user: str = ""
     escalation_max_retries: int = 3
     escalation_dedup_seconds: float = 3600.0
+    # CNPG Postgres DSN (WORKBENCH_DATABASE_URL). When empty, falls back to SQLite under home.
+    database_url: str = field(default="", repr=False)
+    # Forge webhook HMAC verification & incremental poll sync (GitHub / Forgejo).
+    forge_webhook_secret: str = field(default="", repr=False)
+    forge_kind: str = ""
+    forge_url: str = ""
+    forge_token: str = field(default="", repr=False)
+    forge_poll_seconds: float = 60.0
 
     @property
     def proxy_auth(self) -> bool:
@@ -365,6 +402,21 @@ class Config:
             if escalation_kind == "pushover" and (not escalation_token or not escalation_user):
                 raise ConfigError("WORKBENCH_ESCALATION_TOKEN and WORKBENCH_ESCALATION_USER are required with WORKBENCH_ESCALATION_KIND=pushover")
         operator_token = _secret_from_env_or_file(env, "WORKBENCH_OPERATOR_TOKEN")
+        database_url = _database_url(env)
+        forge_webhook_secret = _secret_from_env_or_file(env, "WORKBENCH_FORGE_WEBHOOK_SECRET")
+        forge_kind = env.get("WORKBENCH_FORGE_KIND", "").strip().lower()
+        if forge_kind and forge_kind not in FORGE_KINDS:
+            raise ConfigError(f"WORKBENCH_FORGE_KIND {forge_kind!r} is not one of {', '.join(FORGE_KINDS)}")
+        forge_url = (
+            env.get("WORKBENCH_FORGE_URL", "").strip()
+            or env.get("WORKBENCH_FORGEJO_URL", "").strip()
+        ).rstrip("/")
+        forge_token = (
+            _secret_from_env_or_file(env, "WORKBENCH_FORGE_TOKEN")
+            or _secret_from_env_or_file(env, "WORKBENCH_FORGEJO_TOKEN")
+            or env.get("WORKBENCH_GITHUB_TOKEN", "").strip()
+        )
+        forge_poll_seconds = _forge_poll_seconds(env.get("WORKBENCH_FORGE_POLL_SECONDS", ""))
         prompt = env.get("WORKBENCH_PROMPT_FILE") or str(bundled("prompts/planning-session.md", "prompts/planning-session.md"))
         frontend = env.get("WORKBENCH_FRONTEND_DIR") or str(bundled("frontend", "frontend/dist"))
         return cls(
@@ -420,6 +472,12 @@ class Config:
                                if env.get("WORKBENCH_NOTIFY_TOKENS", "").strip() else None),
             egress_url=env.get("WORKBENCH_EGRESS_URL", "").strip().rstrip("/"),
             egress_token=env.get("WORKBENCH_EGRESS_TOKEN", "").strip() or env.get("WORKBENCH_SORTIE_TOKEN", ""),
+            acp_gateway_url=env.get("WORKBENCH_ACP_GATEWAY_URL", "").strip().rstrip("/"),
+            acp_gateway_token=(
+                env.get("WORKBENCH_ACP_GATEWAY_TOKEN", "").strip()
+                or env.get("WORKBENCH_EGRESS_TOKEN", "").strip()
+                or env.get("WORKBENCH_SORTIE_TOKEN", "")
+            ),
             operator_token=operator_token,
             escalation_kind=escalation_kind,
             escalation_url=escalation_url,
@@ -427,6 +485,12 @@ class Config:
             escalation_user=escalation_user,
             escalation_max_retries=escalation_max_retries,
             escalation_dedup_seconds=escalation_dedup_seconds,
+            database_url=database_url,
+            forge_webhook_secret=forge_webhook_secret,
+            forge_kind=forge_kind,
+            forge_url=forge_url,
+            forge_token=forge_token,
+            forge_poll_seconds=forge_poll_seconds,
         )
 
 

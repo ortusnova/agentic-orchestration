@@ -13,8 +13,15 @@ from fastapi import HTTPException
 
 from .alerts import Alerts
 from .autosync import SyncLoop, sync_project
+from .backlog_projection import (
+    build_project_backlog_from_result,
+    list_project_attention_items,
+    list_project_deliveries,
+    project_backlog_to_attention_items,
+)
 from .config import Config
 from .delivery import DeliveryWatch, GitHubClient, GitHubError
+from .execution_store import ExecutionStore
 from .hub import Hub
 from .plan_state import PlanState, watch
 from .preview import read_previews
@@ -39,36 +46,85 @@ class SignedFacts:
     cannot be read, the facts are unknown: the workbench then shows the
     states for a person to read, as ``planlib graph --offline`` does."""
 
-    def __init__(self, store: Path, config: Config, ttl: float = 120.0, read=None):
+    def __init__(self, store: Path, config: Config, ttl: float = 120.0, read=None,
+                 delivered_keys: Callable[[], set[str]] | None = None):
         self.store = store
         self.config = config
         self.ttl = ttl
         self._read = read
+        self._delivered_keys = delivered_keys
         self._facts = None
+        self.last_facts = None
         self._at = 0.0
         self.error = ""
+
+    def invalidate(self) -> None:
+        """Clear cached forge facts so the next refresh reads updated deliveries."""
+        self._facts = None
+        self._at = 0.0
 
     def inputs(self) -> dict[str, Any]:
         return {"root_key": self.config.plan_root_key or None, "facts": self.facts()}
 
     def facts(self):
-        if not (self.config.plan_repositories or self.config.plan_default_repository):
-            self.error = "no WORKBENCH_PLAN_REPOSITORIES: which stories started and were delivered is unknown"
-            return None
-        if self._facts is not None and time.monotonic() - self._at < self.ttl:
-            return self._facts
         from planlib.forge import ForgeError, read_facts
+        from planlib.state import Facts
         from planlib.store import load_store
 
-        read = self._read or read_facts
-        try:
-            self._facts = read(load_store(self.store), self.config.plan_repositories,
-                               self.config.plan_default_repository or None)
-            self._at, self.error = time.monotonic(), ""
-        except ForgeError as exc:
-            log.warning("the forge's facts are unknown: %s", exc)
-            self.error = str(exc)
-            self._facts = None
+        cnpg_delivered: set[str] = set()
+        if self._delivered_keys is not None:
+            try:
+                cnpg_delivered = set(self._delivered_keys())
+            except Exception:
+                log.exception("could not read delivered plan keys from execution store")
+
+        def _declared_delivered() -> set[str]:
+            try:
+                loaded = load_store(self.store)
+            except Exception:
+                return set()
+            return {
+                f"{change}/{d['id']}"
+                for change, bd in loaded.breakdowns.items()
+                for d in bd.doc["deliverables"]
+                if d.get("delivered_by")
+            }
+
+        if not (self.config.plan_repositories or self.config.plan_default_repository):
+            self.error = "no WORKBENCH_PLAN_REPOSITORIES: which stories started and were delivered is unknown"
+            if cnpg_delivered:
+                delivered = frozenset(cnpg_delivered | _declared_delivered())
+                merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
+                self.last_facts = merged
+                return merged
+            self.last_facts = None
+            return None
+        if self._facts is None or time.monotonic() - self._at >= self.ttl:
+            read = self._read or read_facts
+            try:
+                self._facts = read(load_store(self.store), self.config.plan_repositories,
+                                   self.config.plan_default_repository or None)
+                self._at, self.error = time.monotonic(), ""
+            except ForgeError as exc:
+                log.warning("the forge's facts are unknown: %s", exc)
+                self.error = str(exc)
+                self._facts = None
+        if self._facts is None:
+            if cnpg_delivered:
+                delivered = frozenset(cnpg_delivered | _declared_delivered())
+                merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
+                self.last_facts = merged
+                return merged
+            self.last_facts = None
+            return None
+        if cnpg_delivered:
+            merged = Facts(
+                started=self._facts.started | cnpg_delivered,
+                delivered=(self._facts.delivered or frozenset()) | cnpg_delivered,
+            )
+            self.last_facts = merged
+            return merged
+        self.last_facts = self._facts
         return self._facts
 
 
@@ -79,12 +135,17 @@ class ProjectRuntime:
     def __init__(self, project: Project, store: Path, config: Config, sortie: SortieClient,
                  sessions: SessionManager, validate=None, registry: Registry | None = None, broker_transport=None,
                  github: GitHubClient | None = None, peers: dict[str, SortieClient] | None = None,
-                 alerts: Alerts | None = None, clock: Callable[[], float] = time.time):
+                 alerts: Alerts | None = None, clock: Callable[[], float] = time.time,
+                 delivered_keys: Callable[[], set[str]] | None = None,
+                 execution_store: ExecutionStore | None = None):
         self.project = project
         self.store = store
         self.config = config
         self.registry = registry
-        self.signed_facts = SignedFacts(store, config)
+        self.execution_store = execution_store
+        if delivered_keys is None and execution_store is not None:
+            delivered_keys = lambda: execution_store.delivered_plan_keys(project=project.slug)
+        self.signed_facts = SignedFacts(store, config, delivered_keys=delivered_keys)
         self.plan = PlanState(store, inputs=self.plan_inputs, signed=self.signed_facts.inputs,
                               **({"validate": validate} if validate else {}))
         # The pull requests the stories name in delivered_by, looked up on GitHub.
@@ -96,7 +157,10 @@ class ProjectRuntime:
                        previews=lambda: read_previews(config.previews_file),
                        alerts=(lambda qs: alerts.observe(project.slug, qs)) if alerts is not None else None,
                        history=RunHistory(RunWorkers(config.home / "run-workers" / f"{project.slug}.json")),
-                       notifications=registry.notifications if registry is not None else None, clock=clock)
+                       notifications=registry.notifications if registry is not None else None, clock=clock,
+                       cnpg_deliveries=self._cnpg_deliveries if execution_store is not None else None,
+                       attention_items=self._attention_items if execution_store is not None else None,
+                       backlog_provider=self._project_backlog if execution_store is not None else None)
         self.deliveries.on_change = self.hub.rebuild
         self._own_github = github is None
         self.sessions = sessions
@@ -119,6 +183,35 @@ class ProjectRuntime:
     @property
     def slug(self) -> str:
         return self.project.slug
+
+    def _cnpg_deliveries(self) -> list[dict[str, Any]]:
+        if self.execution_store is None:
+            return []
+        return list_project_deliveries(
+            self.execution_store,
+            self.slug,
+            story_keys=(self.plan.stories or {}).keys(),
+        )
+
+    def _project_backlog(self, result: Any) -> dict[str, Any] | None:
+        if self.execution_store is None:
+            return None
+        delivered = self.execution_store.delivered_plan_keys(project=self.slug)
+        doc = build_project_backlog_from_result(
+            self.slug,
+            result,
+            delivered,
+            signed_facts=self.signed_facts.last_facts,
+        )
+        if doc is not None:
+            projected = project_backlog_to_attention_items(self.slug, doc)
+            self.execution_store.reconcile_backlog_items(self.slug, projected)
+        return doc
+
+    def _attention_items(self) -> list[dict[str, Any]]:
+        if self.execution_store is None:
+            return []
+        return list_project_attention_items(self.execution_store, self.slug)
 
     def records(self) -> tuple[dict[str, dict], dict[str, dict]]:
         """The approvals and re-reviews the workbench holds: none. A
@@ -236,7 +329,9 @@ class ProjectManager:
     def __init__(self, config: Config, registry: Registry, sortie: SortieClient,
                  session_factory: SessionFactory | None = None, validate=None, broker_transport=None,
                  github: GitHubClient | None = None, peers: dict[str, SortieClient] | None = None,
-                 alerts: Alerts | None = None, clock: Callable[[], float] = time.time):
+                 alerts: Alerts | None = None, clock: Callable[[], float] = time.time,
+                 delivered_keys: Callable[[str], set[str]] | None = None,
+                 execution_store: ExecutionStore | None = None):
         self.config = config
         self.clock = clock
         self.github = github
@@ -246,9 +341,22 @@ class ProjectManager:
         self.registry = registry
         self.sortie = sortie
         self.validate = validate
+        self._delivered_keys = delivered_keys
+        self.execution_store = execution_store
         self.session_factory = session_factory or self._default_sessions
         self.runtimes: dict[str, ProjectRuntime] = {}
         self._lock = asyncio.Lock()
+
+    def rebuild_hubs(self, project: str = "") -> None:
+        """Rebuild and fan out SSE updates for one project or all open projects."""
+        slug = (project or "").strip()
+        if slug:
+            rt = self.runtimes.get(slug)
+            if rt is not None:
+                rt.hub.rebuild()
+            return
+        for rt in list(self.runtimes.values()):
+            rt.hub.rebuild()
 
     def _default_sessions(self, project: Project, store: Path, runtime_dir: Path) -> SessionManager:
         c = self.config
@@ -287,9 +395,10 @@ class ProjectManager:
     async def _open(self, project: Project) -> ProjectRuntime:
         store = project.store(self.config.home)
         sessions = self.session_factory(project, store, self.runtime_dir(project))
+        dk = (lambda slug=project.slug: self._delivered_keys(slug)) if self._delivered_keys is not None else None
         rt = ProjectRuntime(project, store, self.config, self.sortie, sessions, self.validate, self.registry,
                             broker_transport=self.broker_transport, github=self.github, peers=self.peers, alerts=self.alerts,
-                            clock=self.clock)
+                            clock=self.clock, delivered_keys=dk, execution_store=self.execution_store)
         self.runtimes[project.slug] = rt
         await rt.start()
         return rt

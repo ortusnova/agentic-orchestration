@@ -1,7 +1,11 @@
 /** The workbench backend: the browser's only server. */
 import type { About, Identity } from "./identity.svelte";
+import type { BillingMode, QuotaConfidence } from "./billing";
 import type { Fleet } from "./fleet";
+import type { AttentionInbox, AttentionItem, HomeDelivery } from "./home";
 import type { MergedGraph, ProjectSummary, Supervisor, SyncStatus, TrackerProject } from "./types";
+
+export type { BillingMode, QuotaConfidence } from "./billing";
 
 export class ApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly body: unknown = null) {
@@ -37,6 +41,15 @@ export const api = {
     request<{ project: ProjectSummary; tracker: TrackerProject | null; tracker_error: string | null }>("GET", projectPath(slug)),
   renameProject: (slug: string, name: string) => request<{ project: ProjectSummary }>("PATCH", projectPath(slug), { name }),
   deleteProject: (slug: string) => request<{ deleted: string; store_path: string; huly_project: string }>("DELETE", projectPath(slug)),
+  inbox: (project?: string) =>
+    request<AttentionInbox>("GET", project ? `/api/v1/inbox?project=${encodeURIComponent(project)}` : "/api/v1/inbox"),
+  deliveries: (project?: string) =>
+    request<{ deliveries: HomeDelivery[]; total: number }>(
+      "GET",
+      project ? `/api/v1/deliveries?project=${encodeURIComponent(project)}` : "/api/v1/deliveries",
+    ),
+  gateDecision: (gateId: string, body: { decision: "approve" | "reject"; reason?: string; comment?: string }) =>
+    request<{ item: AttentionItem; audit_id: number }>("POST", `/api/ao/gates/${encodeURIComponent(gateId)}/decision`, body),
 };
 
 export const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`;
@@ -78,17 +91,78 @@ export function projectApi(slug: string) {
   };
 }
 
-/** One job or workstream's cumulative LLM usage and quota status from cp-egress. */
-export interface EgressSubjectUsage {
-  id: string;
-  scope: "job" | "workstream";
-  workstream_id?: string;
+/** One empirical 429 / RESOURCE_EXHAUSTED calibration trip observation. */
+export interface SubscriptionQuotaTrip {
+  tokens_consumed_in_window: number;
+  window_elapsed: string;
+  window_elapsed_seconds: number;
+  observed_cooldown: string;
+  observed_cooldown_seconds: number;
+  timestamp: string;
+}
+
+/** Empirical rolling-window quota status for one subscription (provider, account, model) bucket. */
+export interface SubscriptionQuota {
+  provider: string;
+  account: string;
+  model: string;
+  billing_mode: BillingMode;
+  source?: string;
+  window?: string;
+  window_seconds?: number;
+  window_started_at?: string;
+  window_resets_at?: string;
+  window_elapsed_seconds?: number;
+  active?: boolean;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  tokens_consumed_in_window: number;
+  window_tokens_used: number;
+  total_tokens: number;
+  requests?: number;
+  estimated_window_tokens?: number | null;
+  estimated_window_capacity_tokens: number | null;
+  estimated_quota_used_pct: number | null;
+  calibration_samples: number;
+  confidence: QuotaConfidence;
+  trip_count?: number;
+  last_trip_at?: string | null;
+  last_observed_cooldown?: string;
+  last_observed_cooldown_seconds?: number;
+  recent_trips?: SubscriptionQuotaTrip[];
+  updated_at?: string;
+}
+
+/** Aggregated usage totals for one billing mode (api, subscription, or local). */
+export interface BillingModeSummary {
+  billing_mode: BillingMode;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
   total_tokens: number;
-  cost_usd: number;
+  requests: number;
+  job_count: number;
+  cost_usd: number | null;
+}
+
+/** One job or workstream's cumulative LLM usage and quota status from cp-egress. */
+export interface EgressSubjectUsage {
+  id: string;
+  scope: "job" | "workstream";
+  workstream_id?: string;
+  billing_mode?: BillingMode;
+  provider?: string;
+  account?: string;
+  model?: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd: number | null;
   requests: number;
   limit_usd: number;
   limit_tokens: number;
@@ -99,6 +173,10 @@ export interface EgressSubjectUsage {
   blocked: boolean;
   stop_reason?: string;
   breaches: number;
+  estimated_quota_used_pct?: number | null;
+  calibration_samples?: number;
+  confidence?: QuotaConfidence;
+  window_tokens_used?: number;
 }
 
 export interface EgressOverrideRecord {
@@ -114,10 +192,15 @@ export interface EgressOverrideRecord {
 
 export interface EgressUsage {
   configured: boolean;
+  acp_gateway_configured?: boolean;
   pricing_version?: string;
   jobs: Record<string, EgressSubjectUsage>;
   workstreams: Record<string, EgressSubjectUsage>;
   overrides: EgressOverrideRecord[];
+  billing_modes?: Record<string, BillingModeSummary>;
+  subscription_quotas?: SubscriptionQuota[];
+  acp_breaker?: { state?: string; trip_count?: number; blocked_count?: number } | null;
+  warnings?: string[];
 }
 
 export interface BudgetOverrideBody {

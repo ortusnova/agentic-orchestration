@@ -539,7 +539,7 @@ func (d *Daemon) refusal(o *protocol.Offer) (protocol.Allocation, string) {
 	if o.Run.Harness == protocol.HarnessAgyACP {
 		return protocol.Allocation{}, "run.harness \"agy-acp\" was removed in control-plane-acp-gateway; route ACP sessions through acp-gateway"
 	}
-	if err := validateSandboxTunnelOffer(o); err != nil {
+	if err := d.validateSandboxTunnelOffer(o); err != nil {
 		return protocol.Allocation{}, err.Error()
 	}
 	s, err := d.probe.Snapshot(d.cfg.DiskPath)

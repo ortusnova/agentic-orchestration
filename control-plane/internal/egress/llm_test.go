@@ -407,7 +407,7 @@ func TestLLMChainedMITM_AnthropicSSE_OpenAIGzip_NoSecretInGate(t *testing.T) {
 		t.Fatalf("unexpected job usage: %+v", j)
 	}
 	ws := snap.Workstreams["ws-core"]
-	if ws.TotalTokens != 2300 || ws.CostUSD <= 0 {
+	if ws.TotalTokens != 2300 || ws.CostUSD == nil || *ws.CostUSD <= 0 {
 		t.Fatalf("unexpected workstream usage: %+v", ws)
 	}
 }
@@ -746,7 +746,7 @@ func TestLLMRestartStatePersistence(t *testing.T) {
 		t.Fatalf("restarted gate dialed nono despite persisted quota breach")
 	}
 	_, snap := env2.getUsage(t, controlToken)
-	if snap.PricingVersion != "test-v1" || math.Abs(snap.Jobs["ONS-PERSIST"].CostUSD-2.0) > 1e-6 {
+	if snap.PricingVersion != "test-v1" || snap.Jobs["ONS-PERSIST"].CostUSD == nil || math.Abs(*snap.Jobs["ONS-PERSIST"].CostUSD-2.0) > 1e-6 {
 		t.Fatalf("restarted usage snapshot = %+v", snap)
 	}
 }

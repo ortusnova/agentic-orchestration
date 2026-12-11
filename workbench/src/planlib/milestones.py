@@ -29,7 +29,8 @@ STORIES_WITH = {"all", "agent"}
 
 _ITEM = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.*?)\s*$")
 _NUMBER = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+")
-_TAG = re.compile(r"\s*\[(metal|operator)\]\s*$")
+_TAG_LEADING = re.compile(r"^\[(metal|operator)\](?:\s+|$)")
+_TAG_TRAILING = re.compile(r"\s*\[(metal|operator)\]\s*$")
 
 IMPLICIT_ID = "project"
 
@@ -40,22 +41,35 @@ IMPLICIT_ID = "project"
 def parse_tasks(text: str, change: str = "") -> list[dict[str, Any]]:
     """Each checklist item of a tasks.md: its number, text, kind and whether it is ticked.
 
-    An item whose line ends with ``[metal]`` is a metal task, with
-    ``[operator]`` an operator task, and any other an agent task."""
+    An item with a leading or trailing ``[metal]`` tag is a metal task, with
+    ``[operator]`` an operator task, and any other an agent task. Leading tags
+    are accepted both before and after the item number (e.g.
+    ``- [ ] 1.1 [operator] ...`` or ``- [ ] [operator] 1.1 ...``)."""
     out = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         m = _ITEM.match(line)
         if not m:
             continue
         body = m.group(2)
-        tag = _TAG.search(body)
-        kind = tag.group(1) if tag else "agent"
-        if tag:
-            body = body[: tag.start()]
+        kind = "agent"
+        lead = _TAG_LEADING.match(body)
+        if lead:
+            kind = lead.group(1)
+            body = body[lead.end():]
         num = _NUMBER.match(body)
         number = num.group(1) if num else None
         if num:
             body = body[num.end():]
+        if kind == "agent":
+            lead = _TAG_LEADING.match(body)
+            if lead:
+                kind = lead.group(1)
+                body = body[lead.end():]
+        trail = _TAG_TRAILING.search(body)
+        if trail:
+            if kind == "agent":
+                kind = trail.group(1)
+            body = body[: trail.start()]
         out.append({
             "change": change,
             "id": f"{change}#{number or f'L{lineno}'}",
@@ -297,13 +311,87 @@ def membership(ordered: list[dict[str, Any]], stories: dict[str, list[str]], gra
     return out
 
 
+def _is_active_change_name(name: str) -> bool:
+    return bool(name) and name != "archive" and not name.startswith(".") and not name.startswith("archive/")
+
+
+def change_milestones(milestones: list[dict[str, Any]], active_changes: Iterable[str]) -> dict[str, list[str]]:
+    """Map each active change (excluding ``archive/``) to the milestone IDs that reference it."""
+    ordered = order(milestones)
+    active = [c for c in active_changes if _is_active_change_name(c)]
+    out: dict[str, list[str]] = {c: [] for c in active}
+    for m in ordered:
+        mid = m["id"]
+        referenced: set[str] = set()
+        for inc in m["includes"]:
+            if "change" in inc:
+                referenced.add(inc["change"])
+            elif "story" in inc:
+                referenced.add(inc["story"].split("/", 1)[0])
+        if m.get("gate"):
+            referenced.add(m["gate"].split("/", 1)[0])
+        for c in referenced:
+            if c in out and mid not in out[c]:
+                out[c].append(mid)
+    return out
+
+
+def unattached_changes(milestones: list[dict[str, Any]], active_changes: Iterable[str]) -> list[str]:
+    """Active changes (excluding ``archive/``) referenced by no milestone (``milestones == []``)."""
+    attached = change_milestones(milestones, active_changes)
+    return [c for c, mids in attached.items() if not mids]
+
+
+def needs_breakdown_changes(
+    active_changes: Iterable[str],
+    by_change: dict[str, list[str]],
+    tasks: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    """Active changes (excluding ``archive/``) with zero stories and unchecked ``tasks.md`` items."""
+    out: list[str] = []
+    for change in active_changes:
+        if not _is_active_change_name(change):
+            continue
+        if by_change.get(change):
+            continue
+        if any(not t["done"] for t in tasks.get(change, [])):
+            out.append(change)
+    return out
+
+
+def _milestone_needs_breakdown(
+    m: dict[str, Any],
+    by_change: dict[str, list[str]],
+    tasks: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    """Changes included in ``m`` for stories that have zero stories and unchecked tasks."""
+    out: list[str] = []
+    for inc in m["includes"]:
+        if "change" not in inc or inc["tasks"] not in STORIES_WITH:
+            continue
+        change = inc["change"]
+        if not _is_active_change_name(change) or change in out:
+            continue
+        if by_change.get(change):
+            continue
+        kinds = SELECTS[inc["tasks"]]
+        if any(not t["done"] and t["kind"] in kinds for t in tasks.get(change, [])):
+            out.append(change)
+    return out
+
+
 def progress(milestones: list[dict[str, Any]], graph: dict[str, Any] | None, tasks: dict[str, list[dict[str, Any]]],
              done: set[str], dropped: Iterable[str] = (), estimates: dict[str, float] | None = None) -> dict[str, Any]:
     """Each milestone's membership and progress in dependency order, the
     goal, the next milestone and its critical path.
 
-    A milestone is done when it is declared done, when its gate story is
-    done, or, without a gate, when everything it counts is done.
+    A milestone is done when it is declared done, or (when it includes no
+    ``needs_breakdown`` changes) when its gate story is done, or, without a
+    gate, when everything it counts is done. Active changes included for
+    stories that have unchecked ``tasks.md`` items and zero stories are
+    classified as ``needs_breakdown`` and counted as incomplete in story
+    progress so a milestone never falsely reports ``done: true`` or full
+    story completion.
     ``done`` holds the plan keys whose tracker issue is in the done state;
     ``dropped`` the cancelled ones, which count toward nothing. Stories,
     agent tasks and person tasks are reported apart, never summed."""
@@ -317,11 +405,14 @@ def progress(milestones: list[dict[str, Any]], graph: dict[str, Any] | None, tas
         _, counted, changes = base[m["id"]]
         stories, waits = counts[m["id"]]
         changes = list(dict.fromkeys(changes + [s.split("/", 1)[0] for s in waits]))
+        needs_breakdown = _milestone_needs_breakdown(m, by_change, tasks)
         kinds = task_counts(counted)
         person = {"done": sum(kinds[k]["done"] for k in PERSON_KINDS), "total": sum(kinds[k]["total"] for k in PERSON_KINDS)}
         stories_done = sum(1 for s in stories if s in done)
         if m.get("declared_done"):
             is_done = True
+        elif needs_breakdown:
+            is_done = False
         elif m.get("gate"):
             is_done = m["gate"] in done
         else:
@@ -331,13 +422,15 @@ def progress(milestones: list[dict[str, Any]], graph: dict[str, Any] | None, tas
             "stories": stories,
             "waits_on": waits,
             "changes": changes,
+            "needs_breakdown": needs_breakdown,
             "tasks": counted,
             "progress": {
-                "stories": {"done": stories_done, "total": len(stories)},
+                "stories": {"done": stories_done, "total": len(stories) + len(needs_breakdown)},
                 "agent_tasks": kinds["agent"],
                 "person_tasks": person,
                 "metal_tasks": kinds["metal"],
                 "operator_tasks": kinds["operator"],
+                "needs_breakdown": {"done": 0, "total": len(needs_breakdown)},
             },
             "done": is_done,
         })

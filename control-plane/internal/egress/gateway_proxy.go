@@ -214,13 +214,33 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		model = target.Model
 	}
 	usage.Model = model
+	billing := g.meter.pricing.EffectiveBillingMode(out.billing, model)
 	costUSD := g.gatewayCost(out, model)
 
 	var errHash string
 	if out.status >= 400 {
 		errHash = hashErrorSignature(out.status, out.errSnippet)
 	}
-	g.meter.store.recordResponse(grant, usage, costUSD, out.status, errHash)
+	quotaTrip := billing == BillingSubscription && IsUpstreamQuotaTrip(out.status, out.errSnippet)
+	var observedCooldown time.Duration
+	if quotaTrip {
+		observedCooldown = ParseRetryAfter(out.retryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+	}
+	quotaSnap := g.meter.store.recordResponse(responseRecord{
+		Grant:                 grant,
+		Usage:                 usage,
+		CostUSD:               costUSD,
+		BillingMode:           billing,
+		Provider:              out.backend,
+		Account:               out.account,
+		Model:                 model,
+		SubscriptionWindow:    out.subscriptionWindow,
+		EstimatedWindowTokens: out.estimatedWindowTokens,
+		StatusCode:            out.status,
+		ErrHash:               errHash,
+		QuotaTrip:             quotaTrip,
+		ObservedCooldown:      observedCooldown,
+	})
 	ev := otlpEvent{
 		Start:      start,
 		End:        time.Now().UTC(),
@@ -235,13 +255,22 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		Backend:    out.backend,
 		Protocol:   out.protocol,
 		AuthMode:   out.authMode,
-		Billing:    out.billing,
+		Billing:    billing,
+		Account:    out.account,
 		Fallbacks:  out.fallbacks,
 		Channel:    GatewayChannel,
 		StatusCode: out.status,
 		Usage:      usage,
 		CostUSD:    costUSD,
 		Estimated:  out.estimated,
+	}
+	if quotaSnap != nil {
+		ev.WindowTokens = quotaSnap.TotalTokens
+		ev.WindowEstimatedTokens = quotaSnap.EstimatedWindowTokens
+		ev.WindowSeconds = quotaSnap.WindowSeconds
+		ev.QuotaUsedPct = cloneFloat64Ptr(quotaSnap.EstimatedQuotaUsedPct)
+		ev.CalibrationSamples = quotaSnap.CalibrationSamples
+		ev.Confidence = quotaSnap.Confidence
 	}
 	if out.failure != "" {
 		ev.FailureClass = string(out.failure)
@@ -252,7 +281,7 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		slog.String("backend", out.backend),
 		slog.String("protocol", string(out.protocol)),
 		slog.String("auth_mode", out.authMode),
-		slog.String("billing_mode", string(out.billing)),
+		slog.String("billing_mode", string(billing)),
 		slog.String("model", model),
 		slog.Int("status", out.status),
 		slog.Int("fallbacks", out.fallbacks),
@@ -260,37 +289,44 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		slog.Int64("output_tokens", usage.OutputTokens),
 		slog.Int64("cache_read_tokens", usage.CacheReadTokens),
 		slog.Int64("cache_write_tokens", usage.CacheWriteTokens),
-		slog.Float64("cost_usd", costUSD),
 	)
+	if out.account != "" {
+		logAttrs = append(logAttrs, slog.String("account", out.account))
+	}
+	if costUSD != nil {
+		logAttrs = append(logAttrs, slog.Float64("cost_usd", *costUSD))
+	}
 	if out.estimated {
 		logAttrs = append(logAttrs, slog.Bool("usage_estimated", true))
 	}
 	g.log.Info("egress gateway request", logAttrs...)
 }
 
-// gatewayCost is the marginal USD of a served request: $0.00 for a local or
-// subscription backend, the serving model's priced tokens for a metered one.
-func (g *Gate) gatewayCost(out *gatewayOutcome, model string) float64 {
-	if out.billing != "" && out.billing.Normalize() != BillingMetered {
-		return 0
-	}
-	return g.meter.pricing.CostUSD(model, out.usage)
+// gatewayCost is the marginal USD of a served request: nil for a local or
+// subscription backend (never fake $0.0000), and the serving model's priced
+// tokens for an api backend.
+func (g *Gate) gatewayCost(out *gatewayOutcome, model string) *float64 {
+	return g.meter.pricing.CostUSDForBilling(out.billing, model, out.usage)
 }
 
 // gatewayOutcome is what served a gateway request, once its body is complete.
 type gatewayOutcome struct {
 	usage      UsageTokens
 	errSnippet string
+	retryAfter string
 	status     int
 	backend    string
 	// requested is the upstream model ID the serving target declares.
 	requested string
 	fallbacks int
-	// protocol, authMode and billing name the serving target's outward
-	// provider, for telemetry.
-	protocol GatewayProtocol
-	authMode string
-	billing  GatewayBillingMode
+	// protocol, authMode, billing and account name the serving target's outward
+	// provider, for telemetry and rolling window accounting.
+	protocol              GatewayProtocol
+	authMode              string
+	billing               GatewayBillingMode
+	account               string
+	subscriptionWindow    time.Duration
+	estimatedWindowTokens int64
 	// failure is the normalized class of a response that failed.
 	failure FailureClass
 	// estimated: the backend reports no usage and usage is the gateway's
@@ -449,7 +485,19 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 				g.log.Info("egress gateway refused request", append(attrs,
 					slog.String("backend", target.Backend), slog.String("failure_class", string(failure)))...)
 				writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
-				return &gatewayOutcome{status: http.StatusBadRequest, backend: target.Backend, protocol: protocol, authMode: gatewayAuthMode(be), billing: be.BillingMode, fallbacks: tried, errSnippet: err.Error(), failure: failure}
+				return &gatewayOutcome{
+					status:                http.StatusBadRequest,
+					backend:               target.Backend,
+					protocol:              protocol,
+					authMode:              gatewayAuthMode(be),
+					billing:               be.BillingMode,
+					account:               be.Account,
+					subscriptionWindow:    be.SubscriptionWindow,
+					estimatedWindowTokens: be.EstimatedWindowTokens,
+					fallbacks:             tried,
+					errSnippet:            err.Error(),
+					failure:               failure,
+				}
 			}
 			lastErr = err.Error()
 			lastFailure = failure
@@ -458,7 +506,35 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			continue
 		}
 		if failure := ClassifyStatus(resp.StatusCode); failure.FailsOver() {
+			retryAfter := resp.Header.Get("Retry-After")
 			snippet := reapGatewayResponse(resp)
+			if IsUpstreamQuotaTrip(resp.StatusCode, snippet) {
+				billing := g.meter.pricing.EffectiveBillingMode(be.BillingMode, target.Model)
+				if billing == BillingSubscription {
+					cooldown := ParseRetryAfter(retryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+					qSnap := g.meter.store.recordQuotaTrip(
+						be.Name,
+						be.Account,
+						target.Model,
+						be.SubscriptionWindow,
+						be.EstimatedWindowTokens,
+						cooldown,
+					)
+					logTripAttrs := append(attrs,
+						slog.String("provider", qSnap.Provider),
+						slog.String("account", qSnap.Account),
+						slog.String("model", qSnap.Model),
+						slog.Int("calibration_samples", qSnap.CalibrationSamples),
+						slog.String("confidence", string(qSnap.Confidence)),
+						slog.Int64("tokens_consumed_in_window", qSnap.TokensConsumedInWindow),
+						slog.Int64("observed_cooldown_seconds", int64(cooldown/time.Second)),
+					)
+					if qSnap.EstimatedWindowCapacityTokens != nil {
+						logTripAttrs = append(logTripAttrs, slog.Int64("estimated_window_capacity_tokens", *qSnap.EstimatedWindowCapacityTokens))
+					}
+					g.log.Warn("egress subscription quota trip calibrated", logTripAttrs...)
+				}
+			}
 			lastErr = fmt.Sprintf("upstream HTTP %d: %s", resp.StatusCode, snippet)
 			lastStatus = resp.StatusCode
 			lastFailure = failure
@@ -469,12 +545,17 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			continue
 		}
 		g.breakers.success(key)
+		retryAfter := resp.Header.Get("Retry-After")
 		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, candidate.body)
+		out.retryAfter = retryAfter
 		out.backend = target.Backend
 		out.requested = target.Model
 		out.protocol = protocol
 		out.authMode = gatewayAuthMode(be)
 		out.billing = be.BillingMode
+		out.account = be.Account
+		out.subscriptionWindow = be.SubscriptionWindow
+		out.estimatedWindowTokens = be.EstimatedWindowTokens
 		out.fallbacks = tried
 		return out
 	}

@@ -1,0 +1,40 @@
+[project]
+name = "org-context"
+version = "0.1.0"
+description = "CNPG pgvector + tsvector RRF hybrid search store, fail-closed ACL scoping, and cp-egress embedder"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "psycopg[binary]>=3.2.0",
+]
+
+[project.urls]
+Source = "https://github.com/ortusnova/agentic-orchestration"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/org_context"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# A warning fails the suite, so green means no warnings.
+filterwarnings = ["error"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

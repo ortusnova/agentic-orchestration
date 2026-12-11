@@ -59,22 +59,25 @@ type GatewayTransportKind string
 type GatewayBillingMode string
 
 const (
-	// BillingMetered bills an upstream API per token at the pricing table's
+	// BillingAPI bills an upstream API per token at the pricing table's
 	// rates: the marginal USD of the call.
+	BillingAPI GatewayBillingMode = "api"
+	// BillingMetered is the legacy spelling of BillingAPI, accepted on input
+	// and normalized to BillingAPI.
 	BillingMetered GatewayBillingMode = "metered"
-	// BillingLocal bills a local inference server's usage as $0.00 — its
-	// own hardware's cost is not the gateway's marginal cost — while still
-	// enforcing token, request and runaway limits.
+	// BillingLocal marks a local inference server: its own hardware cost is
+	// not marginal API spend (cost_usd is omitted/null), while still enforcing
+	// token, request and runaway limits.
 	BillingLocal GatewayBillingMode = "local"
-	// BillingSubscription bills a subscription-backed endpoint (a seat or a
-	// plan's API) as $0.00 marginal USD while still enforcing token,
-	// request and runaway limits.
+	// BillingSubscription marks a subscription-backed endpoint (a seat or a
+	// plan's API): cost_usd is omitted/null while token, request, runaway
+	// limits, and rolling per-(provider, account, model) windows are tracked.
 	BillingSubscription GatewayBillingMode = "subscription"
 )
 
 // DefaultGatewayBillingMode is the mode the gateway's own OpenAI-compatible
 // endpoint's usage is priced as when a backend declares none.
-const DefaultGatewayBillingMode = BillingMetered
+const DefaultGatewayBillingMode = BillingAPI
 
 // FailureClass is an outward failure normalized to what the gateway must do
 // about it, whatever the protocol that reported it.
@@ -342,35 +345,50 @@ type UsageReport struct {
 }
 
 // CostUSD returns the marginal USD of the report at the pricing table's rates
-// for model: $0.00 for a local or subscription backend, and the priced cost of
-// the tokens for a metered one. Every billing mode still counts tokens.
-func (r UsageReport) CostUSD(p *PricingConfig, model string) float64 {
-	if r.Billing.Normalize() != BillingMetered {
-		return 0
+// for model: nil for a local or subscription backend (never fake $0.0000), and
+// a non-nil pointer to the priced cost of the tokens for an api backend. Every
+// billing mode still counts tokens.
+func (r UsageReport) CostUSD(p *PricingConfig, model string) *float64 {
+	if r.Billing.Normalize() != BillingAPI {
+		return nil
 	}
-	return p.CostUSD(model, r.Usage)
+	c := p.CostUSD(model, r.Usage)
+	return &c
 }
 
-// Normalize returns b, or the default mode for an empty one.
+// ParseBillingMode parses a declared billing_mode value ("api", "subscription",
+// "local", or legacy "metered" normalized to "api").
+func ParseBillingMode(raw string) (GatewayBillingMode, bool) {
+	switch GatewayBillingMode(strings.TrimSpace(raw)) {
+	case BillingAPI, BillingMetered:
+		return BillingAPI, true
+	case BillingLocal:
+		return BillingLocal, true
+	case BillingSubscription:
+		return BillingSubscription, true
+	default:
+		return "", false
+	}
+}
+
+// Normalize returns the canonical billing mode for b, mapping legacy "metered"
+// and unknown/empty values to BillingAPI.
 func (b GatewayBillingMode) Normalize() GatewayBillingMode {
-	if b.Valid() {
-		return b
+	if mode, ok := ParseBillingMode(string(b)); ok {
+		return mode
 	}
 	return DefaultGatewayBillingMode
 }
 
-// Valid reports whether b is a declared billing mode.
+// Valid reports whether b is a declared billing mode (including legacy "metered").
 func (b GatewayBillingMode) Valid() bool {
-	switch b {
-	case BillingMetered, BillingLocal, BillingSubscription:
-		return true
-	}
-	return false
+	_, ok := ParseBillingMode(string(b))
+	return ok
 }
 
-// BillingModes returns the declared billing modes, sorted.
+// BillingModes returns the canonical declared billing modes, sorted.
 func BillingModes() []GatewayBillingMode {
-	out := []GatewayBillingMode{BillingMetered, BillingLocal, BillingSubscription}
+	out := []GatewayBillingMode{BillingAPI, BillingLocal, BillingSubscription}
 	slices.Sort(out)
 	return out
 }
@@ -605,6 +623,13 @@ func ClassifyError(err error) FailureClass {
 		return FailureClientError
 	}
 	return FailureRetryableFailover
+}
+
+// EstimateTokensFromLengths conservatively estimates input and output tokens
+// from byte lengths at four bytes per token, rounded up, so the estimate never
+// under-counts.
+func EstimateTokensFromLengths(requestBytes, responseBytes int64) UsageTokens {
+	return estimateTokensFromLengths(requestBytes, responseBytes)
 }
 
 // estimateTokensFromLengths conservatively estimates input and output tokens

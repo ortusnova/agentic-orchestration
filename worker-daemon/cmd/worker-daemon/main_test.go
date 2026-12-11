@@ -119,3 +119,59 @@ func TestBuildBackendSelectsSmolvmByDefaultAndK8sSandboxOnOptIn(t *testing.T) {
 		t.Fatalf("k8s-sandbox buildBackend = %T (%q), want *k8ssandbox.Backend", kb, kb.Name())
 	}
 }
+
+func TestLoadConfigAndCheckInClusterK8sSandbox(t *testing.T) {
+	old := daemon.HatchetTokenFilePath()
+	t.Cleanup(func() { daemon.SetHatchetTokenFile(old) })
+	daemon.SetHatchetTokenFile(filepath.Join(t.TempDir(), "absent"))
+
+	roDir := filepath.Join(t.TempDir(), "etc")
+	if err := os.MkdirAll(roDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(roDir, "config.json")
+	doc := `{"worker_id":"k8s-incluster-0","deploy_env":"prod","backend":"k8s-sandbox",` +
+		`"control_plane":{"url":"http://sortie.agent-factory.svc.cluster.local:7690"},` +
+		`"k8s_sandbox":{"template":"agent-gvisor","sandbox_register_url":"http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"},` +
+		`"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"` + stateDir + `"}`
+	if err := os.WriteFile(cfgPath, []byte(doc), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+	t.Setenv(config.EnvPodIP, "10.244.2.15")
+	t.Setenv(config.EnvCapabilityNested, "false")
+
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfig() = %v", err)
+	}
+	if !cfg.IsInClusterK8sSandbox() {
+		t.Fatal("IsInClusterK8sSandbox() = false, want true")
+	}
+	if err := cfg.ValidateZeroHostCredentials(); err != nil {
+		t.Fatalf("ValidateZeroHostCredentials() = %v", err)
+	}
+	if got := cfg.K8sSandboxSettings().ForwarderHost; got != "10.244.2.15" {
+		t.Errorf("forwarder_host = %q, want 10.244.2.15", got)
+	}
+	if cfg.Smolvm.Nested == nil || *cfg.Smolvm.Nested {
+		t.Errorf("Smolvm.Nested = %v, want false", cfg.Smolvm.Nested)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"check", "-config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("check exit %d: %s", code, errOut.String())
+	}
+
+	// CAPABILITY_NESTED=true must fail closed in `worker-daemon check`.
+	t.Setenv(config.EnvCapabilityNested, "true")
+	errOut.Reset()
+	if code := run([]string{"check", "-config", cfgPath}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "CAPABILITY_NESTED") {
+		t.Fatalf("check with CAPABILITY_NESTED=true: exit %d, stderr %q; want 1 naming CAPABILITY_NESTED", code, errOut.String())
+	}
+}

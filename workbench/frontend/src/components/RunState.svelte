@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { clampQuotaPct, formatBillingUsage, hasBillingTelemetry, isQuotaCalibrating, normalizeBillingMode } from "../lib/billing";
   import { ACTION_TEXT, duration, leaseText, releaseText, type RunState } from "../lib/fleet";
 
   /** A story's run state in its panel: where it runs or why it waits, what
@@ -25,6 +26,12 @@
           : run.status === "waiting" ? `Waiting${run.worker ? ` on ${run.worker}` : ""}` : "Its pull request is open",
   );
 
+  const showBilling = $derived(hasBillingTelemetry(run));
+  const billingMode = $derived(normalizeBillingMode(run.billing_mode));
+  const billingText = $derived(formatBillingUsage(run));
+  const quotaPct = $derived(billingMode === "subscription" ? clampQuotaPct(run.estimated_quota_used_pct) : null);
+  const calibrating = $derived(billingMode === "subscription" && isQuotaCalibrating(run));
+
   async function give(e: Event) {
     e.preventDefault();
     if (!onsessions || busy) return;
@@ -44,6 +51,28 @@
 <div class="run {run.status}" data-run-state={run.status} data-run-for={story}>
   <b>{heading}</b>
   <p data-why>{run.why}{#if run.status === "running" && run.started_at} · for {duration(Date.now() / 1000 - run.started_at)}{/if}</p>
+  {#if showBilling}
+    <div class="billing" data-run-billing={billingMode} data-run-calibrating={calibrating ? "true" : undefined}>
+      <span class="b-pill {billingMode}">{billingMode}</span>
+      <span class="b-val" data-run-billing-value>{billingText}</span>
+      {#if billingMode === "subscription" && quotaPct != null}
+        <span
+          class="qbar"
+          data-quota-bar
+          role="progressbar"
+          aria-label="Estimated subscription quota used"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(quotaPct)}
+        >
+          <span class="qfill" style="width: {quotaPct}%"></span>
+        </span>
+        {#if run.confidence && run.confidence !== "uncalibrated"}
+          <span class="b-conf">{run.confidence}</span>
+        {/if}
+      {/if}
+    </div>
+  {/if}
   {#if run.lease && !run.lease.expired}<p class="rel" data-lease>{leaseText(run.lease, Date.now() / 1000)}</p>{/if}
   {#if run.release}<p class="rel" data-release>{releaseText(run.release)}</p>{/if}
   {#if run.pull}
@@ -78,6 +107,14 @@
   .run.waiting { border-color: #ecd9a8; background: var(--amber-tint); color: var(--amber-ink); }
   .run p { overflow-wrap: anywhere; }
   .run a { color: inherit; font-weight: 600; }
+  .billing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .b-pill { padding: 0 6px; border: 1px solid var(--line); border-radius: var(--r-pill); font-size: 10.5px; font-weight: 700; text-transform: lowercase; color: var(--mute); background: #fff; }
+  .b-pill.subscription { border-color: #c5d3ea; background: #eef4fc; color: #1d4b8f; }
+  .b-pill.local { border-color: #bcd6c6; background: var(--done-tint); color: var(--done); }
+  .b-val { font-weight: 600; }
+  .b-conf { font-size: 10.5px; color: var(--mute); }
+  .qbar { display: inline-block; width: 64px; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
+  .qfill { display: block; height: 100%; border-radius: 999px; background: #2d66b8; }
   .rel { color: var(--mute); }
   .stuck .rel, .waiting .rel { color: inherit; }
   .grant { display: flex; align-items: center; gap: 8px; }

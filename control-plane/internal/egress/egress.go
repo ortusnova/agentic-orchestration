@@ -403,7 +403,7 @@ func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, j
 	}
 
 	if hasWS {
-		out.SpentUSD = wsUsage.CostUSD
+		out.SpentUSD = wsUsage.CostUSDValue()
 		out.LimitUSD = wsUsage.LimitUSD
 		out.TotalTokens = wsUsage.TotalTokens
 		out.LimitTokens = wsUsage.LimitTokens
@@ -426,15 +426,16 @@ func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, j
 				out.StopReason = jobUsage.StopReason
 			}
 		}
-		if jobUsage.CostUSD > out.SpentUSD {
-			out.SpentUSD = jobUsage.CostUSD
+		jobCost := jobUsage.CostUSDValue()
+		if jobCost > out.SpentUSD {
+			out.SpentUSD = jobCost
 		}
 		if jobUsage.TotalTokens > out.TotalTokens {
 			out.TotalTokens = jobUsage.TotalTokens
 		}
-		if jobUsage.LimitUSD > 0 && (out.LimitUSD == 0 || jobUsage.LimitUSD-jobUsage.CostUSD < out.LimitUSD-out.SpentUSD) {
+		if jobUsage.LimitUSD > 0 && (out.LimitUSD == 0 || jobUsage.LimitUSD-jobCost < out.LimitUSD-out.SpentUSD) {
 			out.LimitUSD = jobUsage.LimitUSD
-			out.SpentUSD = jobUsage.CostUSD
+			out.SpentUSD = jobCost
 		}
 		if jobUsage.LimitTokens > 0 && (out.LimitTokens == 0 || jobUsage.LimitTokens-jobUsage.TotalTokens < out.LimitTokens-out.TotalTokens) {
 			out.LimitTokens = jobUsage.LimitTokens
