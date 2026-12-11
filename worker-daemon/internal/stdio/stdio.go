@@ -9,9 +9,15 @@
 //
 // On sortie-stdio/2 the control plane also sends S (no payload) between
 // the agent's turns, and the worker answers F: a JSON object of the
-// agent's .sortie files as they are, by file name, base64-encoded. The
-// worker asks for sortie-stdio/2 and takes sortie-stdio/1 from a control
-// plane that answers 426 to it.
+// agent's .sortie files as they are, by file name, base64-encoded.
+//
+// On sortie-stdio/3 the control plane also sends W (no payload) between
+// turns, and the worker answers P: a JSON protocol.WorkspaceState
+// snapshot of /workspace inside the machine. The worker asks for
+// sortie-stdio/3 first and falls back cleanly on HTTP 426 (or HTTP 403
+// from a reverse proxy such as Pomerium/Envoy whose allow_upgrades list
+// does not yet include the newer token) to sortie-stdio/2 and then
+// sortie-stdio/1.
 package stdio
 
 import (
@@ -36,6 +42,10 @@ const Protocol = "sortie-stdio/1"
 // frames.
 const ProtocolFiles = "sortie-stdio/2"
 
+// ProtocolWorkspace is the Upgrade token of the stdio flow with the S/F
+// (.sortie files) and W/P (workspace state probe) frames.
+const ProtocolWorkspace = "sortie-stdio/3"
+
 // Frame types.
 const (
 	Stdin       byte = 'I'
@@ -43,10 +53,15 @@ const (
 	Stdout      byte = 'O'
 	Stderr      byte = 'E'
 	Exit        byte = 'X'
-	// SortieFilesRequest and SortieFiles are sortie-stdio/2's request for
+	// SortieFilesRequest and SortieFiles are sortie-stdio/2+'s request for
 	// the agent's .sortie files and its answer.
 	SortieFilesRequest byte = 'S'
 	SortieFiles        byte = 'F'
+	// WorkspaceProbeRequest and WorkspaceProbe are sortie-stdio/3's
+	// request for a lightweight /workspace state snapshot and its JSON
+	// protocol.WorkspaceState answer.
+	WorkspaceProbeRequest byte = 'W'
+	WorkspaceProbe        byte = 'P'
 )
 
 // MaxPayload bounds the payload of one frame.
@@ -106,16 +121,20 @@ func ReadFrame(r io.Reader) (byte, []byte, error) {
 // Conn is one open stdio stream. Reads are for one goroutine; writes
 // may come from several.
 type Conn struct {
-	conn  net.Conn
-	r     io.Reader
-	files bool
+	conn      net.Conn
+	r         io.Reader
+	protocol  string
+	files     bool
+	workspace bool
 
 	mu sync.Mutex
 }
 
 // NewConn wraps a stream whose upgrade is done; r reads what the peer
 // sent, including anything buffered during the upgrade.
-func NewConn(conn net.Conn, r io.Reader) *Conn { return &Conn{conn: conn, r: r} }
+func NewConn(conn net.Conn, r io.Reader) *Conn {
+	return &Conn{conn: conn, r: r, protocol: Protocol}
+}
 
 // ReadFrame reads the next frame from the peer.
 func (c *Conn) ReadFrame() (byte, []byte, error) { return ReadFrame(c.r) }
@@ -127,8 +146,19 @@ func (c *Conn) WriteFrame(typ byte, payload []byte) error {
 	return WriteFrame(c.conn, typ, payload)
 }
 
-// Files reports whether the stream speaks sortie-stdio/2.
+// Protocol reports the negotiated stdio Upgrade token.
+func (c *Conn) Protocol() string {
+	if c.protocol == "" {
+		return Protocol
+	}
+	return c.protocol
+}
+
+// Files reports whether the stream speaks sortie-stdio/2 or newer (S/F frames).
 func (c *Conn) Files() bool { return c.files }
+
+// WorkspaceProbe reports whether the stream speaks sortie-stdio/3 (W/P frames).
+func (c *Conn) WorkspaceProbe() bool { return c.workspace }
 
 // Close closes the stream.
 func (c *Conn) Close() error { return c.conn.Close() }
@@ -165,12 +195,25 @@ func (e *RefusedError) Error() string {
 
 // Dial opens the stream at rawURL (http or https) with header added to
 // the request. tlsConfig, when not nil, configures an https connection.
+// It asks for sortie-stdio/3 first and falls back cleanly on HTTP 426
+// (or HTTP 403 when a reverse proxy such as Pomerium/Envoy disallows an
+// upgrade token not yet listed in its route's allow_upgrades) to
+// sortie-stdio/2 and then sortie-stdio/1. A worker that is forbidden on
+// every token still receives the HTTP 403 refusal.
 func Dial(ctx context.Context, rawURL string, header http.Header, tlsConfig *tls.Config) (*Conn, error) {
-	c, err := dial(ctx, rawURL, header, tlsConfig, ProtocolFiles)
-	if refused, ok := errors.AsType[*RefusedError](err); ok && refused.Status == http.StatusUpgradeRequired {
-		return dial(ctx, rawURL, header, tlsConfig, Protocol)
+	var lastErr error
+	for _, proto := range []string{ProtocolWorkspace, ProtocolFiles, Protocol} {
+		c, err := dial(ctx, rawURL, header, tlsConfig, proto)
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+		refused, ok := errors.AsType[*RefusedError](err)
+		if !ok || (refused.Status != http.StatusUpgradeRequired && refused.Status != http.StatusForbidden) {
+			return nil, err
+		}
 	}
-	return c, err
+	return nil, lastErr
 }
 
 func dial(ctx context.Context, rawURL string, header http.Header, tlsConfig *tls.Config, protocol string) (*Conn, error) {
@@ -245,18 +288,25 @@ func dial(ctx context.Context, rawURL string, header http.Header, tlsConfig *tls
 		return nil, ctx.Err()
 	}
 	c := NewConn(nc, br)
-	c.files = protocol == ProtocolFiles
+	c.protocol = protocol
+	c.files = protocol == ProtocolFiles || protocol == ProtocolWorkspace
+	c.workspace = protocol == ProtocolWorkspace
 	return c, nil
 }
 
 // Accept takes over r's connection as a stdio stream, as the control
-// plane does: it answers 426 to a request without Upgrade: Protocol or
-// ProtocolFiles.
+// plane does: it answers 426 to a request without Upgrade: Protocol,
+// ProtocolFiles, or ProtocolWorkspace.
 func Accept(w http.ResponseWriter, r *http.Request) (*Conn, error) {
-	protocol := Protocol
-	if strings.EqualFold(r.Header.Get("Upgrade"), ProtocolFiles) {
+	var protocol string
+	switch {
+	case strings.EqualFold(r.Header.Get("Upgrade"), ProtocolWorkspace):
+		protocol = ProtocolWorkspace
+	case strings.EqualFold(r.Header.Get("Upgrade"), ProtocolFiles):
 		protocol = ProtocolFiles
-	} else if !strings.EqualFold(r.Header.Get("Upgrade"), Protocol) {
+	case strings.EqualFold(r.Header.Get("Upgrade"), Protocol):
+		protocol = Protocol
+	default:
 		w.Header().Set("Upgrade", Protocol)
 		http.Error(w, "the stdio flow needs Upgrade: "+Protocol, http.StatusUpgradeRequired)
 		return nil, errors.New("stdio: no upgrade")
@@ -274,6 +324,8 @@ func Accept(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		return nil, err
 	}
 	c := NewConn(conn, rw.Reader)
-	c.files = protocol == ProtocolFiles
+	c.protocol = protocol
+	c.files = protocol == ProtocolFiles || protocol == ProtocolWorkspace
+	c.workspace = protocol == ProtocolWorkspace
 	return c, nil
 }

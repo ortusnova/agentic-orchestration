@@ -74,9 +74,14 @@ type Job struct {
 	// (defaults to protocol.FlowSandbox).
 	SandboxFlowName string
 	// AskFilesAfter, once the agent's standard output holds it, has the
-	// fake ask a sortie-stdio/2 worker for the agent's .sortie files (S),
+	// fake ask a sortie-stdio/2+ worker for the agent's .sortie files (S),
 	// as Sortie does after a turn; on the answer (F) it closes the input.
 	AskFilesAfter string
+	// AskWorkspaceAfter, once the agent's standard output holds it, has
+	// the fake ask a sortie-stdio/3 worker for a /workspace state probe
+	// (W); on the answer (P) it closes the input unless AlwaysKeepInputOpen
+	// or AskFilesAfter is also set.
+	AskWorkspaceAfter string
 }
 
 type lease struct {
@@ -98,6 +103,14 @@ type Fake struct {
 	IdentityHeader string
 	// NoResume answers the resume route 404, as a Sortie that has none.
 	NoResume bool
+	// RejectWIPPatch makes POST /result answer HTTP 400 on the wip_patch
+	// part, simulating an older control plane that only knows bundle, pr,
+	// status, and criteria.
+	RejectWIPPatch bool
+	// StdioMaxProtocol optionally caps the highest stdio Upgrade protocol
+	// accepted (e.g. stdio.ProtocolFiles or stdio.Protocol), answering HTTP
+	// 426 to newer protocols to simulate an older control plane.
+	StdioMaxProtocol string
 	// MatchWorker optionally filters which pending job a polling worker
 	// may claim based on its identity and latest Declaration. When nil,
 	// pending jobs are handed out FIFO to any checked-in worker.
@@ -136,6 +149,10 @@ type attemptData struct {
 	usage  []protocol.Usage
 	// sortieFiles is the worker's answer to the files request.
 	sortieFiles map[string][]byte
+	// workspaceState is the worker's latest answer to a W workspace probe.
+	workspaceState *protocol.WorkspaceState
+	// stdioProtocol is the negotiated stdio Upgrade token.
+	stdioProtocol string
 }
 
 // Result is what the worker returned on the bundles flow.
@@ -148,6 +165,8 @@ type Result struct {
 	Status []byte
 	// Criteria is the criteria part; nil when the worker left it out.
 	Criteria []byte
+	// WIPPatch is the wip_patch part; nil when the worker left it out.
+	WIPPatch []byte
 	// ContentType is the request's media type.
 	ContentType string
 }
@@ -414,7 +433,7 @@ func (f *Fake) StdioOpen(job string, attempt int) bool {
 	return a.stream != nil && a.streamOpened
 }
 
-// RequestSortieFiles sends an S frame on the attempt's open sortie-stdio/2
+// RequestSortieFiles sends an S frame on the attempt's open sortie-stdio/2+
 // stream to snapshot .sortie/{pr.json,status,criteria.json}.
 func (f *Fake) RequestSortieFiles(job string, attempt int) error {
 	f.mu.Lock()
@@ -426,6 +445,43 @@ func (f *Fake) RequestSortieFiles(job string, attempt int) error {
 		return errors.New("fakecp: stdio stream is not open")
 	}
 	return c.WriteFrame(stdio.SortieFilesRequest, nil)
+}
+
+// RequestWorkspaceProbe sends a W frame on the attempt's open sortie-stdio/3
+// stream to request a /workspace state probe.
+func (f *Fake) RequestWorkspaceProbe(job string, attempt int) error {
+	f.mu.Lock()
+	a := f.data(key(job, attempt))
+	a.workspaceState = nil
+	c := a.stream
+	f.mu.Unlock()
+	if c == nil {
+		return errors.New("fakecp: stdio stream is not open")
+	}
+	return c.WriteFrame(stdio.WorkspaceProbeRequest, nil)
+}
+
+// WorkspaceState returns the worker's latest P frame answer to a workspace
+// probe request for the attempt.
+func (f *Fake) WorkspaceState(job string, attempt int) (protocol.WorkspaceState, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ws := f.data(key(job, attempt)).workspaceState
+	if ws == nil {
+		return protocol.WorkspaceState{}, false
+	}
+	cp := *ws
+	cp.RecentCommits = slices.Clone(ws.RecentCommits)
+	cp.DirtyFiles = slices.Clone(ws.DirtyFiles)
+	cp.UntrackedFiles = slices.Clone(ws.UntrackedFiles)
+	return cp, true
+}
+
+// StdioProtocol returns the negotiated stdio Upgrade token for the attempt.
+func (f *Fake) StdioProtocol(job string, attempt int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.data(key(job, attempt)).stdioProtocol
 }
 
 // SendStdioInput sends payload as I frame(s) on the attempt's open stdio stream.
@@ -1020,8 +1076,18 @@ func (f *Fake) result(w http.ResponseWriter, r *http.Request, job string, attemp
 				return
 			}
 			res.Criteria = b
+		case protocol.ResultWIPPatchPart:
+			if f.RejectWIPPatch {
+				refuse(http.StatusBadRequest, fmt.Sprintf("unknown result part %q; valid: bundle, pr, status, criteria", part.FormName()))
+				return
+			}
+			if len(b) > protocol.MaxWIPPatchFile {
+				refuse(http.StatusRequestEntityTooLarge, "the wip_patch part exceeds 2 MiB")
+				return
+			}
+			res.WIPPatch = b
 		default:
-			refuse(http.StatusBadRequest, fmt.Sprintf("unknown result part %q; valid: bundle, pr, status, criteria", part.FormName()))
+			refuse(http.StatusBadRequest, fmt.Sprintf("unknown result part %q; valid: bundle, pr, status, criteria, wip_patch", part.FormName()))
 			return
 		}
 	}
@@ -1095,6 +1161,22 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 		problem(w, http.StatusConflict, "stdio_open", "the attempt's stdio stream was already opened")
 		return
 	}
+	if f.StdioMaxProtocol != "" {
+		up := r.Header.Get("Upgrade")
+		rejected := false
+		switch f.StdioMaxProtocol {
+		case stdio.Protocol:
+			rejected = !strings.EqualFold(up, stdio.Protocol)
+		case stdio.ProtocolFiles:
+			rejected = strings.EqualFold(up, stdio.ProtocolWorkspace)
+		}
+		if rejected {
+			w.Header().Set("Upgrade", f.StdioMaxProtocol)
+			http.Error(w, "the stdio flow needs Upgrade: "+f.StdioMaxProtocol, http.StatusUpgradeRequired)
+			f.record(Event{Kind: "stdio", Job: job, Attempt: attempt, Status: http.StatusUpgradeRequired})
+			return
+		}
+	}
 	c, err := stdio.Accept(w, r)
 	if err != nil {
 		f.record(Event{Kind: "stdio", Job: job, Attempt: attempt, Status: http.StatusUpgradeRequired})
@@ -1105,6 +1187,7 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 	j := f.jobs[k]
 	a.streamOpened = true
 	a.stream = c
+	a.stdioProtocol = c.Protocol()
 	keepOpen := j.AlwaysKeepInputOpen || (j.KeepInputOpen && a.breaks == 0)
 	f.mu.Unlock()
 	f.record(Event{Kind: "stdio", Job: job, Attempt: attempt, Status: 101})
@@ -1131,7 +1214,8 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 		f.mu.Unlock()
 		f.record(Event{Kind: "stdio-end", Job: job, Attempt: attempt})
 	}()
-	asked := false
+	askedFiles := false
+	askedWorkspace := false
 	for {
 		typ, payload, err := c.ReadFrame()
 		if err != nil {
@@ -1144,11 +1228,20 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 			if json.Unmarshal(payload, &files) == nil {
 				a.sortieFiles = files
 			}
+		case stdio.WorkspaceProbe:
+			var ws protocol.WorkspaceState
+			if json.Unmarshal(payload, &ws) == nil {
+				a.workspaceState = &ws
+			}
 		case stdio.Stdout:
 			a.stdout.Write(payload)
-			if j.AskFilesAfter != "" && !asked && c.Files() && strings.Contains(a.stdout.String(), j.AskFilesAfter) {
-				asked = true
+			if j.AskFilesAfter != "" && !askedFiles && c.Files() && strings.Contains(a.stdout.String(), j.AskFilesAfter) {
+				askedFiles = true
 				_ = c.WriteFrame(stdio.SortieFilesRequest, nil)
+			}
+			if j.AskWorkspaceAfter != "" && !askedWorkspace && c.WorkspaceProbe() && strings.Contains(a.stdout.String(), j.AskWorkspaceAfter) {
+				askedWorkspace = true
+				_ = c.WriteFrame(stdio.WorkspaceProbeRequest, nil)
 			}
 		case stdio.Stderr:
 			a.stderr.Write(payload)
@@ -1164,6 +1257,12 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 		}
 		if typ == stdio.SortieFiles && c.Files() {
 			if !j.AlwaysKeepInputOpen {
+				_ = c.WriteFrame(stdio.StdinClosed, nil)
+			}
+			continue
+		}
+		if typ == stdio.WorkspaceProbe && c.WorkspaceProbe() {
+			if !j.AlwaysKeepInputOpen && j.AskFilesAfter == "" {
 				_ = c.WriteFrame(stdio.StdinClosed, nil)
 			}
 			continue
