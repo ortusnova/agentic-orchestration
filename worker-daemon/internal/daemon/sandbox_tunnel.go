@@ -80,9 +80,9 @@ func hasACPGatewaySandboxFlag(args []string) (active bool, gatewayURL string, er
 	return active, gatewayURL, nil
 }
 
-// validateSandboxTunnelOffer checks control-plane ACP gateway parameters on an
-// incoming offer before starting a machine so misconfigured offers fail fast.
-func validateSandboxTunnelOffer(o *protocol.Offer) error {
+// validateSandboxTunnelOfferWith checks control-plane ACP gateway parameters on
+// an incoming offer before starting a machine so misconfigured offers fail fast.
+func validateSandboxTunnelOfferWith(o *protocol.Offer, k8sRegisterURL string) error {
 	run := o.Run
 	flagActive, flagURL, flagErr := hasACPGatewaySandboxFlag(run.Args)
 	if flagErr != nil {
@@ -106,6 +106,12 @@ func validateSandboxTunnelOffer(o *protocol.Offer) error {
 		if st.TTLSeconds < 0 {
 			return errors.New("run.sandbox_tunnel.ttl_seconds must be non-negative")
 		}
+		if mode == protocol.SandboxTunnelModeHTTP && registerURL == "" && k8sRegisterURL != "" {
+			registerURL = cmp.Or(flagURL, k8sRegisterURL)
+		}
+	} else if k8sRegisterURL != "" {
+		mode = protocol.SandboxTunnelModeHTTP
+		registerURL = cmp.Or(flagURL, k8sRegisterURL)
 	}
 
 	hasSandboxFlow := func() bool {
@@ -226,6 +232,7 @@ func (j *job) resolveSandboxTunnel() resolvedSandboxTunnel {
 			res.mode = protocol.SandboxTunnelModeHTTP
 			res.registerURL = cmp.Or(flagURL, k8sCfg.SandboxRegisterURL)
 			res.advertiseHost = cmp.Or(res.advertiseHost, k8sCfg.ForwarderHost)
+			res.allowEgressFallback = true
 		} else if flagURL != "" {
 			res.tunnelURL = flagURL
 		}
@@ -233,12 +240,14 @@ func (j *job) resolveSandboxTunnel() resolvedSandboxTunnel {
 	if res.flow == "" && flagActive {
 		res.allowEgressFallback = true
 	}
-	if st := run.SandboxTunnel; st != nil && res.mode == protocol.SandboxTunnelModeHTTP && res.registerURL == "" && j.d.isK8sSandbox() {
-		if _, _, ok := j.flows.SandboxFlow(res.flow); !ok {
-			k8sCfg := j.d.cfg.K8sSandboxSettings()
-			res.registerURL = cmp.Or(flagURL, k8sCfg.SandboxRegisterURL)
-			res.advertiseHost = cmp.Or(res.advertiseHost, k8sCfg.ForwarderHost)
-			res.allowEgressFallback = true
+	if st := run.SandboxTunnel; st != nil && res.mode == protocol.SandboxTunnelModeHTTP && j.d.isK8sSandbox() {
+		k8sCfg := j.d.cfg.K8sSandboxSettings()
+		res.advertiseHost = cmp.Or(res.advertiseHost, k8sCfg.ForwarderHost)
+		if res.registerURL == "" {
+			if _, _, ok := j.flows.SandboxFlow(res.flow); !ok {
+				res.registerURL = cmp.Or(flagURL, k8sCfg.SandboxRegisterURL)
+				res.allowEgressFallback = true
+			}
 		}
 	}
 	if res.dispatchID == "" {

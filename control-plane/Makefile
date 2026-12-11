@@ -9,7 +9,7 @@ SHELL := bash
 # The commit the images are built from, and their tag.
 TAG ?= $(shell git rev-parse HEAD)
 ROOT := $(abspath ..)
-IMAGES := sortie acp-broker workbench control-plane acp-gateway
+IMAGES := sortie acp-broker workbench control-plane acp-gateway worker-daemon-k8s
 IMAGE_JOBS ?= 4
 TARGET_ARCH ?= $(shell go env GOARCH)
 STAGE_DIR := $(CURDIR)/bin/linux-$(TARGET_ARCH)
@@ -44,7 +44,7 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	@set -euo pipefail; \
 	mkdir -p "$(STAGE_DIR)"; \
 	rm -f "$(STAGE_DIR)/.tag"; \
-	need_sortie=0; need_broker=0; need_cp=0; need_probe=0; need_acp_gateway=0; \
+	need_sortie=0; need_broker=0; need_cp=0; need_probe=0; need_acp_gateway=0; need_worker_daemon=0; \
 	for img in $(IMAGES); do \
 	  case $$img in \
 	    sortie) need_sortie=1; need_broker=1; need_probe=1 ;; \
@@ -52,6 +52,7 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	    workbench) need_broker=1; need_probe=1 ;; \
 	    control-plane) need_cp=1; need_probe=1 ;; \
 	    acp-gateway) need_acp_gateway=1; need_probe=1 ;; \
+	    worker-daemon-k8s) need_worker_daemon=1; need_probe=1 ;; \
 	  esac; \
 	done; \
 	if [[ $$need_sortie == 1 && ! -f "$(ROOT)/sortie/go.mod" ]]; then \
@@ -72,6 +73,10 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	if [[ $$need_acp_gateway == 1 ]]; then \
 	  echo "== building linux/$(TARGET_ARCH) acp-gateway"; \
 	  (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/acp-gateway" ./cmd/acp-gateway); \
+	fi; \
+	if [[ $$need_worker_daemon == 1 ]]; then \
+	  echo "== building linux/$(TARGET_ARCH) worker-daemon"; \
+	  (cd "$(ROOT)/worker-daemon" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w -X main.version=$(TAG)" -o "$(STAGE_DIR)/worker-daemon" ./cmd/worker-daemon); \
 	fi; \
 	if [[ $$need_sortie == 1 ]]; then \
 	  echo "== building linux/$(TARGET_ARCH) acp-gateway-relay"; \
