@@ -20,13 +20,11 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/k8ssandbox"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -84,6 +82,10 @@ func loadConfig(path string) (config.Config, error) {
 	if err != nil {
 		return config.Config{}, err
 	}
+	cfg, err = config.ApplyInClusterEnv(cfg, os.Getenv)
+	if err != nil {
+		return config.Config{}, err
+	}
 	return daemon.HatchetConfigured(cfg, os.Stat), nil
 }
 
@@ -112,53 +114,7 @@ func buildBackend(cfg config.Config, log *slog.Logger) (machine.Backend, error) 
 			Log: log,
 		}, nil
 	case config.BackendK8sSandbox:
-		kcfg := cfg.K8sSandboxSettings()
-		var (
-			clientCfg k8ssandbox.ClientConfig
-			err       error
-		)
-		switch {
-		case kcfg.APIServer != "":
-			clientCfg = k8ssandbox.ClientConfig{
-				APIServer:       kcfg.APIServer,
-				CAFile:          kcfg.TLS.CAFile,
-				CertFile:        kcfg.TLS.CertFile,
-				KeyFile:         kcfg.TLS.KeyFile,
-				ServerName:      kcfg.TLS.ServerName,
-				BearerTokenFile: kcfg.TokenFile,
-				Namespace:       kcfg.Namespace,
-			}
-		case kcfg.Kubeconfig != "":
-			clientCfg, err = k8ssandbox.LoadKubeconfig(kcfg.Kubeconfig)
-			if err != nil {
-				return nil, err
-			}
-		default:
-			clientCfg, err = k8ssandbox.LoadInClusterConfig()
-			if err != nil {
-				return nil, err
-			}
-		}
-		var runAsUser, runAsGroup int64
-		if kcfg.RunAsUser != nil {
-			runAsUser = *kcfg.RunAsUser
-		}
-		if kcfg.RunAsGroup != nil {
-			runAsGroup = *kcfg.RunAsGroup
-		}
-		return k8ssandbox.New(k8ssandbox.Options{
-			ClientConfig:   clientCfg,
-			Namespace:      kcfg.Namespace,
-			Template:       kcfg.Template,
-			Image:          kcfg.Image,
-			ContainerName:  kcfg.ContainerName,
-			WorkerID:       cfg.WorkerID,
-			RunAsUser:      runAsUser,
-			RunAsGroup:     runAsGroup,
-			ReadyTimeout:   time.Duration(kcfg.ReadyTimeout.Nanoseconds()),
-			ForwarderHost:  kcfg.ForwarderHost,
-			ForwarderAddrs: kcfg.ForwarderAddrs,
-		})
+		return daemon.NewK8sSandboxBackend(cfg, daemon.InClusterBackendOptions{})
 	default:
 		return nil, fmt.Errorf("unknown backend %q", cfg.Backend)
 	}
