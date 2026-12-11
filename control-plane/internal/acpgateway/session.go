@@ -299,13 +299,23 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lease, err := g.sandboxes.Claim(key)
+	if g.baseCtx.Err() != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "gateway shutting down")
+		return
+	}
+	claimCtx, cancelClaim := context.WithCancel(r.Context())
+	stopClaimCancel := context.AfterFunc(g.baseCtx, cancelClaim)
+	lease, err := g.sandboxes.ClaimContext(claimCtx, key)
+	stopClaimCancel()
+	cancelClaim()
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrSandboxNotFound):
 			writeJSONError(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, ErrSandboxAlreadyClaimed):
 			writeJSONError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			writeJSONError(w, http.StatusServiceUnavailable, "sandbox registration cancelled or timed out")
 		default:
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		}
