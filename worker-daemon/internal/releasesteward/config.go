@@ -198,41 +198,115 @@ type ArtifactRule struct {
 }
 
 // CanaryAutoPromotePolicy is the disabled-by-default policy extension point
-// reserved for the documented low-risk canary follow-up
-// (g4-low-risk-canary-prod-autopromote).
+// for g4-low-risk-canary-prod-autopromote.
 //
-// In v1, release-steward ALWAYS pauses on the human Flux approval gate before
-// any metal prod rollout and never auto-merges prod fleet manifests.
+// Enabled defaults to false: metal prod rollouts always pause on the human Flux
+// approval gate unless explicitly opted in, and security-boundary /
+// workclasses.json protected_paths mutations remain strictly hard-blocked with
+// ErrHumanWait regardless of Enabled.
 type CanaryAutoPromotePolicy struct {
-	// Enabled defaults to false. In v1 metal prod rollouts never auto-merge.
+	// Enabled defaults to false.
 	Enabled bool `json:"enabled"`
 	// PolicyID identifies the governing policy (default: "g4-low-risk-canary-prod-autopromote").
 	PolicyID string `json:"policy_id,omitempty"`
 	// AllowedComponents restricts which low-risk canary components may be evaluated.
 	AllowedComponents []string `json:"allowed_components,omitempty"`
-	// MaxBlastRadius bounds the maximum blast radius eligible for canary auto-promotion.
+	// AllowedEnvironments optionally restricts which target environments are
+	// eligible for low-risk canary auto-promotion.
+	AllowedEnvironments []string `json:"allowed_environments,omitempty"`
+	// MaxBlastRadius bounds the maximum blast radius (pinned components)
+	// eligible for canary auto-promotion.
 	MaxBlastRadius int `json:"max_blast_radius,omitempty"`
 	// RequireCleanCanarySoak requires a verified canary soak prior to promotion.
 	RequireCleanCanarySoak bool `json:"require_clean_canary_soak,omitempty"`
+	// RequireDevVMChecks enforces passing "dev" and "ENV=vm" checks before
+	// low-risk auto-promotion. Nil defaults to true (fail-closed).
+	RequireDevVMChecks *bool `json:"require_dev_vm_checks,omitempty"`
+	// RequireSignedDigests enforces verified zot signatures on every pin.
+	// Nil defaults to true (fail-closed).
+	RequireSignedDigests *bool `json:"require_signed_digests,omitempty"`
+	// ProtectedPaths carries additional workclasses.json protected_paths globs
+	// hard-blocked alongside mandatory security boundaries.
+	ProtectedPaths []string `json:"protected_paths,omitempty"`
+	// Cooldown is the minimum per-fingerprint cooldown between low-risk
+	// canary auto-promotions.
+	Cooldown time.Duration `json:"cooldown,omitempty"`
+	// AntiThrashWindow bounds the rolling window for MaxAttemptsPerWindow.
+	AntiThrashWindow time.Duration `json:"anti_thrash_window,omitempty"`
+	// MaxAttemptsPerWindow bounds auto-promotions per fingerprint in AntiThrashWindow.
+	MaxAttemptsPerWindow int `json:"max_attempts_per_window,omitempty"`
+}
+
+// RequireDevVM reports whether p requires passing dev/ENV=vm checks (default: true).
+func (p CanaryAutoPromotePolicy) RequireDevVM() bool {
+	if p.RequireDevVMChecks == nil {
+		return true
+	}
+	return *p.RequireDevVMChecks
+}
+
+// RequireSignatures reports whether p requires signed digests (default: true).
+func (p CanaryAutoPromotePolicy) RequireSignatures() bool {
+	if p.RequireSignedDigests == nil {
+		return true
+	}
+	return *p.RequireSignedDigests
+}
+
+// UnmarshalJSON accepts Go duration strings (e.g. "15m", "1h") or integer
+// nanoseconds for Cooldown and AntiThrashWindow.
+func (p *CanaryAutoPromotePolicy) UnmarshalJSON(data []byte) error {
+	type alias CanaryAutoPromotePolicy
+	aux := struct {
+		*alias
+		Cooldown         json.RawMessage `json:"cooldown,omitempty"`
+		AntiThrashWindow json.RawMessage `json:"anti_thrash_window,omitempty"`
+	}{alias: (*alias)(p)}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&aux); err != nil {
+		return err
+	}
+	if len(aux.Cooldown) > 0 {
+		d, err := parseJSONDuration(aux.Cooldown)
+		if err != nil {
+			return fmt.Errorf("release-steward: canary_auto_promote.cooldown: %w", err)
+		}
+		p.Cooldown = d
+	}
+	if len(aux.AntiThrashWindow) > 0 {
+		d, err := parseJSONDuration(aux.AntiThrashWindow)
+		if err != nil {
+			return fmt.Errorf("release-steward: canary_auto_promote.anti_thrash_window: %w", err)
+		}
+		p.AntiThrashWindow = d
+	}
+	return nil
 }
 
 // PromotionPolicyRequest provides the context needed by a
 // CanaryAutoPromoteEvaluator.
 type PromotionPolicyRequest struct {
-	DeployEnv         string                  `json:"deploy_env"`
-	TargetEnvironment string                  `json:"target_environment"`
-	Policy            CanaryAutoPromotePolicy `json:"policy"`
-	Pins              []DigestPin             `json:"pins"`
-	Urgent            bool                    `json:"urgent"`
+	DeployEnv         string                   `json:"deploy_env"`
+	TargetEnvironment string                   `json:"target_environment"`
+	Fingerprint       string                   `json:"fingerprint,omitempty"`
+	Policy            CanaryAutoPromotePolicy  `json:"policy"`
+	Pins              []DigestPin              `json:"pins"`
+	CheckResults      map[string][]CheckResult `json:"check_results,omitempty"`
+	CanarySoakPassed  bool                     `json:"canary_soak_passed,omitempty"`
+	Urgent            bool                     `json:"urgent"`
 }
 
 // PromotionPolicyDecision is the output of evaluating whether a staged
 // promotion PR must pause on the human Flux approval gate.
 type PromotionPolicyDecision struct {
-	PolicyID         string `json:"policy_id"`
-	AllowAutoPromote bool   `json:"allow_auto_promote"`
-	RequireHumanGate bool   `json:"require_human_gate"`
-	Reason           string `json:"reason"`
+	PolicyID         string   `json:"policy_id"`
+	AllowAutoPromote bool     `json:"allow_auto_promote"`
+	RequireHumanGate bool     `json:"require_human_gate"`
+	HardBlocked      bool     `json:"hard_blocked,omitempty"`
+	BlockedPaths     []string `json:"blocked_paths,omitempty"`
+	MatchedRules     []string `json:"matched_rules,omitempty"`
+	Reason           string   `json:"reason"`
 }
 
 // CanaryAutoPromoteEvaluator is the pluggable extension point for
@@ -398,6 +472,26 @@ func (cfg Config) Normalize() (Config, error) {
 	if out.CanaryAutoPromote.MaxBlastRadius < 0 {
 		return Config{}, errors.New("release-steward: canary_auto_promote.max_blast_radius must be non-negative")
 	}
+	if out.CanaryAutoPromote.Cooldown < 0 {
+		return Config{}, errors.New("release-steward: canary_auto_promote.cooldown must be non-negative")
+	}
+	if out.CanaryAutoPromote.AntiThrashWindow < 0 {
+		return Config{}, errors.New("release-steward: canary_auto_promote.anti_thrash_window must be non-negative")
+	}
+	if out.CanaryAutoPromote.MaxAttemptsPerWindow < 0 {
+		return Config{}, errors.New("release-steward: canary_auto_promote.max_attempts_per_window must be non-negative")
+	}
+	if out.CanaryAutoPromote.RequireDevVMChecks == nil {
+		t := true
+		out.CanaryAutoPromote.RequireDevVMChecks = &t
+	}
+	if out.CanaryAutoPromote.RequireSignedDigests == nil {
+		t := true
+		out.CanaryAutoPromote.RequireSignedDigests = &t
+	}
+	out.CanaryAutoPromote.AllowedComponents = slices.Clone(out.CanaryAutoPromote.AllowedComponents)
+	out.CanaryAutoPromote.AllowedEnvironments = slices.Clone(out.CanaryAutoPromote.AllowedEnvironments)
+	out.CanaryAutoPromote.ProtectedPaths = slices.Clone(out.CanaryAutoPromote.ProtectedPaths)
 
 	seenComponents := make(map[string]bool, len(out.Artifacts))
 	out.Artifacts = slices.Clone(out.Artifacts)

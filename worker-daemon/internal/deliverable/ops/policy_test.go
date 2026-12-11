@@ -15,7 +15,7 @@ func TestPathPolicyEvaluatorProtectedPaths(t *testing.T) {
 	t.Run("allows_non_protected_code_and_dev_manifests", func(t *testing.T) {
 		paths := []string{
 			"worker-daemon/internal/flows/forward.go",
-			"control-plane/internal/egress/quota.go",
+			"control-plane/internal/acpgateway/session.go",
 			"deploy/environments/dev.yml",
 			"workbench/src/workbench/metrics.py",
 		}
@@ -48,6 +48,15 @@ func TestPathPolicyEvaluatorProtectedPaths(t *testing.T) {
 		"manifests/eso/externalsecret.yaml",
 		"deploy/cnpg/cluster.yaml",
 		"k8s/rbac/clusterrole.yaml",
+		"control-plane/internal/egress/quota.go",
+		"control-plane/cmd/cp-egress/main.go",
+		"control-plane/internal/auth/oidc.go",
+		"deploy/signing/cosign-policy.yaml",
+		"k8s/dev/NetworkPolicy.yaml",
+		"workclasses.json",
+		"deploy/workclasses.yaml",
+		"BOUNDARIES.md",
+		"ortus-nova-specs/BOUNDARIES.md",
 		"custom/locked/service.go",
 	}
 	for _, p := range protectedCases {

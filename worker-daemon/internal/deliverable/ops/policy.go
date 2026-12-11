@@ -40,12 +40,86 @@ type PolicyEvaluator interface {
 	CheckPaths(ctx context.Context, class WorkClass, paths []string) (PathCheckResult, error)
 }
 
+// MandatorySecurityBoundaryPaths returns the hard-blocked security-boundary
+// glob patterns that autonomous ops-repair and bounded remediation may NEVER
+// mutate or auto-merge without signed human approval (auth, signing,
+// NetworkPolicy, cp-egress/quotas, workclasses.*, BOUNDARIES.md, nono, PKI,
+// decisions). Patterns are evaluated case-insensitively.
+func MandatorySecurityBoundaryPaths() []string {
+	return []string{
+		// Auth / RBAC / identity
+		"**/auth/**",
+		"auth/**",
+		"**/*auth*.yaml",
+		"**/*auth*.yml",
+		"**/*auth*.json",
+		"control-plane/internal/auth/**",
+		"**/rbac/**",
+		"rbac/**",
+		"**/pomerium/**",
+		"**/oidc/**",
+		"**/oauth/**",
+		"**/jwt/**",
+		// Signing / PKI / trust roots / signed decisions
+		"**/signing/**",
+		"signing/**",
+		"**/*signing*",
+		"**/allowed_signers",
+		"allowed_signers",
+		"**/keys.yaml",
+		"keys.yaml",
+		"**/keys.yml",
+		"keys.yml",
+		"**/*cosign*",
+		"control-plane/internal/pki/**",
+		"openspec/decisions/**",
+		"decisions/**/decision.json",
+		// NetworkPolicy
+		"**/*networkpolicy*",
+		"**/*network-policy*",
+		"**/*network_policy*",
+		"**/networkpolicies/**",
+		"**/network-policies/**",
+		// cp-egress / quotas / nono egress gate
+		"control-plane/internal/egress/**",
+		"control-plane/cmd/cp-egress/**",
+		"control-plane/egress/**",
+		"**/cp-egress/**",
+		"**/*cp-egress*",
+		"**/quotas/**",
+		"quotas/**",
+		"**/*quota*.yaml",
+		"**/*quota*.yml",
+		"**/*quota*.json",
+		".sortie/egress.yaml",
+		".sortie/egress.yml",
+		".sortie/forge.yaml",
+		".sortie/forge.yml",
+		"control-plane/nono/**",
+		"**/nono/**",
+		"**/nono-*",
+		"**/run-nono*",
+		// WorkClass policy definitions
+		"workclasses.*",
+		"**/workclasses.*",
+		"**/workclass*.json",
+		"**/workclass*.yaml",
+		"**/workclass*.yml",
+		"control-plane/internal/workclass/**",
+		// Canonical repository boundaries contract
+		"BOUNDARIES.md",
+		"**/BOUNDARIES.md",
+	}
+}
+
 // DefaultProtectedPaths returns the baseline protected_paths glob patterns that
 // autonomous ops-repair workflows may never edit without human intervention.
 func DefaultProtectedPaths() []string {
-	return []string{
+	base := []string{
 		"deploy/environments/metal.yml",
 		"deploy/environments/metal.yaml",
+		"**/environments/metal.yml",
+		"**/environments/metal.yaml",
 		"deploy/environments/prod*.yml",
 		"deploy/environments/prod*.yaml",
 		"deploy/environments/*prod*",
@@ -58,18 +132,47 @@ func DefaultProtectedPaths() []string {
 		"cluster/prod/**",
 		"clusters/prod/**",
 		"flux/prod/**",
+		"**/flux-system/**",
 		"k8s/prod/**",
 		"manifests/prod/**",
 		"terraform/prod/**",
 		"homelab-estate/**",
-		"control-plane/nono/**",
-		"control-plane/internal/pki/**",
 		".github/workflows/**",
 		".forgejo/workflows/**",
 		"**/eso/**",
 		"**/cnpg/**",
-		"**/rbac/**",
 	}
+	return append(base, MandatorySecurityBoundaryPaths()...)
+}
+
+// CheckSecurityBoundaries checks paths fail-closed against
+// MandatorySecurityBoundaryPaths (case-insensitively). It returns the blocked
+// paths and matched boundary rules. Any invalid/traversal path is also blocked.
+func CheckSecurityBoundaries(paths []string) (blocked []string, rules []string) {
+	boundaries := MandatorySecurityBoundaryPaths()
+	for _, raw := range paths {
+		clean, err := sanitizeRepoPath(raw)
+		if err != nil {
+			blocked = append(blocked, raw)
+			rules = append(rules, "security_boundary:invalid_path:"+err.Error())
+			continue
+		}
+		lowerClean := strings.ToLower(clean)
+		for _, rule := range boundaries {
+			ok, merr := matchGlob(strings.ToLower(rule), lowerClean)
+			if merr != nil {
+				blocked = append(blocked, clean)
+				rules = append(rules, "security_boundary:invalid_rule:"+rule)
+				break
+			}
+			if ok {
+				blocked = append(blocked, clean)
+				rules = append(rules, "security_boundary:"+rule)
+				break
+			}
+		}
+	}
+	return uniqueSortedStrings(blocked), uniqueSortedStrings(rules)
 }
 
 // PathPolicyEvaluator is the concrete fail-closed PolicyEvaluator over
@@ -159,6 +262,11 @@ func (e *PathPolicyEvaluator) CheckPaths(ctx context.Context, class WorkClass, p
 	rules := e.ProtectedPaths
 	if len(rules) == 0 {
 		rules = DefaultProtectedPaths()
+	} else {
+		// Always append mandatory security boundaries fail-closed so callers
+		// cannot weaken auth, signing, NetworkPolicy, cp-egress/quotas,
+		// workclasses.*, or BOUNDARIES.md protections.
+		rules = append(slices.Clone(rules), MandatorySecurityBoundaryPaths()...)
 	}
 
 	checked := make([]string, 0, len(paths))
@@ -174,6 +282,7 @@ func (e *PathPolicyEvaluator) CheckPaths(ctx context.Context, class WorkClass, p
 			continue
 		}
 		checked = append(checked, clean)
+		lowerClean := strings.ToLower(clean)
 
 		var hitRule string
 		for _, rule := range rules {
@@ -182,6 +291,13 @@ func (e *PathPolicyEvaluator) CheckPaths(ctx context.Context, class WorkClass, p
 				// Fail closed if any protected_paths glob rule is malformed.
 				hitRule = "invalid_rule:" + rule
 				break
+			}
+			if !ok {
+				// Case-insensitive match so mixed-case security files like
+				// NetworkPolicy.yaml or BOUNDARIES.md cannot bypass rules.
+				if okCI, errCI := matchGlob(strings.ToLower(rule), lowerClean); errCI == nil && okCI {
+					ok = true
+				}
 			}
 			if ok {
 				hitRule = rule

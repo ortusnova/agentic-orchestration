@@ -73,6 +73,8 @@ type Adapter struct {
 	SCM         SCMClient
 	Inbox       InboxNotifier
 	Briefs      BriefStore
+	Remediation *RemediationEngine
+	AfterAction AfterActionSink
 	Telemetry   TelemetryRecorder
 	Log         *slog.Logger
 	Now         func() time.Time
@@ -414,6 +416,7 @@ func (a *Adapter) executeTriageSession(ctx context.Context, ws deliverable.Works
 		ConfidenceLabel:     confidenceLabel(analysis.Confidence, ""),
 		RecommendedAction:   analysis.RecommendedAction,
 		ProposedPlan:        analysis.ProposedPlan,
+		Playbook:            analysis.Playbook,
 		ACPSession:          acpHandle,
 		Evidence:            evidence,
 		DryRun:              dryRun,
@@ -468,6 +471,10 @@ func (a *Adapter) executeTriageSession(ctx context.Context, ws deliverable.Works
 		BoolAttr(AttrOpsDryRun, dryRun),
 	)
 
+	playbookID := ""
+	if doc.Brief.Playbook != nil {
+		playbookID = string(doc.Brief.Playbook.ID)
+	}
 	return deliverable.SessionResult{
 		SessionID: doc.Brief.ACPSession.SessionID,
 		Summary:   doc.Markdown,
@@ -477,6 +484,7 @@ func (a *Adapter) executeTriageSession(ctx context.Context, ws deliverable.Works
 			"brief_id":                      doc.Brief.BriefID,
 			"brief_json":                    string(briefJSON),
 			"brief_markdown":                doc.Markdown,
+			"playbook_id":                   playbookID,
 			"acp_session_id":                doc.Brief.ACPSession.SessionID,
 			"acp_attach_uri":                doc.Brief.ACPSession.AttachURI,
 			"recommended_action":            string(doc.Brief.RecommendedAction.Kind),
@@ -694,9 +702,62 @@ func (a *Adapter) verifyTriageGate(ctx context.Context, ws deliverable.Workstrea
 		}, nil
 	}
 
+	// Safety rail 2c: Sortie transient fault clearing requires opt-in bounded remediation.
+	if brief.RecommendedAction.Kind == ActionSortieFaultClear {
+		if a.Remediation == nil || !a.Remediation.Policy.CanClearSortieFault() {
+			reason := "autonomous Sortie transient fault clearing is disabled (enabled: false); escalating fail-closed to human inbox"
+			receipt, escErr := a.deliverEscalation(ctx, ws, spec, WorkClassOpsTriage, brief, plan, EscalationHumanRequired, reason, targetPaths, []string{"bounded_remediation_disabled"}, dryRun)
+			if escErr != nil {
+				return deliverable.GateResult{}, fmt.Errorf("ops: deliver sortie-fault escalation: %w", escErr)
+			}
+			evidence["escalation_kind"] = string(EscalationHumanRequired)
+			evidence["inbox_item_id"] = receipt.ItemID
+			a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, nil,
+				BoolAttr(AttrOpsEscalated, true),
+				StrAttr(AttrOpsEscalationKind, string(EscalationHumanRequired)),
+				BoolAttr(AttrOpsDryRun, dryRun),
+			)
+			return deliverable.GateResult{
+				Passed:        false,
+				NeedsHuman:    true,
+				GateName:      "ops-remediation-policy-gate",
+				VerdictReason: reason,
+				Evidence:      evidence,
+			}, nil
+		}
+		if !dryRun && a.Remediation.Cooldown != nil {
+			if cerr := a.Remediation.Cooldown.Check(brief.IncidentFingerprint, a.now(), a.Remediation.Policy); cerr != nil {
+				evidence["escalation_kind"] = string(EscalationCooldownActive)
+				a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, cerr,
+					BoolAttr(AttrOpsEscalated, false),
+					StrAttr(AttrOpsEscalationKind, string(EscalationCooldownActive)),
+					BoolAttr(AttrOpsDryRun, dryRun),
+				)
+				return deliverable.GateResult{
+					Passed:        false,
+					NeedsHuman:    false,
+					GateName:      "ops-cooldown-gate",
+					VerdictReason: cerr.Error(),
+					Evidence:      evidence,
+				}, nil
+			}
+		}
+		a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, nil,
+			BoolAttr(AttrOpsEscalated, false),
+			BoolAttr(AttrOpsDryRun, dryRun),
+		)
+		return deliverable.GateResult{
+			Passed:        true,
+			GateName:      "ops-triage-policy",
+			VerdictReason: "transient Sortie fault cleared opt-in bounded remediation policy rails",
+			Evidence:      evidence,
+		}, nil
+	}
+
 	// Safety rail 3: manual investigation, unknown action kinds, or low-confidence diagnoses pause for operator review.
 	unknownAction := brief.RecommendedAction.Kind != ActionCodeFix &&
 		brief.RecommendedAction.Kind != ActionManifestFix &&
+		brief.RecommendedAction.Kind != ActionSortieFaultClear &&
 		brief.RecommendedAction.Kind != ActionNoOp
 	if brief.RecommendedAction.Kind == ActionManualInvestigation || unknownAction || ((brief.RecommendedAction.Kind == ActionCodeFix || brief.RecommendedAction.Kind == ActionManifestFix) && brief.Confidence < a.minRepairConfidence()) {
 		escKind := EscalationHumanRequired
@@ -869,6 +930,9 @@ func (a *Adapter) verifyRepairGate(ctx context.Context, ws deliverable.Workstrea
 			return deliverable.GateResult{}, fmt.Errorf("ops: dev/vm verification error: %w", verr)
 		}
 		evidence["verification_summary"] = vres.Summary
+		if vJSON, merr := json.Marshal(vres); merr == nil {
+			evidence["verification_json"] = string(vJSON)
+		}
 		if !vres.Passed || !strings.EqualFold(vres.Environment, "dev") || !strings.EqualFold(vres.EnvMode, "vm") {
 			return deliverable.GateResult{
 				Passed:        false,
@@ -957,6 +1021,60 @@ func (a *Adapter) shipTriage(ctx context.Context, ws deliverable.WorkstreamConte
 				"incident_fingerprint": brief.IncidentFingerprint,
 				"dry_run":              "false",
 				"repair_spawned":       "false",
+			},
+		}, nil
+	}
+
+	if brief.RecommendedAction.Kind == ActionSortieFaultClear {
+		if a.Remediation == nil {
+			return deliverable.ShipResult{}, ErrRemediationDisabled
+		}
+		faultID, personAction, openDur, faultService, faultNS := extractSortieFaultDetails(spec, brief.Evidence, collectDiagnosticTextWithMetadata(spec, brief.Evidence), a.now())
+		if faultID == "" && brief.Playbook != nil {
+			faultID = brief.Playbook.Findings["fault_id"]
+		}
+		var openedAt time.Time
+		if spec.SortieFault != nil {
+			openedAt = spec.SortieFault.OpenedAt
+		}
+		outcome, rerr := a.Remediation.ClearTransientSortieFault(ctx, SortieFaultClearRequest{
+			Workstream:          ws,
+			IncidentFingerprint: brief.IncidentFingerprint,
+			FaultID:             faultID,
+			Service:             firstNonEmpty(faultService, brief.Trigger.Service),
+			Namespace:           firstNonEmpty(faultNS, brief.Trigger.Namespace),
+			PersonAction:        personAction,
+			OpenDuration:        openDur,
+			OpenedAt:            openedAt,
+			Brief:               &brief,
+			DryRun:              dryRun,
+		})
+		if rerr != nil {
+			a.recordSpan(ctx, ws, spec, "ops.triage.ship_deliverable", started, rerr,
+				StrAttr(AttrOpsAction, string(ActionSortieFaultClear)),
+			)
+			return deliverable.ShipResult{}, rerr
+		}
+		reportID := ""
+		if outcome.AfterAction != nil {
+			reportID = outcome.AfterAction.Report.ReportID
+		}
+		a.recordSpan(ctx, ws, spec, "ops.triage.ship_deliverable", started, nil,
+			BoolAttr(AttrOpsDryRun, dryRun),
+			StrAttr(AttrOpsAction, string(ActionSortieFaultClear)),
+		)
+		return deliverable.ShipResult{
+			Shipped: true,
+			Metadata: map[string]string{
+				"workflow":               WorkflowTriage,
+				"brief_id":               brief.BriefID,
+				"incident_fingerprint":   brief.IncidentFingerprint,
+				"fault_id":               faultID,
+				"fault_cleared":          strconv.FormatBool(outcome.FaultCleared),
+				"after_action_report_id": reportID,
+				"delivered_to":           strings.Join(outcome.Receipt.DeliveredTo, ","),
+				"dry_run":                strconv.FormatBool(dryRun),
+				"repair_spawned":         "false",
 			},
 		}, nil
 	}
@@ -1125,6 +1243,67 @@ func (a *Adapter) shipRepair(ctx context.Context, ws deliverable.WorkstreamConte
 	prBody := renderRepairPRBody(ws, spec, brief, out, gate)
 	prTitle := fmt.Sprintf("fix(ops): remediate %s", firstNonEmpty(brief.Trigger.AlertName, spec.IncidentFingerprint))
 
+	var verifiedRes *VerificationResult
+	if rawV := gate.Evidence["verification_json"]; rawV != "" {
+		var vr VerificationResult
+		if uerr := json.Unmarshal([]byte(rawV), &vr); uerr == nil {
+			verifiedRes = &vr
+		}
+	}
+
+	if spec.AutoMerge && a.Remediation != nil {
+		repairSpec := a.buildRepairSpec(ws, spec, dryRun)
+		outcome, rerr := a.Remediation.ExecuteBoundedFix(ctx, BoundedFixRequest{
+			Workstream:          ws,
+			Spec:                spec,
+			RepairSpec:          repairSpec,
+			RepairOutput:        out,
+			Brief:               brief,
+			PRTitle:             prTitle,
+			PRBody:              prBody,
+			AutoMergeRequested:  true,
+			DryRun:              dryRun,
+			SkipPreVerifyIfDone: verifiedRes,
+		})
+		if rerr != nil {
+			a.recordSpan(ctx, ws, spec, "ops.repair.ship_deliverable", started, rerr)
+			return deliverable.ShipResult{}, rerr
+		}
+		var prURL string
+		var prNum int
+		if outcome.PR != nil {
+			prURL = outcome.PR.URL
+			prNum = outcome.PR.Number
+		}
+		reportID := ""
+		if outcome.AfterAction != nil {
+			reportID = outcome.AfterAction.Report.ReportID
+		}
+		a.recordSpan(ctx, ws, spec, "ops.repair.ship_deliverable", started, nil,
+			BoolAttr(AttrOpsDryRun, false),
+		)
+		return deliverable.ShipResult{
+			Shipped:     true,
+			ArtifactURL: prURL,
+			CommitSHA:   out.HeadSHA,
+			Metadata: map[string]string{
+				"workflow":               WorkflowRepair,
+				"incident_fingerprint":   spec.IncidentFingerprint,
+				"pr_created":             "true",
+				"pr_number":              strconv.Itoa(prNum),
+				"auto_merge":             strconv.FormatBool(outcome.Merged),
+				"merged":                 strconv.FormatBool(outcome.Merged),
+				"merge_commit":           outcome.MergeCommit,
+				"verification_env":       a.verificationEnv(spec),
+				"env_mode":               a.envMode(spec),
+				"acp_attach_uri":         out.ACPSession.AttachURI,
+				"after_action_report_id": reportID,
+				"delivered_to":           strings.Join(outcome.Receipt.DeliveredTo, ","),
+				"dry_run":                "false",
+			},
+		}, nil
+	}
+
 	pr, err := a.SCM.EnsurePullRequest(ctx, PullRequestRequest{
 		Repository:          spec.Repository,
 		BaseBranch:          firstNonEmpty(spec.BaseBranch, "main"),
@@ -1152,25 +1331,78 @@ func (a *Adapter) shipRepair(ctx context.Context, ws deliverable.WorkstreamConte
 		return deliverable.ShipResult{}, fmt.Errorf("ops: PR #%d head %s does not match gate-verified head %s", pr.Number, pr.HeadSHA, out.HeadSHA)
 	}
 
+	var reportID string
+	var deliveredTo []string
+	if sink := a.afterActionSink(); sink != nil {
+		aar := AfterActionReport{
+			ReportID:            fmt.Sprintf("aar-%s-%s", safeName(spec.IncidentFingerprint), safeName(firstNonEmpty(ws.RunID, a.now().Format("20060102T150405Z")))),
+			WorkstreamID:        ws.WorkstreamID,
+			RunID:               ws.RunID,
+			DeployEnv:           ws.DeployEnv,
+			IncidentFingerprint: spec.IncidentFingerprint,
+			RootCause:           brief.RootCause,
+			Confidence:          brief.Confidence,
+			ActionKind:          brief.RecommendedAction.Kind,
+			Outcome:             OutcomePROpened,
+			Summary:             fmt.Sprintf("Verified bounded ops-repair fix in %s (ENV=%s) and opened draft PR #%d (%s).", a.verificationEnv(spec), a.envMode(spec), pr.Number, pr.URL),
+			TargetPaths:         allPaths,
+			Verification:        verifiedRes,
+			PRNumber:            pr.Number,
+			PRURL:               pr.URL,
+			Merged:              false,
+			ACPSession:          out.ACPSession,
+			ActionsTaken: []string{
+				fmt.Sprintf("Correlated incident %s and executed bounded ops-repair session", spec.IncidentFingerprint),
+				fmt.Sprintf("Verified change in %s (ENV=%s): %s", a.verificationEnv(spec), a.envMode(spec), firstNonEmpty(gate.Evidence["verification_summary"], "passed")),
+				fmt.Sprintf("Opened draft remediation PR #%d (%s) without auto-merge", pr.Number, pr.URL),
+			},
+			PolicyDecisions: []string{
+				"protected_paths=clear",
+				"security_boundaries=clear",
+				"auto_merge=false",
+			},
+			DryRun:    dryRun,
+			CreatedAt: a.now(),
+		}
+		if brief.Playbook != nil {
+			aar.PlaybookID = brief.Playbook.ID
+			aar.PlaybookName = brief.Playbook.Name
+			aar.FailureMode = brief.Playbook.FailureMode
+		}
+		doc := AfterActionDocument{Report: aar, Markdown: aar.RenderMarkdown()}
+		rec, aerr := sink.EmitAfterAction(ctx, doc)
+		if aerr != nil {
+			a.recordSpan(ctx, ws, spec, "ops.repair.ship_deliverable", started, aerr)
+			return deliverable.ShipResult{}, fmt.Errorf("ops: emit after-action report: %w", aerr)
+		}
+		reportID = aar.ReportID
+		deliveredTo = rec.DeliveredTo
+	}
+
 	a.recordSpan(ctx, ws, spec, "ops.repair.ship_deliverable", started, nil,
 		BoolAttr(AttrOpsDryRun, false),
 	)
+	meta := map[string]string{
+		"workflow":             WorkflowRepair,
+		"incident_fingerprint": spec.IncidentFingerprint,
+		"pr_created":           "true",
+		"pr_number":            strconv.Itoa(pr.Number),
+		"auto_merge":           "false",
+		"merged":               "false",
+		"verification_env":     a.verificationEnv(spec),
+		"env_mode":             a.envMode(spec),
+		"acp_attach_uri":       out.ACPSession.AttachURI,
+		"dry_run":              "false",
+	}
+	if reportID != "" {
+		meta["after_action_report_id"] = reportID
+		meta["delivered_to"] = strings.Join(deliveredTo, ",")
+	}
 	return deliverable.ShipResult{
 		Shipped:     true,
 		ArtifactURL: pr.URL,
 		CommitSHA:   out.HeadSHA,
-		Metadata: map[string]string{
-			"workflow":             WorkflowRepair,
-			"incident_fingerprint": spec.IncidentFingerprint,
-			"pr_created":           "true",
-			"pr_number":            strconv.Itoa(pr.Number),
-			"auto_merge":           "false",
-			"merged":               "false",
-			"verification_env":     a.verificationEnv(spec),
-			"env_mode":             a.envMode(spec),
-			"acp_attach_uri":       out.ACPSession.AttachURI,
-			"dry_run":              "false",
-		},
+		Metadata:    meta,
 	}, nil
 }
 
@@ -1219,6 +1451,16 @@ func (a *Adapter) policy() PolicyEvaluator {
 		return a.Policy
 	}
 	return DefaultPolicyEvaluator()
+}
+
+func (a *Adapter) afterActionSink() AfterActionSink {
+	if a.AfterAction != nil {
+		return a.AfterAction
+	}
+	if a.Remediation != nil && a.Remediation.AfterAction != nil {
+		return a.Remediation.AfterAction
+	}
+	return nil
 }
 
 func (a *Adapter) now() time.Time {
