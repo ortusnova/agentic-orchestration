@@ -205,6 +205,19 @@ func (j *Job) FetchSeed(ctx context.Context, seedPath string, w io.Writer) error
 	return err
 }
 
+// FetchRepoSeed writes a declarative sibling repository's seed bundle at
+// seedPath on the bundles flow to w; an empty seedPath uses
+// [protocol.RepoSeedPath].
+func (j *Job) FetchRepoSeed(ctx context.Context, repo, seedPath string, w io.Writer) error {
+	if seedPath == "" {
+		if !protocol.ValidRepository(repo) {
+			return fmt.Errorf("flows: invalid repository %q", repo)
+		}
+		seedPath = protocol.RepoSeedPath(j.ID, j.Attempt, repo)
+	}
+	return j.FetchSeed(ctx, seedPath, w)
+}
+
 // BundleContentType is the media type of a git bundle.
 const BundleContentType = "application/x-git-bundle"
 

@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // StepEnvelope is the action payload the durable wrapper gives every step of
@@ -28,23 +31,24 @@ type StepEnvelope struct {
 	// tests; the resource bounds are three independent {min, max} axes.
 	// An axis may be the flat protocol 1 min_cpu, min_mem_gib or
 	// min_disk_gib, a {min, max} object, or both.
-	DeployEnv         string            `json:"deploy_env"`
-	Nested            bool              `json:"nested,omitempty"`
-	GPU               string            `json:"gpu,omitempty"`
-	GPUVRAMGiB        float64           `json:"gpu_vram_gib,omitempty"`
-	GPUArch           string            `json:"gpu_arch,omitempty"`
-	OS                string            `json:"os,omitempty"`
-	Arch              string            `json:"arch,omitempty"`
-	Backend           string            `json:"backend,omitempty"`
-	MinCPU            json.RawMessage   `json:"min_cpu,omitempty"`
-	MaxCPU            int               `json:"max_cpu,omitempty"`
-	MinMemGiB         json.RawMessage   `json:"min_mem_gib,omitempty"`
-	MaxMemGiB         int               `json:"max_mem_gib,omitempty"`
-	MinDiskGiB        json.RawMessage   `json:"min_disk_gib,omitempty"`
-	MaxDiskGiB        int               `json:"max_disk_gib,omitempty"`
-	PreferredWorkerID string            `json:"preferred_worker_id,omitempty"`
-	StickyRequired    bool              `json:"sticky_required,omitempty"`
-	RequiredLabels    map[string]string `json:"required_labels,omitempty"`
+	DeployEnv         string                   `json:"deploy_env"`
+	Nested            bool                     `json:"nested,omitempty"`
+	GPU               string                   `json:"gpu,omitempty"`
+	GPUVRAMGiB        float64                  `json:"gpu_vram_gib,omitempty"`
+	GPUArch           string                   `json:"gpu_arch,omitempty"`
+	OS                string                   `json:"os,omitempty"`
+	Arch              string                   `json:"arch,omitempty"`
+	Backend           string                   `json:"backend,omitempty"`
+	MinCPU            json.RawMessage          `json:"min_cpu,omitempty"`
+	MaxCPU            int                      `json:"max_cpu,omitempty"`
+	MinMemGiB         json.RawMessage          `json:"min_mem_gib,omitempty"`
+	MaxMemGiB         int                      `json:"max_mem_gib,omitempty"`
+	MinDiskGiB        json.RawMessage          `json:"min_disk_gib,omitempty"`
+	MaxDiskGiB        int                      `json:"max_disk_gib,omitempty"`
+	PreferredWorkerID string                   `json:"preferred_worker_id,omitempty"`
+	StickyRequired    bool                     `json:"sticky_required,omitempty"`
+	RequiredLabels    map[string]string        `json:"required_labels,omitempty"`
+	Repositories      []protocol.RunRepository `json:"repositories,omitempty"`
 }
 
 // Requirements is the envelope's scheduling requirements. If any axis
@@ -73,6 +77,7 @@ func (e StepEnvelope) RequirementsErr() (StepRequirements, error) {
 		PreferredWorkerID: e.PreferredWorkerID,
 		StickyRequired:    e.StickyRequired,
 		RequiredLabels:    e.RequiredLabels,
+		Repositories:      cloneRepositories(e.Repositories),
 	}
 	for _, a := range []struct {
 		name string
@@ -124,10 +129,11 @@ func parseEnvelopeAxis(raw json.RawMessage) (lo, hi int, has bool, err error) {
 // Payload is what a step's handler reads: the run's input as given, and the
 // requirements the step declared.
 type Payload struct {
-	Input        json.RawMessage `json:"input,omitempty"`
-	DeployEnv    string          `json:"deploy_env"`
-	WorkstreamID string          `json:"workstream_id,omitempty"`
-	Branch       string          `json:"branch,omitempty"`
+	Input        json.RawMessage          `json:"input,omitempty"`
+	DeployEnv    string                   `json:"deploy_env"`
+	WorkstreamID string                   `json:"workstream_id,omitempty"`
+	Branch       string                   `json:"branch,omitempty"`
+	Repositories []protocol.RunRepository `json:"repositories,omitempty"`
 }
 
 // UnmarshalJSON reads both the wrapper's envelope, whose input is nested
@@ -320,7 +326,25 @@ func mergeRequirements(dst *StepRequirements, layer StepRequirements) error {
 		}
 		maps.Copy(dst.RequiredLabels, layer.RequiredLabels)
 	}
+	if len(layer.Repositories) > 0 {
+		if len(dst.Repositories) == 0 {
+			dst.Repositories = cloneRepositories(layer.Repositories)
+		} else if !slices.EqualFunc(dst.Repositories, layer.Repositories, func(a, b protocol.RunRepository) bool { return a.Equal(b) }) {
+			return errors.New("conflicting repositories declarations across payload layers")
+		}
+	}
 	return nil
+}
+
+func cloneRepositories(repos []protocol.RunRepository) []protocol.RunRepository {
+	if len(repos) == 0 {
+		return nil
+	}
+	out := make([]protocol.RunRepository, len(repos))
+	for i, r := range repos {
+		out[i] = r.Clone()
+	}
+	return out
 }
 
 func isJSONObject(raw json.RawMessage) bool {
@@ -352,6 +376,9 @@ func unwrapObjectOrJSONString(raw json.RawMessage) []byte {
 func EncodeEnvelope(env StepEnvelope) (string, error) {
 	if env.DeployEnv == "" {
 		return "", errors.New("hatchet: an envelope needs deploy_env")
+	}
+	if err := protocol.ValidateRepositories(env.Repositories); err != nil {
+		return "", fmt.Errorf("hatchet: invalid repositories: %w", err)
 	}
 	b, err := json.Marshal(env)
 	if err != nil {

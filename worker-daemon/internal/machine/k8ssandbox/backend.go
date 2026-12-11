@@ -188,6 +188,9 @@ func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machin
 	if spec.Name == "" {
 		return nil, errors.New("k8s-sandbox: machine name is required")
 	}
+	if err := machine.ValidateRepoMounts(spec.RepoMounts); err != nil {
+		return nil, fmt.Errorf("k8s-sandbox: %w", err)
+	}
 	k8sName := sanitizeK8sName(spec.Name)
 	labels, annotations := b.buildMetadata(spec)
 
@@ -342,6 +345,24 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 		resources = &ResourceRequirements{Requests: req, Limits: lim}
 	}
 
+	volumeMounts := []VolumeMount{
+		{Name: "workspace", MountPath: machine.GuestWorkspace},
+		{Name: "worker-share", MountPath: machine.GuestShare},
+	}
+	volumes := []Volume{
+		{Name: "workspace", EmptyDir: &EmptyDirVolumeSource{}},
+		{Name: "worker-share", EmptyDir: &EmptyDirVolumeSource{}},
+	}
+	for i, rm := range spec.RepoMounts {
+		guestPath := rm.GuestPath
+		if guestPath == "" && rm.RelPath != "" {
+			guestPath = machine.GuestWorkspace + "/" + rm.RelPath
+		}
+		volName := fmt.Sprintf("repo-%d", i)
+		volumes = append(volumes, Volume{Name: volName, EmptyDir: &EmptyDirVolumeSource{}})
+		volumeMounts = append(volumeMounts, VolumeMount{Name: volName, MountPath: guestPath})
+	}
+
 	// Never inject raw credentials or host secrets into pod env.
 	return &Sandbox{
 		APIVersion: GroupVersion,
@@ -370,14 +391,11 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 					},
 					Containers: []Container{
 						{
-							Name:       b.containerName,
-							Image:      image,
-							WorkingDir: machine.GuestWorkspace,
-							Resources:  resources,
-							VolumeMounts: []VolumeMount{
-								{Name: "workspace", MountPath: machine.GuestWorkspace},
-								{Name: "worker-share", MountPath: machine.GuestShare},
-							},
+							Name:         b.containerName,
+							Image:        image,
+							WorkingDir:   machine.GuestWorkspace,
+							Resources:    resources,
+							VolumeMounts: volumeMounts,
 							SecurityContext: &SecurityContext{
 								RunAsNonRoot:             &runAsNonRoot,
 								RunAsUser:                &uid,
@@ -389,10 +407,7 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 							},
 						},
 					},
-					Volumes: []Volume{
-						{Name: "workspace", EmptyDir: &EmptyDirVolumeSource{}},
-						{Name: "worker-share", EmptyDir: &EmptyDirVolumeSource{}},
-					},
+					Volumes: volumes,
 				},
 			},
 		},
@@ -789,15 +804,16 @@ func (m *Machine) Stop(ctx context.Context) error {
 // Delete implements [machine.Machine], deleting the SandboxClaim (if any) and
 // Sandbox. Deleting an already-deleted Sandbox is idempotent and returns nil.
 func (m *Machine) Delete(ctx context.Context) error {
+	var errs []error
 	if m.claimName != "" {
 		if err := m.b.client.DeleteSandboxClaim(ctx, m.b.namespace, m.claimName); err != nil && !IsNotFound(err) {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if err := m.b.client.DeleteSandbox(ctx, m.b.namespace, m.sandboxName); err != nil && !IsNotFound(err) {
-		return err
+		errs = append(errs, err)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 var (

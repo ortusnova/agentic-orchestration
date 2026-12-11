@@ -618,13 +618,29 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 	if reason := protocol.RequireRefusal(r); reason != "" {
 		return machine.Spec{}, config.Image{}, errors.New(reason)
 	}
+	resolvedRepos, err := protocol.ResolveRepositories(j.offer.Run.Repositories)
+	if err != nil {
+		return machine.Spec{}, config.Image{}, fmt.Errorf("repositories: %w", err)
+	}
+	var repoMounts []machine.RepoMount
+	for _, repo := range resolvedRepos {
+		if repo.IsPrimary {
+			continue
+		}
+		repoMounts = append(repoMounts, machine.RepoMount{
+			Name:      repo.Name,
+			Repo:      repo.Repo,
+			RelPath:   repo.RelMount,
+			GuestPath: repo.GuestPath,
+			ReadOnly:  repo.Access == protocol.RepoAccessRead,
+		})
+	}
 	nested := offerRequiresNested(r)
 	var (
 		pack   string
 		img    config.Image
 		user   string
 		mounts []machine.Mount
-		err    error
 	)
 	if j.d.isK8sSandbox() {
 		if nested {
@@ -683,10 +699,11 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 		DiskGiB: sizedAxisInt(grant.DiskGiB, r.DiskGiB.Min, r.DiskGiB.Max),
 		Labels: map[string]string{machine.LabelJob: j.id(), "worker-daemon.attempt": strconv.Itoa(j.attempt()),
 			labelKey: labelValue},
-		Share:    filepath.Join(dir, "share"),
-		Forwards: j.forwards(dir),
-		Nested:   nested,
-		Mounts:   mounts,
+		Share:      filepath.Join(dir, "share"),
+		Forwards:   j.forwards(dir),
+		Nested:     nested,
+		Mounts:     mounts,
+		RepoMounts: repoMounts,
 		Cgroup: &machine.Cgroup{
 			Slice:          cgCfg.Slice,
 			CPUWeight:      cgCfg.CPUWeight,
@@ -737,9 +754,18 @@ func (j *job) execute(dir string) (string, string) {
 		return failed("forwarder: %v", err)
 	}
 
+	resolvedRepos, err := protocol.ResolveRepositories(j.offer.Run.Repositories)
+	if err != nil {
+		return failed("repositories: %v", err)
+	}
+
 	seedFile := filepath.Join(share, "seed.bundle")
-	if err := j.releaseIfGone(j.fetchSeed(ctx, seedFile)); err != nil {
+	if err := j.releaseIfGone(j.fetchSeed(ctx, seedFile, resolvedRepos)); err != nil {
 		return failed("workspace seed: %v", err)
+	}
+	siblingBundles, err := j.fetchSiblingSeeds(ctx, share, resolvedRepos)
+	if err != nil {
+		return failed("sibling workspace seed: %v", err)
 	}
 
 	spec, img, err := j.spec(dir)
@@ -764,11 +790,14 @@ func (j *job) execute(dir string) (string, string) {
 	}
 	j.log.Info("machine running", slog.String("machine", m.Name()))
 
-	seed, err := j.seedWorkspace(ctx, m)
+	seed, err := j.seedWorkspace(ctx, m, resolvedRepos, siblingBundles)
 	if err != nil {
 		return failed("workspace seed: %v", err)
 	}
 	_ = os.Remove(seedFile)
+	for _, sb := range siblingBundles {
+		_ = os.Remove(filepath.Join(share, sb.bundleFile))
+	}
 
 	for i, script := range img.Setup {
 		if err := j.setup(ctx, m, script); err != nil {
@@ -825,16 +854,57 @@ func (j *job) agentAndResult(m machine.Machine, share string, seed seed, adopted
 	return protocol.OutcomeSucceeded, "agent exited with status 0; " + exportNote
 }
 
-func (j *job) fetchSeed(ctx context.Context, path string) error {
+type siblingBundle struct {
+	repo       protocol.ResolvedRepository
+	bundleFile string
+}
+
+func (j *job) fetchSeed(ctx context.Context, path string, repos []protocol.ResolvedRepository) error {
+	seedPath := j.offer.Run.SeedPath
+	if seedPath == "" {
+		for _, r := range repos {
+			if r.IsPrimary && r.SeedPath != "" {
+				seedPath = r.SeedPath
+				break
+			}
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644) // #nosec G302 G304 -- the guest reads it; it holds no secret
 	if err != nil {
 		return err
 	}
-	err = j.flows.FetchSeed(ctx, j.offer.Run.SeedPath, f)
+	err = j.flows.FetchSeed(ctx, seedPath, f)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	return err
+}
+
+func (j *job) fetchSiblingSeeds(ctx context.Context, share string, repos []protocol.ResolvedRepository) ([]siblingBundle, error) {
+	var out []siblingBundle
+	idx := 0
+	for _, r := range repos {
+		if r.IsPrimary {
+			continue
+		}
+		name := fmt.Sprintf("repo-%d.bundle", idx)
+		idx++
+		hostPath := filepath.Join(share, name)
+		f, err := os.OpenFile(hostPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644) // #nosec G302 G304 -- the guest reads it; it holds no secret
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", r.Repo, err)
+		}
+		err = j.flows.FetchRepoSeed(ctx, r.Repo, r.SeedPath, f)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			_ = os.Remove(hostPath)
+			return nil, j.releaseIfGone(fmt.Errorf("%s: %w", r.Repo, err))
+		}
+		out = append(out, siblingBundle{repo: r, bundleFile: name})
+	}
+	return out, nil
 }
 
 // guest runs argv in the machine and returns its standard output, or an
@@ -908,7 +978,7 @@ func parseHeads(out, jobID string) (seed, error) {
 	return seed{}, fmt.Errorf("the seed bundle names no one checked-out branch for %s: %q", jobID, out)
 }
 
-func (j *job) seedWorkspace(ctx context.Context, m machine.Machine) (seed, error) {
+func (j *job) seedWorkspace(ctx context.Context, m machine.Machine, repos []protocol.ResolvedRepository, siblings []siblingBundle) (seed, error) {
 	bundle := machine.GuestShare + "/seed.bundle"
 	out, err := j.guest(ctx, m, "git", "bundle", "list-heads", bundle)
 	if err != nil {
@@ -932,17 +1002,135 @@ func (j *job) seedWorkspace(ctx context.Context, m machine.Machine) (seed, error
 			return seed{}, err
 		}
 	}
-	j.log.Info("workspace seeded", slog.String("branch", s.Branch))
+	for _, sb := range siblings {
+		if err := j.seedSiblingRepo(ctx, m, ws, sb); err != nil {
+			return seed{}, err
+		}
+	}
+	// Clean up consumed seed bundles inside /run/worker so ephemeral storage stays tidy.
+	cleanupArgv := []string{"rm", "-f", bundle}
+	for _, sb := range siblings {
+		cleanupArgv = append(cleanupArgv, machine.GuestShare+"/"+sb.bundleFile)
+	}
+	_, _ = j.guest(ctx, m, cleanupArgv...)
+
+	j.log.Info("workspace seeded", slog.String("branch", s.Branch), slog.Int("sibling_repos", len(siblings)))
+	_ = repos
 	return s, nil
 }
 
-// agentEnv is the agent's environment: the run's variables, sorted,
-// then the forwarders' addresses. It holds no job token.
+func resolveSiblingHead(out, wantedRef string) (branch, sha string, err error) {
+	refs := map[string]string{}
+	var branchNames []string
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		commit, ref, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok || commit == "" || ref == "" {
+			continue
+		}
+		refs[ref] = commit
+		if b, isBranch := strings.CutPrefix(ref, "refs/heads/"); isBranch {
+			branchNames = append(branchNames, b)
+		}
+	}
+	slices.Sort(branchNames)
+	if wantedRef != "" {
+		switch {
+		case refs["refs/heads/"+wantedRef] != "":
+			return wantedRef, refs["refs/heads/"+wantedRef], nil
+		case refs["refs/tags/"+wantedRef] != "":
+			return "", refs["refs/tags/"+wantedRef], nil
+		case refs[wantedRef] != "":
+			if b, ok := strings.CutPrefix(wantedRef, "refs/heads/"); ok {
+				return b, refs[wantedRef], nil
+			}
+			return "", refs[wantedRef], nil
+		default:
+			for _, commit := range refs {
+				if commit == wantedRef || (len(wantedRef) >= 7 && strings.HasPrefix(commit, wantedRef)) {
+					return "", commit, nil
+				}
+			}
+		}
+		return "", "", fmt.Errorf("sibling seed bundle does not contain ref %q", wantedRef)
+	}
+	if head := refs["HEAD"]; head != "" {
+		for _, b := range branchNames {
+			if refs["refs/heads/"+b] == head {
+				return b, head, nil
+			}
+		}
+		return "", head, nil
+	}
+	if len(branchNames) == 1 {
+		b := branchNames[0]
+		return b, refs["refs/heads/"+b], nil
+	}
+	return "", "", fmt.Errorf("sibling seed bundle names no HEAD or single branch: %q", out)
+}
+
+func (j *job) seedSiblingRepo(ctx context.Context, m machine.Machine, ws string, sb siblingBundle) error {
+	bundle := machine.GuestShare + "/" + sb.bundleFile
+	out, err := j.guest(ctx, m, "git", "bundle", "list-heads", bundle)
+	if err != nil {
+		return fmt.Errorf("sibling %s: %w", sb.repo.Repo, err)
+	}
+	branch, sha, err := resolveSiblingHead(out, sb.repo.Ref)
+	if err != nil {
+		return fmt.Errorf("sibling %s: %w", sb.repo.Repo, err)
+	}
+	target := sb.repo.GuestPath
+	steps := [][]string{
+		{"mkdir", "-p", target},
+		{"git", "init", "-q", target},
+		{"git", "-C", target, "-c", "maintenance.auto=0", "-c", "gc.auto=0", "fetch", "-q", "--update-head-ok", bundle, "+refs/*:refs/*"},
+	}
+	if branch != "" {
+		steps = append(steps,
+			[]string{"git", "-C", target, "symbolic-ref", "HEAD", "refs/heads/" + branch},
+			[]string{"git", "-C", target, "reset", "-q", "--hard"},
+		)
+	} else {
+		steps = append(steps,
+			[]string{"git", "-C", target, "checkout", "-q", "--force", "--detach", sha},
+		)
+	}
+	// Exclude every sibling mount from the primary repo's git status, git add -A,
+	// exported bundles, and WIP patches.
+	steps = append(steps, []string{
+		"sh", "-c", `mkdir -p "$1/.git/info" && printf '/%s\n' "$2" >> "$1/.git/info/exclude"`, "sh", ws, sb.repo.RelMount,
+	})
+	if sb.repo.Access == protocol.RepoAccessRead {
+		// Enforce read-only guest permissions on read-only sibling checkouts.
+		steps = append(steps, []string{"chmod", "-R", "a-w", target})
+	}
+	for _, argv := range steps {
+		if _, err := j.guest(ctx, m, argv...); err != nil {
+			return fmt.Errorf("sibling %s: %w", sb.repo.Repo, err)
+		}
+	}
+	j.log.Info("sibling repository seeded",
+		slog.String("repo", sb.repo.Repo),
+		slog.String("mount", target),
+		slog.String("access", sb.repo.Access),
+		slog.String("ref", sb.repo.Ref))
+	return nil
+}
+
+// agentEnv is the agent's environment: the run's variables (plus any
+// declarative repository env bindings such as HOMELAB_DIR), sorted, then the
+// forwarders' addresses. It holds no job token or raw forge credential.
 func (j *job) agentEnv(m machine.Machine) []string {
 	run := j.offer.Run
+	merged := make(map[string]string, len(run.Env))
+	maps.Copy(merged, run.Env)
+	if resolved, err := protocol.ResolveRepositories(run.Repositories); err == nil {
+		for _, r := range resolved {
+			maps.Copy(merged, r.ResolvedEnv)
+		}
+	}
 	var env []string
-	for _, k := range slices.Sorted(maps.Keys(run.Env)) {
-		env = append(env, k+"="+run.Env[k])
+	for _, k := range slices.Sorted(maps.Keys(merged)) {
+		env = append(env, k+"="+merged[k])
 	}
 	proxy := "http://" + m.GuestAddr(protocol.FlowEgress)
 	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {

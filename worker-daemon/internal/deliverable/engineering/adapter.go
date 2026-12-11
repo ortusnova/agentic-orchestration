@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // Kind is the registered deliverable kind for software engineering stories.
@@ -57,6 +58,10 @@ type StorySpec struct {
 	// HumanApproved optionally signals that a human pre_execute approval gate
 	// was granted for a WorkClass whose pre_execute gate is human_approval.
 	HumanApproved bool `json:"human_approved,omitempty"`
+	// Repositories optionally declares multi-repo sandbox checkouts (primary +
+	// read/write siblings and optional env binding hints such as HOMELAB_DIR).
+	// Omitted on single-repo stories for 100% backward compatibility.
+	Repositories []protocol.RunRepository `json:"repositories,omitempty"`
 }
 
 // DecisionChecker verifies signed story approval state from plan-decisions-in-git.
@@ -179,6 +184,9 @@ func parseSpec(raw json.RawMessage) (StorySpec, error) {
 	default:
 		return StorySpec{}, fmt.Errorf("engineering: unknown merge strategy %q", spec.MergeStrategy)
 	}
+	if err := protocol.ValidateRepositories(spec.Repositories); err != nil {
+		return StorySpec{}, fmt.Errorf("engineering: invalid repositories: %w", err)
+	}
 	return spec, nil
 }
 
@@ -291,6 +299,7 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 		if dec.SignedBy != "" {
 			meta["signed_by"] = dec.SignedBy
 		}
+		attachRepoMetadata(meta, spec.Repositories)
 		return deliverable.Workspace{
 			RootDir:     root,
 			SnapshotRef: spec.ResumeSnapshotRef,
@@ -315,10 +324,26 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 	if dec.SignedBy != "" {
 		meta["signed_by"] = dec.SignedBy
 	}
+	attachRepoMetadata(meta, spec.Repositories)
 	return deliverable.Workspace{
 		RootDir:  root,
 		Metadata: meta,
 	}, nil
+}
+
+func attachRepoMetadata(meta map[string]string, repos []protocol.RunRepository) {
+	resolved, err := protocol.ResolveRepositories(repos)
+	if err != nil || len(resolved) == 0 {
+		return
+	}
+	if b, err := json.Marshal(repos); err == nil {
+		meta["repositories"] = string(b)
+	}
+	for _, r := range resolved {
+		for k, v := range r.ResolvedEnv {
+			meta["env:"+k] = v
+		}
+	}
 }
 
 func (a *Adapter) authorizePreExecute(ctx context.Context, wc WorkClass, spec StorySpec) (StoryDecision, error) {

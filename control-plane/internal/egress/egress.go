@@ -582,6 +582,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveLLM(w, r, worker, grant, host, nono, profile)
 		return
 	}
+	if profile == "forge-tokens" && g.forge.enforcesPolicy(grant.Job, grant.Attempt) {
+		g.serveForgeProxy(w, r, worker, grant, host, nono, profile)
+		return
+	}
 	if profile != "" {
 		attrs = append(attrs, slog.String("profile", profile))
 	}
