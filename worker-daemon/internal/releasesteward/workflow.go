@@ -139,11 +139,16 @@ func NewFromConfig(cfg Config, httpClient *http.Client, log *slog.Logger) (*Work
 	if strings.TrimSpace(norm.Fleet.SCM.URL) == "" {
 		return nil, errors.New("release-steward: fleet.scm.url is required")
 	}
+	var canaryPolicy CanaryAutoPromoteEvaluator
+	if norm.CanaryAutoPromote.Enabled {
+		canaryPolicy = NewG4LowRiskCanaryPolicy()
+	}
 	return New(norm, Dependencies{
 		FactoryState: NewMCPFactoryStateClient(norm.FactoryState, httpClient),
 		Zot:          NewHTTPZotClient(norm.Zot, httpClient),
 		OpenObserve:  NewMCPOpenObserveClient(norm.OpenObserve, httpClient),
 		FleetSCM:     NewMCPFleetSCMClient(norm.Fleet.SCM, httpClient),
+		CanaryPolicy: canaryPolicy,
 		Log:          log,
 	})
 }
@@ -487,7 +492,7 @@ func (w *Workflow) StagePromotion(ctx context.Context, batch BatchVerificationOu
 		return strings.Compare(a.BuildID, b.BuildID)
 	})
 
-	decision, err := w.evaluatePolicy(ctx, finalPins, urgent)
+	decision, err := w.evaluatePolicy(ctx, promotionID, finalPins, checksByBuild, urgent)
 	if err != nil {
 		return StagePromotionOutput{}, fmt.Errorf("release-steward: evaluate canary auto-promote policy: %w", err)
 	}
@@ -601,7 +606,7 @@ func (w *Workflow) EvaluateHumanGate(ctx context.Context, in HumanGateInput) (Hu
 		return HumanGateOutput{}, errors.New("release-steward: promotion record has no PR number")
 	}
 
-	decision, err := w.evaluatePolicy(ctx, rec.Pins, rec.Urgent)
+	decision, err := w.evaluatePolicy(ctx, rec.PromotionID, rec.Pins, rec.CheckResults, rec.Urgent)
 	if err != nil {
 		return HumanGateOutput{}, fmt.Errorf("release-steward: evaluate canary policy: %w", err)
 	}
@@ -1260,12 +1265,14 @@ func (w *Workflow) resolveArtifactRule(sourceRepo string, art BuildArtifact) (Ar
 	return ArtifactRule{}, false
 }
 
-func (w *Workflow) evaluatePolicy(ctx context.Context, pins []DigestPin, urgent bool) (PromotionPolicyDecision, error) {
+func (w *Workflow) evaluatePolicy(ctx context.Context, promotionID string, pins []DigestPin, checks map[string][]CheckResult, urgent bool) (PromotionPolicyDecision, error) {
 	req := PromotionPolicyRequest{
 		DeployEnv:         w.cfg.DeployEnv,
 		TargetEnvironment: w.cfg.TargetEnvironment,
+		PromotionID:       promotionID,
 		Policy:            w.cfg.CanaryAutoPromote,
 		Pins:              slices.Clone(pins),
+		CheckResults:      checks,
 		Urgent:            urgent,
 	}
 	decision, err := w.policy.Evaluate(ctx, req)

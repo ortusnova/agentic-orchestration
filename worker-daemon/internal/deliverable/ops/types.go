@@ -45,6 +45,7 @@ type RecommendedActionKind string
 const (
 	ActionCodeFix             RecommendedActionKind = "code_fix"
 	ActionManifestFix         RecommendedActionKind = "manifest_fix"
+	ActionSortieFaultClear    RecommendedActionKind = "sortie_fault_clear"
 	ActionProdClusterMutation RecommendedActionKind = "prod_cluster_mutation"
 	ActionManualInvestigation RecommendedActionKind = "manual_investigation"
 	ActionNoOp                RecommendedActionKind = "no_op"
@@ -54,13 +55,70 @@ const (
 type EscalationKind string
 
 const (
-	EscalationProdMutation   EscalationKind = "prod_mutation"
-	EscalationProtectedPaths EscalationKind = "protected_paths"
-	EscalationPolicyError    EscalationKind = "policy_error"
-	EscalationLowConfidence  EscalationKind = "low_confidence"
-	EscalationHumanRequired  EscalationKind = "human_approval_required"
-	EscalationInvalidVerify  EscalationKind = "invalid_verification_env"
+	EscalationProdMutation     EscalationKind = "prod_mutation"
+	EscalationProtectedPaths   EscalationKind = "protected_paths"
+	EscalationSecurityBoundary EscalationKind = "security_boundary"
+	EscalationPolicyError      EscalationKind = "policy_error"
+	EscalationLowConfidence    EscalationKind = "low_confidence"
+	EscalationHumanRequired    EscalationKind = "human_approval_required"
+	EscalationInvalidVerify    EscalationKind = "invalid_verification_env"
+	EscalationCooldownActive   EscalationKind = "cooldown_active"
 )
+
+// PlaybookID uniquely identifies one of the concrete SRE diagnostic and
+// remediation playbooks for observed live operational failure modes.
+type PlaybookID string
+
+const (
+	// PlaybookACPGatewayMemoryPressure correlates acp-gateway cgroup memory
+	// pressure (memory.events max > 0 / high working set) and "initialize failed"
+	// session startup failures.
+	PlaybookACPGatewayMemoryPressure PlaybookID = "acp-gateway-cgroup-memory-pressure"
+	// PlaybookSortieTransientFault diagnoses Sortie transient platform faults
+	// open > 5m without a person_action and verifies health before clearing via
+	// POST /api/v1/platform-faults/{id}/action-done.
+	PlaybookSortieTransientFault PlaybookID = "sortie-transient-platform-fault"
+	// PlaybookPlanSyncFailure diagnoses plan-sync sidecar failures
+	// ("could not clone/fetch", "planlib graph failed", "history rewrite refused").
+	PlaybookPlanSyncFailure PlaybookID = "plan-sync-sidecar-failure"
+	// PlaybookOTelCollectorMemory diagnoses otel-collector memory > 80% saturation.
+	PlaybookOTelCollectorMemory PlaybookID = "otel-collector-memory-high"
+	// PlaybookPodCrashLoopOOM diagnoses Kubernetes pod CrashLoopBackOff / OOMKilled.
+	PlaybookPodCrashLoopOOM PlaybookID = "pod-crashloop-oomkilled"
+)
+
+// SortieFaultInput carries structured Sortie platform-fault metadata when a
+// transient platform fault alert triggers ops-triage or bounded remediation.
+type SortieFaultInput struct {
+	FaultID      string        `json:"fault_id"`
+	Kind         string        `json:"kind,omitempty"`
+	Message      string        `json:"message,omitempty"`
+	PersonAction string        `json:"person_action,omitempty"`
+	OpenedAt     time.Time     `json:"opened_at,omitempty"`
+	OpenDuration time.Duration `json:"open_duration,omitempty"`
+	Service      string        `json:"service,omitempty"`
+	Namespace    string        `json:"namespace,omitempty"`
+	Endpoint     string        `json:"endpoint,omitempty"`
+}
+
+// PlaybookMatch records the concrete SRE playbook matched during ops-triage
+// correlation along with structured diagnostic findings and guidance.
+type PlaybookMatch struct {
+	ID                 PlaybookID        `json:"id"`
+	Name               string            `json:"name"`
+	FailureMode        string            `json:"failure_mode"`
+	SubMode            string            `json:"sub_mode,omitempty"`
+	Summary            string            `json:"summary"`
+	DiagnosticChecks   []string          `json:"diagnostic_checks,omitempty"`
+	RemediationSteps   []string          `json:"remediation_steps,omitempty"`
+	Findings           map[string]string `json:"findings,omitempty"`
+	AutoRemediable     bool              `json:"auto_remediable"`
+	RequiresHumanGate  bool              `json:"requires_human_gate,omitempty"`
+	SecurityBoundary   bool              `json:"security_boundary,omitempty"`
+	RecommendedAction  RecommendedAction `json:"recommended_action"`
+	SuggestedRootCause string            `json:"suggested_root_cause,omitempty"`
+	ConfidenceFloor    float64           `json:"confidence_floor,omitempty"`
+}
 
 // AlertInput is the normalized alert payload carried by an alert.fired trigger.
 type AlertInput struct {
@@ -93,27 +151,29 @@ type CIEventInput struct {
 // OpsSpec is the JSON input payload carried in WorkstreamContext.Input for
 // ops-triage and ops-repair workflows.
 type OpsSpec struct {
-	Workflow             string           `json:"workflow,omitempty"`
-	EventKind            string           `json:"event_kind,omitempty"`
-	IncidentFingerprint  string           `json:"incident_fingerprint,omitempty"`
-	DryRun               bool             `json:"dry_run,omitempty"`
-	WorkClass            WorkClass        `json:"work_class,omitempty"`
-	AllowClusterMutation bool             `json:"allow_cluster_mutation,omitempty"`
-	RequiresProdMutation bool             `json:"requires_prod_mutation,omitempty"`
-	Alert                *AlertInput      `json:"alert,omitempty"`
-	CI                   *CIEventInput    `json:"ci,omitempty"`
-	Repository           string           `json:"repository,omitempty"`
-	BaseBranch           string           `json:"base_branch,omitempty"`
-	Branch               string           `json:"branch,omitempty"`
-	TargetPaths          []string         `json:"target_paths,omitempty"`
-	VerificationEnv      string           `json:"verification_env,omitempty"`
-	EnvMode              string           `json:"env_mode,omitempty"`
-	MaxTurns             int              `json:"max_turns,omitempty"`
-	TimeoutSeconds       int              `json:"timeout_seconds,omitempty"`
-	MaxCostUSD           float64          `json:"max_cost_usd,omitempty"`
-	IncidentBrief        *IncidentBrief   `json:"incident_brief,omitempty"`
-	ProposedPlan         *RemediationPlan `json:"proposed_plan,omitempty"`
-	LookbackMinutes      int              `json:"lookback_minutes,omitempty"`
+	Workflow             string            `json:"workflow,omitempty"`
+	EventKind            string            `json:"event_kind,omitempty"`
+	IncidentFingerprint  string            `json:"incident_fingerprint,omitempty"`
+	DryRun               bool              `json:"dry_run,omitempty"`
+	WorkClass            WorkClass         `json:"work_class,omitempty"`
+	AllowClusterMutation bool              `json:"allow_cluster_mutation,omitempty"`
+	RequiresProdMutation bool              `json:"requires_prod_mutation,omitempty"`
+	Alert                *AlertInput       `json:"alert,omitempty"`
+	CI                   *CIEventInput     `json:"ci,omitempty"`
+	SortieFault          *SortieFaultInput `json:"sortie_fault,omitempty"`
+	AutoMerge            bool              `json:"auto_merge,omitempty"`
+	Repository           string            `json:"repository,omitempty"`
+	BaseBranch           string            `json:"base_branch,omitempty"`
+	Branch               string            `json:"branch,omitempty"`
+	TargetPaths          []string          `json:"target_paths,omitempty"`
+	VerificationEnv      string            `json:"verification_env,omitempty"`
+	EnvMode              string            `json:"env_mode,omitempty"`
+	MaxTurns             int               `json:"max_turns,omitempty"`
+	TimeoutSeconds       int               `json:"timeout_seconds,omitempty"`
+	MaxCostUSD           float64           `json:"max_cost_usd,omitempty"`
+	IncidentBrief        *IncidentBrief    `json:"incident_brief,omitempty"`
+	ProposedPlan         *RemediationPlan  `json:"proposed_plan,omitempty"`
+	LookbackMinutes      int               `json:"lookback_minutes,omitempty"`
 }
 
 // RepairSpec is the validated input passed to bounded ops-repair executors and verifiers.
@@ -299,6 +359,7 @@ type IncidentBrief struct {
 	ConfidenceLabel     string              `json:"confidence_label"`
 	RecommendedAction   RecommendedAction   `json:"recommended_action"`
 	ProposedPlan        RemediationPlan     `json:"proposed_plan"`
+	Playbook            *PlaybookMatch      `json:"playbook,omitempty"`
 	ACPSession          ACPSessionHandle    `json:"acp_session"`
 	Evidence            CorrelationEvidence `json:"evidence"`
 	DryRun              bool                `json:"dry_run,omitempty"`
@@ -334,7 +395,32 @@ func (b IncidentBrief) RenderMarkdown() string {
 	if b.ACPSession.AttachURI != "" || b.ACPSession.SessionID != "" {
 		fmt.Fprintf(&sb, "| `acp_session` | `%s` (`%s`) |\n", b.ACPSession.SessionID, b.ACPSession.AttachURI)
 	}
+	if b.Playbook != nil {
+		fmt.Fprintf(&sb, "| `playbook` | `%s` (%s) |\n", b.Playbook.ID, b.Playbook.FailureMode)
+	}
 	sb.WriteString("\n")
+
+	if b.Playbook != nil {
+		sb.WriteString("## Matched SRE Playbook\n\n")
+		fmt.Fprintf(&sb, "- **Playbook:** `%s` — %s\n", b.Playbook.ID, b.Playbook.Name)
+		fmt.Fprintf(&sb, "- **Failure Mode:** %s\n", b.Playbook.FailureMode)
+		if b.Playbook.SubMode != "" {
+			fmt.Fprintf(&sb, "- **Sub-Mode:** `%s`\n", b.Playbook.SubMode)
+		}
+		fmt.Fprintf(&sb, "- **Auto-Remediable (when opted in):** `%t`\n", b.Playbook.AutoRemediable)
+		if len(b.Playbook.Findings) > 0 {
+			keys := make([]string, 0, len(b.Playbook.Findings))
+			for k := range b.Playbook.Findings {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			sb.WriteString("- **Diagnostic Findings:**\n")
+			for _, k := range keys {
+				fmt.Fprintf(&sb, "  - `%s`: `%s`\n", k, b.Playbook.Findings[k])
+			}
+		}
+		sb.WriteString("\n")
+	}
 
 	sb.WriteString("## Root Cause\n\n")
 	sb.WriteString(firstNonEmpty(strings.TrimSpace(b.RootCause), "Root cause could not be determined automatically."))
@@ -479,6 +565,15 @@ func ComputeFingerprint(spec OpsSpec) string {
 			strings.ToLower(strings.TrimSpace(spec.CI.WorkflowName)),
 			strings.ToLower(strings.TrimSpace(spec.CI.JobName)),
 			normalizeFingerprintText(spec.CI.FailureSummary),
+		)
+	}
+	if spec.SortieFault != nil {
+		parts = append(parts,
+			"sortie_fault",
+			strings.ToLower(strings.TrimSpace(spec.SortieFault.FaultID)),
+			strings.ToLower(strings.TrimSpace(spec.SortieFault.Kind)),
+			strings.ToLower(strings.TrimSpace(spec.SortieFault.Service)),
+			strings.ToLower(strings.TrimSpace(spec.SortieFault.Namespace)),
 		)
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))

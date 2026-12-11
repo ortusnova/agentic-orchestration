@@ -1,0 +1,46 @@
+# Standalone Hatchet steward worker image (steward-worker) registering
+# ops-triage, ops-repair, release-steward, spec-steward, and planner-steward
+# from steward-workflows.yaml, release-steward.json, and workclasses.json.
+# Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
+# readOnlyRootFilesystem-ready with writable /var/lib/steward-worker and /tmp,
+# and zero host credentials.
+FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
+ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
+WORKDIR /src
+COPY control-plane/go.mod control-plane/
+RUN cd control-plane && ([ -x /staged/cp-probe ] || go mod download)
+COPY control-plane/ control-plane/
+RUN mkdir -p /out && if [ -x /staged/cp-probe ]; then \
+      cp /staged/cp-probe /out/cp-probe; \
+    else \
+      cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe; \
+    fi
+COPY worker-daemon/go.mod worker-daemon/go.sum worker-daemon/
+RUN cd worker-daemon && ([ -x /staged/steward-worker ] || go mod download)
+COPY worker-daemon/ worker-daemon/
+ARG REVISION=unknown
+RUN if [ -x /staged/steward-worker ]; then \
+      cp /staged/steward-worker /out/steward-worker; \
+    else \
+      cd worker-daemon && go build -ldflags "-s -w -X main.version=${REVISION}" -o /out/steward-worker ./cmd/steward-worker; \
+    fi
+
+FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="steward-worker" \
+      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
+      org.opencontainers.image.revision="${REVISION}"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --user-group --home-dir /var/lib/steward-worker --no-create-home steward-worker \
+ && install -d -o 10001 -g 10001 -m 0700 /var/lib/steward-worker \
+ && install -d -m 1777 /tmp
+COPY --from=build /out/ /usr/local/bin/
+ENV PATH=/usr/local/bin:/usr/bin:/bin \
+    HOME=/var/lib/steward-worker \
+    TMPDIR=/tmp
+USER 10001:10001
+WORKDIR /var/lib/steward-worker
+ENTRYPOINT ["/usr/local/bin/steward-worker"]
+CMD ["run", "-workflows", "/etc/steward-worker/steward-workflows.yaml"]

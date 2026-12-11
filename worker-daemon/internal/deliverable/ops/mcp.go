@@ -532,6 +532,7 @@ type TriageAnalysisResult struct {
 	Confidence        float64
 	RecommendedAction RecommendedAction
 	ProposedPlan      RemediationPlan
+	Playbook          *PlaybookMatch
 	ACPSession        ACPSessionHandle
 }
 
@@ -647,6 +648,7 @@ func (DefaultTriageAnalyzer) Analyze(ctx context.Context, req TriageAnalysisRequ
 
 	rootCause := buildRootCause(spec, ev)
 	confidence := scoreConfidence(ev, len(targetPaths) > 0)
+	playbookMatch, hasPlaybook := EvaluatePlaybooks(spec, ev, req.Now)
 
 	repo := spec.Repository
 	if repo == "" && len(ev.RecentCommits) > 0 {
@@ -671,6 +673,33 @@ func (DefaultTriageAnalyzer) Analyze(ctx context.Context, req TriageAnalysisRequ
 			VerificationEnv:      verifyEnv,
 			EnvMode:              envMode,
 			EstimatedRisk:        "high",
+		}
+	case hasPlaybook:
+		if playbookMatch.SuggestedRootCause != "" {
+			if rootCause != "" && !strings.Contains(strings.ToLower(playbookMatch.SuggestedRootCause), strings.ToLower(rootCause)) {
+				rootCause = playbookMatch.SuggestedRootCause + "; " + rootCause
+			} else {
+				rootCause = playbookMatch.SuggestedRootCause
+			}
+		}
+		if playbookMatch.ConfidenceFloor > confidence {
+			confidence = playbookMatch.ConfidenceFloor
+		}
+		action = playbookMatch.RecommendedAction
+		if action.TargetRepository == "" {
+			action.TargetRepository = repo
+		}
+		if action.TargetBaseBranch == "" {
+			action.TargetBaseBranch = baseBranch
+		}
+		if action.VerificationEnv == "" {
+			action.VerificationEnv = verifyEnv
+		}
+		if action.EnvMode == "" {
+			action.EnvMode = envMode
+		}
+		if len(action.TargetPaths) == 0 && len(targetPaths) > 0 && (action.Kind == ActionCodeFix || action.Kind == ActionManifestFix) {
+			action.TargetPaths = slices.Clone(targetPaths)
 		}
 	case len(targetPaths) > 0:
 		kind := ActionCodeFix
@@ -729,6 +758,7 @@ func (DefaultTriageAnalyzer) Analyze(ctx context.Context, req TriageAnalysisRequ
 		Confidence:        confidence,
 		RecommendedAction: action,
 		ProposedPlan:      plan,
+		Playbook:          playbookMatch,
 		ACPSession:        req.ACPSession,
 	}, nil
 }
