@@ -36,20 +36,24 @@ import (
 )
 
 // fakeK8sServer is an offline httptest TLS fake Kubernetes API server
-// implementing discovery, agents.x-k8s.io/v1beta1 Sandbox & SandboxClaim
-// CRUD/patch, and RFC 6455 WebSocket pod exec (v5.channel.k8s.io).
+// implementing discovery, agents.x-k8s.io/v1beta1 Sandbox CRUD/patch,
+// extensions.agents.x-k8s.io/v1beta1 SandboxClaim & SandboxWarmPool CRUD, and
+// RFC 6455 WebSocket pod exec (v5.channel.k8s.io).
 type fakeK8sServer struct {
 	srv      *httptest.Server
 	caPEM    []byte
 	podRoot  string
 	execHook func(ctx context.Context, pod, container string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error)
 
-	mu             sync.Mutex
-	expectedToken  string
-	discoveryItems []APIResource
-	discoveryCode  int
-	sandboxes      map[string]*Sandbox
-	claims         map[string]*SandboxClaim
+	mu                sync.Mutex
+	expectedToken     string
+	discoveryItems    []APIResource
+	extDiscoveryItems []APIResource
+	discoveryCode     int
+	extDiscoveryCode  int
+	sandboxes         map[string]*Sandbox
+	claims            map[string]*SandboxClaim
+	warmPools         map[string]*SandboxWarmPool
 	// claimBinder optionally customizes the Sandbox created when a SandboxClaim is posted.
 	claimBinder func(claim *SandboxClaim) *Sandbox
 	execCalls   [][]string
@@ -60,15 +64,21 @@ type fakeK8sServer struct {
 func newFakeK8sServer(t *testing.T, expectedToken string) *fakeK8sServer {
 	t.Helper()
 	f := &fakeK8sServer{
-		podRoot:       t.TempDir(),
-		expectedToken: expectedToken,
-		discoveryCode: http.StatusOK,
+		podRoot:          t.TempDir(),
+		expectedToken:    expectedToken,
+		discoveryCode:    http.StatusOK,
+		extDiscoveryCode: http.StatusOK,
 		discoveryItems: []APIResource{
 			{Name: "sandboxes", Namespaced: true, Kind: "Sandbox"},
+		},
+		extDiscoveryItems: []APIResource{
 			{Name: "sandboxclaims", Namespaced: true, Kind: "SandboxClaim"},
+			{Name: "sandboxtemplates", Namespaced: true, Kind: "SandboxTemplate"},
+			{Name: "sandboxwarmpools", Namespaced: true, Kind: "SandboxWarmPool"},
 		},
 		sandboxes: map[string]*Sandbox{},
 		claims:    map[string]*SandboxClaim{},
+		warmPools: map[string]*SandboxWarmPool{},
 	}
 	if err := os.MkdirAll(filepath.Join(f.podRoot, "workspace"), 0o750); err != nil {
 		t.Fatal(err)
@@ -108,8 +118,12 @@ func (f *fakeK8sServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/apis/"+GroupVersion && r.Method == http.MethodGet:
 		f.handleDiscovery(w)
+	case r.URL.Path == "/apis/"+ExtensionsGroupVersion && r.Method == http.MethodGet:
+		f.handleExtDiscovery(w)
 	case strings.HasPrefix(r.URL.Path, "/apis/"+GroupVersion+"/namespaces/"):
 		f.handleAgentSandbox(w, r)
+	case strings.HasPrefix(r.URL.Path, "/apis/"+ExtensionsGroupVersion+"/namespaces/"):
+		f.handleAgentSandboxExtensions(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/") && strings.HasSuffix(r.URL.Path, "/exec"):
 		f.handleExec(w, r)
 	default:
@@ -134,6 +148,23 @@ func (f *fakeK8sServer) handleDiscovery(w http.ResponseWriter) {
 	})
 }
 
+func (f *fakeK8sServer) handleExtDiscovery(w http.ResponseWriter) {
+	f.mu.Lock()
+	code := f.extDiscoveryCode
+	items := slices.Clone(f.extDiscoveryItems)
+	f.mu.Unlock()
+	if code != http.StatusOK {
+		writeK8sError(w, code, "NotFound", "extensions group version unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResourceList{
+		Kind:         "APIResourceList",
+		APIVersion:   "v1",
+		GroupVersion: ExtensionsGroupVersion,
+		Resources:    items,
+	})
+}
+
 func (f *fakeK8sServer) handleAgentSandbox(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/apis/"+GroupVersion+"/namespaces/")
 	parts := strings.Split(rel, "/")
@@ -150,11 +181,64 @@ func (f *fakeK8sServer) handleAgentSandbox(w http.ResponseWriter, r *http.Reques
 	switch resource {
 	case "sandboxes":
 		f.handleSandboxes(w, r, ns, name)
-	case "sandboxclaims":
-		f.handleClaims(w, r, ns, name)
 	default:
 		writeK8sError(w, http.StatusNotFound, "NotFound", "unknown resource "+resource)
 	}
+}
+
+func (f *fakeK8sServer) handleAgentSandboxExtensions(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/apis/"+ExtensionsGroupVersion+"/namespaces/")
+	parts := strings.Split(rel, "/")
+	if len(parts) < 2 {
+		writeK8sError(w, http.StatusNotFound, "NotFound", "malformed path")
+		return
+	}
+	ns, resource := parts[0], parts[1]
+	name := ""
+	if len(parts) >= 3 {
+		name = parts[2]
+	}
+
+	switch resource {
+	case "sandboxclaims":
+		f.handleClaims(w, r, ns, name)
+	case "sandboxwarmpools":
+		f.handleWarmPools(w, r, ns)
+	default:
+		writeK8sError(w, http.StatusNotFound, "NotFound", "unknown resource "+resource)
+	}
+}
+
+func (f *fakeK8sServer) handleWarmPools(w http.ResponseWriter, r *http.Request, ns string) {
+	if r.Method != http.MethodGet {
+		writeK8sError(w, http.StatusMethodNotAllowed, "MethodNotAllowed", r.Method)
+		return
+	}
+	f.mu.Lock()
+	items := make([]SandboxWarmPool, 0, len(f.warmPools))
+	for k, wp := range f.warmPools {
+		if strings.HasPrefix(k, ns+"/") {
+			items = append(items, *wp)
+		}
+	}
+	f.mu.Unlock()
+	if len(items) == 0 {
+		items = []SandboxWarmPool{
+			{
+				APIVersion: ExtensionsGroupVersion,
+				Kind:       "SandboxWarmPool",
+				Metadata:   ObjectMeta{Name: "agent-gvisor-warm", Namespace: ns},
+				Spec:       SandboxWarmPoolSpec{SandboxTemplateRef: SandboxTemplateRef{Name: "gvisor-restricted-template"}},
+			},
+			{
+				APIVersion: ExtensionsGroupVersion,
+				Kind:       "SandboxWarmPool",
+				Metadata:   ObjectMeta{Name: "gvisor-restricted-warm", Namespace: ns},
+				Spec:       SandboxWarmPoolSpec{SandboxTemplateRef: SandboxTemplateRef{Name: "gvisor-restricted"}},
+			},
+		}
+	}
+	writeJSON(w, http.StatusOK, SandboxWarmPoolList{APIVersion: ExtensionsGroupVersion, Kind: "SandboxWarmPoolList", Items: items})
 }
 
 func (f *fakeK8sServer) handleSandboxes(w http.ResponseWriter, r *http.Request, ns, name string) {
@@ -205,7 +289,8 @@ func (f *fakeK8sServer) handleSandboxes(w http.ResponseWriter, r *http.Request, 
 	case http.MethodPatch:
 		var patch struct {
 			Spec struct {
-				Replicas *int32 `json:"replicas"`
+				OperatingMode string `json:"operatingMode"`
+				Replicas      *int32 `json:"replicas"`
 			} `json:"spec"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -219,6 +304,12 @@ func (f *fakeK8sServer) handleSandboxes(w http.ResponseWriter, r *http.Request, 
 		if !ok {
 			writeK8sError(w, http.StatusNotFound, "NotFound", "sandbox "+name+" not found")
 			return
+		}
+		if patch.Spec.OperatingMode != "" {
+			sb.Spec.OperatingMode = patch.Spec.OperatingMode
+			if strings.EqualFold(patch.Spec.OperatingMode, OperatingModeSuspended) {
+				sb.Status.Conditions = []Condition{{Type: "Ready", Status: "False", Reason: "Suspended"}}
+			}
 		}
 		if patch.Spec.Replicas != nil {
 			rep := *patch.Spec.Replicas
@@ -279,8 +370,18 @@ func (f *fakeK8sServer) handleClaims(w http.ResponseWriter, r *http.Request, ns,
 
 	case http.MethodGet:
 		f.mu.Lock()
+		defer f.mu.Unlock()
+		if name == "" {
+			items := make([]SandboxClaim, 0, len(f.claims))
+			for k, cl := range f.claims {
+				if strings.HasPrefix(k, ns+"/") {
+					items = append(items, *cl)
+				}
+			}
+			writeJSON(w, http.StatusOK, SandboxClaimList{APIVersion: ExtensionsGroupVersion, Kind: "SandboxClaimList", Items: items})
+			return
+		}
 		claim, ok := f.claims[key(name)]
-		f.mu.Unlock()
 		if !ok {
 			writeK8sError(w, http.StatusNotFound, "NotFound", "claim "+name+" not found")
 			return
@@ -651,9 +752,10 @@ func TestAvailableDiscoveryAndName(t *testing.T) {
 		t.Fatalf("Available() with missing sandboxes = %v, want error naming sandboxes", err)
 	}
 
-	// Template mode also requires sandboxclaims resource.
+	// Claim mode requires extensions sandboxclaims resource.
 	fake.mu.Lock()
 	fake.discoveryItems = []APIResource{{Name: "sandboxes", Kind: "Sandbox"}}
+	fake.extDiscoveryItems = []APIResource{{Name: "sandboxtemplates", Kind: "SandboxTemplate"}}
 	fake.mu.Unlock()
 	bt, err := New(Options{
 		ClientConfig: fake.clientConfig("agent-sandboxes"),
@@ -664,6 +766,16 @@ func TestAvailableDiscoveryAndName(t *testing.T) {
 	}
 	if err := bt.Available(context.Background()); err == nil || !strings.Contains(err.Error(), "sandboxclaims") {
 		t.Fatalf("Available() with missing sandboxclaims = %v, want error naming sandboxclaims", err)
+	}
+	bw, err := New(Options{
+		ClientConfig: fake.clientConfig("agent-sandboxes"),
+		WarmPool:     "agent-gvisor-warm",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Available(context.Background()); err == nil || !strings.Contains(err.Error(), "sandboxclaims") {
+		t.Fatalf("Available() with WarmPool & missing sandboxclaims = %v, want error naming sandboxclaims", err)
 	}
 
 	// 404 on discovery fails Available.
@@ -1085,8 +1197,14 @@ func TestCreateViaSandboxClaimAndFailClosedOnInsecureTemplate(t *testing.T) {
 	if claim == nil {
 		t.Fatal("expected SandboxClaim to be created")
 	}
-	if claim.Spec.SandboxTemplateRef.Name != "gvisor-restricted-template" {
-		t.Errorf("templateRef = %q, want gvisor-restricted-template", claim.Spec.SandboxTemplateRef.Name)
+	if claim.APIVersion != ExtensionsGroupVersion {
+		t.Errorf("claim apiVersion = %q, want %q", claim.APIVersion, ExtensionsGroupVersion)
+	}
+	if claim.Spec.WarmPoolRef == nil || claim.Spec.WarmPoolRef.Name != "agent-gvisor-warm" {
+		t.Errorf("warmPoolRef = %+v, want agent-gvisor-warm", claim.Spec.WarmPoolRef)
+	}
+	if claim.Spec.SandboxTemplateRef != nil {
+		t.Errorf("sandboxTemplateRef = %+v, want nil in extensions/v1beta1 warmPoolRef mode", claim.Spec.SandboxTemplateRef)
 	}
 	if claim.Metadata.Labels[machine.LabelJob] != "ONS-99" || claim.Metadata.Labels[machine.LabelWorker] != "k8s-worker-2" {
 		t.Errorf("claim labels = %+v", claim.Metadata.Labels)
@@ -1094,6 +1212,110 @@ func TestCreateViaSandboxClaimAndFailClosedOnInsecureTemplate(t *testing.T) {
 	if err := m.Delete(context.Background()); err != nil {
 		t.Fatalf("Delete(claim machine) = %v", err)
 	}
+
+	// Explicit WarmPool claims direct warmPoolRef and handles real v1.0.13 bound Sandbox
+	// wire format: pod-inherited runAsNonRoot/seccompProfile, operatingMode=Running,
+	// no status.podName, and metadata preserved on SandboxClaim rather than Sandbox.
+	fake.mu.Lock()
+	fake.claimBinder = func(c *SandboxClaim) *Sandbox {
+		rc := RuntimeClassGVisor
+		automount := false
+		nonRoot := true
+		noPrivEsc := false
+		uid := DefaultRunAsUser
+		gid := DefaultRunAsGroup
+		return &Sandbox{
+			APIVersion: GroupVersion,
+			Kind:       "Sandbox",
+			Metadata: ObjectMeta{
+				Name:              "agent-gvisor-warm-abc12",
+				Namespace:         c.Metadata.Namespace,
+				Labels:            map[string]string{"agents.x-k8s.io/launch-type": "warm"},
+				CreationTimestamp: time.Now().UTC().Format(time.RFC3339Nano),
+			},
+			Spec: SandboxSpec{
+				OperatingMode: OperatingModeRunning,
+				PodTemplate: PodTemplateSpec{
+					Spec: PodSpec{
+						RuntimeClassName:             &rc,
+						AutomountServiceAccountToken: &automount,
+						SecurityContext: &PodSecurityContext{
+							RunAsNonRoot:   &nonRoot,
+							RunAsUser:      &uid,
+							RunAsGroup:     &gid,
+							FSGroup:        &gid,
+							SeccompProfile: &SeccompProfile{Type: SeccompRuntimeDefault},
+						},
+						Containers: []Container{{
+							Name:  DefaultContainerName,
+							Image: "docker.io/library/python:3.13.18-slim-bookworm@sha256:test",
+							SecurityContext: &SecurityContext{
+								AllowPrivilegeEscalation: &noPrivEsc,
+								Capabilities:             &Capabilities{Drop: []string{CapabilityAll}},
+							},
+						}},
+					},
+				},
+			},
+			Status: SandboxStatus{
+				Conditions: []Condition{{Type: "Ready", Status: "True", Reason: "DependenciesReady"}},
+			},
+		}
+	}
+	fake.mu.Unlock()
+	bw, err := New(Options{
+		ClientConfig: fake.clientConfig("sandboxes"),
+		Template:     "gvisor-restricted-template",
+		WarmPool:     "agent-gvisor-warm",
+		WorkerID:     "k8s-worker-2",
+		PollInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Available(context.Background()); err != nil {
+		t.Fatalf("WarmPool Available() = %v", err)
+	}
+	wm, err := bw.Create(context.Background(), machine.Spec{
+		Name: "wd-warm-1",
+		Labels: map[string]string{
+			machine.LabelJob:    "ONS-WARM",
+			machine.LabelWorker: "k8s-worker-2",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create(WarmPool) = %v", err)
+	}
+	if wm.(*Machine).PodName() != "agent-gvisor-warm-abc12" {
+		t.Fatalf("PodName() = %q, want agent-gvisor-warm-abc12", wm.(*Machine).PodName())
+	}
+	listedWarm, err := bw.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listedWarm) != 1 || listedWarm[0].Name != "wd-warm-1" || listedWarm[0].Labels[machine.LabelJob] != "ONS-WARM" || listedWarm[0].State != "running" {
+		t.Fatalf("List(warm claim) = %+v, want Name=wd-warm-1 Job=ONS-WARM State=running", listedWarm)
+	}
+	if err := wm.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(warm claim) = %v", err)
+	}
+	listedWarm, err = bw.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listedWarm) != 1 || listedWarm[0].State != "stopped" {
+		t.Fatalf("List(after operatingMode=Suspended) = %+v, want state=stopped", listedWarm)
+	}
+	reopenedWarm, err := bw.Reopen(context.Background(), machine.Spec{Name: "wd-warm-1"})
+	if err != nil || reopenedWarm == nil || reopenedWarm.(*Machine).PodName() != "agent-gvisor-warm-abc12" {
+		t.Fatalf("Reopen(warm claim) = (%+v, %v)", reopenedWarm, err)
+	}
+	if err := wm.Delete(context.Background()); err != nil {
+		t.Fatalf("Delete(warm claim) = %v", err)
+	}
+	fake.mu.Lock()
+	fake.claimBinder = nil
+	fake.mu.Unlock()
 
 	// Fail closed if the bound Sandbox from a template lacks gvisor or PodSecurity: restricted.
 	badCases := map[string]func(sb *Sandbox){

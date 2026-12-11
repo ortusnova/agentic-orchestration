@@ -594,10 +594,30 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 				GroupVersion: k8ssandbox.GroupVersion,
 				Resources: []k8ssandbox.APIResource{
 					{Name: "sandboxes", Namespaced: true, Kind: "Sandbox"},
-					{Name: "sandboxclaims", Namespaced: true, Kind: "SandboxClaim"},
 				},
 			})
-		case r.URL.Path == "/apis/"+k8ssandbox.GroupVersion+"/namespaces/sandboxes/sandboxclaims" && r.Method == http.MethodPost:
+		case r.URL.Path == "/apis/"+k8ssandbox.ExtensionsGroupVersion && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(k8ssandbox.APIResourceList{
+				GroupVersion: k8ssandbox.ExtensionsGroupVersion,
+				Resources: []k8ssandbox.APIResource{
+					{Name: "sandboxclaims", Namespaced: true, Kind: "SandboxClaim"},
+					{Name: "sandboxwarmpools", Namespaced: true, Kind: "SandboxWarmPool"},
+				},
+			})
+		case r.URL.Path == "/apis/"+k8ssandbox.ExtensionsGroupVersion+"/namespaces/sandboxes/sandboxwarmpools" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(k8ssandbox.SandboxWarmPoolList{
+				APIVersion: k8ssandbox.ExtensionsGroupVersion,
+				Kind:       "SandboxWarmPoolList",
+				Items: []k8ssandbox.SandboxWarmPool{{
+					APIVersion: k8ssandbox.ExtensionsGroupVersion,
+					Kind:       "SandboxWarmPool",
+					Metadata:   k8ssandbox.ObjectMeta{Name: "gvisor-restricted-warm", Namespace: "sandboxes"},
+					Spec:       k8ssandbox.SandboxWarmPoolSpec{SandboxTemplateRef: k8ssandbox.SandboxTemplateRef{Name: "gvisor-restricted"}},
+				}},
+			})
+		case r.URL.Path == "/apis/"+k8ssandbox.ExtensionsGroupVersion+"/namespaces/sandboxes/sandboxclaims" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(k8ssandbox.SandboxClaimList{})
+		case r.URL.Path == "/apis/"+k8ssandbox.ExtensionsGroupVersion+"/namespaces/sandboxes/sandboxclaims" && r.Method == http.MethodPost:
 			var claim k8ssandbox.SandboxClaim
 			_ = json.NewDecoder(r.Body).Decode(&claim)
 			boundName := claim.Metadata.Name + "-sb"
@@ -646,8 +666,8 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 			k8sMu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(claim)
-		case strings.HasPrefix(r.URL.Path, "/apis/"+k8ssandbox.GroupVersion+"/namespaces/sandboxes/sandboxclaims/"):
-			name := strings.TrimPrefix(r.URL.Path, "/apis/"+k8ssandbox.GroupVersion+"/namespaces/sandboxes/sandboxclaims/")
+		case strings.HasPrefix(r.URL.Path, "/apis/"+k8ssandbox.ExtensionsGroupVersion+"/namespaces/sandboxes/sandboxclaims/"):
+			name := strings.TrimPrefix(r.URL.Path, "/apis/"+k8ssandbox.ExtensionsGroupVersion+"/namespaces/sandboxes/sandboxclaims/")
 			k8sMu.Lock()
 			defer k8sMu.Unlock()
 			switch r.Method {

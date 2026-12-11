@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,10 +45,14 @@ type Options struct {
 	// Namespace is the Kubernetes namespace for Sandbox and SandboxClaim
 	// resources. Defaults to ClientConfig.Namespace, then [DefaultNamespace].
 	Namespace string
-	// Template optionally names an agent-sandbox SandboxTemplate. When set,
-	// Create creates a SandboxClaim referencing this template and validates
-	// the bound Sandbox's gVisor + PodSecurity: restricted settings.
+	// Template optionally names an agent-sandbox SandboxTemplate. When set
+	// without WarmPool, Create discovers the SandboxWarmPool referencing this
+	// template and creates a SandboxClaim targeting that warm pool.
 	Template string
+	// WarmPool optionally names an extensions.agents.x-k8s.io/v1beta1
+	// SandboxWarmPool. When set, Create creates a SandboxClaim with warmPoolRef
+	// targeting this warm pool and validates the bound Sandbox's security.
+	WarmPool string
 	// Image is the default container image used for direct Sandbox creation
 	// when spec.Pack does not supply a container image reference.
 	Image string
@@ -79,6 +84,7 @@ type Backend struct {
 	client         *Client
 	namespace      string
 	template       string
+	warmPool       string
 	image          string
 	containerName  string
 	workerID       string
@@ -145,6 +151,7 @@ func New(opt Options) (*Backend, error) {
 		client:         client,
 		namespace:      ns,
 		template:       opt.Template,
+		warmPool:       opt.WarmPool,
 		image:          opt.Image,
 		containerName:  container,
 		workerID:       opt.WorkerID,
@@ -172,9 +179,14 @@ func validateHostPort(addr string) error {
 // Name implements [machine.Backend].
 func (b *Backend) Name() string { return BackendName }
 
-// Available implements [machine.Backend] by discovering agents.x-k8s.io/v1beta1.
+// Available implements [machine.Backend] by discovering agents.x-k8s.io/v1beta1
+// (and extensions.agents.x-k8s.io/v1beta1 when SandboxClaim mode is configured).
 func (b *Backend) Available(ctx context.Context) error {
-	return b.client.DiscoverAgentSandbox(ctx, b.template != "")
+	return b.client.DiscoverAgentSandbox(ctx, b.claimsEnabled())
+}
+
+func (b *Backend) claimsEnabled() bool {
+	return b.warmPool != "" || b.template != ""
 }
 
 // Create implements [machine.Backend]. It refuses spec.Nested fail-closed,
@@ -199,7 +211,7 @@ func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machin
 		claimName string
 		err       error
 	)
-	if b.template != "" {
+	if b.claimsEnabled() {
 		claimName = k8sName
 		annotations[AnnotationClaimName] = claimName
 		sb, err = b.createViaClaim(ctx, claimName, labels, annotations)
@@ -232,9 +244,34 @@ func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machin
 	return m, nil
 }
 
+func (b *Backend) resolveWarmPoolName(ctx context.Context) (string, error) {
+	if b.warmPool != "" {
+		return b.warmPool, nil
+	}
+	pools, err := b.client.ListSandboxWarmPools(ctx, b.namespace)
+	if err != nil {
+		return "", err
+	}
+	var matches []string
+	for _, p := range pools.Items {
+		if p.Spec.SandboxTemplateRef.Name == b.template && p.Metadata.Name != "" {
+			matches = append(matches, p.Metadata.Name)
+		}
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("k8s-sandbox: no SandboxWarmPool in namespace %q references template %q (set k8s_sandbox.warm_pool explicitly)", b.namespace, b.template)
+	}
+	slices.Sort(matches)
+	return matches[0], nil
+}
+
 func (b *Backend) createViaClaim(ctx context.Context, claimName string, labels, annotations map[string]string) (*Sandbox, error) {
+	warmPoolName, err := b.resolveWarmPoolName(ctx)
+	if err != nil {
+		return nil, err
+	}
 	claim := &SandboxClaim{
-		APIVersion: GroupVersion,
+		APIVersion: ExtensionsGroupVersion,
 		Kind:       "SandboxClaim",
 		Metadata: ObjectMeta{
 			Name:        claimName,
@@ -243,7 +280,7 @@ func (b *Backend) createViaClaim(ctx context.Context, claimName string, labels, 
 			Annotations: annotations,
 		},
 		Spec: SandboxClaimSpec{
-			SandboxTemplateRef: SandboxTemplateRef{Name: b.template},
+			WarmPoolRef: &WarmPoolRef{Name: warmPoolName},
 		},
 	}
 	if _, err := b.client.CreateSandboxClaim(ctx, b.namespace, claim); err != nil {
@@ -318,7 +355,6 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 	privileged := false
 	uid := b.runAsUser
 	gid := b.runAsGroup
-	replicas := int32(1)
 
 	podLabels := make(map[string]string, len(labels))
 	maps.Copy(podLabels, labels)
@@ -371,7 +407,7 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 			Annotations: annotations,
 		},
 		Spec: SandboxSpec{
-			Replicas: &replicas,
+			OperatingMode: OperatingModeRunning,
 			PodTemplate: PodTemplateSpec{
 				Metadata: ObjectMeta{
 					Labels: podLabels,
@@ -523,25 +559,50 @@ func (b *Backend) Reopen(ctx context.Context, spec machine.Spec) (machine.Machin
 }
 
 // List implements [machine.Lister], returning all Sandboxes in the backend's
-// namespace.
+// namespace. When SandboxClaims are enabled, metadata stamped on a SandboxClaim
+// (machine name, job/worker labels) is merged onto its bound Sandbox.
 func (b *Backend) List(ctx context.Context) ([]machine.Listed, error) {
 	list, err := b.client.ListSandboxes(ctx, b.namespace)
 	if err != nil {
 		return nil, err
 	}
+	claimsBySandbox := map[string]*SandboxClaim{}
+	if b.claimsEnabled() {
+		if claims, cerr := b.client.ListSandboxClaims(ctx, b.namespace); cerr == nil {
+			for i := range claims.Items {
+				cl := &claims.Items[i]
+				if cl.Status.Sandbox != nil && cl.Status.Sandbox.Name != "" {
+					claimsBySandbox[cl.Status.Sandbox.Name] = cl
+				}
+			}
+		} else if !IsNotFound(cerr) {
+			return nil, cerr
+		}
+	}
 	out := make([]machine.Listed, 0, len(list.Items))
 	for i := range list.Items {
 		sb := &list.Items[i]
+		claim := claimsBySandbox[sb.Metadata.Name]
 		name := sb.Metadata.Name
+		if claim != nil {
+			if orig := claim.Metadata.Annotations[AnnotationMachineName]; orig != "" {
+				name = orig
+			} else if claim.Metadata.Name != "" {
+				name = claim.Metadata.Name
+			}
+		}
 		if orig := sb.Metadata.Annotations[AnnotationMachineName]; orig != "" {
 			name = orig
 		}
 		labels := make(map[string]string, len(sb.Metadata.Labels))
+		if claim != nil {
+			maps.Copy(labels, claim.Metadata.Labels)
+		}
 		maps.Copy(labels, sb.Metadata.Labels)
-		if jobID := sb.Metadata.Annotations[AnnotationJobID]; jobID != "" {
+		if jobID := annotationValue(AnnotationJobID, sb, claim); jobID != "" {
 			labels[machine.LabelJob] = jobID
 		}
-		if workerID := sb.Metadata.Annotations[AnnotationWorkerID]; workerID != "" {
+		if workerID := annotationValue(AnnotationWorkerID, sb, claim); workerID != "" {
 			labels[machine.LabelWorker] = workerID
 		}
 		var created time.Time
@@ -561,7 +622,22 @@ func (b *Backend) List(ctx context.Context) ([]machine.Listed, error) {
 	return out, nil
 }
 
+func annotationValue(key string, sb *Sandbox, claim *SandboxClaim) string {
+	if sb != nil {
+		if v := sb.Metadata.Annotations[key]; v != "" {
+			return v
+		}
+	}
+	if claim != nil {
+		return claim.Metadata.Annotations[key]
+	}
+	return ""
+}
+
 func sandboxState(sb *Sandbox) string {
+	if strings.EqualFold(sb.Spec.OperatingMode, OperatingModeSuspended) {
+		return "stopped"
+	}
 	if sb.Spec.Replicas != nil && *sb.Spec.Replicas == 0 {
 		return "stopped"
 	}
@@ -786,10 +862,10 @@ func validateShareFileName(name string) error {
 	return nil
 }
 
-// Stop implements [machine.Machine], scaling the Sandbox replicas to 0.
+// Stop implements [machine.Machine], suspending the Sandbox via spec.operatingMode=Suspended.
 // Stopping an already-deleted Sandbox is idempotent and returns nil.
 func (m *Machine) Stop(ctx context.Context) error {
-	if err := m.b.client.PatchSandboxReplicas(ctx, m.b.namespace, m.sandboxName, 0); err != nil {
+	if err := m.b.client.PatchSandboxOperatingMode(ctx, m.b.namespace, m.sandboxName, OperatingModeSuspended); err != nil {
 		if IsNotFound(err) {
 			return nil
 		}

@@ -466,6 +466,7 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 			`"api_server":"https://k8s.internal:6443/",`+
 			`"namespace":"agent-sandboxes",`+
 			`"template":"gvisor-restricted",`+
+			`"warm_pool":"agent-gvisor-warm",`+
 			`"image":"ghcr.io/ortusnova/agent:v1",`+
 			`"run_as_user":1000,"run_as_group":1000,`+
 			`"tls":{"ca_file":"/etc/k8s/ca.crt","cert_file":"/etc/k8s/client.crt","key_file":"/etc/k8s/client.key"},`+
@@ -484,7 +485,8 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 	}
 	ks := cfg.K8sSandboxSettings()
 	if ks.APIServer != "https://k8s.internal:6443" || ks.Namespace != "agent-sandboxes" ||
-		ks.Template != "gvisor-restricted" || ks.ContainerName != DefaultK8sContainerName ||
+		ks.Template != "gvisor-restricted" || ks.WarmPool != "agent-gvisor-warm" ||
+		ks.ContainerName != DefaultK8sContainerName ||
 		ks.ReadyTimeout.Seconds != 90 || ks.ForwarderHost != "10.244.0.9" ||
 		ks.ForwarderAddrs["egress"] != "cp-egress.sandboxes.svc:47801" ||
 		ks.SandboxRegisterURL != "http://agent-factory-acp-gateway.homelab.svc:7692" {
@@ -509,6 +511,7 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 		"http api_server":       {`"backend":"k8s-sandbox","k8s_sandbox":{"api_server":"http://127.0.0.1:8080"}`, "k8s_sandbox.api_server"},
 		"relative kubeconfig":   {`"backend":"k8s-sandbox","k8s_sandbox":{"kubeconfig":"rel/kubeconfig"}`, "k8s_sandbox.kubeconfig"},
 		"bad namespace":         {`"backend":"k8s-sandbox","k8s_sandbox":{"namespace":"Bad_NS"}`, "k8s_sandbox.namespace"},
+		"bad warm_pool":         {`"backend":"k8s-sandbox","k8s_sandbox":{"warm_pool":"Bad_Pool"}`, "k8s_sandbox.warm_pool"},
 		"root run_as_user":      {`"backend":"k8s-sandbox","k8s_sandbox":{"run_as_user":0}`, "k8s_sandbox.run_as_user"},
 		"negative run_as_group": {`"backend":"k8s-sandbox","k8s_sandbox":{"run_as_group":-1}`, "k8s_sandbox.run_as_group"},
 		"cert without key":      {`"backend":"k8s-sandbox","k8s_sandbox":{"tls":{"cert_file":"/c"}}`, "k8s_sandbox.tls"},

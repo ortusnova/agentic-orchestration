@@ -58,21 +58,32 @@ func TestEngineeringDeliverableRunsEndToEnd(t *testing.T) {
 	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
 	// The steps run in order, each handed what the one before produced, as
-	// the durable wrapper's DAG does.
+	// the durable wrapper's DAG does. Waiting for each step's COMPLETED event
+	// guarantees SendStepActionEvent has landed before the next assertion reads e.eventsOf.
 	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelopeF(t, story)))
-	waitFor(t, "prepare_workspace", func() bool { return adapter.done(0) })
+	waitFor(t, "prepare_workspace", func() bool {
+		return adapter.done(0) && len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1
+	})
 	space := adapter.output(0)
 
 	e.step(assignedStep(Action(EngKind, deliverable.StepExecuteSession), envelopeF(t, withKey(story, "workspace", space))))
-	waitFor(t, "execute_session", func() bool { return adapter.done(1) })
+	waitFor(t, "execute_session", func() bool {
+		return adapter.done(1) && len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2
+	})
 	session := adapter.output(1)
 
 	e.step(assignedStep(Action(EngKind, deliverable.StepVerifyGate), envelopeF(t, withKey(withKey(story, "workspace", space), "session", session))))
-	waitFor(t, "verify_gate", func() bool { return adapter.done(2) })
+	waitFor(t, "verify_gate", func() bool {
+		return adapter.done(2) && len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3
+	})
 	gate := adapter.output(2)
 
 	e.step(assignedStep(Action(EngKind, deliverable.StepShipDeliverable), envelopeF(t, withKey(withKey(withKey(story, "workspace", space), "session", session), "gate", gate))))
-	waitFor(t, "ship_deliverable", func() bool { return adapter.done(3) })
+	waitFor(t, "ship_deliverable", func() bool {
+		return adapter.done(3) &&
+			len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_STARTED)) == 4 &&
+			len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4
+	})
 
 	completed := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
 	started := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_STARTED)

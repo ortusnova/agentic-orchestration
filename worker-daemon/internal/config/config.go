@@ -367,9 +367,13 @@ type K8sSandbox struct {
 	// Namespace is the Kubernetes namespace for Sandbox and SandboxClaim
 	// resources. Empty falls back to kubeconfig/in-cluster namespace or "default".
 	Namespace string `json:"namespace,omitempty"`
-	// Template optionally names a SandboxTemplate to claim via SandboxClaim
-	// instead of creating a Sandbox directly.
+	// Template optionally names a SandboxTemplate to claim via SandboxClaim.
+	// When WarmPool is empty and Template is set, the backend discovers the
+	// SandboxWarmPool referencing this template automatically.
 	Template string `json:"template,omitempty"`
+	// WarmPool optionally names an extensions.agents.x-k8s.io/v1beta1
+	// SandboxWarmPool to claim via SandboxClaim (spec.warmPoolRef).
+	WarmPool string `json:"warm_pool,omitempty"`
 	// Image is the default container image used for direct Sandbox creation
 	// when a job offer does not specify one.
 	Image string `json:"image,omitempty"`
@@ -433,6 +437,9 @@ func (k *K8sSandbox) normalize() error {
 	}
 	if k.Template != "" && (!k8sDNSSubdomainPattern.MatchString(k.Template) || strings.Contains(k.Template, "..")) {
 		return fieldError("k8s_sandbox.template", fmt.Sprintf("must be a DNS subdomain, got %q", k.Template))
+	}
+	if k.WarmPool != "" && (!k8sDNSSubdomainPattern.MatchString(k.WarmPool) || strings.Contains(k.WarmPool, "..")) {
+		return fieldError("k8s_sandbox.warm_pool", fmt.Sprintf("must be a DNS subdomain, got %q", k.WarmPool))
 	}
 	if k.ContainerName == "" {
 		k.ContainerName = DefaultK8sContainerName
