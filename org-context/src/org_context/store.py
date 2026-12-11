@@ -304,6 +304,22 @@ class ContextStore(Protocol):
 
     def get_document(self, document_id: str, *, acl: CallerACL) -> ContextDocument | None: ...
 
+    def get_document_by_external_id(
+        self,
+        source_id: str,
+        external_id: str,
+        *,
+        acl: CallerACL,
+    ) -> ContextDocument | None: ...
+
+    def list_documents(
+        self,
+        *,
+        acl: CallerACL,
+        source_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[ContextDocument]: ...
+
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool: ...
 
     def upsert_chunks(
@@ -315,6 +331,14 @@ class ContextStore(Protocol):
     ) -> list[ContextChunk]: ...
 
     def get_chunk(self, chunk_id: str, *, acl: CallerACL) -> ContextChunk | None: ...
+
+    def list_chunks(
+        self,
+        document_id: str,
+        *,
+        acl: CallerACL,
+        limit: int | None = None,
+    ) -> list[ContextChunk]: ...
 
     def vector_search(
         self,
@@ -652,6 +676,82 @@ class PostgresContextStore:
             raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
         return doc
 
+    def get_document_by_external_id(
+        self,
+        source_id: str,
+        external_id: str,
+        *,
+        acl: CallerACL,
+    ) -> ContextDocument | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        clauses = ["source_id = %s", "external_id = %s"]
+        params: list[Any] = [source_id, external_id]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
+
+        sql = (
+            "SELECT id, source_id, external_id, title, uri, content_hash, "
+            "acl_scope, namespace, metadata, created_at, updated_at "
+            f"FROM context_documents WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        if row is None:
+            return None
+        doc = _row_to_document(row)
+        if not caller_acl.allows(doc.acl_scope, doc.namespace):
+            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        return doc
+
+    def list_documents(
+        self,
+        *,
+        acl: CallerACL,
+        source_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[ContextDocument]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or (limit is not None and limit <= 0):
+            return []
+        clauses, params = _pg_acl_clauses(caller_acl)
+        if source_id is not None:
+            clauses.append("source_id = %s")
+            params.append(source_id)
+
+        sql = (
+            "SELECT id, source_id, external_id, title, uri, content_hash, "
+            "acl_scope, namespace, metadata, created_at, updated_at "
+            f"FROM context_documents WHERE {' AND '.join(clauses)} "
+            "ORDER BY external_id ASC, id ASC"
+        )
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(int(limit))
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        docs = [_row_to_document(row) for row in rows]
+        for doc in docs:
+            if not caller_acl.allows(doc.acl_scope, doc.namespace):
+                raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        return docs
+
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
@@ -809,6 +909,50 @@ class PostgresContextStore:
         chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
         _assert_chunk_acl(chunk, caller_acl)
         return chunk
+
+    def list_chunks(
+        self,
+        document_id: str,
+        *,
+        acl: CallerACL,
+        limit: int | None = None,
+    ) -> list[ContextChunk]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or (limit is not None and limit <= 0):
+            return []
+        clauses = ["c.document_id = %s"]
+        params: list[Any] = [document_id]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
+            "c.metadata, c.created_at, c.updated_at, d.title, d.uri "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY c.chunk_index ASC, c.id ASC"
+        )
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(int(limit))
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        chunks: list[ContextChunk] = []
+        for row in rows:
+            chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+            _assert_chunk_acl(chunk, caller_acl)
+            chunks.append(chunk)
+        return chunks
 
     def vector_search(
         self,
@@ -1205,6 +1349,70 @@ class SQLiteContextStore:
             raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
         return doc
 
+    def get_document_by_external_id(
+        self,
+        source_id: str,
+        external_id: str,
+        *,
+        acl: CallerACL,
+    ) -> ContextDocument | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        clauses = ["source_id = ?", "external_id = ?"]
+        params: list[Any] = [source_id, external_id]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
+
+        sql = (
+            "SELECT id, source_id, external_id, title, uri, content_hash, "
+            "acl_scope, namespace, metadata, created_at, updated_at "
+            f"FROM context_documents WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(sql, tuple(params)).fetchone()
+        if row is None:
+            return None
+        doc = _sqlite_row_to_document(row)
+        if not caller_acl.allows(doc.acl_scope, doc.namespace):
+            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        return doc
+
+    def list_documents(
+        self,
+        *,
+        acl: CallerACL,
+        source_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[ContextDocument]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or (limit is not None and limit <= 0):
+            return []
+        clauses, params = _sqlite_acl_clauses(caller_acl)
+        if source_id is not None:
+            clauses.append("source_id = ?")
+            params.append(source_id)
+
+        sql = (
+            "SELECT id, source_id, external_id, title, uri, content_hash, "
+            "acl_scope, namespace, metadata, created_at, updated_at "
+            f"FROM context_documents WHERE {' AND '.join(clauses)} "
+            "ORDER BY external_id ASC, id ASC"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        docs = [_sqlite_row_to_document(r) for r in rows]
+        for doc in docs:
+            if not caller_acl.allows(doc.acl_scope, doc.namespace):
+                raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        return docs
+
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
@@ -1364,6 +1572,48 @@ class SQLiteContextStore:
         chunk = _sqlite_row_to_chunk(row, title=str(row["doc_title"]), uri=str(row["doc_uri"]))
         _assert_chunk_acl(chunk, caller_acl)
         return chunk
+
+    def list_chunks(
+        self,
+        document_id: str,
+        *,
+        acl: CallerACL,
+        limit: int | None = None,
+    ) -> list[ContextChunk]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or (limit is not None and limit <= 0):
+            return []
+        clauses = ["c.document_id = ?"]
+        params: list[Any] = [document_id]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
+            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY c.chunk_index ASC, c.id ASC"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        chunks: list[ContextChunk] = []
+        for row in rows:
+            chunk = _sqlite_row_to_chunk(
+                row,
+                title=str(row["doc_title"]),
+                uri=str(row["doc_uri"]),
+            )
+            _assert_chunk_acl(chunk, caller_acl)
+            chunks.append(chunk)
+        return chunks
 
     def vector_search(
         self,
@@ -1557,6 +1807,35 @@ def open_store(
 
 def _placeholders(count: int) -> str:
     return ", ".join("?" for _ in range(count))
+
+
+def _pg_acl_clauses(
+    caller_acl: CallerACL,
+    *,
+    table_alias: str = "",
+) -> tuple[list[str], list[Any]]:
+    clauses = [f"{table_alias}acl_scope = ANY(%s)"]
+    params: list[Any] = [list(caller_acl.sorted_scopes())]
+    namespaces = caller_acl.sorted_namespaces()
+    if namespaces is not None:
+        clauses.append(f"{table_alias}namespace = ANY(%s)")
+        params.append(list(namespaces))
+    return clauses, params
+
+
+def _sqlite_acl_clauses(
+    caller_acl: CallerACL,
+    *,
+    table_alias: str = "",
+) -> tuple[list[str], list[Any]]:
+    scopes = caller_acl.sorted_scopes()
+    clauses = [f"{table_alias}acl_scope IN ({_placeholders(len(scopes))})"]
+    params: list[Any] = list(scopes)
+    namespaces = caller_acl.sorted_namespaces()
+    if namespaces is not None:
+        clauses.append(f"{table_alias}namespace IN ({_placeholders(len(namespaces))})")
+        params.extend(namespaces)
+    return clauses, params
 
 
 def _row_to_source(row: Sequence[Any]) -> ContextSource:

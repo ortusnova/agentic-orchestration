@@ -55,7 +55,7 @@ jobs:
           else
             python3 - <<'PY'
           import json, os
-          keys = ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "deploy", "repo", "control-plane-live"]
+          keys = ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "repo", "control-plane-live"]
           reason = f"full run ({os.environ.get('GITHUB_EVENT_NAME', 'push')})"
           plan = {k: {"run": True, "reason": reason, "hash": ""} for k in keys}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -164,6 +164,38 @@ jobs:
       - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         run: make -C workbench wheel
 
+  org-context:
+    name: Org context
+    needs: changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      PYTEST_ADDOPTS: -rs
+    steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: org-context/uv.lock
+      - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        run: make -C org-context test
+      - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        run: make -C org-context lint
+      - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        run: make -C org-context wheel
+
   deploy:
     name: Deploy kit
     needs: changes
@@ -268,7 +300,7 @@ jobs:
           path: |
             ~/.cache/cp-build-npm
             ~/.cache/cp-build-uv
-          key: cp-workbench-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'workbench/uv.lock') }}
+          key: cp-workbench-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'workbench/uv.lock', 'org-context/uv.lock') }}
           restore-keys: |
             cp-workbench-deps-${{ runner.os }}-
       - name: Install podman and podman-compose

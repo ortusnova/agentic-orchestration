@@ -1,7 +1,7 @@
 [project]
 name = "org-context"
 version = "0.1.0"
-description = "CNPG pgvector + tsvector RRF hybrid search store, fail-closed ACL scoping, and cp-egress embedder"
+description = "CNPG pgvector + tsvector RRF hybrid search, incremental Git indexer, and permission-scoped MCP server"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -13,6 +13,9 @@ dependencies = [
 
 [project.urls]
 Source = "https://github.com/ortusnova/agentic-orchestration"
+
+[project.scripts]
+org-context = "org_context.cli:main"
 
 [dependency-groups]
 dev = [

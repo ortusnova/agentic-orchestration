@@ -407,3 +407,110 @@ def test_postgres_rolls_back_failed_statement_to_avoid_aborted_transaction() -> 
         with pytest.raises(RuntimeError, match="simulated foreign key violation"):
             store.vector_search([1.0, 0.0, 0.0], acl=CallerACL.for_public())
         assert fake_conn.rollbacks == 2
+
+
+def test_sqlite_list_documents_get_by_external_id_and_list_chunks_enforce_acl() -> None:
+    with SQLiteContextStore(":memory:", embedding_dimension=2) as store:
+        store.upsert_source(
+            ContextSource(id="src-1", name="Specs", source_type="specs", acl_scope="public")
+        )
+        store.upsert_document(
+            ContextDocument(
+                id="src-1:a.md",
+                source_id="src-1",
+                external_id="a.md",
+                title="Public Doc",
+                content_hash="h1",
+                acl_scope="public",
+            )
+        )
+        store.upsert_document(
+            ContextDocument(
+                id="src-1:secret.md",
+                source_id="src-1",
+                external_id="secret.md",
+                title="Private Doc",
+                content_hash="h2",
+                acl_scope="operator-private",
+            )
+        )
+        store.upsert_chunks(
+            "src-1:a.md",
+            [
+                ChunkInput(chunk_index=1, content="second chunk", embedding=[0.0, 1.0]),
+                ChunkInput(chunk_index=0, content="first chunk", embedding=[1.0, 0.0]),
+            ],
+        )
+        store.upsert_chunks(
+            "src-1:secret.md",
+            [ChunkInput(chunk_index=0, content="secret chunk", embedding=[1.0, 0.0])],
+        )
+
+        pub_acl = CallerACL.for_public()
+        op_acl = CallerACL.for_operator()
+
+        pub_docs = store.list_documents(acl=pub_acl, source_id="src-1")
+        assert [d.external_id for d in pub_docs] == ["a.md"]
+        assert store.get_document_by_external_id("src-1", "secret.md", acl=pub_acl) is None
+        assert store.get_document_by_external_id("src-1", "a.md", acl=pub_acl) is not None
+
+        op_docs = store.list_documents(acl=op_acl, source_id="src-1")
+        assert [d.external_id for d in op_docs] == ["a.md", "secret.md"]
+
+        chunks = store.list_chunks("src-1:a.md", acl=pub_acl)
+        assert [c.chunk_index for c in chunks] == [0, 1]
+        assert store.list_chunks("src-1:secret.md", acl=pub_acl) == []
+        assert len(store.list_chunks("src-1:secret.md", acl=op_acl)) == 1
+
+
+def test_postgres_list_documents_get_by_external_id_and_list_chunks_queries() -> None:
+    now = datetime.now(UTC)
+    doc_row = (
+        "src-1:a.md",
+        "src-1",
+        "a.md",
+        "Doc A",
+        "https://forgejo.internal/org/repo/blob/main/a.md",
+        "sha256-a",
+        "public",
+        "default",
+        {"commit_sha": "abc"},
+        now,
+        now,
+    )
+    chunk_row = (
+        "src-1:a.md::chunk-0",
+        "src-1:a.md",
+        "src-1",
+        0,
+        "chunk content",
+        2,
+        "public",
+        "default",
+        "[1,0]",
+        {"content_sha256": "csha"},
+        now,
+        now,
+        "Doc A",
+        "https://forgejo.internal/org/repo/blob/main/a.md",
+    )
+    fake_conn = _RecordingPgConn(queued_rows=[[doc_row], [doc_row], [chunk_row]])
+
+    with PostgresContextStore(
+        "postgresql://cnpg:5432/orgctx",
+        embedding_dimension=2,
+        auto_migrate=False,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        acl = CallerACL.for_workstream("ws-1")
+        got_doc = store.get_document_by_external_id("src-1", "a.md", acl=acl)
+        assert got_doc is not None and got_doc.id == "src-1:a.md"
+        docs = store.list_documents(acl=acl, source_id="src-1", limit=10)
+        assert len(docs) == 1
+        chunks = store.list_chunks("src-1:a.md", acl=acl, limit=5)
+        assert len(chunks) == 1 and chunks[0].chunk_index == 0
+
+        assert "external_id = %s" in fake_conn.queries[0][0]
+        assert "acl_scope = ANY(%s)" in fake_conn.queries[0][0]
+        assert "ORDER BY external_id ASC, id ASC LIMIT %s" in fake_conn.queries[1][0]
+        assert "ORDER BY c.chunk_index ASC, c.id ASC LIMIT %s" in fake_conn.queries[2][0]

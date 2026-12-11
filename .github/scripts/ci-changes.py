@@ -58,6 +58,13 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             *GO_SHARED_PATHS,
         ],
     },
+    "org-context": {
+        "check_name": "Org context",
+        "paths": [
+            "org-context",
+            *SHARED_CI_PATHS,
+        ],
+    },
     "deploy": {
         "check_name": "Deploy kit",
         "paths": [
@@ -81,6 +88,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "smol-builder/LICENSE",
             "workbench/LICENSE",
             "worker-daemon/LICENSE",
+            "org-context/LICENSE",
             "specs",
             "Makefile",
             ".nvmrc",
@@ -93,6 +101,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "control-plane",
             "acp-broker",
             "workbench",
+            "org-context",
             "sortie",
             "worker-daemon/internal/config",
             "worker-daemon/internal/cp",
