@@ -258,6 +258,10 @@ class Config:
     # live LLM spend/quota visibility and audited operator budget overrides.
     egress_url: str = ""
     egress_token: str = field(default="", repr=False)
+    # Optional acp-gateway base URL (WORKBENCH_ACP_GATEWAY_URL) for live
+    # subscription quota calibration and circuit-breaker status ingestion.
+    acp_gateway_url: str = ""
+    acp_gateway_token: str = field(default="", repr=False)
     # Optional bearer token for thin `ao` CLI operator authentication.
     operator_token: str = field(default="", repr=False)
     # Optional escalation push notification emitter (webhook, ntfy, pushover).
@@ -468,6 +472,12 @@ class Config:
                                if env.get("WORKBENCH_NOTIFY_TOKENS", "").strip() else None),
             egress_url=env.get("WORKBENCH_EGRESS_URL", "").strip().rstrip("/"),
             egress_token=env.get("WORKBENCH_EGRESS_TOKEN", "").strip() or env.get("WORKBENCH_SORTIE_TOKEN", ""),
+            acp_gateway_url=env.get("WORKBENCH_ACP_GATEWAY_URL", "").strip().rstrip("/"),
+            acp_gateway_token=(
+                env.get("WORKBENCH_ACP_GATEWAY_TOKEN", "").strip()
+                or env.get("WORKBENCH_EGRESS_TOKEN", "").strip()
+                or env.get("WORKBENCH_SORTIE_TOKEN", "")
+            ),
             operator_token=operator_token,
             escalation_kind=escalation_kind,
             escalation_url=escalation_url,

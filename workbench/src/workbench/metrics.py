@@ -37,6 +37,14 @@ from planlib.state import APPROVED, CANCELLED, DELIVERED, RETIRED, Facts, story_
 from planlib.store import load_store
 
 from .delivery import GitHubClient, GitHubError
+from .egress import (
+    ACPGatewayClient,
+    EgressClient,
+    EgressError,
+    extract_billing_modes,
+    extract_subscription_quotas,
+    merge_billing_modes,
+)
 from .faults import faults_of
 from .fleet import phase_of
 from .sortie import SortieClient, SortieError
@@ -306,6 +314,10 @@ class MetricsConfig:
     openobserve_user: str = ""
     openobserve_password: str = field(default="", repr=False)
     openobserve_token: str = field(default="", repr=False)
+    egress_url: str = ""
+    egress_token: str = field(default="", repr=False)
+    acp_gateway_url: str = ""
+    acp_gateway_token: str = field(default="", repr=False)
     branch_prefix: str = "sortie/"
     run_limit: int = 500
     top: int = 5
@@ -388,6 +400,23 @@ class OpenObserveSummary:
 class OpenObserveSnapshot:
     summary: OpenObserveSummary | None = None
     status: SourceStatus = field(default_factory=lambda: SourceStatus("openobserve", "skipped", False))
+
+
+@dataclass
+class EgressSnapshot:
+    usage: dict[str, Any] | None = None
+    subscription_quotas: list[dict[str, Any]] = field(default_factory=list)
+    billing_modes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    status: SourceStatus = field(default_factory=lambda: SourceStatus("egress", "skipped", False))
+
+
+@dataclass
+class ACPGatewaySnapshot:
+    payload: dict[str, Any] | None = None
+    breaker: dict[str, Any] | None = None
+    subscription_quotas: list[dict[str, Any]] = field(default_factory=list)
+    billing_modes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    status: SourceStatus = field(default_factory=lambda: SourceStatus("acp_gateway", "skipped", False))
 
 
 @dataclass(frozen=True)
@@ -1156,6 +1185,129 @@ async def fetch_openobserve(
     )
 
 
+async def fetch_egress_usage(
+    client: EgressClient | None,
+    *,
+    egress_url: str = "",
+) -> EgressSnapshot:
+    """Read live billing_mode summaries and subscription quota calibration from cp-egress ``GET /v1/usage``."""
+    if client is None:
+        return EgressSnapshot(
+            status=SourceStatus(
+                name="egress",
+                status="skipped",
+                available=False,
+            )
+        )
+
+    display_url = _sanitize_url(egress_url)
+    details: dict[str, Any] = {}
+    if display_url:
+        details["url"] = display_url
+
+    try:
+        payload = await client.usage()
+    except EgressError as exc:
+        return EgressSnapshot(
+            status=SourceStatus(
+                name="egress",
+                status="error",
+                available=False,
+                warnings=[f"cp-egress /v1/usage failed: {exc}"],
+                details=details,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - defensive guard
+        return EgressSnapshot(
+            status=SourceStatus(
+                name="egress",
+                status="error",
+                available=False,
+                warnings=[f"cp-egress /v1/usage unexpected error: {exc}"],
+                details=details,
+            )
+        )
+
+    quotas = extract_subscription_quotas(payload, source="cp-egress")
+    billing_modes = extract_billing_modes(payload)
+    details["subscription_quotas"] = len(quotas)
+    details["billing_modes"] = len(billing_modes)
+    return EgressSnapshot(
+        usage=payload,
+        subscription_quotas=quotas,
+        billing_modes=billing_modes,
+        status=SourceStatus(
+            name="egress",
+            status="ok",
+            available=True,
+            details=details,
+        ),
+    )
+
+
+async def fetch_acp_gateway_status(
+    client: ACPGatewayClient | None,
+    *,
+    acp_gateway_url: str = "",
+) -> ACPGatewaySnapshot:
+    """Read live subscription quota calibration and breaker state from acp-gateway ``GET /v1/acp/status``."""
+    if client is None:
+        return ACPGatewaySnapshot(
+            status=SourceStatus(
+                name="acp_gateway",
+                status="skipped",
+                available=False,
+            )
+        )
+
+    display_url = _sanitize_url(acp_gateway_url)
+    details: dict[str, Any] = {}
+    if display_url:
+        details["url"] = display_url
+
+    try:
+        payload = await client.status()
+    except EgressError as exc:
+        return ACPGatewaySnapshot(
+            status=SourceStatus(
+                name="acp_gateway",
+                status="error",
+                available=False,
+                warnings=[f"acp-gateway /v1/acp/status failed: {exc}"],
+                details=details,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - defensive guard
+        return ACPGatewaySnapshot(
+            status=SourceStatus(
+                name="acp_gateway",
+                status="error",
+                available=False,
+                warnings=[f"acp-gateway /v1/acp/status unexpected error: {exc}"],
+                details=details,
+            )
+        )
+
+    quotas = extract_subscription_quotas(payload, source="acp-gateway")
+    billing_modes = extract_billing_modes(payload)
+    breaker = payload.get("breaker") if isinstance(payload.get("breaker"), dict) else None
+    details["subscription_quotas"] = len(quotas)
+    if breaker and breaker.get("state"):
+        details["breaker_state"] = str(breaker["state"])
+    return ACPGatewaySnapshot(
+        payload=payload,
+        breaker=breaker,
+        subscription_quotas=quotas,
+        billing_modes=billing_modes,
+        status=SourceStatus(
+            name="acp_gateway",
+            status="ok",
+            available=True,
+            details=details,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Metric computations (pure, deterministic functions over collected snapshots)
 # ---------------------------------------------------------------------------
@@ -1854,9 +2006,12 @@ class Scorecard:
     ci_jobs: list[dict[str, Any]]
     openobserve: OpenObserveSummary | None
     choke_points: list[ChokePoint]
+    subscription_quotas: list[dict[str, Any]] | None = None
+    billing_modes: dict[str, dict[str, Any]] | None = None
+    acp_breaker: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": format_iso(self.generated_at),
             "window": self.window.as_dict(),
@@ -1871,6 +2026,12 @@ class Scorecard:
             "openobserve": self.openobserve.as_dict() if self.openobserve is not None else None,
             "choke_points": [cp.as_dict() for cp in self.choke_points],
         }
+        if self.subscription_quotas is not None or self.billing_modes is not None:
+            doc["subscription_quotas"] = [dict(q) for q in (self.subscription_quotas or [])]
+            doc["billing_modes"] = {k: dict(v) for k, v in (self.billing_modes or {}).items()}
+        if self.acp_breaker is not None:
+            doc["acp_breaker"] = dict(self.acp_breaker)
+        return doc
 
     def render_terminal(self) -> str:
         """Render a concise, deterministic, human-readable scorecard table."""
@@ -2046,6 +2207,54 @@ class Scorecard:
                 )
             )
 
+        # Subscription Quotas & Billing Modes (when egress or acp-gateway is configured)
+        if self.subscription_quotas:
+            lines.append("")
+            lines.append("Subscription Quotas")
+            q_rows: list[list[str]] = []
+            for q in self.subscription_quotas:
+                cap = q.get("estimated_window_capacity_tokens")
+                pct = q.get("estimated_quota_used_pct")
+                q_rows.append(
+                    [
+                        f"{q['provider']}/{q['account']}/{q['model']}",
+                        str(q.get("tokens_consumed_in_window", 0)),
+                        str(cap) if cap is not None else "n/a",
+                        f"{pct:.1f}%" if pct is not None else "n/a",
+                        str(q.get("confidence", "uncalibrated")),
+                        str(q.get("calibration_samples", 0)),
+                    ]
+                )
+            lines.extend(
+                _format_table(
+                    ["Bucket", "Window Tokens", "Est. Capacity", "Used %", "Confidence", "Samples"],
+                    q_rows,
+                    right_align={1, 2, 3, 5},
+                )
+            )
+
+        if self.billing_modes:
+            lines.append("")
+            lines.append("Billing Modes")
+            bm_rows: list[list[str]] = []
+            for mode, bm in sorted(self.billing_modes.items()):
+                cost = bm.get("cost_usd")
+                bm_rows.append(
+                    [
+                        mode,
+                        str(bm.get("total_tokens", 0)),
+                        str(bm.get("requests", 0)),
+                        f"${cost:.4f}" if cost is not None else "n/a",
+                    ]
+                )
+            lines.extend(
+                _format_table(
+                    ["Billing Mode", "Total Tokens", "Requests", "API Cost USD"],
+                    bm_rows,
+                    right_align={1, 2, 3},
+                )
+            )
+
         # 6. Ranked Top Choke Points
         lines.append("")
         lines.append("6. Ranked Top Choke Points")
@@ -2119,6 +2328,8 @@ def compute_scorecard(
     github: GitHubSnapshot | None = None,
     spec_store: SpecStoreSnapshot | None = None,
     openobserve: OpenObserveSnapshot | None = None,
+    egress: EgressSnapshot | None = None,
+    acp_gateway: ACPGatewaySnapshot | None = None,
     branch_prefix: str = "sortie/",
     top: int = 5,
     generated_at: datetime | None = None,
@@ -2135,6 +2346,10 @@ def compute_scorecard(
         "spec_store": store_snap.status,
         "openobserve": oo_snap.status,
     }
+    if egress is not None:
+        sources["egress"] = egress.status
+    if acp_gateway is not None:
+        sources["acp_gateway"] = acp_gateway.status
     warnings: list[str] = []
     for name, st in sources.items():
         for w in st.warnings:
@@ -2492,6 +2707,23 @@ def compute_scorecard(
         top=top,
     )
 
+    subscription_quotas: list[dict[str, Any]] | None = None
+    billing_modes: dict[str, dict[str, Any]] | None = None
+    acp_breaker: dict[str, Any] | None = None
+    if egress is not None or acp_gateway is not None:
+        merged_quotas: list[dict[str, Any]] = []
+        if egress is not None:
+            merged_quotas.extend(egress.subscription_quotas)
+        if acp_gateway is not None:
+            merged_quotas.extend(acp_gateway.subscription_quotas)
+            acp_breaker = acp_gateway.breaker
+        merged_quotas.sort(key=lambda q: (q.get("source", ""), q["provider"], q["account"], q["model"]))
+        subscription_quotas = merged_quotas
+        billing_modes = merge_billing_modes(
+            egress.billing_modes if egress is not None else {},
+            acp_gateway.billing_modes if acp_gateway is not None else {},
+        )
+
     return Scorecard(
         window=window,
         generated_at=(generated_at or window.end).astimezone(UTC),
@@ -2505,6 +2737,9 @@ def compute_scorecard(
         ci_jobs=ci_jobs,
         openobserve=oo_snap.summary,
         choke_points=choke_points,
+        subscription_quotas=subscription_quotas,
+        billing_modes=billing_modes,
+        acp_breaker=acp_breaker,
     )
 
 
@@ -2515,6 +2750,8 @@ async def collect_metrics(
     sortie_client: SortieClient | None = None,
     github_client: GitHubClient | None = None,
     openobserve_client: httpx.AsyncClient | None = None,
+    egress_client: EgressClient | None = None,
+    acp_gateway_client: ACPGatewayClient | None = None,
     approvals: Mapping[str, str] | None = None,
     key_types: tuple[str, ...] | None = None,
 ) -> Scorecard:
@@ -2523,6 +2760,8 @@ async def collect_metrics(
 
     own_sortie: SortieClient | None = None
     own_github: GitHubClient | None = None
+    own_egress: EgressClient | None = None
+    own_acp_gateway: ACPGatewayClient | None = None
 
     effective_sortie = sortie_client
     if effective_sortie is None and config.sortie_url.strip():
@@ -2536,6 +2775,21 @@ async def collect_metrics(
         api_url = (config.github_api_url.strip() or "https://api.github.com").rstrip("/")
         own_github = GitHubClient(api_url, config.github_token.strip())
         effective_github = own_github
+
+    effective_egress = egress_client
+    if effective_egress is None and config.egress_url.strip():
+        tok = config.egress_token.strip() or config.sortie_token.strip()
+        own_egress = EgressClient(config.egress_url.strip().rstrip("/"), tok)
+        effective_egress = own_egress
+
+    effective_acp = acp_gateway_client
+    if effective_acp is None and config.acp_gateway_url.strip():
+        tok = config.acp_gateway_token.strip() or config.egress_token.strip() or config.sortie_token.strip()
+        own_acp_gateway = ACPGatewayClient(config.acp_gateway_url.strip().rstrip("/"), tok)
+        effective_acp = own_acp_gateway
+
+    egress_snap: EgressSnapshot | None = None
+    acp_snap: ACPGatewaySnapshot | None = None
 
     try:
         sortie_task = fetch_sortie(
@@ -2561,6 +2815,17 @@ async def collect_metrics(
             approvals=approvals,
             key_types=key_types,
         )
+
+        async def _maybe_egress() -> EgressSnapshot | None:
+            if effective_egress is None:
+                return None
+            return await fetch_egress_usage(effective_egress, egress_url=config.egress_url.strip())
+
+        async def _maybe_acp() -> ACPGatewaySnapshot | None:
+            if effective_acp is None:
+                return None
+            return await fetch_acp_gateway_status(effective_acp, acp_gateway_url=config.acp_gateway_url.strip())
+
         if explicit_repo or not has_github_token:
             github_task = fetch_github(
                 effective_github,
@@ -2568,11 +2833,13 @@ async def collect_metrics(
                 window,
                 has_token=has_github_token,
             )
-            sortie_snap, github_snap, oo_snap, store_snap = await asyncio.gather(
-                sortie_task, github_task, oo_task, store_task
+            sortie_snap, github_snap, oo_snap, store_snap, egress_snap, acp_snap = await asyncio.gather(
+                sortie_task, github_task, oo_task, store_task, _maybe_egress(), _maybe_acp()
             )
         else:
-            sortie_snap, oo_snap, store_snap = await asyncio.gather(sortie_task, oo_task, store_task)
+            sortie_snap, oo_snap, store_snap, egress_snap, acp_snap = await asyncio.gather(
+                sortie_task, oo_task, store_task, _maybe_egress(), _maybe_acp()
+            )
             discovered_repos = _discover_repos_from_sortie(sortie_snap)
             if discovered_repos:
                 repo_snaps = await asyncio.gather(
@@ -2599,6 +2866,10 @@ async def collect_metrics(
             await own_sortie.aclose()
         if own_github is not None:
             await own_github.aclose()
+        if own_egress is not None:
+            await own_egress.aclose()
+        if own_acp_gateway is not None:
+            await own_acp_gateway.aclose()
 
     return compute_scorecard(
         window,
@@ -2606,6 +2877,8 @@ async def collect_metrics(
         github=github_snap,
         spec_store=store_snap,
         openobserve=oo_snap,
+        egress=egress_snap,
+        acp_gateway=acp_snap,
         branch_prefix=config.branch_prefix,
         top=config.top,
         generated_at=window.end,

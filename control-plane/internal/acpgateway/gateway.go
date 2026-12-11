@@ -74,39 +74,46 @@ type Config struct {
 	PricingFile string
 	// Pricing optionally overrides PricingFile with an in-memory pricing table.
 	Pricing *egress.PricingConfig
+	// QuotaStateFile optionally persists rolling subscription token windows and
+	// empirical 429 calibration state atomically across restarts.
+	QuotaStateFile string
 	// Now optionally overrides the clock for circuit breaker & lease tests.
 	Now func() time.Time
 }
 
-// UsageSnapshot reports cumulative token usage, nullable API USD cost, and
-// rolling per-(provider, account, model) subscription windows observed by
-// acp-gateway.
+// UsageSnapshot reports cumulative token usage, nullable API USD cost,
+// per-billing_mode summaries, and rolling/calibrated per-(provider, account,
+// model) subscription quotas observed by acp-gateway.
 type UsageSnapshot struct {
-	PricingVersion      string                           `json:"pricing_version"`
-	Jobs                map[string]egress.SubjectUsage   `json:"jobs"`
-	Workstreams         map[string]egress.SubjectUsage   `json:"workstreams"`
-	SubscriptionWindows []egress.SubscriptionWindowUsage `json:"subscription_windows,omitempty"`
+	PricingVersion      string                             `json:"pricing_version"`
+	Jobs                map[string]egress.SubjectUsage     `json:"jobs"`
+	Workstreams         map[string]egress.SubjectUsage     `json:"workstreams"`
+	BillingModes        map[string]BillingModeUsageSummary `json:"billing_modes"`
+	SubscriptionWindows []egress.SubscriptionWindowUsage   `json:"subscription_windows,omitempty"`
+	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
 // Gateway is the centralized control-plane ACP gateway HTTP service.
 type Gateway struct {
-	policy         *PolicyStore
-	drivers        *DriverRegistry
-	proxy          *ConnectProxy
-	sandboxes      *SandboxRegistry
-	breaker        *CircuitBreaker
-	otlp           *otlpExporter
-	introspector   *SortieIntrospector
-	pricing        *egress.PricingConfig
-	windows        *egress.RollingWindowTracker
-	usageMu        sync.Mutex
-	jobUsage       map[string]*egress.SubjectUsage
-	wsUsage        map[string]*egress.SubjectUsage
-	controlDigest  [sha256.Size]byte
-	identityHeader string
-	workBaseDir    string
-	now            func() time.Time
-	log            *slog.Logger
+	policy          *PolicyStore
+	drivers         *DriverRegistry
+	proxy           *ConnectProxy
+	sandboxes       *SandboxRegistry
+	breaker         *CircuitBreaker
+	otlp            *otlpExporter
+	introspector    *SortieIntrospector
+	pricing         *egress.PricingConfig
+	estimator       *QuotaEstimator
+	usageMu         sync.Mutex
+	jobUsage        map[string]*egress.SubjectUsage
+	wsUsage         map[string]*egress.SubjectUsage
+	billingModes    map[BillingMode]*BillingModeUsageSummary
+	billingModeJobs map[BillingMode]map[string]struct{}
+	controlDigest   [sha256.Size]byte
+	identityHeader  string
+	workBaseDir     string
+	now             func() time.Time
+	log             *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -181,30 +188,43 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		nowFn = time.Now
 	}
 
+	estimator, err := NewQuotaEstimator(QuotaEstimatorOptions{
+		StateFile: cfg.QuotaStateFile,
+		Now:       nowFn,
+		Logger:    log,
+	})
+	if err != nil {
+		baseCancel()
+		_ = proxy.Close()
+		return nil, fmt.Errorf("acp-gateway: %w", err)
+	}
+
 	workBase := strings.TrimSpace(cfg.WorkBaseDir)
 	if workBase == "" {
 		workBase = os.TempDir()
 	}
 
 	g := &Gateway{
-		policy:         store,
-		drivers:        drivers,
-		proxy:          proxy,
-		sandboxes:      NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
-		breaker:        NewCircuitBreaker(nowFn),
-		otlp:           newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
-		introspector:   introspector,
-		pricing:        pricing,
-		windows:        egress.NewRollingWindowTracker(nowFn),
-		jobUsage:       map[string]*egress.SubjectUsage{},
-		wsUsage:        map[string]*egress.SubjectUsage{},
-		controlDigest:  sha256.Sum256([]byte(controlToken)),
-		identityHeader: cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
-		workBaseDir:    workBase,
-		now:            nowFn,
-		log:            log,
-		baseCtx:        baseCtx,
-		baseCancel:     baseCancel,
+		policy:          store,
+		drivers:         drivers,
+		proxy:           proxy,
+		sandboxes:       NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
+		breaker:         NewCircuitBreaker(nowFn),
+		otlp:            newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
+		introspector:    introspector,
+		pricing:         pricing,
+		estimator:       estimator,
+		jobUsage:        map[string]*egress.SubjectUsage{},
+		wsUsage:         map[string]*egress.SubjectUsage{},
+		billingModes:    map[BillingMode]*BillingModeUsageSummary{},
+		billingModeJobs: map[BillingMode]map[string]struct{}{},
+		controlDigest:   sha256.Sum256([]byte(controlToken)),
+		identityHeader:  cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
+		workBaseDir:     workBase,
+		now:             nowFn,
+		log:             log,
+		baseCtx:         baseCtx,
+		baseCancel:      baseCancel,
 	}
 	return g, nil
 }
@@ -306,12 +326,14 @@ func (g *Gateway) serveHealthz(w http.ResponseWriter, r *http.Request) {
 
 // StatusResponse is the non-secret payload of GET /v1/acp/status.
 type StatusResponse struct {
-	Policy  PolicySummary     `json:"policy"`
-	Breaker BreakerStatus     `json:"breaker"`
-	Sandbox SandboxStats      `json:"sandboxes"`
-	Proxy   ConnectProxyStats `json:"proxy"`
-	Session SessionStats      `json:"sessions"`
-	Usage   UsageSnapshot     `json:"usage"`
+	Policy             PolicySummary                      `json:"policy"`
+	Breaker            BreakerStatus                      `json:"breaker"`
+	Sandbox            SandboxStats                       `json:"sandboxes"`
+	Proxy              ConnectProxyStats                  `json:"proxy"`
+	Session            SessionStats                       `json:"sessions"`
+	Usage              UsageSnapshot                      `json:"usage"`
+	BillingModes       map[string]BillingModeUsageSummary `json:"billing_modes"`
+	SubscriptionQuotas []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
 // SessionStats summarizes ACP gateway session counts.
@@ -322,17 +344,27 @@ type SessionStats struct {
 }
 
 // UsageSnapshot returns a consistent, race-free copy of cumulative token usage,
-// nullable API USD cost, and rolling per-(provider, account, model)
-// subscription windows.
+// nullable API USD cost, per-billing_mode summaries, and calibrated
+// per-(provider, account, model) subscription quotas.
 func (g *Gateway) UsageSnapshot() UsageSnapshot {
 	g.usageMu.Lock()
 	defer g.usageMu.Unlock()
 
+	quotas := g.estimator.Snapshot()
+	var windows []egress.SubscriptionWindowUsage
+	if len(quotas) > 0 {
+		windows = make([]egress.SubscriptionWindowUsage, 0, len(quotas))
+		for _, q := range quotas {
+			windows = append(windows, q.WindowUsage())
+		}
+	}
 	out := UsageSnapshot{
 		PricingVersion:      g.pricing.Version,
 		Jobs:                make(map[string]egress.SubjectUsage, len(g.jobUsage)),
 		Workstreams:         make(map[string]egress.SubjectUsage, len(g.wsUsage)),
-		SubscriptionWindows: g.windows.Snapshot(),
+		BillingModes:        make(map[string]BillingModeUsageSummary, len(g.billingModes)),
+		SubscriptionWindows: windows,
+		SubscriptionQuotas:  quotas,
 	}
 	for id, u := range g.jobUsage {
 		cp := *u
@@ -350,15 +382,17 @@ func (g *Gateway) UsageSnapshot() UsageSnapshot {
 		}
 		out.Workstreams[id] = cp
 	}
+	for mode, bm := range g.billingModes {
+		cp := bm.Clone()
+		if jobs := g.billingModeJobs[mode]; len(jobs) > 0 {
+			cp.JobCount = len(jobs)
+		}
+		out.BillingModes[string(mode)] = cp
+	}
 	return out
 }
 
-func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolicy, model string, usage egress.UsageTokens) (*float64, *egress.SubscriptionWindowUsage) {
-	now := g.now().UTC()
-	ws := strings.TrimSpace(workstreamID)
-	if ws == "" {
-		ws = jobID
-	}
+func resolveEffectiveBilling(resolved ResolvedPolicy) BillingMode {
 	billing := resolved.BillingMode
 	if billing == "" {
 		if resolved.Agent.Driver == DriverNameAgy {
@@ -367,7 +401,16 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 			billing = BillingModeAPI
 		}
 	}
-	billing = billing.Normalize()
+	return billing.Normalize()
+}
+
+func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolicy, model string, usage egress.UsageTokens) (*float64, *SubscriptionQuotaStatus) {
+	now := g.now().UTC()
+	ws := strings.TrimSpace(workstreamID)
+	if ws == "" {
+		ws = jobID
+	}
+	billing := resolveEffectiveBilling(resolved)
 	if model == "" {
 		model = resolved.Model
 	}
@@ -402,15 +445,54 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 	}
 	apply(g.jobUsage, "job", jobID)
 	apply(g.wsUsage, "workstream", ws)
+
+	bm, ok := g.billingModes[billing]
+	if !ok {
+		bm = &BillingModeUsageSummary{BillingMode: billing}
+		g.billingModes[billing] = bm
+	}
+	bm.InputTokens += usage.InputTokens
+	bm.OutputTokens += usage.OutputTokens
+	bm.CacheReadTokens += usage.CacheReadTokens
+	bm.CacheWriteTokens += usage.CacheWriteTokens
+	bm.TotalTokens += usage.Total()
+	bm.Requests++
+	if billing == BillingModeAPI && costUSD != nil {
+		var cur float64
+		if bm.CostUSD != nil {
+			cur = *bm.CostUSD
+		}
+		next := cur + *costUSD
+		bm.CostUSD = &next
+	}
+	if jobID != "" {
+		if g.billingModeJobs[billing] == nil {
+			g.billingModeJobs[billing] = map[string]struct{}{}
+		}
+		g.billingModeJobs[billing][jobID] = struct{}{}
+		bm.JobCount = len(g.billingModeJobs[billing])
+	}
 	g.usageMu.Unlock()
 
-	var winSnap *egress.SubscriptionWindowUsage
+	var quotaSnap *SubscriptionQuotaStatus
 	if billing == BillingModeSubscription {
 		provider := cmp.Or(resolved.AgentName, resolved.Agent.Driver, DriverNameAgy)
-		snap := g.windows.Record(provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, usage)
-		winSnap = &snap
+		snap := g.estimator.RecordUsage(provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, usage)
+		quotaSnap = &snap
 	}
-	return costUSD, winSnap
+	return costUSD, quotaSnap
+}
+
+func (g *Gateway) recordQuotaTrip(resolved ResolvedPolicy, model string, observedCooldown time.Duration) *SubscriptionQuotaStatus {
+	if resolveEffectiveBilling(resolved) != BillingModeSubscription {
+		return nil
+	}
+	if model == "" {
+		model = resolved.Model
+	}
+	provider := cmp.Or(resolved.AgentName, resolved.Agent.Driver, DriverNameAgy)
+	snap := g.estimator.RecordQuotaTrip(provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, observedCooldown)
+	return &snap
 }
 
 func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
@@ -420,6 +502,7 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pol := g.policy.Current()
+	usage := g.UsageSnapshot()
 	writeJSON(w, http.StatusOK, StatusResponse{
 		Policy:  pol.Summary(),
 		Breaker: g.breaker.Status(),
@@ -430,7 +513,9 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 			Total:     g.totalSessions.Load(),
 			Fallbacks: g.fallbackSessions.Load(),
 		},
-		Usage: g.UsageSnapshot(),
+		Usage:              usage,
+		BillingModes:       usage.BillingModes,
+		SubscriptionQuotas: usage.SubscriptionQuotas,
 	})
 }
 

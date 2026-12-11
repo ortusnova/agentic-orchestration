@@ -74,6 +74,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="OpenObserve basic-auth password (defaults to WORKBENCH_OPENOBSERVE_PASSWORD)")
     mt.add_argument("--openobserve-token", default="",
                     help="OpenObserve bearer token (defaults to WORKBENCH_OPENOBSERVE_TOKEN)")
+    mt.add_argument("--egress-url", default="",
+                    help="optional cp-egress base URL for billing_mode and subscription quota telemetry (defaults to WORKBENCH_EGRESS_URL)")
+    mt.add_argument("--egress-token", default="",
+                    help="cp-egress bearer token (defaults to WORKBENCH_EGRESS_TOKEN or WORKBENCH_SORTIE_TOKEN)")
+    mt.add_argument("--acp-gateway-url", default="",
+                    help="optional acp-gateway base URL for subscription quota calibration and breaker state (defaults to WORKBENCH_ACP_GATEWAY_URL)")
+    mt.add_argument("--acp-gateway-token", default="",
+                    help="acp-gateway bearer token (defaults to WORKBENCH_ACP_GATEWAY_TOKEN or WORKBENCH_EGRESS_TOKEN)")
     mt.add_argument("--branch-prefix", default="sortie/",
                     help="branch prefix used to correlate PRs to stories (default: sortie/)")
     mt.add_argument("--run-limit", type=int, default=500,
@@ -245,6 +253,15 @@ def metrics_command(args) -> int:
         openobserve_user=(args.openobserve_user or env.get("WORKBENCH_OPENOBSERVE_USER", "")).strip(),
         openobserve_password=(args.openobserve_password or env.get("WORKBENCH_OPENOBSERVE_PASSWORD", "")).strip(),
         openobserve_token=(args.openobserve_token or env.get("WORKBENCH_OPENOBSERVE_TOKEN", "")).strip(),
+        egress_url=(args.egress_url or env.get("WORKBENCH_EGRESS_URL", "")).strip(),
+        egress_token=(args.egress_token or env.get("WORKBENCH_EGRESS_TOKEN", "") or env.get("WORKBENCH_SORTIE_TOKEN", "")).strip(),
+        acp_gateway_url=(args.acp_gateway_url or env.get("WORKBENCH_ACP_GATEWAY_URL", "")).strip(),
+        acp_gateway_token=(
+            args.acp_gateway_token
+            or env.get("WORKBENCH_ACP_GATEWAY_TOKEN", "")
+            or env.get("WORKBENCH_EGRESS_TOKEN", "")
+            or env.get("WORKBENCH_SORTIE_TOKEN", "")
+        ).strip(),
         branch_prefix=args.branch_prefix,
         run_limit=args.run_limit,
         top=args.top,

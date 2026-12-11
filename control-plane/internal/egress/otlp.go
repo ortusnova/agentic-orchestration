@@ -61,6 +61,9 @@ type otlpEvent struct {
 	WindowTokens          int64
 	WindowEstimatedTokens int64
 	WindowSeconds         int64
+	QuotaUsedPct          *float64
+	CalibrationSamples    int
+	Confidence            QuotaConfidence
 }
 
 // responseModel is the resolved upstream model a gen_ai.response.model
@@ -119,6 +122,7 @@ func (e *otlpExporter) emit(ev otlpEvent) {
 		return
 	}
 	ev.CostUSD = cloneFloat64Ptr(ev.CostUSD)
+	ev.QuotaUsedPct = cloneFloat64Ptr(ev.QuotaUsedPct)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -319,6 +323,19 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 			},
 		}
 	}
+	gaugeDouble := func(name, unit string, val float64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"gauge": map[string]any{
+				"dataPoints": []map[string]any{{
+					"attributes":   attrs,
+					"timeUnixNano": endNano,
+					"asDouble":     val,
+				}},
+			},
+		}
+	}
 
 	var metrics []map[string]any
 	if ev.Channel == GatewayChannel {
@@ -356,6 +373,9 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 		}
 		if billing == BillingSubscription && ev.WindowSeconds > 0 {
 			metrics = append(metrics, gaugeInt("egress.llm.subscription.window_tokens", "{token}", ev.WindowTokens))
+			if ev.QuotaUsedPct != nil {
+				metrics = append(metrics, gaugeDouble("egress.llm.subscription.estimated_quota_used_pct", "%", *ev.QuotaUsedPct))
+			}
 		}
 		// The warning metric of a backend that reports no usage: its tokens
 		// are this gate's conservative estimate, so the series is visible to
@@ -400,6 +420,15 @@ func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
 		)
 		if ev.WindowEstimatedTokens > 0 {
 			attrs = append(attrs, kvInt("llm.subscription.estimated_window_tokens", ev.WindowEstimatedTokens))
+		}
+		if ev.Confidence != "" {
+			attrs = append(attrs,
+				kvStr("llm.subscription.confidence", string(ev.Confidence)),
+				kvInt("llm.subscription.calibration_samples", int64(ev.CalibrationSamples)),
+			)
+		}
+		if ev.QuotaUsedPct != nil {
+			attrs = append(attrs, kvFloat("llm.subscription.estimated_quota_used_pct", *ev.QuotaUsedPct))
 		}
 	}
 	status := map[string]any{"code": 1} // OK
