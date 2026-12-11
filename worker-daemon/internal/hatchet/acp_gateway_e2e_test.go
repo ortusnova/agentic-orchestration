@@ -19,7 +19,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
@@ -447,7 +446,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		return out
 	}
 
-	readGWStatus := func() (model, breaker string) {
+	readGWStatus := func() (version int64, model, breaker string) {
 		resp, gerr := http.Get(gwURL + "/v1/acp/status")
 		if gerr != nil {
 			t.Fatal(gerr)
@@ -455,6 +454,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		defer func() { _ = resp.Body.Close() }()
 		var payload struct {
 			Policy struct {
+				Version  int64 `json:"version"`
 				Policies map[string]struct {
 					Model string `json:"model"`
 				} `json:"policies"`
@@ -466,7 +466,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		return payload.Policy.Policies["build"].Model, payload.Breaker.State
+		return payload.Policy.Version, payload.Policy.Policies["build"].Model, payload.Breaker.State
 	}
 
 	waitStep := func(idx int, label string, wantCompleted int) {
@@ -523,8 +523,8 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		t.Fatalf("SIGHUP acp-gateway: %v", err)
 	}
 	waitFor(t, "hatchet acp-gateway model swap", func() bool {
-		m, _ := readGWStatus()
-		return m == "gemini-hatchet-v2"
+		ver, m, _ := readGWStatus()
+		return ver >= 2 && m == "gemini-hatchet-v2"
 	})
 	_ = runFourSteps(2, "ws-hatchet-2", "Hatchet Gateway V2")
 	traces = readTraces()
@@ -540,11 +540,9 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	}
 	root3 := ""
 	waitFor(t, "hatchet acp-gateway ready before quota test", func() bool {
-		m, _ := readGWStatus()
-		return m == "gemini-hatchet-v2"
+		ver, m, _ := readGWStatus()
+		return ver >= 3 && m == "gemini-hatchet-v2"
 	})
-	// Small pause after SIGHUP so next session observes updated agent env.
-	time.Sleep(100 * time.Millisecond)
 	root3 = runFourSteps(3, "ws-hatchet-3", "Hatchet Gateway Fallback")
 	if _, err := os.Stat(filepath.Join(root3, "hatchet-pre-fallback.txt")); err != nil {
 		t.Fatalf("expected hatchet-pre-fallback.txt preserved in workspace: %v", err)
@@ -552,7 +550,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root3, "hatchet-fallback.txt")); err != nil {
 		t.Fatalf("expected hatchet-fallback.txt in workspace: %v", err)
 	}
-	_, breakerState := readGWStatus()
+	_, _, breakerState := readGWStatus()
 	if breakerState != "open" {
 		t.Fatalf("breaker state = %q, want open", breakerState)
 	}
