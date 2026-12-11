@@ -921,7 +921,7 @@ func (j *job) seedWorkspace(ctx context.Context, m machine.Machine) (seed, error
 	ws := machine.GuestWorkspace
 	for _, argv := range [][]string{
 		{"git", "init", "-q", ws},
-		{"git", "-C", ws, "fetch", "-q", "--update-head-ok", bundle, "+refs/*:refs/*"},
+		{"git", "-C", ws, "-c", "maintenance.auto=0", "-c", "gc.auto=0", "fetch", "-q", "--update-head-ok", bundle, "+refs/*:refs/*"},
 		{"git", "-C", ws, "symbolic-ref", "HEAD", "refs/heads/" + s.Branch},
 		{"git", "-C", ws, "reset", "-q", "--hard"},
 		// The agent's control directory, with .sortie/pr.json, is

@@ -35,6 +35,12 @@ func offerShellJob(t *testing.T, h *harness, id string, script string, mutate fu
 				"SORTIE_ISSUE_IDENTIFIER": id,
 				"SORTIE_ISSUE_BRANCH":     "sortie/" + id,
 				"GIT_CONFIG_GLOBAL":       "/dev/null",
+				"GIT_CONFIG_NOSYSTEM":     "1",
+				"GIT_CONFIG_COUNT":        "2",
+				"GIT_CONFIG_KEY_0":        "maintenance.auto",
+				"GIT_CONFIG_VALUE_0":      "0",
+				"GIT_CONFIG_KEY_1":        "gc.auto",
+				"GIT_CONFIG_VALUE_1":      "0",
 			},
 		},
 		Seed:       seedBundle(t, "sortie/"+id),
@@ -60,11 +66,12 @@ func applyWIPPatchToBundle(t *testing.T, seedBytes, bundleBytes, wipPatch []byte
 	repo := filepath.Join(tmp, "repo")
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		fullArgs := append([]string{"-c", "maintenance.auto=0", "-c", "gc.auto=0"}, args...)
+		cmd := exec.Command("git", fullArgs...)
 		if dir != "" {
 			cmd.Dir = dir
 		}
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}

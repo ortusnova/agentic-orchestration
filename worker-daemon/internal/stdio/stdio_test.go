@@ -232,6 +232,89 @@ func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 		}
 	})
 
+	t.Run("falls back on HTTP 403 from proxy allow_upgrades to sortie-stdio/2", func(t *testing.T) {
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := r.Header.Get("Upgrade")
+			asked = append(asked, up)
+			// Simulate Pomerium/Envoy rejecting sortie-stdio/3 with HTTP 403
+			// because its route only lists sortie-stdio/2 and sortie-stdio/1.
+			if up == stdio.ProtocolWorkspace {
+				http.Error(w, "upgrade disallowed", http.StatusForbidden)
+				return
+			}
+			c, err := stdio.Accept(w, r)
+			if err == nil {
+				_ = c.Close()
+			}
+		}))
+		defer srv.Close()
+		c, err := stdio.Dial(context.Background(), srv.URL+"/jobs/ONS-7/attempts/1", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		if !c.Files() || c.WorkspaceProbe() || c.Protocol() != stdio.ProtocolFiles {
+			t.Errorf("proto=%q files=%v workspace=%v; want %s, true, false", c.Protocol(), c.Files(), c.WorkspaceProbe(), stdio.ProtocolFiles)
+		}
+		wantAsked := []string{stdio.ProtocolWorkspace, stdio.ProtocolFiles}
+		if len(asked) != len(wantAsked) || asked[0] != wantAsked[0] || asked[1] != wantAsked[1] {
+			t.Errorf("asked = %q, want %q", asked, wantAsked)
+		}
+	})
+
+	t.Run("falls back on HTTP 403 then HTTP 426 to sortie-stdio/1", func(t *testing.T) {
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := r.Header.Get("Upgrade")
+			asked = append(asked, up)
+			switch up {
+			case stdio.ProtocolWorkspace:
+				http.Error(w, "upgrade disallowed", http.StatusForbidden)
+				return
+			case stdio.ProtocolFiles:
+				w.Header().Set("Upgrade", stdio.Protocol)
+				http.Error(w, "the stdio flow needs Upgrade: "+stdio.Protocol, http.StatusUpgradeRequired)
+				return
+			}
+			c, err := stdio.Accept(w, r)
+			if err == nil {
+				_ = c.Close()
+			}
+		}))
+		defer srv.Close()
+		c, err := stdio.Dial(context.Background(), srv.URL+"/jobs/ONS-7/attempts/1", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		if c.Files() || c.WorkspaceProbe() || c.Protocol() != stdio.Protocol {
+			t.Errorf("proto=%q files=%v workspace=%v; want %s, false, false", c.Protocol(), c.Files(), c.WorkspaceProbe(), stdio.Protocol)
+		}
+		wantAsked := []string{stdio.ProtocolWorkspace, stdio.ProtocolFiles, stdio.Protocol}
+		if len(asked) != len(wantAsked) || asked[0] != wantAsked[0] || asked[1] != wantAsked[1] || asked[2] != wantAsked[2] {
+			t.Errorf("asked = %q, want %q", asked, wantAsked)
+		}
+	})
+
+	t.Run("revoked worker getting HTTP 403 on all protocols still fails closed with 403", func(t *testing.T) {
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			asked = append(asked, r.Header.Get("Upgrade"))
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}))
+		defer srv.Close()
+		_, err := stdio.Dial(context.Background(), srv.URL+"/jobs/ONS-7/attempts/1", nil, nil)
+		var re *stdio.RefusedError
+		if !errors.As(err, &re) || re.Status != http.StatusForbidden {
+			t.Fatalf("err = %v, want 403 refusal", err)
+		}
+		wantAsked := []string{stdio.ProtocolWorkspace, stdio.ProtocolFiles, stdio.Protocol}
+		if len(asked) != len(wantAsked) || asked[0] != wantAsked[0] || asked[1] != wantAsked[1] || asked[2] != wantAsked[2] {
+			t.Errorf("asked = %q, want %q", asked, wantAsked)
+		}
+	})
+
 	t.Run("non-426 refusal does not fall back", func(t *testing.T) {
 		var asked []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

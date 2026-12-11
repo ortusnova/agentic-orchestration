@@ -14,8 +14,10 @@
 // On sortie-stdio/3 the control plane also sends W (no payload) between
 // turns, and the worker answers P: a JSON protocol.WorkspaceState
 // snapshot of /workspace inside the machine. The worker asks for
-// sortie-stdio/3 first and falls back cleanly on HTTP 426 to
-// sortie-stdio/2 and then sortie-stdio/1.
+// sortie-stdio/3 first and falls back cleanly on HTTP 426 (or HTTP 403
+// from a reverse proxy such as Pomerium/Envoy whose allow_upgrades list
+// does not yet include the newer token) to sortie-stdio/2 and then
+// sortie-stdio/1.
 package stdio
 
 import (
@@ -194,7 +196,10 @@ func (e *RefusedError) Error() string {
 // Dial opens the stream at rawURL (http or https) with header added to
 // the request. tlsConfig, when not nil, configures an https connection.
 // It asks for sortie-stdio/3 first and falls back cleanly on HTTP 426
-// to sortie-stdio/2 and then sortie-stdio/1.
+// (or HTTP 403 when a reverse proxy such as Pomerium/Envoy disallows an
+// upgrade token not yet listed in its route's allow_upgrades) to
+// sortie-stdio/2 and then sortie-stdio/1. A worker that is forbidden on
+// every token still receives the HTTP 403 refusal.
 func Dial(ctx context.Context, rawURL string, header http.Header, tlsConfig *tls.Config) (*Conn, error) {
 	var lastErr error
 	for _, proto := range []string{ProtocolWorkspace, ProtocolFiles, Protocol} {
@@ -203,7 +208,8 @@ func Dial(ctx context.Context, rawURL string, header http.Header, tlsConfig *tls
 			return c, nil
 		}
 		lastErr = err
-		if refused, ok := errors.AsType[*RefusedError](err); !ok || refused.Status != http.StatusUpgradeRequired {
+		refused, ok := errors.AsType[*RefusedError](err)
+		if !ok || (refused.Status != http.StatusUpgradeRequired && refused.Status != http.StatusForbidden) {
 			return nil, err
 		}
 	}
