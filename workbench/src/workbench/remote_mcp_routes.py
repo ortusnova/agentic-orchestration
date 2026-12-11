@@ -249,6 +249,7 @@ def remote_mcp_router(
             row = service.store.get_workstream(task_id)
             meta = (row or {}).get("metadata") or {}
             broker_url = str(meta.get("broker_url") or service.config.acp_broker_url or "").strip()
+            send_broker_auth = not bool(meta.get("broker_url_untrusted"))
             last_id = request.headers.get("last-event-id") or (str(effective_since) if effective_since is not None else None)
             trace = resolve_trace_context(
                 traceparent=request.headers.get("traceparent") or task.get("traceparent"),
@@ -256,26 +257,33 @@ def remote_mcp_router(
             )
 
             async def sse_gen():
+                emitted = False
                 if broker_url:
-                    async for chunk in service.broker.stream_sse(
-                        workstream_id=task_id,
-                        broker_url=broker_url,
-                        last_event_id=last_id,
-                        trace=trace,
-                    ):
-                        yield chunk
-                else:
-                    payload = await service.task_events(
-                        task_id,
-                        since_seq=effective_since,
-                        limit=limit,
-                        incoming_traceparent=request.headers.get("traceparent"),
-                    )
-                    for ev in payload["events"]:
-                        ev_id = f"id: {ev['seq']}\n" if ev.get("seq") is not None else ""
-                        ev_type = str(ev.get("event") or "message")
-                        data_json = json.dumps(ev.get("data", ev), separators=(",", ":"))
-                        yield f"{ev_id}event: {ev_type}\ndata: {data_json}\n\n".encode("utf-8")
+                    try:
+                        async for chunk in service.broker.stream_sse(
+                            workstream_id=task_id,
+                            broker_url=broker_url,
+                            last_event_id=last_id,
+                            trace=trace,
+                            send_auth=send_broker_auth,
+                        ):
+                            emitted = True
+                            yield chunk
+                        return
+                    except RemoteTaskError:
+                        if emitted:
+                            return
+                payload = await service.task_events(
+                    task_id,
+                    since_seq=effective_since,
+                    limit=limit,
+                    incoming_traceparent=request.headers.get("traceparent"),
+                )
+                for ev in payload["events"]:
+                    ev_id = f"id: {ev['seq']}\n" if ev.get("seq") is not None else ""
+                    ev_type = str(ev.get("event") or "message")
+                    data_json = json.dumps(ev.get("data", ev), separators=(",", ":"))
+                    yield f"{ev_id}event: {ev_type}\ndata: {data_json}\n\n".encode("utf-8")
 
             return StreamingResponse(
                 sse_gen(),

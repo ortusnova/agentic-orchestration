@@ -1286,3 +1286,181 @@ def test_corrupt_workclasses_catalog_fails_closed(tmp_path):
         assert r.json()["error"]["code"] == "policy_unavailable"
         assert hatchet.triggers == []
 
+
+def test_workclasses_hard_invariants_and_non_arch_protected_path_denial(tmp_path):
+    # Weakening arch-boundary gates must fail closed on overlay load.
+    weak_arch = tmp_path / "weak_arch.json"
+    weak_arch.write_text(
+        json.dumps({"version": "v1", "workclasses": {"arch-boundary": {"gates": {"pre_execute": "auto"}}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkClassPolicyError, match="hard invariant"):
+        WorkClassCatalog.from_file(weak_arch)
+
+    # Explicit protected_paths dropping mandatory paths must fail closed on overlay load.
+    dropped_prot = tmp_path / "dropped_prot.json"
+    dropped_prot.write_text(
+        json.dumps({"version": "v1", "workclasses": {"autonomous-feature": {"scope": {"protected_paths": ["docs/**"]}}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkClassPolicyError, match="mandatory protected_paths"):
+        WorkClassCatalog.from_file(dropped_prot)
+
+    # Malformed budget type must raise WorkClassPolicyError and fail closed on service init.
+    bad_budget = tmp_path / "bad_budget.json"
+    bad_budget.write_text(
+        json.dumps({"version": "v1", "workclasses": {"autonomous-feature": {"budget": {"max_usd": "not-a-number"}}}}),
+        encoding="utf-8",
+    )
+    hatchet = FakeHatchetServer()
+    store_bad, svc_bad = _build_service(tmp_path / "bad_budget_run", workclasses_path=bad_budget, hatchet=hatchet)
+    with TestClient(create_remote_mcp_app(svc_bad, operator_token=OPERATOR_TOKEN)) as client_bad:
+        r_bad = client_bad.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={"workclass": "autonomous-feature", "title": "Bad budget catalog"},
+        )
+        assert r_bad.status_code == 403
+        assert r_bad.json()["error"]["code"] == "policy_unavailable"
+
+    # Even when signed_approval_verifier returns True, non-arch-boundary workclasses MUST NOT touch protected_paths.
+    store_ok, svc_ok = _build_service(
+        tmp_path / "strict_arch",
+        hatchet=hatchet,
+        signed_approval_verifier=lambda _args, _caller: True,
+    )
+    with TestClient(create_remote_mcp_app(svc_ok, operator_token=OPERATOR_TOKEN)) as client:
+        r_deny = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={
+                "workclass": "autonomous-feature",
+                "title": "Try touching protected path under non-arch workclass",
+                "repo": "ortusnova/agentic-orchestration",
+                "target_paths": [".github/workflows/ci.yml"],
+            },
+        )
+        assert r_deny.status_code == 403
+        assert r_deny.json()["error"]["code"] == "protected_path_violation"
+        assert hatchet.triggers == []
+
+
+def test_kind_preservation_terminal_cancel_validation_broker_isolation_and_sse_fallback(tmp_path):
+    hatchet = FakeHatchetServer()
+    broker = FakeACPBrokerServer()
+    store, svc = _build_service(tmp_path, hatchet=hatchet, broker=broker)
+    app = create_remote_mcp_app(svc, operator_token=OPERATOR_TOKEN)
+
+    with TestClient(app) as client:
+        # Strict validation rejects string booleans, non-int min_cpu, and credential-bearing broker_url.
+        r_bool = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={
+                "workclass": "autonomous-feature",
+                "title": "Bad bool",
+                "repo": "ortusnova/agentic-orchestration",
+                "nested": "false",
+            },
+        )
+        assert r_bool.status_code == 400 and r_bool.json()["error"]["code"] == "invalid_request"
+
+        r_cpu = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={
+                "workclass": "autonomous-feature",
+                "title": "Bad cpu",
+                "repo": "ortusnova/agentic-orchestration",
+                "min_cpu": "lots",
+            },
+        )
+        assert r_cpu.status_code == 400 and r_cpu.json()["error"]["code"] == "invalid_request"
+
+        r_cred = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={
+                "workclass": "autonomous-feature",
+                "title": "Cred url",
+                "repo": "ortusnova/agentic-orchestration",
+                "broker_url": "http://user:pass@evil.test",
+            },
+        )
+        assert r_cred.status_code == 400 and r_cred.json()["error"]["code"] == "invalid_broker_url"
+
+        # Non-engineering workclass (ops-triage -> kind="ops") preserves kind across status sync and cancel.
+        r_ops = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={"workclass": "ops-triage", "title": "Investigate alert"},
+        )
+        assert r_ops.status_code == 201
+        ops_id = r_ops.json()["task_id"]
+        ops_run = r_ops.json()["workflow_run_id"]
+        assert store.get_workstream(ops_id)["kind"] == "ops"
+
+        hatchet.runs[ops_run]["status"] = "RUNNING"
+        assert client.get(f"/api/v1/remote-tasks/{ops_id}", headers=_auth_headers()).status_code == 200
+        assert store.get_workstream(ops_id)["kind"] == "ops"
+
+        # Cancel once -> cancelled, kind preserved; cancel again -> idempotent without extra Hatchet call.
+        r_c1 = client.post(f"/api/v1/remote-tasks/{ops_id}/cancel", headers=_auth_headers(), json={"reason": "done"})
+        assert r_c1.status_code == 200 and r_c1.json()["hatchet_cancelled"] is True
+        assert store.get_workstream(ops_id)["kind"] == "ops"
+        r_c2 = client.post(f"/api/v1/remote-tasks/{ops_id}/cancel", headers=_auth_headers(), json={"reason": "again"})
+        assert r_c2.status_code == 200 and r_c2.json()["hatchet_cancelled"] is False
+        assert len(hatchet.cancel_calls) == 1
+
+        # Completed task cannot be overwritten to cancelled (returns 409).
+        r_done = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={"workclass": "ops-triage", "title": "Complete cleanly"},
+        )
+        done_id = r_done.json()["task_id"]
+        done_run = r_done.json()["workflow_run_id"]
+        hatchet.runs[done_run]["status"] = "COMPLETED"
+        hatchet.runs[done_run]["session_id"] = "sess-fallback-1"
+        assert client.get(f"/api/v1/remote-tasks/{done_id}", headers=_auth_headers()).json()["status"] == "completed"
+        r_cancel_done = client.post(f"/api/v1/remote-tasks/{done_id}/cancel", headers=_auth_headers())
+        assert r_cancel_done.status_code == 409
+        assert r_cancel_done.json()["error"]["code"] == "task_already_terminal"
+        assert store.get_workstream(done_id)["status"] == "completed"
+
+        # Untrusted caller-supplied broker_url must NEVER receive server's acp_broker_token.
+        broker.requests.clear()
+        r_untrusted = client.post(
+            "/api/v1/remote-tasks",
+            headers=_auth_headers(),
+            json={
+                "workclass": "ops-triage",
+                "title": "Caller custom broker origin",
+                "broker_url": "http://untrusted-broker.test",
+            },
+        )
+        assert r_untrusted.status_code == 201
+        untrusted_id = r_untrusted.json()["task_id"]
+        client.get(f"/api/v1/remote-tasks/{untrusted_id}/events", headers=_auth_headers())
+        broker_reqs = [req for req in broker.requests if req["url"].startswith("http://untrusted-broker.test")]
+        assert len(broker_reqs) == 1
+        assert "authorization" not in broker_reqs[0]["headers"]
+
+        # SSE stream falls back cleanly to canonical transcript store when live broker is down.
+        broker.broker_down = True
+        broker.transcript_sessions[done_id] = {
+            "session_id": "sess-fallback-1",
+            "events": [{"seq": 1, "event": "agent", "data": {"text": f"fallback {TRANSCRIPT_TOKEN}"}}],
+        }
+        r_sse_fb = client.get(
+            f"/api/v1/remote-tasks/{done_id}/events",
+            params={"stream": "true"},
+            headers=_auth_headers(),
+        )
+        assert r_sse_fb.status_code == 200
+        assert "text/event-stream" in r_sse_fb.headers["content-type"]
+        assert "fallback" in r_sse_fb.text
+        assert TRANSCRIPT_TOKEN not in r_sse_fb.text
+        assert "[REDACTED]" in r_sse_fb.text
+
+

@@ -713,6 +713,15 @@ def _compile_workclass(wc_id: str, doc: dict[str, Any], global_protected: list[s
         raise WorkClassPolicyError(f"workclass {wc_id!r}: gates must be an object")
     pre_execute = str(gates_raw.get("pre_execute") or "auto").strip()
     ship = str(gates_raw.get("ship") or "pr_review").strip()
+    if wc_id == PRESET_ARCH_BOUNDARY:
+        if pre_execute not in ("signed_approval", "deny"):
+            raise WorkClassPolicyError(
+                f"workclass {wc_id!r}: hard invariant violation: pre_execute gate {pre_execute!r} weakens mandatory signed_approval"
+            )
+        if ship not in ("signed_approval", "deny"):
+            raise WorkClassPolicyError(
+                f"workclass {wc_id!r}: hard invariant violation: ship gate {ship!r} weakens mandatory signed_approval"
+            )
 
     scope_raw = doc.get("scope") or {}
     if not isinstance(scope_raw, dict):
@@ -750,9 +759,9 @@ def _compile_workclass(wc_id: str, doc: dict[str, Any], global_protected: list[s
     # Enforce hard-invariant mandatory protected paths & global overlay protected_paths.
     for mp in MANDATORY_PROTECTED_PATHS:
         if mp not in prot_list:
-            if prot_raw is not None:
-                # If an explicit protected_paths override omitted a mandatory path, preserve it fail-closed.
-                prot_list.append(mp)
+            raise WorkClassPolicyError(
+                f"workclass {wc_id!r}: hard invariant violation: mandatory protected_paths pattern {mp!r} is missing"
+            )
     prot_list = _append_unique(prot_list, global_protected)
     for pat in prot_list:
         validate_glob(pat)
@@ -760,16 +769,33 @@ def _compile_workclass(wc_id: str, doc: dict[str, Any], global_protected: list[s
     budget_raw = doc.get("budget") or {}
     if not isinstance(budget_raw, dict):
         raise WorkClassPolicyError(f"workclass {wc_id!r}: budget must be an object")
-    max_usd = float(budget_raw.get("max_usd", 0))
+    raw_max_usd = budget_raw.get("max_usd", 0)
+    if isinstance(raw_max_usd, bool):
+        raise WorkClassPolicyError(f"workclass {wc_id!r}: budget.max_usd must be a number")
+    try:
+        max_usd = float(raw_max_usd)
+    except (TypeError, ValueError) as exc:
+        raise WorkClassPolicyError(f"workclass {wc_id!r}: budget.max_usd must be a number") from exc
     if math.isnan(max_usd) or math.isinf(max_usd) or max_usd <= 0:
         raise WorkClassPolicyError(f"workclass {wc_id!r}: budget.max_usd must be > 0")
     max_wall_clock = parse_go_duration(budget_raw.get("max_wall_clock", "30m"))
-    max_retries = int(budget_raw.get("max_retries", 0))
-    max_open_prs = int(budget_raw.get("max_open_prs", 0))
-    max_spawn_depth = int(budget_raw.get("max_spawn_depth", 0))
-    concurrency = int(budget_raw.get("concurrency", 0))
-    if max_retries <= 0 or max_open_prs <= 0 or max_spawn_depth <= 0 or concurrency <= 0:
-        raise WorkClassPolicyError(f"workclass {wc_id!r}: budget integer limits must be > 0")
+
+    def _budget_int(key: str) -> int:
+        raw_val = budget_raw.get(key, 0)
+        if isinstance(raw_val, bool):
+            raise WorkClassPolicyError(f"workclass {wc_id!r}: budget.{key} must be an integer")
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise WorkClassPolicyError(f"workclass {wc_id!r}: budget.{key} must be an integer") from exc
+        if val <= 0:
+            raise WorkClassPolicyError(f"workclass {wc_id!r}: budget.{key} must be > 0")
+        return val
+
+    max_retries = _budget_int("max_retries")
+    max_open_prs = _budget_int("max_open_prs")
+    max_spawn_depth = _budget_int("max_spawn_depth")
+    concurrency = _budget_int("concurrency")
 
     return WorkClassDef(
         id=wc_id,
@@ -1578,6 +1604,8 @@ class ACPBrokerEventClient:
         parsed = urlparse(raw_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise RemoteTaskError(400, "invalid_broker_url", f"invalid broker URL {raw_url!r}")
+        if parsed.username is not None or parsed.password is not None:
+            raise RemoteTaskError(400, "invalid_broker_url", "broker URL must not embed credentials")
         return raw_url.strip().rstrip("/")
 
     async def fetch_events(
@@ -1589,6 +1617,7 @@ class ACPBrokerEventClient:
         since_seq: int | None = None,
         limit: int = 100,
         trace: TraceContext,
+        send_auth: bool = True,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         """Fetch redacted events from live acp-broker or canonical transcript store.
 
@@ -1603,6 +1632,7 @@ class ACPBrokerEventClient:
                     since_seq=since_seq,
                     limit=limit,
                     trace=trace,
+                    send_auth=send_auth,
                 )
                 return source, events, has_more
             except RemoteTaskError:
@@ -1628,6 +1658,7 @@ class ACPBrokerEventClient:
         since_seq: int | None,
         limit: int,
         trace: TraceContext,
+        send_auth: bool = True,
     ) -> tuple[str, list[dict[str, Any]], bool]:
         child = trace.child()
         headers = {
@@ -1636,7 +1667,7 @@ class ACPBrokerEventClient:
             "X-Workstream-Id": workstream_id,
             "X-Correlation-Id": child.correlation_id,
         }
-        if self.broker_token:
+        if send_auth and self.broker_token:
             headers["Authorization"] = f"Bearer {self.broker_token}"
         if since_seq is not None and since_seq > 0:
             headers["Last-Event-ID"] = str(since_seq)
@@ -1784,6 +1815,7 @@ class ACPBrokerEventClient:
         broker_url: str = "",
         last_event_id: str | None = None,
         trace: TraceContext,
+        send_auth: bool = True,
     ) -> AsyncIterator[bytes]:
         """Stream live SSE bytes from acp-broker with secret redaction applied per line."""
         target = (broker_url or self.default_broker_url).strip().rstrip("/")
@@ -1797,18 +1829,27 @@ class ACPBrokerEventClient:
             "X-Workstream-Id": workstream_id,
             "X-Correlation-Id": child.correlation_id,
         }
-        if self.broker_token:
+        if send_auth and self.broker_token:
             headers["Authorization"] = f"Bearer {self.broker_token}"
         if last_event_id:
             headers["Last-Event-ID"] = last_event_id
-        async with self._client().stream("GET", url, headers=headers) as resp:
-            if resp.status_code != 200:
-                payload = json.dumps({"error": f"broker returned HTTP {resp.status_code}"})
-                yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
-                return
-            async for line in resp.aiter_lines():
-                scrubbed = self.redactor.scrub(line)
-                yield f"{scrubbed}\n".encode("utf-8")
+        try:
+            async with self._client().stream("GET", url, headers=headers) as resp:
+                if resp.status_code != 200:
+                    raise RemoteTaskError(
+                        502,
+                        "broker_error",
+                        f"acp-broker returned HTTP {resp.status_code}",
+                    )
+                async for line in resp.aiter_lines():
+                    scrubbed = self.redactor.scrub(line)
+                    yield f"{scrubbed}\n".encode("utf-8")
+        except httpx.HTTPError as exc:
+            raise RemoteTaskError(
+                502,
+                "broker_unreachable",
+                self.redactor.scrub(f"acp-broker unreachable: {exc}"),
+            ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -2139,7 +2180,7 @@ class RemoteSubagentService:
                 violations.append({"raw_path": str(raw_p), "reason": exc.reason, "message": exc.message})
                 continue
             canonical_paths.append(canon)
-            if not signed_approved:
+            if not (wc.id == PRESET_ARCH_BOUNDARY and signed_approved):
                 for pat in all_protected:
                     try:
                         matched = match_glob(pat, canon)
@@ -2254,6 +2295,14 @@ class RemoteSubagentService:
             raise RemoteTaskError(400, "invalid_request", f"{field_name} must be >= 0")
         return val
 
+    @staticmethod
+    def _parse_bool(raw: Any, field_name: str, *, default: bool = False) -> bool:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return raw
+        raise RemoteTaskError(400, "invalid_request", f"{field_name} must be a boolean")
+
     def _count_active_tasks_for_workclass(self, workclass_id: str) -> int:
         rows = self.store.list_workstreams()
         count = 0
@@ -2291,9 +2340,20 @@ class RemoteSubagentService:
         if not title:
             raise RemoteTaskError(400, "invalid_request", "title or prompt is required")
 
-        nested = bool(args.get("nested", False))
-        requires_kvm = bool(args.get("requires_kvm", False))
+        nested = self._parse_bool(args.get("nested"), "nested", default=False)
+        requires_kvm = self._parse_bool(args.get("requires_kvm"), "requires_kvm", default=False)
         deploy_env = str(args.get("deploy_env") or self.config.deploy_env or "prod").strip()
+        min_cpu = self._parse_non_negative_int(args.get("min_cpu"), "min_cpu") if args.get("min_cpu") is not None else None
+        min_mem_gib = (
+            self._parse_non_negative_int(args.get("min_mem_gib"), "min_mem_gib")
+            if args.get("min_mem_gib") is not None
+            else None
+        )
+        min_disk_gib = (
+            self._parse_non_negative_int(args.get("min_disk_gib"), "min_disk_gib")
+            if args.get("min_disk_gib") is not None
+            else None
+        )
         routing = compute_capability_routing(
             deploy_env=deploy_env,
             nested=nested,
@@ -2302,9 +2362,9 @@ class RemoteSubagentService:
             gpu=str(args.get("gpu") or ""),
             os_name=str(args.get("os") or ""),
             arch=str(args.get("arch") or ""),
-            min_cpu=int(args["min_cpu"]) if args.get("min_cpu") is not None else None,
-            min_mem_gib=int(args["min_mem_gib"]) if args.get("min_mem_gib") is not None else None,
-            min_disk_gib=int(args["min_disk_gib"]) if args.get("min_disk_gib") is not None else None,
+            min_cpu=min_cpu,
+            min_mem_gib=min_mem_gib,
+            min_disk_gib=min_disk_gib,
             preferred_worker_id=str(args.get("preferred_worker_id") or ""),
         )
 
@@ -2319,7 +2379,18 @@ class RemoteSubagentService:
                 "workflow_not_allowed",
                 f"workflow_name {workflow_name!r} is not bound to workclass {wc.id!r}",
             )
-        broker_url = str(args.get("broker_url") or self.config.acp_broker_url or "").strip().rstrip("/")
+        caller_broker_url = str(args.get("broker_url") or "").strip().rstrip("/")
+        broker_url_untrusted = False
+        if caller_broker_url:
+            broker_url = self.broker._validate_url(caller_broker_url)
+            if self.config.acp_broker_url:
+                p_caller = urlparse(broker_url)
+                p_cfg = urlparse(self.config.acp_broker_url)
+                broker_url_untrusted = (p_caller.scheme, p_caller.netloc) != (p_cfg.scheme, p_cfg.netloc)
+            else:
+                broker_url_untrusted = True
+        else:
+            broker_url = self.config.acp_broker_url.strip().rstrip("/")
         estimated_usd = self._parse_non_negative_float(args.get("estimated_usd"), "estimated_usd")
         user_meta = args.get("metadata") if isinstance(args.get("metadata"), dict) else {}
         user_input = args.get("input") if isinstance(args.get("input"), dict) else {}
@@ -2469,6 +2540,7 @@ class RemoteSubagentService:
             "span_id": trace.span_id,
             "correlation_id": trace.correlation_id,
             "broker_url": broker_url,
+            "broker_url_untrusted": broker_url_untrusted,
             "actor": {"id": caller.actor_id, "name": caller.actor_name},
             "buffered_events": buffered_events,
         }
@@ -2541,6 +2613,7 @@ class RemoteSubagentService:
                 meta["hatchet_status"] = live["hatchet_status"]
                 if live.get("broker_url"):
                     meta["broker_url"] = live["broker_url"]
+                    meta["broker_url_untrusted"] = False
                 if live.get("output") is not None:
                     meta["output"] = live["output"]
                 if live.get("error"):
@@ -2560,6 +2633,7 @@ class RemoteSubagentService:
                 row = await asyncio.to_thread(
                     self.store.upsert_workstream,
                     workstream_id=clean_id,
+                    kind=row["kind"],
                     status=live["status"],
                     branch=live.get("branch") or "",
                     pr_ref=live.get("pr_ref") or "",
@@ -2617,6 +2691,7 @@ class RemoteSubagentService:
                     since_seq=since_seq,
                     limit=limit,
                     trace=trace,
+                    send_auth=not bool(meta.get("broker_url_untrusted")),
                 )
             except RemoteTaskError:
                 # Fall back to durable buffered lifecycle events if broker is offline
@@ -2680,7 +2755,20 @@ class RemoteSubagentService:
         run_id = str(meta.get("workflow_run_id") or "").strip()
         hatchet_cancelled = False
 
-        if self.hatchet is not None and run_id and row["status"] not in TERMINAL_WORKSTREAM_STATUSES:
+        if row["status"] == "cancelled":
+            doc = self._format_task(row)
+            doc["hatchet_cancelled"] = False
+            doc["cancel_reason"] = str(meta.get("cancel_reason") or reason.strip() or "cancelled by operator")
+            return doc
+
+        if row["status"] in ("completed", "failed"):
+            raise RemoteTaskError(
+                409,
+                "task_already_terminal",
+                f"remote task {clean_id!r} is already in terminal status {row['status']!r}",
+            )
+
+        if self.hatchet is not None and run_id:
             await self.hatchet.cancel_run(
                 run_id,
                 trace=trace,
@@ -2710,6 +2798,7 @@ class RemoteSubagentService:
         updated = await asyncio.to_thread(
             self.store.upsert_workstream,
             workstream_id=clean_id,
+            kind=row["kind"],
             status="cancelled",
             metadata=meta,
         )
@@ -3123,7 +3212,7 @@ class RemoteMCPServer:
             )
         if name == "task_status":
             tid = str(arguments.get("task_id") or arguments.get("workstream_id") or "")
-            refresh = bool(arguments.get("refresh", True))
+            refresh = RemoteSubagentService._parse_bool(arguments.get("refresh"), "refresh", default=True)
             return await self.service.task_status(
                 tid,
                 refresh=refresh,
@@ -3136,11 +3225,15 @@ class RemoteMCPServer:
                 since_raw = arguments.get("cursor")
             since_seq: int | None = None
             if since_raw is not None and str(since_raw).strip() != "":
+                if isinstance(since_raw, bool):
+                    raise RemoteTaskError(400, "invalid_request", "since_seq/cursor must be an integer")
                 try:
                     since_seq = int(since_raw)
                 except (TypeError, ValueError) as exc:
                     raise RemoteTaskError(400, "invalid_request", "since_seq/cursor must be an integer") from exc
             limit_raw = arguments.get("limit", 100)
+            if isinstance(limit_raw, bool):
+                raise RemoteTaskError(400, "invalid_request", "limit must be an integer")
             try:
                 limit = int(limit_raw)
             except (TypeError, ValueError) as exc:
@@ -3162,12 +3255,18 @@ class RemoteMCPServer:
             )
         if name == "list_tasks":
             limit_raw = arguments.get("limit", 50)
+            if isinstance(limit_raw, bool):
+                raise RemoteTaskError(400, "invalid_request", "limit must be an integer")
             try:
                 limit = int(limit_raw)
             except (TypeError, ValueError) as exc:
                 raise RemoteTaskError(400, "invalid_request", "limit must be an integer") from exc
             nested_raw = arguments.get("nested")
-            nested_filter = bool(nested_raw) if nested_raw is not None else None
+            nested_filter = (
+                RemoteSubagentService._parse_bool(nested_raw, "nested")
+                if nested_raw is not None
+                else None
+            )
             return await self.service.list_tasks(
                 status=str(arguments.get("status") or "") or None,
                 workclass=str(arguments.get("workclass") or "") or None,
@@ -3273,9 +3372,16 @@ async def serve_stdio_http_bridge(
             try:
                 resp = await client.post(endpoint, content=stripped.encode("utf-8"), headers=headers)
             except httpx.HTTPError as exc:
+                rpc_id: Any = None
+                try:
+                    parsed_req = json.loads(stripped)
+                    if isinstance(parsed_req, dict) and _valid_rpc_id(parsed_req.get("id")):
+                        rpc_id = parsed_req.get("id")
+                except ValueError:
+                    rpc_id = None
                 err_resp = {
                     "jsonrpc": "2.0",
-                    "id": None,
+                    "id": rpc_id,
                     "error": {
                         "code": RPC_BACKEND_ERROR,
                         "message": redactor.scrub(f"remote MCP bridge error: {exc}"),

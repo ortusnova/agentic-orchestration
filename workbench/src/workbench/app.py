@@ -92,6 +92,8 @@ def create_app(config: Config, **services) -> FastAPI:
             config=remote_mcp_cfg,
             clock=clock,
         )
+    if config.operator_token:
+        remote_mcp.redactor.add(config.operator_token)
     ao_store = services.get("ao_store") or AoStore(execution_store=execution_store, clock=clock)
     escalation_emitter = services.get("escalation_emitter")
     if escalation_emitter is None and config.escalation_kind:
