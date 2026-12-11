@@ -161,6 +161,18 @@ func TestPolicyBillingModeSchemaDefaultsAndValidation(t *testing.T) {
 				"match": {"role": "auditor"},
 				"policy": "agy-default",
 				"billing_mode": "metered"
+			},
+			{
+				"name": "rule-switch-to-local-agent",
+				"match": {"role": "local-override"},
+				"policy": "agy-default",
+				"agent": "local-agent"
+			},
+			{
+				"name": "rule-switch-to-api-agent",
+				"match": {"role": "api-override"},
+				"policy": "agy-default",
+				"agent": "api-agent"
 			}
 		]
 	}`
@@ -214,6 +226,14 @@ func TestPolicyBillingModeSchemaDefaultsAndValidation(t *testing.T) {
 	resRule, err := pol.Resolve(SessionContext{Role: "auditor"})
 	if err != nil || resRule.BillingMode != BillingModeAPI {
 		t.Fatalf("resolved rule-legacy-metered = %+v, err=%v", resRule, err)
+	}
+	resSwitchedLocal, err := pol.Resolve(SessionContext{Role: "local-override"})
+	if err != nil || resSwitchedLocal.BillingMode != BillingModeLocal || resSwitchedLocal.Account != "" || resSwitchedLocal.SubscriptionWindow != 0 {
+		t.Fatalf("resolved rule-switch-to-local-agent = %+v, err=%v", resSwitchedLocal, err)
+	}
+	resSwitchedAPI, err := pol.Resolve(SessionContext{Role: "api-override"})
+	if err != nil || resSwitchedAPI.BillingMode != BillingModeAPI || resSwitchedAPI.Account != "api-org" || resSwitchedAPI.SubscriptionWindow != 0 {
+		t.Fatalf("resolved rule-switch-to-api-agent = %+v, err=%v", resSwitchedAPI, err)
 	}
 
 	invalidCases := []struct {
@@ -499,6 +519,9 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 					if !strings.Contains(p, want) {
 						t.Errorf("JOB-SUB %s missing %s:\n%s", kind, want, p)
 					}
+				}
+				if kind == "metrics" && !strings.Contains(p, `"gauge"`) {
+					t.Errorf("JOB-SUB metrics should emit window_tokens as an OTLP gauge:\n%s", p)
 				}
 			case strings.Contains(p, `"JOB-LOCAL"`):
 				sawLocal = true

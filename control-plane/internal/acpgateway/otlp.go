@@ -276,6 +276,20 @@ func (e *otlpExporter) buildMetricsPayload(ev OTLPEvent) map[string]any {
 		}
 	}
 
+	gaugeInt := func(name, unit string, val int64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"gauge": map[string]any{
+				"dataPoints": []map[string]any{{
+					"attributes":   attrs,
+					"timeUnixNano": endNano,
+					"asInt":        strconv.FormatInt(val, 10),
+				}},
+			},
+		}
+	}
+
 	metrics := []map[string]any{
 		sumInt("acp.sessions", "1", 1),
 		sumInt("acp.fallback_count", "1", ev.FallbackCount),
@@ -293,11 +307,11 @@ func (e *otlpExporter) buildMetricsPayload(ev OTLPEvent) map[string]any {
 			sumInt("acp.tokens.total", "{token}", total),
 		)
 	}
-	if !ev.Errored && billing == BillingModeAPI && ev.CostUSD != nil {
+	if billing == BillingModeAPI && ev.CostUSD != nil {
 		metrics = append(metrics, sumDouble("egress.llm.cost.usd", "USD", *ev.CostUSD))
 	}
 	if billing == BillingModeSubscription && ev.WindowSeconds > 0 {
-		metrics = append(metrics, sumInt("acp.subscription.window_tokens", "{token}", ev.WindowTokens))
+		metrics = append(metrics, gaugeInt("acp.subscription.window_tokens", "{token}", ev.WindowTokens))
 	}
 
 	return map[string]any{
@@ -328,7 +342,7 @@ func (e *otlpExporter) buildTracesPayload(ev OTLPEvent) map[string]any {
 			kvInt("gen_ai.usage.total_tokens", total),
 		)
 	}
-	if !ev.Errored && billing == BillingModeAPI && ev.CostUSD != nil {
+	if billing == BillingModeAPI && ev.CostUSD != nil {
 		attrs = append(attrs, kvFloat("egress.llm.cost.usd", *ev.CostUSD))
 	}
 	if billing == BillingModeSubscription && ev.WindowSeconds > 0 {

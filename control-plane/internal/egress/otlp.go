@@ -118,6 +118,7 @@ func (e *otlpExporter) emit(ev otlpEvent) {
 	if e == nil {
 		return
 	}
+	ev.CostUSD = cloneFloat64Ptr(ev.CostUSD)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -305,6 +306,20 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 		}
 	}
 
+	gaugeInt := func(name, unit string, val int64) map[string]any {
+		return map[string]any{
+			"name": name,
+			"unit": unit,
+			"gauge": map[string]any{
+				"dataPoints": []map[string]any{{
+					"attributes":   attrs,
+					"timeUnixNano": endNano,
+					"asInt":        strconv.FormatInt(val, 10),
+				}},
+			},
+		}
+	}
+
 	var metrics []map[string]any
 	if ev.Channel == GatewayChannel {
 		metrics = append(metrics, map[string]any{
@@ -340,7 +355,7 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 			metrics = append(metrics, sumDouble("egress.llm.cost.usd", "USD", *ev.CostUSD))
 		}
 		if billing == BillingSubscription && ev.WindowSeconds > 0 {
-			metrics = append(metrics, sumInt("egress.llm.subscription.window_tokens", "{token}", ev.WindowTokens))
+			metrics = append(metrics, gaugeInt("egress.llm.subscription.window_tokens", "{token}", ev.WindowTokens))
 		}
 		// The warning metric of a backend that reports no usage: its tokens
 		// are this gate's conservative estimate, so the series is visible to

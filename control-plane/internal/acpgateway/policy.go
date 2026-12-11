@@ -585,9 +585,33 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 			fb = DefaultFallbackHarness
 		}
 		agentCfg := p.Agents[agentName]
-		billingMode := target.BillingMode
-		if billingMode == "" {
+		agentSwitched := r.Agent != "" && r.Agent != target.Agent
+		var billingMode BillingMode
+		var subWindow time.Duration
+		var estTokens int64
+		var acct string
+		if agentSwitched {
 			billingMode = agentCfg.BillingMode
+			subWindow = agentCfg.SubscriptionWindow
+			estTokens = agentCfg.EstimatedWindowTokens
+			acct = agentCfg.Account
+		} else {
+			billingMode = target.BillingMode
+			if billingMode == "" {
+				billingMode = agentCfg.BillingMode
+			}
+			subWindow = target.SubscriptionWindow
+			if subWindow == 0 {
+				subWindow = agentCfg.SubscriptionWindow
+			}
+			estTokens = target.EstimatedWindowTokens
+			if estTokens == 0 {
+				estTokens = agentCfg.EstimatedWindowTokens
+			}
+			acct = target.Account
+			if acct == "" {
+				acct = agentCfg.Account
+			}
 		}
 		if r.BillingMode != "" {
 			billingMode = r.BillingMode
@@ -599,23 +623,11 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 				billingMode = BillingModeAPI
 			}
 		}
-		subWindow := target.SubscriptionWindow
-		if subWindow == 0 {
-			subWindow = agentCfg.SubscriptionWindow
-		}
 		if r.SubscriptionWindow > 0 {
 			subWindow = r.SubscriptionWindow
 		}
-		estTokens := target.EstimatedWindowTokens
-		if estTokens == 0 {
-			estTokens = agentCfg.EstimatedWindowTokens
-		}
 		if r.EstimatedWindowTokens > 0 {
 			estTokens = r.EstimatedWindowTokens
-		}
-		acct := target.Account
-		if acct == "" {
-			acct = agentCfg.Account
 		}
 		if r.Account != "" {
 			acct = r.Account

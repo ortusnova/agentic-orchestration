@@ -300,6 +300,9 @@ func TestBillingModeCostUSDAndOTLPAcrossModes(t *testing.T) {
 						t.Errorf("JOB-SUB %s missing %s:\n%s", kind, want, p)
 					}
 				}
+				if kind == "metrics" && (!strings.Contains(p, `"egress.llm.subscription.window_tokens"`) || !strings.Contains(p, `"gauge"`)) {
+					t.Errorf("JOB-SUB metrics should emit egress.llm.subscription.window_tokens as an OTLP gauge:\n%s", p)
+				}
 			case strings.Contains(p, `"JOB-LOCAL"`):
 				sawLocal = true
 				if strings.Contains(p, `"egress.llm.cost.usd"`) {
