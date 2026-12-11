@@ -45,7 +45,7 @@ class TestCIChanges(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = pathlib.Path(self.tmp.name)
         git(str(self.repo), "init", "-b", "main")
-        for d in ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "deploy", "specs"]:
+        for d in ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "specs"]:
             write(self.repo / d / "README.md", f"{d}\n")
         write(self.repo / "LICENSE", "AGPL\n")
         write(self.repo / "Makefile", "all:\n")
@@ -83,6 +83,31 @@ class TestCIChanges(unittest.TestCase):
         self.assertFalse(plan["control-plane"]["run"])
         self.assertFalse(plan["smol-builder"]["run"])
         self.assertFalse(plan["workbench"]["run"])
+        self.assertFalse(plan["org-context"]["run"])
+        self.assertFalse(plan["repo"]["run"])
+
+    def test_org_context_only_pr_runs_org_context_and_images_only(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/orgctx")
+        write(self.repo / "org-context" / "src" / "org_context" / "indexer.py", "# indexer\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "org-context change")
+        head_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            base_sha=self.main_sha,
+            head_sha=head_sha,
+            gh_api_fn=lambda _: {"workflow_runs": []},
+        )
+        self.assertTrue(plan["org-context"]["run"])
+        self.assertTrue(plan["control-plane-live"]["run"])
+        self.assertFalse(plan["acp-broker"]["run"])
+        self.assertFalse(plan["control-plane"]["run"])
+        self.assertFalse(plan["smol-builder"]["run"])
+        self.assertFalse(plan["worker-daemon"]["run"])
+        self.assertFalse(plan["workbench"]["run"])
+        self.assertFalse(plan["deploy"]["run"])
         self.assertFalse(plan["repo"]["run"])
 
     def test_fix_push_reuses_passing_run_for_unchanged_components(self) -> None:

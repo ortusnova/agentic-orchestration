@@ -9,7 +9,7 @@ SHELL := bash
 # The commit the images are built from, and their tag.
 TAG ?= $(shell git rev-parse HEAD)
 ROOT := $(abspath ..)
-IMAGES := sortie acp-broker workbench control-plane acp-gateway worker-daemon-k8s
+IMAGES := sortie acp-broker workbench control-plane acp-gateway worker-daemon-k8s org-context
 IMAGE_JOBS ?= 4
 TARGET_ARCH ?= $(shell go env GOARCH)
 STAGE_DIR := $(CURDIR)/bin/linux-$(TARGET_ARCH)
@@ -53,6 +53,7 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	    control-plane) need_cp=1; need_probe=1 ;; \
 	    acp-gateway) need_acp_gateway=1; need_probe=1 ;; \
 	    worker-daemon-k8s) need_worker_daemon=1; need_probe=1 ;; \
+	    org-context) need_probe=1 ;; \
 	  esac; \
 	done; \
 	if [[ $$need_sortie == 1 && ! -f "$(ROOT)/sortie/go.mod" ]]; then \
