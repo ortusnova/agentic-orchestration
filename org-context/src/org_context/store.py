@@ -1,0 +1,1662 @@
+"""CNPG PostgreSQL (pgvector + tsvector) store with transparent SQLite fallback."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sqlite3
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+import psycopg
+
+from .acl import (
+    ACLError,
+    CallerACL,
+    require_caller_acl,
+    validate_acl_scope,
+    validate_namespace,
+)
+from .migrations import (
+    DEFAULT_EMBEDDING_DIMENSION,
+    MigrationError,
+    discover_migrations,
+)
+from .models import (
+    ChunkInput,
+    ContextChunk,
+    ContextDocument,
+    ContextSource,
+    RankedChunk,
+)
+
+ENV_DATABASE_URL = "ORG_CONTEXT_DATABASE_URL"
+ENV_SQLITE_PATH = "ORG_CONTEXT_SQLITE_PATH"
+
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+_SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS org_context_migrations (
+    version    TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    checksum   TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS context_sources (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    uri         TEXT NOT NULL DEFAULT '',
+    acl_scope   TEXT NOT NULL
+                CHECK (
+                    acl_scope IN ('public', 'operator-private')
+                    OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
+                ),
+    namespace   TEXT NOT NULL DEFAULT 'default'
+                CHECK (length(trim(namespace)) > 0),
+    metadata    TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS context_documents (
+    id           TEXT PRIMARY KEY,
+    source_id    TEXT NOT NULL REFERENCES context_sources(id) ON DELETE CASCADE,
+    external_id  TEXT NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
+    uri          TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    acl_scope    TEXT NOT NULL
+                 CHECK (
+                     acl_scope IN ('public', 'operator-private')
+                     OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
+                 ),
+    namespace    TEXT NOT NULL DEFAULT 'default'
+                 CHECK (length(trim(namespace)) > 0),
+    metadata     TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    UNIQUE (source_id, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS context_chunks (
+    id             TEXT PRIMARY KEY,
+    document_id    TEXT NOT NULL REFERENCES context_documents(id) ON DELETE CASCADE,
+    source_id      TEXT NOT NULL REFERENCES context_sources(id) ON DELETE CASCADE,
+    chunk_index    INTEGER NOT NULL CHECK (chunk_index >= 0),
+    content        TEXT NOT NULL,
+    token_count    INTEGER NOT NULL DEFAULT 0 CHECK (token_count >= 0),
+    acl_scope      TEXT NOT NULL
+                   CHECK (
+                       acl_scope IN ('public', 'operator-private')
+                       OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
+                   ),
+    namespace      TEXT NOT NULL DEFAULT 'default'
+                   CHECK (length(trim(namespace)) > 0),
+    embedding_json TEXT,
+    metadata       TEXT NOT NULL DEFAULT '{}',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    UNIQUE (document_id, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_context_chunks_acl_scope
+    ON context_chunks (acl_scope);
+
+CREATE INDEX IF NOT EXISTS idx_context_chunks_acl_namespace
+    ON context_chunks (acl_scope, namespace);
+
+CREATE INDEX IF NOT EXISTS idx_context_chunks_document_id
+    ON context_chunks (document_id);
+
+CREATE INDEX IF NOT EXISTS idx_context_chunks_source_id
+    ON context_chunks (source_id);
+
+CREATE INDEX IF NOT EXISTS idx_context_documents_source_id
+    ON context_documents (source_id);
+
+CREATE INDEX IF NOT EXISTS idx_context_documents_acl_namespace
+    ON context_documents (acl_scope, namespace);
+
+CREATE INDEX IF NOT EXISTS idx_context_sources_acl_namespace
+    ON context_sources (acl_scope, namespace);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS context_chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    content,
+    tokenize = 'porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_context_chunks_ai
+AFTER INSERT ON context_chunks BEGIN
+    INSERT INTO context_chunks_fts (chunk_id, content)
+    VALUES (NEW.id, NEW.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_context_chunks_ad
+AFTER DELETE ON context_chunks BEGIN
+    DELETE FROM context_chunks_fts WHERE chunk_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_context_chunks_au
+AFTER UPDATE OF content ON context_chunks BEGIN
+    DELETE FROM context_chunks_fts WHERE chunk_id = OLD.id;
+    INSERT INTO context_chunks_fts (chunk_id, content)
+    VALUES (NEW.id, NEW.content);
+END;
+"""
+
+
+def validate_embedding(
+    vector: Sequence[float],
+    *,
+    expected_dimension: int | None = None,
+) -> tuple[float, ...]:
+    """Validate and normalize a dense embedding vector."""
+    if isinstance(vector, (str, bytes)) or not isinstance(vector, Sequence):
+        raise ValueError(f"Embedding must be a sequence of floats, got {type(vector).__name__}")
+    if len(vector) == 0:
+        raise ValueError("Embedding vector must not be empty")
+    values: list[float] = []
+    for idx, raw in enumerate(vector):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"Embedding element at index {idx} must be numeric")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"Embedding element at index {idx} must be finite, got {val!r}")
+        values.append(val)
+    if expected_dimension is not None and len(values) != expected_dimension:
+        raise ValueError(
+            f"Embedding dimension mismatch: expected {expected_dimension}, got {len(values)}"
+        )
+    return tuple(values)
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """Compute cosine similarity between two equal-length dense vectors."""
+    if len(a) != len(b):
+        raise ValueError(f"Vector dimension mismatch: {len(a)} != {len(b)}")
+    if not a:
+        raise ValueError("Cannot compute cosine similarity on empty vectors")
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(a, b, strict=True):
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    denom = math.sqrt(norm_a) * math.sqrt(norm_b)
+    if denom == 0.0:
+        return 0.0
+    sim = dot / denom
+    return max(-1.0, min(1.0, sim))
+
+
+def format_pgvector(vector: Sequence[float]) -> str:
+    """Format a validated embedding sequence as a pgvector literal ``[x,y,...]``."""
+    return "[" + ",".join(f"{v:.10g}" for v in vector) + "]"
+
+
+def parse_pgvector(raw: Any) -> tuple[float, ...] | None:
+    """Parse a pgvector value returned by psycopg (text literal or sequence) into floats."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.startswith("[") and text.endswith("]"):
+            inner = text[1:-1].strip()
+            if not inner:
+                return None
+            return tuple(float(part) for part in inner.split(","))
+        raise ValueError(f"Unexpected pgvector string literal: {raw!r}")
+    if isinstance(raw, Sequence):
+        return tuple(float(v) for v in raw)
+    raise ValueError(f"Unsupported pgvector value type: {type(raw).__name__}")
+
+
+def _parse_metadata(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _parse_timestamp(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    if isinstance(raw, str):
+        dt = datetime.fromisoformat(raw)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return None
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _build_fts5_query(query_text: str) -> str | None:
+    tokens = _FTS_TOKEN_RE.findall(query_text)
+    if not tokens:
+        return None
+    seen: list[str] = []
+    for token in tokens:
+        lowered = token.lower()
+        if lowered not in seen:
+            seen.append(lowered)
+    return " OR ".join(f'"{tok}"' for tok in seen)
+
+
+def _assert_chunk_acl(chunk: ContextChunk, acl: CallerACL) -> None:
+    if not acl.allows(chunk.acl_scope, chunk.namespace):
+        raise ACLError(
+            f"Defense-in-depth ACL violation: chunk {chunk.id!r} "
+            f"(scope={chunk.acl_scope!r}, namespace={chunk.namespace!r}) "
+            "is outside caller ACL"
+        )
+
+
+def _normalize_source_ids(source_ids: Sequence[str] | None) -> tuple[str, ...] | None:
+    if source_ids is None:
+        return None
+    return tuple(dict.fromkeys(str(s) for s in source_ids))
+
+
+@runtime_checkable
+class ContextStore(Protocol):
+    """Storage interface implemented by both CNPG PostgreSQL and SQLite fallback stores."""
+
+    @property
+    def backend_name(self) -> str: ...
+
+    @property
+    def embedding_dimension(self) -> int | None: ...
+
+    def migrate(self) -> list[str]: ...
+
+    def applied_migrations(self) -> list[str]: ...
+
+    def upsert_source(self, source: ContextSource) -> ContextSource: ...
+
+    def get_source(self, source_id: str, *, acl: CallerACL) -> ContextSource | None: ...
+
+    def list_sources(
+        self,
+        *,
+        acl: CallerACL,
+        source_type: str | None = None,
+    ) -> list[ContextSource]: ...
+
+    def upsert_document(self, document: ContextDocument) -> ContextDocument: ...
+
+    def get_document(self, document_id: str, *, acl: CallerACL) -> ContextDocument | None: ...
+
+    def delete_document(self, document_id: str, *, acl: CallerACL) -> bool: ...
+
+    def upsert_chunks(
+        self,
+        document_id: str,
+        chunks: Sequence[ChunkInput],
+        *,
+        replace_existing: bool = False,
+    ) -> list[ContextChunk]: ...
+
+    def get_chunk(self, chunk_id: str, *, acl: CallerACL) -> ContextChunk | None: ...
+
+    def vector_search(
+        self,
+        query_embedding: Sequence[float],
+        *,
+        acl: CallerACL,
+        limit: int = 20,
+        source_ids: Sequence[str] | None = None,
+    ) -> list[RankedChunk]: ...
+
+    def fts_search(
+        self,
+        query_text: str,
+        *,
+        acl: CallerACL,
+        limit: int = 20,
+        source_ids: Sequence[str] | None = None,
+    ) -> list[RankedChunk]: ...
+
+    def close(self) -> None: ...
+
+
+class PostgresContextStore:
+    """CNPG PostgreSQL storage backend using psycopg v3, pgvector, and tsvector."""
+
+    backend_name = "postgres"
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        embedding_dimension: int = DEFAULT_EMBEDDING_DIMENSION,
+        auto_migrate: bool = False,
+        connect_fn: Callable[[str], Any] | None = None,
+    ) -> None:
+        if not database_url or not database_url.startswith(("postgres://", "postgresql://")):
+            raise ValueError(
+                "PostgresContextStore requires a postgres:// or postgresql:// connection URL"
+            )
+        self._database_url = database_url
+        self._embedding_dimension = embedding_dimension
+        self._connect_fn = connect_fn or psycopg.connect
+        self._lock = threading.RLock()
+        self._conn = self._connect_fn(database_url)
+        if auto_migrate:
+            self.migrate()
+
+    @property
+    def embedding_dimension(self) -> int | None:
+        return self._embedding_dimension
+
+    def __enter__(self) -> PostgresContextStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def _require_conn(self) -> Any:
+        if self._conn is None:
+            raise RuntimeError("PostgresContextStore connection is closed")
+        return self._conn
+
+    def _rollback_quietly(self, conn: Any) -> None:
+        rollback = getattr(conn, "rollback", None)
+        if callable(rollback):
+            rollback()
+
+    def migrate(self) -> list[str]:
+        """Apply all pending versioned SQL migrations idempotently."""
+        migrations = discover_migrations(embedding_dimension=self._embedding_dimension)
+        applied_now: list[str] = []
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS org_context_migrations (
+                            version    TEXT PRIMARY KEY,
+                            name       TEXT NOT NULL,
+                            checksum   TEXT NOT NULL,
+                            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )
+                        """
+                    )
+                    cur.execute(
+                        "SELECT version, checksum FROM org_context_migrations ORDER BY version ASC"
+                    )
+                    existing = {row[0]: row[1] for row in cur.fetchall()}
+
+                    for mig in migrations:
+                        if mig.version in existing:
+                            if existing[mig.version] != mig.checksum:
+                                raise MigrationError(
+                                    f"Checksum mismatch for applied migration {mig.version} "
+                                    f"({mig.filename}): stored={existing[mig.version]!r}, "
+                                    f"current={mig.checksum!r}"
+                                )
+                            continue
+                        cur.execute(mig.sql)
+                        cur.execute(
+                            """
+                            INSERT INTO org_context_migrations (version, name, checksum)
+                            VALUES (%s, %s, %s)
+                            """,
+                            (mig.version, mig.name, mig.checksum),
+                        )
+                        applied_now.append(mig.version)
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        return applied_now
+
+    def applied_migrations(self) -> list[str]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT version FROM org_context_migrations ORDER BY version ASC"
+                    )
+                    return [str(row[0]) for row in cur.fetchall()]
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+
+    def upsert_source(self, source: ContextSource) -> ContextSource:
+        acl_scope = validate_acl_scope(source.acl_scope)
+        namespace = validate_namespace(source.namespace)
+        if not source.id.strip():
+            raise ValueError("source.id must not be empty")
+        if not source.name.strip():
+            raise ValueError("source.name must not be empty")
+        if not source.source_type.strip():
+            raise ValueError("source.source_type must not be empty")
+
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO context_sources (
+                            id, name, source_type, uri, acl_scope, namespace, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            source_type = EXCLUDED.source_type,
+                            uri = EXCLUDED.uri,
+                            acl_scope = EXCLUDED.acl_scope,
+                            namespace = EXCLUDED.namespace,
+                            metadata = EXCLUDED.metadata,
+                            updated_at = NOW()
+                        RETURNING id, name, source_type, uri, acl_scope, namespace,
+                                  metadata, created_at, updated_at
+                        """,
+                        (
+                            source.id,
+                            source.name,
+                            source.source_type,
+                            source.uri,
+                            acl_scope,
+                            namespace,
+                            json.dumps(source.metadata),
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        return _row_to_source(row)
+
+    def get_source(self, source_id: str, *, acl: CallerACL) -> ContextSource | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        clauses = ["id = %s", "acl_scope = ANY(%s)"]
+        params: list[Any] = [source_id, list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("namespace = ANY(%s)")
+            params.append(list(namespaces))
+
+        sql = (
+            "SELECT id, name, source_type, uri, acl_scope, namespace, "
+            "metadata, created_at, updated_at "
+            f"FROM context_sources WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        if row is None:
+            return None
+        src = _row_to_source(row)
+        if not caller_acl.allows(src.acl_scope, src.namespace):
+            raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+        return src
+
+    def list_sources(
+        self,
+        *,
+        acl: CallerACL,
+        source_type: str | None = None,
+    ) -> list[ContextSource]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return []
+        clauses = ["acl_scope = ANY(%s)"]
+        params: list[Any] = [list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("namespace = ANY(%s)")
+            params.append(list(namespaces))
+        if source_type is not None:
+            clauses.append("source_type = %s")
+            params.append(source_type)
+
+        sql = (
+            "SELECT id, name, source_type, uri, acl_scope, namespace, "
+            "metadata, created_at, updated_at "
+            f"FROM context_sources WHERE {' AND '.join(clauses)} ORDER BY id ASC"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        sources = [_row_to_source(row) for row in rows]
+        for src in sources:
+            if not caller_acl.allows(src.acl_scope, src.namespace):
+                raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+        return sources
+
+    def upsert_document(self, document: ContextDocument) -> ContextDocument:
+        acl_scope = validate_acl_scope(document.acl_scope)
+        namespace = validate_namespace(document.namespace)
+        if not document.id.strip():
+            raise ValueError("document.id must not be empty")
+        if not document.source_id.strip():
+            raise ValueError("document.source_id must not be empty")
+        if not document.external_id.strip():
+            raise ValueError("document.external_id must not be empty")
+
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO context_documents (
+                            id, source_id, external_id, title, uri, content_hash,
+                            acl_scope, namespace, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                        ON CONFLICT (id) DO UPDATE SET
+                            source_id = EXCLUDED.source_id,
+                            external_id = EXCLUDED.external_id,
+                            title = EXCLUDED.title,
+                            uri = EXCLUDED.uri,
+                            content_hash = EXCLUDED.content_hash,
+                            acl_scope = EXCLUDED.acl_scope,
+                            namespace = EXCLUDED.namespace,
+                            metadata = EXCLUDED.metadata,
+                            updated_at = NOW()
+                        RETURNING id, source_id, external_id, title, uri, content_hash,
+                                  acl_scope, namespace, metadata, created_at, updated_at
+                        """,
+                        (
+                            document.id,
+                            document.source_id,
+                            document.external_id,
+                            document.title,
+                            document.uri,
+                            document.content_hash,
+                            acl_scope,
+                            namespace,
+                            json.dumps(document.metadata),
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        return _row_to_document(row)
+
+    def get_document(self, document_id: str, *, acl: CallerACL) -> ContextDocument | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        clauses = ["id = %s", "acl_scope = ANY(%s)"]
+        params: list[Any] = [document_id, list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("namespace = ANY(%s)")
+            params.append(list(namespaces))
+
+        sql = (
+            "SELECT id, source_id, external_id, title, uri, content_hash, "
+            "acl_scope, namespace, metadata, created_at, updated_at "
+            f"FROM context_documents WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        if row is None:
+            return None
+        doc = _row_to_document(row)
+        if not caller_acl.allows(doc.acl_scope, doc.namespace):
+            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        return doc
+
+    def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return False
+        clauses = ["id = %s", "acl_scope = ANY(%s)"]
+        params: list[Any] = [document_id, list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("namespace = ANY(%s)")
+            params.append(list(namespaces))
+
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"DELETE FROM context_documents WHERE {' AND '.join(clauses)}",
+                        tuple(params),
+                    )
+                    deleted = cur.rowcount > 0
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        return deleted
+
+    def upsert_chunks(
+        self,
+        document_id: str,
+        chunks: Sequence[ChunkInput],
+        *,
+        replace_existing: bool = False,
+    ) -> list[ContextChunk]:
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id, source_id, title, uri, acl_scope, namespace
+                        FROM context_documents
+                        WHERE id = %s
+                        """,
+                        (document_id,),
+                    )
+                    doc_row = cur.fetchone()
+                    if doc_row is None:
+                        raise KeyError(f"Document {document_id!r} does not exist")
+                    _, source_id, doc_title, doc_uri, doc_acl, doc_ns = doc_row
+
+                    if replace_existing:
+                        cur.execute(
+                            "DELETE FROM context_chunks WHERE document_id = %s",
+                            (document_id,),
+                        )
+
+                    persisted: list[ContextChunk] = []
+                    for item in chunks:
+                        if item.chunk_index < 0:
+                            raise ValueError(f"chunk_index must be >= 0, got {item.chunk_index}")
+                        if item.token_count < 0:
+                            raise ValueError(f"token_count must be >= 0, got {item.token_count}")
+                        chunk_id = item.id or f"{document_id}::chunk-{item.chunk_index}"
+                        chunk_acl = (
+                            validate_acl_scope(item.acl_scope)
+                            if item.acl_scope is not None
+                            else validate_acl_scope(doc_acl)
+                        )
+                        chunk_ns = (
+                            validate_namespace(item.namespace)
+                            if item.namespace is not None
+                            else validate_namespace(doc_ns)
+                        )
+                        embedding_literal: str | None = None
+                        if item.embedding is not None:
+                            validated_vec = validate_embedding(
+                                item.embedding,
+                                expected_dimension=self._embedding_dimension,
+                            )
+                            embedding_literal = format_pgvector(validated_vec)
+
+                        cur.execute(
+                            """
+                            INSERT INTO context_chunks (
+                                id, document_id, source_id, chunk_index, content,
+                                token_count, acl_scope, namespace, embedding, metadata
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb)
+                            ON CONFLICT (id) DO UPDATE SET
+                                document_id = EXCLUDED.document_id,
+                                source_id = EXCLUDED.source_id,
+                                chunk_index = EXCLUDED.chunk_index,
+                                content = EXCLUDED.content,
+                                token_count = EXCLUDED.token_count,
+                                acl_scope = EXCLUDED.acl_scope,
+                                namespace = EXCLUDED.namespace,
+                                embedding = EXCLUDED.embedding,
+                                metadata = EXCLUDED.metadata,
+                                updated_at = NOW()
+                            RETURNING id, document_id, source_id, chunk_index, content,
+                                      token_count, acl_scope, namespace, embedding::text,
+                                      metadata, created_at, updated_at
+                            """,
+                            (
+                                chunk_id,
+                                document_id,
+                                source_id,
+                                item.chunk_index,
+                                item.content,
+                                item.token_count,
+                                chunk_acl,
+                                chunk_ns,
+                                embedding_literal,
+                                json.dumps(item.metadata),
+                            ),
+                        )
+                        row = cur.fetchone()
+                        persisted.append(_row_to_chunk(row, title=doc_title, uri=doc_uri))
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        return persisted
+
+    def get_chunk(self, chunk_id: str, *, acl: CallerACL) -> ContextChunk | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        clauses = ["c.id = %s", "c.acl_scope = ANY(%s)"]
+        params: list[Any] = [chunk_id, list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("c.namespace = ANY(%s)")
+            params.append(list(namespaces))
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
+            "c.metadata, c.created_at, c.updated_at, d.title, d.uri "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    row = cur.fetchone()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        if row is None:
+            return None
+        chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+        _assert_chunk_acl(chunk, caller_acl)
+        return chunk
+
+    def vector_search(
+        self,
+        query_embedding: Sequence[float],
+        *,
+        acl: CallerACL,
+        limit: int = 20,
+        source_ids: Sequence[str] | None = None,
+    ) -> list[RankedChunk]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or limit <= 0:
+            return []
+        norm_sources = _normalize_source_ids(source_ids)
+        if norm_sources is not None and not norm_sources:
+            return []
+
+        vec = validate_embedding(
+            query_embedding,
+            expected_dimension=self._embedding_dimension,
+        )
+        vec_literal = format_pgvector(vec)
+
+        clauses = ["c.embedding IS NOT NULL", "c.acl_scope = ANY(%s)"]
+        params: list[Any] = [vec_literal, list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("c.namespace = ANY(%s)")
+            params.append(list(namespaces))
+        if norm_sources is not None:
+            clauses.append("c.source_id = ANY(%s)")
+            params.append(list(norm_sources))
+        params.extend([vec_literal, int(limit)])
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
+            "c.metadata, c.created_at, c.updated_at, d.title, d.uri, "
+            "(1.0 - (c.embedding <=> %s::vector)) AS score "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY c.embedding <=> %s::vector ASC, c.id ASC "
+            "LIMIT %s"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+
+        results: list[RankedChunk] = []
+        for idx, row in enumerate(rows, start=1):
+            chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+            _assert_chunk_acl(chunk, caller_acl)
+            results.append(RankedChunk(chunk=chunk, score=float(row[14]), rank=idx))
+        return results
+
+    def fts_search(
+        self,
+        query_text: str,
+        *,
+        acl: CallerACL,
+        limit: int = 20,
+        source_ids: Sequence[str] | None = None,
+    ) -> list[RankedChunk]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or limit <= 0 or not query_text.strip():
+            return []
+        norm_sources = _normalize_source_ids(source_ids)
+        if norm_sources is not None and not norm_sources:
+            return []
+
+        clauses = ["c.content_tsv @@ q.tsq", "c.acl_scope = ANY(%s)"]
+        params: list[Any] = [query_text, list(caller_acl.sorted_scopes())]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append("c.namespace = ANY(%s)")
+            params.append(list(namespaces))
+        if norm_sources is not None:
+            clauses.append("c.source_id = ANY(%s)")
+            params.append(list(norm_sources))
+        params.append(int(limit))
+
+        sql = (
+            "WITH q AS (SELECT websearch_to_tsquery('english', %s) AS tsq) "
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
+            "c.metadata, c.created_at, c.updated_at, d.title, d.uri, "
+            "ts_rank_cd(c.content_tsv, q.tsq) AS score "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            "CROSS JOIN q "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY score DESC, c.id ASC "
+            "LIMIT %s"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+
+        results: list[RankedChunk] = []
+        for idx, row in enumerate(rows, start=1):
+            chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+            _assert_chunk_acl(chunk, caller_acl)
+            results.append(RankedChunk(chunk=chunk, score=float(row[14]), rank=idx))
+        return results
+
+
+class SQLiteContextStore:
+    """Transparent SQLite + FTS5 + Python cosine-vector fallback store."""
+
+    backend_name = "sqlite"
+
+    def __init__(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        embedding_dimension: int | None = None,
+        auto_migrate: bool = True,
+    ) -> None:
+        self._path = str(path)
+        self._embedding_dimension = embedding_dimension
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        if auto_migrate:
+            self.migrate()
+
+    @property
+    def embedding_dimension(self) -> int | None:
+        return self._embedding_dimension
+
+    def __enter__(self) -> SQLiteContextStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("SQLiteContextStore connection is closed")
+        return self._conn
+
+    def migrate(self) -> list[str]:
+        """Provision SQLite tables/triggers and record packaged migration versions."""
+        dim = self._embedding_dimension or DEFAULT_EMBEDDING_DIMENSION
+        migrations = discover_migrations(embedding_dimension=dim)
+        applied_now: list[str] = []
+        with self._lock:
+            conn = self._require_conn()
+            conn.executescript(_SQLITE_SCHEMA)
+            rows = conn.execute(
+                "SELECT version, checksum FROM org_context_migrations ORDER BY version ASC"
+            ).fetchall()
+            existing = {str(r["version"]): str(r["checksum"]) for r in rows}
+            now = _utc_now_iso()
+            for mig in migrations:
+                if mig.version in existing:
+                    if existing[mig.version] != mig.checksum:
+                        raise MigrationError(
+                            f"Checksum mismatch for applied migration {mig.version} "
+                            f"({mig.filename})"
+                        )
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO org_context_migrations (version, name, checksum, applied_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (mig.version, mig.name, mig.checksum, now),
+                )
+                applied_now.append(mig.version)
+            conn.commit()
+        return applied_now
+
+    def applied_migrations(self) -> list[str]:
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT version FROM org_context_migrations ORDER BY version ASC"
+            ).fetchall()
+            return [str(r["version"]) for r in rows]
+
+    def upsert_source(self, source: ContextSource) -> ContextSource:
+        acl_scope = validate_acl_scope(source.acl_scope)
+        namespace = validate_namespace(source.namespace)
+        if not source.id.strip():
+            raise ValueError("source.id must not be empty")
+        if not source.name.strip():
+            raise ValueError("source.name must not be empty")
+        if not source.source_type.strip():
+            raise ValueError("source.source_type must not be empty")
+
+        now = _utc_now_iso()
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO context_sources (
+                    id, name, source_type, uri, acl_scope, namespace, metadata,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = excluded.name,
+                    source_type = excluded.source_type,
+                    uri = excluded.uri,
+                    acl_scope = excluded.acl_scope,
+                    namespace = excluded.namespace,
+                    metadata = excluded.metadata,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    source.id,
+                    source.name,
+                    source.source_type,
+                    source.uri,
+                    acl_scope,
+                    namespace,
+                    json.dumps(source.metadata),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id, name, source_type, uri, acl_scope, namespace,
+                       metadata, created_at, updated_at
+                FROM context_sources WHERE id = ?
+                """,
+                (source.id,),
+            ).fetchone()
+            conn.commit()
+        return _sqlite_row_to_source(row)
+
+    def get_source(self, source_id: str, *, acl: CallerACL) -> ContextSource | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        scopes = caller_acl.sorted_scopes()
+        clauses = ["id = ?", f"acl_scope IN ({_placeholders(len(scopes))})"]
+        params: list[Any] = [source_id, *scopes]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+
+        sql = (
+            "SELECT id, name, source_type, uri, acl_scope, namespace, "
+            "metadata, created_at, updated_at "
+            f"FROM context_sources WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(sql, tuple(params)).fetchone()
+        if row is None:
+            return None
+        src = _sqlite_row_to_source(row)
+        if not caller_acl.allows(src.acl_scope, src.namespace):
+            raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+        return src
+
+    def list_sources(
+        self,
+        *,
+        acl: CallerACL,
+        source_type: str | None = None,
+    ) -> list[ContextSource]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return []
+        scopes = caller_acl.sorted_scopes()
+        clauses = [f"acl_scope IN ({_placeholders(len(scopes))})"]
+        params: list[Any] = list(scopes)
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+        if source_type is not None:
+            clauses.append("source_type = ?")
+            params.append(source_type)
+
+        sql = (
+            "SELECT id, name, source_type, uri, acl_scope, namespace, "
+            "metadata, created_at, updated_at "
+            f"FROM context_sources WHERE {' AND '.join(clauses)} ORDER BY id ASC"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        sources = [_sqlite_row_to_source(r) for r in rows]
+        for src in sources:
+            if not caller_acl.allows(src.acl_scope, src.namespace):
+                raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+        return sources
+
+    def upsert_document(self, document: ContextDocument) -> ContextDocument:
+        acl_scope = validate_acl_scope(document.acl_scope)
+        namespace = validate_namespace(document.namespace)
+        if not document.id.strip():
+            raise ValueError("document.id must not be empty")
+        if not document.source_id.strip():
+            raise ValueError("document.source_id must not be empty")
+        if not document.external_id.strip():
+            raise ValueError("document.external_id must not be empty")
+
+        now = _utc_now_iso()
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO context_documents (
+                    id, source_id, external_id, title, uri, content_hash,
+                    acl_scope, namespace, metadata, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    source_id = excluded.source_id,
+                    external_id = excluded.external_id,
+                    title = excluded.title,
+                    uri = excluded.uri,
+                    content_hash = excluded.content_hash,
+                    acl_scope = excluded.acl_scope,
+                    namespace = excluded.namespace,
+                    metadata = excluded.metadata,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    document.id,
+                    document.source_id,
+                    document.external_id,
+                    document.title,
+                    document.uri,
+                    document.content_hash,
+                    acl_scope,
+                    namespace,
+                    json.dumps(document.metadata),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id, source_id, external_id, title, uri, content_hash,
+                       acl_scope, namespace, metadata, created_at, updated_at
+                FROM context_documents WHERE id = ?
+                """,
+                (document.id,),
+            ).fetchone()
+            conn.commit()
+        return _sqlite_row_to_document(row)
+
+    def get_document(self, document_id: str, *, acl: CallerACL) -> ContextDocument | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        scopes = caller_acl.sorted_scopes()
+        clauses = ["id = ?", f"acl_scope IN ({_placeholders(len(scopes))})"]
+        params: list[Any] = [document_id, *scopes]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+
+        sql = (
+            "SELECT id, source_id, external_id, title, uri, content_hash, "
+            "acl_scope, namespace, metadata, created_at, updated_at "
+            f"FROM context_documents WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(sql, tuple(params)).fetchone()
+        if row is None:
+            return None
+        doc = _sqlite_row_to_document(row)
+        if not caller_acl.allows(doc.acl_scope, doc.namespace):
+            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        return doc
+
+    def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return False
+        scopes = caller_acl.sorted_scopes()
+        clauses = ["id = ?", f"acl_scope IN ({_placeholders(len(scopes))})"]
+        params: list[Any] = [document_id, *scopes]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+
+        with self._lock:
+            conn = self._require_conn()
+            cur = conn.execute(
+                f"DELETE FROM context_documents WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            )
+            deleted = cur.rowcount > 0
+            conn.commit()
+        return deleted
+
+    def upsert_chunks(
+        self,
+        document_id: str,
+        chunks: Sequence[ChunkInput],
+        *,
+        replace_existing: bool = False,
+    ) -> list[ContextChunk]:
+        now = _utc_now_iso()
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                doc_row = conn.execute(
+                    """
+                    SELECT id, source_id, title, uri, acl_scope, namespace
+                    FROM context_documents WHERE id = ?
+                    """,
+                    (document_id,),
+                ).fetchone()
+                if doc_row is None:
+                    raise KeyError(f"Document {document_id!r} does not exist")
+
+                source_id = str(doc_row["source_id"])
+                doc_title = str(doc_row["title"])
+                doc_uri = str(doc_row["uri"])
+                doc_acl = validate_acl_scope(str(doc_row["acl_scope"]))
+                doc_ns = validate_namespace(str(doc_row["namespace"]))
+
+                if replace_existing:
+                    conn.execute(
+                        "DELETE FROM context_chunks WHERE document_id = ?",
+                        (document_id,),
+                    )
+
+                persisted: list[ContextChunk] = []
+                for item in chunks:
+                    if item.chunk_index < 0:
+                        raise ValueError(f"chunk_index must be >= 0, got {item.chunk_index}")
+                    if item.token_count < 0:
+                        raise ValueError(f"token_count must be >= 0, got {item.token_count}")
+                    chunk_id = item.id or f"{document_id}::chunk-{item.chunk_index}"
+                    chunk_acl = (
+                        validate_acl_scope(item.acl_scope)
+                        if item.acl_scope is not None
+                        else doc_acl
+                    )
+                    chunk_ns = (
+                        validate_namespace(item.namespace)
+                        if item.namespace is not None
+                        else doc_ns
+                    )
+                    embedding_json: str | None = None
+                    if item.embedding is not None:
+                        validated_vec = validate_embedding(
+                            item.embedding,
+                            expected_dimension=self._embedding_dimension,
+                        )
+                        embedding_json = json.dumps(list(validated_vec))
+
+                    conn.execute(
+                        """
+                        INSERT INTO context_chunks (
+                            id, document_id, source_id, chunk_index, content,
+                            token_count, acl_scope, namespace, embedding_json,
+                            metadata, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            document_id = excluded.document_id,
+                            source_id = excluded.source_id,
+                            chunk_index = excluded.chunk_index,
+                            content = excluded.content,
+                            token_count = excluded.token_count,
+                            acl_scope = excluded.acl_scope,
+                            namespace = excluded.namespace,
+                            embedding_json = excluded.embedding_json,
+                            metadata = excluded.metadata,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            chunk_id,
+                            document_id,
+                            source_id,
+                            item.chunk_index,
+                            item.content,
+                            item.token_count,
+                            chunk_acl,
+                            chunk_ns,
+                            embedding_json,
+                            json.dumps(item.metadata),
+                            now,
+                            now,
+                        ),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT id, document_id, source_id, chunk_index, content,
+                               token_count, acl_scope, namespace, embedding_json,
+                               metadata, created_at, updated_at
+                        FROM context_chunks WHERE id = ?
+                        """,
+                        (chunk_id,),
+                    ).fetchone()
+                    persisted.append(_sqlite_row_to_chunk(row, title=doc_title, uri=doc_uri))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return persisted
+
+    def get_chunk(self, chunk_id: str, *, acl: CallerACL) -> ContextChunk | None:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty:
+            return None
+        scopes = caller_acl.sorted_scopes()
+        clauses = ["c.id = ?", f"c.acl_scope IN ({_placeholders(len(scopes))})"]
+        params: list[Any] = [chunk_id, *scopes]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"c.namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
+            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(sql, tuple(params)).fetchone()
+        if row is None:
+            return None
+        chunk = _sqlite_row_to_chunk(row, title=str(row["doc_title"]), uri=str(row["doc_uri"]))
+        _assert_chunk_acl(chunk, caller_acl)
+        return chunk
+
+    def vector_search(
+        self,
+        query_embedding: Sequence[float],
+        *,
+        acl: CallerACL,
+        limit: int = 20,
+        source_ids: Sequence[str] | None = None,
+    ) -> list[RankedChunk]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or limit <= 0:
+            return []
+        norm_sources = _normalize_source_ids(source_ids)
+        if norm_sources is not None and not norm_sources:
+            return []
+
+        query_vec = validate_embedding(
+            query_embedding,
+            expected_dimension=self._embedding_dimension,
+        )
+
+        scopes = caller_acl.sorted_scopes()
+        clauses = [
+            "c.embedding_json IS NOT NULL",
+            f"c.acl_scope IN ({_placeholders(len(scopes))})",
+        ]
+        params: list[Any] = list(scopes)
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"c.namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+        if norm_sources is not None:
+            clauses.append(f"c.source_id IN ({_placeholders(len(norm_sources))})")
+            params.extend(norm_sources)
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
+            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri "
+            "FROM context_chunks c "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)}"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+
+        scored: list[tuple[float, ContextChunk]] = []
+        for row in rows:
+            chunk = _sqlite_row_to_chunk(
+                row,
+                title=str(row["doc_title"]),
+                uri=str(row["doc_uri"]),
+            )
+            _assert_chunk_acl(chunk, caller_acl)
+            if chunk.embedding is None:
+                continue
+            sim = cosine_similarity(query_vec, chunk.embedding)
+            scored.append((sim, chunk))
+
+        scored.sort(key=lambda pair: (-pair[0], pair[1].id))
+        return [
+            RankedChunk(chunk=chunk, score=score, rank=idx)
+            for idx, (score, chunk) in enumerate(scored[:limit], start=1)
+        ]
+
+    def fts_search(
+        self,
+        query_text: str,
+        *,
+        acl: CallerACL,
+        limit: int = 20,
+        source_ids: Sequence[str] | None = None,
+    ) -> list[RankedChunk]:
+        caller_acl = require_caller_acl(acl)
+        if caller_acl.is_empty or limit <= 0 or not query_text.strip():
+            return []
+        norm_sources = _normalize_source_ids(source_ids)
+        if norm_sources is not None and not norm_sources:
+            return []
+
+        fts_query = _build_fts5_query(query_text)
+        if not fts_query:
+            return []
+
+        scopes = caller_acl.sorted_scopes()
+        clauses = [
+            "context_chunks_fts MATCH ?",
+            f"c.acl_scope IN ({_placeholders(len(scopes))})",
+        ]
+        params: list[Any] = [fts_query, *scopes]
+        namespaces = caller_acl.sorted_namespaces()
+        if namespaces is not None:
+            clauses.append(f"c.namespace IN ({_placeholders(len(namespaces))})")
+            params.extend(namespaces)
+        if norm_sources is not None:
+            clauses.append(f"c.source_id IN ({_placeholders(len(norm_sources))})")
+            params.extend(norm_sources)
+        params.append(int(limit))
+
+        sql = (
+            "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
+            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
+            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri, "
+            "(-bm25(context_chunks_fts)) AS score "
+            "FROM context_chunks_fts "
+            "JOIN context_chunks c ON c.id = context_chunks_fts.chunk_id "
+            "JOIN context_documents d ON d.id = c.document_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY score DESC, c.id ASC "
+            "LIMIT ?"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+
+        results: list[RankedChunk] = []
+        for idx, row in enumerate(rows, start=1):
+            chunk = _sqlite_row_to_chunk(
+                row,
+                title=str(row["doc_title"]),
+                uri=str(row["doc_uri"]),
+            )
+            _assert_chunk_acl(chunk, caller_acl)
+            results.append(RankedChunk(chunk=chunk, score=float(row["score"]), rank=idx))
+        return results
+
+
+def open_store(
+    database_url: str | None = None,
+    *,
+    sqlite_path: str | Path | None = None,
+    embedding_dimension: int | None = None,
+    auto_migrate: bool = True,
+    env: Mapping[str, str] | None = None,
+    connect_fn: Callable[[str], Any] | None = None,
+) -> PostgresContextStore | SQLiteContextStore:
+    """Open the CNPG PostgreSQL store when ``ORG_CONTEXT_DATABASE_URL`` is set,
+    or transparently fall back to ``SQLiteContextStore`` when unset.
+    """
+    env_map = os.environ if env is None else env
+    resolved_url = (
+        database_url.strip()
+        if database_url is not None
+        else env_map.get(ENV_DATABASE_URL, "").strip()
+    )
+
+    if not resolved_url:
+        resolved_path: str | Path = (
+            sqlite_path
+            if sqlite_path is not None
+            else env_map.get(ENV_SQLITE_PATH, ":memory:").strip() or ":memory:"
+        )
+        return SQLiteContextStore(
+            path=resolved_path,
+            embedding_dimension=embedding_dimension,
+            auto_migrate=auto_migrate,
+        )
+
+    if resolved_url.startswith("sqlite://"):
+        raw_path = resolved_url[len("sqlite://") :]
+        if raw_path in ("", "/:memory:", ":memory:"):
+            resolved_sqlite = ":memory:"
+        elif raw_path.startswith("/"):
+            resolved_sqlite = raw_path[1:] if raw_path.startswith("//") else raw_path
+        else:
+            resolved_sqlite = raw_path
+        return SQLiteContextStore(
+            path=resolved_sqlite,
+            embedding_dimension=embedding_dimension,
+            auto_migrate=auto_migrate,
+        )
+
+    if resolved_url.startswith(("postgres://", "postgresql://")):
+        return PostgresContextStore(
+            database_url=resolved_url,
+            embedding_dimension=(
+                embedding_dimension
+                if embedding_dimension is not None
+                else DEFAULT_EMBEDDING_DIMENSION
+            ),
+            auto_migrate=auto_migrate,
+            connect_fn=connect_fn,
+        )
+
+    raise ValueError(
+        f"Unsupported database URL scheme in {resolved_url!r}: "
+        "expected postgres://, postgresql://, sqlite://, or unset"
+    )
+
+
+def _placeholders(count: int) -> str:
+    return ", ".join("?" for _ in range(count))
+
+
+def _row_to_source(row: Sequence[Any]) -> ContextSource:
+    return ContextSource(
+        id=str(row[0]),
+        name=str(row[1]),
+        source_type=str(row[2]),
+        uri=str(row[3]),
+        acl_scope=str(row[4]),
+        namespace=str(row[5]),
+        metadata=_parse_metadata(row[6]),
+        created_at=_parse_timestamp(row[7]),
+        updated_at=_parse_timestamp(row[8]),
+    )
+
+
+def _row_to_document(row: Sequence[Any]) -> ContextDocument:
+    return ContextDocument(
+        id=str(row[0]),
+        source_id=str(row[1]),
+        external_id=str(row[2]),
+        title=str(row[3]),
+        uri=str(row[4]),
+        content_hash=str(row[5]),
+        acl_scope=str(row[6]),
+        namespace=str(row[7]),
+        metadata=_parse_metadata(row[8]),
+        created_at=_parse_timestamp(row[9]),
+        updated_at=_parse_timestamp(row[10]),
+    )
+
+
+def _row_to_chunk(row: Sequence[Any], *, title: str, uri: str) -> ContextChunk:
+    return ContextChunk(
+        id=str(row[0]),
+        document_id=str(row[1]),
+        source_id=str(row[2]),
+        chunk_index=int(row[3]),
+        content=str(row[4]),
+        token_count=int(row[5]),
+        acl_scope=str(row[6]),
+        namespace=str(row[7]),
+        embedding=parse_pgvector(row[8]),
+        metadata=_parse_metadata(row[9]),
+        title=str(title),
+        uri=str(uri),
+        created_at=_parse_timestamp(row[10]),
+        updated_at=_parse_timestamp(row[11]),
+    )
+
+
+def _sqlite_row_to_source(row: sqlite3.Row) -> ContextSource:
+    return ContextSource(
+        id=str(row["id"]),
+        name=str(row["name"]),
+        source_type=str(row["source_type"]),
+        uri=str(row["uri"]),
+        acl_scope=str(row["acl_scope"]),
+        namespace=str(row["namespace"]),
+        metadata=_parse_metadata(row["metadata"]),
+        created_at=_parse_timestamp(row["created_at"]),
+        updated_at=_parse_timestamp(row["updated_at"]),
+    )
+
+
+def _sqlite_row_to_document(row: sqlite3.Row) -> ContextDocument:
+    return ContextDocument(
+        id=str(row["id"]),
+        source_id=str(row["source_id"]),
+        external_id=str(row["external_id"]),
+        title=str(row["title"]),
+        uri=str(row["uri"]),
+        content_hash=str(row["content_hash"]),
+        acl_scope=str(row["acl_scope"]),
+        namespace=str(row["namespace"]),
+        metadata=_parse_metadata(row["metadata"]),
+        created_at=_parse_timestamp(row["created_at"]),
+        updated_at=_parse_timestamp(row["updated_at"]),
+    )
+
+
+def _sqlite_row_to_chunk(row: sqlite3.Row, *, title: str, uri: str) -> ContextChunk:
+    raw_emb = row["embedding_json"]
+    embedding: tuple[float, ...] | None = None
+    if raw_emb is not None:
+        parsed = json.loads(raw_emb)
+        embedding = tuple(float(v) for v in parsed)
+    return ContextChunk(
+        id=str(row["id"]),
+        document_id=str(row["document_id"]),
+        source_id=str(row["source_id"]),
+        chunk_index=int(row["chunk_index"]),
+        content=str(row["content"]),
+        token_count=int(row["token_count"]),
+        acl_scope=str(row["acl_scope"]),
+        namespace=str(row["namespace"]),
+        embedding=embedding,
+        metadata=_parse_metadata(row["metadata"]),
+        title=title,
+        uri=uri,
+        created_at=_parse_timestamp(row["created_at"]),
+        updated_at=_parse_timestamp(row["updated_at"]),
+    )
