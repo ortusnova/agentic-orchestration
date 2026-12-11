@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -219,12 +220,69 @@ type Result struct {
 	// Criteria is a criteria review's .sortie/criteria.json; nil leaves
 	// the part out.
 	Criteria []byte
+	// WIPPatch is a bounded git-apply-compatible unified diff of uncommitted
+	// workspace edits captured before teardown; nil or empty leaves the part
+	// out.
+	WIPPatch []byte
+}
+
+// UploadOutcome reports whether an optional wip_patch part was accepted by
+// the control plane or dropped on HTTP 400 fallback for an older server.
+type UploadOutcome struct {
+	WIPPatchUploaded bool
+	WIPPatchFallback bool
 }
 
 // UploadResult returns the result on the bundles flow: POST
 // /jobs/{job}/attempts/{attempt}/result, multipart/form-data with the
-// part bundle and the optional parts pr, status and criteria.
+// part bundle and the optional parts pr, status, criteria and wip_patch.
+// If wip_patch is present and an older control plane answers HTTP 400,
+// UploadResult retries cleanly once without wip_patch (rewinding Bundle
+// when it implements io.ReadSeeker).
 func (j *Job) UploadResult(ctx context.Context, res Result) error {
+	_, err := j.UploadResultWithOutcome(ctx, res)
+	return err
+}
+
+// UploadResultWithOutcome behaves like [Job.UploadResult] and reports
+// whether an optional wip_patch part was uploaded or fell back.
+func (j *Job) UploadResultWithOutcome(ctx context.Context, res Result) (UploadOutcome, error) {
+	var bundleStart int64
+	seeker, canSeek := res.Bundle.(io.ReadSeeker)
+	if canSeek {
+		pos, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil {
+			canSeek = false
+		} else {
+			bundleStart = pos
+		}
+	}
+	err := j.uploadResultOnce(ctx, res)
+	if err == nil {
+		return UploadOutcome{WIPPatchUploaded: len(res.WIPPatch) > 0}, nil
+	}
+	if len(res.WIPPatch) > 0 {
+		if se, ok := errors.AsType[*StatusError](err); ok && se.Status == http.StatusBadRequest {
+			if res.Bundle == nil || canSeek {
+				if canSeek {
+					if _, serr := seeker.Seek(bundleStart, io.SeekStart); serr != nil {
+						return UploadOutcome{}, err
+					}
+				}
+				fallback := res
+				fallback.WIPPatch = nil
+				if ferr := j.uploadResultOnce(ctx, fallback); ferr == nil {
+					return UploadOutcome{WIPPatchUploaded: false, WIPPatchFallback: true}, nil
+				} else {
+					return UploadOutcome{}, ferr
+				}
+			}
+		}
+	}
+	return UploadOutcome{}, err
+}
+
+func (j *Job) uploadResultOnce(ctx context.Context, res Result) error {
 	path := protocol.ResultPath(j.ID, j.Attempt)
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
@@ -262,12 +320,14 @@ func writeResult(mw *multipart.Writer, res Result) error {
 	for _, f := range []struct {
 		name, file, contentType string
 		data                    []byte
+		skipEmpty               bool
 	}{
-		{protocol.ResultPRPart, "pr.json", "application/json", res.PR},
-		{protocol.ResultStatusPart, "status", "text/plain", res.Status},
-		{protocol.ResultCriteriaPart, "criteria.json", "application/json", res.Criteria},
+		{protocol.ResultPRPart, "pr.json", "application/json", res.PR, false},
+		{protocol.ResultStatusPart, "status", "text/plain", res.Status, false},
+		{protocol.ResultCriteriaPart, "criteria.json", "application/json", res.Criteria, false},
+		{protocol.ResultWIPPatchPart, "wip.patch", "text/x-diff", res.WIPPatch, true},
 	} {
-		if f.data == nil {
+		if f.data == nil || (f.skipEmpty && len(f.data) == 0) {
 			continue
 		}
 		w, err := part(f.name, f.file, f.contentType)
@@ -300,8 +360,8 @@ func (j *Job) PostUsage(ctx context.Context, u protocol.Usage) error {
 }
 
 // DialStdio opens the job's stdio stream: GET
-// /jobs/{job}/attempts/{attempt} with Upgrade: sortie-stdio/2, or
-// sortie-stdio/1 from a control plane that knows only that. A ws or
+// /jobs/{job}/attempts/{attempt} with Upgrade: sortie-stdio/3, falling
+// back cleanly on HTTP 426 to sortie-stdio/2 and sortie-stdio/1. A ws or
 // wss flow URL is dialled as http or https.
 func (j *Job) DialStdio(ctx context.Context) (*stdio.Conn, error) {
 	a := j.Flows[protocol.FlowStdio]

@@ -282,6 +282,10 @@ type Run struct {
 	// (agent-platform/forge-access): repositories and permissions by
 	// owner, never a token. Absent from a Sortie that sends none.
 	Forge *Forge `json:"forge,omitempty"`
+	// WIPExclude optionally lists additional path or glob patterns (beyond
+	// .git/, .sortie/, binaries, and standard build artifacts) to exclude
+	// from pre-teardown uncommitted WIP patch capture.
+	WIPExclude []string `json:"wip_exclude,omitempty"`
 }
 
 // SandboxTunnelMode values select how worker-daemon exposes per-job
@@ -543,6 +547,90 @@ type Report struct {
 	// StopCause, so the work it did is not mistaken for the named
 	// harness's.
 	FallbackHarness string `json:"fallback_harness,omitempty"`
+	// Workspace holds the final pre-teardown /workspace state snapshot when
+	// probed. Omitted when not probed; older control planes ignore it.
+	Workspace *WorkspaceState `json:"workspace,omitempty"`
+	// WIP holds pre-teardown uncommitted WIP patch capture and upload
+	// metadata when WIP preservation ran. Omitted when no WIP preservation
+	// was needed (clean working tree or clean normal completion).
+	WIP *WIPSummary `json:"wip,omitempty"`
+}
+
+// WorkspaceState is a lightweight, bounded snapshot of /workspace inside the
+// job's machine, returned in answer to a sortie-stdio/3 workspace probe
+// (W -> P frame) and summarized before teardown.
+type WorkspaceState struct {
+	// Branch is the job's issue branch name, when known.
+	Branch string `json:"branch,omitempty"`
+	// HeadSHA is the current commit SHA of the workspace HEAD, when known.
+	HeadSHA string `json:"head_sha,omitempty"`
+	// CommitsAhead is the number of commits reachable from HEAD beyond the
+	// seed tip.
+	CommitsAhead int `json:"commits_ahead"`
+	// RecentCommits holds bounded commit subjects for commits ahead of the
+	// seed tip (newest first, at most MaxWorkspaceProbeCommits).
+	RecentCommits []string `json:"recent_commits,omitempty"`
+	// DirtyFiles holds bounded paths of modified, staged, or deleted tracked
+	// files in /workspace (excluding .git/ and .sortie/, at most
+	// MaxWorkspaceProbeFiles).
+	DirtyFiles []string `json:"dirty_files,omitempty"`
+	// DirtyCount is the total number of dirty tracked files observed before
+	// bounding DirtyFiles.
+	DirtyCount int `json:"dirty_count"`
+	// UntrackedFiles holds bounded paths of untracked non-ignored files in
+	// /workspace (excluding .git/ and .sortie/, at most
+	// MaxWorkspaceProbeFiles).
+	UntrackedFiles []string `json:"untracked_files,omitempty"`
+	// UntrackedCount is the total number of untracked files observed before
+	// bounding UntrackedFiles.
+	UntrackedCount int `json:"untracked_count"`
+	// HasPR reports whether .sortie/pr.json exists and is a regular file.
+	HasPR bool `json:"has_pr"`
+	// HasCriteria reports whether .sortie/criteria.json exists and is a
+	// regular file.
+	HasCriteria bool `json:"has_criteria"`
+	// HasStatus reports whether .sortie/status exists and is a regular file.
+	HasStatus bool `json:"has_status"`
+	// ProbeError records a non-fatal error when probing /workspace failed
+	// partially or completely; empty on a clean probe.
+	ProbeError string `json:"probe_error,omitempty"`
+}
+
+// HasUncommittedWork reports whether /workspace contains any dirty tracked or
+// untracked files (excluding .git/ and .sortie/).
+func (w WorkspaceState) HasUncommittedWork() bool {
+	return w.DirtyCount > 0 || w.UntrackedCount > 0 || len(w.DirtyFiles) > 0 || len(w.UntrackedFiles) > 0
+}
+
+// WIPSummary describes a pre-teardown uncommitted WIP patch capture and upload.
+type WIPSummary struct {
+	// Captured reports whether a non-empty WIP patch was captured.
+	Captured bool `json:"captured"`
+	// Uploaded reports whether the WIP patch was accepted by the control
+	// plane in the result upload.
+	Uploaded bool `json:"uploaded"`
+	// Bytes is the byte size of the captured WIP patch.
+	Bytes int `json:"bytes,omitempty"`
+	// FilesIncluded is the number of files represented in the captured WIP
+	// patch.
+	FilesIncluded int `json:"files_included,omitempty"`
+	// Truncated reports whether the WIP patch hit MaxWIPPatchFile and omitted
+	// one or more files cleanly at file diff boundaries.
+	Truncated bool `json:"truncated,omitempty"`
+	// ExcludedCount is the number of dirty/untracked files excluded from the
+	// WIP patch (binaries, build artifacts, or configured exclusions).
+	ExcludedCount int `json:"excluded_count,omitempty"`
+	// ExcludedFiles holds a bounded sample of excluded file paths.
+	ExcludedFiles []string `json:"excluded_files,omitempty"`
+	// TruncatedFiles holds a bounded list of file paths omitted because
+	// including them would have exceeded MaxWIPPatchFile.
+	TruncatedFiles []string `json:"truncated_files,omitempty"`
+	// FallbackReason records why Uploaded is false when Captured is true
+	// (for example, "control_plane_rejected_wip_patch").
+	FallbackReason string `json:"fallback_reason,omitempty"`
+	// Error records a non-fatal capture failure when WIP preservation was
+	// attempted on a dirty workspace.
+	Error string `json:"error,omitempty"`
 }
 
 // Peak is the highest use of each axis an attempt made.
@@ -597,6 +685,21 @@ const (
 	ResultCriteriaPart = "criteria"
 	// MaxCriteriaFile bounds the criteria part.
 	MaxCriteriaFile = 64 << 10
+	// ResultWIPPatchPart holds a bounded git-apply-compatible unified diff
+	// of uncommitted modified and untracked workspace edits captured before
+	// machine teardown.
+	ResultWIPPatchPart = "wip_patch"
+	// MaxWIPPatchFile bounds the wip_patch part (2 MiB).
+	MaxWIPPatchFile = 2 << 20
+	// MaxWorkspaceProbeFiles bounds DirtyFiles and UntrackedFiles in a
+	// WorkspaceState probe response.
+	MaxWorkspaceProbeFiles = 64
+	// MaxWorkspaceProbeCommits bounds RecentCommits in a WorkspaceState probe
+	// response.
+	MaxWorkspaceProbeCommits = 16
+	// MaxWorkspaceProbeSubjectLen bounds each commit subject in
+	// RecentCommits.
+	MaxWorkspaceProbeSubjectLen = 200
 )
 
 // Usage is the body the daemon posts on the usage flow: the attempt's

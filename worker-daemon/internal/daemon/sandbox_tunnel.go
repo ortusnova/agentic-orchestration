@@ -683,10 +683,11 @@ func buildClusterEndpointURL(explicitURL, advertiseHost, boundAddr string) (stri
 
 // runSandboxTunnelAgent serves per-job sandboxmcp over an outbound Pomerium
 // mTLS reverse tunnel (or cluster-internal gVisor HTTP registration) while
-// maintaining the worker's sortie-stdio/2 stream for S/F snapshots, C
-// completion, immediate teardown on cancel/409/410, restart re-establishment,
-// and transparent in-sandbox fallback when ACP input arrives on stdio.
-func (j *job) runSandboxTunnelAgent(ctx context.Context, m machine.Machine, conn *stdio.Conn, reconnecting bool) (int, bool, error) {
+// maintaining the worker's sortie-stdio/3 stream for S/F snapshots, W/P
+// workspace probes, C completion, immediate teardown on cancel/409/410,
+// restart re-establishment, and transparent in-sandbox fallback when ACP
+// input arrives on stdio.
+func (j *job) runSandboxTunnelAgent(ctx context.Context, m machine.Machine, s seed, conn *stdio.Conn, reconnecting bool) (int, bool, error) {
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
 	defer func() { _ = conn.Close() }()
@@ -738,6 +739,12 @@ func (j *job) runSandboxTunnelAgent(ctx context.Context, m machine.Machine, conn
 					_ = conn.WriteFrame(stdio.SortieFiles, j.sortieFiles(runCtx, m))
 				})
 			}
+		case typ == stdio.WorkspaceProbeRequest:
+			if conn.WorkspaceProbe() {
+				filesWG.Go(func() {
+					_ = conn.WriteFrame(stdio.WorkspaceProbe, j.workspaceProbeJSON(runCtx, m, s))
+				})
+			}
 		case typ == stdio.StdinClosed:
 			filesWG.Wait()
 			exp.Close()
@@ -759,7 +766,7 @@ func (j *job) runSandboxTunnelAgent(ctx context.Context, m machine.Machine, conn
 			// same /workspace.
 			exp.Close()
 			filesWG.Wait()
-			return j.runSandboxTunnelFallback(ctx, m, conn, payload)
+			return j.runSandboxTunnelFallback(ctx, m, s, conn, payload)
 		default:
 			exp.Close()
 			filesWG.Wait()
@@ -775,7 +782,7 @@ func (j *job) runSandboxTunnelAgent(ctx context.Context, m machine.Machine, conn
 // runSandboxTunnelFallback launches the in-sandbox fallback agent (such as
 // opencode via WORKER_LLM_URL) in the same seeded /workspace after the tunnel
 // and single-use sandbox_token have already been purged.
-func (j *job) runSandboxTunnelFallback(ctx context.Context, m machine.Machine, conn *stdio.Conn, initial []byte) (int, bool, error) {
+func (j *job) runSandboxTunnelFallback(ctx context.Context, m machine.Machine, s seed, conn *stdio.Conn, initial []byte) (int, bool, error) {
 	run := j.offer.Run
 	if run.Command == "" {
 		if ctx.Err() == nil {
@@ -805,7 +812,13 @@ func (j *job) runSandboxTunnelFallback(ctx context.Context, m machine.Machine, c
 			_ = stdinW.Close()
 			return
 		}
-		closed, perr := pumpStdinTracked(conn, stdinW, &filesWG, func() []byte { return j.sortieFiles(agentCtx, m) })
+		closed, perr := pumpStdin(
+			conn,
+			stdinW,
+			&filesWG,
+			func() []byte { return j.sortieFiles(agentCtx, m) },
+			func() []byte { return j.workspaceProbeJSON(agentCtx, m, s) },
+		)
 		if !closed {
 			broken.Store(true)
 			stopAgent()
@@ -851,28 +864,6 @@ func (j *job) runSandboxTunnelFallback(ctx context.Context, m machine.Machine, c
 	_ = conn.Close()
 	<-pumpDone
 	return code, false, err
-}
-
-func pumpStdinTracked(c *stdio.Conn, w *io.PipeWriter, filesWG *sync.WaitGroup, files func() []byte) (bool, error) {
-	for {
-		typ, payload, err := c.ReadFrame()
-		switch {
-		case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed):
-			return false, nil
-		case err != nil:
-			return false, err
-		case typ == stdio.StdinClosed:
-			return true, nil
-		case typ == stdio.SortieFilesRequest && c.Files():
-			filesWG.Go(func() { _ = c.WriteFrame(stdio.SortieFiles, files()) })
-			continue
-		case typ != stdio.Stdin:
-			return true, fmt.Errorf("unexpected stdio frame type %q from the control plane", typ)
-		}
-		if _, err := w.Write(payload); err != nil {
-			return true, nil
-		}
-	}
 }
 
 func (j *job) writeTunnelExit(c *stdio.Conn, code int) {

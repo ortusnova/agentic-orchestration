@@ -106,10 +106,7 @@ func carry(ctx context.Context, j *flows.Job) error {
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	proto := stdio.Protocol
-	if c.Files() {
-		proto = stdio.ProtocolFiles
-	}
+	proto := c.Protocol()
 	out := bufio.NewWriter(os.Stdout)
 	if _, err := fmt.Fprintln(out, proto); err != nil {
 		return err

@@ -85,6 +85,11 @@ type job struct {
 	yieldReason       string
 	resumeSnapshotRef string
 	yieldDone         chan struct{}
+
+	// Pre-teardown workspace probe and WIP preservation summary, attached to
+	// protocol.Report when populated.
+	finalWorkspace *protocol.WorkspaceState
+	finalWIP       *protocol.WIPSummary
 }
 
 func (j *job) id() string   { return j.offer.Job.ID }
@@ -194,6 +199,19 @@ func (j *job) yieldState() (bool, string, string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.yielding, j.yieldReason, j.resumeSnapshotRef
+}
+
+func (j *job) setFinalWorkspaceAndWIP(ws *protocol.WorkspaceState, wip *protocol.WIPSummary) {
+	j.mu.Lock()
+	j.finalWorkspace = ws
+	j.finalWIP = wip
+	j.mu.Unlock()
+}
+
+func (j *job) getFinalWorkspaceAndWIP() (*protocol.WorkspaceState, *protocol.WIPSummary) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.finalWorkspace, j.finalWIP
 }
 
 func nonNegFinite(v float64) float64 {
@@ -424,6 +442,10 @@ func (j *job) finish(work func(dir string) (string, string)) {
 	if j.stopCause != "" || j.fallbackHarness != "" {
 		rep.StopCause = j.stopCause
 		rep.FallbackHarness = j.fallbackHarness
+	}
+	if ws, wip := j.getFinalWorkspaceAndWIP(); ws != nil || wip != nil {
+		rep.Workspace = ws
+		rep.WIP = wip
 	}
 	j.d.report(j.log, j.id(), j.attempt(), rep)
 }
@@ -769,9 +791,18 @@ func (j *job) execute(dir string) (string, string) {
 // starts, as after a break.
 func (j *job) agentAndResult(m machine.Machine, share string, seed seed, adopted bool) (string, string) {
 	ctx := j.ctx
-	code, runErr := j.runAgent(ctx, m, adopted)
+	code, runErr := j.runAgent(ctx, m, seed, adopted)
 	if ctx.Err() != nil {
 		return failed("%v", context.Cause(ctx))
+	}
+	if errors.Is(runErr, errJobTimeout) {
+		// On stall/turn timeout, j.ctx and lease heartbeats stay alive while
+		// the machine is still running so we can probe /workspace and preserve
+		// uncommitted WIP edits before stopping and tearing down the machine.
+		j.preserveWIPOnTimeout(ctx, m, share, seed)
+		j.cancel(runErr)
+		j.stopMachine()
+		return failed("%v", runErr)
 	}
 	if errors.Is(runErr, errStdioNotServed) {
 		// The attempt is not open on the control plane: it would take
@@ -782,7 +813,7 @@ func (j *job) agentAndResult(m machine.Machine, share string, seed seed, adopted
 	// result it finishes the attempt, and a later report could find the
 	// attempt's flows closed. The result goes before the report.
 	j.reportUsage(ctx, m)
-	exportNote, exportErr := j.returnResult(ctx, m, share, seed)
+	exportNote, exportErr := j.returnResult(ctx, m, share, seed, code, runErr)
 	switch {
 	case runErr != nil:
 		return failed("agent: %v", runErr)
@@ -1008,7 +1039,7 @@ func (j *job) setup(ctx context.Context, m machine.Machine, script string) error
 // until the control plane serves it, for at most a lease, and starts the
 // agent again in the same workspace, where the restarted control plane
 // resumes the agent's session.
-func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (int, error) {
+func (j *job) runAgent(ctx context.Context, m machine.Machine, s seed, adopted bool) (int, error) {
 	if j.offer.Run.Command == "" && !j.wantsSandboxTunnel() {
 		return -1, errors.New("the run names no command")
 	}
@@ -1024,7 +1055,7 @@ func (j *job) runAgent(ctx context.Context, m machine.Machine, adopted bool) (in
 	}
 	reconnecting := adopted
 	for {
-		code, broken, err := j.runAgentOnce(ctx, m, conn, reconnecting)
+		code, broken, err := j.runAgentOnce(ctx, m, s, conn, reconnecting)
 		if !broken || ctx.Err() != nil {
 			return code, err
 		}
@@ -1134,20 +1165,22 @@ func (j *job) tries(ctx context.Context, what string, bounded bool, try func() (
 
 // runAgentOnce runs the agent over conn, and reports whether the stream
 // broke before the control plane closed the agent's input.
-func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.Conn, reconnecting bool) (int, bool, error) {
+func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, s seed, conn *stdio.Conn, reconnecting bool) (int, bool, error) {
 	run := j.offer.Run
 	if j.wantsSandboxTunnel() {
-		return j.runSandboxTunnelAgent(ctx, m, conn, reconnecting)
+		return j.runSandboxTunnelAgent(ctx, m, s, conn, reconnecting)
 	}
 	stdin, stdinW := io.Pipe()
+	agentCtx, stopAgent := context.WithCancelCause(ctx)
+	var probeWG sync.WaitGroup
 	stdinDone := make(chan struct{})
 	defer func() {
+		stopAgent(nil)
 		_ = stdin.Close()
 		_ = conn.Close()
 		<-stdinDone
+		probeWG.Wait()
 	}()
-	agentCtx, stopAgent := context.WithCancel(ctx)
-	defer stopAgent()
 	var markActivity func()
 	if run.StallTimeoutMS > 0 {
 		stallTimeout := time.Duration(run.StallTimeoutMS) * time.Millisecond
@@ -1160,7 +1193,7 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 		}
 		watchdogDone := make(chan struct{})
 		defer func() {
-			stopAgent()
+			stopAgent(nil)
 			<-watchdogDone
 		}()
 		go func() {
@@ -1180,10 +1213,9 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 					}
 					timer.Reset(stallTimeout)
 				case <-timer.C:
-					j.log.Warn("agent stalled past stall_timeout_ms: stopping the machine",
+					j.log.Warn("agent stalled past stall_timeout_ms: stopping agent before pre-teardown capture",
 						slog.Int("stall_timeout_ms", run.StallTimeoutMS))
-					j.cancel(fmt.Errorf("%w: no agent output for %s", errJobTimeout, stallTimeout))
-					j.stopMachine()
+					stopAgent(fmt.Errorf("%w: no agent output for %s", errJobTimeout, stallTimeout))
 					return
 				}
 			}
@@ -1192,10 +1224,16 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 	var broken atomic.Bool
 	go func() {
 		defer close(stdinDone)
-		closed, err := pumpStdin(conn, stdinW, func() []byte { return j.sortieFiles(ctx, m) })
+		closed, err := pumpStdin(
+			conn,
+			stdinW,
+			&probeWG,
+			func() []byte { return j.sortieFiles(agentCtx, m) },
+			func() []byte { return j.workspaceProbeJSON(agentCtx, m, s) },
+		)
 		if !closed {
 			broken.Store(true)
-			stopAgent()
+			stopAgent(nil)
 		}
 		if err != nil {
 			stdinW.CloseWithError(err)
@@ -1223,6 +1261,9 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, conn *stdio.C
 		Stderr: execStderr,
 	})
 	_ = stdin.Close()
+	if errors.Is(context.Cause(agentCtx), errJobTimeout) {
+		return -1, false, context.Cause(agentCtx)
+	}
 	if broken.Load() {
 		return -1, true, nil
 	}
@@ -1269,9 +1310,17 @@ func (a activityReader) Read(p []byte) (int, error) {
 // until C, the stream's end, or a frame the control plane does not send,
 // and reports whether the input closed: C, or an agent that stopped
 // reading. A stream that ends without C is broken; the caller closes w.
-// On sortie-stdio/2 it answers each S frame with files, as an F frame,
-// without holding up the input.
-func pumpStdin(c *stdio.Conn, w *io.PipeWriter, files func() []byte) (bool, error) {
+// On sortie-stdio/2+ it answers each S frame with files, as an F frame,
+// without holding up the input. On sortie-stdio/3 it answers each W
+// frame with workspace state, as a P frame, without holding up the input.
+func pumpStdin(c *stdio.Conn, w *io.PipeWriter, wg *sync.WaitGroup, files, workspace func() []byte) (bool, error) {
+	launch := func(fn func()) {
+		if wg != nil {
+			wg.Go(fn)
+			return
+		}
+		go fn()
+	}
 	for {
 		typ, payload, err := c.ReadFrame()
 		switch {
@@ -1282,7 +1331,14 @@ func pumpStdin(c *stdio.Conn, w *io.PipeWriter, files func() []byte) (bool, erro
 		case typ == stdio.StdinClosed:
 			return true, nil
 		case typ == stdio.SortieFilesRequest && c.Files():
-			go func() { _ = c.WriteFrame(stdio.SortieFiles, files()) }()
+			if files != nil {
+				launch(func() { _ = c.WriteFrame(stdio.SortieFiles, files()) })
+			}
+			continue
+		case typ == stdio.WorkspaceProbeRequest && c.WorkspaceProbe():
+			if workspace != nil {
+				launch(func() { _ = c.WriteFrame(stdio.WorkspaceProbe, workspace()) })
+			}
 			continue
 		case typ != stdio.Stdin:
 			return true, fmt.Errorf("unexpected stdio frame type %q from the control plane", typ)
@@ -1306,22 +1362,15 @@ func (l lenient) Write(p []byte) (int, error) {
 // suggestion, status and criteria verdict are returned beside the bundle.
 const guestSortieDir = machine.GuestWorkspace + "/.sortie/"
 
-// returnResult returns the issue branch on the bundles flow: a bundle of
-// refs/heads/<branch> that leaves out the seed's commits (a branch with
-// nothing new is bundled as its tip alone), and the agent's
-// .sortie/pr.json, .sortie/status and .sortie/criteria.json beside it
-// when there are. The bundle part is left
-// out when the machine has no issue branch.
-func (j *job) returnResult(ctx context.Context, m machine.Machine, share string, s seed) (string, error) {
+// exportBundleAndSortieFiles exports the issue branch bundle (if present) and
+// reads .sortie/{pr.json,status,criteria.json} from the running machine.
+func (j *job) exportBundleAndSortieFiles(ctx context.Context, m machine.Machine, share string, s seed) (res flows.Result, bundlePath, note string, hasNewCommits bool, err error) {
 	ws := machine.GuestWorkspace
-	var res flows.Result
-	bundle := ""
-	note := ""
 	var out bytes.Buffer
 	code, err := m.Exec(ctx, machine.Exec{Argv: []string{"git", "-C", ws, "rev-parse", "-q", "--verify", "refs/heads/" + s.Branch + "^{commit}"},
 		Stdout: &out, Stderr: io.Discard})
 	if err != nil {
-		return "", fmt.Errorf("git: %w", err)
+		return flows.Result{}, "", "", false, fmt.Errorf("git: %w", err)
 	}
 	tip := strings.TrimSpace(out.String())
 	switch {
@@ -1331,10 +1380,11 @@ func (j *job) returnResult(ctx context.Context, m machine.Machine, share string,
 	default:
 		exclude := s.Tips
 		note = "returned the new commits of " + s.Branch
+		hasNewCommits = tip != s.Tip
 		if tip == s.Tip {
 			parents, err := j.guest(ctx, m, "git", "-C", ws, "rev-parse", tip+"^@")
 			if err != nil {
-				return "", err
+				return flows.Result{}, "", "", false, err
 			}
 			exclude = strings.Fields(parents)
 			note = "no new commits on " + s.Branch + "; returned its tip"
@@ -1344,26 +1394,69 @@ func (j *job) returnResult(ctx context.Context, m machine.Machine, share string,
 			argv = append(append(argv, "--not"), exclude...)
 		}
 		if _, err := j.guest(ctx, m, argv...); err != nil {
-			return "", err
+			return flows.Result{}, "", "", false, err
 		}
 		if syncer, ok := m.(shareFromGuestSyncer); ok {
 			if err := syncer.SyncShareFromGuest(ctx, "result.bundle"); err != nil {
-				return "", err
+				return flows.Result{}, "", "", false, err
 			}
 		}
-		bundle = filepath.Join(share, "result.bundle")
+		bundlePath = filepath.Join(share, "result.bundle")
 	}
 	pr, err := j.readSortieFile(ctx, m, "pr.json", protocol.MaxPRFile)
 	if err != nil {
-		return "", err
+		return flows.Result{}, "", "", false, err
 	}
 	res.PR = pr
 	if res.Status, err = j.readSortieFile(ctx, m, "status", protocol.MaxStatusFile); err != nil {
-		return "", err
+		return flows.Result{}, "", "", false, err
 	}
 	if res.Criteria, err = j.readSortieFile(ctx, m, "criteria.json", protocol.MaxCriteriaFile); err != nil {
+		return flows.Result{}, "", "", false, err
+	}
+	return res, bundlePath, note, hasNewCommits, nil
+}
+
+// returnResult returns the issue branch on the bundles flow: a bundle of
+// refs/heads/<branch> that leaves out the seed's commits (a branch with
+// nothing new is bundled as its tip alone), and the agent's
+// .sortie/pr.json, .sortie/status and .sortie/criteria.json beside it
+// when there are. When the job exited without a clean normal completion
+// (new commits + .sortie/pr.json + status 0), it probes /workspace and
+// preserves any uncommitted modified/untracked files as a bounded WIP patch
+// part (wip_patch) before teardown.
+func (j *job) returnResult(ctx context.Context, m machine.Machine, share string, s seed, exitCode int, runErr error) (string, error) {
+	res, bundle, note, hasNewCommits, err := j.exportBundleAndSortieFiles(ctx, m, share, s)
+	if err != nil {
 		return "", err
 	}
+	pr := res.PR
+
+	var wsSnap *protocol.WorkspaceState
+	var wipSnap *protocol.WIPSummary
+	cleanNormalSuccess := exitCode == 0 && runErr == nil && hasNewCommits && pr != nil
+	if !cleanNormalSuccess {
+		wsState, candidates := probeWorkspaceDetail(ctx, m, s)
+		wsCopy := wsState
+		wsSnap = &wsCopy
+		switch {
+		case wsState.ProbeError != "":
+			j.log.Warn("pre-teardown workspace probe failed", slog.String("error", wsState.ProbeError))
+		case wsState.HasUncommittedWork():
+			patch, wipSum, wipErr := captureWIPPatch(ctx, m, candidates, protocol.MaxWIPPatchFile, configuredWIPExcludes(j.offer.Run))
+			if wipErr != nil {
+				j.log.Warn("pre-teardown wip patch capture failed", slog.String("error", wipErr.Error()))
+				wipSum.Error = wipErr.Error()
+			}
+			if len(patch) > 0 {
+				res.WIPPatch = patch
+			}
+			wipCopy := wipSum
+			wipSnap = &wipCopy
+		}
+	}
+
+	var uploadOutcome flows.UploadOutcome
 	// A control plane that restarts takes the result once it is back.
 	if err := j.retry(ctx, "result", func() (bool, error) {
 		res.Bundle = nil
@@ -1375,19 +1468,102 @@ func (j *job) returnResult(ctx context.Context, m machine.Machine, share string,
 			defer func() { _ = f.Close() }()
 			res.Bundle = f
 		}
-		err := j.flows.UploadResult(ctx, res)
-		return retryableFlow(err), err
+		var uerr error
+		uploadOutcome, uerr = j.flows.UploadResultWithOutcome(ctx, res)
+		return retryableFlow(uerr), uerr
 	}); err != nil {
+		if wsSnap != nil || wipSnap != nil {
+			j.setFinalWorkspaceAndWIP(wsSnap, wipSnap)
+		}
 		return "", err
 	}
+	if wipSnap != nil {
+		wipSnap.Uploaded = uploadOutcome.WIPPatchUploaded
+		if uploadOutcome.WIPPatchFallback {
+			wipSnap.FallbackReason = "control_plane_rejected_wip_patch"
+			j.log.Warn("control plane rejected wip_patch with HTTP 400; uploaded result without wip_patch")
+		}
+	}
+	if wsSnap != nil || wipSnap != nil {
+		j.setFinalWorkspaceAndWIP(wsSnap, wipSnap)
+	}
 	j.log.Info("result returned", slog.String("branch", s.Branch), slog.Bool("bundle", bundle != ""), slog.Bool("pr", pr != nil),
-		slog.Bool("status", res.Status != nil), slog.Bool("criteria", res.Criteria != nil))
+		slog.Bool("status", res.Status != nil), slog.Bool("criteria", res.Criteria != nil), slog.Bool("wip_patch", uploadOutcome.WIPPatchUploaded))
 	for name, data := range map[string][]byte{"pr.json": pr, "status": res.Status, "criteria.json": res.Criteria} {
 		if data != nil {
 			note += ", with .sortie/" + name
 		}
 	}
+	if uploadOutcome.WIPPatchUploaded {
+		note += ", with wip_patch"
+	}
 	return note, nil
+}
+
+// preserveWIPOnTimeout runs a bounded pre-teardown /workspace probe and
+// captures/uploads a WIP patch before stopping and tearing down the machine
+// when a job timed out (errJobTimeout). Failures are logged and never block
+// machine teardown.
+func (j *job) preserveWIPOnTimeout(ctx context.Context, m machine.Machine, share string, s seed) {
+	pctx, cancel := context.WithTimeout(ctx, wipCaptureTimeout)
+	defer cancel()
+
+	wsState, candidates := probeWorkspaceDetail(pctx, m, s)
+	wsCopy := wsState
+	if wsState.ProbeError != "" {
+		j.log.Warn("pre-teardown workspace probe on timeout failed", slog.String("error", wsState.ProbeError))
+		j.setFinalWorkspaceAndWIP(&wsCopy, nil)
+		return
+	}
+	if !wsState.HasUncommittedWork() {
+		j.setFinalWorkspaceAndWIP(&wsCopy, nil)
+		return
+	}
+
+	patch, wipSum, wipErr := captureWIPPatch(pctx, m, candidates, protocol.MaxWIPPatchFile, configuredWIPExcludes(j.offer.Run))
+	if wipErr != nil {
+		j.log.Warn("pre-teardown wip patch capture on timeout failed", slog.String("error", wipErr.Error()))
+		wipSum.Error = wipErr.Error()
+	}
+	if len(patch) == 0 {
+		wipCopy := wipSum
+		j.setFinalWorkspaceAndWIP(&wsCopy, &wipCopy)
+		return
+	}
+
+	res, bundle, _, _, exportErr := j.exportBundleAndSortieFiles(pctx, m, share, s)
+	if exportErr != nil {
+		j.log.Warn("pre-teardown bundle export on timeout failed; uploading wip_patch alone", slog.String("error", exportErr.Error()))
+		res = flows.Result{}
+		bundle = ""
+	}
+	res.WIPPatch = patch
+	if bundle != "" {
+		f, err := os.Open(bundle) // #nosec G304 -- the job's own directory
+		if err == nil {
+			defer func() { _ = f.Close() }()
+			res.Bundle = f
+		}
+	}
+	outcome, uerr := j.flows.UploadResultWithOutcome(pctx, res)
+	if uerr != nil {
+		j.log.Warn("pre-teardown wip result upload on timeout failed", slog.String("error", uerr.Error()))
+		if wipSum.Error == "" {
+			wipSum.Error = uerr.Error()
+		}
+	} else {
+		wipSum.Uploaded = outcome.WIPPatchUploaded
+		if outcome.WIPPatchFallback {
+			wipSum.FallbackReason = "control_plane_rejected_wip_patch"
+			j.log.Warn("control plane rejected wip_patch with HTTP 400 on timeout; uploaded result without wip_patch")
+		} else {
+			j.log.Info("preserved uncommitted wip patch before timeout teardown",
+				slog.Int("wip_bytes", wipSum.Bytes), slog.Int("files_included", wipSum.FilesIncluded),
+				slog.Bool("truncated", wipSum.Truncated))
+		}
+	}
+	wipCopy := wipSum
+	j.setFinalWorkspaceAndWIP(&wsCopy, &wipCopy)
 }
 
 // sortieFiles is the answer to sortie-stdio/2's S frame: the agent's
