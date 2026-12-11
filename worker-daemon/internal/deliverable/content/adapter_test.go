@@ -835,6 +835,22 @@ func TestMultiFileArtifactBundleAndCorruptionDetection(t *testing.T) {
 	if _, err := VerifyArtifactBundle(bundleDir); !errors.Is(err, ErrBundleCorrupt) {
 		t.Fatalf("extra bundle file err = %v, want ErrBundleCorrupt", err)
 	}
+
+	// Duplicate entries in manifest.json must not mask an extra untracked file.
+	dupManifest := manifest
+	dupManifest.Files = append(slices.Clone(manifest.Files), manifest.Files[0])
+	dupManifest.DraftSHA256 = computeDigestFromEntries(dupManifest.Files)
+	dupManifest.Approval.DraftSHA256 = dupManifest.DraftSHA256
+	dupBytes, err := json.MarshalIndent(dupManifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, manifestFileName), dupBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyArtifactBundle(bundleDir); !errors.Is(err, ErrBundleCorrupt) {
+		t.Fatalf("duplicate manifest entry err = %v, want ErrBundleCorrupt", err)
+	}
 }
 
 func TestSpecValidationAndPathContainment(t *testing.T) {

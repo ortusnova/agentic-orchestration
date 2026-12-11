@@ -333,12 +333,17 @@ func VerifyArtifactBundle(bundleDir string) (BundleManifest, error) {
 		actualSet[p] = struct{}{}
 	}
 
+	seenManifest := make(map[string]struct{}, len(manifest.Files))
 	verifiedEntries := make([]ManifestFileEntry, 0, len(manifest.Files))
 	for _, entry := range manifest.Files {
 		cleanPath, err := validateDraftPath(entry.Path)
 		if err != nil {
 			return BundleManifest{}, fmt.Errorf("%w: invalid manifest file path %q: %w", ErrBundleCorrupt, entry.Path, err)
 		}
+		if _, dup := seenManifest[cleanPath]; dup {
+			return BundleManifest{}, fmt.Errorf("%w: manifest lists duplicate file path %q", ErrBundleCorrupt, cleanPath)
+		}
+		seenManifest[cleanPath] = struct{}{}
 		if _, ok := actualSet[cleanPath]; !ok {
 			return BundleManifest{}, fmt.Errorf("%w: bundle is missing file %q", ErrBundleCorrupt, cleanPath)
 		}
