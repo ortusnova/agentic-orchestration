@@ -280,6 +280,18 @@ func TestReleaseStewardWorkflowRunsOnHatchetWorkerEndToEnd(t *testing.T) {
 	}
 	engine.mu.Unlock()
 
+	cronCfg := wfCfg
+	cronCfg.CronTrigger = "*/15 * * * *"
+	cronDef, err := WorkflowDefinition(cronCfg)
+	if err != nil {
+		t.Fatalf("WorkflowDefinition with CronTrigger: %v", err)
+	}
+	var cronInput map[string]string
+	if err := json.Unmarshal([]byte(cronDef.GetCronInput()), &cronInput); err != nil || cronInput["deploy_env"] != "prod" || cronInput["target_environment"] != wfCfg.TargetEnvironment || cronInput["trigger"] != "schedule" {
+		t.Fatalf("release-steward cron_input = %q (%v)", cronDef.GetCronInput(), err)
+	}
+	cronPayload := `{"input":` + cronDef.GetCronInput() + `,"parents":{}}`
+
 	// Defense-in-depth: a dev step sent to a prod worker is refused without running.
 	engine.queue <- &dispatcher.AssignedAction{
 		ActionType:        dispatcher.ActionType_START_STEP_RUN,
@@ -417,6 +429,18 @@ func TestReleaseStewardWorkflowRunsOnHatchetWorkerEndToEnd(t *testing.T) {
 	if len(soakOut.RestoredPins) != 1 || soakOut.RestoredPins[0].Digest != digestAPIOld {
 		t.Fatalf("expected restored prior digest %s, got %+v", digestAPIOld, soakOut.RestoredPins)
 	}
+
+	// Step 5: cron-triggered V1StepRunData carrying CronInput passes deploy_env verification cleanly.
+	engine.queue <- &dispatcher.AssignedAction{
+		ActionType:        dispatcher.ActionType_START_STEP_RUN,
+		ActionId:          ActionName(StepCollectAndVerify),
+		TaskRunExternalId: "run-cron-sweep",
+		WorkflowRunId:     "wf-cron-sweep",
+		ActionPayload:     cronPayload,
+	}
+	waitCond(t, "cron sweep collect_and_verify", func() bool {
+		return len(engine.events(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 5
+	})
 
 	// Verify LoadConfigFile rejects relative paths and reads absolute paths.
 	if _, err := LoadConfigFile("relative.json"); err == nil {
