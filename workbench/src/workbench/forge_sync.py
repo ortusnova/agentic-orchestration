@@ -24,6 +24,7 @@ import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import httpx
@@ -182,6 +183,36 @@ def _pr_timestamp(pr: dict[str, Any]) -> str:
     return ""
 
 
+def _ts_order_key(ts: str) -> tuple[int, float, str]:
+    """Return a UTC-normalized sort/comparison key for RFC3339/ISO-8601 timestamps."""
+    text = ts.strip()
+    if not text:
+        return (0, 0.0, "")
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (1, dt.timestamp(), text)
+    except ValueError:
+        return (0, 0.0, text)
+
+
+def _ts_compare(left: str, right: str) -> int:
+    """Compare two timestamps: -1 if left < right, 0 if equal, 1 if left > right."""
+    lk, rk = _ts_order_key(left), _ts_order_key(right)
+    if lk[0] == 1 and rk[0] == 1:
+        if lk[1] < rk[1]:
+            return -1
+        if lk[1] > rk[1]:
+            return 1
+        return 0
+    if left < right:
+        return -1
+    if left > right:
+        return 1
+    return 0
+
+
 @dataclass
 class IncrementalGitHub(GitHub):
     """GitHub forge client with cursor-aware incremental closed-PR pagination."""
@@ -212,7 +243,7 @@ class IncrementalGitHub(GitHub):
                 reached_cursor = False
                 for p in items:
                     ts = _pr_timestamp(p)
-                    if since and ts and ts < since:
+                    if since and ts and _ts_compare(ts, since) < 0:
                         reached_cursor = True
                         break
                     out.append(p)
@@ -256,7 +287,7 @@ class IncrementalForgejo(Forgejo):
                 reached_cursor = False
                 for p in items:
                     ts = _pr_timestamp(p)
-                    if since and ts and ts < since:
+                    if since and ts and _ts_compare(ts, since) < 0:
                         reached_cursor = True
                         break
                     out.append(p)
@@ -423,13 +454,18 @@ class ForgeSyncService:
 
         commit_msg = ""
         sha = str(pr.get("merge_commit_sha") or "").strip()
-        if sha and not _inline_merge_commit_message(pr) and self._forge is not None:
-            reader = getattr(self._forge, "commit_message", None)
-            if callable(reader):
-                try:
+        can_read_commit = (
+            self._forge is not None
+            or bool(self.config.forge_url or self.config.forge_token or self.config.github_token)
+        )
+        if sha and not _inline_merge_commit_message(pr) and can_read_commit:
+            try:
+                _kind, forge_client = self._get_forge()
+                reader = getattr(forge_client, "commit_message", None)
+                if callable(reader):
                     commit_msg = reader(repository, sha) or ""
-                except ForgeError as exc:
-                    log.warning("could not fetch merge commit %s@%s during webhook: %s", repository, sha, exc)
+            except ForgeError as exc:
+                log.warning("could not fetch merge commit %s@%s during webhook: %s", repository, sha, exc)
 
         attributions = extract_pr_story_attributions(
             pr,
@@ -467,11 +503,13 @@ class ForgeSyncService:
             if created:
                 created_keys.add(plan_key)
 
+        # Record webhook activity in forge_sync_state WITHOUT advancing the
+        # incremental poll cursor (cursor_updated_at / last_pr_number): a single
+        # webhook does not prove earlier PRs were delivered, so poll recovery
+        # must still scan down to its own cursor to catch missed webhooks.
         self.store.update_sync_state(
             forge_kind,
             repository,
-            cursor_updated_at=_pr_timestamp(pr),
-            last_pr_number=pr_number,
             last_delivery_id=delivery_id,
             last_webhook_at=now,
             synced_delta=len(created_keys),
@@ -531,18 +569,20 @@ class ForgeSyncService:
                 continue
             ts = _pr_timestamp(pr)
             if cursor_ts:
-                if ts and ts < cursor_ts:
-                    continue
-                if ts == cursor_ts and num <= last_pr:
-                    continue
-                if not ts and num <= last_pr:
+                if ts:
+                    cmp = _ts_compare(ts, cursor_ts)
+                    if cmp < 0:
+                        continue
+                    if cmp == 0 and num <= last_pr:
+                        continue
+                elif num <= last_pr:
                     continue
             elif last_pr and not ts and num <= last_pr:
                 continue
             candidates.append((ts, num, pr))
 
         # Process oldest-to-newest so partial failures never skip earlier PRs.
-        candidates.sort(key=lambda item: (item[0], item[1]))
+        candidates.sort(key=lambda item: (_ts_order_key(item[0]), item[1]))
 
         delivered_by_map = self._delivered_by_provider()
         commit_reader = getattr(client, "commit_message", None)
@@ -603,9 +643,13 @@ class ForgeSyncService:
                 if created:
                     created_keys.add(plan_key)
 
-            if ts and (not max_ts or ts > max_ts):
-                max_ts = ts
-            if num > max_pr:
+            if ts:
+                if not max_ts or _ts_compare(ts, max_ts) > 0:
+                    max_ts = ts
+                    max_pr = num
+                elif _ts_compare(ts, max_ts) == 0 and num > max_pr:
+                    max_pr = num
+            elif not max_ts and num > max_pr:
                 max_pr = num
 
         sync_state = self.store.update_sync_state(

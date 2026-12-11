@@ -90,6 +90,7 @@ def _aggregate_backlogs(backlogs: dict[str, dict[str, Any]]) -> dict[str, Any]:
     done_active: list[dict[str, Any]] = []
     unlinked: list[str] = []
     drift_present = False
+    drift_has_error = False
     deliveries_recorded: list[str] = []
 
     ordered = [backlogs[slug] for slug in sorted(backlogs)]
@@ -105,6 +106,8 @@ def _aggregate_backlogs(backlogs: dict[str, dict[str, Any]]) -> dict[str, Any]:
         gd = doc.get("goals_drift") or {}
         if gd.get("present"):
             drift_present = True
+            if gd.get("error"):
+                drift_has_error = True
             missing_linked += [{**x, "project": slug} for x in gd.get("missing_linked_changes") or []]
             done_active += [{**x, "project": slug} for x in gd.get("done_goal_active_changes") or []]
             unlinked += [f"{slug}:{c}" for c in gd.get("unlinked_changes") or []]
@@ -125,7 +128,7 @@ def _aggregate_backlogs(backlogs: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "goals_drift": {
             "present": drift_present,
             "path": None,
-            "has_drift": bool(missing_linked or done_active or unlinked),
+            "has_drift": bool(drift_has_error or missing_linked or done_active or unlinked),
             "missing_linked_changes": missing_linked,
             "done_goal_active_changes": done_active,
             "unlinked_changes": unlinked,

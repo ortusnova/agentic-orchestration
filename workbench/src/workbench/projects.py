@@ -71,10 +71,23 @@ class SignedFacts:
             except Exception:
                 log.exception("could not read delivered plan keys from execution store")
 
+        def _declared_delivered() -> set[str]:
+            try:
+                loaded = load_store(self.store)
+            except Exception:
+                return set()
+            return {
+                f"{change}/{d['id']}"
+                for change, bd in loaded.breakdowns.items()
+                for d in bd.doc["deliverables"]
+                if d.get("delivered_by")
+            }
+
         if not (self.config.plan_repositories or self.config.plan_default_repository):
             self.error = "no WORKBENCH_PLAN_REPOSITORIES: which stories started and were delivered is unknown"
             if cnpg_delivered:
-                merged = Facts(started=frozenset(cnpg_delivered), delivered=frozenset(cnpg_delivered))
+                delivered = frozenset(cnpg_delivered | _declared_delivered())
+                merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
                 self.last_facts = merged
                 return merged
             self.last_facts = None
@@ -91,7 +104,8 @@ class SignedFacts:
                 self._facts = None
         if self._facts is None:
             if cnpg_delivered:
-                merged = Facts(started=frozenset(cnpg_delivered), delivered=frozenset(cnpg_delivered))
+                delivered = frozenset(cnpg_delivered | _declared_delivered())
+                merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
                 self.last_facts = merged
                 return merged
             self.last_facts = None

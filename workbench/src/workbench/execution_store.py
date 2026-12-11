@@ -392,7 +392,12 @@ class ExecutionStore:
         conn = self._open()
         bound = _to_pg_placeholders(sql) if self.dialect == "postgres" else sql
         cur = conn.cursor()
-        cur.execute(bound, tuple(params))
+        try:
+            cur.execute(bound, tuple(params))
+        except BaseException:
+            cur.close()
+            self._rollback()
+            raise
         return cur
 
     def _fetchone(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> dict[str, Any] | None:
@@ -720,9 +725,20 @@ class ExecutionStore:
             else:
                 cur_cursor = str(existing["cursor_updated_at"] or "")
                 cand_cursor = (cursor_updated_at or "").strip()
-                new_cursor = max(cur_cursor, cand_cursor) if cand_cursor else cur_cursor
                 cur_pr = int(existing["last_pr_number"] or 0)
-                new_pr = max(cur_pr, int(last_pr_number)) if last_pr_number is not None else cur_pr
+                if cand_cursor and cand_cursor > cur_cursor:
+                    new_cursor = cand_cursor
+                    new_pr = int(last_pr_number) if last_pr_number is not None else 0
+                elif cand_cursor and cand_cursor == cur_cursor:
+                    new_cursor = cur_cursor
+                    new_pr = max(cur_pr, int(last_pr_number)) if last_pr_number is not None else cur_pr
+                else:
+                    new_cursor = cur_cursor
+                    new_pr = (
+                        max(cur_pr, int(last_pr_number))
+                        if (not cur_cursor and last_pr_number is not None)
+                        else cur_pr
+                    )
                 new_deliv = (last_delivery_id or "").strip() or str(existing["last_delivery_id"] or "")
                 new_wh = last_webhook_at if last_webhook_at is not None else existing["last_webhook_at"]
                 new_poll = last_poll_at if last_poll_at is not None else existing["last_poll_at"]
@@ -756,7 +772,7 @@ class ExecutionStore:
         *,
         kind: str,
         title: str,
-        category: str = "runtime",
+        category: str = "",
         summary: str = "",
         source: str = "",
         severity: str = "medium",
@@ -784,6 +800,12 @@ class ExecutionStore:
         if clean_mode not in DECISION_MODES:
             raise ExecutionStoreError(
                 400, "invalid_decision_mode", f"decision_mode must be one of {', '.join(DECISION_MODES)}"
+            )
+        if clean_kind == "draft_approval_batch" and clean_mode != "signed_git":
+            raise ExecutionStoreError(
+                400,
+                "invalid_decision_mode",
+                "draft_approval_batch items must use decision_mode='signed_git' per plan-decisions-in-git",
             )
         iid = (item_id or f"{clean_kind.replace('_', '-')}-{uuid.uuid4().hex[:8]}").strip()
         gid = (gate_id or iid).strip()
@@ -858,6 +880,12 @@ class ExecutionStore:
                 mode = str(item.get("decision_mode") or "informational").strip().lower()
                 if mode not in DECISION_MODES:
                     raise ExecutionStoreError(400, "invalid_decision_mode", f"invalid decision_mode {mode!r}")
+                if kind == "draft_approval_batch" and mode != "signed_git":
+                    raise ExecutionStoreError(
+                        400,
+                        "invalid_decision_mode",
+                        "draft_approval_batch items must use decision_mode='signed_git' per plan-decisions-in-git",
+                    )
                 sev = normalize_severity(item.get("severity"))
                 title = " ".join(str(item.get("title") or "").split()).strip()
                 summary = str(item.get("summary") or "").strip()

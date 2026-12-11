@@ -1045,3 +1045,203 @@ def test_v1_forge_sync_endpoint_role_checks_and_webhook_edge_cases(store):
         r_no = c2.post("/api/v1/webhooks/forge", content=b"{}", headers={"X-Hub-Signature-256": "sha256=" + "a" * 64})
         assert r_no.status_code == 401 and r_no.json()["error"]["code"] == "webhook_not_configured"
 
+
+def test_missed_webhook_recovered_by_poll_after_newer_webhook_and_same_second_watermark(tmp_path):
+    now = [6000.0]
+    exec_store = ExecutionStore(f"sqlite:///{tmp_path / 'exec.db'}", clock=lambda: now[0])
+    cfg = make_config(None, home=tmp_path / "wb", forge_webhook_secret=WEBHOOK_SECRET)
+
+    # PR #10 merged at 10:00 (webhook missed!), PR #11 merged at 10:05 (webhook arrived!).
+    pulls_state = {
+        "items": [
+            {
+                "number": 11,
+                "title": "PR 11 newer webhook",
+                "merged": True,
+                "merged_at": "2026-12-10T10:05:00Z",
+                "updated_at": "2026-12-10T10:05:00Z",
+                "head": {"ref": "sortie/alpha--s2"},
+                "merge_commit_sha": "sha-11",
+                "body": "",
+            },
+            {
+                "number": 10,
+                "title": "PR 10 missed webhook",
+                "merged": True,
+                "merged_at": "2026-12-10T10:00:00Z",
+                "updated_at": "2026-12-10T10:00:00Z",
+                "head": {"ref": "sortie/alpha--s1"},
+                "merge_commit_sha": "sha-10",
+                "body": "",
+            },
+        ]
+    }
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/org/app/pulls":
+            return httpx.Response(200, json=pulls_state["items"])
+        if request.url.path.startswith("/repos/org/app/commits/"):
+            return httpx.Response(200, json={"commit": {"message": "merge commit"}})
+        return httpx.Response(404)
+
+    gh_client = IncrementalGitHub(token="tok", transport=httpx.MockTransport(gh_handler))
+    svc = ForgeSyncService(exec_store, config=cfg, forge=gh_client, clock=lambda: now[0])
+
+    # 1. Newer PR #11 webhook arrives first; PR #10 webhook was missed.
+    wh11_raw = json.dumps({
+        "action": "closed",
+        "repository": {"full_name": "org/app"},
+        "pull_request": pulls_state["items"][0],
+    }).encode("utf-8")
+    res_wh = svc.handle_webhook(
+        wh11_raw,
+        {
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "gh-11",
+            "X-Hub-Signature-256": sign_github_webhook(WEBHOOK_SECRET, wh11_raw),
+        },
+    )
+    assert res_wh["created_count"] == 1
+    assert exec_store.delivered_plan_keys() == {"alpha/s2"}
+    # Webhook recorded sync state activity WITHOUT advancing poll cursor past missed PR #10.
+    st_wh = exec_store.get_sync_state("github", "org/app")
+    assert st_wh is not None
+    assert st_wh["last_delivery_id"] == "gh-11"
+    assert st_wh["last_webhook_at"] == 6000.0
+    assert st_wh["cursor_updated_at"] == ""
+    assert st_wh["last_pr_number"] == 0
+
+    # 2. Poll fallback recovers missed PR #10 and deduplicates PR #11 cleanly.
+    now[0] += 30.0
+    res_poll1 = svc.poll_repository("org/app")
+    assert res_poll1["created_count"] == 1
+    assert exec_store.delivered_plan_keys() == {"alpha/s1", "alpha/s2"}
+    st_p1 = exec_store.get_sync_state("github", "org/app")
+    assert st_p1["cursor_updated_at"] == "2026-12-10T10:05:00Z"
+    assert st_p1["last_pr_number"] == 11
+
+    # 3. Older PR number #3 merges at a newer timestamp 11:00:00Z -> watermark becomes (11:00:00Z, 3).
+    pulls_state["items"].insert(0, {
+        "number": 3,
+        "title": "Long-lived PR 3",
+        "merged": True,
+        "merged_at": "2026-12-10T11:00:00Z",
+        "updated_at": "2026-12-10T11:00:00Z",
+        "head": {"ref": "sortie/beta--b1"},
+        "merge_commit_sha": "sha-3",
+        "body": "",
+    })
+    now[0] += 60.0
+    res_poll2 = svc.poll_repository("org/app")
+    assert res_poll2["created_count"] == 1
+    st_p2 = exec_store.get_sync_state("github", "org/app")
+    assert st_p2["cursor_updated_at"] == "2026-12-10T11:00:00Z"
+    assert st_p2["last_pr_number"] == 3
+
+    # 4. PR #7 merges in the SAME second (11:00:00Z); since last_pr_number reset to 3, #7 is NOT skipped!
+    pulls_state["items"].insert(0, {
+        "number": 7,
+        "title": "Same-second PR 7",
+        "merged": True,
+        "merged_at": "2026-12-10T11:00:00Z",
+        "updated_at": "2026-12-10T11:00:00Z",
+        "head": {"ref": "feat/manual"},
+        "merge_commit_sha": "sha-7",
+        "body": "Story: beta/b2",
+    })
+    now[0] += 60.0
+    res_poll3 = svc.poll_repository("org/app")
+    assert res_poll3["created_count"] == 1
+    assert exec_store.delivered_plan_keys() == {"alpha/s1", "alpha/s2", "beta/b1", "beta/b2"}
+    assert exec_store.get_sync_state("github", "org/app")["last_pr_number"] == 7
+    exec_store.close()
+
+
+def test_webhook_reads_merge_commit_trailer_and_store_enforces_invariants(tmp_path):
+    store_root = tmp_path / "spec"
+    sb = StoreBuilder(store_root)
+    sb.plan([("alpha", [])])
+    sb.change(
+        "alpha",
+        breakdown(
+            deliverable("s1", covers=["alpha#Deliver s1"], delivered_by=["org/app#1"]),
+            deliverable("s2", ["s1"], covers=["alpha#Deliver s2"]),
+        ),
+    )
+
+    # SignedFacts preserves legacy delivered_by alongside CNPG deliveries when forge is offline.
+    from workbench.projects import SignedFacts
+
+    sf = SignedFacts(store_root, make_config(store_root), delivered_keys=lambda: {"alpha/s2"})
+    facts = sf.facts()
+    assert facts is not None
+    assert facts.delivered == frozenset({"alpha/s1", "alpha/s2"})
+
+    # ExecutionStore auto-categorizes backlog kinds & forbids non-signed_git draft_approval_batch.
+    exec_store = ExecutionStore(f"sqlite:///{tmp_path / 'inv.db'}", clock=lambda: 7000.0)
+    nb_item, created = exec_store.create_attention_item(
+        kind="needs_breakdown",
+        title="Break down gamma",
+        decision_mode="informational",
+    )
+    assert created is True and nb_item["category"] == "backlog"
+
+    with pytest.raises(ExecutionStoreError) as exc_info:
+        exec_store.create_attention_item(
+            kind="draft_approval_batch",
+            title="Attempted forged batch",
+            decision_mode="runtime_hitl",
+        )
+    assert exc_info.value.status == 400 and exc_info.value.code == "invalid_decision_mode"
+
+    with pytest.raises(ExecutionStoreError) as exc_info2:
+        exec_store.reconcile_backlog_items(
+            "proj",
+            [{"id": "bad-batch", "kind": "draft_approval_batch", "title": "Bad", "decision_mode": "runtime_hitl"}],
+        )
+    assert exc_info2.value.status == 400 and exc_info2.value.code == "invalid_decision_mode"
+
+    # Webhook fetches merge commit message trailer via forge client when not in PR body/branch.
+    class _CommitForge:
+        def commit_message(self, repo: str, sha: str) -> str:
+            assert repo == "org/app" and sha == "merge-sha-99"
+            return "Merge pull request #99\n\nStory: alpha/s2\n"
+
+    cfg = make_config(store_root, forge_webhook_secret=WEBHOOK_SECRET)
+    svc = ForgeSyncService(exec_store, config=cfg, forge=_CommitForge(), clock=lambda: 7000.0)
+    raw = json.dumps({
+        "action": "closed",
+        "repository": {"full_name": "org/app"},
+        "pull_request": {
+            "number": 99,
+            "title": "Commit-only trailer",
+            "merged": True,
+            "merged_at": "2026-12-10T19:00:00Z",
+            "updated_at": "2026-12-10T19:00:00Z",
+            "head": {"ref": "feat/no-branch-prefix"},
+            "merge_commit_sha": "merge-sha-99",
+            "body": "No trailer in body",
+        },
+    }).encode("utf-8")
+    res = svc.handle_webhook(
+        raw,
+        {
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "gh-99",
+            "X-Hub-Signature-256": sign_github_webhook(WEBHOOK_SECRET, raw),
+        },
+    )
+    assert res["created_count"] == 1
+    assert res["recorded"][0]["plan_key"] == "alpha/s2"
+    assert res["recorded"][0]["attribution"] == "trailer"
+    exec_store.close()
+
+    # Postgres query error rolls back cleanly in _exec.
+    failing_pg = _FakePsycopgConnection("postgresql://wb:pw@cnpg:5432/wb", fail_on="SELECT * FROM workstreams")
+    pg_store = ExecutionStore("postgresql://wb:pw@cnpg:5432/wb", pg_connect=lambda _dsn: failing_pg)
+    pg_store.ensure_migrated()
+    with pytest.raises(RuntimeError, match="SELECT \\* FROM workstreams"):
+        pg_store.get_workstream("ws-err")
+    assert failing_pg.rollbacks == 1
+    pg_store.close()
+

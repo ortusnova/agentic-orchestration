@@ -58,7 +58,7 @@ def compute_project_backlog(rt: ProjectRuntime, store: ExecutionStore) -> dict[s
     cnpg_delivered = store.delivered_plan_keys(project=rt.slug)
     result = rt.plan.last_result
 
-    if result is None or result.graph is None:
+    if result is None or result.graph is None or rt.plan.stale():
         rt.plan.refresh()
         result = rt.plan.last_result
 
