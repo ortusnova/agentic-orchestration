@@ -240,12 +240,13 @@ class ControlPlaneClient:
             json={"priority": priority, "reason": reason},
         )
 
-    # Inbox
+    # Inbox & Backlog
 
     async def list_inbox(
         self,
         *,
         kind: str | None = None,
+        category: str | None = None,
         severity: str | None = None,
         project: str | None = None,
         include_resolved: bool = False,
@@ -253,13 +254,48 @@ class ControlPlaneClient:
         params: dict[str, Any] = {}
         if kind:
             params["kind"] = kind
+        if category:
+            params["category"] = category
         if severity:
             params["severity"] = severity
         if project:
             params["project"] = project
         if include_resolved:
             params["include_resolved"] = "true"
-        return await self._request("GET", "/api/ao/inbox", params=params or None)
+        try:
+            return await self._request("GET", "/api/v1/inbox", params=params or None)
+        except ControlPlaneError as exc:
+            if exc.status != 404:
+                raise
+            # Graceful fallback for older control-plane servers exposing /api/ao/inbox only.
+            legacy_params = {k: v for k, v in params.items() if k != "category"}
+            return await self._request("GET", "/api/ao/inbox", params=legacy_params or None)
+
+    async def backlog_next(self, *, project: str | None = None) -> dict[str, Any]:
+        params = {"project": project} if project else None
+        return await self._request("GET", "/api/v1/backlog/next", params=params)
+
+    async def list_deliveries(
+        self,
+        *,
+        project: str | None = None,
+        change: str | None = None,
+        plan_key: str | None = None,
+        repository: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if project:
+            params["project"] = project
+        if change:
+            params["change"] = change
+        if plan_key:
+            params["plan_key"] = plan_key
+        if repository:
+            params["repository"] = repository
+        if source:
+            params["source"] = source
+        return await self._request("GET", "/api/v1/deliveries", params=params or None)
 
     # Gate approval / rejection
 
@@ -451,6 +487,8 @@ def _inbox_action_hint(item: dict[str, Any]) -> str:
         return str(item.get("status") or "-")
     if item.get("decision_mode") == "signed_git":
         return str(item.get("decision_command") or "planlib decide ...")
+    if item.get("decision_mode") == "informational":
+        return str(item.get("decision_command") or item.get("url") or "backlog")
     gate_id = item.get("gate_id") or item.get("id") or ""
     ws = item.get("workstream_id") or ""
     parts: list[str] = []
@@ -572,8 +610,10 @@ def _build_parser() -> argparse.ArgumentParser:
     g_reprio.add_argument("--reason", default="", help="reason for reprioritizing")
 
     # ao inbox
-    inbox = sub.add_parser("inbox", parents=[common], help="show ranked human-attention inbox")
+    inbox = sub.add_parser("inbox", parents=[common], help="show unified ranked human-attention & backlog inbox")
     inbox.add_argument("--kind", choices=list(INBOX_KINDS), default=None, help="filter by attention item kind")
+    inbox.add_argument("--category", choices=["runtime", "backlog"], default=None,
+                       help="filter by attention item category (runtime or backlog)")
     inbox.add_argument("--severity", choices=["critical", "high", "medium", "low"], default=None,
                        help="filter by severity")
     inbox.add_argument("--all", dest="include_resolved", action="store_true",
@@ -665,6 +705,7 @@ async def _run_inbox(client: ControlPlaneClient, args: argparse.Namespace, proje
     as_json = bool(getattr(args, "json_output", False))
     data = await client.list_inbox(
         kind=args.kind,
+        category=getattr(args, "category", None),
         severity=args.severity,
         project=project or None,
         include_resolved=bool(args.include_resolved),

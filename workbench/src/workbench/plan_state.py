@@ -43,6 +43,7 @@ class PlanState:
         # workbench's, while the upgrade that brings them waits to merge.
         self.replaced_schemas: dict[str, str] = {}
         self.graph: dict[str, Any] | None = None
+        self.last_result: planlib.ValidationResult | None = None
         self.stories: dict[str, dict[str, Any]] = {}
         # The milestones and each change's tasks.md items, from the last valid read.
         self.planning: dict[str, Any] = {"milestones": [], "declared": False, "tasks": {}}
@@ -104,6 +105,7 @@ class PlanState:
             errors = [e.to_dict() for e in result.errors]
             graph = result.graph
             if graph is not None:
+                self.last_result = result
                 self.stories = result.stories
                 for key, st in (getattr(result, "states", None) or {}).items():
                     if key in self.stories:

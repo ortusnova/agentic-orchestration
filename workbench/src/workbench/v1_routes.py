@@ -1,0 +1,329 @@
+"""Authenticated v1 execution-state, backlog, inbox, delivery, and forge webhook routes.
+
+Routes:
+- ``GET  /api/v1/backlog/next``: canonical ``planlib next`` projection backed by live
+  CNPG ``deliveries`` and reconciled into ``attention_items``
+- ``GET  /api/v1/inbox``: unified ranked attention inbox combining projected
+  ``planlib next`` backlog items with Hatchet HITL gates, ``ops-triage`` Incident
+  Briefs, ``release-steward`` promotions, and ``arch-boundary`` proposals
+- ``POST /api/v1/inbox``: record a runtime human-attention item in ``attention_items``
+- ``GET  /api/v1/deliveries``: list recorded merged PR deliveries & ``forge_sync_state``
+- ``GET  /api/v1/workstreams``: list tracked runtime workstreams
+- ``POST /api/v1/forge/sync``: trigger incremental cursor-backed forge poll sync
+- ``POST /api/v1/webhooks/forge`` (and ``/api/v1/webhooks/{forge}``): authenticated
+  GitHub/Forgejo merge webhook ingest verifying HMAC signatures with idempotent
+  replay handling
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import Counter
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+from planlib.forge import ForgeError
+from pydantic import BaseModel, Field
+
+from .auth import APPROVER, PLANNER, Identity
+from .backlog_projection import empty_backlog, sync_backlog_attention
+from .escalations import EscalationEmitter
+from .execution_store import ExecutionStore, ExecutionStoreError
+from .forge_sync import (
+    MAX_WEBHOOK_BODY,
+    ForgeSyncService,
+    WebhookAuthError,
+    WebhookPayloadError,
+)
+from .projects import ProjectManager
+
+log = logging.getLogger(__name__)
+
+
+class V1InboxCreateBody(BaseModel):
+    id: str | None = None
+    kind: str
+    title: str
+    summary: str = ""
+    source: str = ""
+    severity: str = "medium"
+    decision_mode: str = "runtime_hitl"
+    decision_command: str = ""
+    workstream_id: str = ""
+    gate_id: str = ""
+    project: str = ""
+    environment: str = ""
+    url: str = ""
+    dedup_key: str = ""
+    requires_human: bool = True
+    prod_ready: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ForgeSyncBody(BaseModel):
+    repositories: list[str] | None = None
+
+
+def _store_error(exc: ExecutionStoreError) -> HTTPException:
+    detail: dict[str, Any] = {"code": exc.code, "message": exc.message, **exc.extra}
+    return HTTPException(status_code=exc.status, detail=detail)
+
+
+def _aggregate_backlogs(backlogs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    if not backlogs:
+        return {**empty_backlog(), "projects": []}
+    if len(backlogs) == 1:
+        only = next(iter(backlogs.values()))
+        return {**only, "projects": [only]}
+
+    # Multi-project merge: tag per-item entries with their project slug while
+    # preserving every project's full projection under "projects".
+    ready: list[dict[str, Any]] = []
+    needs_breakdown: list[dict[str, Any]] = []
+    operator_tasks: list[dict[str, Any]] = []
+    metal_tasks: list[dict[str, Any]] = []
+    unattached: list[dict[str, Any]] = []
+    milestones: list[dict[str, Any]] = []
+    missing_linked: list[dict[str, Any]] = []
+    done_active: list[dict[str, Any]] = []
+    unlinked: list[str] = []
+    drift_present = False
+    deliveries_recorded: list[str] = []
+
+    ordered = [backlogs[slug] for slug in sorted(backlogs)]
+    for doc in ordered:
+        slug = doc["project"]
+        ready += [{**item, "project": slug} for item in doc.get("ready") or []]
+        needs_breakdown += [{**item, "project": slug} for item in doc.get("needs_breakdown") or []]
+        operator_tasks += [{**item, "project": slug} for item in doc.get("operator_tasks") or []]
+        metal_tasks += [{**item, "project": slug} for item in doc.get("metal_tasks") or []]
+        unattached += [{**item, "project": slug} for item in doc.get("unattached_changes") or []]
+        milestones += [{**item, "project": slug} for item in doc.get("milestones") or []]
+        deliveries_recorded += list(doc.get("deliveries_recorded") or [])
+        gd = doc.get("goals_drift") or {}
+        if gd.get("present"):
+            drift_present = True
+            missing_linked += [{**x, "project": slug} for x in gd.get("missing_linked_changes") or []]
+            done_active += [{**x, "project": slug} for x in gd.get("done_goal_active_changes") or []]
+            unlinked += [f"{slug}:{c}" for c in gd.get("unlinked_changes") or []]
+
+    return {
+        "project": None,
+        "source_digest": "",
+        "offline": all(bool(d.get("offline")) for d in ordered),
+        "goal": None,
+        "next_milestone": None,
+        "critical_path": [],
+        "milestones": milestones,
+        "ready": ready,
+        "needs_breakdown": needs_breakdown,
+        "operator_tasks": operator_tasks,
+        "metal_tasks": metal_tasks,
+        "unattached_changes": unattached,
+        "goals_drift": {
+            "present": drift_present,
+            "path": None,
+            "has_drift": bool(missing_linked or done_active or unlinked),
+            "missing_linked_changes": missing_linked,
+            "done_goal_active_changes": done_active,
+            "unlinked_changes": unlinked,
+        },
+        "deliveries_recorded": sorted(set(deliveries_recorded)),
+        "projects": ordered,
+    }
+
+
+def v1_router(
+    projects: ProjectManager,
+    store: ExecutionStore,
+    forge_sync: ForgeSyncService,
+    require_role,
+    escalation_emitter: EscalationEmitter | None = None,
+) -> APIRouter:
+    router = APIRouter(prefix="/api/v1")
+    planner = require_role(PLANNER)
+    approver = require_role(APPROVER)
+
+    @router.get("/backlog/next")
+    async def backlog_next(
+        project: str | None = None,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        if project:
+            projects.get(project)  # 404 if unknown
+        backlogs = await asyncio.to_thread(sync_backlog_attention, projects, store, project=project)
+        return _aggregate_backlogs(backlogs)
+
+    @router.get("/inbox")
+    async def list_inbox(
+        kind: str | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        project: str | None = None,
+        include_resolved: bool = False,
+        refresh: bool = True,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        if project and project in projects.runtimes and refresh:
+            await asyncio.to_thread(sync_backlog_attention, projects, store, project=project)
+        elif not project and refresh:
+            await asyncio.to_thread(sync_backlog_attention, projects, store)
+
+        items = await asyncio.to_thread(
+            store.list_attention_items,
+            kind=kind,
+            category=category,
+            severity=severity,
+            project=project,
+            include_resolved=include_resolved,
+        )
+        by_kind = dict(Counter(item["kind"] for item in items))
+        by_severity = dict(Counter(item["severity"] for item in items))
+        by_category = dict(Counter(item["category"] for item in items))
+        return {
+            "items": items,
+            "counts": {
+                "total": len(items),
+                "by_kind": by_kind,
+                "by_severity": by_severity,
+                "by_category": by_category,
+            },
+        }
+
+    @router.post("/inbox", status_code=201)
+    async def create_inbox_item(
+        body: V1InboxCreateBody,
+        who: Identity = Depends(approver),
+    ) -> JSONResponse:
+        try:
+            item, created = await asyncio.to_thread(
+                store.create_attention_item,
+                kind=body.kind,
+                title=body.title,
+                summary=body.summary,
+                source=body.source,
+                severity=body.severity,
+                decision_mode=body.decision_mode,
+                decision_command=body.decision_command,
+                workstream_id=body.workstream_id,
+                gate_id=body.gate_id,
+                project=body.project,
+                environment=body.environment,
+                url=body.url,
+                dedup_key=body.dedup_key,
+                metadata=body.metadata,
+                item_id=body.id,
+            )
+        except ExecutionStoreError as exc:
+            raise _store_error(exc) from exc
+
+        emit_info: dict[str, Any] | None = None
+        if created and escalation_emitter is not None:
+            notify_payload = {
+                **item,
+                "requires_human": body.requires_human,
+                "prod_ready": body.prod_ready,
+            }
+            emit_result = await escalation_emitter.emit(notify_payload, event="created")
+            emit_info = emit_result.to_dict()
+        log.info("v1 inbox: %s recorded %s (%s, created=%s)", who.key, item["id"], item["kind"], created)
+        return JSONResponse(
+            {"item": item, "created": created, "escalation": emit_info},
+            status_code=201 if created else 200,
+        )
+
+    @router.get("/deliveries")
+    async def list_deliveries(
+        project: str | None = None,
+        change: str | None = None,
+        plan_key: str | None = None,
+        repository: str | None = None,
+        source: str | None = None,
+        limit: int = 200,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        deliveries = await asyncio.to_thread(
+            store.list_deliveries,
+            project=project,
+            change=change,
+            plan_key=plan_key,
+            repository=repository,
+            source=source,
+            limit=limit,
+        )
+        sync_state = await asyncio.to_thread(store.list_sync_states, repository=repository)
+        return {
+            "deliveries": deliveries,
+            "total": len(deliveries),
+            "sync_state": sync_state,
+        }
+
+    @router.get("/workstreams")
+    async def list_workstreams(
+        project: str | None = None,
+        plan_key: str | None = None,
+        status: str | None = None,
+        kind: str | None = None,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        workstreams = await asyncio.to_thread(
+            store.list_workstreams,
+            project=project,
+            plan_key=plan_key,
+            status=status,
+            kind=kind,
+        )
+        return {"workstreams": workstreams, "total": len(workstreams)}
+
+    @router.post("/forge/sync")
+    async def trigger_forge_sync(
+        body: ForgeSyncBody | None = None,
+        who: Identity = Depends(approver),
+    ) -> dict[str, Any]:
+        repos = body.repositories if body and body.repositories is not None else None
+        try:
+            results = await asyncio.to_thread(forge_sync.poll_all, repos)
+        except ForgeError as exc:
+            raise HTTPException(status_code=502, detail={"code": "forge_error", "message": str(exc)}) from exc
+        log.info("v1 forge sync triggered by %s across %d repo(s)", who.key, len(results))
+        return {"results": results, "sync_state": await asyncio.to_thread(store.list_sync_states)}
+
+    async def _ingest_webhook(request: Request, forge_hint: str = "") -> JSONResponse:
+        raw = await request.body()
+        if len(raw) > MAX_WEBHOOK_BODY:
+            raise HTTPException(
+                status_code=413,
+                detail={"code": "too_large", "message": f"webhook body exceeds {MAX_WEBHOOK_BODY} bytes"},
+            )
+        try:
+            result = await asyncio.to_thread(
+                forge_sync.handle_webhook,
+                raw,
+                dict(request.headers),
+                forge_hint=forge_hint,
+            )
+        except WebhookAuthError as exc:
+            raise HTTPException(status_code=401, detail={"code": exc.code, "message": exc.message}) from None
+        except WebhookPayloadError as exc:
+            raise HTTPException(status_code=400, detail={"code": "invalid_payload", "message": str(exc)}) from None
+        except ExecutionStoreError as exc:
+            raise _store_error(exc) from exc
+        code = 202 if result.get("created_count", 0) > 0 else 200
+        return JSONResponse(result, status_code=code)
+
+    @router.post("/webhooks/forge")
+    async def forge_webhook(request: Request) -> JSONResponse:
+        """Authenticated GitHub/Forgejo merge webhook ingest endpoint."""
+        return await _ingest_webhook(request)
+
+    @router.post("/webhooks/{forge}")
+    async def named_forge_webhook(forge: str, request: Request) -> JSONResponse:
+        """Authenticated forge-specific webhook ingest alias (``github`` or ``forgejo``)."""
+        clean = forge.strip().lower()
+        if clean not in ("github", "forgejo"):
+            raise HTTPException(status_code=404, detail={"code": "unknown_forge", "message": f"unsupported forge {forge!r}"})
+        return await _ingest_webhook(request, forge_hint=clean)
+
+    return router
