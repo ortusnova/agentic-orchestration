@@ -83,10 +83,11 @@ type Router struct {
 	records     map[string]*IntakeRecord // workstream_id -> record
 	order       []string                 // insertion order of workstream_ids
 	byThread    map[string]string        // thread_key -> active/latest workstream_id
-	inFlight    map[string]bool          // thread_key currently being submitted
+	inFlight    map[string]chan struct{} // thread_key currently being submitted
 	activeByWC  map[string]int           // workclass_id -> active run count
 	inFlightWC  map[string]int           // workclass_id -> in-flight submission count
 	externalIDs map[string]string        // source:external_event_id -> workstream_id
+	extKeyByWS  map[string]string        // workstream_id -> source:external_event_id
 }
 
 // NewRouter constructs a Router from cfg.
@@ -144,10 +145,11 @@ func NewRouter(cfg RouterConfig) *Router {
 		bySource:           make(map[Source]IntakeConnector),
 		records:            make(map[string]*IntakeRecord),
 		byThread:           make(map[string]string),
-		inFlight:           make(map[string]bool),
+		inFlight:           make(map[string]chan struct{}),
 		activeByWC:         make(map[string]int),
 		inFlightWC:         make(map[string]int),
 		externalIDs:        make(map[string]string),
+		extKeyByWS:         make(map[string]string),
 	}
 }
 
@@ -251,8 +253,9 @@ func (r *Router) Route(ctx context.Context, req InboundRequest) (IntakeResult, e
 		return IntakeResult{}, ie
 	}
 
-	// Reject unverified human_signed trigger assertions from external intake
-	// channels fail-closed; signed approvals must come from signed Git commits.
+	// Reject privileged internal triggers from external intake channels
+	// fail-closed: human_signed requires verified signed Git commits, and
+	// spawned requires an authorized parent workstream via spawn_workstream.
 	if req.Trigger == workclass.TriggerHumanSigned {
 		ie := &IntakeError{
 			Code:         ErrCodeTriggerNotAllowed,
@@ -260,6 +263,17 @@ func (r *Router) Route(ctx context.Context, req InboundRequest) (IntakeResult, e
 			Message:      fmt.Sprintf("workclass %q: trigger %q requires verified signed Git approval and cannot be asserted via %s intake", wcID, req.Trigger, req.Source),
 			WorkClassID:  wcID,
 			DenialReason: workclass.ReasonSignedApprovalReq,
+		}
+		r.maybePostRejection(ctx, req, ie)
+		return IntakeResult{}, ie
+	}
+	if req.Trigger == workclass.TriggerSpawned {
+		ie := &IntakeError{
+			Code:         ErrCodeTriggerNotAllowed,
+			HTTPStatus:   http.StatusForbidden,
+			Message:      fmt.Sprintf("workclass %q: trigger %q requires an authorized parent workstream and cannot be asserted via %s intake", wcID, req.Trigger, req.Source),
+			WorkClassID:  wcID,
+			DenialReason: workclass.ReasonTriggerNotAllowed,
 		}
 		r.maybePostRejection(ctx, req, ie)
 		return IntakeResult{}, ie
@@ -380,9 +394,11 @@ func (r *Router) Route(ctx context.Context, req InboundRequest) (IntakeResult, e
 
 	// 4. Atomically check per-thread & external-event deduplication and
 	//    WorkClass concurrency/budget caps before submitting to Hatchet.
-	existing, isDup, reserveErr := r.reserve(policy, wcID, req.Repo, req.EstimatedUSD, threadKey, extKey, now)
+	existing, isDup, reserveErr := r.reserve(ctx, policy, wcID, req.Repo, req.EstimatedUSD, threadKey, extKey, now)
 	if reserveErr != nil {
-		r.maybePostRejection(ctx, req, reserveErr)
+		if reserveErr.HTTPStatus != http.StatusRequestTimeout {
+			r.maybePostRejection(ctx, req, reserveErr)
+		}
 		return IntakeResult{}, reserveErr
 	}
 	if isDup {
@@ -692,77 +708,85 @@ func (r *Router) ListRecords(limit int) []IntakeRecord {
 	return out
 }
 
-func (r *Router) reserve(policy *workclass.PolicyEvaluator, wcID, repo string, estUSD float64, threadKey, extKey string, now time.Time) (IntakeRecord, bool, *IntakeError) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *Router) reserve(ctx context.Context, policy *workclass.PolicyEvaluator, wcID, repo string, estUSD float64, threadKey, extKey string, now time.Time) (IntakeRecord, bool, *IntakeError) {
+	for {
+		r.mu.Lock()
 
-	// Exact external event ID deduplication.
-	if extKey != "" {
-		if wsID, exists := r.externalIDs[extKey]; exists {
-			if rec, ok := r.records[wsID]; ok {
-				rec.DuplicateCount++
-				rec.UpdatedAt = now
-				return *rec, true, nil
-			}
-		}
-	}
-
-	// Per-thread deduplication.
-	if threadKey != "" {
-		if r.inFlight[threadKey] {
-			return IntakeRecord{
-				WorkClassID: wcID,
-				ThreadKey:   threadKey,
-				Status:      StatusDeduplicated,
-				CreatedAt:   now,
-				UpdatedAt:   now,
-			}, true, nil
-		}
-		if wsID, exists := r.byThread[threadKey]; exists {
-			if rec, ok := r.records[wsID]; ok {
-				active := !rec.Status.Terminal()
-				withinTTL := r.dedupeTTL > 0 && now.Sub(rec.UpdatedAt) < r.dedupeTTL
-				if active || withinTTL {
+		// Exact external event ID deduplication.
+		if extKey != "" {
+			if wsID, exists := r.externalIDs[extKey]; exists {
+				if rec, ok := r.records[wsID]; ok {
 					rec.DuplicateCount++
 					rec.UpdatedAt = now
-					return *rec, true, nil
+					snap := *rec
+					r.mu.Unlock()
+					return snap, true, nil
 				}
 			}
 		}
-	}
 
-	// Check WorkClass concurrency / budget caps before reserving.
-	effectiveActive := r.activeByWC[wcID] + r.inFlightWC[wcID]
-	spawnDec := policy.CheckSpawn(workclass.SpawnRequest{
-		WorkClassID:  wcID,
-		ActiveRuns:   effectiveActive,
-		EstimatedUSD: estUSD,
-		Repo:         repo,
-	})
-	if !spawnDec.Allowed {
-		status := http.StatusForbidden
-		code := ErrCodeLimitExceeded
-		switch spawnDec.Reason {
-		case workclass.ReasonConcurrencyExceeded, workclass.ReasonBudgetExceeded, workclass.ReasonOpenPRsExceeded:
-			status = http.StatusTooManyRequests
-		case workclass.ReasonRepoOutOfScope:
-			code = ErrCodeRepoOutOfScope
+		// Per-thread deduplication.
+		if threadKey != "" {
+			if waitCh, exists := r.inFlight[threadKey]; exists {
+				r.mu.Unlock()
+				select {
+				case <-waitCh:
+					now = r.nowFn().UTC()
+					continue
+				case <-ctx.Done():
+					return IntakeRecord{}, false, newIntakeError(http.StatusRequestTimeout, ErrCodeSubmitFailed, "canceled while awaiting in-flight thread submission")
+				}
+			}
+			if wsID, exists := r.byThread[threadKey]; exists {
+				if rec, ok := r.records[wsID]; ok {
+					active := !rec.Status.Terminal()
+					withinTTL := r.dedupeTTL > 0 && now.Sub(rec.UpdatedAt) < r.dedupeTTL
+					if active || withinTTL {
+						rec.DuplicateCount++
+						rec.UpdatedAt = now
+						snap := *rec
+						r.mu.Unlock()
+						return snap, true, nil
+					}
+				}
+			}
 		}
-		return IntakeRecord{}, false, &IntakeError{
-			Code:         code,
-			HTTPStatus:   status,
-			Message:      spawnDec.Message,
+
+		// Check WorkClass concurrency / budget caps before reserving.
+		effectiveActive := r.activeByWC[wcID] + r.inFlightWC[wcID]
+		spawnDec := policy.CheckSpawn(workclass.SpawnRequest{
 			WorkClassID:  wcID,
-			DenialReason: spawnDec.Reason,
-			Escalation:   spawnDec.Escalation,
+			ActiveRuns:   effectiveActive,
+			EstimatedUSD: estUSD,
+			Repo:         repo,
+		})
+		if !spawnDec.Allowed {
+			r.mu.Unlock()
+			status := http.StatusForbidden
+			code := ErrCodeLimitExceeded
+			switch spawnDec.Reason {
+			case workclass.ReasonConcurrencyExceeded, workclass.ReasonBudgetExceeded, workclass.ReasonOpenPRsExceeded:
+				status = http.StatusTooManyRequests
+			case workclass.ReasonRepoOutOfScope:
+				code = ErrCodeRepoOutOfScope
+			}
+			return IntakeRecord{}, false, &IntakeError{
+				Code:         code,
+				HTTPStatus:   status,
+				Message:      spawnDec.Message,
+				WorkClassID:  wcID,
+				DenialReason: spawnDec.Reason,
+				Escalation:   spawnDec.Escalation,
+			}
 		}
-	}
 
-	if threadKey != "" {
-		r.inFlight[threadKey] = true
+		if threadKey != "" {
+			r.inFlight[threadKey] = make(chan struct{})
+		}
+		r.inFlightWC[wcID]++
+		r.mu.Unlock()
+		return IntakeRecord{}, false, nil
 	}
-	r.inFlightWC[wcID]++
-	return IntakeRecord{}, false, nil
 }
 
 func (r *Router) commit(rec *IntakeRecord, wcID, threadKey, extKey string) {
@@ -770,11 +794,15 @@ func (r *Router) commit(rec *IntakeRecord, wcID, threadKey, extKey string) {
 	defer r.mu.Unlock()
 
 	if threadKey != "" {
-		delete(r.inFlight, threadKey)
+		if ch, ok := r.inFlight[threadKey]; ok {
+			delete(r.inFlight, threadKey)
+			close(ch)
+		}
 		r.byThread[threadKey] = rec.WorkstreamID
 	}
 	if extKey != "" {
 		r.externalIDs[extKey] = rec.WorkstreamID
+		r.extKeyByWS[rec.WorkstreamID] = extKey
 	}
 	if r.inFlightWC[wcID] > 0 {
 		r.inFlightWC[wcID]--
@@ -784,8 +812,9 @@ func (r *Router) commit(rec *IntakeRecord, wcID, threadKey, extKey string) {
 	if len(r.records) >= r.maxRecords {
 		r.evictOldestTerminalLocked()
 	}
-	r.records[rec.WorkstreamID] = rec
-	r.order = append(r.order, rec.WorkstreamID)
+	stored := *rec
+	r.records[stored.WorkstreamID] = &stored
+	r.order = append(r.order, stored.WorkstreamID)
 }
 
 func (r *Router) rollback(wcID, threadKey string) {
@@ -793,7 +822,10 @@ func (r *Router) rollback(wcID, threadKey string) {
 	defer r.mu.Unlock()
 
 	if threadKey != "" {
-		delete(r.inFlight, threadKey)
+		if ch, ok := r.inFlight[threadKey]; ok {
+			delete(r.inFlight, threadKey)
+			close(ch)
+		}
 	}
 	if r.inFlightWC[wcID] > 0 {
 		r.inFlightWC[wcID]--
@@ -812,6 +844,12 @@ func (r *Router) evictOldestTerminalLocked() {
 		delete(r.records, id)
 		if rec.ThreadKey != "" && r.byThread[rec.ThreadKey] == id {
 			delete(r.byThread, rec.ThreadKey)
+		}
+		if extKey, hasExt := r.extKeyByWS[id]; hasExt {
+			if r.externalIDs[extKey] == id {
+				delete(r.externalIDs, extKey)
+			}
+			delete(r.extKeyByWS, id)
 		}
 		r.order = slices.Delete(r.order, i, i+1)
 		return

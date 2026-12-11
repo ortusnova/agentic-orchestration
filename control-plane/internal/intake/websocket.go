@@ -566,8 +566,16 @@ func (c *WSConn) writeFrame(ctx context.Context, opcode WSMessageType, payload [
 	if err := c.conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.conn.SetWriteDeadline(time.Now())
+	})
 	_, err := c.conn.Write(frame)
-	_ = c.conn.SetWriteDeadline(time.Time{})
+	if stop() {
+		_ = c.conn.SetWriteDeadline(time.Time{})
+	}
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return err
 }
 

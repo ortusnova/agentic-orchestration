@@ -755,7 +755,7 @@ func TestRouterWorkClassPoliciesAndConcurrentThreadDedupe(t *testing.T) {
 		t.Fatalf("protected path err = %v, want protected_path_violation", err)
 	}
 
-	// 3. Unverified human_signed trigger fails closed.
+	// 3. Unverified human_signed and spoofed spawned triggers fail closed.
 	_, err = router.Route(ctx, InboundRequest{
 		Source:      SourceMCP,
 		Trigger:     workclass.TriggerHumanSigned,
@@ -764,6 +764,18 @@ func TestRouterWorkClassPoliciesAndConcurrentThreadDedupe(t *testing.T) {
 	})
 	if !errors.As(err, &ie) || ie.Code != ErrCodeTriggerNotAllowed {
 		t.Fatalf("human_signed err = %v, want trigger_not_allowed", err)
+	}
+	_, err = router.Route(ctx, InboundRequest{
+		Source:      SourceSlack,
+		Trigger:     workclass.TriggerSpawned,
+		WorkClassID: workclass.PresetAutonomousFeature,
+		Title:       "Spoof spawned trigger from external intake",
+	})
+	if !errors.As(err, &ie) || ie.Code != ErrCodeTriggerNotAllowed {
+		t.Fatalf("spawned trigger err = %v, want trigger_not_allowed", err)
+	}
+	if sub.count() != 0 {
+		t.Fatalf("hatchet submissions after trigger denials = %d, want 0", sub.count())
 	}
 
 	// 4. Concurrent submissions on the same thread deduplicate atomically under -race.
@@ -793,6 +805,7 @@ func TestRouterWorkClassPoliciesAndConcurrentThreadDedupe(t *testing.T) {
 	submittedCount := 0
 	dedupCount := 0
 	var wsID string
+	var runID string
 	for i := range 5 {
 		if errs[i] != nil {
 			t.Fatalf("concurrent call %d failed: %v", i, errs[i])
@@ -802,10 +815,19 @@ func TestRouterWorkClassPoliciesAndConcurrentThreadDedupe(t *testing.T) {
 		} else {
 			submittedCount++
 			wsID = results[i].WorkstreamID
+			runID = results[i].WorkflowRunID
 		}
 	}
 	if submittedCount != 1 || dedupCount != 4 || sub.count() != 1 {
 		t.Fatalf("submitted=%d dedup=%d hatchet=%d, want 1/4/1", submittedCount, dedupCount, sub.count())
+	}
+	for i := range 5 {
+		if results[i].WorkstreamID != wsID || results[i].WorkflowRunID != runID {
+			t.Fatalf("concurrent result %d = (%q, %q), want (%q, %q)", i, results[i].WorkstreamID, results[i].WorkflowRunID, wsID, runID)
+		}
+	}
+	if rec, ok := router.GetStatus(wsID); !ok || rec.DuplicateCount != 4 {
+		t.Fatalf("record after concurrent dedupe = (%+v, %v), want duplicate_count=4", rec, ok)
 	}
 
 	// 5. Concurrency cap (1) rejects a second distinct thread while first is active.
@@ -999,7 +1021,7 @@ func TestMCPIntakeServerSubmitStatusAndAuth(t *testing.T) {
 		t.Fatalf("missing status = %d %s, want 404 not_found", rr.Code, rr.Body.String())
 	}
 
-	// 7. Disallowed trigger in submit_workstream fails closed (403 trigger_not_allowed).
+	// 7. Disallowed trigger (and spoofed spawned trigger) in submit_workstream fail closed (403 trigger_not_allowed).
 	rr = callRPC("mcp-secret-token", `{
 		"jsonrpc":"2.0",
 		"id":7,
@@ -1015,6 +1037,22 @@ func TestMCPIntakeServerSubmitStatusAndAuth(t *testing.T) {
 	}`)
 	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), string(ErrCodeTriggerNotAllowed)) {
 		t.Fatalf("disallowed trigger = %d %s, want 403 trigger_not_allowed", rr.Code, rr.Body.String())
+	}
+	rr = callRPC("mcp-secret-token", `{
+		"jsonrpc":"2.0",
+		"id":71,
+		"method":"tools/call",
+		"params":{
+			"name":"submit_workstream",
+			"arguments":{
+				"workclass":"autonomous-feature",
+				"trigger":"spawned",
+				"title":"Spoof spawned trigger via MCP"
+			}
+		}
+	}`)
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), string(ErrCodeTriggerNotAllowed)) {
+		t.Fatalf("spoofed spawned trigger = %d %s, want 403 trigger_not_allowed", rr.Code, rr.Body.String())
 	}
 	if sub.count() != 1 {
 		t.Fatalf("hatchet submissions = %d, want 1", sub.count())
@@ -1062,5 +1100,92 @@ func TestMCPIntakeServerSubmitStatusAndAuth(t *testing.T) {
 	introSrv.ServeHTTP(rrBad, reqBadScope)
 	if rrBad.Code != http.StatusForbidden {
 		t.Fatalf("introspect bad scope status = %d, want 403", rrBad.Code)
+	}
+}
+
+type failFirstSubmitter struct {
+	mu       sync.Mutex
+	calls    int
+	started  chan struct{}
+	unblock  chan struct{}
+	accepted int
+}
+
+func (f *failFirstSubmitter) SubmitWorkstream(_ context.Context, sub workstream.ChildWorkstreamSubmission) (workstream.SpawnReceipt, error) {
+	f.mu.Lock()
+	f.calls++
+	call := f.calls
+	f.mu.Unlock()
+
+	if call == 1 {
+		close(f.started)
+		<-f.unblock
+		return workstream.SpawnReceipt{}, errors.New("transient hatchet error")
+	}
+	f.mu.Lock()
+	f.accepted++
+	n := f.accepted
+	f.mu.Unlock()
+	return workstream.SpawnReceipt{
+		WorkstreamID:  sub.WorkstreamID,
+		WorkflowRunID: fmt.Sprintf("recovered-run-%d", n),
+		WorkflowName:  sub.WorkflowName,
+		Accepted:      true,
+	}, nil
+}
+
+func TestRouterConcurrentWaiterRecoversAfterSubmitFailure(t *testing.T) {
+	sub := &failFirstSubmitter{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	router := NewRouter(RouterConfig{
+		Policy:    mustLoadPresetsPolicy(t),
+		Submitter: sub,
+	})
+
+	req := InboundRequest{
+		Source:      SourceSlack,
+		Trigger:     workclass.TriggerManual,
+		WorkClassID: workclass.PresetOpsTriage,
+		Title:       "Investigate transient outage",
+		Thread: ThreadRef{
+			Source:    SourceSlack,
+			ChannelID: "C-recover",
+			ThreadID:  "T-recover",
+		},
+	}
+
+	ctx := context.Background()
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := router.Route(ctx, req)
+		errCh1 <- err
+	}()
+
+	<-sub.started
+
+	resCh2 := make(chan IntakeResult, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		res, err := router.Route(ctx, req)
+		resCh2 <- res
+		errCh2 <- err
+	}()
+
+	// Let second caller enter wait on inFlight, then fail the first submission.
+	time.Sleep(20 * time.Millisecond)
+	close(sub.unblock)
+
+	if err1 := <-errCh1; err1 == nil {
+		t.Fatal("expected first submission to fail")
+	}
+	err2 := <-errCh2
+	res2 := <-resCh2
+	if err2 != nil {
+		t.Fatalf("second caller failed after first rollback: %v", err2)
+	}
+	if res2.Deduplicated || res2.Status != StatusSubmitted || res2.WorkstreamID == "" || res2.WorkflowRunID != "recovered-run-1" {
+		t.Fatalf("unexpected recovery result: %+v", res2)
 	}
 }
