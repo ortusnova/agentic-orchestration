@@ -145,5 +145,14 @@ class PlanState:
 async def watch(state: PlanState, debounce_ms: int, stop: asyncio.Event) -> None:
     """Re-validate whenever a file under the store's openspec/ changes."""
     root = state.store / "openspec"
+    while not stop.is_set() and not root.is_dir():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=2.0)
+        except TimeoutError:
+            pass
+    if stop.is_set():
+        return
+    if state.stale():
+        await asyncio.to_thread(state.refresh)
     async for _changes in awatch(root, debounce=debounce_ms, step=50, stop_event=stop, recursive=True):
         await asyncio.to_thread(state.refresh)

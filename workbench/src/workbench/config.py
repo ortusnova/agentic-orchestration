@@ -312,8 +312,6 @@ class Config:
         huly_project = env.get("WORKBENCH_HULY_PROJECT", "").strip()
         if env.get("WORKBENCH_STORE", "").strip():
             store = Path(env["WORKBENCH_STORE"].strip()).expanduser().resolve()
-            if not (store / "openspec").is_dir():
-                raise ConfigError(f"WORKBENCH_STORE {store} has no openspec/ directory")
             if not huly_project:
                 raise ConfigError("WORKBENCH_HULY_PROJECT is required with WORKBENCH_STORE: the Huly project the store syncs into")
         auth_mode = env.get("WORKBENCH_AUTH_MODE", "").strip().lower()
