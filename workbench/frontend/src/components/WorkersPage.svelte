@@ -1,6 +1,18 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import type { BudgetOverrideBody, EgressSubjectUsage, EgressUsage } from "../lib/api";
+  import type { BillingModeSummary, BudgetOverrideBody, EgressSubjectUsage, EgressUsage, SubscriptionQuota } from "../lib/api";
+  import {
+    aggregateSubscriptionQuota,
+    clampQuotaPct,
+    compareSubjectUsage,
+    formatBillingUsage,
+    formatSubscriptionQuota,
+    formatTokens,
+    hasBillingTelemetry,
+    isQuotaCalibrating,
+    matchSubscriptionQuota,
+    normalizeBillingMode,
+  } from "../lib/billing";
   import { can } from "../lib/identity.svelte";
   import { ACTION_TEXT, capacityText, duration, missingText, releaseText, WAIT_TEXT, WORKER_VERDICT_TEXT, type Fleet } from "../lib/fleet";
   import { graphHref, watchHref } from "../lib/router";
@@ -24,31 +36,61 @@
   const storyHref = (key: string) => graphHref(slug, { epic: key.split("/")[0], selected: key });
   const ago = (t: number | null) => (t == null ? "" : `${duration(now - t)} ago`);
   const canAct = $derived(can("approver"));
+
+  const subscriptionQuotas: SubscriptionQuota[] = $derived(
+    egress?.subscription_quotas ?? fleet?.subscription_quotas ?? [],
+  );
+  const billingModeEntries: BillingModeSummary[] = $derived(
+    Object.values(egress?.billing_modes ?? fleet?.billing_modes ?? {}).sort((a, b) =>
+      a.billing_mode.localeCompare(b.billing_mode),
+    ),
+  );
+  const subQuotaAggregate = $derived(aggregateSubscriptionQuota(subscriptionQuotas));
   const jobSpend: EgressSubjectUsage[] = $derived(
-    Object.values(egress?.jobs ?? {}).sort((a, b) => b.cost_usd - a.cost_usd || a.id.localeCompare(b.id)),
+    Object.values(egress?.jobs ?? {}).sort(compareSubjectUsage),
   );
   const workstreamSpend: EgressSubjectUsage[] = $derived(
-    Object.values(egress?.workstreams ?? {}).sort((a, b) => b.cost_usd - a.cost_usd || a.id.localeCompare(b.id)),
+    Object.values(egress?.workstreams ?? {}).sort(compareSubjectUsage),
+  );
+  const showEgress = $derived(
+    Boolean(
+      egress?.configured
+      || egress?.acp_gateway_configured
+      || subscriptionQuotas.length
+      || billingModeEntries.length
+      || jobSpend.length
+      || workstreamSpend.length,
+    ),
   );
 
   let overrideBusy = $state<string | null>(null);
   let overrideErr = $state("");
   let overrideMsg = $state("");
 
-  function fmtUSD(v: number): string {
-    return `$${v.toFixed(v < 0.01 && v > 0 ? 4 : 2)}`;
+  function subjectUsageDisplay(sub: EgressSubjectUsage): string {
+    const mode = normalizeBillingMode(sub.billing_mode);
+    const quota = mode === "subscription" ? matchSubscriptionQuota(sub, subscriptionQuotas) : null;
+    return formatBillingUsage(sub, quota);
   }
 
-  async function grantOverride(sub: EgressSubjectUsage, opts: { add_usd?: number; reset_runaway?: boolean }) {
+  async function grantOverride(
+    sub: EgressSubjectUsage,
+    opts: { add_usd?: number; add_tokens?: number; reset_runaway?: boolean },
+  ) {
     if (!onoverride || overrideBusy) return;
     const key = `${sub.scope}:${sub.id}`;
     overrideBusy = key;
     overrideErr = "";
     overrideMsg = "";
+    const reason = opts.reset_runaway
+      ? "operator reset runaway lock from workbench"
+      : opts.add_usd
+        ? `operator granted +$${opts.add_usd} from workbench`
+        : `operator granted +${formatTokens(opts.add_tokens ?? 0)} from workbench`;
     const body: BudgetOverrideBody = {
       ...(sub.scope === "job" ? { job: sub.id } : { workstream_id: sub.id }),
       ...opts,
-      reason: opts.reset_runaway ? "operator reset runaway lock from workbench" : `operator granted +$${opts.add_usd ?? 0} from workbench`,
+      reason,
     };
     const err = await onoverride(body);
     overrideBusy = null;
@@ -77,6 +119,7 @@
   {/if}
 
   {#each fleet?.workers ?? [] as w (w.sortie + "/" + w.name)}
+    {@const showJobUsage = w.jobs.some((j) => hasBillingTelemetry(j)) || w.stuck.some((s) => hasBillingTelemetry(s))}
     <section class="row" data-worker-row={w.name} aria-labelledby="w-{w.name}">
       <header>
         <h2 id="w-{w.name}">{w.name}<span class="chip {w.verdict}">{WORKER_VERDICT_TEXT[w.verdict]}</span></h2>
@@ -88,7 +131,17 @@
       <h3>Jobs</h3>
       {#if w.jobs.length || w.stuck.length}
         <table>
-          <thead><tr><th scope="col">Slot</th><th scope="col">Story</th><th scope="col">Phase</th><th scope="col">Current step</th><th scope="col" class="n">Time</th><th scope="col"></th></tr></thead>
+          <thead>
+            <tr>
+              <th scope="col">Slot</th>
+              <th scope="col">Story</th>
+              <th scope="col">Phase</th>
+              <th scope="col">Current step</th>
+              {#if showJobUsage}<th scope="col" class="n">Usage</th>{/if}
+              <th scope="col" class="n">Time</th>
+              <th scope="col"></th>
+            </tr>
+          </thead>
           <tbody>
             {#each w.jobs as j (j.identifier)}
               <tr data-job={j.identifier} class:held={!!j.hold}>
@@ -96,6 +149,15 @@
                 <td>{#if j.key}<a href={storyHref(j.key)}>{j.label}</a>{:else}{j.label}{/if}<small>{j.identifier}</small></td>
                 <td>{j.phase_text}{#if j.hold}<small class="warn">{j.hold.reason}</small>{/if}</td>
                 <td class="mono" data-step>{j.step ?? (w.known?.steps === false ? "not reported by its Sortie" : "—")}{#if j.step_at}<small>{ago(j.step_at)}</small>{/if}</td>
+                {#if showJobUsage}
+                  <td class="n" data-job-billing={hasBillingTelemetry(j) ? normalizeBillingMode(j.billing_mode) : undefined}>
+                    {#if hasBillingTelemetry(j)}
+                      {formatBillingUsage(j, matchSubscriptionQuota(j, subscriptionQuotas))}
+                    {:else}
+                      —
+                    {/if}
+                  </td>
+                {/if}
                 <td class="n">{duration(j.elapsed)}</td>
                 <td>{#if j.key && j.identifier}<a class="btn" data-act="open" href={watchHref(slug, j.key, j.identifier)}>{ACTION_TEXT.open}</a>{/if}</td>
               </tr>
@@ -105,6 +167,15 @@
                 <td class="mono">{s.slot ?? ""}</td>
                 <td>{#if s.key}<a href={storyHref(s.key)}>{s.label}</a>{:else}{s.label}{/if}<small>{s.identifier}</small></td>
                 <td colspan="2" class="warn">stuck: {s.reason}</td>
+                {#if showJobUsage}
+                  <td class="n" data-job-billing={hasBillingTelemetry(s) ? normalizeBillingMode(s.billing_mode) : undefined}>
+                    {#if hasBillingTelemetry(s)}
+                      {formatBillingUsage(s, matchSubscriptionQuota(s, subscriptionQuotas))}
+                    {:else}
+                      —
+                    {/if}
+                  </td>
+                {/if}
                 <td class="n">{duration(s.since != null ? now - s.since : null)}</td>
                 <td>{#if s.key}<a class="btn go" data-act={s.action} href={storyHref(s.key)}>{s.action ? ACTION_TEXT[s.action] : ACTION_TEXT.story}</a>{/if}</td>
               </tr>
@@ -165,11 +236,91 @@
     </section>
   {/if}
 
-  {#if egress?.configured}
+  {#if showEgress}
     <section class="row" data-egress-usage aria-labelledby="egress-h">
       <h2 id="egress-h">LLM spend &amp; quotas</h2>
+      {#if egress?.warnings?.length}
+        {#each egress.warnings as warn, i (i)}
+          <p class="cap warn" role="status">{warn}</p>
+        {/each}
+      {/if}
       {#if overrideErr}<p class="cap warn" role="alert">{overrideErr}</p>{/if}
       {#if overrideMsg}<p class="cap" role="status">{overrideMsg}</p>{/if}
+
+      {#if billingModeEntries.length}
+        <ul class="mode-strip" data-billing-modes>
+          {#each billingModeEntries as bm (bm.billing_mode)}
+            {@const mode = normalizeBillingMode(bm.billing_mode)}
+            {@const pct = mode === "subscription" ? clampQuotaPct(subQuotaAggregate.estimated_quota_used_pct) : null}
+            <li class="mode-card" data-billing-mode={mode}>
+              <span class="chip mode-{mode}">{mode}</span>
+              <b class="mode-val" data-mode-value>{formatBillingUsage(bm, mode === "subscription" ? subQuotaAggregate : null)}</b>
+              {#if mode === "subscription" && pct != null}
+                <span class="qbar" data-quota-bar role="progressbar" aria-label="Subscription quota used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+                  <span class="qfill" style="width: {pct}%"></span>
+                </span>
+              {/if}
+              <small>
+                {#if mode === "api"}{formatTokens(bm.total_tokens)} · {/if}{bm.requests} {bm.requests === 1 ? "req" : "reqs"}
+              </small>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+
+      {#if subscriptionQuotas.length}
+        <h3>Subscription quotas</h3>
+        <table data-subscription-quotas>
+          <thead>
+            <tr>
+              <th scope="col">Bucket</th>
+              <th scope="col">Window usage</th>
+              <th scope="col" class="n">Est. capacity</th>
+              <th scope="col">Confidence</th>
+              <th scope="col" class="n">Samples</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each subscriptionQuotas as q (`${q.source ?? ""}:${q.provider}/${q.account}/${q.model}`)}
+              {@const pct = clampQuotaPct(q.estimated_quota_used_pct)}
+              {@const calibrating = isQuotaCalibrating(q)}
+              <tr
+                data-subscription-quota={`${q.provider}/${q.account}/${q.model}`}
+                data-quota-calibrating={calibrating ? "true" : undefined}
+              >
+                <td class="mono">
+                  {q.provider}/{q.account}/{q.model}
+                  {#if q.source}<small>{q.source}</small>{/if}
+                </td>
+                <td data-quota-usage>
+                  <div class="quota-cell">
+                    <span>{formatSubscriptionQuota(q)}</span>
+                    {#if pct != null}
+                      <span
+                        class="qbar"
+                        data-quota-bar
+                        role="progressbar"
+                        aria-label={`Estimated quota for ${q.provider}/${q.account}/${q.model}`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(pct)}
+                      >
+                        <span class="qfill" style="width: {pct}%"></span>
+                      </span>
+                    {/if}
+                  </div>
+                </td>
+                <td class="n">
+                  {q.estimated_window_capacity_tokens != null ? formatTokens(q.estimated_window_capacity_tokens) : "calibrating"}
+                </td>
+                <td><span class="chip conf-{q.confidence}">{q.confidence}</span></td>
+                <td class="n">{q.calibration_samples}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
+
       {#if jobSpend.length || workstreamSpend.length}
         {#if jobSpend.length}
           <h3>By job</h3>
@@ -178,19 +329,22 @@
               <tr>
                 <th scope="col">Job</th>
                 <th scope="col">Workstream</th>
+                <th scope="col">Mode</th>
                 <th scope="col" class="n">Tokens</th>
-                <th scope="col" class="n">Spend / limit</th>
+                <th scope="col" class="n">Usage / limit</th>
                 <th scope="col">Status</th>
                 {#if canAct && onoverride}<th scope="col">Override</th>{/if}
               </tr>
             </thead>
             <tbody>
               {#each jobSpend as j (j.id)}
-                <tr data-egress-job={j.id} class:held={j.blocked}>
+                {@const mode = normalizeBillingMode(j.billing_mode)}
+                <tr data-egress-job={j.id} data-billing-mode={mode} class:held={j.blocked}>
                   <td class="mono">{j.id}</td>
                   <td class="mono">{j.workstream_id || j.id}</td>
-                  <td class="n">{j.total_tokens.toLocaleString()}</td>
-                  <td class="n">{fmtUSD(j.cost_usd)}{#if j.limit_usd > 0} / {fmtUSD(j.limit_usd)}{/if}</td>
+                  <td><span class="chip mode-{mode}">{mode}</span></td>
+                  <td class="n" title={`${j.total_tokens.toLocaleString()} tokens`}>{formatTokens(j.total_tokens)}</td>
+                  <td class="n" data-usage-display>{subjectUsageDisplay(j)}</td>
                   <td>
                     {#if j.blocked}
                       <span class="chip stuck">{j.stop_reason || "blocked"}</span>
@@ -200,10 +354,17 @@
                   </td>
                   {#if canAct && onoverride}
                     <td>
-                      <button type="button" class="btn" data-act="grant-budget" disabled={overrideBusy === `job:${j.id}`}
-                        onclick={() => grantOverride(j, { add_usd: 5, reset_runaway: j.runaway_locked })}>
-                        {j.runaway_locked ? "Reset lock +$5" : "+$5 budget"}
-                      </button>
+                      {#if mode === "api"}
+                        <button type="button" class="btn" data-act="grant-budget" disabled={overrideBusy === `job:${j.id}`}
+                          onclick={() => grantOverride(j, { add_usd: 5, reset_runaway: j.runaway_locked })}>
+                          {j.runaway_locked ? "Reset lock +$5" : "+$5 budget"}
+                        </button>
+                      {:else}
+                        <button type="button" class="btn" data-act="grant-budget" disabled={overrideBusy === `job:${j.id}`}
+                          onclick={() => grantOverride(j, { add_tokens: 100_000, reset_runaway: j.runaway_locked })}>
+                          {j.runaway_locked ? "Reset lock +100k tok" : "+100k tok"}
+                        </button>
+                      {/if}
                     </td>
                   {/if}
                 </tr>
@@ -217,18 +378,21 @@
             <thead>
               <tr>
                 <th scope="col">Workstream</th>
+                <th scope="col">Mode</th>
                 <th scope="col" class="n">Tokens</th>
-                <th scope="col" class="n">Spend / limit</th>
+                <th scope="col" class="n">Usage / limit</th>
                 <th scope="col">Status</th>
                 {#if canAct && onoverride}<th scope="col">Override</th>{/if}
               </tr>
             </thead>
             <tbody>
               {#each workstreamSpend as ws (ws.id)}
-                <tr data-egress-workstream={ws.id} class:held={ws.blocked}>
+                {@const mode = normalizeBillingMode(ws.billing_mode)}
+                <tr data-egress-workstream={ws.id} data-billing-mode={mode} class:held={ws.blocked}>
                   <td class="mono">{ws.id}</td>
-                  <td class="n">{ws.total_tokens.toLocaleString()}</td>
-                  <td class="n">{fmtUSD(ws.cost_usd)}{#if ws.limit_usd > 0} / {fmtUSD(ws.limit_usd)}{/if}</td>
+                  <td><span class="chip mode-{mode}">{mode}</span></td>
+                  <td class="n" title={`${ws.total_tokens.toLocaleString()} tokens`}>{formatTokens(ws.total_tokens)}</td>
+                  <td class="n" data-usage-display>{subjectUsageDisplay(ws)}</td>
                   <td>
                     {#if ws.blocked}
                       <span class="chip stuck">{ws.stop_reason || "blocked"}</span>
@@ -238,10 +402,17 @@
                   </td>
                   {#if canAct && onoverride}
                     <td>
-                      <button type="button" class="btn" data-act="grant-ws-budget" disabled={overrideBusy === `workstream:${ws.id}`}
-                        onclick={() => grantOverride(ws, { add_usd: 10, reset_runaway: ws.runaway_locked })}>
-                        {ws.runaway_locked ? "Reset lock +$10" : "+$10 budget"}
-                      </button>
+                      {#if mode === "api"}
+                        <button type="button" class="btn" data-act="grant-ws-budget" disabled={overrideBusy === `workstream:${ws.id}`}
+                          onclick={() => grantOverride(ws, { add_usd: 10, reset_runaway: ws.runaway_locked })}>
+                          {ws.runaway_locked ? "Reset lock +$10" : "+$10 budget"}
+                        </button>
+                      {:else}
+                        <button type="button" class="btn" data-act="grant-ws-budget" disabled={overrideBusy === `workstream:${ws.id}`}
+                          onclick={() => grantOverride(ws, { add_tokens: 250_000, reset_runaway: ws.runaway_locked })}>
+                          {ws.runaway_locked ? "Reset lock +250k tok" : "+250k tok"}
+                        </button>
+                      {/if}
                     </td>
                   {/if}
                 </tr>
@@ -249,8 +420,8 @@
             </tbody>
           </table>
         {/if}
-      {:else}
-        <p class="cap">No metered LLM requests recorded yet.</p>
+      {:else if !subscriptionQuotas.length && !billingModeEntries.length}
+        <p class="cap">No LLM usage recorded yet.</p>
       {/if}
     </section>
   {/if}
@@ -270,6 +441,18 @@
   .chip.stuck { border-color: #e9b8b3; background: #fbeceb; color: #8f241d; }
   .chip.moving { border-color: #bcd6c6; background: var(--done-tint); color: var(--done); }
   .chip.draining { border-color: #ecd9a8; background: var(--amber-tint); color: var(--amber-ink); }
+  .chip.mode-subscription { border-color: #c5d3ea; background: #eef4fc; color: #1d4b8f; }
+  .chip.mode-local { border-color: #bcd6c6; background: var(--done-tint); color: var(--done); }
+  .chip.conf-high { border-color: #bcd6c6; background: var(--done-tint); color: var(--done); }
+  .chip.conf-medium { border-color: #c5d3ea; background: #eef4fc; color: #1d4b8f; }
+  .chip.conf-low, .chip.conf-uncalibrated { border-color: #ecd9a8; background: var(--amber-tint); color: var(--amber-ink); }
+  .mode-strip { display: flex; flex-wrap: wrap; gap: 10px; list-style: none; margin: 12px 0 6px; }
+  .mode-card { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--panel); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .mode-val { font-weight: 700; }
+  .mode-card small { font-size: 11px; color: var(--mute); }
+  .quota-cell { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+  .qbar { display: inline-block; width: 72px; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; flex: none; }
+  .qfill { display: block; height: 100%; border-radius: 999px; background: #2d66b8; }
   .use { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 6px; list-style: none; font-size: 12.5px; font-variant-numeric: tabular-nums; }
   .reasons { margin-top: 6px; list-style: none; font-size: 13px; color: var(--ink); }
   .reasons li[data-reason]:not([data-reason="moving"]):not([data-reason="idle"]):not([data-reason="cap_full"]) { color: #8f241d; }

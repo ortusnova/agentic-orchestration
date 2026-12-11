@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -73,6 +73,200 @@ def _confidence_for_samples(samples: int) -> str:
     return "high"
 
 
+def format_tokens(tokens: Any) -> str:
+    """Format a token count concisely (e.g. ``850 tok``, ``18.1k tok``, ``42.3k tok``, ``1.2M tok``)."""
+    n = max(0, _as_int(tokens))
+    if n < 1_000:
+        return f"{n} tok"
+    if n < 999_950:
+        return f"{n / 1_000:.1f}k tok"
+    if n < 999_950_000:
+        return f"{n / 1_000_000:.1f}M tok"
+    return f"{n / 1_000_000_000:.1f}B tok"
+
+
+def format_usd(cost: Any) -> str | None:
+    """Format a nullable USD cost without ever producing ``$0.0000``."""
+    val = _as_opt_float(cost)
+    if val is None:
+        return None
+    if val == 0.0:
+        return "$0.00"
+    if abs(val) < 0.0001:
+        return "<$0.0001"
+    if abs(val) < 0.01:
+        return f"${val:.4f}"
+    return f"${val:.2f}"
+
+
+def format_quota_status(estimated_quota_used_pct: Any, calibration_samples: Any = 0) -> str:
+    """Format empirical subscription quota usage (e.g. ``~18% est. quota`` or ``calibrating``)."""
+    pct = _as_opt_float(estimated_quota_used_pct)
+    if pct is not None:
+        return f"~{max(0, round(pct))}% est. quota"
+    _ = _as_int(calibration_samples)
+    return "calibrating"
+
+
+def format_billing_usage(
+    billing_mode: Any,
+    *,
+    cost_usd: Any = None,
+    total_tokens: Any = 0,
+    estimated_quota_used_pct: Any = None,
+    calibration_samples: Any = 0,
+    limit_usd: Any = None,
+) -> str:
+    """Render one billing-mode usage string across ``api``, ``subscription``, and ``local``."""
+    mode = normalize_billing_mode(billing_mode, default="api")
+    tok_text = format_tokens(total_tokens)
+    if mode == "api":
+        usd = format_usd(cost_usd)
+        if usd is not None:
+            lim = _as_opt_float(limit_usd)
+            if lim is not None and lim > 0:
+                lim_text = format_usd(lim)
+                if lim_text is not None:
+                    return f"{usd} / {lim_text}"
+            return usd
+        return tok_text
+    if mode == "subscription":
+        return f"{tok_text} · {format_quota_status(estimated_quota_used_pct, calibration_samples)}"
+    return f"local · {tok_text}"
+
+
+def subject_usage_sort_key(entry: Mapping[str, Any]) -> tuple[int, float, int, str]:
+    """Deterministic null-safe sort key for job/workstream usage entries.
+
+    API entries with finite ``cost_usd`` sort first by cost descending, followed
+    by null-cost (``subscription`` / ``local``) entries sorted by ``total_tokens``
+    descending, tie-breaking by ``id``.
+    """
+    cost = _as_opt_float(entry.get("cost_usd"))
+    has_cost = 0 if cost is not None else 1
+    cost_val = -(cost if cost is not None else 0.0)
+    tok_val = -max(0, _as_int(entry.get("total_tokens")))
+    ident = str(entry.get("id") or "")
+    return (has_cost, cost_val, tok_val, ident)
+
+
+def match_subscription_quota(
+    entry: Mapping[str, Any],
+    quotas: Sequence[Mapping[str, Any]] | None,
+) -> Mapping[str, Any] | None:
+    """Find the most specific matching subscription quota entry for a subject or run."""
+    if not quotas:
+        return None
+    provider = str(entry.get("provider") or "").strip()
+    account = str(entry.get("account") or "").strip()
+    model = str(entry.get("model") or "").strip()
+    if provider or account or model:
+        for q in quotas:
+            if (
+                (not provider or q.get("provider") == provider)
+                and (not account or q.get("account") == account)
+                and (not model or q.get("model") == model)
+            ):
+                return q
+        if provider and model:
+            for q in quotas:
+                if q.get("provider") == provider and q.get("model") == model:
+                    return q
+        if provider:
+            for q in quotas:
+                if q.get("provider") == provider:
+                    return q
+    if len(quotas) == 1:
+        return quotas[0]
+    return None
+
+
+def aggregate_subscription_quota_pct(
+    quotas: Sequence[Mapping[str, Any]] | None,
+) -> tuple[float | None, int]:
+    """Return ``(max_pct, max_samples)`` across subscription quotas with an estimate, or ``(None, 0)``."""
+    if not quotas:
+        return None, 0
+    best_pct: float | None = None
+    best_samples = 0
+    for q in quotas:
+        pct = _as_opt_float(q.get("estimated_quota_used_pct"))
+        samples = max(0, _as_int(q.get("calibration_samples")))
+        if pct is not None:
+            if best_pct is None or pct > best_pct:
+                best_pct = pct
+                best_samples = samples
+        elif samples > best_samples:
+            best_samples = samples
+    return best_pct, best_samples
+
+
+def normalize_subject_usage(
+    entry: Mapping[str, Any],
+    *,
+    default_id: str = "",
+    default_scope: str = "job",
+) -> dict[str, Any]:
+    """Normalize a cp-egress job or workstream usage record without coercing null cost_usd to 0."""
+    out = dict(entry)
+    mode = normalize_billing_mode(entry.get("billing_mode"), default="api")
+    input_tokens = max(0, _as_int(entry.get("input_tokens")))
+    output_tokens = max(0, _as_int(entry.get("output_tokens")))
+    cache_read_tokens = max(0, _as_int(entry.get("cache_read_tokens")))
+    cache_write_tokens = max(0, _as_int(entry.get("cache_write_tokens")))
+    computed_total = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
+    total_tokens = max(0, _as_int(entry.get("total_tokens"), computed_total))
+    cost_usd = None if mode in ("subscription", "local") else _as_opt_float(entry.get("cost_usd"))
+
+    out.update(
+        {
+            "id": str(entry.get("id") or default_id),
+            "scope": str(entry.get("scope") or default_scope),
+            "billing_mode": mode,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "total_tokens": total_tokens,
+            "cost_usd": cost_usd,
+            "requests": max(0, _as_int(entry.get("requests"))),
+        }
+    )
+    if mode == "subscription":
+        if "estimated_quota_used_pct" in entry:
+            pct = _as_opt_float(entry.get("estimated_quota_used_pct"))
+            out["estimated_quota_used_pct"] = round(pct, 2) if pct is not None else None
+        if "calibration_samples" in entry:
+            samples = max(0, _as_int(entry.get("calibration_samples")))
+            out["calibration_samples"] = samples
+            raw_conf = str(entry.get("confidence") or "").strip().lower()
+            out["confidence"] = raw_conf if raw_conf in VALID_QUOTA_CONFIDENCE else _confidence_for_samples(samples)
+        elif "confidence" in entry:
+            raw_conf = str(entry.get("confidence") or "").strip().lower()
+            out["confidence"] = raw_conf if raw_conf in VALID_QUOTA_CONFIDENCE else "uncalibrated"
+        if "window_tokens_used" in entry or "tokens_consumed_in_window" in entry:
+            raw_w = entry.get("window_tokens_used")
+            if raw_w is None:
+                raw_w = entry.get("tokens_consumed_in_window")
+            out["window_tokens_used"] = max(0, _as_int(raw_w, total_tokens))
+    return out
+
+
+def normalize_usage_subjects(
+    raw: Any,
+    *,
+    default_scope: str = "job",
+) -> dict[str, dict[str, Any]]:
+    """Normalize a jobs or workstreams usage map."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, val in raw.items():
+        if isinstance(val, Mapping):
+            out[str(key)] = normalize_subject_usage(val, default_id=str(key), default_scope=default_scope)
+    return out
+
+
 def normalize_subscription_quota(entry: Mapping[str, Any], *, source: str = "") -> dict[str, Any]:
     """Normalize a subscription_quotas (or legacy subscription_windows) record into a uniform dict."""
     provider = str(entry.get("provider") or "default").strip() or "default"
@@ -86,7 +280,10 @@ def normalize_subscription_quota(entry: Mapping[str, Any], *, source: str = "") 
     cache_write_tokens = max(0, _as_int(entry.get("cache_write_tokens")))
     computed_total = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
     total_tokens = max(0, _as_int(entry.get("total_tokens"), computed_total))
-    tokens_consumed = max(0, _as_int(entry.get("tokens_consumed_in_window"), total_tokens))
+    raw_window_tokens = entry.get("tokens_consumed_in_window")
+    if raw_window_tokens is None:
+        raw_window_tokens = entry.get("window_tokens_used")
+    tokens_consumed = max(0, _as_int(raw_window_tokens, total_tokens))
 
     calibration_samples = max(0, _as_int(entry.get("calibration_samples")))
     raw_conf = str(entry.get("confidence") or "").strip().lower()
@@ -136,6 +333,7 @@ def normalize_subscription_quota(entry: Mapping[str, Any], *, source: str = "") 
         "cache_read_tokens": cache_read_tokens,
         "cache_write_tokens": cache_write_tokens,
         "tokens_consumed_in_window": tokens_consumed,
+        "window_tokens_used": tokens_consumed,
         "total_tokens": total_tokens,
         "requests": max(0, _as_int(entry.get("requests"))),
         "estimated_window_tokens": seed_tokens,
