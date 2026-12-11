@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -21,10 +22,12 @@ from .acl import (
     validate_acl_scope,
     validate_namespace,
 )
-from .embeddings import Embedder
+from .embeddings import Embedder, EmbeddingError
 from .models import ChunkInput, ContextDocument, ContextSource
 from .redact import Redactor, collect_env_secrets, sanitize_url
 from .store import ContextStore
+
+logger = logging.getLogger(__name__)
 
 ENV_SOURCES_CONFIG = "ORG_CONTEXT_SOURCES_CONFIG"
 ENV_WORKDIR = "ORG_CONTEXT_WORKDIR"
@@ -1120,6 +1123,9 @@ class GitIndexer:
 
         embed_key = _embedder_identity(self._embedder)
         cfg_hash = source.chunk_config_hash(embed_key=embed_key)
+        no_embed_cfg_hash = source.chunk_config_hash(embed_key="none")
+        embed_available = self._embedder is not None
+        embed_fallback_warned = False
         expected_dim = self._embedder.dimension if self._embedder is not None else None
 
         reusable_embeddings: dict[str, tuple[float, ...]] = {}
@@ -1175,12 +1181,17 @@ class GitIndexer:
             doc_id = f"{source.id}:{rel_path}"
 
             prev_doc = existing_docs.get(rel_path)
+            prev_cfg = prev_doc.metadata.get("chunk_config_hash") if prev_doc is not None else None
+            cfg_matches = (
+                prev_cfg == cfg_hash
+                or (not embed_available and prev_cfg == no_embed_cfg_hash)
+            )
             if (
                 prev_doc is not None
                 and prev_doc.content_hash == doc_sha256
                 and prev_doc.acl_scope == doc_acl
                 and prev_doc.namespace == doc_ns
-                and prev_doc.metadata.get("chunk_config_hash") == cfg_hash
+                and cfg_matches
                 and int(prev_doc.metadata.get("chunk_count", 0)) > 0
             ):
                 current_paths.add(rel_path)
@@ -1229,12 +1240,50 @@ class GitIndexer:
                         pending_indices.append(idx)
                         pending_texts.append(chunk.content)
 
-            if pending_texts and self._embedder is not None:
-                new_vectors = self._embedder.embed_texts(pending_texts)
-                for chunk_pos, vec in zip(pending_indices, new_vectors, strict=True):
-                    prepared_vectors[chunk_pos] = vec
-                    reusable_embeddings[chunked.chunks[chunk_pos].content_sha256] = vec
-                chunks_embedded += len(new_vectors)
+            doc_embedded = self._embedder is None or not pending_texts
+            if pending_texts and self._embedder is not None and embed_available:
+                try:
+                    new_vectors = self._embedder.embed_texts(pending_texts)
+                except EmbeddingError as exc:
+                    embed_available = False
+                    if not embed_fallback_warned:
+                        logger.warning(
+                            "embeddings unavailable for %s; falling back to FTS-only chunks: %s",
+                            source.id,
+                            self._redactor.scrub_text(str(exc)),
+                        )
+                        embed_fallback_warned = True
+                    # Keep unchanged FTS-only chunks without redundant DB rewrites.
+                    if (
+                        prev_doc is not None
+                        and prev_doc.content_hash == doc_sha256
+                        and prev_doc.acl_scope == doc_acl
+                        and prev_doc.namespace == doc_ns
+                        and prev_cfg == no_embed_cfg_hash
+                        and int(prev_doc.metadata.get("chunk_count", 0)) > 0
+                    ):
+                        docs_skipped += 1
+                        continue
+                else:
+                    for chunk_pos, vec in zip(pending_indices, new_vectors, strict=True):
+                        prepared_vectors[chunk_pos] = vec
+                        reusable_embeddings[chunked.chunks[chunk_pos].content_sha256] = vec
+                    chunks_embedded += len(new_vectors)
+                    doc_embedded = True
+            elif (
+                not embed_available
+                and prev_doc is not None
+                and prev_doc.content_hash == doc_sha256
+                and prev_doc.acl_scope == doc_acl
+                and prev_doc.namespace == doc_ns
+                and prev_cfg == no_embed_cfg_hash
+                and int(prev_doc.metadata.get("chunk_count", 0)) > 0
+            ):
+                docs_skipped += 1
+                continue
+
+            doc_embed_key = embed_key if doc_embedded else "none"
+            doc_cfg_hash = cfg_hash if doc_embedded else no_embed_cfg_hash
 
             self._store.upsert_document(
                 ContextDocument(
@@ -1253,8 +1302,8 @@ class GitIndexer:
                         "doc_type": chunked.doc_type,
                         "size_bytes": len(raw_bytes),
                         "chunk_count": len(chunked.chunks),
-                        "chunk_config_hash": cfg_hash,
-                        "embed_key": embed_key,
+                        "chunk_config_hash": doc_cfg_hash,
+                        "embed_key": doc_embed_key,
                     },
                 )
             )
@@ -1263,7 +1312,7 @@ class GitIndexer:
             for chunk, vec in zip(chunked.chunks, prepared_vectors, strict=True):
                 chunk_meta = dict(chunk.metadata)
                 chunk_meta["commit_sha"] = checkout.commit_sha
-                chunk_meta["embed_key"] = embed_key
+                chunk_meta["embed_key"] = embed_key if vec is not None else "none"
                 chunk_inputs.append(
                     ChunkInput(
                         chunk_index=chunk.chunk_index,

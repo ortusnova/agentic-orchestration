@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Sequence
 
 from .acl import ACLError, CallerACL, require_caller_acl
-from .embeddings import Embedder
+from .embeddings import Embedder, EmbeddingError
 from .models import ChunkInput, ContextChunk, RankedChunk, SearchHit
 from .store import ContextStore
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_RRF_K = 60
 DEFAULT_CANDIDATE_MULTIPLIER = 4
@@ -211,7 +214,13 @@ class HybridSearcher:
             and self._embedder is not None
             and has_text
         ):
-            effective_embedding = self._embedder.embed_query(query)
+            try:
+                effective_embedding = self._embedder.embed_query(query)
+            except EmbeddingError as exc:
+                logger.warning(
+                    "query embedding unavailable; falling back to lexical FTS search: %s",
+                    exc,
+                )
 
         vector_hits: list[RankedChunk] = []
         if effective_embedding is not None and eff_vec_w > 0.0:

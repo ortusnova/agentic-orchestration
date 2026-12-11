@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from org_context import CallerACL, HashEmbedder, HybridSearcher, SQLiteContextStore
+from org_context import CallerACL, EmbeddingError, HashEmbedder, HybridSearcher, SQLiteContextStore
 from org_context.indexer import (
     GitIndexer,
     GitSourceConfig,
@@ -295,3 +295,95 @@ def test_sync_git_repo_scrubs_token_on_git_error(tmp_path: Path) -> None:
         with pytest.raises(IndexerError) as exc_info:
             indexer.index_source(src)
         assert "fj-secret-token-value" not in str(exc_info.value)
+
+
+def test_indexer_falls_back_to_fts_on_embedding_error_and_backfills_on_recovery(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    remote_repo = tmp_path / "remote-fallback"
+    remote_repo.mkdir()
+    _git(remote_repo, "init", "-b", "main")
+    _write(
+        remote_repo / "docs" / "one.md",
+        "# One\n\nCNPG pgvector recovery runbook guide.\n",
+    )
+    _write(
+        remote_repo / "docs" / "two.md",
+        "# Two\n\nSecondary document using PostgreSQL tsvector lexical search.\n",
+    )
+    _git(remote_repo, "add", "-A")
+    _git(remote_repo, "commit", "-m", "initial commit")
+
+    source = GitSourceConfig(
+        id="fallback-repo",
+        name="Fallback Docs",
+        repo_url=str(remote_repo),
+        branch="main",
+        source_type="docs",
+        acl_scope="public",
+    )
+
+    class _FlakyEmbedder:
+        def __init__(self) -> None:
+            self._inner = HashEmbedder(dimension=8)
+            self.fail = True
+            self.embed_calls = 0
+
+        @property
+        def dimension(self) -> int:
+            return self._inner.dimension
+
+        def embed_query(self, text: str) -> tuple[float, ...]:
+            if self.fail:
+                raise EmbeddingError("upstream unavailable tok-secret-123")
+            return self._inner.embed_query(text)
+
+        def embed_texts(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
+            self.embed_calls += 1
+            if self.fail:
+                raise EmbeddingError("upstream unavailable tok-secret-123")
+            return self._inner.embed_texts(texts)
+
+    embedder = _FlakyEmbedder()
+    workdir = tmp_path / "wd-fallback"
+    with SQLiteContextStore(":memory:", embedding_dimension=8) as store:
+        indexer = GitIndexer(
+            store,
+            embedder=embedder,
+            workdir=workdir,
+            env={"ORG_CONTEXT_EGRESS_TOKEN": "tok-secret-123"},
+        )
+        with caplog.at_level("WARNING", logger="org_context.indexer"):
+            s1 = indexer.index_source(source)
+        # Fails fast after first embedding error while still indexing all docs.
+        assert embedder.embed_calls == 1
+        assert s1.documents_scanned == 2
+        assert s1.documents_indexed == 2
+        assert s1.chunks_embedded == 0
+        assert "tok-secret-123" not in caplog.text
+
+        # Second pass probes once; if still failing, skips redundant DB rewrites.
+        embedder.embed_calls = 0
+        s2 = indexer.index_source(source)
+        assert embedder.embed_calls == 1
+        assert s2.documents_skipped == 2
+        assert s2.documents_indexed == 0
+
+        # Lexical FTS still finds indexed content while embed_query fails.
+        searcher = HybridSearcher(store, embedder=embedder)
+        hits = searcher.search("tsvector lexical", acl=CallerACL.for_public(), limit=5)
+        assert [h.chunk.document_id for h in hits] == ["fallback-repo:docs/two.md"]
+        assert hits[0].vector_score is None
+        assert hits[0].fts_score is not None
+
+        # Once embedder recovers, next pass backfills dense vectors for previously FTS-only docs.
+        embedder.fail = False
+        s3 = indexer.index_source(source)
+        assert s3.documents_indexed == 2
+        assert s3.documents_skipped == 0
+        assert s3.chunks_embedded == 2
+
+        recovered_hits = searcher.search("tsvector lexical", acl=CallerACL.for_public(), limit=5)
+        assert recovered_hits[0].chunk.document_id == "fallback-repo:docs/two.md"
+        assert recovered_hits[0].vector_score is not None
