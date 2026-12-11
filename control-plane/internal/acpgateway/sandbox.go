@@ -92,10 +92,18 @@ type sandboxEntry struct {
 	endpointURL  string
 	sandboxToken []byte // strictly in-memory, zeroed on purge
 	mux          *TunnelMux
+	ready        chan struct{}
+	readyOnce    sync.Once
 	registeredAt time.Time
 	expiresAt    time.Time
 	claimed      bool
 	closed       bool
+}
+
+func (e *sandboxEntry) markReady() {
+	if e.ready != nil {
+		e.readyOnce.Do(func() { close(e.ready) })
+	}
 }
 
 func (e *sandboxEntry) wipeToken() {
@@ -140,6 +148,108 @@ func NewSandboxRegistry(cfg SandboxRegistryConfig) *SandboxRegistry {
 	}
 }
 
+// PendingTunnel holds an in-memory sandbox tunnel reservation created before
+// writing HTTP 101 Switching Protocols so concurrent session claims wait for
+// activation instead of racing with ErrSandboxNotFound.
+type PendingTunnel struct {
+	registry *SandboxRegistry
+	entry    *sandboxEntry
+	once     sync.Once
+}
+
+// Activate attaches mux to the reserved sandbox entry, starts its tunnel read
+// loop, and unblocks any waiting ClaimContext call.
+func (p *PendingTunnel) Activate(mux *TunnelMux) error {
+	if p == nil {
+		return ErrTunnelClosed
+	}
+	if mux == nil {
+		p.Abort()
+		return errors.New("tunnel mux is required")
+	}
+	var activated bool
+	p.once.Do(func() {
+		p.registry.mu.Lock()
+		cur, ok := p.registry.entries[p.entry.key]
+		if ok && cur == p.entry && !p.entry.closed {
+			p.entry.mux = mux
+			mux.start()
+			p.entry.markReady()
+			activated = true
+		} else {
+			p.entry.markReady()
+		}
+		p.registry.mu.Unlock()
+	})
+	if !activated {
+		return ErrTunnelClosed
+	}
+	return nil
+}
+
+// Abort removes an unactivated pending tunnel reservation, purges its token,
+// and wakes any waiting ClaimContext with ErrSandboxNotFound.
+func (p *PendingTunnel) Abort() {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		p.registry.deleteEntry(p.entry)
+	})
+}
+
+func (r *SandboxRegistry) purgeIfExpiredLocked(key SandboxKey, now time.Time) (*TunnelMux, error) {
+	existing, ok := r.entries[key]
+	if !ok {
+		return nil, nil
+	}
+	if now.Before(existing.expiresAt) {
+		return nil, ErrSandboxConflict
+	}
+	mux := existing.mux
+	r.purgeLocked(key, existing)
+	return mux, nil
+}
+
+// ReserveTunnel atomically reserves key before writing HTTP 101 Switching
+// Protocols so conflicting dials are rejected prior to hijacking and concurrent
+// session claims wait for Activate rather than observing ErrSandboxNotFound.
+func (r *SandboxRegistry) ReserveTunnel(key SandboxKey, worker, token string, ttl time.Duration) (*PendingTunnel, error) {
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("sandbox_token is required")
+	}
+	if ttl <= 0 {
+		ttl = DefaultSandboxTTL
+	}
+	now := r.now()
+
+	r.mu.Lock()
+	expiredMux, err := r.purgeIfExpiredLocked(key, now)
+	if err != nil {
+		r.mu.Unlock()
+		return nil, err
+	}
+	e := &sandboxEntry{
+		key:          key,
+		mode:         SandboxModeTunnel,
+		worker:       strings.TrimSpace(worker),
+		endpointURL:  "http://sandboxmcp.tunnel/mcp",
+		sandboxToken: []byte(token),
+		ready:        make(chan struct{}),
+		registeredAt: now,
+		expiresAt:    now.Add(ttl),
+	}
+	r.entries[key] = e
+	r.mu.Unlock()
+	if expiredMux != nil {
+		_ = expiredMux.Close()
+	}
+	return &PendingTunnel{registry: r, entry: e}, nil
+}
+
 // RegisterTunnel registers an outbound worker reverse tunnel for key with an
 // in-memory single-use sandbox_token.
 func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, mux *TunnelMux, ttl time.Duration) error {
@@ -158,12 +268,10 @@ func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, m
 	now := r.now()
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if existing, ok := r.entries[key]; ok {
-		if now.Before(existing.expiresAt) {
-			return ErrSandboxConflict
-		}
-		r.purgeLocked(key, existing)
+	expiredMux, err := r.purgeIfExpiredLocked(key, now)
+	if err != nil {
+		r.mu.Unlock()
+		return err
 	}
 	r.entries[key] = &sandboxEntry{
 		key:          key,
@@ -174,6 +282,10 @@ func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, m
 		mux:          mux,
 		registeredAt: now,
 		expiresAt:    now.Add(ttl),
+	}
+	r.mu.Unlock()
+	if expiredMux != nil {
+		_ = expiredMux.Close()
 	}
 	return nil
 }
@@ -197,12 +309,10 @@ func (r *SandboxRegistry) RegisterHTTP(key SandboxKey, rawURL, token string, ttl
 	now := r.now()
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if existing, ok := r.entries[key]; ok {
-		if now.Before(existing.expiresAt) {
-			return ErrSandboxConflict
-		}
-		r.purgeLocked(key, existing)
+	expiredMux, err := r.purgeIfExpiredLocked(key, now)
+	if err != nil {
+		r.mu.Unlock()
+		return err
 	}
 	r.entries[key] = &sandboxEntry{
 		key:          key,
@@ -212,6 +322,10 @@ func (r *SandboxRegistry) RegisterHTTP(key SandboxKey, rawURL, token string, ttl
 		sandboxToken: []byte(token),
 		registeredAt: now,
 		expiresAt:    now.Add(ttl),
+	}
+	r.mu.Unlock()
+	if expiredMux != nil {
+		_ = expiredMux.Close()
 	}
 	return nil
 }
@@ -256,26 +370,62 @@ func (l *SandboxLease) bearerHeader() (string, bool) {
 
 // Claim atomically claims the single-use sandbox registration for key.
 func (r *SandboxRegistry) Claim(key SandboxKey) (*SandboxLease, error) {
+	return r.ClaimContext(context.Background(), key)
+}
+
+// ClaimContext atomically claims the single-use sandbox registration for key,
+// waiting until any in-flight tunnel reservation completes Activate or Abort.
+func (r *SandboxRegistry) ClaimContext(ctx context.Context, key SandboxKey) (*SandboxLease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
-	now := r.now()
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.entries[key]
-	if !ok {
-		return nil, ErrSandboxNotFound
+	for {
+		now := r.now()
+		r.mu.Lock()
+		e, ok := r.entries[key]
+		if !ok {
+			r.mu.Unlock()
+			return nil, ErrSandboxNotFound
+		}
+		if !now.Before(e.expiresAt) {
+			mux := e.mux
+			r.purgeLocked(key, e)
+			r.mu.Unlock()
+			if mux != nil {
+				_ = mux.Close()
+			}
+			return nil, ErrSandboxNotFound
+		}
+		if e.claimed {
+			r.mu.Unlock()
+			return nil, ErrSandboxAlreadyClaimed
+		}
+		ready := e.ready
+		if ready != nil {
+			select {
+			case <-ready:
+			default:
+				r.mu.Unlock()
+				select {
+				case <-ready:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
+		if e.closed || (e.mode == SandboxModeTunnel && e.mux == nil) {
+			r.mu.Unlock()
+			return nil, ErrSandboxNotFound
+		}
+		e.claimed = true
+		r.mu.Unlock()
+		return &SandboxLease{registry: r, entry: e}, nil
 	}
-	if !now.Before(e.expiresAt) {
-		r.purgeLocked(key, e)
-		return nil, ErrSandboxNotFound
-	}
-	if e.claimed {
-		return nil, ErrSandboxAlreadyClaimed
-	}
-	e.claimed = true
-	return &SandboxLease{registry: r, entry: e}, nil
 }
 
 // HasActive reports whether key currently has an unexpired registration.
@@ -284,7 +434,7 @@ func (r *SandboxRegistry) HasActive(key SandboxKey) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	e, ok := r.entries[key]
-	return ok && now.Before(e.expiresAt)
+	return ok && !e.closed && now.Before(e.expiresAt)
 }
 
 // Delete removes key's registration, zeroes its single-use sandbox_token, and
@@ -305,6 +455,9 @@ func (r *SandboxRegistry) Delete(key SandboxKey) bool {
 // DeleteIfMux removes key only if the currently registered entry holds mux
 // (used by tunnel close callbacks so a stale callback never drops a newer entry).
 func (r *SandboxRegistry) DeleteIfMux(key SandboxKey, mux *TunnelMux) {
+	if mux == nil {
+		return
+	}
 	r.mu.Lock()
 	if e, ok := r.entries[key]; ok && e.mux == mux {
 		r.purgeLocked(key, e)
@@ -323,6 +476,7 @@ func (r *SandboxRegistry) deleteEntry(e *sandboxEntry) {
 	} else if !e.closed {
 		e.closed = true
 		e.wipeToken()
+		e.markReady()
 		mux = e.mux
 	}
 	r.mu.Unlock()
@@ -388,6 +542,7 @@ func (r *SandboxRegistry) Stats() SandboxStats {
 func (r *SandboxRegistry) purgeLocked(key SandboxKey, e *sandboxEntry) {
 	e.closed = true
 	e.wipeToken()
+	e.markReady()
 	delete(r.entries, key)
 }
 

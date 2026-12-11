@@ -603,31 +603,31 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if g.sandboxes.HasActive(key) {
-		writeJSONError(w, http.StatusConflict, ErrSandboxConflict.Error())
+	if g.baseCtx.Err() != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "gateway shutting down")
 		return
 	}
 
-	var muxRef *TunnelMux
-	var muxMu sync.Mutex
-	mux, err := AcceptTunnel(w, r, func() {
-		muxMu.Lock()
-		m := muxRef
-		muxMu.Unlock()
-		if m != nil {
-			g.sandboxes.DeleteIfMux(key, m)
-		}
-	})
+	pending, err := g.sandboxes.ReserveTunnel(key, worker, sandboxTok, DefaultSandboxTTL)
 	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrSandboxConflict) {
+			status = http.StatusConflict
+		}
+		writeJSONError(w, status, err.Error())
 		return
 	}
-	muxMu.Lock()
-	muxRef = mux
-	muxMu.Unlock()
 
-	if err := g.sandboxes.RegisterTunnel(key, worker, sandboxTok, mux, DefaultSandboxTTL); err != nil {
-		_ = mux.Close()
-		g.log.Warn("acp-gateway tunnel: registration rejected",
+	conn, rw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		pending.Abort()
+		writeJSONError(w, http.StatusInternalServerError, "connection hijack failed")
+		return
+	}
+	if err := writeTunnelSwitchingProtocols(conn, rw); err != nil {
+		_ = conn.Close()
+		pending.Abort()
+		g.log.Warn("acp-gateway tunnel: upgrade response failed",
 			slog.String("worker", worker),
 			slog.String("job_id", key.JobID),
 			slog.Uint64("attempt", key.Attempt),
@@ -635,13 +635,20 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
-	// Guard against the peer closing between AcceptTunnel and RegisterTunnel,
-	// before the map entry existed for onClose to delete.
-	select {
-	case <-mux.Done():
+
+	var mux *TunnelMux
+	mux = newTunnelMux(conn, rw.Reader, false, func() {
 		g.sandboxes.DeleteIfMux(key, mux)
+	})
+	if err := pending.Activate(mux); err != nil {
+		_ = conn.Close()
+		g.log.Warn("acp-gateway tunnel: registration rejected",
+			slog.String("worker", worker),
+			slog.String("job_id", key.JobID),
+			slog.Uint64("attempt", key.Attempt),
+			slog.String("error", err.Error()),
+		)
 		return
-	default:
 	}
 	g.log.Info("acp-gateway tunnel: sandbox registered",
 		slog.String("worker", worker),

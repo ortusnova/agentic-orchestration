@@ -703,15 +703,6 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 				}(st)
 			}
 		}()
-		// Wait briefly for gateway to register the tunnel in memory.
-		deadline := time.Now().Add(2 * time.Second)
-		key := SandboxKey{DispatchID: dispatchID, JobID: jobID, Attempt: attempt}
-		for time.Now().Before(deadline) {
-			if gw.sandboxes.HasActive(key) {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
 		return mux, mcpSrv
 	}
 
@@ -1513,14 +1504,6 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 			}(st)
 		}
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if gw.sandboxes.HasActive(SandboxKey{DispatchID: "d-tun-fwd", JobID: "ONS-103", Attempt: 1}) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
 	tunReport := runGuestSortieSession("d-tun-fwd", "ONS-103", 1, "http://127.0.0.1:47802/mcp")
 	if !strings.Contains(tunReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp") {
 		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /sortie-mcp: %s", tunReport)
@@ -1530,5 +1513,100 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	}
 	if strings.Contains(tunReport, tunnelTok) {
 		t.Fatal("tunnel sandbox_token leaked into agy")
+	}
+}
+
+func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const controlToken = "ctrl-no404-token"
+
+	sortie := startMockSortieIntrospect(t, controlToken, nil)
+	defer sortie.Close()
+
+	cfgFile := filepath.Join(t.TempDir(), "acp-gateway.json")
+	writePolicyFile(t, cfgFile, exe, "model-no404", "normal", nil)
+
+	gw, err := New(Config{
+		ConfigFile:   cfgFile,
+		SortieURL:    sortie.URL,
+		ControlToken: controlToken,
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	gwSrv := httptest.NewServer(gw)
+	defer func() {
+		gwSrv.Close()
+		gw.Close()
+	}()
+
+	// Duplicate DialTunnel for the same key must fail with 409 Conflict before hijack.
+	dupURL := gwSrv.URL + PathSandboxTunnel + "?dispatch_id=dup-1&job_id=ONS-200&attempt=1"
+	dupMux, err := DialTunnel(context.Background(), dupURL, http.Header{
+		DefaultIdentityHeader: {"p1"},
+		"Authorization":       {"Bearer " + controlToken},
+		HeaderSandboxToken:    {"dup-sandbox-tok"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial DialTunnel: %v", err)
+	}
+	_, dupErr := DialTunnel(context.Background(), dupURL, http.Header{
+		DefaultIdentityHeader: {"p1"},
+		"Authorization":       {"Bearer " + controlToken},
+		HeaderSandboxToken:    {"dup-sandbox-tok-2"},
+	}, nil)
+	_ = dupMux.Close()
+	if ref, ok := errors.AsType[*TunnelRefusedError](dupErr); !ok || ref.Status != http.StatusConflict {
+		t.Fatalf("duplicate DialTunnel err = %v, want 409 Conflict", dupErr)
+	}
+
+	// Hammer concurrent DialTunnel -> immediate DialSession with zero sleep/retry.
+	const (
+		workers   = 4
+		perWorker = 5
+	)
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for w := range workers {
+		wg.Add(1)
+		go func(workerIdx int) {
+			defer wg.Done()
+			for iter := range perWorker {
+				dispatchID := fmt.Sprintf("imm-d-%d-%d", workerIdx, iter)
+				jobID := fmt.Sprintf("ONS-IMM-%d-%d", workerIdx, iter)
+				tunURL := fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=1", gwSrv.URL, PathSandboxTunnel, dispatchID, jobID)
+				mux, derr := DialTunnel(context.Background(), tunURL, http.Header{
+					DefaultIdentityHeader: {"p1"},
+					"Authorization":       {"Bearer " + controlToken},
+					HeaderSandboxToken:    {fmt.Sprintf("sb-tok-%d-%d", workerIdx, iter)},
+				}, nil)
+				if derr != nil {
+					errs <- fmt.Errorf("DialTunnel(%s): %w", dispatchID, derr)
+					return
+				}
+
+				sessURL := fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=1", gwSrv.URL, PathACPSession, dispatchID, jobID)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				sc, serr := DialSession(ctx, sessURL, http.Header{
+					"Authorization":    {"Bearer " + controlToken},
+					HeaderWorkstreamID: {"ws-imm"},
+				}, nil)
+				cancel()
+				_ = mux.Close()
+				if serr != nil {
+					errs <- fmt.Errorf("DialSession(%s) immediately after DialTunnel: %w", dispatchID, serr)
+					return
+				}
+				_ = sc.Close()
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

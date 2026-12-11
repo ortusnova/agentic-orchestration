@@ -57,8 +57,9 @@ type TunnelMux struct {
 	r       io.Reader
 	onClose func()
 
-	nextID  atomic.Uint32
-	writeMu sync.Mutex
+	nextID    atomic.Uint32
+	writeMu   sync.Mutex
+	startOnce sync.Once
 
 	mu       sync.Mutex
 	streams  map[uint32]*tunnelStream
@@ -73,6 +74,12 @@ type TunnelMux struct {
 // NewTunnelMux starts multiplexing over conn/r. isClient selects odd stream IDs
 // (worker side) vs even stream IDs (gateway side) so IDs never collide.
 func NewTunnelMux(conn net.Conn, r io.Reader, isClient bool, onClose func()) *TunnelMux {
+	m := newTunnelMux(conn, r, isClient, onClose)
+	m.start()
+	return m
+}
+
+func newTunnelMux(conn net.Conn, r io.Reader, isClient bool, onClose func()) *TunnelMux {
 	if r == nil {
 		r = conn
 	}
@@ -89,8 +96,13 @@ func NewTunnelMux(conn net.Conn, r io.Reader, isClient bool, onClose func()) *Tu
 	} else {
 		m.nextID.Store(2)
 	}
-	go m.readLoop()
 	return m
+}
+
+func (m *TunnelMux) start() {
+	m.startOnce.Do(func() {
+		go m.readLoop()
+	})
 }
 
 // Done returns a channel closed once the tunnel connection has terminated.
@@ -458,6 +470,17 @@ func (osTimeoutError) Error() string   { return "i/o timeout" }
 func (osTimeoutError) Timeout() bool   { return true }
 func (osTimeoutError) Temporary() bool { return true }
 
+const tunnelUpgradeWriteTimeout = 10 * time.Second
+
+func writeTunnelSwitchingProtocols(conn net.Conn, rw *bufio.ReadWriter) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(tunnelUpgradeWriteTimeout))
+	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + TunnelProtocol + "\r\n\r\n"); err != nil {
+		return err
+	}
+	return rw.Flush()
+}
+
 // AcceptTunnel validates the Upgrade: ortus-sandbox-tunnel/1 header, hijacks
 // the HTTP/1.1 connection, replies 101 Switching Protocols, and returns a
 // server-side [TunnelMux].
@@ -471,11 +494,7 @@ func AcceptTunnel(w http.ResponseWriter, r *http.Request, onClose func()) (*Tunn
 	if err != nil {
 		return nil, err
 	}
-	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + TunnelProtocol + "\r\n\r\n"); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := rw.Flush(); err != nil {
+	if err := writeTunnelSwitchingProtocols(conn, rw); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

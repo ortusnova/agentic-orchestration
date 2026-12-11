@@ -232,3 +232,106 @@ func TestSandboxRelayRefusesHTTPRedirects(t *testing.T) {
 		t.Fatal("sandboxRelay followed HTTP redirect to another endpoint")
 	}
 }
+
+func TestSandboxRegistryReserveActivateClaimAndAbort(t *testing.T) {
+	reg := NewSandboxRegistry(SandboxRegistryConfig{})
+	key := SandboxKey{DispatchID: "disp-pend", JobID: "ONS-13", Attempt: 1}
+
+	pending, err := reg.ReserveTunnel(key, "worker-1", "tok-pend-1", time.Minute)
+	if err != nil {
+		t.Fatalf("ReserveTunnel: %v", err)
+	}
+	if !reg.HasActive(key) {
+		t.Fatal("expected reserved tunnel key to report HasActive=true")
+	}
+	// Concurrent conflicting reserve or HTTP register must fail with ErrSandboxConflict.
+	if _, err := reg.ReserveTunnel(key, "worker-2", "tok-dup", time.Minute); !errors.Is(err, ErrSandboxConflict) {
+		t.Fatalf("duplicate ReserveTunnel err = %v, want ErrSandboxConflict", err)
+	}
+	if err := reg.RegisterHTTP(key, "http://10.244.0.9:47890/mcp", "tok-dup", time.Minute); !errors.Is(err, ErrSandboxConflict) {
+		t.Fatalf("conflicting RegisterHTTP err = %v, want ErrSandboxConflict", err)
+	}
+	// DeleteIfMux(key, nil) must never purge a pending entry.
+	reg.DeleteIfMux(key, nil)
+	if !reg.HasActive(key) {
+		t.Fatal("DeleteIfMux(key, nil) removed pending reservation")
+	}
+
+	// ClaimContext while pending must wait until Activate (not return ErrSandboxNotFound),
+	// and respect ctx cancellation if not yet activated.
+	timeoutCtx, cancelTimeout := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelTimeout()
+	if _, err := reg.ClaimContext(timeoutCtx, key); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ClaimContext timeout err = %v, want DeadlineExceeded", err)
+	}
+
+	type claimRes struct {
+		lease *SandboxLease
+		err   error
+	}
+	claimCh := make(chan claimRes, 1)
+	go func() {
+		l, cerr := reg.ClaimContext(context.Background(), key)
+		claimCh <- claimRes{lease: l, err: cerr}
+	}()
+
+	// Give the goroutine a moment to enter wait on ready, then activate with a mux.
+	c1, c2 := net.Pipe()
+	defer func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	}()
+	mux := newTunnelMux(c1, c1, false, func() { reg.DeleteIfMux(key, nil) })
+	if err := pending.Activate(mux); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	res := <-claimCh
+	if res.err != nil {
+		t.Fatalf("ClaimContext after Activate: %v", res.err)
+	}
+	if res.lease.entry.mux != mux {
+		t.Fatalf("lease mux = %p, want %p", res.lease.entry.mux, mux)
+	}
+	if _, err := reg.ClaimContext(context.Background(), key); !errors.Is(err, ErrSandboxAlreadyClaimed) {
+		t.Fatalf("second ClaimContext err = %v, want ErrSandboxAlreadyClaimed", err)
+	}
+	res.lease.Release()
+
+	// Abort wakes any waiting ClaimContext with ErrSandboxNotFound.
+	keyAbort := SandboxKey{DispatchID: "disp-abort", JobID: "ONS-14", Attempt: 1}
+	pAbort, err := reg.ReserveTunnel(keyAbort, "worker-1", "tok-abort", time.Minute)
+	if err != nil {
+		t.Fatalf("ReserveTunnel(abort): %v", err)
+	}
+	abortCh := make(chan error, 1)
+	go func() {
+		_, cerr := reg.ClaimContext(context.Background(), keyAbort)
+		abortCh <- cerr
+	}()
+	pAbort.Abort()
+	if err := <-abortCh; !errors.Is(err, ErrSandboxNotFound) {
+		t.Fatalf("ClaimContext after Abort err = %v, want ErrSandboxNotFound", err)
+	}
+	if reg.HasActive(keyAbort) {
+		t.Fatal("aborted tunnel still active")
+	}
+
+	// Activate after Delete returns ErrTunnelClosed without starting mux.
+	keyDel := SandboxKey{DispatchID: "disp-del", JobID: "ONS-15", Attempt: 1}
+	pDel, err := reg.ReserveTunnel(keyDel, "worker-1", "tok-del", time.Minute)
+	if err != nil {
+		t.Fatalf("ReserveTunnel(del): %v", err)
+	}
+	if !reg.Delete(keyDel) {
+		t.Fatal("Delete(keyDel) returned false")
+	}
+	d1, d2 := net.Pipe()
+	defer func() {
+		_ = d1.Close()
+		_ = d2.Close()
+	}()
+	unstartedMux := newTunnelMux(d1, d1, false, nil)
+	if err := pDel.Activate(unstartedMux); !errors.Is(err, ErrTunnelClosed) {
+		t.Fatalf("Activate after Delete err = %v, want ErrTunnelClosed", err)
+	}
+}
