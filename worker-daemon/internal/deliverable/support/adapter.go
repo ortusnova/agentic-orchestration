@@ -220,6 +220,10 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 
 	if draft.TicketID == "" {
 		draft.TicketID = ticket.TicketID
+	} else if strings.TrimSpace(draft.TicketID) != ticket.TicketID {
+		mismatchErr := fmt.Errorf("support: drafted ticket_id %q does not match intake ticket_id %q", draft.TicketID, ticket.TicketID)
+		a.recordSpan(ctx, ws, spec, "support.execute_session", started, mismatchErr)
+		return deliverable.SessionResult{}, mismatchErr
 	}
 	if draft.ThreadID == "" {
 		draft.ThreadID = ticket.ThreadID
@@ -260,7 +264,7 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 		a.recordSpan(ctx, ws, spec, "support.execute_session", started, err)
 		return deliverable.SessionResult{}, fmt.Errorf("support: marshal response draft: %w", err)
 	}
-	escJSON, err := json.Marshal(draft.Escalation)
+	escJSON, err := marshalRedactedEscalation(draft.Escalation)
 	if err != nil {
 		a.recordSpan(ctx, ws, spec, "support.execute_session", started, err)
 		return deliverable.SessionResult{}, fmt.Errorf("support: marshal escalation classification: %w", err)
@@ -360,13 +364,18 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 		a.recordSpan(ctx, ws, spec, "support.verify_gate", started, err)
 		return deliverable.GateResult{}, err
 	}
+	if strings.TrimSpace(draft.TicketID) != spec.TicketID {
+		mismatchErr := fmt.Errorf("support: draft ticket_id %q does not match workstream ticket_id %q", draft.TicketID, spec.TicketID)
+		a.recordSpan(ctx, ws, spec, "support.verify_gate", started, mismatchErr)
+		return deliverable.GateResult{}, mismatchErr
+	}
 
 	expectedSHA, err := ComputePayloadSHA(draft)
 	if err != nil {
 		a.recordSpan(ctx, ws, spec, "support.verify_gate", started, err)
 		return deliverable.GateResult{}, err
 	}
-	escJSON, err := json.Marshal(draft.Escalation)
+	escJSON, err := marshalRedactedEscalation(draft.Escalation)
 	if err != nil {
 		a.recordSpan(ctx, ws, spec, "support.verify_gate", started, err)
 		return deliverable.GateResult{}, fmt.Errorf("support: marshal escalation classification: %w", err)
@@ -619,6 +628,11 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		a.recordSpan(ctx, ws, spec, "support.ship_deliverable", started, err)
 		return deliverable.ShipResult{}, err
 	}
+	if strings.TrimSpace(draft.TicketID) != spec.TicketID {
+		mismatchErr := fmt.Errorf("support: draft ticket_id %q does not match workstream ticket_id %q", draft.TicketID, spec.TicketID)
+		a.recordSpan(ctx, ws, spec, "support.ship_deliverable", started, mismatchErr)
+		return deliverable.ShipResult{}, mismatchErr
+	}
 
 	expectedSHA, err := ComputePayloadSHA(draft)
 	if err != nil {
@@ -668,9 +682,13 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		}
 	}
 
-	escJSON, err := json.Marshal(draft.Escalation)
+	escJSON, err := marshalRedactedEscalation(draft.Escalation)
 	if err != nil {
 		return deliverable.ShipResult{}, fmt.Errorf("support: marshal escalation classification: %w", err)
+	}
+	hitlStatus := "not_required"
+	if draft.RequiresHITL() || draft.Escalation.Required {
+		hitlStatus = "approved"
 	}
 	allCitations := draft.AllCitations()
 	mutatingActions := draft.MutatingActions()
@@ -705,7 +723,7 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 			StrAttr(AttrThreadID, draft.ThreadID),
 			StrAttr(AttrChannel, channel),
 			StrAttr(AttrPayloadSHA, expectedSHA),
-			StrAttr(AttrHITLStatus, "approved"),
+			StrAttr(AttrHITLStatus, hitlStatus),
 			StrAttr(AttrApprovedBy, approval.Approver),
 			StrAttr(AttrApprovalID, approval.ApprovalID),
 			BoolAttr(AttrEscalationRequired, draft.Escalation.Required),
@@ -811,7 +829,7 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		StrAttr(AttrThreadID, draft.ThreadID),
 		StrAttr(AttrChannel, channel),
 		StrAttr(AttrPayloadSHA, expectedSHA),
-		StrAttr(AttrHITLStatus, "approved"),
+		StrAttr(AttrHITLStatus, hitlStatus),
 		StrAttr(AttrApprovedBy, approval.Approver),
 		StrAttr(AttrApprovalID, approval.ApprovalID),
 		BoolAttr(AttrEscalationRequired, draft.Escalation.Required),
@@ -1050,6 +1068,14 @@ func (a *Adapter) recordSpan(ctx context.Context, ws deliverable.WorkstreamConte
 		span.ErrorMessage = redactedErr
 	}
 	a.Telemetry.RecordSpan(ctx, span)
+}
+
+func marshalRedactedEscalation(esc EscalationClassification) ([]byte, error) {
+	redacted := esc
+	if redacted.Reason != "" {
+		redacted.Reason, _ = RedactPII(redacted.Reason)
+	}
+	return json.Marshal(redacted)
 }
 
 func attachEscalationMetadata(dst map[string]string, esc EscalationClassification, escJSON string) {

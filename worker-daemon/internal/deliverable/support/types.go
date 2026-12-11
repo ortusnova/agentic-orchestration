@@ -551,8 +551,19 @@ func parseSpec(raw json.RawMessage) (SupportSpec, error) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return SupportSpec{}, fmt.Errorf("support: decode input payload: %w", err)
 	}
+	spec.TicketID = strings.TrimSpace(spec.TicketID)
+	spec.ThreadID = strings.TrimSpace(spec.ThreadID)
+	spec.Channel = strings.ToLower(strings.TrimSpace(spec.Channel))
 	if spec.Ticket != nil {
 		norm := spec.Ticket.Normalize()
+		if norm.TicketID == "" && spec.TicketID != "" {
+			norm.TicketID = spec.TicketID
+			if norm.ThreadID == "" {
+				norm.ThreadID = spec.TicketID
+			}
+		} else if spec.TicketID != "" && norm.TicketID != "" && spec.TicketID != norm.TicketID {
+			return SupportSpec{}, fmt.Errorf("support: input ticket_id %q does not match inline ticket.ticket_id %q", spec.TicketID, norm.TicketID)
+		}
 		spec.Ticket = &norm
 		if spec.TicketID == "" {
 			spec.TicketID = norm.TicketID
@@ -564,9 +575,6 @@ func parseSpec(raw json.RawMessage) (SupportSpec, error) {
 			spec.Channel = norm.Channel
 		}
 	}
-	spec.TicketID = strings.TrimSpace(spec.TicketID)
-	spec.ThreadID = strings.TrimSpace(spec.ThreadID)
-	spec.Channel = strings.ToLower(strings.TrimSpace(spec.Channel))
 	if spec.TicketID == "" {
 		return SupportSpec{}, errors.New("support: ticket_id is required")
 	}

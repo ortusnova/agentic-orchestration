@@ -77,7 +77,10 @@ func RedactPII(input string) (string, RedactionReport) {
 	})
 	s = piiBearerRE.ReplaceAllStringFunc(s, func(m string) string {
 		rep.add("secret", 1)
-		scheme, _, _ := strings.Cut(m, " ")
+		scheme := m
+		if idx := strings.IndexFunc(m, unicode.IsSpace); idx >= 0 {
+			scheme = m[:idx]
+		}
 		return scheme + " [redacted:secret]"
 	})
 	s = piiAPIKeyRE.ReplaceAllStringFunc(s, func(_ string) string {
@@ -143,6 +146,15 @@ func RedactTicket(ticket Ticket) (Ticket, RedactionReport) {
 	}
 
 	var subRep RedactionReport
+	if out.CustomerID != "" {
+		out.CustomerID, subRep = RedactPII(out.CustomerID)
+		rep.merge(subRep)
+	}
+	if out.ExternalRef != "" {
+		out.ExternalRef, subRep = RedactPII(out.ExternalRef)
+		rep.merge(subRep)
+	}
+
 	out.Subject, subRep = RedactPII(out.Subject)
 	rep.merge(subRep)
 

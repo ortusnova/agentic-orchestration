@@ -1439,6 +1439,186 @@ func TestMutatingActionsOnlyAndInlineApprovalAndDryRun(t *testing.T) {
 	})
 }
 
+func TestRedactionAndCrossTicketHardening(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 11, 0, 0, 0, time.UTC)
+
+	t.Run("bearer_and_basic_with_non_space_whitespace_do_not_leak_tokens", func(t *testing.T) {
+		in := "auth1=Bearer\tabcdefgh12345678\nauth2=Basic\nsecretcred987654"
+		out, rep := RedactPII(in)
+		for _, leak := range []string{"abcdefgh12345678", "secretcred987654"} {
+			if strings.Contains(out, leak) {
+				t.Fatalf("secret %q leaked in redacted output %q", leak, out)
+			}
+		}
+		if rep.CountsByKind["secret"] != 2 {
+			t.Fatalf("secret redaction count = %d, want 2 (out=%q)", rep.CountsByKind["secret"], out)
+		}
+	})
+
+	t.Run("cross_ticket_draft_and_conflicting_spec_ticket_id_rejected", func(t *testing.T) {
+		ticket := sampleBillingTicket()
+		conflictingWS := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-conflict",
+			RunID:        "run-conflict",
+			Deliverable:  Kind,
+			DeployEnv:    "prod",
+			Input:        mustMarshalInput(t, SupportSpec{TicketID: "SUP-OTHER", Ticket: &ticket}),
+		}
+		adapter := &Adapter{Now: func() time.Time { return now }}
+		if _, err := adapter.PrepareWorkspace(ctx, conflictingWS); err == nil {
+			t.Fatal("expected error for conflicting spec.TicketID and ticket.TicketID")
+		}
+
+		// A drafter returning a draft for another ticket must fail closed in ExecuteSession.
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-xticket",
+			RunID:        "run-xticket",
+			Deliverable:  Kind,
+			DeployEnv:    "prod",
+			Input:        mustMarshalInput(t, SupportSpec{Ticket: &ticket}),
+		}
+		badDraftAdapter := &Adapter{
+			Drafter: &mockDrafter{fn: func(_ context.Context, req DraftRequest) (ResponseDraft, error) {
+				d := sampleBillingDraft(req.Citations)
+				d.TicketID = "SUP-9999"
+				return d, nil
+			}},
+			Now: func() time.Time { return now },
+		}
+		space, err := badDraftAdapter.PrepareWorkspace(ctx, ws)
+		if err != nil {
+			t.Fatalf("PrepareWorkspace: %v", err)
+		}
+		if _, err := badDraftAdapter.ExecuteSession(ctx, ws, space); err == nil {
+			t.Fatal("expected ExecuteSession to reject cross-ticket draft")
+		}
+
+		// VerifyGate and ShipDeliverable must also reject cross-ticket session payloads fail-closed.
+		approvals := NewMemoryApprovalStore()
+		replies := &mockReplyDispatcher{}
+		actions := &mockActionExecutor{}
+		otherDraft := sampleBillingDraft(nil)
+		otherDraft.TicketID = "SUP-9999"
+		otherSHA, err := ComputePayloadSHA(otherDraft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherDraft.PayloadSHA = otherSHA
+		otherJSON, _ := json.Marshal(otherDraft)
+		approvals.Set(ApprovalRecord{
+			ApprovalID:   "apr-other",
+			WorkstreamID: ws.WorkstreamID,
+			TicketID:     "SUP-9999",
+			PayloadSHA:   otherSHA,
+			Decision:     DecisionApproved,
+			Approver:     "ops@ortusnova.dev",
+			ApprovedAt:   now,
+		})
+		guardAdapter := &Adapter{
+			Approvals: approvals,
+			Replies:   replies,
+			Actions:   actions,
+			Now:       func() time.Time { return now },
+		}
+		tamperedSession := deliverable.SessionResult{
+			SessionID: "sess-tampered",
+			Metadata: map[string]string{
+				"payload_sha": otherSHA,
+				"draft_json":  string(otherJSON),
+			},
+		}
+		if _, err := guardAdapter.VerifyGate(ctx, ws, space, tamperedSession); err == nil {
+			t.Fatal("expected VerifyGate to reject cross-ticket draft")
+		}
+		if _, err := guardAdapter.ShipDeliverable(ctx, ws, space, tamperedSession, deliverable.GateResult{
+			Passed:   true,
+			GateName: GateNameHITL,
+			Evidence: map[string]string{"payload_sha": otherSHA},
+		}); err == nil {
+			t.Fatal("expected ShipDeliverable to reject cross-ticket draft")
+		}
+		if len(replies.snapshot()) != 0 || len(actions.snapshot()) != 0 {
+			t.Fatal("zero dispatches allowed on cross-ticket draft")
+		}
+	})
+
+	t.Run("escalation_json_redacts_pii_and_internal_triage_telemetry_marks_not_required", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		telemetry := &MemoryTelemetryRecorder{}
+		replies := &mockReplyDispatcher{}
+		actions := &mockActionExecutor{}
+		ticket := Ticket{
+			TicketID:    "SUP-INTERNAL-1",
+			ExternalRef: "ext-alice@customer.org",
+			Subject:     "Internal telemetry triage note",
+			Body:        "Routine check without external reply",
+		}
+		adapter := &Adapter{
+			Config: Config{WorkspaceRoot: wsRoot},
+			Drafter: &mockDrafter{fn: func(_ context.Context, _ DraftRequest) (ResponseDraft, error) {
+				return ResponseDraft{
+					TicketID:      ticket.TicketID,
+					TriageSummary: "Internal note only",
+					Escalation: EscalationClassification{
+						Required: false,
+						Level:    EscalationNone,
+						Severity: SeverityLow,
+						Category: "internal_note",
+						Reason:   "Checked account for alice@customer.org with SSN 123-45-6789",
+					},
+				}, nil
+			}},
+			Replies:   replies,
+			Actions:   actions,
+			Telemetry: telemetry,
+			Now:       func() time.Time { return now },
+		}
+		reg := deliverable.NewRegistry()
+		_ = reg.Register(adapter)
+
+		ws := deliverable.WorkstreamContext{
+			WorkstreamID: "ws-internal-1",
+			RunID:        "run-internal-1",
+			Deliverable:  Kind,
+			DeployEnv:    "prod",
+			Input:        mustMarshalInput(t, SupportSpec{Ticket: &ticket}),
+		}
+
+		out, err := deliverable.Run(ctx, reg, ws, nil)
+		if err != nil {
+			t.Fatalf("internal triage run failed: %v", err)
+		}
+		if len(replies.snapshot()) != 0 || len(actions.snapshot()) != 0 {
+			t.Fatal("internal triage must not dispatch replies or actions")
+		}
+		escArtifact, err := os.ReadFile(filepath.Join(out.Workspace.RootDir, "escalation.json"))
+		if err != nil {
+			t.Fatalf("read escalation.json: %v", err)
+		}
+		combined := string(escArtifact) + "\n" + out.Session.Metadata["escalation_json"] + "\n" + out.Workspace.Metadata["redacted_ticket_json"]
+		for _, leak := range []string{"alice@customer.org", "123-45-6789"} {
+			if strings.Contains(combined, leak) {
+				t.Fatalf("PII %q leaked into escalation/intake artifacts: %s", leak, combined)
+			}
+		}
+		var shipSpan *OTLPSpan
+		spans := telemetry.Spans()
+		for i := range spans {
+			if spans[i].Name == "support.ship_deliverable" {
+				shipSpan = &spans[i]
+				break
+			}
+		}
+		if shipSpan == nil {
+			t.Fatal("missing support.ship_deliverable span")
+		}
+		if got := shipSpan.AttributeMap()[AttrHITLStatus]; got != "not_required" {
+			t.Fatalf("ship span hitl status = %q, want %q", got, "not_required")
+		}
+	})
+}
+
 func toGenericMap(t *testing.T, v any) map[string]any {
 	t.Helper()
 	b, err := json.Marshal(v)
