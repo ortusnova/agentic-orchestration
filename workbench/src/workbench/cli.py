@@ -88,7 +88,67 @@ def main(argv: list[str] | None = None) -> int:
                     help="maximum finished runs to fetch from Sortie (default: 500)")
     mt.add_argument("--top", type=int, default=5, help="maximum choke points to display (default: 5)")
     mt.add_argument("--json", action="store_true", help="emit the scorecard as JSON")
+    ms = sub.add_parser(
+        "mcp-serve",
+        help="run the remote subagent MCP server over stdio or Streamable HTTP",
+    )
+    ms.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="MCP transport mode: stdio (default) or http (Streamable HTTP + REST API)",
+    )
+    ms.add_argument("--host", default="127.0.0.1", help="HTTP listen host (for --transport http)")
+    ms.add_argument("--port", type=int, default=8791, help="HTTP listen port (for --transport http)")
+    ms.add_argument(
+        "--workclasses",
+        default="",
+        metavar="PATH",
+        help="path to workclasses.json policy file (defaults to WORKBENCH_WORKCLASSES_PATH)",
+    )
+    ms.add_argument("--hatchet-url", default="", help="Hatchet v1 API base URL (defaults to WORKBENCH_HATCHET_URL)")
+    ms.add_argument("--hatchet-tenant", default="", help="Hatchet tenant ID (defaults to WORKBENCH_HATCHET_TENANT)")
+    ms.add_argument("--hatchet-token", default="", help="Hatchet bearer token (defaults to WORKBENCH_HATCHET_TOKEN)")
+    ms.add_argument("--hatchet-token-file", default="", metavar="PATH", help="file holding the Hatchet bearer token")
+    ms.add_argument(
+        "--control-plane-mcp-url",
+        default="",
+        help="optional control-plane spawn_workstream MCP URL (defaults to WORKBENCH_CONTROL_PLANE_MCP_URL)",
+    )
+    ms.add_argument("--control-plane-mcp-token", default="", help="optional control-plane MCP bearer token")
+    ms.add_argument("--control-plane-mcp-token-file", default="", metavar="PATH", help="file holding the control-plane MCP token")
+    ms.add_argument("--broker-url", default="", help="optional default acp-broker HTTP URL (defaults to WORKBENCH_ACP_BROKER_URL)")
+    ms.add_argument("--broker-token", default="", help="optional acp-broker viewer token (defaults to WORKBENCH_ACP_BROKER_TOKEN)")
+    ms.add_argument("--broker-token-file", default="", metavar="PATH", help="file holding the acp-broker viewer token")
+    ms.add_argument(
+        "--transcript-url",
+        default="",
+        help="optional acp-broker canonical transcript store URL (defaults to WORKBENCH_ACP_TRANSCRIPT_URL)",
+    )
+    ms.add_argument("--transcript-token", default="", help="optional transcript store bearer token")
+    ms.add_argument("--transcript-token-file", default="", metavar="PATH", help="file holding the transcript store token")
+    ms.add_argument("--database-url", default="", help="CNPG Postgres or SQLite URL (defaults to WORKBENCH_DATABASE_URL)")
+    ms.add_argument("--home", default="", metavar="DIR", help="state directory for SQLite fallback (defaults to WORKBENCH_HOME)")
+    ms.add_argument("--deploy-env", default="", help="target deploy_env label (defaults to WORKBENCH_DEPLOY_ENV or prod)")
+    ms.add_argument("--otlp-endpoint", default="", help="optional OpenObserve OTLP/HTTP trace endpoint")
+    ms.add_argument("--otlp-token", default="", help="optional OpenObserve OTLP bearer token")
+    ms.add_argument("--otlp-token-file", default="", metavar="PATH", help="file holding the OpenObserve OTLP token")
+    ms.add_argument(
+        "--workbench-url",
+        default="",
+        help="optional remote workbench URL: in --transport stdio mode, bridges stdio JSON-RPC to POST {url}/mcp/remote",
+    )
+    ms.add_argument("--token", default="", help="operator bearer token (defaults to WORKBENCH_OPERATOR_TOKEN)")
+    ms.add_argument("--token-file", default="", metavar="PATH", help="file holding the operator bearer token")
+    ms.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="require bearer token authentication in stdio _meta.authorization",
+    )
     args = parser.parse_args(argv)
+
+    if args.command == "mcp-serve":
+        return mcp_serve_command(args)
 
     if args.command == "metrics":
         return metrics_command(args)
@@ -271,6 +331,136 @@ def metrics_command(args) -> int:
         print(json.dumps(scorecard.as_dict(), indent=2, allow_nan=False))
     else:
         print(scorecard.render_terminal())
+    return 0
+
+
+def _resolve_cli_secret(inline: str, file_path: str, fallback: str) -> str:
+    if inline.strip():
+        return inline.strip()
+    if file_path.strip():
+        from pathlib import Path
+
+        content = Path(file_path.strip()).expanduser().read_text(encoding="utf-8").strip()
+        if not content:
+            raise ValueError(f"secret file {file_path} is empty")
+        return content
+    return fallback.strip()
+
+
+def mcp_serve_command(args) -> int:
+    """Serve the thin remote subagent MCP server over stdio or Streamable HTTP."""
+    import asyncio
+    import os
+    from pathlib import Path
+
+    from .execution_store import ExecutionStore
+    from .mcp_remote import (
+        RemoteMCPConfig,
+        RemoteMCPServer,
+        RemoteSubagentService,
+        WorkClassPolicyError,
+        serve_stdio_http_bridge,
+    )
+    from .remote_mcp_routes import create_remote_mcp_app
+
+    env = os.environ
+    try:
+        base_cfg = RemoteMCPConfig.from_env(dict(env))
+        operator_token = _resolve_cli_secret(args.token, args.token_file, base_cfg.operator_token)
+        hatchet_token = _resolve_cli_secret(args.hatchet_token, args.hatchet_token_file, base_cfg.hatchet_token)
+        cp_token = _resolve_cli_secret(
+            args.control_plane_mcp_token, args.control_plane_mcp_token_file, base_cfg.control_plane_mcp_token
+        )
+        broker_token = _resolve_cli_secret(args.broker_token, args.broker_token_file, base_cfg.acp_broker_token)
+        transcript_token = _resolve_cli_secret(
+            args.transcript_token, args.transcript_token_file, base_cfg.acp_transcript_token
+        )
+        otlp_token = _resolve_cli_secret(args.otlp_token, args.otlp_token_file, base_cfg.otlp_token)
+    except (OSError, ValueError, WorkClassPolicyError) as exc:
+        print(f"workbench: mcp-serve: {exc}", file=sys.stderr)
+        return 2
+
+    workbench_url = (args.workbench_url or env.get("WORKBENCH_URL", "")).strip()
+    if args.transport == "stdio" and workbench_url:
+        return asyncio.run(
+            serve_stdio_http_bridge(
+                workbench_url=workbench_url,
+                token=operator_token,
+            )
+        )
+
+    cfg = RemoteMCPConfig(
+        hatchet_url=(args.hatchet_url or base_cfg.hatchet_url).strip().rstrip("/"),
+        hatchet_tenant=(args.hatchet_tenant or base_cfg.hatchet_tenant).strip(),
+        hatchet_token=hatchet_token,
+        control_plane_mcp_url=(args.control_plane_mcp_url or base_cfg.control_plane_mcp_url).strip().rstrip("/"),
+        control_plane_mcp_token=cp_token,
+        control_plane_worker_identity=base_cfg.control_plane_worker_identity,
+        workclasses_path=(args.workclasses or base_cfg.workclasses_path).strip(),
+        acp_broker_url=(args.broker_url or base_cfg.acp_broker_url).strip().rstrip("/"),
+        acp_broker_token=broker_token,
+        acp_transcript_url=(args.transcript_url or base_cfg.acp_transcript_url).strip().rstrip("/"),
+        acp_transcript_token=transcript_token,
+        deploy_env=(args.deploy_env or base_cfg.deploy_env or "prod").strip(),
+        otlp_endpoint=(args.otlp_endpoint or base_cfg.otlp_endpoint).strip().rstrip("/"),
+        otlp_token=otlp_token,
+        operator_token=operator_token,
+    )
+
+    if cfg.workclasses_path:
+        from .mcp_remote import WorkClassCatalog
+
+        try:
+            catalog = WorkClassCatalog.from_file(cfg.workclasses_path)
+        except WorkClassPolicyError as exc:
+            print(f"workbench: mcp-serve: {exc}", file=sys.stderr)
+            return 2
+    else:
+        catalog = None
+
+    default_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "plan-workbench"
+    home = Path(args.home or env.get("WORKBENCH_HOME") or default_home).expanduser().resolve()
+    database_url = (args.database_url or env.get("WORKBENCH_DATABASE_URL", "")).strip()
+    store = ExecutionStore(database_url, fallback_path=home / "execution.db")
+    service = RemoteSubagentService(execution_store=store, config=cfg, catalog=catalog)
+    server = RemoteMCPServer(
+        service,
+        require_stdio_auth=bool(args.require_auth),
+        stdio_auth_token=operator_token,
+    )
+
+    if args.transport == "stdio":
+        async def _run_stdio() -> int:
+            try:
+                return await server.serve_stdio()
+            finally:
+                await service.aclose()
+                store.close()
+
+        return asyncio.run(_run_stdio())
+
+    if not operator_token:
+        store.close()
+        print(
+            "workbench: mcp-serve --transport http requires --token, --token-file, or WORKBENCH_OPERATOR_TOKEN",
+            file=sys.stderr,
+        )
+        return 2
+
+    import logging
+
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    app = create_remote_mcp_app(service, operator_token=operator_token, mcp_server=server)
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        timeout_graceful_shutdown=3,
+    )
     return 0
 
 
