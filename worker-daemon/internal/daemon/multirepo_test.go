@@ -24,16 +24,34 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
+func runMultiRepoGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	full := append([]string{"-c", "maintenance.auto=0", "-c", "gc.auto=0", "-C", dir}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+}
+
+func multiRepoTestGitEnv() map[string]string {
+	return map[string]string{
+		"GIT_CONFIG_GLOBAL":   "/dev/null",
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_CONFIG_COUNT":    "2",
+		"GIT_CONFIG_KEY_0":    "maintenance.auto",
+		"GIT_CONFIG_VALUE_0":  "0",
+		"GIT_CONFIG_KEY_1":    "gc.auto",
+		"GIT_CONFIG_VALUE_1":  "0",
+	}
+}
+
 func seedBundleWithFiles(t *testing.T, branch string, files map[string]string) []byte {
 	t.Helper()
 	repo := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
+		runMultiRepoGit(t, repo, args...)
 	}
 	runGit("init", "-q", "-b", branch)
 	runGit("config", "user.name", "test")
@@ -75,10 +93,7 @@ func cloneBundleFiles(t *testing.T, baseSeed, resultBundle []byte, branch string
 	}
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dst}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
+		runMultiRepoGit(t, dst, args...)
 	}
 	runGit("init", "-q")
 	runGit("fetch", "-q", basePath, "+refs/*:refs/*")
@@ -147,7 +162,7 @@ printf 'verified:%s\n' "$result"
 			Image:   testImage,
 			Command: "sh",
 			Args:    []string{"tests/verify_against_homelab.sh"},
-			Env:     map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"},
+			Env:     multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
 				{Repo: "ortusnova/homelab-estate", Ref: "sortie/ONS-MULTI-SMOL", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
@@ -369,7 +384,7 @@ git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s mul
 			Image:   "ghcr.io/ortusnova/agent:v1",
 			Command: "sh",
 			Args:    []string{"check.sh"},
-			Env:     map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"},
+			Env:     multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
 				{Repo: "ortusnova/homelab-estate", Ref: "sortie/ONS-MULTI-K8S", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Env: "HOMELAB_DIR"},
@@ -464,7 +479,7 @@ func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
 			Command:        "sh",
 			Args:           []string{"-c", `echo "uncommitted primary edit" > wip-primary.txt && sleep 30`},
 			StallTimeoutMS: 400,
-			Env:            map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"},
+			Env:            multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
 				{Repo: "ortusnova/homelab-estate", Ref: "sortie/ONS-MULTI-WIP", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},

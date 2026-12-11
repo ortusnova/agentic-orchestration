@@ -14,16 +14,26 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
+func runEngineeringTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	full := []string{"-c", "maintenance.auto=0", "-c", "gc.auto=0"}
+	if dir != "" {
+		full = append(full, "-C", dir)
+	}
+	full = append(full, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+}
+
 func makeTestGitBundle(t *testing.T, branch string, files map[string]string) []byte {
 	t.Helper()
 	repo := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
+		runEngineeringTestGit(t, repo, args...)
 	}
 	runGit("init", "-q", "-b", branch)
 	runGit("config", "user.name", "test")
@@ -132,10 +142,7 @@ func TestGitWorkspacesMultiRepoSeedingExcludesSiblingAndCleansUp(t *testing.T) {
 
 	// Inspect files committed into the exported bundle.
 	verifyDir := t.TempDir()
-	cmd := exec.Command("git", "clone", "-q", "-b", spec.Branch, outBundle, verifyDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("clone exported bundle: %v: %s", err, out)
-	}
+	runEngineeringTestGit(t, "", "clone", "-q", "-b", spec.Branch, outBundle, verifyDir)
 	if _, err := os.Stat(filepath.Join(verifyDir, "estate-change.txt")); err != nil {
 		t.Fatalf("exported bundle missing primary edit: %v", err)
 	}

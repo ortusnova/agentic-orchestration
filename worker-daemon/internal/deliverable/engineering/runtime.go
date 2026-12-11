@@ -771,6 +771,7 @@ func hostGitArgs(dir string) []string {
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
 		"-c", "protocol.ext.allow=never",
+		"-c", "maintenance.auto=0",
 		"-c", "gc.auto=0",
 	}
 	if dir != "" {
