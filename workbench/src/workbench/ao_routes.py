@@ -254,6 +254,7 @@ def ao_router(
             emit_result = await escalation_emitter.emit(notify_payload, event="created")
             emit_info = emit_result.to_dict()
         log.info("ao: %s recorded inbox item %s (%s, created=%s)", who.key, item["id"], item["kind"], created)
+        projects.rebuild_hubs(item.get("project") or "")
         return JSONResponse(
             {"item": item, "created": created, "escalation": emit_info},
             status_code=201 if created else 200,
@@ -280,6 +281,7 @@ def ao_router(
         except AoStoreError as exc:
             raise _store_error(exc) from exc
         log.info("ao: %s resolved gate %s -> %s (audit_id=%s)", who.key, gate_id, body.decision, result["audit_id"])
+        projects.rebuild_hubs((result.get("item") or {}).get("project") or "")
         return result
 
     # Workstream live acp-broker attach / steer relay

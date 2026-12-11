@@ -1,6 +1,7 @@
 /** The workbench backend: the browser's only server. */
 import type { About, Identity } from "./identity.svelte";
 import type { Fleet } from "./fleet";
+import type { AttentionInbox, AttentionItem, HomeDelivery } from "./home";
 import type { MergedGraph, ProjectSummary, Supervisor, SyncStatus, TrackerProject } from "./types";
 
 export class ApiError extends Error {
@@ -37,6 +38,15 @@ export const api = {
     request<{ project: ProjectSummary; tracker: TrackerProject | null; tracker_error: string | null }>("GET", projectPath(slug)),
   renameProject: (slug: string, name: string) => request<{ project: ProjectSummary }>("PATCH", projectPath(slug), { name }),
   deleteProject: (slug: string) => request<{ deleted: string; store_path: string; huly_project: string }>("DELETE", projectPath(slug)),
+  inbox: (project?: string) =>
+    request<AttentionInbox>("GET", project ? `/api/v1/inbox?project=${encodeURIComponent(project)}` : "/api/v1/inbox"),
+  deliveries: (project?: string) =>
+    request<{ deliveries: HomeDelivery[]; total: number }>(
+      "GET",
+      project ? `/api/v1/deliveries?project=${encodeURIComponent(project)}` : "/api/v1/deliveries",
+    ),
+  gateDecision: (gateId: string, body: { decision: "approve" | "reject"; reason?: string; comment?: string }) =>
+    request<{ item: AttentionItem; audit_id: number }>("POST", `/api/ao/gates/${encodeURIComponent(gateId)}/decision`, body),
 };
 
 export const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`;

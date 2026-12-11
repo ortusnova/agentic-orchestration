@@ -121,6 +121,17 @@
     }
   }
 
+  async function gateDecide(gateId: string, decision: "approve" | "reject", reason = ""): Promise<string | null> {
+    try {
+      await api.gateDecision(gateId, { decision, reason });
+      return null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) return "Resolving a gate needs the approver role.";
+      if (err instanceof ApiError && err.status === 409) return err.message;
+      return err instanceof Error ? err.message : "The gate decision did not go through.";
+    }
+  }
+
   async function refreshEgress() {
     try {
       egress = await projectApi(slug).egressUsage();
@@ -187,7 +198,7 @@
 
 {#if page === "home"}
   <div class="home-page">
-    <HomePage {doc} {slug} projectName={name} {tabs} {marks} onapprove={approve} onanswer={answer} onreplace={replace} onsupervisor={supervise} onsessions={sessions} onfaultdone={faultDone} onseen={seeNotifications}>
+    <HomePage {doc} {slug} projectName={name} {tabs} {marks} onapprove={approve} onanswer={answer} onreplace={replace} onsupervisor={supervise} onsessions={sessions} onfaultdone={faultDone} onseen={seeNotifications} ongatedecide={gateDecide}>
       {#snippet actions()}
         <QuestionCount count={questions} href={homeHref(slug)} />
         <SyncStatus status={doc.sync} onretry={() => sync.retry()} />

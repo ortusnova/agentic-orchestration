@@ -166,7 +166,7 @@ export interface Preview {
   click_proofs?: string | null;
 }
 
-/** One pull request a story names, as GitHub last reported it. */
+/** One pull request a story names, as GitHub or CNPG merge sync reported it. */
 export interface DeliveryPull {
   ref: string;
   state: "merged" | "open" | "closed" | "unknown" | "pending";
@@ -176,6 +176,11 @@ export interface DeliveryPull {
   merged_at: string | null;
   /** Why it does not confirm the delivery: "it is open", or why it could not be looked up. */
   reason: string | null;
+  attribution?: string | null;
+  source?: string | null;
+  forge_kind?: string | null;
+  head_branch?: string | null;
+  pr_title?: string | null;
 }
 
 /** "delivered" once every pull request is merged. */

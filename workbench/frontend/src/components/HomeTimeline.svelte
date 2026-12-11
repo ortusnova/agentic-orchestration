@@ -1,6 +1,6 @@
 <script lang="ts">
   import { graphHref } from "../lib/router";
-  import { mapShare, progressLines, REASON_TEXT, visualSpans, type HomeDoc } from "../lib/home";
+  import { mapShare, milestoneDone, progressLines, REASON_TEXT, visualSpans, type HomeDoc } from "../lib/home";
 
   let { home, slug, marks }: { home: HomeDoc; slug: string; marks: Set<string> } = $props();
 
@@ -71,7 +71,7 @@
           <span>{subtitle(m.title, m.short)}{m.goal ? " · goal" : ""}</span>
         </a>
         <span class="cnt">
-          {#if m.done}<span>done</span>{:else}
+          {#if milestoneDone(m)}<span>done</span>{:else}
             {#each progressLines(m, storiesKnown) as line (line)}<span>{line}</span>{/each}
             {#if m.progress.stories.total && home.story_progress === "last_known"}<span class="stale">stories last known</span>{/if}
           {/if}

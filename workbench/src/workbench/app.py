@@ -105,6 +105,7 @@ def create_app(config: Config, **services) -> FastAPI:
         alerts=alerts,
         clock=clock,
         delivered_keys=lambda slug: execution_store.delivered_plan_keys(project=slug),
+        execution_store=execution_store,
     )
 
     def _delivered_by_map() -> dict[str, set[str]]:
@@ -126,6 +127,7 @@ def create_app(config: Config, **services) -> FastAPI:
             rt.signed_facts.invalidate()
             rt.plan.refresh()
         sync_backlog_attention(projects, execution_store)
+        projects.rebuild_hubs()
 
     forge_sync = services.get("forge_sync") or ForgeSyncService(
         execution_store,
@@ -141,6 +143,7 @@ def create_app(config: Config, **services) -> FastAPI:
     async def lifespan(app: FastAPI):
         await projects.start()
         await asyncio.to_thread(sync_backlog_attention, projects, execution_store)
+        projects.rebuild_hubs()
         forge_stop = asyncio.Event()
         forge_task: asyncio.Task | None = None
         should_poll_forge = (
