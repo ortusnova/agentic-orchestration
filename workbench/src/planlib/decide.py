@@ -17,10 +17,13 @@ from pathlib import Path
 
 import yaml
 
-from .decisions import DECISIONS_DIR
+from .approval import resolved, story_digest
+from .decisions import DECISIONS_DIR, _breakdown_change, _breakdown_digests
 from .forge import identifier
-from .state import APPROVED, DELIVERED
-from .validate import ValidationResult
+from .gitlog import Git
+from .requirements import openspec_show
+from .state import APPROVED, CANCELLED, DELIVERED, NEEDS_REVISION
+from .validate import ValidationResult, validate
 
 
 class DecideError(Exception):
@@ -31,6 +34,14 @@ class DecideError(Exception):
 class Decided:
     commit: str
     paths: list[str]
+
+
+@dataclass
+class ApprovedPR:
+    commit: str
+    ref: str
+    stories: list[str]
+    dry_run: bool = False
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -129,3 +140,114 @@ def decide(result: ValidationResult, decision: str, keys: list[str], *, by: str,
             (root / rel).unlink(missing_ok=True)
         raise DecideError(f"the signed commit failed, and nothing was kept: {proc.stderr.strip()}")
     return Decided(commit=_git(root, "rev-parse", "HEAD").stdout.strip(), paths=paths)
+
+
+def _resolve_pr_ref(root: Path, ref: str, *, remote: str, fetch: bool) -> tuple[str, str]:
+    """Resolve a branch name, commit SHA, or GitHub PR number (``123`` / ``#123``)
+    to ``(commit_sha, human_label)``."""
+    stripped = ref.strip()
+    pr_num = stripped[1:] if stripped.startswith("#") else stripped
+    if pr_num.isdigit() and int(pr_num) > 0:
+        if fetch:
+            _git(root, "fetch", "--quiet", remote, f"pull/{pr_num}/head")
+        sha = _git(root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+        return sha, f"PR #{pr_num}"
+    for candidate in (stripped, f"{remote}/{stripped}"):
+        proc = _git(root, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}", check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip(), stripped
+    raise DecideError(f"cannot resolve {ref!r} (pass a local branch, {remote}/<branch>, commit, or PR number)")
+
+
+def _pending_merge_stories(root: Path, base_head: str, result: ValidationResult) -> list[str]:
+    """Stories in ``result`` whose breakdown digest is new or changed against
+    ``base_head`` and eligible for signed-merge approval."""
+    git = Git(root)
+    stories: list[str] = []
+    states = result.states or {}
+    for change, bd in sorted(result.store.breakdowns.items()):
+        path = f"openspec/changes/{change}/breakdown.yaml"
+        if _breakdown_change(path) is None:
+            continue
+        _, old_digests = _breakdown_digests(git, base_head, path)
+        for d in bd.doc.get("deliverables") or []:
+            did = d["id"]
+            key = f"{change}/{did}"
+            digest = story_digest(resolved(bd.doc, d))
+            if old_digests.get(did) == digest:
+                continue
+            if not d.get("covers"):
+                continue
+            if d.get("review") == "ui" and not d.get("prototype"):
+                continue
+            if d.get("delivered_by"):
+                continue
+            st = states.get(key)
+            if st is not None:
+                if st.state in (DELIVERED, CANCELLED, "retired"):
+                    continue
+                if st.state == NEEDS_REVISION and st.digest == digest and not st.approvable:
+                    continue
+                if st.state == APPROVED:
+                    continue
+            stories.append(key)
+    return stories
+
+
+def approve_pr(
+    root: Path,
+    ref: str,
+    *,
+    root_key: str | None,
+    remote: str = "origin",
+    fetch: bool = True,
+    sign: bool = True,
+    dry_run: bool = False,
+    show=openspec_show,
+    key_types: tuple[str, ...] | None = None,
+    notify: Callable[[str], None] | None = None,
+) -> ApprovedPR:
+    """Validate and merge ``ref`` onto the default branch with a signed merge
+    commit, approving all new/revised covered stories in one step."""
+    root = Path(root).expanduser().resolve()
+    if not root_key:
+        raise DecideError("no root key was given: pass --root-key or set PLANLIB_ROOT_KEY")
+    check_at_tip(root, remote=remote, fetch=fetch)
+    if _git(root, "status", "--porcelain").stdout.strip():
+        raise DecideError("the checkout has uncommitted changes: commit or stash them first")
+    base_head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    target_sha, label = _resolve_pr_ref(root, ref, remote=remote, fetch=fetch)
+    is_anc = _git(root, "merge-base", "--is-ancestor", target_sha, base_head, check=False)
+    if is_anc.returncode == 0:
+        raise DecideError(f"nothing to merge: {label} ({target_sha[:12]}) is already on the default branch")
+
+    merge_proc = _git(root, "merge", "--quiet", "--no-ff", "--no-commit", target_sha, check=False)
+    if merge_proc.returncode != 0:
+        _git(root, "merge", "--abort", check=False)
+        raise DecideError(f"merge of {label} failed: {(merge_proc.stderr or merge_proc.stdout).strip()}")
+
+    try:
+        result = validate(root, show=show, root_key=root_key,
+                          **({"key_types": key_types} if key_types else {}))
+        if result.errors:
+            details = "; ".join(f"{e.code}: {e.message}" for e in result.errors[:5])
+            raise DecideError(f"merged store failed validation: {details}")
+        stories = _pending_merge_stories(root, base_head, result)
+        if dry_run:
+            _git(root, "merge", "--abort", check=False)
+            return ApprovedPR(commit="", ref=label, stories=stories, dry_run=True)
+
+        summary = f"Merge {label}: approve {', '.join(stories)}" if stories else f"Merge {label}"
+        args = ["commit", "--quiet", "-m", summary]
+        if sign:
+            args.insert(1, "-S")
+            if notify is not None:
+                notify(SIGNING_NOTICE)
+        commit_proc = _git(root, *args, check=False)
+        if commit_proc.returncode != 0:
+            raise DecideError(f"the signed merge commit failed, and nothing was kept: {commit_proc.stderr.strip()}")
+        commit_sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+        return ApprovedPR(commit=commit_sha, ref=label, stories=stories, dry_run=False)
+    except Exception:
+        _git(root, "merge", "--abort", check=False)
+        raise

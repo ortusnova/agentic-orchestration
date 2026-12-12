@@ -57,6 +57,24 @@ class Git:
         out = self.run("rev-list", "--first-parent", "--reverse", tip, "--", path)
         return out.split()
 
+    def first_parent_merges(self, tip: str, path: str) -> list[str]:
+        """First-parent merge commits up to ``tip`` touching ``path``, oldest first."""
+        out = self.run("rev-list", "--first-parent", "--merges", "--reverse", tip, "--", path)
+        return out.split()
+
+    def first_parent_with_parents(self, tip: str, *paths: str) -> list[tuple[str, list[str]]]:
+        """First-parent commits touching any of ``paths`` with their parents, oldest first."""
+        args = ["rev-list", "--first-parent", "--parents", "--reverse", tip]
+        if paths:
+            args += ["--", *paths]
+        out = self.run(*args)
+        rows: list[tuple[str, list[str]]] = []
+        for line in out.splitlines():
+            parts = line.split()
+            if parts:
+                rows.append((parts[0], parts[1:]))
+        return rows
+
     def parents(self, commit: str) -> list[str]:
         return self.run("rev-list", "--parents", "-n", "1", commit).split()[1:]
 
@@ -106,6 +124,24 @@ class Git:
         if proc.returncode != 0:
             raise GitError(f"git show {commit}:{path}: {proc.stderr.decode().strip()}")
         return proc.stdout
+
+    def commit_metadata(self, commits: list[str]) -> dict[str, tuple[str, str]]:
+        """Batch-read ``(iso_utc_time, full_message)`` for ``commits`` in one git call."""
+        if not commits:
+            return {}
+        from datetime import datetime, timezone
+        out = self.run("log", "--no-walk=unsorted", "--format=%H%x1f%ct%x1f%B%x1e", *commits)
+        result: dict[str, tuple[str, str]] = {}
+        for rec in out.split("\x1e"):
+            rec = rec.strip("\n")
+            if not rec:
+                continue
+            parts = rec.split("\x1f", 2)
+            if len(parts) == 3:
+                sha, ct, body = parts
+                iso = datetime.fromtimestamp(int(ct.strip()), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                result[sha.strip()] = (iso, body)
+        return result
 
     def signatures(self, commits: list[str], allowed_signers: str) -> dict[str, Signature]:
         """Each commit's signature, checked against the allowed-signers

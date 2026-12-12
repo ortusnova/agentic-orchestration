@@ -414,3 +414,277 @@ def test_the_graph_of_a_signed_store_needs_the_forge(repo, capsys):
     repo.root_keys()
     assert main(["graph", "--store", str(repo.root)]) == 2
     assert "--repository" in capsys.readouterr().err
+
+
+def _signed_merge(repo: Repo, branch: str, *, signer: str | None = "alice", message: str | None = None) -> str:
+    msg = message or f"Merge branch '{branch}'"
+    args = ["merge", "-q", "--no-ff", "-m", msg]
+    if signer:
+        args = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={repo.key(signer)}", *args, "-S"]
+    repo.git(*args, branch)
+    return repo.git("rev-parse", "HEAD").strip()
+
+
+def test_signed_merge_approves_new_covered_stories_in_one_step(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "feat/new-epic")
+    repo.b.plan([("billing", []), ("search", [])])
+    repo.b.change("search", breakdown(
+        deliverable("idx", covers=["search/x#Index"]),
+        deliverable("query", covers=["search/x#Query"], depends_on=["idx"]),
+        deliverable("no-spec", covers=[]),
+        deliverable("done-elsewhere", covers=["search/x#Done"], delivered_by=["org/repo#1"]),
+    ))
+    repo.commit("add search epic")
+    repo.git("checkout", "-q", "main")
+    merge_sha = _signed_merge(repo, "feat/new-epic", signer="alice")
+
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["search/idx"].state == "approved"
+    assert states["search/query"].state == "approved"
+    assert states["search/idx"].previous == f"commit:{merge_sha}"
+    assert states["search/idx"].decisions[0]["by"] == "alice"
+    assert states["search/idx"].decisions[0]["commit"] == merge_sha
+    # Uncovered story stays draft; delivered_by stays delivered; untouched billing stories stay draft.
+    assert states["search/no-spec"].state == "draft"
+    assert states["search/done-elsewhere"].state == "delivered"
+    assert states["billing/a"].state == "draft"
+    assert states["billing/b"].state == "draft"
+
+
+def test_unsigned_or_non_approver_merge_leaves_stories_draft(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "feat/unsigned")
+    repo.b.plan([("billing", []), ("search", [])])
+    repo.b.change("search", breakdown(deliverable("idx", covers=["search/x#Index"])))
+    repo.commit("add search")
+    repo.git("checkout", "-q", "main")
+    _signed_merge(repo, "feat/unsigned", signer=None)
+
+    repo.git("checkout", "-q", "-b", "feat/agent-signed")
+    repo.b.plan([("billing", []), ("search", []), ("auth", [])])
+    repo.b.change("auth", breakdown(deliverable("sso", covers=["auth/x#SSO"])))
+    repo.commit("add auth")
+    repo.git("checkout", "-q", "main")
+    _signed_merge(repo, "feat/agent-signed", signer="agent")
+
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["search/idx"].state == "draft"
+    assert states["auth/sso"].state == "draft"
+
+
+def test_signed_merge_with_opt_out_trailer_leaves_stories_draft(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "feat/draft-only")
+    repo.b.plan([("billing", []), ("search", [])])
+    repo.b.change("search", breakdown(deliverable("idx", covers=["search/x#Index"])))
+    repo.commit("add draft search")
+    repo.git("checkout", "-q", "main")
+    _signed_merge(repo, "feat/draft-only", signer="alice",
+                  message="Merge feat/draft-only\n\nPlanlib-Approve: none")
+
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["search/idx"].state == "draft"
+
+
+def test_signed_merge_approves_only_modified_stories_and_chains_withdraw_cancel(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "feat/revise-b")
+    repo.b.change("billing", breakdown(
+        deliverable("a", covers=["billing/x#A"]),
+        deliverable("b", title="Revised B", covers=["billing/x#B"]),
+        deliverable("c", supersedes="a"),
+    ))
+    repo.commit("revise a and b")
+    repo.git("checkout", "-q", "main")
+    merge_sha = _signed_merge(repo, "feat/revise-b", signer="alice")
+
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["billing/a"].state == "approved"
+    assert states["billing/b"].state == "approved"
+    assert states["billing/c"].state == "draft"
+
+    # Withdraw billing/b chaining previous: commit:<merge_sha>.
+    w = repo.record("r1-withdraw", "withdraw", "billing/b", "alice",
+                    previous=f"commit:{merge_sha}", reason="needs split")
+    repo.commit("withdraw b", signer="alice")
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["billing/b"].state == "needs_revision"
+    assert states["billing/b"].reason == "needs split"
+
+    # A signed merge revising billing/b re-approves it cleanly.
+    repo.git("checkout", "-q", "-b", "feat/fix-b")
+    repo.b.change("billing", breakdown(
+        deliverable("a", covers=["billing/x#A"]),
+        deliverable("b", title="Split B v2", covers=["billing/x#B"]),
+        deliverable("c", supersedes="a"),
+    ))
+    repo.commit("split b v2")
+    repo.git("checkout", "-q", "main")
+    _signed_merge(repo, "feat/fix-b", signer="alice")
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["billing/b"].state == "approved"
+    assert states["billing/b"].decisions[-1]["by"] == "alice"
+    assert w in [d["path"] for d in states["billing/b"].decisions]
+
+
+def test_signed_merge_cannot_resurrect_cancelled_or_edit_started_story(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "feat/init-ab")
+    repo.b.change("billing", breakdown(
+        deliverable("a", covers=["billing/x#A"]),
+        deliverable("b", covers=["billing/x#B"]),
+        deliverable("c", supersedes="a"),
+    ))
+    repo.commit("cover a and b")
+    repo.git("checkout", "-q", "main")
+    merge1 = _signed_merge(repo, "feat/init-ab", signer="alice")
+
+    # Cancel billing/a.
+    repo.record("r1-cancel", "cancel", "billing/a", "alice",
+                previous=f"commit:{merge1}", reason="obsolete")
+    repo.commit("cancel a", signer="alice")
+
+    # Try revising both cancelled a and started b in a signed merge.
+    repo.git("checkout", "-q", "-b", "feat/edit-both")
+    repo.b.change("billing", breakdown(
+        deliverable("a", title="Try resurrect A", covers=["billing/x#A"]),
+        deliverable("b", title="Edited after start", covers=["billing/x#B"]),
+        deliverable("c", supersedes="a"),
+    ))
+    repo.commit("edit a and b")
+    repo.git("checkout", "-q", "main")
+    _signed_merge(repo, "feat/edit-both", signer="alice")
+
+    log, states = repo.read(facts=Facts(started=frozenset({"billing/b"})))
+    assert log.errors == []
+    assert states["billing/a"].state == "cancelled"
+    assert states["billing/b"].state == "draft"
+    assert not states["billing/b"].approvable
+
+
+def test_signed_merge_cannot_use_key_added_in_same_merge(repo):
+    repo.root_keys()
+    repo.git("checkout", "-q", "-b", "feat/add-bob-and-story")
+    repo.write_keys({
+        "alice": {"roles": ["admin", "approver"], "keys": [{"key": repo.pub("alice")}, {"key": repo.pub("alice-spare")}]},
+        "bob": {"roles": ["approver"], "keys": [{"key": repo.pub("bob")}]},
+    })
+    repo.commit("add bob", signer="alice")
+    repo.b.plan([("billing", []), ("search", [])])
+    repo.b.change("search", breakdown(deliverable("idx", covers=["search/x#Index"])))
+    repo.commit("add search")
+    repo.git("checkout", "-q", "main")
+    _signed_merge(repo, "feat/add-bob-and-story", signer="bob")
+
+    log, states = repo.read()
+    assert log.errors == []
+    assert "bob" in log.keys.people
+    assert states["search/idx"].state == "draft"
+
+
+def test_approve_pr_dry_run_and_signed_merge(repo, tmp_path):
+    from planlib.decide import DecideError, approve_pr
+
+    repo.root_keys()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo.root), str(remote)], check=True)
+    repo.git("remote", "add", "origin", str(remote))
+    repo.git("fetch", "-q", "origin")
+    repo.git("remote", "set-head", "origin", "main")
+    repo.git("config", "gpg.format", "ssh")
+    repo.git("config", "user.signingkey", str(repo.key("alice")))
+
+    # Create a spec PR branch with a new epic + 2 covered stories.
+    repo.git("checkout", "-q", "-b", "feat/pr-search")
+    repo.b.specs_for_covers = True
+    repo.b.plan([("billing", []), ("search", [])])
+    repo.b.change("search", breakdown(
+        deliverable("idx", covers=["search/x#Index"]),
+        deliverable("query", covers=["search/x#Query"], depends_on=["idx"]),
+    ))
+    (repo.root / "openspec/changes/search/proposal.md").write_text("## Why\n\nsearch\n\n## What Changes\n\n- idx\n")
+    repo.commit("add search spec")
+    repo.git("checkout", "-q", "main")
+
+    # Dry-run previews stories without advancing HEAD or leaving merge state.
+    head_before = repo.git("rev-parse", "HEAD").strip()
+    preview = approve_pr(
+        repo.root,
+        "feat/pr-search",
+        root_key=repo.fp("alice"),
+        fetch=False,
+        dry_run=True,
+        key_types=TEST_TYPES,
+    )
+    assert preview.dry_run is True
+    assert preview.stories == ["search/idx", "search/query"]
+    assert repo.git("rev-parse", "HEAD").strip() == head_before
+    assert repo.git("status", "--porcelain").strip() == ""
+
+    # Real run merges and signs in one step, notifying before touch.
+    notes: list[str] = []
+    done = approve_pr(
+        repo.root,
+        "feat/pr-search",
+        root_key=repo.fp("alice"),
+        fetch=False,
+        key_types=TEST_TYPES,
+        notify=notes.append,
+    )
+    assert not done.dry_run
+    assert done.stories == ["search/idx", "search/query"]
+    assert len(notes) == 1 and "touch your security key" in notes[0]
+
+    log, states = repo.read()
+    assert log.errors == []
+    assert states["search/idx"].state == "approved"
+    assert states["search/query"].state == "approved"
+    assert states["search/idx"].previous == f"commit:{done.commit}"
+
+    # Re-running against an already-merged branch fails cleanly.
+    repo.git("push", "-q", "origin", "main")
+    with pytest.raises(DecideError, match="already on the default branch"):
+        approve_pr(
+            repo.root,
+            "feat/pr-search",
+            root_key=repo.fp("alice"),
+            fetch=False,
+            key_types=TEST_TYPES,
+        )
+
+
+def test_approve_pr_aborts_cleanly_on_invalid_store(repo, tmp_path):
+    from planlib.decide import DecideError, approve_pr
+
+    repo.root_keys()
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo.root), str(remote)], check=True)
+    repo.git("remote", "add", "origin", str(remote))
+    repo.git("fetch", "-q", "origin")
+    repo.git("remote", "set-head", "origin", "main")
+
+    repo.git("checkout", "-q", "-b", "feat/broken")
+    repo.b.plan([("billing", []), ("broken", [])])
+    repo.b.change("broken", breakdown(deliverable("s1", covers=["broken/x#Missing"])))
+    repo.commit("add broken spec")
+    repo.git("checkout", "-q", "main")
+
+    head_before = repo.git("rev-parse", "HEAD").strip()
+    with pytest.raises(DecideError, match="failed validation"):
+        approve_pr(
+            repo.root,
+            "feat/broken",
+            root_key=repo.fp("alice"),
+            fetch=False,
+            show=lambda *_: {},
+            key_types=TEST_TYPES,
+        )
+    assert repo.git("rev-parse", "HEAD").strip() == head_before
+    assert repo.git("status", "--porcelain").strip() == ""

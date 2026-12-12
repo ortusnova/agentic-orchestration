@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from .auth import APPROVER, PLANNER, Identity
 from .backlog_projection import empty_backlog, sync_backlog_attention
+from .delivery import GitHubClient, GitHubError
 from .escalations import EscalationEmitter
 from .execution_store import ExecutionStore, ExecutionStoreError
 from .forge_sync import (
@@ -39,6 +40,7 @@ from .forge_sync import (
 )
 from .home import group_attention_inbox
 from .projects import ProjectManager
+from .spec_prs import list_spec_prs, spec_pr_handoff
 
 log = logging.getLogger(__name__)
 
@@ -145,6 +147,7 @@ def v1_router(
     forge_sync: ForgeSyncService,
     require_role,
     escalation_emitter: EscalationEmitter | None = None,
+    github: GitHubClient | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
     planner = require_role(PLANNER)
@@ -333,5 +336,42 @@ def v1_router(
         if clean not in ("github", "forgejo"):
             raise HTTPException(status_code=404, detail={"code": "unknown_forge", "message": f"unsupported forge {forge!r}"})
         return await _ingest_webhook(request, forge_hint=clean)
+
+    @router.get("/spec-prs")
+    async def get_spec_prs(
+        project: str | None = None,
+        limit: int = 30,
+        _who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        """List open pull requests on the spec store repository for review prior to merge."""
+        if github is None:
+            return {"repository": "", "pulls": [], "total": 0}
+        try:
+            return await list_spec_prs(projects, github, project=project, limit=limit)
+        except GitHubError as exc:
+            raise HTTPException(status_code=502, detail={"code": "forge_error", "message": str(exc)}) from exc
+
+    @router.post("/spec-prs/{number}/approve")
+    async def approve_spec_pr(
+        number: int,
+        project: str | None = None,
+        _who: Identity = Depends(approver),
+    ) -> JSONResponse:
+        """Return the hardware-signed one-step merge command for an open spec PR.
+
+        Workbench never forges hardware signatures server-side; approving a spec
+        PR happens by merging it to ``main`` with an approver's presence key.
+        """
+        if github is None:
+            raise HTTPException(status_code=503, detail={"code": "forge_unavailable", "message": "GitHub client is not configured"})
+        try:
+            handoff = await spec_pr_handoff(projects, github, number, project=project)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail={"code": "spec_repo_unconfigured", "message": str(exc)}) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail={"code": "pr_not_open", "message": str(exc)}) from exc
+        except GitHubError as exc:
+            raise HTTPException(status_code=502, detail={"code": "forge_error", "message": str(exc)}) from exc
+        raise HTTPException(status_code=409, detail=handoff)
 
     return router

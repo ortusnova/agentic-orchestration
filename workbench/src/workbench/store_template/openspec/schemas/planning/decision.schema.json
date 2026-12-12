@@ -22,9 +22,9 @@
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
     "previous": {
-      "description": "The path of the story's last counted record when this one was made, or none.",
+      "description": "The path of the story's last counted record when this one was made, commit:<sha> for a signed-merge approval, or none.",
       "type": "string",
-      "pattern": "^(none|openspec/decisions/[^/]+\\.yaml)$"
+      "pattern": "^(none|openspec/decisions/[^/]+\\.yaml|commit:[0-9a-f]{40})$"
     },
     "by": {
       "description": "The person of keys.yaml who signs the commit that adds this record.",

@@ -293,7 +293,9 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(worker_router(projects, require_role))
     app.include_router(egress_router(projects, egress, require_role, acp_gateway=acp_gateway))
     app.include_router(ao_router(projects, ao_store, require_role, escalation_emitter=escalation_emitter))
-    app.include_router(v1_router(projects, execution_store, forge_sync, require_role, escalation_emitter=escalation_emitter))
+    app.include_router(
+        v1_router(projects, execution_store, forge_sync, require_role, escalation_emitter=escalation_emitter, github=github)
+    )
     app.include_router(remote_mcp_router(remote_mcp, require_role, current_identity))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.
     redact_access_log()

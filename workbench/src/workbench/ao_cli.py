@@ -286,6 +286,12 @@ class ControlPlaneClient:
         params = {"project": project} if project else None
         return await self._request("GET", "/api/v1/backlog/next", params=params)
 
+    async def list_spec_prs(self, *, project: str | None = None, limit: int = 30) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": str(limit)}
+        if project:
+            params["project"] = project
+        return await self._request("GET", "/api/v1/spec-prs", params=params)
+
     async def list_deliveries(
         self,
         *,
@@ -785,6 +791,14 @@ def _build_parser() -> argparse.ArgumentParser:
     inbox.add_argument("--all", dest="include_resolved", action="store_true",
                        help="include already resolved items")
 
+    # ao spec-prs
+    spec_prs = sub.add_parser(
+        "spec-prs",
+        parents=[common],
+        help="list open spec-store PRs ready for review and one-step signed-merge approval",
+    )
+    spec_prs.add_argument("--limit", type=int, default=30, help="maximum PRs to fetch (default 30)")
+
     # ao usage / quotas
     usage = sub.add_parser(
         "usage",
@@ -1147,6 +1161,33 @@ async def _run_attach(
     return EXIT_OK
 
 
+async def _run_spec_prs(
+    client: ControlPlaneClient,
+    args: argparse.Namespace,
+    project: str,
+    out: TextIO,
+) -> int:
+    doc = await client.list_spec_prs(project=project or None, limit=args.limit)
+    if args.json_output:
+        print(json.dumps(doc, indent=2, sort_keys=True), file=out)
+        return EXIT_OK
+    pulls = doc.get("pulls") or []
+    repo = doc.get("repository") or "(unconfigured)"
+    if not pulls:
+        print(f"No open spec PRs in {repo}.", file=out)
+        return EXIT_OK
+    print(f"Open spec PRs ({repo}):", file=out)
+    for pr in pulls:
+        changes = ", ".join(pr.get("changes") or []) or "-"
+        draft = " [draft]" if pr.get("draft") else ""
+        print(f"  #{pr['number']}{draft}  {pr['title']}  (changes: {changes})", file=out)
+        if pr.get("url"):
+            print(f"      url:     {pr['url']}", file=out)
+        if pr.get("approve_command"):
+            print(f"      approve: {pr['approve_command']}", file=out)
+    return EXIT_OK
+
+
 async def run_async(
     argv: list[str] | None = None,
     *,
@@ -1207,6 +1248,8 @@ async def run_async(
                 return await _run_goal(client, args, project, out)
             if args.command == "inbox":
                 return await _run_inbox(client, args, project, out)
+            if args.command == "spec-prs":
+                return await _run_spec_prs(client, args, project, out)
             if args.command in ("usage", "quotas"):
                 return await _run_usage(client, args, project, out)
             if args.command in ("approve", "reject"):

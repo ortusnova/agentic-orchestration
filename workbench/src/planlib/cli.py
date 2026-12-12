@@ -64,9 +64,20 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--reason", help="why: required for withdraw and cancel")
     d.add_argument("--no-fetch", action="store_true", help="do not fetch the store's remote first")
     _decision_args(d)
+
+    ap = sub.add_parser("approve-pr", help="validate and merge a spec branch or PR with a signed merge commit")
+    ap.add_argument("ref", metavar="BRANCH_OR_PR", help="branch name, origin/<branch>, commit SHA, or PR number (e.g. 224)")
+    ap.add_argument("--store", default=".", help="spec store root (default: current directory)")
+    ap.add_argument("--remote", default="origin", help="git remote name (default: origin)")
+    ap.add_argument("--no-fetch", action="store_true", help="do not fetch the store's remote first")
+    ap.add_argument("--dry-run", action="store_true", help="preview stories that would be approved without merging")
+    _decision_args(ap)
+
     args = parser.parse_args(argv)
     if args.command == "decide":
         return _decide(args)
+    if args.command == "approve-pr":
+        return _approve_pr(args)
 
     root = Path(args.store)
     try:
@@ -176,6 +187,35 @@ def _decide(args) -> int:
     for p in done.paths:
         print(f"  {p}")
     print("push it to the default branch, or open a pull request and merge it with a merge commit")
+    return EXIT_OK
+
+
+def _approve_pr(args) -> int:
+    from .decide import DecideError, approve_pr
+
+    root = Path(args.store)
+    try:
+        done = approve_pr(
+            root,
+            args.ref,
+            root_key=args.root_key,
+            remote=args.remote,
+            fetch=not args.no_fetch,
+            dry_run=args.dry_run,
+            notify=lambda note: print(f"planlib: {note}", file=sys.stderr, flush=True),
+        )
+    except (DecideError, PlanLoadError) as exc:
+        print(f"planlib: {exc}", file=sys.stderr)
+        return EXIT_UNUSABLE
+    if done.dry_run:
+        print(f"dry-run {done.ref}: would approve {len(done.stories)} story(ies):")
+        for s in done.stories:
+            print(f"  {s}")
+        return EXIT_OK
+    print(f"signed merge {done.commit[:12]} ({done.ref}): approved {len(done.stories)} story(ies):")
+    for s in done.stories:
+        print(f"  {s}")
+    print(f"push with: git -C {root} push {args.remote} HEAD")
     return EXIT_OK
 
 
