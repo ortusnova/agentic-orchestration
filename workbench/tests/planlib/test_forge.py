@@ -267,3 +267,226 @@ def test_a_repository_without_an_owner_raises(stores):
     with pytest.raises(ForgeError, match="side"):
         read_facts(load_store(stores.root), {"main": "o/main"}, None, fake({}, {}))
 
+
+def test_github_batch_commit_fetch_avoids_n_plus_1_and_caches_shas(store):
+    """Regression: 250 merged PRs + 1 permanently undelivered story must use O(pages)
+    paginated /commits calls (<= 5, never 250 per-SHA calls), skip already-delivered
+    repos, and make 0 commit API calls on subsequent refreshes."""
+    store.plan([("ops", [])])
+    store.change(
+        "ops",
+        breakdown(
+            deliverable("from-commit", repository="main"),
+            deliverable("still-draft", repository="main"),
+            deliverable("done-other", repository="other"),
+            repository="main",
+        ),
+    )
+
+    total_prs = 250
+    main_prs = [
+        pr(i, f"feat/pr-{i}", True, body=f"PR {i}", merge_commit_sha=f"sha{i:04d}")
+        for i in range(1, total_prs + 1)
+    ]
+    main_commits = [
+        {
+            "sha": f"sha{i:04d}",
+            "commit": {
+                "message": (
+                    "feat: wire story\n\nStory: ops/from-commit\n"
+                    if i == 150
+                    else f"chore: unrelated pr {i}"
+                )
+            },
+        }
+        for i in range(1, total_prs + 1)
+    ]
+    # 'other' repo has 50 merged PRs, but its only story is already delivered via branch.
+    other_prs = [pr(1, "sortie/ops--done-other", True, merge_commit_sha="other0001")] + [
+        pr(i, f"feat/other-{i}", True, merge_commit_sha=f"other{i:04d}")
+        for i in range(2, 51)
+    ]
+
+    commit_list_calls: list[tuple[str, int]] = []
+    commit_single_calls: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")  # /repos/<owner>/<repo>/<what>/...
+        repo, what = f"{parts[2]}/{parts[3]}", parts[4]
+        if what == "branches":
+            return httpx.Response(200, json=[{"name": "main"}])
+        if what == "pulls":
+            items = main_prs if repo == "o/main" else other_prs
+            page = int(request.url.params.get("page", "1"))
+            per_page = int(request.url.params.get("per_page", "100"))
+            start = (page - 1) * per_page
+            chunk = items[start : start + per_page]
+            headers = {}
+            if start + per_page < len(items):
+                headers["Link"] = f'<https://api.github.com/repos/{repo}/pulls?state=all&per_page={per_page}&page={page + 1}>; rel="next"'
+            return httpx.Response(200, json=chunk, headers=headers)
+        if what == "commits" and len(parts) == 5:
+            page = int(request.url.params.get("page", "1"))
+            per_page = int(request.url.params.get("per_page", "100"))
+            commit_list_calls.append((repo, page))
+            items = main_commits if repo == "o/main" else []
+            start = (page - 1) * per_page
+            chunk = items[start : start + per_page]
+            headers = {}
+            if start + per_page < len(items):
+                headers["Link"] = f'<https://api.github.com/repos/{repo}/commits?per_page={per_page}&page={page + 1}>; rel="next"'
+            return httpx.Response(200, json=chunk, headers=headers)
+        if what == "commits" and len(parts) >= 6:
+            commit_single_calls.append((repo, parts[5]))
+            return httpx.Response(200, json={"sha": parts[5], "commit": {"message": ""}})
+        return httpx.Response(404)
+
+    forge = GitHub(transport=httpx.MockTransport(handle))
+    loaded = load_store(store.root)
+
+    # First read: paginated batch listing (3 pages of 100 for 250 commits), zero per-SHA calls,
+    # and zero commit calls for o/other (which has no undelivered stories).
+    facts1 = read_facts(loaded, {"main": "o/main", "other": "o/other"}, None, forge)
+    assert facts1.delivered == {"ops/from-commit", "ops/done-other"}
+    assert commit_single_calls == []
+    assert len(commit_list_calls) == 3
+    assert all(repo == "o/main" for repo, _ in commit_list_calls)
+
+    # Second read: all 250 commit SHAs are cached -> 0 commit API calls.
+    commit_list_calls.clear()
+    commit_single_calls.clear()
+    facts2 = read_facts(loaded, {"main": "o/main", "other": "o/other"}, None, forge)
+    assert facts2 == facts1
+    assert commit_list_calls == []
+    assert commit_single_calls == []
+
+
+def test_github_batch_commit_fetch_stops_early_once_repo_stories_delivered(store):
+    store.plan([("ops", [])])
+    store.change("ops", breakdown(deliverable("only-one", repository="main"), repository="main"))
+
+    prs = [pr(i, f"feat/p-{i}", True, merge_commit_sha=f"c{i:04d}") for i in range(1, 251)]
+    commits = [
+        {"sha": f"c{i:04d}", "commit": {"message": "Story: ops/only-one" if i == 5 else f"msg {i}"}}
+        for i in range(1, 251)
+    ]
+    commit_pages: list[int] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")
+        what = parts[4]
+        if what == "branches":
+            return httpx.Response(200, json=[{"name": "main"}])
+        if what == "pulls":
+            return httpx.Response(200, json=prs)
+        if what == "commits" and len(parts) == 5:
+            page = int(request.url.params.get("page", "1"))
+            per_page = int(request.url.params.get("per_page", "100"))
+            commit_pages.append(page)
+            start = (page - 1) * per_page
+            chunk = commits[start : start + per_page]
+            headers = {}
+            if start + per_page < len(commits):
+                headers["Link"] = f'<https://api.github.com/repos/o/main/commits?per_page={per_page}&page={page + 1}>; rel="next"'
+            return httpx.Response(200, json=chunk, headers=headers)
+        raise AssertionError(f"unexpected request {request.url}")
+
+    forge = GitHub(transport=httpx.MockTransport(handle))
+    facts = read_facts(load_store(store.root), {"main": "o/main"}, None, forge)
+    assert facts.delivered == {"ops/only-one"}
+    assert commit_pages == [1]
+
+
+def test_forgejo_batch_commit_fetch_avoids_n_plus_1_and_caches_shas(store):
+    store.plan([("estate", [])])
+    store.change(
+        "estate",
+        breakdown(
+            deliverable("delivered-commit", repository="estate"),
+            deliverable("still-open", repository="estate"),
+            repository="estate",
+        ),
+    )
+
+    total_prs = 120
+    prs = [
+        pr(i, f"feat/f-{i}", True, merge_commit_sha=f"fj{i:04d}", forgejo=True)
+        for i in range(1, total_prs + 1)
+    ]
+    commits = [
+        {
+            "sha": f"fj{i:04d}",
+            "commit": {"message": "Story: estate/delivered-commit" if i == 95 else f"chore {i}"},
+        }
+        for i in range(1, total_prs + 1)
+    ]
+    list_calls: list[int] = []
+    single_calls: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")
+        what = parts[6]
+        page = int(request.url.params.get("page", "1"))
+        limit = int(request.url.params.get("limit", "50"))
+        start = (page - 1) * limit
+        if what == "branches":
+            return httpx.Response(200, json=[{"name": "main"}] if page == 1 else [])
+        if what == "pulls":
+            return httpx.Response(200, json=prs[start : start + limit])
+        if what == "commits":
+            list_calls.append(page)
+            return httpx.Response(200, json=commits[start : start + limit])
+        if what == "git" and len(parts) >= 9 and parts[7] == "commits":
+            single_calls.append(parts[8])
+            return httpx.Response(200, json={"sha": parts[8], "commit": {"message": ""}})
+        return httpx.Response(404)
+
+    fj = Forgejo(api_url="https://forgejo.example", token="tok", transport=httpx.MockTransport(handle))
+    loaded = load_store(store.root)
+
+    facts1 = read_facts(loaded, {"estate": "ortusnova/homelab-estate"}, None, fj)
+    assert facts1.delivered == {"estate/delivered-commit"}
+    assert single_calls == []
+    assert list_calls == [1, 2, 3]
+
+    list_calls.clear()
+    facts2 = read_facts(loaded, {"estate": "ortusnova/homelab-estate"}, None, fj)
+    assert facts2 == facts1
+    assert list_calls == []
+    assert single_calls == []
+
+
+def test_custom_forge_with_only_commit_message_remains_supported(store):
+    store.plan([("ops", [])])
+    store.change("ops", breakdown(deliverable("a", repository="main"), repository="main"))
+
+    seen: list[tuple[str, str]] = []
+
+    class CustomForge:
+        def branches(self, repo: str) -> set[str]:
+            return {"main"}
+
+        def pulls(self, repo: str) -> list[dict]:
+            return [pr(1, "feat/a", True, merge_commit_sha="abc123")]
+
+        def commit_message(self, repo: str, sha: str) -> str:
+            seen.append((repo, sha))
+            return "Ship a\n\nStory: ops/a\n"
+
+    facts = read_facts(load_store(store.root), {"main": "o/main"}, None, CustomForge())
+    assert facts.delivered == {"ops/a"}
+    assert seen == [("o/main", "abc123")]
+
+
+def test_shared_commit_cache_persists_across_production_forge_instances():
+    from planlib.forge import _SHARED_COMMIT_CACHE
+
+    api_url = "https://api.github.invalid-cache-test.example"
+    gh1 = GitHub(api_url=api_url)
+    gh1._remember_commit("o/main", "deadbeef99", "feat: cached\n\nStory: ops/a\n")
+
+    gh2 = GitHub(api_url=api_url)
+    assert gh2.commit_message("o/main", "deadbeef99") == "feat: cached\n\nStory: ops/a\n"
+    _SHARED_COMMIT_CACHE.clear()
+
+

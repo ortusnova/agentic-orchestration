@@ -13,12 +13,16 @@ in its body or merged commit message, or when every pull request its
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 import httpx
 import yaml
@@ -32,6 +36,91 @@ PULL_REF = re.compile(r"^(?P<repo>[^/#\s]+/[^/#\s]+)#(?P<number>[1-9][0-9]*)$")
 STORY_TRAILER = re.compile(
     r"(?im)^[ \t]*Story:[ \t]*`?([a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*)`?[ \t]*\r?$"
 )
+_DEFAULT_COMMIT_CACHE_SIZE = 16384
+_DEFAULT_COMMIT_MAX_PAGES = 20
+_FALLBACK_COMMIT_LIMIT = 10
+
+
+class _CommitMessageCache:
+    """Thread-safe bounded LRU cache for immutable commit messages."""
+
+    def __init__(self, max_size: int = _DEFAULT_COMMIT_CACHE_SIZE) -> None:
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._items: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+
+    def get(self, key: tuple[str, str, str]) -> str | None:
+        with self._lock:
+            val = self._items.get(key)
+            if val is not None:
+                self._items.move_to_end(key)
+            return val
+
+    def set(self, key: tuple[str, str, str], value: str) -> None:
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self._max_size:
+                self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+# Content-addressed Git commit SHAs are immutable, so caching (scope, repo, sha)
+# across repeated read_facts() refreshes eliminates redundant commit API calls.
+_SHARED_COMMIT_CACHE = _CommitMessageCache()
+
+
+def _commit_item(item: Any) -> tuple[str, str] | None:
+    """Extract ``(sha, message)`` from a GitHub/Forgejo commit list element."""
+    if not isinstance(item, dict):
+        return None
+    sha = item.get("sha")
+    commit = item.get("commit")
+    if isinstance(sha, str) and sha and isinstance(commit, dict) and isinstance(commit.get("message"), str):
+        return sha, commit["message"]
+    return None
+
+
+class _CommitCacheMixin:
+    """Shared instance + bounded module-level SHA->message cache helpers."""
+
+    transport: httpx.BaseTransport | None
+    _commit_cache: OrderedDict[tuple[str, str], str]
+    _cache_lock: threading.Lock
+
+    def _cache_scope(self) -> str | None:
+        return None
+
+    def _cached_commit(self, repo: str, sha: str) -> str | None:
+        with self._cache_lock:
+            msg = self._commit_cache.get((repo, sha))
+            if msg is not None:
+                self._commit_cache.move_to_end((repo, sha))
+                return msg
+        scope = self._cache_scope()
+        if scope is not None:
+            msg = _SHARED_COMMIT_CACHE.get((scope, repo, sha))
+            if msg is not None:
+                with self._cache_lock:
+                    self._commit_cache[(repo, sha)] = msg
+                    self._commit_cache.move_to_end((repo, sha))
+                    while len(self._commit_cache) > _DEFAULT_COMMIT_CACHE_SIZE:
+                        self._commit_cache.popitem(last=False)
+                return msg
+        return None
+
+    def _remember_commit(self, repo: str, sha: str, message: str) -> None:
+        with self._cache_lock:
+            self._commit_cache[(repo, sha)] = message
+            self._commit_cache.move_to_end((repo, sha))
+            while len(self._commit_cache) > _DEFAULT_COMMIT_CACHE_SIZE:
+                self._commit_cache.popitem(last=False)
+        scope = self._cache_scope()
+        if scope is not None:
+            _SHARED_COMMIT_CACHE.set((scope, repo, sha), message)
 
 
 class ForgeError(Exception):
@@ -76,12 +165,23 @@ def _inline_merge_commit_message(pr: dict[str, Any]) -> str:
 
 
 @dataclass
-class GitHub:
+class GitHub(_CommitCacheMixin):
     """Reads branches, pull requests, and commits from GitHub's REST API."""
 
     token: str = ""
     api_url: str = "https://api.github.com"
     transport: httpx.BaseTransport | None = None
+    _commit_cache: OrderedDict[tuple[str, str], str] = field(
+        default_factory=OrderedDict, init=False, repr=False, compare=False
+    )
+    _cache_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def _cache_scope(self) -> str | None:
+        if self.transport is not None:
+            return None
+        return f"github:{self.api_url.rstrip('/')}"
 
     def _client(self) -> httpx.Client:
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
@@ -117,36 +217,137 @@ class GitHub:
         with self._client() as c:
             return self._pages(c, f"/repos/{repo}/pulls", {"state": "all"})
 
-    def commit_message(self, repo: str, sha: str) -> str:
+    def _fetch_commit_message(self, client: httpx.Client, repo: str, sha: str) -> str:
+        cached = self._cached_commit(repo, sha)
+        if cached is not None:
+            return cached
         path = f"/repos/{repo}/commits/{sha}"
+        try:
+            r = client.get(path)
+        except httpx.HTTPError as exc:
+            raise ForgeError(f"GitHub is unreachable: {exc or type(exc).__name__}") from exc
+        if r.status_code >= 400:
+            raise ForgeError(f"GitHub answered {r.status_code} for {path}")
+        body = r.json()
+        if not isinstance(body, dict):
+            raise ForgeError(f"GitHub answered {path} with no object")
+        commit = body.get("commit")
+        msg = commit["message"] if isinstance(commit, dict) and isinstance(commit.get("message"), str) else ""
+        self._remember_commit(repo, sha, msg)
+        return msg
+
+    def commit_message(self, repo: str, sha: str) -> str:
+        cached = self._cached_commit(repo, sha)
+        if cached is not None:
+            return cached
         with self._client() as c:
-            try:
-                r = c.get(path)
-            except httpx.HTTPError as exc:
-                raise ForgeError(f"GitHub is unreachable: {exc or type(exc).__name__}") from exc
-            if r.status_code >= 400:
-                raise ForgeError(f"GitHub answered {r.status_code} for {path}")
-            body = r.json()
-            if not isinstance(body, dict):
-                raise ForgeError(f"GitHub answered {path} with no object")
-            commit = body.get("commit")
-            if isinstance(commit, dict) and isinstance(commit.get("message"), str):
-                return commit["message"]
-            return ""
+            return self._fetch_commit_message(c, repo, sha)
+
+    def commit_messages(
+        self,
+        repo: str,
+        shas: Iterable[str],
+        *,
+        stop_when: Callable[[dict[str, str]], bool] | None = None,
+        max_pages: int = _DEFAULT_COMMIT_MAX_PAGES,
+    ) -> dict[str, str]:
+        """Resolve commit messages for ``shas`` using paginated ``/commits`` batches and the SHA cache."""
+        wanted = [s for s in dict.fromkeys(shas) if isinstance(s, str) and s]
+        if not wanted:
+            return {}
+        resolved: dict[str, str] = {}
+        missing: set[str] = set()
+        for sha in wanted:
+            cached = self._cached_commit(repo, sha)
+            if cached is not None:
+                resolved[sha] = cached
+            else:
+                missing.add(sha)
+        if not missing or (stop_when is not None and resolved and stop_when(resolved)):
+            return resolved
+
+        path = f"/repos/{repo}/commits"
+        url: str | None = path
+        query: dict[str, str] | None = {"per_page": "100"}
+        pages = 0
+        batch_saw_commits = False
+        stopped_early = False
+
+        with self._client() as c:
+            while url and missing and pages < max_pages:
+                try:
+                    r = c.get(url, params=query)
+                except httpx.HTTPError as exc:
+                    raise ForgeError(f"GitHub is unreachable: {exc or type(exc).__name__}") from exc
+                if r.status_code in (404, 409) and pages == 0:
+                    break
+                if r.status_code >= 400:
+                    raise ForgeError(f"GitHub answered {r.status_code} for {path}")
+                body = r.json()
+                if not isinstance(body, list):
+                    raise ForgeError(f"GitHub answered {path} with no list")
+                pages += 1
+                newly_resolved: dict[str, str] = {}
+                for item in body:
+                    parsed = _commit_item(item)
+                    if parsed is None:
+                        continue
+                    batch_saw_commits = True
+                    sha, msg = parsed
+                    self._remember_commit(repo, sha, msg)
+                    if sha in missing:
+                        resolved[sha] = msg
+                        newly_resolved[sha] = msg
+                        missing.discard(sha)
+                if stop_when is not None and newly_resolved and stop_when(newly_resolved):
+                    stopped_early = True
+                    break
+                if not body:
+                    break
+                url = r.links.get("next", {}).get("url")
+                query = None
+
+            if missing and not stopped_early:
+                if not batch_saw_commits or len(missing) <= _FALLBACK_COMMIT_LIMIT:
+                    for sha in wanted:
+                        if sha not in missing:
+                            continue
+                        msg = self._fetch_commit_message(c, repo, sha)
+                        resolved[sha] = msg
+                        missing.discard(sha)
+                        if stop_when is not None and stop_when({sha: msg}):
+                            break
+                else:
+                    for sha in missing:
+                        self._remember_commit(repo, sha, "")
+                        resolved[sha] = ""
+
+        return resolved
 
 
 @dataclass
-class Forgejo:
+class Forgejo(_CommitCacheMixin):
     """Reads branches, pull requests, and commits from Forgejo's REST API."""
 
     api_url: str
     token: str = ""
     transport: httpx.BaseTransport | None = None
     page_size: int = 50
+    _commit_cache: OrderedDict[tuple[str, str], str] = field(
+        default_factory=OrderedDict, init=False, repr=False, compare=False
+    )
+    _cache_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def _base_url(self) -> str:
         base = self.api_url.rstrip("/")
         return base if base.endswith("/api/v1") else f"{base}/api/v1"
+
+    def _cache_scope(self) -> str | None:
+        if self.transport is not None:
+            return None
+        return f"forgejo:{self._base_url()}"
 
     def _client(self) -> httpx.Client:
         headers = {"Accept": "application/json", "User-Agent": "planlib"}
@@ -195,22 +396,124 @@ class Forgejo:
         with self._client() as c:
             return self._pages(c, f"/repos/{repo}/pulls", {"state": "all"})
 
-    def commit_message(self, repo: str, sha: str) -> str:
+    def _fetch_commit_message(self, client: httpx.Client, repo: str, sha: str) -> str:
+        cached = self._cached_commit(repo, sha)
+        if cached is not None:
+            return cached
         path = f"/repos/{repo}/git/commits/{sha}"
+        try:
+            r = client.get(path)
+        except httpx.HTTPError as exc:
+            raise ForgeError(f"Forgejo is unreachable: {exc or type(exc).__name__}") from exc
+        if r.status_code >= 400:
+            raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
+        body = r.json()
+        if not isinstance(body, dict):
+            raise ForgeError(f"Forgejo answered {path} with no object")
+        commit = body.get("commit")
+        msg = commit["message"] if isinstance(commit, dict) and isinstance(commit.get("message"), str) else ""
+        self._remember_commit(repo, sha, msg)
+        return msg
+
+    def commit_message(self, repo: str, sha: str) -> str:
+        cached = self._cached_commit(repo, sha)
+        if cached is not None:
+            return cached
         with self._client() as c:
-            try:
-                r = c.get(path)
-            except httpx.HTTPError as exc:
-                raise ForgeError(f"Forgejo is unreachable: {exc or type(exc).__name__}") from exc
-            if r.status_code >= 400:
-                raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
-            body = r.json()
-            if not isinstance(body, dict):
-                raise ForgeError(f"Forgejo answered {path} with no object")
-            commit = body.get("commit")
-            if isinstance(commit, dict) and isinstance(commit.get("message"), str):
-                return commit["message"]
-            return ""
+            return self._fetch_commit_message(c, repo, sha)
+
+    def commit_messages(
+        self,
+        repo: str,
+        shas: Iterable[str],
+        *,
+        stop_when: Callable[[dict[str, str]], bool] | None = None,
+        max_pages: int = _DEFAULT_COMMIT_MAX_PAGES,
+    ) -> dict[str, str]:
+        """Resolve commit messages for ``shas`` using paginated ``/commits`` batches and the SHA cache."""
+        wanted = [s for s in dict.fromkeys(shas) if isinstance(s, str) and s]
+        if not wanted:
+            return {}
+        resolved: dict[str, str] = {}
+        missing: set[str] = set()
+        for sha in wanted:
+            cached = self._cached_commit(repo, sha)
+            if cached is not None:
+                resolved[sha] = cached
+            else:
+                missing.add(sha)
+        if not missing or (stop_when is not None and resolved and stop_when(resolved)):
+            return resolved
+
+        path = f"/repos/{repo}/commits"
+        url: str | None = path
+        page = 1
+        prev_items: list[dict[str, Any]] | None = None
+        query: dict[str, str] | None = {"limit": str(self.page_size), "page": str(page)}
+        pages = 0
+        batch_saw_commits = False
+        stopped_early = False
+
+        with self._client() as c:
+            while url and missing and pages < max_pages:
+                try:
+                    r = c.get(url, params=query)
+                except httpx.HTTPError as exc:
+                    raise ForgeError(f"Forgejo is unreachable: {exc or type(exc).__name__}") from exc
+                if r.status_code in (404, 409) and pages == 0:
+                    break
+                if r.status_code >= 400:
+                    raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
+                body = r.json()
+                if not isinstance(body, list):
+                    raise ForgeError(f"Forgejo answered {path} with no list")
+                items = [b for b in body if isinstance(b, dict)]
+                if not items or (prev_items is not None and items == prev_items):
+                    break
+                prev_items = items
+                pages += 1
+                newly_resolved: dict[str, str] = {}
+                for item in items:
+                    parsed = _commit_item(item)
+                    if parsed is None:
+                        continue
+                    batch_saw_commits = True
+                    sha, msg = parsed
+                    self._remember_commit(repo, sha, msg)
+                    if sha in missing:
+                        resolved[sha] = msg
+                        newly_resolved[sha] = msg
+                        missing.discard(sha)
+                if stop_when is not None and newly_resolved and stop_when(newly_resolved):
+                    stopped_early = True
+                    break
+                next_url = r.links.get("next", {}).get("url")
+                if next_url:
+                    url = next_url
+                    query = None
+                elif len(body) >= self.page_size:
+                    page += 1
+                    url = path
+                    query = {"limit": str(self.page_size), "page": str(page)}
+                else:
+                    url = None
+
+            if missing and not stopped_early:
+                if not batch_saw_commits or len(missing) <= _FALLBACK_COMMIT_LIMIT:
+                    for sha in wanted:
+                        if sha not in missing:
+                            continue
+                        msg = self._fetch_commit_message(c, repo, sha)
+                        resolved[sha] = msg
+                        missing.discard(sha)
+                        if stop_when is not None and stop_when({sha: msg}):
+                            break
+                else:
+                    for sha in missing:
+                        self._remember_commit(repo, sha, "")
+                        resolved[sha] = ""
+
+        return resolved
 
 
 def token_from_env() -> str:
@@ -218,7 +521,7 @@ def token_from_env() -> str:
         if os.environ.get(name):
             return os.environ[name]
     try:
-        proc = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(["gh", "auth", "token"], check=False, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -304,7 +607,7 @@ def read_facts(store: LoadedStore, repositories: dict[str, str], default: str | 
     # Also derive delivery from merged PRs carrying `Story: <change>/<story>`
     # trailers in their PR body or merged commit message (GitHub and Forgejo).
     # Pass 1: inspect PR bodies and any inline merge commit messages first.
-    pending_commits: list[tuple[str, str]] = []
+    pending_commits: dict[str, list[str]] = {}
     for repo, ps in pulls.items():
         for p in ps:
             if not _is_merged(p):
@@ -320,21 +623,49 @@ def read_facts(store: LoadedStore, repositories: dict[str, str], default: str | 
                 continue
             sha = p.get("merge_commit_sha")
             if isinstance(sha, str) and sha:
-                pending_commits.append((repo, sha))
+                pending_commits.setdefault(repo, []).append(sha)
 
-    # Pass 2: fetch merge commit messages only if undelivered stories remain.
-    commit_reader = getattr(forge, "commit_message", None)
-    if pending_commits and callable(commit_reader) and (set(stories) - delivered):
-        commit_cache: dict[tuple[str, str], str] = {}
-        for repo, sha in pending_commits:
-            if not (set(stories) - delivered):
-                break
-            cache_key = (repo, sha)
-            if cache_key not in commit_cache:
-                commit_cache[cache_key] = commit_reader(repo, sha)
-            for key in story_trailers(commit_cache[cache_key]):
+    # Pass 2: fetch merge commit messages only for repositories that still have
+    # undelivered stories, preferring paginated batch commit listing over
+    # per-SHA requests.
+    undelivered = set(stories) - delivered
+    if pending_commits and undelivered:
+        batch_reader = getattr(forge, "commit_messages", None)
+        commit_reader = getattr(forge, "commit_message", None)
+        undelivered_repos = {stories[k] for k in undelivered}
+        supports_stop_when = (
+            callable(batch_reader)
+            and "stop_when" in inspect.signature(batch_reader).parameters
+        )
+
+        def _apply_message(msg: str) -> None:
+            for key in story_trailers(msg):
                 if key in stories:
                     delivered.add(key)
+
+        for repo, shas in pending_commits.items():
+            if repo not in undelivered_repos:
+                continue
+            if not any(stories[k] == repo for k in (set(stories) - delivered)):
+                continue
+            unique_shas = list(dict.fromkeys(shas))
+            if callable(batch_reader):
+                if supports_stop_when:
+                    def _repo_done(batch: dict[str, str], _repo: str = repo) -> bool:
+                        for msg in batch.values():
+                            _apply_message(msg)
+                        return not any(stories[k] == _repo for k in (set(stories) - delivered))
+
+                    messages = batch_reader(repo, unique_shas, stop_when=_repo_done)
+                else:
+                    messages = batch_reader(repo, unique_shas)
+                for msg in messages.values():
+                    _apply_message(msg)
+            elif callable(commit_reader):
+                for sha in unique_shas:
+                    if not any(stories[k] == repo for k in (set(stories) - delivered)):
+                        break
+                    _apply_message(commit_reader(repo, sha))
 
     return Facts(started=frozenset(started), delivered=frozenset(delivered))
 
