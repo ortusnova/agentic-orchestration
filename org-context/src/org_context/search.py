@@ -168,6 +168,9 @@ class HybridSearcher:
                     token_count=orig.token_count,
                     acl_scope=orig.acl_scope,
                     namespace=orig.namespace,
+                    space_id=orig.space_id,
+                    owner_principal=orig.owner_principal,
+                    allowed_groups=orig.allowed_groups,
                     metadata=orig.metadata,
                 )
         return self._store.upsert_chunks(
@@ -243,9 +246,16 @@ class HybridSearcher:
         # Defense-in-depth ACL verification on all retrieved candidates before fusion
         # so out-of-scope rows can neither leak nor perturb RRF rankings.
         for candidate in (*vector_hits, *fts_hits):
-            if not caller_acl.allows(candidate.chunk.acl_scope, candidate.chunk.namespace):
+            ch = candidate.chunk
+            if not caller_acl.allows_record(
+                ch.acl_scope,
+                ch.namespace,
+                space_id=ch.space_id,
+                owner_principal=ch.owner_principal,
+                allowed_groups=ch.allowed_groups,
+            ):
                 raise ACLError(
-                    f"Defense-in-depth ACL violation on candidate chunk {candidate.chunk.id!r}"
+                    f"Defense-in-depth ACL violation on candidate chunk {ch.id!r}"
                 )
 
         fused = fuse_rrf(

@@ -114,11 +114,23 @@ def test_discover_migrations_rejects_invalid_dimension(bad_dim: Any) -> None:
 
 def test_sqlite_store_migrations_are_idempotent() -> None:
     with SQLiteContextStore(":memory:", auto_migrate=False) as store:
-        assert store.migrate() == ["001"]
-        assert store.applied_migrations() == ["001"]
+        assert store.migrate() == ["001", "002"]
+        assert store.applied_migrations() == ["001", "002"]
         # Second call is a no-op.
         assert store.migrate() == []
-        assert store.applied_migrations() == ["001"]
+        assert store.applied_migrations() == ["001", "002"]
+
+
+def test_discover_migrations_contains_002_space_acl_schema() -> None:
+    migrations = discover_migrations()
+    assert [m.version for m in migrations] == ["001", "002"]
+    second = migrations[1]
+    assert second.filename == "002_space_acl.sql"
+    assert "space_id" in second.sql
+    assert "owner_principal" in second.sql
+    assert "allowed_groups" in second.sql
+    assert "idx_context_chunks_allowed_groups_gin" in second.sql
+    assert "acl_scope LIKE 'space:%'" in second.sql
 
 
 def test_postgres_store_applies_001_init_idempotently() -> None:
@@ -129,13 +141,14 @@ def test_postgres_store_applies_001_init_idempotently() -> None:
         auto_migrate=False,
         connect_fn=lambda _url: fake_conn,
     ) as store:
-        assert store.migrate() == ["001"]
-        assert store.applied_migrations() == ["001"]
+        assert store.migrate() == ["001", "002"]
+        assert store.applied_migrations() == ["001", "002"]
         assert fake_conn.commits == 1
         assert any("CREATE EXTENSION IF NOT EXISTS vector;" in sql for sql, _ in fake_conn.executed)
         assert any("vector(768)" in sql for sql, _ in fake_conn.executed)
+        assert any("allowed_groups" in sql for sql, _ in fake_conn.executed)
 
-        # Second migrate is idempotent and does not re-execute 001_init.sql.
+        # Second migrate is idempotent and does not re-execute migrations.
         prev_count = len(fake_conn.executed)
         assert store.migrate() == []
         assert fake_conn.commits == 2

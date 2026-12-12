@@ -25,6 +25,7 @@ from .egress import ACPGatewayClient, EgressClient
 from .egress_routes import egress_router
 from .escalations import EscalationEmitter, build_backend
 from .execution_store import ExecutionStore
+from .files_policy import FilesPolicyConfig, FilesPolicyEngine
 from .forge_sync import ForgeSyncService
 from .hub import sse
 from .mcp_remote import RemoteMCPConfig, RemoteSubagentService
@@ -94,6 +95,14 @@ def create_app(config: Config, **services) -> FastAPI:
         )
     if config.operator_token:
         remote_mcp.redactor.add(config.operator_token)
+    files_policy = services.get("files_policy")
+    if files_policy is None:
+        policy_cfg = (
+            FilesPolicyConfig.from_file(config.files_policy_file)
+            if config.files_policy_file is not None
+            else FilesPolicyConfig()
+        )
+        files_policy = FilesPolicyEngine(policy_cfg, config.secret_key, clock=clock)
     ao_store = services.get("ao_store") or AoStore(execution_store=execution_store, clock=clock)
     escalation_emitter = services.get("escalation_emitter")
     if escalation_emitter is None and config.escalation_kind:
@@ -209,6 +218,7 @@ def create_app(config: Config, **services) -> FastAPI:
     app.state.acp_gateway = acp_gateway
     app.state.execution_store = execution_store
     app.state.remote_mcp = remote_mcp
+    app.state.files_policy = files_policy
     app.state.forge_sync = forge_sync
     app.state.ao_store = ao_store
     app.state.escalation_emitter = escalation_emitter
@@ -294,7 +304,15 @@ def create_app(config: Config, **services) -> FastAPI:
     app.include_router(egress_router(projects, egress, require_role, acp_gateway=acp_gateway))
     app.include_router(ao_router(projects, ao_store, require_role, escalation_emitter=escalation_emitter))
     app.include_router(
-        v1_router(projects, execution_store, forge_sync, require_role, escalation_emitter=escalation_emitter, github=github)
+        v1_router(
+            projects,
+            execution_store,
+            forge_sync,
+            require_role,
+            escalation_emitter=escalation_emitter,
+            github=github,
+            files_policy=files_policy,
+        )
     )
     app.include_router(remote_mcp_router(remote_mcp, require_role, current_identity))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.

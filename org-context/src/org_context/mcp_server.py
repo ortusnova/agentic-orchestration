@@ -20,10 +20,14 @@ import httpx
 
 from .acl import (
     SCOPE_OPERATOR_PRIVATE,
+    SPACE_PREFIX,
     ACLValidationError,
     CallerACL,
+    normalize_principal,
     validate_acl_scope,
+    validate_group,
     validate_namespace,
+    validate_space_id,
     workstream_scope,
 )
 from .redact import (
@@ -53,6 +57,7 @@ ENV_ALLOWED_FLOWS = "ORG_CONTEXT_ALLOWED_FLOWS"
 ENV_OPERATOR_TOKEN = "ORG_CONTEXT_OPERATOR_TOKEN"
 ENV_OPERATOR_TOKEN_FILE = "ORG_CONTEXT_OPERATOR_TOKEN_FILE"
 ENV_TRUST_OPERATOR_PROXY = "ORG_CONTEXT_TRUST_OPERATOR_PROXY"
+ENV_TRUST_USER_PROXY = "ORG_CONTEXT_TRUST_USER_PROXY"
 ENV_OPERATOR_USER_HEADER = "ORG_CONTEXT_OPERATOR_USER_HEADER"
 ENV_OPERATOR_GROUPS_HEADER = "ORG_CONTEXT_OPERATOR_GROUPS_HEADER"
 ENV_OPERATOR_GROUPS = "ORG_CONTEXT_OPERATOR_GROUPS"
@@ -116,6 +121,8 @@ class SortieGrant:
     flow: str
     workstream_id: str = ""
     allowed_mcp: tuple[str, ...] = ()
+    principal: str = ""
+    groups: tuple[str, ...] = ()
 
     @property
     def effective_workstream(self) -> str:
@@ -128,7 +135,7 @@ class CallerPrincipal:
     """Authenticated caller principal and bound fail-closed ``CallerACL``."""
 
     subject: str
-    auth_kind: Literal["worker_token", "operator_token", "operator_proxy"]
+    auth_kind: Literal["worker_token", "operator_token", "operator_proxy", "user_proxy"]
     acl: CallerACL
     is_operator: bool
     job: str = ""
@@ -136,6 +143,8 @@ class CallerPrincipal:
     flow: str = ""
     workstream_id: str = ""
     allowed_mcp: tuple[str, ...] = ()
+    principal: str = ""
+    groups: tuple[str, ...] = ()
 
 
 class SortieIntrospector:
@@ -218,12 +227,22 @@ class SortieIntrospector:
         raw_allowed = data.get("allowed_mcp") or ()
         if not isinstance(raw_allowed, list):
             raw_allowed = ()
+        raw_groups = data.get("groups") or ()
+        if isinstance(raw_groups, str):
+            parsed_groups = tuple(sorted(_parse_groups(raw_groups)))
+        elif isinstance(raw_groups, list):
+            parsed_groups = tuple(sorted({str(g).strip() for g in raw_groups if str(g).strip()}))
+        else:
+            parsed_groups = ()
+        raw_principal = str(data.get("principal") or data.get("user") or "").strip()
         return SortieGrant(
             job=str(data.get("job", "")),
             attempt=int(data.get("attempt", 0) or 0),
             flow=str(data.get("flow", "")),
             workstream_id=str(data.get("workstream_id", "")),
             allowed_mcp=tuple(str(item) for item in raw_allowed if str(item).strip()),
+            principal=raw_principal,
+            groups=parsed_groups,
         )
 
 
@@ -298,6 +317,7 @@ class AuthenticatorConfig:
     server_name: str = SERVER_NAME
     operator_tokens: tuple[str, ...] = ()
     trust_operator_proxy: bool = False
+    trust_user_proxy: bool = False
     operator_proxy_user_header: str = "X-authentik-username"
     operator_proxy_groups_header: str = "X-authentik-groups"
     operator_proxy_groups: tuple[str, ...] = ("operators", "approvers")
@@ -348,6 +368,11 @@ def authenticator_config_from_env(
         "true",
         "yes",
     )
+    trust_user_proxy = env_map.get(ENV_TRUST_USER_PROXY, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     raw_groups = env_map.get(ENV_OPERATOR_GROUPS, "").strip()
     op_groups = (
         tuple(g.strip() for g in raw_groups.split(",") if g.strip())
@@ -367,6 +392,7 @@ def authenticator_config_from_env(
         allowed_flows=allowed_flows,
         operator_tokens=op_tokens,
         trust_operator_proxy=trust_proxy,
+        trust_user_proxy=trust_user_proxy,
         operator_proxy_user_header=(
             env_map.get(ENV_OPERATOR_USER_HEADER, "X-authentik-username").strip()
             or "X-authentik-username"
@@ -452,17 +478,33 @@ class OrgContextAuthenticator:
                     f"job token is not scoped for MCP server {self._cfg.server_name!r}",
                 )
 
+            try:
+                norm_principal = (
+                    normalize_principal(grant.principal) if grant.principal.strip() else ""
+                )
+                norm_groups = tuple(sorted({validate_group(g) for g in grant.groups if g.strip()}))
+            except ACLValidationError as exc:
+                raise AuthError(
+                    HTTPStatus.FORBIDDEN,
+                    f"invalid principal or group in token grant: {exc}",
+                ) from exc
+
             ws_id = grant.effective_workstream
             if ws_id:
                 try:
-                    acl = CallerACL.for_workstream(ws_id, include_public=True)
+                    acl = CallerACL.for_workstream(
+                        ws_id,
+                        include_public=True,
+                        principal=norm_principal,
+                        groups=norm_groups,
+                    )
                 except ACLValidationError as exc:
                     raise AuthError(
                         HTTPStatus.FORBIDDEN,
                         f"invalid workstream scope in token grant: {exc}",
                     ) from exc
             else:
-                acl = CallerACL.for_public()
+                acl = CallerACL.for_public(principal=norm_principal, groups=norm_groups)
 
             if SCOPE_OPERATOR_PRIVATE in acl.scopes:  # pragma: no cover - defensive invariant
                 raise AuthError(
@@ -480,6 +522,8 @@ class OrgContextAuthenticator:
                 flow=grant.flow,
                 workstream_id=ws_id,
                 allowed_mcp=grant.allowed_mcp,
+                principal=norm_principal,
+                groups=norm_groups,
             )
 
         # 2. Operator Bearer token path (no worker identity header).
@@ -509,8 +553,8 @@ class OrgContextAuthenticator:
                 is_operator=True,
             )
 
-        # 3. Operator reverse-proxy forward-auth path (explicitly enabled).
-        if self._cfg.trust_operator_proxy:
+        # 3. Reverse-proxy forward-auth path (Authentik operator or user proxy).
+        if self._cfg.trust_operator_proxy or self._cfg.trust_user_proxy:
             if self._proxy_secret_digest is not None:
                 got_secret = _first_header(headers, self._cfg.operator_proxy_secret_header)
                 if not got_secret or not hmac.compare_digest(
@@ -531,20 +575,55 @@ class OrgContextAuthenticator:
             groups = _parse_groups(
                 _first_header(headers, self._cfg.operator_proxy_groups_header)
             )
-            allowed_groups = set(self._cfg.operator_proxy_groups)
-            if allowed_groups and not (groups & allowed_groups):
+            try:
+                norm_principal = normalize_principal(user)
+                norm_groups = tuple(sorted({validate_group(g) for g in groups if g.strip()}))
+            except ACLValidationError as exc:
                 raise AuthError(
                     HTTPStatus.FORBIDDEN,
-                    "operator proxy caller lacks authorized operator group",
-                )
-            extra_ws = _parse_workstreams_header(
-                _first_header(headers, "X-Org-Context-Workstreams")
+                    f"invalid proxy identity or group: {exc}",
+                ) from exc
+
+            allowed_groups = set(self._cfg.operator_proxy_groups)
+            is_op = bool(
+                self._cfg.trust_operator_proxy
+                and (not allowed_groups or bool(groups & allowed_groups))
             )
-            return CallerPrincipal(
-                subject=user,
-                auth_kind="operator_proxy",
-                acl=CallerACL.for_operator(workstream_ids=extra_ws, include_public=True),
-                is_operator=True,
+            if is_op:
+                extra_ws = _parse_workstreams_header(
+                    _first_header(headers, "X-Org-Context-Workstreams")
+                )
+                return CallerPrincipal(
+                    subject=user,
+                    auth_kind="operator_proxy",
+                    acl=CallerACL.for_operator(
+                        workstream_ids=extra_ws,
+                        include_public=True,
+                        principal=norm_principal,
+                        groups=norm_groups,
+                    ),
+                    is_operator=True,
+                    principal=norm_principal,
+                    groups=norm_groups,
+                )
+
+            if self._cfg.trust_user_proxy:
+                return CallerPrincipal(
+                    subject=user,
+                    auth_kind="user_proxy",
+                    acl=CallerACL.for_user(
+                        norm_principal,
+                        norm_groups,
+                        include_public=True,
+                    ),
+                    is_operator=False,
+                    principal=norm_principal,
+                    groups=norm_groups,
+                )
+
+            raise AuthError(
+                HTTPStatus.FORBIDDEN,
+                "operator proxy caller lacks authorized operator group",
             )
 
         raise AuthError(
@@ -687,6 +766,13 @@ def tool_descriptors() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": "Optional namespace filter within caller authority.",
                     },
+                    "space_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional OpenCloud Space ID filter (strictly enforced against "
+                            "caller's verified principal and Authentik groups)."
+                        ),
+                    },
                     "limit": {
                         "type": "integer",
                         "description": "Maximum search hits to return (default 10, max 50).",
@@ -736,11 +822,19 @@ def tool_descriptors() -> list[dict[str, Any]]:
                 "properties": {
                     "source_type": {
                         "type": "string",
-                        "description": "Optional source_type filter (git, specs, docs, runbook).",
+                        "description": (
+                            "Optional source_type filter (git, specs, docs, runbook, webdav)."
+                        ),
                     },
                     "namespace": {
                         "type": "string",
                         "description": "Optional namespace filter within caller authority.",
+                    },
+                    "space_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional OpenCloud Space ID filter within caller authority."
+                        ),
                     },
                     "limit": {
                         "type": "integer",
@@ -1154,9 +1248,18 @@ class OrgContextMCPServer:
         caller: CallerPrincipal,
         args: Mapping[str, Any],
     ) -> CallerACL:
+        # Reject any attempt by a caller to spoof principal or group attributes in tool args.
+        for forbidden_key in ("principal", "owner_principal", "groups", "allowed_groups"):
+            if forbidden_key in args and args.get(forbidden_key) is not None:
+                raise ForbiddenToolError(
+                    f"argument {forbidden_key!r} cannot be overridden; "
+                    "identity is bound by authentication"
+                )
+
         req_scope = _opt_str(args, "acl_scope") or _opt_str(args, "scope")
         req_ws = _opt_str(args, "workstream_id")
         req_ns = _opt_str(args, "namespace")
+        req_space = _opt_str(args, "space_id")
 
         if req_scope:
             try:
@@ -1177,6 +1280,31 @@ class OrgContextMCPServer:
                 )
             norm_scope = ws_scope
 
+        space_ids: frozenset[str] | None = caller.acl.space_ids
+        if req_space:
+            try:
+                norm_space = validate_space_id(req_space)
+            except ACLValidationError as exc:
+                raise BadArgsError(str(exc)) from exc
+            if space_ids is not None and norm_space not in space_ids:
+                raise ForbiddenToolError(f"space_id {norm_space!r} is outside caller authority")
+            space_ids = frozenset({norm_space})
+
+        if norm_scope.startswith(SPACE_PREFIX):
+            scope_space = norm_scope[len(SPACE_PREFIX) :]
+            if req_space and scope_space != norm_space:
+                raise BadArgsError(
+                    f"conflicting acl_scope {norm_scope!r} and space_id {req_space!r}"
+                )
+            if caller.acl.space_ids is not None and scope_space not in caller.acl.space_ids:
+                raise ForbiddenToolError(f"acl_scope {norm_scope!r} is outside caller authority")
+            space_ids = frozenset({scope_space})
+            norm_scope = ""
+        elif norm_scope and req_space:
+            raise BadArgsError(
+                f"conflicting non-space acl_scope {norm_scope!r} and space_id {req_space!r}"
+            )
+
         if req_ns:
             try:
                 norm_ns = validate_namespace(req_ns)
@@ -1190,6 +1318,12 @@ class OrgContextMCPServer:
         else:
             namespaces = caller.acl.namespaces
 
+        # When the caller explicitly narrows to a non-space scope (e.g. "public" or
+        # "workstream:<id>"), omit space identity so space records do not widen results.
+        eff_principal = "" if norm_scope else caller.acl.principal
+        eff_groups = frozenset() if norm_scope else caller.acl.groups
+        eff_space_ids = None if norm_scope else space_ids
+
         # Enforce sandbox fail-closed invariants before allowing any scope filter.
         if not caller.is_operator:
             if norm_scope == SCOPE_OPERATOR_PRIVATE:
@@ -1201,13 +1335,32 @@ class OrgContextMCPServer:
                     f"acl_scope {norm_scope!r} is outside caller authority"
                 )
             scopes = frozenset({norm_scope}) if norm_scope else caller.acl.scopes
-            return CallerACL(scopes=scopes, namespaces=namespaces)
+            return CallerACL(
+                scopes=scopes,
+                namespaces=namespaces,
+                principal=eff_principal,
+                groups=eff_groups,
+                space_ids=eff_space_ids,
+            )
 
         # Authenticated operators can narrow to public, operator-private, or an
-        # explicit workstream ID.
+        # explicit workstream ID, while space access remains bound strictly to
+        # their verified principal and Authentik groups.
         if norm_scope:
-            return CallerACL(scopes=frozenset({norm_scope}), namespaces=namespaces)
-        return CallerACL(scopes=caller.acl.scopes, namespaces=namespaces)
+            return CallerACL(
+                scopes=frozenset({norm_scope}),
+                namespaces=namespaces,
+                principal=eff_principal,
+                groups=eff_groups,
+                space_ids=eff_space_ids,
+            )
+        return CallerACL(
+            scopes=caller.acl.scopes,
+            namespaces=namespaces,
+            principal=eff_principal,
+            groups=eff_groups,
+            space_ids=eff_space_ids,
+        )
 
     def _tool_list_context_sources(
         self,
@@ -1227,6 +1380,9 @@ class OrgContextMCPServer:
                 "uri": sanitize_url(src.uri),
                 "acl_scope": src.acl_scope,
                 "namespace": src.namespace,
+                "space_id": src.space_id,
+                "owner_principal": src.owner_principal,
+                "allowed_groups": list(src.allowed_groups),
                 "metadata": src.metadata,
                 "updated_at": src.updated_at.isoformat() if src.updated_at else None,
             }
@@ -1240,6 +1396,8 @@ class OrgContextMCPServer:
                 "subject": caller.subject,
                 "auth_kind": caller.auth_kind,
                 "scopes": list(eff_acl.sorted_scopes()),
+                "principal": caller.principal,
+                "groups": list(caller.groups),
             },
         }
 
@@ -1276,6 +1434,9 @@ class OrgContextMCPServer:
                     "doc_type": str(meta.get("doc_type", "")),
                     "acl_scope": chunk.acl_scope,
                     "namespace": chunk.namespace,
+                    "space_id": chunk.space_id,
+                    "owner_principal": chunk.owner_principal,
+                    "allowed_groups": list(chunk.allowed_groups),
                     "excerpt": chunk.content,
                     "rrf_score": round(hit.rrf_score, 6),
                     "vector_score": (
@@ -1350,6 +1511,9 @@ class OrgContextMCPServer:
             "content_hash": doc.content_hash,
             "acl_scope": doc.acl_scope,
             "namespace": doc.namespace,
+            "space_id": doc.space_id,
+            "owner_principal": doc.owner_principal,
+            "allowed_groups": list(doc.allowed_groups),
             "metadata": doc.metadata,
             "content": "\n\n".join(ch.content for ch in chunks),
             "chunks": formatted_chunks,

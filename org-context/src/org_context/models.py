@@ -12,7 +12,7 @@ from .acl import DEFAULT_NAMESPACE, SCOPE_PUBLIC
 
 @dataclass(frozen=True)
 class ContextSource:
-    """A logical corpus or ingestion source (e.g. a Git repository, ADR store, or runbook)."""
+    """A logical corpus or ingestion source (Git repo, ADR store, runbook, or OpenCloud Space)."""
 
     id: str
     name: str
@@ -20,6 +20,9 @@ class ContextSource:
     uri: str = ""
     acl_scope: str = SCOPE_PUBLIC
     namespace: str = DEFAULT_NAMESPACE
+    space_id: str = ""
+    owner_principal: str = ""
+    allowed_groups: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -37,6 +40,9 @@ class ContextDocument:
     content_hash: str = ""
     acl_scope: str = SCOPE_PUBLIC
     namespace: str = DEFAULT_NAMESPACE
+    space_id: str = ""
+    owner_principal: str = ""
+    allowed_groups: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -53,6 +59,9 @@ class ChunkInput:
     token_count: int = 0
     acl_scope: str | None = None
     namespace: str | None = None
+    space_id: str | None = None
+    owner_principal: str | None = None
+    allowed_groups: Sequence[str] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -72,6 +81,9 @@ class ContextChunk:
     metadata: dict[str, Any] = field(default_factory=dict)
     title: str = ""
     uri: str = ""
+    space_id: str = ""
+    owner_principal: str = ""
+    allowed_groups: tuple[str, ...] = ()
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
