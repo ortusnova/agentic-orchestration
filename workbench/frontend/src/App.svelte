@@ -47,6 +47,13 @@
 
 <svelte:window {onhashchange} />
 
+{#if session.authExpired}
+  <div class="auth-expired" role="alert" data-auth-expired>
+    <span>Your session expired. Background updates are paused.</span>
+    <button type="button" onclick={() => location.reload()}>Sign in again</button>
+  </div>
+{/if}
+
 {#if signedIn === false}
   <Login mode={session.mode} error={signInError} onsignedin={start} />
 {:else if signedIn}
@@ -60,3 +67,32 @@
     {/key}
   {/if}
 {/if}
+
+<style>
+  .auth-expired {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background: var(--amber-tint, #fff8e6);
+    border-bottom: 1px solid #ecc77f;
+    color: var(--amber-ink, #6e4800);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .auth-expired button {
+    height: 28px;
+    padding: 0 12px;
+    border-radius: var(--r-button, 6px);
+    background: var(--ink, #14161a);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+  }
+</style>

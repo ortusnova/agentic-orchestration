@@ -1,5 +1,6 @@
 /** Watching a worker Sortie runs; tests substitute a fake. */
-import { projectApi, type WorkerCommand } from "./api";
+import { probeAuthSession, projectApi, type WorkerCommand } from "./api";
+import { session } from "./identity.svelte";
 import type { BrokerEvent } from "./chat";
 import type { GraphNode } from "./types";
 
@@ -50,7 +51,17 @@ export function httpWorker(slug: string, identifier: string): WorkerClient {
         h.onEnded();
       });
       es.onerror = () => {
-        if (es.readyState === EventSource.CLOSED) h.onDown();
+        if (session.authExpired) {
+          es.close();
+          return;
+        }
+        void probeAuthSession().then((ok) => {
+          if (!ok && session.authExpired) {
+            es.close();
+            return;
+          }
+          if (es.readyState === EventSource.CLOSED) h.onDown();
+        });
       };
       return () => es.close();
     },

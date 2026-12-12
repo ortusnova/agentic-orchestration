@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
+  import { isAuthExpiredError } from "../lib/api";
   import { applyEvent, emptyTranscript, groupTurns, withUserMessages, type ChatBlock, type Transcript as TranscriptState } from "../lib/chat";
-  import { can } from "../lib/identity.svelte";
+  import { can, session } from "../lib/identity.svelte";
   import type { StoryActions } from "../lib/sync";
   import type { GraphNode } from "../lib/types";
   import { workerStatus, type LastTranscript, type WorkerClient } from "../lib/worker";
@@ -34,14 +35,23 @@
     return groupTurns(withUserMessages(withNotes, shown), transcript.busy);
   });
 
+  let timer: ReturnType<typeof setInterval> | undefined;
+
   async function loadMessages() {
+    if (session.authExpired) {
+      clearInterval(timer);
+      return;
+    }
     try {
       const r = await client.messages();
       messages = r.commands
         .filter((c) => (c.op === "steer" || c.op === "prompt") && c.text)
         .map((c) => ({ time: c.time, text: c.text!, by: c.actor_name, session: c.session_id }));
-    } catch {
-      // the list refreshes on the next tick
+    } catch (err) {
+      if (isAuthExpiredError(err) || session.authExpired) {
+        clearInterval(timer);
+      }
+      // transient non-auth failures refresh on the next tick
     }
   }
 
@@ -81,7 +91,7 @@
     onDown: () => (down = true),
   });
   loadMessages();
-  const timer = setInterval(loadMessages, 3000);
+  timer = setInterval(loadMessages, 3000);
   onDestroy(() => {
     unsubscribe();
     clearInterval(timer);
@@ -139,7 +149,7 @@
 </div>
 
 <Transcript bind:el={log} {items} onpermit={approver ? (id, option) => send({ op: "permit", id, option }, "permit") : undefined}
-  empty={down ? "The worker's session is not available." : "Waiting for the worker's session…"} />
+  empty={session.authExpired ? "Session expired — sign in again to reconnect." : down ? "The worker's session is not available." : "Waiting for the worker's session…"} />
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 

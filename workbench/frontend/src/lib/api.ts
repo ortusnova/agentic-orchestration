@@ -1,8 +1,9 @@
 /** The workbench backend: the browser's only server. */
-import type { About, Identity } from "./identity.svelte";
+import { clearAuthExpired, markAuthExpired, session, type About, type Identity } from "./identity.svelte";
 import type { BillingMode, QuotaConfidence } from "./billing";
 import type { Fleet } from "./fleet";
 import type { AttentionInbox, AttentionItem, HomeDelivery } from "./home";
+import { reportClientError } from "./telemetry";
 import type { MergedGraph, ProjectSummary, Supervisor, SyncStatus, TrackerProject } from "./types";
 
 export type { BillingMode, QuotaConfidence } from "./billing";
@@ -13,18 +14,64 @@ export class ApiError extends Error {
   }
 }
 
+export function isAuthExpiredError(err: unknown): boolean {
+  return err instanceof ApiError && (err.code === "auth_expired" || err.status === 401);
+}
+
+/** Probe /api/me to distinguish an expired forward-auth cookie from a backend disconnect. */
+export async function probeAuthSession(): Promise<boolean> {
+  if (session.authExpired) return false;
+  try {
+    const r = await fetch("/api/me", { method: "GET", credentials: "same-origin", redirect: "manual" });
+    if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400) || r.status === 401) {
+      if (session.identity !== null) markAuthExpired();
+      return false;
+    }
+    return r.ok;
+  } catch {
+    return !session.authExpired;
+  }
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const r = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers: body === undefined ? {} : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  if (session.authExpired && path !== "/api/me" && path !== "/api/login" && path !== "/api/auth/mode") {
+    throw new ApiError(401, "auth_expired", "Your session expired. Sign in again to continue.");
+  }
+  let r: Response;
+  try {
+    r = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      redirect: "manual",
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error";
+    reportClientError({ kind: "api_network", message: msg, path, status: 0 });
+    throw err;
+  }
+  // Forward-auth proxies (Authentik / ingress-nginx auth-signin) respond 302 to an external
+  // IdP origin when the session cookie expires. With `redirect: "manual"`, fetch surfaces
+  // `type === "opaqueredirect"` (status 0) instead of following cross-origin and failing CORS.
+  if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)) {
+    if (session.identity !== null) markAuthExpired();
+    throw new ApiError(401, "auth_expired", "Your session expired. Sign in again to continue.");
+  }
+  if (r.status === 401 && path !== "/api/me" && path !== "/api/login" && path !== "/api/auth/mode") {
+    if (session.identity !== null) markAuthExpired();
+    throw new ApiError(401, "auth_expired", "Your session expired. Sign in again to continue.");
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     const err = (data as { error?: { code?: string; message?: string } }).error ?? {};
-    throw new ApiError(r.status, err.code ?? "error", err.message ?? r.statusText, data);
+    const message = err.message ?? r.statusText;
+    if (r.status >= 500) {
+      reportClientError({ kind: "api_http", message, path, status: r.status });
+    }
+    throw new ApiError(r.status, err.code ?? "error", message, data);
   }
+  if (path === "/api/me") clearAuthExpired();
   return data as T;
 }
 
@@ -87,6 +134,8 @@ export function projectApi(slug: string) {
     workerMessages: (id: string) => request<{ commands: WorkerCommand[] }>("GET", `${p}/workers/${encodeURIComponent(id)}/messages`),
     workerCommand: (id: string, cmd: Record<string, unknown>) => request<unknown>("POST", `${p}/workers/${encodeURIComponent(id)}/commands`, cmd),
     workerEvents: (id: string) => `${p}/workers/${encodeURIComponent(id)}/events`,
+    changeRequirements: <T>(change: string) =>
+      request<{ capabilities: T }>("GET", `${p}/changes/${encodeURIComponent(change)}/requirements`),
     events: `${p}/events`,
   };
 }
@@ -252,10 +301,19 @@ export interface SessionConfig {
   ready: boolean;
 }
 
-/** Subscribe to graph updates; the browser's EventSource reconnects by itself. */
+/** Subscribe to graph updates; pauses cleanly if forward-auth expires. */
 export function subscribeGraph(slug: string, onGraph: (g: MergedGraph) => void, onError?: () => void): () => void {
   const es = new EventSource(projectApi(slug).events, { withCredentials: true });
   es.addEventListener("graph", (e) => onGraph(JSON.parse((e as MessageEvent).data)));
-  if (onError) es.onerror = onError;
+  es.onerror = () => {
+    if (session.authExpired) {
+      es.close();
+      return;
+    }
+    void probeAuthSession().then((ok) => {
+      if (!ok && session.authExpired) es.close();
+    });
+    onError?.();
+  };
   return () => es.close();
 }

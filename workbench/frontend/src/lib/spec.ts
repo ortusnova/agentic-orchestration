@@ -1,5 +1,5 @@
 /** The requirements a story covers, read from its change's delta specs. */
-import { projectPath } from "./api";
+import { projectApi } from "./api";
 
 export interface ScenarioStep { keyword: string; text: string }
 export interface Scenario { name: string; steps: ScenarioStep[] }
@@ -12,11 +12,11 @@ export interface SpecReader {
 }
 
 export function httpSpecs(slug: string): SpecReader {
+  const api = projectApi(slug);
   return {
     async requirements(change) {
-      const r = await fetch(`${projectPath(slug)}/changes/${encodeURIComponent(change)}/requirements`, { credentials: "same-origin" });
-      if (!r.ok) throw new Error(`The specs of ${change} could not be read (${r.status}).`);
-      return ((await r.json()) as { capabilities: ChangeRequirements }).capabilities;
+      const r = await api.changeRequirements<ChangeRequirements>(change);
+      return r.capabilities;
     },
   };
 }
