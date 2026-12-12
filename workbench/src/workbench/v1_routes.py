@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import Counter
+from collections import Counter, deque
+import json
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -81,6 +83,20 @@ class SessionGrantRequestBody(BaseModel):
     profile: str
     bindings: list[FilesBindingBody] = Field(default_factory=list)
     session_id: str = ""
+
+
+class ClientErrorBody(BaseModel):
+    kind: str = Field(default="runtime", max_length=64)
+    message: str = Field(..., min_length=1, max_length=512)
+    source: str = Field(default="", max_length=256)
+    path: str = Field(default="", max_length=256)
+    route: str = Field(default="", max_length=256)
+    status: int | None = Field(default=None, ge=0, le=599)
+    count: int = Field(default=1, ge=1, le=1000)
+
+
+_CLIENT_ERROR_WINDOW_S = 60.0
+_CLIENT_ERROR_MAX_PER_WINDOW = 30
 
 
 def _store_error(exc: ExecutionStoreError) -> HTTPException:
@@ -455,5 +471,34 @@ def v1_router(
             len(grant.bindings),
         )
         return JSONResponse(grant.as_dict(), status_code=201, headers={"Cache-Control": "no-store"})
+
+    client_error_windows: dict[str, deque[float]] = {}
+
+    @router.post("/telemetry/client-error", status_code=202)
+    async def report_client_error(
+        body: ClientErrorBody,
+        who: Identity = Depends(planner),
+    ) -> JSONResponse:
+        """Record a browser-side runtime or API error in structured logs for OpenObserve / ops-triage."""
+        now = time.monotonic()
+        bucket = client_error_windows.setdefault(who.key, deque())
+        while bucket and (now - bucket[0]) > _CLIENT_ERROR_WINDOW_S:
+            bucket.popleft()
+        if len(bucket) >= _CLIENT_ERROR_MAX_PER_WINDOW:
+            return JSONResponse({"accepted": False, "throttled": True}, status_code=202)
+        bucket.append(now)
+        payload = {
+            "event": "workbench.client_error",
+            "actor": who.key,
+            "kind": body.kind,
+            "message": body.message,
+            "source": body.source,
+            "path": body.path,
+            "route": body.route,
+            "status": body.status,
+            "count": body.count,
+        }
+        log.warning("workbench.client_error %s", json.dumps(payload, sort_keys=True))
+        return JSONResponse({"accepted": True}, status_code=202)
 
     return router

@@ -436,7 +436,7 @@
       radial-gradient(farthest-side at 50% 100%, rgba(20, 22, 26, 0.14), rgba(20, 22, 26, 0)) 0 100% / 100% 12px no-repeat scroll,
       #fff;
   }
-  .context { flex: none; max-height: 60%; overflow-y: auto; padding: var(--s-gutter) var(--s-panel); border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: var(--s-md); }
+  .context { flex: 0 1 auto; max-height: 48%; min-height: 0; overflow-y: auto; padding: var(--s-gutter) var(--s-panel); border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: var(--s-md); }
   header { display: flex; justify-content: space-between; align-items: center; gap: var(--s-md); }
   .meta { font-size: 12px; color: var(--mute); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .meta .mono { font: 500 12px var(--font-mono); }

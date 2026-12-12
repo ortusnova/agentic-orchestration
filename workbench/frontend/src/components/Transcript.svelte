@@ -62,7 +62,7 @@
   .primary:disabled { opacity: 0.45; cursor: default; }
   .ghost { background: #fff; border: 1px solid var(--line); }
   .ghost:hover { border-color: var(--ink); }
-  .log { flex: 1; min-height: 120px; overflow-y: auto; padding: var(--s-gutter) var(--s-panel); display: flex; flex-direction: column; gap: 10px; }
+  .log { flex: 1 1 0; min-height: 48px; overflow-y: auto; padding: var(--s-gutter) var(--s-panel); display: flex; flex-direction: column; gap: 10px; }
   .empty { color: var(--mute); max-width: 46ch; }
   .msg { white-space: pre-wrap; word-break: break-word; line-height: 1.5; max-width: 92%; }
   .msg.user { align-self: flex-end; padding: 8px 12px; border-radius: 12px 12px 4px 12px; background: var(--strip); }

@@ -626,3 +626,16 @@ def test_workbench_metrics_surfaces_sortie_state_subscription_quotas_without_com
     rendered = sc.render_terminal()
     assert "~18% est. quota" in rendered
     assert "$0.0000" not in rendered
+
+
+def test_fleet_omits_placeholder_api_zero_tok_when_billing_mode_and_usage_absent():
+    """A running job with zero tokens and no billing_mode must not fabricate an `api 0 tok` badge."""
+    from workbench.fleet import _billing_of
+
+    assert _billing_of({"tokens": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}) is None
+    assert _billing_of({"total_tokens": 0}) is None
+    # Explicit billing_mode (e.g. subscription calibrating) or non-zero tokens still surfaces telemetry.
+    sub = _billing_of({"billing_mode": "subscription", "total_tokens": 0})
+    assert sub is not None and sub["billing_mode"] == "subscription"
+    api_nonzero = _billing_of({"total_tokens": 1200})
+    assert api_nonzero is not None and api_nonzero["billing_mode"] == "api" and api_nonzero["total_tokens"] == 1200

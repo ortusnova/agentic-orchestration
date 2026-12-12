@@ -383,6 +383,16 @@ def _billing_of(
     total_tokens = max(0, _as_int(raw_total, computed_total))
     cost_usd = None if mode in ("subscription", "local") else _as_opt_float(_first_present(sources, "cost_usd"))
 
+    # A running job with no declared billing_mode and zero observed tokens/cost/quota has no real
+    # telemetry yet; avoid fabricating a misleading `api 0 tok` pill for subscription/ACP runs.
+    if (
+        raw_mode is None
+        and total_tokens == 0
+        and cost_usd is None
+        and _first_present(sources, "estimated_quota_used_pct") is None
+    ):
+        return None
+
     out: dict[str, Any] = {
         "billing_mode": mode,
         "cost_usd": cost_usd,

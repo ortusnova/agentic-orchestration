@@ -94,7 +94,7 @@
   .shell.dragging .pane { pointer-events: none; }
   .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   .graph-pane { flex: none; }
-  .chat-pane { flex: none; border-left: 1px solid var(--line); background: var(--panel); }
+  .chat-pane { flex: none; overflow: hidden; border-left: 1px solid var(--line); background: var(--panel); }
   /* A 9px hit area centred on the chat pane's 1px border; the border itself stays the visible rule. */
   .divider { position: absolute; top: 0; bottom: 0; width: 9px; margin-left: -4px; z-index: 5; cursor: col-resize; touch-action: none; }
   .divider::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 1px; background: transparent; transition: background 0.15s ease-out, box-shadow 0.15s ease-out; }
