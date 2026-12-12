@@ -282,6 +282,16 @@ class Config:
     # Optional YAML/JSON policy defining session_profiles and OpenCloud Space ACLs
     # for fail-closed files:// workspace binding validation.
     files_policy_file: Path | None = None
+    # Optional workclasses.json and session_profiles YAML/JSON files for
+    # interactive sandbox session capability minting.
+    workclasses_file: Path | None = None
+    session_profiles_file: Path | None = None
+    # Optional Hatchet control URL & token for interactive:sandbox-lease workflows.
+    hatchet_url: str = ""
+    hatchet_token: str = field(default="", repr=False)
+    deploy_env: str = "prod"
+    # Optional OpenObserve OTLP/HTTP endpoint for interactive session trace export.
+    otlp_endpoint: str = ""
 
     @property
     def proxy_auth(self) -> bool:
@@ -497,6 +507,20 @@ class Config:
                 if env.get("WORKBENCH_FILES_POLICY_FILE", "").strip()
                 else None
             ),
+            workclasses_file=(
+                Path(env["WORKBENCH_WORKCLASSES_FILE"].strip()).expanduser()
+                if env.get("WORKBENCH_WORKCLASSES_FILE", "").strip()
+                else None
+            ),
+            session_profiles_file=(
+                Path(env["WORKBENCH_SESSION_PROFILES_FILE"].strip()).expanduser()
+                if env.get("WORKBENCH_SESSION_PROFILES_FILE", "").strip()
+                else None
+            ),
+            hatchet_url=env.get("WORKBENCH_HATCHET_URL", "").strip().rstrip("/"),
+            hatchet_token=_secret_from_env_or_file(env, "WORKBENCH_HATCHET_TOKEN"),
+            deploy_env=env.get("WORKBENCH_DEPLOY_ENV", "").strip() or "prod",
+            otlp_endpoint=env.get("WORKBENCH_OTLP_ENDPOINT", "").strip().rstrip("/"),
         )
 
 

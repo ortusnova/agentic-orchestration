@@ -187,8 +187,8 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	if r == nil || r.Worker == nil {
 		t.Fatal("the daemon records the runtime it started")
 	}
-	if got := r.Worker.Actions(); len(got) != 4 {
-		t.Fatalf("the four engineering steps are wired: %v", got)
+	if got := r.Worker.Actions(); len(got) != 5 {
+		t.Fatalf("the four engineering steps plus interactive:sandbox-lease are wired: %v", got)
 	}
 	if r.Worker.WorkerID() != "w-taichi" {
 		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
@@ -337,8 +337,8 @@ func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
 	if r.ReleaseSteward != wf {
 		t.Fatal("runtime did not record ReleaseSteward workflow")
 	}
-	if got := r.Worker.Actions(); len(got) != 8 {
-		t.Fatalf("expected 8 actions (4 engineering + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); len(got) != 9 {
+		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
 	}
 }
 
@@ -371,8 +371,8 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	if r == nil || r.ReleaseSteward == nil {
 		t.Fatal("expected ReleaseSteward workflow loaded from config file")
 	}
-	if got := r.Worker.Actions(); len(got) != 8 {
-		t.Fatalf("expected 8 actions (4 engineering + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); len(got) != 9 {
+		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
 	}
 
 	// Mismatched deploy_env in release_steward_config must fail closed.

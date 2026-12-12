@@ -87,6 +87,22 @@ type Config struct {
 	// session on this host without session/load. Empty sends none.
 	ReplayPrompt string
 
+	// HumanFirst starts the broker with FloorHuman instead of FloorDriver
+	// and disables automatic handback to an autonomous driver, for human-first
+	// interactive sandbox sessions. Setting SessionMode to "interactive" also
+	// enables HumanFirst.
+	HumanFirst bool
+
+	// SessionMode labels the session ("interactive" or "autonomous") in state
+	// events and telemetry.
+	SessionMode string
+
+	// BootstrapCWD, when non-empty in HumanFirst mode with DriverIn == nil,
+	// causes the broker to send initialize and session/new (or session/load
+	// when BootstrapSessionID is set) directly to the agent on startup.
+	BootstrapCWD       string
+	BootstrapSessionID string
+
 	Logger *slog.Logger
 }
 
@@ -340,12 +356,22 @@ func New(cfg Config) *Broker {
 	if log == nil {
 		log = slog.Default()
 	}
+	if strings.EqualFold(strings.TrimSpace(cfg.SessionMode), telemetry.SessionModeInteractive) {
+		cfg.SessionMode = telemetry.SessionModeInteractive
+		cfg.HumanFirst = true
+	} else if cfg.HumanFirst && cfg.SessionMode == "" {
+		cfg.SessionMode = telemetry.SessionModeInteractive
+	}
+	initialFloor := FloorDriver
+	if cfg.HumanFirst {
+		initialFloor = FloorHuman
+	}
 	return &Broker{
 		cfg:           cfg,
 		log:           log,
 		events:        make(chan event, 64),
 		done:          make(chan struct{}),
-		floor:         FloorDriver,
+		floor:         initialFloor,
 		driverPending: map[string]string{},
 		pendingLoadID: map[string]string{},
 		ownPending:    map[string]string{},
@@ -378,12 +404,20 @@ func (b *Broker) Run(ctx context.Context) error {
 	// final checkpoint can name the turn that ended it.
 	b.replayPrompt = b.cfg.ReplayPrompt
 	b.cfg.Journal.Start()
-	go b.readLines(b.cfg.DriverIn, evDriverLine, evDriverClosed)
+	if b.cfg.DriverIn != nil {
+		go b.readLines(b.cfg.DriverIn, evDriverLine, evDriverClosed)
+	}
 	go b.readLines(b.cfg.AgentOut, evAgentLine, evAgentClosed)
 
-	driverOut := bufio.NewWriter(b.cfg.DriverOut)
+	var driverOut *bufio.Writer
+	if b.cfg.DriverOut != nil {
+		driverOut = bufio.NewWriter(b.cfg.DriverOut)
+	}
 	agentIn := b.cfg.AgentIn
 	toDriver := func(line []byte) {
+		if driverOut == nil {
+			return
+		}
 		if _, err := driverOut.Write(line); err == nil {
 			_ = driverOut.Flush()
 		}
@@ -392,6 +426,9 @@ func (b *Broker) Run(ctx context.Context) error {
 		if _, err := agentIn.Write(line); err != nil {
 			b.log.Warn("write to agent failed", slog.Any("error", err))
 		}
+	}
+	if b.cfg.HumanFirst && b.cfg.DriverIn == nil && b.cfg.BootstrapCWD != "" {
+		b.bootstrapInteractive(toAgent)
 	}
 
 	for {
@@ -512,7 +549,11 @@ func (b *Broker) handle(ev event, toDriver, toAgent func([]byte)) {
 			b.handback(toDriver, toAgent)
 		}
 	case evPermissionTimeout:
-		b.forwardPermission(ev.key, "nobody answered in time", toDriver)
+		if b.cfg.HumanFirst && b.cfg.DriverIn == nil {
+			b.answerPermission(ev.key, map[string]string{"outcome": "cancelled"}, "nobody answered in time", toAgent)
+		} else {
+			b.forwardPermission(ev.key, "nobody answered in time", toDriver)
+		}
 	case evPermissionEscalate:
 		b.escalatePermission(ev.key)
 	case evViewerCommand:
@@ -593,7 +634,11 @@ func (b *Broker) viewerGone() {
 
 // armHandbackGrace starts the grace after which the floor returns to the
 // driver, when humans hold it, nobody watches, and no human turn runs.
+// In HumanFirst interactive mode there is no autonomous driver to hand back to.
 func (b *Broker) armHandbackGrace() {
+	if b.cfg.HumanFirst {
+		return
+	}
 	if len(b.viewers) > 0 || b.floor != FloorHuman || b.humanTurnRunning() {
 		return
 	}
@@ -698,6 +743,36 @@ func (b *Broker) fromAgent(line []byte, toDriver func([]byte)) {
 		if op, ok := b.ownPending[key]; ok {
 			delete(b.ownPending, key)
 			switch op {
+			case opInit:
+				if !hasRPCError(m.Error) {
+					b.steering = steeringAdvertised(m.Result)
+					b.agentName, b.agentVersion = agentInfo(m.Result)
+				}
+				return
+			case opSessionNew:
+				if !hasRPCError(m.Error) {
+					if id := sessionIDFrom(m.Result); id != "" {
+						b.sessionID = id
+					}
+					if !b.sessionLoad {
+						b.sessionOpened(methodSessionNew)
+					}
+					b.noteModel(m.Result)
+					b.broadcast(b.stateEvent())
+				}
+				return
+			case opSessionLoad:
+				loadID := b.pendingLoadID[key]
+				delete(b.pendingLoadID, key)
+				if !hasRPCError(m.Error) {
+					if id := cmp.Or(sessionIDFrom(m.Result), loadID); id != "" {
+						b.sessionID = id
+					}
+					b.sessionOpened(methodSessionLoad)
+					b.noteModel(m.Result)
+					b.broadcast(b.stateEvent())
+				}
+				return
 			case opPrompt, opSteerTurn:
 				b.cfg.Telemetry.TurnEnded(ownTurnKey(key), m.Result, m.Error)
 				b.cfg.Journal.recordStop(m.Result, m.Error)
@@ -982,6 +1057,10 @@ func (b *Broker) onCommand(ev event, toDriver, toAgent func([]byte)) {
 		fail("no option matches " + strconv.Quote(cmd.Option))
 
 	case "handback":
+		if b.cfg.HumanFirst {
+			fail("human-first interactive session cannot hand back to a driver")
+			return
+		}
 		if b.floor != FloorHuman {
 			fail("not interrupted")
 			return
@@ -998,12 +1077,43 @@ func (b *Broker) onCommand(ev event, toDriver, toAgent func([]byte)) {
 }
 
 // Operations the broker sends requests for on its own: a human prompt, a
-// native steering request, and steers run as a turn of their own.
+// native steering request, steers run as a turn of their own, and headless
+// human-first bootstrap requests.
 const (
-	opPrompt    = "prompt"
-	opSteer     = "steer"
-	opSteerTurn = "steer-turn"
+	opPrompt      = "prompt"
+	opSteer       = "steer"
+	opSteerTurn   = "steer-turn"
+	opInit        = "initialize"
+	opSessionNew  = "session-new"
+	opSessionLoad = "session-load"
 )
+
+func (b *Broker) bootstrapInteractive(toAgent func([]byte)) {
+	initParams, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"clientInfo": map[string]string{
+			"name":    "acp-broker",
+			"version": "interactive",
+		},
+	})
+	toAgent(encode(message{ID: b.ownID(opInit), Method: methodInitialize, Params: initParams}))
+	if b.cfg.BootstrapSessionID != "" {
+		loadID := b.ownID(opSessionLoad)
+		b.pendingLoadID[string(loadID)] = b.cfg.BootstrapSessionID
+		loadParams, _ := json.Marshal(map[string]any{
+			"sessionId":  b.cfg.BootstrapSessionID,
+			"cwd":        b.cfg.BootstrapCWD,
+			"mcpServers": []any{},
+		})
+		toAgent(encode(message{ID: loadID, Method: methodSessionLoad, Params: loadParams}))
+		return
+	}
+	newParams, _ := json.Marshal(map[string]any{
+		"cwd":        b.cfg.BootstrapCWD,
+		"mcpServers": []any{},
+	})
+	toAgent(encode(message{ID: b.ownID(opSessionNew), Method: methodSessionNew, Params: newParams}))
+}
 
 // humanTurnRunning reports whether a turn the broker started is running.
 func (b *Broker) humanTurnRunning() bool {
@@ -1185,7 +1295,7 @@ func (b *Broker) stateEvent() Event {
 	}
 	steering := b.steering
 	return Event{
-		Type: "state", Floor: b.floor, SessionID: b.sessionID, DriverTurn: turn, Steering: &steering,
+		Type: "state", Floor: b.floor, SessionID: b.sessionID, SessionMode: b.cfg.SessionMode, DriverTurn: turn, Steering: &steering,
 		SteersQueued: len(b.steers) + len(b.nativeBatch),
 	}
 }

@@ -21,20 +21,25 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 
 // HatchetRuntime binds the Deliverable Adapter registry, the concrete
-// engineering runtime, and optional steward workflows (such as
-// release-steward) to the Hatchet worker. A daemon whose configuration names
-// no Hatchet leaves it nil, and its Sortie polling runs exactly as before.
+// engineering runtime, interactive sandbox lease manager, and optional steward
+// workflows (such as release-steward) to the Hatchet worker. A daemon whose
+// configuration names no Hatchet leaves it nil, and its Sortie polling runs
+// exactly as before.
 type HatchetRuntime struct {
 	// Deliverables holds every adapter a step may run.
 	Deliverables *deliverable.Registry
 	// Engineering is the concrete engineering adapter.
 	Engineering *engineering.Adapter
+	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
+	Interactive *interactive.LeaseManager
 	// ReleaseSteward is the optional release-steward workflow registered on
 	// this worker when configured.
 	ReleaseSteward *releasesteward.Workflow
@@ -79,6 +84,9 @@ type HatchetWorkerOptions struct {
 	// ReleaseSteward optionally registers the release-steward workflow steps
 	// on this Hatchet worker alongside the engineering steps.
 	ReleaseSteward *releasesteward.Workflow
+	// Interactive optionally overrides the default interactive:sandbox-lease
+	// LeaseManager registered on this Hatchet worker.
+	Interactive *interactive.LeaseManager
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -137,6 +145,27 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
+	intMgr := wopt.Interactive
+	if intMgr == nil {
+		ckptStore := &workspace.DirCheckpointStore{
+			Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+		}
+		wsReg := workspace.NewRegistry(
+			workspace.NewGitProvider(workspace.GitProviderConfig{Checkpoints: ckptStore}),
+			workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
+		)
+		intMgr = interactive.NewLeaseManager(interactive.ManagerConfig{
+			WorkerID:      cfg.WorkerID,
+			WorkspaceRoot: filepath.Join(cfg.StateDir, "interactive-workspaces"),
+			Workspaces:    wsReg,
+			Log:           log,
+		})
+	}
+	intStep, err := interactive.Step(intMgr)
+	if err != nil {
+		return nil, err
+	}
+	steps = append(steps, intStep)
 	if wopt.ReleaseSteward != nil {
 		rsSteps, rerr := releasesteward.Steps(wopt.ReleaseSteward)
 		if rerr != nil {
@@ -163,6 +192,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	return &HatchetRuntime{
 		Deliverables:   deliverables,
 		Engineering:    adapter,
+		Interactive:    intMgr,
 		ReleaseSteward: wopt.ReleaseSteward,
 		Worker:         worker,
 		Steps:          steps,

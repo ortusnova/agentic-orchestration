@@ -335,7 +335,7 @@ def test_sqlite_migrations_persistence_workstreams_and_signed_git_check_constrai
     with ExecutionStore(f"sqlite:///{db_path}", clock=lambda: now[0]) as store:
         assert store.dialect == "sqlite"
         applied = store.ensure_migrated()
-        assert [m["version"] for m in applied] == [1]
+        assert [m["version"] for m in applied] == [1, 2]
 
         # Re-opening is idempotent and preserves all tables
         ws = store.upsert_workstream(
@@ -373,9 +373,9 @@ def test_sqlite_migrations_persistence_workstreams_and_signed_git_check_constrai
         with pytest.raises(sqlite3.IntegrityError):
             store._open().execute("UPDATE attention_items SET status = 'approved' WHERE id = 'batch-1'")
 
-    # Re-open from disk: migrations stay at v1 and workstream persists
+    # Re-open from disk: migrations stay applied and workstream persists
     with ExecutionStore(f"sqlite:///{db_path}", clock=lambda: now[0]) as reopened:
-        assert [m["version"] for m in reopened.ensure_migrated()] == [1]
+        assert [m["version"] for m in reopened.ensure_migrated()] == [1, 2]
         assert reopened.get_workstream("ws-1")["status"] == "completed"
         assert len(reopened.list_workstreams(project="store", status="completed")) == 1
 
@@ -388,7 +388,7 @@ def test_postgres_dsn_backend_runs_migrations_converts_placeholders_and_rolls_ba
     with ExecutionStore(dsn, clock=lambda: 2000.0, pg_connect=lambda url: fake_conn) as store:
         assert store.dialect == "postgres"
         migs = store.ensure_migrated()
-        assert [m["version"] for m in migs] == [1]
+        assert [m["version"] for m in migs] == [1, 2]
         assert fake_conn.commits >= 2
         # Verify Postgres migration DDL ran (BIGSERIAL / JSONB)
         assert any("BIGSERIAL" in sql and "deliveries" in sql for sql, _ in fake_conn.executed)

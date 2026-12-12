@@ -53,6 +53,8 @@ ATTENTION_KINDS = RUNTIME_ATTENTION_KINDS + BACKLOG_ATTENTION_KINDS
 DECISION_MODES = ("runtime_hitl", "signed_git", "informational")
 GOAL_STATUSES = ("active", "paused", "completed", "cancelled")
 WORKSTREAM_STATUSES = ("queued", "running", "waiting_hitl", "completed", "failed", "cancelled")
+INTERACTIVE_SESSION_STATUSES = ("creating", "running", "hibernated", "resuming", "stopped", "failed")
+INTERACTIVE_GRANT_KINDS = ("scope", "path", "permission")
 DELIVERY_ATTRIBUTIONS = ("branch", "trailer", "delivered_by")
 DELIVERY_SOURCES = ("webhook", "poll")
 FORGE_KINDS = ("github", "forgejo")
@@ -72,7 +74,7 @@ KIND_RANK = {
     "unattached_change": 9,
 }
 
-REQUIRED_TABLES = ("deliveries", "attention_items", "workstreams", "forge_sync_state")
+REQUIRED_TABLES = ("deliveries", "attention_items", "workstreams", "forge_sync_state", "interactive_sessions")
 
 
 class ExecutionStoreError(Exception):
@@ -329,6 +331,77 @@ def _goal_row(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": float(row["created_at"]),
         "updated_at": float(row["updated_at"]),
         "status_reason": row["status_reason"],
+    }
+
+
+def _interactive_session_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "owner_principal": row["owner_principal"],
+        "owner_key": row["owner_key"],
+        "owner_groups": _parse_json_list(row["owner_groups_json"]),
+        "profile": row["profile"],
+        "workclass": row["workclass"],
+        "status": row["status"],
+        "workspace_uri": row["workspace_uri"],
+        "workspace_bindings": _parse_json_list(row["workspace_bindings_json"]),
+        "model": row["model"],
+        "provider": row["provider"],
+        "nested": bool(row["nested"]),
+        "backend": row["backend"],
+        "worker_id": row["worker_id"],
+        "hatchet_run_id": row["hatchet_run_id"],
+        "sandbox_id": row["sandbox_id"],
+        "broker_url": row["broker_url"],
+        "acp_session_id": row["acp_session_id"],
+        "checkpoint_ref": row["checkpoint_ref"],
+        "capability_grant": _parse_json_obj(row["capability_grant_json"]),
+        "idle_timeout_seconds": int(row["idle_timeout_seconds"]),
+        "last_activity_at": float(row["last_activity_at"]),
+        "hibernated_at": float(row["hibernated_at"]) if row["hibernated_at"] is not None else None,
+        "created_at": float(row["created_at"]),
+        "updated_at": float(row["updated_at"]),
+        "stopped_at": float(row["stopped_at"]) if row["stopped_at"] is not None else None,
+        "metadata": _parse_json_obj(row["metadata_json"]),
+    }
+
+
+def _interactive_grant_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "grant_kind": row["grant_kind"],
+        "target": row["target"],
+        "granted_by": row["granted_by"],
+        "reason": row["reason"],
+        "expires_at": float(row["expires_at"]),
+        "created_at": float(row["created_at"]),
+        "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
+    }
+
+
+def _interactive_event_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "seq": int(row["seq"]),
+        "session_id": row["session_id"],
+        "event_type": row["event_type"],
+        "payload": _parse_json_obj(row["payload_json"]),
+        "created_at": float(row["created_at"]),
+    }
+
+
+def _provider_connection_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "principal": row["principal"],
+        "provider": row["provider"],
+        "account": row["account"],
+        "status": row["status"],
+        "opt_in_autonomous": bool(row["opt_in_autonomous"]),
+        "scopes": _parse_json_list(row["scopes_json"]),
+        "connected_at": float(row["connected_at"]),
+        "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
+        "updated_at": float(row["updated_at"]),
+        "metadata": _parse_json_obj(row["metadata_json"]),
     }
 
 
@@ -1305,3 +1378,483 @@ class ExecutionStore:
             row = self._fetchone("SELECT * FROM ao_goals WHERE id = ?", (goal_id,))
         assert row is not None
         return _goal_row(row)
+
+    # ------------------------------------------------------------------
+    # Interactive sandbox sessions
+    # ------------------------------------------------------------------
+
+    def create_interactive_session(
+        self,
+        *,
+        session_id: str | None = None,
+        owner_principal: str,
+        owner_key: str,
+        owner_groups: list[str] | tuple[str, ...] = (),
+        profile: str,
+        workclass: str = "",
+        status: str = "creating",
+        workspace_uri: str,
+        workspace_bindings: list[dict[str, Any]] | None = None,
+        model: str = "",
+        provider: str = "",
+        nested: bool = False,
+        backend: str = "gvisor",
+        worker_id: str = "",
+        hatchet_run_id: str = "",
+        sandbox_id: str = "",
+        broker_url: str = "",
+        acp_session_id: str = "",
+        checkpoint_ref: str = "",
+        capability_grant: dict[str, Any] | None = None,
+        idle_timeout_seconds: int = 900,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_status = status.strip().lower()
+        if clean_status not in INTERACTIVE_SESSION_STATUSES:
+            raise ExecutionStoreError(
+                400,
+                "invalid_status",
+                f"status must be one of {', '.join(INTERACTIVE_SESSION_STATUSES)}",
+            )
+        if int(idle_timeout_seconds) <= 0:
+            raise ExecutionStoreError(400, "invalid_idle_timeout", "idle_timeout_seconds must be positive")
+        sid = (session_id or f"isess-{uuid.uuid4().hex[:12]}").strip()
+        if not sid:
+            raise ExecutionStoreError(400, "invalid_session_id", "session_id is required")
+        now = self.clock()
+        groups_list = [str(g).strip() for g in owner_groups if str(g).strip()]
+        with self._lock:
+            existing = self._fetchone("SELECT id FROM interactive_sessions WHERE id = ?", (sid,))
+            if existing is not None:
+                raise ExecutionStoreError(409, "session_exists", f"interactive session {sid!r} already exists")
+            cur = self._exec(
+                """
+                INSERT INTO interactive_sessions (
+                  id, owner_principal, owner_key, owner_groups_json, profile, workclass,
+                  status, workspace_uri, workspace_bindings_json, model, provider,
+                  nested, backend, worker_id, hatchet_run_id, sandbox_id, broker_url,
+                  acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
+                  last_activity_at, hibernated_at, created_at, updated_at, stopped_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    owner_principal.strip(),
+                    owner_key.strip(),
+                    json.dumps(groups_list),
+                    profile.strip(),
+                    workclass.strip(),
+                    clean_status,
+                    workspace_uri.strip(),
+                    json.dumps(list(workspace_bindings or [])),
+                    model.strip(),
+                    provider.strip(),
+                    1 if nested else 0,
+                    backend.strip() or ("smolvm" if nested else "gvisor"),
+                    worker_id.strip(),
+                    hatchet_run_id.strip(),
+                    sandbox_id.strip(),
+                    broker_url.strip(),
+                    acp_session_id.strip() or sid,
+                    checkpoint_ref.strip(),
+                    json.dumps(dict(capability_grant or {})),
+                    int(idle_timeout_seconds),
+                    now,
+                    now if clean_status == "hibernated" else None,
+                    now,
+                    now,
+                    now if clean_status == "stopped" else None,
+                    json.dumps(dict(metadata or {})),
+                ),
+            )
+            cur.close()
+            self._commit()
+            row = self._fetchone("SELECT * FROM interactive_sessions WHERE id = ?", (sid,))
+        assert row is not None
+        return _interactive_session_row(row)
+
+    def get_interactive_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._fetchone("SELECT * FROM interactive_sessions WHERE id = ?", (session_id.strip(),))
+        return _interactive_session_row(row) if row is not None else None
+
+    def list_interactive_sessions(
+        self,
+        *,
+        owner_principal: str | None = None,
+        status: str | None = None,
+        profile: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if owner_principal:
+            clauses.append("owner_principal = ?")
+            params.append(owner_principal.strip())
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if profile:
+            clauses.append("profile = ?")
+            params.append(profile.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 1000)))
+        with self._lock:
+            rows = self._fetchall(
+                f"SELECT * FROM interactive_sessions {where} ORDER BY updated_at DESC, id ASC LIMIT ?",
+                params,
+            )
+        return [_interactive_session_row(r) for r in rows]
+
+    def update_interactive_session(
+        self,
+        session_id: str,
+        *,
+        status: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        backend: str | None = None,
+        worker_id: str | None = None,
+        hatchet_run_id: str | None = None,
+        sandbox_id: str | None = None,
+        broker_url: str | None = None,
+        acp_session_id: str | None = None,
+        checkpoint_ref: str | None = None,
+        capability_grant: dict[str, Any] | None = None,
+        idle_timeout_seconds: int | None = None,
+        touch_activity: bool = False,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sid = session_id.strip()
+        now = self.clock()
+        with self._lock:
+            existing = self._fetchone("SELECT * FROM interactive_sessions WHERE id = ?", (sid,))
+            if existing is None:
+                raise ExecutionStoreError(404, "session_not_found", f"interactive session {sid!r} was not found")
+
+            next_status = existing["status"]
+            if status is not None:
+                clean_status = status.strip().lower()
+                if clean_status not in INTERACTIVE_SESSION_STATUSES:
+                    raise ExecutionStoreError(
+                        400,
+                        "invalid_status",
+                        f"status must be one of {', '.join(INTERACTIVE_SESSION_STATUSES)}",
+                    )
+                next_status = clean_status
+
+            hibernated_at = existing["hibernated_at"]
+            stopped_at = existing["stopped_at"]
+            if next_status == "hibernated":
+                hibernated_at = now
+            elif next_status == "running":
+                hibernated_at = None
+                stopped_at = None
+            elif next_status == "stopped":
+                stopped_at = now
+
+            next_idle = int(existing["idle_timeout_seconds"])
+            if idle_timeout_seconds is not None:
+                if int(idle_timeout_seconds) <= 0:
+                    raise ExecutionStoreError(400, "invalid_idle_timeout", "idle_timeout_seconds must be positive")
+                next_idle = int(idle_timeout_seconds)
+
+            merged_meta = _parse_json_obj(existing["metadata_json"])
+            if metadata is not None:
+                merged_meta.update(metadata)
+
+            next_grant_json = (
+                json.dumps(capability_grant)
+                if capability_grant is not None
+                else (
+                    existing["capability_grant_json"]
+                    if isinstance(existing["capability_grant_json"], str)
+                    else json.dumps(existing["capability_grant_json"])
+                )
+            )
+            last_activity = now if touch_activity else float(existing["last_activity_at"])
+
+            cur = self._exec(
+                """
+                UPDATE interactive_sessions
+                SET status = ?,
+                    model = ?,
+                    provider = ?,
+                    backend = ?,
+                    worker_id = ?,
+                    hatchet_run_id = ?,
+                    sandbox_id = ?,
+                    broker_url = ?,
+                    acp_session_id = ?,
+                    checkpoint_ref = ?,
+                    capability_grant_json = ?,
+                    idle_timeout_seconds = ?,
+                    last_activity_at = ?,
+                    hibernated_at = ?,
+                    updated_at = ?,
+                    stopped_at = ?,
+                    metadata_json = ?
+                WHERE id = ?
+                """,
+                (
+                    next_status,
+                    existing["model"] if model is None else model.strip(),
+                    existing["provider"] if provider is None else provider.strip(),
+                    existing["backend"] if backend is None else backend.strip(),
+                    existing["worker_id"] if worker_id is None else worker_id.strip(),
+                    existing["hatchet_run_id"] if hatchet_run_id is None else hatchet_run_id.strip(),
+                    existing["sandbox_id"] if sandbox_id is None else sandbox_id.strip(),
+                    existing["broker_url"] if broker_url is None else broker_url.strip(),
+                    existing["acp_session_id"] if acp_session_id is None else acp_session_id.strip(),
+                    existing["checkpoint_ref"] if checkpoint_ref is None else checkpoint_ref.strip(),
+                    next_grant_json,
+                    next_idle,
+                    last_activity,
+                    hibernated_at,
+                    now,
+                    stopped_at,
+                    json.dumps(merged_meta),
+                    sid,
+                ),
+            )
+            cur.close()
+            self._commit()
+            row = self._fetchone("SELECT * FROM interactive_sessions WHERE id = ?", (sid,))
+        assert row is not None
+        return _interactive_session_row(row)
+
+    def delete_interactive_session(self, session_id: str) -> bool:
+        sid = session_id.strip()
+        with self._lock:
+            existing = self._fetchone("SELECT id FROM interactive_sessions WHERE id = ?", (sid,))
+            if existing is None:
+                return False
+            for tbl in ("interactive_session_grants", "interactive_session_events"):
+                cur_child = self._exec(f"DELETE FROM {tbl} WHERE session_id = ?", (sid,))
+                cur_child.close()
+            cur = self._exec("DELETE FROM interactive_sessions WHERE id = ?", (sid,))
+            cur.close()
+            self._commit()
+        return True
+
+    def list_idle_interactive_sessions(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        check_time = self.clock() if now is None else float(now)
+        with self._lock:
+            rows = self._fetchall(
+                """
+                SELECT * FROM interactive_sessions
+                WHERE status = 'running' AND (? - last_activity_at) >= idle_timeout_seconds
+                ORDER BY last_activity_at ASC, id ASC
+                """,
+                (check_time,),
+            )
+        return [_interactive_session_row(r) for r in rows]
+
+    def record_interactive_grant(
+        self,
+        *,
+        session_id: str,
+        grant_kind: str,
+        target: str,
+        granted_by: str,
+        reason: str = "",
+        ttl_seconds: int = 900,
+        grant_id: str | None = None,
+    ) -> dict[str, Any]:
+        clean_kind = grant_kind.strip().lower()
+        if clean_kind not in INTERACTIVE_GRANT_KINDS:
+            raise ExecutionStoreError(
+                400,
+                "invalid_grant_kind",
+                f"grant_kind must be one of {', '.join(INTERACTIVE_GRANT_KINDS)}",
+            )
+        clean_target = target.strip()
+        if not clean_target:
+            raise ExecutionStoreError(400, "invalid_grant_target", "grant target is required")
+        if int(ttl_seconds) <= 0:
+            raise ExecutionStoreError(400, "invalid_ttl", "ttl_seconds must be positive")
+        gid = (grant_id or f"grant-{uuid.uuid4().hex[:12]}").strip()
+        now = self.clock()
+        expires_at = now + int(ttl_seconds)
+        with self._lock:
+            sess = self._fetchone("SELECT id FROM interactive_sessions WHERE id = ?", (session_id.strip(),))
+            if sess is None:
+                raise ExecutionStoreError(404, "session_not_found", f"interactive session {session_id!r} was not found")
+            cur = self._exec(
+                """
+                INSERT INTO interactive_session_grants
+                  (id, session_id, grant_kind, target, granted_by, reason, expires_at, created_at, revoked_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (gid, session_id.strip(), clean_kind, clean_target, granted_by.strip(), reason.strip(), expires_at, now),
+            )
+            cur.close()
+            self._commit()
+            row = self._fetchone("SELECT * FROM interactive_session_grants WHERE id = ?", (gid,))
+        assert row is not None
+        return _interactive_grant_row(row)
+
+    def list_interactive_grants(
+        self,
+        session_id: str,
+        *,
+        active_only: bool = False,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        check_time = self.clock() if now is None else float(now)
+        with self._lock:
+            if active_only:
+                rows = self._fetchall(
+                    """
+                    SELECT * FROM interactive_session_grants
+                    WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ?
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    (session_id.strip(), check_time),
+                )
+            else:
+                rows = self._fetchall(
+                    "SELECT * FROM interactive_session_grants WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+                    (session_id.strip(),),
+                )
+        return [_interactive_grant_row(r) for r in rows]
+
+    def append_interactive_event(
+        self,
+        session_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        now = self.clock()
+        with self._lock:
+            cur = self._exec(
+                """
+                INSERT INTO interactive_session_events (session_id, event_type, payload_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id.strip(), event_type.strip(), json.dumps(payload), now),
+            )
+            cur.close()
+            self._commit()
+            row = self._fetchone(
+                "SELECT * FROM interactive_session_events WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+                (session_id.strip(),),
+            )
+        assert row is not None
+        return _interactive_event_row(row)
+
+    def list_interactive_events(
+        self,
+        session_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._fetchall(
+                """
+                SELECT * FROM interactive_session_events
+                WHERE session_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (session_id.strip(), int(after_seq), max(1, min(int(limit), 2000))),
+            )
+        return [_interactive_event_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Per-user provider credential connections (ao auth connect/revoke)
+    # ------------------------------------------------------------------
+
+    def upsert_provider_connection(
+        self,
+        *,
+        principal: str,
+        provider: str,
+        account: str = "",
+        opt_in_autonomous: bool = False,
+        scopes: list[str] | tuple[str, ...] = (),
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        p = principal.strip()
+        prov = provider.strip().lower()
+        if not p or not prov:
+            raise ExecutionStoreError(400, "invalid_provider_connection", "principal and provider are required")
+        now = self.clock()
+        clean_scopes = [str(s).strip() for s in scopes if str(s).strip()]
+        with self._lock:
+            existing = self._fetchone(
+                "SELECT * FROM user_provider_connections WHERE principal = ? AND provider = ?",
+                (p, prov),
+            )
+            if existing is None:
+                cur = self._exec(
+                    """
+                    INSERT INTO user_provider_connections
+                      (principal, provider, account, status, opt_in_autonomous, scopes_json, connected_at, revoked_at, updated_at, metadata_json)
+                    VALUES (?, ?, ?, 'connected', ?, ?, ?, NULL, ?, ?)
+                    """,
+                    (p, prov, account.strip(), 1 if opt_in_autonomous else 0, json.dumps(clean_scopes), now, now, json.dumps(dict(metadata or {}))),
+                )
+            else:
+                merged = _parse_json_obj(existing["metadata_json"])
+                if metadata:
+                    merged.update(metadata)
+                cur = self._exec(
+                    """
+                    UPDATE user_provider_connections
+                    SET account = ?, status = 'connected', opt_in_autonomous = ?, scopes_json = ?,
+                        connected_at = ?, revoked_at = NULL, updated_at = ?, metadata_json = ?
+                    WHERE principal = ? AND provider = ?
+                    """,
+                    (account.strip() or existing["account"], 1 if opt_in_autonomous else 0, json.dumps(clean_scopes), now, now, json.dumps(merged), p, prov),
+                )
+            cur.close()
+            self._commit()
+            row = self._fetchone(
+                "SELECT * FROM user_provider_connections WHERE principal = ? AND provider = ?",
+                (p, prov),
+            )
+        assert row is not None
+        return _provider_connection_row(row)
+
+    def revoke_provider_connection(self, *, principal: str, provider: str) -> dict[str, Any] | None:
+        p = principal.strip()
+        prov = provider.strip().lower()
+        now = self.clock()
+        with self._lock:
+            existing = self._fetchone(
+                "SELECT * FROM user_provider_connections WHERE principal = ? AND provider = ?",
+                (p, prov),
+            )
+            if existing is None:
+                return None
+            cur = self._exec(
+                """
+                UPDATE user_provider_connections
+                SET status = 'revoked', opt_in_autonomous = 0, revoked_at = ?, updated_at = ?
+                WHERE principal = ? AND provider = ?
+                """,
+                (now, now, p, prov),
+            )
+            cur.close()
+            self._commit()
+            row = self._fetchone(
+                "SELECT * FROM user_provider_connections WHERE principal = ? AND provider = ?",
+                (p, prov),
+            )
+        return _provider_connection_row(row) if row is not None else None
+
+    def list_provider_connections(self, *, principal: str, include_revoked: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            if include_revoked:
+                rows = self._fetchall(
+                    "SELECT * FROM user_provider_connections WHERE principal = ? ORDER BY provider ASC",
+                    (principal.strip(),),
+                )
+            else:
+                rows = self._fetchall(
+                    "SELECT * FROM user_provider_connections WHERE principal = ? AND status = 'connected' ORDER BY provider ASC",
+                    (principal.strip(),),
+                )
+        return [_provider_connection_row(r) for r in rows]

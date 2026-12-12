@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from contextlib import asynccontextmanager
 from typing import Any, Callable
@@ -52,12 +53,13 @@ def _rpc_error_response(status: int, code: int, message: str, *, data: dict[str,
     return JSONResponse({"jsonrpc": "2.0", "id": None, "error": err}, status_code=status, headers=headers)
 
 
-def _authenticate_mcp_request(
+async def _authenticate_mcp_request(
     request: Request,
-    current_identity: Callable[[Request], Identity],
+    current_identity: Callable[[Request], Any],
 ) -> tuple[Identity | None, JSONResponse | None]:
     try:
-        identity = current_identity(request)
+        resolved = current_identity(request)
+        identity = await resolved if inspect.isawaitable(resolved) else resolved
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"code": "unauthorized", "message": str(exc.detail)}
         msg = str(detail.get("message") or "authentication required")
@@ -91,7 +93,7 @@ def remote_mcp_router(
 
     @router.post("/mcp/remote")
     async def mcp_remote_post(request: Request) -> Response:
-        identity, err_resp = _authenticate_mcp_request(request, current_identity)
+        identity, err_resp = await _authenticate_mcp_request(request, current_identity)
         if err_resp is not None or identity is None:
             return err_resp  # type: ignore[return-value]
 
@@ -118,7 +120,7 @@ def remote_mcp_router(
 
     @router.get("/mcp/remote")
     async def mcp_remote_get(request: Request) -> JSONResponse:
-        _, err_resp = _authenticate_mcp_request(request, current_identity)
+        _, err_resp = await _authenticate_mcp_request(request, current_identity)
         if err_resp is not None:
             return err_resp
         return JSONResponse(

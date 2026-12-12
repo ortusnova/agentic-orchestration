@@ -1,0 +1,552 @@
+package interactive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
+)
+
+// SandboxSpec describes the sandbox a SandboxLeaser should allocate for an
+// interactive session.
+type SandboxSpec struct {
+	SessionID    string
+	Principal    string
+	Profile      string
+	Nested       bool
+	Backend      string
+	WorkspaceDir string
+	MountPath    string
+	ReadOnly     bool
+	SandboxEnv   map[string]string
+	ResumedFrom  string
+	SessionMode  string
+}
+
+// SandboxHandle represents a leased sandbox instance (gVisor warm-pool pod or
+// taichi smolvm microVM).
+type SandboxHandle struct {
+	ID      string
+	Backend string
+	Warm    bool
+}
+
+// SandboxLeaser acquires and releases sandboxes for interactive leases.
+type SandboxLeaser interface {
+	Acquire(ctx context.Context, spec SandboxSpec) (SandboxHandle, error)
+	Release(ctx context.Context, handle SandboxHandle) error
+}
+
+// BrokerSpec configures the human-first acp-broker attached to a leased sandbox.
+type BrokerSpec struct {
+	SessionID   string
+	Sandbox     SandboxHandle
+	SessionMode string
+	Workspace   string
+	ResumedFrom string
+}
+
+// BrokerHandle represents a running human-first acp-broker instance.
+type BrokerHandle struct {
+	URL  string
+	Stop func(ctx context.Context) error
+}
+
+// BrokerStarter starts a human-first acp-broker for an interactive sandbox.
+type BrokerStarter interface {
+	Start(ctx context.Context, spec BrokerSpec) (BrokerHandle, error)
+}
+
+// LeaseCallbacks optionally notifies an external coordinator (e.g. workbench)
+// on lease state transitions.
+type LeaseCallbacks interface {
+	OnLeaseStarted(ctx context.Context, status LeaseStatus)
+	OnLeaseCheckpointed(ctx context.Context, sessionID, checkpointRef string)
+	OnLeaseEnded(ctx context.Context, result LeaseResult)
+}
+
+// ManagerConfig configures a LeaseManager.
+type ManagerConfig struct {
+	WorkerID      string
+	WorkspaceRoot string
+	Workspaces    *workspace.Registry
+	Leaser        SandboxLeaser
+	Broker        BrokerStarter
+	Callbacks     LeaseCallbacks
+	Now           func() time.Time
+	Log           *slog.Logger
+}
+
+type controlOp int
+
+const (
+	opTouch controlOp = iota
+	opCheckpoint
+	opStop
+)
+
+type controlRequest struct {
+	op        controlOp
+	hibernate bool
+	reason    string
+	reply     chan controlReply
+}
+
+type controlReply struct {
+	checkpointRef string
+	syncResults   []workspace.SyncResult
+	err           error
+}
+
+type activeLease struct {
+	mu           sync.RWMutex
+	sessionID    string
+	backend      string
+	sandboxID    string
+	brokerURL    string
+	checkpoint   string
+	lastActivity time.Time
+	ctrl         chan controlRequest
+	done         chan struct{}
+}
+
+func (a *activeLease) snapshot() LeaseStatus {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return LeaseStatus{
+		SessionID:     a.sessionID,
+		State:         LeaseStateRunning,
+		Backend:       a.backend,
+		SandboxID:     a.sandboxID,
+		BrokerURL:     a.brokerURL,
+		CheckpointRef: a.checkpoint,
+		LastActivity:  a.lastActivity,
+	}
+}
+
+// LeaseManager runs interactive:sandbox-lease workflows on a worker-daemon,
+// coordinating pluggable WorkspaceProviders, sandbox allocation, human-first
+// acp-broker hosting, idle hibernation, and transparent resume.
+type LeaseManager struct {
+	workerID      string
+	workspaceRoot string
+	workspaces    *workspace.Registry
+	leaser        SandboxLeaser
+	broker        BrokerStarter
+	callbacks     LeaseCallbacks
+	now           func() time.Time
+	log           *slog.Logger
+
+	mu     sync.RWMutex
+	active map[string]*activeLease
+}
+
+// NewLeaseManager constructs a LeaseManager.
+func NewLeaseManager(cfg ManagerConfig) *LeaseManager {
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	leaser := cfg.Leaser
+	if leaser == nil {
+		leaser = &noopSandboxLeaser{}
+	}
+	return &LeaseManager{
+		workerID:      cfg.WorkerID,
+		workspaceRoot: cfg.WorkspaceRoot,
+		workspaces:    cfg.Workspaces,
+		leaser:        leaser,
+		broker:        cfg.Broker,
+		callbacks:     cfg.Callbacks,
+		now:           nowFn,
+		log:           log,
+		active:        make(map[string]*activeLease),
+	}
+}
+
+// Active returns the live status of a running interactive lease on this worker.
+func (m *LeaseManager) Active(sessionID string) (LeaseStatus, bool) {
+	m.mu.RLock()
+	a, ok := m.active[sessionID]
+	m.mu.RUnlock()
+	if !ok {
+		return LeaseStatus{}, false
+	}
+	return a.snapshot(), true
+}
+
+// Touch resets the idle hibernation timer for an active interactive lease.
+func (m *LeaseManager) Touch(sessionID string) error {
+	return m.sendControl(context.Background(), sessionID, controlRequest{op: opTouch})
+}
+
+// Checkpoint syncs/checkpoints the workspaces of an active interactive lease,
+// optionally hibernating the sandbox immediately afterward.
+func (m *LeaseManager) Checkpoint(ctx context.Context, sessionID string, hibernate bool) (string, []workspace.SyncResult, error) {
+	reply := make(chan controlReply, 1)
+	if err := m.sendControl(ctx, sessionID, controlRequest{
+		op:        opCheckpoint,
+		hibernate: hibernate,
+		reason:    "explicit checkpoint",
+		reply:     reply,
+	}); err != nil {
+		return "", nil, err
+	}
+	select {
+	case r := <-reply:
+		return r.checkpointRef, r.syncResults, r.err
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
+}
+
+// Stop gracefully checkpoints and stops an active interactive lease.
+func (m *LeaseManager) Stop(ctx context.Context, sessionID, reason string) (string, error) {
+	reply := make(chan controlReply, 1)
+	if err := m.sendControl(ctx, sessionID, controlRequest{
+		op:     opStop,
+		reason: reason,
+		reply:  reply,
+	}); err != nil {
+		return "", err
+	}
+	select {
+	case r := <-reply:
+		return r.checkpointRef, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (m *LeaseManager) sendControl(ctx context.Context, sessionID string, req controlRequest) error {
+	m.mu.RLock()
+	a, ok := m.active[sessionID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrLeaseNotFound, sessionID)
+	}
+	select {
+	case a.ctrl <- req:
+		return nil
+	case <-a.done:
+		return fmt.Errorf("%w: %s", ErrLeaseNotFound, sessionID)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// RunLease executes one durable interactive:sandbox-lease run until idle
+// hibernation, explicit stop, or context cancellation.
+func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseResult, error) {
+	if err := req.Validate(); err != nil {
+		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+	}
+	if m.workspaces == nil {
+		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, errors.New("interactive: workspace registry is required")
+	}
+
+	bindings := req.EffectiveBindings()
+	for _, b := range bindings {
+		if err := m.workspaces.Validate(b); err != nil {
+			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+		}
+	}
+
+	rootDir := m.workspaceRoot
+	if rootDir == "" {
+		rootDir = os.TempDir()
+	}
+	sessionRoot := filepath.Join(rootDir, sanitizeSessionDir(req.SessionID))
+	if err := os.MkdirAll(sessionRoot, 0o700); err != nil {
+		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, fmt.Errorf("interactive: create session dir: %w", err)
+	}
+
+	materialized := make([]*workspace.MaterializedWorkspace, 0, len(bindings))
+	cleanupWorkspaces := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, ws := range materialized {
+			_ = m.workspaces.Cleanup(cleanCtx, ws)
+		}
+		_ = os.RemoveAll(sessionRoot)
+	}
+
+	mergedEnv := map[string]string{
+		"ACP_SESSION_MODE": SessionModeInteractive,
+		"AO_SESSION_ID":    req.SessionID,
+		"AO_PRINCIPAL":     req.Principal,
+	}
+	for idx, b := range bindings {
+		targetDir := filepath.Join(sessionRoot, fmt.Sprintf("binding-%d", idx))
+		ws, err := m.workspaces.Materialize(ctx, b, targetDir)
+		if err != nil {
+			cleanupWorkspaces()
+			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+		}
+		materialized = append(materialized, ws)
+		maps.Copy(mergedEnv, ws.CloneSandboxEnv())
+	}
+
+	primary := materialized[0]
+	backend := TargetBackend(req.Nested)
+	sbSpec := SandboxSpec{
+		SessionID:    req.SessionID,
+		Principal:    req.Principal,
+		Profile:      req.Profile,
+		Nested:       req.Nested,
+		Backend:      backend,
+		WorkspaceDir: primary.LocalDir,
+		MountPath:    primary.Binding.MountPath,
+		ReadOnly:     primary.ReadOnly,
+		SandboxEnv:   mergedEnv,
+		ResumedFrom:  req.ResumeCheckpointRef,
+		SessionMode:  SessionModeInteractive,
+	}
+	sb, err := m.leaser.Acquire(ctx, sbSpec)
+	if err != nil {
+		cleanupWorkspaces()
+		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, err
+	}
+	if sb.Backend != "" {
+		backend = sb.Backend
+	}
+
+	var brokerHandle BrokerHandle
+	if m.broker != nil {
+		brokerHandle, err = m.broker.Start(ctx, BrokerSpec{
+			SessionID:   req.SessionID,
+			Sandbox:     sb,
+			SessionMode: SessionModeInteractive,
+			Workspace:   primary.LocalDir,
+			ResumedFrom: req.ResumeCheckpointRef,
+		})
+		if err != nil {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = m.leaser.Release(relCtx, sb)
+			relCancel()
+			cleanupWorkspaces()
+			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, err
+		}
+	}
+
+	lease := &activeLease{
+		sessionID:    req.SessionID,
+		backend:      backend,
+		sandboxID:    sb.ID,
+		brokerURL:    brokerHandle.URL,
+		checkpoint:   req.ResumeCheckpointRef,
+		lastActivity: m.now().UTC(),
+		ctrl:         make(chan controlRequest, 16),
+		done:         make(chan struct{}),
+	}
+
+	m.mu.Lock()
+	if _, exists := m.active[req.SessionID]; exists {
+		m.mu.Unlock()
+		if brokerHandle.Stop != nil {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = brokerHandle.Stop(stopCtx)
+			stopCancel()
+		}
+		relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = m.leaser.Release(relCtx, sb)
+		relCancel()
+		cleanupWorkspaces()
+		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, fmt.Errorf("interactive: session %q already has an active lease", req.SessionID)
+	}
+	m.active[req.SessionID] = lease
+	m.mu.Unlock()
+
+	if m.callbacks != nil {
+		m.callbacks.OnLeaseStarted(ctx, lease.snapshot())
+	}
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.active, req.SessionID)
+		m.mu.Unlock()
+		close(lease.done)
+	}()
+
+	checkpointAll := func(cctx context.Context) (string, []workspace.SyncResult, error) {
+		var (
+			primaryRef string
+			results    []workspace.SyncResult
+		)
+		for _, ws := range materialized {
+			if ws.ReadOnly {
+				continue
+			}
+			sr, cerr := m.workspaces.Checkpoint(cctx, ws)
+			if cerr != nil {
+				return "", results, cerr
+			}
+			if sr != nil {
+				results = append(results, *sr)
+				if primaryRef == "" && sr.CheckpointRef != "" {
+					primaryRef = sr.CheckpointRef
+				}
+			}
+		}
+		if primaryRef != "" {
+			lease.mu.Lock()
+			lease.checkpoint = primaryRef
+			lease.mu.Unlock()
+			if m.callbacks != nil {
+				m.callbacks.OnLeaseCheckpointed(cctx, req.SessionID, primaryRef)
+			}
+		}
+		return primaryRef, results, nil
+	}
+
+	teardown := func(state LeaseState, reason string, ckptRef string, syncRes []workspace.SyncResult) LeaseResult {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if brokerHandle.Stop != nil {
+			_ = brokerHandle.Stop(stopCtx)
+		}
+		_ = m.leaser.Release(stopCtx, sb)
+		cleanupWorkspaces()
+
+		now := m.now().UTC()
+		res := LeaseResult{
+			SessionID:     req.SessionID,
+			State:         state,
+			Backend:       backend,
+			WorkerID:      m.workerID,
+			SandboxID:     sb.ID,
+			BrokerURL:     brokerHandle.URL,
+			SessionMode:   SessionModeInteractive,
+			CheckpointRef: ckptRef,
+			ResumedFrom:   req.ResumeCheckpointRef,
+			SyncResults:   syncRes,
+			Reason:        reason,
+		}
+		switch state {
+		case LeaseStateHibernated:
+			res.HibernatedAt = &now
+		case LeaseStateStopped:
+			res.StoppedAt = &now
+		}
+		if m.callbacks != nil {
+			m.callbacks.OnLeaseEnded(stopCtx, res)
+		}
+		return res
+	}
+
+	idleTimeout := req.IdleTimeout()
+	idleTimer := time.NewTimer(idleTimeout)
+	defer idleTimer.Stop()
+
+	resetIdle := func() {
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(idleTimeout)
+		lease.mu.Lock()
+		lease.lastActivity = m.now().UTC()
+		lease.mu.Unlock()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ref, syncRes, _ := checkpointAll(cctx)
+			ccancel()
+			res := teardown(LeaseStateHibernated, "context cancelled", ref, syncRes)
+			return res, nil
+
+		case <-idleTimer.C:
+			m.log.Info("interactive lease idle timeout; checkpointing and hibernating",
+				slog.String("session_id", req.SessionID),
+				slog.Duration("idle_timeout", idleTimeout))
+			ref, syncRes, cerr := checkpointAll(ctx)
+			if cerr != nil {
+				res := teardown(LeaseStateFailed, "idle checkpoint failed: "+cerr.Error(), ref, syncRes)
+				return res, cerr
+			}
+			return teardown(LeaseStateHibernated, "idle timeout", ref, syncRes), nil
+
+		case creq := <-lease.ctrl:
+			switch creq.op {
+			case opTouch:
+				resetIdle()
+				if creq.reply != nil {
+					creq.reply <- controlReply{}
+				}
+			case opCheckpoint:
+				ref, syncRes, cerr := checkpointAll(ctx)
+				if creq.reply != nil {
+					creq.reply <- controlReply{checkpointRef: ref, syncResults: syncRes, err: cerr}
+				}
+				if cerr == nil && creq.hibernate {
+					return teardown(LeaseStateHibernated, creq.reason, ref, syncRes), nil
+				}
+				if cerr == nil {
+					resetIdle()
+				}
+			case opStop:
+				ref, syncRes, cerr := checkpointAll(ctx)
+				if creq.reply != nil {
+					creq.reply <- controlReply{checkpointRef: ref, syncResults: syncRes, err: cerr}
+				}
+				reason := creq.reason
+				if reason == "" {
+					reason = "stopped by operator"
+				}
+				return teardown(LeaseStateStopped, reason, ref, syncRes), cerr
+			}
+		}
+	}
+}
+
+type noopSandboxLeaser struct {
+	mu  sync.Mutex
+	seq int
+}
+
+func (n *noopSandboxLeaser) Acquire(_ context.Context, spec SandboxSpec) (SandboxHandle, error) {
+	n.mu.Lock()
+	n.seq++
+	id := fmt.Sprintf("sb-%s-%d", spec.Backend, n.seq)
+	n.mu.Unlock()
+	return SandboxHandle{
+		ID:      id,
+		Backend: spec.Backend,
+		Warm:    !spec.Nested,
+	}, nil
+}
+
+func (n *noopSandboxLeaser) Release(_ context.Context, _ SandboxHandle) error { return nil }
+
+func sanitizeSessionDir(id string) string {
+	var b strings.Builder
+	for i := 0; i < len(id) && b.Len() < 64; i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "session"
+	}
+	return b.String()
+}

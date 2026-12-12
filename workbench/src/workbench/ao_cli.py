@@ -21,7 +21,7 @@ import json
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -29,7 +29,19 @@ from urllib.parse import quote
 
 import httpx
 
+from .ao_interactive import (
+    AsyncWSConnection,
+    WebSocketClientError,
+    default_credentials_path,
+    derive_acp_ws_url,
+    load_credentials,
+    load_stored_token,
+    run_acp_proxy,
+    run_oidc_device_login,
+    run_oidc_pkce_login,
+)
 from .ao_store import INBOX_KINDS, rank_inbox_items
+from .oidc import OIDCError
 from .egress import (
     aggregate_subscription_quota_pct,
     extract_billing_modes,
@@ -401,6 +413,150 @@ class ControlPlaneClient:
             msg = _redact(f"workstream stream failed ({type(exc).__name__}): {exc}", self._secrets)
             raise ControlPlaneError(msg, code="stream_error") from None
 
+    # Interactive sandbox sessions & models
+
+    async def create_interactive_session(
+        self,
+        *,
+        profile: str = "standard",
+        workspace_uri: str = "",
+        bindings: list[dict[str, Any]] | None = None,
+        model: str = "",
+        nested: bool | None = None,
+        idle_timeout_seconds: int | None = None,
+        requested_scopes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"profile": profile}
+        if workspace_uri:
+            payload["workspace_uri"] = workspace_uri
+        if bindings:
+            payload["bindings"] = bindings
+        if model:
+            payload["model"] = model
+        if nested is not None:
+            payload["nested"] = nested
+        if idle_timeout_seconds is not None:
+            payload["idle_timeout_seconds"] = idle_timeout_seconds
+        if requested_scopes:
+            payload["requested_scopes"] = list(requested_scopes)
+        return await self._request("POST", "/api/v1/sessions", json=payload)
+
+    async def list_interactive_sessions(
+        self,
+        *,
+        status: str | None = None,
+        profile: str | None = None,
+        include_all: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if status:
+            params["status"] = status
+        if profile:
+            params["profile"] = profile
+        if include_all:
+            params["all"] = "true"
+        return await self._request("GET", "/api/v1/sessions", params=params or None)
+
+    async def get_interactive_session(self, session_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/sessions/{quote(session_id, safe='')}")
+
+    async def delete_interactive_session(self, session_id: str) -> dict[str, Any]:
+        return await self._request("DELETE", f"/api/v1/sessions/{quote(session_id, safe='')}")
+
+    async def checkpoint_interactive_session(self, session_id: str, *, hibernate: bool = False) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/api/v1/sessions/{quote(session_id, safe='')}/checkpoint",
+            json={"hibernate": bool(hibernate)},
+        )
+
+    async def stop_interactive_session(self, session_id: str, *, reason: str = "") -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/api/v1/sessions/{quote(session_id, safe='')}/stop",
+            json={"reason": reason},
+        )
+
+    async def grant_interactive_session(
+        self,
+        session_id: str,
+        *,
+        grant_kind: str,
+        target: str,
+        ttl_seconds: int = 900,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/api/v1/sessions/{quote(session_id, safe='')}/grant",
+            json={
+                "grant_kind": grant_kind,
+                "target": target,
+                "ttl_seconds": int(ttl_seconds),
+                "reason": reason,
+            },
+        )
+
+    async def send_interactive_command(self, session_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/api/v1/sessions/{quote(session_id, safe='')}/commands",
+            json=cmd,
+        )
+
+    async def stream_interactive_events(
+        self,
+        session_id: str,
+        *,
+        last_event_id: str | None = None,
+        follow: bool = True,
+    ) -> AsyncIterator[SSEEvent]:
+        headers = {"Accept": "text/event-stream"}
+        if last_event_id:
+            headers["Last-Event-ID"] = last_event_id
+        params = {"follow": "true" if follow else "false"}
+        path = f"/api/v1/sessions/{quote(session_id, safe='')}/events"
+        try:
+            async with self._stream_client.stream("GET", path, headers=headers, params=params) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    self._raise_for_response(response)
+                async for ev in parse_sse_lines(response.aiter_lines()):
+                    yield ev
+        except httpx.HTTPError as exc:
+            msg = _redact(f"session stream failed ({type(exc).__name__}): {exc}", self._secrets)
+            raise ControlPlaneError(msg, code="stream_error") from None
+
+    async def list_models(self, *, profile: str | None = None) -> dict[str, Any]:
+        params = {"profile": profile} if profile else None
+        return await self._request("GET", "/api/v1/models", params=params)
+
+    async def list_auth_providers(self, *, include_revoked: bool = False) -> dict[str, Any]:
+        params = {"include_revoked": "true"} if include_revoked else None
+        return await self._request("GET", "/api/v1/auth/providers", params=params)
+
+    async def connect_auth_provider(
+        self,
+        provider: str,
+        *,
+        credential: str = "",
+        account: str = "",
+        opt_in_autonomous: bool = False,
+        scopes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "provider": provider,
+            "account": account,
+            "opt_in_autonomous": bool(opt_in_autonomous),
+            "scopes": list(scopes or []),
+        }
+        if credential:
+            payload["credential"] = credential
+        return await self._request("POST", "/api/v1/auth/connect", json=payload)
+
+    async def revoke_auth_provider(self, provider: str) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/auth/revoke", json={"provider": provider})
+
 
 async def parse_sse_lines(lines: AsyncIterator[str]) -> AsyncIterator[SSEEvent]:
     """Parse an async line iterator into ``SSEEvent`` records."""
@@ -715,7 +871,11 @@ def _read_token(args: argparse.Namespace, env: Mapping[str, str]) -> str:
             return path.read_text(encoding="utf-8").strip()
         except OSError as exc:
             raise ValueError(f"cannot read token file {path}: {exc}") from exc
-    return env.get("AO_API_TOKEN", "").strip()
+    env_tok = env.get("AO_API_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    creds_file = getattr(args, "credentials_file", None)
+    return load_stored_token(env, credentials_file=creds_file)
 
 
 def _parse_headers(values: list[str]) -> dict[str, str]:
@@ -742,6 +902,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--url", default=None, help="control-plane base URL (default: $AO_CONTROL_PLANE_URL)")
     parser.add_argument("--token", default=None, help="bearer API token (default: $AO_API_TOKEN)")
     parser.add_argument("--token-file", default=None, help="file containing bearer API token (default: $AO_API_TOKEN_FILE)")
+    parser.add_argument("--credentials-file", default=None, help="path to ao OIDC credentials.json (default: $XDG_CONFIG_HOME/ao/credentials.json)")
     parser.add_argument("--cookie", default=None, help="workbench_session cookie value (default: $AO_SESSION_COOKIE)")
     parser.add_argument("--header", action="append", default=[], metavar="NAME:VALUE",
                         help="extra HTTP header for reverse-proxy auth (repeatable)")
@@ -827,6 +988,97 @@ def _build_parser() -> argparse.ArgumentParser:
     attach.add_argument("--last-event-id", default=None, help="resume SSE stream from this Last-Event-ID")
     attach.add_argument("--read-only", action="store_true", help="stream events without accepting stdin steering or sending SIGINT interrupts")
     attach.add_argument("--no-follow", action="store_true", help="do not follow SSE events after --steer")
+
+    # ao login (Authentik OIDC PKCE / Device Authorization Flow)
+    login_cmd = sub.add_parser("login", parents=[common], help="authenticate with Authentik OIDC (PKCE or device flow)")
+    login_cmd.add_argument("--issuer", default=None, help="Authentik OIDC issuer URL (default: $AO_OIDC_ISSUER)")
+    login_cmd.add_argument("--client-id", default=None, help="OIDC client ID (default: $AO_OIDC_CLIENT_ID)")
+    login_cmd.add_argument("--client-secret", default="", help="optional OIDC client secret (default: $AO_OIDC_CLIENT_SECRET)")
+    login_cmd.add_argument("--scopes", default=None, help="OIDC scopes (default: 'openid profile email groups')")
+    login_cmd.add_argument("--redirect-uri", default="", help="explicit PKCE redirect URI (default: ephemeral loopback)")
+    login_cmd.add_argument("--flow", choices=["pkce", "device"], default="pkce", help="OIDC login flow (pkce or device)")
+    login_cmd.add_argument("--device", action="store_true", help="shorthand for --flow device")
+    login_cmd.add_argument("--code", default="", help="manual authorization code for headless PKCE exchange")
+    login_cmd.add_argument("--state", default="", help="manual state matching --code")
+    login_cmd.add_argument("--status", action="store_true", help="show stored login status without re-authenticating")
+
+    # ao session (interactive sandbox session lifecycle)
+    sess_cmd = sub.add_parser("session", help="manage durable interactive sandbox sessions")
+    sess_sub = sess_cmd.add_subparsers(dest="session_action", required=True)
+
+    s_create = sess_sub.add_parser("create", aliases=["new", "start"], parents=[common], help="create an interactive sandbox session")
+    s_create.add_argument("--profile", default="standard", help="session profile name (default: standard)")
+    s_create.add_argument("--workspace", dest="workspace_uri", default="", help="primary workspace URI (git://, scratch://, or files://)")
+    s_create.add_argument("--binding", action="append", default=[], dest="bindings", metavar="URI[:MODE[:MOUNT]]",
+                          help="workspace binding (repeatable)")
+    s_create.add_argument("--model", default="", help="initial model identifier")
+    s_create.add_argument("--nested", action="store_true", default=None, help="request nested smolvm sandbox on taichi")
+    s_create.add_argument("--no-nested", dest="nested", action="store_false", help="force non-nested gVisor warm pool")
+    s_create.add_argument("--idle-timeout", type=int, default=None, help="idle hibernation timeout in seconds")
+    s_create.add_argument("--scope", action="append", default=[], dest="requested_scopes", help="requested external scope (repeatable)")
+
+    s_list = sess_sub.add_parser("list", aliases=["ls"], parents=[common], help="list interactive sandbox sessions")
+    s_list.add_argument("--status", default=None, help="filter by status")
+    s_list.add_argument("--profile", default=None, help="filter by profile")
+    s_list.add_argument("--all", dest="include_all", action="store_true", help="include all users' sessions (approver only)")
+
+    s_get = sess_sub.add_parser("get", aliases=["show", "inspect"], parents=[common], help="inspect one interactive session")
+    s_get.add_argument("session_id", help="interactive session identifier")
+
+    s_ckpt = sess_sub.add_parser("checkpoint", parents=[common], help="checkpoint (and optionally hibernate) a session")
+    s_ckpt.add_argument("session_id", help="interactive session identifier")
+    s_ckpt.add_argument("--hibernate", action="store_true", help="hibernate the sandbox after checkpointing")
+
+    s_stop = sess_sub.add_parser("stop", parents=[common], help="gracefully checkpoint and stop a session")
+    s_stop.add_argument("session_id", help="interactive session identifier")
+    s_stop.add_argument("--reason", default="", help="reason for stopping")
+
+    s_del = sess_sub.add_parser("delete", aliases=["rm"], parents=[common], help="delete an interactive session")
+    s_del.add_argument("session_id", help="interactive session identifier")
+
+    s_grant = sess_sub.add_parser("grant", parents=[common], help="grant a temporary scope or path exception on a session")
+    s_grant.add_argument("session_id", help="interactive session identifier")
+    s_grant.add_argument("--kind", choices=["scope", "path", "permission"], default="scope", help="grant kind")
+    s_grant.add_argument("--target", required=True, help="scope name or protected path to grant")
+    s_grant.add_argument("--ttl", type=int, default=900, help="grant lifetime in seconds (default: 900)")
+    s_grant.add_argument("--reason", default="", help="audit reason for the grant")
+
+    s_attach = sess_sub.add_parser("attach", parents=[common], help="send prompts/commands or tail SSE events of an interactive session")
+    s_attach.add_argument("session_id", help="interactive session identifier")
+    s_attach.add_argument("--prompt", default=None, help="send a human prompt directly (auto-resumes if hibernated)")
+    s_attach.add_argument("--steer", default=None, help="send a steer message")
+    s_attach.add_argument("--interrupt", action="store_true", help="cancel the active turn")
+    s_attach.add_argument("--last-event-id", default=None, help="resume SSE events after sequence id")
+    s_attach.add_argument("--no-follow", action="store_true", help="replay existing events without following live updates")
+
+    s_models = sess_sub.add_parser("models", parents=[common], help="list entitled models for interactive sessions")
+    s_models.add_argument("--profile", default=None, help="optional session profile filter")
+
+    # ao auth (personal provider connect / revoke)
+    auth_cmd = sub.add_parser("auth", help="manage personal LLM provider connections in acp-gateway/OpenBao")
+    auth_sub = auth_cmd.add_subparsers(dest="auth_action", required=True)
+
+    a_conn = auth_sub.add_parser("connect", parents=[common], help="connect a personal provider credential")
+    a_conn.add_argument("provider", help="provider name (e.g. claude-sub, openai, anthropic)")
+    a_conn.add_argument("--credential", default="", help="provider credential/token (prefer --credential-file)")
+    a_conn.add_argument("--credential-file", default="", help="file holding the provider credential")
+    a_conn.add_argument("--account", default="", help="optional account label")
+    a_conn.add_argument("--opt-in-autonomous", action="store_true", help="opt in to delegated autonomous use")
+    a_conn.add_argument("--scope", action="append", default=[], dest="scopes", help="scope tag (repeatable)")
+
+    a_rev = auth_sub.add_parser("revoke", parents=[common], help="revoke a connected personal provider credential")
+    a_rev.add_argument("provider", help="provider name to revoke")
+
+    a_st = auth_sub.add_parser("status", aliases=["list"], parents=[common], help="list connected personal providers")
+    a_st.add_argument("--all", dest="include_revoked", action="store_true", help="include revoked connections")
+
+    # ao acp-proxy (stdio-to-WebSocket ACP shim)
+    proxy_cmd = sub.add_parser(
+        "acp-proxy",
+        parents=[common],
+        help="transparent stdio-to-WebSocket ACP shim for local editors and acp-ui",
+    )
+    proxy_cmd.add_argument("--ws-url", default="", help="explicit ws(s)://.../api/v1/acp URL (default: derived from --url)")
 
     return parser
 
@@ -1188,11 +1440,343 @@ async def _run_spec_prs(
     return EXIT_OK
 
 
+def _parse_binding_arg(raw: str) -> dict[str, Any]:
+    """Parse ``URI[:MODE[:MOUNT]]`` without breaking the ``scheme://`` colon."""
+    text = raw.strip()
+    if "://" not in text:
+        raise ValueError(f"invalid --binding {raw!r}: expected scheme://...[:mode[:mount]]")
+    scheme, rest = text.split("://", 1)
+    parts = rest.split(":")
+    uri = f"{scheme}://{parts[0]}"
+    out: dict[str, Any] = {"uri": uri}
+    if len(parts) >= 2 and parts[1].strip():
+        out["mode"] = parts[1].strip()
+    if len(parts) >= 3 and parts[2].strip():
+        out["mount_path"] = parts[2].strip()
+    return out
+
+
+def _format_sessions_table(sessions: list[dict[str, Any]]) -> str:
+    if not sessions:
+        return "No interactive sessions found."
+    rows = [
+        [
+            str(s.get("id") or "-"),
+            str(s.get("status") or "-"),
+            str(s.get("profile") or "-"),
+            str(s.get("backend") or "-"),
+            str(s.get("model") or "-"),
+            str(s.get("workspace_uri") or "-"),
+        ]
+        for s in sessions
+    ]
+    return format_table(["ID", "STATUS", "PROFILE", "BACKEND", "MODEL", "WORKSPACE"], rows)
+
+
+async def _run_login(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    stdout: TextIO,
+    stderr: TextIO,
+    oidc_transport: httpx.AsyncBaseTransport | None = None,
+    authorize_callback: Callable[[str], Awaitable[tuple[str, str]]] | None = None,
+    poll_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> int:
+    as_json = bool(getattr(args, "json_output", False))
+    creds_path = (
+        Path(args.credentials_file).expanduser()
+        if getattr(args, "credentials_file", None)
+        else default_credentials_path(env)
+    )
+    if args.status:
+        creds = load_credentials(creds_path)
+        safe = {k: v for k, v in creds.items() if k not in ("id_token", "access_token", "refresh_token")}
+        safe["authenticated"] = bool(creds.get("id_token") or creds.get("access_token"))
+        safe["credentials_file"] = str(creds_path)
+        if as_json:
+            print(json.dumps(safe, indent=2), file=stdout)
+        else:
+            if safe["authenticated"]:
+                print(
+                    f"Signed in as {safe.get('username') or safe.get('sub') or 'user'} "
+                    f"(issuer={safe.get('issuer')}, flow={safe.get('flow')})",
+                    file=stdout,
+                )
+            else:
+                print("Not signed in.", file=stdout)
+        return EXIT_OK
+
+    issuer = (args.issuer or env.get("AO_OIDC_ISSUER") or "").strip().rstrip("/")
+    client_id = (args.client_id or env.get("AO_OIDC_CLIENT_ID") or "ao-cli").strip()
+    client_secret = (args.client_secret or env.get("AO_OIDC_CLIENT_SECRET") or "").strip()
+    scopes = (args.scopes or env.get("AO_OIDC_SCOPES") or "openid profile email groups").strip()
+    if not issuer:
+        print("ao: --issuer or AO_OIDC_ISSUER is required for `ao login`", file=stderr)
+        return EXIT_USAGE
+
+    flow = "device" if (args.device or args.flow == "device") else "pkce"
+    try:
+        if flow == "device":
+            record = await run_oidc_device_login(
+                issuer=issuer,
+                client_id=client_id,
+                client_secret=client_secret,
+                scopes=scopes,
+                credentials_path=creds_path,
+                transport=oidc_transport,
+                poll_sleep=poll_sleep,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        else:
+            record = await run_oidc_pkce_login(
+                issuer=issuer,
+                client_id=client_id,
+                client_secret=client_secret,
+                scopes=scopes,
+                redirect_uri=args.redirect_uri,
+                credentials_path=creds_path,
+                transport=oidc_transport,
+                authorize_callback=authorize_callback,
+                manual_code=args.code,
+                manual_state=args.state,
+                stdout=stdout,
+                stderr=stderr,
+            )
+    except OIDCError as exc:
+        print(f"ao: login failed: {exc}", file=stderr)
+        return EXIT_AUTH
+
+    summary = {
+        "signed_in": True,
+        "flow": record["flow"],
+        "issuer": record["issuer"],
+        "sub": record["sub"],
+        "username": record["username"],
+        "email": record["email"],
+        "groups": record["groups"],
+        "expires_at": record["expires_at"],
+        "credentials_file": str(creds_path),
+    }
+    if as_json:
+        print(json.dumps(summary, indent=2), file=stdout)
+    else:
+        who = summary["username"] or summary["sub"] or "operator"
+        print(f"Signed in as {who} via {summary['flow']} flow (saved to {creds_path}).", file=stdout)
+    return EXIT_OK
+
+
+async def _run_session(client: ControlPlaneClient, args: argparse.Namespace, stdout: TextIO) -> int:
+    as_json = bool(getattr(args, "json_output", False))
+    action = args.session_action
+
+    if action in ("create", "new", "start"):
+        bindings = [_parse_binding_arg(b) for b in (args.bindings or [])]
+        data = await client.create_interactive_session(
+            profile=args.profile,
+            workspace_uri=args.workspace_uri,
+            bindings=bindings or None,
+            model=args.model,
+            nested=args.nested,
+            idle_timeout_seconds=args.idle_timeout,
+            requested_scopes=args.requested_scopes or None,
+        )
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            s = data.get("session") or data
+            print(
+                f"Created session {s.get('id')} (profile={s.get('profile')}, backend={s.get('backend')}, "
+                f"status={s.get('status')}, workspace={s.get('workspace_uri')})",
+                file=stdout,
+            )
+        return EXIT_OK
+
+    if action in ("list", "ls"):
+        data = await client.list_interactive_sessions(
+            status=args.status,
+            profile=args.profile,
+            include_all=bool(args.include_all),
+        )
+        sessions = list(data.get("sessions") or [])
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            print(_format_sessions_table(sessions), file=stdout)
+        return EXIT_OK
+
+    if action in ("get", "show", "inspect"):
+        data = await client.get_interactive_session(args.session_id)
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            s = data.get("session") or data
+            print(
+                f"Session {s.get('id')}: status={s.get('status')} profile={s.get('profile')} "
+                f"backend={s.get('backend')} model={s.get('model')} workspace={s.get('workspace_uri')}",
+                file=stdout,
+            )
+        return EXIT_OK
+
+    if action == "checkpoint":
+        data = await client.checkpoint_interactive_session(args.session_id, hibernate=bool(args.hibernate))
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            state = "hibernated" if data.get("hibernated") else "checkpointed"
+            print(f"Session {args.session_id} {state} (checkpoint={data.get('checkpoint_ref')}).", file=stdout)
+        return EXIT_OK
+
+    if action == "stop":
+        data = await client.stop_interactive_session(args.session_id, reason=args.reason)
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            print(f"Stopped session {args.session_id}.", file=stdout)
+        return EXIT_OK
+
+    if action in ("delete", "rm"):
+        data = await client.delete_interactive_session(args.session_id)
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            print(f"Deleted session {args.session_id}.", file=stdout)
+        return EXIT_OK
+
+    if action == "grant":
+        data = await client.grant_interactive_session(
+            args.session_id,
+            grant_kind=args.kind,
+            target=args.target,
+            ttl_seconds=args.ttl,
+            reason=args.reason,
+        )
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            g = data.get("grant") or {}
+            print(f"Granted {g.get('grant_kind')} {g.get('target')!r} on {args.session_id} (id={g.get('id')}).", file=stdout)
+        return EXIT_OK
+
+    if action == "attach":
+        if args.interrupt:
+            resp = await client.send_interactive_command(args.session_id, {"op": "interrupt"})
+            print(json.dumps(resp, indent=2) if as_json else f"Cancelled turn on {args.session_id}.", file=stdout)
+            return EXIT_OK
+        if args.prompt:
+            resp = await client.send_interactive_command(args.session_id, {"op": "prompt", "text": args.prompt})
+            print(json.dumps(resp, indent=2) if as_json else f"Prompt completed on {args.session_id}.", file=stdout)
+            if args.no_follow:
+                return EXIT_OK
+        if args.steer:
+            resp = await client.send_interactive_command(args.session_id, {"op": "steer", "text": args.steer})
+            if args.no_follow:
+                print(json.dumps(resp, indent=2) if as_json else f"Sent steer to {args.session_id}.", file=stdout)
+                return EXIT_OK
+        async for ev in client.stream_interactive_events(
+            args.session_id,
+            last_event_id=args.last_event_id,
+            follow=not bool(args.no_follow),
+        ):
+            if as_json:
+                print(json.dumps({"id": ev.id, "event": ev.event, "data": ev.data}, separators=(",", ":")), file=stdout, flush=True)
+            else:
+                print(format_sse_event(ev), file=stdout, flush=True)
+            if ev.event == "ended":
+                break
+        return EXIT_OK
+
+    if action == "models":
+        data = await client.list_models(profile=args.profile)
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            models = list(data.get("models") or [])
+            if not models:
+                print("No models available.", file=stdout)
+            else:
+                rows = [
+                    [
+                        str(m.get("id") or "-"),
+                        str(m.get("provider") or "-"),
+                        str(m.get("scope") or "-"),
+                        str(m.get("billing_mode") or "-"),
+                    ]
+                    for m in models
+                ]
+                print(format_table(["MODEL", "PROVIDER", "SCOPE", "BILLING"], rows), file=stdout)
+        return EXIT_OK
+
+    raise ValueError(f"unsupported session action {action!r}")
+
+
+async def _run_auth(client: ControlPlaneClient, args: argparse.Namespace, stdout: TextIO) -> int:
+    as_json = bool(getattr(args, "json_output", False))
+    action = args.auth_action
+    if action == "connect":
+        credential = (args.credential or "").strip()
+        if not credential and args.credential_file:
+            path = Path(args.credential_file).expanduser()
+            try:
+                credential = path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise ValueError(f"cannot read credential file {path}: {exc}") from exc
+        data = await client.connect_auth_provider(
+            args.provider,
+            credential=credential,
+            account=args.account,
+            opt_in_autonomous=bool(args.opt_in_autonomous),
+            scopes=args.scopes,
+        )
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            conn = data.get("connection") or {}
+            print(f"Connected provider {conn.get('provider', args.provider)} (status={conn.get('status', 'connected')}).", file=stdout)
+        return EXIT_OK
+
+    if action == "revoke":
+        data = await client.revoke_auth_provider(args.provider)
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            print(f"Revoked provider {args.provider}.", file=stdout)
+        return EXIT_OK
+
+    if action in ("status", "list"):
+        data = await client.list_auth_providers(include_revoked=bool(args.include_revoked))
+        if as_json:
+            print(json.dumps(data, indent=2), file=stdout)
+        else:
+            provs = list(data.get("providers") or [])
+            if not provs:
+                print("No connected providers.", file=stdout)
+            else:
+                rows = [
+                    [
+                        str(p.get("provider") or "-"),
+                        str(p.get("status") or "-"),
+                        str(p.get("account") or "-"),
+                        "yes" if p.get("opt_in_autonomous") else "no",
+                    ]
+                    for p in provs
+                ]
+                print(format_table(["PROVIDER", "STATUS", "ACCOUNT", "AUTONOMOUS"], rows), file=stdout)
+        return EXIT_OK
+
+    raise ValueError(f"unsupported auth action {action!r}")
+
+
 async def run_async(
     argv: list[str] | None = None,
     *,
     env: Mapping[str, str] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    oidc_transport: httpx.AsyncBaseTransport | None = None,
+    authorize_callback: Callable[[str], Awaitable[tuple[str, str]]] | None = None,
+    poll_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ws_factory: Callable[[str, Mapping[str, str]], Awaitable[AsyncWSConnection]] | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
@@ -1211,13 +1795,16 @@ async def run_async(
         code = exc.code if isinstance(exc.code, int) else EXIT_USAGE
         return code
 
-    base_url = (args.url or active_env.get("AO_CONTROL_PLANE_URL") or active_env.get("WORKBENCH_URL") or "").strip()
-    if not base_url:
-        print(
-            "ao: control-plane URL is required (pass --url or set AO_CONTROL_PLANE_URL)",
-            file=err,
+    if args.command == "login":
+        return await _run_login(
+            args,
+            active_env,
+            stdout=out,
+            stderr=err,
+            oidc_transport=oidc_transport or transport,
+            authorize_callback=authorize_callback,
+            poll_sleep=poll_sleep,
         )
-        return EXIT_USAGE
 
     try:
         token = _read_token(args, active_env)
@@ -1227,6 +1814,51 @@ async def run_async(
         return EXIT_USAGE
 
     cookie = (args.cookie or active_env.get("AO_SESSION_COOKIE") or "").strip()
+
+    if args.command == "acp-proxy":
+        raw_target = (
+            args.ws_url
+            or args.url
+            or active_env.get("AO_ACP_WS_URL")
+            or active_env.get("AO_CONTROL_PLANE_URL")
+            or active_env.get("WORKBENCH_URL")
+            or ""
+        ).strip()
+        if not raw_target:
+            print("ao: --ws-url or --url (or AO_CONTROL_PLANE_URL) is required for `ao acp-proxy`", file=err)
+            return EXIT_USAGE
+        try:
+            ws_url = derive_acp_ws_url(raw_target)
+        except ValueError as exc:
+            print(f"ao: {exc}", file=err)
+            return EXIT_USAGE
+        ws_headers = dict(extra_headers)
+        if token:
+            ws_headers["Authorization"] = f"Bearer {token}"
+        if cookie:
+            ws_headers["Cookie"] = f"workbench_session={cookie}"
+        try:
+            return await run_acp_proxy(
+                ws_url,
+                headers=ws_headers,
+                stdin=in_stream,
+                stdout=out,
+                ws_factory=ws_factory,
+            )
+        except WebSocketClientError as exc:
+            print(f"ao: acp-proxy connection failed: {exc}", file=err)
+            return EXIT_AUTH if "401" in str(exc) or "403" in str(exc) else EXIT_ERROR
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+
+    base_url = (args.url or active_env.get("AO_CONTROL_PLANE_URL") or active_env.get("WORKBENCH_URL") or "").strip()
+    if not base_url:
+        print(
+            "ao: control-plane URL is required (pass --url or set AO_CONTROL_PLANE_URL)",
+            file=err,
+        )
+        return EXIT_USAGE
+
     project = (getattr(args, "project", None) or active_env.get("AO_PROJECT") or "").strip()
 
     try:
@@ -1254,6 +1886,10 @@ async def run_async(
                 return await _run_usage(client, args, project, out)
             if args.command in ("approve", "reject"):
                 return await _run_decision(client, args, out)
+            if args.command == "session":
+                return await _run_session(client, args, out)
+            if args.command == "auth":
+                return await _run_auth(client, args, out)
             if args.command == "attach":
                 return await _run_attach(
                     client,

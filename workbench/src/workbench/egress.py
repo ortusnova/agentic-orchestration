@@ -559,6 +559,99 @@ class ACPGatewayClient:
         data = await self.status()
         return extract_subscription_quotas(data, source="acp-gateway")
 
+    async def providers(
+        self,
+        *,
+        principal: str = "",
+        groups: Sequence[str] = (),
+        session_mode: str = "interactive",
+    ) -> dict[str, Any]:
+        """Query acp-gateway ``GET /v1/providers`` for caller-entitled providers and models."""
+        headers: dict[str, str] = {}
+        if principal:
+            headers["X-Principal"] = principal
+        if groups:
+            headers["X-Groups"] = ",".join(str(g).strip() for g in groups if str(g).strip())
+        if session_mode:
+            headers["X-Session-Mode"] = session_mode
+        try:
+            r = await self._client.get("/v1/providers", headers=headers)
+        except httpx.HTTPError as exc:
+            raise EgressError(0, "acp_gateway_unreachable", f"cannot reach acp-gateway: {exc}") from exc
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code >= 400:
+            msg = r.text.strip() or f"acp-gateway returned HTTP {r.status_code}"
+            if isinstance(body, dict):
+                err_val = body.get("error")
+                if isinstance(err_val, dict):
+                    msg = err_val.get("message") or msg
+                elif isinstance(err_val, str) and err_val.strip():
+                    msg = err_val.strip()
+            raise EgressError(
+                r.status_code,
+                "acp_gateway_error",
+                msg,
+                body if isinstance(body, dict) else None,
+            )
+        return body if isinstance(body, dict) else {}
+
+    async def connect_provider(
+        self,
+        *,
+        principal: str,
+        provider: str,
+        credential: str = "",
+        account: str = "",
+        opt_in_autonomous: bool = False,
+        scopes: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Forward a personal provider credential connection to acp-gateway/OpenBao."""
+        headers = {"X-Principal": principal, "X-Session-Mode": "interactive"}
+        payload = {
+            "principal": principal,
+            "provider": provider,
+            "account": account,
+            "opt_in_autonomous": bool(opt_in_autonomous),
+            "scopes": list(scopes),
+        }
+        if credential:
+            payload["credential"] = credential
+        try:
+            r = await self._client.post(f"/v1/auth/providers/{provider}/connect", headers=headers, json=payload)
+        except httpx.HTTPError as exc:
+            raise EgressError(0, "acp_gateway_unreachable", f"cannot reach acp-gateway: {exc}") from exc
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code >= 400:
+            msg = r.text.strip() or f"acp-gateway returned HTTP {r.status_code}"
+            raise EgressError(r.status_code, "acp_gateway_error", msg, body if isinstance(body, dict) else None)
+        return body if isinstance(body, dict) else {"status": "connected"}
+
+    async def revoke_provider(self, *, principal: str, provider: str) -> dict[str, Any]:
+        """Revoke a personal provider credential in acp-gateway/OpenBao."""
+        headers = {"X-Principal": principal, "X-Session-Mode": "interactive"}
+        try:
+            r = await self._client.post(
+                f"/v1/auth/providers/{provider}/revoke",
+                headers=headers,
+                json={"principal": principal, "provider": provider},
+            )
+        except httpx.HTTPError as exc:
+            raise EgressError(0, "acp_gateway_unreachable", f"cannot reach acp-gateway: {exc}") from exc
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code >= 400:
+            msg = r.text.strip() or f"acp-gateway returned HTTP {r.status_code}"
+            raise EgressError(r.status_code, "acp_gateway_error", msg, body if isinstance(body, dict) else None)
+        return body if isinstance(body, dict) else {"status": "revoked"}
+
 
 class EgressClient:
     """Server-side client for cp-egress's /v1/usage and /v1/budget-override endpoints,
