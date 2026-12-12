@@ -176,9 +176,17 @@ def _collect_merge_approvals(
     out: list[Record] = []
     for keys, items in groups.values():
         sigs = git.signatures(sorted({c for _, _, c, _, _, _ in items}), keys.allowed_signers("approver"))
-        for index, parent, commit, order_offset, _keys, explicit_stories in items:
-            sig = sigs.get(commit)
-            if not sig or sig.status != "G":
+        signed_items = [
+            (item, sigs[item[2]])
+            for item in items
+            if (item[2] in sigs and sigs[item[2]].status == "G")
+        ]
+        if not signed_items:
+            continue
+        meta_by_commit = git.commit_metadata(sorted({item[2] for item, _ in signed_items}))
+        for (index, parent, commit, order_offset, _keys, explicit_stories), sig in signed_items:
+            at, message = meta_by_commit.get(commit, ("1970-01-01T00:00:00Z", ""))
+            if _NO_APPROVE_RE.search(message):
                 continue
             bd_changes = sorted(
                 (path for status, path in git.changes(parent, commit, "openspec/changes")
@@ -186,9 +194,6 @@ def _collect_merge_approvals(
             )
             if not bd_changes:
                 continue
-            if _NO_APPROVE_RE.search(git.commit_message(commit)):
-                continue
-            at = git.commit_iso_time(commit)
             for path in bd_changes:
                 change = _breakdown_change(path)
                 assert change is not None

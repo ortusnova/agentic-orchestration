@@ -125,14 +125,23 @@ class Git:
             raise GitError(f"git show {commit}:{path}: {proc.stderr.decode().strip()}")
         return proc.stdout
 
-    def commit_message(self, commit: str) -> str:
-        return self.run("show", "-s", "--format=%B", commit)
-
-    def commit_iso_time(self, commit: str) -> str:
-        """Committer timestamp in UTC ISO-8601 (``YYYY-MM-DDTHH:MM:SSZ``), for display only."""
-        raw = self.run("show", "-s", "--format=%ct", commit).strip()
+    def commit_metadata(self, commits: list[str]) -> dict[str, tuple[str, str]]:
+        """Batch-read ``(iso_utc_time, full_message)`` for ``commits`` in one git call."""
+        if not commits:
+            return {}
         from datetime import datetime, timezone
-        return datetime.fromtimestamp(int(raw), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out = self.run("log", "--no-walk=unsorted", "--format=%H%x1f%ct%x1f%B%x1e", *commits)
+        result: dict[str, tuple[str, str]] = {}
+        for rec in out.split("\x1e"):
+            rec = rec.strip("\n")
+            if not rec:
+                continue
+            parts = rec.split("\x1f", 2)
+            if len(parts) == 3:
+                sha, ct, body = parts
+                iso = datetime.fromtimestamp(int(ct.strip()), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                result[sha.strip()] = (iso, body)
+        return result
 
     def signatures(self, commits: list[str], allowed_signers: str) -> dict[str, Signature]:
         """Each commit's signature, checked against the allowed-signers
