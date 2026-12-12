@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import threading
@@ -34,7 +35,8 @@ class PlanState:
         self._validate = validate
         # For a store with signed decisions: the root key and the forge's
         # facts to validate with (``root_key``, ``facts``).
-        self._signed = signed or (lambda: {"root_key": None, "facts": None})
+        self._signed = signed or (lambda *, allow_network=True: {"root_key": None, "facts": None})
+        self._signed_accepts_allow_network = "allow_network" in inspect.signature(self._signed).parameters
         # Whether the store keeps signed decisions, from the last refresh.
         self.signed = False
         # Approved digests and the frozen set, read at every validation.
@@ -91,12 +93,12 @@ class PlanState:
         created lands before the watch on that directory exists."""
         return self.fingerprint() != self._seen
 
-    def refresh(self) -> None:
+    def refresh(self, *, allow_network: bool = True) -> None:
         """Validate the store now and keep the result."""
         with self._lock:
-            self._refresh()
+            self._refresh(allow_network=allow_network)
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, allow_network: bool = True) -> None:
         # Taken before reading: an edit made while validating shows as stale.
         self._seen = self.fingerprint()
         try:
@@ -108,7 +110,12 @@ class PlanState:
                 # Approvals come from the store's signed records, never from
                 # the workbench's database.
                 approvals, frozen = {}, {}
-                kw.update(self._signed())
+                signed_kw = (
+                    self._signed(allow_network=allow_network)
+                    if self._signed_accepts_allow_network
+                    else self._signed()
+                )
+                kw.update(signed_kw)
             result = self._validate(self.store, approvals=approvals, frozen=frozen, **kw)
             errors = [e.to_dict() for e in result.errors]
             graph = result.graph
