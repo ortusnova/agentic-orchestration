@@ -193,3 +193,37 @@ func TestWorkstreamIntakeAndMCPFlags(t *testing.T) {
 		t.Fatalf("GatewayInternalTokenFile = %q, want %q", cfg.GatewayInternalTokenFile, tokFile)
 	}
 }
+
+func TestPrincipalSessionBudgetAndSessionTokenFlags(t *testing.T) {
+	t.Setenv("CP_ALLOW_SESSION_TOKENS", "")
+	t.Setenv("CP_SESSION_INTROSPECT_URL", "")
+
+	_, cfg, err := parseFlags([]string{
+		"-llm-hosts", "api.anthropic.com",
+		"-llm-principal-max-usd", "25.5",
+		"-llm-principal-soft-usd", "20",
+		"-llm-principal-max-tokens", "5000000",
+		"-llm-session-max-usd", "5.0",
+		"-llm-session-soft-usd", "4.0",
+		"-llm-session-max-tokens", "1000000",
+		"-allow-session-tokens",
+		"-session-introspect-url", "http://session-broker:8080/introspect",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if !cfg.AllowSessionTokens {
+		t.Fatal("AllowSessionTokens = false, want true")
+	}
+	if cfg.SessionIntrospectURL != "http://session-broker:8080/introspect" {
+		t.Fatalf("SessionIntrospectURL = %q", cfg.SessionIntrospectURL)
+	}
+	if cfg.LLMMetering == nil {
+		t.Fatal("LLMMetering = nil")
+	}
+	lim := cfg.LLMMetering.Limits
+	if lim.PrincipalMaxUSD != 25.5 || lim.PrincipalSoftUSD != 20 || lim.PrincipalMaxTokens != 5000000 ||
+		lim.SessionMaxUSD != 5.0 || lim.SessionSoftUSD != 4.0 || lim.SessionMaxTokens != 1000000 {
+		t.Fatalf("unexpected principal/session limits: %+v", lim)
+	}
+}

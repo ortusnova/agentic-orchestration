@@ -458,15 +458,19 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		}
 		g.log.Warn("egress llm blocked", breachAttrs...)
 		g.meter.otlp.emit(otlpEvent{
-			Start:      start,
-			End:        end,
-			JobID:      grant.Job,
-			Workstream: grant.Workstream(),
-			Attempt:    grant.Attempt,
-			System:     system,
-			Model:      reqModel,
-			StatusCode: http.StatusTooManyRequests,
-			StopReason: breach.StopReason,
+			Start:       start,
+			End:         end,
+			JobID:       grant.EffectiveJob(),
+			Workstream:  grant.Workstream(),
+			Attempt:     grant.Attempt,
+			Principal:   grant.Principal,
+			DelegatedBy: grant.DelegatedBy,
+			SessionID:   grant.SessionID,
+			SessionMode: grant.EffectiveSessionMode(),
+			System:      system,
+			Model:       reqModel,
+			StatusCode:  http.StatusTooManyRequests,
+			StopReason:  breach.StopReason,
 		})
 		writeBreachResponse(w, breach)
 		return
@@ -609,18 +613,22 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 
 	end := time.Now().UTC()
 	ev := otlpEvent{
-		Start:      start,
-		End:        end,
-		JobID:      grant.Job,
-		Workstream: grant.Workstream(),
-		Attempt:    grant.Attempt,
-		System:     system,
-		Model:      model,
-		Billing:    billingMode,
-		Account:    account,
-		StatusCode: resp.StatusCode,
-		Usage:      parsed.usage,
-		CostUSD:    costUSD,
+		Start:       start,
+		End:         end,
+		JobID:       grant.EffectiveJob(),
+		Workstream:  grant.Workstream(),
+		Attempt:     grant.Attempt,
+		Principal:   grant.Principal,
+		DelegatedBy: grant.DelegatedBy,
+		SessionID:   grant.SessionID,
+		SessionMode: grant.EffectiveSessionMode(),
+		System:      system,
+		Model:       model,
+		Billing:     billingMode,
+		Account:     account,
+		StatusCode:  resp.StatusCode,
+		Usage:       parsed.usage,
+		CostUSD:     costUSD,
 	}
 	if quotaSnap != nil {
 		ev.WindowTokens = quotaSnap.TotalTokens
@@ -770,6 +778,12 @@ func writeBreachResponse(w http.ResponseWriter, b *Breach) {
 		"total_tokens":  b.TotalTokens,
 		"limit_tokens":  b.LimitTokens,
 	}
+	if b.Principal != "" {
+		payload["principal"] = b.Principal
+	}
+	if b.SessionID != "" {
+		payload["session_id"] = b.SessionID
+	}
 	if b.SpendUSD != nil {
 		payload["spend_usd"] = *b.SpendUSD
 	}
@@ -836,7 +850,8 @@ func (g *Gate) serveUsage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	snap := g.meter.store.snapshot(r.URL.Query().Get("job"), r.URL.Query().Get("workstream_id"))
+	q := r.URL.Query()
+	snap := g.meter.store.snapshotFiltered(q.Get("job"), q.Get("workstream_id"), q.Get("principal"), q.Get("session_id"))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(snap)

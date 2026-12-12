@@ -109,30 +109,64 @@ func LoadPricing(path string) (*PricingConfig, error) {
 }
 
 // RateFor looks up the pricing for model using exact match first, then
-// longest lower-cased prefix match, falling back to Default.
+// longest lower-cased prefix match (also normalizing Amazon Bedrock regional/
+// provider prefixes such as "us.anthropic.claude-sonnet-4-..."), falling back
+// to Default.
 func (p *PricingConfig) RateFor(model string) ModelPrice {
 	if p == nil {
 		return DefaultPricing().RateFor(model)
 	}
 	m := strings.ToLower(strings.TrimSpace(model))
-	if m != "" {
-		if r, ok := p.Models[m]; ok {
+	if r, ok := p.matchModel(m); ok {
+		return r
+	}
+	if stripped := stripBedrockModelPrefix(m); stripped != "" && stripped != m {
+		if r, ok := p.matchModel(stripped); ok {
 			return r
-		}
-		bestLen := 0
-		var best ModelPrice
-		for k, v := range p.Models {
-			lk := strings.ToLower(k)
-			if strings.HasPrefix(m, lk) && len(lk) > bestLen {
-				bestLen = len(lk)
-				best = v
-			}
-		}
-		if bestLen > 0 {
-			return best
 		}
 	}
 	return p.Default
+}
+
+func (p *PricingConfig) matchModel(m string) (ModelPrice, bool) {
+	if m == "" {
+		return ModelPrice{}, false
+	}
+	if r, ok := p.Models[m]; ok {
+		return r, true
+	}
+	bestLen := 0
+	var best ModelPrice
+	for k, v := range p.Models {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(m, lk) && len(lk) > bestLen {
+			bestLen = len(lk)
+			best = v
+		}
+	}
+	if bestLen > 0 {
+		return best, true
+	}
+	return ModelPrice{}, false
+}
+
+func stripBedrockModelPrefix(m string) string {
+	// Handle ARN inference profiles: arn:aws:bedrock:<region>:<acct>:inference-profile/<id>
+	if idx := strings.LastIndex(m, "/"); idx >= 0 && strings.HasPrefix(m, "arn:") {
+		m = m[idx+1:]
+	}
+	for _, geo := range []string{"us.", "eu.", "apac.", "global."} {
+		if rest, ok := strings.CutPrefix(m, geo); ok {
+			m = rest
+			break
+		}
+	}
+	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "mistral.", "cohere.", "deepseek.", "openai."} {
+		if rest, ok := strings.CutPrefix(m, vendor); ok {
+			return rest
+		}
+	}
+	return m
 }
 
 // EffectiveBillingMode resolves the canonical billing mode for a request:

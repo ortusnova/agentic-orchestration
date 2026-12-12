@@ -94,6 +94,9 @@ func parseResponseUsage(r io.Reader, contentType, contentEncoding string, status
 		_, _ = io.Copy(io.Discard, src)
 		return UsageTokens{}, strings.TrimSpace(string(snippet))
 	}
+	if strings.Contains(strings.ToLower(contentType), "application/vnd.amazon.eventstream") {
+		return parseEventStreamUsage(src)
+	}
 	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 		return parseSSEUsage(src), ""
 	}
@@ -176,7 +179,13 @@ type usagePayload struct {
 	PromptTokens             int64 `json:"prompt_tokens"`
 	CompletionTokens         int64 `json:"completion_tokens"`
 	TotalTokens              int64 `json:"total_tokens"`
-	PromptTokensDetails      *struct {
+	// Amazon Bedrock Converse / ConverseStream camelCase TokenUsage fields.
+	BedrockInputTokens      int64 `json:"inputTokens"`
+	BedrockOutputTokens     int64 `json:"outputTokens"`
+	BedrockTotalTokens      int64 `json:"totalTokens"`
+	BedrockCacheReadTokens  int64 `json:"cacheReadInputTokens"`
+	BedrockCacheWriteTokens int64 `json:"cacheWriteInputTokens"`
+	PromptTokensDetails     *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	InputTokensDetails *struct {
@@ -196,6 +205,9 @@ type llmJSONEnvelope struct {
 		Model string        `json:"model"`
 		Usage *usagePayload `json:"usage"`
 	} `json:"response"`
+	Metadata *struct {
+		Usage *usagePayload `json:"usage"`
+	} `json:"metadata"`
 }
 
 func mergeUsageJSON(dst *UsageTokens, payload []byte) {
@@ -222,12 +234,37 @@ func mergeUsageJSON(dst *UsageTokens, payload []byte) {
 			applyUsagePayload(dst, env.Response.Usage)
 		}
 	}
+	if env.Metadata != nil && env.Metadata.Usage != nil {
+		applyUsagePayload(dst, env.Metadata.Usage)
+	}
 	if env.Usage != nil {
 		applyUsagePayload(dst, env.Usage)
 	}
 }
 
 func applyUsagePayload(dst *UsageTokens, u *usagePayload) {
+	// Amazon Bedrock Converse / ConverseStream camelCase token fields.
+	// Bedrock reports inputTokens separately from cacheReadInputTokens and
+	// cacheWriteInputTokens, matching Anthropic's accounting without double-counting.
+	if u.BedrockInputTokens > 0 || u.BedrockOutputTokens > 0 || u.BedrockCacheReadTokens > 0 || u.BedrockCacheWriteTokens > 0 || u.BedrockTotalTokens > 0 {
+		if u.BedrockInputTokens == 0 && u.BedrockOutputTokens == 0 && u.BedrockCacheReadTokens == 0 && u.BedrockCacheWriteTokens == 0 && u.BedrockTotalTokens > dst.InputTokens {
+			dst.InputTokens = u.BedrockTotalTokens
+			return
+		}
+		if u.BedrockInputTokens > dst.InputTokens {
+			dst.InputTokens = u.BedrockInputTokens
+		}
+		if u.BedrockOutputTokens > dst.OutputTokens {
+			dst.OutputTokens = u.BedrockOutputTokens
+		}
+		if u.BedrockCacheReadTokens > dst.CacheReadTokens {
+			dst.CacheReadTokens = u.BedrockCacheReadTokens
+		}
+		if u.BedrockCacheWriteTokens > dst.CacheWriteTokens {
+			dst.CacheWriteTokens = u.BedrockCacheWriteTokens
+		}
+		return
+	}
 	// OpenAI prompt_tokens includes cached_tokens; split non-cached input vs
 	// cached read tokens so double-counting does not occur.
 	if u.PromptTokens > 0 || u.CompletionTokens > 0 {

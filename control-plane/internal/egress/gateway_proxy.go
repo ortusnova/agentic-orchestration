@@ -17,20 +17,76 @@ import (
 	"time"
 )
 
-// Gateway endpoint paths: the OpenAI-compatible API under the fixed internal
-// prefix. A worker is handed a base_url of <gate>/v1/llm, so its client asks
-// for /v1/llm/chat/completions and the gateway serves the OpenAI API's paths.
+// Gateway endpoint paths: protocol-native endpoints under the fixed internal
+// /v1/llm prefix. Clients point their OpenAI, Anthropic, or Bedrock base URLs
+// at <gate>/v1/llm so each protocol travels natively without flattening.
 const (
-	// GatewayChatPath serves POST /v1/llm/chat/completions.
+	// GatewayChatPath serves POST /v1/llm/chat/completions (openai-chat).
 	GatewayChatPath = "/v1/llm/chat/completions"
-	// GatewayResponsesPath serves POST /v1/llm/responses.
+	// GatewayResponsesPath serves POST /v1/llm/responses (openai-responses).
 	GatewayResponsesPath = "/v1/llm/responses"
-	// GatewayEmbeddingsPath serves POST /v1/llm/embeddings.
+	// GatewayEmbeddingsPath serves POST /v1/llm/embeddings (openai-chat).
 	GatewayEmbeddingsPath = "/v1/llm/embeddings"
+	// GatewayMessagesPath serves POST /v1/llm/messages (anthropic-messages).
+	GatewayMessagesPath = "/v1/llm/messages"
+	// GatewayAnthropicMessagesV1Path serves POST /v1/llm/v1/messages for
+	// Anthropic SDKs configured with ANTHROPIC_BASE_URL=<gate>/v1/llm.
+	GatewayAnthropicMessagesV1Path = "/v1/llm/v1/messages"
+	// GatewayBedrockModelPrefix serves POST /v1/llm/model/{alias}/converse and
+	// /v1/llm/model/{alias}/converse-stream (bedrock-converse).
+	GatewayBedrockModelPrefix = "/v1/llm/model/"
+	// GatewayBedrockScopedPrefix serves POST /v1/llm/bedrock/model/{alias}/converse
+	// and /v1/llm/bedrock/model/{alias}/converse-stream.
+	GatewayBedrockScopedPrefix = "/v1/llm/bedrock/model/"
 	// GatewayModelsPath is the same catalog as GatewayPath, under the
 	// prefix a worker's OpenAI client is pointed at.
 	GatewayModelsPath = "/v1/llm/models"
 )
+
+// matchGatewayInferencePath recognizes all protocol-native gateway inference
+// routes and extracts the normalized gateway path plus (for Bedrock Converse)
+// the URL-embedded model alias.
+func matchGatewayInferencePath(u *url.URL) (gatewayPath, bedrockAlias string, ok bool) {
+	if u == nil {
+		return "", "", false
+	}
+	p := u.Path
+	switch p {
+	case GatewayChatPath, GatewayResponsesPath, GatewayEmbeddingsPath:
+		return strings.TrimPrefix(p, "/v1/llm"), "", true
+	case GatewayMessagesPath, GatewayAnthropicMessagesV1Path, "/v1/llm/anthropic/messages", "/v1/llm/anthropic/v1/messages":
+		return "/messages", "", true
+	}
+	escaped := u.EscapedPath()
+	var rest string
+	switch {
+	case strings.HasPrefix(escaped, GatewayBedrockModelPrefix):
+		rest = strings.TrimPrefix(escaped, GatewayBedrockModelPrefix)
+	case strings.HasPrefix(escaped, GatewayBedrockScopedPrefix):
+		rest = strings.TrimPrefix(escaped, GatewayBedrockScopedPrefix)
+	default:
+		return "", "", false
+	}
+	var op string
+	switch {
+	case strings.HasSuffix(rest, "/converse-stream"):
+		op = "converse-stream"
+		rest = strings.TrimSuffix(rest, "/converse-stream")
+	case strings.HasSuffix(rest, "/converse"):
+		op = "converse"
+		rest = strings.TrimSuffix(rest, "/converse")
+	default:
+		return "", "", false
+	}
+	if rest == "" || strings.Contains(rest, "/") {
+		return "", "", false
+	}
+	alias, err := url.PathUnescape(rest)
+	if err != nil || strings.TrimSpace(alias) == "" || alias == "." || alias == ".." {
+		return "", "", false
+	}
+	return "/model/" + alias + "/" + op, alias, true
+}
 
 // DefaultGatewayTimeout bounds a dial to an upstream backend that declares no
 // timeout of its own; it is the budget for the upstream's response headers
@@ -133,13 +189,13 @@ func gatewaySpanName(path string) string {
 	return "gen_ai.chat"
 }
 
-// serveGateway serves one request of the OpenAI-compatible gateway: it admits
-// the caller by Pomerium's identity header and introspected job token (or, when
-// absent, an internal control-plane bearer token), maps the logical alias to
-// its ordered targets, refuses fail-closed before dialing anything, dials the
-// first healthy backend and streams its answer unbuffered, then meters it and
-// exports its telemetry.
-func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string) {
+// serveGateway serves one request of the protocol-native gateway: it admits
+// the caller by Pomerium's identity header and introspected job/session token
+// (or, when absent, an internal control-plane bearer token or verified session
+// token), maps the logical alias to its ordered targets, refuses fail-closed
+// before dialing anything, dials the first healthy protocol-compatible backend
+// and streams its answer unbuffered, then meters it and exports its telemetry.
+func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedrockAlias string) {
 	start := time.Now().UTC()
 	caller, ok := g.authenticateGateway(w, r)
 	if !ok {
@@ -154,10 +210,22 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 
 	attrs := []any{
 		slog.String("worker", worker),
-		slog.String("job", grant.Job),
+		slog.String("job", grant.EffectiveJob()),
 		slog.Uint64("attempt", grant.Attempt),
 		slog.String("workstream_id", grant.Workstream()),
 		slog.String("path", r.URL.Path),
+	}
+	if grant.Principal != "" {
+		attrs = append(attrs, slog.String("principal", grant.Principal))
+	}
+	if grant.DelegatedBy != "" {
+		attrs = append(attrs, slog.String("delegated_by", grant.DelegatedBy))
+	}
+	if grant.SessionID != "" {
+		attrs = append(attrs, slog.String("session_id", grant.SessionID))
+	}
+	if mode := grant.EffectiveSessionMode(); mode != "" {
+		attrs = append(attrs, slog.String("session_mode", mode))
 	}
 
 	var body []byte
@@ -174,27 +242,34 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 			return
 		}
 	}
-	// Fail-closed quota & runaway watchdog check BEFORE dialing nono or any
-	// local backend, over the body exactly as the worker sent it. Trusted
-	// cluster-internal control-plane services still record request counts
+	// Fail-closed quota & runaway watchdog check BEFORE dialing nono, SigV4,
+	// OAuth, or any local backend, over the body exactly as the caller sent it.
+	// Trusted cluster-internal control-plane services still record request counts
 	// without applying per-job runaway loop or budget lockouts.
 	if caller.internal {
 		g.meter.store.recordRequest(grant)
 	} else if breach := g.meter.store.checkAndTrack(grant, hashPromptRequest(r.Method, r.URL.Path, body)); breach != nil {
 		g.log.Warn("egress gateway blocked",
 			append(attrs, slog.String("stop_reason", breach.StopReason), slog.String("scope", breach.Scope))...)
-		model, _ := gatewayRequestBodyModel(body)
+		model := bedrockAlias
+		if model == "" {
+			model, _ = gatewayRequestBodyModel(body)
+		}
 		g.meter.otlp.emit(otlpEvent{
-			Start:      start,
-			End:        time.Now().UTC(),
-			SpanName:   gatewaySpanName(path),
-			JobID:      grant.Job,
-			Workstream: grant.Workstream(),
-			Attempt:    grant.Attempt,
-			Alias:      model,
-			Channel:    GatewayChannel,
-			StatusCode: http.StatusTooManyRequests,
-			StopReason: breach.StopReason,
+			Start:       start,
+			End:         time.Now().UTC(),
+			SpanName:    gatewaySpanName(path),
+			JobID:       grant.EffectiveJob(),
+			Workstream:  grant.Workstream(),
+			Attempt:     grant.Attempt,
+			Principal:   grant.Principal,
+			DelegatedBy: grant.DelegatedBy,
+			SessionID:   grant.SessionID,
+			SessionMode: grant.EffectiveSessionMode(),
+			Alias:       model,
+			Channel:     GatewayChannel,
+			StatusCode:  http.StatusTooManyRequests,
+			StopReason:  breach.StopReason,
 		})
 		writeBreachResponse(w, breach)
 		return
@@ -205,18 +280,16 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: "the request body is not a JSON object"})
 		return
 	}
-	requested, _ := fields["model"].(string)
+	requested := bedrockAlias
+	if requested == "" {
+		requested, _ = fields["model"].(string)
+	}
 	alias, target, ok := g.gatewayRefusal(w, r, requested)
 	if !ok {
 		return
 	}
 
-	kept, err := rewriteGatewayModel(body, target.Model)
-	if err != nil {
-		writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
-		return
-	}
-	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, kept, path, start)
+	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, body, path, start)
 	if out == nil {
 		return
 	}
@@ -259,28 +332,32 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path string)
 		Internal:              caller.internal,
 	})
 	ev := otlpEvent{
-		Start:      start,
-		End:        time.Now().UTC(),
-		SpanName:   gatewaySpanName(path),
-		JobID:      grant.Job,
-		Workstream: grant.Workstream(),
-		Attempt:    grant.Attempt,
-		System:     genAISystem(out.backend),
-		Model:      model,
-		Alias:      alias.Name,
-		Requested:  out.requested,
-		Served:     model,
-		Backend:    out.backend,
-		Protocol:   out.protocol,
-		AuthMode:   out.authMode,
-		Billing:    billing,
-		Account:    out.account,
-		Fallbacks:  out.fallbacks,
-		Channel:    GatewayChannel,
-		StatusCode: out.status,
-		Usage:      usage,
-		CostUSD:    costUSD,
-		Estimated:  out.estimated,
+		Start:       start,
+		End:         time.Now().UTC(),
+		SpanName:    gatewaySpanName(path),
+		JobID:       grant.EffectiveJob(),
+		Workstream:  grant.Workstream(),
+		Attempt:     grant.Attempt,
+		Principal:   grant.Principal,
+		DelegatedBy: grant.DelegatedBy,
+		SessionID:   grant.SessionID,
+		SessionMode: grant.EffectiveSessionMode(),
+		System:      genAISystem(out.backend),
+		Model:       model,
+		Alias:       alias.Name,
+		Requested:   out.requested,
+		Served:      model,
+		Backend:     out.backend,
+		Protocol:    out.protocol,
+		AuthMode:    out.authMode,
+		Billing:     billing,
+		Account:     out.account,
+		Fallbacks:   out.fallbacks,
+		Channel:     GatewayChannel,
+		StatusCode:  out.status,
+		Usage:       usage,
+		CostUSD:     costUSD,
+		Estimated:   out.estimated,
 	}
 	if quotaSnap != nil {
 		ev.WindowTokens = quotaSnap.TotalTokens
@@ -383,6 +460,9 @@ func gatewayPrepareTarget(driver OutwardDriver, be GatewayBackend, path string, 
 	if lacking := needs.Unsupported(caps); lacking != "" {
 		return body, needs, lacking
 	}
+	if checker, ok := driver.(OutwardPathChecker); ok && !checker.SupportsGatewayPath(path) {
+		return body, needs, "protocol:" + string(driver.Protocol())
+	}
 	if needs.Stream && caps.SupportsStreamOptions && !needs.StreamOptions {
 		_, body = prepareLLMRequest("", path, body)
 	}
@@ -466,7 +546,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	tried := 0
 	for _, candidate := range candidates {
 		target, be, driver := candidate.target, candidate.backend, candidate.driver
-		outURL, protocol, err := gatewayServiceTarget(be, driver, path)
+		outURL, protocol, err := gatewayServiceTarget(be, driver, path, target.Model)
 		if err != nil {
 			writeGatewayError(w, err)
 			return nil
@@ -592,9 +672,13 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		Start:        start,
 		End:          time.Now().UTC(),
 		SpanName:     gatewaySpanName(path),
-		JobID:        grant.Job,
+		JobID:        grant.EffectiveJob(),
 		Workstream:   grant.Workstream(),
 		Attempt:      grant.Attempt,
+		Principal:    grant.Principal,
+		DelegatedBy:  grant.DelegatedBy,
+		SessionID:    grant.SessionID,
+		SessionMode:  grant.EffectiveSessionMode(),
 		Alias:        alias.Name,
 		Channel:      GatewayChannel,
 		StatusCode:   status,
@@ -623,9 +707,10 @@ func (g *Gate) gatewayTargetFailed(attrs []any, alias GatewayAlias, target Gatew
 	)...)
 }
 
-// gatewayTargetURL joins the backend's base URL with the service endpoint path
-// a worker asked for, keeping the backend's own path prefix.
-func gatewayTargetURL(be GatewayBackend, path string) (*url.URL, error) {
+// gatewayTargetURLWithRawPath joins the backend's base URL with the service
+// endpoint path (and optional percent-encoded rawPath) keeping the backend's
+// own path prefix.
+func gatewayTargetURLWithRawPath(be GatewayBackend, path, rawPath string) (*url.URL, error) {
 	base, err := url.Parse(be.BaseURL)
 	if err != nil {
 		return nil, err
@@ -638,7 +723,11 @@ func gatewayTargetURL(be GatewayBackend, path string) (*url.URL, error) {
 	}
 	out := *base
 	out.Path = strings.TrimRight(base.Path, "/") + path
-	out.RawPath = ""
+	if rawPath != "" {
+		out.RawPath = strings.TrimRight(base.EscapedPath(), "/") + rawPath
+	} else {
+		out.RawPath = ""
+	}
 	return &out, nil
 }
 
@@ -712,14 +801,22 @@ func applyGatewayHeaders(out *http.Request, be GatewayBackend) {
 		}
 		out.Header.Set(k, v)
 	}
+	if be.Protocol == GatewayProtocolAnthropicMessages && out.Header.Get("Anthropic-Version") == "" {
+		out.Header.Set("Anthropic-Version", "2023-06-01")
+	}
 	if be.Auth() != GatewayTransportKindNono {
 		return
 	}
-	// The worker's own Authorization was its job token, which no upstream may
-	// see: a nono backend without a declared credential header gets the
-	// placeholder, which nono replaces with the real key.
+	// The worker's own Authorization/X-Api-Key was its job or session token,
+	// which no upstream may see: a nono backend without a declared credential
+	// header gets the protocol-appropriate placeholder, which nono replaces
+	// with the real key.
 	if !auth {
-		out.Header.Set("Authorization", "Bearer "+PlaceholderCredential)
+		if be.Protocol == GatewayProtocolAnthropicMessages {
+			out.Header.Set("X-Api-Key", PlaceholderCredential)
+		} else {
+			out.Header.Set("Authorization", "Bearer "+PlaceholderCredential)
+		}
 	}
 }
 
@@ -744,6 +841,12 @@ func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL 
 			strings.EqualFold(k, "X-Api-Key"),
 			strings.EqualFold(k, "Api-Key"),
 			strings.EqualFold(k, "X-Goog-Api-Key"),
+			strings.EqualFold(k, "X-Session-Token"),
+			strings.EqualFold(k, "X-Amz-Security-Token"),
+			strings.EqualFold(k, "X-Amz-Date"),
+			strings.EqualFold(k, "X-Amz-Content-Sha256"),
+			strings.EqualFold(k, "X-Amz-Signature"),
+			strings.EqualFold(k, "X-Amz-Credential"),
 			strings.EqualFold(k, "Cookie"),
 			strings.EqualFold(k, "X-Sortie-Job"),
 			strings.EqualFold(k, g.identityHeader),
@@ -790,13 +893,18 @@ func (g *Gate) gatewayRoundTrip(be GatewayBackend) http.RoundTripper {
 	return g.directTransport()
 }
 
-// directGateway reaches a direct backend by its own name and certificate; it
-// keeps its connections for the gate's lifetime.
+// directTransport reaches a backend by its own name and certificate; it keeps
+// its connections for the gate's lifetime and trusts both system CAs and any
+// CA configured on LLMMetering (for internal/test TLS endpoints).
 func (g *Gate) directTransport() *http.Transport {
 	g.directMu.Lock()
 	defer g.directMu.Unlock()
 	if g.directTr != nil {
 		return g.directTr
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if g.meter != nil && g.meter.rootCAs != nil {
+		tlsCfg.RootCAs = g.meter.rootCAs
 	}
 	g.directTr = &http.Transport{
 		Proxy:               nil,
@@ -804,7 +912,7 @@ func (g *Gate) directTransport() *http.Transport {
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     60 * time.Second,
 		MaxIdleConnsPerHost: 16,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:     tlsCfg,
 	}
 	return g.directTr
 }

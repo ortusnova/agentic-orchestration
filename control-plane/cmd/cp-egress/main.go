@@ -116,11 +116,20 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.Float64Var(&llm.Limits.WorkstreamMaxUSD, "llm-workstream-max-usd", 0, "hard per-workstream LLM USD ceiling (0: unlimited)")
 	fs.Float64Var(&llm.Limits.WorkstreamSoftUSD, "llm-workstream-soft-usd", 0, "soft per-workstream LLM USD warning threshold")
 	fs.Int64Var(&llm.Limits.WorkstreamMaxTokens, "llm-workstream-max-tokens", 0, "hard per-workstream LLM token ceiling (0: unlimited)")
+	fs.Float64Var(&llm.Limits.PrincipalMaxUSD, "llm-principal-max-usd", 0, "hard per-principal LLM USD ceiling (0: unlimited)")
+	fs.Float64Var(&llm.Limits.PrincipalSoftUSD, "llm-principal-soft-usd", 0, "soft per-principal LLM USD warning threshold")
+	fs.Int64Var(&llm.Limits.PrincipalMaxTokens, "llm-principal-max-tokens", 0, "hard per-principal LLM token ceiling (0: unlimited)")
+	fs.Float64Var(&llm.Limits.SessionMaxUSD, "llm-session-max-usd", 0, "hard per-session LLM USD ceiling (0: unlimited)")
+	fs.Float64Var(&llm.Limits.SessionSoftUSD, "llm-session-soft-usd", 0, "soft per-session LLM USD warning threshold")
+	fs.Int64Var(&llm.Limits.SessionMaxTokens, "llm-session-max-tokens", 0, "hard per-session LLM token ceiling (0: unlimited)")
 	fs.IntVar(&llm.Limits.MaxRequestsPerMin, "llm-max-rpm", 0, "sliding-window max LLM requests per minute per job (0: disabled)")
 	fs.IntVar(&llm.Limits.MaxIdenticalLoops, "llm-max-identical-loops", 0, "max consecutive identical LLM requests or errors per job (0: disabled)")
 	var gatewayConfig string
 	fs.StringVar(&gatewayConfig, "llm-gateway-config", "", "optional declarative JSON LLM gateway config of model aliases and backends; empty: no gateway catalog")
 	fs.StringVar(&cfg.GatewayInternalTokenFile, "llm-gateway-internal-token-file", os.Getenv("CP_LLM_GATEWAY_INTERNAL_TOKEN_FILE"), "optional dedicated bearer token file authenticating cluster-internal services on /v1/llm/* without worker identity")
+	var allowSessionTokens bool
+	fs.BoolVar(&allowSessionTokens, "allow-session-tokens", false, "opt-in: admit verified interactive session tokens on /v1/llm/* without Pomerium worker identity header; also via CP_ALLOW_SESSION_TOKENS=true")
+	fs.StringVar(&cfg.SessionIntrospectURL, "session-introspect-url", os.Getenv("CP_SESSION_INTROSPECT_URL"), "optional dedicated session-token introspection URL for interactive sandbox sessions")
 	var workclassConfig string
 	fs.StringVar(&workclassConfig, "workclass-config", "", "optional declarative JSON WorkClass deployment overlay config; empty: disabled")
 	var roMCPEnable bool
@@ -180,6 +189,11 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	if err := fs.Parse(args); err != nil {
 		return "", egress.Config{}, err
 	}
+	allowSess, err := resolveBoolOptIn(allowSessionTokens, "CP_ALLOW_SESSION_TOKENS")
+	if err != nil {
+		return "", egress.Config{}, err
+	}
+	cfg.AllowSessionTokens = allowSess
 	if lp.Nono != "" || lp.JobsFile != "" {
 		cfg.LiveProof = &lp
 	}
