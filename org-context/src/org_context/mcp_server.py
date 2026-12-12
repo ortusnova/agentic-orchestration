@@ -1292,12 +1292,18 @@ class OrgContextMCPServer:
 
         if norm_scope.startswith(SPACE_PREFIX):
             scope_space = norm_scope[len(SPACE_PREFIX) :]
-            if space_ids is not None and scope_space not in space_ids:
+            if req_space and scope_space != norm_space:
                 raise BadArgsError(
-                    f"conflicting acl_scope {norm_scope!r} and space_id"
+                    f"conflicting acl_scope {norm_scope!r} and space_id {req_space!r}"
                 )
+            if caller.acl.space_ids is not None and scope_space not in caller.acl.space_ids:
+                raise ForbiddenToolError(f"acl_scope {norm_scope!r} is outside caller authority")
             space_ids = frozenset({scope_space})
             norm_scope = ""
+        elif norm_scope and req_space:
+            raise BadArgsError(
+                f"conflicting non-space acl_scope {norm_scope!r} and space_id {req_space!r}"
+            )
 
         if req_ns:
             try:
@@ -1311,6 +1317,12 @@ class OrgContextMCPServer:
             namespaces: frozenset[str] | None = frozenset({norm_ns})
         else:
             namespaces = caller.acl.namespaces
+
+        # When the caller explicitly narrows to a non-space scope (e.g. "public" or
+        # "workstream:<id>"), omit space identity so space records do not widen results.
+        eff_principal = "" if norm_scope else caller.acl.principal
+        eff_groups = frozenset() if norm_scope else caller.acl.groups
+        eff_space_ids = None if norm_scope else space_ids
 
         # Enforce sandbox fail-closed invariants before allowing any scope filter.
         if not caller.is_operator:
@@ -1326,9 +1338,9 @@ class OrgContextMCPServer:
             return CallerACL(
                 scopes=scopes,
                 namespaces=namespaces,
-                principal=caller.acl.principal,
-                groups=caller.acl.groups,
-                space_ids=space_ids,
+                principal=eff_principal,
+                groups=eff_groups,
+                space_ids=eff_space_ids,
             )
 
         # Authenticated operators can narrow to public, operator-private, or an
@@ -1338,16 +1350,16 @@ class OrgContextMCPServer:
             return CallerACL(
                 scopes=frozenset({norm_scope}),
                 namespaces=namespaces,
-                principal=caller.acl.principal,
-                groups=caller.acl.groups,
-                space_ids=space_ids,
+                principal=eff_principal,
+                groups=eff_groups,
+                space_ids=eff_space_ids,
             )
         return CallerACL(
             scopes=caller.acl.scopes,
             namespaces=namespaces,
-            principal=caller.acl.principal,
-            groups=caller.acl.groups,
-            space_ids=space_ids,
+            principal=eff_principal,
+            groups=eff_groups,
+            space_ids=eff_space_ids,
         )
 
     def _tool_list_context_sources(

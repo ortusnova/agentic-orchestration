@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -294,11 +295,11 @@ func (p *WebDAVProvider) Materialize(
 			}
 
 			if entry.ContentLength > 0 {
-				declaredTotalBytes += entry.ContentLength
-				if declaredTotalBytes > maxBytes {
-					return nil, fmt.Errorf("%w: remote scope %q declared size %d exceeds limit %d bytes",
-						ErrWorkspaceSizeLimitExceeded, spec.CanonicalURI(), declaredTotalBytes, maxBytes)
+				if entry.ContentLength > maxBytes-declaredTotalBytes {
+					return nil, fmt.Errorf("%w: remote scope %q declared size exceeds limit %d bytes",
+						ErrWorkspaceSizeLimitExceeded, spec.CanonicalURI(), maxBytes)
 				}
+				declaredTotalBytes += entry.ContentLength
 			}
 			files = append(files, remoteFile{
 				relPath:       rel,
@@ -437,12 +438,12 @@ func (p *WebDAVProvider) Checkpoint(
 	if ws == nil || strings.TrimSpace(ws.LocalDir) == "" {
 		return nil, fmt.Errorf("%w: workspace is not materialized", ErrInvalidURI)
 	}
-	localFiles, totalLocalBytes, err := scanLocalWorkspace(ws.LocalDir)
-	if err != nil {
-		return nil, err
-	}
 
 	if ws.ReadOnly {
+		localFiles, _, err := scanLocalWorkspace(ws.LocalDir, 0, ws.Files)
+		if err != nil {
+			return nil, err
+		}
 		if err := verifyUnmodifiedReadOnly(ws.Files, localFiles); err != nil {
 			return nil, err
 		}
@@ -456,6 +457,11 @@ func (p *WebDAVProvider) Checkpoint(
 		if limErr != nil {
 			return nil, limErr
 		}
+	}
+
+	localFiles, totalLocalBytes, err := scanLocalWorkspace(ws.LocalDir, maxBytes, nil)
+	if err != nil {
+		return nil, err
 	}
 	if totalLocalBytes > maxBytes {
 		return nil, fmt.Errorf("%w: local workspace size %d exceeds limit %d bytes",
@@ -762,7 +768,7 @@ type localFileData struct {
 	sha256  string
 }
 
-func scanLocalWorkspace(rootDir string) (map[string]localFileData, int64, error) {
+func scanLocalWorkspace(rootDir string, maxBytes int64, roBaseline map[string]FileSnapshot) (map[string]localFileData, int64, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve local workspace: %w", err)
@@ -811,9 +817,49 @@ func scanLocalWorkspace(rootDir string) (map[string]localFileData, int64, error)
 		if _, confErr := ConfineLocalPath(absRoot, relPOSIX); confErr != nil {
 			return confErr
 		}
-		data, readErr := root.ReadFile(relPOSIX)
+		fi, infoErr := d.Info()
+		if infoErr != nil {
+			return fmt.Errorf("stat local workspace file %q: %w", relPOSIX, infoErr)
+		}
+		var readLimit int64
+		if roBaseline != nil {
+			base, ok := roBaseline[relPOSIX]
+			if !ok {
+				return fmt.Errorf("%w: new file %q created in read-only workspace", ErrReadOnlyWorkspace, relPOSIX)
+			}
+			if fi.Size() != base.Size {
+				return fmt.Errorf("%w: file %q modified in read-only workspace", ErrReadOnlyWorkspace, relPOSIX)
+			}
+			readLimit = base.Size
+		} else if maxBytes > 0 {
+			if fi.Size() > maxBytes-totalBytes {
+				return fmt.Errorf("%w: local workspace file %q exceeds limit %d bytes",
+					ErrWorkspaceSizeLimitExceeded, relPOSIX, maxBytes)
+			}
+			readLimit = maxBytes - totalBytes
+		}
+
+		f, openErr := root.Open(relPOSIX)
+		if openErr != nil {
+			return fmt.Errorf("open local workspace file %q: %w", relPOSIX, openErr)
+		}
+		var data []byte
+		var readErr error
+		if roBaseline != nil || maxBytes > 0 {
+			data, readErr = io.ReadAll(io.LimitReader(f, readLimit+1))
+		} else {
+			data, readErr = io.ReadAll(f)
+		}
+		_ = f.Close()
 		if readErr != nil {
 			return fmt.Errorf("read local workspace file %q: %w", relPOSIX, readErr)
+		}
+		if roBaseline != nil && int64(len(data)) != readLimit {
+			return fmt.Errorf("%w: file %q modified in read-only workspace", ErrReadOnlyWorkspace, relPOSIX)
+		}
+		if maxBytes > 0 && int64(len(data)) > readLimit {
+			return fmt.Errorf("%w: local workspace size exceeds limit %d bytes",
+				ErrWorkspaceSizeLimitExceeded, maxBytes)
 		}
 		totalBytes += int64(len(data))
 		files[relPOSIX] = localFileData{

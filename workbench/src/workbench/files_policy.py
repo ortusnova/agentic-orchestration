@@ -723,6 +723,6 @@ class FilesPolicyEngine:
         if not isinstance(data, dict):
             return None
         exp = data.get("exp")
-        if not isinstance(exp, int) or int(self._clock()) > exp:
+        if isinstance(exp, bool) or not isinstance(exp, int) or int(self._clock()) > exp:
             return None
         return data

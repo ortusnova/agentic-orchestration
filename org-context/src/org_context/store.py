@@ -16,11 +16,14 @@ from typing import Any, Protocol, runtime_checkable
 import psycopg
 
 from .acl import (
+    DEFAULT_NAMESPACE,
     ACLError,
     CallerACL,
     require_caller_acl,
+    space_scope,
     validate_acl_scope,
     validate_namespace,
+    validate_space_id,
     validate_space_metadata,
 )
 from .migrations import (
@@ -395,6 +398,16 @@ class ContextStore(Protocol):
     ) -> list[ContextDocument]: ...
 
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool: ...
+
+    def sync_space_acl(
+        self,
+        *,
+        source_id: str,
+        space_id: str,
+        owner_principal: str = "",
+        allowed_groups: Sequence[str] = (),
+        namespace: str = DEFAULT_NAMESPACE,
+    ) -> int: ...
 
     def upsert_chunks(
         self,
@@ -869,6 +882,92 @@ class PostgresContextStore:
                 self._rollback_quietly(conn)
                 raise
         return deleted
+
+    def sync_space_acl(
+        self,
+        *,
+        source_id: str,
+        space_id: str,
+        owner_principal: str = "",
+        allowed_groups: Sequence[str] = (),
+        namespace: str = DEFAULT_NAMESPACE,
+    ) -> int:
+        norm_ns = validate_namespace(namespace)
+        norm_space = validate_space_id(space_id)
+        acl_scope = space_scope(norm_space)
+        norm_space, norm_owner, norm_groups = validate_space_metadata(
+            acl_scope=acl_scope,
+            space_id=norm_space,
+            owner_principal=owner_principal,
+            allowed_groups=allowed_groups,
+        )
+        groups_list = list(norm_groups)
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE context_documents
+                        SET owner_principal = %s,
+                            allowed_groups = %s::text[],
+                            namespace = %s,
+                            updated_at = NOW()
+                        WHERE source_id = %s
+                          AND space_id = %s
+                          AND acl_scope = %s
+                          AND (
+                              owner_principal <> %s
+                              OR allowed_groups <> %s::text[]
+                              OR namespace <> %s
+                          )
+                        """,
+                        (
+                            norm_owner,
+                            groups_list,
+                            norm_ns,
+                            source_id,
+                            norm_space,
+                            acl_scope,
+                            norm_owner,
+                            groups_list,
+                            norm_ns,
+                        ),
+                    )
+                    updated_docs = cur.rowcount
+                    cur.execute(
+                        """
+                        UPDATE context_chunks
+                        SET owner_principal = %s,
+                            allowed_groups = %s::text[],
+                            namespace = %s,
+                            updated_at = NOW()
+                        WHERE source_id = %s
+                          AND space_id = %s
+                          AND acl_scope = %s
+                          AND (
+                              owner_principal <> %s
+                              OR allowed_groups <> %s::text[]
+                              OR namespace <> %s
+                          )
+                        """,
+                        (
+                            norm_owner,
+                            groups_list,
+                            norm_ns,
+                            source_id,
+                            norm_space,
+                            acl_scope,
+                            norm_owner,
+                            groups_list,
+                            norm_ns,
+                        ),
+                    )
+                conn.commit()
+            except Exception:
+                self._rollback_quietly(conn)
+                raise
+        return int(updated_docs)
 
     def upsert_chunks(
         self,
@@ -1589,6 +1688,90 @@ class SQLiteContextStore:
             deleted = cur.rowcount > 0
             conn.commit()
         return deleted
+
+    def sync_space_acl(
+        self,
+        *,
+        source_id: str,
+        space_id: str,
+        owner_principal: str = "",
+        allowed_groups: Sequence[str] = (),
+        namespace: str = DEFAULT_NAMESPACE,
+    ) -> int:
+        norm_ns = validate_namespace(namespace)
+        norm_space = validate_space_id(space_id)
+        acl_scope = space_scope(norm_space)
+        norm_space, norm_owner, norm_groups = validate_space_metadata(
+            acl_scope=acl_scope,
+            space_id=norm_space,
+            owner_principal=owner_principal,
+            allowed_groups=allowed_groups,
+        )
+        groups_json = json.dumps(list(norm_groups))
+        now = _utc_now_iso()
+        with self._lock:
+            conn = self._require_conn()
+            cur = conn.execute(
+                """
+                UPDATE context_documents
+                SET owner_principal = ?,
+                    allowed_groups = ?,
+                    namespace = ?,
+                    updated_at = ?
+                WHERE source_id = ?
+                  AND space_id = ?
+                  AND acl_scope = ?
+                  AND (
+                      owner_principal <> ?
+                      OR allowed_groups <> ?
+                      OR namespace <> ?
+                  )
+                """,
+                (
+                    norm_owner,
+                    groups_json,
+                    norm_ns,
+                    now,
+                    source_id,
+                    norm_space,
+                    acl_scope,
+                    norm_owner,
+                    groups_json,
+                    norm_ns,
+                ),
+            )
+            updated_docs = cur.rowcount
+            conn.execute(
+                """
+                UPDATE context_chunks
+                SET owner_principal = ?,
+                    allowed_groups = ?,
+                    namespace = ?,
+                    updated_at = ?
+                WHERE source_id = ?
+                  AND space_id = ?
+                  AND acl_scope = ?
+                  AND (
+                      owner_principal <> ?
+                      OR allowed_groups <> ?
+                      OR namespace <> ?
+                  )
+                """,
+                (
+                    norm_owner,
+                    groups_json,
+                    norm_ns,
+                    now,
+                    source_id,
+                    norm_space,
+                    acl_scope,
+                    norm_owner,
+                    groups_json,
+                    norm_ns,
+                ),
+            )
+            conn.commit()
+        return int(updated_docs)
 
     def upsert_chunks(
         self,

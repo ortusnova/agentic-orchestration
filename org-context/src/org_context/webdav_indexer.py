@@ -691,8 +691,17 @@ class WebDAVSpaceIndexer:
             )
         )
 
-        # Fetch existing docs for this source (by querying under current ACL plus any
-        # prior owner/group metadata we can read, or via list_documents).
+        # Propagate any space ACL changes atomically across all existing documents
+        # and chunks before listing/pruning so revoked groups/owners immediately lose
+        # access and deleted files never remain orphaned under stale ACLs.
+        stats.documents_acl_updated = self._store.sync_space_acl(
+            source_id=space.source_id,
+            space_id=space.space_id,
+            owner_principal=space.owner_principal,
+            allowed_groups=space.allowed_groups,
+            namespace=space.namespace,
+        )
+
         admin_acl = space.admin_acl()
         existing_docs = {
             doc.external_id: doc

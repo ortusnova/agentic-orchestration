@@ -18,6 +18,7 @@ from org_context import (
     ACLError,
     AuthenticatorConfig,
     CallerACL,
+    ChunkInput,
     ContextDocument,
     ContextSource,
     HashEmbedder,
@@ -563,18 +564,65 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
             assert st_ci == 200
             assert payload_ci["hits"] == []
 
-            # 8. Group revocation: removing "engineering" from team-eng revokes alice's access.
+            # 8. Group revocation + simultaneous file deletion:
+            # removing "engineering" from team-eng and deleting a doc must revoke
+            # access immediately, prune the deleted doc, and avoid re-downloading
+            # unchanged docs.
+            dav.seed(
+                "/dav/spaces/team-eng/ephemeral.md",
+                "# Ephemeral\n\nProject nebula temporary engineering memo.",
+            )
+            indexer.index_space(spaces[2])
+            dav.delete("/dav/spaces/team-eng/ephemeral.md")
+            dav.reset_requests()
             revoked_team = WebDAVSpaceConfig(
                 space_id="team-eng",
                 webdav_url=f"{dav.base_url}/dav/spaces/team-eng",
                 allowed_groups=("eng-leads",),
             )
-            indexer.index_space(revoked_team)
+            rev_stats = indexer.index_space(revoked_team)
+            assert rev_stats.documents_acl_updated == 2
+            assert rev_stats.documents_deleted == 1
+            assert rev_stats.documents_skipped == 1
+            assert not any(method == "GET" for method, _ in dav.requests)
             st_after, payload_after = _rpc_call(
                 mcp, alice_headers, "search_org_context", {"query": "nebula", "limit": 20}
             )
             assert st_after == 200
             assert {h["space_id"] for h in payload_after["hits"]} == {"alice"}
+
+            # 9. Explicit non-space scope narrowing excludes Space records, and
+            # conflicting non-space acl_scope + space_id is rejected fail-closed.
+            searcher.index_document_chunks(
+                "org-docs::nebula.md",
+                [
+                    ChunkInput(
+                        id="org-docs::nebula.md::chunk-0",
+                        chunk_index=0,
+                        content="Project nebula public company architecture handbook.",
+                    )
+                ],
+            )
+            st_pub, payload_pub = _rpc_call(
+                mcp,
+                alice_headers,
+                "search_org_context",
+                {"query": "nebula", "acl_scope": "public", "limit": 20},
+            )
+            assert st_pub == 200
+            assert len(payload_pub["hits"]) == 1
+            assert payload_pub["hits"][0]["space_id"] == ""
+            assert payload_pub["hits"][0]["acl_scope"] == "public"
+
+            st_conflict, payload_conflict = _rpc_call(
+                mcp,
+                alice_headers,
+                "search_org_context",
+                {"query": "nebula", "acl_scope": "public", "space_id": "alice"},
+            )
+            assert st_conflict == 200
+            assert payload_conflict["error"]["code"] == -32602
+            assert "conflicting" in payload_conflict["error"]["message"]
     finally:
         dav.close()
 

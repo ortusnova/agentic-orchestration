@@ -227,7 +227,7 @@ class CallerACL:
             return True
         if self.space_ids is not None:
             return not self.space_ids or not self.has_space_identity
-        return not self.scopes and not self.has_space_identity
+        return not self.sorted_scopes() and not self.has_space_identity
 
     def sorted_scopes(self) -> tuple[str, ...]:
         """Return validated non-space scopes in deterministic sorted order."""
