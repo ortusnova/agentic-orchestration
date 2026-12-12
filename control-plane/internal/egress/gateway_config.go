@@ -49,6 +49,13 @@ const (
 	// GatewayTransportKindDirect is cp-egress's own dial to an internal
 	// endpoint with no credential of the gate's.
 	GatewayTransportKindDirect GatewayTransportKind = GatewayTransportKind(GatewayTransportDirect)
+	// GatewayTransportKindAWSSigV4 signs upstream requests (such as Amazon
+	// Bedrock Converse) with Go-stdlib AWS Signature Version 4 using IAM/STS
+	// credentials managed strictly inside cp-egress.
+	GatewayTransportKindAWSSigV4 GatewayTransportKind = "aws-sigv4"
+	// GatewayTransportKindOAuthRefresh injects OAuth 2.0 access tokens backed
+	// by OpenBao KV with automatic refresh-token rotation inside cp-egress.
+	GatewayTransportKindOAuthRefresh GatewayTransportKind = "oauth-refresh"
 	// GatewayTransportKindNonoOAuth is nono holding and refreshing an OAuth
 	// credential; cp-egress never sees the refresh token.
 	GatewayTransportKindNonoOAuth GatewayTransportKind = "nono-oauth"
@@ -110,6 +117,10 @@ type GatewayBackend struct {
 	// declared internal network may use one: a nono-transport backend is
 	// external and must be https.
 	AllowHTTP bool
+	// SigV4 configures AWS SigV4 request signing when TransportKind is aws-sigv4.
+	SigV4 *GatewaySigV4Config
+	// OAuth configures OpenBao-backed OAuth token refresh when TransportKind is oauth-refresh.
+	OAuth *GatewayOAuthConfig
 }
 
 // Auth returns the backend's auth/transport kind: how its request reaches it,
@@ -150,19 +161,21 @@ type GatewayAlias struct {
 }
 
 type gatewayBackendFileEntry struct {
-	BaseURL               string               `json:"base_url"`
-	Protocol              string               `json:"protocol"`
-	Transport             string               `json:"transport"`
-	Auth                  string               `json:"auth"`
-	BillingMode           string               `json:"billing_mode"`
-	SubscriptionWindow    string               `json:"subscription_window"`
-	EstimatedWindowTokens int64                `json:"estimated_window_tokens"`
-	Account               string               `json:"account"`
-	Capabilities          declaresCapabilities `json:"capabilities"`
-	UpstreamHost          string               `json:"upstream_host"`
-	Headers               map[string]string    `json:"headers"`
-	Timeout               string               `json:"timeout"`
-	AllowHTTP             bool                 `json:"allow_http"`
+	BaseURL               string                 `json:"base_url"`
+	Protocol              string                 `json:"protocol"`
+	Transport             string                 `json:"transport"`
+	Auth                  string                 `json:"auth"`
+	BillingMode           string                 `json:"billing_mode"`
+	SubscriptionWindow    string                 `json:"subscription_window"`
+	EstimatedWindowTokens int64                  `json:"estimated_window_tokens"`
+	Account               string                 `json:"account"`
+	Capabilities          declaresCapabilities   `json:"capabilities"`
+	UpstreamHost          string                 `json:"upstream_host"`
+	Headers               map[string]string      `json:"headers"`
+	Timeout               string                 `json:"timeout"`
+	AllowHTTP             bool                   `json:"allow_http"`
+	SigV4                 *gatewaySigV4FileEntry `json:"sigv4,omitempty"`
+	OAuth                 *gatewayOAuthFileEntry `json:"oauth,omitempty"`
 }
 
 // gatewayConfigFile is the declarative JSON shape of a gateway configuration.
@@ -393,6 +406,7 @@ func protocolKinds() []GatewayProtocol {
 	out := []GatewayProtocol{
 		GatewayProtocolACPBridge,
 		GatewayProtocolAnthropicMessages,
+		GatewayProtocolBedrockConverse,
 		GatewayProtocolGeminiGenerate,
 		GatewayProtocolOpenAIChat,
 		GatewayProtocolOpenAIResponses,
@@ -405,9 +419,11 @@ func protocolKinds() []GatewayProtocol {
 func transportKinds() []GatewayTransportKind {
 	out := []GatewayTransportKind{
 		GatewayTransportKindACPEndpoint,
+		GatewayTransportKindAWSSigV4,
 		GatewayTransportKindDirect,
 		GatewayTransportKindNono,
 		GatewayTransportKindNonoOAuth,
+		GatewayTransportKindOAuthRefresh,
 	}
 	slices.Sort(out)
 	return out
@@ -662,7 +678,164 @@ func validateGatewayBackend(name string, entry gatewayBackendFileEntry, protocol
 		}
 		be.Timeout = d
 	}
+	if entry.SigV4 != nil && be.TransportKind != GatewayTransportKindAWSSigV4 {
+		return be, fmt.Errorf("llm gateway config: backend %q declares sigv4 config with transport %q (want %q)", name, be.TransportKind, GatewayTransportKindAWSSigV4)
+	}
+	if be.TransportKind == GatewayTransportKindAWSSigV4 {
+		sigCfg, err := validateGatewaySigV4Config(name, be.BaseURL, entry.SigV4)
+		if err != nil {
+			return be, err
+		}
+		be.SigV4 = sigCfg
+	}
+	if entry.OAuth != nil && be.TransportKind != GatewayTransportKindOAuthRefresh {
+		return be, fmt.Errorf("llm gateway config: backend %q declares oauth config with transport %q (want %q)", name, be.TransportKind, GatewayTransportKindOAuthRefresh)
+	}
+	if be.TransportKind == GatewayTransportKindOAuthRefresh {
+		oauthCfg, err := validateGatewayOAuthConfig(name, entry.OAuth)
+		if err != nil {
+			return be, err
+		}
+		be.OAuth = oauthCfg
+	}
 	return be, nil
+}
+
+func validateGatewaySigV4Config(name, baseURL string, entry *gatewaySigV4FileEntry) (*GatewaySigV4Config, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("llm gateway config: backend %q with transport %q requires a sigv4 configuration block", name, GatewayTransportKindAWSSigV4)
+	}
+	region := strings.TrimSpace(entry.Region)
+	if region == "" {
+		region = inferAWSRegionFromBaseURL(baseURL)
+	}
+	if region == "" {
+		return nil, fmt.Errorf("llm gateway config: backend %q sigv4.region is required when region cannot be inferred from base_url", name)
+	}
+	service := strings.TrimSpace(entry.Service)
+	if service == "" {
+		service = DefaultSigV4Service
+	}
+	cfg := &GatewaySigV4Config{
+		Region:               region,
+		Service:              service,
+		CredentialsFile:      strings.TrimSpace(entry.CredentialsFile),
+		OpenBaoAddr:          strings.TrimRight(strings.TrimSpace(entry.OpenBaoAddr), "/"),
+		OpenBaoTokenFile:     strings.TrimSpace(entry.OpenBaoTokenFile),
+		OpenBaoPath:          strings.TrimSpace(entry.OpenBaoPath),
+		OpenBaoNamespace:     strings.TrimSpace(entry.OpenBaoNamespace),
+		OpenBaoCAFile:        strings.TrimSpace(entry.OpenBaoCAFile),
+		AllowHTTPOpenBao:     entry.AllowHTTPOpenBao,
+		RoleARN:              strings.TrimSpace(entry.RoleARN),
+		WebIdentityTokenFile: strings.TrimSpace(entry.WebIdentityTokenFile),
+		RoleSessionName:      strings.TrimSpace(entry.RoleSessionName),
+		STSEndpoint:          strings.TrimSpace(entry.STSEndpoint),
+		AllowHTTPSTS:         entry.AllowHTTPSTS,
+		UseEnv:               entry.UseEnv,
+	}
+	if cfg.OpenBaoAddr != "" {
+		if err := validateEndpointURL("openbao_addr", cfg.OpenBaoAddr, cfg.AllowHTTPOpenBao); err != nil {
+			return nil, fmt.Errorf("llm gateway config: backend %q sigv4: %w", name, err)
+		}
+		if cfg.OpenBaoTokenFile == "" || cfg.OpenBaoPath == "" {
+			return nil, fmt.Errorf("llm gateway config: backend %q sigv4 openbao requires openbao_token_file and openbao_path", name)
+		}
+	}
+	if cfg.STSEndpoint != "" {
+		if err := validateEndpointURL("sts_endpoint", cfg.STSEndpoint, cfg.AllowHTTPSTS); err != nil {
+			return nil, fmt.Errorf("llm gateway config: backend %q sigv4: %w", name, err)
+		}
+	}
+	if (cfg.RoleARN != "") != (cfg.WebIdentityTokenFile != "") {
+		return nil, fmt.Errorf("llm gateway config: backend %q sigv4 requires both role_arn and web_identity_token_file", name)
+	}
+	sources := 0
+	if cfg.CredentialsFile != "" {
+		sources++
+	}
+	if cfg.OpenBaoAddr != "" {
+		sources++
+	}
+	if cfg.RoleARN != "" {
+		sources++
+	}
+	if cfg.UseEnv {
+		sources++
+	}
+	if sources == 0 {
+		return nil, fmt.Errorf("llm gateway config: backend %q sigv4 must declare a credential source (credentials_file, openbao_addr, role_arn+web_identity_token_file, or use_env)", name)
+	}
+	if raw := strings.TrimSpace(entry.RefreshLeeway); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("llm gateway config: backend %q sigv4.refresh_leeway %q is not a non-negative duration", name, raw)
+		}
+		cfg.RefreshLeeway = d
+	}
+	return cfg, nil
+}
+
+func validateGatewayOAuthConfig(name string, entry *gatewayOAuthFileEntry) (*GatewayOAuthConfig, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("llm gateway config: backend %q with transport %q requires an oauth configuration block", name, GatewayTransportKindOAuthRefresh)
+	}
+	cfg := &GatewayOAuthConfig{
+		OpenBaoAddr:       strings.TrimRight(strings.TrimSpace(entry.OpenBaoAddr), "/"),
+		OpenBaoTokenFile:  strings.TrimSpace(entry.OpenBaoTokenFile),
+		OpenBaoSecretPath: strings.TrimSpace(entry.OpenBaoSecretPath),
+		OpenBaoNamespace:  strings.TrimSpace(entry.OpenBaoNamespace),
+		OpenBaoCAFile:     strings.TrimSpace(entry.OpenBaoCAFile),
+		AllowHTTPOpenBao:  entry.AllowHTTPOpenBao,
+		TokenURL:          strings.TrimSpace(entry.TokenURL),
+		AllowHTTPTokenURL: entry.AllowHTTPTokenURL,
+		ClientID:          strings.TrimSpace(entry.ClientID),
+		HeaderName:        strings.TrimSpace(entry.HeaderName),
+		HeaderPrefix:      entry.HeaderPrefix,
+	}
+	if cfg.OpenBaoAddr == "" || cfg.OpenBaoTokenFile == "" || cfg.OpenBaoSecretPath == "" {
+		return nil, fmt.Errorf("llm gateway config: backend %q oauth requires openbao_addr, openbao_token_file, and openbao_secret_path", name)
+	}
+	if err := validateEndpointURL("openbao_addr", cfg.OpenBaoAddr, cfg.AllowHTTPOpenBao); err != nil {
+		return nil, fmt.Errorf("llm gateway config: backend %q oauth: %w", name, err)
+	}
+	if cfg.TokenURL != "" {
+		if err := validateOAuthTokenURL(cfg.TokenURL, cfg.AllowHTTPTokenURL); err != nil {
+			return nil, fmt.Errorf("llm gateway config: backend %q %w", name, err)
+		}
+	}
+	for _, s := range entry.Scopes {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			cfg.Scopes = append(cfg.Scopes, trimmed)
+		}
+	}
+	if cfg.HeaderName != "" {
+		if !validHeaderName(cfg.HeaderName) {
+			return nil, fmt.Errorf("llm gateway config: backend %q oauth.header_name %q is not a valid HTTP header name", name, cfg.HeaderName)
+		}
+		cfg.HeaderName = http.CanonicalHeaderKey(cfg.HeaderName)
+	}
+	if strings.ContainsAny(cfg.HeaderPrefix, "\r\n") {
+		return nil, fmt.Errorf("llm gateway config: backend %q oauth.header_prefix carries a line break", name)
+	}
+	if raw := strings.TrimSpace(entry.RefreshLeeway); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("llm gateway config: backend %q oauth.refresh_leeway %q is not a non-negative duration", name, raw)
+		}
+		cfg.RefreshLeeway = d
+	}
+	return cfg, nil
+}
+
+func validateEndpointURL(field, raw string, allowHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s %q is not an http(s) URL without user information, query or fragment", field, raw)
+	}
+	if u.Scheme == "http" && !allowHTTP {
+		return fmt.Errorf("%s %q is plain http: set allow_http_%s to allow plain http", field, raw, strings.TrimSuffix(field, "_addr"))
+	}
+	return nil
 }
 
 // Lookup returns the declared backend named name.

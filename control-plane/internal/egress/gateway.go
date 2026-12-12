@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -55,10 +56,32 @@ func (g *Gate) matchesInternalGatewayToken(token string) bool {
 	return matched
 }
 
+// extractGatewayToken pulls a caller's job or session token from standard
+// HTTP auth headers (Authorization Bearer, Proxy-Authorization, X-Session-Token,
+// or Anthropic SDK's X-Api-Key). Real provider keys never enter cp-egress from
+// clients; these headers only carry short-lived Sortie/session tokens.
+func extractGatewayToken(r *http.Request) string {
+	if t := strings.TrimSpace(r.Header.Get("X-Session-Token")); t != "" {
+		return t
+	}
+	if t := bearer(r.Header.Get("Authorization")); t != "" {
+		return t
+	}
+	if t := proxyToken(r); t != "" {
+		return t
+	}
+	if t := strings.TrimSpace(r.Header.Get("X-Api-Key")); t != "" {
+		return t
+	}
+	return ""
+}
+
 // authenticateGateway verifies Pomerium's worker identity header and a live
-// Sortie job token admitting the llm or egress flow before serving any /v1/llm/* route,
-// or (strictly when the worker identity header is absent) an internal control-plane
-// bearer token for cluster-internal services such as org-context.
+// Sortie job/session token admitting the llm, session, or egress flow before
+// serving any /v1/llm/* route, or (strictly when the worker identity header is
+// absent) an internal control-plane bearer token or verified interactive
+// session token (when AllowSessionTokens, SessionIntrospectURL, or
+// X-Session-Token is present).
 func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gatewayCaller, bool) {
 	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
 	if worker == "" {
@@ -72,6 +95,30 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 				}, true
 			}
 		}
+		if g.cfg.AllowSessionTokens || g.sessionIntrospect != nil || strings.TrimSpace(r.Header.Get("X-Session-Token")) != "" {
+			if token := extractGatewayToken(r); token != "" {
+				grant, ok, err := g.admitSession(r.Context(), token)
+				if err != nil {
+					unavailable(w)
+					return gatewayCaller{}, false
+				}
+				if ok {
+					if grant.Job == "" {
+						grant.Job = grant.SessionID
+					}
+					return gatewayCaller{worker: "session:" + grant.SessionID, grant: grant}, true
+				}
+				g.log.Info("egress gateway refused",
+					slog.String("path", r.URL.Path),
+					slog.String("reason", "no live session token"))
+				writeGatewayError(w, &GatewayError{
+					Status:  http.StatusUnauthorized,
+					Type:    "invalid_request_error",
+					Message: "the session token is invalid or does not carry a verified principal and session_id",
+				})
+				return gatewayCaller{}, false
+			}
+		}
 		writeGatewayError(w, &GatewayError{
 			Status:  http.StatusUnauthorized,
 			Type:    "invalid_request_error",
@@ -79,14 +126,18 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 		})
 		return gatewayCaller{}, false
 	}
-	token := bearer(r.Header.Get("Authorization"))
-	if token == "" {
-		token = proxyToken(r)
-	}
+	token := extractGatewayToken(r)
 	grant, ok, err := g.admitGateway(r.Context(), token)
 	if err != nil {
 		unavailable(w)
 		return gatewayCaller{}, false
+	}
+	if !ok && g.sessionIntrospect != nil && token != "" {
+		grant, ok, err = g.admitSession(r.Context(), token)
+		if err != nil {
+			unavailable(w)
+			return gatewayCaller{}, false
+		}
 	}
 	if !ok {
 		g.log.Info("egress gateway refused",
@@ -99,6 +150,9 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 			Message: "the job token does not admit the llm or egress flow",
 		})
 		return gatewayCaller{}, false
+	}
+	if grant.Job == "" && grant.SessionID != "" {
+		grant.Job = grant.SessionID
 	}
 	return gatewayCaller{worker: worker, grant: grant}, true
 }
@@ -172,10 +226,13 @@ func (g *Gate) gatewayRefusal(w http.ResponseWriter, r *http.Request, model stri
 
 // rewriteGatewayModel rewrites a gateway request body's model to the upstream
 // model ID the alias's target declares, leaving every other field (stream,
-// messages, stream_options, ...) as it was. It never invents a field.
+// messages, stream_options, system, thinking, cache_control, ...) as it was
+// while preserving numeric precision via json.Number. It never invents a field.
 func rewriteGatewayModel(body []byte, upstreamModel string) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	if err := dec.Decode(&obj); err != nil || obj == nil {
 		return nil, fmt.Errorf("the gateway request body is not a JSON object: %w", err)
 	}
 	obj["model"] = upstreamModel

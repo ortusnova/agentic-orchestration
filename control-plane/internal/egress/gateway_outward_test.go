@@ -19,11 +19,10 @@ func assertConfigPrefix(t *testing.T, err error) {
 
 // TestGatewayConfigUnregisteredProtocolFailsClosed proves a backend declaring a
 // first-class protocol kind no driver implements fails closed at startup with a
-// descriptive error that names the backend and the kind: an isolated acp-bridge,
-// anthropic-messages or gemini-generate backend cannot be served until its
-// driver is registered.
+// descriptive error that names the backend and the kind: an isolated acp-bridge
+// or gemini-generate backend cannot be served until its driver is registered.
 func TestGatewayConfigUnregisteredProtocolFailsClosed(t *testing.T) {
-	for _, protocol := range []string{"acp-bridge", "anthropic-messages", "gemini-generate"} {
+	for _, protocol := range []string{"acp-bridge", "gemini-generate"} {
 		t.Run(protocol, func(t *testing.T) {
 			raw := `{
 			  "backends": {
@@ -34,7 +33,7 @@ func TestGatewayConfigUnregisteredProtocolFailsClosed(t *testing.T) {
 			}`
 			_, err := ParseLLMGatewayConfig([]byte(raw))
 			assertConfigPrefix(t, err)
-			for _, want := range []string{`backend "isolated"`, `protocol "` + protocol + `"`, "no registered protocol driver", `"openai-chat"`, `"openai-responses"`} {
+			for _, want := range []string{`backend "isolated"`, `protocol "` + protocol + `"`, "no registered protocol driver", `"anthropic-messages"`, `"bedrock-converse"`, `"openai-chat"`, `"openai-responses"`} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error = %q, want it to contain %q", err, want)
 				}
@@ -68,7 +67,7 @@ func TestGatewayConfigUnknownKindsFailClosed(t *testing.T) {
 	}
 	// A grammar-level refuse names what it accepts.
 	_, err := ParseLLMGatewayConfig([]byte(`{"backends": {"b": {"base_url": "https://b.example", "protocol": "soap"}}, "aliases": {"a": [{"backend": "b", "model": "m"}]}}`))
-	for _, want := range []string{`"openai-chat"`, `"openai-responses"`, `"anthropic-messages"`, `"gemini-generate"`, `"acp-bridge"`} {
+	for _, want := range []string{`"openai-chat"`, `"openai-responses"`, `"anthropic-messages"`, `"bedrock-converse"`, `"gemini-generate"`, `"acp-bridge"`} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("protocol refusal = %q, want it to list %s", err, want)
 		}

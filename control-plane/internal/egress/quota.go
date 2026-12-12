@@ -36,7 +36,8 @@ const (
 	DefaultAccountLabel = "default"
 )
 
-// QuotaLimits configures per-job/workstream ceilings and runaway detection.
+// QuotaLimits configures per-job, per-workstream, per-principal, and
+// per-session ceilings and runaway detection.
 type QuotaLimits struct {
 	JobMaxUSD           float64       `json:"job_max_usd"`
 	JobSoftUSD          float64       `json:"job_soft_usd"`
@@ -44,18 +45,29 @@ type QuotaLimits struct {
 	WorkstreamMaxUSD    float64       `json:"workstream_max_usd"`
 	WorkstreamSoftUSD   float64       `json:"workstream_soft_usd"`
 	WorkstreamMaxTokens int64         `json:"workstream_max_tokens"`
+	PrincipalMaxUSD     float64       `json:"principal_max_usd,omitempty"`
+	PrincipalSoftUSD    float64       `json:"principal_soft_usd,omitempty"`
+	PrincipalMaxTokens  int64         `json:"principal_max_tokens,omitempty"`
+	SessionMaxUSD       float64       `json:"session_max_usd,omitempty"`
+	SessionSoftUSD      float64       `json:"session_soft_usd,omitempty"`
+	SessionMaxTokens    int64         `json:"session_max_tokens,omitempty"`
 	MaxRequestsPerMin   int           `json:"max_requests_per_min"`
 	MaxIdenticalLoops   int           `json:"max_identical_loops"`
 	Window              time.Duration `json:"-"`
 }
 
 // SubjectUsage records cumulative usage, overrides, and stop status for one
-// job or one workstream. CostUSD is non-nil only when API-billed usage has
-// been recorded; subscription and local providers omit/null CostUSD.
+// job, workstream, principal, or session. CostUSD is non-nil only when
+// API-billed usage has been recorded; subscription and local providers
+// omit/null CostUSD.
 type SubjectUsage struct {
 	ID               string             `json:"id"`
-	Scope            string             `json:"scope"` // "job" or "workstream"
+	Scope            string             `json:"scope"` // "job", "workstream", "principal", or "session"
 	WorkstreamID     string             `json:"workstream_id,omitempty"`
+	Principal        string             `json:"principal,omitempty"`
+	DelegatedBy      string             `json:"delegated_by,omitempty"`
+	SessionID        string             `json:"session_id,omitempty"`
+	SessionMode      string             `json:"session_mode,omitempty"`
 	BillingMode      GatewayBillingMode `json:"billing_mode,omitempty"`
 	InputTokens      int64              `json:"input_tokens"`
 	OutputTokens     int64              `json:"output_tokens"`
@@ -66,6 +78,8 @@ type SubjectUsage struct {
 	Requests         int64              `json:"requests"`
 	LimitUSD         float64            `json:"limit_usd"`
 	LimitTokens      int64              `json:"limit_tokens"`
+	GrantLimitUSD    float64            `json:"grant_limit_usd,omitempty"`
+	GrantLimitTokens int64              `json:"grant_limit_tokens,omitempty"`
 	OverrideUSD      float64            `json:"override_usd"`
 	OverrideTokens   int64              `json:"override_tokens"`
 	SoftWarned       bool               `json:"soft_warned"`
@@ -323,6 +337,8 @@ type OverrideRecord struct {
 type BudgetOverrideRequest struct {
 	Job          string  `json:"job,omitempty"`
 	WorkstreamID string  `json:"workstream_id,omitempty"`
+	Principal    string  `json:"principal,omitempty"`
+	SessionID    string  `json:"session_id,omitempty"`
 	AddUSD       float64 `json:"add_usd,omitempty"`
 	AddTokens    int64   `json:"add_tokens,omitempty"`
 	ResetRunaway bool    `json:"reset_runaway,omitempty"`
@@ -336,19 +352,23 @@ type UsageSnapshot struct {
 	Defaults            QuotaLimits                        `json:"defaults"`
 	Jobs                map[string]SubjectUsage            `json:"jobs"`
 	Workstreams         map[string]SubjectUsage            `json:"workstreams"`
+	Principals          map[string]SubjectUsage            `json:"principals,omitempty"`
+	Sessions            map[string]SubjectUsage            `json:"sessions,omitempty"`
 	Overrides           []OverrideRecord                   `json:"overrides"`
 	BillingModes        map[string]BillingModeUsageSummary `json:"billing_modes"`
 	SubscriptionWindows []SubscriptionWindowUsage          `json:"subscription_windows,omitempty"`
 	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
-// Breach describes why an LLM request was refused fail-closed before dialing nono.
+// Breach describes why an LLM request was refused fail-closed before dialing upstream.
 type Breach struct {
 	StopReason   string   `json:"stop_reason"`
 	Scope        string   `json:"scope"`
 	SubjectID    string   `json:"subject_id"`
 	Job          string   `json:"job"`
 	WorkstreamID string   `json:"workstream_id"`
+	Principal    string   `json:"principal,omitempty"`
+	SessionID    string   `json:"session_id,omitempty"`
 	SpendUSD     *float64 `json:"spend_usd,omitempty"`
 	LimitUSD     float64  `json:"limit_usd"`
 	TotalTokens  int64    `json:"total_tokens"`
@@ -368,6 +388,8 @@ type persistedQuotaState struct {
 	Version             int                                 `json:"version"`
 	Jobs                map[string]*SubjectUsage            `json:"jobs"`
 	Workstreams         map[string]*SubjectUsage            `json:"workstreams"`
+	Principals          map[string]*SubjectUsage            `json:"principals,omitempty"`
+	Sessions            map[string]*SubjectUsage            `json:"sessions,omitempty"`
 	Overrides           []OverrideRecord                    `json:"overrides"`
 	BillingModes        map[string]*BillingModeUsageSummary `json:"billing_modes,omitempty"`
 	SubscriptionWindows []SubscriptionWindowUsage           `json:"subscription_windows,omitempty"`
@@ -401,6 +423,8 @@ type quotaStore struct {
 	mu              sync.Mutex
 	jobs            map[string]*SubjectUsage
 	workstreams     map[string]*SubjectUsage
+	principals      map[string]*SubjectUsage
+	sessions        map[string]*SubjectUsage
 	overrides       []OverrideRecord
 	runaway         map[string]*runawayState
 	billingModes    map[GatewayBillingMode]*BillingModeUsageSummary
@@ -433,6 +457,8 @@ func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn f
 		nowFn:           nowFn,
 		jobs:            map[string]*SubjectUsage{},
 		workstreams:     map[string]*SubjectUsage{},
+		principals:      map[string]*SubjectUsage{},
+		sessions:        map[string]*SubjectUsage{},
 		runaway:         map[string]*runawayState{},
 		billingModes:    map[GatewayBillingMode]*BillingModeUsageSummary{},
 		billingModeJobs: map[GatewayBillingMode]map[string]struct{}{},
@@ -467,6 +493,12 @@ func (s *quotaStore) load() error {
 	if st.Workstreams != nil {
 		s.workstreams = st.Workstreams
 	}
+	if st.Principals != nil {
+		s.principals = st.Principals
+	}
+	if st.Sessions != nil {
+		s.sessions = st.Sessions
+	}
 	s.overrides = st.Overrides
 	if len(st.SubscriptionQuotas) > 0 {
 		s.estimator.LoadEntries(st.SubscriptionQuotas)
@@ -485,6 +517,28 @@ func (s *quotaStore) load() error {
 	for id, u := range s.workstreams {
 		u.ID = id
 		u.Scope = "workstream"
+		if u.BillingMode != "" {
+			u.BillingMode = u.BillingMode.Normalize()
+		}
+		s.refreshSubjectLocked(u)
+	}
+	for id, u := range s.principals {
+		u.ID = id
+		u.Scope = "principal"
+		if u.Principal == "" {
+			u.Principal = id
+		}
+		if u.BillingMode != "" {
+			u.BillingMode = u.BillingMode.Normalize()
+		}
+		s.refreshSubjectLocked(u)
+	}
+	for id, u := range s.sessions {
+		u.ID = id
+		u.Scope = "session"
+		if u.SessionID == "" {
+			u.SessionID = id
+		}
 		if u.BillingMode != "" {
 			u.BillingMode = u.BillingMode.Normalize()
 		}
@@ -580,6 +634,8 @@ func (s *quotaStore) saveLocked() {
 		Version:             2,
 		Jobs:                s.jobs,
 		Workstreams:         s.workstreams,
+		Principals:          s.principals,
+		Sessions:            s.sessions,
 		Overrides:           s.overrides,
 		BillingModes:        bms,
 		SubscriptionWindows: s.estimator.WindowSnapshots(),
@@ -612,8 +668,79 @@ func (s *quotaStore) workstreamLocked(ws string) *SubjectUsage {
 	return u
 }
 
+func (s *quotaStore) principalLocked(principal string, grant Grant) *SubjectUsage {
+	u, ok := s.principals[principal]
+	if !ok {
+		u = &SubjectUsage{ID: principal, Scope: "principal", Principal: principal}
+		s.principals[principal] = u
+	}
+	if grant.DelegatedBy != "" && u.DelegatedBy == "" {
+		u.DelegatedBy = grant.DelegatedBy
+	}
+	if grant.PrincipalMaxUSD > 0 {
+		u.GrantLimitUSD = tightestPositiveFloat(u.GrantLimitUSD, grant.PrincipalMaxUSD)
+	}
+	if grant.PrincipalMaxTokens > 0 {
+		u.GrantLimitTokens = tightestPositiveInt64(u.GrantLimitTokens, grant.PrincipalMaxTokens)
+	}
+	s.refreshSubjectLocked(u)
+	return u
+}
+
+func (s *quotaStore) sessionLocked(sessionID string, grant Grant) *SubjectUsage {
+	u, ok := s.sessions[sessionID]
+	if !ok {
+		u = &SubjectUsage{ID: sessionID, Scope: "session", SessionID: sessionID}
+		s.sessions[sessionID] = u
+	}
+	if grant.Principal != "" && u.Principal == "" {
+		u.Principal = grant.Principal
+	}
+	if grant.DelegatedBy != "" && u.DelegatedBy == "" {
+		u.DelegatedBy = grant.DelegatedBy
+	}
+	if mode := grant.EffectiveSessionMode(); mode != "" && u.SessionMode == "" {
+		u.SessionMode = mode
+	}
+	if grant.SessionMaxUSD > 0 {
+		u.GrantLimitUSD = tightestPositiveFloat(u.GrantLimitUSD, grant.SessionMaxUSD)
+	}
+	if grant.SessionMaxTokens > 0 {
+		u.GrantLimitTokens = tightestPositiveInt64(u.GrantLimitTokens, grant.SessionMaxTokens)
+	}
+	s.refreshSubjectLocked(u)
+	return u
+}
+
+func tightestPositiveFloat(a, b float64) float64 {
+	switch {
+	case a > 0 && b > 0:
+		return min(a, b)
+	case a > 0:
+		return a
+	case b > 0:
+		return b
+	default:
+		return 0
+	}
+}
+
+func tightestPositiveInt64(a, b int64) int64 {
+	switch {
+	case a > 0 && b > 0:
+		return min(a, b)
+	case a > 0:
+		return a
+	case b > 0:
+		return b
+	default:
+		return 0
+	}
+}
+
 func (s *quotaStore) effectiveLimits(scope string, u *SubjectUsage) (maxUSD float64, maxTokens int64, softUSD float64) {
-	if scope == "workstream" {
+	switch scope {
+	case "workstream":
 		if s.limits.WorkstreamMaxUSD > 0 {
 			maxUSD = s.limits.WorkstreamMaxUSD + u.OverrideUSD
 		}
@@ -621,7 +748,23 @@ func (s *quotaStore) effectiveLimits(scope string, u *SubjectUsage) (maxUSD floa
 			maxTokens = s.limits.WorkstreamMaxTokens + u.OverrideTokens
 		}
 		softUSD = s.limits.WorkstreamSoftUSD
-	} else {
+	case "principal":
+		if base := tightestPositiveFloat(s.limits.PrincipalMaxUSD, u.GrantLimitUSD); base > 0 {
+			maxUSD = base + u.OverrideUSD
+		}
+		if base := tightestPositiveInt64(s.limits.PrincipalMaxTokens, u.GrantLimitTokens); base > 0 {
+			maxTokens = base + u.OverrideTokens
+		}
+		softUSD = s.limits.PrincipalSoftUSD
+	case "session":
+		if base := tightestPositiveFloat(s.limits.SessionMaxUSD, u.GrantLimitUSD); base > 0 {
+			maxUSD = base + u.OverrideUSD
+		}
+		if base := tightestPositiveInt64(s.limits.SessionMaxTokens, u.GrantLimitTokens); base > 0 {
+			maxTokens = base + u.OverrideTokens
+		}
+		softUSD = s.limits.SessionSoftUSD
+	default:
 		if s.limits.JobMaxUSD > 0 {
 			maxUSD = s.limits.JobMaxUSD + u.OverrideUSD
 		}
@@ -692,38 +835,66 @@ func (s *quotaStore) recordRequest(grant Grant) {
 	w.UpdatedAt = now
 }
 
-// checkAndTrack evaluates hard caps and runaway detectors before dialing nono.
+// checkAndTrack evaluates hard caps and runaway detectors before dialing upstream.
 // When nil is returned, the request is permitted and tracked in the sliding window.
 func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	now := s.nowFn().UTC()
+	jobID := grant.EffectiveJob()
 	ws := grant.Workstream()
+	principal := strings.TrimSpace(grant.Principal)
+	sessionID := strings.TrimSpace(grant.SessionID)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j := s.jobLocked(grant.Job, ws)
+	j := s.jobLocked(jobID, ws)
 	w := s.workstreamLocked(ws)
+	var sess, p *SubjectUsage
+	if sessionID != "" {
+		sess = s.sessionLocked(sessionID, grant)
+	}
+	if principal != "" {
+		p = s.principalLocked(principal, grant)
+	}
 
 	// 1. Check runaway locks first.
 	if j.RunawayLocked {
 		return s.recordBreachLocked(j, grant, StopReasonRunawayLoop,
-			fmt.Sprintf("egress runaway_loop lock active for job %s (%s)", grant.Job, formatSubjectSpendDetail(j)), now)
+			fmt.Sprintf("egress runaway_loop lock active for job %s (%s)", jobID, formatSubjectSpendDetail(j)), now)
 	}
 	if w.RunawayLocked {
 		return s.recordBreachLocked(w, grant, StopReasonRunawayLoop,
 			fmt.Sprintf("egress runaway_loop lock active for workstream %s (%s)", ws, formatSubjectSpendDetail(w)), now)
 	}
+	if sess != nil && sess.RunawayLocked {
+		return s.recordBreachLocked(sess, grant, StopReasonRunawayLoop,
+			fmt.Sprintf("egress runaway_loop lock active for session %s (%s)", sessionID, formatSubjectSpendDetail(sess)), now)
+	}
+	if p != nil && p.RunawayLocked {
+		return s.recordBreachLocked(p, grant, StopReasonRunawayLoop,
+			fmt.Sprintf("egress runaway_loop lock active for principal %s (%s)", principal, formatSubjectSpendDetail(p)), now)
+	}
 
-	// 2. Check hard USD and token ceilings for job and workstream.
+	// 2. Check hard USD and token ceilings for job, workstream, session, and principal.
 	if b := s.checkQuotaLocked(j, grant, now); b != nil {
 		return b
 	}
 	if b := s.checkQuotaLocked(w, grant, now); b != nil {
 		return b
 	}
+	if sess != nil {
+		if b := s.checkQuotaLocked(sess, grant, now); b != nil {
+			return b
+		}
+	}
+	if p != nil {
+		if b := s.checkQuotaLocked(p, grant, now); b != nil {
+			return b
+		}
+	}
 
 	// 3. Check sliding-window request rate burst.
-	rs := s.runawayLocked(grant.Job)
+	rs := s.runawayLocked(jobID)
 	cutoff := now.Add(-s.limits.Window)
 	kept := rs.timestamps[:0]
 	for _, ts := range rs.timestamps {
@@ -735,7 +906,7 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	if s.limits.MaxRequestsPerMin > 0 && len(rs.timestamps) >= s.limits.MaxRequestsPerMin {
 		j.RunawayLocked = true
 		return s.recordBreachLocked(j, grant, StopReasonRunawayLoop,
-			fmt.Sprintf("egress runaway_loop: job %s exceeded %d requests per %s (%s)", grant.Job, s.limits.MaxRequestsPerMin, s.limits.Window, formatSubjectSpendDetail(j)), now)
+			fmt.Sprintf("egress runaway_loop: job %s exceeded %d requests per %s (%s)", jobID, s.limits.MaxRequestsPerMin, s.limits.Window, formatSubjectSpendDetail(j)), now)
 	}
 
 	// 4. Check identical consecutive prompt loop.
@@ -749,7 +920,7 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 			rs.identicalReqCount = nextCount
 			j.RunawayLocked = true
 			return s.recordBreachLocked(j, grant, StopReasonRunawayLoop,
-				fmt.Sprintf("egress runaway_loop: job %s sent %d identical consecutive requests (%s)", grant.Job, nextCount, formatSubjectSpendDetail(j)), now)
+				fmt.Sprintf("egress runaway_loop: job %s sent %d identical consecutive requests (%s)", jobID, nextCount, formatSubjectSpendDetail(j)), now)
 		}
 		rs.lastReqHash = reqHash
 		rs.identicalReqCount = nextCount
@@ -761,6 +932,14 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	j.UpdatedAt = now
 	w.Requests++
 	w.UpdatedAt = now
+	if sess != nil {
+		sess.Requests++
+		sess.UpdatedAt = now
+	}
+	if p != nil {
+		p.Requests++
+		p.UpdatedAt = now
+	}
 	return nil
 }
 
@@ -789,8 +968,10 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 		StopReason:   reason,
 		Scope:        u.Scope,
 		SubjectID:    u.ID,
-		Job:          grant.Job,
+		Job:          grant.EffectiveJob(),
 		WorkstreamID: grant.Workstream(),
+		Principal:    strings.TrimSpace(grant.Principal),
+		SessionID:    strings.TrimSpace(grant.SessionID),
 		SpendUSD:     cloneFloat64Ptr(u.CostUSD),
 		LimitUSD:     u.LimitUSD,
 		TotalTokens:  u.TotalTokens,
@@ -806,7 +987,10 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 // (provider, account, model).
 func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus {
 	now := s.nowFn().UTC()
+	jobID := rec.Grant.EffectiveJob()
 	ws := rec.Grant.Workstream()
+	principal := strings.TrimSpace(rec.Grant.Principal)
+	sessionID := strings.TrimSpace(rec.Grant.SessionID)
 	billingMode := rec.BillingMode.Normalize()
 	if strings.TrimSpace(string(rec.BillingMode)) == "" {
 		billingMode = BillingAPI
@@ -815,11 +999,30 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j := s.jobLocked(rec.Grant.Job, ws)
+	j := s.jobLocked(jobID, ws)
 	w := s.workstreamLocked(ws)
+	var sess, p *SubjectUsage
+	if sessionID != "" {
+		sess = s.sessionLocked(sessionID, rec.Grant)
+	}
+	if principal != "" {
+		p = s.principalLocked(principal, rec.Grant)
+	}
 
 	apply := func(u *SubjectUsage) {
 		u.BillingMode = billingMode
+		if principal != "" && u.Principal == "" {
+			u.Principal = principal
+		}
+		if rec.Grant.DelegatedBy != "" && u.DelegatedBy == "" {
+			u.DelegatedBy = rec.Grant.DelegatedBy
+		}
+		if sessionID != "" && u.SessionID == "" {
+			u.SessionID = sessionID
+		}
+		if mode := rec.Grant.EffectiveSessionMode(); mode != "" && u.SessionMode == "" {
+			u.SessionMode = mode
+		}
 		u.InputTokens += rec.Usage.InputTokens
 		u.OutputTokens += rec.Usage.OutputTokens
 		u.CacheReadTokens += rec.Usage.CacheReadTokens
@@ -841,7 +1044,13 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	}
 	apply(j)
 	apply(w)
-	s.accumulateBillingModeLocked(billingMode, rec.Grant.Job, rec.Usage, 1, rec.CostUSD)
+	if sess != nil {
+		apply(sess)
+	}
+	if p != nil {
+		apply(p)
+	}
+	s.accumulateBillingModeLocked(billingMode, jobID, rec.Usage, 1, rec.CostUSD)
 
 	var quotaSnap *SubscriptionQuotaStatus
 	if billingMode == BillingSubscription {
@@ -862,7 +1071,7 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	// Track consecutive identical upstream errors for runaway error-loop detection
 	// for job-scoped worker requests only.
 	if !rec.Internal {
-		rs := s.runawayLocked(rec.Grant.Job)
+		rs := s.runawayLocked(jobID)
 		if rec.StatusCode >= 400 && rec.ErrHash != "" {
 			if rs.lastErrHash == rec.ErrHash {
 				rs.identicalErrCount++
@@ -874,7 +1083,7 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 				j.RunawayLocked = true
 				s.refreshSubjectLocked(j)
 				s.log.Warn("egress runaway error loop locked job",
-					slog.String("job", rec.Grant.Job), slog.String("workstream_id", ws),
+					slog.String("job", jobID), slog.String("workstream_id", ws),
 					slog.Int("status", rec.StatusCode), slog.Int("consecutive", rs.identicalErrCount))
 			}
 		} else if rec.StatusCode > 0 && rec.StatusCode < 400 {
@@ -905,6 +1114,12 @@ func (s *quotaStore) recordQuotaTrip(
 
 // snapshot returns a consistent copy of usage, optionally filtered by job or workstream.
 func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
+	return s.snapshotFiltered(jobFilter, wsFilter, "", "")
+}
+
+// snapshotFiltered returns a consistent copy of usage filtered by job,
+// workstream, principal, or session_id.
+func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sessionFilter string) UsageSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -921,6 +1136,8 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 		Defaults:            s.limits,
 		Jobs:                map[string]SubjectUsage{},
 		Workstreams:         map[string]SubjectUsage{},
+		Principals:          map[string]SubjectUsage{},
+		Sessions:            map[string]SubjectUsage{},
 		Overrides:           slices.Clone(s.overrides),
 		BillingModes:        map[string]BillingModeUsageSummary{},
 		SubscriptionWindows: windows,
@@ -936,6 +1153,12 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 		if wsFilter != "" && u.WorkstreamID != wsFilter {
 			continue
 		}
+		if principalFilter != "" && u.Principal != principalFilter {
+			continue
+		}
+		if sessionFilter != "" && u.SessionID != sessionFilter {
+			continue
+		}
 		s.refreshSubjectLocked(u)
 		out.Jobs[id] = cloneSubjectUsage(u)
 	}
@@ -948,10 +1171,44 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 				continue
 			}
 		}
+		if principalFilter != "" && u.Principal != principalFilter {
+			continue
+		}
+		if sessionFilter != "" && u.SessionID != sessionFilter {
+			continue
+		}
 		s.refreshSubjectLocked(u)
 		out.Workstreams[id] = cloneSubjectUsage(u)
 	}
-	if jobFilter == "" && wsFilter == "" {
+	for id, u := range s.principals {
+		if principalFilter != "" && id != principalFilter {
+			continue
+		}
+		if sessionFilter != "" {
+			if sess, ok := s.sessions[sessionFilter]; !ok || sess.Principal != id {
+				continue
+			}
+		}
+		s.refreshSubjectLocked(u)
+		out.Principals[id] = cloneSubjectUsage(u)
+	}
+	for id, u := range s.sessions {
+		if sessionFilter != "" && id != sessionFilter {
+			continue
+		}
+		if principalFilter != "" && u.Principal != principalFilter {
+			continue
+		}
+		s.refreshSubjectLocked(u)
+		out.Sessions[id] = cloneSubjectUsage(u)
+	}
+	if len(out.Principals) == 0 {
+		out.Principals = nil
+	}
+	if len(out.Sessions) == 0 {
+		out.Sessions = nil
+	}
+	if jobFilter == "" && wsFilter == "" && principalFilter == "" && sessionFilter == "" {
 		for mode, bm := range s.billingModes {
 			cp := bm.Clone()
 			if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
@@ -993,11 +1250,19 @@ func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, OverrideRecord, error) {
 	req.Job = strings.TrimSpace(req.Job)
 	req.WorkstreamID = strings.TrimSpace(req.WorkstreamID)
+	req.Principal = strings.TrimSpace(req.Principal)
+	req.SessionID = strings.TrimSpace(req.SessionID)
 	req.Operator = strings.TrimSpace(req.Operator)
 	req.Reason = strings.TrimSpace(req.Reason)
 
-	if (req.Job == "" && req.WorkstreamID == "") || (req.Job != "" && req.WorkstreamID != "") {
-		return SubjectUsage{}, OverrideRecord{}, errors.New("specify exactly one of job or workstream_id")
+	specified := 0
+	for _, s := range []string{req.Job, req.WorkstreamID, req.Principal, req.SessionID} {
+		if s != "" {
+			specified++
+		}
+	}
+	if specified != 1 {
+		return SubjectUsage{}, OverrideRecord{}, errors.New("specify exactly one of job, workstream_id, principal, or session_id")
 	}
 	if req.Operator == "" || req.Reason == "" {
 		return SubjectUsage{}, OverrideRecord{}, errors.New("operator and reason are required")
@@ -1015,26 +1280,44 @@ func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 
 	var target *SubjectUsage
 	var scope, id string
-	if req.Job != "" {
+	switch {
+	case req.Job != "":
 		scope, id = "job", req.Job
 		target = s.jobLocked(req.Job, req.Job)
-	} else {
+	case req.WorkstreamID != "":
 		scope, id = "workstream", req.WorkstreamID
 		target = s.workstreamLocked(req.WorkstreamID)
+	case req.Principal != "":
+		scope, id = "principal", req.Principal
+		target = s.principalLocked(req.Principal, Grant{Principal: req.Principal})
+	default:
+		scope, id = "session", req.SessionID
+		target = s.sessionLocked(req.SessionID, Grant{SessionID: req.SessionID})
 	}
 
 	target.OverrideUSD += req.AddUSD
 	target.OverrideTokens += req.AddTokens
 	if req.ResetRunaway {
 		target.RunawayLocked = false
-		if scope == "job" {
+		switch scope {
+		case "job":
 			delete(s.runaway, id)
-		} else {
+		case "session":
+			delete(s.runaway, id)
+		case "workstream":
 			for jid, j := range s.jobs {
 				if j.WorkstreamID == id {
 					j.RunawayLocked = false
 					delete(s.runaway, jid)
 					s.refreshSubjectLocked(j)
+				}
+			}
+		case "principal":
+			for sid, sess := range s.sessions {
+				if sess.Principal == id {
+					sess.RunawayLocked = false
+					delete(s.runaway, sid)
+					s.refreshSubjectLocked(sess)
 				}
 			}
 		}

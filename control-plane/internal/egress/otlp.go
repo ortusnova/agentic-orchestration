@@ -18,18 +18,22 @@ import (
 // otlpEvent is one telemetry event (LLM call or quota/runaway breach) exported
 // via OTLP/HTTP JSON using Go's standard library only.
 type otlpEvent struct {
-	Start      time.Time
-	End        time.Time
-	JobID      string
-	Workstream string
-	Attempt    uint64
-	System     string
-	Model      string
-	StatusCode int
-	Usage      UsageTokens
-	CostUSD    *float64
-	StopReason string // non-empty on quota_exceeded / runaway_loop breach
-	SpanName   string // optional OTLP span name (defaults to "gen_ai.chat")
+	Start       time.Time
+	End         time.Time
+	JobID       string
+	Workstream  string
+	Attempt     uint64
+	Principal   string
+	DelegatedBy string
+	SessionID   string
+	SessionMode string
+	System      string
+	Model       string
+	StatusCode  int
+	Usage       UsageTokens
+	CostUSD     *float64
+	StopReason  string // non-empty on quota_exceeded / runaway_loop breach
+	SpanName    string // optional OTLP span name (defaults to "gen_ai.chat")
 
 	// Channel is the meter that answered: empty for the TLS-MITM path, and
 	// GatewayChannel for the OpenAI-compatible gateway.
@@ -224,6 +228,18 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 		kvInt("attempt", int64(ev.Attempt)), // #nosec G115 -- attempt counter is small
 		kvStr("deploy.env", e.deployEnv),
 	}
+	if ev.Principal != "" {
+		attrs = append(attrs, kvStr("principal", ev.Principal))
+	}
+	if ev.DelegatedBy != "" {
+		attrs = append(attrs, kvStr("delegated_by", ev.DelegatedBy))
+	}
+	if ev.SessionID != "" {
+		attrs = append(attrs, kvStr("session.id", ev.SessionID))
+	}
+	if ev.SessionMode != "" {
+		attrs = append(attrs, kvStr("session.mode", ev.SessionMode))
+	}
 	if ev.System != "" {
 		attrs = append(attrs, kvStr("gen_ai.system", ev.System))
 	}
@@ -412,7 +428,10 @@ func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
 		billing = ev.Billing.Normalize()
 	}
 	if ev.StopReason == "" && billing == BillingAPI && ev.CostUSD != nil {
-		attrs = append(attrs, kvFloat("egress.llm.cost.usd", *ev.CostUSD))
+		attrs = append(attrs,
+			kvFloat("egress.llm.cost.usd", *ev.CostUSD),
+			kvFloat("cost_usd", *ev.CostUSD),
+		)
 	}
 	if billing == BillingSubscription && ev.WindowSeconds > 0 {
 		attrs = append(attrs,

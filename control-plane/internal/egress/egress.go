@@ -46,6 +46,10 @@ const (
 	// alongside Flow.
 	GatewayFlow = "llm"
 
+	// SessionFlow is the interactive sandbox session-token flow admitted on
+	// protocol-native /v1/llm/* routes (never on blind CONNECT tunnels).
+	SessionFlow = "session"
+
 	// DefaultIdentityHeader is Sortie's default worker.identity_header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
 
@@ -105,6 +109,14 @@ type Config struct {
 	// server (default /mcp/workstream) behind Pomerium worker identity and
 	// Sortie job-token introspection. Nil keeps existing routes unchanged.
 	WorkstreamMCP *workstream.MCPConfig
+	// AllowSessionTokens permits verified interactive session tokens (flow
+	// "session" with verified principal and session_id) on /v1/llm/* routes
+	// without Pomerium's worker identity header.
+	AllowSessionTokens bool
+	// SessionIntrospectURL optionally names a dedicated session-token
+	// introspection HTTP(S) endpoint; when empty, Sortie's introspect endpoint
+	// is used.
+	SessionIntrospectURL string
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -119,30 +131,61 @@ type LiveProof struct {
 	JobsFile string
 }
 
-// Grant is what Sortie's introspection says a live token grants.
+// Grant is what Sortie's (or the session broker's) introspection says a live
+// token grants.
 type Grant struct {
-	Job          string   `json:"job"`
-	Attempt      uint64   `json:"attempt"`
-	Flow         string   `json:"flow"`
-	WorkstreamID string   `json:"workstream_id,omitempty"`
-	WorkClass    string   `json:"workclass,omitempty"`
-	SpawnDepth   int      `json:"spawn_depth,omitempty"`
-	AllowedMCP   []string `json:"allowed_mcp,omitempty"`
+	Job                string   `json:"job"`
+	Attempt            uint64   `json:"attempt"`
+	Flow               string   `json:"flow"`
+	WorkstreamID       string   `json:"workstream_id,omitempty"`
+	WorkClass          string   `json:"workclass,omitempty"`
+	SpawnDepth         int      `json:"spawn_depth,omitempty"`
+	AllowedMCP         []string `json:"allowed_mcp,omitempty"`
+	Principal          string   `json:"principal,omitempty"`
+	DelegatedBy        string   `json:"delegated_by,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	SessionMode        string   `json:"session_mode,omitempty"`
+	SessionMaxUSD      float64  `json:"session_max_usd,omitempty"`
+	SessionMaxTokens   int64    `json:"session_max_tokens,omitempty"`
+	PrincipalMaxUSD    float64  `json:"principal_max_usd,omitempty"`
+	PrincipalMaxTokens int64    `json:"principal_max_tokens,omitempty"`
+}
+
+// EffectiveJob returns the authoritative job identifier, falling back to
+// SessionID when an interactive session token does not carry a separate job ID.
+func (gr Grant) EffectiveJob() string {
+	if j := strings.TrimSpace(gr.Job); j != "" {
+		return j
+	}
+	return strings.TrimSpace(gr.SessionID)
 }
 
 // Workstream returns the authoritative workstream identifier for this grant,
-// falling back to Job when Sortie did not assign a separate workstream_id.
+// falling back to EffectiveJob when Sortie did not assign a separate workstream_id.
 func (gr Grant) Workstream() string {
 	if ws := strings.TrimSpace(gr.WorkstreamID); ws != "" {
 		return ws
 	}
-	return gr.Job
+	return gr.EffectiveJob()
+}
+
+// EffectiveSessionMode returns the normalized session.mode attribute for OTLP
+// telemetry, defaulting to "interactive" when SessionID is present.
+func (gr Grant) EffectiveSessionMode() string {
+	if m := strings.TrimSpace(gr.SessionMode); m != "" {
+		return m
+	}
+	if strings.TrimSpace(gr.SessionID) != "" {
+		return "interactive"
+	}
+	return ""
 }
 
 // Gate serves the egress route.
 type Gate struct {
 	cfg                   Config
 	sortie                *url.URL
+	sessionIntrospect     *url.URL
 	controlToken          string
 	gatewayInternalTokens []string
 	nonoAuth              string
@@ -153,6 +196,8 @@ type Gate struct {
 	meter                 *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
 	breakers        *gatewayBreakers
+	sigv4           *sigv4Manager
+	oauth           *oauthRefreshManager
 	workclassPolicy *workclass.PolicyEvaluator
 	romcp           *romcp.Router
 	eventIntake     *workstream.IntakeHandler
@@ -166,6 +211,14 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	u, err := url.Parse(cfg.Sortie)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return nil, fmt.Errorf("sortie: %q is not an http(s) URL without user information", cfg.Sortie)
+	}
+	var sessionIntrospectURL *url.URL
+	if raw := strings.TrimSpace(cfg.SessionIntrospectURL); raw != "" {
+		su, parseErr := url.Parse(raw)
+		if parseErr != nil || (su.Scheme != "http" && su.Scheme != "https") || su.Host == "" || su.User != nil {
+			return nil, fmt.Errorf("session introspect url: %q is not an http(s) URL without user information", raw)
+		}
+		sessionIntrospectURL = su
 	}
 	if cfg.Nono == "" {
 		return nil, errors.New("nono: the proxy address is missing")
@@ -210,6 +263,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	g := &Gate{
 		cfg:                   cfg,
 		sortie:                u,
+		sessionIntrospect:     sessionIntrospectURL,
 		controlToken:          control,
 		gatewayInternalTokens: internalGatewayTokens,
 		nonoAuth:              "Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass)),
@@ -253,6 +307,8 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		if g.meter.cfg.Now != nil {
 			g.breakers = newGatewayBreakers(g.meter.cfg.Now)
 		}
+		g.sigv4 = newSigV4Manager(g.meter.cfg.Now, g.meter.rootCAs, log)
+		g.oauth = newOAuthRefreshManager(g.meter.cfg.Now, g.meter.rootCAs, log)
 	}
 	if cfg.WorkClasses != nil {
 		g.workclassPolicy = workclass.NewPolicyEvaluator(cfg.WorkClasses)
@@ -482,6 +538,12 @@ func (g *Gate) Close() {
 	if g.meter != nil {
 		g.meter.close()
 	}
+	if g.sigv4 != nil {
+		g.sigv4.close()
+	}
+	if g.oauth != nil {
+		g.oauth.close()
+	}
 	if g.forge != nil {
 		g.forge.close()
 	}
@@ -555,17 +617,18 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveGatewayModels(w, r)
 		return
 	}
-	if r.Method != http.MethodConnect && (r.URL.Path == GatewayChatPath || r.URL.Path == GatewayResponsesPath || r.URL.Path == GatewayEmbeddingsPath) {
-		path := strings.TrimPrefix(r.URL.Path, "/v1/llm")
-		if g.cfg.LLMGateway == nil {
-			g.log.Info("egress gateway refused", slog.String("worker", worker), slog.String("path", r.URL.Path), slog.String("reason", "no gateway configured"))
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			writeGatewayError(w, &GatewayError{Status: http.StatusNotFound, Type: "invalid_request_error", Message: "the gateway has no aliases configured"})
+	if r.Method != http.MethodConnect {
+		if path, bedrockAlias, matched := matchGatewayInferencePath(r.URL); matched {
+			if g.cfg.LLMGateway == nil {
+				g.log.Info("egress gateway refused", slog.String("worker", worker), slog.String("path", r.URL.Path), slog.String("reason", "no gateway configured"))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				writeGatewayError(w, &GatewayError{Status: http.StatusNotFound, Type: "invalid_request_error", Message: "the gateway has no aliases configured"})
+				return
+			}
+			g.serveGateway(w, r, path, bedrockAlias)
 			return
 		}
-		g.serveGateway(w, r, path)
-		return
 	}
 	if g.romcp != nil && r.Method != http.MethodConnect && g.romcp.MatchesPath(r.URL.Path) {
 		g.romcp.ServeHTTP(w, r)
@@ -667,10 +730,33 @@ func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
 	return g.admitFlow(ctx, token, Flow)
 }
 
-// admitGateway asks Sortie what token grants for /v1/llm/* gateway calls,
-// admitting scoped llm flow tokens as well as egress flow tokens.
+// admitGateway asks Sortie (or the configured session introspector) what token
+// grants for /v1/llm/* gateway calls, admitting scoped llm, session, and egress
+// flow tokens. Session-flow tokens must carry a verified principal and session_id.
 func (g *Gate) admitGateway(ctx context.Context, token string) (Grant, bool, error) {
-	return g.admitFlow(ctx, token, GatewayFlow, Flow)
+	grant, ok, err := g.admitFlow(ctx, token, GatewayFlow, Flow, SessionFlow)
+	if err != nil || !ok {
+		return Grant{}, false, err
+	}
+	if grant.Flow == SessionFlow && (strings.TrimSpace(grant.Principal) == "" || strings.TrimSpace(grant.SessionID) == "") {
+		return Grant{}, false, nil
+	}
+	return grant, true, nil
+}
+
+func (g *Gate) admitSession(ctx context.Context, token string) (Grant, bool, error) {
+	if token == "" {
+		return Grant{}, false, nil
+	}
+	grant, err := g.introspectSession(ctx, token)
+	if err != nil {
+		g.log.Warn("session introspection failed", slog.String("error", err.Error()))
+		return Grant{}, false, err
+	}
+	if grant == nil || grant.Flow != SessionFlow || strings.TrimSpace(grant.Principal) == "" || strings.TrimSpace(grant.SessionID) == "" {
+		return Grant{}, false, nil
+	}
+	return *grant, true, nil
 }
 
 func (g *Gate) admitFlow(ctx context.Context, token string, allowed ...string) (Grant, bool, error) {
@@ -735,11 +821,22 @@ func (g *Gate) liveProof(job string) bool {
 
 // introspect returns the grant of a live token, nil for any other.
 func (g *Gate) introspect(ctx context.Context, token string) (*Grant, error) {
+	return g.introspectAt(ctx, g.sortie.JoinPath(introspectPath).String(), token)
+}
+
+func (g *Gate) introspectSession(ctx context.Context, token string) (*Grant, error) {
+	if g.sessionIntrospect != nil {
+		return g.introspectAt(ctx, g.sessionIntrospect.String(), token)
+	}
+	return g.introspect(ctx, token)
+}
+
+func (g *Gate) introspectAt(ctx context.Context, endpoint, token string) (*Grant, error) {
 	body, err := json.Marshal(map[string]string{"token": token})
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.sortie.JoinPath(introspectPath).String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body)) // #nosec G704 -- operator-configured introspection endpoint
 	if err != nil {
 		return nil, err
 	}

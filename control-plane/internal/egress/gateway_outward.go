@@ -39,6 +39,9 @@ const (
 	GatewayProtocolOpenAIResponses GatewayProtocol = "openai-responses"
 	// GatewayProtocolAnthropicMessages is Anthropic's messages API.
 	GatewayProtocolAnthropicMessages GatewayProtocol = "anthropic-messages"
+	// GatewayProtocolBedrockConverse is Amazon Bedrock Runtime's Converse /
+	// ConverseStream API.
+	GatewayProtocolBedrockConverse GatewayProtocol = "bedrock-converse"
 	// GatewayProtocolGeminiGenerate is Gemini's generateContent API.
 	GatewayProtocolGeminiGenerate GatewayProtocol = "gemini-generate"
 	// GatewayProtocolACPBridge is an isolated ACP bridge endpoint (an agent
@@ -167,16 +170,24 @@ type BackendCapabilities struct {
 	// gateway meters. Without it, the gateway conservatively estimates
 	// tokens and warns.
 	SupportsUsageReporting bool `json:"supports_usage_reporting"`
+	// SupportsAnthropicMessages: the backend serves native Anthropic Messages
+	// requests without flattening to OpenAI chat.
+	SupportsAnthropicMessages bool `json:"supports_anthropic_messages,omitempty"`
+	// SupportsBedrockConverse: the backend serves native Amazon Bedrock
+	// Converse / ConverseStream requests without flattening to OpenAI chat.
+	SupportsBedrockConverse bool `json:"supports_bedrock_converse,omitempty"`
 }
 
 // declaresCapabilities is the declarative (config) shape: each field optional,
 // so an omitted one keeps the driver's default.
 type declaresCapabilities struct {
-	SupportsStreaming      *bool `json:"supports_streaming"`
-	SupportsStreamOptions  *bool `json:"supports_stream_options"`
-	SupportsResponsesAPI   *bool `json:"supports_responses_api"`
-	SupportsClientTools    *bool `json:"supports_client_tools"`
-	SupportsUsageReporting *bool `json:"supports_usage_reporting"`
+	SupportsStreaming         *bool `json:"supports_streaming"`
+	SupportsStreamOptions     *bool `json:"supports_stream_options"`
+	SupportsResponsesAPI      *bool `json:"supports_responses_api"`
+	SupportsClientTools       *bool `json:"supports_client_tools"`
+	SupportsUsageReporting    *bool `json:"supports_usage_reporting"`
+	SupportsAnthropicMessages *bool `json:"supports_anthropic_messages"`
+	SupportsBedrockConverse   *bool `json:"supports_bedrock_converse"`
 }
 
 // driverDefaultCapabilities is the capability profile of the OpenAI-compatible
@@ -209,6 +220,8 @@ func (d declaresCapabilities) Normalize(profile BackendCapabilities) BackendCapa
 	set(d.SupportsResponsesAPI, &out.SupportsResponsesAPI)
 	set(d.SupportsClientTools, &out.SupportsClientTools)
 	set(d.SupportsUsageReporting, &out.SupportsUsageReporting)
+	set(d.SupportsAnthropicMessages, &out.SupportsAnthropicMessages)
+	set(d.SupportsBedrockConverse, &out.SupportsBedrockConverse)
 	return out
 }
 
@@ -221,6 +234,10 @@ type RequestNeeds struct {
 	StreamOptions bool
 	// ResponsesAPI: the request is an OpenAI responses API call.
 	ResponsesAPI bool
+	// AnthropicMessages: the request is a native Anthropic Messages API call.
+	AnthropicMessages bool
+	// BedrockConverse: the request is a native Amazon Bedrock Converse API call.
+	BedrockConverse bool
 	// ClientTools: the request declares client-defined tools.
 	ClientTools bool
 }
@@ -228,14 +245,26 @@ type RequestNeeds struct {
 // responsesSuffix is the responses service endpoint's tail.
 const responsesSuffix = "/responses"
 
-// requestNeeds inspects an OpenAI-shaped JSON request body (after the alias
-// rewrite) and the gateway path for what it requires of a backend.
+func isAnthropicMessagesPath(p string) bool {
+	return p == "/messages" || p == "/v1/messages"
+}
+
+func isBedrockConverseStreamPath(p string) bool {
+	return strings.HasPrefix(p, "/model/") && strings.HasSuffix(p, "/converse-stream")
+}
+
+func isBedrockConversePath(p string) bool {
+	return strings.HasPrefix(p, "/model/") && (strings.HasSuffix(p, "/converse") || strings.HasSuffix(p, "/converse-stream"))
+}
+
+// requestNeeds inspects an incoming gateway JSON request body and path for
+// what it requires of a backend.
 func requestNeeds(path string, body []byte) RequestNeeds {
 	return requestNeedsIn(path, body, false)
 }
 
-// requestBodyNeeds inspects an OpenAI-shaped JSON request body for what it
-// requires of a backend that serves its own endpoint path (the TLS-MITM path).
+// requestBodyNeeds inspects a JSON request body for what it requires of a
+// backend that serves its own endpoint path (the TLS-MITM path).
 func requestBodyNeeds(path string, body []byte) RequestNeeds {
 	return requestNeedsIn(path, body, true)
 }
@@ -247,9 +276,16 @@ func requestBodyNeeds(path string, body []byte) RequestNeeds {
 func requestNeedsIn(path string, body []byte, addedByGateway bool) RequestNeeds {
 	var needs RequestNeeds
 	needs.ResponsesAPI = strings.HasSuffix(path, responsesSuffix)
+	needs.AnthropicMessages = isAnthropicMessagesPath(path)
+	needs.BedrockConverse = isBedrockConversePath(path)
+	if isBedrockConverseStreamPath(path) {
+		needs.Stream = true
+	}
 	var obj map[string]any
 	if len(body) > 0 && json.Unmarshal(body, &obj) == nil {
-		needs.Stream, _ = obj["stream"].(bool)
+		if s, ok := obj["stream"].(bool); ok {
+			needs.Stream = s
+		}
 		_, hasOptions := obj["stream_options"]
 		needs.StreamOptions = hasOptions && !addedByGateway
 		needs.ClientTools = declaresTools(obj)
@@ -257,9 +293,10 @@ func requestNeedsIn(path string, body []byte, addedByGateway bool) RequestNeeds 
 	return needs
 }
 
-// declaresTools reports whether an OpenAI-shaped object declares client-defined
-// tools: a non-empty tools list, an OpenAI tool choice, or a Responses API's
-// hosted-tool declarations. A "none" tool choice declares no tools.
+// declaresTools reports whether an OpenAI, Anthropic, or Bedrock request object
+// declares client-defined tools: a non-empty tools list, a tool choice,
+// Bedrock toolConfig, or a Responses API's hosted-tool declarations. A "none"
+// tool choice declares no tools.
 func declaresTools(obj map[string]any) bool {
 	if v, ok := obj["tools"]; ok && v != nil {
 		if list, isList := v.([]any); !isList || len(list) > 0 {
@@ -274,6 +311,14 @@ func declaresTools(obj map[string]any) bool {
 	}
 	if obj["tool_choice"] != nil {
 		return true
+	}
+	if tc, ok := obj["toolConfig"].(map[string]any); ok {
+		if tools, ok := tc["tools"].([]any); ok && len(tools) > 0 {
+			return true
+		}
+		if tc["toolChoice"] != nil {
+			return true
+		}
 	}
 	for _, key := range []string{"functions", "web_search", "web_search_preview", "code_interpreter", "file_search", "computer_use_preview"} {
 		if v, ok := obj[key]; ok && v != nil {
@@ -293,6 +338,10 @@ func (needs RequestNeeds) Unsupported(caps BackendCapabilities) string {
 		return "supports_stream_options"
 	case needs.ResponsesAPI && !caps.SupportsResponsesAPI:
 		return "supports_responses_api"
+	case needs.AnthropicMessages && !caps.SupportsAnthropicMessages:
+		return "supports_anthropic_messages"
+	case needs.BedrockConverse && !caps.SupportsBedrockConverse:
+		return "supports_bedrock_converse"
 	case needs.ClientTools && !caps.SupportsClientTools:
 		return "supports_client_tools"
 	}
@@ -431,6 +480,20 @@ type OutwardOptionDriver interface {
 	Sanitize(body []byte, needs RequestNeeds) ([]byte, RequestNeeds, error)
 }
 
+// OutwardPathChecker is an optional interface of a protocol-native driver that
+// declares which incoming gateway paths it can natively serve without
+// flattening requests across incompatible wire protocols.
+type OutwardPathChecker interface {
+	SupportsGatewayPath(gatewayPath string) bool
+}
+
+// OutwardTargetPathDriver is an optional interface of a protocol driver whose
+// upstream URL path embeds the resolved upstream model ID (such as Amazon
+// Bedrock Converse's /model/{modelId}/converse and /converse-stream).
+type OutwardTargetPathDriver interface {
+	TargetPath(gatewayPath, model string) (path, rawPath string, err error)
+}
+
 // OutwardResponse is one complete backend answer, as a driver sees it after
 // the router classified its status.
 type OutwardResponse struct {
@@ -477,25 +540,30 @@ type transportRegistry struct {
 	transports map[GatewayTransportKind]OutwardTransport
 }
 
-// builtinProtocols is the process-wide registry of protocol drivers: the two
-// Story 2 shipped, whose kinds the config's protocol declares. The kinds
-// reserved for outward providers (anthropic-messages, gemini-generate,
-// acp-bridge) have no driver here yet: a config declaring one fails closed at
-// startup, naming the backend, until its follow-up story registers it.
+// builtinProtocols is the process-wide registry of protocol drivers: native
+// passthrough drivers for openai-chat, openai-responses, anthropic-messages,
+// and bedrock-converse. Unimplemented kinds (gemini-generate, acp-bridge)
+// continue to fail closed at startup until registered.
 var builtinProtocols = func() *protocolRegistry {
 	return newProtocolRegistry(
 		openAIChatDriver{},
 		openAIResponsesDriver{},
+		anthropicMessagesDriver{},
+		bedrockConverseDriver{},
 	)
 }()
 
-// builtinTransports is the process-wide registry of auth/transports: the two
-// Story 2 shipped. nono-oauth and acp-endpoint fail closed until their
-// implementations are registered by their follow-up stories.
+// builtinTransports is the process-wide registry of auth/transports:
+// unmodified nono (static API keys and Bedrock API keys), direct (local HTTP
+// inference), Go-stdlib aws-sigv4 (Bedrock IAM/STS), and OpenBao-backed
+// oauth-refresh (HTTP OAuth subscriptions). nono-oauth and acp-endpoint fail
+// closed until their implementations are registered.
 var builtinTransports = func() *transportRegistry {
 	r := &transportRegistry{transports: map[GatewayTransportKind]OutwardTransport{}}
 	r.Register(nonoTransport{})
 	r.Register(directTransport{})
+	r.Register(awsSigV4Transport{})
+	r.Register(oauthRefreshTransport{})
 	return r
 }()
 
@@ -560,7 +628,8 @@ func (r *transportRegistry) Kinds() []GatewayTransportKind {
 func isProtocolKind(p GatewayProtocol) bool {
 	switch p {
 	case GatewayProtocolOpenAIChat, GatewayProtocolOpenAIResponses,
-		GatewayProtocolAnthropicMessages, GatewayProtocolGeminiGenerate, GatewayProtocolACPBridge:
+		GatewayProtocolAnthropicMessages, GatewayProtocolBedrockConverse,
+		GatewayProtocolGeminiGenerate, GatewayProtocolACPBridge:
 		return true
 	}
 	return false
@@ -570,7 +639,9 @@ func isProtocolKind(p GatewayProtocol) bool {
 // configuration grammar accepts, registered or not.
 func isTransportKind(k GatewayTransportKind) bool {
 	switch k {
-	case GatewayTransportKindNono, GatewayTransportKindDirect, GatewayTransportKindNonoOAuth, GatewayTransportKindACPEndpoint:
+	case GatewayTransportKindNono, GatewayTransportKindDirect,
+		GatewayTransportKindAWSSigV4, GatewayTransportKindOAuthRefresh,
+		GatewayTransportKindNonoOAuth, GatewayTransportKindACPEndpoint:
 		return true
 	}
 	return false
