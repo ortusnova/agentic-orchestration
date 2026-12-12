@@ -107,6 +107,15 @@ class Git:
             raise GitError(f"git show {commit}:{path}: {proc.stderr.decode().strip()}")
         return proc.stdout
 
+    def commit_message(self, commit: str) -> str:
+        return self.run("show", "-s", "--format=%B", commit)
+
+    def commit_iso_time(self, commit: str) -> str:
+        """Committer timestamp in UTC ISO-8601 (``YYYY-MM-DDTHH:MM:SSZ``), for display only."""
+        raw = self.run("show", "-s", "--format=%ct", commit).strip()
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(int(raw), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     def signatures(self, commits: list[str], allowed_signers: str) -> dict[str, Signature]:
         """Each commit's signature, checked against the allowed-signers
         text ``allowed_signers``."""
