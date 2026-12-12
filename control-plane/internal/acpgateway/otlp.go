@@ -24,6 +24,11 @@ type OTLPEvent struct {
 	WorkstreamID          string
 	JobID                 string
 	Attempt               uint64
+	Principal             string
+	DelegatedBy           string
+	SessionMode           string
+	Provider              string
+	Adapter               string
 	Agent                 string
 	Model                 string
 	BillingMode           BillingMode
@@ -213,6 +218,21 @@ func (e *otlpExporter) eventAttrs(ev OTLPEvent) []otlpKV {
 		kvStr("acp.model", ev.Model),
 		kvStr("acp.stop_cause", ev.StopCause),
 		kvInt("acp.fallback_count", ev.FallbackCount),
+	}
+	if ev.Principal != "" {
+		attrs = append(attrs, kvStr("principal", ev.Principal))
+	}
+	if ev.DelegatedBy != "" {
+		attrs = append(attrs, kvStr("delegated_by", ev.DelegatedBy))
+	}
+	if ev.SessionMode != "" {
+		attrs = append(attrs, kvStr("session.mode", ev.SessionMode))
+	}
+	if ev.Provider != "" {
+		attrs = append(attrs, kvStr("acp.provider", ev.Provider))
+	}
+	if ev.Adapter != "" {
+		attrs = append(attrs, kvStr("acp.adapter", ev.Adapter))
 	}
 	if ev.BillingMode != "" {
 		norm := ev.BillingMode.Normalize()

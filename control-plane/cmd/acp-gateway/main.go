@@ -47,6 +47,16 @@ func runWithSignals(ctx context.Context, args []string, stderr io.Writer, sighup
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", os.Getenv("DEPLOY_ENV"), "deployment environment tag (deploy.env) for OTLP telemetry")
 	fs.StringVar(&cfg.QuotaStateFile, "quota-state-file", "", "optional persistent JSON file for subscription quota rolling windows and 429 calibration state")
 	fs.StringVar(&cfg.WorkBaseDir, "work-dir", "", "base directory for isolated empty per-session workdirs (defaults to TMPDIR)")
+	fs.StringVar(&cfg.CredentialBaseDir, "cred-dir", os.Getenv("ACP_GATEWAY_CRED_DIR"), "pod-local emptyDir directory for OpenBao-hydrated per-user credentials (no RWO PVC)")
+	fs.StringVar(&cfg.EgressURL, "egress-url", os.Getenv("EGRESS_URL"), "default cp-egress LLM gateway base URL for pi-http providers (e.g. http://cp-egress:8443/v1/llm)")
+	fs.StringVar(&cfg.EgressTokenFile, "egress-token-file", os.Getenv("EGRESS_TOKEN_FILE"), "optional bearer token file for cp-egress requests")
+	fs.StringVar(&cfg.OpenBao.Addr, "openbao-addr", os.Getenv("OPENBAO_ADDR"), "OpenBao base URL for per-user credential hydration (users/<uid>/<provider>)")
+	fs.StringVar(&cfg.OpenBao.TokenFile, "openbao-token-file", os.Getenv("OPENBAO_TOKEN_FILE"), "path to OpenBao token file")
+	fs.StringVar(&cfg.OpenBao.Mount, "openbao-mount", acpgateway.DefaultOpenBaoMount, "OpenBao KV v2 mount name")
+	fs.StringVar(&cfg.OpenBao.PathPrefix, "openbao-path-prefix", acpgateway.DefaultOpenBaoPathPrefix, "OpenBao KV path prefix under mount (default: users)")
+	fs.StringVar(&cfg.OpenBao.Namespace, "openbao-namespace", os.Getenv("OPENBAO_NAMESPACE"), "optional OpenBao namespace")
+	fs.StringVar(&cfg.OpenBao.CAFile, "openbao-ca-file", os.Getenv("OPENBAO_CA_FILE"), "optional CA certificate PEM for OpenBao HTTPS")
+	fs.BoolVar(&cfg.OpenBao.AllowHTTP, "allow-http-openbao", false, "permit plain http:// OpenBao URLs (for offline tests only)")
 	fs.BoolVar(&cfg.AllowLoopbackSandboxURL, "allow-loopback-sandbox", false, "permit loopback sandboxmcp http:// URLs (for offline tests only)")
 
 	if err := fs.Parse(args); err != nil {

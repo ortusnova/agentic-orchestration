@@ -478,3 +478,24 @@ func TestClientErrorClassificationAndRedaction(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildArgsMultiplexedAndCustomDriver(t *testing.T) {
+	single := buildArgs(Options{AppDataDir: "/tmp/app"})
+	if !slices.Contains(single, "--process-per-session") {
+		t.Fatalf("single-session agy args missing --process-per-session: %v", single)
+	}
+
+	mux := buildArgs(Options{Multiplexed: true, AppDataDir: "/tmp/app"})
+	if slices.Contains(mux, "--process-per-session") {
+		t.Fatalf("multiplexed agy args must omit --process-per-session: %v", mux)
+	}
+	if !slices.Contains(mux, "--stdio") {
+		t.Fatalf("multiplexed agy args missing --stdio: %v", mux)
+	}
+
+	custom := buildArgs(Options{Args: []string{"--stdio"}, ExtraArgs: []string{"--verbose"}})
+	wantCustom := []string{"--stdio", "--verbose"}
+	if !slices.Equal(custom, wantCustom) {
+		t.Fatalf("custom driver args = %v, want %v", custom, wantCustom)
+	}
+}
