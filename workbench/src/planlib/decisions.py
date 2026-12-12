@@ -160,68 +160,73 @@ def _breakdown_digests(git: Git, commit: str | None, path: str) -> tuple[dict[st
     return doc, digests
 
 
-def _merge_approvals(
+def _collect_merge_approvals(
     git: Git,
-    parent: str,
-    commit: str,
-    index: int,
-    order_offset: int,
-    in_force: KeysVersion,
-    explicit_stories: set[str],
+    pending_merges: list[tuple[int, str, str, int, KeysVersion, set[str]]],
 ) -> list[Record]:
-    """Synthesize approval records for new/revised covered stories brought in by
-    a merge commit signed by an ``approver`` key in ``in_force``."""
-    bd_changes = sorted(
-        (path for status, path in git.changes(parent, commit, "openspec/changes")
-         if status in ("A", "M") and _breakdown_change(path) is not None)
-    )
-    if not bd_changes:
+    """Batch-verify signatures of merge commits per ``KeysVersion``, then
+    synthesize approval records only for merge commits with a good ``approver``
+    signature."""
+    if not pending_merges:
         return []
-    if _NO_APPROVE_RE.search(git.commit_message(commit)):
-        return []
-    sig = git.signatures([commit], in_force.allowed_signers("approver")).get(commit)
-    if not sig or sig.status != "G":
-        return []
-    at = git.commit_iso_time(commit)
+    groups: dict[int, tuple[KeysVersion, list[tuple[int, str, str, int, KeysVersion, set[str]]]]] = {}
+    for item in pending_merges:
+        keys = item[4]
+        groups.setdefault(id(keys), (keys, []))[1].append(item)
     out: list[Record] = []
-    for path in bd_changes:
-        change = _breakdown_change(path)
-        assert change is not None
-        new_doc, new_digests = _breakdown_digests(git, commit, path)
-        if new_doc is None:
-            continue
-        _, old_digests = _breakdown_digests(git, parent, path)
-        for d in new_doc.get("deliverables") or []:
-            if not isinstance(d, dict) or not isinstance(d.get("id"), str):
+    for keys, items in groups.values():
+        sigs = git.signatures(sorted({c for _, _, c, _, _, _ in items}), keys.allowed_signers("approver"))
+        for index, parent, commit, order_offset, _keys, explicit_stories in items:
+            sig = sigs.get(commit)
+            if not sig or sig.status != "G":
                 continue
-            did = d["id"]
-            story_key = f"{change}/{did}"
-            if story_key in explicit_stories:
+            bd_changes = sorted(
+                (path for status, path in git.changes(parent, commit, "openspec/changes")
+                 if status in ("A", "M") and _breakdown_change(path) is not None)
+            )
+            if not bd_changes:
                 continue
-            digest = new_digests.get(did)
-            if not digest or old_digests.get(did) == digest:
+            if _NO_APPROVE_RE.search(git.commit_message(commit)):
                 continue
-            if not d.get("covers"):
-                continue
-            if d.get("review") == "ui" and not d.get("prototype"):
-                continue
-            if d.get("delivered_by"):
-                continue
-            out.append(Record(
-                path=f"commit:{commit}",
-                doc={
-                    "schema_version": 1,
-                    "decision": "approve",
-                    "story": story_key,
-                    "digest": digest,
-                    "previous": "none",
-                    "by": sig.signer,
-                    "at": at,
-                },
-                commit=commit,
-                arrival=(index, order_offset, story_key),
-                from_signed_merge=True,
-            ))
+            at = git.commit_iso_time(commit)
+            for path in bd_changes:
+                change = _breakdown_change(path)
+                assert change is not None
+                new_doc, new_digests = _breakdown_digests(git, commit, path)
+                if new_doc is None:
+                    continue
+                _, old_digests = _breakdown_digests(git, parent, path)
+                for d in new_doc.get("deliverables") or []:
+                    if not isinstance(d, dict) or not isinstance(d.get("id"), str):
+                        continue
+                    did = d["id"]
+                    story_key = f"{change}/{did}"
+                    if story_key in explicit_stories:
+                        continue
+                    digest = new_digests.get(did)
+                    if not digest or old_digests.get(did) == digest:
+                        continue
+                    if not d.get("covers"):
+                        continue
+                    if d.get("review") == "ui" and not d.get("prototype"):
+                        continue
+                    if d.get("delivered_by"):
+                        continue
+                    out.append(Record(
+                        path=f"commit:{commit}",
+                        doc={
+                            "schema_version": 1,
+                            "decision": "approve",
+                            "story": story_key,
+                            "digest": digest,
+                            "previous": "none",
+                            "by": sig.signer,
+                            "at": at,
+                        },
+                        commit=commit,
+                        arrival=(index, order_offset, story_key),
+                        from_signed_merge=True,
+                    ))
     return out
 
 
@@ -231,12 +236,23 @@ def _walk(git: Git, schemas: Schemas, log: DecisionLog, *, root_key: str | None,
     keys_broken = False
     added: dict[str, tuple[str, str]] = {}    # record path -> (adding commit, blob)
     pending: list[tuple[Record, str, KeysVersion | None]] = []   # record, adding commit, keys in force
+    pending_merges: list[tuple[int, str, str, int, KeysVersion, set[str]]] = []
 
-    for index, commit in enumerate(git.first_parent(log.tip, "openspec")):
-        parents = git.parents(commit)
+    decision_commits = set(git.first_parent(log.tip, DECISIONS_DIR))
+    merge_bd_commits = set(git.first_parent_merges(log.tip, ":(glob)openspec/changes/*/breakdown.yaml")) if log.checked else set()
+    relevant = decision_commits | merge_bd_commits
+    if not relevant:
+        return
+    ordered = [
+        (commit, parents)
+        for commit, parents in git.first_parent_with_parents(log.tip)
+        if commit in relevant
+    ]
+
+    for index, (commit, parents) in enumerate(ordered):
         parent = parents[0] if parents else None
         is_merge = parent is not None and len(parents) > 1
-        changes = git.changes(parent, commit, DECISIONS_DIR)
+        changes = git.changes(parent, commit, DECISIONS_DIR) if commit in decision_commits else []
         in_force = keys   # the version before this first-parent commit
         order = {c: i for i, c in enumerate(git.brought_in(parent, commit))} if is_merge and changes else {}
         adders = git.adding_commits(parent, commit, DECISIONS_DIR) if is_merge and changes else {}
@@ -290,10 +306,12 @@ def _walk(git: Git, schemas: Schemas, log: DecisionLog, *, root_key: str | None,
             log.records.append(record)
             pending.append((record, adder or "", in_force))
 
-        if is_merge and log.checked and not keys_broken and in_force is not None:
-            log.records.extend(_merge_approvals(
-                git, parent, commit, index, len(order) + 1, in_force, explicit_stories,
-            ))
+        if is_merge and commit in merge_bd_commits and log.checked and not keys_broken and in_force is not None:
+            pending_merges.append((index, parent, commit, len(order) + 1, in_force, explicit_stories))
+
+    if pending_merges:
+        log.records.extend(_collect_merge_approvals(git, pending_merges))
+        log.records.sort(key=lambda r: r.arrival)
 
     log.keys = keys
     if keys is not None:

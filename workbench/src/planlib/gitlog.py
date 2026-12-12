@@ -57,6 +57,24 @@ class Git:
         out = self.run("rev-list", "--first-parent", "--reverse", tip, "--", path)
         return out.split()
 
+    def first_parent_merges(self, tip: str, path: str) -> list[str]:
+        """First-parent merge commits up to ``tip`` touching ``path``, oldest first."""
+        out = self.run("rev-list", "--first-parent", "--merges", "--reverse", tip, "--", path)
+        return out.split()
+
+    def first_parent_with_parents(self, tip: str, *paths: str) -> list[tuple[str, list[str]]]:
+        """First-parent commits touching any of ``paths`` with their parents, oldest first."""
+        args = ["rev-list", "--first-parent", "--parents", "--reverse", tip]
+        if paths:
+            args += ["--", *paths]
+        out = self.run(*args)
+        rows: list[tuple[str, list[str]]] = []
+        for line in out.splitlines():
+            parts = line.split()
+            if parts:
+                rows.append((parts[0], parts[1:]))
+        return rows
+
     def parents(self, commit: str) -> list[str]:
         return self.run("rev-list", "--parents", "-n", "1", commit).split()[1:]
 
