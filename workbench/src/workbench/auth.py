@@ -70,11 +70,23 @@ class Identity:
     email: str
     roles: tuple[str, ...]
     mode: str  # "oidc" or "local"
+    username: str = ""
+    groups: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
         """The stable identity as one string: issuer and subject."""
         return f"{self.iss}|{self.sub}"
+
+    @property
+    def principal(self) -> str:
+        """Canonical ``user:<username>`` principal identifier for Space ACL checks."""
+        ident = self.username.strip() or self.sub.strip()
+        if not ident:
+            return ""
+        if ident.startswith("user:"):
+            return ident
+        return f"user:{ident}"
 
     def has(self, role: str) -> bool:
         return role in self.roles
@@ -145,7 +157,8 @@ def proxy_identity(
     username = (user or "").strip()
     if not username:
         return None
-    member_groups = set(parse_proxy_groups(groups))
+    parsed_groups = tuple(dict.fromkeys(parse_proxy_groups(groups)))
+    member_groups = set(parsed_groups)
     approver_groups = set(parse_proxy_groups(approver_group))
     planner_groups = set(parse_proxy_groups(planner_group))
     if approver_groups and member_groups & approver_groups:
@@ -163,6 +176,8 @@ def proxy_identity(
         email=(email or "").strip(),
         roles=roles,
         mode="proxy",
+        username=username,
+        groups=parsed_groups,
     )
 
 
@@ -190,10 +205,15 @@ class Sessions:
         self.max_age = max_age
 
     def issue(self, identity: Identity) -> str:
-        return self._serializer.dumps({
+        payload: dict = {
             "iss": identity.iss, "sub": identity.sub, "name": identity.name, "email": identity.email,
             "roles": list(identity.roles), "mode": identity.mode, "nonce": secrets.token_hex(8),
-        })
+        }
+        if identity.username:
+            payload["username"] = identity.username
+        if identity.groups:
+            payload["groups"] = list(identity.groups)
+        return self._serializer.dumps(payload)
 
     def identity(self, cookie: str | None) -> Identity | None:
         """The identity of a valid cookie. A cookie from before identities, or
@@ -209,8 +229,18 @@ class Sessions:
         roles = tuple(r for r in data.get("roles", []) if r in (PLANNER, APPROVER))
         if not roles:
             return None
-        return Identity(iss=data["iss"], sub=data["sub"], name=str(data.get("name", "")), email=str(data.get("email", "")),
-                        roles=roles, mode=str(data.get("mode", "oidc")))
+        raw_groups = data.get("groups") or []
+        groups = tuple(str(g).strip() for g in raw_groups if str(g).strip()) if isinstance(raw_groups, list) else ()
+        return Identity(
+            iss=data["iss"],
+            sub=data["sub"],
+            name=str(data.get("name", "")),
+            email=str(data.get("email", "")),
+            roles=roles,
+            mode=str(data.get("mode", "oidc")),
+            username=str(data.get("username", "")),
+            groups=groups,
+        )
 
     def valid(self, cookie: str | None) -> bool:
         return self.identity(cookie) is not None

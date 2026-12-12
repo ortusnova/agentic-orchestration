@@ -32,6 +32,7 @@ from .backlog_projection import empty_backlog, sync_backlog_attention
 from .delivery import GitHubClient, GitHubError
 from .escalations import EscalationEmitter
 from .execution_store import ExecutionStore, ExecutionStoreError
+from .files_policy import FilesBindingError, FilesBindingRequest, FilesPolicyEngine
 from .forge_sync import (
     MAX_WEBHOOK_BODY,
     ForgeSyncService,
@@ -67,6 +68,19 @@ class V1InboxCreateBody(BaseModel):
 
 class ForgeSyncBody(BaseModel):
     repositories: list[str] | None = None
+
+
+class FilesBindingBody(BaseModel):
+    uri: str
+    mode: str = "ro"
+    mount_path: str = "/workspace"
+    max_workspace_mb: int | None = None
+
+
+class SessionGrantRequestBody(BaseModel):
+    profile: str
+    bindings: list[FilesBindingBody] = Field(default_factory=list)
+    session_id: str = ""
 
 
 def _store_error(exc: ExecutionStoreError) -> HTTPException:
@@ -148,6 +162,7 @@ def v1_router(
     require_role,
     escalation_emitter: EscalationEmitter | None = None,
     github: GitHubClient | None = None,
+    files_policy: FilesPolicyEngine | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
     planner = require_role(PLANNER)
@@ -373,5 +388,72 @@ def v1_router(
         except GitHubError as exc:
             raise HTTPException(status_code=502, detail={"code": "forge_error", "message": str(exc)}) from exc
         raise HTTPException(status_code=409, detail=handoff)
+
+    def _to_binding_requests(items: list[FilesBindingBody]) -> list[FilesBindingRequest]:
+        return [
+            FilesBindingRequest(
+                uri=b.uri,
+                mode=b.mode,
+                mount_path=b.mount_path,
+                max_workspace_mb=b.max_workspace_mb,
+            )
+            for b in items
+        ]
+
+    @router.post("/sessions/validate-bindings")
+    async def validate_session_bindings(
+        body: SessionGrantRequestBody,
+        who: Identity = Depends(planner),
+    ) -> dict[str, Any]:
+        """Validate ``files://`` bindings against Authentik Space ACLs and ``session_profiles`` fail-closed."""
+        if files_policy is None:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "files_policy_unconfigured", "message": "files:// workspace policy is not configured"},
+            )
+        try:
+            profile, validated = files_policy.validate_bindings(
+                who,
+                body.profile,
+                _to_binding_requests(body.bindings),
+            )
+        except FilesBindingError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from None
+        return {
+            "valid": True,
+            "profile": profile.name,
+            "principal": who.principal,
+            "groups": list(who.groups),
+            "bindings": [b.as_dict() for b in validated],
+        }
+
+    @router.post("/sessions/capability-grants", status_code=201)
+    async def mint_session_capability_grant(
+        body: SessionGrantRequestBody,
+        who: Identity = Depends(planner),
+    ) -> JSONResponse:
+        """Enforce Space ACLs & ``session_profiles`` fail-closed before minting a session capability grant."""
+        if files_policy is None:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "files_policy_unconfigured", "message": "files:// workspace policy is not configured"},
+            )
+        try:
+            grant = files_policy.mint_capability_grant(
+                who,
+                body.profile,
+                _to_binding_requests(body.bindings),
+                session_id=body.session_id,
+            )
+        except FilesBindingError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from None
+        log.info(
+            "v1 session grant: %s minted %s (profile=%s, bindings=%d)",
+            who.key,
+            grant.grant_id,
+            grant.profile,
+            len(grant.bindings),
+        )
+        return JSONResponse(grant.as_dict(), status_code=201, headers={"Cache-Control": "no-store"})
 
     return router

@@ -21,6 +21,7 @@ from .acl import (
     require_caller_acl,
     validate_acl_scope,
     validate_namespace,
+    validate_space_metadata,
 )
 from .migrations import (
     DEFAULT_EMBEDDING_DIMENSION,
@@ -49,60 +50,72 @@ CREATE TABLE IF NOT EXISTS org_context_migrations (
 );
 
 CREATE TABLE IF NOT EXISTS context_sources (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    source_type TEXT NOT NULL,
-    uri         TEXT NOT NULL DEFAULT '',
-    acl_scope   TEXT NOT NULL
-                CHECK (
-                    acl_scope IN ('public', 'operator-private')
-                    OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
-                ),
-    namespace   TEXT NOT NULL DEFAULT 'default'
-                CHECK (length(trim(namespace)) > 0),
-    metadata    TEXT NOT NULL DEFAULT '{}',
-    created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    source_type     TEXT NOT NULL,
+    uri             TEXT NOT NULL DEFAULT '',
+    acl_scope       TEXT NOT NULL
+                    CHECK (
+                        acl_scope IN ('public', 'operator-private')
+                        OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
+                        OR (acl_scope LIKE 'space:%' AND length(acl_scope) > 6)
+                    ),
+    namespace       TEXT NOT NULL DEFAULT 'default'
+                    CHECK (length(trim(namespace)) > 0),
+    space_id        TEXT NOT NULL DEFAULT '',
+    owner_principal TEXT NOT NULL DEFAULT '',
+    allowed_groups  TEXT NOT NULL DEFAULT '[]',
+    metadata        TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS context_documents (
-    id           TEXT PRIMARY KEY,
-    source_id    TEXT NOT NULL REFERENCES context_sources(id) ON DELETE CASCADE,
-    external_id  TEXT NOT NULL,
-    title        TEXT NOT NULL DEFAULT '',
-    uri          TEXT NOT NULL DEFAULT '',
-    content_hash TEXT NOT NULL DEFAULT '',
-    acl_scope    TEXT NOT NULL
-                 CHECK (
-                     acl_scope IN ('public', 'operator-private')
-                     OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
-                 ),
-    namespace    TEXT NOT NULL DEFAULT 'default'
-                 CHECK (length(trim(namespace)) > 0),
-    metadata     TEXT NOT NULL DEFAULT '{}',
-    created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL,
+    id              TEXT PRIMARY KEY,
+    source_id       TEXT NOT NULL REFERENCES context_sources(id) ON DELETE CASCADE,
+    external_id     TEXT NOT NULL,
+    title           TEXT NOT NULL DEFAULT '',
+    uri             TEXT NOT NULL DEFAULT '',
+    content_hash    TEXT NOT NULL DEFAULT '',
+    acl_scope       TEXT NOT NULL
+                    CHECK (
+                        acl_scope IN ('public', 'operator-private')
+                        OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
+                        OR (acl_scope LIKE 'space:%' AND length(acl_scope) > 6)
+                    ),
+    namespace       TEXT NOT NULL DEFAULT 'default'
+                    CHECK (length(trim(namespace)) > 0),
+    space_id        TEXT NOT NULL DEFAULT '',
+    owner_principal TEXT NOT NULL DEFAULT '',
+    allowed_groups  TEXT NOT NULL DEFAULT '[]',
+    metadata        TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
     UNIQUE (source_id, external_id)
 );
 
 CREATE TABLE IF NOT EXISTS context_chunks (
-    id             TEXT PRIMARY KEY,
-    document_id    TEXT NOT NULL REFERENCES context_documents(id) ON DELETE CASCADE,
-    source_id      TEXT NOT NULL REFERENCES context_sources(id) ON DELETE CASCADE,
-    chunk_index    INTEGER NOT NULL CHECK (chunk_index >= 0),
-    content        TEXT NOT NULL,
-    token_count    INTEGER NOT NULL DEFAULT 0 CHECK (token_count >= 0),
-    acl_scope      TEXT NOT NULL
-                   CHECK (
-                       acl_scope IN ('public', 'operator-private')
-                       OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
-                   ),
-    namespace      TEXT NOT NULL DEFAULT 'default'
-                   CHECK (length(trim(namespace)) > 0),
-    embedding_json TEXT,
-    metadata       TEXT NOT NULL DEFAULT '{}',
-    created_at     TEXT NOT NULL,
-    updated_at     TEXT NOT NULL,
+    id              TEXT PRIMARY KEY,
+    document_id     TEXT NOT NULL REFERENCES context_documents(id) ON DELETE CASCADE,
+    source_id       TEXT NOT NULL REFERENCES context_sources(id) ON DELETE CASCADE,
+    chunk_index     INTEGER NOT NULL CHECK (chunk_index >= 0),
+    content         TEXT NOT NULL,
+    token_count     INTEGER NOT NULL DEFAULT 0 CHECK (token_count >= 0),
+    acl_scope       TEXT NOT NULL
+                    CHECK (
+                        acl_scope IN ('public', 'operator-private')
+                        OR (acl_scope LIKE 'workstream:%' AND length(acl_scope) > 11)
+                        OR (acl_scope LIKE 'space:%' AND length(acl_scope) > 6)
+                    ),
+    namespace       TEXT NOT NULL DEFAULT 'default'
+                    CHECK (length(trim(namespace)) > 0),
+    space_id        TEXT NOT NULL DEFAULT '',
+    owner_principal TEXT NOT NULL DEFAULT '',
+    allowed_groups  TEXT NOT NULL DEFAULT '[]',
+    embedding_json  TEXT,
+    metadata        TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
     UNIQUE (document_id, chunk_index)
 );
 
@@ -111,6 +124,12 @@ CREATE INDEX IF NOT EXISTS idx_context_chunks_acl_scope
 
 CREATE INDEX IF NOT EXISTS idx_context_chunks_acl_namespace
     ON context_chunks (acl_scope, namespace);
+
+CREATE INDEX IF NOT EXISTS idx_context_chunks_space_id
+    ON context_chunks (space_id);
+
+CREATE INDEX IF NOT EXISTS idx_context_chunks_owner_principal
+    ON context_chunks (owner_principal);
 
 CREATE INDEX IF NOT EXISTS idx_context_chunks_document_id
     ON context_chunks (document_id);
@@ -124,8 +143,14 @@ CREATE INDEX IF NOT EXISTS idx_context_documents_source_id
 CREATE INDEX IF NOT EXISTS idx_context_documents_acl_namespace
     ON context_documents (acl_scope, namespace);
 
+CREATE INDEX IF NOT EXISTS idx_context_documents_space_owner
+    ON context_documents (space_id, owner_principal);
+
 CREATE INDEX IF NOT EXISTS idx_context_sources_acl_namespace
     ON context_sources (acl_scope, namespace);
+
+CREATE INDEX IF NOT EXISTS idx_context_sources_space_owner
+    ON context_sources (space_id, owner_principal);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS context_chunks_fts USING fts5(
     chunk_id UNINDEXED,
@@ -233,6 +258,27 @@ def _parse_metadata(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _parse_allowed_groups(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return tuple(str(g) for g in raw if str(g).strip())
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or text in ("[]", "{}"):
+            return ()
+        if text.startswith("["):
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return tuple(str(g) for g in parsed if str(g).strip())
+        if text.startswith("{") and text.endswith("}"):
+            inner = text[1:-1].strip()
+            if not inner:
+                return ()
+            return tuple(part.strip().strip('"') for part in inner.split(",") if part.strip())
+    return ()
+
+
 def _parse_timestamp(raw: Any) -> datetime | None:
     if raw is None:
         return None
@@ -260,12 +306,40 @@ def _build_fts5_query(query_text: str) -> str | None:
     return " OR ".join(f'"{tok}"' for tok in seen)
 
 
+def _assert_source_acl(src: ContextSource, acl: CallerACL) -> None:
+    if not acl.allows_record(
+        src.acl_scope,
+        src.namespace,
+        space_id=src.space_id,
+        owner_principal=src.owner_principal,
+        allowed_groups=src.allowed_groups,
+    ):
+        raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+
+
+def _assert_document_acl(doc: ContextDocument, acl: CallerACL) -> None:
+    if not acl.allows_record(
+        doc.acl_scope,
+        doc.namespace,
+        space_id=doc.space_id,
+        owner_principal=doc.owner_principal,
+        allowed_groups=doc.allowed_groups,
+    ):
+        raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+
+
 def _assert_chunk_acl(chunk: ContextChunk, acl: CallerACL) -> None:
-    if not acl.allows(chunk.acl_scope, chunk.namespace):
+    if not acl.allows_record(
+        chunk.acl_scope,
+        chunk.namespace,
+        space_id=chunk.space_id,
+        owner_principal=chunk.owner_principal,
+        allowed_groups=chunk.allowed_groups,
+    ):
         raise ACLError(
             f"Defense-in-depth ACL violation: chunk {chunk.id!r} "
-            f"(scope={chunk.acl_scope!r}, namespace={chunk.namespace!r}) "
-            "is outside caller ACL"
+            f"(scope={chunk.acl_scope!r}, namespace={chunk.namespace!r}, "
+            f"space_id={chunk.space_id!r}) is outside caller ACL"
         )
 
 
@@ -475,6 +549,12 @@ class PostgresContextStore:
     def upsert_source(self, source: ContextSource) -> ContextSource:
         acl_scope = validate_acl_scope(source.acl_scope)
         namespace = validate_namespace(source.namespace)
+        space_id, owner_principal, allowed_groups = validate_space_metadata(
+            acl_scope=acl_scope,
+            space_id=source.space_id,
+            owner_principal=source.owner_principal,
+            allowed_groups=source.allowed_groups,
+        )
         if not source.id.strip():
             raise ValueError("source.id must not be empty")
         if not source.name.strip():
@@ -489,19 +569,24 @@ class PostgresContextStore:
                     cur.execute(
                         """
                         INSERT INTO context_sources (
-                            id, name, source_type, uri, acl_scope, namespace, metadata
+                            id, name, source_type, uri, acl_scope, namespace,
+                            space_id, owner_principal, allowed_groups, metadata
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::text[], %s::jsonb)
                         ON CONFLICT (id) DO UPDATE SET
                             name = EXCLUDED.name,
                             source_type = EXCLUDED.source_type,
                             uri = EXCLUDED.uri,
                             acl_scope = EXCLUDED.acl_scope,
                             namespace = EXCLUDED.namespace,
+                            space_id = EXCLUDED.space_id,
+                            owner_principal = EXCLUDED.owner_principal,
+                            allowed_groups = EXCLUDED.allowed_groups,
                             metadata = EXCLUDED.metadata,
                             updated_at = NOW()
                         RETURNING id, name, source_type, uri, acl_scope, namespace,
-                                  metadata, created_at, updated_at
+                                  metadata, created_at, updated_at,
+                                  space_id, owner_principal, allowed_groups
                         """,
                         (
                             source.id,
@@ -510,6 +595,9 @@ class PostgresContextStore:
                             source.uri,
                             acl_scope,
                             namespace,
+                            space_id,
+                            owner_principal,
+                            list(allowed_groups),
                             json.dumps(source.metadata),
                         ),
                     )
@@ -524,16 +612,15 @@ class PostgresContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return None
-        clauses = ["id = %s", "acl_scope = ANY(%s)"]
-        params: list[Any] = [source_id, list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses = ["id = %s"]
+        params: list[Any] = [source_id]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         sql = (
             "SELECT id, name, source_type, uri, acl_scope, namespace, "
-            "metadata, created_at, updated_at "
+            "metadata, created_at, updated_at, space_id, owner_principal, allowed_groups "
             f"FROM context_sources WHERE {' AND '.join(clauses)}"
         )
         with self._lock:
@@ -548,8 +635,7 @@ class PostgresContextStore:
         if row is None:
             return None
         src = _row_to_source(row)
-        if not caller_acl.allows(src.acl_scope, src.namespace):
-            raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+        _assert_source_acl(src, caller_acl)
         return src
 
     def list_sources(
@@ -561,19 +647,14 @@ class PostgresContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return []
-        clauses = ["acl_scope = ANY(%s)"]
-        params: list[Any] = [list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses, params = _pg_acl_clauses(caller_acl)
         if source_type is not None:
             clauses.append("source_type = %s")
             params.append(source_type)
 
         sql = (
             "SELECT id, name, source_type, uri, acl_scope, namespace, "
-            "metadata, created_at, updated_at "
+            "metadata, created_at, updated_at, space_id, owner_principal, allowed_groups "
             f"FROM context_sources WHERE {' AND '.join(clauses)} ORDER BY id ASC"
         )
         with self._lock:
@@ -587,13 +668,18 @@ class PostgresContextStore:
                 raise
         sources = [_row_to_source(row) for row in rows]
         for src in sources:
-            if not caller_acl.allows(src.acl_scope, src.namespace):
-                raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+            _assert_source_acl(src, caller_acl)
         return sources
 
     def upsert_document(self, document: ContextDocument) -> ContextDocument:
         acl_scope = validate_acl_scope(document.acl_scope)
         namespace = validate_namespace(document.namespace)
+        space_id, owner_principal, allowed_groups = validate_space_metadata(
+            acl_scope=acl_scope,
+            space_id=document.space_id,
+            owner_principal=document.owner_principal,
+            allowed_groups=document.allowed_groups,
+        )
         if not document.id.strip():
             raise ValueError("document.id must not be empty")
         if not document.source_id.strip():
@@ -609,9 +695,10 @@ class PostgresContextStore:
                         """
                         INSERT INTO context_documents (
                             id, source_id, external_id, title, uri, content_hash,
-                            acl_scope, namespace, metadata
+                            acl_scope, namespace, space_id, owner_principal, allowed_groups,
+                            metadata
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::text[], %s::jsonb)
                         ON CONFLICT (id) DO UPDATE SET
                             source_id = EXCLUDED.source_id,
                             external_id = EXCLUDED.external_id,
@@ -620,10 +707,14 @@ class PostgresContextStore:
                             content_hash = EXCLUDED.content_hash,
                             acl_scope = EXCLUDED.acl_scope,
                             namespace = EXCLUDED.namespace,
+                            space_id = EXCLUDED.space_id,
+                            owner_principal = EXCLUDED.owner_principal,
+                            allowed_groups = EXCLUDED.allowed_groups,
                             metadata = EXCLUDED.metadata,
                             updated_at = NOW()
                         RETURNING id, source_id, external_id, title, uri, content_hash,
-                                  acl_scope, namespace, metadata, created_at, updated_at
+                                  acl_scope, namespace, metadata, created_at, updated_at,
+                                  space_id, owner_principal, allowed_groups
                         """,
                         (
                             document.id,
@@ -634,6 +725,9 @@ class PostgresContextStore:
                             document.content_hash,
                             acl_scope,
                             namespace,
+                            space_id,
+                            owner_principal,
+                            list(allowed_groups),
                             json.dumps(document.metadata),
                         ),
                     )
@@ -648,16 +742,16 @@ class PostgresContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return None
-        clauses = ["id = %s", "acl_scope = ANY(%s)"]
-        params: list[Any] = [document_id, list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses = ["id = %s"]
+        params: list[Any] = [document_id]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         sql = (
             "SELECT id, source_id, external_id, title, uri, content_hash, "
-            "acl_scope, namespace, metadata, created_at, updated_at "
+            "acl_scope, namespace, metadata, created_at, updated_at, "
+            "space_id, owner_principal, allowed_groups "
             f"FROM context_documents WHERE {' AND '.join(clauses)}"
         )
         with self._lock:
@@ -672,8 +766,7 @@ class PostgresContextStore:
         if row is None:
             return None
         doc = _row_to_document(row)
-        if not caller_acl.allows(doc.acl_scope, doc.namespace):
-            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        _assert_document_acl(doc, caller_acl)
         return doc
 
     def get_document_by_external_id(
@@ -694,7 +787,8 @@ class PostgresContextStore:
 
         sql = (
             "SELECT id, source_id, external_id, title, uri, content_hash, "
-            "acl_scope, namespace, metadata, created_at, updated_at "
+            "acl_scope, namespace, metadata, created_at, updated_at, "
+            "space_id, owner_principal, allowed_groups "
             f"FROM context_documents WHERE {' AND '.join(clauses)}"
         )
         with self._lock:
@@ -709,8 +803,7 @@ class PostgresContextStore:
         if row is None:
             return None
         doc = _row_to_document(row)
-        if not caller_acl.allows(doc.acl_scope, doc.namespace):
-            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        _assert_document_acl(doc, caller_acl)
         return doc
 
     def list_documents(
@@ -730,7 +823,8 @@ class PostgresContextStore:
 
         sql = (
             "SELECT id, source_id, external_id, title, uri, content_hash, "
-            "acl_scope, namespace, metadata, created_at, updated_at "
+            "acl_scope, namespace, metadata, created_at, updated_at, "
+            "space_id, owner_principal, allowed_groups "
             f"FROM context_documents WHERE {' AND '.join(clauses)} "
             "ORDER BY external_id ASC, id ASC"
         )
@@ -748,20 +842,18 @@ class PostgresContextStore:
                 raise
         docs = [_row_to_document(row) for row in rows]
         for doc in docs:
-            if not caller_acl.allows(doc.acl_scope, doc.namespace):
-                raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+            _assert_document_acl(doc, caller_acl)
         return docs
 
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return False
-        clauses = ["id = %s", "acl_scope = ANY(%s)"]
-        params: list[Any] = [document_id, list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses = ["id = %s"]
+        params: list[Any] = [document_id]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         with self._lock:
             conn = self._require_conn()
@@ -791,7 +883,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT id, source_id, title, uri, acl_scope, namespace
+                        SELECT id, source_id, title, uri, acl_scope, namespace,
+                               space_id, owner_principal, allowed_groups
                         FROM context_documents
                         WHERE id = %s
                         """,
@@ -800,7 +893,18 @@ class PostgresContextStore:
                     doc_row = cur.fetchone()
                     if doc_row is None:
                         raise KeyError(f"Document {document_id!r} does not exist")
-                    _, source_id, doc_title, doc_uri, doc_acl, doc_ns = doc_row
+                    (
+                        _,
+                        source_id,
+                        doc_title,
+                        doc_uri,
+                        doc_acl,
+                        doc_ns,
+                        doc_space,
+                        doc_owner,
+                        doc_groups,
+                    ) = doc_row
+                    doc_groups_tuple = _parse_allowed_groups(doc_groups)
 
                     if replace_existing:
                         cur.execute(
@@ -825,6 +929,24 @@ class PostgresContextStore:
                             if item.namespace is not None
                             else validate_namespace(doc_ns)
                         )
+                        chunk_space, chunk_owner, chunk_groups = validate_space_metadata(
+                            acl_scope=chunk_acl,
+                            space_id=(
+                                item.space_id
+                                if item.space_id is not None
+                                else str(doc_space or "")
+                            ),
+                            owner_principal=(
+                                item.owner_principal
+                                if item.owner_principal is not None
+                                else str(doc_owner or "")
+                            ),
+                            allowed_groups=(
+                                item.allowed_groups
+                                if item.allowed_groups is not None
+                                else doc_groups_tuple
+                            ),
+                        )
                         embedding_literal: str | None = None
                         if item.embedding is not None:
                             validated_vec = validate_embedding(
@@ -837,9 +959,16 @@ class PostgresContextStore:
                             """
                             INSERT INTO context_chunks (
                                 id, document_id, source_id, chunk_index, content,
-                                token_count, acl_scope, namespace, embedding, metadata
+                                token_count, acl_scope, namespace,
+                                space_id, owner_principal, allowed_groups,
+                                embedding, metadata
                             )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb)
+                            VALUES (
+                                %s, %s, %s, %s, %s,
+                                %s, %s, %s,
+                                %s, %s, %s::text[],
+                                %s::vector, %s::jsonb
+                            )
                             ON CONFLICT (id) DO UPDATE SET
                                 document_id = EXCLUDED.document_id,
                                 source_id = EXCLUDED.source_id,
@@ -848,12 +977,16 @@ class PostgresContextStore:
                                 token_count = EXCLUDED.token_count,
                                 acl_scope = EXCLUDED.acl_scope,
                                 namespace = EXCLUDED.namespace,
+                                space_id = EXCLUDED.space_id,
+                                owner_principal = EXCLUDED.owner_principal,
+                                allowed_groups = EXCLUDED.allowed_groups,
                                 embedding = EXCLUDED.embedding,
                                 metadata = EXCLUDED.metadata,
                                 updated_at = NOW()
                             RETURNING id, document_id, source_id, chunk_index, content,
                                       token_count, acl_scope, namespace, embedding::text,
-                                      metadata, created_at, updated_at
+                                      metadata, created_at, updated_at,
+                                      space_id, owner_principal, allowed_groups
                             """,
                             (
                                 chunk_id,
@@ -864,6 +997,9 @@ class PostgresContextStore:
                                 item.token_count,
                                 chunk_acl,
                                 chunk_ns,
+                                chunk_space,
+                                chunk_owner,
+                                list(chunk_groups),
                                 embedding_literal,
                                 json.dumps(item.metadata),
                             ),
@@ -880,17 +1016,18 @@ class PostgresContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return None
-        clauses = ["c.id = %s", "c.acl_scope = ANY(%s)"]
-        params: list[Any] = [chunk_id, list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("c.namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses = ["c.id = %s"]
+        params: list[Any] = [chunk_id]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
             "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
-            "c.metadata, c.created_at, c.updated_at, d.title, d.uri "
+            "c.metadata, c.created_at, c.updated_at, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "d.title, d.uri "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
             f"WHERE {' AND '.join(clauses)}"
@@ -906,7 +1043,7 @@ class PostgresContextStore:
                 raise
         if row is None:
             return None
-        chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+        chunk = _pg_joined_row_to_chunk(row)
         _assert_chunk_acl(chunk, caller_acl)
         return chunk
 
@@ -929,7 +1066,9 @@ class PostgresContextStore:
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
             "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
-            "c.metadata, c.created_at, c.updated_at, d.title, d.uri "
+            "c.metadata, c.created_at, c.updated_at, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "d.title, d.uri "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
             f"WHERE {' AND '.join(clauses)} "
@@ -949,7 +1088,7 @@ class PostgresContextStore:
                 raise
         chunks: list[ContextChunk] = []
         for row in rows:
-            chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+            chunk = _pg_joined_row_to_chunk(row)
             _assert_chunk_acl(chunk, caller_acl)
             chunks.append(chunk)
         return chunks
@@ -975,12 +1114,11 @@ class PostgresContextStore:
         )
         vec_literal = format_pgvector(vec)
 
-        clauses = ["c.embedding IS NOT NULL", "c.acl_scope = ANY(%s)"]
-        params: list[Any] = [vec_literal, list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("c.namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses = ["c.embedding IS NOT NULL"]
+        params: list[Any] = [vec_literal]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
         if norm_sources is not None:
             clauses.append("c.source_id = ANY(%s)")
             params.append(list(norm_sources))
@@ -989,7 +1127,9 @@ class PostgresContextStore:
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
             "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
-            "c.metadata, c.created_at, c.updated_at, d.title, d.uri, "
+            "c.metadata, c.created_at, c.updated_at, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "d.title, d.uri, "
             "(1.0 - (c.embedding <=> %s::vector)) AS score "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
@@ -1009,9 +1149,9 @@ class PostgresContextStore:
 
         results: list[RankedChunk] = []
         for idx, row in enumerate(rows, start=1):
-            chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+            chunk, score = _pg_scored_row_to_chunk(row)
             _assert_chunk_acl(chunk, caller_acl)
-            results.append(RankedChunk(chunk=chunk, score=float(row[14]), rank=idx))
+            results.append(RankedChunk(chunk=chunk, score=score, rank=idx))
         return results
 
     def fts_search(
@@ -1029,12 +1169,11 @@ class PostgresContextStore:
         if norm_sources is not None and not norm_sources:
             return []
 
-        clauses = ["c.content_tsv @@ q.tsq", "c.acl_scope = ANY(%s)"]
-        params: list[Any] = [query_text, list(caller_acl.sorted_scopes())]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append("c.namespace = ANY(%s)")
-            params.append(list(namespaces))
+        clauses = ["c.content_tsv @@ q.tsq"]
+        params: list[Any] = [query_text]
+        acl_clauses, acl_params = _pg_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
         if norm_sources is not None:
             clauses.append("c.source_id = ANY(%s)")
             params.append(list(norm_sources))
@@ -1044,7 +1183,9 @@ class PostgresContextStore:
             "WITH q AS (SELECT websearch_to_tsquery('english', %s) AS tsq) "
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
             "c.token_count, c.acl_scope, c.namespace, c.embedding::text, "
-            "c.metadata, c.created_at, c.updated_at, d.title, d.uri, "
+            "c.metadata, c.created_at, c.updated_at, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "d.title, d.uri, "
             "ts_rank_cd(c.content_tsv, q.tsq) AS score "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
@@ -1065,9 +1206,9 @@ class PostgresContextStore:
 
         results: list[RankedChunk] = []
         for idx, row in enumerate(rows, start=1):
-            chunk = _row_to_chunk(row[:12], title=row[12], uri=row[13])
+            chunk, score = _pg_scored_row_to_chunk(row)
             _assert_chunk_acl(chunk, caller_acl)
-            results.append(RankedChunk(chunk=chunk, score=float(row[14]), rank=idx))
+            results.append(RankedChunk(chunk=chunk, score=score, rank=idx))
         return results
 
 
@@ -1156,6 +1297,12 @@ class SQLiteContextStore:
     def upsert_source(self, source: ContextSource) -> ContextSource:
         acl_scope = validate_acl_scope(source.acl_scope)
         namespace = validate_namespace(source.namespace)
+        space_id, owner_principal, allowed_groups = validate_space_metadata(
+            acl_scope=acl_scope,
+            space_id=source.space_id,
+            owner_principal=source.owner_principal,
+            allowed_groups=source.allowed_groups,
+        )
         if not source.id.strip():
             raise ValueError("source.id must not be empty")
         if not source.name.strip():
@@ -1169,16 +1316,20 @@ class SQLiteContextStore:
             conn.execute(
                 """
                 INSERT INTO context_sources (
-                    id, name, source_type, uri, acl_scope, namespace, metadata,
-                    created_at, updated_at
+                    id, name, source_type, uri, acl_scope, namespace,
+                    space_id, owner_principal, allowed_groups,
+                    metadata, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     name = excluded.name,
                     source_type = excluded.source_type,
                     uri = excluded.uri,
                     acl_scope = excluded.acl_scope,
                     namespace = excluded.namespace,
+                    space_id = excluded.space_id,
+                    owner_principal = excluded.owner_principal,
+                    allowed_groups = excluded.allowed_groups,
                     metadata = excluded.metadata,
                     updated_at = excluded.updated_at
                 """,
@@ -1189,6 +1340,9 @@ class SQLiteContextStore:
                     source.uri,
                     acl_scope,
                     namespace,
+                    space_id,
+                    owner_principal,
+                    json.dumps(list(allowed_groups)),
                     json.dumps(source.metadata),
                     now,
                     now,
@@ -1197,6 +1351,7 @@ class SQLiteContextStore:
             row = conn.execute(
                 """
                 SELECT id, name, source_type, uri, acl_scope, namespace,
+                       space_id, owner_principal, allowed_groups,
                        metadata, created_at, updated_at
                 FROM context_sources WHERE id = ?
                 """,
@@ -1209,17 +1364,15 @@ class SQLiteContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return None
-        scopes = caller_acl.sorted_scopes()
-        clauses = ["id = ?", f"acl_scope IN ({_placeholders(len(scopes))})"]
-        params: list[Any] = [source_id, *scopes]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses = ["id = ?"]
+        params: list[Any] = [source_id]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         sql = (
             "SELECT id, name, source_type, uri, acl_scope, namespace, "
-            "metadata, created_at, updated_at "
+            "space_id, owner_principal, allowed_groups, metadata, created_at, updated_at "
             f"FROM context_sources WHERE {' AND '.join(clauses)}"
         )
         with self._lock:
@@ -1228,8 +1381,7 @@ class SQLiteContextStore:
         if row is None:
             return None
         src = _sqlite_row_to_source(row)
-        if not caller_acl.allows(src.acl_scope, src.namespace):
-            raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+        _assert_source_acl(src, caller_acl)
         return src
 
     def list_sources(
@@ -1241,20 +1393,14 @@ class SQLiteContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return []
-        scopes = caller_acl.sorted_scopes()
-        clauses = [f"acl_scope IN ({_placeholders(len(scopes))})"]
-        params: list[Any] = list(scopes)
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses, params = _sqlite_acl_clauses(caller_acl)
         if source_type is not None:
             clauses.append("source_type = ?")
             params.append(source_type)
 
         sql = (
             "SELECT id, name, source_type, uri, acl_scope, namespace, "
-            "metadata, created_at, updated_at "
+            "space_id, owner_principal, allowed_groups, metadata, created_at, updated_at "
             f"FROM context_sources WHERE {' AND '.join(clauses)} ORDER BY id ASC"
         )
         with self._lock:
@@ -1262,13 +1408,18 @@ class SQLiteContextStore:
             rows = conn.execute(sql, tuple(params)).fetchall()
         sources = [_sqlite_row_to_source(r) for r in rows]
         for src in sources:
-            if not caller_acl.allows(src.acl_scope, src.namespace):
-                raise ACLError(f"Defense-in-depth ACL violation on source {src.id!r}")
+            _assert_source_acl(src, caller_acl)
         return sources
 
     def upsert_document(self, document: ContextDocument) -> ContextDocument:
         acl_scope = validate_acl_scope(document.acl_scope)
         namespace = validate_namespace(document.namespace)
+        space_id, owner_principal, allowed_groups = validate_space_metadata(
+            acl_scope=acl_scope,
+            space_id=document.space_id,
+            owner_principal=document.owner_principal,
+            allowed_groups=document.allowed_groups,
+        )
         if not document.id.strip():
             raise ValueError("document.id must not be empty")
         if not document.source_id.strip():
@@ -1283,9 +1434,10 @@ class SQLiteContextStore:
                 """
                 INSERT INTO context_documents (
                     id, source_id, external_id, title, uri, content_hash,
-                    acl_scope, namespace, metadata, created_at, updated_at
+                    acl_scope, namespace, space_id, owner_principal, allowed_groups,
+                    metadata, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     source_id = excluded.source_id,
                     external_id = excluded.external_id,
@@ -1294,6 +1446,9 @@ class SQLiteContextStore:
                     content_hash = excluded.content_hash,
                     acl_scope = excluded.acl_scope,
                     namespace = excluded.namespace,
+                    space_id = excluded.space_id,
+                    owner_principal = excluded.owner_principal,
+                    allowed_groups = excluded.allowed_groups,
                     metadata = excluded.metadata,
                     updated_at = excluded.updated_at
                 """,
@@ -1306,6 +1461,9 @@ class SQLiteContextStore:
                     document.content_hash,
                     acl_scope,
                     namespace,
+                    space_id,
+                    owner_principal,
+                    json.dumps(list(allowed_groups)),
                     json.dumps(document.metadata),
                     now,
                     now,
@@ -1314,7 +1472,8 @@ class SQLiteContextStore:
             row = conn.execute(
                 """
                 SELECT id, source_id, external_id, title, uri, content_hash,
-                       acl_scope, namespace, metadata, created_at, updated_at
+                       acl_scope, namespace, space_id, owner_principal, allowed_groups,
+                       metadata, created_at, updated_at
                 FROM context_documents WHERE id = ?
                 """,
                 (document.id,),
@@ -1326,17 +1485,16 @@ class SQLiteContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return None
-        scopes = caller_acl.sorted_scopes()
-        clauses = ["id = ?", f"acl_scope IN ({_placeholders(len(scopes))})"]
-        params: list[Any] = [document_id, *scopes]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses = ["id = ?"]
+        params: list[Any] = [document_id]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         sql = (
             "SELECT id, source_id, external_id, title, uri, content_hash, "
-            "acl_scope, namespace, metadata, created_at, updated_at "
+            "acl_scope, namespace, space_id, owner_principal, allowed_groups, "
+            "metadata, created_at, updated_at "
             f"FROM context_documents WHERE {' AND '.join(clauses)}"
         )
         with self._lock:
@@ -1345,8 +1503,7 @@ class SQLiteContextStore:
         if row is None:
             return None
         doc = _sqlite_row_to_document(row)
-        if not caller_acl.allows(doc.acl_scope, doc.namespace):
-            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        _assert_document_acl(doc, caller_acl)
         return doc
 
     def get_document_by_external_id(
@@ -1367,7 +1524,8 @@ class SQLiteContextStore:
 
         sql = (
             "SELECT id, source_id, external_id, title, uri, content_hash, "
-            "acl_scope, namespace, metadata, created_at, updated_at "
+            "acl_scope, namespace, space_id, owner_principal, allowed_groups, "
+            "metadata, created_at, updated_at "
             f"FROM context_documents WHERE {' AND '.join(clauses)}"
         )
         with self._lock:
@@ -1376,8 +1534,7 @@ class SQLiteContextStore:
         if row is None:
             return None
         doc = _sqlite_row_to_document(row)
-        if not caller_acl.allows(doc.acl_scope, doc.namespace):
-            raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+        _assert_document_acl(doc, caller_acl)
         return doc
 
     def list_documents(
@@ -1397,7 +1554,8 @@ class SQLiteContextStore:
 
         sql = (
             "SELECT id, source_id, external_id, title, uri, content_hash, "
-            "acl_scope, namespace, metadata, created_at, updated_at "
+            "acl_scope, namespace, space_id, owner_principal, allowed_groups, "
+            "metadata, created_at, updated_at "
             f"FROM context_documents WHERE {' AND '.join(clauses)} "
             "ORDER BY external_id ASC, id ASC"
         )
@@ -1409,21 +1567,18 @@ class SQLiteContextStore:
             rows = conn.execute(sql, tuple(params)).fetchall()
         docs = [_sqlite_row_to_document(r) for r in rows]
         for doc in docs:
-            if not caller_acl.allows(doc.acl_scope, doc.namespace):
-                raise ACLError(f"Defense-in-depth ACL violation on document {doc.id!r}")
+            _assert_document_acl(doc, caller_acl)
         return docs
 
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return False
-        scopes = caller_acl.sorted_scopes()
-        clauses = ["id = ?", f"acl_scope IN ({_placeholders(len(scopes))})"]
-        params: list[Any] = [document_id, *scopes]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses = ["id = ?"]
+        params: list[Any] = [document_id]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl)
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         with self._lock:
             conn = self._require_conn()
@@ -1448,7 +1603,8 @@ class SQLiteContextStore:
             try:
                 doc_row = conn.execute(
                     """
-                    SELECT id, source_id, title, uri, acl_scope, namespace
+                    SELECT id, source_id, title, uri, acl_scope, namespace,
+                           space_id, owner_principal, allowed_groups
                     FROM context_documents WHERE id = ?
                     """,
                     (document_id,),
@@ -1461,6 +1617,9 @@ class SQLiteContextStore:
                 doc_uri = str(doc_row["uri"])
                 doc_acl = validate_acl_scope(str(doc_row["acl_scope"]))
                 doc_ns = validate_namespace(str(doc_row["namespace"]))
+                doc_space = str(doc_row["space_id"])
+                doc_owner = str(doc_row["owner_principal"])
+                doc_groups = _parse_allowed_groups(doc_row["allowed_groups"])
 
                 if replace_existing:
                     conn.execute(
@@ -1485,6 +1644,20 @@ class SQLiteContextStore:
                         if item.namespace is not None
                         else doc_ns
                     )
+                    chunk_space, chunk_owner, chunk_groups = validate_space_metadata(
+                        acl_scope=chunk_acl,
+                        space_id=item.space_id if item.space_id is not None else doc_space,
+                        owner_principal=(
+                            item.owner_principal
+                            if item.owner_principal is not None
+                            else doc_owner
+                        ),
+                        allowed_groups=(
+                            item.allowed_groups
+                            if item.allowed_groups is not None
+                            else doc_groups
+                        ),
+                    )
                     embedding_json: str | None = None
                     if item.embedding is not None:
                         validated_vec = validate_embedding(
@@ -1497,10 +1670,11 @@ class SQLiteContextStore:
                         """
                         INSERT INTO context_chunks (
                             id, document_id, source_id, chunk_index, content,
-                            token_count, acl_scope, namespace, embedding_json,
-                            metadata, created_at, updated_at
+                            token_count, acl_scope, namespace,
+                            space_id, owner_principal, allowed_groups,
+                            embedding_json, metadata, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (id) DO UPDATE SET
                             document_id = excluded.document_id,
                             source_id = excluded.source_id,
@@ -1509,6 +1683,9 @@ class SQLiteContextStore:
                             token_count = excluded.token_count,
                             acl_scope = excluded.acl_scope,
                             namespace = excluded.namespace,
+                            space_id = excluded.space_id,
+                            owner_principal = excluded.owner_principal,
+                            allowed_groups = excluded.allowed_groups,
                             embedding_json = excluded.embedding_json,
                             metadata = excluded.metadata,
                             updated_at = excluded.updated_at
@@ -1522,6 +1699,9 @@ class SQLiteContextStore:
                             item.token_count,
                             chunk_acl,
                             chunk_ns,
+                            chunk_space,
+                            chunk_owner,
+                            json.dumps(list(chunk_groups)),
                             embedding_json,
                             json.dumps(item.metadata),
                             now,
@@ -1531,8 +1711,9 @@ class SQLiteContextStore:
                     row = conn.execute(
                         """
                         SELECT id, document_id, source_id, chunk_index, content,
-                               token_count, acl_scope, namespace, embedding_json,
-                               metadata, created_at, updated_at
+                               token_count, acl_scope, namespace,
+                               space_id, owner_principal, allowed_groups,
+                               embedding_json, metadata, created_at, updated_at
                         FROM context_chunks WHERE id = ?
                         """,
                         (chunk_id,),
@@ -1548,18 +1729,18 @@ class SQLiteContextStore:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
             return None
-        scopes = caller_acl.sorted_scopes()
-        clauses = ["c.id = ?", f"c.acl_scope IN ({_placeholders(len(scopes))})"]
-        params: list[Any] = [chunk_id, *scopes]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"c.namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses = ["c.id = ?"]
+        params: list[Any] = [chunk_id]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
 
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
-            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
-            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri "
+            "c.token_count, c.acl_scope, c.namespace, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "c.embedding_json, c.metadata, c.created_at, c.updated_at, "
+            "d.title AS doc_title, d.uri AS doc_uri "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
             f"WHERE {' AND '.join(clauses)}"
@@ -1591,8 +1772,10 @@ class SQLiteContextStore:
 
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
-            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
-            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri "
+            "c.token_count, c.acl_scope, c.namespace, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "c.embedding_json, c.metadata, c.created_at, c.updated_at, "
+            "d.title AS doc_title, d.uri AS doc_uri "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
             f"WHERE {' AND '.join(clauses)} "
@@ -1635,24 +1818,21 @@ class SQLiteContextStore:
             expected_dimension=self._embedding_dimension,
         )
 
-        scopes = caller_acl.sorted_scopes()
-        clauses = [
-            "c.embedding_json IS NOT NULL",
-            f"c.acl_scope IN ({_placeholders(len(scopes))})",
-        ]
-        params: list[Any] = list(scopes)
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"c.namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses = ["c.embedding_json IS NOT NULL"]
+        params: list[Any] = []
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
         if norm_sources is not None:
             clauses.append(f"c.source_id IN ({_placeholders(len(norm_sources))})")
             params.extend(norm_sources)
 
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
-            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
-            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri "
+            "c.token_count, c.acl_scope, c.namespace, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "c.embedding_json, c.metadata, c.created_at, c.updated_at, "
+            "d.title AS doc_title, d.uri AS doc_uri "
             "FROM context_chunks c "
             "JOIN context_documents d ON d.id = c.document_id "
             f"WHERE {' AND '.join(clauses)}"
@@ -1699,16 +1879,11 @@ class SQLiteContextStore:
         if not fts_query:
             return []
 
-        scopes = caller_acl.sorted_scopes()
-        clauses = [
-            "context_chunks_fts MATCH ?",
-            f"c.acl_scope IN ({_placeholders(len(scopes))})",
-        ]
-        params: list[Any] = [fts_query, *scopes]
-        namespaces = caller_acl.sorted_namespaces()
-        if namespaces is not None:
-            clauses.append(f"c.namespace IN ({_placeholders(len(namespaces))})")
-            params.extend(namespaces)
+        clauses = ["context_chunks_fts MATCH ?"]
+        params: list[Any] = [fts_query]
+        acl_clauses, acl_params = _sqlite_acl_clauses(caller_acl, table_alias="c.")
+        clauses.extend(acl_clauses)
+        params.extend(acl_params)
         if norm_sources is not None:
             clauses.append(f"c.source_id IN ({_placeholders(len(norm_sources))})")
             params.extend(norm_sources)
@@ -1716,8 +1891,10 @@ class SQLiteContextStore:
 
         sql = (
             "SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, "
-            "c.token_count, c.acl_scope, c.namespace, c.embedding_json, "
-            "c.metadata, c.created_at, c.updated_at, d.title AS doc_title, d.uri AS doc_uri, "
+            "c.token_count, c.acl_scope, c.namespace, "
+            "c.space_id, c.owner_principal, c.allowed_groups, "
+            "c.embedding_json, c.metadata, c.created_at, c.updated_at, "
+            "d.title AS doc_title, d.uri AS doc_uri, "
             "(-bm25(context_chunks_fts)) AS score "
             "FROM context_chunks_fts "
             "JOIN context_chunks c ON c.id = context_chunks_fts.chunk_id "
@@ -1814,11 +1991,48 @@ def _pg_acl_clauses(
     *,
     table_alias: str = "",
 ) -> tuple[list[str], list[Any]]:
-    clauses = [f"{table_alias}acl_scope = ANY(%s)"]
-    params: list[Any] = [list(caller_acl.sorted_scopes())]
+    a = table_alias
+    scopes = list(caller_acl.sorted_scopes())
+    space_ids = caller_acl.sorted_space_ids()
+    groups = list(caller_acl.sorted_groups())
+
+    branches: list[str] = []
+    params: list[Any] = []
+
+    # 1. Non-space organizational records (Git repos, specs, ADRs, runbooks).
+    if scopes and space_ids is None:
+        branches.append(f"({a}space_id = '' AND {a}acl_scope = ANY(%s))")
+        params.append(scopes)
+
+    # 2. OpenCloud/WebDAV Space records filtered strictly by verified principal & groups.
+    if caller_acl.has_space_identity and (space_ids is None or len(space_ids) > 0):
+        id_parts: list[str] = []
+        id_params: list[Any] = []
+        if caller_acl.principal:
+            id_parts.append(f"({a}owner_principal <> '' AND {a}owner_principal = %s)")
+            id_params.append(caller_acl.principal)
+        if groups:
+            id_parts.append(f"({a}allowed_groups && %s::text[])")
+            id_params.append(groups)
+        identity_expr = " OR ".join(id_parts)
+        if space_ids is not None:
+            branches.append(f"({a}space_id = ANY(%s) AND ({identity_expr}))")
+            params.append(list(space_ids))
+            params.extend(id_params)
+        else:
+            branches.append(f"({a}space_id <> '' AND ({identity_expr}))")
+            params.extend(id_params)
+
+    if not branches:
+        clauses = ["1 = 0"]
+    elif len(branches) == 1:
+        clauses = [branches[0]]
+    else:
+        clauses = [f"({' OR '.join(branches)})"]
+
     namespaces = caller_acl.sorted_namespaces()
     if namespaces is not None:
-        clauses.append(f"{table_alias}namespace = ANY(%s)")
+        clauses.append(f"{a}namespace = ANY(%s)")
         params.append(list(namespaces))
     return clauses, params
 
@@ -1828,17 +2042,59 @@ def _sqlite_acl_clauses(
     *,
     table_alias: str = "",
 ) -> tuple[list[str], list[Any]]:
+    a = table_alias
     scopes = caller_acl.sorted_scopes()
-    clauses = [f"{table_alias}acl_scope IN ({_placeholders(len(scopes))})"]
-    params: list[Any] = list(scopes)
+    space_ids = caller_acl.sorted_space_ids()
+    groups = caller_acl.sorted_groups()
+
+    branches: list[str] = []
+    params: list[Any] = []
+
+    if scopes and space_ids is None:
+        branches.append(f"({a}space_id = '' AND {a}acl_scope IN ({_placeholders(len(scopes))}))")
+        params.extend(scopes)
+
+    if caller_acl.has_space_identity and (space_ids is None or len(space_ids) > 0):
+        id_parts: list[str] = []
+        id_params: list[Any] = []
+        if caller_acl.principal:
+            id_parts.append(f"({a}owner_principal <> '' AND {a}owner_principal = ?)")
+            id_params.append(caller_acl.principal)
+        if groups:
+            id_parts.append(
+                f"EXISTS (SELECT 1 FROM json_each({a}allowed_groups) "
+                f"WHERE value IN ({_placeholders(len(groups))}))"
+            )
+            id_params.extend(groups)
+        identity_expr = " OR ".join(id_parts)
+        if space_ids is not None:
+            branches.append(
+                f"({a}space_id IN ({_placeholders(len(space_ids))}) AND ({identity_expr}))"
+            )
+            params.extend(space_ids)
+            params.extend(id_params)
+        else:
+            branches.append(f"({a}space_id <> '' AND ({identity_expr}))")
+            params.extend(id_params)
+
+    if not branches:
+        clauses = ["1 = 0"]
+    elif len(branches) == 1:
+        clauses = [branches[0]]
+    else:
+        clauses = [f"({' OR '.join(branches)})"]
+
     namespaces = caller_acl.sorted_namespaces()
     if namespaces is not None:
-        clauses.append(f"{table_alias}namespace IN ({_placeholders(len(namespaces))})")
+        clauses.append(f"{a}namespace IN ({_placeholders(len(namespaces))})")
         params.extend(namespaces)
     return clauses, params
 
 
 def _row_to_source(row: Sequence[Any]) -> ContextSource:
+    space_id = str(row[9]) if len(row) > 9 else ""
+    owner_principal = str(row[10]) if len(row) > 10 else ""
+    allowed_groups = _parse_allowed_groups(row[11]) if len(row) > 11 else ()
     return ContextSource(
         id=str(row[0]),
         name=str(row[1]),
@@ -1846,6 +2102,9 @@ def _row_to_source(row: Sequence[Any]) -> ContextSource:
         uri=str(row[3]),
         acl_scope=str(row[4]),
         namespace=str(row[5]),
+        space_id=space_id,
+        owner_principal=owner_principal,
+        allowed_groups=allowed_groups,
         metadata=_parse_metadata(row[6]),
         created_at=_parse_timestamp(row[7]),
         updated_at=_parse_timestamp(row[8]),
@@ -1853,6 +2112,9 @@ def _row_to_source(row: Sequence[Any]) -> ContextSource:
 
 
 def _row_to_document(row: Sequence[Any]) -> ContextDocument:
+    space_id = str(row[11]) if len(row) > 11 else ""
+    owner_principal = str(row[12]) if len(row) > 12 else ""
+    allowed_groups = _parse_allowed_groups(row[13]) if len(row) > 13 else ()
     return ContextDocument(
         id=str(row[0]),
         source_id=str(row[1]),
@@ -1862,6 +2124,9 @@ def _row_to_document(row: Sequence[Any]) -> ContextDocument:
         content_hash=str(row[5]),
         acl_scope=str(row[6]),
         namespace=str(row[7]),
+        space_id=space_id,
+        owner_principal=owner_principal,
+        allowed_groups=allowed_groups,
         metadata=_parse_metadata(row[8]),
         created_at=_parse_timestamp(row[9]),
         updated_at=_parse_timestamp(row[10]),
@@ -1869,6 +2134,9 @@ def _row_to_document(row: Sequence[Any]) -> ContextDocument:
 
 
 def _row_to_chunk(row: Sequence[Any], *, title: str, uri: str) -> ContextChunk:
+    space_id = str(row[12]) if len(row) > 12 else ""
+    owner_principal = str(row[13]) if len(row) > 13 else ""
+    allowed_groups = _parse_allowed_groups(row[14]) if len(row) > 14 else ()
     return ContextChunk(
         id=str(row[0]),
         document_id=str(row[1]),
@@ -1882,9 +2150,24 @@ def _row_to_chunk(row: Sequence[Any], *, title: str, uri: str) -> ContextChunk:
         metadata=_parse_metadata(row[9]),
         title=str(title),
         uri=str(uri),
+        space_id=space_id,
+        owner_principal=owner_principal,
+        allowed_groups=allowed_groups,
         created_at=_parse_timestamp(row[10]),
         updated_at=_parse_timestamp(row[11]),
     )
+
+
+def _pg_joined_row_to_chunk(row: Sequence[Any]) -> ContextChunk:
+    if len(row) >= 17:
+        return _row_to_chunk(row[:15], title=str(row[15]), uri=str(row[16]))
+    return _row_to_chunk(row[:12], title=str(row[12]), uri=str(row[13]))
+
+
+def _pg_scored_row_to_chunk(row: Sequence[Any]) -> tuple[ContextChunk, float]:
+    if len(row) >= 18:
+        return _row_to_chunk(row[:15], title=str(row[15]), uri=str(row[16])), float(row[17])
+    return _row_to_chunk(row[:12], title=str(row[12]), uri=str(row[13])), float(row[14])
 
 
 def _sqlite_row_to_source(row: sqlite3.Row) -> ContextSource:
@@ -1895,6 +2178,9 @@ def _sqlite_row_to_source(row: sqlite3.Row) -> ContextSource:
         uri=str(row["uri"]),
         acl_scope=str(row["acl_scope"]),
         namespace=str(row["namespace"]),
+        space_id=str(row["space_id"]),
+        owner_principal=str(row["owner_principal"]),
+        allowed_groups=_parse_allowed_groups(row["allowed_groups"]),
         metadata=_parse_metadata(row["metadata"]),
         created_at=_parse_timestamp(row["created_at"]),
         updated_at=_parse_timestamp(row["updated_at"]),
@@ -1911,6 +2197,9 @@ def _sqlite_row_to_document(row: sqlite3.Row) -> ContextDocument:
         content_hash=str(row["content_hash"]),
         acl_scope=str(row["acl_scope"]),
         namespace=str(row["namespace"]),
+        space_id=str(row["space_id"]),
+        owner_principal=str(row["owner_principal"]),
+        allowed_groups=_parse_allowed_groups(row["allowed_groups"]),
         metadata=_parse_metadata(row["metadata"]),
         created_at=_parse_timestamp(row["created_at"]),
         updated_at=_parse_timestamp(row["updated_at"]),
@@ -1932,6 +2221,9 @@ def _sqlite_row_to_chunk(row: sqlite3.Row, *, title: str, uri: str) -> ContextCh
         token_count=int(row["token_count"]),
         acl_scope=str(row["acl_scope"]),
         namespace=str(row["namespace"]),
+        space_id=str(row["space_id"]),
+        owner_principal=str(row["owner_principal"]),
+        allowed_groups=_parse_allowed_groups(row["allowed_groups"]),
         embedding=embedding,
         metadata=_parse_metadata(row["metadata"]),
         title=title,

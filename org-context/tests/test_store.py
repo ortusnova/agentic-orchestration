@@ -79,7 +79,7 @@ def test_open_store_falls_back_to_sqlite_when_database_url_unset(tmp_path: Path)
     with open_store(env={}) as store:
         assert isinstance(store, SQLiteContextStore)
         assert store.backend_name == "sqlite"
-        assert store.applied_migrations() == ["001"]
+        assert store.applied_migrations() == ["001", "002"]
 
     db_file = tmp_path / "org_ctx.sqlite3"
     with open_store(env={ENV_SQLITE_PATH: str(db_file)}) as store:

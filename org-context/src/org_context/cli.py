@@ -51,6 +51,7 @@ from .mcp_server import (
     ENV_SORTIE_CONTROL_TOKEN_FILE,
     ENV_SORTIE_URL,
     ENV_TRUST_OPERATOR_PROXY,
+    ENV_TRUST_USER_PROXY,
     MCPServerConfig,
     OrgContextAuthenticator,
     OrgContextMCPServer,
@@ -64,6 +65,12 @@ from .store import (
     ENV_SQLITE_PATH,
     ContextStore,
     open_store,
+)
+from .webdav_indexer import (
+    ENV_WEBDAV_SPACES_CONFIG,
+    WebDAVSpaceConfig,
+    WebDAVSpaceIndexer,
+    load_webdav_spaces_config,
 )
 
 logger = logging.getLogger("org_context.cli")
@@ -169,9 +176,14 @@ def _run_index(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     assert_no_upstream_provider_keys(merged_env)
 
     sources = _parse_cli_sources(args)
-    if not sources:
+    webdav_spaces: list[WebDAVSpaceConfig] = []
+    webdav_cfg_path = getattr(args, "webdav_config", "")
+    if webdav_cfg_path:
+        webdav_spaces = load_webdav_spaces_config(webdav_cfg_path)
+    if not sources and not webdav_spaces:
         raise IndexerConfigError(
-            f"No sources configured; pass --config, --source ID=URL, or set {ENV_SOURCES_CONFIG}"
+            f"No sources configured; pass --config, --webdav-config, --source ID=URL, "
+            f"or set {ENV_SOURCES_CONFIG} / {ENV_WEBDAV_SPACES_CONFIG}"
         )
 
     dim = _parse_embed_dim(merged_env.get(ENV_EMBED_DIM))
@@ -194,24 +206,46 @@ def _run_index(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     try:
         with _open_configured_store(args, merged_env, embed_dim=dim) as store:
-            indexer = GitIndexer(store, embedder=embedder, workdir=workdir, env=merged_env)
-            while True:
-                report = indexer.index_all(sources)
-                if args.json:
-                    print(json.dumps(report.as_dict(), indent=2), flush=True)
-                else:
-                    totals = report.as_dict()["totals"]
-                    print(
-                        f"org-context index: sources={len(report.sources)} "
-                        f"indexed={totals['documents_indexed']} "
-                        f"skipped={totals['documents_skipped']} "
-                        f"deleted={totals['documents_deleted']} "
-                        f"embedded={totals['chunks_embedded']} "
-                        f"reused={totals['chunks_reused']}",
-                        flush=True,
-                    )
-                if not args.watch or stop_event.wait(max(1.0, args.interval)):
-                    break
+            git_indexer = (
+                GitIndexer(store, embedder=embedder, workdir=workdir, env=merged_env)
+                if sources
+                else None
+            )
+            webdav_indexer = (
+                WebDAVSpaceIndexer(store, embedder=embedder, env=merged_env)
+                if webdav_spaces
+                else None
+            )
+            try:
+                while True:
+                    payload: dict[str, Any] = {}
+                    if git_indexer is not None:
+                        git_report = git_indexer.index_all(sources)
+                        payload.update(git_report.as_dict())
+                    if webdav_indexer is not None:
+                        dav_report = webdav_indexer.index_all(webdav_spaces)
+                        if not payload:
+                            payload = dav_report.as_dict()
+                        else:
+                            payload["webdav"] = dav_report.as_dict()
+                    if args.json:
+                        print(json.dumps(payload, indent=2), flush=True)
+                    else:
+                        totals = payload.get("totals", {})
+                        print(
+                            f"org-context index: "
+                            f"indexed={totals.get('documents_indexed', 0)} "
+                            f"skipped={totals.get('documents_skipped', 0)} "
+                            f"deleted={totals.get('documents_deleted', 0)} "
+                            f"embedded={totals.get('chunks_embedded', 0)} "
+                            f"reused={totals.get('chunks_reused', 0)}",
+                            flush=True,
+                        )
+                    if not args.watch or stop_event.wait(max(1.0, args.interval)):
+                        break
+            finally:
+                if webdav_indexer is not None:
+                    webdav_indexer.close()
     finally:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
@@ -243,6 +277,8 @@ def _serve_env_overrides(
         env[ENV_OPERATOR_TOKEN] = args.operator_token
     if args.trust_operator_proxy:
         env[ENV_TRUST_OPERATOR_PROXY] = "1"
+    if args.trust_user_proxy:
+        env[ENV_TRUST_USER_PROXY] = "1"
     if args.operator_proxy_user_header:
         env[ENV_OPERATOR_USER_HEADER] = args.operator_proxy_user_header
     if args.operator_proxy_groups_header:
@@ -407,6 +443,11 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
         help=f"JSON sources config path (defaults to {ENV_SOURCES_CONFIG})",
     )
     idx.add_argument(
+        "--webdav-config",
+        default=env_map.get(ENV_WEBDAV_SPACES_CONFIG, ""),
+        help=f"JSON WebDAV/OpenCloud spaces config path (defaults to {ENV_WEBDAV_SPACES_CONFIG})",
+    )
+    idx.add_argument(
         "--source",
         action="append",
         default=[],
@@ -470,6 +511,7 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
     srv.add_argument("--operator-token", default="")
     srv.add_argument("--operator-token-file", default="")
     srv.add_argument("--trust-operator-proxy", action="store_true")
+    srv.add_argument("--trust-user-proxy", action="store_true")
     srv.add_argument("--operator-proxy-user-header", default="")
     srv.add_argument("--operator-proxy-groups-header", default="")
     srv.add_argument("--operator-proxy-groups", default="")

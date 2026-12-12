@@ -279,6 +279,9 @@ class Config:
     forge_url: str = ""
     forge_token: str = field(default="", repr=False)
     forge_poll_seconds: float = 60.0
+    # Optional YAML/JSON policy defining session_profiles and OpenCloud Space ACLs
+    # for fail-closed files:// workspace binding validation.
+    files_policy_file: Path | None = None
 
     @property
     def proxy_auth(self) -> bool:
@@ -489,6 +492,11 @@ class Config:
             forge_url=forge_url,
             forge_token=forge_token,
             forge_poll_seconds=forge_poll_seconds,
+            files_policy_file=(
+                Path(env["WORKBENCH_FILES_POLICY_FILE"].strip()).expanduser()
+                if env.get("WORKBENCH_FILES_POLICY_FILE", "").strip()
+                else None
+            ),
         )
 
 

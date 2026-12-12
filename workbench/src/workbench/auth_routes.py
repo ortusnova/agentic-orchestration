@@ -154,12 +154,26 @@ def auth_router(config: Config, sessions: Sessions, oidc: OIDCClient | None, cur
             claims = await oidc.exchange(code, attempt["verifier"], attempt["nonce"])
         except OIDCError:
             return refuse("unverified")
-        roles = roles_from_groups(claims.get(config.oidc_roles_claim), config.oidc_planner_group, config.oidc_approver_group)
+        raw_groups = claims.get(config.oidc_roles_claim)
+        roles = roles_from_groups(raw_groups, config.oidc_planner_group, config.oidc_approver_group)
         if not roles:
             return refuse("no_role")
-        identity = Identity(iss=str(claims["iss"]).rstrip("/"), sub=str(claims["sub"]),
-                            name=str(claims.get("name") or claims.get("preferred_username") or claims.get("email") or claims["sub"]),
-                            email=str(claims.get("email", "")), roles=roles, mode="oidc")
+        if isinstance(raw_groups, str):
+            norm_groups: tuple[str, ...] = tuple(dict.fromkeys(g.strip() for g in raw_groups.replace("|", ",").split(",") if g.strip()))
+        elif isinstance(raw_groups, (list, tuple)):
+            norm_groups = tuple(dict.fromkeys(str(g).strip() for g in raw_groups if str(g).strip()))
+        else:
+            norm_groups = ()
+        identity = Identity(
+            iss=str(claims["iss"]).rstrip("/"),
+            sub=str(claims["sub"]),
+            name=str(claims.get("name") or claims.get("preferred_username") or claims.get("email") or claims["sub"]),
+            email=str(claims.get("email", "")),
+            roles=roles,
+            mode="oidc",
+            username=str(claims.get("preferred_username") or claims["sub"]),
+            groups=norm_groups,
+        )
         r = RedirectResponse(safe_next(attempt.get("next")), status_code=302)
         set_session(r, identity)
         r.delete_cookie(LOGIN_COOKIE_NAME, path="/api/auth")
