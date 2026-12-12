@@ -13,16 +13,20 @@ in its body or merged commit message, or when every pull request its
 
 from __future__ import annotations
 
+import email.utils
 import inspect
+import math
 import os
 import re
 import subprocess
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 
 import httpx
 import yaml
@@ -127,6 +131,95 @@ class ForgeError(Exception):
     """The forge could not be read, so its facts are unknown."""
 
 
+class ForgeRateLimitError(ForgeError):
+    """Raised when the forge rejects a request due to rate limiting (HTTP 403/429)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 429,
+        retry_after: float | None = None,
+        reset_at: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.reset_at = reset_at
+
+
+def _parse_retry_after(value: str | None, now: float) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (seconds or HTTP-date) into delay seconds."""
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, dt.timestamp() - now)
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _parse_epoch_header(value: str | None) -> float | None:
+    """Parse a Unix epoch timestamp header (e.g. ``X-RateLimit-Reset``)."""
+    if not value:
+        return None
+    try:
+        ts = float(value.strip())
+    except ValueError:
+        return None
+    return ts if math.isfinite(ts) and ts > 0 else None
+
+
+def _raise_for_forge_error(
+    forge_name: str,
+    response: httpx.Response,
+    path: str,
+    *,
+    now: float | None = None,
+) -> NoReturn:
+    """Raise :class:`ForgeRateLimitError` on rate-limit 403/429 or :class:`ForgeError` otherwise."""
+    current_time = time.time() if now is None else now
+    remaining_raw = (response.headers.get("x-ratelimit-remaining") or "").strip()
+    retry_after = _parse_retry_after(response.headers.get("retry-after"), current_time)
+    reset_at = _parse_epoch_header(response.headers.get("x-ratelimit-reset"))
+    try:
+        body_text = response.text or ""
+    except Exception:
+        body_text = ""
+
+    is_rate_limit = response.status_code == 429 or (
+        response.status_code == 403
+        and (
+            retry_after is not None
+            or remaining_raw == "0"
+            or "rate limit" in body_text.lower()
+        )
+    )
+    base_msg = f"{forge_name} answered {response.status_code} for {path}"
+    if is_rate_limit:
+        details: list[str] = ["rate limited"]
+        if retry_after is not None:
+            details.append(f"retry after {math.ceil(retry_after)}s")
+        elif reset_at is not None:
+            details.append(f"reset at {int(reset_at)}")
+        raise ForgeRateLimitError(
+            f"{base_msg} ({'; '.join(details)})",
+            status_code=response.status_code,
+            retry_after=retry_after,
+            reset_at=reset_at,
+        )
+    raise ForgeError(base_msg)
+
+
 class Forge(Protocol):
     """Minimal read-only forge interface for GitHub, Forgejo, or test fakes."""
 
@@ -200,7 +293,7 @@ class GitHub(_CommitCacheMixin):
             except httpx.HTTPError as exc:
                 raise ForgeError(f"GitHub is unreachable: {exc or type(exc).__name__}") from exc
             if r.status_code >= 400:
-                raise ForgeError(f"GitHub answered {r.status_code} for {path}")
+                _raise_for_forge_error("GitHub", r, path)
             body = r.json()
             if not isinstance(body, list):
                 raise ForgeError(f"GitHub answered {path} with no list")
@@ -227,7 +320,7 @@ class GitHub(_CommitCacheMixin):
         except httpx.HTTPError as exc:
             raise ForgeError(f"GitHub is unreachable: {exc or type(exc).__name__}") from exc
         if r.status_code >= 400:
-            raise ForgeError(f"GitHub answered {r.status_code} for {path}")
+            _raise_for_forge_error("GitHub", r, path)
         body = r.json()
         if not isinstance(body, dict):
             raise ForgeError(f"GitHub answered {path} with no object")
@@ -250,6 +343,7 @@ class GitHub(_CommitCacheMixin):
         *,
         stop_when: Callable[[dict[str, str]], bool] | None = None,
         max_pages: int = _DEFAULT_COMMIT_MAX_PAGES,
+        partial_out: dict[str, str] | None = None,
     ) -> dict[str, str]:
         """Resolve commit messages for ``shas`` using paginated ``/commits`` batches and the SHA cache."""
         wanted = [s for s in dict.fromkeys(shas) if isinstance(s, str) and s]
@@ -261,6 +355,8 @@ class GitHub(_CommitCacheMixin):
             cached = self._cached_commit(repo, sha)
             if cached is not None:
                 resolved[sha] = cached
+                if partial_out is not None:
+                    partial_out[sha] = cached
             else:
                 missing.add(sha)
         if not missing or (stop_when is not None and resolved and stop_when(resolved)):
@@ -282,7 +378,7 @@ class GitHub(_CommitCacheMixin):
                 if r.status_code in (404, 409) and pages == 0:
                     break
                 if r.status_code >= 400:
-                    raise ForgeError(f"GitHub answered {r.status_code} for {path}")
+                    _raise_for_forge_error("GitHub", r, path)
                 body = r.json()
                 if not isinstance(body, list):
                     raise ForgeError(f"GitHub answered {path} with no list")
@@ -297,12 +393,16 @@ class GitHub(_CommitCacheMixin):
                     self._remember_commit(repo, sha, msg)
                     if sha in missing:
                         resolved[sha] = msg
+                        if partial_out is not None:
+                            partial_out[sha] = msg
                         newly_resolved[sha] = msg
                         missing.discard(sha)
                 if stop_when is not None and newly_resolved and stop_when(newly_resolved):
                     stopped_early = True
                     break
                 if not body:
+                    break
+                if len(wanted) <= _FALLBACK_COMMIT_LIMIT and pages >= len(missing):
                     break
                 url = r.links.get("next", {}).get("url")
                 query = None
@@ -314,6 +414,8 @@ class GitHub(_CommitCacheMixin):
                             continue
                         msg = self._fetch_commit_message(c, repo, sha)
                         resolved[sha] = msg
+                        if partial_out is not None:
+                            partial_out[sha] = msg
                         missing.discard(sha)
                         if stop_when is not None and stop_when({sha: msg}):
                             break
@@ -321,6 +423,8 @@ class GitHub(_CommitCacheMixin):
                     for sha in missing:
                         self._remember_commit(repo, sha, "")
                         resolved[sha] = ""
+                        if partial_out is not None:
+                            partial_out[sha] = ""
 
         return resolved
 
@@ -367,7 +471,7 @@ class Forgejo(_CommitCacheMixin):
             except httpx.HTTPError as exc:
                 raise ForgeError(f"Forgejo is unreachable: {exc or type(exc).__name__}") from exc
             if r.status_code >= 400:
-                raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
+                _raise_for_forge_error("Forgejo", r, path)
             body = r.json()
             if not isinstance(body, list):
                 raise ForgeError(f"Forgejo answered {path} with no list")
@@ -406,7 +510,7 @@ class Forgejo(_CommitCacheMixin):
         except httpx.HTTPError as exc:
             raise ForgeError(f"Forgejo is unreachable: {exc or type(exc).__name__}") from exc
         if r.status_code >= 400:
-            raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
+            _raise_for_forge_error("Forgejo", r, path)
         body = r.json()
         if not isinstance(body, dict):
             raise ForgeError(f"Forgejo answered {path} with no object")
@@ -429,6 +533,7 @@ class Forgejo(_CommitCacheMixin):
         *,
         stop_when: Callable[[dict[str, str]], bool] | None = None,
         max_pages: int = _DEFAULT_COMMIT_MAX_PAGES,
+        partial_out: dict[str, str] | None = None,
     ) -> dict[str, str]:
         """Resolve commit messages for ``shas`` using paginated ``/commits`` batches and the SHA cache."""
         wanted = [s for s in dict.fromkeys(shas) if isinstance(s, str) and s]
@@ -440,6 +545,8 @@ class Forgejo(_CommitCacheMixin):
             cached = self._cached_commit(repo, sha)
             if cached is not None:
                 resolved[sha] = cached
+                if partial_out is not None:
+                    partial_out[sha] = cached
             else:
                 missing.add(sha)
         if not missing or (stop_when is not None and resolved and stop_when(resolved)):
@@ -463,7 +570,7 @@ class Forgejo(_CommitCacheMixin):
                 if r.status_code in (404, 409) and pages == 0:
                     break
                 if r.status_code >= 400:
-                    raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
+                    _raise_for_forge_error("Forgejo", r, path)
                 body = r.json()
                 if not isinstance(body, list):
                     raise ForgeError(f"Forgejo answered {path} with no list")
@@ -482,10 +589,14 @@ class Forgejo(_CommitCacheMixin):
                     self._remember_commit(repo, sha, msg)
                     if sha in missing:
                         resolved[sha] = msg
+                        if partial_out is not None:
+                            partial_out[sha] = msg
                         newly_resolved[sha] = msg
                         missing.discard(sha)
                 if stop_when is not None and newly_resolved and stop_when(newly_resolved):
                     stopped_early = True
+                    break
+                if len(wanted) <= _FALLBACK_COMMIT_LIMIT and pages >= len(missing):
                     break
                 next_url = r.links.get("next", {}).get("url")
                 if next_url:
@@ -505,6 +616,8 @@ class Forgejo(_CommitCacheMixin):
                             continue
                         msg = self._fetch_commit_message(c, repo, sha)
                         resolved[sha] = msg
+                        if partial_out is not None:
+                            partial_out[sha] = msg
                         missing.discard(sha)
                         if stop_when is not None and stop_when({sha: msg}):
                             break
@@ -512,8 +625,54 @@ class Forgejo(_CommitCacheMixin):
                     for sha in missing:
                         self._remember_commit(repo, sha, "")
                         resolved[sha] = ""
+                        if partial_out is not None:
+                            partial_out[sha] = ""
 
         return resolved
+
+
+def resolve_commit_messages(
+    forge: Any,
+    repo: str,
+    shas: Iterable[str],
+    *,
+    stop_when: Callable[[dict[str, str]], bool] | None = None,
+    partial_out: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve commit messages for ``shas`` preferring paginated ``commit_messages()``.
+
+    Central DRY choke point for batch commit-message lookup across ``planlib``
+    and ``workbench``. Falls back to per-SHA ``commit_message()`` only for
+    custom forge doubles that do not implement ``commit_messages()``.
+    """
+    unique_shas = [s for s in dict.fromkeys(shas) if isinstance(s, str) and s]
+    if not unique_shas:
+        return {}
+    batch_reader = getattr(forge, "commit_messages", None)
+    if callable(batch_reader):
+        params = inspect.signature(batch_reader).parameters
+        kwargs: dict[str, Any] = {}
+        if stop_when is not None and "stop_when" in params:
+            kwargs["stop_when"] = stop_when
+        if partial_out is not None and "partial_out" in params:
+            kwargs["partial_out"] = partial_out
+        messages = dict(batch_reader(repo, unique_shas, **kwargs) or {})
+        if partial_out is not None and "partial_out" not in params:
+            partial_out.update(messages)
+        return messages
+
+    commit_reader = getattr(forge, "commit_message", None)
+    if not callable(commit_reader):
+        return {}
+    resolved: dict[str, str] = {}
+    for sha in unique_shas:
+        msg = commit_reader(repo, sha) or ""
+        resolved[sha] = msg
+        if partial_out is not None:
+            partial_out[sha] = msg
+        if stop_when is not None and stop_when({sha: msg}):
+            break
+    return resolved
 
 
 def token_from_env() -> str:
@@ -627,16 +786,10 @@ def read_facts(store: LoadedStore, repositories: dict[str, str], default: str | 
 
     # Pass 2: fetch merge commit messages only for repositories that still have
     # undelivered stories, preferring paginated batch commit listing over
-    # per-SHA requests.
+    # per-SHA requests via the shared DRY resolver.
     undelivered = set(stories) - delivered
     if pending_commits and undelivered:
-        batch_reader = getattr(forge, "commit_messages", None)
-        commit_reader = getattr(forge, "commit_message", None)
         undelivered_repos = {stories[k] for k in undelivered}
-        supports_stop_when = (
-            callable(batch_reader)
-            and "stop_when" in inspect.signature(batch_reader).parameters
-        )
 
         def _apply_message(msg: str) -> None:
             for key in story_trailers(msg):
@@ -648,24 +801,15 @@ def read_facts(store: LoadedStore, repositories: dict[str, str], default: str | 
                 continue
             if not any(stories[k] == repo for k in (set(stories) - delivered)):
                 continue
-            unique_shas = list(dict.fromkeys(shas))
-            if callable(batch_reader):
-                if supports_stop_when:
-                    def _repo_done(batch: dict[str, str], _repo: str = repo) -> bool:
-                        for msg in batch.values():
-                            _apply_message(msg)
-                        return not any(stories[k] == _repo for k in (set(stories) - delivered))
 
-                    messages = batch_reader(repo, unique_shas, stop_when=_repo_done)
-                else:
-                    messages = batch_reader(repo, unique_shas)
-                for msg in messages.values():
+            def _repo_done(batch: dict[str, str], _repo: str = repo) -> bool:
+                for msg in batch.values():
                     _apply_message(msg)
-            elif callable(commit_reader):
-                for sha in unique_shas:
-                    if not any(stories[k] == repo for k in (set(stories) - delivered)):
-                        break
-                    _apply_message(commit_reader(repo, sha))
+                return not any(stories[k] == _repo for k in (set(stories) - delivered))
+
+            messages = resolve_commit_messages(forge, repo, shas, stop_when=_repo_done)
+            for msg in messages.values():
+                _apply_message(msg)
 
     return Facts(started=frozenset(started), delivered=frozenset(delivered))
 

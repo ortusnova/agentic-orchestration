@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -31,11 +32,14 @@ import httpx
 from planlib.forge import (
     BRANCH_PREFIX,
     ForgeError,
+    ForgeRateLimitError,
     Forgejo,
     GitHub,
     _inline_merge_commit_message,
     _is_merged,
+    _raise_for_forge_error,
     plan_key_of,
+    resolve_commit_messages,
     story_trailers,
 )
 
@@ -45,6 +49,8 @@ from .execution_store import ExecutionStore
 log = logging.getLogger(__name__)
 
 MAX_WEBHOOK_BODY = 2 * 1024 * 1024
+_DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 300.0
+_MAX_RATE_LIMIT_BACKOFF_SECONDS = 3600.0
 
 
 class WebhookAuthError(Exception):
@@ -233,7 +239,7 @@ class IncrementalGitHub(GitHub):
                 except httpx.HTTPError as exc:
                     raise ForgeError(f"GitHub is unreachable: {exc or type(exc).__name__}") from exc
                 if r.status_code >= 400:
-                    raise ForgeError(f"GitHub answered {r.status_code} for /repos/{repo}/pulls")
+                    _raise_for_forge_error("GitHub", r, f"/repos/{repo}/pulls")
                 body = r.json()
                 if not isinstance(body, list):
                     raise ForgeError(f"GitHub answered /repos/{repo}/pulls with no list")
@@ -276,7 +282,7 @@ class IncrementalForgejo(Forgejo):
                 except httpx.HTTPError as exc:
                     raise ForgeError(f"Forgejo is unreachable: {exc or type(exc).__name__}") from exc
                 if r.status_code >= 400:
-                    raise ForgeError(f"Forgejo answered {r.status_code} for {path}")
+                    _raise_for_forge_error("Forgejo", r, path)
                 body = r.json()
                 if not isinstance(body, list):
                     raise ForgeError(f"Forgejo answered {path} with no list")
@@ -333,6 +339,57 @@ class ForgeSyncService:
         self._project_for_plan_key = project_for_plan_key or (lambda _k, _r: "")
         self._on_deliveries_changed = on_deliveries_changed or (lambda _keys: None)
         self.clock = clock
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until: dict[str, float] = {}
+        self._consecutive_rate_limits: dict[str, int] = {}
+
+    def rate_limit_remaining(self, forge_kind: str | None = None) -> float:
+        """Return seconds remaining in rate-limit backoff (0.0 when not backed off)."""
+        now = self.clock()
+        with self._rate_limit_lock:
+            if forge_kind:
+                until = self._rate_limit_until.get(forge_kind.strip().lower(), 0.0)
+                return max(0.0, until - now)
+            if not self._rate_limit_until:
+                return 0.0
+            return max(0.0, max(self._rate_limit_until.values()) - now)
+
+    def _record_rate_limit(
+        self,
+        forge_kind: str,
+        repository: str,
+        exc: ForgeRateLimitError,
+        now: float,
+    ) -> float:
+        kind = forge_kind.strip().lower()
+        with self._rate_limit_lock:
+            streak = self._consecutive_rate_limits.get(kind, 0) + 1
+            self._consecutive_rate_limits[kind] = streak
+            if exc.retry_after is not None and exc.retry_after > 0:
+                delay = exc.retry_after
+            elif exc.reset_at is not None and exc.reset_at > now:
+                delay = exc.reset_at - now
+            else:
+                delay = _DEFAULT_RATE_LIMIT_BACKOFF_SECONDS * (2 ** (streak - 1))
+            delay = max(1.0, min(float(delay), _MAX_RATE_LIMIT_BACKOFF_SECONDS))
+            deadline = max(self._rate_limit_until.get(kind, 0.0), now + delay)
+            self._rate_limit_until[kind] = deadline
+        remaining = deadline - now
+        log.warning(
+            "forge %s rate-limited on %s; backing off for %.0fs (until %.0f): %s",
+            kind,
+            repository,
+            remaining,
+            deadline,
+            exc,
+        )
+        return remaining
+
+    def _clear_rate_limit(self, forge_kind: str) -> None:
+        kind = forge_kind.strip().lower()
+        with self._rate_limit_lock:
+            self._rate_limit_until.pop(kind, None)
+            self._consecutive_rate_limits.pop(kind, None)
 
     def _get_forge(self) -> tuple[str, Any]:
         if self._forge is not None:
@@ -535,6 +592,7 @@ class ForgeSyncService:
         *,
         forge: Any | None = None,
         forge_kind: str | None = None,
+        ignore_backoff: bool = False,
     ) -> dict[str, Any]:
         """Incrementally sync merged PRs for ``repository`` using ``forge_sync_state``."""
         if forge is not None:
@@ -546,6 +604,26 @@ class ForgeSyncService:
                 kind = forge_kind.strip().lower()
 
         now = self.clock()
+        if not ignore_backoff:
+            backoff_remaining = self.rate_limit_remaining(kind)
+            if backoff_remaining > 0:
+                log.debug(
+                    "skipping forge poll for %s (%s): rate-limit backoff %.0fs remaining",
+                    repository,
+                    kind,
+                    backoff_remaining,
+                )
+                return {
+                    "forge": kind,
+                    "repository": repository,
+                    "checked_pulls": 0,
+                    "recorded": [],
+                    "created_count": 0,
+                    "skipped": True,
+                    "rate_limited": True,
+                    "retry_after": round(backoff_remaining, 1),
+                }
+
         state = self.store.get_sync_state(kind, repository)
         cursor_ts = (state or {}).get("cursor_updated_at") or ""
         last_pr = int((state or {}).get("last_pr_number") or 0)
@@ -557,6 +635,8 @@ class ForgeSyncService:
             else:
                 pulls = client.pulls(repository)
         except ForgeError as exc:
+            if isinstance(exc, ForgeRateLimitError):
+                self._record_rate_limit(kind, repository, exc, now)
             self.store.update_sync_state(kind, repository, last_poll_at=now, last_error=str(exc))
             raise
 
@@ -585,7 +665,27 @@ class ForgeSyncService:
         candidates.sort(key=lambda item: (_ts_order_key(item[0]), item[1]))
 
         delivered_by_map = self._delivered_by_provider()
-        commit_reader = getattr(client, "commit_message", None)
+        needed_shas = [
+            sha
+            for _ts, _num, pr in candidates
+            if (sha := str(pr.get("merge_commit_sha") or "").strip())
+            and not _inline_merge_commit_message(pr)
+        ]
+        commit_msgs: dict[str, str] = {}
+        batch_error: ForgeError | None = None
+        if needed_shas:
+            try:
+                commit_msgs = resolve_commit_messages(
+                    client,
+                    repository,
+                    needed_shas,
+                    partial_out=commit_msgs,
+                )
+            except ForgeError as exc:
+                batch_error = exc
+                if isinstance(exc, ForgeRateLimitError):
+                    self._record_rate_limit(kind, repository, exc, now)
+
         recorded: list[dict[str, Any]] = []
         created_keys: set[str] = set()
         max_ts = cursor_ts
@@ -593,24 +693,22 @@ class ForgeSyncService:
 
         for ts, num, pr in candidates:
             sha = str(pr.get("merge_commit_sha") or "").strip()
-            commit_msg = ""
-            if sha and not _inline_merge_commit_message(pr) and callable(commit_reader):
-                try:
-                    commit_msg = commit_reader(repository, sha) or ""
-                except ForgeError as exc:
-                    # Persist progress made so far without skipping this failed PR.
-                    self.store.update_sync_state(
-                        kind,
-                        repository,
-                        cursor_updated_at=max_ts or None,
-                        last_pr_number=max_pr if max_pr else None,
-                        last_poll_at=now,
-                        last_error=str(exc),
-                        synced_delta=len(created_keys),
-                    )
-                    if created_keys:
-                        self._on_deliveries_changed(created_keys)
-                    raise
+            needs_commit = bool(sha and not _inline_merge_commit_message(pr))
+            if needs_commit and batch_error is not None and sha not in commit_msgs:
+                # Persist progress made so far without skipping this unresolved PR.
+                self.store.update_sync_state(
+                    kind,
+                    repository,
+                    cursor_updated_at=max_ts or None,
+                    last_pr_number=max_pr if max_pr else None,
+                    last_poll_at=now,
+                    last_error=str(batch_error),
+                    synced_delta=len(created_keys),
+                )
+                if created_keys:
+                    self._on_deliveries_changed(created_keys)
+                raise batch_error
+            commit_msg = commit_msgs.get(sha, "") if needs_commit else ""
 
             attributions = extract_pr_story_attributions(
                 pr,
@@ -652,6 +750,21 @@ class ForgeSyncService:
             elif not max_ts and num > max_pr:
                 max_pr = num
 
+        if batch_error is not None:
+            self.store.update_sync_state(
+                kind,
+                repository,
+                cursor_updated_at=max_ts or None,
+                last_pr_number=max_pr if max_pr else None,
+                last_poll_at=now,
+                last_error=str(batch_error),
+                synced_delta=len(created_keys),
+            )
+            if created_keys:
+                self._on_deliveries_changed(created_keys)
+            raise batch_error
+
+        self._clear_rate_limit(kind)
         sync_state = self.store.update_sync_state(
             kind,
             repository,
@@ -681,10 +794,30 @@ class ForgeSyncService:
         for repo in repos:
             try:
                 results.append(self.poll_repository(repo))
+            except ForgeRateLimitError as exc:
+                results.append(
+                    {
+                        "repository": repo,
+                        "error": str(exc),
+                        "rate_limited": True,
+                        "retry_after": round(self.rate_limit_remaining(), 1),
+                        "created_count": 0,
+                        "recorded": [],
+                    }
+                )
             except ForgeError as exc:
                 log.warning("forge poll failed for %s: %s", repo, exc)
                 results.append({"repository": repo, "error": str(exc), "created_count": 0, "recorded": []})
         return results
+
+    def _next_poll_delay(self, interval: float) -> float:
+        base = max(1.0, float(interval))
+        try:
+            kind, _client = self._get_forge()
+        except ForgeError:
+            kind = self._forge_kind or None
+        remaining = self.rate_limit_remaining(kind)
+        return max(base, remaining)
 
     async def poll_loop(self, interval: float, stop: asyncio.Event) -> None:
         """Background incremental poll loop recovering any missed webhook deliveries."""
@@ -697,7 +830,8 @@ class ForgeSyncService:
                     raise
                 except Exception:
                     log.exception("forge poll loop iteration failed")
+            wait_seconds = self._next_poll_delay(interval)
             try:
-                await asyncio.wait_for(stop.wait(), timeout=max(1.0, float(interval)))
+                await asyncio.wait_for(stop.wait(), timeout=wait_seconds)
             except TimeoutError:
                 pass

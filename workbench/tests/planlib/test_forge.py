@@ -490,3 +490,99 @@ def test_shared_commit_cache_persists_across_production_forge_instances():
     _SHARED_COMMIT_CACHE.clear()
 
 
+def test_forge_rate_limit_error_parses_headers_and_distinguishes_permission_403():
+    from planlib.forge import ForgeRateLimitError
+
+    # 1. GitHub primary rate limit (403 + X-RateLimit-Remaining: 0 + X-RateLimit-Reset)
+    gh_primary = GitHub(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                403,
+                headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000900"},
+                json={"message": "API rate limit exceeded"},
+            )
+        )
+    )
+    with pytest.raises(ForgeRateLimitError) as exc_primary:
+        gh_primary.pulls("o/main")
+    assert exc_primary.value.status_code == 403
+    assert exc_primary.value.reset_at == 1800000900.0
+    assert exc_primary.value.retry_after is None
+    assert "rate limited" in str(exc_primary.value)
+
+    # 2. Secondary / 429 rate limit with numeric Retry-After
+    gh_429 = GitHub(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                429,
+                headers={"Retry-After": "120"},
+                json={"message": "You have exceeded a secondary rate limit"},
+            )
+        )
+    )
+    with pytest.raises(ForgeRateLimitError) as exc_429:
+        gh_429.commit_messages("o/main", ["abc"])
+    assert exc_429.value.status_code == 429
+    assert exc_429.value.retry_after == 120.0
+    assert "retry after 120s" in str(exc_429.value)
+
+    # 3. Genuine permission 403 (remaining > 0, no Retry-After, no rate-limit body) -> plain ForgeError
+    gh_perm = GitHub(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                403,
+                headers={"X-RateLimit-Remaining": "4990", "X-RateLimit-Reset": "1800000900"},
+                json={"message": "Resource not accessible by integration"},
+            )
+        )
+    )
+    with pytest.raises(ForgeError) as exc_perm:
+        gh_perm.pulls("o/main")
+    assert not isinstance(exc_perm.value, ForgeRateLimitError)
+
+
+def test_resolve_commit_messages_partial_out_and_single_sha_cap():
+    from planlib.forge import resolve_commit_messages
+
+    # Single missing SHA not on default branch should scan at most 1 page before falling back
+    # (never 20 pages of default-branch history for 1 SHA).
+    list_pages: list[int] = []
+    single_fetches: list[str] = []
+
+    def handle_single_cap(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")
+        if parts[4] == "commits" and len(parts) == 5:
+            page = int(request.url.params.get("page", "1"))
+            list_pages.append(page)
+            return httpx.Response(
+                200,
+                json=[{"sha": f"other-{page}-{i}", "commit": {"message": "other"}} for i in range(5)],
+                headers={"Link": f'<https://api.github.com/repos/o/main/commits?page={page + 1}>; rel="next"'},
+            )
+        if parts[4] == "commits" and len(parts) == 6:
+            single_fetches.append(parts[5])
+            return httpx.Response(200, json={"sha": parts[5], "commit": {"message": "Story: ops/branch-pr"}})
+        return httpx.Response(404)
+
+    gh = GitHub(transport=httpx.MockTransport(handle_single_cap))
+    msgs = resolve_commit_messages(gh, "o/main", ["release-sha-1"])
+    assert msgs == {"release-sha-1": "Story: ops/branch-pr"}
+    assert list_pages == [1]
+    assert single_fetches == ["release-sha-1"]
+
+    # partial_out preserves already-resolved commits when a later fallback fetch raises ForgeError.
+    def handle_partial(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/o/main/commits/sha-ok":
+            return httpx.Response(200, json={"sha": "sha-ok", "commit": {"message": "ok msg"}})
+        if request.url.path == "/repos/o/main/commits/sha-boom":
+            return httpx.Response(503, json={"message": "unavailable"})
+        return httpx.Response(404)
+
+    gh_partial = GitHub(transport=httpx.MockTransport(handle_partial))
+    partial: dict[str, str] = {}
+    with pytest.raises(ForgeError, match="503"):
+        resolve_commit_messages(gh_partial, "o/main", ["sha-ok", "sha-boom"], partial_out=partial)
+    assert partial == {"sha-ok": "ok msg"}
+
+
+
