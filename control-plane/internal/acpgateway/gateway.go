@@ -27,6 +27,8 @@ const (
 	PathACPStatus       = "/v1/acp/status"
 	PathACPBreakerReset = "/v1/acp/breaker/reset"
 	PathACPSession      = "/v1/acp/session"
+	PathProviders       = "/v1/providers"
+	PathACPCatalog      = "/v1/acp/catalog"
 	PathSandboxTunnel   = "/v1/sandbox/tunnel"
 	PathSandboxRegister = "/v1/sandbox/register"
 )
@@ -77,6 +79,25 @@ type Config struct {
 	// QuotaStateFile optionally persists rolling subscription token windows and
 	// empirical 429 calibration state atomically across restarts.
 	QuotaStateFile string
+	// EgressURL is the default cp-egress LLM gateway base URL (e.g.,
+	// http://cp-egress:8443/v1/llm) used by pi-http providers when not
+	// overridden per-agent or in policy.egress.llm_gateway_url.
+	EgressURL string
+	// EgressToken is an optional bearer token used by pi-http when calling
+	// cp-egress without a caller X-Session-Token.
+	EgressToken string
+	// EgressTokenFile is read when EgressToken is empty.
+	EgressTokenFile string
+	// EgressHTTPClient optionally overrides the HTTP client used by pi-http to
+	// call cp-egress (for tests).
+	EgressHTTPClient *http.Client
+	// OpenBao configures OpenBao KV v2 per-user credential hydration
+	// (users/<uid>/<provider> -> pod-local emptyDir) and CAS write-back.
+	// When unset, policy.OpenBao from acp-gateway.json is used if configured.
+	OpenBao OpenBaoConfig
+	// CredentialBaseDir overrides the pod-local emptyDir base directory for
+	// OpenBao credential hydration.
+	CredentialBaseDir string
 	// Now optionally overrides the clock for circuit breaker & lease tests.
 	Now func() time.Time
 }
@@ -95,25 +116,33 @@ type UsageSnapshot struct {
 
 // Gateway is the centralized control-plane ACP gateway HTTP service.
 type Gateway struct {
-	policy          *PolicyStore
-	drivers         *DriverRegistry
-	proxy           *ConnectProxy
-	sandboxes       *SandboxRegistry
-	breaker         *CircuitBreaker
-	otlp            *otlpExporter
-	introspector    *SortieIntrospector
-	pricing         *egress.PricingConfig
-	estimator       *QuotaEstimator
-	usageMu         sync.Mutex
-	jobUsage        map[string]*egress.SubjectUsage
-	wsUsage         map[string]*egress.SubjectUsage
-	billingModes    map[BillingMode]*BillingModeUsageSummary
-	billingModeJobs map[BillingMode]map[string]struct{}
-	controlDigest   [sha256.Size]byte
-	identityHeader  string
-	workBaseDir     string
-	now             func() time.Time
-	log             *slog.Logger
+	policy           *PolicyStore
+	drivers          *DriverRegistry
+	proxy            *ConnectProxy
+	sandboxes        *SandboxRegistry
+	breaker          *CircuitBreaker
+	scopedBreakers   *ScopedBreakerRegistry
+	acpSubPool       *ACPSubPool
+	openBaoMu        sync.RWMutex
+	openBao          *OpenBaoCredentialStore
+	egressURL        string
+	egressToken      string
+	egressHTTPClient *http.Client
+	credBaseDir      string
+	otlp             *otlpExporter
+	introspector     *SortieIntrospector
+	pricing          *egress.PricingConfig
+	estimator        *QuotaEstimator
+	usageMu          sync.Mutex
+	jobUsage         map[string]*egress.SubjectUsage
+	wsUsage          map[string]*egress.SubjectUsage
+	billingModes     map[BillingMode]*BillingModeUsageSummary
+	billingModeJobs  map[BillingMode]map[string]struct{}
+	controlDigest    [sha256.Size]byte
+	identityHeader   string
+	workBaseDir      string
+	now              func() time.Time
+	log              *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -204,28 +233,65 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		workBase = os.TempDir()
 	}
 
-	g := &Gateway{
-		policy:          store,
-		drivers:         drivers,
-		proxy:           proxy,
-		sandboxes:       NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
-		breaker:         NewCircuitBreaker(nowFn),
-		otlp:            newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
-		introspector:    introspector,
-		pricing:         pricing,
-		estimator:       estimator,
-		jobUsage:        map[string]*egress.SubjectUsage{},
-		wsUsage:         map[string]*egress.SubjectUsage{},
-		billingModes:    map[BillingMode]*BillingModeUsageSummary{},
-		billingModeJobs: map[BillingMode]map[string]struct{}{},
-		controlDigest:   sha256.Sum256([]byte(controlToken)),
-		identityHeader:  cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
-		workBaseDir:     workBase,
-		now:             nowFn,
-		log:             log,
-		baseCtx:         baseCtx,
-		baseCancel:      baseCancel,
+	egressToken := strings.TrimSpace(cfg.EgressToken)
+	if egressToken == "" && strings.TrimSpace(cfg.EgressTokenFile) != "" {
+		tok, err := ReadSecret(cfg.EgressTokenFile)
+		if err != nil {
+			baseCancel()
+			_ = proxy.Close()
+			return nil, fmt.Errorf("acp-gateway: egress token: %w", err)
+		}
+		egressToken = tok
 	}
+	if egressToken == "" {
+		egressToken = controlToken
+	}
+
+	openBaoCfg := cfg.OpenBao
+	if !openBaoCfg.Enabled() {
+		if pol := store.Current(); pol != nil && pol.OpenBao.Enabled() {
+			openBaoCfg = pol.OpenBao
+		}
+	}
+	if openBaoCfg.HydrationBaseDir == "" && strings.TrimSpace(cfg.CredentialBaseDir) != "" {
+		openBaoCfg.HydrationBaseDir = strings.TrimSpace(cfg.CredentialBaseDir)
+	}
+	openBaoStore, err := NewOpenBaoCredentialStore(openBaoCfg, log)
+	if err != nil {
+		baseCancel()
+		_ = proxy.Close()
+		return nil, err
+	}
+
+	g := &Gateway{
+		policy:           store,
+		drivers:          drivers,
+		proxy:            proxy,
+		sandboxes:        NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
+		breaker:          NewCircuitBreaker(nowFn),
+		scopedBreakers:   NewScopedBreakerRegistry(nowFn),
+		openBao:          openBaoStore,
+		egressURL:        strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
+		egressToken:      egressToken,
+		egressHTTPClient: cfg.EgressHTTPClient,
+		credBaseDir:      strings.TrimSpace(cfg.CredentialBaseDir),
+		otlp:             newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
+		introspector:     introspector,
+		pricing:          pricing,
+		estimator:        estimator,
+		jobUsage:         map[string]*egress.SubjectUsage{},
+		wsUsage:          map[string]*egress.SubjectUsage{},
+		billingModes:     map[BillingMode]*BillingModeUsageSummary{},
+		billingModeJobs:  map[BillingMode]map[string]struct{}{},
+		controlDigest:    sha256.Sum256([]byte(controlToken)),
+		identityHeader:   cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
+		workBaseDir:      workBase,
+		now:              nowFn,
+		log:              log,
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
+	}
+	g.acpSubPool = NewACPSubPool(baseCtx, workBase, g.openBaoStore, nowFn, log)
 	return g, nil
 }
 
@@ -263,8 +329,20 @@ func (g *Gateway) ReloadPolicy() error {
 	return nil
 }
 
-// Run sweeps expired sandbox leases until ctx is cancelled, then closes the
-// gateway cleanly.
+// openBaoStore returns the configured OpenBao per-user credential store (nil if
+// OpenBao is not configured).
+func (g *Gateway) openBaoStore() *OpenBaoCredentialStore {
+	g.openBaoMu.RLock()
+	defer g.openBaoMu.RUnlock()
+	return g.openBao
+}
+
+// ACPSubPool returns the gateway's multiplexed per-(user, provider) acp-sub
+// process pool (for stats and deterministic clock sweeps in tests).
+func (g *Gateway) ACPSubPool() *ACPSubPool { return g.acpSubPool }
+
+// Run sweeps expired sandbox leases and idle multiplexed acp-sub processes
+// until ctx is cancelled, then closes the gateway cleanly.
 func (g *Gateway) Run(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -274,17 +352,25 @@ func (g *Gateway) Run(ctx context.Context) {
 			g.Close()
 			return
 		case <-ticker.C:
-			g.sandboxes.Sweep(g.now())
+			now := g.now()
+			g.sandboxes.Sweep(now)
+			if g.acpSubPool != nil {
+				g.acpSubPool.SweepIdle(now)
+			}
 		}
 	}
 }
 
-// Close tears down active sessions, the loopback CONNECT proxy, in-memory
-// sandbox registrations/tokens, and flushes OTLP telemetry.
+// Close tears down active sessions, pooled acp-sub processes, the loopback
+// CONNECT proxy, in-memory sandbox registrations/tokens, and flushes OTLP
+// telemetry.
 func (g *Gateway) Close() {
 	g.closeOnce.Do(func() {
 		g.baseCancel()
 		g.sessionsWG.Wait()
+		if g.acpSubPool != nil {
+			g.acpSubPool.Close()
+		}
 		_ = g.proxy.Close()
 		g.sandboxes.Close()
 		g.otlp.close()
@@ -302,6 +388,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveBreakerReset(w, r)
 	case PathACPSession:
 		g.serveACPSession(w, r)
+	case PathProviders, PathACPCatalog:
+		g.serveProviders(w, r)
 	case PathSandboxTunnel:
 		g.serveSandboxTunnel(w, r)
 	case PathSandboxRegister:
@@ -331,6 +419,7 @@ type StatusResponse struct {
 	Sandbox            SandboxStats                       `json:"sandboxes"`
 	Proxy              ConnectProxyStats                  `json:"proxy"`
 	Session            SessionStats                       `json:"sessions"`
+	Pool               ACPSubPoolStats                    `json:"acp_sub_pool"`
 	Usage              UsageSnapshot                      `json:"usage"`
 	BillingModes       map[string]BillingModeUsageSummary `json:"billing_modes"`
 	SubscriptionQuotas []SubscriptionQuotaStatus          `json:"subscription_quotas"`
@@ -395,7 +484,7 @@ func (g *Gateway) UsageSnapshot() UsageSnapshot {
 func resolveEffectiveBilling(resolved ResolvedPolicy) BillingMode {
 	billing := resolved.BillingMode
 	if billing == "" {
-		if resolved.Agent.Driver == DriverNameAgy {
+		if isACPSubDriver(resolved.Agent.Driver) {
 			billing = BillingModeSubscription
 		} else {
 			billing = BillingModeAPI
@@ -513,6 +602,7 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 			Total:     g.totalSessions.Load(),
 			Fallbacks: g.fallbackSessions.Load(),
 		},
+		Pool:               g.acpSubPool.Stats(),
 		Usage:              usage,
 		BillingModes:       usage.BillingModes,
 		SubscriptionQuotas: usage.SubscriptionQuotas,
@@ -531,6 +621,7 @@ func (g *Gateway) serveBreakerReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := g.breaker.Reset()
+	g.scopedBreakers.ResetAll()
 	g.log.Info("acp-gateway: circuit breaker reset by operator")
 	writeJSON(w, http.StatusOK, snap)
 }

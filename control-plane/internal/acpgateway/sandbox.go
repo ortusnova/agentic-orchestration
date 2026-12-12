@@ -359,6 +359,19 @@ func (l *SandboxLease) Release() {
 	})
 }
 
+// Detach releases this session's claim on the sandbox WITHOUT purging
+// sandbox_token or closing the live reverse tunnel / gVisor HTTP registration.
+// Used when falling back or switching across adapters (acp-sub <-> pi-http)
+// against the same live sandbox via a compact transcript handoff prompt.
+func (l *SandboxLease) Detach() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.registry.unclaimEntry(l.entry)
+	})
+}
+
 func (l *SandboxLease) bearerHeader() (string, bool) {
 	l.registry.mu.RLock()
 	defer l.registry.mu.RUnlock()
@@ -483,6 +496,17 @@ func (r *SandboxRegistry) deleteEntry(e *sandboxEntry) {
 	if mux != nil {
 		_ = mux.Close()
 	}
+}
+
+func (r *SandboxRegistry) unclaimEntry(e *sandboxEntry) {
+	if e == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.entries[e.key]; ok && cur == e && !e.closed {
+		e.claimed = false
+	}
+	r.mu.Unlock()
 }
 
 // Sweep purges expired registrations and zeroes their tokens.

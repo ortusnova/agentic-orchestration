@@ -1,9 +1,14 @@
-// Package acpgateway implements the centralized control-plane ACP gateway
-// service: declarative policy routing, pluggable ACP agent drivers (defaulting
-// to isolated agy acp subprocesses), loopback L7 CONNECT egress filtering,
-// dual-path sandbox registration (outbound mTLS reverse tunnel and
-// cluster-internal gVisor HTTP), fail-closed MCP tool permission enforcement,
-// factory-wide quota/auth circuit-breaking, and OpenObserve OTLP telemetry.
+// Package acpgateway implements the centralized control-plane unified
+// Provider Router and ACP gateway service: declarative policy & provider->models
+// catalog routing across acp-sub (agy acp, pluggable claude-agent-acp / codex
+// ACP drivers) and multiplexed pi-http adapters (via cp-egress), OpenBao-backed
+// per-user credential hydration into pod-local emptyDir with versioned CAS
+// refresh write-back, idle-reaped per-(user, provider) subprocess multiplexing,
+// loopback L7 CONNECT egress filtering, dual-path sandbox registration
+// (outbound mTLS reverse tunnel and cluster-internal gVisor HTTP), fail-closed
+// MCP tool permission enforcement, compact transcript handoff fallback across
+// adapters against the same live sandbox, factory-wide and per-scope quota/auth
+// circuit-breaking, and OpenObserve OTLP telemetry.
 package acpgateway
 
 import (
@@ -11,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -21,15 +27,49 @@ import (
 )
 
 const (
+	// AdapterTypeACPSub runs an ACP CLI subscription subprocess (agy,
+	// claude-agent-acp, codex) with OpenBao-hydrated per-user credentials.
+	AdapterTypeACPSub = "acp-sub"
+
+	// AdapterTypePiHTTP runs the lean multiplexed pi-http adapter with all
+	// host fs/bash tools disabled, strictly sandboxmcp + session-scoped MCPs
+	// attached, and all inference routed via cp-egress.
+	AdapterTypePiHTTP = "pi-http"
+
 	// DriverNameAgy is the built-in Antigravity CLI ACP driver name.
 	DriverNameAgy = "agy"
+
+	// DriverNameClaudeAgentACP is the pluggable Claude Code ACP CLI driver.
+	DriverNameClaudeAgentACP = "claude-agent-acp"
+
+	// DriverNameCodex is the pluggable OpenAI Codex ACP CLI driver.
+	DriverNameCodex = "codex"
+
+	// DriverNamePiHTTP is the built-in lean multiplexed pi-http driver.
+	DriverNamePiHTTP = "pi-http"
 
 	// DefaultInitTimeout bounds initial cold-start ACP handshakes.
 	DefaultInitTimeout = 60 * time.Second
 )
 
-// ACPAgentSession is the runtime interface for one active ACP subprocess
-// session driven by [ACPAgentDriver].
+// ClaudePermittedEgressHosts lists the strict Anthropic endpoints permitted
+// when a claude-agent-acp driver agent is configured.
+var ClaudePermittedEgressHosts = []string{
+	"api.anthropic.com",
+	"console.anthropic.com",
+	"claude.ai",
+}
+
+// CodexPermittedEgressHosts lists the strict OpenAI endpoints permitted when a
+// codex ACP driver agent is configured.
+var CodexPermittedEgressHosts = []string{
+	"api.openai.com",
+	"auth.openai.com",
+	"chatgpt.com",
+}
+
+// ACPAgentSession is the runtime interface for one active ACP subprocess or
+// multiplexed pi-http adapter session driven by [ACPAgentDriver].
 type ACPAgentSession interface {
 	Initialize(ctx context.Context) (acpclient.InitializeResult, error)
 	NewSession(ctx context.Context, opts acpclient.NewSessionOptions) (acpclient.SessionInfo, error)
@@ -46,18 +86,30 @@ type ACPAgentSession interface {
 	Stop() error
 }
 
-// DriverStartOptions configures a single isolated agent session launch.
+// DriverStartOptions configures a single isolated or multiplexed agent launch.
 type DriverStartOptions struct {
 	Agent             AgentConfig
 	WorkDir           string
 	ProxyURL          string
+	Multiplexed       bool
+	HomeDirOverride   string
+	AppDataOverride   string
+	GeminiDirOverride string
+	CredentialEnv     map[string]string
+	EgressURL         string
+	EgressToken       string
+	EgressHTTPClient  *http.Client
+	Principal         PrincipalContext
+	Provider          string
+	Model             string
 	Logger            *slog.Logger
 	OnUpdate          acpclient.UpdateHandler
 	PermissionHandler acpclient.PermissionHandler
 }
 
 // ACPAgentDriver abstracts launching and validating an isolated ACP CLI
-// subprocess (such as `agy acp`) behind a pluggable driver interface.
+// subprocess (such as `agy acp`, `claude-agent-acp`, `codex`) or the
+// multiplexed `pi-http` adapter behind a pluggable driver interface.
 type ACPAgentDriver interface {
 	Name() string
 	ValidateAgent(cfg AgentConfig) error
@@ -77,10 +129,14 @@ func NewDriverRegistry() *DriverRegistry {
 	}
 }
 
-// DefaultDrivers returns a registry populated with the built-in drivers.
+// DefaultDrivers returns a registry populated with all built-in drivers
+// (`agy`, `claude-agent-acp`, `codex`, and `pi-http`).
 func DefaultDrivers() *DriverRegistry {
 	r := NewDriverRegistry()
 	r.Register(AgyDriver{})
+	r.Register(ClaudeAgentACPDriver{})
+	r.Register(CodexACPDriver{})
+	r.Register(NewPiHTTPDriver())
 	return r
 }
 
@@ -120,10 +176,10 @@ func (r *DriverRegistry) Names() []string {
 	return names
 }
 
-// inheritedAgyEnv lists the minimal safe OS variables forwarded to agy child
+// inheritedAgyEnv lists the minimal safe OS variables forwarded to child
 // processes. Control tokens, sandbox tokens, and arbitrary host secrets are
 // never inherited; HTTPS_PROXY/HTTP_PROXY are strictly overridden to point at
-// the gateway's internal loopback CONNECT proxy.
+// the gateway's internal loopback CONNECT proxy for acp-sub drivers.
 var inheritedAgyEnv = []string{
 	"PATH",
 	"TMPDIR",
@@ -134,15 +190,7 @@ var inheritedAgyEnv = []string{
 	"TZ",
 }
 
-// AgyDriver is the built-in [ACPAgentDriver] for `agy acp --stdio
-// --process-per-session --include-default-customizations=false --disable-telemetry`.
-type AgyDriver struct{}
-
-// Name returns "agy".
-func (AgyDriver) Name() string { return DriverNameAgy }
-
-// ValidateAgent validates agy-specific agent configuration.
-func (AgyDriver) ValidateAgent(cfg AgentConfig) error {
+func validateCLIAgentBinaryAndArgs(cfg AgentConfig) error {
 	if strings.ContainsAny(cfg.Binary, "\r\n\x00") {
 		return fmt.Errorf("agent %q: binary contains invalid control characters", cfg.Name)
 	}
@@ -154,22 +202,36 @@ func (AgyDriver) ValidateAgent(cfg AgentConfig) error {
 	return nil
 }
 
-// Start spawns an isolated agy acp subprocess with proxy env pinned strictly to
-// the gateway's loopback HTTP CONNECT proxy.
+// AgyDriver is the built-in [ACPAgentDriver] for `agy acp --stdio ...`.
+type AgyDriver struct{}
+
+// Name returns "agy".
+func (AgyDriver) Name() string { return DriverNameAgy }
+
+// ValidateAgent validates agy-specific agent configuration.
+func (AgyDriver) ValidateAgent(cfg AgentConfig) error {
+	return validateCLIAgentBinaryAndArgs(cfg)
+}
+
+// Start spawns an isolated (or multiplexed) agy acp subprocess with proxy env
+// pinned strictly to the gateway's loopback HTTP CONNECT proxy.
 func (AgyDriver) Start(ctx context.Context, opts DriverStartOptions) (ACPAgentSession, error) {
 	reqTimeout := opts.Agent.RequestTimeout
 	if reqTimeout <= 0 {
 		reqTimeout = DefaultInitTimeout
 	}
-	env := buildAgyEnv(opts.Agent, opts.ProxyURL)
+	env := buildSubprocessEnv(opts, true)
+	appDataDir := cmp.Or(opts.AppDataOverride, opts.Agent.AppDataDir)
+	geminiDir := cmp.Or(opts.GeminiDirOverride, opts.Agent.GeminiDir)
 	return acpclient.Start(ctx, acpclient.Options{
 		Binary:            cmp.Or(opts.Agent.Binary, acpclient.DefaultBinary),
-		AppDataDir:        opts.Agent.AppDataDir,
-		GeminiDir:         opts.Agent.GeminiDir,
+		AppDataDir:        appDataDir,
+		GeminiDir:         geminiDir,
 		Sandbox:           opts.Agent.Sandbox,
 		WorkDir:           opts.WorkDir,
 		Env:               env,
 		ExtraArgs:         opts.Agent.ExtraArgs,
+		Multiplexed:       opts.Multiplexed,
 		RequestTimeout:    reqTimeout,
 		PromptTimeout:     opts.Agent.PromptTimeout,
 		StopGrace:         opts.Agent.StopGrace,
@@ -180,32 +242,125 @@ func (AgyDriver) Start(ctx context.Context, opts DriverStartOptions) (ACPAgentSe
 	})
 }
 
-func buildAgyEnv(agent AgentConfig, proxyURL string) []string {
-	env := make([]string, 0, len(inheritedAgyEnv)+8)
+// ClaudeAgentACPDriver is the pluggable [ACPAgentDriver] for `claude-agent-acp`
+// speaking ACP JSON-RPC 2.0 over stdio with OpenBao-hydrated credentials.
+type ClaudeAgentACPDriver struct{}
+
+// Name returns "claude-agent-acp".
+func (ClaudeAgentACPDriver) Name() string { return DriverNameClaudeAgentACP }
+
+// ValidateAgent validates claude-agent-acp configuration.
+func (ClaudeAgentACPDriver) ValidateAgent(cfg AgentConfig) error {
+	return validateCLIAgentBinaryAndArgs(cfg)
+}
+
+// Start spawns an isolated or multiplexed claude-agent-acp subprocess.
+func (ClaudeAgentACPDriver) Start(ctx context.Context, opts DriverStartOptions) (ACPAgentSession, error) {
+	reqTimeout := opts.Agent.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = DefaultInitTimeout
+	}
+	env := buildSubprocessEnv(opts, true)
+	return acpclient.Start(ctx, acpclient.Options{
+		Binary:            cmp.Or(opts.Agent.Binary, DriverNameClaudeAgentACP),
+		Args:              []string{"--stdio"},
+		WorkDir:           opts.WorkDir,
+		Env:               env,
+		ExtraArgs:         opts.Agent.ExtraArgs,
+		Multiplexed:       opts.Multiplexed,
+		RequestTimeout:    reqTimeout,
+		PromptTimeout:     opts.Agent.PromptTimeout,
+		StopGrace:         opts.Agent.StopGrace,
+		ClientInfo:        acpclient.ClientInfo{Name: "acp-gateway", Version: "1"},
+		Logger:            opts.Logger,
+		OnUpdate:          opts.OnUpdate,
+		PermissionHandler: opts.PermissionHandler,
+	})
+}
+
+// CodexACPDriver is the pluggable [ACPAgentDriver] for OpenAI `codex` ACP mode
+// speaking ACP JSON-RPC 2.0 over stdio with OpenBao-hydrated credentials.
+type CodexACPDriver struct{}
+
+// Name returns "codex".
+func (CodexACPDriver) Name() string { return DriverNameCodex }
+
+// ValidateAgent validates codex ACP configuration.
+func (CodexACPDriver) ValidateAgent(cfg AgentConfig) error {
+	return validateCLIAgentBinaryAndArgs(cfg)
+}
+
+// Start spawns an isolated or multiplexed codex ACP subprocess.
+func (CodexACPDriver) Start(ctx context.Context, opts DriverStartOptions) (ACPAgentSession, error) {
+	reqTimeout := opts.Agent.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = DefaultInitTimeout
+	}
+	env := buildSubprocessEnv(opts, true)
+	return acpclient.Start(ctx, acpclient.Options{
+		Binary:            cmp.Or(opts.Agent.Binary, DriverNameCodex),
+		Args:              []string{"acp", "--stdio"},
+		WorkDir:           opts.WorkDir,
+		Env:               env,
+		ExtraArgs:         opts.Agent.ExtraArgs,
+		Multiplexed:       opts.Multiplexed,
+		RequestTimeout:    reqTimeout,
+		PromptTimeout:     opts.Agent.PromptTimeout,
+		StopGrace:         opts.Agent.StopGrace,
+		ClientInfo:        acpclient.ClientInfo{Name: "acp-gateway", Version: "1"},
+		Logger:            opts.Logger,
+		OnUpdate:          opts.OnUpdate,
+		PermissionHandler: opts.PermissionHandler,
+	})
+}
+
+func buildSubprocessEnv(opts DriverStartOptions, includeProxy bool) []string {
+	env := make([]string, 0, len(inheritedAgyEnv)+len(opts.Agent.Env)+len(opts.CredentialEnv)+10)
 	for _, k := range inheritedAgyEnv {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
 	}
-	if agent.HomeDir != "" {
-		env = append(env, "HOME="+agent.HomeDir)
-	} else if home := os.Getenv("HOME"); home != "" {
-		env = append(env, "HOME="+home)
+	homeDir := cmp.Or(opts.HomeDirOverride, opts.Agent.HomeDir, os.Getenv("HOME"))
+	if homeDir != "" {
+		env = append(env, "HOME="+homeDir)
 	}
-	if proxyURL != "" {
+	if includeProxy && opts.ProxyURL != "" {
 		env = append(env,
-			"HTTPS_PROXY="+proxyURL,
-			"HTTP_PROXY="+proxyURL,
-			"https_proxy="+proxyURL,
-			"http_proxy="+proxyURL,
+			"HTTPS_PROXY="+opts.ProxyURL,
+			"HTTP_PROXY="+opts.ProxyURL,
+			"https_proxy="+opts.ProxyURL,
+			"http_proxy="+opts.ProxyURL,
 		)
 	}
 	const noProxy = "127.0.0.1,localhost,::1"
 	env = append(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
-	for _, k := range sortedKeys(agent.Env) {
-		env = append(env, k+"="+agent.Env[k])
+	for _, k := range sortedKeys(opts.Agent.Env) {
+		env = append(env, k+"="+opts.Agent.Env[k])
+	}
+	for _, k := range sortedKeys(opts.CredentialEnv) {
+		if reservedEnv[strings.ToUpper(k)] {
+			continue
+		}
+		env = append(env, k+"="+opts.CredentialEnv[k])
 	}
 	return env
+}
+
+func isACPSubDriver(driver string) bool {
+	switch driver {
+	case DriverNameAgy, DriverNameClaudeAgentACP, DriverNameCodex:
+		return true
+	default:
+		return false
+	}
+}
+
+func defaultAdapterForDriver(driver string) string {
+	if driver == DriverNamePiHTTP {
+		return AdapterTypePiHTTP
+	}
+	return AdapterTypeACPSub
 }
 
 func sortedKeys(m map[string]string) []string {

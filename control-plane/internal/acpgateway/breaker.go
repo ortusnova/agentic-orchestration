@@ -169,3 +169,74 @@ func (b *CircuitBreaker) snapshotLocked(now time.Time) BreakerStatus {
 	}
 	return st
 }
+
+// ScopedBreakerRegistry isolates circuit breakers by (provider, owner) so one
+// user's personal subscription quota exhaustion does not block other users or
+// fallback adapters (such as pi-http), while org-scoped trips still update the
+// central fallback breaker view.
+type ScopedBreakerRegistry struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	breakers map[string]*CircuitBreaker
+}
+
+// NewScopedBreakerRegistry creates an empty scoped circuit-breaker registry.
+func NewScopedBreakerRegistry(now func() time.Time) *ScopedBreakerRegistry {
+	if now == nil {
+		now = time.Now
+	}
+	return &ScopedBreakerRegistry{
+		now:      now,
+		breakers: make(map[string]*CircuitBreaker),
+	}
+}
+
+func breakerScopeKey(provider, ownerUID string) string {
+	if ownerUID != "" {
+		return provider + "|user:" + ownerUID
+	}
+	return provider + "|org"
+}
+
+func (r *ScopedBreakerRegistry) getOrCreate(key string) *CircuitBreaker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, ok := r.breakers[key]
+	if !ok {
+		b = NewCircuitBreaker(r.now)
+		r.breakers[key] = b
+	}
+	return b
+}
+
+// Check returns whether the breaker for (provider, ownerUID) is currently open.
+func (r *ScopedBreakerRegistry) Check(provider, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
+	if r == nil {
+		return false, BreakerStatus{State: BreakerStateClosed}
+	}
+	key := breakerScopeKey(provider, ownerUID)
+	r.mu.Lock()
+	b, ok := r.breakers[key]
+	r.mu.Unlock()
+	if !ok {
+		return false, BreakerStatus{State: BreakerStateClosed}
+	}
+	return b.Check(countBlocked)
+}
+
+// Trip opens the breaker for (provider, ownerUID).
+func (r *ScopedBreakerRegistry) Trip(provider, ownerUID, cause, detail string, cooldown time.Duration) (bool, BreakerStatus) {
+	return r.getOrCreate(breakerScopeKey(provider, ownerUID)).Trip(cause, detail, cooldown)
+}
+
+// ResetAll closes every scoped breaker.
+func (r *ScopedBreakerRegistry) ResetAll() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, b := range r.breakers {
+		b.Reset()
+	}
+}

@@ -114,13 +114,14 @@ type Client struct {
 	pending   map[string]chan rpcOutcome
 	closedErr error
 
-	updateMu     sync.Mutex
-	updateCond   *sync.Cond
-	updateQueue  []queuedUpdate
-	updateClosed bool
-	readSeq      uint64
-	deliveredSeq uint64
-	activePrompt *promptState
+	updateMu      sync.Mutex
+	updateCond    *sync.Cond
+	updateQueue   []queuedUpdate
+	updateClosed  bool
+	readSeq       uint64
+	deliveredSeq  uint64
+	activePrompt  *promptState
+	activePrompts map[string]*promptState
 
 	promptMu sync.Mutex
 
@@ -183,6 +184,7 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 		readerDone:     make(chan struct{}),
 		updaterDone:    make(chan struct{}),
 		pending:        make(map[string]chan rpcOutcome),
+		activePrompts:  make(map[string]*promptState),
 	}
 	c.updateCond = sync.NewCond(&c.updateMu)
 
@@ -238,16 +240,28 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 	return c, nil
 }
 
-// buildArgs returns the verified agy acp CLI flags for isolated
-// single-session stdio execution.
+// buildArgs returns the CLI flags for the ACP subprocess. When opts.Args is
+// non-nil, it is used directly (for pluggable drivers such as claude-agent-acp
+// or codex); otherwise it builds the verified agy acp CLI flags.
 func buildArgs(opts Options) []string {
+	if opts.Args != nil {
+		args := slices.Clone(opts.Args)
+		if len(opts.ExtraArgs) > 0 {
+			args = append(args, opts.ExtraArgs...)
+		}
+		return args
+	}
 	args := []string{
 		"acp",
 		"--stdio",
-		"--process-per-session",
+	}
+	if !opts.Multiplexed {
+		args = append(args, "--process-per-session")
+	}
+	args = append(args,
 		"--include-default-customizations=false",
 		"--disable-telemetry",
-	}
+	)
 	if opts.AppDataDir != "" {
 		args = append(args, "--app-data-dir", opts.AppDataDir)
 	}
@@ -464,20 +478,34 @@ func (c *Client) StartPrompt(ctx context.Context, req PromptRequest, onUpdate Up
 		blocks = []ContentBlock{{Type: "text", Text: req.Text}}
 	}
 
-	if !c.promptMu.TryLock() {
-		return nil, fmt.Errorf("%w: prompt already in progress", ErrProcess)
-	}
-
 	start := time.Now()
-	c.updateMu.Lock()
-	c.activePrompt = &promptState{sessionID: req.SessionID, handler: onUpdate}
-	c.updateMu.Unlock()
-
-	clearPrompt := func() {
+	var clearPrompt func()
+	if c.opts.Multiplexed {
 		c.updateMu.Lock()
-		c.activePrompt = nil
+		if _, busy := c.activePrompts[req.SessionID]; busy {
+			c.updateMu.Unlock()
+			return nil, fmt.Errorf("%w: prompt already in progress for session %s", ErrProcess, req.SessionID)
+		}
+		c.activePrompts[req.SessionID] = &promptState{sessionID: req.SessionID, handler: onUpdate}
 		c.updateMu.Unlock()
-		c.promptMu.Unlock()
+		clearPrompt = func() {
+			c.updateMu.Lock()
+			delete(c.activePrompts, req.SessionID)
+			c.updateMu.Unlock()
+		}
+	} else {
+		if !c.promptMu.TryLock() {
+			return nil, fmt.Errorf("%w: prompt already in progress", ErrProcess)
+		}
+		c.updateMu.Lock()
+		c.activePrompt = &promptState{sessionID: req.SessionID, handler: onUpdate}
+		c.updateMu.Unlock()
+		clearPrompt = func() {
+			c.updateMu.Lock()
+			c.activePrompt = nil
+			c.updateMu.Unlock()
+			c.promptMu.Unlock()
+		}
 	}
 
 	waitCall, err := c.startCall(ctx, methodSessionPrompt, req.SessionID, map[string]any{
@@ -1045,7 +1073,11 @@ func (c *Client) dispatchUpdates() {
 		}
 
 		var handler UpdateHandler
-		if c.activePrompt != nil && (item.update.SessionID == "" || item.update.SessionID == c.activePrompt.sessionID) {
+		if c.opts.Multiplexed {
+			if ps, ok := c.activePrompts[item.update.SessionID]; ok && ps != nil {
+				handler = ps.handler
+			}
+		} else if c.activePrompt != nil && (item.update.SessionID == "" || item.update.SessionID == c.activePrompt.sessionID) {
 			handler = c.activePrompt.handler
 		}
 		if handler == nil {

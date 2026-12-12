@@ -156,3 +156,70 @@ func TestRunRejectsLoopbackSandboxByDefault(t *testing.T) {
 		t.Fatalf("runWithSignals: %v", err)
 	}
 }
+
+func TestRunServesUnifiedProviderCatalogWithFlags(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "control-token")
+	if err := os.WriteFile(tokFile, []byte("test-control-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(dir, "acp-gateway.json")
+	if err := os.WriteFile(cfgFile, []byte(`{
+		"default_policy": "default",
+		"agents": {
+			"agy": {"provider": "agy", "driver": "agy", "models": ["gemini-2.5-pro"]},
+			"anthropic": {"provider": "anthropic", "driver": "pi-http", "scope": "org", "models": ["claude-sonnet-4"]}
+		},
+		"policies": {
+			"default": {"agent": "agy", "model": "gemini-2.5-pro"}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stderr bytes.Buffer
+	go func() {
+		errCh <- runWithSignals(ctx, []string{
+			"-listen", "127.0.0.1:0",
+			"-acp-gateway-config", cfgFile,
+			"-control-token-file", tokFile,
+			"-sortie", "http://127.0.0.1:1",
+			"-egress-url", "http://127.0.0.1:8443/v1/llm",
+			"-cred-dir", filepath.Join(dir, "creds"),
+		}, &stderr, nil, func(addr string) { ready <- addr })
+	}()
+	addr := <-ready
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+acpgateway.PathProviders, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-control-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/providers status = %d, want 200", resp.StatusCode)
+	}
+	var cat acpgateway.CatalogResponse
+	if err := json.NewDecoder(resp.Body).Decode(&cat); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Providers["agy"]) != 1 || cat.Providers["agy"][0] != "gemini-2.5-pro" {
+		t.Fatalf("catalog agy = %v", cat.Providers["agy"])
+	}
+	if len(cat.Providers["anthropic"]) != 1 || cat.Providers["anthropic"][0] != "claude-sonnet-4" {
+		t.Fatalf("catalog anthropic = %v", cat.Providers["anthropic"])
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("runWithSignals: %v", err)
+	}
+}

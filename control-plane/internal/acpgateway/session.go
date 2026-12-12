@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
@@ -37,16 +38,32 @@ const (
 	HeaderAttempt          = "X-Ortus-Attempt"
 	HeaderWorkstreamID     = "X-Ortus-Workstream-ID"
 	HeaderPolicy           = "X-Ortus-Policy"
+	HeaderProvider         = "X-Ortus-Provider"
+	HeaderModelRequest     = "X-Ortus-Model"
 	HeaderWorker           = "X-Ortus-Worker"
 	HeaderRole             = "X-Ortus-Role"
 	HeaderHarness          = "X-Ortus-Harness"
+	HeaderPrincipal        = "X-Ortus-Principal"
+	HeaderDelegatedBy      = "X-Ortus-Delegated-By"
+	HeaderPrincipalGroups  = "X-Ortus-Groups"
+	HeaderSessionMode      = "X-Ortus-Session-Mode"
+	HeaderCredentialOwner  = "X-Ortus-Credential-Owner" // #nosec G101 -- HTTP header name, not a credential
+	HeaderSessionToken     = "X-Session-Token"          // #nosec G101 -- HTTP header name, not a credential
+	HeaderKeepSandbox      = "X-Ortus-Keep-Sandbox"
+	HeaderHandoffPrompt    = "X-Ortus-Handoff-Prompt"
+	HeaderHandoffPromptB64 = "X-Ortus-Handoff-Prompt-B64"
 	HeaderSandboxToken     = "X-Ortus-Sandbox-Token" // #nosec G101 -- HTTP header name, not a credential
 
-	// Fallback signaling headers returned on 503 when the central breaker is open.
-	HeaderStopCause       = "X-ACP-Stop-Cause"
-	HeaderFallbackHarness = "X-ACP-Fallback-Harness"
-	HeaderAgent           = "X-ACP-Agent"
-	HeaderModel           = "X-ACP-Model"
+	// Fallback and provider signaling headers returned on 101 / 503.
+	HeaderStopCause        = "X-ACP-Stop-Cause"
+	HeaderFallbackHarness  = "X-ACP-Fallback-Harness"
+	HeaderFallbackProvider = "X-ACP-Fallback-Provider"
+	HeaderFallbackAdapter  = "X-ACP-Fallback-Adapter"
+	HeaderFallbackModel    = "X-ACP-Fallback-Model"
+	HeaderAgent            = "X-ACP-Agent"
+	HeaderProviderResp     = "X-ACP-Provider"
+	HeaderAdapter          = "X-ACP-Adapter"
+	HeaderModel            = "X-ACP-Model"
 
 	maxACPLineBytes = 10 << 20
 )
@@ -181,14 +198,21 @@ func DialSession(ctx context.Context, rawURL string, header http.Header, tlsConf
 }
 
 type acpBridgeSession struct {
-	gw           *Gateway
-	key          SandboxKey
-	workstreamID string
-	resolved     ResolvedPolicy
-	lease        *SandboxLease
-	driver       ACPAgentDriver
-	conn         net.Conn
-	reader       *bufio.Reader
+	gw              *Gateway
+	key             SandboxKey
+	workstreamID    string
+	principal       PrincipalContext
+	credAccess      CredentialAccess
+	resolved        ResolvedPolicy
+	lease           *SandboxLease
+	driver          ACPAgentDriver
+	conn            net.Conn
+	reader          *bufio.Reader
+	keepSandbox     bool
+	preserveSandbox bool
+	pendingHandoff  string
+	poolLease       *ACPSubLease
+	poolFatal       bool
 
 	writeMu   sync.Mutex
 	permScope PermissionScope
@@ -241,13 +265,32 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		key.JobID,
 	)
 
+	pc := parsePrincipalContextFromRequest(r)
+	if err := pc.Validate(); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrCrossUserAccess) || errors.Is(err, ErrDelegationDenied) || errors.Is(err, ErrGroupNotEntitled) {
+			status = http.StatusForbidden
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	handoffPrompt, err := parseHandoffPromptFromRequest(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid handoff prompt header: "+err.Error())
+		return
+	}
+	keepSandbox := parseKeepSandboxFromRequest(r)
+
 	sc := SessionContext{
 		Policy:     cmp.Or(strings.TrimSpace(r.URL.Query().Get("policy")), strings.TrimSpace(r.Header.Get(HeaderPolicy))),
+		Provider:   cmp.Or(strings.TrimSpace(r.URL.Query().Get("provider")), strings.TrimSpace(r.Header.Get(HeaderProvider))),
+		Model:      cmp.Or(strings.TrimSpace(r.URL.Query().Get("model")), strings.TrimSpace(r.Header.Get(HeaderModelRequest))),
 		Workstream: workstreamID,
 		JobID:      key.JobID,
 		Worker:     cmp.Or(strings.TrimSpace(r.URL.Query().Get("worker")), strings.TrimSpace(r.Header.Get(HeaderWorker))),
 		Role:       cmp.Or(strings.TrimSpace(r.URL.Query().Get("role")), strings.TrimSpace(r.Header.Get(HeaderRole))),
 		Harness:    cmp.Or(strings.TrimSpace(r.URL.Query().Get("harness")), strings.TrimSpace(r.Header.Get(HeaderHarness))),
+		Principal:  pc,
 	}
 
 	pol := g.policy.Current()
@@ -257,39 +300,15 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast-fail fleet-wide when central quota/auth breaker is open.
-	if open, snap := g.breaker.Check(true); open {
-		g.fallbackSessions.Add(1)
-		now := g.now().UTC()
-		g.otlp.emit(OTLPEvent{
-			Start:         now,
-			End:           now,
-			WorkstreamID:  workstreamID,
-			JobID:         key.JobID,
-			Attempt:       key.Attempt,
-			Agent:         resolved.AgentName,
-			Model:         resolved.Model,
-			BillingMode:   resolved.BillingMode,
-			Account:       resolved.Account,
-			StopCause:     snap.StopCause,
-			FallbackCount: 1,
-			Errored:       true,
-		})
-		w.Header().Set(HeaderStopCause, snap.StopCause)
-		w.Header().Set(HeaderFallbackHarness, resolved.FallbackHarness)
-		w.Header().Set(HeaderAgent, resolved.AgentName)
-		w.Header().Set(HeaderModel, resolved.Model)
-		if snap.RetryAfterSeconds > 0 {
-			w.Header().Set("Retry-After", strconv.FormatInt(snap.RetryAfterSeconds, 10))
-		}
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error":               "acp circuit breaker open",
-			"stop_cause":          snap.StopCause,
-			"fallback_harness":    resolved.FallbackHarness,
-			"agent":               resolved.AgentName,
-			"model":               resolved.Model,
-			"retry_after_seconds": snap.RetryAfterSeconds,
-		})
+	credAccess, status, authErr := g.authorizeSessionAccess(r.Context(), pc, resolved.Agent)
+	if authErr != nil {
+		writeJSONError(w, status, authErr.Error())
+		return
+	}
+
+	// Fast-fail when the scoped (provider, owner) breaker is open.
+	if open, snap := g.checkBreaker(resolved, credAccess.CredentialOwnerUID, true); open {
+		g.writeBreakerOpen(w, key, workstreamID, pc, resolved, snap)
 		return
 	}
 
@@ -325,11 +344,30 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	// Re-resolve if worker identity came from the claimed tunnel and wasn't in headers.
 	if sc.Worker == "" && lease.Worker() != "" {
 		sc.Worker = lease.Worker()
-		if updated, rerr := pol.Resolve(sc); rerr == nil {
-			if nextDrv, dok := g.drivers.Lookup(updated.Agent.Driver); dok {
-				resolved = updated
-				drv = nextDrv
+		if updated, rerr := pol.Resolve(sc); rerr == nil &&
+			(updated.AgentName != resolved.AgentName || updated.Provider != resolved.Provider || updated.Model != resolved.Model) {
+			nextDrv, dok := g.drivers.Lookup(updated.Agent.Driver)
+			if !dok {
+				lease.Release()
+				writeJSONError(w, http.StatusInternalServerError, "configured agent driver unavailable")
+				return
 			}
+			nextAccess, nextStatus, aerr := g.authorizeSessionAccess(r.Context(), pc, updated.Agent)
+			if aerr != nil {
+				lease.Release()
+				writeJSONError(w, nextStatus, aerr.Error())
+				return
+			}
+			if updated.Provider != resolved.Provider || nextAccess.CredentialOwnerUID != credAccess.CredentialOwnerUID {
+				if open, snap := g.checkBreaker(updated, nextAccess.CredentialOwnerUID, true); open {
+					lease.Release()
+					g.writeBreakerOpen(w, key, workstreamID, pc, updated, snap)
+					return
+				}
+			}
+			resolved = updated
+			drv = nextDrv
+			credAccess = nextAccess
 		}
 	}
 
@@ -339,13 +377,26 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "connection hijack failed")
 		return
 	}
-	respHead := "HTTP/1.1 101 Switching Protocols\r\n" +
-		"Connection: Upgrade\r\n" +
-		"Upgrade: " + SessionProtocol + "\r\n" +
-		HeaderAgent + ": " + sanitizeHeaderVal(resolved.AgentName) + "\r\n" +
-		HeaderModel + ": " + sanitizeHeaderVal(resolved.Model) + "\r\n" +
-		HeaderFallbackHarness + ": " + sanitizeHeaderVal(resolved.FallbackHarness) + "\r\n\r\n"
-	if _, err := rw.WriteString(respHead); err != nil {
+	var headBuf strings.Builder
+	headBuf.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	headBuf.WriteString("Connection: Upgrade\r\n")
+	headBuf.WriteString("Upgrade: " + SessionProtocol + "\r\n")
+	headBuf.WriteString(HeaderAgent + ": " + sanitizeHeaderVal(resolved.AgentName) + "\r\n")
+	headBuf.WriteString(HeaderProviderResp + ": " + sanitizeHeaderVal(resolved.Provider) + "\r\n")
+	headBuf.WriteString(HeaderAdapter + ": " + sanitizeHeaderVal(resolved.Adapter) + "\r\n")
+	headBuf.WriteString(HeaderModel + ": " + sanitizeHeaderVal(resolved.Model) + "\r\n")
+	headBuf.WriteString(HeaderFallbackHarness + ": " + sanitizeHeaderVal(resolved.FallbackHarness) + "\r\n")
+	if resolved.FallbackProvider != "" {
+		headBuf.WriteString(HeaderFallbackProvider + ": " + sanitizeHeaderVal(resolved.FallbackProvider) + "\r\n")
+	}
+	if resolved.FallbackAdapter != "" {
+		headBuf.WriteString(HeaderFallbackAdapter + ": " + sanitizeHeaderVal(resolved.FallbackAdapter) + "\r\n")
+	}
+	if resolved.FallbackModel != "" {
+		headBuf.WriteString(HeaderFallbackModel + ": " + sanitizeHeaderVal(resolved.FallbackModel) + "\r\n")
+	}
+	headBuf.WriteString("\r\n")
+	if _, err := rw.WriteString(headBuf.String()); err != nil {
 		_ = conn.Close()
 		lease.Release()
 		return
@@ -357,15 +408,19 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := &acpBridgeSession{
-		gw:           g,
-		key:          key,
-		workstreamID: workstreamID,
-		resolved:     resolved,
-		lease:        lease,
-		driver:       drv,
-		conn:         conn,
-		reader:       rw.Reader,
-		activeModel:  resolved.Model,
+		gw:             g,
+		key:            key,
+		workstreamID:   workstreamID,
+		principal:      pc,
+		credAccess:     credAccess,
+		resolved:       resolved,
+		lease:          lease,
+		driver:         drv,
+		conn:           conn,
+		reader:         rw.Reader,
+		keepSandbox:    keepSandbox,
+		pendingHandoff: handoffPrompt,
+		activeModel:    resolved.Model,
 	}
 	g.totalSessions.Add(1)
 	g.activeSessions.Add(1)
@@ -378,23 +433,159 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	sess.run(g.baseCtx)
 }
 
+func (g *Gateway) authorizeSessionAccess(ctx context.Context, pc PrincipalContext, agent AgentConfig) (CredentialAccess, int, error) {
+	if agent.EffectiveScope() == ScopeOrg {
+		access, err := AuthorizeProviderAccess(pc, agent, nil)
+		if err != nil {
+			return CredentialAccess{}, http.StatusForbidden, err
+		}
+		return access, http.StatusOK, nil
+	}
+
+	// ScopePersonal: enforce hard cross-user isolation and verify OpenBao
+	// delegation opt-in for autonomous delegated_by runs before acquiring a
+	// sandbox or spawning any subprocess.
+	if pc.IsUser() {
+		access, err := AuthorizeProviderAccess(pc, agent, nil)
+		if err != nil {
+			return CredentialAccess{}, http.StatusForbidden, err
+		}
+		if g.openBaoStore() == nil {
+			return CredentialAccess{}, http.StatusServiceUnavailable, ErrOpenBaoNotConfigured
+		}
+		return access, http.StatusOK, nil
+	}
+
+	delUID, ok := ParseUserPrincipal(pc.DelegatedBy)
+	if !ok {
+		_, err := AuthorizeProviderAccess(pc, agent, nil)
+		return CredentialAccess{}, http.StatusForbidden, err
+	}
+	store := g.openBaoStore()
+	if store == nil {
+		return CredentialAccess{}, http.StatusServiceUnavailable, ErrOpenBaoNotConfigured
+	}
+	meta, err := store.InspectMetadata(ctx, delUID, agent.EffectiveCredentialProvider())
+	if err != nil {
+		if errors.Is(err, ErrOpenBaoNotFound) {
+			return CredentialAccess{}, http.StatusForbidden, fmt.Errorf("%w: no opted-in credential for %s/%s", ErrDelegationDenied, delUID, agent.EffectiveCredentialProvider())
+		}
+		return CredentialAccess{}, http.StatusServiceUnavailable, fmt.Errorf("acp-gateway openbao: %w", err)
+	}
+	access, err := AuthorizeProviderAccess(pc, agent, &meta.OptIn)
+	if err != nil {
+		return CredentialAccess{}, http.StatusForbidden, err
+	}
+	return access, http.StatusOK, nil
+}
+
+func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workstreamID string, pc PrincipalContext, resolved ResolvedPolicy, snap BreakerStatus) {
+	g.fallbackSessions.Add(1)
+	now := g.now().UTC()
+	g.otlp.emit(OTLPEvent{
+		Start:         now,
+		End:           now,
+		WorkstreamID:  workstreamID,
+		JobID:         key.JobID,
+		Attempt:       key.Attempt,
+		Principal:     pc.Principal,
+		DelegatedBy:   pc.DelegatedBy,
+		SessionMode:   pc.EffectiveSessionMode(),
+		Provider:      resolved.Provider,
+		Adapter:       resolved.Adapter,
+		Agent:         resolved.AgentName,
+		Model:         resolved.Model,
+		BillingMode:   resolved.BillingMode,
+		Account:       resolved.Account,
+		StopCause:     snap.StopCause,
+		FallbackCount: 1,
+		Errored:       true,
+	})
+	w.Header().Set(HeaderStopCause, snap.StopCause)
+	w.Header().Set(HeaderFallbackHarness, resolved.FallbackHarness)
+	if resolved.FallbackProvider != "" {
+		w.Header().Set(HeaderFallbackProvider, resolved.FallbackProvider)
+	}
+	if resolved.FallbackAdapter != "" {
+		w.Header().Set(HeaderFallbackAdapter, resolved.FallbackAdapter)
+	}
+	if resolved.FallbackModel != "" {
+		w.Header().Set(HeaderFallbackModel, resolved.FallbackModel)
+	}
+	w.Header().Set(HeaderAgent, resolved.AgentName)
+	w.Header().Set(HeaderProviderResp, resolved.Provider)
+	w.Header().Set(HeaderAdapter, resolved.Adapter)
+	w.Header().Set(HeaderModel, resolved.Model)
+	if snap.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(snap.RetryAfterSeconds, 10))
+	}
+	respBody := map[string]any{
+		"error":               "acp circuit breaker open",
+		"stop_cause":          snap.StopCause,
+		"fallback_harness":    resolved.FallbackHarness,
+		"agent":               resolved.AgentName,
+		"provider":            resolved.Provider,
+		"adapter":             resolved.Adapter,
+		"model":               resolved.Model,
+		"retry_after_seconds": snap.RetryAfterSeconds,
+	}
+	if resolved.FallbackProvider != "" {
+		respBody["fallback_provider"] = resolved.FallbackProvider
+		respBody["fallback_adapter"] = resolved.FallbackAdapter
+		respBody["fallback_model"] = resolved.FallbackModel
+	}
+	writeJSON(w, http.StatusServiceUnavailable, respBody)
+}
+
+func (g *Gateway) checkBreaker(resolved ResolvedPolicy, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
+	if open, snap := g.scopedBreakers.Check(resolved.Provider, ownerUID, countBlocked); open {
+		if ownerUID == "" && resolved.Adapter == AdapterTypeACPSub && countBlocked {
+			g.breaker.Check(true)
+		}
+		return true, snap
+	}
+	if ownerUID == "" && resolved.Adapter == AdapterTypeACPSub {
+		if open, snap := g.breaker.Check(countBlocked); open {
+			return true, snap
+		}
+	}
+	return false, BreakerStatus{State: BreakerStateClosed}
+}
+
 func (s *acpBridgeSession) run(parentCtx context.Context) {
 	startTime := s.gw.now().UTC()
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	// Guarantee immediate token purge, subprocess teardown, workdir cleanup,
-	// and connection close on every exit path.
+	// Guarantee immediate token purge (or sandbox detach for handoff),
+	// subprocess/pool release, workdir cleanup, and connection close on every
+	// exit path.
 	var workDir string
 	defer func() {
+		if sid := s.activeSessionID(); sid != "" && s.poolLease != nil {
+			s.poolLease.UnregisterPermissionScope(sid)
+			if !s.poolFatal && s.agent != nil {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if cerr := s.agent.CloseSession(closeCtx, sid); errors.Is(cerr, acpclient.ErrProcess) {
+					s.poolFatal = true
+				}
+				closeCancel()
+			}
+		}
 		s.permScope.Clear()
-		if s.agent != nil {
+		if s.poolLease != nil {
+			s.poolLease.Release(context.Background(), s.poolFatal)
+		} else if s.agent != nil {
 			_ = s.agent.Stop()
 		}
 		if s.relay != nil {
 			s.relay.Close()
 		}
-		s.lease.Release()
+		if s.preserveSandbox || s.keepSandbox {
+			s.lease.Detach()
+		} else {
+			s.lease.Release()
+		}
 		_ = s.conn.Close()
 		if workDir != "" {
 			_ = os.RemoveAll(workDir)
@@ -431,10 +622,15 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 			WorkstreamID:     s.workstreamID,
 			JobID:            s.key.JobID,
 			Attempt:          s.key.Attempt,
+			Principal:        s.principal.Principal,
+			DelegatedBy:      s.principal.DelegatedBy,
+			SessionMode:      s.principal.EffectiveSessionMode(),
+			Provider:         s.resolved.Provider,
+			Adapter:          s.resolved.Adapter,
 			Agent:            s.resolved.AgentName,
 			Model:            model,
 			BillingMode:      s.resolved.BillingMode,
-			Account:          s.resolved.Account,
+			Account:          cmp.Or(s.resolved.Account, s.credAccess.CredentialOwnerUID),
 			InputTokens:      u.InputTokens,
 			OutputTokens:     u.OutputTokens,
 			CacheReadTokens:  u.CacheReadTokens,
@@ -458,18 +654,6 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 	}()
 
 	var err error
-	workDir, err = os.MkdirTemp(s.gw.workBaseDir, "acp-session-*")
-	if err != nil {
-		stopCause = "error"
-		errored = true
-		s.gw.log.Error("acp-gateway session: create workdir failed",
-			slog.String("job_id", s.key.JobID),
-			slog.Uint64("attempt", s.key.Attempt),
-			slog.String("error", err.Error()),
-		)
-		return
-	}
-
 	relay, err := startSandboxRelay(ctx, s.lease, s.gw.log)
 	if err != nil {
 		stopCause = "error"
@@ -483,56 +667,114 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 	}
 	s.relay = relay
 
-	agent, err := s.driver.Start(ctx, DriverStartOptions{
-		Agent:             s.resolved.Agent,
-		WorkDir:           workDir,
-		ProxyURL:          s.gw.proxy.URL(),
-		Logger:            s.gw.log,
-		OnUpdate:          s.onUpdate,
-		PermissionHandler: s.permScope.Evaluate,
-	})
-	if err != nil {
-		stopCause = "error"
-		errored = true
-		s.gw.log.Error("acp-gateway session: start agent failed",
-			slog.String("job_id", s.key.JobID),
-			slog.Uint64("attempt", s.key.Attempt),
-			slog.String("agent", s.resolved.AgentName),
-			slog.String("error", acpclient.RedactSecrets(err.Error())),
-		)
-		return
-	}
-	s.agent = agent
-
-	initRes, err := agent.Initialize(ctx)
-	if err != nil {
-		if cause, fb := ClassifyFallback(err); fb {
-			s.handleFallback(nil, cause, err)
-			stopCause = cause
-			fallbackCount = 1
+	usePooledACPSub := s.resolved.Adapter == AdapterTypeACPSub && (s.resolved.Agent.Multiplexed || s.credAccess.CredentialOwnerUID != "")
+	if usePooledACPSub {
+		poolLease, perr := s.gw.acpSubPool.Acquire(ctx, s.credAccess.CredentialOwnerUID, s.resolved.Agent, s.driver, s.gw.proxy.URL())
+		if perr != nil {
+			if cause, fb := ClassifyFallback(perr); fb {
+				s.handleFallback(nil, cause, perr)
+				stopCause = cause
+				fallbackCount = 1
+				errored = true
+				return
+			}
+			stopCause = "error"
 			errored = true
+			s.gw.log.Error("acp-gateway session: acquire pooled acp-sub failed",
+				slog.String("job_id", s.key.JobID),
+				slog.Uint64("attempt", s.key.Attempt),
+				slog.String("provider", s.resolved.Provider),
+				slog.String("error", acpclient.RedactSecrets(perr.Error())),
+			)
 			return
 		}
-		stopCause = "error"
-		errored = true
-		s.gw.log.Error("acp-gateway session: initialize failed",
-			slog.String("job_id", s.key.JobID),
-			slog.Uint64("attempt", s.key.Attempt),
-			slog.String("error", acpclient.RedactSecrets(err.Error())),
-		)
-		return
+		s.poolLease = poolLease
+		s.agent = poolLease.Agent()
+		s.initRes = poolLease.InitResult()
+	} else {
+		workDir, err = os.MkdirTemp(s.gw.workBaseDir, "acp-session-*")
+		if err != nil {
+			stopCause = "error"
+			errored = true
+			s.gw.log.Error("acp-gateway session: create workdir failed",
+				slog.String("job_id", s.key.JobID),
+				slog.Uint64("attempt", s.key.Attempt),
+				slog.String("error", err.Error()),
+			)
+			return
+		}
+
+		pol := s.gw.policy.Current()
+		var policyEgressURL string
+		if pol != nil {
+			policyEgressURL = pol.LLMGatewayURL
+		}
+		egressURL := cmp.Or(s.resolved.Agent.EgressURL, policyEgressURL, s.gw.egressURL)
+
+		agent, err := s.driver.Start(ctx, DriverStartOptions{
+			Agent:             s.resolved.Agent,
+			WorkDir:           workDir,
+			ProxyURL:          s.gw.proxy.URL(),
+			EgressURL:         egressURL,
+			EgressToken:       s.gw.egressToken,
+			EgressHTTPClient:  s.gw.egressHTTPClient,
+			Principal:         s.principal,
+			Provider:          s.resolved.Provider,
+			Model:             s.resolved.Model,
+			Logger:            s.gw.log,
+			OnUpdate:          s.onUpdate,
+			PermissionHandler: s.permScope.Evaluate,
+		})
+		if err != nil {
+			if cause, fb := ClassifyFallback(err); fb {
+				s.handleFallback(nil, cause, err)
+				stopCause = cause
+				fallbackCount = 1
+				errored = true
+				return
+			}
+			stopCause = "error"
+			errored = true
+			s.gw.log.Error("acp-gateway session: start agent failed",
+				slog.String("job_id", s.key.JobID),
+				slog.Uint64("attempt", s.key.Attempt),
+				slog.String("agent", s.resolved.AgentName),
+				slog.String("error", acpclient.RedactSecrets(err.Error())),
+			)
+			return
+		}
+		s.agent = agent
+
+		initRes, err := agent.Initialize(ctx)
+		if err != nil {
+			if cause, fb := ClassifyFallback(err); fb {
+				s.handleFallback(nil, cause, err)
+				stopCause = cause
+				fallbackCount = 1
+				errored = true
+				return
+			}
+			stopCause = "error"
+			errored = true
+			s.gw.log.Error("acp-gateway session: initialize failed",
+				slog.String("job_id", s.key.JobID),
+				slog.Uint64("attempt", s.key.Attempt),
+				slog.String("error", acpclient.RedactSecrets(err.Error())),
+			)
+			return
+		}
+		if !initRes.AgentCapabilities.MCPCapabilities.HTTP {
+			stopCause = "error"
+			errored = true
+			s.gw.log.Error("acp-gateway session: agent does not support HTTP MCP servers",
+				slog.String("job_id", s.key.JobID),
+				slog.Uint64("attempt", s.key.Attempt),
+				slog.String("agent", s.resolved.AgentName),
+			)
+			return
+		}
+		s.initRes = initRes
 	}
-	if !initRes.AgentCapabilities.MCPCapabilities.HTTP {
-		stopCause = "error"
-		errored = true
-		s.gw.log.Error("acp-gateway session: agent does not support HTTP MCP servers",
-			slog.String("job_id", s.key.JobID),
-			slog.Uint64("attempt", s.key.Attempt),
-			slog.String("agent", s.resolved.AgentName),
-		)
-		return
-	}
-	s.initRes = initRes
 
 	// Start line reader goroutine so session/cancel can interrupt an active prompt.
 	linesCh := make(chan sessionLine, 8)
@@ -629,6 +871,9 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 				errored = true
 				return
 			}
+			if s.poolLease != nil && errors.Is(handleErr, acpclient.ErrProcess) {
+				s.poolFatal = true
+			}
 			stopCause = "error"
 			errored = true
 			return
@@ -637,10 +882,26 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 }
 
 func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, err error) {
-	// Immediately tear down the subprocess group so no child survives.
-	if s.agent != nil {
+	// If this session can fall back across adapters against the same live
+	// sandbox, detach the lease BEFORE sending gateway/fallback so acp-broker
+	// can immediately claim the same live sandbox with zero race.
+	sandboxPreserved := s.keepSandbox || s.resolved.FallbackProvider != ""
+	if sandboxPreserved {
+		s.preserveSandbox = true
+		s.lease.Detach()
+	}
+
+	// Tear down non-pooled subprocesses immediately; for pooled multiplexed
+	// acp-sub processes, mark the lease fatal so it drains and evicts cleanly.
+	if s.poolLease != nil {
+		s.poolFatal = true
+		if sid := s.activeSessionID(); sid != "" {
+			s.poolLease.UnregisterPermissionScope(sid)
+		}
+	} else if s.agent != nil {
 		_ = s.agent.Stop()
 	}
+
 	pol := s.gw.policy.Current()
 	cooldown := DefaultQuotaCooldown
 	if cause == StopAuthRequired {
@@ -652,7 +913,11 @@ func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, e
 		cooldown = pol.Breaker.QuotaCooldown
 	}
 
-	tripped, _ := s.gw.breaker.Trip(cause, err.Error(), cooldown)
+	tripped, _ := s.gw.scopedBreakers.Trip(s.resolved.Provider, s.credAccess.CredentialOwnerUID, cause, err.Error(), cooldown)
+	if s.credAccess.CredentialOwnerUID == "" && s.resolved.Adapter == AdapterTypeACPSub {
+		globalTripped, _ := s.gw.breaker.Trip(cause, err.Error(), cooldown)
+		tripped = tripped || globalTripped
+	}
 	s.gw.fallbackSessions.Add(1)
 	if cause == StopQuotaExceeded {
 		observedCooldown := ParseQuotaCooldown(err, s.gw.now().UTC(), cooldown)
@@ -680,18 +945,30 @@ func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, e
 	s.gw.log.Warn("acp-gateway session: fallback triggered",
 		slog.String("job_id", s.key.JobID),
 		slog.Uint64("attempt", s.key.Attempt),
+		slog.String("provider", s.resolved.Provider),
+		slog.String("adapter", s.resolved.Adapter),
 		slog.String("agent", s.resolved.AgentName),
 		slog.String("model", s.resolved.Model),
 		slog.String("stop_cause", cause),
 		slog.String("fallback_harness", s.resolved.FallbackHarness),
+		slog.String("fallback_provider", s.resolved.FallbackProvider),
+		slog.Bool("sandbox_preserved", sandboxPreserved),
 		slog.Bool("breaker_tripped", tripped),
 	)
 
 	fbData := map[string]any{
-		"stop_cause":       cause,
-		"fallback_harness": s.resolved.FallbackHarness,
-		"agent":            s.resolved.AgentName,
-		"model":            s.resolved.Model,
+		"stop_cause":        cause,
+		"fallback_harness":  s.resolved.FallbackHarness,
+		"agent":             s.resolved.AgentName,
+		"provider":          s.resolved.Provider,
+		"adapter":           s.resolved.Adapter,
+		"model":             s.resolved.Model,
+		"sandbox_preserved": sandboxPreserved,
+	}
+	if s.resolved.FallbackProvider != "" {
+		fbData["fallback_provider"] = s.resolved.FallbackProvider
+		fbData["fallback_adapter"] = s.resolved.FallbackAdapter
+		fbData["fallback_model"] = s.resolved.FallbackModel
 	}
 	_ = s.writeRPC(map[string]any{
 		"jsonrpc": "2.0",
@@ -727,8 +1004,12 @@ func (s *acpBridgeSession) handleInitialize(msg rpcEnvelope) error {
 
 func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope) error {
 	var params struct {
-		CWD        string            `json:"cwd"`
-		MCPServers []json.RawMessage `json:"mcpServers"`
+		CWD           string            `json:"cwd"`
+		MCPServers    []json.RawMessage `json:"mcpServers"`
+		HandoffPrompt string            `json:"handoffPrompt"`
+		Meta          *struct {
+			HandoffPrompt string `json:"handoffPrompt"`
+		} `json:"_meta"`
 	}
 	if len(msg.Params) > 0 {
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
@@ -737,6 +1018,16 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 			}
 			return fmt.Errorf("session/new params: %w", err)
 		}
+	}
+	if hp := cmp.Or(strings.TrimSpace(params.HandoffPrompt), func() string {
+		if params.Meta != nil {
+			return strings.TrimSpace(params.Meta.HandoffPrompt)
+		}
+		return ""
+	}()); hp != "" {
+		s.mu.Lock()
+		s.pendingHandoff = CompactHandoffPrompt(hp, DefaultMaxHandoffPromptBytes)
+		s.mu.Unlock()
 	}
 
 	// Prepend the internal token-isolated sandbox relay (NO sandbox_token in
@@ -795,6 +1086,9 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 		return err
 	}
 	s.permScope.Set(sess.SessionID, mcpServers)
+	if s.poolLease != nil {
+		s.poolLease.RegisterPermissionScope(sess.SessionID, &s.permScope)
+	}
 
 	// Apply the declarative policy model via session/set_model (with automatic
 	// fallback to session/set_config_option inside acpclient).
@@ -898,6 +1192,9 @@ func (s *acpBridgeSession) handleSetConfigOption(ctx context.Context, msg rpcEnv
 
 func (s *acpBridgeSession) handleCloseSession(ctx context.Context, msg rpcEnvelope) error {
 	if sid := s.activeSessionID(); sid != "" {
+		if s.poolLease != nil {
+			s.poolLease.UnregisterPermissionScope(sid)
+		}
 		s.permScope.Clear()
 		s.mu.Lock()
 		s.sessionID = ""
@@ -912,7 +1209,11 @@ func (s *acpBridgeSession) handleCloseSession(ctx context.Context, msg rpcEnvelo
 	if s.relay != nil {
 		s.relay.Close()
 	}
-	s.lease.Release()
+	if s.keepSandbox || s.preserveSandbox {
+		s.lease.Detach()
+	} else {
+		s.lease.Release()
+	}
 	if msg.hasID() {
 		return s.writeRPC(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 	}
@@ -939,6 +1240,24 @@ func (s *acpBridgeSession) handlePrompt(ctx context.Context, msg rpcEnvelope, li
 			return err
 		}
 	}
+	// Inject compact transcript handoff prompt once on the first turn when
+	// opening an alternate adapter against the same live sandbox.
+	s.mu.Lock()
+	handoff := s.pendingHandoff
+	s.pendingHandoff = ""
+	s.mu.Unlock()
+	if handoff != "" {
+		handoffBlk := acpclient.ContentBlock{Type: "text", Text: handoff}
+		if len(p.Prompt) > 0 {
+			p.Prompt = append([]acpclient.ContentBlock{handoffBlk}, p.Prompt...)
+		} else if p.Text != "" {
+			p.Prompt = []acpclient.ContentBlock{handoffBlk, {Type: "text", Text: p.Text}}
+			p.Text = ""
+		} else {
+			p.Prompt = []acpclient.ContentBlock{handoffBlk}
+		}
+	}
+
 	var promptBytes int64
 	if p.Text != "" {
 		promptBytes += int64(len(p.Text))
@@ -976,6 +1295,9 @@ func (s *acpBridgeSession) handlePrompt(ctx context.Context, msg rpcEnvelope, li
 				return out.Err
 			}
 			s.recordCompletedTurn()
+			if s.poolLease != nil {
+				_ = s.poolLease.SyncCredentials(ctx)
+			}
 			stopReason := cmp.Or(out.Result.StopReason, "end_turn")
 			return s.writeRPC(map[string]any{
 				"jsonrpc": "2.0",

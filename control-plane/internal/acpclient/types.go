@@ -57,6 +57,13 @@ type Options struct {
 	Env []string
 	// ExtraArgs appends extra flags after the standard agy acp flags.
 	ExtraArgs []string
+	// Args, when non-nil, overrides the default agy acp CLI flags completely
+	// (used by pluggable ACP CLI drivers such as claude-agent-acp and codex).
+	Args []string
+	// Multiplexed enables concurrent multi-session multiplexing over a single
+	// long-lived ACP subprocess (omitting --process-per-session for agy and
+	// routing concurrent session/prompt updates per sessionId).
+	Multiplexed bool
 	// RequestTimeout bounds each control RPC call (and Prompt when
 	// PromptTimeout is zero and RequestTimeout > 0). Zero uses
 	// DefaultRequestTimeout for control RPCs and lets Prompt rely on

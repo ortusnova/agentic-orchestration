@@ -2,12 +2,14 @@ package acpgateway
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -42,13 +44,25 @@ const (
 	// unless reset manually by an operator.
 	DefaultAuthCooldown = 1 * time.Hour
 
+	// DefaultACPSubIdleTimeout bounds how long an idle multiplexed per-(user,
+	// provider) acp-sub process stays warm before being reaped.
+	DefaultACPSubIdleTimeout = 10 * time.Minute
+
+	// DefaultACPSubMaxUptime bounds total uptime before an acp-sub process is
+	// recycled cleanly.
+	DefaultACPSubMaxUptime = 4 * time.Hour
+
+	// DefaultACPSubMaxSessions bounds total sessions served before an acp-sub
+	// process is recycled cleanly.
+	DefaultACPSubMaxSessions = 50
+
 	maxPolicyFileBytes = 1 << 20
 )
 
 // PermittedEgressHosts is the strict, canonical set of Antigravity and Google
 // OAuth endpoints that agy acp subprocesses may reach through the internal
-// loopback HTTP CONNECT proxy. Any host outside this set fails closed at
-// configuration startup and at proxy CONNECT time.
+// loopback HTTP CONNECT proxy. Any host outside the configured drivers'
+// permitted sets fails closed at configuration startup and at proxy CONNECT time.
 var PermittedEgressHosts = []string{
 	"daily-cloudcode-pa.googleapis.com",
 	"cloudcode-pa.googleapis.com",
@@ -67,9 +81,11 @@ var (
 	}
 )
 
-// AgentConfig is one declared ACP agent runtime entry in acp-gateway.json.
+// AgentConfig is one declared provider/agent runtime entry in acp-gateway.json.
 type AgentConfig struct {
 	Name                  string
+	Provider              string
+	Adapter               string // "acp-sub" or "pi-http"
 	Driver                string
 	Binary                string
 	AppDataDir            string
@@ -78,6 +94,19 @@ type AgentConfig struct {
 	Sandbox               bool
 	ExtraArgs             []string
 	Env                   map[string]string
+	Models                []string
+	Scope                 ProviderScope // "org" or "personal"
+	AllowedGroups         []string
+	CredentialProvider    string
+	EgressURL             string
+	Protocol              string
+	Multiplexed           bool
+	IdleTimeout           time.Duration
+	MaxUptime             time.Duration
+	MaxSessions           int
+	MaxConcurrentSessions int
+	FallbackProvider      string
+	FallbackModel         string
 	RequestTimeout        time.Duration
 	PromptTimeout         time.Duration
 	StopGrace             time.Duration
@@ -87,12 +116,42 @@ type AgentConfig struct {
 	Account               string
 }
 
+// EffectiveProvider returns the canonical catalog provider ID for this agent.
+func (a AgentConfig) EffectiveProvider() string {
+	return cmp.Or(strings.TrimSpace(a.Provider), a.Name)
+}
+
+// EffectiveAdapter returns "acp-sub" or "pi-http".
+func (a AgentConfig) EffectiveAdapter() string {
+	if a.Adapter != "" {
+		return a.Adapter
+	}
+	return defaultAdapterForDriver(a.Driver)
+}
+
+// EffectiveScope returns "org" or "personal" (defaulting to "org" for backward
+// compatibility with legacy static configs).
+func (a AgentConfig) EffectiveScope() ProviderScope {
+	if a.Scope != "" {
+		return a.Scope
+	}
+	return ScopeOrg
+}
+
+// EffectiveCredentialProvider returns the OpenBao provider key segment under
+// users/<uid>/<provider>.
+func (a AgentConfig) EffectiveCredentialProvider() string {
+	return cmp.Or(strings.TrimSpace(a.CredentialProvider), a.EffectiveProvider())
+}
+
 // PolicyTarget is the resolved logical policy target.
 type PolicyTarget struct {
 	Name                      string        `json:"name"`
 	Agent                     string        `json:"agent"`
 	Model                     string        `json:"model"`
 	FallbackHarness           string        `json:"fallback_harness"`
+	FallbackProvider          string        `json:"fallback_provider,omitempty"`
+	FallbackModel             string        `json:"fallback_model,omitempty"`
 	BillingMode               BillingMode   `json:"billing_mode,omitempty"`
 	SubscriptionWindow        time.Duration `json:"-"`
 	SubscriptionWindowSeconds int64         `json:"subscription_window_seconds,omitempty"`
@@ -104,6 +163,7 @@ type PolicyTarget struct {
 // All non-empty predicates must match for the rule to fire.
 type RuleMatch struct {
 	Policy     string `json:"policy,omitempty"`
+	Provider   string `json:"provider,omitempty"`
 	Workstream string `json:"workstream,omitempty"`
 	JobPrefix  string `json:"job_prefix,omitempty"`
 	Worker     string `json:"worker,omitempty"`
@@ -112,7 +172,7 @@ type RuleMatch struct {
 }
 
 // PolicyRule maps matching session attributes to a logical policy or explicit
-// {agent, model, fallback_harness} override.
+// {agent, model, fallback_harness, fallback_provider} override.
 type PolicyRule struct {
 	Name                  string
 	Match                 RuleMatch
@@ -120,6 +180,8 @@ type PolicyRule struct {
 	Agent                 string
 	Model                 string
 	FallbackHarness       string
+	FallbackProvider      string
+	FallbackModel         string
 	BillingMode           BillingMode
 	SubscriptionWindow    time.Duration
 	EstimatedWindowTokens int64
@@ -136,33 +198,45 @@ type BreakerPolicy struct {
 type Policy struct {
 	DefaultPolicy string
 	Agents        map[string]AgentConfig
+	Providers     map[string]string // provider ID -> agent name
 	Policies      map[string]PolicyTarget
 	Rules         []PolicyRule
 	AllowedHosts  []string
 	allowedSet    map[string]struct{}
+	LLMGatewayURL string
+	OpenBao       OpenBaoConfig
 	Breaker       BreakerPolicy
 	LoadedAt      time.Time
 	Version       int64
 }
 
-// SessionContext carries the session metadata used for policy resolution.
+// SessionContext carries the session metadata used for policy/provider
+// resolution and authorization.
 type SessionContext struct {
 	Policy     string
+	Provider   string
+	Model      string
 	Workstream string
 	JobID      string
 	Worker     string
 	Role       string
 	Harness    string
+	Principal  PrincipalContext
 }
 
 // ResolvedPolicy is the effective routing decision for one ACP session.
 type ResolvedPolicy struct {
 	PolicyName            string
 	RuleName              string
+	Provider              string
+	Adapter               string
 	AgentName             string
 	Agent                 AgentConfig
 	Model                 string
 	FallbackHarness       string
+	FallbackProvider      string
+	FallbackAdapter       string
+	FallbackModel         string
 	BillingMode           BillingMode
 	SubscriptionWindow    time.Duration
 	EstimatedWindowTokens int64
@@ -173,6 +247,8 @@ type ResolvedPolicy struct {
 type rawPolicyFile struct {
 	DefaultPolicy string `json:"default_policy"`
 	Agents        map[string]struct {
+		Provider              string            `json:"provider"`
+		Adapter               string            `json:"adapter"`
 		Driver                string            `json:"driver"`
 		Binary                string            `json:"binary"`
 		AppDataDir            string            `json:"app_data_dir"`
@@ -181,6 +257,19 @@ type rawPolicyFile struct {
 		Sandbox               bool              `json:"sandbox"`
 		ExtraArgs             []string          `json:"extra_args"`
 		Env                   map[string]string `json:"env"`
+		Models                []string          `json:"models"`
+		Scope                 string            `json:"scope"`
+		AllowedGroups         []string          `json:"allowed_groups"`
+		CredentialProvider    string            `json:"credential_provider"`
+		EgressURL             string            `json:"egress_url"`
+		Protocol              string            `json:"protocol"`
+		Multiplexed           bool              `json:"multiplexed"`
+		IdleTimeout           string            `json:"idle_timeout"`
+		MaxUptime             string            `json:"max_uptime"`
+		MaxSessions           int               `json:"max_sessions"`
+		MaxConcurrentSessions int               `json:"max_concurrent_sessions"`
+		FallbackProvider      string            `json:"fallback_provider"`
+		FallbackModel         string            `json:"fallback_model"`
 		RequestTimeout        string            `json:"request_timeout"`
 		PromptTimeout         string            `json:"prompt_timeout"`
 		StopGrace             string            `json:"stop_grace"`
@@ -193,6 +282,8 @@ type rawPolicyFile struct {
 		Agent                 string `json:"agent"`
 		Model                 string `json:"model"`
 		FallbackHarness       string `json:"fallback_harness"`
+		FallbackProvider      string `json:"fallback_provider"`
+		FallbackModel         string `json:"fallback_model"`
 		BillingMode           string `json:"billing_mode"`
 		SubscriptionWindow    string `json:"subscription_window"`
 		EstimatedWindowTokens int64  `json:"estimated_window_tokens"`
@@ -205,14 +296,27 @@ type rawPolicyFile struct {
 		Agent                 string    `json:"agent"`
 		Model                 string    `json:"model"`
 		FallbackHarness       string    `json:"fallback_harness"`
+		FallbackProvider      string    `json:"fallback_provider"`
+		FallbackModel         string    `json:"fallback_model"`
 		BillingMode           string    `json:"billing_mode"`
 		SubscriptionWindow    string    `json:"subscription_window"`
 		EstimatedWindowTokens int64     `json:"estimated_window_tokens"`
 		Account               string    `json:"account"`
 	} `json:"rules"`
 	Egress *struct {
-		AllowedHosts []string `json:"allowed_hosts"`
+		AllowedHosts  []string `json:"allowed_hosts"`
+		LLMGatewayURL string   `json:"llm_gateway_url"`
 	} `json:"egress"`
+	OpenBao *struct {
+		Addr             string `json:"addr"`
+		TokenFile        string `json:"token_file"`
+		Mount            string `json:"mount"`
+		PathPrefix       string `json:"path_prefix"`
+		Namespace        string `json:"namespace"`
+		CAFile           string `json:"ca_file"`
+		AllowHTTP        bool   `json:"allow_http"`
+		HydrationBaseDir string `json:"hydration_base_dir"`
+	} `json:"openbao"`
 	Breaker *struct {
 		QuotaCooldown string `json:"quota_cooldown"`
 		AuthCooldown  string `json:"auth_cooldown"`
@@ -267,12 +371,37 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 	pol := &Policy{
 		DefaultPolicy: strings.TrimSpace(f.DefaultPolicy),
 		Agents:        make(map[string]AgentConfig, len(f.Agents)),
+		Providers:     make(map[string]string, len(f.Agents)),
 		Policies:      make(map[string]PolicyTarget, len(f.Policies)),
 		Breaker: BreakerPolicy{
 			QuotaCooldown: DefaultQuotaCooldown,
 			AuthCooldown:  DefaultAuthCooldown,
 		},
 		LoadedAt: time.Now().UTC(),
+	}
+
+	if f.Egress != nil && strings.TrimSpace(f.Egress.LLMGatewayURL) != "" {
+		cleanURL, err := validateGatewayURL("egress.llm_gateway_url", f.Egress.LLMGatewayURL)
+		if err != nil {
+			return nil, err
+		}
+		pol.LLMGatewayURL = cleanURL
+	}
+	if f.OpenBao != nil {
+		bao := OpenBaoConfig{
+			Addr:             strings.TrimSpace(f.OpenBao.Addr),
+			TokenFile:        strings.TrimSpace(f.OpenBao.TokenFile),
+			Mount:            strings.TrimSpace(f.OpenBao.Mount),
+			PathPrefix:       strings.TrimSpace(f.OpenBao.PathPrefix),
+			Namespace:        strings.TrimSpace(f.OpenBao.Namespace),
+			CAFile:           strings.TrimSpace(f.OpenBao.CAFile),
+			AllowHTTP:        f.OpenBao.AllowHTTP,
+			HydrationBaseDir: strings.TrimSpace(f.OpenBao.HydrationBaseDir),
+		}
+		if err := bao.Validate(); err != nil {
+			return nil, err
+		}
+		pol.OpenBao = bao
 	}
 
 	for name, a := range f.Agents {
@@ -287,6 +416,75 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if !ok {
 			return nil, fmt.Errorf("acp-gateway config: agent %q references unregistered driver %q (registered: %s)", name, driverName, strings.Join(drivers.Names(), ", "))
 		}
+		adapter := strings.TrimSpace(a.Adapter)
+		if adapter == "" {
+			adapter = defaultAdapterForDriver(driverName)
+		}
+		if adapter != AdapterTypeACPSub && adapter != AdapterTypePiHTTP {
+			return nil, fmt.Errorf("acp-gateway config: agent %q has invalid adapter %q (want %q or %q)", name, adapter, AdapterTypeACPSub, AdapterTypePiHTTP)
+		}
+		if driverName == DriverNamePiHTTP && adapter != AdapterTypePiHTTP {
+			return nil, fmt.Errorf("acp-gateway config: agent %q with driver %q must use adapter %q", name, driverName, AdapterTypePiHTTP)
+		}
+		if isACPSubDriver(driverName) && adapter != AdapterTypeACPSub {
+			return nil, fmt.Errorf("acp-gateway config: agent %q with driver %q must use adapter %q", name, driverName, AdapterTypeACPSub)
+		}
+
+		providerName := cmp.Or(strings.TrimSpace(a.Provider), name)
+		if !policyNameRe.MatchString(providerName) {
+			return nil, fmt.Errorf("acp-gateway config: agent %q has invalid provider %q", name, providerName)
+		}
+		if existing, dup := pol.Providers[providerName]; dup {
+			return nil, fmt.Errorf("acp-gateway config: duplicate provider %q declared by agents %q and %q", providerName, existing, name)
+		}
+
+		scope := ScopeOrg
+		if rawScope := strings.TrimSpace(a.Scope); rawScope != "" {
+			switch ProviderScope(rawScope) {
+			case ScopeOrg, ScopePersonal:
+				scope = ProviderScope(rawScope)
+			default:
+				return nil, fmt.Errorf("acp-gateway config: agent %q has invalid scope %q (want %q or %q)", name, rawScope, ScopeOrg, ScopePersonal)
+			}
+		}
+
+		credProvider := cmp.Or(strings.TrimSpace(a.CredentialProvider), providerName)
+		if !validCredentialSegment(credProvider) {
+			return nil, fmt.Errorf("acp-gateway config: agent %q has invalid credential_provider %q", name, credProvider)
+		}
+
+		var allowedGroups []string
+		for _, g := range a.AllowedGroups {
+			trimmed := strings.TrimSpace(g)
+			if !groupNameRe.MatchString(trimmed) {
+				return nil, fmt.Errorf("acp-gateway config: agent %q has invalid allowed_groups entry %q", name, g)
+			}
+			if !slices.Contains(allowedGroups, trimmed) {
+				allowedGroups = append(allowedGroups, trimmed)
+			}
+		}
+		slices.Sort(allowedGroups)
+
+		var models []string
+		for _, m := range a.Models {
+			tm := strings.TrimSpace(m)
+			if tm == "" || strings.ContainsAny(tm, "\r\n\x00") {
+				return nil, fmt.Errorf("acp-gateway config: agent %q has invalid model entry %q", name, m)
+			}
+			if !slices.Contains(models, tm) {
+				models = append(models, tm)
+			}
+		}
+
+		egressURL := strings.TrimSpace(a.EgressURL)
+		if egressURL != "" {
+			var err error
+			egressURL, err = validateGatewayURL("agent "+name+" egress_url", egressURL)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		reqTimeout, err := parseOptionalDuration("agent "+name+" request_timeout", a.RequestTimeout)
 		if err != nil {
 			return nil, err
@@ -299,6 +497,21 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if err != nil {
 			return nil, err
 		}
+		idleTimeout, err := parseOptionalDuration("agent "+name+" idle_timeout", a.IdleTimeout)
+		if err != nil {
+			return nil, err
+		}
+		maxUptime, err := parseOptionalDuration("agent "+name+" max_uptime", a.MaxUptime)
+		if err != nil {
+			return nil, err
+		}
+		if a.MaxSessions < 0 {
+			return nil, fmt.Errorf("acp-gateway config: agent %q max_sessions must be non-negative", name)
+		}
+		if a.MaxConcurrentSessions < 0 {
+			return nil, fmt.Errorf("acp-gateway config: agent %q max_concurrent_sessions must be non-negative", name)
+		}
+
 		var cleanEnv map[string]string
 		if len(a.Env) > 0 {
 			cleanEnv = make(map[string]string, len(a.Env))
@@ -313,7 +526,7 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 			}
 		}
 		defaultBilling := BillingModeAPI
-		if driverName == DriverNameAgy {
+		if isACPSubDriver(driverName) {
 			defaultBilling = BillingModeSubscription
 		}
 		billingMode, err := parseOptionalBillingMode("agent "+name+" billing_mode", a.BillingMode, defaultBilling)
@@ -333,6 +546,8 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		}
 		cfg := AgentConfig{
 			Name:                  name,
+			Provider:              providerName,
+			Adapter:               adapter,
 			Driver:                driverName,
 			Binary:                strings.TrimSpace(a.Binary),
 			AppDataDir:            strings.TrimSpace(a.AppDataDir),
@@ -341,6 +556,19 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 			Sandbox:               a.Sandbox,
 			ExtraArgs:             slices.Clone(a.ExtraArgs),
 			Env:                   cleanEnv,
+			Models:                models,
+			Scope:                 scope,
+			AllowedGroups:         allowedGroups,
+			CredentialProvider:    credProvider,
+			EgressURL:             egressURL,
+			Protocol:              strings.TrimSpace(a.Protocol),
+			Multiplexed:           a.Multiplexed || scope == ScopePersonal || adapter == AdapterTypePiHTTP,
+			IdleTimeout:           idleTimeout,
+			MaxUptime:             maxUptime,
+			MaxSessions:           a.MaxSessions,
+			MaxConcurrentSessions: a.MaxConcurrentSessions,
+			FallbackProvider:      strings.TrimSpace(a.FallbackProvider),
+			FallbackModel:         strings.TrimSpace(a.FallbackModel),
 			RequestTimeout:        reqTimeout,
 			PromptTimeout:         promptTimeout,
 			StopGrace:             stopGrace,
@@ -353,6 +581,16 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 			return nil, fmt.Errorf("acp-gateway config: %w", err)
 		}
 		pol.Agents[name] = cfg
+		pol.Providers[providerName] = name
+	}
+
+	// Validate agent-level fallback_provider references.
+	for name, ag := range pol.Agents {
+		if ag.FallbackProvider != "" {
+			if _, ok := pol.Providers[ag.FallbackProvider]; !ok {
+				return nil, fmt.Errorf("acp-gateway config: agent %q references undefined fallback_provider %q", name, ag.FallbackProvider)
+			}
+		}
 	}
 
 	for name, p := range f.Policies {
@@ -378,6 +616,14 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if !policyNameRe.MatchString(fb) {
 			return nil, fmt.Errorf("acp-gateway config: policy %q has invalid fallback_harness %q", name, fb)
 		}
+		fbProvider := cmp.Or(strings.TrimSpace(p.FallbackProvider), agentCfg.FallbackProvider)
+		if fbProvider != "" {
+			if _, ok := pol.Providers[fbProvider]; !ok {
+				return nil, fmt.Errorf("acp-gateway config: policy %q references undefined fallback_provider %q", name, fbProvider)
+			}
+		}
+		fbModel := cmp.Or(strings.TrimSpace(p.FallbackModel), agentCfg.FallbackModel)
+
 		billingMode, err := parseOptionalBillingMode("policy "+name+" billing_mode", p.BillingMode, agentCfg.BillingMode)
 		if err != nil {
 			return nil, err
@@ -408,11 +654,18 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 			Agent:                     agentName,
 			Model:                     model,
 			FallbackHarness:           fb,
+			FallbackProvider:          fbProvider,
+			FallbackModel:             fbModel,
 			BillingMode:               billingMode,
 			SubscriptionWindow:        subWindow,
 			SubscriptionWindowSeconds: int64(subWindow / time.Second),
 			EstimatedWindowTokens:     estTokens,
 			Account:                   acct,
+		}
+		// Ensure every policy-declared model is present in the agent's catalog model list.
+		if !slices.Contains(agentCfg.Models, model) {
+			agentCfg.Models = append(agentCfg.Models, model)
+			pol.Agents[agentName] = agentCfg
 		}
 	}
 
@@ -453,6 +706,8 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 			Agent:                 strings.TrimSpace(r.Agent),
 			Model:                 strings.TrimSpace(r.Model),
 			FallbackHarness:       strings.TrimSpace(r.FallbackHarness),
+			FallbackProvider:      strings.TrimSpace(r.FallbackProvider),
+			FallbackModel:         strings.TrimSpace(r.FallbackModel),
 			BillingMode:           ruleBilling,
 			SubscriptionWindow:    ruleWindow,
 			EstimatedWindowTokens: r.EstimatedWindowTokens,
@@ -483,19 +738,24 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if rule.FallbackHarness != "" && !policyNameRe.MatchString(rule.FallbackHarness) {
 			return nil, fmt.Errorf("acp-gateway config: rule %d has invalid fallback_harness %q", i+1, rule.FallbackHarness)
 		}
+		if rule.FallbackProvider != "" {
+			if _, ok := pol.Providers[rule.FallbackProvider]; !ok {
+				return nil, fmt.Errorf("acp-gateway config: rule %d references undefined fallback_provider %q", i+1, rule.FallbackProvider)
+			}
+		}
 		pol.Rules = append(pol.Rules, rule)
 	}
 
+	permitted := permittedHostsForAgents(pol.Agents)
 	var requestedHosts []string
-	if f.Egress != nil {
-		if len(f.Egress.AllowedHosts) == 0 {
-			return nil, errors.New("acp-gateway config: egress.allowed_hosts must not be empty when egress is specified")
-		}
+	if f.Egress != nil && len(f.Egress.AllowedHosts) > 0 {
 		requestedHosts = f.Egress.AllowedHosts
+	} else if f.Egress != nil && f.Egress.LLMGatewayURL == "" {
+		return nil, errors.New("acp-gateway config: egress.allowed_hosts must not be empty when egress is specified")
 	} else {
-		requestedHosts = PermittedEgressHosts
+		requestedHosts = defaultHostsForAgents(pol.Agents)
 	}
-	allowedHosts, allowedSet, err := validateEgressHosts(requestedHosts)
+	allowedHosts, allowedSet, err := validateEgressHosts(requestedHosts, permitted)
 	if err != nil {
 		return nil, err
 	}
@@ -518,11 +778,45 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 	return pol, nil
 }
 
-func validateEgressHosts(hosts []string) ([]string, map[string]struct{}, error) {
-	permitted := make(map[string]struct{}, len(PermittedEgressHosts))
+func permittedHostsForAgents(agents map[string]AgentConfig) map[string]struct{} {
+	permitted := make(map[string]struct{}, len(PermittedEgressHosts)+6)
 	for _, h := range PermittedEgressHosts {
 		permitted[h] = struct{}{}
 	}
+	for _, a := range agents {
+		switch a.Driver {
+		case DriverNameClaudeAgentACP:
+			for _, h := range ClaudePermittedEgressHosts {
+				permitted[h] = struct{}{}
+			}
+		case DriverNameCodex:
+			for _, h := range CodexPermittedEgressHosts {
+				permitted[h] = struct{}{}
+			}
+		}
+	}
+	return permitted
+}
+
+func defaultHostsForAgents(agents map[string]AgentConfig) []string {
+	permitted := permittedHostsForAgents(agents)
+	out := make([]string, 0, len(permitted))
+	for h := range permitted {
+		out = append(out, h)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func validateGatewayURL(field, raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("acp-gateway config: invalid %s %q", field, raw)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func validateEgressHosts(hosts []string, permitted map[string]struct{}) ([]string, map[string]struct{}, error) {
 	seen := make(map[string]struct{}, len(hosts))
 	out := make([]string, 0, len(hosts))
 	for _, raw := range hosts {
@@ -531,7 +825,7 @@ func validateEgressHosts(hosts []string) ([]string, map[string]struct{}, error) 
 			return nil, nil, fmt.Errorf("acp-gateway config: invalid egress host %q", raw)
 		}
 		if _, ok := permitted[h]; !ok {
-			return nil, nil, fmt.Errorf("acp-gateway config: disallowed egress host %q: only Antigravity and Google OAuth endpoints (%s) are permitted", raw, strings.Join(PermittedEgressHosts, ", "))
+			return nil, nil, fmt.Errorf("acp-gateway config: disallowed egress host %q: only configured ACP provider endpoints are permitted", raw)
 		}
 		if _, dup := seen[h]; !dup {
 			seen[h] = struct{}{}
@@ -553,11 +847,59 @@ func (p *Policy) HostAllowed(host string) bool {
 	return ok
 }
 
-// Resolve evaluates ordered dispatch rules first, then explicit logical policy
-// alias, then default_policy. Unknown explicit policies fail closed.
+// LookupProvider returns the AgentConfig for logical provider name.
+func (p *Policy) LookupProvider(provider string) (AgentConfig, bool) {
+	if p == nil {
+		return AgentConfig{}, false
+	}
+	agentName, ok := p.Providers[strings.TrimSpace(provider)]
+	if !ok {
+		return AgentConfig{}, false
+	}
+	ag, ok := p.Agents[agentName]
+	return ag, ok
+}
+
+// Resolve evaluates direct provider selection (when sc.Provider is set), then
+// ordered dispatch rules, then explicit logical policy alias, then
+// default_policy. Unknown explicit providers/models/policies fail closed.
 func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 	if p == nil {
 		return ResolvedPolicy{}, errors.New("acp-gateway: no policy loaded")
+	}
+
+	// 0. Direct unified provider -> [models] catalog routing when sc.Provider is set.
+	if prov := strings.TrimSpace(sc.Provider); prov != "" {
+		agentCfg, ok := p.LookupProvider(prov)
+		if !ok {
+			return ResolvedPolicy{}, fmt.Errorf("acp-gateway: unknown provider %q", prov)
+		}
+		model := strings.TrimSpace(sc.Model)
+		if model == "" {
+			if len(agentCfg.Models) > 0 {
+				model = agentCfg.Models[0]
+			}
+		} else if len(agentCfg.Models) > 0 && !slices.Contains(agentCfg.Models, model) {
+			return ResolvedPolicy{}, fmt.Errorf("acp-gateway: model %q is not available on provider %q", model, prov)
+		}
+		if model == "" {
+			return ResolvedPolicy{}, fmt.Errorf("acp-gateway: provider %q declares no default model", prov)
+		}
+		return p.finalizeResolved(ResolvedPolicy{
+			PolicyName:            strings.TrimSpace(sc.Policy),
+			Provider:              agentCfg.EffectiveProvider(),
+			Adapter:               agentCfg.EffectiveAdapter(),
+			AgentName:             agentCfg.Name,
+			Agent:                 agentCfg,
+			Model:                 model,
+			FallbackHarness:       DefaultFallbackHarness,
+			FallbackProvider:      agentCfg.FallbackProvider,
+			FallbackModel:         agentCfg.FallbackModel,
+			BillingMode:           agentCfg.BillingMode,
+			SubscriptionWindow:    agentCfg.SubscriptionWindow,
+			EstimatedWindowTokens: agentCfg.EstimatedWindowTokens,
+			Account:               agentCfg.Account,
+		}), nil
 	}
 
 	// 1. Evaluate ordered dispatch rules.
@@ -577,6 +919,9 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 		if r.Model != "" {
 			model = r.Model
 		}
+		if explicitModel := strings.TrimSpace(sc.Model); explicitModel != "" {
+			model = explicitModel
+		}
 		fb := target.FallbackHarness
 		if r.FallbackHarness != "" {
 			fb = r.FallbackHarness
@@ -585,6 +930,9 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 			fb = DefaultFallbackHarness
 		}
 		agentCfg := p.Agents[agentName]
+		fbProvider := cmp.Or(r.FallbackProvider, target.FallbackProvider, agentCfg.FallbackProvider)
+		fbModel := cmp.Or(r.FallbackModel, target.FallbackModel, agentCfg.FallbackModel)
+
 		agentSwitched := r.Agent != "" && r.Agent != target.Agent
 		var billingMode BillingMode
 		var subWindow time.Duration
@@ -617,7 +965,7 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 			billingMode = r.BillingMode
 		}
 		if billingMode == "" {
-			if agentCfg.Driver == DriverNameAgy {
+			if isACPSubDriver(agentCfg.Driver) {
 				billingMode = BillingModeSubscription
 			} else {
 				billingMode = BillingModeAPI
@@ -632,18 +980,22 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 		if r.Account != "" {
 			acct = r.Account
 		}
-		return ResolvedPolicy{
+		return p.finalizeResolved(ResolvedPolicy{
 			PolicyName:            r.Policy,
 			RuleName:              r.Name,
+			Provider:              agentCfg.EffectiveProvider(),
+			Adapter:               agentCfg.EffectiveAdapter(),
 			AgentName:             agentName,
 			Agent:                 agentCfg,
 			Model:                 model,
 			FallbackHarness:       fb,
+			FallbackProvider:      fbProvider,
+			FallbackModel:         fbModel,
 			BillingMode:           billingMode,
 			SubscriptionWindow:    subWindow,
 			EstimatedWindowTokens: estTokens,
 			Account:               acct,
-		}, nil
+		}), nil
 	}
 
 	// 2. Resolve explicit policy alias or default_policy.
@@ -664,7 +1016,7 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 		billingMode = agentCfg.BillingMode
 	}
 	if billingMode == "" {
-		if agentCfg.Driver == DriverNameAgy {
+		if isACPSubDriver(agentCfg.Driver) {
 			billingMode = BillingModeSubscription
 		} else {
 			billingMode = BillingModeAPI
@@ -682,21 +1034,48 @@ func (p *Policy) Resolve(sc SessionContext) (ResolvedPolicy, error) {
 	if acct == "" {
 		acct = agentCfg.Account
 	}
-	return ResolvedPolicy{
+	model := cmp.Or(strings.TrimSpace(sc.Model), target.Model)
+	return p.finalizeResolved(ResolvedPolicy{
 		PolicyName:            target.Name,
+		Provider:              agentCfg.EffectiveProvider(),
+		Adapter:               agentCfg.EffectiveAdapter(),
 		AgentName:             target.Agent,
 		Agent:                 agentCfg,
-		Model:                 target.Model,
+		Model:                 model,
 		FallbackHarness:       target.FallbackHarness,
+		FallbackProvider:      cmp.Or(target.FallbackProvider, agentCfg.FallbackProvider),
+		FallbackModel:         cmp.Or(target.FallbackModel, agentCfg.FallbackModel),
 		BillingMode:           billingMode,
 		SubscriptionWindow:    subWindow,
 		EstimatedWindowTokens: estTokens,
 		Account:               acct,
-	}, nil
+	}), nil
+}
+
+func (p *Policy) finalizeResolved(res ResolvedPolicy) ResolvedPolicy {
+	if res.BillingMode == "" {
+		if isACPSubDriver(res.Agent.Driver) {
+			res.BillingMode = BillingModeSubscription
+		} else {
+			res.BillingMode = BillingModeAPI
+		}
+	}
+	if res.FallbackProvider != "" {
+		if fbAgent, ok := p.LookupProvider(res.FallbackProvider); ok {
+			res.FallbackAdapter = fbAgent.EffectiveAdapter()
+			if res.FallbackModel == "" && len(fbAgent.Models) > 0 {
+				res.FallbackModel = fbAgent.Models[0]
+			}
+		}
+	}
+	return res
 }
 
 func ruleMatches(m RuleMatch, sc SessionContext) bool {
 	if m.Policy != "" && m.Policy != sc.Policy {
+		return false
+	}
+	if m.Provider != "" && m.Provider != sc.Provider {
 		return false
 	}
 	if m.Workstream != "" && m.Workstream != sc.Workstream {
@@ -723,6 +1102,7 @@ type PolicySummary struct {
 	LoadedAt      time.Time               `json:"loaded_at"`
 	DefaultPolicy string                  `json:"default_policy,omitempty"`
 	Policies      map[string]PolicyTarget `json:"policies"`
+	Providers     map[string][]string     `json:"providers,omitempty"`
 	AllowedHosts  []string                `json:"allowed_hosts"`
 	RuleCount     int                     `json:"rule_count"`
 }
@@ -734,11 +1114,19 @@ func (p *Policy) Summary() PolicySummary {
 	}
 	policies := make(map[string]PolicyTarget, len(p.Policies))
 	maps.Copy(policies, p.Policies)
+	providers := make(map[string][]string, len(p.Providers))
+	for prov, agentName := range p.Providers {
+		ag := p.Agents[agentName]
+		models := slices.Clone(ag.Models)
+		slices.Sort(models)
+		providers[prov] = models
+	}
 	return PolicySummary{
 		Version:       p.Version,
 		LoadedAt:      p.LoadedAt,
 		DefaultPolicy: p.DefaultPolicy,
 		Policies:      policies,
+		Providers:     providers,
 		AllowedHosts:  slices.Clone(p.AllowedHosts),
 		RuleCount:     len(p.Rules),
 	}
