@@ -160,8 +160,9 @@ def create_app(config: Config, **services) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await projects.start()
-        await asyncio.to_thread(sync_backlog_attention, projects, execution_store)
+        await asyncio.to_thread(sync_backlog_attention, projects, execution_store, allow_network=False)
         projects.rebuild_hubs()
+        projects.start_forge_hydration()
         forge_stop = asyncio.Event()
         forge_task: asyncio.Task | None = None
         should_poll_forge = (

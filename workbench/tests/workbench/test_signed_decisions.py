@@ -67,3 +67,53 @@ def test_without_the_root_key_nothing_is_approved(signed):
         sign_in(client)
         settle(client)
         assert node(app, "billing/b")["state"] == "draft"
+
+
+def test_lifespan_starts_and_answers_probes_without_blocking_on_slow_forge(signed, monkeypatch):
+    """Regression: a slow/stalled forge lookup in SignedFacts must never block
+    FastAPI lifespan() from yielding and serving /api/auth/mode (< 1s), and must
+    hydrate live forge facts asynchronously in the background once unblocked."""
+    import threading
+    import time
+
+    from planlib.state import Facts
+    from tests.workbench.test_watch import wait_for
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_read_facts(_loaded, _repos, _default, _forge=None):
+        entered.set()
+        release.wait(timeout=10.0)
+        return Facts(started=frozenset({"billing/b"}), delivered=frozenset({"billing/b"}))
+
+    monkeypatch.setattr("planlib.forge.read_facts", slow_read_facts)
+
+    fake = FakeSortie()
+    cfg = make_config(
+        signed.root,
+        plan_root_key=signed.fp("alice"),
+        plan_repositories={"main": "ortusnova/homelab"},
+        plan_default_repository="ortusnova/homelab",
+        forge_poll_seconds=0,
+    )
+    app = create_app(cfg, validate=validate_signed, sortie=fake.client())
+
+    started_at = time.monotonic()
+    try:
+        with TestClient(app) as client:
+            r = client.get("/api/auth/mode")
+            elapsed = time.monotonic() - started_at
+            assert r.status_code == 200
+            assert r.json() == {"mode": "local"}
+            assert elapsed < 1.0, f"startup blocked for {elapsed:.2f}s waiting on forge"
+
+            # Local validation already completed before yield while forge lookup is still blocked.
+            assert project(app).plan.graph is not None
+            assert entered.wait(timeout=2.0), "background forge hydration did not start"
+
+            # Unblock the forge lookup and verify live facts hydrate asynchronously.
+            release.set()
+            assert wait_for(lambda: node(app, "billing/b")["state"] == "delivered", timeout=5.0)
+    finally:
+        release.set()

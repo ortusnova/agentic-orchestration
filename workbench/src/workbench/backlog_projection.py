@@ -123,13 +123,18 @@ def list_project_attention_items(
     return rank_attention_items(scoped)
 
 
-def compute_project_backlog(rt: ProjectRuntime, store: ExecutionStore) -> dict[str, Any]:
+def compute_project_backlog(
+    rt: ProjectRuntime,
+    store: ExecutionStore,
+    *,
+    allow_network: bool = True,
+) -> dict[str, Any]:
     """Compute canonical ``planlib next`` backlog for ``rt`` merged with CNPG ``deliveries``."""
     cnpg_delivered = store.delivered_plan_keys(project=rt.slug)
     result = rt.plan.last_result
 
     if result is None or result.graph is None or rt.plan.stale():
-        rt.plan.refresh()
+        rt.plan.refresh(allow_network=allow_network)
         result = rt.plan.last_result
 
     # For signed stores, ensure any newly recorded CNPG deliveries are reflected
@@ -140,7 +145,7 @@ def compute_project_backlog(rt: ProjectRuntime, store: ExecutionStore) -> dict[s
             for k in cnpg_delivered
         )
         if needs_reval:
-            rt.plan.refresh()
+            rt.plan.refresh(allow_network=allow_network)
             result = rt.plan.last_result
 
     doc = build_project_backlog_from_result(
@@ -309,6 +314,7 @@ def sync_backlog_attention(
     store: ExecutionStore,
     *,
     project: str | None = None,
+    allow_network: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Compute ``planlib next`` and reconcile ``attention_items`` for one or all projects."""
     if project:
@@ -319,7 +325,7 @@ def sync_backlog_attention(
     backlogs: dict[str, dict[str, Any]] = {}
     for rt in runtimes:
         try:
-            doc = compute_project_backlog(rt, store)
+            doc = compute_project_backlog(rt, store, allow_network=allow_network)
             backlogs[rt.slug] = doc
             projected = project_backlog_to_attention_items(rt.slug, doc)
             store.reconcile_backlog_items(rt.slug, projected)

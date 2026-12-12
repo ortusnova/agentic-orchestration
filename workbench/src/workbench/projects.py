@@ -58,15 +58,46 @@ class SignedFacts:
         self._at = 0.0
         self.error = ""
 
+    def has_forge_source(self) -> bool:
+        return bool(self.config.plan_repositories or self.config.plan_default_repository)
+
     def invalidate(self) -> None:
         """Clear cached forge facts so the next refresh reads updated deliveries."""
         self._facts = None
         self._at = 0.0
 
-    def inputs(self) -> dict[str, Any]:
-        return {"root_key": self.config.plan_root_key or None, "facts": self.facts()}
+    def inputs(self, *, allow_network: bool = True) -> dict[str, Any]:
+        return {
+            "root_key": self.config.plan_root_key or None,
+            "facts": self.facts(allow_network=allow_network),
+        }
 
-    def facts(self):
+    def _declared_delivered(self) -> set[str]:
+        from planlib.store import load_store
+
+        try:
+            loaded = load_store(self.store)
+        except Exception:
+            return set()
+        return {
+            f"{change}/{d['id']}"
+            for change, bd in loaded.breakdowns.items()
+            for d in bd.doc["deliverables"]
+            if d.get("delivered_by")
+        }
+
+    def _offline_facts(self, cnpg_delivered: set[str]):
+        from planlib.state import Facts
+
+        if cnpg_delivered:
+            delivered = frozenset(cnpg_delivered | self._declared_delivered())
+            merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
+            self.last_facts = merged
+            return merged
+        self.last_facts = None
+        return None
+
+    def facts(self, *, allow_network: bool = True):
         from planlib.forge import ForgeError, read_facts
         from planlib.state import Facts
         from planlib.store import load_store
@@ -78,45 +109,25 @@ class SignedFacts:
             except Exception:
                 log.exception("could not read delivered plan keys from execution store")
 
-        def _declared_delivered() -> set[str]:
-            try:
-                loaded = load_store(self.store)
-            except Exception:
-                return set()
-            return {
-                f"{change}/{d['id']}"
-                for change, bd in loaded.breakdowns.items()
-                for d in bd.doc["deliverables"]
-                if d.get("delivered_by")
-            }
-
-        if not (self.config.plan_repositories or self.config.plan_default_repository):
+        if not self.has_forge_source():
             self.error = "no WORKBENCH_PLAN_REPOSITORIES: which stories started and were delivered is unknown"
-            if cnpg_delivered:
-                delivered = frozenset(cnpg_delivered | _declared_delivered())
-                merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
-                self.last_facts = merged
-                return merged
-            self.last_facts = None
-            return None
+            return self._offline_facts(cnpg_delivered)
         if self._facts is None or time.monotonic() - self._at >= self.ttl:
-            read = self._read or read_facts
-            try:
-                self._facts = read(load_store(self.store), self.config.plan_repositories,
-                                   self.config.plan_default_repository or None)
-                self._at, self.error = time.monotonic(), ""
-            except ForgeError as exc:
-                log.warning("the forge's facts are unknown: %s", exc)
-                self.error = str(exc)
-                self._facts = None
+            if not allow_network:
+                if self._facts is None:
+                    return self._offline_facts(cnpg_delivered)
+            else:
+                read = self._read or read_facts
+                try:
+                    self._facts = read(load_store(self.store), self.config.plan_repositories,
+                                       self.config.plan_default_repository or None)
+                    self._at, self.error = time.monotonic(), ""
+                except ForgeError as exc:
+                    log.warning("the forge's facts are unknown: %s", exc)
+                    self.error = str(exc)
+                    self._facts = None
         if self._facts is None:
-            if cnpg_delivered:
-                delivered = frozenset(cnpg_delivered | _declared_delivered())
-                merged = Facts(started=frozenset(cnpg_delivered), delivered=delivered)
-                self.last_facts = merged
-                return merged
-            self.last_facts = None
-            return None
+            return self._offline_facts(cnpg_delivered)
         if cnpg_delivered:
             merged = Facts(
                 started=self._facts.started | cnpg_delivered,
@@ -285,7 +296,9 @@ class ProjectRuntime:
         self.hub.bind(asyncio.get_running_loop())
         self.sync.bind(asyncio.get_running_loop())
         await self.propose_schemas(await asyncio.to_thread(self.upgrade_schemas))
-        await asyncio.to_thread(self.plan.refresh)
+        # Validate locally (plus CNPG deliveries) without blocking server startup
+        # on external forge API calls; live forge facts hydrate asynchronously.
+        await asyncio.to_thread(self.plan.refresh, allow_network=False)
         if not (self.store / "openspec").is_dir():
             log.warning("project %s: store %s has no openspec/ directory yet; waiting before watching it", self.slug, self.store)
         self._tasks.append(asyncio.create_task(watch(self.plan, self.config.debounce_ms, self._stop)))
@@ -293,6 +306,27 @@ class ProjectRuntime:
         self._tasks.append(asyncio.create_task(self.deliveries.run(self._stop, self.config.poll_seconds)))
         if self.config.sync_enabled:
             self._tasks.append(asyncio.create_task(self.sync.run(self._stop)))
+
+    def start_forge_hydration(self) -> None:
+        """Schedule asynchronous hydration of live forge facts after startup."""
+        if self.signed_facts.has_forge_source():
+            self._tasks.append(asyncio.create_task(self._hydrate_forge_facts()))
+
+    async def _hydrate_forge_facts(self) -> None:
+        """Fetch live forge facts in the background so port binding never blocks."""
+        while not self._stop.is_set():
+            try:
+                await asyncio.to_thread(self.plan.refresh)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("project %s: forge facts refresh failed", self.slug)
+            if not self.plan.signed or not self.signed_facts.error:
+                return
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=max(5.0, float(self.signed_facts.ttl)))
+            except TimeoutError:
+                pass
 
     async def stop(self) -> None:
         self._stop.set()
@@ -371,6 +405,10 @@ class ProjectManager:
             raise HTTPException(status_code=404, detail={"code": "project_not_found", "message": f"no project {slug}"})
         return rt
 
+    def start_forge_hydration(self) -> None:
+        for rt in list(self.runtimes.values()):
+            rt.start_forge_hydration()
+
     async def start(self) -> None:
         if self.config.store is not None:
             self.import_store(self.config.store, self.config.huly_project)
@@ -430,6 +468,7 @@ class ProjectManager:
                     raise RegistryError(500, "store_failed", str(exc)) from exc
             try:
                 rt = await self._open(self.registry.get(slug) or project)
+                rt.start_forge_hydration()
             except BaseException:
                 log.exception("project %s was created but could not be opened", slug)
                 raise
