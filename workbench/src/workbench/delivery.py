@@ -113,6 +113,24 @@ class GitHubClient:
             raise GitHubError("GitHub answered the pull request with no object")
         return body
 
+    async def list_open_pulls(self, owner: str, repo: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Open pull requests for ``owner/repo``, newest updated first; raises GitHubError."""
+        body = await self._call(
+            "GET",
+            self._repo(owner, repo) + "/pulls",
+            params={"state": "open", "sort": "updated", "direction": "desc", "per_page": str(max(1, min(limit, 100)))},
+        )
+        return [p for p in body if isinstance(p, dict)] if isinstance(body, list) else []
+
+    async def pull_files(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
+        """Changed files of a pull request (first 100); raises GitHubError."""
+        body = await self._call(
+            "GET",
+            self._repo(owner, repo) + f"/pulls/{int(number)}/files",
+            params={"per_page": "100"},
+        )
+        return [f for f in body if isinstance(f, dict)] if isinstance(body, list) else []
+
     async def ci_state(self, owner: str, repo: str, sha: str) -> str:
         """``success`` when every check run and commit status of ``sha`` has
         passed and there is at least one, ``failure`` when one failed, else
