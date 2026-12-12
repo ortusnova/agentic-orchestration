@@ -732,9 +732,16 @@ func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
 
 // admitGateway asks Sortie (or the configured session introspector) what token
 // grants for /v1/llm/* gateway calls, admitting scoped llm, session, and egress
-// flow tokens.
+// flow tokens. Session-flow tokens must carry a verified principal and session_id.
 func (g *Gate) admitGateway(ctx context.Context, token string) (Grant, bool, error) {
-	return g.admitFlow(ctx, token, GatewayFlow, Flow, SessionFlow)
+	grant, ok, err := g.admitFlow(ctx, token, GatewayFlow, Flow, SessionFlow)
+	if err != nil || !ok {
+		return Grant{}, false, err
+	}
+	if grant.Flow == SessionFlow && (strings.TrimSpace(grant.Principal) == "" || strings.TrimSpace(grant.SessionID) == "") {
+		return Grant{}, false, nil
+	}
+	return grant, true, nil
 }
 
 func (g *Gate) admitSession(ctx context.Context, token string) (Grant, bool, error) {

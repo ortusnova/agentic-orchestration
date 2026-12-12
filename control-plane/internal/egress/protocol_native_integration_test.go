@@ -806,3 +806,81 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 		t.Fatalf("reloaded principal state = %+v, want 1500000 tokens and 2.00 override", got)
 	}
 }
+
+// TestSessionFlowRequiresVerifiedPrincipalAndSessionID proves that a session-flow
+// grant missing principal or session_id fails closed on /v1/llm/* both with and
+// without Pomerium's worker identity header.
+func TestSessionFlowRequiresVerifiedPrincipalAndSessionID(t *testing.T) {
+	var upstreamHits atomic.Int64
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		gatewayStreamHandler("local-model", "10", "5")(w, r)
+	}))
+	defer localSrv.Close()
+
+	ca := newTestCA(t)
+	certFile, keyFile := writeTestCAPEM(t, ca)
+	sortie := newFakeSortie(t)
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "local-chat": {"base_url": "`+localSrv.URL+`/v1", "protocol": "openai-chat", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "local": [{"backend": "local-chat", "model": "local-model"}]
+	  }
+	}`)
+
+	g, err := New(Config{
+		Sortie:             sortie.URL,
+		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
+		Nono:               "127.0.0.1:7690",
+		NonoPassFile:       writeSecret(t, "nono-pass", "pass"),
+		AllowSessionTokens: true,
+		LLMMetering: &LLMMetering{
+			CACert:  certFile,
+			CAKey:   keyFile,
+			Gateway: gwCfg,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Close)
+	gateSrv := httptest.NewServer(g)
+	t.Cleanup(gateSrv.Close)
+
+	noPrincipal := mintGrant(sortie, "tok-sess-no-principal", Grant{Flow: SessionFlow, SessionID: "sess-1"})
+	noSessionID := mintGrant(sortie, "tok-sess-no-id", Grant{Flow: SessionFlow, Principal: "alice@example.com"})
+
+	for _, tc := range []struct {
+		name          string
+		token         string
+		withWorkerHdr bool
+	}{
+		{"missing_principal_direct", noPrincipal, false},
+		{"missing_principal_pomerium", noPrincipal, true},
+		{"missing_session_id_direct", noSessionID, false},
+		{"missing_session_id_pomerium", noSessionID, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, gateSrv.URL+GatewayChatPath, strings.NewReader(`{"model":"local","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			if tc.withWorkerHdr {
+				req.Header.Set(DefaultIdentityHeader, "worker-1")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", resp.StatusCode)
+			}
+		})
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream dialed %d times for unverified session tokens, want 0", upstreamHits.Load())
+	}
+}
