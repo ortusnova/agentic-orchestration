@@ -512,6 +512,7 @@ func (s *piHTTPSession) runToolLoop(ctx context.Context, st *piSessionState, onU
 		}
 
 		if step == defaultPiMaxToolSteps-1 {
+			emitPiMessageUpdate(st.id, "", totalIn, totalOut, totalCacheRead, totalCacheWrite, onUpdate)
 			return acpclient.PromptResult{StopReason: "max_turn_requests"}, nil
 		}
 	}
@@ -532,6 +533,8 @@ func (s *piHTTPSession) callEgress(ctx context.Context, model, sysPrompt string,
 	switch s.protocol {
 	case piProtocolAnthropic:
 		return s.callEgressAnthropic(ctx, model, sysPrompt, history, tools)
+	case piProtocolOpenAIResponses:
+		return s.callEgressOpenAIResponses(ctx, model, sysPrompt, history, tools)
 	default:
 		return s.callEgressOpenAIChat(ctx, model, sysPrompt, history, tools)
 	}
@@ -653,13 +656,168 @@ func (s *piHTTPSession) callEgressOpenAIChat(ctx context.Context, model, sysProm
 	return out, nil
 }
 
-func (s *piHTTPSession) callEgressAnthropic(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool) (piEgressResponse, error) {
-	messages := make([]map[string]any, 0, len(history))
+func (s *piHTTPSession) callEgressOpenAIResponses(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool) (piEgressResponse, error) {
+	inputItems := make([]map[string]any, 0, len(history))
 	for _, m := range history {
 		switch m.Role {
 		case "user":
+			inputItems = append(inputItems, map[string]any{
+				"role":    "user",
+				"content": m.Content,
+			})
+		case "assistant":
+			if txt, ok := m.Content.(string); ok && txt != "" {
+				inputItems = append(inputItems, map[string]any{
+					"role":    "assistant",
+					"content": txt,
+				})
+			}
+			for _, tc := range m.ToolCalls {
+				inputItems = append(inputItems, map[string]any{
+					"type":      "function_call",
+					"call_id":   tc.ID,
+					"name":      tc.Function.Name,
+					"arguments": cmp.Or(tc.Function.Arguments, "{}"),
+				})
+			}
+		case "tool":
+			output, _ := m.Content.(string)
+			inputItems = append(inputItems, map[string]any{
+				"type":    "function_call_output",
+				"call_id": m.ToolCallID,
+				"output":  output,
+			})
+		}
+	}
+
+	payload := map[string]any{
+		"model":  model,
+		"input":  inputItems,
+		"stream": false,
+	}
+	if sysPrompt != "" {
+		payload["instructions"] = sysPrompt
+	}
+	if len(tools) > 0 {
+		respTools := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			var schema any = map[string]any{"type": "object", "properties": map[string]any{}}
+			if len(t.InputSchema) > 0 {
+				var parsed any
+				if json.Unmarshal(t.InputSchema, &parsed) == nil && parsed != nil {
+					schema = parsed
+				}
+			}
+			respTools = append(respTools, map[string]any{
+				"type":        "function",
+				"name":        t.QualifiedName,
+				"description": t.Description,
+				"parameters":  schema,
+			})
+		}
+		payload["tools"] = respTools
+	}
+
+	rawReq, err := json.Marshal(payload)
+	if err != nil {
+		return piEgressResponse{}, err
+	}
+	req, err := s.buildEgressRequest(ctx, "/responses", rawReq)
+	if err != nil {
+		return piEgressResponse{}, err
+	}
+	resp, err := s.rt.client.Do(req)
+	if err != nil {
+		return piEgressResponse{}, fmt.Errorf("%w: cp-egress dial: %w", acpclient.ErrProcess, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxPiResponseBytes))
+	if err != nil {
+		return piEgressResponse{}, fmt.Errorf("%w: read cp-egress response: %w", acpclient.ErrProcess, err)
+	}
+	if err := classifyPiEgressHTTPError(resp.StatusCode, rawBody); err != nil {
+		return piEgressResponse{}, err
+	}
+
+	var parsed struct {
+		Status     string `json:"status"`
+		OutputText string `json:"output_text"`
+		Output     []struct {
+			Type      string `json:"type"`
+			ID        string `json:"id"`
+			CallID    string `json:"call_id"`
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+			Content   []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+		Usage struct {
+			InputTokens        int64 `json:"input_tokens"`
+			OutputTokens       int64 `json:"output_tokens"`
+			InputTokensDetails *struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(rawBody, &parsed); err != nil {
+		return piEgressResponse{}, fmt.Errorf("%w: decode responses api response: %w", acpclient.ErrProcess, err)
+	}
+	out := piEgressResponse{
+		StopReason:   "end_turn",
+		InputTokens:  parsed.Usage.InputTokens,
+		OutputTokens: parsed.Usage.OutputTokens,
+	}
+	if parsed.Usage.InputTokensDetails != nil {
+		out.CacheReadTokens = parsed.Usage.InputTokensDetails.CachedTokens
+	}
+	var texts []string
+	for _, item := range parsed.Output {
+		switch item.Type {
+		case "message":
+			for _, c := range item.Content {
+				if c.Text != "" {
+					texts = append(texts, c.Text)
+				}
+			}
+		case "function_call":
+			var tc piOpenAIToolCall
+			tc.ID = cmp.Or(item.CallID, item.ID)
+			tc.Type = "function"
+			tc.Function.Name = item.Name
+			tc.Function.Arguments = cmp.Or(item.Arguments, "{}")
+			out.ToolCalls = append(out.ToolCalls, tc)
+		}
+	}
+	if len(texts) > 0 {
+		out.Text = strings.Join(texts, "")
+	} else {
+		out.Text = parsed.OutputText
+	}
+	return out, nil
+}
+
+func (s *piHTTPSession) callEgressAnthropic(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool) (piEgressResponse, error) {
+	messages := make([]map[string]any, 0, len(history))
+	var pendingToolResults []map[string]any
+	flushToolResults := func() {
+		if len(pendingToolResults) == 0 {
+			return
+		}
+		messages = append(messages, map[string]any{
+			"role":    "user",
+			"content": pendingToolResults,
+		})
+		pendingToolResults = nil
+	}
+	for _, m := range history {
+		switch m.Role {
+		case "user":
+			flushToolResults()
 			messages = append(messages, map[string]any{"role": "user", "content": m.Content})
 		case "assistant":
+			flushToolResults()
 			blocks := make([]map[string]any, 0, len(m.ToolCalls)+1)
 			if txt, ok := m.Content.(string); ok && txt != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": txt})
@@ -676,18 +834,18 @@ func (s *piHTTPSession) callEgressAnthropic(ctx context.Context, model, sysPromp
 					"input": input,
 				})
 			}
-			messages = append(messages, map[string]any{"role": "assistant", "content": blocks})
+			if len(blocks) > 0 {
+				messages = append(messages, map[string]any{"role": "assistant", "content": blocks})
+			}
 		case "tool":
-			messages = append(messages, map[string]any{
-				"role": "user",
-				"content": []map[string]any{{
-					"type":        "tool_result",
-					"tool_use_id": m.ToolCallID,
-					"content":     m.Content,
-				}},
+			pendingToolResults = append(pendingToolResults, map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolCallID,
+				"content":     m.Content,
 			})
 		}
 	}
+	flushToolResults()
 
 	payload := map[string]any{
 		"model":      model,

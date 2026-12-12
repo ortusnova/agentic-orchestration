@@ -115,7 +115,8 @@ func (p PrincipalContext) Validate() error {
 		return fmt.Errorf("invalid session_mode %q: want %q or %q", p.SessionMode, SessionModeInteractive, SessionModeAutonomous)
 	}
 	// Hard cross-user isolation: a human user principal can never claim
-	// delegated_by for another human user.
+	// delegated_by for another human user, and a delegated autonomous run can
+	// never target a different user's credentials.
 	if uid, ok := ParseUserPrincipal(p.Principal); ok {
 		if p.DelegatedBy != "" {
 			delUID, _ := ParseUserPrincipal(p.DelegatedBy)
@@ -125,6 +126,10 @@ func (p PrincipalContext) Validate() error {
 		}
 		if ownerUID := p.RequestedOwnerUID(); ownerUID != "" && ownerUID != uid {
 			return fmt.Errorf("%w: user %q cannot access credentials owned by user:%s", ErrCrossUserAccess, p.Principal, ownerUID)
+		}
+	} else if delUID, ok := ParseUserPrincipal(p.DelegatedBy); ok {
+		if ownerUID := p.RequestedOwnerUID(); ownerUID != "" && ownerUID != delUID {
+			return fmt.Errorf("%w: delegated_by %q cannot access credentials owned by user:%s", ErrCrossUserAccess, p.DelegatedBy, ownerUID)
 		}
 	}
 	return nil

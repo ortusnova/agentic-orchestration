@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
@@ -306,63 +307,8 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fast-fail when the scoped (provider, owner) breaker is open.
-	open, snap := g.checkBreaker(resolved, credAccess.CredentialOwnerUID, true)
-	if open {
-		g.fallbackSessions.Add(1)
-		now := g.now().UTC()
-		g.otlp.emit(OTLPEvent{
-			Start:         now,
-			End:           now,
-			WorkstreamID:  workstreamID,
-			JobID:         key.JobID,
-			Attempt:       key.Attempt,
-			Principal:     pc.Principal,
-			DelegatedBy:   pc.DelegatedBy,
-			SessionMode:   pc.EffectiveSessionMode(),
-			Provider:      resolved.Provider,
-			Adapter:       resolved.Adapter,
-			Agent:         resolved.AgentName,
-			Model:         resolved.Model,
-			BillingMode:   resolved.BillingMode,
-			Account:       resolved.Account,
-			StopCause:     snap.StopCause,
-			FallbackCount: 1,
-			Errored:       true,
-		})
-		w.Header().Set(HeaderStopCause, snap.StopCause)
-		w.Header().Set(HeaderFallbackHarness, resolved.FallbackHarness)
-		if resolved.FallbackProvider != "" {
-			w.Header().Set(HeaderFallbackProvider, resolved.FallbackProvider)
-		}
-		if resolved.FallbackAdapter != "" {
-			w.Header().Set(HeaderFallbackAdapter, resolved.FallbackAdapter)
-		}
-		if resolved.FallbackModel != "" {
-			w.Header().Set(HeaderFallbackModel, resolved.FallbackModel)
-		}
-		w.Header().Set(HeaderAgent, resolved.AgentName)
-		w.Header().Set(HeaderProviderResp, resolved.Provider)
-		w.Header().Set(HeaderAdapter, resolved.Adapter)
-		w.Header().Set(HeaderModel, resolved.Model)
-		if snap.RetryAfterSeconds > 0 {
-			w.Header().Set("Retry-After", strconv.FormatInt(snap.RetryAfterSeconds, 10))
-		}
-		respBody := map[string]any{
-			"error":               "acp circuit breaker open",
-			"stop_cause":          snap.StopCause,
-			"fallback_harness":    resolved.FallbackHarness,
-			"agent":               resolved.AgentName,
-			"provider":            resolved.Provider,
-			"adapter":             resolved.Adapter,
-			"model":               resolved.Model,
-			"retry_after_seconds": snap.RetryAfterSeconds,
-		}
-		if resolved.FallbackProvider != "" {
-			respBody["fallback_provider"] = resolved.FallbackProvider
-			respBody["fallback_adapter"] = resolved.FallbackAdapter
-			respBody["fallback_model"] = resolved.FallbackModel
-		}
-		writeJSON(w, http.StatusServiceUnavailable, respBody)
+	if open, snap := g.checkBreaker(resolved, credAccess.CredentialOwnerUID, true); open {
+		g.writeBreakerOpen(w, key, workstreamID, pc, resolved, snap)
 		return
 	}
 
@@ -398,14 +344,30 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	// Re-resolve if worker identity came from the claimed tunnel and wasn't in headers.
 	if sc.Worker == "" && lease.Worker() != "" {
 		sc.Worker = lease.Worker()
-		if updated, rerr := pol.Resolve(sc); rerr == nil {
-			if nextDrv, dok := g.drivers.Lookup(updated.Agent.Driver); dok {
-				if nextAccess, _, aerr := g.authorizeSessionAccess(r.Context(), pc, updated.Agent); aerr == nil {
-					resolved = updated
-					drv = nextDrv
-					credAccess = nextAccess
+		if updated, rerr := pol.Resolve(sc); rerr == nil &&
+			(updated.AgentName != resolved.AgentName || updated.Provider != resolved.Provider || updated.Model != resolved.Model) {
+			nextDrv, dok := g.drivers.Lookup(updated.Agent.Driver)
+			if !dok {
+				lease.Release()
+				writeJSONError(w, http.StatusInternalServerError, "configured agent driver unavailable")
+				return
+			}
+			nextAccess, nextStatus, aerr := g.authorizeSessionAccess(r.Context(), pc, updated.Agent)
+			if aerr != nil {
+				lease.Release()
+				writeJSONError(w, nextStatus, aerr.Error())
+				return
+			}
+			if updated.Provider != resolved.Provider || nextAccess.CredentialOwnerUID != credAccess.CredentialOwnerUID {
+				if open, snap := g.checkBreaker(updated, nextAccess.CredentialOwnerUID, true); open {
+					lease.Release()
+					g.writeBreakerOpen(w, key, workstreamID, pc, updated, snap)
+					return
 				}
 			}
+			resolved = updated
+			drv = nextDrv
+			credAccess = nextAccess
 		}
 	}
 
@@ -517,6 +479,64 @@ func (g *Gateway) authorizeSessionAccess(ctx context.Context, pc PrincipalContex
 	return access, http.StatusOK, nil
 }
 
+func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workstreamID string, pc PrincipalContext, resolved ResolvedPolicy, snap BreakerStatus) {
+	g.fallbackSessions.Add(1)
+	now := g.now().UTC()
+	g.otlp.emit(OTLPEvent{
+		Start:         now,
+		End:           now,
+		WorkstreamID:  workstreamID,
+		JobID:         key.JobID,
+		Attempt:       key.Attempt,
+		Principal:     pc.Principal,
+		DelegatedBy:   pc.DelegatedBy,
+		SessionMode:   pc.EffectiveSessionMode(),
+		Provider:      resolved.Provider,
+		Adapter:       resolved.Adapter,
+		Agent:         resolved.AgentName,
+		Model:         resolved.Model,
+		BillingMode:   resolved.BillingMode,
+		Account:       resolved.Account,
+		StopCause:     snap.StopCause,
+		FallbackCount: 1,
+		Errored:       true,
+	})
+	w.Header().Set(HeaderStopCause, snap.StopCause)
+	w.Header().Set(HeaderFallbackHarness, resolved.FallbackHarness)
+	if resolved.FallbackProvider != "" {
+		w.Header().Set(HeaderFallbackProvider, resolved.FallbackProvider)
+	}
+	if resolved.FallbackAdapter != "" {
+		w.Header().Set(HeaderFallbackAdapter, resolved.FallbackAdapter)
+	}
+	if resolved.FallbackModel != "" {
+		w.Header().Set(HeaderFallbackModel, resolved.FallbackModel)
+	}
+	w.Header().Set(HeaderAgent, resolved.AgentName)
+	w.Header().Set(HeaderProviderResp, resolved.Provider)
+	w.Header().Set(HeaderAdapter, resolved.Adapter)
+	w.Header().Set(HeaderModel, resolved.Model)
+	if snap.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(snap.RetryAfterSeconds, 10))
+	}
+	respBody := map[string]any{
+		"error":               "acp circuit breaker open",
+		"stop_cause":          snap.StopCause,
+		"fallback_harness":    resolved.FallbackHarness,
+		"agent":               resolved.AgentName,
+		"provider":            resolved.Provider,
+		"adapter":             resolved.Adapter,
+		"model":               resolved.Model,
+		"retry_after_seconds": snap.RetryAfterSeconds,
+	}
+	if resolved.FallbackProvider != "" {
+		respBody["fallback_provider"] = resolved.FallbackProvider
+		respBody["fallback_adapter"] = resolved.FallbackAdapter
+		respBody["fallback_model"] = resolved.FallbackModel
+	}
+	writeJSON(w, http.StatusServiceUnavailable, respBody)
+}
+
 func (g *Gateway) checkBreaker(resolved ResolvedPolicy, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
 	if open, snap := g.scopedBreakers.Check(resolved.Provider, ownerUID, countBlocked); open {
 		if ownerUID == "" && resolved.Adapter == AdapterTypeACPSub && countBlocked {
@@ -544,6 +564,13 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 	defer func() {
 		if sid := s.activeSessionID(); sid != "" && s.poolLease != nil {
 			s.poolLease.UnregisterPermissionScope(sid)
+			if !s.poolFatal && s.agent != nil {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if cerr := s.agent.CloseSession(closeCtx, sid); errors.Is(cerr, acpclient.ErrProcess) {
+					s.poolFatal = true
+				}
+				closeCancel()
+			}
 		}
 		s.permScope.Clear()
 		if s.poolLease != nil {
@@ -843,6 +870,9 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 				fallbackCount = 1
 				errored = true
 				return
+			}
+			if s.poolLease != nil && errors.Is(handleErr, acpclient.ErrProcess) {
+				s.poolFatal = true
 			}
 			stopCause = "error"
 			errored = true

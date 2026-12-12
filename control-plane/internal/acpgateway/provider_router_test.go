@@ -178,14 +178,15 @@ type fakePoolDriver struct {
 }
 
 type fakePoolSession struct {
-	driver   *fakePoolDriver
-	opts     DriverStartOptions
-	pid      int
-	mu       sync.Mutex
-	sessSeq  int
-	sessions map[string]acpclient.NewSessionOptions
-	prompts  []acpclient.PromptRequest
-	stopped  bool
+	driver         *fakePoolDriver
+	opts           DriverStartOptions
+	pid            int
+	mu             sync.Mutex
+	sessSeq        int
+	sessions       map[string]acpclient.NewSessionOptions
+	closedSessions []string
+	prompts        []acpclient.PromptRequest
+	stopped        bool
 }
 
 func (d *fakePoolDriver) Name() string                      { return d.name }
@@ -264,12 +265,17 @@ func (s *fakePoolSession) Prompt(ctx context.Context, req acpclient.PromptReques
 	return out.Result, out.Err
 }
 
-func (s *fakePoolSession) Cancel(_ string) error                          { return nil }
-func (s *fakePoolSession) CloseSession(_ context.Context, _ string) error { return nil }
-func (s *fakePoolSession) PID() int                                       { return s.pid }
-func (s *fakePoolSession) DeniedRequests() int64                          { return 0 }
-func (s *fakePoolSession) AllowedRequests() int64                         { return 0 }
-func (s *fakePoolSession) Close() error                                   { return s.Stop() }
+func (s *fakePoolSession) Cancel(_ string) error { return nil }
+func (s *fakePoolSession) CloseSession(_ context.Context, sid string) error {
+	s.mu.Lock()
+	s.closedSessions = append(s.closedSessions, sid)
+	s.mu.Unlock()
+	return nil
+}
+func (s *fakePoolSession) PID() int               { return s.pid }
+func (s *fakePoolSession) DeniedRequests() int64  { return 0 }
+func (s *fakePoolSession) AllowedRequests() int64 { return 0 }
+func (s *fakePoolSession) Close() error           { return s.Stop() }
 func (s *fakePoolSession) Stop() error {
 	s.mu.Lock()
 	s.stopped = true
@@ -1629,6 +1635,369 @@ func TestPluggableACPSubDriversEgressPolicy(t *testing.T) {
 	if !strings.Contains(compact, "TAIL_MARKER") {
 		t.Fatalf("CompactHandoffPrompt lost tail marker: %q", compact)
 	}
+}
+
+func TestPiHTTPOpenAIResponsesAndAnthropicMultiToolCoalescing(t *testing.T) {
+	sandboxSrv := newMockSandboxMCPServer(t, "sbx-tok-proto")
+	defer sandboxSrv.Close()
+
+	// 1. Verify openai-responses hits /responses and completes function_call_output round-trip.
+	var respHits atomic.Int32
+	var sawResponsesPath atomic.Bool
+	var sawFunctionCallOutput atomic.Bool
+	responsesEgress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/responses") {
+			sawResponsesPath.Store(true)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), `"type":"function_call_output"`) {
+			sawFunctionCallOutput.Store(true)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "completed",
+				"output": []map[string]any{{
+					"type": "message",
+					"content": []map[string]any{{
+						"type": "output_text",
+						"text": "responses-api-ok",
+					}},
+				}},
+				"usage": map[string]any{"input_tokens": 55, "output_tokens": 20},
+			})
+			return
+		}
+		respHits.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "completed",
+			"output": []map[string]any{{
+				"type":      "function_call",
+				"call_id":   "fc-1",
+				"name":      "sandbox__read_file",
+				"arguments": `{"path":"README.md"}`,
+			}},
+			"usage": map[string]any{"input_tokens": 30, "output_tokens": 12},
+		})
+	}))
+	defer responsesEgress.Close()
+
+	// 2. Verify anthropic-messages coalesces multiple tool_results into a SINGLE role=user message.
+	var antConsecutiveUserErr atomic.Bool
+	var antCoalescedTwoResults atomic.Bool
+	anthropicEgress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for i := 1; i < len(body.Messages); i++ {
+			if body.Messages[i].Role == body.Messages[i-1].Role {
+				antConsecutiveUserErr.Store(true)
+			}
+		}
+		if len(body.Messages) >= 3 {
+			var blocks []map[string]any
+			if json.Unmarshal(body.Messages[len(body.Messages)-1].Content, &blocks) == nil && len(blocks) == 2 {
+				antCoalescedTwoResults.Store(true)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"stop_reason": "end_turn",
+				"content":     []map[string]any{{"type": "text", "text": "anthropic-coalesced-ok"}},
+				"usage":       map[string]any{"input_tokens": 80, "output_tokens": 25},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"stop_reason": "tool_use",
+			"content": []map[string]any{
+				{"type": "tool_use", "id": "tu-1", "name": "sandbox__read_file", "input": map[string]any{"path": "a.txt"}},
+				{"type": "tool_use", "id": "tu-2", "name": "sandbox__read_file", "input": map[string]any{"path": "b.txt"}},
+			},
+			"usage": map[string]any{"input_tokens": 40, "output_tokens": 15},
+		})
+	}))
+	defer anthropicEgress.Close()
+
+	rawPolicy := fmt.Sprintf(`{
+		"default_policy": "resp",
+		"agents": {
+			"openai-resp": {
+				"provider": "openai-resp",
+				"driver": "pi-http",
+				"scope": "org",
+				"protocol": "openai-responses",
+				"egress_url": %q,
+				"models": ["gpt-5"]
+			},
+			"anthropic-multi": {
+				"provider": "anthropic-multi",
+				"driver": "pi-http",
+				"scope": "org",
+				"protocol": "anthropic-messages",
+				"egress_url": %q,
+				"models": ["claude-sonnet-4"]
+			}
+		},
+		"policies": {
+			"resp": {"agent": "openai-resp", "model": "gpt-5"}
+		}
+	}`, responsesEgress.URL, anthropicEgress.URL)
+
+	pol, err := ParsePolicy([]byte(rawPolicy), DefaultDrivers())
+	if err != nil {
+		t.Fatalf("ParsePolicy: %v", err)
+	}
+	gw, err := New(Config{
+		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
+		SortieURL:               "http://127.0.0.1:1",
+		ControlToken:            "ctrl-proto",
+		AllowLoopbackSandboxURL: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("New Gateway: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	runTurn := func(dispatch, provider, model string) string {
+		if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: dispatch, JobID: "JOB-P", Attempt: 1}, sandboxSrv.URL, "sbx-tok-proto", time.Hour); err != nil {
+			t.Fatalf("RegisterHTTP: %v", err)
+		}
+		conn, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
+			"Authorization":    {"Bearer ctrl-proto"},
+			HeaderDispatchID:   {dispatch},
+			HeaderJobID:        {"JOB-P"},
+			HeaderAttempt:      {"1"},
+			HeaderProvider:     {provider},
+			HeaderModelRequest: {model},
+			HeaderPrincipal:    {"user:alice"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("DialSession(%s): %v", provider, err)
+		}
+		defer func() { _ = conn.Close() }()
+		writeRPC := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = conn.Conn.Write(append(b, '\n'))
+		}
+		readID := func(id string) string {
+			var sb strings.Builder
+			for {
+				line, rerr := conn.Reader.ReadString('\n')
+				if rerr != nil {
+					t.Fatalf("read %s: %v", id, rerr)
+				}
+				sb.WriteString(line)
+				var env struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if json.Unmarshal([]byte(line), &env) == nil && strings.TrimSpace(string(env.ID)) == id {
+					return sb.String()
+				}
+			}
+		}
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		readID("1")
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": GuestWorkspace}})
+		newResp := readID("2")
+		var np struct {
+			Result struct {
+				SessionID string `json:"sessionId"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal([]byte(newResp), &np)
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": np.Result.SessionID, "text": "test"}})
+		out := readID("3")
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": map[string]any{"sessionId": np.Result.SessionID}})
+		readID("4")
+		return out
+	}
+
+	outResp := runTurn("disp-resp", "openai-resp", "gpt-5")
+	if !strings.Contains(outResp, "responses-api-ok") {
+		t.Fatalf("openai-responses output = %s", outResp)
+	}
+	if !sawResponsesPath.Load() || !sawFunctionCallOutput.Load() {
+		t.Fatalf("openai-responses failed to hit /responses with function_call_output (path=%v output=%v)", sawResponsesPath.Load(), sawFunctionCallOutput.Load())
+	}
+
+	outAnt := runTurn("disp-ant-multi", "anthropic-multi", "claude-sonnet-4")
+	if !strings.Contains(outAnt, "anthropic-coalesced-ok") {
+		t.Fatalf("anthropic multi-tool output = %s", outAnt)
+	}
+	if antConsecutiveUserErr.Load() {
+		t.Fatal("anthropic request contained consecutive messages with identical roles")
+	}
+	if !antCoalescedTwoResults.Load() {
+		t.Fatal("anthropic request did not coalesce both tool_result blocks into one user message")
+	}
+}
+
+func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *testing.T) {
+	bao := newFakeOpenBaoServer(t, "s.bao-evict")
+	bao.Put("alice", "agy", map[string]any{
+		"files": map[string]any{"oauth_creds.json": `{"access_token":"alice-v1"}`},
+	})
+	sandboxSrv := newMockSandboxMCPServer(t, "sbx-tok-evict")
+	defer sandboxSrv.Close()
+
+	// Cross-user mismatch under delegated_by fails Validate() closed.
+	if err := (PrincipalContext{
+		Principal:      "service:sortie",
+		DelegatedBy:    "user:brian",
+		RequestedOwner: "user:alice",
+	}).Validate(); !errors.Is(err, ErrCrossUserAccess) {
+		t.Fatalf("delegated cross-user Validate err = %v, want ErrCrossUserAccess", err)
+	}
+
+	var calls atomic.Int32
+	drv := &fakePoolDriver{
+		name: DriverNameAgy,
+		onPrompt: func(inst *fakePoolSession, req acpclient.PromptRequest, onUpdate acpclient.UpdateHandler) (acpclient.PromptResult, error) {
+			if calls.Add(1) == 1 {
+				// Simulate subprocess crash on first prompt.
+				return acpclient.PromptResult{}, fmt.Errorf("%w: unexpected EOF", acpclient.ErrProcess)
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": fmt.Sprintf("pid=%d", inst.pid)},
+			})
+			if onUpdate != nil {
+				onUpdate(acpclient.SessionUpdate{SessionID: req.SessionID, Kind: "agent_message_chunk", Raw: raw})
+			}
+			return acpclient.PromptResult{StopReason: "end_turn"}, nil
+		},
+	}
+	drivers := DefaultDrivers()
+	drivers.Register(drv)
+
+	rawPolicy := `{
+		"default_policy": "default",
+		"agents": {
+			"agy": {"provider": "agy", "driver": "agy", "scope": "personal", "models": ["gemini-2.5-pro"]}
+		},
+		"policies": {
+			"default": {"agent": "agy", "model": "gemini-2.5-pro"}
+		}
+	}`
+	pol, err := ParsePolicy([]byte(rawPolicy), drivers)
+	if err != nil {
+		t.Fatalf("ParsePolicy: %v", err)
+	}
+	gw, err := New(Config{
+		PolicyStore:             NewPolicyStore(pol, drivers),
+		Drivers:                 drivers,
+		SortieURL:               "http://127.0.0.1:1",
+		ControlToken:            "ctrl-evict",
+		AllowLoopbackSandboxURL: true,
+		OpenBao: OpenBaoConfig{
+			Addr:             bao.srv.URL,
+			Token:            "s.bao-evict",
+			AllowHTTP:        true,
+			HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("New Gateway: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	openAndPrompt := func(dispatch string, closeGracefully bool) string {
+		if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: dispatch, JobID: "JOB-EV", Attempt: 1}, sandboxSrv.URL, "sbx-tok-evict", time.Hour); err != nil {
+			t.Fatalf("RegisterHTTP: %v", err)
+		}
+		conn, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
+			"Authorization":  {"Bearer ctrl-evict"},
+			HeaderDispatchID: {dispatch},
+			HeaderJobID:      {"JOB-EV"},
+			HeaderAttempt:    {"1"},
+			HeaderPrincipal:  {"user:alice"},
+			HeaderProvider:   {"agy"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("DialSession: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		writeRPC := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = conn.Conn.Write(append(b, '\n'))
+		}
+		readID := func(id string) string {
+			var sb strings.Builder
+			for {
+				line, rerr := conn.Reader.ReadString('\n')
+				if rerr != nil {
+					return sb.String()
+				}
+				sb.WriteString(line)
+				var env struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if json.Unmarshal([]byte(line), &env) == nil && strings.TrimSpace(string(env.ID)) == id {
+					return sb.String()
+				}
+			}
+		}
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		readID("1")
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": GuestWorkspace}})
+		newResp := readID("2")
+		var np struct {
+			Result struct {
+				SessionID string `json:"sessionId"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal([]byte(newResp), &np)
+		writeRPC(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": np.Result.SessionID, "text": "go"}})
+		out := readID("3")
+		if closeGracefully {
+			writeRPC(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": map[string]any{"sessionId": np.Result.SessionID}})
+			readID("4")
+		}
+		return out
+	}
+
+	// Session 1 hits ErrProcess -> dead subprocess must be evicted.
+	_ = openAndPrompt("disp-ev-1", false)
+
+	// Wait briefly for server goroutine teardown.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if gw.ACPSubPool().Stats().ActiveProcesses == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := gw.ACPSubPool().Stats().ActiveProcesses; got != 0 {
+		t.Fatalf("dead pooled acp-sub was not evicted: ActiveProcesses = %d", got)
+	}
+
+	// Session 2 spawns a fresh replacement subprocess and disconnects abruptly
+	// without calling session/close -> gateway must call CloseSession on cleanup.
+	out2 := openAndPrompt("disp-ev-2", false)
+	if !strings.Contains(out2, "pid=40002") {
+		t.Fatalf("expected fresh replacement subprocess pid=40002, got %s", out2)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		drv.mu.Lock()
+		var closedCount int
+		if len(drv.instances) >= 2 {
+			drv.instances[1].mu.Lock()
+			closedCount = len(drv.instances[1].closedSessions)
+			drv.instances[1].mu.Unlock()
+		}
+		drv.mu.Unlock()
+		if closedCount > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected abrupt disconnect to call CloseSession on pooled acp-sub subprocess")
 }
 
 func newMockSandboxMCPServer(t *testing.T, token string) *httptest.Server {
