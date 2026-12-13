@@ -1,6 +1,6 @@
-# Standalone Hatchet steward worker image (steward-worker) registering
-# ops-triage, ops-repair, release-steward, spec-steward, and planner-steward
-# from steward-workflows.yaml, release-steward.json, and workclasses.json.
+# Thin compatibility wrapper image for steward-worker building the unified
+# cmd/worker-daemon binary (kept non-breaking until Step C4/D1 migrates
+# deployment manifests and image builds onto worker-daemon-k8s).
 # Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
 # readOnlyRootFilesystem-ready with writable /var/lib/steward-worker and /tmp,
 # and zero host credentials.
@@ -17,13 +17,13 @@ RUN mkdir -p /out && if [ -x /staged/cp-probe ]; then \
       cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe; \
     fi
 COPY worker-daemon/go.mod worker-daemon/go.sum worker-daemon/
-RUN cd worker-daemon && ([ -x /staged/steward-worker ] || go mod download)
+RUN cd worker-daemon && ([ -x /staged/worker-daemon ] || go mod download)
 COPY worker-daemon/ worker-daemon/
 ARG REVISION=unknown
-RUN if [ -x /staged/steward-worker ]; then \
-      cp /staged/steward-worker /out/steward-worker; \
+RUN if [ -x /staged/worker-daemon ]; then \
+      cp /staged/worker-daemon /out/worker-daemon; \
     else \
-      cd worker-daemon && go build -ldflags "-s -w -X main.version=${REVISION}" -o /out/steward-worker ./cmd/steward-worker; \
+      cd worker-daemon && go build -ldflags "-s -w -X main.version=${REVISION}" -o /out/worker-daemon ./cmd/worker-daemon; \
     fi
 
 FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
@@ -38,10 +38,11 @@ RUN apt-get update \
  && install -d -o 10001 -g 10001 -m 0700 /var/lib/steward-worker \
  && install -d -m 1777 /tmp
 COPY --from=build /out/ /usr/local/bin/
+RUN ln -s /usr/local/bin/worker-daemon /usr/local/bin/steward-worker
 ENV PATH=/usr/local/bin:/usr/bin:/bin \
     HOME=/var/lib/steward-worker \
     TMPDIR=/tmp
 USER 10001:10001
 WORKDIR /var/lib/steward-worker
-ENTRYPOINT ["/usr/local/bin/steward-worker"]
+ENTRYPOINT ["/usr/local/bin/worker-daemon"]
 CMD ["run", "-workflows", "/etc/steward-worker/steward-workflows.yaml"]

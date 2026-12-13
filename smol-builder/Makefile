@@ -1,5 +1,5 @@
 GO ?= go
-LINTER ?= $(HOME)/go/bin/golangci-lint
+LINTER ?= golangci-lint
 BIN ?= bin/smol-builder
 
 export CGO_ENABLED := 0

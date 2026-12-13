@@ -154,6 +154,29 @@ type Hatchet struct {
 	// psi_*_avg10, pressure_gate_open, deferral_reason, pack_*, baseline_*).
 	ExtraLabels map[string]string `json:"extra_labels,omitempty"`
 
+	// StewardWorkflowsConfig optionally names an absolute path to a
+	// steward-workflows.yaml declaring which steward workflows (ops-triage,
+	// ops-repair, release-steward, spec-steward, planner-steward) this worker
+	// registers on Hatchet.
+	StewardWorkflowsConfig string `json:"steward_workflows_config,omitempty"`
+
+	// StewardWorkClassesConfig optionally names an absolute path to a
+	// workclasses.json overlay applied to steward workflows.
+	StewardWorkClassesConfig string `json:"steward_workclasses_config,omitempty"`
+
+	// StewardRoles optionally restricts which steward workflows are registered
+	// on this worker (subset of ops-triage, ops-repair, release-steward,
+	// spec-steward, planner-steward). Empty registers all enabled workflows.
+	StewardRoles []string `json:"steward_roles,omitempty"`
+
+	// StewardDryRun forces dry_run: true across all steward workflows registered
+	// on this worker.
+	StewardDryRun bool `json:"steward_dry_run,omitempty"`
+
+	// StewardRegisterWorkflows publishes enabled steward workflow definitions
+	// via Hatchet AdminService on startup.
+	StewardRegisterWorkflows bool `json:"steward_register_workflows,omitempty"`
+
 	// ReleaseStewardConfig optionally names an absolute path to the JSON
 	// deployment configuration for the release-steward Hatchet workflow.
 	ReleaseStewardConfig string `json:"release_steward_config,omitempty"`
@@ -161,6 +184,35 @@ type Hatchet struct {
 	// ACPGateway optionally routes Hatchet engineering:execute_session steps
 	// centrally through agent-factory-acp-gateway (control-plane-acp-gateway).
 	ACPGateway *HatchetACPGateway `json:"acp_gateway,omitempty"`
+
+	// BundlesURL optionally overrides ControlPlane.URL as the base URL for
+	// /api/v1/bundles/ and /api/v1/checkpoints/ shared storage.
+	BundlesURL string `json:"bundles_url,omitempty"`
+
+	// EgressURL optionally names the cp-egress CONNECT proxy URL used by
+	// egress-routed GitHub SCM and CIGate REST calls.
+	EgressURL string `json:"egress_url,omitempty"`
+
+	// ReviewGatewayURL optionally overrides the LLM gateway base URL used by
+	// GatewayAdversarialReviewer (defaults to ACPGateway.URL, then ControlPlane.URL).
+	ReviewGatewayURL string `json:"review_gateway_url,omitempty"`
+
+	// WorkClassOverlay optionally names an absolute path to a workclasses.json
+	// deployment overlay loaded via pkg/workclass.LoadOverlay.
+	WorkClassOverlay string `json:"workclass_overlay,omitempty"`
+
+	// WebDAVURL optionally names the OpenCloud/WebDAV base URL for files://
+	// interactive workspaces (defaults to ControlPlane.URL).
+	WebDAVURL string `json:"webdav_url,omitempty"`
+
+	// WebDAVSpacePrefix optionally overrides the WebDAV space path prefix
+	// (defaults to "/dav/spaces").
+	WebDAVSpacePrefix string `json:"webdav_space_prefix,omitempty"`
+
+	// ControlTokenFile optionally names an absolute path to a bearer token
+	// authenticating ao-control bundle, checkpoint, review, egress, and session
+	// callback requests (defaults to ACPGateway.TokenFile, then TokenFile).
+	ControlTokenFile string `json:"control_token_file,omitempty"`
 }
 
 // HatchetACPGateway configures centralized ACP gateway session execution for
@@ -247,7 +299,7 @@ const (
 
 // RecommendedReserves is the proportional-plus-floor reserve the
 // operator guide recommends: a tenth of the CPUs and memory, a
-// twentieth of the disk, with the fixed floors of the taichi desktop so
+// twentieth of the disk, with sensible workstation fixed floors so
 // a small host keeps no less.
 func RecommendedReserves() (Reserve, Floor) {
 	mem := 16.0
@@ -750,6 +802,14 @@ var reservedHatchetLabels = map[string]bool{
 	"deferral_reason":    true,
 }
 
+var validStewardRoles = map[string]bool{
+	"ops-triage":      true,
+	"ops-repair":      true,
+	"release-steward": true,
+	"spec-steward":    true,
+	"planner-steward": true,
+}
+
 func (h *Hatchet) normalize(defaultURL, deployEnv string) error {
 	if err := h.Normalize(defaultURL, deployEnv); err != nil {
 		return err
@@ -802,6 +862,17 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 			return fieldError("hatchet.extra_labels."+k, fmt.Sprintf("invalid label %q=%q", k, v))
 		}
 	}
+	if h.StewardWorkflowsConfig != "" && (!filepath.IsAbs(h.StewardWorkflowsConfig) || strings.ContainsRune(h.StewardWorkflowsConfig, 0)) {
+		return fieldError("hatchet.steward_workflows_config", "must be an absolute path")
+	}
+	if h.StewardWorkClassesConfig != "" && (!filepath.IsAbs(h.StewardWorkClassesConfig) || strings.ContainsRune(h.StewardWorkClassesConfig, 0)) {
+		return fieldError("hatchet.steward_workclasses_config", "must be an absolute path")
+	}
+	for _, role := range h.StewardRoles {
+		if !validStewardRoles[role] {
+			return fieldError("hatchet.steward_roles", fmt.Sprintf("unknown steward role %q", role))
+		}
+	}
 	if h.ReleaseStewardConfig != "" && (!filepath.IsAbs(h.ReleaseStewardConfig) || strings.ContainsRune(h.ReleaseStewardConfig, 0)) {
 		return fieldError("hatchet.release_steward_config", "must be an absolute path")
 	}
@@ -809,6 +880,36 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		if err := h.ACPGateway.normalize(); err != nil {
 			return err
 		}
+	}
+	for _, u := range []struct {
+		field string
+		ptr   *string
+	}{
+		{"hatchet.bundles_url", &h.BundlesURL},
+		{"hatchet.egress_url", &h.EgressURL},
+		{"hatchet.review_gateway_url", &h.ReviewGatewayURL},
+		{"hatchet.webdav_url", &h.WebDAVURL},
+	} {
+		if *u.ptr != "" {
+			norm, err := validateGatewayHTTPURL(u.field, *u.ptr)
+			if err != nil {
+				return err
+			}
+			*u.ptr = norm
+		}
+	}
+	for _, f := range []struct {
+		name, path string
+	}{
+		{"hatchet.workclass_overlay", h.WorkClassOverlay},
+		{"hatchet.control_token_file", h.ControlTokenFile},
+	} {
+		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
+			return fieldError(f.name, "must be an absolute path")
+		}
+	}
+	if h.WebDAVSpacePrefix != "" && (strings.ContainsRune(h.WebDAVSpacePrefix, 0) || strings.Contains(h.WebDAVSpacePrefix, "..")) {
+		return fieldError("hatchet.webdav_space_prefix", fmt.Sprintf("invalid prefix %q", h.WebDAVSpacePrefix))
 	}
 	return nil
 }

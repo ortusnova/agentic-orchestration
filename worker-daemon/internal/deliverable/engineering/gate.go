@@ -1,20 +1,22 @@
 package engineering
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -22,24 +24,31 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
-// CIGate collects CI, criteria-review, click-proof and human-approval
-// evidence for a pull request head from the Forge the repository lives on.
-//
-// Every command runs on the worker host, authenticated there (a gh/forgejo
-// credential the operator gave the host, never the guest), so the evidence a
-// gate reads is never a credential an agent could see.
+// CIGate collects CI Check Runs, Commit Statuses, neutral criteria/click-proof
+// verdicts, and human-approval evidence for a pull request head over the
+// egress-routed GitHub REST API (zero host gh CLI shelling, zero host
+// github-token files, and zero legacy sortie-* git notes).
 type CIGate struct {
-	// Run runs argv and returns its standard output.
-	Run func(ctx context.Context, argv ...string) (string, error)
-	// RepoDir optionally names the git checkout holding review notes.
+	// SCM is the egress-routed GitHub REST client used to query PR metadata,
+	// Check Runs, and Commit Statuses.
+	SCM *GitHubSCM
+	// RepoDir optionally names a local git checkout holding neutral
+	// ao-criteria / ao-click-proofs git notes as a fallback when criteria or
+	// click-proof Check Runs are not published on headSHA.
 	RepoDir string
-	// Timeout bounds one command. Default: 2 minutes.
+	// Git is the git command used when RepoDir is inspected. Default: git on PATH.
+	Git string
+	// Timeout bounds one local git command. Default: 2 minutes.
 	Timeout time.Duration
+	// VerdictSource optionally overrides neutral criteria / click-proof verdict
+	// resolution (e.g. from ao-control or in tests). Returning ok=false falls
+	// through to Check Runs / neutral git notes.
+	VerdictSource func(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, kind, headSHA string) (passed bool, summary string, ok bool)
 	// HumanApproval, when set, hears whether an operator approved the
 	// story's human-review gate.
 	HumanApproval func(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec) (bool, error)
-	// RequireCI fails the gate when the CI status cannot be read, rather
-	// than letting it pass unread.
+	// RequireCI fails the gate when CI status cannot be read, rather than
+	// letting it pass unread.
 	RequireCI bool
 	// RequiredChecks optionally lists CI check names (for example "warm-vm")
 	// that must be present and passing on headSHA for CIStatus to read "passed".
@@ -49,68 +58,86 @@ type CIGate struct {
 // ErrEvidenceUnavailable is a gate whose evidence a worker could not read.
 var ErrEvidenceUnavailable = errors.New("engineering: gate evidence is unavailable")
 
-// Evaluate reads the head's CI status and the story's review evidence.
+// CheckRun represents one GitHub Check Run returned by
+// GET /repos/{owner}/{repo}/commits/{ref}/check-runs.
+type CheckRun struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url,omitempty"`
+}
+
+// CommitStatus represents one GitHub Commit Status context returned by
+// GET /repos/{owner}/{repo}/commits/{ref}/status.
+type CommitStatus struct {
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description,omitempty"`
+	TargetURL   string `json:"target_url,omitempty"`
+}
+
+// Evaluate reads the head's CI Check Runs / Commit Statuses and neutral review
+// evidence over the GitHub REST API.
 func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, headSHA string) (GateEvidence, error) {
 	if g == nil {
 		return GateEvidence{}, errors.New("engineering: no gate evidence source is configured")
 	}
-	if spec.Repository != "" && !validRepository(spec.Repository) {
+	if !validRepository(spec.Repository) {
 		return GateEvidence{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
 	}
 	if spec.Branch != "" && !validBranchName(spec.Branch) {
 		return GateEvidence{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
 	}
-	if g.Run == nil && (spec.Repository == "" || spec.Branch == "") {
-		return GateEvidence{}, errors.New("engineering: repository and branch are required to evaluate CI gates")
+	if g.SCM == nil {
+		return GateEvidence{}, errors.New("engineering: egress-routed SCM client is required to evaluate CI gates")
 	}
+
 	ev := GateEvidence{CIStatus: "pending"}
-	pr, perr := g.pullRequest(ctx, spec)
+	pr, perr := g.SCM.FindPullRequest(ctx, spec)
 	if perr == nil {
 		ev.PullRequestURL, ev.PullRequestNumber = pr.URL, pr.Number
 	}
 
-	checksArgv := []string{"gh", "pr", "checks"}
-	switch {
-	case spec.Branch != "":
-		checksArgv = append(checksArgv, spec.Branch)
-	case perr == nil && pr.Number > 0:
-		checksArgv = append(checksArgv, strconv.Itoa(pr.Number))
+	checkRef := strings.TrimSpace(headSHA)
+	if checkRef == "" && perr == nil {
+		checkRef = strings.TrimSpace(pr.HeadSHA)
 	}
-	if spec.Repository != "" {
-		checksArgv = append(checksArgv, "--repo", spec.Repository)
-	}
-	checksArgv = append(checksArgv, "--json", "bucket,name,state", "--jq", `.[] | "\(.bucket) \(.name) \(.state)"`)
+	staleHead := perr == nil && pr.HeadSHA != "" && headSHA != "" && !shaPrefixMatches(pr.HeadSHA, headSHA)
 
-	out, err := g.run(ctx, checksArgv...)
-	switch {
-	case err == nil:
-		ev.CIStatus, ev.Checks = parseChecks(out)
-		staleHead := perr == nil && pr.HeadSHA != "" && headSHA != "" && !shaPrefixMatches(pr.HeadSHA, headSHA)
-		if staleHead {
-			if ev.CIStatus == "passed" {
-				ev.CIStatus = "pending"
-			}
-			for k, st := range ev.Checks {
-				if st == "passed" {
-					ev.Checks[k] = "pending"
+	if checkRef != "" {
+		runs, runErr := g.SCM.ListCommitCheckRuns(ctx, spec.Repository, checkRef)
+		statuses, statusErr := g.SCM.GetCommitStatus(ctx, spec.Repository, checkRef)
+		switch {
+		case runErr == nil || statusErr == nil:
+			ev.CIStatus, ev.Checks = aggregateGitHubChecks(runs, statuses)
+			if staleHead {
+				if ev.CIStatus == "passed" {
+					ev.CIStatus = "pending"
+				}
+				for k, st := range ev.Checks {
+					if st == "passed" {
+						ev.Checks[k] = "pending"
+					}
 				}
 			}
+			if len(g.RequiredChecks) > 0 {
+				ev.CIStatus = applyRequiredChecks(ev.CIStatus, ev.Checks, g.RequiredChecks)
+			}
+			if !staleHead && devVMProofPassed(ev) {
+				ev.LiveProofPassed = true
+			}
+		case g.RequireCI || spec.RequireCI:
+			return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%v; status=%v", ErrEvidenceUnavailable, checkRef, runErr, statusErr)
 		}
-		if len(g.RequiredChecks) > 0 {
-			ev.CIStatus = applyRequiredChecks(ev.CIStatus, ev.Checks, g.RequiredChecks)
-		}
-		if !staleHead && devVMProofPassed(ev) {
-			ev.LiveProofPassed = true
-		}
-	case g.RequireCI:
-		return ev, fmt.Errorf("%w: CI checks for %s: %v", ErrEvidenceUnavailable, headSHA, err)
+	} else if g.RequireCI || spec.RequireCI {
+		return ev, fmt.Errorf("%w: head SHA is required to read CI checks", ErrEvidenceUnavailable)
 	}
-	// Criteria review and click proofs are the reviewer's verdicts on the
-	// head, committed beside the story: "sortie:criteria passed <sha>" and
-	// "sortie:click-proofs passed <sha>".
-	ev.CriteriaPassed, ev.CriteriaSummary = g.verdict(ctx, spec, "criteria", headSHA)
-	if spec.ReviewMode == "ui" && g.verdictPassed(ctx, spec, "click-proofs", headSHA) {
-		ev.ClickProofsHead = headSHA
+
+	ev.CriteriaPassed, ev.CriteriaSummary = g.evaluateVerdict(ctx, ws, spec, "criteria", headSHA, ev.Checks, staleHead)
+	if spec.ReviewMode == "ui" {
+		if passed, _ := g.evaluateVerdict(ctx, ws, spec, "click-proofs", headSHA, ev.Checks, staleHead); passed {
+			ev.ClickProofsHead = headSHA
+		}
 	}
 	if spec.ReviewMode == "human" && g.HumanApproval != nil {
 		approved, aerr := g.HumanApproval(ctx, ws, spec)
@@ -122,28 +149,6 @@ func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext,
 	return ev, nil
 }
 
-func (g *CIGate) run(ctx context.Context, argv ...string) (string, error) {
-	if g.Run != nil {
-		return g.Run(ctx, argv...)
-	}
-	ctx, cancel := context.WithTimeout(ctx, g.timeout())
-	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- the gate's command is fixed to gh or git with validated flags
-	var out, errOut strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, &errOut
-	if err := cmd.Run(); err != nil {
-		// `gh pr checks` exits with status 8 while still emitting check rows when
-		// one or more checks are pending.
-		if argv[0] == "gh" && len(argv) >= 3 && argv[1] == "pr" && argv[2] == "checks" {
-			if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee != nil && ee.ExitCode() == 8 && strings.TrimSpace(out.String()) != "" {
-				return out.String(), nil
-			}
-		}
-		return "", fmt.Errorf("%s: %w: %s", argv[0], err, strings.TrimSpace(errOut.String()))
-	}
-	return out.String(), nil
-}
-
 func (g *CIGate) timeout() time.Duration {
 	if g.Timeout <= 0 {
 		return 2 * time.Minute
@@ -151,33 +156,63 @@ func (g *CIGate) timeout() time.Duration {
 	return g.Timeout
 }
 
-func (g *CIGate) verdictPassed(ctx context.Context, spec StorySpec, kind, headSHA string) bool {
-	passed, _ := g.verdict(ctx, spec, kind, headSHA)
-	return passed
+func (g *CIGate) evaluateVerdict(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, kind, headSHA string, checks map[string]string, staleHead bool) (bool, string) {
+	if g.VerdictSource != nil {
+		if passed, summary, ok := g.VerdictSource(ctx, ws, spec, kind, headSHA); ok {
+			return passed, summary
+		}
+	}
+	if !staleHead && len(checks) > 0 {
+		if passed, name, found := checkRunVerdict(checks, kind); found {
+			if passed {
+				return true, fmt.Sprintf("check %q passed on %s", name, headSHA)
+			}
+			return false, fmt.Sprintf("check %q did not pass on %s", name, headSHA)
+		}
+	}
+	if g.RepoDir != "" {
+		return g.gitNoteVerdict(ctx, spec, kind, headSHA)
+	}
+	return false, fmt.Sprintf("no %s verdict recorded for %s", kind, headSHA)
 }
 
-// verdict reports whether the story's review note of kind records a pass on
-// headSHA, and the note it read.
-func (g *CIGate) verdict(ctx context.Context, spec StorySpec, kind, headSHA string) (bool, string) {
+func checkRunVerdict(checks map[string]string, kind string) (passed bool, matchedName string, found bool) {
+	var candidates []string
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "criteria":
+		candidates = []string{"ao/criteria", "criteria-review", "criteria"}
+	case "click-proofs":
+		candidates = []string{"ao/click-proofs", "ui-click-proofs", "click-proofs"}
+	default:
+		candidates = []string{"ao/" + strings.ToLower(strings.TrimSpace(kind))}
+	}
+	for _, name := range candidates {
+		if st, ok := lookupCheckStatus(checks, name); ok {
+			return st == "passed", name, true
+		}
+	}
+	return false, "", false
+}
+
+// gitNoteVerdict inspects neutral ao-<kind> git notes inside RepoDir.
+func (g *CIGate) gitNoteVerdict(ctx context.Context, spec StorySpec, kind, headSHA string) (bool, string) {
 	if !validStoryID(spec.StoryID) {
 		return false, "the story id cannot name a note"
 	}
-	argv := []string{"git"}
-	if g.RepoDir != "" {
-		if g.Run == nil {
-			argv = append(argv, hostGitArgs(g.RepoDir)...)
-		} else {
-			argv = append(argv, "-C", g.RepoDir)
-		}
-	} else if g.Run == nil {
-		argv = append(argv, hostGitArgs("")...)
+	gitBin := g.Git
+	if gitBin == "" {
+		gitBin = "git"
 	}
-	argv = append(argv, "notes", "show", "--ref", "sortie-"+kind, spec.StoryID)
-	out, err := g.run(ctx, argv...)
-	if err != nil {
-		return false, fmt.Sprintf("no %s note for %s: %v", kind, spec.StoryID, err)
+	cctx, cancel := context.WithTimeout(ctx, g.timeout())
+	defer cancel()
+	args := append(hostGitArgs(g.RepoDir), "notes", "--ref", "ao-"+kind, "show", spec.StoryID)
+	cmd := exec.CommandContext(cctx, gitBin, args...) // #nosec G204 -- fixed neutral git notes command with validated story ID
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		return false, fmt.Sprintf("no ao-%s note for %s: %v", kind, spec.StoryID, strings.TrimSpace(errOut.String()))
 	}
-	return parseReviewVerdict(kind, out, headSHA), strings.TrimSpace(out)
+	return parseReviewVerdict(kind, out.String(), headSHA), strings.TrimSpace(out.String())
 }
 
 func parseReviewVerdict(kind, out, headSHA string) bool {
@@ -185,7 +220,7 @@ func parseReviewVerdict(kind, out, headSHA string) bool {
 	if !validCommitRef(head) {
 		return false
 	}
-	wantPrefix := "sortie:" + strings.ToLower(kind)
+	wantPrefix := "ao:" + strings.ToLower(kind)
 	for line := range strings.SplitSeq(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
@@ -210,82 +245,61 @@ func shaPrefixMatches(full, prefix string) bool {
 	return strings.HasPrefix(b, a)
 }
 
-// pullRequest reads the pull request the story's branch heads.
-func (g *CIGate) pullRequest(ctx context.Context, spec StorySpec) (PullRequest, error) {
-	argv := []string{"gh", "pr", "view"}
-	if spec.Branch != "" {
-		argv = append(argv, spec.Branch)
+func mapCheckRunOutcome(status, conclusion string) string {
+	st := strings.ToLower(strings.TrimSpace(status))
+	if st != "completed" {
+		return "pending"
 	}
-	if spec.Repository != "" {
-		argv = append(argv, "--repo", spec.Repository)
+	switch strings.ToLower(strings.TrimSpace(conclusion)) {
+	case "success":
+		return "passed"
+	case "failure", "cancelled", "canceled", "timed_out", "action_required":
+		return "failed"
+	default:
+		// skipped, neutral, stale, empty, or unknown stay pending fail-closed.
+		return "pending"
 	}
-	argv = append(argv, "--json", "number,url,headRefOid")
-	out, err := g.run(ctx, argv...)
-	if err != nil {
-		return PullRequest{}, err
-	}
-	return parsePRView(out)
 }
 
-// parsePRView reads `gh pr view --json number,url,headRefOid`.
-func parsePRView(out string) (PullRequest, error) {
-	var v struct {
-		Number     int    `json:"number"`
-		URL        string `json:"url"`
-		HeadRefOid string `json:"headRefOid"`
+func mapCommitStatusOutcome(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "success":
+		return "passed"
+	case "failure", "error":
+		return "failed"
+	default:
+		return "pending"
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &v); err != nil {
-		return PullRequest{}, fmt.Errorf("engineering: decode the pull request: %w", err)
-	}
-	return PullRequest{Number: v.Number, URL: v.URL, HeadSHA: v.HeadRefOid}, nil
 }
 
-// checkStatus maps the checks' buckets to passed, failed or pending: any
-// failure fails the gate, any pending/unknown or empty result holds it.
-func checkStatus(out string) string {
-	status, _ := parseChecks(out)
-	return status
-}
-
-// parseChecks parses `gh pr checks --json bucket,name,state` lines formatted as
-// "<bucket> <name...> <state>" into the aggregate status and per-check map.
-// Duplicate check names collapse fail-closed (failed > pending > passed).
-func parseChecks(out string) (string, map[string]string) {
+// aggregateGitHubChecks merges GitHub Check Runs and Commit Statuses into an
+// aggregate status ("passed", "failed", "pending") and normalized per-check
+// outcome map. Duplicate names collapse fail-closed (failed > pending > passed).
+func aggregateGitHubChecks(runs []CheckRun, statuses []CommitStatus) (string, map[string]string) {
 	seen := 0
 	anyFailed := false
 	anyPending := false
 	checks := make(map[string]string)
-	for line := range strings.SplitSeq(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
+
+	record := func(rawName, outcome string) {
 		seen++
-		var rowStatus string
-		switch strings.ToLower(fields[0]) {
-		case "fail", "cancel", "cancelled", "canceled", "action_required", "timed_out", "error":
-			rowStatus = "failed"
+		switch outcome {
+		case "failed":
 			anyFailed = true
-		case "pass":
-			rowStatus = "passed"
-		case "pending", "in_progress", "queued", "waiting", "skipped", "skipping":
-			rowStatus = "pending"
+		case "pending":
 			anyPending = true
-		default:
-			rowStatus = "pending"
-			anyPending = true
-		}
-		var rawName string
-		switch {
-		case len(fields) >= 3:
-			rawName = strings.Join(fields[1:len(fields)-1], " ")
-		case len(fields) == 2:
-			rawName = fields[1]
 		}
 		name := strings.ToLower(strings.TrimSpace(rawName))
 		if name != "" {
-			checks[name] = mergeCheckOutcome(checks[name], rowStatus)
+			checks[name] = mergeCheckOutcome(checks[name], outcome)
 		}
+	}
+
+	for _, run := range runs {
+		record(run.Name, mapCheckRunOutcome(run.Status, run.Conclusion))
+	}
+	for _, st := range statuses {
+		record(st.Context, mapCommitStatusOutcome(st.State))
 	}
 	if len(checks) == 0 {
 		checks = nil
@@ -359,27 +373,72 @@ func applyRequiredChecks(current string, checks map[string]string, required []st
 	return status
 }
 
-// ReviewNote is the note a reviewer commits for a story: a line naming the
-// kind, the verdict and the head it judged.
+// ReviewNote formats a neutral review verdict line naming the kind, verdict,
+// and commit SHA it judged.
 func ReviewNote(kind, verdict, sha string) string {
-	return fmt.Sprintf("sortie:%s %s %s", kind, verdict, sha)
+	return fmt.Sprintf("ao:%s %s %s", kind, verdict, sha)
 }
 
 // ---- GitHub SCM -----------------------------------------------------------
 
+// EgressGitHubConfig configures an egress-routed GitHubSCM that sends Git and
+// REST API traffic through cp-egress -> nono with zero host-local GitHub token
+// files on the worker.
+type EgressGitHubConfig struct {
+	// EgressProxyURL is the cp-egress CONNECT proxy URL (http:// or https://).
+	EgressProxyURL string
+	// EgressTLS is the optional client TLS config (e.g. Pomerium mTLS) used
+	// solely when dialing EgressProxyURL; it is never shared with GitHub TLS.
+	EgressTLS *tls.Config
+	// TokenFile optionally points to a worker/attempt bearer token sent in
+	// Proxy-Authorization on CONNECT to cp-egress.
+	TokenFile string
+	// BearerToken optionally supplies a static proxy bearer token (for tests).
+	BearerToken string
+	// TokenFunc optionally resolves a dynamic proxy bearer token per CONNECT.
+	TokenFunc func(ctx context.Context) (string, error)
+	// WorkspaceRoot restricts spec.RemoteDir to directories inside the worker's
+	// managed workspace root.
+	WorkspaceRoot string
+	// API optionally overrides https://api.github.com (for tests).
+	API string
+	// HTTP optionally overrides the HTTP client directly (for tests).
+	HTTP *http.Client
+	// Timeout bounds one REST API call. Default: 30 seconds.
+	Timeout time.Duration
+}
+
 // GitHubSCM is the SCMClient over the GitHub REST API: it pushes the story's
-// branch, opens or updates its pull request, and merges it when the adapter's
-// rules allow. The token is the worker host's GitHub credential, read from a
-// file at each call: it never enters a machine and is never logged.
+// branch, opens or updates its pull request, queries Check Runs / Commit
+// Statuses, and merges verified PRs.
+//
+// In production Hatchet mode (EgressRouted == true), GitHubSCM holds zero
+// host-local GitHub credentials: requests flow through cp-egress -> nono where
+// scoped GitHub App installation tokens are injected outside the worker.
 type GitHubSCM struct {
-	// TokenFile holds the worker host's GitHub token.
+	// EgressRouted routes REST and git traffic through cp-egress -> nono so
+	// no host-local GitHub token file is required or sent to GitHub.
+	EgressRouted bool
+	// EgressProxyURL is the cp-egress HTTP(S) CONNECT proxy URL.
+	EgressProxyURL string
+	// EgressTLS is the TLS config used exclusively when dialing EgressProxyURL.
+	EgressTLS *tls.Config
+	// EgressTokenFile / EgressBearerToken / EgressTokenFunc supply the proxy
+	// bearer token for Proxy-Authorization on CONNECT to cp-egress.
+	EgressTokenFile   string
+	EgressBearerToken string
+	EgressTokenFunc   func(ctx context.Context) (string, error)
+
+	// TokenFile optionally holds an explicit GitHub token file (legacy/test mode
+	// only; unused when EgressRouted is true).
 	TokenFile string
 	// WorkspaceRoot optionally restricts spec.RemoteDir to directories inside
 	// the worker's managed workspace root.
 	WorkspaceRoot string
 	// API is the REST API root. Default: https://api.github.com.
 	API string
-	// HTTP is the HTTP client used for REST calls (never a Pomerium mTLS client).
+	// HTTP is the HTTP client used for REST calls (never carries Pomerium mTLS
+	// directly to GitHub).
 	HTTP *http.Client
 	// Git is the git command. Default: git on PATH.
 	Git string
@@ -390,9 +449,52 @@ type GitHubSCM struct {
 	Timeout time.Duration
 }
 
-// NewGitHubSCM returns the GitHub SCM for a host token file.
+// NewGitHubSCM returns a GitHubSCM authenticated by an explicit token file
+// (retained for unit tests; production Hatchet runtimes use NewEgressGitHubSCM).
 func NewGitHubSCM(tokenFile string, client *http.Client) *GitHubSCM {
 	return &GitHubSCM{TokenFile: tokenFile, HTTP: client}
+}
+
+// NewEgressGitHubSCM returns a zero-host-GitHub-credential GitHubSCM routed
+// through cp-egress -> nono.
+func NewEgressGitHubSCM(cfg EgressGitHubConfig) (*GitHubSCM, error) {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	scm := &GitHubSCM{
+		EgressRouted:      true,
+		EgressProxyURL:    strings.TrimSpace(cfg.EgressProxyURL),
+		EgressTLS:         cfg.EgressTLS,
+		EgressTokenFile:   strings.TrimSpace(cfg.TokenFile),
+		EgressBearerToken: strings.TrimSpace(cfg.BearerToken),
+		EgressTokenFunc:   cfg.TokenFunc,
+		WorkspaceRoot:     cfg.WorkspaceRoot,
+		API:               strings.TrimSpace(cfg.API),
+		HTTP:              cfg.HTTP,
+		Timeout:           timeout,
+	}
+	if scm.EgressProxyURL != "" {
+		u, err := url.Parse(scm.EgressProxyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("engineering: invalid egress_proxy_url %q", cfg.EgressProxyURL)
+		}
+		if scm.HTTP == nil {
+			scm.HTTP = &http.Client{
+				Timeout: timeout,
+				Transport: &http.Transport{
+					Proxy:                 nil,
+					DialContext:           scm.dialViaEgressProxy,
+					TLSHandshakeTimeout:   10 * time.Second,
+					IdleConnTimeout:       90 * time.Second,
+					ResponseHeaderTimeout: timeout,
+				},
+			}
+		}
+	} else if scm.HTTP == nil {
+		scm.HTTP = &http.Client{Timeout: timeout}
+	}
+	return scm, nil
 }
 
 var (
@@ -448,11 +550,74 @@ func (g *GitHubSCM) EnsurePullRequest(ctx context.Context, spec StorySpec, headS
 
 var errNoPullRequest = errors.New("engineering: no pull request heads the branch")
 
-func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
-	tok, err := g.token()
-	if err != nil {
-		return err
+// FindPullRequest returns the open pull request whose head is spec.Branch.
+func (g *GitHubSCM) FindPullRequest(ctx context.Context, spec StorySpec) (PullRequest, error) {
+	if g == nil {
+		return PullRequest{}, errors.New("engineering: no SCM client is configured")
 	}
+	if !validRepository(spec.Repository) {
+		return PullRequest{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
+	}
+	if !validBranchName(spec.Branch) {
+		return PullRequest{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
+	}
+	return g.findPullRequest(ctx, spec)
+}
+
+// ListCommitCheckRuns fetches paginated GitHub Check Runs for ref on repo.
+func (g *GitHubSCM) ListCommitCheckRuns(ctx context.Context, repo, ref string) ([]CheckRun, error) {
+	if g == nil {
+		return nil, errors.New("engineering: no SCM client is configured")
+	}
+	if !validRepository(repo) {
+		return nil, fmt.Errorf("engineering: %q is not an owner/repository", repo)
+	}
+	if !validGitDiffRef(ref) {
+		return nil, fmt.Errorf("engineering: invalid commit ref %q", ref)
+	}
+	const perPage = 100
+	const maxPages = 10
+	var all []CheckRun
+	for page := 1; page <= maxPages; page++ {
+		var resp struct {
+			TotalCount int        `json:"total_count"`
+			CheckRuns  []CheckRun `json:"check_runs"`
+		}
+		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=%d&page=%d", repo, url.PathEscape(ref), perPage, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &resp); err != nil {
+			return nil, err
+		}
+		all = append(all, resp.CheckRuns...)
+		if len(resp.CheckRuns) < perPage || (resp.TotalCount > 0 && len(all) >= resp.TotalCount) {
+			break
+		}
+	}
+	return all, nil
+}
+
+// GetCommitStatus fetches combined GitHub Commit Status contexts for ref on repo.
+func (g *GitHubSCM) GetCommitStatus(ctx context.Context, repo, ref string) ([]CommitStatus, error) {
+	if g == nil {
+		return nil, errors.New("engineering: no SCM client is configured")
+	}
+	if !validRepository(repo) {
+		return nil, fmt.Errorf("engineering: %q is not an owner/repository", repo)
+	}
+	if !validGitDiffRef(ref) {
+		return nil, fmt.Errorf("engineering: invalid commit ref %q", ref)
+	}
+	var resp struct {
+		State    string         `json:"state"`
+		Statuses []CommitStatus `json:"statuses"`
+	}
+	path := fmt.Sprintf("/repos/%s/commits/%s/status", repo, url.PathEscape(ref))
+	if err := g.call(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Statuses, nil
+}
+
+func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
 	remoteDir := spec.RemoteDir
 	if g.WorkspaceRoot != "" {
 		confined, err := confineDir(g.WorkspaceRoot, remoteDir)
@@ -467,26 +632,44 @@ func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
 	remote := g.remote(spec.Repository)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	git := g.Git
-	if git == "" {
-		git = "git"
+	gitBin := g.Git
+	if gitBin == "" {
+		gitBin = "git"
 	}
 	args := append(hostGitArgs(remoteDir), "push", "--quiet", "--no-verify", "--", remote, "refs/heads/"+spec.Branch+":refs/heads/"+spec.Branch)
-	cmd := exec.CommandContext(ctx, git, args...) // #nosec G204 -- validated remote and host git flags
-	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+	cmd := exec.CommandContext(ctx, gitBin, args...) // #nosec G204 -- validated remote and host git flags
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if headerKey, ok := gitExtraHeaderKey(remote); ok {
-		env = append(env,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0="+headerKey,
-			"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
-		)
+	var secretsToRedact []string
+
+	if g.EgressRouted {
+		if g.EgressProxyURL != "" {
+			localProxyURL, stopProxy, err := g.startLocalEgressForwarder(ctx)
+			if err != nil {
+				return fmt.Errorf("engineering: start egress proxy for git push: %w", err)
+			}
+			defer stopProxy()
+			env = append(env, "HTTPS_PROXY="+localProxyURL, "HTTP_PROXY="+localProxyURL, "https_proxy="+localProxyURL, "http_proxy="+localProxyURL)
+		}
+	} else {
+		tok, err := g.token()
+		if err != nil {
+			return err
+		}
+		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+		secretsToRedact = append(secretsToRedact, tok, basic)
+		if headerKey, ok := gitExtraHeaderKey(remote); ok {
+			env = append(env,
+				"GIT_CONFIG_COUNT=1",
+				"GIT_CONFIG_KEY_0="+headerKey,
+				"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
+			)
+		}
 	}
 	cmd.Env = env
 	var errOut strings.Builder
 	cmd.Stderr = &errOut
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("engineering: push %s: %w: %s", spec.Branch, err, redactSecret(strings.TrimSpace(errOut.String()), tok, basic))
+		return fmt.Errorf("engineering: push %s: %w: %s", spec.Branch, err, redactSecret(strings.TrimSpace(errOut.String()), secretsToRedact...))
 	}
 	return nil
 }
@@ -506,8 +689,6 @@ func (g *GitHubSCM) remote(repository string) string {
 	return "https://github.com/" + repository + ".git"
 }
 
-// findPullRequest returns the open pull request whose head is the story's
-// branch.
 func (g *GitHubSCM) findPullRequest(ctx context.Context, spec StorySpec) (PullRequest, error) {
 	var prs []struct {
 		Number  int    `json:"number"`
@@ -616,11 +797,14 @@ func (g *GitHubSCM) call(ctx context.Context, method, path string, body, out any
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	tok, err := g.token()
-	if err != nil {
-		return err
+	var tok string
+	if !g.EgressRouted {
+		tok, err = g.token()
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	req.Header.Set("Authorization", "Bearer "+tok)
 	client := g.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
@@ -654,10 +838,160 @@ func (g *GitHubSCM) token() (string, error) {
 		return "", fmt.Errorf("engineering: read the github token: %w", err)
 	}
 	tok := strings.TrimSpace(string(b))
+	clear(b)
 	if tok == "" {
 		return "", errors.New("engineering: the github token file is empty")
 	}
 	return tok, nil
+}
+
+func (g *GitHubSCM) egressToken(ctx context.Context) (string, error) {
+	if g.EgressTokenFunc != nil {
+		tok, err := g.EgressTokenFunc(ctx)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(tok), nil
+	}
+	if g.EgressTokenFile != "" {
+		b, err := os.ReadFile(g.EgressTokenFile) // #nosec G304 -- operator-configured egress bearer token file
+		if err != nil {
+			return "", fmt.Errorf("engineering: read egress token: %w", err)
+		}
+		tok := strings.TrimSpace(string(b))
+		clear(b)
+		return tok, nil
+	}
+	return strings.TrimSpace(g.EgressBearerToken), nil
+}
+
+// dialViaEgressProxy establishes an HTTP/1.1 CONNECT tunnel through
+// g.EgressProxyURL (using g.EgressTLS only on the outer proxy hop so Pomerium
+// mTLS credentials never leak onto the inner GitHub TLS connection).
+func (g *GitHubSCM) dialViaEgressProxy(ctx context.Context, _, targetAddr string) (net.Conn, error) {
+	proxyURL, err := url.Parse(g.EgressProxyURL)
+	if err != nil || proxyURL.Host == "" {
+		return nil, fmt.Errorf("engineering: invalid egress proxy URL %q", g.EgressProxyURL)
+	}
+	proxyAddr := proxyURL.Host
+	if _, _, splitErr := net.SplitHostPort(proxyAddr); splitErr != nil {
+		if proxyURL.Scheme == "https" {
+			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "443")
+		} else {
+			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "80")
+		}
+	}
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, fmt.Errorf("engineering: dial egress proxy %s: %w", proxyAddr, err)
+	}
+	if proxyURL.Scheme == "https" {
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if g.EgressTLS != nil {
+			tlsCfg = g.EgressTLS.Clone()
+		}
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = proxyURL.Hostname()
+		}
+		tlsCfg.NextProtos = []string{"http/1.1"}
+		tc := tls.Client(conn, tlsCfg)
+		if err := tc.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("engineering: egress proxy TLS handshake: %w", err)
+		}
+		conn = tc
+	}
+	req := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: targetAddr},
+		Host:   targetAddr,
+		Header: http.Header{},
+	}
+	if tok, err := g.egressToken(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	} else if tok != "" {
+		req.Header.Set("Proxy-Authorization", "Bearer "+tok)
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if err := req.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("engineering: write egress CONNECT: %w", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("engineering: read egress CONNECT response: %w", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		_ = conn.Close()
+		return nil, fmt.Errorf("engineering: egress CONNECT %s refused: HTTP %d: %s", targetAddr, resp.StatusCode, redactSecret(strings.TrimSpace(string(body))))
+	}
+	return &egressBufferedConn{Conn: conn, r: br}, nil
+}
+
+type egressBufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *egressBufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// startLocalEgressForwarder starts an ephemeral loopback proxy used solely by a
+// single `git push` invocation so git routes through cp-egress without putting
+// bearer tokens in git CLI arguments or environment variables.
+func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func(), error) {
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 15 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+				return
+			}
+			up, derr := g.dialViaEgressProxy(r.Context(), "tcp", r.Host)
+			if derr != nil {
+				http.Error(w, derr.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				_ = up.Close()
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			client, crw, herr := hj.Hijack()
+			if herr != nil {
+				_ = up.Close()
+				return
+			}
+			_, _ = crw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+			_ = crw.Flush()
+			done := make(chan struct{}, 2)
+			go func() { _, _ = io.Copy(up, crw); done <- struct{}{} }()
+			go func() { _, _ = io.Copy(client, up); done <- struct{}{} }()
+			<-done
+			_ = up.Close()
+			_ = client.Close()
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	stop := func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}
+	return "http://" + ln.Addr().String(), stop, nil
 }
 
 // redactSecret removes explicit secrets, bearer/basic auth headers, GitHub
