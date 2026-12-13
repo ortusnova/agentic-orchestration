@@ -195,7 +195,7 @@
               <td class="n">{stories.total ? `${home.story_progress === "unknown" ? "?" : stories.done} / ${stories.total}` : "—"}{#if nb > 0}<small class="nb-detail" data-needs-breakdown={nb} title={m.needs_breakdown?.join(", ")}>{nb} needs breakdown</small>{/if}{#if stories.total && home.story_progress === "last_known"}<small>last known</small>{/if}</td>
               <td class="n">{m.progress.agent_tasks.total ? `${m.progress.agent_tasks.done} / ${m.progress.agent_tasks.total}` : "—"}</td>
               <td class="n">{m.progress.person_tasks.total ? `${m.progress.person_tasks.done} / ${m.progress.person_tasks.total}` : "—"}{#if m.progress.person_tasks.total}<small>{`${m.progress.metal_tasks.total} metal · ${m.progress.operator_tasks.total} operator`}</small>{/if}</td>
-              <td>{#if done}<span class="st done">done</span>{:else if m.next}<span class="st next">next</span>{:else}<span class="st">ahead</span>{/if}{#if nb > 0}<span class="st nb" data-milestone-needs-breakdown={m.id}>{nb} needs breakdown</span>{/if}{#if m.goal}<span class="st goal">goal</span>{/if}</td>
+              <td>{#if done}<span class="st done">done</span>{:else if m.next}<span class="st next">next</span>{:else}<span class="st">ahead</span>{/if}{#if nb > 0 && !done}<span class="st nb" data-milestone-needs-breakdown={m.id}>{nb} needs breakdown</span>{/if}{#if m.goal}<span class="st goal">goal</span>{/if}</td>
             </tr>
           {/each}
         </tbody>

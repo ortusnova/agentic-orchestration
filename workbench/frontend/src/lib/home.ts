@@ -22,6 +22,8 @@ export interface HomeMilestone {
   goal: boolean;
   next: boolean;
   done: boolean;
+  /** Explicitly declared `done: true` in openspec/milestones.yaml. */
+  declared_done?: boolean;
   implicit: boolean;
   depends_on: string[];
   gate: string | null;
@@ -425,8 +427,9 @@ export function needsBreakdownCount(m: HomeMilestone): number {
   return Math.max(m.needs_breakdown_count ?? 0, m.needs_breakdown?.length ?? 0, m.progress.needs_breakdown?.total ?? 0);
 }
 
-/** A milestone is never done while active changes still need breakdown. */
+/** A milestone is never done while active changes still need breakdown, unless explicitly declared done in milestones.yaml. */
 export function milestoneDone(m: HomeMilestone): boolean {
+  if (m.declared_done) return true;
   return m.done && needsBreakdownCount(m) === 0;
 }
 

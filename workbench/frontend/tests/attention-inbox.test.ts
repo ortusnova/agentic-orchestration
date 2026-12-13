@@ -293,6 +293,33 @@ describe("Scenario: Milestone table reflects needs_breakdown alongside delivered
     expect(row.querySelector(".st.done")).toBeNull();
     expect(text("h1")).not.toContain("the goal is reached");
   });
+
+  it("honors explicit declared_done=true even if legacy needs_breakdown changes remain", async () => {
+    const declaredDone = milestone("m1", "M1: vm-complete", {
+      short: "M1",
+      goal: false,
+      next: false,
+      done: true,
+      declared_done: true,
+      needs_breakdown: ["remote-mgmt-access"],
+      needs_breakdown_count: 1,
+      progress: {
+        stories: { done: 29, total: 32 },
+        agent_tasks: { done: 123, total: 133 },
+        person_tasks: { done: 1, total: 1 },
+        metal_tasks: { done: 0, total: 0 },
+        operator_tasks: { done: 1, total: 1 },
+        needs_breakdown: { done: 0, total: 1 },
+      },
+    });
+    expect(milestoneDone(declaredDone)).toBe(true);
+
+    await render(makeDoc(baseHome({ milestones: [declaredDone] })));
+    const row = $("[data-milestone-row='m1']")!;
+    expect(row.querySelector(".st.done")?.textContent).toBe("done");
+    expect(row.querySelector("[data-milestone-needs-breakdown='m1']")).toBeNull();
+    expect(text("[data-milestone='m1'] .cnt")).toBe("done");
+  });
 });
 
 describe("CNPG-backed automatic deliveries with PR and commit attribution", () => {
