@@ -958,6 +958,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
 		DeployEnv:               "prod",
+		RequireStatusAuth:       true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1058,9 +1059,17 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		t.Fatalf("/healthz = %d %s", hzResp.StatusCode, hzBody)
 	}
 
-	stResp, err := http.Get(gwSrv.URL + PathACPStatus)
+	stReq, err := http.NewRequest(http.MethodGet, gwSrv.URL+PathACPStatus, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	stResp, err := http.DefaultClient.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/acp/status status = %d, want 200", stResp.StatusCode)
 	}
 	var status StatusResponse
 	if err := json.NewDecoder(stResp.Body).Decode(&status); err != nil {
