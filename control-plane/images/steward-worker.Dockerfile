@@ -26,7 +26,7 @@ RUN if [ -x /staged/worker-daemon ]; then \
       cd worker-daemon && go build -ldflags "-s -w -X main.version=${REVISION}" -o /out/worker-daemon ./cmd/worker-daemon; \
     fi
 
-FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="steward-worker" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \

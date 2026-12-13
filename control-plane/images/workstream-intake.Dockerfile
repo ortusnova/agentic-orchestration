@@ -17,7 +17,7 @@ RUN mkdir -p /out && if [ -x /staged/workstream-intake ] && [ -x /staged/cp-prob
       cd control-plane && go build -ldflags "-s -w" -o /out/ ./cmd/workstream-intake ./cmd/cp-probe; \
     fi
 
-FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="workstream-intake" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
