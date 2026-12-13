@@ -531,3 +531,25 @@ func TestBackendDefaultsAndK8sSandboxConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestHatchetExtraLabelsRejectsPackAndBaselinePrefixes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		doc   string
+		field string
+	}{
+		"pack prefix": {
+			doc:   `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/tok","extra_labels":{"pack_homelab_smolmachine":"true"}}}`,
+			field: "hatchet.extra_labels.pack_homelab_smolmachine",
+		},
+		"baseline prefix": {
+			doc:   `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/tok","extra_labels":{"baseline_ci_master":"fake"}}}`,
+			field: "hatchet.extra_labels.baseline_ci_master",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.doc)); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("Parse err = %v, want error naming %s", err, tc.field)
+			}
+		})
+	}
+}

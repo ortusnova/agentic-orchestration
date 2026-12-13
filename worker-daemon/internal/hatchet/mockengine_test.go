@@ -56,6 +56,7 @@ type engine struct {
 
 	mu         sync.Mutex
 	registered []*dispatcher.WorkerRegisterRequest
+	upserted   []*dispatcher.UpsertWorkerLabelsRequest
 	clientSANs []string
 	tokens     []string
 	workerIDs  []string
@@ -71,6 +72,8 @@ type engine struct {
 	listenCalls int
 	// noListenV2 makes ListenV2 unimplemented, so the worker falls back.
 	noListenV2 bool
+	// noUpsertLabels makes UpsertWorkerLabels return Unimplemented.
+	noUpsertLabels bool
 	// rejectNextBeat makes the next Heartbeat return FailedPrecondition once.
 	rejectNextBeat bool
 	listenOnceSync sync.Once
@@ -217,8 +220,29 @@ func (e *engine) RestoreEvictedTask(context.Context, *dispatcher.RestoreEvictedT
 	return nil, status.Error(codes.Unimplemented, "RestoreEvictedTask is not served")
 }
 
-func (e *engine) UpsertWorkerLabels(context.Context, *dispatcher.UpsertWorkerLabelsRequest) (*dispatcher.UpsertWorkerLabelsResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "UpsertWorkerLabels is not served")
+func (e *engine) UpsertWorkerLabels(ctx context.Context, req *dispatcher.UpsertWorkerLabelsRequest) (*dispatcher.UpsertWorkerLabelsResponse, error) {
+	if e.noUpsertLabels {
+		return nil, status.Error(codes.Unimplemented, "UpsertWorkerLabels is not served")
+	}
+	if err := e.authenticate(ctx); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	e.upserted = append(e.upserted, req)
+	e.mu.Unlock()
+	return &dispatcher.UpsertWorkerLabelsResponse{
+		TenantId: e.tenant,
+		WorkerId: req.GetWorkerId(),
+	}, nil
+}
+
+func (e *engine) latestUpsert() *dispatcher.UpsertWorkerLabelsRequest {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.upserted) == 0 {
+		return nil
+	}
+	return e.upserted[len(e.upserted)-1]
 }
 
 func (e *engine) GetVersion(context.Context, *dispatcher.GetVersionRequest) (*dispatcher.GetVersionResponse, error) {

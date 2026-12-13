@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -288,7 +289,8 @@ func TestPlacementConcurrentScenarios(t *testing.T) {
 
 // equal compares two label sets.
 func (l WorkerLabels) equal(o WorkerLabels) bool {
-	return slices.Equal(sortedKeys(l.Extra), sortedKeys(o.Extra)) && l.CPU == o.CPU && l.MemGiB == o.MemGiB &&
+	return slices.Equal(sortedKeys(l.Extra), sortedKeys(o.Extra)) && slices.Equal(l.Packs, o.Packs) &&
+		maps.Equal(l.Baselines, o.Baselines) && l.CPU == o.CPU && l.MemGiB == o.MemGiB &&
 		l.DiskGiB == o.DiskGiB && l.Pressure == o.Pressure && l.PressureGateOpen == o.PressureGateOpen &&
 		l.DeferralReason == o.DeferralReason
 }
