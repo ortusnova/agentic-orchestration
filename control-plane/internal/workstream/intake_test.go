@@ -832,7 +832,7 @@ func TestHTTPHatchetClient_EmitEventGRPC(t *testing.T) {
 	if sawAuth != "Bearer "+secretToken {
 		t.Errorf("Authorization = %q", sawAuth)
 	}
-	if len(sawBody) < 10 || !bytes.Contains(sawBody, []byte("alert.fired")) {
-		t.Errorf("unexpected gRPC request frame len=%d", len(sawBody))
+	if len(sawBody) < 10 || !bytes.Contains(sawBody, []byte("alert.fired")) || !bytes.Contains(sawBody, []byte(`"incident_fingerprint":"fp-grpc-1"`)) || !bytes.Contains(sawBody, []byte(`"event_kind":"alert.fired"`)) {
+		t.Errorf("unexpected gRPC request frame len=%d body=%q", len(sawBody), sawBody)
 	}
 }

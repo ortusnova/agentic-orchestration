@@ -284,6 +284,56 @@ func TestHatchetStepsExecuteTriageAndRepairAlongsideEngineering(t *testing.T) {
 	}
 }
 
+func TestParseSpec_IntakeOpenObserveEnvelope(t *testing.T) {
+	raw := json.RawMessage(`{
+		"event_id": "evt-abc123",
+		"event_kind": "alert.fired",
+		"source": "openobserve",
+		"fingerprint": "fd364336263e100eac78a93b",
+		"incident_fingerprint": "fd364336263e100eac78a93b",
+		"trigger": "alert",
+		"occurred_at": "2026-12-13T07:00:04Z",
+		"correlation": {
+			"alert_name": "homelab-pod-crashloop-oomkilled",
+			"correlation_id": "corr-123",
+			"deploy_env": "prod",
+			"fingerprint": "fd364336263e100eac78a93b"
+		},
+		"payload": {
+			"alert_name": "homelab-pod-crashloop-oomkilled",
+			"severity": "warning",
+			"stream": "default",
+			"summary": "Pod OOMKilled in homelab",
+			"labels": {
+				"alertname": "homelab-pod-crashloop-oomkilled",
+				"k8s_namespace_name": "homelab"
+			}
+		}
+	}`)
+	spec, err := parseSpec(raw)
+	if err != nil {
+		t.Fatalf("parseSpec: %v", err)
+	}
+	if spec.Workflow != WorkflowTriage {
+		t.Fatalf("workflow = %q, want %q", spec.Workflow, WorkflowTriage)
+	}
+	if spec.EventKind != EventAlertFired {
+		t.Fatalf("event_kind = %q, want %q", spec.EventKind, EventAlertFired)
+	}
+	if spec.IncidentFingerprint != "fd364336263e100eac78a93b" {
+		t.Fatalf("incident_fingerprint = %q, want fd364336263e100eac78a93b", spec.IncidentFingerprint)
+	}
+	if spec.Alert == nil {
+		t.Fatal("expected Alert to be populated from intake payload")
+	}
+	if spec.Alert.AlertName != "homelab-pod-crashloop-oomkilled" {
+		t.Fatalf("alert_name = %q, want homelab-pod-crashloop-oomkilled", spec.Alert.AlertName)
+	}
+	if spec.Alert.Namespace != "homelab" {
+		t.Fatalf("namespace = %q, want homelab", spec.Alert.Namespace)
+	}
+}
+
 func toGenericMap(t *testing.T, v any) map[string]any {
 	t.Helper()
 	b, err := json.Marshal(v)
