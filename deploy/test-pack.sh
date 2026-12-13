@@ -128,4 +128,14 @@ rc=0
 PATH=$tools:$base "$KIT/pack/check-tools.sh" > "$tmp/out" 2>&1 || rc=$?
 (( rc == 2 )) && ok "check-tools.sh rejects missing version arguments" || fail "check-tools.sh missing args: rc=$rc $(cat "$tmp/out")"
 
+# install-harness.sh must resolve USER's primary GID via `id -g "$user"` rather
+# than assuming a group named "$user" exists (homelab's builder user on NixOS
+# dev hosts uses primary gid 100 / users, with no `builder` group).
+harness=$KIT/pack/install-harness.sh
+if grep -Fq 'group=$(id -g "$user")' "$harness" && ! grep -Fq -- '-o "$user" -g "$user"' "$harness"; then
+  ok "install-harness.sh resolves primary group via id -g instead of assuming group == user"
+else
+  fail "install-harness.sh must use group=\$(id -g \"\$user\") instead of -o \"\$user\" -g \"\$user\""
+fi
+
 exit $failed
