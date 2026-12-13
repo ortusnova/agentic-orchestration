@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -339,6 +340,10 @@ func NewOTLPHTTPExporter(cfg OTLPHTTPExporterConfig) *OTLPHTTPExporter {
 	if ep == "" {
 		return nil
 	}
+	u, err := url.Parse(ep)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil
+	}
 	svc := strings.TrimSpace(cfg.ServiceName)
 	if svc == "" {
 		svc = "ao-control"
@@ -430,6 +435,7 @@ func (e *OTLPHTTPExporter) EmitSpan(ctx context.Context, span SpanRecord) {
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	//nolint:gosec // G704: OTLP endpoint is server-configured and scheme-validated at startup, never request-controlled.
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return
@@ -441,6 +447,7 @@ func (e *OTLPHTTPExporter) EmitSpan(ctx context.Context, span SpanRecord) {
 	for k, v := range e.headers {
 		req.Header.Set(k, v)
 	}
+	//nolint:gosec // G704: OTLP endpoint is server-configured and scheme-validated at startup, never request-controlled.
 	resp, err := e.client.Do(req)
 	if err != nil {
 		e.logger.Warn("otlp span export failed",
