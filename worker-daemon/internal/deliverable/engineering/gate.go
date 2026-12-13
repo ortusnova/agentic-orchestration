@@ -41,6 +41,9 @@ type CIGate struct {
 	// RequireCI fails the gate when the CI status cannot be read, rather
 	// than letting it pass unread.
 	RequireCI bool
+	// RequiredChecks optionally lists CI check names (for example "warm-vm")
+	// that must be present and passing on headSHA for CIStatus to read "passed".
+	RequiredChecks []string
 }
 
 // ErrEvidenceUnavailable is a gate whose evidence a worker could not read.
@@ -81,11 +84,23 @@ func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext,
 	out, err := g.run(ctx, checksArgv...)
 	switch {
 	case err == nil:
-		ev.CIStatus = checkStatus(out)
-		if perr == nil && pr.HeadSHA != "" && headSHA != "" && !shaPrefixMatches(pr.HeadSHA, headSHA) {
+		ev.CIStatus, ev.Checks = parseChecks(out)
+		staleHead := perr == nil && pr.HeadSHA != "" && headSHA != "" && !shaPrefixMatches(pr.HeadSHA, headSHA)
+		if staleHead {
 			if ev.CIStatus == "passed" {
 				ev.CIStatus = "pending"
 			}
+			for k, st := range ev.Checks {
+				if st == "passed" {
+					ev.Checks[k] = "pending"
+				}
+			}
+		}
+		if len(g.RequiredChecks) > 0 {
+			ev.CIStatus = applyRequiredChecks(ev.CIStatus, ev.Checks, g.RequiredChecks)
+		}
+		if !staleHead && devVMProofPassed(ev) {
+			ev.LiveProofPassed = true
 		}
 	case g.RequireCI:
 		return ev, fmt.Errorf("%w: CI checks for %s: %v", ErrEvidenceUnavailable, headSHA, err)
@@ -228,28 +243,120 @@ func parsePRView(out string) (PullRequest, error) {
 // checkStatus maps the checks' buckets to passed, failed or pending: any
 // failure fails the gate, any pending/unknown or empty result holds it.
 func checkStatus(out string) string {
+	status, _ := parseChecks(out)
+	return status
+}
+
+// parseChecks parses `gh pr checks --json bucket,name,state` lines formatted as
+// "<bucket> <name...> <state>" into the aggregate status and per-check map.
+// Duplicate check names collapse fail-closed (failed > pending > passed).
+func parseChecks(out string) (string, map[string]string) {
 	seen := 0
-	pending := false
+	anyFailed := false
+	anyPending := false
+	checks := make(map[string]string)
 	for line := range strings.SplitSeq(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
 		}
 		seen++
+		var rowStatus string
 		switch strings.ToLower(fields[0]) {
 		case "fail", "cancel", "cancelled", "canceled", "action_required", "timed_out", "error":
-			return "failed"
+			rowStatus = "failed"
+			anyFailed = true
 		case "pass":
+			rowStatus = "passed"
 		case "pending", "in_progress", "queued", "waiting", "skipped", "skipping":
-			pending = true
+			rowStatus = "pending"
+			anyPending = true
 		default:
-			pending = true
+			rowStatus = "pending"
+			anyPending = true
+		}
+		var rawName string
+		switch {
+		case len(fields) >= 3:
+			rawName = strings.Join(fields[1:len(fields)-1], " ")
+		case len(fields) == 2:
+			rawName = fields[1]
+		}
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if name != "" {
+			checks[name] = mergeCheckOutcome(checks[name], rowStatus)
 		}
 	}
-	if seen == 0 || pending {
+	if len(checks) == 0 {
+		checks = nil
+	}
+	switch {
+	case anyFailed:
+		return "failed", checks
+	case seen == 0 || anyPending:
+		return "pending", checks
+	default:
+		return "passed", checks
+	}
+}
+
+func mergeCheckOutcome(existing, next string) string {
+	if existing == "" {
+		return next
+	}
+	if existing == "failed" || next == "failed" {
+		return "failed"
+	}
+	if existing == "pending" || next == "pending" {
 		return "pending"
 	}
 	return "passed"
+}
+
+// lookupCheckStatus resolves a required check name against parsed CI checks,
+// matching either exact check name or workflow-prefixed "<workflow>/<name>" /
+// "<workflow> / <name>" forms fail-closed.
+func lookupCheckStatus(checks map[string]string, required string) (string, bool) {
+	want := strings.ToLower(strings.TrimSpace(required))
+	if want == "" || len(checks) == 0 {
+		return "", false
+	}
+	matched := ""
+	found := false
+	for k, v := range checks {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		if nk == want || strings.HasSuffix(nk, "/"+want) || strings.HasSuffix(nk, " / "+want) {
+			matched = mergeCheckOutcome(matched, strings.ToLower(strings.TrimSpace(v)))
+			found = true
+		}
+	}
+	return matched, found
+}
+
+func applyRequiredChecks(current string, checks map[string]string, required []string) string {
+	status := current
+	for _, req := range required {
+		if strings.TrimSpace(req) == "" {
+			continue
+		}
+		st, ok := lookupCheckStatus(checks, req)
+		if !ok {
+			if status == "passed" {
+				status = "pending"
+			}
+			continue
+		}
+		switch st {
+		case "failed":
+			return "failed"
+		case "passed":
+		default:
+			if status == "passed" {
+				status = "pending"
+			}
+		}
+	}
+	return status
 }
 
 // ReviewNote is the note a reviewer commits for a story: a line naming the

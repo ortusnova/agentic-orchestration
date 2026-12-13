@@ -1194,7 +1194,7 @@ func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullReques
 }
 
 func checkPassed(ev GateEvidence, name string) bool {
-	if ev.Checks != nil && strings.EqualFold(strings.TrimSpace(ev.Checks[name]), "passed") {
+	if st, ok := lookupCheckStatus(ev.Checks, name); ok && st == "passed" {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
@@ -1206,7 +1206,7 @@ func checkPassed(ev GateEvidence, name string) bool {
 		return ev.LintPassed
 	case "criteria", "criteria_review":
 		return ev.CriteriaPassed
-	case "live_proof", "dev_proof", "vm_proof", "dev_vm_proof":
+	case "live_proof", "dev_proof", "vm_proof", "dev_vm_proof", "warm-vm", "vm-rehearsal":
 		return devVMProofPassed(ev)
 	}
 	return false
@@ -1216,8 +1216,8 @@ func devVMProofPassed(ev GateEvidence) bool {
 	if ev.LiveProofPassed {
 		return true
 	}
-	for _, k := range []string{"live_proof", "dev_proof", "vm_proof", "dev_vm_proof"} {
-		if ev.Checks != nil && strings.EqualFold(strings.TrimSpace(ev.Checks[k]), "passed") {
+	for _, k := range []string{"live_proof", "dev_proof", "vm_proof", "dev_vm_proof", "warm-vm", "vm-rehearsal"} {
+		if st, ok := lookupCheckStatus(ev.Checks, k); ok && st == "passed" {
 			return true
 		}
 	}
