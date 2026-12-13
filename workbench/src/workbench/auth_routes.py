@@ -22,51 +22,96 @@ class LoginBody(BaseModel):
     password: str
 
 
+def _identity_from_oidc_claims(claims: dict, config: Config) -> Identity | None:
+    raw_groups = claims.get(config.oidc_roles_claim)
+    roles = roles_from_groups(raw_groups, config.oidc_planner_group, config.oidc_approver_group)
+    if not roles:
+        return None
+    if isinstance(raw_groups, str):
+        norm_groups: tuple[str, ...] = tuple(
+            dict.fromkeys(g.strip() for g in raw_groups.replace("|", ",").split(",") if g.strip())
+        )
+    elif isinstance(raw_groups, (list, tuple)):
+        norm_groups = tuple(dict.fromkeys(str(g).strip() for g in raw_groups if str(g).strip()))
+    else:
+        norm_groups = ()
+    return Identity(
+        iss=str(claims["iss"]).rstrip("/"),
+        sub=str(claims["sub"]),
+        name=str(claims.get("name") or claims.get("preferred_username") or claims.get("email") or claims["sub"]),
+        email=str(claims.get("email", "")),
+        roles=roles,
+        mode="oidc",
+        username=str(claims.get("preferred_username") or claims["sub"]),
+        groups=norm_groups,
+    )
+
+
 def make_checks(
     sessions: Sessions,
     review_key: str = "",
     config: Config | None = None,
+    oidc: OIDCClient | None = None,
 ) -> tuple[Callable, Callable[[str], Callable]]:
     """``current_identity``, a dependency that returns the signed-in person or
     answers 401, and ``require_role(role)``, one that also answers 403. With
     ``review_key``, a preview's, a request that carries it in
     ``REVIEW_KEY_HEADER`` is its review's (``review_identity``).
 
-    When ``config.proxy_auth`` is enabled, every request authenticates strictly
-    from the trusted reverse-proxy headers (e.g. Authentik forward-auth) rather
-    than session cookies.
+    When ``config.proxy_auth`` is enabled, requests authenticate from trusted
+    reverse-proxy headers (e.g. Authentik forward-auth). When ``oidc`` is
+    configured, ``Authorization: Bearer <jwt>`` tokens issued by Authentik OIDC
+    are also accepted for human CLI/editor/WebSocket clients.
     """
 
-    def current_identity(request: Request) -> Identity:
+    async def authenticate_parts(headers, cookies) -> Identity:
+        auth_header = headers.get("authorization")
         if config is not None and config.operator_token:
-            tok_id = token_identity(config.operator_token, request.headers.get("authorization"))
+            tok_id = token_identity(config.operator_token, auth_header)
             if tok_id is not None:
                 return tok_id
+        if oidc is not None and config is not None and auth_header:
+            scheme, _, bearer_tok = auth_header.partition(" ")
+            if scheme.lower() == "bearer" and bearer_tok.strip():
+                try:
+                    claims = await oidc.validate_bearer_token(bearer_tok.strip())
+                except OIDCError as exc:
+                    raise HTTPException(status_code=401, detail=f"invalid bearer token: {exc}") from None
+                oidc_id = _identity_from_oidc_claims(claims, config)
+                if oidc_id is None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail={"code": "role_required", "message": "authenticated OIDC user holds no workbench role"},
+                    )
+                return oidc_id
         if config is not None and config.proxy_auth:
             user_header = config.proxy_auth_user_header or DEFAULT_PROXY_USER_HEADER
             identity = proxy_identity(
-                user=request.headers.get(user_header),
-                groups=request.headers.get(config.proxy_auth_groups_header) if config.proxy_auth_groups_header else None,
-                email=request.headers.get(config.proxy_auth_email_header) if config.proxy_auth_email_header else None,
-                name=request.headers.get(config.proxy_auth_name_header) if config.proxy_auth_name_header else None,
-                uid=request.headers.get(config.proxy_auth_uid_header) if config.proxy_auth_uid_header else None,
+                user=headers.get(user_header),
+                groups=headers.get(config.proxy_auth_groups_header) if config.proxy_auth_groups_header else None,
+                email=headers.get(config.proxy_auth_email_header) if config.proxy_auth_email_header else None,
+                name=headers.get(config.proxy_auth_name_header) if config.proxy_auth_name_header else None,
+                uid=headers.get(config.proxy_auth_uid_header) if config.proxy_auth_uid_header else None,
                 approver_group=config.proxy_auth_approver_group,
                 planner_group=config.proxy_auth_planner_group,
             )
             if identity is None and review_key:
-                identity = review_identity(review_key, request.headers.get(REVIEW_KEY_HEADER),
-                                           request.headers.get(REVIEW_JOB_HEADER))
+                identity = review_identity(review_key, headers.get(REVIEW_KEY_HEADER), headers.get(REVIEW_JOB_HEADER))
             if identity is None:
                 raise HTTPException(status_code=401, detail="missing proxy authentication header")
             return identity
 
-        identity = sessions.identity(request.cookies.get(COOKIE_NAME))
+        identity = sessions.identity(cookies.get(COOKIE_NAME))
         if identity is None and review_key:
-            identity = review_identity(review_key, request.headers.get(REVIEW_KEY_HEADER),
-                                       request.headers.get(REVIEW_JOB_HEADER))
+            identity = review_identity(review_key, headers.get(REVIEW_KEY_HEADER), headers.get(REVIEW_JOB_HEADER))
         if identity is None:
             raise HTTPException(status_code=401, detail="sign in first")
         return identity
+
+    async def current_identity(request: Request) -> Identity:
+        return await authenticate_parts(request.headers, request.cookies)
+
+    current_identity.authenticate_parts = authenticate_parts
 
     def require_role(role: str) -> Callable:
         def check(identity: Identity = Depends(current_identity)) -> Identity:

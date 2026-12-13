@@ -69,6 +69,9 @@ type Binding struct {
 	SessionID string `json:"session_id,omitempty"`
 	// Principal identifies the authenticated caller (e.g. "user:brian").
 	Principal string `json:"principal,omitempty"`
+	// CheckpointRef optionally points to a previously saved checkpoint to restore
+	// on transparent session auto-resume (used by git:// and scratch:// providers).
+	CheckpointRef string `json:"checkpoint_ref,omitempty"`
 }
 
 // FileSnapshot records the baseline state of a materialized file in worker memory.
@@ -85,16 +88,18 @@ type FileSnapshot struct {
 // mounting into a sandbox. Credentials remain strictly worker-side and are
 // never placed in LocalDir or SandboxEnv.
 type MaterializedWorkspace struct {
-	Binding    Binding
-	Scope      FilesSpec
-	LocalDir   string
-	SandboxEnv map[string]string
-	Files      map[string]FileSnapshot
-	TotalBytes int64
-	ReadOnly   bool
-	MaxBytes   int64
+	Binding       Binding
+	Scope         FilesSpec
+	LocalDir      string
+	SandboxEnv    map[string]string
+	Files         map[string]FileSnapshot
+	TotalBytes    int64
+	ReadOnly      bool
+	MaxBytes      int64
+	CheckpointRef string
+	ProviderMeta  map[string]string
 
-	// token holds the worker-side short-lived WebDAV token for checkpoint sync-back.
+	// token holds the worker-side short-lived WebDAV/Git token for checkpoint sync-back.
 	// It is unexported and wrapped in secret.Token so it never leaks to sandboxes or logs.
 	token secret.Token
 }
@@ -121,12 +126,13 @@ type ConflictNotice struct {
 
 // SyncResult summarizes a checkpoint sync-back operation.
 type SyncResult struct {
-	Uploaded    []string         `json:"uploaded,omitempty"`
-	Deleted     []string         `json:"deleted,omitempty"`
-	Conflicts   []ConflictNotice `json:"conflicts,omitempty"`
-	Unchanged   int              `json:"unchanged"`
-	BytesSynced int64            `json:"bytes_synced"`
-	Notices     []string         `json:"notices,omitempty"`
+	Uploaded      []string         `json:"uploaded,omitempty"`
+	Deleted       []string         `json:"deleted,omitempty"`
+	Conflicts     []ConflictNotice `json:"conflicts,omitempty"`
+	Unchanged     int              `json:"unchanged"`
+	BytesSynced   int64            `json:"bytes_synced"`
+	CheckpointRef string           `json:"checkpoint_ref,omitempty"`
+	Notices       []string         `json:"notices,omitempty"`
 }
 
 // HasConflicts reports whether any concurrent edit collision occurred during sync-back.

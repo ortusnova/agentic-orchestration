@@ -87,9 +87,9 @@ func TestRuntimeWiresEngineeringSteps(t *testing.T) {
 		t.Fatal("a Hatchet-configured daemon builds the worker")
 	}
 	got := strings.Join(sortedCopy(r.Worker.Actions()), ",")
-	want := "engineering:execute_session,engineering:prepare_workspace,engineering:ship_deliverable,engineering:verify_gate"
+	want := "engineering:execute_session,engineering:prepare_workspace,engineering:ship_deliverable,engineering:verify_gate,interactive:sandbox-lease"
 	if got != want {
-		t.Fatalf("the four engineering steps are wired:\n got %s\nwant %s", got, want)
+		t.Fatalf("the four engineering steps plus interactive:sandbox-lease are wired:\n got %s\nwant %s", got, want)
 	}
 	if r.Worker.Labels().DeployEnv != "dev" {
 		t.Fatalf("the worker advertises its deploy_env: %+v", r.Worker.Labels())

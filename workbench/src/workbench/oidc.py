@@ -112,6 +112,74 @@ class OIDCClient:
             raise OIDCError("the ID token names no subject")
         return dict(c)
 
+    async def validate_bearer_token(self, bearer_token: str) -> dict[str, Any]:
+        """Validate an Authentik OIDC JWT bearer token (ID or JWT access token)
+        against the provider's JWKS for API and ACP-over-WebSocket clients."""
+        try:
+            token = await self._decode(bearer_token)
+        except JoseError as exc:
+            raise OIDCError(f"bearer token signature could not be verified: {exc.description or exc.error}") from exc
+        c = token.claims
+        now = self._now()
+        if str(c.get("iss", "")).rstrip("/") != self.issuer:
+            raise OIDCError("bearer token is from another issuer")
+        aud = c.get("aud")
+        if aud is not None and self.client_id:
+            if aud != self.client_id and not (isinstance(aud, list) and self.client_id in aud):
+                raise OIDCError("bearer token is for another audience")
+        if not isinstance(c.get("exp"), (int, float)) or c["exp"] < now - LEEWAY:
+            raise OIDCError("bearer token has expired")
+        if isinstance(c.get("nbf"), (int, float)) and c["nbf"] > now + LEEWAY:
+            raise OIDCError("bearer token is not valid yet")
+        if isinstance(c.get("iat"), (int, float)) and c["iat"] > now + LEEWAY:
+            raise OIDCError("bearer token was issued in the future")
+        if not c.get("sub"):
+            raise OIDCError("bearer token names no subject")
+        return dict(c)
+
+    async def start_device_authorization(self, *, scope: str | None = None) -> dict[str, Any]:
+        """Initiate RFC 8628 OAuth 2.0 Device Authorization Grant."""
+        doc = await self.discovery()
+        endpoint = doc.get("device_authorization_endpoint")
+        if not endpoint:
+            raise OIDCError("identity provider does not advertise device_authorization_endpoint")
+        data = {"client_id": self.client_id, "scope": scope or self.scopes}
+        if self.client_secret:
+            data["client_secret"] = self.client_secret
+        r = await self._http.post(endpoint, data=data, headers={"Accept": "application/json"})
+        if r.status_code != 200:
+            raise OIDCError(f"device authorization request failed ({r.status_code})")
+        body = r.json()
+        if not isinstance(body, dict) or not body.get("device_code"):
+            raise OIDCError("device authorization response missing device_code")
+        return body
+
+    async def poll_device_token(self, device_code: str) -> tuple[str, dict[str, Any]]:
+        """Poll ``token_endpoint`` once for an RFC 8628 device code.
+
+        Returns ``("ok", token_response)``, ``("pending", body)``, or
+        ``("slow_down", body)``; raises ``OIDCError`` on terminal errors.
+        """
+        doc = await self.discovery()
+        data = {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": device_code,
+            "client_id": self.client_id,
+        }
+        if self.client_secret:
+            data["client_secret"] = self.client_secret
+        r = await self._http.post(doc["token_endpoint"], data=data, headers={"Accept": "application/json"})
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code == 200 and isinstance(body, dict):
+            return "ok", body
+        err = str(body.get("error") or "") if isinstance(body, dict) else ""
+        if err in ("authorization_pending", "slow_down"):
+            return err, body if isinstance(body, dict) else {}
+        raise OIDCError(f"device login failed: {err or f'HTTP {r.status_code}'}")
+
     async def _decode(self, id_token: str):
         keys = await self._keyset()
         try:

@@ -48,6 +48,10 @@ type brokerFlags struct {
 	telemetryContent              bool
 	telemetryContentMax           int
 
+	sessionMode string
+	interactive bool
+	headless    bool
+
 	transcriptStore, snapshotStore                 string
 	resumeWorkstream, resumeSession, resumeWorker  string
 	resumeHarness, resumeSnapshot, resumeTokenFile string
@@ -75,6 +79,9 @@ func parseBrokerFlags(args []string) (brokerFlags, []string, error) {
 	fs.StringVar(&f.otlpHeadersFile, "otlp-headers-file", "", "file of \"Name: value\" lines sent as headers with every export, such as credentials for the collector")
 	fs.BoolVar(&f.telemetryContent, "telemetry-content", false, "also export prompt text, agent messages, and tool input and output, masked and cut to -telemetry-content-max")
 	fs.IntVar(&f.telemetryContentMax, "telemetry-content-max", telemetry.DefaultContentMax, "bytes of each transcript value exported with -telemetry-content")
+	fs.StringVar(&f.sessionMode, "session-mode", os.Getenv("ACP_SESSION_MODE"), "session mode: interactive (human-first) or autonomous")
+	fs.BoolVar(&f.interactive, "interactive", false, "run in human-first interactive mode (shorthand for -session-mode=interactive)")
+	fs.BoolVar(&f.headless, "headless", false, "in interactive mode, bootstrap the ACP session without an autonomous stdio driver")
 	fs.StringVar(&f.transcriptStore, "transcript-store", "", "directory or http(s) URL of the central canonical transcript store, so the session can resume on another host (default: no transcript)")
 	fs.StringVar(&f.snapshotStore, "snapshot-store", "", "directory or http(s) URL of the workspace snapshot store holding Git bundles and dirty diffs (default: no checkpoints)")
 	fs.StringVar(&f.resumeWorkstream, "resume-workstream", "", "workstream.id transcripts and snapshots are keyed by")
@@ -106,10 +113,23 @@ func runBroker(args []string) int {
 	// viewer, so it never races the work session for a name.
 	passThrough := session.CredentialCheck()
 
+	sessionMode := strings.ToLower(strings.TrimSpace(f.sessionMode))
+	if f.interactive {
+		sessionMode = telemetry.SessionModeInteractive
+	}
+	if sessionMode != "" && sessionMode != telemetry.SessionModeInteractive && sessionMode != telemetry.SessionModeAutonomous {
+		fmt.Fprintf(os.Stderr, "acp-broker: -session-mode %q: want %q or %q\n", f.sessionMode, telemetry.SessionModeInteractive, telemetry.SessionModeAutonomous)
+		return 2
+	}
+	humanFirst := sessionMode == telemetry.SessionModeInteractive
+
 	telCfg, err := telemetryFromFlags(f)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "acp-broker:", err)
 		return 2
+	}
+	if telCfg != nil {
+		telCfg.sessionMode = sessionMode
 	}
 
 	var viewerToken string
@@ -232,14 +252,24 @@ func runBroker(args []string) int {
 	if sortie != nil {
 		supervisor = sortieSupervisor{sortie}
 	}
+	var (
+		driverIn  io.Reader = os.Stdin
+		driverOut io.Writer = os.Stdout
+	)
+	if humanFirst && f.headless {
+		driverIn = nil
+		driverOut = nil
+	}
 	bCfg := broker.Config{
 		Supervisor:    supervisor,
-		DriverIn:      os.Stdin,
-		DriverOut:     os.Stdout,
+		DriverIn:      driverIn,
+		DriverOut:     driverOut,
 		AgentIn:       agent.Stdin,
 		AgentOut:      agent.Stdout,
 		Logger:        logger,
 		PassThrough:   passThrough,
+		HumanFirst:    humanFirst,
+		SessionMode:   sessionMode,
 		EscalateAfter: f.escalateAfter,
 		AnswerTimeout: f.permTimeout,
 		PublicURL:     f.publicURL,
@@ -253,6 +283,12 @@ func runBroker(args []string) int {
 			default:
 			}
 		},
+	}
+	if humanFirst && f.headless {
+		bCfg.BootstrapCWD = workspaceDir()
+		if f.resumeSession != "" {
+			bCfg.BootstrapSessionID = f.resumeSession
+		}
 	}
 	if resumption != nil {
 		bCfg.Journal = resumption.journal

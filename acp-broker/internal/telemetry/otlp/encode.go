@@ -114,6 +114,8 @@ func (e Encoder) sessionAttrs(sp telemetry.Span) []attr {
 		str("langfuse.trace.metadata.attempt", l.Attempt),
 		str("langfuse.trace.metadata.origin", string(sp.Origin)),
 		str("langfuse.trace.metadata.agent", sp.Session.AgentName),
+		str("langfuse.trace.metadata.session_mode", l.SessionMode),
+		str("session.mode", l.SessionMode),
 		str("sortie.issue.identifier", l.Issue),
 		str("sortie.rule", l.Rule),
 		str("sortie.chain.id", l.ChainID),

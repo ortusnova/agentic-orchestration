@@ -21,10 +21,11 @@ import (
 // telemetryConfig is the validated telemetry configuration, nil when no
 // endpoint is set.
 type telemetryConfig struct {
-	endpoint   string
-	headers    http.Header
-	content    bool
-	contentMax int
+	endpoint    string
+	headers     http.Header
+	content     bool
+	contentMax  int
+	sessionMode string
 }
 
 // telemetryFromFlags validates the telemetry flags. It reads the headers
@@ -109,6 +110,7 @@ func startTelemetry(cfg *telemetryConfig, session sortieclient.Session, logger *
 		Labels: telemetry.Labels{
 			Issue: session.Identifier, Rule: session.Rule, ChainID: session.ChainID,
 			DispatchID: session.DispatchID, Attempt: session.Attempt,
+			SessionMode: cfg.sessionMode,
 		},
 		Content:    cfg.content,
 		ContentMax: cfg.contentMax,

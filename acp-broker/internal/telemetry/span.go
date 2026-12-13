@@ -34,14 +34,21 @@ const (
 // CancelledForInterrupt marks a turn a viewer interrupt cancelled.
 const CancelledForInterrupt = "interrupt"
 
+// Session mode values carried on exported OTLP traces.
+const (
+	SessionModeAutonomous  = "autonomous"
+	SessionModeInteractive = "interactive"
+)
+
 // Labels are the session labels the broker's supervisor gives it in its
 // environment. An empty field is a label that is not set.
 type Labels struct {
-	Issue      string
-	Rule       string
-	ChainID    string
-	DispatchID string
-	Attempt    string
+	Issue       string
+	Rule        string
+	ChainID     string
+	DispatchID  string
+	Attempt     string
+	SessionMode string
 }
 
 // Session is what every span says about the session it belongs to.

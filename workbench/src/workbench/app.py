@@ -28,6 +28,12 @@ from .execution_store import ExecutionStore
 from .files_policy import FilesPolicyConfig, FilesPolicyEngine
 from .forge_sync import ForgeSyncService
 from .hub import sse
+from .interactive_routes import interactive_router
+from .interactive_sessions import (
+    HTTPHatchetLeaseClient,
+    InteractiveSessionManager,
+    OTLPInteractiveExporter,
+)
 from .mcp_remote import RemoteMCPConfig, RemoteSubagentService
 from .notification_routes import notification_router
 from .notifications import HostTokens, redact_access_log
@@ -36,6 +42,7 @@ from .project_routes import project_router
 from .projects import ProjectManager
 from .registry import Registry, RegistryError
 from .remote_mcp_routes import remote_mcp_router
+from .session_profiles import SessionProfileEngine
 from .sortie import SortieClient
 from .session_routes import session_router
 from .story_routes import story_router
@@ -103,6 +110,38 @@ def create_app(config: Config, **services) -> FastAPI:
             else FilesPolicyConfig()
         )
         files_policy = FilesPolicyEngine(policy_cfg, config.secret_key, clock=clock)
+    session_profiles = services.get("session_profiles")
+    if session_profiles is None:
+        session_profiles = SessionProfileEngine.from_files(
+            config.secret_key,
+            workclasses_file=config.workclasses_file,
+            session_profiles_file=config.session_profiles_file,
+            files_policy=files_policy,
+            clock=clock,
+        )
+    hatchet_client = services.get("hatchet")
+    if hatchet_client is None and config.hatchet_url:
+        hatchet_client = HTTPHatchetLeaseClient(
+            config.hatchet_url,
+            config.hatchet_token,
+            deploy_env=config.deploy_env,
+        )
+    otlp_exporter = services.get("otlp")
+    if otlp_exporter is None and config.otlp_endpoint:
+        otlp_exporter = OTLPInteractiveExporter(config.otlp_endpoint, clock=clock)
+    interactive_sessions = services.get("interactive_sessions")
+    if interactive_sessions is None:
+        interactive_sessions = InteractiveSessionManager(
+            execution_store,
+            session_profiles,
+            hatchet=hatchet_client,
+            acp_gateway=acp_gateway,
+            otlp=otlp_exporter,
+            prompt_runner=services.get("interactive_prompt_runner"),
+            broker_transport=services.get("broker_transport"),
+            default_model=config.agent_model or "anthropic/claude-sonnet-4-5",
+            clock=clock,
+        )
     ao_store = services.get("ao_store") or AoStore(execution_store=execution_store, clock=clock)
     escalation_emitter = services.get("escalation_emitter")
     if escalation_emitter is None and config.escalation_kind:
@@ -184,9 +223,29 @@ def create_app(config: Config, **services) -> FastAPI:
         )
         if should_poll_forge:
             forge_task = asyncio.create_task(forge_sync.poll_loop(config.forge_poll_seconds, forge_stop))
+        reap_stop = asyncio.Event()
+        reap_task: asyncio.Task | None = None
+        if config.interactive_reap_seconds > 0:
+            async def _reap_loop() -> None:
+                while not reap_stop.is_set():
+                    try:
+                        await asyncio.wait_for(reap_stop.wait(), timeout=config.interactive_reap_seconds)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                    try:
+                        await interactive_sessions.reap_idle_sessions()
+                    except Exception:
+                        log.debug("interactive idle-session reap cycle failed", exc_info=True)
+
+            reap_task = asyncio.create_task(_reap_loop())
         try:
             yield
         finally:
+            if reap_task is not None:
+                reap_stop.set()
+                reap_task.cancel()
+                await asyncio.gather(reap_task, return_exceptions=True)
             if forge_task is not None:
                 forge_stop.set()
                 forge_task.cancel()
@@ -206,6 +265,7 @@ def create_app(config: Config, **services) -> FastAPI:
             await github.aclose()
             if app.state.oidc is not None:
                 await app.state.oidc.aclose()
+            await interactive_sessions.aclose()
             await remote_mcp.aclose()
             ao_store.close()
             execution_store.close()
@@ -219,6 +279,8 @@ def create_app(config: Config, **services) -> FastAPI:
     app.state.execution_store = execution_store
     app.state.remote_mcp = remote_mcp
     app.state.files_policy = files_policy
+    app.state.session_profiles = session_profiles
+    app.state.interactive_sessions = interactive_sessions
     app.state.forge_sync = forge_sync
     app.state.ao_store = ao_store
     app.state.escalation_emitter = escalation_emitter
@@ -232,7 +294,7 @@ def create_app(config: Config, **services) -> FastAPI:
         oidc = OIDCClient(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_redirect_url,
                           scopes=config.oidc_scopes)
     app.state.oidc = oidc
-    current_identity, require_role = make_checks(sessions, config.review_key, config=config)
+    current_identity, require_role = make_checks(sessions, config.review_key, config=config, oidc=oidc)
     # Every signed-in person holds at least the planner role.
     require_operator = require_role(PLANNER)
     app.state.require_operator = require_operator
@@ -314,6 +376,7 @@ def create_app(config: Config, **services) -> FastAPI:
             files_policy=files_policy,
         )
     )
+    app.include_router(interactive_router(interactive_sessions, require_role, current_identity))
     app.include_router(remote_mcp_router(remote_mcp, require_role, current_identity))
     # Each Sortie's notifications, by its webhook backend; the token is in the path.
     redact_access_log()

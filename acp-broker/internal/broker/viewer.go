@@ -53,10 +53,11 @@ type Event struct {
 	ID      string          `json:"id,omitempty"`
 	Request json.RawMessage `json:"request,omitempty"`
 
-	Floor      Floor  `json:"floor,omitempty"`
-	SessionID  string `json:"sessionId,omitempty"`
-	DriverTurn string `json:"driverTurn,omitempty"`
-	Steering   *bool  `json:"steering,omitempty"`
+	Floor       Floor  `json:"floor,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	SessionMode string `json:"sessionMode,omitempty"`
+	DriverTurn  string `json:"driverTurn,omitempty"`
+	Steering    *bool  `json:"steering,omitempty"`
 
 	// SteersQueued counts the steers that have not landed yet: queued, or
 	// awaiting the agent's native steering outcome.
