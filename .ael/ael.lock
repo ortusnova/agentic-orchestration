@@ -9,12 +9,17 @@
         }
       }
     },
-    "invariant.signed_git_approvals_authoritative": {
+    "invariant.rbac_approvals_authoritative": {
       "verifier_symbols": {
-        "workbench::tests::planlib::test_decisions::test_an_unsigned_or_unregistered_approval_does_not_count": {
-          "file": "workbench/tests/planlib/test_decisions.py",
-          "signature_hash": "c6e3a730fd1cbe09e692efc9986745f15f76289e7b08121559412be4fac7b155",
-          "body_hash": "e33c7f3d49f3163b58ec64bad32d8479a6230d3365a866d3df5c5c917ae9ba33"
+        "workbench::tests::workbench::test_ao_cli::test_ao_approve_and_reject_runtime_hitl_gates": {
+          "file": "workbench/tests/workbench/test_ao_cli.py",
+          "signature_hash": "a8ad25afa73f2e16994471c46115a056530fe5785f47d5b5c764f85309bf828a",
+          "body_hash": "b83cb7df63768db116d3ef08a269e588c89fd716fa161fbbb93b043f2cba8572"
+        },
+        "workbench::tests::workbench::test_proxy_auth::test_proxy_mode_authenticates_approver_and_planner_from_headers": {
+          "file": "workbench/tests/workbench/test_proxy_auth.py",
+          "signature_hash": "0016fb0e63e0235b99c26dee743c729351508df12d786b177f481daa9f6438a0",
+          "body_hash": "678be23b81d458fcb37b33fea1fbe9d3c30c52cde49295fcc24160ce7760bd0b"
         }
       }
     },
