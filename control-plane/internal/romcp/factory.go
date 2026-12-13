@@ -377,6 +377,20 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 			},
 			Handler: fc.getEgressSpend,
 		},
+		{
+			Descriptor: ToolDescriptor{
+				Name:        "list_pending_builds",
+				Description: "List merged builds pending release promotion for a deploy/target environment (read-only; returns empty list when no promotion queue backend is wired).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"deploy_env":         map[string]any{"type": "string", "description": "Optional deploy environment filter (e.g. prod, dev)."},
+						"target_environment": map[string]any{"type": "string", "description": "Optional target environment filter (e.g. metal-prod, vm-rehearsal)."},
+					},
+				},
+			},
+			Handler: fc.listPendingBuilds,
+		},
 	}
 
 	return NewServer(ServerOptions{
@@ -390,6 +404,27 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		RequestTimeout:   timeout,
 		Logger:           cfg.Logger,
 	}, tools), nil
+}
+
+func (c *factoryClient) listPendingBuilds(_ context.Context, _ Identity, args map[string]any) (any, error) {
+	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
+		return nil, err
+	}
+	deployEnv, err := optString(args, "deploy_env")
+	if err != nil {
+		return nil, err
+	}
+	targetEnv, err := optString(args, "target_environment")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"configured":         false,
+		"available":          true,
+		"deploy_env":         deployEnv,
+		"target_environment": targetEnv,
+		"builds":             []any{},
+	}, nil
 }
 
 func unconfiguredBackend(backend, msg string) map[string]any {

@@ -92,6 +92,232 @@ type SCMPRCreator interface {
 	CreatePR(ctx context.Context, repo, baseBranch, headBranch, title, body string) (PRResult, error)
 }
 
+// HTTPPlanningStore implements read-only PlanningStore by fetching a verified
+// planning-store snapshot from workbench (/api/v1/planning-store/snapshot)
+// authenticated via an internal control-plane bearer token. This allows
+// in-cluster stewards-worker pods to inspect goals.yaml and openspec/changes/
+// with zero public internet egress and zero GitHub tokens.
+type HTTPPlanningStore struct {
+	BaseURL   string
+	Token     string
+	TokenFile string
+	HTTP      *http.Client
+	Timeout   time.Duration
+}
+
+type httpPlanningStoreSnapshot struct {
+	GoalsYAML string            `json:"goals_yaml"`
+	Changes   []ChangeSnapshot  `json:"changes"`
+	Files     map[string]string `json:"files,omitempty"`
+}
+
+func (s *HTTPPlanningStore) fetchSnapshot(ctx context.Context) (httpPlanningStoreSnapshot, error) {
+	if s == nil || strings.TrimSpace(s.BaseURL) == "" {
+		return httpPlanningStoreSnapshot{}, errors.New("steward: planning_store url is required")
+	}
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	endpoint := strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
+	if !strings.HasSuffix(endpoint, "/snapshot") {
+		endpoint += "/snapshot"
+	}
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return httpPlanningStoreSnapshot{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	tok, err := resolveBearerToken(s.Token, s.TokenFile)
+	if err != nil {
+		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: read planning_store token_file: %w", err)
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	client := s.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: planning_store GET: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: read planning_store body: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: planning_store HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var snap httpPlanningStoreSnapshot
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: decode planning_store snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+// ReadGoals fetches goals.yaml from the remote planning-store snapshot.
+func (s *HTTPPlanningStore) ReadGoals(ctx context.Context) ([]byte, error) {
+	snap, err := s.fetchSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if snap.GoalsYAML != "" {
+		return []byte(snap.GoalsYAML), nil
+	}
+	if raw, ok := snap.Files["goals.yaml"]; ok && raw != "" {
+		return []byte(raw), nil
+	}
+	return nil, os.ErrNotExist
+}
+
+// ListChanges fetches active and archived OpenSpec change snapshots.
+func (s *HTTPPlanningStore) ListChanges(ctx context.Context) ([]ChangeSnapshot, error) {
+	snap, err := s.fetchSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range snap.Changes {
+		if snap.Changes[i].Files == nil {
+			snap.Changes[i].Files = make(map[string][]byte)
+		}
+		if snap.Changes[i].Proposal != "" {
+			snap.Changes[i].Files["proposal.md"] = []byte(snap.Changes[i].Proposal)
+		}
+		if snap.Changes[i].Design != "" {
+			snap.Changes[i].Files["design.md"] = []byte(snap.Changes[i].Design)
+		}
+		if snap.Changes[i].TasksMarkdown != "" {
+			snap.Changes[i].Files["tasks.md"] = []byte(snap.Changes[i].TasksMarkdown)
+		}
+	}
+	return snap.Changes, nil
+}
+
+// ReadFile fetches a relative file from the planning-store snapshot.
+func (s *HTTPPlanningStore) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(relPath)), "./")
+	if clean == "" || clean == "." || strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
+		return nil, fmt.Errorf("steward: invalid planning_store path %q", relPath)
+	}
+	snap, err := s.fetchSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if clean == "goals.yaml" && snap.GoalsYAML != "" {
+		return []byte(snap.GoalsYAML), nil
+	}
+	if content, ok := snap.Files[clean]; ok {
+		return []byte(content), nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func resolveBearerToken(inline, tokenFile string) (string, error) {
+	if trimmed := strings.TrimSpace(inline); trimmed != "" {
+		return trimmed, nil
+	}
+	if strings.TrimSpace(tokenFile) == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(tokenFile) // #nosec G304 -- operator-configured token file
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func isReadOnlyMCPEndpoint(rawURL string) bool {
+	return strings.Contains(strings.TrimSpace(rawURL), "/mcp/ro/")
+}
+
+func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, token, tool string, args any) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      tool,
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/"), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return unwrapMCPJSONRPCResult(respBody)
+}
+
+func unwrapMCPJSONRPCResult(respBody []byte) (json.RawMessage, error) {
+	var rpc struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(respBody, &rpc); err != nil {
+		return json.RawMessage(respBody), nil
+	}
+	if rpc.Error != nil {
+		return nil, fmt.Errorf("mcp error %d: %s", rpc.Error.Code, rpc.Error.Message)
+	}
+	if len(bytes.TrimSpace(rpc.Result)) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	var toolRes struct {
+		IsError           bool            `json:"isError,omitempty"`
+		StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+		Content           []struct {
+			Type string `json:"type"`
+			Text string `json:"text,omitempty"`
+		} `json:"content,omitempty"`
+	}
+	if err := json.Unmarshal(rpc.Result, &toolRes); err == nil {
+		if toolRes.IsError {
+			msg := "tool reported error"
+			if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
+				msg = strings.TrimSpace(toolRes.Content[0].Text)
+			}
+			return nil, errors.New(msg)
+		}
+		if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
+			return toolRes.StructuredContent, nil
+		}
+		for _, block := range toolRes.Content {
+			if txt := strings.TrimSpace(block.Text); txt != "" && json.Valid([]byte(txt)) {
+				return json.RawMessage(txt), nil
+			}
+		}
+	}
+	return rpc.Result, nil
+}
+
 // GitPlanningStore implements PlanningStore and PlanningStoreWriter over any
 // configured Git checkout of a planning_store repository.
 type GitPlanningStore struct {
@@ -679,15 +905,17 @@ type FactoryStateReader interface {
 	ReadFactoryState(ctx context.Context) (FactoryState, error)
 }
 
-// HTTPFactoryStateClient reads FactoryState from a factory-state HTTP endpoint.
+// HTTPFactoryStateClient reads FactoryState from a factory-state HTTP or
+// read-only MCP (/mcp/ro/factory-state) endpoint.
 type HTTPFactoryStateClient struct {
-	BaseURL string
-	Token   string
-	HTTP    *http.Client
-	Timeout time.Duration
+	BaseURL   string
+	Token     string
+	TokenFile string
+	HTTP      *http.Client
+	Timeout   time.Duration
 }
 
-// ReadFactoryState performs a read-only GET against factory-state.
+// ReadFactoryState performs a read-only query against factory-state.
 func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryState, error) {
 	if c == nil || strings.TrimSpace(c.BaseURL) == "" {
 		return FactoryState{}, errors.New("steward: factory-state base URL is required")
@@ -703,13 +931,20 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
+	tok, err := resolveBearerToken(c.Token, c.TokenFile)
+	if err != nil {
+		return FactoryState{}, fmt.Errorf("steward: read factory-state token_file: %w", err)
+	}
+	if isReadOnlyMCPEndpoint(c.BaseURL) {
+		return c.readFactoryStateMCP(cctx, client, tok)
+	}
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/"), nil)
 	if err != nil {
 		return FactoryState{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -726,6 +961,67 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 	var state FactoryState
 	if err := json.Unmarshal(body, &state); err != nil {
 		return FactoryState{}, fmt.Errorf("steward: decode factory-state: %w", err)
+	}
+	return state, nil
+}
+
+func (c *HTTPFactoryStateClient) readFactoryStateMCP(ctx context.Context, client *http.Client, tok string) (FactoryState, error) {
+	state := FactoryState{GeneratedAt: time.Now().UTC()}
+
+	prRaw, err := callJSONRPCMCPTool(ctx, client, c.BaseURL, tok, "list_prs", map[string]any{"state": "open", "limit": 50})
+	if err != nil {
+		return FactoryState{}, fmt.Errorf("steward: factory-state mcp list_prs: %w", err)
+	}
+	var prResp struct {
+		Count int `json:"count"`
+		PRs   []struct {
+			Number     int    `json:"number"`
+			Title      string `json:"title"`
+			State      string `json:"state"`
+			URL        string `json:"url"`
+			HTMLURL    string `json:"html_url"`
+			HeadRef    string `json:"head_ref"`
+			Repository string `json:"repository"`
+		} `json:"prs"`
+	}
+	if err := json.Unmarshal(prRaw, &prResp); err == nil {
+		state.OpenPRCount = max(prResp.Count, len(prResp.PRs))
+		for _, pr := range prResp.PRs {
+			prURL := pr.URL
+			if prURL == "" {
+				prURL = pr.HTMLURL
+			}
+			state.OpenWorkstreams = append(state.OpenWorkstreams, WorkstreamRecord{
+				ID:         fmt.Sprintf("pr-%d", pr.Number),
+				State:      "open_pr",
+				PRNumber:   pr.Number,
+				PRURL:      prURL,
+				Repository: pr.Repository,
+				Branch:     pr.HeadRef,
+			})
+		}
+	}
+
+	runsRaw, err := callJSONRPCMCPTool(ctx, client, c.BaseURL, tok, "list_hatchet_runs", map[string]any{"limit": 50})
+	if err == nil {
+		var runResp struct {
+			Runs []struct {
+				ID           string `json:"id"`
+				WorkflowName string `json:"workflow_name"`
+				Status       string `json:"status"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(runsRaw, &runResp); err == nil {
+			for _, run := range runResp.Runs {
+				st := strings.ToLower(strings.TrimSpace(run.Status))
+				if st == "running" || st == "queued" || st == "pending" {
+					state.OpenWorkstreams = append(state.OpenWorkstreams, WorkstreamRecord{
+						ID:    run.ID,
+						State: st,
+					})
+				}
+			}
+		}
 	}
 	return state, nil
 }
@@ -760,22 +1056,24 @@ type OpenObserveReader interface {
 }
 
 // HTTPOpenObserveClient is a read-only client for OpenObserve's _search API
-// (openobserve-ro). It never performs write or ingest operations.
+// or cp-egress's read-only MCP endpoint (/mcp/ro/openobserve-ro). It never
+// performs write or ingest operations.
 type HTTPOpenObserveClient struct {
-	BaseURL  string
-	Org      string // default: "default"
-	Stream   string // default: "default"
-	Token    string
-	Username string
-	Password string
-	HTTP     *http.Client
-	Timeout  time.Duration
-	Now      func() time.Time
+	BaseURL   string
+	Org       string // default: "default"
+	Stream    string // default: "default"
+	Token     string
+	TokenFile string
+	Username  string
+	Password  string
+	HTTP      *http.Client
+	Timeout   time.Duration
+	Now       func() time.Time
 }
 
-// QueryTelemetry issues a read-only POST to OpenObserve's /api/<org>/_search
-// endpoint and summarizes hits, errors, deferrals, and plan_fingerprint
-// failures.
+// QueryTelemetry issues a read-only query against OpenObserve (either via
+// /mcp/ro/openobserve-ro JSON-RPC or /api/<org>/_search) and summarizes hits,
+// errors, deferrals, and plan_fingerprint failures.
 func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.Duration) (ObservabilitySnapshot, error) {
 	if c == nil || strings.TrimSpace(c.BaseURL) == "" {
 		return ObservabilitySnapshot{Window: window}, errors.New("steward: openobserve-ro base URL is required")
@@ -805,6 +1103,26 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	end := nowFn().UTC()
 	start := end.Add(-window)
 
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	tok, err := resolveBearerToken(c.Token, c.TokenFile)
+	if err != nil {
+		return ObservabilitySnapshot{}, fmt.Errorf("steward: read openobserve-ro token_file: %w", err)
+	}
+	if isReadOnlyMCPEndpoint(c.BaseURL) {
+		raw, err := callJSONRPCMCPTool(cctx, client, c.BaseURL, tok, "search_logs", map[string]any{
+			"start_time": start.UnixMicro(),
+			"end_time":   end.UnixMicro(),
+			"limit":      200,
+		})
+		if err != nil {
+			return ObservabilitySnapshot{}, fmt.Errorf("steward: openobserve-ro mcp search_logs: %w", err)
+		}
+		return parseOpenObserveSearchResponse(raw, window)
+	}
+
 	payload := map[string]any{
 		"query": map[string]any{
 			"sql":        fmt.Sprintf("SELECT * FROM %q ORDER BY _timestamp DESC", stream),
@@ -829,17 +1147,13 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	} else if c.Username != "" {
 		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
 		req.Header.Set("Authorization", "Basic "+creds)
 	}
 
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return ObservabilitySnapshot{}, fmt.Errorf("steward: openobserve-ro query: %w", err)

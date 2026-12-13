@@ -3,6 +3,8 @@ package romcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,15 +90,29 @@ type IntrospectFunc func(ctx context.Context, token string) (*TokenGrant, error)
 
 // IntrospectAuthenticator validates Pomerium's worker identity header and a
 // live Sortie job token with an allowed flow and optional per-server scope.
+// InternalTokens optionally authenticates trusted cluster-internal control-plane
+// services (such as steward-worker) presenting Authorization: Bearer <token>
+// without Pomerium's worker identity header.
 type IntrospectAuthenticator struct {
 	IdentityHeader string
 	AllowedFlows   []string
 	Introspect     IntrospectFunc
+	InternalTokens []string
 }
 
 // Authenticate verifies worker identity and job-token scope fail-closed.
 func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName string, r *http.Request) (Identity, *AuthError) {
-	if a == nil || a.Introspect == nil {
+	if a == nil {
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "authentication is not configured"}
+	}
+	token, hasToken := extractBearerToken(r.Header.Values("Authorization"))
+	if hasToken && matchInternalToken(a.InternalTokens, token) {
+		return Identity{
+			Worker: "internal-service",
+			Flow:   "mcp",
+		}, nil
+	}
+	if a.Introspect == nil {
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "authentication is not configured"}
 	}
 	hdr := a.IdentityHeader
@@ -107,8 +123,7 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	if worker == "" {
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "missing worker identity header"}
 	}
-	token, ok := extractBearerToken(r.Header.Values("Authorization"))
-	if !ok {
+	if !hasToken {
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "missing or invalid bearer job token"}
 	}
 	grant, err := a.Introspect(ctx, token)
@@ -136,6 +151,23 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 		WorkstreamID: grant.WorkstreamID,
 		AllowedMCP:   slices.Clone(grant.AllowedMCP),
 	}, nil
+}
+
+func matchInternalToken(allowed []string, candidate string) bool {
+	if candidate == "" || len(allowed) == 0 {
+		return false
+	}
+	candHash := sha256.Sum256([]byte(candidate))
+	matched := 0
+	for _, tok := range allowed {
+		trimmed := strings.TrimSpace(tok)
+		if trimmed == "" {
+			continue
+		}
+		tokHash := sha256.Sum256([]byte(trimmed))
+		matched |= subtle.ConstantTimeCompare(candHash[:], tokHash[:])
+	}
+	return matched == 1
 }
 
 func extractBearerToken(vals []string) (string, bool) {

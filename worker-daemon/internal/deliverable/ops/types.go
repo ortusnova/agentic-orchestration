@@ -590,6 +590,101 @@ func normalizeFingerprintText(s string) string {
 	return whitespaceRE.ReplaceAllString(s, " ")
 }
 
+type intakeEventEnvelope struct {
+	EventID     string         `json:"event_id,omitempty"`
+	EventKind   string         `json:"event_kind,omitempty"`
+	Source      string         `json:"source,omitempty"`
+	Fingerprint string         `json:"fingerprint,omitempty"`
+	Trigger     string         `json:"trigger,omitempty"`
+	OccurredAt  string         `json:"occurred_at,omitempty"`
+	Correlation map[string]any `json:"correlation,omitempty"`
+	Payload     map[string]any `json:"payload,omitempty"`
+}
+
+func hydrateSpecFromIntakeEnvelope(spec *OpsSpec, raw json.RawMessage) {
+	var env intakeEventEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	if spec.IncidentFingerprint == "" {
+		spec.IncidentFingerprint = firstNonEmpty(env.Fingerprint, mapStr(env.Correlation, "fingerprint"))
+	}
+	if spec.EventKind == "" && env.EventKind != "" {
+		spec.EventKind = env.EventKind
+	}
+	if spec.Repository == "" {
+		spec.Repository = firstNonEmpty(mapStr(env.Correlation, "repo"), mapStr(env.Payload, "repository"), mapStr(env.Payload, "repo"))
+	}
+	if spec.Alert == nil && (strings.EqualFold(env.Source, "openobserve") || mapStr(env.Payload, "alert_name") != "" || mapStr(env.Correlation, "alert_name") != "") {
+		labels := mapStringMap(env.Payload, "labels")
+		alertName := firstNonEmpty(mapStr(env.Payload, "alert_name"), mapStr(env.Correlation, "alert_name"), labels["alertname"], labels["alert_name"])
+		if alertName != "" {
+			firedAt, _ := time.Parse(time.RFC3339Nano, strings.TrimSpace(env.OccurredAt))
+			spec.Alert = &AlertInput{
+				AlertID:     env.EventID,
+				AlertName:   alertName,
+				Severity:    firstNonEmpty(mapStr(env.Payload, "severity"), labels["severity"]),
+				Service:     firstNonEmpty(mapStr(env.Payload, "service"), labels["service"], labels["stream"], mapStr(env.Payload, "stream")),
+				Namespace:   firstNonEmpty(mapStr(env.Payload, "namespace"), labels["namespace"], labels["k8s_namespace_name"]),
+				Cluster:     firstNonEmpty(mapStr(env.Payload, "cluster"), labels["cluster"], mapStr(env.Correlation, "deploy_env")),
+				Component:   firstNonEmpty(mapStr(env.Payload, "component"), labels["component"]),
+				Summary:     firstNonEmpty(mapStr(env.Payload, "summary"), mapStr(env.Payload, "message"), alertName),
+				Message:     mapStr(env.Payload, "message"),
+				Fingerprint: firstNonEmpty(spec.IncidentFingerprint, env.Fingerprint),
+				Labels:      labels,
+				FiredAt:     firedAt,
+			}
+		}
+	}
+	if spec.CI == nil && (spec.EventKind == EventCIFailed || strings.EqualFold(env.Trigger, "ci")) && len(env.Payload) > 0 {
+		repo := firstNonEmpty(spec.Repository, mapStr(env.Payload, "repository"), mapStr(env.Payload, "repo"))
+		if repo != "" {
+			spec.CI = &CIEventInput{
+				Repository:     repo,
+				Branch:         firstNonEmpty(mapStr(env.Payload, "branch"), mapStr(env.Payload, "ref")),
+				BaseBranch:     mapStr(env.Payload, "base_branch"),
+				CommitSHA:      firstNonEmpty(mapStr(env.Payload, "commit_sha"), mapStr(env.Correlation, "commit_sha")),
+				WorkflowName:   firstNonEmpty(mapStr(env.Payload, "workflow_name"), mapStr(env.Payload, "workflow")),
+				JobName:        firstNonEmpty(mapStr(env.Payload, "job_name"), mapStr(env.Payload, "job")),
+				RunURL:         firstNonEmpty(mapStr(env.Payload, "run_url"), mapStr(env.Payload, "url")),
+				FailureSummary: firstNonEmpty(mapStr(env.Payload, "failure_summary"), mapStr(env.Payload, "summary")),
+			}
+		}
+	}
+}
+
+func mapStr(m map[string]any, key string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func mapStringMap(m map[string]any, key string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	raw, ok := m[key].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
 func parseSpec(raw json.RawMessage) (OpsSpec, error) {
 	if len(raw) == 0 {
 		return OpsSpec{}, errors.New("ops: input payload is required")
@@ -598,6 +693,7 @@ func parseSpec(raw json.RawMessage) (OpsSpec, error) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return OpsSpec{}, fmt.Errorf("ops: decode input payload: %w", err)
 	}
+	hydrateSpecFromIntakeEnvelope(&spec, raw)
 	if spec.Workflow == "" {
 		switch {
 		case spec.EventKind == EventRepairRequested || (spec.IncidentBrief != nil && spec.Alert == nil && spec.CI == nil):

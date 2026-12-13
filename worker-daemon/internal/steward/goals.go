@@ -45,48 +45,29 @@ func (s GoalStatus) Valid() bool {
 type WorkClass string
 
 const (
-	WorkClassArchBoundary     WorkClass = "arch-boundary"
-	WorkClassBugfix           WorkClass = "bugfix"
-	WorkClassMaintenance      WorkClass = "maintenance"
-	WorkClassChore            WorkClass = "chore"
-	WorkClassDocs             WorkClass = "docs"
-	WorkClassTest             WorkClass = "test"
-	WorkClassRefactor         WorkClass = "refactor"
-	WorkClassFeature          WorkClass = "feature"
-	WorkClassStory            WorkClass = "story"
-	WorkClassSpecHygiene      WorkClass = "spec-hygiene"
-	WorkClassOps              WorkClass = "ops"
-	WorkClassOpsRemediation   WorkClass = "ops-remediation"
-	WorkClassDependencyUpdate WorkClass = "dependency-update"
+	WorkClassArchBoundary      WorkClass = "arch-boundary"
+	WorkClassAutonomousFeature WorkClass = "autonomous-feature"
+	WorkClassBugfix            WorkClass = "bugfix"
+	WorkClassMaintenance       WorkClass = "maintenance"
+	WorkClassChore             WorkClass = "chore"
+	WorkClassDocs              WorkClass = "docs"
+	WorkClassTest              WorkClass = "test"
+	WorkClassRefactor          WorkClass = "refactor"
+	WorkClassFeature           WorkClass = "feature"
+	WorkClassStory             WorkClass = "story"
+	WorkClassSpecHygiene       WorkClass = "spec-hygiene"
+	WorkClassOps               WorkClass = "ops"
+	WorkClassOpsRemediation    WorkClass = "ops-remediation"
+	WorkClassDependencyUpdate  WorkClass = "dependency-update"
+	WorkClassResearchSpike     WorkClass = "research-spike"
+	WorkClassUpstreamContrib   WorkClass = "upstream-contribution"
 )
 
 // Valid reports whether w is a known canonical Rung-4 WorkClass.
 func (w WorkClass) Valid() bool {
 	switch w {
 	case WorkClassArchBoundary,
-		WorkClassBugfix,
-		WorkClassMaintenance,
-		WorkClassChore,
-		WorkClassDocs,
-		WorkClassTest,
-		WorkClassRefactor,
-		WorkClassFeature,
-		WorkClassStory,
-		WorkClassSpecHygiene,
-		WorkClassOps,
-		WorkClassOpsRemediation,
-		WorkClassDependencyUpdate:
-		return true
-	default:
-		return false
-	}
-}
-
-// DefaultAutonomousWorkClasses returns the default non-boundary work classes
-// eligible for autonomous spawning when autonomy_defaults.allowed_work_classes
-// is not explicitly restricted. WorkClassArchBoundary is never included.
-func DefaultAutonomousWorkClasses() []WorkClass {
-	return []WorkClass{
+		WorkClassAutonomousFeature,
 		WorkClassBugfix,
 		WorkClassMaintenance,
 		WorkClassChore,
@@ -99,21 +80,63 @@ func DefaultAutonomousWorkClasses() []WorkClass {
 		WorkClassOps,
 		WorkClassOpsRemediation,
 		WorkClassDependencyUpdate,
+		WorkClassResearchSpike,
+		WorkClassUpstreamContrib:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultAutonomousWorkClasses returns the default non-boundary work classes
+// eligible for autonomous spawning when autonomy_defaults.allowed_work_classes
+// is not explicitly restricted. WorkClassArchBoundary is never included.
+func DefaultAutonomousWorkClasses() []WorkClass {
+	return []WorkClass{
+		WorkClassAutonomousFeature,
+		WorkClassBugfix,
+		WorkClassMaintenance,
+		WorkClassChore,
+		WorkClassDocs,
+		WorkClassTest,
+		WorkClassRefactor,
+		WorkClassFeature,
+		WorkClassStory,
+		WorkClassSpecHygiene,
+		WorkClassOps,
+		WorkClassOpsRemediation,
+		WorkClassDependencyUpdate,
+		WorkClassResearchSpike,
+		WorkClassUpstreamContrib,
 	}
 }
 
 // AutonomyDefaults holds node-wide default guardrails declared in goals.yaml.
 type AutonomyDefaults struct {
-	DefaultWorkClass   WorkClass   `json:"default_work_class,omitempty"`
-	AllowedWorkClasses []WorkClass `json:"allowed_work_classes,omitempty"`
-	RequireApprovalFor []WorkClass `json:"require_approval_for,omitempty"`
-	MaxSpawnsPerTick   *int        `json:"max_spawns_per_tick,omitempty"`
-	MaxOpenPRs         *int        `json:"max_open_prs,omitempty"`
-	MaxSpawnDepth      *int        `json:"max_spawn_depth,omitempty"`
-	FailureCooldown    string      `json:"failure_cooldown,omitempty"`
-	RejectionCooldown  string      `json:"rejection_cooldown,omitempty"`
-	DryRun             bool        `json:"dry_run,omitempty"`
-	ReviewMode         string      `json:"review_mode,omitempty"`
+	DefaultWorkClass    WorkClass   `json:"default_work_class,omitempty"`
+	AllowedWorkClasses  []WorkClass `json:"allowed_work_classes,omitempty"`
+	RequireApprovalFor  []WorkClass `json:"require_approval_for,omitempty"`
+	MaxSpawnsPerTick    *int        `json:"max_spawns_per_tick,omitempty"`
+	MaxOpenPRs          *int        `json:"max_open_prs,omitempty"`
+	MaxSpawnDepth       *int        `json:"max_spawn_depth,omitempty"`
+	FailureCooldown     string      `json:"failure_cooldown,omitempty"`
+	RejectionCooldown   string      `json:"rejection_cooldown,omitempty"`
+	DryRun              bool        `json:"dry_run,omitempty"`
+	ReviewMode          string      `json:"review_mode,omitempty"`
+	MainBranchPolicy    string      `json:"main_branch_policy,omitempty"`
+	ProdPromotionPolicy string      `json:"prod_promotion_policy,omitempty"`
+	ProtectedPathPolicy string      `json:"protected_path_policy,omitempty"`
+}
+
+// NodeMetadata holds structured node ownership fields when goals.yaml declares
+// `node:` as a mapping (`id`, `role`, `planning_store`, `estate_repo`,
+// `upstream_repos`).
+type NodeMetadata struct {
+	ID            string   `json:"id"`
+	Role          string   `json:"role,omitempty"`
+	PlanningStore string   `json:"planning_store,omitempty"`
+	EstateRepo    string   `json:"estate_repo,omitempty"`
+	UpstreamRepos []string `json:"upstream_repos,omitempty"`
 }
 
 // Goal represents a single ordered objective declared in goals.yaml.
@@ -134,6 +157,7 @@ type Goal struct {
 type GoalsDocument struct {
 	SchemaVersion    int              `json:"schema_version"`
 	Node             string           `json:"node"`
+	NodeMeta         *NodeMetadata    `json:"node_meta,omitempty"`
 	AutonomyDefaults AutonomyDefaults `json:"autonomy_defaults"`
 	Goals            []Goal           `json:"goals"`
 }
@@ -170,11 +194,20 @@ func ParseGoalsYAML(data []byte) (GoalsDocument, error) {
 			doc.SchemaVersion = v
 			sawSchema = true
 		case "node":
-			v, err := node.asString("node")
-			if err != nil {
-				return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+			if node.kind == yamlMapping {
+				meta, err := decodeNodeMetadata(node)
+				if err != nil {
+					return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+				}
+				doc.Node = meta.ID
+				doc.NodeMeta = &meta
+			} else {
+				v, err := node.asString("node")
+				if err != nil {
+					return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+				}
+				doc.Node = strings.TrimSpace(v)
 			}
-			doc.Node = strings.TrimSpace(v)
 			sawNode = true
 		case "autonomy_defaults":
 			defaults, err := decodeAutonomyDefaults(node)
@@ -294,11 +327,74 @@ func decodeAutonomyDefaults(n *yamlNode) (AutonomyDefaults, error) {
 				return d, err
 			}
 			d.ReviewMode = strings.TrimSpace(v)
+		case "main_branch_policy":
+			v, err := f.asString("autonomy_defaults.main_branch_policy")
+			if err != nil {
+				return d, err
+			}
+			d.MainBranchPolicy = strings.TrimSpace(v)
+		case "prod_promotion_policy":
+			v, err := f.asString("autonomy_defaults.prod_promotion_policy")
+			if err != nil {
+				return d, err
+			}
+			d.ProdPromotionPolicy = strings.TrimSpace(v)
+		case "protected_path_policy":
+			v, err := f.asString("autonomy_defaults.protected_path_policy")
+			if err != nil {
+				return d, err
+			}
+			d.ProtectedPathPolicy = strings.TrimSpace(v)
 		default:
 			return d, fmt.Errorf("autonomy_defaults: unknown field %q (line %d)", key, f.line)
 		}
 	}
 	return d, nil
+}
+
+func decodeNodeMetadata(n *yamlNode) (NodeMetadata, error) {
+	var m NodeMetadata
+	for _, key := range n.keys {
+		f := n.fields[key]
+		switch key {
+		case "id":
+			v, err := f.asString("node.id")
+			if err != nil {
+				return m, err
+			}
+			m.ID = strings.TrimSpace(v)
+		case "role":
+			v, err := f.asString("node.role")
+			if err != nil {
+				return m, err
+			}
+			m.Role = strings.TrimSpace(v)
+		case "planning_store":
+			v, err := f.asString("node.planning_store")
+			if err != nil {
+				return m, err
+			}
+			m.PlanningStore = strings.TrimSpace(v)
+		case "estate_repo":
+			v, err := f.asString("node.estate_repo")
+			if err != nil {
+				return m, err
+			}
+			m.EstateRepo = strings.TrimSpace(v)
+		case "upstream_repos":
+			items, err := f.asStringSlice("node.upstream_repos")
+			if err != nil {
+				return m, err
+			}
+			m.UpstreamRepos = items
+		default:
+			return m, fmt.Errorf("node: unknown field %q (line %d)", key, f.line)
+		}
+	}
+	if m.ID == "" {
+		return m, fmt.Errorf("node.id is required (line %d)", n.line)
+	}
+	return m, nil
 }
 
 func decodeGoals(n *yamlNode) ([]Goal, error) {

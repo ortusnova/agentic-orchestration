@@ -150,4 +150,17 @@ func TestGate_ReadOnlyMCPEnabledAuthAndRouting(t *testing.T) {
 	if rec := post("/mcp/ro/openobserve-ro", "p1", mcpTok, `{"jsonrpc":"2.0","id":6,"method":"tools/list"}`); rec.Code != http.StatusUnauthorized {
 		t.Errorf("ended token status = %d, want 401", rec.Code)
 	}
+
+	// 7. Trusted cluster-internal service bearer token (control token) succeeds
+	// without X-Sortie-Worker-Identity on all read-only MCP endpoints, including
+	// release-steward's list_pending_builds tool.
+	if rec := post("/mcp/ro/factory-state", "", gate.controlToken, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_pending_builds","arguments":{"deploy_env":"prod","target_environment":"metal-prod"}}}`); rec.Code != http.StatusOK {
+		t.Errorf("internal control token factory-state status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/mcp/ro/openobserve-ro", "", gate.controlToken, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_alerts","arguments":{}}}`); rec.Code != http.StatusOK {
+		t.Errorf("internal control token openobserve-ro status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/mcp/ro/cluster-ro", "", gate.controlToken, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_pods","arguments":{}}}`); rec.Code != http.StatusOK {
+		t.Errorf("internal control token cluster-ro status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
 }

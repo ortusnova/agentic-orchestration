@@ -18,9 +18,13 @@ Routes:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import hmac
 import logging
 from collections import Counter, deque
 import json
+from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -97,6 +101,117 @@ class ClientErrorBody(BaseModel):
 
 _CLIENT_ERROR_WINDOW_S = 60.0
 _CLIENT_ERROR_MAX_PER_WINDOW = 30
+_MAX_SNAPSHOT_FILE_BYTES = 1 << 20
+_ARCHIVE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-(.+)$")
+_SUPERSEDED_BY_RE = re.compile(r"(?im)^(?:\*\*|)?superseded[\s_-]*by(?:\*\*|)?\s*:\s*`?([A-Za-z0-9][A-Za-z0-9._-]*)`?")
+
+
+def _safe_read_text(root: Path, rel_path: str) -> str | None:
+    try:
+        resolved_root = root.resolve()
+        candidate = (resolved_root / rel_path).resolve()
+        if not candidate.is_relative_to(resolved_root) or not candidate.is_file():
+            return None
+        raw = candidate.read_bytes()
+        if len(raw) > _MAX_SNAPSHOT_FILE_BYTES:
+            return None
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _extract_superseded_by(proposal: str, design: str) -> str:
+    for doc in (proposal, design):
+        m = _SUPERSEDED_BY_RE.search(doc)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _read_change_snapshot(root: Path, change_id: str, rel_dir: str, abs_dir: Path, *, archived: bool, archive_name: str = "") -> dict[str, Any]:
+    proposal = _safe_read_text(root, f"{rel_dir}/proposal.md") or ""
+    design = _safe_read_text(root, f"{rel_dir}/design.md") or ""
+    tasks_md = _safe_read_text(root, f"{rel_dir}/tasks.md") or ""
+    latest_mtime = 0.0
+    for fname in ("proposal.md", "design.md", "tasks.md"):
+        p = abs_dir / fname
+        try:
+            if p.is_file() and not p.is_symlink():
+                latest_mtime = max(latest_mtime, p.stat().st_mtime)
+        except OSError:
+            pass
+    updated_at = datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z") if latest_mtime > 0 else "0001-01-01T00:00:00Z"
+    return {
+        "id": change_id,
+        "path": rel_dir,
+        "proposal": proposal,
+        "design": design,
+        "tasks_markdown": tasks_md,
+        "updated_at": updated_at,
+        "archived": archived,
+        "archive_name": archive_name,
+        "superseded_by": _extract_superseded_by(proposal, design),
+    }
+
+
+def _build_planning_store_snapshot(store_root: Path) -> dict[str, Any]:
+    resolved_root = store_root.resolve()
+    goals_yaml = _safe_read_text(resolved_root, "goals.yaml") or ""
+    files: dict[str, str] = {}
+    if goals_yaml:
+        files["goals.yaml"] = goals_yaml
+    for extra in ("openspec/plan.yaml", "openspec/milestones.yaml"):
+        content = _safe_read_text(resolved_root, extra)
+        if content is not None:
+            files[extra] = content
+
+    changes: list[dict[str, Any]] = []
+    changes_root = resolved_root / "openspec" / "changes"
+    if changes_root.is_dir():
+        for entry in sorted(changes_root.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if entry.name == "archive":
+                for arch in sorted(entry.iterdir(), key=lambda p: p.name):
+                    if not arch.is_dir() or arch.is_symlink():
+                        continue
+                    m = _ARCHIVE_PREFIX_RE.match(arch.name)
+                    cid = m.group(1) if m else arch.name
+                    changes.append(
+                        _read_change_snapshot(
+                            resolved_root,
+                            cid,
+                            f"openspec/changes/archive/{arch.name}",
+                            arch,
+                            archived=True,
+                            archive_name=arch.name,
+                        )
+                    )
+                continue
+            changes.append(
+                _read_change_snapshot(
+                    resolved_root,
+                    entry.name,
+                    f"openspec/changes/{entry.name}",
+                    entry,
+                    archived=False,
+                )
+            )
+    changes.sort(key=lambda c: (bool(c["archived"]), c["id"]))
+    return {
+        "goals_yaml": goals_yaml,
+        "changes": changes,
+        "files": files,
+    }
+
+
+def _matches_internal_bearer(expected_token: str, auth_header: str | None) -> bool:
+    if not expected_token or not auth_header:
+        return False
+    scheme, _, token = auth_header.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return False
+    return hmac.compare_digest(token.strip().encode(), expected_token.strip().encode())
 
 
 def _store_error(exc: ExecutionStoreError) -> HTTPException:
@@ -179,6 +294,8 @@ def v1_router(
     escalation_emitter: EscalationEmitter | None = None,
     github: GitHubClient | None = None,
     files_policy: FilesPolicyEngine | None = None,
+    internal_token: str = "",
+    current_identity=None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
     planner = require_role(PLANNER)
@@ -500,5 +617,37 @@ def v1_router(
         }
         log.warning("workbench.client_error %s", json.dumps(payload, sort_keys=True))
         return JSONResponse({"accepted": True}, status_code=202)
+
+    @router.get("/planning-store/snapshot")
+    async def planning_store_snapshot(
+        request: Request,
+        project: str | None = None,
+    ) -> JSONResponse:
+        """Read-only planning-store snapshot for in-cluster steward-worker pods.
+
+        Authenticated fail-closed via either the internal control-plane bearer
+        token (``WORKBENCH_SORTIE_TOKEN``) or a signed-in planner session.
+        """
+        authorized = _matches_internal_bearer(internal_token, request.headers.get("authorization"))
+        if not authorized and current_identity is not None:
+            who = await current_identity(request)
+            if who is not None and who.has(PLANNER):
+                authorized = True
+        if not authorized:
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "unauthorized", "message": "authentication required"},
+            )
+        if project:
+            rt = projects.get(project)
+        elif projects.runtimes:
+            rt = next(iter(projects.runtimes.values()))
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "no_planning_store", "message": "no planning store configured"},
+            )
+        snap = await asyncio.to_thread(_build_planning_store_snapshot, rt.store)
+        return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
     return router

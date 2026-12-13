@@ -265,13 +265,15 @@ func (c *HTTPHatchetClient) EmitEvent(ctx context.Context, ev HatchetEvent) (Emi
 		return EmitResult{}, errors.New("hatchet client is nil")
 	}
 	eventData := map[string]any{
-		"event_id":    ev.EventID,
-		"source":      ev.Source,
-		"fingerprint": ev.Fingerprint,
-		"trigger":     ev.Trigger,
-		"occurred_at": ev.OccurredAt.UTC().Format(time.RFC3339Nano),
-		"correlation": ev.Correlation,
-		"payload":     ev.Payload,
+		"event_id":             ev.EventID,
+		"event_kind":           ev.Key,
+		"source":               ev.Source,
+		"fingerprint":          ev.Fingerprint,
+		"incident_fingerprint": ev.Fingerprint,
+		"trigger":              ev.Trigger,
+		"occurred_at":          ev.OccurredAt.UTC().Format(time.RFC3339Nano),
+		"correlation":          ev.Correlation,
+		"payload":              ev.Payload,
 	}
 	additionalMeta := map[string]string{
 		"correlation_id": ev.Correlation.CorrelationID,
