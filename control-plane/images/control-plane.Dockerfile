@@ -15,9 +15,9 @@ RUN mkdir -p /out && if [ -x /staged/cpctl ] && [ -x /staged/cp-egress ] && [ -x
       cd control-plane && go build -ldflags "-s -w" -o /out/ ./cmd/cpctl ./cmd/cp-egress ./cmd/cp-probe; \
     fi
 
-FROM ghcr.io/nolabs-ai/nono:0.82.0@sha256:a1b6d0f8ab477b640ff05f33718faee3096879df96b78e03c1bdfbcf3dc7bcfb AS nono
+FROM ghcr.io/nolabs-ai/nono:0.83.0@sha256:e5d5b91dc7a7ade7d413b72cb3d93d69d8a2f0d19610d339895343b3663b510d AS nono
 
-FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="control-plane" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
