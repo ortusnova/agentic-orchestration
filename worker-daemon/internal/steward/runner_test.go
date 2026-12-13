@@ -721,3 +721,36 @@ workflows:
 		}
 	}
 }
+
+func TestRunnerRoleFilteringAndUnknownRoleFailsClosed(t *testing.T) {
+	enabled := true
+	base := RunnerConfig{
+		Workflows: WorkflowsFileConfig{
+			DeployEnv: "prod",
+			StateDir:  t.TempDir(),
+			DryRun:    true,
+			Workflows: map[string]WorkflowToggle{
+				WorkflowOpsTriage:      {Enabled: &enabled},
+				WorkflowOpsRepair:      {Enabled: &enabled},
+				WorkflowSpecSteward:    {Enabled: &enabled},
+				WorkflowPlannerSteward: {Enabled: &enabled},
+			},
+		},
+	}
+
+	filtered := base
+	filtered.Roles = []string{WorkflowOpsTriage, WorkflowSpecSteward}
+	r, err := NewRunner(filtered, RunnerDependencies{SkipWorkerInit: true})
+	if err != nil {
+		t.Fatalf("NewRunner filtered: %v", err)
+	}
+	if got := r.Workflows(); !slices.Equal(got, []string{WorkflowOpsTriage, WorkflowSpecSteward}) {
+		t.Fatalf("Workflows() = %v, want [ops-triage spec-steward]", got)
+	}
+
+	bad := base
+	bad.Roles = []string{"bogus-steward"}
+	if _, err := NewRunner(bad, RunnerDependencies{SkipWorkerInit: true}); err == nil {
+		t.Fatal("expected unknown steward role to fail closed")
+	}
+}

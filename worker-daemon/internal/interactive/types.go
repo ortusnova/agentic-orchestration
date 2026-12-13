@@ -1,6 +1,6 @@
 // Package interactive implements the durable Hatchet interactive:sandbox-lease
 // workflow for human-first interactive sandbox sessions across gVisor warm
-// pools (nested: false) and taichi smolvm microVMs (nested: true), using the
+// pools (nested: false) and nested smolvm microVMs (nested: true), using the
 // pluggable workspace.WorkspaceProvider contract (git://, scratch://, files://).
 package interactive
 
@@ -120,7 +120,7 @@ func (r LeaseRequest) Validate() error {
 }
 
 // TargetBackend returns the sandbox runtime target for the requested nesting
-// capability: gVisor warm pool for nested=false, smolvm (taichi) for nested=true.
+// capability: gVisor warm pool for nested=false, smolvm for nested=true.
 func TargetBackend(nested bool) string {
 	if nested {
 		return hatchet.BackendSmolvm
@@ -132,7 +132,7 @@ func TargetBackend(nested bool) string {
 // sandbox lease:
 //   - nested: false -> non-nested placement preferring the gVisor warm pool
 //     (k8s-sandbox / gvisor) while preserving scarce smolvm / GPU hosts.
-//   - nested: true  -> hard nested + smolvm placement routing to taichi.
+//   - nested: true  -> hard nested + smolvm placement routing to nested smolvm workers.
 func RouteRequirements(req LeaseRequest) hatchet.StepRequirements {
 	sr := hatchet.StepRequirements{
 		DeployEnv:         req.DeployEnv,

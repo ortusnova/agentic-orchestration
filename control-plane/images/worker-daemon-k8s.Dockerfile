@@ -31,7 +31,7 @@ LABEL org.opencontainers.image.title="worker-daemon-k8s" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
       org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --user-group --home-dir /var/lib/worker-daemon --no-create-home worker-daemon \
  && install -d -o 10001 -g 10001 -m 0700 /var/lib/worker-daemon \

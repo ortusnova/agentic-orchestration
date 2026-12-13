@@ -436,7 +436,7 @@ ael.Decision("single_worker_binary") {
     title = "Single Unified Capability-Advertising Worker Daemon"
     statement = "All worker inventory hosts (bare-metal/VM hosts and in-cluster gVisor pools) run one worker-daemon binary advertising capabilities, packs, and warm baselines."
     rationale = "Separate runner daemons cause split-brain resource accounting, unadvertised pack faults, and host-pinned bottlenecks."
-    governs = [ref.component("worker_daemon"), ref.component("worker_steward_legacy")]
+    governs = [ref.component("worker_daemon")]
     rejected_alternatives = {
         separate_steward_worker_binary = "cmd/steward-worker was split out solely to dodge an overnight merge conflict and must fold back into worker-daemon."
         self_hosted_gha_runners = "Standalone self-hosted CI runners bypass worker-daemon PSI/headroom gating and serialize CI outside the worker inventory."
