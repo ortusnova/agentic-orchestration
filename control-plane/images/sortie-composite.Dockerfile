@@ -14,7 +14,8 @@ COPY agentic-orchestration/acp-broker/go.mod acp-broker/
 RUN cd acp-broker && go mod download
 COPY agentic-orchestration/acp-broker/ acp-broker/
 RUN cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-broker
-COPY agentic-orchestration/control-plane/go.mod control-plane/
+COPY agentic-orchestration/pkg/ pkg/
+COPY agentic-orchestration/control-plane/go.mod agentic-orchestration/control-plane/go.sum* control-plane/
 RUN cd control-plane && go mod download
 COPY agentic-orchestration/control-plane/ control-plane/
 RUN cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe \

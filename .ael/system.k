@@ -116,6 +116,7 @@ ext.Deployable("ao_control") {
         ref.interface("acp_tunnel"),
     ]
     uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass admission, budget, and protected_paths policies fail-closed." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals, enforce RBAC roles (operator/planner/approver), and support optional MFA step-up." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger and manage durable Hatchet workflows." }
         ael.Use(ref.component("cnpg")) { purpose = "Persist authoritative workstreams, stories, RBAC approval audit logs, sessions, and deliveries." }
@@ -147,6 +148,7 @@ ext.Deployable("worker_daemon") {
     runtime = "go_single_binary"
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, security boundaries, and protected_paths fail-closed across adapters and stewards." }
         ael.Use(ref.component("pomerium")) { purpose = "Authenticate outbound mTLS connections from remote worker hosts." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Register capabilities/packs/baselines and execute durable workflow steps." }
         ael.Use(ref.component("ao_control")) {
@@ -211,6 +213,20 @@ ext.Library("openspec") {
         ael.Forbid(ref.component("workbench")) { reason = "pkg/openspec never depends on transitional Python workbench." }
         ael.Forbid(ref.component("org_context")) { reason = "pkg/openspec has zero coupling to optional org-context." }
         ael.Forbid(ref.component("hatchet")) { reason = "pkg/openspec is pure spec/DAG parsing logic with no orchestrator coupling." }
+    ]
+}
+
+ext.Library("workclass_policy") {
+    title = "WorkClass Policy Library (Canonical Go pkg/workclass)"
+    statement = "Single canonical Go module implementing the unified workclasses.json schema, embedded presets, overlay loader, fail-closed case-insensitive union protected_paths boundaries, and deterministic policy evaluator."
+    runtime = "go_library"
+    preserves = [ref.invariant("workclass_fail_closed")]
+    forbids = [
+        ael.Forbid(ref.component("ao_control")) { reason = "Policy library is a pure leaf module and never imports control-plane packages." }
+        ael.Forbid(ref.component("worker_daemon")) { reason = "Policy library is a pure leaf module and never imports worker-daemon packages." }
+        ael.Forbid(ref.component("workbench")) { reason = "Policy library has zero coupling to transitional Python workbench." }
+        ael.Forbid(ref.component("org_context")) { reason = "Policy library has zero coupling to optional org-context." }
+        ael.Forbid(ref.component("hatchet")) { reason = "Policy library is pure policy logic with no orchestrator coupling." }
     ]
 }
 
@@ -292,7 +308,7 @@ ael.Constraint("deployment_agnostic_platform") {
     title = "Deployment-Agnostic Redistributable Platform"
     statement = "agentic-orchestration contains zero deployment-specific hostnames, personal domains, or fixed machine inventories; every installation supplies its own worker inventory and config."
     category = "policy"
-    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workbench"), ref.component("planlib"), ref.component("openspec")]
+    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workclass_policy"), ref.component("openspec"), ref.component("workbench"), ref.component("planlib")]
 }
 
 ael.Invariant("workclass_fail_closed") {
@@ -467,6 +483,11 @@ impl.Bind(ref.component("smol_builder")) {
 impl.Bind(ref.component("openspec")) {
     owns = [impl.glob("pkg/openspec/**")]
     code = [impl.symbol("Validate", file="pkg/openspec/validate.go")]
+}
+
+impl.Bind(ref.component("workclass_policy")) {
+    owns = [impl.glob("pkg/workclass/**")]
+    code = [impl.symbol("NewPolicyEvaluator", file="pkg/workclass/evaluator.go")]
 }
 
 impl.Bind(ref.component("planlib")) {

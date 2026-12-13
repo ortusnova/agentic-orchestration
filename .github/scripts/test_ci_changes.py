@@ -45,7 +45,7 @@ class TestCIChanges(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = pathlib.Path(self.tmp.name)
         git(str(self.repo), "init", "-b", "main")
-        for d in ["acp-broker", "control-plane", "pkg/openspec", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "specs"]:
+        for d in ["pkg/workclass", "pkg/openspec", "acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "specs"]:
             write(self.repo / d / "README.md", f"{d}\n")
         write(self.repo / "LICENSE", "AGPL\n")
         write(self.repo / "Makefile", "all:\n")
@@ -78,6 +78,7 @@ class TestCIChanges(unittest.TestCase):
         )
         self.assertTrue(plan["worker-daemon"]["run"])
         self.assertTrue(plan["deploy"]["run"])  # deploy tests build worker-daemon
+        self.assertFalse(plan["pkg/workclass"]["run"])
         self.assertFalse(plan["control-plane-live"]["run"])
         self.assertFalse(plan["acp-broker"]["run"])
         self.assertFalse(plan["control-plane"]["run"])
@@ -103,6 +104,7 @@ class TestCIChanges(unittest.TestCase):
         )
         self.assertTrue(plan["org-context"]["run"])
         self.assertTrue(plan["control-plane-live"]["run"])
+        self.assertFalse(plan["pkg/workclass"]["run"])
         self.assertFalse(plan["acp-broker"]["run"])
         self.assertFalse(plan["control-plane"]["run"])
         self.assertFalse(plan["pkg/openspec"]["run"])
@@ -110,6 +112,32 @@ class TestCIChanges(unittest.TestCase):
         self.assertFalse(plan["worker-daemon"]["run"])
         self.assertFalse(plan["workbench"]["run"])
         self.assertFalse(plan["deploy"]["run"])
+        self.assertFalse(plan["repo"]["run"])
+
+    def test_pkg_workclass_pr_triggers_dependents_and_live(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/pkg-wc")
+        write(self.repo / "pkg" / "workclass" / "schema.go", "package workclass\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "pkg/workclass change")
+        head_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            base_sha=self.main_sha,
+            head_sha=head_sha,
+            gh_api_fn=lambda _: {"workflow_runs": []},
+        )
+        self.assertTrue(plan["pkg/workclass"]["run"])
+        self.assertFalse(plan["pkg/openspec"]["run"])
+        self.assertTrue(plan["control-plane"]["run"])
+        self.assertTrue(plan["worker-daemon"]["run"])
+        self.assertTrue(plan["control-plane-live"]["run"])
+        self.assertTrue(plan["deploy"]["run"])
+        self.assertFalse(plan["acp-broker"]["run"])
+        self.assertFalse(plan["smol-builder"]["run"])
+        self.assertFalse(plan["workbench"]["run"])
+        self.assertFalse(plan["org-context"]["run"])
         self.assertFalse(plan["repo"]["run"])
 
     def test_fix_push_reuses_passing_run_for_unchanged_components(self) -> None:
@@ -277,6 +305,7 @@ class TestCIChanges(unittest.TestCase):
             gh_api_fn=lambda _: {"workflow_runs": []},
         )
         self.assertTrue(plan["pkg/openspec"]["run"])
+        self.assertFalse(plan["pkg/workclass"]["run"])
         self.assertTrue(plan["control-plane"]["run"])
         self.assertTrue(plan["worker-daemon"]["run"])
         self.assertTrue(plan["control-plane-live"]["run"])

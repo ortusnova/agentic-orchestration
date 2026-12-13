@@ -13,7 +13,8 @@ RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
     else \
       cd acp-broker && go build -ldflags "-s -w" -o /out/acp-broker ./cmd/acp-broker; \
     fi
-COPY control-plane/go.mod control-plane/
+COPY pkg/ pkg/
+COPY control-plane/go.mod control-plane/go.sum* control-plane/
 RUN cd control-plane && (([ -x /staged/cp-probe ] && [ -x /staged/acp-gateway-relay ]) || go mod download)
 COPY control-plane/ control-plane/
 RUN if [ -x /staged/cp-probe ]; then \
