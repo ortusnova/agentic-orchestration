@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -745,7 +746,7 @@ func TestHTTPHatchetClient_InjectsTokenAndRedactsErrors(t *testing.T) {
 	if !receipt.Accepted || receipt.WorkflowRunID != "hatchet-id-42" {
 		t.Fatalf("receipt = %+v", receipt)
 	}
-	if sawPath != "/api/v1/tenants/tenant-prod/workflows/engineering/trigger" {
+	if sawPath != "/api/v1/stable/tenants/tenant-prod/workflow-runs/trigger" {
 		t.Errorf("submit path = %q", sawPath)
 	}
 
@@ -760,5 +761,78 @@ func TestHTTPHatchetClient_InjectsTokenAndRedactsErrors(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "[REDACTED]") {
 		t.Fatalf("error missing [REDACTED]: %v", err)
+	}
+}
+
+func TestHTTPHatchetClient_EmitEventGRPC(t *testing.T) {
+	const secretToken = "hatchet-grpc-secret-token-xyz"
+	var sawPath, sawCT, sawAuth string
+	var sawBody []byte
+
+	// Stand up an h2c HTTP/2 server mimicking Hatchet v1 EventsService.Push.
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawPath = r.URL.Path
+		sawCT = r.Header.Get("Content-Type")
+		sawAuth = r.Header.Get("Authorization")
+		sawBody, _ = io.ReadAll(r.Body)
+
+		// Encode protobuf Event{tenant_id: "t-1", event_id: "ev-grpc-99"}
+		var respMsg []byte
+		respMsg = appendProtoBytes(respMsg, 1, []byte("t-1"))
+		respMsg = appendProtoBytes(respMsg, 2, []byte("ev-grpc-99"))
+		frame := make([]byte, 5+len(respMsg))
+		frame[0] = 0
+		frame[1] = byte(len(respMsg) >> 24)
+		frame[2] = byte(len(respMsg) >> 16)
+		frame[3] = byte(len(respMsg) >> 8)
+		frame[4] = byte(len(respMsg))
+		copy(frame[5:], respMsg)
+
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(frame)
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	protos := new(http.Protocols)
+	protos.SetUnencryptedHTTP2(true)
+	srv.Config.Protocols = protos
+	srv.Start()
+	defer srv.Close()
+
+	client, err := NewHTTPHatchetClient(HTTPHatchetConfig{
+		BaseURL: "http://hatchet-api.invalid:8080",
+		GRPCURL: srv.URL,
+		Tenant:  "tenant-prod",
+		Token:   secretToken,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHatchetClient: %v", err)
+	}
+	res, err := client.EmitEvent(context.Background(), HatchetEvent{
+		Key:         "alert.fired",
+		EventID:     "ev-local-1",
+		Source:      SourceOpenObserve,
+		Fingerprint: "fp-grpc-1",
+		OccurredAt:  time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC),
+		Payload:     map[string]any{"alert": "pod-oom"},
+	})
+	if err != nil {
+		t.Fatalf("EmitEvent gRPC: %v", err)
+	}
+	if !res.Accepted || res.HatchetEventID != "ev-grpc-99" {
+		t.Fatalf("EmitEvent gRPC result = %+v", res)
+	}
+	if sawPath != "/EventsService/Push" {
+		t.Errorf("path = %q, want /EventsService/Push", sawPath)
+	}
+	if sawCT != "application/grpc" {
+		t.Errorf("Content-Type = %q", sawCT)
+	}
+	if sawAuth != "Bearer "+secretToken {
+		t.Errorf("Authorization = %q", sawAuth)
+	}
+	if len(sawBody) < 10 || !bytes.Contains(sawBody, []byte("alert.fired")) {
+		t.Errorf("unexpected gRPC request frame len=%d", len(sawBody))
 	}
 }

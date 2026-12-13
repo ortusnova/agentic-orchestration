@@ -164,6 +164,8 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.StringVar(&roMCP.FactoryState.ZotUsername, "zot-user", "", "optional zot basic auth username")
 	fs.StringVar(&roMCP.FactoryState.ZotPasswordFile, "zot-password-file", "", "optional zot basic auth password secret file")
 	fs.StringVar(&roMCP.FactoryState.HatchetURL, "hatchet-url", "", "optional Hatchet API URL for factory-state MCP")
+	var hatchetGRPCURLFlag string
+	fs.StringVar(&hatchetGRPCURLFlag, "hatchet-grpc-url", "", "optional Hatchet engine gRPC URL (e.g. http://hatchet-engine:7070) for v1 EventsService.Push; also via CP_HATCHET_GRPC_URL")
 	fs.StringVar(&roMCP.FactoryState.HatchetTenant, "hatchet-tenant", "", "optional default Hatchet tenant ID")
 	fs.StringVar(&roMCP.FactoryState.HatchetTokenFile, "hatchet-token-file", "", "optional Hatchet bearer token secret file")
 	fs.StringVar(&roMCP.FactoryState.EgressUsageURL, "egress-usage-url", "", "optional external egress usage URL for factory-state MCP")
@@ -240,6 +242,7 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	cfg.ReadOnlyMCP = roCfg
 
 	hatchetURL := firstNonEmptyStr(roMCP.FactoryState.HatchetURL, os.Getenv("CP_HATCHET_URL"))
+	hatchetGRPCURL := firstNonEmptyStr(hatchetGRPCURLFlag, os.Getenv("CP_HATCHET_GRPC_URL"))
 	hatchetTenant := firstNonEmptyStr(roMCP.FactoryState.HatchetTenant, os.Getenv("CP_HATCHET_TENANT"))
 	hatchetTokenFile := firstNonEmptyStr(roMCP.FactoryState.HatchetTokenFile, os.Getenv("CP_HATCHET_TOKEN_FILE"))
 	var hatchetClient *workstream.HTTPHatchetClient
@@ -252,9 +255,10 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	if err != nil {
 		return "", egress.Config{}, err
 	}
-	if (intakeEnabled || wsEnabled) && (hatchetURL != "" || hatchetTenant != "" || hatchetTokenFile != "") {
+	if (intakeEnabled || wsEnabled) && (hatchetURL != "" || hatchetGRPCURL != "" || hatchetTenant != "" || hatchetTokenFile != "") {
 		hc, hcErr := workstream.NewHTTPHatchetClient(workstream.HTTPHatchetConfig{
 			BaseURL:   hatchetURL,
+			GRPCURL:   hatchetGRPCURL,
 			Tenant:    hatchetTenant,
 			TokenFile: hatchetTokenFile,
 		})

@@ -119,7 +119,7 @@ deliverables:
 	var hatchetAuthSeen string
 	fakeHatchet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hatchetAuthSeen = r.Header.Get("Authorization")
-		if r.URL.Path == "/api/v1/tenants/tenant-prod/workflow-runs" {
+		if r.URL.Path == "/api/v1/stable/tenants/tenant-prod/workflow-runs" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"rows": []any{
 					map[string]any{
