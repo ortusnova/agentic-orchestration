@@ -14,15 +14,21 @@
     normalizeBillingMode,
   } from "../lib/billing";
   import { can } from "../lib/identity.svelte";
-  import { ACTION_TEXT, capacityText, duration, missingText, releaseText, WAIT_TEXT, WORKER_VERDICT_TEXT, type Fleet } from "../lib/fleet";
-  import { graphHref, watchHref } from "../lib/router";
+  import { ACTION_TEXT, capacityText, duration, releaseText, WAIT_TEXT, WORKER_VERDICT_TEXT, type Fleet } from "../lib/fleet";
+  import { graphHref } from "../lib/router";
   import TopBar, { type Tab } from "./TopBar.svelte";
 
-  /** Every worker host: its capacity and use, its jobs with their story,
-   * phase, step and time, what waits on it and why, the machines no Sortie
-   * started; and every open pull request of a story with what it waits on.
-   * It follows the graph's stream, so it updates live. */
-  let { fleet, slug, projectName = "", tabs = [], egress = null, onoverride, actions }: {
+  /** Capability-advertising Hatchet workers, active runs, and LLM spend/quotas
+   * driven by /api/projects/{slug}/graph + SSE and /api/projects/{slug}/egress/usage. */
+  let {
+    fleet,
+    slug,
+    projectName = "",
+    tabs = [],
+    egress = null,
+    onoverride,
+    actions,
+  }: {
     fleet: Fleet | null | undefined;
     slug: string;
     projectName?: string;
@@ -110,27 +116,50 @@
 
 <main class="workers" aria-label="Workers">
   {#if fleet?.error}<p class="band alert" role="alert">The workers could not be computed: {fleet.error}</p>{/if}
-  {#each fleet?.sorties.filter((s) => !s.reachable) ?? [] as s (s.name)}
-    <p class="band warn" role="status" data-unreachable={s.name}>{s.name}'s Sortie is unreachable{s.error ? `: ${s.error}` : ""}. Its workers are not shown.</p>
-  {/each}
-  {#each fleet?.sorties.filter((s) => s.reachable && s.missing?.length) ?? [] as s (s.name)}
-    <p class="band warn" role="status" data-missing={s.name}>{missingText(s.name, s.missing ?? [])}</p>
-  {/each}
+  {#if fleet?.hatchet && !fleet.hatchet.reachable}
+    <p class="band warn" role="status" data-hatchet-unreachable>
+      Hatchet is unreachable{fleet.hatchet.error ? `: ${fleet.hatchet.error}` : ""}. Active worker registrations cannot be refreshed.
+    </p>
+  {/if}
   {#if !fleet?.workers.length}
-    <div class="empty"><b>No worker reports yet</b>The workers appear once a Sortie answers with its state.</div>
+    <div class="empty"><b>No Hatchet workers registered yet</b>Workers appear here as soon as <code>worker-daemon</code> registers capabilities with Hatchet.</div>
   {/if}
 
-  {#each fleet?.workers ?? [] as w (w.sortie + "/" + w.name)}
+  {#each fleet?.workers ?? [] as w (w.id ?? w.name)}
     {@const showJobUsage = w.jobs.some((j) => hasBillingTelemetry(j)) || w.stuck.some((s) => hasBillingTelemetry(s))}
     <section class="row" data-worker-row={w.name} aria-labelledby="w-{w.name}">
       <header>
         <h2 id="w-{w.name}">{w.name}<span class="chip {w.verdict}">{WORKER_VERDICT_TEXT[w.verdict]}</span></h2>
-        <p class="cap">{w.remote ? `worker of ${w.sortie}'s Sortie` : `${w.sortie}'s Sortie runs here`}{w.last_seen ? ` · seen ${ago(w.last_seen)}` : ""}</p>
+        <p class="cap">Hatchet worker{w.last_seen ? ` · seen ${ago(w.last_seen)}` : ""}</p>
         <ul class="use" data-capacity>{#each capacityText(w) as c (c)}<li>{c}</li>{/each}</ul>
+
+        {#if w.capabilities?.length || w.packs?.length || w.warm_baselines?.length}
+          <div class="attrs">
+            {#if w.capabilities?.length}
+              <div class="attr-group" data-capabilities>
+                <span class="attr-label">Capabilities</span>
+                {#each w.capabilities as cap (cap)}<span class="chip attr-chip">{cap}</span>{/each}
+              </div>
+            {/if}
+            {#if w.packs?.length}
+              <div class="attr-group" data-packs>
+                <span class="attr-label">Packs</span>
+                {#each w.packs as pack (pack)}<span class="chip attr-chip pack">{pack}</span>{/each}
+              </div>
+            {/if}
+            {#if w.warm_baselines?.length}
+              <div class="attr-group" data-warm-baselines>
+                <span class="attr-label">Warm baselines</span>
+                {#each w.warm_baselines as base (base)}<span class="chip attr-chip baseline">{base}</span>{/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         <ul class="reasons">{#each w.reasons as r, i (i)}<li data-reason={r.code}>{r.text}</li>{/each}</ul>
       </header>
 
-      <h3>Jobs</h3>
+      <h3>Active runs</h3>
       {#if w.jobs.length || w.stuck.length}
         <table>
           <thead>
@@ -145,12 +174,15 @@
             </tr>
           </thead>
           <tbody>
-            {#each w.jobs as j (j.identifier)}
-              <tr data-job={j.identifier} class:held={!!j.hold}>
+            {#each w.jobs as j (j.workflow_run_id ?? j.identifier ?? j.key)}
+              <tr data-job={j.identifier ?? j.key} class:held={!!j.hold}>
                 <td class="mono">{j.slot ?? ""}</td>
-                <td>{#if j.key}<a href={storyHref(j.key)}>{j.label}</a>{:else}{j.label}{/if}<small>{j.identifier}</small></td>
+                <td>
+                  {#if j.key}<a href={storyHref(j.key)}>{j.label ?? j.key}</a>{:else}{j.label ?? j.identifier}{/if}
+                  {#if j.identifier || j.workflow_run_id}<small>{j.identifier ?? j.workflow_run_id}</small>{/if}
+                </td>
                 <td>{j.phase_text}{#if j.hold}<small class="warn">{j.hold.reason}</small>{/if}</td>
-                <td class="mono" data-step>{j.step ?? (w.known?.steps === false ? "not reported by its Sortie" : "—")}{#if j.step_at}<small>{ago(j.step_at)}</small>{/if}</td>
+                <td class="mono" data-step>{j.step ?? "—"}{#if j.step_at}<small>{ago(j.step_at)}</small>{/if}</td>
                 {#if showJobUsage}
                   <td class="n" data-job-billing={hasBillingTelemetry(j) ? normalizeBillingMode(j.billing_mode) : undefined}>
                     {#if hasBillingTelemetry(j)}
@@ -161,14 +193,14 @@
                   </td>
                 {/if}
                 <td class="n">{duration(j.elapsed)}</td>
-                <td>{#if j.key && j.identifier}<a class="btn" data-act="open" href={watchHref(slug, j.key, j.identifier)}>{ACTION_TEXT.open}</a>{/if}</td>
+                <td>{#if j.key}<a class="btn" data-act="open" href={storyHref(j.key)}>{ACTION_TEXT.story}</a>{/if}</td>
               </tr>
             {/each}
-            {#each w.stuck as s (s.identifier)}
-              <tr data-job={s.identifier} class="held">
+            {#each w.stuck as s (s.workflow_run_id ?? s.identifier ?? s.key)}
+              <tr data-job={s.identifier ?? s.key} class="held">
                 <td class="mono">{s.slot ?? ""}</td>
-                <td>{#if s.key}<a href={storyHref(s.key)}>{s.label}</a>{:else}{s.label}{/if}<small>{s.identifier}</small></td>
-                <td colspan="2" class="warn">stuck: {s.reason}</td>
+                <td>{#if s.key}<a href={storyHref(s.key)}>{s.label ?? s.key}</a>{:else}{s.label ?? s.identifier}{/if}<small>{s.identifier}</small></td>
+                <td colspan="2" class="warn">held: {s.reason}</td>
                 {#if showJobUsage}
                   <td class="n" data-job-billing={hasBillingTelemetry(s) ? normalizeBillingMode(s.billing_mode) : undefined}>
                     {#if hasBillingTelemetry(s)}
@@ -179,7 +211,7 @@
                   </td>
                 {/if}
                 <td class="n">{duration(s.since != null ? now - s.since : null)}</td>
-                <td>{#if s.key}<a class="btn go" data-act={s.action} href={storyHref(s.key)}>{s.action ? ACTION_TEXT[s.action] : ACTION_TEXT.story}</a>{/if}</td>
+                <td>{#if s.key}<a class="btn go" data-act={s.action ?? "story"} href={storyHref(s.key)}>{s.action ? ACTION_TEXT[s.action] : ACTION_TEXT.story}</a>{/if}</td>
               </tr>
             {/each}
           </tbody>
@@ -188,8 +220,8 @@
         <p class="cap">Nothing runs on {w.name}.</p>
       {/if}
 
-      <h3>What waits on {w.name}</h3>
       {#if w.waits.length}
+        <h3>Queued for {w.name}</h3>
         <ul class="waits">
           {#each w.waits as x, i (i)}
             <li data-wait={x.kind} data-wait-for={x.identifier ?? x.label}>
@@ -199,21 +231,6 @@
             </li>
           {/each}
         </ul>
-      {:else}
-        <p class="cap">Nothing waits on {w.name}.</p>
-      {/if}
-
-      <h3>Machines Sortie did not start</h3>
-      {#if w.known?.unmanaged === false}
-        <p class="cap warn" data-unmanaged-unknown>{w.sortie}'s Sortie does not report the machines on {w.name} it did not start, so they cannot be shown.</p>
-      {:else if w.unmanaged.length}
-        <ul class="waits">
-          {#each w.unmanaged as m (m.name)}
-            <li data-unmanaged={m.name}><b class="mono">{m.name}</b> {m.state ? `${m.state}, ` : ""}for {m.age_text}</li>
-          {/each}
-        </ul>
-      {:else}
-        <p class="cap">None: every machine on {w.name} is Sortie's.</p>
       {/if}
     </section>
   {/each}
@@ -240,7 +257,12 @@
 
   {#if showEgress}
     <section class="row" data-egress-usage aria-labelledby="egress-h">
-      <h2 id="egress-h">LLM spend &amp; quotas</h2>
+      <h2 id="egress-h">
+        LLM spend &amp; quotas
+        {#if egress?.acp_breaker?.state}
+          <span class="chip {egress.acp_breaker.state === 'open' ? 'stuck' : 'moving'}" data-acp-breaker>ACP breaker: {egress.acp_breaker.state}</span>
+        {/if}
+      </h2>
       {#if egress?.warnings?.length}
         {#each egress.warnings as warn, i (i)}
           <p class="cap warn" role="status">{warn}</p>
@@ -434,10 +456,10 @@
   .band { margin: 0 -40px; padding: 9px 40px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
   .band.alert { border-color: #e9b8b3; background: #fbeceb; color: #8f241d; }
   .band.warn { border-color: #ecd9a8; background: var(--amber-tint); color: var(--amber-ink); }
-  .empty { margin: 80px 0; max-width: 44ch; color: var(--mute); }
+  .empty { margin: 80px 0; max-width: 48ch; color: var(--mute); }
   .empty b { display: block; margin-bottom: 4px; font: italic 400 20px var(--font-serif); color: var(--ink); }
   .row { padding: 22px 0 6px; border-bottom: 1px solid var(--line); }
-  h2 { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
+  h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
   h3 { margin: 14px 0 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mute); }
   .chip { padding: 1px 8px; border: 1px solid var(--line); border-radius: var(--r-pill); font-size: 11px; font-weight: 700; color: var(--mute); }
   .chip.stuck { border-color: #e9b8b3; background: #fbeceb; color: #8f241d; }
@@ -448,6 +470,12 @@
   .chip.conf-high { border-color: #bcd6c6; background: var(--done-tint); color: var(--done); }
   .chip.conf-medium { border-color: #c5d3ea; background: #eef4fc; color: #1d4b8f; }
   .chip.conf-low, .chip.conf-uncalibrated { border-color: #ecd9a8; background: var(--amber-tint); color: var(--amber-ink); }
+  .attrs { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 8px; }
+  .attr-group { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .attr-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--mute); }
+  .attr-chip { font-family: var(--font-mono); font-weight: 600; color: var(--ink); background: var(--panel); }
+  .attr-chip.pack { border-color: #c5d3ea; background: #eef4fc; color: #1d4b8f; }
+  .attr-chip.baseline { border-color: #bcd6c6; background: var(--done-tint); color: var(--done); }
   .mode-strip { display: flex; flex-wrap: wrap; gap: 10px; list-style: none; margin: 12px 0 6px; }
   .mode-card { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--panel); font-size: 12.5px; font-variant-numeric: tabular-nums; }
   .mode-val { font-weight: 700; }

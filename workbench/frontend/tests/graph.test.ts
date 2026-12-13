@@ -56,7 +56,7 @@ describe("graph pane: node encoding", () => {
     expect(card("billing")!.classList.contains("todo")).toBe(true);
     expect(card("billing")!.querySelector(".t")!.textContent).toBe("Title billing");
     expect(card("billing")!.querySelector(".st")!.textContent).toBe("Todo");
-    expect(card("billing")!.querySelector(".id")!.textContent).toBe("HULY-7");
+    expect(card("billing")!.querySelector(".id")!.textContent).toBe("STORY-7");
   });
 
   it("an unplanned story has the unplanned fill and a no-spec marker", () => {
@@ -109,7 +109,7 @@ describe("graph pane: live redraw", () => {
     expect(canvas.scrollLeft).toBe(120);
   });
 
-  it("keeps the selection when the selected node's tracker state changes", () => {
+  it("keeps the selection when the selected node's state changes", () => {
     const h = render();
     click(card("billing"));
     const next = planDoc();
@@ -119,29 +119,11 @@ describe("graph pane: live redraw", () => {
     expect(card("billing")!.classList.contains("prog")).toBe(true);
     expect(card("billing")!.getAttribute("aria-pressed")).toBe("true");
   });
-});
 
-describe("graph pane: from the home", () => {
-  const withMilestone = () => {
-    const doc = planDoc();
-    doc.home = { milestones: [{ id: "m1", title: "M1: accounts", short: "M1", changes: ["billing"] }] } as never;
-    return doc;
-  };
-
-  it("marks a milestone's changes at the project level, until cleared", () => {
-    app = mount(Harness, { target: document.body, props: { initial: withMilestone(), initialView: { epic: null, selected: null, showCross: true, mark: "m1" } } }) as typeof app;
-    flushSync();
-    expect(card("billing")!.classList.contains("marked")).toBe(true);
-    expect(card("billing")!.getAttribute("aria-label")).toContain("in M1");
-    expect(card("accounts-api")!.classList.contains("marked")).toBe(false);
-    expect(document.querySelector("[data-mark='m1']")!.textContent).toContain("M1: accounts");
-    click(document.querySelector(".unmark"));
-    expect(card("billing")!.classList.contains("marked")).toBe(false);
-  });
-
-  it("offers the home one link away", () => {
+  it("shows Hatchet live count in the top bar without any Sortie label", () => {
     render();
-    const tabs = [...document.querySelectorAll<HTMLAnchorElement>(".tabs a")];
-    expect(tabs.map((t) => [t.textContent, t.getAttribute("aria-current")])).toEqual([["Home", null], ["Graph", "page"]]);
+    const live = document.querySelector(".live")!.textContent!.trim();
+    expect(live).toContain("Hatchet · 1 running");
+    expect(document.body.textContent).not.toContain("Sortie");
   });
 });

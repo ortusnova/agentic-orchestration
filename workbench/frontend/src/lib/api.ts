@@ -1,10 +1,9 @@
-/** The workbench backend: the browser's only server. */
+/** The ao-control backend: the browser's only server. */
 import { clearAuthExpired, markAuthExpired, session, type About, type Identity } from "./identity.svelte";
 import type { BillingMode, QuotaConfidence } from "./billing";
-import type { Fleet } from "./fleet";
 import type { AttentionInbox, AttentionItem, HomeDelivery } from "./home";
 import { reportClientError } from "./telemetry";
-import type { MergedGraph, ProjectSummary, Supervisor, SyncStatus, TrackerProject } from "./types";
+import type { MergedGraph, ProjectSummary, SyncStatus } from "./types";
 
 export type { BillingMode, QuotaConfidence } from "./billing";
 
@@ -51,9 +50,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     reportClientError({ kind: "api_network", message: msg, path, status: 0 });
     throw err;
   }
-  // Forward-auth proxies (Authentik / ingress-nginx auth-signin) respond 302 to an external
-  // IdP origin when the session cookie expires. With `redirect: "manual"`, fetch surfaces
-  // `type === "opaqueredirect"` (status 0) instead of following cross-origin and failing CORS.
+  // Forward-auth proxies respond 302 to an external IdP origin when the session cookie expires.
+  // With `redirect: "manual"`, fetch surfaces `type === "opaqueredirect"` (status 0) instead of failing CORS.
   if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)) {
     if (session.identity !== null) markAuthExpired();
     throw new ApiError(401, "auth_expired", "Your session expired. Sign in again to continue.");
@@ -75,6 +73,17 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T;
 }
 
+export interface StoryDecisionBody {
+  reason?: string;
+}
+
+export interface StoryDecisionResponse {
+  story_id: string;
+  status: string;
+  decision?: string;
+  audit_id?: number;
+}
+
 export const api = {
   me: () => request<{ signed_in: boolean; mode: "oidc" | "local" | "proxy"; identity: Identity }>("GET", "/api/me"),
   authMode: () => request<{ mode: "oidc" | "local" | "proxy" }>("GET", "/api/auth/mode"),
@@ -82,12 +91,7 @@ export const api = {
   login: (password: string) => request<{ signed_in: boolean }>("POST", "/api/login", { password }),
   logout: () => request<{ signed_in: false; end_session_url: string | null }>("POST", "/api/logout"),
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
-  createProject: (body: { name: string; slug: string; huly_project: string }) =>
-    request<{ project: ProjectSummary; tracker: TrackerProject }>("POST", "/api/projects", body),
-  project: (slug: string) =>
-    request<{ project: ProjectSummary; tracker: TrackerProject | null; tracker_error: string | null }>("GET", projectPath(slug)),
-  renameProject: (slug: string, name: string) => request<{ project: ProjectSummary }>("PATCH", projectPath(slug), { name }),
-  deleteProject: (slug: string) => request<{ deleted: string; store_path: string; huly_project: string }>("DELETE", projectPath(slug)),
+  project: (slug: string) => request<{ project: ProjectSummary }>("GET", projectPath(slug)),
   inbox: (project?: string) =>
     request<AttentionInbox>("GET", project ? `/api/v1/inbox?project=${encodeURIComponent(project)}` : "/api/v1/inbox"),
   deliveries: (project?: string) =>
@@ -95,45 +99,28 @@ export const api = {
       "GET",
       project ? `/api/v1/deliveries?project=${encodeURIComponent(project)}` : "/api/v1/deliveries",
     ),
+  egressUsage: () => request<EgressUsage>("GET", "/api/egress/usage"),
   gateDecision: (gateId: string, body: { decision: "approve" | "reject"; reason?: string; comment?: string }) =>
     request<{ item: AttentionItem; audit_id: number }>("POST", `/api/ao/gates/${encodeURIComponent(gateId)}/decision`, body),
+  approveStory: (storyId: string, body: StoryDecisionBody = {}) =>
+    request<StoryDecisionResponse>("POST", `/api/v1/stories/${encodeURIComponent(storyId)}/approve`, body),
+  rejectStory: (storyId: string, body: StoryDecisionBody = {}) =>
+    request<StoryDecisionResponse>("POST", `/api/v1/stories/${encodeURIComponent(storyId)}/reject`, body),
+  cancelStory: (storyId: string, body: StoryDecisionBody = {}) =>
+    request<StoryDecisionResponse>("POST", `/api/v1/stories/${encodeURIComponent(storyId)}/cancel`, body),
 };
 
 export const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`;
 
-/** The routes of one project: its graph, sync, approval, and planning session. */
+/** Declarative project routes served by ao-control. */
 export function projectApi(slug: string) {
   const p = projectPath(slug);
   return {
     graph: () => request<MergedGraph>("GET", `${p}/graph`),
-    syncStatus: () => request<SyncStatus>("GET", `${p}/sync`),
     retrySync: () => request<SyncStatus>("POST", `${p}/sync/retry`),
-    approve: (target: { keys?: string[]; epic?: string }) => request<{ approved: string[] }>("POST", `${p}/approve`, target),
-    pullBack: (key: string) => request<unknown>("POST", `${p}/stories/pull-back`, { key }),
-    cancel: (key: string) => request<{ cancelled: string; rereview: string[] }>("POST", `${p}/stories/cancel`, { key }),
-    supersede: (key: string) => request<{ superseded: string; by: string }>("POST", `${p}/stories/supersede`, { key }),
-    answer: (key: string, text: string) => request<{ answered: string; identifier: string }>("POST", `${p}/stories/answer`, { key, text }),
-    supervisor: (op: "pause" | "resume", sortie: string | null = null) =>
-      request<{ supervisor: Supervisor | null }>("POST", `${p}/supervisor/${op}${sortie ? `?sortie=${encodeURIComponent(sortie)}` : ""}`),
-    seeNotifications: (ids: number[]) => request<{ seen: number }>("POST", `${p}/notifications/seen`, { ids }),
-    grantSessions: (key: string, sessions: number) =>
-      request<{ granted: number; sortie: string }>("POST", `${p}/stories/sessions`, { key, sessions }),
-    faultDone: (id: string) =>
-      request<{ done: string; resolved: boolean; released: string[]; last_check_error: string | null }>("POST", `${p}/faults/done`, { id }),
-    workers: () => request<Fleet>("GET", `${p}/workers`),
     egressUsage: () => request<EgressUsage>("GET", `${p}/egress/usage`),
     egressBudgetOverride: (body: BudgetOverrideBody) =>
       request<{ ok: boolean; subject: EgressSubjectUsage; override: EgressOverrideRecord }>("POST", `${p}/egress/budget-override`, body),
-    session: () => request<SessionStatus>("GET", `${p}/session`),
-    startSession: (message: string) => request<SessionStatus>("POST", `${p}/session`, { message }),
-    stopSession: () => request<SessionStatus>("DELETE", `${p}/session`),
-    command: (cmd: Record<string, unknown>) => request<unknown>("POST", `${p}/session/commands`, cmd),
-    sessionConfig: () => request<SessionConfig>("GET", `${p}/session/config`),
-    setSessionConfig: (category: ConfigCategory, value: string) => request<SessionConfig>("PUT", `${p}/session/config`, { category, value }),
-    sessionEvents: `${p}/session/events`,
-    workerMessages: (id: string) => request<{ commands: WorkerCommand[] }>("GET", `${p}/workers/${encodeURIComponent(id)}/messages`),
-    workerCommand: (id: string, cmd: Record<string, unknown>) => request<unknown>("POST", `${p}/workers/${encodeURIComponent(id)}/commands`, cmd),
-    workerEvents: (id: string) => `${p}/workers/${encodeURIComponent(id)}/events`,
     changeRequirements: <T>(change: string) =>
       request<{ capabilities: T }>("GET", `${p}/changes/${encodeURIComponent(change)}/requirements`),
     events: `${p}/events`,
@@ -197,7 +184,7 @@ export interface BillingModeSummary {
   cost_usd: number | null;
 }
 
-/** One job or workstream's cumulative LLM usage and quota status from cp-egress. */
+/** One job or workstream's cumulative LLM usage and quota status from egress metering. */
 export interface EgressSubjectUsage {
   id: string;
   scope: "job" | "workstream";
@@ -261,32 +248,9 @@ export interface BudgetOverrideBody {
   reason: string;
 }
 
-/** A command a person sent to a worker, and who sent it. */
-export interface WorkerCommand {
-  id: number;
-  op: string;
-  text: string | null;
-  session_id: string | null;
-  actor_id: string;
-  actor_name: string;
-  time: number;
-}
-
-export interface SessionStatus {
-  active: boolean;
-  key?: string;
-  acp_session_id?: string | null;
-  /** False for a session whose driver predates model choice: it cannot change model. */
-  can_configure?: boolean;
-  model?: string | null;
-  thought_level?: string | null;
-  error?: string | null;
-}
-
-/** The ACP config option categories a person may choose. */
+/** ACP config option categories for ModelPicker. */
 export type ConfigCategory = "model" | "thought_level";
 
-/** One choosable session config option, as the agent reports it over ACP. */
 export interface ConfigOption {
   id: string;
   category: ConfigCategory;
@@ -295,13 +259,7 @@ export interface ConfigOption {
   options: { value: string; name: string }[];
 }
 
-export interface SessionConfig {
-  options: ConfigOption[];
-  /** False while the session starts and its model is still being selected. */
-  ready: boolean;
-}
-
-/** Subscribe to graph updates; pauses cleanly if forward-auth expires. */
+/** Subscribe to graph SSE updates; pauses cleanly if forward-auth expires. */
 export function subscribeGraph(slug: string, onGraph: (g: MergedGraph) => void, onError?: () => void): () => void {
   const es = new EventSource(projectApi(slug).events, { withCredentials: true });
   es.addEventListener("graph", (e) => onGraph(JSON.parse((e as MessageEvent).data)));

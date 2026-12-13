@@ -6,12 +6,10 @@
   const PULL_STATE: Record<string, string> = { open: "open", closed: "closed unmerged", unknown: "lookup failed", pending: "checking" };
 
   let {
-    node, model, x, y, selected = false, near = false, marked, onselect, onopen,
+    node, model, x, y, selected = false, near = false, onselect, onopen,
   }: {
     node: GraphNode; model: GraphModel; x: number; y: number;
     selected?: boolean; near?: boolean;
-    /** The short name of the milestone the home marked this change for. */
-    marked?: string;
     onselect: (key: string) => void; onopen: (key: string) => void;
   } = $props();
 
@@ -25,8 +23,6 @@
     if (progress) return `${progress.done}/${progress.total} done`;
     if (cls === "done") return "complete";
     if (cls === "cancelled") return "cancelled";
-    if (node.question) return "waits on an answer";
-    if (node.failure?.source === "platform_fault") return "held by a platform fault";
     if (node.plan_status === "delivery_unconfirmed") {
       const p = node.delivery?.pulls.find((x) => x.state !== "merged");
       return p ? `${p.ref} ${PULL_STATE[p.state] ?? p.state}` : "delivery not confirmed";
@@ -47,9 +43,7 @@
     `${model.identifier(node)} ${node.title}, ${model.statusLabel(node)}` +
       (unplanned ? ", no spec" : "") +
       (node.plan_status && node.plan_status !== "draft" ? `, ${planStatusLabel(node.plan_status).toLowerCase()}` : "") +
-      (node.status === "draft" ? ", draft" : node.status === "orphaned" ? ", orphaned" : "") +
-      (marked ? `, in ${marked}` : "") +
-      (node.question ? ", asks a question" : ""),
+      (node.status === "draft" ? ", draft" : node.status === "orphaned" ? ", orphaned" : ""),
   );
 </script>
 
@@ -59,7 +53,6 @@
   class:unplanned
   class:sel={selected}
   class:near
-  class:marked={!!marked}
   class:draft={node.status === "draft"}
   class:orphaned={node.status === "orphaned"}
   data-key={node.plan_key}
@@ -80,7 +73,6 @@
   <span class="r3">
     <span class="meta" class:warn={node.plan_status === "needs_rereview" || node.plan_status === "delivery_unconfirmed" || node.plan_status === "needs_revision"} data-plan-status={node.plan_status ?? null}>{meta}</span>
     <span class="tags">
-      {#if marked}<span class="tag in-ms">{marked}</span>{/if}
       {#if node.status === "draft"}<span class="tag marker draft-tag">Draft</span>{/if}
       {#if node.status === "orphaned"}<span class="tag marker orphan-tag">Orphaned</span>{/if}
       {#if unplanned}<span class="tag nospec">No spec</span>{:else if node.has_spec}<span class="tag">OpenSpec</span>{/if}
@@ -104,8 +96,6 @@
   .card.draft { border-style: dashed; }
   .card.orphaned { opacity: 0.8; }
   .meta.warn { color: var(--amber-ink); font-weight: 700; }
-  .card.marked { outline: 2px solid var(--ink-rule); outline-offset: 3px; }
-  .tag.in-ms { background: var(--ink); border-color: var(--ink); color: #fff; font-weight: 600; }
   .card:hover { box-shadow: var(--shadow-lift); }
   .card.sel { box-shadow: var(--shadow-halo); }
   :global(.score.focused) .card:not(.sel):not(.near) { opacity: 0.45; }
@@ -136,6 +126,4 @@
   .badge.retry { background: #fff; color: var(--ink); border: 1px solid var(--amber); }
   .badge.budget { background: #fff; color: var(--alert); border: 1px solid var(--alert); }
   .badge.budget i { background: var(--alert); }
-  .badge.ask { background: var(--amber); color: var(--ink); }
-  .badge.ask i { background: var(--ink); }
 </style>
