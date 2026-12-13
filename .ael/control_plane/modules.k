@@ -1,0 +1,175 @@
+import ael
+import ael.ref
+import ael.impl
+import ext
+
+# ============================================================================
+# Control-Plane Internal Modules (Mapped to Current control-plane/ Packages)
+# ============================================================================
+
+ext.Module("workclass_policy") {
+    parent = ref.component("ao_control")
+    title = "WorkClass Policy Evaluator (Canonical Go)"
+    statement = "Single canonical Go workclasses.json schema, presets, overlay, and fail-closed policy evaluator (extracting to shared Go library in Step A)."
+    runtime = "in_process_go_package"
+    preserves = [ref.invariant("workclass_fail_closed")]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Policy evaluator is a pure leaf package and never imports egress proxy code." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Policy evaluator never imports ACP gateway code." }
+        ael.Forbid(ref.component("romcp")) { reason = "Policy evaluator never imports read-only MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Policy evaluator never imports workstream HTTP/MCP dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Policy evaluator never imports external chat adapters." }
+    ]
+}
+
+ext.Module("cp_egress") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Egress Gate & LLM Metering Module"
+    statement = "Sandbox CONNECT allowlist, LLM TLS-MITM metering, quotas, and OTLP telemetry chained in front of unmodified nono (splitting intake/romcp out into control role in Step C)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("egress_proxy")]
+    preserves = [ref.invariant("egress_fail_closed_through_nono")]
+    uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Apply workclass egress and quota policy." }
+        ael.Use(ref.component("nono")) { via = [ref.interface("nono_proxy")], purpose = "Delegate credential injection to unmodified upstream nono." }
+        ael.Use(ref.component("openobserve")) { purpose = "Emit OTLP token usage and egress audit events." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Egress proxy stays decoupled from ACP provider gateway." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Egress proxy never imports external chat adapters." }
+    ]
+}
+
+ext.Module("acp_gateway") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "ACP Provider Router & Sandbox Tunnel"
+    statement = "Centralized LLM/ACP provider catalog, circuit breaker, and reverse tunnel broker for sandboxed agents."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("acp_tunnel")]
+    uses = [
+        ael.Use(ref.component("cp_egress")) { via = [ref.interface("egress_proxy")], purpose = "Route metered LLM traffic through egress." }
+        ael.Use(ref.component("openobserve")) { purpose = "Emit ACP session latency and stop-cause telemetry." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "ACP gateway is pure session/provider transport, not a workstream dispatcher." }
+        ael.Forbid(ref.component("romcp")) { reason = "ACP gateway never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "ACP gateway never imports external chat adapters." }
+    ]
+}
+
+ext.Module("workstream_dispatch") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Workstream Dispatch & Alert Intake"
+    statement = "Authenticates callers, evaluates workclass_policy fail-closed, and dispatches workstreams and alert events to Hatchet."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    preserves = [ref.invariant("workclass_fail_closed")]
+    uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Enforce fail-closed workclass admission before dispatching." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger durable Hatchet workflows." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Workstream dispatcher stays decoupled from ACP gateway transport." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Core dispatch never depends on optional external chat adapters." }
+    ]
+}
+
+ext.Module("romcp") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Read-Only Observability & Cluster MCP"
+    statement = "Serves fail-closed read-only MCP tools (openobserve-ro, cluster-ro, factory-state) for stewards and agents."
+    runtime = "in_process_go_package"
+    uses = [
+        ael.Use(ref.component("openobserve")) { purpose = "Execute bounded read-only telemetry queries." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Read-only MCP handlers never depend on egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Read-only MCP handlers never depend on ACP gateway." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Read-only MCP handlers never dispatch workstreams." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Read-only MCP handlers never depend on optional chat adapters." }
+    ]
+}
+
+ext.Module("channel_adapters") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Channel UI Adapters (Optional / Deferred)"
+    statement = "Optional edge-only bidirectional chat adapters (Slack Socket Mode, Discord Gateway) deferred until chat users exist; communicates strictly through control_api."
+    runtime = "optional_go_edge_binary"
+    uses = [
+        ael.Use(ref.component("external_chat")) { purpose = "Maintain outbound-initiated bidirectional Slack/Discord connections." }
+        ael.Use(ref.component("workstream_dispatch")) { purpose = "Submit normalized channel requests via workstream dispatch." }
+        ael.Use(ref.component("workclass_policy")) { purpose = "Currently references workclass presets (migrating behind control_api in Step C)." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Channel adapters never import sandbox egress proxy code." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Channel adapters never import ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Channel adapters never import read-only MCP internals." }
+    ]
+}
+
+ext.Module("cp_legacy_compose") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane Legacy Compose, PKI & Probes"
+    statement = "Local rootless-Podman compose tooling (cpctl, pki, pomerium, workers, cp-probe, livetest) kept quarantined for local dev scenarios."
+    runtime = "in_process_go_package"
+}
+
+# ============================================================================
+# Bindings for control-plane/
+# ============================================================================
+
+impl.Bind(ref.component("workclass_policy")) {
+    owns = [impl.glob("control-plane/internal/workclass/**")]
+    code = [impl.symbol("NewPolicyEvaluator", file="control-plane/internal/workclass/evaluator.go")]
+}
+
+impl.Bind(ref.component("cp_egress")) {
+    owns = [
+        impl.glob("control-plane/internal/egress/**"),
+        impl.glob("control-plane/cmd/cp-egress/**"),
+    ]
+}
+
+impl.Bind(ref.component("acp_gateway")) {
+    owns = [
+        impl.glob("control-plane/internal/acpgateway/**"),
+        impl.glob("control-plane/internal/acpclient/**"),
+        impl.glob("control-plane/cmd/acp-gateway/**"),
+        impl.glob("control-plane/cmd/acp-gateway-relay/**"),
+    ]
+    code = [impl.symbol("Gateway::ServeHTTP", file="control-plane/internal/acpgateway/gateway.go")]
+}
+
+impl.Bind(ref.component("workstream_dispatch")) {
+    owns = [impl.glob("control-plane/internal/workstream/**")]
+}
+
+impl.Bind(ref.component("romcp")) {
+    owns = [impl.glob("control-plane/internal/romcp/**")]
+}
+
+impl.Bind(ref.component("channel_adapters")) {
+    owns = [
+        impl.glob("control-plane/internal/intake/**"),
+        impl.glob("control-plane/cmd/workstream-intake/**"),
+    ]
+}
+
+impl.Bind(ref.component("cp_legacy_compose")) {
+    owns = [
+        impl.glob("control-plane/cmd/cpctl/**"),
+        impl.glob("control-plane/cmd/cp-probe/**"),
+        impl.glob("control-plane/internal/compose/**"),
+        impl.glob("control-plane/internal/home/**"),
+        impl.glob("control-plane/internal/pki/**"),
+        impl.glob("control-plane/internal/pomerium/**"),
+        impl.glob("control-plane/internal/workers/**"),
+        impl.glob("control-plane/livetest/**"),
+    ]
+}

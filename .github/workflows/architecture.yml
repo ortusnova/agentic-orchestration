@@ -1,0 +1,69 @@
+# Enforce repository architecture boundaries (.ael/), locked signatures and
+# verifiers (.ael/ael.lock), and deployment-agnostic hostname hygiene on every
+# pull request and push to main.
+
+name: Architecture (AEL)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: architecture-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AEL_VERSION: v0.2.0
+  AEL_SHA256_LINUX_AMD64: 297e39eb608b076fefc2034f05e9b40861d70a663608e2b874427d4cd12f6d29
+
+jobs:
+  ael:
+    name: Architecture (AEL)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install pinned ael binary
+        run: |
+          set -euo pipefail
+          archive="/tmp/ael-${AEL_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/0xff-ai/ael/releases/download/${AEL_VERSION}/ael-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$archive"
+          echo "${AEL_SHA256_LINUX_AMD64}  ${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$archive" -C "$HOME/.local/bin" ael
+          chmod 0755 "$HOME/.local/bin/ael"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ael" --version
+
+      - name: Run AEL architecture check and diff summary
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags --depth=0 origin "$GITHUB_BASE_REF"
+            target="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+            ael --no-daemon check --yes --strict --depth --base "$target"
+            if git cat-file -e "${target}:.ael/kcl.mod" 2>/dev/null; then
+              ael --no-daemon diff --base "$target" HEAD >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Bootstrap PR: .ael/ introduced in this PR; ael diff activates on subsequent PRs." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            ael --no-daemon check --strict --depth
+          fi
+
+      - name: Check deployment-agnostic personal hostname ratchet
+        run: python3 .github/scripts/check-no-personal-hostnames.py

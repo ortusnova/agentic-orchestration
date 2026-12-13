@@ -1,0 +1,6 @@
+# Architecture specifications, locks, and CI enforcement gates require explicit
+# human architect review. Autonomous agents must not self-approve spec changes.
+/.ael/ @briancappello
+/.github/CODEOWNERS @briancappello
+/.github/workflows/architecture.yml @briancappello
+/.github/scripts/check-no-personal-hostnames.py @briancappello
