@@ -162,13 +162,28 @@ func (d *Daemon) Run(ctx context.Context) error {
 	} else {
 		d.backendOK.Store(true)
 	}
-	d.log.Info("worker daemon starting", slog.String("worker", d.cfg.WorkerID), slog.String("control_plane", d.cfg.ControlPlane.URL))
-	d.adopt(ctx)
+	d.log.Info("worker daemon starting",
+		slog.String("worker", d.cfg.WorkerID),
+		slog.String("control_plane", d.cfg.ControlPlane.URL),
+		slog.Bool("hatchet_enabled", d.cfg.Hatchet != nil),
+		slog.Bool("legacy_sortie_polling", d.cfg.EnableSortiePolling),
+	)
 	if d.cfg.Hatchet != nil {
 		if err := d.startHatchet(ctx); err != nil {
 			return err
 		}
 	}
+	if !d.cfg.EnableSortiePolling {
+		if d.cfg.Hatchet == nil {
+			d.log.Warn("neither hatchet nor legacy enable_sortie_polling is configured; idling until shutdown")
+		} else {
+			d.log.Info("legacy sortie polling disabled; running Hatchet as single orchestrator")
+		}
+		<-ctx.Done()
+		d.shutdown()
+		return nil
+	}
+	d.adopt(ctx)
 	backoff := time.Second
 	for {
 		err := d.checkIn(ctx)
