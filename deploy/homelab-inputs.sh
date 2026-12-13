@@ -29,9 +29,10 @@ homelab_inputs() {
   say "homelab at $(git -C "$hl" rev-parse --short HEAD)"
 
   [[ -r $settings ]] || die "$settings is missing: run \`make dev-host\` in homelab"
-  local vm_key
+  local vm_key registry_cache
   vm_key=$(sed -n 's/^SANDBOX_VM_KEY=//p' "$settings")
   [[ -r $vm_key ]] || die "the vm age key $vm_key is missing (homelab docs/operator-runbook.md, \"Dev host: place the vm age key\")"
+  registry_cache=$(homelab_registry_cache "$settings")
 
   # The guest kernel make dev-host builds; without it machines get no swap.
   local krunfw
@@ -85,7 +86,21 @@ PY
 
   homelab_pack "$hl"
   export ORTUS_NOVA_HOMELAB_IMAGE_JSON
-  ORTUS_NOVA_HOMELAB_IMAGE_JSON=$(homelab_image_json "$krunfw" "$mounts")
+  ORTUS_NOVA_HOMELAB_IMAGE_JSON=$(homelab_image_json "$krunfw" "$mounts" "$registry_cache")
+}
+
+# homelab_registry_cache [SETTINGS]: read optional SANDBOX_REGISTRY_CACHE from
+# sandbox.env (defaults to $HOME/.config/homelab/sandbox.env). Prints empty
+# when the file or variable is absent.
+homelab_registry_cache() {
+  local settings=${1:-$HOME/.config/homelab/sandbox.env}
+  [[ -r $settings ]] || return 0
+  local val
+  val=$(sed -En 's/^(export[[:space:]]+)?SANDBOX_REGISTRY_CACHE=//p' "$settings" | tail -n 1)
+  if [[ ${#val} -ge 2 && ( $val == \"*\" || $val == \'*\' ) ]]; then
+    val=${val:1:${#val}-2}
+  fi
+  printf '%s' "$val"
 }
 
 # homelab_state_mounts RECORDERS OPEN_ISSUES: homelab's state folders, as
@@ -100,29 +115,34 @@ homelab_state_mounts() {
   printf '%s' "{\"host\": $(json_str "$1"), \"guest\": \"/var/log/homelab-recorder\", \"per_job\": true}, {\"host\": $(json_str "$2"), \"guest\": \"/home/builder/.local/state/homelab/open-issues\", \"read_only\": true}"
 }
 
-# homelab_image_json KRUNFW MOUNTS: the daemon's smolvm.images entry for the
-# homelab pack, with homelab's guest kernel and the shared folders (a JSON
-# list's items). Reads ORTUS_NOVA_EGRESS_CA.
+# homelab_image_json KRUNFW MOUNTS [REGISTRY_CACHE]: the daemon's smolvm.images
+# entry for the homelab pack, with homelab's guest kernel, the shared folders
+# (a JSON list's items), and optional VMHOST_REGISTRY_CACHE for setup. Reads
+# ORTUS_NOVA_EGRESS_CA.
 homelab_image_json() {
-  local krunfw=$1 mounts=$2
+  local krunfw=$1 mounts=$2 registry_cache=${3:-}
   printf '%s\n' "{
         \"user\": \"builder\",
         \"lib_dir\": $(json_str "$krunfw"),
         \"mounts\": [$mounts],
         \"env\": {\"NODE_EXTRA_CA_CERTS\": $(json_str "$ORTUS_NOVA_GUEST_CA"), \"IS_SANDBOX\": \"1\"},
         \"env_files\": {\"HOMELAB_VM_AGE_KEY\": $(json_str "$ORTUS_NOVA_HOME/inputs/vm-age/keys.txt"), \"ORTUS_EGRESS_CA\": $(json_str "$ORTUS_NOVA_EGRESS_CA")},
-        \"setup\": [$(json_str "$(guest_ca_setup)"), $(json_str "$(homelab_setup)")]
+        \"setup\": [$(json_str "$(guest_ca_setup)"), $(json_str "$(homelab_setup "$registry_cache")")]
       }"
 }
 
-# homelab_setup: what the homelab workflow's hooks did around a machine
-# (design D7), as builder, homelab's guest user, with the host user's uid:
-# the vm key where sops looks, then guest-start.sh (the flight recorder and
-# swap, through builder's passwordless sudo; its swap file goes on the
+# homelab_setup [REGISTRY_CACHE]: what the homelab workflow's hooks did around
+# a machine (design D7), as builder, homelab's guest user, with the host user's
+# uid: the vm key where sops looks, then guest-start.sh (the flight recorder
+# and swap, through builder's passwordless sudo; its swap file goes on the
 # storage disk at /storage, not /workspace, the story's checkout), then the
-# vm-host preparation. No registry cache: the dev host's caches listen on its
-# loopback, which a machine does not reach.
+# vm-host preparation. Passes optional REGISTRY_CACHE (from sandbox.env's
+# SANDBOX_REGISTRY_CACHE) as VMHOST_REGISTRY_CACHE, or empty when unset.
 homelab_setup() {
+  local registry_cache=${1:-} quoted_cache="" sq="'"
+  if [[ -n $registry_cache ]]; then
+    quoted_cache="'${registry_cache//"$sq"/$sq\\$sq$sq}'"
+  fi
   cat <<'EOF'
 set -eu
 # The read-only open-issues mount leaves its parents to root: give them back.
@@ -130,9 +150,9 @@ sudo chown "$(id -u):$(id -g)" /home/builder/.local/state /home/builder/.local/s
 mkdir -p /home/builder/.config/sops/age
 (umask 077; printf '%s\n' "$HOMELAB_VM_AGE_KEY" > /home/builder/.config/sops/age/keys.txt)
 sudo env HOMELAB_SWAP_FILE=/storage/swapfile /opt/homelab-sandbox/guest-start.sh "$(id -u)" --swap-gib 8
-HOMELAB_CACHE_HOME=/home/builder/.cache VMHOST_CACHE=/home/builder/.cache/homelab-vmhost \
-  VMHOST_REGISTRY_CACHE= scripts/vmhost/prepare.sh
 EOF
+  printf 'HOMELAB_CACHE_HOME=/home/builder/.cache VMHOST_CACHE=/home/builder/.cache/homelab-vmhost \\\n'
+  printf '  VMHOST_REGISTRY_CACHE=%s scripts/vmhost/prepare.sh\n' "$quoted_cache"
 }
 
 # homelab_pack HL: stage homelab's image scripts and the kit's harness into one
