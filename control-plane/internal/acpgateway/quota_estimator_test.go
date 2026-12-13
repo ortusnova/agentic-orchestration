@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 type stubQuotaDriver struct {
@@ -326,7 +326,7 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 			SortieURL:               "http://127.0.0.1:1",
 			ControlToken:            controlToken,
 			AllowLoopbackSandboxURL: true,
-			Pricing:                 egress.DefaultPricing(),
+			Pricing:                 billing.DefaultPricing(),
 			QuotaStateFile:          quotaFile,
 			Now:                     nowFn,
 		}, nil)
@@ -501,7 +501,7 @@ func TestGatewayConcurrentQuotaRecordingAndStatusRace(t *testing.T) {
 	for g := range 6 {
 		wg.Go(func() {
 			for i := range 20 {
-				gw.recordUsage("ws-race", fmt.Sprintf("JOB-%d", g), resolved, "claude-sonnet-4", egress.UsageTokens{InputTokens: 200, OutputTokens: 50})
+				gw.recordUsage("ws-race", fmt.Sprintf("JOB-%d", g), resolved, "claude-sonnet-4", billing.UsageTokens{InputTokens: 200, OutputTokens: 50})
 				if i%10 == 0 {
 					gw.recordQuotaTrip(resolved, "claude-sonnet-4", time.Minute)
 				}

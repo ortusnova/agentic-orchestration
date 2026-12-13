@@ -227,3 +227,42 @@ func TestPrincipalSessionBudgetAndSessionTokenFlags(t *testing.T) {
 		t.Fatalf("unexpected principal/session limits: %+v", lim)
 	}
 }
+
+func TestControlPlaneFlagAndDeprecatedSortieAlias(t *testing.T) {
+	t.Setenv("CP_CONTROL_PLANE_URL", "")
+	t.Setenv("CONTROL_PLANE_URL", "")
+
+	// -control-plane sets ControlPlane cleanly.
+	_, cfg, err := parseFlags([]string{"-control-plane", "http://ao-control:7680", "-forge-hydrate-ttl", "3m"})
+	if err != nil {
+		t.Fatalf("parseFlags -control-plane: %v", err)
+	}
+	if cfg.ControlPlane != "http://ao-control:7680" || cfg.ForgeHydrateTTL.String() != "3m0s" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+
+	// Env var CP_CONTROL_PLANE_URL works when flag is omitted.
+	t.Setenv("CP_CONTROL_PLANE_URL", "http://ao-control-env:7680")
+	_, cfg, err = parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags env: %v", err)
+	}
+	if cfg.ControlPlane != "http://ao-control-env:7680" {
+		t.Fatalf("ControlPlane = %q, want http://ao-control-env:7680", cfg.ControlPlane)
+	}
+
+	// Deprecated -sortie alias remains accepted.
+	t.Setenv("CP_CONTROL_PLANE_URL", "")
+	_, cfg, err = parseFlags([]string{"-sortie", "http://legacy-sortie:7680"})
+	if err != nil {
+		t.Fatalf("parseFlags -sortie: %v", err)
+	}
+	if cfg.ControlPlane != "http://legacy-sortie:7680" {
+		t.Fatalf("ControlPlane via -sortie = %q", cfg.ControlPlane)
+	}
+
+	// Conflicting -control-plane and -sortie fails closed.
+	if _, _, err := parseFlags([]string{"-control-plane", "http://a:7680", "-sortie", "http://b:7680"}); err == nil {
+		t.Fatal("expected conflicting -control-plane and -sortie to fail closed")
+	}
+}

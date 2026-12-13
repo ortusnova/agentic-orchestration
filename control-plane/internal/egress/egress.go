@@ -50,18 +50,37 @@ const (
 	// protocol-native /v1/llm/* routes (never on blind CONNECT tunnels).
 	SessionFlow = "session"
 
-	// DefaultIdentityHeader is Sortie's default worker.identity_header.
+	// DefaultIdentityHeader is the default worker identity header set by Pomerium.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
 
+	// DefaultForgeHydrateTTL bounds how long a replica caches on-demand
+	// hydrated ForgeTokens before re-checking control-plane for refresh or
+	// revocation.
+	DefaultForgeHydrateTTL = 5 * time.Minute
+
 	introspectPath = "/api/v1/tokens/introspect"
+	forgeTokenPath = "/api/v1/tokens/forge-token" // #nosec G101 -- HTTP route path, not a credential
 )
+
+var errForgeTokenRevoked = errors.New("forge token revoked or expired")
 
 // Config configures the gate.
 type Config struct {
-	// Sortie is the base URL of Sortie on the internal network.
+	// ControlPlane is the base URL of the control-plane token service on the
+	// internal network (for /api/v1/tokens/introspect and on-demand
+	// /api/v1/tokens/forge-token hydration). Takes precedence over deprecated
+	// Sortie when set.
+	ControlPlane string
+	// Sortie is a deprecated alias for ControlPlane kept for backward
+	// compatibility until Step C4/D1 retires legacy compose/livetest flags.
 	Sortie string
-	// ControlTokenFile holds Sortie's control token, which introspection needs.
+	// ControlTokenFile holds the control token authenticating introspection
+	// and on-demand forge token hydration.
 	ControlTokenFile string
+	// ForgeHydrateTTL optionally overrides how long an egress replica caches
+	// on-demand hydrated ForgeTokens before re-checking control-plane.
+	// Defaults to DefaultForgeHydrateTTL (5m).
+	ForgeHydrateTTL time.Duration
 	// IdentityHeader names the worker; Pomerium sets it.
 	IdentityHeader string
 	// Nono is the host:port of nono's proxy.
@@ -131,24 +150,33 @@ type LiveProof struct {
 	JobsFile string
 }
 
-// Grant is what Sortie's (or the session broker's) introspection says a live
-// token grants.
+// GrantForge carries the optional scoped forge repository grants advertised
+// by control-plane token introspection so any egress replica can hydrate
+// per-attempt GitHub App tokens on demand.
+type GrantForge struct {
+	Repositories []ForgeRepository `json:"repositories,omitempty"`
+}
+
+// Grant is what control-plane (or the session broker's) introspection says a
+// live token grants.
 type Grant struct {
-	Job                string   `json:"job"`
-	Attempt            uint64   `json:"attempt"`
-	Flow               string   `json:"flow"`
-	WorkstreamID       string   `json:"workstream_id,omitempty"`
-	WorkClass          string   `json:"workclass,omitempty"`
-	SpawnDepth         int      `json:"spawn_depth,omitempty"`
-	AllowedMCP         []string `json:"allowed_mcp,omitempty"`
-	Principal          string   `json:"principal,omitempty"`
-	DelegatedBy        string   `json:"delegated_by,omitempty"`
-	SessionID          string   `json:"session_id,omitempty"`
-	SessionMode        string   `json:"session_mode,omitempty"`
-	SessionMaxUSD      float64  `json:"session_max_usd,omitempty"`
-	SessionMaxTokens   int64    `json:"session_max_tokens,omitempty"`
-	PrincipalMaxUSD    float64  `json:"principal_max_usd,omitempty"`
-	PrincipalMaxTokens int64    `json:"principal_max_tokens,omitempty"`
+	Job                string      `json:"job"`
+	Attempt            uint64      `json:"attempt"`
+	Flow               string      `json:"flow"`
+	WorkstreamID       string      `json:"workstream_id,omitempty"`
+	WorkClass          string      `json:"workclass,omitempty"`
+	SpawnDepth         int         `json:"spawn_depth,omitempty"`
+	AllowedMCP         []string    `json:"allowed_mcp,omitempty"`
+	Principal          string      `json:"principal,omitempty"`
+	DelegatedBy        string      `json:"delegated_by,omitempty"`
+	SessionID          string      `json:"session_id,omitempty"`
+	SessionMode        string      `json:"session_mode,omitempty"`
+	SessionMaxUSD      float64     `json:"session_max_usd,omitempty"`
+	SessionMaxTokens   int64       `json:"session_max_tokens,omitempty"`
+	PrincipalMaxUSD    float64     `json:"principal_max_usd,omitempty"`
+	PrincipalMaxTokens int64       `json:"principal_max_tokens,omitempty"`
+	ExpiresAt          time.Time   `json:"expires_at,omitempty"`
+	Forge              *GrantForge `json:"forge,omitempty"`
 }
 
 // EffectiveJob returns the authoritative job identifier, falling back to
@@ -184,15 +212,18 @@ func (gr Grant) EffectiveSessionMode() string {
 // Gate serves the egress route.
 type Gate struct {
 	cfg                   Config
-	sortie                *url.URL
+	controlPlane          *url.URL
 	sessionIntrospect     *url.URL
 	controlToken          string
 	gatewayInternalTokens []string
 	nonoAuth              string
 	identityHeader        string
+	forgeHydrateTTL       time.Duration
 	client                *http.Client
 	log                   *slog.Logger
 	forge                 *forge
+	hydrateMu             sync.Mutex
+	hydrateLocks          map[string]*sync.Mutex
 	meter                 *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
 	breakers        *gatewayBreakers
@@ -208,9 +239,13 @@ type Gate struct {
 
 // New reads the secret files and builds the gate.
 func New(cfg Config, log *slog.Logger) (*Gate, error) {
-	u, err := url.Parse(cfg.Sortie)
+	rawCP := strings.TrimSpace(cfg.ControlPlane)
+	if rawCP == "" {
+		rawCP = strings.TrimSpace(cfg.Sortie)
+	}
+	u, err := url.Parse(rawCP)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return nil, fmt.Errorf("sortie: %q is not an http(s) URL without user information", cfg.Sortie)
+		return nil, fmt.Errorf("control-plane: %q is not an http(s) URL without user information", rawCP)
 	}
 	var sessionIntrospectURL *url.URL
 	if raw := strings.TrimSpace(cfg.SessionIntrospectURL); raw != "" {
@@ -260,16 +295,22 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	hydrateTTL := cfg.ForgeHydrateTTL
+	if hydrateTTL <= 0 {
+		hydrateTTL = DefaultForgeHydrateTTL
+	}
 	g := &Gate{
 		cfg:                   cfg,
-		sortie:                u,
+		controlPlane:          u,
 		sessionIntrospect:     sessionIntrospectURL,
 		controlToken:          control,
 		gatewayInternalTokens: internalGatewayTokens,
 		nonoAuth:              "Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass)),
 		identityHeader:        cfg.IdentityHeader,
+		forgeHydrateTTL:       hydrateTTL,
 		client:                &http.Client{Timeout: 10 * time.Second},
 		log:                   log,
+		hydrateLocks:          map[string]*sync.Mutex{},
 		breakers:              newGatewayBreakers(nil),
 	}
 	if g.identityHeader == "" {
@@ -658,7 +699,8 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := r.Host
-	grant, ok, err := g.admit(r.Context(), proxyToken(r))
+	rawToken := proxyToken(r)
+	grant, ok, err := g.admit(r.Context(), rawToken)
 	if err != nil {
 		unavailable(w)
 		return
@@ -670,13 +712,26 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attrs := []any{slog.String("worker", worker), slog.String("job", grant.Job), slog.Uint64("attempt", grant.Attempt), slog.String("host", host)}
+	if g.forge != nil && g.forge.isForgeHost(host) {
+		if err := g.ensureForgeHydrated(r.Context(), rawToken, grant); err != nil {
+			if errors.Is(err, errForgeTokenRevoked) {
+				g.log.Info("egress refused", append(attrs, slog.String("reason", "attempt token revoked during forge hydration"))...)
+				w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
+				http.Error(w, "the job token does not admit the egress flow", http.StatusProxyAuthRequired)
+				return
+			}
+			g.log.Warn("forge token hydration failed", append(attrs, slog.String("error", err.Error()))...)
+			unavailable(w)
+			return
+		}
+	}
 	nono, profile := g.route(grant, host)
 	if g.meter.matches(host) {
 		g.serveLLM(w, r, worker, grant, host, nono, profile)
 		return
 	}
 	if profile == "forge-tokens" && g.forge.enforcesPolicy(grant.Job, grant.Attempt) {
-		g.serveForgeProxy(w, r, worker, grant, host, nono, profile)
+		g.serveForgeProxy(w, r, worker, rawToken, grant, host, nono, profile)
 		return
 	}
 	if profile != "" {
@@ -827,7 +882,126 @@ func (g *Gate) liveProof(job string) bool {
 
 // introspect returns the grant of a live token, nil for any other.
 func (g *Gate) introspect(ctx context.Context, token string) (*Grant, error) {
-	return g.introspectAt(ctx, g.sortie.JoinPath(introspectPath).String(), token)
+	return g.introspectAt(ctx, g.controlPlane.JoinPath(introspectPath).String(), token)
+}
+
+func (g *Gate) hydrateLockFor(key string) *sync.Mutex {
+	g.hydrateMu.Lock()
+	defer g.hydrateMu.Unlock()
+	m, ok := g.hydrateLocks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		g.hydrateLocks[key] = m
+	}
+	return m
+}
+
+// ensureForgeHydrated hydrates or refreshes per-attempt scoped ForgeTokens on
+// demand from control-plane POST /api/v1/tokens/forge-token so any replica of
+// an HA egress Deployment serves authenticated sandbox Git/API traffic without
+// depending on a stateful push to that specific pod.
+func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant Grant) error {
+	if g.forge == nil {
+		return nil
+	}
+	now := g.forge.now().UTC()
+	exists, hydrated, fresh := g.forge.hydrationState(grant.Job, grant.Attempt, now)
+	if exists && (!hydrated || fresh) {
+		return nil
+	}
+	hasForgeGrant := grant.Forge != nil && len(grant.Forge.Repositories) > 0
+	if !hasForgeGrant && !hydrated {
+		return nil
+	}
+
+	key := attemptKey(grant.Job, grant.Attempt)
+	mu := g.hydrateLockFor(key)
+	mu.Lock()
+	defer mu.Unlock()
+
+	now = g.forge.now().UTC()
+	exists, hydrated, fresh = g.forge.hydrationState(grant.Job, grant.Attempt, now)
+	if exists && (!hydrated || fresh) {
+		return nil
+	}
+
+	reg, expiresAt, found, err := g.fetchForgeTokens(ctx, rawToken)
+	if err != nil {
+		return err
+	}
+	if !found {
+		g.forge.unregister(grant.Job, grant.Attempt, "attempt token revoked or has no forge grants")
+		return errForgeTokenRevoked
+	}
+	if reg == nil {
+		g.forge.unregister(grant.Job, grant.Attempt, "attempt has no forge grants")
+		return nil
+	}
+	if reg.Job != grant.Job || reg.Attempt != grant.Attempt {
+		return fmt.Errorf("forge token hydration mismatch: got %s#%d, want %s#%d", reg.Job, reg.Attempt, grant.Job, grant.Attempt)
+	}
+	if err := reg.validate(); err != nil {
+		return fmt.Errorf("forge token hydration invalid payload: %w", err)
+	}
+
+	hydrateUntil := now.Add(g.forgeHydrateTTL)
+	if !expiresAt.IsZero() {
+		if !expiresAt.After(now) {
+			g.forge.unregister(grant.Job, grant.Attempt, "hydrated forge tokens already expired")
+			return errForgeTokenRevoked
+		}
+		if safeBefore := expiresAt.Add(-time.Minute); safeBefore.After(now) && safeBefore.Before(hydrateUntil) {
+			hydrateUntil = safeBefore
+		} else if !safeBefore.After(now) && expiresAt.Before(hydrateUntil) {
+			hydrateUntil = expiresAt
+		}
+	}
+	return g.forge.registerHydrated(*reg, hydrateUntil, expiresAt)
+}
+
+func (g *Gate) fetchForgeTokens(ctx context.Context, rawToken string) (reg *ForgeRegistration, expiresAt time.Time, found bool, err error) {
+	body, err := json.Marshal(map[string]string{"token": rawToken})
+	if err != nil {
+		return nil, time.Time{}, false, err
+	}
+	endpoint := g.controlPlane.JoinPath(forgeTokenPath).String()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body)) // #nosec G704 -- operator-configured control-plane URL
+	if err != nil {
+		return nil, time.Time{}, false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := g.client.Do(req) // #nosec G704 -- operator-configured control-plane URL
+	if err != nil {
+		return nil, time.Time{}, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var payload struct {
+			Job          string            `json:"job"`
+			Attempt      uint64            `json:"attempt"`
+			ExpiresAt    time.Time         `json:"expires_at"`
+			Tokens       map[string]string `json:"tokens,omitempty"`
+			Repositories []ForgeRepository `json:"repositories,omitempty"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&payload); err != nil {
+			return nil, time.Time{}, false, fmt.Errorf("forge token response: %w", err)
+		}
+		return &ForgeRegistration{
+			Job:          payload.Job,
+			Attempt:      payload.Attempt,
+			Tokens:       payload.Tokens,
+			Repositories: payload.Repositories,
+		}, payload.ExpiresAt.UTC(), true, nil
+	case http.StatusNoContent:
+		return nil, time.Time{}, true, nil
+	case http.StatusNotFound:
+		return nil, time.Time{}, false, nil
+	default:
+		return nil, time.Time{}, false, fmt.Errorf("forge token hydration answered %s", resp.Status)
+	}
 }
 
 func (g *Gate) introspectSession(ctx context.Context, token string) (*Grant, error) {

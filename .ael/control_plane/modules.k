@@ -7,6 +7,57 @@ import ext
 # Control-Plane Internal Modules (Mapped to Current control-plane/ Packages)
 # ============================================================================
 
+ext.Module("billing") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Billing Modes, Pricing & Subscription Quota Estimator"
+    statement = "Pure leaf package owning normalized billing modes, model USD pricing, usage accounting DTOs, and empirical subscription rolling-window quota estimation shared across egress and acp_gateway."
+    runtime = "in_process_go_package"
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Billing leaf package never imports egress proxy code." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Billing leaf package never imports ACP gateway code." }
+        ael.Forbid(ref.component("romcp")) { reason = "Billing leaf package never imports read-only MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Billing leaf package never imports workstream dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Billing leaf package never imports external chat adapters." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "Billing leaf package never imports attempt token services." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Billing leaf package never imports bundle storage." }
+    ]
+}
+
+ext.Module("attempt_tokens") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Attempt Tokens & Scoped GitHub App Forge Minter"
+    statement = "Sortie-free attempt-token minting, revocation, introspection, and scoped GitHub App installation token minting for HA-safe on-demand egress hydration (mounted in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    uses = [
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Mint repository-scoped GitHub App installation access tokens." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Token service stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Token service stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Token service never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Token service never imports external chat adapters." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Token service stays decoupled from bundle storage internals." }
+    ]
+}
+
+ext.Module("bundle_store") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Shared Git Seed Bundle & Interactive Checkpoint Store"
+    statement = "Authenticated shared storage (local filesystem and S3/MinIO) for Git seed bundles and cross-worker interactive workspace checkpoints (mounted at /api/v1/bundles/ and /api/v1/checkpoints/ in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Bundle store stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Bundle store stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Bundle store never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Bundle store never imports external chat adapters." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "Bundle store stays decoupled from token service internals." }
+    ]
+}
 ext.Module("cp_egress") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -16,6 +67,8 @@ ext.Module("cp_egress") {
     implements = [ref.interface("egress_proxy")]
     preserves = [ref.invariant("egress_fail_closed_through_nono")]
     uses = [
+        ael.Use(ref.component("billing")) { purpose = "Share canonical billing modes, pricing, usage DTOs, and subscription quota calibration." }
+        ael.Use(ref.component("attempt_tokens")) { via = [ref.interface("control_api")], purpose = "Introspect attempt tokens and hydrate scoped ForgeTokens on demand." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Apply workclass egress and quota policy." }
         ael.Use(ref.component("nono")) { via = [ref.interface("nono_proxy")], purpose = "Delegate credential injection to unmodified upstream nono." }
         ael.Use(ref.component("openobserve")) { purpose = "Emit OTLP token usage and egress audit events." }
@@ -34,6 +87,8 @@ ext.Module("acp_gateway") {
     runtime = "in_process_go_package"
     implements = [ref.interface("acp_tunnel")]
     uses = [
+        ael.Use(ref.component("billing")) { purpose = "Share canonical billing modes, pricing, usage DTOs, and subscription quota calibration without importing egress." }
+        ael.Use(ref.component("attempt_tokens")) { via = [ref.interface("control_api")], purpose = "Introspect worker attempt tokens for sandbox tunnels." }
         ael.Use(ref.component("cp_egress")) { via = [ref.interface("egress_proxy")], purpose = "Route metered LLM traffic through egress." }
         ael.Use(ref.component("openobserve")) { purpose = "Emit ACP session latency and stop-cause telemetry." }
     ]
@@ -109,6 +164,17 @@ ext.Module("cp_legacy_compose") {
 # Bindings for control-plane/
 # ============================================================================
 
+impl.Bind(ref.component("billing")) {
+    owns = [impl.glob("control-plane/internal/billing/**")]
+}
+
+impl.Bind(ref.component("attempt_tokens")) {
+    owns = [impl.glob("control-plane/internal/tokens/**")]
+}
+
+impl.Bind(ref.component("bundle_store")) {
+    owns = [impl.glob("control-plane/internal/bundles/**")]
+}
 impl.Bind(ref.component("cp_egress")) {
     owns = [
         impl.glob("control-plane/internal/egress/**"),

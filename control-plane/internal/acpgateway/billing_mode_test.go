@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 type stubCustomDriver struct {
@@ -415,7 +415,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
 		DeployEnv:               "dev",
-		Pricing:                 egress.DefaultPricing(),
+		Pricing:                 billing.DefaultPricing(),
 	}, logger)
 	if err != nil {
 		t.Fatalf("New Gateway: %v", err)
@@ -441,8 +441,8 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 
 	var statusMap struct {
 		Usage struct {
-			Jobs                map[string]map[string]any        `json:"jobs"`
-			SubscriptionWindows []egress.SubscriptionWindowUsage `json:"subscription_windows"`
+			Jobs                map[string]map[string]any         `json:"jobs"`
+			SubscriptionWindows []billing.SubscriptionWindowUsage `json:"subscription_windows"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(rawStatus, &statusMap); err != nil {

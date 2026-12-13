@@ -20,10 +20,10 @@ const (
 	// DefaultIdentityHeader is Pomerium's worker identity header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
 
-	sortieIntrospectPath = "/api/v1/tokens/introspect"
+	tokenIntrospectPath = "/api/v1/tokens/introspect" // #nosec G101 -- HTTP route path, not a credential
 )
 
-// DefaultTunnelFlows lists the Sortie job-token flows admitted for outbound
+// DefaultTunnelFlows lists the attempt-token flows admitted for outbound
 // worker sandbox reverse tunnels.
 var DefaultTunnelFlows = []string{
 	"sandbox",
@@ -32,36 +32,54 @@ var DefaultTunnelFlows = []string{
 	"egress",
 }
 
-// SortieGrant is the response from Sortie POST /api/v1/tokens/introspect.
-type SortieGrant struct {
-	Job          string `json:"job"`
-	Attempt      uint64 `json:"attempt"`
-	Flow         string `json:"flow"`
-	WorkstreamID string `json:"workstream_id,omitempty"`
+// TokenGrant is the response from control-plane POST /api/v1/tokens/introspect.
+type TokenGrant struct {
+	Job                string   `json:"job"`
+	Attempt            uint64   `json:"attempt"`
+	Flow               string   `json:"flow"`
+	WorkstreamID       string   `json:"workstream_id,omitempty"`
+	WorkClass          string   `json:"workclass,omitempty"`
+	SpawnDepth         int      `json:"spawn_depth,omitempty"`
+	AllowedMCP         []string `json:"allowed_mcp,omitempty"`
+	Principal          string   `json:"principal,omitempty"`
+	DelegatedBy        string   `json:"delegated_by,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	SessionMode        string   `json:"session_mode,omitempty"`
+	SessionMaxUSD      float64  `json:"session_max_usd,omitempty"`
+	SessionMaxTokens   int64    `json:"session_max_tokens,omitempty"`
+	PrincipalMaxUSD    float64  `json:"principal_max_usd,omitempty"`
+	PrincipalMaxTokens int64    `json:"principal_max_tokens,omitempty"`
 }
 
+// SortieGrant is a deprecated alias for [TokenGrant] retained for source
+// compatibility with existing callers and tests.
+type SortieGrant = TokenGrant
+
 // Workstream returns the authoritative workstream ID, falling back to Job.
-func (g SortieGrant) Workstream() string {
+func (g TokenGrant) Workstream() string {
 	if ws := strings.TrimSpace(g.WorkstreamID); ws != "" {
 		return ws
 	}
 	return g.Job
 }
 
-// SortieIntrospector validates worker job tokens against Sortie's
+// TokenIntrospector validates worker attempt tokens against control-plane's
 // /api/v1/tokens/introspect endpoint using the control token.
-type SortieIntrospector struct {
+type TokenIntrospector struct {
 	baseURL      *url.URL
 	controlToken string
 	client       *http.Client
 	allowedFlows []string
 }
 
-// NewSortieIntrospector builds a Sortie token introspection client.
-func NewSortieIntrospector(sortieURL, controlToken string, allowedFlows []string, client *http.Client) (*SortieIntrospector, error) {
-	u, err := url.Parse(strings.TrimSpace(sortieURL))
+// SortieIntrospector is a deprecated alias for [TokenIntrospector].
+type SortieIntrospector = TokenIntrospector
+
+// NewTokenIntrospector builds a control-plane token introspection client.
+func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
+	u, err := url.Parse(strings.TrimSpace(controlPlaneURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return nil, fmt.Errorf("acp-gateway: invalid sortie URL %q", sortieURL)
+		return nil, fmt.Errorf("acp-gateway: invalid control-plane URL %q", controlPlaneURL)
 	}
 	if strings.TrimSpace(controlToken) == "" {
 		return nil, errors.New("acp-gateway: control token is required")
@@ -72,7 +90,7 @@ func NewSortieIntrospector(sortieURL, controlToken string, allowedFlows []string
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &SortieIntrospector{
+	return &TokenIntrospector{
 		baseURL:      u,
 		controlToken: controlToken,
 		client:       client,
@@ -80,9 +98,15 @@ func NewSortieIntrospector(sortieURL, controlToken string, allowedFlows []string
 	}, nil
 }
 
-// Introspect queries Sortie /api/v1/tokens/introspect for token. A 404 returns
-// (nil, nil); network or 5xx failures return an error so callers can answer 503.
-func (s *SortieIntrospector) Introspect(ctx context.Context, token string) (*SortieGrant, error) {
+// NewSortieIntrospector is a deprecated alias for [NewTokenIntrospector].
+func NewSortieIntrospector(sortieURL, controlToken string, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
+	return NewTokenIntrospector(sortieURL, controlToken, allowedFlows, client)
+}
+
+// Introspect queries control-plane /api/v1/tokens/introspect for token. A 404
+// returns (nil, nil); network or 5xx failures return an error so callers can
+// answer 503.
+func (s *TokenIntrospector) Introspect(ctx context.Context, token string) (*TokenGrant, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, nil
 	}
@@ -90,14 +114,14 @@ func (s *SortieIntrospector) Introspect(ctx context.Context, token string) (*Sor
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL.JoinPath(sortieIntrospectPath).String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL.JoinPath(tokenIntrospectPath).String(), bytes.NewReader(body)) // #nosec G704 -- operator-configured control-plane URL
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.controlToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := s.client.Do(req)
+	resp, err := s.client.Do(req) // #nosec G704 -- operator-configured control-plane URL
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +129,7 @@ func (s *SortieIntrospector) Introspect(ctx context.Context, token string) (*Sor
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		var grant SortieGrant
+		var grant TokenGrant
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&grant); err != nil {
 			return nil, fmt.Errorf("decode introspect response: %w", err)
 		}
@@ -118,7 +142,7 @@ func (s *SortieIntrospector) Introspect(ctx context.Context, token string) (*Sor
 }
 
 // FlowAllowed reports whether flow is permitted to open a sandbox reverse tunnel.
-func (s *SortieIntrospector) FlowAllowed(flow string) bool {
+func (s *TokenIntrospector) FlowAllowed(flow string) bool {
 	return slices.Contains(s.allowedFlows, flow)
 }
 

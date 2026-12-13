@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 // GatewayPath is where cp-egress serves the OpenAI-compatible model catalog of
@@ -531,16 +533,7 @@ func validHeaderName(name string) bool {
 // ValidateAccountLabel trims and validates an optional non-secret account
 // label, rejecting control characters or oversized values.
 func ValidateAccountLabel(raw string) (string, error) {
-	acct := strings.TrimSpace(raw)
-	if len(acct) > 128 {
-		return "", errors.New("account label exceeds 128 characters")
-	}
-	for _, r := range acct {
-		if r < 0x20 || r == 0x7f {
-			return "", errors.New("account label contains control characters")
-		}
-	}
-	return acct, nil
+	return billing.ValidateAccountLabel(raw)
 }
 
 func validateGatewayBackend(name string, entry gatewayBackendFileEntry, protocols *protocolRegistry, transports *transportRegistry) (GatewayBackend, error) {

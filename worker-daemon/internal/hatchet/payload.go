@@ -47,6 +47,8 @@ type StepEnvelope struct {
 	MaxDiskGiB        int                      `json:"max_disk_gib,omitempty"`
 	PreferredWorkerID string                   `json:"preferred_worker_id,omitempty"`
 	StickyRequired    bool                     `json:"sticky_required,omitempty"`
+	RequiredPacks     []string                 `json:"required_packs,omitempty"`
+	RequiredBaselines []string                 `json:"required_baselines,omitempty"`
 	RequiredLabels    map[string]string        `json:"required_labels,omitempty"`
 	Repositories      []protocol.RunRepository `json:"repositories,omitempty"`
 }
@@ -76,6 +78,8 @@ func (e StepEnvelope) RequirementsErr() (StepRequirements, error) {
 		MaxDiskGiB:        e.MaxDiskGiB,
 		PreferredWorkerID: e.PreferredWorkerID,
 		StickyRequired:    e.StickyRequired,
+		RequiredPacks:     slices.Clone(e.RequiredPacks),
+		RequiredBaselines: slices.Clone(e.RequiredBaselines),
 		RequiredLabels:    e.RequiredLabels,
 		Repositories:      cloneRepositories(e.Repositories),
 	}
@@ -315,6 +319,16 @@ func mergeRequirements(dst *StepRequirements, layer StepRequirements) error {
 			return fmt.Errorf("conflicting %s bounds: max %d is below min %d", a.name, a.max, a.min)
 		}
 	}
+	if len(layer.RequiredPacks) > 0 {
+		dst.RequiredPacks = sortedUniqueTrimmed(append(slices.Clone(dst.RequiredPacks), layer.RequiredPacks...))
+	}
+	if len(layer.RequiredBaselines) > 0 {
+		merged, err := mergeBaselineRequirements(dst.RequiredBaselines, layer.RequiredBaselines)
+		if err != nil {
+			return err
+		}
+		dst.RequiredBaselines = merged
+	}
 	if len(layer.RequiredLabels) > 0 {
 		if dst.RequiredLabels == nil {
 			dst.RequiredLabels = make(map[string]string, len(layer.RequiredLabels))
@@ -345,6 +359,37 @@ func cloneRepositories(repos []protocol.RunRepository) []protocol.RunRepository 
 		out[i] = r.Clone()
 	}
 	return out
+}
+
+func mergeBaselineRequirements(dst, layer []string) ([]string, error) {
+	byName := make(map[string]string, len(dst)+len(layer))
+	for _, spec := range append(slices.Clone(dst), layer...) {
+		name, wantHash, ok := parseBaselineRequirement(spec)
+		if !ok {
+			return nil, fmt.Errorf("invalid required_baselines entry %q", spec)
+		}
+		prev, exists := byName[name]
+		if !exists {
+			byName[name] = wantHash
+			continue
+		}
+		if wantHash != "" {
+			if prev != "" && prev != wantHash {
+				return nil, fmt.Errorf("conflicting required_baselines[%q] (%q vs %q)", name, prev, wantHash)
+			}
+			byName[name] = wantHash
+		}
+	}
+	names := sortedKeys(byName)
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if h := byName[name]; h != "" {
+			out = append(out, name+"="+h)
+		} else {
+			out = append(out, name)
+		}
+	}
+	return out, nil
 }
 
 func isJSONObject(raw json.RawMessage) bool {
