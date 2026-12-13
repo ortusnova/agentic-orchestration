@@ -32,6 +32,7 @@ ext.Module("api_domain") {
     runtime = "in_process_go_package"
     preserves = [ref.invariant("rbac_approvals_authoritative")]
     forbids = [
+        ael.Forbid(ref.component("api_store")) { reason = "Domain core never imports SQL persistence or migration internals." }
         ael.Forbid(ref.component("cp_egress")) { reason = "Domain core never imports egress proxy internals." }
         ael.Forbid(ref.component("acp_gateway")) { reason = "Domain core never imports ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "Domain core never imports read-only MCP handlers." }
@@ -40,6 +41,26 @@ ext.Module("api_domain") {
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Domain core never imports attempt token services." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Domain core never imports bundle storage." }
         ael.Forbid(ref.component("cnpg")) { reason = "Domain core never imports SQL drivers or database packages." }
+    ]
+}
+
+ext.Module("api_store") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane CNPG Postgres & SQLite Store + PlanSync Importer"
+    statement = "Versioned embedded SQL migrations (001 execution state, 002 interactive sessions, 003 work ledger, append-only RBAC approval_audit, durable HITL approvals), dual-dialect pgx/v5 + pure-Go SQLite persistence, and internal pkg/openspec PlanSyncer."
+    runtime = "in_process_go_package"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Persist and validate canonical control-plane domain records and fail-closed RBAC approval transitions." }
+        ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs via PlanSyncer." }
+        ael.Use(ref.component("cnpg")) { purpose = "Store authoritative execution state, interactive sessions, workstreams, stories, durable HITL approvals, and append-only approval_audit rows." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Persistence store stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Persistence store stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Persistence store never imports read-only observability MCP handlers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Persistence store never imports external chat adapters." }
     ]
 }
 
@@ -189,6 +210,10 @@ impl.Bind(ref.component("billing")) {
 
 impl.Bind(ref.component("api_domain")) {
     owns = [impl.glob("control-plane/internal/api/domain/**")]
+}
+
+impl.Bind(ref.component("api_store")) {
+    owns = [impl.glob("control-plane/internal/api/store/**")]
 }
 
 impl.Bind(ref.component("attempt_tokens")) {
