@@ -124,7 +124,7 @@ The four Hatchet actions are the engineering adapter's lifecycle steps:
 
 | Action | Adapter call |
 | --- | --- |
-| `engineering:prepare_workspace` | `PrepareWorkspace` — signed plan check, Git bundle seed or snapshot restore |
+| `engineering:prepare_workspace` | `PrepareWorkspace` — RBAC approval attestation check, Git bundle seed or snapshot restore |
 | `engineering:execute_session` | `ExecuteSession` — commit the sandbox's work, read its `.sortie/status` |
 | `engineering:verify_gate` | `VerifyGate` — CI, criteria, click-proofs, human review |
 | `engineering:ship_deliverable` | `ShipDeliverable` — push, open the PR, merge when the rules allow |
@@ -137,9 +137,9 @@ step's output into the next step's payload as `workspace`, `session` and
 
 The engineering runtime's services are:
 
-- `engineering.PlanStore` — the signed `plan-decisions-in-git` checkout;
-  a decision's signer is whoever signed its commit, as the host verifies
-  it with `PlanStore.Signer`.
+- `engineering.ApprovalAttestation` — the authenticated IdP RBAC approval
+  attestation carried in the Hatchet step input dispatched by `ao-control`
+  (workers never clone a spec store or verify SSH commit signatures locally).
 - `engineering.GitWorkspaces` — the seed bundle, the branch checkout and
   the result bundle, with snapshots restored across workers.
 - `engineering.SandboxExecutor` — commits the agent's turn and reads its

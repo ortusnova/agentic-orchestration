@@ -30,7 +30,11 @@ JOB_SPECS: dict[str, dict[str, object]] = {
     },
     "control-plane": {
         "check_name": "Go (control-plane)",
-        "paths": ["control-plane", *GO_SHARED_PATHS],
+        "paths": ["control-plane", "pkg", *GO_SHARED_PATHS],
+    },
+    "pkg/openspec": {
+        "check_name": "Go (pkg/openspec)",
+        "paths": ["pkg/openspec", *GO_SHARED_PATHS],
     },
     "smol-builder": {
         "check_name": "Go (smol-builder)",
@@ -40,6 +44,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Go (worker-daemon)",
         "paths": [
             "worker-daemon",
+            "pkg",
             "sortie",
             "control-plane/cmd/cp-egress",
             "control-plane/internal",
@@ -85,6 +90,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "LICENSE",
             "acp-broker/LICENSE",
             "control-plane/LICENSE",
+            "pkg/openspec/LICENSE",
             "smol-builder/LICENSE",
             "workbench/LICENSE",
             "worker-daemon/LICENSE",
@@ -99,6 +105,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Control plane (images, compose project, live scenarios)",
         "paths": [
             "control-plane",
+            "pkg",
             "acp-broker",
             "workbench",
             "org-context",

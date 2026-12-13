@@ -1,10 +1,11 @@
 // Package engineering implements the engineering Deliverable Adapter over
 // Hatchet steps (openspec hatchet-durable-deliverable-layer, design D3).
 //
-// It isolates Git bundles, signed plan-decisions-in-git authorization checks,
-// WorkClass policy enforcement, cross-model adversarial review, PR diff
-// protected-path inspection, CI checks, criteria review, UI click-proofs, and
-// human/auto merge rules so zero Git/PR semantics leak into Hatchet core.
+// It isolates Git bundles, authenticated control-plane RBAC approval
+// attestations, WorkClass policy enforcement, cross-model adversarial review,
+// PR diff protected-path inspection, CI checks, criteria review, UI
+// click-proofs, and human/auto merge rules so zero Git/PR semantics leak into
+// Hatchet core.
 package engineering
 
 import (
@@ -24,12 +25,62 @@ import (
 // Kind is the registered deliverable kind for software engineering stories.
 const Kind = "engineering"
 
-// StoryDecision mirrors the signed plan-decisions-in-git state for a story.
-type StoryDecision struct {
-	StoryID   string `json:"story_id"`
-	State     string `json:"state"` // "approved", "draft", "withdrawn", "canceled"
-	SignedBy  string `json:"signed_by,omitempty"`
-	CommitSHA string `json:"commit_sha,omitempty"`
+// ApprovalAttestation carries the authenticated control-plane RBAC approval
+// verdict inside a Hatchet workflow step payload dispatched by ao-control.
+// Workers never clone a spec store or verify SSH commit signatures locally.
+type ApprovalAttestation struct {
+	ApprovedBy string   `json:"approved_by,omitempty"`
+	Roles      []string `json:"roles,omitempty"`
+	AuthMethod string   `json:"auth_method,omitempty"`
+	AuditID    string   `json:"audit_id,omitempty"`
+	Status     string   `json:"status"` // "approved", "draft", "rejected", "withdrawn", "canceled"
+}
+
+// HasRole reports whether the attestation records role (case-insensitive).
+func (a ApprovalAttestation) HasRole(role string) bool {
+	for _, r := range a.Roles {
+		if strings.EqualFold(strings.TrimSpace(r), role) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRevoked reports whether the attestation explicitly revokes or rejects execution.
+func (a ApprovalAttestation) IsRevoked() bool {
+	switch strings.ToLower(strings.TrimSpace(a.Status)) {
+	case "rejected", "withdrawn", "canceled", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateApproved verifies fail-closed that the attestation records an
+// authenticated RBAC approver decision backed by an approval_audit record.
+func (a ApprovalAttestation) ValidateApproved(storyID string) error {
+	status := strings.ToLower(strings.TrimSpace(a.Status))
+	if status != "approved" {
+		return fmt.Errorf("%w: story %s approval status is %q (authenticated RBAC approval required)", deliverable.ErrNotAuthorized, storyID, a.Status)
+	}
+	if strings.TrimSpace(a.ApprovedBy) == "" {
+		return fmt.Errorf("%w: story %s approval lacks authenticated approved_by principal", deliverable.ErrNotAuthorized, storyID)
+	}
+	if !a.HasRole("approver") {
+		return fmt.Errorf("%w: story %s approval principal %q lacks required RBAC approver role", deliverable.ErrNotAuthorized, storyID, a.ApprovedBy)
+	}
+	if strings.TrimSpace(a.AuthMethod) == "" {
+		return fmt.Errorf("%w: story %s approval lacks auth_method", deliverable.ErrNotAuthorized, storyID)
+	}
+	if strings.TrimSpace(a.AuditID) == "" {
+		return fmt.Errorf("%w: story %s approval lacks approval_audit audit_id", deliverable.ErrNotAuthorized, storyID)
+	}
+	return nil
+}
+
+// IsApproved reports whether the attestation passes fail-closed RBAC approval checks.
+func (a ApprovalAttestation) IsApproved() bool {
+	return a.ValidateApproved("") == nil
 }
 
 // StorySpec is the JSON input payload carried in WorkstreamContext.Input for
@@ -52,9 +103,12 @@ type StorySpec struct {
 	RemoteDir string `json:"remote_dir,omitempty"`
 	// WorkClass carries the resolved WorkClass policy for this workstream.
 	// When nil and neither WorkClassID nor WorkstreamContext.Labels["work_class"]
-	// is set, the adapter keeps default plan-decisions-in-git behavior unchanged.
+	// is set, the adapter requires an authenticated RBAC Approval attestation.
 	WorkClass   *WorkClass `json:"work_class,omitempty"`
 	WorkClassID string     `json:"work_class_id,omitempty"`
+	// Approval carries the authenticated RBAC approval attestation supplied by
+	// ao-control in the Hatchet step payload.
+	Approval *ApprovalAttestation `json:"approval,omitempty"`
 	// HumanApproved optionally signals that a human pre_execute approval gate
 	// was granted for a WorkClass whose pre_execute gate is human_approval.
 	HumanApproved bool `json:"human_approved,omitempty"`
@@ -62,11 +116,6 @@ type StorySpec struct {
 	// read/write siblings and optional env binding hints such as HOMELAB_DIR).
 	// Omitted on single-repo stories for 100% backward compatibility.
 	Repositories []protocol.RunRepository `json:"repositories,omitempty"`
-}
-
-// DecisionChecker verifies signed story approval state from plan-decisions-in-git.
-type DecisionChecker interface {
-	CheckStory(ctx context.Context, storyID string) (StoryDecision, error)
 }
 
 // WorkspaceManager prepares or restores the Git bundle workspace for a story.
@@ -133,7 +182,6 @@ type SCMClient interface {
 
 // Adapter implements deliverable.Adapter for Kind == "engineering".
 type Adapter struct {
-	Decisions   DecisionChecker
 	Workspaces  WorkspaceManager
 	Sessions    SessionExecutor
 	Gates       GateEvaluator
@@ -236,24 +284,17 @@ func (a *Adapter) resolveWorkClass(ctx context.Context, ws deliverable.Workstrea
 	return &cloned, nil
 }
 
-func (a *Adapter) requireApproved(ctx context.Context, storyID string) (StoryDecision, error) {
-	if a.Decisions == nil {
-		return StoryDecision{}, errors.New("engineering: decision checker is not configured")
+func (a *Adapter) requireApproved(spec StorySpec) (ApprovalAttestation, error) {
+	if spec.Approval == nil {
+		return ApprovalAttestation{}, fmt.Errorf("%w: story %s missing authenticated RBAC approval attestation", deliverable.ErrNotAuthorized, spec.StoryID)
 	}
-	dec, err := a.Decisions.CheckStory(ctx, storyID)
-	if err != nil {
-		return StoryDecision{}, fmt.Errorf("engineering: check decision for %s: %w", storyID, err)
+	if err := spec.Approval.ValidateApproved(spec.StoryID); err != nil {
+		return *spec.Approval, err
 	}
-	if dec.State != "approved" {
-		return dec, fmt.Errorf("%w: story %s decision state is %q (signed git approval required)", deliverable.ErrNotAuthorized, storyID, dec.State)
-	}
-	if dec.SignedBy == "" {
-		return dec, fmt.Errorf("%w: story %s approval lacks hardware-signed author", deliverable.ErrNotAuthorized, storyID)
-	}
-	return dec, nil
+	return *spec.Approval, nil
 }
 
-// PrepareWorkspace verifies signed story authorization in plan-decisions-in-git
+// PrepareWorkspace verifies the authenticated RBAC approval attestation
 // (or evaluates the attached WorkClass pre_execute gate) and either restores a
 // cross-host workspace snapshot or seeds a fresh Git bundle.
 func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.WorkstreamContext) (deliverable.Workspace, error) {
@@ -266,14 +307,14 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 		return deliverable.Workspace{}, err
 	}
 
-	var dec StoryDecision
+	var att ApprovalAttestation
 	if wc == nil {
-		dec, err = a.requireApproved(ctx, spec.StoryID)
+		att, err = a.requireApproved(spec)
 		if err != nil {
 			return deliverable.Workspace{}, err
 		}
 	} else {
-		dec, err = a.authorizePreExecute(ctx, *wc, spec)
+		att, err = a.authorizePreExecute(*wc, spec)
 		if err != nil {
 			return deliverable.Workspace{}, err
 		}
@@ -288,17 +329,14 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 			return deliverable.Workspace{}, err
 		}
 		meta := map[string]string{
-			"story_id":        spec.StoryID,
-			"decision_commit": dec.CommitSHA,
-			"repository":      spec.Repository,
-			"branch":          spec.Branch,
+			"story_id":   spec.StoryID,
+			"repository": spec.Repository,
+			"branch":     spec.Branch,
 		}
 		if wc != nil {
 			meta["work_class"] = wc.ID
 		}
-		if dec.SignedBy != "" {
-			meta["signed_by"] = dec.SignedBy
-		}
+		attachApprovalMetadata(meta, att)
 		attachRepoMetadata(meta, spec.Repositories)
 		return deliverable.Workspace{
 			RootDir:     root,
@@ -312,23 +350,32 @@ func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.Workstrea
 		return deliverable.Workspace{}, err
 	}
 	meta := map[string]string{
-		"story_id":        spec.StoryID,
-		"decision_commit": dec.CommitSHA,
-		"repository":      spec.Repository,
-		"branch":          spec.Branch,
-		"base_sha":        baseSHA,
+		"story_id":   spec.StoryID,
+		"repository": spec.Repository,
+		"branch":     spec.Branch,
+		"base_sha":   baseSHA,
 	}
 	if wc != nil {
 		meta["work_class"] = wc.ID
 	}
-	if dec.SignedBy != "" {
-		meta["signed_by"] = dec.SignedBy
-	}
+	attachApprovalMetadata(meta, att)
 	attachRepoMetadata(meta, spec.Repositories)
 	return deliverable.Workspace{
 		RootDir:  root,
 		Metadata: meta,
 	}, nil
+}
+
+func attachApprovalMetadata(meta map[string]string, att ApprovalAttestation) {
+	if att.AuditID != "" {
+		meta["approval_audit_id"] = att.AuditID
+	}
+	if att.ApprovedBy != "" {
+		meta["approved_by"] = att.ApprovedBy
+	}
+	if att.AuthMethod != "" {
+		meta["approval_auth_method"] = att.AuthMethod
+	}
 }
 
 func attachRepoMetadata(meta map[string]string, repos []protocol.RunRepository) {
@@ -346,31 +393,27 @@ func attachRepoMetadata(meta map[string]string, repos []protocol.RunRepository) 
 	}
 }
 
-func (a *Adapter) authorizePreExecute(ctx context.Context, wc WorkClass, spec StorySpec) (StoryDecision, error) {
+func (a *Adapter) authorizePreExecute(wc WorkClass, spec StorySpec) (ApprovalAttestation, error) {
 	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
-		return StoryDecision{}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos",
+		return ApprovalAttestation{}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos",
 			deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
 	}
 	var (
-		dec            StoryDecision
-		signedApproved bool
-		humanApproved  = spec.HumanApproved
-		archSigned     bool
+		att           ApprovalAttestation
+		rbacApproved  bool
+		humanApproved = spec.HumanApproved
+		archApproved  bool
 	)
-	if a.Decisions != nil {
-		d, err := a.Decisions.CheckStory(ctx, spec.StoryID)
-		if err != nil {
-			return StoryDecision{}, fmt.Errorf("engineering: check decision for %s: %w", spec.StoryID, err)
+	if spec.Approval != nil {
+		att = *spec.Approval
+		if att.IsRevoked() {
+			return att, fmt.Errorf("%w: story %s approval status is %q", deliverable.ErrNotAuthorized, spec.StoryID, att.Status)
 		}
-		dec = d
-		if dec.State == "withdrawn" || dec.State == "canceled" {
-			return dec, fmt.Errorf("%w: story %s decision state is %q", deliverable.ErrNotAuthorized, spec.StoryID, dec.State)
-		}
-		if dec.State == "approved" && dec.SignedBy != "" {
-			signedApproved = true
+		if att.IsApproved() {
+			rbacApproved = true
 			humanApproved = true
 			if wc.ID == WorkClassArchBoundary {
-				archSigned = true
+				archApproved = true
 			}
 		}
 	}
@@ -378,16 +421,16 @@ func (a *Adapter) authorizePreExecute(ctx context.Context, wc WorkClass, spec St
 	gateDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
 		Phase:                      GatePhasePreExecute,
 		HumanApproved:              humanApproved,
-		SignedApproved:             signedApproved,
-		ArchBoundarySignedApproval: archSigned,
+		SignedApproved:             rbacApproved,
+		ArchBoundarySignedApproval: archApproved,
 	})
 	if !gateDec.Allowed {
 		if gateDec.GateAction == GateActionWaitHuman {
-			return dec, fmt.Errorf("%w: %s", deliverable.ErrHumanWait, gateDec.Message)
+			return att, fmt.Errorf("%w: %s", deliverable.ErrHumanWait, gateDec.Message)
 		}
-		return dec, fmt.Errorf("%w: %s", deliverable.ErrNotAuthorized, gateDec.Message)
+		return att, fmt.Errorf("%w: %s", deliverable.ErrNotAuthorized, gateDec.Message)
 	}
-	return dec, nil
+	return att, nil
 }
 
 // ExecuteSession invokes the sandboxed agent session and translates egress
@@ -543,7 +586,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	// 1. Inspect PR diff and enforce PolicyEvaluator.CheckPaths fail-closed.
 	// Protected-path modifications ALWAYS escalate to arch-boundary regardless
 	// of green CI or review.
-	archSigned := a.hasArchBoundarySignedApproval(ctx, wc, spec.StoryID)
+	archApproved := hasArchBoundaryApproval(wc, spec)
 	pr := PullRequest{Number: ev.PullRequestNumber, URL: ev.PullRequestURL}
 	diff, diffErr := a.inspectDiff(ctx, spec, pr, space, headSHA, &ev)
 	if diffErr != nil {
@@ -589,7 +632,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	pathDec := a.policyEvaluator().CheckPaths(wc, PathCheckRequest{
 		Repo:                       spec.Repository,
 		Entries:                    diff.Files,
-		ArchBoundarySignedApproval: archSigned,
+		ArchBoundarySignedApproval: archApproved,
 	})
 	evidence["protected_paths_checked"] = "true"
 	evidence["changed_files_count"] = strconv.Itoa(len(diff.Files))
@@ -820,9 +863,9 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	}, nil
 }
 
-// ShipDeliverable re-checks signed plan-decisions-in-git custody, opens or
-// updates the pull request, and merges only when allowed. When a WorkClass is
-// attached, it enforces PolicyEvaluator.CheckPaths against the PR's full
+// ShipDeliverable re-checks the authenticated RBAC approval attestation, opens
+// or updates the pull request, and merges only when allowed. When a WorkClass
+// is attached, it enforces PolicyEvaluator.CheckPaths against the PR's full
 // changed-file list fail-closed before any merge, auto-merging to main only
 // when Gates.Ship permits auto-merge, every proof passes, and zero
 // protected_paths are touched.
@@ -847,12 +890,12 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 	return a.shipDeliverableWorkClass(ctx, spec, *wc, space, session, gate)
 }
 
-// shipDeliverableDefault preserves 100% unchanged default plan-decisions-in-git
-// behavior when no WorkClass is attached.
+// shipDeliverableDefault enforces authenticated RBAC approval attestation when
+// no WorkClass is attached.
 func (a *Adapter) shipDeliverableDefault(ctx context.Context, spec StorySpec, space deliverable.Workspace, session deliverable.SessionResult) (deliverable.ShipResult, error) {
-	// Re-verify signed Git approval before mutating the target repository so a
-	// withdrawn/canceled story cannot merge after execution started.
-	if _, err := a.requireApproved(ctx, spec.StoryID); err != nil {
+	// Re-verify authenticated RBAC approval before mutating the target repository
+	// so a missing/revoked attestation cannot ship.
+	if _, err := a.requireApproved(spec); err != nil {
 		return deliverable.ShipResult{}, err
 	}
 	if a.SCM == nil {
@@ -929,25 +972,22 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 		}, nil
 	}
 
-	// Re-verify custody / signed approval before mutating target repository.
-	var signedApproved, archSigned bool
+	// Re-verify authenticated RBAC approval attestation before mutating the
+	// target repository.
+	var signedApproved, archApproved bool
 	if wc.Gates.PreExecute == GateSignedApproval || wc.Gates.Ship == GateSignedApproval || wc.ID == WorkClassArchBoundary {
-		if _, err := a.requireApproved(ctx, spec.StoryID); err != nil {
+		if _, err := a.requireApproved(spec); err != nil {
 			return deliverable.ShipResult{}, err
 		}
 		signedApproved = true
 		if wc.ID == WorkClassArchBoundary {
-			archSigned = true
+			archApproved = true
 		}
-	} else if a.Decisions != nil {
-		dec, err := a.Decisions.CheckStory(ctx, spec.StoryID)
-		if err != nil {
-			return deliverable.ShipResult{}, fmt.Errorf("engineering: check decision for %s: %w", spec.StoryID, err)
+	} else if spec.Approval != nil {
+		if spec.Approval.IsRevoked() {
+			return deliverable.ShipResult{}, fmt.Errorf("%w: story %s approval status is %q", deliverable.ErrNotAuthorized, spec.StoryID, spec.Approval.Status)
 		}
-		if dec.State == "withdrawn" || dec.State == "canceled" {
-			return deliverable.ShipResult{}, fmt.Errorf("%w: story %s decision state is %q", deliverable.ErrNotAuthorized, spec.StoryID, dec.State)
-		}
-		if dec.State == "approved" && dec.SignedBy != "" {
+		if spec.Approval.IsApproved() {
 			signedApproved = true
 		}
 	}
@@ -1019,7 +1059,7 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	pathDec := a.policyEvaluator().CheckPaths(wc, PathCheckRequest{
 		Repo:                       spec.Repository,
 		Entries:                    diff.Files,
-		ArchBoundarySignedApproval: archSigned,
+		ArchBoundarySignedApproval: archApproved,
 	})
 	res.Metadata["protected_paths_checked"] = "true"
 	res.Metadata["changed_files_count"] = strconv.Itoa(len(diff.Files))
@@ -1056,7 +1096,7 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 			VerificationPassed:         verificationPassed,
 			TouchesProtectedPaths:      false,
 			SignedApproved:             signedApproved,
-			ArchBoundarySignedApproval: archSigned,
+			ArchBoundarySignedApproval: archApproved,
 		})
 		if !shipDec.Allowed {
 			res.Shipped = false
@@ -1107,7 +1147,7 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 			ShipAction:                 GateSignedApproval,
 			VerificationPassed:         verificationPassed,
 			SignedApproved:             signedApproved,
-			ArchBoundarySignedApproval: archSigned,
+			ArchBoundarySignedApproval: archApproved,
 		})
 		if !shipDec.Allowed {
 			res.Shipped = false
@@ -1142,12 +1182,8 @@ func (a *Adapter) resolveRemoteDir(spec StorySpec, space deliverable.Workspace) 
 	return spec, nil
 }
 
-func (a *Adapter) hasArchBoundarySignedApproval(ctx context.Context, wc WorkClass, storyID string) bool {
-	if wc.ID != WorkClassArchBoundary || a.Decisions == nil {
-		return false
-	}
-	dec, err := a.Decisions.CheckStory(ctx, storyID)
-	return err == nil && dec.State == "approved" && dec.SignedBy != ""
+func hasArchBoundaryApproval(wc WorkClass, spec StorySpec) bool {
+	return wc.ID == WorkClassArchBoundary && spec.Approval != nil && spec.Approval.IsApproved()
 }
 
 func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {

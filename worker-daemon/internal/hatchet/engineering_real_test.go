@@ -18,19 +18,18 @@ import (
 )
 
 // TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter drives the
-// concrete engineering adapter — the signed plan-decisions-in-git store, the
-// Git bundle workspace and the sandbox executor — through the worker's four
-// Hatchet steps over Pomerium mTLS. It proves the adapter, not a stand-in,
-// completes prepare_workspace, execute_session, verify_gate and
-// ship_deliverable and opens the pull request.
+// concrete engineering adapter — RBAC approval attestation, the Git bundle
+// workspace, and the sandbox executor — through the worker's four Hatchet
+// steps over Pomerium mTLS. It proves the adapter, not a stand-in, completes
+// prepare_workspace, execute_session, verify_gate and ship_deliverable and
+// opens the pull request.
 func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 
 	scm := &realSCM{}
 	adapter := &engineering.Adapter{
-		Decisions:  approvedStore(t),
 		Workspaces: &engineering.GitWorkspaces{Root: t.TempDir(), Bundles: seedBundle(t)},
 		Sessions:   &engineering.SandboxExecutor{},
 		Gates:      passingGate{},
@@ -55,7 +54,7 @@ func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
 	stop := runWorker(t, w)
 	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
-	input := `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship it","require_ci":true,"auto_merge":true}`
+	input := `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship it","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
 
 	// The durable wrapper threads each step's output into the next step.
 	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelopeF(t, input)))
@@ -98,13 +97,12 @@ func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
 // with Hatchet v1's actual V1StepRunData wire payload format ({"input":...,
 // "parents":{"prepare_workspace":..., "execute_session":..., "verify_gate":...}}).
 func TestEngineeringDeliverableV1StepRunDataDAG(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 
 	scm := &realSCM{}
 	adapter := &engineering.Adapter{
-		Decisions:  approvedStore(t),
 		Workspaces: &engineering.GitWorkspaces{Root: t.TempDir(), Bundles: seedBundle(t)},
 		Sessions:   &engineering.SandboxExecutor{},
 		Gates:      passingGate{},
@@ -129,7 +127,7 @@ func TestEngineeringDeliverableV1StepRunDataDAG(t *testing.T) {
 	stop := runWorker(t, w)
 	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
-	baseInput := `{"deploy_env":"prod","workstream_id":"ws-dag-1","story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship via V1StepRunData","require_ci":true,"auto_merge":true}`
+	baseInput := `{"deploy_env":"prod","workstream_id":"ws-dag-1","story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship via V1StepRunData","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
 
 	// Step 1: prepare_workspace receives {"input": <workflow input>, "parents": {}}.
 	p1 := `{"input":` + baseInput + `,"parents":{}}`
@@ -174,8 +172,8 @@ func assertWorkspace(t *testing.T, payload string) {
 	if err := json.Unmarshal([]byte(payload), &ws); err != nil {
 		t.Fatalf("the workspace output decodes: %s: %v", payload, err)
 	}
-	if ws.RootDir == "" || ws.Metadata["base_sha"] == "" || ws.Metadata["decision_commit"] == "" {
-		t.Fatalf("the adapter seeded the workspace from the signed plan: %+v", ws)
+	if ws.RootDir == "" || ws.Metadata["base_sha"] == "" || ws.Metadata["approval_audit_id"] != "audit-501" {
+		t.Fatalf("the adapter seeded the workspace with RBAC approval metadata: %+v", ws)
 	}
 }
 
@@ -197,20 +195,6 @@ func writeFileIn(t *testing.T, path, body string) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// approvedStore is a plan-decisions-in-git store whose decision's commit the
-// host's signer verifies, so ONS-501 is approved.
-func approvedStore(t *testing.T) *engineering.PlanStore {
-	t.Helper()
-	dir := t.TempDir()
-	gitRun(t, dir, "init", "--quiet", "-b", "main")
-	writeFileIn(t, filepath.Join(dir, "decisions", "ONS-501", "decision.json"), `{"story_id":"ONS-501","state":"approved"}`)
-	gitRun(t, dir, "add", "-A")
-	gitRun(t, dir, "commit", "--quiet", "-m", "decisions")
-	return &engineering.PlanStore{Dir: dir, Signer: func(_ context.Context, _, sha string) (string, bool) {
-		return "sk-ssh-ed25519:reviewer", sha != ""
-	}}
 }
 
 // seedBundle is a bundle store serving a repository with the story's branch

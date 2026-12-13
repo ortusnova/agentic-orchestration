@@ -198,6 +198,22 @@ ext.Deployable("smol_builder") {
     ]
 }
 
+ext.Library("openspec") {
+    title = "OpenSpec Spec & DAG Parser (Go pkg/openspec)"
+    statement = "Slim pure-Go OpenSpec YAML, Draft 2020-12 schema, markdown delta-spec, and DAG parser/validator shared by ao-control and CLI tools (zero Node.js, zero SSH-walk crypto, zero forge HTTP scraping)."
+    runtime = "go_library"
+    uses = [
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Parse and validate optional Git-versioned OpenSpec plans, breakdowns, delta specs, tasks, and goals." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("ao_control")) { reason = "pkg/openspec is a pure leaf library and never imports control-plane packages." }
+        ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/openspec is a pure leaf library and never imports worker-daemon packages." }
+        ael.Forbid(ref.component("workbench")) { reason = "pkg/openspec never depends on transitional Python workbench." }
+        ael.Forbid(ref.component("org_context")) { reason = "pkg/openspec has zero coupling to optional org-context." }
+        ael.Forbid(ref.component("hatchet")) { reason = "pkg/openspec is pure spec/DAG parsing logic with no orchestrator coupling." }
+    ]
+}
+
 ext.Library("planlib") {
     title = "OpenSpec Spec & DAG Parser (Slimming to Go pkg/openspec)"
     statement = "OpenSpec YAML and markdown spec/DAG parser and validator; slimming to a small pure-Go pkg/openspec importer in Step A while retiring SSH-signed Git decision walking and duplicate forge scraping in favor of ao-control RBAC and CNPG Postgres."
@@ -276,7 +292,7 @@ ael.Constraint("deployment_agnostic_platform") {
     title = "Deployment-Agnostic Redistributable Platform"
     statement = "agentic-orchestration contains zero deployment-specific hostnames, personal domains, or fixed machine inventories; every installation supplies its own worker inventory and config."
     category = "policy"
-    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workbench"), ref.component("planlib")]
+    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workbench"), ref.component("planlib"), ref.component("openspec")]
 }
 
 ael.Invariant("workclass_fail_closed") {
@@ -416,7 +432,7 @@ ael.Decision("pure_go_core_libraries") {
     title = "Pure-Go Core Libraries (workclass_policy, slim openspec) & Frozen Python Workbench"
     statement = "workclass_policy and a slim pure-Go openspec spec/DAG parser (retiring legacy 4.2k LOC planlib's SSH-signed Git history walker and duplicate forge scraper) become shared canonical Go libraries; transitional Python workbench is frozen from absorbing new control-plane or policy logic until retired into Go ao-control."
     rationale = "Eliminates five diverging workclasses.json evaluators across Go/Python, replaces worker-daemon's broken PlanStore mock with ao-control-dispatched payloads, and removes Python and runtime Node.js OpenSpec from ao core."
-    governs = [ref.component("workclass_policy"), ref.component("planlib"), ref.component("workbench")]
+    governs = [ref.component("workclass_policy"), ref.component("openspec"), ref.component("planlib"), ref.component("workbench")]
     rejected_alternatives = {
         python_policy_evaluator = "Re-implementing workclasses.json in workbench/mcp_remote.py drifts from Go control-plane rules."
         per_module_workclass_copy = "Copying workclass or plan-store parsers into worker-daemon causes silent divergence from control-plane."
@@ -446,6 +462,11 @@ impl.Bind(ref.component("acp_broker")) {
 
 impl.Bind(ref.component("smol_builder")) {
     owns = [impl.glob("smol-builder/**")]
+}
+
+impl.Bind(ref.component("openspec")) {
+    owns = [impl.glob("pkg/openspec/**")]
+    code = [impl.symbol("Validate", file="pkg/openspec/validate.go")]
 }
 
 impl.Bind(ref.component("planlib")) {

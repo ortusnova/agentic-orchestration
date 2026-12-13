@@ -751,19 +751,22 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 }
 
 // TestWorkClassArchBoundaryRefusesUnsignedExecution verifies scenario (4):
-// arch-boundary class refuses unsigned, draft, withdrawn, or misconfigured
-// execution fail-closed, and never auto-merges even when hardware-signed.
+// arch-boundary class refuses unapproved, draft, withdrawn, rejected, or
+// non-approver execution fail-closed, and never auto-merges even when
+// RBAC-approved.
 func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
-	for name, dec := range map[string]StoryDecision{
-		"unsigned":  {StoryID: "ONS-930", State: "approved", SignedBy: ""},
-		"draft":     {StoryID: "ONS-930", State: "draft", SignedBy: "sk-ssh-ed25519:brian"},
-		"withdrawn": {StoryID: "ONS-930", State: "withdrawn", SignedBy: "sk-ssh-ed25519:brian"},
+	for name, att := range map[string]*ApprovalAttestation{
+		"missing":      nil,
+		"no_principal": {ApprovedBy: "", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "ab-1", Status: "approved"},
+		"no_approver":  {ApprovedBy: "operator@example.com", Roles: []string{"operator"}, AuthMethod: "oidc", AuditID: "ab-2", Status: "approved"},
+		"draft":        {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "ab-3", Status: "draft"},
+		"withdrawn":    {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "ab-4", Status: "withdrawn"},
+		"rejected":     {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "ab-5", Status: "rejected"},
 	} {
 		t.Run("refuses_"+name, func(t *testing.T) {
 			wsMgr := &fakeWorkspaces{}
 			scm := &fakeSCM{}
 			adapter := &Adapter{
-				Decisions:  &fakeDecisions{stateByStory: map[string]StoryDecision{"ONS-930": dec}},
 				Workspaces: wsMgr,
 				Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-ab", HeadSHA: "head-ab"}},
 				Gates:      &fakeGates{ev: greenWorkClassEvidence()},
@@ -783,28 +786,30 @@ func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
 					Repository: "ortusnova/agentic-orchestration",
 					Branch:     "feat/ab",
 					WorkClass:  archBoundaryWorkClass(),
+					Approval:   att,
 				}),
 			}
 			if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrNotAuthorized) {
 				t.Fatalf("arch-boundary (%s) must refuse with ErrNotAuthorized, got %v", name, err)
 			}
 			if wsMgr.seeded != 0 || scm.opened != 0 || scm.merged != 0 {
-				t.Fatalf("unsigned arch-boundary must not seed workspace or touch SCM: seeded=%d opened=%d merged=%d", wsMgr.seeded, scm.opened, scm.merged)
+				t.Fatalf("unapproved arch-boundary must not seed workspace or touch SCM: seeded=%d opened=%d merged=%d", wsMgr.seeded, scm.opened, scm.merged)
 			}
 		})
 	}
 
-	t.Run("refuses_nil_decision_checker", func(t *testing.T) {
+	t.Run("refuses_missing_attestation_even_with_human_approved_flag", func(t *testing.T) {
 		adapter := &Adapter{Workspaces: &fakeWorkspaces{}}
 		ws := deliverable.WorkstreamContext{
 			WorkstreamID: "ws-ab-nil", RunID: "run-ab-nil", Deliverable: Kind, DeployEnv: "prod",
 			Input: mustJSON(t, StorySpec{
 				StoryID: "ONS-931", Repository: "ortusnova/agentic-orchestration", Branch: "feat/ab",
-				WorkClass: archBoundaryWorkClass(),
+				WorkClass:     archBoundaryWorkClass(),
+				HumanApproved: true,
 			}),
 		}
 		if _, err := adapter.PrepareWorkspace(context.Background(), ws); !errors.Is(err, deliverable.ErrNotAuthorized) {
-			t.Fatalf("arch-boundary without Decisions checker must fail with ErrNotAuthorized, got %v", err)
+			t.Fatalf("arch-boundary without RBAC approval attestation must fail with ErrNotAuthorized, got %v", err)
 		}
 	})
 
@@ -825,12 +830,9 @@ func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
 		}
 	})
 
-	t.Run("signed_arch_boundary_opens_pr_without_automerge", func(t *testing.T) {
+	t.Run("rbac_approved_arch_boundary_opens_pr_without_automerge", func(t *testing.T) {
 		scm := &fakeSCM{}
 		adapter := &Adapter{
-			Decisions: &fakeDecisions{stateByStory: map[string]StoryDecision{
-				"ONS-933": {StoryID: "ONS-933", State: "approved", SignedBy: "sk-ssh-ed25519:brian", CommitSHA: "dec-ab-1"},
-			}},
 			Workspaces: &fakeWorkspaces{},
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-ab-ok", HeadSHA: "head-ab-ok", Branch: "feat/ab-ok"}},
 			Gates:      &fakeGates{ev: greenWorkClassEvidence()},
@@ -846,28 +848,25 @@ func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
 				StoryID: "ONS-933", Repository: "ortusnova/agentic-orchestration", Branch: "feat/ab-ok",
 				AutoMerge: true, // even with AutoMerge requested, arch-boundary never auto-merges
 				WorkClass: archBoundaryWorkClass(),
+				Approval:  approvedAttestation("audit-ab-933"),
 			}),
 		}
 		out, err := deliverable.Run(context.Background(), reg, ws, nil)
 		if err != nil {
-			t.Fatalf("signed arch-boundary run failed: %v", err)
+			t.Fatalf("RBAC-approved arch-boundary run failed: %v", err)
 		}
 		if scm.opened != 1 || scm.merged != 0 || out.Ship.Metadata["merged"] != "false" {
-			t.Fatalf("signed arch-boundary must open PR without auto-merge: opened=%d merged=%d ship=%+v", scm.opened, scm.merged, out.Ship)
+			t.Fatalf("RBAC-approved arch-boundary must open PR without auto-merge: opened=%d merged=%d ship=%+v", scm.opened, scm.merged, out.Ship)
 		}
 	})
 }
 
 // TestWorkClassDefaultBehaviorUnchangedWithoutWorkClass verifies scenario (5):
-// when no WorkClass is attached, the adapter preserves 100% unchanged
-// plan-decisions-in-git human-gated behavior without requiring Reviewer or Diffs.
+// when no WorkClass is attached, the adapter preserves RBAC-attested
+// human-gated behavior without requiring Reviewer or Diffs.
 func TestWorkClassDefaultBehaviorUnchangedWithoutWorkClass(t *testing.T) {
 	scm := &fakeSCM{}
 	adapter := &Adapter{
-		Decisions: &fakeDecisions{stateByStory: map[string]StoryDecision{
-			"ONS-940": {StoryID: "ONS-940", State: "approved", SignedBy: "sk-ssh-ed25519:brian", CommitSHA: "dec-940"},
-			"ONS-941": {StoryID: "ONS-941", State: "approved", SignedBy: ""},
-		}},
 		Workspaces: &fakeWorkspaces{},
 		Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-def", HeadSHA: "head-def", Branch: "feat/def"}},
 		Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true, HumanApproved: false}},
@@ -877,13 +876,16 @@ func TestWorkClassDefaultBehaviorUnchangedWithoutWorkClass(t *testing.T) {
 	reg := deliverable.NewRegistry()
 	_ = reg.Register(adapter)
 
-	// 1. Unsigned story still refused by plan-decisions-in-git.
+	// 1. Unattested story is refused fail-closed.
 	wsUnsigned := deliverable.WorkstreamContext{
 		WorkstreamID: "ws-def-1", RunID: "run-def-1", Deliverable: Kind, DeployEnv: "prod",
-		Input: mustJSON(t, StorySpec{StoryID: "ONS-941", Repository: "ortusnova/agentic-orchestration", Branch: "feat/def"}),
+		Input: mustJSON(t, StorySpec{
+			StoryID: "ONS-941", Repository: "ortusnova/agentic-orchestration", Branch: "feat/def",
+			Approval: &ApprovalAttestation{Status: "approved", ApprovedBy: ""},
+		}),
 	}
 	if _, err := deliverable.Run(context.Background(), reg, wsUnsigned, nil); !errors.Is(err, deliverable.ErrNotAuthorized) {
-		t.Fatalf("default mode unsigned story must fail with ErrNotAuthorized, got %v", err)
+		t.Fatalf("default mode unattested story must fail with ErrNotAuthorized, got %v", err)
 	}
 
 	// 2. Human-gated story still parks on ErrHumanWait without shipping.
@@ -892,6 +894,7 @@ func TestWorkClassDefaultBehaviorUnchangedWithoutWorkClass(t *testing.T) {
 		Input: mustJSON(t, StorySpec{
 			StoryID: "ONS-940", Repository: "ortusnova/agentic-orchestration", Branch: "feat/def",
 			ReviewMode: "human", RequireCI: true,
+			Approval: approvedAttestation("audit-940"),
 		}),
 	}
 	if _, err := deliverable.Run(context.Background(), reg, wsHuman, nil); !errors.Is(err, deliverable.ErrHumanWait) {
@@ -907,6 +910,7 @@ func TestWorkClassDefaultBehaviorUnchangedWithoutWorkClass(t *testing.T) {
 		Input: mustJSON(t, StorySpec{
 			StoryID: "ONS-940", Repository: "ortusnova/agentic-orchestration", Branch: "feat/def",
 			ReviewMode: "criteria", RequireCI: true, AutoMerge: true,
+			Approval: approvedAttestation("audit-940"),
 		}),
 	}
 	out, err := deliverable.Run(context.Background(), reg, wsAuto, nil)

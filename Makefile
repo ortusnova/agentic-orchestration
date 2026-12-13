@@ -1,8 +1,9 @@
 # Build, test, and lint every component of this repository. Each component
 # also has its own Makefile, with build and release targets.
 
+GO_LIBS := pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
-COMPONENTS := workbench org-context control-plane $(GO_MODULES)
+COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
 .PHONY: help test lint check-latest check-forge-rules licenses no-placeholder specs dist
 

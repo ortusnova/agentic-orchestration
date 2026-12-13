@@ -52,8 +52,6 @@ type HatchetRuntime struct {
 // EngineeringOptions are the runtime's services; the caller sets what its
 // deployment has.
 type EngineeringOptions struct {
-	// PlanStore is the signed plan-decisions-in-git checkout.
-	PlanStore *engineering.PlanStore
 	// WorkspaceRoot holds one working tree per workstream.
 	WorkspaceRoot string
 	// Bundles fetch a workstream's seed and snapshots.
@@ -113,9 +111,6 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if log == nil {
 		log = slog.Default()
 	}
-	if opt.PlanStore == nil {
-		opt.PlanStore = &engineering.PlanStore{Dir: filepath.Join(cfg.StateDir, "plan-store")}
-	}
 	if opt.WorkspaceRoot == "" {
 		opt.WorkspaceRoot = filepath.Join(cfg.StateDir, "workspaces")
 	}
@@ -131,7 +126,6 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		sessions = defaultHatchetSessions(cfg, tlsConfig, opt.MachineFactory)
 	}
 	adapter := &engineering.Adapter{
-		Decisions:  opt.PlanStore,
 		Workspaces: &engineering.GitWorkspaces{Root: opt.WorkspaceRoot, Bundles: opt.Bundles},
 		Sessions:   sessions,
 		Gates:      opt.Gates,
@@ -248,10 +242,10 @@ func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)
 }
 
 // NewDefaultHatchetRuntime wires the runtime an operator command uses: the
-// plan store and workspace root under state_dir, GitHub delivery through the
-// host's token (never copied into state_dir and never sharing Pomerium mTLS
-// client certificates), and gh for gate evidence. It is nil, nil when cfg
-// names no Hatchet.
+// workspace root under state_dir, GitHub delivery through the host's token
+// (never copied into state_dir and never sharing Pomerium mTLS client
+// certificates), and gh for gate evidence. It is nil, nil when cfg names no
+// Hatchet.
 func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
@@ -281,7 +275,6 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 		wopt.ReleaseSteward = wf
 	}
 	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
-		PlanStore:     &engineering.PlanStore{Dir: filepath.Join(cfg.StateDir, "plan-store")},
 		WorkspaceRoot: wsRoot,
 		Gates:         &engineering.CIGate{},
 		SCM:           scm,

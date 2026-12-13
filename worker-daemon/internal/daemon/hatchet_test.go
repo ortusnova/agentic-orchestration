@@ -150,7 +150,6 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 		HatchetRuntimeFactory: func(c config.Config) (*HatchetRuntime, error) {
 			built++
 			return NewHatchetRuntimeWith(c, EngineeringOptions{
-				PlanStore:     &engineering.PlanStore{Dir: t.TempDir(), Signer: approveAll},
 				WorkspaceRoot: filepath.Join(c.StateDir, "workspaces"),
 				Gates:         gateStub{},
 				SCM:           scmStub{},
@@ -203,10 +202,6 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 func quietLog() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
-
-// approveAll is the host's `git verify-commit`: this test's decisions are
-// signed.
-func approveAll(context.Context, string, string) (string, bool) { return "sk-ssh-ed25519:test", true }
 
 // fakeProbe is a host with fixed figures.
 type fakeProbe struct{ s hostinfo.Snapshot }
@@ -322,7 +317,6 @@ func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
 	}
 
 	r, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
-		PlanStore:     &engineering.PlanStore{Dir: t.TempDir(), Signer: approveAll},
 		WorkspaceRoot: filepath.Join(cfg.StateDir, "workspaces"),
 		Gates:         gateStub{},
 		SCM:           scmStub{},
