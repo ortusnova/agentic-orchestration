@@ -24,6 +24,25 @@ ext.Module("billing") {
     ]
 }
 
+ext.Module("api_domain") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane Canonical Domain Core"
+    statement = "Pure Go canonical domain types (Principal, Epic, Story, ApprovalRecord, Workstream, Delivery, AttentionItem, Escalation, Goal, Session, HITLApproval), RBAC approval validation, and state-transition invariants with zero SQL or HTTP/JSON transport coupling."
+    runtime = "in_process_go_package"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Domain core never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Domain core never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Domain core never imports read-only MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Domain core never imports workstream dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Domain core never imports external chat adapters." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "Domain core never imports attempt token services." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Domain core never imports bundle storage." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Domain core never imports SQL drivers or database packages." }
+    ]
+}
+
 ext.Module("attempt_tokens") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -166,6 +185,10 @@ ext.Module("cp_legacy_compose") {
 
 impl.Bind(ref.component("billing")) {
     owns = [impl.glob("control-plane/internal/billing/**")]
+}
+
+impl.Bind(ref.component("api_domain")) {
+    owns = [impl.glob("control-plane/internal/api/domain/**")]
 }
 
 impl.Bind(ref.component("attempt_tokens")) {
