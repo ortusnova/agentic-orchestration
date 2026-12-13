@@ -1,0 +1,664 @@
+package aocli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// CLI exit codes matching the Python ao CLI contract.
+const (
+	ExitOK          = 0
+	ExitError       = 1
+	ExitUsage       = 2
+	ExitAuth        = 3
+	ExitInterrupted = 130
+)
+
+const (
+	// DefaultTimeout is the default HTTP timeout for control-plane RPCs.
+	DefaultTimeout = 15 * time.Second
+	// DefaultStreamDialTimeout bounds connection setup for SSE streams.
+	DefaultStreamDialTimeout = 30 * time.Second
+)
+
+// ControlPlaneError represents a structured HTTP or transport error returned by
+// the control plane.
+type ControlPlaneError struct {
+	Message string
+	Status  int
+	Code    string
+	Detail  map[string]any
+}
+
+func (e *ControlPlaneError) Error() string {
+	return e.Message
+}
+
+// AuthError represents a 401 or 403 authentication/authorization error.
+type AuthError struct {
+	ControlPlaneError
+}
+
+// SignedDecisionHandoff indicates the control plane refused server-side
+// signing and handed off a local signed-decision command.
+type SignedDecisionHandoff struct {
+	ControlPlaneError
+	Command  string
+	GateID   string
+	Decision string
+}
+
+// Redact replaces any occurrence of non-empty secrets in text with <redacted>.
+func Redact(text string, secrets ...string) string {
+	out := text
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = strings.ReplaceAll(out, s, "<redacted>")
+		}
+	}
+	return out
+}
+
+// ClientConfig configures a ControlPlaneClient.
+type ClientConfig struct {
+	BaseURL      string
+	Token        string
+	Cookie       string
+	Headers      map[string]string
+	Timeout      time.Duration
+	HTTPClient   *http.Client
+	StreamClient *http.Client
+}
+
+// ControlPlaneClient is a thin authenticated HTTP/SSE client for ao-control.
+type ControlPlaneClient struct {
+	baseURL      string
+	token        string
+	cookie       string
+	headers      map[string]string
+	secrets      []string
+	httpClient   *http.Client
+	streamClient *http.Client
+}
+
+// NewControlPlaneClient validates cfg and creates a thin control-plane client.
+func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
+	cleanURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if !strings.HasPrefix(cleanURL, "http://") && !strings.HasPrefix(cleanURL, "https://") {
+		return nil, fmt.Errorf("invalid control-plane URL %q: expected http:// or https://", cfg.BaseURL)
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: timeout}
+	}
+	sc := cfg.StreamClient
+	if sc == nil {
+		sc = &http.Client{}
+		if hc.Transport != nil {
+			sc.Transport = hc.Transport
+		}
+	}
+	tok := strings.TrimSpace(cfg.Token)
+	ck := strings.TrimSpace(cfg.Cookie)
+	var secrets []string
+	if tok != "" {
+		secrets = append(secrets, tok)
+	}
+	if ck != "" {
+		secrets = append(secrets, ck)
+	}
+	hdrs := make(map[string]string, len(cfg.Headers))
+	maps.Copy(hdrs, cfg.Headers)
+	return &ControlPlaneClient{
+		baseURL:      cleanURL,
+		token:        tok,
+		cookie:       ck,
+		headers:      hdrs,
+		secrets:      secrets,
+		httpClient:   hc,
+		streamClient: sc,
+	}, nil
+}
+
+// BaseURL returns the normalized control-plane base URL.
+func (c *ControlPlaneClient) BaseURL() string {
+	return c.baseURL
+}
+
+func (c *ControlPlaneClient) applyHeaders(req *http.Request, accept string) {
+	req.Header.Set("Accept", accept)
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if c.cookie != "" {
+		req.Header.Add("Cookie", "workbench_session="+c.cookie)
+	}
+}
+
+func extractError(status int, bodyBytes []byte) (string, string, map[string]any) {
+	defaultCode := fmt.Sprintf("http_%d", status)
+	defaultMsg := fmt.Sprintf("control plane returned HTTP %d", status)
+	var body map[string]any
+	if err := json.Unmarshal(bodyBytes, &body); err != nil || body == nil {
+		text := strings.TrimSpace(string(bodyBytes))
+		if text != "" {
+			return defaultCode, text, map[string]any{}
+		}
+		return defaultCode, defaultMsg, map[string]any{}
+	}
+	if errMap, ok := body["error"].(map[string]any); ok {
+		code := stringField(errMap, "code", defaultCode)
+		msg := stringField(errMap, "message", defaultMsg)
+		return code, msg, errMap
+	}
+	if detailMap, ok := body["detail"].(map[string]any); ok {
+		code := stringField(detailMap, "code", defaultCode)
+		msg := stringField(detailMap, "message", defaultMsg)
+		return code, msg, detailMap
+	}
+	if detailStr, ok := body["detail"].(string); ok && strings.TrimSpace(detailStr) != "" {
+		return defaultCode, strings.TrimSpace(detailStr), body
+	}
+	if msgStr, ok := body["message"].(string); ok && strings.TrimSpace(msgStr) != "" {
+		return stringField(body, "code", defaultCode), strings.TrimSpace(msgStr), body
+	}
+	if errStr, ok := body["error"].(string); ok && strings.TrimSpace(errStr) != "" {
+		return defaultCode, strings.TrimSpace(errStr), body
+	}
+	return defaultCode, defaultMsg, map[string]any{}
+}
+
+func (c *ControlPlaneClient) checkResponseError(status int, bodyBytes []byte) error {
+	if status < 400 {
+		return nil
+	}
+	code, msg, detail := extractError(status, bodyBytes)
+	safeMsg := Redact(msg, c.secrets...)
+	base := ControlPlaneError{
+		Message: safeMsg,
+		Status:  status,
+		Code:    code,
+		Detail:  detail,
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return &AuthError{ControlPlaneError: base}
+	}
+	if status == http.StatusConflict && code == "signed_decisions" {
+		if cmd := strings.TrimSpace(stringField(detail, "command", "")); cmd != "" {
+			return &SignedDecisionHandoff{
+				ControlPlaneError: base,
+				Command:           cmd,
+				GateID:            stringField(detail, "gate_id", ""),
+				Decision:          stringField(detail, "decision", ""),
+			}
+		}
+	}
+	return &base
+}
+
+func (c *ControlPlaneClient) doJSON(
+	ctx context.Context,
+	method string,
+	path string,
+	query url.Values,
+	payload any,
+) (map[string]any, error) {
+	fullURL := c.baseURL + path
+	if len(query) > 0 {
+		fullURL += "?" + query.Encode()
+	}
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("encode request body: %w", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+	if err != nil {
+		return nil, &ControlPlaneError{
+			Message: Redact(fmt.Sprintf("build request failed: %v", err), c.secrets...),
+			Code:    "request_error",
+		}
+	}
+	c.applyHeaders(req, "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		return nil, &ControlPlaneError{
+			Message: Redact(fmt.Sprintf("cannot reach control plane: %v", err), c.secrets...),
+			Code:    "unreachable",
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, &ControlPlaneError{
+			Message: Redact(fmt.Sprintf("read control-plane response: %v", err), c.secrets...),
+			Status:  resp.StatusCode,
+			Code:    "read_error",
+		}
+	}
+	if err := c.checkResponseError(resp.StatusCode, respBytes); err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(respBytes)) == 0 {
+		return map[string]any{}, nil
+	}
+	var decoded any
+	if err := json.Unmarshal(respBytes, &decoded); err != nil {
+		return nil, &ControlPlaneError{
+			Message: "control plane returned non-JSON response",
+			Status:  resp.StatusCode,
+			Code:    "invalid_json",
+		}
+	}
+	if m, ok := decoded.(map[string]any); ok {
+		return m, nil
+	}
+	return map[string]any{"data": decoded}, nil
+}
+
+// AuthMode fetches GET /api/auth/mode for OIDC discovery.
+func (c *ControlPlaneClient) AuthMode(ctx context.Context) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/auth/mode", nil, nil)
+}
+
+// Goals
+
+func (c *ControlPlaneClient) ListGoals(ctx context.Context, status, project string) (map[string]any, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if project != "" {
+		q.Set("project", project)
+	}
+	return c.doJSON(ctx, http.MethodGet, "/api/ao/goals", q, nil)
+}
+
+func (c *ControlPlaneClient) AddGoal(ctx context.Context, title, description string, priority int, project string, tags []string) (map[string]any, error) {
+	if tags == nil {
+		tags = []string{}
+	}
+	payload := map[string]any{
+		"title":       title,
+		"description": description,
+		"priority":    priority,
+		"project":     project,
+		"tags":        tags,
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/ao/goals", nil, payload)
+}
+
+func (c *ControlPlaneClient) PauseGoal(ctx context.Context, goalID, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/ao/goals/"+url.PathEscape(goalID)+"/pause", nil, map[string]any{"reason": reason})
+}
+
+func (c *ControlPlaneClient) ResumeGoal(ctx context.Context, goalID, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/ao/goals/"+url.PathEscape(goalID)+"/resume", nil, map[string]any{"reason": reason})
+}
+
+func (c *ControlPlaneClient) ReprioritizeGoal(ctx context.Context, goalID string, priority int, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/ao/goals/"+url.PathEscape(goalID)+"/reprioritize", nil, map[string]any{
+		"priority": priority,
+		"reason":   reason,
+	})
+}
+
+// Inbox & Spec PRs
+
+func (c *ControlPlaneClient) ListInbox(ctx context.Context, kind, category, severity, project string, includeResolved bool) (map[string]any, error) {
+	q := url.Values{}
+	if kind != "" {
+		q.Set("kind", kind)
+	}
+	if category != "" {
+		q.Set("category", category)
+	}
+	if severity != "" {
+		q.Set("severity", severity)
+	}
+	if project != "" {
+		q.Set("project", project)
+	}
+	if includeResolved {
+		q.Set("include_resolved", "true")
+	}
+	res, err := c.doJSON(ctx, http.MethodGet, "/api/v1/inbox", q, nil)
+	if err != nil {
+		var cpErr *ControlPlaneError
+		if errors.As(err, &cpErr) && cpErr.Status == http.StatusNotFound {
+			legacyQ := url.Values{}
+			for k, v := range q {
+				if k != "category" {
+					legacyQ[k] = v
+				}
+			}
+			return c.doJSON(ctx, http.MethodGet, "/api/ao/inbox", legacyQ, nil)
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *ControlPlaneClient) ListSpecPRs(ctx context.Context, project string, limit int) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("limit", strconv.Itoa(limit))
+	if project != "" {
+		q.Set("project", project)
+	}
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/spec-prs", q, nil)
+}
+
+// Usage & Quotas
+
+func (c *ControlPlaneClient) EgressUsage(ctx context.Context, project, job, workstreamID string) (map[string]any, error) {
+	q := url.Values{}
+	if job != "" {
+		q.Set("job", job)
+	}
+	if workstreamID != "" {
+		q.Set("workstream_id", workstreamID)
+	}
+	path := "/api/egress/usage"
+	if project != "" {
+		path = "/api/projects/" + url.PathEscape(project) + "/egress/usage"
+	}
+	return c.doJSON(ctx, http.MethodGet, path, q, nil)
+}
+
+// Gate & Story Approvals / Rejections
+
+func (c *ControlPlaneClient) DecideGate(ctx context.Context, gateID, decision, reason, comment string) (map[string]any, error) {
+	body, err := c.doJSON(ctx, http.MethodPost, "/api/ao/gates/"+url.PathEscape(gateID)+"/decision", nil, map[string]any{
+		"decision": decision,
+		"reason":   reason,
+		"comment":  comment,
+	})
+	if err != nil {
+		return nil, err
+	}
+	requiresSigned, _ := body["requires_signed_decision"].(bool)
+	if stringField(body, "status", "") == "handoff_required" || requiresSigned {
+		if cmd := strings.TrimSpace(stringField(body, "command", "")); cmd != "" {
+			msg := stringField(body, "message", "this decision requires a local signed commit")
+			return nil, &SignedDecisionHandoff{
+				ControlPlaneError: ControlPlaneError{
+					Message: Redact(msg, c.secrets...),
+					Status:  http.StatusConflict,
+					Code:    "signed_decisions",
+					Detail:  body,
+				},
+				Command:  cmd,
+				GateID:   gateID,
+				Decision: decision,
+			}
+		}
+	}
+	return body, nil
+}
+
+func (c *ControlPlaneClient) DecideStory(ctx context.Context, storyID, decision, reason, comment string) (map[string]any, error) {
+	action := strings.ToLower(strings.TrimSpace(decision))
+	if action != "approve" && action != "reject" {
+		return nil, fmt.Errorf("invalid story decision %q: expected approve or reject", decision)
+	}
+	payload := map[string]any{
+		"reason":  reason,
+		"comment": comment,
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/stories/"+url.PathEscape(storyID)+"/"+action, nil, payload)
+}
+
+// Workstream Attach & Steer
+
+func (c *ControlPlaneClient) SendWorkstreamCommand(ctx context.Context, workstreamID string, cmd map[string]any, project string) (map[string]any, error) {
+	q := url.Values{}
+	if project != "" {
+		q.Set("project", project)
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/ao/workstreams/"+url.PathEscape(workstreamID)+"/commands", q, cmd)
+}
+
+func (c *ControlPlaneClient) StreamWorkstreamEvents(
+	ctx context.Context,
+	workstreamID string,
+	lastEventID string,
+	project string,
+	handle func(SSEEvent) error,
+) error {
+	q := url.Values{}
+	if project != "" {
+		q.Set("project", project)
+	}
+	path := "/api/ao/workstreams/" + url.PathEscape(workstreamID) + "/events"
+	return c.streamSSE(ctx, path, q, lastEventID, "workstream stream failed", handle)
+}
+
+// Interactive Sessions & Models
+
+type CreateSessionRequest struct {
+	Profile            string           `json:"profile"`
+	WorkspaceURI       string           `json:"workspace_uri,omitempty"`
+	Bindings           []map[string]any `json:"bindings,omitempty"`
+	Model              string           `json:"model,omitempty"`
+	Nested             *bool            `json:"nested,omitempty"`
+	IdleTimeoutSeconds *int             `json:"idle_timeout_seconds,omitempty"`
+	RequestedScopes    []string         `json:"requested_scopes,omitempty"`
+}
+
+func (c *ControlPlaneClient) CreateSession(ctx context.Context, req CreateSessionRequest) (map[string]any, error) {
+	if req.Profile == "" {
+		req.Profile = "standard"
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/sessions", nil, req)
+}
+
+func (c *ControlPlaneClient) ListSessions(ctx context.Context, status, profile string, includeAll bool) (map[string]any, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if profile != "" {
+		q.Set("profile", profile)
+	}
+	if includeAll {
+		q.Set("all", "true")
+	}
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/sessions", q, nil)
+}
+
+func (c *ControlPlaneClient) GetSession(ctx context.Context, sessionID string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/sessions/"+url.PathEscape(sessionID), nil, nil)
+}
+
+func (c *ControlPlaneClient) DeleteSession(ctx context.Context, sessionID string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/sessions/"+url.PathEscape(sessionID), nil, nil)
+}
+
+func (c *ControlPlaneClient) CheckpointSession(ctx context.Context, sessionID string, hibernate bool) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(sessionID)+"/checkpoint", nil, map[string]any{
+		"hibernate": hibernate,
+	})
+}
+
+func (c *ControlPlaneClient) StopSession(ctx context.Context, sessionID, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", nil, map[string]any{
+		"reason": reason,
+	})
+}
+
+func (c *ControlPlaneClient) GrantSession(ctx context.Context, sessionID, grantKind, target string, ttlSeconds int, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(sessionID)+"/grant", nil, map[string]any{
+		"grant_kind":  grantKind,
+		"target":      target,
+		"ttl_seconds": ttlSeconds,
+		"reason":      reason,
+	})
+}
+
+func (c *ControlPlaneClient) SendSessionCommand(ctx context.Context, sessionID string, cmd map[string]any) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(sessionID)+"/commands", nil, cmd)
+}
+
+func (c *ControlPlaneClient) StreamSessionEvents(
+	ctx context.Context,
+	sessionID string,
+	lastEventID string,
+	follow bool,
+	handle func(SSEEvent) error,
+) error {
+	q := url.Values{}
+	if follow {
+		q.Set("follow", "true")
+	} else {
+		q.Set("follow", "false")
+	}
+	path := "/api/v1/sessions/" + url.PathEscape(sessionID) + "/events"
+	return c.streamSSE(ctx, path, q, lastEventID, "session stream failed", handle)
+}
+
+func (c *ControlPlaneClient) ListModels(ctx context.Context, profile string) (map[string]any, error) {
+	q := url.Values{}
+	if profile != "" {
+		q.Set("profile", profile)
+	}
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/models", q, nil)
+}
+
+// Per-User Provider Custody (OpenBao via acp-gateway)
+
+func (c *ControlPlaneClient) ListAuthProviders(ctx context.Context, includeRevoked bool) (map[string]any, error) {
+	q := url.Values{}
+	if includeRevoked {
+		q.Set("include_revoked", "true")
+	}
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/auth/providers", q, nil)
+}
+
+func (c *ControlPlaneClient) ConnectAuthProvider(
+	ctx context.Context,
+	provider string,
+	credential string,
+	account string,
+	optInAutonomous bool,
+	scopes []string,
+) (map[string]any, error) {
+	if scopes == nil {
+		scopes = []string{}
+	}
+	payload := map[string]any{
+		"provider":          provider,
+		"account":           account,
+		"opt_in_autonomous": optInAutonomous,
+		"scopes":            scopes,
+	}
+	if credential != "" {
+		payload["credential"] = credential
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/connect", nil, payload)
+}
+
+func (c *ControlPlaneClient) RevokeAuthProvider(ctx context.Context, provider string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/revoke", nil, map[string]any{
+		"provider": provider,
+	})
+}
+
+func (c *ControlPlaneClient) streamSSE(
+	ctx context.Context,
+	path string,
+	query url.Values,
+	lastEventID string,
+	errPrefix string,
+	handle func(SSEEvent) error,
+) error {
+	fullURL := c.baseURL + path
+	if len(query) > 0 {
+		fullURL += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return &ControlPlaneError{
+			Message: Redact(fmt.Sprintf("%s: %v", errPrefix, err), c.secrets...),
+			Code:    "stream_error",
+		}
+	}
+	c.applyHeaders(req, "text/event-stream")
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+
+	resp, err := c.streamClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		return &ControlPlaneError{
+			Message: Redact(fmt.Sprintf("%s: %v", errPrefix, err), c.secrets...),
+			Code:    "stream_error",
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 400 {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return c.checkResponseError(resp.StatusCode, bodyBytes)
+	}
+
+	if err := ParseSSE(resp.Body, handle); err != nil {
+		if errors.Is(err, ErrStopStream) {
+			return nil
+		}
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		return &ControlPlaneError{
+			Message: Redact(fmt.Sprintf("%s: %v", errPrefix, err), c.secrets...),
+			Code:    "stream_error",
+		}
+	}
+	return nil
+}
+
+func stringField(m map[string]any, key, fallback string) string {
+	if m == nil {
+		return fallback
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return fallback
+	}
+	s, ok := v.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
