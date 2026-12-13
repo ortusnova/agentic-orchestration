@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,9 +40,12 @@ func runWithSignals(ctx context.Context, args []string, stderr io.Writer, sighup
 
 	listen := fs.String("listen", ":7692", "address where acp-gateway listens")
 	var cfg acpgateway.Config
+	var controlPlaneFlag string
+	var sortieFlag string
 	fs.StringVar(&cfg.ConfigFile, "acp-gateway-config", "", "declarative JSON policy config (acp-gateway.json)")
-	fs.StringVar(&cfg.SortieURL, "sortie", "http://sortie:7680", "Sortie internal base URL for token introspection")
-	fs.StringVar(&cfg.ControlTokenFile, "control-token-file", "/run/secrets/sortie-control-token", "path to Sortie control token")
+	fs.StringVar(&controlPlaneFlag, "control-plane", "", "control-plane internal base URL for token introspection (env: CP_CONTROL_PLANE_URL)")
+	fs.StringVar(&sortieFlag, "sortie", "", "deprecated alias for -control-plane (default http://sortie:7680 when neither flag nor env is set)")
+	fs.StringVar(&cfg.ControlTokenFile, "control-token-file", firstNonEmpty(os.Getenv("CP_CONTROL_TOKEN_FILE"), os.Getenv("CONTROL_TOKEN_FILE"), "/run/secrets/sortie-control-token"), "path to the control bearer token file")
 	fs.StringVar(&cfg.IdentityHeader, "identity-header", acpgateway.DefaultIdentityHeader, "Pomerium worker identity header")
 	fs.StringVar(&cfg.OTLPEndpoint, "otlp-endpoint", "", "optional OpenObserve OTLP/HTTP collector endpoint (e.g. http://otel-collector:4318)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", os.Getenv("DEPLOY_ENV"), "deployment environment tag (deploy.env) for OTLP telemetry")
@@ -61,6 +65,19 @@ func runWithSignals(ctx context.Context, args []string, stderr io.Writer, sighup
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if cp := strings.TrimSpace(controlPlaneFlag); cp != "" {
+		if so := strings.TrimSpace(sortieFlag); so != "" && cp != so {
+			return fmt.Errorf("-control-plane (%q) and deprecated -sortie (%q) disagree: pass only -control-plane", cp, so)
+		}
+		cfg.ControlPlaneURL = cp
+	} else if so := strings.TrimSpace(sortieFlag); so != "" {
+		cfg.ControlPlaneURL = so
+		cfg.SortieURL = so
+	} else {
+		resolved := firstNonEmpty(os.Getenv("CP_CONTROL_PLANE_URL"), os.Getenv("CONTROL_PLANE_URL"), "http://sortie:7680")
+		cfg.ControlPlaneURL = resolved
+		cfg.SortieURL = resolved
 	}
 
 	log := slog.New(slog.NewTextHandler(stderr, nil))
@@ -126,4 +143,13 @@ func runWithSignals(ctx context.Context, args []string, stderr io.Writer, sighup
 		return err
 	}
 	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }

@@ -223,3 +223,44 @@ func TestRunServesUnifiedProviderCatalogWithFlags(t *testing.T) {
 		t.Fatalf("runWithSignals: %v", err)
 	}
 }
+
+func TestRunAcceptsControlPlaneFlagAndRejectsConflict(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "control-token")
+	if err := os.WriteFile(tokFile, []byte("test-control-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(dir, "acp-gateway.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"agents":{"agy":{"driver":"agy"}},"policies":{"default":{"agent":"agy","model":"m1"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	if err := runWithSignals(context.Background(), []string{
+		"-listen", "127.0.0.1:0",
+		"-acp-gateway-config", cfgFile,
+		"-control-token-file", tokFile,
+		"-control-plane", "http://ao-control:7680",
+		"-sortie", "http://other:7680",
+	}, &stderr, nil, nil); err == nil {
+		t.Fatal("expected conflicting -control-plane and -sortie to fail closed")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runWithSignals(ctx, []string{
+			"-listen", "127.0.0.1:0",
+			"-acp-gateway-config", cfgFile,
+			"-control-token-file", tokFile,
+			"-control-plane", "http://127.0.0.1:1",
+		}, &stderr, nil, func(addr string) { ready <- addr })
+	}()
+	<-ready
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("runWithSignals with -control-plane: %v", err)
+	}
+}

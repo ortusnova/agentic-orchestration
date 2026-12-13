@@ -42,10 +42,13 @@ type Config struct {
 	PolicyStore *PolicyStore
 	// Drivers overrides DefaultDrivers() when non-nil.
 	Drivers *DriverRegistry
-	// SortieURL is Sortie's internal base URL for /api/v1/tokens/introspect.
+	// ControlPlaneURL is control-plane's internal base URL for
+	// /api/v1/tokens/introspect. Takes precedence over deprecated SortieURL.
+	ControlPlaneURL string
+	// SortieURL is a deprecated alias for ControlPlaneURL retained until Step C4/D1.
 	SortieURL string
 	// ControlToken is the shared control token authenticating /v1/acp/session,
-	// /v1/acp/breaker/reset, /v1/sandbox/register, and Sortie introspection.
+	// /v1/acp/breaker/reset, /v1/sandbox/register, and control-plane introspection.
 	ControlToken string
 	// ControlTokenFile is read when ControlToken is empty.
 	ControlTokenFile string
@@ -69,7 +72,10 @@ type Config struct {
 	// ProxyDial optionally overrides outbound dialing for the loopback CONNECT
 	// proxy (for tests).
 	ProxyDial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// SortieHTTPClient optionally overrides the HTTP client used to call Sortie.
+	// ControlPlaneHTTPClient optionally overrides the HTTP client used to call
+	// control-plane introspection (takes precedence over deprecated SortieHTTPClient).
+	ControlPlaneHTTPClient *http.Client
+	// SortieHTTPClient is a deprecated alias for ControlPlaneHTTPClient.
 	SortieHTTPClient *http.Client
 	// PricingFile optionally points to a versioned JSON pricing table used to
 	// compute cost_usd for billing_mode="api" agents/policies.
@@ -189,7 +195,12 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		controlToken = tok
 	}
 
-	introspector, err := NewSortieIntrospector(cfg.SortieURL, controlToken, cfg.AllowedTunnelFlows, cfg.SortieHTTPClient)
+	controlPlaneURL := cmp.Or(strings.TrimSpace(cfg.ControlPlaneURL), strings.TrimSpace(cfg.SortieURL))
+	introspectClient := cfg.ControlPlaneHTTPClient
+	if introspectClient == nil {
+		introspectClient = cfg.SortieHTTPClient
+	}
+	introspector, err := NewTokenIntrospector(controlPlaneURL, controlToken, cfg.AllowedTunnelFlows, introspectClient)
 	if err != nil {
 		return nil, err
 	}

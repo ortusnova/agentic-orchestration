@@ -57,6 +57,8 @@ type ForgeTokens struct {
 	// arguments (the attempt's directory and the mode); empty, this
 	// executable's [CredentialCommand].
 	Capture []string
+	// Now optionally overrides the clock for deterministic hydration/sweep tests.
+	Now func() time.Time
 }
 
 // ForgeAccess declares the repository access mode enforced by cp-egress.
@@ -129,13 +131,16 @@ var (
 
 // attemptNono is a registered attempt and the nono that serves it.
 type attemptNono struct {
-	key    string
-	job    string
-	att    uint64
-	dir    string
-	addr   string
-	stop   func()
-	policy *forgePolicy
+	key           string
+	job           string
+	att           uint64
+	dir           string
+	addr          string
+	stop          func()
+	policy        *forgePolicy
+	hydrated      bool
+	hydrateUntil  time.Time
+	hardExpiresAt time.Time
 }
 
 // forge is the gate's registry of attempts that hold tokens.
@@ -204,14 +209,43 @@ func hostport(upstream string) string {
 	return strings.ToLower(u.Hostname()) + ":443"
 }
 
+// isForgeHost reports whether host targets one of GitHub's forge upstreams.
+func (f *forge) isForgeHost(host string) bool {
+	if f == nil {
+		return false
+	}
+	h := strings.ToLower(host)
+	return h == hostport(f.upstreams.API) || h == hostport(f.upstreams.Git)
+}
+
+func (f *forge) now() time.Time {
+	if f != nil && f.cfg.Now != nil {
+		return f.cfg.Now()
+	}
+	return time.Now()
+}
+
+func (f *forge) hydrationState(job string, attempt uint64, now time.Time) (exists, hydrated, fresh bool) {
+	if f == nil {
+		return false, false, false
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	a, ok := f.reg[attemptKey(job, attempt)]
+	if !ok {
+		return false, false, false
+	}
+	if !a.hydrated {
+		return true, false, true
+	}
+	isFresh := now.Before(a.hydrateUntil) && (a.hardExpiresAt.IsZero() || now.Before(a.hardExpiresAt))
+	return true, true, isFresh
+}
+
 // route returns the address of the nono that serves job's attempt on
 // host, when the attempt is registered and host is one of GitHub's.
 func (f *forge) route(job string, attempt uint64, host string) (string, bool) {
-	if f == nil {
-		return "", false
-	}
-	h := strings.ToLower(host)
-	if h != hostport(f.upstreams.API) && h != hostport(f.upstreams.Git) {
+	if !f.isForgeHost(host) {
 		return "", false
 	}
 	f.mu.RLock()
@@ -336,6 +370,16 @@ func ownersOf(reg ForgeRegistration) string {
 // starts its nono, or, for an attempt already registered, rewrites its tokens
 // and policy, which its nono and policy gate read for the next request.
 func (f *forge) register(reg ForgeRegistration) error {
+	return f.registerWithMeta(reg, false, time.Time{}, time.Time{})
+}
+
+// registerHydrated installs or refreshes on-demand hydrated forge tokens with
+// a short local cache TTL (hydrateUntil) and upstream hard expiry.
+func (f *forge) registerHydrated(reg ForgeRegistration, hydrateUntil, hardExpiresAt time.Time) error {
+	return f.registerWithMeta(reg, true, hydrateUntil, hardExpiresAt)
+}
+
+func (f *forge) registerWithMeta(reg ForgeRegistration, hydrated bool, hydrateUntil, hardExpiresAt time.Time) error {
 	policy, err := buildForgePolicy(reg.Repositories)
 	if err != nil {
 		return err
@@ -361,6 +405,9 @@ func (f *forge) register(reg ForgeRegistration) error {
 			f.dropTransport(a.addr)
 			f.mu.Lock()
 			a.policy = policy
+			a.hydrated = hydrated
+			a.hydrateUntil = hydrateUntil
+			a.hardExpiresAt = hardExpiresAt
 			f.mu.Unlock()
 			if err := f.launch(a); err != nil {
 				f.mu.Lock()
@@ -371,13 +418,25 @@ func (f *forge) register(reg ForgeRegistration) error {
 		} else {
 			f.mu.Lock()
 			a.policy = policy
+			a.hydrated = hydrated
+			a.hydrateUntil = hydrateUntil
+			a.hardExpiresAt = hardExpiresAt
 			f.mu.Unlock()
 		}
-		f.log.Info("GitHub tokens refreshed", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg)), slog.Int("repositories", len(reg.Repositories)))
+		f.log.Info("GitHub tokens refreshed", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg)), slog.Int("repositories", len(reg.Repositories)), slog.Bool("hydrated", hydrated))
 		return nil
 	}
 	sum := sha256.Sum256([]byte(key))
-	a = &attemptNono{key: key, job: reg.Job, att: reg.Attempt, dir: filepath.Join(f.cfg.Dir, "a-"+hex.EncodeToString(sum[:12])), policy: policy}
+	a = &attemptNono{
+		key:           key,
+		job:           reg.Job,
+		att:           reg.Attempt,
+		dir:           filepath.Join(f.cfg.Dir, "a-"+hex.EncodeToString(sum[:12])),
+		policy:        policy,
+		hydrated:      hydrated,
+		hydrateUntil:  hydrateUntil,
+		hardExpiresAt: hardExpiresAt,
+	}
 	if err := f.prepare(a, reg.Tokens, reg.Repositories, policy); err != nil {
 		_ = os.RemoveAll(a.dir)
 		return err
@@ -386,7 +445,7 @@ func (f *forge) register(reg ForgeRegistration) error {
 		_ = os.RemoveAll(a.dir)
 		return err
 	}
-	f.log.Info("GitHub tokens registered", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg)), slog.Int("repositories", len(reg.Repositories)), slog.String("nono", a.addr))
+	f.log.Info("GitHub tokens registered", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("owners", ownersOf(reg)), slog.Int("repositories", len(reg.Repositories)), slog.String("nono", a.addr), slog.Bool("hydrated", hydrated))
 	return nil
 }
 
@@ -612,18 +671,18 @@ func tokensWritten(dir string) time.Time {
 }
 
 // sweep unregisters each attempt whose tokens were not written for
-// forgeIdle: Sortie's unregistration was lost, and its tokens are dead.
+// forgeIdle or whose hydrated expiry elapsed.
 func (f *forge) sweep(now time.Time) {
 	f.mu.RLock()
 	var stale []*attemptNono
 	for _, a := range f.reg {
-		if now.Sub(tokensWritten(a.dir)) > forgeIdle {
+		if (!a.hardExpiresAt.IsZero() && !now.Before(a.hardExpiresAt)) || now.Sub(tokensWritten(a.dir)) > forgeIdle {
 			stale = append(stale, a)
 		}
 	}
 	f.mu.RUnlock()
 	for _, a := range stale {
-		f.unregister(a.job, a.att, "its tokens were not refreshed within their hour")
+		f.unregister(a.job, a.att, "its tokens expired or were not refreshed within their hour")
 	}
 }
 

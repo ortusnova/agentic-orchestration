@@ -625,7 +625,7 @@ func (g *Gate) forgeTransportFor(nonoAddr string, rootCAs *x509.CertPool) *http.
 // (refusing git-receive-pack pushes, API write mutations on read-only repos,
 // and any request to undeclared repos fail-closed), and forwards authorized
 // requests through the attempt's nono without exposing raw tokens to the guest.
-func (g *Gate) serveForgeProxy(w http.ResponseWriter, r *http.Request, worker string, grant Grant, host, nono, profile string) {
+func (g *Gate) serveForgeProxy(w http.ResponseWriter, r *http.Request, worker, rawToken string, grant Grant, host, nono, profile string) {
 	ca, err := g.forge.loadCA()
 	if err != nil {
 		g.log.Warn("forge policy proxy CA unavailable; refusing tunnel fail-closed",
@@ -685,7 +685,7 @@ func (g *Gate) serveForgeProxy(w http.ResponseWriter, r *http.Request, worker st
 	}
 
 	handler := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		g.handleForgeHTTP(rw, req, grant, hostKind, targetHostPort, nono, ca.rootCAs, attrs)
+		g.handleForgeHTTP(rw, req, rawToken, grant, hostKind, targetHostPort, nono, ca.rootCAs, attrs)
 	})
 	serveConn(tlsConn, handler)
 }
@@ -693,11 +693,28 @@ func (g *Gate) serveForgeProxy(w http.ResponseWriter, r *http.Request, worker st
 func (g *Gate) handleForgeHTTP(
 	w http.ResponseWriter,
 	r *http.Request,
+	rawToken string,
 	grant Grant,
 	hostKind, targetHostPort, nono string,
 	rootCAs *x509.CertPool,
 	attrs []any,
 ) {
+	if err := g.ensureForgeHydrated(r.Context(), rawToken, grant); err != nil {
+		if errors.Is(err, errForgeTokenRevoked) {
+			g.log.Warn("forge egress refused",
+				append(attrs,
+					slog.String("method", r.Method),
+					slog.String("path", r.URL.Path),
+					slog.String("code", "token_revoked"),
+					slog.String("reason", "attempt token revoked or expired"),
+				)...)
+			writeForgeForbidden(w, "token_revoked", "attempt token revoked or expired", "")
+			return
+		}
+		g.log.Warn("forge token refresh failed", append(attrs, slog.String("error", err.Error()))...)
+		unavailable(w)
+		return
+	}
 	if r.Host != "" && !hostMatchesTarget(r.Host, targetHostPort) {
 		g.log.Warn("forge egress refused",
 			append(attrs,
