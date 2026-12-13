@@ -44,7 +44,7 @@ func TestPathPolicyEvaluatorProtectedPaths(t *testing.T) {
 		".forgejo/workflows/release.yml",
 		"control-plane/nono/egress-profile.json",
 		"control-plane/internal/pki/pki.go",
-		"homelab-estate/environments/metal.yml",
+		"fleet-repo/environments/metal.yml",
 		"manifests/eso/externalsecret.yaml",
 		"deploy/cnpg/cluster.yaml",
 		"k8s/rbac/clusterrole.yaml",

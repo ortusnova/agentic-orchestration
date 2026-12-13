@@ -26,7 +26,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 
@@ -49,9 +49,10 @@ type HatchetRuntime struct {
 	// MachineFactory provisions per-session sandboxes on the daemon's
 	// configured smolvm or k8s-sandbox backend.
 	MachineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error)
-	// ReleaseSteward is the optional release-steward workflow registered on
-	// this worker when configured.
-	ReleaseSteward *releasesteward.Workflow
+	// Steward holds the optional capability/role-driven steward workflows
+	// (ops-triage, ops-repair, release-steward, spec-steward, planner-steward)
+	// registered on this worker when configured.
+	Steward *steward.Runner
 	// Worker is the Hatchet worker.
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
@@ -99,9 +100,9 @@ type HatchetWorkerOptions struct {
 	Backend machine.Backend
 	// Checkpoints optionally overrides the interactive workspace CheckpointStore.
 	Checkpoints workspace.CheckpointStore
-	// ReleaseSteward optionally registers the release-steward workflow steps
-	// on this Hatchet worker alongside the engineering steps.
-	ReleaseSteward *releasesteward.Workflow
+	// Steward optionally registers enabled steward workflows on this Hatchet
+	// worker alongside the engineering and interactive steps.
+	Steward *steward.Runner
 	// Interactive optionally overrides the default interactive:sandbox-lease
 	// LeaseManager registered on this Hatchet worker.
 	Interactive *interactive.LeaseManager
@@ -181,12 +182,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		return nil, err
 	}
 	steps = append(steps, intStep)
-	if wopt.ReleaseSteward != nil {
-		rsSteps, rerr := releasesteward.Steps(wopt.ReleaseSteward)
-		if rerr != nil {
-			return nil, rerr
-		}
-		steps = append(steps, rsSteps...)
+	if wopt.Steward != nil {
+		steps = append(steps, wopt.Steward.Steps()...)
 	}
 	registry := hatchet.NewRegistry()
 	if err := registry.Register(steps...); err != nil {
@@ -210,7 +207,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		Interactive:    intMgr,
 		Checkpoints:    ckptStore,
 		MachineFactory: opt.MachineFactory,
-		ReleaseSteward: wopt.ReleaseSteward,
+		Steward:        wopt.Steward,
 		Worker:         worker,
 		Steps:          steps,
 	}, nil
@@ -220,6 +217,11 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 func (r *HatchetRuntime) Run(ctx context.Context) error {
 	if r.Worker == nil {
 		return ErrNoHatchetWorker
+	}
+	if r.Steward != nil && r.Steward.RegisterOnStart() {
+		if _, err := r.Steward.RegisterWorkflowsOnWorker(ctx, r.Worker); err != nil {
+			return err
+		}
 	}
 	return r.Worker.Run(ctx)
 }
@@ -341,20 +343,11 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		Backend:     backend,
 		Checkpoints: ckptStore,
 	}
-	if cfg.Hatchet.ReleaseStewardConfig != "" {
-		rsCfg, err := releasesteward.LoadConfigFile(cfg.Hatchet.ReleaseStewardConfig)
-		if err != nil {
-			return nil, fmt.Errorf("daemon: load release_steward_config: %w", err)
-		}
-		if rsCfg.DeployEnv != cfg.DeployEnv {
-			return nil, fmt.Errorf("daemon: release_steward_config deploy_env %q does not match worker deploy_env %q", rsCfg.DeployEnv, cfg.DeployEnv)
-		}
-		wf, err := releasesteward.NewFromConfig(rsCfg, cpHTTP, log)
-		if err != nil {
-			return nil, fmt.Errorf("daemon: init release-steward workflow: %w", err)
-		}
-		wopt.ReleaseSteward = wf
+	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
+	if err != nil {
+		return nil, err
 	}
+	wopt.Steward = stewardRunner
 	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
 		WorkspaceRoot:  wsRoot,
 		Bundles:        bundles,

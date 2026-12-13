@@ -45,10 +45,6 @@ LEGACY_MAX_HITS: dict[str, int] = {
     "workbench/src/workbench/config.py": 1,
     "workbench/src/workbench/fleet.py": 1,
     "workbench/src/workbench/interactive_sessions.py": 3,
-    "worker-daemon/internal/config/config.go": 1,
-    "worker-daemon/internal/interactive/hatchet.go": 1,
-    "worker-daemon/internal/interactive/lease.go": 1,
-    "worker-daemon/internal/interactive/types.go": 3,
 }
 
 

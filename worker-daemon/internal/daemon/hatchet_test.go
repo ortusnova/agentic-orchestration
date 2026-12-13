@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 )
 
 func (e *hatchetEngine) Register(ctx context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
@@ -294,10 +296,10 @@ func (noopFleetSCM) OpenRollbackPR(context.Context, releasesteward.RollbackPRReq
 	return releasesteward.PullRequestInfo{}, nil
 }
 
-// TestNewHatchetRuntimeRegistersReleaseStewardSteps verifies that supplying a
-// release-steward workflow registers its four Hatchet actions alongside the
-// four engineering actions without altering the unconfigured default.
-func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
+// TestNewHatchetRuntimeRegistersStewardSteps verifies that supplying a
+// steward.Runner registers its Hatchet actions alongside the engineering and
+// interactive actions without altering the unconfigured default.
+func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
 	engine := newHatchetEngine(t)
 	cfg := parseConfig(t, hatchetConfig(engine, t.TempDir()))
 
@@ -315,21 +317,39 @@ func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("releasesteward.New: %v", err)
 	}
+	enabled := true
+	stRunner, err := steward.NewRunner(steward.RunnerConfig{
+		Workflows: steward.WorkflowsFileConfig{
+			DeployEnv: "prod",
+			WorkerID:  cfg.WorkerID,
+			StateDir:  cfg.StateDir,
+			Workflows: map[string]steward.WorkflowToggle{
+				steward.WorkflowReleaseSteward: {Enabled: &enabled},
+			},
+		},
+	}, steward.RunnerDependencies{
+		ReleaseSteward: wf,
+		Log:            quietLog(),
+		SkipWorkerInit: true,
+	})
+	if err != nil {
+		t.Fatalf("steward.NewRunner: %v", err)
+	}
 
 	r, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
 		WorkspaceRoot: filepath.Join(cfg.StateDir, "workspaces"),
 		Gates:         gateStub{},
 		SCM:           scmStub{},
 	}, HatchetWorkerOptions{
-		Probe:          &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
-		Log:            quietLog(),
-		ReleaseSteward: wf,
+		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Log:     quietLog(),
+		Steward: stRunner,
 	})
 	if err != nil {
 		t.Fatalf("NewHatchetRuntimeWith: %v", err)
 	}
-	if r.ReleaseSteward != wf {
-		t.Fatal("runtime did not record ReleaseSteward workflow")
+	if r.Steward != stRunner || r.Steward.ReleaseSteward() != wf {
+		t.Fatal("runtime did not record Steward runner")
 	}
 	if got := r.Worker.Actions(); len(got) != 9 {
 		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
@@ -337,8 +357,9 @@ func TestNewHatchetRuntimeRegistersReleaseStewardSteps(t *testing.T) {
 }
 
 // TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig verifies that setting
-// hatchet.release_steward_config wires the live release-steward workflow into
-// NewDefaultHatchetRuntime and refuses deploy_env mismatches fail-closed.
+// hatchet.release_steward_config wires release-steward through the unified
+// steward.Runner in NewDefaultHatchetRuntime and refuses deploy_env mismatches
+// fail-closed.
 func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
@@ -362,8 +383,8 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDefaultHatchetRuntime with release_steward_config: %v", err)
 	}
-	if r == nil || r.ReleaseSteward == nil {
-		t.Fatal("expected ReleaseSteward workflow loaded from config file")
+	if r == nil || r.Steward == nil || r.Steward.ReleaseSteward() == nil {
+		t.Fatal("expected Steward runner with ReleaseSteward loaded from config file")
 	}
 	if got := r.Worker.Actions(); len(got) != 9 {
 		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
@@ -377,5 +398,86 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	cfg.Hatchet.ReleaseStewardConfig = badPath
 	if _, err := NewDefaultHatchetRuntime(cfg, nil, quietLog()); err == nil {
 		t.Fatal("expected deploy_env mismatch between worker and release_steward_config to fail closed")
+	}
+}
+
+// TestNewDefaultHatchetRuntimeLoadsStewardWorkflowsAndRoles verifies that
+// hatchet.steward_workflows_config registers all 5 steward workflows on the
+// unified worker-daemon Hatchet worker, supports capability/role filtering via
+// hatchet.steward_roles, and rejects deploy_env mismatches fail-closed.
+func TestNewDefaultHatchetRuntimeLoadsStewardWorkflowsAndRoles(t *testing.T) {
+	engine := newHatchetEngine(t)
+	dir := t.TempDir()
+	rsPath := filepath.Join(dir, "release-steward.json")
+	rsJSON := `{
+		"deploy_env": "prod",
+		"target_environment": "metal-prod",
+		"fleet": {"repository": "acme/fleet", "scm": {"url": "https://scm.example/mcp"}},
+		"zot": {"base_url": "https://zot.example"},
+		"factory_state": {"url": "https://fs.example/mcp"},
+		"openobserve": {"url": "https://oo.example/mcp"}
+	}`
+	if err := os.WriteFile(rsPath, []byte(rsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wfPath := filepath.Join(dir, "steward-workflows.yaml")
+	wfYAML := `version: v1
+deploy_env: prod
+dry_run: true
+workflows:
+  ops-triage:
+    enabled: true
+  ops-repair:
+    enabled: true
+  release-steward:
+    enabled: true
+  spec-steward:
+    enabled: true
+  planner-steward:
+    enabled: true
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := parseConfig(t, hatchetConfig(engine, dir))
+	cfg.Hatchet.StewardWorkflowsConfig = wfPath
+	cfg.Hatchet.ReleaseStewardConfig = rsPath
+	cfg.Hatchet.StewardDryRun = true
+
+	r, err := NewDefaultHatchetRuntime(cfg, nil, quietLog())
+	if err != nil {
+		t.Fatalf("NewDefaultHatchetRuntime with steward_workflows_config: %v", err)
+	}
+	if r == nil || r.Steward == nil {
+		t.Fatal("expected Steward runner loaded on unified runtime")
+	}
+	for _, wf := range steward.AllWorkflowNames() {
+		if !slices.Contains(r.Steward.Workflows(), wf) {
+			t.Fatalf("missing steward workflow %q in %v", wf, r.Steward.Workflows())
+		}
+	}
+	if len(r.Worker.Actions()) <= 9 {
+		t.Fatalf("expected all 5 steward workflows plus engineering+interactive actions, got %v", r.Worker.Actions())
+	}
+
+	// Restrict via steward_roles to ops-triage + planner-steward only.
+	cfg.Hatchet.StewardRoles = []string{steward.WorkflowOpsTriage, steward.WorkflowPlannerSteward}
+	rFiltered, err := NewDefaultHatchetRuntime(cfg, nil, quietLog())
+	if err != nil {
+		t.Fatalf("NewDefaultHatchetRuntime with steward_roles: %v", err)
+	}
+	if got := rFiltered.Steward.Workflows(); !slices.Equal(got, []string{steward.WorkflowOpsTriage, steward.WorkflowPlannerSteward}) {
+		t.Fatalf("filtered workflows = %v, want [ops-triage planner-steward]", got)
+	}
+
+	// Mismatched deploy_env in steward-workflows.yaml fails closed.
+	badWF := filepath.Join(dir, "steward-dev.yaml")
+	if err := os.WriteFile(badWF, []byte(strings.Replace(wfYAML, "deploy_env: prod", "deploy_env: dev", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Hatchet.StewardWorkflowsConfig = badWF
+	if _, err := NewDefaultHatchetRuntime(cfg, nil, quietLog()); err == nil {
+		t.Fatal("expected deploy_env mismatch between worker and steward_workflows_config to fail closed")
 	}
 }

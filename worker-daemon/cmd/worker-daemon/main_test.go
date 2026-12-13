@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -173,5 +175,146 @@ func TestLoadConfigAndCheckInClusterK8sSandbox(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{"check", "-config", cfgPath}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "CAPABILITY_NESTED") {
 		t.Fatalf("check with CAPABILITY_NESTED=true: exit %d, stderr %q; want 1 naming CAPABILITY_NESTED", code, errOut.String())
+	}
+}
+
+// TestStewardCLICompatibilityAndRoleFiltering verifies that the unified
+// worker-daemon binary preserves full steward-worker CLI/env compatibility
+// (flags, STEWARD_* env vars, JSON check output, worker_id compatibility,
+// argv0 steward-worker compat) and supports role filtering and unified -config
+// + steward validation.
+func TestStewardCLICompatibilityAndRoleFiltering(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := runWithProg("/usr/local/bin/steward-worker", []string{"version"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("steward-worker version exit = %d, stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "steward-worker") {
+		t.Fatalf("unexpected steward-worker version output: %q", stdout.String())
+	}
+
+	dir := t.TempDir()
+	rsPath := filepath.Join(dir, "release-steward.json")
+	if err := os.WriteFile(rsPath, []byte(`{"deploy_env":"prod","target_environment":"metal-prod","fleet":{"repository":"acme/fleet"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wcPath := filepath.Join(dir, "workclasses.json")
+	if err := os.WriteFile(wcPath, []byte(`{"version":"v1","protected_paths":["deploy/locked/**"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wfPath := filepath.Join(dir, "steward-workflows.yaml")
+	wfYAML := `version: v1
+deploy_env: prod
+worker_id: steward-worker-cli-test
+dry_run: true
+workflows:
+  ops-triage:
+    enabled: true
+  ops-repair:
+    enabled: true
+  release-steward:
+    enabled: true
+  spec-steward:
+    enabled: true
+  planner-steward:
+    enabled: true
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit steward flags via worker-daemon check emit the exact JSON summary.
+	stdout.Reset()
+	stderr.Reset()
+	code := run([]string{"check", "-workflows", wfPath, "-release-steward", rsPath, "-workclasses", wcPath, "-dry-run", "-register-workflows"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("check exit = %d, stderr=%s", code, stderr.String())
+	}
+
+	var parsed struct {
+		Status         string   `json:"status"`
+		DeployEnv      string   `json:"deploy_env"`
+		WorkerID       string   `json:"worker_id"`
+		DryRun         bool     `json:"dry_run"`
+		Workflows      []string `json:"workflows"`
+		Actions        []string `json:"actions"`
+		ProtectedPaths []string `json:"protected_paths"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode check output: %v\nraw: %s", err, stdout.String())
+	}
+	if parsed.Status != "ok" || parsed.DeployEnv != "prod" || parsed.WorkerID != "steward-worker-cli-test" || !parsed.DryRun {
+		t.Fatalf("unexpected check summary: %+v", parsed)
+	}
+	for _, wf := range []string{"ops-triage", "ops-repair", "release-steward", "spec-steward", "planner-steward"} {
+		if !slices.Contains(parsed.Workflows, wf) {
+			t.Fatalf("missing workflow %q in %v", wf, parsed.Workflows)
+		}
+	}
+	if !slices.Contains(parsed.ProtectedPaths, "deploy/locked/**") {
+		t.Fatalf("missing protected path from workclasses.json: %v", parsed.ProtectedPaths)
+	}
+
+	// Role filtering via -steward-roles restricts registered steward workflows.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check", "-workflows", wfPath, "-release-steward", rsPath, "-steward-roles", "ops-triage,release-steward"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("filtered check exit = %d, stderr=%s", code, stderr.String())
+	}
+	parsed = struct {
+		Status         string   `json:"status"`
+		DeployEnv      string   `json:"deploy_env"`
+		WorkerID       string   `json:"worker_id"`
+		DryRun         bool     `json:"dry_run"`
+		Workflows      []string `json:"workflows"`
+		Actions        []string `json:"actions"`
+		ProtectedPaths []string `json:"protected_paths"`
+	}{}
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode filtered check output: %v", err)
+	}
+	if !slices.Equal(parsed.Workflows, []string{"ops-triage", "release-steward"}) {
+		t.Fatalf("filtered workflows = %v, want [ops-triage release-steward]", parsed.Workflows)
+	}
+
+	// STEWARD_* environment variables activate steward mode cleanly without flags.
+	t.Setenv("STEWARD_WORKFLOWS_FILE", wfPath)
+	t.Setenv("STEWARD_RELEASE_CONFIG_FILE", rsPath)
+	t.Setenv("STEWARD_WORKCLASSES_FILE", wcPath)
+	t.Setenv("STEWARD_DRY_RUN", "true")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("env check exit = %d, stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"worker_id": "steward-worker-cli-test"`) {
+		t.Fatalf("env check missing worker_id in output: %s", stdout.String())
+	}
+
+	// Unified -config + -workflows check validates both daemon config and steward workflows.
+	cfgPath := filepath.Join(dir, "config.json")
+	tokPath := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(tokPath, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgDoc := `{"worker_id":"worker-1","deploy_env":"prod","control_plane":{"url":"https://cp.example"},` +
+		`"hatchet":{"token_file":"` + tokPath + `"},` +
+		`"reserve":{"mem_gib":4},"floor":{"disk_gib":10},"state_dir":"` + dir + `"}`
+	if err := os.WriteFile(cfgPath, []byte(cfgDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check", "-config", cfgPath, "-workflows", wfPath, "-release-steward", rsPath, "-workclasses", wcPath, "-dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unified check exit = %d, stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), cfgPath+": ok") {
+		t.Fatalf("unexpected unified check stdout: %q", stdout.String())
+	}
+
+	// Missing workflows file fails cleanly with non-zero exit code.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check", "-workflows", filepath.Join(dir, "does-not-exist.yaml")}, &stdout, &stderr); code == 0 {
+		t.Fatal("expected non-zero exit for missing workflows file")
 	}
 }

@@ -1,22 +1,29 @@
-// Command worker-daemon runs a worker host's jobs for the control plane.
-// It dials the control plane's worker API (protocol 1), runs each job
-// it takes in a smolvm machine, and carries the job's data-plane flows.
+// Command worker-daemon runs a worker host's jobs and steward workflows for
+// the control plane. It connects to Hatchet (and legacy control-plane worker
+// API protocol 1 while retiring Sortie), runs each job in a smolvm or
+// k8s-sandbox environment, carries the job's data-plane flows, and registers
+// configured steward workflows (ops-triage, ops-repair, release-steward,
+// spec-steward, planner-steward).
 //
 // Usage:
 //
 //	worker-daemon version
-//	worker-daemon run -config FILE
-//	worker-daemon check -config FILE
+//	worker-daemon run -config FILE [-workflows FILE] [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]
+//	worker-daemon check -config FILE [-workflows FILE] [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run]
+//	worker-daemon check -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run]
+//	worker-daemon run -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,42 +33,117 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 )
+
+const defaultStewardWorkflowsPath = "/etc/steward-worker/steward-workflows.yaml"
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runWithProg(os.Args[0], os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: worker-daemon version | run -config FILE | check -config FILE")
+	fmt.Fprintln(w, "usage: worker-daemon version | run -config FILE | check -config FILE | check -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] | run -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithProg("worker-daemon", args, stdout, stderr)
+}
+
+func isStewardProg(prog string) bool {
+	return filepath.Base(prog) == "steward-worker"
+}
+
+func runWithProg(prog string, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
 	}
 	switch args[0] {
 	case "version", "-version", "--version":
+		if isStewardProg(prog) {
+			fmt.Fprintf(stdout, "steward-worker %s\n", version)
+			return 0
+		}
 		printVersion(stdout)
 		return 0
 	case "run", "check":
 		fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		fs.SetOutput(stderr)
-		path := fs.String("config", "/etc/worker-daemon/config.json", "configuration file")
+
+		defaultWorkflows := firstEnv("STEWARD_WORKFLOWS_FILE", "STEWARD_WORKFLOWS")
+		defaultRelease := firstEnv("STEWARD_RELEASE_CONFIG_FILE", "STEWARD_RELEASE_CONFIG")
+		defaultWorkClasses := firstEnv("STEWARD_WORKCLASSES_FILE", "STEWARD_WORKCLASSES")
+		defaultRoles := strings.TrimSpace(os.Getenv("STEWARD_ROLES"))
+		defaultDryRun := parseBoolEnv("STEWARD_DRY_RUN")
+		defaultRegister := parseBoolEnv("STEWARD_REGISTER_WORKFLOWS")
+
+		configPath := fs.String("config", "/etc/worker-daemon/config.json", "configuration file")
+		workflowsPath := fs.String("workflows", defaultWorkflows, "path to steward-workflows.yaml")
+		releasePath := fs.String("release-steward", defaultRelease, "optional path to release-steward.json")
+		workClassesPath := fs.String("workclasses", defaultWorkClasses, "optional path to workclasses.json")
+		stewardRoles := fs.String("steward-roles", defaultRoles, "optional comma-separated steward workflow roles")
+		dryRun := fs.Bool("dry-run", defaultDryRun, "force dry_run: true across all steward workflows")
+		registerWorkflows := fs.Bool("register-workflows", defaultRegister, "register steward workflow definitions via Hatchet AdminService on startup")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		cfg, err := loadConfig(*path)
+
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) {
+			visited[f.Name] = true
+		})
+
+		hasStewardFlag := visited["workflows"] ||
+			visited["release-steward"] ||
+			visited["workclasses"] ||
+			visited["steward-roles"] ||
+			visited["dry-run"] ||
+			visited["register-workflows"]
+		hasStewardEnv := defaultWorkflows != ""
+
+		// Standalone steward role mode preserves full CLI/env compatibility
+		// with the folded cmd/steward-worker entrypoint.
+		if !visited["config"] && (isStewardProg(prog) || hasStewardFlag || hasStewardEnv) {
+			wfPath := *workflowsPath
+			if !visited["workflows"] && wfPath == "" {
+				wfPath = defaultStewardWorkflowsPath
+			}
+			return runSteward(
+				args[0],
+				wfPath,
+				*releasePath,
+				*workClassesPath,
+				parseRoles(*stewardRoles),
+				*dryRun,
+				*registerWorkflows,
+				stdout,
+				stderr,
+			)
+		}
+
+		cfg, err := loadConfig(*configPath)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		if hasStewardFlag {
+			if err := applyStewardFlags(&cfg, visited, *workflowsPath, *releasePath, *workClassesPath, parseRoles(*stewardRoles), *dryRun, *registerWorkflows); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+		}
 		if args[0] == "check" {
-			fmt.Fprintf(stdout, "%s: ok\n", *path)
+			if cfg.Hatchet != nil && (cfg.Hatchet.StewardWorkflowsConfig != "" || cfg.Hatchet.ReleaseStewardConfig != "") {
+				if _, err := daemon.LoadStewardRunner(cfg, nil, slog.New(slog.DiscardHandler)); err != nil {
+					fmt.Fprintln(stderr, err)
+					return 1
+				}
+			}
+			fmt.Fprintf(stdout, "%s: ok\n", *configPath)
 			return 0
 		}
 		return serve(cfg, stderr)
@@ -71,6 +153,141 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	usage(stderr)
 	return 2
+}
+
+func runSteward(mode, workflowsPath, releasePath, workClassesPath string, roles []string, dryRun, registerWorkflows bool, stdout, stderr io.Writer) int {
+	cfg, err := steward.LoadRunnerConfigFiles(workflowsPath, releasePath, workClassesPath, dryRun)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	cfg.Roles = roles
+	if registerWorkflows {
+		cfg.Workflows.RegisterOnStart = true
+	}
+	log := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	deps := steward.RunnerDependencies{
+		Log:            log,
+		SkipWorkerInit: mode == "check",
+	}
+	runner, err := steward.NewRunner(cfg, deps)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	if mode == "check" {
+		summary := map[string]any{
+			"status":          "ok",
+			"deploy_env":      cfg.Workflows.DeployEnv,
+			"worker_id":       cfg.Workflows.WorkerID,
+			"dry_run":         cfg.Workflows.DryRun || cfg.ForceDryRun,
+			"workflows":       runner.Workflows(),
+			"actions":         runner.ActionNames(),
+			"protected_paths": runner.ProtectedPaths(),
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(summary); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	log.Info("starting worker-daemon steward mode",
+		slog.String("version", version),
+		slog.String("deploy_env", cfg.Workflows.DeployEnv),
+		slog.String("worker_id", cfg.Workflows.WorkerID),
+		slog.Any("workflows", runner.Workflows()),
+		slog.Int("actions", len(runner.ActionNames())),
+		slog.Bool("register_on_start", cfg.Workflows.RegisterOnStart),
+		slog.Bool("dry_run", cfg.Workflows.DryRun || cfg.ForceDryRun),
+	)
+	if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func applyStewardFlags(cfg *config.Config, visited map[string]bool, workflowsPath, releasePath, workClassesPath string, roles []string, dryRun, registerWorkflows bool) error {
+	if cfg.Hatchet == nil {
+		return fmt.Errorf("steward flags require hatchet configuration in config file")
+	}
+	if visited["workflows"] {
+		abs, err := absPathIfSet(workflowsPath)
+		if err != nil {
+			return err
+		}
+		cfg.Hatchet.StewardWorkflowsConfig = abs
+	}
+	if visited["release-steward"] {
+		abs, err := absPathIfSet(releasePath)
+		if err != nil {
+			return err
+		}
+		cfg.Hatchet.ReleaseStewardConfig = abs
+	}
+	if visited["workclasses"] {
+		abs, err := absPathIfSet(workClassesPath)
+		if err != nil {
+			return err
+		}
+		cfg.Hatchet.StewardWorkClassesConfig = abs
+	}
+	if visited["steward-roles"] {
+		cfg.Hatchet.StewardRoles = roles
+	}
+	if visited["dry-run"] {
+		cfg.Hatchet.StewardDryRun = dryRun
+	}
+	if visited["register-workflows"] {
+		cfg.Hatchet.StewardRegisterWorkflows = registerWorkflows
+	}
+	return cfg.Hatchet.Normalize(cfg.ControlPlane.URL, cfg.DeployEnv)
+}
+
+func absPathIfSet(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", nil
+	}
+	return filepath.Abs(trimmed)
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseBoolEnv(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRoles(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // loadConfig reads an operator's configuration file and enables the Hatchet
