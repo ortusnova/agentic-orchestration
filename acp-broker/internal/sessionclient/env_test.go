@@ -1,0 +1,127 @@
+package sessionclient
+
+import (
+	"slices"
+	"testing"
+)
+
+func envOf(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
+	t.Parallel()
+
+	fullNeutral := map[string]string{
+		EnvControlURL:     "https://control.example",
+		EnvSessionID:      "sess-42",
+		EnvWorkstreamID:   "ws-42",
+		EnvSessionPurpose: PurposeWork,
+		EnvSessionToken:   "tok-neutral-secret",
+		EnvRule:           "implement",
+		EnvChainID:        "chain-1",
+		EnvAttempt:        "2",
+		EnvDispatchID:     "disp-1",
+	}
+	tests := []struct {
+		name           string
+		drop           string
+		purpose        string
+		wantSupervised bool
+		wantCheck      bool
+	}{
+		{name: "supervised work session", wantSupervised: true},
+		{name: "supervised interactive session", purpose: PurposeInteractive, wantSupervised: true},
+		{name: "standalone: no control url", drop: EnvControlURL},
+		{name: "no session id", drop: EnvSessionID},
+		{name: "no token", drop: EnvSessionToken},
+		{name: "no purpose", drop: EnvSessionPurpose},
+		{name: "credential check", purpose: PurposeCredentialCheck, wantCheck: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			env := map[string]string{}
+			for k, v := range fullNeutral {
+				if k != tt.drop {
+					env[k] = v
+				}
+			}
+			if tt.purpose != "" {
+				env[EnvSessionPurpose] = tt.purpose
+			}
+			s := SessionFromEnv(envOf(env))
+			if s.Supervised() != tt.wantSupervised || s.CredentialCheck() != tt.wantCheck {
+				t.Errorf("Supervised=%v CredentialCheck=%v, want %v %v", s.Supervised(), s.CredentialCheck(), tt.wantSupervised, tt.wantCheck)
+			}
+			if tt.wantSupervised {
+				cfg := s.Config()
+				if cfg.SessionID != "sess-42" || cfg.WorkstreamID != "ws-42" || cfg.BaseURL != "https://control.example" || cfg.Token != "tok-neutral-secret" {
+					t.Errorf("unexpected Config: %+v", cfg)
+				}
+				if s.Identifier != "sess-42" || s.Rule != "implement" || s.ChainID != "chain-1" || s.Attempt != "2" || s.DispatchID != "disp-1" {
+					t.Errorf("unexpected Session labels: %+v", s)
+				}
+			}
+		})
+	}
+
+	// Neutral AO_* variables take precedence over legacy SORTIE_* fallbacks.
+	precedence := SessionFromEnv(envOf(map[string]string{
+		EnvControlURL:            "https://ao-control.example",
+		EnvLegacyAPIURL:          "http://legacy.example",
+		EnvSessionID:             "ao-sess-1",
+		EnvLegacyIssueIdentifier: "LEGACY-1",
+		EnvSessionPurpose:        PurposeInteractive,
+		EnvLegacySessionPurpose:  PurposeWork,
+		EnvSessionToken:          "ao-token-1234",
+		EnvLegacySessionToken:    "legacy-token-1234",
+	}))
+	if precedence.APIURL != "https://ao-control.example" || precedence.SessionID != "ao-sess-1" ||
+		precedence.Purpose != PurposeInteractive || precedence.Token != "ao-token-1234" {
+		t.Errorf("neutral AO_* vars should win over legacy fallbacks: %+v", precedence)
+	}
+
+	// Legacy SORTIE_* fallbacks continue working until Step C4/D1 retires them.
+	legacy := SessionFromEnv(envOf(map[string]string{
+		EnvLegacyAPIURL:          "http://127.0.0.1:7678",
+		EnvLegacyIssueIdentifier: "LIVE-1",
+		EnvLegacySessionPurpose:  PurposeWork,
+		EnvLegacySessionToken:    "_tok-legacy-1234",
+		EnvLegacyRule:            "implement",
+		EnvLegacyChainID:         "c-42",
+		EnvLegacyDispatchID:      "D1",
+		EnvLegacyAttempt:         "3",
+	}))
+	if !legacy.Supervised() || legacy.SessionID != "LIVE-1" || legacy.Identifier != "LIVE-1" ||
+		legacy.Rule != "implement" || legacy.ChainID != "c-42" || legacy.DispatchID != "D1" || legacy.Attempt != "3" {
+		t.Errorf("legacy fallback failed: %+v", legacy)
+	}
+}
+
+func TestAgentEnv_StripsAllControlAndSessionTokens(t *testing.T) {
+	t.Parallel()
+
+	in := []string{
+		"PATH=/bin",
+		"AO_SESSION_TOKEN=secret-1",
+		"AO_CONTROL_TOKEN=secret-2",
+		"SESSION_TOKEN=secret-3",
+		"SORTIE_SESSION_TOKEN=secret-4",
+		"AO_SESSION_ID=sess-99",
+		"AO_SESSION_TOKEN_X=keep",
+		"SORTIE_SESSION_TOKEN_X=keep",
+		"EMPTY=",
+	}
+	got := AgentEnv(in)
+	want := []string{
+		"PATH=/bin",
+		"AO_SESSION_ID=sess-99",
+		"AO_SESSION_TOKEN_X=keep",
+		"SORTIE_SESSION_TOKEN_X=keep",
+		"EMPTY=",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("AgentEnv() = %v, want %v", got, want)
+	}
+}
