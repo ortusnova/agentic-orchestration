@@ -15,7 +15,6 @@ ext.Module("worker_protocol") {
     forbids = [
         ael.Forbid(ref.component("worker_runtime")) { reason = "Protocol/config leaf layer must never import daemon scheduling loops." }
         ael.Forbid(ref.component("worker_deliverables")) { reason = "Protocol/config leaf layer must never import deliverable adapters." }
-        ael.Forbid(ref.component("worker_steward_legacy")) { reason = "Protocol/config leaf layer must never import steward-worker entrypoint." }
     ]
 }
 
@@ -30,7 +29,6 @@ ext.Module("worker_sandbox") {
     ]
     forbids = [
         ael.Forbid(ref.component("worker_runtime")) { reason = "Sandbox/workspace primitives stay reusable and never import the top-level daemon loop." }
-        ael.Forbid(ref.component("worker_steward_legacy")) { reason = "Sandbox engine never depends on steward-worker." }
     ]
 }
 
@@ -47,7 +45,6 @@ ext.Module("worker_deliverables") {
     ]
     forbids = [
         ael.Forbid(ref.component("worker_runtime")) { reason = "Deliverable adapters never import the top-level daemon loop." }
-        ael.Forbid(ref.component("worker_steward_legacy")) { reason = "Deliverable adapters never import the deprecated cmd/steward-worker binary." }
     ]
 }
 
@@ -63,20 +60,6 @@ ext.Module("worker_runtime") {
         ael.Use(ref.component("worker_protocol")) { purpose = "Build live capability/pack/baseline declarations." }
         ael.Use(ref.component("worker_sandbox")) { purpose = "Run jobs inside smolvm or gVisor sandboxes." }
         ael.Use(ref.component("worker_deliverables")) { purpose = "Bind Deliverable Adapters and interactive leases to Hatchet." }
-    ]
-    forbids = [
-        ael.Forbid(ref.component("worker_steward_legacy")) { reason = "Unified worker-daemon folds stewards in directly, never imports legacy cmd/steward-worker." }
-    ]
-}
-
-ext.Module("worker_steward_legacy") {
-    parent = ref.component("worker_daemon")
-    visibility = "internal"
-    title = "Legacy cmd/steward-worker Binary (Deprecated — Fold in Step B)"
-    statement = "Separate steward-worker binary carved out during an overnight batch; deprecated and scheduled to fold into unified worker-daemon in Step B."
-    runtime = "deprecated_go_binary"
-    uses = [
-        ael.Use(ref.component("worker_deliverables")) { purpose = "Runs steward Hatchet workflows until folded into cmd/worker-daemon." }
     ]
 }
 
@@ -123,8 +106,4 @@ impl.Bind(ref.component("worker_runtime")) {
         impl.glob("worker-daemon/internal/fakecp/**"),
     ]
     code = [impl.symbol("Daemon::Declaration", file="worker-daemon/internal/daemon/daemon.go")]
-}
-
-impl.Bind(ref.component("worker_steward_legacy")) {
-    owns = [impl.glob("worker-daemon/cmd/steward-worker/**")]
 }
