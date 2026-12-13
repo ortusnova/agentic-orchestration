@@ -126,6 +126,12 @@ type Snapshot struct {
 	DiskAvailableGiB float64 `json:"disk_available_gib"`
 	// GPUs are the accelerators the host can give a job; empty if none.
 	GPUs []GPU `json:"gpus,omitempty"`
+	// Packs are the sorted installed smolvm pack names discovered on this host
+	// (e.g. "agent.smolmachine", "homelab.smolmachine").
+	Packs []string `json:"packs,omitempty"`
+	// Baselines are the sorted cached fast-vm-sandboxes warm baselines
+	// discovered on this host.
+	Baselines []WarmBaseline `json:"baselines,omitempty"`
 
 	// PSIAvailable reports whether the kernel exposes pressure stall
 	// information: false where it was not built in and on macOS, whose
@@ -218,6 +224,18 @@ type Sampler struct {
 	// Prev is the last reading, which the daemon stores, so that a
 	// restart measures from it and not from now.
 	Prev *Readings
+	// PackDir is an optional smolvm pack directory scanned for *.smolmachine
+	// files on each snapshot.
+	PackDir string
+	// ConfiguredPacks are optional configured smolvm.packs mappings (name ->
+	// file path) merged with PackDir discoveries on each snapshot.
+	ConfiguredPacks map[string]string
+	// BaselinesDir overrides the default warm baselines cache directories
+	// ($VMHOST_CACHE/baselines and $HOME/.cache/homelab-sandbox/baselines).
+	BaselinesDir string
+	// DisableBaselines disables warm baseline discovery (for example on
+	// non-smolvm Kubernetes sandbox workers).
+	DisableBaselines bool
 
 	mu    sync.Mutex
 	prev  Readings
@@ -267,6 +285,16 @@ func (s *Sampler) Sample(diskPath string) (Snapshot, Readings, error) {
 		prev = s.Prev
 	}
 	snap := r.snapshot(env, mem, memTotal, r.DiskTotalBytes, prev)
+	if s.Source == nil || s.PackDir != "" || len(s.ConfiguredPacks) > 0 {
+		snap.Packs = DiscoverPacks(s.ConfiguredPacks, s.PackDir)
+	}
+	if !s.DisableBaselines {
+		if s.BaselinesDir != "" {
+			snap.Baselines = DiscoverBaselines(s.BaselinesDir)
+		} else if s.Source == nil {
+			snap.Baselines = DiscoverBaselinesFromDirs(DefaultBaselinesDirs()...)
+		}
+	}
 	if !s.valid || r.At != s.prev.At || r.At == 0 {
 		s.prev, s.valid = r, true
 	}
