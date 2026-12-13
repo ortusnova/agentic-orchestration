@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 // This file is the outward gateway's provider abstraction: the composable,
@@ -59,28 +61,28 @@ type GatewayTransportKind string
 
 // GatewayBillingMode is how an outward backend's usage is priced and
 // accounted.
-type GatewayBillingMode string
+type GatewayBillingMode = billing.Mode
 
 const (
 	// BillingAPI bills an upstream API per token at the pricing table's
 	// rates: the marginal USD of the call.
-	BillingAPI GatewayBillingMode = "api"
+	BillingAPI = billing.ModeAPI
 	// BillingMetered is the legacy spelling of BillingAPI, accepted on input
 	// and normalized to BillingAPI.
-	BillingMetered GatewayBillingMode = "metered"
+	BillingMetered = billing.ModeMetered
 	// BillingLocal marks a local inference server: its own hardware cost is
 	// not marginal API spend (cost_usd is omitted/null), while still enforcing
 	// token, request and runaway limits.
-	BillingLocal GatewayBillingMode = "local"
+	BillingLocal = billing.ModeLocal
 	// BillingSubscription marks a subscription-backed endpoint (a seat or a
 	// plan's API): cost_usd is omitted/null while token, request, runaway
 	// limits, and rolling per-(provider, account, model) windows are tracked.
-	BillingSubscription GatewayBillingMode = "subscription"
+	BillingSubscription = billing.ModeSubscription
 )
 
 // DefaultGatewayBillingMode is the mode the gateway's own OpenAI-compatible
 // endpoint's usage is priced as when a backend declares none.
-const DefaultGatewayBillingMode = BillingAPI
+const DefaultGatewayBillingMode = billing.DefaultMode
 
 // FailureClass is an outward failure normalized to what the gateway must do
 // about it, whatever the protocol that reported it.
@@ -408,38 +410,12 @@ func (r UsageReport) CostUSD(p *PricingConfig, model string) *float64 {
 // ParseBillingMode parses a declared billing_mode value ("api", "subscription",
 // "local", or legacy "metered" normalized to "api").
 func ParseBillingMode(raw string) (GatewayBillingMode, bool) {
-	switch GatewayBillingMode(strings.TrimSpace(raw)) {
-	case BillingAPI, BillingMetered:
-		return BillingAPI, true
-	case BillingLocal:
-		return BillingLocal, true
-	case BillingSubscription:
-		return BillingSubscription, true
-	default:
-		return "", false
-	}
-}
-
-// Normalize returns the canonical billing mode for b, mapping legacy "metered"
-// and unknown/empty values to BillingAPI.
-func (b GatewayBillingMode) Normalize() GatewayBillingMode {
-	if mode, ok := ParseBillingMode(string(b)); ok {
-		return mode
-	}
-	return DefaultGatewayBillingMode
-}
-
-// Valid reports whether b is a declared billing mode (including legacy "metered").
-func (b GatewayBillingMode) Valid() bool {
-	_, ok := ParseBillingMode(string(b))
-	return ok
+	return billing.ParseMode(raw)
 }
 
 // BillingModes returns the canonical declared billing modes, sorted.
 func BillingModes() []GatewayBillingMode {
-	out := []GatewayBillingMode{BillingAPI, BillingLocal, BillingSubscription}
-	slices.Sort(out)
-	return out
+	return billing.Modes()
 }
 
 // OutwardDriver is a protocol driver: it translates a canonical request to its
@@ -700,22 +676,11 @@ func ClassifyError(err error) FailureClass {
 // from byte lengths at four bytes per token, rounded up, so the estimate never
 // under-counts.
 func EstimateTokensFromLengths(requestBytes, responseBytes int64) UsageTokens {
-	return estimateTokensFromLengths(requestBytes, responseBytes)
+	return billing.EstimateTokensFromLengths(requestBytes, responseBytes)
 }
 
-// estimateTokensFromLengths conservatively estimates input and output tokens
-// from byte lengths at four bytes per token, rounded up, so the estimate never
-// under-counts.
 func estimateTokensFromLengths(requestBytes, responseBytes int64) UsageTokens {
-	const bytesPerToken = 4
-	var input, output int64
-	if requestBytes > 0 {
-		input = (requestBytes + bytesPerToken - 1) / bytesPerToken
-	}
-	if responseBytes > 0 {
-		output = (responseBytes + bytesPerToken - 1) / bytesPerToken
-	}
-	return UsageTokens{InputTokens: input, OutputTokens: output}
+	return billing.EstimateTokensFromLengths(requestBytes, responseBytes)
 }
 
 // EstimateTokens conservatively estimates the usage of a request and its

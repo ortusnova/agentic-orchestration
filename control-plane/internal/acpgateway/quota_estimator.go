@@ -10,43 +10,43 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 // QuotaConfidence indicates the empirical calibration maturity of a
 // subscription provider's estimated rolling-window token capacity.
-type QuotaConfidence = egress.QuotaConfidence
+type QuotaConfidence = billing.QuotaConfidence
 
 const (
-	QuotaConfidenceUncalibrated = egress.QuotaConfidenceUncalibrated
-	QuotaConfidenceLow          = egress.QuotaConfidenceLow
-	QuotaConfidenceMedium       = egress.QuotaConfidenceMedium
-	QuotaConfidenceHigh         = egress.QuotaConfidenceHigh
+	QuotaConfidenceUncalibrated = billing.QuotaConfidenceUncalibrated
+	QuotaConfidenceLow          = billing.QuotaConfidenceLow
+	QuotaConfidenceMedium       = billing.QuotaConfidenceMedium
+	QuotaConfidenceHigh         = billing.QuotaConfidenceHigh
 )
 
 // QuotaTripObservation records one real 429 / RESOURCE_EXHAUSTED quota-trip
 // event observed within a rolling subscription window.
-type QuotaTripObservation = egress.QuotaTripObservation
+type QuotaTripObservation = billing.QuotaTripObservation
 
 // SubscriptionQuotaStatus is the live rolling window and empirical calibration
 // snapshot exposed per (provider, account, model) on GET /v1/acp/status.
-type SubscriptionQuotaStatus = egress.SubscriptionQuotaStatus
+type SubscriptionQuotaStatus = billing.SubscriptionQuotaStatus
 
 // BillingModeUsageSummary summarizes cumulative token/request/cost usage for
 // one normalized billing_mode ("api", "subscription", or "local").
-type BillingModeUsageSummary = egress.BillingModeUsageSummary
+type BillingModeUsageSummary = billing.BillingModeUsageSummary
 
 // QuotaEstimatorOptions configures a [QuotaEstimator].
-type QuotaEstimatorOptions = egress.QuotaEstimatorOptions
+type QuotaEstimatorOptions = billing.QuotaEstimatorOptions
 
 // QuotaEstimator is the thread-safe empirical subscription quota calibration
-// store and estimator backed by [egress.SubscriptionQuotaEstimator].
-type QuotaEstimator = egress.SubscriptionQuotaEstimator
+// store and estimator backed by [billing.SubscriptionQuotaEstimator].
+type QuotaEstimator = billing.SubscriptionQuotaEstimator
 
 // NewQuotaEstimator constructs a thread-safe empirical subscription quota
 // estimator, loading any persisted state from opts.StateFile when configured.
 func NewQuotaEstimator(opts QuotaEstimatorOptions) (*QuotaEstimator, error) {
-	return egress.NewSubscriptionQuotaEstimator(opts)
+	return billing.NewSubscriptionQuotaEstimator(opts)
 }
 
 var (
@@ -105,7 +105,7 @@ func parseCooldownJSON(raw json.RawMessage, now time.Time) time.Duration {
 				}
 				return d.Truncate(time.Second)
 			}
-			if d := egress.ParseRetryAfter(s, now, 0); d > 0 {
+			if d := billing.ParseRetryAfter(s, now, 0); d > 0 {
 				return d
 			}
 		}

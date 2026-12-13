@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 // Route paths exposed by acp-gateway.
@@ -75,7 +75,7 @@ type Config struct {
 	// compute cost_usd for billing_mode="api" agents/policies.
 	PricingFile string
 	// Pricing optionally overrides PricingFile with an in-memory pricing table.
-	Pricing *egress.PricingConfig
+	Pricing *billing.PricingConfig
 	// QuotaStateFile optionally persists rolling subscription token windows and
 	// empirical 429 calibration state atomically across restarts.
 	QuotaStateFile string
@@ -107,10 +107,10 @@ type Config struct {
 // model) subscription quotas observed by acp-gateway.
 type UsageSnapshot struct {
 	PricingVersion      string                             `json:"pricing_version"`
-	Jobs                map[string]egress.SubjectUsage     `json:"jobs"`
-	Workstreams         map[string]egress.SubjectUsage     `json:"workstreams"`
+	Jobs                map[string]billing.SubjectUsage    `json:"jobs"`
+	Workstreams         map[string]billing.SubjectUsage    `json:"workstreams"`
 	BillingModes        map[string]BillingModeUsageSummary `json:"billing_modes"`
-	SubscriptionWindows []egress.SubscriptionWindowUsage   `json:"subscription_windows,omitempty"`
+	SubscriptionWindows []billing.SubscriptionWindowUsage  `json:"subscription_windows,omitempty"`
 	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
@@ -131,11 +131,11 @@ type Gateway struct {
 	credBaseDir      string
 	otlp             *otlpExporter
 	introspector     *SortieIntrospector
-	pricing          *egress.PricingConfig
+	pricing          *billing.PricingConfig
 	estimator        *QuotaEstimator
 	usageMu          sync.Mutex
-	jobUsage         map[string]*egress.SubjectUsage
-	wsUsage          map[string]*egress.SubjectUsage
+	jobUsage         map[string]*billing.SubjectUsage
+	wsUsage          map[string]*billing.SubjectUsage
 	billingModes     map[BillingMode]*BillingModeUsageSummary
 	billingModeJobs  map[BillingMode]map[string]struct{}
 	controlDigest    [sha256.Size]byte
@@ -204,7 +204,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	pricing := cfg.Pricing
 	if pricing == nil {
 		var perr error
-		pricing, perr = egress.LoadPricing(cfg.PricingFile)
+		pricing, perr = billing.LoadPricing(cfg.PricingFile)
 		if perr != nil {
 			baseCancel()
 			_ = proxy.Close()
@@ -279,8 +279,8 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		introspector:     introspector,
 		pricing:          pricing,
 		estimator:        estimator,
-		jobUsage:         map[string]*egress.SubjectUsage{},
-		wsUsage:          map[string]*egress.SubjectUsage{},
+		jobUsage:         map[string]*billing.SubjectUsage{},
+		wsUsage:          map[string]*billing.SubjectUsage{},
 		billingModes:     map[BillingMode]*BillingModeUsageSummary{},
 		billingModeJobs:  map[BillingMode]map[string]struct{}{},
 		controlDigest:    sha256.Sum256([]byte(controlToken)),
@@ -440,17 +440,17 @@ func (g *Gateway) UsageSnapshot() UsageSnapshot {
 	defer g.usageMu.Unlock()
 
 	quotas := g.estimator.Snapshot()
-	var windows []egress.SubscriptionWindowUsage
+	var windows []billing.SubscriptionWindowUsage
 	if len(quotas) > 0 {
-		windows = make([]egress.SubscriptionWindowUsage, 0, len(quotas))
+		windows = make([]billing.SubscriptionWindowUsage, 0, len(quotas))
 		for _, q := range quotas {
 			windows = append(windows, q.WindowUsage())
 		}
 	}
 	out := UsageSnapshot{
 		PricingVersion:      g.pricing.Version,
-		Jobs:                make(map[string]egress.SubjectUsage, len(g.jobUsage)),
-		Workstreams:         make(map[string]egress.SubjectUsage, len(g.wsUsage)),
+		Jobs:                make(map[string]billing.SubjectUsage, len(g.jobUsage)),
+		Workstreams:         make(map[string]billing.SubjectUsage, len(g.wsUsage)),
 		BillingModes:        make(map[string]BillingModeUsageSummary, len(g.billingModes)),
 		SubscriptionWindows: windows,
 		SubscriptionQuotas:  quotas,
@@ -493,40 +493,40 @@ func resolveEffectiveBilling(resolved ResolvedPolicy) BillingMode {
 	return billing.Normalize()
 }
 
-func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolicy, model string, usage egress.UsageTokens) (*float64, *SubscriptionQuotaStatus) {
+func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolicy, model string, usage billing.UsageTokens) (*float64, *SubscriptionQuotaStatus) {
 	now := g.now().UTC()
 	ws := strings.TrimSpace(workstreamID)
 	if ws == "" {
 		ws = jobID
 	}
-	billing := resolveEffectiveBilling(resolved)
+	billingMode := resolveEffectiveBilling(resolved)
 	if model == "" {
 		model = resolved.Model
 	}
 	usage.Model = model
 
-	costUSD := g.pricing.CostUSDForBilling(billing, model, usage)
+	costUSD := g.pricing.CostUSDForBilling(billingMode, model, usage)
 
 	g.usageMu.Lock()
-	apply := func(m map[string]*egress.SubjectUsage, scope, id string) {
+	apply := func(m map[string]*billing.SubjectUsage, scope, id string) {
 		if id == "" {
 			return
 		}
 		u, ok := m[id]
 		if !ok {
-			u = &egress.SubjectUsage{ID: id, Scope: scope, WorkstreamID: ws}
+			u = &billing.SubjectUsage{ID: id, Scope: scope, WorkstreamID: ws}
 			m[id] = u
 		} else if u.WorkstreamID == "" && ws != "" {
 			u.WorkstreamID = ws
 		}
-		u.BillingMode = billing
+		u.BillingMode = billingMode
 		u.InputTokens += usage.InputTokens
 		u.OutputTokens += usage.OutputTokens
 		u.CacheReadTokens += usage.CacheReadTokens
 		u.CacheWriteTokens += usage.CacheWriteTokens
 		u.TotalTokens += usage.Total()
 		u.Requests++
-		if billing == BillingModeAPI && costUSD != nil {
+		if billingMode == BillingModeAPI && costUSD != nil {
 			next := u.CostUSDValue() + *costUSD
 			u.CostUSD = &next
 		}
@@ -535,10 +535,10 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 	apply(g.jobUsage, "job", jobID)
 	apply(g.wsUsage, "workstream", ws)
 
-	bm, ok := g.billingModes[billing]
+	bm, ok := g.billingModes[billingMode]
 	if !ok {
-		bm = &BillingModeUsageSummary{BillingMode: billing}
-		g.billingModes[billing] = bm
+		bm = &BillingModeUsageSummary{BillingMode: billingMode}
+		g.billingModes[billingMode] = bm
 	}
 	bm.InputTokens += usage.InputTokens
 	bm.OutputTokens += usage.OutputTokens
@@ -546,7 +546,7 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 	bm.CacheWriteTokens += usage.CacheWriteTokens
 	bm.TotalTokens += usage.Total()
 	bm.Requests++
-	if billing == BillingModeAPI && costUSD != nil {
+	if billingMode == BillingModeAPI && costUSD != nil {
 		var cur float64
 		if bm.CostUSD != nil {
 			cur = *bm.CostUSD
@@ -555,16 +555,16 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 		bm.CostUSD = &next
 	}
 	if jobID != "" {
-		if g.billingModeJobs[billing] == nil {
-			g.billingModeJobs[billing] = map[string]struct{}{}
+		if g.billingModeJobs[billingMode] == nil {
+			g.billingModeJobs[billingMode] = map[string]struct{}{}
 		}
-		g.billingModeJobs[billing][jobID] = struct{}{}
-		bm.JobCount = len(g.billingModeJobs[billing])
+		g.billingModeJobs[billingMode][jobID] = struct{}{}
+		bm.JobCount = len(g.billingModeJobs[billingMode])
 	}
 	g.usageMu.Unlock()
 
 	var quotaSnap *SubscriptionQuotaStatus
-	if billing == BillingModeSubscription {
+	if billingMode == BillingModeSubscription {
 		provider := cmp.Or(resolved.AgentName, resolved.Agent.Driver, DriverNameAgy)
 		snap := g.estimator.RecordUsage(provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, usage)
 		quotaSnap = &snap

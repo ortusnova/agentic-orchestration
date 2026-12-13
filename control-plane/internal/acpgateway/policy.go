@@ -18,18 +18,18 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 // BillingMode names how an ACP agent or policy's usage is billed: "api"
 // (accepting legacy "metered" normalized to "api"), "subscription", or "local".
-type BillingMode = egress.GatewayBillingMode
+type BillingMode = billing.Mode
 
 const (
-	BillingModeAPI          = egress.BillingAPI
-	BillingModeSubscription = egress.BillingSubscription
-	BillingModeLocal        = egress.BillingLocal
-	BillingModeMetered      = egress.BillingMetered
+	BillingModeAPI          = billing.ModeAPI
+	BillingModeSubscription = billing.ModeSubscription
+	BillingModeLocal        = billing.ModeLocal
+	BillingModeMetered      = billing.ModeMetered
 )
 
 const (
@@ -540,7 +540,7 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if a.EstimatedWindowTokens < 0 {
 			return nil, fmt.Errorf("acp-gateway config: agent %q estimated_window_tokens %d must be non-negative", name, a.EstimatedWindowTokens)
 		}
-		acct, err := egress.ValidateAccountLabel(a.Account)
+		acct, err := billing.ValidateAccountLabel(a.Account)
 		if err != nil {
 			return nil, fmt.Errorf("acp-gateway config: agent %q %w", name, err)
 		}
@@ -642,7 +642,7 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if estTokens == 0 {
 			estTokens = agentCfg.EstimatedWindowTokens
 		}
-		acct, err := egress.ValidateAccountLabel(p.Account)
+		acct, err := billing.ValidateAccountLabel(p.Account)
 		if err != nil {
 			return nil, fmt.Errorf("acp-gateway config: policy %q %w", name, err)
 		}
@@ -695,7 +695,7 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		if r.EstimatedWindowTokens < 0 {
 			return nil, fmt.Errorf("acp-gateway config: rule %d estimated_window_tokens %d must be non-negative", i+1, r.EstimatedWindowTokens)
 		}
-		ruleAcct, err := egress.ValidateAccountLabel(r.Account)
+		ruleAcct, err := billing.ValidateAccountLabel(r.Account)
 		if err != nil {
 			return nil, fmt.Errorf("acp-gateway config: rule %d %w", i+1, err)
 		}
@@ -1232,7 +1232,7 @@ func parseOptionalBillingMode(field, raw string, fallback BillingMode) (BillingM
 	if trimmed == "" {
 		return fallback, nil
 	}
-	mode, ok := egress.ParseBillingMode(trimmed)
+	mode, ok := billing.ParseMode(trimmed)
 	if !ok {
 		return "", fmt.Errorf("acp-gateway config: %s %q is invalid: want one of %q, %q or %q", field, raw, BillingModeAPI, BillingModeLocal, BillingModeSubscription)
 	}
