@@ -389,7 +389,7 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 	}
 	snap, err := BuildPlanningStoreSnapshot(pc.StorePath)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -481,7 +481,7 @@ func (rt *WorkLedgerRouter) handleGoals(w http.ResponseWriter, r *http.Request) 
 	}
 	resp, err := rt.buildGoalsResponse(r.Context(), q.Get("status"), q.Get("project"), limit)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -613,7 +613,7 @@ func (rt *WorkLedgerRouter) handlePlanStatus(w http.ResponseWriter, r *http.Requ
 	}
 	resp, err := rt.buildPlanStatusResponse(r.Context(), q.Get("project"), q.Get("change"), q.Get("story_id"), limit)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -665,7 +665,7 @@ func (rt *WorkLedgerRouter) handleBacklogNext(w http.ResponseWriter, r *http.Req
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	backlogs, err := rt.reconcileBacklogs(r.Context(), project)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, AggregateBacklogs(backlogs))
@@ -711,7 +711,7 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 
 	items, err := rt.store.ListAttentionItems(r.Context(), filter)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, GroupAttentionInbox(items))
@@ -761,7 +761,7 @@ func (rt *WorkLedgerRouter) handleCreateInboxItem(w http.ResponseWriter, r *http
 		Metadata:        req.Metadata,
 	})
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 
@@ -827,12 +827,12 @@ func (rt *WorkLedgerRouter) handleListDeliveries(w http.ResponseWriter, r *http.
 
 	deliveries, err := rt.store.ListDeliveries(r.Context(), filter)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	states, err := rt.store.ListForgeSyncStates(r.Context(), "", filter.Repository)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 
@@ -914,7 +914,7 @@ func (rt *WorkLedgerRouter) handleListWorkstreams(w http.ResponseWriter, r *http
 	}
 	list, err := rt.store.ListWorkstreams(r.Context(), filter)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	out := make([]WorkstreamDTO, 0, len(list))

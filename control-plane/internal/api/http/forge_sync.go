@@ -1093,12 +1093,12 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 			writeError(w, http.StatusBadGateway, "forge_error", err.Error())
 			return
 		}
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	states, err := svc.store.ListForgeSyncStates(r.Context(), "", "")
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	stateDTOs := make([]ForgeSyncStateDTO, 0, len(states))
@@ -1131,7 +1131,7 @@ func handleForgeWebhook(w http.ResponseWriter, r *http.Request, svc *ForgeSyncSe
 			writeError(w, http.StatusBadRequest, "invalid_payload", payloadErr.Message)
 			return
 		}
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	code := http.StatusOK

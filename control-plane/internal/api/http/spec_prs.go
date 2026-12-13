@@ -245,7 +245,7 @@ func RegisterSpecPRRoutes(
 				writeError(w, http.StatusBadGateway, "forge_error", err.Error())
 				return
 			}
-			writeDomainError(w, err)
+			writeLedgerDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, res)

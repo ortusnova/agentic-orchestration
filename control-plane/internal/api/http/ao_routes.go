@@ -111,7 +111,7 @@ type goalDTO struct {
 	StatusReason string            `json:"status_reason"`
 }
 
-func toGoalDTO(g domain.Goal) goalDTO {
+func toAOGoalDTO(g domain.Goal) goalDTO {
 	tags := g.Tags
 	if tags == nil {
 		tags = []string{}
@@ -157,7 +157,7 @@ type attentionItemDTO struct {
 	ResolutionReason *string                  `json:"resolution_reason"`
 }
 
-func toAttentionItemDTO(it domain.AttentionItem) attentionItemDTO {
+func toAOAttentionItemDTO(it domain.AttentionItem) attentionItemDTO {
 	meta := it.Metadata
 	if meta == nil {
 		meta = map[string]any{}
@@ -242,7 +242,7 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 	}
 	dtos := make([]goalDTO, len(goals))
 	for i, g := range goals {
-		dtos[i] = toGoalDTO(g)
+		dtos[i] = toAOGoalDTO(g)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"goals": dtos,
@@ -265,7 +265,7 @@ func (h *aoHandler) handleGetGoal(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err, h.redactor)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"goal": toGoalDTO(goal)})
+	writeJSON(w, http.StatusOK, map[string]any{"goal": toAOGoalDTO(goal)})
 }
 
 func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +321,7 @@ func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
 		slog.String("goal_id", goal.ID),
 		slog.Int("priority", goal.Priority),
 		slog.String("actor", principal.Key()))
-	writeJSON(w, http.StatusCreated, map[string]any{"goal": toGoalDTO(goal)})
+	writeJSON(w, http.StatusCreated, map[string]any{"goal": toAOGoalDTO(goal)})
 }
 
 func (h *aoHandler) handlePauseGoal(w http.ResponseWriter, r *http.Request) {
@@ -376,7 +376,7 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 		slog.String("goal_id", goal.ID),
 		slog.String("status", string(target)),
 		slog.String("actor", principal.Key()))
-	writeJSON(w, http.StatusOK, map[string]any{"goal": toGoalDTO(goal)})
+	writeJSON(w, http.StatusOK, map[string]any{"goal": toAOGoalDTO(goal)})
 }
 
 func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Request) {
@@ -424,7 +424,7 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 		slog.String("goal_id", goal.ID),
 		slog.Int("priority", goal.Priority),
 		slog.String("actor", principal.Key()))
-	writeJSON(w, http.StatusOK, map[string]any{"goal": toGoalDTO(goal)})
+	writeJSON(w, http.StatusOK, map[string]any{"goal": toAOGoalDTO(goal)})
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +551,7 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		"comment":      strings.TrimSpace(body.Comment),
 		"resolved_at":  resolvedEpoch,
 		"hitl_settled": hitlSettled,
-		"item":         toAttentionItemDTO(res.Item),
+		"item":         toAOAttentionItemDTO(res.Item),
 	})
 }
 

@@ -297,7 +297,7 @@ func (h *StoriesHandler) handleListStories(w http.ResponseWriter, r *http.Reques
 
 	stories, err := h.store.ListStories(r.Context(), filter)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	out := make([]StoryDTO, 0, len(stories))
@@ -368,7 +368,7 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 		CreatedBy:          principal.CanonicalID(),
 	})
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 
@@ -390,14 +390,14 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 	}
 	if len(deps) > 0 {
 		if err := h.store.ReplaceStoryDependencies(r.Context(), story.ID, deps); err != nil {
-			writeDomainError(w, err)
+			writeLedgerDomainError(w, err)
 			return
 		}
 	}
 
 	storedDeps, err := h.store.ListStoryDependencies(r.Context(), story.ID)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	depDTOs := make([]StoryDependencyDTO, 0, len(storedDeps))
@@ -429,17 +429,17 @@ func (h *StoriesHandler) handleGetStory(w http.ResponseWriter, r *http.Request) 
 
 	story, err := h.store.GetStory(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	deps, err := h.store.ListStoryDependencies(r.Context(), story.ID)
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 	audits, err := h.store.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID})
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 
@@ -496,7 +496,7 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 		RequireReasonOnReject: h.requireReasonOnReject,
 	})
 	if err != nil {
-		writeDomainError(w, err)
+		writeLedgerDomainError(w, err)
 		return
 	}
 
@@ -550,7 +550,7 @@ func decodeBoundedJSON(r io.Reader, maxBytes int64, dst any, allowEmpty bool) er
 	return nil
 }
 
-func writeDomainError(w http.ResponseWriter, err error) {
+func writeLedgerDomainError(w http.ResponseWriter, err error) {
 	if de, ok := errors.AsType[*domain.Error](err); ok {
 		switch de.Code {
 		case domain.ErrCodeValidation:
