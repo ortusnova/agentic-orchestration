@@ -1042,11 +1042,13 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, _ Identity, args ma
 	}
 
 	u := *c.hatchetURL
-	u.Path = strings.TrimRight(c.hatchetURL.Path, "/") + "/api/v1/tenants/" + url.PathEscape(tenant) + "/workflow-runs"
+	u.Path = strings.TrimRight(c.hatchetURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(tenant) + "/workflow-runs"
 	q := url.Values{}
 	q.Set("limit", strconv.Itoa(limit))
+	q.Set("since", time.Now().UTC().Add(-7*24*time.Hour).Format(time.RFC3339))
+	q.Set("only_tasks", "false")
 	if workflowID != "" {
-		q.Set("workflowId", workflowID)
+		q.Set("workflow_ids", workflowID)
 	}
 	if statusFilter != "" {
 		q.Set("statuses", statusFilter)

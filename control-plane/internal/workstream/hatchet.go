@@ -3,6 +3,7 @@ package workstream
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -162,6 +163,7 @@ func (s EventWorkstreamSubmitter) SubmitWorkstream(ctx context.Context, sub Chil
 // callers or exposed inside sandboxes.
 type HTTPHatchetConfig struct {
 	BaseURL    string
+	GRPCURL    string
 	Tenant     string
 	Token      string
 	TokenFile  string
@@ -170,13 +172,16 @@ type HTTPHatchetConfig struct {
 }
 
 // HTTPHatchetClient implements both HatchetEventEmitter and WorkstreamSubmitter
-// against Hatchet's HTTP API using only Go stdlib.
+// against Hatchet v1's HTTP REST and gRPC (EventsService.Push) APIs using only
+// Go stdlib.
 type HTTPHatchetClient struct {
-	baseURL  *url.URL
-	tenant   string
-	token    string
-	client   *http.Client
-	redactor *secretRedactor
+	baseURL    *url.URL
+	grpcURL    *url.URL
+	tenant     string
+	token      string
+	client     *http.Client
+	grpcClient *http.Client
+	redactor   *secretRedactor
 }
 
 // NewHTTPHatchetClient constructs a validated HTTPHatchetClient.
@@ -184,6 +189,13 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 	u, err := parseHTTPURL(cfg.BaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("hatchet url: %w", err)
+	}
+	var grpcU *url.URL
+	if strings.TrimSpace(cfg.GRPCURL) != "" {
+		grpcU, err = parseHTTPURL(cfg.GRPCURL)
+		if err != nil {
+			return nil, fmt.Errorf("hatchet grpc url: %w", err)
+		}
 	}
 	tenant := strings.TrimSpace(cfg.Tenant)
 	if tenant == "" {
@@ -199,20 +211,39 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 	if tok == "" {
 		return nil, errors.New("hatchet token or token_file is required")
 	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
 	client := cfg.HTTPClient
 	if client == nil {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = 15 * time.Second
-		}
 		client = &http.Client{Timeout: timeout}
 	}
+	var grpcClient *http.Client
+	if grpcU != nil {
+		if cfg.HTTPClient != nil {
+			grpcClient = cfg.HTTPClient
+		} else {
+			protos := new(http.Protocols)
+			if grpcU.Scheme == "http" {
+				protos.SetUnencryptedHTTP2(true)
+			} else {
+				protos.SetHTTP2(true)
+			}
+			grpcClient = &http.Client{
+				Timeout:   timeout,
+				Transport: &http.Transport{Protocols: protos},
+			}
+		}
+	}
 	return &HTTPHatchetClient{
-		baseURL:  u,
-		tenant:   tenant,
-		token:    tok,
-		client:   client,
-		redactor: newSecretRedactor(tok),
+		baseURL:    u,
+		grpcURL:    grpcU,
+		tenant:     tenant,
+		token:      tok,
+		client:     client,
+		grpcClient: grpcClient,
+		redactor:   newSecretRedactor(tok),
 	}, nil
 }
 
@@ -225,32 +256,41 @@ func (c *HTTPHatchetClient) SecretValues() []string {
 	return []string{c.token}
 }
 
-// EmitEvent posts a normalized event to Hatchet's tenant event endpoint.
+// EmitEvent forwards a normalized event to Hatchet. When GRPCURL is configured
+// (required for Hatchet v1, where REST EventCreate is deprecated), it invokes
+// /EventsService/Push over HTTP/2 gRPC using Go stdlib. Otherwise it falls back
+// to the legacy REST endpoint.
 func (c *HTTPHatchetClient) EmitEvent(ctx context.Context, ev HatchetEvent) (EmitResult, error) {
 	if c == nil {
 		return EmitResult{}, errors.New("hatchet client is nil")
 	}
+	eventData := map[string]any{
+		"event_id":    ev.EventID,
+		"source":      ev.Source,
+		"fingerprint": ev.Fingerprint,
+		"trigger":     ev.Trigger,
+		"occurred_at": ev.OccurredAt.UTC().Format(time.RFC3339Nano),
+		"correlation": ev.Correlation,
+		"payload":     ev.Payload,
+	}
+	additionalMeta := map[string]string{
+		"correlation_id": ev.Correlation.CorrelationID,
+		"source":         string(ev.Source),
+		"fingerprint":    ev.Fingerprint,
+		"event_id":       ev.EventID,
+		"deploy_env":     ev.Correlation.DeployEnv,
+	}
+	if c.grpcURL != nil {
+		return c.emitEventGRPC(ctx, ev, eventData, additionalMeta)
+	}
+
 	u := *c.baseURL
 	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/tenants/" + url.PathEscape(c.tenant) + "/events"
 
 	reqBody := map[string]any{
-		"key": ev.Key,
-		"data": map[string]any{
-			"event_id":    ev.EventID,
-			"source":      ev.Source,
-			"fingerprint": ev.Fingerprint,
-			"trigger":     ev.Trigger,
-			"occurred_at": ev.OccurredAt.UTC().Format(time.RFC3339Nano),
-			"correlation": ev.Correlation,
-			"payload":     ev.Payload,
-		},
-		"additionalMetadata": map[string]string{
-			"correlation_id": ev.Correlation.CorrelationID,
-			"source":         string(ev.Source),
-			"fingerprint":    ev.Fingerprint,
-			"event_id":       ev.EventID,
-			"deploy_env":     ev.Correlation.DeployEnv,
-		},
+		"key":                ev.Key,
+		"data":               eventData,
+		"additionalMetadata": additionalMeta,
 	}
 	respMap, err := c.postJSON(ctx, u.String(), reqBody)
 	if err != nil {
@@ -266,8 +306,172 @@ func (c *HTTPHatchetClient) EmitEvent(ctx context.Context, ev HatchetEvent) (Emi
 	}, nil
 }
 
-// SubmitWorkstream triggers a Hatchet workflow run with stamped lineage and
-// correlation metadata.
+// emitEventGRPC sends a Hatchet v1 EventsService.Push RPC over HTTP/2 gRPC
+// without external dependencies.
+func (c *HTTPHatchetClient) emitEventGRPC(
+	ctx context.Context,
+	ev HatchetEvent,
+	eventData map[string]any,
+	additionalMeta map[string]string,
+) (EmitResult, error) {
+	payloadJSON, err := json.Marshal(eventData)
+	if err != nil {
+		return EmitResult{}, fmt.Errorf("marshal hatchet event payload: %w", err)
+	}
+	metaJSON, err := json.Marshal(additionalMeta)
+	if err != nil {
+		return EmitResult{}, fmt.Errorf("marshal hatchet event metadata: %w", err)
+	}
+	ts := ev.OccurredAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	msg := encodePushEventRequest(ev.Key, string(payloadJSON), ts.UTC(), string(metaJSON))
+	if len(msg) > 0x7fffffff {
+		return EmitResult{}, fmt.Errorf("hatchet grpc payload too large (%d bytes)", len(msg))
+	}
+	frame := make([]byte, 5+len(msg))
+	frame[0] = 0                                             // uncompressed
+	binary.BigEndian.PutUint32(frame[1:5], uint32(len(msg))) // #nosec G115 -- length bounded above
+	copy(frame[5:], msg)
+
+	u := *c.grpcURL
+	u.Path = strings.TrimRight(c.grpcURL.Path, "/") + "/EventsService/Push"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(frame))
+	if err != nil {
+		return EmitResult{}, fmt.Errorf("build hatchet grpc request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+
+	resp, err := c.grpcClient.Do(req)
+	if err != nil {
+		return EmitResult{}, errors.New(c.redactor.scrub(fmt.Sprintf("hatchet grpc request failed: %v", err)))
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return EmitResult{}, errors.New(c.redactor.scrub(fmt.Sprintf("read hatchet grpc response: %v", err)))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return EmitResult{}, fmt.Errorf("hatchet gRPC HTTP %d: %s", resp.StatusCode, strings.TrimSpace(c.redactor.scrub(string(body))))
+	}
+	grpcStatus := resp.Trailer.Get("Grpc-Status")
+	if grpcStatus == "" {
+		grpcStatus = resp.Header.Get("Grpc-Status")
+	}
+	if grpcStatus != "" && grpcStatus != "0" {
+		grpcMsg := resp.Trailer.Get("Grpc-Message")
+		if grpcMsg == "" {
+			grpcMsg = resp.Header.Get("Grpc-Message")
+		}
+		if decoded, decErr := url.PathUnescape(grpcMsg); decErr == nil && decoded != "" {
+			grpcMsg = decoded
+		}
+		return EmitResult{}, fmt.Errorf("hatchet EventsService.Push gRPC status %s: %s", grpcStatus, c.redactor.scrub(grpcMsg))
+	}
+	eventID := decodeEventIDFromGRPCFrame(body)
+	if eventID == "" {
+		eventID = ev.EventID
+	}
+	return EmitResult{
+		HatchetEventID: eventID,
+		Accepted:       true,
+	}, nil
+}
+
+func appendProtoVarint(b []byte, v uint64) []byte {
+	return binary.AppendUvarint(b, v)
+}
+
+func appendProtoBytes(b []byte, fieldNum uint64, data []byte) []byte {
+	b = appendProtoVarint(b, (fieldNum<<3)|2)
+	b = appendProtoVarint(b, uint64(len(data)))
+	return append(b, data...)
+}
+
+func encodePushEventRequest(key, payload string, ts time.Time, additionalMeta string) []byte {
+	var b []byte
+	if key != "" {
+		b = appendProtoBytes(b, 1, []byte(key))
+	}
+	if payload != "" {
+		b = appendProtoBytes(b, 2, []byte(payload))
+	}
+	var tsBuf []byte
+	if sec := ts.Unix(); sec > 0 {
+		tsBuf = appendProtoVarint(tsBuf, 1<<3)
+		tsBuf = appendProtoVarint(tsBuf, uint64(sec))
+	}
+	if nanos := ts.Nanosecond(); nanos > 0 {
+		tsBuf = appendProtoVarint(tsBuf, 2<<3)
+		tsBuf = appendProtoVarint(tsBuf, uint64(nanos))
+	}
+	if len(tsBuf) > 0 {
+		b = appendProtoBytes(b, 3, tsBuf)
+	}
+	if additionalMeta != "" {
+		b = appendProtoBytes(b, 4, []byte(additionalMeta))
+	}
+	return b
+}
+
+func decodeEventIDFromGRPCFrame(frame []byte) string {
+	if len(frame) < 5 || frame[0] != 0 {
+		return ""
+	}
+	msgLen := int(binary.BigEndian.Uint32(frame[1:5]))
+	if msgLen <= 0 || len(frame) < 5+msgLen {
+		return ""
+	}
+	msg := frame[5 : 5+msgLen]
+	for len(msg) > 0 {
+		tag, n := binary.Uvarint(msg)
+		if n <= 0 {
+			return ""
+		}
+		msg = msg[n:]
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+		switch wireType {
+		case 0:
+			_, m := binary.Uvarint(msg)
+			if m <= 0 {
+				return ""
+			}
+			msg = msg[m:]
+		case 2:
+			l, m := binary.Uvarint(msg)
+			if m <= 0 || l > uint64(len(msg[m:])) {
+				return ""
+			}
+			nBytes := int(l) // #nosec G115 -- bounded by len(msg[m:])
+			val := msg[m : m+nBytes]
+			msg = msg[m+nBytes:]
+			if fieldNum == 2 { // Event.event_id
+				return string(val)
+			}
+		case 1:
+			if len(msg) < 8 {
+				return ""
+			}
+			msg = msg[8:]
+		case 5:
+			if len(msg) < 4 {
+				return ""
+			}
+			msg = msg[4:]
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// SubmitWorkstream triggers a Hatchet v1 workflow run with stamped lineage and
+// correlation metadata via POST /api/v1/stable/tenants/{tenant}/workflow-runs/trigger.
 func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorkstreamSubmission) (SpawnReceipt, error) {
 	if c == nil {
 		return SpawnReceipt{}, errors.New("hatchet client is nil")
@@ -280,9 +484,10 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 		wf = "engineering"
 	}
 	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/tenants/" + url.PathEscape(c.tenant) + "/workflows/" + url.PathEscape(wf) + "/trigger"
+	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + "/workflow-runs/trigger"
 
 	reqBody := map[string]any{
+		"workflowName": wf,
 		"input": map[string]any{
 			"workstream_id":        sub.WorkstreamID,
 			"parent_workstream_id": sub.ParentWorkstreamID,
@@ -308,7 +513,7 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 	if err != nil {
 		return SpawnReceipt{}, err
 	}
-	runID := firstStringField(respMap, "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
+	runID := firstStringField(respMap, "run.metadata.id", "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
 	return SpawnReceipt{
 		WorkstreamID:  sub.WorkstreamID,
 		WorkflowRunID: runID,

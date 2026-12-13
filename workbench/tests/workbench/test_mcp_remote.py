@@ -78,8 +78,8 @@ class FakeHatchetServer:
                 return httpx.Response(401, json={"error": "unauthorized"})
 
             path = request.url.path
-            # POST /api/v1/tenants/{tenant}/workflows/{wf}/trigger
-            if request.method == "POST" and path.endswith("/trigger") and "/workflows/" in path:
+            # POST /api/v1/stable/tenants/{tenant}/workflow-runs/trigger
+            if request.method == "POST" and path.endswith("/workflow-runs/trigger") and "/stable/tenants/" in path:
                 if self.fail_trigger_status is not None:
                     return httpx.Response(self.fail_trigger_status, text=self.fail_trigger_body)
                 body = json.loads(request.content.decode("utf-8"))
@@ -101,12 +101,21 @@ class FakeHatchetServer:
                     else "worker-gvisor-01",
                     "session_id": f"sess-{self._seq:04d}",
                 }
-                return httpx.Response(200, json={"metadata": {"id": run_id}, "status": "QUEUED"})
+                return httpx.Response(200, json={"run": {"metadata": {"id": run_id}, "status": "QUEUED"}})
 
-            # POST /api/v1/tenants/{tenant}/workflow-runs/cancel
-            if request.method == "POST" and path.endswith("/workflow-runs/cancel"):
+            # POST /api/v1/stable/tenants/{tenant}/tasks/cancel
+            if request.method == "POST" and path.endswith("/tasks/cancel") and "/stable/tenants/" in path:
                 if self.single_cancel_only:
-                    return httpx.Response(405, json={"error": "use single cancel"})
+                    return httpx.Response(405, json={"error": "use legacy cancel"})
+                body = json.loads(request.content.decode("utf-8"))
+                self.cancel_calls.append({"path": path, "headers": dict(request.headers), "body": body})
+                for rid in body.get("externalIds") or []:
+                    if rid in self.runs:
+                        self.runs[rid]["status"] = "CANCELLED"
+                return httpx.Response(200, json={"ids": body.get("externalIds") or []})
+
+            # Legacy fallback: POST /api/v1/tenants/{tenant}/workflow-runs/cancel
+            if request.method == "POST" and path.endswith("/workflow-runs/cancel"):
                 body = json.loads(request.content.decode("utf-8"))
                 self.cancel_calls.append({"path": path, "headers": dict(request.headers), "body": body})
                 for rid in body.get("workflowRunIds") or []:
@@ -114,25 +123,16 @@ class FakeHatchetServer:
                         self.runs[rid]["status"] = "CANCELLED"
                 return httpx.Response(200, json={"cancelled": True})
 
-            # POST /api/v1/tenants/{tenant}/workflow-runs/{run_id}/cancel
-            if request.method == "POST" and "/workflow-runs/" in path and path.endswith("/cancel"):
-                run_id = path.split("/workflow-runs/")[1].removesuffix("/cancel")
-                body = json.loads(request.content.decode("utf-8") or "{}")
-                self.cancel_calls.append(
-                    {"path": path, "headers": dict(request.headers), "body": body, "run_id": run_id}
-                )
-                if run_id in self.runs:
-                    self.runs[run_id]["status"] = "CANCELLED"
-                return httpx.Response(200, json={"cancelled": True, "workflowRunId": run_id})
-
-            # GET /api/v1/tenants/{tenant}/workflow-runs/{run_id}
+            # GET /api/v1/stable/workflow-runs/{run_id}
             if request.method == "GET" and "/workflow-runs/" in path:
                 run_id = path.split("/workflow-runs/")[1]
                 self.status_calls.append({"path": path, "headers": dict(request.headers), "run_id": run_id})
                 run = self.runs.get(run_id)
                 if run is None:
                     return httpx.Response(404, json={"error": "not found"})
-                return httpx.Response(200, json=run)
+                payload = dict(run)
+                payload["run"] = {"metadata": {"id": run_id}, "status": run.get("status", "RUNNING")}
+                return httpx.Response(200, json=payload)
 
             return httpx.Response(404, json={"error": f"unhandled {request.method} {path}"})
 

@@ -1272,8 +1272,9 @@ class HatchetClient:
     ) -> dict[str, Any]:
         tenant = _validate_tenant(self.tenant)
         wf = workflow_name.strip() or "engineering"
-        url = f"{self.base_url}/api/v1/tenants/{quote(tenant, safe='')}/workflows/{quote(wf, safe='')}/trigger"
+        url = f"{self.base_url}/api/v1/stable/tenants/{quote(tenant, safe='')}/workflow-runs/trigger"
         payload = {
+            "workflowName": wf,
             "input": workflow_input,
             "additionalMetadata": additional_metadata,
             "desiredWorkerLabels": desired_worker_labels,
@@ -1299,8 +1300,8 @@ class HatchetClient:
             body = {}
         if not isinstance(body, dict):
             body = {}
-        run_id = _first_string_field(body, "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
-        raw_status = _first_string_field(body, "status", "state") or "QUEUED"
+        run_id = _first_string_field(body, "run.metadata.id", "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
+        raw_status = _first_string_field(body, "run.status", "status", "state") or "QUEUED"
         return {
             "workflow_run_id": run_id,
             "workflow_name": wf,
@@ -1316,11 +1317,11 @@ class HatchetClient:
         trace: TraceContext,
         workstream_id: str,
     ) -> dict[str, Any]:
-        tenant = _validate_tenant(self.tenant)
+        _validate_tenant(self.tenant)
         run_id = workflow_run_id.strip()
         if not run_id:
             raise RemoteTaskError(400, "missing_workflow_run_id", "workflow_run_id is empty")
-        url = f"{self.base_url}/api/v1/tenants/{quote(tenant, safe='')}/workflow-runs/{quote(run_id, safe='')}"
+        url = f"{self.base_url}/api/v1/stable/workflow-runs/{quote(run_id, safe='')}"
         try:
             resp = await self._client().get(url, headers=self._headers(trace, workstream_id))
         except httpx.HTTPError as exc:
@@ -1344,7 +1345,7 @@ class HatchetClient:
             body = {}
         if not isinstance(body, dict):
             body = {}
-        raw_status = _first_string_field(body, "status", "state", "run.status") or "RUNNING"
+        raw_status = _first_string_field(body, "run.status", "status", "state") or "RUNNING"
         return {
             "workflow_run_id": run_id,
             "hatchet_status": raw_status,
@@ -1372,18 +1373,15 @@ class HatchetClient:
         if not run_id:
             raise RemoteTaskError(400, "missing_workflow_run_id", "workflow_run_id is empty")
         headers = self._headers(trace, workstream_id)
-        batch_url = f"{self.base_url}/api/v1/tenants/{quote(tenant, safe='')}/workflow-runs/cancel"
-        payload: dict[str, Any] = {"workflowRunIds": [run_id]}
+        batch_url = f"{self.base_url}/api/v1/stable/tenants/{quote(tenant, safe='')}/tasks/cancel"
+        payload: dict[str, Any] = {"externalIds": [run_id]}
         if reason:
             payload["reason"] = reason
         try:
             resp = await self._client().post(batch_url, json=payload, headers=headers)
             if resp.status_code in (404, 405):
-                single_url = (
-                    f"{self.base_url}/api/v1/tenants/{quote(tenant, safe='')}"
-                    f"/workflow-runs/{quote(run_id, safe='')}/cancel"
-                )
-                resp = await self._client().post(single_url, json={"reason": reason} if reason else {}, headers=headers)
+                legacy_url = f"{self.base_url}/api/v1/tenants/{quote(tenant, safe='')}/workflow-runs/cancel"
+                resp = await self._client().post(legacy_url, json={"workflowRunIds": [run_id]}, headers=headers)
         except httpx.HTTPError as exc:
             raise RemoteTaskError(
                 502,
