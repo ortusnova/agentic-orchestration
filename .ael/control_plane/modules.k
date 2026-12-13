@@ -74,6 +74,9 @@ ext.Module("api_http") {
     preserves = [ref.invariant("rbac_approvals_authoritative")]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
+        ael.Use(ref.component("api_store")) { purpose = "Persist and query stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, and PlanSync runs." }
+        ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
+        ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config from canonical workclasses.json." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals via Authentik forward-auth headers, OIDC PKCE/JWKS, and RFC 8628 Device Flow." }
     ]
     forbids = [
