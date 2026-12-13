@@ -84,8 +84,12 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs := flag.NewFlagSet("cp-egress", flag.ContinueOnError)
 	listen := fs.String("listen", ":7691", "where the gate listens, on the internal network")
 	var cfg egress.Config
-	fs.StringVar(&cfg.Sortie, "sortie", "http://sortie:7680", "Sortie's base URL")
-	fs.StringVar(&cfg.ControlTokenFile, "control-token-file", "/run/secrets/sortie-control-token", "Sortie's control token")
+	var controlPlaneFlag string
+	var sortieFlag string
+	fs.StringVar(&controlPlaneFlag, "control-plane", "", "control-plane base URL for token introspection and forge token hydration (env: CP_CONTROL_PLANE_URL)")
+	fs.StringVar(&sortieFlag, "sortie", "", "deprecated alias for -control-plane (default http://sortie:7680 when neither flag nor env is set)")
+	fs.StringVar(&cfg.ControlTokenFile, "control-token-file", firstNonEmptyStr(os.Getenv("CP_CONTROL_TOKEN_FILE"), os.Getenv("CONTROL_TOKEN_FILE"), "/run/secrets/sortie-control-token"), "path to the control bearer token file")
+	fs.DurationVar(&cfg.ForgeHydrateTTL, "forge-hydrate-ttl", 0, "local cache TTL for on-demand hydrated ForgeTokens (default 5m)")
 	fs.StringVar(&cfg.IdentityHeader, "identity-header", egress.DefaultIdentityHeader, "the header Pomerium names the worker in")
 	fs.StringVar(&cfg.Nono, "nono", "nono:7690", "nono's proxy, host:port")
 	fs.StringVar(&cfg.NonoPassFile, "nono-pass-file", "/run/secrets/nono-pass", "the credential nono's proxy takes")
@@ -190,6 +194,22 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.StringVar(&wsMCPAllowedFlows, "workstream-mcp-allowed-flows", "", "optional comma-separated job-token flows admitted for workstream MCP (default mcp,egress)")
 	if err := fs.Parse(args); err != nil {
 		return "", egress.Config{}, err
+	}
+	if cp := strings.TrimSpace(controlPlaneFlag); cp != "" {
+		if so := strings.TrimSpace(sortieFlag); so != "" && cp != so {
+			return "", egress.Config{}, fmt.Errorf("-control-plane (%q) and deprecated -sortie (%q) disagree: pass only -control-plane", cp, so)
+		}
+		cfg.ControlPlane = cp
+	} else if so := strings.TrimSpace(sortieFlag); so != "" {
+		cfg.ControlPlane = so
+		cfg.Sortie = so
+	} else {
+		resolvedCP := firstNonEmptyStr(os.Getenv("CP_CONTROL_PLANE_URL"), os.Getenv("CONTROL_PLANE_URL"), "http://sortie:7680")
+		cfg.ControlPlane = resolvedCP
+		cfg.Sortie = resolvedCP
+	}
+	if cfg.ForgeHydrateTTL < 0 {
+		return "", egress.Config{}, fmt.Errorf("-forge-hydrate-ttl=%s: want non-negative duration", cfg.ForgeHydrateTTL)
 	}
 	allowSess, err := resolveBoolOptIn(allowSessionTokens, "CP_ALLOW_SESSION_TOKENS")
 	if err != nil {

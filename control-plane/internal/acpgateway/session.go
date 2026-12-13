@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
 )
 
 const (
@@ -226,11 +226,11 @@ type acpBridgeSession struct {
 	activeModel string
 
 	usageMu         sync.Mutex
-	turnUsage       egress.UsageTokens
+	turnUsage       billing.UsageTokens
 	turnHasExplicit bool
 	turnPromptBytes int64
 	turnOutputBytes int64
-	sessUsage       egress.UsageTokens
+	sessUsage       billing.UsageTokens
 	sessCostUSD     *float64
 	sessEstimated   bool
 	lastQuotaSnap   *SubscriptionQuotaStatus
@@ -1266,7 +1266,7 @@ func (s *acpBridgeSession) handlePrompt(ctx context.Context, msg rpcEnvelope, li
 		promptBytes += int64(len(blk.Text))
 	}
 	s.usageMu.Lock()
-	s.turnUsage = egress.UsageTokens{}
+	s.turnUsage = billing.UsageTokens{}
 	s.turnHasExplicit = false
 	s.turnPromptBytes = promptBytes
 	s.turnOutputBytes = 0
@@ -1387,10 +1387,10 @@ func (s *acpBridgeSession) recordCompletedTurn() {
 	turnUsage := s.turnUsage
 	estimated := false
 	if !s.turnHasExplicit && (s.turnPromptBytes > 0 || s.turnOutputBytes > 0) {
-		turnUsage = egress.EstimateTokensFromLengths(s.turnPromptBytes, s.turnOutputBytes)
+		turnUsage = billing.EstimateTokensFromLengths(s.turnPromptBytes, s.turnOutputBytes)
 		estimated = true
 	}
-	s.turnUsage = egress.UsageTokens{}
+	s.turnUsage = billing.UsageTokens{}
 	s.turnHasExplicit = false
 	s.turnPromptBytes = 0
 	s.turnOutputBytes = 0
@@ -1453,12 +1453,12 @@ type acpUsageFields struct {
 	CacheWriteTokensCamel     int64 `json:"cacheWriteTokens"`
 }
 
-func (f acpUsageFields) toUsageTokens() (egress.UsageTokens, bool) {
+func (f acpUsageFields) toUsageTokens() (billing.UsageTokens, bool) {
 	inTok := max(f.InputTokens, f.InputTokensCamel, f.PromptTokens, f.PromptTokensCamel)
 	outTok := max(f.OutputTokens, f.OutputTokensCamel, f.CompletionTokens, f.CompletionTokensCamel)
 	cacheRead := max(f.CacheReadInputTokens, f.CacheReadInputTokensCamel, f.CacheReadTokens, f.CacheReadTokensCamel, f.CachedTokens, f.CachedTokensCamel)
 	cacheWrite := max(f.CacheCreationInputTokens, f.CacheCreationCamel, f.CacheWriteTokens, f.CacheWriteTokensCamel)
-	u := egress.UsageTokens{
+	u := billing.UsageTokens{
 		InputTokens:      max(inTok, 0),
 		OutputTokens:     max(outTok, 0),
 		CacheReadTokens:  max(cacheRead, 0),
@@ -1469,9 +1469,9 @@ func (f acpUsageFields) toUsageTokens() (egress.UsageTokens, bool) {
 
 // extractUpdateUsage extracts numeric token counters from a session/update JSON
 // payload without retaining any prompt, completion, or credential strings.
-func extractUpdateUsage(raw json.RawMessage) (egress.UsageTokens, bool) {
+func extractUpdateUsage(raw json.RawMessage) (billing.UsageTokens, bool) {
 	if len(raw) == 0 {
-		return egress.UsageTokens{}, false
+		return billing.UsageTokens{}, false
 	}
 	var env struct {
 		acpUsageFields
@@ -1483,7 +1483,7 @@ func extractUpdateUsage(raw json.RawMessage) (egress.UsageTokens, bool) {
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return egress.UsageTokens{}, false
+		return billing.UsageTokens{}, false
 	}
 	for _, candidate := range []*acpUsageFields{env.Usage, env.TokenUsage} {
 		if candidate != nil {
