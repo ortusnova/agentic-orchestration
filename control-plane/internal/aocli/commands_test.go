@@ -267,6 +267,31 @@ func TestApproveAndRejectGatesAndRBACStories(t *testing.T) {
 	}
 }
 
+type notifyWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	trigger string
+	once    sync.Once
+	ch      chan struct{}
+}
+
+func (n *notifyWriter) Write(p []byte) (int, error) {
+	n.mu.Lock()
+	written, err := n.buf.Write(p)
+	matched := strings.Contains(n.buf.String(), n.trigger)
+	n.mu.Unlock()
+	if matched {
+		n.once.Do(func() { close(n.ch) })
+	}
+	return written, err
+}
+
+func (n *notifyWriter) String() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.buf.String()
+}
+
 func TestAttachWorkstreamAndSessionSSEAndCommands(t *testing.T) {
 	var mu sync.Mutex
 	var commands []map[string]any
@@ -284,6 +309,14 @@ func TestAttachWorkstreamAndSessionSSEAndCommands(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "id: 1\nevent: run\ndata: {\"session_id\":\"s-1\",\"stage\":\"working\"}\n\n")
 			_, _ = io.WriteString(w, "id: 2\nevent: ended\ndata: {\"workstream_id\":\"ws-1\"}\n\n")
+		case "/api/ao/workstreams/ws-live/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, "id: 1\nevent: run\ndata: {\"session_id\":\"s-live\",\"stage\":\"streaming\"}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -292,16 +325,36 @@ func TestAttachWorkstreamAndSessionSSEAndCommands(t *testing.T) {
 
 	env := map[string]string{"AO_URL": srv.URL}
 
-	// Interactive attach with explicit stdin steer command + SSE stream
+	// Interactive attach with explicit stdin steer command + SSE stream to ended.
 	code, out, errOut := runCLI(t, []string{"attach", "ws-1"}, env, &Options{
-		Stdin:         strings.NewReader("focus on tests\n/detach\n"),
+		Stdin:         strings.NewReader("focus on tests\n"),
 		ExplicitStdin: true,
 	})
 	if code != ExitOK || !strings.Contains(out, "[run] session=s-1 stage=working") {
 		t.Fatalf("attach failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// Session attach via --session flag + --steer --no-follow
+	// Interactive /detach cancels a live SSE stream cleanly after output is observed.
+	nw := &notifyWriter{trigger: "[run] session=s-live stage=streaming", ch: make(chan struct{})}
+	pr, pw := io.Pipe()
+	go func() {
+		<-nw.ch
+		_, _ = io.WriteString(pw, "/detach\n")
+		_ = pw.Close()
+	}()
+	var detachErr bytes.Buffer
+	code = Run(context.Background(), []string{"attach", "ws-live"}, Options{
+		Env:           func(k string) string { return env[k] },
+		Stdin:         pr,
+		ExplicitStdin: true,
+		Stdout:        nw,
+		Stderr:        &detachErr,
+	})
+	if code != ExitOK || !strings.Contains(nw.String(), "[run] session=s-live stage=streaming") {
+		t.Fatalf("attach /detach failed: code=%d out=%q err=%q", code, nw.String(), detachErr.String())
+	}
+
+	// Session attach via --session flag + --steer --no-follow.
 	code, out, errOut = runCLI(t, []string{"attach", "--session", "sess-1", "--steer", "hello", "--no-follow"}, env, nil)
 	if code != ExitOK || !strings.Contains(out, "Sent steer to sess-1") {
 		t.Fatalf("attach --session failed: code=%d out=%q err=%q", code, out, errOut)
@@ -309,8 +362,8 @@ func TestAttachWorkstreamAndSessionSSEAndCommands(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(commands) < 1 {
-		t.Fatalf("expected recorded commands, got none")
+	if len(commands) < 2 {
+		t.Fatalf("expected at least 2 recorded commands, got %d", len(commands))
 	}
 }
 
