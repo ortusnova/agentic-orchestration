@@ -120,6 +120,26 @@ ext.Module("bundle_store") {
     ]
 }
 
+ext.Module("files_policy") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Files Policy, Session Profiles & Capability Grants"
+    statement = "Fail-closed files-policy.json loader, workclasses.json x IdP group session profile resolver, workspace binding validator (files://, git://, scratch://), and HMAC-SHA256 WebDAV capability grant minter/verifier (mounted in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    preserves = [ref.invariant("workclass_fail_closed")]
+    uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Enforce workclasses.json protected_paths and repository scope boundaries." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Files policy stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Files policy stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Files policy never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Files policy never imports external chat adapters." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Files policy stays decoupled from bundle storage internals." }
+    ]
+}
+
 ext.Module("story_dispatcher") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -272,6 +292,10 @@ impl.Bind(ref.component("attempt_tokens")) {
 
 impl.Bind(ref.component("bundle_store")) {
     owns = [impl.glob("control-plane/internal/bundles/**")]
+}
+
+impl.Bind(ref.component("files_policy")) {
+    owns = [impl.glob("control-plane/internal/filespolicy/**")]
 }
 
 impl.Bind(ref.component("story_dispatcher")) {

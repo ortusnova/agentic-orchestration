@@ -23,14 +23,15 @@ import (
 
 // Route paths exposed by acp-gateway.
 const (
-	PathHealthz         = "/healthz"
-	PathACPStatus       = "/v1/acp/status"
-	PathACPBreakerReset = "/v1/acp/breaker/reset"
-	PathACPSession      = "/v1/acp/session"
-	PathProviders       = "/v1/providers"
-	PathACPCatalog      = "/v1/acp/catalog"
-	PathSandboxTunnel   = "/v1/sandbox/tunnel"
-	PathSandboxRegister = "/v1/sandbox/register"
+	PathHealthz             = "/healthz"
+	PathACPStatus           = "/v1/acp/status"
+	PathACPBreakerReset     = "/v1/acp/breaker/reset"
+	PathACPSession          = "/v1/acp/session"
+	PathProviders           = "/v1/providers"
+	PathACPCatalog          = "/v1/acp/catalog"
+	PathAuthProvidersPrefix = "/v1/auth/providers/"
+	PathSandboxTunnel       = "/v1/sandbox/tunnel"
+	PathSandboxRegister     = "/v1/sandbox/register"
 )
 
 // Config configures a [Gateway] instance.
@@ -101,6 +102,13 @@ type Config struct {
 	// (users/<uid>/<provider> -> pod-local emptyDir) and CAS write-back.
 	// When unset, policy.OpenBao from acp-gateway.json is used if configured.
 	OpenBao OpenBaoConfig
+	// Custodian optionally overrides the per-user provider secret custodian
+	// serving POST /v1/auth/providers/{provider}/{connect,revoke}. When nil,
+	// the configured OpenBaoCredentialStore is used.
+	Custodian ProviderSecretCustodian
+	// RequireStatusAuth enforces control bearer authentication on
+	// GET /v1/acp/status (fail-closed 401 when missing or invalid).
+	RequireStatusAuth bool
 	// CredentialBaseDir overrides the pod-local emptyDir base directory for
 	// OpenBao credential hydration.
 	CredentialBaseDir string
@@ -122,33 +130,35 @@ type UsageSnapshot struct {
 
 // Gateway is the centralized control-plane ACP gateway HTTP service.
 type Gateway struct {
-	policy           *PolicyStore
-	drivers          *DriverRegistry
-	proxy            *ConnectProxy
-	sandboxes        *SandboxRegistry
-	breaker          *CircuitBreaker
-	scopedBreakers   *ScopedBreakerRegistry
-	acpSubPool       *ACPSubPool
-	openBaoMu        sync.RWMutex
-	openBao          *OpenBaoCredentialStore
-	egressURL        string
-	egressToken      string
-	egressHTTPClient *http.Client
-	credBaseDir      string
-	otlp             *otlpExporter
-	introspector     *SortieIntrospector
-	pricing          *billing.PricingConfig
-	estimator        *QuotaEstimator
-	usageMu          sync.Mutex
-	jobUsage         map[string]*billing.SubjectUsage
-	wsUsage          map[string]*billing.SubjectUsage
-	billingModes     map[BillingMode]*BillingModeUsageSummary
-	billingModeJobs  map[BillingMode]map[string]struct{}
-	controlDigest    [sha256.Size]byte
-	identityHeader   string
-	workBaseDir      string
-	now              func() time.Time
-	log              *slog.Logger
+	policy            *PolicyStore
+	drivers           *DriverRegistry
+	proxy             *ConnectProxy
+	sandboxes         *SandboxRegistry
+	breaker           *CircuitBreaker
+	scopedBreakers    *ScopedBreakerRegistry
+	acpSubPool        *ACPSubPool
+	openBaoMu         sync.RWMutex
+	openBao           *OpenBaoCredentialStore
+	custodian         ProviderSecretCustodian
+	requireStatusAuth bool
+	egressURL         string
+	egressToken       string
+	egressHTTPClient  *http.Client
+	credBaseDir       string
+	otlp              *otlpExporter
+	introspector      *SortieIntrospector
+	pricing           *billing.PricingConfig
+	estimator         *QuotaEstimator
+	usageMu           sync.Mutex
+	jobUsage          map[string]*billing.SubjectUsage
+	wsUsage           map[string]*billing.SubjectUsage
+	billingModes      map[BillingMode]*BillingModeUsageSummary
+	billingModeJobs   map[BillingMode]map[string]struct{}
+	controlDigest     [sha256.Size]byte
+	identityHeader    string
+	workBaseDir       string
+	now               func() time.Time
+	log               *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -274,33 +284,40 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		return nil, err
 	}
 
+	custodian := cfg.Custodian
+	if custodian == nil && openBaoStore != nil {
+		custodian = openBaoStore
+	}
+
 	g := &Gateway{
-		policy:           store,
-		drivers:          drivers,
-		proxy:            proxy,
-		sandboxes:        NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
-		breaker:          NewCircuitBreaker(nowFn),
-		scopedBreakers:   NewScopedBreakerRegistry(nowFn),
-		openBao:          openBaoStore,
-		egressURL:        strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
-		egressToken:      egressToken,
-		egressHTTPClient: cfg.EgressHTTPClient,
-		credBaseDir:      strings.TrimSpace(cfg.CredentialBaseDir),
-		otlp:             newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
-		introspector:     introspector,
-		pricing:          pricing,
-		estimator:        estimator,
-		jobUsage:         map[string]*billing.SubjectUsage{},
-		wsUsage:          map[string]*billing.SubjectUsage{},
-		billingModes:     map[BillingMode]*BillingModeUsageSummary{},
-		billingModeJobs:  map[BillingMode]map[string]struct{}{},
-		controlDigest:    sha256.Sum256([]byte(controlToken)),
-		identityHeader:   cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
-		workBaseDir:      workBase,
-		now:              nowFn,
-		log:              log,
-		baseCtx:          baseCtx,
-		baseCancel:       baseCancel,
+		policy:            store,
+		drivers:           drivers,
+		proxy:             proxy,
+		sandboxes:         NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
+		breaker:           NewCircuitBreaker(nowFn),
+		scopedBreakers:    NewScopedBreakerRegistry(nowFn),
+		openBao:           openBaoStore,
+		custodian:         custodian,
+		requireStatusAuth: cfg.RequireStatusAuth,
+		egressURL:         strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
+		egressToken:       egressToken,
+		egressHTTPClient:  cfg.EgressHTTPClient,
+		credBaseDir:       strings.TrimSpace(cfg.CredentialBaseDir),
+		otlp:              newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
+		introspector:      introspector,
+		pricing:           pricing,
+		estimator:         estimator,
+		jobUsage:          map[string]*billing.SubjectUsage{},
+		wsUsage:           map[string]*billing.SubjectUsage{},
+		billingModes:      map[BillingMode]*BillingModeUsageSummary{},
+		billingModeJobs:   map[BillingMode]map[string]struct{}{},
+		controlDigest:     sha256.Sum256([]byte(controlToken)),
+		identityHeader:    cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
+		workBaseDir:       workBase,
+		now:               nowFn,
+		log:               log,
+		baseCtx:           baseCtx,
+		baseCancel:        baseCancel,
 	}
 	g.acpSubPool = NewACPSubPool(baseCtx, workBase, g.openBaoStore, nowFn, log)
 	return g, nil
@@ -308,7 +325,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 
 // ReadSecret reads and trims a secret file, failing closed on empty files.
 func ReadSecret(path string) (string, error) {
-	b, err := os.ReadFile(path) // #nosec G304 -- trusted operator secret path
+	b, err := os.ReadFile(path) // #nosec G304,G703 -- trusted operator secret path
 	if err != nil {
 		return "", err
 	}
@@ -406,6 +423,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathSandboxRegister:
 		g.serveSandboxRegister(w, r)
 	default:
+		if strings.HasPrefix(r.URL.Path, PathAuthProvidersPrefix) {
+			g.serveAuthProvider(w, r)
+			return
+		}
 		http.NotFound(w, r)
 	}
 }
@@ -600,6 +621,13 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", http.MethodGet)
 		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
 		return
+	}
+	if g.requireStatusAuth || strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		if !matchesTokenDigest(r, g.controlDigest) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 	}
 	pol := g.policy.Current()
 	usage := g.UsageSnapshot()
