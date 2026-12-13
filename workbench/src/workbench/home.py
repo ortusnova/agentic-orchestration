@@ -644,10 +644,13 @@ def timeline(milestones: list[dict[str, Any]], goal: str | None, items: list[dic
         stories = m["stories"]
         nb_count = len(m.get("needs_breakdown") or [])
         story_total = (sum(estimates[s] for s in stories) if use_estimates else len(stories)) + nb_count
+        tasks = len(m["tasks"])
+        total_work = story_total + tasks
+        if m.get("done") or m.get("declared_done"):
+            return total_work, total_work
         story_done = (sum(estimates[s] for s in stories if s in done_keys) if use_estimates
                       else m["progress"]["stories"]["done"])
-        tasks = len(m["tasks"])
-        return story_total + tasks, story_done + sum(1 for t in m["tasks"] if t["done"])
+        return total_work, story_done + sum(1 for t in m["tasks"] if t["done"])
 
     sizes = [work(m) for m in milestones]
     total = sum(s for s, _ in sizes) or 1
@@ -876,7 +879,8 @@ def build_home(*, graph: dict[str, Any] | None, nodes: list[dict[str, Any]], fie
             }
         milestones.append({
             "id": m["id"], "title": m["title"], "short": _short(m), "goal": m["id"] == out["goal"],
-            "next": m["id"] == out["next"], "done": is_done, "implicit": m["implicit"],
+            "next": m["id"] == out["next"], "done": is_done, "declared_done": bool(m.get("declared_done")),
+            "implicit": m["implicit"],
             "depends_on": m["depends_on"], "gate": m.get("gate"), "changes": m["changes"],
             "waits_on": m["waits_on"],
             "needs_breakdown": nb_changes,

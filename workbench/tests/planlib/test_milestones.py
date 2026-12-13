@@ -413,3 +413,52 @@ def test_unattached_active_changes_exclude_archive(store):
     # Even if a caller passes "archive" or "archive/foo" explicitly, it is excluded.
     assert ms.unattached_changes(r.milestones, ["attached", "archive", "archive/2026-12-01-old-work"]) == []
 
+
+def test_delivered_change_satisfies_agent_tasks_but_keeps_person_tasks_explicit(store):
+    store.plan([("shipped", []), ("partial", []), ("unbroken", [])])
+    store.change("shipped", breakdown(deliverable("s1"), deliverable("s2")))
+    store.change("partial", breakdown(deliverable("p1"), deliverable("p2")))
+    store.change("unbroken")
+    store.tasks(
+        "shipped",
+        "- [ ] 1.1 Unticked agent step\n"
+        "- [ ] 1.2 Another agent step\n"
+        "- [ ] 1.3 Attended verify [operator]\n"
+        "- [ ] 1.4 Metal proof [metal]\n",
+    )
+    store.tasks("partial", "- [ ] 1.1 Still open agent step\n")
+    store.tasks("unbroken", "- [ ] 1.1 Needs breakdown agent step\n")
+    store.milestones([
+        milestone("m1", [{"change": "shipped"}]),
+        milestone("m2", [{"change": "partial"}, {"change": "unbroken"}], ["m1"]),
+    ])
+
+    r = check(store)
+    assert r.errors == []
+    # Keep snapshot of original tasks to ensure progress() never mutates them.
+    orig_shipped_done = [t["done"] for t in r.tasks["shipped"]]
+
+    out = ms.progress(
+        r.milestones,
+        r.graph,
+        r.tasks,
+        done={"shipped/s1", "partial/p1"},
+        dropped={"shipped/s2"},
+    )
+    m1, m2 = out["milestones"]
+
+    # Every active story of `shipped` is done -> its agent tasks count as done,
+    # while operator/metal tasks stay explicit (so m1 is still not done).
+    assert m1["progress"]["stories"] == {"done": 1, "total": 1}
+    assert m1["progress"]["agent_tasks"] == {"done": 2, "total": 2}
+    assert m1["progress"]["operator_tasks"] == {"done": 0, "total": 1}
+    assert m1["progress"]["metal_tasks"] == {"done": 0, "total": 1}
+    assert m1["done"] is False
+    assert [t["done"] for t in r.tasks["shipped"]] == orig_shipped_done
+
+    # `partial` still has p2 open, and `unbroken` has zero stories -> neither
+    # has its unticked agent tasks implicitly satisfied.
+    assert m2["progress"]["agent_tasks"] == {"done": 0, "total": 2}
+    assert m2["needs_breakdown"] == ["unbroken"]
+
+

@@ -397,12 +397,26 @@ def progress(milestones: list[dict[str, Any]], graph: dict[str, Any] | None, tas
     agent tasks and person tasks are reported apart, never summed."""
     dropped = set(dropped)
     by_change = stories_by_change(graph)
+    delivered_changes = {
+        change
+        for change, change_stories in by_change.items()
+        if (active := [s for s in change_stories if s not in dropped]) and all(s in done for s in active)
+    }
     ordered = order(milestones)
     base = {m["id"]: members(m, by_change, tasks) for m in ordered}
     counts = membership(ordered, {mid: b[0] for mid, b in base.items()}, graph, dropped)
     out = []
     for m in ordered:
-        _, counted, changes = base[m["id"]]
+        _, raw_counted, changes = base[m["id"]]
+        # Agent tasks in tasks.md describe the work broken down into stories;
+        # once every active story of a change is delivered (e.g. via CNPG
+        # automatic merge sync without mutating Git markdown), treat its
+        # unticked agent checkboxes as satisfied while keeping person tasks
+        # ([operator]/[metal]) strictly explicit.
+        counted = [
+            {**t, "done": True} if (not t["done"] and t["kind"] == "agent" and t["change"] in delivered_changes) else t
+            for t in raw_counted
+        ]
         stories, waits = counts[m["id"]]
         changes = list(dict.fromkeys(changes + [s.split("/", 1)[0] for s in waits]))
         needs_breakdown = _milestone_needs_breakdown(m, by_change, tasks)

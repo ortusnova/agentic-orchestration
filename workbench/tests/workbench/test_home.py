@@ -581,3 +581,34 @@ def test_the_totals_equal_those_of_the_plan_with_each_dependency_added_by_hand(m
         assert a["timeline"] == h["timeline"]
         assert [(i["key"], i["milestone"], i["rank"]) for i in a["not_ready"]] == \
             [(i["key"], i["milestone"], i["rank"]) for i in h["not_ready"]]
+
+
+def test_declared_done_milestone_counts_complete_in_timeline_and_exposes_declared_done(store):
+    store.plan([("legacy", []), ("legacy-nb", []), ("current", [])])
+    store.change("legacy", breakdown(deliverable("s1"), deliverable("s2")))
+    store.change("legacy-nb")
+    store.change("current", breakdown(deliverable("c1"), deliverable("c2")))
+    store.tasks("legacy", "- [ ] 1.1 Old unticked agent task\n- [ ] 1.2 Old metal task [metal]\n")
+    store.tasks("legacy-nb", "- [ ] 1.1 Legacy un-broken-down task\n")
+    store.tasks("current", "- [x] 1.1 Done task\n- [ ] 1.2 Open task\n")
+    store.milestones([
+        milestone("m1", [{"change": "legacy"}, {"change": "legacy-nb"}], done=True),
+        milestone("m2", [{"change": "current"}], ["m1"], goal=True),
+    ])
+
+    home = home_of(store, done={"current/c1"})
+    m1, m2 = home["milestones"]
+    assert m1["done"] is True
+    assert m1["declared_done"] is True
+    assert m1["needs_breakdown"] == ["legacy-nb"]
+    assert m2["done"] is False
+    assert m2["declared_done"] is False
+
+    # m1 is declared done -> its entire span (6 units: 2 stories + 1 nb + 3 tasks)
+    # counts as 100% done in timeline so it never drags down `here` or `to_goal`.
+    s1, s2 = home["timeline"]["spans"]
+    assert s1["size"] == 6 and s1["done"] == 6
+    # m2 has 2 stories + 2 tasks = 4 units, 2 done (c1 + 1.1).
+    assert s2["size"] == 4 and s2["done"] == 2
+    assert home["timeline"]["here"] == pytest.approx(8 / 10)
+    assert home["timeline"]["to_goal"] == pytest.approx(8 / 10)
