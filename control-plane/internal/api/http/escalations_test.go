@@ -1,0 +1,176 @@
+package apihttp
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+)
+
+func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	st, err := store.Open(ctx, store.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var hits atomic.Int32
+	var seenTitle, seenPriority, seenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		seenTitle = r.Header.Get("Title")
+		seenPriority = r.Header.Get("Priority")
+		seenAuth = r.Header.Get("Authorization")
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	backend, err := NewNtfyEscalationBackend(srv.URL+"/alerts", "ntfy-secret", nil)
+	if err != nil {
+		t.Fatalf("NewNtfyEscalationBackend: %v", err)
+	}
+	var sleeps []time.Duration
+	emitter, err := NewEscalationEmitter(EscalationEmitterConfig{
+		Backend:     backend,
+		Store:       st,
+		HTTPClient:  srv.Client(),
+		MaxRetries:  3,
+		BackoffBase: 100 * time.Millisecond,
+		BackoffMax:  500 * time.Millisecond,
+		DedupTTL:    10 * time.Minute,
+		Now:         func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEscalationEmitter: %v", err)
+	}
+
+	esc := domain.Escalation{
+		ID:       "inc-1",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Status:   domain.AttentionStatusPending,
+		Severity: domain.SeverityCritical,
+		Title:    "Cluster degraded",
+		Summary:  "Worker pool unavailable",
+		DedupKey: "incident:cluster-degraded",
+	}
+
+	// 1. Retries twice on 503 with exponential backoff (100ms, 200ms) and succeeds on attempt 3.
+	res := emitter.Emit(ctx, esc, "created")
+	if !res.Sent || res.Attempts != 3 || res.StatusCode == nil || *res.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected emit result: %+v", res)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 100*time.Millisecond || sleeps[1] != 200*time.Millisecond {
+		t.Fatalf("unexpected backoff sleeps: %v", sleeps)
+	}
+	if seenPriority != "urgent" || seenAuth != "Bearer ntfy-secret" || seenTitle == "" {
+		t.Fatalf("unexpected ntfy headers: title=%q prio=%q auth=%q", seenTitle, seenPriority, seenAuth)
+	}
+
+	// 2. Duplicate emit within TTL is suppressed without hitting server.
+	res2 := emitter.Emit(ctx, esc, "created")
+	if res2.Sent || !res2.Deduplicated || hits.Load() != 3 {
+		t.Fatalf("expected deduplicated emit: res=%+v hits=%d", res2, hits.Load())
+	}
+
+	// 3. Store-backed dedup suppresses a fresh emitter instance when an earlier
+	// attention_item with the same dedup_key already exists within TTL.
+	if _, _, err := st.CreateAttentionItem(ctx, domain.AttentionItem{
+		ID:       "inc-1",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Severity: domain.SeverityCritical,
+		Title:    "Cluster degraded",
+		DedupKey: "incident:cluster-degraded",
+	}); err != nil {
+		t.Fatalf("CreateAttentionItem: %v", err)
+	}
+	freshEmitter, err := NewEscalationEmitter(EscalationEmitterConfig{
+		Backend:    backend,
+		Store:      st,
+		HTTPClient: srv.Client(),
+		DedupTTL:   10 * time.Minute,
+		Now:        func() time.Time { return now.Add(2 * time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("fresh NewEscalationEmitter: %v", err)
+	}
+	esc2 := esc
+	esc2.ID = "inc-2"
+	res3 := freshEmitter.Emit(ctx, esc2, "created")
+	if res3.Sent || !res3.Deduplicated || hits.Load() != 3 {
+		t.Fatalf("expected store-backed dedup on fresh emitter: res=%+v hits=%d", res3, hits.Load())
+	}
+
+	// 4. Non-prod release_promotion is strictly suppressed.
+	nonProd := domain.Escalation{
+		ID:          "rel-staging",
+		Kind:        domain.AttentionKindReleasePromotion,
+		Status:      domain.AttentionStatusPending,
+		Severity:    domain.SeverityHigh,
+		Title:       "Staging deploy",
+		Environment: "staging",
+	}
+	res4 := freshEmitter.Emit(ctx, nonProd, "created")
+	if res4.Sent || res4.Reason != "not_prod_promotion" {
+		t.Fatalf("expected non-prod suppression, got %+v", res4)
+	}
+}
+
+func TestEscalationBackends_WebhookAndPushover(t *testing.T) {
+	wh, err := BuildEscalationBackend(EscalationBackendConfig{
+		Kind:  "webhook",
+		URL:   "https://hooks.example.test/ao",
+		Token: "tok-1",
+	})
+	if err != nil {
+		t.Fatalf("BuildEscalationBackend webhook: %v", err)
+	}
+	post, err := wh.Prepare(domain.Escalation{
+		ID:       "gate-1",
+		Kind:     domain.AttentionKindHITLGate,
+		Severity: domain.SeverityHigh,
+		Title:    "Approve arch boundary",
+	}, "hitl_gate:gate-1")
+	if err != nil {
+		t.Fatalf("webhook Prepare: %v", err)
+	}
+	if post.Headers["Authorization"] != "Bearer tok-1" || post.Headers["X-AO-Dedup-Key"] != "hitl_gate:gate-1" {
+		t.Fatalf("unexpected webhook headers: %+v", post.Headers)
+	}
+
+	po, err := BuildEscalationBackend(EscalationBackendConfig{
+		Kind:  "pushover",
+		Token: "app-tok",
+		User:  "usr-key",
+	})
+	if err != nil {
+		t.Fatalf("BuildEscalationBackend pushover: %v", err)
+	}
+	poPost, err := po.Prepare(domain.Escalation{
+		ID:       "esc-1",
+		Kind:     domain.AttentionKindEscalation,
+		Severity: domain.SeverityMedium,
+		Title:    "Needs operator",
+	}, "escalation:esc-1")
+	if err != nil {
+		t.Fatalf("pushover Prepare: %v", err)
+	}
+	if poPost.URL != PushoverAPIURL || poPost.ContentType != "application/x-www-form-urlencoded" {
+		t.Fatalf("unexpected pushover post: %+v", poPost)
+	}
+}
