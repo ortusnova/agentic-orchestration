@@ -45,10 +45,16 @@ ael.Component("external_chat") {
     statement = "External Slack/Discord APIs connected by optional channel_adapters."
 }
 
+ael.Component("idp") {
+    external = True
+    title = "Identity Provider (OIDC / Forward-Auth)"
+    statement = "Authenticates human operators and supplies RBAC groups/roles and optional WebAuthn/MFA step-up (e.g., Authentik) to ao-control."
+}
+
 ael.Component("forge_and_specs") {
     external = True
-    title = "Forges & Signed Spec Store"
-    statement = "GitHub/Forgejo repositories and SSH-signed Git approval decisions in the deployment's spec store."
+    title = "Forges & Optional Design Spec Repos"
+    statement = "GitHub/Forgejo repositories enforcing branch protection and CODEOWNERS on code, architecture (.ael/), policy, prod pins, and optional versioned design specs (openspec/)."
 }
 
 # ============================================================================
@@ -98,22 +104,24 @@ ael.Interface("org_context_mcp") {
 
 ext.Deployable("ao_control") {
     title = "AO Control Plane (Go)"
-    statement = "Target lean modular-monolith Go control plane uniting API, romcp, ACP gateway, workclass policy, and egress metering, with optional --role isolation."
+    statement = "Target lean modular-monolith Go control plane uniting RBAC API, work/approval ledger, romcp, ACP gateway, workclass policy, and egress metering, with optional --role=all|control|egress|acp isolation."
     placement = "control_plane"
     binary = "ao-control"
-    roles = ["all", "control", "egress"]
+    roles = ["all", "control", "egress", "acp"]
     runtime = "go_single_binary"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
     implements = [
         ref.interface("control_api"),
         ref.interface("egress_proxy"),
         ref.interface("acp_tunnel"),
     ]
     uses = [
+        ael.Use(ref.component("idp")) { purpose = "Authenticate human principals, enforce RBAC roles (operator/planner/approver), and support optional MFA step-up." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger and manage durable Hatchet workflows." }
-        ael.Use(ref.component("cnpg")) { purpose = "Persist runtime Workstream, Session, and Escalation state." }
+        ael.Use(ref.component("cnpg")) { purpose = "Persist authoritative workstreams, stories, RBAC approval audit logs, sessions, and deliveries." }
         ael.Use(ref.component("nono")) { via = [ref.interface("nono_proxy")], purpose = "Delegate credential injection exclusively from the egress module." }
         ael.Use(ref.component("openobserve")) { purpose = "Export OTLP telemetry and query alerts/metrics via romcp." }
-        ael.Use(ref.component("forge_and_specs")) { purpose = "Read SSH-signed Git approvals and sync PR delivery state." }
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Import optional OpenSpec specs/DAGs and sync PR delivery state." }
     ]
     forbids = [
         ael.Forbid(ref.component("worker_daemon")) {
@@ -146,7 +154,7 @@ ext.Deployable("worker_daemon") {
             purpose = "Route sandbox egress, ACP tunnels, and romcp/spawn calls to ao-control."
         }
         ael.Use(ref.component("org_context")) { via = [ref.interface("org_context_mcp")], purpose = "Optional agent knowledge retrieval when enabled." }
-        ael.Use(ref.component("forge_and_specs")) { purpose = "Verify signed Git approvals and push branches/PRs via egress." }
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Clone repositories and push branches/PRs strictly via egress (no local signed-decision verification)." }
     ]
     forbids = [
         ael.Forbid(ref.component("nono")) {
@@ -191,12 +199,11 @@ ext.Deployable("smol_builder") {
 }
 
 ext.Library("planlib") {
-    title = "Planlib (OpenSpec & Signed-Decision Library)"
-    statement = "Pure OpenSpec, plan.yaml DAG, and SSH-signed Git approval decision library (scheduled for Go port so ao-control and worker-daemon share it in-process)."
-    runtime = "python_package_porting_to_go"
-    preserves = [ref.invariant("signed_git_approvals_authoritative")]
+    title = "OpenSpec Spec & DAG Parser (Slimming to Go pkg/openspec)"
+    statement = "OpenSpec YAML and markdown spec/DAG parser and validator; slimming to a small pure-Go pkg/openspec importer in Step A while retiring SSH-signed Git decision walking and duplicate forge scraping in favor of ao-control RBAC and CNPG Postgres."
+    runtime = "python_package_slimming_to_go"
     uses = [
-        ael.Use(ref.component("forge_and_specs")) { purpose = "Validate OpenSpec changes and SSH-signed Git decision commits." }
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Parse and validate optional Git-versioned OpenSpec proposals, designs, and story DAGs." }
     ]
     forbids = [
         ael.Forbid(ref.component("workbench")) {
@@ -206,7 +213,7 @@ ext.Library("planlib") {
             reason = "planlib has zero coupling to optional org-context."
         }
         ael.Forbid(ref.component("hatchet")) {
-            reason = "planlib is pure spec/decision logic with no orchestrator coupling."
+            reason = "planlib is pure spec/DAG parsing logic with no orchestrator coupling."
         }
     ]
 }
@@ -217,9 +224,13 @@ ext.Deployable("workbench") {
     placement = "transitional"
     binary = "workbench"
     runtime = "python_fastapi_and_svelte"
-    preserves = [ref.invariant("worker_capability_admission")]
+    preserves = [
+        ref.invariant("worker_capability_admission"),
+        ref.invariant("rbac_approvals_authoritative"),
+    ]
     uses = [
-        ael.Use(ref.component("planlib")) { purpose = "Render OpenSpec graphs, validations, and signed Git decisions." }
+        ael.Use(ref.component("idp")) { purpose = "Enforce operator/planner/approver RBAC via OIDC or forward-auth headers until retired into Go ao-control." }
+        ael.Use(ref.component("planlib")) { purpose = "Render OpenSpec graphs and validations." }
         ael.Use(ref.component("ao_control")) { via = [ref.interface("control_api")], purpose = "Consume control-plane endpoints while backend APIs migrate into Go ao-control." }
     ]
     forbids = [
@@ -289,11 +300,11 @@ ael.Invariant("worker_capability_admission") {
     scope = [ref.component("worker_daemon"), ref.component("workbench")]
 }
 
-ael.Invariant("signed_git_approvals_authoritative") {
-    title = "Signed Git Decisions Are Authoritative"
-    statement = "Unsigned or unregistered approval commits never count as story approval; authoritative approvals live strictly as SSH-signed Git commits."
+ael.Invariant("rbac_approvals_authoritative") {
+    title = "Authenticated RBAC Approvals & Append-Only Audit Are Authoritative"
+    statement = "Only authenticated human principals holding the approver role via IdP/control-plane RBAC may approve stories, workstreams, or HITL gates, recorded in an append-only Postgres audit log; workers and sandboxes hold zero DB access and never hold approver tokens, while code, .ael/, policy, and prod pins remain protected by forge branch rulesets and CODEOWNERS."
     category = "security"
-    scope = [ref.component("planlib")]
+    scope = [ref.component("ao_control"), ref.component("workbench")]
 }
 
 # ============================================================================
@@ -301,22 +312,22 @@ ael.Invariant("signed_git_approvals_authoritative") {
 # ============================================================================
 
 ael.State(ref.component("planlib"), "plan_spec") {
-    title = "Changes, Stories & Acceptance Criteria"
-    statement = "Declarative OpenSpec changes, ordered stories, target repositories, and acceptance criteria stored in Git."
+    title = "Optional Git-Versioned OpenSpec Specs & Breakdowns"
+    statement = "Declarative OpenSpec proposals, designs, and story breakdowns stored in Git and optionally imported into ao-control's Postgres ledger."
     form = "store"
     persistence = "replicated"
     access = "shared_read"
     concurrency = "mvcc"
 }
 
-ael.State(ref.component("planlib"), "signed_plan_decisions") {
-    title = "Signed Git Decision Commits"
-    statement = "Authoritative human story approvals stored as SSH-signed commits in the spec store."
-    form = "log"
+ael.State(ref.component("ao_control"), "work_and_approval_ledger") {
+    title = "Workstreams, Stories & RBAC Approval Audit Ledger"
+    statement = "CNPG PostgreSQL authoritative runtime ledger of epics, stories, workstreams, deliveries, and append-only RBAC-authorized human approval decisions (with principal, role, and MFA claims)."
+    form = "store"
     persistence = "replicated"
     access = "shared_read"
-    concurrency = "append_only"
-    preserves = [ref.invariant("signed_git_approvals_authoritative")]
+    concurrency = "mvcc"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
 }
 
 ael.State(ref.component("acp_broker"), "transcript_journal") {
@@ -359,12 +370,23 @@ ael.Flow("sandbox_egress_and_acp") {
 
 ael.Decision("lean_modular_monolith_control_plane") {
     title = "Single Lean Go Control-Plane Deployable with Strict Module Boundaries"
-    statement = "Consolidate control-plane modules (API, romcp, acp_gateway, egress, embedded Svelte UI) into one lean Go binary (ao-control) enforced by AEL Module boundaries, with optional --role=egress|control isolation."
+    statement = "Consolidate control-plane modules (API, romcp, acp_gateway, egress, embedded Svelte UI) into one lean Go binary (ao-control) enforced by AEL Module boundaries, with optional --role=all|control|egress|acp isolation."
     rationale = "Minimizes RAM, operational fragility, and K8s coupling for redistributable single-box and homelab installs while preserving zero-shared-memory blast-radius isolation via --role."
     governs = [ref.component("ao_control"), ref.component("cp_egress"), ref.component("acp_gateway"), ref.component("workstream_dispatch"), ref.component("romcp")]
     rejected_alternatives = {
         microservice_sprawl = "Running separate Deployments for cp-api, cp-egress, acp-gateway, romcp, workbench, and steward-worker multiplies RAM, NetworkPolicies, and K8s operational complexity."
         tangled_monolith = "Collapsing processes without strict AEL-enforced Module boundaries allows egress, DB rows, and wire DTOs to leak across layers."
+    }
+}
+
+ael.Decision("rbac_and_postgres_approval_custody") {
+    title = "Split Concerns: IdP RBAC + Postgres Approval Ledger, Git for Code/Specs/CODEOWNERS"
+    statement = "User identity, RBAC roles (operator/planner/approver), work/story tracking, and auditable approvals live in ao-control backed by the IdP (OIDC/forward-auth/WebAuthn) and CNPG PostgreSQL; Git holds code, architecture (.ael/), policy (pkg/workclass), prod release pins, and optional OpenSpec design docs protected natively by forge branch rulesets and CODEOWNERS."
+    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping (planlib/forge.py) originally built as a pre-RBAC Sortie workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
+    governs = [ref.component("ao_control"), ref.component("planlib"), ref.component("worker_daemon")]
+    rejected_alternatives = {
+        git_ssh_walk_as_rbac = "Using SSH-signed Git commits (openspec/decisions/*.yaml, keys.yaml, PLANLIB_ROOT_KEY) as a stand-in for user RBAC duplicates IdP auth, requires custom git-log/ssh-keygen crypto in control plane and workers, and does not cover non-OpenSpec workflows (ops-repair, interactive sessions, remote MCP tasks)."
+        unprotected_git_boundaries = "Storing runtime approvals in Postgres must never weaken code, architecture, or prod-deploy custody; .ael/, pkg/workclass/, and prod Flux pins remain enforced by Git forge branch protection and CODEOWNERS."
     }
 }
 
@@ -391,13 +413,14 @@ ael.Decision("single_worker_binary") {
 }
 
 ael.Decision("pure_go_core_libraries") {
-    title = "Pure-Go Core Libraries (workclass_policy, planlib) & Frozen Python Workbench"
-    statement = "workclass_policy and planlib become shared canonical Go libraries linked into ao-control and worker-daemon; transitional Python workbench is frozen from absorbing new control-plane or policy logic."
-    rationale = "Eliminates three diverging workclasses.json evaluators across Go/Python, fixes worker-daemon's broken PlanStore mock drift, and removes the Python runtime from ao core."
+    title = "Pure-Go Core Libraries (workclass_policy, slim openspec) & Frozen Python Workbench"
+    statement = "workclass_policy and a slim pure-Go openspec spec/DAG parser (retiring legacy 4.2k LOC planlib's SSH-signed Git history walker and duplicate forge scraper) become shared canonical Go libraries; transitional Python workbench is frozen from absorbing new control-plane or policy logic until retired into Go ao-control."
+    rationale = "Eliminates five diverging workclasses.json evaluators across Go/Python, replaces worker-daemon's broken PlanStore mock with ao-control-dispatched payloads, and removes Python and runtime Node.js OpenSpec from ao core."
     governs = [ref.component("workclass_policy"), ref.component("planlib"), ref.component("workbench")]
     rejected_alternatives = {
         python_policy_evaluator = "Re-implementing workclasses.json in workbench/mcp_remote.py drifts from Go control-plane rules."
         per_module_workclass_copy = "Copying workclass or plan-store parsers into worker-daemon causes silent divergence from control-plane."
+        port_full_legacy_planlib = "Porting all 4.2k LOC of Python planlib (including gitlog/decisions/forge.py) duplicates ao-control RBAC, Postgres execution_store, and forge_sync."
         keep_bolting_features_onto_workbench = "Adding new backend APIs or local session spawners into Python workbench compounds language and policy fragmentation."
     }
 }
@@ -472,8 +495,9 @@ impl.Bind(ref.invariant("worker_capability_admission")) {
     ]
 }
 
-impl.Bind(ref.invariant("signed_git_approvals_authoritative")) {
+impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
     verified_by = [
-        impl.symbol("test_an_unsigned_or_unregistered_approval_does_not_count"),
+        impl.symbol("test_proxy_mode_authenticates_approver_and_planner_from_headers"),
+        impl.symbol("test_ao_approve_and_reject_runtime_hitl_gates"),
     ]
 }
