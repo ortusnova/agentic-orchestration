@@ -14,6 +14,7 @@
 # asks before it acts.
 set -eu
 user=$1 home=$2
+group=$(id -g "$user")
 dir=$(dirname "$0")
 npm install -g --no-fund --no-audit @agentclientprotocol/claude-agent-acp@0.99.1
 command -v claude-agent-acp
@@ -24,10 +25,10 @@ install -m 0755 "$dir/agent-acp" "$dir/agent-usage" /usr/local/bin/
 install -m 0755 "$dir/git-credential-sortie-github" /usr/local/bin/
 install -m 0644 "$dir/gitconfig-github" /etc/sortie-github.gitconfig
 printf '[include]\n\tpath = /etc/sortie-github.gitconfig\n' >> /etc/gitconfig
-install -d -o "$user" -g "$user" "$home/.claude" "$home/.config" "$home/.config/opencode" "$home/.config/opencode/plugins"
-install -m 0644 -o "$user" -g "$user" "$dir/claude-settings.json" "$home/.claude/settings.json"
-install -m 0644 -o "$user" -g "$user" "$dir/opencode.json" "$home/.config/opencode/opencode.json"
+install -d -o "$user" -g "$group" "$home/.claude" "$home/.config" "$home/.config/opencode" "$home/.config/opencode/plugins"
+install -m 0644 -o "$user" -g "$group" "$dir/claude-settings.json" "$home/.claude/settings.json"
+install -m 0644 -o "$user" -g "$group" "$dir/opencode.json" "$home/.config/opencode/opencode.json"
 # The run's token usage, for agent-usage: opencode loads every plugin in this directory.
-install -m 0644 -o "$user" -g "$user" "$dir/sortie-usage.js" "$home/.config/opencode/plugins/sortie-usage.js"
+install -m 0644 -o "$user" -g "$group" "$dir/sortie-usage.js" "$home/.config/opencode/plugins/sortie-usage.js"
 "$dir/install-opencode-plugins.sh" "$user" "$home" "$home/.config/opencode/opencode.json"
 agent-acp --which
