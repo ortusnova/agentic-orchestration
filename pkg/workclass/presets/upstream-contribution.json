@@ -1,0 +1,62 @@
+{
+  "id": "upstream-contribution",
+  "description": "External upstream open-source contribution requiring explicit human approval and PR review.",
+  "deliverable_adapter": "engineering",
+  "triggers": [
+    "manual",
+    "human_signed"
+  ],
+  "lifecycle": [
+    "prepare_workspace",
+    "execute_session",
+    "verify_gate",
+    "ship_deliverable"
+  ],
+  "gates": {
+    "pre_execute": "human_approval",
+    "ship": "pr_review"
+  },
+  "verification_bar": {
+    "require_tests": true,
+    "require_lint": true,
+    "require_ci": true,
+    "require_criteria_review": true
+  },
+  "scope": {
+    "repos": [],
+    "protected_paths": [
+      "**/workclass*.json",
+      "**/workclass*.yaml",
+      "**/workclass*.yml",
+      "pkg/workclass/**",
+      "pkg/openspec/**",
+      ".ael/**",
+      ".ael/ael.lock",
+      "control-plane/internal/egress/**",
+      "control-plane/cmd/ao-control/**",
+      "control-plane/cmd/cp-egress/**",
+      "**/keys.yaml",
+      ".github/workflows/**",
+      ".forgejo/workflows/**",
+      "**/nono/**",
+      "**/flux-system/**",
+      "flux/prod/**",
+      "**/environments/metal.yml",
+      "**/environments/metal.yaml",
+      "**/BOUNDARIES.md"
+    ]
+  },
+  "budget": {
+    "max_usd": 12.0,
+    "max_wall_clock": "1h",
+    "max_retries": 2,
+    "max_open_prs": 2,
+    "max_spawn_depth": 1,
+    "concurrency": 1
+  },
+  "escalation": {
+    "on_failure": "human_review",
+    "on_budget_exceed": "halt",
+    "on_policy_denial": "halt"
+  }
+}
