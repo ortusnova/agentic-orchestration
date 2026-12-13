@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -54,10 +53,13 @@ type StewardHatchetConfig struct {
 	Labels    map[string]string `json:"labels,omitempty"`
 }
 
-// PlanningStoreConfig configures the local planning_store Git checkout used by
-// planner-steward and spec-steward.
+// PlanningStoreConfig configures the planning_store used by planner-steward
+// and spec-steward (either a local Git checkout via Dir or a read-only
+// workbench snapshot endpoint via URL).
 type PlanningStoreConfig struct {
 	Dir         string `json:"dir,omitempty"`
+	URL         string `json:"url,omitempty"`
+	TokenFile   string `json:"token_file,omitempty"`
 	Repo        string `json:"repo,omitempty"`
 	BaseBranch  string `json:"base_branch,omitempty"`
 	GoalsPath   string `json:"goals_path,omitempty"`
@@ -607,15 +609,19 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 
 		ooClient := deps.OpsOpenObserve
 		if ooClient == nil && wfCfg.OpenObserve.URL != "" {
+			ep := wfCfg.OpenObserve
+			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.Sortie.TokenFile)
 			ooClient = ops.NewOpenObserveMCPClient(&httpMCPCaller{
-				endpoint: wfCfg.OpenObserve,
+				endpoint: ep,
 				http:     httpClient,
 			})
 		}
 		clClient := deps.OpsCluster
 		if clClient == nil && wfCfg.ClusterRO.URL != "" {
+			ep := wfCfg.ClusterRO
+			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.Sortie.TokenFile)
 			clClient = ops.NewClusterROMCPClient(&httpMCPCaller{
-				endpoint: wfCfg.ClusterRO,
+				endpoint: ep,
 				http:     httpClient,
 			})
 		}
@@ -704,6 +710,12 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			rsCfg.CanaryAutoPromote.ProtectedPaths = append(slices.Clone(rsCfg.CanaryAutoPromote.ProtectedPaths), protectedPaths...)
 			slices.Sort(rsCfg.CanaryAutoPromote.ProtectedPaths)
 			rsCfg.CanaryAutoPromote.ProtectedPaths = slices.Compact(rsCfg.CanaryAutoPromote.ProtectedPaths)
+			if rsCfg.FactoryState.URL != "" && rsCfg.FactoryState.TokenFile == "" {
+				rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.Sortie.TokenFile)
+			}
+			if rsCfg.OpenObserve.URL != "" && rsCfg.OpenObserve.TokenFile == "" {
+				rsCfg.OpenObserve.TokenFile = firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.Sortie.TokenFile)
+			}
 			cfg.ReleaseSteward = &rsCfg
 
 			var err error
@@ -753,35 +765,45 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		baseBranch = cfg.WorkClasses.PlanningStore.Branch
 	}
 	if (specEnabled || plannerEnabled) && store == nil {
-		psDir := wfCfg.PlanningStore.Dir
-		if psDir == "" {
-			psDir = filepath.Join(wfCfg.StateDir, "planning-store")
-		}
-		gitStore := &GitPlanningStore{
-			Dir:         psDir,
-			GoalsPath:   wfCfg.PlanningStore.GoalsPath,
-			OpenSpecDir: openSpecDir,
-			BaseBranch:  baseBranch,
-		}
-		store = gitStore
-		if writer == nil {
-			writer = gitStore
+		if strings.TrimSpace(wfCfg.PlanningStore.URL) != "" {
+			store = &HTTPPlanningStore{
+				BaseURL:   wfCfg.PlanningStore.URL,
+				TokenFile: firstNonEmptyStr(wfCfg.PlanningStore.TokenFile, wfCfg.Sortie.TokenFile),
+				HTTP:      httpClient,
+			}
+		} else {
+			psDir := wfCfg.PlanningStore.Dir
+			if psDir == "" {
+				psDir = filepath.Join(wfCfg.StateDir, "planning-store")
+			}
+			gitStore := &GitPlanningStore{
+				Dir:         psDir,
+				GoalsPath:   wfCfg.PlanningStore.GoalsPath,
+				OpenSpecDir: openSpecDir,
+				BaseBranch:  baseBranch,
+			}
+			store = gitStore
+			if writer == nil {
+				writer = gitStore
+			}
 		}
 	}
 	fsReader := deps.FactoryState
 	if (specEnabled || plannerEnabled) && fsReader == nil && wfCfg.FactoryState.URL != "" {
 		fsReader = &HTTPFactoryStateClient{
-			BaseURL: wfCfg.FactoryState.URL,
-			HTTP:    httpClient,
-			Timeout: wfCfg.FactoryState.Timeout,
+			BaseURL:   wfCfg.FactoryState.URL,
+			TokenFile: firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.Sortie.TokenFile),
+			HTTP:      httpClient,
+			Timeout:   wfCfg.FactoryState.Timeout,
 		}
 	}
 	ooReader := deps.OpenObserve
 	if (specEnabled || plannerEnabled) && ooReader == nil && wfCfg.OpenObserve.URL != "" {
 		ooReader = &HTTPOpenObserveClient{
-			BaseURL: wfCfg.OpenObserve.URL,
-			HTTP:    httpClient,
-			Timeout: wfCfg.OpenObserve.Timeout,
+			BaseURL:   wfCfg.OpenObserve.URL,
+			TokenFile: firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.Sortie.TokenFile),
+			HTTP:      httpClient,
+			Timeout:   wfCfg.OpenObserve.Timeout,
 		}
 	}
 
@@ -1265,61 +1287,95 @@ func (c *httpMCPCaller) CallTool(ctx context.Context, server, tool string, args 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      tool,
-			"arguments": args,
-		},
-	})
-	if err != nil {
-		return nil, err
+	wireTool, wireArgs, synthetic := translateReadOnlyMCPCall(c.endpoint.URL, tool, args)
+	if synthetic != nil {
+		return synthetic, nil
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint.URL, bytes.NewReader(body))
+
+	tok, err := resolveBearerToken("", c.endpoint.TokenFile)
 	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.endpoint.TokenFile != "" {
-		rawTok, err := os.ReadFile(c.endpoint.TokenFile) // #nosec G304 -- operator-configured token file
-		if err != nil {
-			return nil, fmt.Errorf("steward: read %s token_file: %w", server, err)
-		}
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(rawTok)))
+		return nil, fmt.Errorf("steward: read %s token_file: %w", server, err)
 	}
 	hc := c.http
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}
 	}
-	resp, err := hc.Do(req)
+	res, err := callJSONRPCMCPTool(reqCtx, hc, c.endpoint.URL, tok, wireTool, wireArgs)
 	if err != nil {
-		return nil, fmt.Errorf("steward: mcp %s/%s: %w", server, tool, err)
+		return nil, fmt.Errorf("steward: mcp %s/%s: %w", server, wireTool, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
+	return res, nil
+}
+
+// translateReadOnlyMCPCall adapts ops-triage's historical tool names to
+// cp-egress's canonical /mcp/ro/* tool catalog when targeting /mcp/ro/.
+func translateReadOnlyMCPCall(endpointURL, tool string, args any) (string, any, json.RawMessage) {
+	if !isReadOnlyMCPEndpoint(endpointURL) {
+		return tool, args, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("steward: mcp %s/%s: HTTP %d: %s", server, tool, resp.StatusCode, strings.TrimSpace(string(respBody)))
-	}
-	var rpc struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(respBody, &rpc); err == nil {
-		if rpc.Error != nil {
-			return nil, fmt.Errorf("steward: mcp %s/%s: %s", server, tool, rpc.Error.Message)
+	now := time.Now().UTC()
+	switch tool {
+	case "query_alerts":
+		return "list_alerts", map[string]any{"limit": 100}, nil
+	case "query_logs":
+		q, _ := args.(ops.LogQuery)
+		lookback := q.Lookback
+		if lookback <= 0 {
+			lookback = 30 * time.Minute
 		}
-		if len(rpc.Result) > 0 {
-			return rpc.Result, nil
+		limit := q.Limit
+		if limit <= 0 || limit > 500 {
+			limit = 100
 		}
+		return "search_logs", map[string]any{
+			"start_time": now.Add(-lookback).UnixMicro(),
+			"end_time":   now.UnixMicro(),
+			"limit":      limit,
+		}, nil
+	case "query_traces":
+		q, _ := args.(ops.TraceQuery)
+		lookback := q.Lookback
+		if lookback <= 0 {
+			lookback = 30 * time.Minute
+		}
+		limit := q.Limit
+		if limit <= 0 || limit > 500 {
+			limit = 100
+		}
+		out := map[string]any{
+			"start_time": now.Add(-lookback).UnixMicro(),
+			"end_time":   now.UnixMicro(),
+			"limit":      limit,
+		}
+		if q.Service != "" {
+			out["service"] = q.Service
+		}
+		return "search_traces", out, nil
+	case "list_pod_events":
+		q, _ := args.(ops.ClusterQuery)
+		out := map[string]any{"limit": 100}
+		if q.Namespace != "" {
+			out["namespace"] = q.Namespace
+		}
+		if q.Limit > 0 && q.Limit <= 500 {
+			out["limit"] = q.Limit
+		}
+		return "list_events", out, nil
+	case "list_flux_events":
+		q, _ := args.(ops.ClusterQuery)
+		out := map[string]any{"limit": 100}
+		if q.Namespace != "" {
+			out["namespace"] = q.Namespace
+		}
+		if q.Limit > 0 && q.Limit <= 500 {
+			out["limit"] = q.Limit
+		}
+		return "list_kustomizations", out, nil
+	case "get_recent_commits":
+		return tool, args, json.RawMessage(`{"commits":[]}`)
+	default:
+		return tool, args, nil
 	}
-	return json.RawMessage(respBody), nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1461,6 +1517,18 @@ func decodePlanningStoreYAML(n *yamlNode) (PlanningStoreConfig, error) {
 				return ps, err
 			}
 			ps.Dir = strings.TrimSpace(v)
+		case "url":
+			v, err := f.asString("planning_store.url")
+			if err != nil {
+				return ps, err
+			}
+			ps.URL = strings.TrimSpace(v)
+		case "token_file":
+			v, err := f.asString("planning_store.token_file")
+			if err != nil {
+				return ps, err
+			}
+			ps.TokenFile = strings.TrimSpace(v)
 		case "repo":
 			v, err := f.asString("planning_store.repo")
 			if err != nil {

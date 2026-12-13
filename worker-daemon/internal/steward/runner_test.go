@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -482,5 +484,240 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 	}
 	if len(deployEnvs) != len(want) || deployEnvs[0] != "prod" {
 		t.Fatalf("unexpected x-hatchet-deploy-env metadata: %v", deployEnvs)
+	}
+}
+
+func TestRunner_MCPAuthPlanningStoreAndOpsTriageEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	ctrlTokPath := filepath.Join(dir, "sortie-control-token")
+	if err := os.WriteFile(ctrlTokPath, []byte("internal-ctrl-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hatchetTokPath := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(hatchetTokPath, []byte("hatchet-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	calledTools := map[string]int{}
+
+	// Fake cp-egress serving /mcp/ro/{factory-state,openobserve-ro,cluster-ro}
+	// enforcing Authorization: Bearer internal-ctrl-secret.
+	egressSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer internal-ctrl-secret" {
+			http.Error(w, `{"jsonrpc":"2.0","error":{"code":-32003,"message":"missing worker identity header"}}`, http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ID     any `json:"id"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		calledTools[r.URL.Path+":"+req.Params.Name]++
+		mu.Unlock()
+
+		var structured any
+		switch req.Params.Name {
+		case "list_pending_builds":
+			structured = map[string]any{"builds": []any{}, "configured": false}
+		case "list_prs":
+			structured = map[string]any{"count": 1, "prs": []any{map[string]any{"number": 42, "state": "open", "repository": "ortusnova/homelab"}}}
+		case "list_hatchet_runs":
+			structured = map[string]any{"runs": []any{}}
+		case "search_logs":
+			structured = map[string]any{"hits": []any{map[string]any{"level": "info", "message": "ok"}}}
+		case "list_alerts":
+			structured = map[string]any{"alerts": []any{}}
+		case "search_traces":
+			structured = map[string]any{"traces": []any{}}
+		case "list_events":
+			structured = map[string]any{"events": []any{}}
+		case "list_kustomizations":
+			structured = map[string]any{"kustomizations": []any{}}
+		default:
+			http.Error(w, `{"jsonrpc":"2.0","error":{"code":-32601,"message":"unknown tool"}}`, http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]any{
+				"structuredContent": structured,
+			},
+		})
+	}))
+	defer egressSrv.Close()
+
+	// Fake workbench serving GET /api/v1/planning-store/snapshot
+	wbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer internal-ctrl-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/api/v1/planning-store/snapshot" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"goals_yaml": "schema_version: 1\nnode:\n  id: ortus-nova-metal\n  role: upstream-primary-node\n  planning_store: ortusnova/ortus-nova-specs\n  estate_repo: ortusnova/homelab-estate\n  upstream_repos:\n    - ortusnova/homelab\nautonomy_defaults:\n  main_branch_policy: auto_merge_on_proof\n  prod_promotion_policy: human_gated_flux_pin\n  protected_path_policy: require_arch_boundary_signed_approval\ngoals:\n  - id: g1\n    priority: 1\n    status: active\n    title: Test goal\n    default_work_class: autonomous-feature\n    outcome: >-\n      Works end to end\n      with folded scalars.\n",
+			"changes": []any{
+				map[string]any{
+					"id":             "sample-change",
+					"path":           "openspec/changes/sample-change",
+					"tasks_markdown": "- [ ] 1.1 Do work\n",
+					"archived":       false,
+				},
+			},
+		})
+	}))
+	defer wbSrv.Close()
+
+	rsPath := filepath.Join(dir, "release-steward.json")
+	rsJSON := `{
+		"deploy_env": "prod",
+		"target_environment": "metal-prod",
+		"fleet": {"repository": "ortusnova/homelab-estate"},
+		"factory_state": {"url": "` + egressSrv.URL + `/mcp/ro/factory-state"},
+		"openobserve": {"url": "` + egressSrv.URL + `/mcp/ro/openobserve-ro"}
+	}`
+	if err := os.WriteFile(rsPath, []byte(rsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wfYAML := `version: v1
+deploy_env: prod
+worker_id: steward-worker-test
+state_dir: ` + filepath.Join(dir, "state") + `
+dry_run: false
+release_steward_file: ` + rsPath + `
+hatchet:
+  url: http://127.0.0.1:7070
+  token_file: ` + hatchetTokPath + `
+openobserve:
+  url: ` + egressSrv.URL + `/mcp/ro/openobserve-ro
+cluster_ro:
+  url: ` + egressSrv.URL + `/mcp/ro/cluster-ro
+factory_state:
+  url: ` + egressSrv.URL + `/mcp/ro/factory-state
+sortie:
+  url: http://127.0.0.1:7680
+  token_file: ` + ctrlTokPath + `
+planning_store:
+  url: ` + wbSrv.URL + `/api/v1/planning-store
+  repo: ortusnova/ortus-nova-specs
+workflows:
+  ops-triage:
+    enabled: true
+    dry_run: false
+  release-steward:
+    enabled: true
+    dry_run: true
+  planner-steward:
+    enabled: true
+    dry_run: false
+`
+	wfPath := filepath.Join(dir, "steward-workflows.yaml")
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, "", false)
+	if err != nil {
+		t.Fatalf("LoadRunnerConfigFiles: %v", err)
+	}
+	runner, err := NewRunner(cfg, RunnerDependencies{
+		SkipWorkerInit: true,
+		Probe:          fakeProbe{},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	ctx := context.Background()
+	stepByName := func(name string) hatchet.Step {
+		t.Helper()
+		for _, s := range runner.Steps() {
+			if s.Name == name {
+				return s
+			}
+		}
+		t.Fatalf("missing step %q", name)
+		return hatchet.Step{}
+	}
+
+	// 1. release-steward:collect_and_verify succeeds against /mcp/ro/factory-state with bearer auth.
+	if _, err := stepByName("release-steward:collect_and_verify").Run(ctx, hatchet.StepInput{
+		Requirements: hatchet.StepRequirements{DeployEnv: "prod"},
+		Payload:      map[string]any{"input": map[string]any{}},
+	}); err != nil {
+		t.Fatalf("release-steward:collect_and_verify failed: %v", err)
+	}
+
+	// 2. planner-steward:load_context succeeds via HTTPPlanningStore + MCP factory-state + MCP openobserve-ro.
+	if _, err := stepByName("planner-steward:load_context").Run(ctx, hatchet.StepInput{
+		Requirements: hatchet.StepRequirements{DeployEnv: "prod"},
+		Payload:      map[string]any{"input": map[string]any{}},
+	}); err != nil {
+		t.Fatalf("planner-steward:load_context failed: %v", err)
+	}
+
+	// 3. ops-triage prepare_workspace + execute_session succeeds on real intake alert envelope via /mcp/ro/*.
+	intakePayload := map[string]any{
+		"event_id":             "evt-1",
+		"event_kind":           "alert.fired",
+		"source":               "openobserve",
+		"fingerprint":          "fp-oom-1",
+		"incident_fingerprint": "fp-oom-1",
+		"correlation":          map[string]any{"alert_name": "homelab-pod-crashloop-oomkilled", "deploy_env": "prod"},
+		"payload": map[string]any{
+			"alert_name": "homelab-pod-crashloop-oomkilled",
+			"severity":   "warning",
+			"summary":    "Pod OOMKilled",
+			"labels":     map[string]any{"k8s_namespace_name": "homelab"},
+		},
+	}
+	in := hatchet.StepInput{
+		WorkflowRunID: "wf-triage-1",
+		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-triage-1", DeployEnv: "prod"},
+		Payload:       map[string]any{"input": intakePayload},
+		Parents:       map[string]any{},
+	}
+	wsOut, err := stepByName("ops-triage:prepare_workspace").Run(ctx, in)
+	if err != nil {
+		t.Fatalf("ops-triage:prepare_workspace failed: %v", err)
+	}
+	b, _ := json.Marshal(wsOut)
+	var wsMap map[string]any
+	_ = json.Unmarshal(b, &wsMap)
+	in.Parents[deliverable.StepPrepareWorkspace] = wsMap
+	if _, err := stepByName("ops-triage:execute_session").Run(ctx, in); err != nil {
+		t.Fatalf("ops-triage:execute_session failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, wantKey := range []string{
+		"/mcp/ro/factory-state:list_pending_builds",
+		"/mcp/ro/factory-state:list_prs",
+		"/mcp/ro/openobserve-ro:search_logs",
+		"/mcp/ro/openobserve-ro:list_alerts",
+		"/mcp/ro/cluster-ro:list_events",
+		"/mcp/ro/cluster-ro:list_kustomizations",
+	} {
+		if calledTools[wantKey] == 0 {
+			t.Errorf("expected MCP call %q, got calls=%v", wantKey, calledTools)
+		}
 	}
 }
