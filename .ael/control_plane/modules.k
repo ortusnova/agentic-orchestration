@@ -74,11 +74,13 @@ ext.Module("api_http") {
     preserves = [ref.invariant("rbac_approvals_authoritative")]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
-        ael.Use(ref.component("api_store")) { purpose = "Persist and query stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, and PlanSync runs." }
+        ael.Use(ref.component("api_store")) { purpose = "Persist and query stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations." }
         ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
-        ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config and evaluate canonical WorkClass admission, scope, protected_paths, and budget ceilings fail-closed before dispatch." }
+        ael.Use(ref.component("files_policy")) { purpose = "Validate session workspace bindings and mint/verify HMAC-SHA256 files:// WebDAV capability grants." }
+        ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config, evaluate canonical WorkClass admission/scope/protected_paths/budgets fail-closed, and derive capability-only interactive session placement." }
         ael.Use(ref.component("billing")) { purpose = "Normalize billing modes, usage summaries, and empirical subscription quota DTOs for /api/egress/*." }
-        ael.Use(ref.component("openobserve")) { purpose = "Propagate W3C traceparent/request correlation and emit OTLP audit spans for remote tasks and MCP calls." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger, inspect, and cancel Hatchet v1 interactive:sandbox-lease runs." }
+        ael.Use(ref.component("openobserve")) { purpose = "Propagate W3C traceparent/request correlation and emit OTLP audit spans for remote tasks, MCP calls, and interactive session lifecycle/turns." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals via Authentik forward-auth headers, OIDC PKCE/JWKS, and RFC 8628 Device Flow." }
     ]
     forbids = [
