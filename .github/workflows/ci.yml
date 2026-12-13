@@ -347,9 +347,14 @@ jobs:
         env:
           PLAN_JSON: ${{ needs.changes.outputs.plan }}
           TAICHI_WARM_VM_ENABLED: ${{ vars.TAICHI_WARM_VM_ENABLED || 'false' }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::Refusing to schedule untrusted fork PR ($PR_HEAD_REPO) on self-hosted taichi-warm-vm runner"
+            exit 1
+          fi
           needs_vm="$(python3 - <<'PY'
           import json, os
           plan = json.loads(os.environ["PLAN_JSON"])
