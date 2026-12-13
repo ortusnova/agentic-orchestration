@@ -436,6 +436,12 @@ if [[ $ORTUS_NOVA_PROFILE == worker ]]; then
   else
     say "No homelab checkout (ORTUS_NOVA_HOMELAB_SRC): this worker takes no homelab job"
   fi
+  if [[ -z ${ORTUS_NOVA_HATCHET_TOKEN_FILE:-} && -s $WORKER_HOST_CONFIG/hatchet-token ]]; then
+    ORTUS_NOVA_HATCHET_TOKEN_FILE=$WORKER_HOST_CONFIG/hatchet-token
+  fi
+  if [[ -z ${ORTUS_NOVA_HATCHET_URL:-} && -s $WORKER_HOST_CONFIG/hatchet-url ]]; then
+    ORTUS_NOVA_HATCHET_URL=$(<"$WORKER_HOST_CONFIG/hatchet-url")
+  fi
   render_worker_config "$ORTUS_NOVA_HOME/worker.json" "$ORTUS_NOVA_WORKER_NAME" "$ORTUS_NOVA_CP_PUBLIC_URL" "$ORTUS_NOVA_EGRESS_CA" "${worker_tls[@]}"
   "$ORTUS_NOVA_HOME/bin/worker-daemon" check -config "$ORTUS_NOVA_HOME/worker.json" > /dev/null \
     || die "the worker daemon refused $ORTUS_NOVA_HOME/worker.json"
@@ -603,8 +609,11 @@ ORTUS_NOVA_WORKER_NESTED=false
 if [[ -n ${ORTUS_NOVA_HOMELAB_SRC:-} && -d $ORTUS_NOVA_HOMELAB_SRC ]]; then
   say "p1's worker declares no nested, so it takes no homelab job: ORTUS_NOVA_HOMELAB_SRC is not used here; homelab runs on taichi"
 fi
-# p1's own worker dials Pomerium as every worker host does.
+# Control host's own worker dials Pomerium over mTLS as every worker host does.
 local_tls=$ORTUS_NOVA_CP_HOME/workers/$ORTUS_NOVA_WORKER_NAME
+if [[ -z ${ORTUS_NOVA_HATCHET_TOKEN_FILE:-} && -s $ORTUS_NOVA_HOME/hatchet-token ]]; then
+  ORTUS_NOVA_HATCHET_TOKEN_FILE=$ORTUS_NOVA_HOME/hatchet-token
+fi
 render_worker_config "$ORTUS_NOVA_HOME/worker.json" "$ORTUS_NOVA_WORKER_NAME" "$ORTUS_NOVA_CP_PUBLIC_URL" "$ORTUS_NOVA_EGRESS_CA" \
   "$local_tls/worker.crt" "$local_tls/worker.key" "$local_tls/ca.crt"
 "$ORTUS_NOVA_HOME/bin/worker-daemon" check -config "$ORTUS_NOVA_HOME/worker.json" > /dev/null \
