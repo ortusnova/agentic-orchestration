@@ -21,6 +21,7 @@ failed=0
 ok() { echo "ok: $1"; }
 fail() { echo "FAIL: $1"; failed=1; }
 say() { echo "say: $*" >> "$tmp/said"; }
+die() { echo "die: $*" >&2; exit 1; }
 
 mkdir -p "$tmp/bin" "$ORTUS_NOVA_HOME" "$tmp/units"
 printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\n' "$tmp" > "$tmp/bin/systemctl"
@@ -172,6 +173,112 @@ done
 sum=$(sha256sum < "$conf")
 render_worker_config "$conf" taichi "$url" "$tmp/ca.crt" "${tls[@]}"
 [[ $(sha256sum < "$conf") == "$sum" ]] && ok "rendering again changes nothing" || fail "a second render differs"
+
+# homelab_setup / homelab_image_json / homelab_inputs pass SANDBOX_REGISTRY_CACHE
+# from sandbox.env to scripts/vmhost/prepare.sh as VMHOST_REGISTRY_CACHE when set,
+# and leave VMHOST_REGISTRY_CACHE empty when absent.
+check_homelab_registry_cache() {
+  local json_file=$1 want=$2 probe_dir=$tmp/prepare-probe setup_script got
+  rm -rf "$probe_dir"
+  mkdir -p "$probe_dir/scripts/vmhost"
+  cat <<'EOF' > "$probe_dir/scripts/vmhost/prepare.sh"
+#!/bin/sh
+printf '%s' "${VMHOST_REGISTRY_CACHE-__UNSET__}"
+EOF
+  chmod +x "$probe_dir/scripts/vmhost/prepare.sh"
+  setup_script=$(python3 - "$json_file" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+if "smolvm" in data:
+    data = data["smolvm"]["images"]["homelab.smolmachine"]
+print(data["setup"][1])
+PY
+  )
+  got=$(cd "$probe_dir" && sh -c "$(printf '%s\n' "$setup_script" | tail -n 2)")
+  if [[ -z $want ]]; then
+    [[ $got == "" ]] && printf '%s\n' "$setup_script" | grep -q 'VMHOST_REGISTRY_CACHE= scripts/vmhost/prepare.sh'
+  else
+    [[ $got == "$want" ]]
+  fi
+}
+
+reg_cache='docker.io=http://100.96.0.1:5001,ghcr.io=http://100.96.0.1:5002'
+check_homelab_registry_cache "$conf" "" \
+  && ok "homelab_image_json leaves VMHOST_REGISTRY_CACHE empty by default" \
+  || fail "default VMHOST_REGISTRY_CACHE was not empty: $(cat "$conf")"
+
+sb_env=$tmp/sandbox.env
+[[ -z $(homelab_registry_cache "$tmp/missing-sandbox.env") ]] \
+  && ok "homelab_registry_cache returns empty when sandbox.env is absent" \
+  || fail "missing sandbox.env gave non-empty value"
+printf 'SANDBOX_VM_KEY=%s/vm-key\n# SANDBOX_REGISTRY_CACHE=ignored\n' "$tmp" > "$sb_env"
+[[ -z $(homelab_registry_cache "$sb_env") ]] \
+  && ok "homelab_registry_cache returns empty when SANDBOX_REGISTRY_CACHE is absent" \
+  || fail "absent SANDBOX_REGISTRY_CACHE gave: $(homelab_registry_cache "$sb_env")"
+printf 'SANDBOX_VM_KEY=%s/vm-key\nSANDBOX_REGISTRY_CACHE=%s\n' "$tmp" "$reg_cache" > "$sb_env"
+[[ $(homelab_registry_cache "$sb_env") == "$reg_cache" ]] \
+  && ok "homelab_registry_cache reads SANDBOX_REGISTRY_CACHE from sandbox.env" \
+  || fail "sandbox.env read: $(homelab_registry_cache "$sb_env")"
+printf 'export SANDBOX_REGISTRY_CACHE="%s"\n' "$reg_cache" > "$sb_env"
+[[ $(homelab_registry_cache "$sb_env") == "$reg_cache" ]] \
+  && ok "homelab_registry_cache handles export and quoted SANDBOX_REGISTRY_CACHE" \
+  || fail "quoted sandbox.env read: $(homelab_registry_cache "$sb_env")"
+
+ORTUS_NOVA_HOMELAB_IMAGE_JSON=$(homelab_image_json /opt/krunfw "$mounts" "$(homelab_registry_cache "$sb_env")")
+render_worker_config "$conf" taichi "$url" "$tmp/ca.crt" "${tls[@]}"
+"$daemon" check -config "$conf" > "$tmp/out" 2>&1 \
+  && check_homelab_registry_cache "$conf" "$reg_cache" \
+  && ok "homelab_image_json / homelab_setup passes SANDBOX_REGISTRY_CACHE as VMHOST_REGISTRY_CACHE" \
+  || fail "registry cache wiring: $(cat "$tmp/out" "$conf")"
+
+# End-to-end homelab_inputs: reads ~/.config/homelab/sandbox.env and wires
+# SANDBOX_REGISTRY_CACHE into ORTUS_NOVA_HOMELAB_IMAGE_JSON when declared, or
+# leaves VMHOST_REGISTRY_CACHE empty when omitted.
+hl_origin=$tmp/hl-origin.git hl_src=$tmp/hl-src hl_home=$tmp/hl-home hl_krunfw=$tmp/hl-krunfw
+mkdir -p "$hl_krunfw" "$hl_home/.config/homelab"
+echo '{}' > "$hl_krunfw/build.json"
+echo 'AGE-SECRET-KEY-TEST' > "$hl_home/vm-key.txt"
+git init -q --bare "$hl_origin"
+git init -q -b master "$hl_src"
+git -C "$hl_src" config user.email test@example.com
+git -C "$hl_src" config user.name test
+mkdir -p "$hl_src/scripts/smolvm/libkrunfw" "$hl_src/homelab"
+printf '#!/bin/sh\necho "%s"\n' "$hl_krunfw" > "$hl_src/scripts/smolvm/libkrunfw/build.sh"
+chmod +x "$hl_src/scripts/smolvm/libkrunfw/build.sh"
+cat <<'EOF' > "$hl_src/homelab/cache.py"
+import os, sys
+ns = sys.argv[-1]
+base = os.environ.get("HOMELAB_CACHE_HOME", os.path.join(os.environ["HOME"], ".cache"))
+print(os.path.join(base, ns))
+EOF
+git -C "$hl_src" add -A
+git -C "$hl_src" commit -q -m init
+git -C "$hl_src" remote add origin "$hl_origin"
+git -C "$hl_src" push -q origin master
+
+run_homelab_inputs_case() {
+  local out_json=$1
+  mkdir -p "$tmp/hl-inputs-home"
+  (
+    # shellcheck disable=SC2329 # invoked by homelab_inputs
+    homelab_pack() { export ORTUS_NOVA_HOMELAB_PACK=$ORTUS_NOVA_HOME/packs/homelab-test.smolmachine; }
+    HOME=$hl_home ORTUS_NOVA_HOME=$tmp/hl-inputs-home ORTUS_NOVA_HOMELAB_SRC=$hl_src ORTUS_NOVA_HOMELAB_REPO_BASE=master homelab_inputs
+    printf '%s\n' "$ORTUS_NOVA_HOMELAB_IMAGE_JSON" > "$out_json"
+  )
+}
+
+printf 'SANDBOX_VM_KEY=%s/vm-key.txt\nSANDBOX_REGISTRY_CACHE=%s\n' "$hl_home" "$reg_cache" > "$hl_home/.config/homelab/sandbox.env"
+run_homelab_inputs_case "$tmp/hl-img-with-cache.json" \
+  && check_homelab_registry_cache "$tmp/hl-img-with-cache.json" "$reg_cache" \
+  && ok "homelab_inputs passes SANDBOX_REGISTRY_CACHE from sandbox.env to VMHOST_REGISTRY_CACHE" \
+  || fail "homelab_inputs with cache: $(cat "$tmp/hl-img-with-cache.json")"
+
+printf 'SANDBOX_VM_KEY=%s/vm-key.txt\n' "$hl_home" > "$hl_home/.config/homelab/sandbox.env"
+run_homelab_inputs_case "$tmp/hl-img-without-cache.json" \
+  && check_homelab_registry_cache "$tmp/hl-img-without-cache.json" "" \
+  && ok "homelab_inputs leaves VMHOST_REGISTRY_CACHE empty when SANDBOX_REGISTRY_CACHE is absent" \
+  || fail "homelab_inputs without cache: $(cat "$tmp/hl-img-without-cache.json")"
+
 unset ORTUS_NOVA_HOMELAB_PACK ORTUS_NOVA_HOMELAB_IMAGE_JSON ORTUS_NOVA_LIVE_PROOF_PACK ORTUS_NOVA_LIVE_PROOF_IMAGE_JSON ORTUS_NOVA_WORKER_NESTED
 
 # Sortie's agent cap is a ceiling above the workers' run slots, not p1's own
