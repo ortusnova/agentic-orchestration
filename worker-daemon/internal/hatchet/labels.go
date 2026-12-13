@@ -18,9 +18,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
+	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
@@ -61,6 +63,107 @@ const (
 	DeferralSwapIn = "swap_in"
 )
 
+// NumericLabelScale is the fixed-point multiplier applied when encoding
+// fractional worker labels (gpu_vram_gib and psi_*_avg10) as Hatchet v1 gRPC
+// IntValue scalars (hundredths: e.g., 24.0 GiB -> 2400, 12.34% PSI -> 1234) so
+// Hatchet server-side >= and <= DesiredWorkerLabels comparators evaluate
+// numerically.
+const NumericLabelScale = 100
+
+// MaxScaledPSI is the scaled IntValue representing 100.00% PSI, used as the
+// fail-closed upper bound when a host reports a corrupt or out-of-range PSI
+// reading.
+const MaxScaledPSI int32 = 100 * NumericLabelScale
+
+// ScaleNumericLabel converts a non-negative floating-point metric (such as
+// gpu_vram_gib or a PSI percentage) into its [NumericLabelScale] fixed-point
+// int32 representation for Hatchet v1 IntValue comparisons. Non-finite or
+// non-positive values return 0.
+func ScaleNumericLabel(v float64) int32 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	scaled := math.Round(v * NumericLabelScale)
+	if scaled >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	if scaled <= 0 {
+		return 0
+	}
+	return int32(scaled)
+}
+
+// scalePSILabel converts a live PSI avg10 percentage into a scaled IntValue in
+// [0, MaxScaledPSI]. An explicitly unmeasured axis (NaN with PressureKnown ==
+// false and Pressure == PressureOK) encodes as 0 (open gate), matching
+// [WorkerLabels.WorstPressure]. Corrupt or out-of-range figures fail closed at
+// MaxScaledPSI (10000).
+func scalePSILabel(v float64, known bool, pressure string) int32 {
+	if math.IsInf(v, 0) || v < 0 || v > 100 {
+		return MaxScaledPSI
+	}
+	if math.IsNaN(v) {
+		if known || (pressure != "" && pressure != PressureOK) {
+			return MaxScaledPSI
+		}
+		return 0
+	}
+	iv := ScaleNumericLabel(v)
+	if iv > MaxScaledPSI {
+		return MaxScaledPSI
+	}
+	return iv
+}
+
+// NormalizeLabelSlug normalizes a pack image name or warm baseline name into a
+// lowercase ASCII snake_case slug suitable for Hatchet scalar label keys
+// (e.g. "homelab.smolmachine" -> "homelab_smolmachine", "ci-master" -> "ci_master").
+// Returns "" when raw contains no ASCII alphanumeric characters.
+func NormalizeLabelSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSep := true
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastSep = false
+			continue
+		}
+		if !lastSep {
+			b.WriteByte('_')
+			lastSep = true
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+// PackLabelKey returns the normalized Hatchet scalar worker label key for an
+// installed smolvm pack (e.g. "homelab.smolmachine" -> "pack_homelab_smolmachine").
+// Returns "" when image normalizes to an empty slug.
+func PackLabelKey(image string) string {
+	slug := NormalizeLabelSlug(image)
+	if slug == "" {
+		return ""
+	}
+	return "pack_" + slug
+}
+
+// BaselineLabelKey returns the normalized Hatchet scalar worker label key for a
+// cached fast-vm-sandboxes warm baseline (e.g. "ci-master" -> "baseline_ci_master").
+// Returns "" when name normalizes to an empty slug.
+func BaselineLabelKey(name string) string {
+	slug := NormalizeLabelSlug(name)
+	if slug == "" {
+		return ""
+	}
+	return "baseline_" + slug
+}
+
 // WorkerLabels captures the structured capability, live pressure and
 // headroom labels a worker advertises to Hatchet.
 type WorkerLabels struct {
@@ -81,6 +184,13 @@ type WorkerLabels struct {
 	Backend string `json:"backend,omitempty"`
 	// KVM says whether the host offers KVM.
 	KVM bool `json:"kvm,omitempty"`
+	// Packs are the sorted installed smolvm pack names advertised by this
+	// worker (rendered as pack_<slug>="true").
+	Packs []string `json:"packs,omitempty"`
+	// Baselines maps each cached fast-vm-sandboxes warm baseline name to its
+	// storage_compat_hash (or "present" when empty), rendered as
+	// baseline_<slug>="<hash>". Refreshed on every heartbeat.
+	Baselines map[string]string `json:"baselines,omitempty"`
 
 	// Headroom: what the host can give a step now. CPU and DiskGiB can
 	// fall to zero on a host that reserves its CPUs.
@@ -188,6 +298,12 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 		kvm = false
 		nested = false
 	}
+	var packs []string
+	var baselines map[string]string
+	if backend != BackendK8sSandbox {
+		packs = mergePackNames(cfg.Smolvm.Packs, snap.Packs)
+		baselines = baselinesFromSnapshot(snap.Baselines)
+	}
 	return WorkerLabels{
 		DeployEnv:  cfg.DeployEnv,
 		WorkerID:   cfg.WorkerID,
@@ -199,9 +315,55 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 		GPUArch:    gpuArch,
 		Backend:    backend,
 		KVM:        kvm,
+		Packs:      packs,
+		Baselines:  baselines,
 		Sticky:     sticky,
 		Extra:      extra,
 	}
+}
+
+func mergePackNames(configured map[string]string, discovered []string) []string {
+	if len(configured) == 0 && len(discovered) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(configured)+len(discovered))
+	for name := range configured {
+		if n := strings.TrimSpace(name); n != "" {
+			seen[n] = struct{}{}
+		}
+	}
+	for _, name := range discovered {
+		if n := strings.TrimSpace(name); n != "" {
+			seen[n] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func baselinesFromSnapshot(discovered []hostinfo.WarmBaseline) map[string]string {
+	if len(discovered) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(discovered))
+	for _, b := range discovered {
+		name := strings.TrimSpace(b.Name)
+		if name == "" || BaselineLabelKey(name) == "" {
+			continue
+		}
+		out[name] = b.LabelValue()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func safeFloorInt(x float64) int {
@@ -267,6 +429,15 @@ func ApplyHeadroom(l WorkerLabels, cfg config.Config, snap hostinfo.Snapshot) Wo
 			l.DeferralReason = DeferralSwapIn
 		}
 	}
+	if l.Backend == BackendK8sSandbox {
+		l.Packs = nil
+		l.Baselines = nil
+	} else {
+		if snap.Packs != nil || len(cfg.Smolvm.Packs) > 0 {
+			l.Packs = mergePackNames(cfg.Smolvm.Packs, snap.Packs)
+		}
+		l.Baselines = baselinesFromSnapshot(snap.Baselines)
+	}
 	return l
 }
 
@@ -326,6 +497,9 @@ var PSIHigh = 20.0
 var PSICritical = 80.0
 
 func reservedLabelKey(k string) bool {
+	if strings.HasPrefix(k, "pack_") || strings.HasPrefix(k, "baseline_") {
+		return true
+	}
 	switch k {
 	case "deploy_env", "worker_id", "os", "arch", "nested", "gpu", "gpu_vram_gib", "gpu_arch",
 		"backend", "kvm", "cpu", "mem_gib", "disk_gib", "sticky", "pressure", "psi_cpu_avg10",
@@ -367,7 +541,24 @@ func (l WorkerLabels) Map() map[string]any {
 	if l.KVM {
 		m["kvm"] = "true"
 	}
+	for _, pack := range l.Packs {
+		if key := PackLabelKey(pack); key != "" {
+			m[key] = "true"
+		}
+	}
+	for _, name := range sortedKeys(l.Baselines) {
+		val := strings.TrimSpace(l.Baselines[name])
+		if val == "" {
+			continue
+		}
+		if key := BaselineLabelKey(name); key != "" {
+			m[key] = val
+		}
+	}
 	for k, v := range l.Extra {
+		if reservedLabelKey(k) {
+			continue
+		}
 		if _, reserved := m[k]; !reserved {
 			m[k] = v
 		}
@@ -402,14 +593,16 @@ type StepRequirements struct {
 	WorkstreamID string `json:"workstream_id,omitempty"`
 
 	// Capability predicates.
-	Nested         bool              `json:"nested,omitempty"`
-	GPU            string            `json:"gpu,omitempty"`
-	GPUVRAMGiB     float64           `json:"gpu_vram_gib,omitempty"`
-	GPUArch        string            `json:"gpu_arch,omitempty"`
-	OS             string            `json:"os,omitempty"`
-	Arch           string            `json:"arch,omitempty"`
-	Backend        string            `json:"backend,omitempty"`
-	RequiredLabels map[string]string `json:"required_labels,omitempty"`
+	Nested            bool              `json:"nested,omitempty"`
+	GPU               string            `json:"gpu,omitempty"`
+	GPUVRAMGiB        float64           `json:"gpu_vram_gib,omitempty"`
+	GPUArch           string            `json:"gpu_arch,omitempty"`
+	OS                string            `json:"os,omitempty"`
+	Arch              string            `json:"arch,omitempty"`
+	Backend           string            `json:"backend,omitempty"`
+	RequiredPacks     []string          `json:"required_packs,omitempty"`
+	RequiredBaselines []string          `json:"required_baselines,omitempty"`
+	RequiredLabels    map[string]string `json:"required_labels,omitempty"`
 
 	// Resource axes: the least the step needs, Min*, and the most it may
 	// grow to, Max*, on each axis independently. Both are zero when the
@@ -614,10 +807,50 @@ func (r StepRequirements) Validate() error {
 			return fmt.Errorf("%s must not be blank whitespace", s.name)
 		}
 	}
+	for _, p := range r.RequiredPacks {
+		if strings.TrimSpace(p) == "" || PackLabelKey(p) == "" {
+			return fmt.Errorf("required_packs contains invalid pack %q", p)
+		}
+	}
+	seenBaselineHashes := make(map[string]string, len(r.RequiredBaselines))
+	for _, b := range r.RequiredBaselines {
+		name, wantHash, ok := parseBaselineRequirement(b)
+		if !ok {
+			return fmt.Errorf("required_baselines contains invalid baseline %q", b)
+		}
+		if wantHash != "" {
+			if prev, exists := seenBaselineHashes[name]; exists && prev != wantHash {
+				return fmt.Errorf("conflicting required_baselines hash for %q (%q vs %q)", name, prev, wantHash)
+			}
+			seenBaselineHashes[name] = wantHash
+		}
+	}
 	if err := protocol.ValidateRepositories(r.Repositories); err != nil {
 		return err
 	}
 	return nil
+}
+
+// parseBaselineRequirement parses a RequiredBaselines entry of the form
+// "<name>" (requiring any valid cached baseline with that name) or
+// "<name>=<storage_compat_hash>" (requiring an exact compat hash match).
+func parseBaselineRequirement(spec string) (name, wantHash string, ok bool) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return "", "", false
+	}
+	rawName, rawHash, hasEq := strings.Cut(trimmed, "=")
+	name = strings.TrimSpace(rawName)
+	if name == "" || BaselineLabelKey(name) == "" {
+		return "", "", false
+	}
+	if hasEq {
+		wantHash = strings.TrimSpace(rawHash)
+		if wantHash == "" {
+			return "", "", false
+		}
+	}
+	return name, wantHash, true
 }
 
 // Matched reports whether the step declares a resource bound on any axis.
@@ -638,16 +871,177 @@ func (r StepRequirements) NeedsGPU() bool {
 // NeedsBackend reports whether the step requires a sandbox backend.
 func (r StepRequirements) NeedsBackend() bool { return r.Backend != "" }
 
+// NeedsPacks reports whether the step requires one or more smolvm packs.
+func (r StepRequirements) NeedsPacks() bool { return len(r.RequiredPacks) > 0 }
+
+// NeedsBaselines reports whether the step requires one or more warm baselines.
+func (r StepRequirements) NeedsBaselines() bool { return len(r.RequiredBaselines) > 0 }
+
 // CapabilityFree reports whether the step asks for no scarce capability: no
-// nesting, no GPU and no particular backend. Such a step is what Phase 2
-// places on a gVisor worker first, keeping nested and GPU hosts for the
-// steps that need them.
+// nesting, no GPU, no particular backend, and no specific packs or baselines.
+// Such a step is what Phase 2 places on a gVisor worker first, keeping nested
+// and GPU hosts for the steps that need them.
 func (r StepRequirements) CapabilityFree() bool {
-	return !r.NeedsNested() && !r.NeedsGPU() && !r.NeedsBackend()
+	return !r.NeedsNested() && !r.NeedsGPU() && !r.NeedsBackend() && !r.NeedsPacks() && !r.NeedsBaselines()
+}
+
+// DesiredWorkerLabels renders Hatchet v1 gRPC DesiredWorkerLabels constraints
+// for every capability predicate, pack, warm baseline, pressure gate, and
+// numeric headroom floor declared on r. Fractional bounds (gpu_vram_gib) use
+// [ScaleNumericLabel] (x100) to match [protoLabelsOf] on workers.
+func (r StepRequirements) DesiredWorkerLabels() map[string]*v1.DesiredWorkerLabels {
+	out := make(map[string]*v1.DesiredWorkerLabels)
+	reqStr := func(key, val string, comp v1.WorkerLabelComparator) {
+		required := true
+		out[key] = &v1.DesiredWorkerLabels{
+			StrValue:   &val,
+			Required:   &required,
+			Comparator: &comp,
+		}
+	}
+	reqInt := func(key string, val int32, comp v1.WorkerLabelComparator) {
+		required := true
+		out[key] = &v1.DesiredWorkerLabels{
+			IntValue:   &val,
+			Required:   &required,
+			Comparator: &comp,
+		}
+	}
+
+	if r.DeployEnv != "" {
+		reqStr("deploy_env", r.DeployEnv, v1.WorkerLabelComparator_EQUAL)
+	}
+	reqStr("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
+	if r.Nested {
+		reqStr("nested", "true", v1.WorkerLabelComparator_EQUAL)
+	}
+	if r.GPU != "" && r.GPU != "none" {
+		if r.GPU == "any" {
+			reqStr("gpu", "none", v1.WorkerLabelComparator_NOT_EQUAL)
+		} else {
+			reqStr("gpu", r.GPU, v1.WorkerLabelComparator_EQUAL)
+		}
+	}
+	if r.GPUVRAMGiB > 0 {
+		reqInt("gpu_vram_gib", ScaleNumericLabel(r.GPUVRAMGiB), v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL)
+	}
+	if r.GPUArch != "" {
+		reqStr("gpu_arch", r.GPUArch, v1.WorkerLabelComparator_EQUAL)
+	}
+	if r.OS != "" {
+		reqStr("os", r.OS, v1.WorkerLabelComparator_EQUAL)
+	}
+	if r.Arch != "" {
+		reqStr("arch", r.Arch, v1.WorkerLabelComparator_EQUAL)
+	}
+	if r.Backend != "" {
+		reqStr("backend", r.Backend, v1.WorkerLabelComparator_EQUAL)
+	}
+	if r.MinCPU > 0 {
+		reqInt("cpu", clampInt32(int64(r.MinCPU)), v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL)
+	}
+	if r.MinMemGiB > 0 {
+		reqInt("mem_gib", clampInt32(int64(r.MinMemGiB)), v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL)
+	}
+	if r.MinDiskGiB > 0 {
+		reqInt("disk_gib", clampInt32(int64(r.MinDiskGiB)), v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL)
+	}
+	if r.PreferredWorkerID != "" {
+		if r.StickyRequired {
+			reqStr("worker_id", r.PreferredWorkerID, v1.WorkerLabelComparator_EQUAL)
+		} else {
+			val := r.PreferredWorkerID
+			required := false
+			comp := v1.WorkerLabelComparator_EQUAL
+			weight := int32(100)
+			out["worker_id"] = &v1.DesiredWorkerLabels{
+				StrValue:   &val,
+				Required:   &required,
+				Comparator: &comp,
+				Weight:     &weight,
+			}
+		}
+	}
+	for _, img := range sortedUniqueTrimmed(r.RequiredPacks) {
+		if key := PackLabelKey(img); key != "" {
+			reqStr(key, "true", v1.WorkerLabelComparator_EQUAL)
+		}
+	}
+	for _, spec := range sortedUniqueTrimmed(r.RequiredBaselines) {
+		name, wantHash, ok := parseBaselineRequirement(spec)
+		if !ok {
+			continue
+		}
+		key := BaselineLabelKey(name)
+		if wantHash != "" {
+			reqStr(key, wantHash, v1.WorkerLabelComparator_EQUAL)
+		} else if _, exists := out[key]; !exists {
+			reqStr(key, "", v1.WorkerLabelComparator_NOT_EQUAL)
+		}
+	}
+	for _, k := range sortedKeys(r.RequiredLabels) {
+		if k == "" {
+			continue
+		}
+		if _, exists := out[k]; !exists {
+			reqStr(k, r.RequiredLabels[k], v1.WorkerLabelComparator_EQUAL)
+		}
+	}
+	return out
+}
+
+func sortedUniqueTrimmed(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // hasGPU reports whether the worker has a GPU.
 func (l WorkerLabels) hasGPU() bool { return l.GPU != "" && l.GPU != "none" }
+
+func (l WorkerLabels) hasPack(image string) bool {
+	want := strings.TrimSpace(image)
+	if want == "" {
+		return false
+	}
+	for _, p := range l.Packs {
+		if strings.TrimSpace(p) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (l WorkerLabels) baselineValue(name string) (string, bool) {
+	want := strings.TrimSpace(name)
+	if want == "" || len(l.Baselines) == 0 {
+		return "", false
+	}
+	v, ok := l.Baselines[want]
+	if !ok {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", false
+	}
+	return v, true
+}
 
 // MatchResult describes whether a worker can claim a step and whether sticky
 // host affinity was satisfied, with a structured reason when it cannot.
@@ -750,6 +1144,28 @@ func capabilityRefusals(l WorkerLabels, req StepRequirements) []Refusal {
 	}
 	if req.Arch != "" && l.Arch != req.Arch {
 		refuse("arch", fmt.Sprintf("arch mismatch: worker=%q step=%q", l.Arch, req.Arch), 0, 0)
+	}
+	for _, img := range sortedUniqueTrimmed(req.RequiredPacks) {
+		if PackLabelKey(img) == "" {
+			continue
+		}
+		if !l.hasPack(img) {
+			refuse("pack:"+img, fmt.Sprintf("missing required pack %q", img), 0, 0)
+		}
+	}
+	for _, spec := range sortedUniqueTrimmed(req.RequiredBaselines) {
+		name, wantHash, ok := parseBaselineRequirement(spec)
+		if !ok {
+			continue
+		}
+		haveHash, present := l.baselineValue(name)
+		if !present {
+			refuse("baseline:"+name, fmt.Sprintf("missing required warm baseline %q", name), 0, 0)
+			continue
+		}
+		if wantHash != "" && haveHash != wantHash {
+			refuse("baseline:"+name, fmt.Sprintf("warm baseline %q compat hash mismatch: worker=%q step=%q", name, haveHash, wantHash), 0, 0)
+		}
 	}
 	for _, k := range sortedKeys(req.RequiredLabels) {
 		want := req.RequiredLabels[k]
