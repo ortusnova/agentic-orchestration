@@ -291,7 +291,7 @@ func unwrapMCPJSONRPCResult(respBody []byte) (json.RawMessage, error) {
 		return json.RawMessage("{}"), nil
 	}
 	var toolRes struct {
-		IsError           bool `json:"isError,omitempty"`
+		IsError           bool            `json:"isError,omitempty"`
 		StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
 		Content           []struct {
 			Type string `json:"type"`

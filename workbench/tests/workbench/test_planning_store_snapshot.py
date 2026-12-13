@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -12,8 +11,13 @@ from workbench.app import create_app
 
 
 def test_planning_store_snapshot_auth_and_contents(tmp_path: Path):
-    cfg = replace(make_config(tmp_path), sortie_token="internal-ctrl-token-xyz")
-    store_root = cfg.store
+    store_root = tmp_path / "store"
+    store_root.mkdir(parents=True, exist_ok=True)
+    cfg = make_config(
+        store_root,
+        home=tmp_path / "wb-home",
+        sortie_token="internal-ctrl-token-xyz",
+    )
     (store_root / "goals.yaml").write_text(
         "schema_version: 1\nnode:\n  id: ortus-nova-metal\ngoals: []\n",
         encoding="utf-8",

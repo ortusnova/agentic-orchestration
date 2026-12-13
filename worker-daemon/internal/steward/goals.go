@@ -45,22 +45,22 @@ func (s GoalStatus) Valid() bool {
 type WorkClass string
 
 const (
-	WorkClassArchBoundary     WorkClass = "arch-boundary"
+	WorkClassArchBoundary      WorkClass = "arch-boundary"
 	WorkClassAutonomousFeature WorkClass = "autonomous-feature"
-	WorkClassBugfix           WorkClass = "bugfix"
-	WorkClassMaintenance      WorkClass = "maintenance"
-	WorkClassChore            WorkClass = "chore"
-	WorkClassDocs             WorkClass = "docs"
-	WorkClassTest             WorkClass = "test"
-	WorkClassRefactor         WorkClass = "refactor"
-	WorkClassFeature          WorkClass = "feature"
-	WorkClassStory            WorkClass = "story"
-	WorkClassSpecHygiene      WorkClass = "spec-hygiene"
-	WorkClassOps              WorkClass = "ops"
-	WorkClassOpsRemediation   WorkClass = "ops-remediation"
-	WorkClassDependencyUpdate WorkClass = "dependency-update"
-	WorkClassResearchSpike    WorkClass = "research-spike"
-	WorkClassUpstreamContrib  WorkClass = "upstream-contribution"
+	WorkClassBugfix            WorkClass = "bugfix"
+	WorkClassMaintenance       WorkClass = "maintenance"
+	WorkClassChore             WorkClass = "chore"
+	WorkClassDocs              WorkClass = "docs"
+	WorkClassTest              WorkClass = "test"
+	WorkClassRefactor          WorkClass = "refactor"
+	WorkClassFeature           WorkClass = "feature"
+	WorkClassStory             WorkClass = "story"
+	WorkClassSpecHygiene       WorkClass = "spec-hygiene"
+	WorkClassOps               WorkClass = "ops"
+	WorkClassOpsRemediation    WorkClass = "ops-remediation"
+	WorkClassDependencyUpdate  WorkClass = "dependency-update"
+	WorkClassResearchSpike     WorkClass = "research-spike"
+	WorkClassUpstreamContrib   WorkClass = "upstream-contribution"
 )
 
 // Valid reports whether w is a known canonical Rung-4 WorkClass.
