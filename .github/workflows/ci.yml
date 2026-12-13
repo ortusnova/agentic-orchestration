@@ -328,3 +328,102 @@ jobs:
       - name: Start the project and run the scenarios
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: make -C control-plane live-test
+
+  # Mandatory, fail-closed ENV=vm CoW Talos/Flux rehearsal on taichi
+  # (openspec ci-mandatory-vm-rehearsal). Docs-only PRs pass fast on
+  # ubuntu-26.04; any deployable runtime/image change requires a passing
+  # rehearsal on [self-hosted, taichi-warm-vm] and fails closed if offline.
+  warm-vm-plan:
+    name: warm-vm-plan
+    needs: changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      run_warm_vm: ${{ steps.plan.outputs.run_warm_vm }}
+      runs_on: ${{ steps.plan.outputs.runs_on }}
+    steps:
+      - name: Plan ENV=vm rehearsal and verify taichi-warm-vm runner (fail-closed)
+        id: plan
+        env:
+          PLAN_JSON: ${{ needs.changes.outputs.plan }}
+          TAICHI_WARM_VM_ENABLED: ${{ vars.TAICHI_WARM_VM_ENABLED || 'false' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          needs_vm="$(python3 - <<'PY'
+          import json, os
+          plan = json.loads(os.environ["PLAN_JSON"])
+          runtime_keys = (
+              "acp-broker",
+              "control-plane",
+              "smol-builder",
+              "worker-daemon",
+              "workbench",
+              "org-context",
+              "control-plane-live",
+          )
+          print("true" if any((plan.get(k) or {}).get("run") for k in runtime_keys) else "false")
+          PY
+          )"
+
+          runner_ready=false
+          if [ "$TAICHI_WARM_VM_ENABLED" = "true" ]; then
+            runner_ready=true
+          elif command -v gh >/dev/null 2>&1; then
+            online_count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runners" \
+              --jq '[.runners[] | select(.status == "online" and (.labels | any(.name == "taichi-warm-vm")))] | length' \
+              2>/dev/null || echo 0)"
+            if [ "${online_count:-0}" -gt 0 ] 2>/dev/null; then
+              runner_ready=true
+            fi
+          fi
+
+          {
+            echo "### Agentic-Orchestration Warm-VM Rehearsal Plan"
+            echo ""
+            echo "- **ENV=vm rehearsal required:** \`$needs_vm\`"
+            echo "- **taichi-warm-vm runner ready:** \`$runner_ready\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$needs_vm" = "true" ] && [ "$runner_ready" != "true" ]; then
+            {
+              echo ""
+              echo "**FAIL-CLOSED:** Deployable runtime changes require live \`ENV=vm\` rehearsal, but no \`taichi-warm-vm\` runner is enabled or online."
+              echo "Register and start the runner on \`taichi\` with \`homelab/scripts/vmhost/setup-warm-vm-runner.sh\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::ENV=vm rehearsal required for runtime changes, but no taichi-warm-vm runner is enabled/online (failing closed)"
+            exit 1
+          fi
+
+          if [ "$needs_vm" = "true" ]; then
+            echo "run_warm_vm=true" >> "$GITHUB_OUTPUT"
+            echo 'runs_on=["self-hosted","taichi-warm-vm"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "run_warm_vm=false" >> "$GITHUB_OUTPUT"
+            echo 'runs_on=["ubuntu-26.04"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  warm-vm:
+    name: warm-vm
+    needs: [warm-vm-plan, control-plane]
+    runs-on: ${{ fromJSON(needs.warm-vm-plan.outputs.runs_on) }}
+    timeout-minutes: 45
+    steps:
+      - name: Non-runtime PR (no ENV=vm rehearsal required)
+        if: needs.warm-vm-plan.outputs.run_warm_vm != 'true'
+        run: |
+          echo "Non-runtime PR: no ENV=vm rehearsal required." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.warm-vm-plan.outputs.run_warm_vm == 'true'
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Rehearse agent-factory in disposable ENV=vm CoW cluster
+        if: needs.warm-vm-plan.outputs.run_warm_vm == 'true'
+        env:
+          ENV: vm
+        run: |
+          set -euo pipefail
+          deploy/ci/warm-vm-rehearsal.sh --app agent-factory
