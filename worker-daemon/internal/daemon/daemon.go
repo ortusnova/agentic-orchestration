@@ -103,7 +103,12 @@ const DefaultHeartbeat = 5 * time.Second
 // New returns a daemon.
 func New(opt Options) (*Daemon, error) {
 	if opt.Probe == nil {
-		opt.Probe = &hostinfo.Sampler{Slice: opt.Config.CgroupSettings().Slice}
+		opt.Probe = &hostinfo.Sampler{
+			Slice:            opt.Config.CgroupSettings().Slice,
+			PackDir:          opt.Config.Smolvm.PackDir,
+			ConfiguredPacks:  opt.Config.Smolvm.Packs,
+			DisableBaselines: opt.Config.Backend == config.BackendK8sSandbox,
+		}
 	}
 	if opt.Log == nil {
 		opt.Log = slog.Default()

@@ -151,7 +151,7 @@ type Hatchet struct {
 	// ExtraLabels adds optional static worker labels without overriding
 	// reserved capability keys (deploy_env, worker_id, nested, gpu, gpu_vram_gib,
 	// gpu_arch, backend, kvm, cpu, mem_gib, disk_gib, os, arch, sticky, pressure,
-	// psi_*_avg10, pressure_gate_open, deferral_reason).
+	// psi_*_avg10, pressure_gate_open, deferral_reason, pack_*, baseline_*).
 	ExtraLabels map[string]string `json:"extra_labels,omitempty"`
 
 	// ReleaseStewardConfig optionally names an absolute path to the JSON
@@ -795,7 +795,7 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		return fieldError("hatchet.backend", fmt.Sprintf("invalid backend %q", h.Backend))
 	}
 	for k, v := range h.ExtraLabels {
-		if reservedHatchetLabels[k] {
+		if reservedHatchetLabels[k] || strings.HasPrefix(k, "pack_") || strings.HasPrefix(k, "baseline_") {
 			return fieldError("hatchet.extra_labels."+k, "overrides a reserved capability label")
 		}
 		if !labelKeyPattern.MatchString(k) || !labelValuePattern.MatchString(v) {

@@ -10,7 +10,7 @@ import (
 	"math"
 	"net"
 	"net/url"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -98,11 +98,14 @@ type Worker struct {
 	workerID string
 	tenantID string
 	// labels are the labels a heartbeat advertises now; capability are
-	// the labels that never change. Both are guarded by mu.
-	labels     WorkerLabels
-	capability WorkerLabels
-	cancels    map[string]context.CancelCauseFunc
-	running    sync.WaitGroup
+	// the labels that never change; advertisedDynamic tracks pack_* and
+	// baseline_* keys currently advertised to Hatchet so removed entries
+	// are cleared on the next heartbeat. All are guarded by mu.
+	labels            WorkerLabels
+	capability        WorkerLabels
+	advertisedDynamic map[string]struct{}
+	cancels           map[string]context.CancelCauseFunc
+	running           sync.WaitGroup
 
 	listenReset     chan struct{}
 	useLegacyListen atomic.Bool
@@ -126,7 +129,12 @@ func NewWorker(opt Options) (*Worker, error) {
 		return nil, errors.New("hatchet: worker needs at least one step")
 	}
 	if opt.Probe == nil {
-		opt.Probe = &hostinfo.Sampler{Slice: cfg.CgroupSettings().Slice}
+		opt.Probe = &hostinfo.Sampler{
+			Slice:            cfg.CgroupSettings().Slice,
+			PackDir:          cfg.Smolvm.PackDir,
+			ConfiguredPacks:  cfg.Smolvm.Packs,
+			DisableBaselines: cfg.Backend == config.BackendK8sSandbox,
+		}
 	}
 	if opt.Log == nil {
 		opt.Log = slog.Default()
@@ -139,17 +147,24 @@ func NewWorker(opt Options) (*Worker, error) {
 		return nil, err
 	}
 	return &Worker{
-		opts:        opt,
-		log:         opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
-		labels:      BuildLabels(cfg, snap),
-		capability:  BuildCapabilityLabels(cfg, snap),
-		slots:       max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
-		cancels:     map[string]context.CancelCauseFunc{},
-		listenReset: make(chan struct{}, 1),
+		opts:              opt,
+		log:               opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
+		labels:            BuildLabels(cfg, snap),
+		capability:        BuildCapabilityLabels(cfg, snap),
+		advertisedDynamic: map[string]struct{}{},
+		slots:             max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
+		cancels:           map[string]context.CancelCauseFunc{},
+		listenReset:       make(chan struct{}, 1),
 	}, nil
 }
 
 func cloneLabels(l WorkerLabels) WorkerLabels {
+	if len(l.Packs) > 0 {
+		l.Packs = slices.Clone(l.Packs)
+	}
+	if len(l.Baselines) > 0 {
+		l.Baselines = maps.Clone(l.Baselines)
+	}
 	if len(l.Extra) > 0 {
 		l.Extra = maps.Clone(l.Extra)
 	}
@@ -380,11 +395,12 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 	if labels.DeployEnv != cfg.DeployEnv {
 		return fmt.Errorf("hatchet: worker deploy_env mismatch (%q vs %q)", labels.DeployEnv, cfg.DeployEnv)
 	}
+	protoLabels := protoLabelsOf(labels)
 	req := &dispatcher.WorkerRegisterRequest{
 		WorkerName: cfg.WorkerID,
 		Actions:    w.Actions(),
 		SlotConfig: map[string]int32{"default": int32(w.slots)}, // #nosec G115 -- a host's run slots fit an int32
-		Labels:     protoLabelsOf(labels),
+		Labels:     protoLabels,
 		RuntimeInfo: &dispatcher.RuntimeInfo{
 			Language: dispatcher.SDKS_GO.Enum(),
 			Os:       &labels.OS,
@@ -412,30 +428,69 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 	}
 	w.mu.Lock()
 	w.workerID, w.tenantID = resp.GetWorkerId(), resp.GetTenantId()
+	w.advertisedDynamic = dynamicCapabilityKeys(protoLabels)
 	w.mu.Unlock()
 	return nil
 }
 
+func isDynamicCapabilityKey(k string) bool {
+	return strings.HasPrefix(k, "pack_") || strings.HasPrefix(k, "baseline_")
+}
+
+func dynamicCapabilityKeys(m map[string]*dispatcher.WorkerLabels) map[string]struct{} {
+	out := make(map[string]struct{})
+	for k := range m {
+		if isDynamicCapabilityKey(k) {
+			out[k] = struct{}{}
+		}
+	}
+	return out
+}
+
 // protoLabelsOf renders labels for the engine, preserving numeric types as
-// IntValue so Hatchet's >=/<= comparators match.
+// IntValue so Hatchet's >=/<= comparators evaluate numerically. Fractional
+// labels (gpu_vram_gib and psi_*_avg10) are encoded as fixed-point IntValue
+// scaled by [NumericLabelScale] (100, i.e., hundredths); pack_<slug> and
+// baseline_<slug> labels are encoded as scalar StrValue.
 func protoLabelsOf(labels WorkerLabels) map[string]*dispatcher.WorkerLabels {
 	flat := labels.Map()
 	out := make(map[string]*dispatcher.WorkerLabels, len(flat))
 	for k, v := range flat {
+		switch k {
+		case "gpu_vram_gib":
+			vram := labels.GPUVRAMGiB
+			if !labels.hasGPU() {
+				vram = 0
+			}
+			iv := ScaleNumericLabel(vram)
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+			continue
+		case "psi_cpu_avg10":
+			iv := scalePSILabel(labels.PSICPUAvg10, labels.PressureKnown, labels.Pressure)
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+			continue
+		case "psi_mem_avg10":
+			iv := scalePSILabel(labels.PSIMemAvg10, labels.PressureKnown, labels.Pressure)
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+			continue
+		case "psi_io_avg10":
+			iv := scalePSILabel(labels.PSIIOAvg10, labels.PressureKnown, labels.Pressure)
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
+			continue
+		}
 		switch n := v.(type) {
 		case int:
 			iv := clampInt32(int64(n))
 			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
 		case int32:
-			out[k] = &dispatcher.WorkerLabels{IntValue: &n}
+			iv := n
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
 		case int64:
 			iv := clampInt32(n)
 			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
 		case float64:
-			// A label the proto carries as a string, in its shortest
-			// decimal form: each heartbeat refreshes it.
-			s := strconv.FormatFloat(n, 'f', -1, 64)
-			out[k] = &dispatcher.WorkerLabels{StrValue: &s}
+			iv := ScaleNumericLabel(n)
+			out[k] = &dispatcher.WorkerLabels{IntValue: &iv}
 		default:
 			s := fmt.Sprint(v)
 			out[k] = &dispatcher.WorkerLabels{StrValue: &s}
@@ -516,20 +571,40 @@ func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.Dispatcher
 }
 
 // upsertLabels publishes the worker's live labels to the engine, when it
-// serves label upserts; an engine that does not is not an error.
+// serves label upserts; an engine that does not is not an error. Any
+// previously advertised pack_* or baseline_* key that is no longer present is
+// cleared with an empty StrValue so the engine stops matching stale entries.
 func (w *Worker) upsertLabels(ctx context.Context, client dispatcher.DispatcherClient, labels WorkerLabels) error {
-	wid := w.WorkerID()
+	protoLabels := protoLabelsOf(labels)
+	currentDynamic := dynamicCapabilityKeys(protoLabels)
+
+	w.mu.Lock()
+	wid := w.workerID
 	if wid == "" {
+		w.mu.Unlock()
 		return nil
 	}
+	for prevKey := range w.advertisedDynamic {
+		if _, stillPresent := currentDynamic[prevKey]; !stillPresent {
+			empty := ""
+			protoLabels[prevKey] = &dispatcher.WorkerLabels{StrValue: &empty}
+		}
+	}
+	w.mu.Unlock()
+
 	cctx, cancel := callContext(ctx, HeartbeatTimeout)
 	defer cancel()
 	_, err := client.UpsertWorkerLabels(cctx, &dispatcher.UpsertWorkerLabelsRequest{
 		WorkerId: wid,
-		Labels:   protoLabelsOf(labels),
+		Labels:   protoLabels,
 	})
 	if status.Code(err) == codes.Unimplemented || status.Code(err) == codes.NotFound {
 		return nil
+	}
+	if err == nil {
+		w.mu.Lock()
+		w.advertisedDynamic = currentDynamic
+		w.mu.Unlock()
 	}
 	return err
 }
