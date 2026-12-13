@@ -1,0 +1,426 @@
+package apihttp
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+)
+
+type authContextKey struct{}
+
+type authResult struct {
+	evaluated bool
+	principal domain.Principal
+	viaCookie bool
+	errMsg    string
+}
+
+// Authenticator validates incoming HTTP requests across all configured
+// authentication modes and provides reusable authentication, CSRF/Origin, and
+// RBAC middleware.
+type Authenticator struct {
+	cfg    *normalizedConfig
+	signer *cookieSigner
+	oidc   *oidcClient
+}
+
+// NewAuthenticator validates cfg and constructs an Authenticator.
+// Returns an error fail-closed on malformed CIDRs, origins, OIDC settings,
+// scrypt hashes, or missing SessionSecret when cookie-based auth is enabled.
+func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
+	nc, err := normalizeAuthConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var oidc *oidcClient
+	if nc.oidc != nil {
+		oidc = newOIDCClient(nc.oidc, nc.now)
+	}
+	var signer *cookieSigner
+	if nc.sessionSecret != "" {
+		signer = newCookieSigner(nc.sessionSecret, nc.sessionMaxAge, nc.loginMaxAge, nc.now)
+	}
+	return &Authenticator{
+		cfg:    nc,
+		signer: signer,
+		oidc:   oidc,
+	}, nil
+}
+
+// ContextWithPrincipal returns a derived context carrying p as the
+// authenticated principal. Useful for tests and internal adapters.
+func ContextWithPrincipal(ctx context.Context, p domain.Principal) context.Context {
+	return context.WithValue(ctx, authContextKey{}, authResult{
+		evaluated: true,
+		principal: p,
+	})
+}
+
+// PrincipalFromContext returns the authenticated domain.Principal stored in ctx,
+// or false if no valid authenticated principal is present (fail-closed).
+func PrincipalFromContext(ctx context.Context) (domain.Principal, bool) {
+	if ctx == nil {
+		return domain.Principal{}, false
+	}
+	res, ok := authResultFromContext(ctx)
+	if !ok || !res.principal.IsAuthenticated() {
+		return domain.Principal{}, false
+	}
+	return res.principal, true
+}
+
+func authResultFromContext(ctx context.Context) (authResult, bool) {
+	if ctx == nil {
+		return authResult{}, false
+	}
+	res, ok := ctx.Value(authContextKey{}).(authResult)
+	return res, ok
+}
+
+// Authenticate resolves any valid credentials on the request into a
+// domain.Principal stored in r.Context() before calling next. It does not block
+// unauthenticated requests on its own; compose with RequireAuthenticated or a
+// role middleware to enforce authentication.
+func (a *Authenticator) Authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = a.ensureAuthenticated(r)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireAuthenticated enforces that the request carries a valid authenticated
+// domain.Principal, returning 401 Unauthorized fail-closed otherwise.
+func (a *Authenticator) RequireAuthenticated(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = a.ensureAuthenticated(r)
+		res, _ := authResultFromContext(r.Context())
+		if !res.principal.IsAuthenticated() {
+			msg := res.errMsg
+			if msg == "" {
+				msg = "sign in first"
+			}
+			writeError(w, http.StatusUnauthorized, "unauthorized", msg)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireRole returns middleware enforcing authentication (401) and that the
+// principal holds the exact canonical RBAC role (403). Invalid roles fail closed.
+func (a *Authenticator) RequireRole(role domain.Role) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return a.RequireAuthenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := PrincipalFromContext(r.Context())
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
+				return
+			}
+			if !p.HasRole(role) {
+				writeError(w, http.StatusForbidden, "role_required", "this action requires the "+string(role)+" role")
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+	}
+}
+
+// RequireOperator enforces authentication (401) and at least operator access (403).
+func (a *Authenticator) RequireOperator(next http.Handler) http.Handler {
+	return a.RequireAuthenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := PrincipalFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
+			return
+		}
+		if !p.CanOperate() {
+			writeError(w, http.StatusForbidden, "role_required", "this action requires the operator role")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+// RequirePlanner enforces authentication (401) and planner or approver access (403).
+func (a *Authenticator) RequirePlanner(next http.Handler) http.Handler {
+	return a.RequireAuthenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := PrincipalFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
+			return
+		}
+		if !p.CanPlan() {
+			writeError(w, http.StatusForbidden, "role_required", "this action requires the planner role")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+// RequireApprover returns middleware enforcing authentication (401), the
+// approver role (403 role_required), and when requireMFA is true, RFC 8176 MFA
+// / WebAuthn AMR claims (403 mfa_required).
+func (a *Authenticator) RequireApprover(requireMFA bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return a.RequireAuthenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := PrincipalFromContext(r.Context())
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
+				return
+			}
+			if !p.CanApprove() {
+				writeError(w, http.StatusForbidden, "role_required", "this action requires the approver role")
+				return
+			}
+			if requireMFA && !p.HasMFA() {
+				writeError(w, http.StatusForbidden, "mfa_required", "this action requires MFA step-up authentication")
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+	}
+}
+
+func (a *Authenticator) ensureAuthenticated(r *http.Request) *http.Request {
+	if res, ok := authResultFromContext(r.Context()); ok && res.evaluated {
+		return r
+	}
+	res := a.resolveRequest(r)
+	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, res))
+}
+
+func (a *Authenticator) resolveRequest(r *http.Request) authResult {
+	// 1. Explicit Authorization: Bearer credential (static operator token OR OIDC / Device Flow JWT).
+	// When an Authorization: Bearer header is present, it is authoritative and fails closed
+	// without falling through to ambient cookies or proxy headers.
+	if rawAuth := strings.TrimSpace(r.Header.Get("Authorization")); rawAuth != "" {
+		scheme, token, hasSep := strings.Cut(rawAuth, " ")
+		if strings.EqualFold(scheme, "bearer") {
+			tok := strings.TrimSpace(token)
+			if !hasSep || tok == "" {
+				return authResult{evaluated: true, errMsg: "invalid bearer token"}
+			}
+			if p, ok := a.matchStaticBearerToken(tok); ok {
+				return authResult{evaluated: true, principal: p}
+			}
+			if a.oidc != nil {
+				claims, err := a.oidc.ValidateBearerToken(r.Context(), tok)
+				if err != nil {
+					return authResult{evaluated: true, errMsg: "invalid bearer token: " + err.Error()}
+				}
+				p := a.oidc.principalFromClaims(claims, false)
+				if !p.IsAuthenticated() {
+					return authResult{evaluated: true, errMsg: "invalid bearer token claims"}
+				}
+				return authResult{evaluated: true, principal: p}
+			}
+			return authResult{evaluated: true, errMsg: "invalid bearer token"}
+		}
+	}
+
+	// 2. Authentik reverse-proxy forward-auth headers (trusted peers only, fail-closed).
+	if a.cfg.proxy.enabled && a.isTrustedProxyRequest(r) {
+		if p, ok := a.resolveProxyPrincipal(r); ok {
+			return authResult{evaluated: true, principal: p}
+		}
+	}
+
+	// 3. Signed HMAC-SHA256 session cookie (only when Local or OIDC browser login is enabled).
+	if a.sessionCookieEnabled() && a.signer != nil {
+		if cookie, err := r.Cookie(a.cfg.sessionCookieName); err == nil && cookie.Value != "" {
+			if p, ok := a.signer.verifySession(cookie.Value); ok && a.isCookieMethodEnabled(p.AuthMethod) {
+				return authResult{
+					evaluated: true,
+					principal: p,
+					viaCookie: true,
+				}
+			}
+			return authResult{evaluated: true, errMsg: "invalid or expired session"}
+		}
+	}
+
+	return authResult{evaluated: true, errMsg: "sign in first"}
+}
+
+func (a *Authenticator) matchStaticBearerToken(candidate string) (domain.Principal, bool) {
+	if len(a.cfg.bearerTokens) == 0 {
+		return domain.Principal{}, false
+	}
+	candDigest := sha256.Sum256([]byte(candidate))
+	matchedIdx := -1
+	for i, entry := range a.cfg.bearerTokens {
+		wantDigest := sha256.Sum256([]byte(entry.token))
+		if subtle.ConstantTimeCompare(candDigest[:], wantDigest[:]) == 1 {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx < 0 {
+		return domain.Principal{}, false
+	}
+	entry := a.cfg.bearerTokens[matchedIdx]
+	return domain.Principal{
+		Issuer:     TokenIssuer,
+		Subject:    entry.subject,
+		Username:   entry.username,
+		Email:      entry.email,
+		Name:       entry.name,
+		UID:        entry.subject,
+		Roles:      slices.Clone(entry.roles),
+		AuthMethod: domain.AuthMethodBearerToken,
+	}, true
+}
+
+func (a *Authenticator) resolveProxyPrincipal(r *http.Request) (domain.Principal, bool) {
+	username := strings.TrimSpace(r.Header.Get(a.cfg.proxy.userHeader))
+	if username == "" {
+		return domain.Principal{}, false
+	}
+	groups := ParseGroupList(r.Header.Get(a.cfg.proxy.groupsHeader))
+	roles := mapGroupsToRoles(
+		groups,
+		a.cfg.proxy.approverGroups,
+		a.cfg.proxy.plannerGroups,
+		a.cfg.proxy.operatorGroups,
+		a.cfg.proxy.defaultRole,
+	)
+	uid := strings.TrimSpace(r.Header.Get(a.cfg.proxy.uidHeader))
+	sub := uid
+	if sub == "" {
+		sub = username
+	}
+	name := strings.TrimSpace(r.Header.Get(a.cfg.proxy.nameHeader))
+	if name == "" {
+		name = username
+	}
+	email := strings.TrimSpace(r.Header.Get(a.cfg.proxy.emailHeader))
+	amr := parseAMRHeader(r.Header.Get(a.cfg.proxy.amrHeader))
+
+	return domain.Principal{
+		Issuer:     ProxyIssuer,
+		Subject:    sub,
+		Username:   username,
+		Email:      email,
+		Name:       name,
+		UID:        uid,
+		Roles:      roles,
+		Groups:     groups,
+		AuthMethod: domain.AuthMethodAuthentikProxy,
+		AMR:        amr,
+	}, true
+}
+
+func parseAMRHeader(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	replacer := strings.NewReplacer("|", ",", ";", ",", " ", ",")
+	parts := strings.Split(replacer.Replace(raw), ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		clean := strings.ToLower(strings.TrimSpace(p))
+		if clean == "" || slices.Contains(out, clean) {
+			continue
+		}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func (a *Authenticator) isTrustedProxyRequest(r *http.Request) bool {
+	if !a.cfg.trustProxyHeaders {
+		return false
+	}
+	if len(a.cfg.trustedProxyNets) == 0 {
+		return true
+	}
+	peerIP, ok := parseRemoteIP(r.RemoteAddr)
+	if !ok {
+		return false
+	}
+	for _, pfx := range a.cfg.trustedProxyNets {
+		if pfx.Contains(peerIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		trimmed = host
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (a *Authenticator) proxyAuthActive() bool {
+	return a.cfg.proxy.enabled && a.cfg.trustProxyHeaders
+}
+
+func (a *Authenticator) oidcBrowserEnabled() bool {
+	return a.cfg.oidc != nil && a.cfg.oidc.browserLogin && a.signer != nil
+}
+
+func (a *Authenticator) sessionCookieEnabled() bool {
+	return a.cfg.local.enabled || a.oidcBrowserEnabled()
+}
+
+func (a *Authenticator) isCookieMethodEnabled(m domain.AuthMethod) bool {
+	switch m {
+	case domain.AuthMethodLocalScrypt:
+		return a.cfg.local.enabled
+	case domain.AuthMethodOIDC:
+		return a.oidcBrowserEnabled()
+	default:
+		return false
+	}
+}
+
+func (a *Authenticator) enabledModes() []string {
+	var modes []string
+	if a.proxyAuthActive() {
+		modes = append(modes, string(domain.AuthMethodAuthentikProxy))
+	}
+	if a.oidc != nil {
+		modes = append(modes, string(domain.AuthMethodOIDC), string(domain.AuthMethodOIDCDevice))
+	}
+	if a.cfg.local.enabled {
+		modes = append(modes, string(domain.AuthMethodLocalScrypt))
+	}
+	if len(a.cfg.bearerTokens) > 0 {
+		modes = append(modes, string(domain.AuthMethodBearerToken))
+	}
+	if modes == nil {
+		return []string{}
+	}
+	return modes
+}
+
+func (a *Authenticator) primaryMode() string {
+	switch {
+	case a.proxyAuthActive():
+		return "proxy"
+	case a.oidc != nil:
+		return "oidc"
+	case a.cfg.local.enabled:
+		return "local"
+	case len(a.cfg.bearerTokens) > 0:
+		return "token"
+	default:
+		return "none"
+	}
+}

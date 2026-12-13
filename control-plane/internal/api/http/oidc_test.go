@@ -1,0 +1,653 @@
+package apihttp
+
+import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"maps"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+)
+
+type fakeAuthCode struct {
+	nonce         string
+	codeChallenge string
+	redirectURI   string
+	clientID      string
+}
+
+type fakeOIDCProvider struct {
+	server *httptest.Server
+
+	mu             sync.Mutex
+	rsaKey         *rsa.PrivateKey
+	rsaKid         string
+	ecKey          *ecdsa.PrivateKey
+	ecKid          string
+	jwksReads      int
+	codes          map[string]fakeAuthCode
+	defaultClaims  map[string]any
+	claimOverrides map[string]any
+	signWithKey    *rsa.PrivateKey
+	issuedTokens   []string
+	now            func() time.Time
+}
+
+func newFakeOIDCProvider(t *testing.T, now func() time.Time) *fakeOIDCProvider {
+	t.Helper()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ec key: %v", err)
+	}
+
+	p := &fakeOIDCProvider{
+		rsaKey: rsaKey,
+		rsaKid: "rsa-k1",
+		ecKey:  ecKey,
+		ecKid:  "ec-k1",
+		codes:  make(map[string]fakeAuthCode),
+		defaultClaims: map[string]any{
+			"sub":                "ana-sub-1",
+			"preferred_username": "ana",
+			"name":               "Ana Ruiz",
+			"email":              "ana@example.com",
+			"groups":             []string{"eng", "plan-approvers"},
+			"amr":                []string{"pwd", "hwk"},
+		},
+		now: now,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/openid-configuration", p.handleDiscovery)
+	mux.HandleFunc("GET /jwks", p.handleJWKS)
+	mux.HandleFunc("POST /token", p.handleToken)
+	p.server = httptest.NewServer(mux)
+	t.Cleanup(p.server.Close)
+	return p
+}
+
+func (p *fakeOIDCProvider) issuer() string {
+	return p.server.URL
+}
+
+func (p *fakeOIDCProvider) rotateKeys(t *testing.T) {
+	t.Helper()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rotate rsa key: %v", err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("rotate ec key: %v", err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rsaKey = rsaKey
+	p.rsaKid += "-rot"
+	p.ecKey = ecKey
+	p.ecKid += "-rot"
+}
+
+func (p *fakeOIDCProvider) jwksReadCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.jwksReads
+}
+
+func (p *fakeOIDCProvider) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(OIDCDiscovery{
+		Issuer:                      p.server.URL,
+		AuthorizationEndpoint:       p.server.URL + "/authorize",
+		TokenEndpoint:               p.server.URL + "/token",
+		JWKSURI:                     p.server.URL + "/jwks",
+		EndSessionEndpoint:          p.server.URL + "/logout",
+		DeviceAuthorizationEndpoint: p.server.URL + "/device",
+	})
+}
+
+func (p *fakeOIDCProvider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	p.mu.Lock()
+	p.jwksReads++
+	rsaPub := p.rsaKey.PublicKey
+	rsaKid := p.rsaKid
+	ecPub := p.ecKey.PublicKey
+	ecKid := p.ecKid
+	p.mu.Unlock()
+
+	eBytes := big.NewInt(int64(rsaPub.E)).Bytes()
+	ecBytes, err := ecPub.Bytes()
+	if err != nil || len(ecBytes) != 65 || ecBytes[0] != 0x04 {
+		http.Error(w, "invalid ec pubkey", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(jwksDocument{
+		Keys: []jwkKey{
+			{
+				Kty: "RSA",
+				Use: "sig",
+				Alg: "RS256",
+				Kid: rsaKid,
+				N:   base64.RawURLEncoding.EncodeToString(rsaPub.N.Bytes()),
+				E:   base64.RawURLEncoding.EncodeToString(eBytes),
+			},
+			{
+				Kty: "EC",
+				Use: "sig",
+				Alg: "ES256",
+				Kid: ecKid,
+				Crv: "P-256",
+				X:   base64.RawURLEncoding.EncodeToString(ecBytes[1:33]),
+				Y:   base64.RawURLEncoding.EncodeToString(ecBytes[33:65]),
+			},
+		},
+	})
+}
+
+func (p *fakeOIDCProvider) authorize(t *testing.T, authLocation string) (code, state string) {
+	t.Helper()
+	u, err := url.Parse(authLocation)
+	if err != nil {
+		t.Fatalf("parse auth location: %v", err)
+	}
+	q := u.Query()
+	if q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" {
+		t.Fatalf("missing S256 PKCE challenge in %s", authLocation)
+	}
+	code = "code-" + q.Get("state")
+	p.mu.Lock()
+	p.codes[code] = fakeAuthCode{
+		nonce:         q.Get("nonce"),
+		codeChallenge: q.Get("code_challenge"),
+		redirectURI:   q.Get("redirect_uri"),
+		clientID:      q.Get("client_id"),
+	}
+	p.mu.Unlock()
+	return code, q.Get("state")
+}
+
+func (p *fakeOIDCProvider) handleToken(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	code := r.FormValue("code")
+	verifier := r.FormValue("code_verifier")
+
+	p.mu.Lock()
+	entry, ok := p.codes[code]
+	delete(p.codes, code)
+	p.mu.Unlock()
+	if !ok {
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+		return
+	}
+
+	// Verify PKCE S256 challenge.
+	sum := sha256.Sum256([]byte(verifier))
+	gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	if gotChallenge != entry.codeChallenge {
+		http.Error(w, `{"error":"invalid_grant","error_description":"pkce mismatch"}`, http.StatusBadRequest)
+		return
+	}
+
+	now := p.now().UTC()
+	p.mu.Lock()
+	claims := make(map[string]any, len(p.defaultClaims)+6)
+	maps.Copy(claims, p.defaultClaims)
+	claims["iss"] = p.server.URL
+	claims["aud"] = entry.clientID
+	claims["nonce"] = entry.nonce
+	claims["iat"] = now.Unix()
+	claims["exp"] = now.Add(15 * time.Minute).Unix()
+	maps.Copy(claims, p.claimOverrides)
+	overrideKey := p.signWithKey
+	p.mu.Unlock()
+
+	idToken := p.signRS256(claims, overrideKey)
+	p.mu.Lock()
+	p.issuedTokens = append(p.issuedTokens, idToken)
+	p.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"id_token":     idToken,
+		"access_token": "provider-secret-access-token",
+		"token_type":   "Bearer",
+	})
+}
+
+func (p *fakeOIDCProvider) signRS256(claims map[string]any, keyOverride *rsa.PrivateKey) string {
+	p.mu.Lock()
+	key := p.rsaKey
+	kid := p.rsaKid
+	p.mu.Unlock()
+	if keyOverride != nil {
+		key = keyOverride
+	}
+
+	hdrBytes, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid})
+	payBytes, _ := json.Marshal(claims)
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payBytes)
+	sum := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		panic(err)
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func (p *fakeOIDCProvider) signES256(claims map[string]any) string {
+	p.mu.Lock()
+	key := p.ecKey
+	kid := p.ecKid
+	p.mu.Unlock()
+
+	hdrBytes, _ := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
+	payBytes, _ := json.Marshal(claims)
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payBytes)
+	sum := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, key, sum[:])
+	if err != nil {
+		panic(err)
+	}
+	sig := make([]byte, 64)
+	rBytes := r.Bytes()
+	sBytes := s.Bytes()
+	copy(sig[32-len(rBytes):32], rBytes)
+	copy(sig[64-len(sBytes):64], sBytes)
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func signFakeHS256(claims map[string]any, secret string) string {
+	hdrBytes, _ := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	payBytes, _ := json.Marshal(claims)
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payBytes)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(signingInput))
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestOIDCPKCERoundTripOpenRedirectRotationAndRefusals(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	provider := newFakeOIDCProvider(t, func() time.Time { return now })
+
+	auth, err := NewAuthenticator(AuthConfig{
+		SessionSecret: "oidc-session-secret",
+		OIDC: &OIDCConfig{
+			Issuer:         provider.issuer(),
+			ClientID:       "ao-web",
+			ClientSecret:   "web-client-secret",
+			RedirectURL:    "https://ao.example.com/api/auth/callback",
+			ApproverGroups: []string{"plan-approvers"},
+			PlannerGroups:  []string{"eng"},
+			HTTPClient:     provider.server.Client(),
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	h := NewAuthRouter(auth).Handler()
+
+	runPKCE := func(nextPath string, tamperState bool, prevCookies []*http.Cookie) (*httptest.ResponseRecorder, []*http.Cookie) {
+		loginReq := httptest.NewRequest(http.MethodGet, "/api/auth/login?next="+url.QueryEscape(nextPath), http.NoBody)
+		for _, c := range prevCookies {
+			loginReq.AddCookie(c)
+		}
+		loginRec := httptest.NewRecorder()
+		h.ServeHTTP(loginRec, loginReq)
+		if loginRec.Code != http.StatusFound {
+			t.Fatalf("GET /api/auth/login status = %d, body = %s", loginRec.Code, loginRec.Body.String())
+		}
+		loc := loginRec.Header().Get("Location")
+		if !strings.HasPrefix(loc, provider.issuer()+"/authorize?") {
+			t.Fatalf("unexpected authorize redirect: %s", loc)
+		}
+		code, state := provider.authorize(t, loc)
+		if tamperState {
+			state = "forged-state"
+		}
+
+		cbReq := httptest.NewRequest(http.MethodGet, "/api/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state), http.NoBody)
+		for _, c := range prevCookies {
+			cbReq.AddCookie(c)
+		}
+		for _, c := range loginRec.Result().Cookies() {
+			cbReq.AddCookie(c)
+		}
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		return cbRec, cbRec.Result().Cookies()
+	}
+
+	// 1. Successful PKCE login sets session cookie and redirects to relative next path.
+	cbRec, cbCookies := runPKCE("/#/projects/demo", false, nil)
+	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/#/projects/demo" {
+		t.Fatalf("expected 302 -> /#/projects/demo, got %d -> %s", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+
+	var sessCookie *http.Cookie
+	for _, c := range cbCookies {
+		if c.Name == DefaultSessionCookieName && c.Value != "" {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("missing or insecure session cookie: %+v", cbCookies)
+	}
+
+	// Provider tokens must never leak into response headers or body.
+	meReq := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
+	meReq.AddCookie(sessCookie)
+	meRec := httptest.NewRecorder()
+	h.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/me status = %d, body = %s", meRec.Code, meRec.Body.String())
+	}
+	var me meResponse
+	if err := json.Unmarshal(meRec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode /api/me: %v", err)
+	}
+	if me.AuthMethod != domain.AuthMethodOIDC || me.Username != "ana" || !me.CanApprove || !me.HasMFA {
+		t.Fatalf("unexpected OIDC /api/me: %+v", me)
+	}
+	for _, tok := range append(slices.Clone(provider.issuedTokens), "provider-secret-access-token", "web-client-secret") {
+		if strings.Contains(cbRec.Body.String(), tok) || strings.Contains(meRec.Body.String(), tok) ||
+			strings.Contains(cbRec.Header().Get("Set-Cookie"), tok) {
+			t.Fatalf("provider token or secret leaked in response")
+		}
+	}
+
+	// 2. Open redirect protection on next parameter.
+	for _, evilNext := range []string{"https://evil.example/", "//evil.example/path", "/\\evil.example", "/ok\r\nSet-Cookie: x=1"} {
+		rec, _ := runPKCE(evilNext, false, nil)
+		if rec.Header().Get("Location") != "/" {
+			t.Fatalf("open redirect not sanitized for %q: got %q", evilNext, rec.Header().Get("Location"))
+		}
+	}
+
+	// 3. Key rotation triggers JWKS refresh and succeeds seamlessly.
+	readsBefore := provider.jwksReadCount()
+	provider.rotateKeys(t)
+	recRot, _ := runPKCE("/#/rotated", false, nil)
+	if recRot.Code != http.StatusFound || recRot.Header().Get("Location") != "/#/rotated" {
+		t.Fatalf("post-rotation PKCE login failed: %d -> %s", recRot.Code, recRot.Header().Get("Location"))
+	}
+	if provider.jwksReadCount() != readsBefore+1 {
+		t.Fatalf("expected JWKS reads to increment by 1 on rotation: before=%d after=%d", readsBefore, provider.jwksReadCount())
+	}
+
+	// 4. Logout returns provider end_session_url and clears session cookie.
+	logoutReq := httptest.NewRequest(http.MethodPost, "http://ao.example.com/api/logout", http.NoBody)
+	logoutReq.Header.Set("Origin", "http://ao.example.com")
+	logoutReq.AddCookie(sessCookie)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/logout status = %d", logoutRec.Code)
+	}
+	var logoutResp map[string]any
+	if err := json.Unmarshal(logoutRec.Body.Bytes(), &logoutResp); err != nil {
+		t.Fatalf("decode logout: %v", err)
+	}
+	if logoutResp["end_session_url"] != provider.issuer()+"/logout" {
+		t.Fatalf("unexpected end_session_url: %+v", logoutResp)
+	}
+
+	// 5. Refused callbacks clear any earlier session and redirect to /#/signin?error=...
+	forgedKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	refusals := []struct {
+		name        string
+		tamperState bool
+		overrides   map[string]any
+		forgedKey   *rsa.PrivateKey
+		wantReason  string
+	}{
+		{"tampered_state", true, nil, nil, "unverified"},
+		{"bad_nonce", false, map[string]any{"nonce": "wrong"}, nil, "unverified"},
+		{"bad_issuer", false, map[string]any{"iss": "https://evil.example"}, nil, "unverified"},
+		{"bad_audience", false, map[string]any{"aud": "other-client"}, nil, "unverified"},
+		{"expired_token", false, map[string]any{"exp": now.Add(-10 * time.Minute).Unix()}, nil, "unverified"},
+		{"forged_sig", false, nil, forgedKey, "unverified"},
+		{"no_role", false, map[string]any{"groups": []string{"visitors"}}, nil, "no_role"},
+	}
+
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			provider.mu.Lock()
+			provider.claimOverrides = tc.overrides
+			provider.signWithKey = tc.forgedKey
+			provider.mu.Unlock()
+			t.Cleanup(func() {
+				provider.mu.Lock()
+				provider.claimOverrides = nil
+				provider.signWithKey = nil
+				provider.mu.Unlock()
+			})
+
+			rec, cookies := runPKCE("/#/x", tc.tamperState, []*http.Cookie{sessCookie})
+			wantLoc := "/#/signin?error=" + tc.wantReason
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != wantLoc {
+				t.Fatalf("got %d -> %s, want 302 -> %s", rec.Code, rec.Header().Get("Location"), wantLoc)
+			}
+			clearedSess := false
+			for _, c := range cookies {
+				if c.Name == DefaultSessionCookieName && c.MaxAge < 0 {
+					clearedSess = true
+				}
+			}
+			if !clearedSess {
+				t.Fatalf("expected refused callback to clear earlier session cookie")
+			}
+		})
+	}
+
+	// 6. Expired login cookie and provider error query refuse cleanly and clear earlier session.
+	t.Run("expired_login_cookie", func(t *testing.T) {
+		loginRec := httptest.NewRecorder()
+		h.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/api/auth/login", http.NoBody))
+		code, state := provider.authorize(t, loginRec.Header().Get("Location"))
+		cbReq := httptest.NewRequest(http.MethodGet, "/api/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state), http.NoBody)
+		cbReq.AddCookie(sessCookie)
+		// Omit login cookie to simulate expiration.
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/#/signin?error=expired" {
+			t.Fatalf("expected 302 -> /#/signin?error=expired, got %d -> %s", cbRec.Code, cbRec.Header().Get("Location"))
+		}
+	})
+
+	t.Run("provider_refused_error_param", func(t *testing.T) {
+		cbReq := httptest.NewRequest(http.MethodGet, "/api/auth/callback?error=access_denied", http.NoBody)
+		cbReq.AddCookie(sessCookie)
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/#/signin?error=provider_refused" {
+			t.Fatalf("expected 302 -> /#/signin?error=provider_refused, got %d -> %s", cbRec.Code, cbRec.Header().Get("Location"))
+		}
+	})
+}
+
+func TestCoexistingAuthentikForwardAuthAndOIDCDeviceFlowBearerJWT(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	provider := newFakeOIDCProvider(t, func() time.Time { return now })
+
+	auth, err := NewAuthenticator(AuthConfig{
+		SessionSecret:     "coexist-secret",
+		TrustProxyHeaders: true,
+		TrustedProxyCIDRs: []string{"10.0.0.0/8"},
+		Proxy: ProxyAuthConfig{
+			Enabled:        true,
+			ApproverGroups: []string{"approvers"},
+			PlannerGroups:  []string{"planners"},
+		},
+		OIDC: &OIDCConfig{
+			Issuer:         provider.issuer(),
+			ClientID:       "ao-web",
+			DeviceClientID: "ao-cli",
+			RedirectURL:    "https://ao.example.com/api/auth/callback",
+			ApproverGroups: []string{"approvers"},
+			PlannerGroups:  []string{"planners"},
+			OperatorGroups: []string{"operators"},
+			HTTPClient:     provider.server.Client(),
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	auth.RegisterAuthRoutes(mux)
+	mux.Handle("POST /api/v1/stories/s1/approve",
+		auth.RequireOrigin(auth.RequireApprover(true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, _ := PrincipalFromContext(r.Context())
+			writeJSON(w, http.StatusOK, map[string]any{
+				"actor":       p.Username,
+				"auth_method": p.AuthMethod,
+				"amr":         p.NormalizedAMR(),
+			})
+		}))),
+	)
+
+	// 1. /api/auth/mode exposes BOTH proxy_auth and OIDC browser + RFC 8628 Device Flow metadata.
+	modeRec := httptest.NewRecorder()
+	mux.ServeHTTP(modeRec, httptest.NewRequest(http.MethodGet, "/api/auth/mode", http.NoBody))
+	if modeRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/auth/mode status = %d", modeRec.Code)
+	}
+	var modeResp authModeResponse
+	if err := json.Unmarshal(modeRec.Body.Bytes(), &modeResp); err != nil {
+		t.Fatalf("decode mode: %v", err)
+	}
+	if modeResp.Mode != "proxy" || !modeResp.ProxyAuth || !modeResp.OIDCEnabled || modeResp.OIDC == nil {
+		t.Fatalf("expected proxy + oidc coexistence in /api/auth/mode: %+v", modeResp)
+	}
+	if !modeResp.OIDC.DeviceFlow ||
+		modeResp.OIDC.DeviceAuthorizationEndpoint != provider.issuer()+"/device" ||
+		modeResp.OIDC.TokenEndpoint != provider.issuer()+"/token" ||
+		modeResp.OIDC.DeviceClientID != "ao-cli" ||
+		modeResp.OIDC.Issuer != provider.issuer() {
+		t.Fatalf("missing or wrong device-flow metadata in /api/auth/mode: %+v", modeResp.OIDC)
+	}
+
+	// 2. Authentik forward-auth request from trusted proxy works on the same server.
+	proxyReq := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
+	proxyReq.RemoteAddr = "10.1.2.3:4444"
+	proxyReq.Header.Set("X-authentik-username", "web-user")
+	proxyReq.Header.Set("X-authentik-groups", "planners")
+	proxyRec := httptest.NewRecorder()
+	mux.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusOK {
+		t.Fatalf("forward-auth /api/me status = %d, body = %s", proxyRec.Code, proxyRec.Body.String())
+	}
+
+	// 3. RFC 8628 Device Flow ES256 Bearer JWT from `ao login` works simultaneously (even from external peer IP and without Origin header!).
+	deviceJWT := provider.signES256(map[string]any{
+		"iss":                provider.issuer(),
+		"sub":                "cli-user-42",
+		"preferred_username": "cli-operator",
+		"email":              "cli@example.com",
+		"aud":                "ao-cli",
+		"groups":             []string{"approvers"},
+		"amr":                []string{"mfa", "hwk"},
+		"iat":                now.Unix(),
+		"exp":                now.Add(10 * time.Minute).Unix(),
+	})
+	cliReq := httptest.NewRequest(http.MethodPost, "/api/v1/stories/s1/approve", http.NoBody)
+	cliReq.RemoteAddr = "203.0.113.50:50000"
+	cliReq.Header.Set("Authorization", "Bearer "+deviceJWT)
+	cliRec := httptest.NewRecorder()
+	mux.ServeHTTP(cliRec, cliReq)
+	if cliRec.Code != http.StatusOK {
+		t.Fatalf("device-flow ES256 Bearer approval status = %d, body = %s", cliRec.Code, cliRec.Body.String())
+	}
+	var approveBody map[string]any
+	if err := json.Unmarshal(cliRec.Body.Bytes(), &approveBody); err != nil {
+		t.Fatalf("decode approve body: %v", err)
+	}
+	if approveBody["actor"] != "cli-operator" || approveBody["auth_method"] != string(domain.AuthMethodOIDCDevice) {
+		t.Fatalf("expected oidc_device auth method, got %+v", approveBody)
+	}
+
+	// 4. Algorithm-confusion attacks (alg=HS256, alg=none) and expired/bad-aud Bearer JWTs fail closed (401),
+	// even if trusted proxy headers are also present on the same request!
+	badJWTs := []struct {
+		name string
+		jwt  string
+	}{
+		{
+			name: "hs256_confusion",
+			jwt: signFakeHS256(map[string]any{
+				"iss": provider.issuer(), "sub": "evil", "aud": "ao-cli",
+				"groups": []string{"approvers"}, "exp": now.Add(time.Hour).Unix(),
+			}, "secret"),
+		},
+		{
+			name: "alg_none",
+			jwt: base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." +
+				base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"`+provider.issuer()+`","sub":"evil","aud":"ao-cli","exp":9999999999}`)) + ".",
+		},
+		{
+			name: "expired_es256",
+			jwt: provider.signES256(map[string]any{
+				"iss": provider.issuer(), "sub": "cli-user-42", "aud": "ao-cli",
+				"groups": []string{"approvers"}, "exp": now.Add(-5 * time.Minute).Unix(),
+			}),
+		},
+		{
+			name: "bad_aud_es256",
+			jwt: provider.signES256(map[string]any{
+				"iss": provider.issuer(), "sub": "cli-user-42", "aud": "wrong-audience",
+				"groups": []string{"approvers"}, "exp": now.Add(5 * time.Minute).Unix(),
+			}),
+		},
+		{
+			name: "future_nbf",
+			jwt: provider.signES256(map[string]any{
+				"iss": provider.issuer(), "sub": "cli-user-42", "aud": "ao-cli",
+				"groups": []string{"approvers"},
+				"nbf":    now.Add(10 * time.Minute).Unix(),
+				"exp":    now.Add(20 * time.Minute).Unix(),
+			}),
+		},
+	}
+
+	for _, tc := range badJWTs {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
+			req.RemoteAddr = "10.1.2.3:4444"
+			req.Header.Set("Authorization", "Bearer "+tc.jwt)
+			// Even with valid proxy headers, an invalid Bearer token must fail closed.
+			req.Header.Set("X-authentik-username", "web-user")
+			req.Header.Set("X-authentik-groups", "approvers")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("bad JWT %s returned %d, want 401", tc.name, rec.Code)
+			}
+		})
+	}
+}
