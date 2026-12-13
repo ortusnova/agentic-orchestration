@@ -58,6 +58,31 @@ ext.Module("bundle_store") {
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Bundle store stays decoupled from token service internals." }
     ]
 }
+
+ext.Module("story_dispatcher") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "RBAC-Approved Story Dispatcher"
+    statement = "Evaluates RBAC approval attestations and canonical workclass_policy fail-closed, mints scoped per-attempt tokens, and triggers Hatchet's engineering Deliverable Adapter for ready stories (mounted in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    preserves = [
+        ref.invariant("workclass_fail_closed"),
+        ref.invariant("rbac_approvals_authoritative"),
+    ]
+    uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass scope, pre_execute gates, concurrency, open-PR, and budget ceilings fail-closed." }
+        ael.Use(ref.component("attempt_tokens")) { purpose = "Mint and fail-closed revoke scoped per-attempt tokens and forge grants." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger durable Hatchet engineering Deliverable Adapter workflows." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Story dispatcher stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Story dispatcher stays decoupled from ACP gateway transport." }
+        ael.Forbid(ref.component("romcp")) { reason = "Story dispatcher never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Story dispatcher never depends on optional external chat adapters." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Story dispatcher stays decoupled from bundle storage internals." }
+    ]
+}
 ext.Module("cp_egress") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -174,6 +199,10 @@ impl.Bind(ref.component("attempt_tokens")) {
 
 impl.Bind(ref.component("bundle_store")) {
     owns = [impl.glob("control-plane/internal/bundles/**")]
+}
+
+impl.Bind(ref.component("story_dispatcher")) {
+    owns = [impl.glob("control-plane/internal/dispatcher/**")]
 }
 impl.Bind(ref.component("cp_egress")) {
     owns = [
