@@ -55,7 +55,7 @@ jobs:
           else
             python3 - <<'PY'
           import json, os
-          keys = ["acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "repo", "control-plane-live"]
+          keys = ["acp-broker", "control-plane", "pkg/openspec", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "repo", "control-plane-live"]
           reason = f"full run ({os.environ.get('GITHUB_EVENT_NAME', 'push')})"
           plan = {k: {"run": True, "reason": reason, "hash": ""} for k in keys}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [acp-broker, control-plane, smol-builder, worker-daemon]
+        module: [acp-broker, control-plane, pkg/openspec, smol-builder, worker-daemon]
     env:
       # The worker daemon's end-to-end tests build Sortie from the sortie/
       # submodule, and the control plane's egress gate; with it checked out
@@ -94,7 +94,7 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
           go-version-file: go.work
-          cache-dependency-path: "*/go.sum"
+          cache-dependency-path: "**/go.sum"
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
@@ -136,7 +136,7 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           go-version-file: go.work
-          cache-dependency-path: "*/go.sum"
+          cache-dependency-path: "**/go.sum"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
@@ -223,7 +223,7 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
           go-version-file: go.work
-          cache-dependency-path: "*/go.sum"
+          cache-dependency-path: "**/go.sum"
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
@@ -288,7 +288,7 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
           go-version-file: go.work
-          cache-dependency-path: "*/go.sum"
+          cache-dependency-path: "**/go.sum"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
@@ -361,6 +361,7 @@ jobs:
           runtime_keys = (
               "acp-broker",
               "control-plane",
+              "pkg/openspec",
               "smol-builder",
               "worker-daemon",
               "workbench",

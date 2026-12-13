@@ -59,6 +59,14 @@
         }
       }
     },
+    "component.openspec": {
+      "signatures": {
+        "pkg::openspec::validate::Validate": {
+          "file": "pkg/openspec/validate.go",
+          "signature_hash": "bc3e6c6b991df2f93eb20955d6a5eb084b6e7271d8bce3970ba0e6232e166c03"
+        }
+      }
+    },
     "component.planlib": {
       "signatures": {
         "workbench::src::planlib::validate::validate": {

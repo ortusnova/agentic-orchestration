@@ -6,6 +6,7 @@ use (
 	./deploy/envfile
 	./deploy/live-proofs
 	./deploy/workflow
+	./pkg/openspec
 	./smol-builder
 	./worker-daemon
 )
