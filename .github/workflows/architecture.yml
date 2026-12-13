@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags --depth=0 origin "$GITHUB_BASE_REF"
+            git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
             target="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
             ael --no-daemon check --yes --strict --depth --base "$target"
             if git cat-file -e "${target}:.ael/kcl.mod" 2>/dev/null; then
