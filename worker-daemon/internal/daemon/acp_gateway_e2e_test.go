@@ -832,12 +832,13 @@ Work on {{ .issue.identifier }}: {{ .issue.title }}
 			"url": f.front.URL,
 			"tls": map[string]any{"cert_file": pki.certFile, "key_file": pki.keyFile, "ca_file": pki.caFile},
 		},
-		"run_slots":      1,
-		"reserve":        map[string]any{"mem_gib": 1},
-		"floor":          map[string]any{"disk_gib": 1},
-		"state_dir":      stateDir,
-		"usage_commands": map[string][]string{"*": {self, "fake-usage"}},
-		"log_level":      "debug",
+		"run_slots":             1,
+		"reserve":               map[string]any{"mem_gib": 1},
+		"floor":                 map[string]any{"disk_gib": 1},
+		"state_dir":             stateDir,
+		"usage_commands":        map[string][]string{"*": {self, "fake-usage"}},
+		"log_level":             "debug",
+		"enable_sortie_polling": true,
 	}
 	var backend machine.Backend
 	if opt.backend == config.BackendK8sSandbox {

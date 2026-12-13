@@ -550,12 +550,13 @@ func newSortieRun(t *testing.T, s sortieSetup) *sortieRun {
 		"control_plane": map[string]any{"url": r.front.URL, "tls": map[string]any{
 			"cert_file": pki.certFile, "key_file": pki.keyFile, "ca_file": pki.caFile,
 		}},
-		"run_slots": 1,
-		"reserve":   map[string]any{"mem_gib": 1},
-		"floor":     map[string]any{"disk_gib": 1},
-		"state_dir": state,
-		"smolvm":    map[string]any{"packs": map[string]string{testImage: "/packs/agent.smolmachine"}},
-		"log_level": "debug",
+		"run_slots":             1,
+		"reserve":               map[string]any{"mem_gib": 1},
+		"floor":                 map[string]any{"disk_gib": 1},
+		"state_dir":             state,
+		"smolvm":                map[string]any{"packs": map[string]string{testImage: "/packs/agent.smolmachine"}},
+		"log_level":             "debug",
+		"enable_sortie_polling": true,
 	}
 	if s.usage != nil {
 		doc["usage_commands"] = map[string][]string{"*": s.usage}
