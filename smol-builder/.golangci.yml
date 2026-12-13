@@ -39,7 +39,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/briancappello/agentic-orchestration/smol-builder
+        - github.com/ortusnova/agentic-orchestration
 
 issues:
   max-issues-per-linter: 0

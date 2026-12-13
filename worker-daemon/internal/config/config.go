@@ -270,7 +270,7 @@ const (
 
 // RecommendedReserves is the proportional-plus-floor reserve the
 // operator guide recommends: a tenth of the CPUs and memory, a
-// twentieth of the disk, with the fixed floors of the taichi desktop so
+// twentieth of the disk, with sensible workstation fixed floors so
 // a small host keeps no less.
 func RecommendedReserves() (Reserve, Floor) {
 	mem := 16.0

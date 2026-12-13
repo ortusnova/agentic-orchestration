@@ -16,10 +16,10 @@ var spaceNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // FilesSpec is the parsed, canonical target of a files://<space>[/<subpath>] URI.
 type FilesSpec struct {
-	// Space is the OpenCloud/WebDAV space identifier (e.g. "brian" or "team-eng").
+	// Space is the OpenCloud/WebDAV space identifier (e.g. "alice" or "team-eng").
 	Space string
 	// Subpath is the canonical POSIX relative subpath inside the space without
-	// leading or trailing slashes (e.g. "ortus-nova" or "ortus-nova/docs").
+	// leading or trailing slashes (e.g. "project" or "project/docs").
 	// Empty means the space root.
 	Subpath string
 }
@@ -79,7 +79,7 @@ func ParseFilesURI(raw string) (FilesSpec, error) {
 		return FilesSpec{}, fmt.Errorf("%w: malformed path %q", ErrInvalidURI, rawPath)
 	}
 
-	// Allow a single trailing slash (e.g. files://brian/ortus-nova/) but reject
+	// Allow a single trailing slash (e.g. files://alice/project/) but reject
 	// duplicate slashes or traversal segments.
 	trimmedPath := strings.TrimSuffix(rawPath[1:], "/")
 	if trimmedPath == "" {
@@ -176,7 +176,7 @@ func ConfineLocalPath(rootDir, relPath string) (string, error) {
 }
 
 // ConfineRemoteHref validates a WebDAV PROPFIND <D:href> against the bound
-// canonical remote scope prefix (e.g. "/dav/spaces/brian/ortus-nova/") and
+// canonical remote scope prefix (e.g. "/dav/spaces/alice/project/") and
 // returns the canonical POSIX relative path within that scope.
 //
 // If href equals the scope root itself, isSelf is true and relPath is "".
