@@ -1,45 +1,45 @@
 <script lang="ts">
   import { can } from "../lib/identity.svelte";
+  import { renderInline, renderMarkdown } from "../lib/markdown";
   import type { GraphModel } from "../lib/model";
+  import { groupCovers, type ChangeRequirements, type CoveredRequirement, type SpecReader } from "../lib/spec";
   import { deliveryText, planStatusLabel, rereviewText, type StoryActions } from "../lib/sync";
   import type { GraphNode, ViewState } from "../lib/types";
-  import Icon from "./Icon.svelte";
-  import QuestionBox from "./QuestionBox.svelte";
-  import SupervisorActions from "./SupervisorActions.svelte";
-  import RunState from "./RunState.svelte";
   import { workersOf, workerStatus } from "../lib/worker";
-  import { renderInline, renderMarkdown } from "../lib/markdown";
-  import { groupCovers, type ChangeRequirements, type CoveredRequirement, type SpecReader } from "../lib/spec";
+  import Icon from "./Icon.svelte";
+  import RunState from "./RunState.svelte";
 
   let {
-    model, view, attached, onattach, onselect, actions, onwatch, watching = null, specs,
+    model,
+    view,
+    onselect,
+    actions,
+    oninspect,
+    inspecting = null,
+    specs,
   }: {
     model: GraphModel;
     view: ViewState;
-    attached: string[];
-    onattach: (key: string) => void;
     onselect: (key: string) => void;
     actions?: StoryActions;
-    onwatch?: (node: GraphNode) => void;
-    /** The identifier of the worker the chat pane shows, if any. */
-    watching?: string | null;
-    /** Reads the requirements a selected story covers. */
+    oninspect?: (node: GraphNode) => void;
+    inspecting?: string | null;
     specs?: SpecReader;
   } = $props();
 
   let busy = $state("");
   let actError = $state("");
-  // An action that asks first: its question and button, until the person answers.
-  let pending: { name: string; text: string; label: string; run: () => Promise<unknown> } | null = $state(null);
+  let pending: { name: "reject" | "cancel"; text: string; label: string; run: (reason?: string) => Promise<unknown> } | null = $state(null);
+  let decisionReason = $state("");
+
   $effect(() => {
     void view.selected;
     pending = null;
+    decisionReason = "";
+    actError = "";
   });
-  async function act(name: string, run: () => Promise<unknown>, ask?: { text: string; label: string }) {
-    if (ask) {
-      pending = { name, run, ...ask };
-      return;
-    }
+
+  async function act(name: string, run: () => Promise<unknown>) {
     pending = null;
     busy = name;
     actError = "";
@@ -52,20 +52,39 @@
     }
   }
 
+  function askDecision(name: "reject" | "cancel", text: string, label: string, run: (reason?: string) => Promise<unknown>) {
+    decisionReason = "";
+    pending = { name, text, label, run };
+  }
+
+  async function confirmPending(e: SubmitEvent) {
+    e.preventDefault();
+    if (!pending) return;
+    const { name, run } = pending;
+    const reason = decisionReason.trim() || undefined;
+    await act(name, () => run(reason));
+  }
+
   const approver = $derived(!!actions && can("approver"));
-  const REVIEW_LABEL: Record<string, string> = { criteria: "acceptance criteria", human: "a person", ui: "acceptance criteria and click-proofs on a preview" };
-  // A started ui story on its way to Sortie's merge: nothing in it waits on a person.
-  const UI_TEXT: Record<string, string> = {
-    building: "Agents are building it. It needs no approval: its design prototype was approved before it was written. A review checks its criteria, then clicks the actions they name on its preview, and Sortie merges it.",
-    in_review: "Its review runs: an agent session checks its acceptance criteria, or clicks the actions they name on its preview. Sortie merges it once its review, CI and click-proofs pass.",
-    click_proofs: "Its review passed. Sortie merges it once the click-proofs on its preview are recorded on its pull request for its head commit.",
-    merging: "Its click-proofs passed on its preview, recorded for its head commit: Sortie merges it.",
+  const REVIEW_LABEL: Record<string, string> = {
+    criteria: "acceptance criteria",
+    human: "a person",
+    ui: "acceptance criteria and preview verification",
   };
+
   const epicStories = $derived(view.epic ? model.storiesOf(view.epic) : []);
-  const drafts = $derived(epicStories.filter((n) => n.plan_status === "draft"));
-  const epicNeverApproved = (epic: GraphNode) => model.storiesOf(epic.plan_key).every((n) => n.approval !== "approved");
-  // A story that needs a spec is left out of the epic's approval.
-  const epicHasDrafts = (epic: GraphNode) => model.storiesOf(epic.plan_key).some((n) => n.plan_status === "draft");
+  const drafts = $derived(epicStories.filter((n) => n.plan_status === "draft" || n.plan_status === "needs_rereview"));
+  const epicDrafts = (epic: GraphNode) =>
+    model.storiesOf(epic.plan_key).filter((n) => n.plan_status === "draft" || n.plan_status === "needs_rereview");
+
+  async function approveAll(stories: GraphNode[]) {
+    if (!actions) return;
+    await act("approve", async () => {
+      for (const s of stories) {
+        await actions.approve(model.storyId(s));
+      }
+    });
+  }
 
   let open = $state(true);
   const node = $derived(model.node(view.selected));
@@ -76,7 +95,6 @@
   const noun = $derived(view.epic ? "stories" : "epics");
   const workers = $derived(workersOf(view.epic ? model.storiesOf(view.epic) : model.doc.nodes));
 
-  // The selected story's requirements, read once per change and plan version.
   let reqs: ChangeRequirements | null = $state(null);
   let reqError = $state("");
   let expanded: Record<string, boolean> = $state({});
@@ -109,16 +127,6 @@
     for (const it of items) expanded[it.ref] = to;
   }
 
-  async function answer(key: string, text: string): Promise<string | null> {
-    if (!actions) return "Answering is not available here.";
-    try {
-      await actions.answer(key, text);
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : "The answer did not go through.";
-    }
-  }
-
   function why(n: GraphNode): string {
     return model.badge(n)?.label ?? model.statusLabel(n);
   }
@@ -127,7 +135,10 @@
 <section class="context" aria-label="Context">
   <header>
     {#if node}
-      <p class="meta">{node.kind === "epic" ? "Change" : node.deliverable_kind === "enabler" ? "Enabler" : "Story"} · <span class="mono">{model.identifier(node)}</span>{#if node.tracker}<span class="mono"> · {node.plan_key}</span>{/if}</p>
+      <p class="meta">
+        {node.kind === "epic" ? "Change" : node.deliverable_kind === "enabler" ? "Enabler" : "Story"} ·
+        <span class="mono">{model.identifier(node)}</span>{#if node.tracker}<span class="mono"> · {node.plan_key}</span>{/if}
+      </p>
     {:else}
       <h2 class="glance">{view.epic ? (model.node(view.epic)?.title ?? "This change") : "The plan at a glance"}</h2>
     {/if}
@@ -136,6 +147,10 @@
 
   {#if open}
     {#if node}
+      {@const storyId = model.storyId(node)}
+      {@const canApproveStory = node.kind === "story" && (node.plan_status === "draft" || node.plan_status === "needs_rereview") && !node.frozen}
+      {@const canRejectStory = node.kind === "story" && (node.plan_status === "draft" || node.plan_status === "needs_rereview") && !node.frozen}
+      {@const canCancelStory = node.kind === "story" && node.plan_status !== "cancelled" && node.plan_status !== "retired" && node.plan_status !== "delivered" && !node.tracker?.terminal}
       <div class="sel">
         <h2>{node.title}</h2>
         <div class="chips">
@@ -144,58 +159,59 @@
           {#if node.plan_status}<span class="chip plan {node.plan_status}" data-plan-status={node.plan_status}>{planStatusLabel(node.plan_status)}</span>{/if}
           {#if node.kind === "story" && node.review}<span class="chip">review: {REVIEW_LABEL[node.review] ?? node.review}</span>{/if}
           {#if approver && actions}
-            {#if node.kind === "epic" && node.approval === "draft" && epicNeverApproved(node) && epicHasDrafts(node)}
+            {#if node.kind === "epic" && epicDrafts(node).length > 0}
               <button type="button" class="chip go" data-act="approve-epic" disabled={!!busy}
-                onclick={() => act("approve", () => actions.approve({ epic: node.change }))}>{busy === "approve" ? "Approving…" : "Approve the epic"}</button>
+                onclick={() => approveAll(epicDrafts(node))}>
+                {busy === "approve" ? "Approving…" : `Approve ${epicDrafts(node).length} draft ${epicDrafts(node).length === 1 ? "story" : "stories"}`}
+              </button>
             {/if}
-            {#if node.kind === "story" && !node.decide && node.review !== "ui" && (node.plan_status === "draft" || node.plan_status === "needs_rereview") && !node.frozen}
+            {#if canApproveStory}
               <button type="button" class="chip go" data-act="approve" disabled={!!busy}
-                onclick={() => act("approve", () => actions.approve({ keys: [node.plan_key] }))}>{busy === "approve" ? "Approving…" : "Approve"}</button>
+                onclick={() => act("approve", () => actions.approve(storyId))}>
+                {busy === "approve" ? "Approving…" : "Approve"}
+              </button>
             {/if}
-          {/if}
-          {#if node.kind === "story" && node.runtime?.watchable && onwatch && node.tracker?.identifier !== watching}
-            <button type="button" class="chip act" data-act="watch" onclick={() => onwatch(node)}>Watch the worker</button>
-          {/if}
-          {#if !attached.includes(node.plan_key)}
-            <button type="button" class="chip act" onclick={() => onattach(node.plan_key)}>Attach to message</button>
-          {/if}
-          {#if approver && actions}
-            {#if node.kind === "story" && !node.decide && node.plan_status === "released"}
-              <button type="button" class="chip act" data-act="pull-back" disabled={!!busy}
-                onclick={() => act("pull-back", () => actions.pullBack(node.plan_key))}>{busy === "pull-back" ? "Pulling back…" : "Pull back"}</button>
+            {#if canRejectStory}
+              <button type="button" class="chip act danger" data-act="reject" disabled={!!busy}
+                onclick={() => askDecision("reject", `Reject ${node.plan_key}? Recorded in the RBAC approval audit log.`, "Reject story", (r) => actions.reject(storyId, r))}>
+                Reject
+              </button>
             {/if}
-            {#if node.kind === "story" && !node.decide && node.supersedes && node.plan_status !== "draft"}
-              <button type="button" class="chip act" data-act="supersede" disabled={!!busy}
-                onclick={() => act("supersede", () => actions.supersede(node.plan_key), { text: `Cancel ${node.supersedes} and move the stories that depend on it to ${node.plan_key}?`, label: `Replace ${node.supersedes}` })}>Confirm: replaces {node.supersedes}</button>
-            {/if}
-            {#if node.kind === "story" && !node.decide && node.tracker && !node.tracker.terminal}
+            {#if canCancelStory}
               <button type="button" class="chip act danger" data-act="cancel" disabled={!!busy}
-                onclick={() => act("cancel", () => actions.cancel(node.plan_key), { text: `Cancel ${node.plan_key}? Its worker stops, its issue is cancelled, and the stories that depend on it need re-review.`, label: "Cancel story" })}>Cancel story</button>
+                onclick={() => askDecision("cancel", `Cancel ${node.plan_key}? Any active run stops and dependent stories need re-review.`, "Cancel story", (r) => actions.cancel(storyId, r))}>
+                Cancel story
+              </button>
             {/if}
+          {/if}
+          {#if node.kind === "story" && (node.runtime || node.run_state) && oninspect && inspecting !== node.plan_key}
+            <button type="button" class="chip act" data-act="inspect-run" onclick={() => oninspect(node)}>Inspect run</button>
           {/if}
         </div>
         {#if pending}
-          <div class="confirm" role="group" aria-label={pending.label} data-confirm={pending.name}>
+          <form class="confirm" aria-label={pending.label} data-confirm={pending.name} onsubmit={confirmPending}>
             <p>{pending.text}</p>
+            <input
+              type="text"
+              bind:value={decisionReason}
+              placeholder="Reason (optional)"
+              aria-label="Decision reason"
+            />
             <div>
-              <button type="button" class="small danger" data-act="confirm" onclick={() => pending && act(pending.name, pending.run)}>{pending.label}</button>
-              <button type="button" class="small" data-act="keep" onclick={() => (pending = null)}>Keep it</button>
+              <button type="submit" class="small danger" data-act="confirm" disabled={!!busy}>{pending.label}</button>
+              <button type="button" class="small" data-act="keep" disabled={!!busy} onclick={() => (pending = null)}>Keep it</button>
             </div>
-          </div>
+          </form>
         {/if}
         {#if actError}<p class="err" role="alert">{actError}</p>{/if}
-        {#if node.kind === "story" && node.decide}
-          {#if node.state_reason}<p class="why" class:warn={node.state === "needs_revision"} data-why="state">{planStatusLabel(node.plan_status)}: {node.state_reason}</p>{/if}
-          {#if node.lineage && node.lineage.length > 1}
-            <p class="why" data-why="lineage">Lineage: {#each node.lineage as k, i (k)}{i ? ", then " : ""}<button type="button" class="link" onclick={() => onselect(k)}>{k}</button>{/each}.</p>
-          {/if}
-          {#if node.decide_blocked}<p class="why" data-why="decide-blocked">It cannot be approved again: {node.decide_blocked}.</p>{/if}
-          {#if node.decide.length}
-            <div class="decide" data-decide>
-              <p class="why">Decisions are signed records in the store. Run on your own machine, with your key:</p>
-              {#each node.decide as d (d.action)}<pre data-decide-action={d.action}><code>{d.command}</code></pre>{/each}
-            </div>
-          {/if}
+
+        {#if node.state_reason}
+          <p class="why" class:warn={node.state === "needs_revision"} data-why="state">{planStatusLabel(node.plan_status)}: {node.state_reason}</p>
+        {/if}
+        {#if node.lineage && node.lineage.length > 1}
+          <p class="why" data-why="lineage">
+            Lineage: {#each node.lineage as k, i (k)}{i ? ", then " : ""}<button type="button" class="link" onclick={() => onselect(k)}>{k}</button>{/each}.
+          </p>
         {/if}
         {#if node.plan_status === "held" && node.held_by?.length}
           <p class="why" data-why="held">Waits for the approval of {#each node.held_by as k, i (k)}{i ? ", " : ""}<button type="button" class="link" onclick={() => onselect(k)}>{k}</button>{/each}.</p>
@@ -204,61 +220,22 @@
         {:else if node.plan_status === "delivery_unconfirmed"}
           <p class="why warn" data-why="delivery">{deliveryText(node.delivery)}</p>
         {:else if node.plan_status === "needs_spec"}
-          <p class="why" data-why="needs-spec">It covers no requirement, so it cannot be approved. Plan its spec first.</p>
-        {:else if node.plan_status && UI_TEXT[node.plan_status]}
-          <p class="why" data-why={node.plan_status}>{UI_TEXT[node.plan_status]}{#if node.plan_status === "click_proofs" && !node.preview} Its preview is deployed once CI passes on its head.{/if}</p>
-          {#if node.preview}
-            <p class="why" data-why="preview">Preview: <a href={node.preview.url} target="_blank" rel="noopener">{node.preview.url}</a>, of <a href={node.preview.pull_url || undefined} target="_blank" rel="noopener">{node.preview.pull}</a>{#if node.preview.sha} at <code>{node.preview.sha.slice(0, 12)}</code>{/if}.</p>
-          {/if}
+          <p class="why" data-why="needs-spec">It covers no requirement, so it cannot be approved. Write its spec first.</p>
         {:else if node.plan_status === "frozen"}
-          <p class="why" data-why="frozen">Agents have started it, so its content is fixed. Change scope with a new story that depends on it, or one that supersedes it.</p>
+          <p class="why" data-why="frozen">Execution has started, so its scope is fixed.</p>
         {/if}
-        {#if node.approved_by}<p class="approver">Approved by {node.approved_by.name}{#if node.approved_at} · {new Date(node.approved_at * 1000).toLocaleString()}{/if}</p>{/if}
+        {#if node.approved_by}
+          <p class="approver">Approved by {node.approved_by.name}{#if node.approved_at} · {new Date(node.approved_at * 1000).toLocaleString()}{/if}</p>
+        {/if}
 
         {#if node.kind === "story" && node.run_state}
-          <RunState run={node.run_state} story={node.plan_key} canAct={approver} onopen={onwatch ? () => onwatch(node) : undefined}
-            onsessions={actions?.sessions ? (n) => actions.sessions!(node.plan_key, n) : undefined} />
-        {/if}
-
-        {#if node.kind === "story" && node.failure}
-          {@const f = node.failure}
-          <div class="failure" data-failure={f.source}>
-            <b>{f.source === "platform_fault" ? "Held by a platform fault" : f.status === "failed" || !f.status ? "Its last run failed" : `Its last run ${f.status.replace(/_/g, " ")}`}</b>
-            <p class="cause" data-cause>{f.cause}</p>
-            {#if f.detail}
-              <pre data-detail>{f.detail}</pre>
-            {/if}
-            {#if f.source === "platform_fault"}
-              {#if f.action}
-                <p data-fault-action>A person clears it: <b>{f.action}</b>{f.where ? ` (${f.where})` : ""}. Mark it done under Needs a person on the home.</p>
-              {:else}
-                <p data-fault-action>Sortie checks it again on its own and runs the story once the check passes.</p>
-              {/if}
-              {#if f.last_check_error}<p class="still" data-check-error>The last check failed: {f.last_check_error}</p>{/if}
-            {/if}
-          </div>
-        {/if}
-
-        {#if node.kind === "story" && node.question}
-          <div class="asks" data-asks={node.plan_key}>
-            <b>The agent asks</b>
-            {#key node.plan_key}
-              <QuestionBox question={node.question} story={node.plan_key} canAnswer={approver} onanswer={(text) => answer(node.plan_key, text)} />
-            {/key}
-          </div>
+          <RunState run={node.run_state} story={node.plan_key} onopen={oninspect ? () => oninspect(node) : undefined} />
         {/if}
 
         {#if node.runtime}
           <div class="agent" class:warn={node.runtime.status !== "running"}>
             <b><span class="pulse" aria-hidden="true"></span>{model.badge(node)?.label}</b>
             {#if node.runtime.last_message}<p>{node.runtime.last_message}</p>{/if}
-          </div>
-        {/if}
-
-        {#if node.kind === "story" && node.supervisor_actions?.length}
-          <div class="supervised" data-supervisor-actions={node.plan_key}>
-            <b>The supervisor<span>{node.supervisor_actions.length === 1 ? "1 action" : `${node.supervisor_actions.length} actions`}</span></b>
-            <SupervisorActions actions={node.supervisor_actions} first={3} compact />
           </div>
         {/if}
 
@@ -282,7 +259,9 @@
                 <span class="pull" data-pull={p.ref} data-state={p.state}>
                   {#if p.url}<a class="ext-link" href={p.url} target="_blank" rel="noopener">{p.ref} <Icon name="external" size={13} /></a>{:else}<span class="mono">{p.ref}</span>{/if}
                   {#if p.state === "merged"}
-                    <span class="none">merged{#if p.merge_commit} as {#if p.merge_commit_url}<a class="mono" data-commit={p.merge_commit} href={p.merge_commit_url} target="_blank" rel="noopener">{p.merge_commit.slice(0, 7)}</a>{:else}<span class="mono">{p.merge_commit.slice(0, 7)}</span>{/if}{/if}</span>
+                    <span class="none">
+                      merged{#if p.merge_commit} as {#if p.merge_commit_url}<a class="mono" data-commit={p.merge_commit} href={p.merge_commit_url} target="_blank" rel="noopener">{p.merge_commit.slice(0, 7)}</a>{:else}<span class="mono">{p.merge_commit.slice(0, 7)}</span>{/if}{/if}
+                    </span>
                   {:else}
                     <span class="none warn">{p.reason ?? p.state}</span>
                   {/if}
@@ -291,7 +270,7 @@
             </dd>
           {/if}
           {#if node.tracker}
-            <dt>Tracker</dt>
+            <dt>Reference</dt>
             <dd>{#if node.tracker.url}<a class="ext-link" href={node.tracker.url} target="_blank" rel="noopener">{node.tracker.identifier} <Icon name="external" size={13} /></a>{:else}{node.tracker.identifier}{/if}</dd>
           {/if}
           <dt>Spec</dt>
@@ -348,13 +327,10 @@
     {:else}
       {#if approver && actions && view.epic && drafts.length}
         <div class="acts">
-          {#if epicStories.every((n) => n.approval !== "approved")}
-            <button type="button" class="attach approve" data-act="approve-epic" disabled={!!busy}
-              onclick={() => act("approve", () => actions.approve({ epic: view.epic! }))}>Approve the epic ({drafts.length} {drafts.length === 1 ? "story" : "stories"})</button>
-          {:else}
-            <button type="button" class="attach approve" data-act="approve-drafts" disabled={!!busy}
-              onclick={() => act("approve", () => actions.approve({ keys: drafts.map((n) => n.plan_key) }))}>Approve {drafts.length} draft {drafts.length === 1 ? "story" : "stories"}</button>
-          {/if}
+          <button type="button" class="attach approve" data-act="approve-drafts" disabled={!!busy}
+            onclick={() => approveAll(drafts)}>
+            Approve {drafts.length} draft {drafts.length === 1 ? "story" : "stories"}
+          </button>
         </div>
         {#if actError}<p class="err" role="alert">{actError}</p>{/if}
       {/if}
@@ -371,25 +347,23 @@
         {/each}
       </div>
       <div class="workers">
-        <span class="label">Workers</span>
-        {#if !model.doc.sortie.dispatched}
-          <p class="none" data-note="not-dispatched">Sortie does not run agents for this project.</p>
-        {:else}
-          <ul class="list" data-list="Workers">
-            {#each workers as w (w.plan_key)}
-              <li class="worker" data-worker={w.tracker?.identifier}>
-                <div class="row">
-                  <button type="button" onclick={() => onselect(w.plan_key)}>
-                    <span class="dot prog"></span><span class="mono">{w.tracker?.identifier}</span>&nbsp;{w.title}
-                    <em>{[workerStatus(w), w.runtime?.stage, w.runtime?.turn_count && `turn ${w.runtime.turn_count}`].filter(Boolean).join(" · ")}</em>
-                  </button>
-                  {#if w.runtime?.watchable && onwatch}<button type="button" class="watch" data-act="watch" onclick={() => onwatch(w)}>Watch</button>{/if}
-                </div>
-                {#if w.runtime?.last_message}<p class="last">{w.runtime.last_message}</p>{/if}
-              </li>
-            {:else}<li class="none">No workers</li>{/each}
-          </ul>
-        {/if}
+        <span class="label">Active Hatchet runs</span>
+        <ul class="list" data-list="Workers">
+          {#each workers as w (w.plan_key)}
+            <li class="worker" data-worker={w.tracker?.identifier ?? w.plan_key}>
+              <div class="row">
+                <button type="button" onclick={() => onselect(w.plan_key)}>
+                  <span class="dot prog"></span><span class="mono">{w.tracker?.identifier ?? w.plan_key}</span>&nbsp;{w.title}
+                  <em>{[workerStatus(w), w.runtime?.stage, w.runtime?.turn_count && `turn ${w.runtime.turn_count}`].filter(Boolean).join(" · ")}</em>
+                </button>
+                {#if oninspect}
+                  <button type="button" class="watch" data-act="inspect-run" onclick={() => oninspect(w)}>Inspect</button>
+                {/if}
+              </div>
+              {#if w.runtime?.last_message}<p class="last">{w.runtime.last_message}</p>{/if}
+            </li>
+          {:else}<li class="none">No active runs</li>{/each}
+        </ul>
       </div>
     {/if}
   {/if}
@@ -397,7 +371,6 @@
 
 <style>
   .why { font-size: 12.5px; color: var(--mute); }
-  .decide pre { margin: 4px 0; font-size: 12px; white-space: pre-wrap; user-select: all; }
   .why.warn { color: var(--amber-ink); }
   .approver { font-size: 12px; color: var(--mute); }
   .chip.plan.ready, .chip.plan.released { color: var(--done); }
@@ -408,28 +381,17 @@
   .none.warn { color: var(--amber-ink); }
   .danger { color: var(--alert); }
   .confirm { display: flex; flex-direction: column; gap: 8px; margin-top: var(--s-md); padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--panel); font-size: 12.5px; }
+  .confirm input { height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r-tag); background: #fff; font-size: 12.5px; }
   .confirm div { display: flex; gap: 6px; }
   .small { height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--r-button); background: #fff; color: var(--ink); font-size: 12.5px; font-weight: 600; }
   .small:hover { background: var(--strip); }
   .small.danger { border-color: var(--alert); color: var(--alert); }
-  .asks { display: flex; flex-direction: column; gap: 6px; margin-top: var(--s-md); padding: 12px 14px; border: 1px solid #ecc77f; border-left: 4px solid var(--amber); border-radius: var(--r-well); background: var(--amber-tint); }
-  .asks > b { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--amber-ink); }
-  .supervised { display: flex; flex-direction: column; gap: 2px; margin-top: var(--s-md); padding: 10px 14px 4px; border: 1px solid var(--line); border-radius: var(--r-well); background: var(--panel); }
-  .supervised > b { display: flex; align-items: baseline; gap: 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mute); }
-  .supervised > b span { margin-left: auto; font-weight: 600; letter-spacing: 0; text-transform: none; }
-  .failure { display: flex; flex-direction: column; gap: 6px; margin-top: var(--s-md); padding: 12px 14px; border: 1px solid #e9b8b3; border-left: 4px solid var(--alert); border-radius: var(--r-well); background: #fbeceb; font-size: 12.5px; }
-  .failure > b { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #8f241d; }
-  .failure .cause { font: 600 12px/1.5 var(--font-mono); color: var(--ink); overflow-wrap: anywhere; }
-  .failure pre { max-height: 320px; overflow: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-card); background: #fff; font: 500 11.5px/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-  .failure .still { color: #8f241d; }
   .workers { display: flex; flex-direction: column; gap: 6px; }
   .worker .row { display: flex; align-items: center; gap: 8px; }
   .list .worker .row button:first-child { flex: 1; min-width: 0; margin-right: 0; }
   .worker .last { margin: 0 0 4px 16px; font-size: 12px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .list .worker .watch { flex: none; width: auto; margin: 0; justify-content: center; height: 28px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--r-button); background: #fff; font-size: 12px; }
   .list .worker .watch:hover { border-color: var(--ink); background: #fff; }
-  /* A shadow at the bottom edge shows only while more content sits below it:
-     the white cover scrolls with the content and hides it at the end. */
   .context {
     background:
       linear-gradient(rgba(255, 255, 255, 0), #fff 70%) 0 100% / 100% 40px no-repeat local,
@@ -456,7 +418,6 @@
   .chip.prog { --c: var(--amber); border-color: #ecc77f; background: var(--amber-tint); color: var(--amber-ink); }
   .chip.todo { --c: var(--slate); background: var(--slate-tint); color: var(--slate-ink); }
   .chip.cancelled { --c: var(--mute); color: var(--mute); }
-  .chip.id { font: 500 11.5px var(--font-mono); color: var(--mute); }
   .agent { margin-top: var(--s-md); padding: 12px 14px; border-radius: var(--r-well); background: var(--ink); color: #fff; }
   .agent b { display: flex; align-items: center; gap: 8px; font-size: 14px; }
   .agent.warn { background: #fff; color: var(--ink); border: 1px solid var(--alert); }

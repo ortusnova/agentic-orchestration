@@ -3,14 +3,18 @@ import { afterEach, describe, expect, it } from "vitest";
 import Harness from "./HomeHarness.svelte";
 import { graph, synced } from "./fixtures";
 import {
-  attentionGroupsOf, attributionLabel, milestoneDone, milestoneStories, needsBreakdownCount, progressLines,
-  type AttentionInbox, type AttentionItem, type GoalsDrift, type HomeDelivery, type HomeDoc, type HomeMilestone, type NotReadyItem,
+  attentionGroupsOf,
+  attributionLabel,
+  type AttentionInbox,
+  type AttentionItem,
+  type GoalsDrift,
+  type HomeDelivery,
+  type HomeDoc,
+  type NotReadyItem,
 } from "../src/lib/home";
 import { session as identity } from "../src/lib/identity.svelte";
 import { parseRoute } from "../src/lib/router";
 import type { MergedGraph } from "../src/lib/types";
-
-globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
 
 type H = { setDoc: (d: MergedGraph) => void; mark: (keys: string[]) => void };
 let app: (ReturnType<typeof mount> & H) | undefined;
@@ -27,82 +31,16 @@ const $ = <T extends Element = HTMLElement>(sel: string) => document.querySelect
 const $$ = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
 const text = (sel: string) => $(sel)?.textContent?.replace(/\s+/g, " ").trim() ?? "";
 
-function milestone(id: string, short: string, extra: Partial<HomeMilestone> = {}): HomeMilestone {
-  const c = (done: number, total: number) => ({ done, total });
-  return {
-    id,
-    title: `${short}: ${id}`,
-    short,
-    goal: false,
-    next: false,
-    done: false,
-    implicit: false,
-    depends_on: [],
-    gate: null,
-    changes: [id],
-    needs_breakdown: [],
-    needs_breakdown_count: 0,
-    progress: {
-      stories: c(0, 0),
-      agent_tasks: c(0, 0),
-      person_tasks: c(0, 0),
-      metal_tasks: c(0, 0),
-      operator_tasks: c(0, 0),
-      needs_breakdown: c(0, 0),
-    },
-    ...extra,
-  };
-}
-
 function baseHome(extra: Partial<HomeDoc> = {}): HomeDoc {
   return {
     generated_at: 1700000000,
     version: 1,
     plan: { valid: true, errors: 0, has_graph: true },
-    milestones_declared: true,
-    story_progress: "live",
-    health: {
-      verdict: "healthy",
-      reasons: [{ code: "enough", text: "A runway of 3 stories against 2 agent slots" }],
-      slots: 2,
-      busy: 1,
-      free: 1,
-      running: [],
-      held: [],
-      runway: 3,
-      history: [],
-    },
-    milestones: [
-      milestone("m1", "M1", {
-        goal: true,
-        next: true,
-        done: false,
-        needs_breakdown: ["upcoming-nb"],
-        needs_breakdown_count: 1,
-        progress: {
-          stories: { done: 10, total: 11 },
-          agent_tasks: { done: 10, total: 12 },
-          person_tasks: { done: 0, total: 2 },
-          metal_tasks: { done: 0, total: 1 },
-          operator_tasks: { done: 0, total: 1 },
-          needs_breakdown: { done: 0, total: 1 },
-        },
-      }),
-    ],
-    goal: "m1",
-    next: "m1",
-    critical_path: null,
     not_ready: [],
     deliveries: [],
     goals_drift: null,
     attention_inbox: null,
     needs_person: { total: 0, approve: 0, approve_stories: 0, spec: 0, operator: 0, nearest: null },
-    timeline: {
-      axis: "stories_and_tasks",
-      here: 0.8,
-      to_goal: 0.8,
-      spans: [{ id: "m1", start: 0, end: 1, size: 13, done: 10, blockers: [] }],
-    },
     ...extra,
   };
 }
@@ -113,7 +51,10 @@ function makeDoc(home: HomeDoc): MergedGraph {
 
 async function render(
   d: MergedGraph,
-  opts: { ongatedecide?: (gateId: string, decision: "approve" | "reject", reason?: string) => Promise<string | null> } = {},
+  opts: {
+    onapprove?: (storyId: string, reason?: string) => Promise<string | null>;
+    ongatedecide?: (gateId: string, decision: "approve" | "reject", reason?: string) => Promise<string | null>;
+  } = {},
 ) {
   app = mount(Harness, { target: document.body, props: { initial: d, ...opts } }) as typeof app;
   await settle();
@@ -123,7 +64,7 @@ async function render(
 function makeAttentionItem(partial: Partial<AttentionItem> & { id: string; kind: string; title: string }): AttentionItem {
   return {
     category: "backlog",
-    source: "planlib",
+    source: "openspec",
     severity: "high",
     summary: "",
     status: "pending",
@@ -153,7 +94,7 @@ function fullAttentionInbox(): AttentionInbox {
       gate_id: "gate-inc-1",
       workstream_id: "ws-ops-42",
       environment: "prod",
-      url: "https://forge.ortusnova.local/incidents/42",
+      url: "https://forge.example.com/incidents/42",
       rank: 1,
       group: "runtime",
     }),
@@ -181,16 +122,12 @@ function fullAttentionInbox(): AttentionInbox {
       severity: "high",
       title: "Approve 2 unblocked draft story(s) in alpha",
       summary: "alpha/s1: Deliver s1; alpha/s2: Deliver s2",
-      decision_mode: "signed_git",
-      decision_command: "planlib decide approve alpha/s1 alpha/s2 --by <you>",
+      decision_mode: "rbac_postgres",
       rank: 3,
       group: "approve",
       metadata: {
         change: "alpha",
         stories: ["alpha/s1", "alpha/s2"],
-        milestones: ["m1"],
-        handoff_tools: ["planlib decide", "approve-stories"],
-        approve_stories_command: "approve-stories alpha",
       },
     }),
     makeAttentionItem({
@@ -198,13 +135,12 @@ function fullAttentionInbox(): AttentionInbox {
       kind: "needs_breakdown",
       severity: "high",
       title: "Break down change upcoming-nb (2 unchecked task(s))",
-      summary: "Zero stories defined; milestones: m1",
+      summary: "Zero stories defined",
       rank: 4,
       group: "needs_breakdown",
       metadata: {
         change: "upcoming-nb",
         unchecked_tasks: 2,
-        milestones: ["m1"],
       },
     }),
     makeAttentionItem({
@@ -215,7 +151,7 @@ function fullAttentionInbox(): AttentionInbox {
       summary: "Change alpha (tasks.md line 3)",
       rank: 5,
       group: "operator_metal",
-      metadata: { id: "alpha#1.1", change: "alpha", kind: "operator", line: 3, milestones: ["m1"] },
+      metadata: { id: "alpha#1.1", change: "alpha", kind: "operator", line: 3 },
     }),
     makeAttentionItem({
       id: "backlog:homelab:metal-task:alpha#1.2",
@@ -225,11 +161,15 @@ function fullAttentionInbox(): AttentionInbox {
       summary: "Change alpha (tasks.md line 4)",
       rank: 6,
       group: "operator_metal",
-      metadata: { id: "alpha#1.2", change: "alpha", kind: "metal", line: 4, milestones: ["m1"] },
+      metadata: { id: "alpha#1.2", change: "alpha", kind: "metal", line: 4 },
     }),
   ];
 
-  const groups = attentionGroupsOf({ items, groups: [], counts: { total: items.length, by_group: {}, by_kind: {}, by_severity: {}, by_category: {} } });
+  const groups = attentionGroupsOf({
+    items,
+    groups: [],
+    counts: { total: items.length, by_group: {}, by_kind: {}, by_severity: {}, by_category: {} },
+  });
   return {
     items,
     groups,
@@ -242,85 +182,6 @@ function fullAttentionInbox(): AttentionInbox {
     },
   };
 }
-
-describe("Scenario: Milestone table reflects needs_breakdown alongside delivered stories", () => {
-  it("displays needs_breakdown clearly and never marks done or falsely shows 10/10", async () => {
-    await render(makeDoc(baseHome()));
-    const row = $("[data-milestone-row='m1']")!;
-    const cells = [...row.querySelectorAll("td")];
-    // Stories cell shows 10 / 11 + explicit 1 needs breakdown (never 10 / 10).
-    expect(cells[0].textContent).toContain("10 / 11");
-    expect(cells[0].textContent).not.toContain("10 / 10");
-    expect(cells[0].querySelector("[data-needs-breakdown]")!.textContent).toBe("1 needs breakdown");
-    // State cell shows next + needs breakdown + goal, NEVER done.
-    expect(cells[3].querySelector(".st.done")).toBeNull();
-    expect(cells[3].querySelector("[data-milestone-needs-breakdown='m1']")!.textContent).toBe("1 needs breakdown");
-    // Timeline tick also shows needs breakdown and never "done".
-    expect(text("[data-milestone='m1'] .cnt")).toContain("10 / 11 stories");
-    expect(text("[data-milestone='m1'] .cnt")).toContain("1 needs breakdown");
-    expect(text("[data-milestone='m1'] .cnt")).not.toBe("done");
-    // Goal headline never claims the goal is reached while needs_breakdown > 0.
-    expect(text("h1")).not.toContain("the goal is reached");
-  });
-
-  it("defensively refuses false done or 10/10 even if a stale payload reports done=true and 10/10 with needs_breakdown > 0", async () => {
-    const staleMilestone = milestone("m1", "M1", {
-      goal: true,
-      next: true,
-      done: true,
-      needs_breakdown: ["a", "b"],
-      needs_breakdown_count: 2,
-      progress: {
-        stories: { done: 10, total: 10 },
-        agent_tasks: { done: 10, total: 10 },
-        person_tasks: { done: 0, total: 0 },
-        metal_tasks: { done: 0, total: 0 },
-        operator_tasks: { done: 0, total: 0 },
-        needs_breakdown: { done: 0, total: 2 },
-      },
-    });
-    expect(needsBreakdownCount(staleMilestone)).toBe(2);
-    expect(milestoneDone(staleMilestone)).toBe(false);
-    expect(milestoneStories(staleMilestone)).toEqual({ done: 10, total: 12 });
-    expect(progressLines(staleMilestone)).toContain("10 / 12 stories");
-    expect(progressLines(staleMilestone)).toContain("2 needs breakdown");
-
-    await render(makeDoc(baseHome({ milestones: [staleMilestone] })));
-    const row = $("[data-milestone-row='m1']")!;
-    const storiesCell = row.querySelectorAll("td")[0]!;
-    expect(storiesCell.textContent).toContain("10 / 12");
-    expect(storiesCell.textContent).not.toContain("10 / 10");
-    expect(row.querySelector(".st.done")).toBeNull();
-    expect(text("h1")).not.toContain("the goal is reached");
-  });
-
-  it("honors explicit declared_done=true even if legacy needs_breakdown changes remain", async () => {
-    const declaredDone = milestone("m1", "M1: vm-complete", {
-      short: "M1",
-      goal: false,
-      next: false,
-      done: true,
-      declared_done: true,
-      needs_breakdown: ["remote-mgmt-access"],
-      needs_breakdown_count: 1,
-      progress: {
-        stories: { done: 29, total: 32 },
-        agent_tasks: { done: 123, total: 133 },
-        person_tasks: { done: 1, total: 1 },
-        metal_tasks: { done: 0, total: 0 },
-        operator_tasks: { done: 1, total: 1 },
-        needs_breakdown: { done: 0, total: 1 },
-      },
-    });
-    expect(milestoneDone(declaredDone)).toBe(true);
-
-    await render(makeDoc(baseHome({ milestones: [declaredDone] })));
-    const row = $("[data-milestone-row='m1']")!;
-    expect(row.querySelector(".st.done")?.textContent).toBe("done");
-    expect(row.querySelector("[data-milestone-needs-breakdown='m1']")).toBeNull();
-    expect(text("[data-milestone='m1'] .cnt")).toBe("done");
-  });
-});
 
 describe("CNPG-backed automatic deliveries with PR and commit attribution", () => {
   const ghDelivery: HomeDelivery = {
@@ -337,7 +198,7 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
     pr_ref: "ortusnova/homelab#42",
     pr_url: "https://github.com/ortusnova/homelab/pull/42",
     pr_title: "feat(alpha): s1",
-    head_branch: "sortie/alpha--s1",
+    head_branch: "workstream/alpha--s1",
     merge_commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
     commit_short: "abcdef1",
     commit_url: "https://github.com/ortusnova/homelab/commit/abcdef1234567890abcdef1234567890abcdef12",
@@ -359,12 +220,12 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
     repository: "ortusnova/homelab",
     pr_number: 43,
     pr_ref: "ortusnova/homelab#43",
-    pr_url: "https://forge.ortusnova.local/ortusnova/homelab/pulls/43",
+    pr_url: "https://forge.example.com/ortusnova/homelab/pulls/43",
     pr_title: "feat(alpha): s2",
     head_branch: "feat/custom-branch",
     merge_commit_sha: "1234567890abcdef1234567890abcdef12345678",
     commit_short: "1234567",
-    commit_url: "https://forge.ortusnova.local/ortusnova/homelab/commit/1234567890abcdef1234567890abcdef12345678",
+    commit_url: "https://forge.example.com/ortusnova/homelab/commit/1234567890abcdef1234567890abcdef12345678",
     attribution: "trailer",
     source: "poll",
     merged_at: "2026-12-11T08:20:00Z",
@@ -372,7 +233,7 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
   };
 
   it("renders PR links, merge commit links, attribution labels, and source badges", async () => {
-    expect(attributionLabel("branch")).toBe("sortie branch");
+    expect(attributionLabel("branch")).toBe("workstream branch");
     expect(attributionLabel("trailer")).toBe("Story trailer");
 
     await render(makeDoc(baseHome({ deliveries: [ghDelivery, fjDelivery] })));
@@ -385,7 +246,7 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
     const commit1 = row1.querySelector<HTMLAnchorElement>("[data-delivery-commit='abcdef1234567890abcdef1234567890abcdef12']")!;
     expect(commit1.textContent).toBe("abcdef1");
     expect(commit1.href).toBe("https://github.com/ortusnova/homelab/commit/abcdef1234567890abcdef1234567890abcdef12");
-    expect(row1.textContent).toContain("sortie branch");
+    expect(row1.textContent).toContain("workstream branch");
     expect(row1.textContent).toContain("webhook · github");
 
     const row2 = $("[data-delivery='alpha/s2']")!;
@@ -399,7 +260,7 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
   });
 });
 
-describe("Scenario: Attention UI displays draft approval batches, person tasks, goals drift, and runtime HITL with live SSE updates", () => {
+describe("Attention Inbox with RBAC story approval batches, person tasks, goals drift, and runtime HITL", () => {
   const drift: GoalsDrift = {
     present: true,
     path: "goals.yaml",
@@ -409,43 +270,16 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
     unlinked_changes: ["orphan-c"],
   };
 
-  it("renders all five ranked Attention Inbox groups with YubiKey handoff and runtime HITL actions", async () => {
-    identity.identity = { name: "Brian", email: "b@ortusnova.local", roles: ["planner", "approver"], id: "u1" };
+  it("renders all five ranked Attention Inbox groups with RBAC batch approval and runtime HITL actions", async () => {
+    identity.identity = { name: "Operator", email: "op@example.com", roles: ["planner", "approver"], id: "u1" };
     const decisions: { gateId: string; decision: string }[] = [];
-    const signedNotReady: NotReadyItem = {
-      kind: "change",
-      key: "alpha",
-      label: "alpha",
-      title: "alpha",
-      change: "alpha",
-      milestone: "m1",
-      reason: "not_approved",
-      column: "approve",
-      slack: 0,
-      urgency: "now",
-      critical: true,
-      dependents: 2,
-      order: 0,
-      rank: 1,
-      stories: ["alpha/s1", "alpha/s2"],
-      decision_mode: "signed_git",
-      decision_command: "planlib decide approve alpha/s1 alpha/s2 --by <you>",
-      approve_stories_command: "approve-stories alpha",
-      action: {
-        kind: "handoff",
-        epic: "alpha",
-        keys: ["alpha/s1", "alpha/s2"],
-        command: "planlib decide approve alpha/s1 alpha/s2 --by <you>",
-        approve_stories_command: "approve-stories alpha",
-      },
-    };
+    const approvedStories: string[] = [];
     const metalNotReady: NotReadyItem = {
       kind: "task",
       key: "alpha#1.2",
       label: "1.2",
       title: "Provision NVMe volume on worker-01",
       change: "alpha",
-      milestone: "m1",
       reason: "metal_task",
       column: "operator",
       slack: 1,
@@ -460,11 +294,15 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
 
     const h = await render(
       makeDoc(baseHome({
-        not_ready: [signedNotReady, metalNotReady],
+        not_ready: [metalNotReady],
         goals_drift: drift,
         attention_inbox: fullAttentionInbox(),
       })),
       {
+        onapprove: async (storyId) => {
+          approvedStories.push(storyId);
+          return null;
+        },
         ongatedecide: async (gateId, decision) => {
           decisions.push({ gateId, decision });
           return null;
@@ -478,13 +316,7 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
     expect(text("[data-notice='goals-drift']")).toContain("1 done goal active");
     expect(text("[data-notice='goals-drift']")).toContain("1 unlinked active");
 
-    // Signed-git not_ready batch renders handoff commands, NOT an Approve button.
-    const nrBatch = $("[data-column='approve'] [data-key='alpha']")!;
-    expect(nrBatch.querySelector("button.btn.go")).toBeNull();
-    expect(nrBatch.querySelector("[data-decide-command]")!.textContent).toBe("planlib decide approve alpha/s1 alpha/s2 --by <you>");
-    expect(nrBatch.querySelector("[data-approve-stories-command]")!.textContent).toBe("approve-stories alpha");
-
-    // Metal task in Operator tasks column carries [metal] badge.
+    // Metal task carries [metal] badge.
     expect($("[data-column='operator'] [data-key='alpha#1.2'] [data-task-kind='metal']")!.textContent).toBe("[metal]");
 
     // All 5 Attention Inbox groups render in canonical order.
@@ -504,12 +336,11 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
     await settle();
     expect(decisions).toEqual([{ gateId: "gate-inc-1", decision: "approve" }]);
 
-    // 2. Approve group: read-only YubiKey handoff commands, NO gate approve/reject buttons!
-    const approveGroup = $("[data-inbox-group='approve']")!;
-    expect(approveGroup.querySelector("[data-handoff='signed_git']")).not.toBeNull();
-    expect(approveGroup.querySelector("[data-decide-command]")!.textContent).toBe("planlib decide approve alpha/s1 alpha/s2 --by <you>");
-    expect(approveGroup.querySelector("[data-approve-stories-command]")!.textContent).toBe("approve-stories alpha");
-    expect(approveGroup.querySelector("[data-gate-actions]")).toBeNull();
+    // 2. Approve group: RBAC batch approval triggers POST /api/v1/stories/{id}/approve per story.
+    const approveBtn = $<HTMLButtonElement>("[data-inbox-group='approve'] [data-act='approve-batch']")!;
+    approveBtn.click();
+    await settle();
+    expect(approvedStories).toEqual(["alpha/s1", "alpha/s2"]);
 
     // 3. Needs breakdown group
     expect(text("[data-inbox-group='needs_breakdown']")).toContain("upcoming-nb");
@@ -519,8 +350,6 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
     const opMetal = $("[data-inbox-group='operator_metal']")!;
     expect(opMetal.querySelector("[data-task-kind='operator']")!.textContent).toBe("[operator]");
     expect(opMetal.querySelector("[data-task-kind='metal']")!.textContent).toBe("[metal]");
-    expect(opMetal.textContent).toContain("Rotate staging TLS certificate");
-    expect(opMetal.textContent).toContain("Provision NVMe volume on worker-01");
 
     // 5. Goals drift group renders detailed drift findings.
     const driftDetails = text("[data-inbox-group='goals_drift'] [data-goals-drift-details]");
@@ -528,7 +357,7 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
     expect(driftDetails).toContain("upcoming-nb");
     expect(driftDetails).toContain("orphan-c");
 
-    // Live SSE update: gate resolved, goals drift cleared, and new CNPG delivery arrives.
+    // Live SSE update clears resolved gate & goals drift and displays new delivery.
     const nextInbox = fullAttentionInbox();
     const filteredItems = nextInbox.items.filter((i) => i.id !== "rt-inc-1" && i.id !== "backlog:homelab:goals-drift");
     const updatedHome = baseHome({
@@ -548,7 +377,7 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
         pr_ref: "ortusnova/homelab#99",
         pr_url: "https://github.com/ortusnova/homelab/pull/99",
         pr_title: "feat(alpha): s1",
-        head_branch: "sortie/alpha--s1",
+        head_branch: "workstream/alpha--s1",
         merge_commit_sha: "9999999890abcdef1234567890abcdef12345678",
         commit_short: "9999999",
         commit_url: "https://github.com/ortusnova/homelab/commit/9999999890abcdef1234567890abcdef12345678",
@@ -559,7 +388,11 @@ describe("Scenario: Attention UI displays draft approval batches, person tasks, 
       }],
       attention_inbox: {
         items: filteredItems,
-        groups: attentionGroupsOf({ items: filteredItems, groups: [], counts: { total: filteredItems.length, by_group: {}, by_kind: {}, by_severity: {}, by_category: {} } }),
+        groups: attentionGroupsOf({
+          items: filteredItems,
+          groups: [],
+          counts: { total: filteredItems.length, by_group: {}, by_kind: {}, by_severity: {}, by_category: {} },
+        }),
         counts: { total: filteredItems.length, by_group: { runtime: 0, approve: 1, needs_breakdown: 1, operator_metal: 2, goals_drift: 0 }, by_kind: {}, by_severity: {}, by_category: {} },
       },
     });
