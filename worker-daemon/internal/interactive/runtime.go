@@ -1,0 +1,462 @@
+package interactive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
+)
+
+// Workspaces returns the LeaseManager's configured WorkspaceProvider registry.
+func (m *LeaseManager) Workspaces() *workspace.Registry { return m.workspaces }
+
+// Leaser returns the LeaseManager's configured SandboxLeaser.
+func (m *LeaseManager) Leaser() SandboxLeaser { return m.leaser }
+
+// Broker returns the LeaseManager's configured BrokerStarter.
+func (m *LeaseManager) Broker() BrokerStarter { return m.broker }
+
+// Callbacks returns the LeaseManager's configured LeaseCallbacks.
+func (m *LeaseManager) Callbacks() LeaseCallbacks { return m.callbacks }
+
+// BackendLeaserConfig configures a real machine.Backend-backed SandboxLeaser
+// targeting smolvm or k8s-sandbox.
+type BackendLeaserConfig struct {
+	Backend        machine.Backend
+	WorkerID       string
+	MachinePrefix  string
+	DefaultPack    string
+	PackResolver   func(profile string) (string, error)
+	User           string
+	DefaultCPUs    int
+	DefaultMemMiB  int
+	DefaultDiskGiB int
+	Cgroup         *machine.Cgroup
+}
+
+// BackendSandboxLeaser acquires and releases real smolvm or k8s-sandbox
+// machines for interactive:sandbox-lease runs, replacing noopSandboxLeaser.
+type BackendSandboxLeaser struct {
+	cfg      BackendLeaserConfig
+	seq      atomic.Uint64
+	mu       sync.RWMutex
+	machines map[string]machine.Machine
+}
+
+// NewBackendSandboxLeaser constructs a BackendSandboxLeaser backed by cfg.Backend.
+func NewBackendSandboxLeaser(cfg BackendLeaserConfig) (*BackendSandboxLeaser, error) {
+	if cfg.Backend == nil {
+		return nil, errors.New("interactive: machine backend is required")
+	}
+	if cfg.MachinePrefix == "" {
+		cfg.MachinePrefix = "wd-int-"
+	}
+	if cfg.DefaultCPUs <= 0 {
+		cfg.DefaultCPUs = 2
+	}
+	if cfg.DefaultMemMiB <= 0 {
+		cfg.DefaultMemMiB = 2048
+	}
+	if cfg.DefaultDiskGiB <= 0 {
+		cfg.DefaultDiskGiB = 20
+	}
+	return &BackendSandboxLeaser{
+		cfg:      cfg,
+		machines: make(map[string]machine.Machine),
+	}, nil
+}
+
+// Acquire provisions and starts a machine on the configured smolvm or
+// k8s-sandbox backend.
+func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (SandboxHandle, error) {
+	if l == nil || l.cfg.Backend == nil {
+		return SandboxHandle{}, errors.New("interactive: sandbox leaser has no machine backend")
+	}
+	pack := strings.TrimSpace(l.cfg.DefaultPack)
+	if l.cfg.PackResolver != nil && strings.TrimSpace(spec.Profile) != "" {
+		if resolved, err := l.cfg.PackResolver(strings.TrimSpace(spec.Profile)); err == nil && strings.TrimSpace(resolved) != "" {
+			pack = strings.TrimSpace(resolved)
+		}
+	}
+	if pack == "" && strings.TrimSpace(spec.Profile) != "" {
+		pack = strings.TrimSpace(spec.Profile)
+	}
+	n := l.seq.Add(1)
+	name := fmt.Sprintf("%s%s-%d", l.cfg.MachinePrefix, sanitizeSessionDir(spec.SessionID), n)
+	labels := map[string]string{
+		machine.LabelJob: "interactive-" + sanitizeSessionDir(spec.SessionID),
+	}
+	if l.cfg.WorkerID != "" {
+		labels[machine.LabelWorker] = l.cfg.WorkerID
+	}
+	mspec := machine.Spec{
+		Name:    name,
+		Pack:    pack,
+		User:    l.cfg.User,
+		CPUs:    l.cfg.DefaultCPUs,
+		MemMiB:  l.cfg.DefaultMemMiB,
+		DiskGiB: l.cfg.DefaultDiskGiB,
+		Labels:  labels,
+		Share:   spec.WorkspaceDir,
+		Nested:  spec.Nested,
+		Cgroup:  l.cfg.Cgroup,
+	}
+	m, err := l.cfg.Backend.Create(ctx, mspec)
+	if err != nil {
+		return SandboxHandle{}, fmt.Errorf("interactive: create %s sandbox for %s: %w", l.cfg.Backend.Name(), spec.SessionID, err)
+	}
+	id := m.Name()
+	if id == "" {
+		id = name
+	}
+	l.mu.Lock()
+	l.machines[id] = m
+	l.mu.Unlock()
+	return SandboxHandle{
+		ID:      id,
+		Backend: l.cfg.Backend.Name(),
+		Warm:    !spec.Nested,
+	}, nil
+}
+
+// Release stops and deletes the machine associated with handle.
+func (l *BackendSandboxLeaser) Release(ctx context.Context, handle SandboxHandle) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	m, ok := l.machines[handle.ID]
+	delete(l.machines, handle.ID)
+	l.mu.Unlock()
+	if !ok || m == nil {
+		return nil
+	}
+	stopErr := m.Stop(ctx)
+	delErr := m.Delete(ctx)
+	return errors.Join(stopErr, delErr)
+}
+
+// Machine returns the live machine.Machine for a leased sandbox ID.
+func (l *BackendSandboxLeaser) Machine(id string) (machine.Machine, bool) {
+	if l == nil {
+		return nil, false
+	}
+	l.mu.RLock()
+	m, ok := l.machines[id]
+	l.mu.RUnlock()
+	return m, ok
+}
+
+// ACPBrokerConfig configures an ACPBrokerStarter launching acp-broker inside a
+// leased interactive sandbox machine.
+type ACPBrokerConfig struct {
+	MachineLookup   func(id string) (machine.Machine, bool)
+	Binary          string
+	AgentCommand    []string
+	ListenAddr      string
+	PublicBaseURL   string
+	ControlPlaneURL string
+	TokenFile       string
+	BearerToken     string
+	TokenFunc       func(ctx context.Context) (string, error)
+	ViewerTokenFile string
+	Log             *slog.Logger
+}
+
+// ACPBrokerStarter launches acp-broker in human-first interactive mode inside
+// the leased sandbox machine with neutral AO_* session environment variables.
+type ACPBrokerStarter struct {
+	cfg ACPBrokerConfig
+}
+
+// NewACPBrokerStarter builds an ACPBrokerStarter from cfg.
+func NewACPBrokerStarter(cfg ACPBrokerConfig) *ACPBrokerStarter {
+	if strings.TrimSpace(cfg.Binary) == "" {
+		cfg.Binary = "acp-broker"
+	}
+	if len(cfg.AgentCommand) == 0 {
+		cfg.AgentCommand = []string{"agent-acp"}
+	} else {
+		cfg.AgentCommand = slices.Clone(cfg.AgentCommand)
+	}
+	if strings.TrimSpace(cfg.ListenAddr) == "" {
+		cfg.ListenAddr = "127.0.0.1:7700"
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	return &ACPBrokerStarter{cfg: cfg}
+}
+
+// Start execs acp-broker inside spec.Sandbox and returns a BrokerHandle that
+// cleanly terminates the broker process on Stop.
+func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHandle, error) {
+	if s == nil || s.cfg.MachineLookup == nil {
+		return BrokerHandle{}, errors.New("interactive: acp-broker starter requires a sandbox machine lookup")
+	}
+	m, ok := s.cfg.MachineLookup(spec.Sandbox.ID)
+	if !ok || m == nil {
+		return BrokerHandle{}, fmt.Errorf("interactive: leased sandbox %q not found", spec.Sandbox.ID)
+	}
+	mode := spec.SessionMode
+	if mode == "" {
+		mode = SessionModeInteractive
+	}
+	argv := []string{
+		s.cfg.Binary,
+		"-session-mode=" + mode,
+		"-headless",
+		"-http", s.cfg.ListenAddr,
+	}
+	if s.cfg.ViewerTokenFile != "" {
+		argv = append(argv, "-viewer-token-file", s.cfg.ViewerTokenFile)
+	}
+	brokerURL := strings.TrimRight(s.cfg.PublicBaseURL, "/")
+	if brokerURL == "" {
+		brokerURL = "http://" + s.cfg.ListenAddr
+	} else {
+		brokerURL = brokerURL + "/sessions/" + url.PathEscape(spec.SessionID)
+		argv = append(argv, "-public-url", brokerURL)
+	}
+	if spec.ResumedFrom != "" {
+		argv = append(argv, "-resume-session", spec.SessionID)
+	}
+	argv = append(argv, "--")
+	argv = append(argv, s.cfg.AgentCommand...)
+
+	env := []string{
+		"ACP_SESSION_MODE=" + mode,
+		"AO_SESSION_ID=" + spec.SessionID,
+		"AO_SESSION_PURPOSE=" + mode,
+	}
+	if cpURL := strings.TrimSpace(s.cfg.ControlPlaneURL); cpURL != "" {
+		env = append(env, "AO_CONTROL_URL="+cpURL)
+	}
+	if tok, err := resolveToken(ctx, s.cfg.TokenFunc, s.cfg.TokenFile, s.cfg.BearerToken); err != nil {
+		return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
+	} else if tok != "" {
+		env = append(env, "AO_SESSION_TOKEN="+tok)
+	}
+
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := m.Exec(runCtx, machine.Exec{
+			Argv:    argv,
+			Env:     env,
+			Workdir: machine.GuestWorkspace,
+		}); err != nil && runCtx.Err() == nil {
+			s.cfg.Log.Warn("interactive acp-broker exited",
+				slog.String("session_id", spec.SessionID),
+				slog.String("sandbox_id", spec.Sandbox.ID),
+				slog.String("error", err.Error()),
+			)
+		}
+	}()
+
+	return BrokerHandle{
+		URL: brokerURL,
+		Stop: func(stopCtx context.Context) error {
+			cancel()
+			select {
+			case <-done:
+				return nil
+			case <-stopCtx.Done():
+				return stopCtx.Err()
+			}
+		},
+	}, nil
+}
+
+// ControlPlaneCallbacksConfig configures ao-control HTTP session callbacks
+// targeting POST /api/v1/sessions/{id}/broker and POST /api/v1/sessions/{id}/escalate.
+type ControlPlaneCallbacksConfig struct {
+	BaseURL        string
+	HTTP           *http.Client
+	TokenFile      string
+	BearerToken    string
+	TokenFunc      func(ctx context.Context) (string, error)
+	IdentityHeader string
+	WorkerID       string
+	Timeout        time.Duration
+	Log            *slog.Logger
+}
+
+// ControlPlaneCallbacks delivers interactive lease lifecycle metadata and
+// failure escalations to ao-control.
+type ControlPlaneCallbacks struct {
+	cfg ControlPlaneCallbacksConfig
+}
+
+// NewControlPlaneCallbacks builds a ControlPlaneCallbacks client from cfg.
+func NewControlPlaneCallbacks(cfg ControlPlaneCallbacksConfig) *ControlPlaneCallbacks {
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 15 * time.Second
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: cfg.Timeout}
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	return &ControlPlaneCallbacks{cfg: cfg}
+}
+
+// OnLeaseStarted registers the active interactive lease and live viewer URL at
+// POST /api/v1/sessions/{id}/broker.
+func (c *ControlPlaneCallbacks) OnLeaseStarted(ctx context.Context, status LeaseStatus) {
+	payload := map[string]any{
+		"session_id":     status.SessionID,
+		"worker_id":      c.cfg.WorkerID,
+		"sandbox_id":     status.SandboxID,
+		"backend":        status.Backend,
+		"state":          string(status.State),
+		"http_url":       status.BrokerURL,
+		"broker_url":     status.BrokerURL,
+		"checkpoint_ref": status.CheckpointRef,
+	}
+	if err := c.postSession(ctx, status.SessionID, "broker", payload); err != nil {
+		c.cfg.Log.Warn("control-plane lease started callback failed",
+			slog.String("session_id", status.SessionID),
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
+// OnLeaseCheckpointed updates checkpoint metadata at POST /api/v1/sessions/{id}/broker.
+func (c *ControlPlaneCallbacks) OnLeaseCheckpointed(ctx context.Context, sessionID, checkpointRef string) {
+	payload := map[string]any{
+		"session_id":     sessionID,
+		"worker_id":      c.cfg.WorkerID,
+		"state":          "checkpointed",
+		"checkpoint_ref": checkpointRef,
+	}
+	if err := c.postSession(ctx, sessionID, "broker", payload); err != nil {
+		c.cfg.Log.Warn("control-plane lease checkpoint callback failed",
+			slog.String("session_id", sessionID),
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
+// OnLeaseEnded reports final lease state to POST /api/v1/sessions/{id}/broker
+// and emits an escalation to POST /api/v1/sessions/{id}/escalate on failure.
+func (c *ControlPlaneCallbacks) OnLeaseEnded(ctx context.Context, result LeaseResult) {
+	payload := map[string]any{
+		"session_id":     result.SessionID,
+		"worker_id":      c.cfg.WorkerID,
+		"sandbox_id":     result.SandboxID,
+		"backend":        result.Backend,
+		"state":          string(result.State),
+		"http_url":       result.BrokerURL,
+		"broker_url":     result.BrokerURL,
+		"checkpoint_ref": result.CheckpointRef,
+		"reason":         result.Reason,
+	}
+	if err := c.postSession(ctx, result.SessionID, "broker", payload); err != nil {
+		c.cfg.Log.Warn("control-plane lease ended callback failed",
+			slog.String("session_id", result.SessionID),
+			slog.String("error", err.Error()),
+		)
+	}
+	if result.State == LeaseStateFailed {
+		if err := c.Escalate(ctx, result.SessionID, "lease_failed", result.Reason, result.BrokerURL); err != nil {
+			c.cfg.Log.Warn("control-plane lease failure escalation failed",
+				slog.String("session_id", result.SessionID),
+				slog.String("error", err.Error()),
+			)
+		}
+	}
+}
+
+// Escalate sends an attention_items escalation payload to
+// POST /api/v1/sessions/{id}/escalate.
+func (c *ControlPlaneCallbacks) Escalate(ctx context.Context, sessionID, kind, message, viewerURL string) error {
+	payload := map[string]any{
+		"session_id":    sessionID,
+		"kind":          kind,
+		"category":      "runtime",
+		"source":        "worker-daemon",
+		"severity":      "high",
+		"title":         message,
+		"message":       message,
+		"url":           viewerURL,
+		"decision_mode": "runtime_hitl",
+	}
+	return c.postSession(ctx, sessionID, "escalate", payload)
+}
+
+func (c *ControlPlaneCallbacks) postSession(ctx context.Context, sessionID, action string, body any) error {
+	if c == nil || strings.TrimSpace(c.cfg.BaseURL) == "" {
+		return errors.New("interactive: control-plane base URL is required")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return errors.New("interactive: session_id is required")
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	endpoint := strings.TrimRight(c.cfg.BaseURL, "/") + "/api/v1/sessions/" + url.PathEscape(sessionID) + "/" + action
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok, err := resolveToken(rctx, c.cfg.TokenFunc, c.cfg.TokenFile, c.cfg.BearerToken); err != nil {
+		return err
+	} else if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if c.cfg.IdentityHeader != "" && c.cfg.WorkerID != "" {
+		req.Header.Set(c.cfg.IdentityHeader, c.cfg.WorkerID)
+	}
+	resp, err := c.cfg.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode/100 != 2 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("POST %s: HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+func resolveToken(ctx context.Context, fn func(context.Context) (string, error), file, static string) (string, error) {
+	if fn != nil {
+		tok, err := fn(ctx)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(tok), nil
+	}
+	if strings.TrimSpace(file) != "" {
+		b, err := os.ReadFile(file) // #nosec G304 -- operator-configured token file
+		if err != nil {
+			return "", err
+		}
+		tok := strings.TrimSpace(string(b))
+		clear(b)
+		return tok, nil
+	}
+	return strings.TrimSpace(static), nil
+}

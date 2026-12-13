@@ -22,7 +22,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/registry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sortieclient"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sessionclient"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transport"
@@ -32,8 +32,8 @@ import (
 // broker is asked to stop, before its process group is killed.
 const agentStopGrace = 5 * time.Second
 
-// finalReleaseBound bounds the release the broker sends Sortie on exit.
-const finalReleaseBound = 3 * time.Second
+// sessionCloseBound bounds waiting for the session client to stop on exit.
+const sessionCloseBound = 3 * time.Second
 
 // brokerFlags are the options of the broker command.
 type brokerFlags struct {
@@ -61,11 +61,11 @@ type brokerFlags struct {
 func parseBrokerFlags(args []string) (brokerFlags, []string, error) {
 	var f brokerFlags
 	fs := flag.NewFlagSet("acp-broker", flag.ContinueOnError)
-	fs.StringVar(&f.key, "key", "", "registry key (default: SORTIE_ISSUE_IDENTIFIER, else the base name of the working directory)")
+	fs.StringVar(&f.key, "key", "", "registry key (default: AO_SESSION_ID / legacy SORTIE_ISSUE_IDENTIFIER, else the base name of the working directory)")
 	fs.StringVar(&f.registryDir, "registry-dir", "", "registry directory for records and sockets (default: $XDG_RUNTIME_DIR/acp-broker)")
 	fs.StringVar(&f.socket, "socket", "", "viewer socket path (default: KEY.PID.sock in the registry directory)")
 	fs.StringVar(&f.logPath, "log", "", "log file path (default: KEY.log in the registry directory)")
-	fs.DurationVar(&f.escalateAfter, "escalate-after", broker.DefaultEscalateAfter, "how long a permission request waits for a viewer before Sortie is asked to call someone")
+	fs.DurationVar(&f.escalateAfter, "escalate-after", broker.DefaultEscalateAfter, "how long a permission request waits for a viewer before ao-control is asked to notify an operator")
 	fs.DurationVar(&f.permTimeout, "permission-timeout", broker.DefaultAnswerTimeout, "how long a permission request waits for an answer before the driver decides (0 waits without a bound)")
 	fs.DurationVar(&f.handback, "handback-grace", broker.DefaultHandbackGrace, "how long humans keep the floor after the last viewer leaves")
 	fs.StringVar(&f.httpAddr, "http", "", "HTTP listen address for web and phone viewers, such as 127.0.0.1:7700 (default: no HTTP listener)")
@@ -108,7 +108,7 @@ func runBroker(args []string) int {
 		fmt.Fprintln(os.Stderr, "acp-broker: missing agent command after --")
 		return 2
 	}
-	session := sortieclient.SessionFromEnv(os.Getenv)
+	session := sessionclient.SessionFromEnv(os.Getenv)
 	// A credential check only relays: it registers nothing and serves no
 	// viewer, so it never races the work session for a name.
 	passThrough := session.CredentialCheck()
@@ -211,19 +211,19 @@ func runBroker(args []string) int {
 		}
 	}
 
-	var sortie *sortieclient.Client
+	var sessClient *sessionclient.Client
 	if session.Supervised() {
 		cfg := session.Config()
 		cfg.Logger = logger
-		sortie = sortieclient.New(cfg)
-		sortieCtx, stopSortie := context.WithCancel(context.Background())
-		go sortie.Run(sortieCtx)
+		sessClient = sessionclient.New(cfg)
+		sessCtx, stopSess := context.WithCancel(context.Background())
+		go sessClient.Run(sessCtx)
 		defer func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), finalReleaseBound)
+			closeCtx, cancel := context.WithTimeout(context.Background(), sessionCloseBound)
 			defer cancel()
-			sortie.Close(closeCtx, stopSortie)
+			sessClient.Close(closeCtx, stopSess)
 		}()
-		logger.Info("reporting to sortie", slog.String("issue", session.Identifier), slog.String("api", session.APIURL))
+		logger.Info("reporting session callbacks to control plane", slog.String("session_id", session.SessionID), slog.String("api", session.APIURL))
 	}
 
 	// A credential check exports nothing: it is not a session anyone
@@ -235,7 +235,7 @@ func runBroker(args []string) int {
 		recorder = tel.recorder
 	}
 
-	agent, err := startAgent(ctx, agentArgv, sortieclient.AgentEnv(os.Environ()))
+	agent, err := startAgent(ctx, agentArgv, sessionclient.AgentEnv(os.Environ()))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "acp-broker:", err)
 		return 1
@@ -249,8 +249,8 @@ func runBroker(args []string) int {
 	}
 	records := make(chan broker.SessionInfo, 16)
 	var supervisor broker.Supervisor
-	if sortie != nil {
-		supervisor = sortieSupervisor{sortie}
+	if sessClient != nil {
+		supervisor = sessionSupervisor{sessClient}
 	}
 	var (
 		driverIn  io.Reader = os.Stdin
@@ -314,10 +314,10 @@ func runBroker(args []string) int {
 			}()
 			rec.HTTPURL = cmp.Or(f.publicURL, "http://"+srv.Addr)
 			logger.Info("http viewers listening", slog.String("addr", srv.Addr))
-			// The listener is up: tell Sortie where viewers find this
-			// session. A failure only logs; the session runs either way.
-			if sortie != nil {
-				go sortie.ReportBroker(ctx, rec.HTTPURL, viewerToken)
+			// The listener is up: register live viewer metadata with
+			// ao-control. A failure only logs; the session runs either way.
+			if sessClient != nil {
+				go sessClient.ReportBroker(ctx, rec.HTTPURL, viewerToken)
 			}
 		}
 		if err := registry.Write(f.registryDir, rec); err != nil {
@@ -424,13 +424,14 @@ func (a *agentProcess) wait() int {
 	return a.ExitCode()
 }
 
-// sortieSupervisor reports the broker's holds and escalations to Sortie.
-type sortieSupervisor struct{ c *sortieclient.Client }
+// sessionSupervisor delivers escalations to ao-control via sessionclient.
+// Durable step liveness is owned by Hatchet, so SetHold is a no-op.
+type sessionSupervisor struct{ c *sessionclient.Client }
 
-func (s sortieSupervisor) SetHold(reason string) { s.c.SetHold(reason) }
+func (sessionSupervisor) SetHold(string) {}
 
-func (s sortieSupervisor) Escalate(kind, message, url string) {
-	s.c.Escalate(sortieclient.Escalation{Kind: kind, Message: message, URL: url})
+func (s sessionSupervisor) Escalate(kind, message, url string) {
+	s.c.Escalate(sessionclient.Escalation{Kind: kind, Message: message, URL: url})
 }
 
 // readToken reads a viewer token from path, ignoring surrounding space.
@@ -449,7 +450,7 @@ func readToken(path string) (string, error) {
 	return token, nil
 }
 
-func registerBrokerSecrets(session sortieclient.Session, viewerToken string, resumeCfg *resumeConfig, telCfg *telemetryConfig) {
+func registerBrokerSecrets(session sessionclient.Session, viewerToken string, resumeCfg *resumeConfig, telCfg *telemetryConfig) {
 	var headers http.Header
 	if telCfg != nil {
 		headers = telCfg.headers
