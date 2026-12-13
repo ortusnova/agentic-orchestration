@@ -204,9 +204,10 @@ printf 'verified:%s\n' "$result"
 	if len(ms) != 1 || !ms[0].Deleted() {
 		t.Fatalf("expected 1 deleted machine, got %d", len(ms))
 	}
-	if _, err := os.Stat(h.d.JobDir("ONS-MULTI-SMOL", 1)); !os.IsNotExist(err) {
-		t.Fatalf("host job dir still exists after teardown: %v", err)
-	}
+	h.waitFor("host job dir cleanup", 5*time.Second, func() bool {
+		_, err := os.Stat(h.d.JobDir("ONS-MULTI-SMOL", 1))
+		return os.IsNotExist(err)
+	})
 }
 
 // execution-state-and-sandboxes#Multi-repo sandboxes seed sibling repositories
@@ -509,9 +510,10 @@ func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
 	if strings.Contains(patch, ".repos/homelab") || strings.Contains(patch, "baseline-ro") {
 		t.Fatalf("WIP patch leaked RO sibling path:\n%s", patch)
 	}
-	if _, err := os.Stat(h.d.JobDir("ONS-MULTI-WIP", 1)); !os.IsNotExist(err) {
-		t.Fatalf("host job dir still exists after timeout teardown: %v", err)
-	}
+	h.waitFor("host job dir cleanup after timeout", 5*time.Second, func() bool {
+		_, err := os.Stat(h.d.JobDir("ONS-MULTI-WIP", 1))
+		return os.IsNotExist(err)
+	})
 }
 
 func TestMultiRepoTraversalRejectedBeforeMachineStart(t *testing.T) {

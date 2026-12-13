@@ -54,7 +54,7 @@ var (
 
 // Binding describes a single workspace mount attached to an interactive session.
 type Binding struct {
-	// URI is the canonical workspace address (e.g. "files://brian/ortus-nova").
+	// URI is the canonical workspace address (e.g. "files://alice/project").
 	URI string `json:"uri"`
 	// Mode is "ro" or "rw".
 	Mode Mode `json:"mode"`
@@ -67,7 +67,7 @@ type Binding struct {
 	Token secret.Token `json:"-"`
 	// SessionID identifies the owning interactive session (used in conflict copy names).
 	SessionID string `json:"session_id,omitempty"`
-	// Principal identifies the authenticated caller (e.g. "user:brian").
+	// Principal identifies the authenticated caller (e.g. "user:alice").
 	Principal string `json:"principal,omitempty"`
 	// CheckpointRef optionally points to a previously saved checkpoint to restore
 	// on transparent session auto-resume (used by git:// and scratch:// providers).

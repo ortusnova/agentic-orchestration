@@ -32,7 +32,7 @@ type SandboxSpec struct {
 }
 
 // SandboxHandle represents a leased sandbox instance (gVisor warm-pool pod or
-// taichi smolvm microVM).
+// nested smolvm microVM).
 type SandboxHandle struct {
 	ID      string
 	Backend string

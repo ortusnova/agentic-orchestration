@@ -28,12 +28,33 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
-// Canonical workflow identifiers registered by the disjoint steward-worker runner.
+// Canonical workflow identifiers registered by the unified worker-daemon steward runner.
 const (
 	WorkflowOpsTriage      = ops.WorkflowTriage
 	WorkflowOpsRepair      = ops.WorkflowRepair
 	WorkflowReleaseSteward = releasesteward.WorkflowActionNamespace
 )
+
+// AllWorkflowNames returns the canonical steward workflow names in stable order.
+func AllWorkflowNames() []string {
+	return []string{
+		WorkflowOpsTriage,
+		WorkflowOpsRepair,
+		WorkflowReleaseSteward,
+		WorkflowSpecSteward,
+		WorkflowPlannerSteward,
+	}
+}
+
+// ValidWorkflowName reports whether name is one of the five canonical steward workflows.
+func ValidWorkflowName(name string) bool {
+	switch name {
+	case WorkflowOpsTriage, WorkflowOpsRepair, WorkflowReleaseSteward, WorkflowSpecSteward, WorkflowPlannerSteward:
+		return true
+	default:
+		return false
+	}
+}
 
 // EndpointConfig describes an HTTP/MCP endpoint authenticated via a token file
 // read per request (zero hardcoded credentials).
@@ -279,6 +300,10 @@ type RunnerConfig struct {
 	Workflows      WorkflowsFileConfig
 	ReleaseSteward *releasesteward.Config
 	WorkClasses    *workclass.Catalog
+	// Roles optionally restricts which steward workflows are enabled on this
+	// runner (subset of ops-triage, ops-repair, release-steward, spec-steward,
+	// planner-steward). Empty imposes no additional filter beyond Workflows.
+	Roles []string
 	// ForceDryRun overrides all workflows to dry_run: true when set.
 	ForceDryRun bool
 }
@@ -382,9 +407,10 @@ type RunnerDependencies struct {
 	PlannerInbox   OperatorInbox
 }
 
-// Runner is the disjoint Hatchet steward worker runner registering
-// ops-triage, ops-repair, release-steward, spec-steward, and planner-steward
-// from steward-workflows.yaml, release-steward.json, and workclasses.json.
+// Runner registers enabled steward workflows (ops-triage, ops-repair,
+// release-steward, spec-steward, and planner-steward) from
+// steward-workflows.yaml, release-steward.json, and workclasses.json inside
+// the unified worker-daemon binary.
 type Runner struct {
 	cfg            RunnerConfig
 	log            *slog.Logger
@@ -444,7 +470,22 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	slices.Sort(protectedPaths)
 	protectedPaths = slices.Compact(protectedPaths)
 
+	roleFilter := map[string]bool{}
+	for _, rawRole := range cfg.Roles {
+		role := strings.TrimSpace(rawRole)
+		if role == "" {
+			continue
+		}
+		if !ValidWorkflowName(role) {
+			return nil, fmt.Errorf("steward: unknown steward role %q", role)
+		}
+		roleFilter[role] = true
+	}
+
 	workflowEnabled := func(name string) bool {
+		if len(roleFilter) > 0 && !roleFilter[name] {
+			return false
+		}
 		if len(wfCfg.Workflows) == 0 {
 			return true
 		}
@@ -924,38 +965,56 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceCli
 	return registered, nil
 }
 
+// RegisterOnStart reports whether steward workflow definitions should be
+// published via Hatchet AdminService on startup.
+func (r *Runner) RegisterOnStart() bool {
+	return r != nil && r.cfg.Workflows.RegisterOnStart
+}
+
+// RegisterWorkflowsOnWorker connects w if needed and publishes all enabled
+// steward workflow definitions via Hatchet v1.AdminService.
+func (r *Runner) RegisterWorkflowsOnWorker(ctx context.Context, w *hatchet.Worker) ([]string, error) {
+	if w == nil {
+		return nil, errors.New("steward: hatchet worker is required")
+	}
+	connectedHere := false
+	if w.Conn() == nil {
+		if err := w.Connect(ctx); err != nil {
+			return nil, err
+		}
+		connectedHere = true
+	}
+	admin, err := w.Services().AdminService()
+	if err != nil {
+		if connectedHere && w.Conn() != nil {
+			_ = w.Conn().Close()
+		}
+		return nil, fmt.Errorf("steward: acquire hatchet admin service: %w", err)
+	}
+	regNames, err := r.RegisterWorkflows(ctx, admin)
+	if err != nil {
+		if connectedHere && w.Conn() != nil {
+			_ = w.Conn().Close()
+		}
+		return nil, err
+	}
+	r.log.Info("registered steward workflows with hatchet",
+		slog.Any("workflows", regNames),
+		slog.Bool("dry_run", r.cfg.Workflows.DryRun || r.cfg.ForceDryRun),
+	)
+	return regNames, nil
+}
+
 // Run starts the Hatchet worker and registers all enabled workflow definitions
 // via Hatchet v1.AdminService on startup when register_on_start is enabled.
 func (r *Runner) Run(ctx context.Context) error {
 	if r.worker == nil {
 		return errors.New("steward: hatchet worker is not configured (set hatchet.url and hatchet.token_file)")
 	}
-	if r.cfg.Workflows.RegisterOnStart {
-		connectedHere := false
-		if r.worker.Conn() == nil {
-			if err := r.worker.Connect(ctx); err != nil {
-				return err
-			}
-			connectedHere = true
-		}
-		admin, err := r.worker.Services().AdminService()
-		if err != nil {
-			if connectedHere && r.worker.Conn() != nil {
-				_ = r.worker.Conn().Close()
-			}
-			return fmt.Errorf("steward: acquire hatchet admin service: %w", err)
-		}
-		regNames, err := r.RegisterWorkflows(ctx, admin)
-		if err != nil {
-			if connectedHere && r.worker.Conn() != nil {
-				_ = r.worker.Conn().Close()
-			}
+	if r.RegisterOnStart() {
+		if _, err := r.RegisterWorkflowsOnWorker(ctx, r.worker); err != nil {
 			return err
 		}
-		r.log.Info("registered steward workflows with hatchet",
-			slog.Any("workflows", regNames),
-			slog.Bool("dry_run", r.cfg.Workflows.DryRun || r.cfg.ForceDryRun),
-		)
 	}
 	return r.worker.Run(ctx)
 }
