@@ -6,6 +6,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/ortusnova/agentic-orchestration/pkg/openspec v0.0.0
 	github.com/ortusnova/agentic-orchestration/pkg/workclass v0.0.0
+	golang.org/x/crypto v0.58.0
 	modernc.org/sqlite v1.64.0
 )
 

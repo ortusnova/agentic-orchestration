@@ -64,6 +64,27 @@ ext.Module("api_store") {
     ]
 }
 
+ext.Module("api_http") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane HTTP Auth, RBAC, CSRF & Operator API Transport"
+    statement = "HTTP transport layer enforcing Authentik forward-auth, OIDC PKCE/JWKS/Device-Flow, local scrypt + HMAC sessions, Bearer operator tokens, CSRF/Origin checks, fail-closed operator/planner/approver RBAC middleware, and /api/{me,auth/mode,about,login,logout,auth/login,auth/callback} routes."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
+        ael.Use(ref.component("idp")) { purpose = "Authenticate human principals via Authentik forward-auth headers, OIDC PKCE/JWKS, and RFC 8628 Device Flow." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "HTTP API layer stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "HTTP API layer stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "HTTP API layer stays decoupled from read-only observability MCP handlers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "HTTP API layer never imports optional external chat adapters." }
+        ael.Forbid(ref.component("cnpg")) { reason = "SQL drivers and database connections belong strictly in api_store, never api_http." }
+    ]
+}
+
 ext.Module("attempt_tokens") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -239,6 +260,10 @@ impl.Bind(ref.component("api_domain")) {
 
 impl.Bind(ref.component("api_store")) {
     owns = [impl.glob("control-plane/internal/api/store/**")]
+}
+
+impl.Bind(ref.component("api_http")) {
+    owns = [impl.glob("control-plane/internal/api/http/**")]
 }
 
 impl.Bind(ref.component("attempt_tokens")) {
