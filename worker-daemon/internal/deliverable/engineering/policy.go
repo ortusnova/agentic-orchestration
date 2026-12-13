@@ -2,7 +2,9 @@ package engineering
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -54,6 +56,43 @@ type PolicyEvaluator interface {
 // provides only work_class_id or a work_class label instead of an inline WorkClass.
 type WorkClassResolver interface {
 	ResolveWorkClass(ctx context.Context, id string) (workclass.WorkClass, bool, error)
+}
+
+// CatalogWorkClassResolver resolves WorkClass policies from a validated
+// pkg/workclass.Catalog (embedded presets or merged deployment overlay).
+type CatalogWorkClassResolver struct {
+	Catalog *workclass.Catalog
+}
+
+// NewCatalogWorkClassResolver loads an optional workclasses.json deployment
+// overlay (or the embedded upstream presets when overlayPath is empty) and
+// returns a fail-closed WorkClassResolver.
+func NewCatalogWorkClassResolver(overlayPath string) (*CatalogWorkClassResolver, error) {
+	var (
+		cat *workclass.Catalog
+		err error
+	)
+	if strings.TrimSpace(overlayPath) != "" {
+		cat, err = workclass.LoadOverlay(overlayPath)
+	} else {
+		cat, err = workclass.LoadPresets()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("engineering: load workclass catalog: %w", err)
+	}
+	return &CatalogWorkClassResolver{Catalog: cat}, nil
+}
+
+// ResolveWorkClass looks up id in the validated pkg/workclass.Catalog.
+func (r *CatalogWorkClassResolver) ResolveWorkClass(_ context.Context, id string) (workclass.WorkClass, bool, error) {
+	if r == nil || r.Catalog == nil {
+		return workclass.WorkClass{}, false, errors.New("engineering: workclass catalog is not configured")
+	}
+	wc, ok := r.Catalog.Get(id)
+	if !ok {
+		return workclass.WorkClass{}, false, nil
+	}
+	return wc.Clone(), true, nil
 }
 
 // LocalPolicyEvaluator delegates directly to the canonical pkg/workclass engine.
