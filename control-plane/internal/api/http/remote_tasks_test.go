@@ -78,9 +78,9 @@ func newTestAuthenticator(t *testing.T) *Authenticator {
 	auth, err := NewAuthenticator(AuthConfig{
 		SessionSecret: "test-session-secret-0123456789abcdef",
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Username: "alice", Roles: []domain.Role{domain.RoleOperator}},
-			{Token: "plan-token", Username: "bob", Roles: []domain.Role{domain.RolePlanner}},
-			{Token: "appr-token", Username: "carol", Roles: []domain.Role{domain.RoleApprover}},
+			{Token: "op-token", Username: "alice", Name: "Alice", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "plan-token", Username: "bob", Name: "Bob", Roles: []domain.Role{domain.RolePlanner}},
+			{Token: "appr-token", Username: "carol", Name: "Carol", Roles: []domain.Role{domain.RoleApprover}},
 		},
 		Local: LocalAuthConfig{
 			Enabled:      true,
