@@ -1,0 +1,549 @@
+package cirehearsal
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
+	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+)
+
+type recordingBackend struct {
+	mu           sync.Mutex
+	createdSpecs []machine.Spec
+	execs        []machine.Exec
+	exitCode     int
+	execErr      error
+	stderr       string
+	stopped      int
+	deleted      int
+}
+
+func (b *recordingBackend) Name() string                    { return "smolvm" }
+func (b *recordingBackend) Available(context.Context) error { return nil }
+
+func (b *recordingBackend) Create(_ context.Context, spec machine.Spec) (machine.Machine, error) {
+	b.mu.Lock()
+	b.createdSpecs = append(b.createdSpecs, spec)
+	b.mu.Unlock()
+	return &recordingMachine{backend: b, name: spec.Name}, nil
+}
+
+type recordingMachine struct {
+	backend *recordingBackend
+	name    string
+}
+
+func (m *recordingMachine) Name() string            { return m.name }
+func (m *recordingMachine) GuestAddr(string) string { return "" }
+func (m *recordingMachine) Exec(_ context.Context, e machine.Exec) (int, error) {
+	m.backend.mu.Lock()
+	m.backend.execs = append(m.backend.execs, e)
+	code := m.backend.exitCode
+	err := m.backend.execErr
+	stderr := m.backend.stderr
+	m.backend.mu.Unlock()
+	if e.Stderr != nil && stderr != "" {
+		_, _ = e.Stderr.Write([]byte(stderr))
+	}
+	return code, err
+}
+
+func (m *recordingMachine) Stop(context.Context) error {
+	m.backend.mu.Lock()
+	m.backend.stopped++
+	m.backend.mu.Unlock()
+	return nil
+}
+
+func (m *recordingMachine) Delete(context.Context) error {
+	m.backend.mu.Lock()
+	m.backend.deleted++
+	m.backend.mu.Unlock()
+	return nil
+}
+
+type fakeTokenAcquirer struct {
+	reqs []AttemptTokenRequest
+}
+
+func (a *fakeTokenAcquirer) AcquireAttemptToken(_ context.Context, req AttemptTokenRequest) (AttemptToken, error) {
+	a.reqs = append(a.reqs, req)
+	return AttemptToken{Token: "ao_tok_rehearsal_test", ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+type fakeEgressResolver struct {
+	repos []string
+	net   *machine.Network
+}
+
+func (r *fakeEgressResolver) ResolveRepoEgress(_ context.Context, repo string) (*machine.Network, error) {
+	r.repos = append(r.repos, repo)
+	return r.net, nil
+}
+
+type fakeReporter struct {
+	results []RehearsalResult
+}
+
+func (r *fakeReporter) ReportCheckRun(_ context.Context, result RehearsalResult) error {
+	r.results = append(r.results, result)
+	return nil
+}
+
+func capableWorkerLabels(compatHash string) hatchet.WorkerLabels {
+	return hatchet.WorkerLabels{
+		DeployEnv:        "prod",
+		WorkerID:         "worker-nested-01",
+		OS:               "linux",
+		Arch:             "amd64",
+		Nested:           true,
+		Backend:          hatchet.BackendSmolvm,
+		KVM:              true,
+		Packs:            []string{DefaultPack},
+		Baselines:        map[string]string{DefaultBaseline: compatHash},
+		CPU:              16,
+		MemGiB:           64,
+		DiskGiB:          200,
+		Pressure:         hatchet.PressureOK,
+		PressureGateOpen: true,
+	}
+}
+
+func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
+	req := StepRequirements("prod", DefaultPack, DefaultBaseline, "compat-v1")
+
+	t.Run("missing homelab.smolmachine pack refused with pack:homelab.smolmachine", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-v1")
+		worker.Packs = []string{"agent.smolmachine"}
+
+		res := hatchet.Match(worker, req)
+		if res.Allowed {
+			t.Fatal("worker without homelab.smolmachine must be refused")
+		}
+		foundCode := false
+		for _, r := range res.Refusals {
+			if r.Code == "pack:homelab.smolmachine" {
+				foundCode = true
+				break
+			}
+		}
+		if !foundCode {
+			t.Fatalf("expected refusal code pack:homelab.smolmachine, got %+v", res.Refusals)
+		}
+
+		backend := &recordingBackend{}
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:  worker.WorkerID,
+			DeployEnv: "prod",
+			Labels:    func() hatchet.WorkerLabels { return worker },
+			Backend:   backend,
+			PackPaths: map[string]string{DefaultPack: "/var/lib/packs/homelab.smolmachine"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := runner.Execute(t.Context(), RehearsalInput{
+			DeployEnv:          "prod",
+			Repository:         "acme/infra",
+			PRNumber:           12,
+			HeadSHA:            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			BaselineCompatHash: "compat-v1",
+		})
+		if !errors.Is(execErr, hatchet.ErrStepRefused) {
+			t.Fatalf("Execute error = %v, want ErrStepRefused", execErr)
+		}
+		if !strings.Contains(execErr.Error(), "homelab.smolmachine") {
+			t.Fatalf("refusal error = %q, want pack mention", execErr.Error())
+		}
+		if len(backend.createdSpecs) != 0 {
+			t.Fatalf("expected 0 sandboxes created on refusal, got %d", len(backend.createdSpecs))
+		}
+	})
+
+	t.Run("missing ci-master baseline refused with baseline:ci-master", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-v1")
+		worker.Baselines = nil
+
+		res := hatchet.Match(worker, req)
+		if res.Allowed {
+			t.Fatal("worker without ci-master baseline must be refused")
+		}
+		foundCode := false
+		for _, r := range res.Refusals {
+			if r.Code == "baseline:ci-master" {
+				foundCode = true
+				break
+			}
+		}
+		if !foundCode {
+			t.Fatalf("expected refusal code baseline:ci-master, got %+v", res.Refusals)
+		}
+
+		backend := &recordingBackend{}
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:  worker.WorkerID,
+			DeployEnv: "prod",
+			Labels:    func() hatchet.WorkerLabels { return worker },
+			Backend:   backend,
+			PackPaths: map[string]string{DefaultPack: "/var/lib/packs/homelab.smolmachine"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := runner.Execute(t.Context(), RehearsalInput{
+			DeployEnv:          "prod",
+			Repository:         "acme/infra",
+			PRNumber:           13,
+			HeadSHA:            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			BaselineCompatHash: "compat-v1",
+		})
+		if !errors.Is(execErr, hatchet.ErrStepRefused) {
+			t.Fatalf("Execute error = %v, want ErrStepRefused", execErr)
+		}
+		if len(backend.createdSpecs) != 0 {
+			t.Fatalf("expected 0 sandboxes created on baseline refusal, got %d", len(backend.createdSpecs))
+		}
+	})
+
+	t.Run("workflow definition carries exact scalar DesiredWorkerLabels", func(t *testing.T) {
+		def, err := WorkflowDefinition("prod", DefaultPack, DefaultBaseline, "compat-v2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if def.Name != WorkflowName || len(def.Tasks) != 1 {
+			t.Fatalf("unexpected workflow definition: %+v", def)
+		}
+		lbls := def.Tasks[0].WorkerLabels
+		check := func(key, wantVal string, wantComp v1.WorkerLabelComparator) {
+			t.Helper()
+			got, ok := lbls[key]
+			if !ok || !got.GetRequired() || got.GetStrValue() != wantVal || got.GetComparator() != wantComp {
+				t.Fatalf("WorkerLabels[%q] = %+v, want required str=%q comp=%v", key, got, wantVal, wantComp)
+			}
+		}
+		check("deploy_env", "prod", v1.WorkerLabelComparator_EQUAL)
+		check("nested", "true", v1.WorkerLabelComparator_EQUAL)
+		check("backend", hatchet.BackendSmolvm, v1.WorkerLabelComparator_EQUAL)
+		check("pack_homelab_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
+		check("baseline_ci_master", "compat-v2", v1.WorkerLabelComparator_EQUAL)
+		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
+	})
+}
+
+func TestCapableWorkerExecutesAllFiveFastVMSandboxesLeversAndReportsResult(t *testing.T) {
+	tmp := t.TempDir()
+	vmhostCache := filepath.Join(tmp, "homelab-vmhost")
+	baselinesDir := filepath.Join(tmp, "homelab-sandbox", "baselines")
+	baselineDir := filepath.Join(baselinesDir, DefaultBaseline)
+	if err := os.MkdirAll(baselineDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baselineDir, "baseline.json"), []byte(`{"storage_compat_hash":"hash-ci-42"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 13, 22, 0, 0, 0, time.UTC)
+	ticks := 0
+	clock := func() time.Time {
+		ticks++
+		return now.Add(time.Duration(ticks) * time.Second)
+	}
+
+	backend := &recordingBackend{exitCode: 0}
+	tokens := &fakeTokenAcquirer{}
+	egress := &fakeEgressResolver{
+		net: &machine.Network{
+			Hosts: []string{"github.com", "cache.nixos.org"},
+			Deny:  []string{"10.0.0.0/8", "192.168.0.0/16"},
+		},
+	}
+	reporter := &fakeReporter{}
+	worker := capableWorkerLabels("hash-ci-42")
+
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:   worker.WorkerID,
+		DeployEnv:  "prod",
+		Labels:     func() hatchet.WorkerLabels { return worker },
+		Backend:    backend,
+		PackPaths:  map[string]string{DefaultPack: "/var/lib/smolvm/homelab.smolmachine"},
+		Tokens:     tokens,
+		Egress:     egress,
+		Reporter:   reporter,
+		RunURLBase: "https://hatchet.internal",
+		CPUs:       8,
+		MemMiB:     16384,
+		DiskGiB:    80,
+		Cache: CacheConfig{
+			VMHostCacheDir: vmhostCache,
+			BaselinesDir:   baselinesDir,
+			RegistryCache:  "http://registry-cache.internal:5000",
+		},
+		Now: clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register Steps via hatchet.Registry and invoke the Hatchet StepFunc directly.
+	steps, err := Steps(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := hatchet.NewRegistry()
+	if err := reg.Register(steps...); err != nil {
+		t.Fatal(err)
+	}
+	step, ok := reg.Get("ci-rehearsal:run_rehearsal")
+	if !ok {
+		t.Fatal("expected ci-rehearsal:run_rehearsal step to be registered")
+	}
+
+	rawRes, err := step.Run(t.Context(), hatchet.StepInput{
+		WorkerID:      worker.WorkerID,
+		WorkflowRunID: "wf-run-999",
+		Requirements:  StepRequirements("prod", DefaultPack, DefaultBaseline, "hash-ci-42"),
+		Payload: map[string]any{
+			"repository":           "acme/infra",
+			"pr_number":            88,
+			"head_sha":             "0123456789abcdef0123456789abcdef01234567",
+			"base_ref":             "main",
+			"head_ref":             "feat/vm-cache",
+			"check_run_id":         501,
+			"changed_files":        []string{"cluster/talos/machine.yaml"},
+			"baseline_compat_hash": "hash-ci-42",
+		},
+	})
+	if err != nil {
+		t.Fatalf("step.Run failed: %v", err)
+	}
+
+	res, ok := rawRes.(RehearsalResult)
+	if !ok {
+		t.Fatalf("expected RehearsalResult, got %T", rawRes)
+	}
+	if res.Conclusion != ConclusionSuccess || res.WorkerID != "worker-nested-01" || res.BaselineHash != "hash-ci-42" || res.ExitCode != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.RunURL != "https://hatchet.internal/workflow-runs/wf-run-999" {
+		t.Fatalf("RunURL = %q", res.RunURL)
+	}
+	if len(res.CacheLevers) != 5 {
+		t.Fatalf("expected all 5 fast-vm-sandboxes levers, got %v", res.CacheLevers)
+	}
+
+	// Verify machine Spec mounts, nesting, cgroup accounting, and egress network.
+	if len(backend.createdSpecs) != 1 || len(backend.execs) != 1 {
+		t.Fatalf("expected 1 sandbox create + 1 exec, got (%d, %d)", len(backend.createdSpecs), len(backend.execs))
+	}
+	if backend.stopped != 1 || backend.deleted != 1 {
+		t.Fatalf("expected sandbox Stop+Delete cleanup, got stop=%d delete=%d", backend.stopped, backend.deleted)
+	}
+	spec := backend.createdSpecs[0]
+	if !spec.Nested || spec.Pack != "/var/lib/smolvm/homelab.smolmachine" || spec.Network == nil || spec.Cgroup == nil {
+		t.Fatalf("unexpected machine spec: %+v", spec)
+	}
+	mountByGuest := map[string]machine.Mount{}
+	for _, m := range spec.Mounts {
+		mountByGuest[m.Guest] = m
+	}
+	if m, ok := mountByGuest[GuestBaselinesDir]; !ok || !m.ReadOnly || m.Host != baselinesDir {
+		t.Fatalf("missing/invalid Lever 1 baselines RO mount: %+v", spec.Mounts)
+	}
+	if m, ok := mountByGuest[GuestSeedGoldenDir]; !ok || m.Host != filepath.Join(vmhostCache, "seed-golden") {
+		t.Fatalf("missing/invalid Lever 2 seed-golden mount: %+v", spec.Mounts)
+	}
+	if m, ok := mountByGuest[GuestNixBinaryCache]; !ok || m.Host != filepath.Join(vmhostCache, "nix-binary-cache") {
+		t.Fatalf("missing/invalid Lever 4 nix-binary-cache mount: %+v", spec.Mounts)
+	}
+
+	// Verify all 5 lever env vars + strict ENV=vm + attempt token.
+	envMap := map[string]string{}
+	for _, kv := range backend.execs[0].Env {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	wantEnv := map[string]string{
+		"ENV":                         "vm",
+		"VMHOST_BASELINE":             "ci-master",
+		"VMHOST_BASELINE_COMPAT_HASH": "hash-ci-42",
+		"VMHOST_SEED_GOLDEN_DIR":      GuestSeedGoldenDir,
+		"VMHOST_DISK_FORMAT":          "raw",
+		"VMHOST_QEMU_CACHE":           "unsafe",
+		"VMHOST_NESTED_SPARSE_RAW":    "1",
+		"VMHOST_NIX_BINARY_CACHE":     GuestNixBinaryCache,
+		"VMHOST_NIX_CACHE_FLOCK":      "1",
+		"SANDBOX_REGISTRY_CACHE":      "http://registry-cache.internal:5000",
+		"VMHOST_REGISTRY_CACHE":       "http://registry-cache.internal:5000",
+		"ORTUS_ATTEMPT_TOKEN":         "ao_tok_rehearsal_test",
+	}
+	for k, want := range wantEnv {
+		if envMap[k] != want {
+			t.Fatalf("guest env[%q] = %q, want %q", k, envMap[k], want)
+		}
+	}
+	if !slices.Contains(backend.execs[0].Argv, "--from-baseline=ci-master") || !slices.Contains(backend.execs[0].Argv, "--env=vm") {
+		t.Fatalf("unexpected guest rehearsal argv: %v", backend.execs[0].Argv)
+	}
+	if len(tokens.reqs) != 1 || len(egress.repos) != 1 || len(reporter.results) != 1 {
+		t.Fatalf("expected token/egress/reporter hooks once each, got (%d, %d, %d)",
+			len(tokens.reqs), len(egress.repos), len(reporter.results))
+	}
+}
+
+func TestRefusesEnvMetalAndMetalSopsFailClosed(t *testing.T) {
+	backend := &recordingBackend{}
+	worker := capableWorkerLabels("hash-1")
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:  worker.WorkerID,
+		DeployEnv: "prod",
+		Labels:    func() hatchet.WorkerLabels { return worker },
+		Backend:   backend,
+		PackPaths: map[string]string{DefaultPack: "/packs/homelab.smolmachine"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		in   RehearsalInput
+	}{
+		{
+			name: "target_env metal",
+			in: RehearsalInput{
+				DeployEnv:  "prod",
+				Repository: "acme/infra",
+				PRNumber:   1,
+				HeadSHA:    "1111111111111111111111111111111111111111",
+				TargetEnv:  "metal",
+			},
+		},
+		{
+			name: "extra_env ENV=metal",
+			in: RehearsalInput{
+				DeployEnv:  "prod",
+				Repository: "acme/infra",
+				PRNumber:   2,
+				HeadSHA:    "2222222222222222222222222222222222222222",
+				ExtraEnv:   map[string]string{"ENV": "metal"},
+			},
+		},
+		{
+			name: "extra_env metal-sops credential",
+			in: RehearsalInput{
+				DeployEnv:  "prod",
+				Repository: "acme/infra",
+				PRNumber:   3,
+				HeadSHA:    "3333333333333333333333333333333333333333",
+				ExtraEnv:   map[string]string{"SOPS_AGE_KEY_FILE": "/secrets/metal-sops/keys.txt"},
+			},
+		},
+		{
+			name: "extra_env METAL_SOPS_KEY",
+			in: RehearsalInput{
+				DeployEnv:  "prod",
+				Repository: "acme/infra",
+				PRNumber:   4,
+				HeadSHA:    "4444444444444444444444444444444444444444",
+				ExtraEnv:   map[string]string{"METAL_SOPS_KEY": "age-secret"},
+			},
+		},
+		{
+			name: "command arg targeting ENV=metal",
+			in: RehearsalInput{
+				DeployEnv:        "prod",
+				Repository:       "acme/infra",
+				PRNumber:         5,
+				HeadSHA:          "5555555555555555555555555555555555555555",
+				RehearsalCommand: []string{"make", "deploy", "ENV=metal"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runner.Execute(t.Context(), tc.in)
+			if !errors.Is(err, ErrForbiddenMetalAccess) {
+				t.Fatalf("Execute(%s) err = %v, want ErrForbiddenMetalAccess", tc.name, err)
+			}
+		})
+	}
+	if len(backend.createdSpecs) != 0 {
+		t.Fatalf("expected 0 sandboxes created on forbidden metal attempts, got %d", len(backend.createdSpecs))
+	}
+
+	// CacheConfig referencing metal-sops fails closed at construction time too.
+	if _, err := NewRunner(RunnerConfig{
+		WorkerID:  "w1",
+		DeployEnv: "prod",
+		Backend:   backend,
+		Cache:     CacheConfig{VMHostCacheDir: "/etc/metal-sops"},
+	}); !errors.Is(err, ErrForbiddenMetalAccess) {
+		t.Fatalf("NewRunner with metal-sops cache path err = %v, want ErrForbiddenMetalAccess", err)
+	}
+}
+
+func TestDefenseInDepthDocsOnlyAndFailureReporting(t *testing.T) {
+	worker := capableWorkerLabels("hash-9")
+	backend := &recordingBackend{exitCode: 2, stderr: "rehearsal probe failed"}
+	reporter := &fakeReporter{}
+
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:  worker.WorkerID,
+		DeployEnv: "prod",
+		Labels:    func() hatchet.WorkerLabels { return worker },
+		Backend:   backend,
+		PackPaths: map[string]string{DefaultPack: "/packs/homelab.smolmachine"},
+		Reporter:  reporter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Docs-only skips sandbox launch entirely and reports success.
+	docsRes, err := runner.Execute(t.Context(), RehearsalInput{
+		DeployEnv:    "prod",
+		Repository:   "acme/infra",
+		PRNumber:     70,
+		HeadSHA:      "7777777777777777777777777777777777777777",
+		ChangedFiles: []string{"docs/runbook.md", "openspec/changes/demo/tasks.md"},
+	})
+	if err != nil {
+		t.Fatalf("docs-only Execute error = %v", err)
+	}
+	if !docsRes.SkippedDocsOnly || docsRes.Conclusion != ConclusionSuccess {
+		t.Fatalf("unexpected docs-only result: %+v", docsRes)
+	}
+	if len(backend.createdSpecs) != 0 {
+		t.Fatalf("docs-only must create 0 sandboxes, got %d", len(backend.createdSpecs))
+	}
+
+	// Empty ChangedFiles fails closed and executes the sandbox (returning failure on exit 2).
+	failRes, err := runner.Execute(t.Context(), RehearsalInput{
+		DeployEnv:  "prod",
+		Repository: "acme/infra",
+		PRNumber:   71,
+		HeadSHA:    "8888888888888888888888888888888888888888",
+	})
+	if err != nil {
+		t.Fatalf("non-zero exit should return structured failure result without step error, got %v", err)
+	}
+	if failRes.Conclusion != ConclusionFailure || failRes.ExitCode != 2 || !strings.Contains(failRes.Summary, "rehearsal probe failed") {
+		t.Fatalf("unexpected failure result: %+v", failRes)
+	}
+	if len(backend.createdSpecs) != 1 {
+		t.Fatalf("empty changed_files must fail closed and launch sandbox, got %d", len(backend.createdSpecs))
+	}
+	if len(reporter.results) != 2 || reporter.results[1].Conclusion != ConclusionFailure {
+		t.Fatalf("expected reporter to receive failure outcome, got %+v", reporter.results)
+	}
+}
