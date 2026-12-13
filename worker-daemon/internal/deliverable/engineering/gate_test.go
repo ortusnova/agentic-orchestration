@@ -302,3 +302,90 @@ func decodeJSON(r *http.Request, v any) error {
 	defer func() { _ = r.Body.Close() }()
 	return jsonNewDecoder(r.Body).Decode(v)
 }
+
+func TestCIGateRequiredChecksAndWarmVMProof(t *testing.T) {
+	head := "0123456789abcdef0123456789abcdef01234567"
+	spec := StorySpec{StoryID: "ONS-9", Repository: "o/r", Branch: "feat/vm-gate", RequireCI: true}
+
+	makeRun := func(checksOut, prHead string) func(context.Context, ...string) (string, error) {
+		return func(_ context.Context, argv ...string) (string, error) {
+			switch {
+			case len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "checks":
+				return checksOut, nil
+			case len(argv) >= 3 && argv[0] == "gh" && argv[1] == "pr" && argv[2] == "view":
+				return `{"number":42,"url":"https://github.com/o/r/pull/42","headRefOid":"` + prHead + `"}`, nil
+			case len(argv) >= 5 && argv[0] == "git" && argv[1] == "notes":
+				return ReviewNote(strings.TrimPrefix(argv[4], "sortie-"), "passed", head[:7]), nil
+			}
+			return "", errors.New("unexpected command")
+		}
+	}
+
+	// 1. Missing required warm-vm check holds CIStatus at pending and leaves LiveProofPassed false.
+	missingGate := &CIGate{
+		Run:            makeRun("pass CI/Workbench success\npass CI/Go (worker-daemon) success\n", head),
+		RequiredChecks: []string{"warm-vm"},
+	}
+	ev, err := missingGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, spec, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.CIStatus != "pending" || ev.LiveProofPassed {
+		t.Fatalf("missing required warm-vm check must stay pending with LiveProofPassed=false, got %+v", ev)
+	}
+	if checkPassed(ev, "warm-vm") || devVMProofPassed(ev) {
+		t.Fatalf("missing warm-vm must not pass checkPassed/devVMProofPassed: %+v", ev)
+	}
+
+	// 2. Skipped/pending warm-vm check does not satisfy RequiredChecks or LiveProofPassed.
+	skippedGate := &CIGate{
+		Run:            makeRun("pass CI/Workbench success\nskipping CI/warm-vm skipped\n", head),
+		RequiredChecks: []string{"warm-vm"},
+	}
+	ev, err = skippedGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, spec, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.CIStatus != "pending" || ev.LiveProofPassed || checkPassed(ev, "warm-vm") {
+		t.Fatalf("skipped warm-vm must stay pending: %+v", ev)
+	}
+
+	// 3. Failed warm-vm check fails the gate fail-closed even if another warm-vm entry passed.
+	failedGate := &CIGate{
+		Run:            makeRun("pass CI/Workbench success\npass warm-vm success\nfail CI/warm-vm failure\n", head),
+		RequiredChecks: []string{"warm-vm"},
+	}
+	ev, err = failedGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, spec, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.CIStatus != "failed" || ev.LiveProofPassed || checkPassed(ev, "warm-vm") {
+		t.Fatalf("failed warm-vm must fail closed: %+v", ev)
+	}
+
+	// 4. Stale PR headRefOid downgrades checks and never marks LiveProofPassed.
+	staleGate := &CIGate{
+		Run:            makeRun("pass CI/Workbench success\npass CI / warm-vm success\n", "ffffffffffffffffffffffffffffffffffffffff"),
+		RequiredChecks: []string{"warm-vm"},
+	}
+	ev, err = staleGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, spec, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.CIStatus != "pending" || ev.LiveProofPassed || checkPassed(ev, "warm-vm") {
+		t.Fatalf("stale PR head must not satisfy warm-vm proof: %+v", ev)
+	}
+
+	// 5. Passing workflow-prefixed warm-vm check on exact headSHA passes both RequiredChecks and LiveProofPassed.
+	passingGate := &CIGate{
+		Run:            makeRun("pass CI/Workbench success\npass CI / warm-vm success\n", head),
+		RequiredChecks: []string{"warm-vm"},
+	}
+	ev, err = passingGate.Evaluate(context.Background(), deliverable.WorkstreamContext{}, spec, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.CIStatus != "passed" || !ev.LiveProofPassed || !checkPassed(ev, "warm-vm") || !devVMProofPassed(ev) {
+		t.Fatalf("passing warm-vm on matching head must satisfy gate and devVMProofPassed: %+v", ev)
+	}
+}
