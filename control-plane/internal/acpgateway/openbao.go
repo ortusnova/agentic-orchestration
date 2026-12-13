@@ -50,6 +50,9 @@ var (
 	// ErrOpenBaoCASConflict is returned when a versioned write-back fails CAS
 	// because another replica updated the credential concurrently.
 	ErrOpenBaoCASConflict = errors.New("acp-gateway openbao: versioned write-back CAS conflict")
+	// ErrInvalidCredentialInput is returned when a credential custody payload
+	// fails validation (bad path, reserved env var, empty payload, or size cap).
+	ErrInvalidCredentialInput = errors.New("acp-gateway openbao: invalid credential input")
 )
 
 // OpenBaoConfig configures OpenBao KV v2 per-user credential hydration into
@@ -96,6 +99,39 @@ func (c OpenBaoConfig) Validate() error {
 // Enabled reports whether OpenBao per-user credential hydration is configured.
 func (c OpenBaoConfig) Enabled() bool {
 	return strings.TrimSpace(c.Addr) != ""
+}
+
+// ProviderCredentialRecord describes a user's personal provider credential
+// submission for per-user custody in OpenBao KV v2.
+type ProviderCredentialRecord struct {
+	UID             string
+	Provider        string
+	Credential      string            // raw API key, OAuth token, or JSON credential blob (never logged or echoed)
+	Account         string            // optional non-secret account label
+	OptInAutonomous bool              // whether autonomous delegation is permitted
+	Scopes          []string          // optional non-secret OAuth/provider scopes
+	Files           map[string]string // optional relative credential files
+	Env             map[string]string // optional non-reserved env vars
+}
+
+// ProviderCredentialReceipt is the non-secret custody receipt returned after
+// storing a user's provider credential. It never contains credential bytes.
+type ProviderCredentialReceipt struct {
+	Status          string   `json:"status"`
+	Principal       string   `json:"principal"`
+	UID             string   `json:"uid"`
+	Provider        string   `json:"provider"`
+	Account         string   `json:"account,omitempty"`
+	OptInAutonomous bool     `json:"opt_in_autonomous"`
+	Scopes          []string `json:"scopes,omitempty"`
+	Version         int      `json:"version,omitempty"`
+}
+
+// ProviderSecretCustodian stores and revokes per-user personal provider
+// credentials in an isolated secret store (OpenBao KV v2 in production).
+type ProviderSecretCustodian interface {
+	StoreProviderCredential(ctx context.Context, rec ProviderCredentialRecord) (ProviderCredentialReceipt, error)
+	RevokeProviderCredential(ctx context.Context, uid, provider string) error
 }
 
 // OpenBaoCredentialMetadata is the non-secret summary returned when checking
@@ -224,6 +260,16 @@ func (s *OpenBaoCredentialStore) dataEndpoint(uid, provider string) (string, err
 		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
 	}
 	return fmt.Sprintf("%s/v1/%s/data/%s/%s/%s", s.cfg.Addr, s.cfg.Mount, s.cfg.PathPrefix, uid, provider), nil
+}
+
+func (s *OpenBaoCredentialStore) metadataEndpoint(uid, provider string) (string, error) {
+	if !validCredentialSegment(uid) {
+		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
+	}
+	if !validCredentialSegment(provider) {
+		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
+	}
+	return fmt.Sprintf("%s/v1/%s/metadata/%s/%s/%s", s.cfg.Addr, s.cfg.Mount, s.cfg.PathPrefix, uid, provider), nil
 }
 
 func (s *OpenBaoCredentialStore) listMetadataEndpoint(uid string) (string, error) {
@@ -554,6 +600,203 @@ func (s *OpenBaoCredentialStore) SyncWriteBack(ctx context.Context, cred *Hydrat
 		slog.Int("version", newVersion),
 	)
 	return true, nil
+}
+
+// StoreProviderCredential writes a user's personal provider credential into
+// OpenBao KV v2 at users/<uid>/<provider> without ever logging or echoing the
+// secret material in receipts or errors.
+func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, rec ProviderCredentialRecord) (ProviderCredentialReceipt, error) {
+	if s == nil {
+		return ProviderCredentialReceipt{}, ErrOpenBaoNotConfigured
+	}
+	uid := strings.TrimSpace(rec.UID)
+	provider := strings.TrimSpace(rec.Provider)
+	endpoint, err := s.dataEndpoint(uid, provider)
+	if err != nil {
+		return ProviderCredentialReceipt{}, fmt.Errorf("%w: %w", ErrInvalidCredentialInput, err)
+	}
+	cred := strings.TrimSpace(rec.Credential)
+	if cred == "" && len(rec.Files) == 0 && len(rec.Env) == 0 {
+		return ProviderCredentialReceipt{}, fmt.Errorf("%w: credential, files, or env is required", ErrInvalidCredentialInput)
+	}
+
+	fields := map[string]any{
+		"allow_delegation": rec.OptInAutonomous,
+		"updated_at":       time.Now().UTC().Format(time.RFC3339),
+	}
+	account := strings.TrimSpace(rec.Account)
+	if account != "" {
+		fields["account"] = account
+	}
+	var cleanScopes []string
+	for _, sc := range rec.Scopes {
+		if trimmed := strings.TrimSpace(sc); trimmed != "" && !slices.Contains(cleanScopes, trimmed) {
+			cleanScopes = append(cleanScopes, trimmed)
+		}
+	}
+	if len(cleanScopes) > 0 {
+		fields["scopes"] = cleanScopes
+	}
+
+	if len(rec.Files) > 0 {
+		if len(rec.Files) > maxHydratedFilesPerCred {
+			return ProviderCredentialReceipt{}, fmt.Errorf("%w: credential exceeds %d files", ErrInvalidCredentialInput, maxHydratedFilesPerCred)
+		}
+		encodedFiles := make(map[string]string, len(rec.Files))
+		for rel, rawVal := range rec.Files {
+			cleanRel, pathErr := sanitizeRelativeCredPath(rel)
+			if pathErr != nil {
+				return ProviderCredentialReceipt{}, fmt.Errorf("%w: %w", ErrInvalidCredentialInput, pathErr)
+			}
+			rawBytes, decErr := decodeSecretFileValue(rawVal)
+			if decErr != nil {
+				return ProviderCredentialReceipt{}, fmt.Errorf("%w: decode file %q: invalid encoding", ErrInvalidCredentialInput, cleanRel)
+			}
+			if len(rawBytes) > maxHydratedFileBytes {
+				return ProviderCredentialReceipt{}, fmt.Errorf("%w: file %q exceeds %d bytes", ErrInvalidCredentialInput, cleanRel, maxHydratedFileBytes)
+			}
+			encodedFiles[cleanRel] = encodeSecretFileValue(rawBytes)
+		}
+		fields["files"] = encodedFiles
+	}
+
+	if len(rec.Env) > 0 {
+		rawEnv := make(map[string]any, len(rec.Env))
+		for k, v := range rec.Env {
+			rawEnv[k] = v
+		}
+		validatedEnv, envErr := extractSecretEnv(map[string]any{"env": rawEnv})
+		if envErr != nil {
+			return ProviderCredentialReceipt{}, fmt.Errorf("%w: invalid env configuration", ErrInvalidCredentialInput)
+		}
+		fields["env"] = validatedEnv
+	}
+
+	if cred != "" {
+		if len(cred) > maxHydratedFileBytes {
+			return ProviderCredentialReceipt{}, fmt.Errorf("%w: credential exceeds %d bytes", ErrInvalidCredentialInput, maxHydratedFileBytes)
+		}
+		fields["credential"] = cred
+		if len(rec.Files) == 0 {
+			var parsedObj map[string]any
+			if json.Unmarshal([]byte(cred), &parsedObj) == nil && parsedObj != nil {
+				hasOAuth := false
+				for _, k := range []string{"access_token", "refresh_token", "expires_at", "token_type", "scope"} {
+					if v, ok := parsedObj[k]; ok {
+						fields[k] = v
+						hasOAuth = true
+					}
+				}
+				if hasOAuth {
+					fields["files"] = map[string]string{
+						"oauth_creds.json": encodeSecretFileValue([]byte(cred)),
+					}
+				} else {
+					fields["access_token"] = cred
+				}
+			} else {
+				fields["access_token"] = cred
+			}
+		}
+	}
+
+	tok, err := s.token()
+	if err != nil {
+		return ProviderCredentialReceipt{}, fmt.Errorf("acp-gateway openbao: read token: %w", err)
+	}
+	payload := map[string]any{"data": fields}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return ProviderCredentialReceipt{}, errors.New("acp-gateway openbao: encode credential payload failed")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes)) // #nosec G704 -- operator-configured OpenBao address
+	if err != nil {
+		return ProviderCredentialReceipt{}, errors.New("acp-gateway openbao: build store request failed")
+	}
+	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("Content-Type", "application/json")
+	if s.cfg.Namespace != "" {
+		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
+	}
+
+	resp, err := s.client.Do(req) // #nosec G704 -- operator-configured OpenBao address
+	if err != nil {
+		return ProviderCredentialReceipt{}, fmt.Errorf("acp-gateway openbao: store %s/%s failed: transport error", uid, provider)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ProviderCredentialReceipt{}, fmt.Errorf("acp-gateway openbao: store answered HTTP %d", resp.StatusCode)
+	}
+
+	version := 1
+	var writeResp struct {
+		Data struct {
+			Version int `json:"version"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(respBody, &writeResp) == nil && writeResp.Data.Version > 0 {
+		version = writeResp.Data.Version
+	}
+
+	s.log.Info("acp-gateway openbao: stored user provider credential",
+		slog.String("uid", uid),
+		slog.String("provider", provider),
+		slog.Bool("opt_in_autonomous", rec.OptInAutonomous),
+		slog.Int("version", version),
+	)
+	return ProviderCredentialReceipt{
+		Status:          "connected",
+		Principal:       "user:" + uid,
+		UID:             uid,
+		Provider:        provider,
+		Account:         account,
+		OptInAutonomous: rec.OptInAutonomous,
+		Scopes:          cleanScopes,
+		Version:         version,
+	}, nil
+}
+
+// RevokeProviderCredential permanently deletes all KV v2 versions and metadata
+// for users/<uid>/<provider> in OpenBao. A 404 response is treated as already
+// revoked (idempotent).
+func (s *OpenBaoCredentialStore) RevokeProviderCredential(ctx context.Context, uid, provider string) error {
+	if s == nil {
+		return ErrOpenBaoNotConfigured
+	}
+	uid = strings.TrimSpace(uid)
+	provider = strings.TrimSpace(provider)
+	endpoint, err := s.metadataEndpoint(uid, provider)
+	if err != nil {
+		return err
+	}
+	tok, err := s.token()
+	if err != nil {
+		return fmt.Errorf("acp-gateway openbao: read token: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil) // #nosec G704 -- operator-configured OpenBao address
+	if err != nil {
+		return errors.New("acp-gateway openbao: build revoke request failed")
+	}
+	req.Header.Set("X-Vault-Token", tok)
+	if s.cfg.Namespace != "" {
+		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
+	}
+
+	resp, err := s.client.Do(req) // #nosec G704 -- operator-configured OpenBao address
+	if err != nil {
+		return fmt.Errorf("acp-gateway openbao: revoke %s/%s failed: transport error", uid, provider)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		s.log.Info("acp-gateway openbao: revoked user provider credential",
+			slog.String("uid", uid),
+			slog.String("provider", provider),
+		)
+		return nil
+	}
+	return fmt.Errorf("acp-gateway openbao: revoke answered HTTP %d", resp.StatusCode)
 }
 
 func parseDelegationOptIn(fields map[string]any) DelegationOptIn {

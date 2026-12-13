@@ -2,14 +2,14 @@
 # installs, with acp-broker (one per planning session), the openspec CLI the
 # validator runs, git and cp-probe.
 # Build from the repository root: make -C control-plane images.
-FROM docker.io/library/node:26.13.1-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255 AS frontend
+FROM docker.io/library/node:26.14.0-bookworm@sha256:9f86aa4ebc43c4d83c6c53ed61ec5b969a5204c6c59af9ff36a1d566b9b6218f AS frontend
 WORKDIR /src/workbench/frontend
 COPY workbench/frontend/package.json workbench/frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY workbench/frontend/ ./
 RUN npx vite build --logLevel warn
 
-FROM docker.io/library/node:26.13.1-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255 AS wheel
+FROM docker.io/library/node:26.14.0-bookworm@sha256:9f86aa4ebc43c4d83c6c53ed61ec5b969a5204c6c59af9ff36a1d566b9b6218f AS wheel
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_PREFERENCE=only-managed UV_LINK_MODE=copy
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir --break-system-packages 'uv>=0.9' \
@@ -47,7 +47,7 @@ RUN if [ -x /staged/cp-probe ]; then \
       cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe; \
     fi
 
-FROM docker.io/library/node:26.13.1-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255
+FROM docker.io/library/node:26.14.0-bookworm@sha256:9f86aa4ebc43c4d83c6c53ed61ec5b969a5204c6c59af9ff36a1d566b9b6218f
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="workbench" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \

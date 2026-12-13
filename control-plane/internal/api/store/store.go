@@ -1,0 +1,687 @@
+// Package store implements the dual-dialect CNPG PostgreSQL (pgx/v5) and pure-Go
+// SQLite (modernc.org/sqlite) persistence layer, embedded versioned SQL
+// migrations, and internal pkg/openspec PlanSync importer for ao-control.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+)
+
+//go:embed migrations/postgres/*.sql migrations/sqlite/*.sql
+var migrationsFS embed.FS
+
+// Dialect identifies the active SQL backend.
+type Dialect string
+
+const (
+	DialectPostgres Dialect = "postgres"
+	DialectSQLite   Dialect = "sqlite"
+)
+
+// Config configures Store initialization.
+type Config struct {
+	// DatabaseURL selects the backend:
+	// - postgres://... or postgresql://... -> CNPG PostgreSQL (pgx/v5)
+	// - sqlite:///... or sqlite://:memory: -> pure-Go SQLite
+	// - empty -> SQLite using SQLitePath (or ":memory:" if SQLitePath is empty)
+	DatabaseURL string
+	// SQLitePath is the fallback SQLite file path when DatabaseURL is empty.
+	SQLitePath string
+	// Now overrides the clock for deterministic tests; defaults to time.Now.
+	Now func() time.Time
+}
+
+// Migration represents one embedded versioned SQL migration file.
+type Migration struct {
+	Version int
+	Name    string
+	Dialect Dialect
+	SQL     string
+}
+
+// MigrationRecord is one applied migration row stored in schema_migrations.
+type MigrationRecord struct {
+	Version   int
+	Name      string
+	AppliedAt time.Time
+}
+
+// Store is the thread-safe CNPG PostgreSQL / SQLite persistence store.
+type Store struct {
+	dialect Dialect
+	target  string
+	db      *sql.DB
+	nowFn   func() time.Time
+
+	mu     sync.RWMutex
+	closed bool
+}
+
+var reMigrationFile = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
+
+// ParseDatabaseURL resolves a database URL and optional fallback SQLite path
+// into a (Dialect, target) pair.
+func ParseDatabaseURL(databaseURL, fallbackPath string) (Dialect, string, error) {
+	raw := strings.TrimSpace(databaseURL)
+	if raw == "" {
+		fb := strings.TrimSpace(fallbackPath)
+		if fb == "" {
+			return DialectSQLite, ":memory:", nil
+		}
+		return DialectSQLite, fb, nil
+	}
+	if strings.HasPrefix(raw, "postgresql://") || strings.HasPrefix(raw, "postgres://") {
+		return DialectPostgres, raw, nil
+	}
+	if after, ok := strings.CutPrefix(raw, "sqlite:///"); ok {
+		decoded, err := url.PathUnescape(after)
+		if err != nil {
+			return "", "", domain.WrapError(domain.ErrCodeValidation, "invalid sqlite URL", err)
+		}
+		if decoded == "" || decoded == ":memory:" {
+			return DialectSQLite, ":memory:", nil
+		}
+		return DialectSQLite, decoded, nil
+	}
+	if strings.HasPrefix(raw, "sqlite://") {
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return "", "", domain.WrapError(domain.ErrCodeValidation, "invalid sqlite URL", err)
+		}
+		p := strings.TrimSpace(parsed.Path)
+		if p == "" {
+			p = ":memory:"
+		}
+		return DialectSQLite, p, nil
+	}
+	return "", "", domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("unsupported database URL scheme: %q", raw))
+}
+
+// LoadMigrations returns all embedded SQL migrations for dialect ordered by version.
+func LoadMigrations(dialect Dialect) ([]Migration, error) {
+	if dialect != DialectPostgres && dialect != DialectSQLite {
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("unsupported SQL dialect: %q", dialect))
+	}
+	dir := filepath.ToSlash(filepath.Join("migrations", string(dialect)))
+	entries, err := fs.ReadDir(migrationsFS, dir)
+	if err != nil {
+		return nil, fmt.Errorf("read embedded migrations %s: %w", dir, err)
+	}
+	out := make([]Migration, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		m := reMigrationFile.FindStringSubmatch(entry.Name())
+		if m == nil {
+			continue
+		}
+		ver, err := strconv.Atoi(m[1])
+		if err != nil {
+			return nil, fmt.Errorf("parse migration version %s: %w", entry.Name(), err)
+		}
+		raw, err := fs.ReadFile(migrationsFS, dir+"/"+entry.Name())
+		if err != nil {
+			return nil, fmt.Errorf("read migration %s: %w", entry.Name(), err)
+		}
+		out = append(out, Migration{
+			Version: ver,
+			Name:    entry.Name(),
+			Dialect: dialect,
+			SQL:     string(raw),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Version < out[j].Version })
+	return out, nil
+}
+
+// Open connects to the configured PostgreSQL or SQLite database, applies
+// embedded versioned migrations idempotently, and returns the ready Store.
+func Open(ctx context.Context, cfg Config) (*Store, error) {
+	dialect, target, err := ParseDatabaseURL(cfg.DatabaseURL, cfg.SQLitePath)
+	if err != nil {
+		return nil, err
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	var db *sql.DB
+	switch dialect {
+	case DialectPostgres:
+		db, err = sql.Open("pgx", target)
+		if err != nil {
+			return nil, fmt.Errorf("open postgres store: %w", err)
+		}
+	case DialectSQLite:
+		dsn := target
+		if target != ":memory:" {
+			if mkErr := os.MkdirAll(filepath.Dir(target), 0o750); mkErr != nil {
+				return nil, fmt.Errorf("create sqlite parent dir: %w", mkErr)
+			}
+		}
+		db, err = sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite store: %w", err)
+		}
+		// Keep a single connection for SQLite so :memory: shares one database
+		// and file-backed SQLite avoids SQLITE_BUSY writer contention.
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("enable sqlite foreign_keys: %w", err)
+		}
+		if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set sqlite busy_timeout: %w", err)
+		}
+		if target != ":memory:" {
+			if _, err := db.ExecContext(ctx, "PRAGMA journal_mode = WAL"); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("enable sqlite WAL: %w", err)
+			}
+		}
+	default:
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("unsupported dialect %q", dialect))
+	}
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping %s store: %w", dialect, err)
+	}
+
+	s := &Store{
+		dialect: dialect,
+		target:  target,
+		db:      db,
+		nowFn:   nowFn,
+	}
+	if err := s.Migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Dialect returns the active SQL dialect (postgres or sqlite).
+func (s *Store) Dialect() Dialect {
+	return s.dialect
+}
+
+// DB returns the underlying *sql.DB handle (intended for health checks and
+// low-level diagnostics).
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+// Close closes the underlying database connection pool.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *Store) checkOpen() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.db == nil {
+		return domain.NewError(domain.ErrCodeStoreClosed, "store is closed")
+	}
+	return nil
+}
+
+func (s *Store) now() time.Time {
+	return s.nowFn().UTC()
+}
+
+// Migrate idempotently applies any pending embedded SQL migrations for the
+// active dialect. Compatible with existing CNPG schema_migrations tables.
+func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	tsType := "REAL"
+	if s.dialect == DialectPostgres {
+		tsType = "DOUBLE PRECISION"
+	}
+	createTableSQL := fmt.Sprintf(`
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at %s NOT NULL
+		)
+	`, tsType)
+	if _, err := s.db.ExecContext(ctx, createTableSQL); err != nil {
+		return fmt.Errorf("ensure schema_migrations: %w", err)
+	}
+
+	applied := make(map[int]struct{})
+	rows, err := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return fmt.Errorf("query schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var ver int
+		if scanErr := rows.Scan(&ver); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan schema_migrations: %w", scanErr)
+		}
+		applied[ver] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate schema_migrations: %w", err)
+	}
+	_ = rows.Close()
+
+	migs, err := LoadMigrations(s.dialect)
+	if err != nil {
+		return err
+	}
+
+	for _, mig := range migs {
+		if _, done := applied[mig.Version]; done {
+			continue
+		}
+		stmts, err := SplitSQLStatements(mig.SQL)
+		if err != nil {
+			return fmt.Errorf("split migration %s: %w", mig.Name, err)
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", mig.Name, err)
+		}
+		for idx, stmt := range stmts {
+			if _, execErr := tx.ExecContext(ctx, stmt); execErr != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("execute migration %s statement %d: %w", mig.Name, idx+1, execErr)
+			}
+		}
+		insertQuery := s.rebind("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+		if _, execErr := tx.ExecContext(ctx, insertQuery, mig.Version, mig.Name, timeToEpoch(s.now())); execErr != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %s: %w", mig.Name, execErr)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", mig.Name, err)
+		}
+	}
+	return nil
+}
+
+// AppliedMigrations returns all applied migrations ordered by version ascending.
+func (s *Store) AppliedMigrations(ctx context.Context) ([]MigrationRecord, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC")
+	if err != nil {
+		return nil, fmt.Errorf("query applied migrations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []MigrationRecord
+	for rows.Next() {
+		var rec MigrationRecord
+		var appliedEpoch float64
+		if err := rows.Scan(&rec.Version, &rec.Name, &appliedEpoch); err != nil {
+			return nil, fmt.Errorf("scan applied migration: %w", err)
+		}
+		rec.AppliedAt = epochToTime(appliedEpoch)
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate applied migrations: %w", err)
+	}
+	return out, nil
+}
+
+// SplitSQLStatements splits a PostgreSQL or SQLite migration script into
+// top-level executable statements while preserving single-quoted strings,
+// PostgreSQL dollar-quoted ($$...$$) blocks, and SQLite CREATE TRIGGER ... BEGIN ... END; blocks.
+func SplitSQLStatements(script string) ([]string, error) {
+	var stmts []string
+	var buf strings.Builder
+
+	inSingle := false
+	inLineComment := false
+	inDollarTag := ""
+	triggerBeginDepth := 0
+
+	n := len(script)
+	for i := 0; i < n; {
+		ch := script[i]
+
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+				buf.WriteByte(ch)
+			}
+			i++
+			continue
+		}
+
+		if inDollarTag != "" {
+			if strings.HasPrefix(script[i:], inDollarTag) {
+				buf.WriteString(inDollarTag)
+				i += len(inDollarTag)
+				inDollarTag = ""
+				continue
+			}
+			buf.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if inSingle {
+			buf.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < n && script[i+1] == '\'' {
+					buf.WriteByte('\'')
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+
+		if ch == '-' && i+1 < n && script[i+1] == '-' {
+			inLineComment = true
+			i += 2
+			continue
+		}
+
+		if ch == '\'' {
+			inSingle = true
+			buf.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if ch == '$' {
+			if tag, ok := matchDollarTag(script[i:]); ok {
+				inDollarTag = tag
+				buf.WriteString(tag)
+				i += len(tag)
+				continue
+			}
+		}
+
+		if isWordBoundary(script, i, "BEGIN") && triggerStatementPrefix(buf.String()) {
+			triggerBeginDepth++
+			buf.WriteString(script[i : i+5])
+			i += 5
+			continue
+		}
+		if triggerBeginDepth > 0 && isWordBoundary(script, i, "END") {
+			triggerBeginDepth--
+			buf.WriteString(script[i : i+3])
+			i += 3
+			continue
+		}
+
+		if ch == ';' && triggerBeginDepth == 0 {
+			stmt := strings.TrimSpace(buf.String())
+			if stmt != "" {
+				stmts = append(stmts, stmt)
+			}
+			buf.Reset()
+			i++
+			continue
+		}
+
+		buf.WriteByte(ch)
+		i++
+	}
+
+	if inSingle {
+		return nil, errors.New("unterminated single-quoted SQL string")
+	}
+	if inDollarTag != "" {
+		return nil, fmt.Errorf("unterminated dollar-quoted SQL block %s", inDollarTag)
+	}
+	if tail := strings.TrimSpace(buf.String()); tail != "" {
+		stmts = append(stmts, tail)
+	}
+	return stmts, nil
+}
+
+func matchDollarTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	if s[1] == '$' {
+		return "$$", true
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '$' {
+			return s[:i+1], true
+		}
+		if !isIdentChar(c) {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func isWordBoundary(s string, idx int, kw string) bool {
+	if idx+len(kw) > len(s) {
+		return false
+	}
+	if !strings.EqualFold(s[idx:idx+len(kw)], kw) {
+		return false
+	}
+	if idx > 0 && isIdentChar(s[idx-1]) {
+		return false
+	}
+	if idx+len(kw) < len(s) && isIdentChar(s[idx+len(kw)]) {
+		return false
+	}
+	return true
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func triggerStatementPrefix(prefix string) bool {
+	upper := strings.ToUpper(prefix)
+	return strings.Contains(upper, "CREATE TRIGGER")
+}
+
+// rebind converts SQLite-style '?' positional placeholders outside single-quoted
+// literals into PostgreSQL '$1, $2, ...' placeholders when using Postgres.
+func (s *Store) rebind(query string) string {
+	if s.dialect != DialectPostgres {
+		return query
+	}
+	var out strings.Builder
+	out.Grow(len(query) + 16)
+	inSingle := false
+	param := 0
+	for i := 0; i < len(query); i++ {
+		ch := query[i]
+		if inSingle {
+			out.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(query) && query[i+1] == '\'' {
+					out.WriteByte('\'')
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			out.WriteByte(ch)
+			continue
+		}
+		if ch == '?' {
+			param++
+			out.WriteByte('$')
+			out.WriteString(strconv.Itoa(param))
+			continue
+		}
+		out.WriteByte(ch)
+	}
+	return out.String()
+}
+
+type queryable interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func timeToEpoch(t time.Time) float64 {
+	if t.IsZero() {
+		return 0
+	}
+	return float64(t.UTC().UnixNano()) / 1e9
+}
+
+func nullableTimeToEpoch(t *time.Time) any {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return timeToEpoch(*t)
+}
+
+func epochToTime(epoch float64) time.Time {
+	if epoch == 0 || math.IsNaN(epoch) || math.IsInf(epoch, 0) {
+		return time.Time{}
+	}
+	sec, frac := math.Modf(epoch)
+	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
+}
+
+func nullFloatToTimePtr(nf sql.NullFloat64) *time.Time {
+	if !nf.Valid {
+		return nil
+	}
+	t := epochToTime(nf.Float64)
+	return &t
+}
+
+func marshalJSONObj(m map[string]any) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func marshalJSONSlice[T any](items []T) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func unmarshalJSONObj(raw string) map[string]any {
+	out := map[string]any{}
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+func unmarshalJSONStringSlice(raw string) []string {
+	var out []string
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func unmarshalJSONRoleSlice(raw string) []domain.Role {
+	strs := unmarshalJSONStringSlice(raw)
+	if len(strs) == 0 {
+		return []domain.Role{}
+	}
+	roles := make([]domain.Role, 0, len(strs))
+	for _, s := range strs {
+		roles = append(roles, domain.Role(s))
+	}
+	return domain.NormalizeRoles(roles)
+}
+
+func unmarshalJSONMapSlice(raw string) []map[string]any {
+	var out []map[string]any
+	if strings.TrimSpace(raw) == "" {
+		return []map[string]any{}
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []map[string]any{}
+	}
+	return out
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func randomHex(nBytes int) string {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(buf)
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}

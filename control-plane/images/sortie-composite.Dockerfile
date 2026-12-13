@@ -26,7 +26,7 @@ COPY sortie/ sortie/
 ARG REVISION=unknown
 RUN cd sortie && go build -tags osusergo,netgo -ldflags "-s -w -X main.Commit=${REVISION}" -o /out/sortie ./cmd/sortie
 
-FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="sortie" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \

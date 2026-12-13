@@ -24,6 +24,46 @@ ext.Module("billing") {
     ]
 }
 
+ext.Module("api_domain") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane Canonical Domain Core"
+    statement = "Pure Go canonical domain types (Principal, Epic, Story, ApprovalRecord, Workstream, Delivery, AttentionItem, Escalation, Goal, Session, HITLApproval), RBAC approval validation, and state-transition invariants with zero SQL or HTTP/JSON transport coupling."
+    runtime = "in_process_go_package"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    forbids = [
+        ael.Forbid(ref.component("api_store")) { reason = "Domain core never imports SQL persistence or migration internals." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Domain core never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Domain core never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Domain core never imports read-only MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Domain core never imports workstream dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Domain core never imports external chat adapters." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "Domain core never imports attempt token services." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Domain core never imports bundle storage." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Domain core never imports SQL drivers or database packages." }
+    ]
+}
+
+ext.Module("api_store") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane CNPG Postgres & SQLite Store + PlanSync Importer"
+    statement = "Versioned embedded SQL migrations (001 execution state, 002 interactive sessions, 003 work ledger, append-only RBAC approval_audit, durable HITL approvals), dual-dialect pgx/v5 + pure-Go SQLite persistence, and internal pkg/openspec PlanSyncer."
+    runtime = "in_process_go_package"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Persist and validate canonical control-plane domain records and fail-closed RBAC approval transitions." }
+        ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs via PlanSyncer." }
+        ael.Use(ref.component("cnpg")) { purpose = "Store authoritative execution state, interactive sessions, workstreams, stories, durable HITL approvals, and append-only approval_audit rows." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Persistence store stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Persistence store stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Persistence store never imports read-only observability MCP handlers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Persistence store never imports external chat adapters." }
+    ]
+}
+
 ext.Module("attempt_tokens") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -75,6 +115,26 @@ ext.Module("ci_rehearsal") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "CI rehearsal control module never imports ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "CI rehearsal control module never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "CI rehearsal control module never imports external chat adapters." }
+    ]
+}
+
+ext.Module("files_policy") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Files Policy, Session Profiles & Capability Grants"
+    statement = "Fail-closed files-policy.json loader, workclasses.json x IdP group session profile resolver, workspace binding validator (files://, git://, scratch://), and HMAC-SHA256 WebDAV capability grant minter/verifier (mounted in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    preserves = [ref.invariant("workclass_fail_closed")]
+    uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Enforce workclasses.json protected_paths and repository scope boundaries." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Files policy stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Files policy stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Files policy never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Files policy never imports external chat adapters." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Files policy stays decoupled from bundle storage internals." }
     ]
 }
 
@@ -204,12 +264,43 @@ ext.Module("cp_legacy_compose") {
     runtime = "in_process_go_package"
 }
 
+ext.Module("ao_cli") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Standalone Go Operator CLI (ao)"
+    statement = "Thin operator HTTP/SSE/WS/stdio CLI client (login, goal, inbox, spec-prs, usage, approve/reject, attach, session, auth, acp-proxy, and mcp-serve) talking strictly to control_api and OIDC IdP over the wire."
+    runtime = "go_cli"
+    uses = [
+        ael.Use(ref.component("idp")) { purpose = "Authenticate human operators via RFC 8628 OIDC Device Authorization Grant or PKCE." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "CLI is a thin wire client and never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "CLI is a thin wire client and never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "CLI is a thin wire client and never imports read-only observability MCP server internals." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "CLI is a thin wire client and never imports workstream dispatch internals." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "CLI is a thin wire client and never imports chat adapter internals." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "CLI is a thin wire client and never imports attempt token internals." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "CLI is a thin wire client and never imports bundle storage internals." }
+        ael.Forbid(ref.component("story_dispatcher")) { reason = "CLI is a thin wire client and never imports story dispatcher internals." }
+        ael.Forbid(ref.component("cnpg")) { reason = "CLI never connects directly to PostgreSQL." }
+        ael.Forbid(ref.component("hatchet")) { reason = "CLI never connects directly to Hatchet." }
+    ]
+}
+
 # ============================================================================
 # Bindings for control-plane/
 # ============================================================================
 
 impl.Bind(ref.component("billing")) {
     owns = [impl.glob("control-plane/internal/billing/**")]
+}
+
+impl.Bind(ref.component("api_domain")) {
+    owns = [impl.glob("control-plane/internal/api/domain/**")]
+}
+
+impl.Bind(ref.component("api_store")) {
+    owns = [impl.glob("control-plane/internal/api/store/**")]
 }
 
 impl.Bind(ref.component("attempt_tokens")) {
@@ -222,6 +313,10 @@ impl.Bind(ref.component("bundle_store")) {
 
 impl.Bind(ref.component("ci_rehearsal")) {
     owns = [impl.glob("control-plane/internal/cirehearsal/**")]
+}
+
+impl.Bind(ref.component("files_policy")) {
+    owns = [impl.glob("control-plane/internal/filespolicy/**")]
 }
 
 impl.Bind(ref.component("story_dispatcher")) {
@@ -269,5 +364,12 @@ impl.Bind(ref.component("cp_legacy_compose")) {
         impl.glob("control-plane/internal/pomerium/**"),
         impl.glob("control-plane/internal/workers/**"),
         impl.glob("control-plane/livetest/**"),
+    ]
+}
+
+impl.Bind(ref.component("ao_cli")) {
+    owns = [
+        impl.glob("control-plane/cmd/ao/**"),
+        impl.glob("control-plane/internal/aocli/**"),
     ]
 }
