@@ -18,8 +18,8 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 func main() {
