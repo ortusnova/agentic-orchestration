@@ -37,121 +37,34 @@ func writeFile(t *testing.T, path, body string) {
 	}
 }
 
-// planStore is a signed plan-decisions-in-git store with one approved and
-// one draft story.
-func planStore(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	git(t, dir, "init", "--quiet", "-b", "main")
-	writeFile(t, filepath.Join(dir, "decisions", "ONS-1", "decision.json"),
-		`{"story_id":"ONS-1","state":"approved"}`)
-	writeFile(t, filepath.Join(dir, "decisions", "ONS-2", "decision.json"),
-		`{"story_id":"ONS-2","state":"draft"}`)
-	writeFile(t, filepath.Join(dir, "README.md"), "plan\n")
-	git(t, dir, "add", "-A")
-	git(t, dir, "commit", "--quiet", "-m", "decisions")
-	return dir
-}
-
-func TestPlanStoreReadsSignedDecisions(t *testing.T) {
-	store := &PlanStore{Dir: planStore(t), Signer: func(context.Context, string, string) (string, bool) { return "", false }}
-	dec, err := store.CheckStory(context.Background(), "ONS-1")
-	if err != nil {
-		t.Fatal(err)
+func TestApprovalAttestationValidation(t *testing.T) {
+	valid := ApprovalAttestation{
+		ApprovedBy: "operator@example.com",
+		Roles:      []string{"operator", "approver"},
+		AuthMethod: "webauthn",
+		AuditID:    "audit-123",
+		Status:     "approved",
 	}
-	if dec.State != "approved" || dec.CommitSHA == "" {
-		t.Fatalf("the approved story carries its commit: %+v", dec)
+	if err := valid.ValidateApproved("ONS-1"); err != nil {
+		t.Fatalf("valid attestation rejected: %v", err)
 	}
-	if dec.SignedBy != "" {
-		t.Fatalf("an unverified approval names no signer: %+v", dec)
+	if !valid.IsApproved() || valid.IsRevoked() {
+		t.Fatalf("expected IsApproved=true IsRevoked=false for %+v", valid)
 	}
-	draft, err := store.CheckStory(context.Background(), "ONS-2")
-	if err != nil || draft.State != "draft" {
-		t.Fatalf("the draft story is a draft: %+v %v", draft, err)
-	}
-	missing, err := store.CheckStory(context.Background(), "ONS-404")
-	if err != nil || missing.State != "draft" {
-		t.Fatalf("a story without a decision is never approved: %+v %v", missing, err)
-	}
-	if _, err := store.CheckStory(context.Background(), "../../etc/passwd"); err == nil {
-		t.Fatal("a story id may not name a path")
-	}
-	// Spoofed commit_sha in decision.json must NEVER redirect signing verification
-	// to an unrelated signed commit.
-	signedStoryDir := filepath.Join(store.Dir, "decisions", "ONS-9")
-	writeFile(t, filepath.Join(signedStoryDir, "decision.json"), `{"story_id":"ONS-9","state":"approved","commit_sha":"deadbeef1234"}`)
-	git(t, store.Dir, "add", "-A")
-	git(t, store.Dir, "commit", "--quiet", "-m", "ons-9")
-	realSHA := git(t, store.Dir, "log", "-1", "--format=%H", "--", "decisions/ONS-9/decision.json")
-	var checkedSHA string
-	spoofStore := &PlanStore{
-		Dir: store.Dir,
-		Signer: func(_ context.Context, _ string, sha string) (string, bool) {
-			checkedSHA = sha
-			return "attacker", sha == "deadbeef1234"
-		},
-	}
-	spoofDec, err := spoofStore.CheckStory(context.Background(), "ONS-9")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if checkedSHA != realSHA || spoofDec.CommitSHA != realSHA || spoofDec.SignedBy != "" {
-		t.Fatalf("spoofed commit_sha bypassed verification: checked=%q want=%q dec=%+v", checkedSHA, realSHA, spoofDec)
-	}
-	// Symlink decision.json must be refused.
-	targetSecret := filepath.Join(t.TempDir(), "secret.json")
-	writeFile(t, targetSecret, `{"story_id":"ONS-SYM","state":"approved"}`)
-	symDir := filepath.Join(store.Dir, "decisions", "ONS-SYM")
-	if err := os.MkdirAll(symDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(targetSecret, filepath.Join(symDir, "decision.json")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := spoofStore.CheckStory(context.Background(), "ONS-SYM"); err == nil {
-		t.Fatal("symlink decision.json must be rejected")
-	}
-	// Real SSH commit signature verification via AllowedSignersFile when ssh-keygen is available.
-	if _, err := exec.LookPath("ssh-keygen"); err == nil {
-		sshDir := t.TempDir()
-		keyPath := filepath.Join(sshDir, "signer")
-		keygen := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath)
-		if out, kerr := keygen.CombinedOutput(); kerr != nil {
-			t.Fatalf("ssh-keygen: %v: %s", kerr, out)
+	for _, status := range []string{"rejected", "withdrawn", "canceled"} {
+		rev := valid
+		rev.Status = status
+		if !rev.IsRevoked() || rev.IsApproved() {
+			t.Fatalf("expected status %q to be revoked and not approved", status)
 		}
-		pubBytes, rerr := os.ReadFile(keyPath + ".pub")
-		if rerr != nil {
-			t.Fatal(rerr)
+		if err := rev.ValidateApproved("ONS-1"); !errors.Is(err, deliverable.ErrNotAuthorized) {
+			t.Fatalf("status %q want ErrNotAuthorized, got %v", status, err)
 		}
-		allowedPath := filepath.Join(sshDir, "allowed_signers")
-		writeFile(t, allowedPath, "brian@example.com "+strings.TrimSpace(string(pubBytes))+"\n")
-
-		signedRepo := t.TempDir()
-		git(t, signedRepo, "init", "--quiet", "-b", "main")
-		writeFile(t, filepath.Join(signedRepo, "decisions", "ONS-SSH", "decision.json"), `{"story_id":"ONS-SSH","state":"approved"}`)
-		git(t, signedRepo, "add", "-A")
-		git(t, signedRepo, "-c", "gpg.format=ssh", "-c", "user.signingkey="+keyPath, "commit", "--quiet", "-S", "-m", "signed decision")
-
-		verifiedStore := &PlanStore{Dir: signedRepo, AllowedSignersFile: allowedPath}
-		dec, err := verifiedStore.CheckStory(context.Background(), "ONS-SSH")
-		if err != nil {
-			t.Fatalf("SSH verified CheckStory failed: %v", err)
-		}
-		if dec.SignedBy != "brian@example.com" {
-			t.Fatalf("SignedBy = %q, want brian@example.com", dec.SignedBy)
-		}
-
-		// Untrusted key fails closed.
-		wrongAllowed := filepath.Join(sshDir, "wrong_allowed_signers")
-		writeFile(t, wrongAllowed, "")
-		untrustedStore := &PlanStore{Dir: signedRepo, AllowedSignersFile: wrongAllowed}
-		dec, err = untrustedStore.CheckStory(context.Background(), "ONS-SSH")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if dec.SignedBy != "" {
-			t.Fatalf("untrusted allowed_signers must yield empty SignedBy, got %q", dec.SignedBy)
-		}
+	}
+	noRole := valid
+	noRole.Roles = []string{"operator", "planner"}
+	if err := noRole.ValidateApproved("ONS-1"); !errors.Is(err, deliverable.ErrNotAuthorized) {
+		t.Fatalf("missing approver role want ErrNotAuthorized, got %v", err)
 	}
 }
 
@@ -202,16 +115,14 @@ func seed(t *testing.T) []byte {
 }
 
 // TestEngineeringAdapterRunsEndToEndOverGit drives the real engineering
-// adapter through Hatchet's four steps: the signed plan authorizes the
-// story, the seeded bundle becomes a workspace, the session commits, the
-// gates pass, and the pull request ships.
+// adapter through Hatchet's four steps: the RBAC approval attestation
+// authorizes the story, the seeded bundle becomes a workspace, the session
+// commits, the gates pass, and the pull request ships.
 func TestEngineeringAdapterRunsEndToEndOverGit(t *testing.T) {
-	store := approvedPlanStore(t)
 	bundles := &memoryBundles{seed: seed(t)}
 	scm := &recordingSCM{}
 	root := t.TempDir()
 	adapter := &Adapter{
-		Decisions:  store,
 		Workspaces: &GitWorkspaces{Root: root, Bundles: bundles},
 		Sessions:   &SandboxExecutor{},
 		Gates:      &fixedGate{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true}},
@@ -223,18 +134,19 @@ func TestEngineeringAdapterRunsEndToEndOverGit(t *testing.T) {
 	}
 	ws := deliverable.WorkstreamContext{
 		WorkstreamID: "ws-1", RunID: "run-1", Deliverable: Kind, DeployEnv: "prod",
-		WorkerID: "taichi-prod",
+		WorkerID: "worker-prod",
 		Input: mustJSON(t, StorySpec{
 			StoryID: "ONS-1", Repository: "ortusnova/agentic-orchestration",
 			Branch: "sortie/ONS-1", Title: "ship it", RequireCI: true, AutoMerge: true,
+			Approval: approvedAttestation("audit-ons-1"),
 		}),
 	}
 	out, err := deliverable.Run(context.Background(), reg, ws, nil)
 	if err != nil {
 		t.Fatalf("the engineering deliverable runs end-to-end: %v", err)
 	}
-	if out.Workspace.RootDir == "" || out.Workspace.Metadata["base_sha"] == "" {
-		t.Fatalf("the workspace was seeded from the bundle: %+v", out.Workspace)
+	if out.Workspace.RootDir == "" || out.Workspace.Metadata["base_sha"] == "" || out.Workspace.Metadata["approval_audit_id"] != "audit-ons-1" {
+		t.Fatalf("the workspace was seeded from the bundle with approval metadata: %+v", out.Workspace)
 	}
 	if out.Session.Metadata["head_sha"] == "" {
 		t.Fatalf("the session committed: %+v", out.Session)
@@ -262,11 +174,10 @@ func TestEngineeringAdapterRunsEndToEndOverGit(t *testing.T) {
 	}
 }
 
-// TestEngineeringAdapterRefusesUnapprovedStory checks the signed custody: a
-// draft story never reaches a workspace.
+// TestEngineeringAdapterRefusesUnapprovedStory checks fail-closed RBAC custody:
+// a draft or unattested story never reaches a workspace.
 func TestEngineeringAdapterRefusesUnapprovedStory(t *testing.T) {
 	adapter := &Adapter{
-		Decisions:  approvedPlanStore(t),
 		Workspaces: &GitWorkspaces{Root: t.TempDir(), Bundles: &memoryBundles{seed: seed(t)}},
 		Sessions:   &SandboxExecutor{},
 		Gates:      &fixedGate{},
@@ -276,7 +187,10 @@ func TestEngineeringAdapterRefusesUnapprovedStory(t *testing.T) {
 	_ = reg.Register(adapter)
 	ws := deliverable.WorkstreamContext{
 		WorkstreamID: "ws-2", RunID: "run-2", Deliverable: Kind, DeployEnv: "prod",
-		Input: mustJSON(t, StorySpec{StoryID: "ONS-2", Repository: "ortusnova/agentic-orchestration", Branch: "sortie/ONS-2"}),
+		Input: mustJSON(t, StorySpec{
+			StoryID: "ONS-2", Repository: "ortusnova/agentic-orchestration", Branch: "sortie/ONS-2",
+			Approval: &ApprovalAttestation{Status: "draft"},
+		}),
 	}
 	if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrNotAuthorized) {
 		t.Fatalf("a draft story is not authorized, got %v", err)
@@ -410,15 +324,6 @@ func (r *recordingSCM) EnsurePullRequest(_ context.Context, spec StorySpec, head
 func (r *recordingSCM) MergePullRequest(context.Context, StorySpec, PullRequest, string) (string, error) {
 	r.merged++
 	return "merge-sha", nil
-}
-
-// approvedPlanStore is a plan store whose Signer is a host's
-// `git verify-commit`: it says who signed the decision's commit.
-func approvedPlanStore(t *testing.T) *PlanStore {
-	t.Helper()
-	return &PlanStore{Dir: planStore(t), Signer: func(_ context.Context, _, sha string) (string, bool) {
-		return "sk-ssh-ed25519:brian", sha != ""
-	}}
 }
 
 // deliverableWorkstream is the adapter's WorkstreamContext.

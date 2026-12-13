@@ -1,8 +1,12 @@
 // Package engineering implements the concrete, operator-deployed services the
-// engineering Deliverable Adapter runs against: the signed
-// plan-decisions-in-git story store, Git bundle workspaces, sandboxed smolvm
-// sessions that never see a credential, CI/criteria/click-proof gate
-// evidence, and GitHub branch/PR/merge delivery.
+// engineering Deliverable Adapter runs against: Git bundle workspaces,
+// sandboxed smolvm sessions that never see a credential, CI/criteria/click-proof
+// gate evidence, and GitHub branch/PR/merge delivery.
+//
+// Story approval custody lives in ao-control IdP RBAC and CNPG Postgres and is
+// delivered to workers as a typed ApprovalAttestation in authenticated Hatchet
+// step payloads; workers never clone a spec store or verify SSH commit
+// signatures locally.
 //
 // Every service talks to Git, GitHub and the engine over a command or an HTTP
 // client the caller supplies, so the adapter's four Hatchet steps run
@@ -11,7 +15,6 @@ package engineering
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,134 +31,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
-// PlanStore is the signed plan-decisions-in-git store: a Git repository whose
-// decisions/<story>/decision.json files are signed commits on its main
-// branch. Its own history is its custody: a decision read here is one an
-// operator signed and committed.
-type PlanStore struct {
-	// Dir is the store's checkout.
-	Dir string
-	// Remote is the Git URL the store is fetched from before every read,
-	// when set. Empty reads the local checkout only.
-	Remote string
-	// Ref is the branch decisions must be on. Default: main.
-	Ref string
-	// Git is the git command. Default: git on PATH.
-	Git string
-	// Signer reports who signed the commit sha, and whether its signature
-	// verifies: a worker host gives it `git verify-commit` and the release
-	// signer's allowed key. A decision is approved only when its commit is
-	// signed, and a decision file's own "signed_by" is never trusted.
-	Signer func(ctx context.Context, storyID, sha string) (signer string, verified bool)
-	// AllowedSignersFile optionally names a git gpg.ssh.allowedSignersFile
-	// used to verify SSH commit signatures when Signer is nil.
-	AllowedSignersFile string
-	// Timeout bounds one checkout or read. Default: 30 seconds.
-	Timeout time.Duration
-
-	mu sync.Mutex
-}
-
-// DefaultPlanStoreRef is the branch a decision must be on to count.
-const DefaultPlanStoreRef = "main"
-
-// CheckStory reads a story's decision, fetching the store first when it has
-// a remote, and returns it only as the store holds it: a story with no
-// decision file is "draft", never approved.
-func (s *PlanStore) CheckStory(ctx context.Context, storyID string) (StoryDecision, error) {
-	if s == nil || s.Dir == "" {
-		return StoryDecision{}, errors.New("engineering: the plan store has no directory")
-	}
-	if !validStoryID(storyID) {
-		return StoryDecision{}, fmt.Errorf("engineering: %q is not a story id", storyID)
-	}
-	if !validBranchName(s.ref()) {
-		return StoryDecision{}, fmt.Errorf("engineering: %q is not a valid plan store ref", s.ref())
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.Remote != "" {
-		if strings.HasPrefix(s.Remote, "-") {
-			return StoryDecision{}, fmt.Errorf("engineering: invalid plan store remote %q", s.Remote)
-		}
-		if _, err := os.Lstat(filepath.Join(s.Dir, ".git")); errors.Is(err, os.ErrNotExist) {
-			if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-				return StoryDecision{}, fmt.Errorf("engineering: create plan store dir: %w", err)
-			}
-			if err := s.git(ctx, "init", "--quiet"); err != nil {
-				return StoryDecision{}, fmt.Errorf("engineering: init the plan store: %w", err)
-			}
-		}
-		if err := s.git(ctx, "fetch", "--quiet", "--no-tags", "--", s.Remote, "+"+s.ref()+":refs/heads/"+s.ref()); err != nil {
-			return StoryDecision{}, fmt.Errorf("engineering: fetch the plan store: %w", err)
-		}
-		if err := s.git(ctx, "checkout", "--quiet", "--force", s.ref()); err != nil {
-			return StoryDecision{}, fmt.Errorf("engineering: check out the plan store: %w", err)
-		}
-		if err := s.git(ctx, "reset", "--quiet", "--hard", "refs/heads/"+s.ref()); err != nil {
-			return StoryDecision{}, fmt.Errorf("engineering: reset the plan store: %w", err)
-		}
-	}
-	rel := filepath.Join("decisions", storyID, "decision.json")
-	path := filepath.Join(s.Dir, rel)
-	raw, err := readRegularFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return StoryDecision{StoryID: storyID, State: "draft"}, nil
-		}
-		return StoryDecision{}, fmt.Errorf("engineering: read %s: %w", rel, err)
-	}
-	var d StoryDecision
-	if err := json.Unmarshal(raw, &d); err != nil {
-		return StoryDecision{}, fmt.Errorf("engineering: decode %s: %w", rel, err)
-	}
-	if d.StoryID == "" {
-		d.StoryID = storyID
-	}
-	if d.StoryID != storyID {
-		return StoryDecision{}, fmt.Errorf("engineering: %s holds the decision of %s", rel, d.StoryID)
-	}
-	// Resolve commit SHA strictly from Git history; never trust commit_sha inside
-	// decision.json, which could point at an unrelated signed commit.
-	d.CommitSHA = ""
-	if sha, lerr := s.gitOutput(ctx, "log", "-1", "--format=%H", "--", rel); lerr == nil {
-		d.CommitSHA = strings.TrimSpace(sha)
-	}
-	// The signer is whoever signed the decision's commit, as this worker
-	// verifies it; the file's own field is left out of the decision.
-	d.SignedBy = ""
-	if d.CommitSHA != "" {
-		signerFn := s.Signer
-		if signerFn == nil && s.AllowedSignersFile != "" {
-			signerFn = func(c context.Context, _ string, sha string) (string, bool) {
-				return s.verifySSHCommit(c, sha)
-			}
-		}
-		if signerFn != nil {
-			if signer, ok := signerFn(ctx, d.StoryID, d.CommitSHA); ok {
-				d.SignedBy = signer
-			}
-		}
-	}
-	return d, nil
-}
-
-func (s *PlanStore) verifySSHCommit(ctx context.Context, sha string) (string, bool) {
-	if s.AllowedSignersFile == "" || !validCommitRef(sha) {
-		return "", false
-	}
-	out, err := s.gitOutput(ctx, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile="+s.AllowedSignersFile,
-		"log", "-1", "--no-walk", "--format=%G?%x00%GS", sha, "--")
-	if err != nil {
-		return "", false
-	}
-	statusCode, signer, ok := strings.Cut(strings.TrimSpace(out), "\x00")
-	if !ok || statusCode != "G" || strings.TrimSpace(signer) == "" {
-		return "", false
-	}
-	return strings.TrimSpace(signer), true
-}
-
 func validCommitRef(sha string) bool {
 	if len(sha) < 7 || len(sha) > 64 {
 		return false
@@ -170,38 +45,6 @@ func validCommitRef(sha string) bool {
 }
 
 var storyIDPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,127}$`)
-
-func (s *PlanStore) ref() string {
-	if s.Ref == "" {
-		return DefaultPlanStoreRef
-	}
-	return s.Ref
-}
-
-func (s *PlanStore) git(ctx context.Context, argv ...string) error {
-	_, err := s.gitOutput(ctx, argv...)
-	return err
-}
-
-func (s *PlanStore) gitOutput(ctx context.Context, argv ...string) (string, error) {
-	timeout := s.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	git := s.Git
-	if git == "" {
-		git = "git"
-	}
-	cmd := exec.CommandContext(cctx, git, append(hostGitArgs(s.Dir), argv...)...) // #nosec G204 -- the store's operator sets the path and ref
-	var out, errOut strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, &errOut
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", argv[0], err, strings.TrimSpace(errOut.String()))
-	}
-	return out.String(), nil
-}
 
 // GitWorkspaces is the WorkspaceManager over a Git bundle fetched from the
 // engine and a Git checkout on this host: the bundle seeds a working tree,
@@ -778,24 +621,6 @@ func hostGitArgs(dir string) []string {
 		args = append(args, "-C", dir)
 	}
 	return args
-}
-
-const maxDecisionBytes = 1 << 20
-
-func readRegularFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	f, err := os.Open(path) // #nosec G304 -- validated path and non-symlink regular file
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, maxDecisionBytes))
 }
 
 func confineDir(root, candidate string) (string, error) {

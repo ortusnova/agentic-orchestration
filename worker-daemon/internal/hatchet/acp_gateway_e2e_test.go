@@ -387,7 +387,6 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 
 	scm := &realSCM{}
 	adapter := &engineering.Adapter{
-		Decisions:  approvedStore(t),
 		Workspaces: &engineering.GitWorkspaces{Root: t.TempDir(), Bundles: seedBundle(t)},
 		Sessions: &engineering.ACPGatewayExecutor{
 			GatewayURL:      gwURL,
@@ -482,7 +481,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	runFourSteps := func(idx int, workstreamID, title string) (spaceRoot string) {
 		t.Helper()
 		baseCompleted := len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED))
-		baseInput := fmt.Sprintf(`{"deploy_env":"prod","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":%q,"require_ci":true,"auto_merge":true}`, workstreamID, title)
+		baseInput := fmt.Sprintf(`{"deploy_env":"prod","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
 
 		p1 := `{"input":` + baseInput + `,"parents":{}}`
 		e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), p1))

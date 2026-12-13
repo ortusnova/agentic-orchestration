@@ -9,15 +9,14 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
-type fakeDecisions struct {
-	stateByStory map[string]StoryDecision
-}
-
-func (f *fakeDecisions) CheckStory(_ context.Context, storyID string) (StoryDecision, error) {
-	if d, ok := f.stateByStory[storyID]; ok {
-		return d, nil
+func approvedAttestation(auditID string) *ApprovalAttestation {
+	return &ApprovalAttestation{
+		ApprovedBy: "operator@example.com",
+		Roles:      []string{"operator", "approver"},
+		AuthMethod: "oidc",
+		AuditID:    auditID,
+		Status:     "approved",
 	}
-	return StoryDecision{StoryID: storyID, State: "draft"}, nil
 }
 
 type fakeWorkspaces struct {
@@ -80,9 +79,6 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 		wsMgr := &fakeWorkspaces{}
 		scm := &fakeSCM{}
 		adapter := &Adapter{
-			Decisions: &fakeDecisions{stateByStory: map[string]StoryDecision{
-				"ONS-301": {StoryID: "ONS-301", State: "approved", SignedBy: "sk-ssh-ed25519:brian", CommitSHA: "dec-1"},
-			}},
 			Workspaces: wsMgr,
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-1", HeadSHA: "head-abc", Branch: "feat/ons-301", Summary: "implemented"}},
 			Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true}},
@@ -96,7 +92,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 			RunID:        "run-1",
 			Deliverable:  Kind,
 			DeployEnv:    "dev",
-			WorkerID:     "taichi-dev",
+			WorkerID:     "worker-dev",
 			Input: mustJSON(t, StorySpec{
 				StoryID:    "ONS-301",
 				Repository: "ortusnova/agentic-orchestration",
@@ -105,6 +101,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 				ReviewMode: "criteria",
 				RequireCI:  true,
 				AutoMerge:  true,
+				Approval:   approvedAttestation("audit-301"),
 			}),
 		}
 		out, err := deliverable.Run(context.Background(), reg, ctx, nil)
@@ -116,16 +113,21 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 		}
 	})
 
-	t.Run("unapproved_or_unsigned_story_refused_by_plan_decisions_in_git", func(t *testing.T) {
-		for name, dec := range map[string]StoryDecision{
-			"draft":     {StoryID: "ONS-302", State: "draft", SignedBy: "sk-ssh-ed25519:brian"},
-			"withdrawn": {StoryID: "ONS-302", State: "withdrawn", SignedBy: "sk-ssh-ed25519:brian"},
-			"unsigned":  {StoryID: "ONS-302", State: "approved", SignedBy: ""},
+	t.Run("unapproved_or_invalid_rbac_attestation_refused_fail_closed", func(t *testing.T) {
+		for name, att := range map[string]*ApprovalAttestation{
+			"missing":      nil,
+			"draft":        {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "a-1", Status: "draft"},
+			"rejected":     {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "a-2", Status: "rejected"},
+			"withdrawn":    {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "a-3", Status: "withdrawn"},
+			"canceled":     {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "a-4", Status: "canceled"},
+			"no_principal": {ApprovedBy: "", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "a-5", Status: "approved"},
+			"no_approver":  {ApprovedBy: "operator@example.com", Roles: []string{"operator", "planner"}, AuthMethod: "oidc", AuditID: "a-6", Status: "approved"},
+			"no_auth":      {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "", AuditID: "a-7", Status: "approved"},
+			"no_audit_id":  {ApprovedBy: "operator@example.com", Roles: []string{"approver"}, AuthMethod: "oidc", AuditID: "", Status: "approved"},
 		} {
 			t.Run(name, func(t *testing.T) {
 				scm := &fakeSCM{}
 				adapter := &Adapter{
-					Decisions:  &fakeDecisions{stateByStory: map[string]StoryDecision{"ONS-302": dec}},
 					Workspaces: &fakeWorkspaces{},
 					Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-2", HeadSHA: "head-2"}},
 					Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true}},
@@ -138,7 +140,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 					RunID:        "run-2",
 					Deliverable:  Kind,
 					DeployEnv:    "prod",
-					Input:        mustJSON(t, StorySpec{StoryID: "ONS-302", Repository: "ortusnova/homelab", Branch: "feat/x"}),
+					Input:        mustJSON(t, StorySpec{StoryID: "ONS-302", Repository: "ortusnova/homelab", Branch: "feat/x", Approval: att}),
 				}
 				if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrNotAuthorized) {
 					t.Fatalf("want ErrNotAuthorized, got %v", err)
@@ -154,9 +156,6 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 		scm := &fakeSCM{}
 		gates := &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true, ClickProofsHead: "old-sha"}}
 		adapter := &Adapter{
-			Decisions: &fakeDecisions{stateByStory: map[string]StoryDecision{
-				"ONS-303": {StoryID: "ONS-303", State: "approved", SignedBy: "sk-ssh-ed25519:brian"},
-			}},
 			Workspaces: &fakeWorkspaces{},
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-3", HeadSHA: "new-sha"}},
 			Gates:      gates,
@@ -169,7 +168,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 			RunID:        "run-3",
 			Deliverable:  Kind,
 			DeployEnv:    "dev",
-			Input:        mustJSON(t, StorySpec{StoryID: "ONS-303", Repository: "ortusnova/agentic-orchestration", Branch: "feat/ui", ReviewMode: "ui", RequireCI: true, AutoMerge: true}),
+			Input:        mustJSON(t, StorySpec{StoryID: "ONS-303", Repository: "ortusnova/agentic-orchestration", Branch: "feat/ui", ReviewMode: "ui", RequireCI: true, AutoMerge: true, Approval: approvedAttestation("audit-303")}),
 		}
 		if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrGateFailed) {
 			t.Fatalf("stale click-proofs SHA must fail gate, got %v", err)
@@ -183,12 +182,8 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 	})
 
 	t.Run("human_gate_parks_without_shipping_and_quota_stop_halts", func(t *testing.T) {
-		decisions := &fakeDecisions{stateByStory: map[string]StoryDecision{
-			"ONS-304": {StoryID: "ONS-304", State: "approved", SignedBy: "sk-ssh-ed25519:brian"},
-		}}
 		scm := &fakeSCM{}
 		adapter := &Adapter{
-			Decisions:  decisions,
 			Workspaces: &fakeWorkspaces{},
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-4", HeadSHA: "head-4"}},
 			Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true, HumanApproved: false}},
@@ -201,7 +196,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 			RunID:        "run-4",
 			Deliverable:  Kind,
 			DeployEnv:    "prod",
-			Input:        mustJSON(t, StorySpec{StoryID: "ONS-304", Repository: "ortusnova/homelab", Branch: "feat/h", ReviewMode: "human", RequireCI: true}),
+			Input:        mustJSON(t, StorySpec{StoryID: "ONS-304", Repository: "ortusnova/homelab", Branch: "feat/h", ReviewMode: "human", RequireCI: true, Approval: approvedAttestation("audit-304")}),
 		}
 		if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrHumanWait) {
 			t.Fatalf("human review must pause with ErrHumanWait, got %v", err)
@@ -220,9 +215,6 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 	t.Run("cross_host_resume_restores_snapshot", func(t *testing.T) {
 		wsMgr := &fakeWorkspaces{}
 		adapter := &Adapter{
-			Decisions: &fakeDecisions{stateByStory: map[string]StoryDecision{
-				"ONS-305": {StoryID: "ONS-305", State: "approved", SignedBy: "sk-ssh-ed25519:brian"},
-			}},
 			Workspaces: wsMgr,
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-6", HeadSHA: "head-6"}},
 			Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true}},
@@ -242,6 +234,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 				Branch:             "feat/resume",
 				ResumeSnapshotRef:  "s3://snapshots/ws-resume/turn-3.bundle",
 				ResumeFromWorkerID: "worker-a",
+				Approval:           approvedAttestation("audit-305"),
 			}),
 		}
 		out, err := deliverable.Run(context.Background(), reg, ws, nil)
@@ -266,7 +259,6 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 		}
 		staleSCM := &mismatchedHeadSCM{head: "old-unverified-sha"}
 		adapter := &Adapter{
-			Decisions:  &fakeDecisions{stateByStory: map[string]StoryDecision{"ONS-400": {StoryID: "ONS-400", State: "approved", SignedBy: "sk-ssh-ed25519:brian"}}},
 			Workspaces: &fakeWorkspaces{},
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s", HeadSHA: "new-verified-sha"}},
 			Gates:      &fakeGates{ev: GateEvidence{CIStatus: "passed", CriteriaPassed: true}},
@@ -274,7 +266,7 @@ func TestEngineeringAdapterParityWithSortie(t *testing.T) {
 		}
 		ws := deliverable.WorkstreamContext{
 			WorkstreamID: "ws", RunID: "run", Deliverable: Kind, DeployEnv: "prod",
-			Input: mustJSON(t, StorySpec{StoryID: "ONS-400", Repository: "o/r", Branch: "feat/x", AutoMerge: true}),
+			Input: mustJSON(t, StorySpec{StoryID: "ONS-400", Repository: "o/r", Branch: "feat/x", AutoMerge: true, Approval: approvedAttestation("audit-400")}),
 		}
 		if _, err := adapter.ShipDeliverable(context.Background(), ws, deliverable.Workspace{}, deliverable.SessionResult{Metadata: map[string]string{"head_sha": "new-verified-sha"}}, deliverable.GateResult{Passed: true}); err == nil {
 			t.Fatal("ShipDeliverable must fail when PR head SHA != gate-verified head SHA")
