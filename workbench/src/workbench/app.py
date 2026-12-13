@@ -374,6 +374,8 @@ def create_app(config: Config, **services) -> FastAPI:
             escalation_emitter=escalation_emitter,
             github=github,
             files_policy=files_policy,
+            internal_token=config.sortie_token,
+            current_identity=current_identity,
         )
     )
     app.include_router(interactive_router(interactive_sessions, require_role, current_identity))
