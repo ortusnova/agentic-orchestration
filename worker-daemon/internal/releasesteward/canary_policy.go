@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 )
@@ -49,21 +50,11 @@ func (p *G4LowRiskCanaryPolicy) now() time.Time {
 	return time.Now().UTC()
 }
 
-var hardBlockedSecurityComponents = []string{
-	"cp-egress",
-	"quota",
-	"nono",
-	"auth",
-	"rbac",
-	"pki",
-	"signing",
-	"networkpolicy",
-	"network-policy",
-	"workclass",
-}
-
 // Evaluate enforces g4-low-risk-canary-prod-autopromote fail-closed.
 func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolicyRequest) (PromotionPolicyDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return PromotionPolicyDecision{}, err
+	}
 	policyID := req.Policy.PolicyID
 	if policyID == "" {
 		policyID = DefaultCanaryPolicyID
@@ -72,7 +63,7 @@ func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolic
 	// 1. Unconditional fail-closed security-boundary & workclasses.json
 	// protected_paths check — enforced BEFORE Enabled so boundary mutations
 	// always return ErrHumanWait even when opted in and dev/ENV=vm passed.
-	if blocked, rules, reason := checkCanarySecurityBoundaries(ctx, req); len(blocked) > 0 {
+	if blocked, rules, reason := checkCanarySecurityBoundaries(req); len(blocked) > 0 {
 		dec := PromotionPolicyDecision{
 			PolicyID:         policyID,
 			AllowAutoPromote: false,
@@ -248,7 +239,8 @@ func (p *G4LowRiskCanaryPolicy) checkAndReserveCooldown(fp, promotionID string, 
 	return nil
 }
 
-func checkCanarySecurityBoundaries(ctx context.Context, req PromotionPolicyRequest) (blocked []string, rules []string, reason string) {
+func checkCanarySecurityBoundaries(req PromotionPolicyRequest) (blocked, rules []string, reason string) {
+	hardBlocked := workclass.HardBlockedSecurityComponents()
 	paths := make([]string, 0, len(req.Pins))
 	for _, pin := range req.Pins {
 		if strings.TrimSpace(pin.ManifestPath) != "" {
@@ -256,7 +248,7 @@ func checkCanarySecurityBoundaries(ctx context.Context, req PromotionPolicyReque
 		}
 		compLower := strings.ToLower(strings.TrimSpace(pin.Component))
 		imgLower := strings.ToLower(strings.TrimSpace(pin.Image))
-		for _, bad := range hardBlockedSecurityComponents {
+		for _, bad := range hardBlocked {
 			if strings.Contains(compLower, bad) || strings.Contains(imgLower, bad) {
 				blocked = append(blocked, pin.Component)
 				rules = append(rules, "security_boundary:component:"+bad)
@@ -265,19 +257,27 @@ func checkCanarySecurityBoundaries(ctx context.Context, req PromotionPolicyReque
 	}
 
 	if len(paths) > 0 {
-		secBlocked, secRules := ops.CheckSecurityBoundaries(paths)
+		secBlocked, secRules := workclass.CheckSecurityBoundaries(paths)
 		blocked = append(blocked, secBlocked...)
 		rules = append(rules, secRules...)
 
 		if len(req.Policy.ProtectedPaths) > 0 {
-			eval := &ops.PathPolicyEvaluator{ProtectedPaths: slices.Clone(req.Policy.ProtectedPaths)}
-			res, err := eval.CheckPaths(ctx, ops.WorkClassOpsRepair, paths)
-			if err != nil {
-				blocked = append(blocked, paths...)
-				rules = append(rules, "protected_paths:eval_error")
-			} else if !res.Allowed {
-				blocked = append(blocked, res.BlockedPaths...)
-				rules = append(rules, res.MatchedRules...)
+			for _, rawPath := range paths {
+				pat, clean, matched, err := workclass.MatchAnyProtectedPath(req.Policy.ProtectedPaths, rawPath)
+				if err != nil {
+					if pat != "" {
+						blocked = append(blocked, clean)
+						rules = append(rules, "protected_paths:invalid_rule:"+pat)
+					} else {
+						blocked = append(blocked, rawPath)
+						rules = append(rules, "protected_paths:invalid_path:"+err.Error())
+					}
+					continue
+				}
+				if matched {
+					blocked = append(blocked, clean)
+					rules = append(rules, pat)
+				}
 			}
 		}
 	}

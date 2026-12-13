@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
@@ -104,8 +105,8 @@ type StorySpec struct {
 	// WorkClass carries the resolved WorkClass policy for this workstream.
 	// When nil and neither WorkClassID nor WorkstreamContext.Labels["work_class"]
 	// is set, the adapter requires an authenticated RBAC Approval attestation.
-	WorkClass   *WorkClass `json:"work_class,omitempty"`
-	WorkClassID string     `json:"work_class_id,omitempty"`
+	WorkClass   *workclass.WorkClass `json:"work_class,omitempty"`
+	WorkClassID string               `json:"work_class_id,omitempty"`
 	// Approval carries the authenticated RBAC approval attestation supplied by
 	// ao-control in the Hatchet step payload.
 	Approval *ApprovalAttestation `json:"approval,omitempty"`
@@ -158,7 +159,7 @@ type GateEvidence struct {
 	LiveProofRef       string
 	Checks             map[string]string
 	VerificationOutput string
-	ChangedFiles       []DiffEntry
+	ChangedFiles       []workclass.DiffEntry
 	DiffPatch          string
 }
 
@@ -238,7 +239,7 @@ func parseSpec(raw json.RawMessage) (StorySpec, error) {
 	return spec, nil
 }
 
-func (a *Adapter) resolveWorkClass(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec) (*WorkClass, error) {
+func (a *Adapter) resolveWorkClass(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec) (*workclass.WorkClass, error) {
 	labelID := ""
 	if ws.Labels != nil {
 		labelID = strings.TrimSpace(ws.Labels["work_class"])
@@ -252,7 +253,7 @@ func (a *Adapter) resolveWorkClass(ctx context.Context, ws deliverable.Workstrea
 	}
 	if spec.WorkClass != nil {
 		wc := spec.WorkClass.Clone()
-		if err := wc.Validate(); err != nil {
+		if err := validateEngineeringWorkClass(wc); err != nil {
 			return nil, fmt.Errorf("%w: %w", deliverable.ErrNotAuthorized, err)
 		}
 		if specID != "" && specID != wc.ID {
@@ -277,7 +278,7 @@ func (a *Adapter) resolveWorkClass(ctx context.Context, ws deliverable.Workstrea
 	if wc.ID != id {
 		return nil, fmt.Errorf("%w: resolved work_class id %q does not match requested %q", deliverable.ErrNotAuthorized, wc.ID, id)
 	}
-	if err := wc.Validate(); err != nil {
+	if err := validateEngineeringWorkClass(wc); err != nil {
 		return nil, fmt.Errorf("%w: %w", deliverable.ErrNotAuthorized, err)
 	}
 	cloned := wc.Clone()
@@ -393,8 +394,8 @@ func attachRepoMetadata(meta map[string]string, repos []protocol.RunRepository) 
 	}
 }
 
-func (a *Adapter) authorizePreExecute(wc WorkClass, spec StorySpec) (ApprovalAttestation, error) {
-	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
+func (a *Adapter) authorizePreExecute(wc workclass.WorkClass, spec StorySpec) (ApprovalAttestation, error) {
+	if len(wc.Scope.Repos) > 0 && !workclass.RepoAllowed(spec.Repository, wc.Scope.Repos) {
 		return ApprovalAttestation{}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos",
 			deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
 	}
@@ -412,20 +413,20 @@ func (a *Adapter) authorizePreExecute(wc WorkClass, spec StorySpec) (ApprovalAtt
 		if att.IsApproved() {
 			rbacApproved = true
 			humanApproved = true
-			if wc.ID == WorkClassArchBoundary {
+			if wc.ID == workclass.PresetArchBoundary {
 				archApproved = true
 			}
 		}
 	}
 
-	gateDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
-		Phase:                      GatePhasePreExecute,
+	gateDec := a.policyEvaluator().CheckGate(wc, workclass.GateRequest{
+		Phase:                      workclass.GatePhasePreExecute,
 		HumanApproved:              humanApproved,
 		SignedApproved:             rbacApproved,
 		ArchBoundarySignedApproval: archApproved,
 	})
 	if !gateDec.Allowed {
-		if gateDec.GateAction == GateActionWaitHuman {
+		if gateDec.GateAction == workclass.GateActionWaitHuman {
 			return att, fmt.Errorf("%w: %s", deliverable.ErrHumanWait, gateDec.Message)
 		}
 		return att, fmt.Errorf("%w: %s", deliverable.ErrNotAuthorized, gateDec.Message)
@@ -548,8 +549,8 @@ func (a *Adapter) verifyGateDefault(ctx context.Context, ws deliverable.Workstre
 	}, nil
 }
 
-func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, wc WorkClass, space deliverable.Workspace, headSHA string) (deliverable.GateResult, error) {
-	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
+func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, wc workclass.WorkClass, space deliverable.Workspace, headSHA string) (deliverable.GateResult, error) {
+	if len(wc.Scope.Repos) > 0 && !workclass.RepoAllowed(spec.Repository, wc.Scope.Repos) {
 		return deliverable.GateResult{
 			Passed:        false,
 			GateName:      "scope",
@@ -592,11 +593,11 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	if diffErr != nil {
 		evidence["protected_paths_checked"] = "false"
 		evidence["protected_paths_clean"] = "false"
-		evidence["escalated_workclass"] = WorkClassArchBoundary
+		evidence["escalated_workclass"] = workclass.PresetArchBoundary
 		evidence["policy_reason"] = string(ReasonDiffInspectionError)
 		esc := &ArchBoundaryEscalationError{
 			WorkClassID:     wc.ID,
-			TargetWorkClass: WorkClassArchBoundary,
+			TargetWorkClass: workclass.PresetArchBoundary,
 			Reason:          ReasonDiffInspectionError,
 			Message:         fmt.Sprintf("PR diff inspection failed: %v", diffErr),
 			Cause:           diffErr,
@@ -604,7 +605,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 		return deliverable.GateResult{
 			Passed:        false,
 			NeedsHuman:    true,
-			GateName:      WorkClassArchBoundary,
+			GateName:      workclass.PresetArchBoundary,
 			VerdictReason: esc.Message,
 			Evidence:      evidence,
 		}, esc
@@ -612,24 +613,24 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	if diff.HeadSHA != "" && headSHA != "" && diff.HeadSHA != headSHA {
 		evidence["protected_paths_checked"] = "false"
 		evidence["protected_paths_clean"] = "false"
-		evidence["escalated_workclass"] = WorkClassArchBoundary
+		evidence["escalated_workclass"] = workclass.PresetArchBoundary
 		evidence["policy_reason"] = string(ReasonDiffInspectionError)
 		esc := &ArchBoundaryEscalationError{
 			WorkClassID:     wc.ID,
-			TargetWorkClass: WorkClassArchBoundary,
+			TargetWorkClass: workclass.PresetArchBoundary,
 			Reason:          ReasonDiffInspectionError,
 			Message:         fmt.Sprintf("PR diff head %s does not match verified head %s", diff.HeadSHA, headSHA),
 		}
 		return deliverable.GateResult{
 			Passed:        false,
 			NeedsHuman:    true,
-			GateName:      WorkClassArchBoundary,
+			GateName:      workclass.PresetArchBoundary,
 			VerdictReason: esc.Message,
 			Evidence:      evidence,
 		}, esc
 	}
 
-	pathDec := a.policyEvaluator().CheckPaths(wc, PathCheckRequest{
+	pathDec := a.policyEvaluator().CheckPaths(wc, workclass.PathCheckRequest{
 		Repo:                       spec.Repository,
 		Entries:                    diff.Files,
 		ArchBoundarySignedApproval: archApproved,
@@ -638,14 +639,14 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	evidence["changed_files_count"] = strconv.Itoa(len(diff.Files))
 	if !pathDec.Allowed {
 		evidence["protected_paths_clean"] = "false"
-		evidence["escalated_workclass"] = WorkClassArchBoundary
+		evidence["escalated_workclass"] = workclass.PresetArchBoundary
 		evidence["policy_reason"] = string(pathDec.Reason)
 		if len(pathDec.Violations) > 0 {
 			evidence["protected_path_violations"] = marshalCompactJSON(pathDec.Violations)
 		}
 		esc := &ArchBoundaryEscalationError{
 			WorkClassID:     wc.ID,
-			TargetWorkClass: WorkClassArchBoundary,
+			TargetWorkClass: workclass.PresetArchBoundary,
 			Reason:          pathDec.Reason,
 			Message:         pathDec.Message,
 			Violations:      pathDec.Violations,
@@ -653,7 +654,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 		return deliverable.GateResult{
 			Passed:        false,
 			NeedsHuman:    true,
-			GateName:      WorkClassArchBoundary,
+			GateName:      workclass.PresetArchBoundary,
 			VerdictReason: pathDec.Message,
 			Evidence:      evidence,
 		}, esc
@@ -793,8 +794,8 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 			if maxRework > 0 && ws.Attempt >= maxRework {
 				evidence["rework_exhausted"] = "true"
 				evidence["rework_max_attempts"] = strconv.Itoa(maxRework)
-				if wc.Escalation.OnFailure == EscalationHumanReview {
-					evidence["escalation_action"] = string(EscalationHumanReview)
+				if wc.Escalation.OnFailure == workclass.EscalationHumanReview {
+					evidence["escalation_action"] = string(workclass.EscalationHumanReview)
 					return deliverable.GateResult{
 						Passed:        false,
 						NeedsHuman:    true,
@@ -819,7 +820,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	}
 
 	// 4. Explicit human-review gate when required.
-	if (spec.ReviewMode == "human" || wc.Gates.Ship == GateHumanApproval) && !ev.HumanApproved {
+	if (spec.ReviewMode == "human" || wc.Gates.Ship == workclass.GateHumanApproval) && !ev.HumanApproved {
 		return deliverable.GateResult{
 			Passed:        false,
 			NeedsHuman:    true,
@@ -940,8 +941,8 @@ func (a *Adapter) shipDeliverableDefault(ctx context.Context, spec StorySpec, sp
 	return res, nil
 }
 
-func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, wc WorkClass, space deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
-	if len(wc.Scope.Repos) > 0 && !repoAllowed(spec.Repository, wc.Scope.Repos) {
+func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, wc workclass.WorkClass, space deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+	if len(wc.Scope.Repos) > 0 && !workclass.RepoAllowed(spec.Repository, wc.Scope.Repos) {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos",
 			deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
 	}
@@ -957,16 +958,16 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	}
 
 	// Refuse deny / report_only before mutating SCM.
-	if wc.Gates.Ship == GateDeny {
+	if wc.Gates.Ship == workclass.GateDeny {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: workclass %q ship gate is set to deny", deliverable.ErrNotAuthorized, wc.ID)
 	}
-	if wc.Gates.Ship == GateReportOnly {
+	if wc.Gates.Ship == workclass.GateReportOnly {
 		return deliverable.ShipResult{
 			Shipped:   false,
 			CommitSHA: headSHA,
 			Metadata: map[string]string{
 				"work_class": wc.ID,
-				"ship_gate":  string(GateReportOnly),
+				"ship_gate":  string(workclass.GateReportOnly),
 				"merged":     "false",
 			},
 		}, nil
@@ -975,12 +976,12 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	// Re-verify authenticated RBAC approval attestation before mutating the
 	// target repository.
 	var signedApproved, archApproved bool
-	if wc.Gates.PreExecute == GateSignedApproval || wc.Gates.Ship == GateSignedApproval || wc.ID == WorkClassArchBoundary {
+	if wc.Gates.PreExecute == workclass.GateSignedApproval || wc.Gates.Ship == workclass.GateSignedApproval || wc.ID == workclass.PresetArchBoundary {
 		if _, err := a.requireApproved(spec); err != nil {
 			return deliverable.ShipResult{}, err
 		}
 		signedApproved = true
-		if wc.ID == WorkClassArchBoundary {
+		if wc.ID == workclass.PresetArchBoundary {
 			archApproved = true
 		}
 	} else if spec.Approval != nil {
@@ -1032,11 +1033,11 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 		res.Shipped = false
 		res.Metadata["protected_paths_checked"] = "false"
 		res.Metadata["protected_paths_clean"] = "false"
-		res.Metadata["escalated_workclass"] = WorkClassArchBoundary
+		res.Metadata["escalated_workclass"] = workclass.PresetArchBoundary
 		res.Metadata["policy_reason"] = string(ReasonDiffInspectionError)
 		return res, &ArchBoundaryEscalationError{
 			WorkClassID:     wc.ID,
-			TargetWorkClass: WorkClassArchBoundary,
+			TargetWorkClass: workclass.PresetArchBoundary,
 			Reason:          ReasonDiffInspectionError,
 			Message:         fmt.Sprintf("PR diff inspection failed before merge: %v", diffErr),
 			Cause:           diffErr,
@@ -1046,17 +1047,17 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 		res.Shipped = false
 		res.Metadata["protected_paths_checked"] = "false"
 		res.Metadata["protected_paths_clean"] = "false"
-		res.Metadata["escalated_workclass"] = WorkClassArchBoundary
+		res.Metadata["escalated_workclass"] = workclass.PresetArchBoundary
 		res.Metadata["policy_reason"] = string(ReasonDiffInspectionError)
 		return res, &ArchBoundaryEscalationError{
 			WorkClassID:     wc.ID,
-			TargetWorkClass: WorkClassArchBoundary,
+			TargetWorkClass: workclass.PresetArchBoundary,
 			Reason:          ReasonDiffInspectionError,
 			Message:         fmt.Sprintf("PR diff head %s does not match verified head %s", diff.HeadSHA, headSHA),
 		}
 	}
 
-	pathDec := a.policyEvaluator().CheckPaths(wc, PathCheckRequest{
+	pathDec := a.policyEvaluator().CheckPaths(wc, workclass.PathCheckRequest{
 		Repo:                       spec.Repository,
 		Entries:                    diff.Files,
 		ArchBoundarySignedApproval: archApproved,
@@ -1066,14 +1067,14 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	if !pathDec.Allowed {
 		res.Shipped = false
 		res.Metadata["protected_paths_clean"] = "false"
-		res.Metadata["escalated_workclass"] = WorkClassArchBoundary
+		res.Metadata["escalated_workclass"] = workclass.PresetArchBoundary
 		res.Metadata["policy_reason"] = string(pathDec.Reason)
 		if len(pathDec.Violations) > 0 {
 			res.Metadata["protected_path_violations"] = marshalCompactJSON(pathDec.Violations)
 		}
 		return res, &ArchBoundaryEscalationError{
 			WorkClassID:     wc.ID,
-			TargetWorkClass: WorkClassArchBoundary,
+			TargetWorkClass: workclass.PresetArchBoundary,
 			Reason:          pathDec.Reason,
 			Message:         pathDec.Message,
 			Violations:      pathDec.Violations,
@@ -1084,14 +1085,14 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 	verificationPassed := verifyShipProofEvidence(spec, wc, headSHA, gate.Evidence)
 
 	switch wc.Gates.Ship {
-	case GateAutoMergeMain, GateAutoMerge:
-		if wc.Gates.Ship == GateAutoMergeMain && spec.BaseBranch != "main" {
+	case workclass.GateAutoMergeMain, workclass.GateAutoMerge:
+		if wc.Gates.Ship == workclass.GateAutoMergeMain && spec.BaseBranch != "main" {
 			res.Shipped = false
 			return res, fmt.Errorf("%w: workclass %q ship gate %q only permits merging to main (got %q)",
 				deliverable.ErrGateFailed, wc.ID, wc.Gates.Ship, spec.BaseBranch)
 		}
-		shipDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
-			Phase:                      GatePhaseShip,
+		shipDec := a.policyEvaluator().CheckGate(wc, workclass.GateRequest{
+			Phase:                      workclass.GatePhaseShip,
 			ShipAction:                 wc.Gates.Ship,
 			VerificationPassed:         verificationPassed,
 			TouchesProtectedPaths:      false,
@@ -1130,21 +1131,21 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 		})
 		return res, nil
 
-	case GatePRReview:
+	case workclass.GatePRReview:
 		// Open/update PR for review; never auto-merge.
 		return res, nil
 
-	case GateHumanApproval:
+	case workclass.GateHumanApproval:
 		if gate.Evidence["human_approved"] != "true" && !spec.HumanApproved {
 			res.Shipped = false
 			return res, fmt.Errorf("%w: workclass %q ship gate requires human approval", deliverable.ErrHumanWait, wc.ID)
 		}
 		return res, nil
 
-	case GateSignedApproval:
-		shipDec := a.policyEvaluator().CheckGate(wc, GateCheckRequest{
-			Phase:                      GatePhaseShip,
-			ShipAction:                 GateSignedApproval,
+	case workclass.GateSignedApproval:
+		shipDec := a.policyEvaluator().CheckGate(wc, workclass.GateRequest{
+			Phase:                      workclass.GatePhaseShip,
+			ShipAction:                 workclass.GateSignedApproval,
 			VerificationPassed:         verificationPassed,
 			SignedApproved:             signedApproved,
 			ArchBoundarySignedApproval: archApproved,
@@ -1182,8 +1183,8 @@ func (a *Adapter) resolveRemoteDir(spec StorySpec, space deliverable.Workspace) 
 	return spec, nil
 }
 
-func hasArchBoundaryApproval(wc WorkClass, spec StorySpec) bool {
-	return wc.ID == WorkClassArchBoundary && spec.Approval != nil && spec.Approval.IsApproved()
+func hasArchBoundaryApproval(wc workclass.WorkClass, spec StorySpec) bool {
+	return wc.ID == workclass.PresetArchBoundary && spec.Approval != nil && spec.Approval.IsApproved()
 }
 
 func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {
@@ -1260,7 +1261,7 @@ func devVMProofPassed(ev GateEvidence) bool {
 	return false
 }
 
-func verifyShipProofEvidence(spec StorySpec, wc WorkClass, headSHA string, evidence map[string]string) bool {
+func verifyShipProofEvidence(spec StorySpec, wc workclass.WorkClass, headSHA string, evidence map[string]string) bool {
 	if evidence["verification_bar_passed"] != "true" {
 		return false
 	}

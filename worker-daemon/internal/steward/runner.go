@@ -1,7 +1,6 @@
 package steward
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -18,6 +17,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -109,87 +109,6 @@ type WorkflowsFileConfig struct {
 	Workflows            map[string]WorkflowToggle    `json:"workflows,omitempty"`
 	ControlPlaneTLS      config.TLS                   `json:"tls,omitempty"`
 	ControlPlaneIdentity string                       `json:"identity_header,omitempty"`
-}
-
-// WorkClassesOverlay represents the subset of workclasses.json consumed by
-// steward-worker to enforce protected_paths and planning_store metadata.
-type WorkClassesOverlay struct {
-	Version        string                     `json:"version,omitempty"`
-	Node           string                     `json:"node,omitempty"`
-	ProtectedPaths []string                   `json:"protected_paths,omitempty"`
-	PlanningStore  *WorkClassPlanningStore    `json:"planning_store,omitempty"`
-	WorkClasses    map[string]WorkClassPolicy `json:"workclasses,omitempty"`
-}
-
-// WorkClassPlanningStore carries optional planning_store metadata from workclasses.json.
-type WorkClassPlanningStore struct {
-	Repo      string `json:"repo,omitempty"`
-	Branch    string `json:"branch,omitempty"`
-	SpecsPath string `json:"specs_path,omitempty"`
-}
-
-// WorkClassPolicy carries one WorkClass entry from workclasses.json.
-type WorkClassPolicy struct {
-	ID          string              `json:"id,omitempty"`
-	Description string              `json:"description,omitempty"`
-	Scope       WorkClassScopeEntry `json:"scope,omitempty"`
-}
-
-// WorkClassScopeEntry holds path restrictions from workclasses.json.
-type WorkClassScopeEntry struct {
-	Repos             []string `json:"repos,omitempty"`
-	ProtectedPaths    []string `json:"protected_paths,omitempty"`
-	AddProtectedPaths []string `json:"add_protected_paths,omitempty"`
-}
-
-// AllProtectedPaths returns the deduplicated union of top-level and
-// per-workclass protected_paths globs declared in w.
-func (w *WorkClassesOverlay) AllProtectedPaths() []string {
-	if w == nil {
-		return nil
-	}
-	var out []string
-	out = append(out, w.ProtectedPaths...)
-	for _, wc := range w.WorkClasses {
-		out = append(out, wc.Scope.ProtectedPaths...)
-		out = append(out, wc.Scope.AddProtectedPaths...)
-	}
-	seen := make(map[string]struct{}, len(out))
-	dedup := make([]string, 0, len(out))
-	for _, p := range out {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
-			continue
-		}
-		if _, dup := seen[trimmed]; dup {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		dedup = append(dedup, trimmed)
-	}
-	slices.Sort(dedup)
-	return dedup
-}
-
-// ParseWorkClassesJSON parses a workclasses.json overlay document.
-func ParseWorkClassesJSON(raw []byte) (*WorkClassesOverlay, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, errors.New("steward: workclasses.json is empty")
-	}
-	var ov WorkClassesOverlay
-	if err := json.Unmarshal(raw, &ov); err != nil {
-		return nil, fmt.Errorf("steward: parse workclasses.json: %w", err)
-	}
-	return &ov, nil
-}
-
-// LoadWorkClassesFile loads and parses workclasses.json from disk.
-func LoadWorkClassesFile(filePath string) (*WorkClassesOverlay, error) {
-	raw, err := os.ReadFile(filePath) // #nosec G304 -- operator CLI flag specifies workclasses.json path
-	if err != nil {
-		return nil, fmt.Errorf("steward: read workclasses.json: %w", err)
-	}
-	return ParseWorkClassesJSON(raw)
 }
 
 // ParseWorkflowsYAML parses a steward-workflows.yaml document using the Go
@@ -359,7 +278,7 @@ func LoadWorkflowsYAMLFile(filePath string) (WorkflowsFileConfig, error) {
 type RunnerConfig struct {
 	Workflows      WorkflowsFileConfig
 	ReleaseSteward *releasesteward.Config
-	WorkClasses    *WorkClassesOverlay
+	WorkClasses    *workclass.Catalog
 	// ForceDryRun overrides all workflows to dry_run: true when set.
 	ForceDryRun bool
 }
@@ -387,11 +306,11 @@ func LoadRunnerConfigFiles(workflowsPath, releaseStewardPath, workClassesPath st
 	}
 
 	wcPath := resolvePath(workClassesPath, wfCfg.WorkClassesFile)
-	var wc *WorkClassesOverlay
+	var wc *workclass.Catalog
 	if wcPath != "" {
-		wc, err = LoadWorkClassesFile(wcPath)
+		wc, err = workclass.LoadOverlay(wcPath)
 		if err != nil {
-			return RunnerConfig{}, err
+			return RunnerConfig{}, fmt.Errorf("steward: load workclasses.json: %w", err)
 		}
 	}
 
@@ -756,13 +675,14 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	// Shared planning store + readers for spec-steward and planner-steward.
 	store := deps.PlanningStore
 	writer := deps.PlanningWriter
+	wcPlanningStore := cfg.WorkClasses.PlanningStore()
 	openSpecDir := wfCfg.PlanningStore.OpenSpecDir
-	if openSpecDir == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
-		openSpecDir = cfg.WorkClasses.PlanningStore.SpecsPath
+	if openSpecDir == "" && wcPlanningStore != nil {
+		openSpecDir = wcPlanningStore.SpecsPath
 	}
 	baseBranch := wfCfg.PlanningStore.BaseBranch
-	if baseBranch == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
-		baseBranch = cfg.WorkClasses.PlanningStore.Branch
+	if baseBranch == "" && wcPlanningStore != nil {
+		baseBranch = wcPlanningStore.Branch
 	}
 	if (specEnabled || plannerEnabled) && store == nil {
 		if strings.TrimSpace(wfCfg.PlanningStore.URL) != "" {
@@ -812,8 +732,8 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	if specEnabled {
 		specDryRun := workflowDryRun(WorkflowSpecSteward)
 		planRepo := wfCfg.PlanningStore.Repo
-		if planRepo == "" && cfg.WorkClasses != nil && cfg.WorkClasses.PlanningStore != nil {
-			planRepo = cfg.WorkClasses.PlanningStore.Repo
+		if planRepo == "" && wcPlanningStore != nil {
+			planRepo = wcPlanningStore.Repo
 		}
 		specSt = &SpecSteward{
 			Config: SpecStewardConfig{

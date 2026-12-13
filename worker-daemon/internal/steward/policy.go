@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -258,35 +259,30 @@ func cleanSlashPath(p string) string {
 	return path.Clean(s)
 }
 
+var planningStoreImmutableGlobs = append(
+	workclass.MandatoryProtectedPaths(),
+	".git/**",
+	"**/.git/**",
+	"decisions/**",
+	"**/decision.json",
+)
+
 // ValidateMutablePlanningPath enforces the hard immutability invariant of the
-// planning_store: steward workflows may never create, modify, rename, or delete
-// openspec/decisions/, decisions/, keys.yaml, decision.json, allowed_signers,
-// .git/, absolute paths, or parent-traversal paths.
+// planning_store via pkg/workclass: steward workflows may never create, modify,
+// rename, or delete openspec/decisions/, decisions/, keys.yaml, decision.json,
+// allowed_signers, .git/, mandatory workclass/security boundaries, absolute
+// paths, or parent-traversal paths.
 func ValidateMutablePlanningPath(relPath string) error {
 	raw := strings.TrimSpace(relPath)
 	if raw == "" {
 		return fmt.Errorf("%w: empty path", ErrProtectedPathMutation)
 	}
-	slashed := strings.ReplaceAll(raw, "\\", "/")
-	if strings.HasPrefix(slashed, "/") || (len(slashed) >= 2 && slashed[1] == ':') {
-		return fmt.Errorf("%w: absolute path %q is forbidden", ErrProtectedPathMutation, relPath)
+	pat, _, matched, err := workclass.MatchAnyProtectedPath(planningStoreImmutableGlobs, raw)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrProtectedPathMutation, err)
 	}
-	cleaned := path.Clean(slashed)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return fmt.Errorf("%w: path traversal %q is forbidden", ErrProtectedPathMutation, relPath)
-	}
-	lower := strings.ToLower(cleaned)
-	segments := strings.Split(lower, "/")
-	for i, seg := range segments {
-		if seg == ".git" {
-			return fmt.Errorf("%w: %q targets .git metadata", ErrProtectedPathMutation, relPath)
-		}
-		if seg == "keys.yaml" || seg == "keys.yml" || seg == "allowed_signers" || seg == "decision.json" {
-			return fmt.Errorf("%w: %q targets protected trust/decision file %q", ErrProtectedPathMutation, relPath, seg)
-		}
-		if seg == "decisions" && (i == 0 || segments[i-1] == "openspec") {
-			return fmt.Errorf("%w: %q targets protected decisions directory", ErrProtectedPathMutation, relPath)
-		}
+	if matched {
+		return fmt.Errorf("%w: %q matches protected pattern %q", ErrProtectedPathMutation, relPath, pat)
 	}
 	return nil
 }
