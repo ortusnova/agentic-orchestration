@@ -197,7 +197,7 @@ func (c *HTTPHatchetTrigger) postJSON(ctx context.Context, endpoint string, payl
 	if err != nil {
 		return nil, fmt.Errorf("marshal hatchet request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw)) // #nosec G704 -- operator-configured Hatchet base URL and validated tenant
 	if err != nil {
 		return nil, fmt.Errorf("build hatchet request: %w", err)
 	}
@@ -205,7 +205,7 @@ func (c *HTTPHatchetTrigger) postJSON(ctx context.Context, endpoint string, payl
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.client.Do(req) // #nosec G704 -- operator-configured Hatchet base URL and validated tenant
 	if err != nil {
 		return nil, errors.New(scrubSecrets(fmt.Sprintf("hatchet request failed: %v", err), c.token, attemptToken))
 	}
