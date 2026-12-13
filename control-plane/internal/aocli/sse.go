@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// ErrStopStream can be returned by a ParseSSE callback to cleanly halt
+// streaming without surfacing an error.
+var ErrStopStream = errors.New("stop stream")
+
 // SSEEvent represents one parsed Server-Sent Event frame.
 type SSEEvent struct {
 	Event string `json:"event"`

@@ -634,6 +634,9 @@ func (c *ControlPlaneClient) streamSSE(
 	}
 
 	if err := ParseSSE(resp.Body, handle); err != nil {
+		if errors.Is(err, ErrStopStream) {
+			return nil
+		}
 		if errors.Is(err, context.Canceled) {
 			return err
 		}
