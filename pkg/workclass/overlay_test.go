@@ -41,10 +41,14 @@ func TestParseOverlayValidMergeAndCustomWorkClass(t *testing.T) {
 					"add_protected_paths": ["db/migrations/**"]
 				},
 				"gates": {
-					"ship": "pr_review"
+					"ship": "auto_merge_main"
 				},
 				"verification_bar": {
+					"require_adversarial_review": true,
+					"adversarial_review_alias": "strict-reviewer",
 					"require_live_proof": true,
+					"require_dev_vm_proof": true,
+					"max_rework_attempts": 2,
 					"required_checks": ["unit-tests", "security-scan"]
 				},
 				"budget": {
@@ -115,8 +119,14 @@ func TestParseOverlayValidMergeAndCustomWorkClass(t *testing.T) {
 	if !ok {
 		t.Fatal("missing autonomous-feature")
 	}
-	if af.Gates.PreExecute != GateSignedApproval || af.Gates.Ship != GatePRReview {
-		t.Fatalf("autonomous-feature gates = %+v, want pre_execute=signed_approval ship=pr_review", af.Gates)
+	if af.Gates.PreExecute != GateSignedApproval || af.Gates.Ship != GateAutoMergeMain {
+		t.Fatalf("autonomous-feature gates = %+v, want pre_execute=signed_approval ship=auto_merge_main", af.Gates)
+	}
+	if !af.RequiresAdversarialReview() || !af.RequiresDevVMProof() || af.AdversarialReviewModelAlias() != "strict-reviewer" {
+		t.Fatalf("autonomous-feature review/proof helpers failed: %+v", af.VerificationBar)
+	}
+	if af.VerificationBar.MaxReworkAttempts != 2 {
+		t.Fatalf("MaxReworkAttempts = %d, want 2", af.VerificationBar.MaxReworkAttempts)
 	}
 	if af.Budget.MaxUSD != 20.5 || af.Budget.MaxWallClock.Duration() != 45*time.Minute || af.Budget.Concurrency != 4 {
 		t.Fatalf("autonomous-feature budget = %+v", af.Budget)
@@ -133,6 +143,14 @@ func TestParseOverlayValidMergeAndCustomWorkClass(t *testing.T) {
 	for _, wantPath := range append(MandatoryProtectedPaths(), "db/migrations/**", "deploy/prod/**") {
 		if !slices.Contains(af.Scope.ProtectedPaths, wantPath) {
 			t.Errorf("autonomous-feature missing protected_paths entry %q", wantPath)
+		}
+	}
+
+	// Check AllProtectedPaths includes global, per-workclass, and mandatory patterns.
+	allProtected := cat.AllProtectedPaths()
+	for _, wantPath := range []string{"db/migrations/**", "deploy/prod/**", "pkg/workclass/**", "pkg/openspec/**", ".ael/**", ".ael/ael.lock", "control-plane/cmd/ao-control/**"} {
+		if !slices.Contains(allProtected, wantPath) {
+			t.Errorf("AllProtectedPaths missing %q", wantPath)
 		}
 	}
 
@@ -157,6 +175,61 @@ func TestParseOverlayValidMergeAndCustomWorkClass(t *testing.T) {
 	}
 	if !slices.Contains(triage.Scope.ProtectedPaths, "deploy/prod/**") {
 		t.Errorf("ops-triage missing global protected_paths entry deploy/prod/**")
+	}
+}
+
+func TestParseOverlayProtectedPathsUnionSemantics(t *testing.T) {
+	// Overlays setting scope.protected_paths directly do not need to repeat
+	// mandatoryProtectedPaths verbatim; the loader automatically unions
+	// MandatoryProtectedPaths() fail-closed so boundaries can never be dropped.
+	raw := []byte(`{
+		"workclasses": {
+			"autonomous-feature": {
+				"scope": {
+					"protected_paths": ["custom/locked/**"]
+				}
+			},
+			"ops-repair": {
+				"scope": {
+					"protected_paths": []
+				}
+			}
+		}
+	}`)
+	cat, err := ParseOverlay(raw)
+	if err != nil {
+		t.Fatalf("ParseOverlay union overlay failed: %v", err)
+	}
+	ev := NewPolicyEvaluator(cat)
+
+	for _, id := range []string{PresetAutonomousFeature, PresetOpsRepair} {
+		for _, p := range []string{
+			"pkg/workclass/schema.go",
+			"pkg/openspec/validate.go",
+			".ael/system.k",
+			".ael/ael.lock",
+			"control-plane/cmd/ao-control/main.go",
+			"k8s/dev/NetworkPolicy.yaml",
+			"BOUNDARIES.md",
+			"deploy/environments/metal.yml",
+		} {
+			d := ev.CheckPaths(PathCheckRequest{
+				WorkClassID: id,
+				Entries:     []DiffEntry{{Operation: DiffModify, Path: p}},
+			})
+			if d.Allowed || d.Reason != ReasonProtectedPath {
+				t.Errorf("workclass %q path %q: got %+v, want denied/%s", id, p, d, ReasonProtectedPath)
+			}
+		}
+	}
+
+	// And the custom pattern added on autonomous-feature is also enforced.
+	dCustom := ev.CheckPaths(PathCheckRequest{
+		WorkClassID: PresetAutonomousFeature,
+		Entries:     []DiffEntry{{Operation: DiffModify, Path: "custom/locked/secret.txt"}},
+	})
+	if dCustom.Allowed || dCustom.Reason != ReasonProtectedPath {
+		t.Fatalf("custom/locked/secret.txt = %+v, want denied/%s", dCustom, ReasonProtectedPath)
 	}
 }
 
@@ -195,6 +268,11 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 		{
 			name:    "ship_only_gate_in_pre_execute",
 			json:    `{"workclasses":{"ops-triage":{"gates":{"pre_execute":"auto_merge"}}}}`,
+			wantErr: "unknown pre_execute gate",
+		},
+		{
+			name:    "ship_only_auto_merge_main_in_pre_execute",
+			json:    `{"workclasses":{"ops-triage":{"gates":{"pre_execute":"auto_merge_main"}}}}`,
 			wantErr: "unknown pre_execute gate",
 		},
 		{
@@ -263,6 +341,21 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 			wantErr: "must use '/' separators",
 		},
 		{
+			name:    "invalid_scope_protected_paths_backslash",
+			json:    `{"workclasses":{"ops-triage":{"scope":{"protected_paths":["deploy\\prod\\**"]}}}}`,
+			wantErr: "must use '/' separators",
+		},
+		{
+			name:    "negative_max_rework_attempts",
+			json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"max_rework_attempts":-1}}}}`,
+			wantErr: "max_rework_attempts must be >= 0",
+		},
+		{
+			name:    "invalid_adversarial_review_alias",
+			json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"adversarial_review_alias":" bad "}}}}`,
+			wantErr: "invalid verification_bar.adversarial_review_alias",
+		},
+		{
 			name:    "zero_max_usd",
 			json:    `{"workclasses":{"ops-triage":{"budget":{"max_usd":0}}}}`,
 			wantErr: "budget.max_usd must be finite and > 0",
@@ -308,14 +401,9 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 			wantErr: "hard invariant violation: cannot remove mandatory protected_paths",
 		},
 		{
-			name:    "replace_protected_paths_dropping_mandatory",
-			json:    `{"workclasses":{"autonomous-feature":{"scope":{"protected_paths":["docs/**"]}}}}`,
-			wantErr: "hard invariant violation: mandatory protected_paths pattern",
-		},
-		{
-			name:    "replace_protected_paths_with_empty_slice",
-			json:    `{"workclasses":{"autonomous-feature":{"scope":{"protected_paths":[]}}}}`,
-			wantErr: "hard invariant violation: mandatory protected_paths pattern",
+			name:    "remove_mandatory_protected_path_case_insensitive",
+			json:    `{"workclasses":{"autonomous-feature":{"scope":{"remove_protected_paths":[".AEL/**"]}}}}`,
+			wantErr: "hard invariant violation: cannot remove mandatory protected_paths",
 		},
 		{
 			name:    "weaken_arch_boundary_pre_execute_gate",
@@ -325,6 +413,11 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 		{
 			name:    "weaken_arch_boundary_ship_gate",
 			json:    `{"workclasses":{"arch-boundary":{"gates":{"ship":"auto_merge"}}}}`,
+			wantErr: "hard invariant violation: ship gate",
+		},
+		{
+			name:    "weaken_arch_boundary_ship_gate_auto_merge_main",
+			json:    `{"workclasses":{"arch-boundary":{"gates":{"ship":"auto_merge_main"}}}}`,
 			wantErr: "hard invariant violation: ship gate",
 		},
 		{
@@ -401,11 +494,6 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 			name:    "custom_workclass_missing_required_budget",
 			json:    `{"workclasses":{"custom-one":{"deliverable_adapter":"ops","triggers":["manual"],"lifecycle":["prepare_workspace"],"gates":{"pre_execute":"auto","ship":"report_only"},"escalation":{"on_failure":"halt","on_budget_exceed":"halt","on_policy_denial":"halt"}}}}`,
 			wantErr: "budget.max_usd must be finite and > 0",
-		},
-		{
-			name:    "custom_workclass_explicit_empty_protected_paths",
-			json:    `{"workclasses":{"custom-two":{"deliverable_adapter":"ops","triggers":["manual"],"lifecycle":["prepare_workspace"],"gates":{"pre_execute":"auto","ship":"report_only"},"scope":{"protected_paths":[]},"budget":{"max_usd":1,"max_wall_clock":"5m","max_retries":1,"max_open_prs":1,"max_spawn_depth":1,"concurrency":1},"escalation":{"on_failure":"halt","on_budget_exceed":"halt","on_policy_denial":"halt"}}}}`,
-			wantErr: "hard invariant violation: mandatory protected_paths pattern",
 		},
 	}
 

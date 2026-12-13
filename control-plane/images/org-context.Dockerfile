@@ -22,7 +22,8 @@ RUN uv build --wheel --python 3.12 \
 FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
-COPY control-plane/go.mod control-plane/
+COPY pkg/ pkg/
+COPY control-plane/go.mod control-plane/go.sum* control-plane/
 RUN cd control-plane && ([ -x /staged/cp-probe ] || go mod download)
 COPY control-plane/ control-plane/
 RUN mkdir -p /out && if [ -x /staged/cp-probe ]; then \

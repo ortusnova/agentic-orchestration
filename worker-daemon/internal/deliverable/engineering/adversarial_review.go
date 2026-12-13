@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 // DefaultAdversarialReviewModel is the logical model alias targeted on the
@@ -48,20 +50,20 @@ type ReviewFinding struct {
 // AdversarialReviewRequest carries the PR diff, acceptance criteria, and
 // verification output submitted to an independent cross-model review session.
 type AdversarialReviewRequest struct {
-	WorkstreamID       string      `json:"workstream_id"`
-	RunID              string      `json:"run_id"`
-	Attempt            int         `json:"attempt"`
-	WorkClassID        string      `json:"work_class_id"`
-	StoryID            string      `json:"story_id"`
-	Repository         string      `json:"repository"`
-	Branch             string      `json:"branch"`
-	BaseBranch         string      `json:"base_branch"`
-	HeadSHA            string      `json:"head_sha"`
-	ModelAlias         string      `json:"model_alias"`
-	AcceptanceCriteria string      `json:"acceptance_criteria,omitempty"`
-	DiffPatch          string      `json:"diff_patch,omitempty"`
-	ChangedFiles       []DiffEntry `json:"changed_files,omitempty"`
-	VerificationOutput string      `json:"verification_output,omitempty"`
+	WorkstreamID       string                `json:"workstream_id"`
+	RunID              string                `json:"run_id"`
+	Attempt            int                   `json:"attempt"`
+	WorkClassID        string                `json:"work_class_id"`
+	StoryID            string                `json:"story_id"`
+	Repository         string                `json:"repository"`
+	Branch             string                `json:"branch"`
+	BaseBranch         string                `json:"base_branch"`
+	HeadSHA            string                `json:"head_sha"`
+	ModelAlias         string                `json:"model_alias"`
+	AcceptanceCriteria string                `json:"acceptance_criteria,omitempty"`
+	DiffPatch          string                `json:"diff_patch,omitempty"`
+	ChangedFiles       []workclass.DiffEntry `json:"changed_files,omitempty"`
+	VerificationOutput string                `json:"verification_output,omitempty"`
 }
 
 // AdversarialReviewResult is the structured pass/fail verdict returned by an
@@ -276,12 +278,12 @@ func (g *GatewayAdversarialReviewer) buildUserPrompt(req AdversarialReviewReques
 	if len(req.ChangedFiles) > 0 {
 		b.WriteString("\n## Changed Files\n")
 		for _, f := range req.ChangedFiles {
-			if f.Operation == DiffRename || f.Operation == DiffCopy {
+			if f.Operation == workclass.DiffRename || f.Operation == workclass.DiffCopy {
 				fmt.Fprintf(&b, "- [%s] %s -> %s\n", f.Operation, f.OldPath, f.NewPath)
 			} else {
 				op := f.Operation
 				if op == "" {
-					op = DiffModify
+					op = workclass.DiffModify
 				}
 				fmt.Fprintf(&b, "- [%s] %s\n", op, firstNonEmpty(f.Path, f.NewPath, f.OldPath))
 			}

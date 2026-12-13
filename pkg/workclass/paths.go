@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -95,9 +96,10 @@ func ValidateGlob(pattern string) error {
 	return nil
 }
 
-// MatchGlob reports whether rawPath matches pattern. Both pattern and rawPath
-// are validated/canonicalized first; any malformed pattern or path fails closed
-// with an error. Matching runs in deterministic O(P*N) time without regexes.
+// MatchGlob reports whether rawPath matches pattern (case-insensitively). Both
+// pattern and rawPath are validated/canonicalized first; any malformed pattern
+// or path fails closed with an error. Matching runs in deterministic O(P*N)
+// time without regexes.
 func MatchGlob(pattern, rawPath string) (bool, error) {
 	if err := ValidateGlob(pattern); err != nil {
 		return false, err
@@ -109,9 +111,76 @@ func MatchGlob(pattern, rawPath string) (bool, error) {
 	return matchCanonicalGlob(pattern, clean), nil
 }
 
+// MatchAnyProtectedPath canonicalizes rawPath and matches it case-insensitively
+// against patterns. Any invalid path or malformed glob fails closed.
+func MatchAnyProtectedPath(patterns []string, rawPath string) (pattern, canonicalPath string, matched bool, err error) {
+	clean, cerr := CanonicalizePath(rawPath)
+	if cerr != nil {
+		return "", "", false, cerr
+	}
+	for _, pat := range patterns {
+		if verr := ValidateGlob(pat); verr != nil {
+			return pat, clean, true, fmt.Errorf("invalid protected_paths glob %q: %w", pat, verr)
+		}
+		if matchCanonicalGlob(pat, clean) {
+			return pat, clean, true, nil
+		}
+	}
+	return "", clean, false, nil
+}
+
+// CheckSecurityBoundaries checks paths fail-closed against
+// MandatorySecurityBoundaryPaths (case-insensitively). It returns sorted,
+// deduplicated blocked paths and matched boundary rules. Any invalid or
+// traversal path is also blocked.
+func CheckSecurityBoundaries(paths []string) (blocked, rules []string) {
+	boundaries := MandatorySecurityBoundaryPaths()
+	for _, raw := range paths {
+		clean, err := CanonicalizePath(raw)
+		if err != nil {
+			blocked = append(blocked, raw)
+			rules = append(rules, "security_boundary:invalid_path:"+err.Error())
+			continue
+		}
+		for _, rule := range boundaries {
+			if ValidateGlob(rule) != nil {
+				blocked = append(blocked, clean)
+				rules = append(rules, "security_boundary:invalid_rule:"+rule)
+				break
+			}
+			if matchCanonicalGlob(rule, clean) {
+				blocked = append(blocked, clean)
+				rules = append(rules, "security_boundary:"+rule)
+				break
+			}
+		}
+	}
+	return uniqueSortedStrings(blocked), uniqueSortedStrings(rules)
+}
+
+// RepoAllowed reports whether repo matches any allowed repository binding in
+// allowed (supporting "*" as a wildcard).
+func RepoAllowed(repo string, allowed []string) bool {
+	for _, a := range allowed {
+		if a == "*" || a == repo {
+			return true
+		}
+	}
+	return false
+}
+
 // matchCanonicalGlob matches an already-validated glob pattern against an
-// already-canonicalized relative path in O(len(patSegs) * len(pathSegs)) time.
+// already-canonicalized relative path case-insensitively in
+// O(len(patSegs) * len(pathSegs)) time so mixed-case security files (such as
+// NetworkPolicy.yaml or BOUNDARIES.md) cannot bypass rules.
 func matchCanonicalGlob(pattern, canonicalPath string) bool {
+	if matchCanonicalGlobExact(pattern, canonicalPath) {
+		return true
+	}
+	return matchCanonicalGlobExact(strings.ToLower(pattern), strings.ToLower(canonicalPath))
+}
+
+func matchCanonicalGlobExact(pattern, canonicalPath string) bool {
 	patSegs := strings.Split(pattern, "/")
 	pathSegs := strings.Split(canonicalPath, "/")
 	pLen := len(patSegs)
@@ -143,4 +212,13 @@ func matchCanonicalGlob(pattern, canonicalPath string) bool {
 		prev, curr = curr, prev
 	}
 	return prev[nLen]
+}
+
+func uniqueSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

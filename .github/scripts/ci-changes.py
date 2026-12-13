@@ -24,6 +24,10 @@ GO_SHARED_PATHS = [
 ]
 
 JOB_SPECS: dict[str, dict[str, object]] = {
+    "pkg/workclass": {
+        "check_name": "Go (pkg/workclass)",
+        "paths": ["pkg/workclass", *GO_SHARED_PATHS],
+    },
     "acp-broker": {
         "check_name": "Go (acp-broker)",
         "paths": ["acp-broker", *GO_SHARED_PATHS],
@@ -74,6 +78,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Deploy kit",
         "paths": [
             "deploy",
+            "pkg",
             "sortie",
             "control-plane",
             "worker-daemon",
@@ -88,6 +93,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Licenses and specs",
         "paths": [
             "LICENSE",
+            "pkg/workclass/LICENSE",
             "acp-broker/LICENSE",
             "control-plane/LICENSE",
             "pkg/openspec/LICENSE",

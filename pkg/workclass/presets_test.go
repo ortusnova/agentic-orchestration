@@ -84,7 +84,7 @@ func TestPresetsIncludeMandatoryProtectedPaths(t *testing.T) {
 	}
 }
 
-func TestPresetsContainZeroDeploymentHardcoding(t *testing.T) {
+func TestPresetsAndDefaultsContainZeroDeploymentHardcoding(t *testing.T) {
 	forbiddenSubstrings := []string{
 		"ortus",
 		"ortusnova",
@@ -116,6 +116,26 @@ func TestPresetsContainZeroDeploymentHardcoding(t *testing.T) {
 		}
 	}
 
+	// Ensure default protected paths contain zero private/personal repo names.
+	for _, pat := range DefaultOpsProtectedPaths() {
+		lower := strings.ToLower(pat)
+		for _, bad := range forbiddenSubstrings {
+			if strings.Contains(lower, bad) {
+				t.Errorf("DefaultOpsProtectedPaths contains deployment-specific pattern %q (token %q)", pat, bad)
+			}
+		}
+	}
+	for _, pat := range MandatoryProtectedPaths() {
+		if err := ValidateGlob(pat); err != nil {
+			t.Errorf("MandatoryProtectedPaths contains invalid glob %q: %v", pat, err)
+		}
+	}
+	for _, pat := range DefaultOpsProtectedPaths() {
+		if err := ValidateGlob(pat); err != nil {
+			t.Errorf("DefaultOpsProtectedPaths contains invalid glob %q: %v", pat, err)
+		}
+	}
+
 	cat, err := LoadPresets()
 	if err != nil {
 		t.Fatalf("LoadPresets(): %v", err)
@@ -127,6 +147,28 @@ func TestPresetsContainZeroDeploymentHardcoding(t *testing.T) {
 		if wc.Escalation.Channel != "" {
 			t.Errorf("upstream preset %q must not hardcode escalation.channel (got %q)", wc.ID, wc.Escalation.Channel)
 		}
+	}
+}
+
+func TestHardBlockedSecurityComponentsAndGoalWorkClasses(t *testing.T) {
+	comps := HardBlockedSecurityComponents()
+	for _, want := range []string{"ao-control", "cp-egress", "nono", "auth", "rbac", "workclass"} {
+		if !slices.Contains(comps, want) {
+			t.Errorf("HardBlockedSecurityComponents() missing %q", want)
+		}
+	}
+
+	for _, preset := range BuiltinPresetIDs() {
+		if !IsValidGoalWorkClass(preset) {
+			t.Errorf("IsValidGoalWorkClass(%q) = false, want true", preset)
+		}
+	}
+	if IsValidGoalWorkClass("yolo-prod-push") {
+		t.Error("IsValidGoalWorkClass accepted unknown class")
+	}
+	auto := DefaultAutonomousGoalWorkClasses()
+	if slices.Contains(auto, PresetArchBoundary) || slices.Contains(auto, WorkClassProdMutation) {
+		t.Errorf("DefaultAutonomousGoalWorkClasses must never include arch-boundary or prod-mutation: %v", auto)
 	}
 }
 

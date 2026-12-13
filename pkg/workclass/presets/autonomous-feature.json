@@ -28,10 +28,22 @@
       "**/workclass*.json",
       "**/workclass*.yaml",
       "**/workclass*.yml",
-      "control-plane/internal/workclass/**",
+      "pkg/workclass/**",
+      "pkg/openspec/**",
+      ".ael/**",
+      ".ael/ael.lock",
+      "control-plane/internal/egress/**",
+      "control-plane/cmd/ao-control/**",
+      "control-plane/cmd/cp-egress/**",
+      "**/keys.yaml",
       ".github/workflows/**",
       ".forgejo/workflows/**",
-      "**/nono/**"
+      "**/nono/**",
+      "**/flux-system/**",
+      "flux/prod/**",
+      "**/environments/metal.yml",
+      "**/environments/metal.yaml",
+      "**/BOUNDARIES.md"
     ]
   },
   "budget": {

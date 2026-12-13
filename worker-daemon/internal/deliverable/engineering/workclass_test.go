@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -47,23 +48,23 @@ func (f *fakeAdversarialReviewer) Review(_ context.Context, req AdversarialRevie
 }
 
 type mapWorkClassResolver struct {
-	classes map[string]WorkClass
+	classes map[string]workclass.WorkClass
 }
 
-func (m mapWorkClassResolver) ResolveWorkClass(_ context.Context, id string) (WorkClass, bool, error) {
+func (m mapWorkClassResolver) ResolveWorkClass(_ context.Context, id string) (workclass.WorkClass, bool, error) {
 	wc, ok := m.classes[id]
 	return wc, ok, nil
 }
 
-func autonomousFeatureWorkClass() *WorkClass {
-	return &WorkClass{
-		ID:                 WorkClassAutonomousFeature,
-		DeliverableAdapter: Kind,
-		Gates: WorkClassGates{
-			PreExecute: GateAuto,
-			Ship:       GateAutoMergeMain,
+func autonomousFeatureWorkClass() *workclass.WorkClass {
+	return &workclass.WorkClass{
+		ID:                 workclass.PresetAutonomousFeature,
+		DeliverableAdapter: workclass.AdapterEngineering,
+		Gates: workclass.Gates{
+			PreExecute: workclass.GateAuto,
+			Ship:       workclass.GateAutoMergeMain,
 		},
-		VerificationBar: WorkClassVerificationBar{
+		VerificationBar: workclass.VerificationBar{
 			RequireTests:             true,
 			RequireLint:              true,
 			RequireCI:                true,
@@ -72,38 +73,38 @@ func autonomousFeatureWorkClass() *WorkClass {
 			RequireDevVMProof:        true,
 			RequiredChecks:           []string{"adversarial_review", "dev_proof"},
 		},
-		Scope: WorkClassScope{
+		Scope: workclass.Scope{
 			Repos:          []string{"ortusnova/agentic-orchestration"},
-			ProtectedPaths: append(MandatoryProtectedPaths(), "deploy/prod/**"),
+			ProtectedPaths: append(workclass.MandatoryProtectedPaths(), "deploy/prod/**"),
 		},
-		Escalation: WorkClassEscalation{
-			OnFailure:      EscalationHumanReview,
-			OnPolicyDenial: EscalationHumanReview,
+		Escalation: workclass.Escalation{
+			OnFailure:      workclass.EscalationHumanReview,
+			OnPolicyDenial: workclass.EscalationHumanReview,
 		},
 	}
 }
 
-func archBoundaryWorkClass() *WorkClass {
-	return &WorkClass{
-		ID:                 WorkClassArchBoundary,
-		DeliverableAdapter: Kind,
-		Gates: WorkClassGates{
-			PreExecute: GateSignedApproval,
-			Ship:       GateSignedApproval,
+func archBoundaryWorkClass() *workclass.WorkClass {
+	return &workclass.WorkClass{
+		ID:                 workclass.PresetArchBoundary,
+		DeliverableAdapter: workclass.AdapterEngineering,
+		Gates: workclass.Gates{
+			PreExecute: workclass.GateSignedApproval,
+			Ship:       workclass.GateSignedApproval,
 		},
-		VerificationBar: WorkClassVerificationBar{
+		VerificationBar: workclass.VerificationBar{
 			RequireTests:             true,
 			RequireLint:              true,
 			RequireCI:                true,
 			RequireCriteriaReview:    true,
 			RequireAdversarialReview: true,
 		},
-		Scope: WorkClassScope{
-			ProtectedPaths: MandatoryProtectedPaths(),
+		Scope: workclass.Scope{
+			ProtectedPaths: workclass.MandatoryProtectedPaths(),
 		},
-		Escalation: WorkClassEscalation{
-			OnFailure:      EscalationHumanReview,
-			OnPolicyDenial: EscalationHalt,
+		Escalation: workclass.Escalation{
+			OnFailure:      workclass.EscalationHumanReview,
+			OnPolicyDenial: workclass.EscalationHalt,
 		},
 	}
 }
@@ -185,9 +186,9 @@ func TestWorkClassAutonomousFeatureAutoMergeHappyPath(t *testing.T) {
 	diffs := &fakeDiffInspector{
 		diff: PRDiff{
 			HeadSHA: "head-auto-1",
-			Files: []DiffEntry{
-				{Operation: DiffAdd, Path: "worker-daemon/internal/deliverable/engineering/feature.go"},
-				{Operation: DiffAdd, Path: "worker-daemon/internal/deliverable/engineering/feature_test.go"},
+			Files: []workclass.DiffEntry{
+				{Operation: workclass.DiffAdd, Path: "worker-daemon/internal/deliverable/engineering/feature.go"},
+				{Operation: workclass.DiffAdd, Path: "worker-daemon/internal/deliverable/engineering/feature_test.go"},
 			},
 			Patch: "+func Feature() bool { return true }\n",
 		},
@@ -241,8 +242,8 @@ func TestWorkClassAutonomousFeatureAutoMergeHappyPath(t *testing.T) {
 		t.Fatalf("unexpected ship result: %+v", out.Ship)
 	}
 	for k, want := range map[string]string{
-		"work_class":                WorkClassAutonomousFeature,
-		"ship_gate":                 string(GateAutoMergeMain),
+		"work_class":                workclass.PresetAutonomousFeature,
+		"ship_gate":                 string(workclass.GateAutoMergeMain),
 		"target_branch":             "main",
 		"ci_status":                 "passed",
 		"adversarial_review_status": "passed",
@@ -285,19 +286,19 @@ func TestWorkClassAutonomousFeatureAutoMergeHappyPath(t *testing.T) {
 }
 
 func TestWorkClassOpsRepairAutoMergeAndResolverAndBranchGuard(t *testing.T) {
-	opsAuto := WorkClass{
-		ID:                 WorkClassOpsRepair,
-		DeliverableAdapter: Kind,
-		Gates: WorkClassGates{
-			PreExecute: GateAuto,
-			Ship:       GateAutoMergeMain,
+	opsAuto := workclass.WorkClass{
+		ID:                 workclass.PresetOpsRepair,
+		DeliverableAdapter: workclass.AdapterEngineering,
+		Gates: workclass.Gates{
+			PreExecute: workclass.GateAuto,
+			Ship:       workclass.GateAutoMergeMain,
 		},
-		VerificationBar: WorkClassVerificationBar{
+		VerificationBar: workclass.VerificationBar{
 			RequireCI:                true,
 			RequireAdversarialReview: true,
 			RequireDevVMProof:        true,
 		},
-		Scope: WorkClassScope{ProtectedPaths: MandatoryProtectedPaths()},
+		Scope: workclass.Scope{ProtectedPaths: workclass.MandatoryProtectedPaths()},
 	}
 	scm := &fakeSCM{}
 	adapter := &Adapter{
@@ -305,9 +306,9 @@ func TestWorkClassOpsRepairAutoMergeAndResolverAndBranchGuard(t *testing.T) {
 		Sessions:    &fakeSessions{out: ExecutionOutput{SessionID: "s-ops", HeadSHA: "head-ops", Branch: "fix/ops-1"}},
 		Gates:       &fakeGates{ev: greenWorkClassEvidence()},
 		SCM:         scm,
-		Diffs:       &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-ops", Files: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/internal/hostinfo/probe.go"}}}},
+		Diffs:       &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-ops", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "worker-daemon/internal/hostinfo/probe.go"}}}},
 		Reviewer:    &fakeAdversarialReviewer{res: AdversarialReviewResult{Passed: true, ModelAlias: "review", ReviewID: "rev-ops"}},
-		WorkClasses: mapWorkClassResolver{classes: map[string]WorkClass{WorkClassOpsRepair: opsAuto}},
+		WorkClasses: mapWorkClassResolver{classes: map[string]workclass.WorkClass{workclass.PresetOpsRepair: opsAuto}},
 	}
 	reg := deliverable.NewRegistry()
 	_ = reg.Register(adapter)
@@ -318,7 +319,7 @@ func TestWorkClassOpsRepairAutoMergeAndResolverAndBranchGuard(t *testing.T) {
 		RunID:        "run-ops-1",
 		Deliverable:  Kind,
 		DeployEnv:    "dev",
-		Labels:       map[string]string{"work_class": WorkClassOpsRepair},
+		Labels:       map[string]string{"work_class": workclass.PresetOpsRepair},
 		Input: mustJSON(t, StorySpec{
 			StoryID:    "ONS-902",
 			Repository: "ortusnova/agentic-orchestration",
@@ -388,7 +389,7 @@ func TestWorkClassBlockingAdversarialReviewPreventsMerge(t *testing.T) {
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-blk", HeadSHA: "head-blk", Branch: "feat/blk"}},
 			Gates:      &fakeGates{ev: greenWorkClassEvidence()},
 			SCM:        scm,
-			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-blk", Files: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/internal/deliverable/engineering/feature.go"}}}},
+			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-blk", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "worker-daemon/internal/deliverable/engineering/feature.go"}}}},
 			Reviewer:   &GatewayAdversarialReviewer{BaseURL: gateway.URL + "/v1/llm", HTTP: gateway.Client()},
 		}
 		reg := deliverable.NewRegistry()
@@ -456,7 +457,7 @@ func TestWorkClassBlockingAdversarialReviewPreventsMerge(t *testing.T) {
 	t.Run("bounded_rework_then_human_escalation", func(t *testing.T) {
 		wc := autonomousFeatureWorkClass()
 		wc.VerificationBar.MaxReworkAttempts = 2
-		wc.Escalation.OnFailure = EscalationHumanReview
+		wc.Escalation.OnFailure = workclass.EscalationHumanReview
 
 		scm := &fakeSCM{}
 		adapter := &Adapter{
@@ -464,7 +465,7 @@ func TestWorkClassBlockingAdversarialReviewPreventsMerge(t *testing.T) {
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-rw", HeadSHA: "head-rw", Branch: "feat/rw"}},
 			Gates:      &fakeGates{ev: greenWorkClassEvidence()},
 			SCM:        scm,
-			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-rw", Files: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/internal/deliverable/engineering/feature.go"}}}},
+			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-rw", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "worker-daemon/internal/deliverable/engineering/feature.go"}}}},
 			Reviewer: &fakeAdversarialReviewer{res: AdversarialReviewResult{
 				Passed:     false,
 				ModelAlias: "review",
@@ -510,7 +511,7 @@ func TestWorkClassBlockingAdversarialReviewPreventsMerge(t *testing.T) {
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-nr", HeadSHA: "head-nr", Branch: "feat/nr"}},
 			Gates:      &fakeGates{ev: greenWorkClassEvidence()},
 			SCM:        scm,
-			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-nr", Files: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/internal/deliverable/engineering/feature.go"}}}},
+			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-nr", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "worker-daemon/internal/deliverable/engineering/feature.go"}}}},
 			Reviewer:   nil,
 		}
 		reg := deliverable.NewRegistry()
@@ -541,101 +542,101 @@ func TestWorkClassBlockingAdversarialReviewPreventsMerge(t *testing.T) {
 func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 	cases := []struct {
 		name    string
-		entries []DiffEntry
+		entries []workclass.DiffEntry
 		diffErr error
-		wantRsn PolicyDenialReason
+		wantRsn workclass.DenialReason
 	}{
 		{
 			name:    "cp_egress_quota_rules",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "control-plane/internal/egress/quota.go"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/internal/egress/quota.go"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "nono_config",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "control-plane/nono/policy.json"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/nono/policy.json"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "egress_allowlist",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "control-plane/egress/allowlist.yaml"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/egress/allowlist.yaml"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "repo_sortie_egress_allowlist",
-			entries: []DiffEntry{{Operation: DiffModify, Path: ".sortie/egress.yaml"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".sortie/egress.yaml"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "repo_sortie_forge_auth",
-			entries: []DiffEntry{{Operation: DiffModify, Path: ".sortie/forge.yaml"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".sortie/forge.yaml"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "nono_rollout_script",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "deploy/nono-rollout.sh"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/nono-rollout.sh"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "workclass_policy_file",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "deploy/workclass-overlay.json"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/workclass-overlay.json"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "boundaries_md",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "BOUNDARIES.md"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "BOUNDARIES.md"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "auth_signing_config",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "config/allowed_signers"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "config/allowed_signers"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "metal_prod_flux_pin",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "clusters/prod/flux-system/gotk-sync.yaml"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "clusters/prod/flux-system/gotk-sync.yaml"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "metal_env_manifest",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "deploy/environments/metal.yml"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/environments/metal.yml"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "overlay_protected_path",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "deploy/prod/kustomization.yaml"}},
-			wantRsn: ReasonProtectedPath,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/prod/kustomization.yaml"}},
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name: "rename_bypass_protected_old_path_to_harmless_new_path",
-			entries: []DiffEntry{{
-				Operation: DiffRename,
+			entries: []workclass.DiffEntry{{
+				Operation: workclass.DiffRename,
 				OldPath:   "control-plane/internal/egress/egress.go",
 				NewPath:   "worker-daemon/internal/deliverable/engineering/renamed.go",
 			}},
-			wantRsn: ReasonProtectedPath,
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name: "rename_bypass_harmless_old_path_to_protected_new_path",
-			entries: []DiffEntry{{
-				Operation: DiffRename,
+			entries: []workclass.DiffEntry{{
+				Operation: workclass.DiffRename,
 				OldPath:   "worker-daemon/internal/deliverable/engineering/harmless.go",
 				NewPath:   "control-plane/nono/injected.json",
 			}},
-			wantRsn: ReasonProtectedPath,
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name: "copy_bypass_from_protected_path",
-			entries: []DiffEntry{{
-				Operation: DiffCopy,
+			entries: []workclass.DiffEntry{{
+				Operation: workclass.DiffCopy,
 				OldPath:   "openspec/decisions/ONS-1/decision.json",
 				NewPath:   "worker-daemon/copied.json",
 			}},
-			wantRsn: ReasonProtectedPath,
+			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "path_traversal_attempt",
-			entries: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/../../control-plane/nono/policy.json"}},
-			wantRsn: ReasonPathTraversal,
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "worker-daemon/../../control-plane/nono/policy.json"}},
+			wantRsn: workclass.ReasonPathTraversal,
 		},
 		{
 			name:    "diff_inspection_failure",
@@ -678,10 +679,10 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 			if !errors.As(err, &esc) {
 				t.Fatalf("expected *ArchBoundaryEscalationError, got %T: %v", err, err)
 			}
-			if esc.TargetWorkClass != WorkClassArchBoundary || esc.Reason != tc.wantRsn {
-				t.Fatalf("unexpected escalation: %+v (want target=%s reason=%s)", esc, WorkClassArchBoundary, tc.wantRsn)
+			if esc.TargetWorkClass != workclass.PresetArchBoundary || esc.Reason != tc.wantRsn {
+				t.Fatalf("unexpected escalation: %+v (want target=%s reason=%s)", esc, workclass.PresetArchBoundary, tc.wantRsn)
 			}
-			if !out.Gate.NeedsHuman || out.Gate.GateName != WorkClassArchBoundary {
+			if !out.Gate.NeedsHuman || out.Gate.GateName != workclass.PresetArchBoundary {
 				t.Fatalf("expected arch-boundary human gate, got %+v", out.Gate)
 			}
 			if scm.opened != 0 || scm.merged != 0 {
@@ -715,7 +716,7 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 				Passed:   true,
 				GateName: "engineering-workclass-gates",
 				Evidence: map[string]string{
-					"work_class":                WorkClassAutonomousFeature,
+					"work_class":                workclass.PresetAutonomousFeature,
 					"head_sha":                  "head-prot",
 					"ci_status":                 "passed",
 					"tests_passed":              "true",
@@ -737,10 +738,10 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 				t.Fatalf("ShipDeliverable must fail closed with ErrHumanWait, got %v", err)
 			}
 			var esc *ArchBoundaryEscalationError
-			if !errors.As(err, &esc) || esc.TargetWorkClass != WorkClassArchBoundary || esc.Reason != tc.wantRsn {
+			if !errors.As(err, &esc) || esc.TargetWorkClass != workclass.PresetArchBoundary || esc.Reason != tc.wantRsn {
 				t.Fatalf("expected *ArchBoundaryEscalationError(reason=%s), got %+v (%v)", tc.wantRsn, esc, err)
 			}
-			if shipRes.Shipped || shipRes.Metadata["merged"] != "false" || shipRes.Metadata["escalated_workclass"] != WorkClassArchBoundary {
+			if shipRes.Shipped || shipRes.Metadata["merged"] != "false" || shipRes.Metadata["escalated_workclass"] != workclass.PresetArchBoundary {
 				t.Fatalf("unexpected shipRes on fail-closed escalation: %+v", shipRes)
 			}
 			if scm.merged != 0 {
@@ -771,7 +772,7 @@ func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
 				Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-ab", HeadSHA: "head-ab"}},
 				Gates:      &fakeGates{ev: greenWorkClassEvidence()},
 				SCM:        scm,
-				Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-ab", Files: []DiffEntry{{Operation: DiffModify, Path: "control-plane/internal/egress/egress.go"}}}},
+				Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-ab", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/internal/egress/egress.go"}}}},
 				Reviewer:   &fakeAdversarialReviewer{res: AdversarialReviewResult{Passed: true, ModelAlias: "review"}},
 			}
 			reg := deliverable.NewRegistry()
@@ -815,8 +816,8 @@ func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
 
 	t.Run("refuses_weakened_arch_boundary_gates", func(t *testing.T) {
 		weak := archBoundaryWorkClass()
-		weak.Gates.PreExecute = GateAuto
-		weak.Gates.Ship = GateAutoMergeMain
+		weak.Gates.PreExecute = workclass.GateAuto
+		weak.Gates.Ship = workclass.GateAutoMergeMain
 		adapter := &Adapter{Workspaces: &fakeWorkspaces{}}
 		ws := deliverable.WorkstreamContext{
 			WorkstreamID: "ws-ab-weak", RunID: "run-ab-weak", Deliverable: Kind, DeployEnv: "prod",
@@ -837,7 +838,7 @@ func TestWorkClassArchBoundaryRefusesUnsignedExecution(t *testing.T) {
 			Sessions:   &fakeSessions{out: ExecutionOutput{SessionID: "s-ab-ok", HeadSHA: "head-ab-ok", Branch: "feat/ab-ok"}},
 			Gates:      &fakeGates{ev: greenWorkClassEvidence()},
 			SCM:        scm,
-			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-ab-ok", Files: []DiffEntry{{Operation: DiffModify, Path: "control-plane/internal/egress/egress.go"}}}},
+			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-ab-ok", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/internal/egress/egress.go"}}}},
 			Reviewer:   &fakeAdversarialReviewer{res: AdversarialReviewResult{Passed: true, ModelAlias: "review"}},
 		}
 		reg := deliverable.NewRegistry()
@@ -981,7 +982,7 @@ func TestGitHubSCMInspectPRDiffAndLocalGitRenameIntegration(t *testing.T) {
 			t.Fatalf("GitHub PR renamed protected file must escalate with ErrHumanWait, got %v", err)
 		}
 		var esc *ArchBoundaryEscalationError
-		if !errors.As(err, &esc) || esc.TargetWorkClass != WorkClassArchBoundary {
+		if !errors.As(err, &esc) || esc.TargetWorkClass != workclass.PresetArchBoundary {
 			t.Fatalf("expected ArchBoundaryEscalationError, got %v", err)
 		}
 		if merged {
@@ -1036,7 +1037,7 @@ func TestGitHubSCMInspectPRDiffAndLocalGitRenameIntegration(t *testing.T) {
 		}
 		foundRename := false
 		for _, e := range diff.Files {
-			if e.Operation == DiffRename && e.OldPath == "control-plane/internal/egress/rules.go" && e.NewPath == "worker-daemon/moved_rules.go" {
+			if e.Operation == workclass.DiffRename && e.OldPath == "control-plane/internal/egress/rules.go" && e.NewPath == "worker-daemon/moved_rules.go" {
 				foundRename = true
 			}
 		}
@@ -1065,10 +1066,10 @@ func TestGitHubSCMInspectPRDiffAndLocalGitRenameIntegration(t *testing.T) {
 			t.Fatalf("real git rename of protected path must escalate with ErrHumanWait, got %v", err)
 		}
 		var esc *ArchBoundaryEscalationError
-		if !errors.As(err, &esc) || esc.Reason != ReasonProtectedPath {
+		if !errors.As(err, &esc) || esc.Reason != workclass.ReasonProtectedPath {
 			t.Fatalf("expected ArchBoundaryEscalationError(protected_path_violation), got %+v (%v)", esc, err)
 		}
-		if !gateRes.NeedsHuman || gateRes.GateName != WorkClassArchBoundary {
+		if !gateRes.NeedsHuman || gateRes.GateName != workclass.PresetArchBoundary {
 			t.Fatalf("unexpected gateRes: %+v", gateRes)
 		}
 	})
@@ -1083,7 +1084,7 @@ func TestWorkClassHardeningEdgeCases(t *testing.T) {
 		adapter := &Adapter{
 			Workspaces: &fakeWorkspaces{},
 			SCM:        scm,
-			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-hard", Files: []DiffEntry{{Operation: DiffModify, Path: "worker-daemon/internal/deliverable/engineering/ok.go"}}}},
+			Diffs:      &fakeDiffInspector{diff: PRDiff{HeadSHA: "head-hard", Files: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "worker-daemon/internal/deliverable/engineering/ok.go"}}}},
 		}
 		ws := deliverable.WorkstreamContext{
 			WorkstreamID: "ws-hard", RunID: "run-hard", Deliverable: Kind, DeployEnv: "dev",
@@ -1098,7 +1099,7 @@ func TestWorkClassHardeningEdgeCases(t *testing.T) {
 		missingHead := deliverable.GateResult{
 			Passed: true,
 			Evidence: map[string]string{
-				"work_class": WorkClassAutonomousFeature,
+				"work_class": workclass.PresetAutonomousFeature,
 			},
 		}
 		if _, err := adapter.ShipDeliverable(context.Background(), ws, deliverable.Workspace{}, session, missingHead); !errors.Is(err, deliverable.ErrGateFailed) {
@@ -1120,7 +1121,7 @@ func TestWorkClassHardeningEdgeCases(t *testing.T) {
 		missingCheck := deliverable.GateResult{
 			Passed: true,
 			Evidence: map[string]string{
-				"work_class":                WorkClassAutonomousFeature,
+				"work_class":                workclass.PresetAutonomousFeature,
 				"head_sha":                  "head-hard",
 				"ci_status":                 "passed",
 				"tests_passed":              "true",

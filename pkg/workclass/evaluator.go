@@ -14,6 +14,7 @@ type DenialReason string
 const (
 	ReasonNone                DenialReason = ""
 	ReasonUnknownWorkClass    DenialReason = "unknown_workclass"
+	ReasonInvalidWorkClass    DenialReason = "invalid_workclass"
 	ReasonUnknownTrigger      DenialReason = "unknown_trigger"
 	ReasonTriggerNotAllowed   DenialReason = "trigger_not_allowed"
 	ReasonUnknownGatePhase    DenialReason = "unknown_gate_phase"
@@ -59,8 +60,8 @@ const (
 	DiffCopy   DiffOperation = "copy"
 )
 
-// DiffEntry is one changed file in a diff inspected by CheckPaths. For renames
-// and copies, both OldPath and NewPath are canonicalized and inspected.
+// DiffEntry is one changed file in a diff inspected by CheckPaths / EvaluatePaths.
+// For renames and copies, both OldPath and NewPath are canonicalized and inspected.
 type DiffEntry struct {
 	Operation DiffOperation `json:"operation,omitempty"`
 	OldPath   string        `json:"old_path,omitempty"`
@@ -109,7 +110,7 @@ type GateRequest struct {
 	TouchesProtectedPaths      bool
 	VerificationPassed         bool
 	// ShipAction optionally declares the concrete ship action being attempted
-	// (e.g. GateAutoMerge, GatePRReview, GateReportOnly).
+	// (e.g. GateAutoMerge, GateAutoMergeMain, GatePRReview, GateReportOnly).
 	ShipAction GatePolicy
 }
 
@@ -203,7 +204,7 @@ func (e *PolicyEvaluator) CheckTrigger(req TriggerRequest) Decision {
 			Escalation:  wc.Escalation.OnPolicyDenial,
 		}
 	}
-	if req.Repo != "" && len(wc.Scope.Repos) > 0 && !repoAllowed(req.Repo, wc.Scope.Repos) {
+	if req.Repo != "" && len(wc.Scope.Repos) > 0 && !RepoAllowed(req.Repo, wc.Scope.Repos) {
 		return Decision{
 			Allowed:     false,
 			WorkClassID: wc.ID,
@@ -224,6 +225,26 @@ func (e *PolicyEvaluator) CheckGate(req GateRequest) Decision {
 	if deny != nil {
 		return *deny
 	}
+	return evaluateGate(wc, req)
+}
+
+// EvaluateGate evaluates a pre_execute or ship gate directly against an inline
+// WorkClass policy, validating wc fail-closed first.
+func EvaluateGate(wc WorkClass, req GateRequest) Decision {
+	if err := wc.ValidatePolicy(); err != nil {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidWorkClass,
+			Message:     err.Error(),
+			GateAction:  GateActionDeny,
+			Escalation:  EscalationHalt,
+		}
+	}
+	return evaluateGate(wc, req)
+}
+
+func evaluateGate(wc WorkClass, req GateRequest) Decision {
 	switch req.Phase {
 	case GatePhasePreExecute:
 		return checkPreExecuteGate(wc, req)
@@ -345,7 +366,7 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 			Escalation:  wc.Escalation.OnPolicyDenial,
 		}
 	}
-	if wc.VerificationBar.HasRequirements() && !req.VerificationPassed {
+	if (wc.VerificationBar.HasRequirements() || policy.IsAutoMerge()) && !req.VerificationPassed {
 		return Decision{
 			Allowed:     false,
 			WorkClassID: wc.ID,
@@ -357,8 +378,8 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 		}
 	}
 	switch policy {
-	case GateAutoMerge:
-		if req.ShipAction != "" && req.ShipAction != GateAutoMerge && req.ShipAction != GatePRReview {
+	case GateAutoMerge, GateAutoMergeMain:
+		if req.ShipAction != "" && !req.ShipAction.IsAutoMerge() && req.ShipAction != GatePRReview {
 			return Decision{
 				Allowed:     false,
 				WorkClassID: wc.ID,
@@ -376,12 +397,12 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 			GateAction:  GateActionAllow,
 		}
 	case GatePRReview:
-		if req.ShipAction == GateAutoMerge {
+		if req.ShipAction.IsAutoMerge() {
 			return Decision{
 				Allowed:     false,
 				WorkClassID: wc.ID,
 				Reason:      ReasonReviewRequired,
-				Message:     fmt.Sprintf("workclass %q: ship gate %q forbids auto_merge", wc.ID, policy),
+				Message:     fmt.Sprintf("workclass %q: ship gate %q forbids auto-merge", wc.ID, policy),
 				GatePolicy:  policy,
 				GateAction:  GateActionOpenPR,
 				Escalation:  wc.Escalation.OnPolicyDenial,
@@ -405,12 +426,12 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 			Escalation:  wc.Escalation.OnPolicyDenial,
 		}
 	case GateHumanApproval:
-		if req.ShipAction == GateAutoMerge {
+		if req.ShipAction.IsAutoMerge() {
 			return Decision{
 				Allowed:     false,
 				WorkClassID: wc.ID,
 				Reason:      ReasonApprovalRequired,
-				Message:     fmt.Sprintf("workclass %q: ship gate %q forbids auto_merge", wc.ID, policy),
+				Message:     fmt.Sprintf("workclass %q: ship gate %q forbids auto-merge", wc.ID, policy),
 				GatePolicy:  policy,
 				GateAction:  GateActionWaitHuman,
 				Escalation:  wc.Escalation.OnPolicyDenial,
@@ -434,12 +455,12 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 			Escalation:  wc.Escalation.OnPolicyDenial,
 		}
 	case GateSignedApproval:
-		if req.ShipAction == GateAutoMerge {
+		if req.ShipAction.IsAutoMerge() {
 			return Decision{
 				Allowed:     false,
 				WorkClassID: wc.ID,
 				Reason:      ReasonSignedApprovalReq,
-				Message:     fmt.Sprintf("workclass %q: ship gate %q forbids auto_merge", wc.ID, policy),
+				Message:     fmt.Sprintf("workclass %q: ship gate %q forbids auto-merge", wc.ID, policy),
 				GatePolicy:  policy,
 				GateAction:  GateActionWaitSigned,
 				Escalation:  wc.Escalation.OnPolicyDenial,
@@ -504,14 +525,36 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 }
 
 // CheckPaths canonicalizes and inspects every path in req.Entries against
-// scope.repos and scope.protected_paths. Renames and copies inspect both
-// OldPath and NewPath; malformed or traversal paths always fail closed.
+// scope.repos and the case-insensitive union of scope.protected_paths and
+// MandatoryProtectedPaths(). Renames and copies inspect both OldPath and
+// NewPath; malformed or traversal paths always fail closed.
 func (e *PolicyEvaluator) CheckPaths(req PathCheckRequest) Decision {
 	wc, deny := e.lookup(req.WorkClassID)
 	if deny != nil {
 		return *deny
 	}
-	if req.Repo != "" && len(wc.Scope.Repos) > 0 && !repoAllowed(req.Repo, wc.Scope.Repos) {
+	return evaluatePaths(wc, req)
+}
+
+// EvaluatePaths canonicalizes and inspects every path in req.Entries directly
+// against an inline WorkClass policy (always unioned with
+// MandatoryProtectedPaths() fail-closed).
+func EvaluatePaths(wc WorkClass, req PathCheckRequest) Decision {
+	if err := wc.ValidatePolicy(); err != nil {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidWorkClass,
+			Message:     err.Error(),
+			GateAction:  GateActionDeny,
+			Escalation:  EscalationHalt,
+		}
+	}
+	return evaluatePaths(wc, req)
+}
+
+func evaluatePaths(wc WorkClass, req PathCheckRequest) Decision {
+	if req.Repo != "" && len(wc.Scope.Repos) > 0 && !RepoAllowed(req.Repo, wc.Scope.Repos) {
 		return Decision{
 			Allowed:     false,
 			WorkClassID: wc.ID,
@@ -528,7 +571,7 @@ func (e *PolicyEvaluator) CheckPaths(req PathCheckRequest) Decision {
 		rawPaths, entryErr := extractDiffPaths(entry)
 		if entryErr != nil {
 			violations = append(violations, PathViolation{
-				RawPath: entry.Path,
+				RawPath: firstNonEmptyPath(entry.Path, entry.NewPath, entry.OldPath),
 				Reason:  ReasonMalformedPath,
 				Message: fmt.Sprintf("diff entry %d: %s", i, entryErr.Error()),
 			})
@@ -578,6 +621,15 @@ func (e *PolicyEvaluator) CheckPaths(req PathCheckRequest) Decision {
 		Allowed:     true,
 		WorkClassID: wc.ID,
 	}
+}
+
+func firstNonEmptyPath(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func extractDiffPaths(entry DiffEntry) ([]string, error) {
@@ -654,7 +706,7 @@ func (e *PolicyEvaluator) CheckSpawn(req SpawnRequest) Decision {
 			Escalation:  wc.Escalation.OnPolicyDenial,
 		}
 	}
-	if req.Repo != "" && len(wc.Scope.Repos) > 0 && !repoAllowed(req.Repo, wc.Scope.Repos) {
+	if req.Repo != "" && len(wc.Scope.Repos) > 0 && !RepoAllowed(req.Repo, wc.Scope.Repos) {
 		return Decision{
 			Allowed:     false,
 			WorkClassID: wc.ID,
@@ -722,13 +774,4 @@ func (e *PolicyEvaluator) CheckSpawn(req SpawnRequest) Decision {
 		Allowed:     true,
 		WorkClassID: wc.ID,
 	}
-}
-
-func repoAllowed(repo string, allowed []string) bool {
-	for _, a := range allowed {
-		if a == "*" || a == repo {
-			return true
-		}
-	}
-	return false
 }

@@ -2,6 +2,7 @@ package workclass
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -128,6 +129,20 @@ func TestCheckGateResolution(t *testing.T) {
 				"escalation": {
 					"on_failure": "human_review", "on_budget_exceed": "halt", "on_policy_denial": "human_review"
 				}
+			},
+			"auto-merge-main-no-bar": {
+				"deliverable_adapter": "engineering",
+				"triggers": ["manual"],
+				"lifecycle": ["prepare_workspace", "execute_session", "verify_gate", "ship_deliverable"],
+				"gates": { "pre_execute": "auto", "ship": "auto_merge_main" },
+				"verification_bar": {},
+				"budget": {
+					"max_usd": 5, "max_wall_clock": "30m", "max_retries": 1,
+					"max_open_prs": 1, "max_spawn_depth": 1, "concurrency": 1
+				},
+				"escalation": {
+					"on_failure": "human_review", "on_budget_exceed": "halt", "on_policy_denial": "human_review"
+				}
 			}
 		}
 	}`))
@@ -226,6 +241,29 @@ func TestCheckGateResolution(t *testing.T) {
 			wantAction: GateActionDeny,
 		},
 		{
+			name: "ship_auto_merge_main_always_requires_verification_passed",
+			req: GateRequest{
+				WorkClassID:        "auto-merge-main-no-bar",
+				Phase:              GatePhaseShip,
+				VerificationPassed: false,
+				ShipAction:         GateAutoMergeMain,
+			},
+			wantAllow:  false,
+			wantReason: ReasonVerificationFailed,
+			wantAction: GateActionDeny,
+		},
+		{
+			name: "ship_auto_merge_main_allowed_when_verified",
+			req: GateRequest{
+				WorkClassID:        "auto-merge-main-no-bar",
+				Phase:              GatePhaseShip,
+				VerificationPassed: true,
+				ShipAction:         GateAutoMergeMain,
+			},
+			wantAllow:  true,
+			wantAction: GateActionAllow,
+		},
+		{
 			name: "ship_auto_merge_allowed_when_verified_and_clean",
 			req: GateRequest{
 				WorkClassID:        PresetAutonomousFeature,
@@ -257,6 +295,19 @@ func TestCheckGateResolution(t *testing.T) {
 				VerificationPassed: true,
 				PRReviewed:         true,
 				ShipAction:         GateAutoMerge,
+			},
+			wantAllow:  false,
+			wantReason: ReasonReviewRequired,
+			wantAction: GateActionOpenPR,
+		},
+		{
+			name: "ship_pr_review_refuses_auto_merge_main",
+			req: GateRequest{
+				WorkClassID:        PresetOpsRepair,
+				Phase:              GatePhaseShip,
+				VerificationPassed: true,
+				PRReviewed:         true,
+				ShipAction:         GateAutoMergeMain,
 			},
 			wantAllow:  false,
 			wantReason: ReasonReviewRequired,
@@ -417,6 +468,39 @@ func TestCheckGateResolution(t *testing.T) {
 	}
 }
 
+func TestEvaluateInlineWorkClass(t *testing.T) {
+	wc := WorkClass{
+		ID:                 PresetAutonomousFeature,
+		DeliverableAdapter: AdapterEngineering,
+		Gates: Gates{
+			PreExecute: GateAuto,
+			Ship:       GateAutoMergeMain,
+		},
+		VerificationBar: VerificationBar{
+			RequireTests:             true,
+			RequireAdversarialReview: true,
+			RequireDevVMProof:        true,
+		},
+	}
+	if dec := EvaluateGate(wc, GateRequest{Phase: GatePhasePreExecute}); !dec.Allowed {
+		t.Fatalf("EvaluateGate pre_execute = %+v, want allowed", dec)
+	}
+	if dec := EvaluateGate(wc, GateRequest{Phase: GatePhaseShip, ShipAction: GateAutoMergeMain, VerificationPassed: false}); dec.Allowed || dec.Reason != ReasonVerificationFailed {
+		t.Fatalf("EvaluateGate unverified ship = %+v, want denied/%s", dec, ReasonVerificationFailed)
+	}
+	if dec := EvaluatePaths(wc, PathCheckRequest{Entries: []DiffEntry{{Path: ".ael/system.k"}}}); dec.Allowed || dec.Reason != ReasonProtectedPath {
+		t.Fatalf("EvaluatePaths mandatory boundary = %+v, want denied/%s", dec, ReasonProtectedPath)
+	}
+
+	bad := WorkClass{ID: "INVALID ID", Gates: Gates{PreExecute: GateAuto, Ship: GatePRReview}}
+	if dec := EvaluateGate(bad, GateRequest{Phase: GatePhasePreExecute}); dec.Allowed || dec.Reason != ReasonInvalidWorkClass {
+		t.Fatalf("EvaluateGate invalid workclass = %+v, want denied/%s", dec, ReasonInvalidWorkClass)
+	}
+	if dec := EvaluatePaths(bad, PathCheckRequest{Entries: []DiffEntry{{Path: "README.md"}}}); dec.Allowed || dec.Reason != ReasonInvalidWorkClass {
+		t.Fatalf("EvaluatePaths invalid workclass = %+v, want denied/%s", dec, ReasonInvalidWorkClass)
+	}
+}
+
 func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 	cat, err := ParseOverlay([]byte(`{
 		"protected_paths": ["deploy/prod/**"],
@@ -449,18 +533,38 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 		}
 	})
 
-	t.Run("protected_path_matches_and_canonicalization", func(t *testing.T) {
+	t.Run("protected_path_matches_and_case_insensitive_canonicalization", func(t *testing.T) {
 		protectedSamples := []string{
 			"workclass.json",
 			"config/workclass-prod.json",
-			"config/workclass.yaml",
+			"config/WORKCLASS.YAML",
 			"config/workclass.yml",
+			"pkg/workclass/schema.go",
+			"./PKG/WorkClass/evaluator.go",
+			"pkg/openspec/validate.go",
+			".ael/system.k",
+			".ael/ael.lock",
 			"control-plane/internal/workclass/schema.go",
-			"./control-plane/internal/workclass/schema.go",
-			"control-plane/./internal//workclass/presets/ops-triage.json",
+			"control-plane/internal/egress/quota.go",
+			"control-plane/cmd/ao-control/main.go",
+			"control-plane/cmd/cp-egress/main.go",
 			".github/workflows/ci.yml",
 			"./.forgejo/workflows/release.yaml",
 			"control-plane/nono/egress-profile.json",
+			"k8s/dev/NetworkPolicy.yaml",
+			"k8s/rbac/ClusterRole.yaml",
+			"deploy/auth/oidc.yaml",
+			"deploy/pomerium/config.yaml",
+			"deploy/oauth/client.yaml",
+			"deploy/jwt/signer.go",
+			"deploy/signing/cosign-policy.yaml",
+			"deploy/dev/quotas.yaml",
+			"openspec/keys.yaml",
+			"BOUNDARIES.md",
+			"boundaries.md",
+			"flux/prod/kustomization.yaml",
+			"clusters/prod/flux-system/gotk-sync.yaml",
+			"deploy/environments/metal.yml",
 			"deploy/prod/values.yaml",
 			"security/keys/signing.pem",
 		}
@@ -491,7 +595,7 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 			WorkClassID: PresetAutonomousFeature,
 			Entries: []DiffEntry{{
 				Operation: DiffRename,
-				OldPath:   "control-plane/internal/workclass/schema.go",
+				OldPath:   "pkg/workclass/schema.go",
 				NewPath:   "docs/moved.txt",
 			}},
 		})
@@ -588,7 +692,7 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 			"./.",
 			"/etc/passwd",
 			"dir/",
-			`control-plane\internal\workclass\schema.go`,
+			`pkg\workclass\schema.go`,
 			"foo\x00bar.go",
 			"foo\nbar.go",
 			"C:/workclass.json",
@@ -626,6 +730,26 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 	})
 }
 
+func TestCheckSecurityBoundaries(t *testing.T) {
+	blocked, rules := CheckSecurityBoundaries([]string{
+		"worker-daemon/internal/flows/forward.go",
+		"k8s/dev/NetworkPolicy.yaml",
+		".ael/ael.lock",
+		"../escape.go",
+	})
+	for _, want := range []string{"k8s/dev/NetworkPolicy.yaml", ".ael/ael.lock", "../escape.go"} {
+		if !slices.Contains(blocked, want) {
+			t.Errorf("CheckSecurityBoundaries missing blocked path %q in %v", want, blocked)
+		}
+	}
+	if slices.Contains(blocked, "worker-daemon/internal/flows/forward.go") {
+		t.Errorf("safe path unexpectedly blocked: %v", blocked)
+	}
+	if len(rules) < 3 {
+		t.Errorf("expected >= 3 matched rules, got %v", rules)
+	}
+}
+
 func TestMatchGlobEdgeCases(t *testing.T) {
 	cases := []struct {
 		pattern string
@@ -635,9 +759,10 @@ func TestMatchGlobEdgeCases(t *testing.T) {
 		{"**/workclass*.json", "workclass.json", true},
 		{"**/workclass*.json", "a/b/c/workclass-node.json", true},
 		{"**/workclass*.json", "a/b/other.json", false},
-		{"control-plane/internal/workclass/**", "control-plane/internal/workclass/schema.go", true},
-		{"control-plane/internal/workclass/**", "control-plane/internal/workclass/presets/ops-triage.json", true},
-		{"control-plane/internal/workclass/**", "control-plane/internal/workclass2/schema.go", false},
+		{"pkg/workclass/**", "pkg/workclass/schema.go", true},
+		{"pkg/workclass/**", "PKG/WorkClass/presets/ops-triage.json", true},
+		{"pkg/workclass/**", "pkg/workclass2/schema.go", false},
+		{"**/*networkpolicy*", "k8s/dev/NetworkPolicy.yaml", true},
 		{"a/**/b/**/c", "a/b/c", true},
 		{"a/**/b/**/c", "a/x/y/b/z/c", true},
 		{"a/**/b/**/c", "a/x/b/z/d", false},

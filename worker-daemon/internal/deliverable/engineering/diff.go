@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 const (
@@ -21,9 +23,9 @@ const (
 // PRDiff captures the full changed-file list (including both old and new paths
 // on renames/copies) and optional unified patch for a pull request or commit range.
 type PRDiff struct {
-	HeadSHA string      `json:"head_sha,omitempty"`
-	Files   []DiffEntry `json:"files"`
-	Patch   string      `json:"patch,omitempty"`
+	HeadSHA string                `json:"head_sha,omitempty"`
+	Files   []workclass.DiffEntry `json:"files"`
+	Patch   string                `json:"patch,omitempty"`
 }
 
 // PRDiffInspector inspects a pull request's full changed-file list and diff patch.
@@ -59,7 +61,7 @@ func (g *GitHubSCM) InspectPRDiff(ctx context.Context, spec StorySpec, pr PullRe
 		return PRDiff{}, fmt.Errorf("engineering: PR #%d head %s does not match expected head %s", pr.Number, pr.HeadSHA, headSHA)
 	}
 
-	var entries []DiffEntry
+	var entries []workclass.DiffEntry
 	var patchBuf strings.Builder
 	for page := 1; page <= githubPRFilesMaxPages; page++ {
 		var files []struct {
@@ -89,21 +91,21 @@ func (g *GitHubSCM) InspectPRDiff(ctx context.Context, spec StorySpec, pr PullRe
 		pr.Number, githubPRFilesPerPage*githubPRFilesMaxPages)
 }
 
-func githubFileToDiffEntry(status, prev, curr string) DiffEntry {
+func githubFileToDiffEntry(status, prev, curr string) workclass.DiffEntry {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "added":
-		return DiffEntry{Operation: DiffAdd, Path: curr, NewPath: curr}
+		return workclass.DiffEntry{Operation: workclass.DiffAdd, Path: curr, NewPath: curr}
 	case "modified", "changed":
-		return DiffEntry{Operation: DiffModify, Path: curr, NewPath: curr}
+		return workclass.DiffEntry{Operation: workclass.DiffModify, Path: curr, NewPath: curr}
 	case "removed":
-		return DiffEntry{Operation: DiffDelete, Path: curr, OldPath: curr}
+		return workclass.DiffEntry{Operation: workclass.DiffDelete, Path: curr, OldPath: curr}
 	case "renamed":
-		return DiffEntry{Operation: DiffRename, OldPath: prev, NewPath: curr}
+		return workclass.DiffEntry{Operation: workclass.DiffRename, OldPath: prev, NewPath: curr}
 	case "copied":
-		return DiffEntry{Operation: DiffCopy, OldPath: prev, NewPath: curr}
+		return workclass.DiffEntry{Operation: workclass.DiffCopy, OldPath: prev, NewPath: curr}
 	default:
 		// Preserve unrecognized status so PolicyEvaluator.CheckPaths fails closed.
-		return DiffEntry{Operation: DiffOperation(status), OldPath: prev, NewPath: curr, Path: curr}
+		return workclass.DiffEntry{Operation: workclass.DiffOperation(status), OldPath: prev, NewPath: curr, Path: curr}
 	}
 }
 
@@ -192,7 +194,7 @@ func validGitDiffRef(ref string) bool {
 	return validCommitRef(ref) || validBranchName(ref)
 }
 
-func parseGitNameStatusZ(raw []byte) ([]DiffEntry, error) {
+func parseGitNameStatusZ(raw []byte) ([]workclass.DiffEntry, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -201,7 +203,7 @@ func parseGitNameStatusZ(raw []byte) ([]DiffEntry, error) {
 	if len(tokens) > 0 && len(tokens[len(tokens)-1]) == 0 {
 		tokens = tokens[:len(tokens)-1]
 	}
-	var entries []DiffEntry
+	var entries []workclass.DiffEntry
 	for i := 0; i < len(tokens); {
 		status := string(tokens[i])
 		i++
@@ -222,11 +224,11 @@ func parseGitNameStatusZ(raw []byte) ([]DiffEntry, error) {
 			oldPath := string(tokens[i])
 			newPath := string(tokens[i+1])
 			i += 2
-			op := DiffRename
+			op := workclass.DiffRename
 			if code == 'C' {
-				op = DiffCopy
+				op = workclass.DiffCopy
 			}
-			entries = append(entries, DiffEntry{
+			entries = append(entries, workclass.DiffEntry{
 				Operation: op,
 				OldPath:   oldPath,
 				NewPath:   newPath,
@@ -237,14 +239,14 @@ func parseGitNameStatusZ(raw []byte) ([]DiffEntry, error) {
 			}
 			p := string(tokens[i])
 			i++
-			var entry DiffEntry
+			var entry workclass.DiffEntry
 			switch code {
 			case 'A':
-				entry = DiffEntry{Operation: DiffAdd, Path: p, NewPath: p}
+				entry = workclass.DiffEntry{Operation: workclass.DiffAdd, Path: p, NewPath: p}
 			case 'D':
-				entry = DiffEntry{Operation: DiffDelete, Path: p, OldPath: p}
+				entry = workclass.DiffEntry{Operation: workclass.DiffDelete, Path: p, OldPath: p}
 			default:
-				entry = DiffEntry{Operation: DiffModify, Path: p, NewPath: p}
+				entry = workclass.DiffEntry{Operation: workclass.DiffModify, Path: p, NewPath: p}
 			}
 			entries = append(entries, entry)
 		default:

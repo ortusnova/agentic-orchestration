@@ -3,7 +3,8 @@
 FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
-COPY control-plane/go.mod control-plane/
+COPY pkg/ pkg/
+COPY control-plane/go.mod control-plane/go.sum* control-plane/
 RUN cd control-plane && ([ -x /staged/fakemodel ] || go mod download)
 COPY control-plane/ control-plane/
 RUN mkdir -p /out && if [ -x /staged/fakemodel ]; then \

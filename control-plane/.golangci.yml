@@ -39,7 +39,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/ortusnova/agentic-orchestration/control-plane
+        - github.com/ortusnova/agentic-orchestration
 
 issues:
   max-issues-per-linter: 0

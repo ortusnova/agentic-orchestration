@@ -7,21 +7,6 @@ import ext
 # Control-Plane Internal Modules (Mapped to Current control-plane/ Packages)
 # ============================================================================
 
-ext.Module("workclass_policy") {
-    parent = ref.component("ao_control")
-    title = "WorkClass Policy Evaluator (Canonical Go)"
-    statement = "Single canonical Go workclasses.json schema, presets, overlay, and fail-closed policy evaluator (extracting to shared Go library in Step A)."
-    runtime = "in_process_go_package"
-    preserves = [ref.invariant("workclass_fail_closed")]
-    forbids = [
-        ael.Forbid(ref.component("cp_egress")) { reason = "Policy evaluator is a pure leaf package and never imports egress proxy code." }
-        ael.Forbid(ref.component("acp_gateway")) { reason = "Policy evaluator never imports ACP gateway code." }
-        ael.Forbid(ref.component("romcp")) { reason = "Policy evaluator never imports read-only MCP handlers." }
-        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Policy evaluator never imports workstream HTTP/MCP dispatchers." }
-        ael.Forbid(ref.component("channel_adapters")) { reason = "Policy evaluator never imports external chat adapters." }
-    ]
-}
-
 ext.Module("billing") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -73,7 +58,6 @@ ext.Module("bundle_store") {
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Bundle store stays decoupled from token service internals." }
     ]
 }
-
 ext.Module("cp_egress") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -180,11 +164,6 @@ ext.Module("cp_legacy_compose") {
 # Bindings for control-plane/
 # ============================================================================
 
-impl.Bind(ref.component("workclass_policy")) {
-    owns = [impl.glob("control-plane/internal/workclass/**")]
-    code = [impl.symbol("NewPolicyEvaluator", file="control-plane/internal/workclass/evaluator.go")]
-}
-
 impl.Bind(ref.component("billing")) {
     owns = [impl.glob("control-plane/internal/billing/**")]
 }
@@ -196,7 +175,6 @@ impl.Bind(ref.component("attempt_tokens")) {
 impl.Bind(ref.component("bundle_store")) {
     owns = [impl.glob("control-plane/internal/bundles/**")]
 }
-
 impl.Bind(ref.component("cp_egress")) {
     owns = [
         impl.glob("control-plane/internal/egress/**"),

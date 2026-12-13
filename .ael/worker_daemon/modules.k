@@ -41,6 +41,7 @@ ext.Module("worker_deliverables") {
     statement = "Implements engineering, ops, content, support, interactive-lease, and steward Hatchet workflows registered by the unified worker-daemon."
     runtime = "in_process_go_package"
     uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, protected_paths, and security boundaries fail-closed." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Read capability/protocol schemas and config." }
         ael.Use(ref.component("worker_sandbox")) { purpose = "Acquire, checkpoint, and release isolated sandboxes and workspaces." }
     ]
@@ -58,6 +59,7 @@ ext.Module("worker_runtime") {
     runtime = "in_process_go_package"
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
+        ael.Use(ref.component("workclass_policy")) { purpose = "Share canonical WorkClass policy types across worker runtime and deliverables." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Build live capability/pack/baseline declarations." }
         ael.Use(ref.component("worker_sandbox")) { purpose = "Run jobs inside smolvm or gVisor sandboxes." }
         ael.Use(ref.component("worker_deliverables")) { purpose = "Bind Deliverable Adapters and interactive leases to Hatchet." }

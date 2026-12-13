@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 func TestWorkClassConfigFlagUnsetLeavesBehaviorUnchanged(t *testing.T) {

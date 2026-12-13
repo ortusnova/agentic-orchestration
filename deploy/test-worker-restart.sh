@@ -30,6 +30,7 @@ EOF
 chmod +x "$tmp/bin/systemctl"
 export PATH=$tmp/bin:$PATH
 cp -r "$KIT/../worker-daemon" "$tmp/root/worker-daemon"
+cp -r "$KIT/../pkg" "$tmp/root/pkg"
 # Built in two places, as the live kit and a checkout are: the binary must
 # not hold the path it was built from.
 cp -r "$tmp/root" "$tmp/other"

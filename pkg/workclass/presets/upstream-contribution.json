@@ -1,12 +1,10 @@
 {
-  "id": "ops-repair",
-  "description": "Targeted operational remediation and bugfix changes gated by review before merge.",
+  "id": "upstream-contribution",
+  "description": "External upstream open-source contribution requiring explicit human approval and PR review.",
   "deliverable_adapter": "engineering",
   "triggers": [
-    "alert",
-    "spawned",
     "manual",
-    "ci_failure"
+    "human_signed"
   ],
   "lifecycle": [
     "prepare_workspace",
@@ -30,23 +28,35 @@
       "**/workclass*.json",
       "**/workclass*.yaml",
       "**/workclass*.yml",
-      "control-plane/internal/workclass/**",
+      "pkg/workclass/**",
+      "pkg/openspec/**",
+      ".ael/**",
+      ".ael/ael.lock",
+      "control-plane/internal/egress/**",
+      "control-plane/cmd/ao-control/**",
+      "control-plane/cmd/cp-egress/**",
+      "**/keys.yaml",
       ".github/workflows/**",
       ".forgejo/workflows/**",
-      "**/nono/**"
+      "**/nono/**",
+      "**/flux-system/**",
+      "flux/prod/**",
+      "**/environments/metal.yml",
+      "**/environments/metal.yaml",
+      "**/BOUNDARIES.md"
     ]
   },
   "budget": {
-    "max_usd": 10.0,
-    "max_wall_clock": "45m",
+    "max_usd": 12.0,
+    "max_wall_clock": "1h",
     "max_retries": 2,
-    "max_open_prs": 3,
+    "max_open_prs": 2,
     "max_spawn_depth": 1,
-    "concurrency": 2
+    "concurrency": 1
   },
   "escalation": {
     "on_failure": "human_review",
     "on_budget_exceed": "halt",
-    "on_policy_denial": "human_review"
+    "on_policy_denial": "halt"
   }
 }

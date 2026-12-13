@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 type fakeSubmitter struct {

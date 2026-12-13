@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -45,70 +46,45 @@ func (s GoalStatus) Valid() bool {
 type WorkClass string
 
 const (
-	WorkClassArchBoundary      WorkClass = "arch-boundary"
-	WorkClassAutonomousFeature WorkClass = "autonomous-feature"
-	WorkClassBugfix            WorkClass = "bugfix"
-	WorkClassMaintenance       WorkClass = "maintenance"
-	WorkClassChore             WorkClass = "chore"
-	WorkClassDocs              WorkClass = "docs"
-	WorkClassTest              WorkClass = "test"
-	WorkClassRefactor          WorkClass = "refactor"
-	WorkClassFeature           WorkClass = "feature"
-	WorkClassStory             WorkClass = "story"
-	WorkClassSpecHygiene       WorkClass = "spec-hygiene"
-	WorkClassOps               WorkClass = "ops"
-	WorkClassOpsRemediation    WorkClass = "ops-remediation"
-	WorkClassDependencyUpdate  WorkClass = "dependency-update"
-	WorkClassResearchSpike     WorkClass = "research-spike"
-	WorkClassUpstreamContrib   WorkClass = "upstream-contribution"
+	WorkClassArchBoundary      WorkClass = workclass.PresetArchBoundary
+	WorkClassAutonomousFeature WorkClass = workclass.PresetAutonomousFeature
+	WorkClassOpsTriage         WorkClass = workclass.PresetOpsTriage
+	WorkClassOpsRepair         WorkClass = workclass.PresetOpsRepair
+	WorkClassReleaseSteward    WorkClass = workclass.PresetReleaseSteward
+	WorkClassSpecSteward       WorkClass = workclass.PresetSpecSteward
+	WorkClassPlannerSteward    WorkClass = workclass.PresetPlannerSteward
+	WorkClassResearchSpike     WorkClass = workclass.PresetResearchSpike
+	WorkClassUpstreamContrib   WorkClass = workclass.PresetUpstreamContribution
+	WorkClassBugfix            WorkClass = workclass.GoalWorkClassBugfix
+	WorkClassMaintenance       WorkClass = workclass.GoalWorkClassMaintenance
+	WorkClassChore             WorkClass = workclass.GoalWorkClassChore
+	WorkClassDocs              WorkClass = workclass.GoalWorkClassDocs
+	WorkClassTest              WorkClass = workclass.GoalWorkClassTest
+	WorkClassRefactor          WorkClass = workclass.GoalWorkClassRefactor
+	WorkClassFeature           WorkClass = workclass.GoalWorkClassFeature
+	WorkClassStory             WorkClass = workclass.GoalWorkClassStory
+	WorkClassSpecHygiene       WorkClass = workclass.GoalWorkClassSpecHygiene
+	WorkClassOps               WorkClass = workclass.GoalWorkClassOps
+	WorkClassOpsRemediation    WorkClass = workclass.GoalWorkClassOpsRemediation
+	WorkClassDependencyUpdate  WorkClass = workclass.GoalWorkClassDependencyUpdate
 )
 
-// Valid reports whether w is a known canonical Rung-4 WorkClass.
+// Valid reports whether w is a known canonical WorkClass (any pkg/workclass
+// preset or goal-planning taxonomy class).
 func (w WorkClass) Valid() bool {
-	switch w {
-	case WorkClassArchBoundary,
-		WorkClassAutonomousFeature,
-		WorkClassBugfix,
-		WorkClassMaintenance,
-		WorkClassChore,
-		WorkClassDocs,
-		WorkClassTest,
-		WorkClassRefactor,
-		WorkClassFeature,
-		WorkClassStory,
-		WorkClassSpecHygiene,
-		WorkClassOps,
-		WorkClassOpsRemediation,
-		WorkClassDependencyUpdate,
-		WorkClassResearchSpike,
-		WorkClassUpstreamContrib:
-		return true
-	default:
-		return false
-	}
+	return workclass.IsValidGoalWorkClass(string(w))
 }
 
 // DefaultAutonomousWorkClasses returns the default non-boundary work classes
 // eligible for autonomous spawning when autonomy_defaults.allowed_work_classes
 // is not explicitly restricted. WorkClassArchBoundary is never included.
 func DefaultAutonomousWorkClasses() []WorkClass {
-	return []WorkClass{
-		WorkClassAutonomousFeature,
-		WorkClassBugfix,
-		WorkClassMaintenance,
-		WorkClassChore,
-		WorkClassDocs,
-		WorkClassTest,
-		WorkClassRefactor,
-		WorkClassFeature,
-		WorkClassStory,
-		WorkClassSpecHygiene,
-		WorkClassOps,
-		WorkClassOpsRemediation,
-		WorkClassDependencyUpdate,
-		WorkClassResearchSpike,
-		WorkClassUpstreamContrib,
+	ids := workclass.DefaultAutonomousGoalWorkClasses()
+	out := make([]WorkClass, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, WorkClass(id))
 	}
+	return out
 }
 
 // AutonomyDefaults holds node-wide default guardrails declared in goals.yaml.

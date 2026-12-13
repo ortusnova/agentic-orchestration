@@ -67,6 +67,7 @@ func loadPresetsFromFS(fsys fs.FS) (*Catalog, error) {
 		if wc.ID != expectedID {
 			return nil, fmt.Errorf("workclass presets: %s declares id %q, want %q", filePath, wc.ID, expectedID)
 		}
+		wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, mandatoryProtectedPaths)
 		if err := wc.Validate(); err != nil {
 			return nil, fmt.Errorf("workclass presets: %s: %w", filePath, err)
 		}

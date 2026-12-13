@@ -53,12 +53,16 @@ type gatesPatch struct {
 }
 
 type verificationBarPatch struct {
-	RequireTests          *bool     `json:"require_tests,omitempty"`
-	RequireLint           *bool     `json:"require_lint,omitempty"`
-	RequireCI             *bool     `json:"require_ci,omitempty"`
-	RequireCriteriaReview *bool     `json:"require_criteria_review,omitempty"`
-	RequireLiveProof      *bool     `json:"require_live_proof,omitempty"`
-	RequiredChecks        *[]string `json:"required_checks,omitempty"`
+	RequireTests             *bool     `json:"require_tests,omitempty"`
+	RequireLint              *bool     `json:"require_lint,omitempty"`
+	RequireCI                *bool     `json:"require_ci,omitempty"`
+	RequireCriteriaReview    *bool     `json:"require_criteria_review,omitempty"`
+	RequireAdversarialReview *bool     `json:"require_adversarial_review,omitempty"`
+	AdversarialReviewAlias   *string   `json:"adversarial_review_alias,omitempty"`
+	RequireLiveProof         *bool     `json:"require_live_proof,omitempty"`
+	RequireDevVMProof        *bool     `json:"require_dev_vm_proof,omitempty"`
+	RequiredChecks           *[]string `json:"required_checks,omitempty"`
+	MaxReworkAttempts        *int      `json:"max_rework_attempts,omitempty"`
 }
 
 type scopePatch struct {
@@ -104,7 +108,8 @@ func LoadOverlay(path string) (*Catalog, error) {
 }
 
 // ParseOverlay parses a deployment overlay JSON document, merges it onto the
-// embedded upstream presets, and validates every WorkClass and hard invariant.
+// embedded upstream presets, unions MandatoryProtectedPaths() fail-closed onto
+// every resolved WorkClass, and validates every WorkClass and hard invariant.
 func ParseOverlay(raw []byte) (*Catalog, error) {
 	base, err := LoadPresets()
 	if err != nil {
@@ -187,8 +192,8 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 		classes[id] = merged
 	}
 
-	// Apply estate-wide global protected_paths to every resolved WorkClass and
-	// run full fail-closed validation in deterministic sorted order.
+	// Apply estate-wide global protected_paths and fail-closed mandatory union
+	// to every resolved WorkClass and run full validation in sorted order.
 	allIDs := make([]string, 0, len(classes))
 	for id := range classes {
 		allIDs = append(allIDs, id)
@@ -197,6 +202,7 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 
 	for _, id := range allIDs {
 		wc := classes[id]
+		wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, mandatoryProtectedPaths)
 		if len(ov.ProtectedPaths) > 0 {
 			wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, ov.ProtectedPaths)
 		}
@@ -210,10 +216,11 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 	}
 
 	return &Catalog{
-		version:       version,
-		node:          node,
-		planningStore: ps,
-		classes:       classes,
+		version:              version,
+		node:                 node,
+		planningStore:        ps,
+		globalProtectedPaths: slices.Clone(ov.ProtectedPaths),
+		classes:              classes,
 	}, nil
 }
 
@@ -293,11 +300,23 @@ func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
 		if p.VerificationBar.RequireCriteriaReview != nil {
 			wc.VerificationBar.RequireCriteriaReview = *p.VerificationBar.RequireCriteriaReview
 		}
+		if p.VerificationBar.RequireAdversarialReview != nil {
+			wc.VerificationBar.RequireAdversarialReview = *p.VerificationBar.RequireAdversarialReview
+		}
+		if p.VerificationBar.AdversarialReviewAlias != nil {
+			wc.VerificationBar.AdversarialReviewAlias = *p.VerificationBar.AdversarialReviewAlias
+		}
 		if p.VerificationBar.RequireLiveProof != nil {
 			wc.VerificationBar.RequireLiveProof = *p.VerificationBar.RequireLiveProof
 		}
+		if p.VerificationBar.RequireDevVMProof != nil {
+			wc.VerificationBar.RequireDevVMProof = *p.VerificationBar.RequireDevVMProof
+		}
 		if p.VerificationBar.RequiredChecks != nil {
 			wc.VerificationBar.RequiredChecks = slices.Clone(*p.VerificationBar.RequiredChecks)
+		}
+		if p.VerificationBar.MaxReworkAttempts != nil {
+			wc.VerificationBar.MaxReworkAttempts = *p.VerificationBar.MaxReworkAttempts
 		}
 	}
 	if p.Scope != nil {
@@ -308,17 +327,31 @@ func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
 			if err := ValidateGlob(rem); err != nil {
 				return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: invalid remove_protected_paths glob %q: %w", wc.ID, rem, err)
 			}
-			if slices.Contains(mandatoryProtectedPaths, rem) {
+			if isMandatoryProtectedPath(rem) {
 				return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: hard invariant violation: cannot remove mandatory protected_paths pattern %q", wc.ID, rem)
 			}
 		}
 		if p.Scope.ProtectedPaths != nil {
-			wc.Scope.ProtectedPaths = slices.Clone(*p.Scope.ProtectedPaths)
+			for _, pat := range *p.Scope.ProtectedPaths {
+				if err := ValidateGlob(pat); err != nil {
+					return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: invalid protected_paths glob %q: %w", wc.ID, pat, err)
+				}
+			}
+			// Union semantics: overlays never need to copy mandatory base
+			// patterns verbatim, and mandatory boundaries are always retained.
+			wc.Scope.ProtectedPaths = appendUniqueStrings(mandatoryProtectedPaths, *p.Scope.ProtectedPaths)
 		}
 		if len(p.Scope.RemoveProtectedPaths) > 0 {
 			filtered := make([]string, 0, len(wc.Scope.ProtectedPaths))
 			for _, existing := range wc.Scope.ProtectedPaths {
-				if !slices.Contains(p.Scope.RemoveProtectedPaths, existing) {
+				removed := false
+				for _, rem := range p.Scope.RemoveProtectedPaths {
+					if strings.EqualFold(existing, rem) {
+						removed = true
+						break
+					}
+				}
+				if !removed {
 					filtered = append(filtered, existing)
 				}
 			}
@@ -374,11 +407,29 @@ func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
 }
 
 func appendUniqueStrings(base, extra []string) []string {
-	out := slices.Clone(base)
-	for _, s := range extra {
-		if !slices.Contains(out, s) {
-			out = append(out, s)
+	out := make([]string, 0, len(base)+len(extra))
+	seen := make(map[string]bool, len(base)+len(extra))
+	for _, s := range base {
+		if s == "" {
+			continue
 		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	for _, s := range extra {
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, s)
 	}
 	return out
 }

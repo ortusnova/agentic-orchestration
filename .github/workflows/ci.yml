@@ -55,7 +55,7 @@ jobs:
           else
             python3 - <<'PY'
           import json, os
-          keys = ["acp-broker", "control-plane", "pkg/openspec", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "repo", "control-plane-live"]
+          keys = ["pkg/workclass", "pkg/openspec", "acp-broker", "control-plane", "smol-builder", "worker-daemon", "workbench", "org-context", "deploy", "repo", "control-plane-live"]
           reason = f"full run ({os.environ.get('GITHUB_EVENT_NAME', 'push')})"
           plan = {k: {"run": True, "reason": reason, "hash": ""} for k in keys}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [acp-broker, control-plane, pkg/openspec, smol-builder, worker-daemon]
+        module: [pkg/workclass, pkg/openspec, acp-broker, control-plane, smol-builder, worker-daemon]
     env:
       # The worker daemon's end-to-end tests build Sortie from the sortie/
       # submodule, and the control plane's egress gate; with it checked out
@@ -359,6 +359,7 @@ jobs:
           import json, os
           plan = json.loads(os.environ["PLAN_JSON"])
           runtime_keys = (
+              "pkg/workclass",
               "acp-broker",
               "control-plane",
               "pkg/openspec",

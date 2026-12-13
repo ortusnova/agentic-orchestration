@@ -12,9 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
-
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 )
 
 func main() {
@@ -50,7 +49,7 @@ func run() error {
 		return err
 	}
 	if *bearerFile != "" {
-		tok, err := egress.ReadSecret(*bearerFile)
+		tok, err := readSecret(*bearerFile)
 		if err != nil {
 			return err
 		}
@@ -74,4 +73,16 @@ func run() error {
 		return fmt.Errorf("%s answered %s", u.Redacted(), resp.Status)
 	}
 	return nil
+}
+
+func readSecret(file string) (string, error) {
+	b, err := os.ReadFile(file) // #nosec G304 -- the CLI flag names the bearer token file
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", fmt.Errorf("%s is empty", file)
+	}
+	return s, nil
 }

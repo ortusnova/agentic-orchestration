@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workclass"
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 // CorrelationMeta carries cross-service correlation and parent-child lineage

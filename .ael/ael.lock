@@ -85,8 +85,8 @@
     },
     "component.workclass_policy": {
       "signatures": {
-        "control-plane::internal::workclass::evaluator::NewPolicyEvaluator": {
-          "file": "control-plane/internal/workclass/evaluator.go",
+        "pkg::workclass::evaluator::NewPolicyEvaluator": {
+          "file": "pkg/workclass/evaluator.go",
           "signature_hash": "20c5b8f874b5ec334905d022d2adb21ee5dbdcc3fdc5eeea6022e38ee9650262"
         }
       }
