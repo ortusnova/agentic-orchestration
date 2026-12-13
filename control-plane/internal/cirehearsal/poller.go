@@ -1,0 +1,758 @@
+package cirehearsal
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxTriggerRequestBytes = 64 << 10
+	maxSummaryListFiles    = 25
+)
+
+// RepoConfig configures outbound PR polling and rehearsal routing for one
+// GitHub repository.
+type RepoConfig struct {
+	// Repository is the GitHub "owner/repo" slug.
+	Repository string
+	// Pack is the required smolvm pack (defaults to DefaultPackName).
+	Pack string
+	// Baseline is the required fast-vm-sandboxes warm baseline (defaults to DefaultBaselineName).
+	Baseline string
+	// BaselineCompatHash optionally pins an exact storage_compat_hash on baseline_<slug>.
+	BaselineCompatHash string
+	// Timeout overrides PollerConfig.RehearsalTimeout for this repository.
+	Timeout time.Duration
+	// IncludeDrafts polls draft pull requests when true; defaults to false.
+	IncludeDrafts bool
+}
+
+// PollerConfig configures the outbound GitHub PR poller and authenticated
+// internal POST /api/v1/ci/rehearse trigger handler.
+type PollerConfig struct {
+	// DeployEnv is the target Hatchet deploy_env (required; fail-closed).
+	DeployEnv string
+	// Repositories is the allowlist of repositories polled outbound and
+	// accepted by POST /api/v1/ci/rehearse.
+	Repositories []RepoConfig
+	// PollInterval controls the outbound polling cadence (defaults to 20s).
+	PollInterval time.Duration
+	// RehearsalTimeout bounds waiting for a dispatched rehearsal (defaults to 45m).
+	RehearsalTimeout time.Duration
+	// GitHub performs outbound GitHub App API operations (required).
+	GitHub GitHubClient
+	// Dispatcher triggers Hatchet ci-rehearsal workflows (required).
+	Dispatcher WorkflowDispatcher
+	// Waiter optionally waits for a dispatched workflow to finish and updates
+	// the GitHub Check Run with its terminal conclusion (failing closed on
+	// timeout or error).
+	Waiter WorkflowWaiter
+	// ControlTokens supplies one or more bearer secrets authenticating
+	// POST /api/v1/ci/rehearse callers (matching control-plane/internal/tokens).
+	ControlTokens []string
+	// ControlTokenFile optionally loads an additional internal bearer secret.
+	ControlTokenFile string
+	// Now optionally overrides the clock for deterministic tests.
+	Now func() time.Time
+	// Logger optionally logs structured audit events.
+	Logger *slog.Logger
+}
+
+type dedupKey struct {
+	Repo     string
+	PRNumber int
+	HeadSHA  string
+}
+
+// PRResult records the outcome of evaluating one pull request head SHA.
+type PRResult struct {
+	Repository      string            `json:"repository"`
+	PRNumber        int               `json:"pr_number"`
+	HeadSHA         string            `json:"head_sha"`
+	Deduplicated    bool              `json:"deduplicated,omitempty"`
+	SkippedDocsOnly bool              `json:"skipped_docs_only,omitempty"`
+	Dispatched      bool              `json:"dispatched,omitempty"`
+	Classification  Classification    `json:"classification"`
+	CheckRun        CheckRun          `json:"check_run"`
+	Receipt         DispatchReceipt   `json:"receipt,omitempty"`
+	Outcome         *RehearsalOutcome `json:"outcome,omitempty"`
+}
+
+// PollReport summarizes one outbound PollOnce sweep across configured repos.
+type PollReport struct {
+	Results []PRResult `json:"results,omitempty"`
+	Errors  []string   `json:"errors,omitempty"`
+}
+
+// TriggerRequest is the JSON payload accepted by authenticated internal
+// POST /api/v1/ci/rehearse.
+type TriggerRequest struct {
+	Repository string `json:"repository"`
+	PRNumber   int    `json:"pr_number"`
+	HeadSHA    string `json:"head_sha"`
+	BaseRef    string `json:"base_ref,omitempty"`
+	HeadRef    string `json:"head_ref,omitempty"`
+	Force      bool   `json:"force,omitempty"`
+}
+
+// Poller runs outbound GitHub App PR polling (zero public webhook listener)
+// and serves the authenticated internal POST /api/v1/ci/rehearse endpoint.
+type Poller struct {
+	deployEnv        string
+	repos            map[string]RepoConfig
+	repoOrder        []string
+	pollInterval     time.Duration
+	rehearsalTimeout time.Duration
+	gh               GitHubClient
+	dispatcher       WorkflowDispatcher
+	waiter           WorkflowWaiter
+	controlDigests   [][sha256.Size]byte
+	nowFn            func() time.Time
+	log              *slog.Logger
+
+	mu   sync.Mutex
+	seen map[dedupKey]time.Time
+}
+
+// NewPoller validates cfg and returns a ready Poller.
+func NewPoller(cfg PollerConfig) (*Poller, error) {
+	deployEnv := strings.TrimSpace(cfg.DeployEnv)
+	if deployEnv == "" {
+		return nil, fmt.Errorf("%w: deploy_env is required", ErrInvalidConfig)
+	}
+	if cfg.GitHub == nil {
+		return nil, fmt.Errorf("%w: github client is required", ErrInvalidConfig)
+	}
+	if cfg.Dispatcher == nil {
+		return nil, fmt.Errorf("%w: hatchet dispatcher is required", ErrInvalidConfig)
+	}
+
+	repos := make(map[string]RepoConfig, len(cfg.Repositories))
+	order := make([]string, 0, len(cfg.Repositories))
+	for i, rc := range cfg.Repositories {
+		owner, repo, err := SplitGitHubRepo(rc.Repository)
+		if err != nil {
+			return nil, fmt.Errorf("%w: repositories[%d]: %v", ErrInvalidConfig, i, err)
+		}
+		key := owner + "/" + repo
+		if _, dup := repos[key]; dup {
+			return nil, fmt.Errorf("%w: duplicate repository %q", ErrInvalidConfig, key)
+		}
+		rc.Repository = key
+		if strings.TrimSpace(rc.Pack) == "" {
+			rc.Pack = DefaultPackName
+		}
+		if PackLabelKey(rc.Pack) == "" {
+			return nil, fmt.Errorf("%w: repositories[%d]: invalid pack %q", ErrInvalidConfig, i, rc.Pack)
+		}
+		if strings.TrimSpace(rc.Baseline) == "" {
+			rc.Baseline = DefaultBaselineName
+		}
+		if BaselineLabelKey(rc.Baseline) == "" {
+			return nil, fmt.Errorf("%w: repositories[%d]: invalid baseline %q", ErrInvalidConfig, i, rc.Baseline)
+		}
+		rc.BaselineCompatHash = strings.TrimSpace(rc.BaselineCompatHash)
+		repos[key] = rc
+		order = append(order, key)
+	}
+
+	var digests [][sha256.Size]byte
+	for _, raw := range cfg.ControlTokens {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			digests = append(digests, sha256.Sum256([]byte(trimmed)))
+		}
+	}
+	if path := strings.TrimSpace(cfg.ControlTokenFile); path != "" {
+		b, err := os.ReadFile(path) // #nosec G304 -- operator-configured control token file
+		if err != nil {
+			return nil, fmt.Errorf("cirehearsal: read control_token_file: %w", err)
+		}
+		tok := strings.TrimSpace(string(b))
+		if tok == "" {
+			return nil, fmt.Errorf("%w: control_token_file %s is empty", ErrInvalidConfig, path)
+		}
+		digests = append(digests, sha256.Sum256([]byte(tok)))
+	}
+
+	pollInterval := cfg.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultPollInterval
+	}
+	rehearsalTimeout := cfg.RehearsalTimeout
+	if rehearsalTimeout <= 0 {
+		rehearsalTimeout = DefaultRehearsalTimeout
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+
+	return &Poller{
+		deployEnv:        deployEnv,
+		repos:            repos,
+		repoOrder:        order,
+		pollInterval:     pollInterval,
+		rehearsalTimeout: rehearsalTimeout,
+		gh:               cfg.GitHub,
+		dispatcher:       cfg.Dispatcher,
+		waiter:           cfg.Waiter,
+		controlDigests:   digests,
+		nowFn:            nowFn,
+		log:              log,
+		seen:             map[dedupKey]time.Time{},
+	}, nil
+}
+
+// RegisterRoutes mounts POST /api/v1/ci/rehearse behind constant-time bearer
+// authentication (ready to mount in ao-control --role=control).
+func (p *Poller) RegisterRoutes(mux *http.ServeMux) {
+	mux.Handle(PathRehearse, p.AuthMiddleware(http.HandlerFunc(p.handleRehearse)))
+}
+
+// ServeHTTP serves ONLY the authenticated internal trigger route.
+func (p *Poller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != PathRehearse {
+		http.NotFound(w, r)
+		return
+	}
+	p.AuthMiddleware(http.HandlerFunc(p.handleRehearse)).ServeHTTP(w, r)
+}
+
+// AuthMiddleware enforces constant-time SHA-256 internal bearer token auth.
+// When no control tokens are configured, all HTTP requests fail closed with 401.
+func (p *Poller) AuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := bearerToken(r.Header.Get("Authorization"))
+		if !p.authorized(tok) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="control-plane"`)
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "control bearer token required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (p *Poller) authorized(tok string) bool {
+	if tok == "" || len(p.controlDigests) == 0 {
+		return false
+	}
+	got := sha256.Sum256([]byte(tok))
+	matched := 0
+	for _, want := range p.controlDigests {
+		matched |= subtle.ConstantTimeCompare(got[:], want[:])
+	}
+	return matched == 1
+}
+
+// Run polls configured repositories outbound on PollInterval until ctx ends.
+func (p *Poller) Run(ctx context.Context) error {
+	_ = p.PollOnce(ctx)
+	ticker := time.NewTicker(p.pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			_ = p.PollOnce(ctx)
+		}
+	}
+}
+
+// PollOnce runs one outbound polling sweep across all configured repositories.
+func (p *Poller) PollOnce(ctx context.Context) PollReport {
+	var report PollReport
+	for _, repoKey := range p.repoOrder {
+		rc := p.repos[repoKey]
+		prs, err := p.gh.ListOpenPullRequests(ctx, rc.Repository)
+		if err != nil {
+			p.log.Warn("outbound PR poll failed",
+				slog.String("repo", rc.Repository),
+				slog.String("error", err.Error()),
+			)
+			report.Errors = append(report.Errors, fmt.Sprintf("%s: %v", rc.Repository, err))
+			continue
+		}
+
+		active := make(map[dedupKey]struct{}, len(prs))
+		for _, pr := range prs {
+			if pr.Draft && !rc.IncludeDrafts {
+				continue
+			}
+			sha, err := ValidateCommitSHA(pr.HeadSHA)
+			if err != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("%s#%d: %v", rc.Repository, pr.Number, err))
+				continue
+			}
+			pr.HeadSHA = sha
+			active[dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: sha}] = struct{}{}
+
+			res, err := p.processPR(ctx, rc, pr, "poller", false)
+			if err != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("%s#%d@%s: %v", rc.Repository, pr.Number, shortSHA(sha), err))
+			}
+			if !res.Deduplicated {
+				report.Results = append(report.Results, res)
+			}
+		}
+		p.pruneClosedRepoKeys(rc.Repository, active)
+	}
+	return report
+}
+
+// Trigger evaluates and dispatches a rehearsal for an explicitly requested
+// configured repository, PR number, and head SHA.
+func (p *Poller) Trigger(ctx context.Context, req TriggerRequest) (PRResult, error) {
+	owner, repo, err := SplitGitHubRepo(req.Repository)
+	if err != nil {
+		return PRResult{}, err
+	}
+	repoKey := owner + "/" + repo
+	rc, ok := p.repos[repoKey]
+	if !ok {
+		return PRResult{}, fmt.Errorf("%w: %s", ErrRepoNotConfigured, repoKey)
+	}
+	if req.PRNumber <= 0 {
+		return PRResult{}, fmt.Errorf("%w: pr_number must be positive", ErrInvalidRequest)
+	}
+	sha, err := ValidateCommitSHA(req.HeadSHA)
+	if err != nil {
+		return PRResult{}, err
+	}
+	pr := PullRequest{
+		Number:  req.PRNumber,
+		HeadSHA: sha,
+		BaseRef: strings.TrimSpace(req.BaseRef),
+		HeadRef: strings.TrimSpace(req.HeadRef),
+	}
+	return p.processPR(ctx, rc, pr, "api", req.Force)
+}
+
+func (p *Poller) claim(key dedupKey, force bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !force {
+		if _, exists := p.seen[key]; exists {
+			return false
+		}
+	}
+	p.seen[key] = p.nowFn().UTC()
+	return true
+}
+
+func (p *Poller) pruneClosedRepoKeys(repo string, active map[dedupKey]struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k := range p.seen {
+		if k.Repo != repo {
+			continue
+		}
+		if _, stillActive := active[k]; !stillActive {
+			delete(p.seen, k)
+		}
+	}
+}
+
+func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, requestedBy string, force bool) (PRResult, error) {
+	key := dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: pr.HeadSHA}
+	res := PRResult{
+		Repository: rc.Repository,
+		PRNumber:   pr.Number,
+		HeadSHA:    pr.HeadSHA,
+	}
+	if !p.claim(key, force) {
+		res.Deduplicated = true
+		return res, nil
+	}
+
+	files, err := p.gh.ListPullRequestFiles(ctx, rc.Repository, pr.Number)
+	if err != nil {
+		now := p.nowFn().UTC()
+		failCR, _ := p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
+			Name:        CheckRunName,
+			HeadSHA:     pr.HeadSHA,
+			Status:      CheckStatusCompleted,
+			Conclusion:  ConclusionFailure,
+			CompletedAt: &now,
+			Output: &CheckRunOutput{
+				Title:   "warm-vm rehearsal failed closed",
+				Summary: fmt.Sprintf("Failed to fetch changed files for PR #%d; refusing to skip warm-vm rehearsal.", pr.Number),
+				Text:    fmt.Sprintf("Error fetching PR files: `%s`", err.Error()),
+			},
+		})
+		res.CheckRun = failCR
+		return res, fmt.Errorf("cirehearsal: fetch changed files: %w", err)
+	}
+
+	cls := ClassifyChangedFiles(files)
+	res.Classification = cls
+
+	if !cls.NeedsRehearsal {
+		now := p.nowFn().UTC()
+		cr, crErr := p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
+			Name:        CheckRunName,
+			HeadSHA:     pr.HeadSHA,
+			Status:      CheckStatusCompleted,
+			Conclusion:  ConclusionSuccess,
+			StartedAt:   &now,
+			CompletedAt: &now,
+			Output: &CheckRunOutput{
+				Title:   "warm-vm skipped (docs/specs only)",
+				Summary: cls.Summary,
+				Text:    formatDocsOnlyText(cls.DocsOnlyFiles),
+			},
+		})
+		if crErr != nil {
+			return res, fmt.Errorf("cirehearsal: create docs-only check run: %w", crErr)
+		}
+		res.SkippedDocsOnly = true
+		res.CheckRun = cr
+		p.log.Info("docs-only PR completed warm-vm check without worker dispatch",
+			slog.String("repo", rc.Repository),
+			slog.Int("pr_number", pr.Number),
+			slog.String("head_sha", pr.HeadSHA),
+			slog.Int64("check_run_id", cr.ID),
+		)
+		return res, nil
+	}
+
+	desired, err := BuildDesiredWorkerLabels(p.deployEnv, rc.Pack, rc.Baseline, rc.BaselineCompatHash)
+	if err != nil {
+		return res, err
+	}
+
+	startedAt := p.nowFn().UTC()
+	queuedCR, err := p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
+		Name:      CheckRunName,
+		HeadSHA:   pr.HeadSHA,
+		Status:    CheckStatusQueued,
+		StartedAt: &startedAt,
+		Output: &CheckRunOutput{
+			Title:   "warm-vm rehearsal queued",
+			Summary: cls.Summary,
+			Text:    formatQueuedText(cls.RuntimeFiles, desired),
+		},
+	})
+	if err != nil {
+		return res, fmt.Errorf("cirehearsal: create queued check run: %w", err)
+	}
+	res.CheckRun = queuedCR
+
+	timeout := rc.Timeout
+	if timeout <= 0 {
+		timeout = p.rehearsalTimeout
+	}
+
+	changedNames := make([]string, 0, len(files))
+	for _, f := range files {
+		if name := strings.TrimSpace(f.Filename); name != "" {
+			changedNames = append(changedNames, name)
+		}
+	}
+
+	workstreamID := fmt.Sprintf("ci-%s-pr%d-%s", NormalizeLabelSlug(rc.Repository), pr.Number, shortSHA(pr.HeadSHA))
+	dispatchReq := DispatchRequest{
+		Repository:          rc.Repository,
+		PRNumber:            pr.Number,
+		HeadSHA:             pr.HeadSHA,
+		BaseRef:             pr.BaseRef,
+		HeadRef:             pr.HeadRef,
+		CheckRunID:          queuedCR.ID,
+		DeployEnv:           p.deployEnv,
+		Pack:                rc.Pack,
+		Baseline:            rc.Baseline,
+		BaselineCompatHash:  rc.BaselineCompatHash,
+		ChangedFiles:        changedNames,
+		WorkstreamID:        workstreamID,
+		DesiredWorkerLabels: desired,
+		RequestedBy:         requestedBy,
+		Timeout:             timeout,
+	}
+
+	receipt, dispatchErr := p.dispatcher.DispatchCIRehearsal(ctx, dispatchReq)
+	if dispatchErr != nil || !receipt.Accepted {
+		if dispatchErr == nil {
+			dispatchErr = errors.New("hatchet dispatcher rejected ci-rehearsal request")
+		}
+		completedAt := p.nowFn().UTC()
+		failedCR, _ := p.gh.UpdateCheckRun(ctx, rc.Repository, queuedCR.ID, CheckRunRequest{
+			Name:        CheckRunName,
+			Status:      CheckStatusCompleted,
+			Conclusion:  ConclusionFailure,
+			CompletedAt: &completedAt,
+			Output: &CheckRunOutput{
+				Title:   "warm-vm rehearsal dispatch failed",
+				Summary: "Failed to dispatch Hatchet ci-rehearsal workflow; failing closed.",
+				Text:    fmt.Sprintf("Dispatch error: `%s`", dispatchErr.Error()),
+			},
+		})
+		if failedCR.ID != 0 {
+			res.CheckRun = failedCR
+		}
+		return res, fmt.Errorf("cirehearsal: dispatch workflow: %w", dispatchErr)
+	}
+
+	res.Dispatched = true
+	res.Receipt = receipt
+
+	inProgCR, err := p.gh.UpdateCheckRun(ctx, rc.Repository, queuedCR.ID, CheckRunRequest{
+		Name:       CheckRunName,
+		Status:     CheckStatusInProgress,
+		DetailsURL: receipt.RunURL,
+		ExternalID: receipt.WorkflowRunID,
+		Output: &CheckRunOutput{
+			Title:   "warm-vm rehearsal in progress",
+			Summary: fmt.Sprintf("Dispatched Hatchet workflow `%s` (run `%s`).", WorkflowName, receipt.WorkflowRunID),
+			Text:    formatQueuedText(cls.RuntimeFiles, desired),
+		},
+	})
+	if err == nil && inProgCR.ID != 0 {
+		res.CheckRun = inProgCR
+	}
+
+	if p.waiter != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, timeout)
+		outcome, waitErr := p.waiter.WaitCIRehearsal(waitCtx, receipt.WorkflowRunID)
+		cancel()
+
+		if waitErr != nil {
+			reason := waitErr.Error()
+			title := "warm-vm rehearsal failed"
+			summary := "Hatchet ci-rehearsal failed; failing closed."
+			if errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				title = "warm-vm rehearsal timed out"
+				summary = fmt.Sprintf("Hatchet ci-rehearsal timed out after %s; failing closed.", timeout)
+			}
+			outcome = RehearsalOutcome{
+				Conclusion:  ConclusionFailure,
+				Summary:     summary,
+				DetailsText: fmt.Sprintf("Workflow run `%s` error: `%s`", receipt.WorkflowRunID, reason),
+				RunURL:      firstNonEmpty(outcome.RunURL, receipt.RunURL),
+				Error:       reason,
+			}
+			completedCR, _ := p.CompleteCheckRun(ctx, rc.Repository, queuedCR.ID, title, outcome)
+			if completedCR.ID != 0 {
+				res.CheckRun = completedCR
+			}
+			res.Outcome = &outcome
+			return res, fmt.Errorf("cirehearsal: wait for workflow %s: %w", receipt.WorkflowRunID, waitErr)
+		}
+
+		if outcome.RunURL == "" {
+			outcome.RunURL = receipt.RunURL
+		}
+		title := "warm-vm rehearsal passed"
+		if outcome.Conclusion != ConclusionSuccess {
+			outcome.Conclusion = ConclusionFailure
+			title = "warm-vm rehearsal failed"
+		}
+		completedCR, compErr := p.CompleteCheckRun(ctx, rc.Repository, queuedCR.ID, title, outcome)
+		if compErr != nil {
+			res.Outcome = &outcome
+			return res, fmt.Errorf("cirehearsal: finalize check run: %w", compErr)
+		}
+		res.CheckRun = completedCR
+		res.Outcome = &outcome
+	}
+
+	return res, nil
+}
+
+// CompleteCheckRun finalizes an in-flight warm-vm Check Run from a worker
+// RehearsalOutcome, failing closed on any conclusion other than "success".
+func (p *Poller) CompleteCheckRun(ctx context.Context, repo string, checkRunID int64, title string, outcome RehearsalOutcome) (CheckRun, error) {
+	conclusion := ConclusionFailure
+	if strings.EqualFold(strings.TrimSpace(outcome.Conclusion), ConclusionSuccess) && strings.TrimSpace(outcome.Error) == "" {
+		conclusion = ConclusionSuccess
+	}
+	if strings.TrimSpace(title) == "" {
+		if conclusion == ConclusionSuccess {
+			title = "warm-vm rehearsal passed"
+		} else {
+			title = "warm-vm rehearsal failed"
+		}
+	}
+	summary := strings.TrimSpace(outcome.Summary)
+	if summary == "" {
+		if conclusion == ConclusionSuccess {
+			summary = "CoW smolvm warm-vm rehearsal passed."
+		} else {
+			summary = "CoW smolvm warm-vm rehearsal failed."
+		}
+	}
+	now := p.nowFn().UTC()
+	return p.gh.UpdateCheckRun(ctx, repo, checkRunID, CheckRunRequest{
+		Name:        CheckRunName,
+		Status:      CheckStatusCompleted,
+		Conclusion:  conclusion,
+		DetailsURL:  strings.TrimSpace(outcome.RunURL),
+		CompletedAt: &now,
+		Output: &CheckRunOutput{
+			Title:   title,
+			Summary: summary,
+			Text:    formatOutcomeText(outcome),
+		},
+	})
+}
+
+func (p *Poller) handleRehearse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	defer func() { _ = r.Body.Close() }()
+
+	var req TriggerRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxTriggerRequestBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "unexpected trailing JSON data")
+		return
+	}
+
+	res, err := p.Trigger(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrRepoNotConfigured):
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		default:
+			writeJSONError(w, http.StatusBadGateway, "rehearsal_failed", err.Error())
+		}
+		return
+	}
+
+	status := http.StatusAccepted
+	if res.SkippedDocsOnly || res.Deduplicated || res.Outcome != nil {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, res)
+}
+
+func bearerToken(hdr string) string {
+	scheme, tok, ok := strings.Cut(strings.TrimSpace(hdr), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(tok)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"error":   code,
+		"message": msg,
+	})
+}
+
+func shortSHA(sha string) string {
+	if len(sha) <= 12 {
+		return sha
+	}
+	return sha[:12]
+}
+
+func formatDocsOnlyText(files []string) string {
+	var b strings.Builder
+	b.WriteString("No runtime, manifest, workflow, or infrastructure files changed; zero worker jobs were queued.\n\n")
+	b.WriteString("### Docs/Specs Files\n")
+	limit := min(len(files), maxSummaryListFiles)
+	for _, f := range files[:limit] {
+		b.WriteString("- `")
+		b.WriteString(f)
+		b.WriteString("`\n")
+	}
+	if len(files) > limit {
+		fmt.Fprintf(&b, "- ... and %d more file(s)\n", len(files)-limit)
+	}
+	return b.String()
+}
+
+func formatQueuedText(runtimeFiles []string, desired map[string]DesiredLabel) string {
+	var b strings.Builder
+	if len(runtimeFiles) > 0 {
+		b.WriteString("### Runtime / Infrastructure Files\n")
+		limit := min(len(runtimeFiles), maxSummaryListFiles)
+		for _, f := range runtimeFiles[:limit] {
+			b.WriteString("- `")
+			b.WriteString(f)
+			b.WriteString("`\n")
+		}
+		if len(runtimeFiles) > limit {
+			fmt.Fprintf(&b, "- ... and %d more file(s)\n", len(runtimeFiles)-limit)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("### Hatchet DesiredWorkerLabels\n")
+	keys := make([]string, 0, len(desired))
+	for k := range desired {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		lbl := desired[k]
+		val := ""
+		if lbl.StrValue != nil {
+			val = *lbl.StrValue
+		} else if lbl.IntValue != nil {
+			val = fmt.Sprintf("%d", *lbl.IntValue)
+		}
+		fmt.Fprintf(&b, "- `%s` %s `%s`\n", k, lbl.Comparator, val)
+	}
+	return b.String()
+}
+
+func formatOutcomeText(o RehearsalOutcome) string {
+	var b strings.Builder
+	if o.WorkerID != "" {
+		fmt.Fprintf(&b, "- **Worker:** `%s`\n", o.WorkerID)
+	}
+	if o.BaselineHash != "" {
+		fmt.Fprintf(&b, "- **Baseline compat hash:** `%s`\n", o.BaselineHash)
+	}
+	if o.Duration > 0 {
+		fmt.Fprintf(&b, "- **Duration:** `%s`\n", o.Duration.Round(time.Millisecond))
+	}
+	if o.RunURL != "" {
+		fmt.Fprintf(&b, "- **Run URL:** %s\n", o.RunURL)
+	}
+	if o.DetailsText != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(o.DetailsText)
+	}
+	if o.Error != "" && !strings.Contains(o.DetailsText, o.Error) {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "Error: `%s`", o.Error)
+	}
+	return b.String()
+}

@@ -120,6 +120,25 @@ ext.Module("bundle_store") {
     ]
 }
 
+ext.Module("ci_rehearsal") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Outbound PR CI Rehearsal Poller & GitHub Check Runs"
+    statement = "Outbound GitHub App PR poller, fail-closed changed-file classifier, authenticated internal trigger endpoint (/api/v1/ci/rehearse), and GitHub Check Run lifecycle manager dispatching warm-vm Hatchet workflows (mounted in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    uses = [
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Poll open PRs, fetch changed files, and create/update warm-vm GitHub Check Runs via GitHub App." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Dispatch ci-rehearsal workflows with scalar capability DesiredWorkerLabels." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "CI rehearsal control module stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "CI rehearsal control module never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "CI rehearsal control module never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "CI rehearsal control module never imports external chat adapters." }
+    ]
+}
+
 ext.Module("files_policy") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -315,6 +334,10 @@ impl.Bind(ref.component("attempt_tokens")) {
 
 impl.Bind(ref.component("bundle_store")) {
     owns = [impl.glob("control-plane/internal/bundles/**")]
+}
+
+impl.Bind(ref.component("ci_rehearsal")) {
+    owns = [impl.glob("control-plane/internal/cirehearsal/**")]
 }
 
 impl.Bind(ref.component("files_policy")) {
