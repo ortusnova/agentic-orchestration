@@ -1,0 +1,275 @@
+package apihttp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+)
+
+// stewardChangeSnapshot mirrors worker-daemon/internal/steward/sources.go ChangeSnapshot
+// and httpPlanningStoreSnapshot exactly to enforce wire contract compatibility.
+type stewardChangeSnapshot struct {
+	ID            string            `json:"id"`
+	Path          string            `json:"path"`
+	Proposal      string            `json:"proposal,omitempty"`
+	Design        string            `json:"design,omitempty"`
+	TasksMarkdown string            `json:"tasks_markdown,omitempty"`
+	UpdatedAt     time.Time         `json:"updated_at"`
+	Archived      bool              `json:"archived,omitempty"`
+	ArchiveName   string            `json:"archive_name,omitempty"`
+	SupersededBy  string            `json:"superseded_by,omitempty"`
+	Files         map[string][]byte `json:"files,omitempty"`
+}
+
+type stewardPlanningStoreSnapshot struct {
+	GoalsYAML string                  `json:"goals_yaml"`
+	Changes   []stewardChangeSnapshot `json:"changes"`
+	Files     map[string]string       `json:"files,omitempty"`
+}
+
+func TestPlanningStoreSnapshot_StewardSourcesContract(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := writeMinimalValidOpenSpecStore(t)
+
+	// Add an archived change with YYYY-MM-DD- prefix and superseded_by marker.
+	archDir := filepath.Join(storeRoot, "openspec", "changes", "archive", "2026-05-01-legacy-change")
+	if err := os.MkdirAll(archDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(archDir, "proposal.md"), []byte("# Legacy\n\n**Superseded-By**: `work-ledger`\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, store.Config{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	auth, err := NewAuthenticator(AuthConfig{
+		BearerTokens: []BearerTokenConfig{
+			{Token: "op-token", Subject: "op", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	projects, err := NewProjectRegistry(ProjectRegistryConfig{
+		Projects:      []ProjectConfig{{Slug: "demo", Name: "Demo", StorePath: storeRoot}},
+		Store:         st,
+		PlanSyncStore: st,
+	})
+	if err != nil {
+		t.Fatalf("NewProjectRegistry: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	if _, err := RegisterWorkLedgerRoutes(mux, WorkLedgerConfig{
+		Auth:          auth,
+		Store:         st,
+		Projects:      projects,
+		InternalToken: "steward-internal-bearer-secret",
+	}); err != nil {
+		t.Fatalf("RegisterWorkLedgerRoutes: %v", err)
+	}
+
+	// 1. Unauthenticated -> 401 fail-closed.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth snapshot status = %d, want 401", rec.Code)
+	}
+
+	// 2. Authenticated via internal steward bearer token -> decodes into exact steward/sources.go schema.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody)
+	req.Header.Set("Authorization", "Bearer steward-internal-bearer-secret")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("steward snapshot status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+
+	var snap stewardPlanningStoreSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode into stewardPlanningStoreSnapshot: %v", err)
+	}
+	if !strings.Contains(snap.GoalsYAML, "Ship work ledger") {
+		t.Fatalf("unexpected GoalsYAML: %q", snap.GoalsYAML)
+	}
+	if snap.Files["goals.yaml"] != snap.GoalsYAML || !strings.Contains(snap.Files["openspec/plan.yaml"], "work-ledger") {
+		t.Fatalf("unexpected Files map: %+v", snap.Files)
+	}
+	if len(snap.Changes) != 2 {
+		t.Fatalf("len(Changes) = %d, want 2 (1 active + 1 archived)", len(snap.Changes))
+	}
+	active := snap.Changes[0]
+	if active.Archived || active.ID != "work-ledger" || active.Path != "openspec/changes/work-ledger" || active.Proposal == "" || active.Design == "" || active.TasksMarkdown == "" {
+		t.Fatalf("unexpected active change snapshot: %+v", active)
+	}
+	archived := snap.Changes[1]
+	if !archived.Archived || archived.ID != "legacy-change" || archived.ArchiveName != "2026-05-01-legacy-change" || archived.SupersededBy != "work-ledger" {
+		t.Fatalf("unexpected archived change snapshot: %+v", archived)
+	}
+}
+
+func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := writeMinimalValidOpenSpecStore(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	st, err := store.Open(ctx, store.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Seed goals, synced OpenSpec stories, delivery, workstream, and attention item.
+	if _, err := st.AddGoal(ctx, domain.Goal{ID: "goal-1", Title: "Consolidate control plane", Priority: 10, Project: "demo"}); err != nil {
+		t.Fatalf("AddGoal: %v", err)
+	}
+	syncer, err := store.NewPlanSyncer(store.PlanSyncConfig{Store: st, Project: "demo", StoreRoot: storeRoot})
+	if err != nil {
+		t.Fatalf("NewPlanSyncer: %v", err)
+	}
+	if _, err := syncer.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	if _, _, err := st.RecordDelivery(ctx, domain.Delivery{
+		Project: "demo", PlanKey: "work-ledger/stories-api", ForgeKind: domain.ForgeKindGitHub,
+		Repository: "ortusnova/factory", PRNumber: 55, Attribution: domain.AttributionBranch, Source: domain.DeliverySourcePoll,
+	}); err != nil {
+		t.Fatalf("RecordDelivery: %v", err)
+	}
+	if _, err := st.UpsertWorkstream(ctx, domain.Workstream{
+		ID: "ws-1", Project: "demo", PlanKey: "work-ledger/stories-api", Kind: "engineering", Status: domain.WorkstreamStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpsertWorkstream: %v", err)
+	}
+
+	auth, err := NewAuthenticator(AuthConfig{
+		BearerTokens: []BearerTokenConfig{
+			{Token: "op-token", Subject: "op", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "approver-token", Subject: "app", Username: "app", Roles: []domain.Role{domain.RoleApprover}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	projects, err := NewProjectRegistry(ProjectRegistryConfig{
+		Projects:      []ProjectConfig{{Slug: "demo", Name: "Demo", StorePath: storeRoot}},
+		Store:         st,
+		PlanSyncStore: st,
+	})
+	if err != nil {
+		t.Fatalf("NewProjectRegistry: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	mux := http.NewServeMux()
+	rt, err := RegisterWorkLedgerRoutes(mux, WorkLedgerConfig{
+		Auth:     auth,
+		Store:    st,
+		Projects: projects,
+		Logger:   logger,
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("RegisterWorkLedgerRoutes: %v", err)
+	}
+
+	doGET := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, http.NoBody)
+		req.Header.Set("Authorization", "Bearer op-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /api/v1/goals
+	rec := doGET("/api/v1/goals?status=active")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Consolidate control plane") {
+		t.Fatalf("GET /api/v1/goals = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. GET /api/v1/plan/status
+	rec = doGET("/api/v1/plan/status?project=demo")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/plan/status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var planStatus map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &planStatus); err != nil {
+		t.Fatalf("decode plan status: %v", err)
+	}
+	if planStatus["valid"] != true || planStatus["change_count"].(float64) != 1 || planStatus["deliverable_count"].(float64) != 1 {
+		t.Fatalf("unexpected plan status: %+v", planStatus)
+	}
+
+	// 3. POST /api/v1/inbox (approver) + GET /api/v1/inbox (reconciles operator tasks + runtime item)
+	postInbox := httptest.NewRequest(http.MethodPost, "/api/v1/inbox", bytes.NewBufferString(`{"kind":"incident_brief","title":"High latency","severity":"high","project":"demo"}`))
+	postInbox.Header.Set("Authorization", "Bearer approver-token")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, postInbox)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/inbox = %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = doGET("/api/v1/inbox?project=demo")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/inbox = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var inboxResp AttentionInbox
+	if err := json.Unmarshal(rec.Body.Bytes(), &inboxResp); err != nil {
+		t.Fatalf("decode inbox: %v", err)
+	}
+	if inboxResp.Counts.ByGroup["runtime"] != 1 || inboxResp.Counts.ByGroup["operator_metal"] != 1 {
+		t.Fatalf("unexpected inbox counts: %+v", inboxResp.Counts)
+	}
+
+	// 4. GET /api/v1/deliveries & GET /api/v1/workstreams & GET /api/v1/backlog/next
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/api/v1/deliveries?project=demo", "work-ledger/stories-api"},
+		{"/api/v1/workstreams?project=demo", "ws-1"},
+		{"/api/v1/backlog/next?project=demo", "Verify rollout"},
+	} {
+		rec = doGET(tc.path)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("GET %s = %d body=%s (want %q)", tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+
+	// 5. POST /api/v1/telemetry/client-error emits structured slog and enforces bounds.
+	errReq := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/client-error", bytes.NewBufferString(`{"kind":"api_http","message":"502 Bad Gateway","path":"/api/projects/demo/graph","status":502,"count":2}`))
+	errReq.Header.Set("Authorization", "Bearer op-token")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, errReq)
+	if rec.Code != http.StatusAccepted || !strings.Contains(logBuf.String(), "workbench.client_error") {
+		t.Fatalf("POST client-error = %d log=%s", rec.Code, logBuf.String())
+	}
+
+	// 6. Verify in-process GetGoals and GetPlanStatus provider methods work directly.
+	if _, err := rt.GetGoals(ctx, "active", 10); err != nil {
+		t.Fatalf("in-process GetGoals: %v", err)
+	}
+	if _, err := rt.GetPlanStatus(ctx, "work-ledger", "", 10); err != nil {
+		t.Fatalf("in-process GetPlanStatus: %v", err)
+	}
+}
