@@ -271,6 +271,29 @@ ext.Module("cp_legacy_compose") {
     runtime = "in_process_go_package"
 }
 
+ext.Module("ao_cli") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Standalone Go Operator CLI (ao)"
+    statement = "Thin operator HTTP/SSE/WS/stdio CLI client (login, goal, inbox, spec-prs, usage, approve/reject, attach, session, auth, acp-proxy, and mcp-serve) talking strictly to control_api and OIDC IdP over the wire."
+    runtime = "go_cli"
+    uses = [
+        ael.Use(ref.component("idp")) { purpose = "Authenticate human operators via RFC 8628 OIDC Device Authorization Grant or PKCE." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "CLI is a thin wire client and never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "CLI is a thin wire client and never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "CLI is a thin wire client and never imports read-only observability MCP server internals." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "CLI is a thin wire client and never imports workstream dispatch internals." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "CLI is a thin wire client and never imports chat adapter internals." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "CLI is a thin wire client and never imports attempt token internals." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "CLI is a thin wire client and never imports bundle storage internals." }
+        ael.Forbid(ref.component("story_dispatcher")) { reason = "CLI is a thin wire client and never imports story dispatcher internals." }
+        ael.Forbid(ref.component("cnpg")) { reason = "CLI never connects directly to PostgreSQL." }
+        ael.Forbid(ref.component("hatchet")) { reason = "CLI never connects directly to Hatchet." }
+    ]
+}
+
 # ============================================================================
 # Bindings for control-plane/
 # ============================================================================
@@ -348,5 +371,12 @@ impl.Bind(ref.component("cp_legacy_compose")) {
         impl.glob("control-plane/internal/pomerium/**"),
         impl.glob("control-plane/internal/workers/**"),
         impl.glob("control-plane/livetest/**"),
+    ]
+}
+
+impl.Bind(ref.component("ao_cli")) {
+    owns = [
+        impl.glob("control-plane/cmd/ao/**"),
+        impl.glob("control-plane/internal/aocli/**"),
     ]
 }
