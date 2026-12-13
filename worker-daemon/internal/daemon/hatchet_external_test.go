@@ -1,6 +1,7 @@
 package daemon_test
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -15,7 +16,12 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 
 // The daemon's optional Hatchet mode is checked here, against the package's
@@ -139,24 +145,20 @@ func TestHatchetConfiguredFollowsTheHostsToken(t *testing.T) {
 	}
 }
 
-// TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS verifies
-// that NewDefaultHatchetRuntime uses the host GitHub token path directly
-// (without copying secrets into StateDir) and gives GitHubSCM a clean
-// system-CA HTTP client without Pomerium's mTLS certificates or RootCAs.
-func TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS(t *testing.T) {
+// TestDefaultHatchetRuntimeWiresAllProductionCollaborators verifies that
+// NewDefaultHatchetRuntime wires real production collaborators with zero
+// host-local /etc/worker-daemon/github-token dependency and never leaks
+// Pomerium mTLS credentials onto the inner GitHub HTTP transport.
+func TestDefaultHatchetRuntimeWiresAllProductionCollaborators(t *testing.T) {
 	dir := t.TempDir()
 	hatchetTok := filepath.Join(dir, "hatchet-token")
 	if err := os.WriteFile(hatchetTok, []byte("hatchet-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	hostGHTokDir := t.TempDir()
-	hostGHTok := filepath.Join(hostGHTokDir, "github-token")
-	if err := os.WriteFile(hostGHTok, []byte("ghp_HostOnlySecret\n"), 0o600); err != nil {
+	ctrlTok := filepath.Join(dir, "control-token")
+	if err := os.WriteFile(ctrlTok, []byte("control-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldGH := daemon.GitHubTokenFilePath()
-	t.Cleanup(func() { daemon.SetGitHubTokenFile(oldGH) })
-	daemon.SetGitHubTokenFile(hostGHTok)
 
 	stateDir := filepath.Join(dir, "state")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
@@ -164,7 +166,15 @@ func TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS(t *testi
 	}
 	cfg := parse(t, baseDoc(stateDir, map[string]any{
 		"deploy_env": "prod",
-		"hatchet":    map[string]any{"token_file": hatchetTok},
+		"smolvm":     map[string]any{"packs": map[string]string{"agent.smolmachine": "/packs/agent.smolmachine"}},
+		"hatchet": map[string]any{
+			"token_file":         hatchetTok,
+			"control_token_file": ctrlTok,
+			"bundles_url":        "https://control.example",
+			"egress_url":         "https://egress.example:3128",
+			"review_gateway_url": "https://review.example",
+			"webdav_url":         "https://files.example",
+		},
 	}))
 	pomeriumTLS := &tls.Config{
 		MinVersion:   tls.VersionTLS12,
@@ -179,18 +189,134 @@ func TestDefaultHatchetRuntimeDoesNotCopyGitHubTokenOrReusePomeriumMTLS(t *testi
 	if _, err := os.Stat(filepath.Join(stateDir, "github-token")); !os.IsNotExist(err) {
 		t.Fatalf("StateDir must not store a copy of github-token, stat err=%v", err)
 	}
+
+	// 1. Shared Bundles client targeting ao-control /api/v1/bundles/.
+	gw, ok := r.Engineering.Workspaces.(*engineering.GitWorkspaces)
+	if !ok || gw.Bundles == nil {
+		t.Fatalf("expected *engineering.GitWorkspaces with non-nil Bundles, got %#v", r.Engineering.Workspaces)
+	}
+	cpBundles, ok := gw.Bundles.(*engineering.ControlPlaneBundles)
+	if !ok || cpBundles.Client == nil || cpBundles.Client.BaseURL != "https://control.example" {
+		t.Fatalf("expected *engineering.ControlPlaneBundles targeting https://control.example, got %#v", gw.Bundles)
+	}
+
+	// 2. MachineFactory wired to configured backend.
+	if r.MachineFactory == nil {
+		t.Fatal("expected non-nil MachineFactory")
+	}
+
+	// 3. WorkClasses, Reviewer, Diffs wired with real implementations.
+	if r.Engineering.WorkClasses == nil {
+		t.Fatal("expected non-nil Engineering.WorkClasses")
+	}
+	wc, found, err := r.Engineering.WorkClasses.ResolveWorkClass(context.Background(), "autonomous-feature")
+	if err != nil || !found || wc.ID != "autonomous-feature" {
+		t.Fatalf("WorkClasses.ResolveWorkClass(autonomous-feature) = (%+v, %v, %v)", wc, found, err)
+	}
+	reviewer, ok := r.Engineering.Reviewer.(*engineering.GatewayAdversarialReviewer)
+	if !ok || reviewer.BaseURL != "https://review.example" || reviewer.TokenFile != ctrlTok {
+		t.Fatalf("unexpected Reviewer: %#v", r.Engineering.Reviewer)
+	}
+	if r.Engineering.Diffs == nil {
+		t.Fatal("expected non-nil Engineering.Diffs")
+	}
+
+	// 4. Egress-routed SCM and neutral REST CIGate (zero host github-token, zero Pomerium TLS on inner GitHub client).
 	scm, ok := r.Engineering.SCM.(*engineering.GitHubSCM)
 	if !ok {
 		t.Fatalf("unexpected SCM type: %T", r.Engineering.SCM)
 	}
-	if scm.TokenFile != hostGHTok {
-		t.Fatalf("SCM TokenFile = %q, want %q", scm.TokenFile, hostGHTok)
+	if !scm.EgressRouted || scm.TokenFile != "" || scm.EgressProxyURL != "https://egress.example:3128" {
+		t.Fatalf("expected egress-routed GitHubSCM with empty TokenFile, got %+v", scm)
 	}
 	if scm.WorkspaceRoot != filepath.Join(stateDir, "workspaces") {
 		t.Fatalf("SCM WorkspaceRoot = %q, want %q", scm.WorkspaceRoot, filepath.Join(stateDir, "workspaces"))
 	}
 	if tr, ok := scm.HTTP.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
-		t.Fatalf("GitHubSCM HTTP client must not carry Pomerium TLSClientConfig: %+v", tr.TLSClientConfig)
+		t.Fatalf("GitHubSCM inner HTTP transport must not carry Pomerium TLSClientConfig: %+v", tr.TLSClientConfig)
+	}
+	gate, ok := r.Engineering.Gates.(*engineering.CIGate)
+	if !ok || gate.SCM != scm {
+		t.Fatalf("expected *engineering.CIGate wired to egress-routed SCM, got %#v", r.Engineering.Gates)
+	}
+
+	// 5. Shared cross-worker HTTPCheckpointStore (not host-local DirCheckpointStore).
+	httpCkpt, ok := r.Checkpoints.(*workspace.HTTPCheckpointStore)
+	if !ok || httpCkpt.Client == nil || httpCkpt.Client.BaseURL != "https://control.example" {
+		t.Fatalf("expected *workspace.HTTPCheckpointStore targeting https://control.example, got %T", r.Checkpoints)
+	}
+
+	// 6. Real interactive LeaseManager collaborators (Leaser, Broker, Callbacks) and files:// WebDAVProvider.
+	if r.Interactive == nil {
+		t.Fatal("expected non-nil Interactive LeaseManager")
+	}
+	if _, ok := r.Interactive.Leaser().(*interactive.BackendSandboxLeaser); !ok {
+		t.Fatalf("expected *interactive.BackendSandboxLeaser, got %T", r.Interactive.Leaser())
+	}
+	if _, ok := r.Interactive.Broker().(*interactive.ACPBrokerStarter); !ok {
+		t.Fatalf("expected *interactive.ACPBrokerStarter, got %T", r.Interactive.Broker())
+	}
+	if _, ok := r.Interactive.Callbacks().(*interactive.ControlPlaneCallbacks); !ok {
+		t.Fatalf("expected *interactive.ControlPlaneCallbacks, got %T", r.Interactive.Callbacks())
+	}
+	wsReg := r.Interactive.Workspaces()
+	if wsReg == nil {
+		t.Fatal("expected non-nil interactive workspace registry")
+	}
+	if err := wsReg.Validate(workspace.Binding{
+		URI:   "files://team-space/docs",
+		Mode:  workspace.ModeReadWrite,
+		Token: secret.New("webdav-tok-1234"),
+	}); err != nil {
+		t.Fatalf("expected files:// WebDAVProvider registered alongside git:// and scratch://, got error: %v", err)
+	}
+}
+
+func TestDefaultHatchetRuntimeMachineFactoryAndInvalidOverlayFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	hatchetTok := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(hatchetTok, []byte("hatchet-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBackend := &fakemachine.Backend{Dir: t.TempDir()}
+
+	cfg := parse(t, map[string]any{
+		"worker_id":     "worker-test",
+		"control_plane": map[string]any{"url": "http://127.0.0.1:1"},
+		"run_slots":     1,
+		"reserve":       map[string]any{"mem_gib": 1},
+		"floor":         map[string]any{"disk_gib": 1},
+		"state_dir":     dir,
+		"deploy_env":    "dev",
+		"smolvm":        map[string]any{"packs": map[string]string{"agent.smolmachine": "/packs/agent.smolmachine"}},
+		"hatchet":       map[string]any{"token_file": hatchetTok},
+	})
+	r, err := daemon.NewDefaultHatchetRuntimeWithBackend(cfg, fakeBackend, nil, quiet())
+	if err != nil {
+		t.Fatalf("NewDefaultHatchetRuntimeWithBackend: %v", err)
+	}
+	m, cleanup, err := r.MachineFactory(
+		context.Background(),
+		deliverable.WorkstreamContext{WorkstreamID: "ws-1", RunID: "run-1"},
+		engineering.StorySpec{StoryID: "ONS-42", Repository: "acme/app", Branch: "feat/test"},
+		deliverable.Workspace{RootDir: t.TempDir()},
+	)
+	if err != nil {
+		t.Fatalf("MachineFactory: %v", err)
+	}
+	if m == nil || m.Name() == "" {
+		t.Fatalf("expected live machine from MachineFactory, got %#v", m)
+	}
+	cleanup()
+
+	// Invalid workclass_overlay must fail closed during runtime construction.
+	badOverlay := filepath.Join(dir, "bad-workclasses.json")
+	if err := os.WriteFile(badOverlay, []byte(`{"version":"v1","unknown_field":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Hatchet.WorkClassOverlay = badOverlay
+	if _, err := daemon.NewDefaultHatchetRuntimeWithBackend(cfg, fakeBackend, nil, quiet()); err == nil {
+		t.Fatal("expected invalid workclass_overlay to fail closed")
 	}
 }
 

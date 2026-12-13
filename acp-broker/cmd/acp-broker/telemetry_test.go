@@ -177,3 +177,34 @@ func TestTelemetry_BadConfigurationStopsBeforeTheAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestTelemetry_NeutralAOEnvTagsAndStripsSessionTokenFromAgent(t *testing.T) {
+	sink := newOTLPSink(t)
+	dir := shortTempDir(t)
+	p := startBrokerProcessFlags(t, dir, []string{"-otlp-endpoint", sink.srv.URL, "-telemetry-content"}, 0, 0,
+		"AO_SESSION_ID=sess-otlp-1", "AO_RULE=review", "AO_CHAIN_ID=chain-9", "AO_DISPATCH_ID=disp-9",
+		"AO_ATTEMPT=4", "AO_SESSION_PURPOSE=work", "AO_SESSION_TOKEN=super-secret-session-token-9999",
+		"AO_CONTROL_TOKEN=super-secret-control-token-8888")
+	runOneTurn(t, p)
+
+	rec := p.recorded(t)
+	if strings.Contains(rec, "super-secret-session-token-9999") || strings.Contains(rec, "super-secret-control-token-8888") {
+		t.Fatalf("child agent inherited stripped control/session token in environ:\n%s", rec)
+	}
+	bodies, _ := sink.received()
+	all := strings.Join(bodies, "\n")
+	if len(bodies) == 0 {
+		t.Fatal("expected OTLP trace export with neutral AO_* labels")
+	}
+	for _, want := range []string{
+		`"langfuse.session.id","value":{"stringValue":"disp-9"}`,
+		`"langfuse.trace.metadata.rule","value":{"stringValue":"review"}`,
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("export lacks %s:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "super-secret-session-token-9999") || strings.Contains(all, "super-secret-control-token-8888") {
+		t.Errorf("OTLP export leaked session/control token:\n%s", all)
+	}
+}

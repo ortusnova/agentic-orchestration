@@ -13,7 +13,7 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sortieclient"
+	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sessionclient"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
 )
@@ -92,7 +92,7 @@ type telemetryPipeline struct {
 
 // startTelemetry registers the secrets the export must never carry and
 // starts the exporter. The recorder it returns feeds that exporter.
-func startTelemetry(cfg *telemetryConfig, session sortieclient.Session, logger *slog.Logger) *telemetryPipeline {
+func startTelemetry(cfg *telemetryConfig, session sessionclient.Session, logger *slog.Logger) *telemetryPipeline {
 	otlp.RegisterSecrets(session.Token, os.Environ(), cfg.headers)
 	exporter := otlp.New(otlp.Config{
 		Endpoint: cfg.endpoint,

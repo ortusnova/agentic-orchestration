@@ -148,7 +148,7 @@ type GateEvidence struct {
 	CIStatus          string // "passed", "failed", "pending"
 	CriteriaPassed    bool
 	CriteriaSummary   string
-	ClickProofsHead   string // commit SHA recorded in `sortie:click-proofs passed <sha>`
+	ClickProofsHead   string // commit SHA recorded by ao/click-proofs check run or `ao:click-proofs passed <sha>`
 	HumanApproved     bool
 	PullRequestURL    string
 	PullRequestNumber int

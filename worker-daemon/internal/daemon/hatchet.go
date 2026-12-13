@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -29,10 +31,10 @@ import (
 )
 
 // HatchetRuntime binds the Deliverable Adapter registry, the concrete
-// engineering runtime, interactive sandbox lease manager, and optional steward
-// workflows (such as release-steward) to the Hatchet worker. A daemon whose
+// engineering runtime, interactive sandbox lease manager, shared checkpoint
+// storage, and optional steward workflows to the Hatchet worker. A daemon whose
 // configuration names no Hatchet leaves it nil, and its Sortie polling runs
-// exactly as before.
+// unchanged.
 type HatchetRuntime struct {
 	// Deliverables holds every adapter a step may run.
 	Deliverables *deliverable.Registry
@@ -40,6 +42,13 @@ type HatchetRuntime struct {
 	Engineering *engineering.Adapter
 	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
 	Interactive *interactive.LeaseManager
+	// Checkpoints is the interactive workspace CheckpointStore (shared
+	// HTTPCheckpointStore targeting ao-control in production, or local
+	// DirCheckpointStore fallback when unconfigured in standalone tests).
+	Checkpoints workspace.CheckpointStore
+	// MachineFactory provisions per-session sandboxes on the daemon's
+	// configured smolvm or k8s-sandbox backend.
+	MachineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error)
 	// ReleaseSteward is the optional release-steward workflow registered on
 	// this worker when configured.
 	ReleaseSteward *releasesteward.Workflow
@@ -67,6 +76,12 @@ type EngineeringOptions struct {
 	Gates engineering.GateEvaluator
 	// SCM delivers branches and pull requests.
 	SCM engineering.SCMClient
+	// WorkClasses resolves WorkClass policies by ID from pkg/workclass.
+	WorkClasses engineering.WorkClassResolver
+	// Reviewer executes cross-model adversarial PR reviews.
+	Reviewer engineering.AdversarialReviewer
+	// Diffs inspects PR diffs for protected_paths enforcement.
+	Diffs engineering.PRDiffInspector
 }
 
 // HatchetWorkerOptions wire the Hatchet worker.
@@ -79,6 +94,11 @@ type HatchetWorkerOptions struct {
 	TLS *tls.Config
 	// Log receives the runtime's diagnostics.
 	Log *slog.Logger
+	// Backend optionally supplies the daemon's configured smolvm or k8s-sandbox
+	// machine backend for interactive leases and MachineFactory.
+	Backend machine.Backend
+	// Checkpoints optionally overrides the interactive workspace CheckpointStore.
+	Checkpoints workspace.CheckpointStore
 	// ReleaseSteward optionally registers the release-steward workflow steps
 	// on this Hatchet worker alongside the engineering steps.
 	ReleaseSteward *releasesteward.Workflow
@@ -89,7 +109,7 @@ type HatchetWorkerOptions struct {
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
 // configuration. A test supplies one that dials an in-process engine; the
-// daemon's own builds NewDefaultHatchetRuntime.
+// daemon's own builds NewDefaultHatchetRuntimeWithBackend.
 type HatchetRuntimeFactory func(cfg config.Config) (*HatchetRuntime, error)
 
 // NewHatchetRuntime wires the Deliverable Adapter registry and the
@@ -121,15 +141,20 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			return nil, err
 		}
 	}
+	cpHTTP := cp.HTTPClient(tlsConfig)
+
 	sessions := opt.Sessions
 	if sessions == nil {
-		sessions = defaultHatchetSessions(cfg, tlsConfig, opt.MachineFactory)
+		sessions = defaultHatchetSessions(cfg, tlsConfig, opt.MachineFactory, opt.Bundles)
 	}
 	adapter := &engineering.Adapter{
-		Workspaces: &engineering.GitWorkspaces{Root: opt.WorkspaceRoot, Bundles: opt.Bundles},
-		Sessions:   sessions,
-		Gates:      opt.Gates,
-		SCM:        opt.SCM,
+		Workspaces:  &engineering.GitWorkspaces{Root: opt.WorkspaceRoot, Bundles: opt.Bundles},
+		Sessions:    sessions,
+		Gates:       opt.Gates,
+		SCM:         opt.SCM,
+		WorkClasses: opt.WorkClasses,
+		Reviewer:    opt.Reviewer,
+		Diffs:       opt.Diffs,
 	}
 	deliverables := deliverable.NewRegistry()
 	if err := deliverables.Register(adapter); err != nil {
@@ -139,21 +164,17 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
+
+	ckptStore := wopt.Checkpoints
+	if ckptStore == nil {
+		ckptStore = defaultCheckpointStore(cfg, cpHTTP)
+	}
 	intMgr := wopt.Interactive
 	if intMgr == nil {
-		ckptStore := &workspace.DirCheckpointStore{
-			Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+		intMgr, err = defaultInteractiveLeaseManager(cfg, wopt.Backend, ckptStore, cpHTTP, log)
+		if err != nil {
+			return nil, err
 		}
-		wsReg := workspace.NewRegistry(
-			workspace.NewGitProvider(workspace.GitProviderConfig{Checkpoints: ckptStore}),
-			workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
-		)
-		intMgr = interactive.NewLeaseManager(interactive.ManagerConfig{
-			WorkerID:      cfg.WorkerID,
-			WorkspaceRoot: filepath.Join(cfg.StateDir, "interactive-workspaces"),
-			Workspaces:    wsReg,
-			Log:           log,
-		})
 	}
 	intStep, err := interactive.Step(intMgr)
 	if err != nil {
@@ -187,6 +208,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		Deliverables:   deliverables,
 		Engineering:    adapter,
 		Interactive:    intMgr,
+		Checkpoints:    ckptStore,
+		MachineFactory: opt.MachineFactory,
 		ReleaseSteward: wopt.ReleaseSteward,
 		Worker:         worker,
 		Steps:          steps,
@@ -211,15 +234,6 @@ func HatchetTokenFilePath() string { return hatchetTokenFile }
 // SetHatchetTokenFile is HatchetTokenFilePath's setter, for tests.
 func SetHatchetTokenFile(path string) { hatchetTokenFile = path }
 
-// githubTokenFile is where the worker host keeps its GitHub token.
-var githubTokenFile = "/etc/worker-daemon/github-token" // #nosec G101 -- a path, not a credential
-
-// GitHubTokenFilePath is the GitHub token path used by NewDefaultHatchetRuntime.
-func GitHubTokenFilePath() string { return githubTokenFile }
-
-// SetGitHubTokenFile is GitHubTokenFilePath's setter, for tests.
-func SetGitHubTokenFile(path string) { githubTokenFile = path }
-
 // HatchetConfigured returns cfg with Hatchet enabled when a host prepared a
 // Hatchet token for this worker's deploy_env and cfg names no Hatchet block;
 // cfg unchanged otherwise, so a host without Hatchet keeps Sortie polling
@@ -241,19 +255,92 @@ func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)
 	return next
 }
 
-// NewDefaultHatchetRuntime wires the runtime an operator command uses: the
-// workspace root under state_dir, GitHub delivery through the host's token
-// (never copied into state_dir and never sharing Pomerium mTLS client
-// certificates), and gh for gate evidence. It is nil, nil when cfg names no
+// NewDefaultHatchetRuntime wires the full production Hatchet runtime with real
+// collaborators: shared ao-control bundle & cross-worker checkpoint storage,
+// MachineFactory bound to the configured smolvm or k8s-sandbox backend,
+// pkg/workclass resolver, GatewayAdversarialReviewer, egress-routed GitHub SCM
+// and PRDiffInspector (zero host-local /etc/worker-daemon/github-token),
+// neutral REST CIGate (zero gh CLI shelling or sortie-* git notes), real
+// interactive SandboxLeaser/ACPBrokerStarter/ControlPlaneCallbacks, and
+// workspace.WebDAVProvider (files://). It returns nil, nil when cfg names no
 // Hatchet.
 func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
+	return NewDefaultHatchetRuntimeWithBackend(cfg, nil, tlsConfig, log)
+}
+
+// NewDefaultHatchetRuntimeWithBackend builds NewDefaultHatchetRuntime using an
+// already-initialized machine.Backend when non-nil, or constructs the backend
+// configured by cfg.Backend ("smolvm" or "k8s-sandbox").
+func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Backend, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
+	if log == nil {
+		log = slog.Default()
+	}
+	var err error
+	if tlsConfig == nil {
+		if tlsConfig, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
+			return nil, err
+		}
+	}
+	if backend == nil {
+		backend, err = buildDefaultMachineBackend(cfg, log)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init hatchet machine backend: %w", err)
+		}
+	}
+	cpHTTP := cp.HTTPClient(tlsConfig)
 	wsRoot := filepath.Join(cfg.StateDir, "workspaces")
-	scm := engineering.NewGitHubSCM(githubTokenFile, &http.Client{Timeout: 30 * time.Second})
-	scm.WorkspaceRoot = wsRoot
-	wopt := HatchetWorkerOptions{TLS: tlsConfig, Log: log}
+	controlTok := resolveControlTokenFile(cfg)
+
+	bundleClient := &cp.BundleClient{
+		BaseURL:        cmp.Or(cfg.Hatchet.BundlesURL, cfg.ControlPlane.URL),
+		HTTP:           cpHTTP,
+		TokenFile:      controlTok,
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+	}
+	bundles := &engineering.ControlPlaneBundles{Client: bundleClient}
+
+	workClasses, err := engineering.NewCatalogWorkClassResolver(cfg.Hatchet.WorkClassOverlay)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: init workclass resolver: %w", err)
+	}
+
+	var gwURL string
+	if cfg.Hatchet.ACPGateway != nil {
+		gwURL = cfg.Hatchet.ACPGateway.URL
+	}
+	reviewer := &engineering.GatewayAdversarialReviewer{
+		BaseURL:   cmp.Or(cfg.Hatchet.ReviewGatewayURL, gwURL, cfg.ControlPlane.URL),
+		TokenFile: controlTok,
+		HTTP:      cpHTTP,
+	}
+
+	scm, err := engineering.NewEgressGitHubSCM(engineering.EgressGitHubConfig{
+		EgressProxyURL: cfg.Hatchet.EgressURL,
+		EgressTLS:      tlsConfig,
+		TokenFile:      controlTok,
+		WorkspaceRoot:  wsRoot,
+		Timeout:        30 * time.Second,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("daemon: init egress GitHub SCM: %w", err)
+	}
+	gates := &engineering.CIGate{
+		SCM:     scm,
+		RepoDir: wsRoot,
+	}
+	machineFactory := defaultHatchetMachineFactory(cfg, backend)
+	ckptStore := defaultCheckpointStore(cfg, cpHTTP)
+
+	wopt := HatchetWorkerOptions{
+		TLS:         tlsConfig,
+		Log:         log,
+		Backend:     backend,
+		Checkpoints: ckptStore,
+	}
 	if cfg.Hatchet.ReleaseStewardConfig != "" {
 		rsCfg, err := releasesteward.LoadConfigFile(cfg.Hatchet.ReleaseStewardConfig)
 		if err != nil {
@@ -262,22 +349,21 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 		if rsCfg.DeployEnv != cfg.DeployEnv {
 			return nil, fmt.Errorf("daemon: release_steward_config deploy_env %q does not match worker deploy_env %q", rsCfg.DeployEnv, cfg.DeployEnv)
 		}
-		rsTLS := tlsConfig
-		if rsTLS == nil {
-			if rsTLS, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
-				return nil, err
-			}
-		}
-		wf, err := releasesteward.NewFromConfig(rsCfg, cp.HTTPClient(rsTLS), log)
+		wf, err := releasesteward.NewFromConfig(rsCfg, cpHTTP, log)
 		if err != nil {
 			return nil, fmt.Errorf("daemon: init release-steward workflow: %w", err)
 		}
 		wopt.ReleaseSteward = wf
 	}
 	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
-		WorkspaceRoot: wsRoot,
-		Gates:         &engineering.CIGate{},
-		SCM:           scm,
+		WorkspaceRoot:  wsRoot,
+		Bundles:        bundles,
+		MachineFactory: machineFactory,
+		Gates:          gates,
+		SCM:            scm,
+		WorkClasses:    workClasses,
+		Reviewer:       reviewer,
+		Diffs:          scm,
 	}, wopt)
 }
 
@@ -291,7 +377,7 @@ func (d *Daemon) startHatchet(ctx context.Context) error {
 	factory := d.HatchetRuntimeFactory
 	if factory == nil {
 		factory = func(cfg config.Config) (*HatchetRuntime, error) {
-			return NewDefaultHatchetRuntime(cfg, d.tls, d.log)
+			return NewDefaultHatchetRuntimeWithBackend(cfg, d.backend, d.tls, d.log)
 		}
 	}
 	r, err := factory(d.cfg)
@@ -328,9 +414,243 @@ func (d *Daemon) setHatchet(r *HatchetRuntime) {
 // ErrNoHatchetWorker is a Hatchet runtime that was built with no worker.
 var ErrNoHatchetWorker = errors.New("daemon: the hatchet runtime has no worker")
 
-func defaultHatchetSessions(cfg config.Config, tlsConfig *tls.Config, machineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error)) engineering.SessionExecutor {
+func resolveControlTokenFile(cfg config.Config) string {
+	if cfg.Hatchet == nil {
+		return ""
+	}
+	var acpTok string
+	if cfg.Hatchet.ACPGateway != nil {
+		acpTok = cfg.Hatchet.ACPGateway.TokenFile
+	}
+	return cmp.Or(cfg.Hatchet.ControlTokenFile, acpTok, cfg.Hatchet.TokenFile)
+}
+
+func buildDefaultMachineBackend(cfg config.Config, log *slog.Logger) (machine.Backend, error) {
+	switch cfg.Backend {
+	case "", config.BackendSmolvm:
+		cg := cfg.CgroupSettings()
+		return &machine.Smolvm{
+			Binary: cfg.Smolvm.Binary,
+			Cgroup: &machine.Cgroup{
+				Slice:          cg.Slice,
+				CPUWeight:      cg.CPUWeight,
+				IOWeight:       cg.IOWeight,
+				Nice:           cg.Nice,
+				OOMScoreAdjust: cg.OOMScoreAdjust,
+				MemoryHighPct:  cg.MemoryHighPct,
+			},
+			Log: log,
+		}, nil
+	case config.BackendK8sSandbox:
+		return NewK8sSandboxBackend(cfg, InClusterBackendOptions{})
+	default:
+		return nil, fmt.Errorf("unknown backend %q", cfg.Backend)
+	}
+}
+
+func defaultPackForConfig(cfg config.Config) string {
+	if cfg.Backend == config.BackendK8sSandbox {
+		return cfg.K8sSandboxSettings().Image
+	}
+	if len(cfg.Smolvm.Packs) > 0 {
+		keys := make([]string, 0, len(cfg.Smolvm.Packs))
+		for k := range cfg.Smolvm.Packs {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		return cfg.Smolvm.Packs[keys[0]]
+	}
+	return ""
+}
+
+func defaultCgroupForConfig(cfg config.Config) *machine.Cgroup {
+	cg := cfg.CgroupSettings()
+	return &machine.Cgroup{
+		Slice:          cg.Slice,
+		CPUWeight:      cg.CPUWeight,
+		IOWeight:       cg.IOWeight,
+		Nice:           cg.Nice,
+		OOMScoreAdjust: cg.OOMScoreAdjust,
+		MemoryHighPct:  cg.MemoryHighPct,
+	}
+}
+
+var hatchetMachineSeq atomic.Uint64
+
+func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
+	if backend == nil {
+		return nil
+	}
+	prefix := cmp.Or(cfg.MachinePrefix, config.DefaultMachinePrefix)
+	defaultPack := defaultPackForConfig(cfg)
+	cg := defaultCgroupForConfig(cfg)
+	return func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
+		seq := hatchetMachineSeq.Add(1)
+		id := cmp.Or(spec.StoryID, ws.WorkstreamID, ws.RunID, "step")
+		name := fmt.Sprintf("%s%s-%d", prefix, sanitizeMachineSegment(id), seq)
+		labels := map[string]string{
+			machine.LabelJob: id,
+		}
+		if cfg.WorkerID != "" {
+			labels[machine.LabelWorker] = cfg.WorkerID
+		}
+		mspec := machine.Spec{
+			Name:    name,
+			Pack:    defaultPack,
+			User:    cfg.Smolvm.User,
+			CPUs:    2,
+			MemMiB:  2048,
+			DiskGiB: 20,
+			Labels:  labels,
+			Share:   space.RootDir,
+			Cgroup:  cg,
+		}
+		m, err := backend.Create(ctx, mspec)
+		if err != nil {
+			return nil, nil, fmt.Errorf("daemon: create %s machine for %s: %w", backend.Name(), id, err)
+		}
+		cleanup := func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_ = m.Stop(cleanCtx)
+			_ = m.Delete(cleanCtx)
+		}
+		return m, cleanup, nil
+	}
+}
+
+func sanitizeMachineSegment(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 32; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "job"
+	}
+	return strings.ToLower(out)
+}
+
+func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client) workspace.CheckpointStore {
+	baseURL := ""
+	if cfg.Hatchet != nil {
+		baseURL = cmp.Or(cfg.Hatchet.BundlesURL, cfg.ControlPlane.URL)
+	} else {
+		baseURL = cfg.ControlPlane.URL
+	}
+	tokFile := resolveControlTokenFile(cfg)
+	if strings.TrimSpace(baseURL) != "" && strings.TrimSpace(tokFile) != "" {
+		return &workspace.HTTPCheckpointStore{
+			Client: &cp.BundleClient{
+				BaseURL:        baseURL,
+				HTTP:           cpHTTP,
+				TokenFile:      tokFile,
+				IdentityHeader: cfg.ControlPlane.IdentityHeader,
+				WorkerID:       cfg.WorkerID,
+			},
+		}
+	}
+	return &workspace.DirCheckpointStore{
+		Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+	}
+}
+
+func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, ckptStore workspace.CheckpointStore, cpHTTP *http.Client, log *slog.Logger) (*interactive.LeaseManager, error) {
+	providers := []workspace.WorkspaceProvider{
+		workspace.NewGitProvider(workspace.GitProviderConfig{Checkpoints: ckptStore}),
+		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
+	}
+	webdavBase := cfg.ControlPlane.URL
+	var webdavPrefix string
+	if cfg.Hatchet != nil {
+		webdavBase = cmp.Or(cfg.Hatchet.WebDAVURL, cfg.ControlPlane.URL)
+		webdavPrefix = cfg.Hatchet.WebDAVSpacePrefix
+	}
+	if strings.TrimSpace(webdavBase) != "" {
+		webdavProv, err := workspace.NewWebDAVProvider(workspace.WebDAVConfig{
+			BaseURL:         webdavBase,
+			SpacePathPrefix: webdavPrefix,
+			HTTPClient:      cpHTTP,
+			Logger:          log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init WebDAV workspace provider: %w", err)
+		}
+		providers = append(providers, webdavProv)
+	}
+	wsReg := workspace.NewRegistry(providers...)
+
+	controlTok := resolveControlTokenFile(cfg)
+	var (
+		leaser interactive.SandboxLeaser
+		broker interactive.BrokerStarter
+	)
+	if backend != nil {
+		bl, err := interactive.NewBackendSandboxLeaser(interactive.BackendLeaserConfig{
+			Backend:       backend,
+			WorkerID:      cfg.WorkerID,
+			MachinePrefix: cmp.Or(cfg.MachinePrefix, config.DefaultMachinePrefix) + "int-",
+			DefaultPack:   defaultPackForConfig(cfg),
+			PackResolver:  cfg.Smolvm.Pack,
+			User:          cfg.Smolvm.User,
+			Cgroup:        defaultCgroupForConfig(cfg),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init interactive sandbox leaser: %w", err)
+		}
+		leaser = bl
+		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
+			MachineLookup:   bl.Machine,
+			ControlPlaneURL: cfg.ControlPlane.URL,
+			TokenFile:       controlTok,
+			Log:             log,
+		})
+	}
+	var callbacks interactive.LeaseCallbacks
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" {
+		callbacks = interactive.NewControlPlaneCallbacks(interactive.ControlPlaneCallbacksConfig{
+			BaseURL:        cfg.ControlPlane.URL,
+			HTTP:           cpHTTP,
+			TokenFile:      controlTok,
+			IdentityHeader: cfg.ControlPlane.IdentityHeader,
+			WorkerID:       cfg.WorkerID,
+			Log:            log,
+		})
+	}
+	return interactive.NewLeaseManager(interactive.ManagerConfig{
+		WorkerID:      cfg.WorkerID,
+		WorkspaceRoot: filepath.Join(cfg.StateDir, "interactive-workspaces"),
+		Workspaces:    wsReg,
+		Leaser:        leaser,
+		Broker:        broker,
+		Callbacks:     callbacks,
+		Log:           log,
+	}), nil
+}
+
+func defaultHatchetSessions(cfg config.Config, tlsConfig *tls.Config, machineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error), bundles engineering.BundleFetcher) engineering.SessionExecutor {
+	var exportFn func(ctx context.Context, spec engineering.StorySpec, root, branch string) (string, error)
+	if cpBundles, ok := bundles.(*engineering.ControlPlaneBundles); ok && cpBundles != nil {
+		exportFn = func(ctx context.Context, spec engineering.StorySpec, root, branch string) (string, error) {
+			gw := &engineering.GitWorkspaces{Root: filepath.Dir(root)}
+			tmpBundle := filepath.Join(filepath.Dir(root), fmt.Sprintf("export-%s-%d.bundle", sanitizeMachineSegment(spec.StoryID), hatchetMachineSeq.Add(1)))
+			defer func() { _ = os.Remove(tmpBundle) }()
+			if err := gw.Export(ctx, root, branch, tmpBundle); err != nil {
+				return "", err
+			}
+			return cpBundles.UploadSnapshot(ctx, engineering.WorkstreamKey{
+				WorkstreamID: spec.StoryID,
+				Branch:       branch,
+			}, spec.StoryID, tmpBundle)
+		}
+	}
 	if cfg.Hatchet == nil || cfg.Hatchet.ACPGateway == nil {
-		return &engineering.SandboxExecutor{}
+		return &engineering.SandboxExecutor{Export: exportFn}
 	}
 	gw := cfg.Hatchet.ACPGateway
 	ks := cfg.K8sSandboxSettings()
@@ -356,5 +676,6 @@ func defaultHatchetSessions(cfg config.Config, tlsConfig *tls.Config, machineFac
 		AdvertiseHost:   cmp.Or(gw.AdvertiseHost, ks.ForwarderHost),
 		FallbackCommand: append([]string(nil), gw.FallbackCommand...),
 		MachineFactory:  machineFactory,
+		Export:          exportFn,
 	}
 }

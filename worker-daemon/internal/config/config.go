@@ -161,6 +161,35 @@ type Hatchet struct {
 	// ACPGateway optionally routes Hatchet engineering:execute_session steps
 	// centrally through agent-factory-acp-gateway (control-plane-acp-gateway).
 	ACPGateway *HatchetACPGateway `json:"acp_gateway,omitempty"`
+
+	// BundlesURL optionally overrides ControlPlane.URL as the base URL for
+	// /api/v1/bundles/ and /api/v1/checkpoints/ shared storage.
+	BundlesURL string `json:"bundles_url,omitempty"`
+
+	// EgressURL optionally names the cp-egress CONNECT proxy URL used by
+	// egress-routed GitHub SCM and CIGate REST calls.
+	EgressURL string `json:"egress_url,omitempty"`
+
+	// ReviewGatewayURL optionally overrides the LLM gateway base URL used by
+	// GatewayAdversarialReviewer (defaults to ACPGateway.URL, then ControlPlane.URL).
+	ReviewGatewayURL string `json:"review_gateway_url,omitempty"`
+
+	// WorkClassOverlay optionally names an absolute path to a workclasses.json
+	// deployment overlay loaded via pkg/workclass.LoadOverlay.
+	WorkClassOverlay string `json:"workclass_overlay,omitempty"`
+
+	// WebDAVURL optionally names the OpenCloud/WebDAV base URL for files://
+	// interactive workspaces (defaults to ControlPlane.URL).
+	WebDAVURL string `json:"webdav_url,omitempty"`
+
+	// WebDAVSpacePrefix optionally overrides the WebDAV space path prefix
+	// (defaults to "/dav/spaces").
+	WebDAVSpacePrefix string `json:"webdav_space_prefix,omitempty"`
+
+	// ControlTokenFile optionally names an absolute path to a bearer token
+	// authenticating ao-control bundle, checkpoint, review, egress, and session
+	// callback requests (defaults to ACPGateway.TokenFile, then TokenFile).
+	ControlTokenFile string `json:"control_token_file,omitempty"`
 }
 
 // HatchetACPGateway configures centralized ACP gateway session execution for
@@ -809,6 +838,36 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		if err := h.ACPGateway.normalize(); err != nil {
 			return err
 		}
+	}
+	for _, u := range []struct {
+		field string
+		ptr   *string
+	}{
+		{"hatchet.bundles_url", &h.BundlesURL},
+		{"hatchet.egress_url", &h.EgressURL},
+		{"hatchet.review_gateway_url", &h.ReviewGatewayURL},
+		{"hatchet.webdav_url", &h.WebDAVURL},
+	} {
+		if *u.ptr != "" {
+			norm, err := validateGatewayHTTPURL(u.field, *u.ptr)
+			if err != nil {
+				return err
+			}
+			*u.ptr = norm
+		}
+	}
+	for _, f := range []struct {
+		name, path string
+	}{
+		{"hatchet.workclass_overlay", h.WorkClassOverlay},
+		{"hatchet.control_token_file", h.ControlTokenFile},
+	} {
+		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
+			return fieldError(f.name, "must be an absolute path")
+		}
+	}
+	if h.WebDAVSpacePrefix != "" && (strings.ContainsRune(h.WebDAVSpacePrefix, 0) || strings.Contains(h.WebDAVSpacePrefix, "..")) {
+		return fieldError("hatchet.webdav_space_prefix", fmt.Sprintf("invalid prefix %q", h.WebDAVSpacePrefix))
 	}
 	return nil
 }
