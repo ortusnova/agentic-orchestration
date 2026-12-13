@@ -1,0 +1,90 @@
+{
+  "entities": {
+    "invariant.egress_fail_closed_through_nono": {
+      "verifier_symbols": {
+        "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
+          "file": "control-plane/internal/egress/egress_test.go",
+          "signature_hash": "fed5c482b4a9fc1347c07081a8d938d16b222c9169e6a4d8fe5945c902f1ee6f",
+          "body_hash": "a276b84fba19aecd601302a82bfa22f851002d7b8dbaf9cabc1b0ce8f43824dc"
+        }
+      }
+    },
+    "invariant.signed_git_approvals_authoritative": {
+      "verifier_symbols": {
+        "workbench::tests::planlib::test_decisions::test_an_unsigned_or_unregistered_approval_does_not_count": {
+          "file": "workbench/tests/planlib/test_decisions.py",
+          "signature_hash": "c6e3a730fd1cbe09e692efc9986745f15f76289e7b08121559412be4fac7b155",
+          "body_hash": "e33c7f3d49f3163b58ec64bad32d8479a6230d3365a866d3df5c5c917ae9ba33"
+        }
+      }
+    },
+    "invariant.workclass_fail_closed": {
+      "verifier_symbols": {
+        "control-plane::cmd::cp-egress::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
+          "file": "control-plane/cmd/cp-egress/main_test.go",
+          "signature_hash": "37c3a296a8e51f6ed537ac485ad9446f97c129a63be132b2aa2987437fec80a4",
+          "body_hash": "446653916235e6a98e5f08e43b777fab49e328ccd05330a05164f2af637d76f4"
+        },
+        "control-plane::internal::workstream::spawn_test::TestSpawnWorkstream_AuthAndUnauthorizedCallersFailClosed": {
+          "file": "control-plane/internal/workstream/spawn_test.go",
+          "signature_hash": "79c62bafeacf2196bb95943a87373fa2e6dfff3901565f2940d2fddcdebaebbd",
+          "body_hash": "36e82bb8aa5620184f5be3a9f61e8ed9f5a0096c73317203666786daba861d52"
+        }
+      }
+    },
+    "invariant.worker_capability_admission": {
+      "verifier_symbols": {
+        "workbench::tests::workbench::test_mcp_remote::test_capability_routing_nested_vs_lightweight": {
+          "file": "workbench/tests/workbench/test_mcp_remote.py",
+          "signature_hash": "eed984a6523d9bdd6963aaa2f90dd6dd09fcca694bda1f999830bcaab19632ab",
+          "body_hash": "d428b8a03ae8627a270ef48974230cd90f9f87bdd9fabecb217445bad48ed03c"
+        },
+        "worker-daemon::internal::daemon::adaptive_test::TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration": {
+          "file": "worker-daemon/internal/daemon/adaptive_test.go",
+          "signature_hash": "62e9d82ef050600278af2673365eebaf13e086bc8f110f3bd9cf7db74036e54f",
+          "body_hash": "25321ec2dcff20022160a87a8ec47d6440adfc5f565c8727c1433be55fb7742a"
+        }
+      }
+    },
+    "component.acp_gateway": {
+      "signatures": {
+        "control-plane::internal::acpgateway::gateway::Gateway::ServeHTTP": {
+          "file": "control-plane/internal/acpgateway/gateway.go",
+          "signature_hash": "39e01dd62af9ea9ee497b63f647563427e9fd3d114013c982fe87f881a4df407"
+        }
+      }
+    },
+    "component.planlib": {
+      "signatures": {
+        "workbench::src::planlib::validate::validate": {
+          "file": "workbench/src/planlib/validate.py",
+          "signature_hash": "4e522ffdd02b5b5a2243ce1cf081392fa2e9c814d6f44f9d205e6eac5986b9dc"
+        }
+      }
+    },
+    "component.workbench": {
+      "signatures": {
+        "workbench::src::workbench::app::create_app": {
+          "file": "workbench/src/workbench/app.py",
+          "signature_hash": "13aba529a9d9122776cee780081a9ff95f6bdad993ca674a684d0623cc5f4ca4"
+        }
+      }
+    },
+    "component.workclass_policy": {
+      "signatures": {
+        "control-plane::internal::workclass::evaluator::NewPolicyEvaluator": {
+          "file": "control-plane/internal/workclass/evaluator.go",
+          "signature_hash": "20c5b8f874b5ec334905d022d2adb21ee5dbdcc3fdc5eeea6022e38ee9650262"
+        }
+      }
+    },
+    "component.worker_runtime": {
+      "signatures": {
+        "worker-daemon::internal::daemon::daemon::Daemon::Declaration": {
+          "file": "worker-daemon/internal/daemon/daemon.go",
+          "signature_hash": "b857f90a5f8cac8d6465209d8f88e3e722f67bdf774911e45900afd20e408f8a"
+        }
+      }
+    }
+  }
+}

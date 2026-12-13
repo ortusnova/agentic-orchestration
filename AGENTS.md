@@ -20,3 +20,16 @@ make test
 make lint
 make -C control-plane test
 ```
+
+## Architecture Guardrails (AEL)
+
+This repository enforces internal component/module boundaries, locked public signatures, locked security/safety verifiers, and rejected architectural alternatives using **AEL** (`.ael/`):
+
+- **Before editing any file**, inspect its architectural contract: `ael --no-daemon contract <path>` (or `ael --no-daemon map` for the full subsystem map).
+- **Before committing**, run `ael --no-daemon check --strict --depth` and `python3 .github/scripts/check-no-personal-hostnames.py`.
+- **`.ael/` and `.ael/ael.lock` are architect-owned (read-only for routine PRs):** Never modify `.ael/`, weaken `forbids`, edit locked verifiers, or pass `--yes` to bypass `model/readonly-spec` unless the story explicitly requires an architect-reviewed `.ael/` update.
+- **Locked target direction (see `.ael/system.k` `Decision`s):**
+  - **One orchestrator:** Hatchet (Sortie is frozen and retiring once Hatchet Gate 3 cutover completes).
+  - **One worker binary:** `worker-daemon` across any deployment worker inventory (fold `cmd/steward-worker` back in; never add new self-hosted GitHub Actions runners or hardcode hostnames).
+  - **One lean Go control plane (`ao-control`):** Consolidate control API, `romcp`, `acp-gateway`, and pure `egress` (optional `--role=egress|control` isolation), backed by shared Go `workclass_policy` and `planlib` libraries; freeze Python `workbench` from absorbing new control-plane/policy logic.
+  - **Deployment-agnostic public repo:** Never introduce personal hostnames, private domains, or fixed machine inventories into production code or default configs.
