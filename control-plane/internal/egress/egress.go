@@ -319,9 +319,15 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			roCfg.Logger = log
 		}
 		if roCfg.Authenticator == nil {
+			internalTokens := make([]string, 0, 1+len(g.gatewayInternalTokens))
+			if strings.TrimSpace(g.controlToken) != "" {
+				internalTokens = append(internalTokens, g.controlToken)
+			}
+			internalTokens = append(internalTokens, g.gatewayInternalTokens...)
 			roCfg.Authenticator = &romcp.IntrospectAuthenticator{
 				IdentityHeader: g.identityHeader,
 				AllowedFlows:   roCfg.AllowedFlows,
+				InternalTokens: internalTokens,
 				Introspect: func(ctx context.Context, token string) (*romcp.TokenGrant, error) {
 					grant, err := g.introspect(ctx, token)
 					if err != nil || grant == nil {
