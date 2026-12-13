@@ -204,6 +204,7 @@ func TestGatewayStatusUncalibratedSeedAndUnseededNullPct(t *testing.T) {
 		Drivers:                 drivers,
 		SortieURL:               "http://127.0.0.1:1",
 		ControlToken:            controlToken,
+		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {
@@ -218,9 +219,17 @@ func TestGatewayStatusUncalibratedSeedAndUnseededNullPct(t *testing.T) {
 	registerDummyHTTPSandbox(t, gw, "d2", "JOB-UNSEEDED", 1)
 	runQuotaSessionPrompt(t, srv.URL, controlToken, "d2", "JOB-UNSEEDED", 1, "ws-2", "unseeded", "hello")
 
-	resp, err := http.Get(srv.URL + PathACPStatus)
+	stReq, err := http.NewRequest(http.MethodGet, srv.URL+PathACPStatus, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	resp, err := http.DefaultClient.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/acp/status status = %d, want 200", resp.StatusCode)
 	}
 	raw, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
@@ -325,6 +334,7 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 			Drivers:                 drivers,
 			SortieURL:               "http://127.0.0.1:1",
 			ControlToken:            controlToken,
+			RequireStatusAuth:       true,
 			AllowLoopbackSandboxURL: true,
 			Pricing:                 billing.DefaultPricing(),
 			QuotaStateFile:          quotaFile,
@@ -404,9 +414,17 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 	registerDummyHTTPSandbox(t, gw, "d-pre-restart", "JOB-SUB", attempt)
 	runQuotaSessionPrompt(t, srv.URL, controlToken, "d-pre-restart", "JOB-SUB", attempt, "ws-sub", "sub", "TOKENS:156250")
 
-	resp, err := http.Get(srv.URL + PathACPStatus)
+	reqBefore, err := http.NewRequest(http.MethodGet, srv.URL+PathACPStatus, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	reqBefore.Header.Set("Authorization", "Bearer "+controlToken)
+	resp, err := http.DefaultClient.Do(reqBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/acp/status before restart = %d, want 200", resp.StatusCode)
 	}
 	var beforeRestart StatusResponse
 	if err := json.NewDecoder(resp.Body).Decode(&beforeRestart); err != nil {
@@ -435,9 +453,17 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 		gw2.Close()
 	}()
 
-	resp2, err := http.Get(srv2.URL + PathACPStatus)
+	reqAfter, err := http.NewRequest(http.MethodGet, srv2.URL+PathACPStatus, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	reqAfter.Header.Set("Authorization", "Bearer "+controlToken)
+	resp2, err := http.DefaultClient.Do(reqAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/acp/status after restart = %d, want 200", resp2.StatusCode)
 	}
 	var afterRestart StatusResponse
 	if err := json.NewDecoder(resp2.Body).Decode(&afterRestart); err != nil {
@@ -482,6 +508,7 @@ func TestGatewayConcurrentQuotaRecordingAndStatusRace(t *testing.T) {
 		Drivers:                 drivers,
 		SortieURL:               "http://127.0.0.1:1",
 		ControlToken:            "ctrl-race",
+		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 		QuotaStateFile:          filepath.Join(t.TempDir(), "race.json"),
 	}, nil)
@@ -505,7 +532,9 @@ func TestGatewayConcurrentQuotaRecordingAndStatusRace(t *testing.T) {
 				if i%10 == 0 {
 					gw.recordQuotaTrip(resolved, "claude-sonnet-4", time.Minute)
 				}
-				resp, rerr := http.Get(srv.URL + PathACPStatus)
+				rReq, _ := http.NewRequest(http.MethodGet, srv.URL+PathACPStatus, nil)
+				rReq.Header.Set("Authorization", "Bearer ctrl-race")
+				resp, rerr := http.DefaultClient.Do(rReq)
 				if rerr == nil {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()

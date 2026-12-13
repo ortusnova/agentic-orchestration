@@ -536,6 +536,73 @@ func (p *ACPSubPool) SweepIdle(now time.Time) {
 	}
 }
 
+// EvictUserProvider immediately removes and tears down any pooled acp-sub
+// processes for (uid, provider) without writing stale or revoked credentials
+// back to OpenBao. Processes with zero active sessions are retired immediately;
+// processes with in-flight sessions are marked draining so subsequent turns
+// cannot reuse them.
+func (p *ACPSubPool) EvictUserProvider(uid, provider string) int {
+	if p == nil || uid == "" || provider == "" {
+		return 0
+	}
+	var toRetire []*pooledACPSub
+	evicted := 0
+
+	p.mu.Lock()
+	for key, proc := range p.active {
+		if key.UID != uid || key.Provider != provider {
+			continue
+		}
+		delete(p.active, key)
+		evicted++
+		proc.mu.Lock()
+		proc.draining = true
+		if proc.idleTimer != nil {
+			proc.idleTimer.Stop()
+			proc.idleTimer = nil
+		}
+		if proc.activeSessions == 0 {
+			toRetire = append(toRetire, proc)
+		} else {
+			p.draining[proc] = struct{}{}
+		}
+		proc.mu.Unlock()
+	}
+	p.mu.Unlock()
+
+	for _, proc := range toRetire {
+		p.retireProcessNoSync(proc, "credential_updated")
+	}
+	return evicted
+}
+
+func (p *ACPSubPool) retireProcessNoSync(proc *pooledACPSub, reason string) {
+	proc.closeOnce.Do(func() {
+		proc.mu.Lock()
+		proc.closed = true
+		if proc.idleTimer != nil {
+			proc.idleTimer.Stop()
+			proc.idleTimer = nil
+		}
+		proc.mu.Unlock()
+
+		if proc.agent != nil {
+			_ = proc.agent.Stop()
+		}
+		if proc.cred != nil {
+			_ = proc.cred.Cleanup()
+		}
+		if proc.workDir != "" {
+			_ = os.RemoveAll(proc.workDir)
+		}
+		p.log.Info("acp-gateway pool: retired multiplexed acp-sub process",
+			slog.String("uid", proc.key.UID),
+			slog.String("provider", proc.key.Provider),
+			slog.String("reason", reason),
+		)
+	})
+}
+
 func (p *ACPSubPool) retireProcess(ctx context.Context, proc *pooledACPSub, reason string) {
 	proc.closeOnce.Do(func() {
 		proc.mu.Lock()

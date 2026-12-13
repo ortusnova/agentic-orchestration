@@ -412,6 +412,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 		Drivers:                 drivers,
 		SortieURL:               "http://127.0.0.1:1",
 		ControlToken:            controlToken,
+		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
 		DeployEnv:               "dev",
@@ -432,9 +433,17 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 	runStubSessionPrompt(t, gwSrv.URL, controlToken, "d-local", "JOB-LOCAL", 1, "ws-local", "local-policy", secretPrompt+" "+secretCred)
 
 	// Verify GET /v1/acp/status JSON reports nullable cost_usd accurately.
-	resp, err := http.Get(gwSrv.URL + PathACPStatus)
+	stReq, err := http.NewRequest(http.MethodGet, gwSrv.URL+PathACPStatus, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	resp, err := http.DefaultClient.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/acp/status status = %d, want 200", resp.StatusCode)
 	}
 	rawStatus, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
