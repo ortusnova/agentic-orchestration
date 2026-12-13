@@ -223,9 +223,29 @@ def create_app(config: Config, **services) -> FastAPI:
         )
         if should_poll_forge:
             forge_task = asyncio.create_task(forge_sync.poll_loop(config.forge_poll_seconds, forge_stop))
+        reap_stop = asyncio.Event()
+        reap_task: asyncio.Task | None = None
+        if config.interactive_reap_seconds > 0:
+            async def _reap_loop() -> None:
+                while not reap_stop.is_set():
+                    try:
+                        await asyncio.wait_for(reap_stop.wait(), timeout=config.interactive_reap_seconds)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                    try:
+                        await interactive_sessions.reap_idle_sessions()
+                    except Exception:
+                        log.debug("interactive idle-session reap cycle failed", exc_info=True)
+
+            reap_task = asyncio.create_task(_reap_loop())
         try:
             yield
         finally:
+            if reap_task is not None:
+                reap_stop.set()
+                reap_task.cancel()
+                await asyncio.gather(reap_task, return_exceptions=True)
             if forge_task is not None:
                 forge_stop.set()
                 forge_task.cancel()

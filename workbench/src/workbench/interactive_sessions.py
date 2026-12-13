@@ -530,6 +530,10 @@ class InteractiveSessionManager:
                 metadata={"session_mode": SESSION_MODE_INTERACTIVE, "warm_pool": handle.warm_pool, **dict(metadata or {})},
             )
         except ExecutionStoreError as exc:
+            try:
+                await self.hatchet.stop_lease(sid, handle.hatchet_run_id, reason="create_failed")
+            except Exception:
+                log.debug("best-effort cleanup of lease %s failed after store error", handle.hatchet_run_id)
             raise InteractiveSessionError(exc.status, exc.code, exc.message) from exc
 
         self._emit_event(
@@ -852,7 +856,7 @@ class InteractiveSessionManager:
                 raise InteractiveSessionError(403, "model_forbidden", f"model {model_val!r} is not allowed by profile {prof.name!r}")
             catalog = await self.list_models(identity, profile=sess["profile"])
             allowed_from_gw = {m["id"] for m in catalog["models"]}
-            if allowed_from_gw and model_val not in allowed_from_gw:
+            if (self.acp_gateway is not None or allowed_from_gw) and model_val not in allowed_from_gw:
                 raise InteractiveSessionError(403, "model_not_entitled", f"model {model_val!r} is not entitled for {identity.principal}")
             prov = model_val.split("/", 1)[0] if "/" in model_val else sess["provider"]
             updated = self.store.update_interactive_session(session_id, model=model_val, provider=prov, touch_activity=True)
@@ -986,10 +990,29 @@ class InteractiveSessionManager:
             if turn.cancel_event.is_set():
                 return {"stopReason": "cancelled", "resumed": resumed, "sessionMode": SESSION_MODE_INTERACTIVE}
 
-            if self._prompt_runner is not None:
-                result = await self._prompt_runner(sess, clean_text, emit_update)
-            elif sess.get("broker_url"):
-                result = await self._forward_prompt_to_broker(sess, clean_text, emit_update, turn)
+            if self._prompt_runner is not None or sess.get("broker_url"):
+                coro = (
+                    self._prompt_runner(sess, clean_text, emit_update)
+                    if self._prompt_runner is not None
+                    else self._forward_prompt_to_broker(sess, clean_text, emit_update, turn)
+                )
+                runner_task = asyncio.create_task(coro)
+                cancel_task = asyncio.create_task(turn.cancel_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {runner_task, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_task in done and not runner_task.done():
+                        runner_task.cancel()
+                        await asyncio.gather(runner_task, return_exceptions=True)
+                        result = {"stopReason": "cancelled"}
+                    else:
+                        result = await runner_task
+                finally:
+                    if not cancel_task.done():
+                        cancel_task.cancel()
+                        await asyncio.gather(cancel_task, return_exceptions=True)
             else:
                 reply_text = f"[{sess['backend']}:{sess['profile']}] {clean_text}"
                 await emit_update(

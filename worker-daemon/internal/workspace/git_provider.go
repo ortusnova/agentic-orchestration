@@ -361,7 +361,7 @@ func cloneGitRepo(ctx context.Context, cloneURL, ref, targetDir, token string) e
 			if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
 				return fmt.Errorf("workspace: git clone failed: %w: %s", err2, strings.TrimSpace(string(out2)))
 			}
-			co := exec.CommandContext(ctx, "git", "-C", targetDir, "checkout", "--", ref) // #nosec G204 -- validated
+			co := exec.CommandContext(ctx, "git", "-C", targetDir, "checkout", "--detach", ref) // #nosec G204 -- validated (no leading dash)
 			co.Env = gitEnv("")
 			if out3, err3 := co.CombinedOutput(); err3 != nil {
 				return fmt.Errorf("workspace: git checkout %q failed: %w: %s", ref, err3, strings.TrimSpace(string(out3)))
@@ -464,7 +464,7 @@ func packGitCheckpoint(ctx context.Context, repoDir, uri string, maxBytes int64)
 	_ = bundleFile.Close()
 	defer func() { _ = os.Remove(bundlePath) }()
 
-	if _, err := runGitOutput(ctx, repoDir, "bundle", "create", bundlePath, "--all"); err != nil {
+	if _, err := runGitOutput(ctx, repoDir, "bundle", "create", bundlePath, "HEAD", "--all"); err != nil {
 		return nil, nil, nil, "", err
 	}
 	bundleBytes, err := os.ReadFile(bundlePath) // #nosec G304 -- temp file we created
@@ -633,14 +633,27 @@ func restoreGitCheckpoint(ctx context.Context, targetDir string, blob []byte, ma
 			if verr != nil {
 				return verr
 			}
-			raw, rerr := io.ReadAll(io.LimitReader(tr, maxBytes+1))
-			if rerr != nil {
-				return rerr
+			var raw []byte
+			var rerr error
+			if maxBytes > 0 {
+				limit := maxBytes - dirtyTotal
+				if limit < 0 {
+					return fmt.Errorf("%w: git checkpoint files exceed limit", ErrWorkspaceSizeLimitExceeded)
+				}
+				raw, rerr = io.ReadAll(io.LimitReader(tr, limit+1))
+				if rerr != nil {
+					return rerr
+				}
+				if int64(len(raw)) > limit {
+					return fmt.Errorf("%w: git checkpoint files exceed limit", ErrWorkspaceSizeLimitExceeded)
+				}
+			} else {
+				raw, rerr = io.ReadAll(tr)
+				if rerr != nil {
+					return rerr
+				}
 			}
 			dirtyTotal += int64(len(raw))
-			if maxBytes > 0 && dirtyTotal > maxBytes {
-				return fmt.Errorf("%w: git checkpoint files exceed limit", ErrWorkspaceSizeLimitExceeded)
-			}
 			dirtyData[cleanRel] = raw
 		}
 	}
@@ -665,7 +678,10 @@ func restoreGitCheckpoint(ctx context.Context, targetDir string, blob []byte, ma
 		return err
 	}
 	if manifest.HeadSHA != "" && manifest.Branch == "" {
-		if _, err := runGitOutput(ctx, targetDir, "checkout", "--", manifest.HeadSHA); err != nil {
+		if strings.HasPrefix(manifest.HeadSHA, "-") || !gitRefRe.MatchString(manifest.HeadSHA) {
+			return fmt.Errorf("%w: invalid checkpoint head_sha %q", ErrInvalidURI, manifest.HeadSHA)
+		}
+		if _, err := runGitOutput(ctx, targetDir, "checkout", "--detach", manifest.HeadSHA); err != nil {
 			return err
 		}
 	}

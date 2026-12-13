@@ -474,6 +474,7 @@ async def run_acp_proxy(
     stdin: TextIO,
     stdout: TextIO,
     ws_factory: Callable[[str, Mapping[str, str]], Awaitable[AsyncWSConnection]] | None = None,
+    drain_timeout: float = 2.0,
 ) -> int:
     """Bidirectional line-delimited JSON-RPC stdio-to-WebSocket ACP proxy shim."""
     if ws_factory is not None:
@@ -481,40 +482,69 @@ async def run_acp_proxy(
     else:
         ws = await SimpleWebSocketClient.connect(ws_url, headers=headers)
 
-    stop = asyncio.Event()
+    stdin_eof = asyncio.Event()
+    ws_closed = asyncio.Event()
+    all_drained = asyncio.Event()
+    pending_ids: set[str] = set()
+
+    def _id_key(val: Any) -> str:
+        return json.dumps(val, sort_keys=True, separators=(",", ":"))
 
     async def pump_stdin() -> None:
         try:
-            while not stop.is_set():
+            while not ws_closed.is_set():
                 line = await asyncio.to_thread(stdin.readline)
                 if not line:
                     break
                 text = line.strip()
                 if not text:
                     continue
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and "id" in parsed and parsed["id"] is not None and "method" in parsed:
+                        pending_ids.add(_id_key(parsed["id"]))
+                except ValueError:
+                    pass
                 await ws.send_text(text)
         finally:
-            stop.set()
+            stdin_eof.set()
+            if not pending_ids:
+                all_drained.set()
 
     async def pump_ws() -> None:
         try:
-            while not stop.is_set():
+            while not ws_closed.is_set():
                 msg = await ws.recv_text()
                 if msg is None:
                     break
-                print(msg.rstrip("\r\n"), file=stdout, flush=True)
+                cleaned = msg.rstrip("\r\n")
+                print(cleaned, file=stdout, flush=True)
+                try:
+                    parsed = json.loads(cleaned)
+                    if isinstance(parsed, dict) and "id" in parsed and parsed["id"] is not None and (
+                        "result" in parsed or "error" in parsed
+                    ):
+                        pending_ids.discard(_id_key(parsed["id"]))
+                except ValueError:
+                    pass
+                if stdin_eof.is_set() and not pending_ids:
+                    all_drained.set()
+                    break
         finally:
-            stop.set()
+            ws_closed.set()
+            all_drained.set()
 
     t_in = asyncio.create_task(pump_stdin())
     t_ws = asyncio.create_task(pump_ws())
     try:
         await asyncio.wait({t_in, t_ws}, return_when=asyncio.FIRST_COMPLETED)
-        # Allow any in-flight responses for already-sent lines to drain briefly
-        # when stdin closed cleanly (e.g., scripted editor/CLI invocations).
         if t_in.done() and not t_ws.done():
-            await asyncio.sleep(0.05)
+            try:
+                await asyncio.wait_for(all_drained.wait(), timeout=drain_timeout)
+            except asyncio.TimeoutError:
+                pass
     finally:
+        ws_closed.set()
         for task in (t_in, t_ws):
             if not task.done():
                 task.cancel()

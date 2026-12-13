@@ -184,9 +184,13 @@ class WorkclassSpec:
         budget = data.get("budget") if isinstance(data.get("budget"), Mapping) else {}
         raw_protected = scope.get("protected_paths")
         if isinstance(raw_protected, (list, tuple)):
-            protected = tuple(str(p).strip() for p in raw_protected if str(p).strip())
+            base_protected = [str(p).strip() for p in raw_protected if str(p).strip()]
         else:
-            protected = DEFAULT_PROTECTED_PATHS
+            base_protected = list(DEFAULT_PROTECTED_PATHS)
+        raw_add = scope.get("add_protected_paths")
+        if isinstance(raw_add, (list, tuple)):
+            base_protected.extend(str(p).strip() for p in raw_add if str(p).strip())
+        protected = tuple(dict.fromkeys(base_protected))
         raw_repos = scope.get("repos")
         repos = tuple(str(r).strip() for r in raw_repos if str(r).strip()) if isinstance(raw_repos, (list, tuple)) else ()
         return cls(

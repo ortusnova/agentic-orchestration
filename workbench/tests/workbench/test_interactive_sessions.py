@@ -252,9 +252,9 @@ class FakeACPGateway:
         self.connected: dict[tuple[str, str], dict[str, Any]] = {}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        principal = request.headers.get("x-principal", "")
-        groups = [g.strip() for g in request.headers.get("x-groups", "").split(",") if g.strip()]
-        session_mode = request.headers.get("x-session-mode", "")
+        principal = request.headers.get("x-ortus-principal", "")
+        groups = [g.strip() for g in request.headers.get("x-ortus-groups", "").split(",") if g.strip()]
+        session_mode = request.headers.get("x-ortus-session-mode", "")
         self.requests.append(
             {
                 "method": request.method,
@@ -1079,3 +1079,170 @@ def test_simple_websocket_client_rfc6455_roundtrip():
             return got
 
     assert asyncio.run(_run()) == 'echo:{"jsonrpc":"2.0","id":1}'
+
+
+def test_acp_websocket_cancels_in_flight_prompt_concurrently(store, tmp_path):
+    """Sending session/cancel over the same WS cancels an actively running session/prompt."""
+    store.plan([])
+    now = [time.time()]
+    provider = FakeAuthentikOIDC()
+    hatchet = FakeHatchetClient()
+    started = asyncio.Event()
+    never_finishes = asyncio.Event()
+
+    async def _blocking_runner(sess, text, emit_update):
+        started.set()
+        await emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working..."}})
+        await never_finishes.wait()
+        return {"stopReason": "end_turn"}
+
+    cfg = make_config(
+        store.root,
+        password_hash="",
+        oidc_issuer=ISSUER,
+        oidc_client_id=CLIENT_ID,
+        oidc_client_secret=CLIENT_SECRET,
+        oidc_redirect_url=REDIRECT,
+        oidc_planner_group="eng",
+        oidc_approver_group="plan-approvers",
+    )
+    oidc_client = OIDCClient(ISSUER, CLIENT_ID, CLIENT_SECRET, REDIRECT, transport=provider.transport(), now=lambda: now[0])
+    app = create_app(
+        cfg,
+        oidc=oidc_client,
+        hatchet=hatchet,
+        interactive_prompt_runner=_blocking_runner,
+        clock=lambda: now[0],
+    )
+    try:
+        client = TestClient(app)
+        tok = provider.issue_jwt(sub="ana", username="ana", groups=["eng", "plan-approvers"])
+        ws_headers = {"Authorization": f"Bearer {tok}"}
+
+        with client.websocket_connect("/api/v1/acp", headers=ws_headers) as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "session/new",
+                        "params": {"profile": "standard", "workspaceUri": "scratch://cancel-ws"},
+                    }
+                )
+            )
+            sid = json.loads(ws.receive_text())["result"]["sessionId"]
+
+            # Start a blocking prompt; wait for its initial update frame, then send session/cancel on the same WS.
+            ws.send_text(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "long task"}]},
+                    }
+                )
+            )
+            first_upd = json.loads(ws.receive_text())
+            assert first_upd["method"] == "session/update"
+
+            ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/cancel", "params": {"sessionId": sid}}))
+
+            responses: dict[int, dict[str, Any]] = {}
+            while 2 not in responses or 3 not in responses:
+                frame = json.loads(ws.receive_text())
+                if "id" in frame:
+                    responses[frame["id"]] = frame
+
+            assert responses[3]["result"]["cancelled"] is True
+            assert responses[2]["result"]["stopReason"] == "cancelled"
+    finally:
+        app.state.execution_store.close()
+        app.state.ao_store.close()
+        app.state.projects.registry.close()
+
+
+def test_workclasses_overlay_add_protected_paths_and_duplicate_lease_cleanup(store, tmp_path):
+    """Overlay add_protected_paths is enforced, empty gateway catalog fails closed, and duplicate session cleans up lease."""
+    store.plan([])
+    now = [time.time()]
+    provider = FakeAuthentikOIDC()
+    hatchet = FakeHatchetClient()
+
+    wc_file = tmp_path / "workclasses-overlay.json"
+    wc_file.write_text(
+        json.dumps(
+            {
+                "workclasses": {
+                    "autonomous-feature": {
+                        "scope": {"add_protected_paths": ["deploy/secrets/**"]},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _empty_gw(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"providers": {}, "entries": []})
+
+    empty_gateway = ACPGatewayClient("http://acp-gateway.test", "gw-token", transport=httpx.MockTransport(_empty_gw))
+    cfg = make_config(
+        store.root,
+        password_hash="",
+        oidc_issuer=ISSUER,
+        oidc_client_id=CLIENT_ID,
+        oidc_client_secret=CLIENT_SECRET,
+        oidc_redirect_url=REDIRECT,
+        oidc_planner_group="eng",
+        oidc_approver_group="plan-approvers",
+        workclasses_file=wc_file,
+    )
+    oidc_client = OIDCClient(ISSUER, CLIENT_ID, CLIENT_SECRET, REDIRECT, transport=provider.transport(), now=lambda: now[0])
+    app = create_app(cfg, oidc=oidc_client, hatchet=hatchet, acp_gateway=empty_gateway, clock=lambda: now[0])
+    try:
+        client = TestClient(app)
+        tok = provider.issue_jwt(sub="ana", username="ana", groups=["eng", "plan-approvers"])
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        r1 = client.post(
+            "/api/v1/sessions",
+            headers=headers,
+            json={"session_id": "dup-sess", "profile": "standard", "workspace_uri": "scratch://overlay"},
+        )
+        assert r1.status_code == 201
+        grant = r1.json()["capability_grant"]
+        assert "deploy/secrets/**" in grant["protected_paths"]
+        assert ".github/workflows/**" in grant["protected_paths"]
+        ok_secret, _ = evaluate_capability_action(grant, tool="write_file", path="/workspace/deploy/secrets/prod.env")
+        assert ok_secret is False
+
+        # Duplicate session_id returns 409 and stops the leaked Hatchet lease.
+        r2 = client.post(
+            "/api/v1/sessions",
+            headers=headers,
+            json={"session_id": "dup-sess", "profile": "standard", "workspace_uri": "scratch://overlay"},
+        )
+        assert r2.status_code == 409
+        assert len(hatchet.stops) == 1
+        assert hatchet.stops[0]["reason"] == "create_failed"
+
+        # Switching model when acp-gateway returns 0 entitled models fails closed (403).
+        with client.websocket_connect("/api/v1/acp", headers=headers) as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "session/set_config_option",
+                        "params": {"sessionId": "dup-sess", "configId": "model", "value": "anthropic/claude-opus-4-6"},
+                    }
+                )
+            )
+            err_frame = json.loads(ws.receive_text())
+            assert err_frame["id"] == 99
+            assert err_frame["error"]["code"] == -32003
+    finally:
+        app.state.execution_store.close()
+        app.state.ao_store.close()
+        app.state.projects.registry.close()

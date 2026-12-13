@@ -292,6 +292,8 @@ class Config:
     deploy_env: str = "prod"
     # Optional OpenObserve OTLP/HTTP endpoint for interactive session trace export.
     otlp_endpoint: str = ""
+    # Periodic idle-session hibernation reaper interval in seconds (0 disables).
+    interactive_reap_seconds: float = 30.0
 
     @property
     def proxy_auth(self) -> bool:
@@ -521,6 +523,7 @@ class Config:
             hatchet_token=_secret_from_env_or_file(env, "WORKBENCH_HATCHET_TOKEN"),
             deploy_env=env.get("WORKBENCH_DEPLOY_ENV", "").strip() or "prod",
             otlp_endpoint=env.get("WORKBENCH_OTLP_ENDPOINT", "").strip().rstrip("/"),
+            interactive_reap_seconds=float(env.get("WORKBENCH_INTERACTIVE_REAP_SECONDS", "30").strip() or "30"),
         )
 
 

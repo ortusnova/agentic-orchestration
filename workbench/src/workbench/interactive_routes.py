@@ -370,10 +370,19 @@ def interactive_router(
 
         await websocket.accept()
         send_lock = asyncio.Lock()
+        in_flight: set[asyncio.Task[None]] = set()
+        ws_closed = False
 
         async def send_json(msg: dict[str, Any]) -> None:
+            if ws_closed:
+                return
             async with send_lock:
-                await websocket.send_text(json.dumps(msg, separators=(",", ":")))
+                if ws_closed:
+                    return
+                try:
+                    await websocket.send_text(json.dumps(msg, separators=(",", ":")))
+                except (WebSocketDisconnect, RuntimeError):
+                    return
 
         try:
             while True:
@@ -527,24 +536,42 @@ def interactive_router(
                         prompt_text = _extract_prompt_text(params)
                         tool_requests = params.get("toolRequests") or params.get("tool_requests") or ()
 
-                        async def _on_update(update_obj: dict[str, Any], _sid: str = sid) -> None:
-                            await send_json(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "method": "session/update",
-                                    "params": {"sessionId": _sid, "update": update_obj},
-                                }
-                            )
+                        async def _run_prompt_task(
+                            _req_id: Any = req_id,
+                            _sid: str = sid,
+                            _prompt_text: str = prompt_text,
+                            _tool_requests: Any = tool_requests,
+                        ) -> None:
+                            async def _on_update(update_obj: dict[str, Any]) -> None:
+                                await send_json(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {"sessionId": _sid, "update": update_obj},
+                                    }
+                                )
 
-                        res = await manager.execute_prompt(
-                            who,
-                            sid,
-                            prompt_text=prompt_text,
-                            tool_requests=tool_requests,
-                            on_update=_on_update,
-                        )
-                        if req_id is not None:
-                            await send_json(_rpc_result(req_id, res))
+                            try:
+                                res = await manager.execute_prompt(
+                                    who,
+                                    _sid,
+                                    prompt_text=_prompt_text,
+                                    tool_requests=_tool_requests,
+                                    on_update=_on_update,
+                                )
+                                if _req_id is not None:
+                                    await send_json(_rpc_result(_req_id, res))
+                            except InteractiveSessionError as exc:
+                                if _req_id is not None:
+                                    await send_json(
+                                        _rpc_error(_req_id, _status_to_rpc_code(exc.status), exc.message, exc.as_dict())
+                                    )
+                            except asyncio.CancelledError:
+                                return
+
+                        task = asyncio.create_task(_run_prompt_task())
+                        in_flight.add(task)
+                        task.add_done_callback(in_flight.discard)
 
                     elif method == "session/cancel":
                         sid = str(params.get("sessionId") or params.get("session_id") or "").strip()
@@ -566,5 +593,12 @@ def interactive_router(
             # Disconnecting a thin client leaves the durable sandbox session running
             # until idle hibernation or explicit stop.
             log.debug("ACP WebSocket disconnected for %s", who.principal)
+        finally:
+            ws_closed = True
+            for task in list(in_flight):
+                if not task.done():
+                    task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
 
     return router

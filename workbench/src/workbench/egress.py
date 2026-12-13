@@ -569,11 +569,11 @@ class ACPGatewayClient:
         """Query acp-gateway ``GET /v1/providers`` for caller-entitled providers and models."""
         headers: dict[str, str] = {}
         if principal:
-            headers["X-Principal"] = principal
+            headers["X-Ortus-Principal"] = principal
         if groups:
-            headers["X-Groups"] = ",".join(str(g).strip() for g in groups if str(g).strip())
+            headers["X-Ortus-Groups"] = ",".join(str(g).strip() for g in groups if str(g).strip())
         if session_mode:
-            headers["X-Session-Mode"] = session_mode
+            headers["X-Ortus-Session-Mode"] = session_mode
         try:
             r = await self._client.get("/v1/providers", headers=headers)
         except httpx.HTTPError as exc:
@@ -609,7 +609,7 @@ class ACPGatewayClient:
         scopes: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Forward a personal provider credential connection to acp-gateway/OpenBao."""
-        headers = {"X-Principal": principal, "X-Session-Mode": "interactive"}
+        headers = {"X-Ortus-Principal": principal, "X-Ortus-Session-Mode": "interactive"}
         payload = {
             "principal": principal,
             "provider": provider,
@@ -634,7 +634,7 @@ class ACPGatewayClient:
 
     async def revoke_provider(self, *, principal: str, provider: str) -> dict[str, Any]:
         """Revoke a personal provider credential in acp-gateway/OpenBao."""
-        headers = {"X-Principal": principal, "X-Session-Mode": "interactive"}
+        headers = {"X-Ortus-Principal": principal, "X-Ortus-Session-Mode": "interactive"}
         try:
             r = await self._client.post(
                 f"/v1/auth/providers/{provider}/revoke",

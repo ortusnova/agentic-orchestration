@@ -244,6 +244,68 @@ func TestReadOnlyScratchAndGitRefuseCheckpoint(t *testing.T) {
 	}
 }
 
+func TestGitProviderDetachedCommitSHACloneCheckpointAndResume(t *testing.T) {
+	t.Parallel()
+
+	originDir := filepath.Join(t.TempDir(), "origin")
+	initTestGitRepo(t, originDir)
+
+	shaCmd := exec.Command("git", "-C", originDir, "rev-parse", "HEAD")
+	shaOut, err := shaCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v\n%s", err, string(shaOut))
+	}
+	commitSHA := strings.TrimSpace(string(shaOut))
+
+	store := &DirCheckpointStore{Dir: filepath.Join(t.TempDir(), "ckpts")}
+	prov := NewGitProvider(GitProviderConfig{
+		Checkpoints: store,
+		ResolveCloneURL: func(_ GitSpec) (string, error) {
+			return originDir, nil
+		},
+	})
+
+	ws1, err := prov.Materialize(context.Background(), Binding{
+		URI:       "git://github.com/ortusnova/demo@" + commitSHA,
+		Mode:      ModeReadWrite,
+		SessionID: "sess-detached",
+	}, filepath.Join(t.TempDir(), "ws1"))
+	if err != nil {
+		t.Fatalf("Materialize detached SHA: %v", err)
+	}
+	if ws1.ProviderMeta["head_sha"] != commitSHA {
+		t.Fatalf("head_sha = %q, want %q", ws1.ProviderMeta["head_sha"], commitSHA)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws1.LocalDir, "detached.txt"), []byte("kept\n"), 0o600); err != nil {
+		t.Fatalf("write detached.txt: %v", err)
+	}
+	syncRes, err := prov.Checkpoint(context.Background(), ws1)
+	if err != nil {
+		t.Fatalf("Checkpoint detached: %v", err)
+	}
+	if syncRes.CheckpointRef == "" {
+		t.Fatalf("expected non-empty checkpoint ref")
+	}
+
+	ws2, err := prov.Materialize(context.Background(), Binding{
+		URI:           "git://github.com/ortusnova/demo@" + commitSHA,
+		Mode:          ModeReadWrite,
+		SessionID:     "sess-detached",
+		CheckpointRef: syncRes.CheckpointRef,
+	}, filepath.Join(t.TempDir(), "ws2"))
+	if err != nil {
+		t.Fatalf("Restore detached checkpoint: %v", err)
+	}
+	if ws2.ProviderMeta["head_sha"] != commitSHA {
+		t.Fatalf("restored head_sha = %q, want %q", ws2.ProviderMeta["head_sha"], commitSHA)
+	}
+	got, err := os.ReadFile(filepath.Join(ws2.LocalDir, "detached.txt"))
+	if err != nil || string(got) != "kept\n" {
+		t.Fatalf("restored detached.txt = %q, err=%v", string(got), err)
+	}
+}
+
 func initTestGitRepo(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
