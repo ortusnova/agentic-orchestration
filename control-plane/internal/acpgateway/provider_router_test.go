@@ -83,23 +83,40 @@ func (f *fakeOpenBaoServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// List: GET /v1/secret/metadata/users/<uid>?list=true
-	if strings.HasPrefix(r.URL.Path, "/v1/secret/metadata/users/") && r.URL.Query().Get("list") == "true" {
-		uid := strings.TrimPrefix(r.URL.Path, "/v1/secret/metadata/users/")
-		uid = strings.Trim(uid, "/")
-		f.mu.Lock()
-		var keys []string
-		for k := range f.secrets {
-			if rest, ok := strings.CutPrefix(k, uid+"/"); ok {
-				keys = append(keys, rest)
+	// Delete metadata (revoke): DELETE /v1/secret/metadata/users/<uid>/<provider>
+	if rawRest, ok := strings.CutPrefix(r.URL.Path, "/v1/secret/metadata/users/"); ok {
+		rest := strings.Trim(rawRest, "/")
+		if r.Method == http.MethodDelete {
+			f.mu.Lock()
+			_, existed := f.secrets[rest]
+			delete(f.secrets, rest)
+			f.mu.Unlock()
+			if !existed {
+				http.NotFound(w, r)
+				return
 			}
-		}
-		f.mu.Unlock()
-		if len(keys) == 0 {
-			http.NotFound(w, r)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		slices.Sort(keys)
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"keys": keys}})
+		if r.URL.Query().Get("list") == "true" {
+			uid := rest
+			f.mu.Lock()
+			var keys []string
+			for k := range f.secrets {
+				if prov, ok := strings.CutPrefix(k, uid+"/"); ok {
+					keys = append(keys, prov)
+				}
+			}
+			f.mu.Unlock()
+			if len(keys) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			slices.Sort(keys)
+			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"keys": keys}})
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 
