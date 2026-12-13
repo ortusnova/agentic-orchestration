@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,7 +23,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 
@@ -40,9 +39,10 @@ type HatchetRuntime struct {
 	Engineering *engineering.Adapter
 	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
 	Interactive *interactive.LeaseManager
-	// ReleaseSteward is the optional release-steward workflow registered on
-	// this worker when configured.
-	ReleaseSteward *releasesteward.Workflow
+	// Steward holds the optional capability/role-driven steward workflows
+	// (ops-triage, ops-repair, release-steward, spec-steward, planner-steward)
+	// registered on this worker when configured.
+	Steward *steward.Runner
 	// Worker is the Hatchet worker.
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
@@ -79,9 +79,9 @@ type HatchetWorkerOptions struct {
 	TLS *tls.Config
 	// Log receives the runtime's diagnostics.
 	Log *slog.Logger
-	// ReleaseSteward optionally registers the release-steward workflow steps
-	// on this Hatchet worker alongside the engineering steps.
-	ReleaseSteward *releasesteward.Workflow
+	// Steward optionally registers enabled steward workflows on this Hatchet
+	// worker alongside the engineering and interactive steps.
+	Steward *steward.Runner
 	// Interactive optionally overrides the default interactive:sandbox-lease
 	// LeaseManager registered on this Hatchet worker.
 	Interactive *interactive.LeaseManager
@@ -160,12 +160,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		return nil, err
 	}
 	steps = append(steps, intStep)
-	if wopt.ReleaseSteward != nil {
-		rsSteps, rerr := releasesteward.Steps(wopt.ReleaseSteward)
-		if rerr != nil {
-			return nil, rerr
-		}
-		steps = append(steps, rsSteps...)
+	if wopt.Steward != nil {
+		steps = append(steps, wopt.Steward.Steps()...)
 	}
 	registry := hatchet.NewRegistry()
 	if err := registry.Register(steps...); err != nil {
@@ -184,12 +180,12 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		return nil, err
 	}
 	return &HatchetRuntime{
-		Deliverables:   deliverables,
-		Engineering:    adapter,
-		Interactive:    intMgr,
-		ReleaseSteward: wopt.ReleaseSteward,
-		Worker:         worker,
-		Steps:          steps,
+		Deliverables: deliverables,
+		Engineering:  adapter,
+		Interactive:  intMgr,
+		Steward:      wopt.Steward,
+		Worker:       worker,
+		Steps:        steps,
 	}, nil
 }
 
@@ -197,6 +193,11 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 func (r *HatchetRuntime) Run(ctx context.Context) error {
 	if r.Worker == nil {
 		return ErrNoHatchetWorker
+	}
+	if r.Steward != nil && r.Steward.RegisterOnStart() {
+		if _, err := r.Steward.RegisterWorkflowsOnWorker(ctx, r.Worker); err != nil {
+			return err
+		}
 	}
 	return r.Worker.Run(ctx)
 }
@@ -254,26 +255,11 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 	scm := engineering.NewGitHubSCM(githubTokenFile, &http.Client{Timeout: 30 * time.Second})
 	scm.WorkspaceRoot = wsRoot
 	wopt := HatchetWorkerOptions{TLS: tlsConfig, Log: log}
-	if cfg.Hatchet.ReleaseStewardConfig != "" {
-		rsCfg, err := releasesteward.LoadConfigFile(cfg.Hatchet.ReleaseStewardConfig)
-		if err != nil {
-			return nil, fmt.Errorf("daemon: load release_steward_config: %w", err)
-		}
-		if rsCfg.DeployEnv != cfg.DeployEnv {
-			return nil, fmt.Errorf("daemon: release_steward_config deploy_env %q does not match worker deploy_env %q", rsCfg.DeployEnv, cfg.DeployEnv)
-		}
-		rsTLS := tlsConfig
-		if rsTLS == nil {
-			if rsTLS, err = cp.TLSConfig(cfg.ControlPlane.TLS); err != nil {
-				return nil, err
-			}
-		}
-		wf, err := releasesteward.NewFromConfig(rsCfg, cp.HTTPClient(rsTLS), log)
-		if err != nil {
-			return nil, fmt.Errorf("daemon: init release-steward workflow: %w", err)
-		}
-		wopt.ReleaseSteward = wf
+	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
+	if err != nil {
+		return nil, err
 	}
+	wopt.Steward = stewardRunner
 	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
 		WorkspaceRoot: wsRoot,
 		Gates:         &engineering.CIGate{},
