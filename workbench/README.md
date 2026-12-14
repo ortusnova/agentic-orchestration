@@ -1,32 +1,41 @@
-# Plan workbench
+# Workbench UI
 
-Plan a software project as epics and stories, validate the plan, approve
-it, and sync it to the tracker. Then watch and steer the coding agents that
-Sortie runs on it.
+Frontend-only Svelte 5 + TypeScript single-page application (SPA) for viewing
+project dependency graphs (DAGs), monitoring workers and runs, answering
+escalations, and performing RBAC-authenticated story and HITL gate approvals.
 
-This package holds two programs:
+The legacy Python `workbench` FastAPI backend and Python `planlib` package are
+retired:
 
-- `planlib`: validates an OpenSpec store's plan (`plan.yaml` and each
-  change's `breakdown.yaml`) and builds its dependency graph.
-- `workbench`: the web application. A FastAPI backend serves the Svelte
-  frontend, reads the spec store, and talks to Sortie and to the agents'
-  `acp-broker` sessions.
+- The backend API, RBAC auth, CNPG PostgreSQL / SQLite work ledger, SSE event
+  streams, and Hatchet dispatch live in `ao-control`
+  ([`control-plane/`](../control-plane/README.md)).
+- Pure-Go OpenSpec plan validation and DAG building live in
+  [`pkg/openspec/`](../pkg/openspec/) (`openspec-plan validate` / `graph`).
+- The compiled production bundle (`frontend/dist/`) is embedded directly into
+  the `ao-control` binary (`control-plane/internal/web_ui`) during container
+  builds (`control-plane/images/ao-control.Dockerfile`).
 
-The [operator guide](docs/operator-guide.md) covers setup and every
-setting.
+See the [operator guide](docs/operator-guide.md) for local development, Vite
+proxying against `ao-control`, and building the embedded bundle.
 
 ## Develop
 
 ```sh
-uv sync
-uv run pytest
-cd frontend && npm ci && npm run check && npm test
+make test       # run Vitest unit tests (cd frontend && npx vitest run)
+make lint       # run svelte-check with --fail-on-warnings
+make frontend   # build frontend/dist/ via Vite
 ```
 
-`make wheel` builds the frontend, then a wheel that serves it.
+For hot-reload development against a running `ao-control` server on `:8793`:
+
+```sh
+cd frontend
+npm ci
+WORKBENCH_BACKEND=http://127.0.0.1:8793 npm run dev
+```
 
 ## License
 
-AGPL-3.0-or-later. A workbench serves `/api/about`, and links to its
-source from the sign-in page and the top bar. If you run a modified
-workbench for others, set `WORKBENCH_SOURCE_URL` to your source.
+AGPL-3.0-or-later, as the rest of this repository. See [../LICENSE](../LICENSE).
+`ao-control` serves `/api/about` with source link metadata rendered in the UI.
