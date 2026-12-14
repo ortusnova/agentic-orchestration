@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -378,5 +379,112 @@ func TestPlanSyncerRunPassSkipsUninitializedStoreWithoutWarning(t *testing.T) {
 	syncer.runPass(context.Background())
 	if !strings.Contains(logBuf.String(), "openspec plan sync failed") {
 		t.Fatalf("expected invalid initialized openspec dir to log warning, got logs: %s", logBuf.String())
+	}
+}
+
+func runGitTestCmd(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+}
+
+func TestPlanSyncerGitAutoHydratesEmptyDirAndPullsUpdates(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	// Build a real local bare Git remote populated with a valid OpenSpec store.
+	srcDir := buildRealOpenSpecFixture(t)
+	runGitTestCmd(t, srcDir, "init", "--initial-branch=main")
+	runGitTestCmd(t, srcDir, "add", ".")
+	runGitTestCmd(t, srcDir, "commit", "-m", "initial specs")
+
+	bareDir := t.TempDir()
+	runGitTestCmd(t, bareDir, "init", "--bare", "--initial-branch=main")
+	runGitTestCmd(t, srcDir, "remote", "add", "origin", bareDir)
+	runGitTestCmd(t, srcDir, "push", "origin", "main")
+
+	// Start with a completely empty target directory (mirroring Talos emptyDir).
+	emptyTarget := t.TempDir()
+	st := openTestStore(t, nil)
+	var syncedCalls int
+	syncer, err := NewPlanSyncer(PlanSyncConfig{
+		Store:      st,
+		Project:    "git-proj",
+		StoreRoot:  emptyTarget,
+		RepoURL:    bareDir,
+		RepoBranch: "main",
+		OnSynced: func(SyncSummary) {
+			syncedCalls++
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlanSyncer: %v", err)
+	}
+
+	syncer.runPass(context.Background())
+
+	epics, err := st.ListEpics(context.Background(), EpicFilter{Project: "git-proj"})
+	if err != nil || len(epics) != 2 {
+		t.Fatalf("expected 2 epics hydrated from git remote, got %d (err=%v)", len(epics), err)
+	}
+	stories, err := st.ListStories(context.Background(), StoryFilter{Project: "git-proj"})
+	if err != nil || len(stories) != 3 {
+		t.Fatalf("expected 3 stories hydrated from git remote, got %d (err=%v)", len(stories), err)
+	}
+	if syncedCalls != 1 {
+		t.Fatalf("expected OnSynced called once, got %d", syncedCalls)
+	}
+
+	// Push an update to the remote and ensure the second pass pulls it cleanly.
+	writeSpecFile(t, srcDir, "openspec/plan.yaml", `schema_version: 1
+changes:
+  - name: core-ledger
+    depends_on: []
+  - name: ui-console
+    depends_on: [core-ledger]
+  - name: extra-epic
+    depends_on: []
+`)
+	writeSpecFile(t, srcDir, "openspec/changes/extra-epic/proposal.md", "# Change: Extra Epic\n\n## Why\nTest pull.\n")
+	runGitTestCmd(t, srcDir, "add", ".")
+	runGitTestCmd(t, srcDir, "commit", "-m", "add extra-epic")
+	runGitTestCmd(t, srcDir, "push", "origin", "main")
+
+	syncer.runPass(context.Background())
+
+	epics, err = st.ListEpics(context.Background(), EpicFilter{Project: "git-proj"})
+	if err != nil || len(epics) != 3 {
+		t.Fatalf("expected 3 epics after git pull, got %d (err=%v)", len(epics), err)
+	}
+	if syncedCalls != 2 {
+		t.Fatalf("expected OnSynced called twice, got %d", syncedCalls)
+	}
+}
+
+func TestPlanSyncerRejectsInvalidRepoURL(t *testing.T) {
+	st := openTestStore(t, nil)
+	for _, bad := range []string{
+		"--upload-pack=evil",
+		"https://user:pass@github.com/org/repo.git",
+		"ssh://git@github.com/org/repo.git",
+		"relative/path/repo",
+	} {
+		_, err := NewPlanSyncer(PlanSyncConfig{
+			Store:     st,
+			StoreRoot: t.TempDir(),
+			RepoURL:   bad,
+		})
+		if err == nil {
+			t.Fatalf("expected NewPlanSyncer to reject repo_url %q", bad)
+		}
 	}
 }

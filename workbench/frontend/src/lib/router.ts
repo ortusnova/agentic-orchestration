@@ -1,7 +1,7 @@
 /** The app's places, kept in the URL hash so links and reloads land where they were. */
 import type { ViewState } from "./types";
 
-export type ProjectPage = "home" | "graph" | "workers";
+export type ProjectPage = "home" | "graph" | "workers" | "sessions";
 
 export type Route =
   | { name: "projects" }
@@ -13,8 +13,8 @@ export function parseRoute(hash: string): Route {
   const raw = hash.replace(/^#/, "");
   const [path, query = ""] = raw.split("?");
   const parts = path.split("/").filter(Boolean);
-  if (parts[0] === "p" && parts[1] && parts.length === 3 && parts[2] === "workers") {
-    return { name: "project", slug: decodeURIComponent(parts[1]), page: "workers", view: emptyView() };
+  if (parts[0] === "p" && parts[1] && parts.length === 3 && (parts[2] === "workers" || parts[2] === "sessions")) {
+    return { name: "project", slug: decodeURIComponent(parts[1]), page: parts[2], view: emptyView() };
   }
   if (parts[0] === "p" && parts[1] && (parts.length === 2 || (parts.length === 3 && parts[2] === "graph"))) {
     const q = new URLSearchParams(query);
@@ -37,6 +37,7 @@ export function formatRoute(route: Route): string {
       const base = `#/p/${encodeURIComponent(route.slug)}`;
       if (route.page === "home") return base;
       if (route.page === "workers") return `${base}/workers`;
+      if (route.page === "sessions") return `${base}/sessions`;
       const q = new URLSearchParams();
       if (route.view.epic) q.set("epic", route.view.epic);
       if (route.view.selected) q.set("sel", route.view.selected);
@@ -53,6 +54,8 @@ export function graphHref(slug: string, place: { epic?: string | null; selected?
 }
 
 export const workersHref = (slug: string) => formatRoute({ name: "project", slug, page: "workers", view: emptyView() });
+
+export const sessionsHref = (slug: string) => formatRoute({ name: "project", slug, page: "sessions", view: emptyView() });
 
 export const homeHref = (slug: string) => formatRoute({ name: "project", slug, page: "home", view: emptyView() });
 

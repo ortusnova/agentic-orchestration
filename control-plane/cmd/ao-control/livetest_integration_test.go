@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
 
 const liveWSGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -717,4 +719,303 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestSplitRoleControlPlumbingEndToEnd exercises the production split-role
+// topology (--role=control, --role=egress, --role=acp on separate servers) and
+// asserts every cross-component contract that single-role mocks can miss:
+//   - PlanSyncer auto-hydrating an empty spec-store from a Git remote
+//   - ProjectRegistry HatchetReader populating live fleet workers in /graph
+//   - WorkstreamRelay forwarding live SSE /events and /commands (steer) to acp-broker
+//   - Split-role romcp factory-state querying --role=egress over HTTP
+func TestSplitRoleControlPlumbingEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	const (
+		ctrlToken = "split-ctrl-token-0123456789abcdef0123456789abcdef"
+		opToken   = "split-op-token-0123456789abcdef0123456789abcdef"
+		tenantID  = "11111111-2222-3333-4444-555555555555"
+	)
+
+	// 1. Build a real local bare Git OpenSpec repository.
+	srcRepo := t.TempDir()
+	schemaSrc := filepath.Join("..", "..", "..", "pkg", "openspec", "testdata", "schemas", "planning")
+	schemaDst := filepath.Join(srcRepo, filepath.FromSlash(openspec.SchemaDir))
+	if err := os.MkdirAll(schemaDst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"plan.schema.json", "breakdown.schema.json", "plan-graph.schema.json"} {
+		raw, err := os.ReadFile(filepath.Join(schemaSrc, name))
+		if err != nil {
+			t.Fatalf("read schema %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(schemaDst, name), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile := func(rel, content string) {
+		p := filepath.Join(srcRepo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("openspec/plan.yaml", "schema_version: 1\nchanges:\n  - name: split-epic\n    depends_on: []\n")
+	writeFile("openspec/changes/split-epic/proposal.md", "# Change: Split Epic\n\n## Why\nSplit-role proof.\n")
+	writeFile("openspec/changes/split-epic/specs/plumbing/spec.md", "## ADDED Requirements\n\n### Requirement: Split Plumbing\nThe system SHALL wire split roles.\n")
+	writeFile("openspec/changes/split-epic/tasks.md", "## 1. Plumbing\n\n- [ ] 1.1 Wire split-role plumbing\n")
+	writeFile("openspec/changes/split-epic/breakdown.yaml", `schema_version: 1
+deliverables:
+  - id: wire-plumbing
+    kind: story
+    title: Wire split-role plumbing
+    repository: agentic-orchestration
+    covers: ["plumbing#Split Plumbing"]
+    depends_on: []
+    acceptance_criteria:
+      - Split-role plumbing verified end-to-end.
+`)
+	runGit := func(dir string, args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit(srcRepo, "init", "--initial-branch=main")
+	runGit(srcRepo, "add", ".")
+	runGit(srcRepo, "commit", "-m", "init specs")
+	bareRepo := t.TempDir()
+	runGit(bareRepo, "init", "--bare", "--initial-branch=main")
+	runGit(srcRepo, "remote", "add", "origin", bareRepo)
+	runGit(srcRepo, "push", "origin", "main")
+
+	// 2. Mock Hatchet v1 REST API serving active workers + runs.
+	hatchetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/tenants/" + tenantID + "/worker":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rows": []map[string]any{
+					{
+						"metadata":        map[string]any{"id": "w-smolvm-1"},
+						"name":            "worker-alpha",
+						"status":          "ACTIVE",
+						"maxRuns":         4,
+						"availableRuns":   3,
+						"lastHeartbeatAt": time.Now().UTC().Format(time.RFC3339),
+						"labels": []map[string]any{
+							{"key": "backend", "value": "smolvm"},
+							{"key": "nested", "value": "true"},
+						},
+					},
+					{
+						"metadata":        map[string]any{"id": "w-gvisor-1"},
+						"name":            "agent-sandbox-worker",
+						"status":          "ACTIVE",
+						"maxRuns":         3,
+						"availableRuns":   3,
+						"lastHeartbeatAt": time.Now().UTC().Format(time.RFC3339),
+						"labels": []map[string]any{
+							{"key": "backend", "value": "gvisor"},
+						},
+					},
+				},
+			})
+		case "/api/v1/stable/tenants/" + tenantID + "/workflow-runs":
+			_ = json.NewEncoder(w).Encode(map[string]any{"rows": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hatchetSrv.Close()
+
+	// 3. Mock acp-broker serving /events SSE and /commands steering.
+	var receivedSteerOp string
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/commands":
+			var cmd map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&cmd)
+			receivedSteerOp, _ = cmd["op"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "relayed": true, "op": receivedSteerOp})
+		case r.Method == http.MethodGet && r.URL.Path == "/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "id: 7\nevent: message\ndata: {\"type\":\"agent_chunk\",\"text\":\"live-from-broker\"}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer brokerSrv.Close()
+
+	// 4. Start split --role=egress and --role=acp servers via startRole (real production boot path).
+	dir := t.TempDir()
+	ctrlTokFile := writeTempSecret(t, dir, "control-token", ctrlToken)
+	nonoPassFile := writeTempSecret(t, dir, "nono-pass", "nono-pass-split")
+	caCert, caKey := writeTempCA(t, dir)
+	acpCfgPath := filepath.Join(dir, "acp-gateway.json")
+	if err := os.WriteFile(acpCfgPath, []byte(testValidACPPolicyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	egAddrs := startRole(t, []string{
+		"-role=egress",
+		"-egress-listen=127.0.0.1:0",
+		"-control-plane=http://127.0.0.1:18793",
+		"-control-token-file=" + ctrlTokFile,
+		"-nono=127.0.0.1:17690",
+		"-nono-pass-file=" + nonoPassFile,
+		"-llm-hosts=api.anthropic.com",
+		"-llm-ca-cert=" + caCert,
+		"-llm-ca-key=" + caKey,
+	})
+	acpAddrs := startRole(t, []string{
+		"-role=acp",
+		"-acp-listen=127.0.0.1:0",
+		"-control-plane=http://127.0.0.1:18793",
+		"-control-token-file=" + ctrlTokFile,
+		"-acp-gateway-config=" + acpCfgPath,
+	})
+
+	// 5. Start split --role=control pointing at empty spec-store + bare Git remote + Hatchet + split egress/acp.
+	emptySpecStore := t.TempDir()
+	dbPath := filepath.Join(dir, "split.db")
+	ctrlAddrs := startRole(t, []string{
+		"-role=control",
+		"-control-listen=127.0.0.1:0",
+		"-sqlite-path=" + dbPath,
+		"-spec-store=" + emptySpecStore,
+		"-spec-store-repo=" + bareRepo,
+		"-spec-store-branch=main",
+		"-plan-sync-interval=50ms",
+		"-control-token-file=" + ctrlTokFile,
+		"-session-secret=split-session-secret-0123456789abcdef",
+		"-operator-token=" + opToken,
+		"-operator-token-roles=operator,planner,approver",
+		"-egress-url=http://" + egAddrs.Egress,
+		"-acp-url=http://" + acpAddrs.ACP,
+		"-hatchet-url=" + hatchetSrv.URL,
+		"-hatchet-tenant=" + tenantID,
+		"-hatchet-token=hatchet-test-token",
+		"-readonly-mcp-enable",
+	})
+	ctrlBase := "http://" + ctrlAddrs.Control
+
+	opAuth := map[string]string{"Authorization": "Bearer " + opToken}
+
+	// Discover project slug from GET /api/projects (same path as Workbench UI & verify-live-operations).
+	status, raw := httpDoJSON(t, http.MethodGet, ctrlBase+"/api/projects", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/projects = %d %s, want 200", status, string(raw))
+	}
+	var projList struct {
+		Projects []struct {
+			Slug string `json:"slug"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(raw, &projList); err != nil || len(projList.Projects) == 0 {
+		t.Fatalf("expected non-empty /api/projects, got %s (err=%v)", string(raw), err)
+	}
+	projSlug := projList.Projects[0].Slug
+
+	// Wait for PlanSyncer to hydrate the empty spec-store from bareRepo.
+	deadline := time.Now().Add(5 * time.Second)
+	var graphResp map[string]any
+	for time.Now().Before(deadline) {
+		status, raw = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/projects/"+projSlug+"/graph", opAuth, nil)
+		if status == http.StatusOK {
+			var g map[string]any
+			if json.Unmarshal(raw, &g) == nil {
+				if nodes, ok := g["nodes"].([]any); ok && len(nodes) >= 2 {
+					graphResp = g
+					break
+				}
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if graphResp == nil {
+		t.Fatalf("PlanSyncer never hydrated empty spec-store from Git remote into /api/projects/%s/graph (last=%d %s)", projSlug, status, string(raw))
+	}
+
+	// Assert live Hatchet fleet workers are present in /graph (catches Hatchet: nil regression).
+	fleet, _ := graphResp["fleet"].(map[string]any)
+	workers, _ := fleet["workers"].([]any)
+	if fleet == nil || fleet["error"] != nil && fleet["error"] != "" || len(workers) != 2 {
+		t.Fatalf("expected reachable Hatchet with 2 live workers in /graph, got fleet=%v", fleet)
+	}
+
+	// Seed two workstreams into the shared SQLite DB: one with broker_url and one without.
+	st, err := store.Open(context.Background(), store.Config{SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("open split store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if _, err := st.UpsertWorkstream(context.Background(), domain.Workstream{
+		ID:       "ws-live-broker",
+		Project:  "default",
+		Status:   domain.WorkstreamStatusRunning,
+		Metadata: map[string]any{"broker_url": brokerSrv.URL},
+	}); err != nil {
+		t.Fatalf("UpsertWorkstream ws-live-broker: %v", err)
+	}
+	if _, err := st.UpsertWorkstream(context.Background(), domain.Workstream{
+		ID:      "ws-no-broker",
+		Project: "default",
+		Status:  domain.WorkstreamStatusQueued,
+	}); err != nil {
+		t.Fatalf("UpsertWorkstream ws-no-broker: %v", err)
+	}
+
+	// Assert POST /api/ao/workstreams/{id}/commands relays steer to acp-broker (never 501).
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/ao/workstreams/ws-live-broker/commands", opAuth, map[string]any{
+		"op":   "steer",
+		"text": "focus on tests first",
+	})
+	if status != http.StatusOK || receivedSteerOp != "steer" {
+		t.Fatalf("POST workstream steer = %d %s (receivedSteerOp=%q), want 200 steer", status, string(raw), receivedSteerOp)
+	}
+
+	// Assert workstream without broker returns 409 Conflict (never 501 workstream_relay_unconfigured).
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/ao/workstreams/ws-no-broker/commands", opAuth, map[string]any{
+		"op": "state",
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("POST workstream without broker = %d %s, want 409 Conflict", status, string(raw))
+	}
+
+	// Assert GET /api/ao/workstreams/{id}/events streams SSE from acp-broker.
+	status, _, raw = httpDoFull(t, http.MethodGet, ctrlBase+"/api/ao/workstreams/ws-live-broker/events?follow=false", opAuth, nil)
+	if status != http.StatusOK || !strings.Contains(string(raw), "live-from-broker") {
+		t.Fatalf("GET workstream events = %d %s, want 200 with live-from-broker", status, string(raw))
+	}
+
+	// Assert split-role romcp factory-state get_egress_spend calls --role=egress over HTTP.
+	mcpAuth := map[string]string{
+		"Authorization": "Bearer " + ctrlToken,
+		"Content-Type":  "application/json",
+	}
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/ro/factory-state", mcpAuth, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "get_egress_spend",
+			"arguments": map[string]any{},
+		},
+	})
+	if status != http.StatusOK || strings.Contains(string(raw), "not configured") || strings.Contains(string(raw), `"error"`) || !strings.Contains(string(raw), "jobs") {
+		t.Fatalf("romcp factory-state get_egress_spend = %d %s, want configured split-role response with jobs", status, string(raw))
+	}
 }

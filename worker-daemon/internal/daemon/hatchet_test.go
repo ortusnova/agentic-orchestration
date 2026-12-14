@@ -22,8 +22,10 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
@@ -628,25 +630,56 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 		t.Fatalf("worker actions = %v, want %q", r.Worker.Actions(), wantAction)
 	}
 
-	// Starting the Hatchet runtime must publish the ci-rehearsal workflow definition
-	// to Hatchet via v1.AdminService.PutWorkflow so ao-control triggers never fail
+	// Starting the Hatchet runtime must publish EVERY core workflow definition
+	// whose actions are registered on the worker (engineering, interactive:sandbox-lease,
+	// and ci-rehearsal) via v1.AdminService.PutWorkflow so triggers never fail
 	// with "workflow name not found".
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- r.Run(ctx) }()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if slices.Contains(engine.registeredWorkflowNames(), cirehearsal.WorkflowName) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	wantWorkflows := []string{
+		hatchet.EngineeringWorkflowName,
+		interactive.ActionSandboxLease,
+		cirehearsal.WorkflowName,
 	}
+	waitFor(t, "core workflows and worker registration", func() bool {
+		regs, _ := engine.counts()
+		if regs == 0 {
+			return false
+		}
+		got := engine.registeredWorkflowNames()
+		for _, wf := range wantWorkflows {
+			if !slices.Contains(got, wf) {
+				return false
+			}
+		}
+		return true
+	})
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("HatchetRuntime.Run: %v", err)
 	}
-	if got := engine.registeredWorkflowNames(); !slices.Contains(got, cirehearsal.WorkflowName) {
-		t.Fatalf("registered workflows = %v, want %q", got, cirehearsal.WorkflowName)
+	got := engine.registeredWorkflowNames()
+	for _, wf := range wantWorkflows {
+		if !slices.Contains(got, wf) {
+			t.Fatalf("registered workflows = %v, missing %q", got, wf)
+		}
+	}
+
+	// Contract: every action advertised by the worker MUST belong to a workflow
+	// published via PutWorkflow during startup.
+	registeredActions := map[string]bool{}
+	engine.mu.Lock()
+	for _, wf := range engine.putWorkflow {
+		for _, task := range wf.GetTasks() {
+			registeredActions[task.GetAction()] = true
+		}
+	}
+	engine.mu.Unlock()
+	for _, act := range r.Worker.Actions() {
+		if !registeredActions[act] {
+			t.Fatalf("worker advertised action %q, but HatchetRuntime.Run never published a workflow containing it (published=%v)", act, registeredActions)
+		}
 	}
 }

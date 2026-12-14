@@ -715,6 +715,10 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
+	if h.relay == nil {
+		writeError(w, http.StatusNotImplemented, "workstream_relay_unconfigured", "workstream command relay is not configured")
+		return
+	}
 	wsID := strings.TrimSpace(r.PathValue("id"))
 	if wsID == "" {
 		writeError(w, http.StatusBadRequest, "validation_error", "workstream id is required")
@@ -742,10 +746,6 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 	op := strings.ToLower(strings.TrimSpace(stringArg(cmd, "op")))
 	if !slices.Contains(allowedWorkstreamCommandOps, op) {
 		writeError(w, http.StatusBadRequest, "invalid_command", fmt.Sprintf("op must be one of %s", strings.Join(allowedWorkstreamCommandOps, ", ")))
-		return
-	}
-	if h.relay == nil {
-		writeError(w, http.StatusNotImplemented, "workstream_relay_unconfigured", "workstream command relay is not configured")
 		return
 	}
 	statusCode, respBody, err := h.relay.SendCommand(r.Context(), ws, cmd, principal)

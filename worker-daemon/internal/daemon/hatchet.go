@@ -268,33 +268,55 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	if r.CIRehearsal != nil && r.deployEnv != "" {
-		if err := r.registerCIRehearsalWorkflow(ctx); err != nil {
-			return err
+	if r.deployEnv != "" {
+		if r.Engineering != nil {
+			if err := r.registerCoreWorkflow(ctx, hatchet.EngineeringWorkflowName, func(svc *hatchet.Services) error {
+				_, err := hatchet.RegisterEngineeringWorkflow(ctx, svc, r.deployEnv)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		if r.Interactive != nil {
+			if err := r.registerCoreWorkflow(ctx, interactive.ActionSandboxLease, func(svc *hatchet.Services) error {
+				_, err := interactive.RegisterWorkflow(ctx, svc, r.deployEnv)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		if r.CIRehearsal != nil {
+			if err := r.registerCoreWorkflow(ctx, cirehearsal.WorkflowName, func(svc *hatchet.Services) error {
+				_, err := cirehearsal.RegisterWorkflow(ctx, svc, r.deployEnv, "", "", "")
+				return err
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	return r.Worker.Run(ctx)
 }
 
-func (r *HatchetRuntime) registerCIRehearsalWorkflow(ctx context.Context) error {
+func (r *HatchetRuntime) registerCoreWorkflow(ctx context.Context, workflowName string, registerFn func(*hatchet.Services) error) error {
 	if r.Worker.Conn() == nil {
 		if err := r.Worker.Connect(ctx); err != nil {
 			return err
 		}
 	}
-	if _, err := cirehearsal.RegisterWorkflow(ctx, r.Worker.Services(), r.deployEnv, "", "", ""); err != nil {
+	if err := registerFn(r.Worker.Services()); err != nil {
 		if status.Code(err) == codes.Unimplemented {
 			if r.log != nil {
-				r.log.Warn("hatchet engine does not implement AdminService.PutWorkflow; skipping ci-rehearsal workflow registration")
+				r.log.Warn("hatchet engine does not implement AdminService.PutWorkflow; skipping workflow registration",
+					slog.String("workflow", workflowName))
 			}
 			return nil
 		}
-		return fmt.Errorf("daemon: register ci-rehearsal workflow: %w", err)
+		return fmt.Errorf("daemon: register %s workflow: %w", workflowName, err)
 	}
 	if r.log != nil {
-		r.log.Info("registered ci-rehearsal workflow with hatchet",
+		r.log.Info("registered workflow with hatchet",
 			slog.String("deploy_env", r.deployEnv),
-			slog.String("workflow", cirehearsal.WorkflowName))
+			slog.String("workflow", workflowName))
 	}
 	return nil
 }

@@ -1,7 +1,7 @@
 /** Who is signed in, for the whole app. The backend's role checks are the
  * ones that count; this only hides what the person cannot do. */
 
-export type Role = "planner" | "approver";
+export type Role = "operator" | "planner" | "approver";
 
 export interface Identity {
   name: string;

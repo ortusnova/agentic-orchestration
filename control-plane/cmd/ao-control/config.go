@@ -71,6 +71,8 @@ type Config struct {
 	DatabaseURL           string
 	SQLitePath            string
 	SpecStorePath         string
+	SpecStoreRepo         string
+	SpecStoreBranch       string
 	PlanSyncInterval      time.Duration
 	SessionSecret         string
 	SessionSecretFile     string
@@ -186,6 +188,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.DatabaseURL, "database-url", firstNonEmpty(os.Getenv("AO_DATABASE_URL"), os.Getenv("DATABASE_URL")), "PostgreSQL (CNPG) or sqlite:/// database URL (env: AO_DATABASE_URL)")
 	fs.StringVar(&cfg.SQLitePath, "sqlite-path", os.Getenv("AO_SQLITE_PATH"), "SQLite fallback database path when -database-url is empty (empty uses :memory:)")
 	fs.StringVar(&cfg.SpecStorePath, "spec-store", os.Getenv("AO_SPEC_STORE"), "optional local OpenSpec spec-store directory for PlanSyncer and declarative projects")
+	fs.StringVar(&cfg.SpecStoreRepo, "spec-store-repo", os.Getenv("AO_SPEC_STORE_REPO"), "optional Git repo slug or URL (e.g. org/specs or https://...) cloned into -spec-store (defaults to workclasses.json planning_store.repo)")
+	fs.StringVar(&cfg.SpecStoreBranch, "spec-store-branch", os.Getenv("AO_SPEC_STORE_BRANCH"), "optional Git branch for -spec-store-repo (defaults to workclasses.json planning_store.branch or main)")
 	fs.DurationVar(&cfg.PlanSyncInterval, "plan-sync-interval", 30*time.Second, "PlanSyncer background poll interval")
 
 	// Auth flags (all 4 coexisting modes)

@@ -84,6 +84,40 @@ export interface StoryDecisionResponse {
   audit_id?: number;
 }
 
+export interface BrokerCommandBody {
+  op: "steer" | "prompt" | "permit" | "interrupt" | "handback" | "state";
+  text?: string;
+  id?: string;
+  option_id?: string;
+}
+
+export interface InteractiveSession {
+  id: string;
+  owner_principal?: string;
+  status: string;
+  model?: string;
+  profile?: string;
+  workclass?: string;
+  worker_host?: string;
+  broker_url?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  alias?: string;
+  provider?: string;
+  billing_mode?: string;
+}
+
+export interface CreateSessionBody {
+  model?: string;
+  profile?: string;
+  workclass?: string;
+  workspace?: string;
+}
+
 export const api = {
   me: () => request<{ signed_in: boolean; mode: "oidc" | "local" | "proxy"; identity: Identity }>("GET", "/api/me"),
   authMode: () => request<{ mode: "oidc" | "local" | "proxy" }>("GET", "/api/auth/mode"),
@@ -108,6 +142,23 @@ export const api = {
     request<StoryDecisionResponse>("POST", `/api/v1/stories/${encodeURIComponent(storyId)}/reject`, body),
   cancelStory: (storyId: string, body: StoryDecisionBody = {}) =>
     request<StoryDecisionResponse>("POST", `/api/v1/stories/${encodeURIComponent(storyId)}/cancel`, body),
+  workstreamEventsUrl: (workstreamId: string) =>
+    `/api/ao/workstreams/${encodeURIComponent(workstreamId)}/events`,
+  workstreamCommand: (workstreamId: string, body: BrokerCommandBody) =>
+    request<Record<string, unknown>>("POST", `/api/ao/workstreams/${encodeURIComponent(workstreamId)}/commands`, body),
+  sessions: (all = false) =>
+    request<{ sessions: InteractiveSession[]; total: number }>("GET", all ? "/api/v1/sessions?all=true" : "/api/v1/sessions"),
+  createSession: (body: CreateSessionBody) =>
+    request<{ session: InteractiveSession }>("POST", "/api/v1/sessions", body),
+  sessionEventsUrl: (sessionId: string) =>
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/events`,
+  sessionCommand: (sessionId: string, body: BrokerCommandBody) =>
+    request<Record<string, unknown>>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/commands`, body),
+  checkpointSession: (sessionId: string) =>
+    request<Record<string, unknown>>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {}),
+  stopSession: (sessionId: string) =>
+    request<Record<string, unknown>>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {}),
+  models: () => request<{ models: ModelCatalogEntry[]; default_model?: string }>("GET", "/api/v1/models"),
 };
 
 export const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`;

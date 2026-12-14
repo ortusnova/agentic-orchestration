@@ -3,13 +3,14 @@
   import { api, ApiError, projectApi, subscribeGraph, type BudgetOverrideBody, type EgressUsage } from "../lib/api";
   import { changedStories } from "../lib/home";
   import { GraphModel } from "../lib/model";
-  import { graphHref, homeHref, workersHref, type ProjectPage } from "../lib/router";
+  import { graphHref, homeHref, sessionsHref, workersHref, type ProjectPage } from "../lib/router";
   import { httpSpecs } from "../lib/spec";
   import { httpSync } from "../lib/sync";
   import { emptyGraph, type GraphNode, type MergedGraph, type ViewState } from "../lib/types";
   import ContextCard from "./ContextCard.svelte";
   import GraphPane from "./GraphPane.svelte";
   import HomePage from "./HomePage.svelte";
+  import SessionsPage from "./SessionsPage.svelte";
   import Shell from "./Shell.svelte";
   import SyncStatus from "./SyncStatus.svelte";
   import WorkerPane from "./WorkerPane.svelte";
@@ -35,6 +36,7 @@
     { label: "Home", href: homeHref(slug), current: page === "home" },
     { label: "Graph", href: graphHref(slug), current: page === "graph" },
     { label: "Workers", href: workersHref(slug), current: page === "workers" },
+    { label: "Sessions", href: sessionsHref(slug), current: page === "sessions" },
   ]);
 
   const title = $derived(name ? `${name} · Plan workbench` : "Plan workbench");
@@ -171,6 +173,14 @@
         <SyncStatus status={doc.sync} onretry={() => sync.retry()} />
       {/snippet}
     </WorkersPage>
+  </div>
+{:else if page === "sessions"}
+  <div class="home-page">
+    <SessionsPage {slug} projectName={name} {tabs}>
+      {#snippet actions()}
+        <SyncStatus status={doc.sync} onretry={() => sync.retry()} />
+      {/snippet}
+    </SessionsPage>
   </div>
 {:else}
   <Shell>

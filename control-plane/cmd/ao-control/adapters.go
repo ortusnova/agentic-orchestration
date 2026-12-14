@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -773,4 +775,444 @@ func (d *httpHatchetTaskDispatcher) CancelTask(ctx context.Context, _, workflowR
 		return fmt.Errorf("hatchet cancel returned %d: %s", code, strings.TrimSpace(string(raw)))
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Production apihttp.HatchetReader over Hatchet v1 REST API
+// ---------------------------------------------------------------------------
+
+type httpHatchetReader struct {
+	baseURL string
+	tenant  string
+	token   string
+	client  *http.Client
+}
+
+func newHTTPHatchetReader(baseURL, tenant, token string) *httpHatchetReader {
+	return &httpHatchetReader{
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		tenant:  strings.TrimSpace(tenant),
+		token:   strings.TrimSpace(token),
+		client:  &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+func (h *httpHatchetReader) doGetJSON(ctx context.Context, fullURL string) (any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil) // #nosec G704 -- operator-configured Hatchet API URL
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if h.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	resp, err := h.client.Do(req) // #nosec G704 -- operator-configured Hatchet API URL
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("hatchet returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out any
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return map[string]any{}, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (h *httpHatchetReader) ListWorkers(ctx context.Context) ([]apihttp.HatchetWorker, error) {
+	if h == nil || h.baseURL == "" || h.tenant == "" {
+		return nil, nil
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/tenants/%s/worker", h.baseURL, url.PathEscape(h.tenant))
+	data, err := h.doGetJSON(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	var rawRows []any
+	if m, ok := data.(map[string]any); ok {
+		if rows, ok := m["rows"].([]any); ok {
+			rawRows = rows
+		}
+	} else if rows, ok := data.([]any); ok {
+		rawRows = rows
+	}
+
+	out := make([]apihttp.HatchetWorker, 0, len(rawRows))
+	for _, item := range rawRows {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		status := strings.ToUpper(strings.TrimSpace(mapString(m, "status")))
+		if status == "INACTIVE" {
+			continue
+		}
+		id := mapString(m, "id")
+		if id == "" {
+			if meta, ok := m["metadata"].(map[string]any); ok {
+				id = mapString(meta, "id")
+			}
+		}
+		name := firstNonEmpty(mapString(m, "name"), id)
+		maxRuns := mapInt(m, "maxRuns")
+		availRuns := mapInt(m, "availableRuns")
+		active := max(0, maxRuns-availRuns)
+		if sc, ok := m["slotConfig"].(map[string]any); ok {
+			if def, ok := sc["default"].(map[string]any); ok {
+				if lim := mapInt(def, "limit"); lim > 0 {
+					maxRuns = lim
+				}
+				if av := mapInt(def, "available"); av >= 0 && maxRuns >= av {
+					active = maxRuns - av
+				}
+			}
+		}
+		var labels []string
+		if rawLabels, ok := m["labels"].([]any); ok {
+			for _, rl := range rawLabels {
+				lm, ok := rl.(map[string]any)
+				if !ok {
+					continue
+				}
+				k := strings.TrimSpace(mapString(lm, "key"))
+				v := strings.TrimSpace(mapString(lm, "value"))
+				if k != "" {
+					if v != "" {
+						labels = append(labels, k+"="+v)
+					} else {
+						labels = append(labels, k)
+					}
+				}
+			}
+		}
+		var lastSeen *float64
+		if ts := parseRFC3339Epoch(mapString(m, "lastHeartbeatAt")); ts != nil {
+			lastSeen = ts
+		}
+		out = append(out, apihttp.HatchetWorker{
+			ID:       id,
+			Name:     name,
+			Status:   firstNonEmpty(status, "ACTIVE"),
+			Slots:    maxRuns,
+			Active:   active,
+			Labels:   labels,
+			LastSeen: lastSeen,
+		})
+	}
+	return out, nil
+}
+
+func (h *httpHatchetReader) ListRuns(ctx context.Context, limit int) ([]apihttp.HatchetRun, error) {
+	if h == nil || h.baseURL == "" || h.tenant == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	u, err := url.Parse(fmt.Sprintf("%s/api/v1/stable/tenants/%s/workflow-runs", h.baseURL, url.PathEscape(h.tenant)))
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	q.Set("limit", strconv.Itoa(limit))
+	q.Set("since", time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339))
+	q.Set("only_tasks", "false")
+	u.RawQuery = q.Encode()
+
+	data, err := h.doGetJSON(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	var rawRuns []any
+	if m, ok := data.(map[string]any); ok {
+		if rows, ok := m["rows"].([]any); ok {
+			rawRuns = rows
+		} else if rows, ok := m["runs"].([]any); ok {
+			rawRuns = rows
+		}
+	} else if rows, ok := data.([]any); ok {
+		rawRuns = rows
+	}
+
+	out := make([]apihttp.HatchetRun, 0, len(rawRuns))
+	for _, item := range rawRuns {
+		if len(out) >= limit {
+			break
+		}
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := mapString(m, "id")
+		if id == "" {
+			if meta, ok := m["metadata"].(map[string]any); ok {
+				id = mapString(meta, "id")
+			}
+		}
+		wfName := firstNonEmpty(mapString(m, "workflowName"), mapString(m, "displayName"))
+		wfID := mapString(m, "workflowId")
+		status := strings.ToUpper(strings.TrimSpace(mapString(m, "status")))
+		planKey := mapString(m, "planKey")
+		if meta, ok := m["additionalMetadata"].(map[string]any); ok {
+			if planKey == "" {
+				planKey = firstNonEmpty(mapString(meta, "plan_key"), mapString(meta, "story_id"))
+			}
+		}
+		out = append(out, apihttp.HatchetRun{
+			ID:           id,
+			WorkflowID:   wfID,
+			WorkflowName: wfName,
+			Status:       status,
+			PlanKey:      planKey,
+			WorkerID:     mapString(m, "workerId"),
+			WorkerName:   mapString(m, "workerName"),
+			StartedAt:    parseRFC3339Epoch(firstNonEmpty(mapString(m, "startedAt"), mapString(m, "createdAt"))),
+			FinishedAt:   parseRFC3339Epoch(mapString(m, "finishedAt")),
+			Error:        mapString(m, "errorMessage"),
+		})
+	}
+	return out, nil
+}
+
+func mapString(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(t)
+	default:
+		return ""
+	}
+}
+
+func mapInt(m map[string]any, key string) int {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(t))
+		return n
+	default:
+		return 0
+	}
+}
+
+func parseRFC3339Epoch(raw string) *float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			sec := float64(t.UnixNano()) / 1e9
+			return &sec
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Production apihttp.WorkstreamRelay forwarding SSE/commands to acp-broker
+// ---------------------------------------------------------------------------
+
+type httpWorkstreamRelay struct {
+	store  *store.Store
+	client *http.Client
+}
+
+func newHTTPWorkstreamRelay(st *store.Store) *httpWorkstreamRelay {
+	return &httpWorkstreamRelay{
+		store:  st,
+		client: &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (r *httpWorkstreamRelay) resolveBrokerURL(ctx context.Context, ws domain.Workstream) string {
+	for _, key := range []string{"broker_url", "acp_broker_url", "http_url"} {
+		if u := strings.TrimSpace(mapString(ws.Metadata, key)); u != "" {
+			return u
+		}
+	}
+	if r != nil && r.store != nil {
+		for _, sid := range []string{mapString(ws.Metadata, "session_id"), ws.ID} {
+			if sid == "" {
+				continue
+			}
+			if sess, err := r.store.GetSession(ctx, sid); err == nil {
+				if u := strings.TrimSpace(sess.BrokerURL); u != "" {
+					return u
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func validateBrokerHTTPURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid acp-broker url %q", raw)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func (r *httpWorkstreamRelay) StreamEvents(
+	ctx context.Context,
+	ws domain.Workstream,
+	lastEventID string,
+	emit func(apihttp.TaskEvent) error,
+) error {
+	rawURL := r.resolveBrokerURL(ctx, ws)
+	if rawURL == "" {
+		return errors.New("no active acp-broker url for workstream")
+	}
+	base, err := validateBrokerHTTPURL(rawURL)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/events", nil) // #nosec G704 -- validated acp-broker URL
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if strings.TrimSpace(lastEventID) != "" {
+		req.Header.Set("Last-Event-ID", strings.TrimSpace(lastEventID))
+	}
+	streamClient := &http.Client{}
+	resp, err := streamClient.Do(req) // #nosec G704 -- validated acp-broker URL
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("acp-broker /events returned HTTP %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	var evType, evID string
+	var dataLines []string
+	flush := func() error {
+		if len(dataLines) == 0 {
+			evType = ""
+			evID = ""
+			return nil
+		}
+		rawData := strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		payload := map[string]any{}
+		if err := json.Unmarshal([]byte(rawData), &payload); err != nil {
+			payload = map[string]any{"raw": rawData}
+		}
+		var seq int64
+		if evID != "" {
+			if n, err := strconv.ParseInt(evID, 10, 64); err == nil {
+				seq = n
+			}
+		}
+		ev := apihttp.TaskEvent{
+			ID:    evID,
+			Seq:   seq,
+			Event: firstNonEmpty(evType, "message"),
+			Data:  payload,
+		}
+		evType = ""
+		evID = ""
+		return emit(ev)
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if err := flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			evType = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "id:"); ok {
+			evID = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimSpace(after))
+		}
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return scanner.Err()
+}
+
+func (r *httpWorkstreamRelay) SendCommand(
+	ctx context.Context,
+	ws domain.Workstream,
+	cmd map[string]any,
+	caller domain.Principal,
+) (int, map[string]any, error) {
+	rawURL := r.resolveBrokerURL(ctx, ws)
+	if rawURL == "" {
+		return http.StatusConflict, map[string]any{
+			"error": map[string]any{
+				"code":    "broker_unavailable",
+				"message": "workstream does not have an active acp-broker endpoint",
+			},
+		}, nil
+	}
+	base, err := validateBrokerHTTPURL(rawURL)
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	encoded, err := json.Marshal(cmd)
+	if err != nil {
+		return http.StatusBadRequest, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/commands", bytes.NewReader(encoded)) // #nosec G704 -- validated acp-broker URL
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if key := strings.TrimSpace(caller.Key()); key != "" {
+		req.Header.Set("X-AO-Principal", key)
+	}
+	resp, err := r.client.Do(req) // #nosec G704 -- validated acp-broker URL
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	body := map[string]any{}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			body = map[string]any{"raw": strings.TrimSpace(string(raw))}
+		}
+	}
+	return resp.StatusCode, body, nil
 }
