@@ -426,7 +426,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 		}
 		llm.OTLPEndpoint = firstNonEmpty(llm.OTLPEndpoint, cfg.OTLPEndpoint)
 		llm.DeployEnv = cfg.DeployEnv
-		if len(llm.Hosts) > 0 || gw != nil || llm.Limits != (egress.QuotaLimits{}) || llm.PricingFile != "" || llm.StateFile != "" {
+		if len(llm.Hosts) > 0 || gw != nil {
 			if llm.CACert == "" {
 				llm.CACert = ft.CACert
 			}
