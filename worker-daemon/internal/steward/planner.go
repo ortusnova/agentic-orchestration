@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -190,13 +191,17 @@ func (p *PlannerSteward) LoadContext(ctx context.Context, in PlannerInput) (Plan
 		return PlannerSnapshot{}, errors.New("steward: factory-state reader is required")
 	}
 
+	doc := GoalsDocument{SchemaVersion: GoalsSchemaVersion, Node: "default"}
 	rawGoals, err := p.Store.ReadGoals(ctx)
 	if err != nil {
-		return PlannerSnapshot{}, fmt.Errorf("steward: read goals.yaml: %w", err)
-	}
-	doc, err := ParseGoalsYAML(rawGoals)
-	if err != nil {
-		return PlannerSnapshot{}, err
+		if !errors.Is(err, os.ErrNotExist) {
+			return PlannerSnapshot{}, fmt.Errorf("steward: read goals.yaml: %w", err)
+		}
+	} else {
+		doc, err = ParseGoalsYAML(rawGoals)
+		if err != nil {
+			return PlannerSnapshot{}, err
+		}
 	}
 
 	changes, err := p.Store.ListChanges(ctx)

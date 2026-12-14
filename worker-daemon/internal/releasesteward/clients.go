@@ -277,7 +277,20 @@ func (c *MCPFactoryStateClient) ListPendingBuilds(ctx context.Context, deployEnv
 		"deploy_env":         deployEnv,
 		"target_environment": targetEnv,
 	}, &resp)
+	if err != nil && isUnknownMCPToolError(err) {
+		// Read-only factory-state MCP servers (ao-control romcp) intentionally
+		// omit mutating/pending-build ledger tools; treat as zero pending builds.
+		return nil, nil
+	}
 	return resp.Builds, err
+}
+
+func isUnknownMCPToolError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown tool") && strings.Contains(msg, "-32602")
 }
 
 // GetCheckResults implements FactoryStateClient.

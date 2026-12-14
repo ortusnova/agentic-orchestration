@@ -759,3 +759,22 @@ goals:
 		t.Fatalf("colon-delimited task slice key = %q, want parser", spawner.requests[2].SliceKey)
 	}
 }
+
+func TestPlannerStewardMissingGoalsYAMLDegradesCleanly(t *testing.T) {
+	now := time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC)
+	store := &fakePlanningStore{goals: ""} // ReadGoals returns os.ErrNotExist
+	spawner := &recordingSpawner{}
+	planner := &PlannerSteward{
+		Config:       PlannerConfig{DeployEnv: "prod", Clock: func() time.Time { return now }, Logger: discardSlog()},
+		Store:        store,
+		FactoryState: fakeFactoryState{state: FactoryState{}},
+		Spawner:      spawner,
+	}
+	report, err := planner.Run(context.Background(), PlannerInput{Trigger: "schedule"})
+	if err != nil {
+		t.Fatalf("planner.Run with missing goals.yaml must degrade cleanly, got %v", err)
+	}
+	if len(report.Spawned) != 0 || spawner.count() != 0 {
+		t.Fatalf("expected zero spawns with empty goals, got %+v", report)
+	}
+}
