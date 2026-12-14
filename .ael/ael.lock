@@ -11,24 +11,29 @@
     },
     "invariant.rbac_approvals_authoritative": {
       "verifier_symbols": {
-        "workbench::tests::workbench::test_ao_cli::test_ao_approve_and_reject_runtime_hitl_gates": {
-          "file": "workbench/tests/workbench/test_ao_cli.py",
-          "signature_hash": "a8ad25afa73f2e16994471c46115a056530fe5785f47d5b5c764f85309bf828a",
-          "body_hash": "b83cb7df63768db116d3ef08a269e588c89fd716fa161fbbb93b043f2cba8572"
+        "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
+          "file": "control-plane/internal/api/http/ao_routes_test.go",
+          "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
+          "body_hash": "ce2fa8a777ff1d93fe6c6aebf508fba1dd7a7816f5c9de95d084dcecf6583caa"
         },
-        "workbench::tests::workbench::test_proxy_auth::test_proxy_mode_authenticates_approver_and_planner_from_headers": {
-          "file": "workbench/tests/workbench/test_proxy_auth.py",
-          "signature_hash": "0016fb0e63e0235b99c26dee743c729351508df12d786b177f481daa9f6438a0",
-          "body_hash": "678be23b81d458fcb37b33fea1fbe9d3c30c52cde49295fcc24160ce7760bd0b"
+        "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
+          "file": "control-plane/internal/api/http/auth_test.go",
+          "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
+          "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+        },
+        "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
+          "file": "control-plane/internal/api/http/stories_test.go",
+          "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
+          "body_hash": "38eb206f255570a4abcaf2efd7cea568a4cdf1a923e68ffae967c112f2ab25a2"
         }
       }
     },
     "invariant.workclass_fail_closed": {
       "verifier_symbols": {
-        "control-plane::cmd::cp-egress::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
-          "file": "control-plane/cmd/cp-egress/main_test.go",
+        "control-plane::cmd::ao-control::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
+          "file": "control-plane/cmd/ao-control/main_test.go",
           "signature_hash": "37c3a296a8e51f6ed537ac485ad9446f97c129a63be132b2aa2987437fec80a4",
-          "body_hash": "446653916235e6a98e5f08e43b777fab49e328ccd05330a05164f2af637d76f4"
+          "body_hash": "18b81c365b5b1d80dc1f2943728023628b12654d47abd206fb668bd3043670bd"
         },
         "control-plane::internal::workstream::spawn_test::TestSpawnWorkstream_AuthAndUnauthorizedCallersFailClosed": {
           "file": "control-plane/internal/workstream/spawn_test.go",
@@ -39,10 +44,10 @@
     },
     "invariant.worker_capability_admission": {
       "verifier_symbols": {
-        "workbench::tests::workbench::test_mcp_remote::test_capability_routing_nested_vs_lightweight": {
-          "file": "workbench/tests/workbench/test_mcp_remote.py",
-          "signature_hash": "eed984a6523d9bdd6963aaa2f90dd6dd09fcca694bda1f999830bcaab19632ab",
-          "body_hash": "d428b8a03ae8627a270ef48974230cd90f9f87bdd9fabecb217445bad48ed03c"
+        "control-plane::internal::api::http::hatchet_lease_test::TestBuildLeasePlacementCapabilityOnly": {
+          "file": "control-plane/internal/api/http/hatchet_lease_test.go",
+          "signature_hash": "00db4afc81341c297aad1e0bc2723ca88b482affc4f6f524e49472e04110bf60",
+          "body_hash": "68fd8a28a787cbd69a3035c1914abdb85b7f60ee612f88e0ba2c8a035d096e00"
         },
         "worker-daemon::internal::daemon::adaptive_test::TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration": {
           "file": "worker-daemon/internal/daemon/adaptive_test.go",
@@ -64,22 +69,6 @@
         "pkg::openspec::validate::Validate": {
           "file": "pkg/openspec/validate.go",
           "signature_hash": "bc3e6c6b991df2f93eb20955d6a5eb084b6e7271d8bce3970ba0e6232e166c03"
-        }
-      }
-    },
-    "component.planlib": {
-      "signatures": {
-        "workbench::src::planlib::validate::validate": {
-          "file": "workbench/src/planlib/validate.py",
-          "signature_hash": "4e522ffdd02b5b5a2243ce1cf081392fa2e9c814d6f44f9d205e6eac5986b9dc"
-        }
-      }
-    },
-    "component.workbench": {
-      "signatures": {
-        "workbench::src::workbench::app::create_app": {
-          "file": "workbench/src/workbench/app.py",
-          "signature_hash": "13aba529a9d9122776cee780081a9ff95f6bdad993ca674a684d0623cc5f4ca4"
         }
       }
     },

@@ -13,6 +13,7 @@ ext.Module("worker_protocol") {
     statement = "Pure wire schema, config, hostinfo/PSI probes, and secret helpers shared by worker runtime and adapters."
     runtime = "in_process_go_package"
     forbids = [
+        ael.Forbid(ref.component("worker_sandbox")) { reason = "Protocol/config leaf layer must never import sandbox/workspace internals." }
         ael.Forbid(ref.component("worker_runtime")) { reason = "Protocol/config leaf layer must never import daemon scheduling loops." }
         ael.Forbid(ref.component("worker_deliverables")) { reason = "Protocol/config leaf layer must never import deliverable adapters." }
     ]
@@ -52,7 +53,7 @@ ext.Module("worker_runtime") {
     parent = ref.component("worker_daemon")
     visibility = "internal"
     title = "Unified Worker Daemon Runtime"
-    statement = "Top-level worker-daemon binary, PSI admission controller, Hatchet registration, and transitional Sortie polling loop (retiring Sortie in Step B)."
+    statement = "Top-level worker-daemon binary, PSI admission controller, and Hatchet worker registration."
     runtime = "in_process_go_package"
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [

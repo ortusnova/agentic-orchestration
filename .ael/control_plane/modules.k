@@ -301,7 +301,6 @@ ext.Module("channel_adapters") {
     uses = [
         ael.Use(ref.component("external_chat")) { purpose = "Maintain outbound-initiated bidirectional Slack/Discord connections." }
         ael.Use(ref.component("workstream_dispatch")) { purpose = "Submit normalized channel requests via workstream dispatch." }
-        ael.Use(ref.component("workclass_policy")) { purpose = "Currently references workclass presets (migrating behind control_api in Step C)." }
     ]
     forbids = [
         ael.Forbid(ref.component("cp_egress")) { reason = "Channel adapters never import sandbox egress proxy code." }
@@ -309,14 +308,6 @@ ext.Module("channel_adapters") {
         ael.Forbid(ref.component("romcp")) { reason = "Channel adapters never import read-only MCP internals." }
         ael.Forbid(ref.component("web_ui")) { reason = "Channel adapters never import embedded SPA handlers." }
     ]
-}
-
-ext.Module("cp_legacy_compose") {
-    parent = ref.component("ao_control")
-    visibility = "internal"
-    title = "Control-Plane Legacy Compose, PKI & Probes"
-    statement = "Local rootless-Podman compose tooling (cpctl, pki, pomerium, workers, cp-probe, livetest) kept quarantined for local dev scenarios."
-    runtime = "in_process_go_package"
 }
 
 ext.Module("ao_cli") {
@@ -422,12 +413,15 @@ impl.Bind(ref.component("story_dispatcher")) {
 }
 
 impl.Bind(ref.component("web_ui")) {
-    owns = [impl.glob("control-plane/internal/web_ui/**")]
+    owns = [
+        impl.glob("control-plane/internal/web_ui/**"),
+        impl.glob("workbench/frontend/**"),
+    ]
 }
+
 impl.Bind(ref.component("cp_egress")) {
     owns = [
         impl.glob("control-plane/internal/egress/**"),
-        impl.glob("control-plane/cmd/cp-egress/**"),
     ]
 }
 
@@ -435,8 +429,6 @@ impl.Bind(ref.component("acp_gateway")) {
     owns = [
         impl.glob("control-plane/internal/acpgateway/**"),
         impl.glob("control-plane/internal/acpclient/**"),
-        impl.glob("control-plane/cmd/acp-gateway/**"),
-        impl.glob("control-plane/cmd/acp-gateway-relay/**"),
     ]
     code = [impl.symbol("Gateway::ServeHTTP", file="control-plane/internal/acpgateway/gateway.go")]
 }
@@ -447,26 +439,6 @@ impl.Bind(ref.component("workstream_dispatch")) {
 
 impl.Bind(ref.component("romcp")) {
     owns = [impl.glob("control-plane/internal/romcp/**")]
-}
-
-impl.Bind(ref.component("channel_adapters")) {
-    owns = [
-        impl.glob("control-plane/internal/intake/**"),
-        impl.glob("control-plane/cmd/workstream-intake/**"),
-    ]
-}
-
-impl.Bind(ref.component("cp_legacy_compose")) {
-    owns = [
-        impl.glob("control-plane/cmd/cpctl/**"),
-        impl.glob("control-plane/cmd/cp-probe/**"),
-        impl.glob("control-plane/internal/compose/**"),
-        impl.glob("control-plane/internal/home/**"),
-        impl.glob("control-plane/internal/pki/**"),
-        impl.glob("control-plane/internal/pomerium/**"),
-        impl.glob("control-plane/internal/workers/**"),
-        impl.glob("control-plane/livetest/**"),
-    ]
 }
 
 impl.Bind(ref.component("ao_cli")) {
