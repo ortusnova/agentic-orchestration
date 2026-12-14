@@ -1,9 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -344,5 +347,36 @@ func TestPlanSyncerRunPollsAndStopsOnCancel(t *testing.T) {
 	stories, err := st.ListStories(context.Background(), StoryFilter{Project: "poll-proj"})
 	if err != nil || len(stories) != 3 {
 		t.Fatalf("expected 3 synced stories from Run, got %d (err=%v)", len(stories), err)
+	}
+}
+
+func TestPlanSyncerRunPassSkipsUninitializedStoreWithoutWarning(t *testing.T) {
+	st := openTestStore(t, nil)
+	emptyRoot := t.TempDir()
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	syncer, err := NewPlanSyncer(PlanSyncConfig{
+		Store:     st,
+		Project:   "empty-proj",
+		StoreRoot: emptyRoot,
+		Logger:    log,
+	})
+	if err != nil {
+		t.Fatalf("NewPlanSyncer: %v", err)
+	}
+
+	syncer.runPass(context.Background())
+	if strings.Contains(logBuf.String(), "openspec plan sync failed") {
+		t.Fatalf("expected empty uninitialized store to skip without warning, got logs: %s", logBuf.String())
+	}
+
+	// Once openspec/ exists but is invalid, runPass MUST log the warning so SRE alerts fire.
+	if err := os.MkdirAll(filepath.Join(emptyRoot, "openspec"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	syncer.runPass(context.Background())
+	if !strings.Contains(logBuf.String(), "openspec plan sync failed") {
+		t.Fatalf("expected invalid initialized openspec dir to log warning, got logs: %s", logBuf.String())
 	}
 }

@@ -131,8 +131,12 @@ func validateOpenObserveHTTPRequestWithBase(method string, u *url.URL, basePath 
 	//   GET  /api/<org>/prometheus/api/v1/query
 	//   GET  /api/<org>/prometheus/api/v1/query_range
 	//   GET  /api/<org>/alerts
+	//   GET  /api/v2/<org>/alerts
 	//   POST /api/<org>/_search
 	if len(segs) >= 3 && segs[0] == "api" {
+		if len(segs) == 4 && segs[1] == "v2" && segs[3] == "alerts" && upperMethod == http.MethodGet {
+			return nil
+		}
 		rest := strings.Join(segs[2:], "/")
 		switch {
 		case upperMethod == http.MethodGet && (rest == "prometheus/api/v1/query" || rest == "prometheus/api/v1/query_range" || rest == "alerts"):
@@ -746,7 +750,7 @@ func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map
 	}
 
 	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/" + url.PathEscape(org) + "/alerts"
+	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v2/" + url.PathEscape(org) + "/alerts"
 	q := url.Values{}
 	if stream != "" {
 		q.Set("stream", stream)
