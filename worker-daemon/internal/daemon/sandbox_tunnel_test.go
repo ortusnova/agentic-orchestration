@@ -404,7 +404,7 @@ func newMTLSHarness(t *testing.T, s setup) (*harness, *mockACPGateway) {
 	t.Helper()
 	workerID := s.workerID
 	if workerID == "" {
-		workerID = "taichi"
+		workerID = "worker-gpu-1"
 	}
 	pki := newFrontPKI(t, workerID)
 	tlsCfg, err := cp.TLSConfig(config.TLS{
@@ -455,8 +455,8 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 	})
 
 	// Verify mTLS identity, dispatch headers, and 256-bit single-use token.
-	if entry.workerCertDNS != "taichi" {
-		t.Errorf("mTLS worker identity = %q, want taichi", entry.workerCertDNS)
+	if entry.workerCertDNS != "worker-gpu-1" {
+		t.Errorf("mTLS worker identity = %q, want worker-gpu-1", entry.workerCertDNS)
 	}
 	if entry.sortieDispatch != key.DispatchID || entry.ortusDispatch != key.DispatchID {
 		t.Errorf("dispatch headers = (%q, %q), want %q", entry.sortieDispatch, entry.ortusDispatch, key.DispatchID)
@@ -1430,7 +1430,7 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 		s := defaults()
 		s.noUsage = true
 		s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: config.BackendK8sSandbox}
-		pki := newFrontPKI(t, "taichi")
+		pki := newFrontPKI(t, "worker-gpu-1")
 		tlsCfg, err := cp.TLSConfig(config.TLS{
 			CertFile: pki.certFile,
 			KeyFile:  pki.keyFile,

@@ -85,7 +85,7 @@ func TestEnvelopeReadsWrapperAndBarePayloads(t *testing.T) {
 }
 
 func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	runs := map[string]int{}
@@ -113,7 +113,7 @@ func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
 	// Every RPC carried the Pomerium client certificate and the bearer
 	// token, never in the config, only in the token file.
 	e.mu.Lock()
-	if len(e.clientSANs) == 0 || e.clientSANs[0] != "taichi-prod" {
+	if len(e.clientSANs) == 0 || e.clientSANs[0] != "worker-gpu-1-prod" {
 		t.Fatalf("the engine must see the Pomerium client certificate, saw %v", e.clientSANs)
 	}
 	for _, tok := range e.tokens {
@@ -123,7 +123,7 @@ func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
 	}
 	reg := e.registered[0]
 	e.mu.Unlock()
-	if reg.GetWorkerName() != "taichi-prod" {
+	if reg.GetWorkerName() != "worker-gpu-1-prod" {
 		t.Fatalf("registration names the worker: %+v", reg)
 	}
 	if reg.GetSlotConfig()["default"] <= 0 {
@@ -143,17 +143,17 @@ func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(e.unscribed) != 1 || e.unscribed[0] != "w-taichi-prod" {
+	if len(e.unscribed) != 1 || e.unscribed[0] != "w-worker-gpu-1-prod" {
 		t.Fatalf("the worker deregisters on shutdown: %v", e.unscribed)
 	}
 }
 
 func TestWorkerRefusesNonProdTenantAndUntrustedCertificate(t *testing.T) {
 	backoffShort(t)
-	f, e := newFixtures(t, "taichi-dev")
+	f, e := newFixtures(t, "worker-gpu-1-dev")
 	e.deployEn = "prod"
 	devCfg := f.config(e)
-	devCfg.WorkerID = "taichi-dev"
+	devCfg.WorkerID = "worker-gpu-1-dev"
 	devCfg.DeployEnv = "dev"
 	// The dev worker's own labels say dev, but the prod tenant refuses it:
 	// the worker must surface that refusal, not start.
@@ -208,7 +208,7 @@ func backoffShort(t *testing.T) {
 // config.Hatchet.TokenFile, so it registers against Pomerium downstream_mtls.
 func TestProductionDialBuildsMTLSAndBearerFromConfig(t *testing.T) {
 	backoffShort(t)
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	// No TLS override and no DialOptions: the worker builds both from the
@@ -228,10 +228,10 @@ func TestProductionDialBuildsMTLSAndBearerFromConfig(t *testing.T) {
 	sans, tokens := append([]string(nil), e.clientSANs...), append([]string(nil), e.tokens...)
 	envs, wids := append([]string(nil), e.deployEnvs...), append([]string(nil), e.workerIDs...)
 	e.mu.Unlock()
-	if len(sans) == 0 || sans[0] != "taichi-prod" {
+	if len(sans) == 0 || sans[0] != "worker-gpu-1-prod" {
 		t.Fatalf("the engine sees the configuration's client certificate, saw %v", sans)
 	}
-	if len(envs) == 0 || envs[0] != "prod" || len(wids) == 0 || wids[0] != "taichi-prod" {
+	if len(envs) == 0 || envs[0] != "prod" || len(wids) == 0 || wids[0] != "worker-gpu-1-prod" {
 		t.Fatalf("the engine must see x-hatchet-deploy-env and x-worker-id metadata, saw envs=%v wids=%v", envs, wids)
 	}
 	for _, tok := range tokens {
@@ -245,7 +245,7 @@ func TestProductionDialBuildsMTLSAndBearerFromConfig(t *testing.T) {
 }
 
 func TestRPCWithoutBearerTokenIsRefused(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	// Drop the bearer interceptor: the client certificate alone is not
 	// enough.
 	conn, err := newClient(f, e, false)
@@ -256,7 +256,7 @@ func TestRPCWithoutBearerTokenIsRefused(t *testing.T) {
 	cl := dispatcher.NewDispatcherClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := cl.Register(ctx, &dispatcher.WorkerRegisterRequest{WorkerName: "taichi-prod"}); status.Code(err) != codes.Unauthenticated {
+	if _, err := cl.Register(ctx, &dispatcher.WorkerRegisterRequest{WorkerName: "worker-gpu-1-prod"}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("a call without the bearer token must be refused, got %v", err)
 	}
 }

@@ -123,9 +123,9 @@ func TestValues(t *testing.T) {
 }
 
 func TestDestinations(t *testing.T) {
-	body := strings.Replace(valid, "beta:  {runs: [worker]}", "beta:  {runs: [worker], ssh: brian@beta.lan}", 1)
+	body := strings.Replace(valid, "beta:  {runs: [worker]}", "beta:  {runs: [worker], ssh: user@example.test}", 1)
 	dir := throwaway(t, map[string]string{"test-a.yml": body})
-	if v := values(t, filepath.Join(dir, "test-a.yml")); v["ORTUS_NOVA_ENV_HOST_SSH"] != "alpha=alpha beta=brian@beta.lan" {
+	if v := values(t, filepath.Join(dir, "test-a.yml")); v["ORTUS_NOVA_ENV_HOST_SSH"] != "alpha=alpha beta=user@example.test" {
 		t.Errorf("destinations: %q", v["ORTUS_NOVA_ENV_HOST_SSH"])
 	}
 	bad := strings.Replace(valid, "beta:  {runs: [worker]}", "beta:  {runs: [worker], ssh: 'beta; rm -rf /'}", 1)
@@ -167,7 +167,7 @@ func TestRefusals(t *testing.T) {
 		{"an unknown version", "version: 1\n", "version: 2\n", []string{"/version"}},
 		{"a missing tracker", "tracker:\n  url: http://localhost:9087\n  workspace: test\n  project: TST\n", "", []string{"/tracker"}},
 		{"a missing plan", "plan:\n  root_key: SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n", "", []string{"/plan"}},
-		{"a root key that is no fingerprint", "root_key: SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "root_key: brian@yubikey", []string{"/plan/root_key"}},
+		{"a root key that is no fingerprint", "root_key: SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "root_key: operator@yubikey", []string{"/plan/root_key"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

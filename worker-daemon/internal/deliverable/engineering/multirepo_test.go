@@ -60,7 +60,7 @@ func makeTestGitBundle(t *testing.T, branch string, files map[string]string) []b
 
 func TestGitWorkspacesMultiRepoSeedingExcludesSiblingAndCleansUp(t *testing.T) {
 	primaryBundle := makeTestGitBundle(t, "sortie/multi-1", map[string]string{
-		"README.md": "# homelab-estate\n",
+		"README.md": "# estate\n",
 	})
 	siblingBundle := makeTestGitBundle(t, "main", map[string]string{
 		"lib/fleet-baseline/policy.txt": "baseline=v1\n",
@@ -92,11 +92,11 @@ func TestGitWorkspacesMultiRepoSeedingExcludesSiblingAndCleansUp(t *testing.T) {
 	}
 	spec := StorySpec{
 		StoryID:    "multi-1",
-		Repository: "ortusnova/homelab-estate",
+		Repository: "example-org/estate",
 		BaseBranch: "sortie/multi-1",
 		Branch:     "sortie/multi-1",
 		Repositories: []protocol.RunRepository{
-			{Repo: "ortusnova/homelab-estate", Ref: "sortie/multi-1", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+			{Repo: "example-org/estate", Ref: "sortie/multi-1", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 			{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
 		},
 	}
@@ -161,7 +161,7 @@ func TestGitWorkspacesMultiRepoSeedingExcludesSiblingAndCleansUp(t *testing.T) {
 func TestParseSpecRejectsSiblingTraversal(t *testing.T) {
 	raw, _ := json.Marshal(StorySpec{
 		StoryID:    "multi-bad",
-		Repository: "ortusnova/homelab-estate",
+		Repository: "example-org/estate",
 		Branch:     "sortie/multi-bad",
 		Repositories: []protocol.RunRepository{
 			{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: "../escape"},

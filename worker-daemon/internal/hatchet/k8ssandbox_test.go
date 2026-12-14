@@ -25,7 +25,7 @@ func TestBuildLabelsK8sSandboxDeclaresNoKVMNoNestedAndPreservesSmolvmDefault(t *
 	memRes := 8.0
 	diskFloor := 20.0
 	smolCfg := config.Config{
-		WorkerID:  "taichi",
+		WorkerID:  "worker-gpu-1",
 		DeployEnv: "prod",
 		Reserve:   &config.Reserve{MemGiB: &memRes},
 		Floor:     &config.Floor{DiskGiB: &diskFloor},

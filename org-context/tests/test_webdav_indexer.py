@@ -232,17 +232,17 @@ def test_webdav_space_config_validation_fails_closed(tmp_path: Path) -> None:
     # Embedded URL credentials rejected.
     with pytest.raises(IndexerConfigError, match="credentials"):
         WebDAVSpaceConfig(
-            space_id="brian",
-            webdav_url="http://user:pass@127.0.0.1:8080/dav/spaces/brian",
-            owner_principal="user:brian",
+            space_id="bob",
+            webdav_url="http://user:pass@127.0.0.1:8080/dav/spaces/bob",
+            owner_principal="user:bob",
         )
 
     # Traversal subpath rejected.
     with pytest.raises(IndexerConfigError):
         WebDAVSpaceConfig(
-            space_id="brian",
-            webdav_url="http://127.0.0.1:8080/dav/spaces/brian",
-            owner_principal="user:brian",
+            space_id="bob",
+            webdav_url="http://127.0.0.1:8080/dav/spaces/bob",
+            owner_principal="user:bob",
             subpath="../alice",
         )
 
@@ -336,7 +336,7 @@ def test_webdav_indexer_refuses_adversarial_traversal_href() -> None:
     dav = _FakeWebDAVServer(expected_token="tok")
     try:
         dav.seed("/dav/spaces/alice/ok.md", "# OK\nvalid content")
-        dav.inject_bad_href = "/dav/spaces/brian/private.md"
+        dav.inject_bad_href = "/dav/spaces/bob/private.md"
 
         space = WebDAVSpaceConfig(
             space_id="alice",
@@ -358,10 +358,10 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
     dav_token = "indexer-only-webdav-secret-999"
     dav = _FakeWebDAVServer(expected_token=dav_token)
     try:
-        # Both Brian and Alice have notes mentioning the same search keyword "nebula".
+        # Both Bob and Alice have notes mentioning the same search keyword "nebula".
         dav.seed(
-            "/dav/spaces/brian/ortus-nova/private.md",
-            "# Brian Private Notes\n\nProject nebula secret journal owned strictly by Brian.",
+            "/dav/spaces/bob/ortus-nova/private.md",
+            "# Bob Private Notes\n\nProject nebula secret journal owned strictly by Bob.",
         )
         dav.seed(
             "/dav/spaces/alice/journal.md",
@@ -378,9 +378,9 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
 
         spaces = [
             WebDAVSpaceConfig(
-                space_id="brian",
-                webdav_url=f"{dav.base_url}/dav/spaces/brian",
-                owner_principal="user:brian",
+                space_id="bob",
+                webdav_url=f"{dav.base_url}/dav/spaces/bob",
+                owner_principal="user:bob",
             ),
             WebDAVSpaceConfig(
                 space_id="alice",
@@ -410,13 +410,13 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
                 principal="user:alice",
                 groups=("engineering",),
             ),
-            "tok-brian-session": SortieGrant(
-                job="sess-brian-1",
+            "tok-bob-session": SortieGrant(
+                job="sess-bob-1",
                 attempt=1,
                 flow="mcp",
-                workstream_id="ws-brian",
+                workstream_id="ws-bob",
                 allowed_mcp=("org-context",),
-                principal="user:brian",
+                principal="user:bob",
                 groups=("finance",),
             ),
             "tok-ci-worker": SortieGrant(
@@ -484,13 +484,13 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
             assert st == 200
             hit_spaces = {h["space_id"] for h in payload["hits"]}
             assert hit_spaces == {"alice", "team-eng"}
-            assert "brian" not in hit_spaces
+            assert "bob" not in hit_spaces
             assert "team-finance" not in hit_spaces
             assert dav_token not in json.dumps(payload)
 
-            # 2. user:alice cannot filter to space_id="brian" or fetch Brian's doc directly.
+            # 2. user:alice cannot filter to space_id="bob" or fetch Bob's doc directly.
             st_sp, payload_sp = _rpc_call(
-                mcp, alice_headers, "search_org_context", {"query": "nebula", "space_id": "brian"}
+                mcp, alice_headers, "search_org_context", {"query": "nebula", "space_id": "bob"}
             )
             assert st_sp == 200
             assert payload_sp["hits"] == []
@@ -499,7 +499,7 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
                 mcp,
                 alice_headers,
                 "get_context_doc",
-                {"doc_id": "space:brian::ortus-nova/private.md"},
+                {"doc_id": "space:bob::ortus-nova/private.md"},
             )
             assert st_doc == 404
 
@@ -508,7 +508,7 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
                 mcp,
                 alice_headers,
                 "search_org_context",
-                {"query": "nebula", "principal": "user:brian"},
+                {"query": "nebula", "principal": "user:bob"},
             )
             assert st_spoof == 403
 
@@ -531,16 +531,16 @@ def test_scenario_cross_user_org_context_mcp_isolation_and_team_spaces() -> None
             assert st_px == 200
             assert {h["space_id"] for h in payload_px["hits"]} == {"alice", "team-eng"}
 
-            # 5. user:brian (groups=["finance"]) sees brian + team-finance only.
-            brian_headers = {
+            # 5. user:bob (groups=["finance"]) sees bob + team-finance only.
+            bob_headers = {
                 "X-Sortie-Worker-Identity": "worker-2",
-                "Authorization": "Bearer tok-brian-session",
+                "Authorization": "Bearer tok-bob-session",
             }
             st_b, payload_b = _rpc_call(
-                mcp, brian_headers, "search_org_context", {"query": "nebula", "limit": 20}
+                mcp, bob_headers, "search_org_context", {"query": "nebula", "limit": 20}
             )
             assert st_b == 200
-            assert {h["space_id"] for h in payload_b["hits"]} == {"brian", "team-finance"}
+            assert {h["space_id"] for h in payload_b["hits"]} == {"bob", "team-finance"}
 
             # 6. Operator proxy (carol in operators) STILL sees zero chunks from private spaces.
             op_headers = {
@@ -682,28 +682,28 @@ def test_postgres_space_acl_sql_parameters_and_defense_in_depth() -> None:
         "files://alice/notes.md",
         0.92,
     )
-    leaked_brian_row = (
-        "space:brian::secret.md::chunk-0",
-        "space:brian::secret.md",
-        "space:brian",
+    leaked_bob_row = (
+        "space:bob::secret.md::chunk-0",
+        "space:bob::secret.md",
+        "space:bob",
         0,
-        "Brian private secret",
+        "Bob private secret",
         3,
-        "space:brian",
+        "space:bob",
         "files",
         "[1,0,0]",
         {},
         now,
         now,
-        "brian",
-        "user:brian",
+        "bob",
+        "user:bob",
         [],
         "Secret",
-        "files://brian/secret.md",
+        "files://bob/secret.md",
         0.99,
     )
 
-    conn = _FakeConn(queued=[[alice_row], [alice_row], [leaked_brian_row]])
+    conn = _FakeConn(queued=[[alice_row], [alice_row], [leaked_bob_row]])
     with PostgresContextStore(
         "postgresql://cnpg-rw:5432/orgctx",
         embedding_dimension=3,

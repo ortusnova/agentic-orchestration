@@ -84,7 +84,7 @@ func TestCapabilityRoutingNestedFalseGVisorVsNestedTrueTaichiSmolvm(t *testing.T
 		{
 			Labels: hatchet.WorkerLabels{
 				DeployEnv:        "prod",
-				WorkerID:         "taichi",
+				WorkerID:         "worker-gpu-1",
 				OS:               "linux",
 				Arch:             "amd64",
 				Backend:          hatchet.BackendSmolvm,
@@ -110,12 +110,12 @@ func TestCapabilityRoutingNestedFalseGVisorVsNestedTrueTaichiSmolvm(t *testing.T
 	}
 
 	nested := hatchet.SelectWorker(hosts, RouteRequirements(LeaseRequest{
-		SessionID: "sess-taichi",
+		SessionID: "sess-worker-gpu-1",
 		DeployEnv: "prod",
 		Nested:    true,
 	}))
-	if nested.Worker != "taichi" {
-		t.Fatalf("nested=true routed to %q, want taichi (reason: %s)", nested.Worker, nested.Reason)
+	if nested.Worker != "worker-gpu-1" {
+		t.Fatalf("nested=true routed to %q, want worker-gpu-1 (reason: %s)", nested.Worker, nested.Reason)
 	}
 }
 
@@ -152,7 +152,7 @@ func TestInteractiveSandboxLeaseIdleHibernationAndTransparentResume(t *testing.T
 		out, rerr := step.Run(context.Background(), hatchet.StepInput{
 			Payload: map[string]any{
 				"session_id":           "sess-idle-1",
-				"principal":            "user:brian",
+				"principal":            "user:alice",
 				"profile":              "standard",
 				"deploy_env":           "prod",
 				"nested":               false,
@@ -223,7 +223,7 @@ func TestInteractiveSandboxLeaseIdleHibernationAndTransparentResume(t *testing.T
 	go func() {
 		r, rerr := mgr2.RunLease(context.Background(), LeaseRequest{
 			SessionID:           "sess-idle-1",
-			Principal:           "user:brian",
+			Principal:           "user:alice",
 			Profile:             "standard",
 			DeployEnv:           "prod",
 			Nested:              false,
@@ -292,7 +292,7 @@ func TestInteractiveGitLeaseNestedSmolvmAndWorkflowDefinition(t *testing.T) {
 	)
 	leaser := &fakeSandboxLeaser{}
 	mgr := NewLeaseManager(ManagerConfig{
-		WorkerID:      "taichi",
+		WorkerID:      "worker-gpu-1",
 		WorkspaceRoot: filepath.Join(t.TempDir(), "work"),
 		Workspaces:    wsReg,
 		Leaser:        leaser,
@@ -303,7 +303,7 @@ func TestInteractiveGitLeaseNestedSmolvmAndWorkflowDefinition(t *testing.T) {
 	go func() {
 		r, rerr := mgr.RunLease(context.Background(), LeaseRequest{
 			SessionID:          "sess-nested-git",
-			Principal:          "user:brian",
+			Principal:          "user:alice",
 			Profile:            "nested",
 			DeployEnv:          "prod",
 			Nested:             true,

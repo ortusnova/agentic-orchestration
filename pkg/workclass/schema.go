@@ -135,6 +135,10 @@ var mandatorySecurityBoundaryPaths = []string{
 	"**/network-policies/**",
 	// Control plane / cp-egress / ao-control / quotas / nono egress gate
 	"control-plane/internal/egress/**",
+	"control-plane/internal/api/domain/**",
+	"control-plane/internal/api/http/**",
+	"control-plane/internal/tokens/**",
+	"control-plane/internal/filespolicy/**",
 	"control-plane/cmd/ao-control/**",
 	"control-plane/cmd/cp-egress/**",
 	"control-plane/egress/**",
@@ -166,7 +170,9 @@ var mandatorySecurityBoundaryPaths = []string{
 	"**/workclass*.yaml",
 	"**/workclass*.yml",
 	"control-plane/internal/workclass/**",
-	// Canonical repository boundaries contract
+	// Canonical repository boundaries & CI review/guardrail scripts
+	".github/CODEOWNERS",
+	".github/scripts/**",
 	"BOUNDARIES.md",
 	"**/BOUNDARIES.md",
 }

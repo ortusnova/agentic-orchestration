@@ -181,7 +181,7 @@ func TestApplyInClusterEnvFailClosedErrors(t *testing.T) {
 
 func TestApplyInClusterEnvPreservesSmolvmBehavior(t *testing.T) {
 	cfg, err := Parse([]byte(`{
-		"worker_id": "taichi",
+		"worker_id": "worker-gpu-1",
 		"control_plane": {"url": "http://127.0.0.1:7690"},
 		"reserve": {"mem_gib": 8},
 		"floor": {"disk_gib": 20},

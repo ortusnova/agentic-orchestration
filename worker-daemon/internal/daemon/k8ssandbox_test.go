@@ -52,10 +52,10 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 	s.host = host
 	smol := newHarness(t, s)
 	smol.waitFor("smolvm check-in", 5*time.Second, func() bool {
-		_, ok := smol.fake.Declaration("taichi")
+		_, ok := smol.fake.Declaration("worker-gpu-1")
 		return ok
 	})
-	sd, _ := smol.fake.Declaration("taichi")
+	sd, _ := smol.fake.Declaration("worker-gpu-1")
 	if !sd.KVM || !sd.Nested || len(sd.Backends) != 1 || sd.Backends[0] != "smolvm" {
 		t.Fatalf("smolvm Declaration = %+v, want kvm=true nested=true backends=[smolvm]", sd)
 	}

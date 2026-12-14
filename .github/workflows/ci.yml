@@ -51,6 +51,7 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             make no-placeholder
+            python3 .github/scripts/test_ci_changes.py
             python3 .github/scripts/ci-changes.py
           else
             python3 - <<'PY'
@@ -225,7 +226,9 @@ jobs:
       - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
         run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
       - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
-        run: make licenses no-placeholder specs
+        run: |
+          make licenses no-placeholder no-personal-hostnames specs
+          python3 .github/scripts/test_ci_changes.py
 
   # Verify base-image digest pins, run the lean Go ao-control end-to-end
   # integration tests, and build the 4 lean production container images.
@@ -284,7 +287,7 @@ jobs:
           CP_UV_CACHE="$HOME/.cache/cp-build-uv" \
           make -C control-plane lean-images
 
-  # Mandatory, fail-closed ENV=vm CoW Talos/Flux rehearsal on taichi
+  # Mandatory, fail-closed ENV=vm CoW Talos/Flux rehearsal on the warm-VM host
   # (openspec ci-mandatory-vm-rehearsal). Docs-only PRs pass fast on
   # ubuntu-26.04; any deployable runtime/image change requires a passing
   # rehearsal on [self-hosted, taichi-warm-vm] and fails closed if offline.
@@ -351,7 +354,7 @@ jobs:
             {
               echo ""
               echo "**FAIL-CLOSED:** Deployable runtime changes require live \`ENV=vm\` rehearsal, but no \`taichi-warm-vm\` runner is enabled or online."
-              echo "Converge the runner on \`taichi\` with \`make -C ~/dev/homelab dev-host\` (see \`homelab/docs/operator-runbook.md\`, \"The taichi warm-VM runner\") and set \`vars.TAICHI_WARM_VM_ENABLED=true\`."
+              echo "Converge the warm-VM runner host with \`make -C ~/dev/homelab dev-host\` (see \`homelab/docs/operator-runbook.md\`, \"The warm-VM runner\") and set \`vars.TAICHI_WARM_VM_ENABLED=true\`."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::ENV=vm rehearsal required for runtime changes, but no taichi-warm-vm runner is enabled/online (failing closed)"
             exit 1

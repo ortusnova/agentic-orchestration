@@ -108,7 +108,7 @@ func TestPSINoOpOnMacOSWithoutPSI(t *testing.T) {
 	h.waitFor("report on macOS without PSI", 20*time.Second, func() bool {
 		return h.fake.Count("report", "ONS-MAC-1", 1) > 0
 	})
-	decl, ok := h.fake.Declaration("taichi")
+	decl, ok := h.fake.Declaration("worker-gpu-1")
 	if !ok || !decl.AcceptsWork() || decl.PressureGateOpen != nil || decl.DeferralReason != "" {
 		t.Fatalf("macOS declaration = %+v, want graceful no-op (AcceptsWork=true, PressureGateOpen=nil)", decl)
 	}

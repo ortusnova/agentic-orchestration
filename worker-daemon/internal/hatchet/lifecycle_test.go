@@ -17,7 +17,7 @@ import (
 // TestWorkerFallbacksAndReconnects covers the engine's older listener,
 // heartbeat stream-inactive recovery, and step execution over fallback Listen.
 func TestWorkerFallbacksAndReconnects(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	e.noListenV2 = true
 	cfg := f.config(e)
@@ -67,7 +67,7 @@ func TestWorkerFallbacksAndReconnects(t *testing.T) {
 // in-flight step and delivers STEP_EVENT_TYPE_CANCELLED, and conflicting
 // deploy_env layers in V1StepRunData fail closed.
 func TestCancelStepRunAndPayloadIsolation(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	backoffShort(t)
@@ -121,7 +121,7 @@ func TestCancelStepRunAndPayloadIsolation(t *testing.T) {
 // TestDialOptionsFailsClosedOnBadTLS verifies missing TLS files fail dialOptions
 // rather than silently degrading to nil TLS.
 func TestDialOptionsFailsClosedOnBadTLS(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	cfg := f.config(e)
 	cfg.ControlPlane.TLS.CertFile = "/nonexistent/worker.crt"
 	if _, err := dialOptions(cfg, nil); err == nil {
@@ -139,7 +139,7 @@ func TestDialOptionsFailsClosedOnBadTLS(t *testing.T) {
 // TestEngineUnavailableIsRetried checks that a registration the engine
 // answers Unavailable is retried until the worker stops.
 func TestEngineUnavailableIsRetried(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	backoffShort(t)
 	cfg := f.config(e)
 	cfg.Hatchet.URL = "127.0.0.1:1"
@@ -160,7 +160,7 @@ func TestEngineUnavailableIsRetried(t *testing.T) {
 // TestWorkerRefusesAnUnsignedStep checks that a step whose payload cannot be
 // read or declares no deploy_env never runs.
 func TestWorkerRefusesAnUnsignedStep(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	runs := map[string]int{}

@@ -104,7 +104,7 @@ func cloneBundleFiles(t *testing.T, baseSeed, resultBundle []byte, branch string
 
 // execution-state-and-sandboxes#Multi-repo sandboxes seed sibling repositories
 // with strict per-repo read/write enforcement, scenario:
-// Sibling read-only homelab checkout seeds cleanly alongside writable homelab-estate (smolvm/fakemachine).
+// Sibling read-only homelab checkout seeds cleanly alongside writable estate (smolvm/fakemachine).
 func TestMultiRepoSmolvmSeedingHomelabAndFleetCheck(t *testing.T) {
 	s := defaults()
 	h := newHarness(t, s)
@@ -120,7 +120,7 @@ printf 'fleet_check_ok:%s\n' "$val"
 		"lib/fleet-baseline/baseline.conf": "talos-v1.10-strict\n",
 	})
 	estateSeed := seedBundleWithFiles(t, "sortie/ONS-MULTI-SMOL", map[string]string{
-		"README.md": "# homelab-estate\n",
+		"README.md": "# estate\n",
 		"tests/verify_against_homelab.sh": `#!/bin/sh
 set -eu
 # 1. Verify HOMELAB_DIR env binding points to the mounted sibling checkout.
@@ -164,7 +164,7 @@ printf 'verified:%s\n' "$result"
 			Args:    []string{"tests/verify_against_homelab.sh"},
 			Env:     multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
-				{Repo: "ortusnova/homelab-estate", Ref: "sortie/ONS-MULTI-SMOL", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+				{Repo: "example-org/estate", Ref: "sortie/ONS-MULTI-SMOL", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
 			},
 		},
@@ -212,7 +212,7 @@ printf 'verified:%s\n' "$result"
 
 // execution-state-and-sandboxes#Multi-repo sandboxes seed sibling repositories
 // with strict per-repo read/write enforcement, scenario:
-// Sibling read-only homelab checkout seeds cleanly alongside writable homelab-estate (k8s-sandbox).
+// Sibling read-only homelab checkout seeds cleanly alongside writable estate (k8s-sandbox).
 func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
@@ -388,7 +388,7 @@ git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s mul
 			Args:    []string{"check.sh"},
 			Env:     multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
-				{Repo: "ortusnova/homelab-estate", Ref: "sortie/ONS-MULTI-K8S", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+				{Repo: "example-org/estate", Ref: "sortie/ONS-MULTI-K8S", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Env: "HOMELAB_DIR"},
 			},
 		},
@@ -483,7 +483,7 @@ func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
 			StallTimeoutMS: 400,
 			Env:            multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
-				{Repo: "ortusnova/homelab-estate", Ref: "sortie/ONS-MULTI-WIP", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+				{Repo: "example-org/estate", Ref: "sortie/ONS-MULTI-WIP", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
 			},
 		},

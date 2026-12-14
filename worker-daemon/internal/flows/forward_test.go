@@ -86,7 +86,7 @@ func TestEgressPlainRequestGoesThroughATunnel(t *testing.T) {
 	defer fwd.Close()
 	pu, _ := url.Parse(fwd.URL)
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
-	req, _ := http.NewRequest(http.MethodGet, "http://ons-7.preview.p1.example/api/auth/mode?x=1", nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://ons-7.preview.worker-1.example/api/auth/mode?x=1", nil)
 	req.Header.Set("Proxy-Authorization", "Bearer guest-made-up")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -97,10 +97,10 @@ func TestEgressPlainRequestGoesThroughATunnel(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(b) != "home" {
 		t.Fatalf("answer %d %q", resp.StatusCode, b)
 	}
-	if got := <-up.seen; got != "ons-7.preview.p1.example:80 Bearer egress-token ONS-7" {
+	if got := <-up.seen; got != "ons-7.preview.worker-1.example:80 Bearer egress-token ONS-7" {
 		t.Errorf("the egress flow saw the CONNECT %q", got)
 	}
-	if got := <-up.inside; got != "GET ons-7.preview.p1.example/api/auth/mode?x=1 " {
+	if got := <-up.inside; got != "GET ons-7.preview.worker-1.example/api/auth/mode?x=1 " {
 		t.Errorf("inside the tunnel %q, want the request with no token", got)
 	}
 	if e.Requests() != 1 {
@@ -108,12 +108,12 @@ func TestEgressPlainRequestGoesThroughATunnel(t *testing.T) {
 	}
 
 	// An explicit port is kept.
-	resp, err = client.Get("http://ons-7.preview.p1.example:8080/")
+	resp, err = client.Get("http://ons-7.preview.worker-1.example:8080/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if got := <-up.seen; !strings.HasPrefix(got, "ons-7.preview.p1.example:8080 ") {
+	if got := <-up.seen; !strings.HasPrefix(got, "ons-7.preview.worker-1.example:8080 ") {
 		t.Errorf("the egress flow saw the CONNECT %q", got)
 	}
 	<-up.inside
@@ -132,13 +132,13 @@ func TestEgressPlainRequestGoesThroughATunnel(t *testing.T) {
 // A refusal of the tunnel reaches the guest as the egress flow gave it.
 func TestEgressPlainRequestRefused(t *testing.T) {
 	up := newConnectProxy(t)
-	up.refuse["ons-8.preview.p1.example:80"] = true
+	up.refuse["ons-8.preview.worker-1.example:80"] = true
 	u, _ := url.Parse(up.URL)
 	fwd := httptest.NewServer(&Egress{Upstream: u, Token: secret.New("expired")})
 	defer fwd.Close()
 	pu, _ := url.Parse(fwd.URL)
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
-	resp, err := client.Get("http://ons-8.preview.p1.example/")
+	resp, err := client.Get("http://ons-8.preview.worker-1.example/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +456,7 @@ func newTestMTLS(t *testing.T, h http.Handler) (*httptest.Server, *tls.Config) {
 		return pair
 	}
 	srvCert := issue(2, "pomerium", x509.ExtKeyUsageServerAuth)
-	cliCert := issue(3, "taichi", x509.ExtKeyUsageClientAuth)
+	cliCert := issue(3, "worker-gpu-1", x509.ExtKeyUsageClientAuth)
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
 
@@ -544,7 +544,7 @@ func TestLLMForwarderMTLSHeadersAndStreaming(t *testing.T) {
 	seen := make(chan seenReq, 8)
 	releaseSSE := make(chan struct{})
 
-	const wantCN = "taichi"
+	const wantCN = "worker-gpu-1"
 	up, clientTLS := newTestMTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		peerCN := ""

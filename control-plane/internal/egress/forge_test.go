@@ -175,7 +175,7 @@ func basicOf(tok string) string {
 func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven_ortusnova"})
-	fh.register("ONS-8", map[string]string{"ortusnova": "ghs_eight_ortusnova", "briancappello": "ghs_eight_brian"})
+	fh.register("ONS-8", map[string]string{"ortusnova": "ghs_eight_ortusnova", "example-org": "ghs_eight_example"})
 	seven, eight, nine := fh.sortie.mint("ONS-7", Flow), fh.sortie.mint("ONS-8", Flow), fh.sortie.mint("ONS-9", Flow)
 
 	for _, c := range []struct {
@@ -185,9 +185,9 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 		{"ONS-7, one owner, a path of none", seven, "https://api.github.com/graphql", "ortusnova", "Bearer ghs_seven_ortusnova"},
 		{"ONS-7 on git", seven, "https://github.com/ortusnova/fleet-vm.git/info/refs?service=git-receive-pack", "ortusnova", basicOf("ghs_seven_ortusnova")},
 		{"ONS-8 ortusnova on the API", eight, "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova", "Bearer ghs_eight_ortusnova"},
-		{"ONS-8 briancappello on the API", eight, "https://api.github.com/repos/briancappello/personal-site/issues", "briancappello", "Bearer ghs_eight_brian"},
+		{"ONS-8 example-org on the API", eight, "https://api.github.com/repos/example-org/example-site/issues", "example-org", "Bearer ghs_eight_example"},
 		{"ONS-8 an organization", eight, "https://api.github.com/orgs/ortusnova/repos", "ortusnova", "Bearer ghs_eight_ortusnova"},
-		{"ONS-8 briancappello on git", eight, "https://github.com/briancappello/personal-site.git/info/refs", "briancappello", basicOf("ghs_eight_brian")},
+		{"ONS-8 example-org on git", eight, "https://github.com/example-org/example-site.git/info/refs", "example-org", basicOf("ghs_eight_example")},
 	} {
 		st, got := fh.get(c.token, c.url, c.owner)
 		if st != http.StatusOK || got != c.want {
@@ -215,7 +215,7 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 		`msg="egress tunnel" worker=p1 job=ONS-7 attempt=1 host=api.github.com:443 profile=forge-tokens`,
 		`msg="egress tunnel" worker=p1 job=ONS-8 attempt=1 host=github.com:443 profile=forge-tokens`,
 		`msg="egress refused" worker=p1 job=ONS-9 attempt=1 host=api.github.com:443 status=403`,
-		`msg="GitHub tokens registered" job=ONS-8 attempt=1 owners=briancappello,ortusnova`,
+		`msg="GitHub tokens registered" job=ONS-8 attempt=1 owners=example-org,ortusnova`,
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("the gate's log lacks %q:\n%s", want, log)
@@ -289,7 +289,7 @@ func TestARefreshReachesTheNextRequest(t *testing.T) {
 // the shared nono, which refuses it.
 func TestUnregisteringLeavesNothing(t *testing.T) {
 	fh := newForgeHarness(t)
-	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven", "briancappello": "ghs_brian"})
+	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven", "example-org": "ghs_example"})
 	fh.register("ONS-8", map[string]string{"ortusnova": "ghs_eight"})
 	if st := fh.send(http.MethodDelete, "?job=ONS-7&attempt=1", nil, controlToken); st != http.StatusNoContent {
 		t.Fatalf("unregistering: %d", st)
@@ -300,7 +300,7 @@ func TestUnregisteringLeavesNothing(t *testing.T) {
 	}
 	_ = filepath.WalkDir(fh.dir, func(path string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
-			if b, _ := os.ReadFile(path); strings.Contains(string(b), "ghs_seven") || strings.Contains(string(b), "ghs_brian") {
+			if b, _ := os.ReadFile(path); strings.Contains(string(b), "ghs_seven") || strings.Contains(string(b), "ghs_example") {
 				t.Errorf("%s still holds ONS-7's token", path)
 			}
 		}
@@ -410,7 +410,7 @@ func TestCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	two := t.TempDir()
-	if err := writeTokensFor(two, map[string]string{"ortusnova": "ghs_o", "briancappello": "ghs_b"}); err != nil {
+	if err := writeTokensFor(two, map[string]string{"ortusnova": "ghs_o", "example-org": "ghs_b"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -419,7 +419,7 @@ func TestCredential(t *testing.T) {
 		{"its owner", one, "bearer", "ortusnova", "ghs_one"},
 		{"the only owner, any path", one, "bearer", "graphql", "ghs_one"},
 		{"basic", one, "basic", "ortusnova", "x-access-token:ghs_one"},
-		{"two owners", two, "bearer", "briancappello", "ghs_b"},
+		{"two owners", two, "bearer", "example-org", "ghs_b"},
 		{"the owner's case", two, "basic", "OrtusNova", "x-access-token:ghs_o"},
 	} {
 		var out bytes.Buffer
@@ -508,7 +508,7 @@ func TestForgeProfile(t *testing.T) {
 			t.Errorf("API scope of %s = %v, want %s", path, m, want)
 		}
 	}
-	if m := regexp.MustCompile(p.Capture["github_git"].Regex).FindStringSubmatch("/briancappello/site.git/info/refs"); m == nil || m[1] != "briancappello" {
+	if m := regexp.MustCompile(p.Capture["github_git"].Regex).FindStringSubmatch("/example-org/site.git/info/refs"); m == nil || m[1] != "example-org" {
 		t.Errorf("git scope = %v", m)
 	}
 }

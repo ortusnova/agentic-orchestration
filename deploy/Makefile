@@ -4,7 +4,7 @@
 
 SHELL := bash
 
-.PHONY: help test lint check-environments check-latest check-forge-rules
+.PHONY: help test lint check-environments check-latest
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-20s %s\n", $$1, $$2}'
@@ -18,9 +18,6 @@ test: check-environments ## Run the envfile, workflow, and kit script tests
 
 check-environments: ## Check every environments/<env>.yml against the schema, and that no two share a port or a local name
 	cd envfile && go run . check ../environments
-
-check-forge-rules: ## Report, for each repository a forge_ceiling grants write on, whether GitHub's rules bound its default branch
-	./check-forge-rules.py
 
 lint: ## Lint the Go packages and shellcheck the kit's scripts
 	cd envfile && golangci-lint run ./...

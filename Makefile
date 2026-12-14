@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint check-latest check-forge-rules licenses no-placeholder specs dist
+.PHONY: help test lint check-latest licenses no-placeholder no-personal-hostnames specs dist
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
@@ -13,13 +13,11 @@ help: ## Show the targets
 test: ## Run every component's tests and the deploy kit's
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: test"; $(MAKE) -s -C $$c test; done
 	@echo "== deploy: test"; $(MAKE) -s -C deploy test
+	@echo "== ci-scripts: test"; python3 .github/scripts/test_ci_changes.py
 
-lint: licenses no-placeholder specs ## Lint every component, check the license copies and placeholders, and validate the specs
+lint: licenses no-placeholder no-personal-hostnames specs ## Lint every component, check the license copies, placeholders, personal hostnames, and validate the specs
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
 	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
-
-check-forge-rules: ## Report, for each repository a forge_ceiling grants write on, whether GitHub's rules bound its default branch (recommended, not required); fail only on a ruleset the App bypasses (deploy, GitHub API, read only)
-	@$(MAKE) -s -C deploy check-forge-rules
 
 check-latest: ## Fail when a Go component's dependency or nono is behind its latest stable release (network)
 	@set -e; for m in $(GO_MODULES) control-plane deploy; do echo "== $$m: check-latest"; $(MAKE) -s -C $$m check-latest; done
@@ -31,6 +29,9 @@ PLACEHOLDER_NEEDLE := SMOL_$(strip )PLACEHOLDER_
 
 no-placeholder: ## Fail if a tracked file spells smolvm's credential-placeholder prefix
 	@if git grep -n -F "$(PLACEHOLDER_NEEDLE)"; then echo "a tracked file spells smolvm's credential-placeholder prefix; write <smolvm placeholder> instead" >&2; exit 1; fi; echo "no-placeholder: ok"
+
+no-personal-hostnames: ## Fail if a tracked source, config, or test file leaks personal hostnames, domains, or usernames
+	@python3 .github/scripts/check-no-personal-hostnames.py
 
 licenses: ## Check that each component ships the repository's LICENSE unchanged
 	@set -e; for c in $(COMPONENTS); do cmp -s LICENSE $$c/LICENSE || { echo "$$c/LICENSE differs from LICENSE"; exit 1; }; done; echo "licenses: ok"

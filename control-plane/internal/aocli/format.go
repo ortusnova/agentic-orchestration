@@ -166,7 +166,11 @@ func inboxActionHint(item map[string]any) string {
 	}
 	mode := stringField(item, "decision_mode", "")
 	if mode == "signed_git" {
-		return stringField(item, "decision_command", "planlib decide ...")
+		fallback := "ao approve <id>"
+		if id := stringField(item, "gate_id", stringField(item, "id", "")); id != "" {
+			fallback = "ao approve " + id
+		}
+		return stringField(item, "decision_command", fallback)
 	}
 	if mode == "informational" {
 		if cmd := stringField(item, "decision_command", ""); cmd != "" {

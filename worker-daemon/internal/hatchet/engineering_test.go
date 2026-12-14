@@ -22,7 +22,7 @@ const humanStory = `{"story_id":"ONS-501","repository":"ortusnova/agentic-orches
 // that the engineering adapter prepared the workspace, ran the session,
 // verified the gates and shipped the pull request.
 func TestEngineeringDeliverableRunsEndToEnd(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 
@@ -109,7 +109,7 @@ func TestEngineeringDeliverableRunsEndToEnd(t *testing.T) {
 // TestEngineeringQuotaAndHumanWaitStopWithoutRetry hands the worker the two
 // stops the durable wrapper must park on.
 func TestEngineeringQuotaAndHumanWaitStopWithoutRetry(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	adapter := &engineeringAdapterForTest{
@@ -180,7 +180,7 @@ func TestEngineeringQuotaAndHumanWaitStopWithoutRetry(t *testing.T) {
 // services over the worker's own Pomerium connection: WorkflowService,
 // EventsService, v1.AdminService and v1.V1Dispatcher.
 func TestWorkerServesV1ServicesAcrossPomerium(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	w := testWorker(t, cfg, f, countingSteps(&map[string]int{})...)

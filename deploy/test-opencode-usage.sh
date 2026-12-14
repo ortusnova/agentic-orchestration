@@ -50,7 +50,7 @@ rm -f "$usage"
 
 # A real run: agent-acp starts opencode acp against the fake provider.
 if ! command -v opencode > /dev/null; then
-  echo "skip: no opencode here, so no real run (p1 and the workers have it)"
+  echo "skip: no opencode here, so no real run (control and worker hosts have it)"
   exit $failed
 fi
 fake=$tmp/fake

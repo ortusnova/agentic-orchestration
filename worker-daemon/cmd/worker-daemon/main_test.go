@@ -41,7 +41,7 @@ func TestLoadConfigEnablesHatchetFromTheHostsToken(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	doc := `{"worker_id":"taichi","deploy_env":"prod","control_plane":{"url":"https://pomerium.example"},
+	doc := `{"worker_id":"worker-gpu-1","deploy_env":"prod","control_plane":{"url":"https://pomerium.example"},
 		"reserve":{"mem_gib":16},"floor":{"disk_gib":50},"state_dir":"` + dir + `"}`
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
@@ -72,14 +72,14 @@ func TestLoadConfigEnablesHatchetFromTheHostsToken(t *testing.T) {
 func TestCheckConfig(t *testing.T) {
 	dir := t.TempDir()
 	good := filepath.Join(dir, "good.json")
-	_ = os.WriteFile(good, []byte(`{"worker_id":"taichi","control_plane":{"url":"http://127.0.0.1:7690"},
+	_ = os.WriteFile(good, []byte(`{"worker_id":"worker-gpu-1","control_plane":{"url":"http://127.0.0.1:7690"},
 		"reserve":{"mem_gib":16},"floor":{"disk_gib":50},"state_dir":"`+dir+`"}`), 0o600)
 	var out, errOut bytes.Buffer
 	if code := run([]string{"check", "-config", good}, &out, &errOut); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
 	bad := filepath.Join(dir, "bad.json")
-	_ = os.WriteFile(bad, []byte(`{"worker_id":"taichi","control_plane":{"url":"http://127.0.0.1:7690"},"state_dir":"/x"}`), 0o600)
+	_ = os.WriteFile(bad, []byte(`{"worker_id":"worker-gpu-1","control_plane":{"url":"http://127.0.0.1:7690"},"state_dir":"/x"}`), 0o600)
 	errOut.Reset()
 	if code := run([]string{"check", "-config", bad}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "reserve.mem_gib") {
 		t.Errorf("exit %d, %q; want 1 naming reserve.mem_gib", code, errOut.String())
@@ -89,7 +89,7 @@ func TestCheckConfig(t *testing.T) {
 func TestBuildBackendSelectsSmolvmByDefaultAndK8sSandboxOnOptIn(t *testing.T) {
 	dir := t.TempDir()
 	// Default (unset backend) produces *machine.Smolvm unchanged.
-	defCfg, err := config.Parse([]byte(`{"worker_id":"taichi","control_plane":{"url":"http://127.0.0.1:7690"},
+	defCfg, err := config.Parse([]byte(`{"worker_id":"worker-gpu-1","control_plane":{"url":"http://127.0.0.1:7690"},
 		"reserve":{"mem_gib":16},"floor":{"disk_gib":50},"state_dir":"` + dir + `"}`))
 	if err != nil {
 		t.Fatal(err)

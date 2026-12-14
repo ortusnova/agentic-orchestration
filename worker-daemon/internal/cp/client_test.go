@@ -64,7 +64,7 @@ func (p *pki) issue(t *testing.T, cn string, usage x509.ExtKeyUsage) (certPEM, k
 func TestClientCertificate(t *testing.T) {
 	p := newPKI(t)
 	srvCert, srvKey := p.issue(t, "control plane", x509.ExtKeyUsageServerAuth)
-	cliCert, cliKey := p.issue(t, "taichi", x509.ExtKeyUsageClientAuth)
+	cliCert, cliKey := p.issue(t, "worker-gpu-1", x509.ExtKeyUsageClientAuth)
 	dir := t.TempDir()
 	write := func(name string, b []byte) string {
 		path := filepath.Join(dir, name)
@@ -94,7 +94,7 @@ func TestClientCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Client{BaseURL: srv.URL, WorkerID: "taichi", IdentityHeader: "X-Sortie-Worker-Identity", HTTP: HTTPClient(cfg)}
+	c := &Client{BaseURL: srv.URL, WorkerID: "worker-gpu-1", IdentityHeader: "X-Sortie-Worker-Identity", HTTP: HTTPClient(cfg)}
 	tm, err := c.CheckIn(context.Background(), protocol.Declaration{})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestClientCertificate(t *testing.T) {
 	if tm.HeartbeatMS != 1000 || tm.LeaseMS != 3000 {
 		t.Errorf("timings = %+v", tm)
 	}
-	if got := <-seen; got != "taichi 1 taichi" {
+	if got := <-seen; got != "worker-gpu-1 1 worker-gpu-1" {
 		t.Errorf("server saw %q, want the client certificate, protocol 1 and the identity", got)
 	}
 

@@ -78,8 +78,8 @@ class TestCIChanges(unittest.TestCase):
         )
         self.assertTrue(plan["worker-daemon"]["run"])
         self.assertTrue(plan["deploy"]["run"])  # deploy tests build worker-daemon
+        self.assertTrue(plan["control-plane-live"]["run"])  # lean worker image includes all of worker-daemon
         self.assertFalse(plan["pkg/workclass"]["run"])
-        self.assertFalse(plan["control-plane-live"]["run"])
         self.assertFalse(plan["acp-broker"]["run"])
         self.assertFalse(plan["control-plane"]["run"])
         self.assertFalse(plan["pkg/openspec"]["run"])
@@ -143,12 +143,12 @@ class TestCIChanges(unittest.TestCase):
     def test_fix_push_reuses_passing_run_for_unchanged_components(self) -> None:
         git(str(self.repo), "checkout", "-b", "pr/fix")
         write(self.repo / "control-plane" / "Makefile", "all:\n")
-        write(self.repo / "worker-daemon" / "internal" / "deliverable" / "x.go", "package d // v1\n")
+        write(self.repo / "acp-broker" / "x.go", "package d // v1\n")
         git(str(self.repo), "add", "-A")
         git(str(self.repo), "commit", "-m", "c1")
         c1_sha = git(str(self.repo), "rev-parse", "HEAD")
 
-        write(self.repo / "worker-daemon" / "internal" / "deliverable" / "x.go", "package d // v2\n")
+        write(self.repo / "acp-broker" / "x.go", "package d // v2\n")
         git(str(self.repo), "add", "-A")
         git(str(self.repo), "commit", "-m", "c2 fix lint")
         c2_sha = git(str(self.repo), "rev-parse", "HEAD")
@@ -183,7 +183,7 @@ class TestCIChanges(unittest.TestCase):
                             "conclusion": "success",
                         },
                         {
-                            "name": "Go (worker-daemon)",
+                            "name": "Go (acp-broker)",
                             "status": "completed",
                             "conclusion": "failure",
                         },
@@ -203,7 +203,7 @@ class TestCIChanges(unittest.TestCase):
             head_repo="o/r",
             gh_api_fn=fake_api,
         )
-        self.assertTrue(plan["worker-daemon"]["run"])
+        self.assertTrue(plan["acp-broker"]["run"])
         self.assertFalse(plan["control-plane-live"]["run"])
         self.assertIn("9001", str(plan["control-plane-live"]["reason"]))
         self.assertFalse(plan["control-plane"]["run"])
@@ -268,7 +268,7 @@ class TestCIChanges(unittest.TestCase):
                 return {
                     "jobs": [
                         {
-                            "name": "Control plane (images, compose project, live scenarios)",
+                            "name": "Control plane (lean images, pins, live integration)",
                             "status": "completed",
                             "conclusion": "success",
                         }

@@ -7,7 +7,7 @@ set -euo pipefail
 AO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 ENV=${ENV:-vm}
 HOMELAB_REPO=${HOMELAB_DIR:-$HOME/dev/homelab}
-ESTATE_REPO=${HOMELAB_ESTATE_DIR:-$HOME/dev/homelab-estate}
+ESTATE_REPO=${HOMELAB_ESTATE_DIR:-${ESTATE_DIR:-}}
 APP=${APP:-agent-factory}
 DRY_RUN=0
 
@@ -59,8 +59,12 @@ if [[ ! -x $helper ]]; then
   echo "warm-vm-rehearsal: missing executable homelab helper: $helper (set HOMELAB_DIR)" >&2
   exit 1
 fi
+if [[ -z $ESTATE_REPO ]]; then
+  echo "warm-vm-rehearsal: estate checkout path required (pass --estate-dir or set ESTATE_DIR / HOMELAB_ESTATE_DIR)" >&2
+  exit 1
+fi
 if [[ ! -d $ESTATE_REPO ]]; then
-  echo "warm-vm-rehearsal: missing homelab-estate checkout: $ESTATE_REPO (set HOMELAB_ESTATE_DIR)" >&2
+  echo "warm-vm-rehearsal: missing estate checkout: $ESTATE_REPO (pass --estate-dir or set ESTATE_DIR / HOMELAB_ESTATE_DIR)" >&2
   exit 1
 fi
 

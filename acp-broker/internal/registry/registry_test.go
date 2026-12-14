@@ -180,7 +180,7 @@ func TestList_NewestFirstAndSkipsDeafSockets(t *testing.T) {
 }
 
 // A registry directory deep enough that KEY.PID.sock would not fit in a
-// socket address (it happened on p1 once PIDs reached seven digits) gets a
+// socket address (once PIDs reach seven digits) gets a
 // short, stable path in the runtime directory instead.
 func TestSocketPathFitsASocketAddress(t *testing.T) {
 	runtimeDir := t.TempDir()
@@ -191,7 +191,7 @@ func TestSocketPathFitsASocketAddress(t *testing.T) {
 		t.Fatalf("a short path changed: %s", short)
 	}
 
-	deep := "/home/brian/.local/share/ortus-nova/stage0/sessions/ortus-nova-specs/registry"
+	deep := "/home/worker/.local/share/ortus-nova/stage0/sessions/ortus-nova-specs/registry"
 	got := SocketPath(deep, "planning-d8481392", 1745717)
 	if len(got) > maxSocketPath() {
 		t.Fatalf("socket path is %d bytes, over %d: %s", len(got), maxSocketPath(), got)

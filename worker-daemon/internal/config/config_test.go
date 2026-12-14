@@ -8,7 +8,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
-const minimal = `{"worker_id":"taichi","control_plane":{"url":"http://127.0.0.1:7690/"},
+const minimal = `{"worker_id":"worker-gpu-1","control_plane":{"url":"http://127.0.0.1:7690/"},
 	"reserve":{"mem_gib":16},"floor":{"disk_gib":50},"state_dir":"/var/lib/worker-daemon"}`
 
 func TestParseDefaults(t *testing.T) {
@@ -23,7 +23,7 @@ func TestParseDefaults(t *testing.T) {
 	}
 	// With no deploy_env, machine_prefix or machine_label, the daemon
 	// declares no environment and names and labels machines as before.
-	if k, v := c.Label(); c.DeployEnv != "" || c.MachinePrefix != "wd-" || k != "worker-daemon.worker" || v != "taichi" {
+	if k, v := c.Label(); c.DeployEnv != "" || c.MachinePrefix != "wd-" || k != "worker-daemon.worker" || v != "worker-gpu-1" {
 		t.Errorf("environment defaults: deploy_env %q, machine_prefix %q, machine_label %s=%s", c.DeployEnv, c.MachinePrefix, k, v)
 	}
 }
@@ -36,12 +36,12 @@ func TestParseRejectsDeprecatedAgyACP(t *testing.T) {
 		name string
 		raw  string
 	}{
-		{"populated", `"agy_acp":{"home_dir":"/home/brian","model":"gemini-4-neon-high","default":true}`},
+		{"populated", `"agy_acp":{"home_dir":"/home/worker","model":"gemini-4-neon-high","default":true}`},
 		{"empty object", `"agy_acp":{}`},
 		{"null", `"agy_acp":null`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi",`+tc.raw, 1)
+			doc := strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1",`+tc.raw, 1)
 			_, err := Parse([]byte(doc))
 			if err == nil {
 				t.Fatalf("expected error rejecting deprecated agy_acp (%s)", tc.name)
@@ -55,13 +55,13 @@ func TestParseRejectsDeprecatedAgyACP(t *testing.T) {
 }
 
 func TestParseEnvironment(t *testing.T) {
-	doc := strings.Replace(minimal, `"worker_id":"taichi"`,
-		`"worker_id":"taichi","deploy_env":"test-a","machine_prefix":"wd-test-a-","machine_label":"ortus-nova.worker=test-a/taichi"`, 1)
+	doc := strings.Replace(minimal, `"worker_id":"worker-gpu-1"`,
+		`"worker_id":"worker-gpu-1","deploy_env":"test-a","machine_prefix":"wd-test-a-","machine_label":"ortus-nova.worker=test-a/worker-gpu-1"`, 1)
 	c, err := Parse([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if k, v := c.Label(); c.DeployEnv != "test-a" || c.MachinePrefix != "wd-test-a-" || k != "ortus-nova.worker" || v != "test-a/taichi" {
+	if k, v := c.Label(); c.DeployEnv != "test-a" || c.MachinePrefix != "wd-test-a-" || k != "ortus-nova.worker" || v != "test-a/worker-gpu-1" {
 		t.Errorf("deploy_env %q, machine_prefix %q, machine_label %s=%s", c.DeployEnv, c.MachinePrefix, k, v)
 	}
 }
@@ -70,7 +70,7 @@ func TestParseEnvironment(t *testing.T) {
 // runs as many smallest jobs as its CPUs and memory above the reserve
 // hold, at least one; run_slots overrides it.
 func TestSlotsFollowTheHost(t *testing.T) {
-	c, err := Parse([]byte(`{"worker_id":"taichi","control_plane":{"url":"http://h"},
+	c, err := Parse([]byte(`{"worker_id":"worker-gpu-1","control_plane":{"url":"http://h"},
 		"reserve":{"mem_gib":8,"cpu":2},"floor":{"disk_gib":50},
 		"smallest_job":{"cpu":4,"mem_gib":8,"disk_gib":20},"state_dir":"/s"}`))
 	if err != nil {
@@ -81,7 +81,7 @@ func TestSlotsFollowTheHost(t *testing.T) {
 		cpus, mem float64
 		want      int
 	}{
-		{"taichi, 32 CPUs and 91.8 GiB", 32, 91.8, 7},
+		{"worker-gpu-1, 32 CPUs and 91.8 GiB", 32, 91.8, 7},
 		{"p1, 22 CPUs and 62 GiB", 22, 62, 5},
 		{"memory bounds it", 32, 40, 4},
 		{"an exact fit", 18, 40, 4},
@@ -116,22 +116,22 @@ func TestParseRefuses(t *testing.T) {
 		"negative":                 {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":-1},"floor":{"disk_gib":1},"state_dir":"/s"}`, "reserve"},
 		"unknown field":            {`{"worker_id":"w","model_key":"x"}`, "model_key"},
 		"bad worker id":            {`{"worker_id":"a b"}`, "worker_id"},
-		"bad deploy_env":           {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"Dev_1"`, 1), "deploy_env"},
-		"bad prefix":               {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_prefix":"wd dev"`, 1), "machine_prefix"},
-		"label, no '='":            {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker"`, 1), "machine_label"},
-		"label, empty":             {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","machine_label":"ortus-nova.worker="`, 1), "machine_label"},
+		"bad deploy_env":           {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"Dev_1"`, 1), "deploy_env"},
+		"bad prefix":               {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","machine_prefix":"wd dev"`, 1), "machine_prefix"},
+		"label, no '='":            {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","machine_label":"ortus-nova.worker"`, 1), "machine_label"},
+		"label, empty":             {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","machine_label":"ortus-nova.worker="`, 1), "machine_label"},
 		"relative state":           {`{"worker_id":"w","control_plane":{"url":"http://h"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"s"}`, "state_dir"},
-		"hatchet no env":           {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
-		"hatchet rel tok":          {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
-		"hatchet rel rs config":    {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","release_steward_config":"rel.json"}`, 1), "hatchet.release_steward_config"},
-		"hatchet rel steward wf":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","steward_workflows_config":"rel.yaml"}`, 1), "hatchet.steward_workflows_config"},
-		"hatchet rel steward wc":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","steward_workclasses_config":"rel.json"}`, 1), "hatchet.steward_workclasses_config"},
-		"hatchet bad steward role": {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","steward_roles":["unknown-steward"]}`, 1), "hatchet.steward_roles"},
-		"hatchet reserved label":   {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
-		"deprecated agy_acp":       {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","agy_acp":{"home_dir":"/home/brian"}`, 1), "control-plane-acp-gateway"},
-		"hatchet reserved gate":    {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"pressure_gate_open":"true"}}`, 1), "hatchet.extra_labels.pressure_gate_open"},
-		"hatchet bad vram":         {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu_vram_gib":-1}`, 1), "hatchet.gpu_vram_gib"},
-		"hatchet gpu none vram":    {strings.Replace(minimal, `"worker_id":"taichi"`, `"worker_id":"taichi","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu":"none","gpu_vram_gib":24}`, 1), "hatchet.gpu_vram_gib"},
+		"hatchet no env":           {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","hatchet":{"token_file":"/run/secrets/hatchet"}`, 1), "hatchet"},
+		"hatchet rel tok":          {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"rel"}`, 1), "hatchet.token_file"},
+		"hatchet rel rs config":    {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","release_steward_config":"rel.json"}`, 1), "hatchet.release_steward_config"},
+		"hatchet rel steward wf":   {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","steward_workflows_config":"rel.yaml"}`, 1), "hatchet.steward_workflows_config"},
+		"hatchet rel steward wc":   {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","steward_workclasses_config":"rel.json"}`, 1), "hatchet.steward_workclasses_config"},
+		"hatchet bad steward role": {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","steward_roles":["unknown-steward"]}`, 1), "hatchet.steward_roles"},
+		"hatchet reserved label":   {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"deploy_env":"dev"}}`, 1), "hatchet.extra_labels.deploy_env"},
+		"deprecated agy_acp":       {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","agy_acp":{"home_dir":"/home/worker"}`, 1), "control-plane-acp-gateway"},
+		"hatchet reserved gate":    {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","extra_labels":{"pressure_gate_open":"true"}}`, 1), "hatchet.extra_labels.pressure_gate_open"},
+		"hatchet bad vram":         {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu_vram_gib":-1}`, 1), "hatchet.gpu_vram_gib"},
+		"hatchet gpu none vram":    {strings.Replace(minimal, `"worker_id":"worker-gpu-1"`, `"worker_id":"worker-gpu-1","deploy_env":"prod","hatchet":{"token_file":"/tok","gpu":"none","gpu_vram_gib":24}`, 1), "hatchet.gpu_vram_gib"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.doc))
@@ -218,7 +218,7 @@ func TestReservesProportionalPlusFloor(t *testing.T) {
 		cpu, wantMem, wantDsk float64
 	}{
 		{"4C/16G laptop, 500G disk", 4, 16, 500, 0.4, 1.6, 25},
-		{"32C/91G taichi, 2T disk", 32, 91, 2000, 3.2, 9.1, 100},
+		{"32C/91G worker-gpu-1, 2T disk", 32, 91, 2000, 3.2, 9.1, 100},
 		{"a Talos node, 16C/64G, 1T", 16, 64, 1000, 1.6, 6.4, 50},
 	} {
 		if got := c.ReserveCPU(tc.cpus); got != tc.cpu {
@@ -406,7 +406,7 @@ func TestRecommendedReserves(t *testing.T) {
 		cpu, wantMem, wantDsk float64
 	}{
 		{"4C/16G laptop", 4, 16, 500, 2, 16, 50},
-		{"32C/91G taichi, 2T disk", 32, 91, 2000, 3.2, 16, 100},
+		{"32C/91G worker-gpu-1, 2T disk", 32, 91, 2000, 3.2, 16, 100},
 		{"160C/400G host", 160, 400, 4000, 16, 40, 200},
 	} {
 		if got := c.ReserveCPU(tc.cpus); got != tc.cpu {

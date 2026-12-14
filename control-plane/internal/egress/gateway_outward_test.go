@@ -129,7 +129,7 @@ func TestGatewayConfigProtocolCapabilitiesBilling(t *testing.T) {
 	  "backends": {
 	    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"},
 	    "responses": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono", "protocol": "openai-responses"},
-	    "taichi": {"base_url": "http://taichi:8000/v1", "transport": "direct", "allow_http": true, "billing_mode": "local",
+	    "local-gpu": {"base_url": "http://local-gpu:8000/v1", "transport": "direct", "allow_http": true, "billing_mode": "local",
 	               "capabilities": {"supports_stream_options": false}}
 	  },
 	  "aliases": {"build": [{"backend": "cloud", "model": "m"}]}
@@ -146,14 +146,14 @@ func TestGatewayConfigProtocolCapabilitiesBilling(t *testing.T) {
 	if responses.Protocol != GatewayProtocolOpenAIResponses {
 		t.Fatalf("responses protocol = %q", responses.Protocol)
 	}
-	taichi, _ := cfg.Lookup("taichi")
-	if taichi.BillingMode != BillingLocal {
-		t.Fatalf("taichi billing = %q, want local", taichi.BillingMode)
+	localGPU, _ := cfg.Lookup("local-gpu")
+	if localGPU.BillingMode != BillingLocal {
+		t.Fatalf("local-gpu billing = %q, want local", localGPU.BillingMode)
 	}
 	want := driverDefaultCapabilities()
 	want.SupportsStreamOptions = false
-	if got := taichi.Capabilities(); got != want {
-		t.Fatalf("taichi capabilities = %+v, want the declared stream_options: false folded over the defaults", got)
+	if got := localGPU.Capabilities(); got != want {
+		t.Fatalf("local-gpu capabilities = %+v, want the declared stream_options: false folded over the defaults", got)
 	}
 }
 

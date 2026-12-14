@@ -336,8 +336,8 @@ func TestMemoryBelowTheReserve(t *testing.T) {
 	s.reserveMem = 16
 	s.host.MemAvailableGiB = 20
 	h := newHarness(t, s)
-	h.waitFor("a check-in", 5*time.Second, func() bool { _, ok := h.fake.Declaration("taichi"); return ok })
-	d, _ := h.fake.Declaration("taichi")
+	h.waitFor("a check-in", 5*time.Second, func() bool { _, ok := h.fake.Declaration("worker-gpu-1"); return ok })
+	d, _ := h.fake.Declaration("worker-gpu-1")
 	if d.Free.MemGiB != 4 {
 		t.Errorf("free.mem_gib = %g, want 4", d.Free.MemGiB)
 	}
@@ -360,8 +360,8 @@ func TestSlotsFollowTheHost(t *testing.T) {
 	s.smallest = config.Size{CPU: 4, MemGiB: 8, DiskGiB: 20}
 	s.host.CPUs, s.host.MemTotalGiB, s.host.MemAvailableGiB = 32, 64, 30
 	h := newHarness(t, s)
-	h.waitFor("a check-in", 5*time.Second, func() bool { _, ok := h.fake.Declaration("taichi"); return ok })
-	d, _ := h.fake.Declaration("taichi")
+	h.waitFor("a check-in", 5*time.Second, func() bool { _, ok := h.fake.Declaration("worker-gpu-1"); return ok })
+	d, _ := h.fake.Declaration("worker-gpu-1")
 	if d.RunSlots != 7 || d.Free.MemGiB != 22 {
 		t.Errorf("run_slots %d, free.mem_gib %g; want 7 slots and MemAvailable less the reserve, 22", d.RunSlots, d.Free.MemGiB)
 	}

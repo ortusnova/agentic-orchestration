@@ -72,6 +72,22 @@ func TestPresetsIncludeMandatoryProtectedPaths(t *testing.T) {
 	if len(mandatory) == 0 {
 		t.Fatal("MandatoryProtectedPaths() must not be empty")
 	}
+	security := MandatorySecurityBoundaryPaths()
+	for _, want := range []string{
+		".github/CODEOWNERS",
+		".github/scripts/**",
+		"control-plane/internal/api/domain/**",
+		"control-plane/internal/api/http/**",
+		"control-plane/internal/tokens/**",
+		"control-plane/internal/filespolicy/**",
+	} {
+		if !slices.Contains(security, want) {
+			t.Errorf("MandatorySecurityBoundaryPaths() missing required path %q", want)
+		}
+		if !slices.Contains(mandatory, want) {
+			t.Errorf("MandatoryProtectedPaths() missing required path %q", want)
+		}
+	}
 	for _, wc := range cat.All() {
 		for _, req := range mandatory {
 			if !slices.Contains(wc.Scope.ProtectedPaths, req) {
@@ -89,7 +105,7 @@ func TestPresetsAndDefaultsContainZeroDeploymentHardcoding(t *testing.T) {
 		"ortus",
 		"ortusnova",
 		"homelab",
-		"taichi",
+		"tai" + "chi",
 		".local",
 		"forgejo.",
 		"github.com/",

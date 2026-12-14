@@ -22,7 +22,7 @@ func fixtureReserves() Reserves {
 
 // TestReservesProportionalPlusFloor proves each axis reserve is
 // max(floor, pct * total) on the host shapes the fleet runs: a 4C/16G
-// laptop, the 32C/91G taichi desktop, and a Talos node.
+// laptop, the 32C/91G worker-gpu-1 desktop, and a Talos node.
 func TestReservesProportionalPlusFloor(t *testing.T) {
 	r := fixtureReserves()
 	for _, tc := range []struct {
@@ -32,10 +32,10 @@ func TestReservesProportionalPlusFloor(t *testing.T) {
 		mem  float64
 		disk float64
 	}{
-		{"4C/16G laptop, 500G disk", Totals{4, 16, 500}, 2, 4, 50},        // floors win everywhere
-		{"32C/91G taichi, 2T disk", Totals{32, 91, 2000}, 3.2, 9.1, 100},  // proportions win
-		{"a Talos node, 16C/64G, 1T", Totals{16, 64, 1000}, 2, 6.4, 50},   // CPU floor, memory and disk by share
-		{"proportional memory, floor disk", Totals{8, 50, 400}, 2, 5, 50}, // 8*0.1 = 0.8 -> floor 2
+		{"4C/16G laptop, 500G disk", Totals{4, 16, 500}, 2, 4, 50},             // floors win everywhere
+		{"32C/91G worker-gpu-1, 2T disk", Totals{32, 91, 2000}, 3.2, 9.1, 100}, // proportions win
+		{"a Talos node, 16C/64G, 1T", Totals{16, 64, 1000}, 2, 6.4, 50},        // CPU floor, memory and disk by share
+		{"proportional memory, floor disk", Totals{8, 50, 400}, 2, 5, 50},      // 8*0.1 = 0.8 -> floor 2
 		{"zero total keeps the floor", Totals{0, 0, 0}, 2, 4, 50},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,7 +85,7 @@ func TestHeadroomNeverDoubleCounts(t *testing.T) {
 			wantCPU: 0, wantMem: 4, wantDisk: 10,
 		},
 		{
-			name: "32C/91G taichi: one fully faulted job, llama-swap on 6 CPUs",
+			name: "32C/91G worker-gpu-1: one fully faulted job, llama-swap on 6 CPUs",
 			// Reserve CPU 3.2, mem 9.1, disk 100.
 			// CPU 32 - 3.2 - 6 - 4 = 18.8; mem 50 - 9.1 - 0 = 40.9;
 			// disk 1500 - 100 - 0 = 1400.

@@ -109,9 +109,9 @@ func TestGatewayConfigBackendHeadersTimeoutAndHTTP(t *testing.T) {
 	      "headers": {"x-provider-key": "cp-egress-placeholder", "X-Tenant": "ortus"},
 	      "timeout": "2.5s"
 	    },
-	    "taichi": {"base_url": "http://taichi:8080/v1", "transport": "direct", "allow_http": true}
+	    "local-gpu": {"base_url": "http://local-gpu:8080/v1", "transport": "direct", "allow_http": true}
 	  },
-	  "aliases": {"build": [{"backend": "cloud", "model": "m"}, {"backend": "taichi", "model": "n"}]}
+	  "aliases": {"build": [{"backend": "cloud", "model": "m"}, {"backend": "local-gpu", "model": "n"}]}
 	}`)
 	cloud, ok := cfg.Lookup("cloud")
 	if !ok {
@@ -126,9 +126,9 @@ func TestGatewayConfigBackendHeadersTimeoutAndHTTP(t *testing.T) {
 	if cloud.AllowHTTP {
 		t.Error("a https backend took allow_http")
 	}
-	taichi, ok := cfg.Lookup("taichi")
-	if !ok || !taichi.AllowHTTP || taichi.Transport != GatewayTransportDirect {
-		t.Errorf("backend taichi = %+v, want a direct plain-http internal endpoint", taichi)
+	localGPU, ok := cfg.Lookup("local-gpu")
+	if !ok || !localGPU.AllowHTTP || localGPU.Transport != GatewayTransportDirect {
+		t.Errorf("backend local-gpu = %+v, want a direct plain-http internal endpoint", localGPU)
 	}
 }
 

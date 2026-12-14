@@ -383,7 +383,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		return resp.StatusCode == http.StatusOK
 	})
 
-	f, e := newFixtures(t, "taichi-hatchet")
+	f, e := newFixtures(t, "worker-gpu-1-hatchet")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 
@@ -393,7 +393,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		Sessions: &engineering.ACPGatewayExecutor{
 			GatewayURL:      gwURL,
 			TokenFile:       tokFile,
-			WorkerID:        "taichi-hatchet",
+			WorkerID:        "worker-gpu-1-hatchet",
 			Policy:          "build",
 			SandboxMode:     "tunnel",
 			FallbackCommand: []string{self, "fake-fallback"},

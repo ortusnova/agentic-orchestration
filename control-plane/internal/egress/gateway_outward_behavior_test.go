@@ -753,12 +753,12 @@ func TestOutwardStreamOptionsInjectedOnlyWhenSupported(t *testing.T) {
 	var cloudSawStreamOpts atomic.Bool
 	env := newGatewayEnv(t, mustParseGateway(t, `{
 	  "backends": {
-	    "taichi": {"base_url": "`+local.URL+`", "transport": "direct", "allow_http": true,
+	    "local-gpu": {"base_url": "`+local.URL+`", "transport": "direct", "allow_http": true,
 	               "billing_mode": "local", "capabilities": {"supports_stream_options": false, "supports_usage_reporting": false}},
 	    "cloud": {"base_url": "https://llm.cloud.internal/v1", "transport": "nono"}
 	  },
 	  "aliases": {
-	    "local": [{"backend": "taichi", "model": "local-llama"}],
+	    "local": [{"backend": "local-gpu", "model": "local-llama"}],
 	    "build": [{"backend": "cloud", "model": "cloud-build"}]
 	  }
 	}`), func(w http.ResponseWriter, r *http.Request) {

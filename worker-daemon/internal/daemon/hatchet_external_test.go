@@ -47,7 +47,7 @@ func quiet() *slog.Logger {
 // baseDoc is a worker's configuration without a Hatchet block.
 func baseDoc(stateDir string, extra map[string]any) map[string]any {
 	doc := map[string]any{
-		"worker_id":     "taichi",
+		"worker_id":     "worker-gpu-1",
 		"control_plane": map[string]any{"url": "http://127.0.0.1:1"},
 		"run_slots":     1,
 		"reserve":       map[string]any{"mem_gib": 1},

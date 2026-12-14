@@ -14,7 +14,7 @@ import (
 // directory sits deep in the operator's home.
 func TestJobDirKeepsEverySocketPathBindable(t *testing.T) {
 	t.Parallel()
-	state := "/home/brian/.local/share/ortus-nova/dev/worker"
+	state := "/home/worker/.local/share/ortus-nova/dev/worker"
 	d := &Daemon{cfg: config.Config{StateDir: state}}
 	long := "repo-declared-egress--kit-credential-egress-rework"
 
@@ -64,7 +64,7 @@ func TestConfiguredWIPExcludesAnchorsReadOnlySiblingMount(t *testing.T) {
 	t.Parallel()
 	run := protocol.Run{
 		Repositories: []protocol.RunRepository{
-			{Repo: "ortusnova/homelab-estate", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+			{Repo: "example-org/estate", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 			{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: "homelab"},
 		},
 	}

@@ -477,7 +477,7 @@ def test_operator_token_and_proxy_auth_redact_secrets_and_bound_payloads(tmp_pat
             "tools/call",
             {"name": "list_context_sources", "arguments": {}},
             headers={
-                "X-authentik-username": "brian",
+                "X-authentik-username": "alice",
                 "X-authentik-groups": "users",
                 "X-Org-Context-Proxy-Secret": "proxy-shared-secret",
             },
@@ -489,7 +489,7 @@ def test_operator_token_and_proxy_auth_redact_secrets_and_bound_payloads(tmp_pat
             "tools/call",
             {"name": "list_context_sources", "arguments": {}},
             headers={
-                "X-authentik-username": "brian",
+                "X-authentik-username": "alice",
                 "X-authentik-groups": "users|operators",
                 "X-Org-Context-Proxy-Secret": "proxy-shared-secret",
             },
