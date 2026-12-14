@@ -214,6 +214,12 @@ type Hatchet struct {
 	// (defaults to "/dav/spaces").
 	WebDAVSpacePrefix string `json:"webdav_space_prefix,omitempty"`
 
+	// CIRehearsalCommand optionally names a host-side executable and arguments
+	// (argv[0] must be an absolute path) that runs isolated ENV=vm CoW
+	// ci-rehearsal jobs on this worker instead of invoking the default
+	// in-pack rehearsal command.
+	CIRehearsalCommand []string `json:"ci_rehearsal_command,omitempty"`
+
 	// ControlTokenFile optionally names an absolute path to a bearer token
 	// authenticating ao-control bundle, checkpoint, review, egress, and session
 	// callback requests (defaults to ACPGateway.TokenFile, then TokenFile).
@@ -880,6 +886,16 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	}
 	if h.ReleaseStewardConfig != "" && (!filepath.IsAbs(h.ReleaseStewardConfig) || strings.ContainsRune(h.ReleaseStewardConfig, 0)) {
 		return fieldError("hatchet.release_steward_config", "must be an absolute path")
+	}
+	if len(h.CIRehearsalCommand) > 0 {
+		if !filepath.IsAbs(h.CIRehearsalCommand[0]) || strings.ContainsRune(h.CIRehearsalCommand[0], 0) {
+			return fieldError("hatchet.ci_rehearsal_command", "argv[0] must be an absolute path")
+		}
+		for i, arg := range h.CIRehearsalCommand {
+			if strings.ContainsRune(arg, 0) {
+				return fieldError("hatchet.ci_rehearsal_command", fmt.Sprintf("argument %d contains NUL byte", i))
+			}
+		}
 	}
 	if h.ACPGateway != nil {
 		if err := h.ACPGateway.normalize(); err != nil {
