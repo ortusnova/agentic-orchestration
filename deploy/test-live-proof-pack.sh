@@ -108,8 +108,6 @@ SH
 printf '#!/bin/sh\necho "smolvm %s"\n' "$smolvm_pin" > "$tmp/bin/smolvm"
 chmod +x "$tmp/bin/"*
 export PATH=$tmp/bin:$PATH
-# shellcheck source=worker-config.sh
-. "$KIT/worker-config.sh"
 # shellcheck source=staged-pack.sh
 . "$KIT/staged-pack.sh"
 # shellcheck source=live-proof-pack.sh

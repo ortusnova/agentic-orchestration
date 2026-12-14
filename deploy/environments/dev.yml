@@ -1,15 +1,11 @@
-# The dev environment: the platform's control plane on the box where
-# agentic-orchestration is developed (deploy/README.md; spec store
-# deploy-environments, design D2). Checked against environment.schema.json.
+# The dev environment: the platform's control plane for local development
+# (deploy/README.md). Checked against environment.schema.json.
 version: 1
-# p1 and taichi are still installed under the stage-0 names: they keep
-# them, as this environment, until their migration (design D6).
-stage0_names: true
 hosts:
-  p1:     {runs: [control, worker]}
-  taichi: {runs: [worker]}
+  control: {runs: [control, worker]}
+  worker:  {runs: [worker]}
 control:
-  front_port: 8443          # Pomerium; the URL is https://<control host's FQDN>:<front_port>
+  front_port: 8443          # TLS front; the URL is https://<control host's FQDN>:<front_port>
 ports:                      # loopback ports on the hosts of this environment
   sortie: 7680
   workbench: 8793
@@ -17,14 +13,11 @@ ports:                      # loopback ports on the hosts of this environment
   nono_live_proof: 7691
   egress_gate: 7692
   previews_from: 8800
-# The mirror Sortie writes the plan to: Huly (spec store tracker-mirror).
 tracker:
   url: http://localhost:8087
-  workspace: sortie
-  project: ONS
-# The plan Sortie runs from: the spec store, read by planlib with this pinned
-# root key, the operator's YubiKey (ssh-keygen -lf ~/.ssh/id_ed25519_sk.pub).
+  workspace: dev
+  project: DEV
 plan:
-  root_key: "SHA256:hV1eZTF11WOJ5rnnJXm8DZqci5VF+9lYKqNeH0o719U"
+  root_key: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 local_names:
   workbench: workbench.homelab.dev
