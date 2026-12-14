@@ -173,7 +173,7 @@ services:
   # standard error). Its standard output, which repeats its own proxy
   # credential, goes nowhere.
   nono:
-    image: ghcr.io/nolabs-ai/nono:0.82.0@sha256:a1b6d0f8ab477b640ff05f33718faee3096879df96b78e03c1bdfbcf3dc7bcfb
+    image: ghcr.io/nolabs-ai/nono:0.83.0@sha256:e5d5b91dc7a7ade7d413b72cb3d93d69d8a2f0d19610d339895343b3663b510d
     container_name: cp-nono
     restart: unless-stopped
     stop_signal: SIGINT
@@ -363,7 +363,7 @@ services:
 
   # Huly's stores, reachable only on the internal network.
   huly-cockroach:
-    image: docker.io/cockroachdb/cockroach:latest-v26.4@sha256:13331054ac7b815bcf7d4396e3416d3ef53522be308b5c4a8155079f35fe58a1
+    image: docker.io/cockroachdb/cockroach:latest-v26.4@sha256:ad63ef3bd0c6ff6bd85755200c21a17b0efad83ac063981172dd7865fbbc3ea7
     container_name: cp-huly-cockroach
     restart: unless-stopped
     command: ["start-single-node", "--insecure"]
