@@ -2003,15 +2003,6 @@ func int64FromAny(v any) int64 {
 	}
 }
 
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
-}
-
 func errorCodeOf(err error) string {
 	if rte, ok := errors.AsType[*RemoteTaskError](err); ok {
 		return rte.Code

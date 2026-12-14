@@ -74,11 +74,13 @@ ext.Module("api_http") {
     preserves = [ref.invariant("rbac_approvals_authoritative")]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
-        ael.Use(ref.component("api_store")) { purpose = "Persist and query stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, and PlanSync runs." }
+        ael.Use(ref.component("api_store")) { purpose = "Persist and query stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations." }
         ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
-        ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config and evaluate canonical WorkClass admission, scope, protected_paths, and budget ceilings fail-closed before dispatch." }
+        ael.Use(ref.component("files_policy")) { purpose = "Validate session workspace bindings and mint/verify HMAC-SHA256 files:// WebDAV capability grants." }
+        ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config, derive capability-only interactive session placement, and evaluate canonical WorkClass admission, scope, protected_paths, and budget ceilings fail-closed before dispatch." }
         ael.Use(ref.component("billing")) { purpose = "Normalize billing modes, usage summaries, and empirical subscription quota DTOs for /api/egress/*." }
-        ael.Use(ref.component("openobserve")) { purpose = "Propagate W3C traceparent/request correlation and emit OTLP audit spans for remote tasks and MCP calls." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger, inspect, and cancel Hatchet v1 interactive:sandbox-lease runs." }
+        ael.Use(ref.component("openobserve")) { purpose = "Propagate W3C traceparent/request correlation and emit OTLP/HTTP trace spans for remote tasks, MCP calls, and interactive session turns." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals via Authentik forward-auth headers, OIDC PKCE/JWKS, and RFC 8628 Device Flow." }
     ]
     forbids = [
@@ -124,6 +126,25 @@ ext.Module("bundle_store") {
         ael.Forbid(ref.component("channel_adapters")) { reason = "Bundle store never imports external chat adapters." }
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Bundle store stays decoupled from token service internals." }
         ael.Forbid(ref.component("web_ui")) { reason = "Bundle store never imports embedded SPA handlers." }
+    ]
+}
+
+ext.Module("ci_rehearsal") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Outbound PR CI Rehearsal Poller & GitHub Check Runs"
+    statement = "Outbound GitHub App PR poller, fail-closed changed-file classifier, authenticated internal trigger endpoint (/api/v1/ci/rehearse), and GitHub Check Run lifecycle manager dispatching warm-vm Hatchet workflows (mounted in ao-control --role=control)."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    uses = [
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Poll open PRs, fetch changed files, and create/update warm-vm GitHub Check Runs via GitHub App." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Dispatch ci-rehearsal workflows with scalar capability DesiredWorkerLabels." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "CI rehearsal control module stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "CI rehearsal control module never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "CI rehearsal control module never imports read-only observability MCPs." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "CI rehearsal control module never imports external chat adapters." }
     ]
 }
 
@@ -347,6 +368,10 @@ impl.Bind(ref.component("attempt_tokens")) {
 
 impl.Bind(ref.component("bundle_store")) {
     owns = [impl.glob("control-plane/internal/bundles/**")]
+}
+
+impl.Bind(ref.component("ci_rehearsal")) {
+    owns = [impl.glob("control-plane/internal/cirehearsal/**")]
 }
 
 impl.Bind(ref.component("files_policy")) {
