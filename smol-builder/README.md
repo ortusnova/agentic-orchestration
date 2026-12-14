@@ -57,7 +57,7 @@ Every pin is the latest stable release of its project: for Node, the newest LTS 
 
 | Layer | Provides | Pins |
 |---|---|---|
-| `base` | Debian trixie-slim; `git`, a C toolchain (`build-essential`, `pkg-config`, `make`), `curl`, `jq`, `ripgrep`, `xz-utils`, `procps`, `socat` (which carries Sortie's tool server into a VM); opencode with a policy-only config; `WORKDIR /workspace` | `debian:trixie-slim@sha256:1e1a22175fbf1b32157ddaf0219e1db4e5401fab2b94ed285add64d18587cd2d`; opencode 2.2.5, SHA-256 `09f44302c10fd036912f59c81fd1aef5df45dd06f649197f9dfc9bbe2a79614e` |
+| `base` | Debian trixie-slim; `git`, a C toolchain (`build-essential`, `pkg-config`, `make`), `curl`, `jq`, `ripgrep`, `xz-utils`, `procps`, `socat` (which carries `worker-daemon`'s Unix-socket forwarders into a VM); opencode with a policy-only config; `WORKDIR /workspace` | `debian:trixie-slim@sha256:1e1a22175fbf1b32157ddaf0219e1db4e5401fab2b94ed285add64d18587cd2d`; opencode 2.2.5, SHA-256 `09f44302c10fd036912f59c81fd1aef5df45dd06f649197f9dfc9bbe2a79614e` |
 | `go` | Go in `/usr/local/go`, `GOPATH=/root/go` | Go 1.27.3, SHA-256 `65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40` |
 | `node` | Node.js LTS and npm in `/opt/node` | Node 26.13.0, SHA-256 `d28a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997` |
 | `python` | uv and CPython in `/opt/uv-python` | uv 0.13.6, SHA-256 `f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645`; CPython 3.15.2, checked by uv against its own pinned hashes |

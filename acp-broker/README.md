@@ -1,6 +1,6 @@
 # acp-broker
 
-`acp-broker` sits between an orchestrator, such as Sortie, and an Agent
+`acp-broker` sits inside a sandbox between an orchestrator/worker harness and an Agent
 Client Protocol (ACP) agent. It keeps one session with two inputs: the
 autonomous driver, and people. People can watch the session, steer it,
 interrupt it, take it over, and hand it back. Permission requests and
@@ -10,7 +10,7 @@ calls people.
 The broker is the agent command's prefix: the driver starts
 `acp-broker [flags] -- <agent command>` where it would start the agent.
 
-- [Operator guide](docs/guide.md): build, flags, viewers, use with Sortie,
+- [Operator guide](docs/guide.md): build, flags, viewers, orchestrator integration,
   telemetry, and isolating each agent.
 - [Notes](docs/notes.md): the upstream work the broker depends on, and
   what each agent does over ACP.
