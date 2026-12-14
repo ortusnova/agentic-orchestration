@@ -206,11 +206,12 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 				}
 				return hatchet.WorkerLabels{}
 			},
-			Backend:   wopt.Backend,
-			PackPaths: cfg.Smolvm.Packs,
-			Cgroup:    defaultCgroupForConfig(cfg),
-			GuestUser: cfg.Smolvm.User,
-			Logger:    log,
+			Backend:     wopt.Backend,
+			HostCommand: slices.Clone(cfg.Hatchet.CIRehearsalCommand),
+			PackPaths:   cfg.Smolvm.Packs,
+			Cgroup:      defaultCgroupForConfig(cfg),
+			GuestUser:   cfg.Smolvm.User,
+			Logger:      log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("daemon: init ci-rehearsal runner: %w", err)

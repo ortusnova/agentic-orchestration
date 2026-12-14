@@ -547,3 +547,84 @@ func TestDefenseInDepthDocsOnlyAndFailureReporting(t *testing.T) {
 		t.Fatalf("expected reporter to receive failure outcome, got %+v", reporter.results)
 	}
 }
+
+func TestRunnerHostCommandSanitizesEnvAndReturnsStructuredResult(t *testing.T) {
+	t.Setenv("METAL_SOPS_IDENTITY", "/secret/metal-sops.txt")
+	t.Setenv("SOPS_AGE_KEY_FILE", "/secret/metal-sops-key.txt")
+	t.Setenv("HOMELAB_YUBIKEY_STAND_IN", "1")
+	t.Setenv("ENV", "metal")
+
+	var gotArgv []string
+	var gotEnv []string
+	exitCode := 0
+	stderrOut := ""
+
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:    "worker-nested-01",
+		DeployEnv:   "prod",
+		Labels:      func() hatchet.WorkerLabels { return capableWorkerLabels("compat123") },
+		HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh", "--flag"},
+		HostExec: func(_ context.Context, argv, env []string) (string, string, int, error) {
+			gotArgv = slices.Clone(argv)
+			gotEnv = slices.Clone(env)
+			return "ok\n", stderrOut, exitCode, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner(HostCommand): %v", err)
+	}
+
+	res, err := runner.Execute(t.Context(), RehearsalInput{
+		DeployEnv:    "prod",
+		Repository:   "acme/infra",
+		PRNumber:     42,
+		HeadSHA:      "1234567890abcdef1234567890abcdef12345678",
+		BaseRef:      "master",
+		HeadRef:      "feat/test",
+		ChangedFiles: []string{"lib/foo.py"},
+	})
+	if err != nil {
+		t.Fatalf("Execute(HostCommand) error = %v", err)
+	}
+	if res.Conclusion != ConclusionSuccess || res.ExitCode != 0 || res.BaselineHash != "compat123" {
+		t.Fatalf("unexpected success result: %+v", res)
+	}
+	if !slices.Equal(gotArgv, []string{"/opt/ci/hatchet-ci-rehearsal.sh", "--flag"}) {
+		t.Fatalf("argv = %v", gotArgv)
+	}
+	envMap := make(map[string]string, len(gotEnv))
+	for _, entry := range gotEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["ENV"] != "vm" {
+		t.Fatalf("ENV = %q, want vm", envMap["ENV"])
+	}
+	for _, forbidden := range []string{"METAL_SOPS_IDENTITY", "SOPS_AGE_KEY_FILE", "HOMELAB_YUBIKEY_STAND_IN"} {
+		if _, present := envMap[forbidden]; present {
+			t.Fatalf("forbidden metal env %s leaked into host rehearsal env", forbidden)
+		}
+	}
+	if envMap["CI_REPOSITORY"] != "acme/infra" || envMap["CI_PR_NUMBER"] != "42" || envMap["VMHOST_BASELINE"] != DefaultBaseline {
+		t.Fatalf("missing CI env vars: %+v", envMap)
+	}
+
+	// Non-zero exit returns structured failure without step crash.
+	exitCode = 1
+	stderrOut = "rehearsal step failed: probe timeout\n"
+	failRes, err := runner.Execute(t.Context(), RehearsalInput{
+		DeployEnv:    "prod",
+		Repository:   "acme/infra",
+		PRNumber:     43,
+		HeadSHA:      "abcdef1234567890abcdef1234567890abcdef12",
+		ChangedFiles: []string{"lib/bar.py"},
+	})
+	if err != nil {
+		t.Fatalf("Execute(HostCommand fail) error = %v", err)
+	}
+	if failRes.Conclusion != ConclusionFailure || failRes.ExitCode != 1 || !strings.Contains(failRes.Summary, "probe timeout") {
+		t.Fatalf("unexpected failure result: %+v", failRes)
+	}
+}

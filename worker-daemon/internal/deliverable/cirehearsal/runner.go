@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"maps"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -63,8 +65,14 @@ type RunnerConfig struct {
 	// Labels returns this worker's live capability, pack, baseline, and PSI
 	// pressure labels for defense-in-depth capability verification.
 	Labels func() hatchet.WorkerLabels
-	// Backend provisions isolated CoW smolvm sandboxes (required for execution).
+	// Backend provisions isolated CoW smolvm sandboxes (required unless HostCommand is set).
 	Backend machine.Backend
+	// HostCommand optionally delegates rehearsal execution to a deployment-provided
+	// host script (e.g. a CoW smolvm warm-vm rehearsal wrapper) invoked with
+	// sanitized ENV=vm environment variables and zero metal credentials.
+	HostCommand []string
+	// HostExec optionally overrides os/exec execution of HostCommand for tests.
+	HostExec func(ctx context.Context, argv, env []string) (stdout, stderr string, exitCode int, err error)
 	// PackPaths maps pack names (e.g., "homelab.smolmachine") to host pack files.
 	PackPaths map[string]string
 	// Cache configures the five fast-vm-sandboxes acceleration levers.
@@ -110,8 +118,11 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if strings.TrimSpace(cfg.DeployEnv) == "" {
 		return nil, fmt.Errorf("%w: deploy_env is required", ErrInvalidInput)
 	}
-	if cfg.Backend == nil {
+	if cfg.Backend == nil && len(cfg.HostCommand) == 0 {
 		return nil, fmt.Errorf("%w: machine backend is required", ErrInvalidInput)
+	}
+	if len(cfg.HostCommand) > 0 && !filepath.IsAbs(strings.TrimSpace(cfg.HostCommand[0])) {
+		return nil, fmt.Errorf("%w: host_command[0] must be an absolute path", ErrInvalidInput)
 	}
 	if strings.TrimSpace(cfg.GuestUser) == "" {
 		cfg.GuestUser = DefaultGuestUser
@@ -200,6 +211,10 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 	baselineHash, err := r.resolveBaselineHash(in.Baseline, in.BaselineCompatHash, workerLabels, hasLabels)
 	if err != nil {
 		return RehearsalResult{}, err
+	}
+
+	if len(r.cfg.HostCommand) > 0 {
+		return r.executeHostCommand(ctx, start, in, baselineHash)
 	}
 
 	packPath := strings.TrimSpace(r.cfg.PackPaths[in.Pack])
@@ -311,6 +326,139 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 		}
 	}
 	return res, nil
+}
+
+func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in RehearsalInput, baselineHash string) (RehearsalResult, error) {
+	timeout := DefaultTimeout
+	if in.TimeoutSeconds > 0 {
+		timeout = time.Duration(in.TimeoutSeconds) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Inherit host PATH/HOME/etc. while stripping every metal credential or
+	// stand-in variable and forcing ENV=vm fail-closed.
+	envMap := make(map[string]string)
+	for _, entry := range os.Environ() {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(k))
+		if upper == "ENV" || upper == "METAL_SOPS_IDENTITY" || upper == "SOPS_AGE_KEY_FILE" || upper == "HOMELAB_YUBIKEY_STAND_IN" || strings.Contains(upper, "METAL_SOPS") {
+			continue
+		}
+		envMap[k] = v
+	}
+	envMap["ENV"] = TargetEnvVM
+	envMap["CI_REHEARSAL"] = "1"
+	envMap["CI_REPOSITORY"] = in.Repository
+	envMap["CI_PR_NUMBER"] = strconv.Itoa(in.PRNumber)
+	envMap["CI_HEAD_SHA"] = in.HeadSHA
+	envMap["VMHOST_BASELINE"] = in.Baseline
+	envMap["VMHOST_BASELINE_COMPAT_HASH"] = baselineHash
+	if in.WorkstreamID != "" {
+		envMap["CI_WORKSTREAM_ID"] = in.WorkstreamID
+	}
+	if in.BaseRef != "" {
+		envMap["CI_BASE_REF"] = in.BaseRef
+	}
+	if in.HeadRef != "" {
+		envMap["CI_HEAD_REF"] = in.HeadRef
+	}
+	if len(in.ChangedFiles) > 0 {
+		envMap["CI_CHANGED_FILES"] = strings.Join(in.ChangedFiles, "\n")
+	}
+	for _, k := range slices.Sorted(maps.Keys(in.ExtraEnv)) {
+		if strings.EqualFold(k, "ENV") {
+			continue
+		}
+		envMap[k] = in.ExtraEnv[k]
+	}
+	envMap["ENV"] = TargetEnvVM
+
+	envSlice := make([]string, 0, len(envMap))
+	for _, k := range slices.Sorted(maps.Keys(envMap)) {
+		envSlice = append(envSlice, k+"="+envMap[k])
+	}
+
+	argv := slices.Clone(r.cfg.HostCommand)
+	execFn := r.cfg.HostExec
+	if execFn == nil {
+		execFn = defaultHostExec
+	}
+	stdoutStr, stderrStr, exitCode, execErr := execFn(runCtx, argv, envSlice)
+	dur := r.nowFn().Sub(start)
+	levers := []string{"from_baseline:" + in.Baseline, "host_rehearsal_runner"}
+
+	res := RehearsalResult{
+		RunURL:       r.resolveRunURL(in),
+		Duration:     dur,
+		DurationMS:   dur.Milliseconds(),
+		WorkerID:     r.cfg.WorkerID,
+		BaselineHash: baselineHash,
+		CheckRunID:   in.CheckRunID,
+		Repository:   in.Repository,
+		PRNumber:     in.PRNumber,
+		HeadSHA:      in.HeadSHA,
+		ExitCode:     exitCode,
+		CacheLevers:  levers,
+	}
+	if execErr != nil || exitCode != 0 {
+		res.Conclusion = ConclusionFailure
+		if execErr != nil {
+			res.Error = execErr.Error()
+			res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d): %s", r.cfg.WorkerID, exitCode, execErr.Error())
+		} else {
+			tail := tailOutput(stderrStr, stdoutStr)
+			res.Error = fmt.Sprintf("rehearsal exited with status %d", exitCode)
+			if tail != "" {
+				res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d): %s", r.cfg.WorkerID, exitCode, tail)
+			} else {
+				res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d)", r.cfg.WorkerID, exitCode)
+			}
+		}
+	} else {
+		res.Conclusion = ConclusionSuccess
+		res.Summary = fmt.Sprintf("warm-vm rehearsal passed on %s (baseline %s=%s, %s).",
+			r.cfg.WorkerID, in.Baseline, baselineHash, dur.Round(time.Millisecond))
+	}
+
+	r.log.Info("completed ci-rehearsal host execution",
+		slog.String("repo", in.Repository),
+		slog.Int("pr_number", in.PRNumber),
+		slog.String("head_sha", in.HeadSHA),
+		slog.String("conclusion", res.Conclusion),
+		slog.Int("exit_code", res.ExitCode),
+		slog.String("baseline_hash", res.BaselineHash),
+	)
+
+	if r.cfg.Reporter != nil {
+		if repErr := r.cfg.Reporter.ReportCheckRun(ctx, res); repErr != nil {
+			return res, fmt.Errorf("cirehearsal: report check run outcome: %w", repErr)
+		}
+	}
+	return res, nil
+}
+
+func defaultHostExec(ctx context.Context, argv, env []string) (string, string, int, error) {
+	if len(argv) == 0 {
+		return "", "", -1, errors.New("cirehearsal: empty host command")
+	}
+	// #nosec G204 -- argv[0] is an operator-configured absolute path from worker.json validated by config.Hatchet.Normalize.
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env = env
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	err := cmd.Run()
+	if err == nil {
+		return stdoutBuf.String(), stderrBuf.String(), 0, nil
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return stdoutBuf.String(), stderrBuf.String(), exitErr.ExitCode(), nil
+	}
+	return stdoutBuf.String(), stderrBuf.String(), -1, err
 }
 
 func (r *Runner) finalizeFailure(ctx context.Context, start time.Time, in RehearsalInput, baselineHash string, levers []string, exitCode int, cause error) (RehearsalResult, error) {
