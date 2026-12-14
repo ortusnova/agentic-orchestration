@@ -1293,7 +1293,7 @@ func (r *ProjectRegistry) handleSyncRetry(w http.ResponseWriter, req *http.Reque
 	}
 	st, err := r.TriggerSyncRetry(req.Context(), slug)
 	if err != nil {
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -1308,7 +1308,7 @@ func (r *ProjectRegistry) handleValidation(w http.ResponseWriter, req *http.Requ
 	}
 	g, err := r.rebuildOne(req.Context(), slug)
 	if err != nil {
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1328,7 +1328,7 @@ func (r *ProjectRegistry) handleGraph(w http.ResponseWriter, req *http.Request) 
 	}
 	g, err := r.rebuildOne(req.Context(), slug)
 	if err != nil {
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, g)
@@ -1349,7 +1349,7 @@ func (r *ProjectRegistry) handleEvents(w http.ResponseWriter, req *http.Request)
 
 	initial, err := r.rebuildOne(req.Context(), slug)
 	if err != nil {
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 
@@ -1422,7 +1422,7 @@ func (r *ProjectRegistry) handleChangeRequirements(w http.ResponseWriter, req *h
 			writeError(w, http.StatusNotFound, "unknown_change", fmt.Sprintf("no change %q in the store", change))
 			return
 		}
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	defer func() { _ = changesRoot.Close() }()
@@ -1432,12 +1432,12 @@ func (r *ProjectRegistry) handleChangeRequirements(w http.ResponseWriter, req *h
 			writeError(w, http.StatusNotFound, "unknown_change", fmt.Sprintf("no change %q in the store", change))
 			return
 		}
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	resp, err := openspec.ChangeRequirements(ps.cfg.StorePath, change)
 	if err != nil {
-		writeLedgerDomainError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

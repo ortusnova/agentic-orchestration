@@ -556,3 +556,23 @@ func TestHatchetExtraLabelsRejectsPackAndBaselinePrefixes(t *testing.T) {
 		})
 	}
 }
+
+func TestEnableSortiePollingDefaultsFalse(t *testing.T) {
+	base := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token"}}`
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatalf("Parse default: %v", err)
+	}
+	if cfg.EnableSortiePolling {
+		t.Fatal("EnableSortiePolling defaulted to true, want false")
+	}
+
+	optIn := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","enable_sortie_polling":true}`
+	cfgOptIn, err := Parse([]byte(optIn))
+	if err != nil {
+		t.Fatalf("Parse opt-in: %v", err)
+	}
+	if !cfgOptIn.EnableSortiePolling {
+		t.Fatal("EnableSortiePolling opt-in parsed false, want true")
+	}
+}

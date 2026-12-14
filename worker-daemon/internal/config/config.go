@@ -99,6 +99,12 @@ type Config struct {
 	// Hatchet optionally configures durable Hatchet v1 worker registration
 	// over Pomerium downstream_mtls (openspec hatchet-durable-deliverable-layer).
 	Hatchet *Hatchet `json:"hatchet,omitempty"`
+
+	// EnableSortiePolling opts into deprecated legacy Sortie check-in and
+	// job-claim polling. Defaults to false so production and default
+	// worker-daemon instances run Hatchet workflows as the single orchestrator
+	// with zero Sortie polling.
+	EnableSortiePolling bool `json:"enable_sortie_polling,omitempty"`
 }
 
 // Defaults of config durations and paths.

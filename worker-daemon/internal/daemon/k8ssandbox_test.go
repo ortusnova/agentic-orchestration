@@ -70,7 +70,8 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q
+		"state_dir": %q,
+		"enable_sortie_polling": true
 	}`, fake.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +139,8 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 				"control_plane": {"url": %q},
 				"reserve": {"mem_gib": 4},
 				"floor": {"disk_gib": 10},
-				"state_dir": %q
+				"state_dir": %q,
+				"enable_sortie_polling": true
 			}`, fake.URL(), t.TempDir())))
 			if err != nil {
 				t.Fatal(err)
@@ -232,7 +234,8 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q
+		"state_dir": %q,
+		"enable_sortie_polling": true
 	}`, fake.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -401,7 +404,8 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
 		"state_dir": %q,
-		"usage_commands": {"*": [%q, "fake-usage"]}
+		"usage_commands": {"*": [%q, "fake-usage"]},
+		"enable_sortie_polling": true
 	}`, fakeCP.URL(), state, self)))
 	if err != nil {
 		t.Fatal(err)

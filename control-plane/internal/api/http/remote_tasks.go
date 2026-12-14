@@ -658,7 +658,7 @@ func (h *remoteTaskHandler) writeTaskError(w http.ResponseWriter, err error) {
 		})
 		return
 	}
-	writeDomainError(w, err, h.svc.redactor)
+	writeRedactedDomainError(w, err, h.svc.redactor)
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,15 +2001,6 @@ func int64FromAny(v any) int64 {
 	default:
 		return 0
 	}
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }
 
 func errorCodeOf(err error) string {

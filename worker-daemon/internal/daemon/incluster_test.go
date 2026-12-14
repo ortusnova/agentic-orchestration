@@ -452,7 +452,8 @@ func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentia
 		},
 		"reserve": {"mem_gib": 1},
 		"floor": {"disk_gib": 1},
-		"state_dir": %q
+		"state_dir": %q,
+		"enable_sortie_polling": true
 	}`, fakeCP.URL(), fakeGateway.URL+protocol.SandboxRegisterPath, stateDir)
 	if err := os.WriteFile(cfgPath, []byte(cfgDoc), 0o400); err != nil {
 		t.Fatal(err)
@@ -684,7 +685,8 @@ func TestInClusterK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 				},
 				"reserve": {"mem_gib": 1},
 				"floor": {"disk_gib": 1},
-				"state_dir": %q
+				"state_dir": %q,
+				"enable_sortie_polling": true
 			}`, fakeCP.URL(), stateDir)))
 			if err != nil {
 				t.Fatal(err)
@@ -876,7 +878,8 @@ func TestInClusterK8sSandboxAcceptsACPGatewayHarnessWithoutSandboxFlow(t *testin
 		},
 		"reserve": {"mem_gib": 1},
 		"floor": {"disk_gib": 1},
-		"state_dir": %q
+		"state_dir": %q,
+		"enable_sortie_polling": true
 	}`, fakeCP.URL(), fakeGW.URL, stateDir)))
 	if err != nil {
 		t.Fatal(err)

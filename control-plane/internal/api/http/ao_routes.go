@@ -237,7 +237,7 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 		Project: strings.TrimSpace(q.Get("project")),
 	})
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 	dtos := make([]goalDTO, len(goals))
@@ -262,7 +262,7 @@ func (h *aoHandler) handleGetGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	goal, err := h.store.GetGoal(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"goal": toAOGoalDTO(goal)})
@@ -314,7 +314,7 @@ func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
 		CreatedBy:   actor,
 	})
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal created",
@@ -369,7 +369,7 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 	}
 	goal, err := h.store.SetGoalStatus(r.Context(), id, target, reason)
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal status updated",
@@ -417,7 +417,7 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 	}
 	goal, err := h.store.ReprioritizeGoal(r.Context(), id, *body.Priority, body.Reason)
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal reprioritized",
@@ -503,11 +503,11 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			} else if !domain.IsCode(hitlErr, domain.ErrCodeNotFound) {
-				writeDomainError(w, hitlErr, h.redactor)
+				writeRedactedDomainError(w, hitlErr, h.redactor)
 				return
 			}
 		}
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 
@@ -571,7 +571,7 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 	}
 	ws, err := h.store.GetWorkstream(r.Context(), wsID)
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 
@@ -722,7 +722,7 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 	}
 	ws, err := h.store.GetWorkstream(r.Context(), wsID)
 	if err != nil {
-		writeDomainError(w, err, h.redactor)
+		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 	raw, err := readLimitedBody(w, r, maxJSONBodyBytes)

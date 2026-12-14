@@ -506,7 +506,7 @@ func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]
 	return raw, nil
 }
 
-func writeDomainError(w http.ResponseWriter, err error, redactor *SecretRedactor) {
+func writeRedactedDomainError(w http.ResponseWriter, err error, redactor *SecretRedactor) {
 	if de, ok := errors.AsType[*domain.Error](err); ok {
 		status := http.StatusInternalServerError
 		switch de.Code {

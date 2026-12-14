@@ -453,15 +453,16 @@ func newHarness(t *testing.T, s setup) *harness {
 		runSlots = 1
 	}
 	doc := map[string]any{
-		"worker_id":     workerID,
-		"control_plane": map[string]any{"url": fake.URL()},
-		"run_slots":     runSlots,
-		"reserve":       map[string]any{"mem_gib": s.reserveMem},
-		"floor":         map[string]any{"disk_gib": s.floorDisk},
-		"smallest_job":  s.smallest,
-		"state_dir":     state,
-		"smolvm":        map[string]any{"packs": map[string]string{testImage: pack}, "images": s.images, "nested": s.nested},
-		"log_level":     "debug",
+		"worker_id":             workerID,
+		"control_plane":         map[string]any{"url": fake.URL()},
+		"run_slots":             runSlots,
+		"reserve":               map[string]any{"mem_gib": s.reserveMem},
+		"floor":                 map[string]any{"disk_gib": s.floorDisk},
+		"smallest_job":          s.smallest,
+		"state_dir":             state,
+		"smolvm":                map[string]any{"packs": map[string]string{testImage: pack}, "images": s.images, "nested": s.nested},
+		"log_level":             "debug",
+		"enable_sortie_polling": true,
 	}
 	if s.autoSlots {
 		delete(doc, "run_slots")
