@@ -7,9 +7,7 @@
 // credentials and decides the host. Its route picks the nono: an attempt
 // that holds GitHub tokens (ForgeTokens) gets its own nono's for GitHub's
 // hosts, and a live-proof job that runs gets a second nono's, of the
-// live-proof profile, for the others. A CONNECT for a
-// preview's name (Previews) is served from the preview's port on the
-// gate's loopback instead of nono. While Sortie cannot
+// live-proof profile, for the others. While the control plane cannot
 // answer, as while it restarts, the gate answers 503, which a worker
 // retries, never 407.
 package egress
@@ -33,8 +31,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -53,10 +49,20 @@ const (
 	// DefaultIdentityHeader is the default worker identity header set by Pomerium.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
 
+	// JobHeader is the job a worker's egress forwarder names on each
+	// CONNECT. It is a claim, logged beside a refusal only: the gate
+	// admits by the job token.
+	JobHeader = "X-Sortie-Job"
+
 	// DefaultForgeHydrateTTL bounds how long a replica caches on-demand
 	// hydrated ForgeTokens before re-checking control-plane for refresh or
 	// revocation.
 	DefaultForgeHydrateTTL = 5 * time.Minute
+
+	// HealthzPath and ReadyzPath are the liveness and readiness probe paths
+	// served directly by the pure egress gate.
+	HealthzPath = "/healthz"
+	ReadyzPath  = "/readyz"
 
 	introspectPath = "/api/v1/tokens/introspect"
 	forgeTokenPath = "/api/v1/tokens/forge-token" // #nosec G101 -- HTTP route path, not a credential
@@ -74,6 +80,9 @@ type Config struct {
 	// Sortie is a deprecated alias for ControlPlane kept for backward
 	// compatibility until Step C4/D1 retires legacy compose/livetest flags.
 	Sortie string
+	// ControlToken optionally supplies the control bearer secret in memory
+	// (used in --role=all or tests). Takes precedence over ControlTokenFile.
+	ControlToken string
 	// ControlTokenFile holds the control token authenticating introspection
 	// and on-demand forge token hydration.
 	ControlTokenFile string
@@ -85,16 +94,16 @@ type Config struct {
 	IdentityHeader string
 	// Nono is the host:port of nono's proxy.
 	Nono string
+	// NonoPass optionally supplies nono's proxy password in memory. Takes
+	// precedence over NonoPassFile.
+	NonoPass string
 	// NonoPassFile holds the credential nono's proxy takes.
 	NonoPassFile string
 	// LiveProof, when set, is the egress of live-proof jobs: the jobs
 	// its file names go through a second nono, of the live-proof profile.
 	LiveProof *LiveProof
-	// Previews, when set, are the previews a job reaches at a name under
-	// their domain, from the gate's loopback, never through nono.
-	Previews *Previews
-	// ForgeTokens, when set, takes Sortie's registrations of attempts'
-	// GitHub tokens and runs a nono for each registered attempt.
+	// ForgeTokens, when set, takes registrations of attempts' GitHub tokens
+	// and runs a nono for each registered attempt.
 	ForgeTokens *ForgeTokens
 	// LLMMetering, when set, intercepts TLS on declared LLM hosts to meter
 	// token/USD spend, enforce hard quotas and runaway circuit-breakers,
@@ -107,15 +116,6 @@ type Config struct {
 	// WorkClasses, when set, holds the validated WorkClass policy catalog
 	// loaded from -workclass-config. Nil leaves gate behavior unchanged.
 	WorkClasses *workclass.Catalog
-	// ReadOnlyMCP, when set, mounts the read-only openobserve-ro, cluster-ro,
-	// and factory-state MCP JSON-RPC 2.0 servers under /mcp/ro/* behind
-	// Pomerium worker identity and Sortie job-token introspection. Nil keeps
-	// existing routes completely unchanged.
-	ReadOnlyMCP *romcp.Config
-	// EventIntake, when set, mounts POST /v1/events/intake for authenticated
-	// deduplicated OpenObserve, Forgejo/GitHub, Hatchet, and cron event intake.
-	// Nil keeps existing routes unchanged.
-	EventIntake *workstream.IntakeConfig
 	// GatewayInternalTokenFile optionally points to a bearer token secret file
 	// authenticating cluster-internal control-plane services (such as org-context)
 	// on /v1/llm/* routes without X-Sortie-Worker-Identity. SORTIE_CONTROL_TOKEN
@@ -124,18 +124,22 @@ type Config struct {
 	// GatewayInternalTokens optionally supplies in-memory internal gateway bearer
 	// tokens (used by tests or callers that already loaded the secret).
 	GatewayInternalTokens []string
-	// WorkstreamMCP, when set, mounts the policy-checked spawn_workstream MCP
-	// server (default /mcp/workstream) behind Pomerium worker identity and
-	// Sortie job-token introspection. Nil keeps existing routes unchanged.
-	WorkstreamMCP *workstream.MCPConfig
 	// AllowSessionTokens permits verified interactive session tokens (flow
 	// "session" with verified principal and session_id) on /v1/llm/* routes
 	// without Pomerium's worker identity header.
 	AllowSessionTokens bool
 	// SessionIntrospectURL optionally names a dedicated session-token
-	// introspection HTTP(S) endpoint; when empty, Sortie's introspect endpoint
-	// is used.
+	// introspection HTTP(S) endpoint; when empty, ControlPlane's introspect
+	// endpoint is used.
 	SessionIntrospectURL string
+	// IntrospectFunc optionally resolves attempt tokens in-process (used by
+	// ao-control --role=all to avoid loopback HTTP hops). When nil, HTTP
+	// introspection against ControlPlane is used.
+	IntrospectFunc func(ctx context.Context, token string) (*Grant, error)
+	// ForgeTokenFunc optionally hydrates scoped ForgeTokens in-process (used by
+	// ao-control --role=all to avoid loopback HTTP hops). When nil, HTTP
+	// hydration against ControlPlane is used.
+	ForgeTokenFunc func(ctx context.Context, rawToken string) (reg *ForgeRegistration, expiresAt time.Time, found bool, err error)
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -230,21 +234,26 @@ type Gate struct {
 	sigv4           *sigv4Manager
 	oauth           *oauthRefreshManager
 	workclassPolicy *workclass.PolicyEvaluator
-	romcp           *romcp.Router
-	eventIntake     *workstream.IntakeHandler
-	workstreamMCP   *workstream.MCPServer
+	introspectFn    func(ctx context.Context, token string) (*Grant, error)
+	forgeTokenFn    func(ctx context.Context, rawToken string) (*ForgeRegistration, time.Time, bool, error)
 	directMu        sync.Mutex
 	directTr        *http.Transport
 }
 
 // New reads the secret files and builds the gate.
 func New(cfg Config, log *slog.Logger) (*Gate, error) {
+	var u *url.URL
 	rawCP := strings.TrimSpace(cfg.ControlPlane)
 	if rawCP == "" {
 		rawCP = strings.TrimSpace(cfg.Sortie)
 	}
-	u, err := url.Parse(rawCP)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if rawCP != "" {
+		parsed, err := url.Parse(rawCP)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+			return nil, fmt.Errorf("control-plane: %q is not an http(s) URL without user information", rawCP)
+		}
+		u = parsed
+	} else if cfg.IntrospectFunc == nil {
 		return nil, fmt.Errorf("control-plane: %q is not an http(s) URL without user information", rawCP)
 	}
 	var sessionIntrospectURL *url.URL
@@ -266,14 +275,13 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			return nil, errors.New("live proof: the jobs file is missing")
 		}
 	}
-	if p := cfg.Previews; p != nil {
-		if err := p.validate(); err != nil {
-			return nil, err
+	control := strings.TrimSpace(cfg.ControlToken)
+	if control == "" {
+		var err error
+		control, err = ReadSecret(cfg.ControlTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("control token: %w", err)
 		}
-	}
-	control, err := ReadSecret(cfg.ControlTokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("control token: %w", err)
 	}
 	var internalGatewayTokens []string
 	for _, tok := range cfg.GatewayInternalTokens {
@@ -288,9 +296,13 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		}
 		internalGatewayTokens = append(internalGatewayTokens, tok)
 	}
-	pass, err := ReadSecret(cfg.NonoPassFile)
-	if err != nil {
-		return nil, fmt.Errorf("nono credential: %w", err)
+	pass := strings.TrimSpace(cfg.NonoPass)
+	if pass == "" {
+		var err error
+		pass, err = ReadSecret(cfg.NonoPassFile)
+		if err != nil {
+			return nil, fmt.Errorf("nono credential: %w", err)
+		}
 	}
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -312,6 +324,8 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		log:                   log,
 		hydrateLocks:          map[string]*sync.Mutex{},
 		breakers:              newGatewayBreakers(nil),
+		introspectFn:          cfg.IntrospectFunc,
+		forgeTokenFn:          cfg.ForgeTokenFunc,
 	}
 	if g.identityHeader == "" {
 		g.identityHeader = DefaultIdentityHeader
@@ -354,120 +368,6 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	if cfg.WorkClasses != nil {
 		g.workclassPolicy = workclass.NewPolicyEvaluator(cfg.WorkClasses)
 	}
-	if cfg.ReadOnlyMCP != nil {
-		roCfg := *cfg.ReadOnlyMCP
-		if roCfg.Logger == nil {
-			roCfg.Logger = log
-		}
-		if roCfg.Authenticator == nil {
-			internalTokens := make([]string, 0, 1+len(g.gatewayInternalTokens))
-			if strings.TrimSpace(g.controlToken) != "" {
-				internalTokens = append(internalTokens, g.controlToken)
-			}
-			internalTokens = append(internalTokens, g.gatewayInternalTokens...)
-			roCfg.Authenticator = &romcp.IntrospectAuthenticator{
-				IdentityHeader: g.identityHeader,
-				AllowedFlows:   roCfg.AllowedFlows,
-				InternalTokens: internalTokens,
-				Introspect: func(ctx context.Context, token string) (*romcp.TokenGrant, error) {
-					grant, err := g.introspect(ctx, token)
-					if err != nil || grant == nil {
-						return nil, err
-					}
-					return &romcp.TokenGrant{
-						Job:          grant.Job,
-						Attempt:      grant.Attempt,
-						Flow:         grant.Flow,
-						WorkstreamID: grant.WorkstreamID,
-						AllowedMCP:   grant.AllowedMCP,
-					}, nil
-				},
-			}
-		}
-		if roCfg.FactoryState.EgressUsageProvider == nil && roCfg.FactoryState.EgressUsageURL == "" && g.meter != nil {
-			roCfg.FactoryState.EgressUsageProvider = func(_ context.Context, job, workstreamID string) (any, error) {
-				return g.meter.store.snapshot(job, workstreamID), nil
-			}
-		}
-		rt, err := romcp.NewRouter(roCfg)
-		if err != nil {
-			g.Close()
-			return nil, fmt.Errorf("readonly mcp: %w", err)
-		}
-		g.romcp = rt
-	}
-	if cfg.WorkstreamMCP != nil {
-		wsCfg := *cfg.WorkstreamMCP
-		if wsCfg.Logger == nil {
-			wsCfg.Logger = log
-		}
-		if wsCfg.Authenticator == nil {
-			wsCfg.Authenticator = &workstream.IntrospectAuthenticator{
-				IdentityHeader: g.identityHeader,
-				AllowedFlows:   wsCfg.AllowedFlows,
-				Introspect: func(ctx context.Context, token string) (*workstream.TokenGrant, error) {
-					grant, err := g.introspect(ctx, token)
-					if err != nil || grant == nil {
-						return nil, err
-					}
-					return &workstream.TokenGrant{
-						Job:          grant.Job,
-						Attempt:      grant.Attempt,
-						Flow:         grant.Flow,
-						WorkstreamID: grant.WorkstreamID,
-						WorkClass:    grant.WorkClass,
-						SpawnDepth:   grant.SpawnDepth,
-						AllowedMCP:   grant.AllowedMCP,
-					}, nil
-				},
-			}
-		}
-		if wsCfg.Spawner == nil {
-			if wsCfg.SpawnerConfig.Policy == nil {
-				wsCfg.SpawnerConfig.Policy = g.workclassPolicy
-			}
-			if wsCfg.SpawnerConfig.Budget == nil && g.meter != nil {
-				wsCfg.SpawnerConfig.Budget = &gateBudgetProvider{store: g.meter.store}
-			}
-			if wsCfg.SpawnerConfig.Logger == nil {
-				wsCfg.SpawnerConfig.Logger = log
-			}
-		}
-		srv, err := workstream.NewMCPServer(wsCfg)
-		if err != nil {
-			g.Close()
-			return nil, fmt.Errorf("workstream mcp: %w", err)
-		}
-		g.workstreamMCP = srv
-	}
-	if cfg.EventIntake != nil {
-		intakeCfg := *cfg.EventIntake
-		if intakeCfg.Logger == nil {
-			intakeCfg.Logger = log
-		}
-		if intakeCfg.UseControlToken && intakeCfg.Token == "" && intakeCfg.TokenFile == "" && len(intakeCfg.Tokens) == 0 {
-			intakeCfg.Token = g.controlToken
-		}
-		if g.workstreamMCP != nil {
-			if rec, ok := g.workstreamMCP.Spawner().RuntimeState().(workstream.SpawnRecorder); ok {
-				userHook := intakeCfg.OnEvent
-				intakeCfg.OnEvent = func(ctx context.Context, ev workstream.NormalizedEvent) {
-					if (ev.EventType == workstream.EventWorkstreamCompleted || ev.EventType == workstream.EventWorkstreamFailed) && ev.WorkstreamID != "" {
-						rec.RecordComplete(ev.WorkstreamID)
-					}
-					if userHook != nil {
-						userHook(ctx, ev)
-					}
-				}
-			}
-		}
-		ih, err := workstream.NewIntakeHandler(intakeCfg)
-		if err != nil {
-			g.Close()
-			return nil, fmt.Errorf("event intake: %w", err)
-		}
-		g.eventIntake = ih
-	}
 	return g, nil
 }
 
@@ -480,104 +380,61 @@ func (g *Gate) WorkClassPolicy() *workclass.PolicyEvaluator {
 	return g.workclassPolicy
 }
 
-// EventIntake returns the mounted internal event intake handler, or nil when
-// event intake is disabled.
-func (g *Gate) EventIntake() *workstream.IntakeHandler {
+// Introspect resolves a live attempt or session token using the gate's
+// configured introspection mechanism.
+func (g *Gate) Introspect(ctx context.Context, token string) (*Grant, error) {
+	if g == nil {
+		return nil, errors.New("egress: nil gate")
+	}
+	return g.introspect(ctx, token)
+}
+
+// UsageSnapshot returns a consistent copy of LLM usage and quota state,
+// optionally filtered by job or workstream.
+func (g *Gate) UsageSnapshot(jobFilter, wsFilter string) UsageSnapshot {
+	if g == nil || g.meter == nil || g.meter.store == nil {
+		return UsageSnapshot{
+			Jobs:         map[string]SubjectUsage{},
+			Workstreams:  map[string]SubjectUsage{},
+			Overrides:    []OverrideRecord{},
+			BillingModes: map[string]BillingModeUsageSummary{},
+		}
+	}
+	return g.meter.store.snapshot(jobFilter, wsFilter)
+}
+
+// ApplyBudgetOverride grants additional USD/token budget or resets a runaway
+// lock in-process (used by ao-control --role=all).
+func (g *Gate) ApplyBudgetOverride(req BudgetOverrideRequest) (SubjectUsage, OverrideRecord, error) {
+	if g == nil || g.meter == nil || g.meter.store == nil {
+		return SubjectUsage{}, OverrideRecord{}, errors.New("LLM metering is not enabled")
+	}
+	return g.meter.store.applyOverride(req)
+}
+
+// ControlToken returns the configured control bearer secret.
+func (g *Gate) ControlToken() string {
+	if g == nil {
+		return ""
+	}
+	return g.controlToken
+}
+
+// GatewayInternalTokens returns a copy of configured cluster-internal bearer
+// tokens accepted on /v1/llm/*.
+func (g *Gate) GatewayInternalTokens() []string {
 	if g == nil {
 		return nil
 	}
-	return g.eventIntake
+	return slices.Clone(g.gatewayInternalTokens)
 }
 
-// WorkstreamMCP returns the mounted policy-checked spawn_workstream MCP server,
-// or nil when disabled.
-func (g *Gate) WorkstreamMCP() *workstream.MCPServer {
+// IdentityHeader returns the configured worker identity header name.
+func (g *Gate) IdentityHeader() string {
 	if g == nil {
-		return nil
+		return DefaultIdentityHeader
 	}
-	return g.workstreamMCP
-}
-
-type gateBudgetProvider struct {
-	store *quotaStore
-}
-
-func (p *gateBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
-	if p == nil || p.store == nil {
-		return workstream.BudgetSnapshot{WorkstreamID: workstreamID}, nil
-	}
-	out := workstream.BudgetSnapshot{
-		WorkstreamID: workstreamID,
-	}
-	var defaults QuotaLimits
-	var wsUsage SubjectUsage
-	var hasWS bool
-	if workstreamID != "" {
-		wsSnap := p.store.snapshot("", workstreamID)
-		defaults = wsSnap.Defaults
-		wsUsage, hasWS = wsSnap.Workstreams[workstreamID]
-	}
-	var jobUsage SubjectUsage
-	var hasJob bool
-	if job != "" {
-		jobSnap := p.store.snapshot(job, "")
-		defaults = jobSnap.Defaults
-		jobUsage, hasJob = jobSnap.Jobs[job]
-	}
-	if workstreamID == "" && job == "" {
-		defaults = p.store.snapshot("", "").Defaults
-	}
-
-	if hasWS {
-		out.SpentUSD = wsUsage.CostUSDValue()
-		out.LimitUSD = wsUsage.LimitUSD
-		out.TotalTokens = wsUsage.TotalTokens
-		out.LimitTokens = wsUsage.LimitTokens
-		if wsUsage.Blocked {
-			out.Blocked = true
-			out.StopReason = wsUsage.StopReason
-		}
-	} else {
-		if defaults.WorkstreamMaxUSD > 0 {
-			out.LimitUSD = defaults.WorkstreamMaxUSD
-		}
-		if defaults.WorkstreamMaxTokens > 0 {
-			out.LimitTokens = defaults.WorkstreamMaxTokens
-		}
-	}
-	if hasJob {
-		if jobUsage.Blocked {
-			out.Blocked = true
-			if out.StopReason == "" {
-				out.StopReason = jobUsage.StopReason
-			}
-		}
-		jobCost := jobUsage.CostUSDValue()
-		if jobCost > out.SpentUSD {
-			out.SpentUSD = jobCost
-		}
-		if jobUsage.TotalTokens > out.TotalTokens {
-			out.TotalTokens = jobUsage.TotalTokens
-		}
-		if jobUsage.LimitUSD > 0 && (out.LimitUSD == 0 || jobUsage.LimitUSD-jobCost < out.LimitUSD-out.SpentUSD) {
-			out.LimitUSD = jobUsage.LimitUSD
-			out.SpentUSD = jobCost
-		}
-		if jobUsage.LimitTokens > 0 && (out.LimitTokens == 0 || jobUsage.LimitTokens-jobUsage.TotalTokens < out.LimitTokens-out.TotalTokens) {
-			out.LimitTokens = jobUsage.LimitTokens
-			out.TotalTokens = jobUsage.TotalTokens
-		}
-	} else if out.LimitUSD == 0 && defaults.JobMaxUSD > 0 {
-		out.LimitUSD = defaults.JobMaxUSD
-	}
-	if out.LimitUSD > 0 {
-		rem := out.LimitUSD - out.SpentUSD
-		if rem < 0 {
-			rem = 0
-		}
-		out.RemainingUSD = rem
-	}
-	return out, nil
+	return g.identityHeader
 }
 
 // Close releases background resources (LLM OTLP worker and idle transports).
@@ -648,6 +505,10 @@ func ReadSecret(file string) (string, error) {
 // ServeHTTP serves one request of the egress route.
 func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	worker := r.Header.Get(g.identityHeader)
+	if r.Method != http.MethodConnect && (r.URL.Path == HealthzPath || r.URL.Path == ReadyzPath) {
+		g.serveProbe(w, r)
+		return
+	}
 	if r.Method != http.MethodConnect && r.URL.Path == ForgeTokensPath {
 		g.serveForge(w, r)
 		return
@@ -677,25 +538,9 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if g.romcp != nil && r.Method != http.MethodConnect && g.romcp.MatchesPath(r.URL.Path) {
-		g.romcp.ServeHTTP(w, r)
-		return
-	}
-	if g.eventIntake != nil && r.Method != http.MethodConnect && r.URL.Path == workstream.EventIntakePath {
-		g.eventIntake.ServeHTTP(w, r)
-		return
-	}
-	if g.workstreamMCP != nil && r.Method != http.MethodConnect && g.workstreamMCP.MatchesPath(r.URL.Path) {
-		g.workstreamMCP.ServeHTTP(w, r)
-		return
-	}
 	if r.Method != http.MethodConnect {
 		g.log.Info("egress refused", slog.String("worker", worker), slog.String("method", r.Method), slog.String("reason", "not CONNECT"))
 		http.Error(w, "the egress flow takes CONNECT only", http.StatusMethodNotAllowed)
-		return
-	}
-	if g.isPreview(r.Host) {
-		g.preview(w, r, worker)
 		return
 	}
 	host := r.Host
@@ -880,8 +725,33 @@ func (g *Gate) liveProof(job string) bool {
 	return false
 }
 
+func (g *Gate) serveProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "GET or HEAD only", http.StatusMethodNotAllowed)
+		return
+	}
+	status := "ok"
+	if r.URL.Path == ReadyzPath {
+		status = "ready"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": status,
+		"role":   "egress",
+	})
+}
+
 // introspect returns the grant of a live token, nil for any other.
 func (g *Gate) introspect(ctx context.Context, token string) (*Grant, error) {
+	if g.introspectFn != nil {
+		return g.introspectFn(ctx, token)
+	}
 	return g.introspectAt(ctx, g.controlPlane.JoinPath(introspectPath).String(), token)
 }
 
@@ -960,6 +830,12 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 }
 
 func (g *Gate) fetchForgeTokens(ctx context.Context, rawToken string) (reg *ForgeRegistration, expiresAt time.Time, found bool, err error) {
+	if g.forgeTokenFn != nil {
+		return g.forgeTokenFn(ctx, rawToken)
+	}
+	if g.controlPlane == nil {
+		return nil, time.Time{}, false, errors.New("egress: control-plane URL not configured for forge token hydration")
+	}
 	body, err := json.Marshal(map[string]string{"token": rawToken})
 	if err != nil {
 		return nil, time.Time{}, false, err
@@ -1076,3 +952,57 @@ func pipe(client net.Conn, fromClient io.Reader, upstream net.Conn, fromUpstream
 	_, _ = io.Copy(client, fromUpstream)
 	done()
 }
+
+// bufConn reads what the CONNECT's reader already buffered first.
+type bufConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// serveConn serves HTTP on one connection until it closes.
+func serveConn(c net.Conn, h http.Handler) {
+	l := &oneConn{conn: c, done: make(chan struct{})}
+	srv := &http.Server{
+		Handler: h, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
+		ConnState: func(_ net.Conn, s http.ConnState) {
+			if s == http.StateClosed || s == http.StateHijacked {
+				l.close()
+			}
+		},
+	}
+	_ = srv.Serve(l)
+}
+
+// oneConn is a listener that accepts one connection, then waits until
+// that connection ends.
+type oneConn struct {
+	mu   sync.Mutex
+	conn net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *oneConn) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	c := l.conn
+	l.conn = nil
+	l.mu.Unlock()
+	if c != nil {
+		return c, nil
+	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *oneConn) close() { l.once.Do(func() { close(l.done) }) }
+
+func (l *oneConn) Close() error { l.close(); return nil }
+
+func (l *oneConn) Addr() net.Addr { return connAddr{} }
+
+type connAddr struct{}
+
+func (connAddr) Network() string { return "tcp" }
+func (connAddr) String() string  { return "tunnel" }
