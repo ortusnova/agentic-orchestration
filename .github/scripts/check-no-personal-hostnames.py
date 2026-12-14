@@ -38,9 +38,7 @@ FORBIDDEN_PATTERNS = (
 )
 
 SKIP_PREFIXES = (
-    "docs/",
     "specs/",
-    "dev/",
 )
 
 SKIP_FILES = frozenset(
@@ -64,6 +62,7 @@ CHECKED_SUFFIXES = (
     ".js",
     ".mjs",
     ".sql",
+    ".md",
 )
 
 CHECKED_NAME_PREFIXES = (
@@ -71,12 +70,7 @@ CHECKED_NAME_PREFIXES = (
     "Makefile",
 )
 
-# Only the single verifier function pinned verbatim in .ael/ael.lock remains
-# temporarily exempted until the follow-up architect .ael/ lock refresh updates
-# TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration.
-LEGACY_MAX_HITS: dict[str, int] = {
-    "worker-daemon/internal/daemon/adaptive_test.go": 4,
-}
+LEGACY_MAX_HITS: dict[str, int] = {}
 
 
 def _is_checked_file(rel: str) -> bool:

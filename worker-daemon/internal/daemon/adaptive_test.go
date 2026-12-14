@@ -53,10 +53,10 @@ func TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration(t *testing.T) {
 	// Wait for multiple check-ins while paused; verify Declaration advertises
 	// pressure_gate_open=false and deferral_reason=psi_mem and ZERO polls occur.
 	h.waitFor("paused check-in", 5*time.Second, func() bool {
-		decl, ok := h.fake.Declaration("taichi")
+		decl, ok := h.fake.Declaration("worker-gpu-1")
 		return ok && decl.PressureGateOpen != nil && !*decl.PressureGateOpen && h.fake.Count("checkin", "", 0) >= 2
 	})
-	decl, _ := h.fake.Declaration("taichi")
+	decl, _ := h.fake.Declaration("worker-gpu-1")
 	if decl.DeferralReason != daemon.DeferralPSIMem || decl.AcceptsWork() {
 		t.Fatalf("declaration under spike = %+v, want PressureGateOpen=false DeferralReason=psi_mem", decl)
 	}
@@ -73,7 +73,7 @@ func TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration(t *testing.T) {
 	h.waitFor("hysteresis check-ins", 5*time.Second, func() bool {
 		return h.fake.Count("checkin", "", 0) >= baseCheckIns+2
 	})
-	decl, _ = h.fake.Declaration("taichi")
+	decl, _ = h.fake.Declaration("worker-gpu-1")
 	if decl.AcceptsWork() || decl.DeferralReason != daemon.DeferralPSIMem {
 		t.Fatalf("declaration in hysteresis band = %+v, want still closed with psi_mem", decl)
 	}
@@ -89,7 +89,7 @@ func TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration(t *testing.T) {
 	h.waitFor("job completion after recovery", 20*time.Second, func() bool {
 		return h.fake.Count("report", "ONS-PSI-1", 1) > 0
 	})
-	decl, _ = h.fake.Declaration("taichi")
+	decl, _ = h.fake.Declaration("worker-gpu-1")
 	if !decl.AcceptsWork() || decl.DeferralReason != "" || decl.Pressure != daemon.PressureOK {
 		t.Fatalf("declaration after recovery = %+v, want open/ok", decl)
 	}

@@ -260,7 +260,16 @@ ael.Constraint("deployment_agnostic_platform") {
     title = "Deployment-Agnostic Redistributable Platform"
     statement = "agentic-orchestration contains zero deployment-specific hostnames, personal domains, or fixed machine inventories; every installation supplies its own worker inventory and config."
     category = "policy"
-    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workclass_policy"), ref.component("openspec")]
+    scope = [
+        ref.component("ao_control"),
+        ref.component("worker_daemon"),
+        ref.component("workclass_policy"),
+        ref.component("openspec"),
+        ref.component("acp_broker"),
+        ref.component("smol_builder"),
+        ref.component("org_context"),
+        ref.component("repo_tooling"),
+    ]
 }
 
 ael.Invariant("workclass_fail_closed") {
@@ -472,7 +481,6 @@ impl.Bind(ref.component("org_context")) {
 impl.Bind(ref.component("repo_tooling")) {
     owns = [
         impl.glob("deploy/**"),
-        impl.glob("dev/**"),
         impl.glob(".github/**"),
     ]
 }

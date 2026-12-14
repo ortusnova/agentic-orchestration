@@ -52,7 +52,7 @@
         "worker-daemon::internal::daemon::adaptive_test::TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration": {
           "file": "worker-daemon/internal/daemon/adaptive_test.go",
           "signature_hash": "62e9d82ef050600278af2673365eebaf13e086bc8f110f3bd9cf7db74036e54f",
-          "body_hash": "25321ec2dcff20022160a87a8ec47d6440adfc5f565c8727c1433be55fb7742a"
+          "body_hash": "b6fe25d7251a57db9b295cbf3aeb48cb31f1060747ced1bf5daecdf7647e7eb9"
         }
       }
     },
