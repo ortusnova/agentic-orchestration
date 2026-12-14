@@ -105,9 +105,9 @@ func parseConfig(t *testing.T, doc map[string]any) config.Config {
 }
 
 // waitFor polls cond until it holds or the timeout passes.
-func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -174,11 +174,11 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 			t.Errorf("Run: %v", err)
 		}
 	}()
-	waitFor(t, 20*time.Second, "the worker to register", func() bool {
+	waitFor(t, "the worker to register", func() bool {
 		registers, _ := engine.counts()
 		return registers == 1
 	})
-	waitFor(t, 20*time.Second, "a heartbeat", func() bool {
+	waitFor(t, "a heartbeat", func() bool {
 		_, beats := engine.counts()
 		return beats > 0
 	})
@@ -232,20 +232,21 @@ func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 }
 
 // TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset starts a daemon whose
-// configuration names no Hatchet: it decides no runtime, and its Sortie
-// check-in runs exactly as before.
+// configuration names no Hatchet and explicitly enables legacy Sortie polling:
+// it builds no Hatchet runtime, and its Sortie check-in runs as opted in.
 func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	cfg := parseConfig(t, map[string]any{
-		"worker_id":     "taichi",
-		"control_plane": map[string]any{"url": fake.URL()},
-		"run_slots":     1,
-		"reserve":       map[string]any{"mem_gib": 16},
-		"floor":         map[string]any{"disk_gib": 10},
-		"state_dir":     t.TempDir(),
-		"deploy_env":    "dev",
-		"smolvm":        map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
+		"worker_id":             "worker-legacy",
+		"control_plane":         map[string]any{"url": fake.URL()},
+		"run_slots":             1,
+		"reserve":               map[string]any{"mem_gib": 16},
+		"floor":                 map[string]any{"disk_gib": 10},
+		"state_dir":             t.TempDir(),
+		"deploy_env":            "dev",
+		"smolvm":                map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
+		"enable_sortie_polling": true,
 	})
 	var built int
 	d, err := New(Options{
@@ -270,7 +271,7 @@ func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
 			t.Errorf("Run: %v", err)
 		}
 	}()
-	waitFor(t, 20*time.Second, "the Sortie check-in", func() bool { return fake.Count("checkin", "", 0) > 0 })
+	waitFor(t, "the Sortie check-in", func() bool { return fake.Count("checkin", "", 0) > 0 })
 	if built != 0 {
 		t.Fatal("a daemon without Hatchet builds no Hatchet runtime")
 	}
@@ -279,6 +280,133 @@ func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
 	}
 	if err := ctx.Err(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestDaemonDisablesSortiePollingByDefaultWithHatchet proves that default
+// worker-daemon mode runs Hatchet as the single orchestrator and issues zero
+// legacy Sortie /api/v1/workers/checkin or /api/v1/workers/poll calls.
+func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
+	fake := fakecp.New()
+	t.Cleanup(fake.Close)
+	engine := newHatchetEngine(t)
+	dir := t.TempDir()
+
+	// Point control_plane.url at fakecp (recording any legacy Sortie check-in or
+	// poll requests) while hatchet.url points at the in-process Hatchet engine.
+	doc := map[string]any{
+		"worker_id": "worker-hatchet",
+		"control_plane": map[string]any{
+			"url": fake.URL(),
+		},
+		"run_slots":  1,
+		"reserve":    map[string]any{"mem_gib": 16},
+		"floor":      map[string]any{"disk_gib": 10},
+		"state_dir":  dir,
+		"log_level":  "debug",
+		"deploy_env": "prod",
+		"smolvm":     map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
+		"hatchet":    map[string]any{"url": "https://" + engine.addr, "token_file": engine.tokenFile, "tenant_id": "tenant-prod", "sticky": true},
+	}
+	cfg := parseConfig(t, doc)
+	if cfg.EnableSortiePolling {
+		t.Fatal("default config unexpectedly enabled legacy Sortie polling")
+	}
+	mtlsCfg, err := New(Options{
+		Config:  parseConfig(t, hatchetConfig(engine, t.TempDir())),
+		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Backend: &fakemachine.Backend{Dir: t.TempDir()},
+		Log:     quietLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Options{
+		Config:  cfg,
+		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Backend: &fakemachine.Backend{Dir: t.TempDir()},
+		Log:     quietLog(),
+		HatchetRuntimeFactory: func(c config.Config) (*HatchetRuntime, error) {
+			return NewHatchetRuntimeWith(c, EngineeringOptions{
+				WorkspaceRoot: filepath.Join(c.StateDir, "workspaces"),
+				Gates:         gateStub{},
+				SCM:           scmStub{},
+			}, HatchetWorkerOptions{
+				Probe: &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+				TLS:   mtlsCfg.tls,
+				Log:   quietLog(),
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}()
+
+	waitFor(t, "hatchet registration", func() bool {
+		registers, _ := engine.counts()
+		return registers == 1
+	})
+	waitFor(t, "hatchet heartbeat", func() bool {
+		_, beats := engine.counts()
+		return beats > 0
+	})
+	if got := fake.Count("checkin", "", 0); got != 0 {
+		t.Fatalf("default mode issued %d legacy Sortie check-in(s), want 0", got)
+	}
+	if got := fake.Count("poll", "", 0); got != 0 {
+		t.Fatalf("default mode issued %d legacy Sortie poll(s), want 0", got)
+	}
+}
+
+// TestDaemonDisablesSortiePollingByDefaultWithoutHatchet verifies that even
+// when Hatchet is omitted, default mode does not poll Sortie unless
+// enable_sortie_polling is explicitly enabled.
+func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
+	fake := fakecp.New()
+	t.Cleanup(fake.Close)
+	cfg := parseConfig(t, map[string]any{
+		"worker_id":     "worker-idle",
+		"control_plane": map[string]any{"url": fake.URL()},
+		"run_slots":     1,
+		"reserve":       map[string]any{"mem_gib": 16},
+		"floor":         map[string]any{"disk_gib": 10},
+		"state_dir":     t.TempDir(),
+		"deploy_env":    "dev",
+		"smolvm":        map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
+	})
+	d, err := New(Options{
+		Config:  cfg,
+		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
+		Backend: &fakemachine.Backend{Dir: t.TempDir()},
+		Log:     quietLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := fake.Count("checkin", "", 0); got != 0 {
+		t.Fatalf("default mode without Hatchet issued %d Sortie check-in(s), want 0", got)
+	}
+	if got := fake.Count("poll", "", 0); got != 0 {
+		t.Fatalf("default mode without Hatchet issued %d Sortie poll(s), want 0", got)
 	}
 }
 

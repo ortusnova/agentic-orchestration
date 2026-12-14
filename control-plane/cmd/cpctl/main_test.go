@@ -61,3 +61,22 @@ func TestUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestInitWithHatchetUpstream(t *testing.T) {
+	home := t.TempDir()
+	if _, err := cpctl(t, home, "init", "-public-url", "https://cp.example.org:8443", "-hatchet", "h2c://127.0.0.1:7077"); err != nil {
+		t.Fatalf("init with -hatchet: %v", err)
+	}
+	if _, err := cpctl(t, home, "worker", "issue", "worker-a", "-flows", "control,egress"); err != nil {
+		t.Fatalf("worker issue: %v", err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(home, "pomerium", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"hatchet-dispatcher"`, `"/Dispatcher/"`, `"h2c://127.0.0.1:7077"`, `"x-worker-id"`} {
+		if !strings.Contains(string(cfg), want) {
+			t.Errorf("pomerium config lacks %s:\n%s", want, cfg)
+		}
+	}
+}

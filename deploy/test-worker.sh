@@ -70,6 +70,38 @@ PY
 grep -q '"url": "https://p1.example.org:8443"' "$conf" \
   && grep -q '"tls": {"cert_file": "'"$tmp/cp-worker.crt"'", "key_file": "'"$tmp/cp-worker.key"'", "ca_file": "'"$tmp/cp-ca.crt"'"}' "$conf" \
   && ok "the worker dials Pomerium with its client certificate" || fail "url: $(cat "$conf")"
+python3 - "$conf" <<'PY' && ok "default worker config emits Hatchet over Pomerium mTLS with default token_file and no legacy Sortie polling" || fail "hatchet default: $(cat "$conf")"
+import json, sys
+c = json.load(open(sys.argv[1]))
+h = c.get("hatchet")
+assert h == {"url": "https://p1.example.org:8443", "token_file": "/run/worker/hatchet-token", "sticky": True}, h
+assert c.get("enable_sortie_polling", False) is False
+PY
+ORTUS_NOVA_HATCHET_URL=https://hatchet.example.org:8443 \
+  ORTUS_NOVA_HATCHET_TOKEN_FILE=$tmp/hatchet-token \
+  ORTUS_NOVA_HATCHET_TENANT_ID=tenant-test \
+  ORTUS_NOVA_HATCHET_BUNDLES_URL=https://bundles.example.org:8443 \
+  ORTUS_NOVA_HATCHET_EGRESS_URL=https://egress.example.org:8443 \
+  render_worker_config "$conf.hatchet" worker-a "$url" "$tmp/ca.crt" "${tls[@]}"
+"$daemon" check -config "$conf.hatchet" > "$tmp/out" 2>&1 \
+  && python3 - "$conf.hatchet" "$tmp/hatchet-token" <<'PY' \
+  && ok "explicit Hatchet mTLS overrides pass worker-daemon check" || fail "hatchet overrides: $(cat "$tmp/out" "$conf.hatchet")"
+import json, sys
+c = json.load(open(sys.argv[1]))
+h = c["hatchet"]
+assert h["url"] == "https://hatchet.example.org:8443", h
+assert h["token_file"] == sys.argv[2], h
+assert h["tenant_id"] == "tenant-test", h
+assert h["bundles_url"] == "https://bundles.example.org:8443", h
+assert h["egress_url"] == "https://egress.example.org:8443", h
+assert h["sticky"] is True, h
+PY
+if ORTUS_NOVA_HATCHET_URL=http://insecure.example.org:7077 render_worker_config "$conf.bad" worker-a "$url" "$tmp/ca.crt" "${tls[@]}" 2> /dev/null; then
+  fail "plaintext ORTUS_NOVA_HATCHET_URL was accepted"
+else ok "plaintext ORTUS_NOVA_HATCHET_URL is refused fail-closed"; fi
+if ORTUS_NOVA_HATCHET_TOKEN_FILE=relative/hatchet-token render_worker_config "$conf.bad" worker-a "$url" "$tmp/ca.crt" "${tls[@]}" 2> /dev/null; then
+  fail "relative ORTUS_NOVA_HATCHET_TOKEN_FILE was accepted"
+else ok "relative ORTUS_NOVA_HATCHET_TOKEN_FILE is refused fail-closed"; fi
 for host in p1 taichi; do
   if grep -v '"worker_id"' "$conf" | grep -q "\"$host\""; then fail "the configuration names the host $host beyond worker_id"; fi
 done

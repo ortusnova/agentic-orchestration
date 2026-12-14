@@ -213,11 +213,11 @@ func TestReadLimitedBodyAndWriteDomainError(t *testing.T) {
 	}
 
 	recErr := httptest.NewRecorder()
-	writeDomainError(recErr, domain.NewError(domain.ErrCodeNotFound, "missing Bearer supersecrettoken12345"), nil)
+	writeRedactedDomainError(recErr, domain.NewError(domain.ErrCodeNotFound, "missing Bearer supersecrettoken12345"), nil)
 	if recErr.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", recErr.Code)
 	}
 	if strings.Contains(recErr.Body.String(), "supersecrettoken12345") {
-		t.Fatalf("writeDomainError leaked secret: %s", recErr.Body.String())
+		t.Fatalf("writeRedactedDomainError leaked secret: %s", recErr.Body.String())
 	}
 }

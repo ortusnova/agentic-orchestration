@@ -41,6 +41,11 @@ type Settings struct {
 	// MCP gateway (serving /mcp/workstream). Empty disables the route and
 	// leaves existing Pomerium routes unchanged.
 	WorkstreamMCP string
+	// Hatchet is the optional base URL of the Hatchet v1 gRPC engine upstream
+	// (for example h2c://127.0.0.1:7077 or https://hatchet.internal:7077).
+	// Empty disables the Hatchet gRPC routes and leaves existing Pomerium
+	// routes unchanged.
+	Hatchet string
 	// IdentityHeader is Sortie's worker.identity_header.
 	IdentityHeader string
 	// CAFile is the control plane's CA certificate.
@@ -85,6 +90,23 @@ var AccessLogFields = []string{
 // IdentityValue is what Pomerium sets the identity header to: the DNS
 // subject alternative name of the client certificate, the worker's name.
 const IdentityValue = "${pomerium.client_cert_san_dns}"
+
+// HatchetIdentityHeader is the gRPC metadata key carrying the worker identity
+// asserted by Pomerium from the client certificate SAN DNS name.
+const HatchetIdentityHeader = "x-worker-id"
+
+// HatchetServicePrefixes are the gRPC service path prefixes worker-daemon dials
+// over Pomerium downstream_mtls to reach the Hatchet v1 engine.
+var HatchetServicePrefixes = []struct {
+	Name   string
+	Prefix string
+}{
+	{Name: "hatchet-dispatcher", Prefix: "/Dispatcher/"},
+	{Name: "hatchet-events", Prefix: "/EventsService/"},
+	{Name: "hatchet-workflows", Prefix: "/WorkflowService/"},
+	{Name: "hatchet-v1-admin", Prefix: "/v1.AdminService/"},
+	{Name: "hatchet-v1-dispatcher", Prefix: "/v1.V1Dispatcher/"},
+}
 
 // Route is one Pomerium route.
 type Route struct {
@@ -224,6 +246,23 @@ func Build(s Settings, l *workers.List) (*Config, error) {
 		wsMCP.Prefix = "/mcp/workstream/"
 		wsMCP.Timeout = "30s"
 		routes = append(routes, wsMCP)
+	}
+	if hat := strings.TrimSpace(s.Hatchet); hat != "" {
+		hatURL, err := url.Parse(hat)
+		if err != nil || (hatURL.Scheme != "http" && hatURL.Scheme != "https" && hatURL.Scheme != "h2c") || hatURL.Host == "" || hatURL.User != nil || (hatURL.Path != "" && hatURL.Path != "/") || hatURL.RawQuery != "" || hatURL.Fragment != "" {
+			return nil, fmt.Errorf("hatchet URL %q: want h2c(s):// or http(s)://host[:port] with nothing after the host", s.Hatchet)
+		}
+		hatTo := strings.TrimRight(hat, "/")
+		for _, svc := range HatchetServicePrefixes {
+			hr := route("control")
+			hr.Name = svc.Name
+			hr.To = hatTo
+			hr.Prefix = svc.Prefix
+			hr.Timeout = "0s"
+			hr.IdleTimeout = "0s"
+			hr.SetRequestHeaders[HatchetIdentityHeader] = IdentityValue
+			routes = append(routes, hr)
+		}
 	}
 
 	cfg := &Config{

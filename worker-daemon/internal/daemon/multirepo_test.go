@@ -315,7 +315,8 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q
+		"state_dir": %q,
+		"enable_sortie_polling": true
 	}`, fakeCP.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -730,7 +731,8 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q
+		"state_dir": %q,
+		"enable_sortie_polling": true
 	}`, fakeCP.URL(), state)))
 	if err != nil {
 		t.Fatal(err)

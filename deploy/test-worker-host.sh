@@ -106,4 +106,12 @@ wh remove p1 && fail "p1's own worker was removed" || ok "p1's own worker is not
 wh remove taichi && fail "taichi was removed twice" || ok "an unlisted worker cannot be removed"
 wh add taichi || fail "add taichi back: $(cat "$tmp/out")"
 [[ $(fingerprint taichi) != "$fp" && -n $(fingerprint taichi) ]] && ok "a worker added back gets a new certificate" || fail "re-add: $(fingerprint taichi)"
+
+# Hatchet mTLS token and URL distribution when staged on the control host.
+printf 'hatchet-tenant-bearer-secret\n' > "$ORTUS_NOVA_HOME/hatchet-token"
+ORTUS_NOVA_HATCHET_URL=https://hatchet.example.org:8443 wh add mac-mini || fail "add mac-mini with hatchet: $(cat "$tmp/out")"
+[[ $(stat -c %a "$remote/hatchet-token") == 600 && $(cat "$remote/hatchet-token") == hatchet-tenant-bearer-secret ]] \
+  && [[ $(cat "$remote/hatchet-url") == https://hatchet.example.org:8443 ]] \
+  && ok "worker-host.sh distributes hatchet-token (mode 0600) and hatchet-url alongside mTLS cert/key/CA" \
+  || fail "hatchet dist: $(ls -la "$remote")"
 exit $failed
