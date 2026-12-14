@@ -1,31 +1,40 @@
 # control-plane
 
-The control plane as one compose project under rootless podman: Sortie,
-acp-broker, the plan workbench, Pomerium, nono and Huly. Worker hosts reach
-it only through Pomerium, with a client certificate from the control
-plane's CA (spec store `agent-platform/control-plane`, design D18).
+The lean Go control plane (`ao-control`), standalone operator CLI (`ao`),
+unmodified `nono` egress profile, and the 4 production OCI image Dockerfiles.
 
-- [Operator guide](docs/operator-guide.md): set it up, issue and revoke a
-  worker certificate, and where each secret file goes.
-- `compose.yaml`: the project. `cp.sh` starts, stops and checks it.
-- `images/`: the images built here, tagged with the commit.
-- `cmd/cpctl`: the CA, the worker list, and Pomerium's configuration.
-- `cmd/cp-egress`: the egress gate behind Pomerium's egress route.
-- `cmd/cp-probe`: the health probe the images carry.
-- `livetest/`: every scenario, against the running project.
+- [Operator guide](docs/operator-guide.md): role isolation (`--role=all|control|egress|acp`),
+  RBAC auth modes, `ao-control probe`, `ao` CLI, OpenAI-compatible LLM gateway,
+  per-attempt GitHub tokens, and container image pinning.
+- `cmd/ao-control`: unified modular-monolith control plane (`:8793` control API
+  + embedded Svelte SPA + RBAC/Postgres ledger + `romcp` + `/v1/events/intake`
+  + `ci-rehearsal` + Hatchet dispatcher + interactive sessions/WS ACP +
+  `/api/v1/tokens/*` + `/api/v1/bundles/*`; `:7691` pure `egress` + LLM
+  metering/gateway chained in front of unmodified `nono`; `:7692` isolated
+  `acp` gateway with OpenBao custody; built-in `ao-control probe`).
+- `cmd/ao`: pure-Go operator CLI (`login`, `goal`, `inbox`, `spec-prs`,
+  `usage`/`quotas`, `approve`, `reject`, `attach`, `session`, `auth`,
+  `acp-proxy`, `mcp-serve`).
+- `images/`: the 4 lean production Dockerfiles (`ao-control.Dockerfile`,
+  `ao-acp.Dockerfile`, `worker-daemon.Dockerfile`, `org-context.Dockerfile`),
+  all built from the repository root context and pinned by digest.
+- `egress/`: default LLM gateway (`llm-gateway.json`) and pricing
+  (`pricing.json`) configurations.
+- `nono/`: unmodified upstream `nono` egress profile (`egress-profile.json`).
 
 ## Develop
 
-Go only, standard library only.
-
 ```sh
-make test        # the unit tests; the live scenarios skip
-make lint        # golangci-lint and shellcheck
-make images      # podman build of the images, tagged with the commit
-make live-test   # start the project with test certificates and fake credentials, run every scenario, stop it
-make pins        # which upstream images are pinned by digest (pin-images.sh pins them)
+make build       # build bin/ao-control and bin/ao for this host
+make test        # run all unit and integration tests with -race
+make lint        # golangci-lint and shellcheck (pin-images.sh)
+make images      # podman build of the 4 lean images (alias: make lean-images)
+make live-test   # run ao-control end-to-end role isolation integration tests
+make pins        # verify every Dockerfile base image is pinned by digest
+make dist        # build cross-platform release archives for ao and ao-control
+make check-latest # verify pinned nono in images/ao-control.Dockerfile is current (network)
 ```
 
 ## License
 
-AGPL-3.0-or-later, as the rest of this repository. See `../LICENSE`.
+AGPL-3.0-or-later, as the rest of this repository. See [../LICENSE](../LICENSE).

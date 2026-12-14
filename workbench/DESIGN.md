@@ -1,6 +1,6 @@
 ---
-name: Huly DAG
-description: A dependency graph of Huly tickets, read left to right like a score, with Sortie's live agents marked on it.
+name: Plan DAG
+description: A dependency graph of epics and stories, read left to right like a score, with live Hatchet/ao-control agent runs marked on it.
 colors:
   ink: "#1d1d1f"
   ink-rule: "#14161a"
@@ -211,7 +211,7 @@ components:
     padding: "24px"
 ---
 
-# Design System: Huly DAG
+# Design System: Plan DAG
 
 ## Overview
 
@@ -329,7 +329,7 @@ Line language: solid 1.5px for a card border, solid 1px for structure, dashed fo
 Shell-weight and decisive; one primary action per panel.
 - **Shape:** gently rounded (8px), 42px tall, full panel width, pinned to the bottom of the side panel.
 - **Primary:** Shell Ink fill, white 700 14px text ("Open 8 stories"). Hover deepens to pure black.
-- **Ghost:** white fill, Shell Ink text, 1px Rule Line border; for secondary exits ("Open in Huly", "All epics").
+- **Ghost:** white fill, Shell Ink text, 1px Rule Line border; for secondary exits ("Open in Forge", "All epics").
 - **Focus:** the global 2px Signal Amber outline at 2px offset.
 
 ### Level Tabs (top bar)
@@ -368,7 +368,7 @@ A 1px Rule Ink vertical line that replaces the bar line at the first column that
 White, 360px, 24px padding, 22px between groups, separated from the canvas by a 1px Rule Line. Order: a muted metadata line (item type and mono identifier), the Display title, chips, the spec row, a 1px divider, then labelled lists ("Ready to start", "Depends on", "Unblocks", "Needs a spec"). List rows are full-width buttons: a 10px ring dot in the status colour (dashed when unplanned), a 600 13px title, and a muted right-aligned fact; hover fills Strip Grey.
 
 ### Agent Well
-A 10px-radius block in the panel that reports Sortie's live state for a story. Running: Shell Ink fill, white text, pulse dot, mono log line. Retry or budget: white fill, ink text, 1px Alarm Red border, muted log line.
+A 10px-radius block in the panel that reports live agent execution state from `ao-control` / Hatchet for a story. Running: Shell Ink fill, white text, pulse dot, mono log line. Retry or budget: white fill, ink text, 1px Alarm Red border, muted log line.
 
 ### Legend
 In the strip: 16×11px swatches (1.5px border, 2px radius) for each status and for planned (tint) versus unplanned (hatch), separated by 1px × 18px rules, followed by the agent mark. Every visual encoding on the score must have a legend entry.

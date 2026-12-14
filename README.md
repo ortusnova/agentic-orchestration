@@ -1,57 +1,90 @@
-# Agentic orchestration
+# Agentic Orchestration
 
-A platform for running autonomous coding agents against tracker tickets,
-and for the people who plan, watch, steer, and review that work.
+A deployment-agnostic platform for running autonomous coding agents,
+infrastructure stewards, and interactive sandbox sessions under one lean Go
+control plane (`ao-control`), Hatchet durable orchestration, and a single
+capability-advertising worker daemon (`worker-daemon`).
+
+## Architecture
+
+- **One orchestrator:** Hatchet (all autonomous engineering stories, stewards,
+  interactive leases, and warm-VM `ci-rehearsal` runs).
+- **One lean Go control plane (`ao-control`):** Modular monolith supporting
+  `--role=all` (single-box default) or zero-shared-memory split isolation
+  (`--role=control` on `:8793`, `--role=egress` on `:7691`, `--role=acp` on
+  `:7692`), with an embedded pruned Svelte SPA, CNPG PostgreSQL / SQLite ledger,
+  IdP RBAC approvals, read-only MCP (`romcp`), event intake, Hatchet
+  dispatcher, interactive sessions/WebSocket ACP, and LLM metering/gateway
+  chained in front of unmodified upstream `nono`.
+- **One unified worker binary (`worker-daemon`):** Runs across any worker
+  inventory (bare-metal/VM `smolvm` hosts and in-cluster `k8s-sandbox` gVisor
+  pools), advertising scalar Hatchet v1 capability labels (`pack_*`,
+  `baseline_*`, GPU, PSI headroom) and executing both sandbox deliverables
+  (`engineering`, `ci-rehearsal`, `ops`, `support`, `content`) and folded
+  steward workflows (`-workflows` mode).
+- **One pure-Go operator CLI (`ao`):** Authenticates via OIDC Device Flow /
+  PKCE or tokens and drives goals, inbox, approvals, usage/quotas, interactive
+  sessions, `acp-proxy`, and `mcp-serve`.
 
 ## Components
 
 | Directory | What it is | Language |
 |---|---|---|
-| `workbench/` | The plan workbench and `planlib`: plan a project as epics and stories, validate the plan, approve it, and sync it to the tracker. Watch and steer the agents that work on it. | Python, Svelte |
-| `acp-broker/` | Sits between an orchestrator and an Agent Client Protocol (ACP) agent. One session, two inputs: the autonomous driver and people, who can watch, steer, take over, hand back, and answer permission requests. | Go |
-| `smol-builder/` | Builds the smolvm machine images that agents run in. | Go |
-| `worker-daemon/` | Runs on a worker host: dials the control plane's worker API, runs each job in a smolvm machine, and carries its flows. Linux and macOS. | Go |
-| `control-plane/` | The control plane as one compose project under rootless podman: the images of Sortie, acp-broker and the workbench, Pomerium (the only door for worker hosts, by client certificate), `cp-egress` (egress gate + LLM metering/quotas), unmodified upstream `nono` (platform credentials), and legacy dev-only Huly (deprecated/retired from prod per `factory-repo-boundaries`). | Go, compose |
-| `specs/` | The OpenSpec store: the requirements of every component, and the record of each change. | Markdown |
-| `docs/` | Documentation for the whole system. | Markdown |
-| `dev/` | The development setup: runs every component locally against a local tracker and forge, and the stage-0 kit. | Shell, Python, Go |
-| `sortie/` | Git submodule: our fork of [Sortie](https://github.com/sortie-ai/sortie), the orchestrator. It is licensed separately, under Apache-2.0. | Go |
+| `control-plane/` | `ao-control` unified control plane (`--role=all\|control\|egress\|acp` and built-in `ao-control probe`), `ao` operator CLI, `nono` egress profile, and the 4 lean production Dockerfiles (`ao-control`, `ao-acp`, `worker-daemon`, `org-context`). | Go |
+| `worker-daemon/` | Unified capability-advertising worker daemon (`cmd/worker-daemon`): connects to Hatchet, boots `smolvm` or `k8s-sandbox` sandboxes, runs Deliverable Adapters and `ci-rehearsal`, and hosts steward workflows. Linux and macOS. | Go |
+| `pkg/workclass/` | Canonical pure-Go WorkClass policy library: unified `workclasses.json` schema, 9 embedded presets, fail-closed overlay loader, and case-insensitive union `mandatoryProtectedPaths` enforcement. | Go |
+| `pkg/openspec/` | Pure-Go OpenSpec YAML/schema/markdown validator, DAG builder, and `openspec-plan` CLI (zero Node.js or SSH-walk crypto). | Go |
+| `workbench/` | Frontend-only Svelte 5 + TypeScript SPA (`workbench/frontend/`), compiled and embedded directly into `ao-control` (`control-plane/internal/web_ui`). | TypeScript, Svelte |
+| `acp-broker/` | Tiny static in-sandbox binary multiplexing an Agent Client Protocol (ACP) agent's stdio for autonomous drivers and human viewers/steering. | Go |
+| `smol-builder/` | Build-time CLI turning a project's `smol-builder.toml` stack into reproducible `smolvm` `.smolmachine` packs. | Go |
+| `org-context/` | Optional, pluggable MCP knowledge retrieval service (CNPG `pgvector` + full-text search) with zero core coupling. | Python |
+| `deploy/` | Environment schema validator (`envfile/`), egress/nono policy tests (`workflow/`), `smolvm` pack builders, and the disposable `ENV=vm` rehearsal helper (`deploy/ci/warm-vm-rehearsal.sh`). | Go, Shell |
+| `specs/` | Local OpenSpec store for component specifications. | Markdown |
+| `docs/` | System-wide architecture index and telemetry contract. | Markdown |
 
-See [docs/](docs/README.md) for how the parts fit and every guide.
+See [docs/](docs/README.md) for how the parts fit and links to every operator guide.
 
-## A job's egress
+## Sandbox Egress & Credentials
 
-The egress of a job of this repository is `.sortie/egress.yaml` on the
-default branch, plus the harness's own hosts, which the platform adds, and
-nothing else: a request to any other host is refused. Work that needs a
-new host adds it to `.sortie/egress.yaml`, with its reason, in a reviewed
-commit, or stops and asks; it never works around a refusal. The file
-arrives with kit-credential-egress-rework
-([agentic-orchestration#196](https://github.com/ortusnova/agentic-orchestration/issues/196))
-and is not yet on `main`. How the worker daemon applies the policy is in
-[worker-daemon/docs/operator-guide.md](worker-daemon/docs/operator-guide.md#the-machines-network).
+Sandboxes hold zero raw credentials:
+
+- **Direct hosts** declared in a repository's `.sortie/egress.yaml` (and harness
+  defaults) are enforced fail-closed by `worker-daemon` via `smolvm`
+  `--allow-host-pattern` and `--deny-cidr` rules.
+- **Credentialed LLM and forge hosts** route through `ao-control --role=egress`
+  (`:7691`), which enforces attempt-token introspection, LLM token/USD quotas,
+  runaway circuit breakers, and OTLP metering before forwarding to unmodified
+  upstream `nono` (`ghcr.io/nolabs-ai/nono`) for final-hop secret injection.
+
+See [control-plane/docs/operator-guide.md](control-plane/docs/operator-guide.md)
+and [worker-daemon/docs/operator-guide.md](worker-daemon/docs/operator-guide.md#the-machines-network).
 
 ## Develop
 
 ```sh
-git clone --recurse-submodules https://github.com/ortusnova/agentic-orchestration.git
-make test        # every component's tests
-make lint        # linters, the license copies, and the specs
-make check-latest   # every Go component's dependencies against their latest stable releases
-dev/dev.sh       # the whole system locally; settings in dev/.env.example
-make dist        # release archives of the Go tools and the workbench wheel
-make -C control-plane images live-test   # the control plane under rootless podman, every scenario against it
+git clone https://github.com/ortusnova/agentic-orchestration.git
+make test                      # run every component's and deploy kit's tests
+make lint                      # linters, license checks, placeholder guard, and OpenSpec validation
+make check-latest              # check Go dependencies and pinned nono against latest releases (network)
+make dist                      # release archives for acp-broker, smol-builder, worker-daemon, ao, ao-control
+make -C control-plane build    # build bin/ao-control and bin/ao for this host
+make -C control-plane images   # build the 4 lean production images with podman
+make -C control-plane live-test # run ao-control end-to-end integration tests
 ```
 
-Needs Go, `uv`, `npm`, the `openspec` CLI, and Docker for the local Huly
-and Gitea; the control plane's images and live tests need rootless podman
-and podman-compose. Sortie is not in `go.work`: build it in `sortie/` with
-`GOWORK=off`, from its own `go.mod`.
+Verification also enforces architecture guardrails and deployment-agnostic
+hygiene:
+
+```sh
+ael --no-daemon check --strict --depth
+python3 .github/scripts/check-no-personal-hostnames.py
+```
+
+Requirements: Go (see `go.work`), Node.js/npm (for `workbench/frontend`),
+`golangci-lint` and `shellcheck` (for `make lint`), `uv` (for optional
+`org-context`), and rootless `podman` (for `make -C control-plane images`).
 
 ## License
 
-Everything in this repository is licensed under the GNU Affero General
-Public License, version 3 or later (AGPL-3.0-or-later). See `LICENSE`.
-
-The `sortie/` submodule is a separate project, with its own license
-(Apache-2.0).
+Everything in this repository is licensed under the GNU Affero General Public
+License, version 3 or later (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
