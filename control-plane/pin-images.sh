@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Pin every external base image in control-plane/images/*.Dockerfile (and any
-# upstream `image:` in compose.yaml while it exists) by digest: each reference
-# becomes NAME:TAG@sha256:DIGEST, the digest of the manifest (or manifest
-# list) the registry serves for NAME:TAG now. Run it after changing a tag, on
-# a host that reaches the registries, and commit the result;
+# Pin every external base image in control-plane/images/*.Dockerfile by digest:
+# each reference becomes NAME:TAG@sha256:DIGEST, the digest of the manifest (or
+# manifest list) the registry serves for NAME:TAG now. Run it after changing a
+# tag, on a host that reaches the registries, and commit the result;
 # `make -C control-plane pins` fails while any upstream image has no digest.
 #
 #   control-plane/pin-images.sh            pin from each tag
@@ -14,7 +13,6 @@ set -euo pipefail
 
 CP=$(cd "$(dirname "$0")" && pwd)
 IMAGES_DIR=${DOCKERFILES_DIR:-$CP/images}
-FILE=${COMPOSE_FILE:-$CP/compose.yaml}
 SKOPEO=${SKOPEO:-skopeo}
 die() { printf 'pin-images.sh: %s\n' "$*" >&2; exit 1; }
 
@@ -50,12 +48,9 @@ refs=$(
     for df in "${dockerfiles[@]}"; do
       extract_dockerfile_refs "$df"
     done
-    if [[ -f $FILE ]]; then
-      sed -n 's/^[[:space:]]*image:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$FILE" | grep -v '^localhost/ortus-nova/' || true
-    fi
   } | sort -u
 )
-[[ -n $refs ]] || die "no upstream image found in $IMAGES_DIR or $FILE"
+[[ -n $refs ]] || die "no upstream image found in $IMAGES_DIR"
 
 if ((check)); then
   bad=0
@@ -109,21 +104,3 @@ for df in "${dockerfiles[@]}"; do
   done
   cp "$tmp" "$df"
 done
-
-if [[ -f $FILE ]]; then
-  cp "$FILE" "$tmp"
-  for old in "${!resolved[@]}"; do
-    new=${resolved[$old]}
-    awk -v old="$old" -v new="$new" '
-      { line = $0; sub(/^[[:space:]]*image:[[:space:]]*/, "", line); sub(/[[:space:]].*$/, "", line) }
-      $0 ~ /^[[:space:]]*image:/ && line == old {
-        idx = index($0, old)
-        print substr($0, 1, idx - 1) new substr($0, idx + length(old))
-        next
-      }
-      { print }
-    ' "$tmp" > "$tmp.new"
-    mv "$tmp.new" "$tmp"
-  done
-  cp "$tmp" "$FILE"
-fi
