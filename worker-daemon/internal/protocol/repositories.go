@@ -173,7 +173,7 @@ func validRepoEnvName(name string) error {
 
 // ValidateWorkspaceMount validates a declared repository mount path, rejecting
 // any traversal (".."), escape outside /workspace, backslash, NUL byte, colon,
-// or reserved workspace control path (.git, .sortie).
+// or reserved workspace control path (.git, .sandbox, .sortie).
 func ValidateWorkspaceMount(rawMount string, primaryHint bool, defaultName string) (relMount, guestPath string, isPrimary bool, err error) {
 	if strings.ContainsRune(rawMount, 0) || strings.ContainsAny(rawMount, "\r\n:\\") {
 		return "", "", false, fmt.Errorf("mount %q contains forbidden characters", rawMount)
@@ -219,7 +219,7 @@ func ValidateWorkspaceMount(rawMount string, primaryHint bool, defaultName strin
 	if clean == "" || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
 		return "", "", false, fmt.Errorf("mount %q escapes %s", rawMount, GuestWorkspaceRoot)
 	}
-	if clean == ".git" || strings.HasPrefix(clean, ".git/") || clean == ".sortie" || strings.HasPrefix(clean, ".sortie/") {
+	if clean == ".git" || strings.HasPrefix(clean, ".git/") || clean == ".sandbox" || strings.HasPrefix(clean, ".sandbox/") || clean == ".sortie" || strings.HasPrefix(clean, ".sortie/") {
 		return "", "", false, fmt.Errorf("mount %q targets reserved workspace control path", rawMount)
 	}
 	if primaryHint {

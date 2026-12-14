@@ -2,7 +2,7 @@
 # make check-latest), besides the agent harness's egress allowlist and the
 # credential hosts nono serves. The worker allows each host directly; GitHub
 # (github.com, api.github.com) goes through the attempt's own nono with the
-# scoped tokens declared in .sortie/forge.yaml (validated by
+# scoped tokens declared in .sandbox/forge.yaml (validated by
 # deploy/workflow/egress_test.go).
 version: 1
 hosts:

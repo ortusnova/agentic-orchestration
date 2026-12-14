@@ -48,7 +48,7 @@ See [docs/](docs/README.md) for how the parts fit and links to every operator gu
 
 Sandboxes hold zero raw credentials:
 
-- **Direct hosts** declared in a repository's `.sortie/egress.yaml` (and harness
+- **Direct hosts** declared in a repository's `.sandbox/egress.yaml` (and harness
   defaults) are enforced fail-closed by `worker-daemon` via `smolvm`
   `--allow-host-pattern` and `--deny-cidr` rules.
 - **Credentialed LLM and forge hosts** route through `ao-control --role=egress`

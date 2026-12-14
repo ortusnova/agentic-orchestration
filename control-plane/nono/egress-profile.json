@@ -1,7 +1,7 @@
 {
   "meta": {
     "name": "ortus-cp-egress",
-    "description": "The egress flow of ao-control --role=egress chained in front of unmodified nono: allows only credentialed LLM provider hosts read from env://CP_EGRESS_* secrets. Every other host a sandbox reaches is enforced by the worker's direct allowlist (.sortie/egress.yaml). Holds no GitHub credential and allows neither github.com nor api.github.com: each attempt's GitHub requests go to the egress gate's per-attempt scoped nono proxy."
+    "description": "The egress flow of ao-control --role=egress chained in front of unmodified nono: allows only credentialed LLM provider hosts read from env://CP_EGRESS_* secrets. Every other host a sandbox reaches is enforced by the worker's direct allowlist (.sandbox/egress.yaml). Holds no GitHub credential and allows neither github.com nor api.github.com: each attempt's GitHub requests go to the egress gate's per-attempt scoped nono proxy."
   },
   "network": {
     "allow_domain": [

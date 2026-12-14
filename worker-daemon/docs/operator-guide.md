@@ -208,7 +208,7 @@ purged immediately.
 ## The Machine's Network
 
 A job's egress policy combines harness defaults and the target repository's
-`.sortie/egress.yaml` (`hosts`, `udp`, `private`) alongside `credential_hosts`
+`.sandbox/egress.yaml` (`hosts`, `udp`, `private`) alongside `credential_hosts`
 that must remain on the `egress` flow into `ao-control --role=egress`.
 
 `worker-daemon` validates the policy strictly (rejecting unknown fields,

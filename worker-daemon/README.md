@@ -50,7 +50,7 @@ labels, placement, Deliverable Adapters, `ci-rehearsal`, and steward workflows.
 | `internal/steward` | Folded steward workflow runner (`ops-triage`, `ops-repair`, `spec-steward`, `planner-steward`) enforcing `pkg/workclass` policy fail-closed. |
 | `internal/releasesteward` | Generic `release-steward` Hatchet workflow (`collect_and_verify`, `stage_promotion`, `human_approval_gate`, `soak_watch`). |
 | `internal/interactive` | Interactive sandbox session lifecycle and WebDAV/workspace bindings. |
-| `internal/egress` | Strict `.sortie/egress.yaml` policy validation and `smolvm` network/CIDR flag translation. |
+| `internal/egress` | Strict `.sandbox/egress.yaml` policy validation and `smolvm` network/CIDR flag translation. |
 | `internal/flows` | Guest-facing Unix-socket egress, LLM gateway, and MCP forwarders. |
 | `internal/machine` | Sandbox backends (`smolvm` CLI with cgroup v2 controls, `k8s-sandbox`, and `fakemachine` for tests). |
 | `internal/sandboxmcp` | Per-job `/workspace`-confined MCP server for centralized ACP gateway sessions. |

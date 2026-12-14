@@ -77,21 +77,21 @@ func covers(pattern, host string) bool {
 	return pattern == host
 }
 
-// TestThisRepositoryDeclaresItsOwnHosts checks .sortie/egress.yaml against the
+// TestThisRepositoryDeclaresItsOwnHosts checks .sandbox/egress.yaml against the
 // egress schema and ensures it never declares credential or forge hosts.
 func TestThisRepositoryDeclaresItsOwnHosts(t *testing.T) {
-	b, err := os.ReadFile("../../.sortie/egress.yaml")
+	b, err := os.ReadFile("../../.sandbox/egress.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := validatePolicy(t, ".sortie/egress.yaml", b)
+	p := validatePolicy(t, ".sandbox/egress.yaml", b)
 	var hosts []string
 	for _, h := range p.Hosts {
 		hosts = append(hosts, h.Host)
 	}
 	for _, want := range []string{"proxy.golang.org", "sum.golang.org", "storage.googleapis.com", "pypi.org", "files.pythonhosted.org"} {
 		if !slices.Contains(hosts, want) {
-			t.Errorf(".sortie/egress.yaml does not declare %s", want)
+			t.Errorf(".sandbox/egress.yaml does not declare %s", want)
 		}
 	}
 	profile := readProfile(t)
@@ -99,7 +99,7 @@ func TestThisRepositoryDeclaresItsOwnHosts(t *testing.T) {
 	for _, h := range hosts {
 		for _, c := range kept {
 			if covers(h, c) || covers(c, h) {
-				t.Errorf(".sortie/egress.yaml declares %s, which is, or covers, %s, which the egress flow serves", h, c)
+				t.Errorf(".sandbox/egress.yaml declares %s, which is, or covers, %s, which the egress flow serves", h, c)
 			}
 		}
 	}
