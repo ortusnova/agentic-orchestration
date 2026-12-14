@@ -35,8 +35,20 @@ no-placeholder: ## Fail if a tracked file spells smolvm's credential-placeholder
 licenses: ## Check that each component ships the repository's LICENSE unchanged
 	@set -e; for c in $(COMPONENTS); do cmp -s LICENSE $$c/LICENSE || { echo "$$c/LICENSE differs from LICENSE"; exit 1; }; done; echo "licenses: ok"
 
-specs: ## Validate the OpenSpec store in specs/
-	@cd specs && openspec validate --all --no-interactive > /dev/null && echo "specs: ok"
+SPEC_STORE ?= specs
 
-dist: ## Build the release artifacts: Go archives and the workbench wheel
-	@set -e; for m in $(GO_MODULES); do $(MAKE) -s -C $$m dist; done; $(MAKE) -s -C workbench wheel
+specs: ## Validate the OpenSpec store in SPEC_STORE (Go pkg/openspec openspec-plan for planning stores; openspec CLI otherwise)
+	@set -e; \
+	if [ -f "$(SPEC_STORE)/openspec/schemas/planning/plan.schema.json" ]; then \
+	  store="$$(cd "$(SPEC_STORE)" && pwd)"; \
+	  (cd pkg/openspec && GOWORK=off go run ./cmd/openspec-plan validate --store "$$store" > /dev/null); \
+	  echo "specs (openspec-plan): ok"; \
+	elif command -v openspec > /dev/null 2>&1; then \
+	  (cd "$(SPEC_STORE)" && openspec validate --all --no-interactive > /dev/null); \
+	  echo "specs: ok"; \
+	else \
+	  echo "specs: neither planning schema ($(SPEC_STORE)/openspec/schemas/planning/plan.schema.json) nor openspec CLI found" >&2; exit 1; \
+	fi
+
+dist: ## Build the release artifacts: Go archives (acp-broker, smol-builder, worker-daemon, ao, ao-control) and the workbench wheel
+	@set -e; for m in $(GO_MODULES) control-plane; do $(MAKE) -s -C $$m dist; done; $(MAKE) -s -C workbench wheel
