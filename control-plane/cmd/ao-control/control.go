@@ -230,10 +230,16 @@ func buildControlRuntime(
 	}
 
 	// 11. RemoteTaskService (/api/v1/remote-tasks*, /mcp/remote, /mcp/workstream).
+	remoteTaskDisp, err := buildRemoteTaskDispatcher(cfg)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("remote task dispatcher: %w", err)
+	}
 	remoteTasks := apihttp.NewRemoteTaskService(apihttp.RemoteTaskConfig{
 		Store:       st,
 		Evaluator:   policyEval,
 		Catalog:     catalog,
+		Dispatcher:  remoteTaskDisp,
 		SpanEmitter: spanEmitter,
 		Redactor:    redactor,
 		DeployEnv:   cfg.DeployEnv,
@@ -622,6 +628,21 @@ func buildCrossRoleClients(
 	}
 
 	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, nil
+}
+
+func buildRemoteTaskDispatcher(cfg Config) (apihttp.TaskDispatcher, error) {
+	if strings.TrimSpace(cfg.HatchetURL) == "" || strings.TrimSpace(cfg.HatchetTenant) == "" {
+		return nil, nil
+	}
+	tok := strings.TrimSpace(cfg.HatchetToken)
+	if tok == "" && strings.TrimSpace(cfg.HatchetTokenFile) != "" {
+		s, err := readTrimmedSecret(cfg.HatchetTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("read hatchet token file: %w", err)
+		}
+		tok = s
+	}
+	return newHTTPHatchetTaskDispatcher(cfg.HatchetURL, cfg.HatchetTenant, tok), nil
 }
 
 func buildHatchetLeaseClient(cfg Config) (apihttp.HatchetLeaseClient, error) {

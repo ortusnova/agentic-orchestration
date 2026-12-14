@@ -612,3 +612,165 @@ func domainStoryToDispatcherRecord(ctx context.Context, st *store.Store, s domai
 	}
 	return rec
 }
+
+// ---------------------------------------------------------------------------
+// Hatchet v1 REST TaskDispatcher adapter (wires RemoteTaskService & /mcp/remote)
+// ---------------------------------------------------------------------------
+
+type httpHatchetTaskDispatcher struct {
+	baseURL string
+	tenant  string
+	token   string
+	client  *http.Client
+}
+
+func newHTTPHatchetTaskDispatcher(baseURL, tenant, token string) apihttp.TaskDispatcher {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if u == "" || strings.TrimSpace(tenant) == "" {
+		return nil
+	}
+	return &httpHatchetTaskDispatcher{
+		baseURL: u,
+		tenant:  strings.TrimSpace(tenant),
+		token:   strings.TrimSpace(token),
+		client:  &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+func (d *httpHatchetTaskDispatcher) doHatchetJSON(ctx context.Context, method, path string, body any, trace apihttp.TraceContext) (int, []byte, error) {
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, d.baseURL+path, rdr) // #nosec G704 -- operator-configured Hatchet control-plane URL
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if d.token != "" {
+		req.Header.Set("Authorization", "Bearer "+d.token)
+	}
+	if tp := trace.Traceparent(); tp != "" {
+		req.Header.Set("traceparent", tp)
+	}
+	if trace.RequestID != "" {
+		req.Header.Set("X-Request-ID", trace.RequestID)
+	}
+	resp, err := d.client.Do(req) // #nosec G704 -- operator-configured Hatchet control-plane URL
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, raw, nil
+}
+
+func (d *httpHatchetTaskDispatcher) DispatchTask(ctx context.Context, req apihttp.TaskDispatchRequest) (apihttp.TaskDispatchReceipt, error) {
+	workflowName := strings.TrimSpace(req.WorkflowName)
+	if workflowName == "" {
+		workflowName = "deliverable:execute"
+	}
+	payload := map[string]any{
+		"workflowName": workflowName,
+		"input":        req.Input,
+		"additionalMetadata": map[string]any{
+			"task_id":       req.TaskID,
+			"workstream_id": req.WorkstreamID,
+			"workclass":     req.WorkClassID,
+			"deploy_env":    req.DeployEnv,
+		},
+	}
+	if len(req.DesiredWorkerLabels) > 0 {
+		payload["desiredWorkerLabels"] = req.DesiredWorkerLabels
+	}
+	path := fmt.Sprintf("/api/v1/stable/tenants/%s/workflow-runs/trigger", url.PathEscape(d.tenant))
+	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, payload, req.Trace)
+	if err != nil {
+		return apihttp.TaskDispatchReceipt{}, err
+	}
+	if code < 200 || code >= 300 {
+		return apihttp.TaskDispatchReceipt{}, fmt.Errorf("hatchet trigger returned %d: %s", code, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Run struct {
+			Metadata struct {
+				ID string `json:"id"`
+			} `json:"metadata"`
+			Status   string `json:"status"`
+			WorkerID string `json:"workerId"`
+		} `json:"run"`
+		WorkflowRunID string `json:"workflowRunId"`
+		Metadata      struct {
+			ID string `json:"id"`
+		} `json:"metadata"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	runID := firstNonEmpty(parsed.Run.Metadata.ID, parsed.WorkflowRunID, parsed.Metadata.ID)
+	if runID == "" {
+		runID = req.TaskID
+	}
+	return apihttp.TaskDispatchReceipt{
+		WorkflowRunID:   runID,
+		HatchetStatus:   firstNonEmpty(parsed.Run.Status, "QUEUED"),
+		Status:          domain.WorkstreamStatusQueued,
+		DispatchBackend: "hatchet",
+		WorkerHost:      parsed.Run.WorkerID,
+	}, nil
+}
+
+func (d *httpHatchetTaskDispatcher) GetTaskStatus(ctx context.Context, _, workflowRunID string, trace apihttp.TraceContext) (apihttp.TaskLiveStatus, error) {
+	if strings.TrimSpace(workflowRunID) == "" {
+		return apihttp.TaskLiveStatus{}, nil
+	}
+	path := fmt.Sprintf("/api/v1/stable/tenants/%s/workflow-runs/%s", url.PathEscape(d.tenant), url.PathEscape(workflowRunID))
+	code, raw, err := d.doHatchetJSON(ctx, http.MethodGet, path, nil, trace)
+	if err != nil {
+		return apihttp.TaskLiveStatus{}, err
+	}
+	if code == http.StatusNotFound {
+		return apihttp.TaskLiveStatus{}, nil
+	}
+	if code < 200 || code >= 300 {
+		return apihttp.TaskLiveStatus{}, fmt.Errorf("hatchet status returned %d: %s", code, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Run struct {
+			Status   string `json:"status"`
+			WorkerID string `json:"workerId"`
+			Output   any    `json:"output"`
+		} `json:"run"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	return apihttp.TaskLiveStatus{
+		HatchetStatus: parsed.Run.Status,
+		WorkerHost:    parsed.Run.WorkerID,
+		Output:        parsed.Run.Output,
+	}, nil
+}
+
+func (d *httpHatchetTaskDispatcher) CancelTask(ctx context.Context, _, workflowRunID, _ string, trace apihttp.TraceContext) error {
+	if strings.TrimSpace(workflowRunID) == "" {
+		return nil
+	}
+	path := fmt.Sprintf("/api/v1/stable/tenants/%s/tasks/%s/cancel", url.PathEscape(d.tenant), url.PathEscape(workflowRunID))
+	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, map[string]any{}, trace)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return nil
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("hatchet cancel returned %d: %s", code, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
