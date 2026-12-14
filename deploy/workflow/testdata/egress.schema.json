@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ortusnova/sortie/blob/main/docs/egress.schema.json",
   "title": "Sortie egress policy",
-  "description": "The egress of a repository's jobs, in .sortie/egress.yaml at the repository root, and the hosts of the agent harness under environment.remote.egress in WORKFLOW.md. Sortie also refuses a duplicate entry (the same host, the same udp cidr and port, or the same private cidr), a CIDR with host bits set, a port range that starts above its end, and an address with an octet above 255, which this schema cannot state.",
+  "description": "The egress of a repository's jobs, in .sandbox/egress.yaml at the repository root, and the hosts of the agent harness. Duplicate entries (the same host, the same udp cidr and port, or the same private cidr), CIDRs with host bits set, port ranges that start above their end, and addresses with an octet above 255 are also refused.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "hosts"],

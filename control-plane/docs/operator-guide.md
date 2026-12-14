@@ -103,7 +103,7 @@ three paths:
 
 | Hosts | Where declared | How a job reaches them |
 |---|---|---|
-| Direct hosts | Harness defaults plus the repository's `.sortie/egress.yaml` on its default branch | Directly from the sandbox under `worker-daemon`'s strict `smolvm` `--allow-host-pattern` + `--deny-cidr` filter; never through `nono`. |
+| Direct hosts | Harness defaults plus the repository's `.sandbox/egress.yaml` on its default branch | Directly from the sandbox under `worker-daemon`'s strict `smolvm` `--allow-host-pattern` + `--deny-cidr` filter; never through `nono`. |
 | Credentialed LLM hosts | `control-plane/nono/egress-profile.json` (e.g., `api.anthropic.com`) and `-llm-gateway-config` | Through `ao-control --role=egress` (`:7691`) and unmodified upstream `nono` (`-nono`, default `nono:7690`), which replaces the sandbox placeholder with the real credential at the final hop. |
 | GitHub (`github.com`, `api.github.com`) | Scoped GitHub App installation grants hydrated on demand from `/api/v1/tokens/forge-token` | Through `ao-control --role=egress` to a per-attempt `nono` subprocess (`-forge-nono`). The shared `nono` profile allows neither `github.com` nor `api.github.com`. |
 
