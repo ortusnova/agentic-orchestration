@@ -1261,3 +1261,22 @@ func TestOpsSafetyEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteBriefArtifactsCreatesMissingWorkspaceDir(t *testing.T) {
+	root := t.TempDir()
+	missingDir := filepath.Join(root, "ops", "ha-replica-hop-1")
+	doc := BriefDocument{
+		Brief:    IncidentBrief{IncidentFingerprint: "fp-ha-1"},
+		Markdown: "# Incident Brief\n",
+	}
+	if err := writeBriefArtifacts(root, missingDir, doc); err != nil {
+		t.Fatalf("writeBriefArtifacts on missing HA replica dir failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(missingDir, "incident-brief.json")); err != nil {
+		t.Fatalf("expected incident-brief.json: %v", err)
+	}
+	// Traversal outside root must still fail closed.
+	if err := writeBriefArtifacts(root, filepath.Join(root, "..", "escape"), doc); err == nil {
+		t.Fatal("expected workspace escape error")
+	}
+}

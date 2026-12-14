@@ -1748,6 +1748,12 @@ func writeBriefArtifacts(root, dir string, doc BriefDocument) error {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("ops: workspace dir %q escapes root", dir)
 	}
+	// Stateless HA steward replicas use pod-local emptyDir storage, so step 2
+	// (execute_session) may run on a different replica than step 1
+	// (prepare_workspace). Re-create the validated workspace directory on demand.
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
+		return fmt.Errorf("ops: create workspace dir: %w", err)
+	}
 	r, err := os.OpenRoot(absDir)
 	if err != nil {
 		return fmt.Errorf("ops: open workspace dir: %w", err)

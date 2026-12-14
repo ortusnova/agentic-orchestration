@@ -369,3 +369,26 @@ func TestHTTPZotClientReturnsTransientErrorsOnReferrersAndSigTag(t *testing.T) {
 		t.Fatal("expected transient error on HTTP 503 from zot .sig tag")
 	}
 }
+
+func TestMCPFactoryStateClientUnknownPendingBuildsToolReturnsEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error": map[string]any{
+				"code":    -32602,
+				"message": `unknown tool "list_pending_builds"`,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	fs := NewMCPFactoryStateClient(MCPEndpoint{URL: srv.URL, Timeout: 5 * time.Second}, srv.Client())
+	builds, err := fs.ListPendingBuilds(context.Background(), "prod", "vm-rehearsal")
+	if err != nil {
+		t.Fatalf("expected nil error on read-only unknown tool, got %v", err)
+	}
+	if len(builds) != 0 {
+		t.Fatalf("expected 0 pending builds, got %+v", builds)
+	}
+}
