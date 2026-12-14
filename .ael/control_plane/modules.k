@@ -342,6 +342,45 @@ ext.Module("ao_cli") {
     ]
 }
 
+ext.Module("ao_control_cli") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Unified Control-Plane Binary (ao-control)"
+    statement = "Modular-monolith composition binary uniting control (:8793), pure egress (:7691), and ACP gateway (:7692) roles via --role=all|control|egress|acp, with pre-flag egress.CredentialCommand and probe fast-paths."
+    runtime = "go_binary"
+    implements = [
+        ref.interface("control_api"),
+        ref.interface("egress_proxy"),
+        ref.interface("acp_tunnel"),
+    ]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Compose canonical domain types and RBAC role definitions across control-plane handlers and adapters." }
+        ael.Use(ref.component("api_store")) { purpose = "Open CNPG Postgres or SQLite store, run embedded migrations, and run PlanSyncer in control/all roles." }
+        ael.Use(ref.component("api_http")) { purpose = "Mount auth, work ledger, forge sync, projects graph, remote tasks, ao, egress, MCP, interactive sessions, provider auth, and ACP WebSocket routes." }
+        ael.Use(ref.component("cp_egress")) { purpose = "Run pure egress gate and credential helper fast-path in egress/all roles." }
+        ael.Use(ref.component("acp_gateway")) { purpose = "Run ACP provider gateway in acp/all roles." }
+        ael.Use(ref.component("romcp")) { purpose = "Mount read-only observability, cluster, and factory-state MCP servers in control/all roles." }
+        ael.Use(ref.component("workstream_dispatch")) { purpose = "Mount /v1/events/intake and /mcp/workstream wired to durable api_store HITL approvals in control/all roles." }
+        ael.Use(ref.component("attempt_tokens")) { purpose = "Mount /api/v1/tokens/* attempt token service and wire in-process egress introspection in all role." }
+        ael.Use(ref.component("bundle_store")) { purpose = "Mount /api/v1/bundles/* and /api/v1/checkpoints/* storage handlers in control/all roles." }
+        ael.Use(ref.component("ci_rehearsal")) { purpose = "Mount /api/v1/ci/rehearse trigger and optional outbound PR poller in control/all roles." }
+        ael.Use(ref.component("story_dispatcher")) { purpose = "Mount /api/v1/dispatcher/* RBAC-approved story dispatcher in control/all roles." }
+        ael.Use(ref.component("files_policy")) { purpose = "Load files-policy.json and wire workspace binding validation and WebDAV capability grants." }
+        ael.Use(ref.component("web_ui")) { purpose = "Serve embedded pruned Svelte SPA fallback handler at / in control/all roles." }
+        ael.Use(ref.component("billing")) { purpose = "Share canonical billing types across egress and ACP in-process adapters." }
+        ael.Use(ref.component("workclass_policy")) { purpose = "Load canonical workclasses.json overlay fail-closed across control and egress roles." }
+        ael.Use(ref.component("openspec")) { purpose = "Support declarative spec-store validation and PlanSync import." }
+        ael.Use(ref.component("cnpg")) { purpose = "Connect control/all roles to CNPG PostgreSQL via api_store." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Connect control/all roles to Hatchet workflow dispatch and interactive leases." }
+        ael.Use(ref.component("nono")) { via = [ref.interface("nono_proxy")], purpose = "Chain egress/all roles strictly through unmodified upstream nono." }
+        ael.Use(ref.component("openobserve")) { purpose = "Configure OTLP telemetry export and read-only OpenObserve MCP endpoints." }
+        ael.Use(ref.component("idp")) { purpose = "Configure Authentik forward-auth and OIDC PKCE/JWKS/Device-Flow authentication." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Core ao-control binary never depends on optional external chat adapters." }
+    ]
+}
+
 # ============================================================================
 # Bindings for control-plane/
 # ============================================================================
@@ -435,4 +474,8 @@ impl.Bind(ref.component("ao_cli")) {
         impl.glob("control-plane/cmd/ao/**"),
         impl.glob("control-plane/internal/aocli/**"),
     ]
+}
+
+impl.Bind(ref.component("ao_control_cli")) {
+    owns = [impl.glob("control-plane/cmd/ao-control/**")]
 }
