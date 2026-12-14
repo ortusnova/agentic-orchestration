@@ -42,6 +42,14 @@ type GitHubClient interface {
 	UpdateCheckRun(ctx context.Context, repo string, checkRunID int64, req CheckRunRequest) (CheckRun, error)
 }
 
+// CheckRunLister is optionally implemented by GitHubClient backends that can
+// inspect existing Check Runs for a commit before creating a new one,
+// preventing duplicate warm-vm Check Runs across HA control-plane replicas or
+// pod restarts.
+type CheckRunLister interface {
+	ListCheckRuns(ctx context.Context, repo, headSHA, checkName string) ([]CheckRun, error)
+}
+
 // GitHubAppConfig configures outbound GitHub App authentication and Check Runs.
 type GitHubAppConfig struct {
 	// AppID is the GitHub App numeric ID or client ID placed in the JWT iss claim.
@@ -413,6 +421,105 @@ func (c *GitHubAppClient) ListPullRequestFiles(ctx context.Context, fullRepo str
 		curURL, err = c.nextPageURL(linkHdr)
 		if err != nil {
 			return nil, fmt.Errorf("cirehearsal: invalid PR files pagination link for %s/%s#%d: %w", owner, repo, prNumber, err)
+		}
+	}
+	return out, nil
+}
+
+// ListCheckRuns lists existing GitHub Check Runs for a commit matching checkName
+// (defaulting to "warm-vm") and scoped to this GitHub App when appID is numeric.
+// Filtering by app_id ensures Check Runs emitted by unrelated apps (such as
+// legacy GitHub Actions workflows sharing the same check name) never suppress
+// this GitHub App's Check Runs.
+func (c *GitHubAppClient) ListCheckRuns(ctx context.Context, fullRepo, headSHA, checkName string) ([]CheckRun, error) {
+	owner, repo, err := SplitGitHubRepo(fullRepo)
+	if err != nil {
+		return nil, err
+	}
+	sha, err := ValidateCommitSHA(headSHA)
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(checkName)
+	if name == "" {
+		name = CheckRunName
+	}
+	tok, err := c.installationToken(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+
+	wantAppID, appIDParseErr := strconv.ParseInt(strings.TrimSpace(c.appID), 10, 64)
+	if appIDParseErr != nil || wantAppID <= 0 {
+		wantAppID = 0
+	}
+
+	nextURL := c.baseURL.JoinPath("/repos", owner, repo, "commits", sha, "check-runs")
+	q := nextURL.Query()
+	q.Set("check_name", name)
+	if wantAppID > 0 {
+		q.Set("app_id", strconv.FormatInt(wantAppID, 10))
+	}
+	q.Set("per_page", "100")
+	q.Set("page", "1")
+	nextURL.RawQuery = q.Encode()
+
+	var out []CheckRun
+	curURL := nextURL.String()
+	for page := 0; page < maxGitHubPages && curURL != ""; page++ {
+		raw, linkHdr, status, err := c.doJSON(ctx, http.MethodGet, curURL, tok, nil)
+		if err != nil {
+			return nil, fmt.Errorf("cirehearsal: list check runs for %s/%s@%s: %w", owner, repo, shortSHA(sha), err)
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("cirehearsal: list check runs for %s/%s@%s answered HTTP %d", owner, repo, shortSHA(sha), status)
+		}
+		var resp struct {
+			CheckRuns []struct {
+				ID         int64           `json:"id"`
+				Name       string          `json:"name"`
+				HeadSHA    string          `json:"head_sha"`
+				Status     string          `json:"status"`
+				Conclusion string          `json:"conclusion"`
+				HTMLURL    string          `json:"html_url"`
+				DetailsURL string          `json:"details_url"`
+				ExternalID string          `json:"external_id"`
+				Output     *CheckRunOutput `json:"output"`
+				App        *struct {
+					ID   int64  `json:"id"`
+					Slug string `json:"slug"`
+				} `json:"app"`
+			} `json:"check_runs"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return nil, fmt.Errorf("cirehearsal: decode check runs for %s/%s@%s: %w", owner, repo, shortSHA(sha), err)
+		}
+		for _, item := range resp.CheckRuns {
+			if item.Name != "" && item.Name != name {
+				continue
+			}
+			if wantAppID > 0 && item.App != nil && item.App.ID > 0 && item.App.ID != wantAppID {
+				continue
+			}
+			crSHA := strings.ToLower(strings.TrimSpace(item.HeadSHA))
+			if crSHA == "" {
+				crSHA = sha
+			}
+			out = append(out, CheckRun{
+				ID:         item.ID,
+				Name:       firstNonEmpty(item.Name, name),
+				HeadSHA:    crSHA,
+				Status:     item.Status,
+				Conclusion: item.Conclusion,
+				HTMLURL:    item.HTMLURL,
+				DetailsURL: item.DetailsURL,
+				ExternalID: item.ExternalID,
+				Output:     item.Output,
+			})
+		}
+		curURL, err = c.nextPageURL(linkHdr)
+		if err != nil {
+			return nil, fmt.Errorf("cirehearsal: invalid check runs pagination link for %s/%s@%s: %w", owner, repo, shortSHA(sha), err)
 		}
 	}
 	return out, nil

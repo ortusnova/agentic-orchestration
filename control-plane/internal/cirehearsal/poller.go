@@ -39,6 +39,17 @@ type RepoConfig struct {
 	IncludeDrafts bool
 }
 
+// PollLocker serializes outbound PollOnce sweeps across HA control-plane
+// replicas so at most one replica polls GitHub PRs and dispatches warm-vm
+// rehearsals at a time.
+//
+// TryLock returns (release, true, nil) when the lock is acquired, (nil, false, nil)
+// when another replica currently holds the lock, or a non-nil error if the lock
+// backend failed (in which case PollOnce fails closed and skips the sweep).
+type PollLocker interface {
+	TryLock(ctx context.Context) (release func(), acquired bool, err error)
+}
+
 // PollerConfig configures the outbound GitHub PR poller and authenticated
 // internal POST /api/v1/ci/rehearse trigger handler.
 type PollerConfig struct {
@@ -59,6 +70,9 @@ type PollerConfig struct {
 	// the GitHub Check Run with its terminal conclusion (failing closed on
 	// timeout or error).
 	Waiter WorkflowWaiter
+	// Locker optionally coordinates outbound PollOnce sweeps across multiple HA
+	// control-plane replicas (e.g., via a PostgreSQL session advisory lock).
+	Locker PollLocker
 	// AsyncWait runs Waiter in a background goroutine per dispatched PR so
 	// concurrent warm-vm rehearsals are dispatched without head-of-line blocking.
 	AsyncWait bool
@@ -121,6 +135,7 @@ type Poller struct {
 	gh               GitHubClient
 	dispatcher       WorkflowDispatcher
 	waiter           WorkflowWaiter
+	locker           PollLocker
 	asyncWait        bool
 	controlDigests   [][sha256.Size]byte
 	nowFn            func() time.Time
@@ -216,6 +231,7 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		gh:               cfg.GitHub,
 		dispatcher:       cfg.Dispatcher,
 		waiter:           cfg.Waiter,
+		locker:           cfg.Locker,
 		asyncWait:        cfg.AsyncWait,
 		controlDigests:   digests,
 		nowFn:            nowFn,
@@ -281,8 +297,27 @@ func (p *Poller) Run(ctx context.Context) error {
 }
 
 // PollOnce runs one outbound polling sweep across all configured repositories.
+// When a PollLocker is configured, PollOnce acquires it before polling GitHub
+// and skips the sweep if another HA replica holds the lock (failing closed on
+// lock backend errors).
 func (p *Poller) PollOnce(ctx context.Context) PollReport {
 	var report PollReport
+	if p.locker != nil {
+		release, acquired, err := p.locker.TryLock(ctx)
+		if err != nil {
+			p.log.Warn("outbound PR poll lock acquisition failed; skipping sweep",
+				slog.String("error", err.Error()),
+			)
+			report.Errors = append(report.Errors, fmt.Sprintf("poll lock: %v", err))
+			return report
+		}
+		if !acquired {
+			return report
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 	for _, repoKey := range p.repoOrder {
 		rc := p.repos[repoKey]
 		prs, err := p.gh.ListOpenPullRequests(ctx, rc.Repository)
@@ -361,6 +396,12 @@ func (p *Poller) claim(key dedupKey, force bool) bool {
 	return true
 }
 
+func (p *Poller) unclaim(key dedupKey) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.seen, key)
+}
+
 func (p *Poller) pruneClosedRepoKeys(repo string, active map[dedupKey]struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -384,6 +425,23 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 	if !p.claim(key, force) {
 		res.Deduplicated = true
 		return res, nil
+	}
+
+	if !force {
+		if lister, ok := p.gh.(CheckRunLister); ok {
+			existing, listErr := lister.ListCheckRuns(ctx, rc.Repository, pr.HeadSHA, CheckRunName)
+			if listErr != nil {
+				// Transient lookup failure: unclaim so the next sweep retries
+				// instead of either permanently skipping or creating a duplicate.
+				p.unclaim(key)
+				return res, fmt.Errorf("cirehearsal: list existing check runs: %w", listErr)
+			}
+			if len(existing) > 0 {
+				res.Deduplicated = true
+				res.CheckRun = existing[0]
+				return res, nil
+			}
+		}
 	}
 
 	files, err := p.gh.ListPullRequestFiles(ctx, rc.Repository, pr.Number)
