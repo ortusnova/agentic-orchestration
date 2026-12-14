@@ -1146,6 +1146,9 @@ func writeWorkspaceArtifact(root, dir, name string, data []byte) error {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("support: workspace dir %q escapes root", dir)
 	}
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
+		return fmt.Errorf("support: create workspace dir: %w", err)
+	}
 	r, err := os.OpenRoot(absDir)
 	if err != nil {
 		return fmt.Errorf("support: open workspace dir: %w", err)
