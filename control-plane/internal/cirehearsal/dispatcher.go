@@ -330,6 +330,7 @@ func (d *HTTPHatchetDispatcher) pollRunOnce(ctx context.Context, endpoint, runID
 	outcome := RehearsalOutcome{
 		Conclusion:   ConclusionFailure,
 		Summary:      stringField(outMap, "summary"),
+		DetailsText:  stringField(outMap, "details_text"),
 		RunURL:       firstNonEmpty(stringField(outMap, "run_url"), runURL),
 		WorkerID:     firstNonEmpty(stringField(outMap, "worker_id"), taskWorker),
 		BaselineHash: stringField(outMap, "baseline_hash"),
