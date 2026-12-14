@@ -93,9 +93,6 @@ grep -qx 'nested boot: failed' "$tmp/out" && grep -q 'no kvm' "$tmp/out" \
 # only when they change, and the replaced pack deleted while no job runs.
 export ORTUS_NOVA_HOME=$tmp/home
 export ORTUS_NOVA_ENV=test-a
-# shellcheck source=names.sh
-. "$KIT/names.sh"
-env_names test-a
 mkdir -p "$ORTUS_NOVA_HOME" "$tmp/bin"
 cat > "$tmp/bin/smol-builder" <<SH
 #!/bin/sh

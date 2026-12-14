@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint check-latest check-forge-rules licenses no-placeholder specs dist
+.PHONY: help test lint check-latest licenses no-placeholder specs dist
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
@@ -17,9 +17,6 @@ test: ## Run every component's tests and the deploy kit's
 lint: licenses no-placeholder specs ## Lint every component, check the license copies and placeholders, and validate the specs
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
 	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
-
-check-forge-rules: ## Report, for each repository a forge_ceiling grants write on, whether GitHub's rules bound its default branch (recommended, not required); fail only on a ruleset the App bypasses (deploy, GitHub API, read only)
-	@$(MAKE) -s -C deploy check-forge-rules
 
 check-latest: ## Fail when a Go component's dependency or nono is behind its latest stable release (network)
 	@set -e; for m in $(GO_MODULES) control-plane deploy; do echo "== $$m: check-latest"; $(MAKE) -s -C $$m check-latest; done
