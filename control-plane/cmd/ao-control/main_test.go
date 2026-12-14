@@ -773,3 +773,28 @@ func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
 		t.Fatalf("POST /api/v1/stories/story-rbac-1/approve with default --operator-token = %d %s, want 403 role_required", status, string(raw))
 	}
 }
+
+func TestSpecStoreGitTokenHostScoping(t *testing.T) {
+	ghCfg := Config{
+		ForgeKind:  "github",
+		ForgeURL:   "https://api.github.com",
+		ForgeToken: "ghp_secret_for_github",
+	}
+	if got, err := specStoreGitToken(ghCfg, "https://github.com/example-org/specs.git"); err != nil || got != "ghp_secret_for_github" {
+		t.Fatalf("github spec store token = %q, %v; want ghp_secret_for_github", got, err)
+	}
+	if got, err := specStoreGitToken(ghCfg, "https://git.example.test/org/specs.git"); err != nil || got != "" {
+		t.Fatalf("cross-host spec store leaked token = %q, %v; want empty", got, err)
+	}
+	if got, err := specStoreGitToken(ghCfg, "/tmp/local-bare.git"); err != nil || got != "" {
+		t.Fatalf("local path spec store token = %q, %v; want empty", got, err)
+	}
+	forgejoCfg := Config{
+		ForgeKind:  "forgejo",
+		ForgeURL:   "https://git.example.test",
+		ForgeToken: "fj_secret_for_forgejo",
+	}
+	if got, err := specStoreGitToken(forgejoCfg, "https://git.example.test/org/specs.git"); err != nil || got != "fj_secret_for_forgejo" {
+		t.Fatalf("matching forgejo host token = %q, %v; want fj_secret_for_forgejo", got, err)
+	}
+}

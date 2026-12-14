@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -176,7 +177,7 @@ func buildControlRuntime(
 			projSlug = projectsCfg[0].Slug
 		}
 		specRepoURL, specRepoBranch := resolveSpecStoreRemote(cfg, catalog)
-		gitToken, err := resolveForgeToken(cfg)
+		gitToken, err := specStoreGitToken(cfg, specRepoURL)
 		if err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("resolve spec-store forge token: %w", err)
@@ -682,6 +683,41 @@ func resolveForgeToken(cfg Config) (string, error) {
 		tok = s
 	}
 	return tok, nil
+}
+
+// specStoreGitToken returns the configured forge token only when specRepoURL
+// targets the same Git host as the configured forge, preventing credential
+// leakage (and bogus 401s against anonymous public mirrors) across hosts.
+func specStoreGitToken(cfg Config, specRepoURL string) (string, error) {
+	rawURL := strings.TrimSpace(specRepoURL)
+	if rawURL == "" || strings.HasPrefix(rawURL, "/") {
+		return "", nil
+	}
+	parsedRepo, err := url.Parse(rawURL)
+	if err != nil || parsedRepo.Hostname() == "" {
+		return "", nil
+	}
+	repoHost := strings.ToLower(parsedRepo.Hostname())
+	forgeKind := strings.ToLower(strings.TrimSpace(cfg.ForgeKind))
+	forgeHost := ""
+	if strings.TrimSpace(cfg.ForgeURL) != "" {
+		if parsedForge, ferr := url.Parse(strings.TrimSpace(cfg.ForgeURL)); ferr == nil {
+			forgeHost = strings.ToLower(parsedForge.Hostname())
+		}
+	}
+	sameHost := false
+	switch {
+	case forgeHost != "" && repoHost == forgeHost:
+		sameHost = true
+	case (forgeKind == "github" || forgeHost == "api.github.com") && repoHost == "github.com":
+		sameHost = true
+	case forgeKind == "" && forgeHost == "" && repoHost == "github.com":
+		sameHost = true
+	}
+	if !sameHost {
+		return "", nil
+	}
+	return resolveForgeToken(cfg)
 }
 
 func resolveSpecStoreRemote(cfg Config, catalog *workclass.Catalog) (string, string) {
