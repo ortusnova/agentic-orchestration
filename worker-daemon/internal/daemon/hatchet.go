@@ -20,6 +20,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
@@ -53,6 +54,9 @@ type HatchetRuntime struct {
 	// (ops-triage, ops-repair, release-steward, spec-steward, planner-steward)
 	// registered on this worker when configured.
 	Steward *steward.Runner
+	// CIRehearsal holds the optional warm-vm PR CI rehearsal runner
+	// (ci-rehearsal:run_rehearsal) registered on smolvm-capable workers.
+	CIRehearsal *cirehearsal.Runner
 	// Worker is the Hatchet worker.
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
@@ -106,6 +110,9 @@ type HatchetWorkerOptions struct {
 	// Interactive optionally overrides the default interactive:sandbox-lease
 	// LeaseManager registered on this Hatchet worker.
 	Interactive *interactive.LeaseManager
+	// CIRehearsal optionally overrides the ci-rehearsal:run_rehearsal Runner
+	// registered on this Hatchet worker.
+	CIRehearsal *cirehearsal.Runner
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -182,6 +189,35 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		return nil, err
 	}
 	steps = append(steps, intStep)
+	var worker *hatchet.Worker
+	ciRunner := wopt.CIRehearsal
+	if ciRunner == nil && wopt.Backend != nil && (cfg.Backend == "" || cfg.Backend == config.BackendSmolvm) && strings.TrimSpace(cfg.WorkerID) != "" && strings.TrimSpace(cfg.DeployEnv) != "" {
+		ciRunner, err = cirehearsal.NewRunner(cirehearsal.RunnerConfig{
+			WorkerID:  cfg.WorkerID,
+			DeployEnv: cfg.DeployEnv,
+			Labels: func() hatchet.WorkerLabels {
+				if worker != nil {
+					return worker.Labels()
+				}
+				return hatchet.WorkerLabels{}
+			},
+			Backend:   wopt.Backend,
+			PackPaths: cfg.Smolvm.Packs,
+			Cgroup:    defaultCgroupForConfig(cfg),
+			GuestUser: cfg.Smolvm.User,
+			Logger:    log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init ci-rehearsal runner: %w", err)
+		}
+	}
+	if ciRunner != nil {
+		ciSteps, err := cirehearsal.Steps(ciRunner)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, ciSteps...)
+	}
 	if wopt.Steward != nil {
 		steps = append(steps, wopt.Steward.Steps()...)
 	}
@@ -189,7 +225,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := registry.Register(steps...); err != nil {
 		return nil, err
 	}
-	worker, err := hatchet.NewWorker(hatchet.Options{
+	worker, err = hatchet.NewWorker(hatchet.Options{
 		Config:       cfg,
 		Registry:     registry,
 		Deliverables: deliverables,
@@ -208,6 +244,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		Checkpoints:    ckptStore,
 		MachineFactory: opt.MachineFactory,
 		Steward:        wopt.Steward,
+		CIRehearsal:    ciRunner,
 		Worker:         worker,
 		Steps:          steps,
 	}, nil

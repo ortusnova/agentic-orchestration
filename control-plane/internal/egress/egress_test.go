@@ -539,3 +539,37 @@ func TestWorkClassPolicyWiring(t *testing.T) {
 		t.Fatalf("expected ops-triage alert allowed, got %+v", d)
 	}
 }
+
+func TestGate_PureEgressProbesAndRefusesControlRoutes(t *testing.T) {
+	control := writeSecret(t, "control", controlToken)
+	pass := writeSecret(t, "nono-pass", "nono-secret")
+	g, err := New(Config{
+		ControlPlane:     "http://127.0.0.1:7680",
+		ControlTokenFile: control,
+		Nono:             "127.0.0.1:7690",
+		NonoPassFile:     pass,
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer g.Close()
+
+	for _, path := range []string{HealthzPath, ReadyzPath} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+	}
+
+	// Pure egress must never mount control-plane / intake / MCP routes.
+	for _, path := range []string{"/v1/events/intake", "/mcp/workstream", "/mcp/ro/openobserve-ro", "/api/v1/stories"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST %s = %d, want 405 on pure egress gate", path, rec.Code)
+		}
+	}
+}

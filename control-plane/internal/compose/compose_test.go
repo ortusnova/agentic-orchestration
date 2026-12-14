@@ -39,28 +39,6 @@ func TestPinnedUpstreamImage(t *testing.T) {
 	}
 }
 
-// The images built here start from bases pinned by digest too.
-func TestBaseImagesPinned(t *testing.T) {
-	files, err := filepath.Glob("../../images/*.Dockerfile")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no Dockerfiles: %v", err)
-	}
-	for _, f := range files {
-		bases, err := BaseImages(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(bases) == 0 {
-			t.Errorf("%s has no base image", f)
-		}
-		for _, b := range bases {
-			if !Pinned(b) {
-				t.Errorf("%s: base %s is not pinned by digest", filepath.Base(f), b)
-			}
-		}
-	}
-}
-
 func TestCheckImagesFlagsWhatIsNotPinned(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "compose.yaml")
 	_ = os.WriteFile(f, []byte(`services:

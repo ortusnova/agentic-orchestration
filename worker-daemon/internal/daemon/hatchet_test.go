@@ -19,6 +19,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
@@ -514,8 +515,8 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	if r == nil || r.Steward == nil || r.Steward.ReleaseSteward() == nil {
 		t.Fatal("expected Steward runner with ReleaseSteward loaded from config file")
 	}
-	if got := r.Worker.Actions(); len(got) != 9 {
-		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); len(got) != 10 {
+		t.Fatalf("expected 10 actions (4 engineering + 1 interactive + 1 ci-rehearsal + 4 release-steward), got %d: %v", len(got), got)
 	}
 
 	// Mismatched deploy_env in release_steward_config must fail closed.
@@ -607,5 +608,23 @@ workflows:
 	cfg.Hatchet.StewardWorkflowsConfig = badWF
 	if _, err := NewDefaultHatchetRuntime(cfg, nil, quietLog()); err == nil {
 		t.Fatal("expected deploy_env mismatch between worker and steward_workflows_config to fail closed")
+	}
+}
+
+func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
+	engine := newHatchetEngine(t)
+	dir := t.TempDir()
+	cfg := parseConfig(t, hatchetConfig(engine, dir))
+
+	r, err := NewDefaultHatchetRuntimeWithBackend(cfg, &fakemachine.Backend{Dir: t.TempDir()}, nil, quietLog())
+	if err != nil {
+		t.Fatalf("NewDefaultHatchetRuntimeWithBackend: %v", err)
+	}
+	if r == nil || r.CIRehearsal == nil {
+		t.Fatal("expected CIRehearsal runner registered on smolvm Hatchet runtime")
+	}
+	wantAction := cirehearsal.ActionName(cirehearsal.StepRunRehearsal)
+	if !slices.Contains(r.Worker.Actions(), wantAction) {
+		t.Fatalf("worker actions = %v, want %q", r.Worker.Actions(), wantAction)
 	}
 }

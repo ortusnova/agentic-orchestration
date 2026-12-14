@@ -41,6 +41,13 @@ func main() {
 	}
 }
 
+type cpEgressConfig struct {
+	egress.Config
+	ReadOnlyMCP   *romcp.Config
+	EventIntake   *workstream.IntakeConfig
+	WorkstreamMCP *workstream.MCPConfig
+}
+
 func run() error {
 	listen, cfg, err := parseFlags(os.Args[1:])
 	if err != nil {
@@ -50,8 +57,13 @@ func run() error {
 		return err
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	g, err := egress.New(cfg, log)
+	g, err := egress.New(cfg.Config, log)
 	if err != nil {
+		return err
+	}
+	handler, err := buildLegacyHandler(g, cfg, log)
+	if err != nil {
+		g.Close()
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -59,7 +71,7 @@ func run() error {
 	ran := make(chan struct{})
 	go func() { g.Run(ctx); close(ran) }()
 	defer func() { stop(); <-ran }()
-	srv := &http.Server{Addr: listen, Handler: g, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -80,10 +92,126 @@ func run() error {
 	return nil
 }
 
-func parseFlags(args []string) (string, egress.Config, error) {
+func buildLegacyHandler(g *egress.Gate, cfg cpEgressConfig, log *slog.Logger) (http.Handler, error) {
+	var roRouter *romcp.Router
+	if cfg.ReadOnlyMCP != nil {
+		roCfg := *cfg.ReadOnlyMCP
+		if roCfg.Logger == nil {
+			roCfg.Logger = log
+		}
+		if roCfg.Authenticator == nil {
+			internalTokens := make([]string, 0, 1+len(g.GatewayInternalTokens()))
+			if tok := strings.TrimSpace(g.ControlToken()); tok != "" {
+				internalTokens = append(internalTokens, tok)
+			}
+			internalTokens = append(internalTokens, g.GatewayInternalTokens()...)
+			roCfg.Authenticator = &romcp.IntrospectAuthenticator{
+				IdentityHeader: g.IdentityHeader(),
+				AllowedFlows:   roCfg.AllowedFlows,
+				InternalTokens: internalTokens,
+				Introspect: func(ctx context.Context, token string) (*romcp.TokenGrant, error) {
+					grant, err := g.Introspect(ctx, token)
+					if err != nil || grant == nil {
+						return nil, err
+					}
+					return &romcp.TokenGrant{
+						Job:          grant.Job,
+						Attempt:      grant.Attempt,
+						Flow:         grant.Flow,
+						WorkstreamID: grant.WorkstreamID,
+						AllowedMCP:   grant.AllowedMCP,
+					}, nil
+				},
+			}
+		}
+		if roCfg.FactoryState.EgressUsageProvider == nil && roCfg.FactoryState.EgressUsageURL == "" {
+			roCfg.FactoryState.EgressUsageProvider = func(_ context.Context, job, workstreamID string) (any, error) {
+				return g.UsageSnapshot(job, workstreamID), nil
+			}
+		}
+		rt, err := romcp.NewRouter(roCfg)
+		if err != nil {
+			return nil, fmt.Errorf("readonly mcp: %w", err)
+		}
+		roRouter = rt
+	}
+	var wsMCP *workstream.MCPServer
+	if cfg.WorkstreamMCP != nil {
+		wsCfg := *cfg.WorkstreamMCP
+		if wsCfg.Logger == nil {
+			wsCfg.Logger = log
+		}
+		if wsCfg.Authenticator == nil {
+			wsCfg.Authenticator = &workstream.IntrospectAuthenticator{
+				IdentityHeader: g.IdentityHeader(),
+				AllowedFlows:   wsCfg.AllowedFlows,
+				Introspect: func(ctx context.Context, token string) (*workstream.TokenGrant, error) {
+					grant, err := g.Introspect(ctx, token)
+					if err != nil || grant == nil {
+						return nil, err
+					}
+					return &workstream.TokenGrant{
+						Job:          grant.Job,
+						Attempt:      grant.Attempt,
+						Flow:         grant.Flow,
+						WorkstreamID: grant.WorkstreamID,
+						WorkClass:    grant.WorkClass,
+						SpawnDepth:   grant.SpawnDepth,
+						AllowedMCP:   grant.AllowedMCP,
+					}, nil
+				},
+			}
+		}
+		if wsCfg.Spawner == nil {
+			if wsCfg.SpawnerConfig.Policy == nil {
+				wsCfg.SpawnerConfig.Policy = g.WorkClassPolicy()
+			}
+			if wsCfg.SpawnerConfig.Logger == nil {
+				wsCfg.SpawnerConfig.Logger = log
+			}
+		}
+		srv, err := workstream.NewMCPServer(wsCfg)
+		if err != nil {
+			return nil, fmt.Errorf("workstream mcp: %w", err)
+		}
+		wsMCP = srv
+	}
+	var intakeHandler *workstream.IntakeHandler
+	if cfg.EventIntake != nil {
+		intakeCfg := *cfg.EventIntake
+		if intakeCfg.Logger == nil {
+			intakeCfg.Logger = log
+		}
+		if intakeCfg.UseControlToken && intakeCfg.Token == "" && intakeCfg.TokenFile == "" && len(intakeCfg.Tokens) == 0 {
+			intakeCfg.Token = g.ControlToken()
+		}
+		ih, err := workstream.NewIntakeHandler(intakeCfg)
+		if err != nil {
+			return nil, fmt.Errorf("event intake: %w", err)
+		}
+		intakeHandler = ih
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if roRouter != nil && r.Method != http.MethodConnect && roRouter.MatchesPath(r.URL.Path) {
+			roRouter.ServeHTTP(w, r)
+			return
+		}
+		if intakeHandler != nil && r.Method != http.MethodConnect && r.URL.Path == workstream.EventIntakePath {
+			intakeHandler.ServeHTTP(w, r)
+			return
+		}
+		if wsMCP != nil && r.Method != http.MethodConnect && wsMCP.MatchesPath(r.URL.Path) {
+			wsMCP.ServeHTTP(w, r)
+			return
+		}
+		g.ServeHTTP(w, r)
+	}), nil
+}
+
+func parseFlags(args []string) (string, cpEgressConfig, error) {
 	fs := flag.NewFlagSet("cp-egress", flag.ContinueOnError)
 	listen := fs.String("listen", ":7691", "where the gate listens, on the internal network")
-	var cfg egress.Config
+	var cfg cpEgressConfig
 	var controlPlaneFlag string
 	var sortieFlag string
 	fs.StringVar(&controlPlaneFlag, "control-plane", "", "control-plane base URL for token introspection and forge token hydration (env: CP_CONTROL_PLANE_URL)")
@@ -101,10 +229,10 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.StringVar(&ft.CACert, "forge-ca-cert", "", "the CA certificate an attempt's nono intercepts TLS with: the shared nono's")
 	fs.StringVar(&ft.CAKey, "forge-ca-key", "", "the CA's key")
 	fs.StringVar(&ft.Dir, "forge-dir", "", "the directory of the registered attempts' token files, best on a tmpfs")
-	var pv egress.Previews
-	fs.StringVar(&pv.Domain, "preview-domain", "", "the previews' domain: a CONNECT for a name under it is served from the preview's loopback port; empty: no previews")
-	fs.StringVar(&pv.RoutesFile, "previews-file", "", "the deployed previews, one \"NAME PORT\" line each")
-	fs.StringVar(&pv.ReviewKeyFile, "preview-review-key-file", "", "the key the gate gives a job's requests to a preview, which signs its review in")
+	var previewDomain, previewsFile, previewReviewKeyFile string
+	fs.StringVar(&previewDomain, "preview-domain", "", "deprecated no-op retained until cp-egress retirement")
+	fs.StringVar(&previewsFile, "previews-file", "", "deprecated no-op retained until cp-egress retirement")
+	fs.StringVar(&previewReviewKeyFile, "preview-review-key-file", "", "deprecated no-op retained until cp-egress retirement")
 	var llmHosts string
 	var llm egress.LLMMetering
 	fs.StringVar(&llmHosts, "llm-hosts", "", "comma-separated LLM provider hosts to meter via TLS interception (e.g. api.anthropic.com,api.openai.com); empty: blind CONNECT")
@@ -193,11 +321,11 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	fs.StringVar(&wsMCPPath, "workstream-mcp-path", "", "optional URL path for workstream MCP endpoint (default /mcp/workstream)")
 	fs.StringVar(&wsMCPAllowedFlows, "workstream-mcp-allowed-flows", "", "optional comma-separated job-token flows admitted for workstream MCP (default mcp,egress)")
 	if err := fs.Parse(args); err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	if cp := strings.TrimSpace(controlPlaneFlag); cp != "" {
 		if so := strings.TrimSpace(sortieFlag); so != "" && cp != so {
-			return "", egress.Config{}, fmt.Errorf("-control-plane (%q) and deprecated -sortie (%q) disagree: pass only -control-plane", cp, so)
+			return "", cpEgressConfig{}, fmt.Errorf("-control-plane (%q) and deprecated -sortie (%q) disagree: pass only -control-plane", cp, so)
 		}
 		cfg.ControlPlane = cp
 	} else if so := strings.TrimSpace(sortieFlag); so != "" {
@@ -209,30 +337,27 @@ func parseFlags(args []string) (string, egress.Config, error) {
 		cfg.Sortie = resolvedCP
 	}
 	if cfg.ForgeHydrateTTL < 0 {
-		return "", egress.Config{}, fmt.Errorf("-forge-hydrate-ttl=%s: want non-negative duration", cfg.ForgeHydrateTTL)
+		return "", cpEgressConfig{}, fmt.Errorf("-forge-hydrate-ttl=%s: want non-negative duration", cfg.ForgeHydrateTTL)
 	}
 	allowSess, err := resolveBoolOptIn(allowSessionTokens, "CP_ALLOW_SESSION_TOKENS")
 	if err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	cfg.AllowSessionTokens = allowSess
 	if lp.Nono != "" || lp.JobsFile != "" {
 		cfg.LiveProof = &lp
-	}
-	if pv.Domain != "" || pv.RoutesFile != "" || pv.ReviewKeyFile != "" {
-		cfg.Previews = &pv
 	}
 	if ft.Nono != "" || ft.CACert != "" || ft.CAKey != "" || ft.Dir != "" {
 		cfg.ForgeTokens = &ft
 	}
 	gateway, err := egress.LoadLLMGatewayConfig(gatewayConfig)
 	if err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	cfg.LLMGateway = gateway
 	workclasses, err := workclass.LoadOverlay(workclassConfig)
 	if err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	cfg.WorkClasses = workclasses
 	// The TLS-MITM path needs its intercepted hosts; the gateway does not:
@@ -257,7 +382,7 @@ func parseFlags(args []string) (string, egress.Config, error) {
 	}
 	roCfg, err := resolveReadOnlyMCPConfig(roMCPEnable, roMCPConfigFile, roMCPAllowedFlows, roMCP)
 	if err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	cfg.ReadOnlyMCP = roCfg
 
@@ -269,11 +394,11 @@ func parseFlags(args []string) (string, egress.Config, error) {
 
 	intakeEnabled, err := resolveBoolOptIn(eventIntakeEnable, "CP_EVENT_INTAKE_ENABLE")
 	if err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	wsEnabled, err := resolveBoolOptIn(wsMCPEnable, "CP_WORKSTREAM_MCP_ENABLE")
 	if err != nil {
-		return "", egress.Config{}, err
+		return "", cpEgressConfig{}, err
 	}
 	if (intakeEnabled || wsEnabled) && (hatchetURL != "" || hatchetGRPCURL != "" || hatchetTenant != "" || hatchetTokenFile != "") {
 		hc, hcErr := workstream.NewHTTPHatchetClient(workstream.HTTPHatchetConfig{
@@ -283,7 +408,7 @@ func parseFlags(args []string) (string, egress.Config, error) {
 			TokenFile: hatchetTokenFile,
 		})
 		if hcErr != nil {
-			return "", egress.Config{}, fmt.Errorf("workstream hatchet client: %w", hcErr)
+			return "", cpEgressConfig{}, fmt.Errorf("workstream hatchet client: %w", hcErr)
 		}
 		hatchetClient = hc
 	}
@@ -291,24 +416,24 @@ func parseFlags(args []string) (string, egress.Config, error) {
 		tokenFile := firstNonEmptyStr(eventIntakeTokenFile, os.Getenv("CP_EVENT_INTAKE_TOKEN_FILE"))
 		cooldown := eventIntakeCooldown
 		if cooldown < 0 {
-			return "", egress.Config{}, fmt.Errorf("-event-intake-cooldown=%s: want positive duration", cooldown)
+			return "", cpEgressConfig{}, fmt.Errorf("-event-intake-cooldown=%s: want positive duration", cooldown)
 		}
 		if cooldown == 0 {
 			if raw := strings.TrimSpace(os.Getenv("CP_EVENT_INTAKE_COOLDOWN")); raw != "" {
 				d, parseErr := time.ParseDuration(raw)
 				if parseErr != nil || d <= 0 {
-					return "", egress.Config{}, fmt.Errorf("CP_EVENT_INTAKE_COOLDOWN=%q: want positive duration", raw)
+					return "", cpEgressConfig{}, fmt.Errorf("CP_EVENT_INTAKE_COOLDOWN=%q: want positive duration", raw)
 				}
 				cooldown = d
 			}
 		}
 		allowMTLS, err := resolveBoolOptIn(eventIntakeAllowMTLS, "CP_EVENT_INTAKE_ALLOW_MTLS")
 		if err != nil {
-			return "", egress.Config{}, err
+			return "", cpEgressConfig{}, err
 		}
 		requireMTLS, err := resolveBoolOptIn(eventIntakeRequireMTLS, "CP_EVENT_INTAKE_REQUIRE_MTLS")
 		if err != nil {
-			return "", egress.Config{}, err
+			return "", cpEgressConfig{}, err
 		}
 		mtlsIDs := splitCSV(firstNonEmptyStr(eventIntakeMTLSIDs, os.Getenv("CP_EVENT_INTAKE_MTLS_IDENTITIES")))
 		intakeCfg := &workstream.IntakeConfig{
@@ -329,7 +454,7 @@ func parseFlags(args []string) (string, egress.Config, error) {
 		if cfg.WorkClasses == nil {
 			presets, presetErr := workclass.LoadPresets()
 			if presetErr != nil {
-				return "", egress.Config{}, fmt.Errorf("workstream mcp default workclasses: %w", presetErr)
+				return "", cpEgressConfig{}, fmt.Errorf("workstream mcp default workclasses: %w", presetErr)
 			}
 			cfg.WorkClasses = presets
 		}

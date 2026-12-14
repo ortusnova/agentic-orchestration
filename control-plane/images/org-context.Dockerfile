@@ -1,5 +1,6 @@
 # Organizational context indexer and permission-scoped MCP server (org-context)
-# with git for repository syncing and cp-probe for health checks.
+# with git for repository syncing (uses native Kubernetes httpGet probes;
+# decoupled from Go modules and pkg/).
 # Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
 # readOnlyRootFilesystem-ready with writable /var/lib/org-context and /tmp, and
 # zero upstream LLM provider keys.
@@ -19,19 +20,6 @@ COPY org-context/src/ src/
 RUN uv build --wheel --python 3.12 \
  && uv pip install --compile-bytecode --python /opt/org-context/bin/python --no-deps dist/*.whl
 
-FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS go
-ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
-WORKDIR /src
-COPY pkg/ pkg/
-COPY control-plane/go.mod control-plane/go.sum* control-plane/
-RUN cd control-plane && ([ -x /staged/cp-probe ] || go mod download)
-COPY control-plane/ control-plane/
-RUN mkdir -p /out && if [ -x /staged/cp-probe ]; then \
-      cp /staged/cp-probe /out/cp-probe; \
-    else \
-      cd control-plane && go build -ldflags "-s -w" -o /out/cp-probe ./cmd/cp-probe; \
-    fi
-
 FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="org-context" \
@@ -46,7 +34,6 @@ RUN apt-get update \
  && install -d -m 1777 /tmp
 COPY --from=wheel /opt/python/ /opt/python/
 COPY --from=wheel /opt/org-context/ /opt/org-context/
-COPY --from=go /out/cp-probe /usr/local/bin/cp-probe
 ENV PATH=/opt/org-context/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/var/lib/org-context \
     XDG_RUNTIME_DIR=/var/lib/org-context/run \

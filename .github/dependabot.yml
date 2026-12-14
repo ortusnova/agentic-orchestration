@@ -7,7 +7,7 @@ version: 2
 
 updates:
   - package-ecosystem: gomod
-    directories: [/acp-broker, /smol-builder]
+    directories: [/acp-broker, /control-plane, /pkg/openspec, /pkg/workclass, /smol-builder, /worker-daemon]
     schedule:
       interval: weekly
     cooldown:
