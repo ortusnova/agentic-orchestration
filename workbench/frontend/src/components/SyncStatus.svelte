@@ -1,8 +1,7 @@
 <script lang="ts">
   import type { SyncIssueRef, SyncStatus } from "../lib/types";
 
-  // Syncing is invisible: this speaks only when the tracker could not be
-  // updated, or when the workbench never writes to it (read-only).
+  // Spec & forge sync status pill: visible when sync failed or is disabled (read-only).
   let { status, onretry }: { status: SyncStatus | null | undefined; onretry: () => Promise<unknown> } = $props();
 
   let open = $state(false);
@@ -13,9 +12,8 @@
     t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
 
   const REASONS: Record<string, string> = {
-    sortie_unreachable: "Sortie is unreachable.",
-    plan_invalid: "The plan is invalid. The tracker catches up once its problems are fixed.",
-    tracker_unsupported_operation: "The tracker cannot make this change.",
+    sync_unreachable: "Spec or forge sync endpoint is unreachable.",
+    plan_invalid: "The plan is invalid. Sync catches up once validation errors are fixed.",
   };
   const reasonText = $derived(status?.reason ? (REASONS[status.reason.code] ?? "") : "");
   const name = (r: SyncIssueRef) => r.identifier || r.plan_key;
@@ -37,10 +35,10 @@
   <div class="sync-status">
     <button type="button" class="pill failed" data-sync="failed" aria-expanded={open} onclick={() => (open = !open)}
       title={status?.reason?.message}>
-      <span class="dot" aria-hidden="true"></span><span class="label">Tracker not updated</span>
+      <span class="dot" aria-hidden="true"></span><span class="label">Sync failed</span>
     </button>
     {#if open}
-      <div class="panel" role="dialog" aria-label="Tracker not updated" data-sync-result>
+      <div class="panel" role="dialog" aria-label="Sync failed" data-sync-result>
         {#if status?.reason}
           <p class="alert" role="alert">
             {#if reasonText}<b>{reasonText}</b>{/if}
@@ -62,7 +60,7 @@
   </div>
 {:else if phase === "disabled"}
   <div class="sync-status">
-    <span class="pill" data-sync="disabled" title="This workbench never writes to the tracker">
+    <span class="pill" data-sync="disabled" title="This instance is read-only">
       <span class="dot" aria-hidden="true"></span><span class="label">Read-only</span>
     </span>
   </div>
@@ -73,7 +71,6 @@
   .pill { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--r-pill);
     background: var(--ink-raised); border: 1px solid var(--ink-edge); color: #fff; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
   .pill:hover { border-color: var(--ink-mute); }
-  /* In a narrow top bar the pill keeps its dot; the words stay in its accessible name. */
   @container (max-width: 480px) {
     .pill { padding: 0 10px; }
     .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

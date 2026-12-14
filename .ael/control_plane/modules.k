@@ -101,6 +101,7 @@ ext.Module("attempt_tokens") {
         ael.Forbid(ref.component("romcp")) { reason = "Token service never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Token service never imports external chat adapters." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Token service stays decoupled from bundle storage internals." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Token service never imports embedded SPA handlers." }
     ]
 }
 
@@ -117,6 +118,7 @@ ext.Module("bundle_store") {
         ael.Forbid(ref.component("romcp")) { reason = "Bundle store never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Bundle store never imports external chat adapters." }
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Bundle store stays decoupled from token service internals." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Bundle store never imports embedded SPA handlers." }
     ]
 }
 
@@ -162,6 +164,26 @@ ext.Module("story_dispatcher") {
         ael.Forbid(ref.component("romcp")) { reason = "Story dispatcher never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Story dispatcher never depends on optional external chat adapters." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Story dispatcher stays decoupled from bundle storage internals." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Story dispatcher never imports embedded SPA handlers." }
+    ]
+}
+
+ext.Module("web_ui") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Embedded Svelte SPA Handler"
+    statement = "Pure stdlib go:embed static asset and SPA fallback HTTP handler serving the pruned workbench frontend under ao-control --role=control."
+    runtime = "in_process_go_package"
+    implements = [ref.interface("control_api")]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "Embedded UI handler never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Embedded UI handler never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Embedded UI handler never imports read-only MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Embedded UI handler never imports workstream dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Embedded UI handler never imports external chat adapters." }
+        ael.Forbid(ref.component("attempt_tokens")) { reason = "Embedded UI handler never imports attempt token services." }
+        ael.Forbid(ref.component("bundle_store")) { reason = "Embedded UI handler never imports bundle storage." }
+        ael.Forbid(ref.component("story_dispatcher")) { reason = "Embedded UI handler never imports story dispatchers." }
     ]
 }
 ext.Module("cp_egress") {
@@ -182,6 +204,7 @@ ext.Module("cp_egress") {
     forbids = [
         ael.Forbid(ref.component("acp_gateway")) { reason = "Egress proxy stays decoupled from ACP provider gateway." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Egress proxy never imports external chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Egress proxy never imports embedded SPA handlers." }
     ]
 }
 
@@ -202,6 +225,7 @@ ext.Module("acp_gateway") {
         ael.Forbid(ref.component("workstream_dispatch")) { reason = "ACP gateway is pure session/provider transport, not a workstream dispatcher." }
         ael.Forbid(ref.component("romcp")) { reason = "ACP gateway never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "ACP gateway never imports external chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "ACP gateway never imports embedded SPA handlers." }
     ]
 }
 
@@ -220,6 +244,7 @@ ext.Module("workstream_dispatch") {
     forbids = [
         ael.Forbid(ref.component("acp_gateway")) { reason = "Workstream dispatcher stays decoupled from ACP gateway transport." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Core dispatch never depends on optional external chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Workstream dispatcher never imports embedded SPA handlers." }
     ]
 }
 
@@ -237,6 +262,7 @@ ext.Module("romcp") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "Read-only MCP handlers never depend on ACP gateway." }
         ael.Forbid(ref.component("workstream_dispatch")) { reason = "Read-only MCP handlers never dispatch workstreams." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Read-only MCP handlers never depend on optional chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Read-only MCP handlers never import embedded SPA handlers." }
     ]
 }
 
@@ -255,6 +281,7 @@ ext.Module("channel_adapters") {
         ael.Forbid(ref.component("cp_egress")) { reason = "Channel adapters never import sandbox egress proxy code." }
         ael.Forbid(ref.component("acp_gateway")) { reason = "Channel adapters never import ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "Channel adapters never import read-only MCP internals." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Channel adapters never import embedded SPA handlers." }
     ]
 }
 
@@ -323,6 +350,10 @@ impl.Bind(ref.component("files_policy")) {
 
 impl.Bind(ref.component("story_dispatcher")) {
     owns = [impl.glob("control-plane/internal/dispatcher/**")]
+}
+
+impl.Bind(ref.component("web_ui")) {
+    owns = [impl.glob("control-plane/internal/web_ui/**")]
 }
 impl.Bind(ref.component("cp_egress")) {
     owns = [

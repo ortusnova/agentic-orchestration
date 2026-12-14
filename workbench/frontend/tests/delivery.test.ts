@@ -1,22 +1,23 @@
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, it } from "vitest";
-import ChatHarness from "./ChatHarness.svelte";
+import ContextHarness from "./ContextHarness.svelte";
 import GraphHarness from "./GraphHarness.svelte";
 import { graph, node, synced } from "./fixtures";
-import { GraphModel } from "../src/lib/model";
 import { session as identity } from "../src/lib/identity.svelte";
-import type { SessionClient } from "../src/lib/session";
+import { GraphModel } from "../src/lib/model";
 import type { StoryActions } from "../src/lib/sync";
 import type { DeliveryPull, GraphNode, MergedGraph } from "../src/lib/types";
 
-const C = "run-homelab-through-sortie";
+const C = "hatchet-deliverables";
 const IMAGE = `${C}/homelab-image`;
 const PR = "ortusnova/homelab#85";
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
 function pull(state: DeliveryPull["state"], extra: Partial<DeliveryPull> = {}): DeliveryPull {
   return {
-    ref: PR, state, url: "https://github.com/ortusnova/homelab/pull/85",
+    ref: PR,
+    state,
+    url: "https://github.com/ortusnova/homelab/pull/85",
     merge_commit: state === "merged" ? SHA : null,
     merge_commit_url: state === "merged" ? `https://github.com/ortusnova/homelab/commit/${SHA}` : null,
     merged_at: state === "merged" ? "2026-10-30T12:00:00Z" : null,
@@ -45,19 +46,11 @@ function homelab(image: Partial<GraphNode>): MergedGraph {
 }
 
 class FakeActions implements StoryActions {
-  approved: unknown[] = [];
-  async approve(t: { keys?: string[]; epic?: string }) { this.approved.push(t); return {}; }
-  async pullBack() { return {}; }
+  approved: string[] = [];
+  async approve(id: string) { this.approved.push(id); return {}; }
+  async reject() { return {}; }
   async cancel() { return {}; }
-  async supersede() { return {}; }
-  async answer() { return {}; }
 }
-
-const noSession: SessionClient = {
-  status: async () => ({ active: false }), start: async () => ({ active: true }), stop: async () => ({ active: false }),
-  command: async () => ({}), subscribe: () => () => {},
-  config: async () => ({ options: [], ready: true }), setConfig: async () => ({ options: [], ready: true }),
-};
 
 let app: ReturnType<typeof mount> | undefined;
 afterEach(() => {
@@ -71,7 +64,7 @@ const $ = <T extends Element = HTMLElement>(s: string) => document.querySelector
 
 function select(doc: MergedGraph, key: string) {
   identity.identity = { name: "Ann", email: "", roles: ["planner", "approver"], id: "a" };
-  const h = mount(ChatHarness, { target: document.body, props: { initial: doc, session: noSession, actions: new FakeActions() } }) as
+  const h = mount(ContextHarness, { target: document.body, props: { initial: doc, actions: new FakeActions() } }) as
     ReturnType<typeof mount> & { select: (k: string | null) => void };
   app = h;
   h.select(key);
@@ -96,7 +89,6 @@ describe("a delivered story", () => {
     expect(link.href).toBe("https://github.com/ortusnova/homelab/pull/85");
     expect($<HTMLAnchorElement>(`[data-commit='${SHA}']`)!.href).toBe(`https://github.com/ortusnova/homelab/commit/${SHA}`);
     expect($("[data-act='approve']")).toBeNull();
-    expect($("[data-act='pull-back']")).toBeNull();
   });
 });
 

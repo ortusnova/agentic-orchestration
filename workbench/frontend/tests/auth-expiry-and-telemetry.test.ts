@@ -1,12 +1,11 @@
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WorkerPane from "../src/components/WorkerPane.svelte";
-import { ApiError, projectApi } from "../src/lib/api";
+import { ApiError, api, projectApi } from "../src/lib/api";
 import { clearAuthExpired, markAuthExpired, session } from "../src/lib/identity.svelte";
 import { httpSpecs } from "../src/lib/spec";
 import { reportClientError, resetTelemetryForTests } from "../src/lib/telemetry";
 import type { GraphNode } from "../src/lib/types";
-import type { WorkerClient } from "../src/lib/worker";
 
 let mounted: ReturnType<typeof mount> | undefined;
 
@@ -14,7 +13,7 @@ beforeEach(() => {
   clearAuthExpired();
   resetTelemetryForTests();
   sessionStorage.clear();
-  session.identity = { name: "Brian", email: "brian@example.com", roles: ["planner", "approver"], id: "proxy|brian" };
+  session.identity = { name: "Operator", email: "op@example.com", roles: ["planner", "approver"], id: "proxy|op" };
   session.mode = "local";
 });
 
@@ -42,7 +41,7 @@ describe("forward-auth expiry handling", () => {
   it("catches opaqueredirect with redirect=manual, marks session expired, and stops further fetch storms", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(opaqueRedirectResponse());
 
-    await expect(projectApi("store").workerMessages("story-1")).rejects.toMatchObject({
+    await expect(projectApi("store").graph()).rejects.toMatchObject({
       status: 401,
       code: "auth_expired",
     });
@@ -50,8 +49,9 @@ describe("forward-auth expiry handling", () => {
     expect(fetchSpy.mock.calls[0][1]).toMatchObject({ redirect: "manual", credentials: "same-origin" });
     expect(session.authExpired).toBe(true);
 
-    // Subsequent calls (including specs.requirements) short-circuit without spamming the network.
+    // Subsequent calls (including specs.requirements and RBAC story approvals) short-circuit without network traffic.
     await expect(httpSpecs("store").requirements("my-change")).rejects.toBeInstanceOf(ApiError);
+    await expect(api.approveStory("chg/s1")).rejects.toBeInstanceOf(ApiError);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -61,47 +61,39 @@ describe("forward-auth expiry handling", () => {
     expect(markAuthExpired(reload)).toBe(true);
     expect(reload).toHaveBeenCalledTimes(1);
 
-    // Even if cleared and hit again within 30s, loop guard prevents reload storm.
+    // Loop guard prevents reload storm within 30s.
     clearAuthExpired();
     expect(markAuthExpired(reload)).toBe(false);
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
-  it("stops WorkerPane 3s polling immediately when auth expires", async () => {
-    vi.useFakeTimers();
-    const calls = vi.fn().mockRejectedValue(new ApiError(401, "auth_expired", "expired"));
-    const fakeClient: WorkerClient = {
-      messages: calls,
-      command: vi.fn().mockResolvedValue({}),
-      subscribe: () => () => {},
-    };
+  it("displays session-expired notice in WorkerPane without polling legacy endpoints", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
     const node = {
       plan_key: "chg/s1",
       change: "chg",
       kind: "story",
       title: "Story 1",
-      status: "in_progress",
-      depends_on: [],
+      status: "synced",
       covers: [],
-      acceptance: [],
-      tracker: { identifier: "chg--s1", state: "In Progress", terminal: false },
-      runtime: { status: "running", stage: "build", watchable: true },
-    } as unknown as GraphNode;
+      acceptance_criteria: [],
+      approval: "approved",
+      has_spec: true,
+      depth: 0,
+      deliverable_kind: "story",
+      tracker: { id: "1", identifier: "chg--s1", title: "Story 1", state: "In Progress", terminal: false, url: null, parent_id: null },
+      runtime: { status: "running", stage: "build" },
+    } satisfies GraphNode;
 
+    session.authExpired = true;
     mounted = mount(WorkerPane, {
       target: document.body,
-      props: { node, client: fakeClient, onclose: () => {} },
+      props: { node, onclose: () => {} },
     });
     await tick();
     flushSync();
-    expect(calls).toHaveBeenCalledTimes(1);
 
-    session.authExpired = true;
-    await tick();
-    flushSync();
-    vi.advanceTimersByTime(12_000);
-    await tick();
-    expect(calls).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Session expired");
   });
 });

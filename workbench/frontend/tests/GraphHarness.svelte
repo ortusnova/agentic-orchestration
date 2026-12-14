@@ -20,7 +20,6 @@
     onopen={(k) => { view.epic = k; view.selected = null; }}
     onback={() => { view.selected = view.epic; view.epic = null; }}
     ontogglecross={(b) => (view.showCross = b)}
-    onunmark={() => (view.mark = null)}
     tabs={[{ label: "Home", href: "#/p/x", current: false }, { label: "Graph", href: "#/p/x/graph", current: true }]}
   />
 </div>
