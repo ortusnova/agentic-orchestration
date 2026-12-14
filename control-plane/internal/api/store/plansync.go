@@ -1,10 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,14 +18,23 @@ import (
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
 
-const defaultPlanSyncInterval = 30 * time.Second
+const (
+	defaultPlanSyncInterval   = 30 * time.Second
+	defaultPlanSyncBranch     = "main"
+	defaultPlanSyncGitTimeout = 60 * time.Second
+)
 
 // PlanSyncConfig configures the internal Go pkg/openspec spec importer.
 type PlanSyncConfig struct {
 	Store        *Store
 	Project      string
 	StoreRoot    string
+	RepoURL      string
+	RepoBranch   string
+	GitToken     string
+	GitTimeout   time.Duration
 	PollInterval time.Duration
+	OnSynced     func(SyncSummary)
 	Logger       *slog.Logger
 	Now          func() time.Time
 }
@@ -46,7 +59,12 @@ type PlanSyncer struct {
 	store        *Store
 	project      string
 	storeRoot    string
+	repoURL      string
+	repoBranch   string
+	gitToken     string
+	gitTimeout   time.Duration
 	pollInterval time.Duration
+	onSynced     func(SyncSummary)
 	log          *slog.Logger
 	nowFn        func() time.Time
 }
@@ -60,9 +78,26 @@ func NewPlanSyncer(cfg PlanSyncConfig) (*PlanSyncer, error) {
 	if root == "" {
 		return nil, domain.NewError(domain.ErrCodeValidation, "plan sync store_root is required")
 	}
+	repoURL := strings.TrimSpace(cfg.RepoURL)
+	if repoURL != "" {
+		if err := validatePlanSyncRepoURL(repoURL); err != nil {
+			return nil, err
+		}
+	}
+	repoBranch := strings.TrimSpace(cfg.RepoBranch)
+	if repoBranch == "" {
+		repoBranch = defaultPlanSyncBranch
+	}
+	if strings.HasPrefix(repoBranch, "-") || strings.ContainsAny(repoBranch, " \t\r\n") {
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid plan sync repo_branch %q", cfg.RepoBranch))
+	}
 	interval := cfg.PollInterval
 	if interval <= 0 {
 		interval = defaultPlanSyncInterval
+	}
+	gitTimeout := cfg.GitTimeout
+	if gitTimeout <= 0 {
+		gitTimeout = defaultPlanSyncGitTimeout
 	}
 	log := cfg.Logger
 	if log == nil {
@@ -76,10 +111,32 @@ func NewPlanSyncer(cfg PlanSyncConfig) (*PlanSyncer, error) {
 		store:        cfg.Store,
 		project:      strings.TrimSpace(cfg.Project),
 		storeRoot:    root,
+		repoURL:      repoURL,
+		repoBranch:   repoBranch,
+		gitToken:     strings.TrimSpace(cfg.GitToken),
+		gitTimeout:   gitTimeout,
 		pollInterval: interval,
+		onSynced:     cfg.OnSynced,
 		log:          log,
 		nowFn:        nowFn,
 	}, nil
+}
+
+func validatePlanSyncRepoURL(raw string) error {
+	if strings.HasPrefix(raw, "-") || strings.ContainsAny(raw, "\r\n\x00") {
+		return domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid plan sync repo_url %q", raw))
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+			return domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("plan sync repo_url must be http(s) without embedded credentials: %q", raw))
+		}
+		return nil
+	}
+	if !filepath.IsAbs(raw) {
+		return domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("plan sync repo_url must be http(s) URL or absolute local path: %q", raw))
+	}
+	return nil
 }
 
 // SyncOnce validates the local OpenSpec store via pkg/openspec.Validate and
@@ -334,11 +391,30 @@ func (p *PlanSyncer) Run(ctx context.Context) error {
 }
 
 func (p *PlanSyncer) runPass(ctx context.Context) {
+	if p.repoURL != "" {
+		if err := p.syncGitRepo(ctx); err != nil {
+			p.log.Warn("openspec git sync failed",
+				slog.String("project", p.project),
+				slog.String("store_root", p.storeRoot),
+				slog.String("repo_url", p.repoURL),
+				slog.String("branch", p.repoBranch),
+				slog.String("error", err.Error()),
+			)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(p.storeRoot, "openspec")); os.IsNotExist(err) {
-		p.log.Debug("openspec plan sync skipped: spec store not initialized",
-			slog.String("project", p.project),
-			slog.String("store_root", p.storeRoot),
-		)
+		if p.repoURL != "" {
+			p.log.Warn("openspec plan sync skipped: openspec directory missing after git sync",
+				slog.String("project", p.project),
+				slog.String("store_root", p.storeRoot),
+				slog.String("repo_url", p.repoURL),
+			)
+		} else {
+			p.log.Debug("openspec plan sync skipped: spec store not initialized",
+				slog.String("project", p.project),
+				slog.String("store_root", p.storeRoot),
+			)
+		}
 		return
 	}
 	summary, err := p.SyncOnce(ctx)
@@ -351,6 +427,9 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 		)
 		return
 	}
+	if p.onSynced != nil {
+		p.onSynced(summary)
+	}
 	p.log.Info("openspec plan sync completed",
 		slog.String("project", p.project),
 		slog.String("source_digest", summary.SourceDigest),
@@ -360,6 +439,75 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 		slog.Int("stories_staled", summary.StoriesStaled),
 		slog.Int("dependencies_synced", summary.DependenciesSynced),
 	)
+}
+
+// syncGitRepo initializes or fast-forwards StoreRoot from p.repoURL (branch
+// p.repoBranch) using git with non-interactive env auth so stateless emptyDir
+// pods self-hydrate without a sidecar container or RWO PVC.
+func (p *PlanSyncer) syncGitRepo(ctx context.Context) error {
+	if err := os.MkdirAll(p.storeRoot, 0o750); err != nil {
+		return fmt.Errorf("create store root %q: %w", p.storeRoot, err)
+	}
+	gitDir := filepath.Join(p.storeRoot, ".git")
+	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
+		if err := p.runGit(ctx, "init", "--quiet"); err != nil {
+			return fmt.Errorf("git init: %w", err)
+		}
+		if err := p.runGit(ctx, "remote", "add", "origin", p.repoURL); err != nil {
+			if setErr := p.runGit(ctx, "remote", "set-url", "origin", p.repoURL); setErr != nil {
+				return fmt.Errorf("git remote add/set-url: %w", setErr)
+			}
+		}
+	} else if err != nil {
+		return fmt.Errorf("stat .git: %w", err)
+	} else {
+		if err := p.runGit(ctx, "remote", "set-url", "origin", p.repoURL); err != nil {
+			return fmt.Errorf("git remote set-url: %w", err)
+		}
+	}
+
+	if err := p.runGit(ctx, "fetch", "--depth=1", "--quiet", "origin", p.repoBranch); err != nil {
+		return fmt.Errorf("git fetch origin %s: %w", p.repoBranch, err)
+	}
+	if err := p.runGit(ctx, "checkout", "--force", "--quiet", "-B", p.repoBranch, "FETCH_HEAD"); err != nil {
+		return fmt.Errorf("git checkout FETCH_HEAD: %w", err)
+	}
+	return nil
+}
+
+func (p *PlanSyncer) runGit(ctx context.Context, args ...string) error {
+	runCtx, cancel := context.WithTimeout(ctx, p.gitTimeout)
+	defer cancel()
+
+	fullArgs := append([]string{"-C", p.storeRoot}, args...)
+	cmd := exec.CommandContext(runCtx, "git", fullArgs...) // #nosec G204 -- fixed git binary with validated repoURL/branch
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if p.gitToken != "" && (strings.HasPrefix(p.repoURL, "https://") || strings.HasPrefix(p.repoURL, "http://")) {
+		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + p.gitToken))
+		env = append(env,
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.extraHeader",
+			"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
+		)
+	}
+	cmd.Env = env
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(out.String())
+		if p.gitToken != "" {
+			msg = strings.ReplaceAll(msg, p.gitToken, "[REDACTED]")
+		}
+		if len(msg) > 400 {
+			msg = msg[:400] + "..."
+		}
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func (p *PlanSyncer) scopedID(key string) string {

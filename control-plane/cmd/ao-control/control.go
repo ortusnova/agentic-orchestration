@@ -153,11 +153,17 @@ func buildControlRuntime(
 	}
 
 	// 7. Declarative ProjectRegistry + internal pkg/openspec PlanSyncer goroutine.
+	hatchetReader, err := buildHatchetReader(cfg)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("hatchet reader: %w", err)
+	}
 	projectsCfg := apihttp.ProjectsFromWorkClassCatalog(catalog, cfg.SpecStorePath)
 	projReg, err := apihttp.NewProjectRegistry(apihttp.ProjectRegistryConfig{
 		Projects:      projectsCfg,
 		Store:         st,
 		PlanSyncStore: st,
+		Hatchet:       hatchetReader,
 		Logger:        log,
 	})
 	if err != nil {
@@ -169,12 +175,24 @@ func buildControlRuntime(
 		if len(projectsCfg) > 0 && projectsCfg[0].Slug != "" {
 			projSlug = projectsCfg[0].Slug
 		}
+		specRepoURL, specRepoBranch := resolveSpecStoreRemote(cfg, catalog)
+		gitToken, err := resolveForgeToken(cfg)
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("resolve spec-store forge token: %w", err)
+		}
 		syncer, sErr := store.NewPlanSyncer(store.PlanSyncConfig{
 			Store:        st,
 			Project:      projSlug,
 			StoreRoot:    cfg.SpecStorePath,
+			RepoURL:      specRepoURL,
+			RepoBranch:   specRepoBranch,
+			GitToken:     gitToken,
 			PollInterval: cfg.PlanSyncInterval,
-			Logger:       log,
+			OnSynced: func(store.SyncSummary) {
+				_, _ = projReg.Rebuild(context.Background(), projSlug)
+			},
+			Logger: log,
 		})
 		if sErr != nil {
 			cleanupOnErr()
@@ -208,6 +226,11 @@ func buildControlRuntime(
 		rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
 			_ = forgeSyncSvc.RunPollLoop(bgCtx, interval)
 		})
+	} else if strings.TrimSpace(cfg.ForgeURL) != "" && strings.TrimSpace(cfg.ForgeKind) != "" {
+		log.Warn("forge sync configured without repositories; pass -forge-repos to enable PR delivery polling",
+			slog.String("forge_kind", cfg.ForgeKind),
+			slog.String("forge_url", cfg.ForgeURL),
+		)
 	}
 
 	// 10. WorkLedgerRouter (stories, forge sync, spec-prs, planning snapshot, goals, inbox, projects graph + SSE).
@@ -378,6 +401,7 @@ func buildControlRuntime(
 	apihttp.RegisterRemoteTaskRoutes(mux, auth, remoteTasks)
 	apihttp.RegisterAORoutes(mux, auth, apihttp.AORouteDeps{
 		Store:                  st,
+		Relay:                  newHTTPWorkstreamRelay(st),
 		RemoteTasks:            remoteTasks,
 		RequireMFAForApprovals: cfg.RequireMFA,
 		Redactor:               redactor,
@@ -597,6 +621,9 @@ func buildCrossRoleClients(
 		}
 		egClient = hc
 		budgetProv = &httpBudgetProvider{baseURL: cfg.SplitEgressURL, token: tok}
+		roEgressProv = func(ctx context.Context, job, workstreamID string) (any, error) {
+			return hc.Usage(ctx, job, workstreamID)
+		}
 	}
 
 	if acpGW != nil {
@@ -628,6 +655,63 @@ func buildCrossRoleClients(
 	}
 
 	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, nil
+}
+
+func buildHatchetReader(cfg Config) (apihttp.HatchetReader, error) {
+	if strings.TrimSpace(cfg.HatchetURL) == "" || strings.TrimSpace(cfg.HatchetTenant) == "" {
+		return nil, nil
+	}
+	tok := strings.TrimSpace(cfg.HatchetToken)
+	if tok == "" && strings.TrimSpace(cfg.HatchetTokenFile) != "" {
+		s, err := readTrimmedSecret(cfg.HatchetTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("read hatchet token file: %w", err)
+		}
+		tok = s
+	}
+	return newHTTPHatchetReader(cfg.HatchetURL, cfg.HatchetTenant, tok), nil
+}
+
+func resolveForgeToken(cfg Config) (string, error) {
+	tok := strings.TrimSpace(cfg.ForgeToken)
+	if tok == "" && strings.TrimSpace(cfg.ForgeTokenFile) != "" {
+		s, err := readTrimmedSecret(cfg.ForgeTokenFile)
+		if err != nil {
+			return "", err
+		}
+		tok = s
+	}
+	return tok, nil
+}
+
+func resolveSpecStoreRemote(cfg Config, catalog *workclass.Catalog) (string, string) {
+	repo := strings.TrimSpace(cfg.SpecStoreRepo)
+	branch := strings.TrimSpace(cfg.SpecStoreBranch)
+	if catalog != nil {
+		if ps := catalog.PlanningStore(); ps != nil {
+			if repo == "" {
+				repo = strings.TrimSpace(ps.Repo)
+			}
+			if branch == "" {
+				branch = strings.TrimSpace(ps.Branch)
+			}
+		}
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	if repo == "" {
+		return "", branch
+	}
+	if strings.Contains(repo, "://") || strings.HasPrefix(repo, "/") {
+		return repo, branch
+	}
+	// Owner/repo slug -> HTTPS git remote URL.
+	slug := strings.TrimSuffix(strings.TrimPrefix(repo, "/"), ".git")
+	if strings.EqualFold(strings.TrimSpace(cfg.ForgeKind), "forgejo") && strings.TrimSpace(cfg.ForgeURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(cfg.ForgeURL), "/") + "/" + slug + ".git", branch
+	}
+	return "https://github.com/" + slug + ".git", branch
 }
 
 func buildRemoteTaskDispatcher(cfg Config) (apihttp.TaskDispatcher, error) {
