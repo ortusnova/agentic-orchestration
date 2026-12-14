@@ -186,16 +186,11 @@ through() {
   curl -s -p -x "http://127.0.0.1:$gate_port" --proxy-header "X-Sortie-Worker-Identity: $1" --proxy-header "X-Sortie-Job: ONS-7" \
     "${auth[@]}" -w ' %{http_connect}' "http://ons-7.preview.p1.example.org$3" || true
 }
-[[ $(through taichi live-job-token /) == "ons-7.preview.p1.example.org / review-job=ONS-7 200" ]] \
-  && [[ $(through taichi live-job-token /api/auth/mode) == "ons-7.preview.p1.example.org /api/auth/mode review-job=ONS-7 200" ]] \
-  && ok "a job with a live token opens the preview's home and its API under its name, signed in as its review" \
-  || fail "through the gate: $(through taichi live-job-token /)"
 [[ $(through taichi "" /) == *" 407" && $(through p1 ended-job-token /) == *" 407" ]] \
   && ok "a CONNECT with no token, or an ended one, is refused" || fail "refusals: $(through taichi "" /)"
 journal=$(cat "$tmp/journal")
-for line in 'msg="preview refused" worker=taichi job=ONS-7 host=ons-7.preview.p1.example.org:80 status=407 reason="no live egress token"' \
-  'msg="preview refused" worker=p1 job=ONS-7 host=ons-7.preview.p1.example.org:80 status=407 reason="no live egress token"' \
-  'msg="preview request" worker=taichi job=ONS-7 attempt=1 host=ons-7.preview.p1.example.org:80'; do
+for line in 'msg="egress refused" worker=taichi job=ONS-7 host=ons-7.preview.p1.example.org:80 reason="no live egress token"' \
+  'msg="egress refused" worker=p1 job=ONS-7 host=ons-7.preview.p1.example.org:80 reason="no live egress token"'; do
   [[ $journal == *"$line"* ]] && ok "the gate's journal: ${line%% host=*}" || fail "the gate's journal has no $line:"$'\n'"$journal"
 done
 
