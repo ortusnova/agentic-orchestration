@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
@@ -61,6 +63,9 @@ type HatchetRuntime struct {
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
 	Steps []hatchet.Step
+
+	deployEnv string
+	log       *slog.Logger
 }
 
 // EngineeringOptions are the runtime's services; the caller sets what its
@@ -247,6 +252,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		CIRehearsal:    ciRunner,
 		Worker:         worker,
 		Steps:          steps,
+		deployEnv:      strings.TrimSpace(cfg.DeployEnv),
+		log:            log,
 	}, nil
 }
 
@@ -260,7 +267,35 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 			return err
 		}
 	}
+	if r.CIRehearsal != nil && r.deployEnv != "" {
+		if err := r.registerCIRehearsalWorkflow(ctx); err != nil {
+			return err
+		}
+	}
 	return r.Worker.Run(ctx)
+}
+
+func (r *HatchetRuntime) registerCIRehearsalWorkflow(ctx context.Context) error {
+	if r.Worker.Conn() == nil {
+		if err := r.Worker.Connect(ctx); err != nil {
+			return err
+		}
+	}
+	if _, err := cirehearsal.RegisterWorkflow(ctx, r.Worker.Services(), r.deployEnv, "", "", ""); err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			if r.log != nil {
+				r.log.Warn("hatchet engine does not implement AdminService.PutWorkflow; skipping ci-rehearsal workflow registration")
+			}
+			return nil
+		}
+		return fmt.Errorf("daemon: register ci-rehearsal workflow: %w", err)
+	}
+	if r.log != nil {
+		r.log.Info("registered ci-rehearsal workflow with hatchet",
+			slog.String("deploy_env", r.deployEnv),
+			slog.String("workflow", cirehearsal.WorkflowName))
+	}
+	return nil
 }
 
 // hatchetTokenFile is where a host script leaves the Hatchet tenant token
@@ -419,8 +454,23 @@ func (d *Daemon) startHatchet(ctx context.Context) error {
 	}
 	d.setHatchet(r)
 	d.wg.Go(func() {
-		if err := r.Run(ctx); err != nil && ctx.Err() == nil {
-			d.log.Error("hatchet worker stopped", slog.String("error", err.Error()))
+		backoff := time.Second
+		for {
+			err := r.Run(ctx)
+			if err == nil || ctx.Err() != nil {
+				return
+			}
+			d.log.Error("hatchet worker stopped; retrying",
+				slog.String("error", err.Error()),
+				slog.Duration("in", backoff))
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(2*backoff, 30*time.Second)
 		}
 	})
 	return nil
