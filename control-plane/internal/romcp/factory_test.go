@@ -11,6 +11,19 @@ import (
 	"testing"
 )
 
+type stubPlanningProvider struct {
+	goalsFn      func(ctx context.Context, statusFilter string, limit int) (any, error)
+	planStatusFn func(ctx context.Context, changeFilter, storyFilter string, limit int) (any, error)
+}
+
+func (s *stubPlanningProvider) GetGoals(ctx context.Context, statusFilter string, limit int) (any, error) {
+	return s.goalsFn(ctx, statusFilter, limit)
+}
+
+func (s *stubPlanningProvider) GetPlanStatus(ctx context.Context, changeFilter, storyFilter string, limit int) (any, error) {
+	return s.planStatusFn(ctx, changeFilter, storyFilter, limit)
+}
+
 func TestFactoryState_AllSevenToolsWithFakeBackends(t *testing.T) {
 	const (
 		forgeToken   = "forgejo-secret-token-12345"
@@ -19,42 +32,30 @@ func TestFactoryState_AllSevenToolsWithFakeBackends(t *testing.T) {
 		usageToken   = "egress-usage-control-secret"
 	)
 
-	// 1. Local planning_store directory with milestones.yaml, plan.yaml, and breakdown.yaml.
-	storeDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(storeDir, "openspec", "changes", "kernel"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(storeDir, "openspec", "milestones.yaml"), []byte(`schema_version: 1
-milestones:
-  - id: m1-kernel
-    title: "M1: Workclass kernel live"
-    depends_on: []
-    goal: true
-  - id: m2-autonomy
-    title: "M2: Autonomous loops"
-    depends_on: [m1-kernel]
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(storeDir, "openspec", "plan.yaml"), []byte(`schema_version: 1
-changes:
-  - name: kernel
-    depends_on: []
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(storeDir, "openspec", "changes", "kernel", "breakdown.yaml"), []byte(`schema_version: 1
-deliverables:
-  - id: readonly-mcps
-    title: Read-only MCP servers
-    kind: story
-    depends_on: []
-    covers:
-      - kernel#read-only-mcps
-    acceptance_criteria:
-      - All three servers pass tests.
-`), 0o600); err != nil {
-		t.Fatal(err)
+	// 1. In-process PlanningStateProvider (as wired in ao-control --role=all / --role=control).
+	inProcPlanning := &stubPlanningProvider{
+		goalsFn: func(_ context.Context, statusFilter string, limit int) (any, error) {
+			return map[string]any{
+				"goals": []map[string]any{
+					{"id": "m1-kernel", "title": "M1: Workclass kernel live", "status": "active"},
+					{"id": "m2-autonomy", "title": "M2: Autonomous loops", "status": "active"},
+				},
+				"total":         2,
+				"status_filter": statusFilter,
+				"limit":         limit,
+			}, nil
+		},
+		planStatusFn: func(_ context.Context, changeFilter, storyFilter string, limit int) (any, error) {
+			return map[string]any{
+				"changes": []map[string]any{{"name": changeFilter}},
+				"deliverables": []map[string]any{
+					{"id": "readonly-mcps", "change": changeFilter, "title": "Read-only MCP servers", "story_filter": storyFilter},
+				},
+				"change_count":      1,
+				"deliverable_count": 1,
+				"limit":             limit,
+			}, nil
+		},
 	}
 
 	// 2. Fake Forgejo server (list_prs + get_ci_status)
@@ -163,7 +164,7 @@ deliverables:
 	router, err := NewRouter(Config{
 		Authenticator: auth.authenticator(),
 		FactoryState: FactoryStateConfig{
-			PlanningStore:    storeDir,
+			PlanningProvider: inProcPlanning,
 			ForgeURL:         fakeForgejo.URL,
 			ForgeKind:        "forgejo",
 			ForgeDefaultRepo: "ortus/factory",
@@ -181,7 +182,7 @@ deliverables:
 		t.Fatalf("NewRouter: %v", err)
 	}
 
-	// Verify tools/list advertises all 7 factory-state tools.
+	// Verify tools/list advertises all 7 factory-state tools and NOT retired list_pending_builds.
 	rec, rpc := doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "p1", "valid-mcp-token", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -202,24 +203,29 @@ deliverables:
 			t.Errorf("factory-state missing tool %q", want)
 		}
 	}
+	if gotTools["list_pending_builds"] {
+		t.Errorf("retired dead stub list_pending_builds must not be registered")
+	}
 
-	// 1. get_goals
+	// 1. get_goals (in-process provider)
 	rec, rpc = doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "p1", "valid-mcp-token", map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-		"params": map[string]any{"name": "get_goals", "arguments": map[string]any{}},
+		"params": map[string]any{"name": "get_goals", "arguments": map[string]any{"status": "active", "limit": 10}},
 	})
 	parsed, _, isErr := decodeToolResult(t, rpc)
-	if rec.Code != http.StatusOK || isErr || len(parsed["goals"].([]any)) != 2 {
+	dataGoals, _ := parsed["data"].(map[string]any)
+	if rec.Code != http.StatusOK || isErr || parsed["source"] != "in_process" || len(dataGoals["goals"].([]any)) != 2 {
 		t.Fatalf("get_goals unexpected: status=%d isErr=%v parsed=%+v", rec.Code, isErr, parsed)
 	}
 
-	// 2. get_plan_status
+	// 2. get_plan_status (in-process provider)
 	rec, rpc = doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "p1", "valid-mcp-token", map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{"name": "get_plan_status", "arguments": map[string]any{"change": "kernel"}},
 	})
 	parsed, _, isErr = decodeToolResult(t, rpc)
-	if rec.Code != http.StatusOK || isErr || len(parsed["deliverables"].([]any)) != 1 {
+	planObj, _ := parsed["plan"].(map[string]any)
+	if rec.Code != http.StatusOK || isErr || parsed["source"] != "in_process" || len(planObj["deliverables"].([]any)) != 1 {
 		t.Fatalf("get_plan_status unexpected: status=%d isErr=%v parsed=%+v", rec.Code, isErr, parsed)
 	}
 
@@ -461,5 +467,32 @@ func TestConfigLoadAndApplyEnv(t *testing.T) {
 	}
 	if cfg.FactoryState.ZotURL != "http://zot.internal:5000" || cfg.FactoryState.HatchetTenant != "t-prod" {
 		t.Errorf("ApplyEnv did not populate unset fields: %+v", cfg.FactoryState)
+	}
+}
+
+func TestFactoryState_RetiredListPendingBuildsAndNonHTTPPlanningStoreRejected(t *testing.T) {
+	auth := newTestAuth()
+
+	// Local directory path is no longer accepted for PlanningStore (YAML parser retired).
+	if _, err := NewFactoryStateServer(FactoryStateConfig{
+		PlanningStore: "/tmp/some-local-specs",
+		Authenticator: auth.authenticator(),
+	}); err == nil {
+		t.Fatal("expected error for non-HTTP planning_store path, got nil")
+	}
+
+	// Calling retired list_pending_builds returns an unknown-tool JSON-RPC error.
+	srv, err := NewFactoryStateServer(FactoryStateConfig{Authenticator: auth.authenticator()})
+	if err != nil {
+		t.Fatalf("NewFactoryStateServer: %v", err)
+	}
+	rec, rpc := doMCPRequest(t, srv, http.MethodPost, "/mcp/ro/factory-state", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      42,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_pending_builds", "arguments": map[string]any{}},
+	})
+	if rec.Code != http.StatusOK || rpc.Error == nil {
+		t.Fatalf("expected JSON-RPC error for retired list_pending_builds, got status=%d err=%+v result=%+v", rec.Code, rpc.Error, rpc.Result)
 	}
 }

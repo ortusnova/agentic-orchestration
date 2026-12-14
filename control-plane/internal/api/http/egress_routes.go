@@ -308,7 +308,7 @@ func (h *egressHandler) handleProjectUsage(w http.ResponseWriter, r *http.Reques
 	if h.checkProject != nil {
 		exists, _, err := h.checkProject(r.Context(), slug)
 		if err != nil {
-			writeDomainError(w, err, h.redactor)
+			writeRedactedDomainError(w, err, h.redactor)
 			return
 		}
 		if !exists {
@@ -338,7 +338,7 @@ func (h *egressHandler) handleProjectOverride(w http.ResponseWriter, r *http.Req
 	if h.checkProject != nil {
 		exists, readOnly, err := h.checkProject(r.Context(), slug)
 		if err != nil {
-			writeDomainError(w, err, h.redactor)
+			writeRedactedDomainError(w, err, h.redactor)
 			return
 		}
 		if !exists {

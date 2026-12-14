@@ -321,3 +321,60 @@ func TestWorkstreamMCPRouteIsOptInAndAuthenticated(t *testing.T) {
 		t.Error("expected error for WorkstreamMCP URL with embedded credentials")
 	}
 }
+
+func TestHatchetGRPCRoutesAreOptInAndMTLSGated(t *testing.T) {
+	s := settings()
+	s.Hatchet = "h2c://127.0.0.1:7077"
+	l := &workers.List{Workers: []workers.Worker{
+		{Name: "worker-a", Fingerprint: fpP1, NotAfter: time.Now(), Flows: workers.Flows},
+		{Name: "worker-b", Fingerprint: fpTaichi, NotAfter: time.Now(), Flows: []string{"control", "egress"}},
+	}}
+	cfg, err := Build(s, l)
+	if err != nil {
+		t.Fatalf("Build with Hatchet: %v", err)
+	}
+	if len(cfg.Routes) != len(workers.Flows)+len(HatchetServicePrefixes) {
+		t.Fatalf("route count = %d, want %d", len(cfg.Routes), len(workers.Flows)+len(HatchetServicePrefixes))
+	}
+	byName := map[string]Route{}
+	for _, r := range cfg.Routes {
+		byName[r.Name] = r
+	}
+	for _, svc := range HatchetServicePrefixes {
+		r, ok := byName[svc.Name]
+		if !ok {
+			t.Fatalf("missing Hatchet route %q", svc.Name)
+		}
+		if r.Prefix != svc.Prefix || r.To != "h2c://127.0.0.1:7077" || r.Timeout != "0s" || r.IdleTimeout != "0s" {
+			t.Errorf("route %s = %+v", svc.Name, r)
+		}
+		if r.SetRequestHeaders[Defaults.IdentityHeader] != IdentityValue || r.SetRequestHeaders[HatchetIdentityHeader] != IdentityValue {
+			t.Errorf("route %s identity headers = %v", svc.Name, r.SetRequestHeaders)
+		}
+		if got := allowed(t, r); !slices.Equal(got, []string{fpP1, fpTaichi}) {
+			t.Errorf("route %s allows %v, want both control workers", svc.Name, got)
+		}
+	}
+
+	// Revoking worker-b removes its fingerprint from every Hatchet route.
+	l.Remove("worker-b")
+	cfgAfter, err := Build(s, l)
+	if err != nil {
+		t.Fatalf("Build after revoke: %v", err)
+	}
+	for _, r := range cfgAfter.Routes {
+		if strings.HasPrefix(r.Name, "hatchet-") {
+			if got := allowed(t, r); !slices.Equal(got, []string{fpP1}) {
+				t.Errorf("after revoke, route %s allows %v, want [%s]", r.Name, got, fpP1)
+			}
+		}
+	}
+
+	for _, badURL := range []string{"ftp://hatchet:7077", "h2c://user:pass@127.0.0.1:7077", "h2c://127.0.0.1:7077/path"} {
+		bad := settings()
+		bad.Hatchet = badURL
+		if _, err := Build(bad, l); err == nil {
+			t.Errorf("expected error for invalid Hatchet URL %q", badURL)
+		}
+	}
+}

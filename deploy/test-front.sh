@@ -104,6 +104,17 @@ fingerprint() { cpctl worker list | awk -v n="$1" '$1 == n { print $4 }'; }
     and (["request-id", "authority", "response-code", "client-certificate", "headers.X-Sortie-Job"] - .access_log_fields == [])' > /dev/null \
     && ok "Pomerium's journal records a refusal with the worker's certificate, the job and the host" \
     || fail "Pomerium's log fields: $(tail -n +2 "$ORTUS_NOVA_HOME/control-plane/pomerium/config.yaml" | jq -c '{authorize_log_fields, access_log_fields}')"
+
+  # Hatchet gRPC upstream over Pomerium downstream_mtls.
+  ORTUS_NOVA_HATCHET_UPSTREAM=h2c://127.0.0.1:7077 front_init || exit 1
+  hatchet_routes=$(tail -n +2 "$ORTUS_NOVA_HOME/control-plane/pomerium/config.yaml" | jq -c '[.routes[] | select(.name | startswith("hatchet-"))]')
+  jq -e --arg p1 "$p1" '
+    length == 5
+    and (map(.prefix) | sort == ["/Dispatcher/", "/EventsService/", "/WorkflowService/", "/v1.AdminService/", "/v1.V1Dispatcher/"])
+    and all(.[]; .to == "h2c://127.0.0.1:7077" and .timeout == "0s" and .idle_timeout == "0s" and .set_request_headers["x-worker-id"] == "${pomerium.client_cert_san_dns}" and .policy[0].allow.or[0].client_certificate.fingerprint == [$p1])
+  ' <<< "$hatchet_routes" > /dev/null \
+    && ok "front_init with ORTUS_NOVA_HATCHET_UPSTREAM renders mTLS-gated Hatchet gRPC routes for listed workers only" \
+    || fail "hatchet routes: $hatchet_routes"
 ) || fail "front_init: could not render Pomerium's configuration"
 
 # The egress gate itself (cp-egress as run-egress-gate.sh runs it), with a

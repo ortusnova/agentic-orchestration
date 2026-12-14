@@ -96,6 +96,16 @@ case $cmd in
     # The environment's control URL (design D5, check 2), which the host's
     # deploy compares with its environment file.
     copy <(printf '%s\n' "$ORTUS_NOVA_ENV_CONTROL_URL") control-plane-url 644
+    # When a Hatchet tenant bearer token or dedicated mTLS Hatchet URL is
+    # staged on the control host, distribute them beside the worker mTLS cert
+    # so worker-daemon connects to Hatchet over Pomerium downstream_mtls.
+    hatchet_tok=${ORTUS_NOVA_HATCHET_TOKEN_FILE:-$ORTUS_NOVA_HOME/hatchet-token}
+    if [[ -s $hatchet_tok ]]; then
+      copy "$hatchet_tok" hatchet-token 600
+    fi
+    if [[ -n ${ORTUS_NOVA_HATCHET_URL:-} ]]; then
+      copy <(printf '%s\n' "$ORTUS_NOVA_HATCHET_URL") hatchet-url 644
+    fi
     rm -f "$dir/worker.key"
     apply
     echo "worker $name: $host holds its certificate (~/$ORTUS_NOVA_WORKER_HOST_CONFIG); the next deploy/deploy.sh $ENV_NAME dials $ORTUS_NOVA_ENV_CONTROL_URL from it"

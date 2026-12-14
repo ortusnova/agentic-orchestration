@@ -9,10 +9,9 @@
   import ValidationPanel from "./ValidationPanel.svelte";
 
   let {
-    doc, view, onselect, onopen, onback, ontogglecross, actions, notice, projectName = "", tabs = [], onunmark,
+    doc, view, onselect, onopen, onback, ontogglecross, actions, notice, projectName = "", tabs = [],
   }: {
     doc: MergedGraph;
-    /** The project's name, shown in the breadcrumb under "Projects". */
     projectName?: string;
     view: ViewState;
     onselect: (key: string | null) => void;
@@ -20,12 +19,8 @@
     onback: () => void;
     ontogglecross: (show: boolean) => void;
     actions?: Snippet;
-    /** A band under the strip for facts about the project as a whole. */
     notice?: Snippet;
-    /** The project's pages, for the top bar. */
     tabs?: Tab[];
-    /** Stop marking the milestone's changes. */
-    onunmark?: () => void;
   } = $props();
 
   const g = GEOMETRY;
@@ -41,10 +36,7 @@
       showExternal: !!epic && view.showCross,
     }),
   );
-  const milestone = $derived(view.mark ? doc.home?.milestones?.find((m) => m.id === view.mark) : undefined);
-  const marked = $derived(new Set(!epic && milestone ? milestone.changes : []));
   const selected = $derived(view.selected && layout.pos.has(view.selected) ? view.selected : null);
-  // A selected card out of sight, as after a deep link from the home, scrolls into view.
   let canvas: HTMLElement | undefined = $state();
   $effect(() => {
     const key = selected;
@@ -64,8 +56,8 @@
     nospec: nodes.filter((n) => n.has_spec === false).length,
     drafts: nodes.filter((n) => n.status === "draft").length,
   });
-  const dispatched = $derived(doc.sortie.dispatched !== false);
-  const liveText = $derived(!doc.sortie.reachable ? "Sortie unreachable" : dispatched ? `Sortie · ${agents} running` : "Sortie · agents not dispatched");
+  const hatchetDown = $derived(doc.fleet?.hatchet?.reachable === false);
+  const liveText = $derived(hatchetDown ? "Hatchet unreachable" : `Hatchet · ${agents} running`);
   const crumbs: Crumb[] = $derived([
     { label: "Projects", href: "#/" },
     ...(epic ? [{ label: projectName || "Epics", onclick: onback }, { label: epic.title }] : [{ label: projectName || "Epics" }]),
@@ -102,8 +94,7 @@
 <svelte:window {onkeydown} />
 
 <TopBar {crumbs} {tabs}>
-  <span class="live" class:down={!doc.sortie.reachable} class:idle={doc.sortie.reachable && !dispatched}
-    title={doc.sortie.reachable && !dispatched ? `${liveText}: Sortie plans and syncs this project but runs agents only for its configured project` : liveText}>
+  <span class="live" class:down={hatchetDown} title={doc.fleet?.hatchet?.error ?? liveText}>
     <span class="pulse" aria-hidden="true"></span>
     <span class="live-text">{liveText}</span>
   </span>
@@ -137,19 +128,13 @@
 </div>
 
 {#if notice}{@render notice()}{/if}
-{#if milestone && !epic}
-  <div class="mark-band" role="status" data-mark={milestone.id}>
-    <span><b>{milestone.title}</b> · its {marked.size} {marked.size === 1 ? "change is" : "changes are"} marked</span>
-    {#if onunmark}<button type="button" class="unmark" onclick={onunmark}>Clear</button>{/if}
-  </div>
-{/if}
 <ValidationPanel errors={doc.validation.errors} has={(k) => model.byKey.has(k)} onselect={selectStub} />
 
 <section class="canvas" bind:this={canvas} aria-label="Dependency graph" data-level={view.epic ?? "project"}>
   {#if nodes.length === 0}
     <div class="empty">
       <b>{epic ? "No stories yet" : "No plan yet"}</b>
-      {epic ? "This change has no deliverables. Ask the planning agent to break it down." : "Start a planning session and ask the agent to write the plan."}
+      {epic ? "This change has no deliverables yet." : "Add OpenSpec changes to the spec store to render the dependency graph."}
     </div>
   {:else}
     <div class="score" class:focused={!!selected} style:width="{layout.width}px" style:height="{layout.height}px">
@@ -228,7 +213,6 @@
           y={p.y}
           selected={selected === n.plan_key}
           near={near.has(n.plan_key)}
-          marked={marked.has(n.plan_key) ? milestone?.short : undefined}
           onselect={(k) => onselect(selected === k ? null : k)}
           {onopen}
         />
@@ -249,9 +233,7 @@
 <style>
   .live { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #d1d1d6; white-space: nowrap; }
   .live.down { color: var(--ink-mute); }
-  .live.down .pulse, .live.idle .pulse { background: var(--ink-mute); box-shadow: none; }
-  .live.idle { color: var(--ink-mute); }
-  /* Under a narrow graph pane the status keeps its dot; the words move to the tooltip. */
+  .live.down .pulse { background: var(--ink-mute); box-shadow: none; }
   @container (max-width: 600px) { .live-text { display: none; } }
   .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); box-shadow: var(--shadow-pulse); }
 
@@ -298,10 +280,6 @@
   .ext.done { border-color: var(--done); }
   .open-tab { position: absolute; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 0 0 var(--r-card) var(--r-card); background: var(--ink); color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; }
   .open-tab:hover { background: #000; }
-  .mark-band { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px var(--s-gutter); border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--mute); }
-  .mark-band b { color: var(--ink); font-weight: 600; }
-  .unmark { padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--r-tag); font-size: 12px; font-weight: 600; }
-  .unmark:hover { background: var(--strip); }
   .empty { position: absolute; left: 40px; top: 120px; max-width: 40ch; color: var(--mute); }
   .empty b { display: block; margin-bottom: 4px; font: italic 400 20px var(--font-serif); color: var(--ink); }
 </style>

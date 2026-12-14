@@ -603,15 +603,16 @@ func startK8sSandboxWorker(t *testing.T, cpURL string, cluster *fakeK8sCluster, 
 		ns = "sandboxes"
 	}
 	doc := map[string]any{
-		"worker_id":      opt.workerID,
-		"backend":        config.BackendK8sSandbox,
-		"control_plane":  map[string]any{"url": cpURL},
-		"run_slots":      1,
-		"reserve":        map[string]any{"mem_gib": 4},
-		"floor":          map[string]any{"disk_gib": 10},
-		"state_dir":      state,
-		"log_level":      "debug",
-		"usage_commands": map[string][]string{"*": {self, "fake-usage"}},
+		"worker_id":             opt.workerID,
+		"backend":               config.BackendK8sSandbox,
+		"control_plane":         map[string]any{"url": cpURL},
+		"run_slots":             1,
+		"reserve":               map[string]any{"mem_gib": 4},
+		"floor":                 map[string]any{"disk_gib": 10},
+		"state_dir":             state,
+		"log_level":             "debug",
+		"usage_commands":        map[string][]string{"*": {self, "fake-usage"}},
+		"enable_sortie_polling": true,
 	}
 	if opt.deployEnv != "" {
 		doc["deploy_env"] = opt.deployEnv
@@ -707,16 +708,17 @@ func startSmolvmWorkerOnCP(t *testing.T, cpURL, workerID, deployEnv string, host
 	}
 	nestedTrue := true
 	doc := map[string]any{
-		"worker_id":      workerID,
-		"deploy_env":     deployEnv,
-		"control_plane":  map[string]any{"url": cpURL},
-		"run_slots":      2,
-		"reserve":        map[string]any{"mem_gib": 8},
-		"floor":          map[string]any{"disk_gib": 10},
-		"state_dir":      state,
-		"log_level":      "debug",
-		"smolvm":         map[string]any{"packs": map[string]string{testImage: "/packs/agent.smolmachine"}, "nested": nestedTrue},
-		"usage_commands": map[string][]string{"*": {self, "fake-usage"}},
+		"worker_id":             workerID,
+		"deploy_env":            deployEnv,
+		"control_plane":         map[string]any{"url": cpURL},
+		"run_slots":             2,
+		"reserve":               map[string]any{"mem_gib": 8},
+		"floor":                 map[string]any{"disk_gib": 10},
+		"state_dir":             state,
+		"log_level":             "debug",
+		"smolvm":                map[string]any{"packs": map[string]string{testImage: "/packs/agent.smolmachine"}, "nested": nestedTrue},
+		"usage_commands":        map[string][]string{"*": {self, "fake-usage"}},
+		"enable_sortie_polling": true,
 	}
 	raw, _ := json.Marshal(doc)
 	cfg, err := config.Parse(raw)

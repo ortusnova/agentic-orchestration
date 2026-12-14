@@ -1,10 +1,9 @@
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import NewProject from "../src/components/NewProject.svelte";
 import ProjectsPage from "../src/components/ProjectsPage.svelte";
 import { ApiError } from "../src/lib/api";
-import { formatRoute, parseRoute, suggestKey, suggestSlug } from "../src/lib/router";
-import type { ProjectSummary } from "../src/lib/types";
+import { formatRoute, parseRoute } from "../src/lib/router";
+import type { ProjectSummary, SyncStatus } from "../src/lib/types";
 import Harness from "./GraphHarness.svelte";
 import { planDoc } from "./fixtures";
 
@@ -19,147 +18,118 @@ const settle = async () => { for (let i = 0; i < 5; i++) { await tick(); await P
 const $ = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
 const $$ = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
 const text = (sel: string) => $(sel)?.textContent?.replace(/\s+/g, " ").trim() ?? "";
-const type = (el: HTMLInputElement, value: string) => { el.value = value; el.dispatchEvent(new Event("input", { bubbles: true })); flushSync(); };
 
 function summary(slug: string, extra: Partial<ProjectSummary> = {}): ProjectSummary {
   return {
-    id: 1, slug, name: `Project ${slug}`, huly_project: slug.slice(0, 3).toUpperCase(), store_path: `/home/x/projects/${slug}`,
-    created_at: 0, valid: true, errors: 0, epics: 2, stories: 5, session_active: false,
-    sortie: { reachable: true, dispatched: false }, ...extra,
+    slug,
+    name: `Project ${slug}`,
+    store_path: `/srv/specs/${slug}`,
+    valid: true,
+    errors: 0,
+    epics: 2,
+    stories: 5,
+    active_runs: 0,
+    ...extra,
   };
 }
 
 describe("router", () => {
-  it("round-trips every place", () => {
-    for (const hash of ["#/", "#/new", "#/p/billing", "#/p/billing/graph", "#/p/billing/graph?epic=billing&sel=billing%2Ftax&cross=0",
-      "#/p/billing/graph?mark=m1"]) {
+  it("round-trips active routes and drops removed #/new route", () => {
+    for (const hash of [
+      "#/",
+      "#/p/billing",
+      "#/p/billing/graph",
+      "#/p/billing/workers",
+      "#/p/billing/graph?epic=billing&sel=billing%2Ftax&cross=0",
+    ]) {
       expect(formatRoute(parseRoute(hash))).toBe(hash);
     }
     expect(parseRoute("")).toEqual({ name: "projects" });
+    expect(parseRoute("#/new")).toEqual({ name: "projects" });
     expect(parseRoute("#/nonsense/here")).toEqual({ name: "projects" });
-    expect(parseRoute("#/p/billing/graph?epic=billing")).toMatchObject({ slug: "billing", page: "graph", view: { epic: "billing", selected: null, showCross: true } });
+    expect(parseRoute("#/p/billing/graph?epic=billing")).toMatchObject({
+      slug: "billing",
+      page: "graph",
+      view: { epic: "billing", selected: null, showCross: true },
+    });
   });
 
-  it("opens a project on its home, and keeps the graph one link away", () => {
+  it("opens a project on its home and keeps the graph one link away", () => {
     expect(parseRoute("#/p/billing")).toMatchObject({ name: "project", page: "home" });
     expect(parseRoute("#/p/billing/graph")).toMatchObject({ name: "project", page: "graph" });
-    // A link from before the home existed still lands in the graph, where it pointed.
-    expect(parseRoute("#/p/billing?epic=billing&sel=billing%2Ftax")).toMatchObject({ page: "graph", view: { epic: "billing", selected: "billing/tax" } });
+    expect(parseRoute("#/p/billing?epic=billing&sel=billing%2Ftax")).toMatchObject({
+      page: "graph",
+      view: { epic: "billing", selected: "billing/tax" },
+    });
     expect(formatRoute(parseRoute("#/p/billing?epic=billing"))).toBe("#/p/billing/graph?epic=billing");
-  });
-
-  it("suggests a slug and a Huly key from a name", () => {
-    expect(suggestSlug("Billing v2!")).toBe("billing-v2");
-    expect(suggestKey("Billing")).toBe("BILL");
-    expect(suggestKey("Customer onboarding flow")).toBe("COF");
-    expect(suggestKey("2024 roadmap")).toBe("R");
-    expect(suggestKey("")).toBe("");
   });
 });
 
-describe("projects page", () => {
-  function render(projects: ProjectSummary[], overrides: Record<string, unknown> = {}) {
+describe("declarative read-only projects page", () => {
+  function render(projects: ProjectSummary[], retryImpl?: (slug: string) => Promise<SyncStatus>) {
     const client = {
       projects: vi.fn(async () => ({ projects })),
-      renameProject: vi.fn(async (slug: string, name: string) => ({ project: { ...projects.find((p) => p.slug === slug)!, name } })),
-      deleteProject: vi.fn(async (slug: string) => ({ deleted: slug, store_path: `/home/x/projects/${slug}`, huly_project: "BIL" })),
-      ...overrides,
+      retrySync: vi.fn(retryImpl ?? (async () => ({
+        state: "synced" as const,
+        synced_at: 1700000000,
+        failed_at: null,
+        reason: null,
+        result: null,
+        retry_at: null,
+        runs: 1,
+      }))),
     };
     app = mount(ProjectsPage, { target: document.body, props: { client } });
     return client;
   }
 
-  it("lists each project with its facts and links to it", async () => {
-    render([summary("billing", { session_active: true, sortie: { reachable: true, dispatched: true } }), summary("ops", { valid: false, errors: 3 })]);
+  it("lists declarative projects without Huly keys or create/rename/delete CRUD", async () => {
+    render([
+      summary("billing", { active_runs: 2 }),
+      summary("ops", { valid: false, errors: 3, sync: { state: "failed", synced_at: null, failed_at: 1700000000, reason: { code: "git", message: "fetch timed out" }, result: null, retry_at: null, runs: 1 } }),
+    ]);
     await settle();
     expect($$(".row .name").map((a) => a.getAttribute("href"))).toEqual(["#/p/billing", "#/p/ops"]);
-    expect(text(".strip")).toBe("2 projects · 1 planning session open");
+    expect(text(".strip")).toContain("2 projects · 2 active Hatchet runs");
+    expect(document.body.textContent).not.toContain("New project");
+    expect(document.body.textContent).not.toContain("Rename");
+    expect(document.body.textContent).not.toContain("Remove");
+    expect(document.body.textContent).not.toContain("Huly");
+    expect(document.body.textContent).not.toContain("Sortie");
+
     const [billing, ops] = $$(".row");
-    expect(billing.textContent).toContain("Planning session open");
-    expect(billing.textContent).toContain("Agents dispatched");
+    expect(billing.textContent).toContain("2 active Hatchet runs");
     expect(ops.textContent).toContain("3 problems");
-    expect(ops.textContent).toContain("Agents not dispatched");
-    expect(text(".crumbs [aria-current=page]")).toBe("Projects");
-    expect($(".crumbs button")).toBeNull();
+    expect(ops.textContent).toContain("Sync failed: fetch timed out");
   });
 
-  it("shows how to start when there are no projects", async () => {
+  it("shows empty guidance when no declarative spec stores are configured", async () => {
     render([]);
     await settle();
-    expect(text(".empty h1")).toBe("No projects yet");
-    expect($(".empty a")?.getAttribute("href")).toBe("#/new");
+    expect(text(".empty h1")).toBe("No projects configured");
+    expect($("a[href='#/new']")).toBeNull();
   });
 
-  it("renames in place", async () => {
-    const client = render([summary("billing")]);
-    await settle();
-    $<HTMLButtonElement>(".actions .small")!.click();
-    await settle();
-    const input = $<HTMLInputElement>("#rename-billing")!;
-    type(input, "Billing 2");
-    $<HTMLFormElement>(".rename")!.requestSubmit();
-    await settle();
-    expect(client.renameProject).toHaveBeenCalledWith("billing", "Billing 2");
-    expect(text(".row .name")).toBe("Billing 2");
-  });
-
-  it("removes only after a confirmation that says what is kept", async () => {
-    const client = render([summary("billing", { session_active: true })]);
-    await settle();
-    $$(".actions .small")[1].click();
-    await settle();
-    expect(text(".confirm")).toContain("Its planning session ends.");
-    expect(text(".confirm")).toContain("/home/x/projects/billing");
-    expect(client.deleteProject).not.toHaveBeenCalled();
-    $<HTMLButtonElement>(".confirm .danger")!.click();
-    await settle();
-    expect(client.deleteProject).toHaveBeenCalledWith("billing");
-    expect($$(".row")).toHaveLength(0);
-    expect(text(".notice")).toContain("still at /home/x/projects/billing");
-  });
-});
-
-describe("new project form", () => {
-  it("fills slug and key from the name until the person edits them", async () => {
-    const createProject = vi.fn(async (body: { name: string; slug: string; huly_project: string }) => ({
-      project: summary(body.slug), tracker: { key: body.huly_project, name: body.name, url: null, exists: true, created: true, ready: true, dispatched: false, problems: [] },
-    }));
-    const oncreated = vi.fn();
-    app = mount(NewProject, { target: document.body, props: { client: { createProject }, oncreated } });
-    flushSync();
-    type($<HTMLInputElement>("#np-name")!, "Customer Onboarding");
-    expect($<HTMLInputElement>("#np-slug")!.value).toBe("customer-onboarding");
-    expect($<HTMLInputElement>("#np-key")!.value).toBe("CO");
-
-    type($<HTMLInputElement>("#np-key")!, "onb");
-    expect($<HTMLInputElement>("#np-key")!.value).toBe("ONB");
-    type($<HTMLInputElement>("#np-name")!, "Customer Onboarding v2");
-    expect($<HTMLInputElement>("#np-key")!.value).toBe("ONB");
-    expect($<HTMLInputElement>("#np-slug")!.value).toBe("customer-onboarding-v2");
-
-    $<HTMLFormElement>("form")!.requestSubmit();
-    await settle();
-    expect(createProject).toHaveBeenCalledWith({ name: "Customer Onboarding v2", slug: "customer-onboarding-v2", huly_project: "ONB" });
-    expect(oncreated).toHaveBeenCalledOnce();
-  });
-
-  it("puts a refusal next to the field it names", async () => {
-    const createProject = vi.fn(async () => {
-      throw new ApiError(409, "slug_taken", "a project already uses the slug billing", { error: { code: "slug_taken", message: "a project already uses the slug billing", field: "slug" } });
+  it("triggers POST /api/projects/{slug}/sync/retry per project and surfaces errors", async () => {
+    const client = render([summary("billing"), summary("broken")], async (slug) => {
+      if (slug === "broken") throw new ApiError(503, "sync_failed", "upstream unavailable");
+      return { state: "synced", synced_at: 1700000010, failed_at: null, reason: null, result: null, retry_at: null, runs: 2 };
     });
-    app = mount(NewProject, { target: document.body, props: { client: { createProject }, oncreated: vi.fn() } });
-    flushSync();
-    type($<HTMLInputElement>("#np-name")!, "Billing");
-    $<HTMLFormElement>("form")!.requestSubmit();
     await settle();
-    expect(text("#np-slug-err")).toBe("a project already uses the slug billing");
-    expect($("#np-slug")!.getAttribute("aria-invalid")).toBe("true");
-    expect($(".form-err")).toBeNull();
+
+    $<HTMLButtonElement>("[data-project='billing'] [data-act='retry-sync']")!.click();
+    await settle();
+    expect(client.retrySync).toHaveBeenCalledWith("billing");
+    expect(text("[data-project='billing'] [role='status']")).toBe("Synced");
+
+    $<HTMLButtonElement>("[data-project='broken'] [data-act='retry-sync']")!.click();
+    await settle();
+    expect(text("[data-project='broken'] [role='alert']")).toBe("upstream unavailable");
   });
 });
 
 describe("graph breadcrumb", () => {
-  it("names the project as the current level and links back to the projects", () => {
+  it("names the project as the current level and links back to projects", () => {
     app = mount(Harness, { target: document.body, props: { initial: planDoc() } });
     flushSync();
     expect($(".crumbs a.up")?.getAttribute("href")).toBe("#/");
