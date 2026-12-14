@@ -396,11 +396,15 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 		return fmt.Errorf("hatchet: worker deploy_env mismatch (%q vs %q)", labels.DeployEnv, cfg.DeployEnv)
 	}
 	protoLabels := protoLabelsOf(labels)
+	durableSlots := max(w.slots*4, 16)
 	req := &dispatcher.WorkerRegisterRequest{
 		WorkerName: cfg.WorkerID,
 		Actions:    w.Actions(),
-		SlotConfig: map[string]int32{"default": int32(w.slots)}, // #nosec G115 -- a host's run slots fit an int32
-		Labels:     protoLabels,
+		SlotConfig: map[string]int32{
+			"default": int32(w.slots),      // #nosec G115 -- a host's run slots fit an int32
+			"durable": int32(durableSlots), // #nosec G115 -- Hatchet v1 durable tasks (verify_gate, HITL waits) require explicit durable slots
+		},
+		Labels: protoLabels,
 		RuntimeInfo: &dispatcher.RuntimeInfo{
 			Language: dispatcher.SDKS_GO.Enum(),
 			Os:       &labels.OS,
