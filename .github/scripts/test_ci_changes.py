@@ -173,7 +173,7 @@ class TestCIChanges(unittest.TestCase):
                 return {
                     "jobs": [
                         {
-                            "name": "Control plane (images, compose project, live scenarios)",
+                            "name": "Control plane (lean images, pins, live integration)",
                             "status": "completed",
                             "conclusion": "success",
                         },

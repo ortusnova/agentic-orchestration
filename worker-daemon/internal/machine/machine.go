@@ -10,6 +10,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // Guest paths every backend provides.
@@ -318,7 +320,7 @@ const (
 	// LabelJob is on every machine the daemon creates for a job.
 	LabelJob = "worker-daemon.job"
 	// LabelWorker names the worker whose daemon created the machine.
-	LabelWorker = "worker-daemon.worker"
+	LabelWorker = protocol.LabelWorker
 	// LabelSortieManaged is on every machine a Sortie's smolvm
 	// environment creates on its own host.
 	LabelSortieManaged = "sortie.managed"

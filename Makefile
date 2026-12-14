@@ -21,7 +21,7 @@ lint: licenses no-placeholder specs ## Lint every component, check the license c
 check-forge-rules: ## Report, for each repository a forge_ceiling grants write on, whether GitHub's rules bound its default branch (recommended, not required); fail only on a ruleset the App bypasses (deploy, GitHub API, read only)
 	@$(MAKE) -s -C deploy check-forge-rules
 
-check-latest: ## Fail when a Go component's dependency, or the control plane's Pomerium or nono, is behind its latest stable release (network)
+check-latest: ## Fail when a Go component's dependency or nono is behind its latest stable release (network)
 	@set -e; for m in $(GO_MODULES) control-plane deploy; do echo "== $$m: check-latest"; $(MAKE) -s -C $$m check-latest; done
 
 # smolvm rejects every request that carries its credential-placeholder prefix,
@@ -50,5 +50,5 @@ specs: ## Validate the OpenSpec store in SPEC_STORE (Go pkg/openspec openspec-pl
 	  echo "specs: neither planning schema ($(SPEC_STORE)/openspec/schemas/planning/plan.schema.json) nor openspec CLI found" >&2; exit 1; \
 	fi
 
-dist: ## Build the release artifacts: Go archives (acp-broker, smol-builder, worker-daemon, ao, ao-control) and the workbench wheel
-	@set -e; for m in $(GO_MODULES) control-plane; do $(MAKE) -s -C $$m dist; done; $(MAKE) -s -C workbench wheel
+dist: ## Build the release artifacts: Go archives (acp-broker, smol-builder, worker-daemon, ao, ao-control)
+	@set -e; for m in $(GO_MODULES) control-plane; do $(MAKE) -s -C $$m dist; done

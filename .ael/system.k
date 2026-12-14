@@ -63,7 +63,7 @@ ael.Component("forge_and_specs") {
 
 ael.Interface("control_api") {
     title = "Control-Plane HTTP, MCP & SSE API"
-    statement = "Single authenticated API surface for workstream dispatch, interactive sessions, alert intake, read-only MCPs (romcp), and runtime state."
+    statement = "Single authenticated API surface for workstream dispatch, interactive sessions, alert intake, read-only MCPs (romcp), embedded Svelte UI, and runtime state."
     mechanism = "api"
 }
 
@@ -104,12 +104,15 @@ ael.Interface("org_context_mcp") {
 
 ext.Deployable("ao_control") {
     title = "AO Control Plane (Go)"
-    statement = "Target lean modular-monolith Go control plane uniting RBAC API, work/approval ledger, romcp, ACP gateway, workclass policy, and egress metering, with optional --role=all|control|egress|acp isolation."
+    statement = "Single lean modular-monolith Go control plane uniting RBAC API, work/approval ledger, romcp, ACP gateway, workclass policy, embedded Svelte UI, and egress metering, with optional --role=all|control|egress|acp isolation."
     placement = "control_plane"
     binary = "ao-control"
     roles = ["all", "control", "egress", "acp"]
     runtime = "go_single_binary"
-    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    preserves = [
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("worker_capability_admission"),
+    ]
     implements = [
         ref.interface("control_api"),
         ref.interface("egress_proxy"),
@@ -117,6 +120,7 @@ ext.Deployable("ao_control") {
     ]
     uses = [
         ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass admission, budget, and protected_paths policies fail-closed." }
+        ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals, enforce RBAC roles (operator/planner/approver), and support optional MFA step-up." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger and manage durable Hatchet workflows." }
         ael.Use(ref.component("cnpg")) { purpose = "Persist authoritative workstreams, stories, RBAC approval audit logs, sessions, and deliveries." }
@@ -133,9 +137,6 @@ ext.Deployable("ao_control") {
         }
         ael.Forbid(ref.component("smol_builder")) {
             reason = "Control plane never imports build-time smol-builder packages."
-        }
-        ael.Forbid(ref.component("workbench")) {
-            reason = "Go control plane never depends on transitional Python workbench."
         }
     ]
 }
@@ -210,7 +211,6 @@ ext.Library("openspec") {
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "pkg/openspec is a pure leaf library and never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/openspec is a pure leaf library and never imports worker-daemon packages." }
-        ael.Forbid(ref.component("workbench")) { reason = "pkg/openspec never depends on transitional Python workbench." }
         ael.Forbid(ref.component("org_context")) { reason = "pkg/openspec has zero coupling to optional org-context." }
         ael.Forbid(ref.component("hatchet")) { reason = "pkg/openspec is pure spec/DAG parsing logic with no orchestrator coupling." }
     ]
@@ -224,54 +224,8 @@ ext.Library("workclass_policy") {
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "Policy library is a pure leaf module and never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "Policy library is a pure leaf module and never imports worker-daemon packages." }
-        ael.Forbid(ref.component("workbench")) { reason = "Policy library has zero coupling to transitional Python workbench." }
         ael.Forbid(ref.component("org_context")) { reason = "Policy library has zero coupling to optional org-context." }
         ael.Forbid(ref.component("hatchet")) { reason = "Policy library is pure policy logic with no orchestrator coupling." }
-    ]
-}
-
-ext.Library("planlib") {
-    title = "OpenSpec Spec & DAG Parser (Slimming to Go pkg/openspec)"
-    statement = "OpenSpec YAML and markdown spec/DAG parser and validator; slimming to a small pure-Go pkg/openspec importer in Step A while retiring SSH-signed Git decision walking and duplicate forge scraping in favor of ao-control RBAC and CNPG Postgres."
-    runtime = "python_package_slimming_to_go"
-    uses = [
-        ael.Use(ref.component("forge_and_specs")) { purpose = "Parse and validate optional Git-versioned OpenSpec proposals, designs, and story DAGs." }
-    ]
-    forbids = [
-        ael.Forbid(ref.component("workbench")) {
-            reason = "planlib is a standalone library and must never import workbench."
-        }
-        ael.Forbid(ref.component("org_context")) {
-            reason = "planlib has zero coupling to optional org-context."
-        }
-        ael.Forbid(ref.component("hatchet")) {
-            reason = "planlib is pure spec/DAG parsing logic with no orchestrator coupling."
-        }
-    ]
-}
-
-ext.Deployable("workbench") {
-    title = "Workbench UI (Transitional / Frozen)"
-    statement = "Transitional Python/Svelte operator UI and thin client; frozen from absorbing new control-plane APIs or policy evaluators until embedded into Go ao-control."
-    placement = "transitional"
-    binary = "workbench"
-    runtime = "python_fastapi_and_svelte"
-    preserves = [
-        ref.invariant("worker_capability_admission"),
-        ref.invariant("rbac_approvals_authoritative"),
-    ]
-    uses = [
-        ael.Use(ref.component("idp")) { purpose = "Enforce operator/planner/approver RBAC via OIDC or forward-auth headers until retired into Go ao-control." }
-        ael.Use(ref.component("planlib")) { purpose = "Render OpenSpec graphs and validations." }
-        ael.Use(ref.component("ao_control")) { via = [ref.interface("control_api")], purpose = "Consume control-plane endpoints while backend APIs migrate into Go ao-control." }
-    ]
-    forbids = [
-        ael.Forbid(ref.component("org_context")) {
-            reason = "workbench never imports optional org-context directly."
-        }
-        ael.Forbid(ref.component("nono")) {
-            reason = "workbench never touches credential proxies directly."
-        }
     ]
 }
 
@@ -287,15 +241,13 @@ ext.Deployable("org_context") {
         ael.Use(ref.component("ao_control")) { via = [ref.interface("egress_proxy")], purpose = "Call embedding model alias through egress metering." }
     ]
     forbids = [
-        ael.Forbid(ref.component("workbench")) { reason = "org-context has zero coupling to workbench." }
-        ael.Forbid(ref.component("planlib")) { reason = "org-context has zero coupling to planlib." }
         ael.Forbid(ref.component("hatchet")) { reason = "org-context is stateless retrieval/indexing with no orchestrator coupling." }
     ]
 }
 
 ext.Deployable("repo_tooling") {
-    title = "Deploy Kit, Live Proofs & Repo Scripts"
-    statement = "Deployment helpers, live-proof harnesses, dev scripts, and CI automation supporting the repository."
+    title = "Deploy Kit, Pack Builders & Repo Scripts"
+    statement = "Deployment helpers, smolvm pack builders, dev scripts, and CI automation supporting the repository."
     placement = "build_tool"
     runtime = "cli_scripts"
 }
@@ -308,7 +260,7 @@ ael.Constraint("deployment_agnostic_platform") {
     title = "Deployment-Agnostic Redistributable Platform"
     statement = "agentic-orchestration contains zero deployment-specific hostnames, personal domains, or fixed machine inventories; every installation supplies its own worker inventory and config."
     category = "policy"
-    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workclass_policy"), ref.component("openspec"), ref.component("workbench"), ref.component("planlib")]
+    scope = [ref.component("ao_control"), ref.component("worker_daemon"), ref.component("workclass_policy"), ref.component("openspec")]
 }
 
 ael.Invariant("workclass_fail_closed") {
@@ -329,21 +281,21 @@ ael.Invariant("worker_capability_admission") {
     title = "Capability-Gated Workload Admission"
     statement = "Workers advertise orthogonal capabilities, packs, baselines, and PSI headroom; nested vs lightweight routing matches strictly on declared capabilities."
     category = "safety"
-    scope = [ref.component("worker_daemon"), ref.component("workbench")]
+    scope = [ref.component("worker_daemon"), ref.component("ao_control")]
 }
 
 ael.Invariant("rbac_approvals_authoritative") {
     title = "Authenticated RBAC Approvals & Append-Only Audit Are Authoritative"
     statement = "Only authenticated human principals holding the approver role via IdP/control-plane RBAC may approve stories, workstreams, or HITL gates, recorded in an append-only Postgres audit log; workers and sandboxes hold zero DB access and never hold approver tokens, while code, .ael/, policy, and prod pins remain protected by forge branch rulesets and CODEOWNERS."
     category = "security"
-    scope = [ref.component("ao_control"), ref.component("workbench")]
+    scope = [ref.component("ao_control")]
 }
 
 # ============================================================================
 # Core States & End-to-End Flows
 # ============================================================================
 
-ael.State(ref.component("planlib"), "plan_spec") {
+ael.State(ref.component("openspec"), "plan_spec") {
     title = "Optional Git-Versioned OpenSpec Specs & Breakdowns"
     statement = "Declarative OpenSpec proposals, designs, and story breakdowns stored in Git and optionally imported into ao-control's Postgres ledger."
     form = "store"
@@ -414,8 +366,8 @@ ael.Decision("lean_modular_monolith_control_plane") {
 ael.Decision("rbac_and_postgres_approval_custody") {
     title = "Split Concerns: IdP RBAC + Postgres Approval Ledger, Git for Code/Specs/CODEOWNERS"
     statement = "User identity, RBAC roles (operator/planner/approver), work/story tracking, and auditable approvals live in ao-control backed by the IdP (OIDC/forward-auth/WebAuthn) and CNPG PostgreSQL; Git holds code, architecture (.ael/), policy (pkg/workclass), prod release pins, and optional OpenSpec design docs protected natively by forge branch rulesets and CODEOWNERS."
-    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping (planlib/forge.py) originally built as a pre-RBAC Sortie workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
-    governs = [ref.component("ao_control"), ref.component("planlib"), ref.component("worker_daemon")]
+    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping originally built as a pre-RBAC Sortie workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
+    governs = [ref.component("ao_control"), ref.component("openspec"), ref.component("worker_daemon")]
     rejected_alternatives = {
         git_ssh_walk_as_rbac = "Using SSH-signed Git commits (openspec/decisions/*.yaml, keys.yaml, PLANLIB_ROOT_KEY) as a stand-in for user RBAC duplicates IdP auth, requires custom git-log/ssh-keygen crypto in control plane and workers, and does not cover non-OpenSpec workflows (ops-repair, interactive sessions, remote MCP tasks)."
         unprotected_git_boundaries = "Storing runtime approvals in Postgres must never weaken code, architecture, or prod-deploy custody; .ael/, pkg/workclass/, and prod Flux pins remain enforced by Git forge branch protection and CODEOWNERS."
@@ -423,8 +375,8 @@ ael.Decision("rbac_and_postgres_approval_custody") {
 }
 
 ael.Decision("single_orchestrator_hatchet") {
-    title = "Hatchet as Single Durable Orchestrator (Retire Sortie)"
-    statement = "All autonomous engineering stories, stewards, interactive leases, and warm-vm CI run through Hatchet; Sortie is frozen and retired once Gate 3 cutover completes."
+    title = "Hatchet as Single Durable Orchestrator (Sortie Retired)"
+    statement = "All autonomous engineering stories, stewards, interactive leases, and warm-vm CI run through Hatchet; Sortie has been retired."
     rationale = "Running Sortie and Hatchet side-by-side splits scheduling, resource accounting, and session lifecycle across two orchestrators."
     governs = [ref.component("hatchet"), ref.component("worker_daemon"), ref.component("ao_control")]
     rejected_alternatives = {
@@ -438,19 +390,19 @@ ael.Decision("single_worker_binary") {
     rationale = "Separate runner daemons cause split-brain resource accounting, unadvertised pack faults, and host-pinned bottlenecks."
     governs = [ref.component("worker_daemon")]
     rejected_alternatives = {
-        separate_steward_worker_binary = "cmd/steward-worker was split out solely to dodge an overnight merge conflict and must fold back into worker-daemon."
+        separate_steward_worker_binary = "cmd/steward-worker was split out solely to dodge an overnight merge conflict and was folded back into worker-daemon."
         self_hosted_gha_runners = "Standalone self-hosted CI runners bypass worker-daemon PSI/headroom gating and serialize CI outside the worker inventory."
         hardcoded_host_pinning = "Routing jobs to hardcoded hostnames breaks portability across arbitrary user deployments and leaves other capable inventory workers idle."
     }
 }
 
 ael.Decision("pure_go_core_libraries") {
-    title = "Pure-Go Core Libraries (workclass_policy, slim openspec) & Frozen Python Workbench"
-    statement = "workclass_policy and a slim pure-Go openspec spec/DAG parser (retiring legacy 4.2k LOC planlib's SSH-signed Git history walker and duplicate forge scraper) become shared canonical Go libraries; transitional Python workbench is frozen from absorbing new control-plane or policy logic until retired into Go ao-control."
-    rationale = "Eliminates five diverging workclasses.json evaluators across Go/Python, replaces worker-daemon's broken PlanStore mock with ao-control-dispatched payloads, and removes Python and runtime Node.js OpenSpec from ao core."
-    governs = [ref.component("workclass_policy"), ref.component("openspec"), ref.component("planlib"), ref.component("workbench")]
+    title = "Pure-Go Core Libraries (workclass_policy, slim openspec) & Retired Python Workbench"
+    statement = "workclass_policy and slim pure-Go openspec are the single canonical Go libraries; Python workbench and legacy Python planlib are retired with the pruned Svelte SPA embedded directly in ao-control."
+    rationale = "Eliminates diverging workclasses.json evaluators across Go/Python, replaces worker-daemon's broken PlanStore mock with ao-control-dispatched payloads, and removes Python and runtime Node.js OpenSpec from ao core."
+    governs = [ref.component("workclass_policy"), ref.component("openspec"), ref.component("ao_control")]
     rejected_alternatives = {
-        python_policy_evaluator = "Re-implementing workclasses.json in workbench/mcp_remote.py drifts from Go control-plane rules."
+        python_policy_evaluator = "Re-implementing workclasses.json in Python drifts from Go control-plane rules."
         per_module_workclass_copy = "Copying workclass or plan-store parsers into worker-daemon causes silent divergence from control-plane."
         port_full_legacy_planlib = "Porting all 4.2k LOC of Python planlib (including gitlog/decisions/forge.py) duplicates ao-control RBAC, Postgres execution_store, and forge_sync."
         keep_bolting_features_onto_workbench = "Adding new backend APIs or local session spawners into Python workbench compounds language and policy fragmentation."
@@ -466,6 +418,29 @@ ael.Decision("optional_edge_uis_and_context") {
         mandatory_chat_intake = "Requiring Slack/Discord intake in core adds unneeded complexity when no chat users exist yet."
         heavyweight_onyx_vespa = "Onyx/Vespa requires 8-16 GiB RAM JVM/C++ + Redis + Celery and gates ACLs behind Enterprise."
     }
+}
+
+# ============================================================================
+# External Package Bindings (Enforce External Forbids Mechanically)
+# ============================================================================
+
+impl.Bind(ref.component("cnpg")) {
+    packages = [
+        "github.com/jackc/pgx/v5",
+        "modernc.org/sqlite",
+    ]
+}
+
+impl.Bind(ref.component("hatchet")) {
+    packages = [
+        "github.com/hatchet-dev/hatchet",
+    ]
+}
+
+impl.Bind(ref.component("nono")) {
+    packages = [
+        "github.com/nolabs-ai/nono",
+    ]
 }
 
 # ============================================================================
@@ -488,21 +463,6 @@ impl.Bind(ref.component("openspec")) {
 impl.Bind(ref.component("workclass_policy")) {
     owns = [impl.glob("pkg/workclass/**")]
     code = [impl.symbol("NewPolicyEvaluator", file="pkg/workclass/evaluator.go")]
-}
-
-impl.Bind(ref.component("planlib")) {
-    owns = [impl.glob("workbench/src/planlib/**")]
-    code = [impl.symbol("validate", file="workbench/src/planlib/validate.py")]
-}
-
-impl.Bind(ref.component("workbench")) {
-    owns = [
-        impl.glob("workbench/src/workbench/**"),
-        impl.glob("workbench/frontend/**"),
-        impl.glob("workbench/hatch_build.py"),
-        impl.glob("workbench/scripts/**"),
-    ]
-    code = [impl.symbol("create_app", file="workbench/src/workbench/app.py")]
 }
 
 impl.Bind(ref.component("org_context")) {
@@ -533,13 +493,14 @@ impl.Bind(ref.invariant("egress_fail_closed_through_nono")) {
 impl.Bind(ref.invariant("worker_capability_admission")) {
     verified_by = [
         impl.symbol("TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration"),
-        impl.symbol("test_capability_routing_nested_vs_lightweight"),
+        impl.symbol("TestBuildLeasePlacementCapabilityOnly"),
     ]
 }
 
 impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
     verified_by = [
-        impl.symbol("test_proxy_mode_authenticates_approver_and_planner_from_headers"),
-        impl.symbol("test_ao_approve_and_reject_runtime_hitl_gates"),
+        impl.symbol("TestAuthentikForwardAuthAndUntrustedPeerSpoofing"),
+        impl.symbol("TestStories_CRUDAndRBACApprovalAudit"),
+        impl.symbol("TestAOGateDecisionRBACDualAuditAndHITLSettle"),
     ]
 }

@@ -717,6 +717,9 @@ const (
 	// MaxWorkspaceProbeSubjectLen bounds each commit subject in
 	// RecentCommits.
 	MaxWorkspaceProbeSubjectLen = 200
+	// LabelWorker is the default machine label key naming the worker whose
+	// daemon created a sandbox machine.
+	LabelWorker = "worker-daemon.worker"
 )
 
 // Usage is the body the daemon posts on the usage flow: the attempt's

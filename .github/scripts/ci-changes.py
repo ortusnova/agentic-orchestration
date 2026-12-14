@@ -49,8 +49,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "paths": [
             "worker-daemon",
             "pkg",
-            "sortie",
-            "control-plane/cmd/cp-egress",
+            "control-plane/cmd/ao-control",
             "control-plane/internal",
             "control-plane/go.mod",
             *GO_SHARED_PATHS,
@@ -60,11 +59,8 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Workbench",
         "paths": [
             "workbench",
-            "acp-broker",
-            "sortie",
-            "specs",
             ".nvmrc",
-            *GO_SHARED_PATHS,
+            *SHARED_CI_PATHS,
         ],
     },
     "org-context": {
@@ -79,13 +75,11 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "paths": [
             "deploy",
             "pkg",
-            "sortie",
             "control-plane",
             "worker-daemon",
             "smol-builder",
             ".sortie",
             "dev",
-            "run-dev.sh",
             *GO_SHARED_PATHS,
         ],
     },
@@ -108,14 +102,12 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         ],
     },
     "control-plane-live": {
-        "check_name": "Control plane (images, compose project, live scenarios)",
+        "check_name": "Control plane (lean images, pins, live integration)",
         "paths": [
             "control-plane",
             "pkg",
-            "acp-broker",
-            "workbench",
+            "workbench/frontend",
             "org-context",
-            "sortie",
             "worker-daemon/internal/config",
             "worker-daemon/internal/cp",
             "worker-daemon/internal/flows",

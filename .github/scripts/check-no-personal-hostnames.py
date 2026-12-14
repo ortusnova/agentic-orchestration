@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Fail-closed ratchet enforcing constraint.deployment_agnostic_platform.
+"""Fail-closed guard enforcing constraint.deployment_agnostic_platform.
 
 agentic-orchestration is a public, redistributable platform. Deployment-specific
-personal hostnames and domains must never leak into production source code or
-default config templates.
+personal hostnames, domains, and usernames must never leak into production
+source code or default config templates.
 
-Existing legacy leaks are pinned to an exact per-file maximum count below so
-that zero new leaks can be introduced while Steps A-C eliminate the remaining
-references. Remove entries as files reach zero hits.
+All legacy exemptions have been eliminated (LEGACY_MAX_HITS = {}).
 """
 
 from __future__ import annotations
@@ -18,9 +16,16 @@ import subprocess
 import sys
 
 # Split literals so this guard script does not trigger itself.
+# Host-contextual p1 patterns avoid false positives on p1-buildkit and "p1"
+# incident severity strings in escalations.
 FORBIDDEN_PATTERNS = (
     re.compile(r"\b" + "tai" + "chi" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "pellr" + r"\." + "com" + r"\b", re.IGNORECASE),
+    re.compile(r"\b" + "bri" + "an" + r"(?:-" + "cap" + "pello" + r")?\b", re.IGNORECASE),
+    re.compile(r"\b" + "bp" + "ell" + r"\b", re.IGNORECASE),
+    re.compile(r"\b" + "p" + "1" + r"\.(example|lab|local|lan|home)\b", re.IGNORECASE),
+    re.compile(r"\bon\s+" + "p" + "1" + r"\b", re.IGNORECASE),
+    re.compile(r"workers/" + "p" + "1" + r"\b", re.IGNORECASE),
 )
 
 SKIP_PREFIXES = (
@@ -28,24 +33,12 @@ SKIP_PREFIXES = (
     "specs/",
     ".github/",
     "dev/",
-    "deploy/environments/",
 )
 
 CHECKED_SUFFIXES = (".go", ".py", ".ts", ".svelte", ".sh", ".yaml", ".yml", ".json")
 
-# Legacy baseline (strict upper bound per file; ratchet down to zero in Steps A-C).
-LEGACY_MAX_HITS: dict[str, int] = {
-    "control-plane/egress/llm-gateway.json": 4,
-    "control-plane/livetest/run.sh": 1,
-    "deploy/deploy.sh": 5,
-    "deploy/homelab-inputs.sh": 1,
-    "deploy/merges.py": 1,
-    "deploy/worker-config.sh": 2,
-    "workbench/src/workbench/ao_cli.py": 1,
-    "workbench/src/workbench/config.py": 1,
-    "workbench/src/workbench/fleet.py": 1,
-    "workbench/src/workbench/interactive_sessions.py": 3,
-}
+# Zero legacy exemptions permitted.
+LEGACY_MAX_HITS: dict[str, int] = {}
 
 
 def _is_test_file(rel: str) -> bool:
@@ -87,7 +80,7 @@ def main() -> int:
         allowed = LEGACY_MAX_HITS.get(rel, 0)
         if len(hit_lines) > allowed:
             errors.append(
-                f"{rel}: found {len(hit_lines)} personal hostname/domain reference(s) "
+                f"{rel}: found {len(hit_lines)} personal hostname/domain/username reference(s) "
                 f"(allowed baseline: {allowed}) at lines {hit_lines[:10]}"
             )
 

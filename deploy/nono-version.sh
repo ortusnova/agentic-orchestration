@@ -1,10 +1,8 @@
 # shellcheck shell=bash
-# The nono release the stage-0 kit runs on p1, for the egress flow behind
-# Pomerium (README.md), pinned by the SHA-256 of each release archive:
+# The pinned upstream nono release archive and its SHA-256 checksums:
 # the release's SHA256SUMS.txt, also in nono's flake.nix after each release.
 # To move to a new release, change NONO_VERSION and both sums together;
 # `make -C deploy check-latest` says when a newer one is out.
-# Sourced by deploy.sh.
 NONO_VERSION=0.82.0
 NONO_RELEASES=${NONO_RELEASES:-https://github.com/nolabs-ai/nono/releases/download}
 

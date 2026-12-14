@@ -75,25 +75,25 @@ func values(t *testing.T, args ...string) map[string]string {
 }
 
 func TestDev(t *testing.T) {
-	v := values(t, "-host", "p1", filepath.Join(environments, "dev.yml"))
+	v := values(t, "-host", "control", filepath.Join(environments, "dev.yml"))
 	want := map[string]string{
 		"ORTUS_NOVA_ENV":                "dev",
-		"ORTUS_NOVA_ENV_HOSTS":          "p1 taichi",
-		"ORTUS_NOVA_ENV_CONTROL_HOST":   "p1",
-		"ORTUS_NOVA_ENV_WORKER_HOSTS":   "p1 taichi",
+		"ORTUS_NOVA_ENV_HOSTS":          "control worker",
+		"ORTUS_NOVA_ENV_CONTROL_HOST":   "control",
+		"ORTUS_NOVA_ENV_WORKER_HOSTS":   "control worker",
 		"ORTUS_NOVA_ENV_HOST_RUNS":      "control worker",
 		"ORTUS_NOVA_ENV_SORTIE_PORT":    "7680",
 		"ORTUS_NOVA_ENV_WORKBENCH_PORT": "8793",
 		"ORTUS_NOVA_ENV_FRONT_PORT":     "8443",
-		"ORTUS_NOVA_ENV_CONTROL_URL":    "https://p1:8443",
+		"ORTUS_NOVA_ENV_CONTROL_URL":    "https://control:8443",
 	}
 	for k, w := range want {
 		if v[k] != w {
 			t.Errorf("%s = %q, want %q", k, v[k], w)
 		}
 	}
-	if v := values(t, "-host", "taichi", filepath.Join(environments, "dev.yml")); v["ORTUS_NOVA_ENV_HOST_RUNS"] != "worker" {
-		t.Errorf("taichi runs %q, want worker", v["ORTUS_NOVA_ENV_HOST_RUNS"])
+	if v := values(t, "-host", "worker", filepath.Join(environments, "dev.yml")); v["ORTUS_NOVA_ENV_HOST_RUNS"] != "worker" {
+		t.Errorf("worker runs %q, want worker", v["ORTUS_NOVA_ENV_HOST_RUNS"])
 	}
 }
 

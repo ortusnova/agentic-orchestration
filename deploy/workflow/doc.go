@@ -1,5 +1,4 @@
-// Package workflow holds the checks on p1's workflow (../WORKFLOW.md) and
-// on the egress profile nono runs for it
-// (control-plane/nono/egress-profile.json), which Sortie can only be run
-// against on p1 (run-sortie.sh validate). It has no code: only tests.
+// Package workflow holds validation tests for this repository's egress allowlist
+// (.sortie/egress.yaml) and the control plane's credential-only nono egress
+// profile (control-plane/nono/egress-profile.json).
 package workflow

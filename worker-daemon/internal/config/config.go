@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -94,7 +93,7 @@ type Config struct {
 	// MachineLabel, key=value, is on every machine the daemon creates for
 	// a job; at start it adopts or deletes only machines that carry it,
 	// so the daemons of two environments on one host leave each other's
-	// machines alone. Default: [machine.LabelWorker]=<worker_id>.
+	// machines alone. Default: [protocol.LabelWorker]=<worker_id>.
 	MachineLabel string `json:"machine_label"`
 
 	// Hatchet optionally configures durable Hatchet v1 worker registration
@@ -773,7 +772,7 @@ func (c *Config) normalize() error {
 		return fieldError("machine_prefix", fmt.Sprintf("must be letters, digits, '.', '_' or '-', got %q", c.MachinePrefix))
 	}
 	if c.MachineLabel == "" {
-		c.MachineLabel = machine.LabelWorker + "=" + c.WorkerID
+		c.MachineLabel = protocol.LabelWorker + "=" + c.WorkerID
 	} else if k, v, ok := strings.Cut(c.MachineLabel, "="); !ok || !labelKeyPattern.MatchString(k) || !labelValuePattern.MatchString(v) {
 		return fieldError("machine_label", fmt.Sprintf("must be key=value, the key lower-case letters, digits, '.', '_' or '-', the value also '/', got %q", c.MachineLabel))
 	}

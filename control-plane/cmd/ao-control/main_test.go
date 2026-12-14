@@ -157,11 +157,10 @@ func httpDoJSON(t *testing.T, method, targetURL string, headers map[string]strin
 	return resp.StatusCode, raw
 }
 
-// TestAOControlWorkClassConfigFlagInvalidOverlayFailsClosed verifies that an
-// invalid or missing -workclass-config overlay fails closed at startup across
-// roles (preserving invariant.workclass_fail_closed for ao-control; Step C4b
-// migrates the locked AEL verifier anchor here when deleting cmd/cp-egress).
-func TestAOControlWorkClassConfigFlagInvalidOverlayFailsClosed(t *testing.T) {
+// TestWorkClassConfigFlagInvalidOverlayFailsClosed verifies that an invalid or
+// missing -workclass-config overlay fails closed at startup across roles
+// (preserving invariant.workclass_fail_closed for ao-control).
+func TestWorkClassConfigFlagInvalidOverlayFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	badPath := filepath.Join(dir, "bad-overlay.json")
 	content := `{"workclasses":{"autonomous-feature":{"gates":{"ship":"unknown_gate"}}}}`

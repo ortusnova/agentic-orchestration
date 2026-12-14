@@ -41,24 +41,11 @@ func TestMain(m *testing.M) {
 		case "fake-echo":
 			_, _ = io.Copy(os.Stdout, os.Stdin)
 			os.Exit(0)
-		case "fake-acp-agent":
-			os.Exit(fakeACPAgent())
-		case "acp":
-			os.Exit(fakeE2EAgy())
-		case "fake-acp-gateway-fallback":
-			os.Exit(fakeACPGatewayFallback())
 		case "fake-usage":
 			os.Exit(fakeUsage())
 		}
 	}
-	code := m.Run()
-	if sortieBinDir != "" {
-		_ = os.RemoveAll(sortieBinDir)
-	}
-	if acpGatewayBinDir != "" {
-		_ = os.RemoveAll(acpGatewayBinDir)
-	}
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
 // fakeAgent reads a prompt line, answers on standard output, makes one

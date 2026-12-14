@@ -64,17 +64,17 @@ func buildHatchetACPGatewayBin(t *testing.T) string {
 			return
 		}
 		hatchetACPGatewayDir = dir
-		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, "acp-gateway"), "./cmd/acp-gateway")
+		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, "ao-control"), "./cmd/ao-control")
 		cmd.Dir = filepath.Join(root, "control-plane")
 		cmd.Env = append(os.Environ(), "GOWORK=off")
 		if out, err := cmd.CombinedOutput(); err != nil {
-			hatchetACPGatewayErr = fmt.Errorf("building acp-gateway: %w: %s", err, out)
+			hatchetACPGatewayErr = fmt.Errorf("building ao-control: %w: %s", err, out)
 		}
 	})
 	if hatchetACPGatewayErr != nil {
 		t.Fatal(hatchetACPGatewayErr)
 	}
-	return filepath.Join(hatchetACPGatewayDir, "acp-gateway")
+	return filepath.Join(hatchetACPGatewayDir, "ao-control")
 }
 
 type hatchetFakeAgyTrace struct {
@@ -354,11 +354,13 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 
 	ctx, cancelGW := context.WithCancel(context.Background())
 	gwCmd := exec.CommandContext(ctx, gwBin,
-		"-listen", gwAddr,
+		"-role=acp",
+		"-acp-listen", gwAddr,
 		"-acp-gateway-config", cfgFile,
 		"-control-token-file", tokFile,
-		"-sortie", "http://127.0.0.1:1",
-		"-work-dir", t.TempDir(),
+		"-control-plane", "http://127.0.0.1:1",
+		"-acp-work-dir", t.TempDir(),
+		"-allow-loopback-sandbox",
 	)
 	var gwOut bytes.Buffer
 	gwCmd.Stdout, gwCmd.Stderr = &gwOut, &gwOut
@@ -446,11 +448,19 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	}
 
 	readGWStatus := func() (version int64, model, breaker string) {
-		resp, gerr := http.Get(gwURL + "/v1/acp/status")
+		req, rerr := http.NewRequestWithContext(context.Background(), http.MethodGet, gwURL+"/v1/acp/status", nil)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		req.Header.Set("Authorization", "Bearer hatchet-gw-secret")
+		resp, gerr := http.DefaultClient.Do(req)
 		if gerr != nil {
 			t.Fatal(gerr)
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/acp/status = %d, want 200", resp.StatusCode)
+		}
 		var payload struct {
 			Policy struct {
 				Version  int64 `json:"version"`

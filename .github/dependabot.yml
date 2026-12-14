@@ -17,7 +17,7 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: uv
-    directory: /workbench
+    directory: /org-context
     schedule:
       interval: weekly
     cooldown:
@@ -36,18 +36,7 @@ updates:
       npm:
         update-types: [minor, patch]
 
-  # The control plane: the upstream images of its compose project and the
-  # bases of the images built here, each pinned by digest.
-  - package-ecosystem: docker-compose
-    directory: /control-plane
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
-    groups:
-      compose:
-        patterns: ["*"]
-
+  # Base images of the 4 lean production Dockerfiles, each pinned by digest.
   - package-ecosystem: docker
     directory: /control-plane/images
     schedule:
@@ -67,9 +56,3 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-
-  # Moves sortie/ to the newest commit on its tracked branch, plan-bench.
-  - package-ecosystem: gitsubmodule
-    directory: /
-    schedule:
-      interval: weekly

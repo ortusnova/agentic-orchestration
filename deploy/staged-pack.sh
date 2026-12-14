@@ -1,6 +1,36 @@
 # shellcheck shell=bash
-# Sourced by homelab-inputs.sh and live-proof-pack.sh. Needs deploy.sh's say
-# and die, ROOT, ORTUS_NOVA_HOME, REBUILD_PACK and worker-config.sh.
+# Shared helpers for staging and building smolvm packs (live-proof-pack.sh).
+# Needs say, die, ROOT, KIT, ORTUS_NOVA_HOME, ORTUS_NOVA_WORKER_STATE, and REBUILD_PACK.
+
+# shellcheck disable=SC2034 # callers read ORTUS_NOVA_GUEST_CA
+ORTUS_NOVA_GUEST_CA=/usr/local/share/ca-certificates/ortus-egress.crt
+
+# json_str S: S as a JSON string.
+json_str() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  printf '"%s"' "$s"
+}
+
+guest_ca_setup() {
+  cat <<EOF
+set -eu
+s=; [ "\$(id -u)" = 0 ] || s=sudo
+printf '%s\\n' "\$ORTUS_EGRESS_CA" | \$s tee $ORTUS_NOVA_GUEST_CA > /dev/null
+\$s update-ca-certificates > /dev/null
+EOF
+}
+
+worker_jobs() {
+  local n=0 d state=${ORTUS_NOVA_WORKER_STATE:-$ORTUS_NOVA_HOME/worker}
+  for d in "$state"/jobs/*/; do
+    [[ -d $d ]] && n=$((n + 1))
+  done
+  echo "$n"
+}
 
 # build_staged_pack NAME STAGE: build the pack of the build context STAGE,
 # named by a hash of that context and of the toolchain, so a change to either
@@ -35,7 +65,7 @@ build_staged_pack() {
   STAGED_PACK=$pack
 }
 
-# stage_harness DIR: the stage-0 agent harness (pack/), as a pack built on a
+# stage_harness DIR: the agent harness (pack/), as a pack built on a
 # build context of its own installs it with install-harness.sh.
 stage_harness() {
   mkdir -p "$1"
