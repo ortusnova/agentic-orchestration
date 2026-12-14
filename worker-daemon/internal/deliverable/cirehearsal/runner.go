@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
@@ -448,6 +449,16 @@ func defaultHostExec(ctx context.Context, argv, env []string) (string, string, i
 	// #nosec G204 -- argv[0] is an operator-configured absolute path from worker.json validated by config.Hatchet.Normalize.
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = env
+	// Run in its own process group and deliver SIGTERM on cancellation so the
+	// host runner's EXIT/TERM trap can stop and purge any smolvm sandbox cleanly.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 30 * time.Second
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf

@@ -52,16 +52,30 @@ func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.Creat
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
+	maxRuns := int32(1)
+	cancelNewest := v1.ConcurrencyLimitStrategy_CANCEL_NEWEST
+	concKey := fmt.Sprintf("'%s:' + input.repository + ':' + input.head_sha", env)
+	scheduleTimeout := "15m"
+
 	return &v1.CreateWorkflowVersionRequest{
 		Name:          WorkflowName,
 		Description:   "Isolated CoW smolvm warm-vm PR CI rehearsal dispatched via scalar capability, pack, and warm-baseline labels.",
 		EventTriggers: []string{"ci.rehearsal.requested"},
+		ConcurrencyArr: []*v1.Concurrency{
+			{
+				Expression:    concKey,
+				MaxRuns:       &maxRuns,
+				LimitStrategy: &cancelNewest,
+			},
+		},
 		Tasks: []*v1.CreateTaskOpts{
 			{
-				ReadableId:   StepRunRehearsal,
-				Action:       ActionName(StepRunRehearsal),
-				Retries:      0,
-				WorkerLabels: req.DesiredWorkerLabels(),
+				ReadableId:      StepRunRehearsal,
+				Action:          ActionName(StepRunRehearsal),
+				Timeout:         "45m",
+				ScheduleTimeout: &scheduleTimeout,
+				Retries:         0,
+				WorkerLabels:    req.DesiredWorkerLabels(),
 			},
 		},
 	}, nil
