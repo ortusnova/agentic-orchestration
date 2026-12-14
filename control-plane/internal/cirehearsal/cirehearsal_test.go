@@ -144,32 +144,43 @@ func TestClassifyChangedFilesFailClosed(t *testing.T) {
 	}
 }
 
+type fakeGitHubCheckRun struct {
+	CheckRun
+	Repo    string
+	AppID   int64
+	AppSlug string
+}
+
 type fakeGitHubServer struct {
-	mu            sync.Mutex
-	server        *httptest.Server
-	pubKey        *rsa.PublicKey
-	appID         string
-	installID     int64
-	prsByRepo     map[string][]PullRequest
-	filesByPR     map[string][]ChangedFile
-	filesErrByPR  map[string]int
-	checkRuns     []CheckRun
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenCalls    int
-	lastTokenPerm map[string]string
-	failNextLink  bool
+	mu               sync.Mutex
+	server           *httptest.Server
+	pubKey           *rsa.PublicKey
+	appID            string
+	installID        int64
+	prsByRepo        map[string][]PullRequest
+	filesByPR        map[string][]ChangedFile
+	filesErrByPR     map[string]int
+	listCheckRunsErr int
+	foreignCheckRuns []fakeGitHubCheckRun
+	checkRuns        []CheckRun
+	checkRunRepos    map[int64]string
+	createCalls      []CheckRunRequest
+	updateCalls      []CheckRunRequest
+	tokenCalls       int
+	lastTokenPerm    map[string]string
+	failNextLink     bool
 }
 
 func newFakeGitHubServer(t *testing.T, pub *rsa.PublicKey, nowFn func() time.Time) *fakeGitHubServer {
 	t.Helper()
 	f := &fakeGitHubServer{
-		pubKey:       pub,
-		appID:        "777",
-		installID:    4242,
-		prsByRepo:    map[string][]PullRequest{},
-		filesByPR:    map[string][]ChangedFile{},
-		filesErrByPR: map[string]int{},
+		pubKey:        pub,
+		appID:         "777",
+		installID:     4242,
+		prsByRepo:     map[string][]PullRequest{},
+		filesByPR:     map[string][]ChangedFile{},
+		filesErrByPR:  map[string]int{},
+		checkRunRepos: map[int64]string{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-GitHub-Api-Version") != githubAPIVersion {
@@ -281,6 +292,71 @@ func newFakeGitHubServer(t *testing.T, pub *rsa.PublicKey, nowFn func() time.Tim
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(pageFiles)
 
+		case r.Method == http.MethodGet && len(sub) == 3 && sub[0] == "commits" && sub[2] == "check-runs":
+			sha := strings.ToLower(sub[1])
+			wantName := r.URL.Query().Get("check_name")
+			wantAppID, _ := strconv.ParseInt(r.URL.Query().Get("app_id"), 10, 64)
+			f.mu.Lock()
+			errStatus := f.listCheckRunsErr
+			ownAppID, _ := strconv.ParseInt(f.appID, 10, 64)
+			var matched []map[string]any
+			for _, cr := range f.checkRuns {
+				if f.checkRunRepos[cr.ID] != repo || !strings.EqualFold(cr.HeadSHA, sha) {
+					continue
+				}
+				if wantName != "" && cr.Name != wantName {
+					continue
+				}
+				if wantAppID > 0 && ownAppID > 0 && ownAppID != wantAppID {
+					continue
+				}
+				matched = append(matched, map[string]any{
+					"id":          cr.ID,
+					"name":        cr.Name,
+					"head_sha":    cr.HeadSHA,
+					"status":      cr.Status,
+					"conclusion":  cr.Conclusion,
+					"html_url":    cr.HTMLURL,
+					"details_url": cr.DetailsURL,
+					"external_id": cr.ExternalID,
+					"output":      cr.Output,
+					"app":         map[string]any{"id": ownAppID, "slug": "ortus-nova-build-jobs"},
+				})
+			}
+			for _, fc := range f.foreignCheckRuns {
+				if fc.Repo != repo || !strings.EqualFold(fc.HeadSHA, sha) {
+					continue
+				}
+				if wantName != "" && fc.Name != wantName {
+					continue
+				}
+				if wantAppID > 0 && fc.AppID > 0 && fc.AppID != wantAppID {
+					continue
+				}
+				matched = append(matched, map[string]any{
+					"id":          fc.ID,
+					"name":        fc.Name,
+					"head_sha":    fc.HeadSHA,
+					"status":      fc.Status,
+					"conclusion":  fc.Conclusion,
+					"html_url":    fc.HTMLURL,
+					"details_url": fc.DetailsURL,
+					"external_id": fc.ExternalID,
+					"output":      fc.Output,
+					"app":         map[string]any{"id": fc.AppID, "slug": fc.AppSlug},
+				})
+			}
+			f.mu.Unlock()
+			if errStatus != 0 {
+				http.Error(w, "check runs list error", errStatus)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_count": len(matched),
+				"check_runs":  matched,
+			})
+
 		case r.Method == http.MethodPost && len(sub) == 1 && sub[0] == "check-runs":
 			var req CheckRunRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -301,6 +377,7 @@ func newFakeGitHubServer(t *testing.T, pub *rsa.PublicKey, nowFn func() time.Tim
 				Output:     req.Output,
 			}
 			f.checkRuns = append(f.checkRuns, cr)
+			f.checkRunRepos[id] = repo
 			f.createCalls = append(f.createCalls, req)
 			f.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
@@ -935,4 +1012,297 @@ func TestPollerAsyncWaitCompletesInBackground(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("background WaitCIRehearsal did not finalize GitHub Check Run to completed/success")
+}
+
+type fakePollLocker struct {
+	mu       sync.Mutex
+	held     bool
+	err      error
+	attempts int
+	acquired int
+	released int
+}
+
+func (l *fakePollLocker) TryLock(_ context.Context) (func(), bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.attempts++
+	if l.err != nil {
+		return nil, false, l.err
+	}
+	if l.held {
+		return nil, false, nil
+	}
+	l.held = true
+	l.acquired++
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.held = false
+		l.released++
+	}, true, nil
+}
+
+func TestGitHubAppClientListCheckRunsFiltersForeignApps(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	defer ghSrv.server.Close()
+
+	sha := "dddddddddddddddddddddddddddddddddddddddd"
+	ghSrv.foreignCheckRuns = []fakeGitHubCheckRun{
+		{
+			CheckRun: CheckRun{ID: 501, Name: CheckRunName, HeadSHA: sha, Status: CheckStatusQueued},
+			Repo:     "acme/infra",
+			AppID:    15368, // GitHub Actions
+			AppSlug:  "github-actions",
+		},
+	}
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Foreign app's warm-vm Check Run must not appear as our app's Check Run.
+	existing, err := ghClient.ListCheckRuns(t.Context(), "acme/infra", sha, CheckRunName)
+	if err != nil {
+		t.Fatalf("ListCheckRuns: %v", err)
+	}
+	if len(existing) != 0 {
+		t.Fatalf("expected 0 own-app check runs when only github-actions exists, got %+v", existing)
+	}
+
+	// Create one check run from our own app and verify it is returned.
+	created, err := ghClient.CreateCheckRun(t.Context(), "acme/infra", CheckRunRequest{
+		Name:    CheckRunName,
+		HeadSHA: sha,
+		Status:  CheckStatusInProgress,
+	})
+	if err != nil {
+		t.Fatalf("CreateCheckRun: %v", err)
+	}
+	existing, err = ghClient.ListCheckRuns(t.Context(), "acme/infra", sha, CheckRunName)
+	if err != nil {
+		t.Fatalf("ListCheckRuns after create: %v", err)
+	}
+	if len(existing) != 1 || existing[0].ID != created.ID {
+		t.Fatalf("expected own-app check run %d, got %+v", created.ID, existing)
+	}
+}
+
+func TestPollerDeduplicatesAgainstExistingCheckRunAcrossReplicas(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	defer ghSrv.server.Close()
+
+	sha := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 19, Title: "Runtime change", HeadSHA: sha, HeadRef: "feat/ha", BaseRef: "main"},
+	}
+	ghSrv.filesByPR["acme/infra#19"] = []ChangedFile{{Filename: "control-plane/internal/cirehearsal/poller.go"}}
+	// Legacy github-actions check run with same name must NOT suppress our initial dispatch.
+	ghSrv.foreignCheckRuns = []fakeGitHubCheckRun{
+		{
+			CheckRun: CheckRun{ID: 601, Name: CheckRunName, HeadSHA: sha, Status: CheckStatusQueued},
+			Repo:     "acme/infra",
+			AppID:    15368,
+			AppSlug:  "github-actions",
+		},
+	}
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disp := &fakeDispatcher{}
+	locker := &fakePollLocker{}
+
+	newReplica := func() *Poller {
+		p, pErr := NewPoller(PollerConfig{
+			DeployEnv:    "prod",
+			Repositories: []RepoConfig{{Repository: "acme/infra"}},
+			GitHub:       ghClient,
+			Dispatcher:   disp,
+			Locker:       locker,
+			Now:          func() time.Time { return now },
+		})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		return p
+	}
+
+	replicaA := newReplica()
+	replicaB := newReplica()
+
+	repA := replicaA.PollOnce(t.Context())
+	if len(repA.Errors) != 0 || len(repA.Results) != 1 || !repA.Results[0].Dispatched {
+		t.Fatalf("replicaA PollOnce = %+v, want 1 dispatched result", repA)
+	}
+
+	// Replica B has a brand-new empty in-memory seen map (simulating a second HA pod
+	// or pod restart), yet must deduplicate against the existing GitHub Check Run.
+	repB := replicaB.PollOnce(t.Context())
+	if len(repB.Errors) != 0 || len(repB.Results) != 0 {
+		t.Fatalf("replicaB PollOnce = %+v, want empty deduplicated report", repB)
+	}
+	if len(ghSrv.createCalls) != 1 || len(disp.requests) != 1 {
+		t.Fatalf("expected exactly 1 check run create and 1 dispatch across both replicas, got creates=%d dispatches=%d",
+			len(ghSrv.createCalls), len(disp.requests))
+	}
+
+	// Explicit force=true Trigger must still bypass deduplication and create a fresh Check Run.
+	forced, err := replicaB.Trigger(t.Context(), TriggerRequest{
+		Repository: "acme/infra",
+		PRNumber:   19,
+		HeadSHA:    sha,
+		Force:      true,
+	})
+	if err != nil {
+		t.Fatalf("forced Trigger: %v", err)
+	}
+	if !forced.Dispatched || forced.Deduplicated {
+		t.Fatalf("expected forced trigger to dispatch, got %+v", forced)
+	}
+	if len(ghSrv.createCalls) != 2 || len(disp.requests) != 2 {
+		t.Fatalf("expected 2 check run creates and 2 dispatches after force=true, got creates=%d dispatches=%d",
+			len(ghSrv.createCalls), len(disp.requests))
+	}
+}
+
+func TestPollerPollOnceSerializesAndFailsClosedOnLockErrors(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	defer ghSrv.server.Close()
+
+	sha := "ffffffffffffffffffffffffffffffffffffffff"
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 21, Title: "Lock test", HeadSHA: sha},
+	}
+	ghSrv.filesByPR["acme/infra#21"] = []ChangedFile{{Filename: "worker-daemon/cmd/worker-daemon/main.go"}}
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disp := &fakeDispatcher{}
+	locker := &fakePollLocker{held: true} // another replica currently holds the lock
+
+	poller, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Locker:       locker,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock held by another replica -> silent skip with zero GitHub/Hatchet calls.
+	rep := poller.PollOnce(t.Context())
+	if len(rep.Errors) != 0 || len(rep.Results) != 0 {
+		t.Fatalf("expected empty report when lock is held, got %+v", rep)
+	}
+	if len(ghSrv.createCalls) != 0 || len(disp.requests) != 0 {
+		t.Fatalf("expected zero creates/dispatches while lock held")
+	}
+
+	// Lock backend error -> fail closed with error reported and zero dispatches.
+	locker.err = errors.New("postgres unavailable")
+	rep = poller.PollOnce(t.Context())
+	if len(rep.Errors) != 1 || !strings.Contains(rep.Errors[0], "poll lock") {
+		t.Fatalf("expected poll lock error, got %+v", rep)
+	}
+	if len(ghSrv.createCalls) != 0 || len(disp.requests) != 0 {
+		t.Fatalf("expected zero creates/dispatches on lock backend error")
+	}
+
+	// Release lock -> next sweep succeeds and releases lock cleanly.
+	locker.err = nil
+	locker.held = false
+	rep = poller.PollOnce(t.Context())
+	if len(rep.Errors) != 0 || len(rep.Results) != 1 || !rep.Results[0].Dispatched {
+		t.Fatalf("expected sweep to succeed once lock is free, got %+v", rep)
+	}
+	if locker.acquired != 1 || locker.released != 1 {
+		t.Fatalf("expected acquired=1 released=1, got acquired=%d released=%d", locker.acquired, locker.released)
+	}
+}
+
+func TestPollerListCheckRunsTransientErrorUnclaimsAndRetries(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	defer ghSrv.server.Close()
+
+	sha := "1234567890abcdef1234567890abcdef12345678"
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 25, Title: "Retry check", HeadSHA: sha},
+	}
+	ghSrv.filesByPR["acme/infra#25"] = []ChangedFile{{Filename: "deploy/cluster.yaml"}}
+	ghSrv.listCheckRunsErr = http.StatusBadGateway
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := &fakeDispatcher{}
+	poller, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First sweep encounters 502 listing existing Check Runs -> must NOT create a check run,
+	// and must unclaim so the subsequent sweep retries cleanly.
+	rep1 := poller.PollOnce(t.Context())
+	if len(rep1.Errors) != 1 || len(ghSrv.createCalls) != 0 || len(disp.requests) != 0 {
+		t.Fatalf("expected 1 error and 0 dispatches on list 502, got rep=%+v creates=%d dispatches=%d",
+			rep1, len(ghSrv.createCalls), len(disp.requests))
+	}
+
+	ghSrv.mu.Lock()
+	ghSrv.listCheckRunsErr = 0
+	ghSrv.mu.Unlock()
+
+	rep2 := poller.PollOnce(t.Context())
+	if len(rep2.Errors) != 0 || len(rep2.Results) != 1 || !rep2.Results[0].Dispatched {
+		t.Fatalf("expected retry sweep to succeed after list recovers, got %+v", rep2)
+	}
 }

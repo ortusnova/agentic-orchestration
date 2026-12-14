@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -321,7 +324,7 @@ func buildControlRuntime(
 	}
 
 	// 15. Optional CI Rehearsal poller & POST /api/v1/ci/rehearse.
-	ciPoller, err := buildCIRehearsalPoller(cfg, resolvedControlToken, log)
+	ciPoller, err := buildCIRehearsalPoller(cfg, st, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("ci rehearsal: %w", err)
@@ -827,7 +830,7 @@ func buildBundlesHandler(cfg Config, tokenSvc *tokens.Service, resolvedControlTo
 	})
 }
 
-func buildCIRehearsalPoller(cfg Config, resolvedControlToken string, log *slog.Logger) (*cirehearsal.Poller, error) {
+func buildCIRehearsalPoller(cfg Config, st *store.Store, resolvedControlToken string, log *slog.Logger) (*cirehearsal.Poller, error) {
 	if !cfg.CIRehearsalEnable {
 		return nil, nil
 	}
@@ -863,10 +866,76 @@ func buildCIRehearsalPoller(cfg Config, resolvedControlToken string, log *slog.L
 		GitHub:        ghClient,
 		Dispatcher:    hatchetDisp,
 		Waiter:        hatchetDisp,
+		Locker:        newCIRehearsalPollLocker(st, cfg.DeployEnv),
 		AsyncWait:     true,
 		ControlTokens: []string{resolvedControlToken},
 		Logger:        log,
 	})
+}
+
+func ciRehearsalPollLockKey(deployEnv string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("ao-control:cirehearsal:poller:"))
+	_, _ = h.Write([]byte(strings.TrimSpace(deployEnv)))
+	return int64(h.Sum64() & 0x7fffffffffffffff)
+}
+
+func newCIRehearsalPollLocker(st *store.Store, deployEnv string) cirehearsal.PollLocker {
+	if st != nil && st.Dialect() == store.DialectPostgres && st.DB() != nil {
+		return &pgAdvisoryPollLocker{
+			db:      st.DB(),
+			lockKey: ciRehearsalPollLockKey(deployEnv),
+		}
+	}
+	return &localPollLocker{}
+}
+
+type localPollLocker struct {
+	mu sync.Mutex
+}
+
+func (l *localPollLocker) TryLock(_ context.Context) (func(), bool, error) {
+	if !l.mu.TryLock() {
+		return nil, false, nil
+	}
+	var once sync.Once
+	return func() { once.Do(l.mu.Unlock) }, true, nil
+}
+
+type pgAdvisoryPollLocker struct {
+	db      *sql.DB
+	lockKey int64
+}
+
+func (l *pgAdvisoryPollLocker) TryLock(ctx context.Context) (func(), bool, error) {
+	conn, err := l.db.Conn(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("checkout postgres conn: %w", err)
+	}
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", l.lockKey).Scan(&acquired); err != nil {
+		_ = conn.Close()
+		return nil, false, fmt.Errorf("pg_try_advisory_lock: %w", err)
+	}
+	if !acquired {
+		_ = conn.Close()
+		return nil, false, nil
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var unlocked bool
+			if uErr := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", l.lockKey).Scan(&unlocked); uErr != nil || !unlocked {
+				// Mark the session bad so database/sql closes the TCP connection
+				// rather than returning a potentially still-locked session to the pool.
+				_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+			}
+			_ = conn.Close()
+		})
+	}
+	return release, true, nil
 }
 
 func buildStoryDispatcher(
