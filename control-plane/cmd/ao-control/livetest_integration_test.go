@@ -1001,7 +1001,7 @@ deliverables:
 		t.Fatalf("GET workstream events = %d %s, want 200 with live-from-broker", status, string(raw))
 	}
 
-	// Assert split-role romcp factory-state get_egress_usage calls --role=egress over HTTP.
+	// Assert split-role romcp factory-state get_egress_spend calls --role=egress over HTTP.
 	mcpAuth := map[string]string{
 		"Authorization": "Bearer " + ctrlToken,
 		"Content-Type":  "application/json",
@@ -1011,11 +1011,11 @@ deliverables:
 		"id":      1,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name":      "get_egress_usage",
+			"name":      "get_egress_spend",
 			"arguments": map[string]any{},
 		},
 	})
-	if status != http.StatusOK || strings.Contains(string(raw), "not configured") {
-		t.Fatalf("romcp factory-state get_egress_usage = %d %s, want configured split-role response", status, string(raw))
+	if status != http.StatusOK || strings.Contains(string(raw), "not configured") || strings.Contains(string(raw), `"error"`) || !strings.Contains(string(raw), "jobs") {
+		t.Fatalf("romcp factory-state get_egress_spend = %d %s, want configured split-role response with jobs", status, string(raw))
 	}
 }
