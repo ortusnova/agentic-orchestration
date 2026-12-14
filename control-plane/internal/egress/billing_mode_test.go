@@ -76,8 +76,8 @@ func TestBillingModeConfigParsingAndLegacyMeteredCompat(t *testing.T) {
 	if cloud, ok := shippedGW.Lookup("cloud"); !ok || cloud.BillingMode != BillingAPI {
 		t.Fatalf("shipped cloud backend = %+v, want billing_mode=api", cloud)
 	}
-	if taichi, ok := shippedGW.Lookup("taichi"); !ok || taichi.BillingMode != BillingLocal {
-		t.Fatalf("shipped taichi backend = %+v, want billing_mode=local", taichi)
+	if localLLM, ok := shippedGW.Lookup("local-llm"); !ok || localLLM.BillingMode != BillingLocal {
+		t.Fatalf("shipped local-llm backend = %+v, want billing_mode=local", localLLM)
 	}
 	if sys, ok := shippedGW.Lookup("system"); !ok || sys.BillingMode != BillingAPI {
 		t.Fatalf("shipped system backend = %+v, want billing_mode=api", sys)

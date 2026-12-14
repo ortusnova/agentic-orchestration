@@ -9,8 +9,8 @@
       },
       "timeout": "60s"
     },
-    "taichi": {
-      "base_url": "http://taichi:8000/v1",
+    "local-llm": {
+      "base_url": "http://local-llm:8000/v1",
       "transport": "direct",
       "billing_mode": "local",
       "allow_http": true,
@@ -29,10 +29,10 @@
   "aliases": {
     "build": [
       {"backend": "cloud", "model": "claude-sonnet-4"},
-      {"backend": "taichi", "model": "qwen3-coder"}
+      {"backend": "local-llm", "model": "qwen3-coder"}
     ],
     "local": [
-      {"backend": "taichi", "model": "qwen3-coder"}
+      {"backend": "local-llm", "model": "qwen3-coder"}
     ]
   },
   "system": {"model": "gpt-4.1"}
