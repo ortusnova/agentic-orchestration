@@ -72,6 +72,8 @@ def test_scenario_cp_egress_embedder_submits_v1_embeddings_without_provider_keys
 
 
 def test_embeddings_url_resolution_variants() -> None:
+    assert EmbeddingConfig().base_url == "http://ao-control:7691"
+    assert resolve_embeddings_url("http://ao-control:7691") == "http://ao-control:7691/v1/embeddings"
     assert resolve_embeddings_url("http://cp-egress:8080") == "http://cp-egress:8080/v1/embeddings"
     assert (
         resolve_embeddings_url("http://cp-egress:8080/")

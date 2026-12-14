@@ -13,6 +13,7 @@ help: ## Show the targets
 test: ## Run every component's tests and the deploy kit's
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: test"; $(MAKE) -s -C $$c test; done
 	@echo "== deploy: test"; $(MAKE) -s -C deploy test
+	@echo "== ci-scripts: test"; python3 .github/scripts/test_ci_changes.py
 
 lint: licenses no-placeholder no-personal-hostnames specs ## Lint every component, check the license copies, placeholders, personal hostnames, and validate the specs
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done

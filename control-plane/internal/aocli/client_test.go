@@ -186,7 +186,7 @@ func TestClientAuthRedactionAndSignedHandoff(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
 				"code":     "signed_decisions",
 				"message":  "must sign locally",
-				"command":  "planlib decide gate-1 approve",
+				"command":  "ao approve gate-1",
 				"gate_id":  "gate-1",
 				"decision": "approve",
 			}})
@@ -226,7 +226,7 @@ func TestClientAuthRedactionAndSignedHandoff(t *testing.T) {
 	if !errors.As(err, &handoff) {
 		t.Fatalf("expected SignedDecisionHandoff, got %T: %v", err, err)
 	}
-	if handoff.Command != "planlib decide gate-1 approve" {
+	if handoff.Command != "ao approve gate-1" {
 		t.Fatalf("unexpected handoff command: %q", handoff.Command)
 	}
 
@@ -237,5 +237,24 @@ func TestClientAuthRedactionAndSignedHandoff(t *testing.T) {
 	}
 	if _, ok := inbox["items"]; !ok {
 		t.Fatalf("expected items in fallback inbox response: %+v", inbox)
+	}
+}
+
+func TestInboxActionHintSignedGitFallback(t *testing.T) {
+	withID := FormatInboxTable([]map[string]any{
+		{"id": "gate-9", "status": "pending", "decision_mode": "signed_git", "title": "Approve release"},
+	})
+	if !strings.Contains(withID, "ao approve gate-9") {
+		t.Fatalf("expected signed_git fallback with gate id, got:\n%s", withID)
+	}
+	if strings.Contains(withID, "planlib") {
+		t.Fatalf("inbox table still references retired planlib command:\n%s", withID)
+	}
+
+	withoutID := FormatInboxTable([]map[string]any{
+		{"status": "pending", "decision_mode": "signed_git", "title": "Approve release"},
+	})
+	if !strings.Contains(withoutID, "ao approve <id>") {
+		t.Fatalf("expected generic signed_git fallback, got:\n%s", withoutID)
 	}
 }
