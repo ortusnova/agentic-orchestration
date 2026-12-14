@@ -31,6 +31,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
+	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 // hatchetEngine is an in-process Hatchet behind a Pomerium-like mTLS
@@ -38,6 +39,7 @@ import (
 // token, and counts the registrations and heartbeats.
 type hatchetEngine struct {
 	dispatcher.UnimplementedDispatcherServer
+	v1.UnimplementedAdminServiceServer
 
 	addr  string
 	token string
@@ -50,10 +52,11 @@ type hatchetEngine struct {
 	// reads, never embedded in its configuration.
 	certFile, keyFile, caFile, tokenFile string
 
-	mu        sync.Mutex
-	registers int
-	beats     int
-	sans      []string
+	mu          sync.Mutex
+	registers   int
+	beats       int
+	sans        []string
+	putWorkflow []*v1.CreateWorkflowVersionRequest
 }
 
 func newHatchetEngine(t *testing.T) *hatchetEngine {
@@ -100,6 +103,7 @@ func newHatchetEngine(t *testing.T) *hatchetEngine {
 	e := &hatchetEngine{addr: lis.Addr().String(), token: "hatchet-prod-token", caPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), ca: ca, caKey: key, tls: tlsCfg}
 	e.srv = grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
 	dispatcher.RegisterDispatcherServer(e.srv, e)
+	v1.RegisterAdminServiceServer(e.srv, e)
 	go func() { _ = e.srv.Serve(lis) }()
 	t.Cleanup(e.srv.Stop)
 	// The engine's directory holds the client certificate and the token the
@@ -114,6 +118,26 @@ func newHatchetEngine(t *testing.T) *hatchetEngine {
 	e.certFile, e.keyFile, e.caFile, e.tokenFile = filepath.Join(dir, "worker.crt"), filepath.Join(dir, "worker.key"), filepath.Join(dir, "ca.crt"), filepath.Join(dir, "hatchet-token")
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return e
+}
+
+func (e *hatchetEngine) PutWorkflow(ctx context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
+	if md, ok := metadata.FromIncomingContext(ctx); !ok || len(md.Get("authorization")) == 0 || md.Get("authorization")[0] != "Bearer "+e.token {
+		return nil, status.Error(codes.Unauthenticated, "missing or invalid bearer token")
+	}
+	e.mu.Lock()
+	e.putWorkflow = append(e.putWorkflow, req)
+	e.mu.Unlock()
+	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + req.GetName()}, nil
+}
+
+func (e *hatchetEngine) registeredWorkflowNames() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, 0, len(e.putWorkflow))
+	for _, wf := range e.putWorkflow {
+		out = append(out, wf.GetName())
+	}
+	return out
 }
 
 func writeFile(t *testing.T, path string, b []byte) {

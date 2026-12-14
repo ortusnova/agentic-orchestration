@@ -627,4 +627,26 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 	if !slices.Contains(r.Worker.Actions(), wantAction) {
 		t.Fatalf("worker actions = %v, want %q", r.Worker.Actions(), wantAction)
 	}
+
+	// Starting the Hatchet runtime must publish the ci-rehearsal workflow definition
+	// to Hatchet via v1.AdminService.PutWorkflow so ao-control triggers never fail
+	// with "workflow name not found".
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if slices.Contains(engine.registeredWorkflowNames(), cirehearsal.WorkflowName) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("HatchetRuntime.Run: %v", err)
+	}
+	if got := engine.registeredWorkflowNames(); !slices.Contains(got, cirehearsal.WorkflowName) {
+		t.Fatalf("registered workflows = %v, want %q", got, cirehearsal.WorkflowName)
+	}
 }
