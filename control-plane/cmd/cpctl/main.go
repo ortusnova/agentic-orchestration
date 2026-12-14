@@ -112,6 +112,7 @@ func initCmd(h home.Home, args []string, out io.Writer) error {
 	fs.StringVar(&up.Sortie, "sortie", "", "Sortie's base URL, http://host:port; empty: the compose project's")
 	fs.StringVar(&up.Egress, "egress", "", "the egress gate's base URL, http://host:port; empty: the compose project's")
 	fs.StringVar(&up.ReadOnlyMCP, "readonly-mcp", "", "opt-in: base URL for /mcp/ro/* read-only MCP routes, http://host:port; empty: disabled")
+	fs.StringVar(&up.Hatchet, "hatchet", "", "opt-in: Hatchet v1 gRPC engine upstream, h2c:// or http(s)://host:port; empty: disabled")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

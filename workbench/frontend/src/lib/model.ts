@@ -6,7 +6,7 @@ export type StatusClass = "done" | "prog" | "todo" | "cancelled";
 const ACTIVE_STATE = /progress|review|doing|active|started/i;
 
 export interface Badge {
-  kind: "ask" | "run" | "retry" | "budget";
+  kind: "run" | "retry" | "budget";
   label: string;
 }
 
@@ -52,23 +52,19 @@ export class GraphModel {
     return n.kind === "epic" ? n : this.byKey.get(this.doc.parents.find((p) => p.child === n.plan_key)?.parent ?? n.change);
   }
 
-  /** A story Sortie cancelled: in the tracker's cancel state. It is closed, but not done. */
   isCancelled(n: GraphNode | undefined): boolean {
     const cancel = this.doc.plan_states?.cancel;
-    // A store with signed decisions says it itself: cancelled, or retired by its replacement.
     if (n && (n.plan_status === "cancelled" || n.plan_status === "retired")) return true;
     return !!n && n.kind === "story" && !!n.tracker?.terminal && !!cancel && n.tracker.state.toLowerCase() === cancel.toLowerCase();
   }
 
   statusClass(n: GraphNode): StatusClass {
     if (n.kind === "epic") {
-      // A cancelled story no longer counts toward its epic.
       const stories = this.storiesOf(n.plan_key).filter((s) => !this.isCancelled(s));
       if (n.tracker?.terminal || (stories.length > 0 && stories.every((s) => this.isDone(s)))) return "done";
       if (stories.some((s) => this.statusClass(s) !== "todo") || (n.tracker && ACTIVE_STATE.test(n.tracker.state))) return "prog";
       return "todo";
     }
-    // Its pull requests delivered it: done, wherever the work was done.
     if (n.plan_status === "delivered") return "done";
     if (this.isCancelled(n)) return "cancelled";
     if (n.tracker?.terminal) return "done";
@@ -99,9 +95,6 @@ export class GraphModel {
   badge(n: GraphNode): Badge | null {
     if (n.kind === "story") return runtimeBadge(n);
     const badges = this.storiesOf(n.plan_key).map(runtimeBadge).filter((b): b is Badge => b !== null);
-    // A question waits on a person: it outranks every agent at work.
-    const asks = badges.filter((b) => b.kind === "ask").length;
-    if (asks) return { kind: "ask", label: asks === 1 ? "1 question" : `${asks} questions` };
     const running = badges.filter((b) => b.kind === "run").length;
     if (running) return { kind: "run", label: running === 1 ? "1 agent running" : `${running} agents running` };
     if (badges.some((b) => b.kind === "retry")) return { kind: "retry", label: "agent retrying" };
@@ -111,7 +104,6 @@ export class GraphModel {
 
   /** Not done, not started, and every blocker done. */
   isReady(n: GraphNode): boolean {
-    // A story waiting for a person (not approved, held, or in re-review) is not ready, whatever its blockers.
     if (n.plan_status && !["ready", "released"].includes(n.plan_status)) return false;
     return this.statusClass(n) === "todo" && !n.runtime && this.blockers(n.plan_key).every((b) => this.isDone(this.byKey.get(b)));
   }
@@ -119,10 +111,13 @@ export class GraphModel {
   identifier(n: GraphNode): string {
     return n.tracker?.identifier ?? n.plan_key;
   }
+
+  storyId(n: GraphNode): string {
+    return n.story_id ?? n.plan_key;
+  }
 }
 
 function runtimeBadge(n: GraphNode): Badge | null {
-  if (n.question) return { kind: "ask", label: "asks a question" };
   switch (n.runtime?.status) {
     case "running":
       return { kind: "run", label: `running · turn ${n.runtime.turn_count ?? 0}` };

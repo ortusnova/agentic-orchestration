@@ -1,39 +1,46 @@
-/** Sync and approval as the UI uses them; tests substitute a fake. */
-import { projectApi } from "./api";
+/** Sync retry and RBAC story decision actions backed by ao-control. */
+import { api, projectApi } from "./api";
 import type { Delivery, SyncStatus } from "./types";
 
-/** The plan syncs on its own; a planner can only retry a failed sync. */
+/** RBAC-gated story approval decisions; the backend enforces the approver role. */
+export interface StoryActions {
+  approve(storyId: string, reason?: string): Promise<unknown>;
+  reject(storyId: string, reason?: string): Promise<unknown>;
+  cancel(storyId: string, reason?: string): Promise<unknown>;
+}
+
 export interface SyncClient extends StoryActions {
   retry(): Promise<SyncStatus>;
 }
 
-/** What an approver does to stories. The backend checks the role. */
-export interface StoryActions {
-  approve(target: { keys?: string[]; epic?: string }): Promise<unknown>;
-  pullBack(key: string): Promise<unknown>;
-  cancel(key: string): Promise<unknown>;
-  supersede(key: string): Promise<unknown>;
-  /** Answer a parked story's question, through Sortie. */
-  answer(key: string, text: string): Promise<unknown>;
-  /** Give a story its session budget holds more sessions, through the Sortie that holds it. */
-  sessions?(key: string, sessions: number): Promise<unknown>;
-}
-
-/** Sync and story actions of one project. */
+/** Sync retry and RBAC story actions for one project. */
 export function httpSync(slug: string): SyncClient {
-  const api = projectApi(slug);
+  const p = projectApi(slug);
   return {
-    retry: () => api.retrySync(), approve: (t) => api.approve(t),
-    pullBack: (k) => api.pullBack(k), cancel: (k) => api.cancel(k), supersede: (k) => api.supersede(k),
-    answer: (k, text) => api.answer(k, text), sessions: (k, n) => api.grantSessions(k, n),
+    retry: () => p.retrySync(),
+    approve: (storyId, reason) => api.approveStory(storyId, reason ? { reason } : {}),
+    reject: (storyId, reason) => api.rejectStory(storyId, reason ? { reason } : {}),
+    cancel: (storyId, reason) => api.cancelStory(storyId, reason ? { reason } : {}),
   };
 }
 
 const STATUS_LABELS: Record<string, string> = {
-  needs_spec: "Needs a spec", draft: "Draft", held: "Held", ready: "Ready", released: "Released", frozen: "Started", needs_rereview: "Re-review",
-  building: "Building", in_review: "In review", click_proofs: "Waiting for click-proofs", merging: "Merging",
-  delivered: "Delivered", delivery_unconfirmed: "Not confirmed",
-  cancelled: "Cancelled", retired: "Retired", needs_revision: "Needs revision",
+  needs_spec: "Needs a spec",
+  draft: "Draft",
+  held: "Held",
+  ready: "Ready",
+  released: "Released",
+  frozen: "Started",
+  needs_rereview: "Re-review",
+  building: "Building",
+  in_review: "In review",
+  click_proofs: "Waiting for click-proofs",
+  merging: "Merging",
+  delivered: "Delivered",
+  delivery_unconfirmed: "Not confirmed",
+  cancelled: "Cancelled",
+  retired: "Retired",
+  needs_revision: "Needs revision",
 };
 
 /** The short label of a plan status. */
@@ -45,7 +52,7 @@ export function planStatusLabel(s: string | null | undefined): string {
 export function rereviewText(r: { reason: string; ref: string } | null | undefined): string {
   if (!r) return "";
   if (r.reason === "blocker_canceled") return `Its blocker ${r.ref} was cancelled. Approve it again if it still makes sense, or cancel it.`;
-  if (r.reason === "unverified_no_change") return `The agent said the work was already done, but its evidence could not be confirmed (${r.ref || "no citation"}). Supersede or cancel it.`;
+  if (r.reason === "unverified_no_change") return `The agent said the work was already done, but its evidence could not be confirmed (${r.ref || "no citation"}). Reject or cancel it.`;
   return r.ref ? `${r.reason}: ${r.ref}` : r.reason;
 }
 

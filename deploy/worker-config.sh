@@ -24,6 +24,8 @@ ORTUS_NOVA_USAGE_COMMAND=agent-usage
 # Where a machine's setup puts the egress CA's certificate, so it trusts
 # nono's interception of the credential hosts.
 ORTUS_NOVA_GUEST_CA=/usr/local/share/ca-certificates/ortus-egress.crt
+# Default Hatchet tenant bearer token path matching worker-daemon's config.
+ORTUS_NOVA_HATCHET_TOKEN_DEFAULT=/run/worker/hatchet-token
 
 # json_str S: S as a JSON string.
 json_str() {
@@ -98,12 +100,42 @@ host_nested() {
 # slots"): a host that gains memory gets more slots without a deploy. The
 # live free CPU, memory and disk still bound each job.
 render_worker_config() {
-  local out=$1 name=$2 url=$3 ca=$4 cert=$5 key=$6 cpca=$7 packs images nested=false slots=''
+  local out=$1 name=$2 url=$3 ca=$4 cert=$5 key=$6 cpca=$7 packs images nested=false slots='' hatchet_block=''
+  local hatchet_url hatchet_token_file hatchet_sticky hatchet_fields
   if [[ -n ${ORTUS_NOVA_WORKER_SLOTS:-} ]]; then
     [[ $ORTUS_NOVA_WORKER_SLOTS =~ ^[1-9][0-9]*$ ]] || { echo "ORTUS_NOVA_WORKER_SLOTS is $ORTUS_NOVA_WORKER_SLOTS; want a positive whole number, or unset to follow the host" >&2; return 1; }
     slots="
   \"run_slots\": $ORTUS_NOVA_WORKER_SLOTS,"
   fi
+  # Hatchet over Pomerium downstream_mtls: every worker uses its mTLS client
+  # certificate (control_plane.tls) together with the Hatchet tenant bearer
+  # token file (never embedded in worker.json).
+  hatchet_url=${ORTUS_NOVA_HATCHET_URL:-$url}
+  [[ $hatchet_url =~ ^https://[^[:space:]]+$ ]] \
+    || { echo "ORTUS_NOVA_HATCHET_URL is $hatchet_url; want an https:// Pomerium mTLS URL" >&2; return 1; }
+  hatchet_token_file=${ORTUS_NOVA_HATCHET_TOKEN_FILE:-$ORTUS_NOVA_HATCHET_TOKEN_DEFAULT}
+  [[ $hatchet_token_file == /* ]] \
+    || { echo "ORTUS_NOVA_HATCHET_TOKEN_FILE is $hatchet_token_file; want an absolute path" >&2; return 1; }
+  hatchet_sticky=${ORTUS_NOVA_HATCHET_STICKY:-true}
+  [[ $hatchet_sticky == true || $hatchet_sticky == false ]] \
+    || { echo "ORTUS_NOVA_HATCHET_STICKY is $hatchet_sticky; want true or false" >&2; return 1; }
+  hatchet_fields="\"url\": $(json_str "$hatchet_url"), \"token_file\": $(json_str "$hatchet_token_file"), \"sticky\": $hatchet_sticky"
+  if [[ -n ${ORTUS_NOVA_HATCHET_TENANT_ID:-} ]]; then
+    hatchet_fields+=", \"tenant_id\": $(json_str "$ORTUS_NOVA_HATCHET_TENANT_ID")"
+  fi
+  if [[ -n ${ORTUS_NOVA_HATCHET_BUNDLES_URL:-} ]]; then
+    hatchet_fields+=", \"bundles_url\": $(json_str "$ORTUS_NOVA_HATCHET_BUNDLES_URL")"
+  fi
+  if [[ -n ${ORTUS_NOVA_HATCHET_EGRESS_URL:-} ]]; then
+    hatchet_fields+=", \"egress_url\": $(json_str "$ORTUS_NOVA_HATCHET_EGRESS_URL")"
+  fi
+  if [[ -n ${ORTUS_NOVA_HATCHET_CONTROL_TOKEN_FILE:-} ]]; then
+    [[ $ORTUS_NOVA_HATCHET_CONTROL_TOKEN_FILE == /* ]] \
+      || { echo "ORTUS_NOVA_HATCHET_CONTROL_TOKEN_FILE is $ORTUS_NOVA_HATCHET_CONTROL_TOKEN_FILE; want an absolute path" >&2; return 1; }
+    hatchet_fields+=", \"control_token_file\": $(json_str "$ORTUS_NOVA_HATCHET_CONTROL_TOKEN_FILE")"
+  fi
+  hatchet_block="
+  \"hatchet\": {$hatchet_fields},"
   packs="$(json_str "$ORTUS_NOVA_AGENT_IMAGE"): $(json_str "$ORTUS_NOVA_PACK")"
   images="$(json_str "$ORTUS_NOVA_AGENT_IMAGE"): {
         \"env\": {\"NODE_EXTRA_CA_CERTS\": $(json_str "$ORTUS_NOVA_GUEST_CA"), \"IS_SANDBOX\": \"1\"},
@@ -133,7 +165,7 @@ render_worker_config() {
   "control_plane": {
     "url": $(json_str "$url"),
     "tls": {"cert_file": $(json_str "$cert"), "key_file": $(json_str "$key"), "ca_file": $(json_str "$cpca")}
-  },$slots
+  },$hatchet_block$slots
   "reserve": {"mem_gib": $ORTUS_NOVA_WORKER_RESERVE_MEM_GIB, "cpu": $ORTUS_NOVA_WORKER_RESERVE_CPU},
   "floor": {"disk_gib": $ORTUS_NOVA_WORKER_FLOOR_DISK_GIB},
   "smallest_job": {"cpu": 4, "mem_gib": 8, "disk_gib": 20},

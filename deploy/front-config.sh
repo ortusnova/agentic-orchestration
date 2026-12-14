@@ -17,6 +17,13 @@ ORTUS_NOVA_CP_PUBLIC_URL=${ORTUS_NOVA_CP_PUBLIC_URL:-https://$(hostname -f):${OR
 ORTUS_NOVA_NONO_PORT=${ORTUS_NOVA_NONO_PORT:-7690}
 ORTUS_NOVA_NONO_LIVE_PROOF_PORT=${ORTUS_NOVA_NONO_LIVE_PROOF_PORT:-7691}
 ORTUS_NOVA_EGRESS_GATE_PORT=${ORTUS_NOVA_EGRESS_GATE_PORT:-7692}
+# Optional Hatchet v1 gRPC engine upstream (for example h2c://127.0.0.1:7077)
+# fronted by Pomerium downstream_mtls so worker-daemon hosts connect over mTLS.
+ORTUS_NOVA_HATCHET_UPSTREAM=${ORTUS_NOVA_HATCHET_UPSTREAM:-}
+# Optional explicit Pomerium mTLS URL for Hatchet (defaults to the control
+# plane public URL when unset) and path to the Hatchet tenant bearer token.
+ORTUS_NOVA_HATCHET_URL=${ORTUS_NOVA_HATCHET_URL:-}
+ORTUS_NOVA_HATCHET_TOKEN_FILE=${ORTUS_NOVA_HATCHET_TOKEN_FILE:-}
 # The token files of each attempt whose GitHub tokens Sortie registered
 # with the egress gate, on the user's tmpfs (XDG_RUNTIME_DIR), never on
 # disk; the gate deletes an attempt's when it ends.
@@ -81,8 +88,16 @@ cpctl() {
 # every address. It replaces nothing that exists but Pomerium's certificate
 # when the host changes.
 front_init() {
-  cpctl init -public-url "$ORTUS_NOVA_CP_PUBLIC_URL" -address ":$(cp_public_port)" \
-    -sortie "http://127.0.0.1:$ORTUS_NOVA_SORTIE_PORT" -egress "http://127.0.0.1:$ORTUS_NOVA_EGRESS_GATE_PORT" > /dev/null
+  local args=(
+    -public-url "$ORTUS_NOVA_CP_PUBLIC_URL"
+    -address ":$(cp_public_port)"
+    -sortie "http://127.0.0.1:$ORTUS_NOVA_SORTIE_PORT"
+    -egress "http://127.0.0.1:$ORTUS_NOVA_EGRESS_GATE_PORT"
+  )
+  if [[ -n ${ORTUS_NOVA_HATCHET_UPSTREAM:-} ]]; then
+    args+=(-hatchet "$ORTUS_NOVA_HATCHET_UPSTREAM")
+  fi
+  cpctl init "${args[@]}" > /dev/null
 }
 
 # front_workers: each listed worker's name, one per line.

@@ -1,11 +1,10 @@
 <script lang="ts">
   import Login from "./components/Login.svelte";
-  import NewProject from "./components/NewProject.svelte";
   import ProjectsPage from "./components/ProjectsPage.svelte";
   import ProjectView from "./components/ProjectView.svelte";
   import { api } from "./lib/api";
   import { session } from "./lib/identity.svelte";
-  import { formatRoute, parseRoute, projectHref, type Route } from "./lib/router";
+  import { formatRoute, parseRoute, type Route } from "./lib/router";
 
   let signedIn: boolean | null = $state(null);
   // A sign-in the provider sent back with an error lands on #/signin?error=…
@@ -17,7 +16,7 @@
     route = parseRoute(location.hash);
   }
 
-  // Keep the URL on the project's current level and selection, without
+  // Keep the URL on the project's current level and selection without
   // adding a history entry for every click in the graph.
   $effect(() => {
     if (route.name !== "project") return;
@@ -59,8 +58,6 @@
 {:else if signedIn}
   {#if route.name === "projects"}
     <ProjectsPage />
-  {:else if route.name === "new"}
-    <NewProject oncreated={(p) => (location.hash = projectHref(p.slug))} />
   {:else}
     {#key route.slug}
       <ProjectView slug={route.slug} page={route.page} bind:view={route.view} onmissing={() => (location.hash = "#/")} />

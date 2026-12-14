@@ -99,6 +99,8 @@ type Upstreams struct {
 	Egress string `json:"egress,omitempty"`
 	// ReadOnlyMCP is the optional base URL for /mcp/ro/* read-only MCP routes.
 	ReadOnlyMCP string `json:"readonly_mcp,omitempty"`
+	// Hatchet is the optional Hatchet v1 gRPC engine upstream (h2c:// or https://host:port).
+	Hatchet string `json:"hatchet,omitempty"`
 }
 
 // validate checks each upstream that is set.
@@ -110,6 +112,12 @@ func (u Upstreams) validate() error {
 		p, err := url.Parse(f.v)
 		if err != nil || p.Scheme != "http" || p.Host == "" || (p.Path != "" && p.Path != "/") {
 			return fmt.Errorf("%s URL %q: want http://host:port", f.name, f.v)
+		}
+	}
+	if u.Hatchet != "" {
+		p, err := url.Parse(u.Hatchet)
+		if err != nil || (p.Scheme != "http" && p.Scheme != "https" && p.Scheme != "h2c") || p.Host == "" || p.User != nil || (p.Path != "" && p.Path != "/") || p.RawQuery != "" || p.Fragment != "" {
+			return fmt.Errorf("hatchet URL %q: want h2c:// or http(s)://host:port", u.Hatchet)
 		}
 	}
 	if u.Address != "" {
@@ -133,6 +141,9 @@ func (u Upstreams) apply(s *pomerium.Settings) {
 	}
 	if u.ReadOnlyMCP != "" {
 		s.ReadOnlyMCP = u.ReadOnlyMCP
+	}
+	if u.Hatchet != "" {
+		s.Hatchet = u.Hatchet
 	}
 }
 

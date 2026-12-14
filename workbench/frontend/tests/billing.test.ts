@@ -43,9 +43,8 @@ const NOW = 1_793_700_000;
 
 function baseWorker(extra: Partial<Worker> = {}): Worker {
   return {
-    name: "p1",
-    sortie: "p1",
-    remote: false,
+    id: "worker-01",
+    name: "worker-01",
     last_seen: NOW,
     slots: 4,
     slots_known: true,
@@ -54,12 +53,12 @@ function baseWorker(extra: Partial<Worker> = {}): Worker {
     used: { cpu: 4, mem_gib: 16, disk_gib: 100 },
     verdict: "moving",
     reasons: [],
-    lanes: [],
+    capabilities: ["nested", "linux/amd64"],
+    packs: ["go", "node"],
+    warm_baselines: ["debian-bookworm"],
     jobs: [],
     stuck: [],
     waits: [],
-    next: [],
-    unmanaged: [],
     draining: null,
     ...extra,
   };
@@ -102,6 +101,7 @@ function mixedEgress(): EgressUsage {
   return {
     configured: true,
     acp_gateway_configured: true,
+    acp_breaker: { state: "closed", trip_count: 0, blocked_count: 0 },
     billing_modes: {
       api: {
         billing_mode: "api",
@@ -343,10 +343,9 @@ describe("Shared billing formatters and null-safe sorting", () => {
 describe("RunState.svelte billing-mode rendering", () => {
   const baseRun = (extra: Partial<RunState>): RunState => ({
     status: "running",
-    worker: "p1",
-    sortie: "p1",
+    worker: "worker-01",
     slot: 1,
-    why: "build runs on p1",
+    why: "build runs on worker-01",
     release: null,
     kind: null,
     action: "open",
@@ -362,7 +361,6 @@ describe("RunState.svelte billing-mode rendering", () => {
       props: {
         run: baseRun({ billing_mode: "api", cost_usd: 0.42, total_tokens: 12000 }),
         story: "core/api",
-        canAct: true,
       },
     });
     await settle();
@@ -385,7 +383,6 @@ describe("RunState.svelte billing-mode rendering", () => {
           window_tokens_used: 42300,
         }),
         story: "core/sub-cal",
-        canAct: true,
       },
     });
     await settle();
@@ -411,7 +408,6 @@ describe("RunState.svelte billing-mode rendering", () => {
           window_tokens_used: 42300,
         }),
         story: "core/sub-uncal",
-        canAct: true,
       },
     });
     await settle();
@@ -428,7 +424,6 @@ describe("RunState.svelte billing-mode rendering", () => {
       props: {
         run: baseRun({ billing_mode: "local", cost_usd: null, total_tokens: 18100 }),
         story: "core/local",
-        canAct: true,
       },
     });
     await settle();
@@ -440,29 +435,29 @@ describe("RunState.svelte billing-mode rendering", () => {
   it("omits billing strip when run carries no billing telemetry", async () => {
     app = mount(RunStateView, {
       target: document.body,
-      props: { run: baseRun({}), story: "core/legacy", canAct: true },
+      props: { run: baseRun({}), story: "core/legacy" },
     });
     await settle();
     expect($("[data-run-billing]")).toBeNull();
   });
 });
 
-describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
+describe("WorkersPage.svelte Hatchet fleet and quota billing-mode dashboard", () => {
   function fleetWithBilling(): Fleet {
     return {
       generated_at: NOW,
-      sorties: [{ name: "p1", reachable: true, error: null }],
+      hatchet: { reachable: true, active_runs: 3, registered_workers: 1 },
       workers: [
         baseWorker({
           busy: 3,
           jobs: [
             {
-              identifier: "ONS-1",
+              identifier: "RUN-1",
               key: "core/api",
               label: "api",
               title: "API",
-              sortie: "p1",
-              worker: "p1",
+              worker: "worker-01",
+              workflow_run_id: "wf-1",
               phase: "build",
               phase_text: "build",
               stage: "build",
@@ -470,10 +465,7 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
               step_at: NOW - 10,
               started_at: NOW - 300,
               elapsed: 300,
-              ends_at: NOW + 600,
-              estimated: true,
               session_id: "s1",
-              watchable: true,
               hold: null,
               pull: null,
               slot: 1,
@@ -482,12 +474,12 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
               total_tokens: 12000,
             },
             {
-              identifier: "ONS-2",
+              identifier: "RUN-2",
               key: "core/sub",
               label: "sub",
               title: "Sub",
-              sortie: "p1",
-              worker: "p1",
+              worker: "worker-01",
+              workflow_run_id: "wf-2",
               phase: "build",
               phase_text: "build",
               stage: "build",
@@ -495,10 +487,7 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
               step_at: NOW - 10,
               started_at: NOW - 200,
               elapsed: 200,
-              ends_at: NOW + 600,
-              estimated: true,
               session_id: "s2",
-              watchable: true,
               hold: null,
               pull: null,
               slot: 2,
@@ -511,12 +500,12 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
               window_tokens_used: 42300,
             },
             {
-              identifier: "ONS-3",
+              identifier: "RUN-3",
               key: "core/local",
               label: "local",
               title: "Local",
-              sortie: "p1",
-              worker: "p1",
+              worker: "worker-01",
+              workflow_run_id: "wf-3",
               phase: "review",
               phase_text: "review",
               stage: "review",
@@ -524,10 +513,7 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
               step_at: NOW - 10,
               started_at: NOW - 100,
               elapsed: 100,
-              ends_at: NOW + 600,
-              estimated: true,
               session_id: "s3",
-              watchable: true,
               hold: null,
               pull: null,
               slot: 3,
@@ -559,9 +545,9 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
     await settle();
 
     // Worker Jobs table billing cells
-    expect(text("[data-job='ONS-1'] [data-job-billing='api']")).toBe("$0.42");
-    expect(text("[data-job='ONS-2'] [data-job-billing='subscription']")).toBe("42.3k tok · ~18% est. quota");
-    expect(text("[data-job='ONS-3'] [data-job-billing='local']")).toBe("local · 18.1k tok");
+    expect(text("[data-job='RUN-1'] [data-job-billing='api']")).toBe("$0.42");
+    expect(text("[data-job='RUN-2'] [data-job-billing='subscription']")).toBe("42.3k tok · ~18% est. quota");
+    expect(text("[data-job='RUN-3'] [data-job-billing='local']")).toBe("local · 18.1k tok");
 
     // Billing mode summary strip
     expect(text("[data-billing-modes] [data-billing-mode='api'] [data-mode-value]")).toBe("$0.42");
@@ -626,7 +612,7 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
     };
     app = mount(WorkersPage, {
       target: document.body,
-      props: { fleet: { generated_at: NOW, sorties: [], workers: [], pulls: [] }, slug: "core", egress },
+      props: { fleet: { generated_at: NOW, hatchet: { reachable: true }, workers: [], pulls: [] }, slug: "core", egress },
     });
     await settle();
     expect(text("[data-billing-modes] [data-billing-mode='subscription'] [data-mode-value]")).toBe("42.3k tok · calibrating");
@@ -644,7 +630,7 @@ describe("WorkersPage.svelte fleet and quota billing-mode dashboard", () => {
     };
     const fleet: Fleet = {
       generated_at: NOW,
-      sorties: [],
+      hatchet: { reachable: true },
       workers: [],
       pulls: [],
       billing_modes: {

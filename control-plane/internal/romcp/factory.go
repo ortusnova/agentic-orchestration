@@ -1,7 +1,6 @@
 package romcp
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -10,8 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,14 +23,23 @@ const ServerNameFactoryState = "factory-state"
 // directly from cp-egress's LLM metering store) without an extra HTTP round trip.
 type EgressUsageProvider func(ctx context.Context, job, workstreamID string) (any, error)
 
+// PlanningStateProvider returns read-only factory goals and OpenSpec plan
+// status in-process (for example in ao-control --role=all or --role=control)
+// without coupling romcp to control-plane persistence or HTTP packages.
+type PlanningStateProvider interface {
+	GetGoals(ctx context.Context, statusFilter string, limit int) (any, error)
+	GetPlanStatus(ctx context.Context, changeFilter, storyFilter string, limit int) (any, error)
+}
+
 // FactoryStateConfig configures the factory-state MCP server. Every backend is
 // optional; unconfigured backends degrade gracefully without breaking the rest.
 type FactoryStateConfig struct {
-	// PlanningStore is either a local filesystem directory (containing openspec/)
-	// or an http(s) URL serving read-only /api/v1/goals and /api/v1/plan/status.
-	PlanningStore          string `json:"planning_store,omitempty"`
-	PlanningStoreToken     string `json:"-"`
-	PlanningStoreTokenFile string `json:"planning_store_token_file,omitempty"`
+	// PlanningStore is an optional http(s) URL serving read-only /api/v1/goals
+	// and /api/v1/plan/status (used when PlanningProvider is nil).
+	PlanningStore          string                `json:"planning_store,omitempty"`
+	PlanningStoreToken     string                `json:"-"`
+	PlanningStoreTokenFile string                `json:"planning_store_token_file,omitempty"`
+	PlanningProvider       PlanningStateProvider `json:"-"`
 
 	// SortieURL optionally enriches get_plan_status with live Sortie state.
 	SortieURL              string `json:"sortie_url,omitempty"`
@@ -76,7 +82,7 @@ type FactoryStateConfig struct {
 }
 
 type factoryClient struct {
-	planningStoreDir   string
+	planningProvider   PlanningStateProvider
 	planningStoreURL   *url.URL
 	planningStoreToken string
 
@@ -161,6 +167,7 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	}
 
 	fc := &factoryClient{
+		planningProvider:    cfg.PlanningProvider,
 		planningStoreToken:  planToken,
 		sortieToken:         sortieToken,
 		forgeDefaultRepo:    strings.TrimSpace(cfg.ForgeDefaultRepo),
@@ -172,15 +179,11 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	}
 
 	if ps := strings.TrimSpace(cfg.PlanningStore); ps != "" {
-		if strings.HasPrefix(ps, "http://") || strings.HasPrefix(ps, "https://") {
-			u, err := parseHTTPURL(ps)
-			if err != nil {
-				return nil, fmt.Errorf("planning_store URL: %w", err)
-			}
-			fc.planningStoreURL = u
-		} else {
-			fc.planningStoreDir = filepath.Clean(ps)
+		u, err := parseHTTPURL(ps)
+		if err != nil {
+			return nil, fmt.Errorf("planning_store URL: %w", err)
 		}
+		fc.planningStoreURL = u
 	}
 	if strings.TrimSpace(cfg.SortieURL) != "" {
 		u, err := parseHTTPURL(cfg.SortieURL)
@@ -377,20 +380,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 			},
 			Handler: fc.getEgressSpend,
 		},
-		{
-			Descriptor: ToolDescriptor{
-				Name:        "list_pending_builds",
-				Description: "List merged builds pending release promotion for a deploy/target environment (read-only; returns empty list when no promotion queue backend is wired).",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"deploy_env":         map[string]any{"type": "string", "description": "Optional deploy environment filter (e.g. prod, dev)."},
-						"target_environment": map[string]any{"type": "string", "description": "Optional target environment filter (e.g. metal-prod, vm-rehearsal)."},
-					},
-				},
-			},
-			Handler: fc.listPendingBuilds,
-		},
 	}
 
 	return NewServer(ServerOptions{
@@ -404,27 +393,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		RequestTimeout:   timeout,
 		Logger:           cfg.Logger,
 	}, tools), nil
-}
-
-func (c *factoryClient) listPendingBuilds(_ context.Context, _ Identity, args map[string]any) (any, error) {
-	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
-		return nil, err
-	}
-	deployEnv, err := optString(args, "deploy_env")
-	if err != nil {
-		return nil, err
-	}
-	targetEnv, err := optString(args, "target_environment")
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"configured":         false,
-		"available":          true,
-		"deploy_env":         deployEnv,
-		"target_environment": targetEnv,
-		"builds":             []any{},
-	}, nil
 }
 
 func unconfiguredBackend(backend, msg string) map[string]any {
@@ -492,49 +460,48 @@ func (c *factoryClient) getGoals(ctx context.Context, _ Identity, args map[strin
 	if err != nil {
 		return nil, err
 	}
-	if c.planningStoreURL == nil && c.planningStoreDir == "" {
+	if c.planningProvider == nil && c.planningStoreURL == nil {
 		return unconfiguredBackend("planning_store", "planning_store is not configured"), nil
 	}
 
-	if c.planningStoreURL != nil {
-		auth := ""
-		if c.planningStoreToken != "" {
-			auth = "Bearer " + c.planningStoreToken
-		}
-		u := *c.planningStoreURL
-		u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/api/v1/goals"
-		if statusFilter != "" {
-			q := url.Values{}
-			q.Set("status", statusFilter)
-			u.RawQuery = q.Encode()
-		}
-		status, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
-		if err != nil && status == http.StatusNotFound {
-			u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/goals"
-			_, data, err = c.doGetJSON(ctx, u.String(), auth, nil)
-		}
+	if c.planningProvider != nil {
+		data, err := c.planningProvider.GetGoals(ctx, statusFilter, limit)
 		if err != nil {
 			return nil, fmt.Errorf("planning_store goals: %w", err)
 		}
 		return map[string]any{
 			"configured": true,
 			"available":  true,
-			"source":     "http",
+			"source":     "in_process",
 			"data":       data,
 		}, nil
 	}
 
-	goals, sourceFile, err := loadGoalsFromDir(c.planningStoreDir, statusFilter, limit)
+	auth := ""
+	if c.planningStoreToken != "" {
+		auth = "Bearer " + c.planningStoreToken
+	}
+	u := *c.planningStoreURL
+	u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/api/v1/goals"
+	q := url.Values{}
+	if statusFilter != "" {
+		q.Set("status", statusFilter)
+	}
+	q.Set("limit", strconv.Itoa(limit))
+	u.RawQuery = q.Encode()
+	status, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
+	if err != nil && status == http.StatusNotFound {
+		u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/goals"
+		_, data, err = c.doGetJSON(ctx, u.String(), auth, nil)
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("planning_store goals: %w", err)
 	}
 	return map[string]any{
-		"configured":  true,
-		"available":   true,
-		"source":      "filesystem",
-		"source_file": sourceFile,
-		"goals":       goals,
-		"total":       len(goals),
+		"configured": true,
+		"available":  true,
+		"source":     "http",
+		"data":       data,
 	}, nil
 }
 
@@ -556,7 +523,7 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 	if err != nil {
 		return nil, err
 	}
-	if c.planningStoreURL == nil && c.planningStoreDir == "" && c.sortieURL == nil {
+	if c.planningProvider == nil && c.planningStoreURL == nil && c.sortieURL == nil {
 		return unconfiguredBackend("planning_store", "planning_store is not configured"), nil
 	}
 
@@ -565,7 +532,14 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 		"available":  true,
 	}
 
-	if c.planningStoreURL != nil {
+	if c.planningProvider != nil {
+		data, err := c.planningProvider.GetPlanStatus(ctx, changeFilter, storyFilter, limit)
+		if err != nil {
+			return nil, fmt.Errorf("planning_store plan status: %w", err)
+		}
+		result["source"] = "in_process"
+		result["plan"] = data
+	} else if c.planningStoreURL != nil {
 		auth := ""
 		if c.planningStoreToken != "" {
 			auth = "Bearer " + c.planningStoreToken
@@ -579,6 +553,7 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 		if storyFilter != "" {
 			q.Set("story_id", storyFilter)
 		}
+		q.Set("limit", strconv.Itoa(limit))
 		u.RawQuery = q.Encode()
 		status, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
 		if err != nil && status == http.StatusNotFound {
@@ -590,16 +565,6 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 		}
 		result["source"] = "http"
 		result["plan"] = data
-	} else if c.planningStoreDir != "" {
-		changes, deliverables, err := loadPlanFromDir(c.planningStoreDir, changeFilter, storyFilter, limit)
-		if err != nil {
-			return nil, err
-		}
-		result["source"] = "filesystem"
-		result["changes"] = changes
-		result["deliverables"] = deliverables
-		result["change_count"] = len(changes)
-		result["deliverable_count"] = len(deliverables)
 	}
 
 	if c.sortieURL != nil {
@@ -1211,244 +1176,4 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map
 		"source":     "http",
 		"usage":      data,
 	}, nil
-}
-
-// --- Stdlib local planning_store readers (JSON + OpenSpec YAML subset) ---
-
-func loadGoalsFromDir(root, statusFilter string, limit int) ([]map[string]any, string, error) {
-	// 1. Check JSON goal manifests first.
-	for _, rel := range []string{"openspec/goals.json", "goals.json"} {
-		p := filepath.Join(root, rel)
-		if b, err := os.ReadFile(p); err == nil { // #nosec G304 -- configured planning_store path
-			var doc any
-			if err := json.Unmarshal(b, &doc); err != nil {
-				return nil, rel, fmt.Errorf("parse %s: %w", rel, err)
-			}
-			goals := extractGoalsJSON(doc, statusFilter, limit)
-			return goals, rel, nil
-		}
-	}
-	// 2. Check OpenSpec milestones.yaml (canonical goals/milestones file).
-	for _, rel := range []string{"openspec/milestones.yaml", "milestones.yaml", "openspec/goals.yaml"} {
-		p := filepath.Join(root, rel)
-		if b, err := os.ReadFile(p); err == nil { // #nosec G304 -- configured planning_store path
-			goals := parseSimpleYAMLList(string(b), []string{"milestones", "goals"}, statusFilter, limit)
-			return goals, rel, nil
-		}
-	}
-	// 3. Fallback: derive top-level planned changes from openspec/plan.yaml.
-	planPath := filepath.Join(root, "openspec", "plan.yaml")
-	if b, err := os.ReadFile(planPath); err == nil { // #nosec G304 -- configured planning_store path
-		changes := parseSimpleYAMLList(string(b), []string{"changes"}, statusFilter, limit)
-		return changes, "openspec/plan.yaml", nil
-	}
-	return nil, "", fmt.Errorf("planning_store %q has no goals.json, milestones.yaml, or openspec/plan.yaml", root)
-}
-
-func extractGoalsJSON(doc any, statusFilter string, limit int) []map[string]any {
-	var rawList []any
-	switch v := doc.(type) {
-	case []any:
-		rawList = v
-	case map[string]any:
-		if arr, ok := v["goals"].([]any); ok {
-			rawList = arr
-		} else if arr, ok := v["milestones"].([]any); ok {
-			rawList = arr
-		}
-	}
-	out := make([]map[string]any, 0, len(rawList))
-	for _, item := range rawList {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if statusFilter != "" && !strings.EqualFold(fmt.Sprint(m["status"]), statusFilter) {
-			continue
-		}
-		out = append(out, m)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
-}
-
-func loadPlanFromDir(root, changeFilter, storyFilter string, limit int) ([]map[string]any, []map[string]any, error) {
-	planPath := filepath.Join(root, "openspec", "plan.yaml")
-	planBytes, err := os.ReadFile(planPath) // #nosec G304 -- configured planning_store path
-	if err != nil {
-		return nil, nil, fmt.Errorf("read openspec/plan.yaml: %w", err)
-	}
-	rawChanges := parseSimpleYAMLList(string(planBytes), []string{"changes"}, "", 500)
-	changes := make([]map[string]any, 0, len(rawChanges))
-	deliverables := make([]map[string]any, 0)
-
-	for _, ch := range rawChanges {
-		name := fmt.Sprint(ch["name"])
-		if changeFilter != "" && name != changeFilter {
-			continue
-		}
-		changes = append(changes, ch)
-		if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
-			continue
-		}
-		bdPath := filepath.Join(root, "openspec", "changes", name, "breakdown.yaml")
-		bdBytes, err := os.ReadFile(bdPath) // #nosec G304 -- path derived from plan.yaml change name
-		if err != nil {
-			continue
-		}
-		items := parseSimpleYAMLList(string(bdBytes), []string{"deliverables"}, "", 500)
-		for _, d := range items {
-			d["change"] = name
-			id := fmt.Sprint(d["id"])
-			if storyFilter != "" && id != storyFilter && (name+"/"+id) != storyFilter {
-				continue
-			}
-			deliverables = append(deliverables, d)
-			if len(deliverables) >= limit {
-				break
-			}
-		}
-		if len(deliverables) >= limit {
-			break
-		}
-	}
-	if len(changes) > limit {
-		changes = changes[:limit]
-	}
-	return changes, deliverables, nil
-}
-
-// parseSimpleYAMLList parses flat/list-of-objects YAML sections used by
-// OpenSpec plan.yaml, milestones.yaml, and breakdown.yaml using Go stdlib only.
-func parseSimpleYAMLList(text string, sectionKeys []string, statusFilter string, limit int) []map[string]any {
-	var out []map[string]any
-	var cur map[string]any
-	inSection := false
-	itemIndent := -1
-	listKey := ""
-
-	flush := func() {
-		if cur == nil {
-			return
-		}
-		if statusFilter == "" || strings.EqualFold(fmt.Sprint(cur["status"]), statusFilter) {
-			if len(out) < limit {
-				out = append(out, cur)
-			}
-		}
-		cur = nil
-		listKey = ""
-	}
-
-	sc := bufio.NewScanner(strings.NewReader(text))
-	for sc.Scan() {
-		raw := sc.Text()
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(raw) - len(strings.TrimLeft(raw, " "))
-		if indent == 0 {
-			flush()
-			inSection = false
-			itemIndent = -1
-			for _, key := range sectionKeys {
-				if strings.HasPrefix(trimmed, key+":") {
-					inSection = true
-					break
-				}
-			}
-			continue
-		}
-		if !inSection {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") && (itemIndent == -1 || indent == itemIndent) {
-			flush()
-			itemIndent = indent
-			cur = map[string]any{}
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			if k, v, ok := splitYAMLKV(rest); ok {
-				cur[k] = parseYAMLScalarOrInlineList(v)
-				if v == "" {
-					listKey = k
-				}
-			}
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") && listKey != "" {
-			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			val = trimYAMLQuotes(val)
-			existing, _ := cur[listKey].([]any)
-			cur[listKey] = append(existing, val)
-			continue
-		}
-		if indent > itemIndent {
-			if k, v, ok := splitYAMLKV(trimmed); ok {
-				if v == "" {
-					listKey = k
-					cur[k] = []any{}
-				} else {
-					listKey = ""
-					cur[k] = parseYAMLScalarOrInlineList(v)
-				}
-			}
-		}
-	}
-	flush()
-	return out
-}
-
-func splitYAMLKV(line string) (string, string, bool) {
-	k, v, ok := strings.Cut(line, ":")
-	if !ok {
-		return "", "", false
-	}
-	k = strings.TrimSpace(k)
-	v = strings.TrimSpace(v)
-	if k == "" {
-		return "", "", false
-	}
-	return k, v, true
-}
-
-func parseYAMLScalarOrInlineList(v string) any {
-	if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
-		inner := strings.TrimSpace(v[1 : len(v)-1])
-		if inner == "" {
-			return []any{}
-		}
-		parts := strings.Split(inner, ",")
-		out := make([]any, 0, len(parts))
-		for _, p := range parts {
-			if s := trimYAMLQuotes(strings.TrimSpace(p)); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	if v == "true" {
-		return true
-	}
-	if v == "false" {
-		return false
-	}
-	if i, err := strconv.Atoi(v); err == nil {
-		return i
-	}
-	return trimYAMLQuotes(v)
-}
-
-func trimYAMLQuotes(s string) string {
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
-		}
-	}
-	return s
 }
