@@ -1,0 +1,303 @@
+// Package cirehearsal implements outbound GitHub App PR polling, fail-closed
+// changed-file classification, authenticated internal CI rehearsal triggering
+// (POST /api/v1/ci/rehearse), and GitHub Check Run lifecycle reporting for
+// Hatchet warm-vm CI rehearsals (ready to mount in ao-control --role=control).
+package cirehearsal
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	// CheckRunName is the exact GitHub Check Run name preserved for branch
+	// rulesets and engineering gate evaluation.
+	CheckRunName = "warm-vm"
+
+	// WorkflowName is the Hatchet workflow dispatched for runtime PR rehearsals.
+	WorkflowName = "ci-rehearsal"
+
+	// PathRehearse is the authenticated internal HTTP endpoint for triggering
+	// a PR rehearsal on demand (zero public inbound webhook exposure).
+	PathRehearse = "/api/v1/ci/rehearse"
+
+	// DefaultPackName is the default smolvm machine pack required for warm-vm CI.
+	DefaultPackName = "homelab.smolmachine"
+
+	// DefaultBaselineName is the default fast-vm-sandboxes warm baseline required
+	// for warm-vm CI.
+	DefaultBaselineName = "ci-master"
+
+	// DefaultBackendName is the sandbox backend required for nested warm-vm CI.
+	DefaultBackendName = "smolvm"
+
+	// DefaultPollInterval is the default outbound GitHub PR polling cadence.
+	DefaultPollInterval = 20 * time.Second
+
+	// DefaultRehearsalTimeout is the fail-closed upper bound waiting for a
+	// dispatched Hatchet ci-rehearsal run to complete.
+	DefaultRehearsalTimeout = 45 * time.Minute
+
+	// DefaultTokenRefreshLeeway proactively refreshes cached GitHub App
+	// installation tokens ahead of expiry.
+	DefaultTokenRefreshLeeway = 5 * time.Minute
+
+	// Check Run statuses defined by the GitHub Checks API.
+	CheckStatusQueued     = "queued"
+	CheckStatusInProgress = "in_progress"
+	CheckStatusCompleted  = "completed"
+
+	// Check Run conclusions emitted by this package.
+	ConclusionSuccess = "success"
+	ConclusionFailure = "failure"
+
+	// Scalar Hatchet DesiredWorkerLabels comparator names matching Hatchet v1 gRPC.
+	ComparatorEqual    = "EQUAL"
+	ComparatorNotEqual = "NOT_EQUAL"
+)
+
+var (
+	// ErrInvalidConfig indicates missing or malformed service/client configuration.
+	ErrInvalidConfig = errors.New("cirehearsal: invalid configuration")
+	// ErrInvalidRequest indicates a malformed or policy-invalid rehearsal request.
+	ErrInvalidRequest = errors.New("cirehearsal: invalid request")
+	// ErrRepoNotConfigured indicates a trigger targeted a repository not in the configured allowlist.
+	ErrRepoNotConfigured = errors.New("cirehearsal: repository is not configured")
+)
+
+var (
+	ownerNameRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
+	repoPartRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	commitSHARe = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+	tokenTextRe = regexp.MustCompile(`^[\x21-\x7e]+$`)
+)
+
+// PullRequest describes an open GitHub pull request discovered via outbound polling.
+type PullRequest struct {
+	Number  int    `json:"number"`
+	Title   string `json:"title,omitempty"`
+	HeadSHA string `json:"head_sha"`
+	HeadRef string `json:"head_ref,omitempty"`
+	BaseRef string `json:"base_ref,omitempty"`
+	HTMLURL string `json:"html_url,omitempty"`
+	Draft   bool   `json:"draft,omitempty"`
+	State   string `json:"state,omitempty"`
+}
+
+// ChangedFile is one file reported by GitHub's PR files endpoint.
+type ChangedFile struct {
+	Filename         string `json:"filename"`
+	Status           string `json:"status,omitempty"`
+	PreviousFilename string `json:"previous_filename,omitempty"`
+}
+
+// Classification is the fail-closed result of ClassifyChangedFiles.
+type Classification struct {
+	NeedsRehearsal bool     `json:"needs_rehearsal"`
+	Reason         string   `json:"reason"`
+	Summary        string   `json:"summary"`
+	RuntimeFiles   []string `json:"runtime_files,omitempty"`
+	DocsOnlyFiles  []string `json:"docs_only_files,omitempty"`
+}
+
+// CheckRunOutput carries the markdown title, summary, and detailed text for a
+// GitHub Check Run.
+type CheckRunOutput struct {
+	Title   string `json:"title"`
+	Summary string `json:"summary"`
+	Text    string `json:"text,omitempty"`
+}
+
+// CheckRunRequest creates or updates a GitHub Check Run.
+type CheckRunRequest struct {
+	Name        string          `json:"name,omitempty"`
+	HeadSHA     string          `json:"head_sha,omitempty"`
+	Status      string          `json:"status,omitempty"`
+	Conclusion  string          `json:"conclusion,omitempty"`
+	DetailsURL  string          `json:"details_url,omitempty"`
+	ExternalID  string          `json:"external_id,omitempty"`
+	StartedAt   *time.Time      `json:"started_at,omitempty"`
+	CompletedAt *time.Time      `json:"completed_at,omitempty"`
+	Output      *CheckRunOutput `json:"output,omitempty"`
+}
+
+// CheckRun is the GitHub Check Run record returned by create/update operations.
+type CheckRun struct {
+	ID         int64           `json:"id"`
+	Name       string          `json:"name"`
+	HeadSHA    string          `json:"head_sha"`
+	Status     string          `json:"status"`
+	Conclusion string          `json:"conclusion,omitempty"`
+	HTMLURL    string          `json:"html_url,omitempty"`
+	DetailsURL string          `json:"details_url,omitempty"`
+	ExternalID string          `json:"external_id,omitempty"`
+	Output     *CheckRunOutput `json:"output,omitempty"`
+}
+
+// DesiredLabel mirrors Hatchet v1 gRPC DesiredWorkerLabels using scalar string
+// or int32 values so control-plane dispatchers and tests inspect exact routing
+// predicates without pulling in protobuf/gRPC dependencies.
+type DesiredLabel struct {
+	StrValue   *string `json:"str_value,omitempty"`
+	IntValue   *int32  `json:"int_value,omitempty"`
+	Required   bool    `json:"required"`
+	Comparator string  `json:"comparator"`
+}
+
+// DispatchRequest is the structured payload dispatched to Hatchet's
+// ci-rehearsal workflow.
+type DispatchRequest struct {
+	Repository          string                  `json:"repository"`
+	PRNumber            int                     `json:"pr_number"`
+	HeadSHA             string                  `json:"head_sha"`
+	BaseRef             string                  `json:"base_ref,omitempty"`
+	HeadRef             string                  `json:"head_ref,omitempty"`
+	CheckRunID          int64                   `json:"check_run_id"`
+	DeployEnv           string                  `json:"deploy_env"`
+	Pack                string                  `json:"pack"`
+	Baseline            string                  `json:"baseline"`
+	BaselineCompatHash  string                  `json:"baseline_compat_hash,omitempty"`
+	ChangedFiles        []string                `json:"changed_files,omitempty"`
+	WorkstreamID        string                  `json:"workstream_id,omitempty"`
+	DesiredWorkerLabels map[string]DesiredLabel `json:"desired_worker_labels"`
+	RequestedBy         string                  `json:"requested_by,omitempty"`
+	Timeout             time.Duration           `json:"timeout,omitempty"`
+}
+
+// DispatchReceipt acknowledges a queued Hatchet ci-rehearsal workflow run.
+type DispatchReceipt struct {
+	WorkflowRunID string `json:"workflow_run_id"`
+	RunURL        string `json:"run_url,omitempty"`
+	Accepted      bool   `json:"accepted"`
+}
+
+// RehearsalOutcome is the terminal result reported for a dispatched rehearsal.
+type RehearsalOutcome struct {
+	Conclusion   string        `json:"conclusion"`
+	Summary      string        `json:"summary"`
+	DetailsText  string        `json:"details_text,omitempty"`
+	RunURL       string        `json:"run_url,omitempty"`
+	Duration     time.Duration `json:"duration,omitempty"`
+	WorkerID     string        `json:"worker_id,omitempty"`
+	BaselineHash string        `json:"baseline_hash,omitempty"`
+	Error        string        `json:"error,omitempty"`
+}
+
+// NormalizeLabelSlug normalizes a pack or warm baseline name into a lowercase
+// ASCII snake_case slug matching worker-daemon/internal/hatchet.NormalizeLabelSlug.
+func NormalizeLabelSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSep := true
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastSep = false
+			continue
+		}
+		if !lastSep {
+			b.WriteByte('_')
+			lastSep = true
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+// PackLabelKey returns the scalar Hatchet worker label key for an installed
+// smolvm pack (e.g., "homelab.smolmachine" -> "pack_homelab_smolmachine").
+func PackLabelKey(pack string) string {
+	slug := NormalizeLabelSlug(pack)
+	if slug == "" {
+		return ""
+	}
+	return "pack_" + slug
+}
+
+// BaselineLabelKey returns the scalar Hatchet worker label key for a warm
+// baseline (e.g., "ci-master" -> "baseline_ci_master").
+func BaselineLabelKey(baseline string) string {
+	slug := NormalizeLabelSlug(baseline)
+	if slug == "" {
+		return ""
+	}
+	return "baseline_" + slug
+}
+
+// BuildDesiredWorkerLabels builds the exact scalar Hatchet DesiredWorkerLabels
+// required to route a warm-vm ci-rehearsal step onto a capable nested worker.
+func BuildDesiredWorkerLabels(deployEnv, pack, baseline, compatHash string) (map[string]DesiredLabel, error) {
+	env := strings.TrimSpace(deployEnv)
+	if env == "" {
+		return nil, fmt.Errorf("%w: deploy_env is required", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(pack) == "" {
+		pack = DefaultPackName
+	}
+	packKey := PackLabelKey(pack)
+	if packKey == "" {
+		return nil, fmt.Errorf("%w: invalid pack name %q", ErrInvalidConfig, pack)
+	}
+	if strings.TrimSpace(baseline) == "" {
+		baseline = DefaultBaselineName
+	}
+	baselineKey := BaselineLabelKey(baseline)
+	if baselineKey == "" {
+		return nil, fmt.Errorf("%w: invalid baseline name %q", ErrInvalidConfig, baseline)
+	}
+
+	reqStr := func(val, comp string) DesiredLabel {
+		v := val
+		return DesiredLabel{
+			StrValue:   &v,
+			Required:   true,
+			Comparator: comp,
+		}
+	}
+
+	out := map[string]DesiredLabel{
+		"deploy_env":         reqStr(env, ComparatorEqual),
+		"nested":             reqStr("true", ComparatorEqual),
+		"backend":            reqStr(DefaultBackendName, ComparatorEqual),
+		packKey:              reqStr("true", ComparatorEqual),
+		"pressure_gate_open": reqStr("true", ComparatorEqual),
+	}
+	if hash := strings.TrimSpace(compatHash); hash != "" {
+		out[baselineKey] = reqStr(hash, ComparatorEqual)
+	} else {
+		out[baselineKey] = reqStr("", ComparatorNotEqual)
+	}
+	return out, nil
+}
+
+// SplitGitHubRepo validates and canonicalizes an "owner/repo" GitHub repository
+// identifier fail-closed.
+func SplitGitHubRepo(full string) (owner, repo string, err error) {
+	o, r, ok := strings.Cut(strings.TrimSpace(full), "/")
+	if !ok || o == "" || r == "" || strings.Contains(r, "/") {
+		return "", "", fmt.Errorf("%w: invalid repository %q (want owner/repo)", ErrInvalidRequest, full)
+	}
+	if !ownerNameRe.MatchString(o) {
+		return "", "", fmt.Errorf("%w: invalid repository owner %q in %q", ErrInvalidRequest, o, full)
+	}
+	if !repoPartRe.MatchString(r) || r == "." || r == ".." || strings.HasPrefix(r, "-") || strings.HasSuffix(strings.ToLower(r), ".git") {
+		return "", "", fmt.Errorf("%w: invalid repository name %q in %q", ErrInvalidRequest, r, full)
+	}
+	return strings.ToLower(o), strings.ToLower(r), nil
+}
+
+// ValidateCommitSHA validates and normalizes a Git commit SHA fail-closed.
+func ValidateCommitSHA(sha string) (string, error) {
+	trimmed := strings.TrimSpace(sha)
+	if !commitSHARe.MatchString(trimmed) {
+		return "", fmt.Errorf("%w: invalid head_sha %q", ErrInvalidRequest, sha)
+	}
+	return strings.ToLower(trimmed), nil
+}

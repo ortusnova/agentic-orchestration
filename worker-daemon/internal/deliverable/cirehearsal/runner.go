@@ -1,0 +1,594 @@
+package cirehearsal
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+)
+
+// AttemptTokenRequest asks control-plane for a scoped attempt token bound to
+// the ci-rehearsal run and target repository.
+type AttemptTokenRequest struct {
+	WorkstreamID string
+	Repository   string
+	PRNumber     int
+	HeadSHA      string
+	Flow         string
+}
+
+// AttemptToken is an opaque attempt credential returned by control-plane.
+type AttemptToken struct {
+	Token     string
+	ExpiresAt time.Time
+}
+
+// AttemptTokenAcquirer acquires a short-lived attempt token from control-plane
+// so sandbox egress authenticates cleanly with zero host-local static tokens.
+type AttemptTokenAcquirer interface {
+	AcquireAttemptToken(ctx context.Context, req AttemptTokenRequest) (AttemptToken, error)
+}
+
+// EgressPolicyResolver resolves the sandbox virtio-net / egress allowlist for
+// a repository. Returning a non-nil Network enforces --block-private plus
+// explicit deny CIDRs and allowed host patterns (never unfiltered --net).
+type EgressPolicyResolver interface {
+	ResolveRepoEgress(ctx context.Context, repo string) (*machine.Network, error)
+}
+
+// CheckRunReporter optionally reports the structured rehearsal outcome back to
+// control-plane/GitHub Check Runs.
+type CheckRunReporter interface {
+	ReportCheckRun(ctx context.Context, result RehearsalResult) error
+}
+
+// RunnerConfig configures a worker-daemon ci-rehearsal Runner.
+type RunnerConfig struct {
+	// WorkerID identifies this worker-daemon host in results and machine labels.
+	WorkerID string
+	// DeployEnv is this worker's deploy_env for strict isolation.
+	DeployEnv string
+	// Labels returns this worker's live capability, pack, baseline, and PSI
+	// pressure labels for defense-in-depth capability verification.
+	Labels func() hatchet.WorkerLabels
+	// Backend provisions isolated CoW smolvm sandboxes (required for execution).
+	Backend machine.Backend
+	// PackPaths maps pack names (e.g., "homelab.smolmachine") to host pack files.
+	PackPaths map[string]string
+	// Cache configures the five fast-vm-sandboxes acceleration levers.
+	Cache CacheConfig
+	// Tokens optionally acquires per-attempt egress tokens from control-plane.
+	Tokens AttemptTokenAcquirer
+	// Egress optionally resolves repository-scoped egress policy.
+	Egress EgressPolicyResolver
+	// Reporter optionally pushes structured results to Check Run reporting.
+	Reporter CheckRunReporter
+	// Cgroup optionally overrides the back-seat cgroup v2 slice for unified PSI
+	// resource accounting (defaults to machine.DefaultCgroup()).
+	Cgroup *machine.Cgroup
+	// GuestUser defaults to DefaultGuestUser ("builder").
+	GuestUser string
+	// CPUs, MemMiB, and DiskGiB size the CoW smolvm sandbox.
+	CPUs    int
+	MemMiB  int
+	DiskGiB int
+	// RunURLBase optionally formats RunURL when not provided in input.
+	RunURLBase string
+	// Now optionally overrides the clock for deterministic tests.
+	Now func() time.Time
+	// Logger receives structured diagnostics (never logs tokens).
+	Logger *slog.Logger
+}
+
+// Runner executes Hatchet ci-rehearsal steps inside isolated CoW smolvm
+// sandboxes while enforcing capability matching, fail-closed ENV=vm isolation,
+// and all five fast-vm-sandboxes caches.
+type Runner struct {
+	cfg   RunnerConfig
+	cache CacheConfig
+	nowFn func() time.Time
+	log   *slog.Logger
+}
+
+// NewRunner validates cfg and builds a ready ci-rehearsal Runner.
+func NewRunner(cfg RunnerConfig) (*Runner, error) {
+	if strings.TrimSpace(cfg.WorkerID) == "" {
+		return nil, fmt.Errorf("%w: worker_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(cfg.DeployEnv) == "" {
+		return nil, fmt.Errorf("%w: deploy_env is required", ErrInvalidInput)
+	}
+	if cfg.Backend == nil {
+		return nil, fmt.Errorf("%w: machine backend is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(cfg.GuestUser) == "" {
+		cfg.GuestUser = DefaultGuestUser
+	}
+	if cfg.Cgroup == nil {
+		def := machine.DefaultCgroup()
+		cfg.Cgroup = &def
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	cache := cfg.Cache.Resolve()
+	if err := validateCachePathsNoMetal(cache); err != nil {
+		return nil, err
+	}
+	return &Runner{
+		cfg:   cfg,
+		cache: cache,
+		nowFn: nowFn,
+		log:   log,
+	}, nil
+}
+
+// Execute validates capabilities and ENV=vm boundaries, performs defense-in-depth
+// path classification, provisions an isolated CoW smolvm sandbox with all five
+// fast-vm-sandboxes acceleration levers, and returns a structured RehearsalResult.
+func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResult, error) {
+	start := r.nowFn()
+	if err := in.Validate(); err != nil {
+		return RehearsalResult{}, err
+	}
+
+	req := StepRequirements(in.DeployEnv, in.Pack, in.Baseline, in.BaselineCompatHash)
+	req.WorkstreamID = in.WorkstreamID
+
+	// Defense-in-depth capability & PSI pressure verification on the worker:
+	// a worker lacking homelab.smolmachine, ci-master, nested=true, or open PSI
+	// headroom refuses fail-closed with typed refusal codes (pack:..., baseline:...)
+	// without accepting and faulting.
+	var workerLabels hatchet.WorkerLabels
+	hasLabels := false
+	if r.cfg.Labels != nil {
+		workerLabels = r.cfg.Labels()
+		hasLabels = true
+		match := hatchet.Match(workerLabels, req)
+		if !match.Allowed {
+			return RehearsalResult{}, fmt.Errorf("%w: %s", hatchet.ErrStepRefused, match.Reason)
+		}
+	}
+
+	// Defense-in-depth docs/specs-only short-circuit when changed files are
+	// explicitly supplied and ALL of them are docs/specs-only. Empty list fails
+	// closed and proceeds with full rehearsal.
+	if len(in.ChangedFiles) > 0 {
+		cls := ClassifyChangedPaths(in.ChangedFiles)
+		if !cls.NeedsRehearsal {
+			dur := r.nowFn().Sub(start)
+			res := RehearsalResult{
+				Conclusion:      ConclusionSuccess,
+				Summary:         cls.Summary,
+				RunURL:          r.resolveRunURL(in),
+				Duration:        dur,
+				DurationMS:      dur.Milliseconds(),
+				WorkerID:        r.cfg.WorkerID,
+				SkippedDocsOnly: true,
+				CheckRunID:      in.CheckRunID,
+				Repository:      in.Repository,
+				PRNumber:        in.PRNumber,
+				HeadSHA:         in.HeadSHA,
+				ExitCode:        0,
+			}
+			if r.cfg.Reporter != nil {
+				if repErr := r.cfg.Reporter.ReportCheckRun(ctx, res); repErr != nil {
+					return res, fmt.Errorf("cirehearsal: report docs-only check run: %w", repErr)
+				}
+			}
+			return res, nil
+		}
+	}
+
+	baselineHash, err := r.resolveBaselineHash(in.Baseline, in.BaselineCompatHash, workerLabels, hasLabels)
+	if err != nil {
+		return RehearsalResult{}, err
+	}
+
+	packPath := strings.TrimSpace(r.cfg.PackPaths[in.Pack])
+	if packPath == "" {
+		return RehearsalResult{}, fmt.Errorf("%w: %q", ErrMissingPack, in.Pack)
+	}
+
+	attemptToken := strings.TrimSpace(in.AttemptToken)
+	if attemptToken == "" && r.cfg.Tokens != nil {
+		tok, terr := r.cfg.Tokens.AcquireAttemptToken(ctx, AttemptTokenRequest{
+			WorkstreamID: in.WorkstreamID,
+			Repository:   in.Repository,
+			PRNumber:     in.PRNumber,
+			HeadSHA:      in.HeadSHA,
+			Flow:         "egress",
+		})
+		if terr != nil {
+			return RehearsalResult{}, fmt.Errorf("cirehearsal: acquire attempt token: %w", terr)
+		}
+		attemptToken = strings.TrimSpace(tok.Token)
+		if attemptToken == "" {
+			return RehearsalResult{}, errors.New("cirehearsal: attempt token acquirer returned empty token")
+		}
+	}
+
+	var egressNet *machine.Network
+	if r.cfg.Egress != nil {
+		egressNet, err = r.cfg.Egress.ResolveRepoEgress(ctx, in.Repository)
+		if err != nil {
+			return RehearsalResult{}, fmt.Errorf("cirehearsal: resolve repo egress policy: %w", err)
+		}
+	} else if len(in.EgressHosts) > 0 {
+		egressNet = defaultRepoNetwork(in.EgressHosts)
+	}
+
+	timeout := DefaultTimeout
+	if in.TimeoutSeconds > 0 {
+		timeout = time.Duration(in.TimeoutSeconds) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	spec, execSpec, levers := r.buildSandboxPlan(in, packPath, baselineHash, attemptToken, egressNet)
+
+	m, err := r.cfg.Backend.Create(runCtx, spec)
+	if err != nil {
+		return r.finalizeFailure(ctx, start, in, baselineHash, levers, -1, fmt.Errorf("create CoW smolvm sandbox: %w", err))
+	}
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cleanupCancel()
+		_ = m.Stop(cleanupCtx)
+		_ = m.Delete(cleanupCtx)
+	}()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	execSpec.Stdout = &stdoutBuf
+	execSpec.Stderr = &stderrBuf
+
+	exitCode, execErr := m.Exec(runCtx, execSpec)
+	dur := r.nowFn().Sub(start)
+
+	res := RehearsalResult{
+		RunURL:       r.resolveRunURL(in),
+		Duration:     dur,
+		DurationMS:   dur.Milliseconds(),
+		WorkerID:     r.cfg.WorkerID,
+		BaselineHash: baselineHash,
+		CheckRunID:   in.CheckRunID,
+		Repository:   in.Repository,
+		PRNumber:     in.PRNumber,
+		HeadSHA:      in.HeadSHA,
+		ExitCode:     exitCode,
+		CacheLevers:  levers,
+	}
+
+	if execErr != nil || exitCode != 0 {
+		res.Conclusion = ConclusionFailure
+		if execErr != nil {
+			res.Error = execErr.Error()
+			res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d): %s", r.cfg.WorkerID, exitCode, execErr.Error())
+		} else {
+			tail := tailOutput(stderrBuf.String(), stdoutBuf.String())
+			res.Error = fmt.Sprintf("rehearsal exited with status %d", exitCode)
+			if tail != "" {
+				res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d): %s", r.cfg.WorkerID, exitCode, tail)
+			} else {
+				res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d)", r.cfg.WorkerID, exitCode)
+			}
+		}
+	} else {
+		res.Conclusion = ConclusionSuccess
+		res.Summary = fmt.Sprintf("warm-vm rehearsal passed on %s (baseline %s=%s, %d fast-vm-sandboxes levers, %s).",
+			r.cfg.WorkerID, in.Baseline, baselineHash, len(levers), dur.Round(time.Millisecond))
+	}
+
+	r.log.Info("completed ci-rehearsal execution",
+		slog.String("repo", in.Repository),
+		slog.Int("pr_number", in.PRNumber),
+		slog.String("head_sha", in.HeadSHA),
+		slog.String("conclusion", res.Conclusion),
+		slog.Int("exit_code", res.ExitCode),
+		slog.String("baseline_hash", res.BaselineHash),
+	)
+
+	if r.cfg.Reporter != nil {
+		if repErr := r.cfg.Reporter.ReportCheckRun(ctx, res); repErr != nil {
+			return res, fmt.Errorf("cirehearsal: report check run outcome: %w", repErr)
+		}
+	}
+	return res, nil
+}
+
+func (r *Runner) finalizeFailure(ctx context.Context, start time.Time, in RehearsalInput, baselineHash string, levers []string, exitCode int, cause error) (RehearsalResult, error) {
+	dur := r.nowFn().Sub(start)
+	res := RehearsalResult{
+		Conclusion:   ConclusionFailure,
+		Summary:      fmt.Sprintf("warm-vm rehearsal failed on %s: %s", r.cfg.WorkerID, cause.Error()),
+		RunURL:       r.resolveRunURL(in),
+		Duration:     dur,
+		DurationMS:   dur.Milliseconds(),
+		WorkerID:     r.cfg.WorkerID,
+		BaselineHash: baselineHash,
+		CheckRunID:   in.CheckRunID,
+		Repository:   in.Repository,
+		PRNumber:     in.PRNumber,
+		HeadSHA:      in.HeadSHA,
+		ExitCode:     exitCode,
+		CacheLevers:  levers,
+		Error:        cause.Error(),
+	}
+	if r.cfg.Reporter != nil {
+		_ = r.cfg.Reporter.ReportCheckRun(ctx, res)
+	}
+	return res, cause
+}
+
+func (r *Runner) resolveBaselineHash(name, wantHash string, labels hatchet.WorkerLabels, hasLabels bool) (string, error) {
+	if hasLabels && len(labels.Baselines) > 0 {
+		if have, ok := labels.Baselines[name]; ok && strings.TrimSpace(have) != "" {
+			have = strings.TrimSpace(have)
+			if wantHash != "" && have != wantHash {
+				return "", fmt.Errorf("%w: baseline %q hash %q != %q", ErrBaselineMismatch, name, have, wantHash)
+			}
+			return have, nil
+		}
+	}
+	if r.cache.BaselinesDir != "" {
+		for _, b := range hostinfo.DiscoverBaselines(r.cache.BaselinesDir) {
+			if b.Name == name {
+				have := b.LabelValue()
+				if wantHash != "" && have != wantHash {
+					return "", fmt.Errorf("%w: baseline %q hash %q != %q", ErrBaselineMismatch, name, have, wantHash)
+				}
+				return have, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w: warm baseline %q not found on worker %s", ErrBaselineMismatch, name, r.cfg.WorkerID)
+}
+
+func (r *Runner) buildSandboxPlan(in RehearsalInput, packPath, baselineHash, attemptToken string, egressNet *machine.Network) (machine.Spec, machine.Exec, []string) {
+	jobID := in.WorkstreamID
+	if jobID == "" {
+		jobID = fmt.Sprintf("ci-%s-pr%d-%s", hatchet.NormalizeLabelSlug(in.Repository), in.PRNumber, shortSHA(in.HeadSHA))
+	}
+	machineName := sanitizeMachineName(jobID)
+
+	var mounts []machine.Mount
+	var levers []string
+	envMap := map[string]string{
+		"ENV":                         TargetEnvVM,
+		"CI_REHEARSAL":                "1",
+		"IS_SANDBOX":                  "1",
+		"CI_REPOSITORY":               in.Repository,
+		"CI_PR_NUMBER":                strconv.Itoa(in.PRNumber),
+		"CI_HEAD_SHA":                 in.HeadSHA,
+		"VMHOST_CACHE":                GuestVMHostCacheDir,
+		"VMHOST_BASELINE":             in.Baseline,
+		"VMHOST_BASELINE_COMPAT_HASH": baselineHash,
+	}
+	if in.BaseRef != "" {
+		envMap["CI_BASE_REF"] = in.BaseRef
+	}
+	if in.HeadRef != "" {
+		envMap["CI_HEAD_REF"] = in.HeadRef
+	}
+	if attemptToken != "" {
+		envMap["ORTUS_ATTEMPT_TOKEN"] = attemptToken
+	}
+
+	// Lever 1: Warm baseline CoW (--from-baseline=ci-master + storage_compat_hash).
+	if r.cache.BaselinesDir != "" {
+		mounts = append(mounts, machine.Mount{
+			Host:     r.cache.BaselinesDir,
+			Guest:    GuestBaselinesDir,
+			ReadOnly: true,
+		})
+		envMap["VMHOST_BASELINES_DIR"] = GuestBaselinesDir
+	}
+	levers = append(levers, "from_baseline:"+in.Baseline)
+
+	// Lever 2: Golden seed-vm CoW disk cache ($VMHOST_CACHE/seed-golden).
+	if r.cache.SeedGoldenDir != "" {
+		mounts = append(mounts, machine.Mount{
+			Host:  r.cache.SeedGoldenDir,
+			Guest: GuestSeedGoldenDir,
+		})
+		envMap["VMHOST_SEED_GOLDEN_DIR"] = GuestSeedGoldenDir
+		levers = append(levers, "seed_golden_cow")
+	}
+
+	// Lever 3: Sparse raw + cache=unsafe nested VM disks.
+	if !r.cache.DisableSparseRawUnsafeCache {
+		envMap["VMHOST_DISK_FORMAT"] = "raw"
+		envMap["VMHOST_QEMU_CACHE"] = "unsafe"
+		envMap["VMHOST_NESTED_SPARSE_RAW"] = "1"
+		levers = append(levers, "sparse_raw_cache_unsafe")
+	}
+
+	// Lever 4: flock-serialized Nix binary cache ($VMHOST_CACHE/nix-binary-cache).
+	if r.cache.NixBinaryCacheDir != "" {
+		mounts = append(mounts, machine.Mount{
+			Host:  r.cache.NixBinaryCacheDir,
+			Guest: GuestNixBinaryCache,
+		})
+		envMap["VMHOST_NIX_BINARY_CACHE"] = GuestNixBinaryCache
+		if !r.cache.DisableNixCacheFlock {
+			envMap["VMHOST_NIX_CACHE_FLOCK"] = "1"
+			levers = append(levers, "nix_binary_cache_flock")
+		} else {
+			levers = append(levers, "nix_binary_cache")
+		}
+	}
+
+	// Lever 5: SANDBOX_REGISTRY_CACHE mirror/cache.
+	if r.cache.RegistryCache != "" {
+		if isLocalPath(r.cache.RegistryCache) {
+			mounts = append(mounts, machine.Mount{
+				Host:  filepath.Clean(r.cache.RegistryCache),
+				Guest: GuestRegistryCacheDir,
+			})
+			envMap["SANDBOX_REGISTRY_CACHE"] = GuestRegistryCacheDir
+			envMap["VMHOST_REGISTRY_CACHE"] = GuestRegistryCacheDir
+		} else {
+			envMap["SANDBOX_REGISTRY_CACHE"] = r.cache.RegistryCache
+			envMap["VMHOST_REGISTRY_CACHE"] = r.cache.RegistryCache
+		}
+		levers = append(levers, "sandbox_registry_cache")
+	}
+
+	// Apply validated ExtraEnv while guaranteeing ENV=vm can never be overwritten.
+	for _, k := range slices.Sorted(maps.Keys(in.ExtraEnv)) {
+		if strings.EqualFold(k, "ENV") {
+			continue
+		}
+		envMap[k] = in.ExtraEnv[k]
+	}
+	envMap["ENV"] = TargetEnvVM
+
+	envSlice := make([]string, 0, len(envMap))
+	for _, k := range slices.Sorted(maps.Keys(envMap)) {
+		envSlice = append(envSlice, k+"="+envMap[k])
+	}
+
+	argv := slices.Clone(in.RehearsalCommand)
+	if len(argv) == 0 {
+		argv = []string{
+			"scripts/vmhost/rehearse.sh",
+			"--env=" + TargetEnvVM,
+			"--from-baseline=" + in.Baseline,
+			"--compat-hash=" + baselineHash,
+			"--head-sha=" + in.HeadSHA,
+		}
+	}
+
+	spec := machine.Spec{
+		Name:    machineName,
+		Pack:    packPath,
+		User:    r.cfg.GuestUser,
+		CPUs:    r.cfg.CPUs,
+		MemMiB:  r.cfg.MemMiB,
+		DiskGiB: r.cfg.DiskGiB,
+		Nested:  true,
+		Mounts:  mounts,
+		Network: egressNet,
+		Cgroup:  r.cfg.Cgroup,
+		Labels: map[string]string{
+			machine.LabelJob:    jobID,
+			machine.LabelWorker: r.cfg.WorkerID,
+			"ci.workflow":       WorkflowName,
+			"ci.target_env":     TargetEnvVM,
+			"ci.baseline":       in.Baseline,
+		},
+	}
+
+	execSpec := machine.Exec{
+		Argv:    argv,
+		Env:     envSlice,
+		Workdir: machine.GuestWorkspace,
+	}
+	return spec, execSpec, levers
+}
+
+func (r *Runner) resolveRunURL(in RehearsalInput) string {
+	if u := strings.TrimSpace(in.RunURL); u != "" {
+		return u
+	}
+	if base := strings.TrimRight(strings.TrimSpace(r.cfg.RunURLBase), "/"); base != "" && in.WorkstreamID != "" {
+		return base + "/workflow-runs/" + url.PathEscape(in.WorkstreamID)
+	}
+	return ""
+}
+
+func defaultRepoNetwork(hosts []string) *machine.Network {
+	return &machine.Network{
+		Hosts: slices.Clone(hosts),
+		Deny: []string{
+			"10.0.0.0/8",
+			"172.16.0.0/12",
+			"192.168.0.0/16",
+			"169.254.0.0/16",
+			"100.64.0.0/10",
+			"fc00::/7",
+			"fe80::/10",
+		},
+	}
+}
+
+func validateCachePathsNoMetal(c CacheConfig) error {
+	for _, pair := range []struct {
+		name string
+		val  string
+	}{
+		{"vmhost_cache", c.VMHostCacheDir},
+		{"baselines_dir", c.BaselinesDir},
+		{"seed_golden_dir", c.SeedGoldenDir},
+		{"nix_binary_cache_dir", c.NixBinaryCacheDir},
+		{"registry_cache", c.RegistryCache},
+	} {
+		lv := strings.ToLower(pair.val)
+		if strings.Contains(lv, "metal-sops") || strings.Contains(lv, "metal_sops") {
+			return fmt.Errorf("%w: cache config %s references forbidden metal credentials", ErrForbiddenMetalAccess, pair.name)
+		}
+	}
+	return nil
+}
+
+func isLocalPath(v string) bool {
+	if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+		return false
+	}
+	return strings.HasPrefix(v, "/")
+}
+
+func sanitizeMachineName(raw string) string {
+	var b strings.Builder
+	for i := range len(raw) {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	out := strings.Trim(strings.ToLower(b.String()), "-")
+	if out == "" {
+		return "ci-rehearsal"
+	}
+	return out
+}
+
+func shortSHA(sha string) string {
+	if len(sha) <= 12 {
+		return sha
+	}
+	return sha[:12]
+}
+
+func tailOutput(stderr, stdout string) string {
+	text := strings.TrimSpace(stderr)
+	if text == "" {
+		text = strings.TrimSpace(stdout)
+	}
+	if len(text) > 240 {
+		return text[len(text)-240:]
+	}
+	return text
+}
