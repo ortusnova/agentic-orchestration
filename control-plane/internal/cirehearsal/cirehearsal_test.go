@@ -767,27 +767,41 @@ func TestAuthenticatedRehearseHTTPHandler(t *testing.T) {
 func TestHTTPHatchetDispatcher(t *testing.T) {
 	var gotBody map[string]any
 	var gotAuth string
+	var pollCount int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/tenants/tenant-1/workflows/ci-rehearsal/trigger" {
-			http.NotFound(w, r)
-			return
-		}
 		gotAuth = r.Header.Get("Authorization")
-		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/stable/tenants/tenant-1/workflow-runs/trigger":
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"run":{"metadata":{"id":"run-xyz-1"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/workflow-runs/run-xyz-1":
+			pollCount++
+			w.Header().Set("Content-Type", "application/json")
+			if pollCount == 1 {
+				_, _ = w.Write([]byte(`{"run":{"status":"RUNNING"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"run":{"status":"COMPLETED","duration":42000,"output":{"conclusion":"success","summary":"warm-vm passed","worker_id":"worker-p1","baseline_hash":"hash-42"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/workflow-runs/run-fail-1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"run":{"status":"FAILED","errorMessage":"rehearsal exited 1"}}`))
+		default:
+			http.NotFound(w, r)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"workflow_run_id":"run-xyz-1"}`))
 	}))
 	t.Cleanup(srv.Close)
 
 	d, err := NewHTTPHatchetDispatcher(HatchetDispatcherConfig{
-		BaseURL:    srv.URL,
-		Tenant:     "tenant-1",
-		Token:      "hatchet-secret",
-		RunURLBase: "https://hatchet.internal",
+		BaseURL:      srv.URL,
+		Tenant:       "tenant-1",
+		Token:        "hatchet-secret",
+		RunURLBase:   "https://hatchet.internal",
+		PollInterval: 5 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -813,11 +827,112 @@ func TestHTTPHatchetDispatcher(t *testing.T) {
 	if gotAuth != "Bearer hatchet-secret" {
 		t.Fatalf("hatchet auth = %q, want Bearer hatchet-secret", gotAuth)
 	}
+	if gotBody["workflowName"] != WorkflowName {
+		t.Fatalf("workflowName = %v, want %q", gotBody["workflowName"], WorkflowName)
+	}
 	if !receipt.Accepted || receipt.WorkflowRunID != "run-xyz-1" || receipt.RunURL != "https://hatchet.internal/workflow-runs/run-xyz-1" {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
-	rawLabels, _ := json.Marshal(gotBody["desired_worker_labels"])
+	inputMap, _ := gotBody["input"].(map[string]any)
+	rawLabels, _ := json.Marshal(inputMap["desired_worker_labels"])
 	if !bytes.Contains(rawLabels, []byte(`"pack_homelab_smolmachine"`)) || !bytes.Contains(rawLabels, []byte(`"baseline_ci_master"`)) {
 		t.Fatalf("missing pack/baseline labels in trigger payload: %s", string(rawLabels))
 	}
+
+	outcome, err := d.WaitCIRehearsal(t.Context(), "run-xyz-1")
+	if err != nil {
+		t.Fatalf("WaitCIRehearsal success run error: %v", err)
+	}
+	if outcome.Conclusion != ConclusionSuccess || outcome.WorkerID != "worker-p1" || outcome.BaselineHash != "hash-42" || pollCount < 2 {
+		t.Fatalf("unexpected success outcome (polls=%d): %+v", pollCount, outcome)
+	}
+
+	failedOutcome, err := d.WaitCIRehearsal(t.Context(), "run-fail-1")
+	if err != nil {
+		t.Fatalf("WaitCIRehearsal failed run error: %v", err)
+	}
+	if failedOutcome.Conclusion != ConclusionFailure || failedOutcome.Error != "rehearsal exited 1" {
+		t.Fatalf("unexpected failed outcome: %+v", failedOutcome)
+	}
+}
+
+func TestPollerAsyncWaitCompletesInBackground(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 12, Title: "Async runtime change", HeadSHA: "cccccccccccccccccccccccccccccccccccccccc", HeadRef: "feat/async", BaseRef: "main"},
+	}
+	ghSrv.filesByPR["acme/infra#12"] = []ChangedFile{{Filename: "cluster/apps/demo.yaml"}}
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	release := make(chan struct{})
+	done := make(chan struct{})
+	disp := &fakeDispatcher{
+		waitFn: func(ctx context.Context, runID string) (RehearsalOutcome, error) {
+			<-release
+			defer close(done)
+			return RehearsalOutcome{
+				Conclusion: ConclusionSuccess,
+				Summary:    "async warm-vm passed",
+				RunURL:     "https://hatchet.internal/workflow-runs/" + runID,
+			}, nil
+		},
+	}
+
+	poller, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Waiter:       disp,
+		AsyncWait:    true,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PollOnce must return immediately without blocking on WaitCIRehearsal.
+	report := poller.PollOnce(t.Context())
+	if len(report.Errors) != 0 || len(report.Results) != 1 || !report.Results[0].Dispatched {
+		t.Fatalf("unexpected async PollOnce report: %+v", report)
+	}
+	if report.Results[0].Outcome != nil {
+		t.Fatalf("expected nil immediate Outcome when AsyncWait=true, got %+v", report.Results[0].Outcome)
+	}
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background WaitCIRehearsal")
+	}
+
+	// Wait briefly for the final UpdateCheckRun HTTP request to land.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ghSrv.mu.Lock()
+		var lastStatus, lastConc string
+		for _, cr := range ghSrv.checkRuns {
+			lastStatus = cr.Status
+			lastConc = cr.Conclusion
+		}
+		ghSrv.mu.Unlock()
+		if lastStatus == CheckStatusCompleted && lastConc == ConclusionSuccess {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background WaitCIRehearsal did not finalize GitHub Check Run to completed/success")
 }

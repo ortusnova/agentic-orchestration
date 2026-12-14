@@ -742,6 +742,8 @@ func buildCIRehearsalPoller(cfg Config, resolvedControlToken string, log *slog.L
 		PollInterval:  cfg.CIRehearsalInterval,
 		GitHub:        ghClient,
 		Dispatcher:    hatchetDisp,
+		Waiter:        hatchetDisp,
+		AsyncWait:     true,
 		ControlTokens: []string{resolvedControlToken},
 		Logger:        log,
 	})

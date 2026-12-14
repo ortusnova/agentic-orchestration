@@ -59,6 +59,9 @@ type PollerConfig struct {
 	// the GitHub Check Run with its terminal conclusion (failing closed on
 	// timeout or error).
 	Waiter WorkflowWaiter
+	// AsyncWait runs Waiter in a background goroutine per dispatched PR so
+	// concurrent warm-vm rehearsals are dispatched without head-of-line blocking.
+	AsyncWait bool
 	// ControlTokens supplies one or more bearer secrets authenticating
 	// POST /api/v1/ci/rehearse callers (matching control-plane/internal/tokens).
 	ControlTokens []string
@@ -118,6 +121,7 @@ type Poller struct {
 	gh               GitHubClient
 	dispatcher       WorkflowDispatcher
 	waiter           WorkflowWaiter
+	asyncWait        bool
 	controlDigests   [][sha256.Size]byte
 	nowFn            func() time.Time
 	log              *slog.Logger
@@ -212,6 +216,7 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		gh:               cfg.GitHub,
 		dispatcher:       cfg.Dispatcher,
 		waiter:           cfg.Waiter,
+		asyncWait:        cfg.AsyncWait,
 		controlDigests:   digests,
 		nowFn:            nowFn,
 		log:              log,
@@ -527,51 +532,76 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 	}
 
 	if p.waiter != nil {
-		waitCtx, cancel := context.WithTimeout(ctx, timeout)
-		outcome, waitErr := p.waiter.WaitCIRehearsal(waitCtx, receipt.WorkflowRunID)
-		cancel()
-
-		if waitErr != nil {
-			reason := waitErr.Error()
-			title := "warm-vm rehearsal failed"
-			summary := "Hatchet ci-rehearsal failed; failing closed."
-			if errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
-				title = "warm-vm rehearsal timed out"
-				summary = fmt.Sprintf("Hatchet ci-rehearsal timed out after %s; failing closed.", timeout)
-			}
-			outcome = RehearsalOutcome{
-				Conclusion:  ConclusionFailure,
-				Summary:     summary,
-				DetailsText: fmt.Sprintf("Workflow run `%s` error: `%s`", receipt.WorkflowRunID, reason),
-				RunURL:      firstNonEmpty(outcome.RunURL, receipt.RunURL),
-				Error:       reason,
-			}
-			completedCR, _ := p.CompleteCheckRun(ctx, rc.Repository, queuedCR.ID, title, outcome)
-			if completedCR.ID != 0 {
-				res.CheckRun = completedCR
-			}
-			res.Outcome = &outcome
-			return res, fmt.Errorf("cirehearsal: wait for workflow %s: %w", receipt.WorkflowRunID, waitErr)
+		if p.asyncWait {
+			waitParent := context.WithoutCancel(ctx)
+			go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration) {
+				if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout); wErr != nil {
+					p.log.Warn("ci rehearsal background wait completed with error",
+						slog.String("repo", repo),
+						slog.Int64("check_run_id", checkRunID),
+						slog.String("workflow_run_id", r.WorkflowRunID),
+						slog.String("error", wErr.Error()),
+					)
+				}
+			}(rc.Repository, queuedCR.ID, receipt, timeout)
+			return res, nil
 		}
-
-		if outcome.RunURL == "" {
-			outcome.RunURL = receipt.RunURL
+		completedCR, outcome, waitErr := p.awaitAndComplete(ctx, rc.Repository, queuedCR.ID, receipt, timeout)
+		if completedCR.ID != 0 {
+			res.CheckRun = completedCR
 		}
-		title := "warm-vm rehearsal passed"
-		if outcome.Conclusion != ConclusionSuccess {
-			outcome.Conclusion = ConclusionFailure
-			title = "warm-vm rehearsal failed"
-		}
-		completedCR, compErr := p.CompleteCheckRun(ctx, rc.Repository, queuedCR.ID, title, outcome)
-		if compErr != nil {
-			res.Outcome = &outcome
-			return res, fmt.Errorf("cirehearsal: finalize check run: %w", compErr)
-		}
-		res.CheckRun = completedCR
 		res.Outcome = &outcome
+		if waitErr != nil {
+			return res, waitErr
+		}
 	}
 
 	return res, nil
+}
+
+func (p *Poller) awaitAndComplete(
+	ctx context.Context,
+	repo string,
+	checkRunID int64,
+	receipt DispatchReceipt,
+	timeout time.Duration,
+) (CheckRun, RehearsalOutcome, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	outcome, waitErr := p.waiter.WaitCIRehearsal(waitCtx, receipt.WorkflowRunID)
+	cancel()
+
+	if waitErr != nil {
+		reason := waitErr.Error()
+		title := "warm-vm rehearsal failed"
+		summary := "Hatchet ci-rehearsal failed; failing closed."
+		if errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+			title = "warm-vm rehearsal timed out"
+			summary = fmt.Sprintf("Hatchet ci-rehearsal timed out after %s; failing closed.", timeout)
+		}
+		outcome = RehearsalOutcome{
+			Conclusion:  ConclusionFailure,
+			Summary:     summary,
+			DetailsText: fmt.Sprintf("Workflow run `%s` error: `%s`", receipt.WorkflowRunID, reason),
+			RunURL:      firstNonEmpty(outcome.RunURL, receipt.RunURL),
+			Error:       reason,
+		}
+		completedCR, _ := p.CompleteCheckRun(ctx, repo, checkRunID, title, outcome)
+		return completedCR, outcome, fmt.Errorf("cirehearsal: wait for workflow %s: %w", receipt.WorkflowRunID, waitErr)
+	}
+
+	if outcome.RunURL == "" {
+		outcome.RunURL = receipt.RunURL
+	}
+	title := "warm-vm rehearsal passed"
+	if outcome.Conclusion != ConclusionSuccess {
+		outcome.Conclusion = ConclusionFailure
+		title = "warm-vm rehearsal failed"
+	}
+	completedCR, compErr := p.CompleteCheckRun(ctx, repo, checkRunID, title, outcome)
+	if compErr != nil {
+		return completedCR, outcome, fmt.Errorf("cirehearsal: finalize check run: %w", compErr)
+	}
+	return completedCR, outcome, nil
 }
 
 // CompleteCheckRun finalizes an in-flight warm-vm Check Run from a worker
