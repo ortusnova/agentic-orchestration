@@ -38,8 +38,9 @@ func WorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, err
 	maxRuns := int32(1)
 	strategy := v1.ConcurrencyLimitStrategy_CANCEL_IN_PROGRESS
 	concKey := fmt.Sprintf("'%s:' + input.session_id", deployEnv)
+	scheduleTimeout := "5m"
 	return &v1.CreateWorkflowVersionRequest{
-		Name:          ActionSandboxLease,
+		Name:          WorkflowNamespace,
 		Description:   "Durable interactive sandbox session lease across gVisor warm pools (nested: false) and nested smolvm hosts (nested: true), with idle checkpoint/hibernation and transparent auto-resume.",
 		EventTriggers: []string{"interactive.session.lease"},
 		ConcurrencyArr: []*v1.Concurrency{
@@ -51,10 +52,12 @@ func WorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, err
 		},
 		Tasks: []*v1.CreateTaskOpts{
 			{
-				ReadableId: StepSandboxLease,
-				Action:     ActionSandboxLease,
-				IsDurable:  true,
-				Retries:    0,
+				ReadableId:      StepSandboxLease,
+				Action:          ActionSandboxLease,
+				Timeout:         "4h",
+				ScheduleTimeout: &scheduleTimeout,
+				IsDurable:       true,
+				Retries:         0,
 			},
 		},
 	}, nil

@@ -27,8 +27,9 @@ const (
 	SessionModeInteractive = "interactive"
 
 	// HatchetWorkflowSandboxLease is the canonical Hatchet v1 workflow name for
-	// durable interactive sandbox session leases.
-	HatchetWorkflowSandboxLease = "interactive:sandbox-lease"
+	// durable interactive sandbox session leases (step "sandbox-lease" -> action
+	// "interactive:sandbox-lease").
+	HatchetWorkflowSandboxLease = "interactive"
 
 	// LeaseBackendGVisor is the default non-nested sandbox backend.
 	LeaseBackendGVisor = "gvisor"

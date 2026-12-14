@@ -640,7 +640,7 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 
 	wantWorkflows := []string{
 		hatchet.EngineeringWorkflowName,
-		interactive.ActionSandboxLease,
+		interactive.WorkflowNamespace,
 		cirehearsal.WorkflowName,
 	}
 	waitFor(t, "core workflows and worker registration", func() bool {

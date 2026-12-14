@@ -236,6 +236,16 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		check("pack_homelab_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
 		check("baseline_ci_master", "compat-v2", v1.WorkerLabelComparator_EQUAL)
 		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
+		if def.Tasks[0].GetTimeout() != "45m" {
+			t.Fatalf("Timeout = %q, want 45m", def.Tasks[0].GetTimeout())
+		}
+		if def.Tasks[0].GetScheduleTimeout() != "15m" {
+			t.Fatalf("ScheduleTimeout = %q, want 15m", def.Tasks[0].GetScheduleTimeout())
+		}
+		if len(def.ConcurrencyArr) != 1 || def.ConcurrencyArr[0].GetExpression() != "'prod:' + input.repository + ':' + input.head_sha" ||
+			def.ConcurrencyArr[0].GetLimitStrategy() != v1.ConcurrencyLimitStrategy_CANCEL_NEWEST {
+			t.Fatalf("unexpected ConcurrencyArr: %+v", def.ConcurrencyArr)
+		}
 	})
 }
 
