@@ -1,176 +1,156 @@
-# Hatchet worker mode
+# Hatchet Worker Mode
 
-A worker-daemon may run beside Sortie polling as a Hatchet v0.123.4 worker
-(openspec `hatchet-durable-deliverable-layer`, designs D1–D3). The mode is
-on only when the configuration names a `hatchet` block; without one the
-daemon polls Sortie exactly as before, and no Hatchet worker runs.
+Hatchet is the single durable orchestrator for `agentic-orchestration`.
+`worker-daemon` registers directly with Hatchet's v1 gRPC engine to execute
+Deliverable Adapters (`engineering`, `ci-rehearsal`, `ops`, `support`,
+`content`), interactive session leases, and folded steward workflows
+(`ops-triage`, `ops-repair`, `release-steward`, `spec-steward`,
+`planner-steward`).
 
 ## Configuration
 
 ```json
 {
-  "worker_id": "taichi-prod",
+  "worker_id": "worker-01",
   "deploy_env": "prod",
   "control_plane": {
-    "url": "https://pomerium.example",
-    "tls": {"cert_file": "/etc/worker-daemon/worker.crt",
-            "key_file": "/etc/worker-daemon/worker.key",
-            "ca_file": "/etc/worker-daemon/pomerium-ca.crt",
-            "server_name": "pomerium.example"}
+    "url": "https://cp.example.org:8443",
+    "tls": {
+      "cert_file": "/etc/worker-daemon/worker.crt",
+      "key_file": "/etc/worker-daemon/worker.key",
+      "ca_file": "/etc/worker-daemon/ca.crt",
+      "server_name": "cp.example.org"
+    }
   },
   "hatchet": {
-    "url": "https://hatchet.example",
+    "url": "https://hatchet.example.org:8443",
     "token_file": "/run/worker/hatchet-token",
-    "tenant_id": "tenant-prod",
-    "sticky": true
+    "tenant_id": "00000000-0000-0000-0000-000000000000",
+    "sticky": true,
+    "gpu": "none",
+    "bundles_url": "https://cp.example.org:8443/api/v1/bundles",
+    "egress_url": "https://cp.example.org:8443",
+    "control_token_file": "/run/worker/control-token"
   }
 }
 ```
 
-- `hatchet.url` defaults to `control_plane.url`: both are Pomerium's
-  downstream_mtls endpoint.
-- `hatchet.token_file` is the Hatchet tenant token for this worker's
-  `deploy_env`. It is read for every RPC and carried as
-  `Authorization: Bearer …`; it is never in the configuration document,
-  never logged, and never written into a machine, so no `smolvm` guest can
-  read it.
-- The worker dials over HTTP/2 with the control plane's client certificate
-  and trust store (`cp.TLSConfig`), and fails to register when the engine
-  answers with another tenant.
-- When the file `/run/worker/hatchet-token` exists and no `hatchet` block is
-  configured, the daemon enables the worker with that file, so a host that
-  mounts only a token needs no other change. `hatchet.url` then follows the
-  control plane.
+- `hatchet.url` defaults to `control_plane.url` (for remote workers reaching
+  both through Pomerium `downstream_mtls`).
+- `hatchet.token_file` holds the Hatchet tenant token for this worker's
+  `deploy_env`. It is read per RPC and sent as `Authorization: Bearer ...`,
+  never embedded in `config.json`, never logged, and never mounted into a
+  sandbox.
+- If `/run/worker/hatchet-token` exists and no explicit `hatchet` block is set,
+  `worker-daemon` automatically enables Hatchet worker mode with that token.
+- The worker dials over HTTP/2 using `control_plane.tls` and refuses to
+  register if the engine reports a different tenant ID.
+- Steward workflows can be enabled alongside execution via
+  `hatchet.steward_workflows_config`, `hatchet.release_steward_config`,
+  `hatchet.steward_workclasses_config`, `hatchet.steward_roles`,
+  `hatchet.steward_dry_run`, and `hatchet.steward_register_workflows` (or via
+  CLI flags `-workflows`, `-release-steward`, `-workclasses`, `-steward-roles`,
+  `-dry-run`, `-register-workflows`).
 
-## What a worker does
+## Lifecycle & Scalar Capability Labels
 
-1. **Register** with `Dispatcher/Register`: its actions, run slots, and
-   its labels — `deploy_env`, `worker_id`, `os`, `arch`, `nested`, `gpu`,
-   `cpu`, `mem_gib`, `disk_gib`, `sticky`, and `hatchet.extra_labels`
-   (which may not override a capability label).
-2. **Listen** on `Dispatcher/ListenV2` (or `Listen`), receiving
-   `START_STEP_RUN` assignments.
-3. **Verify** every assignment against its labels before running it.
-   A step's `deploy_env` must equal the worker's: a dev worker never runs
-   a prod step, and a prod worker never runs an unlabeled or dev step. A
-   refused step is reported failed with `should_not_retry`, never run.
-4. **Report** `STEP_EVENT_TYPE_STARTED`, then `COMPLETED` with the step's
-   JSON output, or `FAILED` with a `kind`:
-   `not_authorized`, `quota_stopped`, `human_wait`, `refused`, `fail`,
-   `cancel` or `retry`. Every kind but `retry` sets `should_not_retry`:
-   a quota stop, a human wait and a refusal are not retried in place.
-5. **Heartbeat** on `Dispatcher/Heartbeat` every four seconds. Each beat
-   re-reads the host and refreshes the labels that move: the free
-   `cpu`, `mem_gib` and `disk_gib` (honoring proportional-plus-floor
-   reserves and non-sandbox host CPU via `hostinfo.Snapshot.Headroom`),
-   the PSI figures `psi_cpu_avg10`, `psi_mem_avg10` and `psi_io_avg10`,
-   the `pressure` level, the `pressure_gate_open` gate and its typed
-   `deferral_reason` (`psi_cpu`, `psi_mem`, `psi_io`, `swap_in`). A host
-   at or above `hatchet.PSICritical` percent pressure (or an explicit
-   `config.pressure.high_pct` / `swap_in_pages_per_sec` watermark) closes
-   its gate; a high-pressure host keeps it open and placement steers
-   away from it. Labels never read at startup stay what they are: only
-   headroom and pressure move.
-6. **Deregister** with `Dispatcher/Unsubscribe` on shutdown, after the
-   steps in flight finish.
+1. **Register** (`Dispatcher/Register`): advertises registered actions, run
+   slots, and scalar Hatchet v1 gRPC worker labels:
+   - **Static capability predicates:** `deploy_env`, `worker_id`, `os`, `arch`,
+     `backend` (`smolvm` or `gvisor`), `kvm`, `nested`, `gpu`, `gpu_arch`,
+     `sticky`, and `hatchet.extra_labels` (cannot override reserved capability
+     keys).
+   - **Installed packs:** each installed `smolvm` pack is normalized to a
+     lowercase ASCII snake_case slug and advertised as
+     `pack_<slug>="true"` (e.g., `homelab.smolmachine` ->
+     `pack_homelab_smolmachine="true"`).
+   - **Warm baselines:** each cached `fast-vm-sandboxes` warm baseline is
+     advertised as `baseline_<slug>="<storage_compat_hash>"` (or `"present"`
+     when unhashed; e.g., `ci-master` -> `baseline_ci_master`) and refreshed on
+     every heartbeat.
+   - **Scaled fixed-point numeric labels (`NumericLabelScale = 100`):**
+     fractional values (`gpu_vram_gib`, `psi_cpu_avg10`, `psi_mem_avg10`,
+     `psi_io_avg10`) are encoded as Hatchet v1 `IntValue` scalars in hundredths
+     (e.g., `24.0 GiB` -> `2400`, `12.34%` PSI -> `1234`, fail-closed
+     `MaxScaledPSI = 10000`) so server-side `>=` / `<=` `DesiredWorkerLabels`
+     comparators evaluate numerically.
+   - **Live headroom & pressure:** `cpu`, `mem_gib`, `disk_gib`, `pressure`
+     (`ok`, `high`, `critical`), `pressure_gate_open`, and typed
+     `deferral_reason` (`psi_cpu`, `psi_mem`, `psi_io`, `swap_in`).
+2. **Listen** (`Dispatcher/ListenV2` or `Listen`): receives `START_STEP_RUN`
+   assignments.
+3. **Verify**: checks `deploy_env` and capability labels before executing. Any
+   mismatch fails closed with `should_not_retry`.
+4. **Report**: sends `STEP_EVENT_TYPE_STARTED`, then `COMPLETED` with JSON
+   output, or `FAILED` with typed error kind (`not_authorized`,
+   `quota_stopped`, `human_wait`, `pressure_yield`, `refused`, `fail`, `cancel`,
+   or `retry`). Every kind except `retry` sets `should_not_retry`.
+5. **Heartbeat** (`Dispatcher/Heartbeat` every 4s): re-samples host headroom,
+   warm baselines (`baseline_*`), and PSI figures, closing `pressure_gate_open`
+   when `pressure.high_pct` or `swap_in_pages_per_sec` is exceeded.
+6. **Deregister** (`Dispatcher/Unsubscribe`): drains in-flight steps on
+   `SIGINT`/`SIGTERM`.
 
-The worker's own Pomerium connection also serves the engine's other v1
-services: `WorkflowService`, `EventsService`, `v1.AdminService` and
-`v1.V1Dispatcher` (`internal/hatchet.Services`).
+## Placement: Capability Predicates & Resource Axes
 
-## Placement: capability predicates and resource axes
+Placement (`internal/hatchet/placement.go`) strictly separates **capability
+predicates** (`deploy_env`, `nested`, `gpu`, `gpu_vram_gib`, `gpu_arch`, `os`,
+`arch`, `backend`/`gvisor`, `pack_*`, `baseline_*`, `required_labels`) from
+three `{min, max}` **resource axes** (`cpu`, `mem_gib`, `disk_gib`):
 
-A step's requirements strictly separate **capability predicates** —
-`deploy_env`, `nested`, `gpu`, `gpu_vram_gib`, `gpu_arch`, `os`, `arch`,
-`backend`/`gvisor`, and `required_labels` — from three independent
-**resource axes**, each a `{min, max}` bound: `min_cpu`/`max_cpu`,
-`min_mem_gib`/`max_mem_gib` and `min_disk_gib`/`max_disk_gib`. The flat
-`min_cpu`, `min_mem_gib` and `min_disk_gib` of protocol 1 still read; an
-axis may also be `{"min": 2, "max": 12}`.
+- **Phase 1 (`FilterEligible` / `FilterHostEligible`):** hard-filters workers by
+  all capability predicates, open `pressure_gate_open` (fail-closed on corrupt
+  or non-finite PSI), free slots, and minimum resource axes, returning
+  structured `Refusal` codes (`capability`, `pressure`, `resource`).
+- **Phase 2 (`ScoreCandidate` / `SelectWorker`):** deterministically ranks
+  eligible workers — steering away from high-PSI hosts, conserving scarce
+  `nested`/GPU hosts by preferring lightweight `gVisor` / non-nested hosts when
+  those capabilities are unneeded, then preferring lower PSI, preferred worker,
+  more free slots, and higher headroom.
 
-Placement is two-phase and deterministic (`internal/hatchet/placement.go`):
+A step encountering sustained host pressure returns `hatchet.YieldFor(...)`
+wrapping `ErrPressureYield` and a `ResumeSnapshotRef`, reported as
+`pressure_yield` (`should_not_retry`) so Hatchet reschedules and resumes from
+the snapshot on another eligible worker.
 
-- **Phase 1** (`FilterEligible` / `FilterHostEligible`, which `Match` and
-  `VerifyAssignment` use) hard-filters every host by all capability
-  predicates, by an open pressure gate (failing closed on corrupt or
-  non-finite metrics), by free run slots, and by all three min axes. A
-  host with abundant headroom but no `nested` or GPU capability is
-  excluded with a structured `Refusal` (`capability`, `pressure` or
-  `resource`, and the failing code).
-- **Phase 2** (`ScoreCandidate`, then `SelectWorker`) ranks the eligible
-  hosts: steering away from high-pressure hosts (`>= PSIHigh`), then
-  preferring hosts whose scarce capabilities it does not need — a Talos
-  `gVisor` host over a non-nested KVM host or nested/GPU workstation,
-  keeping those for the steps that need them — then the lowest live PSI,
-  the step's preferred worker, more free slots, and more headroom. The
-  order is total: the same hosts and step always give the same decision.
+## Deliverable Adapters & Workflows
 
-A step that finds its host under pressure returns `hatchet.YieldFor(reason,
-worker, snapshotRef)`, which wraps `ErrPressureYield` and carries
-`ResumeSnapshotRef`. Hatchet reports it with kind `pressure_yield` and
-`should_not_retry`, so the step is rescheduled on another host and resumed
-from that snapshot rather than retried in place.
-
-Every attempt logs `ResourceTelemetry` — `requested`, `max`, `allocated`
-and `peak` (`peak_cpu`, `peak_mem_gib`, `peak_disk_gib`) — under flat
-OpenObserve attributes, and reports `allocated` and `peak` on protocol 1's
-`Report`. `workbench resource-telemetry` calibrates `{min, max}` bounds
-from those records.
-
-
-## The engineering deliverable
-
-The four Hatchet actions are the engineering adapter's lifecycle steps:
-
-| Action | Adapter call |
-| --- | --- |
-| `engineering:prepare_workspace` | `PrepareWorkspace` — RBAC approval attestation check, Git bundle seed or snapshot restore |
-| `engineering:execute_session` | `ExecuteSession` — commit the sandbox's work, read its `.sortie/status` |
-| `engineering:verify_gate` | `VerifyGate` — CI, criteria, click-proofs, human review |
-| `engineering:ship_deliverable` | `ShipDeliverable` — push, open the PR, merge when the rules allow |
-
-A step's action payload is either the durable wrapper's envelope
-(`{"deploy_env":"prod","input":{…}}`) or a bare input whose fields are at the
-top (`{"deploy_env":"prod","story_id":…}`). The wrapper threads an earlier
-step's output into the next step's payload as `workspace`, `session` and
-`gate`; a bare payload carries them beside the input.
-
-The engineering runtime's services are:
-
-- `engineering.ApprovalAttestation` — the authenticated IdP RBAC approval
-  attestation carried in the Hatchet step input dispatched by `ao-control`
-  (workers never clone a spec store or verify SSH commit signatures locally).
-- `engineering.GitWorkspaces` — the seed bundle, the branch checkout and
-  the result bundle, with snapshots restored across workers.
-- `engineering.SandboxExecutor` — commits the agent's turn and reads its
-  stop word; it runs no command that could hold a credential.
-- `engineering.CIGate` — `gh pr checks`, `gh pr view` and the reviewer's
-  `git notes` for criteria and click proofs.
-- `engineering.GitHubSCM` — the GitHub REST API with the host's token,
-  read directly from `/etc/worker-daemon/github-token` (never copied into
-  `state_dir` or a machine).
-
-## The release-steward workflow
-
-`internal/releasesteward` implements the generic `release-steward` Hatchet
-workflow (zero hardcoded repository names; driven by deployment config and
-the `factory-state` and `openobserve-ro` MCPs):
+### Engineering Deliverable (`internal/deliverable/engineering`)
 
 | Action | Responsibility |
-| --- | --- |
-| `release-steward:collect_and_verify` | Reacts to `pr.merged` events and batch windows (with `urgent` fast-path for `ops-repair`), verifies signed `zot` image digests and required `dev`/`ENV=vm` checks |
-| `release-steward:stage_promotion` | Opens or updates a single batched fleet promotion PR pinning exact digests with a Markdown proof bundle and captured prior rollback digests |
-| `release-steward:human_approval_gate` | Pauses on the human Flux approval gate (`ErrorKindHumanWait`, never auto-merging metal prod in v1); preserves the disabled-by-default `CanaryAutoPromote` extension point (`g4-low-risk-canary-prod-autopromote`) |
-| `release-steward:soak_watch` | Polls `openobserve-ro` error-rate, pod-crashloop/readiness, and active-alert queries over the soak window; opens a clean rollback PR restoring exact prior digests with correlated logs/traces and emits an urgent operator escalation on regression |
+|---|---|
+| `engineering:prepare_workspace` | Verifies the IdP RBAC `ApprovalAttestation` dispatched by `ao-control` (workers never clone spec stores or verify SSH commit signatures locally), seeds the Git bundle, or restores a snapshot. |
+| `engineering:execute_session` | Runs the sandboxed coding agent (or centralized ACP gateway session with fallback) and commits results / reads `.sortie/status`. |
+| `engineering:verify_gate` | Verifies CI checks, acceptance criteria, click-proofs, and review gates. |
+| `engineering:ship_deliverable` | Pushes branches, opens/updates PRs, and merges when policy and forge rules allow. |
+
+### Warm-VM CI Rehearsal (`internal/deliverable/cirehearsal`)
+
+| Action | Responsibility |
+|---|---|
+| `ci-rehearsal:run_rehearsal` | Triggered by `ao-control`'s `POST /api/v1/ci/rehearse` or outbound GitHub App PR poller with exact scalar `DesiredWorkerLabels` (`deploy_env`, `nested=true`, `pack_<slug>=true`, `baseline_<slug>`). Executes PR warm-VM verification inside an isolated CoW `smolvm` sandbox with zero production credentials. |
+
+### Folded Steward Workflows (`internal/steward`, `internal/releasesteward`)
+
+`worker-daemon` hosts the autonomous steward workflows (evaluating `pkg/workclass`
+policies and `mandatoryProtectedPaths` fail-closed):
+
+- `ops-triage`, `ops-repair`, `spec-steward`, `planner-steward`
+- `release-steward` (generic, zero hardcoded repo names):
+  - `release-steward:collect_and_verify` — collects `pr.merged` events (with `urgent` fast-path for `ops-repair`), verifies signed `zot` image digests and required `dev`/`ENV=vm` checks.
+  - `release-steward:stage_promotion` — opens/updates a batched fleet promotion PR pinning exact digests with proof bundle and rollback digests.
+  - `release-steward:human_approval_gate` — pauses on human approval (`ErrorKindHumanWait`; never auto-merges metal prod).
+  - `release-steward:soak_watch` — polls `openobserve-ro` error rates, pod readiness/crashloops, and active alerts over the soak window; opens a rollback PR and escalates on regression.
 
 ## Tests
 
-`make -C worker-daemon test` runs the worker against an in-process mTLS
-Hatchet engine (`internal/hatchet/mockengine_test.go` and
-`internal/daemon/hatchetengine_test.go`) that requires the Pomerium client
-certificate and the bearer token on every RPC. They cover registration and
-label advertising, deploy_env isolation refusals, the four-step engineering
-run through the concrete `engineering.Adapter` (signed plan store, Git
-bundle workspace and sandbox executor), the worker's real dial path
-(`cp.TLSConfig` plus the token file), the quota and human-wait stop mapping,
-and Sortie-only startup when the configuration omits Hatchet.
+```sh
+make -C worker-daemon test
+```
+
+Runs the full Hatchet test suite against an in-process mTLS mock engine
+(`internal/hatchet/mockengine_test.go`, `internal/daemon/hatchetengine_test.go`),
+covering scalar label encoding (`pack_*`, `baseline_*`, scaled GPU/PSI),
+`deploy_env` isolation, two-phase placement, `engineering` + `ci-rehearsal` +
+`steward` + `release-steward` workflows, ACP gateway tunneling, and PSI
+hysteresis yielding.
