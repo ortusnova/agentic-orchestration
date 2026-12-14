@@ -164,7 +164,7 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 					map[string]any{"trace_id": "tr-1", "service_name": "sortie", "duration": 250000},
 				},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/prod/alerts":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/prod/alerts":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"list": []any{
 					map[string]any{
@@ -554,7 +554,7 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 
 	// 4. BaseURL with path prefix works for allowlisted read-only routes while still forbidding admin routes.
 	prefixedOO := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/openobserve/api/default/alerts" {
+		if r.URL.Path == "/openobserve/api/v2/default/alerts" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"list": []any{}})
 			return
 		}

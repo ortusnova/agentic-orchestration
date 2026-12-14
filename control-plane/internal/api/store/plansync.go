@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -332,6 +334,13 @@ func (p *PlanSyncer) Run(ctx context.Context) error {
 }
 
 func (p *PlanSyncer) runPass(ctx context.Context) {
+	if _, err := os.Stat(filepath.Join(p.storeRoot, "openspec")); os.IsNotExist(err) {
+		p.log.Debug("openspec plan sync skipped: spec store not initialized",
+			slog.String("project", p.project),
+			slog.String("store_root", p.storeRoot),
+		)
+		return
+	}
 	summary, err := p.SyncOnce(ctx)
 	if err != nil {
 		p.log.Warn("openspec plan sync failed",
