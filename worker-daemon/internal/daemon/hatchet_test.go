@@ -643,21 +643,19 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 		interactive.ActionSandboxLease,
 		cirehearsal.WorkflowName,
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitFor(t, "core workflows and worker registration", func() bool {
+		regs, _ := engine.counts()
+		if regs == 0 {
+			return false
+		}
 		got := engine.registeredWorkflowNames()
-		allPresent := true
 		for _, wf := range wantWorkflows {
 			if !slices.Contains(got, wf) {
-				allPresent = false
-				break
+				return false
 			}
 		}
-		if allPresent {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return true
+	})
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("HatchetRuntime.Run: %v", err)
