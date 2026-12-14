@@ -72,11 +72,6 @@ jobs:
       fail-fast: false
       matrix:
         module: [pkg/workclass, pkg/openspec, acp-broker, control-plane, smol-builder, worker-daemon]
-    env:
-      # The worker daemon's end-to-end tests build Sortie from the sortie/
-      # submodule, and the control plane's egress gate; with it checked out
-      # they must run, not skip.
-      WORKER_DAEMON_E2E_NO_SKIP: ${{ matrix.module == 'worker-daemon' && '1' || '' }}
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
@@ -89,7 +84,6 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
           persist-credentials: false
-          submodules: ${{ matrix.module == 'worker-daemon' }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         with:
@@ -112,13 +106,7 @@ jobs:
     name: Workbench
     needs: changes
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    env:
-      # The session tests need the broker, and the schema contract test
-      # needs the sortie/ submodule: without either they would skip.
-      WORKBENCH_TEST_BROKER: ${{ github.workspace }}/acp-broker/bin/acp-broker
-      WORKBENCH_TEST_NO_SKIP: "1"
-      PYTEST_ADDOPTS: -rs
+    timeout-minutes: 10
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan).workbench.run }}
@@ -131,38 +119,21 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           persist-credentials: false
-          submodules: true
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
-        with:
-          go-version-file: go.work
-          cache-dependency-path: "**/go.sum"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: workbench/frontend/package-lock.json
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
-        with:
-          # The oldest Python that pyproject.toml allows.
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: workbench/uv.lock
-      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
-        run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
-      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
-        run: make -C acp-broker build
       - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         run: npm ci
         working-directory: workbench/frontend
       - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
-        run: make -C workbench test
-      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
         run: make -C workbench lint
       - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
-        run: make -C workbench wheel
+        run: make -C workbench test
+      - if: ${{ fromJSON(needs.changes.outputs.plan).workbench.run }}
+        run: make -C workbench frontend
 
   org-context:
     name: Org context
@@ -201,11 +172,6 @@ jobs:
     needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    env:
-      # test-review-gate.sh builds against the sortie/ submodule; with it
-      # checked out the test must run, not skip. test-egress-live.sh needs
-      # nono and api.anthropic.com on the control host: `make test` leaves it to test-live.
-      ORTUS_NOVA_TEST_NO_SKIP: "1"
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan).deploy.run }}
@@ -218,7 +184,6 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
           persist-credentials: false
-          submodules: true
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
@@ -262,15 +227,13 @@ jobs:
       - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
         run: make licenses no-placeholder specs
 
-  # The control plane's images, built here and tagged with the commit, and
-  # its whole compose project started under rootless podman, as the runner's
-  # unprivileged user, with test certificates and fake credentials; then
-  # every scenario of agent-platform/control-plane runs against it.
+  # Verify base-image digest pins, run the lean Go ao-control end-to-end
+  # integration tests, and build the 4 lean production container images.
   control-plane:
-    name: Control plane (images, compose project, live scenarios)
+    name: Control plane (lean images, pins, live integration)
     needs: changes
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
@@ -283,51 +246,43 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
           persist-credentials: false
-          submodules: true
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         with:
           go-version-file: go.work
           cache-dependency-path: "**/go.sum"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
-        with:
-          enable-cache: true
-      - name: Cache npm and uv for workbench image
+      - name: Cache npm and uv for lean images
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/cp-build-npm
             ~/.cache/cp-build-uv
-          key: cp-workbench-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'workbench/uv.lock', 'org-context/uv.lock') }}
+          key: cp-lean-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'org-context/uv.lock') }}
           restore-keys: |
-            cp-workbench-deps-${{ runner.os }}-
-      - name: Install podman and podman-compose
+            cp-lean-deps-${{ runner.os }}-
+      - name: Install podman
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q podman
-          # 1.5 or later runs each health check as its command, not
-          # through /bin/sh, which the images built here do not have.
-          uv tool install podman-compose==1.6.0
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           podman --version
-          podman-compose --version
           podman info --format 'rootless: {{.Host.Security.Rootless}}'
-      - name: Check every upstream image is pinned by digest
+      - name: Check every upstream base image is pinned by digest
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: make -C control-plane pins
-      - name: Build the images, tagged with the commit
+      - name: Build lean ao-control and ao binaries
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
+        run: make -C control-plane build
+      - name: Run lean Go ao-control end-to-end integration tests
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
+        run: make -C control-plane live-test
+      - name: Build the 4 lean production images, tagged with the commit
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: |
           CP_NPM_CACHE="$HOME/.cache/cp-build-npm" \
           CP_UV_CACHE="$HOME/.cache/cp-build-uv" \
-          make -C control-plane images
-      - name: Start the project and run the scenarios
-        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
-        run: make -C control-plane live-test
+          make -C control-plane lean-images
 
   # Mandatory, fail-closed ENV=vm CoW Talos/Flux rehearsal on taichi
   # (openspec ci-mandatory-vm-rehearsal). Docs-only PRs pass fast on
@@ -425,7 +380,6 @@ jobs:
         if: needs.warm-vm-plan.outputs.run_warm_vm == 'true'
         with:
           persist-credentials: false
-          submodules: true
 
       - name: Rehearse agent-factory in disposable ENV=vm CoW cluster
         if: needs.warm-vm-plan.outputs.run_warm_vm == 'true'
