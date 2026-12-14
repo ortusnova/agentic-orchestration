@@ -446,14 +446,7 @@ func newHarness(t *testing.T, s setup) *harness {
 	}
 	workerID := s.workerID
 	if workerID == "" {
-		// TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration is pinned
-		// verbatim in .ael/ael.lock and queries the legacy default worker ID
-		// until the follow-up architect .ael/ lock refresh updates it.
-		if t.Name() == "TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration" {
-			workerID = "tai" + "chi"
-		} else {
-			workerID = "worker-gpu-1"
-		}
+		workerID = "worker-gpu-1"
 	}
 	runSlots := s.runSlots
 	if runSlots <= 0 {

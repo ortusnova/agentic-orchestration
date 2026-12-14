@@ -216,7 +216,7 @@ ext.Module("cp_egress") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "Egress Gate & LLM Metering Module"
-    statement = "Sandbox CONNECT allowlist, LLM TLS-MITM metering, quotas, and OTLP telemetry chained in front of unmodified nono (splitting intake/romcp out into control role in Step C)."
+    statement = "Sandbox CONNECT allowlist, LLM TLS-MITM metering, quotas, and OTLP telemetry chained in front of unmodified nono under --role=egress."
     runtime = "in_process_go_package"
     implements = [ref.interface("egress_proxy")]
     preserves = [ref.invariant("egress_fail_closed_through_nono")]

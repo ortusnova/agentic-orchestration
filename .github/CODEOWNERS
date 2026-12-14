@@ -1,6 +1,25 @@
-# Architecture specifications, locks, and CI enforcement gates require explicit
-# human architect review. Autonomous agents must not self-approve spec changes.
+# Architecture specifications, locks, WorkClass policy, CI enforcement gates,
+# and AEL-locked security/safety verifiers require explicit human architect
+# review. Autonomous agents must not self-approve changes to these paths.
+
+# AEL architecture model and lockfile
 /.ael/ @briancappello
+
+# Repository governance, CI gates, and enforcement scripts
 /.github/CODEOWNERS @briancappello
 /.github/workflows/architecture.yml @briancappello
-/.github/scripts/check-no-personal-hostnames.py @briancappello
+/.github/workflows/ci.yml @briancappello
+/.github/scripts/ @briancappello
+
+# Canonical WorkClass security boundary and presets
+/pkg/workclass/ @briancappello
+
+# AEL-locked security & safety verifier tests
+/control-plane/cmd/ao-control/main_test.go @briancappello
+/control-plane/internal/egress/egress_test.go @briancappello
+/control-plane/internal/workstream/spawn_test.go @briancappello
+/control-plane/internal/api/http/auth_test.go @briancappello
+/control-plane/internal/api/http/stories_test.go @briancappello
+/control-plane/internal/api/http/hatchet_lease_test.go @briancappello
+/control-plane/internal/api/http/ao_routes_test.go @briancappello
+/worker-daemon/internal/daemon/adaptive_test.go @briancappello

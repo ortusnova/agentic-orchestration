@@ -79,7 +79,6 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "worker-daemon",
             "smol-builder",
             ".sortie",
-            "dev",
             *GO_SHARED_PATHS,
         ],
     },

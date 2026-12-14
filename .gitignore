@@ -1,10 +1,8 @@
 # Code intelligence index; each checkout builds its own.
 .codegraph/
 
-# Local development state (dev/dev.sh) and binaries it builds.
-/.dev/
+# Local built binaries.
 /.bin/
-dev/.env
 
 # Editors
 .idea/
