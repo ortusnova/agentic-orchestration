@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -120,9 +121,19 @@ func newHatchetEngine(t *testing.T) *hatchetEngine {
 	return e
 }
 
+var hatchetNamePattern = regexp.MustCompile(`^[a-zA-Z0-9\.\-_]+$`)
+
 func (e *hatchetEngine) PutWorkflow(ctx context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
 	if md, ok := metadata.FromIncomingContext(ctx); !ok || len(md.Get("authorization")) == 0 || md.Get("authorization")[0] != "Bearer "+e.token {
 		return nil, status.Error(codes.Unauthenticated, "missing or invalid bearer token")
+	}
+	if !hatchetNamePattern.MatchString(req.GetName()) {
+		return nil, status.Errorf(codes.InvalidArgument, "validation failed on field 'CreateWorkflowVersionOpts.Name': Hatchet names must match the regex ^[a-zA-Z0-9\\.\\-_]+$ (got %q)", req.GetName())
+	}
+	for _, task := range req.GetTasks() {
+		if !hatchetNamePattern.MatchString(task.GetReadableId()) {
+			return nil, status.Errorf(codes.InvalidArgument, "validation failed on field 'CreateTaskOpts.ReadableId': Hatchet names must match the regex ^[a-zA-Z0-9\\.\\-_]+$ (got %q)", task.GetReadableId())
+		}
 	}
 	e.mu.Lock()
 	e.putWorkflow = append(e.putWorkflow, req)
