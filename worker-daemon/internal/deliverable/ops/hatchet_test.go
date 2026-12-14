@@ -99,7 +99,7 @@ func TestHatchetStepsEnforceWorkflowIsolationAndHumanWait(t *testing.T) {
 		t.Fatal("missing ops-triage:prepare_workspace step")
 	}
 	_, err = triagePrepare.Run(context.Background(), hatchet.StepInput{
-		WorkerID:      "taichi-prod",
+		WorkerID:      "worker-gpu-1-prod",
 		WorkflowRunID: "run-spoof-1",
 		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-spoof-1", DeployEnv: "prod"},
 		Payload: map[string]any{
@@ -119,7 +119,7 @@ func TestHatchetStepsEnforceWorkflowIsolationAndHumanWait(t *testing.T) {
 		t.Fatal("missing ops-repair:prepare_workspace step")
 	}
 	_, err = repairPrepare.Run(context.Background(), hatchet.StepInput{
-		WorkerID:      "taichi-dev",
+		WorkerID:      "worker-gpu-1-dev",
 		WorkflowRunID: "run-prot-1",
 		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-prot-1", DeployEnv: "dev"},
 		Payload: map[string]any{
@@ -217,7 +217,7 @@ func TestHatchetStepsExecuteTriageAndRepairAlongsideEngineering(t *testing.T) {
 		},
 	}
 	baseIn := hatchet.StepInput{
-		WorkerID:      "taichi-prod",
+		WorkerID:      "worker-gpu-1-prod",
 		WorkflowRunID: "wf-run-triage-1",
 		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-hatchet-triage", DeployEnv: "prod"},
 		Payload:       map[string]any{"input": triageInput},
@@ -263,7 +263,7 @@ func TestHatchetStepsExecuteTriageAndRepairAlongsideEngineering(t *testing.T) {
 		"incident_brief":       spawned.Brief,
 	}
 	repairIn := hatchet.StepInput{
-		WorkerID:      "taichi-dev",
+		WorkerID:      "worker-gpu-1-dev",
 		WorkflowRunID: "wf-run-repair-1",
 		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-hatchet-repair", DeployEnv: "dev"},
 		Payload:       map[string]any{"input": repairPayload},

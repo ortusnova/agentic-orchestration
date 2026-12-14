@@ -308,7 +308,7 @@ func TestCustomerReplyAndMutatingActionsPauseForHumanApproval(t *testing.T) {
 		RunID:        "run-1",
 		Deliverable:  Kind,
 		DeployEnv:    "prod",
-		WorkerID:     "taichi-prod",
+		WorkerID:     "worker-gpu-1-prod",
 		Attempt:      1,
 		Input:        mustMarshalInput(t, SupportSpec{Ticket: &ticket}),
 	}
@@ -421,7 +421,7 @@ func TestApprovedSupportReplyDispatchesOnlyApprovedPayload(t *testing.T) {
 		RunID:        "run-2",
 		Deliverable:  Kind,
 		DeployEnv:    "prod",
-		WorkerID:     "taichi-prod",
+		WorkerID:     "worker-gpu-1-prod",
 		Attempt:      2,
 		Input:        mustMarshalInput(t, SupportSpec{Ticket: &ticket}),
 	}
@@ -1071,7 +1071,7 @@ func TestHatchetSupportStepsPauseThenUnblockWithExactSHAApproval(t *testing.T) {
 
 	ticket := sampleBillingTicket()
 	baseIn := hatchet.StepInput{
-		WorkerID:      "taichi-prod",
+		WorkerID:      "worker-gpu-1-prod",
 		WorkflowRunID: "wf-run-support-1",
 		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-hatchet-sup-1", DeployEnv: "prod"},
 		Payload:       map[string]any{"input": map[string]any{"ticket": ticket}},

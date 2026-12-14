@@ -256,7 +256,7 @@ func prepareStoryRepo(t *testing.T) (deliverable.WorkstreamContext, StorySpec, d
 		RunID:        "run-77",
 		Deliverable:  Kind,
 		DeployEnv:    "prod",
-		WorkerID:     "taichi",
+		WorkerID:     "worker-gpu-1",
 		Attempt:      1,
 		Input:        raw,
 	}
@@ -289,7 +289,7 @@ func TestACPGatewayExecutorTunnelAndHTTPEndToEnd(t *testing.T) {
 			exec := &ACPGatewayExecutor{
 				GatewayURL:  gw.srv.URL,
 				TokenFile:   tokFile,
-				WorkerID:    "taichi",
+				WorkerID:    "worker-gpu-1",
 				Policy:      "build",
 				SandboxMode: mode,
 			}

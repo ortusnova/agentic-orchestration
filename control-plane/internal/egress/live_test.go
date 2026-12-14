@@ -24,12 +24,12 @@ import (
 // nono with the control plane's egress profile (../../nono), the credential
 // hosts alone, and the real credentials, through the gate, with a fake
 // Sortie for introspection. It reaches api.anthropic.com, so it runs only
-// from deploy/test-egress-live.sh on p1, which sets CP_EGRESS_LIVE_NONO to
+// from deploy/test-egress-live.sh on a worker host, which sets CP_EGRESS_LIVE_NONO to
 // the nono binary and the CP_EGRESS_* credentials as run-nono.sh does.
 func TestLiveNono(t *testing.T) {
 	bin := os.Getenv("CP_EGRESS_LIVE_NONO")
 	if bin == "" {
-		t.Skip("CP_EGRESS_LIVE_NONO is unset; deploy/test-egress-live.sh runs this on p1")
+		t.Skip("CP_EGRESS_LIVE_NONO is unset; deploy/test-egress-live.sh runs this on a worker host")
 	}
 	for _, v := range []string{"CP_EGRESS_ANTHROPIC"} {
 		if os.Getenv(v) == "" {
@@ -136,7 +136,7 @@ func (ca *testCA) files(t *testing.T) (certFile, keyFile string) {
 func TestLiveForgeNono(t *testing.T) {
 	bin := os.Getenv("CP_EGRESS_LIVE_NONO")
 	if bin == "" {
-		t.Skip("CP_EGRESS_LIVE_NONO is unset; deploy/test-egress-live.sh runs this on p1")
+		t.Skip("CP_EGRESS_LIVE_NONO is unset; deploy/test-egress-live.sh runs this on a worker host")
 	}
 	exe := filepath.Join(t.TempDir(), "cp-egress")
 	if out, err := exec.Command("go", "build", "-o", exe, "../../cmd/cp-egress").CombinedOutput(); err != nil {
@@ -183,7 +183,7 @@ func TestLiveForgeNono(t *testing.T) {
 		}
 	}
 	register("ONS-7", map[string]string{"ortusnova": "ghs_seven"})
-	register("ONS-8", map[string]string{"ortusnova": "ghs_eight", "briancappello": "ghs_brian"})
+	register("ONS-8", map[string]string{"ortusnova": "ghs_eight", "example-org": "ghs_example"})
 	seven, eight, nine := h.sortie.mint("ONS-7", Flow), h.sortie.mint("ONS-8", Flow), h.sortie.mint("ONS-9", Flow)
 	do := func(token, rawURL string) (int, string) {
 		t.Helper()
@@ -204,8 +204,8 @@ func TestLiveForgeNono(t *testing.T) {
 		{seven, apiURL + "/graphql", "Bearer ghs_seven"},
 		{seven, gitURL + "/ortusnova/fleet-vm.git/info/refs", b64("x-access-token:ghs_seven")},
 		{eight, apiURL + "/repos/ortusnova/fleet-vm", "Bearer ghs_eight"},
-		{eight, apiURL + "/repos/briancappello/personal-site", "Bearer ghs_brian"},
-		{eight, gitURL + "/briancappello/personal-site.git/info/refs", b64("x-access-token:ghs_brian")},
+		{eight, apiURL + "/repos/example-org/example-site", "Bearer ghs_example"},
+		{eight, gitURL + "/example-org/example-site.git/info/refs", b64("x-access-token:ghs_example")},
 	} {
 		wg.Go(func() {
 			if st, body := do(c.token, c.url); st != http.StatusOK || body != c.want {

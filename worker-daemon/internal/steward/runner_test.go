@@ -94,7 +94,7 @@ func writeTestStewardConfigFiles(t *testing.T, dryRun bool) (wfPath, rsPath, wcP
 	rsJSON := `{
 		"deploy_env": "prod",
 		"target_environment": "metal-prod",
-		"fleet": {"repository": "ortusnova/homelab-estate"},
+		"fleet": {"repository": "example-org/estate"},
 		"canary_auto_promote": {
 			"enabled": false,
 			"allowed_components": ["workbench"],
@@ -571,7 +571,7 @@ func TestRunner_MCPAuthPlanningStoreAndOpsTriageEndToEnd(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"goals_yaml": "schema_version: 1\nnode:\n  id: ortus-nova-metal\n  role: upstream-primary-node\n  planning_store: ortusnova/ortus-nova-specs\n  estate_repo: ortusnova/homelab-estate\n  upstream_repos:\n    - ortusnova/homelab\nautonomy_defaults:\n  main_branch_policy: auto_merge_on_proof\n  prod_promotion_policy: human_gated_flux_pin\n  protected_path_policy: require_arch_boundary_signed_approval\ngoals:\n  - id: g1\n    priority: 1\n    status: active\n    title: Test goal\n    default_work_class: autonomous-feature\n    outcome: >-\n      Works end to end\n      with folded scalars.\n",
+			"goals_yaml": "schema_version: 1\nnode:\n  id: ortus-nova-metal\n  role: upstream-primary-node\n  planning_store: ortusnova/ortus-nova-specs\n  estate_repo: example-org/estate\n  upstream_repos:\n    - ortusnova/homelab\nautonomy_defaults:\n  main_branch_policy: auto_merge_on_proof\n  prod_promotion_policy: human_gated_flux_pin\n  protected_path_policy: require_arch_boundary_signed_approval\ngoals:\n  - id: g1\n    priority: 1\n    status: active\n    title: Test goal\n    default_work_class: autonomous-feature\n    outcome: >-\n      Works end to end\n      with folded scalars.\n",
 			"changes": []any{
 				map[string]any{
 					"id":             "sample-change",
@@ -588,7 +588,7 @@ func TestRunner_MCPAuthPlanningStoreAndOpsTriageEndToEnd(t *testing.T) {
 	rsJSON := `{
 		"deploy_env": "prod",
 		"target_environment": "metal-prod",
-		"fleet": {"repository": "ortusnova/homelab-estate"},
+		"fleet": {"repository": "example-org/estate"},
 		"factory_state": {"url": "` + egressSrv.URL + `/mcp/ro/factory-state"},
 		"openobserve": {"url": "` + egressSrv.URL + `/mcp/ro/openobserve-ro"}
 	}`

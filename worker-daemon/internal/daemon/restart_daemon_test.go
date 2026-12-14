@@ -178,7 +178,7 @@ func TestADaemonRestartDeletesAMachineWithoutState(t *testing.T) {
 		}
 		return m
 	}
-	create(h.d.MachineName("ONS-9", 1), map[string]string{machine.LabelJob: "ONS-9", machine.LabelWorker: "taichi"})
+	create(h.d.MachineName("ONS-9", 1), map[string]string{machine.LabelJob: "ONS-9", machine.LabelWorker: "worker-gpu-1"})
 	create(h.d.MachineName("ONS-8", 1), map[string]string{machine.LabelJob: "ONS-8", machine.LabelWorker: "p1"})
 	create("someone-elses", map[string]string{})
 	h.restartDaemon()
@@ -197,8 +197,8 @@ func TestAMachineNamesItsWorker(t *testing.T) {
 	h := newHarness(t, restartSetup())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_MODE": "sleep"})
 	h.waitFor("the machine", 20*time.Second, func() bool { return h.machine("ONS-7", 1) != nil })
-	if got := h.machine("ONS-7", 1).Spec().Labels[machine.LabelWorker]; got != "taichi" {
-		t.Errorf("label %s = %q, want taichi", machine.LabelWorker, got)
+	if got := h.machine("ONS-7", 1).Spec().Labels[machine.LabelWorker]; got != "worker-gpu-1" {
+		t.Errorf("label %s = %q, want worker-gpu-1", machine.LabelWorker, got)
 	}
 	if got := h.machine("ONS-7", 1).Spec().Name; got != "wd-ONS-7-1" {
 		t.Errorf("machine name %q, want wd-ONS-7-1", got)
@@ -209,7 +209,7 @@ func TestAMachineNamesItsWorker(t *testing.T) {
 // kit names it (spec store deploy-environments, design D4).
 func environment(env string, machines *fakemachine.Backend) setup {
 	s := restartSetup()
-	s.deployEnv, s.machinePrefix, s.machineLabel = env, "wd-"+env+"-", "ortus-nova.worker="+env+"/taichi"
+	s.deployEnv, s.machinePrefix, s.machineLabel = env, "wd-"+env+"-", "ortus-nova.worker="+env+"/worker-gpu-1"
 	s.machines = machines
 	return s
 }
@@ -218,8 +218,8 @@ func environment(env string, machines *fakemachine.Backend) setup {
 // declaration carries no deploy_env at all, as before.
 func TestTheCheckInDeclaresTheEnvironment(t *testing.T) {
 	h := newHarness(t, environment("test-a", nil))
-	h.waitFor("a check-in", 10*time.Second, func() bool { _, ok := h.fake.Declaration("taichi"); return ok })
-	if d, _ := h.fake.Declaration("taichi"); d.DeployEnv != "test-a" {
+	h.waitFor("a check-in", 10*time.Second, func() bool { _, ok := h.fake.Declaration("worker-gpu-1"); return ok })
+	if d, _ := h.fake.Declaration("worker-gpu-1"); d.DeployEnv != "test-a" {
 		t.Errorf("declared deploy_env %q, want test-a", d.DeployEnv)
 	}
 	plain := newHarness(t, restartSetup())
@@ -248,11 +248,11 @@ func TestTwoEnvironmentsOnOneHost(t *testing.T) {
 	if got := ma.Spec().Name; got != "wd-test-a-ONS-7-1" {
 		t.Errorf("test-a's machine is %q", got)
 	}
-	if got := mb.Spec().Labels["ortus-nova.worker"]; got != "test-b/taichi" {
+	if got := mb.Spec().Labels["ortus-nova.worker"]; got != "test-b/worker-gpu-1" {
 		t.Errorf("test-b's machine is labelled %q", got)
 	}
 	stray, err := host.Create(context.Background(), machine.Spec{Name: a.d.MachineName("ONS-9", 1),
-		Labels: map[string]string{machine.LabelJob: "ONS-9", "worker-daemon.attempt": "1", "ortus-nova.worker": "test-a/taichi"}})
+		Labels: map[string]string{machine.LabelJob: "ONS-9", "worker-daemon.attempt": "1", "ortus-nova.worker": "test-a/worker-gpu-1"}})
 	if err != nil {
 		t.Fatal(err)
 	}

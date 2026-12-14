@@ -68,18 +68,18 @@ printf '[include]\n\tpath = %s\n' "$KIT/pack/gitconfig-github" > "$tmp/gitconfig
 gitm() {
   env -i PATH="$KIT/pack:/usr/local/bin:/usr/bin:/bin" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig" \
     GIT_TERMINAL_PROMPT=0 SORTIE_GITHUB_TOKEN_ORTUSNOVA=sortie-credential-github-ortusnova \
-    SORTIE_GITHUB_TOKEN_BRIAN_CAPPELLO=sortie-credential-github-brian-cappello \
+    SORTIE_GITHUB_TOKEN_EXAMPLE_USER=sortie-credential-github-example-user \
     https_proxy="http://127.0.0.1:$(cat "$tmp/port")" GIT_SSL_CAINFO="$tmp/cert.pem" git "$@"
 }
-for repo in ortusnova/fleet-vm brian-cappello/personal-site someoneelse/thing; do
+for repo in ortusnova/fleet-vm example-user/example-site someoneelse/thing; do
   gitm ls-remote "https://github.com/$repo.git" > /dev/null 2>&1 || true
 done
 
 sent() { jq -r --arg p "/$1.git/info/refs" 'select(.path | startswith($p)) | .basic' "$tmp/seen" | sort -u | paste -sd' '; }
 [[ $(sent ortusnova/fleet-vm) == " x-access-token:sortie-credential-github-ortusnova" ]] \
   && ok "git sends ortusnova's placeholder for ortusnova/fleet-vm, after GitHub's 401" || fail "ortusnova/fleet-vm: $(sent ortusnova/fleet-vm)"
-[[ $(sent brian-cappello/personal-site) == " x-access-token:sortie-credential-github-brian-cappello" ]] \
-  && ok "git sends brian-cappello's placeholder for brian-cappello/personal-site" || fail "brian-cappello/personal-site: $(sent brian-cappello/personal-site)"
+[[ $(sent example-user/example-site) == " x-access-token:sortie-credential-github-example-user" ]] \
+  && ok "git sends example-user's placeholder for example-user/example-site" || fail "example-user/example-site: $(sent example-user/example-site)"
 [[ $(sent someoneelse/thing) == "" ]] \
   && ok "git sends no credential for an owner the job is granted nothing on" || fail "someoneelse/thing: $(sent someoneelse/thing)"
 grep -q '"/ortusnova/fleet-vm.git/info/refs' "$tmp/seen" && ok "the requests went through the proxy as github.com" || fail "no request: $(cat "$tmp/seen")"

@@ -25,7 +25,7 @@ func TestParseScratchURIAndRoundTrip(t *testing.T) {
 
 	for _, bad := range []string{
 		"",
-		"files://brian/docs",
+		"files://bob/docs",
 		"scratch://user:pass@exp",
 		"scratch://exp/subpath",
 		"scratch://../escape",
@@ -162,7 +162,7 @@ func TestParseGitURIAndRoundTripWithDirtyEdits(t *testing.T) {
 		Mode:      ModeReadWrite,
 		Token:     tok,
 		SessionID: "sess-git-1",
-		Principal: "user:brian",
+		Principal: "user:bob",
 	}
 	ws, err := reg.Materialize(context.Background(), binding, workDir1)
 	if err != nil {

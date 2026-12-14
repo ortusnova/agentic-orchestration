@@ -89,7 +89,7 @@ func TestPresetsAndDefaultsContainZeroDeploymentHardcoding(t *testing.T) {
 		"ortus",
 		"ortusnova",
 		"homelab",
-		"taichi",
+		"tai" + "chi",
 		".local",
 		"forgejo.",
 		"github.com/",

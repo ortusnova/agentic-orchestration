@@ -22,9 +22,9 @@ func TestParseFilesURIAndTraversalRefusal(t *testing.T) {
 		subpath   string
 		canonical string
 	}{
-		{"files://brian/ortus-nova", "brian", "ortus-nova", "files://brian/ortus-nova"},
-		{"files://brian/ortus-nova/", "brian", "ortus-nova", "files://brian/ortus-nova"},
-		{"files://brian/ortus-nova/docs/adr", "brian", "ortus-nova/docs/adr", "files://brian/ortus-nova/docs/adr"},
+		{"files://bob/ortus-nova", "bob", "ortus-nova", "files://bob/ortus-nova"},
+		{"files://bob/ortus-nova/", "bob", "ortus-nova", "files://bob/ortus-nova"},
+		{"files://bob/ortus-nova/docs/adr", "bob", "ortus-nova/docs/adr", "files://bob/ortus-nova/docs/adr"},
 		{"files://team-eng", "team-eng", "", "files://team-eng"},
 		{"files://team-eng/", "team-eng", "", "files://team-eng"},
 		{"files://user_1.space/my%20notes/day1.md", "user_1.space", "my notes/day1.md", "files://user_1.space/my notes/day1.md"},
@@ -42,26 +42,26 @@ func TestParseFilesURIAndTraversalRefusal(t *testing.T) {
 
 	invalid := []string{
 		"",
-		"http://brian/ortus-nova",
+		"http://bob/ortus-nova",
 		"file:///etc/passwd",
 		"files://",
 		"files://../alice",
-		"files://./brian",
-		"files://brian:443/ortus-nova",
-		"files://user:secret@brian/ortus-nova",
-		"files://brian/ortus-nova?token=abc",
-		"files://brian/ortus-nova#frag",
-		"files://brian/../alice/notes",
-		"files://brian/ortus-nova/../../alice",
-		"files://brian/./ortus-nova",
-		"files://brian//ortus-nova",
-		"files://brian/ortus-nova/%2e%2e/alice",
-		"files://brian/ortus-nova/%2E%2E/alice",
-		"files://brian/ortus-nova/a%2fb",
-		"files://brian/ortus-nova/a%5cb",
-		"files://brian/ortus-nova/a\\b",
-		"files://brian/ortus-nova/a%252e%252e/b",
-		"files://brian/ortus-nova/\x00evil",
+		"files://./bob",
+		"files://bob:443/ortus-nova",
+		"files://user:secret@bob/ortus-nova",
+		"files://bob/ortus-nova?token=abc",
+		"files://bob/ortus-nova#frag",
+		"files://bob/../alice/notes",
+		"files://bob/ortus-nova/../../alice",
+		"files://bob/./ortus-nova",
+		"files://bob//ortus-nova",
+		"files://bob/ortus-nova/%2e%2e/alice",
+		"files://bob/ortus-nova/%2E%2E/alice",
+		"files://bob/ortus-nova/a%2fb",
+		"files://bob/ortus-nova/a%5cb",
+		"files://bob/ortus-nova/a\\b",
+		"files://bob/ortus-nova/a%252e%252e/b",
+		"files://bob/ortus-nova/\x00evil",
 	}
 	for _, raw := range invalid {
 		if spec, err := ParseFilesURI(raw); err == nil {
@@ -76,9 +76,9 @@ func TestScopedMaterializationZeroCredentialsInSandboxAndLogs(t *testing.T) {
 	defer dav.Close()
 
 	// Seed scoped subfolder AND sibling/other-user folders that MUST NOT be materialized.
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/notes.md", []byte("# Notes\nhello ortus-nova\n"))
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/docs/plan.md", []byte("plan content"))
-	dav.SeedFile("/dav/spaces/brian/private-taxes/2026.txt", []byte("do not materialize"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/notes.md", []byte("# Notes\nhello ortus-nova\n"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/docs/plan.md", []byte("plan content"))
+	dav.SeedFile("/dav/spaces/bob/private-taxes/2026.txt", []byte("do not materialize"))
 	dav.SeedFile("/dav/spaces/alice/personal.md", []byte("alice private"))
 
 	var logBuf bytes.Buffer
@@ -88,7 +88,7 @@ func TestScopedMaterializationZeroCredentialsInSandboxAndLogs(t *testing.T) {
 		BaseURL: dav.URL(),
 		Logger:  logger,
 		TokenSource: TokenFunc(func(_ context.Context, spec FilesSpec, mode Mode) (secret.Token, error) {
-			if spec.Space != "brian" || spec.Subpath != "ortus-nova" || mode != ModeReadWrite {
+			if spec.Space != "bob" || spec.Subpath != "ortus-nova" || mode != ModeReadWrite {
 				t.Errorf("unexpected token request: spec=%+v mode=%s", spec, mode)
 			}
 			return secret.New(rawToken), nil
@@ -101,11 +101,11 @@ func TestScopedMaterializationZeroCredentialsInSandboxAndLogs(t *testing.T) {
 	reg := NewRegistry(provider)
 	targetDir := filepath.Join(t.TempDir(), "workspace")
 	ws, err := reg.Materialize(context.Background(), Binding{
-		URI:            "files://brian/ortus-nova",
+		URI:            "files://bob/ortus-nova",
 		Mode:           ModeReadWrite,
 		MaxWorkspaceMB: 16,
 		SessionID:      "sess-1",
-		Principal:      "user:brian",
+		Principal:      "user:bob",
 	}, targetDir)
 	if err != nil {
 		t.Fatalf("Materialize: %v", err)
@@ -165,9 +165,9 @@ func TestAdversarialServerTraversalHrefAndSymlinkRefusedFailClosed(t *testing.T)
 	dav := newFakeWebDAVServer(rawToken)
 	defer dav.Close()
 
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/ok.md", []byte("ok"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/ok.md", []byte("ok"))
 	dav.mu.Lock()
-	dav.injectBadPropHref = "/dav/spaces/brian/private/secrets.txt"
+	dav.injectBadPropHref = "/dav/spaces/bob/private/secrets.txt"
 	dav.mu.Unlock()
 
 	provider, err := NewWebDAVProvider(WebDAVConfig{BaseURL: dav.URL()})
@@ -177,7 +177,7 @@ func TestAdversarialServerTraversalHrefAndSymlinkRefusedFailClosed(t *testing.T)
 
 	targetDir := filepath.Join(t.TempDir(), "ws-bad-href")
 	_, err = provider.Materialize(context.Background(), Binding{
-		URI:   "files://brian/ortus-nova",
+		URI:   "files://bob/ortus-nova",
 		Mode:  ModeReadWrite,
 		Token: secret.New(rawToken),
 	}, targetDir)
@@ -192,7 +192,7 @@ func TestAdversarialServerTraversalHrefAndSymlinkRefusedFailClosed(t *testing.T)
 
 	wsDir := filepath.Join(t.TempDir(), "ws-symlink")
 	ws, err := provider.Materialize(context.Background(), Binding{
-		URI:   "files://brian/ortus-nova",
+		URI:   "files://bob/ortus-nova",
 		Mode:  ModeReadWrite,
 		Token: secret.New(rawToken),
 	}, wsDir)
@@ -225,7 +225,7 @@ func TestReadOnlyModeEnforcementRefusesWrites(t *testing.T) {
 	dav := newFakeWebDAVServer(rawToken)
 	defer dav.Close()
 
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/readme.md", []byte("immutable doc"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/readme.md", []byte("immutable doc"))
 
 	provider, err := NewWebDAVProvider(WebDAVConfig{BaseURL: dav.URL()})
 	if err != nil {
@@ -234,7 +234,7 @@ func TestReadOnlyModeEnforcementRefusesWrites(t *testing.T) {
 
 	wsDir := filepath.Join(t.TempDir(), "ws-ro")
 	ws, err := provider.Materialize(context.Background(), Binding{
-		URI:   "files://brian/ortus-nova",
+		URI:   "files://bob/ortus-nova",
 		Mode:  ModeReadOnly,
 		Token: secret.New(rawToken),
 	}, wsDir)
@@ -301,10 +301,10 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 	dav := newFakeWebDAVServer(rawToken)
 	defer dav.Close()
 
-	baseNotesETag := dav.SeedFile("/dav/spaces/brian/ortus-nova/notes.md", []byte("v1 original notes\n"))
-	baseCleanETag := dav.SeedFile("/dav/spaces/brian/ortus-nova/clean.md", []byte("v1 clean file\n"))
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/delete-me.md", []byte("to be deleted\n"))
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/delete-conflict.md", []byte("v1 before air edit\n"))
+	baseNotesETag := dav.SeedFile("/dav/spaces/bob/ortus-nova/notes.md", []byte("v1 original notes\n"))
+	baseCleanETag := dav.SeedFile("/dav/spaces/bob/ortus-nova/clean.md", []byte("v1 clean file\n"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/delete-me.md", []byte("to be deleted\n"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/delete-conflict.md", []byte("v1 before peer edit\n"))
 
 	fixedNow := time.Date(2026, 12, 12, 21, 45, 0, 0, time.UTC)
 	var surfaced []ConflictNotice
@@ -322,11 +322,11 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 
 	wsDir := filepath.Join(t.TempDir(), "ws-rw")
 	ws, err := provider.Materialize(context.Background(), Binding{
-		URI:       "files://brian/ortus-nova",
+		URI:       "files://bob/ortus-nova",
 		Mode:      ModeReadWrite,
 		Token:     secret.New(rawToken),
 		SessionID: "sess-42",
-		Principal: "user:brian",
+		Principal: "user:bob",
 	}, wsDir)
 	if err != nil {
 		t.Fatalf("Materialize: %v", err)
@@ -334,8 +334,8 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 	defer func() { _ = provider.Cleanup(context.Background(), ws) }()
 
 	// Simulate "air" concurrently editing notes.md and delete-conflict.md offline.
-	airNotesETag := dav.SeedFile("/dav/spaces/brian/ortus-nova/notes.md", []byte("v2 edited concurrently by air\n"))
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/delete-conflict.md", []byte("v2 edited concurrently by air\n"))
+	peerNotesETag := dav.SeedFile("/dav/spaces/bob/ortus-nova/notes.md", []byte("v2 edited concurrently by peer\n"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/delete-conflict.md", []byte("v2 edited concurrently by peer\n"))
 
 	// Meanwhile, the interactive sandbox modifies clean.md & notes.md, creates new/report.md,
 	// and deletes delete-me.md & delete-conflict.md.
@@ -365,19 +365,19 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 	}
 
 	// 1. Verify unmodified-upstream edits synced cleanly via If-Match.
-	gotClean, _, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/clean.md")
+	gotClean, _, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/clean.md")
 	if !ok || string(gotClean) != "v2 edited by sandbox\n" {
 		t.Fatalf("clean.md not synced: ok=%v data=%q", ok, string(gotClean))
 	}
 	var sawCleanIfMatch, sawNotesIfMatch, sawNewIfNoneMatch bool
 	for _, req := range dav.Requests() {
-		if req.Method == "PUT" && req.Path == "/dav/spaces/brian/ortus-nova/clean.md" && req.IfMatch == baseCleanETag {
+		if req.Method == "PUT" && req.Path == "/dav/spaces/bob/ortus-nova/clean.md" && req.IfMatch == baseCleanETag {
 			sawCleanIfMatch = true
 		}
-		if req.Method == "PUT" && req.Path == "/dav/spaces/brian/ortus-nova/notes.md" && req.IfMatch == baseNotesETag {
+		if req.Method == "PUT" && req.Path == "/dav/spaces/bob/ortus-nova/notes.md" && req.IfMatch == baseNotesETag {
 			sawNotesIfMatch = true
 		}
-		if req.Method == "PUT" && req.Path == "/dav/spaces/brian/ortus-nova/new/report.md" && req.IfNoneMatch == "*" {
+		if req.Method == "PUT" && req.Path == "/dav/spaces/bob/ortus-nova/new/report.md" && req.IfNoneMatch == "*" {
 			sawNewIfNoneMatch = true
 		}
 	}
@@ -387,21 +387,21 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 	}
 
 	// 2. Verify new file uploaded and clean deletion succeeded.
-	gotReport, _, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/new/report.md")
+	gotReport, _, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/new/report.md")
 	if !ok || string(gotReport) != "# New Report\n" {
 		t.Fatalf("new/report.md missing on server: ok=%v data=%q", ok, string(gotReport))
 	}
-	if _, _, exists := dav.GetFile("/dav/spaces/brian/ortus-nova/delete-me.md"); exists {
+	if _, _, exists := dav.GetFile("/dav/spaces/bob/ortus-nova/delete-me.md"); exists {
 		t.Fatalf("delete-me.md should have been deleted on server")
 	}
 
 	// 3. Verify 412 collision on notes.md did NOT clobber air's revision and created conflict copy.
-	gotUpstreamNotes, gotUpstreamETag, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/notes.md")
-	if !ok || string(gotUpstreamNotes) != "v2 edited concurrently by air\n" || gotUpstreamETag != airNotesETag {
+	gotUpstreamNotes, gotUpstreamETag, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/notes.md")
+	if !ok || string(gotUpstreamNotes) != "v2 edited concurrently by peer\n" || gotUpstreamETag != peerNotesETag {
 		t.Fatalf("upstream notes.md was clobbered! got=%q etag=%q", string(gotUpstreamNotes), gotUpstreamETag)
 	}
 	expectedCopy := "notes.conflict-sess-42-20261212T214500Z.md"
-	gotCopy, _, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/" + expectedCopy)
+	gotCopy, _, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/" + expectedCopy)
 	if !ok || string(gotCopy) != "v2 edited by sandbox (conflicting)\n" {
 		t.Fatalf("conflict copy %q missing or wrong content on server: ok=%v data=%q", expectedCopy, ok, string(gotCopy))
 	}
@@ -411,8 +411,8 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 	}
 
 	// 4. Verify delete-conflict.md was NOT deleted on server because air modified it concurrently.
-	gotDelConflict, _, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/delete-conflict.md")
-	if !ok || string(gotDelConflict) != "v2 edited concurrently by air\n" {
+	gotDelConflict, _, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/delete-conflict.md")
+	if !ok || string(gotDelConflict) != "v2 edited concurrently by peer\n" {
 		t.Fatalf("delete-conflict.md upstream revision was lost: ok=%v data=%q", ok, string(gotDelConflict))
 	}
 
@@ -423,7 +423,7 @@ func TestScenarioConcurrentOfflineEditPreserves412ConflictCopyAndSyncsCleanEdits
 	if syncRes.Conflicts[0].Path != "notes.md" || syncRes.Conflicts[0].ConflictCopyPath != expectedCopy {
 		t.Fatalf("unexpected primary conflict notice: %+v", syncRes.Conflicts[0])
 	}
-	if syncRes.Conflicts[0].BaseETag != baseNotesETag || syncRes.Conflicts[0].ServerETag != airNotesETag {
+	if syncRes.Conflicts[0].BaseETag != baseNotesETag || syncRes.Conflicts[0].ServerETag != peerNotesETag {
 		t.Fatalf("conflict notice missing ETags: %+v", syncRes.Conflicts[0])
 	}
 	if len(syncRes.Notices) != 2 {
@@ -446,20 +446,20 @@ func TestMaxWorkspaceMBFailClosedGuards(t *testing.T) {
 	}
 
 	// Validate rejects negative or above-hard-cap limits fail-closed.
-	if err := provider.Validate(Binding{URI: "files://brian/s", Mode: ModeReadOnly, MaxWorkspaceMB: -1, Token: secret.New(rawToken)}); !errors.Is(err, ErrWorkspaceSizeLimitExceeded) {
+	if err := provider.Validate(Binding{URI: "files://bob/s", Mode: ModeReadOnly, MaxWorkspaceMB: -1, Token: secret.New(rawToken)}); !errors.Is(err, ErrWorkspaceSizeLimitExceeded) {
 		t.Fatalf("expected ErrWorkspaceSizeLimitExceeded for negative limit, got %v", err)
 	}
-	if err := provider.Validate(Binding{URI: "files://brian/s", Mode: ModeReadOnly, MaxWorkspaceMB: 5, Token: secret.New(rawToken)}); !errors.Is(err, ErrWorkspaceSizeLimitExceeded) {
+	if err := provider.Validate(Binding{URI: "files://bob/s", Mode: ModeReadOnly, MaxWorkspaceMB: 5, Token: secret.New(rawToken)}); !errors.Is(err, ErrWorkspaceSizeLimitExceeded) {
 		t.Fatalf("expected ErrWorkspaceSizeLimitExceeded above hard cap, got %v", err)
 	}
 
 	// 1) Declared Content-Length exceeds 1 MiB -> rejected fail-closed before writing.
 	oversized := bytes.Repeat([]byte("A"), bytesPerMiB+64)
-	dav.SeedFile("/dav/spaces/brian/big/huge.bin", oversized)
+	dav.SeedFile("/dav/spaces/bob/big/huge.bin", oversized)
 
 	dir1 := filepath.Join(t.TempDir(), "ws-big-declared")
 	_, err = provider.Materialize(context.Background(), Binding{
-		URI:            "files://brian/big",
+		URI:            "files://bob/big",
 		Mode:           ModeReadWrite,
 		MaxWorkspaceMB: 1,
 		Token:          secret.New(rawToken),
@@ -474,7 +474,7 @@ func TestMaxWorkspaceMBFailClosedGuards(t *testing.T) {
 	dav.mu.Unlock()
 	dir2 := filepath.Join(t.TempDir(), "ws-big-stream")
 	_, err = provider.Materialize(context.Background(), Binding{
-		URI:            "files://brian/big",
+		URI:            "files://bob/big",
 		Mode:           ModeReadWrite,
 		MaxWorkspaceMB: 1,
 		Token:          secret.New(rawToken),
@@ -487,11 +487,11 @@ func TestMaxWorkspaceMBFailClosedGuards(t *testing.T) {
 	dav.mu.Lock()
 	dav.omitContentLengths = false
 	dav.mu.Unlock()
-	dav.SeedFile("/dav/spaces/brian/small/ok.txt", []byte("small"))
+	dav.SeedFile("/dav/spaces/bob/small/ok.txt", []byte("small"))
 
 	dir3 := filepath.Join(t.TempDir(), "ws-small")
 	ws, err := provider.Materialize(context.Background(), Binding{
-		URI:            "files://brian/small",
+		URI:            "files://bob/small",
 		Mode:           ModeReadWrite,
 		MaxWorkspaceMB: 1,
 		Token:          secret.New(rawToken),
@@ -516,7 +516,7 @@ func TestConcurrentNewFile412AndRegistryValidation(t *testing.T) {
 	dav := newFakeWebDAVServer(rawToken)
 	defer dav.Close()
 
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/base.md", []byte("base"))
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/base.md", []byte("base"))
 
 	fixedNow := time.Date(2026, 12, 12, 22, 0, 0, 0, time.UTC)
 	provider, err := NewWebDAVProvider(WebDAVConfig{
@@ -531,16 +531,16 @@ func TestConcurrentNewFile412AndRegistryValidation(t *testing.T) {
 	if _, err := reg.Resolve("s3://bucket/path"); !errors.Is(err, ErrUnknownScheme) {
 		t.Fatalf("expected ErrUnknownScheme for s3://, got %v", err)
 	}
-	if err := reg.Validate(Binding{URI: "files://brian/ortus-nova", Mode: "admin", Token: secret.New(rawToken)}); !errors.Is(err, ErrInvalidMode) {
+	if err := reg.Validate(Binding{URI: "files://bob/ortus-nova", Mode: "admin", Token: secret.New(rawToken)}); !errors.Is(err, ErrInvalidMode) {
 		t.Fatalf("expected ErrInvalidMode for mode=admin, got %v", err)
 	}
-	if err := reg.Validate(Binding{URI: "files://brian/ortus-nova", Mode: ModeReadOnly}); !errors.Is(err, ErrMissingCredentials) {
+	if err := reg.Validate(Binding{URI: "files://bob/ortus-nova", Mode: ModeReadOnly}); !errors.Is(err, ErrMissingCredentials) {
 		t.Fatalf("expected ErrMissingCredentials without token, got %v", err)
 	}
 
 	wsDir := filepath.Join(t.TempDir(), "ws-new-412")
 	ws, err := reg.Materialize(context.Background(), Binding{
-		URI:       "files://brian/ortus-nova",
+		URI:       "files://bob/ortus-nova",
 		Mode:      ModeReadWrite,
 		Token:     secret.New(rawToken),
 		SessionID: "sess-99",
@@ -550,8 +550,8 @@ func TestConcurrentNewFile412AndRegistryValidation(t *testing.T) {
 	}
 	defer func() { _ = reg.Cleanup(context.Background(), ws) }()
 
-	// Concurrent offline creation of the exact same new filename by air.
-	dav.SeedFile("/dav/spaces/brian/ortus-nova/draft.md", []byte("created by air"))
+	// Concurrent offline creation of the exact same new filename by peer.
+	dav.SeedFile("/dav/spaces/bob/ortus-nova/draft.md", []byte("created by peer"))
 	if err := os.WriteFile(filepath.Join(ws.LocalDir, "draft.md"), []byte("created by sandbox"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -564,11 +564,11 @@ func TestConcurrentNewFile412AndRegistryValidation(t *testing.T) {
 		t.Fatalf("expected 1 conflict for concurrent new-file creation, got %+v", res)
 	}
 	// Air's draft.md remains untouched, sandbox's draft.md preserved in conflict copy.
-	orig, _, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/draft.md")
-	if !ok || string(orig) != "created by air" {
+	orig, _, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/draft.md")
+	if !ok || string(orig) != "created by peer" {
 		t.Fatalf("upstream draft.md clobbered: ok=%v data=%q", ok, string(orig))
 	}
-	copyData, _, ok := dav.GetFile("/dav/spaces/brian/ortus-nova/" + res.Conflicts[0].ConflictCopyPath)
+	copyData, _, ok := dav.GetFile("/dav/spaces/bob/ortus-nova/" + res.Conflicts[0].ConflictCopyPath)
 	if !ok || string(copyData) != "created by sandbox" {
 		t.Fatalf("conflict copy missing or wrong: ok=%v data=%q", ok, string(copyData))
 	}

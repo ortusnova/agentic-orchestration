@@ -474,7 +474,7 @@ func TestLLMHardQuotaCutoffAndBudgetOverrideResume(t *testing.T) {
 
 	// Authenticated operator grants +$5.00 override -> job resumes!
 	st, out := env.postOverride(t, controlToken, BudgetOverrideRequest{
-		Job: "ONS-20", AddUSD: 5.0, Operator: "brian", Reason: "approved extension",
+		Job: "ONS-20", AddUSD: 5.0, Operator: "alice", Reason: "approved extension",
 	})
 	if st != http.StatusOK {
 		t.Fatalf("POST /v1/budget-override status = %d, out = %v", st, out)
@@ -490,7 +490,7 @@ func TestLLMHardQuotaCutoffAndBudgetOverrideResume(t *testing.T) {
 		t.Fatalf("nono requests after resume = %d, want 2", env.nono.requests.Load())
 	}
 	_, snap := env.getUsage(t, controlToken)
-	if len(snap.Overrides) != 1 || snap.Overrides[0].Operator != "brian" || snap.Overrides[0].Reason != "approved extension" {
+	if len(snap.Overrides) != 1 || snap.Overrides[0].Operator != "alice" || snap.Overrides[0].Reason != "approved extension" {
 		t.Fatalf("audit override missing: %+v", snap.Overrides)
 	}
 }

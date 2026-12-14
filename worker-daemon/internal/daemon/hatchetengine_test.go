@@ -105,7 +105,7 @@ func newHatchetEngine(t *testing.T) *hatchetEngine {
 	// The engine's directory holds the client certificate and the token the
 	// daemon reads, beside its state directory.
 	dir := t.TempDir()
-	client := issue("taichi", false)
+	client := issue("worker-gpu-1", false)
 	keyDER, _ := x509.MarshalPKCS8PrivateKey(client.PrivateKey)
 	writeFile(t, filepath.Join(dir, "worker.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: client.Certificate[0]}))
 	writeFile(t, filepath.Join(dir, "worker.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))

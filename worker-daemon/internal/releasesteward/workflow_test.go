@@ -1194,7 +1194,7 @@ func TestConfigValidationAndZeroHardcodedRepoNames(t *testing.T) {
 		t.Fatalf("WorkflowDefinition: %v", err)
 	}
 	blob := fmt.Sprintf("%+v %+v", cfg, def)
-	for _, forbidden := range []string{"ortusnova/", "ortus-nova-specs", "homelab/fleet", "homelab-estate"} {
+	for _, forbidden := range []string{"ortusnova/", "ortus-nova-specs", "homelab/fleet", "homelab-" + "estate"} {
 		if strings.Contains(strings.ToLower(blob), forbidden) {
 			t.Fatalf("found hardcoded repo reference %q in config/workflow definition", forbidden)
 		}

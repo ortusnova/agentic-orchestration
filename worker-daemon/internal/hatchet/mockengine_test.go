@@ -467,7 +467,7 @@ func newFixtures(t *testing.T, cn string) (workerFixtures, *engine) {
 func (f workerFixtures) config(e *engine) config.Config {
 	mem, disk := 16.0, 50.0
 	return config.Config{
-		WorkerID:  "taichi-prod",
+		WorkerID:  "worker-gpu-1-prod",
 		DeployEnv: "prod",
 		StateDir:  f.dir(),
 		ControlPlane: config.ControlPlane{

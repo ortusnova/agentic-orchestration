@@ -13,9 +13,9 @@ func TestStepEnvelopeRepositoriesRoundTripAndValidation(t *testing.T) {
 		DeployEnv:    "prod",
 		WorkstreamID: "ws-multi-1",
 		Branch:       "sortie/multi-1",
-		Input:        json.RawMessage(`{"story_id":"multi-1","repository":"ortusnova/homelab-estate","branch":"sortie/multi-1"}`),
+		Input:        json.RawMessage(`{"story_id":"multi-1","repository":"example-org/estate","branch":"sortie/multi-1"}`),
 		Repositories: []protocol.RunRepository{
-			{Repo: "ortusnova/homelab-estate", Ref: "main", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+			{Repo: "example-org/estate", Ref: "main", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 			{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
 		},
 	}
@@ -38,7 +38,7 @@ func TestStepEnvelopeRepositoriesRoundTripAndValidation(t *testing.T) {
 	// StepInputPayload propagates top-level envelope repositories into ws.Input when omitted inside input.
 	p := StepInputPayload(StepInput{
 		Requirements: req,
-		Payload:      map[string]any{"input": map[string]any{"story_id": "multi-1", "repository": "ortusnova/homelab-estate", "branch": "sortie/multi-1"}},
+		Payload:      map[string]any{"input": map[string]any{"story_id": "multi-1", "repository": "example-org/estate", "branch": "sortie/multi-1"}},
 	})
 	var decodedInput struct {
 		Repositories []protocol.RunRepository `json:"repositories"`

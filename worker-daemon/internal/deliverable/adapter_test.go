@@ -81,7 +81,7 @@ func TestRegistryAndPipelineOrder(t *testing.T) {
 		RunID:        "run-1",
 		Deliverable:  "engineering",
 		DeployEnv:    "prod",
-		WorkerID:     "taichi-prod",
+		WorkerID:     "worker-gpu-1-prod",
 		Attempt:      1,
 	}
 	obs := &recordingObserver{}

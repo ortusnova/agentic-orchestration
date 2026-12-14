@@ -24,7 +24,7 @@ func TestResolveRepositoriesValidAndBackwardCompatible(t *testing.T) {
 	// Primary + sibling with default mount and env binding hints.
 	repos := []protocol.RunRepository{
 		{
-			Repo:   "ortusnova/homelab-estate",
+			Repo:   "example-org/estate",
 			Ref:    "main",
 			Access: protocol.RepoAccessWrite,
 			Mount:  "/workspace",

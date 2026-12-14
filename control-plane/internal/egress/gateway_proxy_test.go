@@ -1325,7 +1325,7 @@ func TestGenAISystemNamesNoVendor(t *testing.T) {
 	for in, want := range map[string]string{
 		"API.OpenAI.com:443": "api.openai.com",
 		"llm.cloud.internal": "llm.cloud.internal",
-		"taichi":             "taichi",
+		"local-gpu":          "local-gpu",
 		"localhost:8000":     "localhost",
 	} {
 		if got := genAISystem(in); got != want {

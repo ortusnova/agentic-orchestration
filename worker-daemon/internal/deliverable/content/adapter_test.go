@@ -992,7 +992,7 @@ func TestHatchetWorkflowRegistrationAndStepExecution(t *testing.T) {
 	// 3. Execute content:* steps end-to-end through hatchet.Registry.
 	ctx := context.Background()
 	stepIn := hatchet.StepInput{
-		WorkerID:      "taichi-dev",
+		WorkerID:      "worker-gpu-1-dev",
 		WorkflowRunID: "wf-content-run-1",
 		Requirements:  hatchet.StepRequirements{WorkstreamID: "ws-hatchet-content", DeployEnv: "dev"},
 		Payload: map[string]any{

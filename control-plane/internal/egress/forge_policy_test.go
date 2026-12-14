@@ -69,7 +69,7 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 				Token:       "ghs_ro_homelab_secret",
 			},
 			{
-				Repository:  "ortusnova/homelab-estate",
+				Repository:  "ortusnova/estate",
 				Access:      ForgeAccessWrite,
 				Permissions: map[string]string{"contents": "write", "pull_requests": "write"},
 				Token:       "ghs_rw_estate_secret",
@@ -89,13 +89,13 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 		{"RO git POST upload-pack", http.MethodPost, "https://github.com/ortusnova/homelab.git/git-upload-pack", basicOf("ghs_ro_homelab_secret")},
 		{"RO API GET contents", http.MethodGet, "https://api.github.com/repos/ortusnova/homelab/contents/lib/fleet-baseline/check.py", "Bearer ghs_ro_homelab_secret"},
 		{"RO API HEAD repo", http.MethodHead, "https://api.github.com/repos/ortusnova/homelab", ""},
-		// 2. Authorized read and write operations on RW repo ortusnova/homelab-estate receive ONLY its RW token.
-		{"RW git info/refs receive-pack", http.MethodGet, "https://github.com/ortusnova/homelab-estate.git/info/refs?service=git-receive-pack", basicOf("ghs_rw_estate_secret")},
-		{"RW git POST receive-pack", http.MethodPost, "https://github.com/ortusnova/homelab-estate.git/git-receive-pack", basicOf("ghs_rw_estate_secret")},
-		{"RW API GET contents", http.MethodGet, "https://api.github.com/repos/ortusnova/homelab-estate/contents/README.md", "Bearer ghs_rw_estate_secret"},
-		{"RW API POST pulls", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/pulls", "Bearer ghs_rw_estate_secret"},
-		{"RW API PUT contents", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab-estate/contents/test.txt", "Bearer ghs_rw_estate_secret"},
-		{"RW API PUT pull merge", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab-estate/pulls/12/merge", "Bearer ghs_rw_estate_secret"},
+		// 2. Authorized read and write operations on RW repo ortusnova/estate receive ONLY its RW token.
+		{"RW git info/refs receive-pack", http.MethodGet, "https://github.com/ortusnova/estate.git/info/refs?service=git-receive-pack", basicOf("ghs_rw_estate_secret")},
+		{"RW git POST receive-pack", http.MethodPost, "https://github.com/ortusnova/estate.git/git-receive-pack", basicOf("ghs_rw_estate_secret")},
+		{"RW API GET contents", http.MethodGet, "https://api.github.com/repos/ortusnova/estate/contents/README.md", "Bearer ghs_rw_estate_secret"},
+		{"RW API POST pulls", http.MethodPost, "https://api.github.com/repos/ortusnova/estate/pulls", "Bearer ghs_rw_estate_secret"},
+		{"RW API PUT contents", http.MethodPut, "https://api.github.com/repos/ortusnova/estate/contents/test.txt", "Bearer ghs_rw_estate_secret"},
+		{"RW API PUT pull merge", http.MethodPut, "https://api.github.com/repos/ortusnova/estate/pulls/12/merge", "Bearer ghs_rw_estate_secret"},
 	}
 	for _, tc := range allowedCases {
 		st, got := fh.doReq(tok, tc.method, tc.url, "ortusnova", "")
@@ -125,19 +125,19 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 		{"RO API PUT contents", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab/contents/README.md", "read_only_repository"},
 		{"RO API PATCH issue", http.MethodPatch, "https://api.github.com/repos/ortusnova/homelab/issues/1", "read_only_repository"},
 		{"RO API DELETE git ref", http.MethodDelete, "https://api.github.com/repos/ortusnova/homelab/git/refs/heads/main", "read_only_repository"},
-		{"RW API ungranted actions write", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/actions/workflows/ci.yml/dispatches", "insufficient_permission"},
-		{"RW API ungranted issues write", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/issues", "insufficient_permission"},
-		{"RW API ungranted hooks admin write", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/hooks", "insufficient_permission"},
-		{"RW API ungranted branch protection write", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab-estate/branches/main/protection", "insufficient_permission"},
-		{"RW API ungranted actions secrets write", http.MethodPut, "https://api.github.com/repos/ortusnova/homelab-estate/actions/secrets/DEPLOY_KEY", "insufficient_permission"},
+		{"RW API ungranted actions write", http.MethodPost, "https://api.github.com/repos/ortusnova/estate/actions/workflows/ci.yml/dispatches", "insufficient_permission"},
+		{"RW API ungranted issues write", http.MethodPost, "https://api.github.com/repos/ortusnova/estate/issues", "insufficient_permission"},
+		{"RW API ungranted hooks admin write", http.MethodPost, "https://api.github.com/repos/ortusnova/estate/hooks", "insufficient_permission"},
+		{"RW API ungranted branch protection write", http.MethodPut, "https://api.github.com/repos/ortusnova/estate/branches/main/protection", "insufficient_permission"},
+		{"RW API ungranted actions secrets write", http.MethodPut, "https://api.github.com/repos/ortusnova/estate/actions/secrets/DEPLOY_KEY", "insufficient_permission"},
 		{"undeclared same-owner git read", http.MethodGet, "https://github.com/ortusnova/other-repo.git/info/refs?service=git-upload-pack", "undeclared_repository"},
 		{"undeclared same-owner git push", http.MethodPost, "https://github.com/ortusnova/other-repo.git/git-receive-pack", "undeclared_repository"},
 		{"undeclared same-owner API read", http.MethodGet, "https://api.github.com/repos/ortusnova/other-repo/contents/README.md", "undeclared_repository"},
 		{"undeclared same-owner API write", http.MethodPost, "https://api.github.com/repos/ortusnova/other-repo/pulls", "undeclared_repository"},
 		{"non-repo graphql mutation", http.MethodPost, "https://api.github.com/graphql", "undeclared_repository"},
 		{"non-repo orgs endpoint", http.MethodGet, "https://api.github.com/orgs/ortusnova/repos", "undeclared_repository"},
-		{"encoded path traversal escape", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate/%2e%2e/homelab/pulls", "invalid_path"},
-		{"encoded slash traversal escape", http.MethodPost, "https://api.github.com/repos/ortusnova/homelab-estate%2f..%2fhomelab/pulls", "invalid_path"},
+		{"encoded path traversal escape", http.MethodPost, "https://api.github.com/repos/ortusnova/estate/%2e%2e/homelab/pulls", "invalid_path"},
+		{"encoded slash traversal escape", http.MethodPost, "https://api.github.com/repos/ortusnova/estate%2f..%2fhomelab/pulls", "invalid_path"},
 	}
 	for _, tc := range refusedCases {
 		st, body := fh.doReq(tok, tc.method, tc.url, "ortusnova", "{}")
@@ -208,7 +208,7 @@ func TestForgePerRepoEnforcementWithSharedOwnerToken(t *testing.T) {
 		Tokens:  map[string]string{"ortusnova": "ghs_shared_owner_token"},
 		Repositories: []ForgeRepository{
 			{Repository: "ortusnova/homelab", Access: ForgeAccessRead},
-			{Repository: "ortusnova/homelab-estate", Access: ForgeAccessWrite},
+			{Repository: "ortusnova/estate", Access: ForgeAccessWrite},
 		},
 	}
 	if st := fh.send(http.MethodPost, "", reg, controlToken); st != http.StatusNoContent {
@@ -231,7 +231,7 @@ func TestForgePerRepoEnforcementWithSharedOwnerToken(t *testing.T) {
 	if st, body := fh.doReq(tok, http.MethodGet, "https://api.github.com/repos/otherorg/undeclared/contents/x", "otherorg", ""); st != http.StatusForbidden {
 		t.Fatalf("undeclared other-owner repo GET: %d %q, want 403", st, body)
 	}
-	if st, got := fh.doReq(tok, http.MethodPost, "https://github.com/ortusnova/homelab-estate.git/git-receive-pack", "ortusnova", ""); st != http.StatusOK || got != basicOf("ghs_shared_owner_token") {
+	if st, got := fh.doReq(tok, http.MethodPost, "https://github.com/ortusnova/estate.git/git-receive-pack", "ortusnova", ""); st != http.StatusOK || got != basicOf("ghs_shared_owner_token") {
 		t.Fatalf("RW git push: %d %q, want 200 basic token", st, got)
 	}
 }
@@ -292,7 +292,7 @@ func TestForgePerRepoValidationAndRestoreAndCleanup(t *testing.T) {
 		Attempt: 1,
 		Repositories: []ForgeRepository{
 			{Repository: "ortusnova/homelab", Access: ForgeAccessRead, Token: "ghs_ro_restore"},
-			{Repository: "ortusnova/homelab-estate", Access: ForgeAccessWrite, Token: "ghs_rw_restore"},
+			{Repository: "ortusnova/estate", Access: ForgeAccessWrite, Token: "ghs_rw_restore"},
 		},
 	}
 	if st := fh.send(http.MethodPost, "", valid, controlToken); st != http.StatusNoContent {
@@ -326,7 +326,7 @@ func TestForgePerRepoValidationAndRestoreAndCleanup(t *testing.T) {
 	if st, body := fh.doReq(tok, http.MethodPost, "https://github.com/ortusnova/homelab.git/git-receive-pack", "ortusnova", ""); st != http.StatusForbidden {
 		t.Fatalf("after restore, RO push = %d %q, want 403", st, body)
 	}
-	if st, got := fh.doReq(tok, http.MethodPost, "https://github.com/ortusnova/homelab-estate.git/git-receive-pack", "ortusnova", ""); st != http.StatusOK || got != basicOf("ghs_rw_restore") {
+	if st, got := fh.doReq(tok, http.MethodPost, "https://github.com/ortusnova/estate.git/git-receive-pack", "ortusnova", ""); st != http.StatusOK || got != basicOf("ghs_rw_restore") {
 		t.Fatalf("after restore, RW push = %d %q, want 200 rw token", st, got)
 	}
 
@@ -346,7 +346,7 @@ func TestForgePerRepoValidationAndRestoreAndCleanup(t *testing.T) {
 		refreshed := valid
 		refreshed.Repositories = []ForgeRepository{
 			{Repository: "ortusnova/homelab", Access: ForgeAccessRead, Token: "ghs_ro_refreshed"},
-			{Repository: "ortusnova/homelab-estate", Access: ForgeAccessWrite, Token: "ghs_rw_refreshed"},
+			{Repository: "ortusnova/estate", Access: ForgeAccessWrite, Token: "ghs_rw_refreshed"},
 		}
 		if st := fh.send(http.MethodPost, "", refreshed, controlToken); st != http.StatusNoContent {
 			t.Errorf("concurrent refresh = %d, want 204", st)

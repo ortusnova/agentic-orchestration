@@ -56,7 +56,7 @@ func talosGVisor() capabilityWorker {
 }
 
 func workstation() capabilityWorker {
-	return capabilityWorker{name: "taichi", nested: true, gpu: "rtx-4090", vram: 24, gpuArch: "sm_89",
+	return capabilityWorker{name: "worker-gpu-1", nested: true, gpu: "rtx-4090", vram: 24, gpuArch: "sm_89",
 		backend: BackendSmolvm, cpu: 28, mem: 64, disk: 450}
 }
 
@@ -82,7 +82,7 @@ func TestCapabilityFreeStepPrefersNonNestedGVisorHost(t *testing.T) {
 	if p.Worker != "talos-gvisor" {
 		t.Fatalf("a capability-free step belongs on the gVisor worker, got %q: %+v", p.Worker, p)
 	}
-	if !slices.Equal(p.Eligible, []string{"taichi", "talos-gvisor"}) || len(p.Refused) != 0 {
+	if !slices.Equal(p.Eligible, []string{"talos-gvisor", "worker-gpu-1"}) || len(p.Refused) != 0 {
 		t.Fatalf("Phase 1 admits both, got eligible=%v refused=%v", p.Eligible, p.Refused)
 	}
 
@@ -94,7 +94,7 @@ func TestCapabilityFreeStepPrefersNonNestedGVisorHost(t *testing.T) {
 		{DeployEnv: "prod", GPUVRAMGiB: 24},
 	} {
 		p := SelectWorker([]HostPlacement{idle, occupied}, r)
-		if p.Worker != "taichi" {
+		if p.Worker != "worker-gpu-1" {
 			t.Fatalf("%+v belongs on the workstation, got %q", r, p.Worker)
 		}
 	}
@@ -317,7 +317,7 @@ func TestStepRequirementsBoundsRoundTrip(t *testing.T) {
 }
 
 func TestPressureYieldCarriesResumeSnapshotRef(t *testing.T) {
-	err := YieldFor(DeferralPSIMem, "taichi", "s3://snapshots/ws-resume/turn-3.bundle")
+	err := YieldFor(DeferralPSIMem, "worker-gpu-1", "s3://snapshots/ws-resume/turn-3.bundle")
 	if !errors.Is(err, ErrPressureYield) {
 		t.Fatalf("a yield is ErrPressureYield: %v", err)
 	}
@@ -567,7 +567,7 @@ func TestSelectWorkerPhase2PriorityAndSlotFiltering(t *testing.T) {
 func TestApplyHeadroomIntegratesHostinfoProportionalReservesAndNonSandboxCPU(t *testing.T) {
 	mem, disk := 4.0, 10.0
 	cfg := config.Config{
-		WorkerID: "taichi", DeployEnv: "prod",
+		WorkerID: "worker-gpu-1", DeployEnv: "prod",
 		Reserve: &config.Reserve{MemGiB: &mem, MemPct: 10, CPU: 1, CPUPct: 10},
 		Floor:   &config.Floor{DiskGiB: &disk, DiskPct: 5},
 		Hatchet: &config.Hatchet{Backend: BackendSmolvm, GPUArch: "sm_89"},

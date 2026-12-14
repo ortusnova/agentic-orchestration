@@ -284,7 +284,7 @@ jobs:
           CP_UV_CACHE="$HOME/.cache/cp-build-uv" \
           make -C control-plane lean-images
 
-  # Mandatory, fail-closed ENV=vm CoW Talos/Flux rehearsal on taichi
+  # Mandatory, fail-closed ENV=vm CoW Talos/Flux rehearsal on the warm-VM host
   # (openspec ci-mandatory-vm-rehearsal). Docs-only PRs pass fast on
   # ubuntu-26.04; any deployable runtime/image change requires a passing
   # rehearsal on [self-hosted, taichi-warm-vm] and fails closed if offline.
@@ -351,7 +351,7 @@ jobs:
             {
               echo ""
               echo "**FAIL-CLOSED:** Deployable runtime changes require live \`ENV=vm\` rehearsal, but no \`taichi-warm-vm\` runner is enabled or online."
-              echo "Converge the runner on \`taichi\` with \`make -C ~/dev/homelab dev-host\` (see \`homelab/docs/operator-runbook.md\`, \"The taichi warm-VM runner\") and set \`vars.TAICHI_WARM_VM_ENABLED=true\`."
+              echo "Converge the warm-VM runner host with \`make -C ~/dev/homelab dev-host\` (see \`homelab/docs/operator-runbook.md\`, \"The warm-VM runner\") and set \`vars.TAICHI_WARM_VM_ENABLED=true\`."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::ENV=vm rehearsal required for runtime changes, but no taichi-warm-vm runner is enabled/online (failing closed)"
             exit 1

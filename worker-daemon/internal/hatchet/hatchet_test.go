@@ -126,7 +126,7 @@ func TestBuildLabelsAndMatchIsolation(t *testing.T) {
 	nestedFalse := false
 
 	prodCfg := config.Config{
-		WorkerID:  "taichi-prod",
+		WorkerID:  "worker-gpu-1-prod",
 		DeployEnv: "prod",
 		Reserve:   &config.Reserve{MemGiB: &reserveMem, CPU: 4},
 		Floor:     &config.Floor{DiskGiB: &floorDisk},
@@ -152,7 +152,7 @@ func TestBuildLabelsAndMatchIsolation(t *testing.T) {
 
 	// Dev worker on the same host with Nested explicitly disabled.
 	devCfg := prodCfg
-	devCfg.WorkerID = "taichi-dev"
+	devCfg.WorkerID = "worker-gpu-1-dev"
 	devCfg.DeployEnv = "dev"
 	devCfg.Smolvm.Nested = &nestedFalse
 	devLabels := BuildLabels(devCfg, snap)
@@ -172,7 +172,7 @@ func TestBuildLabelsAndMatchIsolation(t *testing.T) {
 			MinCPU:            8,
 			MinMemGiB:         16,
 			MinDiskGiB:        40,
-			PreferredWorkerID: "taichi-prod",
+			PreferredWorkerID: "worker-gpu-1-prod",
 		},
 	}
 
@@ -215,7 +215,7 @@ func TestBuildLabelsAndMatchIsolation(t *testing.T) {
 // has them all claims it.
 func TestMatchEnforcesEachCapability(t *testing.T) {
 	labels := WorkerLabels{
-		DeployEnv: "prod", WorkerID: "taichi-prod", Nested: true, GPU: "rtx-4090",
+		DeployEnv: "prod", WorkerID: "worker-gpu-1-prod", Nested: true, GPU: "rtx-4090",
 		CPU: 28, MemGiB: 64, DiskGiB: 450, Sticky: true,
 		PressureGateOpen: true,
 		Extra:            map[string]string{"pool": "bare-metal"},
@@ -266,7 +266,7 @@ func TestBuildLabelsHonoursExtraAndReserved(t *testing.T) {
 	reserveMem := 4.0
 	floorDisk := 10.0
 	cfg := config.Config{
-		WorkerID: "taichi-dev", DeployEnv: "dev",
+		WorkerID: "worker-gpu-1-dev", DeployEnv: "dev",
 		Reserve: &config.Reserve{MemGiB: &reserveMem, CPU: 1},
 		Floor:   &config.Floor{DiskGiB: &floorDisk},
 		Hatchet: &config.Hatchet{

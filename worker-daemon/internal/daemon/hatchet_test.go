@@ -192,12 +192,12 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	if got := r.Worker.Actions(); len(got) != 5 {
 		t.Fatalf("the four engineering steps plus interactive:sandbox-lease are wired: %v", got)
 	}
-	if r.Worker.WorkerID() != "w-taichi" {
+	if r.Worker.WorkerID() != "w-worker-gpu-1" {
 		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
 	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
-	if len(engine.sans) == 0 || engine.sans[0] != "taichi" {
+	if len(engine.sans) == 0 || engine.sans[0] != "worker-gpu-1" {
 		t.Fatalf("every RPC carries the client certificate: %v", engine.sans)
 	}
 }
@@ -215,7 +215,7 @@ func (p *fakeProbe) Snapshot(string) (hostinfo.Snapshot, error) { return p.s, ni
 // through Pomerium mTLS with the token file beside its files.
 func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 	return map[string]any{
-		"worker_id": "taichi",
+		"worker_id": "worker-gpu-1",
 		"control_plane": map[string]any{
 			"url": "https://" + e.addr,
 			"tls": map[string]any{"cert_file": e.certFile, "key_file": e.keyFile, "ca_file": e.caFile, "server_name": "pomerium.test"},

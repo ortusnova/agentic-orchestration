@@ -40,7 +40,7 @@ func TestBillingModeConfigParsingAndLegacyMeteredCompat(t *testing.T) {
 	      "account": "work-pro"
 	    },
 	    "local-gpu": {
-	      "base_url": "http://taichi:8000/v1",
+	      "base_url": "http://local-gpu:8000/v1",
 	      "transport": "direct",
 	      "allow_http": true,
 	      "billing_mode": "local"
@@ -168,13 +168,13 @@ func TestBillingModeCostUSDAndOTLPAcrossModes(t *testing.T) {
 	    "cloud-api": {"base_url": "https://api.cloud.internal/v1", "transport": "nono", "billing_mode": "api", "account": "api-org"},
 	    "cloud-legacy": {"base_url": "https://legacy.cloud.internal/v1", "transport": "nono", "billing_mode": "metered"},
 	    "cloud-sub": {"base_url": "https://sub.cloud.internal/v1", "transport": "nono-oauth", "billing_mode": "subscription", "subscription_window": "5h", "estimated_window_tokens": 1000000, "account": "team-pro"},
-	    "taichi": {"base_url": "`+localSrv.URL+`", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	    "local-gpu": {"base_url": "`+localSrv.URL+`", "transport": "direct", "allow_http": true, "billing_mode": "local"}
 	  },
 	  "aliases": {
 	    "api": [{"backend": "cloud-api", "model": "claude-sonnet-4"}],
 	    "legacy": [{"backend": "cloud-legacy", "model": "claude-sonnet-4"}],
 	    "sub": [{"backend": "cloud-sub", "model": "claude-sonnet-4"}],
-	    "local": [{"backend": "taichi", "model": "qwen3-coder"}]
+	    "local": [{"backend": "local-gpu", "model": "qwen3-coder"}]
 	  }
 	}`)
 

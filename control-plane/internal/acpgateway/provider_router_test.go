@@ -329,7 +329,7 @@ func TestOpenBaoHydrationAndVersionedCASWriteBack(t *testing.T) {
 	}
 
 	// Path traversal UIDs/providers fail closed.
-	if _, err := store.Hydrate(context.Background(), "../brian", "agy"); err == nil {
+	if _, err := store.Hydrate(context.Background(), "../bob", "agy"); err == nil {
 		t.Fatal("expected path traversal uid to fail closed")
 	}
 
@@ -402,8 +402,8 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	bao.Put("alice", "agy", map[string]any{
 		"files": map[string]any{"oauth_creds.json": `{"access_token":"alice-v1"}`},
 	})
-	bao.Put("brian", "agy", map[string]any{
-		"files": map[string]any{"oauth_creds.json": `{"access_token":"brian-v1"}`},
+	bao.Put("bob", "agy", map[string]any{
+		"files": map[string]any{"oauth_creds.json": `{"access_token":"bob-v1"}`},
 	})
 
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
@@ -481,16 +481,16 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 		t.Fatal("sess-a must be DENIED fail-closed from calling sess-b's mcp-b")
 	}
 
-	// 2. Concurrent session for (brian, agy) spawns an ISOLATED subprocess & emptyDir.
-	lb, err := pool.Acquire(context.Background(), "brian", agentCfg, drv, "")
+	// 2. Concurrent session for (bob, agy) spawns an ISOLATED subprocess & emptyDir.
+	lb, err := pool.Acquire(context.Background(), "bob", agentCfg, drv, "")
 	if err != nil {
-		t.Fatalf("Acquire brian: %v", err)
+		t.Fatalf("Acquire bob: %v", err)
 	}
 	if lb.Agent().PID() == l1.Agent().PID() {
-		t.Fatal("brian MUST NOT share alice's acp-sub subprocess")
+		t.Fatal("bob MUST NOT share alice's acp-sub subprocess")
 	}
 	if lb.Credential().Dir == l1.Credential().Dir {
-		t.Fatal("brian MUST NOT share alice's hydrated emptyDir")
+		t.Fatal("bob MUST NOT share alice's hydrated emptyDir")
 	}
 
 	// Simulate OAuth token refresh in alice's hydrated emptyDir before release.
@@ -522,7 +522,7 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	// 4. Advance clock past IdleTimeout -> SweepIdle reaps both idle processes
 	// and deletes their emptyDirs.
 	aliceDir3 := l3.Credential().Dir
-	brianDir := lb.Credential().Dir
+	bobDir := lb.Credential().Dir
 	advance(6 * time.Minute)
 	pool.SweepIdle(nowFn())
 
@@ -539,8 +539,8 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	if _, err := os.Stat(aliceDir3); !os.IsNotExist(err) {
 		t.Fatalf("expected alice emptyDir %s removed after idle reap", aliceDir3)
 	}
-	if _, err := os.Stat(brianDir); !os.IsNotExist(err) {
-		t.Fatalf("expected brian emptyDir %s removed after idle reap", brianDir)
+	if _, err := os.Stat(bobDir); !os.IsNotExist(err) {
+		t.Fatalf("expected bob emptyDir %s removed after idle reap", bobDir)
 	}
 }
 
@@ -556,13 +556,13 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		"files":            map[string]any{"oauth.json": `{"access_token":"alice-claude"}`},
 		"allow_delegation": false,
 	})
-	bao.Put("brian", "agy", map[string]any{
-		"files":                map[string]any{"oauth_creds.json": `{"access_token":"brian-agy"}`},
+	bao.Put("bob", "agy", map[string]any{
+		"files":                map[string]any{"oauth_creds.json": `{"access_token":"bob-agy"}`},
 		"allow_delegation":     true,
 		"delegated_principals": []any{"service:sortie"},
 	})
-	bao.Put("brian", "codex-sub", map[string]any{
-		"files":            map[string]any{"oauth.json": `{"access_token":"brian-codex"}`},
+	bao.Put("bob", "codex-sub", map[string]any{
+		"files":            map[string]any{"oauth.json": `{"access_token":"bob-codex"}`},
 		"allow_delegation": false,
 	})
 
@@ -673,7 +673,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	defer gwSrv.Close()
 
 	// 1. Unified catalog for user:alice (groups=eng): sees her own agy + claude-sub +
-	//    group-entitled org anthropic; NEVER sees brian's codex-sub or unentitled openai.
+	//    group-entitled org anthropic; NEVER sees bob's codex-sub or unentitled openai.
 	fetchCatalog := func(headers map[string]string) (int, CatalogResponse) {
 		req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+PathProviders, nil)
 		req.Header.Set("Authorization", "Bearer "+controlToken)
@@ -709,7 +709,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		t.Fatalf("alice catalog missing group-entitled org anthropic: %+v", aliceCat.Providers)
 	}
 	if _, ok := aliceCat.Providers["codex-sub"]; ok {
-		t.Fatalf("alice catalog MUST NOT expose brian's codex-sub: %+v", aliceCat.Providers)
+		t.Fatalf("alice catalog MUST NOT expose bob's codex-sub: %+v", aliceCat.Providers)
 	}
 	if _, ok := aliceCat.Providers["openai"]; ok {
 		t.Fatalf("alice catalog MUST NOT expose unentitled ml-team openai: %+v", aliceCat.Providers)
@@ -717,8 +717,8 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 
 	// 2. Cross-user impersonation attempts by user:alice fail closed with 403.
 	for _, hdrs := range []map[string]string{
-		{HeaderPrincipal: "user:alice", HeaderDelegatedBy: "user:brian"},
-		{HeaderPrincipal: "user:alice", HeaderCredentialOwner: "user:brian"},
+		{HeaderPrincipal: "user:alice", HeaderDelegatedBy: "user:bob"},
+		{HeaderPrincipal: "user:alice", HeaderCredentialOwner: "user:bob"},
 	} {
 		st, _ := fetchCatalog(hdrs)
 		if st != http.StatusForbidden {
@@ -726,27 +726,27 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		}
 	}
 
-	// 3. Autonomous service:sortie with delegated_by: user:brian sees brian's opted-in
-	//    agy only (NOT brian's non-opted-in codex-sub, NOT alice's claude-sub).
+	// 3. Autonomous service:sortie with delegated_by: user:bob sees bob's opted-in
+	//    agy only (NOT bob's non-opted-in codex-sub, NOT alice's claude-sub).
 	status, delCat := fetchCatalog(map[string]string{
 		HeaderPrincipal:   "service:sortie",
-		HeaderDelegatedBy: "user:brian",
+		HeaderDelegatedBy: "user:bob",
 	})
 	if status != http.StatusOK {
 		t.Fatalf("delegated catalog status = %d, want 200", status)
 	}
 	if _, ok := delCat.Providers["agy"]; !ok {
-		t.Fatalf("delegated service:sortie missing brian's opted-in agy: %+v", delCat.Providers)
+		t.Fatalf("delegated service:sortie missing bob's opted-in agy: %+v", delCat.Providers)
 	}
 	if _, ok := delCat.Providers["codex-sub"]; ok {
-		t.Fatalf("delegated service:sortie MUST NOT see brian's non-opted-in codex-sub")
+		t.Fatalf("delegated service:sortie MUST NOT see bob's non-opted-in codex-sub")
 	}
 
 	// 4. Session authorization checks:
-	//    - alice accessing brian's credentials -> 403
+	//    - alice accessing bob's credentials -> 403
 	//    - alice accessing unentitled org provider openai -> 403
 	//    - autonomous service:sortie accessing non-opted-in codex-sub -> 403
-	//    - autonomous service:other accessing brian's agy (not in delegated_principals) -> 403
+	//    - autonomous service:other accessing bob's agy (not in delegated_principals) -> 403
 	//    - autonomous without delegated_by accessing personal agy -> 403
 	registerHTTP := func(dispatch, job string, attempt uint64) {
 		if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: dispatch, JobID: job, Attempt: attempt}, sandboxSrv.URL, "sbx-tok-multi", time.Hour); err != nil {
@@ -770,11 +770,11 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		name string
 		hdrs map[string]string
 	}{
-		{"alice_impersonate_brian_delegated", map[string]string{HeaderPrincipal: "user:alice", HeaderDelegatedBy: "user:brian", HeaderProvider: "agy"}},
-		{"alice_impersonate_brian_owner", map[string]string{HeaderPrincipal: "user:alice", HeaderCredentialOwner: "user:brian", HeaderProvider: "agy"}},
+		{"alice_impersonate_bob_delegated", map[string]string{HeaderPrincipal: "user:alice", HeaderDelegatedBy: "user:bob", HeaderProvider: "agy"}},
+		{"alice_impersonate_bob_owner", map[string]string{HeaderPrincipal: "user:alice", HeaderCredentialOwner: "user:bob", HeaderProvider: "agy"}},
 		{"alice_unentitled_org_group", map[string]string{HeaderPrincipal: "user:alice", HeaderPrincipalGroups: "eng", HeaderProvider: "openai"}},
-		{"sortie_non_opted_in_codex", map[string]string{HeaderPrincipal: "service:sortie", HeaderDelegatedBy: "user:brian", HeaderProvider: "codex-sub"}},
-		{"unauthorized_service_delegation", map[string]string{HeaderPrincipal: "service:rogue", HeaderDelegatedBy: "user:brian", HeaderProvider: "agy"}},
+		{"sortie_non_opted_in_codex", map[string]string{HeaderPrincipal: "service:sortie", HeaderDelegatedBy: "user:bob", HeaderProvider: "codex-sub"}},
+		{"unauthorized_service_delegation", map[string]string{HeaderPrincipal: "service:rogue", HeaderDelegatedBy: "user:bob", HeaderProvider: "agy"}},
 		{"autonomous_missing_delegated_by", map[string]string{HeaderPrincipal: "service:sortie", HeaderProvider: "agy"}},
 	}
 	for i, tc := range deniedCases {
@@ -796,7 +796,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	// 5. Authorized sessions:
 	//    (a) user:alice runs on her own agy subscription
 	//    (b) user:alice runs on group-entitled org anthropic (pi-http)
-	//    (c) autonomous service:sortie runs with delegated_by: user:brian on brian's opted-in agy
+	//    (c) autonomous service:sortie runs with delegated_by: user:bob on bob's opted-in agy
 	runSimpleSession := func(dispatch, job string, attempt uint64, extra map[string]string) string {
 		registerHTTP(dispatch, job, attempt)
 		conn, err := dialWithHeaders(dispatch, job, attempt, extra)
@@ -861,13 +861,13 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		t.Fatalf("expected alice org anthropic session to complete via pi-http, got %s", aliceOrgOut)
 	}
 
-	delegatedOut := runSimpleSession("disp-del-brian", "JOB-DEL1", 1, map[string]string{
+	delegatedOut := runSimpleSession("disp-del-bob", "JOB-DEL1", 1, map[string]string{
 		HeaderPrincipal:   "service:sortie",
-		HeaderDelegatedBy: "user:brian",
+		HeaderDelegatedBy: "user:bob",
 		HeaderProvider:    "agy",
 	})
-	if !strings.Contains(delegatedOut, "/brian/") {
-		t.Fatalf("expected delegated run to use brian's hydrated emptyDir, got %s", delegatedOut)
+	if !strings.Contains(delegatedOut, "/bob/") {
+		t.Fatalf("expected delegated run to use bob's hydrated emptyDir, got %s", delegatedOut)
 	}
 
 	// Flush OTLP exporter and verify OpenObserve attribution carries principal & delegated_by.
@@ -877,7 +877,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	otlpMu.Unlock()
 	for _, want := range []string{
 		`"principal"`, `"user:alice"`,
-		`"service:sortie"`, `"delegated_by"`, `"user:brian"`,
+		`"service:sortie"`, `"delegated_by"`, `"user:bob"`,
 		`"session.mode"`, `"interactive"`, `"autonomous"`,
 		`"acp.provider"`, `"acp.adapter"`, `"pi-http"`, `"acp-sub"`,
 	} {
@@ -1862,7 +1862,7 @@ func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *test
 	// Cross-user mismatch under delegated_by fails Validate() closed.
 	if err := (PrincipalContext{
 		Principal:      "service:sortie",
-		DelegatedBy:    "user:brian",
+		DelegatedBy:    "user:bob",
 		RequestedOwner: "user:alice",
 	}).Validate(); !errors.Is(err, ErrCrossUserAccess) {
 		t.Fatalf("delegated cross-user Validate err = %v, want ErrCrossUserAccess", err)

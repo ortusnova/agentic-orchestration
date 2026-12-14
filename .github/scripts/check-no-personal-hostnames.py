@@ -16,39 +16,74 @@ import subprocess
 import sys
 
 # Split literals so this guard script does not trigger itself.
-# Host-contextual p1 patterns avoid false positives on p1-buildkit and "p1"
-# incident severity strings in escalations.
+# Host-contextual p1 patterns avoid false positives on p1-buildkit (required
+# literally by homelab/ci_runner.py in .forgejo/workflows/build.yml), incident
+# severity "p1", ACP permission ID "p1", and RFC1918 CIDR deny-lists.
+# The negative lookahead on taichi preserves the registered GitHub Actions
+# self-hosted runner label `taichi-warm-vm` in .github/workflows/ci.yml.
 FORBIDDEN_PATTERNS = (
-    re.compile(r"\b" + "tai" + "chi" + r"\b", re.IGNORECASE),
-    re.compile(r"\b" + "pellr" + r"\." + "com" + r"\b", re.IGNORECASE),
-    re.compile(r"\b" + "bri" + "an" + r"(?:-" + "cap" + "pello" + r")?\b", re.IGNORECASE),
+    re.compile(r"\b" + "tai" + "chi" + r"\b(?!-warm-vm\b)", re.IGNORECASE),
+    re.compile(r"\b" + "pell" + "r" + r"\b", re.IGNORECASE),
+    re.compile(r"\b" + "bri" + "an" + r"(?:-?" + "cap" + "pello" + r")?\b", re.IGNORECASE),
+    re.compile("bri" + "an" + "cap" + "pello", re.IGNORECASE),
+    re.compile(r"\b" + "cap" + "pello" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "bp" + "ell" + r"\b", re.IGNORECASE),
-    re.compile(r"\b" + "p" + "1" + r"\.(example|lab|local|lan|home)\b", re.IGNORECASE),
-    re.compile(r"\bon\s+" + "p" + "1" + r"\b", re.IGNORECASE),
+    re.compile(r"\b" + "homelab" + "-" + "estate" + r"\b", re.IGNORECASE),
+    re.compile(r"\b" + "p" + "1" + r"\.(example|lab|local|lan|home|ts\.net)\b", re.IGNORECASE),
+    re.compile(r"\b(?:on|from|to|via|at)\s+" + "p" + "1" + r"\b", re.IGNORECASE),
     re.compile(r"workers/" + "p" + "1" + r"\b", re.IGNORECASE),
+    re.compile(r"\.(lab|lan|ts\.net)\b", re.IGNORECASE),
+    re.compile(r"\b" + "air" + r"\.(lab|lan|local|home|ts\.net)\b", re.IGNORECASE),
+    re.compile(r"\bon\s+" + "air" + r"\b", re.IGNORECASE),
 )
 
 SKIP_PREFIXES = (
     "docs/",
     "specs/",
-    ".github/",
     "dev/",
 )
 
-CHECKED_SUFFIXES = (".go", ".py", ".ts", ".svelte", ".sh", ".yaml", ".yml", ".json")
+SKIP_FILES = frozenset(
+    {
+        ".github/CODEOWNERS",
+        ".github/scripts/check-no-personal-hostnames.py",
+    }
+)
 
-# Zero legacy exemptions permitted.
-LEGACY_MAX_HITS: dict[str, int] = {}
+CHECKED_SUFFIXES = (
+    ".go",
+    ".py",
+    ".ts",
+    ".svelte",
+    ".sh",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".html",
+    ".toml",
+    ".js",
+    ".mjs",
+    ".sql",
+)
+
+CHECKED_NAME_PREFIXES = (
+    "Dockerfile",
+    "Makefile",
+)
+
+# Only the single verifier function pinned verbatim in .ael/ael.lock remains
+# temporarily exempted until the follow-up architect .ael/ lock refresh updates
+# TestPSIHysteresisGatePausesPollingAndAdvertisesDeclaration.
+LEGACY_MAX_HITS: dict[str, int] = {
+    "worker-daemon/internal/daemon/adaptive_test.go": 4,
+}
 
 
-def _is_test_file(rel: str) -> bool:
+def _is_checked_file(rel: str) -> bool:
+    if rel in SKIP_FILES or rel.startswith(SKIP_PREFIXES):
+        return False
     name = pathlib.Path(rel).name
-    return (
-        rel.endswith("_test.go")
-        or "/tests/" in rel
-        or "/testdata/" in rel
-        or (rel.startswith("deploy/") and name.startswith("test-"))
-    )
+    return rel.endswith(CHECKED_SUFFIXES) or name.startswith(CHECKED_NAME_PREFIXES)
 
 
 def main() -> int:
@@ -61,9 +96,7 @@ def main() -> int:
     seen_hits: dict[str, int] = {}
 
     for rel in files:
-        if rel.startswith(SKIP_PREFIXES) or _is_test_file(rel):
-            continue
-        if not rel.endswith(CHECKED_SUFFIXES):
+        if not _is_checked_file(rel):
             continue
         path = root / rel
         if not path.is_file():

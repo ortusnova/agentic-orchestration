@@ -83,27 +83,27 @@ func TestAMachineSortieDidNotStartIsDeclared(t *testing.T) {
 	s.noStart = true
 	h := newHarness(t, s)
 	created := time.Date(2026, 11, 2, 18, 0, 0, 0, time.UTC)
-	h.backend.AddForeign(machine.Listed{Name: "brian-scratch", Labels: map[string]string{}, Created: created, State: "running"})
+	h.backend.AddForeign(machine.Listed{Name: "dev-scratch", Labels: map[string]string{}, Created: created, State: "running"})
 	h.backend.AddForeign(machine.Listed{Name: "sortie-ONS-34", Labels: map[string]string{machine.LabelSortieManaged: "true"}})
 	h.backend.AddForeign(machine.Listed{Name: "no-time"})
 	h.start()
 	h.offer("ONS-7", 1, map[string]string{"AGENT_DELAY": "1s"})
 	h.waitFor("the job's machine", 20*time.Second, func() bool { return h.fake.Count("heartbeat", "ONS-7", 1) > 0 })
 	h.waitFor("a check-in while the job runs", 20*time.Second, func() bool {
-		d, _ := h.fake.Declaration("taichi")
+		d, _ := h.fake.Declaration("worker-gpu-1")
 		return d.Running == 1
 	})
 
-	d, _ := h.fake.Declaration("taichi")
+	d, _ := h.fake.Declaration("worker-gpu-1")
 	var names []string
 	for _, u := range d.Unmanaged {
 		names = append(names, u.Name)
 	}
-	if !slices.Equal(names, []string{"brian-scratch", "no-time"}) {
+	if !slices.Equal(names, []string{"dev-scratch", "no-time"}) {
 		t.Fatalf("unmanaged = %q, want the two machines no Sortie started", names)
 	}
 	if !d.Unmanaged[0].Since.Equal(created) || d.Unmanaged[0].State != "running" {
-		t.Errorf("brian-scratch = %+v, want its creation time and state", d.Unmanaged[0])
+		t.Errorf("dev-scratch = %+v, want its creation time and state", d.Unmanaged[0])
 	}
 	if d.Unmanaged[1].Since.IsZero() || time.Since(d.Unmanaged[1].Since) > time.Minute {
 		t.Errorf("a machine smolvm gives no time for is aged from when the daemon first saw it: %+v", d.Unmanaged[1])
@@ -112,9 +112,9 @@ func TestAMachineSortieDidNotStartIsDeclared(t *testing.T) {
 		t.Errorf("used = %+v, want the running job's share", d.Used)
 	}
 
-	h.backend.RemoveForeign("brian-scratch")
+	h.backend.RemoveForeign("dev-scratch")
 	h.waitFor("the removed machine to leave the check-in", 20*time.Second, func() bool {
-		d, _ := h.fake.Declaration("taichi")
+		d, _ := h.fake.Declaration("worker-gpu-1")
 		return len(d.Unmanaged) == 1 && d.Unmanaged[0].Name == "no-time"
 	})
 }

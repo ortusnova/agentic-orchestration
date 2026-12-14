@@ -47,7 +47,7 @@ func backoffShortForHeartbeat(t *testing.T) {
 // the host's live free memory and its pressure gate, not the labels the
 // worker registered with once at startup.
 func TestHeartbeatRefreshesLiveHeadroomAndPressure(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	backoffShortForHeartbeat(t)
@@ -100,7 +100,7 @@ func TestHeartbeatRefreshesLiveHeadroomAndPressure(t *testing.T) {
 // under -race: heartbeats refresh it while other goroutines read it and
 // place steps against it.
 func TestConcurrentLabelRefreshAndReads(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	cfg := f.config(e)
 	probe := &changingProbe{snap: snap}
 	w, err := NewWorker(Options{
@@ -156,7 +156,7 @@ func TestConcurrentLabelRefreshAndReads(t *testing.T) {
 // TestFailingProbeKeepsRegisteredLabels proves a beat whose host cannot be
 // read advertises the labels the worker last had, never zero headroom.
 func TestFailingProbeKeepsRegisteredLabels(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	cfg := f.config(e)
 	probe := &flakyProbe{s: snap}
 	w, err := NewWorker(Options{
@@ -193,7 +193,7 @@ func (p *flakyProbe) Snapshot(string) (hostinfo.Snapshot, error) {
 // non-retryable failure whose payload carries its resume snapshot ref, so
 // the engine reschedules it on another host rather than retrying it here.
 func TestPressureYieldPropagatesToHatchet(t *testing.T) {
-	f, e := newFixtures(t, "taichi-prod")
+	f, e := newFixtures(t, "worker-gpu-1-prod")
 	e.deployEn = "prod"
 	cfg := f.config(e)
 	backoffShort(t)
@@ -201,7 +201,7 @@ func TestPressureYieldPropagatesToHatchet(t *testing.T) {
 	yielding := Step{
 		Name: Action(EngKind, "execute_session"), Deliverable: EngKind, Step: "execute_session",
 		Run: func(context.Context, StepInput) (any, error) {
-			return nil, YieldFor(DeferralPSIMem, "taichi-prod", ref)
+			return nil, YieldFor(DeferralPSIMem, "worker-gpu-1-prod", ref)
 		},
 	}
 	w, err := NewWorker(Options{
@@ -282,7 +282,7 @@ func TestPlacementConcurrentScenarios(t *testing.T) {
 	if len(errs) > 0 {
 		t.FailNow()
 	}
-	if want[0] != "talos-gvisor" || want[1] != "taichi" || want[2] != "taichi" || want[3] != "" {
+	if want[0] != "talos-gvisor" || want[1] != "worker-gpu-1" || want[2] != "worker-gpu-1" || want[3] != "" {
 		t.Fatalf("placement choices: %v", want)
 	}
 }

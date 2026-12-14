@@ -360,7 +360,7 @@ func TestOpsTriageAlertToIncidentBriefAndSpawnRepair(t *testing.T) {
 		RunID:        "run-1",
 		Deliverable:  Kind,
 		DeployEnv:    "prod",
-		WorkerID:     "taichi-prod",
+		WorkerID:     "worker-gpu-1-prod",
 		Attempt:      1,
 		Input:        input,
 	}
@@ -589,7 +589,7 @@ func TestOpsRepairNonProtectedDevVerifiedPR(t *testing.T) {
 		RunID:        "run-r1",
 		Deliverable:  Kind,
 		DeployEnv:    "dev",
-		WorkerID:     "taichi-dev",
+		WorkerID:     "worker-gpu-1-dev",
 		Attempt:      1,
 		Input: mustJSON(t, OpsSpec{
 			Workflow:            WorkflowRepair,
