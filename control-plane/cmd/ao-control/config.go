@@ -97,6 +97,7 @@ type Config struct {
 	LocalUsername         string
 	OperatorToken         string
 	OperatorTokenFile     string
+	OperatorTokenRoles    []domain.Role
 	AllowedOrigins        []string
 	RequireMFA            bool
 	RequireReasonOnReject bool
@@ -188,7 +189,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.DurationVar(&cfg.PlanSyncInterval, "plan-sync-interval", 30*time.Second, "PlanSyncer background poll interval")
 
 	// Auth flags (all 4 coexisting modes)
-	var trustedCIDRsCSV, allowedOriginsCSV string
+	var trustedCIDRsCSV, allowedOriginsCSV, operatorTokenRolesCSV string
 	var proxyApproverCSV, proxyPlannerCSV, proxyOperatorCSV string
 	var oidcApproverCSV, oidcPlannerCSV, oidcOperatorCSV, oidcAudiencesCSV string
 	fs.StringVar(&cfg.SessionSecret, "session-secret", os.Getenv("AO_SESSION_SECRET"), "HMAC-SHA256 secret signing session and OIDC login cookies")
@@ -214,8 +215,9 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.BoolVar(&cfg.LocalAuthEnable, "local-auth-enable", parseBoolEnv("AO_LOCAL_AUTH_ENABLE"), "enable local scrypt password login for dev")
 	fs.StringVar(&cfg.LocalPasswordHash, "local-password-hash", os.Getenv("AO_LOCAL_PASSWORD_HASH"), "local scrypt password hash")
 	fs.StringVar(&cfg.LocalUsername, "local-username", firstNonEmpty(os.Getenv("AO_LOCAL_USERNAME"), "operator"), "local dev login username")
-	fs.StringVar(&cfg.OperatorToken, "operator-token", os.Getenv("AO_OPERATOR_TOKEN"), "static Bearer operator token (grants operator+planner+approver)")
+	fs.StringVar(&cfg.OperatorToken, "operator-token", os.Getenv("AO_OPERATOR_TOKEN"), "static Bearer operator token (defaults to least-privilege operator role only)")
 	fs.StringVar(&cfg.OperatorTokenFile, "operator-token-file", os.Getenv("AO_OPERATOR_TOKEN_FILE"), "file containing static Bearer operator token")
+	fs.StringVar(&operatorTokenRolesCSV, "operator-token-roles", os.Getenv("AO_OPERATOR_TOKEN_ROLES"), "optional comma-separated canonical roles for static --operator-token (operator,planner,approver; env: AO_OPERATOR_TOKEN_ROLES)")
 	fs.StringVar(&allowedOriginsCSV, "allowed-origins", os.Getenv("AO_ALLOWED_ORIGINS"), "comma-separated extra allowed CSRF/WS origins")
 	fs.BoolVar(&cfg.RequireMFA, "require-mfa", parseBoolEnv("AO_REQUIRE_MFA"), "require MFA amr claim for approver actions")
 	fs.BoolVar(&cfg.RequireReasonOnReject, "require-reason-on-reject", false, "require non-empty reason on story rejection")
@@ -378,6 +380,12 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	}
 	cfg.WorkClasses = workclasses
 
+	opRoles, err := parseOperatorTokenRoles(operatorTokenRolesCSV)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.OperatorTokenRoles = opRoles
+
 	cfg.TrustedProxyCIDRs = splitCSV(trustedCIDRsCSV)
 	cfg.ProxyApproverGroups = splitCSV(proxyApproverCSV)
 	cfg.ProxyPlannerGroups = splitCSV(proxyPlannerCSV)
@@ -508,12 +516,23 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 		opTok = s
 	}
 	if opTok != "" {
+		roles := []domain.Role{domain.RoleOperator}
+		if len(c.OperatorTokenRoles) > 0 {
+			roles = make([]domain.Role, 0, len(c.OperatorTokenRoles))
+			for _, r := range c.OperatorTokenRoles {
+				norm := domain.Role(strings.ToLower(strings.TrimSpace(string(r))))
+				if !domain.IsValidRole(norm) {
+					return apihttp.AuthConfig{}, fmt.Errorf("invalid operator token role %q: want operator, planner, or approver", r)
+				}
+				roles = append(roles, norm)
+			}
+		}
 		bearerTokens = append(bearerTokens, apihttp.BearerTokenConfig{
 			Token:    opTok,
 			Subject:  "operator",
 			Username: "operator",
 			Name:     "Operator",
-			Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
+			Roles:    roles,
 		})
 	}
 
@@ -664,6 +683,27 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseOperatorTokenRoles(raw string) ([]domain.Role, error) {
+	parts := splitCSV(raw)
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	seen := make(map[domain.Role]struct{}, len(parts))
+	out := make([]domain.Role, 0, len(parts))
+	for _, p := range parts {
+		r := domain.Role(strings.ToLower(strings.TrimSpace(p)))
+		if !domain.IsValidRole(r) {
+			return nil, fmt.Errorf("invalid -operator-token-roles entry %q: want operator, planner, or approver", p)
+		}
+		if _, dup := seen[r]; dup {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func splitCSV(raw string) []string {

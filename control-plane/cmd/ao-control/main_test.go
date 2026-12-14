@@ -535,6 +535,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 		"-sqlite-path=" + filepath.Join(dir, "monolith.db"),
 		"-control-token=all-ctrl-token",
 		"-operator-token=all-operator-token",
+		"-operator-token-roles=operator,planner,approver",
 		"-trust-proxy-headers",
 		"-proxy-auth-enable",
 		"-proxy-operator-groups=operators",
@@ -713,5 +714,63 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/models", opAuth, nil)
 	if status != http.StatusOK {
 		t.Fatalf("GET /api/v1/models = %d", status)
+	}
+}
+
+func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
+	t.Setenv("AO_OPERATOR_TOKEN_ROLES", "")
+
+	// Unknown -operator-token-roles MUST fail closed at startup.
+	if _, err := parseFlags([]string{"-operator-token-roles=superadmin"}, io.Discard); err == nil {
+		t.Fatal("expected unknown -operator-token-roles=superadmin to fail closed")
+	}
+	if err := run(context.Background(), []string{
+		"-role=control",
+		"-control-listen=127.0.0.1:0",
+		"-operator-token=tok",
+		"-operator-token-roles=operator,superadmin",
+	}, io.Discard, nil, nil); err == nil {
+		t.Fatal("expected run with invalid -operator-token-roles to fail closed")
+	}
+
+	dir := t.TempDir()
+	addrs := startRole(t, []string{
+		"-role=control",
+		"-control-listen=127.0.0.1:0",
+		"-sqlite-path=" + filepath.Join(dir, "rbac.db"),
+		"-operator-token=default-op-token",
+		"-trust-proxy-headers",
+		"-proxy-auth-enable",
+		"-proxy-planner-groups=planners",
+	})
+	base := "http://" + addrs.Control
+	opAuth := map[string]string{"Authorization": "Bearer default-op-token"}
+
+	// Create a story as a planner so we can test approval denial against it.
+	status, raw := httpDoJSON(t, http.MethodPost, base+"/api/v1/stories", map[string]string{
+		"X-authentik-username": "planner-user",
+		"X-authentik-groups":   "planners",
+	}, map[string]any{
+		"id":         "story-rbac-1",
+		"project":    "demo",
+		"title":      "Least privilege approval guard",
+		"repository": "example-org/demo",
+	})
+	if status != http.StatusCreated && status != http.StatusOK {
+		t.Fatalf("POST /api/v1/stories as planner = %d %s", status, string(raw))
+	}
+
+	// Default --operator-token can read operator endpoints...
+	status, _ = httpDoJSON(t, http.MethodGet, base+"/api/v1/stories", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/stories with default operator token = %d, want 200", status)
+	}
+
+	// ...but MUST NOT approve stories (403 role_required).
+	status, raw = httpDoJSON(t, http.MethodPost, base+"/api/v1/stories/story-rbac-1/approve", opAuth, map[string]any{
+		"reason": "unauthorized static bearer approval attempt",
+	})
+	if status != http.StatusForbidden || !strings.Contains(string(raw), "role_required") {
+		t.Fatalf("POST /api/v1/stories/story-rbac-1/approve with default --operator-token = %d %s, want 403 role_required", status, string(raw))
 	}
 }
