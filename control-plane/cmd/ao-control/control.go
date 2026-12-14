@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,8 +45,8 @@ func (c *controlRuntime) startBackground(ctx context.Context, wg *sync.WaitGroup
 }
 
 func (c *controlRuntime) Close() {
-	for i := len(c.closeFns) - 1; i >= 0; i-- {
-		c.closeFns[i]()
+	for _, fn := range slices.Backward(c.closeFns) {
+		fn()
 	}
 	if c.store != nil {
 		_ = c.store.Close()
@@ -249,7 +250,7 @@ func buildControlRuntime(
 	}
 
 	// 13. Hatchet lease client, InteractiveSessionManager & IdleSessionReaper.
-	hatchetLease, err := buildHatchetLeaseClient(cfg, log)
+	hatchetLease, err := buildHatchetLeaseClient(cfg)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("hatchet lease client: %w", err)
@@ -623,7 +624,7 @@ func buildCrossRoleClients(
 	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, nil
 }
 
-func buildHatchetLeaseClient(cfg Config, log *slog.Logger) (apihttp.HatchetLeaseClient, error) {
+func buildHatchetLeaseClient(cfg Config) (apihttp.HatchetLeaseClient, error) {
 	if strings.TrimSpace(cfg.HatchetURL) == "" {
 		return apihttp.NewLocalHatchetLeaseClient(), nil
 	}

@@ -193,10 +193,10 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	var oidcApproverCSV, oidcPlannerCSV, oidcOperatorCSV, oidcAudiencesCSV string
 	fs.StringVar(&cfg.SessionSecret, "session-secret", os.Getenv("AO_SESSION_SECRET"), "HMAC-SHA256 secret signing session and OIDC login cookies")
 	fs.StringVar(&cfg.SessionSecretFile, "session-secret-file", os.Getenv("AO_SESSION_SECRET_FILE"), "file containing HMAC-SHA256 session secret")
-	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", parseBoolEnvDefault("AO_COOKIE_SECURE", false), "set Secure attribute on session cookies")
-	fs.BoolVar(&cfg.TrustProxyHeaders, "trust-proxy-headers", parseBoolEnvDefault("AO_TRUST_PROXY_HEADERS", false), "trust Authentik/reverse-proxy X-authentik-* and X-Forwarded-* headers")
+	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", parseBoolEnv("AO_COOKIE_SECURE"), "set Secure attribute on session cookies")
+	fs.BoolVar(&cfg.TrustProxyHeaders, "trust-proxy-headers", parseBoolEnv("AO_TRUST_PROXY_HEADERS"), "trust Authentik/reverse-proxy X-authentik-* and X-Forwarded-* headers")
 	fs.StringVar(&trustedCIDRsCSV, "trusted-proxy-cidrs", os.Getenv("AO_TRUSTED_PROXY_CIDRS"), "comma-separated trusted reverse-proxy peer CIDRs")
-	fs.BoolVar(&cfg.ProxyAuthEnable, "proxy-auth-enable", parseBoolEnvDefault("AO_PROXY_AUTH_ENABLE", false), "enable Authentik forward-auth mode")
+	fs.BoolVar(&cfg.ProxyAuthEnable, "proxy-auth-enable", parseBoolEnv("AO_PROXY_AUTH_ENABLE"), "enable Authentik forward-auth mode")
 	fs.StringVar(&proxyApproverCSV, "proxy-approver-groups", os.Getenv("AO_PROXY_APPROVER_GROUPS"), "comma-separated Authentik groups granting approver role")
 	fs.StringVar(&proxyPlannerCSV, "proxy-planner-groups", os.Getenv("AO_PROXY_PLANNER_GROUPS"), "comma-separated Authentik groups granting planner role")
 	fs.StringVar(&proxyOperatorCSV, "proxy-operator-groups", os.Getenv("AO_PROXY_OPERATOR_GROUPS"), "comma-separated Authentik groups granting operator role")
@@ -211,13 +211,13 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&oidcPlannerCSV, "oidc-planner-groups", os.Getenv("AO_OIDC_PLANNER_GROUPS"), "comma-separated OIDC groups granting planner role")
 	fs.StringVar(&oidcOperatorCSV, "oidc-operator-groups", os.Getenv("AO_OIDC_OPERATOR_GROUPS"), "comma-separated OIDC groups granting operator role")
 	fs.StringVar(&oidcAudiencesCSV, "oidc-allowed-audiences", os.Getenv("AO_OIDC_ALLOWED_AUDIENCES"), "comma-separated OIDC allowed JWT audiences")
-	fs.BoolVar(&cfg.LocalAuthEnable, "local-auth-enable", parseBoolEnvDefault("AO_LOCAL_AUTH_ENABLE", false), "enable local scrypt password login for dev")
+	fs.BoolVar(&cfg.LocalAuthEnable, "local-auth-enable", parseBoolEnv("AO_LOCAL_AUTH_ENABLE"), "enable local scrypt password login for dev")
 	fs.StringVar(&cfg.LocalPasswordHash, "local-password-hash", os.Getenv("AO_LOCAL_PASSWORD_HASH"), "local scrypt password hash")
 	fs.StringVar(&cfg.LocalUsername, "local-username", firstNonEmpty(os.Getenv("AO_LOCAL_USERNAME"), "operator"), "local dev login username")
 	fs.StringVar(&cfg.OperatorToken, "operator-token", os.Getenv("AO_OPERATOR_TOKEN"), "static Bearer operator token (grants operator+planner+approver)")
 	fs.StringVar(&cfg.OperatorTokenFile, "operator-token-file", os.Getenv("AO_OPERATOR_TOKEN_FILE"), "file containing static Bearer operator token")
 	fs.StringVar(&allowedOriginsCSV, "allowed-origins", os.Getenv("AO_ALLOWED_ORIGINS"), "comma-separated extra allowed CSRF/WS origins")
-	fs.BoolVar(&cfg.RequireMFA, "require-mfa", parseBoolEnvDefault("AO_REQUIRE_MFA", false), "require MFA amr claim for approver actions")
+	fs.BoolVar(&cfg.RequireMFA, "require-mfa", parseBoolEnv("AO_REQUIRE_MFA"), "require MFA amr claim for approver actions")
 	fs.BoolVar(&cfg.RequireReasonOnReject, "require-reason-on-reject", false, "require non-empty reason on story rejection")
 
 	// Files policy & bundles/checkpoints
@@ -246,7 +246,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&forgeReposCSV, "forge-repos", os.Getenv("AO_FORGE_REPOS"), "comma-separated owner/repo list for forge sync polling")
 	fs.DurationVar(&cfg.ForgeSyncInterval, "forge-sync-interval", 60*time.Second, "forge sync background poll interval")
 
-	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnvDefault("AO_CI_REHEARSAL_ENABLE", false), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")
+	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnv("AO_CI_REHEARSAL_ENABLE"), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")
 	fs.StringVar(&ciRehearsalReposCSV, "ci-rehearsal-repos", os.Getenv("AO_CI_REHEARSAL_REPOS"), "comma-separated owner/repo allowlist for warm-vm CI rehearsal")
 	fs.DurationVar(&cfg.CIRehearsalInterval, "ci-rehearsal-interval", 20*time.Second, "outbound CI rehearsal PR poll interval")
 	fs.StringVar(&cfg.GitHubAppID, "github-app-id", os.Getenv("AO_GITHUB_APP_ID"), "GitHub App ID or client ID for scoped forge tokens and CI rehearsal")
@@ -254,7 +254,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.GitHubAppPrivateKeyFile, "github-app-key-file", os.Getenv("AO_GITHUB_APP_KEY_FILE"), "GitHub App PEM private key path")
 	fs.StringVar(&cfg.GitHubAppBaseURL, "github-app-base-url", os.Getenv("AO_GITHUB_APP_BASE_URL"), "optional GitHub API base URL override")
 
-	fs.BoolVar(&cfg.DispatcherEnable, "dispatcher-enable", parseBoolEnvDefault("AO_DISPATCHER_ENABLE", false), "enable /api/v1/dispatcher/* and background story dispatcher loop")
+	fs.BoolVar(&cfg.DispatcherEnable, "dispatcher-enable", parseBoolEnv("AO_DISPATCHER_ENABLE"), "enable /api/v1/dispatcher/* and background story dispatcher loop")
 	fs.DurationVar(&cfg.DispatcherInterval, "dispatcher-interval", 15*time.Second, "story dispatcher poll interval")
 	fs.DurationVar(&cfg.ReaperInterval, "reaper-interval", 30*time.Second, "idle interactive session reaper interval")
 	fs.StringVar(&cfg.DefaultInteractiveModel, "default-model", os.Getenv("AO_DEFAULT_MODEL"), "default model alias for interactive sessions")
@@ -633,14 +633,14 @@ func resolveBoolOptIn(flagVal bool, envKey string) (bool, error) {
 	return b, nil
 }
 
-func parseBoolEnvDefault(envKey string, def bool) bool {
+func parseBoolEnv(envKey string) bool {
 	raw := strings.TrimSpace(os.Getenv(envKey))
 	if raw == "" {
-		return def
+		return false
 	}
 	b, err := strconv.ParseBool(raw)
 	if err != nil {
-		return def
+		return false
 	}
 	return b
 }

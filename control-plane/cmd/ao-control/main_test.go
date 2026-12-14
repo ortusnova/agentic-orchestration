@@ -86,7 +86,7 @@ func writeTempSecret(t *testing.T, dir, name, value string) string {
 	return p
 }
 
-func startRole(t *testing.T, args []string) (readyAddrs, context.CancelFunc, <-chan error) {
+func startRole(t *testing.T, args []string) readyAddrs {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan readyAddrs, 1)
@@ -112,19 +112,19 @@ func startRole(t *testing.T, args []string) (readyAddrs, context.CancelFunc, <-c
 				t.Errorf("timed out waiting for ao-control graceful shutdown")
 			}
 		})
-		return addrs, cancel, errCh
+		return addrs
 	case err := <-errCh:
 		cancel()
 		t.Fatalf("ao-control exited before ready: %v\nlogs:\n%s", err, logBuf.String())
-		return readyAddrs{}, cancel, errCh
+		return readyAddrs{}
 	case <-time.After(10 * time.Second):
 		cancel()
 		t.Fatalf("timed out waiting for ao-control ready\nlogs:\n%s", logBuf.String())
-		return readyAddrs{}, cancel, errCh
+		return readyAddrs{}
 	}
 }
 
-func httpDoJSON(t *testing.T, method, targetURL string, headers map[string]string, body any) (*http.Response, []byte) {
+func httpDoJSON(t *testing.T, method, targetURL string, headers map[string]string, body any) (int, []byte) {
 	t.Helper()
 	var rdr io.Reader
 	if body != nil {
@@ -149,18 +149,19 @@ func httpDoJSON(t *testing.T, method, targetURL string, headers map[string]strin
 	if err != nil {
 		t.Fatalf("do %s %s: %v", method, targetURL, err)
 	}
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
 	if err != nil {
 		t.Fatalf("read response %s %s: %v", method, targetURL, err)
 	}
-	return resp, raw
+	return resp.StatusCode, raw
 }
 
-// TestWorkClassConfigFlagInvalidOverlayFailsClosed verifies that an invalid or
-// missing -workclass-config overlay fails closed at startup across roles
-// (preserving invariant.workclass_fail_closed for ao-control).
-func TestWorkClassConfigFlagInvalidOverlayFailsClosed(t *testing.T) {
+// TestAOControlWorkClassConfigFlagInvalidOverlayFailsClosed verifies that an
+// invalid or missing -workclass-config overlay fails closed at startup across
+// roles (preserving invariant.workclass_fail_closed for ao-control; Step C4b
+// migrates the locked AEL verifier anchor here when deleting cmd/cp-egress).
+func TestAOControlWorkClassConfigFlagInvalidOverlayFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	badPath := filepath.Join(dir, "bad-overlay.json")
 	content := `{"workclasses":{"autonomous-feature":{"gates":{"ship":"unknown_gate"}}}}`
@@ -355,7 +356,7 @@ func TestEgressRoleStartsWithZeroDBOrHatchetCredentials(t *testing.T) {
 	nonoPassFile := writeTempSecret(t, dir, "nono-pass", "nono-secret-pass")
 	caCert, caKey := writeTempCA(t, dir)
 
-	addrs, _, _ := startRole(t, []string{
+	addrs := startRole(t, []string{
 		"-role=egress",
 		"-egress-listen=127.0.0.1:0",
 		"-control-plane=http://127.0.0.1:18793",
@@ -372,31 +373,31 @@ func TestEgressRoleStartsWithZeroDBOrHatchetCredentials(t *testing.T) {
 
 	base := "http://" + addrs.Egress
 	for _, p := range []string{egress.HealthzPath, egress.ReadyzPath} {
-		resp, _ := httpDoJSON(t, http.MethodGet, base+p, nil, nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s = %d, want 200", p, resp.StatusCode)
+		status, _ := httpDoJSON(t, http.MethodGet, base+p, nil, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, status)
 		}
 	}
 
 	// /v1/usage requires control bearer token fail-closed.
-	resp, _ := httpDoJSON(t, http.MethodGet, base+egress.UsagePath, nil, nil)
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /v1/usage = %d, want 401", resp.StatusCode)
+	status, _ := httpDoJSON(t, http.MethodGet, base+egress.UsagePath, nil, nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /v1/usage = %d, want 401", status)
 	}
-	resp, _ = httpDoJSON(t, http.MethodGet, base+egress.UsagePath, map[string]string{
+	status, _ = httpDoJSON(t, http.MethodGet, base+egress.UsagePath, map[string]string{
 		"Authorization": "Bearer egress-ctrl-secret",
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated GET /v1/usage = %d, want 200", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("authenticated GET /v1/usage = %d, want 200", status)
 	}
 
 	// Control-plane / intake / MCP routes MUST NOT exist on --role=egress.
 	for _, forbidden := range []string{"/v1/events/intake", "/mcp/workstream", "/mcp/ro/openobserve-ro", "/mcp/ro/factory-state", "/api/v1/stories"} {
-		resp, _ := httpDoJSON(t, http.MethodPost, base+forbidden, map[string]string{
+		status, _ := httpDoJSON(t, http.MethodPost, base+forbidden, map[string]string{
 			"Authorization": "Bearer egress-ctrl-secret",
 		}, map[string]any{})
-		if resp.StatusCode != http.StatusMethodNotAllowed {
-			t.Fatalf("POST %s on --role=egress = %d, want 405", forbidden, resp.StatusCode)
+		if status != http.StatusMethodNotAllowed {
+			t.Fatalf("POST %s on --role=egress = %d, want 405", forbidden, status)
 		}
 	}
 }
@@ -418,7 +419,7 @@ func TestACPRoleIsolatedAndProtectsStatus(t *testing.T) {
 		t.Fatal("expected --role=acp without -acp-gateway-config to fail closed")
 	}
 
-	addrs, _, _ := startRole(t, []string{
+	addrs := startRole(t, []string{
 		"-role=acp",
 		"-acp-listen=127.0.0.1:0",
 		"-control-plane=http://127.0.0.1:18793",
@@ -431,22 +432,22 @@ func TestACPRoleIsolatedAndProtectsStatus(t *testing.T) {
 
 	base := "http://" + addrs.ACP
 	for _, p := range []string{"/healthz", "/readyz"} {
-		resp, _ := httpDoJSON(t, http.MethodGet, base+p, nil, nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s = %d, want 200", p, resp.StatusCode)
+		status, _ := httpDoJSON(t, http.MethodGet, base+p, nil, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, status)
 		}
 	}
 
 	// GET /v1/acp/status MUST require control bearer token fail-closed.
-	resp, _ := httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", nil, nil)
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /v1/acp/status = %d, want 401", resp.StatusCode)
+	status, _ := httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", nil, nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /v1/acp/status = %d, want 401", status)
 	}
-	resp, _ = httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", map[string]string{
+	status, _ = httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", map[string]string{
 		"Authorization": "Bearer acp-secret",
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated GET /v1/acp/status = %d, want 200", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("authenticated GET /v1/acp/status = %d, want 200", status)
 	}
 }
 
@@ -460,7 +461,7 @@ func TestControlRoleSplitModeWithHTTPEgressAndACP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	egAddrs, _, _ := startRole(t, []string{
+	egAddrs := startRole(t, []string{
 		"-role=egress",
 		"-egress-listen=127.0.0.1:0",
 		"-control-plane=http://127.0.0.1:18793",
@@ -471,14 +472,14 @@ func TestControlRoleSplitModeWithHTTPEgressAndACP(t *testing.T) {
 		"-llm-ca-cert=" + caCert,
 		"-llm-ca-key=" + caKey,
 	})
-	acpAddrs, _, _ := startRole(t, []string{
+	acpAddrs := startRole(t, []string{
 		"-role=acp",
 		"-acp-listen=127.0.0.1:0",
 		"-control-plane=http://127.0.0.1:18793",
 		"-control-token-file=" + ctrlTokFile,
 		"-acp-gateway-config=" + acpCfgPath,
 	})
-	ctrlAddrs, _, _ := startRole(t, []string{
+	ctrlAddrs := startRole(t, []string{
 		"-role=control",
 		"-control-listen=127.0.0.1:0",
 		"-sqlite-path=" + filepath.Join(dir, "control.db"),
@@ -492,17 +493,17 @@ func TestControlRoleSplitModeWithHTTPEgressAndACP(t *testing.T) {
 	}
 
 	base := "http://" + ctrlAddrs.Control
-	resp, raw := httpDoJSON(t, http.MethodGet, base+"/readyz", nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"dialect":"sqlite"`) {
-		t.Fatalf("GET /readyz = %d %s", resp.StatusCode, string(raw))
+	status, raw := httpDoJSON(t, http.MethodGet, base+"/readyz", nil, nil)
+	if status != http.StatusOK || !strings.Contains(string(raw), `"dialect":"sqlite"`) {
+		t.Fatalf("GET /readyz = %d %s", status, string(raw))
 	}
 
 	// Merged /api/egress/usage talks to split --role=egress and --role=acp over HTTP.
-	resp, raw = httpDoJSON(t, http.MethodGet, base+"/api/egress/usage", map[string]string{
+	status, raw = httpDoJSON(t, http.MethodGet, base+"/api/egress/usage", map[string]string{
 		"Authorization": "Bearer split-op-token",
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/egress/usage in split mode = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/egress/usage in split mode = %d %s", status, string(raw))
 	}
 	var merged map[string]any
 	if err := json.Unmarshal(raw, &merged); err != nil {
@@ -526,7 +527,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	}))
 	defer fakeHatchet.Close()
 
-	addrs, _, _ := startRole(t, []string{
+	addrs := startRole(t, []string{
 		"-role=all",
 		"-control-listen=127.0.0.1:0",
 		"-egress-listen=127.0.0.1:0",
@@ -569,92 +570,92 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 		"acp /healthz":     acpBase + "/healthz",
 		"acp /readyz":      acpBase + "/readyz",
 	} {
-		resp, raw := httpDoJSON(t, http.MethodGet, u, nil, nil)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("%s = %d %s, want 200", name, resp.StatusCode, string(raw))
+		status, raw := httpDoJSON(t, http.MethodGet, u, nil, nil)
+		if status != http.StatusOK {
+			t.Fatalf("%s = %d %s, want 200", name, status, string(raw))
 		}
 	}
 
 	// 2. Embedded Svelte SPA served at / and deep client-side routes.
-	resp, raw := httpDoJSON(t, http.MethodGet, ctrlBase+"/", nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(string(raw)), "<html") {
-		t.Fatalf("GET / SPA = %d %s", resp.StatusCode, string(raw))
+	status, raw := httpDoJSON(t, http.MethodGet, ctrlBase+"/", nil, nil)
+	if status != http.StatusOK || !strings.Contains(strings.ToLower(string(raw)), "<html") {
+		t.Fatalf("GET / SPA = %d %s", status, string(raw))
 	}
-	resp, raw = httpDoJSON(t, http.MethodGet, ctrlBase+"/projects/demo/stories", nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(string(raw)), "<html") {
-		t.Fatalf("GET SPA deep route = %d %s", resp.StatusCode, string(raw))
+	status, raw = httpDoJSON(t, http.MethodGet, ctrlBase+"/projects/demo/stories", nil, nil)
+	if status != http.StatusOK || !strings.Contains(strings.ToLower(string(raw)), "<html") {
+		t.Fatalf("GET SPA deep route = %d %s", status, string(raw))
 	}
 
 	// 3. Auth endpoints (public mode/about + fail-closed /api/me + Bearer + Proxy auth).
-	resp, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/auth/mode", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/auth/mode = %d", resp.StatusCode)
+	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/auth/mode", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/auth/mode = %d", status)
 	}
-	resp, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/me", nil, nil)
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /api/me = %d, want 401", resp.StatusCode)
+	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/me", nil, nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/me = %d, want 401", status)
 	}
-	resp, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/me", opAuth, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("bearer GET /api/me = %d, want 200", resp.StatusCode)
+	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/me", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("bearer GET /api/me = %d, want 200", status)
 	}
 
 	// 4. Work ledger stories + fail-closed RBAC approval enforcement!
-	resp, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories", opAuth, map[string]any{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories", opAuth, map[string]any{
 		"id":         "story-e2e-1",
 		"project":    "demo",
 		"title":      "End-to-end monolith verification story",
 		"repository": "example-org/demo",
 	})
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /api/v1/stories = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusCreated && status != http.StatusOK {
+		t.Fatalf("POST /api/v1/stories = %d %s", status, string(raw))
 	}
 	// Operator-only proxy user MUST be denied 403 on approve.
-	resp, _ = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories/story-e2e-1/approve", map[string]string{
+	status, _ = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories/story-e2e-1/approve", map[string]string{
 		"X-authentik-username": "alice",
 		"X-authentik-groups":   "operators",
 	}, map[string]any{"reason": "should be denied"})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("operator-only approve = %d, want 403", resp.StatusCode)
+	if status != http.StatusForbidden {
+		t.Fatalf("operator-only approve = %d, want 403", status)
 	}
 	// Approver proxy user succeeds and records append-only approval_audit!
-	resp, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories/story-e2e-1/approve", map[string]string{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories/story-e2e-1/approve", map[string]string{
 		"X-authentik-username": "bob",
 		"X-authentik-groups":   "operators|approvers",
 	}, map[string]any{"reason": "approved in e2e test"})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("approver approve = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK {
+		t.Fatalf("approver approve = %d %s", status, string(raw))
 	}
 
 	// 5. Remote tasks & unified /mcp/remote JSON-RPC.
-	resp, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/remote-tasks", opAuth, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/v1/remote-tasks = %d", resp.StatusCode)
+	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/remote-tasks", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/remote-tasks = %d", status)
 	}
-	resp, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/remote", opAuth, map[string]any{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/remote", opAuth, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "tools/list",
 	})
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "dispatch_task") {
-		t.Fatalf("POST /mcp/remote tools/list = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK || !strings.Contains(string(raw), "dispatch_task") {
+		t.Fatalf("POST /mcp/remote tools/list = %d %s", status, string(raw))
 	}
 
 	// 6. In-process merged egress + ACP usage at /api/egress/usage.
-	resp, raw = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/egress/usage", opAuth, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/egress/usage = %d %s", resp.StatusCode, string(raw))
+	status, raw = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/egress/usage", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/egress/usage = %d %s", status, string(raw))
 	}
 
 	// 7. Attempt tokens mint -> bundles upload -> read-only MCP factory-state (in-process PlanningStateProvider!).
-	resp, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", ctrlAuth, map[string]any{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", ctrlAuth, map[string]any{
 		"job":         "job-e2e-1",
 		"attempt":     1,
 		"flow":        "mcp",
 		"allowed_mcp": []string{"factory-state"},
 	})
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST /api/v1/tokens/mint = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/tokens/mint = %d %s", status, string(raw))
 	}
 	var minted struct {
 		Token string `json:"token"`
@@ -679,7 +680,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	}
 
 	// Call /mcp/ro/factory-state get_goals using the minted attempt token (in-process tokens + PlanningStateProvider!).
-	resp, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/ro/factory-state", map[string]string{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/ro/factory-state", map[string]string{
 		"Authorization":              "Bearer " + minted.Token,
 		egress.DefaultIdentityHeader: "worker-e2e",
 	}, map[string]any{
@@ -691,26 +692,26 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 			"arguments": map[string]any{},
 		},
 	})
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "goals") {
-		t.Fatalf("POST /mcp/ro/factory-state get_goals = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK || !strings.Contains(string(raw), "goals") {
+		t.Fatalf("POST /mcp/ro/factory-state get_goals = %d %s", status, string(raw))
 	}
 
 	// 8. Event intake (/v1/events/intake) on control role (never on egress!).
-	resp, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/v1/events/intake", ctrlAuth, map[string]any{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/v1/events/intake", ctrlAuth, map[string]any{
 		"event_type":    "cron.triggered",
 		"schedule_name": "e2e-check",
 	})
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST /v1/events/intake = %d %s", resp.StatusCode, string(raw))
+	if status != http.StatusOK && status != http.StatusAccepted {
+		t.Fatalf("POST /v1/events/intake = %d %s", status, string(raw))
 	}
 
 	// 9. Interactive sessions & models catalog.
-	resp, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/sessions", opAuth, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/v1/sessions = %d", resp.StatusCode)
+	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/sessions", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions = %d", status)
 	}
-	resp, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/models", opAuth, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/v1/models = %d", resp.StatusCode)
+	status, _ = httpDoJSON(t, http.MethodGet, ctrlBase+"/api/v1/models", opAuth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/models = %d", status)
 	}
 }
