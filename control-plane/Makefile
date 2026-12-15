@@ -8,7 +8,7 @@ SHELL := bash
 # The commit the images are built from, and their tag.
 TAG ?= $(shell git rev-parse HEAD)
 ROOT := $(abspath ..)
-IMAGES := ao-control ao-acp worker-daemon org-context
+IMAGES := ao-control ao-acp worker-daemon org-context ao-sandbox
 LEAN_IMAGES := $(IMAGES)
 IMAGE_JOBS ?= 4
 TARGET_ARCH ?= $(shell go env GOARCH)
@@ -65,7 +65,7 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	  case $$img in \
 	    worker-daemon) need_worker_daemon=1 ;; \
 	    ao-acp) need_ao_control=1 ;; \
-	    ao-control|org-context) ;; \
+	    ao-control|org-context|ao-sandbox) ;; \
 	  esac; \
 	done; \
 	if [[ $$need_ao_control == 1 ]]; then \
