@@ -60,12 +60,13 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	@set -euo pipefail; \
 	mkdir -p "$(STAGE_DIR)"; \
 	rm -f "$(STAGE_DIR)/.tag"; \
-	need_worker_daemon=0; need_ao_control=0; \
+	need_worker_daemon=0; need_ao_control=0; need_acp_broker=0; \
 	for img in $(IMAGES); do \
 	  case $$img in \
 	    worker-daemon) need_worker_daemon=1 ;; \
 	    ao-acp) need_ao_control=1 ;; \
-	    ao-control|org-context|ao-sandbox) ;; \
+	    ao-sandbox) need_acp_broker=1 ;; \
+	    ao-control|org-context) ;; \
 	  esac; \
 	done; \
 	if [[ $$need_ao_control == 1 ]]; then \
@@ -75,6 +76,10 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	if [[ $$need_worker_daemon == 1 ]]; then \
 	  echo "== building linux/$(TARGET_ARCH) worker-daemon"; \
 	  (cd "$(ROOT)/worker-daemon" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w -X main.version=$(TAG)" -o "$(STAGE_DIR)/worker-daemon" ./cmd/worker-daemon); \
+	fi; \
+	if [[ $$need_acp_broker == 1 ]]; then \
+	  echo "== building linux/$(TARGET_ARCH) acp-broker"; \
+	  (cd "$(ROOT)/acp-broker" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/acp-broker" ./cmd/acp-broker); \
 	fi; \
 	printf '%s\n' "$(TAG)" > "$(STAGE_DIR)/.tag"
 

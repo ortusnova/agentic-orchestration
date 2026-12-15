@@ -634,18 +634,12 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		Placement:          placement,
 	}
 
-	handle, err := m.hatchet.StartLease(ctx, leaseSpec)
-	if err != nil {
-		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
-	}
-
 	grantSummary := buildCapabilityGrantSummary(capGrant, validated)
 	bindingsMaps := validatedBindingsToMaps(validated.Bindings)
 
 	meta := make(map[string]any, len(req.Metadata)+4)
 	maps.Copy(meta, req.Metadata)
 	meta["session_mode"] = SessionModeInteractive
-	meta["warm_pool"] = handle.WarmPool
 	if len(placement.Packs) > 0 {
 		meta["packs"] = placement.Packs
 	}
@@ -653,10 +647,9 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		meta["warm_baselines"] = placement.WarmBaselines
 	}
 
-	acpID := strings.TrimSpace(handle.ACPSessionID)
-	if acpID == "" {
-		acpID = sid
-	}
+	// Persist the session row BEFORE triggering Hatchet interactive:sandbox-lease
+	// so fast worker callbacks (POST /api/v1/sessions/{id}/broker) never race
+	// ahead of the initial INSERT and hit 404 session_not_found.
 	created, err := m.store.CreateSession(ctx, domain.Session{
 		ID:                 sid,
 		OwnerPrincipal:     principal.CanonicalID(),
@@ -664,24 +657,77 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		OwnerGroups:        slices.Clone(principal.Groups),
 		Profile:            validated.Profile,
 		WorkClass:          validated.WorkClass,
-		Status:             domain.SessionStatusRunning,
+		Status:             domain.SessionStatusCreating,
 		WorkspaceURI:       primaryURI,
 		WorkspaceBindings:  bindingsMaps,
 		Model:              effModel,
 		Provider:           effProvider,
 		Nested:             placement.Nested,
-		Backend:            handle.Backend,
-		WorkerID:           handle.WorkerID,
-		HatchetRunID:       handle.HatchetRunID,
-		SandboxID:          handle.SandboxID,
-		BrokerURL:          handle.BrokerURL,
-		ACPSessionID:       acpID,
+		Backend:            placement.Backend,
+		ACPSessionID:       sid,
 		CapabilityGrant:    grantSummary,
 		IdleTimeoutSeconds: effIdle,
 		Metadata:           meta,
 	})
 	if err != nil {
-		// Best-effort cleanup of the started Hatchet lease so no orphan sandbox leaks.
+		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
+	}
+
+	handle, err := m.hatchet.StartLease(ctx, leaseSpec)
+	if err != nil {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, delErr := m.store.DeleteSession(delCtx, sid); delErr != nil {
+			m.log.Warn("interactive session cleanup failed after StartLease error",
+				slog.String("session_id", sid),
+				slog.String("error", delErr.Error()),
+			)
+		}
+		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
+	}
+
+	// Merge lease handle fields without clobbering BrokerURL/SandboxID/WorkerID
+	// already registered by an in-flight worker callback.
+	cur, curErr := m.store.GetSession(ctx, sid)
+	mergedMeta := make(map[string]any, len(meta)+1)
+	maps.Copy(mergedMeta, meta)
+	if curErr == nil && len(cur.Metadata) > 0 {
+		maps.Copy(mergedMeta, cur.Metadata)
+	}
+	mergedMeta["warm_pool"] = handle.WarmPool
+
+	runningStatus := domain.SessionStatusRunning
+	patch := store.SessionPatch{
+		Status:   &runningStatus,
+		Metadata: mergedMeta,
+	}
+	if handle.Backend != "" && (curErr != nil || cur.Backend == "") {
+		b := handle.Backend
+		patch.Backend = &b
+	}
+	if handle.WorkerID != "" && (curErr != nil || cur.WorkerID == "") {
+		w := handle.WorkerID
+		patch.WorkerID = &w
+	}
+	if handle.HatchetRunID != "" {
+		r := handle.HatchetRunID
+		patch.HatchetRunID = &r
+	}
+	if handle.SandboxID != "" && (curErr != nil || cur.SandboxID == "") {
+		sb := handle.SandboxID
+		patch.SandboxID = &sb
+	}
+	if handle.BrokerURL != "" && (curErr != nil || cur.BrokerURL == "") {
+		bu := handle.BrokerURL
+		patch.BrokerURL = &bu
+	}
+	if acpID := strings.TrimSpace(handle.ACPSessionID); acpID != "" {
+		patch.ACPSessionID = &acpID
+	}
+
+	created, err = m.store.UpdateSession(ctx, sid, patch)
+	if err != nil {
+		// Best-effort cleanup of the started Hatchet lease and row so no orphan sandbox leaks.
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if _, stopErr := m.hatchet.StopLease(stopCtx, sid, handle.HatchetRunID, "create_failed"); stopErr != nil {
@@ -691,6 +737,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 				slog.String("error", stopErr.Error()),
 			)
 		}
+		_, _ = m.store.DeleteSession(stopCtx, sid)
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 
