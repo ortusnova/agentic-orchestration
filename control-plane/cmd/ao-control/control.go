@@ -71,7 +71,7 @@ func buildControlRuntime(
 ) (*controlRuntime, error) {
 	rt := &controlRuntime{controlToken: resolvedControlToken}
 
-	// 1. Open CNPG PostgreSQL or pure-Go SQLite store and run embedded migrations 001..003.
+	// 1. Open CNPG PostgreSQL or pure-Go SQLite store and run embedded migrations 001..004.
 	st, err := store.Open(ctx, store.Config{
 		DatabaseURL: cfg.DatabaseURL,
 		SQLitePath:  cfg.SQLitePath,
@@ -146,6 +146,7 @@ func buildControlRuntime(
 		}
 		tokenSvc, err = tokens.NewService(tokens.Config{
 			ControlTokens: []string{resolvedControlToken},
+			Store:         tokens.NewSQLStore(st.DB(), st.Dialect() == store.DialectPostgres),
 			ForgeMinter:   forgeMinter,
 			Logger:        log,
 		})

@@ -63,10 +63,10 @@ func TestMigrationsIdempotencyAndRetiredSignedGitConstraint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 3 {
-		t.Fatalf("got %d applied migrations, want 3: %+v", len(applied), applied)
+	if len(applied) != 4 {
+		t.Fatalf("got %d applied migrations, want 4: %+v", len(applied), applied)
 	}
-	if applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 {
+	if applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 || applied[3].Version != 4 {
 		t.Fatalf("unexpected migration versions: %+v", applied)
 	}
 
@@ -110,8 +110,8 @@ func TestUpgradeFromPre003DatabasePreservesRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migs) != 3 {
-		t.Fatalf("expected 3 sqlite migrations, got %d", len(migs))
+	if len(migs) != 4 {
+		t.Fatalf("expected 4 sqlite migrations, got %d", len(migs))
 	}
 
 	// Open with sqlite driver directly by constructing a temporary Store and applying 001+002 only.
@@ -178,8 +178,8 @@ func TestPostgresMigrationsParseAndRebindCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(postgres): %v", err)
 	}
-	if len(migs) != 3 {
-		t.Fatalf("got %d postgres migrations, want 3", len(migs))
+	if len(migs) != 4 {
+		t.Fatalf("got %d postgres migrations, want 4", len(migs))
 	}
 
 	requiredMarkers := map[int][]string{
@@ -209,6 +209,12 @@ func TestPostgresMigrationsParseAndRebindCleanly(t *testing.T) {
 			"CREATE TRIGGER approval_audit_no_update",
 			"CREATE TRIGGER approval_audit_no_delete",
 			"CREATE TABLE IF NOT EXISTS hitl_approvals",
+		},
+		4: {
+			"CREATE TABLE IF NOT EXISTS control_tokens",
+			"CREATE INDEX IF NOT EXISTS control_tokens_job_attempt_idx",
+			"CREATE INDEX IF NOT EXISTS control_tokens_session_idx",
+			"CREATE INDEX IF NOT EXISTS control_tokens_expires_idx",
 		},
 	}
 
