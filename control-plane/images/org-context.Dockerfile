@@ -6,18 +6,17 @@
 # zero upstream LLM provider keys.
 # Build from the repository root: make -C control-plane images.
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS wheel
-ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_PREFERENCE=only-managed UV_LINK_MODE=copy
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-pip && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir --break-system-packages 'uv>=0.9' \
- && uv python install 3.12
+ENV UV_PYTHON_PREFERENCE=only-system UV_LINK_MODE=copy
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 python3-pip && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir --break-system-packages 'uv>=0.9'
 WORKDIR /src/org-context
 COPY org-context/pyproject.toml org-context/uv.lock ./
 RUN uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements.txt \
- && uv venv --python 3.12 /opt/org-context \
+ && uv venv --python /usr/bin/python3 /opt/org-context \
  && uv pip install --compile-bytecode --python /opt/org-context/bin/python -r /tmp/requirements.txt
 COPY org-context/README.md org-context/LICENSE ./
 COPY org-context/src/ src/
-RUN uv build --wheel --python 3.12 \
+RUN uv build --wheel --python /usr/bin/python3 \
  && uv pip install --compile-bytecode --python /opt/org-context/bin/python --no-deps dist/*.whl
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
@@ -26,13 +25,12 @@ LABEL org.opencontainers.image.title="org-context" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
       org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git \
+ && apt-get install -y --no-install-recommends ca-certificates git python3 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 org-context \
  && useradd --system --uid 10001 --gid 10001 --home-dir /var/lib/org-context --no-create-home org-context \
  && install -d -o 10001 -g 10001 -m 0700 /var/lib/org-context /var/lib/org-context/repos /var/lib/org-context/run \
  && install -d -m 1777 /tmp
-COPY --from=wheel /opt/python/ /opt/python/
 COPY --from=wheel /opt/org-context/ /opt/org-context/
 ENV PATH=/opt/org-context/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/var/lib/org-context \
