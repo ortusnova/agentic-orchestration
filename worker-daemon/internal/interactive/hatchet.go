@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
@@ -29,18 +30,48 @@ func Step(mgr *LeaseManager) (hatchet.Step, error) {
 	}, nil
 }
 
+// WorkflowNameForBackend returns the backend-scoped Hatchet v1 workflow name
+// (e.g. "interactive-gvisor", "interactive-smolvm") so Hatchet routes sessions
+// deterministically via registration-time WorkerLabels.
+func WorkflowNameForBackend(backend string) string {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	switch b {
+	case "gvisor", "smolvm":
+		return WorkflowNamespace + "-" + b
+	default:
+		return WorkflowNamespace
+	}
+}
+
 // WorkflowDefinition builds the Hatchet v1 durable workflow declaration for
 // interactive:sandbox-lease.
 func WorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, error) {
-	if deployEnv == "" {
+	return WorkflowDefinitionForBackend(deployEnv, "")
+}
+
+// WorkflowDefinitionForBackend builds the Hatchet v1 durable workflow
+// declaration for interactive:sandbox-lease scoped to deployEnv and an optional
+// backend ("gvisor" or "smolvm").
+func WorkflowDefinitionForBackend(deployEnv, backend string) (*v1.CreateWorkflowVersionRequest, error) {
+	env := strings.TrimSpace(deployEnv)
+	if env == "" {
 		return nil, errors.New("interactive: deploy_env is required")
 	}
+	b := strings.ToLower(strings.TrimSpace(backend))
+	req := hatchet.StepRequirements{DeployEnv: env}
+	if b == "gvisor" || b == "smolvm" {
+		req.Backend = b
+		if b == "smolvm" {
+			req.Nested = true
+		}
+	}
+	labels := req.DesiredWorkerLabels()
 	maxRuns := int32(1)
 	strategy := v1.ConcurrencyLimitStrategy_CANCEL_IN_PROGRESS
-	concKey := fmt.Sprintf("'%s:' + input.session_id", deployEnv)
+	concKey := fmt.Sprintf("'%s:' + input.session_id", env)
 	scheduleTimeout := "5m"
 	return &v1.CreateWorkflowVersionRequest{
-		Name:          WorkflowNamespace,
+		Name:          WorkflowNameForBackend(b),
 		Description:   "Durable interactive sandbox session lease across gVisor warm pools (nested: false) and nested smolvm hosts (nested: true), with idle checkpoint/hibernation and transparent auto-resume.",
 		EventTriggers: []string{"interactive.session.lease"},
 		ConcurrencyArr: []*v1.Concurrency{
@@ -58,6 +89,7 @@ func WorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, err
 				ScheduleTimeout: &scheduleTimeout,
 				IsDurable:       true,
 				Retries:         0,
+				WorkerLabels:    labels,
 			},
 		},
 	}, nil
@@ -66,10 +98,16 @@ func WorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, err
 // RegisterWorkflow publishes the interactive:sandbox-lease workflow definition
 // to Hatchet via v1.AdminService.PutWorkflow.
 func RegisterWorkflow(ctx context.Context, svc *hatchet.Services, deployEnv string) (*v1.CreateWorkflowVersionResponse, error) {
+	return RegisterWorkflowForBackend(ctx, svc, deployEnv, "")
+}
+
+// RegisterWorkflowForBackend publishes a backend-scoped interactive:sandbox-lease
+// workflow definition to Hatchet via v1.AdminService.PutWorkflow.
+func RegisterWorkflowForBackend(ctx context.Context, svc *hatchet.Services, deployEnv, backend string) (*v1.CreateWorkflowVersionResponse, error) {
 	if svc == nil {
 		return nil, errors.New("interactive: hatchet services is required")
 	}
-	req, err := WorkflowDefinition(deployEnv)
+	req, err := WorkflowDefinitionForBackend(deployEnv, backend)
 	if err != nil {
 		return nil, err
 	}

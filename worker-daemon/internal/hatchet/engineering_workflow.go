@@ -19,19 +19,48 @@ const (
 	EventEngineeringRequested = "engineering.story.dispatched"
 )
 
+// EngineeringWorkflowNameForBackend returns the backend-scoped Hatchet v1
+// workflow name (e.g. "engineering-gvisor", "engineering-smolvm") so Hatchet's
+// workflow-registration-time WorkerLabels route gVisor and nested smolvm runs
+// deterministically without cross-backend refusals.
+func EngineeringWorkflowNameForBackend(backend string) string {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	switch b {
+	case "gvisor", "smolvm":
+		return EngineeringWorkflowName + "-" + b
+	default:
+		return EngineeringWorkflowName
+	}
+}
+
 // EngineeringWorkflowDefinition builds the Hatchet v1 workflow declaration for
 // the "engineering" deliverable lifecycle (prepare_workspace -> execute_session
 // -> verify_gate -> ship_deliverable), isolated by deploy_env.
 func EngineeringWorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, error) {
+	return EngineeringWorkflowDefinitionForBackend(deployEnv, "")
+}
+
+// EngineeringWorkflowDefinitionForBackend builds the Hatchet v1 workflow
+// declaration scoped to deployEnv and an optional execution backend ("gvisor"
+// or "smolvm").
+func EngineeringWorkflowDefinitionForBackend(deployEnv, backend string) (*v1.CreateWorkflowVersionRequest, error) {
 	env := strings.TrimSpace(deployEnv)
 	if env == "" {
 		return nil, errors.New("hatchet: deploy_env is required for engineering workflow definition")
 	}
+	b := strings.ToLower(strings.TrimSpace(backend))
 	req := StepRequirements{DeployEnv: env}
+	if b == "gvisor" || b == "smolvm" {
+		req.Backend = b
+		if b == "smolvm" {
+			req.Nested = true
+		}
+	}
 	labels := req.DesiredWorkerLabels()
+	wfName := EngineeringWorkflowNameForBackend(b)
 
 	return &v1.CreateWorkflowVersionRequest{
-		Name:          EngineeringWorkflowName,
+		Name:          wfName,
 		Description:   "Engineering story deliverable lifecycle: sandboxed workspace preparation, ACP coding session, adversarial verification gate, and PR shipping.",
 		EventTriggers: []string{EventEngineeringRequested},
 		Tasks: []*v1.CreateTaskOpts{
@@ -70,10 +99,16 @@ func EngineeringWorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionR
 // RegisterEngineeringWorkflow publishes the engineering Hatchet v1 workflow
 // definition via v1.AdminService.PutWorkflow.
 func RegisterEngineeringWorkflow(ctx context.Context, svc *Services, deployEnv string) (*v1.CreateWorkflowVersionResponse, error) {
+	return RegisterEngineeringWorkflowForBackend(ctx, svc, deployEnv, "")
+}
+
+// RegisterEngineeringWorkflowForBackend publishes a backend-scoped engineering
+// Hatchet v1 workflow definition via v1.AdminService.PutWorkflow.
+func RegisterEngineeringWorkflowForBackend(ctx context.Context, svc *Services, deployEnv, backend string) (*v1.CreateWorkflowVersionResponse, error) {
 	if svc == nil {
 		return nil, errors.New("hatchet: services is required")
 	}
-	def, err := EngineeringWorkflowDefinition(deployEnv)
+	def, err := EngineeringWorkflowDefinitionForBackend(deployEnv, backend)
 	if err != nil {
 		return nil, err
 	}
