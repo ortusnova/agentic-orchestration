@@ -102,6 +102,8 @@ impl.Bind(ref.component("worker_deliverables")) {
 
 impl.Bind(ref.component("worker_runtime")) {
     owns = [
+        impl.glob("worker-daemon/Makefile"),
+        impl.glob("control-plane/images/worker-daemon.Dockerfile"),
         impl.glob("worker-daemon/cmd/worker-daemon/**"),
         impl.glob("worker-daemon/internal/daemon/**"),
         impl.glob("worker-daemon/internal/fakecp/**"),

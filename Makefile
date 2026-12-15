@@ -5,17 +5,18 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint check-latest licenses no-placeholder no-personal-hostnames specs dist
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames specs dist
 
 help: ## Show the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
 
 test: ## Run every component's tests and the deploy kit's
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: test"; $(MAKE) -s -C $$c test; done
 	@echo "== deploy: test"; $(MAKE) -s -C deploy test
 	@echo "== ci-scripts: test"; python3 .github/scripts/test_ci_changes.py
+	@echo "== ael-gates: test"; python3 .github/scripts/test_ael_gates.py
 
-lint: licenses no-placeholder no-personal-hostnames specs ## Lint every component, check the license copies, placeholders, personal hostnames, and validate the specs
+lint: licenses no-placeholder no-personal-hostnames specs ael-check ## Lint every component, check licenses, placeholders, hostnames, specs, and AEL architecture gates
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
 	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
 
@@ -50,6 +51,46 @@ specs: ## Validate the OpenSpec store in SPEC_STORE (Go pkg/openspec openspec-pl
 	else \
 	  echo "specs: neither planning schema ($(SPEC_STORE)/openspec/schemas/planning/plan.schema.json) nor openspec CLI found" >&2; exit 1; \
 	fi
+
+ael-check: ## Enforce AEL architecture check, native vet --fail-on all, and diff-scoped manifest/surface ratchet (set AEL_ALLOW_SPEC_EDIT=1 for Stage 1 .ael/ PRs)
+	@set -eu; \
+	if ! command -v ael > /dev/null 2>&1; then \
+	  echo "ael-check: 'ael' binary not found on PATH. Install the pinned ortusnova/ael@ortusnova release from https://github.com/ortusnova/ael/releases" >&2; \
+	  exit 1; \
+	fi; \
+	base="$(AEL_BASE)"; \
+	if [ -z "$$base" ]; then \
+	  if git rev-parse --verify origin/main > /dev/null 2>&1; then \
+	    base="$$(git merge-base origin/main HEAD 2>/dev/null || true)"; \
+	  elif git rev-parse --verify main > /dev/null 2>&1; then \
+	    base="$$(git merge-base main HEAD 2>/dev/null || true)"; \
+	  fi; \
+	fi; \
+	check_flags="--no-daemon check --strict"; \
+	if [ "$(AEL_ALLOW_SPEC_EDIT)" = "1" ]; then \
+	  check_flags="$$check_flags --allow-spec-edit"; \
+	fi; \
+	if [ -n "$$base" ]; then \
+	  ael $$check_flags --base "$$base"; \
+	else \
+	  ael $$check_flags; \
+	fi; \
+	ael --no-daemon vet --git-window 0 --limit 0 --fail-on all > /dev/null; \
+	if [ -n "$$base" ]; then \
+	  python3 .github/scripts/check-ael-diff-coverage.py --base "$$base" --include-worktree; \
+	fi; \
+	echo "ael-check: ok"
+
+ael-check-arch: ## Architect opt-in: run ael-check with --allow-spec-edit while authoring a Stage 1 .ael/ PR
+	@$(MAKE) --no-print-directory ael-check AEL_ALLOW_SPEC_EDIT=1
+
+ael-hooks: ## Install the idempotent AEL git pre-commit hook locally
+	@set -eu; \
+	if ! command -v ael > /dev/null 2>&1; then \
+	  echo "ael-hooks: 'ael' binary not found on PATH. Install the pinned ortusnova/ael@ortusnova release from https://github.com/ortusnova/ael/releases" >&2; \
+	  exit 1; \
+	fi; \
+	ael hook install git-pre-commit
 
 dist: ## Build the release artifacts: Go archives (acp-broker, smol-builder, worker-daemon, ao, ao-control)
 	@set -e; for m in $(GO_MODULES) control-plane; do $(MAKE) -s -C $$m dist; done

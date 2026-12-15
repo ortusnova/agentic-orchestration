@@ -19,19 +19,22 @@ Follow the canonical four-repository boundary contract in `ortus-nova-specs/BOUN
 
 ```bash
 make test
-make lint
+make lint                          # includes make ael-check (set AEL_ALLOW_SPEC_EDIT=1 on Stage 1 .ael/ PRs)
 make -C control-plane test
-ael --no-daemon check --strict --depth
+make ael-check                     # ael check --strict + ael vet --fail-on all + diff-coverage ratchet
 python3 .github/scripts/check-no-personal-hostnames.py
 ```
 
 ## Architecture Guardrails (AEL)
 
-This repository enforces internal component/module boundaries, locked public signatures, locked security/safety verifiers, and rejected architectural alternatives using **AEL** (`.ael/`):
+This repository enforces internal component/module boundaries, pinned public signatures, pinned security/safety verifiers, tracked non-AST assets (`[ael] track_assets`), and rejected architectural alternatives using **`ortusnova/ael@ortusnova`** (`.ael/` and `.ael/ael.pins`; see `.github/workflows/architecture.yml` for the pinned release version and SHA256).
 
-- **Before editing any file**, inspect its architectural contract: `ael --no-daemon contract <path>` (or `ael --no-daemon map` for the full subsystem map).
-- **Before committing**, run `ael --no-daemon check --strict --depth` and `python3 .github/scripts/check-no-personal-hostnames.py`.
-- **`.ael/` and `.ael/ael.lock` are architect-owned (read-only for routine PRs):** Never modify `.ael/`, weaken `forbids`, edit locked verifiers, or pass `--yes` to bypass `model/readonly-spec` unless the story explicitly requires an architect-reviewed `.ael/` update.
+> **Strict boundary:** AEL guards developing **`agentic-orchestration` itself**. The `ao` platform (`pkg/workclass`, `worker-daemon`, `ao-control`, `ao` CLI, and `worker-daemon.Dockerfile`) MUST remain 100% generic and AEL-agnostic — never add `ael` binaries, `.ael/kcl.mod` checks, or AEL-specific parsing to `ao` runtime code.
+
+- **Two-speed workflow:**
+  - **Routine PRs (no `.ael/` changes):** Run `make ael-check` (executes `ael --no-daemon check --strict --base "$base"` **without** `--allow-spec-edit`, `ael --no-daemon vet --git-window 0 --limit 0 --fail-on all`, and `check-ael-diff-coverage.py --include-worktree`). Never modify `.ael/`, weaken `forbids`, edit pinned verifiers, or pass `--allow-spec-edit` on routine work.
+  - **Stage 1 Architecture PRs (`.ael/` or `.ael/ael.pins` changes):** Architect-owned and `CODEOWNERS`-gated. Update `.ael/`, run `ael --no-daemon pin` when intentionally updating pinned signatures/verifiers, verify with `make ael-check-arch` (or `AEL_ALLOW_SPEC_EDIT=1 make lint`), and check `ael --no-daemon diff --base origin/main --fail-on-breaking`. Intentional structural weakenings require both `CODEOWNERS` review and a human maintainer applying the `ael-breaking-approved` PR label.
+- **Before editing any file**, inspect its architectural contract: `ael --no-daemon contract <path>` (or `ael --no-daemon map` for the full subsystem map). Optionally install the local pre-commit hook via `make ael-hooks`.
 - **Enforced architectural invariants (see `.ael/system.k` `Decision`s):**
   - **One orchestrator:** Hatchet (`sortie/` is retired and deleted).
   - **One unified worker binary (`worker-daemon`):** Single-worker-per-host invariant across any deployment inventory (`cmd/steward-worker` is folded into `worker-daemon`, supporting both `-config` execution and `-workflows` steward modes; advertises scalar Hatchet v1 labels `pack_*`, `baseline_*`, GPU, and PSI headroom; never add standalone self-hosted GitHub Actions runners or hardcode hostnames).

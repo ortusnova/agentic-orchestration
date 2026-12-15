@@ -1,25 +1,29 @@
-# Enforce repository architecture boundaries (.ael/), locked signatures and
-# verifiers (.ael/ael.lock), and deployment-agnostic hostname hygiene on every
-# pull request and push to main.
+# Enforce repository architecture boundaries (.ael/), pinned signatures and
+# verifiers (.ael/ael.pins), native AEL vet health, diff-scoped manifest/surface
+# coverage, and deployment-agnostic hostname hygiene on every pull request and
+# push to main.
 
 name: Architecture (AEL)
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: write
 
 concurrency:
   group: architecture-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  AEL_VERSION: v0.2.0
-  AEL_SHA256_LINUX_AMD64: 297e39eb608b076fefc2034f05e9b40861d70a663608e2b874427d4cd12f6d29
+  AEL_VERSION: ortusnova-v0.3.0-rc.2.1
+  AEL_SHA256_LINUX_AMD64: 0a90e78e284d57091f59746550b3a8fd7ad47cf29f729f9fd766de5b4c4b9931
 
 jobs:
   ael:
@@ -32,12 +36,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install pinned ael binary
+      - name: Install pinned ortusnova/ael binary
         run: |
           set -euo pipefail
           archive="/tmp/ael-${AEL_VERSION}-linux-amd64.tar.gz"
           curl -fsSL \
-            "https://github.com/0xff-ai/ael/releases/download/${AEL_VERSION}/ael-x86_64-unknown-linux-gnu.tar.gz" \
+            "https://github.com/ortusnova/ael/releases/download/${AEL_VERSION}/ael-x86_64-unknown-linux-gnu.tar.gz" \
             -o "$archive"
           echo "${AEL_SHA256_LINUX_AMD64}  ${archive}" | sha256sum -c -
           mkdir -p "$HOME/.local/bin"
@@ -46,23 +50,68 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/ael" --version
 
-      - name: Run AEL architecture check and diff summary
+      - name: Run AEL architecture check, diff gate, vet, and diff coverage
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
             target="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
-            ael --no-daemon check --yes --strict --depth --base "$target"
-            if git cat-file -e "${target}:.ael/kcl.mod" 2>/dev/null; then
-              ael --no-daemon diff --base "$target" HEAD >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "Bootstrap PR: .ael/ introduced in this PR; ael diff activates on subsequent PRs." >> "$GITHUB_STEP_SUMMARY"
+            if [ -z "$target" ]; then
+              echo "ERROR: failed to resolve merge-base against origin/$GITHUB_BASE_REF" >&2
+              exit 1
             fi
+
+            ael_changes="$(git diff --name-only "${target}...HEAD" -- .ael/)"
+            if [ -z "$ael_changes" ]; then
+              echo "::notice::Routine PR (no .ael/ changes): enforcing strict spec/readonly gate."
+              ael --no-daemon check --strict --base "$target"
+            else
+              echo "::notice::Architecture PR (.ael/ modified): running --allow-spec-edit + breaking-diff gate."
+              ael --no-daemon check --allow-spec-edit --strict --base "$target"
+
+              if git cat-file -e "${target}:.ael/kcl.mod" 2>/dev/null; then
+                comment_file="/tmp/ael-diff-comment.md"
+                summary_file="/tmp/ael-diff-summary.md"
+                ael --no-daemon diff --base "$target" --pr-comment HEAD > "$comment_file" || true
+                ael --no-daemon diff --base "$target" HEAD > "$summary_file" || true
+
+                if [ -s "$comment_file" ]; then
+                  cat "$comment_file" >> "$GITHUB_STEP_SUMMARY"
+                  python3 .github/scripts/ael-pr-gate.py upsert-comment \
+                    --repo "$GITHUB_REPOSITORY" \
+                    --pr "$PR_NUMBER" \
+                    --body-file "$comment_file"
+                elif [ -s "$summary_file" ]; then
+                  cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+                  python3 .github/scripts/ael-pr-gate.py upsert-comment \
+                    --repo "$GITHUB_REPOSITORY" \
+                    --pr "$PR_NUMBER" \
+                    --body-file "$summary_file"
+                fi
+
+                if ! ael --no-daemon diff --base "$target" --fail-on-breaking HEAD; then
+                  echo "::warning::ael diff --fail-on-breaking detected breaking architecture changes; checking human-maintainer ael-breaking-approved label."
+                  python3 .github/scripts/ael-pr-gate.py verify-breaking-label \
+                    --repo "$GITHUB_REPOSITORY" \
+                    --pr "$PR_NUMBER" \
+                    --label ael-breaking-approved
+                fi
+              else
+                echo "Bootstrap PR: .ael/ introduced in this PR; ael diff activates on subsequent PRs." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+
+            ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
+            python3 .github/scripts/check-ael-diff-coverage.py --base "$target"
           else
-            ael --no-daemon check --strict --depth
+            ael --no-daemon check --strict
+            ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
           fi
 
       - name: Check deployment-agnostic personal hostname ratchet
