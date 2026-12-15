@@ -237,6 +237,145 @@ class RealRepoAelGatesTests(unittest.TestCase):
             self.assertIn("api/**", joined)
             self.assertIn("recursive `**`", joined)
 
+    def test_security_pack_taint_and_verifier_drift_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-b", "main")
+            git(root, "config", "user.email", "ci@example.com")
+            git(root, "config", "user.name", "CI Test")
+
+            (root / ".ael").mkdir(parents=True)
+            (root / ".ael" / "kcl.mod").write_text(
+                """[package]
+name = "sec_fixture"
+edition = "v0.13.3"
+version = "0.1.0"
+
+[dependencies]
+ael = { path = ".gen/ael" }
+packs = { path = ".gen/packs" }
+
+[ael]
+packs = ["security"]
+""",
+                encoding="utf-8",
+            )
+            base_spec = """import ael
+import ael.impl
+import ael.ref
+import packs.security as security
+
+ael.Interface("control_api") {
+    title = "Control API"
+    statement = "Untrusted HTTP ingress."
+    mechanism = "api"
+}
+security.Label(ref.interface("control_api")) { integrity = "untrusted" }
+
+ael.Invariant("rbac_auth") {
+    title = "RBAC Authoritative"
+    statement = "Requests must be authenticated before touching trusted ledger."
+    category = "security"
+    scope = [ref.component("api_http"), ref.component("api_store")]
+}
+impl.Bind(ref.invariant("rbac_auth")) {
+    verified_by = [impl.symbol("TestAuth")]
+}
+
+ael.Component("api_http") {
+    title = "HTTP Layer"
+    statement = "HTTP ingress and auth."
+    implements = [ref.interface("control_api")]
+    uses = [ael.Use(ref.component("api_store")) { purpose = "Persist records." }]
+}
+security.Label(ref.component("api_http")) { privilege = "internal" }
+impl.Bind(ref.component("api_http")) {
+    owns = [impl.glob("http/*.go")]
+}
+
+ael.Component("api_store") {
+    title = "Store"
+    statement = "Authoritative ledger."
+}
+security.Label(ref.component("api_store")) { privilege = "privileged" }
+impl.Bind(ref.component("api_store")) {
+    owns = [impl.glob("store/*.go")]
+}
+
+ael.State(ref.component("api_store"), "ledger") {
+    title = "Ledger"
+    statement = "Trusted approval ledger."
+    form = "store"
+    persistence = "replicated"
+    access = "owner_only"
+}
+security.Label(ref.component("api_store").state("ledger")) { integrity = "trusted" }
+
+ael.Operation(ref.component("api_store"), "write_ledger") {
+    title = "Write Ledger"
+    statement = "Writes approval record."
+    writes = [ref.component("api_store").state("ledger")]
+    preserves = [ref.invariant("rbac_auth")]
+}
+
+ael.Operation(ref.component("api_http"), "auth_ingress") {
+    title = "Auth Ingress"
+    statement = "Authenticates HTTP requests."
+    interface = ref.interface("control_api")
+    calls = [ref.component("api_store").operation("write_ledger")]
+    preserves = [ref.invariant("rbac_auth")]
+}
+impl.Bind(ref.component("api_http").operation("auth_ingress")) {
+    code = [impl.symbol("Auth", file="http/auth.go")]
+    verified_by = [impl.symbol("TestAuth")]
+}
+"""
+            sanitizer_block = """
+security.Label(ref.component("api_http").operation("auth_ingress")) {
+    sanitizes = [ref.invariant("rbac_auth")]
+}
+"""
+            (root / ".ael" / "system.k").write_text(base_spec + sanitizer_block, encoding="utf-8")
+            (root / "http").mkdir()
+            (root / "http" / "auth.go").write_text("package httpapi\n\nfunc Auth() error { return nil }\n", encoding="utf-8")
+            (root / "http" / "auth_test.go").write_text(
+                'package httpapi\n\nimport "testing"\n\nfunc TestAuth(t *testing.T) { if Auth() != nil { t.Fatal("fail") } }\n',
+                encoding="utf-8",
+            )
+            (root / "store").mkdir()
+            (root / "store" / "store.go").write_text("package store\n\nfunc Write() {}\n", encoding="utf-8")
+
+            subprocess.run([AEL_BIN, "--no-daemon", "pin"], cwd=str(root), check=True, capture_output=True, text=True)
+            git(root, "add", ".")
+            git(root, "commit", "-m", "initial")
+
+            # 1. Baseline passes cleanly.
+            ok = subprocess.run([AEL_BIN, "--no-daemon", "check", "--strict"], cwd=str(root), text=True, capture_output=True)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            # 2. Mutating a pinned verifier body without repinning fails closed with drift/verifier-modified.
+            (root / "http" / "auth_test.go").write_text(
+                'package httpapi\n\nimport "testing"\n\nfunc TestAuth(t *testing.T) { _ = t }\n',
+                encoding="utf-8",
+            )
+            drift = subprocess.run([AEL_BIN, "--no-daemon", "check", "--strict"], cwd=str(root), text=True, capture_output=True)
+            self.assertNotEqual(drift.returncode, 0)
+            self.assertIn("drift/verifier-modified", drift.stdout + drift.stderr)
+
+            # Restore verifier test.
+            git(root, "checkout", "--", "http/auth_test.go")
+
+            # 3. Removing the sanitizer label causes security/taint to fail closed.
+            (root / ".ael" / "system.k").write_text(base_spec, encoding="utf-8")
+            taint = subprocess.run(
+                [AEL_BIN, "--no-daemon", "check", "--allow-spec-edit", "--strict"],
+                cwd=str(root),
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(taint.returncode, 0)
+            self.assertIn("security/taint", taint.stdout + taint.stderr)
+
 
 class AelPrGateTests(unittest.TestCase):
     def test_verify_breaking_label_accepts_human_maintainer(self) -> None:

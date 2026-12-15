@@ -125,3 +125,37 @@ impl.Bind(ref.component("worker_runtime")) {
     ]
     code = [impl.symbol("Daemon::Declaration", file="worker-daemon/internal/daemon/daemon.go")]
 }
+
+# ============================================================================
+# Primary R3/R4 Worker Deliverable Boundary Operations
+# ============================================================================
+
+ael.Operation(ref.component("worker_deliverables"), "verify_gate") {
+    title = "Verify Engineering Deliverable Diff & WorkClass Gates"
+    statement = "Evaluates sandbox diff paths and WorkClass verification/ship gates fail-closed before shipping or escalating to human review."
+    calls = [
+        ref.component("workclass_policy").operation("evaluate_paths"),
+        ref.component("workclass_policy").operation("evaluate_gate"),
+    ]
+    preserves = [ref.invariant("workclass_fail_closed")]
+}
+
+impl.Bind(ref.component("worker_deliverables").operation("verify_gate")) {
+    code = [impl.symbol("Adapter::VerifyGate", file="worker-daemon/internal/deliverable/engineering/adapter.go")]
+    verified_by = [
+        impl.symbol("TestWorkClassProtectedPathsEscalateFailClosed"),
+        impl.symbol("TestWorkClassArchBoundaryRefusesUnsignedExecution"),
+    ]
+}
+
+ael.Operation(ref.component("worker_deliverables"), "ship_deliverable") {
+    title = "Ship Engineering Deliverable Under WorkClass Policy"
+    statement = "Opens or updates pull requests and executes ship actions strictly within WorkClass gate policies without bypassing protected_paths."
+    calls = [ref.component("workclass_policy").operation("evaluate_gate")]
+    preserves = [ref.invariant("workclass_fail_closed")]
+}
+
+impl.Bind(ref.component("worker_deliverables").operation("ship_deliverable")) {
+    code = [impl.symbol("Adapter::ShipDeliverable", file="worker-daemon/internal/deliverable/engineering/adapter.go")]
+    verified_by = [impl.symbol("TestWorkClassAutonomousFeatureAutoMergeHappyPath")]
+}
