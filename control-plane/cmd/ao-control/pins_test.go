@@ -85,6 +85,7 @@ func TestBaseImagesPinned(t *testing.T) {
 		"ao-acp.Dockerfile",
 		"worker-daemon.Dockerfile",
 		"org-context.Dockerfile",
+		"ao-sandbox.Dockerfile",
 	} {
 		if !seen[required] {
 			t.Errorf("expected required Dockerfile %s under control-plane/images/", required)
@@ -208,12 +209,35 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 		}
 	}
 
-	// 5. Verify every context-level COPY source path in all 4 Dockerfiles exists in repo root.
+	// 5. ao-sandbox.Dockerfile: non-root UID 1000, dev toolchain, zero SSH or cp-probe.
+	sandboxBody := stripComments(readDF("ao-sandbox.Dockerfile"))
+	for _, want := range []string{
+		"USER 1000:1000",
+		"WORKDIR /workspace",
+		"COPY --from=go /usr/local/go /usr/local/go",
+		"COPY --from=node /usr/local/bin/node /usr/local/bin/node",
+		"git",
+		"ripgrep",
+		"shellcheck",
+		"uv>=0.9",
+	} {
+		if !strings.Contains(sandboxBody, want) {
+			t.Errorf("ao-sandbox.Dockerfile missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"openssh-client", "cp-probe"} {
+		if strings.Contains(sandboxBody, forbidden) {
+			t.Errorf("ao-sandbox.Dockerfile must not contain %q", forbidden)
+		}
+	}
+
+	// 6. Verify every context-level COPY source path in all 5 Dockerfiles exists in repo root.
 	for _, name := range []string{
 		"ao-control.Dockerfile",
 		"ao-acp.Dockerfile",
 		"worker-daemon.Dockerfile",
 		"org-context.Dockerfile",
+		"ao-sandbox.Dockerfile",
 	} {
 		content := readDF(name)
 		for line := range strings.SplitSeq(content, "\n") {
