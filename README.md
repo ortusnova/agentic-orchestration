@@ -72,16 +72,18 @@ make -C control-plane images   # build the 4 lean production images with podman
 make -C control-plane live-test # run ao-control end-to-end integration tests
 ```
 
-Verification also enforces architecture guardrails and deployment-agnostic
-hygiene:
+Verification also enforces architecture guardrails (for `agentic-orchestration`'s own codebase; `ao` itself remains AEL-agnostic for target repositories) and deployment-agnostic hygiene:
 
 ```sh
-ael --no-daemon check --strict --depth
+make ael-check          # ael check --strict + ael vet --fail-on all + diff-coverage ratchet
+make ael-check-arch     # architect opt-in when editing .ael/ on a Stage 1 Architecture PR
+make ael-hooks          # install local AEL git pre-commit hook
 python3 .github/scripts/check-no-personal-hostnames.py
 ```
 
 Requirements: Go (see `go.work`), Node.js/npm (for `workbench/frontend`),
-`golangci-lint` and `shellcheck` (for `make lint`), `uv` (for optional
+`golangci-lint` and `shellcheck` (for `make lint`), the pinned `ortusnova/ael@ortusnova`
+CLI (`ael`, for `make ael-check` / `make lint`), `uv` (for optional
 `org-context`), and rootless `podman` (for `make -C control-plane images`).
 
 ## License
