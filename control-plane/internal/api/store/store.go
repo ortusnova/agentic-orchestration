@@ -329,7 +329,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 				return fmt.Errorf("execute migration %s statement %d: %w", mig.Name, idx+1, execErr)
 			}
 		}
-		insertQuery := s.rebind("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+		insertQuery := s.rebind("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING")
 		if _, execErr := tx.ExecContext(ctx, insertQuery, mig.Version, mig.Name, timeToEpoch(s.now())); execErr != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("record migration %s: %w", mig.Name, execErr)
