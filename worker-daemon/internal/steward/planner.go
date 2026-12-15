@@ -208,6 +208,7 @@ func (p *PlannerSteward) LoadContext(ctx context.Context, in PlannerInput) (Plan
 	if err != nil {
 		return PlannerSnapshot{}, fmt.Errorf("steward: list planning_store changes: %w", err)
 	}
+	changes = compactPlannerChanges(changes)
 
 	state, err := p.FactoryState.ReadFactoryState(ctx)
 	if err != nil {
@@ -779,6 +780,31 @@ func extractTaskSliceKey(taskText string) string {
 		return id
 	}
 	return taskText
+}
+
+// compactPlannerChanges strips archived changes and bulky markdown/file blobs
+// (proposal, design, raw Files map) from PlannerSnapshot.Changes so the
+// durable Hatchet step output stays well within Hatchet's gRPC message limit
+// even for large planning stores. PlanSlices and OpenSpecTaskDecomposer only
+// consume active changes and their tasks.md content.
+func compactPlannerChanges(changes []ChangeSnapshot) []ChangeSnapshot {
+	if len(changes) == 0 {
+		return nil
+	}
+	out := make([]ChangeSnapshot, 0, len(changes))
+	for _, ch := range changes {
+		if ch.Archived {
+			continue
+		}
+		out = append(out, ChangeSnapshot{
+			ID:            ch.ID,
+			Path:          ch.Path,
+			TasksMarkdown: ch.TasksMarkdown,
+			UpdatedAt:     ch.UpdatedAt,
+			SupersededBy:  ch.SupersededBy,
+		})
+	}
+	return out
 }
 
 func extractProtectedPathHints(text string) []string {

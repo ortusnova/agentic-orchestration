@@ -319,7 +319,10 @@ func safeReadRootText(root *os.Root, relPath string) (string, bool) {
 func readChangeSnapshotFromRoot(root *os.Root, changeID, relDir string, archived bool, archiveName string) PlanningChangeSnapshot {
 	proposal, _ := safeReadRootText(root, relDir+"/proposal.md")
 	design, _ := safeReadRootText(root, relDir+"/design.md")
-	tasksMD, _ := safeReadRootText(root, relDir+"/tasks.md")
+	var tasksMD string
+	if !archived {
+		tasksMD, _ = safeReadRootText(root, relDir+"/tasks.md")
+	}
 
 	var latest time.Time
 	for _, fname := range []string{"proposal.md", "design.md", "tasks.md"} {
@@ -336,6 +339,15 @@ func readChangeSnapshotFromRoot(root *os.Root, changeID, relDir string, archived
 			supersededBy = strings.TrimSpace(m[1])
 			break
 		}
+	}
+
+	// Archived changes only need metadata (ID, ArchiveName, UpdatedAt,
+	// SupersededBy) for duplicate-archive and triage checks; omitting their
+	// markdown bodies keeps /api/v1/planning-store/snapshot bounded as
+	// historical archives grow.
+	if archived {
+		proposal = ""
+		design = ""
 	}
 
 	return PlanningChangeSnapshot{

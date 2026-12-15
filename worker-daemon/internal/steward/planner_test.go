@@ -778,3 +778,107 @@ func TestPlannerStewardMissingGoalsYAMLDegradesCleanly(t *testing.T) {
 		t.Fatalf("expected zero spawns with empty goals, got %+v", report)
 	}
 }
+
+func TestPlannerStewardCompactsLargeStoreSnapshotWithinHatchetLimit(t *testing.T) {
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	bulkProposal := strings.Repeat("# Proposal section\nDetails about architecture and rollout.\n", 600) // ~35 KiB
+	bulkDesign := strings.Repeat("# Design section\nDetailed component diagrams and trade-offs.\n", 600) // ~36 KiB
+
+	changes := make([]ChangeSnapshot, 0, 120)
+	for i := range 60 {
+		id := fmt.Sprintf("active-change-%02d", i)
+		tasks := fmt.Sprintf("- [ ] %d.1 Implement slice for %s\n", i+1, id)
+		changes = append(changes, ChangeSnapshot{
+			ID:            id,
+			Path:          "openspec/changes/" + id,
+			Proposal:      bulkProposal,
+			Design:        bulkDesign,
+			TasksMarkdown: tasks,
+			UpdatedAt:     now,
+			Files: map[string][]byte{
+				"proposal.md": []byte(bulkProposal),
+				"design.md":   []byte(bulkDesign),
+				"tasks.md":    []byte(tasks),
+			},
+		})
+	}
+	for i := range 60 {
+		id := fmt.Sprintf("archived-change-%02d", i)
+		changes = append(changes, ChangeSnapshot{
+			ID:            id,
+			Path:          "openspec/changes/archive/2026-10-01-" + id,
+			Proposal:      bulkProposal,
+			Design:        bulkDesign,
+			TasksMarkdown: "- [x] 1.1 Done\n",
+			UpdatedAt:     now,
+			Archived:      true,
+			ArchiveName:   "2026-10-01-" + id,
+			Files: map[string][]byte{
+				"proposal.md": []byte(bulkProposal),
+				"design.md":   []byte(bulkDesign),
+			},
+		})
+	}
+
+	rawBytes, err := json.Marshal(changes)
+	if err != nil {
+		t.Fatalf("marshal raw changes: %v", err)
+	}
+	if len(rawBytes) <= 4<<20 {
+		t.Fatalf("test fixture must exceed 4 MiB uncompacted to exercise gRPC ceiling, got %d bytes", len(rawBytes))
+	}
+
+	goalsYAML := `
+schema_version: 1
+node: ortus-nova
+autonomy_defaults:
+  default_work_class: bugfix
+  max_spawns_per_tick: 2
+goals:
+  - id: g-large
+    priority: 1
+    status: active
+    default_work_class: bugfix
+    outcome: Plan cleanly on large planning stores
+    linked_changes: [active-change-00]
+`
+	planner := &PlannerSteward{
+		Config:       PlannerConfig{DeployEnv: "prod", Clock: func() time.Time { return now }, Logger: discardSlog()},
+		Store:        &fakePlanningStore{goals: goalsYAML, changes: changes},
+		FactoryState: fakeFactoryState{state: FactoryState{}},
+	}
+
+	snap, err := planner.LoadContext(context.Background(), PlannerInput{Trigger: "schedule"})
+	if err != nil {
+		t.Fatalf("LoadContext failed: %v", err)
+	}
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal PlannerSnapshot: %v", err)
+	}
+	if len(encoded) >= 512<<10 {
+		t.Fatalf("compacted PlannerSnapshot too large: %d bytes (want < 512 KiB)", len(encoded))
+	}
+	if len(snap.Changes) != 60 {
+		t.Fatalf("expected only 60 active changes in PlannerSnapshot, got %d", len(snap.Changes))
+	}
+	for _, ch := range snap.Changes {
+		if ch.Archived || ch.Proposal != "" || ch.Design != "" || len(ch.Files) != 0 {
+			t.Fatalf("uncompacted change leaked into PlannerSnapshot: id=%s archived=%v prop=%d design=%d files=%d",
+				ch.ID, ch.Archived, len(ch.Proposal), len(ch.Design), len(ch.Files))
+		}
+	}
+
+	// Verify round-tripped JSON snapshot still plans slices identically.
+	var roundTripped PlannerSnapshot
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatalf("unmarshal PlannerSnapshot: %v", err)
+	}
+	plan, err := planner.PlanSlices(context.Background(), roundTripped)
+	if err != nil {
+		t.Fatalf("PlanSlices failed: %v", err)
+	}
+	if len(plan.EligibleSpawns) != 1 || plan.EligibleSpawns[0].ChangeID != "active-change-00" {
+		t.Fatalf("expected 1 eligible spawn for active-change-00, got %+v", plan.EligibleSpawns)
+	}
+}
