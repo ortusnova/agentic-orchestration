@@ -475,11 +475,15 @@ impl.Bind(ref.component("workclass_policy")) {
 }
 
 impl.Bind(ref.component("org_context")) {
-    owns = [impl.glob("org-context/**")]
+    owns = [
+        impl.glob("org-context/**"),
+        impl.glob("control-plane/images/org-context.Dockerfile"),
+    ]
 }
 
 impl.Bind(ref.component("repo_tooling")) {
     owns = [
+        impl.glob("Makefile"),
         impl.glob("deploy/**"),
         impl.glob(".github/**"),
     ]

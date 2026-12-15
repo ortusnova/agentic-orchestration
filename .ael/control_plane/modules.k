@@ -415,6 +415,7 @@ impl.Bind(ref.component("story_dispatcher")) {
 impl.Bind(ref.component("web_ui")) {
     owns = [
         impl.glob("control-plane/internal/web_ui/**"),
+        impl.glob("workbench/Makefile"),
         impl.glob("workbench/frontend/**"),
     ]
 }
@@ -449,5 +450,10 @@ impl.Bind(ref.component("ao_cli")) {
 }
 
 impl.Bind(ref.component("ao_control_cli")) {
-    owns = [impl.glob("control-plane/cmd/ao-control/**")]
+    owns = [
+        impl.glob("control-plane/Makefile"),
+        impl.glob("control-plane/pin-images.sh"),
+        impl.glob("control-plane/images/ao-*.Dockerfile"),
+        impl.glob("control-plane/cmd/ao-control/**"),
+    ]
 }

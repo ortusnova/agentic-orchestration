@@ -9,3 +9,14 @@ packs = { path = ".gen/packs" }
 
 [ael]
 ignore = ["workbench/frontend/vite.config.ts"]
+track_assets = [
+    "**/*.sql",
+    "**/*.svelte",
+    "**/*.sh",
+    "**/Dockerfile",
+    "**/*.Dockerfile",
+    "**/Makefile",
+    "deploy/**",
+    "control-plane/images/**",
+    "pkg/workclass/presets/*.json",
+]
