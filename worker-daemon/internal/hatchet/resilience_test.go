@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -231,6 +232,51 @@ func TestPressureYieldPropagatesToHatchet(t *testing.T) {
 	}
 	if payload.Kind != string(ErrorKindPressureYield) || payload.Reason != DeferralPSIMem || payload.ResumeSnapshotRef != ref {
 		t.Fatalf("the failure carries the typed yield and its resume reference: %+v", payload)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("clean shutdown: %v", err)
+	}
+}
+
+// TestWorkerFailsFastWhenStepOutputExceedsMaxMessageSize proves that when a
+// step returns a payload larger than the gRPC 4 MiB send limit, the worker does
+// not retry the oversized send or silently abandon the step until Hatchet's
+// step timeout; it immediately reports a non-retryable STEP_EVENT_TYPE_FAILED
+// explaining the rejected payload size.
+func TestWorkerFailsFastWhenStepOutputExceedsMaxMessageSize(t *testing.T) {
+	f, e := newFixtures(t, "worker-gpu-1-prod")
+	e.deployEn = "prod"
+	cfg := f.config(e)
+	backoffShort(t)
+	oversized := Step{
+		Name: Action(EngKind, "oversized_step"), Deliverable: EngKind, Step: "oversized_step",
+		Run: func(context.Context, StepInput) (any, error) {
+			return map[string]string{"blob": strings.Repeat("a", 5<<20)}, nil
+		},
+	}
+	w, err := NewWorker(Options{
+		Config: cfg, Registry: mustRegistry(t, oversized), Probe: staticProbe{snap},
+		Log: discardLogger(), TLS: f.tlsConfig(t), DialOptions: dialFor(t, f),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := runWorker(t, w)
+	waitFor(t, "the worker to register", func() bool { return w.WorkerID() != "" })
+	started := time.Now()
+	e.step(assignedStep(oversized.Name, envelope(t, "prod")))
+	waitFor(t, "fast failure for oversized step output", func() bool {
+		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 1
+	})
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("oversized output took %v to fail fast; should not retry ResourceExhausted max-size errors", elapsed)
+	}
+	ev := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)[0]
+	if !ev.GetShouldNotRetry() {
+		t.Fatalf("oversized step output must fail with ShouldNotRetry=true: %+v", ev)
+	}
+	if !strings.Contains(ev.GetEventPayload(), "ResourceExhausted") || !strings.Contains(ev.GetEventPayload(), "bytes") {
+		t.Fatalf("expected failure payload to include gRPC code and byte count, got: %s", ev.GetEventPayload())
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("clean shutdown: %v", err)
