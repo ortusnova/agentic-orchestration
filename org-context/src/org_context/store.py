@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import math
 import os
@@ -41,6 +43,27 @@ from .models import (
 
 ENV_DATABASE_URL = "ORG_CONTEXT_DATABASE_URL"
 ENV_SQLITE_PATH = "ORG_CONTEXT_SQLITE_PATH"
+
+
+def _is_pg_disconnect(exc: BaseException) -> bool:
+    return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+
+
+def _retry_pg_disconnect[T](fn: Callable[..., T]) -> Callable[..., T]:
+    @functools.wraps(fn)
+    def wrapper(self: PostgresContextStore, *args: Any, **kwargs: Any) -> T:
+        for attempt in (0, 1):
+            try:
+                return fn(self, *args, **kwargs)
+            except Exception as exc:
+                if attempt == 0 and _is_pg_disconnect(exc) and not self._closed:
+                    with self._lock:
+                        self._reset_conn_quietly()
+                    continue
+                raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    return wrapper
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 
@@ -469,6 +492,7 @@ class PostgresContextStore:
         self._embedding_dimension = embedding_dimension
         self._connect_fn = connect_fn or psycopg.connect
         self._lock = threading.RLock()
+        self._closed = False
         self._conn = self._connect_fn(database_url)
         if auto_migrate:
             self.migrate()
@@ -485,20 +509,46 @@ class PostgresContextStore:
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            self._closed = True
+            self._reset_conn_quietly()
+
+    def _reset_conn_quietly(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
 
     def _require_conn(self) -> Any:
-        if self._conn is None:
+        if self._closed:
             raise RuntimeError("PostgresContextStore connection is closed")
-        return self._conn
+        conn = self._conn
+        if (
+            conn is None
+            or bool(getattr(conn, "closed", False))
+            or bool(getattr(conn, "broken", False))
+        ):
+            self._reset_conn_quietly()
+            conn = self._connect_fn(self._database_url)
+            self._conn = conn
+        return conn
 
     def _rollback_quietly(self, conn: Any) -> None:
+        if bool(getattr(conn, "closed", False)) or bool(getattr(conn, "broken", False)):
+            if conn is self._conn:
+                self._reset_conn_quietly()
+            return
         rollback = getattr(conn, "rollback", None)
         if callable(rollback):
-            rollback()
+            try:
+                rollback()
+            except Exception:
+                if conn is self._conn:
+                    self._reset_conn_quietly()
 
+    @_retry_pg_disconnect
     def migrate(self) -> list[str]:
         """Apply all pending versioned SQL migrations idempotently."""
         migrations = discover_migrations(embedding_dimension=self._embedding_dimension)
@@ -546,6 +596,7 @@ class PostgresContextStore:
                 raise
         return applied_now
 
+    @_retry_pg_disconnect
     def applied_migrations(self) -> list[str]:
         with self._lock:
             conn = self._require_conn()
@@ -559,6 +610,7 @@ class PostgresContextStore:
                 self._rollback_quietly(conn)
                 raise
 
+    @_retry_pg_disconnect
     def upsert_source(self, source: ContextSource) -> ContextSource:
         acl_scope = validate_acl_scope(source.acl_scope)
         namespace = validate_namespace(source.namespace)
@@ -621,6 +673,7 @@ class PostgresContextStore:
                 raise
         return _row_to_source(row)
 
+    @_retry_pg_disconnect
     def get_source(self, source_id: str, *, acl: CallerACL) -> ContextSource | None:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
@@ -651,6 +704,7 @@ class PostgresContextStore:
         _assert_source_acl(src, caller_acl)
         return src
 
+    @_retry_pg_disconnect
     def list_sources(
         self,
         *,
@@ -684,6 +738,7 @@ class PostgresContextStore:
             _assert_source_acl(src, caller_acl)
         return sources
 
+    @_retry_pg_disconnect
     def upsert_document(self, document: ContextDocument) -> ContextDocument:
         acl_scope = validate_acl_scope(document.acl_scope)
         namespace = validate_namespace(document.namespace)
@@ -751,6 +806,7 @@ class PostgresContextStore:
                 raise
         return _row_to_document(row)
 
+    @_retry_pg_disconnect
     def get_document(self, document_id: str, *, acl: CallerACL) -> ContextDocument | None:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
@@ -782,6 +838,7 @@ class PostgresContextStore:
         _assert_document_acl(doc, caller_acl)
         return doc
 
+    @_retry_pg_disconnect
     def get_document_by_external_id(
         self,
         source_id: str,
@@ -819,6 +876,7 @@ class PostgresContextStore:
         _assert_document_acl(doc, caller_acl)
         return doc
 
+    @_retry_pg_disconnect
     def list_documents(
         self,
         *,
@@ -858,6 +916,7 @@ class PostgresContextStore:
             _assert_document_acl(doc, caller_acl)
         return docs
 
+    @_retry_pg_disconnect
     def delete_document(self, document_id: str, *, acl: CallerACL) -> bool:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
@@ -883,6 +942,7 @@ class PostgresContextStore:
                 raise
         return deleted
 
+    @_retry_pg_disconnect
     def sync_space_acl(
         self,
         *,
@@ -969,6 +1029,7 @@ class PostgresContextStore:
                 raise
         return int(updated_docs)
 
+    @_retry_pg_disconnect
     def upsert_chunks(
         self,
         document_id: str,
@@ -1111,6 +1172,7 @@ class PostgresContextStore:
                 raise
         return persisted
 
+    @_retry_pg_disconnect
     def get_chunk(self, chunk_id: str, *, acl: CallerACL) -> ContextChunk | None:
         caller_acl = require_caller_acl(acl)
         if caller_acl.is_empty:
@@ -1146,6 +1208,7 @@ class PostgresContextStore:
         _assert_chunk_acl(chunk, caller_acl)
         return chunk
 
+    @_retry_pg_disconnect
     def list_chunks(
         self,
         document_id: str,
@@ -1192,6 +1255,7 @@ class PostgresContextStore:
             chunks.append(chunk)
         return chunks
 
+    @_retry_pg_disconnect
     def vector_search(
         self,
         query_embedding: Sequence[float],
@@ -1253,6 +1317,7 @@ class PostgresContextStore:
             results.append(RankedChunk(chunk=chunk, score=score, rank=idx))
         return results
 
+    @_retry_pg_disconnect
     def fts_search(
         self,
         query_text: str,
