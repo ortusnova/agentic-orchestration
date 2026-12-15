@@ -26,6 +26,7 @@ func TestLoadPresets(t *testing.T) {
 
 	wantIDs := []string{
 		"arch-boundary",
+		"arch-proposal",
 		"autonomous-feature",
 		"ops-repair",
 		"ops-triage",
@@ -116,8 +117,8 @@ func TestPresetsAndDefaultsContainZeroDeploymentHardcoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir presets: %v", err)
 	}
-	if len(entries) != 9 {
-		t.Fatalf("embedded presets count = %d, want 9", len(entries))
+	if len(entries) != 10 {
+		t.Fatalf("embedded presets count = %d, want 10", len(entries))
 	}
 	for _, e := range entries {
 		raw, err := fs.ReadFile(PresetsFS(), "presets/"+e.Name())
@@ -183,8 +184,8 @@ func TestHardBlockedSecurityComponentsAndGoalWorkClasses(t *testing.T) {
 		t.Error("IsValidGoalWorkClass accepted unknown class")
 	}
 	auto := DefaultAutonomousGoalWorkClasses()
-	if slices.Contains(auto, PresetArchBoundary) || slices.Contains(auto, WorkClassProdMutation) {
-		t.Errorf("DefaultAutonomousGoalWorkClasses must never include arch-boundary or prod-mutation: %v", auto)
+	if slices.Contains(auto, PresetArchBoundary) || slices.Contains(auto, PresetArchProposal) || slices.Contains(auto, WorkClassProdMutation) {
+		t.Errorf("DefaultAutonomousGoalWorkClasses must never include arch-boundary, arch-proposal, or prod-mutation: %v", auto)
 	}
 }
 

@@ -27,6 +27,7 @@ func PresetsFS() fs.FS {
 func BuiltinPresetIDs() []string {
 	return []string{
 		PresetArchBoundary,
+		PresetArchProposal,
 		PresetAutonomousFeature,
 		PresetOpsRepair,
 		PresetOpsTriage,

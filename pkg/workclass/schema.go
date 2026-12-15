@@ -18,6 +18,7 @@ import (
 // Preset IDs for the embedded generic upstream WorkClass catalog.
 const (
 	PresetArchBoundary         = "arch-boundary"
+	PresetArchProposal         = "arch-proposal"
 	PresetAutonomousFeature    = "autonomous-feature"
 	PresetOpsTriage            = "ops-triage"
 	PresetOpsRepair            = "ops-repair"
@@ -79,13 +80,14 @@ func IsValidGoalWorkClass(id string) bool {
 }
 
 // DefaultAutonomousGoalWorkClasses returns every valid goal WorkClass except
-// arch-boundary (and never prod-mutation), eligible for autonomous spawning
-// when autonomy_defaults.allowed_work_classes is not explicitly restricted.
+// arch-boundary, arch-proposal (and never prod-mutation), eligible for
+// autonomous spawning when autonomy_defaults.allowed_work_classes is not
+// explicitly restricted.
 func DefaultAutonomousGoalWorkClasses() []string {
 	all := KnownGoalWorkClasses()
 	out := make([]string, 0, len(all))
 	for _, id := range all {
-		if id == PresetArchBoundary || id == WorkClassProdMutation {
+		if id == PresetArchBoundary || id == PresetArchProposal || id == WorkClassProdMutation {
 			continue
 		}
 		out = append(out, id)
@@ -170,6 +172,7 @@ var mandatorySecurityBoundaryPaths = []string{
 	"pkg/openspec/**",
 	".ael/**",
 	".ael/ael.lock",
+	".ael/ael.pins",
 	"workclasses.*",
 	"**/workclasses.*",
 	"**/workclass*.json",
@@ -250,6 +253,174 @@ var hardBlockedSecurityComponents = []string{
 	"networkpolicy",
 	"network-policy",
 	"workclass",
+}
+
+// nonProposableSecurityPaths lists core security-root globs that MUST NEVER be
+// opted into scope.proposal_paths by any overlay or WorkClass. They cover CI
+// workflows/scripts, WorkClass policy definitions, signing keys/roots,
+// credential vaults/egress, auth/RBAC, and production Flux/metal pins.
+var nonProposableSecurityPaths = []string{
+	// CI workflows, CODEOWNERS, and enforcement scripts
+	".github/workflows/**",
+	".github/CODEOWNERS",
+	".github/scripts/**",
+	".forgejo/workflows/**",
+	// WorkClass policy definitions
+	"pkg/workclass/**",
+	"workclasses.*",
+	"**/workclasses.*",
+	"**/workclass*.json",
+	"**/workclass*.yaml",
+	"**/workclass*.yml",
+	"control-plane/internal/workclass/**",
+	// Signing / PKI / keys / trust roots
+	"**/signing/**",
+	"signing/**",
+	"**/*signing*",
+	"**/allowed_signers",
+	"allowed_signers",
+	"**/keys.yaml",
+	"keys.yaml",
+	"**/keys.yml",
+	"keys.yml",
+	"**/*cosign*",
+	"control-plane/internal/pki/**",
+	"openspec/decisions/**",
+	"decisions/**/decision.json",
+	// Credential vaults, egress gate, and control-plane security core
+	"**/nono/**",
+	"control-plane/nono/**",
+	"**/nono-*",
+	"**/run-nono*",
+	"control-plane/internal/egress/**",
+	"control-plane/cmd/ao-control/**",
+	"control-plane/cmd/cp-egress/**",
+	"control-plane/egress/**",
+	"**/ao-control/**",
+	"**/cp-egress/**",
+	".sandbox/egress.yaml",
+	".sandbox/egress.yml",
+	".sandbox/forge.yaml",
+	".sandbox/forge.yml",
+	// Auth / RBAC / identity
+	"**/auth/**",
+	"auth/**",
+	"**/rbac/**",
+	"rbac/**",
+	"**/pomerium/**",
+	"**/oidc/**",
+	"**/oauth/**",
+	"**/jwt/**",
+	"control-plane/internal/auth/**",
+	"control-plane/internal/api/http/**",
+	"control-plane/internal/tokens/**",
+	"control-plane/internal/filespolicy/**",
+	// Prod Flux / metal pins
+	"flux/prod/**",
+	"**/flux-system/**",
+	"cluster/prod/**",
+	"clusters/prod/**",
+	"deploy/environments/metal.yml",
+	"deploy/environments/metal.yaml",
+	"**/environments/metal.yml",
+	"**/environments/metal.yaml",
+}
+
+// nonProposableSentinelPaths are concrete representative paths across every
+// non-proposable security root so overly broad proposal_paths wildcards (such
+// as "**", "*", ".github/**", "control-plane/**", "pkg/**", "**/*.yml") are
+// caught and rejected fail-closed at config load time.
+var nonProposableSentinelPaths = []string{
+	".github/workflows/ci.yml",
+	".github/CODEOWNERS",
+	".github/scripts/gate.py",
+	".forgejo/workflows/ci.yml",
+	"pkg/workclass/schema.go",
+	"workclasses.json",
+	"config/workclasses.json",
+	"config/workclass-override.yaml",
+	"config/workclass-override.yml",
+	"control-plane/internal/workclass/policy.go",
+	"signing/root.pub",
+	"ops/signing/key.pem",
+	"allowed_signers",
+	"ops/allowed_signers",
+	"keys.yaml",
+	"ops/keys.yaml",
+	"keys.yml",
+	"release/cosign.pub",
+	"control-plane/internal/pki/ca.go",
+	"openspec/decisions/d1.yaml",
+	"decisions/a/decision.json",
+	"control-plane/nono/config.json",
+	"deploy/nono/profile.json",
+	"deploy/nono-config.json",
+	"deploy/run-nono.sh",
+	"control-plane/internal/egress/egress.go",
+	"control-plane/cmd/ao-control/main.go",
+	"control-plane/cmd/cp-egress/main.go",
+	"control-plane/egress/policy.json",
+	".sandbox/egress.yaml",
+	".sandbox/egress.yml",
+	".sandbox/forge.yaml",
+	".sandbox/forge.yml",
+	"auth/middleware.go",
+	"internal/auth/oidc.go",
+	"rbac/roles.go",
+	"internal/rbac/roles.go",
+	"deploy/pomerium/config.yaml",
+	"internal/oidc/client.go",
+	"internal/oauth/token.go",
+	"internal/jwt/verify.go",
+	"control-plane/internal/auth/auth.go",
+	"control-plane/internal/api/http/auth.go",
+	"control-plane/internal/tokens/tokens.go",
+	"control-plane/internal/filespolicy/policy.go",
+	"flux/prod/kustomization.yaml",
+	"clusters/prod/flux-system/gotk-sync.yaml",
+	"cluster/prod/apps.yaml",
+	"deploy/environments/metal.yml",
+	"deploy/environments/metal.yaml",
+	"ops/environments/metal.yml",
+	"ops/environments/metal.yaml",
+}
+
+// NonProposableSecurityPaths returns a copy of the core security-root globs
+// that scope.proposal_paths may never match or overlap.
+func NonProposableSecurityPaths() []string {
+	return slices.Clone(nonProposableSecurityPaths)
+}
+
+// proposalGlobOverlapsSecurityRoot reports whether pat matches or overlaps any
+// non-proposable core security root (including broad wildcards like "**",
+// ".github/**", "control-plane/**", or narrow sub-paths inside security roots).
+func proposalGlobOverlapsSecurityRoot(pat string) (string, bool) {
+	for _, sentinel := range nonProposableSentinelPaths {
+		if matchCanonicalGlob(pat, sentinel) {
+			return fmt.Sprintf("overlaps non-proposable security root %q", sentinel), true
+		}
+	}
+	// Reverse check: test concrete probe paths synthesized from pat itself
+	// against every nonProposableSecurityPaths pattern to catch narrow
+	// sub-patterns (e.g. ".github/workflows/custom.yml" or "auth/sub/*.go").
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(pat, "/**"), "/*")
+	trimmed = strings.ReplaceAll(trimmed, "**", "sub")
+	trimmed = strings.ReplaceAll(trimmed, "*", "probe")
+	trimmed = strings.ReplaceAll(trimmed, "?", "x")
+	probes := []string{trimmed}
+	if trimmed != "" && !strings.HasSuffix(trimmed, "/") {
+		probes = append(probes, trimmed+"/probe.txt")
+	}
+	for _, rawProbe := range probes {
+		canon, err := CanonicalizePath(rawProbe)
+		if err != nil {
+			continue
+		}
+		if secPat, matched := firstMatchingProtectedPath(nonProposableSecurityPaths, canon); matched {
+			return fmt.Sprintf("matches non-proposable security root pattern %q", secPat), true
+		}
+	}
+	return "", false
 }
 
 // MandatorySecurityBoundaryPaths returns a copy of the hard-blocked security
@@ -469,6 +640,11 @@ func (v VerificationBar) HasRequirements() bool {
 type Scope struct {
 	Repos          []string `json:"repos,omitempty"`
 	ProtectedPaths []string `json:"protected_paths,omitempty"`
+	// ProposalPaths optionally opts specific boundary-specification globs into
+	// non-auto-mergeable Stage 1 human-review PRs (e.g. architecture specs,
+	// protobuf/OpenAPI schemas, ADRs). Overlays may never include or overlap
+	// any non-proposable core security root.
+	ProposalPaths []string `json:"proposal_paths,omitempty"`
 }
 
 // Duration wraps time.Duration for clean Go duration JSON encoding (e.g. "30m", "2h").
@@ -569,6 +745,7 @@ func (w WorkClass) Clone() WorkClass {
 	w.VerificationBar.RequiredChecks = slices.Clone(w.VerificationBar.RequiredChecks)
 	w.Scope.Repos = slices.Clone(w.Scope.Repos)
 	w.Scope.ProtectedPaths = slices.Clone(w.Scope.ProtectedPaths)
+	w.Scope.ProposalPaths = slices.Clone(w.Scope.ProposalPaths)
 	return w
 }
 
@@ -794,6 +971,12 @@ func (w WorkClass) validateCore(requireAdapter bool) error {
 				w.ID, w.Gates.Ship)
 		}
 	}
+	if w.ID == PresetArchProposal || len(w.Scope.ProposalPaths) > 0 {
+		if w.Gates.Ship.IsAutoMerge() {
+			return fmt.Errorf("workclass %q: hard invariant violation: ship gate %q forbids auto-merge when %s or scope.proposal_paths is configured",
+				w.ID, w.Gates.Ship, PresetArchProposal)
+		}
+	}
 	if err := validateVerificationBar(w.ID, w.VerificationBar); err != nil {
 		return err
 	}
@@ -840,6 +1023,14 @@ func validateScope(id string, sc Scope) error {
 	for _, pat := range sc.ProtectedPaths {
 		if err := ValidateGlob(pat); err != nil {
 			return fmt.Errorf("workclass %q: invalid protected_paths glob %q: %w", id, pat, err)
+		}
+	}
+	for _, pat := range sc.ProposalPaths {
+		if err := ValidateGlob(pat); err != nil {
+			return fmt.Errorf("workclass %q: invalid proposal_paths glob %q: %w", id, pat, err)
+		}
+		if reason, overlaps := proposalGlobOverlapsSecurityRoot(pat); overlaps {
+			return fmt.Errorf("workclass %q: hard invariant violation: proposal_paths glob %q %s", id, pat, reason)
 		}
 	}
 	return nil

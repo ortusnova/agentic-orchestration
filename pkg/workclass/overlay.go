@@ -68,6 +68,7 @@ type verificationBarPatch struct {
 type scopePatch struct {
 	Repos                *[]string `json:"repos,omitempty"`
 	ProtectedPaths       *[]string `json:"protected_paths,omitempty"`
+	ProposalPaths        *[]string `json:"proposal_paths,omitempty"`
 	AddProtectedPaths    []string  `json:"add_protected_paths,omitempty"`
 	RemoveProtectedPaths []string  `json:"remove_protected_paths,omitempty"`
 }
@@ -322,6 +323,14 @@ func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
 	if p.Scope != nil {
 		if p.Scope.Repos != nil {
 			wc.Scope.Repos = slices.Clone(*p.Scope.Repos)
+		}
+		if p.Scope.ProposalPaths != nil {
+			for _, pat := range *p.Scope.ProposalPaths {
+				if err := ValidateGlob(pat); err != nil {
+					return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: invalid proposal_paths glob %q: %w", wc.ID, pat, err)
+				}
+			}
+			wc.Scope.ProposalPaths = slices.Clone(*p.Scope.ProposalPaths)
 		}
 		for _, rem := range p.Scope.RemoveProtectedPaths {
 			if err := ValidateGlob(rem); err != nil {

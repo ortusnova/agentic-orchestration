@@ -355,6 +355,17 @@ func checkShipGate(wc WorkClass, req GateRequest) Decision {
 			Escalation:  wc.Escalation.OnPolicyDenial,
 		}
 	}
+	if (wc.ID == PresetArchProposal || len(wc.Scope.ProposalPaths) > 0) && req.ShipAction.IsAutoMerge() {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonGateDenied,
+			Message:     fmt.Sprintf("workclass %q: ship action %q is forbidden for proposal workclasses", wc.ID, req.ShipAction),
+			GatePolicy:  policy,
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
 	if req.TouchesProtectedPaths && !req.ArchBoundarySignedApproval {
 		return Decision{
 			Allowed:     false,
@@ -594,6 +605,27 @@ func evaluatePaths(wc WorkClass, req PathCheckRequest) Decision {
 			if req.ArchBoundarySignedApproval {
 				continue
 			}
+			// Defense-in-depth: core non-proposable security roots are ALWAYS
+			// blocked without arch-boundary signed approval, even when
+			// scope.proposal_paths is configured.
+			if secPat, secMatched := firstMatchingProtectedPath(nonProposableSecurityPaths, canon); secMatched {
+				violations = append(violations, PathViolation{
+					RawPath:       raw,
+					CanonicalPath: canon,
+					Pattern:       secPat,
+					Reason:        ReasonProtectedPath,
+					Message:       fmt.Sprintf("path %q matches non-proposable security root %q without %s signed approval", canon, secPat, PresetArchBoundary),
+				})
+				continue
+			}
+			// For valid non-auto-mergeable proposal workclasses, paths matching
+			// scope.proposal_paths are permitted for human-reviewed PRs even if
+			// those patterns also appear in protected_paths.
+			if len(wc.Scope.ProposalPaths) > 0 && !wc.Gates.Ship.IsAutoMerge() {
+				if _, propMatched := firstMatchingProtectedPath(wc.Scope.ProposalPaths, canon); propMatched {
+					continue
+				}
+			}
 			if pat, matched := firstMatchingProtectedPath(patterns, canon); matched {
 				violations = append(violations, PathViolation{
 					RawPath:       raw,
@@ -621,6 +653,38 @@ func evaluatePaths(wc WorkClass, req PathCheckRequest) Decision {
 		Allowed:     true,
 		WorkClassID: wc.ID,
 	}
+}
+
+// MatchProposalPaths returns the sorted, deduplicated canonical diff paths from
+// entries that match wc.Scope.ProposalPaths (excluding any non-proposable
+// security roots). Returns nil when wc has no proposal_paths configured.
+func MatchProposalPaths(wc WorkClass, entries []DiffEntry) []string {
+	if len(wc.Scope.ProposalPaths) == 0 || wc.Gates.Ship.IsAutoMerge() {
+		return nil
+	}
+	var matched []string
+	for _, entry := range entries {
+		rawPaths, err := extractDiffPaths(entry)
+		if err != nil {
+			continue
+		}
+		for _, raw := range rawPaths {
+			canon, err := CanonicalizePath(raw)
+			if err != nil {
+				continue
+			}
+			if _, sec := firstMatchingProtectedPath(nonProposableSecurityPaths, canon); sec {
+				continue
+			}
+			if _, ok := firstMatchingProtectedPath(wc.Scope.ProposalPaths, canon); ok {
+				matched = append(matched, canon)
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	return uniqueSortedStrings(matched)
 }
 
 func firstNonEmptyPath(values ...string) string {
