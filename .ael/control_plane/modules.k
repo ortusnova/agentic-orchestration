@@ -2,6 +2,7 @@ import ael
 import ael.ref
 import ael.impl
 import ext
+import packs.security as security
 
 # ============================================================================
 # Control-Plane Internal Modules (Mapped to Current control-plane/ Packages)
@@ -377,75 +378,86 @@ ext.Module("ao_control_cli") {
 # ============================================================================
 
 impl.Bind(ref.component("billing")) {
-    owns = [impl.glob("control-plane/internal/billing/**")]
+    owns = [impl.glob("control-plane/internal/billing/*.go")]
 }
 
 impl.Bind(ref.component("api_domain")) {
-    owns = [impl.glob("control-plane/internal/api/domain/**")]
+    owns = [impl.glob("control-plane/internal/api/domain/*.go")]
 }
 
 impl.Bind(ref.component("api_store")) {
-    owns = [impl.glob("control-plane/internal/api/store/**")]
+    owns = [
+        impl.glob("control-plane/internal/api/store/*.go"),
+        impl.glob("control-plane/internal/api/store/migrations/postgres/*.sql"),
+        impl.glob("control-plane/internal/api/store/migrations/sqlite/*.sql"),
+    ]
 }
 
 impl.Bind(ref.component("api_http")) {
-    owns = [impl.glob("control-plane/internal/api/http/**")]
+    owns = [impl.glob("control-plane/internal/api/http/*.go")]
 }
 
 impl.Bind(ref.component("attempt_tokens")) {
-    owns = [impl.glob("control-plane/internal/tokens/**")]
+    owns = [impl.glob("control-plane/internal/tokens/*.go")]
 }
 
 impl.Bind(ref.component("bundle_store")) {
-    owns = [impl.glob("control-plane/internal/bundles/**")]
+    owns = [impl.glob("control-plane/internal/bundles/*.go")]
 }
 
 impl.Bind(ref.component("ci_rehearsal")) {
-    owns = [impl.glob("control-plane/internal/cirehearsal/**")]
+    owns = [impl.glob("control-plane/internal/cirehearsal/*.go")]
 }
 
 impl.Bind(ref.component("files_policy")) {
-    owns = [impl.glob("control-plane/internal/filespolicy/**")]
+    owns = [impl.glob("control-plane/internal/filespolicy/*.go")]
 }
 
 impl.Bind(ref.component("story_dispatcher")) {
-    owns = [impl.glob("control-plane/internal/dispatcher/**")]
+    owns = [impl.glob("control-plane/internal/dispatcher/*.go")]
 }
 
 impl.Bind(ref.component("web_ui")) {
     owns = [
-        impl.glob("control-plane/internal/web_ui/**"),
+        impl.glob("control-plane/internal/web_ui/*.go"),
         impl.glob("workbench/Makefile"),
-        impl.glob("workbench/frontend/**"),
+        impl.glob("workbench/frontend/*.js"),
+        impl.glob("workbench/frontend/*.ts"),
+        impl.glob("workbench/frontend/src/*.ts"),
+        impl.glob("workbench/frontend/src/*.svelte"),
+        impl.glob("workbench/frontend/src/components/*.svelte"),
+        impl.glob("workbench/frontend/src/lib/*.ts"),
+        impl.glob("workbench/frontend/tests/*.ts"),
+        impl.glob("workbench/frontend/tests/*.svelte"),
     ]
 }
 
 impl.Bind(ref.component("cp_egress")) {
     owns = [
-        impl.glob("control-plane/internal/egress/**"),
+        impl.glob("control-plane/internal/egress/*.go"),
     ]
 }
 
 impl.Bind(ref.component("acp_gateway")) {
     owns = [
-        impl.glob("control-plane/internal/acpgateway/**"),
-        impl.glob("control-plane/internal/acpclient/**"),
+        impl.glob("control-plane/internal/acpgateway/*.go"),
+        impl.glob("control-plane/internal/acpclient/*.go"),
     ]
     code = [impl.symbol("Gateway::ServeHTTP", file="control-plane/internal/acpgateway/gateway.go")]
 }
 
 impl.Bind(ref.component("workstream_dispatch")) {
-    owns = [impl.glob("control-plane/internal/workstream/**")]
+    owns = [impl.glob("control-plane/internal/workstream/*.go")]
 }
 
 impl.Bind(ref.component("romcp")) {
-    owns = [impl.glob("control-plane/internal/romcp/**")]
+    owns = [impl.glob("control-plane/internal/romcp/*.go")]
 }
 
 impl.Bind(ref.component("ao_cli")) {
     owns = [
-        impl.glob("control-plane/cmd/ao/**"),
-        impl.glob("control-plane/internal/aocli/**"),
+        impl.glob("control-plane/cmd/ao/*.go"),
+        impl.glob("control-plane/internal/aocli/*.go"),
     ]
 }
 
@@ -454,6 +466,157 @@ impl.Bind(ref.component("ao_control_cli")) {
         impl.glob("control-plane/Makefile"),
         impl.glob("control-plane/pin-images.sh"),
         impl.glob("control-plane/images/ao-*.Dockerfile"),
-        impl.glob("control-plane/cmd/ao-control/**"),
+        impl.glob("control-plane/cmd/ao-control/*.go"),
+    ]
+}
+
+# ============================================================================
+# Security Pack Trust Boundaries & Primary R3/R4 Control-Plane Operations
+# ============================================================================
+
+security.Label(ref.component("api_store")) { privilege = "privileged" }
+security.Label(ref.component("attempt_tokens")) { privilege = "privileged" }
+security.Label(ref.component("cp_egress")) { privilege = "privileged" }
+security.Label(ref.component("api_http")) { privilege = "internal" }
+security.Label(ref.component("api_domain")) { privilege = "internal" }
+security.Label(ref.component("files_policy")) { privilege = "internal" }
+security.Label(ref.component("story_dispatcher")) { privilege = "internal" }
+security.Label(ref.component("acp_gateway")) { privilege = "internal" }
+
+ael.Operation(ref.component("api_store"), "persist_approval_decision") {
+    title = "Persist RBAC Approval & Audit Record"
+    statement = "Atomically updates story/HITL approval state and appends an immutable RBAC approval_audit record in CNPG PostgreSQL."
+    writes = [ref.component("ao_control").state("work_and_approval_ledger")]
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+ael.Operation(ref.component("attempt_tokens"), "mint_attempt_token") {
+    title = "Mint Scoped Per-Attempt Worker & Forge Token"
+    statement = "Mints a short-lived scoped attempt token and forge grant only after dispatcher pre-execute approval and WorkClass admission succeed."
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+ael.Operation(ref.component("api_http"), "authenticate_request") {
+    title = "Authenticate Principal & Enforce RBAC Middleware"
+    statement = "Authenticates untrusted HTTP ingress via Authentik forward-auth, OIDC PKCE/JWKS, local scrypt sessions, or operator bearer tokens and enforces fail-closed RBAC role gates."
+    interface = ref.interface("control_api")
+    calls = [
+        ref.component("api_http").operation("handle_story_decision"),
+        ref.component("api_http").operation("handle_gate_decision"),
+    ]
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+security.Label(ref.component("api_http").operation("authenticate_request")) {
+    sanitizes = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+impl.Bind(ref.component("api_http").operation("authenticate_request")) {
+    code = [
+        impl.symbol("Authenticator::Authenticate", file="control-plane/internal/api/http/auth.go"),
+        impl.symbol("Authenticator::RequireApprover", file="control-plane/internal/api/http/auth.go"),
+    ]
+    verified_by = [impl.symbol("TestAuthentikForwardAuthAndUntrustedPeerSpoofing")]
+}
+
+ael.Operation(ref.component("api_http"), "handle_story_decision") {
+    title = "Handle RBAC Story Approval Decision"
+    statement = "Validates approver RBAC, MFA, and CSRF on story approval requests and persists the append-only audit decision."
+    calls = [ref.component("api_store").operation("persist_approval_decision")]
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+impl.Bind(ref.component("api_http").operation("handle_story_decision")) {
+    code = [impl.symbol("StoriesHandler::handleStoryDecision", file="control-plane/internal/api/http/stories.go")]
+    verified_by = [
+        impl.symbol("TestStories_CRUDAndRBACApprovalAudit"),
+        impl.symbol("TestStories_ApproverMFARequiredAndCSRFEnforced"),
+    ]
+}
+
+ael.Operation(ref.component("api_http"), "handle_gate_decision") {
+    title = "Handle RBAC HITL Gate Approval Decision"
+    statement = "Validates approver RBAC on HITL gate decisions, persists dual audit rows, and settles the durable gate."
+    calls = [ref.component("api_store").operation("persist_approval_decision")]
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+impl.Bind(ref.component("api_http").operation("handle_gate_decision")) {
+    code = [impl.symbol("aoHandler::handleGateDecision", file="control-plane/internal/api/http/ao_routes.go")]
+    verified_by = [impl.symbol("TestAOGateDecisionRBACDualAuditAndHITLSettle")]
+}
+
+ael.Operation(ref.component("cp_egress"), "enforce_connect_gate") {
+    title = "Enforce Sandbox Egress Allowlist & Forward to Nono"
+    statement = "Authenticates sandbox attempt tokens, enforces host allowlists fail-closed, meters LLM traffic, and forwards authorized traffic to unmodified nono."
+    interface = ref.interface("egress_proxy")
+    calls = [ref.component("nono").operation("inject_credentials")]
+    preserves = [ref.invariant("egress_fail_closed_through_nono")]
+}
+
+security.Label(ref.component("cp_egress").operation("enforce_connect_gate")) {
+    sanitizes = [ref.invariant("egress_fail_closed_through_nono")]
+}
+
+impl.Bind(ref.component("cp_egress").operation("enforce_connect_gate")) {
+    code = [impl.symbol("Gate::ServeHTTP", file="control-plane/internal/egress/egress.go")]
+    verified_by = [
+        impl.symbol("TestHostNotAllowed"),
+        impl.symbol("TestModelRequestThroughNono"),
+    ]
+}
+
+ael.Operation(ref.component("cp_egress"), "apply_budget_override") {
+    title = "Apply Egress Budget & Quota Override"
+    statement = "Applies authenticated quota/budget overrides within WorkClass ceilings on the egress gate."
+    preserves = [ref.invariant("egress_fail_closed_through_nono")]
+}
+
+impl.Bind(ref.component("cp_egress").operation("apply_budget_override")) {
+    code = [impl.symbol("Gate::ApplyBudgetOverride", file="control-plane/internal/egress/egress.go")]
+    verified_by = [impl.symbol("TestWorkClassPolicyWiring")]
+}
+
+ael.Operation(ref.component("story_dispatcher"), "dispatch_story") {
+    title = "Dispatch Ready Story to Durable Hatchet Workflow"
+    statement = "Validates story lifecycle, routes through fail-closed pre-execute authorization, and dispatches ready stories to Hatchet."
+    interface = ref.interface("control_api")
+    calls = [ref.component("story_dispatcher").operation("authorize_pre_execute")]
+    preserves = [
+        ref.invariant("workclass_fail_closed"),
+        ref.invariant("rbac_approvals_authoritative"),
+    ]
+}
+
+impl.Bind(ref.component("story_dispatcher").operation("dispatch_story")) {
+    code = [impl.symbol("Dispatcher::DispatchStory", file="control-plane/internal/dispatcher/dispatcher.go")]
+    verified_by = [impl.symbol("TestDispatchStory_ApprovedStoryMintsTokenAndTriggersHatchet")]
+}
+
+ael.Operation(ref.component("story_dispatcher"), "authorize_pre_execute") {
+    title = "Authorize Pre-Execute RBAC & WorkClass Gate"
+    statement = "Verifies RBAC approval attestations and WorkClass pre-execute gates fail-closed before minting scoped per-attempt tokens."
+    calls = [
+        ref.component("workclass_policy").operation("evaluate_gate"),
+        ref.component("attempt_tokens").operation("mint_attempt_token"),
+    ]
+    preserves = [
+        ref.invariant("workclass_fail_closed"),
+        ref.invariant("rbac_approvals_authoritative"),
+    ]
+}
+
+security.Label(ref.component("story_dispatcher").operation("authorize_pre_execute")) {
+    sanitizes = [
+        ref.invariant("workclass_fail_closed"),
+        ref.invariant("rbac_approvals_authoritative"),
+    ]
+}
+
+impl.Bind(ref.component("story_dispatcher").operation("authorize_pre_execute")) {
+    code = [impl.symbol("Dispatcher::authorizePreExecute", file="control-plane/internal/dispatcher/dispatcher.go")]
+    verified_by = [
+        impl.symbol("TestDispatchStory_ApprovalFailuresFailClosed"),
+        impl.symbol("TestDispatchStory_ScopeUnknownWorkClassAndConcurrencyFailClosed"),
     ]
 }

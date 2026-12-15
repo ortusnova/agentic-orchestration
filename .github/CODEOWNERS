@@ -14,8 +14,9 @@
 # Canonical WorkClass security boundary and presets
 /pkg/workclass/ @briancappello
 
-# AEL-locked security & safety verifier tests
+# AEL-pinned security & safety verifier tests
 /control-plane/cmd/ao-control/main_test.go @briancappello
+/control-plane/internal/dispatcher/dispatcher_test.go @briancappello
 /control-plane/internal/egress/egress_test.go @briancappello
 /control-plane/internal/workstream/spawn_test.go @briancappello
 /control-plane/internal/api/http/auth_test.go @briancappello
@@ -23,3 +24,4 @@
 /control-plane/internal/api/http/hatchet_lease_test.go @briancappello
 /control-plane/internal/api/http/ao_routes_test.go @briancappello
 /worker-daemon/internal/daemon/adaptive_test.go @briancappello
+/worker-daemon/internal/deliverable/engineering/workclass_test.go @briancappello

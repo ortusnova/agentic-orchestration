@@ -8,6 +8,7 @@ ael = { path = ".gen/ael" }
 packs = { path = ".gen/packs" }
 
 [ael]
+packs = ["security"]
 ignore = ["workbench/frontend/vite.config.ts"]
 track_assets = [
     "**/*.sql",

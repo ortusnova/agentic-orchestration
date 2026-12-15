@@ -87,6 +87,210 @@
           "signature_hash": "b857f90a5f8cac8d6465209d8f88e3e722f67bdf774911e45900afd20e408f8a"
         }
       }
+    },
+    "operation.api_http::authenticate_request": {
+      "signatures": {
+        "control-plane::internal::api::http::auth::Authenticator::Authenticate": {
+          "file": "control-plane/internal/api/http/auth.go",
+          "signature_hash": "8ee47a90c4af8e3841048b23860595f3642e57c12b30e211536b9d98bf429660"
+        },
+        "control-plane::internal::api::http::auth::Authenticator::RequireApprover": {
+          "file": "control-plane/internal/api/http/auth.go",
+          "signature_hash": "ca00de64c734d1177c05e982d52cf41db1efbc33e7cda8a78288a1a8fd19383b"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
+          "file": "control-plane/internal/api/http/auth_test.go",
+          "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
+          "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+        }
+      }
+    },
+    "operation.api_http::handle_gate_decision": {
+      "signatures": {
+        "control-plane::internal::api::http::ao_routes::aoHandler::handleGateDecision": {
+          "file": "control-plane/internal/api/http/ao_routes.go",
+          "signature_hash": "4d316cf14c1480f9476ac1be5a71a07cd05aee5a518b670fa84ddab20a42ebef"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
+          "file": "control-plane/internal/api/http/ao_routes_test.go",
+          "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
+          "body_hash": "ce2fa8a777ff1d93fe6c6aebf508fba1dd7a7816f5c9de95d084dcecf6583caa"
+        }
+      }
+    },
+    "operation.api_http::handle_story_decision": {
+      "signatures": {
+        "control-plane::internal::api::http::stories::StoriesHandler::handleStoryDecision": {
+          "file": "control-plane/internal/api/http/stories.go",
+          "signature_hash": "f7863f3b60a015d050ad9f6fa636724247bdaf55a5a14bf13163435ef2e8a878"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::api::http::stories_test::TestStories_ApproverMFARequiredAndCSRFEnforced": {
+          "file": "control-plane/internal/api/http/stories_test.go",
+          "signature_hash": "8545d3d0b497f88951cd43663a73ec193d8698bf61bd498e189ffb750d8e48b8",
+          "body_hash": "75d0902ab538cc075391a8cfba6deeebe2efca668cfd0e7756f1f0332cd87b9b"
+        },
+        "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
+          "file": "control-plane/internal/api/http/stories_test.go",
+          "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
+          "body_hash": "38eb206f255570a4abcaf2efd7cea568a4cdf1a923e68ffae967c112f2ab25a2"
+        }
+      }
+    },
+    "operation.cp_egress::apply_budget_override": {
+      "signatures": {
+        "control-plane::internal::egress::egress::Gate::ApplyBudgetOverride": {
+          "file": "control-plane/internal/egress/egress.go",
+          "signature_hash": "1be88ff6c133edfef132349ce21ec794286fc1b78f173e5dce570677b48ac5b3"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::egress::egress_test::TestWorkClassPolicyWiring": {
+          "file": "control-plane/internal/egress/egress_test.go",
+          "signature_hash": "ead1fa4e764ee5736de4a7987521af8895a24ba8bd2641db704cf9774932116b",
+          "body_hash": "06d3d2bb212d6fbd122ff663ea816bf09c2dd193843476108863a6281c3e2be3"
+        }
+      }
+    },
+    "operation.cp_egress::enforce_connect_gate": {
+      "signatures": {
+        "control-plane::internal::egress::egress::Gate::ServeHTTP": {
+          "file": "control-plane/internal/egress/egress.go",
+          "signature_hash": "bae1bf77a658cda78e3ee55ab71ae6eb0f2eb480c4e6cebee63d691c073d9d03"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
+          "file": "control-plane/internal/egress/egress_test.go",
+          "signature_hash": "fed5c482b4a9fc1347c07081a8d938d16b222c9169e6a4d8fe5945c902f1ee6f",
+          "body_hash": "a276b84fba19aecd601302a82bfa22f851002d7b8dbaf9cabc1b0ce8f43824dc"
+        },
+        "control-plane::internal::egress::egress_test::TestModelRequestThroughNono": {
+          "file": "control-plane/internal/egress/egress_test.go",
+          "signature_hash": "80598147ab15a8c088dd59f4fed4046356c27fae3af8b023ab67f0d02ab8bdb1",
+          "body_hash": "54e0b4d24c63b6cc3b5f19e051d830b100f9bfa577de1ad92b9450cf3c1d2c88"
+        }
+      }
+    },
+    "operation.story_dispatcher::authorize_pre_execute": {
+      "signatures": {
+        "control-plane::internal::dispatcher::dispatcher::Dispatcher::authorizePreExecute": {
+          "file": "control-plane/internal/dispatcher/dispatcher.go",
+          "signature_hash": "6e84ee488397bec72cd692e64aa34ec7dae6cb4bdbbf746e25632fb4c8fbcfd2"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::dispatcher::dispatcher_test::TestDispatchStory_ApprovalFailuresFailClosed": {
+          "file": "control-plane/internal/dispatcher/dispatcher_test.go",
+          "signature_hash": "a9f220335dd35ee537b5f40b9f84f3c02fb382e335b562f953d2174d6f95e64d",
+          "body_hash": "be67005f0df0d892a9ef42ead5f9711cbb177e661953298aa7959ae6e7ba8352"
+        },
+        "control-plane::internal::dispatcher::dispatcher_test::TestDispatchStory_ScopeUnknownWorkClassAndConcurrencyFailClosed": {
+          "file": "control-plane/internal/dispatcher/dispatcher_test.go",
+          "signature_hash": "c09369abfbaf70e5be6d97cd0737ada4e1b16bb5d6e4aa218cdaa50d012c7be8",
+          "body_hash": "fddf12bb7577be85e6b059ed1c305a274e6a8c28559f0a6c21d33d3f10e73b7c"
+        }
+      }
+    },
+    "operation.story_dispatcher::dispatch_story": {
+      "signatures": {
+        "control-plane::internal::dispatcher::dispatcher::Dispatcher::DispatchStory": {
+          "file": "control-plane/internal/dispatcher/dispatcher.go",
+          "signature_hash": "fa0841d9ee666b186fea407d2a0e600ebfcb6fdee3f9c1b32f50a8ea312a2fd2"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::dispatcher::dispatcher_test::TestDispatchStory_ApprovedStoryMintsTokenAndTriggersHatchet": {
+          "file": "control-plane/internal/dispatcher/dispatcher_test.go",
+          "signature_hash": "6adcba13079ebff80e8226fee339679e6b506b207128ba1a1b3e939a15e1276a",
+          "body_hash": "aa75ab2d18bcd8a2433c9fcdbbbc2a16c01ccc8b4b26b605a4f7ddd5f667e79f"
+        }
+      }
+    },
+    "operation.workclass_policy::evaluate_gate": {
+      "signatures": {
+        "pkg::workclass::evaluator::EvaluateGate": {
+          "file": "pkg/workclass/evaluator.go",
+          "signature_hash": "c462fb7dfceb704be365ba5946d6c87ae4eb98cc292b5680904d2d92de974d22"
+        }
+      },
+      "verifier_symbols": {
+        "pkg::workclass::evaluator_test::TestCheckGateResolution": {
+          "file": "pkg/workclass/evaluator_test.go",
+          "signature_hash": "1422365b6d9c1767aeaa5c65c31d600971edcb71909d6f3784ced414d2050f3b",
+          "body_hash": "8a4da9cfd0cb38b0c31142a3ed6e8516be01b660af69921662b85eef23e02f52"
+        }
+      }
+    },
+    "operation.workclass_policy::evaluate_paths": {
+      "signatures": {
+        "pkg::workclass::evaluator::EvaluatePaths": {
+          "file": "pkg/workclass/evaluator.go",
+          "signature_hash": "52efdb67466a42e43ce7a575526eae6ae52c7f9839a46b4b47fc506821f378dc"
+        }
+      },
+      "verifier_symbols": {
+        "pkg::workclass::evaluator_test::TestCheckPathsProtectedRenamesAndTraversal": {
+          "file": "pkg/workclass/evaluator_test.go",
+          "signature_hash": "68105a58f8fa2dc8bdfb80932209b7b8eb4ed8a03a9d2d0f194908866ff4fe90",
+          "body_hash": "d33a64510b80f9d9bbf46d1fdbb3ab4396cb42a4b4c243da3109b0ce760081a9"
+        }
+      }
+    },
+    "operation.workclass_policy::load_overlay": {
+      "signatures": {
+        "pkg::workclass::overlay::LoadOverlay": {
+          "file": "pkg/workclass/overlay.go",
+          "signature_hash": "6bc085b3e6f539f1e1b19b15077b7fcb76f70671d666869549048ad8d63fd626"
+        }
+      },
+      "verifier_symbols": {
+        "pkg::workclass::overlay_test::TestParseOverlayInvalidFailsClosed": {
+          "file": "pkg/workclass/overlay_test.go",
+          "signature_hash": "2357770372ca114e6883ab05cb3b2ac1cc440f4abb7ccb1919ea300049e58e70",
+          "body_hash": "f23969d65befdbd5300d577d0d85c31acd6e70198c4977d2d990296ba93ce32e"
+        }
+      }
+    },
+    "operation.worker_deliverables::ship_deliverable": {
+      "signatures": {
+        "worker-daemon::internal::deliverable::engineering::adapter::Adapter::ShipDeliverable": {
+          "file": "worker-daemon/internal/deliverable/engineering/adapter.go",
+          "signature_hash": "7a322a2193ebce9aedbcd5d65461b7e9f12a47dd9857d4cd87b8ea9e816e8f75"
+        }
+      },
+      "verifier_symbols": {
+        "worker-daemon::internal::deliverable::engineering::workclass_test::TestWorkClassAutonomousFeatureAutoMergeHappyPath": {
+          "file": "worker-daemon/internal/deliverable/engineering/workclass_test.go",
+          "signature_hash": "e08ac36d6c431533051469fa6ff0ed0b6b180d9676f9e84401d1cfda400d92ff",
+          "body_hash": "6a51ef2cfbda33b1a0e25a56fe5ba204ddeed510a2c9890e6f30f3da4e86a9be"
+        }
+      }
+    },
+    "operation.worker_deliverables::verify_gate": {
+      "signatures": {
+        "worker-daemon::internal::deliverable::engineering::adapter::Adapter::VerifyGate": {
+          "file": "worker-daemon/internal/deliverable/engineering/adapter.go",
+          "signature_hash": "a8ff4539f65b80b01f11d1062d42ea4375318fa23e2c45301a1292aacb914050"
+        }
+      },
+      "verifier_symbols": {
+        "worker-daemon::internal::deliverable::engineering::workclass_test::TestWorkClassArchBoundaryRefusesUnsignedExecution": {
+          "file": "worker-daemon/internal/deliverable/engineering/workclass_test.go",
+          "signature_hash": "b4c0fa1e40a15c9e7943bbcef92637bbd0d941589a80bf2b9930ebb2d8526325",
+          "body_hash": "5360f55675cc7c6af40ec69e037aee072472ccc14df23f63f0aa22a539b47f66"
+        },
+        "worker-daemon::internal::deliverable::engineering::workclass_test::TestWorkClassProtectedPathsEscalateFailClosed": {
+          "file": "worker-daemon/internal/deliverable/engineering/workclass_test.go",
+          "signature_hash": "4a5d8c80860237bac5b6e6d78f0ecf5d7ed43eb80c93f495c433921c27e3d347",
+          "body_hash": "86d4e7dba4260f6d58f52ac789c66498a0cda05d93236d5dcf6959620f53aa35"
+        }
+      }
     }
   }
 }

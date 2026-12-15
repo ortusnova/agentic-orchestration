@@ -2,6 +2,7 @@ import ael
 import ael.ref
 import ael.impl
 import ext
+import packs.security as security
 
 # ============================================================================
 # External Infrastructure & Boundaries
@@ -272,11 +273,27 @@ ael.Constraint("deployment_agnostic_platform") {
     ]
 }
 
+ael.Constraint("ao_runtime_tool_agnostic") {
+    title = "AO Runtime Binaries Remain Tool-Agnostic (Zero AEL Coupling)"
+    statement = "ao runtime binaries and core libraries (ao-control, worker-daemon, pkg/workclass, ao CLI, and worker-daemon.Dockerfile) make zero assumption that target repositories use AEL and never embed the ael binary, inspect .ael/kcl.mod, or parse AEL diagnostics."
+    category = "policy"
+    scope = [
+        ref.component("ao_control"),
+        ref.component("worker_daemon"),
+        ref.component("workclass_policy"),
+    ]
+}
+
 ael.Invariant("workclass_fail_closed") {
     title = "WorkClass Policy Fails Closed"
     statement = "Invalid workclasses.json overlays, unauthorized callers, protected_paths violations, or budget overruns are refused fail-closed before execution."
     category = "security"
-    scope = [ref.component("workclass_policy"), ref.component("workstream_dispatch")]
+    scope = [
+        ref.component("workclass_policy"),
+        ref.component("workstream_dispatch"),
+        ref.component("story_dispatcher"),
+        ref.component("worker_deliverables"),
+    ]
 }
 
 ael.Invariant("egress_fail_closed_through_nono") {
@@ -297,7 +314,12 @@ ael.Invariant("rbac_approvals_authoritative") {
     title = "Authenticated RBAC Approvals & Append-Only Audit Are Authoritative"
     statement = "Only authenticated human principals holding the approver role via IdP/control-plane RBAC may approve stories, workstreams, or HITL gates, recorded in an append-only Postgres audit log; workers and sandboxes hold zero DB access and never hold approver tokens, while code, .ael/, policy, and prod pins remain protected by forge branch rulesets and CODEOWNERS."
     category = "security"
-    scope = [ref.component("ao_control")]
+    scope = [
+        ref.component("ao_control"),
+        ref.component("api_http"),
+        ref.component("api_store"),
+        ref.component("story_dispatcher"),
+    ]
 }
 
 # ============================================================================
@@ -352,8 +374,8 @@ ael.Flow("sandbox_egress_and_acp") {
     steps = [
         ael.Step(ref.component("acp_broker")) { action = "Multiplex agent stdio inside sandbox and record canonical Transcript." }
         ael.Step(ref.component("acp_gateway")) { action = "Route ACP turns over reverse sandbox tunnel with provider failover and circuit breaker." }
-        ael.Step(ref.component("cp_egress")) { action = "Enforce egress allowlist, meter LLM tokens/quotas, and emit OTLP telemetry." }
-        ael.Step(ref.component("nono")) { action = "Inject real forge/provider credentials at the final hop outside the sandbox." }
+        ael.Step(ref.component("cp_egress").operation("enforce_connect_gate")) { action = "Authenticate attempt token, enforce egress allowlist, meter LLM tokens/quotas, and emit OTLP telemetry." }
+        ael.Step(ref.component("nono").operation("inject_credentials")) { action = "Inject real forge/provider credentials at the final hop outside the sandbox." }
     ]
 }
 
@@ -457,26 +479,67 @@ impl.Bind(ref.component("nono")) {
 # ============================================================================
 
 impl.Bind(ref.component("acp_broker")) {
-    owns = [impl.glob("acp-broker/**")]
+    owns = [
+        impl.glob("acp-broker/Makefile"),
+        impl.glob("acp-broker/cmd/acp-broker/*.go"),
+        impl.glob("acp-broker/examples/pi/*.ts"),
+        impl.glob("acp-broker/internal/agentproc/*.go"),
+        impl.glob("acp-broker/internal/broker/*.go"),
+        impl.glob("acp-broker/internal/latest/*.go"),
+        impl.glob("acp-broker/internal/registry/*.go"),
+        impl.glob("acp-broker/internal/resume/*.go"),
+        impl.glob("acp-broker/internal/secrets/*.go"),
+        impl.glob("acp-broker/internal/sessionclient/*.go"),
+        impl.glob("acp-broker/internal/telemetry/*.go"),
+        impl.glob("acp-broker/internal/telemetry/otlp/*.go"),
+        impl.glob("acp-broker/internal/transcript/*.go"),
+        impl.glob("acp-broker/internal/transport/*.go"),
+    ]
 }
 
 impl.Bind(ref.component("smol_builder")) {
-    owns = [impl.glob("smol-builder/**")]
+    owns = [
+        impl.glob("smol-builder/Makefile"),
+        impl.glob("smol-builder/cmd/smol-builder/*.go"),
+        impl.glob("smol-builder/examples/go-libpq/ci/*.Dockerfile"),
+        impl.glob("smol-builder/internal/build/*.go"),
+        impl.glob("smol-builder/internal/latest/*.go"),
+        impl.glob("smol-builder/internal/runner/*.go"),
+        impl.glob("smol-builder/internal/stack/*.go"),
+        impl.glob("smol-builder/layers/*.go"),
+        impl.glob("smol-builder/layers/base/Dockerfile"),
+        impl.glob("smol-builder/layers/go/Dockerfile"),
+        impl.glob("smol-builder/layers/node/Dockerfile"),
+        impl.glob("smol-builder/layers/python/Dockerfile"),
+        impl.glob("smol-builder/layers/rust/Dockerfile"),
+    ]
 }
 
 impl.Bind(ref.component("openspec")) {
-    owns = [impl.glob("pkg/openspec/**")]
+    owns = [
+        impl.glob("pkg/openspec/Makefile"),
+        impl.glob("pkg/openspec/*.go"),
+        impl.glob("pkg/openspec/cmd/openspec-plan/*.go"),
+    ]
     code = [impl.symbol("Validate", file="pkg/openspec/validate.go")]
 }
 
 impl.Bind(ref.component("workclass_policy")) {
-    owns = [impl.glob("pkg/workclass/**")]
+    owns = [
+        impl.glob("pkg/workclass/Makefile"),
+        impl.glob("pkg/workclass/*.go"),
+        impl.glob("pkg/workclass/presets/*.json"),
+    ]
     code = [impl.symbol("NewPolicyEvaluator", file="pkg/workclass/evaluator.go")]
 }
 
 impl.Bind(ref.component("org_context")) {
     owns = [
-        impl.glob("org-context/**"),
+        impl.glob("org-context/Makefile"),
+        impl.glob("org-context/src/org_context/*.py"),
+        impl.glob("org-context/src/org_context/migrations/*.py"),
+        impl.glob("org-context/src/org_context/migrations/*.sql"),
+        impl.glob("org-context/tests/*.py"),
         impl.glob("control-plane/images/org-context.Dockerfile"),
     ]
 }
@@ -515,4 +578,72 @@ impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
         impl.symbol("TestStories_CRUDAndRBACApprovalAudit"),
         impl.symbol("TestAOGateDecisionRBACDualAuditAndHITLSettle"),
     ]
+}
+
+# ============================================================================
+# Security Pack Trust Boundaries & Primary WorkClass/Nono Operations
+# ============================================================================
+
+security.Label(ref.component("worker_daemon")) { privilege = "untrusted" }
+security.Label(ref.component("acp_broker")) { privilege = "untrusted" }
+security.Label(ref.component("external_chat")) { privilege = "untrusted" }
+security.Label(ref.component("cnpg")) { privilege = "privileged" }
+security.Label(ref.component("nono")) { privilege = "privileged" }
+security.Label(ref.component("workclass_policy")) { privilege = "internal" }
+
+security.Label(ref.interface("control_api")) { integrity = "untrusted" }
+security.Label(ref.interface("egress_proxy")) { integrity = "untrusted" }
+security.Label(ref.interface("nono_proxy")) { confidentiality = "secret" }
+security.Label(ref.component("ao_control").state("work_and_approval_ledger")) { integrity = "trusted" }
+
+ael.Operation(ref.component("nono"), "inject_credentials") {
+    title = "Inject Final-Hop Forge & Provider Credentials"
+    statement = "Injects real forge and provider credentials outside sandboxes strictly after cp_egress host-allowlist and token checks pass."
+    interface = ref.interface("nono_proxy")
+    preserves = [ref.invariant("egress_fail_closed_through_nono")]
+}
+
+ael.Operation(ref.component("workclass_policy"), "evaluate_gate") {
+    title = "Evaluate WorkClass Pre-Execute & Ship Gate"
+    statement = "Evaluates WorkClass gate policies fail-closed for pre-execute and ship transitions."
+    preserves = [ref.invariant("workclass_fail_closed")]
+}
+
+security.Label(ref.component("workclass_policy").operation("evaluate_gate")) {
+    sanitizes = [ref.invariant("workclass_fail_closed")]
+}
+
+impl.Bind(ref.component("workclass_policy").operation("evaluate_gate")) {
+    code = [impl.symbol("EvaluateGate", file="pkg/workclass/evaluator.go")]
+    verified_by = [impl.symbol("TestCheckGateResolution")]
+}
+
+ael.Operation(ref.component("workclass_policy"), "evaluate_paths") {
+    title = "Evaluate Diff Paths Against Protected & Scope Rules"
+    statement = "Evaluates repository diff paths fail-closed against mandatoryProtectedPaths, overlay protected_paths, and scope boundaries."
+    preserves = [ref.invariant("workclass_fail_closed")]
+}
+
+security.Label(ref.component("workclass_policy").operation("evaluate_paths")) {
+    sanitizes = [ref.invariant("workclass_fail_closed")]
+}
+
+impl.Bind(ref.component("workclass_policy").operation("evaluate_paths")) {
+    code = [impl.symbol("EvaluatePaths", file="pkg/workclass/evaluator.go")]
+    verified_by = [impl.symbol("TestCheckPathsProtectedRenamesAndTraversal")]
+}
+
+ael.Operation(ref.component("workclass_policy"), "load_overlay") {
+    title = "Load & Validate WorkClass Overlay Config"
+    statement = "Loads workclasses.json overlays with strict schema validation and fail-closed mandatoryProtectedPaths union semantics."
+    preserves = [ref.invariant("workclass_fail_closed")]
+}
+
+security.Label(ref.component("workclass_policy").operation("load_overlay")) {
+    sanitizes = [ref.invariant("workclass_fail_closed")]
+}
+
+impl.Bind(ref.component("workclass_policy").operation("load_overlay")) {
+    code = [impl.symbol("LoadOverlay", file="pkg/workclass/overlay.go")]
+    verified_by = [impl.symbol("TestParseOverlayInvalidFailsClosed")]
 }
