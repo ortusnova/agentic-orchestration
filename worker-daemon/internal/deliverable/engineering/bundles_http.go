@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 
@@ -31,7 +32,11 @@ func (b *ControlPlaneBundles) FetchBundle(ctx context.Context, ws WorkstreamKey,
 	if err != nil {
 		return err
 	}
-	return b.streamTo(ctx, ns, key, w)
+	var query url.Values
+	if strings.TrimSpace(snapshotRef) == "" {
+		query = seedBundleQuery(firstNonEmpty(ws.Repository, ws.SourceRepo), ws.BaseBranch)
+	}
+	return b.streamToWithQuery(ctx, ns, key, query, w)
 }
 
 // FetchSiblingBundle implements SiblingBundleFetcher for declarative sibling
@@ -46,7 +51,7 @@ func (b *ControlPlaneBundles) FetchSiblingBundle(ctx context.Context, ws Workstr
 	wsSeg := safeBundleSegment(firstNonEmpty(ws.WorkstreamID, ws.RunID, "workstream"))
 	owner, name, _ := strings.Cut(repo.Repo, "/")
 	key := fmt.Sprintf("%s/siblings/%s/%s.bundle", wsSeg, safeBundleSegment(owner), safeBundleSegment(name))
-	return b.streamTo(ctx, cp.BundleNamespaceBundles, key, w)
+	return b.streamToWithQuery(ctx, cp.BundleNamespaceBundles, key, seedBundleQuery(repo.Repo, repo.Ref), w)
 }
 
 // UploadSnapshot uploads a local Git bundle file to ao-control's shared bundle
@@ -68,8 +73,22 @@ func (b *ControlPlaneBundles) UploadSnapshot(ctx context.Context, ws WorkstreamK
 	return key, nil
 }
 
-func (b *ControlPlaneBundles) streamTo(ctx context.Context, ns cp.BundleNamespace, key string, w io.Writer) error {
-	rc, _, err := b.Client.Get(ctx, ns, key)
+func seedBundleQuery(repo, baseBranch string) url.Values {
+	q := url.Values{}
+	if r := strings.TrimSpace(repo); r != "" {
+		q.Set("repo", r)
+	}
+	if b := strings.TrimSpace(baseBranch); b != "" {
+		q.Set("base_branch", b)
+	}
+	if len(q) == 0 {
+		return nil
+	}
+	return q
+}
+
+func (b *ControlPlaneBundles) streamToWithQuery(ctx context.Context, ns cp.BundleNamespace, key string, query url.Values, w io.Writer) error {
+	rc, _, err := b.Client.GetWithQuery(ctx, ns, key, query)
 	if err != nil {
 		return err
 	}

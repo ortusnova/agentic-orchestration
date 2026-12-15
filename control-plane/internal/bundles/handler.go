@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -30,6 +31,11 @@ type HandlerConfig struct {
 	Introspect func(ctx context.Context, token string) (bool, error)
 	// MaxUploadBytes bounds HTTP request upload size (defaults to DefaultMaxObjectBytes).
 	MaxUploadBytes int64
+	// SeedOnDemand optionally materializes a missing bundle object (such as
+	// "<workstream>/seed.bundle") into Store before handleGet returns 404.
+	// Returning (true, nil) signals handleGet to re-read key from Store;
+	// returning (false, nil) leaves the standard 404 behavior unchanged.
+	SeedOnDemand func(ctx context.Context, key string, query url.Values) (bool, error)
 	// Logger optionally logs bundle/checkpoint storage operations.
 	Logger *slog.Logger
 }
@@ -41,6 +47,7 @@ type Handler struct {
 	authDigests    [][sha256.Size]byte
 	introspect     func(ctx context.Context, token string) (bool, error)
 	maxUploadBytes int64
+	seedOnDemand   func(ctx context.Context, key string, query url.Values) (bool, error)
 	log            *slog.Logger
 }
 
@@ -83,6 +90,7 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		authDigests:    digests,
 		introspect:     cfg.Introspect,
 		maxUploadBytes: maxBytes,
+		seedOnDemand:   cfg.SeedOnDemand,
 		log:            log,
 	}, nil
 }
@@ -218,6 +226,20 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, ns Namespace
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, ns Namespace, key string) {
 	rc, meta, err := h.store.Get(r.Context(), ns, key)
+	if errors.Is(err, ErrNotFound) && ns == NamespaceBundles && h.seedOnDemand != nil {
+		seeded, seedErr := h.seedOnDemand(r.Context(), key, r.URL.Query())
+		if seedErr != nil {
+			h.log.Warn("on-demand seed bundle generation failed",
+				slog.String("key", key),
+				slog.String("error", seedErr.Error()),
+			)
+			writeHandlerError(w, http.StatusBadGateway, "seed_bundle_failed", seedErr.Error())
+			return
+		}
+		if seeded {
+			rc, meta, err = h.store.Get(r.Context(), ns, key)
+		}
+	}
 	if err != nil {
 		h.writeStoreError(w, err)
 		return

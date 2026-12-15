@@ -417,3 +417,61 @@ func TestRecordCommandAndSubscribeEvents(t *testing.T) {
 		t.Fatalf("expected 400 InteractiveSessionError, got %v", err)
 	}
 }
+
+type callbackDuringStartLeaseClient struct {
+	HatchetLeaseClient
+	onStart func(ctx context.Context, spec LeaseSpec) error
+}
+
+func (c *callbackDuringStartLeaseClient) StartLease(ctx context.Context, spec LeaseSpec) (LeaseHandle, error) {
+	if c.onStart != nil {
+		if err := c.onStart(ctx, spec); err != nil {
+			return LeaseHandle{}, err
+		}
+	}
+	return LeaseHandle{
+		Backend:      "gvisor",
+		HatchetRunID: "run-fast-cb",
+		WarmPool:     true,
+	}, nil
+}
+
+func TestCreatePersistsSessionBeforeStartLeaseForFastWorkerCallback(t *testing.T) {
+	clk := newTestSessionClock(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	var mgr *InteractiveSessionManager
+	leaseClient := &callbackDuringStartLeaseClient{
+		HatchetLeaseClient: NewLocalHatchetLeaseClient(),
+		onStart: func(ctx context.Context, spec LeaseSpec) error {
+			// Simulate a fast gVisor worker posting POST /api/v1/sessions/{id}/broker
+			// before Create() finishes returning from StartLease().
+			_, err := mgr.HandleBrokerCallback(ctx, spec.SessionID, BrokerCallbackRequest{
+				State:     "running",
+				WorkerID:  "agent-sandbox-worker",
+				SandboxID: "wd-int-fast-1",
+				BrokerURL: "http://10.244.1.9:7777/sessions/" + spec.SessionID,
+			})
+			return err
+		},
+	}
+	mgr, _, _ = openTestInteractiveManager(t, clk, leaseClient)
+
+	created, err := mgr.Create(context.Background(), testOperatorAlice(), CreateSessionRequest{
+		Profile:      "standard",
+		WorkspaceURI: "scratch://alice",
+	})
+	if err != nil {
+		t.Fatalf("Create with fast worker callback failed: %v", err)
+	}
+	if created.Session.SandboxID != "wd-int-fast-1" {
+		t.Fatalf("SandboxID = %q, want wd-int-fast-1 (fast callback must not be clobbered)", created.Session.SandboxID)
+	}
+	if created.Session.WorkerID != "agent-sandbox-worker" {
+		t.Fatalf("WorkerID = %q, want agent-sandbox-worker", created.Session.WorkerID)
+	}
+	if !strings.HasPrefix(created.Session.BrokerURL, "http://10.244.1.9:7777/") {
+		t.Fatalf("BrokerURL = %q, want preserved callback URL", created.Session.BrokerURL)
+	}
+	if created.Session.HatchetRunID != "run-fast-cb" {
+		t.Fatalf("HatchetRunID = %q, want run-fast-cb", created.Session.HatchetRunID)
+	}
+}

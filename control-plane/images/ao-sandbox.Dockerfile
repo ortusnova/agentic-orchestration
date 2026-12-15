@@ -5,6 +5,15 @@
 # readOnlyRootFilesystem-ready container with zero host credentials or SSH.
 # Build from the repository root: make -C control-plane images IMAGES=ao-sandbox.
 FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
+ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
+WORKDIR /src
+COPY acp-broker/ acp-broker/
+RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
+      cp /staged/acp-broker /out/acp-broker; \
+    else \
+      cd acp-broker && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/acp-broker ./cmd/acp-broker; \
+    fi
+
 FROM docker.io/library/node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a AS node
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
@@ -37,6 +46,7 @@ RUN apt-get update \
  && install -d -o 1000 -g 1000 -m 0755 /workspace /run/worker \
  && install -d -m 1777 /tmp
 COPY --from=go /usr/local/go /usr/local/go
+COPY --from=go /out/acp-broker /usr/local/bin/acp-broker
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/go/bin/go /usr/local/bin/go \

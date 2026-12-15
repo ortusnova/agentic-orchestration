@@ -514,3 +514,71 @@ def test_postgres_list_documents_get_by_external_id_and_list_chunks_queries() ->
         assert "acl_scope = ANY(%s)" in fake_conn.queries[0][0]
         assert "ORDER BY external_id ASC, id ASC LIMIT %s" in fake_conn.queries[1][0]
         assert "ORDER BY c.chunk_index ASC, c.id ASC LIMIT %s" in fake_conn.queries[2][0]
+
+
+def test_postgres_store_reconnects_after_connection_loss() -> None:
+    import psycopg
+
+    class _DroppingCursor:
+        def __init__(self, fail: bool, rows: list[tuple[Any, ...]]) -> None:
+            self._fail = fail
+            self._rows = rows
+
+        def __enter__(self) -> _DroppingCursor:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def execute(self, _sql: str, _params: Any = None) -> None:
+            if self._fail:
+                raise psycopg.OperationalError("the connection is lost")
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return self._rows
+
+    class _DroppingConn:
+        def __init__(self, *, fail_first: bool = False) -> None:
+            self.closed = False
+            self.broken = False
+            self.fail_first = fail_first
+            self.close_calls = 0
+
+        def cursor(self) -> _DroppingCursor:
+            return _DroppingCursor(self.fail_first, [("001",)])
+
+        def rollback(self) -> None:
+            if self.fail_first:
+                raise psycopg.OperationalError("rollback on dead connection")
+
+        def close(self) -> None:
+            self.closed = True
+            self.close_calls += 1
+
+    conns = [_DroppingConn(fail_first=True), _DroppingConn(fail_first=False)]
+    idx = 0
+
+    def connect(_url: str) -> _DroppingConn:
+        nonlocal idx
+        conn = conns[idx]
+        idx += 1
+        return conn
+
+    with PostgresContextStore(
+        "postgresql://cnpg:5432/orgctx",
+        embedding_dimension=2,
+        auto_migrate=False,
+        connect_fn=connect,
+    ) as store:
+        assert store.applied_migrations() == ["001"]
+        assert idx == 2
+        assert conns[0].closed is True
+
+        # Subsequent call when connection is marked broken also reconnects cleanly.
+        conns.append(_DroppingConn(fail_first=False))
+        conns[1].broken = True
+        assert store.applied_migrations() == ["001"]
+        assert idx == 3
+
+    with pytest.raises(RuntimeError, match="closed"):
+        store.applied_migrations()

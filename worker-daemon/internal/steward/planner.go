@@ -24,6 +24,7 @@ const (
 	SkipReasonMaxOpenPRs          = "max_open_prs_reached"
 	SkipReasonMaxSpawnsPerTick    = "max_spawns_per_tick_reached"
 	SkipReasonGoalMaxSpawns       = "goal_max_spawns_reached"
+	SkipReasonMissingRepository   = "missing_repository"
 )
 
 // PlannerConfig configures a PlannerSteward instance.
@@ -31,6 +32,10 @@ type PlannerConfig struct {
 	DeployEnv         string
 	PlanningStoreName string
 	Policy            PlannerPolicy
+	// RequireRepository skips autonomous slices that have no target repository
+	// (preventing guaranteed-to-fail engineering: invalid repository "" runs
+	// when multi-repo goals omit goal.repository).
+	RequireRepository bool
 	TelemetryWindow   time.Duration
 	Clock             func() time.Time
 	Logger            *slog.Logger
@@ -520,6 +525,18 @@ func (p *PlannerSteward) PlanSlices(ctx context.Context, snap PlannerSnapshot) (
 					PlanFingerprint: fp,
 					WorkClass:       slice.WorkClass,
 					Reason:          SkipReasonWorkClassNotAllowed,
+				})
+				continue
+			}
+
+			if p.Config.RequireRepository && strings.TrimSpace(slice.Repository) == "" {
+				plan.SkippedSlices = append(plan.SkippedSlices, SkippedSlice{
+					GoalID:          slice.GoalID,
+					ChangeID:        slice.ChangeID,
+					SliceKey:        slice.SliceKey,
+					PlanFingerprint: fp,
+					WorkClass:       slice.WorkClass,
+					Reason:          SkipReasonMissingRepository,
 				})
 				continue
 			}
