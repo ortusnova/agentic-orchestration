@@ -819,8 +819,9 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 				Policy: PlannerPolicy{
 					DryRun: plannerDryRun,
 				},
-				Clock:  deps.Clock,
-				Logger: log,
+				RequireRepository: true,
+				Clock:             deps.Clock,
+				Logger:            log,
 			},
 			Store:        store,
 			FactoryState: fsReader,

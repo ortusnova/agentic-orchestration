@@ -882,3 +882,49 @@ goals:
 		t.Fatalf("expected 1 eligible spawn for active-change-00, got %+v", plan.EligibleSpawns)
 	}
 }
+
+func TestPlannerSkipsSlicesWithoutRepositoryWhenRequired(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	goalsYAML := `schema_version: 1
+node: example-node
+autonomy_defaults:
+  default_work_class: autonomous-feature
+goals:
+  - id: g-no-repo
+    priority: 1
+    status: active
+    default_work_class: autonomous-feature
+    outcome: Multi-repo goal without a single target repository
+    linked_changes: [multi-repo-change]
+`
+	planner := &PlannerSteward{
+		Config: PlannerConfig{
+			DeployEnv:         "prod",
+			RequireRepository: true,
+			Clock:             func() time.Time { return now },
+			Logger:            discardSlog(),
+		},
+		Store: &fakePlanningStore{
+			goals: goalsYAML,
+			changes: []ChangeSnapshot{{
+				ID:            "multi-repo-change",
+				TasksMarkdown: "- [ ] 1.1 Implement feature across repos\n",
+			}},
+		},
+		FactoryState: fakeFactoryState{state: FactoryState{}},
+	}
+	snap, err := planner.LoadContext(context.Background(), PlannerInput{Trigger: "schedule"})
+	if err != nil {
+		t.Fatalf("LoadContext: %v", err)
+	}
+	plan, err := planner.PlanSlices(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("PlanSlices: %v", err)
+	}
+	if len(plan.EligibleSpawns) != 0 {
+		t.Fatalf("expected 0 eligible spawns when repository is missing, got %+v", plan.EligibleSpawns)
+	}
+	if len(plan.SkippedSlices) != 1 || plan.SkippedSlices[0].Reason != SkipReasonMissingRepository {
+		t.Fatalf("expected 1 skipped slice with reason %q, got %+v", SkipReasonMissingRepository, plan.SkippedSlices)
+	}
+}
