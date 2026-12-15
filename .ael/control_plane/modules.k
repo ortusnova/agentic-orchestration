@@ -503,6 +503,7 @@ ael.Operation(ref.component("api_http"), "authenticate_request") {
     calls = [
         ref.component("api_http").operation("handle_story_decision"),
         ref.component("api_http").operation("handle_gate_decision"),
+        ref.component("api_http").operation("handle_boundary_proposal_review"),
     ]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }
@@ -619,4 +620,51 @@ impl.Bind(ref.component("story_dispatcher").operation("authorize_pre_execute")) 
         impl.symbol("TestDispatchStory_ApprovalFailuresFailClosed"),
         impl.symbol("TestDispatchStory_ScopeUnknownWorkClassAndConcurrencyFailClosed"),
     ]
+}
+
+# ============================================================================
+# Generic Two-Stage Boundary-Proposal Review Surface Contract (Stage 1 Design)
+# ============================================================================
+
+ael.Operation(ref.component("api_domain"), "validate_boundary_proposal") {
+    title = "Validate & Extract Generic Boundary Proposal Review"
+    statement = "Validates and extracts tool-agnostic Stage 1 boundary-proposal review records (PR URL, touched proposal paths, optional boundary_diff_summary, breaking_change, and waiting Stage 2 stories) with zero AEL runtime coupling."
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+impl.Bind(ref.component("api_domain").operation("validate_boundary_proposal")) {
+    code = [
+        impl.symbol("BoundaryProposalReview", file="control-plane/internal/api/domain/boundary_proposal.go"),
+        impl.symbol("ValidateBoundaryProposalReview", file="control-plane/internal/api/domain/boundary_proposal.go"),
+    ]
+    verified_by = [impl.symbol("TestBoundaryProposalReviewContract")]
+}
+
+ael.Operation(ref.component("api_http"), "handle_boundary_proposal_review") {
+    title = "Serve Generic Two-Stage Boundary Proposal Review Surface"
+    statement = "Surfaces generic Stage 1 boundary proposals and waiting Stage 2 stories over authenticated control_api routes while enforcing RBAC approval custody and preserving forge CODEOWNERS merge protection."
+    calls = [
+        ref.component("api_domain").operation("validate_boundary_proposal"),
+        ref.component("api_store").operation("persist_approval_decision"),
+    ]
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+impl.Bind(ref.component("api_http").operation("handle_boundary_proposal_review")) {
+    code = [
+        impl.symbol("BoundaryProposalReviewDTO", file="control-plane/internal/api/http/boundary_proposals.go"),
+        impl.symbol("BoundaryProposalReviewService", file="control-plane/internal/api/http/boundary_proposals.go"),
+        impl.symbol("ToBoundaryProposalReviewDTO", file="control-plane/internal/api/http/boundary_proposals.go"),
+    ]
+    verified_by = [impl.symbol("TestBoundaryProposalReviewServiceContract")]
+}
+
+ael.Operation(ref.component("ao_cli"), "format_boundary_proposal_inbox") {
+    title = "Format Generic Boundary Proposal Summary in ao inbox"
+    statement = "Renders tool-agnostic Stage 1 boundary proposal summaries (breaking flag, touched path count, waiting Stage 2 stories, and PR review link) in ao inbox output."
+}
+
+impl.Bind(ref.component("ao_cli").operation("format_boundary_proposal_inbox")) {
+    code = [impl.symbol("FormatBoundaryProposalSummary", file="control-plane/internal/aocli/boundary_proposals.go")]
+    verified_by = [impl.symbol("TestFormatBoundaryProposalSummaryContract")]
 }
