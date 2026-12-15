@@ -1245,3 +1245,24 @@ func TestWorkClassHardeningEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateEngineeringWorkClassAllowsResearchAndPlanningRefusesOps(t *testing.T) {
+	cat, err := workclass.LoadPresets()
+	if err != nil {
+		t.Fatalf("LoadPresets: %v", err)
+	}
+	rs, ok := cat.Get(workclass.PresetResearchSpike)
+	if !ok {
+		t.Fatal("missing research-spike preset")
+	}
+	if err := validateEngineeringWorkClass(rs); err != nil {
+		t.Fatalf("validateEngineeringWorkClass(research-spike) failed: %v", err)
+	}
+	opsWC, ok := cat.Get(workclass.PresetOpsTriage)
+	if !ok {
+		t.Fatal("missing ops-triage preset")
+	}
+	if err := validateEngineeringWorkClass(opsWC); err == nil {
+		t.Fatal("expected ops-triage deliverable_adapter=ops to be rejected by engineering adapter")
+	}
+}
