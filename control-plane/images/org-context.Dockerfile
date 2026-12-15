@@ -5,7 +5,7 @@
 # readOnlyRootFilesystem-ready with writable /var/lib/org-context and /tmp, and
 # zero upstream LLM provider keys.
 # Build from the repository root: make -C control-plane images.
-FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS wheel
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS wheel
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_PREFERENCE=only-managed UV_LINK_MODE=copy
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-pip && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir --break-system-packages 'uv>=0.9' \
@@ -20,7 +20,7 @@ COPY org-context/src/ src/
 RUN uv build --wheel --python 3.12 \
  && uv pip install --compile-bytecode --python /opt/org-context/bin/python --no-deps dist/*.whl
 
-FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="org-context" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
