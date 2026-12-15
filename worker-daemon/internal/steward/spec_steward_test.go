@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -653,5 +654,99 @@ func TestSpecStewardRejectsSymlinkMutationToProtectedFile(t *testing.T) {
 	}
 	if status := strings.TrimSpace(runGitOutput(t, repoDir, "status", "--porcelain")); status != "" {
 		t.Fatalf("working tree left dirty after rejected symlink mutation:\n%s", status)
+	}
+}
+
+func TestSpecStewardCompactsLargeStoreSnapshotAndHydratesArchiveFiles(t *testing.T) {
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	bulkProposal := strings.Repeat("# Proposal section\nDetails about architecture and rollout.\n", 600) // ~35 KiB
+	bulkDesign := strings.Repeat("# Design section\nDetailed component diagrams and trade-offs.\n", 600) // ~36 KiB
+
+	files := map[string]string{
+		"goals.yaml": `
+schema_version: 1
+node: ortus-nova
+goals:
+  - id: g-delivered
+    priority: 1
+    status: done
+    default_work_class: feature
+    outcome: Delivered change ready to archive
+    linked_changes: [delivered-change]
+`,
+		"openspec/changes/delivered-change/proposal.md":              bulkProposal,
+		"openspec/changes/delivered-change/design.md":                bulkDesign,
+		"openspec/changes/delivered-change/tasks.md":                 "- [x] 1.1 Shipped\n",
+		"openspec/changes/delivered-change/specs/extra/spec.md":      "# Spec delta\n",
+		"openspec/changes/superseded-change/proposal.md":             bulkProposal + "\n**Superseded-By**: `delivered-change`\n",
+		"openspec/changes/superseded-change/tasks.md":                "- [ ] 1.1 Obsolete\n",
+		"openspec/changes/dup-change/proposal.md":                    bulkProposal,
+		"openspec/changes/dup-change/tasks.md":                       "- [ ] 1.1 Pending\n",
+		"openspec/changes/archive/2026-11-01-dup-change/proposal.md": bulkProposal,
+	}
+	for i := range 55 {
+		id := fmt.Sprintf("active-bulk-%02d", i)
+		files["openspec/changes/"+id+"/proposal.md"] = bulkProposal
+		files["openspec/changes/"+id+"/design.md"] = bulkDesign
+		files["openspec/changes/"+id+"/tasks.md"] = fmt.Sprintf("- [ ] %d.1 Active task\n", i+1)
+	}
+	for i := range 55 {
+		id := fmt.Sprintf("archived-bulk-%02d", i)
+		files["openspec/changes/archive/2026-10-01-"+id+"/proposal.md"] = bulkProposal
+		files["openspec/changes/archive/2026-10-01-"+id+"/design.md"] = bulkDesign
+	}
+
+	repoDir := initTestPlanningRepo(t, files, nil)
+	store := &GitPlanningStore{Dir: repoDir}
+	steward := &SpecSteward{
+		Config: SpecStewardConfig{
+			DeployEnv: "prod",
+			Clock:     func() time.Time { return now },
+			Logger:    discardSlog(),
+		},
+		Store:        store,
+		Writer:       store,
+		FactoryState: fakeFactoryState{state: FactoryState{}},
+	}
+
+	snap, err := steward.InspectStore(context.Background(), SpecStewardInput{Trigger: TriggerHygieneScheduled})
+	if err != nil {
+		t.Fatalf("InspectStore failed: %v", err)
+	}
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal SpecSnapshot: %v", err)
+	}
+	if len(encoded) >= 512<<10 {
+		t.Fatalf("compacted SpecSnapshot too large: %d bytes (want < 512 KiB)", len(encoded))
+	}
+	for _, ch := range snap.Changes {
+		if ch.Proposal != "" || ch.Design != "" || len(ch.Files) != 0 {
+			t.Fatalf("uncompacted change leaked into SpecSnapshot: id=%s prop=%d design=%d files=%d",
+				ch.ID, len(ch.Proposal), len(ch.Design), len(ch.Files))
+		}
+		if ch.Archived && ch.TasksMarkdown != "" {
+			t.Fatalf("archived change leaked tasks_markdown into SpecSnapshot: %s", ch.ID)
+		}
+	}
+
+	// Simulate Hatchet step boundary JSON round-trip before ComputeHygiene.
+	var roundTripped SpecSnapshot
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatalf("unmarshal SpecSnapshot: %v", err)
+	}
+	plan, err := steward.ComputeHygiene(context.Background(), roundTripped)
+	if err != nil {
+		t.Fatalf("ComputeHygiene failed: %v", err)
+	}
+	if len(plan.ArchivedChanges) != 1 || plan.ArchivedChanges[0].ChangeID != "delivered-change" {
+		t.Fatalf("expected delivered-change archived, got %+v", plan.ArchivedChanges)
+	}
+	// All 4 files (proposal.md, design.md, tasks.md, specs/extra/spec.md) must be hydrated and archived.
+	if plan.ArchivedChanges[0].FileCount != 4 {
+		t.Fatalf("expected 4 hydrated files archived for delivered-change, got %d", plan.ArchivedChanges[0].FileCount)
+	}
+	if plan.Triage.SupersededCount != 2 {
+		t.Fatalf("expected 2 superseded changes (superseded-change + dup-change), got %+v", plan.Triage)
 	}
 }

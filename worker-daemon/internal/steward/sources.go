@@ -183,6 +183,13 @@ func (s *HTTPPlanningStore) ListChanges(ctx context.Context) ([]ChangeSnapshot, 
 		return nil, err
 	}
 	for i := range snap.Changes {
+		if snap.Changes[i].Archived {
+			snap.Changes[i].Proposal = ""
+			snap.Changes[i].Design = ""
+			snap.Changes[i].TasksMarkdown = ""
+			snap.Changes[i].Files = nil
+			continue
+		}
 		if snap.Changes[i].Files == nil {
 			snap.Changes[i].Files = make(map[string][]byte)
 		}
@@ -511,6 +518,12 @@ func (s *GitPlanningStore) readChangeDir(ctx context.Context, id, relDir, absDir
 	}
 
 	snap.SupersededBy = extractSupersededBy(snap.Proposal, snap.Design)
+	if archived {
+		snap.Proposal = ""
+		snap.Design = ""
+		snap.TasksMarkdown = ""
+		snap.Files = nil
+	}
 	if gitTime, ok := s.gitLastCommitTime(ctx, relDir); ok {
 		snap.UpdatedAt = gitTime
 	} else {

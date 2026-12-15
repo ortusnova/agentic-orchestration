@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -255,8 +256,10 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		Payload:           req.Raw,
 		Parents:           parents,
 	}
-	if !w.send(stepCtx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_STARTED, "{}", nil, nil) {
-		log.Warn("the engine did not take the step's start; not running it")
+	if err := w.send(stepCtx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_STARTED, "{}", nil, nil); err != nil {
+		log.Warn("the engine did not take the step's start; not running it",
+			slog.String("grpc_code", status.Code(err).String()),
+			slog.String("error", Redact(err.Error())))
 		return
 	}
 	log.Info("step started", slog.String("deliverable_step", action.Step))
@@ -266,8 +269,12 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 	if errors.Is(context.Cause(stepCtx), errEngineCancelled) {
 		if workerCtx.Err() == nil {
 			log.Info("step cancelled by engine", slog.Duration("took", time.Since(started)))
-			if !w.send(workerCtx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_CANCELLED, failurePayload(ErrorKindCancel, action.Step, req.WorkstreamID, errEngineCancelled), nil, nil) {
-				log.Warn("the engine did not take the step's cancellation")
+			cancelPayload := failurePayload(ErrorKindCancel, action.Step, req.WorkstreamID, errEngineCancelled)
+			if serr := w.send(workerCtx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_CANCELLED, cancelPayload, nil, nil); serr != nil {
+				log.Warn("the engine did not take the step's cancellation",
+					slog.String("grpc_code", status.Code(serr).String()),
+					slog.Int("payload_bytes", len(cancelPayload)),
+					slog.String("error", Redact(serr.Error())))
 			}
 		}
 		return
@@ -313,8 +320,18 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		w.sendFailed(reportCtx, client, a, payload, ErrorKindHumanWait, nil)
 		return
 	}
-	if !w.send(reportCtx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED, payload, nil, nil) {
-		log.Warn("the engine did not take the step's output")
+	if serr := w.send(reportCtx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED, payload, nil, nil); serr != nil {
+		log.Warn("the engine did not take the step's output",
+			slog.String("grpc_code", status.Code(serr).String()),
+			slog.Int("payload_bytes", len(payload)),
+			slog.String("error", Redact(serr.Error())))
+		if isPayloadTooLargeErr(serr) || !retryable(status.Code(serr)) {
+			// Permanent rejection (e.g. gRPC max message size exceeded): fail
+			// fast with a compact error instead of letting the step sit until
+			// its execution timeout expires and burns retries.
+			rejectErr := fmt.Errorf("step output rejected by engine (%s, %d bytes): %w", status.Code(serr), len(payload), serr)
+			w.sendFailed(reportCtx, client, a, failurePayload(ErrorKindFail, action.Step, req.WorkstreamID, rejectErr), ErrorKindFail, nil)
+		}
 		return
 	}
 	log.Info("step completed", slog.String("deliverable_step", action.Step), slog.Duration("took", time.Since(started)))
@@ -345,14 +362,29 @@ func humanWait(out any) (bool, string) {
 // a quota stop, a human wait or a plain failure is never retried.
 func (w *Worker) sendFailed(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction, payload string, kind ErrorKind, retryAfterMs *int64) {
 	notRetry := ShouldNotRetry(kind)
-	if !w.send(ctx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED, payload, &notRetry, retryAfterMs) {
-		w.log.Warn("the engine did not take the step's failure", slog.String("kind", string(kind)))
+	if err := w.send(ctx, client, a, dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED, payload, &notRetry, retryAfterMs); err != nil {
+		w.log.Warn("the engine did not take the step's failure",
+			slog.String("kind", string(kind)),
+			slog.String("grpc_code", status.Code(err).String()),
+			slog.Int("payload_bytes", len(payload)),
+			slog.String("error", Redact(err.Error())))
 	}
+}
+
+// isPayloadTooLargeErr reports whether a gRPC ResourceExhausted error is a
+// deterministic message-size limit rejection (client MaxCallSendMsgSize or
+// server MaxRecvMsgSize) that retrying will never cure.
+func isPayloadTooLargeErr(err error) bool {
+	if status.Code(err) != codes.ResourceExhausted {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "larger than max") || strings.Contains(msg, "message size") || strings.Contains(msg, "payload")
 }
 
 // send reports one step event, retrying a failure the engine may take again
 // for about two seconds.
-func (w *Worker) send(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction, typ dispatcher.StepActionEventType, payload string, shouldNotRetry *bool, retryAfterMs *int64) bool {
+func (w *Worker) send(ctx context.Context, client dispatcher.DispatcherClient, a *dispatcher.AssignedAction, typ dispatcher.StepActionEventType, payload string, shouldNotRetry *bool, retryAfterMs *int64) error {
 	retry := a.GetRetryCount()
 	ev := &dispatcher.StepActionEvent{
 		WorkerId:          w.WorkerID(),
@@ -374,14 +406,14 @@ func (w *Worker) send(ctx context.Context, client dispatcher.DispatcherClient, a
 		_, err := client.SendStepActionEvent(cctx, ev)
 		cancel()
 		if err == nil {
-			return true
+			return nil
 		}
-		if ctx.Err() != nil || !retryable(status.Code(err)) || backoff >= 2*time.Second {
-			return false
+		if ctx.Err() != nil || isPayloadTooLargeErr(err) || !retryable(status.Code(err)) || backoff >= 2*time.Second {
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return ctx.Err()
 		case <-time.After(backoff):
 		}
 		backoff *= 2

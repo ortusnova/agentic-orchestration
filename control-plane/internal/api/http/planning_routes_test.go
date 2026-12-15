@@ -124,6 +124,9 @@ func TestPlanningStoreSnapshot_StewardSourcesContract(t *testing.T) {
 	if !archived.Archived || archived.ID != "legacy-change" || archived.ArchiveName != "2026-05-01-legacy-change" || archived.SupersededBy != "work-ledger" {
 		t.Fatalf("unexpected archived change snapshot: %+v", archived)
 	}
+	if archived.Proposal != "" || archived.Design != "" || archived.TasksMarkdown != "" {
+		t.Fatalf("archived change snapshot should omit markdown bodies to bound payload size: %+v", archived)
+	}
 }
 
 func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *testing.T) {

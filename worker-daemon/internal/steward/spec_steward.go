@@ -242,6 +242,7 @@ func (s *SpecSteward) InspectStore(ctx context.Context, in SpecStewardInput) (Sp
 	if err != nil {
 		return SpecSnapshot{}, fmt.Errorf("steward: list planning_store changes: %w", err)
 	}
+	changes = compactSpecChanges(changes)
 
 	openSpecDir := strings.TrimSpace(s.Config.OpenSpecDir)
 	if openSpecDir == "" {
@@ -347,7 +348,7 @@ func (s *SpecSteward) InspectStore(ctx context.Context, in SpecStewardInput) (Sp
 // guarded file mutation set. Every mutation path is strictly validated against
 // ValidateMutablePlanningPath so openspec/decisions/ and keys.yaml can never be
 // mutated.
-func (s *SpecSteward) ComputeHygiene(_ context.Context, snap SpecSnapshot) (SpecHygienePlan, error) {
+func (s *SpecSteward) ComputeHygiene(ctx context.Context, snap SpecSnapshot) (SpecHygienePlan, error) {
 	if s == nil {
 		return SpecHygienePlan{}, errors.New("steward: spec-steward is nil")
 	}
@@ -391,6 +392,7 @@ func (s *SpecSteward) ComputeHygiene(_ context.Context, snap SpecSnapshot) (Spec
 	var mutations []FileMutation
 	remainingChanges := make([]ChangeSnapshot, 0, len(activeChanges))
 	archiveDate := snap.EvaluatedAt.UTC().Format("2006-01-02")
+	var hydratedFiles map[string]map[string][]byte
 
 	for _, ch := range activeChanges {
 		updatedTasks := ch.TasksMarkdown
@@ -413,8 +415,24 @@ func (s *SpecSteward) ComputeHygiene(_ context.Context, snap SpecSnapshot) (Spec
 		// this change ID.
 		if totalTasks > 0 && uncheckedTasks == 0 && hasDeliveredEvidence && !inFlightByChange[ch.ID] && !alreadyArchived {
 			archiveDir := path.Join(snap.OpenSpecDir, "changes", "archive", fmt.Sprintf("%s-%s", archiveDate, ch.ID))
-			archiveFiles := make(map[string][]byte, len(ch.Files))
-			maps.Copy(archiveFiles, ch.Files)
+			sourceFiles := ch.Files
+			if len(sourceFiles) == 0 && s.Store != nil {
+				if hydratedFiles == nil {
+					hydratedFiles = make(map[string]map[string][]byte)
+					fullChanges, lerr := s.Store.ListChanges(ctx)
+					if lerr != nil {
+						return SpecHygienePlan{}, fmt.Errorf("steward: hydrate files for archive %s: %w", ch.ID, lerr)
+					}
+					for _, fc := range fullChanges {
+						if !fc.Archived && len(fc.Files) > 0 {
+							hydratedFiles[fc.ID] = fc.Files
+						}
+					}
+				}
+				sourceFiles = hydratedFiles[ch.ID]
+			}
+			archiveFiles := make(map[string][]byte, len(sourceFiles)+1)
+			maps.Copy(archiveFiles, sourceFiles)
 			if updatedTasks != "" {
 				archiveFiles["tasks.md"] = []byte(updatedTasks)
 			}
@@ -1051,6 +1069,39 @@ func buildHygienePRBody(snap SpecSnapshot, plan SpecHygienePlan) string {
 	b.WriteString("\n> Decision records (`openspec/decisions/`) and signing keys (`keys.yaml`) were not modified.\n")
 	_ = snap
 	return b.String()
+}
+
+// compactSpecChanges strips bulky proposal/design/Files payloads from
+// SpecSnapshot.Changes so the durable Hatchet step output stays compact even
+// on large planning stores. SupersededBy is already extracted by PlanningStore;
+// archived changes keep only metadata, and ComputeHygiene lazily hydrates full
+// Files from s.Store only for changes that actually qualify for archiving.
+func compactSpecChanges(changes []ChangeSnapshot) []ChangeSnapshot {
+	if len(changes) == 0 {
+		return nil
+	}
+	out := make([]ChangeSnapshot, 0, len(changes))
+	for _, ch := range changes {
+		if ch.Archived {
+			out = append(out, ChangeSnapshot{
+				ID:           ch.ID,
+				Path:         ch.Path,
+				UpdatedAt:    ch.UpdatedAt,
+				Archived:     true,
+				ArchiveName:  ch.ArchiveName,
+				SupersededBy: ch.SupersededBy,
+			})
+			continue
+		}
+		out = append(out, ChangeSnapshot{
+			ID:            ch.ID,
+			Path:          ch.Path,
+			TasksMarkdown: ch.TasksMarkdown,
+			UpdatedAt:     ch.UpdatedAt,
+			SupersededBy:  ch.SupersededBy,
+		})
+	}
+	return out
 }
 
 func normalizeLineEndings(s string) string {
