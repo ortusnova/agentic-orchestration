@@ -19,10 +19,8 @@ import sys
 # Host-contextual p1 patterns avoid false positives on p1-buildkit (required
 # literally by homelab/ci_runner.py in .forgejo/workflows/build.yml), incident
 # severity "p1", ACP permission ID "p1", and RFC1918 CIDR deny-lists.
-# The negative lookahead on taichi preserves the registered GitHub Actions
-# self-hosted runner label `taichi-warm-vm` in .github/workflows/ci.yml.
 FORBIDDEN_PATTERNS = (
-    re.compile(r"\b" + "tai" + "chi" + r"\b(?!-warm-vm\b)", re.IGNORECASE),
+    re.compile(r"\b" + "tai" + "chi" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "pell" + "r" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "bri" + "an" + r"(?:-?" + "cap" + "pello" + r")?\b", re.IGNORECASE),
     re.compile("bri" + "an" + "cap" + "pello", re.IGNORECASE),
