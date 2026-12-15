@@ -244,6 +244,9 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err != nil {
 		return nil, err
 	}
+	if wopt.Steward != nil {
+		wopt.Steward.BindWorker(worker)
+	}
 	backendLabel := "smolvm"
 	if cfg.Backend == config.BackendK8sSandbox {
 		backendLabel = "gvisor"

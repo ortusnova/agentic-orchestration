@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -23,6 +24,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
+	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
@@ -412,19 +414,22 @@ type RunnerDependencies struct {
 // steward-workflows.yaml, release-steward.json, and workclasses.json inside
 // the unified worker-daemon binary.
 type Runner struct {
-	cfg            RunnerConfig
-	log            *slog.Logger
-	deliverables   *deliverable.Registry
-	opsAdapter     *ops.Adapter
-	releaseSteward *releasesteward.Workflow
-	specSteward    *SpecSteward
-	plannerSteward *PlannerSteward
-	registry       *hatchet.Registry
-	worker         *hatchet.Worker
-	steps          []hatchet.Step
-	workflows      []string
-	dryRunByWF     map[string]bool
-	protectedPaths []string
+	cfg                  RunnerConfig
+	log                  *slog.Logger
+	deliverables         *deliverable.Registry
+	opsAdapter           *ops.Adapter
+	releaseSteward       *releasesteward.Workflow
+	specSteward          *SpecSteward
+	plannerSteward       *PlannerSteward
+	plannerSpawnerCustom bool
+	plannerInboxCustom   bool
+	hatchetSvc           *workerHatchetServices
+	registry             *hatchet.Registry
+	worker               *hatchet.Worker
+	steps                []hatchet.Step
+	workflows            []string
+	dryRunByWF           map[string]bool
+	protectedPaths       []string
 }
 
 // NewRunner wires all enabled steward workflows, step handlers, protected_paths
@@ -856,21 +861,93 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	}
 
 	cfg.Workflows = wfCfg
-	return &Runner{
-		cfg:            cfg,
-		log:            log,
-		deliverables:   deliverables,
-		opsAdapter:     opsAdapter,
-		releaseSteward: rsWF,
-		specSteward:    specSt,
-		plannerSteward: plannerSt,
-		registry:       hatchetReg,
-		worker:         worker,
-		steps:          allSteps,
-		workflows:      registered,
-		dryRunByWF:     dryRunMap,
-		protectedPaths: protectedPaths,
-	}, nil
+	hatchetSvc := &workerHatchetServices{}
+	r := &Runner{
+		cfg:                  cfg,
+		log:                  log,
+		deliverables:         deliverables,
+		opsAdapter:           opsAdapter,
+		releaseSteward:       rsWF,
+		specSteward:          specSt,
+		plannerSteward:       plannerSt,
+		plannerSpawnerCustom: deps.PlannerSpawner != nil,
+		plannerInboxCustom:   deps.PlannerInbox != nil,
+		hatchetSvc:           hatchetSvc,
+		registry:             hatchetReg,
+		worker:               worker,
+		steps:                allSteps,
+		workflows:            registered,
+		dryRunByWF:           dryRunMap,
+		protectedPaths:       protectedPaths,
+	}
+	if worker != nil {
+		r.BindWorker(worker)
+	}
+	return r, nil
+}
+
+// BindWorker associates a Hatchet worker with the runner so planner-steward's
+// default HatchetWorkstreamSpawner and EventOperatorInbox resolve live Hatchet
+// services over the worker's connection. Callers that run stewards embedded
+// inside another HatchetRuntime (SkipWorkerInit: true) call BindWorker once
+// the shared worker is created. Explicit PlannerSpawner or PlannerInbox
+// dependencies supplied to NewRunner are never overwritten.
+func (r *Runner) BindWorker(w *hatchet.Worker) {
+	if r == nil || w == nil {
+		return
+	}
+	if r.hatchetSvc == nil {
+		r.hatchetSvc = &workerHatchetServices{}
+	}
+	r.hatchetSvc.bind(w)
+	if r.plannerSteward != nil {
+		if !r.plannerSpawnerCustom {
+			r.plannerSteward.Spawner = &HatchetWorkstreamSpawner{Services: r.hatchetSvc}
+		}
+		if !r.plannerInboxCustom {
+			r.plannerSteward.Inbox = &EventOperatorInbox{Events: r.hatchetSvc}
+		}
+	}
+}
+
+// workerHatchetServices lazily resolves *hatchet.Services from a bound
+// *hatchet.Worker so HatchetWorkstreamSpawner and EventOperatorInbox can be
+// wired before the worker dials Hatchet and survive reconnects.
+type workerHatchetServices struct {
+	mu     sync.RWMutex
+	worker *hatchet.Worker
+}
+
+func (s *workerHatchetServices) bind(w *hatchet.Worker) {
+	s.mu.Lock()
+	s.worker = w
+	s.mu.Unlock()
+}
+
+func (s *workerHatchetServices) services() (*hatchet.Services, error) {
+	s.mu.RLock()
+	w := s.worker
+	s.mu.RUnlock()
+	if w == nil {
+		return nil, errors.New("steward: hatchet worker is not bound")
+	}
+	return w.Services(), nil
+}
+
+func (s *workerHatchetServices) TriggerWorkflow(ctx context.Context, name string, input any) (string, error) {
+	svc, err := s.services()
+	if err != nil {
+		return "", err
+	}
+	return svc.TriggerWorkflow(ctx, name, input)
+}
+
+func (s *workerHatchetServices) PushEvent(ctx context.Context, key string, payload any) (*events.Event, error) {
+	svc, err := s.services()
+	if err != nil {
+		return nil, err
+	}
+	return svc.PushEvent(ctx, key, payload)
 }
 
 // Workflows returns the ordered list of enabled steward workflow names.

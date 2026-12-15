@@ -11,8 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
 // Default planner policy guardrails applied when goals.yaml or caller policy
@@ -389,26 +393,129 @@ type WorkflowTriggerer interface {
 // HatchetWorkstreamSpawner triggers child workstream workflows through Hatchet.
 type HatchetWorkstreamSpawner struct {
 	Services     WorkflowTriggerer
-	WorkflowName string // defaults to "engineering"
+	WorkflowName string // defaults to backend-scoped engineering workflow ("engineering-gvisor" / "engineering-smolvm")
 }
 
-// SpawnWorkstream triggers the configured Hatchet workflow for req.
+// SpawnWorkstream triggers the configured Hatchet workflow for req, formatting
+// both top-level StepEnvelope scheduling fields and the nested StorySpec under
+// "input" so engineering:prepare_workspace can execute it directly.
 func (h *HatchetWorkstreamSpawner) SpawnWorkstream(ctx context.Context, req SpawnWorkstreamRequest) (SpawnWorkstreamResult, error) {
 	if h == nil || h.Services == nil {
 		return SpawnWorkstreamResult{}, errors.New("steward: hatchet workflow triggerer is nil")
 	}
-	wf := strings.TrimSpace(h.WorkflowName)
+	backend := resolveSpawnBackend(req)
+	explicitWF := strings.TrimSpace(h.WorkflowName)
+	wf := explicitWF
 	if wf == "" {
-		wf = "engineering"
+		wf = hatchet.EngineeringWorkflowNameForBackend(backend)
 	}
-	runID, err := h.Services.TriggerWorkflow(ctx, wf, req)
+	workstreamID := fmt.Sprintf("%s--%s", req.GoalID, req.PlanFingerprint)
+	payload := buildSpawnWorkstreamPayload(req, workstreamID, backend)
+	runID, err := h.Services.TriggerWorkflow(ctx, wf, payload)
+	if err != nil && explicitWF == "" && wf == hatchet.EngineeringWorkflowNameForBackend("smolvm") && status.Code(err) == codes.NotFound {
+		runID, err = h.Services.TriggerWorkflow(ctx, hatchet.EngineeringWorkflowName, payload)
+	}
 	if err != nil {
 		return SpawnWorkstreamResult{}, err
 	}
 	return SpawnWorkstreamResult{
-		WorkstreamID:    fmt.Sprintf("%s--%s", req.GoalID, req.PlanFingerprint),
+		WorkstreamID:    workstreamID,
 		WorkflowRunID:   runID,
 		PlanFingerprint: req.PlanFingerprint,
 		WorkClass:       req.WorkClass,
 	}, nil
+}
+
+func resolveSpawnBackend(req SpawnWorkstreamRequest) string {
+	if strings.EqualFold(strings.TrimSpace(req.Metadata["backend"]), "smolvm") ||
+		strings.EqualFold(strings.TrimSpace(req.Metadata["nested"]), "true") {
+		return "smolvm"
+	}
+	return "gvisor"
+}
+
+func sanitizePlannerStoryID(workstreamID string) string {
+	var b strings.Builder
+	b.Grow(min(len(workstreamID)+3, 128))
+	for _, r := range workstreamID {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.ReplaceAll(b.String(), "..", "-")
+	if out == "" || ((out[0] < 'a' || out[0] > 'z') && (out[0] < 'A' || out[0] > 'Z')) {
+		out = "ws-" + out
+	}
+	if len(out) > 128 {
+		out = out[:128]
+	}
+	return out
+}
+
+func buildSpawnWorkstreamPayload(req SpawnWorkstreamRequest, workstreamID, backend string) map[string]any {
+	storyID := sanitizePlannerStoryID(workstreamID)
+	baseBranch := strings.TrimSpace(req.Metadata["base_branch"])
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	branch := "ao/" + storyID
+	description := strings.TrimSpace(req.Description)
+	if description == "" {
+		description = req.Title
+	}
+	nestedSpec := map[string]any{
+		"story_id":            storyID,
+		"repository":          req.Repository,
+		"base_branch":         baseBranch,
+		"branch":              branch,
+		"title":               req.Title,
+		"description":         description,
+		"acceptance_criteria": description,
+		"work_class_id":       string(req.WorkClass),
+		"goal_id":             req.GoalID,
+		"slice_key":           req.SliceKey,
+		"plan_fingerprint":    req.PlanFingerprint,
+	}
+	if req.ChangeID != "" {
+		nestedSpec["change_id"] = req.ChangeID
+	}
+	if len(req.TargetPaths) > 0 {
+		nestedSpec["target_paths"] = req.TargetPaths
+	}
+	payload := map[string]any{
+		"deploy_env":       req.DeployEnv,
+		"node":             req.Node,
+		"workstream_id":    workstreamID,
+		"story_id":         storyID,
+		"branch":           branch,
+		"backend":          backend,
+		"nested":           backend == "smolvm",
+		"goal_id":          req.GoalID,
+		"slice_key":        req.SliceKey,
+		"plan_fingerprint": req.PlanFingerprint,
+		"work_class":       string(req.WorkClass),
+		"work_class_id":    string(req.WorkClass),
+		"title":            req.Title,
+		"description":      description,
+		"repository":       req.Repository,
+		"spawn_depth":      req.SpawnDepth,
+		"current_open_prs": req.CurrentOpenPRs,
+		"input":            nestedSpec,
+	}
+	if req.ChangeID != "" {
+		payload["change_id"] = req.ChangeID
+	}
+	if req.ParentWorkstreamID != "" {
+		payload["parent_workstream_id"] = req.ParentWorkstreamID
+	}
+	if len(req.TargetPaths) > 0 {
+		payload["target_paths"] = req.TargetPaths
+	}
+	if len(req.Metadata) > 0 {
+		payload["metadata"] = req.Metadata
+	}
+	return payload
 }

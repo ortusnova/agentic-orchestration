@@ -754,3 +754,189 @@ func TestRunnerRoleFilteringAndUnknownRoleFailsClosed(t *testing.T) {
 		t.Fatal("expected unknown steward role to fail closed")
 	}
 }
+
+type fakeWorkflowTriggerer struct {
+	mu    sync.Mutex
+	calls []struct {
+		name  string
+		input map[string]any
+	}
+	err error
+}
+
+func (f *fakeWorkflowTriggerer) TriggerWorkflow(_ context.Context, name string, input any) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return "", f.err
+	}
+	raw, _ := json.Marshal(input)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	f.calls = append(f.calls, struct {
+		name  string
+		input map[string]any
+	}{name: name, input: m})
+	return "run-triggered-1", nil
+}
+
+func TestRunnerWiresDefaultPlannerSpawnerAndInbox(t *testing.T) {
+	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, false)
+	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, false)
+	if err != nil {
+		t.Fatalf("LoadRunnerConfigFiles: %v", err)
+	}
+	cfg.Roles = []string{WorkflowPlannerSteward}
+
+	// Standalone mode: NewRunner builds a Hatchet worker and wires
+	// HatchetWorkstreamSpawner + EventOperatorInbox onto PlannerSteward automatically.
+	r, err := NewRunner(cfg, RunnerDependencies{Probe: fakeProbe{}})
+	if err != nil {
+		t.Fatalf("NewRunner standalone: %v", err)
+	}
+	if r.Worker() == nil {
+		t.Fatal("expected standalone runner to build Hatchet worker")
+	}
+	if r.PlannerSteward() == nil {
+		t.Fatal("expected PlannerSteward to be enabled")
+	}
+	if _, ok := r.PlannerSteward().Spawner.(*HatchetWorkstreamSpawner); !ok {
+		t.Fatalf("standalone PlannerSteward.Spawner = %T, want *HatchetWorkstreamSpawner", r.PlannerSteward().Spawner)
+	}
+	if _, ok := r.PlannerSteward().Inbox.(*EventOperatorInbox); !ok {
+		t.Fatalf("standalone PlannerSteward.Inbox = %T, want *EventOperatorInbox", r.PlannerSteward().Inbox)
+	}
+
+	// Embedded mode (SkipWorkerInit: true): starts without a worker, then BindWorker wires both.
+	embedded, err := NewRunner(cfg, RunnerDependencies{SkipWorkerInit: true})
+	if err != nil {
+		t.Fatalf("NewRunner embedded: %v", err)
+	}
+	if embedded.PlannerSteward().Spawner != nil {
+		t.Fatalf("embedded PlannerSteward.Spawner before BindWorker = %T, want nil", embedded.PlannerSteward().Spawner)
+	}
+	if _, ok := embedded.PlannerSteward().Inbox.(*MemoryOperatorInbox); !ok {
+		t.Fatalf("embedded PlannerSteward.Inbox before BindWorker = %T, want *MemoryOperatorInbox", embedded.PlannerSteward().Inbox)
+	}
+	embedded.BindWorker(r.Worker())
+	if _, ok := embedded.PlannerSteward().Spawner.(*HatchetWorkstreamSpawner); !ok {
+		t.Fatalf("embedded PlannerSteward.Spawner after BindWorker = %T, want *HatchetWorkstreamSpawner", embedded.PlannerSteward().Spawner)
+	}
+	if _, ok := embedded.PlannerSteward().Inbox.(*EventOperatorInbox); !ok {
+		t.Fatalf("embedded PlannerSteward.Inbox after BindWorker = %T, want *EventOperatorInbox", embedded.PlannerSteward().Inbox)
+	}
+
+	// Explicit overrides passed via RunnerDependencies are never overwritten.
+	customSpawner := &recordingSpawner{}
+	customInbox := &MemoryOperatorInbox{}
+	overridden, err := NewRunner(cfg, RunnerDependencies{
+		Probe:          fakeProbe{},
+		PlannerSpawner: customSpawner,
+		PlannerInbox:   customInbox,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner custom overrides: %v", err)
+	}
+	if overridden.PlannerSteward().Spawner != customSpawner {
+		t.Fatal("custom PlannerSpawner was overwritten")
+	}
+	if overridden.PlannerSteward().Inbox != customInbox {
+		t.Fatal("custom PlannerInbox was overwritten")
+	}
+}
+
+func TestHatchetWorkstreamSpawnerRoutingAndStorySpecPayload(t *testing.T) {
+	trig := &fakeWorkflowTriggerer{}
+	spawner := &HatchetWorkstreamSpawner{Services: trig}
+
+	baseReq := SpawnWorkstreamRequest{
+		DeployEnv:       "prod",
+		Node:            "example-node",
+		GoalID:          "g3-interactive",
+		ChangeID:        "interactive-sessions",
+		SliceKey:        "1.1",
+		PlanFingerprint: "pfp-0123456789abcdef0123456789abcdef",
+		WorkClass:       WorkClassAutonomousFeature,
+		Title:           "Add interactive session smoke test",
+		Description:     "Verify interactive session lifecycle end-to-end",
+		Repository:      "example/repo",
+		SpawnDepth:      1,
+		CurrentOpenPRs:  0,
+	}
+
+	res, err := spawner.SpawnWorkstream(context.Background(), baseReq)
+	if err != nil {
+		t.Fatalf("SpawnWorkstream(gvisor): %v", err)
+	}
+	if res.WorkflowRunID != "run-triggered-1" || res.WorkstreamID != "g3-interactive--pfp-0123456789abcdef0123456789abcdef" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	nestedReq := baseReq
+	nestedReq.Metadata = map[string]string{"nested": "true"}
+	if _, err := spawner.SpawnWorkstream(context.Background(), nestedReq); err != nil {
+		t.Fatalf("SpawnWorkstream(smolvm): %v", err)
+	}
+
+	explicit := &HatchetWorkstreamSpawner{Services: trig, WorkflowName: "engineering"}
+	if _, err := explicit.SpawnWorkstream(context.Background(), baseReq); err != nil {
+		t.Fatalf("SpawnWorkstream(explicit): %v", err)
+	}
+
+	if len(trig.calls) != 3 {
+		t.Fatalf("expected 3 TriggerWorkflow calls, got %d", len(trig.calls))
+	}
+	if trig.calls[0].name != "engineering-gvisor" {
+		t.Fatalf("call[0] workflow = %q, want engineering-gvisor", trig.calls[0].name)
+	}
+	if trig.calls[1].name != "engineering-smolvm" {
+		t.Fatalf("call[1] workflow = %q, want engineering-smolvm", trig.calls[1].name)
+	}
+	if trig.calls[2].name != "engineering" {
+		t.Fatalf("call[2] workflow = %q, want engineering", trig.calls[2].name)
+	}
+
+	nestedSpec, _ := trig.calls[0].input["input"].(map[string]any)
+	if nestedSpec == nil {
+		t.Fatalf("missing nested input StorySpec: %#v", trig.calls[0].input)
+	}
+	if nestedSpec["work_class_id"] != string(WorkClassAutonomousFeature) || nestedSpec["repository"] != "example/repo" {
+		t.Fatalf("unexpected nested StorySpec: %#v", nestedSpec)
+	}
+	if branch, _ := nestedSpec["branch"].(string); branch != "ao/g3-interactive--pfp-0123456789abcdef0123456789abcdef" {
+		t.Fatalf("nested branch = %q", branch)
+	}
+	if trig.calls[0].input["backend"] != "gvisor" || trig.calls[1].input["backend"] != "smolvm" || trig.calls[1].input["nested"] != true {
+		t.Fatalf("unexpected backend/nested envelope fields: call0=%#v call1=%#v", trig.calls[0].input, trig.calls[1].input)
+	}
+
+	// PolicyCheckedSpawner still blocks arch-boundary, protected paths, max_spawn_depth, and max_open_prs.
+	checked := &PolicyCheckedSpawner{
+		Policy: EffectivePlannerPolicy{
+			AllowedWorkClasses: []WorkClass{WorkClassAutonomousFeature, WorkClassBugfix},
+			MaxSpawnDepth:      2,
+			MaxOpenPRs:         2,
+		},
+		Inner: spawner,
+	}
+	archReq := baseReq
+	archReq.WorkClass = WorkClassArchBoundary
+	if _, err := checked.SpawnWorkstream(context.Background(), archReq); err == nil {
+		t.Fatal("expected arch-boundary spawn to be blocked")
+	}
+	protReq := baseReq
+	protReq.TargetPaths = []string{".ael/architecture.k"}
+	if _, err := checked.SpawnWorkstream(context.Background(), protReq); err == nil {
+		t.Fatal("expected protected path spawn to be blocked")
+	}
+	deepReq := baseReq
+	deepReq.SpawnDepth = 3
+	if _, err := checked.SpawnWorkstream(context.Background(), deepReq); err == nil {
+		t.Fatal("expected max_spawn_depth spawn to be blocked")
+	}
+	prCapReq := baseReq
+	prCapReq.CurrentOpenPRs = 2
+	if _, err := checked.SpawnWorkstream(context.Background(), prCapReq); err == nil {
+		t.Fatal("expected max_open_prs spawn to be blocked")
+	}
+}
