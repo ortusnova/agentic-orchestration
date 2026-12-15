@@ -457,26 +457,67 @@ impl.Bind(ref.component("nono")) {
 # ============================================================================
 
 impl.Bind(ref.component("acp_broker")) {
-    owns = [impl.glob("acp-broker/**")]
+    owns = [
+        impl.glob("acp-broker/Makefile"),
+        impl.glob("acp-broker/cmd/acp-broker/*.go"),
+        impl.glob("acp-broker/examples/pi/*.ts"),
+        impl.glob("acp-broker/internal/agentproc/*.go"),
+        impl.glob("acp-broker/internal/broker/*.go"),
+        impl.glob("acp-broker/internal/latest/*.go"),
+        impl.glob("acp-broker/internal/registry/*.go"),
+        impl.glob("acp-broker/internal/resume/*.go"),
+        impl.glob("acp-broker/internal/secrets/*.go"),
+        impl.glob("acp-broker/internal/sessionclient/*.go"),
+        impl.glob("acp-broker/internal/telemetry/*.go"),
+        impl.glob("acp-broker/internal/telemetry/otlp/*.go"),
+        impl.glob("acp-broker/internal/transcript/*.go"),
+        impl.glob("acp-broker/internal/transport/*.go"),
+    ]
 }
 
 impl.Bind(ref.component("smol_builder")) {
-    owns = [impl.glob("smol-builder/**")]
+    owns = [
+        impl.glob("smol-builder/Makefile"),
+        impl.glob("smol-builder/cmd/smol-builder/*.go"),
+        impl.glob("smol-builder/examples/go-libpq/ci/*.Dockerfile"),
+        impl.glob("smol-builder/internal/build/*.go"),
+        impl.glob("smol-builder/internal/latest/*.go"),
+        impl.glob("smol-builder/internal/runner/*.go"),
+        impl.glob("smol-builder/internal/stack/*.go"),
+        impl.glob("smol-builder/layers/*.go"),
+        impl.glob("smol-builder/layers/base/Dockerfile"),
+        impl.glob("smol-builder/layers/go/Dockerfile"),
+        impl.glob("smol-builder/layers/node/Dockerfile"),
+        impl.glob("smol-builder/layers/python/Dockerfile"),
+        impl.glob("smol-builder/layers/rust/Dockerfile"),
+    ]
 }
 
 impl.Bind(ref.component("openspec")) {
-    owns = [impl.glob("pkg/openspec/**")]
+    owns = [
+        impl.glob("pkg/openspec/Makefile"),
+        impl.glob("pkg/openspec/*.go"),
+        impl.glob("pkg/openspec/cmd/openspec-plan/*.go"),
+    ]
     code = [impl.symbol("Validate", file="pkg/openspec/validate.go")]
 }
 
 impl.Bind(ref.component("workclass_policy")) {
-    owns = [impl.glob("pkg/workclass/**")]
+    owns = [
+        impl.glob("pkg/workclass/Makefile"),
+        impl.glob("pkg/workclass/*.go"),
+        impl.glob("pkg/workclass/presets/*.json"),
+    ]
     code = [impl.symbol("NewPolicyEvaluator", file="pkg/workclass/evaluator.go")]
 }
 
 impl.Bind(ref.component("org_context")) {
     owns = [
-        impl.glob("org-context/**"),
+        impl.glob("org-context/Makefile"),
+        impl.glob("org-context/src/org_context/*.py"),
+        impl.glob("org-context/src/org_context/migrations/*.py"),
+        impl.glob("org-context/src/org_context/migrations/*.sql"),
+        impl.glob("org-context/tests/*.py"),
         impl.glob("control-plane/images/org-context.Dockerfile"),
     ]
 }

@@ -353,6 +353,16 @@ def check_diff_coverage(
                     f"new Go package directory `{pkg_dir}` (`{path}`) is not owned by any `.ael/` component `owns` glob"
                 )
 
+    # 4. Prevent recursive `**` globs from creeping back onto source-code components.
+    # Only explicitly exempted non-package tooling/deploy trees may use `**`.
+    exempt_recursive_globs = {"deploy/**", ".github/**"}
+    for comp_id, glob_pat in owned_pairs:
+        if "**" in glob_pat and glob_pat not in exempt_recursive_globs:
+            violations.append(
+                f"recursive `**` ownership glob `{glob_pat}` on component `{comp_id}` is forbidden; "
+                "use explicit single-level `*` package globs so new packages fail closed on bind/unowned-file"
+            )
+
     return violations
 
 

@@ -377,75 +377,86 @@ ext.Module("ao_control_cli") {
 # ============================================================================
 
 impl.Bind(ref.component("billing")) {
-    owns = [impl.glob("control-plane/internal/billing/**")]
+    owns = [impl.glob("control-plane/internal/billing/*.go")]
 }
 
 impl.Bind(ref.component("api_domain")) {
-    owns = [impl.glob("control-plane/internal/api/domain/**")]
+    owns = [impl.glob("control-plane/internal/api/domain/*.go")]
 }
 
 impl.Bind(ref.component("api_store")) {
-    owns = [impl.glob("control-plane/internal/api/store/**")]
+    owns = [
+        impl.glob("control-plane/internal/api/store/*.go"),
+        impl.glob("control-plane/internal/api/store/migrations/postgres/*.sql"),
+        impl.glob("control-plane/internal/api/store/migrations/sqlite/*.sql"),
+    ]
 }
 
 impl.Bind(ref.component("api_http")) {
-    owns = [impl.glob("control-plane/internal/api/http/**")]
+    owns = [impl.glob("control-plane/internal/api/http/*.go")]
 }
 
 impl.Bind(ref.component("attempt_tokens")) {
-    owns = [impl.glob("control-plane/internal/tokens/**")]
+    owns = [impl.glob("control-plane/internal/tokens/*.go")]
 }
 
 impl.Bind(ref.component("bundle_store")) {
-    owns = [impl.glob("control-plane/internal/bundles/**")]
+    owns = [impl.glob("control-plane/internal/bundles/*.go")]
 }
 
 impl.Bind(ref.component("ci_rehearsal")) {
-    owns = [impl.glob("control-plane/internal/cirehearsal/**")]
+    owns = [impl.glob("control-plane/internal/cirehearsal/*.go")]
 }
 
 impl.Bind(ref.component("files_policy")) {
-    owns = [impl.glob("control-plane/internal/filespolicy/**")]
+    owns = [impl.glob("control-plane/internal/filespolicy/*.go")]
 }
 
 impl.Bind(ref.component("story_dispatcher")) {
-    owns = [impl.glob("control-plane/internal/dispatcher/**")]
+    owns = [impl.glob("control-plane/internal/dispatcher/*.go")]
 }
 
 impl.Bind(ref.component("web_ui")) {
     owns = [
-        impl.glob("control-plane/internal/web_ui/**"),
+        impl.glob("control-plane/internal/web_ui/*.go"),
         impl.glob("workbench/Makefile"),
-        impl.glob("workbench/frontend/**"),
+        impl.glob("workbench/frontend/*.js"),
+        impl.glob("workbench/frontend/*.ts"),
+        impl.glob("workbench/frontend/src/*.ts"),
+        impl.glob("workbench/frontend/src/*.svelte"),
+        impl.glob("workbench/frontend/src/components/*.svelte"),
+        impl.glob("workbench/frontend/src/lib/*.ts"),
+        impl.glob("workbench/frontend/tests/*.ts"),
+        impl.glob("workbench/frontend/tests/*.svelte"),
     ]
 }
 
 impl.Bind(ref.component("cp_egress")) {
     owns = [
-        impl.glob("control-plane/internal/egress/**"),
+        impl.glob("control-plane/internal/egress/*.go"),
     ]
 }
 
 impl.Bind(ref.component("acp_gateway")) {
     owns = [
-        impl.glob("control-plane/internal/acpgateway/**"),
-        impl.glob("control-plane/internal/acpclient/**"),
+        impl.glob("control-plane/internal/acpgateway/*.go"),
+        impl.glob("control-plane/internal/acpclient/*.go"),
     ]
     code = [impl.symbol("Gateway::ServeHTTP", file="control-plane/internal/acpgateway/gateway.go")]
 }
 
 impl.Bind(ref.component("workstream_dispatch")) {
-    owns = [impl.glob("control-plane/internal/workstream/**")]
+    owns = [impl.glob("control-plane/internal/workstream/*.go")]
 }
 
 impl.Bind(ref.component("romcp")) {
-    owns = [impl.glob("control-plane/internal/romcp/**")]
+    owns = [impl.glob("control-plane/internal/romcp/*.go")]
 }
 
 impl.Bind(ref.component("ao_cli")) {
     owns = [
-        impl.glob("control-plane/cmd/ao/**"),
-        impl.glob("control-plane/internal/aocli/**"),
+        impl.glob("control-plane/cmd/ao/*.go"),
+        impl.glob("control-plane/internal/aocli/*.go"),
     ]
 }
 
@@ -454,6 +465,6 @@ impl.Bind(ref.component("ao_control_cli")) {
         impl.glob("control-plane/Makefile"),
         impl.glob("control-plane/pin-images.sh"),
         impl.glob("control-plane/images/ao-*.Dockerfile"),
-        impl.glob("control-plane/cmd/ao-control/**"),
+        impl.glob("control-plane/cmd/ao-control/*.go"),
     ]
 }

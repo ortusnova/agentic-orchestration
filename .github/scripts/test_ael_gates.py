@@ -221,6 +221,22 @@ class RealRepoAelGatesTests(unittest.TestCase):
             self.assertIn("orphan_pkg", joined)
             self.assertIn("other/migrations/001_rogue.sql", joined)
 
+    def test_diff_coverage_forbids_recursive_source_globs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = init_ael_fixture_repo(root)
+
+            sys_k = (root / ".ael" / "system.k").read_text(encoding="utf-8")
+            (root / ".ael" / "system.k").write_text(
+                sys_k.replace('impl.glob("api/*.go")', 'impl.glob("api/**")'),
+                encoding="utf-8",
+            )
+            violations = MOD.check_diff_coverage(root, base, include_worktree=True, ael_bin=AEL_BIN)
+            joined = "\n".join(violations)
+            self.assertEqual(len(violations), 1, joined)
+            self.assertIn("api/**", joined)
+            self.assertIn("recursive `**`", joined)
+
 
 class AelPrGateTests(unittest.TestCase):
     def test_verify_breaking_label_accepts_human_maintainer(self) -> None:
