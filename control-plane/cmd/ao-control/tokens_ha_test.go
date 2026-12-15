@@ -46,7 +46,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 			WorkstreamID: "ws-1",
 			AllowedMCP:   []string{"cluster-ro"},
 			Forge: &tokens.ForgeGrant{
-				Repositories: []tokens.ForgeRepoGrant{{Repository: "ortusnova/homelab", Access: tokens.ForgeAccessRead}},
+				Repositories: []tokens.ForgeRepoGrant{{Repository: "example/repo", Access: tokens.ForgeAccessRead}},
 			},
 		},
 		CreatedAt: now,
@@ -66,7 +66,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 		Hash: h3,
 		Grant: tokens.Grant{
 			Flow:        "session",
-			Principal:   "user:brian",
+			Principal:   "user:alice",
 			SessionID:   "isess-99",
 			SessionMode: "interactive",
 		},
@@ -150,7 +150,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 
 	minted, err := replicaA.Mint(ctx, tokens.MintRequest{
 		Flow:        "session",
-		Principal:   "user:brian",
+		Principal:   "user:alice",
 		SessionID:   "isess-ha-1",
 		SessionMode: "interactive",
 		TTLSeconds:  120,
@@ -162,8 +162,8 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replica B Introspect: %v", err)
 	}
-	if grant == nil || grant.Flow != "session" || grant.Principal != "user:brian" || grant.SessionID != "isess-ha-1" {
-		t.Fatalf("replica B Introspect grant = %+v, want session grant for user:brian/isess-ha-1", grant)
+	if grant == nil || grant.Flow != "session" || grant.Principal != "user:alice" || grant.SessionID != "isess-ha-1" {
+		t.Fatalf("replica B Introspect grant = %+v, want session grant for user:alice/isess-ha-1", grant)
 	}
 	revResp, err := replicaB.Revoke(ctx, tokens.RevokeRequest{Token: minted.Token})
 	if err != nil || revResp.Revoked != 1 {
