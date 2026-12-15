@@ -719,18 +719,21 @@ func buildRemoteTaskHatchetInput(req apihttp.TaskDispatchRequest) map[string]any
 		if baseBranch == "" {
 			baseBranch = "main"
 		}
+		desc := firstNonEmpty(req.Prompt, req.Description, req.Title)
 		input["input"] = map[string]any{
-			"story_id":     req.TaskID,
-			"repository":   req.Repository,
-			"base_branch":  baseBranch,
-			"branch":       "ao/" + req.TaskID,
-			"title":        req.Title,
-			"description":  firstNonEmpty(req.Prompt, req.Description, req.Title),
-			"prompt":       req.Prompt,
-			"project":      req.Project,
-			"plan_key":     req.PlanKey,
-			"target_paths": req.TargetPaths,
-			"workclass":    req.WorkClassID,
+			"story_id":            req.TaskID,
+			"repository":          req.Repository,
+			"base_branch":         baseBranch,
+			"branch":              "ao/" + req.TaskID,
+			"title":               req.Title,
+			"description":         desc,
+			"acceptance_criteria": desc,
+			"prompt":              req.Prompt,
+			"project":             req.Project,
+			"plan_key":            req.PlanKey,
+			"target_paths":        req.TargetPaths,
+			"workclass":           req.WorkClassID,
+			"work_class_id":       req.WorkClassID,
 		}
 	}
 	return input

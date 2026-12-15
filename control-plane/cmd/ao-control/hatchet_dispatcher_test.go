@@ -102,7 +102,8 @@ func TestHTTPhatchetTaskDispatcherBackendRoutingAndV1RESTPaths(t *testing.T) {
 		t.Fatalf("triggeredWorkflows = %v, want [engineering-gvisor engineering-smolvm]", triggeredWorkflows)
 	}
 	nestedSpec, _ := triggeredInputs[0]["input"].(map[string]any)
-	if nestedSpec == nil || nestedSpec["repository"] != "example/repo" || nestedSpec["story_id"] != "rtask-1" {
+	if nestedSpec == nil || nestedSpec["repository"] != "example/repo" || nestedSpec["story_id"] != "rtask-1" ||
+		nestedSpec["work_class_id"] != "research-spike" || nestedSpec["acceptance_criteria"] != "Check OS version" {
 		t.Fatalf("expected populated nested StorySpec input, got %#v", triggeredInputs[0])
 	}
 

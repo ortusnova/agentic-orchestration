@@ -134,7 +134,9 @@ func (*LocalPolicyEvaluator) CheckPaths(wc workclass.WorkClass, req workclass.Pa
 }
 
 func validateEngineeringWorkClass(wc workclass.WorkClass) error {
-	if wc.DeliverableAdapter != "" && wc.DeliverableAdapter != workclass.AdapterEngineering {
+	switch wc.DeliverableAdapter {
+	case "", workclass.AdapterEngineering, workclass.AdapterResearch, workclass.AdapterPlanning:
+	default:
 		return fmt.Errorf("engineering: work_class %q targets deliverable_adapter %q, want %q", wc.ID, wc.DeliverableAdapter, Kind)
 	}
 	return wc.ValidatePolicy()
