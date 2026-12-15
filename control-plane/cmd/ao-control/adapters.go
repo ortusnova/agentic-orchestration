@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -676,14 +677,70 @@ func (d *httpHatchetTaskDispatcher) doHatchetJSON(ctx context.Context, method, p
 	return resp.StatusCode, raw, nil
 }
 
-func (d *httpHatchetTaskDispatcher) DispatchTask(ctx context.Context, req apihttp.TaskDispatchRequest) (apihttp.TaskDispatchReceipt, error) {
-	workflowName := strings.TrimSpace(req.WorkflowName)
-	if workflowName == "" {
-		workflowName = "deliverable:execute"
+func resolveTaskWorkflowName(req apihttp.TaskDispatchRequest) string {
+	wf := strings.TrimSpace(req.WorkflowName)
+	useSmolvm := req.Nested || req.RequiresKVM || strings.EqualFold(strings.TrimSpace(req.Routing.Backend), "smolvm")
+	backendSuffix := "gvisor"
+	if useSmolvm {
+		backendSuffix = "smolvm"
 	}
+	switch strings.ToLower(wf) {
+	case "", "deliverable:execute", "engineering", "research", "planning", "ops":
+		return "engineering-" + backendSuffix
+	default:
+		return wf
+	}
+}
+
+func buildRemoteTaskHatchetInput(req apihttp.TaskDispatchRequest) map[string]any {
+	input := map[string]any{}
+	maps.Copy(input, req.Input)
+	backend := strings.TrimSpace(req.Routing.Backend)
+	if backend == "" {
+		if req.Nested || req.RequiresKVM {
+			backend = "smolvm"
+		} else {
+			backend = "gvisor"
+		}
+	}
+	input["task_id"] = req.TaskID
+	input["story_id"] = req.TaskID
+	input["workstream_id"] = req.WorkstreamID
+	input["work_class_id"] = req.WorkClassID
+	input["deploy_env"] = req.DeployEnv
+	input["nested"] = req.Nested
+	input["requires_kvm"] = req.RequiresKVM
+	input["backend"] = backend
+	if len(req.DesiredWorkerLabels) > 0 {
+		input["desired_worker_labels"] = req.DesiredWorkerLabels
+	}
+	if _, hasNestedSpec := input["input"]; !hasNestedSpec {
+		baseBranch := strings.TrimSpace(req.Branch)
+		if baseBranch == "" {
+			baseBranch = "main"
+		}
+		input["input"] = map[string]any{
+			"story_id":     req.TaskID,
+			"repository":   req.Repository,
+			"base_branch":  baseBranch,
+			"branch":       "ao/" + req.TaskID,
+			"title":        req.Title,
+			"description":  firstNonEmpty(req.Prompt, req.Description, req.Title),
+			"prompt":       req.Prompt,
+			"project":      req.Project,
+			"plan_key":     req.PlanKey,
+			"target_paths": req.TargetPaths,
+			"workclass":    req.WorkClassID,
+		}
+	}
+	return input
+}
+
+func (d *httpHatchetTaskDispatcher) DispatchTask(ctx context.Context, req apihttp.TaskDispatchRequest) (apihttp.TaskDispatchReceipt, error) {
+	workflowName := resolveTaskWorkflowName(req)
 	payload := map[string]any{
 		"workflowName": workflowName,
-		"input":        req.Input,
+		"input":        buildRemoteTaskHatchetInput(req),
 		"additionalMetadata": map[string]any{
 			"task_id":       req.TaskID,
 			"workstream_id": req.WorkstreamID,
@@ -698,6 +755,13 @@ func (d *httpHatchetTaskDispatcher) DispatchTask(ctx context.Context, req apihtt
 	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, payload, req.Trace)
 	if err != nil {
 		return apihttp.TaskDispatchReceipt{}, err
+	}
+	if (code == http.StatusNotFound || code >= http.StatusInternalServerError) && workflowName == "engineering-smolvm" {
+		payload["workflowName"] = "engineering"
+		code, raw, err = d.doHatchetJSON(ctx, http.MethodPost, path, payload, req.Trace)
+		if err != nil {
+			return apihttp.TaskDispatchReceipt{}, err
+		}
 	}
 	if code < 200 || code >= 300 {
 		return apihttp.TaskDispatchReceipt{}, fmt.Errorf("hatchet trigger returned %d: %s", code, strings.TrimSpace(string(raw)))
@@ -733,7 +797,7 @@ func (d *httpHatchetTaskDispatcher) GetTaskStatus(ctx context.Context, _, workfl
 	if strings.TrimSpace(workflowRunID) == "" {
 		return apihttp.TaskLiveStatus{}, nil
 	}
-	path := fmt.Sprintf("/api/v1/stable/tenants/%s/workflow-runs/%s", url.PathEscape(d.tenant), url.PathEscape(workflowRunID))
+	path := fmt.Sprintf("/api/v1/stable/workflow-runs/%s", url.PathEscape(workflowRunID))
 	code, raw, err := d.doHatchetJSON(ctx, http.MethodGet, path, nil, trace)
 	if err != nil {
 		return apihttp.TaskLiveStatus{}, err
@@ -763,8 +827,8 @@ func (d *httpHatchetTaskDispatcher) CancelTask(ctx context.Context, _, workflowR
 	if strings.TrimSpace(workflowRunID) == "" {
 		return nil
 	}
-	path := fmt.Sprintf("/api/v1/stable/tenants/%s/tasks/%s/cancel", url.PathEscape(d.tenant), url.PathEscape(workflowRunID))
-	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, map[string]any{}, trace)
+	path := fmt.Sprintf("/api/v1/stable/tenants/%s/tasks/cancel", url.PathEscape(d.tenant))
+	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, map[string]any{"externalIds": []string{workflowRunID}}, trace)
 	if err != nil {
 		return err
 	}

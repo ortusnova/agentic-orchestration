@@ -83,6 +83,13 @@ func (c *HTTPHatchetTrigger) TriggerEngineering(ctx context.Context, req Trigger
 	if wf == "" {
 		wf = DefaultWorkflowName
 	}
+	if wf == DefaultWorkflowName {
+		if req.Requirements.Nested || strings.EqualFold(strings.TrimSpace(req.Requirements.Backend), "smolvm") {
+			wf = DefaultWorkflowName + "-smolvm"
+		} else {
+			wf = DefaultWorkflowName + "-gvisor"
+		}
+	}
 
 	u := *c.baseURL
 	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + "/workflow-runs/trigger"
@@ -96,6 +103,14 @@ func (c *HTTPHatchetTrigger) TriggerEngineering(ctx context.Context, req Trigger
 	}
 
 	respMap, err := c.postJSON(ctx, u.String(), body, req.AttemptToken)
+	if err != nil && wf == DefaultWorkflowName+"-smolvm" {
+		body["workflowName"] = DefaultWorkflowName
+		if fallbackResp, fbErr := c.postJSON(ctx, u.String(), body, req.AttemptToken); fbErr == nil {
+			respMap = fallbackResp
+			wf = DefaultWorkflowName
+			err = nil
+		}
+	}
 	if err != nil {
 		return TriggerReceipt{}, fmt.Errorf("%w: %w", ErrTriggerFailed, err)
 	}
