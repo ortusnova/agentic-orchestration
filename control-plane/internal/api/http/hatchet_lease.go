@@ -445,8 +445,16 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 		additionalMeta["workclass"] = placement.WorkClass
 	}
 
+	workflowName := c.workflowName
+	if workflowName == HatchetWorkflowSandboxLease {
+		switch placement.Backend {
+		case LeaseBackendGVisor, LeaseBackendSmolvm:
+			workflowName = HatchetWorkflowSandboxLease + "-" + placement.Backend
+		}
+	}
+
 	reqBody := map[string]any{
-		"workflowName":        c.workflowName,
+		"workflowName":        workflowName,
 		"input":               input,
 		"additionalMetadata":  additionalMeta,
 		"desiredWorkerLabels": desiredLabels,
@@ -456,6 +464,16 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 	respMap, status, err := c.doJSON(ctx, http.MethodPost, endpoint, reqBody)
 	if err != nil {
 		return LeaseHandle{}, err
+	}
+	// If backend-scoped smolvm workflow is not yet registered on host workers,
+	// fall back to base interactive workflow cleanly during rolling upgrades.
+	if (status == http.StatusNotFound || status >= http.StatusInternalServerError) &&
+		workflowName == HatchetWorkflowSandboxLease+"-"+LeaseBackendSmolvm {
+		reqBody["workflowName"] = HatchetWorkflowSandboxLease
+		respMap, status, err = c.doJSON(ctx, http.MethodPost, endpoint, reqBody)
+		if err != nil {
+			return LeaseHandle{}, err
+		}
 	}
 	if status < 200 || status >= 300 {
 		return LeaseHandle{}, hatchetStatusErr(status, respMap)
@@ -496,7 +514,7 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 }
 
 // GetLeaseStatus fetches the current status of a Hatchet v1 workflow run via
-// GET /api/v1/stable/tenants/{tenant}/workflow-runs/{run}.
+// GET /api/v1/stable/workflow-runs/{run}.
 func (c *HTTPHatchetLeaseClient) GetLeaseStatus(ctx context.Context, hatchetRunID string) (LeaseRunStatus, error) {
 	if c == nil {
 		return LeaseRunStatus{}, newSessionError(http.StatusBadGateway, "hatchet_unconfigured", "hatchet lease client is not configured")
@@ -505,7 +523,7 @@ func (c *HTTPHatchetLeaseClient) GetLeaseStatus(ctx context.Context, hatchetRunI
 	if !isSafePathSegment(runID) {
 		return LeaseRunStatus{}, newSessionError(http.StatusBadRequest, "invalid_hatchet_run_id", "invalid Hatchet workflow run ID")
 	}
-	endpoint := c.tenantPath("/workflow-runs/" + url.PathEscape(runID))
+	endpoint := c.workflowRunPath(runID)
 	respMap, status, err := c.doJSON(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return LeaseRunStatus{}, err
@@ -547,11 +565,9 @@ func (c *HTTPHatchetLeaseClient) CheckpointLease(ctx context.Context, sessionID,
 	}
 
 	if hibernate {
-		endpoint := c.tenantPath("/tasks/" + url.PathEscape(runID) + "/cancel")
+		endpoint := c.tenantPath("/tasks/cancel")
 		body := map[string]any{
-			"session_id": sessionID,
-			"hibernate":  true,
-			"reason":     "hibernate",
+			"externalIds": []string{runID},
 		}
 		respMap, status, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
 		if err != nil {
@@ -594,7 +610,7 @@ func (c *HTTPHatchetLeaseClient) ResumeLease(ctx context.Context, spec LeaseSpec
 }
 
 // StopLease cancels the active Hatchet v1 interactive:sandbox-lease task via
-// POST /api/v1/stable/tenants/{tenant}/tasks/{run}/cancel.
+// POST /api/v1/stable/tenants/{tenant}/tasks/cancel.
 func (c *HTTPHatchetLeaseClient) StopLease(ctx context.Context, sessionID, hatchetRunID, reason string) (CheckpointResult, error) {
 	if c == nil {
 		return CheckpointResult{}, newSessionError(http.StatusBadGateway, "hatchet_unconfigured", "hatchet lease client is not configured")
@@ -603,10 +619,9 @@ func (c *HTTPHatchetLeaseClient) StopLease(ctx context.Context, sessionID, hatch
 	if !isSafePathSegment(runID) {
 		return CheckpointResult{}, newSessionError(http.StatusBadRequest, "invalid_hatchet_run_id", "invalid Hatchet workflow run ID")
 	}
-	endpoint := c.tenantPath("/tasks/" + url.PathEscape(runID) + "/cancel")
+	endpoint := c.tenantPath("/tasks/cancel")
 	body := map[string]any{
-		"session_id": sessionID,
-		"reason":     reason,
+		"externalIds": []string{runID},
 	}
 	respMap, status, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
@@ -629,6 +644,12 @@ func (c *HTTPHatchetLeaseClient) StopLease(ctx context.Context, sessionID, hatch
 func (c *HTTPHatchetLeaseClient) tenantPath(suffix string) string {
 	u := *c.baseURL
 	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + suffix
+	return u.String()
+}
+
+func (c *HTTPHatchetLeaseClient) workflowRunPath(runID string) string {
+	u := *c.baseURL
+	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/workflow-runs/" + url.PathEscape(runID)
 	return u.String()
 }
 

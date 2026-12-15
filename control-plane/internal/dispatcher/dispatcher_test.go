@@ -295,8 +295,8 @@ func TestDispatchStory_ApprovedStoryMintsTokenAndTriggersHatchet(t *testing.T) {
 	if capturedAuth != "Bearer hatchet-secret-token" {
 		t.Fatalf("hatchet auth = %q, want Bearer token", capturedAuth)
 	}
-	if capturedPayload["workflowName"] != "engineering" {
-		t.Fatalf("workflowName = %v, want engineering", capturedPayload["workflowName"])
+	if capturedPayload["workflowName"] != "engineering-smolvm" {
+		t.Fatalf("workflowName = %v, want engineering-smolvm", capturedPayload["workflowName"])
 	}
 
 	// Verify DesiredWorkerLabels include deploy_env, pressure_gate_open, nested, pack, baseline, and resource bounds.

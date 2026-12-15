@@ -112,7 +112,7 @@ func TestHTTPHatchetLeaseClientRealV1Endpoints(t *testing.T) {
 					"workerId": "worker-node-7",
 				},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/tenants/tenant-1/workflow-runs/hrun-abc-123":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/workflow-runs/hrun-abc-123":
 			writeJSON(w, http.StatusOK, map[string]any{
 				"run": map[string]any{
 					"metadata": map[string]any{"id": "hrun-abc-123"},
@@ -124,8 +124,14 @@ func TestHTTPHatchetLeaseClientRealV1Endpoints(t *testing.T) {
 					},
 				},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/stable/tenants/tenant-1/tasks/hrun-abc-123/cancel":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/stable/tenants/tenant-1/tasks/cancel":
+			ids, _ := body["externalIds"].([]any)
+			if len(ids) != 1 || ids[0] != "hrun-abc-123" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"message": "missing externalIds"})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
+				"ids":            []string{"hrun-abc-123"},
 				"checkpoint_ref": "ckpt-final-2",
 				"bytes_synced":   8192,
 			})
@@ -217,9 +223,9 @@ func TestHTTPHatchetLeaseClientRealV1Endpoints(t *testing.T) {
 			t.Fatalf("call %d missing bearer auth: %q", i, c.auth)
 		}
 	}
-	// Verify trigger payload sent workflowName + desiredWorkerLabels.
-	if calls[0].body["workflowName"] != HatchetWorkflowSandboxLease {
-		t.Fatalf("workflowName = %v, want %q", calls[0].body["workflowName"], HatchetWorkflowSandboxLease)
+	// Verify trigger payload sent backend-scoped workflowName + desiredWorkerLabels.
+	if calls[0].body["workflowName"] != HatchetWorkflowSandboxLease+"-"+LeaseBackendSmolvm {
+		t.Fatalf("workflowName = %v, want %q", calls[0].body["workflowName"], HatchetWorkflowSandboxLease+"-"+LeaseBackendSmolvm)
 	}
 	dwl, ok := calls[0].body["desiredWorkerLabels"].(map[string]any)
 	if !ok || dwl["nested"] == nil || dwl["pack_go_1_26"] == nil {
