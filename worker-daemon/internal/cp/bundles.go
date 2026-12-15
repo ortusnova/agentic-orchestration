@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -181,9 +182,19 @@ func (c *BundleClient) Put(ctx context.Context, ns BundleNamespace, key string, 
 // Get downloads /api/v1/{ns}/{key} into a stream that verifies X-Content-SHA256
 // fail-closed on EOF when the server supplies a digest header.
 func (c *BundleClient) Get(ctx context.Context, ns BundleNamespace, key string) (io.ReadCloser, BundleObjectMeta, error) {
+	return c.GetWithQuery(ctx, ns, key, nil)
+}
+
+// GetWithQuery downloads /api/v1/{ns}/{key} with optional query parameters
+// (such as repo and base_branch hints for on-demand seed bundle materialization)
+// into a stream that verifies X-Content-SHA256 fail-closed on EOF.
+func (c *BundleClient) GetWithQuery(ctx context.Context, ns BundleNamespace, key string, query url.Values) (io.ReadCloser, BundleObjectMeta, error) {
 	endpoint, cleanKey, err := c.endpoint(ns, key)
 	if err != nil {
 		return nil, BundleObjectMeta{}, err
+	}
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
 	}
 	tok, err := c.token(ctx)
 	if err != nil {

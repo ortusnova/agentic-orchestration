@@ -75,6 +75,8 @@ type WorkstreamKey struct {
 	WorkstreamID string
 	RunID        string
 	Branch       string
+	BaseBranch   string
+	SourceRepo   string
 	Repository   string
 }
 
@@ -163,7 +165,13 @@ func (g *GitWorkspaces) prepareBundle(ctx context.Context, ws deliverable.Workst
 		kind = "snapshot"
 		fallback = ""
 	}
-	key := WorkstreamKey{WorkstreamID: ws.WorkstreamID, RunID: ws.RunID, Branch: spec.Branch}
+	key := WorkstreamKey{
+		WorkstreamID: ws.WorkstreamID,
+		RunID:        ws.RunID,
+		Branch:       spec.Branch,
+		BaseBranch:   spec.BaseBranch,
+		SourceRepo:   spec.Repository,
+	}
 	bundle := filepath.Join(filepath.Dir(root), kind+".bundle") + g.unique(kind)
 	defer func() { _ = os.Remove(bundle) }()
 	if err := g.fetch(ctx, key, snapshotRef, bundle, fallback); err != nil {

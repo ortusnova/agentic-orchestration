@@ -813,17 +813,52 @@ func (d *httpHatchetTaskDispatcher) GetTaskStatus(ctx context.Context, _, workfl
 	}
 	var parsed struct {
 		Run struct {
-			Status   string `json:"status"`
-			WorkerID string `json:"workerId"`
-			Output   any    `json:"output"`
+			Status       string `json:"status"`
+			WorkerID     string `json:"workerId"`
+			Output       any    `json:"output"`
+			ErrorMessage string `json:"errorMessage"`
 		} `json:"run"`
+		Tasks []struct {
+			Status       string `json:"status"`
+			ErrorMessage string `json:"errorMessage"`
+			WorkerID     string `json:"workerId"`
+		} `json:"tasks"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
+	errMsg := strings.TrimSpace(parsed.Run.ErrorMessage)
+	workerHost := strings.TrimSpace(parsed.Run.WorkerID)
+	for _, task := range parsed.Tasks {
+		if workerHost == "" && strings.TrimSpace(task.WorkerID) != "" {
+			workerHost = strings.TrimSpace(task.WorkerID)
+		}
+		if errMsg == "" && strings.TrimSpace(task.ErrorMessage) != "" {
+			errMsg = strings.TrimSpace(task.ErrorMessage)
+		}
+	}
 	return apihttp.TaskLiveStatus{
+		Status:        mapHatchetRunToWorkstreamStatus(parsed.Run.Status),
 		HatchetStatus: parsed.Run.Status,
-		WorkerHost:    parsed.Run.WorkerID,
+		WorkerHost:    workerHost,
 		Output:        parsed.Run.Output,
+		Error:         errMsg,
 	}, nil
+}
+
+func mapHatchetRunToWorkstreamStatus(hatchetStatus string) domain.WorkstreamStatus {
+	switch strings.ToUpper(strings.TrimSpace(hatchetStatus)) {
+	case "QUEUED", "PENDING":
+		return domain.WorkstreamStatusQueued
+	case "RUNNING":
+		return domain.WorkstreamStatusRunning
+	case "COMPLETED", "SUCCEEDED":
+		return domain.WorkstreamStatusCompleted
+	case "FAILED":
+		return domain.WorkstreamStatusFailed
+	case "CANCELLED", "CANCELED":
+		return domain.WorkstreamStatusCancelled
+	default:
+		return ""
+	}
 }
 
 func (d *httpHatchetTaskDispatcher) CancelTask(ctx context.Context, _, workflowRunID, _ string, trace apihttp.TraceContext) error {

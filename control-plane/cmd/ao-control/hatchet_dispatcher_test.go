@@ -112,7 +112,7 @@ func TestHTTPhatchetTaskDispatcherBackendRoutingAndV1RESTPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTaskStatus: %v", err)
 	}
-	if sawStatusPath != "/api/v1/stable/workflow-runs/run-123" || live.HatchetStatus != "COMPLETED" {
+	if sawStatusPath != "/api/v1/stable/workflow-runs/run-123" || live.HatchetStatus != "COMPLETED" || live.Status != "completed" {
 		t.Fatalf("GetTaskStatus path=%q live=%+v", sawStatusPath, live)
 	}
 

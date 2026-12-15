@@ -318,7 +318,7 @@ func buildControlRuntime(
 	})
 
 	// 14. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*).
-	bundlesHandler, err := buildBundlesHandler(cfg, tokenSvc, resolvedControlToken, log)
+	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("bundles handler: %w", err)
@@ -789,7 +789,7 @@ func buildHatchetLeaseClient(cfg Config) (apihttp.HatchetLeaseClient, error) {
 	})
 }
 
-func buildBundlesHandler(cfg Config, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
+func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
 	var bStore bundles.Store
 	var err error
 	switch {
@@ -824,10 +824,11 @@ func buildBundlesHandler(cfg Config, tokenSvc *tokens.Service, resolvedControlTo
 		return nil, nil
 	}
 	return bundles.NewHandler(bundles.HandlerConfig{
-		Store:      bStore,
-		AuthTokens: authTokens,
-		Introspect: introspect,
-		Logger:     log,
+		Store:        bStore,
+		AuthTokens:   authTokens,
+		Introspect:   introspect,
+		SeedOnDemand: newOnDemandBundleSeeder(cfg, st, bStore, log),
+		Logger:       log,
 	})
 }
 

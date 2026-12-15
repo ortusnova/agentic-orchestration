@@ -1,0 +1,141 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
+)
+
+func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
+	ctx := context.Background()
+
+	// Create a real local source git repo with 2 commits on main.
+	srcRepo := filepath.Join(t.TempDir(), "src-repo")
+	runTestGit(t, "", "init", "-q", "-b", "main", srcRepo)
+	runTestGit(t, srcRepo, "config", "user.email", "test@example.com")
+	runTestGit(t, srcRepo, "config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(srcRepo, "README.md"), []byte("# demo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, srcRepo, "add", "README.md")
+	runTestGit(t, srcRepo, "commit", "-q", "-m", "initial commit")
+	if err := os.WriteFile(filepath.Join(srcRepo, "README.md"), []byte("# demo v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, srcRepo, "add", "README.md")
+	runTestGit(t, srcRepo, "commit", "-q", "-m", "second commit")
+
+	st, err := store.Open(ctx, store.Config{SQLitePath: filepath.Join(t.TempDir(), "ao.db")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.UpsertWorkstream(ctx, domain.Workstream{
+		ID:     "rtask-demo-1",
+		Kind:   "remote-task",
+		Status: domain.WorkstreamStatusQueued,
+		Metadata: map[string]any{
+			"repository": "example/demo",
+			"branch":     "main",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertWorkstream: %v", err)
+	}
+
+	bStore, err := bundles.NewLocalStore(bundles.LocalStoreConfig{RootDir: filepath.Join(t.TempDir(), "bundles")})
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	seeder := &onDemandBundleSeeder{
+		cfg:       Config{ForgeRepos: []string{"example/demo"}},
+		workStore: st,
+		bStore:    bStore,
+		gitBin:    "git",
+		cloneURLFn: func(_ Config, _ string) string {
+			return "file://" + srcRepo
+		},
+		keyLock: make(map[string]*sync.Mutex),
+	}
+
+	h, err := bundles.NewHandler(bundles.HandlerConfig{
+		Store:        bStore,
+		AuthTokens:   []string{"test-bundle-tok"},
+		SeedOnDemand: seeder.Seed,
+	})
+	if err != nil {
+		t.Fatalf("bundles.NewHandler: %v", err)
+	}
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Fetch seed.bundle resolved from CNPG workstream ledger -> 200 OK with valid git bundle.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/bundles/rtask-demo-1/seed.bundle", nil)
+	req.Header.Set("Authorization", "Bearer test-bundle-tok")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET seed.bundle: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET seed.bundle status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get(bundles.HeaderContentSHA256) == "" {
+		t.Fatal("missing X-Content-SHA256 header on generated seed bundle")
+	}
+
+	// Verify the returned bundle can be fetched cleanly into a fresh git repo.
+	bundleFile := filepath.Join(t.TempDir(), "fetched.bundle")
+	raw := make([]byte, 0, 4096)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			raw = append(raw, buf[:n]...)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if err := os.WriteFile(bundleFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dstRepo := filepath.Join(t.TempDir(), "dst")
+	runTestGit(t, "", "init", "-q", dstRepo)
+	runTestGit(t, dstRepo, "fetch", "-q", "--update-head-ok", bundleFile, "+refs/*:refs/*")
+
+	// 2. Query-param repo outside ForgeRepos allowlist is refused fail-closed.
+	q := url.Values{"repo": {"evil/repo"}, "base_branch": {"main"}}
+	if _, err := seeder.Seed(ctx, "ws-unlisted/seed.bundle", q); err == nil {
+		t.Fatal("expected unlisted repo outside ForgeRepos allowlist to fail closed")
+	}
+
+	// 3. Non-seed snapshot key returns (false, nil) so 404 is preserved.
+	if seeded, err := seeder.Seed(ctx, "rtask-demo-1/snapshots/s1.bundle", nil); err != nil || seeded {
+		t.Fatalf("snapshot key Seed = (%v, %v), want (false, nil)", seeded, err)
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	var full []string
+	if dir != "" {
+		full = append(full, "-C", dir)
+	}
+	full = append(full, args...)
+	cmd := exec.Command("git", full...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", full, err, string(out))
+	}
+}
