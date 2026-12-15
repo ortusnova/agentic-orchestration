@@ -1489,31 +1489,32 @@ var canonicalAttentionGroups = []attentionGroupDef{
 
 // AttentionItemDTO matches frontend AttentionItem in workbench/frontend/src/lib/home.ts.
 type AttentionItemDTO struct {
-	ID               string                   `json:"id"`
-	Kind             domain.AttentionKind     `json:"kind"`
-	Category         domain.AttentionCategory `json:"category"`
-	Source           string                   `json:"source"`
-	Severity         domain.AttentionSeverity `json:"severity"`
-	Title            string                   `json:"title"`
-	Summary          string                   `json:"summary"`
-	Status           domain.AttentionStatus   `json:"status"`
-	DecisionMode     domain.DecisionMode      `json:"decision_mode"`
-	DecisionCommand  string                   `json:"decision_command"`
-	WorkstreamID     string                   `json:"workstream_id"`
-	GateID           string                   `json:"gate_id"`
-	Project          string                   `json:"project"`
-	Environment      string                   `json:"environment"`
-	URL              string                   `json:"url"`
-	DedupKey         string                   `json:"dedup_key"`
-	Metadata         map[string]any           `json:"metadata"`
-	CreatedAt        float64                  `json:"created_at"`
-	UpdatedAt        float64                  `json:"updated_at"`
-	ResolvedAt       *float64                 `json:"resolved_at"`
-	ResolvedBy       *string                  `json:"resolved_by"`
-	Resolution       *string                  `json:"resolution"`
-	ResolutionReason *string                  `json:"resolution_reason"`
-	Rank             int                      `json:"rank"`
-	Group            string                   `json:"group"`
+	ID               string                     `json:"id"`
+	Kind             domain.AttentionKind       `json:"kind"`
+	Category         domain.AttentionCategory   `json:"category"`
+	Source           string                     `json:"source"`
+	Severity         domain.AttentionSeverity   `json:"severity"`
+	Title            string                     `json:"title"`
+	Summary          string                     `json:"summary"`
+	Status           domain.AttentionStatus     `json:"status"`
+	DecisionMode     domain.DecisionMode        `json:"decision_mode"`
+	DecisionCommand  string                     `json:"decision_command"`
+	WorkstreamID     string                     `json:"workstream_id"`
+	GateID           string                     `json:"gate_id"`
+	Project          string                     `json:"project"`
+	Environment      string                     `json:"environment"`
+	URL              string                     `json:"url"`
+	DedupKey         string                     `json:"dedup_key"`
+	Metadata         map[string]any             `json:"metadata"`
+	CreatedAt        float64                    `json:"created_at"`
+	UpdatedAt        float64                    `json:"updated_at"`
+	ResolvedAt       *float64                   `json:"resolved_at"`
+	ResolvedBy       *string                    `json:"resolved_by"`
+	Resolution       *string                    `json:"resolution"`
+	ResolutionReason *string                    `json:"resolution_reason"`
+	Rank             int                        `json:"rank"`
+	Group            string                     `json:"group"`
+	BoundaryProposal *BoundaryProposalReviewDTO `json:"boundary_proposal,omitempty"`
 }
 
 // AttentionGroup matches frontend AttentionGroup in home.ts.
@@ -1609,6 +1610,11 @@ func toAttentionItemDTO(it domain.AttentionItem, rank int, group string) Attenti
 		v := timeToUnixFloat(*it.ResolvedAt)
 		resolvedAt = &v
 	}
+	var bpDTO *BoundaryProposalReviewDTO
+	if rev, ok := domain.ExtractBoundaryProposalReview(it, nil); ok {
+		dto := ToBoundaryProposalReviewDTO(rev)
+		bpDTO = &dto
+	}
 	return AttentionItemDTO{
 		ID:               it.ID,
 		Kind:             it.Kind,
@@ -1635,6 +1641,7 @@ func toAttentionItemDTO(it domain.AttentionItem, rank int, group string) Attenti
 		ResolutionReason: stringPtrIfNotEmpty(it.ResolutionReason),
 		Rank:             rank,
 		Group:            group,
+		BoundaryProposal: bpDTO,
 	}
 }
 

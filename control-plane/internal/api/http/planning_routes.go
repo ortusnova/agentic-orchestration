@@ -180,6 +180,7 @@ func (rt *WorkLedgerRouter) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/plan/status", rt.auth.RequireOperator(http.HandlerFunc(rt.handlePlanStatus)))
 	mux.Handle("GET /api/v1/inbox", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListInbox)))
 	mux.Handle("POST /api/v1/inbox", rt.auth.RequireOrigin(rt.auth.RequireApprover(false)(http.HandlerFunc(rt.handleCreateInboxItem))))
+	mux.Handle("GET /api/v1/boundary-proposals", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListBoundaryProposals)))
 	mux.Handle("GET /api/v1/deliveries", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListDeliveries)))
 	mux.Handle("GET /api/v1/workstreams", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListWorkstreams)))
 	mux.Handle("GET /api/v1/backlog/next", rt.auth.RequireOperator(http.HandlerFunc(rt.handleBacklogNext)))
@@ -726,7 +727,53 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, GroupAttentionInbox(items))
+	inbox := GroupAttentionInbox(items)
+	waitingByBlocker := loadWaitingStoriesByBlocker(r.Context(), rt.store, project)
+	if len(waitingByBlocker) > 0 {
+		itemsByID := make(map[string]domain.AttentionItem, len(items))
+		for _, it := range items {
+			itemsByID[it.ID] = it
+		}
+		for i := range inbox.Items {
+			if rawItem, ok := itemsByID[inbox.Items[i].ID]; ok {
+				if waiting := waitingStoriesForAttentionItem(rawItem, waitingByBlocker); len(waiting) > 0 {
+					if rev, ok := domain.ExtractBoundaryProposalReview(rawItem, waiting); ok {
+						dto := ToBoundaryProposalReviewDTO(rev)
+						inbox.Items[i].BoundaryProposal = &dto
+					}
+				}
+			}
+		}
+		for gi := range inbox.Groups {
+			for ii := range inbox.Groups[gi].Items {
+				if rawItem, ok := itemsByID[inbox.Groups[gi].Items[ii].ID]; ok {
+					if waiting := waitingStoriesForAttentionItem(rawItem, waitingByBlocker); len(waiting) > 0 {
+						if rev, ok := domain.ExtractBoundaryProposalReview(rawItem, waiting); ok {
+							dto := ToBoundaryProposalReviewDTO(rev)
+							inbox.Groups[gi].Items[ii].BoundaryProposal = &dto
+						}
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, inbox)
+}
+
+func (rt *WorkLedgerRouter) handleListBoundaryProposals(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	project := strings.TrimSpace(q.Get("project"))
+	includeResolved := parseBoolParam(q.Get("include_resolved"))
+	svc := NewStoreBoundaryProposalService(rt.store)
+	proposals, err := svc.ListBoundaryProposals(r.Context(), project, includeResolved)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"proposals": proposals,
+		"total":     len(proposals),
+	})
 }
 
 type createInboxRequest struct {
