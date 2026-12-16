@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 )
 
 type recordingMachine struct {
@@ -141,8 +144,29 @@ func TestBackendSandboxLeaserAndACPBrokerStarter(t *testing.T) {
 	}
 	ex := backend.last.execs[0]
 	backend.last.mu.Unlock()
-	if !slices.Contains(ex.Argv, "-session-mode=interactive") || !slices.Contains(ex.Argv, "-headless") {
+	if !slices.Contains(ex.Argv, "-session-mode=interactive") || !slices.Contains(ex.Argv, "-headless") || !slices.Contains(ex.Argv, "-viewer-token-file") {
 		t.Fatalf("unexpected acp-broker argv: %v", ex.Argv)
+	}
+	if ex.Stdin == nil {
+		t.Fatal("expected ephemeral viewer token delivered via stdin when ViewerTokenFile is unset")
+	}
+	stdinBytes, err := io.ReadAll(ex.Stdin)
+	if err != nil {
+		t.Fatalf("read stdin viewer token: %v", err)
+	}
+	viewerTok := strings.TrimSpace(string(stdinBytes))
+	if len(viewerTok) != 64 {
+		t.Fatalf("expected 64-char hex viewer token on stdin, got len=%d", len(viewerTok))
+	}
+	for _, arg := range ex.Argv {
+		if strings.Contains(arg, viewerTok) {
+			t.Fatal("viewer token must never appear in argv")
+		}
+	}
+	for _, env := range ex.Env {
+		if strings.Contains(env, viewerTok) {
+			t.Fatal("viewer token must never appear in env")
+		}
 	}
 	for _, wantEnv := range []string{
 		"AO_SESSION_ID=sess-77",
@@ -241,5 +265,87 @@ func TestControlPlaneCallbacks_BrokerAndEscalateEndpoints(t *testing.T) {
 	}
 	if calls[3].path != "/api/v1/sessions/sess-88/escalate" || calls[3].body["kind"] != "lease_failed" || calls[3].body["category"] != "runtime" {
 		t.Fatalf("unexpected escalate callback: %+v", calls[3])
+	}
+}
+
+func TestACPBrokerStarterWritesEphemeralViewerTokenFileMode0600(t *testing.T) {
+	t.Parallel()
+
+	fb := &fakemachine.Backend{Dir: t.TempDir()}
+	leaser, err := NewBackendSandboxLeaser(BackendLeaserConfig{
+		Backend:  fb,
+		WorkerID: "worker-gvisor",
+	})
+	if err != nil {
+		t.Fatalf("NewBackendSandboxLeaser: %v", err)
+	}
+	ctx := context.Background()
+	sb, err := leaser.Acquire(ctx, SandboxSpec{
+		SessionID: "sess-tok-check",
+		Principal: "operator@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer func() { _ = leaser.Release(ctx, sb) }()
+
+	outDir := t.TempDir()
+	capturePath := filepath.Join(outDir, "captured.txt")
+	fakeBroker := filepath.Join(outDir, "fake-acp-broker")
+	script := `#!/bin/sh
+set -eu
+tokfile=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -viewer-token-file) tokfile="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+test -n "$tokfile"
+test -f "$tokfile"
+mode="$(stat -c '%a' "$tokfile" 2>/dev/null || stat -f '%Lp' "$tokfile")"
+printf '%s %s\n' "$mode" "$(cat "$tokfile")" > ` + capturePath + `
+rm -f "$tokfile"
+trap 'exit 0' TERM INT
+while :; do sleep 1; done
+`
+	if err := os.WriteFile(fakeBroker, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable script
+		t.Fatal(err)
+	}
+
+	starter := NewACPBrokerStarter(ACPBrokerConfig{
+		MachineLookup: leaser.Machine,
+		Binary:        fakeBroker,
+		ListenAddr:    "127.0.0.1:7705",
+	})
+	handle, err := starter.Start(ctx, BrokerSpec{
+		SessionID:   "sess-tok-check",
+		Sandbox:     sb,
+		SessionMode: SessionModeInteractive,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_ = handle.Stop(stopCtx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var captured string
+	for time.Now().Before(deadline) {
+		if raw, rerr := os.ReadFile(capturePath); rerr == nil && strings.TrimSpace(string(raw)) != "" { // #nosec G304 -- test temp path
+			captured = strings.TrimSpace(string(raw))
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if captured == "" {
+		t.Fatal("timed out waiting for fake acp-broker to read ephemeral viewer token file")
+	}
+	mode, tok, ok := strings.Cut(captured, " ")
+	if !ok || mode != "600" || len(tok) != 64 {
+		t.Fatalf("unexpected captured viewer token file info %q (want mode 600 and 64-char hex token)", captured)
 	}
 }

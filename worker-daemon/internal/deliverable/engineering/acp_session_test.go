@@ -19,6 +19,8 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -232,6 +234,34 @@ func callSandboxWrite(client *http.Client, endpointURL, sandboxToken, path, cont
 	return nil
 }
 
+func callSandboxTool(client *http.Client, endpointURL, sandboxToken, toolName string, args map[string]any) (string, error) {
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      toolName,
+			"arguments": args,
+		},
+	})
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpointURL, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+sandboxToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), `"isError":true`) {
+		return "", fmt.Errorf("sandboxmcp %s HTTP %d: %s", toolName, resp.StatusCode, raw)
+	}
+	return string(raw), nil
+}
+
 func prepareStoryRepo(t *testing.T) (deliverable.WorkstreamContext, StorySpec, deliverable.Workspace) {
 	t.Helper()
 	root := t.TempDir()
@@ -402,6 +432,113 @@ done
 		_, err := adapter.ExecuteSession(context.Background(), ws, space)
 		if !errors.Is(err, deliverable.ErrQuotaStopped) {
 			t.Fatalf("err = %v, want deliverable.ErrQuotaStopped", err)
+		}
+	})
+}
+
+func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T) {
+	newFactory := func(t *testing.T) func(context.Context, deliverable.WorkstreamContext, StorySpec, deliverable.Workspace) (machine.Machine, func(), error) {
+		t.Helper()
+		fb := &fakemachine.Backend{Dir: t.TempDir()}
+		seq := 0
+		return func(ctx context.Context, _ deliverable.WorkstreamContext, spec StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
+			seq++
+			m, err := fb.Create(ctx, machine.Spec{Name: fmt.Sprintf("iso-%s-%d", spec.StoryID, seq)})
+			if err != nil {
+				return nil, nil, err
+			}
+			return m, func() {
+				_ = m.Stop(context.Background())
+				_ = m.Delete(context.Background())
+			}, nil
+		}
+	}
+
+	t.Run("read_only_sees_seeded_repo_and_git_status", func(t *testing.T) {
+		gw := startFakeEngGateway(t, "ctl-iso-ro")
+		gw.onPrompt = func(_ *testing.T, client *http.Client, endpointURL, sandboxToken string) ([]string, string) {
+			readme, err := callSandboxTool(client, endpointURL, sandboxToken, "read_file", map[string]any{"path": "README.md"})
+			if err != nil {
+				t.Errorf("read_file README.md inside isolated sandbox failed: %v", err)
+			} else if !strings.Contains(readme, "base") {
+				t.Errorf("read_file README.md = %q, want base content", readme)
+			}
+			gitStatus, err := callSandboxTool(client, endpointURL, sandboxToken, "run_command", map[string]any{"command": "git status --short --branch"})
+			if err != nil {
+				t.Errorf("git status inside isolated sandbox failed: %v", err)
+			} else if !strings.Contains(gitStatus, "sortie/ONS-77") {
+				t.Errorf("git status = %q, want branch sortie/ONS-77", gitStatus)
+			}
+			return []string{"inspected README.md"}, ""
+		}
+
+		ws, spec, space := prepareStoryRepo(t)
+		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
+		exec := &ACPGatewayExecutor{
+			GatewayURL:     gw.srv.URL,
+			ControlToken:   "ctl-iso-ro",
+			WorkerID:       "agent-sandbox-worker",
+			SandboxMode:    protocol.SandboxTunnelModeHTTP,
+			ListenAddr:     "127.0.0.1:0",
+			AdvertiseHost:  "127.0.0.1",
+			MachineFactory: newFactory(t),
+		}
+		out, err := exec.RunSession(context.Background(), ws, spec, space)
+		if err != nil {
+			t.Fatalf("RunSession(read_only): %v", err)
+		}
+		if out.HeadSHA != baseSHA {
+			t.Fatalf("HeadSHA = %q, want unchanged baseSHA %q", out.HeadSHA, baseSHA)
+		}
+	})
+
+	t.Run("edits_and_status_sync_back_to_host_workspace", func(t *testing.T) {
+		gw := startFakeEngGateway(t, "ctl-iso-rw")
+		gw.onPrompt = func(_ *testing.T, client *http.Client, endpointURL, sandboxToken string) ([]string, string) {
+			readme, err := callSandboxTool(client, endpointURL, sandboxToken, "read_file", map[string]any{"path": "README.md"})
+			if err != nil || !strings.Contains(readme, "base") {
+				t.Errorf("read_file README.md = %q, err=%v", readme, err)
+			}
+			if err := callSandboxWrite(client, endpointURL, sandboxToken, "sandbox-feature.txt", "from isolated gvisor pod\n"); err != nil {
+				t.Errorf("write_file sandbox-feature.txt: %v", err)
+			}
+			if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
+				t.Errorf("write_file .sortie/status: %v", err)
+			}
+			return []string{"wrote sandbox-feature.txt"}, ""
+		}
+
+		ws, spec, space := prepareStoryRepo(t)
+		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
+		exec := &ACPGatewayExecutor{
+			GatewayURL:     gw.srv.URL,
+			ControlToken:   "ctl-iso-rw",
+			WorkerID:       "agent-sandbox-worker",
+			SandboxMode:    protocol.SandboxTunnelModeHTTP,
+			ListenAddr:     "127.0.0.1:0",
+			AdvertiseHost:  "127.0.0.1",
+			MachineFactory: newFactory(t),
+		}
+		out, err := exec.RunSession(context.Background(), ws, spec, space)
+		if err != nil {
+			t.Fatalf("RunSession(edits): %v", err)
+		}
+		if out.HeadSHA == "" || out.HeadSHA == baseSHA {
+			t.Fatalf("HeadSHA = %q, want new commit distinct from baseSHA %q", out.HeadSHA, baseSHA)
+		}
+		got, err := os.ReadFile(filepath.Join(space.RootDir, "sandbox-feature.txt"))
+		if err != nil || string(got) != "from isolated gvisor pod\n" {
+			t.Fatalf("synced host file = %q, err=%v", got, err)
+		}
+		if tracked := strings.TrimSpace(git(t, space.RootDir, "ls-files", ".sortie/status")); tracked != "" {
+			t.Fatalf(".sortie/status must not be tracked in git, got %q", tracked)
+		}
+		diff, err := InspectLocalGitDiff(context.Background(), "", space.RootDir, baseSHA, out.HeadSHA, defaultMaxPRPatchBytes)
+		if err != nil {
+			t.Fatalf("InspectLocalGitDiff: %v", err)
+		}
+		if len(diff.Files) != 1 || diff.Files[0].Path != "sandbox-feature.txt" {
+			t.Fatalf("unexpected synced diff files: %+v", diff.Files)
 		}
 	})
 }

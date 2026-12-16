@@ -1,9 +1,11 @@
 package engineering
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -12,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
@@ -115,6 +118,13 @@ func (e *ACPGatewayExecutor) RunSession(ctx context.Context, ws deliverable.Work
 	}
 	defer cleanupMachine()
 
+	isolatedMachine := e.MachineFactory != nil
+	if isolatedMachine {
+		if err := syncWorkspaceToMachine(ctx, m, space.RootDir, spec); err != nil {
+			return ExecutionOutput{}, fmt.Errorf("engineering: hydrate sandbox workspace: %w", err)
+		}
+	}
+
 	attempt := max(1, ws.Attempt)
 	jobID := firstNonEmpty(ws.WorkstreamID, ws.RunID, spec.StoryID)
 	dispatchID := fmt.Sprintf("hatchet-%s-%d", jobID, attempt)
@@ -138,10 +148,16 @@ func (e *ACPGatewayExecutor) RunSession(ctx context.Context, ws deliverable.Work
 	exp.close()
 
 	if fbCause != "" {
-		return e.runFallback(ctx, m, ws, spec, space, jobID, fbCause)
+		return e.runFallback(ctx, m, isolatedMachine, ws, spec, space, jobID, fbCause)
 	}
 	if err != nil {
 		return ExecutionOutput{}, err
+	}
+
+	if isolatedMachine {
+		if err := syncWorkspaceFromMachine(ctx, m, spec, space.RootDir, e.Git); err != nil {
+			return ExecutionOutput{}, fmt.Errorf("engineering: sync sandbox workspace: %w", err)
+		}
 	}
 
 	out := ExecutionOutput{
@@ -187,7 +203,7 @@ func (e *ACPGatewayExecutor) finalizeOutput(ctx context.Context, spec StorySpec,
 	return out, nil
 }
 
-func (e *ACPGatewayExecutor) runFallback(ctx context.Context, m machine.Machine, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace, jobID, cause string) (ExecutionOutput, error) {
+func (e *ACPGatewayExecutor) runFallback(ctx context.Context, m machine.Machine, isolatedMachine bool, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace, jobID, cause string) (ExecutionOutput, error) {
 	if e.Fallback != nil {
 		out, err := e.Fallback.RunSession(ctx, ws, spec, space)
 		if err == nil && out.StopReason == "" && out.HeadSHA == "" {
@@ -199,6 +215,11 @@ func (e *ACPGatewayExecutor) runFallback(ctx context.Context, m machine.Machine,
 		sessID, transcript, err := e.runCommandFallback(ctx, m, ws, spec)
 		if err != nil {
 			return ExecutionOutput{}, fmt.Errorf("engineering: acp fallback after %s: %w", cause, err)
+		}
+		if isolatedMachine {
+			if err := syncWorkspaceFromMachine(ctx, m, spec, space.RootDir, e.Git); err != nil {
+				return ExecutionOutput{}, fmt.Errorf("engineering: sync sandbox workspace after fallback: %w", err)
+			}
 		}
 		out := ExecutionOutput{
 			SessionID:  firstNonEmpty(sessID, fmt.Sprintf("fallback-%s", jobID)),
@@ -1002,4 +1023,293 @@ func (m *workspaceMachine) Exec(ctx context.Context, e machine.Exec) (int, error
 		return -1, fmt.Errorf("engineering: workspace exec: %w", err)
 	}
 	return 0, nil
+}
+
+// syncWorkspaceToMachine hydrates machine.GuestWorkspace (/workspace) inside an
+// isolated sandbox machine (k8s-sandbox / smolvm) from the prepared host
+// workspace directory rootDir using a streaming tar.gz archive over m.Exec.
+func syncWorkspaceToMachine(ctx context.Context, m machine.Machine, rootDir string, spec StorySpec) error {
+	if dotGit, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil && dotGit.IsDir() && dotGit.Mode()&os.ModeSymlink == 0 {
+		if err := appendGitExclude(rootDir, "/.sortie"); err != nil {
+			return fmt.Errorf("exclude .sortie: %w", err)
+		}
+	}
+
+	pr, pw := io.Pipe()
+	writeErrCh := make(chan error, 1)
+	go func() {
+		err := writeWorkspaceTarGz(pw, rootDir)
+		_ = pw.CloseWithError(err)
+		writeErrCh <- err
+	}()
+
+	var stderr bytes.Buffer
+	code, execErr := m.Exec(ctx, machine.Exec{
+		Argv:   []string{"sh", "-c", `set -e; mkdir -p -- "$1" && tar -xzf - -C "$1"`, "sh", machine.GuestWorkspace},
+		Stdin:  pr,
+		Stdout: io.Discard,
+		Stderr: &stderr,
+	})
+	_ = pr.Close()
+	writeErr := <-writeErrCh
+	if execErr != nil {
+		return fmt.Errorf("exec tar extract: %w", execErr)
+	}
+	if code != 0 {
+		return fmt.Errorf("tar extract exited %d: %s", code, strings.TrimSpace(stderr.String()))
+	}
+	if writeErr != nil {
+		return fmt.Errorf("archive workspace: %w", writeErr)
+	}
+
+	resolvedRepos, err := protocol.ResolveRepositories(spec.Repositories)
+	if err != nil {
+		return fmt.Errorf("resolve repositories: %w", err)
+	}
+	for _, repo := range resolvedRepos {
+		if repo.IsPrimary || repo.Access != protocol.RepoAccessRead {
+			continue
+		}
+		var chmodErr bytes.Buffer
+		c, cerr := m.Exec(ctx, machine.Exec{
+			Argv:   []string{"sh", "-c", `if [ -e "$1" ]; then chmod -R a-w -- "$1"; fi`, "sh", repo.GuestPath},
+			Stdout: io.Discard,
+			Stderr: &chmodErr,
+		})
+		if cerr != nil {
+			return fmt.Errorf("enforce read-only sibling %s: %w", repo.Repo, cerr)
+		}
+		if c != 0 {
+			return fmt.Errorf("enforce read-only sibling %s exited %d: %s", repo.Repo, c, strings.TrimSpace(chmodErr.String()))
+		}
+	}
+	return nil
+}
+
+func writeWorkspaceTarGz(w io.Writer, rootDir string) error {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	gw := gzip.NewWriter(w)
+	tw := tar.NewWriter(gw)
+	err = fs.WalkDir(root.FS(), ".", func(rel string, _ fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if rel == "." {
+			return nil
+		}
+		info, err := root.Lstat(rel)
+		if err != nil {
+			return err
+		}
+		var linkTarget string
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err = root.Readlink(rel)
+			if err != nil {
+				return err
+			}
+		} else if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil
+		}
+		hdr, err := tar.FileInfoHeader(info, linkTarget)
+		if err != nil {
+			return err
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if info.IsDir() {
+			// Ensure owner write bit during tar extraction so read-only
+			// sibling directories still allow child entries to be created.
+			hdr.Mode = int64(info.Mode().Perm() | 0o700)
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		f, err := root.Open(rel)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(tw, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+	if err != nil {
+		_ = tw.Close()
+		_ = gw.Close()
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		_ = gw.Close()
+		return err
+	}
+	return gw.Close()
+}
+
+// syncWorkspaceFromMachine copies .sortie/status and any new commits or dirty
+// changes produced inside an isolated sandbox's /workspace back into host
+// rootDir via a Git bundle (never extracting untrusted tar archives on the host).
+func syncWorkspaceFromMachine(ctx context.Context, m machine.Machine, spec StorySpec, rootDir, gitBin string) error {
+	if err := syncSortieStatusFromMachine(ctx, m, rootDir); err != nil {
+		return err
+	}
+	dotGit, err := os.Lstat(filepath.Join(rootDir, ".git"))
+	if err != nil || !dotGit.IsDir() || dotGit.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+
+	gw := &GitWorkspaces{Root: filepath.Dir(rootDir), Git: gitBin}
+	hostHead, err := gw.Head(ctx, rootDir)
+	if err != nil {
+		return fmt.Errorf("read host HEAD: %w", err)
+	}
+	branch := spec.Branch
+	if branch == "" {
+		if b, berr := gw.Branch(ctx, rootDir); berr == nil {
+			branch = b
+		}
+	}
+	if branch != "" && !validBranchName(branch) {
+		return fmt.Errorf("invalid branch %q", branch)
+	}
+
+	commitMsg := firstNonEmpty(spec.Title, spec.StoryID, branch, "worker-daemon commit")
+	const guestCommitScript = `set -e
+ws="$1"
+msg="$2"
+[ -d "$ws/.git" ] || exit 0
+mkdir -p "$ws/.git/info"
+grep -qxF '/.sortie' "$ws/.git/info/exclude" 2>/dev/null || printf '/.sortie\n' >> "$ws/.git/info/exclude"
+git -C "$ws" add -A
+if ! git -C "$ws" diff --cached --quiet; then
+  git -C "$ws" -c user.name=worker-daemon -c user.email=worker-daemon@localhost commit --quiet --no-verify -m "$msg"
+fi
+git -C "$ws" rev-parse HEAD`
+	var headOut, headErr bytes.Buffer
+	code, err := m.Exec(ctx, machine.Exec{
+		Argv:    []string{"sh", "-c", guestCommitScript, "sh", machine.GuestWorkspace, commitMsg},
+		Workdir: machine.GuestWorkspace,
+		Stdout:  &headOut,
+		Stderr:  &headErr,
+	})
+	if err != nil {
+		return fmt.Errorf("guest commit: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("guest commit exited %d: %s", code, strings.TrimSpace(headErr.String()))
+	}
+	guestHead := strings.TrimSpace(headOut.String())
+	if guestHead == "" || guestHead == hostHead {
+		return nil
+	}
+	if !validCommitRef(guestHead) {
+		return fmt.Errorf("invalid guest HEAD SHA %q", guestHead)
+	}
+
+	tmpBundle, err := os.CreateTemp(filepath.Dir(rootDir), ".ao-sync-*.bundle")
+	if err != nil {
+		return fmt.Errorf("create sync bundle temp file: %w", err)
+	}
+	bundlePath := tmpBundle.Name()
+	defer func() { _ = os.Remove(bundlePath) }()
+
+	const guestBundleScript = `set -e
+tmp="$(mktemp "${TMPDIR:-/tmp}/ao-sync.XXXXXX.bundle")"
+trap 'rm -f -- "$tmp"' EXIT
+git -C "$1" bundle create --quiet "$tmp" HEAD
+cat -- "$tmp"`
+	var bundleErr bytes.Buffer
+	code, err = m.Exec(ctx, machine.Exec{
+		Argv:    []string{"sh", "-c", guestBundleScript, "sh", machine.GuestWorkspace},
+		Workdir: machine.GuestWorkspace,
+		Stdout:  tmpBundle,
+		Stderr:  &bundleErr,
+	})
+	closeErr := tmpBundle.Close()
+	if err != nil {
+		return fmt.Errorf("export guest bundle: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("export guest bundle exited %d: %s", code, strings.TrimSpace(bundleErr.String()))
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close sync bundle: %w", closeErr)
+	}
+
+	refspec := "+HEAD:refs/heads/" + branch
+	if branch == "" {
+		refspec = "+HEAD:FETCH_HEAD"
+	}
+	if _, err := gw.gitIn(ctx, rootDir, "fetch", "--quiet", "--update-head-ok", bundlePath, refspec); err != nil {
+		return fmt.Errorf("fetch guest bundle: %w", err)
+	}
+	if branch != "" {
+		if _, err := gw.gitIn(ctx, rootDir, "checkout", "--quiet", "--force", branch); err != nil {
+			return fmt.Errorf("checkout %s: %w", branch, err)
+		}
+		if _, err := gw.gitIn(ctx, rootDir, "reset", "--quiet", "--hard", "refs/heads/"+branch); err != nil {
+			return fmt.Errorf("reset %s: %w", branch, err)
+		}
+	} else {
+		if _, err := gw.gitIn(ctx, rootDir, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"); err != nil {
+			return fmt.Errorf("checkout FETCH_HEAD: %w", err)
+		}
+	}
+	gotHead, err := gw.Head(ctx, rootDir)
+	if err != nil {
+		return fmt.Errorf("verify synced HEAD: %w", err)
+	}
+	if gotHead != guestHead {
+		return fmt.Errorf("synced host HEAD %s does not match guest HEAD %s", gotHead, guestHead)
+	}
+	return nil
+}
+
+func syncSortieStatusFromMachine(ctx context.Context, m machine.Machine, rootDir string) error {
+	const readStatusScript = `p="$1/.sortie/status"
+if [ -L "$p" ] || [ ! -f "$p" ]; then
+  exit 3
+fi
+head -c 4096 -- "$p"`
+	var out, errBuf bytes.Buffer
+	code, err := m.Exec(ctx, machine.Exec{
+		Argv:    []string{"sh", "-c", readStatusScript, "sh", machine.GuestWorkspace},
+		Workdir: machine.GuestWorkspace,
+		Stdout:  &out,
+		Stderr:  &errBuf,
+	})
+	if err != nil {
+		return fmt.Errorf("read guest .sortie/status: %w", err)
+	}
+	if code == 3 {
+		return nil
+	}
+	if code != 0 {
+		return fmt.Errorf("read guest .sortie/status exited %d: %s", code, strings.TrimSpace(errBuf.String()))
+	}
+	sortieDir := filepath.Join(rootDir, ".sortie")
+	if info, lerr := os.Lstat(sortieDir); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("host .sortie is not a real directory")
+		}
+	} else if errors.Is(lerr, os.ErrNotExist) {
+		if err := os.MkdirAll(sortieDir, 0o700); err != nil {
+			return fmt.Errorf("mkdir host .sortie: %w", err)
+		}
+	} else {
+		return fmt.Errorf("stat host .sortie: %w", lerr)
+	}
+	statusPath := filepath.Join(sortieDir, "status")
+	if info, lerr := os.Lstat(statusPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("host .sortie/status is a symlink")
+	}
+	return os.WriteFile(statusPath, out.Bytes(), 0o600)
 }

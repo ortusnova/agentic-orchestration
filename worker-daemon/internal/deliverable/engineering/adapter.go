@@ -492,6 +492,13 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 		return deliverable.GateResult{}, errors.New("engineering: gate evaluator is not configured")
 	}
 	headSHA := session.Metadata["head_sha"]
+	ctx = WithEgressScope(ctx, EgressScope{
+		Job:          spec.StoryID,
+		Attempt:      uint64(max(1, ws.Attempt)), // #nosec G115 -- max(1, ws.Attempt) is always positive
+		WorkstreamID: ws.WorkstreamID,
+		Repository:   spec.Repository,
+		Write:        false,
+	})
 	if wc == nil {
 		return a.verifyGateDefault(ctx, ws, spec, headSHA)
 	}
@@ -564,9 +571,17 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 		}, fmt.Errorf("%w: workclass %q: repository %q is outside scope.repos", deliverable.ErrNotAuthorized, wc.ID, spec.Repository)
 	}
 
-	ev, err := a.Gates.Evaluate(ctx, ws, spec, headSHA)
-	if err != nil {
-		return deliverable.GateResult{}, err
+	var ev GateEvidence
+	reportOnly := wc.Gates.Ship == workclass.GateReportOnly
+	_, isRemoteCIGate := a.Gates.(*CIGate)
+	if reportOnly && isRemoteCIGate && !requiresRemoteGateEvidence(spec, wc) {
+		ev = GateEvidence{CIStatus: "not_required"}
+	} else {
+		var err error
+		ev, err = a.Gates.Evaluate(ctx, ws, spec, headSHA)
+		if err != nil {
+			return deliverable.GateResult{}, err
+		}
 	}
 
 	evidence := map[string]string{
@@ -594,7 +609,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 	// of green CI or review.
 	archApproved := hasArchBoundaryApproval(wc, spec)
 	pr := PullRequest{Number: ev.PullRequestNumber, URL: ev.PullRequestURL}
-	diff, diffErr := a.inspectDiff(ctx, spec, pr, space, headSHA, &ev)
+	diff, diffErr := a.inspectDiffForWorkClass(ctx, spec, wc, pr, space, headSHA, &ev)
 	if diffErr != nil {
 		evidence["protected_paths_checked"] = "false"
 		evidence["protected_paths_clean"] = "false"
@@ -891,6 +906,13 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}
+	ctx = WithEgressScope(ctx, EgressScope{
+		Job:          spec.StoryID,
+		Attempt:      uint64(max(1, ws.Attempt)), // #nosec G115 -- max(1, ws.Attempt) is always positive
+		WorkstreamID: ws.WorkstreamID,
+		Repository:   spec.Repository,
+		Write:        true,
+	})
 	if wc == nil {
 		return a.shipDeliverableDefault(ctx, spec, space, session)
 	}
@@ -1194,35 +1216,95 @@ func hasArchBoundaryApproval(wc workclass.WorkClass, spec StorySpec) bool {
 	return wc.ID == workclass.PresetArchBoundary && spec.Approval != nil && spec.Approval.IsApproved()
 }
 
+func requiresRemoteGateEvidence(spec StorySpec, wc workclass.WorkClass) bool {
+	if wc.VerificationBar.RequireCI || spec.RequireCI ||
+		wc.VerificationBar.RequireTests || wc.VerificationBar.RequireLint ||
+		wc.VerificationBar.RequireCriteriaReview || wc.RequiresDevVMProof() {
+		return true
+	}
+	if spec.ReviewMode == "ui" || spec.ReviewMode == "human" || wc.Gates.Ship == workclass.GateHumanApproval {
+		return true
+	}
+	for _, ch := range wc.VerificationBar.RequiredChecks {
+		if ch != "adversarial_review" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Adapter) inspectDiffForWorkClass(ctx context.Context, spec StorySpec, wc workclass.WorkClass, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {
+	if wc.Gates.Ship == workclass.GateReportOnly && pr.Number <= 0 {
+		if diff, ok, err := a.inspectLocalWorkspaceDiff(ctx, spec, space, headSHA); ok || err != nil {
+			return diff, err
+		}
+		if ev != nil && len(ev.ChangedFiles) > 0 {
+			return PRDiff{
+				HeadSHA: headSHA,
+				Files:   ev.ChangedFiles,
+				Patch:   ev.DiffPatch,
+			}, nil
+		}
+		// Read-only / report_only workclasses (such as research-spike) do not
+		// open a GitHub PR. When no commits were produced relative to base_sha
+		// (for example when verify_gate runs on a different worker pod without
+		// the local checkout), treat the diff as cleanly empty rather than
+		// escalating on a nonexistent GitHub PR.
+		baseSHA := strings.TrimSpace(space.Metadata["base_sha"])
+		if baseSHA != "" && headSHA != "" && baseSHA == headSHA {
+			return PRDiff{HeadSHA: headSHA}, nil
+		}
+		// Avoid querying GitHub for a nonexistent PR on report_only workclasses
+		// when Diffs is the real GitHubSCM; custom test fakes still run.
+		if _, isGitHubSCM := a.Diffs.(*GitHubSCM); isGitHubSCM {
+			return PRDiff{}, errors.New("engineering: report_only workclass produced commits without a local workspace checkout for diff inspection")
+		}
+	}
+	return a.inspectDiff(ctx, spec, pr, space, headSHA, ev)
+}
+
+func (a *Adapter) inspectLocalWorkspaceDiff(ctx context.Context, spec StorySpec, space deliverable.Workspace, headSHA string) (PRDiff, bool, error) {
+	if space.RootDir == "" {
+		return PRDiff{}, false, nil
+	}
+	rootDir := space.RootDir
+	gitBin := ""
+	if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil {
+		gitBin = gw.Git
+		if gw.Root != "" {
+			confined, err := confineDir(gw.Root, rootDir)
+			if err != nil {
+				return PRDiff{}, false, fmt.Errorf("engineering: invalid workspace root for diff inspection: %w", err)
+			}
+			rootDir = confined
+		}
+	}
+	dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git"))
+	if err != nil {
+		return PRDiff{}, false, nil
+	}
+	if dotGitInfo.Mode()&os.ModeSymlink != 0 {
+		return PRDiff{}, false, errors.New("engineering: refusing workspace with symlink .git")
+	}
+	baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
+	if baseRef == "" || headSHA == "" {
+		return PRDiff{}, false, nil
+	}
+	diff, err := InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
+	return diff, err == nil, err
+}
+
 func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {
-	if a.Diffs != nil {
-		return a.Diffs.InspectPRDiff(ctx, spec, pr, headSHA)
-	}
-	if inspector, ok := a.SCM.(PRDiffInspector); ok && inspector != nil && pr.Number > 0 {
-		return inspector.InspectPRDiff(ctx, spec, pr, headSHA)
-	}
-	if space.RootDir != "" {
-		rootDir := space.RootDir
-		gitBin := ""
-		if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil {
-			gitBin = gw.Git
-			if gw.Root != "" {
-				confined, err := confineDir(gw.Root, rootDir)
-				if err != nil {
-					return PRDiff{}, fmt.Errorf("engineering: invalid workspace root for diff inspection: %w", err)
-				}
-				rootDir = confined
-			}
+	if pr.Number > 0 {
+		if a.Diffs != nil {
+			return a.Diffs.InspectPRDiff(ctx, spec, pr, headSHA)
 		}
-		if dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil {
-			if dotGitInfo.Mode()&os.ModeSymlink != 0 {
-				return PRDiff{}, errors.New("engineering: refusing workspace with symlink .git")
-			}
-			baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
-			if baseRef != "" && headSHA != "" {
-				return InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
-			}
+		if inspector, ok := a.SCM.(PRDiffInspector); ok && inspector != nil {
+			return inspector.InspectPRDiff(ctx, spec, pr, headSHA)
 		}
+	}
+	if diff, ok, err := a.inspectLocalWorkspaceDiff(ctx, spec, space, headSHA); ok || err != nil {
+		return diff, err
 	}
 	if ev != nil && len(ev.ChangedFiles) > 0 {
 		return PRDiff{
@@ -1230,6 +1312,9 @@ func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullReques
 			Files:   ev.ChangedFiles,
 			Patch:   ev.DiffPatch,
 		}, nil
+	}
+	if a.Diffs != nil {
+		return a.Diffs.InspectPRDiff(ctx, spec, pr, headSHA)
 	}
 	if inspector, ok := a.SCM.(PRDiffInspector); ok && inspector != nil {
 		return inspector.InspectPRDiff(ctx, spec, pr, headSHA)

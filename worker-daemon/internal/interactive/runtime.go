@@ -3,6 +3,8 @@ package interactive
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -222,9 +224,17 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 		"-headless",
 		"-http", s.cfg.ListenAddr,
 	}
-	if s.cfg.ViewerTokenFile != "" {
-		argv = append(argv, "-viewer-token-file", s.cfg.ViewerTokenFile)
+	viewerTokenFile := strings.TrimSpace(s.cfg.ViewerTokenFile)
+	var ephemeralViewerToken string
+	if viewerTokenFile == "" {
+		tok, err := generateViewerToken()
+		if err != nil {
+			return BrokerHandle{}, fmt.Errorf("interactive: generate viewer token: %w", err)
+		}
+		ephemeralViewerToken = tok
+		viewerTokenFile = "/tmp/acp-broker-viewer-" + sanitizeSessionDir(spec.SessionID) + ".token"
 	}
+	argv = append(argv, "-viewer-token-file", viewerTokenFile)
 	brokerURL := strings.TrimRight(s.cfg.PublicBaseURL, "/")
 	if brokerURL == "" {
 		brokerURL = "http://" + s.cfg.ListenAddr
@@ -237,6 +247,20 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	}
 	argv = append(argv, "--")
 	argv = append(argv, s.cfg.AgentCommand...)
+
+	execArgv := argv
+	var execStdin io.Reader
+	if ephemeralViewerToken != "" {
+		// Write the ephemeral viewer token inside the leased sandbox with mode
+		// 0600 via stdin (never placing the token in argv, env, or logs) before
+		// exec-replacing into acp-broker.
+		execArgv = append([]string{
+			"sh", "-c",
+			`umask 077 && IFS= read -r tok && printf '%s\n' "$tok" > "$1" && shift && exec "$@"`,
+			"sh", viewerTokenFile,
+		}, argv...)
+		execStdin = strings.NewReader(ephemeralViewerToken + "\n")
+	}
 
 	env := []string{
 		"ACP_SESSION_MODE=" + mode,
@@ -256,16 +280,27 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := m.Exec(runCtx, machine.Exec{
-			Argv:    argv,
+		stderr := &boundedBuffer{limit: 4096}
+		code, err := m.Exec(runCtx, machine.Exec{
+			Argv:    execArgv,
 			Env:     env,
 			Workdir: machine.GuestWorkspace,
-		}); err != nil && runCtx.Err() == nil {
-			s.cfg.Log.Warn("interactive acp-broker exited",
+			Stdin:   execStdin,
+			Stderr:  stderr,
+		})
+		if runCtx.Err() == nil && (err != nil || code != 0) {
+			attrs := []any{
 				slog.String("session_id", spec.SessionID),
 				slog.String("sandbox_id", spec.Sandbox.ID),
-				slog.String("error", err.Error()),
-			)
+				slog.Int("exit_code", code),
+			}
+			if err != nil {
+				attrs = append(attrs, slog.String("error", err.Error()))
+			}
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				attrs = append(attrs, slog.String("stderr", msg))
+			}
+			s.cfg.Log.Warn("interactive acp-broker exited", attrs...)
 		}
 	}()
 
@@ -460,3 +495,32 @@ func resolveToken(ctx context.Context, fn func(context.Context) (string, error),
 	}
 	return strings.TrimSpace(static), nil
 }
+
+func generateViewerToken() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(raw[:])
+	clear(raw[:])
+	return tok, nil
+}
+
+type boundedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len() < b.limit {
+		remain := b.limit - b.buf.Len()
+		if len(p) > remain {
+			_, _ = b.buf.Write(p[:remain])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string { return b.buf.String() }
