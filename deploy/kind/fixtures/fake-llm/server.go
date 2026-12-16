@@ -34,6 +34,7 @@ var (
 	reEditFileMarker   = regexp.MustCompile(`\[e2e:edit-file(?::([^\]]+))?\]`)
 	reReadFileMarker   = regexp.MustCompile(`\[e2e:read-file(?::([^\]]+))?\]`)
 	reRunCommandMarker = regexp.MustCompile(`\[e2e:run-command(?::([^\]]+))?\]`)
+	reRunScopedID      = regexp.MustCompile(`\b(?:e2e-[0-9a-f]{8}|story-[0-9a-f]{8,16})\b`)
 )
 
 // Server implements a deterministic offline OpenAI- and Anthropic-compatible
@@ -899,7 +900,10 @@ func (s *Server) planTurn(model, systemText string, userTexts, toolResults, offe
 			}
 			targetFile := "ao-story-output.txt"
 			targetContent := "Deterministic deliverable produced by fake-llm.\n"
-			if strings.Contains(lowerUser, "greeting") {
+			if runTag := reRunScopedID.FindString(joinedUser); runTag != "" {
+				targetFile = fmt.Sprintf("ao-story-%s.txt", runTag)
+				targetContent = fmt.Sprintf("Deterministic deliverable produced by fake-llm for %s.\n", runTag)
+			} else if strings.Contains(lowerUser, "greeting") {
 				targetFile = "greeting_note.md"
 				targetContent = "# Personalized Greeting\n\nImplemented deterministic demo greeting output.\n"
 			}
