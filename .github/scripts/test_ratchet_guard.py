@@ -135,6 +135,24 @@ class CodeownersParsingTests(unittest.TestCase):
         self.assertGreaterEqual(parsed.ratchets["ratchet.default"], 80.0)
         self.assertGreater(len(parsed.flows), 0)
 
+    def test_real_repo_codeowners_protects_workflows_and_guards(self) -> None:
+        co_path = REPO_ROOT / ".github" / "CODEOWNERS"
+        self.assertTrue(co_path.is_file())
+        rules = RG.parse_codeowners(co_path.read_text(encoding="utf-8"))
+        for protected in (
+            ".ael/system.k",
+            ".github/CODEOWNERS",
+            ".github/workflows/architecture.yml",
+            ".github/workflows/ci.yml",
+            ".github/workflows/e2e-kind.yml",
+            ".github/scripts/ratchet-guard.py",
+            "pkg/workclass/policy.go",
+        ):
+            self.assertTrue(
+                RG.owners_for_path(rules, protected),
+                f"expected CODEOWNERS protection for {protected}",
+            )
+
 
 class RatchetGuardEvaluationTests(unittest.TestCase):
     def test_routine_pr_non_protected_files_passes_without_api(self) -> None:

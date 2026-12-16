@@ -61,6 +61,7 @@ DEFAULT_PROTECTED_PATTERNS: tuple[str, ...] = (
     "/.github/CODEOWNERS",
     "/.github/workflows/architecture.yml",
     "/.github/workflows/ci.yml",
+    "/.github/workflows/e2e-kind.yml",
     "/.github/scripts/",
     "/scripts/vmhost/ratchet-guard.py",
     "/scripts/vmhost/check-rehearsal-budgets.py",
