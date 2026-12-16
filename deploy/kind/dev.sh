@@ -75,7 +75,10 @@ kube() {
 }
 
 cluster_exists() {
-  kind get clusters 2>/dev/null | grep -Fxq "$CLUSTER_NAME"
+  if kind get clusters 2>/dev/null | grep -Fxq "$CLUSTER_NAME"; then
+    return 0
+  fi
+  "$CONTAINER_ENGINE" ps -a --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null | grep -q .
 }
 
 ensure_cluster() {
