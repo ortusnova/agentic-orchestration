@@ -824,6 +824,13 @@ func (s *Server) planTurn(model, systemText string, userTexts, toolResults, offe
 		return plannedTurn{Content: summary}
 	}
 
+	// Deterministic JSON verdict for cross-model adversarial review prompts.
+	if len(offeredTools) == 0 && strings.Contains(lowerAll, `"findings"`) && strings.Contains(lowerAll, `"passed"`) {
+		return plannedTurn{
+			Content: `{"passed":true,"summary":"Deterministic offline adversarial review passed with zero blocking findings.","findings":[]}`,
+		}
+	}
+
 	// First turn with tools offered: check explicit E2E markers and engineering prompts.
 	if len(offeredTools) > 0 {
 		readTool := findOfferedTool(offeredTools, "read_file")
