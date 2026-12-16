@@ -7,3 +7,6 @@
 # Editors
 .idea/
 .vscode/
+
+# Local kind dev stack real-provider overrides (never commit secrets)
+deploy/kind/.env.local

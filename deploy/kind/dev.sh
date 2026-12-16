@@ -1,0 +1,972 @@
+#!/usr/bin/env bash
+# Local kind split-role dev stack orchestrator for agentic-orchestration.
+# Supports both Docker and rootless Podman with zero external credentials.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+MANIFESTS_DIR="$SCRIPT_DIR/manifests"
+KIND_CONFIG="$SCRIPT_DIR/kind-config.yaml"
+ENV_LOCAL="$SCRIPT_DIR/.env.local"
+
+CLUSTER_NAME="${CLUSTER_NAME:-ao-dev}"
+KUBE_CONTEXT="kind-${CLUSTER_NAME}"
+WARM_POOL_REPLICAS="${WARM_POOL_REPLICAS:-1}"
+HATCHET_UI_REPLICAS="${HATCHET_UI_REPLICAS:-1}"
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
+
+HATCHET_TENANT_ID="707d0855-80ab-4e1f-a156-f1c4546cbf52"
+HATCHET_ADMIN_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.124.6@sha256:fb2bde4817a811f9be3968b5c58a24e72262cb0d715e0d3d0f3891796ac36c90"
+HATCHET_MIGRATE_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-migrate:v0.124.6@sha256:617de6f2939c2346426d6a17a114c1e8205e8fc59dacdfbb2c5baaedcafade6b"
+
+CORE_IMAGES=(ao-control ao-acp worker-daemon ao-sandbox org-context)
+FIXTURE_IMAGES=(fake-llm fake-git)
+
+log() {
+  printf '==> %s\n' "$*"
+}
+
+warn() {
+  printf 'WARNING: %s\n' "$*" >&2
+}
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found on PATH: $1"
+}
+
+detect_engine() {
+  if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
+    case "$CONTAINER_ENGINE" in
+      podman|docker)
+        require_cmd "$CONTAINER_ENGINE"
+        ;;
+      *)
+        die "unsupported CONTAINER_ENGINE='$CONTAINER_ENGINE' (expected 'podman' or 'docker')"
+        ;;
+    esac
+  else
+    if command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+      CONTAINER_ENGINE="podman"
+    elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+      CONTAINER_ENGINE="docker"
+    elif command -v podman >/dev/null 2>&1; then
+      CONTAINER_ENGINE="podman"
+    elif command -v docker >/dev/null 2>&1; then
+      CONTAINER_ENGINE="docker"
+    else
+      die "neither podman nor docker found on PATH"
+    fi
+  fi
+
+  export CONTAINER_ENGINE
+  if [[ "$CONTAINER_ENGINE" == "podman" ]]; then
+    export KIND_EXPERIMENTAL_PROVIDER=podman
+  fi
+}
+
+kube() {
+  kubectl --context "$KUBE_CONTEXT" "$@"
+}
+
+cluster_exists() {
+  kind get clusters 2>/dev/null | grep -Fxq "$CLUSTER_NAME"
+}
+
+ensure_cluster() {
+  if cluster_exists; then
+    log "Using existing kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
+  else
+    log "Creating kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
+    kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
+  fi
+  kube cluster-info >/dev/null
+}
+
+patch_coredns() {
+  log "Ensuring CoreDNS split-horizon *.localhost rewrites"
+  local current updated
+  current="$(kube -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')"
+  updated="$(CURRENT_COREFILE="$current" python3 - <<'PY'
+import os, sys
+
+corefile = os.environ["CURRENT_COREFILE"]
+marker = "# ao-dev-localhost-rewrites"
+if marker in corefile:
+    sys.stdout.write(corefile)
+    sys.exit(0)
+
+rewrites = """        # ao-dev-localhost-rewrites
+        rewrite name exact dex.localhost dex.ao-dev.svc.cluster.local
+        rewrite name exact ao.localhost ao-control.ao-dev.svc.cluster.local
+        rewrite name exact hatchet.localhost hatchet-frontend.ao-dev.svc.cluster.local
+        rewrite name exact fake-llm.localhost fake-llm.ao-dev.svc.cluster.local
+        rewrite name exact fake-git.localhost fake-git.ao-dev.svc.cluster.local
+"""
+
+lines = corefile.splitlines(keepends=True)
+out = []
+inserted = False
+for line in lines:
+    out.append(line)
+    if not inserted and line.strip().startswith("ready"):
+        out.append(rewrites)
+        inserted = True
+
+if not inserted:
+    out = []
+    for line in lines:
+        out.append(line)
+        if not inserted and ".:53 {" in line:
+            out.append(rewrites)
+            inserted = True
+
+sys.stdout.write("".join(out))
+PY
+)"
+
+  if [[ "$updated" != "$current" ]]; then
+    local tmp_cm
+    tmp_cm="$(mktemp)"
+    printf '%s' "$updated" > "$tmp_cm"
+    kube -n kube-system create configmap coredns \
+      --from-file=Corefile="$tmp_cm" \
+      --dry-run=client -o yaml | kube apply -f - >/dev/null
+    rm -f "$tmp_cm"
+    kube -n kube-system rollout restart deployment/coredns >/dev/null
+    kube -n kube-system rollout status deployment/coredns --timeout=120s >/dev/null
+  fi
+}
+
+build_ao_cli() {
+  log "Building local control-plane/bin/ao CLI"
+  (
+    cd "$REPO_ROOT/control-plane"
+    CGO_ENABLED=0 GOWORK=off go build -trimpath -o bin/ao ./cmd/ao
+  )
+}
+
+dockerfile_for_image() {
+  case "$1" in
+    ao-control|ao-acp|worker-daemon|ao-sandbox|org-context)
+      printf '%s/control-plane/images/%s.Dockerfile' "$REPO_ROOT" "$1"
+      ;;
+    fake-llm|fake-git)
+      printf '%s/deploy/kind/fixtures/%s/Dockerfile' "$REPO_ROOT" "$1"
+      ;;
+    *)
+      die "unknown image component: $1"
+      ;;
+  esac
+}
+
+context_for_image() {
+  case "$1" in
+    ao-control|ao-acp|worker-daemon|ao-sandbox|org-context)
+      printf '%s' "$REPO_ROOT"
+      ;;
+    fake-llm|fake-git)
+      printf '%s/deploy/kind/fixtures/%s' "$REPO_ROOT" "$1"
+      ;;
+    *)
+      die "unknown image component: $1"
+      ;;
+  esac
+}
+
+build_image() {
+  local name="$1"
+  local ref="localhost/ao-dev/${name}:dev"
+  local df ctx
+  df="$(dockerfile_for_image "$name")"
+  ctx="$(context_for_image "$name")"
+
+  if [[ ! -f "$df" ]]; then
+    die "Dockerfile not found for '$name': $df"
+  fi
+
+  log "Building $ref ($CONTAINER_ENGINE)"
+  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+    docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+  else
+    podman build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+  fi
+}
+
+load_image() {
+  local name="$1"
+  local ref="localhost/ao-dev/${name}:dev"
+  local node="${CLUSTER_NAME}-control-plane"
+  log "Loading $ref into kind node $node"
+
+  if "$CONTAINER_ENGINE" save "$ref" \
+      | "$CONTAINER_ENGINE" exec -i "$node" ctr --namespace=k8s.io images import - >/dev/null; then
+    return 0
+  fi
+
+  warn "Direct streaming import failed for $ref; falling back to immediate-cleanup archive load"
+  local cache_dir="${HOME}/.cache/ao-dev-kind"
+  mkdir -p "$cache_dir"
+  local tar_path="${cache_dir}/${name}-$$.tar"
+  trap 'rm -f "$tar_path"' RETURN
+  "$CONTAINER_ENGINE" save -o "$tar_path" "$ref"
+  kind load image-archive --name "$CLUSTER_NAME" "$tar_path"
+  rm -f "$tar_path"
+  trap - RETURN
+}
+
+build_and_load_all() {
+  if [[ "$SKIP_BUILD" == "1" ]]; then
+    log "SKIP_BUILD=1: skipping local image builds"
+    return 0
+  fi
+  local img
+  for img in "${CORE_IMAGES[@]}"; do
+    build_image "$img"
+    load_image "$img"
+  done
+  for img in "${FIXTURE_IMAGES[@]}"; do
+    local df
+    df="$(dockerfile_for_image "$img")"
+    if [[ -f "$df" ]]; then
+      build_image "$img"
+      load_image "$img"
+    else
+      warn "Fixture Dockerfile $df not yet present; skipping build for $img"
+    fi
+  done
+}
+
+find_system_ca_bundle() {
+  local candidate
+  for candidate in \
+    /etc/ssl/certs/ca-certificates.crt \
+    /etc/pki/tls/certs/ca-bundle.crt \
+    /etc/ssl/cert.pem; do
+    if [[ -r "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_dev_ca() {
+  if kube -n ao-dev get secret dev-ca >/dev/null 2>&1 \
+    && kube -n ao-dev get secret dev-tls-fixtures >/dev/null 2>&1 \
+    && kube -n ao-dev get configmap dev-ca-bundle >/dev/null 2>&1 \
+    && kube -n agent-sandboxes get configmap dev-ca-bundle >/dev/null 2>&1; then
+    log "Reusing existing disposable local dev CA and fixture TLS certs"
+    return 0
+  fi
+
+  log "Generating disposable local dev CA (PKCS#8) and fixture SAN certificates"
+  local workdir
+  workdir="$(mktemp -d)"
+  chmod 700 "$workdir"
+  trap 'rm -rf "$workdir"' RETURN
+
+  # EC P-256 PKCS#8 private key (required by nono's ring/rcgen --proxy-ca-key)
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 \
+    -out "$workdir/ca.key" 2>/dev/null
+  openssl req -x509 -new -nodes -key "$workdir/ca.key" -sha256 -days 365 \
+    -subj "/CN=ao-dev-local-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -out "$workdir/ca.crt" 2>/dev/null
+
+  generate_leaf_cert() {
+    local svc="$1"
+    local sans="$2"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 \
+      -out "$workdir/${svc}.key" 2>/dev/null
+    openssl req -new -key "$workdir/${svc}.key" \
+      -subj "/CN=${svc}.ao-dev.svc" \
+      -out "$workdir/${svc}.csr" 2>/dev/null
+    cat > "$workdir/${svc}.ext" <<EOF
+subjectAltName=${sans}
+extendedKeyUsage=serverAuth
+keyUsage=critical,digitalSignature,keyEncipherment
+EOF
+    openssl x509 -req -in "$workdir/${svc}.csr" \
+      -CA "$workdir/ca.crt" -CAkey "$workdir/ca.key" -CAcreateserial \
+      -out "$workdir/${svc}.crt" -days 365 -sha256 \
+      -extfile "$workdir/${svc}.ext" 2>/dev/null
+  }
+
+  generate_leaf_cert "fake-llm" \
+    "DNS:fake-llm,DNS:fake-llm.ao-dev.svc,DNS:fake-llm.ao-dev.svc.cluster.local,DNS:fake-llm.localhost,DNS:localhost,IP:127.0.0.1"
+  generate_leaf_cert "fake-git" \
+    "DNS:fake-git,DNS:fake-git.ao-dev.svc,DNS:fake-git.ao-dev.svc.cluster.local,DNS:fake-git.localhost,DNS:localhost,IP:127.0.0.1"
+
+  local sys_ca=""
+  if sys_ca="$(find_system_ca_bundle)"; then
+    cat "$sys_ca" > "$workdir/ca-bundle.crt"
+    printf '\n' >> "$workdir/ca-bundle.crt"
+  else
+    : > "$workdir/ca-bundle.crt"
+  fi
+  cat "$workdir/ca.crt" >> "$workdir/ca-bundle.crt"
+
+  kube -n ao-dev create secret generic dev-ca \
+    --from-file=ca.crt="$workdir/ca.crt" \
+    --from-file=ca.key="$workdir/ca.key" \
+    --dry-run=client -o yaml | kube apply -f - >/dev/null
+
+  kube -n ao-dev create secret generic dev-tls-fixtures \
+    --from-file=fake-llm.crt="$workdir/fake-llm.crt" \
+    --from-file=fake-llm.key="$workdir/fake-llm.key" \
+    --from-file=fake-git.crt="$workdir/fake-git.crt" \
+    --from-file=fake-git.key="$workdir/fake-git.key" \
+    --dry-run=client -o yaml | kube apply -f - >/dev/null
+
+  local ns
+  for ns in ao-dev agent-sandboxes; do
+    kube -n "$ns" create configmap dev-ca-bundle \
+      --from-file=ca.crt="$workdir/ca.crt" \
+      --from-file=ca-bundle.crt="$workdir/ca-bundle.crt" \
+      --dry-run=client -o yaml | kube apply -f - >/dev/null
+  done
+
+  rm -rf "$workdir"
+  trap - RETURN
+}
+
+ensure_ao_secrets() {
+  if kube -n ao-dev get secret ao-dev-secrets >/dev/null 2>&1; then
+    log "Reusing existing ao-dev-secrets"
+    return 0
+  fi
+
+  log "Generating disposable dev secrets (ao-dev-secrets)"
+  local pg_pass control_tok session_sec nono_pass intake_tok
+  pg_pass="$(openssl rand -hex 24)"
+  control_tok="$(openssl rand -hex 32)"
+  session_sec="$(openssl rand -hex 32)"
+  nono_pass="$(openssl rand -hex 32)"
+  intake_tok="$(openssl rand -hex 32)"
+
+  kube -n ao-dev create secret generic ao-dev-secrets \
+    --from-literal=postgres-password="$pg_pass" \
+    --from-literal=database-url="postgres://ao:${pg_pass}@postgres.ao-dev.svc:5432/ao_control?sslmode=disable" \
+    --from-literal=org-context-database-url="postgresql://ao:${pg_pass}@postgres.ao-dev.svc:5432/org_context?sslmode=disable" \
+    --from-literal=control-token="$control_tok" \
+    --from-literal=session-secret="$session_sec" \
+    --from-literal=oidc-client-secret="ao-workbench-dev-secret" \
+    --from-literal=nono-pass="$nono_pass" \
+    --from-literal=event-intake-token="$intake_tok" \
+    --from-literal=fake-llm-api-key="ao-dev-fake-llm-key" \
+    --from-literal=forge-token="ao-dev-fake-git-token" \
+    --dry-run=client -o yaml | kube apply -f - >/dev/null
+}
+
+read_secret_key() {
+  local ns="$1"
+  local name="$2"
+  local key="$3"
+  kube -n "$ns" get secret "$name" -o "jsonpath={.data.${key}}" | base64 -d
+}
+
+ensure_hatchet_keysets() {
+  if kube -n ao-dev get secret hatchet-secrets >/dev/null 2>&1; then
+    log "Reusing existing Hatchet Tink keysets (hatchet-secrets)"
+    return 0
+  fi
+
+  log "Step 1/3 Hatchet bootstrap: generating Tink keysets via hatchet-admin"
+  local keys_dir
+  keys_dir="$(mktemp -d)"
+  chmod 700 "$keys_dir"
+  trap 'rm -rf "$keys_dir"' RETURN
+
+  local run_args=(run --rm --network=none)
+  if [[ "$CONTAINER_ENGINE" == "podman" ]]; then
+    run_args+=(--security-opt label=disable --user 0:0)
+  else
+    run_args+=(--user "$(id -u):$(id -g)")
+  fi
+
+  "$CONTAINER_ENGINE" "${run_args[@]}" \
+    -v "${keys_dir}:/keys" \
+    "$HATCHET_ADMIN_IMAGE" \
+    /hatchet/hatchet-admin keyset create-local-keys --key-dir /keys >/dev/null
+
+  local master_key priv_key pub_key
+  master_key="$(tr -d ' \t\r\n' < "$keys_dir/master.key")"
+  priv_key="$(tr -d ' \t\r\n' < "$keys_dir/private_ec256.key")"
+  pub_key="$(tr -d ' \t\r\n' < "$keys_dir/public_ec256.key")"
+
+  if [[ -z "$master_key" || -z "$priv_key" || -z "$pub_key" ]]; then
+    die "hatchet-admin keyset create-local-keys produced an empty keyset"
+  fi
+
+  local pg_pass cookie1 cookie2 admin_tok
+  pg_pass="$(read_secret_key ao-dev ao-dev-secrets postgres-password)"
+  cookie1="$(openssl rand -hex 32)"
+  cookie2="$(openssl rand -hex 32)"
+  admin_tok="$(openssl rand -hex 32)"
+
+  kube -n ao-dev create secret generic hatchet-secrets \
+    --from-literal=DATABASE_URL="postgres://ao:${pg_pass}@postgres.ao-dev.svc:5432/hatchet?sslmode=disable" \
+    --from-literal=SERVER_ENCRYPTION_MASTER_KEYSET="$master_key" \
+    --from-literal=SERVER_ENCRYPTION_JWT_PRIVATE_KEYSET="$priv_key" \
+    --from-literal=SERVER_ENCRYPTION_JWT_PUBLIC_KEYSET="$pub_key" \
+    --from-literal=SERVER_AUTH_COOKIE_SECRETS="${cookie1} ${cookie2}" \
+    --from-literal=SERVER_INTERNAL_ADMIN_TOKEN="$admin_tok" \
+    --dry-run=client -o yaml | kube apply -f - >/dev/null
+
+  rm -rf "$keys_dir"
+  trap - RETURN
+}
+
+ensure_hatchet_seed_and_token() {
+  if kube -n ao-dev get secret hatchet-client-secret >/dev/null 2>&1 \
+    && kube -n agent-sandboxes get secret hatchet-client-secret >/dev/null 2>&1; then
+    log "Reusing existing Hatchet tenant token (hatchet-client-secret)"
+    return 0
+  fi
+
+  log "Step 2/3 & 3/3 Hatchet bootstrap: migrating DB, seeding tenant, and minting API token"
+  kube -n ao-dev apply -f "$MANIFESTS_DIR/hatchet.yaml" >/dev/null
+  kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
+
+  cat <<EOF | kube apply -f - >/dev/null
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hatchet-bootstrap
+  namespace: ao-dev
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 120
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate
+          image: ${HATCHET_MIGRATE_IMAGE}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: hatchet-secrets
+                  key: DATABASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: bootstrap
+          image: ${HATCHET_ADMIN_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              /hatchet/hatchet-admin seed --config /hatchet/config >&2
+              /hatchet/hatchet-admin token create --config /hatchet/config --tenant-id "${HATCHET_TENANT_ID}" --name dev-local --expiresIn 8760h
+          envFrom:
+            - configMapRef:
+                name: hatchet-config
+            - secretRef:
+                name: hatchet-secrets
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: ADMIN_EMAIL
+              value: admin@example.local
+            - name: ADMIN_PASSWORD
+              value: Admin122!!
+            - name: DEFAULT_TENANT_ID
+              value: "${HATCHET_TENANT_ID}"
+            - name: DEFAULT_TENANT_NAME
+              value: "AO Local Dev"
+            - name: DEFAULT_TENANT_SLUG
+              value: "ao-local-dev"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: hatchet-cfg
+              mountPath: /hatchet/config
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: hatchet-cfg
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+EOF
+
+  kube -n ao-dev wait --for=condition=complete job/hatchet-bootstrap --timeout="$WAIT_TIMEOUT" >/dev/null
+
+  local jwt control_tok
+  jwt="$(kube -n ao-dev logs job/hatchet-bootstrap -c bootstrap | grep -E '^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' | tail -n 1 | tr -d ' \t\r\n')"
+  if [[ -z "$jwt" ]]; then
+    die "failed to extract Hatchet JWT from job/hatchet-bootstrap logs"
+  fi
+  control_tok="$(read_secret_key ao-dev ao-dev-secrets control-token)"
+
+  kube -n ao-dev create secret generic hatchet-client-secret \
+    --from-literal=hatchet-api-token="$jwt" \
+    --from-literal=hatchet-tenant-id="$HATCHET_TENANT_ID" \
+    --dry-run=client -o yaml | kube apply -f - >/dev/null
+
+  kube -n agent-sandboxes create secret generic hatchet-client-secret \
+    --from-literal=hatchet-api-token="$jwt" \
+    --from-literal=hatchet-tenant-id="$HATCHET_TENANT_ID" \
+    --from-literal=control-token="$control_tok" \
+    --dry-run=client -o yaml | kube apply -f - >/dev/null
+
+  kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
+}
+
+apply_env_local_overrides() {
+  if [[ ! -f "$ENV_LOCAL" ]]; then
+    return 0
+  fi
+
+  log "Applying optional local provider overrides from deploy/kind/.env.local (values redacted)"
+  local workdir
+  workdir="$(mktemp -d)"
+  chmod 700 "$workdir"
+  trap 'rm -rf "$workdir"' RETURN
+
+  ENV_LOCAL_PATH="$ENV_LOCAL" OUT_DIR="$workdir" python3 - <<'PY'
+import json, os, pathlib, urllib.parse
+
+env_path = pathlib.Path(os.environ["ENV_LOCAL_PATH"])
+out_dir = pathlib.Path(os.environ["OUT_DIR"])
+vals = {}
+for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[len("export "):].strip()
+    if "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    k = k.strip()
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    vals[k] = v
+
+allow_domains = [
+    "fake-llm.ao-dev.svc",
+    "fake-llm.ao-dev.svc.cluster.local",
+    "fake-llm",
+]
+credentials = ["fake_llm"]
+custom_creds = {
+    "fake_llm": {
+        "upstream": "https://fake-llm.ao-dev.svc:8443",
+        "credential_key": "env://CP_EGRESS_FAKE_LLM",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+    }
+}
+backends = {
+    "fake-llm": {
+        "base_url": "https://fake-llm.ao-dev.svc:8443/v1",
+        "protocol": "openai-chat",
+        "transport": "nono",
+        "billing_mode": "api",
+        "timeout": "60s",
+    }
+}
+secret_env = {}
+chat_backend = None
+chat_model = None
+
+def add_domain(url_str: str) -> str:
+    parsed = urllib.parse.urlparse(url_str)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise SystemExit(f"real provider URL must be https:// with a hostname: {url_str}")
+    if parsed.hostname not in allow_domains:
+        allow_domains.append(parsed.hostname)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return origin
+
+if vals.get("AO_DEV_OPENAI_API_KEY"):
+    base_url = vals.get("AO_DEV_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    origin = add_domain(base_url)
+    credentials.append("openai")
+    custom_creds["openai"] = {
+        "upstream": origin,
+        "credential_key": "env://CP_EGRESS_OPENAI",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+    }
+    backends["openai"] = {
+        "base_url": base_url,
+        "protocol": "openai-chat",
+        "transport": "nono",
+        "billing_mode": "api",
+        "timeout": "90s",
+    }
+    secret_env["CP_EGRESS_OPENAI"] = vals["AO_DEV_OPENAI_API_KEY"]
+    chat_backend = "openai"
+    chat_model = vals.get("AO_DEV_OPENAI_MODEL", "gpt-4.1")
+
+if vals.get("AO_DEV_ANTHROPIC_API_KEY"):
+    base_url = vals.get("AO_DEV_ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1").rstrip("/")
+    origin = add_domain(base_url)
+    credentials.append("anthropic")
+    custom_creds["anthropic"] = {
+        "upstream": origin,
+        "credential_key": "env://CP_EGRESS_ANTHROPIC",
+        "inject_header": "x-api-key",
+        "credential_format": "{}",
+    }
+    backends["anthropic"] = {
+        "base_url": base_url,
+        "protocol": "anthropic-messages",
+        "transport": "nono",
+        "billing_mode": "api",
+        "timeout": "90s",
+    }
+    secret_env["CP_EGRESS_ANTHROPIC"] = vals["AO_DEV_ANTHROPIC_API_KEY"]
+    if chat_backend is None:
+        chat_backend = "anthropic"
+        chat_model = vals.get("AO_DEV_ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
+
+embed_backend = "fake-llm"
+embed_model = "dev-embed"
+if vals.get("AO_DEV_EMBED_BASE_URL") and vals.get("AO_DEV_EMBED_API_KEY"):
+    ebase = vals["AO_DEV_EMBED_BASE_URL"].rstrip("/")
+    origin = add_domain(ebase)
+    credentials.append("embed_provider")
+    custom_creds["embed_provider"] = {
+        "upstream": origin,
+        "credential_key": "env://CP_EGRESS_EMBED",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+    }
+    backends["embed-provider"] = {
+        "base_url": ebase,
+        "protocol": "openai-chat",
+        "transport": "nono",
+        "billing_mode": "api",
+        "timeout": "60s",
+    }
+    secret_env["CP_EGRESS_EMBED"] = vals["AO_DEV_EMBED_API_KEY"]
+    embed_backend = "embed-provider"
+    embed_model = vals.get("AO_DEV_EMBED_MODEL", "text-embedding-3-small")
+
+if chat_backend is None:
+    (out_dir / "noop").write_text("1", encoding="utf-8")
+else:
+    nono_profile = {
+        "meta": {
+            "name": "ao-dev-egress-local",
+            "description": "Local kind dev egress profile with .env.local provider overrides.",
+        },
+        "network": {
+            "allow_domain": allow_domains,
+            "credentials": credentials,
+            "custom_credentials": custom_creds,
+        },
+    }
+    gateway_cfg = {
+        "backends": backends,
+        "aliases": {
+            "build": [{"backend": chat_backend, "model": chat_model}],
+            "plan": [{"backend": chat_backend, "model": chat_model}],
+            "review": [{"backend": chat_backend, "model": chat_model}],
+            "default": [{"backend": chat_backend, "model": chat_model}],
+            "local": [{"backend": "fake-llm", "model": "dev-local"}],
+            "embed": [{"backend": embed_backend, "model": embed_model}],
+            "fault-primary": [{"backend": "fake-llm", "model": "fault-primary"}],
+            "fallback": [{"backend": "fake-llm", "model": "dev-fallback"}],
+        },
+    }
+    (out_dir / "egress-profile.json").write_text(json.dumps(nono_profile, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "gateway-config.json").write_text(json.dumps(gateway_cfg, indent=2) + "\n", encoding="utf-8")
+    env_lines = [f"{k}={v}" for k, v in sorted(secret_env.items())]
+    (out_dir / "provider.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+PY
+
+  if [[ ! -f "$workdir/noop" ]]; then
+    kube -n ao-dev create secret generic nono-provider-env \
+      --from-env-file="$workdir/provider.env" \
+      --dry-run=client -o yaml | kube apply -f - >/dev/null
+    kube -n ao-dev create configmap nono-config \
+      --from-file=egress-profile.json="$workdir/egress-profile.json" \
+      --dry-run=client -o yaml | kube apply -f - >/dev/null
+    kube -n ao-dev create configmap ao-egress-config \
+      --from-file=gateway-config.json="$workdir/gateway-config.json" \
+      --dry-run=client -o yaml | kube apply -f - >/dev/null
+  fi
+
+  rm -rf "$workdir"
+  trap - RETURN
+}
+
+wait_for_stack() {
+  log "Waiting for split-role AO stack to become Ready (timeout: $WAIT_TIMEOUT)"
+  kube -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/dex --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status statefulset/hatchet-engine --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/hatchet-api --timeout="$WAIT_TIMEOUT"
+  if [[ "$HATCHET_UI_REPLICAS" != "0" ]]; then
+    kube -n ao-dev rollout status deployment/hatchet-frontend --timeout="$WAIT_TIMEOUT"
+  fi
+  kube -n ao-dev rollout status deployment/fake-llm --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/fake-git --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/nono --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/ao-acp --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/org-context --timeout="$WAIT_TIMEOUT"
+  kube -n agent-sandboxes rollout status deployment/worker-daemon --timeout="$WAIT_TIMEOUT"
+}
+
+cmd_up() {
+  require_cmd kind
+  require_cmd kubectl
+  require_cmd openssl
+  require_cmd python3
+  require_cmd go
+  detect_engine
+
+  ensure_cluster
+  patch_coredns
+  build_ao_cli
+  build_and_load_all
+
+  log "Applying namespaces and agent-sandbox CRDs"
+  kube apply -f "$MANIFESTS_DIR/namespaces.yaml" >/dev/null
+  kube apply --server-side -f "$MANIFESTS_DIR/agent-sandbox/crds.yaml" >/dev/null
+
+  ensure_dev_ca
+  ensure_ao_secrets
+  ensure_hatchet_keysets
+
+  log "Starting Postgres before Hatchet bootstrap"
+  kube apply -f "$MANIFESTS_DIR/postgres.yaml" >/dev/null
+  kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
+
+  ensure_hatchet_seed_and_token
+
+  log "Applying full split-role Kustomize stack"
+  kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
+
+  apply_env_local_overrides
+
+  kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
+    -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
+  kube -n ao-dev scale deployment/hatchet-frontend --replicas="$HATCHET_UI_REPLICAS" >/dev/null
+
+  wait_for_stack
+  cmd_status
+}
+
+cmd_down() {
+  require_cmd kind
+  detect_engine
+  if cluster_exists; then
+    log "Deleting kind cluster '$CLUSTER_NAME'"
+    kind delete cluster --name "$CLUSTER_NAME"
+  else
+    log "kind cluster '$CLUSTER_NAME' does not exist"
+  fi
+}
+
+cmd_reload() {
+  local comp="${1:-}"
+  if [[ -z "$comp" ]]; then
+    die "usage: $0 reload <ao-control|ao-egress|ao-acp|worker-daemon|ao-sandbox|org-context|fake-llm|fake-git|nono|config>"
+  fi
+  require_cmd kind
+  require_cmd kubectl
+  detect_engine
+  cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running (run 'make dev-up' first)"
+
+  case "$comp" in
+    ao-control)
+      build_ao_cli
+      build_image ao-control
+      load_image ao-control
+      kube -n ao-dev rollout restart deployment/ao-control
+      kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+      ;;
+    ao-egress)
+      build_image ao-control
+      load_image ao-control
+      kube -n ao-dev rollout restart deployment/ao-egress
+      kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+      ;;
+    ao-acp)
+      build_image ao-acp
+      load_image ao-acp
+      kube -n ao-dev rollout restart deployment/ao-acp
+      kube -n ao-dev rollout status deployment/ao-acp --timeout="$WAIT_TIMEOUT"
+      ;;
+    worker-daemon)
+      build_image worker-daemon
+      load_image worker-daemon
+      kube -n agent-sandboxes rollout restart deployment/worker-daemon
+      kube -n agent-sandboxes rollout status deployment/worker-daemon --timeout="$WAIT_TIMEOUT"
+      ;;
+    ao-sandbox)
+      build_image ao-sandbox
+      load_image ao-sandbox
+      kube -n agent-sandboxes delete pods -l app.kubernetes.io/name=ao-sandbox-dev --ignore-not-found
+      ;;
+    org-context)
+      build_image org-context
+      load_image org-context
+      kube -n ao-dev rollout restart deployment/org-context
+      kube -n ao-dev rollout status deployment/org-context --timeout="$WAIT_TIMEOUT"
+      ;;
+    fake-llm)
+      build_image fake-llm
+      load_image fake-llm
+      kube -n ao-dev rollout restart deployment/fake-llm
+      kube -n ao-dev rollout status deployment/fake-llm --timeout="$WAIT_TIMEOUT"
+      ;;
+    fake-git)
+      build_image fake-git
+      load_image fake-git
+      kube -n ao-dev rollout restart deployment/fake-git
+      kube -n ao-dev rollout status deployment/fake-git --timeout="$WAIT_TIMEOUT"
+      ;;
+    nono|config)
+      kube apply --server-side -f "$MANIFESTS_DIR/nono.yaml" -f "$MANIFESTS_DIR/ao-egress.yaml" >/dev/null
+      apply_env_local_overrides
+      kube -n ao-dev rollout restart deployment/nono deployment/ao-egress
+      kube -n ao-dev rollout status deployment/nono --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+      ;;
+    *)
+      die "unknown component '$comp' (supported: ao-control, ao-egress, ao-acp, worker-daemon, ao-sandbox, org-context, fake-llm, fake-git, nono, config)"
+      ;;
+  esac
+}
+
+cmd_reset() {
+  require_cmd kubectl
+  detect_engine
+  cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running"
+
+  log "Resetting fake-llm and fake-git fixture state"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS -X POST http://127.0.0.1:8090/__admin/reset >/dev/null || warn "fake-llm reset endpoint unavailable"
+    curl -fsS -X POST http://127.0.0.1:8091/__admin/reset >/dev/null || warn "fake-git reset endpoint unavailable"
+  else
+    warn "curl not found on PATH; skipping HTTP fixture reset"
+  fi
+
+  log "Restarting ao-control to resync seeded specs and deliveries"
+  kube -n ao-dev rollout restart deployment/ao-control
+  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+}
+
+cmd_status() {
+  require_cmd kubectl
+  detect_engine
+  if ! cluster_exists; then
+    printf 'kind cluster %s is not running. Run: make dev-up\n' "$CLUSTER_NAME"
+    return 1
+  fi
+
+  printf '\n=== Pods (ao-dev, agent-sandbox-system, agent-sandboxes) ===\n'
+  kube get pods -n ao-dev -o wide
+  kube get pods -n agent-sandbox-system -o wide
+  kube get pods -n agent-sandboxes -o wide
+
+  printf '\n=== Local URLs (127.0.0.1 extraPortMappings) ===\n'
+  printf '  AO Workbench & API : http://ao.localhost:8793\n'
+  printf '  Dex OIDC Provider  : http://dex.localhost:5556/dex\n'
+  printf '  Hatchet Dashboard  : http://hatchet.localhost:8088\n'
+  printf '  fake-llm Admin     : http://fake-llm.localhost:8090/__admin/requests\n'
+  printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
+
+  printf '\n=== Seeded Dex OIDC Personas (password: dev-password) ===\n'
+  printf '  approver@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
+  printf '  planner@example.local   groups: [ao-operators, ao-planners]\n'
+  printf '  operator@example.local  groups: [ao-operators]\n'
+
+  printf '\n=== CLI Quickstart ===\n'
+  printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
+  printf '  export AO_URL="http://ao.localhost:8793"\n'
+  printf '  ao login\n'
+
+  printf '\n=== Non-RFC-6761 DNS Fallback (/etc/hosts) ===\n'
+  printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost\n\n'
+}
+
+cmd_logs() {
+  local comp="${1:-}"
+  require_cmd kubectl
+  detect_engine
+  cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running"
+
+  case "$comp" in
+    "")
+      kube -n ao-dev logs --tail=50 -l app.kubernetes.io/part-of=agentic-orchestration --prefix=true
+      ;;
+    worker-daemon)
+      kube -n agent-sandboxes logs --tail=200 -f deployment/worker-daemon
+      ;;
+    agent-sandbox-controller)
+      kube -n agent-sandbox-system logs --tail=200 -f deployment/agent-sandbox-controller
+      ;;
+    hatchet-engine)
+      kube -n ao-dev logs --tail=200 -f statefulset/hatchet-engine
+      ;;
+    ao-control|ao-egress|ao-acp|nono|org-context|dex|postgres|hatchet-api|hatchet-frontend|fake-llm|fake-git)
+      kube -n ao-dev logs --tail=200 -f "deployment/${comp}"
+      ;;
+    *)
+      die "unknown log target '$comp'"
+      ;;
+  esac
+}
+
+main() {
+  local subcmd="${1:-}"
+  shift || true
+  case "$subcmd" in
+    up)     cmd_up "$@" ;;
+    down)   cmd_down "$@" ;;
+    reload) cmd_reload "$@" ;;
+    reset)  cmd_reset "$@" ;;
+    status) cmd_status "$@" ;;
+    logs)   cmd_logs "$@" ;;
+    *)
+      die "usage: $0 <up|down|reload <component>|reset|status|logs [component]>"
+      ;;
+  esac
+}
+
+main "$@"
