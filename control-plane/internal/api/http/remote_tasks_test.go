@@ -142,18 +142,20 @@ func TestRemoteTasksCRUDLifecycleAndWorkclassFailClosed(t *testing.T) {
 		t.Fatalf("protected path status = %d, want 403; body=%s", recBad.Code, recBad.Body.String())
 	}
 
-	// 3. Fail-closed on arch-boundary without signed approval.
-	archBody, _ := json.Marshal(map[string]any{
-		"workclass":       "arch-boundary",
-		"title":           "unsigned arch change",
-		"signed_approval": true, // client boolean MUST NOT be trusted
-	})
-	reqArch := httptest.NewRequest(http.MethodPost, "/api/v1/remote-tasks", bytes.NewReader(archBody))
-	reqArch.Header.Set("Authorization", "Bearer plan-token")
-	recArch := httptest.NewRecorder()
-	mux.ServeHTTP(recArch, reqArch)
-	if recArch.Code != http.StatusForbidden {
-		t.Fatalf("arch-boundary status = %d, want 403; body=%s", recArch.Code, recArch.Body.String())
+	// 3. Fail-closed on governed workclasses (arch-boundary, arch-proposal, upstream-contribution) without required approval.
+	for _, governedWC := range []string{"arch-boundary", "arch-proposal", "upstream-contribution"} {
+		archBody, _ := json.Marshal(map[string]any{
+			"workclass":       governedWC,
+			"title":           "unsigned governed change",
+			"signed_approval": true, // client boolean MUST NOT be trusted
+		})
+		reqArch := httptest.NewRequest(http.MethodPost, "/api/v1/remote-tasks", bytes.NewReader(archBody))
+		reqArch.Header.Set("Authorization", "Bearer plan-token")
+		recArch := httptest.NewRecorder()
+		mux.ServeHTTP(recArch, reqArch)
+		if recArch.Code != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want 403; body=%s", governedWC, recArch.Code, recArch.Body.String())
+		}
 	}
 
 	// 4. Valid nested task dispatches with smolvm capability routing and traceparent propagation.
