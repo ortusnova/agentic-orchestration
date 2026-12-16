@@ -201,7 +201,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 				ExitCode:        0,
 			}
 			if r.cfg.Reporter != nil {
-				if repErr := r.cfg.Reporter.ReportCheckRun(ctx, res); repErr != nil {
+				if repErr := r.reportCheckRun(ctx, res); repErr != nil {
 					return res, fmt.Errorf("cirehearsal: report docs-only check run: %w", repErr)
 				}
 			}
@@ -294,7 +294,10 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 
 	if execErr != nil || exitCode != 0 {
 		res.Conclusion = ConclusionFailure
-		if execErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			res.Error = fmt.Sprintf("rehearsal timed out after %s (exit=%d)", timeout, exitCode)
+			res.Summary = fmt.Sprintf("warm-vm rehearsal timed out on %s after %s (exit=%d)", r.cfg.WorkerID, timeout, exitCode)
+		} else if execErr != nil {
 			res.Error = execErr.Error()
 			res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d): %s", r.cfg.WorkerID, exitCode, execErr.Error())
 		} else {
@@ -322,7 +325,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 	)
 
 	if r.cfg.Reporter != nil {
-		if repErr := r.cfg.Reporter.ReportCheckRun(ctx, res); repErr != nil {
+		if repErr := r.reportCheckRun(ctx, res); repErr != nil {
 			return res, fmt.Errorf("cirehearsal: report check run outcome: %w", repErr)
 		}
 	}
@@ -407,7 +410,10 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 	}
 	if execErr != nil || exitCode != 0 {
 		res.Conclusion = ConclusionFailure
-		if execErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			res.Error = fmt.Sprintf("rehearsal timed out after %s (exit=%d)", timeout, exitCode)
+			res.Summary = fmt.Sprintf("warm-vm rehearsal timed out on %s after %s (exit=%d)", r.cfg.WorkerID, timeout, exitCode)
+		} else if execErr != nil {
 			res.Error = execErr.Error()
 			res.Summary = fmt.Sprintf("warm-vm rehearsal failed on %s (exit=%d): %s", r.cfg.WorkerID, exitCode, execErr.Error())
 		} else {
@@ -435,7 +441,7 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 	)
 
 	if r.cfg.Reporter != nil {
-		if repErr := r.cfg.Reporter.ReportCheckRun(ctx, res); repErr != nil {
+		if repErr := r.reportCheckRun(ctx, res); repErr != nil {
 			return res, fmt.Errorf("cirehearsal: report check run outcome: %w", repErr)
 		}
 	}
@@ -491,9 +497,21 @@ func (r *Runner) finalizeFailure(ctx context.Context, start time.Time, in Rehear
 		Error:        cause.Error(),
 	}
 	if r.cfg.Reporter != nil {
-		_ = r.cfg.Reporter.ReportCheckRun(ctx, res)
+		_ = r.reportCheckRun(ctx, res)
 	}
 	return res, cause
+}
+
+// reportCheckRun reports the terminal rehearsal result using a bounded detached
+// context so timeout/SIGTERM cancellation of the step ctx never prevents the
+// GitHub Check Run from transitioning out of in_progress.
+func (r *Runner) reportCheckRun(ctx context.Context, res RehearsalResult) error {
+	if r.cfg.Reporter == nil {
+		return nil
+	}
+	repCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return r.cfg.Reporter.ReportCheckRun(repCtx, res)
 }
 
 func (r *Runner) resolveBaselineHash(name, wantHash string, labels hatchet.WorkerLabels, hasLabels bool) (string, error) {

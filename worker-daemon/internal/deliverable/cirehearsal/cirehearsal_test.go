@@ -92,9 +92,14 @@ func (r *fakeEgressResolver) ResolveRepoEgress(_ context.Context, repo string) (
 
 type fakeReporter struct {
 	results []RehearsalResult
+	ctxErrs []error
 }
 
-func (r *fakeReporter) ReportCheckRun(_ context.Context, result RehearsalResult) error {
+func (r *fakeReporter) ReportCheckRun(ctx context.Context, result RehearsalResult) error {
+	r.ctxErrs = append(r.ctxErrs, ctx.Err())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.results = append(r.results, result)
 	return nil
 }
@@ -236,8 +241,8 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		check("pack_homelab_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
 		check("baseline_ci_master", "compat-v2", v1.WorkerLabelComparator_EQUAL)
 		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
-		if def.Tasks[0].GetTimeout() != "45m" {
-			t.Fatalf("Timeout = %q, want 45m", def.Tasks[0].GetTimeout())
+		if def.Tasks[0].GetTimeout() != "75m" {
+			t.Fatalf("Timeout = %q, want 75m", def.Tasks[0].GetTimeout())
 		}
 		if def.Tasks[0].GetScheduleTimeout() != "15m" {
 			t.Fatalf("ScheduleTimeout = %q, want 15m", def.Tasks[0].GetScheduleTimeout())
@@ -636,5 +641,48 @@ func TestRunnerHostCommandSanitizesEnvAndReturnsStructuredResult(t *testing.T) {
 	}
 	if failRes.Conclusion != ConclusionFailure || failRes.ExitCode != 1 || !strings.Contains(failRes.Summary, "probe timeout") {
 		t.Fatalf("unexpected failure result: %+v", failRes)
+	}
+}
+
+func TestRunnerReportsFailureWithDetachedContextOnStepTimeout(t *testing.T) {
+	reporter := &fakeReporter{}
+	stepCtx, stepCancel := context.WithCancel(t.Context())
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:    "worker-nested-01",
+		DeployEnv:   "prod",
+		Labels:      func() hatchet.WorkerLabels { return capableWorkerLabels("compat123") },
+		Reporter:    reporter,
+		HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh"},
+		HostExec: func(runCtx context.Context, _, _ []string) (string, string, int, error) {
+			// Simulate Hatchet step timeout canceling the parent ctx and
+			// killing the host script with SIGTERM (exit 143).
+			stepCancel()
+			<-runCtx.Done()
+			return "", "", 143, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	res, err := runner.Execute(stepCtx, RehearsalInput{
+		DeployEnv:      "prod",
+		Repository:     "acme/infra",
+		PRNumber:       125,
+		HeadSHA:        "98d29eb410fd98d29eb410fd98d29eb410fd98d2",
+		ChangedFiles:   []string{"environments/vm.yml"},
+		TimeoutSeconds: 10,
+	})
+	if err != nil {
+		t.Fatalf("Execute should report failure cleanly even when step ctx is canceled, got err: %v", err)
+	}
+	if res.Conclusion != ConclusionFailure || res.ExitCode != 143 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(reporter.results) != 1 || reporter.results[0].Conclusion != ConclusionFailure {
+		t.Fatalf("expected reporter to record failure outcome despite canceled step ctx, got %+v", reporter.results)
+	}
+	if len(reporter.ctxErrs) != 1 || reporter.ctxErrs[0] != nil {
+		t.Fatalf("reporter must receive a live detached ctx, got ctxErrs=%v", reporter.ctxErrs)
 	}
 }

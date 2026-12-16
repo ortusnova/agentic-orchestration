@@ -60,7 +60,7 @@ type PollerConfig struct {
 	Repositories []RepoConfig
 	// PollInterval controls the outbound polling cadence (defaults to 20s).
 	PollInterval time.Duration
-	// RehearsalTimeout bounds waiting for a dispatched rehearsal (defaults to 45m).
+	// RehearsalTimeout bounds waiting for a dispatched rehearsal (defaults to 75m).
 	RehearsalTimeout time.Duration
 	// GitHub performs outbound GitHub App API operations (required).
 	GitHub GitHubClient
@@ -643,7 +643,9 @@ func (p *Poller) awaitAndComplete(
 			RunURL:      firstNonEmpty(outcome.RunURL, receipt.RunURL),
 			Error:       reason,
 		}
-		completedCR, _ := p.CompleteCheckRun(ctx, repo, checkRunID, title, outcome)
+		repCtx, repCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		completedCR, _ := p.CompleteCheckRun(repCtx, repo, checkRunID, title, outcome)
+		repCancel()
 		return completedCR, outcome, fmt.Errorf("cirehearsal: wait for workflow %s: %w", receipt.WorkflowRunID, waitErr)
 	}
 

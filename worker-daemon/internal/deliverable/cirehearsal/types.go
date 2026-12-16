@@ -37,8 +37,9 @@ const (
 	// DefaultGuestUser is the non-root guest user inside homelab.smolmachine.
 	DefaultGuestUser = "builder"
 
-	// DefaultTimeout bounds one CoW smolvm warm-vm rehearsal execution.
-	DefaultTimeout = 45 * time.Minute
+	// DefaultTimeout bounds one CoW smolvm warm-vm rehearsal execution (sized
+	// so a full 3-app cold build + queue/retry headroom completes cleanly).
+	DefaultTimeout = 75 * time.Minute
 
 	// ConclusionSuccess and ConclusionFailure match GitHub Check Run conclusions.
 	ConclusionSuccess = "success"
