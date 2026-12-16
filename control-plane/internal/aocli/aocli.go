@@ -45,6 +45,7 @@ Commands:
   auth          manage personal LLM provider connections (connect, revoke, status)
   acp-proxy     bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
   mcp-serve     stdio JSON-RPC 2.0 MCP bridge forwarding to ao-control (/mcp/remote)
+  e2e           run portable behavioral E2E flow suite and evaluate coverage ratchet
 
 Global Flags:
   --url               control-plane base URL (env: AO_URL, AO_CONTROL_PLANE_URL)
@@ -131,6 +132,8 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runACPProxyCmd(ctx, cmdArgs, g, opts)
 	case "mcp-serve":
 		return runMCPServeCmd(ctx, cmdArgs, g, opts)
+	case "e2e":
+		return runE2ECmd(ctx, cmdArgs, g, opts)
 	default:
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: unknown command %q\n\n%s", cmd, topLevelUsage)
 		return ExitUsage
