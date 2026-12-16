@@ -1053,6 +1053,9 @@ func syncWorkspaceToMachine(ctx context.Context, m machine.Machine, rootDir stri
 	_ = pr.Close()
 	writeErr := <-writeErrCh
 	if execErr != nil {
+		if detail := strings.TrimSpace(stderr.String()); detail != "" {
+			return fmt.Errorf("exec tar extract: %w: %s", execErr, detail)
+		}
 		return fmt.Errorf("exec tar extract: %w", execErr)
 	}
 	if code != 0 {
@@ -1201,8 +1204,8 @@ git -c safe.directory='*' -C "$ws" rev-parse HEAD`
 		Stderr:  &headErr,
 	})
 	if err != nil {
-		if msg := strings.TrimSpace(headErr.String()); msg != "" {
-			return fmt.Errorf("guest commit: %w: %s", err, msg)
+		if detail := strings.TrimSpace(headErr.String()); detail != "" {
+			return fmt.Errorf("guest commit: %w: %s", err, detail)
 		}
 		return fmt.Errorf("guest commit: %w", err)
 	}
@@ -1238,8 +1241,8 @@ cat -- "$tmp"`
 	})
 	closeErr := tmpBundle.Close()
 	if err != nil {
-		if msg := strings.TrimSpace(bundleErr.String()); msg != "" {
-			return fmt.Errorf("export guest bundle: %w: %s", err, msg)
+		if detail := strings.TrimSpace(bundleErr.String()); detail != "" {
+			return fmt.Errorf("export guest bundle: %w: %s", err, detail)
 		}
 		return fmt.Errorf("export guest bundle: %w", err)
 	}

@@ -541,4 +541,52 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 			t.Fatalf("unexpected synced diff files: %+v", diff.Files)
 		}
 	})
+
+	t.Run("sync_uses_safe_directory_and_surfaces_stderr_on_exec_error", func(t *testing.T) {
+		_, spec, space := prepareStoryRepo(t)
+		fb := &fakemachine.Backend{Dir: t.TempDir()}
+		baseMachine, err := fb.Create(context.Background(), machine.Spec{Name: "iso-stderr-test"})
+		if err != nil {
+			t.Fatalf("create fakemachine: %v", err)
+		}
+		defer func() {
+			_ = baseMachine.Stop(context.Background())
+			_ = baseMachine.Delete(context.Background())
+		}()
+		var capturedScripts []string
+		m := &execInterceptMachine{
+			Machine: baseMachine,
+			onExec: func(_ context.Context, call machine.Exec) (int, error) {
+				if len(call.Argv) >= 3 && call.Argv[0] == "sh" && call.Argv[1] == "-c" {
+					capturedScripts = append(capturedScripts, call.Argv[2])
+					if strings.Contains(call.Argv[2], "rev-parse HEAD") {
+						if call.Stderr != nil {
+							_, _ = io.WriteString(call.Stderr, "fatal: simulated git error\n")
+						}
+						return 128, errors.New("k8s-sandbox: exec failed: command terminated with exit code 128")
+					}
+				}
+				return 0, nil
+			},
+		}
+		err = syncWorkspaceFromMachine(context.Background(), m, spec, space.RootDir, "")
+		if err == nil {
+			t.Fatal("expected syncWorkspaceFromMachine to fail on guest commit exec error")
+		}
+		if !strings.Contains(err.Error(), "fatal: simulated git error") {
+			t.Fatalf("syncWorkspaceFromMachine error must surface guest stderr, got: %v", err)
+		}
+		if len(capturedScripts) == 0 || !strings.Contains(capturedScripts[len(capturedScripts)-1], "safe.directory='*'") {
+			t.Fatalf("guest commit script must pass -c safe.directory='*', got: %q", capturedScripts)
+		}
+	})
+}
+
+type execInterceptMachine struct {
+	machine.Machine
+	onExec func(context.Context, machine.Exec) (int, error)
+}
+
+func (m *execInterceptMachine) Exec(ctx context.Context, call machine.Exec) (int, error) {
+	return m.onExec(ctx, call)
 }
