@@ -488,3 +488,202 @@ func TestPlanSyncerRejectsInvalidRepoURL(t *testing.T) {
 		}
 	}
 }
+
+// installWriteCounter attaches SQLite triggers on epics, stories, and
+// story_dependencies so tests can assert exact DB write counts (0 on idle).
+func installWriteCounter(t *testing.T, st *Store) func() int {
+	t.Helper()
+	stmts := []string{
+		`CREATE TABLE _test_write_counter (n INTEGER NOT NULL)`,
+		`INSERT INTO _test_write_counter (n) VALUES (0)`,
+		`CREATE TRIGGER _tr_epics_ins AFTER INSERT ON epics BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_epics_upd AFTER UPDATE ON epics BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_epics_del AFTER DELETE ON epics BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_stories_ins AFTER INSERT ON stories BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_stories_upd AFTER UPDATE ON stories BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_stories_del AFTER DELETE ON stories BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_deps_ins AFTER INSERT ON story_dependencies BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_deps_upd AFTER UPDATE ON story_dependencies BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+		`CREATE TRIGGER _tr_deps_del AFTER DELETE ON story_dependencies BEGIN UPDATE _test_write_counter SET n = n + 1; END`,
+	}
+	for _, sqlStmt := range stmts {
+		if _, err := st.db.Exec(sqlStmt); err != nil {
+			t.Fatalf("install write counter (%s): %v", sqlStmt, err)
+		}
+	}
+	return func() int {
+		t.Helper()
+		var n int
+		if err := st.db.QueryRow(`SELECT n FROM _test_write_counter`).Scan(&n); err != nil {
+			t.Fatalf("read write counter: %v", err)
+		}
+		return n
+	}
+}
+
+func TestPlanSyncerRunPassSkipsDBWritesWhenUnchangedAndResyncsOnChange(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, &now)
+	writeCount := installWriteCounter(t, st)
+	specRoot := buildRealOpenSpecFixture(t)
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	var onSyncedCalls int
+	syncer, err := NewPlanSyncer(PlanSyncConfig{
+		Store:     st,
+		Project:   "idle-proj",
+		StoreRoot: specRoot,
+		Logger:    log,
+		Now:       func() time.Time { return now },
+		OnSynced: func(SyncSummary) {
+			onSyncedCalls++
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlanSyncer: %v", err)
+	}
+
+	// Pass 1: initial sync writes epics, stories, and dependencies.
+	syncer.runPass(ctx)
+	writesAfterFirst := writeCount()
+	if writesAfterFirst == 0 {
+		t.Fatal("expected initial runPass to perform DB writes")
+	}
+	if onSyncedCalls != 1 {
+		t.Fatalf("expected 1 OnSynced call after initial pass, got %d", onSyncedCalls)
+	}
+
+	// Passes 2..4 with unchanged spec store: 0 DB writes, 0 OnSynced calls, 0 Info logs.
+	logBuf.Reset()
+	for i := range 3 {
+		now = now.Add(30 * time.Second)
+		syncer.runPass(ctx)
+		if got := writeCount(); got != writesAfterFirst {
+			t.Fatalf("unchanged runPass #%d executed %d DB writes, want 0", i+2, got-writesAfterFirst)
+		}
+	}
+	if onSyncedCalls != 1 {
+		t.Fatalf("unchanged runPass calls invoked OnSynced %d times, want 1", onSyncedCalls)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected unchanged runPass to emit no Info logs, got: %s", logBuf.String())
+	}
+
+	// A second replica starting against the same DB skips DB writes while still
+	// calling OnSynced once so its local ProjectRegistry graph hydrates.
+	var replicaLog bytes.Buffer
+	var replicaSynced int
+	replica, err := NewPlanSyncer(PlanSyncConfig{
+		Store:     st,
+		Project:   "idle-proj",
+		StoreRoot: specRoot,
+		Logger:    slog.New(slog.NewTextHandler(&replicaLog, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		OnSynced: func(s SyncSummary) {
+			if !s.SkippedUnchanged {
+				t.Errorf("expected replica initial sync to report SkippedUnchanged=true")
+			}
+			replicaSynced++
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlanSyncer replica: %v", err)
+	}
+	replica.runPass(ctx)
+	replica.runPass(ctx)
+	if got := writeCount(); got != writesAfterFirst {
+		t.Fatalf("second replica executed %d DB writes against up-to-date DB, want 0", got-writesAfterFirst)
+	}
+	if replicaSynced != 1 {
+		t.Fatalf("expected second replica to call OnSynced exactly once, got %d", replicaSynced)
+	}
+
+	// Modifying any spec file immediately triggers a fresh DB sync.
+	writeSpecFile(t, specRoot, "openspec/changes/core-ledger/proposal.md", "# Change: Core Ledger\n\n## Why\n\nUpdated description.\n")
+	now = now.Add(30 * time.Second)
+	syncer.runPass(ctx)
+	writesAfterChange := writeCount()
+	if writesAfterChange <= writesAfterFirst {
+		t.Fatalf("expected spec file change to trigger DB writes (before=%d after=%d)", writesAfterFirst, writesAfterChange)
+	}
+	if onSyncedCalls != 2 {
+		t.Fatalf("expected 2 OnSynced calls after spec change, got %d", onSyncedCalls)
+	}
+
+	// Subsequent unchanged tick settles back to 0 DB writes.
+	syncer.runPass(ctx)
+	if got := writeCount(); got != writesAfterChange {
+		t.Fatalf("post-change unchanged runPass executed %d DB writes, want 0", got-writesAfterChange)
+	}
+}
+
+func TestPlanSyncerGitRunPassSkipsUnchangedHeadAndNonSpecCommits(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	srcDir := buildRealOpenSpecFixture(t)
+	runGitTestCmd(t, srcDir, "init", "--initial-branch=main")
+	runGitTestCmd(t, srcDir, "add", ".")
+	runGitTestCmd(t, srcDir, "commit", "-m", "initial specs")
+
+	bareDir := t.TempDir()
+	runGitTestCmd(t, bareDir, "init", "--bare", "--initial-branch=main")
+	runGitTestCmd(t, srcDir, "remote", "add", "origin", bareDir)
+	runGitTestCmd(t, srcDir, "push", "origin", "main")
+
+	emptyTarget := t.TempDir()
+	st := openTestStore(t, nil)
+	writeCount := installWriteCounter(t, st)
+	var syncedCalls int
+	syncer, err := NewPlanSyncer(PlanSyncConfig{
+		Store:      st,
+		Project:    "git-idle-proj",
+		StoreRoot:  emptyTarget,
+		RepoURL:    bareDir,
+		RepoBranch: "main",
+		OnSynced: func(SyncSummary) {
+			syncedCalls++
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlanSyncer: %v", err)
+	}
+
+	ctx := context.Background()
+	syncer.runPass(ctx)
+	writesAfterFirst := writeCount()
+	if writesAfterFirst == 0 || syncedCalls != 1 {
+		t.Fatalf("initial git pass: writes=%d syncedCalls=%d", writesAfterFirst, syncedCalls)
+	}
+
+	// Repeated polls with unchanged git HEAD execute 0 DB writes.
+	syncer.runPass(ctx)
+	syncer.runPass(ctx)
+	if got := writeCount(); got != writesAfterFirst || syncedCalls != 1 {
+		t.Fatalf("unchanged git HEAD triggered writes=%d syncedCalls=%d, want %d / 1", got, syncedCalls, writesAfterFirst)
+	}
+
+	// Pushing a non-openspec file changes HEAD but keeps SourceDigest identical -> 0 DB writes.
+	writeSpecFile(t, srcDir, "README.md", "# Unrelated doc update\n")
+	runGitTestCmd(t, srcDir, "add", "README.md")
+	runGitTestCmd(t, srcDir, "commit", "-m", "docs only")
+	runGitTestCmd(t, srcDir, "push", "origin", "main")
+
+	syncer.runPass(ctx)
+	if got := writeCount(); got != writesAfterFirst || syncedCalls != 1 {
+		t.Fatalf("non-spec git commit triggered writes=%d syncedCalls=%d, want %d / 1", got, syncedCalls, writesAfterFirst)
+	}
+
+	// Pushing an actual OpenSpec change immediately writes and invokes OnSynced.
+	writeSpecFile(t, srcDir, "openspec/changes/ui-console/proposal.md", "# Change: UI Console\n\n## Why\n\nNew reason.\n")
+	runGitTestCmd(t, srcDir, "add", ".")
+	runGitTestCmd(t, srcDir, "commit", "-m", "update ui-console proposal")
+	runGitTestCmd(t, srcDir, "push", "origin", "main")
+
+	syncer.runPass(ctx)
+	if got := writeCount(); got <= writesAfterFirst || syncedCalls != 2 {
+		t.Fatalf("spec git commit did not sync: writes=%d (prev=%d) syncedCalls=%d", got, writesAfterFirst, syncedCalls)
+	}
+}

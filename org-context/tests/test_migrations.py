@@ -8,6 +8,7 @@ import pytest
 
 from org_context import (
     DEFAULT_EMBEDDING_DIMENSION,
+    CallerACL,
     MigrationError,
     PostgresContextStore,
     SQLiteContextStore,
@@ -27,6 +28,7 @@ class _FakePgCursor:
         return None
 
     def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        self._conn.in_transaction = True
         self._conn.executed.append((sql.strip(), params))
         if self._conn.fail_on_sql and self._conn.fail_on_sql in sql:
             raise RuntimeError("simulated SQL failure")
@@ -57,6 +59,7 @@ class _FakePgConn:
         self.applied: dict[str, str] = {}
         self.commits = 0
         self.rollbacks = 0
+        self.in_transaction = False
         self.closed = False
         self.fail_on_sql = fail_on_sql
 
@@ -65,9 +68,11 @@ class _FakePgConn:
 
     def commit(self) -> None:
         self.commits += 1
+        self.in_transaction = False
 
     def rollback(self) -> None:
         self.rollbacks += 1
+        self.in_transaction = False
 
     def close(self) -> None:
         self.closed = True
@@ -184,3 +189,54 @@ def test_postgres_store_rolls_back_on_migration_sql_error() -> None:
             store.migrate()
         assert fake_conn.rollbacks == 1
         assert fake_conn.commits == 0
+        assert fake_conn.in_transaction is False
+
+
+def test_postgres_store_never_leaves_connection_idle_in_transaction() -> None:
+    """Regression test: read queries (especially applied_migrations) must close
+    their implicit psycopg v3 transaction so connections never sit idle in transaction.
+    """
+    fake_conn = _FakePgConn()
+    public_acl = CallerACL.for_public()
+
+    with PostgresContextStore(
+        "postgresql://cnpg-rw:5432/orgctx",
+        embedding_dimension=3,
+        auto_migrate=True,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        assert fake_conn.in_transaction is False
+
+        assert store.applied_migrations() == ["001", "002"]
+        assert fake_conn.in_transaction is False
+
+        assert store.get_source("src-1", acl=public_acl) is None
+        assert fake_conn.in_transaction is False
+
+        assert store.list_sources(acl=public_acl) == []
+        assert fake_conn.in_transaction is False
+
+        assert store.get_document("doc-1", acl=public_acl) is None
+        assert fake_conn.in_transaction is False
+
+        assert store.get_document_by_external_id("src-1", "ext-1", acl=public_acl) is None
+        assert fake_conn.in_transaction is False
+
+        assert store.list_documents(acl=public_acl) == []
+        assert fake_conn.in_transaction is False
+
+        assert store.get_chunk("chunk-1", acl=public_acl) is None
+        assert fake_conn.in_transaction is False
+
+        assert store.list_chunks("doc-1", acl=public_acl) == []
+        assert fake_conn.in_transaction is False
+
+        assert store.vector_search([1.0, 0.0, 0.0], acl=public_acl) == []
+        assert fake_conn.in_transaction is False
+
+        assert store.fts_search("architecture", acl=public_acl) == []
+        assert fake_conn.in_transaction is False
+
+        # Every one of the 10 read-only calls closed its implicit transaction.
+        assert fake_conn.rollbacks == 10
+        assert fake_conn.commits == 1

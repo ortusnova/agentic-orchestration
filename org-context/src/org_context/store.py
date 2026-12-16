@@ -606,9 +606,10 @@ class PostgresContextStore:
                         "SELECT version FROM org_context_migrations ORDER BY version ASC"
                     )
                     return [str(row[0]) for row in cur.fetchall()]
-            except Exception:
+            finally:
+                # End the implicit psycopg v3 read transaction so the Postgres
+                # backend returns to idle instead of sitting idle in transaction.
                 self._rollback_quietly(conn)
-                raise
 
     @_retry_pg_disconnect
     def upsert_source(self, source: ContextSource) -> ContextSource:
@@ -695,9 +696,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     row = cur.fetchone()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         if row is None:
             return None
         src = _row_to_source(row)
@@ -730,9 +730,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     rows = cur.fetchall()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         sources = [_row_to_source(row) for row in rows]
         for src in sources:
             _assert_source_acl(src, caller_acl)
@@ -829,9 +828,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     row = cur.fetchone()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         if row is None:
             return None
         doc = _row_to_document(row)
@@ -867,9 +865,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     row = cur.fetchone()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         if row is None:
             return None
         doc = _row_to_document(row)
@@ -908,9 +905,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     rows = cur.fetchall()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         docs = [_row_to_document(row) for row in rows]
         for doc in docs:
             _assert_document_acl(doc, caller_acl)
@@ -1199,9 +1195,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     row = cur.fetchone()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         if row is None:
             return None
         chunk = _pg_joined_row_to_chunk(row)
@@ -1245,9 +1240,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     rows = cur.fetchall()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
         chunks: list[ContextChunk] = []
         for row in rows:
             chunk = _pg_joined_row_to_chunk(row)
@@ -1306,9 +1300,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     rows = cur.fetchall()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
 
         results: list[RankedChunk] = []
         for idx, row in enumerate(rows, start=1):
@@ -1364,9 +1357,8 @@ class PostgresContextStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     rows = cur.fetchall()
-            except Exception:
+            finally:
                 self._rollback_quietly(conn)
-                raise
 
         results: list[RankedChunk] = []
         for idx, row in enumerate(rows, start=1):

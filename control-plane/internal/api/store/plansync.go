@@ -3,7 +3,9 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
@@ -48,6 +51,7 @@ type SyncSummary struct {
 	StoriesPreserved   int
 	StoriesStaled      int
 	DependenciesSynced int
+	SkippedUnchanged   bool
 	ValidationErrors   []openspec.PlanError
 	SyncedAt           time.Time
 }
@@ -67,6 +71,11 @@ type PlanSyncer struct {
 	onSynced     func(SyncSummary)
 	log          *slog.Logger
 	nowFn        func() time.Time
+
+	mu                  sync.Mutex
+	lastSyncedDigest    string
+	lastSyncedGitHead   string
+	gitRemoteConfigured bool
 }
 
 // NewPlanSyncer validates cfg and constructs a PlanSyncer.
@@ -150,6 +159,10 @@ func validatePlanSyncRepoURL(raw string) error {
 //     needs_reapproval is flagged true and status resets to draft so an approver
 //     must re-approve the modified specification before execution.
 func (p *PlanSyncer) SyncOnce(ctx context.Context) (SyncSummary, error) {
+	return p.sync(ctx, true)
+}
+
+func (p *PlanSyncer) sync(ctx context.Context, force bool) (SyncSummary, error) {
 	if err := p.store.checkOpen(); err != nil {
 		return SyncSummary{}, err
 	}
@@ -171,6 +184,26 @@ func (p *PlanSyncer) SyncOnce(ctx context.Context) (SyncSummary, error) {
 		)
 	}
 	summary.SourceDigest = res.Graph.SourceDigest
+	contentDigest := planSyncContentDigest(res)
+
+	if !force && contentDigest != "" {
+		p.mu.Lock()
+		prevDigest := p.lastSyncedDigest
+		p.mu.Unlock()
+		if prevDigest == contentDigest {
+			summary.SkippedUnchanged = true
+			return summary, nil
+		}
+		if prevDigest == "" {
+			if matched, matchErr := p.dbMatchesGraph(ctx, res.Graph); matchErr == nil && matched {
+				p.mu.Lock()
+				p.lastSyncedDigest = contentDigest
+				p.mu.Unlock()
+				summary.SkippedUnchanged = true
+				return summary, nil
+			}
+		}
+	}
 
 	tx, err := p.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -369,7 +402,116 @@ func (p *PlanSyncer) SyncOnce(ctx context.Context) (SyncSummary, error) {
 	if err := tx.Commit(); err != nil {
 		return summary, fmt.Errorf("commit plan sync: %w", err)
 	}
+	p.mu.Lock()
+	p.lastSyncedDigest = contentDigest
+	p.mu.Unlock()
 	return summary, nil
+}
+
+// planSyncContentDigest hashes the full validated graph and story metadata
+// (including proposal-derived epic titles/bodies and spec presence, not only
+// plan.yaml/breakdown.yaml) so any spec edit invalidates the idle skip cache.
+func planSyncContentDigest(res *openspec.ValidationResult) string {
+	if res == nil || res.Graph == nil {
+		return ""
+	}
+	raw, err := openspec.CanonicalJSON(struct {
+		Graph   *openspec.Graph               `json:"graph"`
+		Stories map[string]openspec.StoryMeta `json:"stories"`
+	}{
+		Graph:   res.Graph,
+		Stories: res.Stories,
+	})
+	if err != nil {
+		return res.Graph.SourceDigest
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func (p *PlanSyncer) dbMatchesGraph(ctx context.Context, graph *openspec.Graph) (bool, error) {
+	if graph == nil || graph.SourceDigest == "" {
+		return false, nil
+	}
+	type epicSnapshot struct {
+		title        string
+		body         string
+		hasSpec      bool
+		depth        int
+		sourceDigest string
+	}
+	expectedEpics := make(map[string]epicSnapshot)
+	expectedStories := 0
+	for _, node := range graph.Nodes {
+		switch node.Kind {
+		case "epic":
+			title := collapseWhitespace(node.Title)
+			if title == "" {
+				title = strings.TrimSpace(node.Change)
+			}
+			expectedEpics[p.scopedID(node.Change)] = epicSnapshot{
+				title:        title,
+				body:         node.Body,
+				hasSpec:      node.HasSpec,
+				depth:        node.Depth,
+				sourceDigest: strings.TrimSpace(graph.SourceDigest),
+			}
+		case "story":
+			expectedStories++
+		}
+	}
+	if len(expectedEpics) == 0 {
+		return false, nil
+	}
+	rows, err := p.store.db.QueryContext(
+		ctx,
+		p.store.rebind(`
+			SELECT id, title, body, has_spec, depth, source_digest
+			FROM epics
+			WHERE project = ? AND source = 'openspec'
+		`),
+		p.project,
+	)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	matchedEpics := 0
+	for rows.Next() {
+		var id, title, body, digest string
+		var hasSpecInt, depth int
+		if err := rows.Scan(&id, &title, &body, &hasSpecInt, &depth, &digest); err != nil {
+			return false, err
+		}
+		want, ok := expectedEpics[id]
+		if !ok {
+			return false, nil
+		}
+		if title != want.title || body != want.body || (hasSpecInt != 0) != want.hasSpec || depth != want.depth || digest != want.sourceDigest {
+			return false, nil
+		}
+		matchedEpics++
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if matchedEpics != len(expectedEpics) {
+		return false, nil
+	}
+	var storyCount int
+	if err := p.store.db.QueryRowContext(
+		ctx,
+		p.store.rebind(`
+			SELECT COUNT(*)
+			FROM stories
+			WHERE project = ? AND source = 'openspec'
+		`),
+		p.project,
+	).Scan(&storyCount); err != nil {
+		return false, err
+	}
+	return storyCount == expectedStories, nil
 }
 
 // Run executes an initial SyncOnce pass and then periodically re-syncs the
@@ -391,8 +533,15 @@ func (p *PlanSyncer) Run(ctx context.Context) error {
 }
 
 func (p *PlanSyncer) runPass(ctx context.Context) {
+	p.mu.Lock()
+	hadInitialSync := p.lastSyncedDigest != ""
+	p.mu.Unlock()
+
+	var gitHead string
 	if p.repoURL != "" {
-		if err := p.syncGitRepo(ctx); err != nil {
+		var err error
+		gitHead, err = p.syncGitRepo(ctx)
+		if err != nil {
 			p.log.Warn("openspec git sync failed",
 				slog.String("project", p.project),
 				slog.String("store_root", p.storeRoot),
@@ -400,6 +549,19 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 				slog.String("branch", p.repoBranch),
 				slog.String("error", err.Error()),
 			)
+		} else if gitHead != "" {
+			p.mu.Lock()
+			unchangedHead := p.lastSyncedGitHead == gitHead && p.lastSyncedDigest != ""
+			digest := p.lastSyncedDigest
+			p.mu.Unlock()
+			if unchangedHead {
+				p.log.Debug("openspec plan sync skipped: git head unchanged",
+					slog.String("project", p.project),
+					slog.String("git_head", gitHead),
+					slog.String("source_digest", digest),
+				)
+				return
+			}
 		}
 	}
 	if _, err := os.Stat(filepath.Join(p.storeRoot, "openspec")); os.IsNotExist(err) {
@@ -417,13 +579,35 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 		}
 		return
 	}
-	summary, err := p.SyncOnce(ctx)
+	summary, err := p.sync(ctx, false)
 	if err != nil {
 		p.log.Warn("openspec plan sync failed",
 			slog.String("project", p.project),
 			slog.String("store_root", p.storeRoot),
 			slog.Int("validation_errors", len(summary.ValidationErrors)),
 			slog.String("error", err.Error()),
+		)
+		return
+	}
+	if gitHead != "" {
+		p.mu.Lock()
+		p.lastSyncedGitHead = gitHead
+		p.mu.Unlock()
+	}
+	if summary.SkippedUnchanged {
+		if !hadInitialSync {
+			if p.onSynced != nil {
+				p.onSynced(summary)
+			}
+			p.log.Info("openspec plan sync already up to date in store",
+				slog.String("project", p.project),
+				slog.String("source_digest", summary.SourceDigest),
+			)
+			return
+		}
+		p.log.Debug("openspec plan sync skipped: source digest unchanged",
+			slog.String("project", p.project),
+			slog.String("source_digest", summary.SourceDigest),
 		)
 		return
 	}
@@ -443,39 +627,64 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 
 // syncGitRepo initializes or fast-forwards StoreRoot from p.repoURL (branch
 // p.repoBranch) using git with non-interactive env auth so stateless emptyDir
-// pods self-hydrate without a sidecar container or RWO PVC.
-func (p *PlanSyncer) syncGitRepo(ctx context.Context) error {
+// pods self-hydrate without a sidecar container or RWO PVC. It returns the
+// fetched commit SHA so callers can skip redundant validation and DB writes
+// when HEAD has not moved.
+func (p *PlanSyncer) syncGitRepo(ctx context.Context) (string, error) {
 	if err := os.MkdirAll(p.storeRoot, 0o750); err != nil {
-		return fmt.Errorf("create store root %q: %w", p.storeRoot, err)
+		return "", fmt.Errorf("create store root %q: %w", p.storeRoot, err)
 	}
 	gitDir := filepath.Join(p.storeRoot, ".git")
 	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
 		if err := p.runGit(ctx, "init", "--quiet"); err != nil {
-			return fmt.Errorf("git init: %w", err)
+			return "", fmt.Errorf("git init: %w", err)
 		}
 		if err := p.runGit(ctx, "remote", "add", "origin", p.repoURL); err != nil {
 			if setErr := p.runGit(ctx, "remote", "set-url", "origin", p.repoURL); setErr != nil {
-				return fmt.Errorf("git remote add/set-url: %w", setErr)
+				return "", fmt.Errorf("git remote add/set-url: %w", setErr)
 			}
 		}
+		p.mu.Lock()
+		p.gitRemoteConfigured = true
+		p.mu.Unlock()
 	} else if err != nil {
-		return fmt.Errorf("stat .git: %w", err)
+		return "", fmt.Errorf("stat .git: %w", err)
 	} else {
-		if err := p.runGit(ctx, "remote", "set-url", "origin", p.repoURL); err != nil {
-			return fmt.Errorf("git remote set-url: %w", err)
+		p.mu.Lock()
+		configured := p.gitRemoteConfigured
+		p.mu.Unlock()
+		if !configured {
+			if err := p.runGit(ctx, "remote", "set-url", "origin", p.repoURL); err != nil {
+				return "", fmt.Errorf("git remote set-url: %w", err)
+			}
+			p.mu.Lock()
+			p.gitRemoteConfigured = true
+			p.mu.Unlock()
 		}
 	}
 
 	if err := p.runGit(ctx, "fetch", "--depth=1", "--quiet", "origin", p.repoBranch); err != nil {
-		return fmt.Errorf("git fetch origin %s: %w", p.repoBranch, err)
+		return "", fmt.Errorf("git fetch origin %s: %w", p.repoBranch, err)
 	}
-	if err := p.runGit(ctx, "checkout", "--force", "--quiet", "-B", p.repoBranch, "FETCH_HEAD"); err != nil {
-		return fmt.Errorf("git checkout FETCH_HEAD: %w", err)
+	fetchHead, err := p.runGitOutput(ctx, "rev-parse", "--verify", "FETCH_HEAD")
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse FETCH_HEAD: %w", err)
 	}
-	return nil
+	curHead, _ := p.runGitOutput(ctx, "rev-parse", "--verify", "HEAD")
+	if curHead == "" || curHead != fetchHead {
+		if err := p.runGit(ctx, "checkout", "--force", "--quiet", "-B", p.repoBranch, "FETCH_HEAD"); err != nil {
+			return "", fmt.Errorf("git checkout FETCH_HEAD: %w", err)
+		}
+	}
+	return fetchHead, nil
 }
 
 func (p *PlanSyncer) runGit(ctx context.Context, args ...string) error {
+	_, err := p.runGitOutput(ctx, args...)
+	return err
+}
+
+func (p *PlanSyncer) runGitOutput(ctx context.Context, args ...string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, p.gitTimeout)
 	defer cancel()
 
@@ -503,11 +712,11 @@ func (p *PlanSyncer) runGit(ctx context.Context, args ...string) error {
 			msg = msg[:400] + "..."
 		}
 		if msg != "" {
-			return fmt.Errorf("%w: %s", err, msg)
+			return "", fmt.Errorf("%w: %s", err, msg)
 		}
-		return err
+		return "", err
 	}
-	return nil
+	return strings.TrimSpace(out.String()), nil
 }
 
 func (p *PlanSyncer) scopedID(key string) string {
