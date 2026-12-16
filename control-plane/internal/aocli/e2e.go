@@ -48,37 +48,37 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 	fs.SetOutput(opts.Stderr)
 
 	var (
-		envProfile          string
-		flowsPath           string
-		overlays            stringSliceFlag
-		authMode            string
-		controlURL          string
-		urlAlias            string
-		egressURL           string
-		acpURL              string
-		hatchetURL          string
-		hatchetTenant       string
-		hatchetTokenFile    string
-		oidcIssuer          string
-		oidcClientID        string
-		oidcDeviceClientID  string
-		fakeLLMURL          string
-		fakeGitURL          string
-		orgContextURL       string
-		kubeconfig          string
-		targetRepo          string
-		faultModel          string
+		envProfile           string
+		flowsPath            string
+		overlays             stringSliceFlag
+		authMode             string
+		controlURL           string
+		urlAlias             string
+		egressURL            string
+		acpURL               string
+		hatchetURL           string
+		hatchetTenant        string
+		hatchetTokenFile     string
+		oidcIssuer           string
+		oidcClientID         string
+		oidcDeviceClientID   string
+		fakeLLMURL           string
+		fakeGitURL           string
+		orgContextURL        string
+		kubeconfig           string
+		targetRepo           string
+		faultModel           string
 		operatorTokenFile    string
 		approverTokenFile    string
 		controlTokenFile     string
 		eventIntakeTokenFile string
-		allowExternalProbes bool
-		externalResultsPath string
-		filter              string
-		jsonOutput          = g.JSON
-		enforceRatchet      bool
-		timeoutFlag         = durationOrSecondsFlag{val: 10 * time.Minute}
-		probeTimeoutFlag    = durationOrSecondsFlag{val: 2 * time.Minute}
+		allowExternalProbes  bool
+		externalResultsPath  string
+		filter               string
+		jsonOutput           = g.JSON
+		enforceRatchet       bool
+		timeoutFlag          = durationOrSecondsFlag{val: 10 * time.Minute}
+		probeTimeoutFlag     = durationOrSecondsFlag{val: 2 * time.Minute}
 	)
 
 	fs.StringVar(&envProfile, "env", "local", "target E2E profile name from flows.yaml/overlays (default: local)")
@@ -131,39 +131,39 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 	)
 
 	cfg := e2e.Config{
-		Env:                 firstNonEmpty(envProfile, opts.Env("AO_E2E_ENV"), "local"),
-		FlowsPath:           firstNonEmpty(flowsPath, opts.Env("AO_E2E_FLOWS")),
-		Overlays:            overlays,
-		AuthMode:            firstNonEmpty(authMode, opts.Env("AO_E2E_AUTH_MODE")),
-		ControlURL:          resolvedControlURL,
-		EgressURL:           firstNonEmpty(egressURL, opts.Env("AO_E2E_EGRESS_URL")),
-		ACPURL:              firstNonEmpty(acpURL, opts.Env("AO_E2E_ACP_URL")),
-		HatchetURL:          firstNonEmpty(hatchetURL, opts.Env("AO_E2E_HATCHET_URL")),
-		HatchetTenant:       firstNonEmpty(hatchetTenant, opts.Env("AO_E2E_HATCHET_TENANT")),
-		HatchetTokenFile:    firstNonEmpty(hatchetTokenFile, opts.Env("AO_E2E_HATCHET_TOKEN_FILE")),
-		OIDCIssuer:          firstNonEmpty(oidcIssuer, opts.Env("AO_OIDC_ISSUER"), e2e.DefaultOIDCIssuer),
-		OIDCClientID:        firstNonEmpty(oidcClientID, opts.Env("AO_OIDC_CLIENT_ID")),
-		OIDCDeviceClientID:  firstNonEmpty(oidcDeviceClientID, opts.Env("AO_OIDC_DEVICE_CLIENT_ID")),
-		FakeLLMURL:          firstNonEmpty(fakeLLMURL, opts.Env("AO_E2E_FAKE_LLM_URL"), e2e.DefaultFakeLLMURL),
-		FakeGitURL:          firstNonEmpty(fakeGitURL, opts.Env("AO_E2E_FAKE_GIT_URL"), e2e.DefaultFakeGitURL),
-		OrgContextURL:       firstNonEmpty(orgContextURL, opts.Env("AO_E2E_ORG_CONTEXT_URL")),
-		Kubeconfig:          firstNonEmpty(kubeconfig, opts.Env("KUBECONFIG")),
-		TargetRepo:          firstNonEmpty(targetRepo, opts.Env("AO_E2E_TARGET_REPO"), e2e.DefaultTargetRepo),
-		FaultModel:          firstNonEmpty(faultModel, opts.Env("AO_E2E_FAULT_MODEL"), e2e.DefaultFaultModel),
-		OperatorTokenFile:   firstNonEmpty(operatorTokenFile, opts.Env("AO_E2E_OPERATOR_TOKEN_FILE")),
-		ApproverTokenFile:   firstNonEmpty(approverTokenFile, opts.Env("AO_E2E_APPROVER_TOKEN_FILE")),
+		Env:                  firstNonEmpty(envProfile, opts.Env("AO_E2E_ENV"), "local"),
+		FlowsPath:            firstNonEmpty(flowsPath, opts.Env("AO_E2E_FLOWS")),
+		Overlays:             overlays,
+		AuthMode:             firstNonEmpty(authMode, opts.Env("AO_E2E_AUTH_MODE")),
+		ControlURL:           resolvedControlURL,
+		EgressURL:            firstNonEmpty(egressURL, opts.Env("AO_E2E_EGRESS_URL")),
+		ACPURL:               firstNonEmpty(acpURL, opts.Env("AO_E2E_ACP_URL")),
+		HatchetURL:           firstNonEmpty(hatchetURL, opts.Env("AO_E2E_HATCHET_URL")),
+		HatchetTenant:        firstNonEmpty(hatchetTenant, opts.Env("AO_E2E_HATCHET_TENANT")),
+		HatchetTokenFile:     firstNonEmpty(hatchetTokenFile, opts.Env("AO_E2E_HATCHET_TOKEN_FILE")),
+		OIDCIssuer:           firstNonEmpty(oidcIssuer, opts.Env("AO_OIDC_ISSUER"), e2e.DefaultOIDCIssuer),
+		OIDCClientID:         firstNonEmpty(oidcClientID, opts.Env("AO_OIDC_CLIENT_ID")),
+		OIDCDeviceClientID:   firstNonEmpty(oidcDeviceClientID, opts.Env("AO_OIDC_DEVICE_CLIENT_ID")),
+		FakeLLMURL:           firstNonEmpty(fakeLLMURL, opts.Env("AO_E2E_FAKE_LLM_URL"), e2e.DefaultFakeLLMURL),
+		FakeGitURL:           firstNonEmpty(fakeGitURL, opts.Env("AO_E2E_FAKE_GIT_URL"), e2e.DefaultFakeGitURL),
+		OrgContextURL:        firstNonEmpty(orgContextURL, opts.Env("AO_E2E_ORG_CONTEXT_URL")),
+		Kubeconfig:           firstNonEmpty(kubeconfig, opts.Env("KUBECONFIG")),
+		TargetRepo:           firstNonEmpty(targetRepo, opts.Env("AO_E2E_TARGET_REPO"), e2e.DefaultTargetRepo),
+		FaultModel:           firstNonEmpty(faultModel, opts.Env("AO_E2E_FAULT_MODEL"), e2e.DefaultFaultModel),
+		OperatorTokenFile:    firstNonEmpty(operatorTokenFile, opts.Env("AO_E2E_OPERATOR_TOKEN_FILE")),
+		ApproverTokenFile:    firstNonEmpty(approverTokenFile, opts.Env("AO_E2E_APPROVER_TOKEN_FILE")),
 		ControlTokenFile:     firstNonEmpty(controlTokenFile, opts.Env("AO_E2E_CONTROL_TOKEN_FILE")),
 		EventIntakeTokenFile: firstNonEmpty(eventIntakeTokenFile, opts.Env("AO_E2E_EVENT_INTAKE_TOKEN_FILE")),
-		AllowExternalProbes: allowExternalProbes,
-		ExternalResultsPath: externalResultsPath,
-		Filter:              filter,
-		JSONOutput:          jsonOutput,
-		EnforceRatchet:      enforceRatchet,
-		Timeout:             timeoutFlag.val,
-		ProbeTimeout:        probeTimeoutFlag.val,
-		HTTPClient:          opts.HTTPClient,
-		Stdout:              opts.Stdout,
-		Stderr:              opts.Stderr,
+		AllowExternalProbes:  allowExternalProbes,
+		ExternalResultsPath:  externalResultsPath,
+		Filter:               filter,
+		JSONOutput:           jsonOutput,
+		EnforceRatchet:       enforceRatchet,
+		Timeout:              timeoutFlag.val,
+		ProbeTimeout:         probeTimeoutFlag.val,
+		HTTPClient:           opts.HTTPClient,
+		Stdout:               opts.Stdout,
+		Stderr:               opts.Stderr,
 		RunAO: func(subCtx context.Context, subArgs []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 			return Run(subCtx, subArgs, Options{
 				Env: func(k string) string {

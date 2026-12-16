@@ -68,48 +68,48 @@ type ProbeFunc func(ctx context.Context, r *Runner, flow FlowSpec) (ProbeResult,
 
 // Config configures the portable AO E2E runner.
 type Config struct {
-	Env                 string
-	DeployEnv           string
-	FlowsPath           string
-	Overlays            []string
-	AuthMode            string // "oidc" or "bearer"
-	ControlURL          string
-	EgressURL           string
-	ACPURL              string
-	HatchetURL          string
-	HatchetTenant       string
-	HatchetTokenFile    string
-	OIDCIssuer          string
-	OIDCClientID        string
-	OIDCDeviceClientID  string
-	FakeLLMURL          string
-	FakeGitURL          string
-	OrgContextURL       string
-	Kubeconfig          string
-	TargetRepo          string
-	FaultModel          string
+	Env                  string
+	DeployEnv            string
+	FlowsPath            string
+	Overlays             []string
+	AuthMode             string // "oidc" or "bearer"
+	ControlURL           string
+	EgressURL            string
+	ACPURL               string
+	HatchetURL           string
+	HatchetTenant        string
+	HatchetTokenFile     string
+	OIDCIssuer           string
+	OIDCClientID         string
+	OIDCDeviceClientID   string
+	FakeLLMURL           string
+	FakeGitURL           string
+	OrgContextURL        string
+	Kubeconfig           string
+	TargetRepo           string
+	FaultModel           string
 	OperatorTokenFile    string
 	ApproverTokenFile    string
 	ControlTokenFile     string
 	EventIntakeTokenFile string
-	OperatorEmail       string
-	OperatorPassword    string
-	PlannerEmail        string
-	PlannerPassword     string
-	ApproverEmail       string
-	ApproverPassword    string
-	AllowExternalProbes bool
-	ExternalResultsPath string
-	Filter              string
-	JSONOutput          bool
-	EnforceRatchet      bool
-	Timeout             time.Duration
-	ProbeTimeout        time.Duration
-	HTTPClient          *http.Client
-	RunAO               AORunner
-	AOBinary            string
-	Stdout              io.Writer
-	Stderr              io.Writer
+	OperatorEmail        string
+	OperatorPassword     string
+	PlannerEmail         string
+	PlannerPassword      string
+	ApproverEmail        string
+	ApproverPassword     string
+	AllowExternalProbes  bool
+	ExternalResultsPath  string
+	Filter               string
+	JSONOutput           bool
+	EnforceRatchet       bool
+	Timeout              time.Duration
+	ProbeTimeout         time.Duration
+	HTTPClient           *http.Client
+	RunAO                AORunner
+	AOBinary             string
+	Stdout               io.Writer
+	Stderr               io.Writer
 }
 
 // Runner executes canonical and overlay E2E probes and scores coverage.
