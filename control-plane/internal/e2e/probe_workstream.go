@@ -99,6 +99,11 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 	if storyID == "" {
 		return ProbeResult{}, errors.New("story creation response missing story.id")
 	}
+	defer func() {
+		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", approver, nil, map[string]any{
+			"reason": "e2e cleanup " + r.runID,
+		})
+	}()
 
 	// 3. Approve the story via `ao approve --story`.
 	outBuf.Reset()
