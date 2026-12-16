@@ -334,7 +334,7 @@ EOF
     kube -n "$ns" create configmap dev-ca-bundle \
       --from-file=ca.crt="$workdir/ca.crt" \
       --from-file=ca-bundle.crt="$workdir/ca-bundle.crt" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
   done
 
   rm -rf "$workdir"
