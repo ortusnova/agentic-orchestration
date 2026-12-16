@@ -70,6 +70,14 @@ func TestGreet(t *testing.T) {
 			name:    "sample-specs",
 			message: "seed demo/sample-specs OpenSpec planning store",
 			files: map[string]string{
+				"goals.yaml": `goals:
+  - id: goal-demo-greeting
+    title: Deliver deterministic demo greeting capability
+    status: active
+    priority: 50
+    linked_changes:
+      - demo-greeting
+`,
 				"openspec/config.yaml": "schema: spec-driven-planned\n",
 				"openspec/plan.yaml": `schema_version: 1
 changes:
