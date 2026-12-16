@@ -100,12 +100,17 @@ type Worker struct {
 	// labels are the labels a heartbeat advertises now; capability are
 	// the labels that never change; advertisedDynamic tracks pack_* and
 	// baseline_* keys currently advertised to Hatchet so removed entries
-	// are cleared on the next heartbeat. All are guarded by mu.
-	labels            WorkerLabels
-	capability        WorkerLabels
-	advertisedDynamic map[string]struct{}
-	cancels           map[string]context.CancelCauseFunc
-	running           sync.WaitGroup
+	// are cleared on the next heartbeat; lastPublishedWorkerID and
+	// lastPublishedLabels cache the last successfully upserted label
+	// snapshot so unchanged heartbeats skip UpsertWorkerLabels. All are
+	// guarded by mu.
+	labels                WorkerLabels
+	capability            WorkerLabels
+	advertisedDynamic     map[string]struct{}
+	lastPublishedWorkerID string
+	lastPublishedLabels   map[string]*dispatcher.WorkerLabels
+	cancels               map[string]context.CancelCauseFunc
+	running               sync.WaitGroup
 
 	listenReset     chan struct{}
 	useLegacyListen atomic.Bool
@@ -443,6 +448,8 @@ func (w *Worker) register(ctx context.Context, client dispatcher.DispatcherClien
 	w.mu.Lock()
 	w.workerID, w.tenantID = resp.GetWorkerId(), resp.GetTenantId()
 	w.advertisedDynamic = dynamicCapabilityKeys(protoLabels)
+	w.lastPublishedWorkerID = ""
+	w.lastPublishedLabels = nil
 	w.mu.Unlock()
 	return nil
 }
@@ -584,13 +591,15 @@ func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.Dispatcher
 	}
 }
 
-// upsertLabels publishes the worker's live labels to the engine, when it
-// serves label upserts; an engine that does not is not an error. Any
+// upsertLabels publishes the worker's live labels to the engine when they
+// differ from the last successfully published snapshot for the current
+// workerID; an engine that does not serve label upserts is not an error. Any
 // previously advertised pack_* or baseline_* key that is no longer present is
 // cleared with an empty StrValue so the engine stops matching stale entries.
 func (w *Worker) upsertLabels(ctx context.Context, client dispatcher.DispatcherClient, labels WorkerLabels) error {
-	protoLabels := protoLabelsOf(labels)
-	currentDynamic := dynamicCapabilityKeys(protoLabels)
+	baseLabels := protoLabelsOf(labels)
+	currentDynamic := dynamicCapabilityKeys(baseLabels)
+	protoLabels := cloneProtoLabels(baseLabels)
 
 	w.mu.Lock()
 	wid := w.workerID
@@ -604,6 +613,10 @@ func (w *Worker) upsertLabels(ctx context.Context, client dispatcher.DispatcherC
 			protoLabels[prevKey] = &dispatcher.WorkerLabels{StrValue: &empty}
 		}
 	}
+	if w.lastPublishedWorkerID == wid && w.lastPublishedLabels != nil && protoLabelsEqual(protoLabels, w.lastPublishedLabels) {
+		w.mu.Unlock()
+		return nil
+	}
 	w.mu.Unlock()
 
 	cctx, cancel := callContext(ctx, HeartbeatTimeout)
@@ -612,13 +625,86 @@ func (w *Worker) upsertLabels(ctx context.Context, client dispatcher.DispatcherC
 		WorkerId: wid,
 		Labels:   protoLabels,
 	})
-	if status.Code(err) == codes.Unimplemented || status.Code(err) == codes.NotFound {
+	if err != nil {
+		w.mu.Lock()
+		if w.workerID == wid {
+			w.lastPublishedWorkerID = ""
+			w.lastPublishedLabels = nil
+		}
+		w.mu.Unlock()
+		if status.Code(err) == codes.Unimplemented || status.Code(err) == codes.NotFound {
+			return nil
+		}
+		return err
+	}
+	w.mu.Lock()
+	if w.workerID == wid {
+		w.advertisedDynamic = currentDynamic
+		w.lastPublishedWorkerID = wid
+		// Store baseLabels (without one-shot empty-string clear keys) because
+		// w.advertisedDynamic no longer tracks removed keys; subsequent
+		// unchanged heartbeats compute baseLabels and match immediately.
+		w.lastPublishedLabels = baseLabels
+	}
+	w.mu.Unlock()
+	return nil
+}
+
+func protoLabelEqual(a, b *dispatcher.WorkerLabels) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if (a.StrValue == nil) != (b.StrValue == nil) {
+		return false
+	}
+	if a.StrValue != nil && *a.StrValue != *b.StrValue {
+		return false
+	}
+	if (a.IntValue == nil) != (b.IntValue == nil) {
+		return false
+	}
+	if a.IntValue != nil && *a.IntValue != *b.IntValue {
+		return false
+	}
+	return true
+}
+
+func protoLabelsEqual(a, b map[string]*dispatcher.WorkerLabels) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !protoLabelEqual(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneProtoLabels(src map[string]*dispatcher.WorkerLabels) map[string]*dispatcher.WorkerLabels {
+	if src == nil {
 		return nil
 	}
-	if err == nil {
-		w.mu.Lock()
-		w.advertisedDynamic = currentDynamic
-		w.mu.Unlock()
+	out := make(map[string]*dispatcher.WorkerLabels, len(src))
+	for k, v := range src {
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+		cp := &dispatcher.WorkerLabels{}
+		if v.StrValue != nil {
+			s := *v.StrValue
+			cp.StrValue = &s
+		}
+		if v.IntValue != nil {
+			n := *v.IntValue
+			cp.IntValue = &n
+		}
+		out[k] = cp
 	}
-	return err
+	return out
 }
