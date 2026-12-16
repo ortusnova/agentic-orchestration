@@ -72,11 +72,12 @@ func EngineeringWorkflowDefinitionForBackend(deployEnv, backend string) (*v1.Cre
 	}
 	b := strings.ToLower(strings.TrimSpace(backend))
 	req := StepRequirements{DeployEnv: env}
-	if b == "gvisor" || b == "smolvm" {
-		req.Backend = b
-		if b == "smolvm" {
-			req.Nested = true
-		}
+	switch b {
+	case "gvisor", BackendK8sSandbox:
+		req.Backend = BackendK8sSandbox
+	case "smolvm":
+		req.Backend = "smolvm"
+		req.Nested = true
 	}
 	labels := req.DesiredWorkerLabels()
 	wfName := EngineeringWorkflowNameForBackend(b)

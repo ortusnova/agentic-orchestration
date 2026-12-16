@@ -1136,7 +1136,7 @@ func capabilityRefusals(l WorkerLabels, req StepRequirements) []Refusal {
 	if req.GPUArch != "" && (!l.hasGPU() || l.GPUArch != req.GPUArch) {
 		refuse("gpu_arch", fmt.Sprintf("gpu_arch mismatch: worker=%q step=%q", l.GPUArch, req.GPUArch), 0, 0)
 	}
-	if req.Backend != "" && l.Backend != req.Backend {
+	if req.Backend != "" && !backendMatches(l.Backend, req.Backend) {
 		refuse("backend", fmt.Sprintf("backend mismatch: worker=%q step=%q", l.Backend, req.Backend), 0, 0)
 	}
 	if req.OS != "" && l.OS != req.OS {
@@ -1177,6 +1177,16 @@ func capabilityRefusals(l WorkerLabels, req StepRequirements) []Refusal {
 		refuse("sticky_required", fmt.Sprintf("sticky worker required: want=%q have=%q", req.PreferredWorkerID, l.WorkerID), 0, 0)
 	}
 	return out
+}
+
+// backendMatches reports whether a worker's advertised backend satisfies a step
+// backend requirement. Kubernetes agent-sandbox workers advertise "k8s-sandbox"
+// and satisfy both "k8s-sandbox" and its legacy workflow alias "gvisor".
+func backendMatches(workerBackend, reqBackend string) bool {
+	if workerBackend == reqBackend {
+		return true
+	}
+	return workerBackend == BackendK8sSandbox && reqBackend == BackendGVisor
 }
 
 // pressureRefusal fails closed when the pressure gate is closed, the level is

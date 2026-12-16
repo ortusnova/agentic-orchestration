@@ -17,8 +17,8 @@ func TestBackendScopedWorkflowDefinitionsSetWorkerLabels(t *testing.T) {
 	if len(gv.Tasks) != 1 {
 		t.Fatalf("Tasks len = %d, want 1", len(gv.Tasks))
 	}
-	if got := gv.Tasks[0].WorkerLabels["backend"].GetStrValue(); got != "gvisor" {
-		t.Fatalf("gvisor backend label = %q, want gvisor", got)
+	if got := gv.Tasks[0].WorkerLabels["backend"].GetStrValue(); got != hatchet.BackendK8sSandbox {
+		t.Fatalf("gvisor backend label = %q, want %s", got, hatchet.BackendK8sSandbox)
 	}
 	if got := gv.Tasks[0].WorkerLabels["deploy_env"].GetStrValue(); got != "prod" {
 		t.Fatalf("gvisor deploy_env label = %q, want prod", got)
@@ -46,8 +46,8 @@ func TestBackendScopedWorkflowDefinitionsSetWorkerLabels(t *testing.T) {
 		t.Fatalf("engGV.Name = %q, want engineering-gvisor", engGV.Name)
 	}
 	for _, task := range engGV.Tasks {
-		if got := task.WorkerLabels["backend"].GetStrValue(); got != "gvisor" {
-			t.Fatalf("task %s backend label = %q, want gvisor", task.ReadableId, got)
+		if got := task.WorkerLabels["backend"].GetStrValue(); got != hatchet.BackendK8sSandbox {
+			t.Fatalf("task %s backend label = %q, want %s", task.ReadableId, got, hatchet.BackendK8sSandbox)
 		}
 	}
 }
