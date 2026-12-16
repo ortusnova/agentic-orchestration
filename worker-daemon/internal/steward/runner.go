@@ -1064,15 +1064,15 @@ func (r *Runner) RegisterWorkflowsOnWorker(ctx context.Context, w *hatchet.Worke
 	}
 	admin, err := w.Services().AdminService()
 	if err != nil {
-		if connectedHere && w.Conn() != nil {
-			_ = w.Conn().Close()
+		if connectedHere {
+			_ = w.CloseConn()
 		}
 		return nil, fmt.Errorf("steward: acquire hatchet admin service: %w", err)
 	}
 	regNames, err := r.RegisterWorkflows(ctx, admin)
 	if err != nil {
-		if connectedHere && w.Conn() != nil {
-			_ = w.Conn().Close()
+		if connectedHere {
+			_ = w.CloseConn()
 		}
 		return nil, err
 	}
