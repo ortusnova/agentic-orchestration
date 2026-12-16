@@ -295,6 +295,21 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 					return err
 				}
 			}
+			if err := r.registerCoreWorkflow(ctx, hatchet.ResearchWorkflowName, func(svc *hatchet.Services) error {
+				_, err := hatchet.RegisterResearchWorkflow(ctx, svc, r.deployEnv)
+				return err
+			}); err != nil {
+				return err
+			}
+			if r.backend != "" {
+				wfName := hatchet.ResearchWorkflowNameForBackend(r.backend)
+				if err := r.registerCoreWorkflow(ctx, wfName, func(svc *hatchet.Services) error {
+					_, err := hatchet.RegisterResearchWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
+					return err
+				}); err != nil {
+					return err
+				}
+			}
 		}
 		if r.Interactive != nil {
 			if err := r.registerCoreWorkflow(ctx, interactive.ActionSandboxLease, func(svc *hatchet.Services) error {

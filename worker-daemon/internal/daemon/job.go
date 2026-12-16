@@ -561,7 +561,11 @@ func (j *job) serveForwarders(dir string) error {
 	mcp := &flows.MCP{Job: j.flows}
 	handlers := map[string]http.Handler{protocol.FlowEgress: j.egress, protocol.FlowMCP: mcp}
 	if j.hasLLM() {
-		j.llm = &flows.LLM{Job: j.flows}
+		j.llm = &flows.LLM{
+			Job:            j.flows,
+			IdentityHeader: j.d.cfg.ControlPlane.IdentityHeader,
+			WorkerID:       j.d.cfg.WorkerID,
+		}
 		handlers[protocol.FlowLLM] = j.llm
 	}
 	for _, f := range j.forwards(dir) {

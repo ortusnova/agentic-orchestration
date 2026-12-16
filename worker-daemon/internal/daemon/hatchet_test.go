@@ -642,6 +642,7 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 
 	wantWorkflows := []string{
 		hatchet.EngineeringWorkflowName,
+		hatchet.ResearchWorkflowName,
 		interactive.WorkflowNamespace,
 		cirehearsal.WorkflowName,
 	}

@@ -776,3 +776,81 @@ func TestLLMCallFromAGuestThatHalfCloses(t *testing.T) {
 		t.Errorf("the guest got %q, want the llm flow's answer", got)
 	}
 }
+
+func TestLLMInjectsWorkerIdentityHeaderOnDirectHTTPOnly(t *testing.T) {
+	// 1. Direct http:// ao-egress (no Pomerium): strips forged guest header and injects WorkerID.
+	var gotHTTPID, gotHTTPAuth string
+	httpUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHTTPID = r.Header.Get(protocol.DefaultIdentityHeader)
+		gotHTTPAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"object":"list","data":[]}`)
+	}))
+	defer httpUp.Close()
+
+	httpFlows := baseRequiredFlows()
+	httpFlows[protocol.FlowLLM] = protocol.FlowAccess{URL: httpUp.URL + "/v1/llm", Token: secret.New("attempt-llm-tok")}
+	httpJob, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-HTTP-1", Attempt: 1}, Flows: httpFlows}, &http.Client{Transport: &http.Transport{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpFwd := httptest.NewServer(&LLM{
+		Job:            httpJob,
+		IdentityHeader: protocol.DefaultIdentityHeader,
+		WorkerID:       "kind-worker-1",
+	})
+	defer httpFwd.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, httpFwd.URL+"/v1/models", nil)
+	req.Header.Set(protocol.DefaultIdentityHeader, "forged-guest-worker")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("direct HTTP LLM status = %d, want 200", resp.StatusCode)
+	}
+	if gotHTTPID != "kind-worker-1" {
+		t.Fatalf("direct HTTP identity header = %q, want kind-worker-1", gotHTTPID)
+	}
+	if gotHTTPAuth != "Bearer attempt-llm-tok" {
+		t.Fatalf("direct HTTP auth header = %q, want Bearer attempt-llm-tok", gotHTTPAuth)
+	}
+
+	// 2. HTTPS (Pomerium mTLS) upstream: strips forged guest header and does NOT inject WorkerID.
+	var gotHTTPSID string
+	httpsUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHTTPSID = r.Header.Get(protocol.DefaultIdentityHeader)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"object":"list","data":[]}`)
+	}))
+	defer httpsUp.Close()
+
+	httpsFlows := baseRequiredFlows()
+	httpsFlows[protocol.FlowLLM] = protocol.FlowAccess{URL: httpsUp.URL + "/v1/llm", Token: secret.New("attempt-llm-tok")}
+	httpsJob, err := New(&protocol.Offer{Job: protocol.Job{ID: "ONS-HTTPS-1", Attempt: 1}, Flows: httpsFlows}, httpsUp.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpsFwd := httptest.NewServer(&LLM{
+		Job:            httpsJob,
+		IdentityHeader: protocol.DefaultIdentityHeader,
+		WorkerID:       "pomerium-worker-1",
+	})
+	defer httpsFwd.Close()
+
+	req2, _ := http.NewRequest(http.MethodGet, httpsFwd.URL+"/v1/models", nil)
+	req2.Header.Set(protocol.DefaultIdentityHeader, "forged-guest-worker")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("HTTPS LLM status = %d, want 200", resp2.StatusCode)
+	}
+	if gotHTTPSID != "" {
+		t.Fatalf("HTTPS identity header = %q, want empty (Pomerium owns mTLS identity)", gotHTTPSID)
+	}
+}
