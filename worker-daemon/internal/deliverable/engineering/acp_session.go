@@ -1188,11 +1188,11 @@ msg="$2"
 [ -d "$ws/.git" ] || exit 0
 mkdir -p "$ws/.git/info"
 grep -qxF '/.sortie' "$ws/.git/info/exclude" 2>/dev/null || printf '/.sortie\n' >> "$ws/.git/info/exclude"
-git -C "$ws" add -A
-if ! git -C "$ws" diff --cached --quiet; then
-  git -C "$ws" -c user.name=worker-daemon -c user.email=worker-daemon@localhost commit --quiet --no-verify -m "$msg"
+git -c safe.directory='*' -C "$ws" add -A
+if ! git -c safe.directory='*' -C "$ws" diff --cached --quiet; then
+  git -c safe.directory='*' -C "$ws" -c user.name=worker-daemon -c user.email=worker-daemon@localhost commit --quiet --no-verify -m "$msg"
 fi
-git -C "$ws" rev-parse HEAD`
+git -c safe.directory='*' -C "$ws" rev-parse HEAD`
 	var headOut, headErr bytes.Buffer
 	code, err := m.Exec(ctx, machine.Exec{
 		Argv:    []string{"sh", "-c", guestCommitScript, "sh", machine.GuestWorkspace, commitMsg},
@@ -1201,6 +1201,9 @@ git -C "$ws" rev-parse HEAD`
 		Stderr:  &headErr,
 	})
 	if err != nil {
+		if msg := strings.TrimSpace(headErr.String()); msg != "" {
+			return fmt.Errorf("guest commit: %w: %s", err, msg)
+		}
 		return fmt.Errorf("guest commit: %w", err)
 	}
 	if code != 0 {
@@ -1224,7 +1227,7 @@ git -C "$ws" rev-parse HEAD`
 	const guestBundleScript = `set -e
 tmp="$(mktemp "${TMPDIR:-/tmp}/ao-sync.XXXXXX.bundle")"
 trap 'rm -f -- "$tmp"' EXIT
-git -C "$1" bundle create --quiet "$tmp" HEAD
+git -c safe.directory='*' -C "$1" bundle create --quiet "$tmp" HEAD
 cat -- "$tmp"`
 	var bundleErr bytes.Buffer
 	code, err = m.Exec(ctx, machine.Exec{
@@ -1235,6 +1238,9 @@ cat -- "$tmp"`
 	})
 	closeErr := tmpBundle.Close()
 	if err != nil {
+		if msg := strings.TrimSpace(bundleErr.String()); msg != "" {
+			return fmt.Errorf("export guest bundle: %w: %s", err, msg)
+		}
 		return fmt.Errorf("export guest bundle: %w", err)
 	}
 	if code != 0 {
