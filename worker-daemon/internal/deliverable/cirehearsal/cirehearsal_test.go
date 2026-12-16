@@ -865,3 +865,20 @@ func TestRunnerBouncesBackToHatchetOnImmediateCapacityShortfallWithoutQueueing(t
 		}
 	})
 }
+
+func TestFormatLogDetailsAndTailOutput(t *testing.T) {
+	t.Parallel()
+
+	details := formatLogDetails("step 1\nratchet-guard: FAIL\n", "hatchet-ci-rehearsal: purging sandbox in /tmp/wt (rc=1)\n")
+	if !strings.Contains(details, "### stdout (tail)") || !strings.Contains(details, "ratchet-guard: FAIL") {
+		t.Fatalf("expected stdout tail in details, got: %q", details)
+	}
+	if !strings.Contains(details, "### stderr (tail)") || !strings.Contains(details, "purging sandbox") {
+		t.Fatalf("expected stderr tail in details, got: %q", details)
+	}
+
+	tail := tailOutput("hatchet-ci-rehearsal: purging sandbox in /tmp/wt (rc=1)\n", "real failure line\n")
+	if !strings.Contains(tail, "real failure line") {
+		t.Fatalf("expected tailOutput to prefer stdout over single-line purging stderr, got: %q", tail)
+	}
+}

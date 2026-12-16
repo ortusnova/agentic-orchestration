@@ -128,6 +128,7 @@ type RehearsalInput struct {
 type RehearsalResult struct {
 	Conclusion      string        `json:"conclusion"`
 	Summary         string        `json:"summary"`
+	DetailsText     string        `json:"details_text,omitempty"`
 	RunURL          string        `json:"run_url,omitempty"`
 	Duration        time.Duration `json:"duration"`
 	DurationMS      int64         `json:"duration_ms"`
