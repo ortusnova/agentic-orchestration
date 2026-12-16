@@ -30,6 +30,7 @@ data:
         "steward_register_workflows": true,
         "bundles_url": "http://ao-control.ao-dev.svc.cluster.local:8793",
         "egress_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
+        "review_gateway_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
         "forge_api_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
         "forge_git_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
         "control_token_file": "/run/secrets/hatchet/control-token",
