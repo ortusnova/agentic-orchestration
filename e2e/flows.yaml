@@ -31,8 +31,8 @@ profiles:
       - fake-fixtures
 
 ratchet:
-  default: 80.0
-  local: 85.0
+  default: 90.0
+  local: 100.0
 
 flows:
   - id: flow.auth.dex_pkce_spa_and_rbac
@@ -271,11 +271,13 @@ flows:
   - id: flow.workclass.governed_boundary_and_upstream
     title: Two-stage arch-boundary, arch-proposal, and upstream-contribution governance flows
     description: >-
-      Tracked behavioral gap for governed architecture boundary proposals and
-      upstream contribution workflows; honestly scored at 0% until a live end-to-end
-      behavioral probe is implemented.
+      Verifies fail-closed 401 on /api/v1/boundary-proposals, fail-closed 403 on
+      unauthorized arch-boundary, arch-proposal, and upstream-contribution dispatches,
+      Stage 1 boundary-proposal inbox listing and RBAC approval audit, and live
+      protected-path escalation blocking auto-merge in verify_gate.
     priority: P2
-    tier: uncovered
+    tier: behavioral_e2e
+    probe: probe.workclass.governed_boundary_and_upstream
     requires: []
     covers:
       workclasses:

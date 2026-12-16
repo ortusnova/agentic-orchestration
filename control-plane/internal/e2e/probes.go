@@ -24,17 +24,18 @@ import (
 
 const (
 	// Canonical probe IDs bound by e2e/flows.yaml.
-	ProbeAuthDexPKCESPAAndRBAC          = "probe.auth.dex_pkce_spa_and_rbac"
-	ProbeAuthCLIDeviceLogin             = "probe.auth.cli_device_login"
-	ProbeWorkstreamGoalApproveEngPR     = "probe.workstream.goal_approve_engineering_pr"
-	ProbeWorkstreamResearchSpikeHydrate = "probe.workstream.research_spike_hydration"
-	ProbeInteractiveACPSessionAndProxy  = "probe.interactive.acp_session_and_proxy"
-	ProbeEgressProviderFailover429      = "probe.egress.provider_failover_429"
-	ProbeMCPStdioDispatchAndROSecurity  = "probe.mcp.stdio_dispatch_and_readonly_security"
-	ProbeHITLEscalationSSEBudget        = "probe.hitl.escalation_sse_and_budget_override"
-	ProbeStewardEventIntakeOpsTriage    = "probe.steward.event_intake_and_ops_triage"
-	ProbeStewardPlannerSpecReleaseRuns  = "probe.steward.planner_spec_release_runs"
-	ProbeContextOrgContextEmbeddings    = "probe.context.org_context_embeddings"
+	ProbeAuthDexPKCESPAAndRBAC                = "probe.auth.dex_pkce_spa_and_rbac"
+	ProbeAuthCLIDeviceLogin                   = "probe.auth.cli_device_login"
+	ProbeWorkstreamGoalApproveEngPR           = "probe.workstream.goal_approve_engineering_pr"
+	ProbeWorkstreamResearchSpikeHydrate       = "probe.workstream.research_spike_hydration"
+	ProbeInteractiveACPSessionAndProxy        = "probe.interactive.acp_session_and_proxy"
+	ProbeEgressProviderFailover429            = "probe.egress.provider_failover_429"
+	ProbeMCPStdioDispatchAndROSecurity        = "probe.mcp.stdio_dispatch_and_readonly_security"
+	ProbeHITLEscalationSSEBudget              = "probe.hitl.escalation_sse_and_budget_override"
+	ProbeStewardEventIntakeOpsTriage          = "probe.steward.event_intake_and_ops_triage"
+	ProbeStewardPlannerSpecReleaseRuns        = "probe.steward.planner_spec_release_runs"
+	ProbeContextOrgContextEmbeddings          = "probe.context.org_context_embeddings"
+	ProbeWorkclassGovernedBoundaryAndUpstream = "probe.workclass.governed_boundary_and_upstream"
 
 	DefaultControlURL    = "http://ao.localhost:8793"
 	DefaultOIDCIssuer    = "http://dex.localhost:5556/dex"
@@ -135,17 +136,18 @@ type Runner struct {
 // DefaultProbeRegistry returns all built-in AO behavioral E2E probes.
 func DefaultProbeRegistry() map[string]ProbeFunc {
 	return map[string]ProbeFunc{
-		ProbeAuthDexPKCESPAAndRBAC:          probeAuthDexPKCESPAAndRBAC,
-		ProbeAuthCLIDeviceLogin:             probeAuthCLIDeviceLogin,
-		ProbeWorkstreamGoalApproveEngPR:     probeWorkstreamGoalApproveEngineeringPR,
-		ProbeWorkstreamResearchSpikeHydrate: probeWorkstreamResearchSpikeHydration,
-		ProbeInteractiveACPSessionAndProxy:  probeInteractiveACPSessionAndProxy,
-		ProbeEgressProviderFailover429:      probeEgressProviderFailover429,
-		ProbeMCPStdioDispatchAndROSecurity:  probeMCPStdioDispatchAndReadonlySecurity,
-		ProbeHITLEscalationSSEBudget:        probeHITLEscalationSSEAndBudgetOverride,
-		ProbeStewardEventIntakeOpsTriage:    probeStewardEventIntakeAndOpsTriage,
-		ProbeStewardPlannerSpecReleaseRuns:  probeStewardPlannerSpecReleaseRuns,
-		ProbeContextOrgContextEmbeddings:    probeContextOrgContextEmbeddings,
+		ProbeAuthDexPKCESPAAndRBAC:                probeAuthDexPKCESPAAndRBAC,
+		ProbeAuthCLIDeviceLogin:                   probeAuthCLIDeviceLogin,
+		ProbeWorkstreamGoalApproveEngPR:           probeWorkstreamGoalApproveEngineeringPR,
+		ProbeWorkstreamResearchSpikeHydrate:       probeWorkstreamResearchSpikeHydration,
+		ProbeInteractiveACPSessionAndProxy:        probeInteractiveACPSessionAndProxy,
+		ProbeEgressProviderFailover429:            probeEgressProviderFailover429,
+		ProbeMCPStdioDispatchAndROSecurity:        probeMCPStdioDispatchAndReadonlySecurity,
+		ProbeHITLEscalationSSEBudget:              probeHITLEscalationSSEAndBudgetOverride,
+		ProbeStewardEventIntakeOpsTriage:          probeStewardEventIntakeAndOpsTriage,
+		ProbeStewardPlannerSpecReleaseRuns:        probeStewardPlannerSpecReleaseRuns,
+		ProbeContextOrgContextEmbeddings:          probeContextOrgContextEmbeddings,
+		ProbeWorkclassGovernedBoundaryAndUpstream: probeWorkclassGovernedBoundaryAndUpstream,
 	}
 }
 

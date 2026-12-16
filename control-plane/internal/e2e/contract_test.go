@@ -100,36 +100,32 @@ func TestCanonicalFlowsDenominatorContract(t *testing.T) {
 		}
 	}
 
-	// 5. Verify local ratchet math: all behavioral_e2e passing meets ratchet.local,
-	//    while uncovered/structural_only stay at 0 and dropping 1 behavioral flow trips ratchet!
+	// 5. Verify local ratchet math: all behavioral_e2e passing achieves 100%
+	//    and meets ratchet.local, while dropping any single flow fails the ratchet.
 	allPass := map[string]ProbeOutcome{}
 	behavioralCount := 0
-	uncoveredCount := 0
 	for _, f := range reg.Flows {
-		switch f.Tier {
-		case TierBehavioralE2E:
+		if f.Tier == TierBehavioralE2E {
 			behavioralCount++
 			allPass[f.Probe] = ProbeOutcome{Probe: f.Probe, FlowID: f.ID, Status: OutcomePass}
-		case TierStructuralOnly, TierUncovered:
-			uncoveredCount++
 		}
 	}
-	if uncoveredCount == 0 {
-		t.Fatalf("expected at least one honest uncovered/structural_only flow in e2e/flows.yaml")
+	if behavioralCount != len(reg.Flows) {
+		t.Fatalf("expected 100%% behavioral_e2e flows in e2e/flows.yaml, got %d/%d", behavioralCount, len(reg.Flows))
 	}
 
 	repAll, err := EvaluateCoverage(reg, "local", allPass, true)
 	if err != nil {
 		t.Fatalf("EvaluateCoverage(local, allPass): %v", err)
 	}
-	if repAll.Covered != behavioralCount {
-		t.Fatalf("covered=%d, want %d (uncovered/structural must score 0)", repAll.Covered, behavioralCount)
+	if repAll.Covered != behavioralCount || repAll.CoveragePct != 100.0 {
+		t.Fatalf("covered=%d/%d (%.2f%%), want 100.00%%", repAll.Covered, repAll.Applicable, repAll.CoveragePct)
 	}
 	if !repAll.RatchetPassed {
 		t.Fatalf("expected all-pass local coverage %.2f%% to pass ratchet %.2f%%", repAll.CoveragePct, repAll.RatchetFloor)
 	}
 
-	// Dropping one behavioral outcome must fail the local ratchet (10/12 = 83.33% < 85.0%).
+	// Dropping one behavioral outcome must fail the local ratchet (11/12 = 91.67% < 100.0%).
 	delete(allPass, ProbeAuthCLIDeviceLogin)
 	repDropped, err := EvaluateCoverage(reg, "local", allPass, true)
 	if err != nil {
