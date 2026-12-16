@@ -65,6 +65,11 @@ data:
         "mem_gib": 0.25,
         "disk_gib": 0.25
       },
+      "pressure": {
+        "high_pct": 90,
+        "recovery_pct": 80,
+        "swap_in_pages_per_sec": 100000
+      },
       "state_dir": "/var/lib/worker-daemon",
       "disk_path": "/var/lib/worker-daemon",
       "log_level": "info"
