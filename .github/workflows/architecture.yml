@@ -8,6 +8,8 @@ name: Architecture (AEL)
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
   push:
     branches: [main]
   workflow_dispatch:
@@ -19,7 +21,7 @@ permissions:
 
 concurrency:
   group: architecture-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
 
 env:
   AEL_VERSION: ortusnova-v0.3.0-rc.2.1
@@ -33,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -53,13 +56,13 @@ jobs:
       - name: Run AEL architecture check, diff gate, vet, and diff coverage
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_BASE_REF: ${{ github.base_ref }}
+          GITHUB_BASE_REF: ${{ github.event.pull_request.base.ref || github.base_ref }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_review" ]; then
             git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
             target="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
             if [ -z "$target" ]; then
@@ -112,6 +115,32 @@ jobs:
           else
             ael --no-daemon check --strict
             ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
+          fi
+
+      - name: Run monotonic ratchet & base-branch CODEOWNERS guard
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.event.pull_request.base.ref || github.base_ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test_ratchet_guard.py
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_review" ]; then
+            git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
+            target="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+            if [ -z "$target" ]; then
+              echo "ERROR: failed to resolve merge-base against origin/$GITHUB_BASE_REF" >&2
+              exit 1
+            fi
+            python3 .github/scripts/ratchet-guard.py \
+              --base "$target" \
+              --head HEAD \
+              --head-sha "$HEAD_SHA" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pr "$PR_NUMBER"
           fi
 
       - name: Check deployment-agnostic personal hostname ratchet
