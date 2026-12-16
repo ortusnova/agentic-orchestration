@@ -126,28 +126,34 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 	clientSecret = strings.TrimSpace(firstNonEmpty(clientSecret, opts.Env("AO_OIDC_CLIENT_SECRET")))
 	scopes = strings.TrimSpace(firstNonEmpty(scopes, opts.Env("AO_OIDC_SCOPES"), "openid profile email groups"))
 
-	// If no --issuer was supplied but --url is set, try discovering OIDC config
-	// from GET {url}/api/auth/mode.
-	if issuer == "" && controlPlaneURL != "" {
+	selectedFlow := strings.ToLower(strings.TrimSpace(flow))
+	if deviceFlag {
+		selectedFlow = "device"
+	}
+	if manualCode != "" && !deviceFlag {
+		selectedFlow = "pkce"
+	}
+	if selectedFlow != "device" && selectedFlow != "pkce" {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: invalid --flow %q: expected device or pkce\n", flow)
+		return ExitUsage
+	}
+
+	// If --issuer or --client-id was omitted and --url is set, discover OIDC
+	// metadata from GET {url}/api/auth/mode (both nested "oidc" and legacy
+	// top-level keys).
+	if (issuer == "" || clientID == "") && controlPlaneURL != "" {
 		if cpClient, err := NewControlPlaneClient(ClientConfig{
 			BaseURL:    controlPlaneURL,
 			Timeout:    time.Duration(g.Timeout * float64(time.Second)),
 			HTTPClient: opts.HTTPClient,
 		}); err == nil {
 			if modeDoc, err := cpClient.AuthMode(ctx); err == nil {
-				if discovered := strings.TrimRight(strings.TrimSpace(firstNonEmpty(
-					stringField(modeDoc, "oidc_issuer", ""),
-					stringField(modeDoc, "issuer", ""),
-				)), "/"); discovered != "" {
-					issuer = discovered
+				discoveredIssuer, discoveredClientID := discoverOIDCFromAuthMode(modeDoc, selectedFlow)
+				if issuer == "" && discoveredIssuer != "" {
+					issuer = discoveredIssuer
 				}
-				if clientID == "" {
-					if cid := strings.TrimSpace(firstNonEmpty(
-						stringField(modeDoc, "oidc_client_id", ""),
-						stringField(modeDoc, "client_id", ""),
-					)); cid != "" {
-						clientID = cid
-					}
+				if clientID == "" && discoveredClientID != "" {
+					clientID = discoveredClientID
 				}
 			}
 		}
@@ -191,18 +197,6 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 	}
 	if clientID == "" {
 		clientID = "ao-cli"
-	}
-
-	selectedFlow := strings.ToLower(strings.TrimSpace(flow))
-	if deviceFlag {
-		selectedFlow = "device"
-	}
-	if manualCode != "" && !deviceFlag {
-		selectedFlow = "pkce"
-	}
-	if selectedFlow != "device" && selectedFlow != "pkce" {
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: invalid --flow %q: expected device or pkce\n", flow)
-		return ExitUsage
 	}
 
 	loginOpts := LoginOptions{
@@ -258,6 +252,42 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		_, _ = fmt.Fprintf(opts.Stdout, "Signed in as %s via %s flow (saved to %s).\n", who, creds.Flow, credsPath)
 	}
 	return ExitOK
+}
+
+// discoverOIDCFromAuthMode extracts the OIDC issuer and client ID from
+// GET /api/auth/mode, supporting ao-control's nested "oidc" object (preferring
+// device_client_id for RFC 8628 device flow and client_id for PKCE) while
+// remaining backwards-compatible with flat top-level keys.
+func discoverOIDCFromAuthMode(modeDoc map[string]any, selectedFlow string) (issuer, clientID string) {
+	if modeDoc == nil {
+		return "", ""
+	}
+	oidcDoc, _ := modeDoc["oidc"].(map[string]any)
+	issuer = strings.TrimRight(strings.TrimSpace(firstNonEmpty(
+		stringField(oidcDoc, "issuer", ""),
+		stringField(modeDoc, "oidc_issuer", ""),
+		stringField(modeDoc, "issuer", ""),
+	)), "/")
+	if selectedFlow == "pkce" {
+		clientID = strings.TrimSpace(firstNonEmpty(
+			stringField(oidcDoc, "client_id", ""),
+			stringField(oidcDoc, "device_client_id", ""),
+			stringField(modeDoc, "oidc_client_id", ""),
+			stringField(modeDoc, "client_id", ""),
+			stringField(modeDoc, "oidc_device_client_id", ""),
+			stringField(modeDoc, "device_client_id", ""),
+		))
+	} else {
+		clientID = strings.TrimSpace(firstNonEmpty(
+			stringField(oidcDoc, "device_client_id", ""),
+			stringField(oidcDoc, "client_id", ""),
+			stringField(modeDoc, "oidc_device_client_id", ""),
+			stringField(modeDoc, "device_client_id", ""),
+			stringField(modeDoc, "oidc_client_id", ""),
+			stringField(modeDoc, "client_id", ""),
+		))
+	}
+	return issuer, clientID
 }
 
 // ---------------------------------------------------------------------------

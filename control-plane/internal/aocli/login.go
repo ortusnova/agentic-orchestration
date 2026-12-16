@@ -486,8 +486,13 @@ func finalizeLoginTokens(
 	}
 
 	sub := stringField(claims, "sub", "")
-	username := stringField(claims, "preferred_username", sub)
 	email := stringField(claims, "email", "")
+	username := firstNonEmpty(
+		stringField(claims, "preferred_username", ""),
+		stringField(claims, "name", ""),
+		email,
+		sub,
+	)
 	var groups []string
 	if rawGroups, ok := claims["groups"].([]any); ok {
 		for _, g := range rawGroups {
