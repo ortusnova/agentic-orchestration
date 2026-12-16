@@ -82,6 +82,7 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 		"body":             fmt.Sprintf("Run ID %s: add a harmless E2E note in README.md and verify tests pass.", r.runID),
 		"deliverable_kind": "story",
 		"repository":       r.cfg.TargetRepo,
+		"review_mode":      "criteria",
 		"metadata": map[string]any{
 			"e2e_run_id": r.runID,
 			"goal_id":    goalID,
