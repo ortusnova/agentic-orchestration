@@ -665,3 +665,85 @@ func staticHostEnv() *hostinfo.Environment {
 		},
 	}
 }
+
+func TestStepRequirementsPreferredIntLabelsSoftWeightedAndPreserveHardBounds(t *testing.T) {
+	req := StepRequirements{
+		DeployEnv: "prod",
+		Nested:    true,
+		Backend:   BackendSmolvm,
+		PreferredIntLabels: []PreferredIntLabel{
+			{Key: "cpu", Value: 16, Weight: 100},
+			{Key: "mem_gib", Value: 32, Weight: 50},
+		},
+	}
+	if err := req.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	lbls := req.DesiredWorkerLabels()
+
+	assertSoftInt := func(key string, wantVal, wantWeight int32) {
+		t.Helper()
+		got, ok := lbls[key]
+		if !ok {
+			t.Fatalf("DesiredWorkerLabels missing soft key %q", key)
+		}
+		if got.Required == nil || *got.Required {
+			t.Fatalf("DesiredWorkerLabels[%q].Required = %v, want false", key, got.Required)
+		}
+		if got.IntValue == nil || *got.IntValue != wantVal || got.StrValue != nil {
+			t.Fatalf("DesiredWorkerLabels[%q] int=%v str=%v, want int=%d", key, got.IntValue, got.StrValue, wantVal)
+		}
+		if got.GetComparator() != v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL {
+			t.Fatalf("DesiredWorkerLabels[%q].Comparator = %v, want GREATER_THAN_OR_EQUAL", key, got.GetComparator())
+		}
+		if got.Weight == nil || *got.Weight != wantWeight {
+			t.Fatalf("DesiredWorkerLabels[%q].Weight = %v, want %d", key, got.Weight, wantWeight)
+		}
+	}
+	assertSoftInt("cpu", 16, 100)
+	assertSoftInt("mem_gib", 32, 50)
+
+	// Soft preferences must NEVER disqualify a smaller eligible worker.
+	smallWorker := WorkerLabels{
+		DeployEnv:        "prod",
+		WorkerID:         "small-nested-worker",
+		OS:               "linux",
+		Arch:             "amd64",
+		Nested:           true,
+		Backend:          BackendSmolvm,
+		CPU:              7,
+		MemGiB:           17,
+		DiskGiB:          100,
+		Pressure:         PressureOK,
+		PressureGateOpen: true,
+	}
+	if res := Match(smallWorker, req); !res.Allowed {
+		t.Fatalf("soft preferences must not disqualify smaller eligible worker: %+v", res)
+	}
+
+	// Hard MinCPU/MinMemGiB constraints must never be overwritten by PreferredIntLabels.
+	withHard := req
+	withHard.MinCPU = 8
+	hardLbls := withHard.DesiredWorkerLabels()
+	cpuHard := hardLbls["cpu"]
+	if cpuHard == nil || !cpuHard.GetRequired() || cpuHard.GetIntValue() != 8 || cpuHard.Weight != nil {
+		t.Fatalf("hard MinCPU must not be overwritten by PreferredIntLabels: %+v", cpuHard)
+	}
+	memSoft := hardLbls["mem_gib"]
+	if memSoft == nil || memSoft.GetRequired() || memSoft.GetIntValue() != 32 || memSoft.GetWeight() != 50 {
+		t.Fatalf("soft mem_gib preference should still be emitted when only MinCPU is hard: %+v", memSoft)
+	}
+
+	// Invalid PreferredIntLabels fail Validate fail-closed.
+	for _, bad := range []PreferredIntLabel{
+		{Key: "  ", Value: 16, Weight: 100},
+		{Key: "cpu", Value: -1, Weight: 100},
+		{Key: "cpu", Value: 16, Weight: 0},
+		{Key: "cpu", Value: 16, Weight: -5},
+	} {
+		invalid := StepRequirements{DeployEnv: "prod", PreferredIntLabels: []PreferredIntLabel{bad}}
+		if err := invalid.Validate(); err == nil {
+			t.Fatalf("expected Validate() error for invalid PreferredIntLabel %+v", bad)
+		}
+	}
+}

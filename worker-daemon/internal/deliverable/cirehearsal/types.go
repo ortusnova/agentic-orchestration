@@ -41,9 +41,37 @@ const (
 	// so a full 3-app cold build + queue/retry headroom completes cleanly).
 	DefaultTimeout = 75 * time.Minute
 
+	// Bounded Hatchet retry & backoff settings for ci-rehearsal:run_rehearsal.
+	// Genuine CI test/build failures return (RehearsalResult{Conclusion:"failure"}, nil)
+	// with 0 retries, and permanent errors set ShouldNotRetry=true; only
+	// worker-side capacity rejections (ErrCapacityUnavailable) bounce back to
+	// Hatchet for re-routing onto another eligible worker.
+	DefaultRetries           int32   = 5
+	DefaultBackoffFactor     float32 = 2.0
+	DefaultBackoffMaxSeconds int32   = 60
+
+	// DefaultCapacityRetryAfter asks Hatchet to re-queue a capacity-rejected
+	// rehearsal shortly so another eligible worker can claim it without
+	// hot-looping on the same saturated worker.
+	DefaultCapacityRetryAfter = 10 * time.Second
+
+	// ExitCodeCapacityUnavailable (POSIX EX_TEMPFAIL = 75) is returned by
+	// non-waiting host rehearsal scripts (`sandbox create --no-wait`) when the
+	// host cannot fit a VM right this moment.
+	ExitCodeCapacityUnavailable = 75
+
 	// ConclusionSuccess and ConclusionFailure match GitHub Check Run conclusions.
 	ConclusionSuccess = "success"
 	ConclusionFailure = "failure"
+
+	// Soft Hatchet scheduling preference thresholds and weights for
+	// ci-rehearsal so larger nested hosts are preferred whenever they have open
+	// slots, while still permitting overflow onto smaller eligible nested
+	// workers when larger hosts are saturated.
+	PreferredMinCPU       int32 = 16
+	PreferredMinCPUWeight int32 = 100
+	PreferredMinMemGiB    int32 = 32
+	PreferredMinMemWeight int32 = 50
 
 	// Guest fast-vm-sandboxes cache mount paths inside homelab.smolmachine.
 	GuestVMHostCacheDir   = "/home/builder/.cache/homelab-vmhost"
@@ -188,7 +216,9 @@ func (c CacheConfig) Resolve() CacheConfig {
 // StepRequirements returns the exact Hatchet StepRequirements for a warm-vm
 // ci-rehearsal step, enforcing nested=true, backend=smolvm, required pack
 // ("homelab.smolmachine"), and required warm baseline ("ci-master" or
-// "ci-master=<compat_hash>").
+// "ci-master=<compat_hash>"), plus soft weighted preferences favoring larger
+// nested workers (cpu>=16 weight 100, mem_gib>=32 weight 50) without
+// disqualifying smaller eligible overflow workers.
 func StepRequirements(deployEnv, pack, baseline, compatHash string) hatchet.StepRequirements {
 	p := strings.TrimSpace(pack)
 	if p == "" {
@@ -207,6 +237,10 @@ func StepRequirements(deployEnv, pack, baseline, compatHash string) hatchet.Step
 		Backend:           hatchet.BackendSmolvm,
 		RequiredPacks:     []string{p},
 		RequiredBaselines: []string{b},
+		PreferredIntLabels: []hatchet.PreferredIntLabel{
+			{Key: "cpu", Value: PreferredMinCPU, Weight: PreferredMinCPUWeight},
+			{Key: "mem_gib", Value: PreferredMinMemGiB, Weight: PreferredMinMemWeight},
+		},
 	}
 }
 

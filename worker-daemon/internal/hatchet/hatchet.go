@@ -29,6 +29,16 @@ const (
 // deploy_env or capability requirements do not match this worker.
 var ErrStepRefused = errors.New("hatchet: step refused by worker")
 
+// ErrCapacityUnavailable is returned when a worker cannot accept a step right
+// this moment (for example, insufficient free RAM/CPU/disk headroom or a
+// closed pressure gate). Workers never hold a local queue; they reject
+// immediately so Hatchet retries and routes the task onto another worker.
+var ErrCapacityUnavailable = errors.New("hatchet: worker lacks immediate capacity")
+
+// ErrNonRetryable marks a deterministic step error that retrying on any worker
+// will not cure (ShouldNotRetry=true).
+var ErrNonRetryable = errors.New("hatchet: non-retryable step error")
+
 // ErrPressureYield is returned when a step stops itself because its host's
 // pressure gate closed: the engine should reschedule the step elsewhere,
 // resuming from ResumeSnapshotRef rather than retrying it in place.

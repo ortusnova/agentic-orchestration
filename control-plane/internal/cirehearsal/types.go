@@ -55,8 +55,18 @@ const (
 	ConclusionFailure = "failure"
 
 	// Scalar Hatchet DesiredWorkerLabels comparator names matching Hatchet v1 gRPC.
-	ComparatorEqual    = "EQUAL"
-	ComparatorNotEqual = "NOT_EQUAL"
+	ComparatorEqual              = "EQUAL"
+	ComparatorNotEqual           = "NOT_EQUAL"
+	ComparatorGreaterThanOrEqual = "GREATER_THAN_OR_EQUAL"
+
+	// Soft Hatchet scheduling preference thresholds and weights matching
+	// worker-daemon/internal/deliverable/cirehearsal.StepRequirements so larger
+	// nested workers score higher when free while smaller nested workers still
+	// accept overflow.
+	PreferredMinCPU       int32 = 16
+	PreferredMinCPUWeight int32 = 100
+	PreferredMinMemGiB    int32 = 32
+	PreferredMinMemWeight int32 = 50
 )
 
 var (
@@ -145,6 +155,7 @@ type DesiredLabel struct {
 	IntValue   *int32  `json:"int_value,omitempty"`
 	Required   bool    `json:"required"`
 	Comparator string  `json:"comparator"`
+	Weight     int32   `json:"weight,omitempty"`
 }
 
 // DispatchRequest is the structured payload dispatched to Hatchet's
@@ -261,6 +272,15 @@ func BuildDesiredWorkerLabels(deployEnv, pack, baseline, compatHash string) (map
 			Comparator: comp,
 		}
 	}
+	prefInt := func(val, weight int32) DesiredLabel {
+		v := val
+		return DesiredLabel{
+			IntValue:   &v,
+			Required:   false,
+			Comparator: ComparatorGreaterThanOrEqual,
+			Weight:     weight,
+		}
+	}
 
 	out := map[string]DesiredLabel{
 		"deploy_env":         reqStr(env, ComparatorEqual),
@@ -268,6 +288,8 @@ func BuildDesiredWorkerLabels(deployEnv, pack, baseline, compatHash string) (map
 		"backend":            reqStr(DefaultBackendName, ComparatorEqual),
 		packKey:              reqStr("true", ComparatorEqual),
 		"pressure_gate_open": reqStr("true", ComparatorEqual),
+		"cpu":                prefInt(PreferredMinCPU, PreferredMinCPUWeight),
+		"mem_gib":            prefInt(PreferredMinMemGiB, PreferredMinMemWeight),
 	}
 	if hash := strings.TrimSpace(compatHash); hash != "" {
 		out[baselineKey] = reqStr(hash, ComparatorEqual)

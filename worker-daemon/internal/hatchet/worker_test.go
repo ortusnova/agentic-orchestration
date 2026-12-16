@@ -266,12 +266,14 @@ func TestClassifyMapsDeliverableSentinelErrors(t *testing.T) {
 		err  error
 		kind ErrorKind
 	}{
-		"quota":          {deliverable.ErrQuotaStopped, ErrorKindQuota},
-		"human wait":     {deliverable.ErrHumanWait, ErrorKindHumanWait},
-		"not authorized": {deliverable.ErrNotAuthorized, ErrorKindNotAuthorized},
-		"refused":        {ErrStepRefused, ErrorKindRefused},
-		"gate":           {deliverable.ErrGateFailed, ErrorKindFail},
-		"transient":      {errors.New("provider hiccup"), ErrorKindRetry},
+		"quota":                {deliverable.ErrQuotaStopped, ErrorKindQuota},
+		"human wait":           {deliverable.ErrHumanWait, ErrorKindHumanWait},
+		"not authorized":       {deliverable.ErrNotAuthorized, ErrorKindNotAuthorized},
+		"refused":              {ErrStepRefused, ErrorKindRefused},
+		"capacity unavailable": {ErrCapacityUnavailable, ErrorKindRetry},
+		"non-retryable":        {ErrNonRetryable, ErrorKindFail},
+		"gate":                 {deliverable.ErrGateFailed, ErrorKindFail},
+		"transient":            {errors.New("provider hiccup"), ErrorKindRetry},
 	}
 	for name, c := range cases {
 		wrapped := errorf("execute_session: %w", c.err)
@@ -300,5 +302,62 @@ func TestFailurePayloadCarriesNoCredential(t *testing.T) {
 	}
 	if ev.Kind != ErrorKindQuota || ev.Retryable || ev.Step != "execute_session" {
 		t.Fatalf("unexpected failure event: %+v", ev)
+	}
+}
+
+func TestWorkerBouncesTransientCapacityRefusalBackToHatchet(t *testing.T) {
+	f, e := newFixtures(t, "worker-busy-prod")
+	e.deployEn = "prod"
+	cfg := f.config(e)
+
+	busySnap := snap
+	busySnap.MemAvailableGiB = 1
+	busySnap.PSIAvailable = true
+	busySnap.Memory.Some10 = 95
+
+	runs := map[string]int{}
+	w, err := NewWorker(Options{
+		Config: cfg, Registry: mustRegistry(t, countingSteps(&runs)...),
+		Probe: staticProbe{busySnap}, Log: discardLogger(), TLS: f.tlsConfig(t), DialOptions: dialFor(t, f),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := runWorker(t, w)
+	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
+
+	// Matching deploy_env/capabilities but host pressure gate is closed: worker
+	// must NOT execute locally and must bounce back to Hatchet as retryable
+	// (ShouldNotRetry=false, RetryAfterMs>0) so Hatchet routes elsewhere.
+	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "prod")))
+	waitFor(t, "capacity bounce event", func() bool {
+		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 1
+	})
+	bounce := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)[0]
+	if bounce.GetShouldNotRetry() {
+		t.Fatalf("transient pressure/capacity refusal must set ShouldNotRetry=false so Hatchet re-routes: %+v", bounce)
+	}
+	if bounce.GetRetryAfterMs() <= 0 {
+		t.Fatalf("transient pressure/capacity refusal must set RetryAfterMs>0, got %d", bounce.GetRetryAfterMs())
+	}
+	if !strings.Contains(bounce.GetEventPayload(), `"kind":"retry"`) || !strings.Contains(bounce.GetEventPayload(), `"retryable":true`) {
+		t.Fatalf("unexpected bounce payload: %s", bounce.GetEventPayload())
+	}
+	if runs[deliverable.StepPrepareWorkspace] != 0 {
+		t.Fatal("worker with closed pressure gate must not run step locally")
+	}
+
+	// Cross-env capability mismatch still refuses permanently (ShouldNotRetry=true).
+	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "dev")))
+	waitFor(t, "capability refusal event", func() bool {
+		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 2
+	})
+	refusal := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)[1]
+	if !refusal.GetShouldNotRetry() || !strings.Contains(refusal.GetEventPayload(), `"kind":"refused"`) {
+		t.Fatalf("capability mismatch must still set ShouldNotRetry=true: %+v", refusal)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("clean shutdown: %v", err)
 	}
 }
