@@ -138,30 +138,77 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 	}()
 
 	err = pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
+		// Check remote-tasks list first (covers synthetic/mocked remote-task backends).
 		st, doc, _, lerr := r.doJSON(pctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/remote-tasks?limit=50", approver, nil, nil)
-		if lerr != nil || st != http.StatusOK {
-			return false, nil
-		}
-		tasks := toMapList(doc["tasks"])
-		if tasks == nil {
-			tasks = toMapList(doc["workstreams"])
-		}
-		for _, task := range tasks {
-			title := asString(task["title"])
-			planKey := asString(task["plan_key"])
-			if !strings.Contains(title, r.runID) && !strings.Contains(planKey, r.runID) && asString(task["story_id"]) != storyID {
-				continue
+		if lerr == nil && st == http.StatusOK {
+			tasks := toMapList(doc["tasks"])
+			if tasks == nil {
+				tasks = toMapList(doc["workstreams"])
 			}
-			taskID = firstNonEmptyStr(asString(task["task_id"]), asString(task["id"]), asString(task["workstream_id"]))
-			tStatus := strings.ToLower(asString(task["status"]))
-			if ref := firstNonEmptyStr(asString(task["pr_ref"]), asString(task["pr_url"])); ref != "" {
-				prRef = ref
+			for _, task := range tasks {
+				title := asString(task["title"])
+				planKey := asString(task["plan_key"])
+				if !strings.Contains(title, r.runID) && !strings.Contains(planKey, r.runID) && asString(task["story_id"]) != storyID {
+					continue
+				}
+				taskID = firstNonEmptyStr(asString(task["task_id"]), asString(task["id"]), asString(task["workstream_id"]))
+				tStatus := strings.ToLower(asString(task["status"]))
+				if ref := firstNonEmptyStr(asString(task["pr_ref"]), asString(task["pr_url"])); ref != "" {
+					prRef = ref
+				}
+				switch tStatus {
+				case "completed", "succeeded":
+					return true, nil
+				case "failed", "cancelled":
+					return false, fmt.Errorf("engineering workstream %s ended with status %q (error=%s)", taskID, tStatus, asString(task["error"]))
+				}
 			}
-			switch tStatus {
-			case "completed", "succeeded":
-				return true, nil
-			case "failed", "cancelled":
-				return false, fmt.Errorf("engineering workstream %s ended with status %q (error=%s)", taskID, tStatus, asString(task["error"]))
+		}
+
+		// Story dispatcher dispatches directly to Hatchet engineering workflow;
+		// inspect Hatchet workflow runs matching story_id so we complete or fail fast.
+		if r.cfg.HatchetURL != "" && r.cfg.HatchetTenant != "" && r.hatchetToken != "" {
+			since := time.Now().UTC().Add(-15 * time.Minute).Format(time.RFC3339)
+			hURL := fmt.Sprintf("%s/api/v1/stable/tenants/%s/workflow-runs?only_tasks=false&limit=25&since=%s",
+				r.cfg.HatchetURL, url.PathEscape(r.cfg.HatchetTenant), url.QueryEscape(since))
+			hActor := &ActorAuth{BearerToken: r.hatchetToken}
+			hst, hdoc, _, herr := r.doJSON(pctx, http.MethodGet, hURL, hActor, nil, nil)
+			if herr == nil && hst == http.StatusOK {
+				for _, row := range toMapList(hdoc["rows"]) {
+					meta, _ := row["additionalMetadata"].(map[string]any)
+					if asString(meta["story_id"]) != storyID {
+						continue
+					}
+					if rmeta, ok := row["metadata"].(map[string]any); ok {
+						if id := asString(rmeta["id"]); id != "" {
+							taskID = id
+						}
+					}
+					hStatus := strings.ToUpper(asString(row["status"]))
+					switch hStatus {
+					case "COMPLETED", "SUCCEEDED":
+						return true, nil
+					case "FAILED", "CANCELLED":
+						return false, fmt.Errorf("hatchet engineering run %s for story %s ended with status %s (%s)",
+							taskID, storyID, hStatus, asString(row["errorMessage"]))
+					}
+				}
+			}
+		}
+
+		// Also check story status in control-plane ledger.
+		sst, sdoc, _, serr := r.doJSON(pctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID), approver, nil, nil)
+		if serr == nil && sst == http.StatusOK {
+			if sObj, ok := sdoc["story"].(map[string]any); ok {
+				switch strings.ToLower(asString(sObj["status"])) {
+				case "done", "completed", "merged":
+					if taskID == "" {
+						taskID = storyID
+					}
+					return true, nil
+				case "failed", "canceled", "cancelled":
+					return false, fmt.Errorf("story %s ended with status %q", storyID, asString(sObj["status"]))
+				}
 			}
 		}
 		return false, nil

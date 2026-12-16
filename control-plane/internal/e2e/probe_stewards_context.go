@@ -78,13 +78,14 @@ func probeStewardPlannerSpecReleaseRuns(ctx context.Context, r *Runner, _ FlowSp
 	// If direct Hatchet API credentials are configured, trigger and verify all
 	// three steward workflows directly (release-steward with dry_run=true).
 	if r.cfg.HatchetURL != "" && r.cfg.HatchetTenant != "" && r.hatchetToken != "" {
+		deployEnv := firstNonEmptyStr(r.cfg.DeployEnv, "dev")
 		stewards := []struct {
 			name  string
 			input map[string]any
 		}{
-			{name: "planner-steward", input: map[string]any{"trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
-			{name: "spec-steward", input: map[string]any{"trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
-			{name: "release-steward", input: map[string]any{"trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "planner-steward", input: map[string]any{"deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "spec-steward", input: map[string]any{"deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "release-steward", input: map[string]any{"deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
 		}
 		runIDs := map[string]string{}
 		for _, sw := range stewards {
@@ -158,6 +159,7 @@ func (r *Runner) triggerHatchetWorkflow(ctx context.Context, workflowName string
 		"workflowName": workflowName,
 		"input":        input,
 		"additionalMetadata": map[string]string{
+			"deploy_env": firstNonEmptyStr(r.cfg.DeployEnv, "dev"),
 			"e2e_run_id": r.runID,
 		},
 	})

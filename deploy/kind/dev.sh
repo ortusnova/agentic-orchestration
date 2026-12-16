@@ -969,21 +969,23 @@ cmd_e2e() {
     build_ao_cli
   fi
 
-  local workdir pf_pid=""
-  workdir="$(mktemp -d)"
-  chmod 700 "$workdir"
+  _E2E_WORKDIR="$(mktemp -d)"
+  _E2E_PF_PID=""
+  chmod 700 "$_E2E_WORKDIR"
   cleanup_e2e() {
-    if [[ -n "${pf_pid:-}" ]]; then
-      kill "$pf_pid" >/dev/null 2>&1 || true
+    if [[ -n "${_E2E_PF_PID:-}" ]]; then
+      kill "$_E2E_PF_PID" >/dev/null 2>&1 || true
     fi
-    rm -rf "$workdir"
+    if [[ -n "${_E2E_WORKDIR:-}" ]]; then
+      rm -rf "$_E2E_WORKDIR"
+    fi
   }
   trap cleanup_e2e EXIT
 
-  read_secret_key ao-dev ao-dev-secrets control-token > "$workdir/control-token"
-  read_secret_key ao-dev ao-dev-secrets event-intake-token > "$workdir/event-intake-token"
-  read_secret_key ao-dev hatchet-client-secret hatchet-api-token > "$workdir/hatchet-api-token"
-  chmod 600 "$workdir/control-token" "$workdir/event-intake-token" "$workdir/hatchet-api-token"
+  read_secret_key ao-dev ao-dev-secrets control-token > "$_E2E_WORKDIR/control-token"
+  read_secret_key ao-dev ao-dev-secrets event-intake-token > "$_E2E_WORKDIR/event-intake-token"
+  read_secret_key ao-dev hatchet-client-secret hatchet-api-token > "$_E2E_WORKDIR/hatchet-api-token"
+  chmod 600 "$_E2E_WORKDIR/control-token" "$_E2E_WORKDIR/event-intake-token" "$_E2E_WORKDIR/hatchet-api-token"
 
   local hatchet_tenant hatchet_url="http://hatchet.localhost:8088"
   hatchet_tenant="$(read_secret_key ao-dev hatchet-client-secret hatchet-tenant-id)"
@@ -992,7 +994,7 @@ cmd_e2e() {
   ui_ready="$(kube -n ao-dev get deployment hatchet-frontend -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
   if [[ -z "$ui_ready" || "$ui_ready" == "0" ]]; then
     kube -n ao-dev port-forward svc/hatchet-api 18080:8080 >/dev/null 2>&1 &
-    pf_pid="$!"
+    _E2E_PF_PID="$!"
     hatchet_url="http://127.0.0.1:18080"
     local _
     for _ in $(seq 1 20); do
@@ -1015,9 +1017,9 @@ cmd_e2e() {
     --org-context-url http://org-context.localhost:8092 \
     --hatchet-url "$hatchet_url" \
     --hatchet-tenant "$hatchet_tenant" \
-    --hatchet-token-file "$workdir/hatchet-api-token" \
-    --control-token-file "$workdir/control-token" \
-    --event-intake-token-file "$workdir/event-intake-token" \
+    --hatchet-token-file "$_E2E_WORKDIR/hatchet-api-token" \
+    --control-token-file "$_E2E_WORKDIR/control-token" \
+    --event-intake-token-file "$_E2E_WORKDIR/event-intake-token" \
     --enforce-ratchet \
     "$@"
 }

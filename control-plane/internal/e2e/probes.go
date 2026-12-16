@@ -69,6 +69,7 @@ type ProbeFunc func(ctx context.Context, r *Runner, flow FlowSpec) (ProbeResult,
 // Config configures the portable AO E2E runner.
 type Config struct {
 	Env                 string
+	DeployEnv           string
 	FlowsPath           string
 	Overlays            []string
 	AuthMode            string // "oidc" or "bearer"
@@ -152,6 +153,9 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 func NewRunner(cfg Config) (*Runner, error) {
 	if strings.TrimSpace(cfg.Env) == "" {
 		cfg.Env = "local"
+	}
+	if strings.TrimSpace(cfg.DeployEnv) == "" {
+		cfg.DeployEnv = firstNonEmptyStr(os.Getenv("AO_E2E_DEPLOY_ENV"), "dev")
 	}
 	if strings.TrimSpace(cfg.ControlURL) == "" {
 		cfg.ControlURL = DefaultControlURL
