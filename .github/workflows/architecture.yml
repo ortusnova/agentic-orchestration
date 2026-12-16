@@ -24,8 +24,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
 
 env:
-  AEL_VERSION: ortusnova-v0.3.0-rc.2.1
-  AEL_SHA256_LINUX_AMD64: 0a90e78e284d57091f59746550b3a8fd7ad47cf29f729f9fd766de5b4c4b9931
+  AEL_VERSION: ortusnova-v0.3.0.1
+  AEL_SHA256_LINUX_AMD64: 1695f7b86b8e57f71f1cd5b7f7f1f1d3402179817869eb389c0d52460bcbfe86
 
 jobs:
   ael:
