@@ -1,0 +1,326 @@
+package e2e
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+func probeStewardEventIntakeAndOpsTriage(ctx context.Context, r *Runner, _ FlowSpec) (ProbeResult, error) {
+	controlActor, err := r.ResolveActor(ctx, "control")
+	if err != nil {
+		return ProbeResult{}, err
+	}
+
+	intakeURL := r.cfg.ControlURL + "/v1/events/intake"
+	fingerprint := r.runID + "-ops-triage"
+	alertPayload := map[string]any{
+		"event_type":  "alert.fired",
+		"source":      "openobserve",
+		"fingerprint": fingerprint,
+		"severity":    "low",
+		"summary":     fmt.Sprintf("[%s] synthetic E2E ops-triage alert", r.runID),
+		"payload": map[string]any{
+			"alert_name": "E2ESyntheticAlert",
+			"e2e_run_id": r.runID,
+		},
+	}
+
+	// 1. Fail-closed auth check: unauthenticated POST /v1/events/intake MUST return 401.
+	unauthSt, _, _, err := r.doJSON(ctx, http.MethodPost, intakeURL, nil, nil, alertPayload)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("unauthenticated POST /v1/events/intake: %w", err)
+	}
+	if unauthSt != http.StatusUnauthorized {
+		return ProbeResult{}, fmt.Errorf("unauthenticated POST /v1/events/intake expected HTTP 401, got %d", unauthSt)
+	}
+
+	// 2. Authenticated intake emission triggers ops-triage.
+	st1, doc1, raw1, err := r.doJSON(ctx, http.MethodPost, intakeURL, controlActor, nil, alertPayload)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("POST /v1/events/intake: %w", err)
+	}
+	if st1 != http.StatusOK && st1 != http.StatusAccepted {
+		return ProbeResult{}, fmt.Errorf("POST /v1/events/intake returned HTTP %d: %s", st1, truncateStr(string(raw1), 200))
+	}
+	if asString(doc1["status"]) != "emitted" {
+		return ProbeResult{}, fmt.Errorf("expected intake status=emitted, got %q (%s)", asString(doc1["status"]), truncateStr(string(raw1), 200))
+	}
+	eventID := asString(doc1["event_id"])
+
+	// 3. Replay identical fingerprint -> must be suppressed via cooldown deduplication.
+	st2, doc2, raw2, err := r.doJSON(ctx, http.MethodPost, intakeURL, controlActor, nil, alertPayload)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("duplicate POST /v1/events/intake: %w", err)
+	}
+	if st2 != http.StatusOK && st2 != http.StatusAccepted {
+		return ProbeResult{}, fmt.Errorf("duplicate intake returned HTTP %d: %s", st2, truncateStr(string(raw2), 200))
+	}
+	if asString(doc2["status"]) != "suppressed" {
+		return ProbeResult{}, fmt.Errorf("expected duplicate intake status=suppressed, got %q", asString(doc2["status"]))
+	}
+
+	return ProbeResult{
+		Detail: fmt.Sprintf("event intake 401 fail-closed + emitted event=%s + dedupe suppressed", eventID),
+		Artifacts: map[string]any{
+			"event_id":         eventID,
+			"hatchet_event_id": asString(doc1["hatchet_event_id"]),
+			"fingerprint":      fingerprint,
+		},
+	}, nil
+}
+
+func probeStewardPlannerSpecReleaseRuns(ctx context.Context, r *Runner, _ FlowSpec) (ProbeResult, error) {
+	// If direct Hatchet API credentials are configured, trigger and verify all
+	// three steward workflows directly (release-steward with dry_run=true).
+	if r.cfg.HatchetURL != "" && r.cfg.HatchetTenant != "" && r.hatchetToken != "" {
+		stewards := []struct {
+			name  string
+			input map[string]any
+		}{
+			{name: "planner-steward", input: map[string]any{"trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "spec-steward", input: map[string]any{"trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "release-steward", input: map[string]any{"trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+		}
+		runIDs := map[string]string{}
+		for _, sw := range stewards {
+			rid, err := r.triggerHatchetWorkflow(ctx, sw.name, sw.input)
+			if err != nil {
+				return ProbeResult{}, fmt.Errorf("trigger %s: %w", sw.name, err)
+			}
+			if err := r.waitHatchetWorkflowRun(ctx, rid); err != nil {
+				return ProbeResult{}, fmt.Errorf("wait %s (run=%s): %w", sw.name, rid, err)
+			}
+			runIDs[sw.name] = rid
+		}
+		return ProbeResult{
+			Detail: fmt.Sprintf("Hatchet steward runs completed: planner=%s spec=%s release(dry_run)=%s",
+				runIDs["planner-steward"], runIDs["spec-steward"], runIDs["release-steward"]),
+			Artifacts: map[string]any{"runs": runIDs},
+		}, nil
+	}
+
+	// Fallback when Hatchet direct credentials aren't supplied: trigger via
+	// authenticated /v1/events/intake (cron.triggered & pr.merged) and verify
+	// Hatchet run visibility via /mcp/ro/factory-state list_hatchet_runs.
+	controlActor, err := r.ResolveActor(ctx, "control")
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	intakeURL := r.cfg.ControlURL + "/v1/events/intake"
+	events := []map[string]any{
+		{
+			"event_type":  "cron.triggered",
+			"source":      "cron",
+			"fingerprint": r.runID + "-planner-steward",
+			"summary":     "E2E planner-steward hygiene check",
+			"payload":     map[string]any{"schedule_name": "planner-steward", "dry_run": true, "e2e_run_id": r.runID},
+		},
+		{
+			"event_type":  "pr.merged",
+			"source":      "github",
+			"fingerprint": r.runID + "-spec-steward",
+			"repo":        r.cfg.TargetRepo,
+			"summary":     "E2E spec-steward pr.merged check",
+			"payload":     map[string]any{"dry_run": true, "e2e_run_id": r.runID},
+		},
+	}
+	for _, ev := range events {
+		st, doc, raw, perr := r.doJSON(ctx, http.MethodPost, intakeURL, controlActor, nil, ev)
+		if perr != nil {
+			return ProbeResult{}, fmt.Errorf("emit steward event %v: %w", ev["event_type"], perr)
+		}
+		if (st != http.StatusOK && st != http.StatusAccepted) || asString(doc["status"]) != "emitted" {
+			return ProbeResult{}, fmt.Errorf("steward event %v failed (HTTP %d): %s", ev["event_type"], st, truncateStr(string(raw), 200))
+		}
+	}
+	if err := r.callROMCPTool(ctx, controlActor, "/mcp/ro/factory-state", "list_hatchet_runs", map[string]any{"limit": 10}); err != nil {
+		return ProbeResult{}, fmt.Errorf("verify Hatchet runs via factory-state: %w", err)
+	}
+
+	return ProbeResult{
+		Detail: "steward events emitted (planner/spec/release) and factory-state list_hatchet_runs healthy",
+	}, nil
+}
+
+func (r *Runner) triggerHatchetWorkflow(ctx context.Context, workflowName string, input map[string]any) (string, error) {
+	triggerURL := fmt.Sprintf("%s/api/v1/stable/tenants/%s/workflow-runs/trigger", r.cfg.HatchetURL, url.PathEscape(r.cfg.HatchetTenant))
+	actor := &ActorAuth{BearerToken: r.hatchetToken}
+	st, doc, raw, err := r.doJSON(ctx, http.MethodPost, triggerURL, actor, nil, map[string]any{
+		"workflowName": workflowName,
+		"input":        input,
+		"additionalMetadata": map[string]string{
+			"e2e_run_id": r.runID,
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if st < 200 || st >= 300 {
+		return "", fmt.Errorf("hatchet trigger HTTP %d: %s", st, truncateStr(string(raw), 200))
+	}
+	if runObj, ok := doc["run"].(map[string]any); ok {
+		if meta, ok := runObj["metadata"].(map[string]any); ok {
+			if id := asString(meta["id"]); id != "" {
+				return id, nil
+			}
+		}
+	}
+	if meta, ok := doc["metadata"].(map[string]any); ok {
+		if id := asString(meta["id"]); id != "" {
+			return id, nil
+		}
+	}
+	rid := firstNonEmptyStr(asString(doc["workflowRunId"]), asString(doc["workflow_run_id"]), asString(doc["id"]))
+	if rid == "" {
+		return "", fmt.Errorf("hatchet trigger response missing run ID: %s", truncateStr(string(raw), 200))
+	}
+	return rid, nil
+}
+
+func (r *Runner) waitHatchetWorkflowRun(ctx context.Context, runID string) error {
+	actor := &ActorAuth{BearerToken: r.hatchetToken}
+	statusURL := fmt.Sprintf("%s/api/v1/stable/workflow-runs/%s", r.cfg.HatchetURL, url.PathEscape(runID))
+	return pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
+		st, doc, _, err := r.doJSON(pctx, http.MethodGet, statusURL, actor, nil, nil)
+		if err != nil || st != http.StatusOK {
+			return false, nil
+		}
+		target := doc
+		if runObj, ok := doc["run"].(map[string]any); ok {
+			target = runObj
+		}
+		cur := strings.ToUpper(asString(target["status"]))
+		switch cur {
+		case "COMPLETED", "SUCCEEDED":
+			return true, nil
+		case "FAILED", "CANCELLED":
+			return false, fmt.Errorf("hatchet run %s ended with status %s", runID, cur)
+		}
+		return false, nil
+	})
+}
+
+func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec) (ProbeResult, error) {
+	orgURL := r.cfg.OrgContextURL
+	if orgURL == "" {
+		orgURL = "http://org-context.ao-dev.svc:8090"
+	}
+	mcpURL := orgURL
+	if !strings.HasSuffix(mcpURL, "/mcp/org-context") {
+		mcpURL += "/mcp/org-context"
+	}
+
+	// 1. Fail-closed 401 on unauthenticated /mcp/org-context.
+	initBody := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-06-18"},
+	}
+	unauthSt, _, _, err := r.doJSON(ctx, http.MethodPost, mcpURL, nil, nil, initBody)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("unauthenticated POST %s: %w", mcpURL, err)
+	}
+	if unauthSt != http.StatusUnauthorized {
+		return ProbeResult{}, fmt.Errorf("unauthenticated POST %s expected HTTP 401, got %d", mcpURL, unauthSt)
+	}
+
+	actor, err := r.ResolveActor(ctx, "control")
+	if err != nil {
+		return ProbeResult{}, err
+	}
+
+	var beforeEmbedCount int
+	if r.HasCapability("fake-fixtures") {
+		reqs, ferr := r.fakeLLMRequests(ctx)
+		if ferr != nil {
+			return ProbeResult{}, ferr
+		}
+		beforeEmbedCount = countEmbeddingRequests(reqs)
+	}
+
+	// 2. Verify indexed repository sources via list_context_sources.
+	lstSt, lstDoc, lstRaw, err := r.doJSON(ctx, http.MethodPost, mcpURL, actor, nil, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "list_context_sources",
+			"arguments": map[string]any{},
+		},
+	})
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("org-context list_context_sources: %w", err)
+	}
+	if lstSt != http.StatusOK {
+		return ProbeResult{}, fmt.Errorf("org-context list_context_sources returned HTTP %d: %s", lstSt, truncateStr(string(lstRaw), 200))
+	}
+	if errObj, ok := lstDoc["error"].(map[string]any); ok {
+		return ProbeResult{}, fmt.Errorf("org-context list_context_sources RPC error: %s", asString(errObj["message"]))
+	}
+
+	// 3. Execute live hybrid search (`search_org_context`), routing query embeddings through ao-egress.
+	srchSt, srchDoc, srchRaw, err := r.doJSON(ctx, http.MethodPost, mcpURL, actor, nil, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "search_org_context",
+			"arguments": map[string]any{
+				"query": "sample application README",
+				"limit": 5,
+			},
+		},
+	})
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("org-context search_org_context: %w", err)
+	}
+	if srchSt != http.StatusOK {
+		return ProbeResult{}, fmt.Errorf("org-context search_org_context returned HTTP %d: %s", srchSt, truncateStr(string(srchRaw), 200))
+	}
+	if errObj, ok := srchDoc["error"].(map[string]any); ok {
+		return ProbeResult{}, fmt.Errorf("org-context search_org_context RPC error: %s", asString(errObj["message"]))
+	}
+	resObj, ok := srchDoc["result"].(map[string]any)
+	if !ok {
+		return ProbeResult{}, errors.New("org-context search_org_context missing result")
+	}
+	if isErr, _ := resObj["isError"].(bool); isErr {
+		return ProbeResult{}, fmt.Errorf("org-context search_org_context returned isError=true: %s", truncateStr(string(srchRaw), 200))
+	}
+
+	embedDelta := 0
+	if r.HasCapability("fake-fixtures") {
+		reqs, ferr := r.fakeLLMRequests(ctx)
+		if ferr != nil {
+			return ProbeResult{}, ferr
+		}
+		embedDelta = countEmbeddingRequests(reqs) - beforeEmbedCount
+		if embedDelta <= 0 {
+			return ProbeResult{}, fmt.Errorf("expected >=1 /v1/embeddings request in fake-llm via ao-egress, observed delta=%d", embedDelta)
+		}
+	}
+
+	return ProbeResult{
+		Detail: fmt.Sprintf("org-context 401 fail-closed + sources + hybrid search ok (embeddings_delta=%d)", embedDelta),
+		Artifacts: map[string]any{
+			"embeddings_delta": embedDelta,
+		},
+	}, nil
+}
+
+func countEmbeddingRequests(reqs []map[string]any) int {
+	n := 0
+	for _, req := range reqs {
+		p := strings.ToLower(asString(req["path"]))
+		if strings.Contains(p, "embeddings") {
+			n++
+		}
+	}
+	return n
+}

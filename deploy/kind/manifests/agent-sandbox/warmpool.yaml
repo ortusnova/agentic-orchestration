@@ -1,0 +1,18 @@
+# Pre-warmed local sandbox pool (default 1 replica; patchable via WARM_POOL_REPLICAS).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: ao-sandbox-warm
+  namespace: agent-sandboxes
+  labels:
+    app.kubernetes.io/component: warm-pool
+    app.kubernetes.io/instance: agent-sandbox
+    app.kubernetes.io/name: ao-sandbox-warm
+    app.kubernetes.io/part-of: agent-sandbox
+spec:
+  replicas: 1
+  readinessGracePeriodSeconds: 120
+  updateStrategy:
+    type: Recreate
+  sandboxTemplateRef:
+    name: ao-sandbox-dev

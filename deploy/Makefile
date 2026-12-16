@@ -22,7 +22,7 @@ check-environments: ## Check every environments/<env>.yml against the schema, an
 lint: ## Lint the Go packages and shellcheck the kit's scripts
 	cd envfile && golangci-lint run ./...
 	cd workflow && golangci-lint run ./...
-	shellcheck -x *.sh ci/*.sh
+	shellcheck -x *.sh ci/*.sh kind/*.sh
 
 check-latest: ## Fail when a module envfile requires, or nono, is behind its latest stable release (network)
 	@cd envfile && out=$$(go list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' $$(go mod edit -json | jq -r '.Require[].Path') | grep . || true); \

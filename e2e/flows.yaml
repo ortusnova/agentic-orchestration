@@ -1,0 +1,286 @@
+# Canonical deployment-agnostic E2E flow coverage registry for agentic-orchestration.
+#
+# Downstream deployments extend this base registry via repeatable `--overlay <file>`
+# YAML files without adding deployment-specific names or assumptions here.
+#
+# Non-gaming coverage rules:
+# - Profile expected capabilities are resolved STATICALLY from `profiles.<env>.capabilities`.
+#   A crashed or misconfigured expected service never shrinks the denominator; it fails.
+# - Flows with `tier: structural_only` or `tier: uncovered` count in the denominator
+#   and ALWAYS contribute 0 to the covered numerator.
+# - Only `tier: behavioral_e2e` flows whose bound `probe` executes and returns PASS
+#   in a live run count as covered.
+schema_version: 1
+
+profiles:
+  default:
+    description: Standard full-platform profile for agentic-orchestration deployments.
+    capabilities:
+      - oidc
+      - k8s-sandbox
+      - fault-injection
+      - org-context
+      - fake-fixtures
+  local:
+    description: Local kind split-role dev stack with Dex OIDC SSO and offline fixtures.
+    capabilities:
+      - oidc
+      - k8s-sandbox
+      - fault-injection
+      - org-context
+      - fake-fixtures
+
+ratchet:
+  default: 80.0
+  local: 85.0
+
+flows:
+  - id: flow.auth.dex_pkce_spa_and_rbac
+    title: OIDC PKCE browser login, CSRF/Origin enforcement, Svelte SPA load, and RBAC approval audit
+    description: >-
+      Drives browser OIDC Authorization Code + PKCE login, verifies HttpOnly session
+      cookie issuance, CSRF/Origin rejection on cookie mutations, embedded Svelte SPA
+      HTML/asset serving, and RBAC enforcement where operator is denied 403 on story
+      approval while approver succeeds and writes an approval_audit record.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.auth.dex_pkce_spa_and_rbac
+    requires:
+      - oidc
+    covers:
+      roles:
+        - control
+      surfaces:
+        - svelte-ui
+        - oidc-pkce
+        - rbac
+
+  - id: flow.auth.cli_device_login
+    title: Operator CLI RFC 8628 OIDC Device Flow login
+    description: >-
+      Runs `ao login --flow device` against the configured OIDC issuer, approves the
+      device authorization interactively, verifies JWKS-backed ID token validation and
+      0600 credentials persistence, and authenticates against GET /api/me.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.auth.cli_device_login
+    requires:
+      - oidc
+    covers:
+      roles:
+        - control
+      surfaces:
+        - ao-cli
+        - oidc-device-flow
+
+  - id: flow.workstream.goal_approve_engineering_pr
+    title: Goal and story approval to autonomous engineering PR lifecycle
+    description: >-
+      Creates a goal and story via operator entrypoints, approves the story with RBAC,
+      auto-dispatches the Hatchet engineering workflow into a readOnlyRootFilesystem
+      k8s-sandbox with writable /workspace and acp-broker, streams LLM tool calls
+      through ao-egress and nono, runs verify_gate, opens a PR in the Git forge, and
+      reconciles delivery state via forge_sync.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.workstream.goal_approve_engineering_pr
+    requires:
+      - k8s-sandbox
+      - fake-fixtures
+    covers:
+      roles:
+        - control
+        - egress
+        - acp
+      workflows:
+        - engineering
+      acp_drivers:
+        - pi-http
+      workclasses:
+        - autonomous-feature
+      surfaces:
+        - ao-cli
+        - git-pr
+
+  - id: flow.workstream.research_spike_hydration
+    title: Research-spike workstream sandbox hydration and transcript output
+    description: >-
+      Dispatches a research-spike workstream into a k8s-sandbox, asserts non-empty
+      hydrated /workspace inspection and transcript output without opening a PR.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.workstream.research_spike_hydration
+    requires:
+      - k8s-sandbox
+    covers:
+      roles:
+        - control
+        - egress
+        - acp
+      workflows:
+        - research
+      workclasses:
+        - research-spike
+      surfaces:
+        - k8s-sandbox
+
+  - id: flow.interactive.acp_session_and_proxy
+    title: Interactive coding session via WS /api/v1/acp and ao acp-proxy with live metering proof
+    description: >-
+      Creates an interactive session, enforces cross-origin WebSocket rejection,
+      executes a streamed prompt and workspace tool turn through `ao acp-proxy`,
+      asserts non-zero fake-llm receipt (when fake-fixtures is active) and positive
+      `ao usage` delta proving zero echo-stub fallback, then checkpoints, stops,
+      and deletes the session.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.interactive.acp_session_and_proxy
+    requires:
+      - k8s-sandbox
+    covers:
+      roles:
+        - control
+        - egress
+        - acp
+      workflows:
+        - interactive
+      acp_drivers:
+        - pi-http
+      surfaces:
+        - acp-ws
+        - acp-proxy
+        - ao-usage
+
+  - id: flow.egress.provider_failover_429
+    title: Deterministic 429/auth provider failover across ao-egress and ao-acp
+    description: >-
+      Triggers deterministic upstream 429/401 fault injection through ao-egress and
+      ao-acp circuit-breaker failover, verifying successful fallback delivery without
+      losing session workspace state.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.egress.provider_failover_429
+    requires:
+      - fault-injection
+    covers:
+      roles:
+        - egress
+        - acp
+      acp_drivers:
+        - pi-http
+      surfaces:
+        - egress-nono
+        - circuit-breaker
+
+  - id: flow.mcp.stdio_dispatch_and_readonly_security
+    title: Stdio MCP task dispatch and fail-closed read-only MCP security
+    description: >-
+      Drives `ao mcp-serve --transport stdio` against /mcp/remote to dispatch and
+      query a remote task, asserts fail-closed HTTP 401 on unauthenticated /mcp/ro/*
+      requests, and verifies live factory-state and cluster-ro MCP tool calls.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.mcp.stdio_dispatch_and_readonly_security
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - mcp-stdio
+        - romcp
+
+  - id: flow.hitl.escalation_sse_and_budget_override
+    title: HITL escalation inbox/SSE resolution and approver budget override
+    description: >-
+      Raises a run-scoped session escalation, verifies visibility in `ao inbox`,
+      streams session events over SSE via `ao attach`, resolves the gate via
+      `ao approve`, and applies an approver egress budget override.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.hitl.escalation_sse_and_budget_override
+    requires: []
+    covers:
+      roles:
+        - control
+        - egress
+      surfaces:
+        - hitl-inbox
+        - sse-attach
+        - budget-override
+
+  - id: flow.steward.event_intake_and_ops_triage
+    title: Authenticated event intake deduplication and ops-triage steward dispatch
+    description: >-
+      Asserts fail-closed 401 on unauthenticated /v1/events/intake, emits a unique
+      synthetic alert event triggering ops-triage, and verifies cooldown deduplication
+      on replay.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.steward.event_intake_and_ops_triage
+    requires: []
+    covers:
+      roles:
+        - control
+      workflows:
+        - ops-triage
+        - ops-repair
+      workclasses:
+        - ops-triage
+        - ops-repair
+      surfaces:
+        - events-intake
+
+  - id: flow.steward.planner_spec_release_runs
+    title: Active planner-steward, spec-steward, and dry-run release-steward Hatchet runs
+    description: >-
+      Triggers and verifies Hatchet workflow execution for planner-steward,
+      spec-steward, and release-steward (dry_run mode).
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.steward.planner_spec_release_runs
+    requires: []
+    covers:
+      workflows:
+        - planner-steward
+        - spec-steward
+        - release-steward
+      workclasses:
+        - planner-steward
+        - spec-steward
+        - release-steward
+      surfaces:
+        - hatchet-stewards
+
+  - id: flow.context.org_context_embeddings
+    title: Live org-context repository indexing and hybrid search via ao-egress embeddings
+    description: >-
+      Verifies fail-closed authentication on /mcp/org-context, checks indexed
+      repository sources, executes hybrid search, and verifies live /v1/llm/embeddings
+      routing through ao-egress.
+    priority: P2
+    tier: behavioral_e2e
+    probe: probe.context.org_context_embeddings
+    requires:
+      - org-context
+    covers:
+      roles:
+        - egress
+      surfaces:
+        - org-context-mcp
+
+  - id: flow.workclass.governed_boundary_and_upstream
+    title: Two-stage arch-boundary, arch-proposal, and upstream-contribution governance flows
+    description: >-
+      Tracked behavioral gap for governed architecture boundary proposals and
+      upstream contribution workflows; honestly scored at 0% until a live end-to-end
+      behavioral probe is implemented.
+    priority: P2
+    tier: uncovered
+    requires: []
+    covers:
+      workclasses:
+        - arch-boundary
+        - arch-proposal
+        - upstream-contribution
+      surfaces:
+        - boundary-proposals

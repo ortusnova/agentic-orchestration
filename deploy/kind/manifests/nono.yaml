@@ -1,0 +1,184 @@
+# Unmodified upstream nono credential-injecting HTTP/CONNECT proxy (v0.83.0)
+# chained behind ao-egress. Mounts both the disposable dev CA keypair (for TLS
+# interception) and the combined system+dev CA bundle at /etc/ssl/certs/ca-certificates.crt
+# + SSL_CERT_FILE so rustls-native-certs trusts local HTTPS fixtures as well as
+# public HTTPS providers configured via optional deploy/kind/.env.local.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nono-config
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: nono
+    app.kubernetes.io/part-of: agentic-orchestration
+data:
+  egress-profile.json: |
+    {
+      "meta": {
+        "name": "ao-dev-egress",
+        "description": "Local kind dev egress profile for unmodified nono behind ao-egress: allows credentialed LLM upstreams (defaulting to local HTTPS fake-llm)."
+      },
+      "network": {
+        "allow_domain": [
+          "fake-llm.ao-dev.svc",
+          "fake-llm.ao-dev.svc.cluster.local",
+          "fake-llm"
+        ],
+        "credentials": [
+          "fake_llm"
+        ],
+        "custom_credentials": {
+          "fake_llm": {
+            "upstream": "https://fake-llm.ao-dev.svc:8443",
+            "credential_key": "env://CP_EGRESS_FAKE_LLM",
+            "inject_header": "Authorization",
+            "credential_format": "Bearer {}"
+          }
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nono
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: nono
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nono
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nono
+        app.kubernetes.io/part-of: agentic-orchestration
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nono
+          image: ghcr.io/nolabs-ai/nono:0.83.0@sha256:e5d5b91dc7a7ade7d413b72cb3d93d69d8a2f0d19610d339895343b3663b510d
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+          args:
+            - >-
+              exec /usr/bin/nono proxy -v --listen 0.0.0.0 --port 7690
+              --profile /etc/nono/egress-profile.json
+              --proxy-ca-cert /run/secrets/dev-ca/ca.crt
+              --proxy-ca-key /run/secrets/dev-ca/ca.key
+          envFrom:
+            - secretRef:
+                name: nono-provider-env
+                optional: true
+          env:
+            - name: NONO_NO_UPDATE_CHECK
+              value: "1"
+            - name: HOME
+              value: /tmp/nono
+            - name: TMPDIR
+              value: /tmp
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-certificates.crt
+            - name: NONO_PROXY_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: nono-pass
+            - name: CP_EGRESS_FAKE_LLM
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: fake-llm-api-key
+          ports:
+            - name: proxy
+              containerPort: 7690
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: proxy
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nono/egress-profile.json
+              subPath: egress-profile.json
+              readOnly: true
+            - name: dev-ca
+              mountPath: /run/secrets/dev-ca
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-bundle.crt
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: nono-config
+        - name: dev-ca
+          secret:
+            secretName: dev-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: ca.key
+                path: ca.key
+        - name: ca-bundle
+          configMap:
+            name: dev-ca-bundle
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nono
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: nono
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: nono
+  ports:
+    - name: proxy
+      port: 7690
+      targetPort: proxy
+      protocol: TCP
