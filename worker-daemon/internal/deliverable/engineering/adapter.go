@@ -161,6 +161,11 @@ type GateEvidence struct {
 	VerificationOutput string
 	ChangedFiles       []workclass.DiffEntry
 	DiffPatch          string
+	// Generic boundary-review evidence populated from structured Check Run or
+	// sandbox verification outputs (tool-agnostic across any boundary linter).
+	BoundaryDiffSummary  string
+	BreakingChange       bool
+	TouchedProposalPaths []string
 }
 
 // GateEvaluator inspects CI, criteria review, and click-proof verdicts.
@@ -660,6 +665,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 		}, esc
 	}
 	evidence["protected_paths_clean"] = "true"
+	attachBoundaryProposalEvidence(evidence, wc, diff.Files, ev)
 
 	// 2. Enforce WorkClass verification_bar requirements.
 	if (wc.VerificationBar.RequireCI || spec.RequireCI) && ev.CIStatus != "passed" {
@@ -1081,6 +1087,7 @@ func (a *Adapter) shipDeliverableWorkClass(ctx context.Context, spec StorySpec, 
 		}
 	}
 	res.Metadata["protected_paths_clean"] = "true"
+	attachBoundaryProposalMetadata(res.Metadata, wc, diff.Files)
 
 	verificationPassed := verifyShipProofEvidence(spec, wc, headSHA, gate.Evidence)
 
@@ -1313,10 +1320,45 @@ func copyProofEvidence(dst, src map[string]string) {
 		"adversarial_review_blocking_count",
 		"verification_bar_passed",
 		"proof_bundle",
+		"proposal_pr_only",
+		"touched_proposal_paths",
+		"boundary_diff_summary",
+		"breaking_change",
 	} {
 		if v, ok := src[k]; ok && v != "" {
 			dst[k] = v
 		}
+	}
+}
+
+func attachBoundaryProposalEvidence(dst map[string]string, wc workclass.WorkClass, files []workclass.DiffEntry, ev GateEvidence) {
+	isProposal := wc.ID == workclass.PresetArchProposal || len(wc.Scope.ProposalPaths) > 0
+	touched := workclass.MatchProposalPaths(wc, files)
+	if len(touched) == 0 && len(ev.TouchedProposalPaths) > 0 {
+		touched = ev.TouchedProposalPaths
+	}
+	if isProposal {
+		dst["proposal_pr_only"] = "true"
+	}
+	if len(touched) > 0 {
+		dst["touched_proposal_paths"] = marshalCompactJSON(touched)
+	}
+	if summary := strings.TrimSpace(ev.BoundaryDiffSummary); summary != "" {
+		dst["boundary_diff_summary"] = summary
+	}
+	if isProposal || len(touched) > 0 || strings.TrimSpace(ev.BoundaryDiffSummary) != "" || ev.BreakingChange {
+		dst["breaking_change"] = strconv.FormatBool(ev.BreakingChange)
+	}
+}
+
+func attachBoundaryProposalMetadata(dst map[string]string, wc workclass.WorkClass, files []workclass.DiffEntry) {
+	isProposal := wc.ID == workclass.PresetArchProposal || len(wc.Scope.ProposalPaths) > 0
+	if isProposal {
+		dst["proposal_pr_only"] = "true"
+		dst["merged"] = "false"
+	}
+	if touched := workclass.MatchProposalPaths(wc, files); len(touched) > 0 {
+		dst["touched_proposal_paths"] = marshalCompactJSON(touched)
 	}
 }
 

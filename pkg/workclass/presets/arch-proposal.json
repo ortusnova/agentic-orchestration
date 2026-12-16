@@ -1,0 +1,43 @@
+{
+  "id": "arch-proposal",
+  "description": "Generic Stage 1 boundary-proposal changes targeting overlay-configured proposal_paths; opens a human-reviewed PR and never auto-merges.",
+  "deliverable_adapter": "engineering",
+  "triggers": [
+    "human_signed",
+    "manual"
+  ],
+  "lifecycle": [
+    "prepare_workspace",
+    "execute_session",
+    "verify_gate",
+    "ship_deliverable"
+  ],
+  "gates": {
+    "pre_execute": "signed_approval",
+    "ship": "pr_review"
+  },
+  "verification_bar": {
+    "require_tests": true,
+    "require_lint": true,
+    "require_ci": false,
+    "require_criteria_review": true
+  },
+  "scope": {
+    "repos": [],
+    "proposal_paths": [],
+    "protected_paths": []
+  },
+  "budget": {
+    "max_usd": 15.0,
+    "max_wall_clock": "1h",
+    "max_retries": 2,
+    "max_open_prs": 2,
+    "max_spawn_depth": 1,
+    "concurrency": 1
+  },
+  "escalation": {
+    "on_failure": "human_review",
+    "on_budget_exceed": "halt",
+    "on_policy_denial": "halt"
+  }
+}

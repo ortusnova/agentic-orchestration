@@ -109,9 +109,10 @@ func TestParseOverlayValidMergeAndCustomWorkClass(t *testing.T) {
 		t.Fatalf("PlanningStore() = %+v", ps)
 	}
 
-	// All 9 embedded presets + 1 custom operator WorkClass = 10.
-	if got := len(cat.IDs()); got != 10 {
-		t.Fatalf("len(IDs()) = %d, want 10 (%v)", got, cat.IDs())
+	// All embedded presets + 1 custom operator WorkClass.
+	wantCount := len(BuiltinPresetIDs()) + 1
+	if got := len(cat.IDs()); got != wantCount {
+		t.Fatalf("len(IDs()) = %d, want %d (%v)", got, wantCount, cat.IDs())
 	}
 
 	// Check tuned autonomous-feature fields and preserved defaults.
