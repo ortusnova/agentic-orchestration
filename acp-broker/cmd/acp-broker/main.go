@@ -37,6 +37,8 @@ func run(args []string) int {
 			return runSend(args[1:])
 		case "ls":
 			return runList(args[1:])
+		case "sandbox-agent":
+			return runSandboxAgent(args[1:])
 		}
 	}
 	return runBroker(args)
