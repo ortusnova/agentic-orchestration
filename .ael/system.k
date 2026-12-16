@@ -548,6 +548,7 @@ impl.Bind(ref.component("repo_tooling")) {
     owns = [
         impl.glob("Makefile"),
         impl.glob("deploy/**"),
+        impl.glob("e2e/*.yaml"),
         impl.glob(".github/**"),
     ]
 }
