@@ -632,7 +632,6 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) fu
 			MemMiB:  2048,
 			DiskGiB: 20,
 			Labels:  labels,
-			Share:   space.RootDir,
 			Cgroup:  cg,
 		}
 		m, err := backend.Create(ctx, mspec)
