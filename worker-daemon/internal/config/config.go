@@ -224,6 +224,20 @@ type Hatchet struct {
 	// authenticating ao-control bundle, checkpoint, review, egress, and session
 	// callback requests (defaults to ACPGateway.TokenFile, then TokenFile).
 	ControlTokenFile string `json:"control_token_file,omitempty"`
+
+	// ForgeAPIURL optionally overrides the GitHub-compatible REST API base URL
+	// (default: https://api.github.com). When set to a non-github.com URL (for
+	// example an in-cluster http://fake-git fixture), GitHubSCM dials it
+	// directly without CONNECT tunneling through cp-egress.
+	ForgeAPIURL string `json:"forge_api_url,omitempty"`
+
+	// ForgeGitURL optionally overrides the Git remote base URL used when
+	// pushing story branches (default: https://github.com).
+	ForgeGitURL string `json:"forge_git_url,omitempty"`
+
+	// ForgeTokenFile optionally names an absolute path to a bearer/git token
+	// used when dialing a direct custom ForgeAPIURL/ForgeGitURL.
+	ForgeTokenFile string `json:"forge_token_file,omitempty"`
 }
 
 // HatchetACPGateway configures centralized ACP gateway session execution for
@@ -919,6 +933,8 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		{"hatchet.egress_url", &h.EgressURL},
 		{"hatchet.review_gateway_url", &h.ReviewGatewayURL},
 		{"hatchet.webdav_url", &h.WebDAVURL},
+		{"hatchet.forge_api_url", &h.ForgeAPIURL},
+		{"hatchet.forge_git_url", &h.ForgeGitURL},
 	} {
 		if *u.ptr != "" {
 			norm, err := validateGatewayHTTPURL(u.field, *u.ptr)
@@ -933,6 +949,7 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	}{
 		{"hatchet.workclass_overlay", h.WorkClassOverlay},
 		{"hatchet.control_token_file", h.ControlTokenFile},
+		{"hatchet.forge_token_file", h.ForgeTokenFile},
 	} {
 		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
 			return fieldError(f.name, "must be an absolute path")

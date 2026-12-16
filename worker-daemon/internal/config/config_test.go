@@ -606,3 +606,26 @@ func TestK8sSandboxRuntimeClassConfig(t *testing.T) {
 		t.Fatalf("invalid runtime_class err = %v, want k8s_sandbox.runtime_class error", err)
 	}
 }
+
+func TestHatchetForgeURLConfig(t *testing.T) {
+	doc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token","forge_api_url":"http://fake-git:8091/","forge_git_url":"http://fake-git:8091/","forge_token_file":"/run/worker/forge-token"}}`
+	cfg, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse forge URLs: %v", err)
+	}
+	if cfg.Hatchet.ForgeAPIURL != "http://fake-git:8091" || cfg.Hatchet.ForgeGitURL != "http://fake-git:8091" || cfg.Hatchet.ForgeTokenFile != "/run/worker/forge-token" {
+		t.Fatalf("Hatchet forge fields = %+v", cfg.Hatchet)
+	}
+	for name, patch := range map[string]string{
+		"bad forge_api_url":    `"forge_api_url":"ftp://fake-git"`,
+		"bad forge_git_url":    `"forge_git_url":"http://user:pass@fake-git"`,
+		"rel forge_token_file": `"forge_token_file":"relative/tok"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			badDoc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token",` + patch + `}}`
+			if _, err := Parse([]byte(badDoc)); err == nil {
+				t.Fatalf("%s: expected validation error", name)
+			}
+		})
+	}
+}

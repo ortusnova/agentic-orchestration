@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 )
@@ -681,5 +683,72 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 		if !registeredActions[act] {
 			t.Fatalf("worker advertised action %q, but HatchetRuntime.Run never published a workflow containing it (published=%v)", act, registeredActions)
 		}
+	}
+}
+
+func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
+	baseCfg := config.Config{
+		WorkerID:  "w-forge",
+		DeployEnv: "dev",
+		StateDir:  t.TempDir(),
+		ControlPlane: config.ControlPlane{
+			URL:            "http://ao-control:8793",
+			IdentityHeader: protocol.DefaultIdentityHeader,
+		},
+		Hatchet: &config.Hatchet{
+			URL:       "http://hatchet:7077",
+			TokenFile: filepath.Join(t.TempDir(), "hatchet-tok"),
+			EgressURL: "http://ao-egress:7691",
+		},
+	}
+
+	// Default production config stays egress-routed against api.github.com / github.com.
+	prodSCM, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	if err != nil {
+		t.Fatalf("buildHatchetSCM(default): %v", err)
+	}
+	if !prodSCM.EgressRouted || prodSCM.EgressProxyURL != "http://ao-egress:7691" || prodSCM.AllowAnonymous {
+		t.Fatalf("default SCM = %+v, want EgressRouted=true with proxy and AllowAnonymous=false", prodSCM)
+	}
+
+	// Explicit api.github.com still stays egress-routed.
+	ghCfg := baseCfg
+	hGH := *baseCfg.Hatchet
+	hGH.ForgeAPIURL = "https://api.github.com"
+	hGH.ForgeGitURL = "https://github.com"
+	ghCfg.Hatchet = &hGH
+	ghSCM, err := buildHatchetSCM(ghCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	if err != nil {
+		t.Fatalf("buildHatchetSCM(github.com): %v", err)
+	}
+	if !ghSCM.EgressRouted {
+		t.Fatalf("github.com SCM set EgressRouted=false, want true")
+	}
+
+	// Custom in-cluster http://fake-git switches to direct mode without CONNECT proxy.
+	localCfg := baseCfg
+	hLocal := *baseCfg.Hatchet
+	hLocal.ForgeAPIURL = "http://fake-git:8091"
+	hLocal.ForgeGitURL = "http://fake-git:8091"
+	localCfg.Hatchet = &hLocal
+	localSCM, err := buildHatchetSCM(localCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	if err != nil {
+		t.Fatalf("buildHatchetSCM(fake-git): %v", err)
+	}
+	if localSCM.EgressRouted || !localSCM.AllowAnonymous || localSCM.API != "http://fake-git:8091" || localSCM.Remote == nil || localSCM.Remote("demo/sample-app") != "http://fake-git:8091/demo/sample-app.git" {
+		t.Fatalf("local fake-git SCM = %+v, want direct anonymous mode targeting http://fake-git:8091", localSCM)
+	}
+
+	// Custom https:// forge without ForgeTokenFile stays fail-closed (AllowAnonymous=false).
+	httpsCfg := baseCfg
+	hHTTPS := *baseCfg.Hatchet
+	hHTTPS.ForgeAPIURL = "https://git.example.test"
+	httpsCfg.Hatchet = &hHTTPS
+	httpsSCM, err := buildHatchetSCM(httpsCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	if err != nil {
+		t.Fatalf("buildHatchetSCM(https custom): %v", err)
+	}
+	if httpsSCM.EgressRouted || httpsSCM.AllowAnonymous {
+		t.Fatalf("https custom SCM = %+v, want direct with AllowAnonymous=false", httpsSCM)
 	}
 }

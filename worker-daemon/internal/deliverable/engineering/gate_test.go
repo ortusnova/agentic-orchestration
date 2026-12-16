@@ -531,3 +531,74 @@ func decodeJSON(r *http.Request, v any) error {
 	defer func() { _ = r.Body.Close() }()
 	return jsonNewDecoder(r.Body).Decode(v)
 }
+
+func TestDirectGitHubSCMAnonymousAndTokenModes(t *testing.T) {
+	head := "1111111111111111111111111111111111111111"
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/demo/sample-app/pulls":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/demo/sample-app/pulls":
+			_, _ = w.Write([]byte(`{"number":3,"html_url":"http://fake-git/demo/sample-app/pull/3","head":{"sha":"` + head + `"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Direct anonymous mode works against plain-HTTP fake-git without CONNECT proxy or token file.
+	anonSCM, err := NewDirectGitHubSCM(DirectGitHubConfig{
+		API:            srv.URL,
+		GitBaseURL:     srv.URL,
+		AllowAnonymous: true,
+	})
+	if err != nil {
+		t.Fatalf("NewDirectGitHubSCM(anon): %v", err)
+	}
+	if anonSCM.EgressRouted {
+		t.Fatal("DirectGitHubSCM set EgressRouted=true, want false")
+	}
+	if got := anonSCM.remote("demo/sample-app"); got != srv.URL+"/demo/sample-app.git" {
+		t.Fatalf("remote = %q, want %q", got, srv.URL+"/demo/sample-app.git")
+	}
+	spec := StorySpec{StoryID: "s-1", Title: "Demo", Repository: "demo/sample-app", Branch: "feat/demo", BaseBranch: "main"}
+	pr, err := anonSCM.EnsurePullRequest(context.Background(), spec, head, "summary")
+	if err != nil {
+		t.Fatalf("EnsurePullRequest(anon): %v", err)
+	}
+	if pr.Number != 3 || gotAuth != "" {
+		t.Fatalf("PR=%+v auth=%q, want #3 and empty auth", pr, gotAuth)
+	}
+
+	// 2. Direct mode with TokenFile sends Bearer auth.
+	tokFile := filepath.Join(t.TempDir(), "forge-tok")
+	writeFile(t, tokFile, "direct-forge-secret\n")
+	tokSCM, err := NewDirectGitHubSCM(DirectGitHubConfig{
+		API:        srv.URL,
+		GitBaseURL: srv.URL,
+		TokenFile:  tokFile,
+	})
+	if err != nil {
+		t.Fatalf("NewDirectGitHubSCM(token): %v", err)
+	}
+	if _, err := tokSCM.EnsurePullRequest(context.Background(), spec, head, "summary"); err != nil {
+		t.Fatalf("EnsurePullRequest(token): %v", err)
+	}
+	if gotAuth != "Bearer direct-forge-secret" {
+		t.Fatalf("Authorization = %q, want Bearer direct-forge-secret", gotAuth)
+	}
+
+	// 3. Direct mode without AllowAnonymous and without TokenFile fails closed.
+	strictSCM, err := NewDirectGitHubSCM(DirectGitHubConfig{
+		API:        srv.URL,
+		GitBaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewDirectGitHubSCM(strict): %v", err)
+	}
+	if _, err := strictSCM.EnsurePullRequest(context.Background(), spec, head, "summary"); err == nil {
+		t.Fatal("strict direct SCM without token must fail closed")
+	}
+}

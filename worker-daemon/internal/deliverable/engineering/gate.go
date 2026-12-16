@@ -402,7 +402,32 @@ type EgressGitHubConfig struct {
 	WorkspaceRoot string
 	// API optionally overrides https://api.github.com (for tests).
 	API string
+	// Remote optionally overrides the git remote URL builder (default:
+	// https://github.com/<repository>.git).
+	Remote func(repository string) string
 	// HTTP optionally overrides the HTTP client directly (for tests).
+	HTTP *http.Client
+	// Timeout bounds one REST API call. Default: 30 seconds.
+	Timeout time.Duration
+}
+
+// DirectGitHubConfig configures a direct (non-egress-routed) GitHub-compatible
+// SCM client for in-cluster or local dev forges (e.g. http://fake-git:8091).
+type DirectGitHubConfig struct {
+	// API is the GitHub-compatible REST API base URL.
+	API string
+	// GitBaseURL is the Git HTTP(S) base URL used to build <base>/<repo>.git
+	// push remotes (defaults to API when empty).
+	GitBaseURL string
+	// TokenFile optionally points to a bearer/git token file on disk.
+	TokenFile string
+	// AllowAnonymous permits unauthenticated REST and git push requests when
+	// TokenFile is empty (strictly for plain-HTTP local/in-cluster dev forges).
+	AllowAnonymous bool
+	// WorkspaceRoot restricts spec.RemoteDir to directories inside the worker's
+	// managed workspace root.
+	WorkspaceRoot string
+	// HTTP optionally overrides the HTTP client directly.
 	HTTP *http.Client
 	// Timeout bounds one REST API call. Default: 30 seconds.
 	Timeout time.Duration
@@ -429,9 +454,13 @@ type GitHubSCM struct {
 	EgressBearerToken string
 	EgressTokenFunc   func(ctx context.Context) (string, error)
 
-	// TokenFile optionally holds an explicit GitHub token file (legacy/test mode
-	// only; unused when EgressRouted is true).
+	// TokenFile optionally holds an explicit GitHub token file (legacy/test/direct
+	// mode; unused when EgressRouted is true).
 	TokenFile string
+	// AllowAnonymous, when true alongside EgressRouted == false and an empty
+	// TokenFile, permits unauthenticated REST and git push requests against
+	// local/in-cluster dev forges without failing closed on missing TokenFile.
+	AllowAnonymous bool
 	// WorkspaceRoot optionally restricts spec.RemoteDir to directories inside
 	// the worker's managed workspace root.
 	WorkspaceRoot string
@@ -471,6 +500,7 @@ func NewEgressGitHubSCM(cfg EgressGitHubConfig) (*GitHubSCM, error) {
 		EgressTokenFunc:   cfg.TokenFunc,
 		WorkspaceRoot:     cfg.WorkspaceRoot,
 		API:               strings.TrimSpace(cfg.API),
+		Remote:            cfg.Remote,
 		HTTP:              cfg.HTTP,
 		Timeout:           timeout,
 	}
@@ -496,6 +526,53 @@ func NewEgressGitHubSCM(cfg EgressGitHubConfig) (*GitHubSCM, error) {
 		scm.HTTP = &http.Client{Timeout: timeout}
 	}
 	return scm, nil
+}
+
+// NewDirectGitHubSCM constructs a direct (EgressRouted: false) GitHub-compatible
+// SCM client for custom in-cluster or local dev forges without CONNECT tunneling
+// through cp-egress.
+func NewDirectGitHubSCM(cfg DirectGitHubConfig) (*GitHubSCM, error) {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	apiURL := strings.TrimRight(strings.TrimSpace(cfg.API), "/")
+	gitBase := strings.TrimRight(strings.TrimSpace(cfg.GitBaseURL), "/")
+	if gitBase == "" {
+		gitBase = apiURL
+	}
+	if apiURL == "" && gitBase == "" {
+		return nil, errors.New("engineering: direct GitHub SCM requires api or git_base_url")
+	}
+	for label, raw := range map[string]string{"api": apiURL, "git_base_url": gitBase} {
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("engineering: invalid direct forge %s %q", label, raw)
+		}
+	}
+	client := cfg.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	var remoteFn func(string) string
+	if gitBase != "" {
+		remoteFn = func(repository string) string {
+			return gitBase + "/" + strings.TrimPrefix(repository, "/") + ".git"
+		}
+	}
+	return &GitHubSCM{
+		EgressRouted:   false,
+		TokenFile:      strings.TrimSpace(cfg.TokenFile),
+		AllowAnonymous: cfg.AllowAnonymous,
+		WorkspaceRoot:  cfg.WorkspaceRoot,
+		API:            apiURL,
+		Remote:         remoteFn,
+		HTTP:           client,
+		Timeout:        timeout,
+	}, nil
 }
 
 var (
@@ -655,7 +732,7 @@ func (g *GitHubSCM) push(ctx context.Context, spec StorySpec) error {
 			defer stopProxy()
 			env = append(env, "HTTPS_PROXY="+localProxyURL, "HTTP_PROXY="+localProxyURL, "https_proxy="+localProxyURL, "http_proxy="+localProxyURL)
 		}
-	} else {
+	} else if !g.AllowAnonymous || g.TokenFile != "" {
 		tok, err := g.token()
 		if err != nil {
 			return err
@@ -804,7 +881,7 @@ func (g *GitHubSCM) call(ctx context.Context, method, path string, body, out any
 		req.Header.Set("Content-Type", "application/json")
 	}
 	var tok string
-	if !g.EgressRouted {
+	if !g.EgressRouted && (!g.AllowAnonymous || g.TokenFile != "") {
 		tok, err = g.token()
 		if err != nil {
 			return err

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -442,27 +443,9 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		HTTP:      cpHTTP,
 	}
 
-	egressSCMConfig := engineering.EgressGitHubConfig{
-		EgressProxyURL: cfg.Hatchet.EgressURL,
-		EgressTLS:      tlsConfig,
-		WorkspaceRoot:  wsRoot,
-		Timeout:        30 * time.Second,
-	}
-	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
-		minter := &engineering.ControlPlaneEgressTokenMinter{
-			BaseURL:        cfg.ControlPlane.URL,
-			HTTP:           cpHTTP,
-			TokenFile:      controlTok,
-			IdentityHeader: cfg.ControlPlane.IdentityHeader,
-			WorkerID:       cfg.WorkerID,
-		}
-		egressSCMConfig.TokenFunc = minter.TokenForContext
-	} else {
-		egressSCMConfig.TokenFile = controlTok
-	}
-	scm, err := engineering.NewEgressGitHubSCM(egressSCMConfig)
+	scm, err := buildHatchetSCM(cfg, tlsConfig, cpHTTP, wsRoot, controlTok)
 	if err != nil {
-		return nil, fmt.Errorf("daemon: init egress GitHub SCM: %w", err)
+		return nil, fmt.Errorf("daemon: init GitHub SCM: %w", err)
 	}
 	gates := &engineering.CIGate{
 		SCM:     scm,
@@ -555,6 +538,75 @@ func (d *Daemon) setHatchet(r *HatchetRuntime) {
 
 // ErrNoHatchetWorker is a Hatchet runtime that was built with no worker.
 var ErrNoHatchetWorker = errors.New("daemon: the hatchet runtime has no worker")
+
+func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Client, wsRoot, controlTok string) (*engineering.GitHubSCM, error) {
+	forgeAPI := strings.TrimRight(strings.TrimSpace(cfg.Hatchet.ForgeAPIURL), "/")
+	forgeGit := strings.TrimRight(strings.TrimSpace(cfg.Hatchet.ForgeGitURL), "/")
+	if isCustomDirectForge(forgeAPI, forgeGit) {
+		apiURL := cmp.Or(forgeAPI, forgeGit)
+		gitURL := cmp.Or(forgeGit, forgeAPI)
+		tokFile := strings.TrimSpace(cfg.Hatchet.ForgeTokenFile)
+		allowAnon := tokFile == "" && isPlainHTTPURL(apiURL) && isPlainHTTPURL(gitURL)
+		return engineering.NewDirectGitHubSCM(engineering.DirectGitHubConfig{
+			API:            apiURL,
+			GitBaseURL:     gitURL,
+			TokenFile:      tokFile,
+			AllowAnonymous: allowAnon,
+			WorkspaceRoot:  wsRoot,
+			Timeout:        30 * time.Second,
+		})
+	}
+
+	egressSCMConfig := engineering.EgressGitHubConfig{
+		EgressProxyURL: cfg.Hatchet.EgressURL,
+		EgressTLS:      tlsConfig,
+		WorkspaceRoot:  wsRoot,
+		API:            forgeAPI,
+		Timeout:        30 * time.Second,
+	}
+	if forgeGit != "" {
+		egressSCMConfig.Remote = func(repository string) string {
+			return forgeGit + "/" + strings.TrimPrefix(repository, "/") + ".git"
+		}
+	}
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
+		minter := &engineering.ControlPlaneEgressTokenMinter{
+			BaseURL:        cfg.ControlPlane.URL,
+			HTTP:           cpHTTP,
+			TokenFile:      controlTok,
+			IdentityHeader: cfg.ControlPlane.IdentityHeader,
+			WorkerID:       cfg.WorkerID,
+		}
+		egressSCMConfig.TokenFunc = minter.TokenForContext
+	} else {
+		egressSCMConfig.TokenFile = controlTok
+	}
+	return engineering.NewEgressGitHubSCM(egressSCMConfig)
+}
+
+func isCustomDirectForge(apiURL, gitURL string) bool {
+	if apiURL != "" && !isPublicGitHubHost(apiURL) {
+		return true
+	}
+	if gitURL != "" && !isPublicGitHubHost(gitURL) {
+		return true
+	}
+	return false
+}
+
+func isPublicGitHubHost(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "github.com" || h == "api.github.com"
+}
+
+func isPlainHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && strings.EqualFold(u.Scheme, "http")
+}
 
 func resolveControlTokenFile(cfg config.Config) string {
 	if cfg.Hatchet == nil {

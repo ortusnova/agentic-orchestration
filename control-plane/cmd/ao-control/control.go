@@ -746,12 +746,8 @@ func resolveSpecStoreRemote(cfg Config, catalog *workclass.Catalog) (string, str
 	if strings.Contains(repo, "://") || strings.HasPrefix(repo, "/") {
 		return repo, branch
 	}
-	// Owner/repo slug -> HTTPS git remote URL.
-	slug := strings.TrimSuffix(strings.TrimPrefix(repo, "/"), ".git")
-	if strings.EqualFold(strings.TrimSpace(cfg.ForgeKind), "forgejo") && strings.TrimSpace(cfg.ForgeURL) != "" {
-		return strings.TrimRight(strings.TrimSpace(cfg.ForgeURL), "/") + "/" + slug + ".git", branch
-	}
-	return "https://github.com/" + slug + ".git", branch
+	// Owner/repo slug -> HTTP(S) git remote URL.
+	return forgeGitCloneURL(cfg, repo), branch
 }
 
 func buildRemoteTaskDispatcher(cfg Config) (apihttp.TaskDispatcher, error) {
