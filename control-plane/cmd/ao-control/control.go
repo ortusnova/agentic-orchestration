@@ -517,6 +517,9 @@ func buildFilesPolicyEngine(cfg Config, catalog *workclass.Catalog, resolvedCont
 		}
 		pol = loaded
 	}
+	if len(pol.SessionProfiles) == 0 {
+		pol.SessionProfiles = filespolicy.DefaultSessionProfiles()
+	}
 	secret := firstNonEmpty(cfg.FilesSigningSecret, resolvedControlToken)
 	if secret == "" {
 		buf := make([]byte, 32)
