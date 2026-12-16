@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames specs dist
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -94,3 +94,24 @@ ael-hooks: ## Install the idempotent AEL git pre-commit hook locally
 
 dist: ## Build the release artifacts: Go archives (acp-broker, smol-builder, worker-daemon, ao, ao-control)
 	@set -e; for m in $(GO_MODULES) control-plane; do $(MAKE) -s -C $$m dist; done
+
+dev-up: ## Start the local kind split-role AO dev stack (auto-detects Docker or rootless Podman)
+	@./deploy/kind/dev.sh up
+
+dev-down: ## Delete the local kind dev cluster
+	@./deploy/kind/dev.sh down
+
+dev-reload: ## Rebuild and reload one component in kind (usage: make dev-reload COMPONENT=ao-control)
+	@./deploy/kind/dev.sh reload "$(COMPONENT)"
+
+dev-reset: ## Reset fake-llm/fake-git fixture state and resync ao-control without recreating kind
+	@./deploy/kind/dev.sh reset
+
+dev-status: ## Show kind pod status, *.localhost URLs, Dex personas, and ao CLI quickstart
+	@./deploy/kind/dev.sh status
+
+dev-logs: ## Tail logs for a local kind component (usage: make dev-logs [COMPONENT=ao-control])
+	@./deploy/kind/dev.sh logs "$(COMPONENT)"
+
+e2e: ## Run portable E2E suite against the active local kind stack with --enforce-ratchet
+	@./deploy/kind/dev.sh e2e $(E2E_ARGS)

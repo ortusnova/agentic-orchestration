@@ -475,3 +475,120 @@ func TestCreatePersistsSessionBeforeStartLeaseForFastWorkerCallback(t *testing.T
 		t.Fatalf("HatchetRunID = %q, want run-fast-cb", created.Session.HatchetRunID)
 	}
 }
+
+func TestDisableEchoFallbackAndAuthenticatedBrokerSSEForwarding(t *testing.T) {
+	clk := newTestSessionClock(time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC))
+	st, err := store.Open(context.Background(), store.Config{SQLitePath: ":memory:"})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	fpEngine := newTestFilesPolicyEngine(t, clk.Now)
+
+	mgr, err := NewInteractiveSessionManager(InteractiveSessionConfig{
+		Store:               st,
+		FilesPolicy:         fpEngine,
+		Hatchet:             NewLocalHatchetLeaseClient(),
+		DisableEchoFallback: true,
+		Clock:               clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveSessionManager: %v", err)
+	}
+
+	ctx := context.Background()
+	alice := testOperatorAlice()
+	created, err := mgr.Create(ctx, alice, CreateSessionRequest{
+		Profile:      "standard",
+		WorkspaceURI: "scratch://alice",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := created.Session.ID
+
+	// 1. With DisableEchoFallback=true and no BrokerURL/PromptRunner, ExecutePrompt MUST fail closed (503).
+	if _, err := mgr.ExecutePrompt(ctx, alice, sid, PromptRequest{PromptText: "hello"}, nil); err == nil {
+		t.Fatal("expected fail-closed 503 when DisableEchoFallback=true and no live backend is available")
+	} else if se, ok := errors.AsType[*InteractiveSessionError](err); !ok || se.Status != http.StatusServiceUnavailable {
+		t.Fatalf("err = %v, want 503 InteractiveSessionError", err)
+	}
+
+	// 2. Register a real SSE-streaming acp-broker with an ephemeral viewer token and verify authenticated prompt turn.
+	evReady := make(chan struct{})
+	promptSent := make(chan struct{})
+	var gotEventsAuth, gotCmdAuth string
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/events":
+			gotEventsAuth = r.Header.Get("Authorization")
+			if gotEventsAuth != "Bearer ephemeral-viewer-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte(": connected\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			close(evReady)
+			<-promptSent
+			_, _ = w.Write([]byte(`data: {"type":"update","update":{"sessionId":"` + sid + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Live broker reply"},"usage":{"input_tokens":9,"output_tokens":4}}}}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"type":"result","op":"prompt","result":{"stopReason":"end_turn","usage":{"inputTokens":9,"outputTokens":4,"totalTokens":13}}}` + "\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+		case "/commands":
+			gotCmdAuth = r.Header.Get("Authorization")
+			if gotCmdAuth != "Bearer ephemeral-viewer-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			<-evReady
+			close(promptSent)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"state","floor":"agent"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer brokerSrv.Close()
+
+	if _, err := mgr.HandleBrokerCallback(ctx, sid, BrokerCallbackRequest{
+		State:       "running",
+		BrokerURL:   brokerSrv.URL,
+		ViewerToken: "ephemeral-viewer-tok",
+	}); err != nil {
+		t.Fatalf("HandleBrokerCallback: %v", err)
+	}
+
+	var streamed []string
+	res, err := mgr.ExecutePrompt(ctx, alice, sid, PromptRequest{PromptText: "run live"}, func(upd map[string]any) {
+		if content, ok := upd["content"].(map[string]any); ok {
+			if txt, _ := content["text"].(string); txt != "" {
+				streamed = append(streamed, txt)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("ExecutePrompt via authenticated SSE broker: %v", err)
+	}
+	if gotEventsAuth != "Bearer ephemeral-viewer-tok" || gotCmdAuth != "Bearer ephemeral-viewer-tok" {
+		t.Fatalf("broker auth headers = (events=%q, commands=%q)", gotEventsAuth, gotCmdAuth)
+	}
+	if res["output"] != "Live broker reply" || len(streamed) != 1 || streamed[0] != "Live broker reply" {
+		t.Fatalf("unexpected broker prompt result=%+v streamed=%v", res, streamed)
+	}
+	// Verify raw viewer token was never persisted into Postgres session metadata.
+	gotSess, err := mgr.GetDomainSession(ctx, alice, sid)
+	if err != nil {
+		t.Fatalf("GetDomainSession: %v", err)
+	}
+	rawMeta, _ := json.Marshal(gotSess.Metadata)
+	if strings.Contains(string(rawMeta), "ephemeral-viewer-tok") {
+		t.Fatalf("viewer token leaked into persisted session metadata: %s", string(rawMeta))
+	}
+}

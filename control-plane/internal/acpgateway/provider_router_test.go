@@ -2047,3 +2047,214 @@ func newMockSandboxMCPServer(t *testing.T, token string) *httptest.Server {
 		}
 	}))
 }
+
+func TestPiHTTPStreamingSSEWithToolCallsAndUsage(t *testing.T) {
+	t.Parallel()
+
+	mcpSrv := newMockSandboxMCPServer(t, "mcp-tok")
+	defer mcpSrv.Close()
+
+	// Wrap mcpSrv to avoid requiring bearer auth in this direct loopback unit test.
+	noAuthMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Authorization", "Bearer mcp-tok")
+		mcpSrv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer noAuthMCP.Close()
+
+	var turn atomic.Int32
+	var sawStreamOpt atomic.Bool
+	egressSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/llm/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var reqBody map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		if stream, _ := reqBody["stream"].(bool); stream {
+			if so, ok := reqBody["stream_options"].(map[string]any); ok {
+				if inc, _ := so["include_usage"].(bool); inc {
+					sawStreamOpt.Store(true)
+				}
+			}
+		}
+
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		writeSSE := func(data string) {
+			_, _ = io.WriteString(w, "data: "+data+"\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if n == 1 {
+			// Stream fragmented tool_calls deltas across two SSE chunks.
+			writeSSE(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"sandbox__read_file","arguments":"{\"path\":"}}]}}]}`)
+			writeSSE(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}`)
+			writeSSE(`{"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5}}`)
+			writeSSE(`[DONE]`)
+			return
+		}
+		// Stream assistant text across multiple SSE chunks plus final usage chunk.
+		writeSSE(`{"choices":[{"delta":{"content":"Hello "}}]}`)
+		writeSSE(`{"choices":[{"delta":{"content":"streamed world!"},"finish_reason":"stop"}]}`)
+		writeSSE(`{"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4}}}`)
+		writeSSE(`[DONE]`)
+	}))
+	defer egressSrv.Close()
+
+	drv := NewPiHTTPDriver()
+	sess, err := drv.Start(context.Background(), DriverStartOptions{
+		Agent:       AgentConfig{Name: "pi-stream", Driver: DriverNamePiHTTP, Protocol: piProtocolOpenAIChat},
+		Model:       "stream-alias",
+		EgressURL:   egressSrv.URL + "/v1/llm",
+		EgressToken: "eg-tok",
+	})
+	if err != nil {
+		t.Fatalf("PiHTTPDriver.Start: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	info, err := sess.NewSession(context.Background(), acpclient.NewSessionOptions{
+		MCPServers: []acpclient.MCPServer{{Name: SandboxMCPName, URL: noAuthMCP.URL}},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	var mu sync.Mutex
+	var textChunks []string
+	var sawToolUpdate bool
+	var lastUsage map[string]any
+	res, err := sess.Prompt(context.Background(), acpclient.PromptRequest{
+		SessionID: info.SessionID,
+		Prompt:    []acpclient.ContentBlock{{Type: "text", Text: "Read README.md"}},
+	}, func(upd acpclient.SessionUpdate) {
+		var m map[string]any
+		if json.Unmarshal(upd.Raw, &m) != nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch m["sessionUpdate"] {
+		case "tool_call_update":
+			sawToolUpdate = true
+		case "agent_message_chunk":
+			if c, ok := m["content"].(map[string]any); ok {
+				if txt, _ := c["text"].(string); txt != "" {
+					textChunks = append(textChunks, txt)
+				}
+			}
+			if u, ok := m["usage"].(map[string]any); ok {
+				lastUsage = u
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("Prompt(SSE): %v", err)
+	}
+	if res.StopReason != "end_turn" {
+		t.Fatalf("StopReason = %q, want end_turn", res.StopReason)
+	}
+	if !sawStreamOpt.Load() {
+		t.Fatal("pi-http did not send stream:true + stream_options.include_usage:true")
+	}
+	if !sawToolUpdate {
+		t.Fatal("expected tool_call_update from streamed tool_calls deltas")
+	}
+	if got := strings.Join(textChunks, ""); got != "Hello streamed world!" || len(textChunks) != 2 {
+		t.Fatalf("streamed text chunks = %q (%v), want 2 chunks forming 'Hello streamed world!'", got, textChunks)
+	}
+	if lastUsage["input_tokens"] != float64(40) || lastUsage["output_tokens"] != float64(12) || lastUsage["cache_read_input_tokens"] != float64(4) {
+		t.Fatalf("usage = %+v, want input=40 output=12 cache_read=4", lastUsage)
+	}
+}
+
+func TestPiHTTP429And401FailoverClassification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantErr   error
+		wantCause string
+	}{
+		{
+			name:      "direct 429",
+			status:    http.StatusTooManyRequests,
+			body:      `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`,
+			wantErr:   acpclient.ErrQuotaExceeded,
+			wantCause: StopQuotaExceeded,
+		},
+		{
+			name:      "503 with structured rate_limit_error",
+			status:    http.StatusServiceUnavailable,
+			body:      `{"error":{"type":"rate_limit_error","message":"exhausted"}}`,
+			wantErr:   acpclient.ErrQuotaExceeded,
+			wantCause: StopQuotaExceeded,
+		},
+		{
+			name:      "direct 401",
+			status:    http.StatusUnauthorized,
+			body:      `{"error":{"type":"authentication_error","code":"authentication_error"}}`,
+			wantErr:   acpclient.ErrAuth,
+			wantCause: StopAuthRequired,
+		},
+		{
+			name:      "502 with structured authentication_error",
+			status:    http.StatusBadGateway,
+			body:      `{"error":{"type":"authentication_error","message":"bad key"}}`,
+			wantErr:   acpclient.ErrAuth,
+			wantCause: StopAuthRequired,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := classifyPiEgressHTTPError(tc.status, []byte(tc.body))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("classifyPiEgressHTTPError(%d) = %v, want %v", tc.status, err, tc.wantErr)
+			}
+			cause, ok := ClassifyFallback(err)
+			if !ok || cause != tc.wantCause {
+				t.Fatalf("ClassifyFallback() = (%q, %v), want (%q, true)", cause, ok, tc.wantCause)
+			}
+		})
+	}
+
+	// End-to-end PiHTTPDriver call against 429 egress triggers ErrQuotaExceeded -> StopQuotaExceeded.
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`))
+	}))
+	defer srv429.Close()
+
+	drv := NewPiHTTPDriver()
+	sess, err := drv.Start(context.Background(), DriverStartOptions{
+		Agent:       AgentConfig{Name: "pi-429", Driver: DriverNamePiHTTP, Protocol: piProtocolOpenAIChat},
+		Model:       "fault-primary",
+		EgressURL:   srv429.URL + "/v1/llm",
+		EgressToken: "eg-tok",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	info, err := sess.NewSession(context.Background(), acpclient.NewSessionOptions{})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	_, err = sess.Prompt(context.Background(), acpclient.PromptRequest{
+		SessionID: info.SessionID,
+		Prompt:    []acpclient.ContentBlock{{Type: "text", Text: "trigger 429"}},
+	}, nil)
+	if !errors.Is(err, acpclient.ErrQuotaExceeded) {
+		t.Fatalf("Prompt against 429 egress = %v, want ErrQuotaExceeded", err)
+	}
+	if cause, ok := ClassifyFallback(err); !ok || cause != StopQuotaExceeded {
+		t.Fatalf("ClassifyFallback(429) = (%q, %v), want (%q, true)", cause, ok, StopQuotaExceeded)
+	}
+}

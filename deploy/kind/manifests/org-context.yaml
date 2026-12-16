@@ -1,0 +1,187 @@
+# Optional pluggable org-context MCP service backed by pgvector + ao-egress embeddings.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: org-context-config
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: org-context
+    app.kubernetes.io/part-of: agentic-orchestration
+data:
+  sources.json: |
+    {
+      "sources": [
+        {
+          "id": "demo-sample-app",
+          "name": "Demo Sample App",
+          "repo_url": "http://fake-git.ao-dev.svc:8091/demo/sample-app.git",
+          "branch": "main",
+          "source_type": "git",
+          "acl_scope": "public",
+          "namespace": "default"
+        },
+        {
+          "id": "demo-sample-specs",
+          "name": "Demo Sample Specs",
+          "repo_url": "http://fake-git.ao-dev.svc:8091/demo/sample-specs.git",
+          "branch": "main",
+          "source_type": "git",
+          "acl_scope": "public",
+          "namespace": "default"
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: org-context
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: org-context
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: org-context
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: org-context
+        app.kubernetes.io/part-of: agentic-orchestration
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: org-context
+          image: localhost/ao-dev/org-context:dev
+          imagePullPolicy: Never
+          args:
+            - serve
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8090"
+          env:
+            - name: ORG_CONTEXT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: org-context-database-url
+            - name: ORG_CONTEXT_EGRESS_URL
+              value: http://ao-egress.ao-dev.svc:7691/v1/llm
+            - name: ORG_CONTEXT_EGRESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: control-token
+            - name: ORG_CONTEXT_EMBED_MODEL
+              value: embed
+            - name: ORG_CONTEXT_EMBED_DIM
+              value: "1536"
+            - name: ORG_CONTEXT_SOURCES_CONFIG
+              value: /etc/org-context/sources.json
+            - name: ORG_CONTEXT_WORKDIR
+              value: /var/lib/org-context/repos
+            - name: ORG_CONTEXT_SORTIE_URL
+              value: http://ao-control.ao-dev.svc:8793
+            - name: ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE
+              value: /run/secrets/ao/control-token
+            - name: ORG_CONTEXT_OPERATOR_TOKEN_FILE
+              value: /run/secrets/ao/control-token
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-certificates.crt
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/org-context/sources.json
+              subPath: sources.json
+              readOnly: true
+            - name: ao-secrets
+              mountPath: /run/secrets/ao
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-bundle.crt
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/org-context
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: org-context-config
+        - name: ao-secrets
+          secret:
+            secretName: ao-dev-secrets
+            items:
+              - key: control-token
+                path: control-token
+        - name: ca-bundle
+          configMap:
+            name: dev-ca-bundle
+        - name: data
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: org-context
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: org-context
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: org-context
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      nodePort: 30092
+      protocol: TCP

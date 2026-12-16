@@ -17,7 +17,29 @@ const (
 	// EventEngineeringRequested is the Hatchet event trigger for engineering
 	// story dispatches.
 	EventEngineeringRequested = "engineering.story.dispatched"
+
+	// ResearchWorkflowName is the canonical Hatchet v1 workflow name triggered
+	// for research-spike workclasses (deliverable_adapter: "research"), backed
+	// by the engineering adapter with ship: report_only.
+	ResearchWorkflowName = "research"
+
+	// EventResearchRequested is the Hatchet event trigger for research-spike
+	// workstream dispatches.
+	EventResearchRequested = "research.spike.dispatched"
 )
+
+// ResearchWorkflowNameForBackend returns the backend-scoped Hatchet v1
+// workflow name (e.g. "research-gvisor", "research-smolvm") matching
+// EngineeringWorkflowNameForBackend.
+func ResearchWorkflowNameForBackend(backend string) string {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	switch b {
+	case "gvisor", "smolvm":
+		return ResearchWorkflowName + "-" + b
+	default:
+		return ResearchWorkflowName
+	}
+}
 
 // EngineeringWorkflowNameForBackend returns the backend-scoped Hatchet v1
 // workflow name (e.g. "engineering-gvisor", "engineering-smolvm") so Hatchet's
@@ -50,11 +72,12 @@ func EngineeringWorkflowDefinitionForBackend(deployEnv, backend string) (*v1.Cre
 	}
 	b := strings.ToLower(strings.TrimSpace(backend))
 	req := StepRequirements{DeployEnv: env}
-	if b == "gvisor" || b == "smolvm" {
-		req.Backend = b
-		if b == "smolvm" {
-			req.Nested = true
-		}
+	switch b {
+	case "gvisor", BackendK8sSandbox:
+		req.Backend = BackendK8sSandbox
+	case "smolvm":
+		req.Backend = "smolvm"
+		req.Nested = true
 	}
 	labels := req.DesiredWorkerLabels()
 	wfName := EngineeringWorkflowNameForBackend(b)
@@ -109,6 +132,49 @@ func RegisterEngineeringWorkflowForBackend(ctx context.Context, svc *Services, d
 		return nil, errors.New("hatchet: services is required")
 	}
 	def, err := EngineeringWorkflowDefinitionForBackend(deployEnv, backend)
+	if err != nil {
+		return nil, err
+	}
+	admin, err := svc.AdminService()
+	if err != nil {
+		return nil, err
+	}
+	return admin.PutWorkflow(ctx, def)
+}
+
+// ResearchWorkflowDefinition builds the Hatchet v1 workflow declaration for
+// the "research" deliverable lifecycle (backed by the engineering adapter steps
+// with ship: report_only), isolated by deploy_env.
+func ResearchWorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, error) {
+	return ResearchWorkflowDefinitionForBackend(deployEnv, "")
+}
+
+// ResearchWorkflowDefinitionForBackend builds a backend-scoped "research"
+// Hatchet v1 workflow declaration backed by the engineering adapter steps.
+func ResearchWorkflowDefinitionForBackend(deployEnv, backend string) (*v1.CreateWorkflowVersionRequest, error) {
+	def, err := EngineeringWorkflowDefinitionForBackend(deployEnv, backend)
+	if err != nil {
+		return nil, err
+	}
+	def.Name = ResearchWorkflowNameForBackend(backend)
+	def.Description = "Research spike deliverable lifecycle: sandboxed workspace preparation, ACP investigation session, report_only verification gate, and brief delivery."
+	def.EventTriggers = []string{EventResearchRequested}
+	return def, nil
+}
+
+// RegisterResearchWorkflow publishes the "research" Hatchet v1 workflow
+// definition via v1.AdminService.PutWorkflow.
+func RegisterResearchWorkflow(ctx context.Context, svc *Services, deployEnv string) (*v1.CreateWorkflowVersionResponse, error) {
+	return RegisterResearchWorkflowForBackend(ctx, svc, deployEnv, "")
+}
+
+// RegisterResearchWorkflowForBackend publishes a backend-scoped "research"
+// Hatchet v1 workflow definition via v1.AdminService.PutWorkflow.
+func RegisterResearchWorkflowForBackend(ctx context.Context, svc *Services, deployEnv, backend string) (*v1.CreateWorkflowVersionResponse, error) {
+	if svc == nil {
+		return nil, errors.New("hatchet: services is required")
+	}
+	def, err := ResearchWorkflowDefinitionForBackend(deployEnv, backend)
 	if err != nil {
 		return nil, err
 	}

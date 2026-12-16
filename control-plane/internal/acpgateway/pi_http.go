@@ -466,7 +466,12 @@ func (s *piHTTPSession) runToolLoop(ctx context.Context, st *piSessionState, onU
 		tools := slices.Clone(st.toolList)
 		st.mu.Unlock()
 
-		resp, err := s.callEgress(ctx, model, sysPrompt, msgs, tools)
+		onDelta := func(delta string) {
+			if delta != "" {
+				emitPiMessageUpdate(st.id, delta, 0, 0, 0, 0, onUpdate)
+			}
+		}
+		resp, err := s.callEgress(ctx, model, sysPrompt, msgs, tools, onDelta)
 		if err != nil {
 			return acpclient.PromptResult{}, err
 		}
@@ -485,7 +490,11 @@ func (s *piHTTPSession) runToolLoop(ctx context.Context, st *piSessionState, onU
 		st.history = append(st.history, assistantMsg)
 		st.mu.Unlock()
 
-		if resp.Text != "" || len(resp.ToolCalls) == 0 {
+		if resp.StreamedText {
+			if totalIn > 0 || totalOut > 0 || totalCacheRead > 0 || totalCacheWrite > 0 {
+				emitPiMessageUpdate(st.id, "", totalIn, totalOut, totalCacheRead, totalCacheWrite, onUpdate)
+			}
+		} else if resp.Text != "" || len(resp.ToolCalls) == 0 {
 			emitPiMessageUpdate(st.id, resp.Text, totalIn, totalOut, totalCacheRead, totalCacheWrite, onUpdate)
 		}
 
@@ -527,16 +536,17 @@ type piEgressResponse struct {
 	OutputTokens     int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
+	StreamedText     bool
 }
 
-func (s *piHTTPSession) callEgress(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool) (piEgressResponse, error) {
+func (s *piHTTPSession) callEgress(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool, onDelta func(string)) (piEgressResponse, error) {
 	switch s.protocol {
 	case piProtocolAnthropic:
 		return s.callEgressAnthropic(ctx, model, sysPrompt, history, tools)
 	case piProtocolOpenAIResponses:
 		return s.callEgressOpenAIResponses(ctx, model, sysPrompt, history, tools)
 	default:
-		return s.callEgressOpenAIChat(ctx, model, sysPrompt, history, tools)
+		return s.callEgressOpenAIChat(ctx, model, sysPrompt, history, tools, onDelta)
 	}
 }
 
@@ -565,7 +575,7 @@ func (s *piHTTPSession) buildEgressRequest(ctx context.Context, path string, bod
 	return req, nil
 }
 
-func (s *piHTTPSession) callEgressOpenAIChat(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool) (piEgressResponse, error) {
+func (s *piHTTPSession) callEgressOpenAIChat(ctx context.Context, model, sysPrompt string, history []piChatMessage, tools []piMCPTool, onDelta func(string)) (piEgressResponse, error) {
 	messages := make([]piChatMessage, 0, len(history)+1)
 	if sysPrompt != "" {
 		messages = append(messages, piChatMessage{Role: "system", Content: sysPrompt})
@@ -573,9 +583,10 @@ func (s *piHTTPSession) callEgressOpenAIChat(ctx context.Context, model, sysProm
 	messages = append(messages, history...)
 
 	payload := map[string]any{
-		"model":    model,
-		"messages": messages,
-		"stream":   false,
+		"model":          model,
+		"messages":       messages,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
 	}
 	if len(tools) > 0 {
 		openAITools := make([]map[string]any, 0, len(tools))
@@ -607,17 +618,27 @@ func (s *piHTTPSession) callEgressOpenAIChat(ctx context.Context, model, sysProm
 	if err != nil {
 		return piEgressResponse{}, err
 	}
+	req.Header.Set("Accept", "text/event-stream, application/json")
 	resp, err := s.rt.client.Do(req)
 	if err != nil {
 		return piEgressResponse{}, fmt.Errorf("%w: cp-egress dial: %w", acpclient.ErrProcess, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxPiResponseBytes))
+		if rerr != nil {
+			return piEgressResponse{}, fmt.Errorf("%w: read cp-egress error response: %w", acpclient.ErrProcess, rerr)
+		}
+		return piEgressResponse{}, classifyPiEgressHTTPError(resp.StatusCode, rawBody)
+	}
+
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return parsePiOpenAIChatSSE(resp.Body, onDelta)
+	}
+
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxPiResponseBytes))
 	if err != nil {
 		return piEgressResponse{}, fmt.Errorf("%w: read cp-egress response: %w", acpclient.ErrProcess, err)
-	}
-	if err := classifyPiEgressHTTPError(resp.StatusCode, rawBody); err != nil {
-		return piEgressResponse{}, err
 	}
 
 	var parsed struct {
@@ -652,6 +673,112 @@ func (s *piHTTPSession) callEgressOpenAIChat(ctx context.Context, model, sysProm
 		if parsed.Choices[0].FinishReason == "stop" {
 			out.StopReason = "end_turn"
 		}
+	}
+	return out, nil
+}
+
+func parsePiOpenAIChatSSE(r io.Reader, onDelta func(string)) (piEgressResponse, error) {
+	scanner := bufio.NewScanner(io.LimitReader(r, maxPiResponseBytes))
+	scanner.Buffer(make([]byte, 0, 64<<10), maxPiRPCLineBytes)
+
+	var (
+		out      piEgressResponse
+		textBuf  strings.Builder
+		toolByID = map[int]*piOpenAIToolCall{}
+		toolIdxs []int
+	)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		after, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		payload := strings.TrimSpace(after)
+		if payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int64 `json:"prompt_tokens"`
+				CompletionTokens int64 `json:"completion_tokens"`
+				PromptDetails    *struct {
+					CachedTokens int64 `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			return piEgressResponse{}, fmt.Errorf("%w: decode cp-egress SSE chunk: %w", acpclient.ErrProcess, err)
+		}
+		if chunk.Usage != nil {
+			out.InputTokens = chunk.Usage.PromptTokens
+			out.OutputTokens = chunk.Usage.CompletionTokens
+			if chunk.Usage.PromptDetails != nil {
+				out.CacheReadTokens = chunk.Usage.PromptDetails.CachedTokens
+			}
+		}
+		if len(chunk.Choices) > 0 {
+			ch := chunk.Choices[0]
+			if ch.FinishReason == "stop" {
+				out.StopReason = "end_turn"
+			}
+			if ch.Delta.Content != "" {
+				textBuf.WriteString(ch.Delta.Content)
+				out.StreamedText = true
+				if onDelta != nil {
+					onDelta(ch.Delta.Content)
+				}
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				cur, exists := toolByID[tc.Index]
+				if !exists {
+					cur = &piOpenAIToolCall{Type: "function"}
+					toolByID[tc.Index] = cur
+					toolIdxs = append(toolIdxs, tc.Index)
+				}
+				if tc.ID != "" {
+					cur.ID = tc.ID
+				}
+				if tc.Type != "" {
+					cur.Type = tc.Type
+				}
+				if tc.Function.Name != "" {
+					cur.Function.Name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					cur.Function.Arguments += tc.Function.Arguments
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return piEgressResponse{}, fmt.Errorf("%w: read cp-egress SSE stream: %w", acpclient.ErrProcess, err)
+	}
+	out.Text = textBuf.String()
+	slices.Sort(toolIdxs)
+	for _, idx := range toolIdxs {
+		out.ToolCalls = append(out.ToolCalls, *toolByID[idx])
 	}
 	return out, nil
 }
@@ -951,10 +1078,28 @@ func classifyPiEgressHTTPError(status int, body []byte) error {
 	if len(redacted) > 512 {
 		redacted = redacted[:512]
 	}
-	switch status {
-	case http.StatusTooManyRequests:
-		return fmt.Errorf("%w: cp-egress HTTP 429: %s", acpclient.ErrQuotaExceeded, redacted)
-	case http.StatusUnauthorized, http.StatusForbidden:
+	var errEnv struct {
+		Error struct {
+			Type   string `json:"type"`
+			Code   string `json:"code"`
+			Status string `json:"status"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &errEnv)
+	errType := strings.ToLower(strings.TrimSpace(errEnv.Error.Type))
+	errCode := strings.ToLower(strings.TrimSpace(errEnv.Error.Code))
+	errStatus := strings.ToUpper(strings.TrimSpace(errEnv.Error.Status))
+
+	switch {
+	case status == http.StatusTooManyRequests,
+		errType == "rate_limit_error",
+		errCode == "rate_limit_exceeded",
+		errCode == "quota_exceeded",
+		errStatus == "RESOURCE_EXHAUSTED":
+		return fmt.Errorf("%w: cp-egress HTTP %d: %s", acpclient.ErrQuotaExceeded, status, redacted)
+	case status == http.StatusUnauthorized || status == http.StatusForbidden,
+		errType == "authentication_error",
+		errCode == "authentication_error":
 		return fmt.Errorf("%w: cp-egress HTTP %d: %s", acpclient.ErrAuth, status, redacted)
 	default:
 		return fmt.Errorf("%w: cp-egress HTTP %d: %s", acpclient.ErrProcess, status, redacted)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -172,6 +173,8 @@ type ACPBrokerConfig struct {
 	ListenAddr      string
 	PublicBaseURL   string
 	ControlPlaneURL string
+	EgressURL       string
+	ACPURL          string
 	TokenFile       string
 	BearerToken     string
 	TokenFunc       func(ctx context.Context) (string, error)
@@ -218,11 +221,37 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	if mode == "" {
 		mode = SessionModeInteractive
 	}
+	listenAddr := strings.TrimSpace(s.cfg.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:7700"
+	}
+	var podIP string
+	if ipProv, hasIP := m.(interface {
+		PodIP(context.Context) (string, error)
+	}); hasIP {
+		if ip, ipErr := ipProv.PodIP(ctx); ipErr == nil && strings.TrimSpace(ip) != "" {
+			podIP = strings.TrimSpace(ip)
+		} else if ipErr != nil {
+			s.cfg.Log.Warn("interactive: failed resolving sandbox pod IP; falling back to configured listen address",
+				slog.String("session_id", spec.SessionID),
+				slog.String("sandbox_id", spec.Sandbox.ID),
+				slog.String("error", ipErr.Error()),
+			)
+		}
+	}
+	listenHost, listenPort, splitErr := net.SplitHostPort(listenAddr)
+	if splitErr != nil || listenPort == "" {
+		listenPort = "7700"
+	}
+	if podIP != "" && (listenHost == "" || listenHost == "127.0.0.1" || listenHost == "localhost" || listenHost == "::1") {
+		// Cross-pod reachability on k8s-sandbox requires binding all pod interfaces.
+		listenAddr = net.JoinHostPort("0.0.0.0", listenPort)
+	}
 	argv := []string{
 		s.cfg.Binary,
 		"-session-mode=" + mode,
 		"-headless",
-		"-http", s.cfg.ListenAddr,
+		"-http", listenAddr,
 	}
 	viewerTokenFile := strings.TrimSpace(s.cfg.ViewerTokenFile)
 	var ephemeralViewerToken string
@@ -236,11 +265,14 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	}
 	argv = append(argv, "-viewer-token-file", viewerTokenFile)
 	brokerURL := strings.TrimRight(s.cfg.PublicBaseURL, "/")
-	if brokerURL == "" {
-		brokerURL = "http://" + s.cfg.ListenAddr
-	} else {
+	switch {
+	case brokerURL != "":
 		brokerURL = brokerURL + "/sessions/" + url.PathEscape(spec.SessionID)
 		argv = append(argv, "-public-url", brokerURL)
+	case podIP != "":
+		brokerURL = "http://" + net.JoinHostPort(podIP, listenPort)
+	default:
+		brokerURL = "http://" + listenAddr
 	}
 	if spec.ResumedFrom != "" {
 		argv = append(argv, "-resume-session", spec.SessionID)
@@ -269,6 +301,15 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	}
 	if cpURL := strings.TrimSpace(s.cfg.ControlPlaneURL); cpURL != "" {
 		env = append(env, "AO_CONTROL_URL="+cpURL)
+	}
+	if egURL := strings.TrimSpace(s.cfg.EgressURL); egURL != "" {
+		env = append(env, "AO_EGRESS_URL="+egURL)
+	}
+	if acpURL := strings.TrimSpace(s.cfg.ACPURL); acpURL != "" {
+		env = append(env, "AO_ACP_URL="+acpURL)
+	}
+	if model := strings.TrimSpace(spec.Model); model != "" {
+		env = append(env, "AO_MODEL="+model)
 	}
 	if tok, err := resolveToken(ctx, s.cfg.TokenFunc, s.cfg.TokenFile, s.cfg.BearerToken); err != nil {
 		return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
@@ -305,7 +346,8 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	}()
 
 	return BrokerHandle{
-		URL: brokerURL,
+		URL:         brokerURL,
+		ViewerToken: ephemeralViewerToken,
 		Stop: func(stopCtx context.Context) error {
 			cancel()
 			select {
@@ -364,6 +406,9 @@ func (c *ControlPlaneCallbacks) OnLeaseStarted(ctx context.Context, status Lease
 		"http_url":       status.BrokerURL,
 		"broker_url":     status.BrokerURL,
 		"checkpoint_ref": status.CheckpointRef,
+	}
+	if strings.TrimSpace(status.ViewerToken) != "" {
+		payload["viewer_token"] = strings.TrimSpace(status.ViewerToken)
 	}
 	if err := c.postSession(ctx, status.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease started callback failed",

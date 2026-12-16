@@ -1,0 +1,262 @@
+# Unified worker-daemon Deployment in namespace `agent-sandboxes`.
+# Invoked with `run -config /etc/worker-daemon/config.json` so one pod runs BOTH
+# `k8s-sandbox` workflow execution and steward workflows (`ops-triage`,
+# `planner-steward`, `spec-steward` live; `ops-repair` and `release-steward` dry_run: true).
+# Holds zero PostgreSQL credentials and zero upstream LLM provider keys.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-daemon-config
+  namespace: agent-sandboxes
+  labels:
+    app.kubernetes.io/name: worker-daemon
+    app.kubernetes.io/part-of: agentic-orchestration
+data:
+  config.json: |
+    {
+      "worker_id": "ao-dev-worker",
+      "deploy_env": "dev",
+      "backend": "k8s-sandbox",
+      "control_plane": {
+        "url": "http://ao-control.ao-dev.svc.cluster.local:8793",
+        "identity_header": "X-Sortie-Worker-Identity"
+      },
+      "hatchet": {
+        "url": "http://hatchet-engine.ao-dev.svc.cluster.local:7070",
+        "token_file": "/run/secrets/hatchet/hatchet-api-token",
+        "backend": "k8s-sandbox",
+        "steward_workflows_config": "/etc/worker-daemon/steward-workflows.yaml",
+        "release_steward_config": "/etc/worker-daemon/release-steward.json",
+        "steward_register_workflows": true,
+        "bundles_url": "http://ao-control.ao-dev.svc.cluster.local:8793",
+        "egress_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
+        "review_gateway_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
+        "forge_api_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
+        "forge_git_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
+        "control_token_file": "/run/secrets/hatchet/control-token",
+        "acp_gateway": {
+          "url": "http://ao-acp.ao-dev.svc.cluster.local:7692",
+          "token_file": "/run/secrets/hatchet/control-token",
+          "sandbox_mode": "http",
+          "sandbox_url": "http://ao-acp.ao-dev.svc.cluster.local:7692/v1/sandbox/register"
+        }
+      },
+      "k8s_sandbox": {
+        "namespace": "agent-sandboxes",
+        "template": "ao-sandbox-dev",
+        "warm_pool": "ao-sandbox-warm",
+        "runtime_class": "",
+        "container_name": "sandbox",
+        "run_as_user": 1000,
+        "run_as_group": 1000,
+        "forwarder_host": "$POD_IP",
+        "sandbox_register_url": "http://ao-acp.ao-dev.svc.cluster.local:7692/v1/sandbox/register"
+      },
+      "run_slots": 2,
+      "reserve": {
+        "cpu": 0.25,
+        "mem_gib": 0.25
+      },
+      "floor": {
+        "disk_gib": 0.25
+      },
+      "smallest_job": {
+        "cpu": 0.25,
+        "mem_gib": 0.25,
+        "disk_gib": 0.25
+      },
+      "pressure": {
+        "high_pct": 90,
+        "recovery_pct": 80,
+        "swap_in_pages_per_sec": 100000
+      },
+      "state_dir": "/var/lib/worker-daemon",
+      "disk_path": "/var/lib/worker-daemon",
+      "log_level": "info"
+    }
+  steward-workflows.yaml: |
+    version: v1
+    deploy_env: dev
+    worker_id: ao-dev-worker
+    state_dir: /var/lib/worker-daemon/stewards
+    register_on_start: true
+    release_steward_file: /etc/worker-daemon/release-steward.json
+    hatchet:
+      url: http://hatchet-engine.ao-dev.svc.cluster.local:7070
+      token_file: /run/secrets/hatchet/hatchet-api-token
+      slots: 2
+    cluster_ro:
+      url: http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/cluster-ro
+      token_file: /run/secrets/hatchet/control-token
+    factory_state:
+      url: http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/factory-state
+      token_file: /run/secrets/hatchet/control-token
+    sortie:
+      url: http://ao-control.ao-dev.svc.cluster.local:8793
+      token_file: /run/secrets/hatchet/control-token
+    inbox:
+      url: http://ao-control.ao-dev.svc.cluster.local:8793
+      token_file: /run/secrets/hatchet/control-token
+    planning_store:
+      url: http://ao-control.ao-dev.svc.cluster.local:8793/api/v1/planning-store
+      token_file: /run/secrets/hatchet/control-token
+      repo: demo/sample-specs
+      base_branch: main
+    workflows:
+      ops-triage:
+        enabled: true
+      ops-repair:
+        enabled: true
+        dry_run: true
+      release-steward:
+        enabled: true
+        dry_run: true
+      spec-steward:
+        enabled: true
+      planner-steward:
+        enabled: true
+  release-steward.json: |
+    {
+      "deploy_env": "dev",
+      "target_environment": "kind-dev",
+      "fleet": {
+        "repository": "demo/sample-app",
+        "base_branch": "main"
+      },
+      "zot": {},
+      "factory_state": {
+        "url": "http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/factory-state",
+        "token_file": "/run/secrets/hatchet/control-token"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-daemon
+  namespace: agent-sandboxes
+  labels:
+    app.kubernetes.io/name: worker-daemon
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-daemon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-daemon
+        app.kubernetes.io/part-of: agentic-orchestration
+    spec:
+      serviceAccountName: agent-sandbox-claimer
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker-daemon
+          image: localhost/ao-dev/worker-daemon:dev
+          imagePullPolicy: Never
+          args:
+            - run
+            - -config
+            - /etc/worker-daemon/config.json
+          env:
+            - name: HOME
+              value: /var/lib/worker-daemon
+            - name: TMPDIR
+              value: /tmp
+            - name: CAPABILITY_NESTED
+              value: "false"
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-certificates.crt
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HATCHET_TENANT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: hatchet-client-secret
+                  key: hatchet-tenant-id
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/worker-daemon
+                - check
+                - -config
+                - /etc/worker-daemon/config.json
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/worker-daemon
+                - check
+                - -config
+                - /etc/worker-daemon/config.json
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/worker-daemon
+              readOnly: true
+            - name: hatchet-secrets
+              mountPath: /run/secrets/hatchet
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-bundle.crt
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/worker-daemon
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: worker-daemon-config
+        - name: hatchet-secrets
+          secret:
+            secretName: hatchet-client-secret
+            items:
+              - key: hatchet-api-token
+                path: hatchet-api-token
+              - key: hatchet-tenant-id
+                path: hatchet-tenant-id
+              - key: control-token
+                path: control-token
+        - name: ca-bundle
+          configMap:
+            name: dev-ca-bundle
+        - name: state
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi

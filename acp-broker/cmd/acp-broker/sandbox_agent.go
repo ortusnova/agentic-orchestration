@@ -8,31 +8,82 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
-const maxSandboxAgentLineBytes = 4 << 20
+const (
+	maxSandboxAgentLineBytes = 4 << 20
+	maxSandboxAgentRespBytes = 4 << 20
+	maxSandboxToolIterations = 8
+	maxSandboxFileReadBytes  = 256 << 10
+)
 
-// runSandboxAgent serves a minimal, credential-free ACP JSON-RPC 2.0 stdio
-// agent inside hardened gVisor sandboxes (ao-sandbox) where LLM inference is
-// routed centrally rather than via host-local CLI keys. It completes headless
-// acp-broker initialize and session/new bootstrap cleanly and stays alive
-// until stdin closes or a termination signal arrives.
+type sandboxAgentConfig struct {
+	SessionID    string
+	EgressURL    string
+	SessionToken string
+	Model        string
+	Workdir      string
+	HTTPClient   *http.Client
+}
+
+// runSandboxAgent serves a minimal ACP JSON-RPC 2.0 stdio agent inside
+// hardened sandboxes (ao-sandbox). It completes headless acp-broker initialize
+// and session/new bootstrap cleanly; when AO_EGRESS_URL is configured, each
+// session/prompt executes a real multi-turn LLM + confined /workspace tool
+// loop against ao-egress (/v1/llm/chat/completions) and streams real
+// session/update notifications and token usage.
 func runSandboxAgent(_ []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	if err := serveSandboxAgent(ctx, os.Stdin, os.Stdout, os.Getenv("AO_SESSION_ID")); err != nil {
+	wd, _ := os.Getwd()
+	cfg := sandboxAgentConfig{
+		SessionID:    os.Getenv("AO_SESSION_ID"),
+		EgressURL:    os.Getenv("AO_EGRESS_URL"),
+		SessionToken: os.Getenv("AO_SESSION_TOKEN"),
+		Model:        os.Getenv("AO_MODEL"),
+		Workdir:      wd,
+	}
+	if err := serveSandboxAgentWithConfig(ctx, os.Stdin, os.Stdout, cfg); err != nil {
 		return 1
 	}
 	return 0
 }
 
 func serveSandboxAgent(ctx context.Context, r io.Reader, w io.Writer, defaultSessionID string) error {
+	return serveSandboxAgentWithConfig(ctx, r, w, sandboxAgentConfig{
+		SessionID: defaultSessionID,
+	})
+}
+
+type sandboxChatMessage struct {
+	Role       string            `json:"role"`
+	Content    any               `json:"content,omitempty"`
+	ToolCalls  []sandboxToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string            `json:"tool_call_id,omitempty"`
+	Name       string            `json:"name,omitempty"`
+}
+
+type sandboxToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+func serveSandboxAgentWithConfig(ctx context.Context, r io.Reader, w io.Writer, cfg sandboxAgentConfig) error {
 	lines := make(chan []byte, 4)
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -59,10 +110,28 @@ func serveSandboxAgent(ctx context.Context, r io.Reader, w io.Writer, defaultSes
 		}
 	}()
 
-	sessionID := strings.TrimSpace(defaultSessionID)
+	sessionID := strings.TrimSpace(cfg.SessionID)
 	if sessionID == "" {
 		sessionID = newSandboxSessionID()
 	}
+	egressURL := strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/")
+	sessionTok := strings.TrimSpace(cfg.SessionToken)
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = "default"
+	}
+	workdir := strings.TrimSpace(cfg.Workdir)
+	if workdir == "" {
+		if wd, err := os.Getwd(); err == nil {
+			workdir = wd
+		}
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Minute}
+	}
+
+	var history []sandboxChatMessage
 
 	writeMsg := func(msg any) error {
 		b, err := json.Marshal(msg)
@@ -114,6 +183,14 @@ func serveSandboxAgent(ctx context.Context, r io.Reader, w io.Writer, defaultSes
 					}
 				}
 			case "session/new":
+				var p struct {
+					Cwd string `json:"cwd"`
+				}
+				if json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.Cwd) != "" {
+					if info, err := os.Stat(strings.TrimSpace(p.Cwd)); err == nil && info.IsDir() {
+						workdir = strings.TrimSpace(p.Cwd)
+					}
+				}
 				if hasID {
 					if err := writeMsg(map[string]any{
 						"jsonrpc": "2.0",
@@ -142,29 +219,77 @@ func serveSandboxAgent(ctx context.Context, r io.Reader, w io.Writer, defaultSes
 					}
 				}
 			case "session/prompt":
-				if err := writeMsg(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": sessionID,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content": map[string]string{
-								"type": "text",
-								"text": "Interactive sandbox session is active and ready.",
+				if egressURL == "" {
+					if err := writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content": map[string]string{
+									"type": "text",
+									"text": "Interactive sandbox session is active and ready.",
+								},
 							},
 						},
-					},
-				}); err != nil {
-					return err
+					}); err != nil {
+						return err
+					}
+					if hasID {
+						if err := writeMsg(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"result": map[string]any{
+								"stopReason": "end_turn",
+							},
+						}); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+
+				promptText := extractSandboxPromptText(req.Params)
+				if promptText == "" {
+					if hasID {
+						if err := writeMsg(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"error": map[string]any{
+								"code":    -32602,
+								"message": "empty prompt",
+							},
+						}); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+
+				history = append(history, sandboxChatMessage{Role: "user", Content: promptText})
+				res, updatedHist, turnErr := runSandboxLLMTurn(ctx, client, egressURL, sessionTok, sessionID, model, workdir, history, writeMsg)
+				history = updatedHist
+				if turnErr != nil {
+					if hasID {
+						if err := writeMsg(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"error": map[string]any{
+								"code":    -32000,
+								"message": turnErr.Error(),
+							},
+						}); err != nil {
+							return err
+						}
+					}
+					continue
 				}
 				if hasID {
 					if err := writeMsg(map[string]any{
 						"jsonrpc": "2.0",
 						"id":      req.ID,
-						"result": map[string]any{
-							"stopReason": "end_turn",
-						},
+						"result":  res,
 					}); err != nil {
 						return err
 					}
@@ -195,6 +320,368 @@ func serveSandboxAgent(ctx context.Context, r io.Reader, w io.Writer, defaultSes
 			}
 		}
 	}
+}
+
+func extractSandboxPromptText(raw json.RawMessage) string {
+	var params map[string]any
+	if err := json.Unmarshal(raw, &params); err != nil || params == nil {
+		return ""
+	}
+	if s, ok := params["text"].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	switch p := params["prompt"].(type) {
+	case string:
+		return strings.TrimSpace(p)
+	case []any:
+		var parts []string
+		for _, item := range p {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if txt, ok := m["text"].(string); ok && strings.TrimSpace(txt) != "" {
+				parts = append(parts, txt)
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	return ""
+}
+
+func sandboxEgressChatURL(base string) string {
+	b := strings.TrimRight(strings.TrimSpace(base), "/")
+	switch {
+	case strings.HasSuffix(b, "/chat/completions"):
+		return b
+	case strings.HasSuffix(b, "/v1/llm"):
+		return b + "/chat/completions"
+	default:
+		return b + "/v1/llm/chat/completions"
+	}
+}
+
+func sandboxWorkspaceTools() []map[string]any {
+	return []map[string]any{
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "read_file",
+				"description": "Read a UTF-8 file relative to the sandbox workspace.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path": map[string]any{"type": "string"},
+					},
+					"required": []string{"path"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "write_file",
+				"description": "Write UTF-8 text to a file relative to the sandbox workspace.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":    map[string]any{"type": "string"},
+						"content": map[string]any{"type": "string"},
+					},
+					"required": []string{"path", "content"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "list_files",
+				"description": "List entries inside a directory relative to the sandbox workspace.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+	}
+}
+
+func runSandboxLLMTurn(
+	ctx context.Context,
+	client *http.Client,
+	egressURL string,
+	sessionTok string,
+	sessionID string,
+	model string,
+	workdir string,
+	history []sandboxChatMessage,
+	writeMsg func(any) error,
+) (map[string]any, []sandboxChatMessage, error) {
+	endpoint := sandboxEgressChatURL(egressURL)
+	tools := sandboxWorkspaceTools()
+	var totalIn, totalOut int64
+
+	for step := range maxSandboxToolIterations {
+		payload := map[string]any{
+			"model":    model,
+			"messages": history,
+			"tools":    tools,
+			"stream":   false,
+		}
+		rawReq, err := json.Marshal(payload)
+		if err != nil {
+			return nil, history, err
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq)) // #nosec G704 -- operator-configured AO_EGRESS_URL
+		if err != nil {
+			return nil, history, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json")
+		httpReq.Header.Set("X-Ortus-Session-Mode", "interactive")
+		if sessionTok != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+sessionTok)
+		}
+
+		resp, err := client.Do(httpReq) // #nosec G704 -- operator-configured AO_EGRESS_URL
+		if err != nil {
+			return nil, history, fmt.Errorf("egress request failed: %w", err)
+		}
+		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, maxSandboxAgentRespBytes))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return nil, history, fmt.Errorf("read egress response: %w", rerr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, history, fmt.Errorf("egress HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		}
+
+		var parsed struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
+					Content   string            `json:"content"`
+					ToolCalls []sandboxToolCall `json:"tool_calls"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int64 `json:"prompt_tokens"`
+				CompletionTokens int64 `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(rawResp, &parsed); err != nil {
+			return nil, history, fmt.Errorf("decode egress response: %w", err)
+		}
+		totalIn += parsed.Usage.PromptTokens
+		totalOut += parsed.Usage.CompletionTokens
+
+		var text string
+		var calls []sandboxToolCall
+		if len(parsed.Choices) > 0 {
+			text = parsed.Choices[0].Message.Content
+			calls = parsed.Choices[0].Message.ToolCalls
+		}
+		history = append(history, sandboxChatMessage{
+			Role:      "assistant",
+			Content:   text,
+			ToolCalls: calls,
+		})
+
+		if text != "" || len(calls) == 0 {
+			upd := map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]string{
+					"type": "text",
+					"text": text,
+				},
+			}
+			if totalIn > 0 || totalOut > 0 {
+				upd["usage"] = map[string]any{
+					"input_tokens":  totalIn,
+					"output_tokens": totalOut,
+				}
+			}
+			if err := writeMsg(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": sessionID,
+					"update":    upd,
+				},
+			}); err != nil {
+				return nil, history, err
+			}
+		}
+
+		if len(calls) == 0 {
+			return map[string]any{
+				"stopReason": "end_turn",
+				"usage": map[string]any{
+					"inputTokens":  totalIn,
+					"outputTokens": totalOut,
+					"totalTokens":  totalIn + totalOut,
+				},
+			}, history, nil
+		}
+
+		for _, tc := range calls {
+			toolOut, toolErr := executeSandboxWorkspaceTool(workdir, tc.Function.Name, tc.Function.Arguments)
+			status := "completed"
+			if toolErr != nil {
+				status = "failed"
+				toolOut = "error: " + toolErr.Error()
+			}
+			if err := writeMsg(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": sessionID,
+					"update": map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    tc.ID,
+						"title":         tc.Function.Name,
+						"status":        status,
+					},
+				},
+			}); err != nil {
+				return nil, history, err
+			}
+			history = append(history, sandboxChatMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    toolOut,
+			})
+		}
+
+		if step == maxSandboxToolIterations-1 {
+			return map[string]any{
+				"stopReason": "max_turn_requests",
+				"usage": map[string]any{
+					"inputTokens":  totalIn,
+					"outputTokens": totalOut,
+					"totalTokens":  totalIn + totalOut,
+				},
+			}, history, nil
+		}
+	}
+
+	return map[string]any{
+		"stopReason": "end_turn",
+		"usage": map[string]any{
+			"inputTokens":  totalIn,
+			"outputTokens": totalOut,
+			"totalTokens":  totalIn + totalOut,
+		},
+	}, history, nil
+}
+
+func executeSandboxWorkspaceTool(workdir, name, rawArgs string) (string, error) {
+	var args map[string]any
+	if strings.TrimSpace(rawArgs) != "" {
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return "", fmt.Errorf("invalid tool arguments: %w", err)
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	relPath, _ := args["path"].(string)
+
+	// Normalize bare or qualified names (e.g. "sandbox__write_file" -> "write_file").
+	if _, after, ok := strings.Cut(name, "__"); ok {
+		name = after
+	}
+
+	switch name {
+	case "read_file":
+		target, err := confineSandboxPath(workdir, relPath)
+		if err != nil {
+			return "", err
+		}
+		f, err := os.Open(target) // #nosec G304 -- confined to workspace root
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = f.Close() }()
+		b, err := io.ReadAll(io.LimitReader(f, maxSandboxFileReadBytes))
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+
+	case "write_file":
+		target, err := confineSandboxPath(workdir, relPath)
+		if err != nil {
+			return "", err
+		}
+		content, _ := args["content"].(string)
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("wrote %d bytes to %s", len(content), relPath), nil
+
+	case "list_files":
+		if strings.TrimSpace(relPath) == "" {
+			relPath = "."
+		}
+		target, err := confineSandboxPath(workdir, relPath)
+		if err != nil {
+			return "", err
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			return "", err
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			n := e.Name()
+			if e.IsDir() {
+				n += "/"
+			}
+			names = append(names, n)
+		}
+		slices.Sort(names)
+		return strings.Join(names, "\n"), nil
+
+	default:
+		return "", fmt.Errorf("unsupported workspace tool %q", name)
+	}
+}
+
+func confineSandboxPath(workdir, rel string) (string, error) {
+	if strings.TrimSpace(workdir) == "" {
+		return "", errors.New("workspace directory is not configured")
+	}
+	root, err := filepath.Abs(workdir)
+	if err != nil {
+		return "", err
+	}
+	if realRoot, rerr := filepath.EvalSymlinks(root); rerr == nil {
+		root = realRoot
+	}
+	cleanRel := strings.TrimSpace(rel)
+	if cleanRel == "" {
+		return "", errors.New("path is required")
+	}
+	if filepath.IsAbs(cleanRel) {
+		return "", fmt.Errorf("path %q must be relative to workspace", rel)
+	}
+	candidate := filepath.Clean(filepath.Join(root, cleanRel))
+	if candidate != root && !strings.HasPrefix(candidate, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace root", rel)
+	}
+	if resolved, rerr := filepath.EvalSymlinks(candidate); rerr == nil {
+		if resolved != root && !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+			return "", fmt.Errorf("symlink %q escapes workspace root", rel)
+		}
+	}
+	return candidate, nil
 }
 
 func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {

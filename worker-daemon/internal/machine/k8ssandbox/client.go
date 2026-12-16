@@ -770,3 +770,20 @@ func (c *Client) ListSandboxWarmPools(ctx context.Context, ns string) (*SandboxW
 func (c *Client) DeleteSandboxClaim(ctx context.Context, ns, name string) error {
 	return c.doJSON(ctx, http.MethodDelete, claimItemPath(ns, name), "", nil, nil)
 }
+
+// GetPodIP fetches core/v1 Pod status.podIP for podName in namespace ns.
+func (c *Client) GetPodIP(ctx context.Context, ns, podName string) (string, error) {
+	if strings.TrimSpace(podName) == "" {
+		return "", errors.New("k8s-sandbox: pod name is required")
+	}
+	var pod struct {
+		Status struct {
+			PodIP string `json:"podIP"`
+		} `json:"status"`
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", url.PathEscape(ns), url.PathEscape(podName))
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &pod); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(pod.Status.PodIP), nil
+}

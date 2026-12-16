@@ -65,6 +65,11 @@ type Options struct {
 	// restricted sandboxes. Both default to 1000 and must be > 0 if set.
 	RunAsUser  int64
 	RunAsGroup int64
+	// RuntimeClass optionally overrides the required Kubernetes RuntimeClassName.
+	// When nil, RuntimeClassGVisor ("gvisor") is enforced fail-closed. Explicit
+	// "" or "runc" permits local dev clusters while preserving all PodSecurity:
+	// restricted invariants.
+	RuntimeClass *string
 	// ReadyTimeout bounds waiting for a Sandbox or SandboxClaim to become Ready.
 	ReadyTimeout time.Duration
 	// PollInterval sets the interval between readiness polls.
@@ -90,6 +95,7 @@ type Backend struct {
 	workerID       string
 	runAsUser      int64
 	runAsGroup     int64
+	runtimeClass   string
 	readyTimeout   time.Duration
 	pollInterval   time.Duration
 	forwarderHost  string
@@ -129,6 +135,10 @@ func New(opt Options) (*Backend, error) {
 	} else if gid < 0 {
 		return nil, fmt.Errorf("k8s-sandbox: run_as_group must be positive, got %d", gid)
 	}
+	runtimeClass := RuntimeClassGVisor
+	if opt.RuntimeClass != nil {
+		runtimeClass = *opt.RuntimeClass
+	}
 	readyTimeout := opt.ReadyTimeout
 	if readyTimeout <= 0 {
 		readyTimeout = DefaultReadyTimeout
@@ -157,6 +167,7 @@ func New(opt Options) (*Backend, error) {
 		workerID:       opt.WorkerID,
 		runAsUser:      uid,
 		runAsGroup:     gid,
+		runtimeClass:   runtimeClass,
 		readyTimeout:   readyTimeout,
 		pollInterval:   pollInterval,
 		forwarderHost:  opt.ForwarderHost,
@@ -305,7 +316,7 @@ func (b *Backend) createViaClaim(ctx context.Context, claimName string, labels, 
 		cleanup(boundName)
 		return nil, err
 	}
-	if err := ValidateSandboxSecurity(sb); err != nil {
+	if err := ValidateSandboxSecurityWithRuntimeClass(sb, b.runtimeClass); err != nil {
 		cleanup(boundName)
 		return nil, err
 	}
@@ -318,7 +329,7 @@ func (b *Backend) createDirectSandbox(ctx context.Context, k8sName string, spec 
 		return nil, errors.New("k8s-sandbox: no container image configured (set run.image or k8s_sandbox.image)")
 	}
 	sb := b.buildSandbox(k8sName, spec, image, labels, annotations)
-	if err := ValidateSandboxSecurity(sb); err != nil {
+	if err := ValidateSandboxSecurityWithRuntimeClass(sb, b.runtimeClass); err != nil {
 		return nil, err
 	}
 	if _, err := b.client.CreateSandbox(ctx, b.namespace, sb); err != nil {
@@ -331,7 +342,7 @@ func (b *Backend) createDirectSandbox(ctx context.Context, k8sName string, spec 
 		cancel()
 		return nil, err
 	}
-	if err := ValidateSandboxSecurity(ready); err != nil {
+	if err := ValidateSandboxSecurityWithRuntimeClass(ready, b.runtimeClass); err != nil {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		_ = b.client.DeleteSandbox(dctx, b.namespace, k8sName)
 		cancel()
@@ -348,7 +359,11 @@ func (b *Backend) resolveImage(pack string) string {
 }
 
 func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, labels, annotations map[string]string) *Sandbox {
-	runtimeClass := RuntimeClassGVisor
+	var runtimeClassPtr *string
+	if b.runtimeClass != "" {
+		rc := b.runtimeClass
+		runtimeClassPtr = &rc
+	}
 	automount := false
 	runAsNonRoot := true
 	allowPrivEsc := false
@@ -413,7 +428,7 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 					Labels: podLabels,
 				},
 				Spec: PodSpec{
-					RuntimeClassName:             &runtimeClass,
+					RuntimeClassName:             runtimeClassPtr,
 					AutomountServiceAccountToken: &automount,
 					SecurityContext: &PodSecurityContext{
 						RunAsNonRoot:   &runAsNonRoot,
@@ -540,7 +555,7 @@ func (b *Backend) Reopen(ctx context.Context, spec machine.Spec) (machine.Machin
 			return nil, err
 		}
 	}
-	if err := ValidateSandboxSecurity(sb); err != nil {
+	if err := ValidateSandboxSecurityWithRuntimeClass(sb, b.runtimeClass); err != nil {
 		return nil, err
 	}
 	if claimName == "" {
@@ -728,6 +743,14 @@ func (m *Machine) SandboxName() string { return m.sandboxName }
 
 // PodName returns the Kubernetes Pod name targeted by exec.
 func (m *Machine) PodName() string { return m.podName }
+
+// PodIP queries the Kubernetes API for this sandbox pod's cluster-routable IP.
+func (m *Machine) PodIP(ctx context.Context) (string, error) {
+	if m == nil || m.b == nil || m.b.client == nil {
+		return "", errors.New("k8s-sandbox: machine has no Kubernetes client")
+	}
+	return m.b.client.GetPodIP(ctx, m.b.namespace, m.podName)
+}
 
 // GuestAddr implements [machine.Machine], returning the host:port endpoint for
 // forward inside the sandbox without injecting raw credentials.

@@ -348,4 +348,78 @@ while :; do sleep 1; done
 	if !ok || mode != "600" || len(tok) != 64 {
 		t.Fatalf("unexpected captured viewer token file info %q (want mode 600 and 64-char hex token)", captured)
 	}
+	if handle.ViewerToken != tok {
+		t.Fatalf("handle.ViewerToken = %q, want %q", handle.ViewerToken, tok)
+	}
+}
+
+type podIPRecordingMachine struct {
+	*recordingMachine
+	podIP string
+}
+
+func (m *podIPRecordingMachine) PodIP(_ context.Context) (string, error) {
+	return m.podIP, nil
+}
+
+func TestACPBrokerStarterBindsAllInterfacesAndAdvertisesPodIP(t *testing.T) {
+	t.Parallel()
+
+	rec := &recordingMachine{name: "sb-pod-1", execCh: make(chan struct{}, 2)}
+	podMach := &podIPRecordingMachine{recordingMachine: rec, podIP: "10.244.0.42"}
+
+	starter := NewACPBrokerStarter(ACPBrokerConfig{
+		MachineLookup: func(id string) (machine.Machine, bool) {
+			if id == "sb-pod-1" {
+				return podMach, true
+			}
+			return nil, false
+		},
+		ControlPlaneURL: "http://ao-control:8793",
+		EgressURL:       "http://ao-egress:7691",
+		ACPURL:          "http://ao-acp:7692",
+	})
+
+	handle, err := starter.Start(context.Background(), BrokerSpec{
+		SessionID:   "sess-pod-ip",
+		Sandbox:     SandboxHandle{ID: "sb-pod-1", Backend: "k8s-sandbox"},
+		SessionMode: SessionModeInteractive,
+		Model:       "claude-sonnet",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = handle.Stop(stopCtx)
+	}()
+
+	if handle.URL != "http://10.244.0.42:7700" {
+		t.Fatalf("BrokerHandle.URL = %q, want http://10.244.0.42:7700", handle.URL)
+	}
+	if len(handle.ViewerToken) != 64 {
+		t.Fatalf("BrokerHandle.ViewerToken len = %d, want 64", len(handle.ViewerToken))
+	}
+
+	select {
+	case <-rec.execCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for machine.Exec")
+	}
+	rec.mu.Lock()
+	execSpec := rec.execs[0]
+	rec.mu.Unlock()
+	if !slices.Contains(execSpec.Argv, "0.0.0.0:7700") {
+		t.Fatalf("argv = %v, want 0.0.0.0:7700 bind for cross-pod reachability", execSpec.Argv)
+	}
+	for _, wantEnv := range []string{
+		"AO_EGRESS_URL=http://ao-egress:7691",
+		"AO_ACP_URL=http://ao-acp:7692",
+		"AO_MODEL=claude-sonnet",
+	} {
+		if !slices.Contains(execSpec.Env, wantEnv) {
+			t.Fatalf("env = %v, missing %q", execSpec.Env, wantEnv)
+		}
+	}
 }

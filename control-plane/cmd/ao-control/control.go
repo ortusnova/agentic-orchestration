@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -289,20 +291,32 @@ func buildControlRuntime(
 		cleanupOnErr()
 		return nil, fmt.Errorf("hatchet lease client: %w", err)
 	}
+	liveInteractive := strings.TrimSpace(cfg.HatchetURL) != "" ||
+		strings.TrimSpace(cfg.SplitEgressURL) != "" ||
+		strings.TrimSpace(cfg.SplitACPURL) != "" ||
+		egressGate != nil ||
+		acpGW != nil
 	sessMgr, err := apihttp.NewInteractiveSessionManager(apihttp.InteractiveSessionConfig{
-		Store:        st,
-		Escalations:  st,
-		FilesPolicy:  fpEngine,
-		Catalog:      catalog,
-		Hatchet:      hatchetLease,
-		OTLP:         interactiveOTLP,
-		DeployEnv:    cfg.DeployEnv,
-		DefaultModel: cfg.DefaultInteractiveModel,
-		Logger:       log,
+		Store:               st,
+		Escalations:         st,
+		FilesPolicy:         fpEngine,
+		Catalog:             catalog,
+		Hatchet:             hatchetLease,
+		OTLP:                interactiveOTLP,
+		DisableEchoFallback: liveInteractive,
+		DeployEnv:           cfg.DeployEnv,
+		DefaultModel:        cfg.DefaultInteractiveModel,
+		Logger:              log,
 	})
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive session manager: %w", err)
+	}
+	if promptRunner, prErr := buildInteractivePromptRunner(cfg, resolvedControlToken, egressGate, sessMgr); prErr != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("interactive prompt runner: %w", prErr)
+	} else if promptRunner != nil {
+		sessMgr.SetPromptRunner(promptRunner)
 	}
 	reaper, err := apihttp.NewIdleSessionReaper(apihttp.IdleSessionReaperConfig{
 		Manager:  sessMgr,
@@ -503,6 +517,9 @@ func buildFilesPolicyEngine(cfg Config, catalog *workclass.Catalog, resolvedCont
 		}
 		pol = loaded
 	}
+	if len(pol.SessionProfiles) == 0 {
+		pol.SessionProfiles = filespolicy.DefaultSessionProfiles()
+	}
 	secret := firstNonEmpty(cfg.FilesSigningSecret, resolvedControlToken)
 	if secret == "" {
 		buf := make([]byte, 32)
@@ -662,6 +679,191 @@ func buildCrossRoleClients(
 	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, nil
 }
 
+// buildInteractivePromptRunner wires live interactive prompt execution so
+// ExecutePrompt forwards to the session's registered acp-broker when available
+// and executes real LLM inference through ao-egress (/v1/llm/chat/completions)
+// without ever silently falling back to a synthetic echo stub.
+func buildInteractivePromptRunner(
+	cfg Config,
+	resolvedControlToken string,
+	egressGate *egress.Gate,
+	sessMgr *apihttp.InteractiveSessionManager,
+) (apihttp.PromptRunner, error) {
+	egressBase := strings.TrimRight(strings.TrimSpace(cfg.SplitEgressURL), "/")
+	if egressGate == nil && egressBase == "" {
+		return nil, nil
+	}
+	egressTok := resolvedControlToken
+	if egressGate == nil && strings.TrimSpace(cfg.SplitEgressTokenFile) != "" {
+		s, err := readTrimmedSecret(cfg.SplitEgressTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("read egress token file: %w", err)
+		}
+		egressTok = s
+	}
+	httpClient := &http.Client{Timeout: 2 * time.Minute}
+
+	return func(ctx context.Context, sess domain.Session, promptText string, onUpdate func(map[string]any)) (map[string]any, error) {
+		if strings.TrimSpace(sess.BrokerURL) != "" && sessMgr != nil {
+			brokerRes, brokerErr := sessMgr.ForwardPromptToBroker(ctx, sess, promptText, onUpdate)
+			if brokerErr == nil && hasPositiveUsage(brokerRes["usage"]) {
+				return brokerRes, nil
+			}
+			// If the broker itself returned a prompt error (not merely missing
+			// egress config inside an offline broker), propagate it fail-closed.
+			if brokerErr != nil && !strings.Contains(brokerErr.Error(), "broker_unreachable") {
+				return nil, brokerErr
+			}
+		}
+
+		model := strings.TrimSpace(sess.Model)
+		if model == "" {
+			model = strings.TrimSpace(cfg.DefaultInteractiveModel)
+		}
+		if model == "" {
+			model = "default"
+		}
+		reqBody, err := json.Marshal(map[string]any{
+			"model": model,
+			"messages": []map[string]string{
+				{"role": "user", "content": promptText},
+			},
+			"stream": false,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		var statusCode int
+		var rawResp []byte
+		if egressGate != nil {
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://in-process"+egress.GatewayChatPath, bytes.NewReader(reqBody))
+			if err != nil {
+				return nil, err
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Accept", "application/json")
+			httpReq.Header.Set("X-Ortus-Session-Mode", apihttp.SessionModeInteractive)
+			if egressTok != "" {
+				httpReq.Header.Set("Authorization", "Bearer "+egressTok)
+			}
+			rec := newInProcessResponseRecorder()
+			egressGate.ServeHTTP(rec, httpReq)
+			statusCode = rec.status
+			rawResp = rec.body.Bytes()
+		} else {
+			endpoint := egressBase + egress.GatewayChatPath
+			if strings.HasSuffix(egressBase, "/v1/llm") {
+				endpoint = egressBase + "/chat/completions"
+			}
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody)) // #nosec G704 -- operator-configured split egress URL
+			if err != nil {
+				return nil, err
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Accept", "application/json")
+			httpReq.Header.Set("X-Ortus-Session-Mode", apihttp.SessionModeInteractive)
+			if egressTok != "" {
+				httpReq.Header.Set("Authorization", "Bearer "+egressTok)
+			}
+			resp, err := httpClient.Do(httpReq) // #nosec G704 -- operator-configured split egress URL
+			if err != nil {
+				return nil, fmt.Errorf("interactive prompt egress request failed: %w", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			statusCode = resp.StatusCode
+			rawResp, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			if err != nil {
+				return nil, fmt.Errorf("interactive prompt read egress response: %w", err)
+			}
+		}
+
+		if statusCode < 200 || statusCode >= 300 {
+			return nil, fmt.Errorf("interactive prompt egress HTTP %d: %s", statusCode, strings.TrimSpace(string(rawResp)))
+		}
+		var parsed struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int64 `json:"prompt_tokens"`
+				CompletionTokens int64 `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(rawResp, &parsed); err != nil {
+			return nil, fmt.Errorf("interactive prompt decode egress response: %w", err)
+		}
+		reply := ""
+		if len(parsed.Choices) > 0 {
+			reply = parsed.Choices[0].Message.Content
+		}
+		usageMap := map[string]any{
+			"inputTokens":  parsed.Usage.PromptTokens,
+			"outputTokens": parsed.Usage.CompletionTokens,
+			"totalTokens":  parsed.Usage.PromptTokens + parsed.Usage.CompletionTokens,
+		}
+		if onUpdate != nil {
+			onUpdate(map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": reply},
+				"usage": map[string]any{
+					"input_tokens":  parsed.Usage.PromptTokens,
+					"output_tokens": parsed.Usage.CompletionTokens,
+				},
+			})
+		}
+		return map[string]any{
+			"stopReason": "end_turn",
+			"output":     reply,
+			"usage":      usageMap,
+		}, nil
+	}, nil
+}
+
+func hasPositiveUsage(v any) bool {
+	u, ok := v.(map[string]any)
+	if !ok || len(u) == 0 {
+		return false
+	}
+	for _, k := range []string{"inputTokens", "outputTokens", "totalTokens", "input_tokens", "output_tokens"} {
+		switch n := u[k].(type) {
+		case int:
+			if n > 0 {
+				return true
+			}
+		case int64:
+			if n > 0 {
+				return true
+			}
+		case float64:
+			if n > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type inProcessResponseRecorder struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func newInProcessResponseRecorder() *inProcessResponseRecorder {
+	return &inProcessResponseRecorder{
+		header: make(http.Header),
+		status: http.StatusOK,
+	}
+}
+
+func (r *inProcessResponseRecorder) Header() http.Header         { return r.header }
+func (r *inProcessResponseRecorder) WriteHeader(code int)        { r.status = code }
+func (r *inProcessResponseRecorder) Write(p []byte) (int, error) { return r.body.Write(p) }
+
 func buildHatchetReader(cfg Config) (apihttp.HatchetReader, error) {
 	if strings.TrimSpace(cfg.HatchetURL) == "" || strings.TrimSpace(cfg.HatchetTenant) == "" {
 		return nil, nil
@@ -746,12 +948,8 @@ func resolveSpecStoreRemote(cfg Config, catalog *workclass.Catalog) (string, str
 	if strings.Contains(repo, "://") || strings.HasPrefix(repo, "/") {
 		return repo, branch
 	}
-	// Owner/repo slug -> HTTPS git remote URL.
-	slug := strings.TrimSuffix(strings.TrimPrefix(repo, "/"), ".git")
-	if strings.EqualFold(strings.TrimSpace(cfg.ForgeKind), "forgejo") && strings.TrimSpace(cfg.ForgeURL) != "" {
-		return strings.TrimRight(strings.TrimSpace(cfg.ForgeURL), "/") + "/" + slug + ".git", branch
-	}
-	return "https://github.com/" + slug + ".git", branch
+	// Owner/repo slug -> HTTP(S) git remote URL.
+	return forgeGitCloneURL(cfg, repo), branch
 }
 
 func buildRemoteTaskDispatcher(cfg Config) (apihttp.TaskDispatcher, error) {

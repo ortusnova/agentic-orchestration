@@ -1,0 +1,118 @@
+# PodSecurity: restricted SandboxTemplate for local kind development.
+# Preserves readOnlyRootFilesystem: true, non-root UID 1000, drop ALL,
+# automountServiceAccountToken: false, RuntimeDefault seccomp, writable /workspace
+# and /tmp, and zero Secret mounts, while omitting runtimeClassName so kind's runc
+# executes sandboxes without KVM or host-specific runtimes.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: ao-sandbox-dev
+  namespace: agent-sandboxes
+  labels:
+    app.kubernetes.io/component: sandbox-template
+    app.kubernetes.io/instance: agent-sandbox
+    app.kubernetes.io/name: ao-sandbox-dev
+    app.kubernetes.io/part-of: agent-sandbox
+spec:
+  networkPolicyManagement: Unmanaged
+  envVarsInjectionPolicy: Disallowed
+  volumeClaimTemplatesPolicy: Disallowed
+  failedPodPolicy: Recreate
+  service: false
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/component: sandbox
+        app.kubernetes.io/instance: agent-sandbox
+        app.kubernetes.io/name: ao-sandbox-dev
+        app.kubernetes.io/part-of: agent-sandbox
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandbox
+          image: localhost/ao-dev/ao-sandbox:dev
+          imagePullPolicy: Never
+          command:
+            - /bin/sh
+            - -c
+            - "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+          workingDir: /workspace
+          env:
+            - name: HOME
+              value: /workspace
+            - name: TMPDIR
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/cache
+            - name: GOPATH
+              value: /tmp/go
+            - name: GOCACHE
+              value: /tmp/go-build
+            - name: GOMODCACHE
+              value: /tmp/go/pkg/mod
+            - name: UV_CACHE_DIR
+              value: /tmp/uv-cache
+            - name: npm_config_cache
+              value: /tmp/npm-cache
+            - name: GIT_TERMINAL_PROMPT
+              value: "0"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-certificates.crt
+            - name: HTTP_PROXY
+              value: http://ao-egress.ao-dev.svc.cluster.local:7691
+            - name: HTTPS_PROXY
+              value: http://ao-egress.ao-dev.svc.cluster.local:7691
+            - name: NO_PROXY
+              value: localhost,127.0.0.1,.svc,.svc.cluster.local
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+              ephemeral-storage: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: worker-share
+              mountPath: /run/worker
+            - name: tmp
+              mountPath: /tmp
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-bundle.crt
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: worker-share
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: ca-bundle
+          configMap:
+            name: dev-ca-bundle

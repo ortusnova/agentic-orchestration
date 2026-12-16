@@ -115,9 +115,10 @@ type gatewayBreakers struct {
 }
 
 type gatewayBreaker struct {
-	failures  int
-	openUntil time.Time
-	probing   bool
+	failures   int
+	openUntil  time.Time
+	probing    bool
+	lastStatus int
 }
 
 func newGatewayBreakers(now func() time.Time) *gatewayBreakers {
@@ -160,6 +161,10 @@ func (b *gatewayBreakers) success(key string) {
 // failureOfClass records one pre-stream failure of class c and reports whether
 // the circuit just opened.
 func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
+	return b.failureWithStatus(key, c, 0)
+}
+
+func (b *gatewayBreakers) failureWithStatus(key string, c FailureClass, status int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.state[key]
@@ -169,6 +174,9 @@ func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 	}
 	st.probing = false
 	st.failures++
+	if status != 0 {
+		st.lastStatus = status
+	}
 	threshold := gatewayBreakerThreshold
 	if c == FailureAuthConfigError {
 		threshold = 1
@@ -178,6 +186,15 @@ func (b *gatewayBreakers) failureOfClass(key string, c FailureClass) bool {
 	}
 	st.openUntil = b.now().Add(gatewayBreakerCooldown)
 	return true
+}
+
+func (b *gatewayBreakers) lastFailureStatus(key string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st, ok := b.state[key]; ok {
+		return st.lastStatus
+	}
+	return 0
 }
 
 var errClientCanceled = errors.New("gateway client context canceled")
@@ -542,6 +559,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 
 	var lastErr string
 	var lastStatus int
+	var skippedStatus int
 	lastFailure := FailureRetryableFailover
 	tried := 0
 	for _, candidate := range candidates {
@@ -559,6 +577,9 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		key := target.Backend
 		allowed, probing := g.breakers.acquire(key)
 		if !allowed {
+			if st := g.breakers.lastFailureStatus(key); st != 0 {
+				skippedStatus = st
+			}
 			g.log.Info("egress gateway skips an unhealthy target", append(attrs,
 				slog.String("alias", alias.Name), slog.String("backend", target.Backend))...)
 			continue
@@ -639,7 +660,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 			tried++
 			// Trip the target's circuit, so a target that answered a
 			// pre-stream failure is not dialed again until its cooldown.
-			g.gatewayTargetFailed(attrs, alias, target, key, string(failure), snippet)
+			g.gatewayTargetFailedWithStatus(attrs, alias, target, key, string(failure), snippet, resp.StatusCode)
 			continue
 		}
 		g.breakers.success(key)
@@ -658,15 +679,28 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		return out
 	}
 
+	effectiveStatus := lastStatus
+	if effectiveStatus == 0 {
+		effectiveStatus = skippedStatus
+	}
 	reason := lastErr
-	if reason == "" && lastStatus != 0 {
-		reason = fmt.Sprintf("upstream HTTP %d", lastStatus)
+	if reason == "" && effectiveStatus != 0 {
+		reason = fmt.Sprintf("upstream HTTP %d", effectiveStatus)
 	}
 	g.log.Warn("egress gateway exhausted its targets", append(attrs,
 		slog.String("alias", alias.Name), slog.Int("tried", tried), slog.String("error", reason))...)
 	status := http.StatusBadGateway
-	if lastStatus == http.StatusTooManyRequests {
-		status = http.StatusServiceUnavailable
+	errType := "upstream_error"
+	errCode := "upstream_unavailable"
+	switch effectiveStatus {
+	case http.StatusTooManyRequests:
+		status = http.StatusTooManyRequests
+		errType = "rate_limit_error"
+		errCode = "rate_limit_exceeded"
+	case http.StatusUnauthorized:
+		status = http.StatusUnauthorized
+		errType = "authentication_error"
+		errCode = "authentication_error"
 	}
 	g.meter.otlp.emit(otlpEvent{
 		Start:        start,
@@ -690,14 +724,18 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(gatewayErrorBody{Error: gatewayErrorDetail{
 		Message: "every configured target of the alias " + alias.Name + " failed before answering",
-		Type:    "upstream_error",
-		Code:    "upstream_unavailable",
+		Type:    errType,
+		Code:    errCode,
 	}})
 	return nil
 }
 
 func (g *Gate) gatewayTargetFailed(attrs []any, alias GatewayAlias, target GatewayTarget, key, failure, detail string) {
-	opened := g.breakers.failureOfClass(key, FailureClass(failure))
+	g.gatewayTargetFailedWithStatus(attrs, alias, target, key, failure, detail, 0)
+}
+
+func (g *Gate) gatewayTargetFailedWithStatus(attrs []any, alias GatewayAlias, target GatewayTarget, key, failure, detail string, status int) {
+	opened := g.breakers.failureWithStatus(key, FailureClass(failure), status)
 	g.log.Warn("egress gateway failover", append(attrs,
 		slog.String("alias", alias.Name),
 		slog.String("backend", target.Backend),

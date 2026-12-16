@@ -42,21 +42,36 @@ func newOnDemandBundleSeeder(cfg Config, workStore *store.Store, bStore bundles.
 		log = slog.New(slog.DiscardHandler)
 	}
 	s := &onDemandBundleSeeder{
-		cfg:       cfg,
-		workStore: workStore,
-		bStore:    bStore,
-		log:       log,
-		gitBin:    "git",
-		cloneURLFn: func(c Config, repo string) string {
-			slug := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(repo), "/"), ".git")
-			if strings.EqualFold(strings.TrimSpace(c.ForgeKind), "forgejo") && strings.TrimSpace(c.ForgeURL) != "" {
-				return strings.TrimRight(strings.TrimSpace(c.ForgeURL), "/") + "/" + slug + ".git"
-			}
-			return "https://github.com/" + slug + ".git"
-		},
-		keyLock: make(map[string]*sync.Mutex),
+		cfg:        cfg,
+		workStore:  workStore,
+		bStore:     bStore,
+		log:        log,
+		gitBin:     "git",
+		cloneURLFn: forgeGitCloneURL,
+		keyLock:    make(map[string]*sync.Mutex),
 	}
 	return s.Seed
+}
+
+// forgeGitCloneURL maps an owner/repo slug to a Git HTTP(S) clone URL using
+// cfg.ForgeURL when configured for forgejo or a non-api.github.com GitHub-compatible
+// forge (such as an in-cluster fake-git fixture), preserving https://github.com/
+// as the default when ForgeURL is empty or points to api.github.com.
+func forgeGitCloneURL(c Config, repo string) string {
+	slug := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(repo), "/"), ".git")
+	forgeURL := strings.TrimSpace(c.ForgeURL)
+	forgeKind := strings.ToLower(strings.TrimSpace(c.ForgeKind))
+	if forgeURL != "" {
+		switch forgeKind {
+		case "forgejo":
+			return strings.TrimRight(forgeURL, "/") + "/" + slug + ".git"
+		case "github":
+			if parsed, err := url.Parse(forgeURL); err == nil && parsed.Host != "" && !strings.EqualFold(parsed.Hostname(), "api.github.com") {
+				return strings.TrimRight(forgeURL, "/") + "/" + slug + ".git"
+			}
+		}
+	}
+	return "https://github.com/" + slug + ".git"
 }
 
 func (s *onDemandBundleSeeder) lockForKey(key string) *sync.Mutex {

@@ -1465,11 +1465,18 @@ func (s *RemoteTaskService) evaluatePolicy(
 		signedApproved = verified
 	}
 
-	if wc.ID == workclass.PresetArchBoundary && !signedApproved {
+	if (wc.ID == workclass.PresetArchBoundary || wc.Gates.PreExecute == workclass.GateSignedApproval) && !signedApproved {
 		return workclass.WorkClass{}, nil, false, &RemoteTaskError{
 			Status:  http.StatusForbidden,
 			Code:    string(workclass.ReasonSignedApprovalReq),
-			Message: fmt.Sprintf("workclass %q requires server-verified signed human approval", workclass.PresetArchBoundary),
+			Message: fmt.Sprintf("workclass %q requires server-verified signed human approval", wc.ID),
+		}
+	}
+	if wc.Gates.PreExecute == workclass.GateHumanApproval && !signedApproved && !caller.HasRole(domain.RoleApprover) {
+		return workclass.WorkClass{}, nil, false, &RemoteTaskError{
+			Status:  http.StatusForbidden,
+			Code:    string(workclass.ReasonApprovalRequired),
+			Message: fmt.Sprintf("workclass %q requires human approver authorization", wc.ID),
 		}
 	}
 

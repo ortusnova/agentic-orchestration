@@ -59,11 +59,12 @@ func WorkflowDefinitionForBackend(deployEnv, backend string) (*v1.CreateWorkflow
 	}
 	b := strings.ToLower(strings.TrimSpace(backend))
 	req := hatchet.StepRequirements{DeployEnv: env}
-	if b == "gvisor" || b == "smolvm" {
-		req.Backend = b
-		if b == "smolvm" {
-			req.Nested = true
-		}
+	switch b {
+	case "gvisor", hatchet.BackendK8sSandbox:
+		req.Backend = hatchet.BackendK8sSandbox
+	case "smolvm":
+		req.Backend = "smolvm"
+		req.Nested = true
 	}
 	labels := req.DesiredWorkerLabels()
 	maxRuns := int32(1)

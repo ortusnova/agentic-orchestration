@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -165,5 +167,147 @@ func TestACPBrokerHeadlessInteractiveWithSandboxAgentStaysHealthy(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatal("timed out waiting for acp-broker to stop")
+	}
+}
+
+func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
+	t.Parallel()
+
+	workdir := t.TempDir()
+	turn := 0
+	var gotAuth string
+	egressSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/llm/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		turn++
+		w.Header().Set("Content-Type", "application/json")
+		if turn == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "tc-1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "write_file",
+								"arguments": `{"path":"hello.txt","content":"real-sandbox-turn\n"}`,
+							},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 8},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "Created hello.txt in /workspace.",
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 7},
+		})
+	}))
+	defer egressSrv.Close()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveSandboxAgentWithConfig(ctx, inR, outW, sandboxAgentConfig{
+			SessionID:    "sess-llm-1",
+			EgressURL:    egressSrv.URL,
+			SessionToken: "sess-tok-abc",
+			Model:        "claude-sonnet",
+			Workdir:      workdir,
+		})
+		_ = outW.Close()
+	}()
+
+	br := bufio.NewReader(outR)
+	send := func(msg map[string]any) {
+		b, _ := json.Marshal(msg)
+		_, _ = inW.Write(append(b, '\n'))
+	}
+	read := func() map[string]any {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(line, &out); err != nil {
+			t.Fatalf("decode %q: %v", string(line), err)
+		}
+		return out
+	}
+
+	send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": "sess-llm-1",
+			"prompt":    []map[string]any{{"type": "text", "text": "Write hello.txt"}},
+		},
+	})
+
+	var sawToolUpdate, sawTextUpdate bool
+	var finalRes map[string]any
+	for range 10 {
+		msg := read()
+		if msg["method"] == "session/update" {
+			params, _ := msg["params"].(map[string]any)
+			upd, _ := params["update"].(map[string]any)
+			switch upd["sessionUpdate"] {
+			case "tool_call_update":
+				if upd["status"] == "completed" && upd["title"] == "write_file" {
+					sawToolUpdate = true
+				}
+			case "agent_message_chunk":
+				content, _ := upd["content"].(map[string]any)
+				if content["text"] == "Created hello.txt in /workspace." {
+					sawTextUpdate = true
+				}
+			}
+			continue
+		}
+		if res, ok := msg["result"].(map[string]any); ok {
+			finalRes = res
+			break
+		}
+	}
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("serveSandboxAgentWithConfig: %v", err)
+	}
+
+	if gotAuth != "Bearer sess-tok-abc" {
+		t.Fatalf("egress Authorization = %q, want Bearer sess-tok-abc", gotAuth)
+	}
+	if !sawToolUpdate || !sawTextUpdate {
+		t.Fatalf("expected tool_call_update (%v) and agent_message_chunk (%v)", sawToolUpdate, sawTextUpdate)
+	}
+	usage, _ := finalRes["usage"].(map[string]any)
+	if usage["totalTokens"] != float64(47) {
+		t.Fatalf("usage = %+v, want totalTokens=47", usage)
+	}
+	gotFile, err := os.ReadFile(filepath.Join(workdir, "hello.txt"))
+	if err != nil || string(gotFile) != "real-sandbox-turn\n" {
+		t.Fatalf("workspace hello.txt = %q (err=%v), want real-sandbox-turn", string(gotFile), err)
+	}
+
+	// Path traversal outside workspace must fail closed.
+	if _, err := executeSandboxWorkspaceTool(workdir, "read_file", `{"path":"../etc/passwd"}`); err == nil {
+		t.Fatal("expected workspace escape to fail closed")
 	}
 }

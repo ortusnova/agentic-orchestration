@@ -458,6 +458,7 @@ impl.Bind(ref.component("ao_cli")) {
     owns = [
         impl.glob("control-plane/cmd/ao/*.go"),
         impl.glob("control-plane/internal/aocli/*.go"),
+        impl.glob("control-plane/internal/e2e/*.go"),
     ]
 }
 

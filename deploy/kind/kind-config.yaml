@@ -1,0 +1,37 @@
+# Local single-node kind cluster configuration for split-role agentic-orchestration development.
+# All extraPortMappings bind strictly to loopback (127.0.0.1) so nothing is exposed to the LAN.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # ao-control (embedded Svelte UI, Control API, WS /api/v1/acp) -> http://ao.localhost:8793
+      - containerPort: 30793
+        hostPort: 8793
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # Dex OIDC provider -> http://dex.localhost:5556/dex
+      - containerPort: 30556
+        hostPort: 5556
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # Hatchet frontend UI -> http://hatchet.localhost:8088
+      - containerPort: 30088
+        hostPort: 8088
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # fake-llm admin/HTTP -> http://fake-llm.localhost:8090
+      - containerPort: 30090
+        hostPort: 8090
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # fake-git smart-HTTP & GitHub-compatible REST -> http://fake-git.localhost:8091
+      - containerPort: 30091
+        hostPort: 8091
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # org-context MCP -> http://org-context.localhost:8092
+      - containerPort: 30092
+        hostPort: 8092
+        listenAddress: "127.0.0.1"
+        protocol: TCP

@@ -252,6 +252,19 @@ func (w *Worker) setConn(c *grpc.ClientConn) {
 	w.mu.Unlock()
 }
 
+// CloseConn clears and closes any active gRPC connection so subsequent Connect
+// calls establish a fresh transport instead of reusing a closing client.
+func (w *Worker) CloseConn() error {
+	w.mu.Lock()
+	c := w.conn
+	w.conn = nil
+	w.mu.Unlock()
+	if c != nil {
+		return c.Close()
+	}
+	return nil
+}
+
 // Actions are the step actions this worker registered.
 func (w *Worker) Actions() []string { return w.opts.Registry.Names() }
 
@@ -311,10 +324,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 	}
 	defer func() {
-		if c := w.Conn(); c != nil {
-			w.setConn(nil)
-			_ = c.Close()
-		}
+		_ = w.CloseConn()
 	}()
 	client := dispatcher.NewDispatcherClient(w.Conn())
 

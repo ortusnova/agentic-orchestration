@@ -2,6 +2,7 @@ package flows
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -306,7 +307,13 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // llm flow token is injected host-side; upstream URLs and tokens never appear
 // in error responses.
 type LLM struct {
-	Job      *Job
+	Job *Job
+	// IdentityHeader and WorkerID optionally inject the worker identity header
+	// when dialing direct in-cluster http:// ao-egress without Pomerium mTLS
+	// (strictly after stripping any guest-supplied identity headers).
+	IdentityHeader string
+	WorkerID       string
+
 	requests atomic.Int64
 	once     sync.Once
 	ok       bool
@@ -351,8 +358,13 @@ func (l *LLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				pr.Out.URL = target
 				pr.Out.Host = target.Host
 				stripLLMGuestHeaders(pr.Out.Header)
+				idHdr := cmp.Or(strings.TrimSpace(l.IdentityHeader), protocol.DefaultIdentityHeader)
+				pr.Out.Header.Del(idHdr)
 				if !a.Token.Empty() {
 					pr.Out.Header.Set("Authorization", "Bearer "+a.Token.Reveal())
+				}
+				if target.Scheme == "http" && strings.TrimSpace(l.WorkerID) != "" {
+					pr.Out.Header.Set(idHdr, strings.TrimSpace(l.WorkerID))
 				}
 				pr.Out.Header.Set(protocol.ProtocolHeader, strconv.Itoa(protocol.Version))
 				if l.Job.ID != "" {

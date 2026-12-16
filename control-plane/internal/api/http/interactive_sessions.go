@@ -1,6 +1,7 @@
 package apihttp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -217,19 +218,20 @@ type PromptRunner func(ctx context.Context, sess domain.Session, promptText stri
 
 // InteractiveSessionConfig configures InteractiveSessionManager.
 type InteractiveSessionConfig struct {
-	Store           InteractiveSessionStore
-	Escalations     EscalationStore
-	FilesPolicy     *filespolicy.Engine
-	Catalog         *workclass.Catalog
-	Hatchet         HatchetLeaseClient
-	OTLP            OTLPSpanExporter
-	PromptRunner    PromptRunner
-	BrokerClient    *http.Client
-	DeployEnv       string
-	DefaultModel    string
-	Logger          *slog.Logger
-	Clock           func() time.Time
-	AllowedModelsFn func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
+	Store               InteractiveSessionStore
+	Escalations         EscalationStore
+	FilesPolicy         *filespolicy.Engine
+	Catalog             *workclass.Catalog
+	Hatchet             HatchetLeaseClient
+	OTLP                OTLPSpanExporter
+	PromptRunner        PromptRunner
+	DisableEchoFallback bool
+	BrokerClient        *http.Client
+	DeployEnv           string
+	DefaultModel        string
+	Logger              *slog.Logger
+	Clock               func() time.Time
+	AllowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
 }
 
 // CreateSessionRequest is the wire payload for POST /api/v1/sessions.
@@ -432,25 +434,29 @@ type BrokerCallbackResponse struct {
 // InteractiveSessionManager coordinates durable interactive sandbox sessions,
 // capability grants, Hatchet v1 leases, event fanout, and telemetry.
 type InteractiveSessionManager struct {
-	store           InteractiveSessionStore
-	escalations     EscalationStore
-	filesPolicy     *filespolicy.Engine
-	catalog         *workclass.Catalog
-	hatchet         HatchetLeaseClient
-	otlp            OTLPSpanExporter
-	promptRunner    PromptRunner
-	brokerClient    *http.Client
-	deployEnv       string
-	defaultModel    string
-	log             *slog.Logger
-	clock           func() time.Time
-	allowedModelsFn func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
+	store               InteractiveSessionStore
+	escalations         EscalationStore
+	filesPolicy         *filespolicy.Engine
+	catalog             *workclass.Catalog
+	hatchet             HatchetLeaseClient
+	otlp                OTLPSpanExporter
+	promptRunner        PromptRunner
+	disableEchoFallback bool
+	brokerClient        *http.Client
+	deployEnv           string
+	defaultModel        string
+	log                 *slog.Logger
+	clock               func() time.Time
+	allowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
 
 	subMu       sync.RWMutex
 	subscribers map[string]map[chan domain.SessionEvent]struct{}
 
 	turnMu      sync.Mutex
 	activeTurns map[string]*activePromptTurn
+
+	brokerTokensMu sync.RWMutex
+	brokerTokens   map[string]string
 }
 
 type activePromptTurn struct {
@@ -493,22 +499,32 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		brokerClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &InteractiveSessionManager{
-		store:           cfg.Store,
-		escalations:     escalations,
-		filesPolicy:     cfg.FilesPolicy,
-		catalog:         cfg.Catalog,
-		hatchet:         hatchet,
-		otlp:            otlp,
-		promptRunner:    cfg.PromptRunner,
-		brokerClient:    brokerClient,
-		deployEnv:       strings.TrimSpace(cfg.DeployEnv),
-		defaultModel:    defModel,
-		log:             log,
-		clock:           clk,
-		allowedModelsFn: cfg.AllowedModelsFn,
-		subscribers:     make(map[string]map[chan domain.SessionEvent]struct{}),
-		activeTurns:     make(map[string]*activePromptTurn),
+		store:               cfg.Store,
+		escalations:         escalations,
+		filesPolicy:         cfg.FilesPolicy,
+		catalog:             cfg.Catalog,
+		hatchet:             hatchet,
+		otlp:                otlp,
+		promptRunner:        cfg.PromptRunner,
+		disableEchoFallback: cfg.DisableEchoFallback,
+		brokerClient:        brokerClient,
+		deployEnv:           strings.TrimSpace(cfg.DeployEnv),
+		defaultModel:        defModel,
+		log:                 log,
+		clock:               clk,
+		allowedModelsFn:     cfg.AllowedModelsFn,
+		subscribers:         make(map[string]map[chan domain.SessionEvent]struct{}),
+		activeTurns:         make(map[string]*activePromptTurn),
+		brokerTokens:        make(map[string]string),
 	}, nil
+}
+
+// SetPromptRunner installs or replaces the live PromptRunner used by ExecutePrompt.
+func (m *InteractiveSessionManager) SetPromptRunner(fn PromptRunner) {
+	if m == nil {
+		return
+	}
+	m.promptRunner = fn
 }
 
 // Close shuts down underlying lease and telemetry clients.
@@ -848,6 +864,7 @@ func (m *InteractiveSessionManager) Delete(ctx context.Context, principal domain
 		return DeleteSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	m.cancelActiveTurn(sess.ID)
+	m.deleteBrokerToken(sess.ID)
 	m.dropSubscribers(sess.ID)
 	m.log.Info("interactive session deleted", slog.String("session_id", sess.ID), slog.String("principal", principal.CanonicalID()))
 	return DeleteSessionResponse{Deleted: true, ID: sess.ID}, nil
@@ -877,6 +894,7 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 		TouchActivity: !hibernate,
 	}
 	if nextStatus == domain.SessionStatusHibernated {
+		m.deleteBrokerToken(sess.ID)
 		empty := ""
 		patch.SandboxID = &empty
 		patch.BrokerURL = &empty
@@ -1037,6 +1055,7 @@ func (m *InteractiveSessionManager) Stop(ctx context.Context, principal domain.P
 		}
 	}
 	m.cancelActiveTurn(sess.ID)
+	m.deleteBrokerToken(sess.ID)
 	stoppedStatus := domain.SessionStatusStopped
 	empty := ""
 	updated, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{
@@ -1383,7 +1402,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 			result = maps.Clone(r)
 		}
 	case strings.TrimSpace(sess.BrokerURL) != "":
-		r, rerr := m.forwardPromptToBroker(turnCtx, sess, cleanText, emitUpdate)
+		r, rerr := m.ForwardPromptToBroker(turnCtx, sess, cleanText, emitUpdate)
 		if rerr != nil {
 			if errors.Is(rerr, context.Canceled) || turnCtx.Err() != nil {
 				result = map[string]any{"stopReason": "cancelled"}
@@ -1393,6 +1412,8 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 		} else {
 			result = r
 		}
+	case m.disableEchoFallback:
+		return nil, newSessionError(http.StatusServiceUnavailable, "interactive_backend_unavailable", "no live interactive prompt backend or sandbox broker is available for this session")
 	default:
 		replyText := fmt.Sprintf("[%s:%s] %s", sess.Backend, sess.Profile, cleanText)
 		emitUpdate(map[string]any{
@@ -1459,7 +1480,7 @@ func (m *InteractiveSessionManager) CancelPrompt(ctx context.Context, principal 
 	if strings.TrimSpace(sess.BrokerURL) != "" && sess.Status == domain.SessionStatusRunning {
 		bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		_ = m.postBrokerCommand(bctx, sess.BrokerURL, map[string]any{"op": "interrupt"})
+		_ = m.postBrokerCommand(bctx, sess.ID, sess.BrokerURL, map[string]any{"op": "interrupt"})
 	}
 	m.emitEvent(ctx, sess.ID, "cancelled", map[string]any{
 		"type":      "cancelled",
@@ -1676,9 +1697,10 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 	if wsID := strings.TrimSpace(cb.WorkstreamID); wsID != "" {
 		patch.Metadata["workstream_id"] = wsID
 	}
-	if strings.TrimSpace(cb.ViewerToken) != "" {
-		// Record only presence, never persist raw viewer secret tokens in Postgres metadata.
+	if tok := strings.TrimSpace(cb.ViewerToken); tok != "" {
+		// Record only presence in Postgres metadata; keep ephemeral viewer token strictly in memory.
 		patch.Metadata["viewer_token_configured"] = true
+		m.setBrokerToken(sess.ID, tok)
 	}
 	if reason := strings.TrimSpace(cb.Reason); reason != "" {
 		patch.Metadata["lease_reason"] = reason
@@ -1690,10 +1712,13 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 		target := domain.SessionStatus(state)
 		if domain.CanTransitionSessionStatus(sess.Status, target) {
 			patch.Status = &target
-			if target == domain.SessionStatusHibernated || target == domain.SessionStatusStopped {
-				empty := ""
-				patch.SandboxID = &empty
-				patch.BrokerURL = &empty
+			if target == domain.SessionStatusHibernated || target == domain.SessionStatusStopped || target == domain.SessionStatusFailed {
+				m.deleteBrokerToken(sess.ID)
+				if target != domain.SessionStatusFailed {
+					empty := ""
+					patch.SandboxID = &empty
+					patch.BrokerURL = &empty
+				}
 			}
 		}
 	}
@@ -1998,13 +2023,67 @@ func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal
 	return sess, nil
 }
 
-func (m *InteractiveSessionManager) forwardPromptToBroker(
+func (m *InteractiveSessionManager) setBrokerToken(sessionID, token string) {
+	m.brokerTokensMu.Lock()
+	m.brokerTokens[sessionID] = token
+	m.brokerTokensMu.Unlock()
+}
+
+func (m *InteractiveSessionManager) getBrokerToken(sessionID string) string {
+	m.brokerTokensMu.RLock()
+	tok := m.brokerTokens[sessionID]
+	m.brokerTokensMu.RUnlock()
+	return tok
+}
+
+func (m *InteractiveSessionManager) deleteBrokerToken(sessionID string) {
+	m.brokerTokensMu.Lock()
+	delete(m.brokerTokens, sessionID)
+	m.brokerTokensMu.Unlock()
+}
+
+// ForwardPromptToBroker delivers a prompt turn to the session's registered
+// acp-broker endpoint (authenticated with the in-memory ephemeral viewer token
+// when present), streaming live session/update events from GET /events SSE
+// until the prompt result arrives (or handling synchronous mock responses).
+func (m *InteractiveSessionManager) ForwardPromptToBroker(
 	ctx context.Context,
 	sess domain.Session,
 	text string,
 	emitUpdate func(map[string]any),
 ) (map[string]any, error) {
-	endpoint := strings.TrimRight(strings.TrimSpace(sess.BrokerURL), "/") + "/commands"
+	base := strings.TrimRight(strings.TrimSpace(sess.BrokerURL), "/")
+	tok := m.getBrokerToken(sess.ID)
+
+	// Best-effort attach to GET /events SSE before posting /commands so fast
+	// updates and prompt results from a real acp-broker are never missed.
+	var sseResp *http.Response
+	var sseScanner *bufio.Scanner
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	defer sseCancel()
+	if evReq, evErr := http.NewRequestWithContext(sseCtx, http.MethodGet, base+"/events", nil); evErr == nil { // #nosec G704 -- broker URL validated on registration
+		evReq.Header.Set("Accept", "text/event-stream")
+		if tok != "" {
+			evReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		streamClient := &http.Client{Transport: m.brokerClient.Transport}
+		if r, rerr := streamClient.Do(evReq); rerr == nil { // #nosec G704 -- broker URL validated on registration
+			if r.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "text/event-stream") {
+				sseResp = r
+				sseScanner = bufio.NewScanner(r.Body)
+				sseScanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+				// Wait for the initial ": connected" comment line so the viewer is attached.
+				_ = sseScanner.Scan()
+			} else {
+				_ = r.Body.Close()
+			}
+		}
+	}
+	if sseResp != nil {
+		defer func() { _ = sseResp.Body.Close() }()
+	}
+
+	endpoint := base + "/commands"
 	raw, err := json.Marshal(map[string]any{"op": "prompt", "text": text})
 	if err != nil {
 		return nil, err
@@ -2014,6 +2093,9 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := m.brokerClient.Do(req) // #nosec G704 -- broker URL validated on registration
 	if err != nil {
 		return nil, newSessionError(http.StatusBadGateway, "broker_unreachable", fmt.Sprintf("acp-broker unreachable: %v", err))
@@ -2038,11 +2120,81 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": msg},
 		})
+		return map[string]any{"stopReason": "end_turn", "output": msg, "broker_state": body}, nil
 	}
-	return map[string]any{"stopReason": "end_turn", "broker_state": body}, nil
+	if sseScanner == nil {
+		return map[string]any{"stopReason": "end_turn", "broker_state": body}, nil
+	}
+
+	// Stream real acp-broker SSE events until the prompt result arrives.
+	var outChunks []string
+	var lastUsage map[string]any
+	for sseScanner.Scan() {
+		line := sseScanner.Text()
+		after, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		payload := strings.TrimSpace(after)
+		if payload == "" {
+			continue
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(payload), &ev) != nil {
+			continue
+		}
+		switch asString(ev["type"]) {
+		case "update":
+			updMap, _ := ev["update"].(map[string]any)
+			if inner, ok := updMap["update"].(map[string]any); ok {
+				updMap = inner
+			}
+			if updMap != nil {
+				emitUpdate(updMap)
+				if asString(updMap["sessionUpdate"]) == "agent_message_chunk" {
+					if content, ok := updMap["content"].(map[string]any); ok {
+						if txt := asString(content["text"]); txt != "" {
+							outChunks = append(outChunks, txt)
+						}
+					}
+					if u, ok := updMap["usage"].(map[string]any); ok && len(u) > 0 {
+						lastUsage = u
+					}
+				}
+			}
+		case "result":
+			if asString(ev["op"]) != "prompt" {
+				continue
+			}
+			if errObj := ev["error"]; errObj != nil {
+				return nil, newSessionError(http.StatusBadGateway, "broker_prompt_failed", fmt.Sprintf("acp-broker prompt error: %v", errObj))
+			}
+			resMap, _ := ev["result"].(map[string]any)
+			stopReason := firstNonEmpty(asString(resMap["stopReason"]), "end_turn")
+			out := map[string]any{
+				"stopReason":   stopReason,
+				"output":       strings.Join(outChunks, ""),
+				"broker_state": body,
+			}
+			if u, ok := resMap["usage"].(map[string]any); ok && len(u) > 0 {
+				out["usage"] = u
+			} else if len(lastUsage) > 0 {
+				out["usage"] = lastUsage
+			}
+			return out, nil
+		}
+	}
+	if ctx.Err() != nil {
+		return map[string]any{"stopReason": "cancelled"}, nil
+	}
+	return map[string]any{
+		"stopReason":   "end_turn",
+		"output":       strings.Join(outChunks, ""),
+		"broker_state": body,
+	}, nil
 }
 
-func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, brokerURL string, payload map[string]any) error {
+func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, sessionID, brokerURL string, payload map[string]any) error {
 	endpoint := strings.TrimRight(strings.TrimSpace(brokerURL), "/") + "/commands"
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -2053,6 +2205,9 @@ func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, broke
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := m.getBrokerToken(sessionID); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := m.brokerClient.Do(req) // #nosec G704 -- validated broker URL
 	if err != nil {
 		return err

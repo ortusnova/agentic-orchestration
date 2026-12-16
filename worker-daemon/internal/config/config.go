@@ -224,6 +224,20 @@ type Hatchet struct {
 	// authenticating ao-control bundle, checkpoint, review, egress, and session
 	// callback requests (defaults to ACPGateway.TokenFile, then TokenFile).
 	ControlTokenFile string `json:"control_token_file,omitempty"`
+
+	// ForgeAPIURL optionally overrides the GitHub-compatible REST API base URL
+	// (default: https://api.github.com). When set to a non-github.com URL (for
+	// example an in-cluster http://fake-git fixture), GitHubSCM dials it
+	// directly without CONNECT tunneling through cp-egress.
+	ForgeAPIURL string `json:"forge_api_url,omitempty"`
+
+	// ForgeGitURL optionally overrides the Git remote base URL used when
+	// pushing story branches (default: https://github.com).
+	ForgeGitURL string `json:"forge_git_url,omitempty"`
+
+	// ForgeTokenFile optionally names an absolute path to a bearer/git token
+	// used when dialing a direct custom ForgeAPIURL/ForgeGitURL.
+	ForgeTokenFile string `json:"forge_token_file,omitempty"`
 }
 
 // HatchetACPGateway configures centralized ACP gateway session execution for
@@ -447,6 +461,12 @@ type K8sSandbox struct {
 	RunAsUser *int64 `json:"run_as_user,omitempty"`
 	// RunAsGroup sets the non-root GID for PodSecurity: restricted pods (> 0).
 	RunAsGroup *int64 `json:"run_as_group,omitempty"`
+	// RuntimeClass optionally overrides the required Kubernetes RuntimeClassName
+	// for sandbox pods. When nil (default), "gvisor" is enforced fail-closed.
+	// Setting an explicit "" (no runtimeClassName) or "runc" permits local dev
+	// runtimes (such as kind) while keeping all PodSecurity: restricted checks
+	// strictly enforced.
+	RuntimeClass *string `json:"runtime_class,omitempty"`
 	// TLS holds optional CA and client certificate paths for APIServer.
 	TLS TLS `json:"tls,omitempty"`
 	// TokenFile is an optional absolute path to a bearer token file.
@@ -514,6 +534,9 @@ func (k *K8sSandbox) normalize() error {
 	}
 	if k.RunAsGroup != nil && *k.RunAsGroup <= 0 {
 		return fieldError("k8s_sandbox.run_as_group", "must be > 0")
+	}
+	if k.RuntimeClass != nil && *k.RuntimeClass != "" && (!k8sDNSSubdomainPattern.MatchString(*k.RuntimeClass) || strings.Contains(*k.RuntimeClass, "..")) {
+		return fieldError("k8s_sandbox.runtime_class", fmt.Sprintf("must be empty or a DNS subdomain, got %q", *k.RuntimeClass))
 	}
 	if (k.TLS.CertFile == "") != (k.TLS.KeyFile == "") {
 		return fieldError("k8s_sandbox.tls", "cert_file and key_file go together")
@@ -910,6 +933,8 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		{"hatchet.egress_url", &h.EgressURL},
 		{"hatchet.review_gateway_url", &h.ReviewGatewayURL},
 		{"hatchet.webdav_url", &h.WebDAVURL},
+		{"hatchet.forge_api_url", &h.ForgeAPIURL},
+		{"hatchet.forge_git_url", &h.ForgeGitURL},
 	} {
 		if *u.ptr != "" {
 			norm, err := validateGatewayHTTPURL(u.field, *u.ptr)
@@ -924,6 +949,7 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	}{
 		{"hatchet.workclass_overlay", h.WorkClassOverlay},
 		{"hatchet.control_token_file", h.ControlTokenFile},
+		{"hatchet.forge_token_file", h.ForgeTokenFile},
 	} {
 		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
 			return fieldError(f.name, "must be an absolute path")

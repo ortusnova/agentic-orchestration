@@ -139,3 +139,50 @@ func runTestGit(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %v failed: %v\n%s", full, err, string(out))
 	}
 }
+
+func TestForgeGitCloneURLAndSpecStoreRemote(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+		repo string
+		want string
+	}{
+		{
+			name: "default github empty forge url",
+			cfg:  Config{ForgeKind: "github"},
+			repo: "demo/sample-app",
+			want: "https://github.com/demo/sample-app.git",
+		},
+		{
+			name: "github api.github.com preserves github.com clone",
+			cfg:  Config{ForgeKind: "github", ForgeURL: "https://api.github.com/"},
+			repo: "demo/sample-app",
+			want: "https://github.com/demo/sample-app.git",
+		},
+		{
+			name: "github custom forge url uses configured host",
+			cfg:  Config{ForgeKind: "github", ForgeURL: "http://fake-git:8091/"},
+			repo: "demo/sample-app",
+			want: "http://fake-git:8091/demo/sample-app.git",
+		},
+		{
+			name: "forgejo custom forge url uses configured host",
+			cfg:  Config{ForgeKind: "forgejo", ForgeURL: "https://git.example.test"},
+			repo: "demo/sample-app.git",
+			want: "https://git.example.test/demo/sample-app.git",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := forgeGitCloneURL(tc.cfg, tc.repo); got != tc.want {
+				t.Fatalf("forgeGitCloneURL() = %q, want %q", got, tc.want)
+			}
+			specCfg := tc.cfg
+			specCfg.SpecStoreRepo = tc.repo
+			gotRemote, gotBranch := resolveSpecStoreRemote(specCfg, nil)
+			if gotRemote != tc.want || gotBranch != "main" {
+				t.Fatalf("resolveSpecStoreRemote() = (%q, %q), want (%q, main)", gotRemote, gotBranch, tc.want)
+			}
+		})
+	}
+}

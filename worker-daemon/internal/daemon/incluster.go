@@ -96,6 +96,7 @@ func NewK8sSandboxBackend(cfg config.Config, opt InClusterBackendOptions) (*k8ss
 		WorkerID:       cfg.WorkerID,
 		RunAsUser:      runAsUser,
 		RunAsGroup:     runAsGroup,
+		RuntimeClass:   kcfg.RuntimeClass,
 		ReadyTimeout:   time.Duration(kcfg.ReadyTimeout.Nanoseconds()),
 		PollInterval:   opt.PollInterval,
 		ForwarderHost:  kcfg.ForwarderHost,

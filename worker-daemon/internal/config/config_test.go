@@ -576,3 +576,56 @@ func TestEnableSortiePollingDefaultsFalse(t *testing.T) {
 		t.Fatal("EnableSortiePolling opt-in parsed false, want true")
 	}
 }
+
+func TestK8sSandboxRuntimeClassConfig(t *testing.T) {
+	// Omitted runtime_class remains nil (fail-closed default "gvisor" in k8ssandbox).
+	base := strings.Replace(minimal, `"state_dir"`, `"backend":"k8s-sandbox","k8s_sandbox":{"template":"ao-sandbox"},"state_dir"`, 1)
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatalf("Parse default k8s_sandbox: %v", err)
+	}
+	if cfg.K8sSandboxSettings().RuntimeClass != nil {
+		t.Fatalf("default RuntimeClass = %v, want nil", *cfg.K8sSandboxSettings().RuntimeClass)
+	}
+
+	// Explicit "" and "runc" parse cleanly.
+	for _, rc := range []string{"", "runc", "gvisor"} {
+		doc := strings.Replace(minimal, `"state_dir"`, `"backend":"k8s-sandbox","k8s_sandbox":{"template":"ao-sandbox","runtime_class":"`+rc+`"},"state_dir"`, 1)
+		c, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("Parse runtime_class=%q: %v", rc, err)
+		}
+		if c.K8sSandboxSettings().RuntimeClass == nil || *c.K8sSandboxSettings().RuntimeClass != rc {
+			t.Fatalf("RuntimeClass = %v, want %q", c.K8sSandboxSettings().RuntimeClass, rc)
+		}
+	}
+
+	// Invalid runtime_class fails validation.
+	bad := strings.Replace(minimal, `"state_dir"`, `"backend":"k8s-sandbox","k8s_sandbox":{"runtime_class":"BAD..CLASS"},"state_dir"`, 1)
+	if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "k8s_sandbox.runtime_class") {
+		t.Fatalf("invalid runtime_class err = %v, want k8s_sandbox.runtime_class error", err)
+	}
+}
+
+func TestHatchetForgeURLConfig(t *testing.T) {
+	doc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token","forge_api_url":"http://fake-git:8091/","forge_git_url":"http://fake-git:8091/","forge_token_file":"/run/worker/forge-token"}}`
+	cfg, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse forge URLs: %v", err)
+	}
+	if cfg.Hatchet.ForgeAPIURL != "http://fake-git:8091" || cfg.Hatchet.ForgeGitURL != "http://fake-git:8091" || cfg.Hatchet.ForgeTokenFile != "/run/worker/forge-token" {
+		t.Fatalf("Hatchet forge fields = %+v", cfg.Hatchet)
+	}
+	for name, patch := range map[string]string{
+		"bad forge_api_url":    `"forge_api_url":"ftp://fake-git"`,
+		"bad forge_git_url":    `"forge_git_url":"http://user:pass@fake-git"`,
+		"rel forge_token_file": `"forge_token_file":"relative/tok"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			badDoc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token",` + patch + `}}`
+			if _, err := Parse([]byte(badDoc)); err == nil {
+				t.Fatalf("%s: expected validation error", name)
+			}
+		})
+	}
+}

@@ -626,3 +626,140 @@ func TestCLIACPProxyEndToEnd(t *testing.T) {
 		t.Fatalf("expected ExitAuth (3) on 401 WS handshake, got %d", code)
 	}
 }
+
+func TestLoginNestedAuthModeDiscoveryAndDexDeviceFlow(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	fixedNow := time.Unix(1_750_000_000, 0)
+
+	// Unit check of discoverOIDCFromAuthMode preference rules.
+	iss, cid := discoverOIDCFromAuthMode(map[string]any{
+		"mode": "oidc",
+		"oidc": map[string]any{
+			"issuer":           "http://dex.localhost:5556/dex/",
+			"client_id":        "ao-workbench",
+			"device_client_id": "ao-cli",
+		},
+	}, "device")
+	if iss != "http://dex.localhost:5556/dex" || cid != "ao-cli" {
+		t.Fatalf("device discovery = (%q, %q), want (http://dex.localhost:5556/dex, ao-cli)", iss, cid)
+	}
+	iss, cid = discoverOIDCFromAuthMode(map[string]any{
+		"oidc": map[string]any{
+			"issuer":    "http://dex.localhost:5556/dex",
+			"client_id": "ao-workbench",
+		},
+	}, "device")
+	if iss != "http://dex.localhost:5556/dex" || cid != "ao-workbench" {
+		t.Fatalf("device fallback discovery = (%q, %q), want (http://dex.localhost:5556/dex, ao-workbench)", iss, cid)
+	}
+	iss, cid = discoverOIDCFromAuthMode(map[string]any{
+		"oidc": map[string]any{
+			"issuer":           "http://dex.localhost:5556/dex",
+			"client_id":        "ao-workbench",
+			"device_client_id": "ao-cli",
+		},
+	}, "pkce")
+	if iss != "http://dex.localhost:5556/dex" || cid != "ao-workbench" {
+		t.Fatalf("pkce discovery = (%q, %q), want (http://dex.localhost:5556/dex, ao-workbench)", iss, cid)
+	}
+
+	// End-to-end ao login against nested /api/auth/mode + Dex v2.45+ RFC 8628 Device Flow
+	// (public client with no client_secret, Dex-style name/email/groups claims).
+	var dexURL string
+	var gotDeviceClientID, gotTokenClientID, gotTokenSecret string
+	dexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dex/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                        dexURL + "/dex",
+				"token_endpoint":                dexURL + "/dex/token",
+				"device_authorization_endpoint": dexURL + "/dex/device/code",
+				"jwks_uri":                      dexURL + "/dex/keys",
+			})
+		case "/dex/keys":
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{rsaPublicJWK(&priv.PublicKey, "dex-k1")}})
+		case "/dex/device/code":
+			_ = r.ParseForm()
+			gotDeviceClientID = r.Form.Get("client_id")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":               "dex-dev-code",
+				"user_code":                 "DEX1-2345",
+				"verification_uri":          dexURL + "/dex/device",
+				"verification_uri_complete": dexURL + "/dex/device?user_code=DEX1-2345",
+				"expires_in":                600,
+				"interval":                  1,
+			})
+		case "/dex/token":
+			_ = r.ParseForm()
+			gotTokenClientID = r.Form.Get("client_id")
+			gotTokenSecret = r.Form.Get("client_secret")
+			tok := signTestRS256JWT(t, priv, "dex-k1", map[string]any{
+				"iss":    dexURL + "/dex",
+				"aud":    gotTokenClientID,
+				"sub":    "Cg1hcHByb3Zlci0xEgVsb2NhbA",
+				"name":   "Approver User",
+				"email":  "approver@example.local",
+				"groups": []string{"ao-operators", "ao-planners", "ao-approvers"},
+				"iat":    fixedNow.Unix(),
+				"exp":    fixedNow.Add(1 * time.Hour).Unix(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "dex-access-tok",
+				"id_token":     tok,
+				"token_type":   "bearer",
+				"expires_in":   3600,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dexSrv.Close()
+	dexURL = dexSrv.URL
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/mode" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mode":         "oidc",
+				"oidc_enabled": true,
+				"oidc": map[string]any{
+					"issuer":           dexURL + "/dex",
+					"client_id":        "ao-workbench",
+					"device_client_id": "ao-cli",
+					"device_flow":      true,
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer cpSrv.Close()
+
+	credsFile := filepath.Join(t.TempDir(), "dex-creds.json")
+	code, out, errOut := runCLI(t, []string{"login", "--url", cpSrv.URL, "--credentials-file", credsFile, "--json"}, nil, &Options{
+		Now: func() time.Time { return fixedNow },
+	})
+	if code != ExitOK {
+		t.Fatalf("ao login nested discovery failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if gotDeviceClientID != "ao-cli" || gotTokenClientID != "ao-cli" || gotTokenSecret != "" {
+		t.Fatalf("device flow params = (dev=%q, tok=%q, secret=%q), want (ao-cli, ao-cli, empty)", gotDeviceClientID, gotTokenClientID, gotTokenSecret)
+	}
+	creds, ok := LoadCredentials(credsFile)
+	if !ok {
+		t.Fatal("LoadCredentials returned ok=false")
+	}
+	if creds.ClientID != "ao-cli" || creds.Username != "Approver User" || creds.Email != "approver@example.local" {
+		t.Fatalf("saved creds = %+v, want client_id=ao-cli username='Approver User'", creds)
+	}
+
+	// Confidential client with --client-secret passes client_secret cleanly.
+	code, out, errOut = runCLI(t, []string{"login", "--url", cpSrv.URL, "--client-secret", "dex-secret", "--credentials-file", credsFile, "--json"}, nil, &Options{
+		Now: func() time.Time { return fixedNow },
+	})
+	if code != ExitOK || gotTokenSecret != "dex-secret" {
+		t.Fatalf("confidential ao login failed: code=%d secret=%q out=%q err=%q", code, gotTokenSecret, out, errOut)
+	}
+}
