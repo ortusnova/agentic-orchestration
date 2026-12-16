@@ -178,6 +178,45 @@ func (d *Dispatcher) InFlightCount() int {
 	return len(d.inFlight)
 }
 
+func isTerminalStoryStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "merged", "failed", "canceled", "cancelled", "rejected", "archived":
+		return true
+	default:
+		return false
+	}
+}
+
+// reconcileInFlight releases in-flight concurrency slots for stories that have
+// transitioned to a terminal ledger status (e.g. done, merged, failed, canceled)
+// or been deleted since dispatch.
+func (d *Dispatcher) reconcileInFlight(ctx context.Context) {
+	getter, ok := d.ledger.(StoryGetter)
+	if !ok {
+		return
+	}
+	d.mu.Lock()
+	if len(d.inFlight) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(d.inFlight))
+	for id := range d.inFlight {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+
+	for _, id := range ids {
+		rec, found, err := getter.GetStory(ctx, id)
+		if err != nil || !found {
+			continue
+		}
+		if isTerminalStoryStatus(rec.Status) {
+			d.ReleaseStory(id)
+		}
+	}
+}
+
 // Tick runs one single-flight dispatch pass over StoryLedger.ListDispatchable.
 // If another tick is already in progress, Tick returns immediately with
 // Skipped=true rather than overlapping ledger scans.
@@ -186,6 +225,8 @@ func (d *Dispatcher) Tick(ctx context.Context) (TickResult, error) {
 		return TickResult{Skipped: true}, nil
 	}
 	defer d.tickActive.Store(false)
+
+	d.reconcileInFlight(ctx)
 
 	stories, err := d.ledger.ListDispatchable(ctx)
 	if err != nil {
@@ -341,6 +382,10 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 		return outcome, err
 	}
 	spentUSD := max(story.SpentUSD, metrics.SpentUSD)
+
+	// Reconcile terminal in-flight stories so completed/canceled workstreams
+	// free concurrency slots before checking caps.
+	d.reconcileInFlight(ctx)
 
 	// Atomically check per-story dedup, global cap, and WorkClass CheckSpawn,
 	// then reserve the in-flight slot so concurrent ticks/calls cannot race past caps.
