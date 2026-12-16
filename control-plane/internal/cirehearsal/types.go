@@ -39,7 +39,7 @@ const (
 
 	// DefaultRehearsalTimeout is the fail-closed upper bound waiting for a
 	// dispatched Hatchet ci-rehearsal run to complete.
-	DefaultRehearsalTimeout = 45 * time.Minute
+	DefaultRehearsalTimeout = 75 * time.Minute
 
 	// DefaultTokenRefreshLeeway proactively refreshes cached GitHub App
 	// installation tokens ahead of expiry.

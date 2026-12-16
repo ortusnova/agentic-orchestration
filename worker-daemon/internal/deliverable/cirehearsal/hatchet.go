@@ -72,7 +72,7 @@ func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.Creat
 			{
 				ReadableId:      StepRunRehearsal,
 				Action:          ActionName(StepRunRehearsal),
-				Timeout:         "45m",
+				Timeout:         "75m",
 				ScheduleTimeout: &scheduleTimeout,
 				Retries:         0,
 				WorkerLabels:    req.DesiredWorkerLabels(),
