@@ -41,6 +41,25 @@ const (
 	// so a full 3-app cold build + queue/retry headroom completes cleanly).
 	DefaultTimeout = 75 * time.Minute
 
+	// Bounded Hatchet retry & backoff settings for ci-rehearsal:run_rehearsal.
+	// Genuine CI test/build failures return (RehearsalResult{Conclusion:"failure"}, nil)
+	// with 0 retries, and permanent errors set ShouldNotRetry=true; only
+	// worker-side capacity rejections (ErrCapacityUnavailable) bounce back to
+	// Hatchet for re-routing onto another eligible worker.
+	DefaultRetries           int32   = 5
+	DefaultBackoffFactor     float32 = 2.0
+	DefaultBackoffMaxSeconds int32   = 60
+
+	// DefaultCapacityRetryAfter asks Hatchet to re-queue a capacity-rejected
+	// rehearsal shortly so another eligible worker can claim it without
+	// hot-looping on the same saturated worker.
+	DefaultCapacityRetryAfter = 10 * time.Second
+
+	// ExitCodeCapacityUnavailable (POSIX EX_TEMPFAIL = 75) is returned by
+	// non-waiting host rehearsal scripts (`sandbox create --no-wait`) when the
+	// host cannot fit a VM right this moment.
+	ExitCodeCapacityUnavailable = 75
+
 	// ConclusionSuccess and ConclusionFailure match GitHub Check Run conclusions.
 	ConclusionSuccess = "success"
 	ConclusionFailure = "failure"

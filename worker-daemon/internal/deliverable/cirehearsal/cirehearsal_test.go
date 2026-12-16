@@ -268,6 +268,14 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		if def.Tasks[0].GetScheduleTimeout() != "15m" {
 			t.Fatalf("ScheduleTimeout = %q, want 15m", def.Tasks[0].GetScheduleTimeout())
 		}
+		if def.Tasks[0].GetRetries() != DefaultRetries {
+			t.Fatalf("Retries = %d, want %d", def.Tasks[0].GetRetries(), DefaultRetries)
+		}
+		if def.Tasks[0].GetBackoffFactor() != DefaultBackoffFactor || def.Tasks[0].GetBackoffMaxSeconds() != DefaultBackoffMaxSeconds {
+			t.Fatalf("Backoff = (%v, %d), want (%v, %d)",
+				def.Tasks[0].GetBackoffFactor(), def.Tasks[0].GetBackoffMaxSeconds(),
+				DefaultBackoffFactor, DefaultBackoffMaxSeconds)
+		}
 		if len(def.ConcurrencyArr) != 1 || def.ConcurrencyArr[0].GetExpression() != "'prod:' + input.repository + ':' + input.head_sha" ||
 			def.ConcurrencyArr[0].GetLimitStrategy() != v1.ConcurrencyLimitStrategy_CANCEL_NEWEST {
 			t.Fatalf("unexpected ConcurrencyArr: %+v", def.ConcurrencyArr)
@@ -706,4 +714,154 @@ func TestRunnerReportsFailureWithDetachedContextOnStepTimeout(t *testing.T) {
 	if len(reporter.ctxErrs) != 1 || reporter.ctxErrs[0] != nil {
 		t.Fatalf("reporter must receive a live detached ctx, got ctxErrs=%v", reporter.ctxErrs)
 	}
+}
+
+func TestRunnerBouncesBackToHatchetOnImmediateCapacityShortfallWithoutQueueing(t *testing.T) {
+	baseInput := RehearsalInput{
+		DeployEnv:    "prod",
+		Repository:   "acme/infra",
+		PRNumber:     140,
+		HeadSHA:      "1111222233334444555566667777888899990000",
+		ChangedFiles: []string{"cluster/apps/demo.yaml"},
+	}
+
+	assertBounce := func(t *testing.T, err error, hostCalls int, reporter *fakeReporter) {
+		t.Helper()
+		if !errors.Is(err, hatchet.ErrCapacityUnavailable) {
+			t.Fatalf("err = %v, want ErrCapacityUnavailable", err)
+		}
+		kind := hatchet.Classify(err)
+		if kind != hatchet.ErrorKindRetry || hatchet.ShouldNotRetry(kind) {
+			t.Fatalf("Classify = %q (ShouldNotRetry=%v), want retryable", kind, hatchet.ShouldNotRetry(kind))
+		}
+		if after, ok := hatchet.RetryAfter(err); !ok || after != DefaultCapacityRetryAfter {
+			t.Fatalf("RetryAfter = (%v, %v), want (%v, true)", after, ok, DefaultCapacityRetryAfter)
+		}
+		if hostCalls != 0 {
+			t.Fatalf("expected 0 host invocations on pre-flight rejection, got %d", hostCalls)
+		}
+		if len(reporter.results) != 0 {
+			t.Fatalf("capacity bounce must NOT finalize GitHub Check Run as failed, got %+v", reporter.results)
+		}
+	}
+
+	t.Run("closed pressure gate bounces back to Hatchet", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-1")
+		worker.PressureGateOpen = false
+		worker.Pressure = hatchet.PressureCritical
+		worker.DeferralReason = hatchet.DeferralPSIMem
+		reporter := &fakeReporter{}
+		hostCalls := 0
+
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:    worker.WorkerID,
+			DeployEnv:   "prod",
+			Labels:      func() hatchet.WorkerLabels { return worker },
+			Reporter:    reporter,
+			HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh"},
+			HostExec: func(context.Context, []string, []string) (string, string, int, error) {
+				hostCalls++
+				return "", "", 0, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := runner.Execute(t.Context(), baseInput)
+		assertBounce(t, execErr, hostCalls, reporter)
+	})
+
+	t.Run("insufficient free memory headroom bounces before launching host script", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-1")
+		worker.MemGiB = 17
+		reporter := &fakeReporter{}
+		hostCalls := 0
+
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:    worker.WorkerID,
+			DeployEnv:   "prod",
+			Labels:      func() hatchet.WorkerLabels { return worker },
+			Reporter:    reporter,
+			MinMemGiB:   28,
+			HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh"},
+			HostExec: func(context.Context, []string, []string) (string, string, int, error) {
+				hostCalls++
+				return "", "", 0, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := runner.Execute(t.Context(), baseInput)
+		assertBounce(t, execErr, hostCalls, reporter)
+	})
+
+	t.Run("custom CapacityCheck failure bounces before launching host script", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-1")
+		reporter := &fakeReporter{}
+		hostCalls := 0
+
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:  worker.WorkerID,
+			DeployEnv: "prod",
+			Labels:    func() hatchet.WorkerLabels { return worker },
+			Reporter:  reporter,
+			CapacityCheck: func(context.Context) error {
+				return errors.New("sandbox capacity: not enough memory")
+			},
+			HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh"},
+			HostExec: func(context.Context, []string, []string) (string, string, int, error) {
+				hostCalls++
+				return "", "", 0, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := runner.Execute(t.Context(), baseInput)
+		assertBounce(t, execErr, hostCalls, reporter)
+	})
+
+	t.Run("host script exit 75 (EX_TEMPFAIL) bounces without failing Check Run", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-1")
+		reporter := &fakeReporter{}
+
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:    worker.WorkerID,
+			DeployEnv:   "prod",
+			Labels:      func() hatchet.WorkerLabels { return worker },
+			Reporter:    reporter,
+			HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh"},
+			HostExec: func(context.Context, []string, []string) (string, string, int, error) {
+				return "", "sandbox: not enough memory for one more sandbox\n", ExitCodeCapacityUnavailable, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := runner.Execute(t.Context(), baseInput)
+		assertBounce(t, execErr, 0, reporter)
+	})
+
+	t.Run("permanent errors classify as ShouldNotRetry=true", func(t *testing.T) {
+		worker := capableWorkerLabels("compat-1")
+		runner, err := NewRunner(RunnerConfig{
+			WorkerID:    worker.WorkerID,
+			DeployEnv:   "prod",
+			Labels:      func() hatchet.WorkerLabels { return worker },
+			HostCommand: []string{"/opt/ci/hatchet-ci-rehearsal.sh"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badIn := baseInput
+		badIn.TargetEnv = "metal"
+		_, execErr := runner.Execute(t.Context(), badIn)
+		if !errors.Is(execErr, ErrForbiddenMetalAccess) {
+			t.Fatalf("err = %v, want ErrForbiddenMetalAccess", execErr)
+		}
+		if kind := hatchet.Classify(execErr); !hatchet.ShouldNotRetry(kind) {
+			t.Fatalf("forbidden metal error must be non-retryable, got kind=%q", kind)
+		}
+	})
 }

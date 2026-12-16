@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -93,6 +94,18 @@ type RunnerConfig struct {
 	CPUs    int
 	MemMiB  int
 	DiskGiB int
+	// MinCPU, MinMemGiB, and MinDiskGiB declare optional fail-fast local
+	// headroom thresholds checked against live worker labels right before
+	// launching a VM rehearsal. When the worker lacks immediate headroom, it
+	// rejects immediately with hatchet.ErrCapacityUnavailable so Hatchet routes
+	// the task elsewhere instead of queueing on this worker.
+	MinCPU     int
+	MinMemGiB  int
+	MinDiskGiB int
+	// CapacityCheck optionally runs an additional fail-fast host capacity probe
+	// before invoking HostCommand or Backend.Create. Returning any error
+	// bounces the task back to Hatchet as hatchet.ErrCapacityUnavailable.
+	CapacityCheck func(ctx context.Context) error
 	// RunURLBase optionally formats RunURL when not provided in input.
 	RunURLBase string
 	// Now optionally overrides the clock for deterministic tests.
@@ -158,16 +171,17 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResult, error) {
 	start := r.nowFn()
 	if err := in.Validate(); err != nil {
-		return RehearsalResult{}, err
+		return RehearsalResult{}, fmt.Errorf("%w: %w", hatchet.ErrNonRetryable, err)
 	}
 
 	req := StepRequirements(in.DeployEnv, in.Pack, in.Baseline, in.BaselineCompatHash)
 	req.WorkstreamID = in.WorkstreamID
 
 	// Defense-in-depth capability & PSI pressure verification on the worker:
-	// a worker lacking homelab.smolmachine, ci-master, nested=true, or open PSI
-	// headroom refuses fail-closed with typed refusal codes (pack:..., baseline:...)
-	// without accepting and faulting.
+	// a worker lacking homelab.smolmachine, ci-master, or nested=true refuses
+	// permanently (ErrStepRefused, ShouldNotRetry=true), whereas a transient
+	// pressure-gate or headroom shortfall bounces immediately back to Hatchet
+	// (ErrCapacityUnavailable, ShouldNotRetry=false) so another worker runs it.
 	var workerLabels hatchet.WorkerLabels
 	hasLabels := false
 	if r.cfg.Labels != nil {
@@ -175,6 +189,12 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 		hasLabels = true
 		match := hatchet.Match(workerLabels, req)
 		if !match.Allowed {
+			if isTransientMatchRefusal(match) {
+				r.log.Warn("bouncing ci-rehearsal back to hatchet: worker lacks immediate capacity",
+					slog.String("worker_id", r.cfg.WorkerID),
+					slog.String("reason", match.Reason))
+				return RehearsalResult{}, capacityBounceErr(match.Reason)
+			}
 			return RehearsalResult{}, fmt.Errorf("%w: %s", hatchet.ErrStepRefused, match.Reason)
 		}
 	}
@@ -211,7 +231,17 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 
 	baselineHash, err := r.resolveBaselineHash(in.Baseline, in.BaselineCompatHash, workerLabels, hasLabels)
 	if err != nil {
-		return RehearsalResult{}, err
+		return RehearsalResult{}, fmt.Errorf("%w: %w", hatchet.ErrNonRetryable, err)
+	}
+
+	// Pre-flight immediate local capacity admission BEFORE launching a VM or
+	// host rehearsal script: workers never queue locally; if the host cannot
+	// fit a rehearsal VM right now, bounce immediately back to Hatchet.
+	if capErr := r.checkImmediateCapacity(ctx, workerLabels, hasLabels); capErr != nil {
+		r.log.Warn("bouncing ci-rehearsal back to hatchet before launch: insufficient local capacity",
+			slog.String("worker_id", r.cfg.WorkerID),
+			slog.String("reason", capErr.Error()))
+		return RehearsalResult{}, capErr
 	}
 
 	if len(r.cfg.HostCommand) > 0 {
@@ -220,7 +250,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 
 	packPath := strings.TrimSpace(r.cfg.PackPaths[in.Pack])
 	if packPath == "" {
-		return RehearsalResult{}, fmt.Errorf("%w: %q", ErrMissingPack, in.Pack)
+		return RehearsalResult{}, fmt.Errorf("%w: %w: %q", hatchet.ErrNonRetryable, ErrMissingPack, in.Pack)
 	}
 
 	attemptToken := strings.TrimSpace(in.AttemptToken)
@@ -262,7 +292,10 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 
 	m, err := r.cfg.Backend.Create(runCtx, spec)
 	if err != nil {
-		return r.finalizeFailure(ctx, start, in, baselineHash, levers, -1, fmt.Errorf("create CoW smolvm sandbox: %w", err))
+		if errors.Is(err, hatchet.ErrCapacityUnavailable) {
+			return RehearsalResult{}, capacityBounceErr(err.Error())
+		}
+		return r.finalizeFailure(ctx, start, in, baselineHash, levers, -1, fmt.Errorf("%w: create CoW smolvm sandbox: %w", hatchet.ErrNonRetryable, err))
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -392,6 +425,18 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 		execFn = defaultHostExec
 	}
 	stdoutStr, stderrStr, exitCode, execErr := execFn(runCtx, argv, envSlice)
+	if execErr == nil && exitCode == ExitCodeCapacityUnavailable {
+		tail := tailOutput(stderrStr, stdoutStr)
+		reason := fmt.Sprintf("host %s cannot fit rehearsal VM right now (exit %d)", r.cfg.WorkerID, exitCode)
+		if tail != "" {
+			reason = reason + ": " + tail
+		}
+		r.log.Warn("bouncing ci-rehearsal back to hatchet: host script reported capacity unavailable",
+			slog.String("worker_id", r.cfg.WorkerID),
+			slog.Int("exit_code", exitCode),
+			slog.String("reason", reason))
+		return RehearsalResult{}, capacityBounceErr(reason)
+	}
 	dur := r.nowFn().Sub(start)
 	levers := []string{"from_baseline:" + in.Baseline, "host_rehearsal_runner"}
 
@@ -768,4 +813,50 @@ func tailOutput(stderr, stdout string) string {
 		return text[len(text)-240:]
 	}
 	return text
+}
+
+func capacityBounceErr(reason string) error {
+	return &deliverable.RetryAfterError{
+		After: DefaultCapacityRetryAfter,
+		Err:   fmt.Errorf("%w: %s", hatchet.ErrCapacityUnavailable, reason),
+	}
+}
+
+func isTransientMatchRefusal(res hatchet.MatchResult) bool {
+	if len(res.Refusals) == 0 {
+		return false
+	}
+	for _, r := range res.Refusals {
+		if r.Kind != hatchet.RefusalPressure && r.Kind != hatchet.RefusalResource {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runner) checkImmediateCapacity(ctx context.Context, labels hatchet.WorkerLabels, hasLabels bool) error {
+	if hasLabels {
+		if !labels.PressureGateOpen {
+			reason := labels.DeferralReason
+			if reason == "" {
+				reason = "pressure_gate_closed"
+			}
+			return capacityBounceErr(fmt.Sprintf("worker %s pressure gate closed (%s)", r.cfg.WorkerID, reason))
+		}
+		if r.cfg.MinCPU > 0 && labels.CPU < r.cfg.MinCPU {
+			return capacityBounceErr(fmt.Sprintf("worker %s insufficient free cpu: have=%d need=%d", r.cfg.WorkerID, labels.CPU, r.cfg.MinCPU))
+		}
+		if r.cfg.MinMemGiB > 0 && labels.MemGiB < r.cfg.MinMemGiB {
+			return capacityBounceErr(fmt.Sprintf("worker %s insufficient free mem_gib: have=%d need=%d", r.cfg.WorkerID, labels.MemGiB, r.cfg.MinMemGiB))
+		}
+		if r.cfg.MinDiskGiB > 0 && labels.DiskGiB < r.cfg.MinDiskGiB {
+			return capacityBounceErr(fmt.Sprintf("worker %s insufficient free disk_gib: have=%d need=%d", r.cfg.WorkerID, labels.DiskGiB, r.cfg.MinDiskGiB))
+		}
+	}
+	if r.cfg.CapacityCheck != nil {
+		if err := r.cfg.CapacityCheck(ctx); err != nil {
+			return capacityBounceErr(fmt.Sprintf("worker %s capacity probe failed: %v", r.cfg.WorkerID, err))
+		}
+	}
+	return nil
 }

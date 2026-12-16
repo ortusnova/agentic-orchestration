@@ -52,6 +52,8 @@ func Classify(err error) ErrorKind {
 	switch {
 	case err == nil:
 		return ""
+	case errors.Is(err, ErrCapacityUnavailable):
+		return ErrorKindRetry
 	case errors.Is(err, deliverable.ErrNotAuthorized):
 		return ErrorKindNotAuthorized
 	case errors.Is(err, deliverable.ErrQuotaStopped):
@@ -62,6 +64,8 @@ func Classify(err error) ErrorKind {
 		return ErrorKindRefused
 	case errors.Is(err, ErrPressureYield):
 		return ErrorKindPressureYield
+	case errors.Is(err, ErrNonRetryable):
+		return ErrorKindFail
 	case errors.Is(err, deliverable.ErrGateFailed):
 		return ErrorKindFail
 	case errors.Is(err, deliverable.ErrUnknownAdapter):

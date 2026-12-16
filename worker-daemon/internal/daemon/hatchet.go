@@ -204,6 +204,9 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			DeployEnv: cfg.DeployEnv,
 			Labels: func() hatchet.WorkerLabels {
 				if worker != nil {
+					if fresh, rerr := worker.RefreshLabels(); rerr == nil {
+						return fresh
+					}
 					return worker.Labels()
 				}
 				return hatchet.WorkerLabels{}
@@ -213,6 +216,9 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			PackPaths:   cfg.Smolvm.Packs,
 			Cgroup:      defaultCgroupForConfig(cfg),
 			GuestUser:   cfg.Smolvm.User,
+			MinCPU:      int(cfg.SmallestJob.CPU),
+			MinMemGiB:   int(cfg.SmallestJob.MemGiB),
+			MinDiskGiB:  int(cfg.SmallestJob.DiskGiB),
 			Logger:      log,
 		})
 		if err != nil {

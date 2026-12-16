@@ -23,6 +23,24 @@ var (
 	errEngineCancelled = errors.New("hatchet: cancelled by engine")
 )
 
+const transientRefusalRetryAfter = 5 * time.Second
+
+// isTransientAssignmentRefusal reports whether every refusal in res is due to
+// transient local pressure or resource headroom (with zero capability
+// mismatches), so the worker should bounce the step back to Hatchet for
+// re-routing rather than permanently failing it.
+func isTransientAssignmentRefusal(res MatchResult) bool {
+	if len(res.Refusals) == 0 {
+		return false
+	}
+	for _, r := range res.Refusals {
+		if r.Kind != RefusalPressure && r.Kind != RefusalResource {
+			return false
+		}
+	}
+	return true
+}
+
 // listenLoop listens for steps, dialing the engine again after a break with
 // backoff, until listenCtx ends.
 func (w *Worker) listenLoop(workerCtx, listenCtx context.Context, client dispatcher.DispatcherClient) {
@@ -235,6 +253,13 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		Action:       a.GetActionId(),
 		Requirements: req,
 	}); verr != nil {
+		if isTransientAssignmentRefusal(res) {
+			log.Warn("bouncing step back to hatchet: worker lacks immediate capacity", slog.String("reason", res.Reason))
+			retryMs := int64(transientRefusalRetryAfter / time.Millisecond)
+			bounceErr := fmt.Errorf("%w: %s", ErrCapacityUnavailable, res.Reason)
+			w.sendFailed(workerCtx, client, a, failurePayload(ErrorKindRetry, "", req.WorkstreamID, bounceErr), ErrorKindRetry, &retryMs)
+			return
+		}
 		log.Warn("refusing a step this worker may not run", slog.String("reason", res.Reason))
 		w.sendFailed(workerCtx, client, a, failurePayload(ErrorKindRefused, "", req.WorkstreamID, verr), ErrorKindRefused, nil)
 		return

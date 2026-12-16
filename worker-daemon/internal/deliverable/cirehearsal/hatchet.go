@@ -56,6 +56,8 @@ func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.Creat
 	cancelNewest := v1.ConcurrencyLimitStrategy_CANCEL_NEWEST
 	concKey := fmt.Sprintf("'%s:' + input.repository + ':' + input.head_sha", env)
 	scheduleTimeout := "15m"
+	backoffFactor := DefaultBackoffFactor
+	backoffMaxSeconds := DefaultBackoffMaxSeconds
 
 	return &v1.CreateWorkflowVersionRequest{
 		Name:          WorkflowName,
@@ -70,12 +72,14 @@ func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.Creat
 		},
 		Tasks: []*v1.CreateTaskOpts{
 			{
-				ReadableId:      StepRunRehearsal,
-				Action:          ActionName(StepRunRehearsal),
-				Timeout:         "75m",
-				ScheduleTimeout: &scheduleTimeout,
-				Retries:         0,
-				WorkerLabels:    req.DesiredWorkerLabels(),
+				ReadableId:        StepRunRehearsal,
+				Action:            ActionName(StepRunRehearsal),
+				Timeout:           "75m",
+				ScheduleTimeout:   &scheduleTimeout,
+				Retries:           DefaultRetries,
+				BackoffFactor:     &backoffFactor,
+				BackoffMaxSeconds: &backoffMaxSeconds,
+				WorkerLabels:      req.DesiredWorkerLabels(),
 			},
 		},
 	}, nil
