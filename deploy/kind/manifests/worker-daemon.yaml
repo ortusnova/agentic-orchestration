@@ -92,7 +92,7 @@ data:
       url: http://ao-control.ao-dev.svc.cluster.local:8793
       token_file: /run/secrets/hatchet/control-token
     planning_store:
-      url: http://ao-control.ao-dev.svc.cluster.local:8793
+      url: http://ao-control.ao-dev.svc.cluster.local:8793/api/v1/planning-store
       token_file: /run/secrets/hatchet/control-token
       repo: demo/sample-specs
       base_branch: main

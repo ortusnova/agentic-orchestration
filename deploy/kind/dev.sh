@@ -708,7 +708,10 @@ else:
             "default": [{"backend": chat_backend, "model": chat_model}],
             "local": [{"backend": "fake-llm", "model": "dev-local"}],
             "embed": [{"backend": embed_backend, "model": embed_model}],
-            "fault-primary": [{"backend": "fake-llm", "model": "fault-primary"}],
+            "fault-primary": [
+                {"backend": "fake-llm", "model": "fault-primary"},
+                {"backend": "fake-llm", "model": "dev-fallback"},
+            ],
             "fallback": [{"backend": "fake-llm", "model": "dev-fallback"}],
         },
     }

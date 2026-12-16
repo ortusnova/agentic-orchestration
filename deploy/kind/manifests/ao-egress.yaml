@@ -41,7 +41,8 @@ data:
           {"backend": "fake-llm", "model": "dev-embed"}
         ],
         "fault-primary": [
-          {"backend": "fake-llm", "model": "fault-primary"}
+          {"backend": "fake-llm", "model": "fault-primary"},
+          {"backend": "fake-llm", "model": "dev-fallback"}
         ],
         "fallback": [
           {"backend": "fake-llm", "model": "dev-fallback"}
