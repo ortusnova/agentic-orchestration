@@ -164,6 +164,9 @@ func inboxActionHint(item map[string]any) string {
 	if status != "pending" {
 		return status
 	}
+	if bpSummary := FormatBoundaryProposalSummary(item); bpSummary != "" {
+		return bpSummary
+	}
 	mode := stringField(item, "decision_mode", "")
 	if mode == "signed_git" {
 		fallback := "ao approve <id>"
