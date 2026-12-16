@@ -447,6 +447,12 @@ type K8sSandbox struct {
 	RunAsUser *int64 `json:"run_as_user,omitempty"`
 	// RunAsGroup sets the non-root GID for PodSecurity: restricted pods (> 0).
 	RunAsGroup *int64 `json:"run_as_group,omitempty"`
+	// RuntimeClass optionally overrides the required Kubernetes RuntimeClassName
+	// for sandbox pods. When nil (default), "gvisor" is enforced fail-closed.
+	// Setting an explicit "" (no runtimeClassName) or "runc" permits local dev
+	// runtimes (such as kind) while keeping all PodSecurity: restricted checks
+	// strictly enforced.
+	RuntimeClass *string `json:"runtime_class,omitempty"`
 	// TLS holds optional CA and client certificate paths for APIServer.
 	TLS TLS `json:"tls,omitempty"`
 	// TokenFile is an optional absolute path to a bearer token file.
@@ -514,6 +520,9 @@ func (k *K8sSandbox) normalize() error {
 	}
 	if k.RunAsGroup != nil && *k.RunAsGroup <= 0 {
 		return fieldError("k8s_sandbox.run_as_group", "must be > 0")
+	}
+	if k.RuntimeClass != nil && *k.RuntimeClass != "" && (!k8sDNSSubdomainPattern.MatchString(*k.RuntimeClass) || strings.Contains(*k.RuntimeClass, "..")) {
+		return fieldError("k8s_sandbox.runtime_class", fmt.Sprintf("must be empty or a DNS subdomain, got %q", *k.RuntimeClass))
 	}
 	if (k.TLS.CertFile == "") != (k.TLS.KeyFile == "") {
 		return fieldError("k8s_sandbox.tls", "cert_file and key_file go together")

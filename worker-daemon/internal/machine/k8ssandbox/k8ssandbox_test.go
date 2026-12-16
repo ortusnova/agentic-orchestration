@@ -1644,3 +1644,174 @@ func TestReopenListStopDeleteIdempotency(t *testing.T) {
 		t.Fatalf("List() after Delete = (%+v, %v), want empty", listed, err)
 	}
 }
+
+func TestRuntimeClassConfigurableWithFailClosedGVisorDefault(t *testing.T) {
+	newRestrictedSandbox := func(rc *string) *Sandbox {
+		automount := false
+		nonRoot := true
+		noPrivEsc := false
+		privileged := false
+		uid := DefaultRunAsUser
+		gid := DefaultRunAsGroup
+		return &Sandbox{
+			APIVersion: GroupVersion,
+			Kind:       "Sandbox",
+			Metadata: ObjectMeta{
+				Name:      "sb-rc-test",
+				Namespace: "sandboxes",
+			},
+			Spec: SandboxSpec{
+				OperatingMode: OperatingModeRunning,
+				PodTemplate: PodTemplateSpec{
+					Spec: PodSpec{
+						RuntimeClassName:             rc,
+						AutomountServiceAccountToken: &automount,
+						SecurityContext: &PodSecurityContext{
+							RunAsNonRoot:   &nonRoot,
+							RunAsUser:      &uid,
+							RunAsGroup:     &gid,
+							FSGroup:        &gid,
+							SeccompProfile: &SeccompProfile{Type: SeccompRuntimeDefault},
+						},
+						Containers: []Container{{
+							Name:  DefaultContainerName,
+							Image: "ghcr.io/ortusnova/ao-sandbox:test",
+							SecurityContext: &SecurityContext{
+								RunAsNonRoot:             &nonRoot,
+								RunAsUser:                &uid,
+								RunAsGroup:               &gid,
+								AllowPrivilegeEscalation: &noPrivEsc,
+								Privileged:               &privileged,
+								Capabilities:             &Capabilities{Drop: []string{CapabilityAll}},
+								SeccompProfile:           &SeccompProfile{Type: SeccompRuntimeDefault},
+							},
+						}},
+					},
+				},
+			},
+			Status: SandboxStatus{
+				PodName:    "sb-rc-test-pod",
+				Replicas:   1,
+				Conditions: []Condition{{Type: "Ready", Status: "True"}},
+			},
+		}
+	}
+
+	gvisor := RuntimeClassGVisor
+	runc := "runc"
+	empty := ""
+
+	// Default ValidateSandboxSecurity fails closed without runtimeClassName="gvisor".
+	if err := ValidateSandboxSecurity(newRestrictedSandbox(nil)); err == nil {
+		t.Fatal("ValidateSandboxSecurity(nil runtimeClassName) succeeded, want fail-closed gvisor error")
+	}
+	if err := ValidateSandboxSecurity(newRestrictedSandbox(&runc)); err == nil {
+		t.Fatal("ValidateSandboxSecurity(runc) succeeded, want fail-closed gvisor error")
+	}
+	if err := ValidateSandboxSecurity(newRestrictedSandbox(&gvisor)); err != nil {
+		t.Fatalf("ValidateSandboxSecurity(gvisor) = %v, want nil", err)
+	}
+
+	// Explicit "" and "runc" permit omitted runtimeClassName or "runc" while keeping
+	// all PodSecurity: restricted checks strictly enforced.
+	for _, allowed := range []string{"", "runc"} {
+		if err := ValidateSandboxSecurityWithRuntimeClass(newRestrictedSandbox(nil), allowed); err != nil {
+			t.Fatalf("required=%q with nil runtimeClassName: %v", allowed, err)
+		}
+		if err := ValidateSandboxSecurityWithRuntimeClass(newRestrictedSandbox(&empty), allowed); err != nil {
+			t.Fatalf("required=%q with empty runtimeClassName: %v", allowed, err)
+		}
+		if err := ValidateSandboxSecurityWithRuntimeClass(newRestrictedSandbox(&runc), allowed); err != nil {
+			t.Fatalf("required=%q with runc runtimeClassName: %v", allowed, err)
+		}
+		// PodSecurity: restricted invariants must STILL fail closed!
+		noDrop := newRestrictedSandbox(nil)
+		noDrop.Spec.PodTemplate.Spec.Containers[0].SecurityContext.Capabilities = &Capabilities{}
+		if err := ValidateSandboxSecurityWithRuntimeClass(noDrop, allowed); err == nil {
+			t.Fatalf("required=%q accepted container without Capabilities.Drop=ALL", allowed)
+		}
+		hostNet := newRestrictedSandbox(nil)
+		hostNet.Spec.PodTemplate.Spec.HostNetwork = true
+		if err := ValidateSandboxSecurityWithRuntimeClass(hostNet, allowed); err == nil {
+			t.Fatalf("required=%q accepted hostNetwork=true", allowed)
+		}
+		rootUID := int64(0)
+		asRoot := newRestrictedSandbox(nil)
+		asRoot.Spec.PodTemplate.Spec.SecurityContext.RunAsUser = &rootUID
+		if err := ValidateSandboxSecurityWithRuntimeClass(asRoot, allowed); err == nil {
+			t.Fatalf("required=%q accepted runAsUser=0", allowed)
+		}
+		automountTrue := true
+		withSA := newRestrictedSandbox(nil)
+		withSA.Spec.PodTemplate.Spec.AutomountServiceAccountToken = &automountTrue
+		if err := ValidateSandboxSecurityWithRuntimeClass(withSA, allowed); err == nil {
+			t.Fatalf("required=%q accepted automountServiceAccountToken=true", allowed)
+		}
+	}
+
+	// Backend with nil RuntimeClass defaults fail-closed to gvisor; explicit "" omits
+	// runtimeClassName on direct Sandbox creation and accepts claim sandboxes without it.
+	fake := newFakeK8sServer(t, "tok")
+	fake.mu.Lock()
+	fake.claimBinder = func(c *SandboxClaim) *Sandbox {
+		sb := newRestrictedSandbox(nil)
+		sb.Metadata.Name = c.Metadata.Name + "-runc"
+		sb.Metadata.Namespace = c.Metadata.Namespace
+		return sb
+	}
+	fake.mu.Unlock()
+
+	defaultBackend, err := New(Options{
+		ClientConfig: fake.clientConfig("sandboxes"),
+		Template:     "gvisor-restricted-template",
+		WorkerID:     "k8s-default",
+		PollInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defaultBackend.Create(context.Background(), machine.Spec{Name: "wd-default-rc"}); err == nil {
+		t.Fatal("default nil RuntimeClass accepted claim sandbox without gvisor, want fail-closed error")
+	}
+
+	kindBackend, err := New(Options{
+		ClientConfig: fake.clientConfig("sandboxes"),
+		Template:     "gvisor-restricted-template",
+		WorkerID:     "k8s-kind",
+		RuntimeClass: &empty,
+		PollInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := kindBackend.Create(context.Background(), machine.Spec{Name: "wd-kind-rc"})
+	if err != nil {
+		t.Fatalf("explicit empty RuntimeClass Create() = %v, want success", err)
+	}
+	if err := m.Delete(context.Background()); err != nil {
+		t.Fatalf("Delete() = %v", err)
+	}
+
+	// Direct sandbox creation with explicit "" omits runtimeClassName.
+	directKind, err := New(Options{
+		ClientConfig: fake.clientConfig("sandboxes"),
+		Image:        "ghcr.io/ortusnova/ao-sandbox:test",
+		WorkerID:     "k8s-kind-direct",
+		RuntimeClass: &empty,
+		PollInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dm, err := directKind.Create(context.Background(), machine.Spec{Name: "wd-kind-direct"})
+	if err != nil {
+		t.Fatalf("direct Create() with empty RuntimeClass = %v", err)
+	}
+	fake.mu.Lock()
+	created := fake.sandboxes["sandboxes/wd-kind-direct"]
+	fake.mu.Unlock()
+	if created == nil || created.Spec.PodTemplate.Spec.RuntimeClassName != nil {
+		t.Fatalf("direct sandbox runtimeClassName = %v, want nil", created)
+	}
+	_ = dm.Delete(context.Background())
+}

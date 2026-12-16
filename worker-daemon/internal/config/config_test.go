@@ -576,3 +576,33 @@ func TestEnableSortiePollingDefaultsFalse(t *testing.T) {
 		t.Fatal("EnableSortiePolling opt-in parsed false, want true")
 	}
 }
+
+func TestK8sSandboxRuntimeClassConfig(t *testing.T) {
+	// Omitted runtime_class remains nil (fail-closed default "gvisor" in k8ssandbox).
+	base := strings.Replace(minimal, `"state_dir"`, `"backend":"k8s-sandbox","k8s_sandbox":{"template":"ao-sandbox"},"state_dir"`, 1)
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatalf("Parse default k8s_sandbox: %v", err)
+	}
+	if cfg.K8sSandboxSettings().RuntimeClass != nil {
+		t.Fatalf("default RuntimeClass = %v, want nil", *cfg.K8sSandboxSettings().RuntimeClass)
+	}
+
+	// Explicit "" and "runc" parse cleanly.
+	for _, rc := range []string{"", "runc", "gvisor"} {
+		doc := strings.Replace(minimal, `"state_dir"`, `"backend":"k8s-sandbox","k8s_sandbox":{"template":"ao-sandbox","runtime_class":"`+rc+`"},"state_dir"`, 1)
+		c, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("Parse runtime_class=%q: %v", rc, err)
+		}
+		if c.K8sSandboxSettings().RuntimeClass == nil || *c.K8sSandboxSettings().RuntimeClass != rc {
+			t.Fatalf("RuntimeClass = %v, want %q", c.K8sSandboxSettings().RuntimeClass, rc)
+		}
+	}
+
+	// Invalid runtime_class fails validation.
+	bad := strings.Replace(minimal, `"state_dir"`, `"backend":"k8s-sandbox","k8s_sandbox":{"runtime_class":"BAD..CLASS"},"state_dir"`, 1)
+	if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "k8s_sandbox.runtime_class") {
+		t.Fatalf("invalid runtime_class err = %v, want k8s_sandbox.runtime_class error", err)
+	}
+}

@@ -320,16 +320,31 @@ type StatusCause struct {
 // ValidateSandboxSecurity verifies fail-closed that sb enforces
 // runtimeClassName: gvisor and all PodSecurity: restricted settings.
 func ValidateSandboxSecurity(sb *Sandbox) error {
+	return ValidateSandboxSecurityWithRuntimeClass(sb, RuntimeClassGVisor)
+}
+
+// ValidateSandboxSecurityWithRuntimeClass verifies fail-closed that sb enforces
+// the required RuntimeClassName (defaulting to "gvisor" in ValidateSandboxSecurity;
+// "" or "runc" permits pods with omitted runtimeClassName or "runc") and all
+// PodSecurity: restricted settings.
+func ValidateSandboxSecurityWithRuntimeClass(sb *Sandbox, requiredRuntimeClass string) error {
 	if sb == nil {
 		return errors.New("k8s-sandbox: nil sandbox")
 	}
 	pod := sb.Spec.PodTemplate.Spec
-	if pod.RuntimeClassName == nil || *pod.RuntimeClassName != RuntimeClassGVisor {
-		got := ""
-		if pod.RuntimeClassName != nil {
-			got = *pod.RuntimeClassName
+	got := ""
+	if pod.RuntimeClassName != nil {
+		got = *pod.RuntimeClassName
+	}
+	switch requiredRuntimeClass {
+	case "", "runc":
+		if got != "" && got != "runc" {
+			return fmt.Errorf("k8s-sandbox: sandbox %q must omit runtimeClassName or set \"runc\", got %q", sb.Metadata.Name, got)
 		}
-		return fmt.Errorf("k8s-sandbox: sandbox %q must set runtimeClassName=%q, got %q", sb.Metadata.Name, RuntimeClassGVisor, got)
+	default:
+		if pod.RuntimeClassName == nil || got != requiredRuntimeClass {
+			return fmt.Errorf("k8s-sandbox: sandbox %q must set runtimeClassName=%q, got %q", sb.Metadata.Name, requiredRuntimeClass, got)
+		}
 	}
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
 		return fmt.Errorf("k8s-sandbox: sandbox %q must set automountServiceAccountToken=false", sb.Metadata.Name)
