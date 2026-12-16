@@ -70,13 +70,27 @@ func TestGreet(t *testing.T) {
 			name:    "sample-specs",
 			message: "seed demo/sample-specs OpenSpec planning store",
 			files: map[string]string{
-				"goals.yaml": `goals:
+				"goals.yaml": `schema_version: 1
+node: ao-dev
+autonomy_defaults:
+  default_work_class: autonomous-feature
+  allowed_work_classes: [autonomous-feature, bugfix, maintenance, spec-hygiene, docs, research-spike]
+  max_spawns_per_tick: 1
+  max_open_prs: 4
+  max_spawn_depth: 2
+  failure_cooldown: 45m
+  rejection_cooldown: 7d
+  dry_run: true
+  review_mode: criteria
+goals:
   - id: goal-demo-greeting
-    title: Deliver deterministic demo greeting capability
-    status: active
     priority: 50
+    status: active
+    default_work_class: autonomous-feature
+    outcome: Deliver deterministic demo greeting capability in demo/sample-app.
     linked_changes:
       - demo-greeting
+    repository: demo/sample-app
 `,
 				"openspec/config.yaml": "schema: spec-driven-planned\n",
 				"openspec/plan.yaml": `schema_version: 1

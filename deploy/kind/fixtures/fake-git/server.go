@@ -902,15 +902,25 @@ func (s *Server) handleListCheckRuns(w http.ResponseWriter, r *http.Request) {
 	custom := append([]CheckRun(nil), s.state.CheckRuns[key]...)
 	s.mu.Unlock()
 
-	runs := make([]CheckRun, 0, len(custom)+1)
-	runs = append(runs, CheckRun{
-		ID:         1,
-		Name:       "ci",
-		HeadSHA:    resolvedSHA,
-		Status:     "completed",
-		Conclusion: "success",
-		HTMLURL:    fmt.Sprintf("%s/%s/%s/runs/1", baseURL, owner, repo),
-	})
+	defaultNames := []string{"ci", "tests", "lint", "ao/criteria"}
+	overridden := make(map[string]struct{}, len(custom))
+	for _, c := range custom {
+		overridden[strings.ToLower(strings.TrimSpace(c.Name))] = struct{}{}
+	}
+	runs := make([]CheckRun, 0, len(custom)+len(defaultNames))
+	for i, name := range defaultNames {
+		if _, exists := overridden[strings.ToLower(name)]; exists {
+			continue
+		}
+		runs = append(runs, CheckRun{
+			ID:         i + 1,
+			Name:       name,
+			HeadSHA:    resolvedSHA,
+			Status:     "completed",
+			Conclusion: "success",
+			HTMLURL:    fmt.Sprintf("%s/%s/%s/runs/%d", baseURL, owner, repo, i+1),
+		})
+	}
 	runs = append(runs, custom...)
 
 	perPage, page := parsePagination(r.URL.Query())

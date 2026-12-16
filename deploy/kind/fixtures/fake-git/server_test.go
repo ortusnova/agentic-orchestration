@@ -226,7 +226,7 @@ func TestPullRequestFullLifecycleGitPushDiffMergeAndCI(t *testing.T) {
 	}
 	_ = json.NewDecoder(crResp.Body).Decode(&crDoc)
 	_ = crResp.Body.Close()
-	if crDoc.TotalCount != 1 || len(crDoc.CheckRuns) != 1 || crDoc.CheckRuns[0].Conclusion != "success" {
+	if crDoc.TotalCount != 4 || len(crDoc.CheckRuns) != 4 || crDoc.CheckRuns[0].Conclusion != "success" {
 		t.Fatalf("unexpected check-runs: %+v", crDoc)
 	}
 
@@ -514,7 +514,7 @@ func TestSquashMergePaginationCustomCheckRunsAndPersistence(t *testing.T) {
 
 	// Publish custom check run and verify retrieval
 	crPost, err := http.Post(ts1.URL+"/repos/demo/sample-app/check-runs", "application/json",
-		strings.NewReader(fmt.Sprintf(`{"name":"ao/criteria","head_sha":%q,"status":"completed","conclusion":"success"}`, shas[1])))
+		strings.NewReader(fmt.Sprintf(`{"name":"ao/custom-gate","head_sha":%q,"status":"completed","conclusion":"success"}`, shas[1])))
 	if err != nil {
 		t.Fatalf("POST check-runs: %v", err)
 	}
@@ -552,7 +552,7 @@ func TestSquashMergePaginationCustomCheckRunsAndPersistence(t *testing.T) {
 	}
 	_ = json.NewDecoder(crGet.Body).Decode(&crDoc)
 	_ = crGet.Body.Close()
-	if crDoc.TotalCount != 2 {
-		t.Fatalf("expected 2 check runs (ci + ao/criteria), got %+v", crDoc)
+	if crDoc.TotalCount != 5 {
+		t.Fatalf("expected 5 check runs (4 defaults + ao/custom-gate), got %+v", crDoc)
 	}
 }
