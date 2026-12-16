@@ -30,3 +30,8 @@ nodes:
         hostPort: 8091
         listenAddress: "127.0.0.1"
         protocol: TCP
+      # org-context MCP -> http://org-context.localhost:8092
+      - containerPort: 30092
+        hostPort: 8092
+        listenAddress: "127.0.0.1"
+        protocol: TCP

@@ -107,6 +107,7 @@ rewrites = """        # ao-dev-localhost-rewrites
         rewrite name exact hatchet.localhost hatchet-frontend.ao-dev.svc.cluster.local
         rewrite name exact fake-llm.localhost fake-llm.ao-dev.svc.cluster.local
         rewrite name exact fake-git.localhost fake-git.ao-dev.svc.cluster.local
+        rewrite name exact org-context.localhost org-context.ao-dev.svc.cluster.local
 """
 
 lines = corefile.splitlines(keepends=True)
@@ -910,6 +911,7 @@ cmd_status() {
   printf '  Hatchet Dashboard  : http://hatchet.localhost:8088\n'
   printf '  fake-llm Admin     : http://fake-llm.localhost:8090/__admin/requests\n'
   printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
+  printf '  org-context MCP    : http://org-context.localhost:8092/mcp/org-context\n'
 
   printf '\n=== Seeded Dex OIDC Personas (password: dev-password) ===\n'
   printf '  approver@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
@@ -922,7 +924,7 @@ cmd_status() {
   printf '  ao login\n'
 
   printf '\n=== Non-RFC-6761 DNS Fallback (/etc/hosts) ===\n'
-  printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost\n\n'
+  printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost\n\n'
 }
 
 cmd_logs() {
@@ -953,6 +955,70 @@ cmd_logs() {
   esac
 }
 
+cmd_e2e() {
+  require_cmd kubectl
+  require_cmd go
+  detect_engine
+  cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running (run 'make dev-up' first)"
+
+  local ao_bin="$REPO_ROOT/control-plane/bin/ao"
+  if [[ ! -x "$ao_bin" ]]; then
+    build_ao_cli
+  fi
+
+  local workdir pf_pid=""
+  workdir="$(mktemp -d)"
+  chmod 700 "$workdir"
+  cleanup_e2e() {
+    if [[ -n "${pf_pid:-}" ]]; then
+      kill "$pf_pid" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$workdir"
+  }
+  trap cleanup_e2e EXIT
+
+  read_secret_key ao-dev ao-dev-secrets control-token > "$workdir/control-token"
+  read_secret_key ao-dev ao-dev-secrets event-intake-token > "$workdir/event-intake-token"
+  read_secret_key ao-dev hatchet-client-secret hatchet-api-token > "$workdir/hatchet-api-token"
+  chmod 600 "$workdir/control-token" "$workdir/event-intake-token" "$workdir/hatchet-api-token"
+
+  local hatchet_tenant hatchet_url="http://hatchet.localhost:8088"
+  hatchet_tenant="$(read_secret_key ao-dev hatchet-client-secret hatchet-tenant-id)"
+
+  local ui_ready
+  ui_ready="$(kube -n ao-dev get deployment hatchet-frontend -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  if [[ -z "$ui_ready" || "$ui_ready" == "0" ]]; then
+    kube -n ao-dev port-forward svc/hatchet-api 18080:8080 >/dev/null 2>&1 &
+    pf_pid="$!"
+    hatchet_url="http://127.0.0.1:18080"
+    local _
+    for _ in $(seq 1 20); do
+      if curl -fsS "${hatchet_url}/api/ready" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+
+  log "Running portable E2E suite (env=local, enforce-ratchet)"
+  "$ao_bin" e2e \
+    --env local \
+    --flows "$REPO_ROOT/e2e/flows.yaml" \
+    --auth-mode oidc \
+    --control-url http://ao.localhost:8793 \
+    --oidc-issuer http://dex.localhost:5556/dex \
+    --fake-llm-url http://fake-llm.localhost:8090 \
+    --fake-git-url http://fake-git.localhost:8091 \
+    --org-context-url http://org-context.localhost:8092 \
+    --hatchet-url "$hatchet_url" \
+    --hatchet-tenant "$hatchet_tenant" \
+    --hatchet-token-file "$workdir/hatchet-api-token" \
+    --control-token-file "$workdir/control-token" \
+    --event-intake-token-file "$workdir/event-intake-token" \
+    --enforce-ratchet \
+    "$@"
+}
+
 main() {
   local subcmd="${1:-}"
   shift || true
@@ -963,8 +1029,9 @@ main() {
     reset)  cmd_reset "$@" ;;
     status) cmd_status "$@" ;;
     logs)   cmd_logs "$@" ;;
+    e2e)    cmd_e2e "$@" ;;
     *)
-      die "usage: $0 <up|down|reload <component>|reset|status|logs [component]>"
+      die "usage: $0 <up|down|reload <component>|reset|status|logs [component]|e2e [ao e2e flags...]>"
       ;;
   esac
 }

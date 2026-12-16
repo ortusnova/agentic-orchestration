@@ -36,17 +36,18 @@ const (
 	ProbeStewardPlannerSpecReleaseRuns  = "probe.steward.planner_spec_release_runs"
 	ProbeContextOrgContextEmbeddings    = "probe.context.org_context_embeddings"
 
-	DefaultControlURL = "http://ao.localhost:8793"
-	DefaultOIDCIssuer = "http://dex.localhost:5556/dex"
-	DefaultFakeLLMURL = "http://fake-llm.localhost:8090"
-	DefaultFakeGitURL = "http://fake-git.localhost:8091"
+	DefaultControlURL    = "http://ao.localhost:8793"
+	DefaultOIDCIssuer    = "http://dex.localhost:5556/dex"
+	DefaultFakeLLMURL    = "http://fake-llm.localhost:8090"
+	DefaultFakeGitURL    = "http://fake-git.localhost:8091"
+	DefaultOrgContextURL = "http://org-context.localhost:8092"
 
 	DefaultOperatorEmail    = "operator@example.local"
-	DefaultOperatorPassword = "operator-password"
+	DefaultOperatorPassword = "dev-password"
 	DefaultPlannerEmail     = "planner@example.local"
-	DefaultPlannerPassword  = "planner-password"
+	DefaultPlannerPassword  = "dev-password"
 	DefaultApproverEmail    = "approver@example.local"
-	DefaultApproverPassword = "approver-password"
+	DefaultApproverPassword = "dev-password"
 
 	DefaultTargetRepo = "demo/sample-app"
 	DefaultFaultModel = "fault-primary"
@@ -86,9 +87,10 @@ type Config struct {
 	Kubeconfig          string
 	TargetRepo          string
 	FaultModel          string
-	OperatorTokenFile   string
-	ApproverTokenFile   string
-	ControlTokenFile    string
+	OperatorTokenFile    string
+	ApproverTokenFile    string
+	ControlTokenFile     string
+	EventIntakeTokenFile string
 	OperatorEmail       string
 	OperatorPassword    string
 	PlannerEmail        string
@@ -117,10 +119,11 @@ type Runner struct {
 	probes  map[string]ProbeFunc
 	secrets []string
 
-	operatorToken string
-	approverToken string
-	controlToken  string
-	hatchetToken  string
+	operatorToken    string
+	approverToken    string
+	controlToken     string
+	eventIntakeToken string
+	hatchetToken     string
 
 	capSet map[string]struct{}
 
@@ -223,6 +226,10 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read --control-token-file: %w", err)
 	}
+	intakeTok, err := readOptionalTokenFile(cfg.EventIntakeTokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("read --event-intake-token-file: %w", err)
+	}
 	hatTok, err := readOptionalTokenFile(cfg.HatchetTokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("read --hatchet-token-file: %w", err)
@@ -230,7 +237,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 
 	authMode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
 	if authMode == "" {
-		if opTok != "" || appTok != "" || ctrlTok != "" {
+		if opTok != "" || appTok != "" {
 			authMode = "bearer"
 		} else {
 			authMode = "oidc"
@@ -252,24 +259,25 @@ func NewRunner(cfg Config) (*Runner, error) {
 	}
 
 	var secrets []string
-	for _, s := range []string{opTok, appTok, ctrlTok, hatTok, cfg.OperatorPassword, cfg.PlannerPassword, cfg.ApproverPassword} {
+	for _, s := range []string{opTok, appTok, ctrlTok, intakeTok, hatTok, cfg.OperatorPassword, cfg.PlannerPassword, cfg.ApproverPassword} {
 		if strings.TrimSpace(s) != "" {
 			secrets = append(secrets, s)
 		}
 	}
 
 	return &Runner{
-		cfg:           cfg,
-		runID:         "e2e-" + hex.EncodeToString(runBytes[:]),
-		client:        hc,
-		probes:        DefaultProbeRegistry(),
-		secrets:       secrets,
-		operatorToken: opTok,
-		approverToken: appTok,
-		controlToken:  ctrlTok,
-		hatchetToken:  hatTok,
-		capSet:        map[string]struct{}{},
-		actorCache:    map[string]*ActorAuth{},
+		cfg:              cfg,
+		runID:            "e2e-" + hex.EncodeToString(runBytes[:]),
+		client:           hc,
+		probes:           DefaultProbeRegistry(),
+		secrets:          secrets,
+		operatorToken:    opTok,
+		approverToken:    appTok,
+		controlToken:     ctrlTok,
+		eventIntakeToken: intakeTok,
+		hatchetToken:     hatTok,
+		capSet:           map[string]struct{}{},
+		actorCache:       map[string]*ActorAuth{},
 	}, nil
 }
 

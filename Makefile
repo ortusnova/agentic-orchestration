@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -112,3 +112,6 @@ dev-status: ## Show kind pod status, *.localhost URLs, Dex personas, and ao CLI 
 
 dev-logs: ## Tail logs for a local kind component (usage: make dev-logs [COMPONENT=ao-control])
 	@./deploy/kind/dev.sh logs "$(COMPONENT)"
+
+e2e: ## Run portable E2E suite against the active local kind stack with --enforce-ratchet
+	@./deploy/kind/dev.sh e2e $(E2E_ARGS)

@@ -176,11 +176,12 @@ metadata:
     app.kubernetes.io/name: org-context
     app.kubernetes.io/part-of: agentic-orchestration
 spec:
-  type: ClusterIP
+  type: NodePort
   selector:
     app.kubernetes.io/name: org-context
   ports:
     - name: http
       port: 8090
       targetPort: http
+      nodePort: 30092
       protocol: TCP

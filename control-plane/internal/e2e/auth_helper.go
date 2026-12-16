@@ -79,6 +79,12 @@ func (r *Runner) ResolveActor(ctx context.Context, role string) (*ActorAuth, err
 
 	var actor *ActorAuth
 	switch role {
+	case "intake":
+		if r.eventIntakeToken != "" {
+			actor = &ActorAuth{Role: "intake", BearerToken: r.eventIntakeToken, Origin: originOfURL(r.cfg.ControlURL)}
+		} else {
+			return r.ResolveActor(ctx, "control")
+		}
 	case "control":
 		tok := firstNonEmptyStr(r.controlToken, r.approverToken, r.operatorToken)
 		if tok != "" {

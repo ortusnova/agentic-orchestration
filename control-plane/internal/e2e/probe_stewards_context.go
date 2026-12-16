@@ -11,7 +11,7 @@ import (
 )
 
 func probeStewardEventIntakeAndOpsTriage(ctx context.Context, r *Runner, _ FlowSpec) (ProbeResult, error) {
-	controlActor, err := r.ResolveActor(ctx, "control")
+	controlActor, err := r.ResolveActor(ctx, "intake")
 	if err != nil {
 		return ProbeResult{}, err
 	}
@@ -107,6 +107,10 @@ func probeStewardPlannerSpecReleaseRuns(ctx context.Context, r *Runner, _ FlowSp
 	// Fallback when Hatchet direct credentials aren't supplied: trigger via
 	// authenticated /v1/events/intake (cron.triggered & pr.merged) and verify
 	// Hatchet run visibility via /mcp/ro/factory-state list_hatchet_runs.
+	intakeActor, err := r.ResolveActor(ctx, "intake")
+	if err != nil {
+		return ProbeResult{}, err
+	}
 	controlActor, err := r.ResolveActor(ctx, "control")
 	if err != nil {
 		return ProbeResult{}, err
@@ -130,7 +134,7 @@ func probeStewardPlannerSpecReleaseRuns(ctx context.Context, r *Runner, _ FlowSp
 		},
 	}
 	for _, ev := range events {
-		st, doc, raw, perr := r.doJSON(ctx, http.MethodPost, intakeURL, controlActor, nil, ev)
+		st, doc, raw, perr := r.doJSON(ctx, http.MethodPost, intakeURL, intakeActor, nil, ev)
 		if perr != nil {
 			return ProbeResult{}, fmt.Errorf("emit steward event %v: %w", ev["event_type"], perr)
 		}
@@ -208,7 +212,7 @@ func (r *Runner) waitHatchetWorkflowRun(ctx context.Context, runID string) error
 func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec) (ProbeResult, error) {
 	orgURL := r.cfg.OrgContextURL
 	if orgURL == "" {
-		orgURL = "http://org-context.ao-dev.svc:8090"
+		orgURL = DefaultOrgContextURL
 	}
 	mcpURL := orgURL
 	if !strings.HasSuffix(mcpURL, "/mcp/org-context") {

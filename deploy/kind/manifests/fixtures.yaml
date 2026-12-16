@@ -35,9 +35,9 @@ spec:
           image: localhost/ao-dev/fake-llm:dev
           imagePullPolicy: Never
           env:
-            - name: FAKE_LLM_HTTP_ADDR
+            - name: FAKE_LLM_ADMIN_ADDR
               value: ":8090"
-            - name: FAKE_LLM_HTTPS_ADDR
+            - name: FAKE_LLM_TLS_ADDR
               value: ":8443"
             - name: FAKE_LLM_TLS_CERT
               value: /run/tls/fake-llm.crt
@@ -159,9 +159,9 @@ spec:
           image: localhost/ao-dev/fake-git:dev
           imagePullPolicy: Never
           env:
-            - name: FAKE_GIT_HTTP_ADDR
+            - name: FAKE_GIT_ADDR
               value: ":8091"
-            - name: FAKE_GIT_HTTPS_ADDR
+            - name: FAKE_GIT_TLS_ADDR
               value: ":8444"
             - name: FAKE_GIT_TLS_CERT
               value: /run/tls/fake-git.crt

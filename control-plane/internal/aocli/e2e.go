@@ -68,9 +68,10 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		kubeconfig          string
 		targetRepo          string
 		faultModel          string
-		operatorTokenFile   string
-		approverTokenFile   string
-		controlTokenFile    string
+		operatorTokenFile    string
+		approverTokenFile    string
+		controlTokenFile     string
+		eventIntakeTokenFile string
 		allowExternalProbes bool
 		externalResultsPath string
 		filter              string
@@ -102,7 +103,8 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 	fs.StringVar(&faultModel, "fault-model", "", "model alias triggering deterministic 429 failover (default: fault-primary)")
 	fs.StringVar(&operatorTokenFile, "operator-token-file", "", "bearer token file for operator persona")
 	fs.StringVar(&approverTokenFile, "approver-token-file", "", "bearer token file for approver persona")
-	fs.StringVar(&controlTokenFile, "control-token-file", "", "bearer token file for control/intake/romcp endpoints")
+	fs.StringVar(&controlTokenFile, "control-token-file", "", "bearer token file for control/romcp/org-context endpoints")
+	fs.StringVar(&eventIntakeTokenFile, "event-intake-token-file", "", "optional dedicated bearer token file for POST /v1/events/intake")
 	fs.BoolVar(&allowExternalProbes, "allow-external-probes", false, "defer unregistered overlay probes instead of failing closed")
 	fs.StringVar(&externalResultsPath, "external-results", "", "JSON file of external probe outcomes to merge into unified scoring")
 	fs.StringVar(&filter, "filter", "", "substring filter matching flow ID or probe ID")
@@ -150,7 +152,8 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		FaultModel:          firstNonEmpty(faultModel, opts.Env("AO_E2E_FAULT_MODEL"), e2e.DefaultFaultModel),
 		OperatorTokenFile:   firstNonEmpty(operatorTokenFile, opts.Env("AO_E2E_OPERATOR_TOKEN_FILE")),
 		ApproverTokenFile:   firstNonEmpty(approverTokenFile, opts.Env("AO_E2E_APPROVER_TOKEN_FILE")),
-		ControlTokenFile:    firstNonEmpty(controlTokenFile, opts.Env("AO_E2E_CONTROL_TOKEN_FILE")),
+		ControlTokenFile:     firstNonEmpty(controlTokenFile, opts.Env("AO_E2E_CONTROL_TOKEN_FILE")),
+		EventIntakeTokenFile: firstNonEmpty(eventIntakeTokenFile, opts.Env("AO_E2E_EVENT_INTAKE_TOKEN_FILE")),
 		AllowExternalProbes: allowExternalProbes,
 		ExternalResultsPath: externalResultsPath,
 		Filter:              filter,
