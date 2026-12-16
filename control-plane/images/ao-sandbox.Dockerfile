@@ -55,7 +55,8 @@ RUN ln -s /usr/local/go/bin/go /usr/local/bin/go \
  && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && printf '#!/bin/sh\nexec /usr/local/bin/acp-broker sandbox-agent "$@"\n' > /usr/local/bin/agent-acp \
- && chmod 0755 /usr/local/bin/agent-acp
+ && chmod 0755 /usr/local/bin/agent-acp \
+ && git config --system --add safe.directory '*'
 ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/workspace \
     TMPDIR=/tmp \
