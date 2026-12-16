@@ -16,9 +16,8 @@ import subprocess
 import sys
 
 # Split literals so this guard script does not trigger itself.
-# Host-contextual p1 patterns avoid false positives on p1-buildkit (required
-# literally by homelab/ci_runner.py in .forgejo/workflows/build.yml), incident
-# severity "p1", ACP permission ID "p1", and RFC1918 CIDR deny-lists.
+# Host-contextual p1 patterns avoid false positives on incident severity "p1",
+# ACP permission ID "p1", and RFC1918 CIDR deny-lists.
 FORBIDDEN_PATTERNS = (
     re.compile(r"\b" + "tai" + "chi" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "pell" + "r" + r"\b", re.IGNORECASE),
@@ -27,6 +26,7 @@ FORBIDDEN_PATTERNS = (
     re.compile(r"\b" + "cap" + "pello" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "bp" + "ell" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "homelab" + "-" + "estate" + r"\b", re.IGNORECASE),
+    re.compile(r"\b" + "p" + "1" + "-" + "buildkit" + r"\b", re.IGNORECASE),
     re.compile(r"\b" + "p" + "1" + r"\.(example|lab|local|lan|home|ts\.net)\b", re.IGNORECASE),
     re.compile(r"\b(?:on|from|to|via|at)\s+" + "p" + "1" + r"\b", re.IGNORECASE),
     re.compile(r"workers/" + "p" + "1" + r"\b", re.IGNORECASE),

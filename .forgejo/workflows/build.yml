@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
 jobs:
   image:
-    runs-on: p1-buildkit
+    runs-on: ci-buildkit
     timeout-minutes: 45
     steps:
       - name: Checkout with Git LFS
