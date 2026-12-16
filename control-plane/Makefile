@@ -11,6 +11,8 @@ ROOT := $(abspath ..)
 IMAGES := ao-control ao-acp worker-daemon org-context ao-sandbox
 LEAN_IMAGES := $(IMAGES)
 IMAGE_JOBS ?= 4
+CONTAINER_ENGINE ?= $(shell if command -v podman >/dev/null 2>&1; then echo podman; elif command -v docker >/dev/null 2>&1; then echo docker; else echo podman; fi)
+DOCKER_BUILDX_CACHE_FLAGS ?=
 TARGET_ARCH ?= $(shell go env GOARCH)
 STAGE_DIR := $(CURDIR)/bin/linux-$(TARGET_ARCH)
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/arm64
@@ -83,16 +85,30 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	fi; \
 	printf '%s\n' "$(TAG)" > "$(STAGE_DIR)/.tag"
 
-images: stage-bins ## Build the 4 lean production images, tagged with the commit (TAG), with podman
+images: $(if $(filter podman,$(CONTAINER_ENGINE)),stage-bins) ## Build the lean production images, tagged with the commit (TAG), with podman or docker buildx
 	@set -euo pipefail; \
-	build_flags=(-v "$(STAGE_DIR):/staged:ro,z"); \
-	if [[ -n $${CP_NPM_CACHE:-} ]]; then \
-	  mkdir -p "$$CP_NPM_CACHE"; \
-	  build_flags+=(-v "$$CP_NPM_CACHE:/root/.npm:z"); \
-	fi; \
-	if [[ -n $${CP_UV_CACHE:-} ]]; then \
-	  mkdir -p "$$CP_UV_CACHE"; \
-	  build_flags+=(-v "$$CP_UV_CACHE:/root/.cache/uv:z"); \
+	engine="$(CONTAINER_ENGINE)"; \
+	case "$$engine" in \
+	  podman|docker) ;; \
+	  *) echo "unsupported CONTAINER_ENGINE=$$engine (expected podman or docker)" >&2; exit 2 ;; \
+	esac; \
+	build_cmd=(); \
+	if [[ $$engine == podman ]]; then \
+	  build_cmd=(podman build -v "$(STAGE_DIR):/staged:ro,z"); \
+	  if [[ -n $${CP_NPM_CACHE:-} ]]; then \
+	    mkdir -p "$$CP_NPM_CACHE"; \
+	    build_cmd+=(-v "$$CP_NPM_CACHE:/root/.npm:z"); \
+	  fi; \
+	  if [[ -n $${CP_UV_CACHE:-} ]]; then \
+	    mkdir -p "$$CP_UV_CACHE"; \
+	    build_cmd+=(-v "$$CP_UV_CACHE:/root/.cache/uv:z"); \
+	  fi; \
+	else \
+	  build_cmd=(docker buildx build --load); \
+	  if [[ -n "$(DOCKER_BUILDX_CACHE_FLAGS)" ]]; then \
+	    read -r -a cache_flags <<< "$(DOCKER_BUILDX_CACHE_FLAGS)"; \
+	    build_cmd+=("$${cache_flags[@]}"); \
+	  fi; \
 	fi; \
 	imgs=($(IMAGES)); \
 	if [[ $${#imgs[@]} -eq 0 ]]; then exit 0; fi; \
@@ -113,9 +129,14 @@ images: stage-bins ## Build the 4 lean production images, tagged with the commit
 	  } | sort -u); \
 	  pull_pids=(); \
 	  for ref in $$base_refs; do \
-	    if ! podman image exists "$$ref"; then \
+	    if [[ $$engine == podman ]]; then \
+	      has_img=0; podman image exists "$$ref" && has_img=1 || true; \
+	    else \
+	      has_img=0; docker image inspect "$$ref" >/dev/null 2>&1 && has_img=1 || true; \
+	    fi; \
+	    if ((has_img == 0)); then \
 	      echo "== pulling base $$ref"; \
-	      podman pull -q "$$ref" > /dev/null & \
+	      "$$engine" pull -q "$$ref" > /dev/null & \
 	      pull_pids+=($$!); \
 	      if (("$${#pull_pids[@]}" >= jobs)); then \
 	        wait "$${pull_pids[0]}"; \
@@ -129,8 +150,8 @@ images: stage-bins ## Build the 4 lean production images, tagged with the commit
 	  declare -A pid_by_img=(); \
 	  active_pids=(); \
 	  for img in "$${imgs[@]}"; do \
-	    echo "== queueing localhost/ortus-nova/$$img:$(TAG)"; \
-	    podman build "$${build_flags[@]}" -f "images/$$img.Dockerfile" --build-arg "REVISION=$(TAG)" -t "localhost/ortus-nova/$$img:$(TAG)" "$(ROOT)" > "$$log_dir/$$img.log" 2>&1 & \
+	    echo "== queueing localhost/ortus-nova/$$img:$(TAG) ($$engine)"; \
+	    "$${build_cmd[@]}" -f "images/$$img.Dockerfile" --build-arg "REVISION=$(TAG)" -t "localhost/ortus-nova/$$img:$(TAG)" "$(ROOT)" > "$$log_dir/$$img.log" 2>&1 & \
 	    pid=$$!; \
 	    pid_by_img["$$img"]=$$pid; \
 	    active_pids+=($$pid); \
@@ -150,12 +171,12 @@ images: stage-bins ## Build the 4 lean production images, tagged with the commit
 	  exit $$failed; \
 	else \
 	  for img in "$${imgs[@]}"; do \
-	    echo "== localhost/ortus-nova/$$img:$(TAG)"; \
-	    podman build "$${build_flags[@]}" -f "images/$$img.Dockerfile" --build-arg "REVISION=$(TAG)" -t "localhost/ortus-nova/$$img:$(TAG)" "$(ROOT)"; \
+	    echo "== localhost/ortus-nova/$$img:$(TAG) ($$engine)"; \
+	    "$${build_cmd[@]}" -f "images/$$img.Dockerfile" --build-arg "REVISION=$(TAG)" -t "localhost/ortus-nova/$$img:$(TAG)" "$(ROOT)"; \
 	  done; \
 	fi
 
-lean-images: ## Build the lean production images (ao-control, ao-acp, worker-daemon, org-context) with podman
+lean-images: ## Build the lean production images with CONTAINER_ENGINE (podman or docker)
 	$(MAKE) images IMAGES="$(LEAN_IMAGES)"
 
 live-test: ## Run the lean Go ao-control end-to-end integration tests
