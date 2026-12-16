@@ -1,0 +1,366 @@
+# Local Hatchet v1 (v0.124.6, PostgreSQL queue, 1 replica per component).
+# Secrets (`hatchet-secrets` and `hatchet-client-secret`) are provisioned zero-touch
+# by `deploy/kind/dev.sh` using `hatchet-admin keyset create-local-keys`,
+# `hatchet-migrate`, `hatchet-admin seed`, and `hatchet-admin token create`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hatchet-config
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/part-of: hatchet
+data:
+  SERVER_MSGQUEUE_KIND: "postgres"
+  SERVER_GRPC_BIND_ADDRESS: "0.0.0.0"
+  SERVER_GRPC_PORT: "7070"
+  SERVER_GRPC_BROADCAST_ADDRESS: "hatchet-engine.ao-dev.svc:7070"
+  SERVER_GRPC_INSECURE: "true"
+  SERVER_PORT: "8080"
+  SERVER_URL: "http://hatchet.localhost:8088"
+  SERVER_HEALTHCHECK: "true"
+  SERVER_HEALTHCHECK_PORT: "8081"
+  SERVER_PROMETHEUS_ENABLED: "false"
+  SERVER_AUTH_COOKIE_DOMAIN: "hatchet.localhost"
+  SERVER_AUTH_COOKIE_NAME: "hatchet"
+  SERVER_AUTH_COOKIE_INSECURE: "true"
+  SERVER_AUTH_RESTRICTED_EMAIL_GROUP_ENABLED: "false"
+  SERVER_AUTH_SET_EMAIL_VERIFIED: "true"
+  SERVER_OTEL_ENABLED: "false"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hatchet-engine
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: hatchet-engine
+    app.kubernetes.io/part-of: hatchet
+spec:
+  serviceName: hatchet-engine
+  podManagementPolicy: OrderedReady
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hatchet-engine
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hatchet-engine
+        app.kubernetes.io/part-of: hatchet
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate
+          image: ghcr.io/hatchet-dev/hatchet/hatchet-migrate:v0.124.6@sha256:617de6f2939c2346426d6a17a114c1e8205e8fc59dacdfbb2c5baaedcafade6b
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: hatchet-secrets
+                  key: DATABASE_URL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: engine
+          image: ghcr.io/hatchet-dev/hatchet/hatchet-engine:v0.124.6@sha256:50ba07913f8eeb8323d764e0e52d93d9fc245895a3e9a8132ebcd878307656c9
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: hatchet-config
+            - secretRef:
+                name: hatchet-secrets
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          ports:
+            - name: grpc
+              containerPort: 7070
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hatchet-api
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: hatchet-api
+    app.kubernetes.io/part-of: hatchet
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hatchet-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hatchet-api
+        app.kubernetes.io/part-of: hatchet
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: ghcr.io/hatchet-dev/hatchet/hatchet-api:v0.124.6@sha256:58630f78e815c012c00decfa874d8aeed2804fa3724006a408a63806d338b9dd
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: hatchet-config
+            - secretRef:
+                name: hatchet-secrets
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /api/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hatchet-frontend
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: hatchet-frontend
+    app.kubernetes.io/part-of: hatchet
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hatchet-frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hatchet-frontend
+        app.kubernetes.io/part-of: hatchet
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: frontend
+          image: ghcr.io/hatchet-dev/hatchet/hatchet-frontend:v0.124.6@sha256:3ad3453d70b50a3ce0790c611ae14c0fcc8dd95848b4d8fd819e28755dfae1e4
+          imagePullPolicy: IfNotPresent
+          command:
+            - /app/hatchet-staticfileserver
+          args:
+            - -static-asset-dir
+            - /app/dist
+            - -port
+            - "8080"
+            - -api-proxy
+            - http://hatchet-api.ao-dev.svc:8080
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hatchet-engine
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: hatchet-engine
+    app.kubernetes.io/part-of: hatchet
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hatchet-engine
+  ports:
+    - name: grpc
+      port: 7070
+      targetPort: grpc
+      protocol: TCP
+    - name: health
+      port: 8081
+      targetPort: health
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hatchet-api
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: hatchet-api
+    app.kubernetes.io/part-of: hatchet
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hatchet-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hatchet-frontend
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: hatchet-frontend
+    app.kubernetes.io/part-of: hatchet
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: hatchet-frontend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30088
+      protocol: TCP

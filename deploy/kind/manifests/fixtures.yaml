@@ -1,0 +1,255 @@
+# Deterministic offline fixtures for local kind development and portable E2E:
+# - fake-llm: TLS-enabled (dev CA on :8443) + HTTP admin/API (:8090, NodePort 30090)
+# - fake-git: Git smart-HTTP + GitHub-compatible REST (:8091, NodePort 30091) + TLS (:8444)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-llm
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: fake-llm
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fake-llm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fake-llm
+        app.kubernetes.io/part-of: agentic-orchestration
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fake-llm
+          image: localhost/ao-dev/fake-llm:dev
+          imagePullPolicy: Never
+          env:
+            - name: FAKE_LLM_HTTP_ADDR
+              value: ":8090"
+            - name: FAKE_LLM_HTTPS_ADDR
+              value: ":8443"
+            - name: FAKE_LLM_TLS_CERT
+              value: /run/tls/fake-llm.crt
+            - name: FAKE_LLM_TLS_KEY
+              value: /run/tls/fake-llm.key
+            - name: FAKE_LLM_DEFAULT_EMBED_DIM
+              value: "1536"
+            - name: FAKE_LLM_FAULT_MODEL
+              value: fault-primary
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls
+              mountPath: /run/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: dev-tls-fixtures
+            items:
+              - key: fake-llm.crt
+                path: fake-llm.crt
+              - key: fake-llm.key
+                path: fake-llm.key
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-llm
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: fake-llm
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: fake-llm
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      nodePort: 30090
+      protocol: TCP
+    - name: https
+      port: 8443
+      targetPort: https
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-git
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: fake-git
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fake-git
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fake-git
+        app.kubernetes.io/part-of: agentic-orchestration
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fake-git
+          image: localhost/ao-dev/fake-git:dev
+          imagePullPolicy: Never
+          env:
+            - name: FAKE_GIT_HTTP_ADDR
+              value: ":8091"
+            - name: FAKE_GIT_HTTPS_ADDR
+              value: ":8444"
+            - name: FAKE_GIT_TLS_CERT
+              value: /run/tls/fake-git.crt
+            - name: FAKE_GIT_TLS_KEY
+              value: /run/tls/fake-git.key
+            - name: FAKE_GIT_DATA_DIR
+              value: /var/lib/fake-git
+            - name: HOME
+              value: /var/lib/fake-git
+            - name: TMPDIR
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8091
+              protocol: TCP
+            - name: https
+              containerPort: 8444
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls
+              mountPath: /run/tls
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/fake-git
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: dev-tls-fixtures
+            items:
+              - key: fake-git.crt
+                path: fake-git.crt
+              - key: fake-git.key
+                path: fake-git.key
+        - name: data
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-git
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: fake-git
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: fake-git
+  ports:
+    - name: http
+      port: 8091
+      targetPort: http
+      nodePort: 30091
+      protocol: TCP
+    - name: https
+      port: 8444
+      targetPort: https
+      protocol: TCP
