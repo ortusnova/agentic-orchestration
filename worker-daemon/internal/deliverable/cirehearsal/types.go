@@ -45,6 +45,15 @@ const (
 	ConclusionSuccess = "success"
 	ConclusionFailure = "failure"
 
+	// Soft Hatchet scheduling preference thresholds and weights for
+	// ci-rehearsal so larger nested hosts are preferred whenever they have open
+	// slots, while still permitting overflow onto smaller eligible nested
+	// workers when larger hosts are saturated.
+	PreferredMinCPU       int32 = 16
+	PreferredMinCPUWeight int32 = 100
+	PreferredMinMemGiB    int32 = 32
+	PreferredMinMemWeight int32 = 50
+
 	// Guest fast-vm-sandboxes cache mount paths inside homelab.smolmachine.
 	GuestVMHostCacheDir   = "/home/builder/.cache/homelab-vmhost"
 	GuestBaselinesDir     = "/home/builder/.cache/homelab-sandbox/baselines"
@@ -188,7 +197,9 @@ func (c CacheConfig) Resolve() CacheConfig {
 // StepRequirements returns the exact Hatchet StepRequirements for a warm-vm
 // ci-rehearsal step, enforcing nested=true, backend=smolvm, required pack
 // ("homelab.smolmachine"), and required warm baseline ("ci-master" or
-// "ci-master=<compat_hash>").
+// "ci-master=<compat_hash>"), plus soft weighted preferences favoring larger
+// nested workers (cpu>=16 weight 100, mem_gib>=32 weight 50) without
+// disqualifying smaller eligible overflow workers.
 func StepRequirements(deployEnv, pack, baseline, compatHash string) hatchet.StepRequirements {
 	p := strings.TrimSpace(pack)
 	if p == "" {
@@ -207,6 +218,10 @@ func StepRequirements(deployEnv, pack, baseline, compatHash string) hatchet.Step
 		Backend:           hatchet.BackendSmolvm,
 		RequiredPacks:     []string{p},
 		RequiredBaselines: []string{b},
+		PreferredIntLabels: []hatchet.PreferredIntLabel{
+			{Key: "cpu", Value: PreferredMinCPU, Weight: PreferredMinCPUWeight},
+			{Key: "mem_gib", Value: PreferredMinMemGiB, Weight: PreferredMinMemWeight},
+		},
 	}
 }
 

@@ -241,6 +241,27 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		check("pack_homelab_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
 		check("baseline_ci_master", "compat-v2", v1.WorkerLabelComparator_EQUAL)
 		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
+
+		checkSoftInt := func(key string, wantVal, wantWeight int32) {
+			t.Helper()
+			got, ok := lbls[key]
+			if !ok || got.Required == nil || *got.Required || got.IntValue == nil || *got.IntValue != wantVal ||
+				got.GetComparator() != v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL ||
+				got.Weight == nil || *got.Weight != wantWeight {
+				t.Fatalf("WorkerLabels[%q] = %+v, want soft required=false int=%d comp=GTE weight=%d", key, got, wantVal, wantWeight)
+			}
+		}
+		checkSoftInt("cpu", PreferredMinCPU, PreferredMinCPUWeight)
+		checkSoftInt("mem_gib", PreferredMinMemGiB, PreferredMinMemWeight)
+
+		// Smaller nested worker still passes hard admission (allows overflow when larger worker is saturated).
+		smallWorker := capableWorkerLabels("compat-v2")
+		smallWorker.WorkerID = "worker-nested-small"
+		smallWorker.CPU = 7
+		smallWorker.MemGiB = 17
+		if res := hatchet.Match(smallWorker, StepRequirements("prod", DefaultPack, DefaultBaseline, "compat-v2")); !res.Allowed {
+			t.Fatalf("smaller nested worker must remain eligible for overflow: %+v", res)
+		}
 		if def.Tasks[0].GetTimeout() != "75m" {
 			t.Fatalf("Timeout = %q, want 75m", def.Tasks[0].GetTimeout())
 		}

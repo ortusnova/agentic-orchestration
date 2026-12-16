@@ -582,6 +582,18 @@ func psiLabel(v float64) any {
 	return v
 }
 
+// PreferredIntLabel declares a soft weighted numeric worker-label preference
+// emitted as a non-required Hatchet DesiredWorkerLabels entry (Required=false,
+// Comparator=GREATER_THAN_OR_EQUAL, Weight>0). Unlike hard Min* resource
+// bounds, soft preferences never disqualify smaller eligible workers; Hatchet's
+// scheduler scores matching workers higher when they have open slots and
+// overflows to smaller workers when preferred hosts are saturated.
+type PreferredIntLabel struct {
+	Key    string `json:"key"`
+	Value  int32  `json:"value"`
+	Weight int32  `json:"weight"`
+}
+
 // StepRequirements declares the scheduling and isolation requirements of a
 // Hatchet workflow step. Its capability predicates (deploy_env, nested,
 // gpu, gpu_vram_gib, gpu_arch, os, arch, backend, required_labels) are hard
@@ -613,6 +625,12 @@ type StepRequirements struct {
 	MaxMemGiB  int `json:"max_mem_gib,omitempty"`
 	MinDiskGiB int `json:"min_disk_gib,omitempty"`
 	MaxDiskGiB int `json:"max_disk_gib,omitempty"`
+
+	// PreferredIntLabels declares optional soft weighted numeric preferences
+	// (e.g., cpu >= 16 weight 100, mem_gib >= 32 weight 50) rendered as
+	// non-required Hatchet DesiredWorkerLabels without overwriting any hard
+	// requirement already present on the same key.
+	PreferredIntLabels []PreferredIntLabel `json:"preferred_int_labels,omitempty"`
 
 	PreferredWorkerID string `json:"preferred_worker_id,omitempty"`
 	StickyRequired    bool   `json:"sticky_required,omitempty"`
@@ -825,6 +843,17 @@ func (r StepRequirements) Validate() error {
 			seenBaselineHashes[name] = wantHash
 		}
 	}
+	for _, pref := range r.PreferredIntLabels {
+		if strings.TrimSpace(pref.Key) == "" {
+			return errors.New("preferred_int_labels entry must have a non-empty key")
+		}
+		if pref.Value < 0 {
+			return fmt.Errorf("preferred_int_labels[%q]: value %d must be non-negative", pref.Key, pref.Value)
+		}
+		if pref.Weight <= 0 {
+			return fmt.Errorf("preferred_int_labels[%q]: weight %d must be positive", pref.Key, pref.Weight)
+		}
+	}
 	if err := protocol.ValidateRepositories(r.Repositories); err != nil {
 		return err
 	}
@@ -985,6 +1014,25 @@ func (r StepRequirements) DesiredWorkerLabels() map[string]*v1.DesiredWorkerLabe
 		}
 		if _, exists := out[k]; !exists {
 			reqStr(k, r.RequiredLabels[k], v1.WorkerLabelComparator_EQUAL)
+		}
+	}
+	for _, pref := range r.PreferredIntLabels {
+		key := strings.TrimSpace(pref.Key)
+		if key == "" || pref.Value < 0 || pref.Weight <= 0 {
+			continue
+		}
+		if _, exists := out[key]; exists {
+			continue
+		}
+		val := pref.Value
+		required := false
+		comp := v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL
+		weight := pref.Weight
+		out[key] = &v1.DesiredWorkerLabels{
+			IntValue:   &val,
+			Required:   &required,
+			Comparator: &comp,
+			Weight:     &weight,
 		}
 	}
 	return out

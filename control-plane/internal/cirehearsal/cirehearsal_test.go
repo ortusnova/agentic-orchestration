@@ -566,8 +566,23 @@ func TestPollerDocsOnlyRuntimeDedupAndLabels(t *testing.T) {
 	}
 	for k, want := range wantLabels {
 		got, ok := req.DesiredWorkerLabels[k]
-		if !ok || !got.Required || got.StrValue == nil || *got.StrValue != want.val || got.Comparator != want.comp {
-			t.Fatalf("DesiredWorkerLabels[%q] = %+v, want required str=%q comp=%q", k, got, want.val, want.comp)
+		if !ok || !got.Required || got.StrValue == nil || *got.StrValue != want.val || got.Comparator != want.comp || got.Weight != 0 {
+			t.Fatalf("DesiredWorkerLabels[%q] = %+v, want required str=%q comp=%q weight=0", k, got, want.val, want.comp)
+		}
+	}
+	wantSoft := map[string]struct {
+		val    int32
+		weight int32
+	}{
+		"cpu":     {PreferredMinCPU, PreferredMinCPUWeight},
+		"mem_gib": {PreferredMinMemGiB, PreferredMinMemWeight},
+	}
+	for k, want := range wantSoft {
+		got, ok := req.DesiredWorkerLabels[k]
+		if !ok || got.Required || got.IntValue == nil || *got.IntValue != want.val ||
+			got.Comparator != ComparatorGreaterThanOrEqual || got.Weight != want.weight {
+			t.Fatalf("DesiredWorkerLabels[%q] = %+v, want soft required=false int=%d comp=%q weight=%d",
+				k, got, want.val, ComparatorGreaterThanOrEqual, want.weight)
 		}
 	}
 
@@ -914,6 +929,10 @@ func TestHTTPHatchetDispatcher(t *testing.T) {
 	rawLabels, _ := json.Marshal(inputMap["desired_worker_labels"])
 	if !bytes.Contains(rawLabels, []byte(`"pack_homelab_smolmachine"`)) || !bytes.Contains(rawLabels, []byte(`"baseline_ci_master"`)) {
 		t.Fatalf("missing pack/baseline labels in trigger payload: %s", string(rawLabels))
+	}
+	if !bytes.Contains(rawLabels, []byte(`"weight":100`)) || !bytes.Contains(rawLabels, []byte(`"weight":50`)) ||
+		!bytes.Contains(rawLabels, []byte(`"GREATER_THAN_OR_EQUAL"`)) {
+		t.Fatalf("missing soft weighted cpu/mem_gib labels in trigger payload: %s", string(rawLabels))
 	}
 
 	outcome, err := d.WaitCIRehearsal(t.Context(), "run-xyz-1")
