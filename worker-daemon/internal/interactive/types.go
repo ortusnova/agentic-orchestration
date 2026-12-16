@@ -171,6 +171,7 @@ type LeaseStatus struct {
 	Backend       string     `json:"backend"`
 	SandboxID     string     `json:"sandbox_id"`
 	BrokerURL     string     `json:"broker_url,omitempty"`
+	ViewerToken   string     `json:"-"`
 	CheckpointRef string     `json:"checkpoint_ref,omitempty"`
 	LastActivity  time.Time  `json:"last_activity"`
 }

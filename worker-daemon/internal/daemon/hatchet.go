@@ -797,9 +797,23 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			return nil, fmt.Errorf("daemon: init interactive sandbox leaser: %w", err)
 		}
 		leaser = bl
+		listenAddr := "127.0.0.1:7700"
+		if cfg.Backend == config.BackendK8sSandbox {
+			listenAddr = "0.0.0.0:7700"
+		}
+		var egressURL, acpURL string
+		if cfg.Hatchet != nil {
+			egressURL = cfg.Hatchet.EgressURL
+			if cfg.Hatchet.ACPGateway != nil {
+				acpURL = cfg.Hatchet.ACPGateway.URL
+			}
+		}
 		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
 			MachineLookup:   bl.Machine,
+			ListenAddr:      listenAddr,
 			ControlPlaneURL: cfg.ControlPlane.URL,
+			EgressURL:       egressURL,
+			ACPURL:          acpURL,
 			TokenFile:       controlTok,
 			Log:             log,
 		})

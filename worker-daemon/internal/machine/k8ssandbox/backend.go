@@ -744,6 +744,14 @@ func (m *Machine) SandboxName() string { return m.sandboxName }
 // PodName returns the Kubernetes Pod name targeted by exec.
 func (m *Machine) PodName() string { return m.podName }
 
+// PodIP queries the Kubernetes API for this sandbox pod's cluster-routable IP.
+func (m *Machine) PodIP(ctx context.Context) (string, error) {
+	if m == nil || m.b == nil || m.b.client == nil {
+		return "", errors.New("k8s-sandbox: machine has no Kubernetes client")
+	}
+	return m.b.client.GetPodIP(ctx, m.b.namespace, m.podName)
+}
+
 // GuestAddr implements [machine.Machine], returning the host:port endpoint for
 // forward inside the sandbox without injecting raw credentials.
 func (m *Machine) GuestAddr(forward string) string { return m.addrs[forward] }

@@ -51,13 +51,15 @@ type BrokerSpec struct {
 	Sandbox     SandboxHandle
 	SessionMode string
 	Workspace   string
+	Model       string
 	ResumedFrom string
 }
 
 // BrokerHandle represents a running human-first acp-broker instance.
 type BrokerHandle struct {
-	URL  string
-	Stop func(ctx context.Context) error
+	URL         string
+	ViewerToken string
+	Stop        func(ctx context.Context) error
 }
 
 // BrokerStarter starts a human-first acp-broker for an interactive sandbox.
@@ -330,6 +332,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 			Sandbox:     sb,
 			SessionMode: SessionModeInteractive,
 			Workspace:   primary.LocalDir,
+			Model:       req.Model,
 			ResumedFrom: req.ResumeCheckpointRef,
 		})
 		if err != nil {
@@ -370,7 +373,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	m.mu.Unlock()
 
 	if m.callbacks != nil {
-		m.callbacks.OnLeaseStarted(ctx, lease.snapshot())
+		status := lease.snapshot()
+		status.ViewerToken = brokerHandle.ViewerToken
+		m.callbacks.OnLeaseStarted(ctx, status)
 	}
 
 	defer func() {
