@@ -453,7 +453,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		gwURL = cfg.Hatchet.ACPGateway.URL
 	}
 	reviewer := &engineering.GatewayAdversarialReviewer{
-		BaseURL:   cmp.Or(cfg.Hatchet.ReviewGatewayURL, gwURL, cfg.ControlPlane.URL),
+		BaseURL:   cmp.Or(cfg.Hatchet.ReviewGatewayURL, cfg.Hatchet.EgressURL, gwURL, cfg.ControlPlane.URL),
 		TokenFile: controlTok,
 		HTTP:      cpHTTP,
 	}
