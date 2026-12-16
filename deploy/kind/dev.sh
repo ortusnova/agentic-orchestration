@@ -411,8 +411,8 @@ ensure_hatchet_keysets() {
 
   local pg_pass cookie1 cookie2 admin_tok
   pg_pass="$(read_secret_key ao-dev ao-dev-secrets postgres-password)"
-  cookie1="$(openssl rand -hex 32)"
-  cookie2="$(openssl rand -hex 32)"
+  cookie1="$(openssl rand -hex 16)"
+  cookie2="$(openssl rand -hex 16)"
   admin_tok="$(openssl rand -hex 32)"
 
   kube -n ao-dev create secret generic hatchet-secrets \
