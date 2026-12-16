@@ -88,6 +88,40 @@
         }
       }
     },
+    "operation.ao_cli::format_boundary_proposal_inbox": {
+      "signatures": {
+        "control-plane::internal::aocli::boundary_proposals::FormatBoundaryProposalSummary": {
+          "file": "control-plane/internal/aocli/boundary_proposals.go",
+          "signature_hash": "b481adb80b57ab5ce74432a41593fe2976e8c4a59014708135b2a8dc0c9f4060"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::aocli::boundary_proposals_contract_test::TestFormatBoundaryProposalSummaryContract": {
+          "file": "control-plane/internal/aocli/boundary_proposals_contract_test.go",
+          "signature_hash": "ca81f2f644e2cec98fad5b3cd11774eac227dd387aba11c6604e88a0d03c5b36",
+          "body_hash": "e3e85af49a9e37032add56436d7db0e15f664b46ad2d7e4aae9463dd51fde456"
+        }
+      }
+    },
+    "operation.api_domain::validate_boundary_proposal": {
+      "signatures": {
+        "control-plane::internal::api::domain::boundary_proposal::BoundaryProposalReview": {
+          "file": "control-plane/internal/api/domain/boundary_proposal.go",
+          "signature_hash": "9aad4e0abca36785f9d9eac80836637a7d8f9cf07d708aa1169278290cc9ae6d"
+        },
+        "control-plane::internal::api::domain::boundary_proposal::ValidateBoundaryProposalReview": {
+          "file": "control-plane/internal/api/domain/boundary_proposal.go",
+          "signature_hash": "0ee198fae3f81f3d62ec9cc1e60c88c87c92a42b46cfaf09e721457e62586dce"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::api::domain::boundary_proposal_contract_test::TestBoundaryProposalReviewContract": {
+          "file": "control-plane/internal/api/domain/boundary_proposal_contract_test.go",
+          "signature_hash": "ae7526956c5b49b919176570d7950ee08d234acaa0df77a4a425eaf4492c88fc",
+          "body_hash": "d8c18dfc15a38372e61f02861f0f1322a09ab15186b24d64a29c9ce50ff48025"
+        }
+      }
+    },
     "operation.api_http::authenticate_request": {
       "signatures": {
         "control-plane::internal::api::http::auth::Authenticator::Authenticate": {
@@ -104,6 +138,29 @@
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
           "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+        }
+      }
+    },
+    "operation.api_http::handle_boundary_proposal_review": {
+      "signatures": {
+        "control-plane::internal::api::http::boundary_proposals::BoundaryProposalReviewDTO": {
+          "file": "control-plane/internal/api/http/boundary_proposals.go",
+          "signature_hash": "4d50ddea9e26a8f03e3ca7bf1e9d9a33d156b44a587ab3bb97a2f5c45f77f419"
+        },
+        "control-plane::internal::api::http::boundary_proposals::BoundaryProposalReviewService": {
+          "file": "control-plane/internal/api/http/boundary_proposals.go",
+          "signature_hash": "147d724dd1b791235e7b6f9cb34fbb85fdb0f27da73b5003c424704a68c7af0e"
+        },
+        "control-plane::internal::api::http::boundary_proposals::ToBoundaryProposalReviewDTO": {
+          "file": "control-plane/internal/api/http/boundary_proposals.go",
+          "signature_hash": "b8962f47efdb490c69f77cf0618f882658e3afe6346d447010809611cbbb8c0f"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::internal::api::http::boundary_proposals_contract_test::TestBoundaryProposalReviewServiceContract": {
+          "file": "control-plane/internal/api/http/boundary_proposals_contract_test.go",
+          "signature_hash": "599ebce391436fb126e9c14624e4b5a810702082c1a9bd4659a03a9c3d376d36",
+          "body_hash": "03695c10f3fb5672c83ab8bd9553326a0d5963b2eca7b65b2f739d065826d1dd"
         }
       }
     },
