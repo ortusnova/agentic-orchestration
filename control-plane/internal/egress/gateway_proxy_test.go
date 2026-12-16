@@ -2060,3 +2060,59 @@ func TestGatewayInternalControlServiceAuthPreservesWorkerIsolation(t *testing.T)
 		t.Fatalf("control-plane usage = %+v, want requests=5, input_tokens=60, billing_mode=local, cost_usd=nil", ctrlUsage)
 	}
 }
+
+func TestGatewayPreservesExhausted429And401AcrossBreakerTrips(t *testing.T) {
+	t.Run("exhausted 429 preserves HTTP 429 rate_limit_error", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","message":"quota exceeded"}}`))
+		}))
+		t.Cleanup(up.Close)
+
+		cfg := `{
+		  "backends": {"fault429": {"base_url": "` + up.URL + `/v1", "transport": "direct", "allow_http": true}},
+		  "aliases": {"fault-primary": [{"backend": "fault429", "model": "m-429"}]}
+		}`
+		env := newGatewayEnv(t, mustParseGateway(t, cfg), nil, nil)
+		tok := env.sortie.mintWithWorkstream("ONS-429-EX", "ws-429")
+
+		// Repeat 4 times (crossing gatewayBreakerThreshold=3) to prove 429 is preserved
+		// both on live upstream 429 and after the target circuit opens.
+		for i := range 4 {
+			res := env.post(tok, GatewayChatPath, fmt.Sprintf(`{"model":"fault-primary","stream":false,"messages":[{"role":"user","content":"call %d"}]}`, i))
+			if res.Status != http.StatusTooManyRequests {
+				t.Fatalf("call %d status = %d, want 429 (body=%s)", i, res.Status, res.Body)
+			}
+			if !strings.Contains(res.Body, `"rate_limit_error"`) {
+				t.Fatalf("call %d body = %s, want rate_limit_error type", i, res.Body)
+			}
+		}
+	})
+
+	t.Run("exhausted 401 preserves HTTP 401 authentication_error", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"authentication_error","message":"bad key"}}`))
+		}))
+		t.Cleanup(up.Close)
+
+		cfg := `{
+		  "backends": {"fault401": {"base_url": "` + up.URL + `/v1", "transport": "direct", "allow_http": true}},
+		  "aliases": {"fault-auth": [{"backend": "fault401", "model": "m-401"}]}
+		}`
+		env := newGatewayEnv(t, mustParseGateway(t, cfg), nil, nil)
+		tok := env.sortie.mintWithWorkstream("ONS-401-EX", "ws-401")
+
+		for i := range 2 {
+			res := env.post(tok, GatewayChatPath, fmt.Sprintf(`{"model":"fault-auth","stream":false,"messages":[{"role":"user","content":"call %d"}]}`, i))
+			if res.Status != http.StatusUnauthorized {
+				t.Fatalf("call %d status = %d, want 401 (body=%s)", i, res.Status, res.Body)
+			}
+			if !strings.Contains(res.Body, `"authentication_error"`) {
+				t.Fatalf("call %d body = %s, want authentication_error type", i, res.Body)
+			}
+		}
+	})
+}
