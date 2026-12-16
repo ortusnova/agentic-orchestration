@@ -442,13 +442,25 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		HTTP:      cpHTTP,
 	}
 
-	scm, err := engineering.NewEgressGitHubSCM(engineering.EgressGitHubConfig{
+	egressSCMConfig := engineering.EgressGitHubConfig{
 		EgressProxyURL: cfg.Hatchet.EgressURL,
 		EgressTLS:      tlsConfig,
-		TokenFile:      controlTok,
 		WorkspaceRoot:  wsRoot,
 		Timeout:        30 * time.Second,
-	})
+	}
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
+		minter := &engineering.ControlPlaneEgressTokenMinter{
+			BaseURL:        cfg.ControlPlane.URL,
+			HTTP:           cpHTTP,
+			TokenFile:      controlTok,
+			IdentityHeader: cfg.ControlPlane.IdentityHeader,
+			WorkerID:       cfg.WorkerID,
+		}
+		egressSCMConfig.TokenFunc = minter.TokenForContext
+	} else {
+		egressSCMConfig.TokenFile = controlTok
+	}
+	scm, err := engineering.NewEgressGitHubSCM(egressSCMConfig)
 	if err != nil {
 		return nil, fmt.Errorf("daemon: init egress GitHub SCM: %w", err)
 	}

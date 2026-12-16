@@ -128,6 +128,9 @@ func runStepAction(ctx context.Context, reg *deliverable.Registry, step string, 
 		return nil, err
 	}
 	p := StepInputPayload(in)
+	if tok, ok := in.Payload["attempt_token"].(string); ok && tok != "" {
+		ctx = engineering.WithEgressToken(ctx, tok)
+	}
 	switch step {
 	case deliverable.StepPrepareWorkspace:
 		return adapter.PrepareWorkspace(ctx, ws)

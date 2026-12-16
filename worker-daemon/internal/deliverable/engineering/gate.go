@@ -485,6 +485,7 @@ func NewEgressGitHubSCM(cfg EgressGitHubConfig) (*GitHubSCM, error) {
 				Transport: &http.Transport{
 					Proxy:                 nil,
 					DialContext:           scm.dialViaEgressProxy,
+					DisableKeepAlives:     true,
 					TLSHandshakeTimeout:   10 * time.Second,
 					IdleConnTimeout:       90 * time.Second,
 					ResponseHeaderTimeout: timeout,
@@ -530,6 +531,7 @@ func (g *GitHubSCM) EnsurePullRequest(ctx context.Context, spec StorySpec, headS
 	if spec.BaseBranch != "" && !validBranchName(spec.BaseBranch) {
 		return PullRequest{}, fmt.Errorf("engineering: invalid base_branch %q", spec.BaseBranch)
 	}
+	ctx = WithEgressScope(ctx, EgressScope{Job: spec.StoryID, Repository: spec.Repository, Write: true})
 	if spec.RemoteDir != "" {
 		if err := g.push(ctx, spec); err != nil {
 			return PullRequest{}, err
@@ -561,6 +563,7 @@ func (g *GitHubSCM) FindPullRequest(ctx context.Context, spec StorySpec) (PullRe
 	if !validBranchName(spec.Branch) {
 		return PullRequest{}, fmt.Errorf("engineering: invalid branch %q", spec.Branch)
 	}
+	ctx = WithEgressScope(ctx, EgressScope{Job: spec.StoryID, Repository: spec.Repository, Write: false})
 	return g.findPullRequest(ctx, spec)
 }
 
@@ -575,6 +578,7 @@ func (g *GitHubSCM) ListCommitCheckRuns(ctx context.Context, repo, ref string) (
 	if !validGitDiffRef(ref) {
 		return nil, fmt.Errorf("engineering: invalid commit ref %q", ref)
 	}
+	ctx = WithEgressScope(ctx, EgressScope{Repository: repo, Write: false})
 	const perPage = 100
 	const maxPages = 10
 	var all []CheckRun
@@ -606,6 +610,7 @@ func (g *GitHubSCM) GetCommitStatus(ctx context.Context, repo, ref string) ([]Co
 	if !validGitDiffRef(ref) {
 		return nil, fmt.Errorf("engineering: invalid commit ref %q", ref)
 	}
+	ctx = WithEgressScope(ctx, EgressScope{Repository: repo, Write: false})
 	var resp struct {
 		State    string         `json:"state"`
 		Statuses []CommitStatus `json:"statuses"`
@@ -744,6 +749,7 @@ func (g *GitHubSCM) MergePullRequest(ctx context.Context, spec StorySpec, pr Pul
 	if pr.Number <= 0 {
 		return "", errors.New("engineering: pull request number must be positive")
 	}
+	ctx = WithEgressScope(ctx, EgressScope{Job: spec.StoryID, Repository: spec.Repository, Write: true})
 	method := "merge"
 	switch strategy {
 	case "squash", "rebase":
@@ -846,6 +852,9 @@ func (g *GitHubSCM) token() (string, error) {
 }
 
 func (g *GitHubSCM) egressToken(ctx context.Context) (string, error) {
+	if tok := egressTokenFromContext(ctx); tok != "" {
+		return tok, nil
+	}
 	if g.EgressTokenFunc != nil {
 		tok, err := g.EgressTokenFunc(ctx)
 		if err != nil {
@@ -959,7 +968,7 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 				http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
 				return
 			}
-			up, derr := g.dialViaEgressProxy(r.Context(), "tcp", r.Host)
+			up, derr := g.dialViaEgressProxy(inheritEgressContext(r.Context(), ctx), "tcp", r.Host)
 			if derr != nil {
 				http.Error(w, derr.Error(), http.StatusBadGateway)
 				return

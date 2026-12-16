@@ -44,6 +44,7 @@ func (g *GitHubSCM) InspectPRDiff(ctx context.Context, spec StorySpec, pr PullRe
 	if !validRepository(spec.Repository) {
 		return PRDiff{}, fmt.Errorf("engineering: %q is not an owner/repository", spec.Repository)
 	}
+	ctx = WithEgressScope(ctx, EgressScope{Job: spec.StoryID, Repository: spec.Repository, Write: false})
 	if pr.Number <= 0 || (headSHA != "" && pr.HeadSHA == "") {
 		found, err := g.findPullRequest(ctx, spec)
 		if err != nil {
