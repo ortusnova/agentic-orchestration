@@ -196,7 +196,13 @@ build_image() {
 
   log "Building $ref ($CONTAINER_ENGINE)"
   if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
-    docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+    if [[ -n "${DOCKER_BUILDX_CACHE_FLAGS:-}" ]]; then
+      local -a cache_flags=()
+      read -r -a cache_flags <<< "${DOCKER_BUILDX_CACHE_FLAGS}"
+      docker buildx build --load "${cache_flags[@]}" --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+    else
+      docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+    fi
   else
     podman build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
   fi
