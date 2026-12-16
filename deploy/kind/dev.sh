@@ -24,7 +24,7 @@ CORE_IMAGES=(ao-control ao-acp worker-daemon ao-sandbox org-context)
 FIXTURE_IMAGES=(fake-llm fake-git)
 
 log() {
-  printf '==> %s\n' "$*"
+  printf '==> %s\n' "$*" >&2
 }
 
 warn() {
@@ -196,7 +196,17 @@ build_image() {
 
   log "Building $ref ($CONTAINER_ENGINE)"
   if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
-    if [[ -n "${DOCKER_BUILDX_CACHE_FLAGS:-}" ]]; then
+    if [[ -n "${DOCKER_BUILDX_CACHE_DIR:-}" ]]; then
+      local -a cache_args=()
+      local src_dir="${DOCKER_BUILDX_CACHE_DIR}/${name}"
+      local dst_dir="${DOCKER_BUILDX_CACHE_DIR}-new/${name}"
+      mkdir -p "$dst_dir"
+      if [[ -f "${src_dir}/index.json" ]]; then
+        cache_args+=(--cache-from "type=local,src=${src_dir}")
+      fi
+      cache_args+=(--cache-to "type=local,dest=${dst_dir},mode=max")
+      docker buildx build --load "${cache_args[@]}" --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+    elif [[ -n "${DOCKER_BUILDX_CACHE_FLAGS:-}" ]]; then
       local -a cache_flags=()
       read -r -a cache_flags <<< "${DOCKER_BUILDX_CACHE_FLAGS}"
       docker buildx build --load "${cache_flags[@]}" --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
