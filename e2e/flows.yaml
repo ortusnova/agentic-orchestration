@@ -286,3 +286,96 @@ flows:
         - upstream-contribution
       surfaces:
         - boundary-proposals
+
+  - id: flow.ao.goal_story_lifecycle_and_commands
+    title: Goal pause/resume/reprioritize, story reject/cancel RBAC, and workstream listing
+    description: >-
+      Creates a goal via `ao goal add`, exercises pause, resume, and reprioritize
+      transitions, verifies RBAC 403/200 on story rejection and cancellation, and
+      checks workstream listing and fail-closed command auth.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.ao.goal_story_lifecycle_and_commands
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - ao-cli
+        - goal-lifecycle
+        - story-lifecycle
+
+  - id: flow.planning.projects_graph_sync_and_spec_prs
+    title: Projects graph, validation, sync retry, planning store, and spec-prs listing
+    description: >-
+      Verifies fail-closed 401 on project and planning endpoints, exercises
+      /api/projects/{slug} detail, /graph, /validation, and /sync/retry, checks
+      planning store status/deliveries/backlog/snapshot, and runs `ao spec-prs`.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.planning.projects_graph_sync_and_spec_prs
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - ao-cli
+        - projects-graph
+        - spec-prs
+
+  - id: flow.auth.provider_custody_and_models
+    title: Provider custody connect/status/revoke lifecycle and model catalog
+    description: >-
+      Verifies fail-closed 401 and CSRF 403 enforcement on provider custody routes,
+      queries `ao auth models`, and exercises `ao auth connect` -> status check ->
+      `ao auth revoke` against the control plane.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.auth.provider_custody_and_models
+    requires: []
+    covers:
+      roles:
+        - control
+        - acp
+      surfaces:
+        - ao-cli
+        - provider-custody
+        - models-catalog
+
+  - id: flow.runtime.remote_task_cancel_and_session_grant
+    title: Remote task dispatch/cancel and interactive session capability grant/checkpoint
+    description: >-
+      Dispatches a remote task via POST /api/v1/remote-tasks, inspects list/get,
+      cancels it via /cancel, and exercises `ao session create` -> `ao session grant`
+      -> checkpoint -> delete.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.runtime.remote_task_cancel_and_session_grant
+    requires:
+      - k8s-sandbox
+    covers:
+      roles:
+        - control
+      surfaces:
+        - ao-cli
+        - remote-tasks
+        - session-grants
+
+  - id: flow.runtime.tokens_and_filespolicy_security
+    title: Fail-closed security on internal token, filespolicy, and bundle/checkpoint routes
+    description: >-
+      Verifies unauthenticated requests to /api/v1/tokens/*,
+      /api/v1/sessions/validate-bindings, /api/v1/sessions/capability-grants,
+      /api/v1/bundles/*, and /api/v1/checkpoints/* are rejected fail-closed with
+      HTTP 401/403.
+    priority: P2
+    tier: behavioral_e2e
+    probe: probe.runtime.tokens_and_filespolicy_security
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - attempt-tokens
+        - filespolicy
+        - bundles
