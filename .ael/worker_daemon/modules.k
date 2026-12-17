@@ -39,6 +39,7 @@ ext.Module("worker_deliverables") {
     title = "Deliverable Adapters, Hatchet & Interactive Leases"
     statement = "Implements engineering, ops, content, support, interactive-lease, and steward Hatchet workflows registered by the unified worker-daemon."
     runtime = "in_process_go_package"
+    preserves = [ref.invariant("cirehearsal_execution_logs_captured")]
     uses = [
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, protected_paths, and security boundaries fail-closed." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Read capability/protocol schemas and config." }
