@@ -220,3 +220,15 @@ func TestPolicyStoreLiveReloadPreservesLastGoodOnError(t *testing.T) {
 		t.Fatalf("after failed reload, expected model-v2 preserved, got %+v err=%v", res, err)
 	}
 }
+
+func TestPrincipalContext_AllowsMixedCaseOIDCSubject(t *testing.T) {
+	ctx := PrincipalContext{
+		Principal: "user:CiQwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDESBWxvY2Fs",
+	}
+	if err := ctx.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error for mixed-case OIDC subject: %v", err)
+	}
+	if uid, ok := ParseUserPrincipal(ctx.Principal); !ok || uid == "" {
+		t.Fatalf("ParseUserPrincipal(%q) = (%q, %v), want valid uid", ctx.Principal, uid, ok)
+	}
+}

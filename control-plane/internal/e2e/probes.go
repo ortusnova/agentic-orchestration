@@ -36,6 +36,11 @@ const (
 	ProbeStewardPlannerSpecReleaseRuns        = "probe.steward.planner_spec_release_runs"
 	ProbeContextOrgContextEmbeddings          = "probe.context.org_context_embeddings"
 	ProbeWorkclassGovernedBoundaryAndUpstream = "probe.workclass.governed_boundary_and_upstream"
+	ProbeAOGoalStoryLifecycleAndCommands      = "probe.ao.goal_story_lifecycle_and_commands"
+	ProbePlanningProjectsGraphSyncAndSpecPRs  = "probe.planning.projects_graph_sync_and_spec_prs"
+	ProbeAuthProviderCustodyAndModels         = "probe.auth.provider_custody_and_models"
+	ProbeRuntimeRemoteTaskCancelSessionGrant  = "probe.runtime.remote_task_cancel_and_session_grant"
+	ProbeRuntimeTokensAndFilespolicySecurity  = "probe.runtime.tokens_and_filespolicy_security"
 
 	DefaultControlURL    = "http://ao.localhost:8793"
 	DefaultOIDCIssuer    = "http://dex.localhost:5556/dex"
@@ -148,6 +153,11 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 		ProbeStewardPlannerSpecReleaseRuns:        probeStewardPlannerSpecReleaseRuns,
 		ProbeContextOrgContextEmbeddings:          probeContextOrgContextEmbeddings,
 		ProbeWorkclassGovernedBoundaryAndUpstream: probeWorkclassGovernedBoundaryAndUpstream,
+		ProbeAOGoalStoryLifecycleAndCommands:      probeAOGoalStoryLifecycleAndCommands,
+		ProbePlanningProjectsGraphSyncAndSpecPRs:  probePlanningProjectsGraphSyncAndSpecPRs,
+		ProbeAuthProviderCustodyAndModels:         probeAuthProviderCustodyAndModels,
+		ProbeRuntimeRemoteTaskCancelSessionGrant:  probeRuntimeRemoteTaskCancelAndSessionGrant,
+		ProbeRuntimeTokensAndFilespolicySecurity:  probeRuntimeTokensAndFilespolicySecurity,
 	}
 }
 

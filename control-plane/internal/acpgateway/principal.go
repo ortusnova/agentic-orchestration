@@ -41,9 +41,10 @@ var (
 )
 
 var (
-	userSegmentRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	principalRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._:@/-]{0,127}$`)
-	groupNameRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,63}$`)
+	userSegmentRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	credentialSegmentRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	principalRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$`)
+	groupNameRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,63}$`)
 )
 
 // PrincipalContext carries the verified caller identity, group memberships,
@@ -65,17 +66,24 @@ func ParseUserPrincipal(principal string) (string, bool) {
 		return "", false
 	}
 	uid := strings.TrimPrefix(p, "user:")
-	if !validCredentialSegment(uid) {
+	if !validUserSegment(uid) {
 		return "", false
 	}
 	return uid, true
+}
+
+func validUserSegment(seg string) bool {
+	if seg == "" || strings.Contains(seg, "..") || strings.ContainsAny(seg, `/\`) {
+		return false
+	}
+	return userSegmentRe.MatchString(seg)
 }
 
 func validCredentialSegment(seg string) bool {
 	if seg == "" || strings.Contains(seg, "..") || strings.ContainsAny(seg, `/\`) {
 		return false
 	}
-	return userSegmentRe.MatchString(seg)
+	return credentialSegmentRe.MatchString(seg)
 }
 
 // Validate checks that all non-empty principal, delegation, and group fields
