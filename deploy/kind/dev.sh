@@ -359,17 +359,38 @@ EOF
 
 ensure_ao_secrets() {
   if kube -n ao-dev get secret ao-dev-secrets >/dev/null 2>&1; then
-    log "Reusing existing ao-dev-secrets"
+    local patch_args=()
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.openbao-token}' 2>/dev/null | grep -q .; then
+      local ob_b64
+      ob_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"openbao-token\":\"${ob_b64}\"")
+    fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.github-app-key}' 2>/dev/null | grep -q .; then
+      local gh_b64
+      gh_b64="$(openssl genrsa 2048 2>/dev/null | base64 -w0)"
+      patch_args+=("\"github-app-key\":\"${gh_b64}\"")
+    fi
+    if [[ ${#patch_args[@]} -gt 0 ]]; then
+      log "Patching existing ao-dev-secrets with new keys"
+      local joined
+      joined="$(IFS=,; echo "${patch_args[*]}")"
+      kube -n ao-dev patch secret ao-dev-secrets --type=merge -p "{\"data\":{${joined}}}" >/dev/null
+    else
+      log "Reusing existing ao-dev-secrets"
+    fi
     return 0
   fi
 
   log "Generating disposable dev secrets (ao-dev-secrets)"
-  local pg_pass control_tok session_sec nono_pass intake_tok
+
+  local pg_pass control_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
   pg_pass="$(openssl rand -hex 24)"
   control_tok="$(openssl rand -hex 32)"
   session_sec="$(openssl rand -hex 32)"
   nono_pass="$(openssl rand -hex 32)"
   intake_tok="$(openssl rand -hex 32)"
+  openbao_tok="$(openssl rand -hex 24)"
+  github_app_pem="$(openssl genrsa 2048 2>/dev/null)"
 
   kube -n ao-dev create secret generic ao-dev-secrets \
     --from-literal=postgres-password="$pg_pass" \
@@ -382,6 +403,8 @@ ensure_ao_secrets() {
     --from-literal=event-intake-token="$intake_tok" \
     --from-literal=fake-llm-api-key="ao-dev-fake-llm-key" \
     --from-literal=forge-token="ao-dev-fake-git-token" \
+    --from-literal=openbao-token="$openbao_tok" \
+    --from-literal=github-app-key="$github_app_pem" \
     --dry-run=client -o yaml | kube apply -f - >/dev/null
 }
 

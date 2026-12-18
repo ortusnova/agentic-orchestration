@@ -1,0 +1,78 @@
+# Disposable OpenBao dev server for personal provider credential custody in ao-dev.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openbao
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: openbao
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openbao
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openbao
+    spec:
+      containers:
+        - name: openbao
+          image: ghcr.io/openbao/openbao:2.2.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+            - -dev
+            - -dev-listen-address=0.0.0.0:8200
+          env:
+            - name: BAO_DEV_ROOT_TOKEN_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: openbao-token
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: http
+              containerPort: 8200
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /v1/sys/health?standbyok=true
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /v1/sys/health?standbyok=true
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openbao
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: openbao
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: openbao
+  ports:
+    - name: http
+      port: 8200
+      targetPort: http
+      protocol: TCP

@@ -110,7 +110,7 @@ func (p PrincipalContext) Validate() error {
 			if _, ok := ParseUserPrincipal(owner); !ok {
 				return fmt.Errorf("%w: invalid credential owner %q", ErrCrossUserAccess, owner)
 			}
-		} else if !validCredentialSegment(owner) {
+		} else if !validUserSegment(owner) {
 			return fmt.Errorf("%w: invalid credential owner %q", ErrCrossUserAccess, owner)
 		}
 	}
@@ -171,7 +171,7 @@ func (p PrincipalContext) RequestedOwnerUID() string {
 	if uid, ok := ParseUserPrincipal(raw); ok {
 		return uid
 	}
-	if validCredentialSegment(raw) {
+	if validUserSegment(raw) {
 		return raw
 	}
 	return ""
