@@ -379,3 +379,54 @@ flows:
         - attempt-tokens
         - filespolicy
         - bundles
+
+  - id: flow.ci.rehearsal_trigger_and_fail_closed
+    title: CI rehearsal fail-closed auth/repo allowlist and trigger dispatch
+    description: >-
+      Verifies fail-closed 401 on unauthenticated POST /api/v1/ci/rehearse,
+      400 on unconfigured repositories, and authenticated rehearsal trigger
+      against the configured GitHub App / fake-git repository.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.ci.rehearsal_trigger_and_fail_closed
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - ci-rehearsal
+
+  - id: flow.steward.ops_repair_run
+    title: Active ops-repair steward Hatchet workflow execution
+    description: >-
+      Triggers and verifies Hatchet workflow execution for ops-repair
+      (dry_run in local kind).
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.steward.ops_repair_run
+    requires: []
+    covers:
+      workflows:
+        - ops-repair
+      workclasses:
+        - ops-repair
+      surfaces:
+        - hatchet-stewards
+
+  - id: flow.runtime.session_reaper_and_auth_modes
+    title: Idle interactive session reaper sweep and auth-mode fail-closed enforcement
+    description: >-
+      Verifies GET /api/auth/mode and fail-closed POST /api/login when local
+      password auth is disabled, then creates an interactive session with a
+      short idle_timeout_seconds and verifies IdleSessionReaper sweeps it.
+    priority: P2
+    tier: behavioral_e2e
+    probe: probe.runtime.session_reaper_and_auth_modes
+    requires:
+      - k8s-sandbox
+    covers:
+      roles:
+        - control
+      surfaces:
+        - session-reaper
+        - auth-modes
