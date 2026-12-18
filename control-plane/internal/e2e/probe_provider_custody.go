@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -94,6 +95,9 @@ func probeAuthProviderCustodyAndModels(ctx context.Context, r *Runner, _ FlowSpe
 			return ProbeResult{}, fmt.Errorf("POST /api/v1/auth/connect: %w", cerr)
 		}
 		if st == http.StatusBadGateway && strings.Contains(string(raw), "openbao credential custody is not configured") {
+			if r.cfg.Env == "local" {
+				return ProbeResult{}, errors.New("expected OpenBao credential custody to be configured in local kind stack")
+			}
 			custodyConfigured = false
 		} else if st < 200 || st >= 300 {
 			return ProbeResult{}, fmt.Errorf("POST /api/v1/auth/connect returned HTTP %d: %s", st, truncateStr(string(raw), 200))

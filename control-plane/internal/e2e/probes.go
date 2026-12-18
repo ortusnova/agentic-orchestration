@@ -41,6 +41,9 @@ const (
 	ProbeAuthProviderCustodyAndModels         = "probe.auth.provider_custody_and_models"
 	ProbeRuntimeRemoteTaskCancelSessionGrant  = "probe.runtime.remote_task_cancel_and_session_grant"
 	ProbeRuntimeTokensAndFilespolicySecurity  = "probe.runtime.tokens_and_filespolicy_security"
+	ProbeCIRehearsalTriggerAndFailClosed      = "probe.ci.rehearsal_trigger_and_fail_closed"
+	ProbeStewardOpsRepairRun                  = "probe.steward.ops_repair_run"
+	ProbeRuntimeSessionReaperAndAuthModes     = "probe.runtime.session_reaper_and_auth_modes"
 
 	DefaultControlURL    = "http://ao.localhost:8793"
 	DefaultOIDCIssuer    = "http://dex.localhost:5556/dex"
@@ -158,6 +161,9 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 		ProbeAuthProviderCustodyAndModels:         probeAuthProviderCustodyAndModels,
 		ProbeRuntimeRemoteTaskCancelSessionGrant:  probeRuntimeRemoteTaskCancelAndSessionGrant,
 		ProbeRuntimeTokensAndFilespolicySecurity:  probeRuntimeTokensAndFilespolicySecurity,
+		ProbeCIRehearsalTriggerAndFailClosed:      probeCIRehearsalTriggerAndFailClosed,
+		ProbeStewardOpsRepairRun:                  probeStewardOpsRepairRun,
+		ProbeRuntimeSessionReaperAndAuthModes:     probeRuntimeSessionReaperAndAuthModes,
 	}
 }
 
