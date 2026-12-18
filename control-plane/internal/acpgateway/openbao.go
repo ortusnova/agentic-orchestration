@@ -253,7 +253,7 @@ func NewOpenBaoCredentialStore(cfg OpenBaoConfig, log *slog.Logger) (*OpenBaoCre
 }
 
 func (s *OpenBaoCredentialStore) dataEndpoint(uid, provider string) (string, error) {
-	if !validCredentialSegment(uid) {
+	if !validUserSegment(uid) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
 	}
 	if !validCredentialSegment(provider) {
@@ -263,7 +263,7 @@ func (s *OpenBaoCredentialStore) dataEndpoint(uid, provider string) (string, err
 }
 
 func (s *OpenBaoCredentialStore) metadataEndpoint(uid, provider string) (string, error) {
-	if !validCredentialSegment(uid) {
+	if !validUserSegment(uid) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
 	}
 	if !validCredentialSegment(provider) {
@@ -273,7 +273,7 @@ func (s *OpenBaoCredentialStore) metadataEndpoint(uid, provider string) (string,
 }
 
 func (s *OpenBaoCredentialStore) listMetadataEndpoint(uid string) (string, error) {
-	if !validCredentialSegment(uid) {
+	if !validUserSegment(uid) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
 	}
 	return fmt.Sprintf("%s/v1/%s/metadata/%s/%s?list=true", s.cfg.Addr, s.cfg.Mount, s.cfg.PathPrefix, uid), nil

@@ -185,6 +185,14 @@ spec:
             - -k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token
             - -k8s-ca-file=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - -k8s-default-namespace=ao-dev
+            - -reaper-interval=2s
+            - -ci-rehearsal-enable=true
+            - -ci-rehearsal-repos=demo/sample-app
+            - -ci-rehearsal-interval=60s
+            - -github-app-id=42
+            - -github-app-installation-id=42
+            - -github-app-key-file=/run/secrets/ao/github-app-key
+            - -github-app-base-url=http://fake-git.ao-dev.svc:8091
           env:
             - name: HOME
               value: /var/lib/ao-control
@@ -294,6 +302,8 @@ spec:
                 path: forge-token
               - key: event-intake-token
                 path: event-intake-token
+              - key: github-app-key
+                path: github-app-key
         - name: hatchet-secrets
           secret:
             secretName: hatchet-client-secret
