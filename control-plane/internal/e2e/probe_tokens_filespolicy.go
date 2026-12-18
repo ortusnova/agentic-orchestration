@@ -53,7 +53,7 @@ func probeRuntimeTokensAndFilespolicySecurity(ctx context.Context, r *Runner, _ 
 	return ProbeResult{
 		Detail: "tokens/*, sessions/validate-bindings, sessions/capability-grants, bundles/*, checkpoints/* fail-closed 401/403 verified",
 		Artifacts: map[string]any{
-			"token_routes_checked":      len(tokenRoutes),
+			"token_routes_checked":       len(tokenRoutes),
 			"filespolicy_routes_checked": len(fpRoutes),
 		},
 	}, nil

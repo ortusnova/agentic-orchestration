@@ -33,7 +33,7 @@ func probeAuthProviderCustodyAndModels(ctx context.Context, r *Runner, _ FlowSpe
 			"Cookie": "workbench_session=" + operator.Cookie,
 			"Origin": "https://evil.example",
 		}
-		cst, _, _, cerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/auth/connect", nil, csrfHdrs, map[string]any{
+		cst, _, _, cerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/auth/connect", nil, csrfHdrs, map[string]any{ //nolint:gosec // synthetic e2e test fixture
 			"provider":   "openai",
 			"credential": "sk-csrf-check",
 		})
@@ -86,7 +86,7 @@ func probeAuthProviderCustodyAndModels(ctx context.Context, r *Runner, _ FlowSpe
 		"--json",
 	}, operator.aoAuthArgs()...)
 	if code := r.runAO(ctx, connArgs, strings.NewReader(""), &connectOut, &connectErr); code != 0 {
-		st, _, raw, cerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/auth/connect", operator, nil, map[string]any{
+		st, _, raw, cerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/auth/connect", operator, nil, map[string]any{ //nolint:gosec // synthetic e2e test fixture
 			"provider":   testProvider,
 			"credential": "sk-e2e-synthetic-custody",
 			"account":    "e2e-custody@example.local",

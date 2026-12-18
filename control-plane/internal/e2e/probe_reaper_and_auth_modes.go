@@ -28,7 +28,7 @@ func probeRuntimeSessionReaperAndAuthModes(ctx context.Context, r *Runner, _ Flo
 	if !localAuth {
 		loginSt, _, _, lerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/login", nil, map[string]string{
 			"Origin": r.cfg.ControlURL,
-		}, map[string]any{
+		}, map[string]any{ //nolint:gosec // synthetic e2e test fixture
 			"password": "invalid-e2e-password",
 		})
 		if lerr != nil {
