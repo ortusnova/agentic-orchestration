@@ -50,6 +50,14 @@ type CheckRunLister interface {
 	ListCheckRuns(ctx context.Context, repo, headSHA, checkName string) ([]CheckRun, error)
 }
 
+// FileContentFetcher is optionally implemented by GitHubClient backends to
+// fetch a single file's content from a GitHub repository via the Contents API
+// with If-None-Match ETag caching (for deployment-configured target OS hash
+// tracking without hardcoding any repository layout).
+type FileContentFetcher interface {
+	GetFileContent(ctx context.Context, repo, ref, filePath, etag string) (content string, newETag string, notModified bool, err error)
+}
+
 // GitHubAppConfig configures outbound GitHub App authentication and Check Runs.
 type GitHubAppConfig struct {
 	// AppID is the GitHub App numeric ID or client ID placed in the JWT iss claim.
@@ -533,6 +541,82 @@ func (c *GitHubAppClient) ListCheckRuns(ctx context.Context, fullRepo, headSHA, 
 		}
 	}
 	return out, nil
+}
+
+// GetFileContent reads a text file from owner/repo at ref via the GitHub
+// Contents API using If-None-Match ETag caching. When GitHub answers 304 Not
+// Modified, returns ("", etag, true, nil) so polling incurs minimal rate limit.
+func (c *GitHubAppClient) GetFileContent(ctx context.Context, fullRepo, ref, filePath, etag string) (string, string, bool, error) {
+	owner, repo, err := SplitGitHubRepo(fullRepo)
+	if err != nil {
+		return "", "", false, err
+	}
+	cleanPath, ok := cleanRepoRelPath(filePath)
+	if !ok {
+		return "", "", false, fmt.Errorf("%w: invalid file path %q", ErrInvalidRequest, filePath)
+	}
+	tok, err := c.installationToken(ctx, owner, repo)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	u := c.baseURL.JoinPath("/repos", owner, repo, "contents", cleanPath)
+	if r := strings.TrimSpace(ref); r != "" {
+		q := u.Query()
+		q.Set("ref", r)
+		u.RawQuery = q.Encode()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) // #nosec G704 -- validated GitHub API URL
+	if err != nil {
+		return "", "", false, fmt.Errorf("cirehearsal: build github contents request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+	if trimmedETag := strings.TrimSpace(etag); trimmedETag != "" {
+		req.Header.Set("If-None-Match", trimmedETag)
+	}
+
+	resp, err := c.client.Do(req) // #nosec G704 -- validated GitHub API URL
+	if err != nil {
+		return "", "", false, fmt.Errorf("cirehearsal: fetch %s/%s:%s: %w", owner, repo, cleanPath, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		nextETag := firstNonEmpty(resp.Header.Get("ETag"), etag)
+		return "", nextETag, true, nil
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseSize))
+	if err != nil {
+		return "", "", false, fmt.Errorf("cirehearsal: read %s/%s:%s response: %w", owner, repo, cleanPath, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false, fmt.Errorf("cirehearsal: fetch %s/%s:%s answered HTTP %d", owner, repo, cleanPath, resp.StatusCode)
+	}
+
+	var parsed struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", "", false, fmt.Errorf("cirehearsal: decode %s/%s:%s response: %w", owner, repo, cleanPath, err)
+	}
+	var decoded string
+	if strings.EqualFold(strings.TrimSpace(parsed.Encoding), "base64") {
+		compact := strings.ReplaceAll(strings.ReplaceAll(parsed.Content, "\n", ""), "\r", "")
+		b, derr := base64.StdEncoding.DecodeString(compact)
+		if derr != nil {
+			return "", "", false, fmt.Errorf("cirehearsal: decode base64 content for %s/%s:%s: %w", owner, repo, cleanPath, derr)
+		}
+		decoded = string(b)
+	} else {
+		decoded = parsed.Content
+	}
+	return decoded, strings.TrimSpace(resp.Header.Get("ETag")), false, nil
 }
 
 // CreateCheckRun creates a GitHub Check Run (defaulting Name to "warm-vm") on

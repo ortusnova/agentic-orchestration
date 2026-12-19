@@ -1058,19 +1058,33 @@ func buildCIRehearsalPoller(cfg Config, st *store.Store, resolvedControlToken st
 	}
 	repos := make([]cirehearsal.RepoConfig, 0, len(cfg.CIRehearsalRepos))
 	for _, r := range cfg.CIRehearsalRepos {
-		repos = append(repos, cirehearsal.RepoConfig{Repository: r})
+		key := strings.ToLower(strings.TrimSpace(r))
+		repos = append(repos, cirehearsal.RepoConfig{
+			Repository:    r,
+			Baseline:      cfg.CIRehearsalBaseline,
+			BoundaryPaths: cfg.CIRehearsalBoundaryPaths[key],
+			Timeout:       cfg.CIRehearsalTimeout,
+		})
 	}
 	return cirehearsal.NewPoller(cirehearsal.PollerConfig{
-		DeployEnv:     cfg.DeployEnv,
-		Repositories:  repos,
-		PollInterval:  cfg.CIRehearsalInterval,
-		GitHub:        ghClient,
-		Dispatcher:    hatchetDisp,
-		Waiter:        hatchetDisp,
-		Locker:        newCIRehearsalPollLocker(st, cfg.DeployEnv),
-		AsyncWait:     true,
-		ControlTokens: []string{resolvedControlToken},
-		Logger:        log,
+		DeployEnv:          cfg.DeployEnv,
+		Repositories:       repos,
+		PollInterval:       cfg.CIRehearsalInterval,
+		RehearsalTimeout:   cfg.CIRehearsalTimeout,
+		GitHub:             ghClient,
+		Dispatcher:         hatchetDisp,
+		WorkerLister:       hatchetDisp,
+		RefreshDispatcher:  hatchetDisp,
+		BaselineName:       cfg.CIRehearsalBaseline,
+		BaselineHashRepo:   cfg.CIRehearsalBaselineHashRepo,
+		BaselineHashRef:    cfg.CIRehearsalBaselineHashRef,
+		BaselineHashPath:   cfg.CIRehearsalBaselineHashPath,
+		MaxRefreshFailures: cfg.CIRehearsalMaxRefreshFailures,
+		Waiter:             hatchetDisp,
+		Locker:             newCIRehearsalPollLocker(st, cfg.DeployEnv),
+		AsyncWait:          true,
+		ControlTokens:      []string{resolvedControlToken},
+		Logger:             log,
 	})
 }
 

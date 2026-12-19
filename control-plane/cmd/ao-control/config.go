@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -128,35 +129,42 @@ type Config struct {
 	ForgeRepos         []string
 	ForgeSyncInterval  time.Duration
 
-	CIRehearsalEnable          bool
-	CIRehearsalRepos           []string
-	CIRehearsalInterval        time.Duration
-	CIRehearsalRunURLBase      string
-	GitHubAppID                string
-	GitHubAppInstallationID    int64
-	GitHubAppPrivateKeyFile    string
-	GitHubAppBaseURL           string
-	DispatcherEnable           bool
-	DispatcherInterval         time.Duration
-	ReaperInterval             time.Duration
-	DefaultInteractiveModel    string
-	EscalationWebhookURL       string
-	EscalationNtfyURL          string
-	EscalationToken            string
-	OTLPEndpoint               string
-	SplitEgressURL             string
-	SplitEgressTokenFile       string
-	SplitACPURL                string
-	SplitACPTokenFile          string
-	ReadOnlyMCP                *romcp.Config
-	EventIntakeEnable          bool
-	EventIntakeTokenFile       string
-	EventIntakeCooldown        time.Duration
-	EventIntakeAllowMTLS       bool
-	EventIntakeRequireMTLS     bool
-	EventIntakeMTLSIDs         []string
-	WorkstreamSpawnMCPPath     string
-	WorkstreamSpawnAllowedFlow []string
+	CIRehearsalEnable             bool
+	CIRehearsalRepos              []string
+	CIRehearsalInterval           time.Duration
+	CIRehearsalTimeout            time.Duration
+	CIRehearsalRunURLBase         string
+	CIRehearsalBaseline           string
+	CIRehearsalBaselineHashRepo   string
+	CIRehearsalBaselineHashRef    string
+	CIRehearsalBaselineHashPath   string
+	CIRehearsalMaxRefreshFailures int
+	CIRehearsalBoundaryPaths      map[string][]string
+	GitHubAppID                   string
+	GitHubAppInstallationID       int64
+	GitHubAppPrivateKeyFile       string
+	GitHubAppBaseURL              string
+	DispatcherEnable              bool
+	DispatcherInterval            time.Duration
+	ReaperInterval                time.Duration
+	DefaultInteractiveModel       string
+	EscalationWebhookURL          string
+	EscalationNtfyURL             string
+	EscalationToken               string
+	OTLPEndpoint                  string
+	SplitEgressURL                string
+	SplitEgressTokenFile          string
+	SplitACPURL                   string
+	SplitACPTokenFile             string
+	ReadOnlyMCP                   *romcp.Config
+	EventIntakeEnable             bool
+	EventIntakeTokenFile          string
+	EventIntakeCooldown           time.Duration
+	EventIntakeAllowMTLS          bool
+	EventIntakeRequireMTLS        bool
+	EventIntakeMTLSIDs            []string
+	WorkstreamSpawnMCPPath        string
+	WorkstreamSpawnAllowedFlow    []string
 
 	// Pure egress role config
 	Egress egress.Config
@@ -244,7 +252,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.HatchetToken, "hatchet-token", os.Getenv("HATCHET_TOKEN"), "Hatchet API bearer token")
 	fs.StringVar(&cfg.HatchetTokenFile, "hatchet-token-file", firstNonEmpty(os.Getenv("CP_HATCHET_TOKEN_FILE"), os.Getenv("HATCHET_TOKEN_FILE")), "file containing Hatchet bearer token")
 
-	var forgeReposCSV, ciRehearsalReposCSV string
+	var forgeReposCSV, ciRehearsalReposCSV, ciRehearsalBoundaryPathsRaw string
 	fs.StringVar(&cfg.ForgeKind, "forge-kind", os.Getenv("AO_FORGE_KIND"), "forge kind: github or forgejo")
 	fs.StringVar(&cfg.ForgeURL, "forge-url", os.Getenv("AO_FORGE_URL"), "GitHub or Forgejo API base URL")
 	fs.StringVar(&cfg.ForgeToken, "forge-token", os.Getenv("AO_FORGE_TOKEN"), "forge API bearer token")
@@ -256,7 +264,14 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnv("AO_CI_REHEARSAL_ENABLE"), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")
 	fs.StringVar(&ciRehearsalReposCSV, "ci-rehearsal-repos", os.Getenv("AO_CI_REHEARSAL_REPOS"), "comma-separated owner/repo allowlist for warm-vm CI rehearsal")
 	fs.DurationVar(&cfg.CIRehearsalInterval, "ci-rehearsal-interval", 20*time.Second, "outbound CI rehearsal PR poll interval")
+	fs.DurationVar(&cfg.CIRehearsalTimeout, "ci-rehearsal-timeout", parseDurationEnv("AO_CI_REHEARSAL_TIMEOUT", 75*time.Minute), "fail-closed upper bound waiting for one warm-vm CI rehearsal")
 	fs.StringVar(&cfg.CIRehearsalRunURLBase, "ci-rehearsal-run-url-base", os.Getenv("AO_CI_REHEARSAL_RUN_URL_BASE"), "optional Hatchet UI base URL for warm-vm Check Run details_url (e.g. https://hatchet.example.com)")
+	fs.StringVar(&cfg.CIRehearsalBaseline, "ci-rehearsal-baseline", os.Getenv("AO_CI_REHEARSAL_BASELINE"), "canonical warm nested-VM baseline name (default: ci-base)")
+	fs.StringVar(&cfg.CIRehearsalBaselineHashRepo, "ci-rehearsal-baseline-hash-repo", os.Getenv("AO_CI_REHEARSAL_BASELINE_HASH_REPO"), "optional owner/repo publishing the canonical target OS-layer hash file")
+	fs.StringVar(&cfg.CIRehearsalBaselineHashRef, "ci-rehearsal-baseline-hash-ref", os.Getenv("AO_CI_REHEARSAL_BASELINE_HASH_REF"), "optional git ref for the target OS-layer hash file")
+	fs.StringVar(&cfg.CIRehearsalBaselineHashPath, "ci-rehearsal-baseline-hash-path", os.Getenv("AO_CI_REHEARSAL_BASELINE_HASH_PATH"), "optional repository-relative path to the target OS-layer hash file")
+	fs.IntVar(&cfg.CIRehearsalMaxRefreshFailures, "ci-rehearsal-max-refresh-failures", int(parseInt64Env("AO_CI_REHEARSAL_MAX_REFRESH_FAILURES")), "consecutive baseline refresh failure limit per OS hash before failing closed (default: 2)")
+	fs.StringVar(&ciRehearsalBoundaryPathsRaw, "ci-rehearsal-boundary-paths", os.Getenv("AO_CI_REHEARSAL_BOUNDARY_PATHS"), "optional JSON map or JSON file path scoping warm-vm per repository: {\"owner/repo\":[\"glob/**\"]}")
 	fs.StringVar(&cfg.GitHubAppID, "github-app-id", os.Getenv("AO_GITHUB_APP_ID"), "GitHub App ID or client ID for scoped forge tokens and CI rehearsal")
 	fs.Int64Var(&cfg.GitHubAppInstallationID, "github-app-installation-id", parseInt64Env("AO_GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID")
 	fs.StringVar(&cfg.GitHubAppPrivateKeyFile, "github-app-key-file", os.Getenv("AO_GITHUB_APP_KEY_FILE"), "GitHub App PEM private key path")
@@ -403,6 +418,13 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.AllowedOrigins = splitCSV(allowedOriginsCSV)
 	cfg.ForgeRepos = splitCSV(forgeReposCSV)
 	cfg.CIRehearsalRepos = splitCSV(ciRehearsalReposCSV)
+	if strings.TrimSpace(ciRehearsalBoundaryPathsRaw) != "" {
+		boundaries, berr := parseBoundaryPathsJSON(ciRehearsalBoundaryPathsRaw)
+		if berr != nil {
+			return Config{}, fmt.Errorf("-ci-rehearsal-boundary-paths: %w", berr)
+		}
+		cfg.CIRehearsalBoundaryPaths = boundaries
+	}
 	cfg.EventIntakeMTLSIDs = splitCSV(intakeMTLSIDsCSV)
 	cfg.WorkstreamSpawnAllowedFlow = splitCSV(wsSpawnAllowedFlowsCSV)
 
@@ -723,4 +745,46 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func parseDurationEnv(name string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return def
+	}
+	return d
+}
+
+func parseBoundaryPathsJSON(raw string) (map[string][]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var payload []byte
+	if strings.HasPrefix(trimmed, "{") {
+		payload = []byte(trimmed)
+	} else {
+		b, err := os.ReadFile(trimmed) // #nosec G304 -- operator-configured boundary paths JSON file
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", trimmed, err)
+		}
+		payload = b
+	}
+	var parsed map[string][]string
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return nil, fmt.Errorf("decode boundary paths JSON: %w", err)
+	}
+	out := make(map[string][]string, len(parsed))
+	for repo, globs := range parsed {
+		key := strings.ToLower(strings.TrimSpace(repo))
+		if key == "" {
+			continue
+		}
+		out[key] = globs
+	}
+	return out, nil
 }

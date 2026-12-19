@@ -668,10 +668,15 @@ func TestPollerFailClosedOnDispatchErrorTimeoutAndFilesError(t *testing.T) {
 		if rep.Results[0].CheckRun.Status != CheckStatusCompleted || rep.Results[0].CheckRun.Conclusion != ConclusionFailure {
 			t.Fatalf("expected completed/failure Check Run, got %+v", rep.Results[0].CheckRun)
 		}
-		// Unpinned baseline uses NOT_EQUAL "" so any healthy cached ci-master matches.
-		lbl := disp.requests[0].DesiredWorkerLabels["baseline_ci_master"]
+		// Unpinned baseline uses NOT_EQUAL "" so any healthy cached ci-base matches,
+		// paired with baseline_ci_base_state == "fresh".
+		lbl := disp.requests[0].DesiredWorkerLabels["baseline_ci_base"]
 		if !lbl.Required || lbl.Comparator != ComparatorNotEqual || lbl.StrValue == nil || *lbl.StrValue != "" {
-			t.Fatalf("unpinned baseline_ci_master = %+v, want required NOT_EQUAL empty", lbl)
+			t.Fatalf("unpinned baseline_ci_base = %+v, want required NOT_EQUAL empty", lbl)
+		}
+		stateLbl := disp.requests[0].DesiredWorkerLabels["baseline_ci_base_state"]
+		if !stateLbl.Required || stateLbl.Comparator != ComparatorEqual || stateLbl.StrValue == nil || *stateLbl.StrValue != BaselineStateFresh {
+			t.Fatalf("baseline_ci_base_state = %+v, want required EQUAL fresh", stateLbl)
 		}
 	})
 
@@ -932,7 +937,7 @@ func TestHTTPHatchetDispatcher(t *testing.T) {
 	}
 	inputMap, _ := gotBody["input"].(map[string]any)
 	rawLabels, _ := json.Marshal(inputMap["desired_worker_labels"])
-	if !bytes.Contains(rawLabels, []byte(`"pack_homelab_smolmachine"`)) || !bytes.Contains(rawLabels, []byte(`"baseline_ci_master"`)) {
+	if !bytes.Contains(rawLabels, []byte(`"pack_homelab_smolmachine"`)) || !bytes.Contains(rawLabels, []byte(`"baseline_ci_base"`)) || !bytes.Contains(rawLabels, []byte(`"baseline_ci_base_state"`)) {
 		t.Fatalf("missing pack/baseline labels in trigger payload: %s", string(rawLabels))
 	}
 	if !bytes.Contains(rawLabels, []byte(`"weight":100`)) || !bytes.Contains(rawLabels, []byte(`"weight":50`)) ||

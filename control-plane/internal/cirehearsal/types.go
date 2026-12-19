@@ -20,6 +20,10 @@ const (
 	// WorkflowName is the Hatchet workflow dispatched for runtime PR rehearsals.
 	WorkflowName = "ci-rehearsal"
 
+	// RefreshWorkflowName is the first-class Hatchet workflow dispatched to
+	// warm a nested worker's ci-base baseline when target_os_layer_hash advances.
+	RefreshWorkflowName = "warm-baseline-refresh"
+
 	// PathRehearse is the authenticated internal HTTP endpoint for triggering
 	// a PR rehearsal on demand (zero public inbound webhook exposure).
 	PathRehearse = "/api/v1/ci/rehearse"
@@ -29,7 +33,30 @@ const (
 
 	// DefaultBaselineName is the default fast-vm-sandboxes warm baseline required
 	// for warm-vm CI.
-	DefaultBaselineName = "ci-master"
+	DefaultBaselineName = "ci-base"
+
+	// Baseline lifecycle state values advertised by worker-daemon via
+	// baseline_<slug>_state.
+	BaselineStateFresh   = "fresh"
+	BaselineStateWarming = "warming"
+	BaselineStateMissing = "missing"
+
+	// Refresh modes dispatched to warm-baseline-refresh.
+	RefreshModeBuild = "build"
+	RefreshModePull  = "pull"
+
+	// DefaultMaxRefreshFailures is the per-target_os_layer_hash consecutive
+	// refresh failure ceiling before the circuit breaker trips fail-closed.
+	DefaultMaxRefreshFailures = 2
+
+	// SkippedOutsideBoundaryTitle is the exact Check Run title emitted when a
+	// PR touches zero configured BoundaryPaths for its repository.
+	SkippedOutsideBoundaryTitle = "warm-vm skipped (covered by Portable E2E (kind))"
+
+	// WarmingBaselineMarkerPrefix marks a queued Check Run held while workers
+	// warm ci-base to a new target_os_layer_hash so ao-control reuses it once
+	// a fresh worker comes online without creating duplicate Check Runs.
+	WarmingBaselineMarkerPrefix = "<!-- warming-baseline:"
 
 	// DefaultBackendName is the sandbox backend required for nested warm-vm CI.
 	DefaultBackendName = "smolvm"
@@ -46,14 +73,21 @@ const (
 	DefaultProgressUpdateInterval = 15 * time.Second
 
 	// ApprovalLabel is the human CODEOWNER label that unlocks a one-time
-	// automatic re-dispatch when a prior warm-vm Check Run failed before the
-	// label was applied.
+	// automatic re-dispatch for performance/budget ratchet PRs.
 	ApprovalLabel = "ratchet-approved"
+
+	// ArchApprovalLabel is the human CODEOWNER label that unlocks a one-time
+	// automatic re-dispatch for architecture/governance PRs.
+	ArchApprovalLabel = "arch-approved"
 
 	// ApprovalLabelMarker is embedded in Check Run markdown text whenever a
 	// rehearsal was dispatched with ApprovalLabel present so the poller
 	// auto-redispatches at most once per (repo, pr, head_sha) across HA restarts.
 	ApprovalLabelMarker = "<!-- approval-label:ratchet-approved -->"
+
+	// ArchApprovalLabelMarker is embedded in Check Run markdown text whenever a
+	// rehearsal was dispatched with ArchApprovalLabel present.
+	ArchApprovalLabelMarker = "<!-- approval-label:arch-approved -->"
 
 	// DefaultTokenRefreshLeeway proactively refreshes cached GitHub App
 	// installation tokens ahead of expiry.
@@ -201,6 +235,7 @@ type DispatchRequest struct {
 	Pack                string                  `json:"pack"`
 	Baseline            string                  `json:"baseline"`
 	BaselineCompatHash  string                  `json:"baseline_compat_hash,omitempty"`
+	TargetOSLayerHash   string                  `json:"target_os_layer_hash,omitempty"`
 	ChangedFiles        []string                `json:"changed_files,omitempty"`
 	WorkstreamID        string                  `json:"workstream_id,omitempty"`
 	DesiredWorkerLabels map[string]DesiredLabel `json:"desired_worker_labels"`
@@ -273,14 +308,90 @@ func PackLabelKey(pack string) string {
 	return "pack_" + slug
 }
 
+// WorkerInfo is a Hatchet worker record returned by
+// GET /api/v1/tenants/{tenant}/worker.
+type WorkerInfo struct {
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Status    string            `json:"status"`
+	Labels    map[string]string `json:"labels,omitempty"`
+	IntLabels map[string]int64  `json:"int_labels,omitempty"`
+}
+
+// IsOnline reports whether the worker is actively connected to Hatchet.
+func (w WorkerInfo) IsOnline() bool {
+	return strings.EqualFold(strings.TrimSpace(w.Status), "ACTIVE")
+}
+
+// WorkerID returns the worker's advertised worker_id label, falling back to
+// its Hatchet name or ID.
+func (w WorkerInfo) WorkerID() string {
+	return firstNonEmpty(w.Labels["worker_id"], w.Name, w.ID)
+}
+
+// IsNestedSmolvm reports whether w is an online nested smolvm worker for deployEnv.
+func (w WorkerInfo) IsNestedSmolvm(deployEnv string) bool {
+	if !w.IsOnline() {
+		return false
+	}
+	if strings.TrimSpace(w.Labels["deploy_env"]) != strings.TrimSpace(deployEnv) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(w.Labels["nested"]), "true") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(w.Labels["backend"]), DefaultBackendName)
+}
+
+// BaselineRefreshRequest is the payload dispatched to Hatchet's
+// warm-baseline-refresh workflow.
+type BaselineRefreshRequest struct {
+	DeployEnv         string `json:"deploy_env"`
+	WorkerID          string `json:"worker_id"`
+	TargetOSLayerHash string `json:"target_os_layer_hash"`
+	Baseline          string `json:"baseline"`
+	Mode              string `json:"mode,omitempty"`
+	Force             bool   `json:"force,omitempty"`
+}
+
 // BaselineLabelKey returns the scalar Hatchet worker label key for a warm
-// baseline (e.g., "ci-master" -> "baseline_ci_master").
+// baseline (e.g., "ci-base" -> "baseline_ci_base").
 func BaselineLabelKey(baseline string) string {
 	slug := NormalizeLabelSlug(baseline)
 	if slug == "" {
 		return ""
 	}
 	return "baseline_" + slug
+}
+
+// BaselineOSLabelKey returns the Hatchet label key carrying a baseline's
+// 16-hex os_layer_hash (e.g., "ci-base" -> "baseline_ci_base_os").
+func BaselineOSLabelKey(baseline string) string {
+	base := BaselineLabelKey(baseline)
+	if base == "" {
+		return ""
+	}
+	return base + "_os"
+}
+
+// BaselineCompatLabelKey returns the Hatchet label key carrying a worker's
+// storage_compat_hash cohort (e.g., "ci-base" -> "baseline_ci_base_compat").
+func BaselineCompatLabelKey(baseline string) string {
+	base := BaselineLabelKey(baseline)
+	if base == "" {
+		return ""
+	}
+	return base + "_compat"
+}
+
+// BaselineStateLabelKey returns the Hatchet label key carrying a baseline's
+// live lifecycle state ("fresh"|"warming"|"missing").
+func BaselineStateLabelKey(baseline string) string {
+	base := BaselineLabelKey(baseline)
+	if base == "" {
+		return ""
+	}
+	return base + "_state"
 }
 
 // BuildDesiredWorkerLabels builds the exact scalar Hatchet DesiredWorkerLabels
@@ -336,6 +447,9 @@ func BuildDesiredWorkerLabels(deployEnv, pack, baseline, compatHash string) (map
 		out[baselineKey] = reqStr(hash, ComparatorEqual)
 	} else {
 		out[baselineKey] = reqStr("", ComparatorNotEqual)
+	}
+	if stateKey := BaselineStateLabelKey(baseline); stateKey != "" {
+		out[stateKey] = reqStr(BaselineStateFresh, ComparatorEqual)
 	}
 	return out, nil
 }

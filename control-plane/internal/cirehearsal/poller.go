@@ -33,6 +33,12 @@ type RepoConfig struct {
 	Baseline string
 	// BaselineCompatHash optionally pins an exact storage_compat_hash on baseline_<slug>.
 	BaselineCompatHash string
+	// BoundaryPaths optionally scopes warm-vm rehearsals for this repository to
+	// PRs modifying at least one matching glob path (supports **, *, ?, and
+	// {a,b} braces). Empty fails closed and requires rehearsal for all non-docs
+	// files. PRs touching zero BoundaryPaths complete warm-vm immediately with
+	// conclusion "success" and title SkippedOutsideBoundaryTitle.
+	BoundaryPaths []string
 	// Timeout overrides PollerConfig.RehearsalTimeout for this repository.
 	Timeout time.Duration
 	// IncludeDrafts polls draft pull requests when true; defaults to false.
@@ -69,6 +75,26 @@ type PollerConfig struct {
 	GitHub GitHubClient
 	// Dispatcher triggers Hatchet ci-rehearsal workflows (required).
 	Dispatcher WorkflowDispatcher
+	// WorkerLister optionally inspects online Hatchet workers via
+	// GET /api/v1/tenants/{tenant}/worker. Defaults to Dispatcher if it
+	// implements WorkerLister.
+	WorkerLister WorkerLister
+	// RefreshDispatcher optionally triggers warm-baseline-refresh workflows.
+	// Defaults to Dispatcher if it implements BaselineRefreshDispatcher.
+	RefreshDispatcher BaselineRefreshDispatcher
+	// BaselineName names the canonical warm baseline coordinated across nested
+	// workers (defaults to DefaultBaselineName, "ci-base").
+	BaselineName string
+	// BaselineHashRepo, BaselineHashRef, and BaselineHashPath configure the
+	// deployment-supplied GitHub file publishing the canonical 16-hex
+	// target_os_layer_hash (read with If-None-Match ETag caching). Empty
+	// disables OS-hash baseline gating.
+	BaselineHashRepo string
+	BaselineHashRef  string
+	BaselineHashPath string
+	// MaxRefreshFailures sets the per-target_os_layer_hash consecutive refresh
+	// failure circuit breaker limit (defaults to DefaultMaxRefreshFailures = 2).
+	MaxRefreshFailures int
 	// Waiter optionally waits for a dispatched workflow to finish and updates
 	// the GitHub Check Run with its terminal conclusion (failing closed on
 	// timeout or error).
@@ -99,16 +125,18 @@ type dedupKey struct {
 
 // PRResult records the outcome of evaluating one pull request head SHA.
 type PRResult struct {
-	Repository      string            `json:"repository"`
-	PRNumber        int               `json:"pr_number"`
-	HeadSHA         string            `json:"head_sha"`
-	Deduplicated    bool              `json:"deduplicated,omitempty"`
-	SkippedDocsOnly bool              `json:"skipped_docs_only,omitempty"`
-	Dispatched      bool              `json:"dispatched,omitempty"`
-	Classification  Classification    `json:"classification"`
-	CheckRun        CheckRun          `json:"check_run"`
-	Receipt         DispatchReceipt   `json:"receipt,omitempty"`
-	Outcome         *RehearsalOutcome `json:"outcome,omitempty"`
+	Repository             string            `json:"repository"`
+	PRNumber               int               `json:"pr_number"`
+	HeadSHA                string            `json:"head_sha"`
+	Deduplicated           bool              `json:"deduplicated,omitempty"`
+	SkippedDocsOnly        bool              `json:"skipped_docs_only,omitempty"`
+	SkippedOutsideBoundary bool              `json:"skipped_outside_boundary,omitempty"`
+	WaitingForBaseline     bool              `json:"waiting_for_baseline,omitempty"`
+	Dispatched             bool              `json:"dispatched,omitempty"`
+	Classification         Classification    `json:"classification"`
+	CheckRun               CheckRun          `json:"check_run"`
+	Receipt                DispatchReceipt   `json:"receipt,omitempty"`
+	Outcome                *RehearsalOutcome `json:"outcome,omitempty"`
 }
 
 // PollReport summarizes one outbound PollOnce sweep across configured repos.
@@ -131,23 +159,36 @@ type TriggerRequest struct {
 // Poller runs outbound GitHub App PR polling (zero public webhook listener)
 // and serves the authenticated internal POST /api/v1/ci/rehearse endpoint.
 type Poller struct {
-	deployEnv        string
-	repos            map[string]RepoConfig
-	repoOrder        []string
-	pollInterval     time.Duration
-	rehearsalTimeout time.Duration
-	progressInterval time.Duration
-	gh               GitHubClient
-	dispatcher       WorkflowDispatcher
-	waiter           WorkflowWaiter
-	locker           PollLocker
-	asyncWait        bool
-	controlDigests   [][sha256.Size]byte
-	nowFn            func() time.Time
-	log              *slog.Logger
+	deployEnv          string
+	repos              map[string]RepoConfig
+	repoOrder          []string
+	pollInterval       time.Duration
+	rehearsalTimeout   time.Duration
+	progressInterval   time.Duration
+	gh                 GitHubClient
+	dispatcher         WorkflowDispatcher
+	workerLister       WorkerLister
+	refreshDispatcher  BaselineRefreshDispatcher
+	baselineName       string
+	baselineHashRepo   string
+	baselineHashRef    string
+	baselineHashPath   string
+	maxRefreshFailures int
+	waiter             WorkflowWaiter
+	locker             PollLocker
+	asyncWait          bool
+	controlDigests     [][sha256.Size]byte
+	nowFn              func() time.Time
+	log                *slog.Logger
 
 	mu   sync.Mutex
 	seen map[dedupKey]time.Time
+
+	baselineMu           sync.Mutex
+	baselineHashETag     string
+	baselineTargetOSHash string
+	refreshInFlight      map[refreshFlightKey]time.Time
+	refreshBreakers      map[string]hashBreakerState
 }
 
 // NewPoller validates cfg and returns a ready Poller.
@@ -161,6 +202,49 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 	}
 	if cfg.Dispatcher == nil {
 		return nil, fmt.Errorf("%w: hatchet dispatcher is required", ErrInvalidConfig)
+	}
+
+	baselineName := strings.TrimSpace(cfg.BaselineName)
+	if baselineName == "" {
+		baselineName = DefaultBaselineName
+	}
+	if BaselineLabelKey(baselineName) == "" {
+		return nil, fmt.Errorf("%w: invalid baseline_name %q", ErrInvalidConfig, baselineName)
+	}
+
+	baselineHashRepo := strings.TrimSpace(cfg.BaselineHashRepo)
+	baselineHashRef := strings.TrimSpace(cfg.BaselineHashRef)
+	baselineHashPath := strings.TrimSpace(cfg.BaselineHashPath)
+	if baselineHashRepo != "" || baselineHashPath != "" {
+		if baselineHashRepo == "" || baselineHashPath == "" {
+			return nil, fmt.Errorf("%w: baseline_hash_repo and baseline_hash_path must be configured together", ErrInvalidConfig)
+		}
+		o, r, err := SplitGitHubRepo(baselineHashRepo)
+		if err != nil {
+			return nil, fmt.Errorf("%w: baseline_hash_repo: %v", ErrInvalidConfig, err)
+		}
+		baselineHashRepo = o + "/" + r
+		if _, ok := cleanRepoRelPath(baselineHashPath); !ok {
+			return nil, fmt.Errorf("%w: invalid baseline_hash_path %q", ErrInvalidConfig, baselineHashPath)
+		}
+	}
+
+	maxRefreshFailures := cfg.MaxRefreshFailures
+	if maxRefreshFailures <= 0 {
+		maxRefreshFailures = DefaultMaxRefreshFailures
+	}
+
+	workerLister := cfg.WorkerLister
+	if workerLister == nil {
+		if wl, ok := cfg.Dispatcher.(WorkerLister); ok {
+			workerLister = wl
+		}
+	}
+	refreshDisp := cfg.RefreshDispatcher
+	if refreshDisp == nil {
+		if rd, ok := cfg.Dispatcher.(BaselineRefreshDispatcher); ok {
+			refreshDisp = rd
+		}
 	}
 
 	repos := make(map[string]RepoConfig, len(cfg.Repositories))
@@ -182,12 +266,13 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 			return nil, fmt.Errorf("%w: repositories[%d]: invalid pack %q", ErrInvalidConfig, i, rc.Pack)
 		}
 		if strings.TrimSpace(rc.Baseline) == "" {
-			rc.Baseline = DefaultBaselineName
+			rc.Baseline = baselineName
 		}
 		if BaselineLabelKey(rc.Baseline) == "" {
 			return nil, fmt.Errorf("%w: repositories[%d]: invalid baseline %q", ErrInvalidConfig, i, rc.Baseline)
 		}
 		rc.BaselineCompatHash = strings.TrimSpace(rc.BaselineCompatHash)
+		rc.BoundaryPaths = slices.Clone(rc.BoundaryPaths)
 		repos[key] = rc
 		order = append(order, key)
 	}
@@ -232,21 +317,30 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 	}
 
 	return &Poller{
-		deployEnv:        deployEnv,
-		repos:            repos,
-		repoOrder:        order,
-		pollInterval:     pollInterval,
-		rehearsalTimeout: rehearsalTimeout,
-		progressInterval: progressInterval,
-		gh:               cfg.GitHub,
-		dispatcher:       cfg.Dispatcher,
-		waiter:           cfg.Waiter,
-		locker:           cfg.Locker,
-		asyncWait:        cfg.AsyncWait,
-		controlDigests:   digests,
-		nowFn:            nowFn,
-		log:              log,
-		seen:             map[dedupKey]time.Time{},
+		deployEnv:          deployEnv,
+		repos:              repos,
+		repoOrder:          order,
+		pollInterval:       pollInterval,
+		rehearsalTimeout:   rehearsalTimeout,
+		progressInterval:   progressInterval,
+		gh:                 cfg.GitHub,
+		dispatcher:         cfg.Dispatcher,
+		workerLister:       workerLister,
+		refreshDispatcher:  refreshDisp,
+		baselineName:       baselineName,
+		baselineHashRepo:   baselineHashRepo,
+		baselineHashRef:    baselineHashRef,
+		baselineHashPath:   baselineHashPath,
+		maxRefreshFailures: maxRefreshFailures,
+		waiter:             cfg.Waiter,
+		locker:             cfg.Locker,
+		asyncWait:          cfg.AsyncWait,
+		controlDigests:     digests,
+		nowFn:              nowFn,
+		log:                log,
+		seen:               map[dedupKey]time.Time{},
+		refreshInFlight:    map[refreshFlightKey]time.Time{},
+		refreshBreakers:    map[string]hashBreakerState{},
 	}, nil
 }
 
@@ -328,6 +422,16 @@ func (p *Poller) PollOnce(ctx context.Context) PollReport {
 			defer release()
 		}
 	}
+	var coord BaselineCoordStatus
+	if p.baselineCoordEnabled() {
+		var coordErr error
+		coord, coordErr = p.coordinateBaselines(ctx)
+		if coordErr != nil {
+			p.log.Warn("baseline freshness coordination failed",
+				slog.String("error", coordErr.Error()))
+			report.Errors = append(report.Errors, fmt.Sprintf("baseline coordination: %v", coordErr))
+		}
+	}
 	for _, repoKey := range p.repoOrder {
 		rc := p.repos[repoKey]
 		prs, err := p.gh.ListOpenPullRequests(ctx, rc.Repository)
@@ -351,13 +455,13 @@ func (p *Poller) PollOnce(ctx context.Context) PollReport {
 				continue
 			}
 			pr.HeadSHA = sha
-			approved := pr.HasLabel(ApprovalLabel)
+			approved := hasAnyApprovalLabel(pr)
 			active[dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: sha, Approved: false}] = struct{}{}
 			if approved {
 				active[dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: sha, Approved: true}] = struct{}{}
 			}
 
-			res, err := p.processPR(ctx, rc, pr, "poller", false)
+			res, err := p.processPRWithCoord(ctx, rc, pr, "poller", false, coord)
 			if err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("%s#%d@%s: %v", rc.Repository, pr.Number, shortSHA(sha), err))
 			}
@@ -395,7 +499,19 @@ func (p *Poller) Trigger(ctx context.Context, req TriggerRequest) (PRResult, err
 		BaseRef: strings.TrimSpace(req.BaseRef),
 		HeadRef: strings.TrimSpace(req.HeadRef),
 	}
-	return p.processPR(ctx, rc, pr, "api", req.Force)
+	var coord BaselineCoordStatus
+	if p.baselineCoordEnabled() {
+		if req.Force {
+			p.ResetRefreshCircuitBreaker("")
+		}
+		var coordErr error
+		coord, coordErr = p.coordinateBaselines(ctx)
+		if coordErr != nil {
+			p.log.Warn("baseline freshness coordination failed during API trigger",
+				slog.String("error", coordErr.Error()))
+		}
+	}
+	return p.processPRWithCoord(ctx, rc, pr, "api", req.Force, coord)
 }
 
 func (p *Poller) claim(key dedupKey, force bool) bool {
@@ -429,8 +545,8 @@ func (p *Poller) pruneClosedRepoKeys(repo string, active map[dedupKey]struct{}) 
 	}
 }
 
-func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, requestedBy string, force bool) (PRResult, error) {
-	approved := pr.HasLabel(ApprovalLabel)
+func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullRequest, requestedBy string, force bool, coord BaselineCoordStatus) (PRResult, error) {
+	approved := hasAnyApprovalLabel(pr)
 	key := dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: pr.HeadSHA, Approved: approved}
 	res := PRResult{
 		Repository: rc.Repository,
@@ -442,6 +558,7 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 		return res, nil
 	}
 
+	var existingWarmingCR *CheckRun
 	if !force {
 		if lister, ok := p.gh.(CheckRunLister); ok {
 			existing, listErr := lister.ListCheckRuns(ctx, rc.Repository, pr.HeadSHA, CheckRunName)
@@ -451,10 +568,15 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 				p.unclaim(key)
 				return res, fmt.Errorf("cirehearsal: list existing check runs: %w", listErr)
 			}
-			if len(existing) > 0 && !shouldRedispatchOnApproval(existing, approved) {
-				res.Deduplicated = true
-				res.CheckRun = latestCheckRun(existing)
-				return res, nil
+			if len(existing) > 0 {
+				if warmCR, isWarming := findWarmingQueuedCheckRun(existing); isWarming && coord.Enabled {
+					// A previous sweep parked this PR in queued state while ci-base warmed.
+					existingWarmingCR = &warmCR
+				} else if !shouldRedispatchOnApproval(existing, approved) {
+					res.Deduplicated = true
+					res.CheckRun = latestCheckRun(existing)
+					return res, nil
+				}
 			}
 		}
 	}
@@ -478,11 +600,17 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 		return res, fmt.Errorf("cirehearsal: fetch changed files: %w", err)
 	}
 
-	cls := ClassifyChangedFiles(files)
+	cls := ClassifyChangedFilesWithBoundary(files, rc.BoundaryPaths)
 	res.Classification = cls
 
 	if !cls.NeedsRehearsal {
 		now := p.nowFn().UTC()
+		title := "warm-vm skipped (docs/specs only)"
+		text := formatDocsOnlyText(cls.DocsOnlyFiles)
+		if cls.Reason == "outside_boundary_paths" {
+			title = SkippedOutsideBoundaryTitle
+			text = formatOutsideBoundaryText(cls.RuntimeFiles, rc.BoundaryPaths)
+		}
 		cr, crErr := p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
 			Name:        CheckRunName,
 			HeadSHA:     pr.HeadSHA,
@@ -491,23 +619,95 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 			StartedAt:   &now,
 			CompletedAt: &now,
 			Output: &CheckRunOutput{
-				Title:   "warm-vm skipped (docs/specs only)",
+				Title:   title,
 				Summary: cls.Summary,
-				Text:    formatDocsOnlyText(cls.DocsOnlyFiles),
+				Text:    text,
 			},
 		})
 		if crErr != nil {
-			return res, fmt.Errorf("cirehearsal: create docs-only check run: %w", crErr)
+			return res, fmt.Errorf("cirehearsal: create skipped check run: %w", crErr)
 		}
-		res.SkippedDocsOnly = true
+		if cls.Reason == "outside_boundary_paths" {
+			res.SkippedOutsideBoundary = true
+		} else {
+			res.SkippedDocsOnly = true
+		}
 		res.CheckRun = cr
-		p.log.Info("docs-only PR completed warm-vm check without worker dispatch",
+		p.log.Info("skipped warm-vm check without worker dispatch",
 			slog.String("repo", rc.Repository),
 			slog.Int("pr_number", pr.Number),
 			slog.String("head_sha", pr.HeadSHA),
+			slog.String("reason", cls.Reason),
 			slog.Int64("check_run_id", cr.ID),
 		)
 		return res, nil
+	}
+
+	// Baseline freshness gate when OS-hash coordination is configured:
+	// - Circuit breaker tripped -> fail closed on PR Check Run until hash advances or operator retries.
+	// - Zero online workers match target_os_layer_hash + fresh -> hold dispatch and report "Warming ci-base..." on queued Check Run.
+	if coord.Enabled && coord.TargetOSHash != "" {
+		if coord.CircuitTripped {
+			now := p.nowFn().UTC()
+			failReq := CheckRunRequest{
+				Name:        CheckRunName,
+				HeadSHA:     pr.HeadSHA,
+				Status:      CheckStatusCompleted,
+				Conclusion:  ConclusionFailure,
+				CompletedAt: &now,
+				Output: &CheckRunOutput{
+					Title:   fmt.Sprintf("warm-vm blocked: %s refresh failed", rc.Baseline),
+					Summary: fmt.Sprintf("Baseline %q failed consecutive refreshes for target_os_layer_hash `%s`; failing closed.", rc.Baseline, coord.TargetOSHash),
+					Text:    fmt.Sprintf("Refresh circuit breaker tripped after %d consecutive failures for `%s`.\n\nLast error: `%s`", p.maxRefreshFailures, coord.TargetOSHash, coord.CircuitError),
+				},
+			}
+			var failCR CheckRun
+			var failErr error
+			if existingWarmingCR != nil {
+				failCR, failErr = p.gh.UpdateCheckRun(ctx, rc.Repository, existingWarmingCR.ID, failReq)
+			} else {
+				failCR, failErr = p.gh.CreateCheckRun(ctx, rc.Repository, failReq)
+			}
+			if failErr == nil {
+				res.CheckRun = failCR
+			}
+			return res, fmt.Errorf("cirehearsal: baseline refresh circuit breaker tripped for %s: %s", coord.TargetOSHash, coord.CircuitError)
+		}
+
+		if !coord.HasFreshWorker {
+			// Hold PR ci-rehearsal dispatch until >=1 online worker advertises
+			// baseline_<slug>_os == target_os_layer_hash && state == "fresh".
+			p.unclaim(key)
+			startedAt := p.nowFn().UTC()
+			warmTitle := fmt.Sprintf("Warming %s to %s...", rc.Baseline, shortSHA(coord.TargetOSHash))
+			warmSummary := fmt.Sprintf("Waiting for an online nested worker with fresh `%s` at `os_layer_hash=%s` before dispatching `ci-rehearsal`.", rc.Baseline, coord.TargetOSHash)
+			warmText := fmt.Sprintf("- **Baseline:** `%s`\n- **Target OS hash:** `%s`\n- **Online nested workers:** `%d`\n\n%s",
+				rc.Baseline, coord.TargetOSHash, coord.OnlineWorkerCount, warmingBaselineMarker(coord.TargetOSHash))
+			warmReq := CheckRunRequest{
+				Name:      CheckRunName,
+				HeadSHA:   pr.HeadSHA,
+				Status:    CheckStatusQueued,
+				StartedAt: &startedAt,
+				Output: &CheckRunOutput{
+					Title:   warmTitle,
+					Summary: warmSummary,
+					Text:    warmText,
+				},
+			}
+			var warmCR CheckRun
+			var warmErr error
+			if existingWarmingCR != nil {
+				warmCR, warmErr = p.gh.UpdateCheckRun(ctx, rc.Repository, existingWarmingCR.ID, warmReq)
+			} else {
+				warmCR, warmErr = p.gh.CreateCheckRun(ctx, rc.Repository, warmReq)
+			}
+			if warmErr != nil {
+				return res, fmt.Errorf("cirehearsal: update warming check run: %w", warmErr)
+			}
+			res.WaitingForBaseline = true
+			res.CheckRun = warmCR
+			return res, nil
+		}
 	}
 
 	desired, err := BuildDesiredWorkerLabels(p.deployEnv, rc.Pack, rc.Baseline, rc.BaselineCompatHash)
@@ -517,17 +717,30 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 
 	startedAt := p.nowFn().UTC()
 	queuedText := appendApprovalMarker(formatQueuedText(cls.RuntimeFiles, desired), approved)
-	queuedCR, err := p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
-		Name:      CheckRunName,
-		HeadSHA:   pr.HeadSHA,
-		Status:    CheckStatusQueued,
-		StartedAt: &startedAt,
-		Output: &CheckRunOutput{
-			Title:   "warm-vm rehearsal queued",
-			Summary: cls.Summary,
-			Text:    queuedText,
-		},
-	})
+	var queuedCR CheckRun
+	if existingWarmingCR != nil {
+		queuedCR, err = p.gh.UpdateCheckRun(ctx, rc.Repository, existingWarmingCR.ID, CheckRunRequest{
+			Name:   CheckRunName,
+			Status: CheckStatusQueued,
+			Output: &CheckRunOutput{
+				Title:   "warm-vm rehearsal queued",
+				Summary: cls.Summary,
+				Text:    queuedText,
+			},
+		})
+	} else {
+		queuedCR, err = p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
+			Name:      CheckRunName,
+			HeadSHA:   pr.HeadSHA,
+			Status:    CheckStatusQueued,
+			StartedAt: &startedAt,
+			Output: &CheckRunOutput{
+				Title:   "warm-vm rehearsal queued",
+				Summary: cls.Summary,
+				Text:    queuedText,
+			},
+		})
+	}
 	if err != nil {
 		return res, fmt.Errorf("cirehearsal: create queued check run: %w", err)
 	}
@@ -557,6 +770,7 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 		Pack:                rc.Pack,
 		Baseline:            rc.Baseline,
 		BaselineCompatHash:  rc.BaselineCompatHash,
+		TargetOSLayerHash:   coord.TargetOSHash,
 		ChangedFiles:        changedNames,
 		WorkstreamID:        workstreamID,
 		DesiredWorkerLabels: desired,
@@ -794,7 +1008,7 @@ func (p *Poller) handleRehearse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := http.StatusAccepted
-	if res.SkippedDocsOnly || res.Deduplicated || res.Outcome != nil {
+	if res.SkippedDocsOnly || res.SkippedOutsideBoundary || res.Deduplicated || res.Outcome != nil {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, res)
@@ -826,6 +1040,33 @@ func shortSHA(sha string) string {
 		return sha
 	}
 	return sha[:12]
+}
+
+func formatOutsideBoundaryText(files, boundaryPaths []string) string {
+	var b strings.Builder
+	b.WriteString("No configured deployment/integration boundary paths changed; covered by `Portable E2E (kind)` with zero nested-VM jobs queued.\n\n")
+	if len(files) > 0 {
+		b.WriteString("### Changed Files (Outside BoundaryPaths)\n")
+		limit := min(len(files), maxSummaryListFiles)
+		for _, f := range files[:limit] {
+			b.WriteString("- `")
+			b.WriteString(f)
+			b.WriteString("`\n")
+		}
+		if len(files) > limit {
+			fmt.Fprintf(&b, "- ... and %d more file(s)\n", len(files)-limit)
+		}
+		b.WriteString("\n")
+	}
+	if len(boundaryPaths) > 0 {
+		b.WriteString("### Configured BoundaryPaths\n")
+		for _, p := range boundaryPaths {
+			b.WriteString("- `")
+			b.WriteString(p)
+			b.WriteString("`\n")
+		}
+	}
+	return b.String()
 }
 
 func formatDocsOnlyText(files []string) string {
@@ -917,10 +1158,14 @@ func latestCheckRun(runs []CheckRun) CheckRun {
 	return best
 }
 
-// shouldRedispatchOnApproval returns true when a PR carries ApprovalLabel,
-// no warm-vm Check Run is currently active, the latest Check Run failed, and
-// none of the existing Check Runs on this head SHA already ran after
-// ApprovalLabel was applied.
+func hasAnyApprovalLabel(pr PullRequest) bool {
+	return pr.HasLabel(ApprovalLabel) || pr.HasLabel(ArchApprovalLabel)
+}
+
+// shouldRedispatchOnApproval returns true when a PR carries ApprovalLabel or
+// ArchApprovalLabel, no warm-vm Check Run is currently active, the latest
+// Check Run failed, and none of the existing Check Runs on this head SHA
+// already ran after approval was applied.
 func shouldRedispatchOnApproval(existing []CheckRun, approved bool) bool {
 	if !approved || len(existing) == 0 {
 		return false
@@ -929,7 +1174,7 @@ func shouldRedispatchOnApproval(existing []CheckRun, approved bool) bool {
 		if r.Status == CheckStatusQueued || r.Status == CheckStatusInProgress {
 			return false
 		}
-		if r.Output != nil && strings.Contains(r.Output.Text, ApprovalLabelMarker) {
+		if r.Output != nil && (strings.Contains(r.Output.Text, ApprovalLabelMarker) || strings.Contains(r.Output.Text, ArchApprovalLabelMarker)) {
 			return false
 		}
 	}
