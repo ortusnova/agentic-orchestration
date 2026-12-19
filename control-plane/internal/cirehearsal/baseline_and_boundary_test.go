@@ -363,6 +363,31 @@ func TestBaselineCoordinationCompatCohortFanOutGatingAndCircuitBreaker(t *testin
 	if !strings.Contains(rep3.Results[0].CheckRun.Output.Text, "bad kernel") {
 		t.Fatalf("expected refresh error in Check Run output: %+v", rep3.Results[0].CheckRun.Output)
 	}
+
+	// Recovery test: once an online worker advertises poisonedOSHash as fresh
+	// (e.g., via another HA replica or manual recovery), the stale in-memory
+	// circuit breaker must auto-clear and unblock new PRs.
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 57, HeadSHA: "cccccccccccccccccccccccccccccccccccccccc"},
+	}
+	ghSrv.filesByPR["acme/infra#57"] = []ChangedFile{{Filename: "lib/k8s/verify.sh"}}
+	disp.workers = []WorkerInfo{
+		mkWorker("nixos-big", poisonedOSHash, "compat-nixos", "fresh", 64),
+		mkWorker("nixos-peer", newOSHash, "compat-nixos", "fresh", 32),
+	}
+	beforeRehearsals := len(disp.rehearsals)
+	beforePulls := len(disp.refreshes)
+
+	rep4 := poller.PollOnce(t.Context())
+	if len(rep4.Errors) != 0 {
+		t.Fatalf("sweep 4 errors after worker recovered fresh = %v", rep4.Errors)
+	}
+	if len(disp.rehearsals) != beforeRehearsals+1 || disp.rehearsals[beforeRehearsals].TargetOSLayerHash != poisonedOSHash {
+		t.Fatalf("expected recovered worker to clear stale circuit breaker and dispatch rehearsal, got rehearsals=%+v", disp.rehearsals)
+	}
+	if len(disp.refreshes) != beforePulls+1 || disp.refreshes[beforePulls].WorkerID != "nixos-peer" || disp.refreshes[beforePulls].Mode != RefreshModePull {
+		t.Fatalf("expected cleared breaker to resume S3-pull fan-out to stale peer, got refreshes=%+v", disp.refreshes)
+	}
 }
 
 func TestBoundaryPathsScopingCompletesSuccessNonDeadlockingAndGatesBoundaries(t *testing.T) {
@@ -453,5 +478,85 @@ func TestBoundaryPathsScopingCompletesSuccessNonDeadlockingAndGatesBoundaries(t 
 	clsEmpty := ClassifyChangedFilesWithBoundary([]ChangedFile{{Filename: "control-plane/internal/api/http/stories.go"}}, nil)
 	if !clsEmpty.NeedsRehearsal {
 		t.Fatalf("empty BoundaryPaths must fail closed: %+v", clsEmpty)
+	}
+}
+
+func TestPollerAdoptsOrphanedInProgressCheckRunAfterRestart(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	defer ghSrv.server.Close()
+
+	sha := "dddddddddddddddddddddddddddddddddddddddd"
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 499, Title: "Wakeup retry", HeadSHA: sha, HeadRef: "fix/wakeup", BaseRef: "master"},
+	}
+	ghSrv.filesByPR["acme/infra#499"] = []ChangedFile{{Filename: "scripts/vmhost/guest-cluster-wakeup.sh"}}
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a Check Run left in_progress with ExternalID when an earlier
+	// ao-control pod terminated mid-rehearsal while Hatchet finished on the worker.
+	orphanCR, err := ghClient.CreateCheckRun(t.Context(), "acme/infra", CheckRunRequest{
+		Name:       CheckRunName,
+		HeadSHA:    sha,
+		Status:     CheckStatusInProgress,
+		ExternalID: "bee2b33d-8930-4158-a5bd-502519990ee5",
+		DetailsURL: "https://hatchet.example.test/runs/bee2b33d-8930-4158-a5bd-502519990ee5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var waited []string
+	disp := &fakeDispatcher{
+		waitFn: func(_ context.Context, runID string) (RehearsalOutcome, error) {
+			waited = append(waited, runID)
+			return RehearsalOutcome{
+				Conclusion:   ConclusionSuccess,
+				Summary:      "warm-vm passed on worker-nested-01",
+				DetailsText:  "6689 passed",
+				WorkerID:     "worker-nested-01",
+				BaselineHash: "415d28283cf769e6",
+			}, nil
+		},
+	}
+
+	restartedPoller, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Waiter:       disp,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep := restartedPoller.PollOnce(t.Context())
+	if len(rep.Errors) != 0 {
+		t.Fatalf("PollOnce errors = %v", rep.Errors)
+	}
+	if len(disp.requests) != 0 {
+		t.Fatalf("adopting orphaned check run must not dispatch a duplicate workflow, got %d dispatches", len(disp.requests))
+	}
+	if len(ghSrv.createCalls) != 1 {
+		t.Fatalf("adopting orphaned check run must not create a duplicate check run, got %d creates", len(ghSrv.createCalls))
+	}
+	if len(waited) != 1 || waited[0] != "bee2b33d-8930-4158-a5bd-502519990ee5" {
+		t.Fatalf("waited workflow IDs = %v, want orphaned ExternalID", waited)
+	}
+	if len(rep.Results) != 1 || rep.Results[0].CheckRun.ID != orphanCR.ID || rep.Results[0].CheckRun.Status != CheckStatusCompleted || rep.Results[0].CheckRun.Conclusion != ConclusionSuccess {
+		t.Fatalf("expected orphaned check run %d completed/success, got %+v", orphanCR.ID, rep.Results)
 	}
 }
