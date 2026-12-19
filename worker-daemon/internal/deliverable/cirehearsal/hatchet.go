@@ -55,7 +55,7 @@ func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.Creat
 	maxRuns := int32(1)
 	cancelNewest := v1.ConcurrencyLimitStrategy_CANCEL_NEWEST
 	concKey := fmt.Sprintf("'%s:' + input.repository + ':' + input.head_sha", env)
-	scheduleTimeout := "15m"
+	scheduleTimeout := DefaultScheduleTimeout
 	backoffFactor := DefaultBackoffFactor
 	backoffMaxSeconds := DefaultBackoffMaxSeconds
 

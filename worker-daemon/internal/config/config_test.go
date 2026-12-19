@@ -607,6 +607,42 @@ func TestK8sSandboxRuntimeClassConfig(t *testing.T) {
 	}
 }
 
+func TestHatchetBaselineAndOrphanGCConfig(t *testing.T) {
+	doc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token","baseline_name":"ci-base","baseline_compat_hash":"aabbccddeeff0011","baseline_refresh_command":["/opt/bin/refresh.sh","--non-interactive"],"orphan_gc_command":["/opt/bin/gc.sh","--ttl","60"],"orphan_gc_interval":"5m"}}`
+	cfg, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse baseline/GC config: %v", err)
+	}
+	if cfg.Hatchet.EffectiveBaselineName() != "ci-base" || cfg.Hatchet.BaselineCompatHash != "aabbccddeeff0011" {
+		t.Fatalf("unexpected baseline fields: %+v", cfg.Hatchet)
+	}
+	if len(cfg.Hatchet.BaselineRefreshCommand) != 2 || len(cfg.Hatchet.OrphanGCCommand) != 3 {
+		t.Fatalf("unexpected commands: refresh=%v gc=%v", cfg.Hatchet.BaselineRefreshCommand, cfg.Hatchet.OrphanGCCommand)
+	}
+	if cfg.Hatchet.OrphanGCInterval.Seconds != 300 {
+		t.Fatalf("OrphanGCInterval = %v, want 300s", cfg.Hatchet.OrphanGCInterval.Seconds)
+	}
+
+	// Default baseline_name is "ci-base".
+	defDoc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token"}}`
+	defCfg, err := Parse([]byte(defDoc))
+	if err != nil || defCfg.Hatchet.EffectiveBaselineName() != DefaultBaselineName {
+		t.Fatalf("default baseline name = %q err=%v", defCfg.Hatchet.EffectiveBaselineName(), err)
+	}
+
+	// Relative refresh or GC command paths must fail closed.
+	for _, badField := range []string{
+		`"baseline_refresh_command":["relative/refresh.sh"]`,
+		`"orphan_gc_command":["relative/gc.sh"]`,
+		`"baseline_name":"../bad"`,
+	} {
+		badDoc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token",` + badField + `}}`
+		if _, err := Parse([]byte(badDoc)); err == nil {
+			t.Fatalf("expected error for %s", badField)
+		}
+	}
+}
+
 func TestHatchetForgeURLConfig(t *testing.T) {
 	doc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token","forge_api_url":"http://fake-git:8091/","forge_git_url":"http://fake-git:8091/","forge_token_file":"/run/worker/forge-token"}}`
 	cfg, err := Parse([]byte(doc))

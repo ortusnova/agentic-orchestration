@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"slices"
 	"strings"
 
@@ -153,8 +154,15 @@ func PackLabelKey(image string) string {
 	return "pack_" + slug
 }
 
+// Warm baseline lifecycle states advertised via baseline_<slug>_state.
+const (
+	BaselineStateFresh   = "fresh"
+	BaselineStateWarming = "warming"
+	BaselineStateMissing = "missing"
+)
+
 // BaselineLabelKey returns the normalized Hatchet scalar worker label key for a
-// cached fast-vm-sandboxes warm baseline (e.g. "ci-master" -> "baseline_ci_master").
+// cached fast-vm-sandboxes warm baseline (e.g. "ci-base" -> "baseline_ci_base").
 // Returns "" when name normalizes to an empty slug.
 func BaselineLabelKey(name string) string {
 	slug := NormalizeLabelSlug(name)
@@ -162,6 +170,37 @@ func BaselineLabelKey(name string) string {
 		return ""
 	}
 	return "baseline_" + slug
+}
+
+// BaselineOSLabelKey returns the normalized Hatchet label key carrying a warm
+// baseline's 16-hex os_layer_hash (e.g. "ci-base" -> "baseline_ci_base_os").
+func BaselineOSLabelKey(name string) string {
+	base := BaselineLabelKey(name)
+	if base == "" {
+		return ""
+	}
+	return base + "_os"
+}
+
+// BaselineCompatLabelKey returns the normalized Hatchet label key carrying a
+// host's storage_compat_hash cohort (e.g. "ci-base" -> "baseline_ci_base_compat").
+func BaselineCompatLabelKey(name string) string {
+	base := BaselineLabelKey(name)
+	if base == "" {
+		return ""
+	}
+	return base + "_compat"
+}
+
+// BaselineStateLabelKey returns the normalized Hatchet label key carrying a
+// warm baseline's live lifecycle state ("fresh"|"warming"|"missing"), e.g.
+// "ci-base" -> "baseline_ci_base_state".
+func BaselineStateLabelKey(name string) string {
+	base := BaselineLabelKey(name)
+	if base == "" {
+		return ""
+	}
+	return base + "_state"
 }
 
 // WorkerLabels captures the structured capability, live pressure and
@@ -191,6 +230,19 @@ type WorkerLabels struct {
 	// storage_compat_hash (or "present" when empty), rendered as
 	// baseline_<slug>="<hash>". Refreshed on every heartbeat.
 	Baselines map[string]string `json:"baselines,omitempty"`
+	// BaselineName names the canonical warm baseline tracked by this nested
+	// worker (e.g. "ci-base") so baseline_<slug>_{os,compat,state} are always
+	// advertised even when the baseline is missing on disk.
+	BaselineName string `json:"baseline_name,omitempty"`
+	// BaselineOSHashes maps each discovered baseline name to its 16-hex
+	// os_layer_hash (rendered as baseline_<slug>_os).
+	BaselineOSHashes map[string]string `json:"baseline_os_hashes,omitempty"`
+	// BaselineStates maps each tracked baseline name to its live lifecycle
+	// state ("fresh", "warming", or "missing"), rendered as baseline_<slug>_state.
+	BaselineStates map[string]string `json:"baseline_states,omitempty"`
+	// BaselineCompatFallback carries this host's storage_compat_hash cohort
+	// when the canonical baseline is missing on disk.
+	BaselineCompatFallback string `json:"baseline_compat_fallback,omitempty"`
 
 	// Headroom: what the host can give a step now. CPU and DiskGiB can
 	// fall to zero on a host that reserves its CPUs.
@@ -300,25 +352,47 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 	}
 	var packs []string
 	var baselines map[string]string
+	var baselineName string
+	var baselineOS map[string]string
+	var baselineStates map[string]string
+	var compatFallback string
 	if backend != BackendK8sSandbox {
 		packs = mergePackNames(cfg.Smolvm.Packs, snap.Packs)
 		baselines = baselinesFromSnapshot(snap.Baselines)
+		baselineOS = baselineOSFromSnapshot(snap.Baselines)
+		if cfg.Hatchet != nil {
+			compatFallback = strings.TrimSpace(cfg.Hatchet.BaselineCompatHash)
+		}
+		if nested || len(baselines) > 0 || (cfg.Hatchet != nil && strings.TrimSpace(cfg.Hatchet.BaselineName) != "") {
+			baselineName = cfg.Hatchet.EffectiveBaselineName()
+			if compatFallback == "" {
+				compatFallback = firstBaselineCompat(snap.Baselines)
+			}
+			if compatFallback == "" && nested && backend == BackendSmolvm {
+				compatFallback = fmt.Sprintf("uid-%d-gid-%d", os.Getuid(), os.Getgid())
+			}
+			baselineStates = computeBaselineStates(baselineName, nested, baselines)
+		}
 	}
 	return WorkerLabels{
-		DeployEnv:  cfg.DeployEnv,
-		WorkerID:   cfg.WorkerID,
-		OS:         snap.OS,
-		Arch:       snap.Arch,
-		Nested:     nested,
-		GPU:        gpu,
-		GPUVRAMGiB: vramGiB,
-		GPUArch:    gpuArch,
-		Backend:    backend,
-		KVM:        kvm,
-		Packs:      packs,
-		Baselines:  baselines,
-		Sticky:     sticky,
-		Extra:      extra,
+		DeployEnv:              cfg.DeployEnv,
+		WorkerID:               cfg.WorkerID,
+		OS:                     snap.OS,
+		Arch:                   snap.Arch,
+		Nested:                 nested,
+		GPU:                    gpu,
+		GPUVRAMGiB:             vramGiB,
+		GPUArch:                gpuArch,
+		Backend:                backend,
+		KVM:                    kvm,
+		Packs:                  packs,
+		Baselines:              baselines,
+		BaselineName:           baselineName,
+		BaselineOSHashes:       baselineOS,
+		BaselineStates:         baselineStates,
+		BaselineCompatFallback: compatFallback,
+		Sticky:                 sticky,
+		Extra:                  extra,
 	}
 }
 
@@ -364,6 +438,81 @@ func baselinesFromSnapshot(discovered []hostinfo.WarmBaseline) map[string]string
 		return nil
 	}
 	return out
+}
+
+func baselineOSFromSnapshot(discovered []hostinfo.WarmBaseline) map[string]string {
+	if len(discovered) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(discovered))
+	for _, b := range discovered {
+		name := strings.TrimSpace(b.Name)
+		osHash := strings.TrimSpace(b.OSLayerHash)
+		if name == "" || osHash == "" || BaselineLabelKey(name) == "" {
+			continue
+		}
+		out[name] = osHash
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func firstBaselineCompat(discovered []hostinfo.WarmBaseline) string {
+	for _, b := range discovered {
+		if h := strings.TrimSpace(b.StorageCompatHash); h != "" && h != hostinfo.BaselinePresentValue {
+			return h
+		}
+	}
+	return ""
+}
+
+func computeBaselineStates(canonicalName string, nested bool, baselines map[string]string) map[string]string {
+	out := make(map[string]string, len(baselines)+1)
+	for name, val := range baselines {
+		if strings.TrimSpace(val) != "" {
+			out[name] = BaselineStateFresh
+		}
+	}
+	if canonicalName != "" && nested {
+		if _, ok := out[canonicalName]; !ok {
+			out[canonicalName] = BaselineStateMissing
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// BaselineOSHash returns the advertised 16-hex os_layer_hash for baseline name
+// (empty when absent).
+func (l WorkerLabels) BaselineOSHash(name string) string {
+	return strings.TrimSpace(l.BaselineOSHashes[strings.TrimSpace(name)])
+}
+
+// BaselineCompatHash returns the advertised storage_compat_hash cohort for
+// baseline name, falling back to BaselineCompatFallback when the baseline is
+// missing on disk.
+func (l WorkerLabels) BaselineCompatHash(name string) string {
+	if v := strings.TrimSpace(l.Baselines[strings.TrimSpace(name)]); v != "" {
+		return v
+	}
+	return strings.TrimSpace(l.BaselineCompatFallback)
+}
+
+// BaselineStateValue returns the live lifecycle state ("fresh", "warming", or
+// "missing") for baseline name.
+func (l WorkerLabels) BaselineStateValue(name string) string {
+	n := strings.TrimSpace(name)
+	if s := strings.TrimSpace(l.BaselineStates[n]); s != "" {
+		return s
+	}
+	if strings.TrimSpace(l.Baselines[n]) != "" {
+		return BaselineStateFresh
+	}
+	return BaselineStateMissing
 }
 
 func safeFloorInt(x float64) int {
@@ -432,11 +581,31 @@ func ApplyHeadroom(l WorkerLabels, cfg config.Config, snap hostinfo.Snapshot) Wo
 	if l.Backend == BackendK8sSandbox {
 		l.Packs = nil
 		l.Baselines = nil
+		l.BaselineName = ""
+		l.BaselineOSHashes = nil
+		l.BaselineStates = nil
+		l.BaselineCompatFallback = ""
 	} else {
 		if snap.Packs != nil || len(cfg.Smolvm.Packs) > 0 {
 			l.Packs = mergePackNames(cfg.Smolvm.Packs, snap.Packs)
 		}
 		l.Baselines = baselinesFromSnapshot(snap.Baselines)
+		l.BaselineOSHashes = baselineOSFromSnapshot(snap.Baselines)
+		if l.BaselineCompatFallback == "" {
+			if cfg.Hatchet != nil && strings.TrimSpace(cfg.Hatchet.BaselineCompatHash) != "" {
+				l.BaselineCompatFallback = strings.TrimSpace(cfg.Hatchet.BaselineCompatHash)
+			} else {
+				l.BaselineCompatFallback = firstBaselineCompat(snap.Baselines)
+			}
+		}
+		if l.Nested || len(l.Baselines) > 0 || (cfg.Hatchet != nil && strings.TrimSpace(cfg.Hatchet.BaselineName) != "") {
+			if l.BaselineName == "" {
+				l.BaselineName = cfg.Hatchet.EffectiveBaselineName()
+			}
+			l.BaselineStates = computeBaselineStates(l.BaselineName, l.Nested, l.Baselines)
+		} else {
+			l.BaselineStates = nil
+		}
 	}
 	return l
 }
@@ -555,6 +724,36 @@ func (l WorkerLabels) Map() map[string]any {
 			m[key] = val
 		}
 	}
+	trackedBaselines := make(map[string]struct{}, len(l.Baselines)+len(l.BaselineStates)+1)
+	for name := range l.Baselines {
+		trackedBaselines[name] = struct{}{}
+	}
+	for name := range l.BaselineStates {
+		trackedBaselines[name] = struct{}{}
+	}
+	for name := range l.BaselineOSHashes {
+		trackedBaselines[name] = struct{}{}
+	}
+	if l.Nested && strings.TrimSpace(l.BaselineName) != "" {
+		trackedBaselines[strings.TrimSpace(l.BaselineName)] = struct{}{}
+	}
+	for _, name := range sortedKeys(trackedBaselines) {
+		if BaselineLabelKey(name) == "" {
+			continue
+		}
+		osHash := l.BaselineOSHash(name)
+		compat := l.BaselineCompatHash(name)
+		state := l.BaselineStateValue(name)
+		if osKey := BaselineOSLabelKey(name); osKey != "" {
+			m[osKey] = osHash
+		}
+		if compatKey := BaselineCompatLabelKey(name); compatKey != "" && compat != "" {
+			m[compatKey] = compat
+		}
+		if stateKey := BaselineStateLabelKey(name); stateKey != "" {
+			m[stateKey] = state
+		}
+	}
 	for k, v := range l.Extra {
 		if reservedLabelKey(k) {
 			continue
@@ -605,16 +804,17 @@ type StepRequirements struct {
 	WorkstreamID string `json:"workstream_id,omitempty"`
 
 	// Capability predicates.
-	Nested            bool              `json:"nested,omitempty"`
-	GPU               string            `json:"gpu,omitempty"`
-	GPUVRAMGiB        float64           `json:"gpu_vram_gib,omitempty"`
-	GPUArch           string            `json:"gpu_arch,omitempty"`
-	OS                string            `json:"os,omitempty"`
-	Arch              string            `json:"arch,omitempty"`
-	Backend           string            `json:"backend,omitempty"`
-	RequiredPacks     []string          `json:"required_packs,omitempty"`
-	RequiredBaselines []string          `json:"required_baselines,omitempty"`
-	RequiredLabels    map[string]string `json:"required_labels,omitempty"`
+	Nested                bool              `json:"nested,omitempty"`
+	GPU                   string            `json:"gpu,omitempty"`
+	GPUVRAMGiB            float64           `json:"gpu_vram_gib,omitempty"`
+	GPUArch               string            `json:"gpu_arch,omitempty"`
+	OS                    string            `json:"os,omitempty"`
+	Arch                  string            `json:"arch,omitempty"`
+	Backend               string            `json:"backend,omitempty"`
+	RequiredPacks         []string          `json:"required_packs,omitempty"`
+	RequiredBaselines     []string          `json:"required_baselines,omitempty"`
+	RequiredBaselineState string            `json:"required_baseline_state,omitempty"`
+	RequiredLabels        map[string]string `json:"required_labels,omitempty"`
 
 	// Resource axes: the least the step needs, Min*, and the most it may
 	// grow to, Max*, on each axis independently. Both are zero when the
@@ -1007,6 +1207,11 @@ func (r StepRequirements) DesiredWorkerLabels() map[string]*v1.DesiredWorkerLabe
 		} else if _, exists := out[key]; !exists {
 			reqStr(key, "", v1.WorkerLabelComparator_NOT_EQUAL)
 		}
+		if wantState := strings.TrimSpace(r.RequiredBaselineState); wantState != "" {
+			if stateKey := BaselineStateLabelKey(name); stateKey != "" {
+				reqStr(stateKey, wantState, v1.WorkerLabelComparator_EQUAL)
+			}
+		}
 	}
 	for _, k := range sortedKeys(r.RequiredLabels) {
 		if k == "" {
@@ -1205,6 +1410,29 @@ func capabilityRefusals(l WorkerLabels, req StepRequirements) []Refusal {
 		name, wantHash, ok := parseBaselineRequirement(spec)
 		if !ok {
 			continue
+		}
+		if wantState := strings.TrimSpace(req.RequiredBaselineState); wantState != "" {
+			haveState := l.BaselineStateValue(name)
+			if haveState != wantState {
+				if haveState == BaselineStateWarming {
+					out = append(out, Refusal{
+						Kind:   RefusalResource,
+						Code:   "baseline_state:" + name,
+						Axis:   "baseline",
+						Reason: fmt.Sprintf("warm baseline %q state is %q (need %q)", name, haveState, wantState),
+					})
+					continue
+				}
+				if _, present := l.baselineValue(name); present {
+					out = append(out, Refusal{
+						Kind:   RefusalResource,
+						Code:   "baseline_state:" + name,
+						Axis:   "baseline",
+						Reason: fmt.Sprintf("warm baseline %q state is %q (need %q)", name, haveState, wantState),
+					})
+					continue
+				}
+			}
 		}
 		haveHash, present := l.baselineValue(name)
 		if !present {

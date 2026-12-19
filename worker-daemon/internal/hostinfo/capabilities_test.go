@@ -214,3 +214,28 @@ func TestSamplerRefreshesPacksAndBaselinesWithoutRestart(t *testing.T) {
 		t.Fatalf("snap3.Baselines with DisableBaselines = %+v, want empty", snap3.Baselines)
 	}
 }
+
+func TestDiscoverBaselinesParsesOSLayerHashAndLegacyInputsHashFallback(t *testing.T) {
+	baseDir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		d := filepath.Join(baseDir, name)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "baseline.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("ci-base", `{"os_layer_hash":"0123456789abcdef","inputs_hash":"vm-0123456789abcdef","storage_compat_hash":"fedcba9876543210"}`)
+	write("ci-legacy", `{"inputs_hash":"vm-aabbccddeeff0011","storage_compat_hash":"1122334455667788"}`)
+
+	got := DiscoverBaselines(baseDir)
+	want := []WarmBaseline{
+		{Name: "ci-base", OSLayerHash: "0123456789abcdef", StorageCompatHash: "fedcba9876543210"},
+		{Name: "ci-legacy", OSLayerHash: "aabbccddeeff0011", StorageCompatHash: "1122334455667788"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("DiscoverBaselines = %+v, want %+v", got, want)
+	}
+}

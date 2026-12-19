@@ -60,14 +60,21 @@ type HatchetRuntime struct {
 	// CIRehearsal holds the optional warm-vm PR CI rehearsal runner
 	// (ci-rehearsal:run_rehearsal) registered on smolvm-capable workers.
 	CIRehearsal *cirehearsal.Runner
+	// BaselineRefresh holds the optional slot-bounded warm-baseline-refresh
+	// runner registered when hatchet.baseline_refresh_command is configured.
+	BaselineRefresh *cirehearsal.RefreshRunner
+	// OrphanGC holds the optional in-process 5-minute orphan sandbox GC loop
+	// started alongside Worker.Run when hatchet.orphan_gc_command is configured.
+	OrphanGC *OrphanGCLoop
 	// Worker is the Hatchet worker.
 	Worker *hatchet.Worker
 	// Steps are the actions the worker registers.
 	Steps []hatchet.Step
 
-	deployEnv string
-	backend   string
-	log       *slog.Logger
+	deployEnv    string
+	backend      string
+	baselineName string
+	log          *slog.Logger
 }
 
 // EngineeringOptions are the runtime's services; the caller sets what its
@@ -120,6 +127,11 @@ type HatchetWorkerOptions struct {
 	// CIRehearsal optionally overrides the ci-rehearsal:run_rehearsal Runner
 	// registered on this Hatchet worker.
 	CIRehearsal *cirehearsal.Runner
+	// BaselineRefresh optionally overrides the warm-baseline-refresh Runner
+	// registered on this Hatchet worker.
+	BaselineRefresh *cirehearsal.RefreshRunner
+	// OrphanGC optionally overrides the in-process orphan GC loop.
+	OrphanGC *OrphanGCLoop
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -227,6 +239,14 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 					log.Debug("ci-rehearsal live PutLog skipped", slog.String("error", perr.Error()))
 				}
 			},
+			OnRefreshLabels: func(ctx context.Context) {
+				if worker == nil {
+					return
+				}
+				if _, rerr := worker.RefreshAndUpsertLabels(ctx); rerr != nil {
+					log.Debug("ci-rehearsal label refresh after bounce failed", slog.String("error", rerr.Error()))
+				}
+			},
 			Logger: log,
 		})
 		if err != nil {
@@ -239,6 +259,72 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			return nil, err
 		}
 		steps = append(steps, ciSteps...)
+	}
+	baselineName := cfg.Hatchet.EffectiveBaselineName()
+	refreshRunner := wopt.BaselineRefresh
+	if refreshRunner == nil && len(cfg.Hatchet.BaselineRefreshCommand) > 0 && (cfg.Backend == "" || cfg.Backend == config.BackendSmolvm) && strings.TrimSpace(cfg.WorkerID) != "" && strings.TrimSpace(cfg.DeployEnv) != "" {
+		refreshRunner, err = cirehearsal.NewRefreshRunner(cirehearsal.RefreshRunnerConfig{
+			WorkerID:     cfg.WorkerID,
+			DeployEnv:    cfg.DeployEnv,
+			BaselineName: baselineName,
+			Command:      slices.Clone(cfg.Hatchet.BaselineRefreshCommand),
+			Labels: func() hatchet.WorkerLabels {
+				if worker != nil {
+					if fresh, rerr := worker.RefreshLabels(); rerr == nil {
+						return fresh
+					}
+					return worker.Labels()
+				}
+				return hatchet.WorkerLabels{}
+			},
+			SetBaselineState: func(ctx context.Context, name, state string) error {
+				if worker == nil {
+					return nil
+				}
+				return worker.SetBaselineState(ctx, name, state)
+			},
+			RefreshAndUpsert: func(ctx context.Context) (hatchet.WorkerLabels, error) {
+				if worker == nil {
+					return hatchet.WorkerLabels{}, nil
+				}
+				return worker.RefreshAndUpsertLabels(ctx)
+			},
+			MinDiskGiB: int(cfg.SmallestJob.DiskGiB),
+			LogSink: func(ctx context.Context, taskRunExternalID, message string) {
+				if worker == nil {
+					return
+				}
+				if perr := worker.Services().PutLog(ctx, taskRunExternalID, message); perr != nil {
+					log.Debug("warm-baseline-refresh live PutLog skipped", slog.String("error", perr.Error()))
+				}
+			},
+			Logger: log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init warm-baseline-refresh runner: %w", err)
+		}
+	}
+	if refreshRunner != nil {
+		refreshSteps, err := cirehearsal.RefreshSteps(refreshRunner)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, refreshSteps...)
+	}
+	orphanGC := wopt.OrphanGC
+	if orphanGC == nil && len(cfg.Hatchet.OrphanGCCommand) > 0 {
+		var interval time.Duration
+		if cfg.Hatchet.OrphanGCInterval.Seconds > 0 {
+			interval = time.Duration(cfg.Hatchet.OrphanGCInterval.Nanoseconds())
+		}
+		orphanGC, err = NewOrphanGCLoop(OrphanGCOptions{
+			Command:  slices.Clone(cfg.Hatchet.OrphanGCCommand),
+			Interval: interval,
+			Log:      log.With(slog.String("component", "orphan-gc")),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init orphan GC loop: %w", err)
+		}
 	}
 	if wopt.Steward != nil {
 		steps = append(steps, wopt.Steward.Steps()...)
@@ -267,18 +353,21 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		backendLabel = "gvisor"
 	}
 	return &HatchetRuntime{
-		Deliverables:   deliverables,
-		Engineering:    adapter,
-		Interactive:    intMgr,
-		Checkpoints:    ckptStore,
-		MachineFactory: opt.MachineFactory,
-		Steward:        wopt.Steward,
-		CIRehearsal:    ciRunner,
-		Worker:         worker,
-		Steps:          steps,
-		deployEnv:      strings.TrimSpace(cfg.DeployEnv),
-		backend:        backendLabel,
-		log:            log,
+		Deliverables:    deliverables,
+		Engineering:     adapter,
+		Interactive:     intMgr,
+		Checkpoints:     ckptStore,
+		MachineFactory:  opt.MachineFactory,
+		Steward:         wopt.Steward,
+		CIRehearsal:     ciRunner,
+		BaselineRefresh: refreshRunner,
+		OrphanGC:        orphanGC,
+		Worker:          worker,
+		Steps:           steps,
+		deployEnv:       strings.TrimSpace(cfg.DeployEnv),
+		backend:         backendLabel,
+		baselineName:    baselineName,
+		log:             log,
 	}, nil
 }
 
@@ -344,14 +433,38 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 		}
 		if r.CIRehearsal != nil {
 			if err := r.registerCoreWorkflow(ctx, cirehearsal.WorkflowName, func(svc *hatchet.Services) error {
-				_, err := cirehearsal.RegisterWorkflow(ctx, svc, r.deployEnv, "", "", "")
+				_, err := cirehearsal.RegisterWorkflow(ctx, svc, r.deployEnv, "", r.baselineName, "")
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		if r.BaselineRefresh != nil {
+			if err := r.registerCoreWorkflow(ctx, cirehearsal.RefreshWorkflowName, func(svc *hatchet.Services) error {
+				_, err := cirehearsal.RegisterRefreshWorkflow(ctx, svc, r.deployEnv)
 				return err
 			}); err != nil {
 				return err
 			}
 		}
 	}
-	return r.Worker.Run(ctx)
+	var gcDone chan struct{}
+	var stopGC context.CancelFunc
+	if r.OrphanGC != nil {
+		var gcCtx context.Context
+		gcCtx, stopGC = context.WithCancel(ctx)
+		gcDone = make(chan struct{})
+		go func() {
+			defer close(gcDone)
+			r.OrphanGC.Run(gcCtx)
+		}()
+	}
+	err := r.Worker.Run(ctx)
+	if stopGC != nil {
+		stopGC()
+		<-gcDone
+	}
+	return err
 }
 
 func (r *HatchetRuntime) registerCoreWorkflow(ctx context.Context, workflowName string, registerFn func(*hatchet.Services) error) error {

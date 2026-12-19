@@ -104,13 +104,14 @@ type Worker struct {
 	// lastPublishedLabels cache the last successfully upserted label
 	// snapshot so unchanged heartbeats skip UpsertWorkerLabels. All are
 	// guarded by mu.
-	labels                WorkerLabels
-	capability            WorkerLabels
-	advertisedDynamic     map[string]struct{}
-	lastPublishedWorkerID string
-	lastPublishedLabels   map[string]*dispatcher.WorkerLabels
-	cancels               map[string]context.CancelCauseFunc
-	running               sync.WaitGroup
+	labels                 WorkerLabels
+	capability             WorkerLabels
+	baselineStateOverrides map[string]string
+	advertisedDynamic      map[string]struct{}
+	lastPublishedWorkerID  string
+	lastPublishedLabels    map[string]*dispatcher.WorkerLabels
+	cancels                map[string]context.CancelCauseFunc
+	running                sync.WaitGroup
 
 	listenReset     chan struct{}
 	useLegacyListen atomic.Bool
@@ -152,14 +153,15 @@ func NewWorker(opt Options) (*Worker, error) {
 		return nil, err
 	}
 	return &Worker{
-		opts:              opt,
-		log:               opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
-		labels:            BuildLabels(cfg, snap),
-		capability:        BuildCapabilityLabels(cfg, snap),
-		advertisedDynamic: map[string]struct{}{},
-		slots:             max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
-		cancels:           map[string]context.CancelCauseFunc{},
-		listenReset:       make(chan struct{}, 1),
+		opts:                   opt,
+		log:                    opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
+		labels:                 BuildLabels(cfg, snap),
+		capability:             BuildCapabilityLabels(cfg, snap),
+		baselineStateOverrides: map[string]string{},
+		advertisedDynamic:      map[string]struct{}{},
+		slots:                  max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
+		cancels:                map[string]context.CancelCauseFunc{},
+		listenReset:            make(chan struct{}, 1),
 	}, nil
 }
 
@@ -169,6 +171,12 @@ func cloneLabels(l WorkerLabels) WorkerLabels {
 	}
 	if len(l.Baselines) > 0 {
 		l.Baselines = maps.Clone(l.Baselines)
+	}
+	if len(l.BaselineOSHashes) > 0 {
+		l.BaselineOSHashes = maps.Clone(l.BaselineOSHashes)
+	}
+	if len(l.BaselineStates) > 0 {
+		l.BaselineStates = maps.Clone(l.BaselineStates)
 	}
 	if len(l.Extra) > 0 {
 		l.Extra = maps.Clone(l.Extra)
@@ -214,10 +222,84 @@ func (w *Worker) RefreshLabels() (WorkerLabels, error) {
 func (w *Worker) RefreshLabelsFrom(snap hostinfo.Snapshot) WorkerLabels {
 	w.mu.Lock()
 	fresh := ApplyHeadroom(cloneLabels(w.capability), w.opts.Config, snap)
+	w.applyBaselineOverridesLocked(&fresh)
 	w.labels = fresh
 	out := cloneLabels(fresh)
 	w.mu.Unlock()
 	return out
+}
+
+func (w *Worker) applyBaselineOverridesLocked(l *WorkerLabels) {
+	if len(w.baselineStateOverrides) == 0 {
+		return
+	}
+	if l.BaselineStates == nil {
+		l.BaselineStates = make(map[string]string, len(w.baselineStateOverrides))
+	}
+	for name, state := range w.baselineStateOverrides {
+		if strings.TrimSpace(state) != "" {
+			l.BaselineStates[name] = state
+		}
+	}
+}
+
+// SetBaselineState sets (or clears when state == "") a dynamic runtime
+// lifecycle state override (such as BaselineStateWarming) for baseline name
+// and immediately publishes the updated labels via UpsertWorkerLabels when
+// connected to Hatchet.
+func (w *Worker) SetBaselineState(ctx context.Context, name, state string) error {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		n = w.opts.Config.Hatchet.EffectiveBaselineName()
+	}
+	s := strings.TrimSpace(state)
+	w.mu.Lock()
+	if w.baselineStateOverrides == nil {
+		w.baselineStateOverrides = map[string]string{}
+	}
+	if s == "" {
+		delete(w.baselineStateOverrides, n)
+	} else {
+		w.baselineStateOverrides[n] = s
+	}
+	if s != "" {
+		if w.labels.BaselineStates == nil {
+			w.labels.BaselineStates = map[string]string{}
+		}
+		w.labels.BaselineStates[n] = s
+	} else if w.labels.BaselineStates != nil {
+		if strings.TrimSpace(w.labels.Baselines[n]) != "" {
+			w.labels.BaselineStates[n] = BaselineStateFresh
+		} else {
+			w.labels.BaselineStates[n] = BaselineStateMissing
+		}
+	}
+	labels := cloneLabels(w.labels)
+	conn := w.conn
+	w.mu.Unlock()
+
+	if conn == nil {
+		return nil
+	}
+	return w.upsertLabels(ctx, dispatcher.NewDispatcherClient(conn), labels)
+}
+
+// RefreshAndUpsertLabels re-reads hostinfo (including disk baseline.json files),
+// applies active runtime baseline state overrides, and immediately pushes the
+// updated labels via UpsertWorkerLabels when connected to Hatchet.
+func (w *Worker) RefreshAndUpsertLabels(ctx context.Context) (WorkerLabels, error) {
+	labels, err := w.RefreshLabels()
+	if err != nil {
+		return labels, err
+	}
+	conn := w.Conn()
+	if conn == nil {
+		return labels, nil
+	}
+	if uerr := w.upsertLabels(ctx, dispatcher.NewDispatcherClient(conn), labels); uerr != nil {
+		return labels, uerr
+	}
+	return labels, nil
 }
 
 // WorkerID is the engine's name for this worker, once registered.

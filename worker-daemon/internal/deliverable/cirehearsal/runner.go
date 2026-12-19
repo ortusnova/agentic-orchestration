@@ -90,6 +90,10 @@ type RunnerConfig struct {
 	// LogSink optionally receives batched live stdout/stderr log chunks while a
 	// rehearsal executes (e.g. forwarded to Hatchet EventsService.PutLog).
 	LogSink func(ctx context.Context, taskRunExternalID, message string)
+	// OnRefreshLabels optionally triggers an immediate label refresh and
+	// UpsertWorkerLabels push (e.g., after an exit 75 bounce caused by local
+	// baseline eviction) so Hatchet observes updated baseline state right away.
+	OnRefreshLabels func(ctx context.Context)
 	// Cgroup optionally overrides the back-seat cgroup v2 slice for unified PSI
 	// resource accounting (defaults to machine.DefaultCgroup()).
 	Cgroup *machine.Cgroup
@@ -237,6 +241,25 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 	baselineHash, err := r.resolveBaselineHash(in.Baseline, in.BaselineCompatHash, workerLabels, hasLabels)
 	if err != nil {
 		return RehearsalResult{}, fmt.Errorf("%w: %w", hatchet.ErrNonRetryable, err)
+	}
+
+	// If the dispatcher requested a specific repo-wide target_os_layer_hash and
+	// this worker's local ci-base OS hash does not match (for example during a
+	// rolling baseline refresh window), bounce with retryable
+	// ErrCapacityUnavailable (NEVER permanent ErrStepRefused) so Hatchet
+	// re-routes onto a fresh worker without failing the PR.
+	if in.TargetOSLayerHash != "" {
+		haveOS := r.resolveBaselineOSHash(in.Baseline, workerLabels, hasLabels)
+		if haveOS != in.TargetOSLayerHash {
+			reason := fmt.Sprintf("worker %s baseline %q os_layer_hash=%q != target %q",
+				r.cfg.WorkerID, in.Baseline, haveOS, in.TargetOSLayerHash)
+			r.log.Warn("bouncing ci-rehearsal back to hatchet: baseline os_layer_hash mismatch",
+				slog.String("worker_id", r.cfg.WorkerID),
+				slog.String("baseline", in.Baseline),
+				slog.String("have_os_hash", haveOS),
+				slog.String("target_os_hash", in.TargetOSLayerHash))
+			return RehearsalResult{}, capacityBounceErr(reason)
+		}
 	}
 
 	// Pre-flight immediate local capacity admission BEFORE launching a VM or
@@ -400,6 +423,9 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 	envMap["CI_HEAD_SHA"] = in.HeadSHA
 	envMap["VMHOST_BASELINE"] = in.Baseline
 	envMap["VMHOST_BASELINE_COMPAT_HASH"] = baselineHash
+	if in.TargetOSLayerHash != "" {
+		envMap["TARGET_OS_LAYER_HASH"] = in.TargetOSLayerHash
+	}
 	if in.WorkstreamID != "" {
 		envMap["CI_WORKSTREAM_ID"] = in.WorkstreamID
 	}
@@ -442,6 +468,9 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 		stdoutStr, stderrStr, exitCode, execErr = runHostExec(runCtx, argv, envSlice, streamer)
 	}
 	if execErr == nil && exitCode == ExitCodeCapacityUnavailable {
+		if r.cfg.OnRefreshLabels != nil {
+			r.cfg.OnRefreshLabels(context.WithoutCancel(ctx))
+		}
 		tail := tailOutput(stderrStr, stdoutStr)
 		reason := fmt.Sprintf("host %s cannot fit rehearsal VM right now (exit %d)", r.cfg.WorkerID, exitCode)
 		if tail != "" {
@@ -659,6 +688,22 @@ func (r *Runner) reportCheckRun(ctx context.Context, res RehearsalResult) error 
 	repCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	return r.cfg.Reporter.ReportCheckRun(repCtx, res)
+}
+
+func (r *Runner) resolveBaselineOSHash(name string, labels hatchet.WorkerLabels, hasLabels bool) string {
+	if hasLabels {
+		if h := labels.BaselineOSHash(name); h != "" {
+			return h
+		}
+	}
+	if r.cache.BaselinesDir != "" {
+		for _, b := range hostinfo.DiscoverBaselines(r.cache.BaselinesDir) {
+			if b.Name == name && strings.TrimSpace(b.OSLayerHash) != "" {
+				return strings.TrimSpace(b.OSLayerHash)
+			}
+		}
+	}
+	return ""
 }
 
 func (r *Runner) resolveBaselineHash(name, wantHash string, labels hatchet.WorkerLabels, hasLabels bool) (string, error) {
