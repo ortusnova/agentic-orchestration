@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -85,6 +87,9 @@ type RunnerConfig struct {
 	Egress EgressPolicyResolver
 	// Reporter optionally pushes structured results to Check Run reporting.
 	Reporter CheckRunReporter
+	// LogSink optionally receives batched live stdout/stderr log chunks while a
+	// rehearsal executes (e.g. forwarded to Hatchet EventsService.PutLog).
+	LogSink func(ctx context.Context, taskRunExternalID, message string)
 	// Cgroup optionally overrides the back-seat cgroup v2 slice for unified PSI
 	// resource accounting (defaults to machine.DefaultCgroup()).
 	Cgroup *machine.Cgroup
@@ -421,11 +426,21 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 	}
 
 	argv := slices.Clone(r.cfg.HostCommand)
-	execFn := r.cfg.HostExec
-	if execFn == nil {
-		execFn = defaultHostExec
+	var (
+		stdoutStr, stderrStr string
+		exitCode             int
+		execErr              error
+	)
+	if r.cfg.HostExec != nil {
+		stdoutStr, stderrStr, exitCode, execErr = r.cfg.HostExec(runCtx, argv, envSlice)
+	} else {
+		var streamer *liveLogStreamer
+		if r.cfg.LogSink != nil && strings.TrimSpace(in.TaskRunExternalID) != "" {
+			streamer = newLiveLogStreamer(runCtx, in.TaskRunExternalID, r.cfg.LogSink)
+			defer streamer.Close()
+		}
+		stdoutStr, stderrStr, exitCode, execErr = runHostExec(runCtx, argv, envSlice, streamer)
 	}
-	stdoutStr, stderrStr, exitCode, execErr := execFn(runCtx, argv, envSlice)
 	if execErr == nil && exitCode == ExitCodeCapacityUnavailable {
 		tail := tailOutput(stderrStr, stdoutStr)
 		reason := fmt.Sprintf("host %s cannot fit rehearsal VM right now (exit %d)", r.cfg.WorkerID, exitCode)
@@ -495,7 +510,7 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 	return res, nil
 }
 
-func defaultHostExec(ctx context.Context, argv, env []string) (string, string, int, error) {
+func runHostExec(ctx context.Context, argv, env []string, streamer io.Writer) (string, string, int, error) {
 	if len(argv) == 0 {
 		return "", "", -1, errors.New("cirehearsal: empty host command")
 	}
@@ -513,8 +528,13 @@ func defaultHostExec(ctx context.Context, argv, env []string) (string, string, i
 	}
 	cmd.WaitDelay = 30 * time.Second
 	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	if streamer != nil {
+		cmd.Stdout = io.MultiWriter(&stdoutBuf, streamer)
+		cmd.Stderr = io.MultiWriter(&stderrBuf, streamer)
+	} else {
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+	}
 	err := cmd.Run()
 	if err == nil {
 		return stdoutBuf.String(), stderrBuf.String(), 0, nil
@@ -523,6 +543,86 @@ func defaultHostExec(ctx context.Context, argv, env []string) (string, string, i
 		return stdoutBuf.String(), stderrBuf.String(), exitErr.ExitCode(), nil
 	}
 	return stdoutBuf.String(), stderrBuf.String(), -1, err
+}
+
+const (
+	liveLogFlushBytes    = 4096
+	liveLogFlushInterval = 2 * time.Second
+)
+
+// liveLogStreamer batches stdout/stderr lines and forwards them best-effort to
+// a LogSink (e.g. Hatchet EventsService.PutLog) so operators see live progress
+// without spamming gRPC on every line or blocking command execution.
+type liveLogStreamer struct {
+	ctx    context.Context
+	taskID string
+	sink   func(ctx context.Context, taskRunExternalID, message string)
+
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	lastFlush time.Time
+	closed    bool
+}
+
+func newLiveLogStreamer(ctx context.Context, taskID string, sink func(ctx context.Context, taskRunExternalID, message string)) *liveLogStreamer {
+	return &liveLogStreamer{
+		ctx:       ctx,
+		taskID:    taskID,
+		sink:      sink,
+		lastFlush: time.Now(),
+	}
+}
+
+func (s *liveLogStreamer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var chunk string
+	s.mu.Lock()
+	if !s.closed {
+		_, _ = s.buf.Write(p)
+		if s.buf.Len() >= liveLogFlushBytes || (bytes.Contains(p, []byte{'\n'}) && time.Since(s.lastFlush) >= liveLogFlushInterval) {
+			chunk = s.drainCompleteLinesLocked()
+		}
+	}
+	s.mu.Unlock()
+	if chunk != "" {
+		s.sink(s.ctx, s.taskID, chunk)
+	}
+	return len(p), nil
+}
+
+func (s *liveLogStreamer) drainCompleteLinesLocked() string {
+	b := s.buf.Bytes()
+	idx := bytes.LastIndexByte(b, '\n')
+	if idx < 0 {
+		if len(b) < liveLogFlushBytes {
+			return ""
+		}
+		out := strings.TrimRight(string(b), "\r\n")
+		s.buf.Reset()
+		s.lastFlush = time.Now()
+		return out
+	}
+	out := strings.TrimRight(string(b[:idx+1]), "\r\n")
+	s.buf.Next(idx + 1)
+	s.lastFlush = time.Now()
+	return out
+}
+
+func (s *liveLogStreamer) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	rem := strings.TrimRight(s.buf.String(), "\r\n")
+	s.buf.Reset()
+	s.mu.Unlock()
+	if rem != "" {
+		s.sink(context.WithoutCancel(s.ctx), s.taskID, rem)
+	}
 }
 
 func (r *Runner) finalizeFailure(ctx context.Context, start time.Time, in RehearsalInput, baselineHash string, levers []string, exitCode int, cause error) (RehearsalResult, error) {

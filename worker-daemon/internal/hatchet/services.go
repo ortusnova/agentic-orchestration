@@ -112,3 +112,22 @@ func (s *Services) RunStatus(ctx context.Context, externalID string) (*v1.GetRun
 	defer cancel()
 	return cl.GetRunDetails(cctx, &v1.GetRunDetailsRequest{ExternalId: externalID})
 }
+
+// PutLog appends a live log message to a running Hatchet task via EventsService.PutLog.
+func (s *Services) PutLog(ctx context.Context, taskRunExternalID, message string) error {
+	if taskRunExternalID == "" || message == "" {
+		return nil
+	}
+	cl, err := s.EventsService()
+	if err != nil {
+		return err
+	}
+	cctx, cancel := callContext(ctx, 5*time.Second)
+	defer cancel()
+	_, err = cl.PutLog(cctx, &events.PutLogRequest{
+		TaskRunExternalId: taskRunExternalID,
+		CreatedAt:         timestamppb.Now(),
+		Message:           message,
+	})
+	return err
+}

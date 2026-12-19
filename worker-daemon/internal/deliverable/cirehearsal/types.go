@@ -121,6 +121,7 @@ type RehearsalInput struct {
 	RehearsalCommand   []string          `json:"rehearsal_command,omitempty"`
 	RunURL             string            `json:"run_url,omitempty"`
 	TimeoutSeconds     int               `json:"timeout_seconds,omitempty"`
+	TaskRunExternalID  string            `json:"task_run_external_id,omitempty"`
 }
 
 // RehearsalResult is the structured outcome returned by ci-rehearsal so the
