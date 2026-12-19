@@ -62,6 +62,9 @@ type PollerConfig struct {
 	PollInterval time.Duration
 	// RehearsalTimeout bounds waiting for a dispatched rehearsal (defaults to 75m).
 	RehearsalTimeout time.Duration
+	// ProgressInterval throttles intermediate GitHub Check Run progress updates
+	// while a rehearsal is in_progress (defaults to DefaultProgressUpdateInterval).
+	ProgressInterval time.Duration
 	// GitHub performs outbound GitHub App API operations (required).
 	GitHub GitHubClient
 	// Dispatcher triggers Hatchet ci-rehearsal workflows (required).
@@ -91,6 +94,7 @@ type dedupKey struct {
 	Repo     string
 	PRNumber int
 	HeadSHA  string
+	Approved bool
 }
 
 // PRResult records the outcome of evaluating one pull request head SHA.
@@ -132,6 +136,7 @@ type Poller struct {
 	repoOrder        []string
 	pollInterval     time.Duration
 	rehearsalTimeout time.Duration
+	progressInterval time.Duration
 	gh               GitHubClient
 	dispatcher       WorkflowDispatcher
 	waiter           WorkflowWaiter
@@ -213,6 +218,10 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 	if rehearsalTimeout <= 0 {
 		rehearsalTimeout = DefaultRehearsalTimeout
 	}
+	progressInterval := cfg.ProgressInterval
+	if progressInterval <= 0 {
+		progressInterval = DefaultProgressUpdateInterval
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -228,6 +237,7 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		repoOrder:        order,
 		pollInterval:     pollInterval,
 		rehearsalTimeout: rehearsalTimeout,
+		progressInterval: progressInterval,
 		gh:               cfg.GitHub,
 		dispatcher:       cfg.Dispatcher,
 		waiter:           cfg.Waiter,
@@ -341,7 +351,11 @@ func (p *Poller) PollOnce(ctx context.Context) PollReport {
 				continue
 			}
 			pr.HeadSHA = sha
-			active[dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: sha}] = struct{}{}
+			approved := pr.HasLabel(ApprovalLabel)
+			active[dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: sha, Approved: false}] = struct{}{}
+			if approved {
+				active[dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: sha, Approved: true}] = struct{}{}
+			}
 
 			res, err := p.processPR(ctx, rc, pr, "poller", false)
 			if err != nil {
@@ -416,7 +430,8 @@ func (p *Poller) pruneClosedRepoKeys(repo string, active map[dedupKey]struct{}) 
 }
 
 func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, requestedBy string, force bool) (PRResult, error) {
-	key := dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: pr.HeadSHA}
+	approved := pr.HasLabel(ApprovalLabel)
+	key := dedupKey{Repo: rc.Repository, PRNumber: pr.Number, HeadSHA: pr.HeadSHA, Approved: approved}
 	res := PRResult{
 		Repository: rc.Repository,
 		PRNumber:   pr.Number,
@@ -436,9 +451,9 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 				p.unclaim(key)
 				return res, fmt.Errorf("cirehearsal: list existing check runs: %w", listErr)
 			}
-			if len(existing) > 0 {
+			if len(existing) > 0 && !shouldRedispatchOnApproval(existing, approved) {
 				res.Deduplicated = true
-				res.CheckRun = existing[0]
+				res.CheckRun = latestCheckRun(existing)
 				return res, nil
 			}
 		}
@@ -501,6 +516,7 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 	}
 
 	startedAt := p.nowFn().UTC()
+	queuedText := appendApprovalMarker(formatQueuedText(cls.RuntimeFiles, desired), approved)
 	queuedCR, err := p.gh.CreateCheckRun(ctx, rc.Repository, CheckRunRequest{
 		Name:      CheckRunName,
 		HeadSHA:   pr.HeadSHA,
@@ -509,7 +525,7 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 		Output: &CheckRunOutput{
 			Title:   "warm-vm rehearsal queued",
 			Summary: cls.Summary,
-			Text:    formatQueuedText(cls.RuntimeFiles, desired),
+			Text:    queuedText,
 		},
 	})
 	if err != nil {
@@ -582,7 +598,7 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 		Output: &CheckRunOutput{
 			Title:   "warm-vm rehearsal in progress",
 			Summary: fmt.Sprintf("Dispatched Hatchet workflow `%s` (run `%s`).", WorkflowName, receipt.WorkflowRunID),
-			Text:    formatQueuedText(cls.RuntimeFiles, desired),
+			Text:    queuedText,
 		},
 	})
 	if err == nil && inProgCR.ID != 0 {
@@ -592,8 +608,8 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 	if p.waiter != nil {
 		if p.asyncWait {
 			waitParent := context.WithoutCancel(ctx)
-			go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration) {
-				if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout); wErr != nil {
+			go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration, hasApproval bool) {
+				if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
 					p.log.Warn("ci rehearsal background wait completed with error",
 						slog.String("repo", repo),
 						slog.Int64("check_run_id", checkRunID),
@@ -601,10 +617,10 @@ func (p *Poller) processPR(ctx context.Context, rc RepoConfig, pr PullRequest, r
 						slog.String("error", wErr.Error()),
 					)
 				}
-			}(rc.Repository, queuedCR.ID, receipt, timeout)
+			}(rc.Repository, queuedCR.ID, receipt, timeout, approved)
 			return res, nil
 		}
-		completedCR, outcome, waitErr := p.awaitAndComplete(ctx, rc.Repository, queuedCR.ID, receipt, timeout)
+		completedCR, outcome, waitErr := p.awaitAndComplete(ctx, rc.Repository, queuedCR.ID, receipt, timeout, approved)
 		if completedCR.ID != 0 {
 			res.CheckRun = completedCR
 		}
@@ -623,9 +639,52 @@ func (p *Poller) awaitAndComplete(
 	checkRunID int64,
 	receipt DispatchReceipt,
 	timeout time.Duration,
+	approved bool,
 ) (CheckRun, RehearsalOutcome, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	outcome, waitErr := p.waiter.WaitCIRehearsal(waitCtx, receipt.WorkflowRunID)
+	var (
+		outcome RehearsalOutcome
+		waitErr error
+	)
+	if pw, ok := p.waiter.(WorkflowProgressWaiter); ok {
+		var (
+			lastUpdate time.Time
+			lastStatus string
+			lastWorker string
+			lastLogLen int
+		)
+		outcome, waitErr = pw.WaitCIRehearsalWithProgress(waitCtx, receipt.WorkflowRunID, func(prog RehearsalProgress) {
+			now := p.nowFn().UTC()
+			changed := prog.Status != lastStatus || prog.WorkerID != lastWorker || len(prog.LogTail) != lastLogLen
+			if !lastUpdate.IsZero() && now.Sub(lastUpdate) < p.progressInterval && prog.Status == lastStatus && prog.WorkerID == lastWorker {
+				return
+			}
+			if !changed && !lastUpdate.IsZero() && now.Sub(lastUpdate) < p.progressInterval {
+				return
+			}
+			lastUpdate = now
+			lastStatus = prog.Status
+			lastWorker = prog.WorkerID
+			lastLogLen = len(prog.LogTail)
+
+			title, summary, text := formatProgressOutput(receipt, prog, approved)
+			updCtx, updCancel := context.WithTimeout(waitCtx, 10*time.Second)
+			_, _ = p.gh.UpdateCheckRun(updCtx, repo, checkRunID, CheckRunRequest{
+				Name:       CheckRunName,
+				Status:     CheckStatusInProgress,
+				DetailsURL: firstNonEmpty(strings.TrimSpace(prog.RunURL), receipt.RunURL),
+				ExternalID: receipt.WorkflowRunID,
+				Output: &CheckRunOutput{
+					Title:   title,
+					Summary: summary,
+					Text:    text,
+				},
+			})
+			updCancel()
+		})
+	} else {
+		outcome, waitErr = p.waiter.WaitCIRehearsal(waitCtx, receipt.WorkflowRunID)
+	}
 	cancel()
 
 	if waitErr != nil {
@@ -639,7 +698,7 @@ func (p *Poller) awaitAndComplete(
 		outcome = RehearsalOutcome{
 			Conclusion:  ConclusionFailure,
 			Summary:     summary,
-			DetailsText: fmt.Sprintf("Workflow run `%s` error: `%s`", receipt.WorkflowRunID, reason),
+			DetailsText: appendApprovalMarker(fmt.Sprintf("Workflow run `%s` error: `%s`", receipt.WorkflowRunID, reason), approved),
 			RunURL:      firstNonEmpty(outcome.RunURL, receipt.RunURL),
 			Error:       reason,
 		}
@@ -652,6 +711,7 @@ func (p *Poller) awaitAndComplete(
 	if outcome.RunURL == "" {
 		outcome.RunURL = receipt.RunURL
 	}
+	outcome.DetailsText = appendApprovalMarker(outcome.DetailsText, approved)
 	title := "warm-vm rehearsal passed"
 	if outcome.Conclusion != ConclusionSuccess {
 		outcome.Conclusion = ConclusionFailure
@@ -845,4 +905,85 @@ func formatOutcomeText(o RehearsalOutcome) string {
 		fmt.Fprintf(&b, "Error: `%s`", o.Error)
 	}
 	return b.String()
+}
+
+func latestCheckRun(runs []CheckRun) CheckRun {
+	best := runs[0]
+	for _, r := range runs[1:] {
+		if r.ID > best.ID {
+			best = r
+		}
+	}
+	return best
+}
+
+// shouldRedispatchOnApproval returns true when a PR carries ApprovalLabel,
+// no warm-vm Check Run is currently active, the latest Check Run failed, and
+// none of the existing Check Runs on this head SHA already ran after
+// ApprovalLabel was applied.
+func shouldRedispatchOnApproval(existing []CheckRun, approved bool) bool {
+	if !approved || len(existing) == 0 {
+		return false
+	}
+	for _, r := range existing {
+		if r.Status == CheckStatusQueued || r.Status == CheckStatusInProgress {
+			return false
+		}
+		if r.Output != nil && strings.Contains(r.Output.Text, ApprovalLabelMarker) {
+			return false
+		}
+	}
+	latest := latestCheckRun(existing)
+	return latest.Status == CheckStatusCompleted && latest.Conclusion == ConclusionFailure
+}
+
+func appendApprovalMarker(text string, approved bool) string {
+	if !approved || strings.Contains(text, ApprovalLabelMarker) {
+		return text
+	}
+	if strings.TrimSpace(text) == "" {
+		return fmt.Sprintf("- **Approval labels:** `%s`\n%s", ApprovalLabel, ApprovalLabelMarker)
+	}
+	return strings.TrimRight(text, "\n") + fmt.Sprintf("\n\n- **Approval labels:** `%s`\n%s", ApprovalLabel, ApprovalLabelMarker)
+}
+
+func formatProgressOutput(receipt DispatchReceipt, prog RehearsalProgress, approved bool) (title, summary, text string) {
+	status := strings.ToLower(strings.TrimSpace(prog.Status))
+	if status == "" {
+		status = "running"
+	}
+	elapsed := prog.Elapsed.Round(time.Second)
+	switch {
+	case prog.WorkerID != "" && elapsed > 0:
+		title = fmt.Sprintf("warm-vm rehearsal %s (%s on %s)", status, elapsed, prog.WorkerID)
+	case prog.WorkerID != "":
+		title = fmt.Sprintf("warm-vm rehearsal %s (on %s)", status, prog.WorkerID)
+	case elapsed > 0:
+		title = fmt.Sprintf("warm-vm rehearsal %s (%s)", status, elapsed)
+	default:
+		title = fmt.Sprintf("warm-vm rehearsal %s", status)
+	}
+	summary = fmt.Sprintf("Hatchet workflow `%s` (`%s`) is `%s`.", WorkflowName, receipt.WorkflowRunID, strings.ToUpper(status))
+	if prog.WorkerID != "" {
+		summary = fmt.Sprintf("Hatchet workflow `%s` (`%s`) is `%s` on `%s` (%s elapsed).", WorkflowName, receipt.WorkflowRunID, strings.ToUpper(status), prog.WorkerID, elapsed)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "- **Status:** `%s`\n", strings.ToUpper(status))
+	fmt.Fprintf(&b, "- **Workflow run:** `%s`\n", receipt.WorkflowRunID)
+	if prog.WorkerID != "" {
+		fmt.Fprintf(&b, "- **Worker:** `%s`\n", prog.WorkerID)
+	}
+	if elapsed > 0 {
+		fmt.Fprintf(&b, "- **Elapsed:** `%s`\n", elapsed)
+	}
+	if u := firstNonEmpty(strings.TrimSpace(prog.RunURL), receipt.RunURL); u != "" {
+		fmt.Fprintf(&b, "- **Run URL:** %s\n", u)
+	}
+	if tail := strings.TrimSpace(prog.LogTail); tail != "" {
+		b.WriteString("\n### Live log (tail)\n```text\n")
+		b.WriteString(tail)
+		b.WriteString("\n```\n")
+	}
+	return title, summary, appendApprovalMarker(b.String(), approved)
 }

@@ -247,12 +247,17 @@ func newFakeGitHubServer(t *testing.T, pub *rsa.PublicKey, nowFn func() time.Tim
 			var slice []map[string]any
 			if start < len(prs) {
 				pr := prs[start]
+				lbls := make([]map[string]any, 0, len(pr.Labels))
+				for _, name := range pr.Labels {
+					lbls = append(lbls, map[string]any{"name": name})
+				}
 				slice = append(slice, map[string]any{
 					"number":   pr.Number,
 					"title":    pr.Title,
 					"state":    "open",
 					"draft":    pr.Draft,
 					"html_url": pr.HTMLURL,
+					"labels":   lbls,
 					"head":     map[string]any{"sha": pr.HeadSHA, "ref": pr.HeadRef},
 					"base":     map[string]any{"ref": pr.BaseRef},
 				})
@@ -1323,5 +1328,213 @@ func TestPollerListCheckRunsTransientErrorUnclaimsAndRetries(t *testing.T) {
 	rep2 := poller.PollOnce(t.Context())
 	if len(rep2.Errors) != 0 || len(rep2.Results) != 1 || !rep2.Results[0].Dispatched {
 		t.Fatalf("expected retry sweep to succeed after list recovers, got %+v", rep2)
+	}
+}
+
+func TestPollerStreamsLiveProgressAndHatchetLogsToCheckRun(t *testing.T) {
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	sha := "abcdef1234567890abcdef1234567890abcdef12"
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 483, HeadSHA: sha, BaseRef: "master", HeadRef: "feat/phase1"},
+	}
+	ghSrv.filesByPR["acme/infra#483"] = []ChangedFile{
+		{Filename: "lib/k8s/infra/otel-collector/deployment.yaml"},
+	}
+
+	var statusCalls int
+	hatchetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/workflow-runs/trigger"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"run":{"metadata":{"id":"run-live-1"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/workflow-runs/run-live-1":
+			statusCalls++
+			if statusCalls == 1 {
+				_, _ = w.Write([]byte(`{"run":{"status":"RUNNING"},"tasks":[{"taskExternalId":"task-live-1","status":"RUNNING","workerId":"worker-taichi"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"run":{"status":"COMPLETED","duration":125000,"output":{"conclusion":"success","summary":"warm-vm passed","worker_id":"worker-taichi"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/tasks/task-live-1/logs":
+			_, _ = w.Write([]byte(`{"rows":[{"message":"[00:01:02Z] wakeup: cluster ready"},{"message":"PASS: steady-state base RAM within budget"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hatchetSrv.Close()
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp, err := NewHTTPHatchetDispatcher(HatchetDispatcherConfig{
+		BaseURL:      hatchetSrv.URL,
+		Tenant:       "tenant-1",
+		Token:        "hatchet-tok",
+		RunURLBase:   "https://hatchet.example.test",
+		PollInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPoller(PollerConfig{
+		DeployEnv:        "prod",
+		Repositories:     []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:           ghClient,
+		Dispatcher:       disp,
+		Waiter:           disp,
+		ProgressInterval: time.Millisecond,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep := poller.PollOnce(t.Context())
+	if len(rep.Errors) != 0 || len(rep.Results) != 1 || !rep.Results[0].Dispatched {
+		t.Fatalf("PollOnce = %+v, want 1 dispatched success", rep)
+	}
+
+	ghSrv.mu.Lock()
+	updates := append([]CheckRunRequest(nil), ghSrv.updateCalls...)
+	ghSrv.mu.Unlock()
+
+	foundLiveLog := false
+	foundCompleted := false
+	for _, u := range updates {
+		if u.Status == CheckStatusInProgress && u.Output != nil && strings.Contains(u.Output.Text, "wakeup: cluster ready") {
+			foundLiveLog = true
+			if u.DetailsURL != "https://hatchet.example.test/workflow-runs/run-live-1" {
+				t.Fatalf("progress DetailsURL = %q, want hatchet run URL", u.DetailsURL)
+			}
+			if !strings.Contains(u.Output.Title, "worker-taichi") {
+				t.Fatalf("progress Title = %q, want worker name", u.Output.Title)
+			}
+		}
+		if u.Status == CheckStatusCompleted && u.Conclusion == ConclusionSuccess {
+			foundCompleted = true
+			if u.DetailsURL != "https://hatchet.example.test/workflow-runs/run-live-1" {
+				t.Fatalf("completed DetailsURL = %q, want hatchet run URL", u.DetailsURL)
+			}
+		}
+	}
+	if !foundLiveLog {
+		t.Fatalf("expected intermediate in_progress CheckRun update with live Hatchet log tail; updates=%+v", updates)
+	}
+	if !foundCompleted {
+		t.Fatalf("expected final completed/success CheckRun update; updates=%+v", updates)
+	}
+}
+
+func TestPollerAutoRedispatchesOnceOnRatchetApprovedLabel(t *testing.T) {
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	privKey, keyPEM := generateTestRSAKeyPEM(t)
+	ghSrv := newFakeGitHubServer(t, &privKey.PublicKey, func() time.Time { return now })
+	sha := "11223344556677889900aabbccddeeff00112233"
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 483, HeadSHA: sha, BaseRef: "master", HeadRef: "feat/phase1"},
+	}
+	ghSrv.filesByPR["acme/infra#483"] = []ChangedFile{
+		{Filename: "homelab/rehearsal_budget.py"},
+	}
+
+	ghClient, err := NewGitHubAppClient(GitHubAppConfig{
+		AppID:          "777",
+		InstallationID: 4242,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        ghSrv.server.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disp := &fakeDispatcher{
+		waitFn: func(_ context.Context, runID string) (RehearsalOutcome, error) {
+			return RehearsalOutcome{
+				Conclusion: ConclusionFailure,
+				Summary:    "ratchet-guard: missing ratchet-approved label",
+				RunURL:     "https://hatchet.internal/workflow-runs/" + runID,
+			}, nil
+		},
+	}
+	poller, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Waiter:       disp,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial sweep fails without ratchet-approved label.
+	rep1 := poller.PollOnce(t.Context())
+	if len(rep1.Errors) != 0 || len(rep1.Results) != 1 || !rep1.Results[0].Dispatched {
+		t.Fatalf("rep1 = %+v, want initial dispatch", rep1)
+	}
+	if rep1.Results[0].CheckRun.Conclusion != ConclusionFailure {
+		t.Fatalf("rep1 conclusion = %q, want failure", rep1.Results[0].CheckRun.Conclusion)
+	}
+
+	// 2. Without label, next sweep deduplicates cleanly.
+	rep2 := poller.PollOnce(t.Context())
+	if len(rep2.Results) != 0 || len(disp.requests) != 1 {
+		t.Fatalf("rep2 should deduplicate without label: rep2=%+v dispatches=%d", rep2, len(disp.requests))
+	}
+
+	// 3. Human stamps `ratchet-approved` label -> next sweep auto-redispatches once!
+	ghSrv.mu.Lock()
+	ghSrv.prsByRepo["acme/infra"][0].Labels = []string{ApprovalLabel}
+	ghSrv.mu.Unlock()
+
+	// Even on a brand-new HA replica (empty in-memory seen map), it must auto-redispatch once.
+	replicaB, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Waiter:       disp,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep failure outcome to verify we NEVER infinite-loop even if the approved retry fails too!
+	rep3 := replicaB.PollOnce(t.Context())
+	if len(rep3.Errors) != 0 || len(rep3.Results) != 1 || !rep3.Results[0].Dispatched {
+		t.Fatalf("rep3 = %+v, want 1 auto-redispatch after ratchet-approved label", rep3)
+	}
+	if len(disp.requests) != 2 {
+		t.Fatalf("dispatches = %d, want 2", len(disp.requests))
+	}
+	if rep3.Results[0].CheckRun.Output == nil || !strings.Contains(rep3.Results[0].CheckRun.Output.Text, ApprovalLabelMarker) {
+		t.Fatalf("expected approval marker in retry CheckRun output, got %+v", rep3.Results[0].CheckRun.Output)
+	}
+
+	// 4. Subsequent sweep on a fresh replica sees the approval marker and must NOT re-dispatch again!
+	replicaC, err := NewPoller(PollerConfig{
+		DeployEnv:    "prod",
+		Repositories: []RepoConfig{{Repository: "acme/infra"}},
+		GitHub:       ghClient,
+		Dispatcher:   disp,
+		Waiter:       disp,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep4 := replicaC.PollOnce(t.Context())
+	if len(rep4.Results) != 0 || len(disp.requests) != 2 {
+		t.Fatalf("rep4 must NOT loop after approved retry: rep4=%+v dispatches=%d", rep4, len(disp.requests))
 	}
 }

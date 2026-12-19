@@ -131,6 +131,7 @@ type Config struct {
 	CIRehearsalEnable          bool
 	CIRehearsalRepos           []string
 	CIRehearsalInterval        time.Duration
+	CIRehearsalRunURLBase      string
 	GitHubAppID                string
 	GitHubAppInstallationID    int64
 	GitHubAppPrivateKeyFile    string
@@ -255,6 +256,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnv("AO_CI_REHEARSAL_ENABLE"), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")
 	fs.StringVar(&ciRehearsalReposCSV, "ci-rehearsal-repos", os.Getenv("AO_CI_REHEARSAL_REPOS"), "comma-separated owner/repo allowlist for warm-vm CI rehearsal")
 	fs.DurationVar(&cfg.CIRehearsalInterval, "ci-rehearsal-interval", 20*time.Second, "outbound CI rehearsal PR poll interval")
+	fs.StringVar(&cfg.CIRehearsalRunURLBase, "ci-rehearsal-run-url-base", os.Getenv("AO_CI_REHEARSAL_RUN_URL_BASE"), "optional Hatchet UI base URL for warm-vm Check Run details_url (e.g. https://hatchet.example.com)")
 	fs.StringVar(&cfg.GitHubAppID, "github-app-id", os.Getenv("AO_GITHUB_APP_ID"), "GitHub App ID or client ID for scoped forge tokens and CI rehearsal")
 	fs.Int64Var(&cfg.GitHubAppInstallationID, "github-app-installation-id", parseInt64Env("AO_GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID")
 	fs.StringVar(&cfg.GitHubAppPrivateKeyFile, "github-app-key-file", os.Getenv("AO_GITHUB_APP_KEY_FILE"), "GitHub App PEM private key path")

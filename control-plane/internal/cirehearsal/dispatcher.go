@@ -26,6 +26,14 @@ type WorkflowWaiter interface {
 	WaitCIRehearsal(ctx context.Context, workflowRunID string) (RehearsalOutcome, error)
 }
 
+// WorkflowProgressWaiter is an optional extension of WorkflowWaiter that emits
+// intermediate RehearsalProgress snapshots (status, worker host, live Hatchet
+// task log tail) while waiting for completion.
+type WorkflowProgressWaiter interface {
+	WorkflowWaiter
+	WaitCIRehearsalWithProgress(ctx context.Context, workflowRunID string, onProgress func(RehearsalProgress)) (RehearsalOutcome, error)
+}
+
 // HatchetDispatcherConfig configures the stdlib HTTP Hatchet workflow trigger
 // client used by ao-control --role=control.
 type HatchetDispatcherConfig struct {
@@ -230,6 +238,18 @@ func (d *HTTPHatchetDispatcher) DispatchCIRehearsal(ctx context.Context, req Dis
 // until the ci-rehearsal run reaches a terminal status and maps the result to
 // a fail-closed RehearsalOutcome.
 func (d *HTTPHatchetDispatcher) WaitCIRehearsal(ctx context.Context, workflowRunID string) (RehearsalOutcome, error) {
+	return d.WaitCIRehearsalWithProgress(ctx, workflowRunID, nil)
+}
+
+// WaitCIRehearsalWithProgress polls Hatchet v1 GET /api/v1/stable/workflow-runs/{run}
+// until terminal completion, invoking onProgress (when non-nil) on each active
+// poll with the latest status, worker ID, elapsed duration, and best-effort
+// rolling Hatchet task log tail.
+func (d *HTTPHatchetDispatcher) WaitCIRehearsalWithProgress(
+	ctx context.Context,
+	workflowRunID string,
+	onProgress func(RehearsalProgress),
+) (RehearsalOutcome, error) {
 	if d == nil {
 		return RehearsalOutcome{}, errors.New("cirehearsal: hatchet dispatcher is nil")
 	}
@@ -238,17 +258,21 @@ func (d *HTTPHatchetDispatcher) WaitCIRehearsal(ctx context.Context, workflowRun
 		return RehearsalOutcome{}, fmt.Errorf("%w: invalid hatchet workflow_run_id %q", ErrInvalidRequest, workflowRunID)
 	}
 	endpoint := d.baseURL.JoinPath("/api/v1/stable/workflow-runs", runID).String()
+	started := time.Now()
 
 	ticker := time.NewTicker(d.pollInterval)
 	defer ticker.Stop()
 
 	for {
-		outcome, done, err := d.pollRunOnce(ctx, endpoint, runID)
+		outcome, progress, done, err := d.pollRunOnce(ctx, endpoint, runID, started, onProgress != nil)
 		if err != nil {
 			return RehearsalOutcome{}, err
 		}
 		if done {
 			return outcome, nil
+		}
+		if onProgress != nil {
+			onProgress(progress)
 		}
 		select {
 		case <-ctx.Done():
@@ -258,30 +282,37 @@ func (d *HTTPHatchetDispatcher) WaitCIRehearsal(ctx context.Context, workflowRun
 	}
 }
 
-func (d *HTTPHatchetDispatcher) pollRunOnce(ctx context.Context, endpoint, runID string) (RehearsalOutcome, bool, error) {
+const maxProgressLogBytes = 12 * 1024
+
+func (d *HTTPHatchetDispatcher) pollRunOnce(
+	ctx context.Context,
+	endpoint, runID string,
+	started time.Time,
+	wantLogs bool,
+) (RehearsalOutcome, RehearsalProgress, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) // #nosec G704 -- operator-configured Hatchet URL
 	if err != nil {
-		return RehearsalOutcome{}, false, fmt.Errorf("cirehearsal: build hatchet status request: %w", err)
+		return RehearsalOutcome{}, RehearsalProgress{}, false, fmt.Errorf("cirehearsal: build hatchet status request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+d.token)
 	httpReq.Header.Set("Accept", "application/json")
 
 	resp, err := d.client.Do(httpReq) // #nosec G704 -- operator-configured Hatchet URL
 	if err != nil {
-		return RehearsalOutcome{}, false, fmt.Errorf("cirehearsal: hatchet status request failed: %w", err)
+		return RehearsalOutcome{}, RehearsalProgress{}, false, fmt.Errorf("cirehearsal: hatchet status request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseSize))
 	if err != nil {
-		return RehearsalOutcome{}, false, fmt.Errorf("cirehearsal: read hatchet status response: %w", err)
+		return RehearsalOutcome{}, RehearsalProgress{}, false, fmt.Errorf("cirehearsal: read hatchet status response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		detail := d.sanitizeErrorBody(raw)
 		if detail != "" {
-			return RehearsalOutcome{}, false, fmt.Errorf("cirehearsal: hatchet status answered HTTP %d: %s", resp.StatusCode, detail)
+			return RehearsalOutcome{}, RehearsalProgress{}, false, fmt.Errorf("cirehearsal: hatchet status answered HTTP %d: %s", resp.StatusCode, detail)
 		}
-		return RehearsalOutcome{}, false, fmt.Errorf("cirehearsal: hatchet status answered HTTP %d", resp.StatusCode)
+		return RehearsalOutcome{}, RehearsalProgress{}, false, fmt.Errorf("cirehearsal: hatchet status answered HTTP %d", resp.StatusCode)
 	}
 
 	var details struct {
@@ -293,20 +324,53 @@ func (d *HTTPHatchetDispatcher) pollRunOnce(ctx context.Context, endpoint, runID
 			Duration     int64          `json:"duration"`
 		} `json:"run"`
 		Tasks []struct {
-			Status       string         `json:"status"`
-			ErrorMessage string         `json:"errorMessage"`
-			Output       map[string]any `json:"output"`
-			WorkerID     string         `json:"workerId"`
+			TaskExternalID string         `json:"taskExternalId"`
+			Status         string         `json:"status"`
+			ErrorMessage   string         `json:"errorMessage"`
+			Output         map[string]any `json:"output"`
+			WorkerID       string         `json:"workerId"`
+			Metadata       struct {
+				ID string `json:"id"`
+			} `json:"metadata"`
 		} `json:"tasks"`
 	}
 	if err := json.Unmarshal(raw, &details); err != nil {
-		return RehearsalOutcome{}, false, fmt.Errorf("cirehearsal: decode hatchet status response: %w", err)
+		return RehearsalOutcome{}, RehearsalProgress{}, false, fmt.Errorf("cirehearsal: decode hatchet status response: %w", err)
+	}
+
+	runURL := ""
+	if d.runURLBase != "" {
+		runURL = d.runURLBase + "/workflow-runs/" + url.PathEscape(runID)
 	}
 
 	status := strings.ToUpper(strings.TrimSpace(firstNonEmpty(details.Run.Status, details.Status)))
 	switch status {
 	case "", "QUEUED", "RUNNING", "PENDING":
-		return RehearsalOutcome{}, false, nil
+		var taskID, taskWorker, taskStatus string
+		for _, task := range details.Tasks {
+			if taskID == "" {
+				taskID = strings.TrimSpace(firstNonEmpty(task.TaskExternalID, task.Metadata.ID))
+			}
+			if taskWorker == "" {
+				taskWorker = strings.TrimSpace(task.WorkerID)
+			}
+			if taskStatus == "" {
+				taskStatus = strings.ToUpper(strings.TrimSpace(task.Status))
+			}
+		}
+		effStatus := firstNonEmpty(status, taskStatus, "RUNNING")
+		var logTail string
+		if wantLogs && taskID != "" {
+			logTail = d.fetchTaskLogTail(ctx, taskID)
+		}
+		return RehearsalOutcome{}, RehearsalProgress{
+			Status:         effStatus,
+			WorkerID:       taskWorker,
+			TaskExternalID: taskID,
+			Elapsed:        time.Since(started),
+			LogTail:        logTail,
+			RunURL:         runURL,
+		}, false, nil
 	}
 
 	outMap := details.Run.Output
@@ -323,10 +387,6 @@ func (d *HTTPHatchetDispatcher) pollRunOnce(ctx context.Context, endpoint, runID
 		}
 	}
 
-	runURL := ""
-	if d.runURLBase != "" {
-		runURL = d.runURLBase + "/workflow-runs/" + url.PathEscape(runID)
-	}
 	outcome := RehearsalOutcome{
 		Conclusion:   ConclusionFailure,
 		Summary:      stringField(outMap, "summary"),
@@ -361,7 +421,77 @@ func (d *HTTPHatchetDispatcher) pollRunOnce(ctx context.Context, endpoint, runID
 			outcome.Summary = fmt.Sprintf("Hatchet ci-rehearsal ended with status %s; failing closed.", status)
 		}
 	}
-	return outcome, true, nil
+	return outcome, RehearsalProgress{}, true, nil
+}
+
+// fetchTaskLogTail queries Hatchet's task log endpoint best-effort so live
+// progress updates can surface a rolling log tail in GitHub Check Runs without
+// ever failing a running rehearsal on transient log-API errors.
+func (d *HTTPHatchetDispatcher) fetchTaskLogTail(ctx context.Context, taskID string) string {
+	id := strings.TrimSpace(taskID)
+	if id == "" || strings.Contains(id, "..") || strings.ContainsAny(id, `/\?#%`+" \t\r\n") {
+		return ""
+	}
+	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	paths := []string{
+		"/api/v1/stable/tasks/" + url.PathEscape(id) + "/logs",
+		"/api/v1/tasks/" + url.PathEscape(id) + "/logs",
+	}
+	for _, p := range paths {
+		u := d.baseURL.JoinPath(p)
+		q := u.Query()
+		q.Set("limit", "100")
+		u.RawQuery = q.Encode()
+
+		req, err := http.NewRequestWithContext(logCtx, http.MethodGet, u.String(), nil) // #nosec G704 -- operator-configured Hatchet URL
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+d.token)
+		req.Header.Set("Accept", "application/json")
+		resp, err := d.client.Do(req) // #nosec G704 -- operator-configured Hatchet URL
+		if err != nil {
+			continue
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseSize))
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode == http.StatusNotFound {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return ""
+		}
+		var body struct {
+			Rows []struct {
+				Message string `json:"message"`
+			} `json:"rows"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return ""
+		}
+		var b strings.Builder
+		for _, row := range body.Rows {
+			msg := strings.TrimRight(row.Message, "\r\n")
+			if msg == "" {
+				continue
+			}
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(msg)
+		}
+		text := b.String()
+		if len(text) > maxProgressLogBytes {
+			text = text[len(text)-maxProgressLogBytes:]
+			if nl := strings.IndexByte(text, '\n'); nl >= 0 && nl+1 < len(text) {
+				text = text[nl+1:]
+			}
+		}
+		return text
+	}
+	return ""
 }
 
 func (d *HTTPHatchetDispatcher) sanitizeErrorBody(raw []byte) string {

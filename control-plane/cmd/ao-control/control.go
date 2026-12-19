@@ -1047,10 +1047,11 @@ func buildCIRehearsalPoller(cfg Config, st *store.Store, resolvedControlToken st
 		return nil, err
 	}
 	hatchetDisp, err := cirehearsal.NewHTTPHatchetDispatcher(cirehearsal.HatchetDispatcherConfig{
-		BaseURL:   cfg.HatchetURL,
-		Tenant:    cfg.HatchetTenant,
-		Token:     cfg.HatchetToken,
-		TokenFile: cfg.HatchetTokenFile,
+		BaseURL:    cfg.HatchetURL,
+		Tenant:     cfg.HatchetTenant,
+		Token:      cfg.HatchetToken,
+		TokenFile:  cfg.HatchetTokenFile,
+		RunURLBase: cfg.CIRehearsalRunURLBase,
 	})
 	if err != nil {
 		return nil, err
