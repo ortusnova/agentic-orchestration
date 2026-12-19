@@ -10,8 +10,6 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   pull_request_review:
     types: [submitted, dismissed]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

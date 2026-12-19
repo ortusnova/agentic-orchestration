@@ -1,12 +1,10 @@
-# Test and lint every component on each pull request and push to main.
+# Test and lint every component on each pull request (and manual workflow_dispatch).
 # The jobs call the same Makefile targets as a local `make test lint`.
 
 name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
