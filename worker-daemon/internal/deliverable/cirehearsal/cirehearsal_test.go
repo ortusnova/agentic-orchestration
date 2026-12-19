@@ -174,23 +174,23 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("missing ci-master baseline refused with baseline:ci-master", func(t *testing.T) {
+	t.Run("missing ci-base baseline refused with baseline:ci-base", func(t *testing.T) {
 		worker := capableWorkerLabels("compat-v1")
 		worker.Baselines = nil
 
 		res := hatchet.Match(worker, req)
 		if res.Allowed {
-			t.Fatal("worker without ci-master baseline must be refused")
+			t.Fatal("worker without ci-base baseline must be refused")
 		}
 		foundCode := false
 		for _, r := range res.Refusals {
-			if r.Code == "baseline:ci-master" {
+			if r.Code == "baseline:ci-base" {
 				foundCode = true
 				break
 			}
 		}
 		if !foundCode {
-			t.Fatalf("expected refusal code baseline:ci-master, got %+v", res.Refusals)
+			t.Fatalf("expected refusal code baseline:ci-base, got %+v", res.Refusals)
 		}
 
 		backend := &recordingBackend{}
@@ -239,8 +239,12 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		check("nested", "true", v1.WorkerLabelComparator_EQUAL)
 		check("backend", hatchet.BackendSmolvm, v1.WorkerLabelComparator_EQUAL)
 		check("pack_homelab_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
-		check("baseline_ci_master", "compat-v2", v1.WorkerLabelComparator_EQUAL)
+		check("baseline_ci_base", "compat-v2", v1.WorkerLabelComparator_EQUAL)
+		check("baseline_ci_base_state", hatchet.BaselineStateFresh, v1.WorkerLabelComparator_EQUAL)
 		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
+		if def.Tasks[0].GetScheduleTimeout() != "30m" {
+			t.Fatalf("ScheduleTimeout = %q, want 30m", def.Tasks[0].GetScheduleTimeout())
+		}
 
 		checkSoftInt := func(key string, wantVal, wantWeight int32) {
 			t.Helper()
@@ -265,8 +269,8 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		if def.Tasks[0].GetTimeout() != "75m" {
 			t.Fatalf("Timeout = %q, want 75m", def.Tasks[0].GetTimeout())
 		}
-		if def.Tasks[0].GetScheduleTimeout() != "15m" {
-			t.Fatalf("ScheduleTimeout = %q, want 15m", def.Tasks[0].GetScheduleTimeout())
+		if def.Tasks[0].GetScheduleTimeout() != DefaultScheduleTimeout {
+			t.Fatalf("ScheduleTimeout = %q, want %s", def.Tasks[0].GetScheduleTimeout(), DefaultScheduleTimeout)
 		}
 		if def.Tasks[0].GetRetries() != DefaultRetries {
 			t.Fatalf("Retries = %d, want %d", def.Tasks[0].GetRetries(), DefaultRetries)
@@ -417,7 +421,7 @@ func TestCapableWorkerExecutesAllFiveFastVMSandboxesLeversAndReportsResult(t *te
 	}
 	wantEnv := map[string]string{
 		"ENV":                         "vm",
-		"VMHOST_BASELINE":             "ci-master",
+		"VMHOST_BASELINE":             DefaultBaseline,
 		"VMHOST_BASELINE_COMPAT_HASH": "hash-ci-42",
 		"VMHOST_SEED_GOLDEN_DIR":      GuestSeedGoldenDir,
 		"VMHOST_DISK_FORMAT":          "raw",
@@ -434,7 +438,7 @@ func TestCapableWorkerExecutesAllFiveFastVMSandboxesLeversAndReportsResult(t *te
 			t.Fatalf("guest env[%q] = %q, want %q", k, envMap[k], want)
 		}
 	}
-	if !slices.Contains(backend.execs[0].Argv, "--from-baseline=ci-master") || !slices.Contains(backend.execs[0].Argv, "--env=vm") {
+	if !slices.Contains(backend.execs[0].Argv, "--from-baseline="+DefaultBaseline) || !slices.Contains(backend.execs[0].Argv, "--env=vm") {
 		t.Fatalf("unexpected guest rehearsal argv: %v", backend.execs[0].Argv)
 	}
 	if len(tokens.reqs) != 1 || len(egress.repos) != 1 || len(reporter.results) != 1 {
@@ -919,7 +923,7 @@ func TestRunnerStreamsLiveLogsToSink(t *testing.T) {
 		PRNumber:          483,
 		HeadSHA:           "abcdef1234567890abcdef1234567890abcdef12",
 		Pack:              "homelab.smolmachine",
-		Baseline:          "ci-master",
+		Baseline:          DefaultBaseline,
 		TaskRunExternalID: "task-stream-42",
 	}
 	res, err := runner.Execute(t.Context(), in)

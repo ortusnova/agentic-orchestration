@@ -29,7 +29,11 @@ const (
 	DefaultPack = "homelab.smolmachine"
 
 	// DefaultBaseline is the warm baseline name required for warm-vm CI rehearsals.
-	DefaultBaseline = "ci-master"
+	DefaultBaseline = "ci-base"
+
+	// DefaultScheduleTimeout gives queued ci-rehearsal runs ample headroom while
+	// workers complete rare OS-layer ci-base refreshes.
+	DefaultScheduleTimeout = "30m"
 
 	// TargetEnvVM is the sole target environment permitted for PR CI rehearsals.
 	TargetEnvVM = "vm"
@@ -115,6 +119,7 @@ type RehearsalInput struct {
 	Pack               string            `json:"pack,omitempty"`
 	Baseline           string            `json:"baseline,omitempty"`
 	BaselineCompatHash string            `json:"baseline_compat_hash,omitempty"`
+	TargetOSLayerHash  string            `json:"target_os_layer_hash,omitempty"`
 	AttemptToken       string            `json:"attempt_token,omitempty"`
 	EgressHosts        []string          `json:"egress_hosts,omitempty"`
 	ExtraEnv           map[string]string `json:"extra_env,omitempty"`
@@ -234,11 +239,12 @@ func StepRequirements(deployEnv, pack, baseline, compatHash string) hatchet.Step
 		b = b + "=" + h
 	}
 	return hatchet.StepRequirements{
-		DeployEnv:         strings.TrimSpace(deployEnv),
-		Nested:            true,
-		Backend:           hatchet.BackendSmolvm,
-		RequiredPacks:     []string{p},
-		RequiredBaselines: []string{b},
+		DeployEnv:             strings.TrimSpace(deployEnv),
+		Nested:                true,
+		Backend:               hatchet.BackendSmolvm,
+		RequiredPacks:         []string{p},
+		RequiredBaselines:     []string{b},
+		RequiredBaselineState: hatchet.BaselineStateFresh,
 		PreferredIntLabels: []hatchet.PreferredIntLabel{
 			{Key: "cpu", Value: PreferredMinCPU, Weight: PreferredMinCPUWeight},
 			{Key: "mem_gib", Value: PreferredMinMemGiB, Weight: PreferredMinMemWeight},
@@ -290,6 +296,7 @@ func (in *RehearsalInput) Validate() error {
 		return fmt.Errorf("%w: invalid baseline %q", ErrInvalidInput, in.Baseline)
 	}
 	in.BaselineCompatHash = strings.TrimSpace(in.BaselineCompatHash)
+	in.TargetOSLayerHash = strings.TrimSpace(in.TargetOSLayerHash)
 
 	for k, v := range in.ExtraEnv {
 		if !envKeyRe.MatchString(k) {
