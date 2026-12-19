@@ -1,6 +1,7 @@
 package hatchet
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -745,5 +746,101 @@ func TestStepRequirementsPreferredIntLabelsSoftWeightedAndPreserveHardBounds(t *
 		if err := invalid.Validate(); err == nil {
 			t.Fatalf("expected Validate() error for invalid PreferredIntLabel %+v", bad)
 		}
+	}
+}
+
+func TestBaselineLifecycleLabelsOSCompatAndDynamicState(t *testing.T) {
+	cfg := config.Config{
+		WorkerID:  "nested-worker-1",
+		DeployEnv: "prod",
+		Hatchet: &config.Hatchet{
+			BaselineName:       "ci-base",
+			BaselineCompatHash: "compat1122334455",
+		},
+	}
+
+	// 1. Nested worker with missing ci-base STILL advertises baseline_ci_base_compat + state=missing + empty os.
+	missingSnap := hostinfo.Snapshot{
+		OS:               "linux",
+		Arch:             "amd64",
+		KVM:              true,
+		Nested:           true,
+		CPUs:             16,
+		MemTotalGiB:      64,
+		MemAvailableGiB:  48,
+		DiskTotalGiB:     500,
+		DiskAvailableGiB: 300,
+	}
+	missingLabels := BuildLabels(cfg, missingSnap)
+	flatMissing := missingLabels.Map()
+	if flatMissing["baseline_ci_base_os"] != "" {
+		t.Fatalf("baseline_ci_base_os = %v, want empty when missing", flatMissing["baseline_ci_base_os"])
+	}
+	if flatMissing["baseline_ci_base_compat"] != "compat1122334455" {
+		t.Fatalf("baseline_ci_base_compat = %v, want compat1122334455", flatMissing["baseline_ci_base_compat"])
+	}
+	if flatMissing["baseline_ci_base_state"] != BaselineStateMissing {
+		t.Fatalf("baseline_ci_base_state = %v, want missing", flatMissing["baseline_ci_base_state"])
+	}
+
+	// 2. Nested worker with ci-base on disk advertises os_layer_hash, compat, and state=fresh.
+	freshSnap := missingSnap
+	freshSnap.Baselines = []hostinfo.WarmBaseline{
+		{Name: "ci-base", OSLayerHash: "0123456789abcdef", StorageCompatHash: "compat1122334455"},
+	}
+	freshLabels := BuildLabels(cfg, freshSnap)
+	flatFresh := freshLabels.Map()
+	if flatFresh["baseline_ci_base_os"] != "0123456789abcdef" ||
+		flatFresh["baseline_ci_base_compat"] != "compat1122334455" ||
+		flatFresh["baseline_ci_base_state"] != BaselineStateFresh {
+		t.Fatalf("unexpected fresh baseline labels: %v", flatFresh)
+	}
+
+	// 3. Worker.SetBaselineState flips state to warming without violating worker_protocol boundaries.
+	tokFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokFile, []byte("test-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wCfg := cfg
+	wCfg.ControlPlane.URL = "http://127.0.0.1:8793"
+	wCfg.StateDir = t.TempDir()
+	wCfg.DiskPath = wCfg.StateDir
+	wCfg.Hatchet = &config.Hatchet{
+		URL:                "http://127.0.0.1:7070",
+		TokenFile:          tokFile,
+		BaselineName:       "ci-base",
+		BaselineCompatHash: "compat1122334455",
+	}
+	reg := NewRegistry()
+	if err := reg.Register(Step{Name: "test:noop", Deliverable: "test", Step: "noop", Run: func(_ context.Context, _ StepInput) (any, error) { return nil, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewWorker(Options{
+		Config:   wCfg,
+		Registry: reg,
+		Probe:    staticProbe{s: freshSnap},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if err := w.SetBaselineState(t.Context(), "ci-base", BaselineStateWarming); err != nil {
+		t.Fatalf("SetBaselineState(warming): %v", err)
+	}
+	if got := w.Labels().BaselineStateValue("ci-base"); got != BaselineStateWarming {
+		t.Fatalf("BaselineStateValue after warming = %q, want warming", got)
+	}
+	// Heartbeat RefreshLabels preserves warming override until cleared.
+	refreshed, err := w.RefreshLabels()
+	if err != nil {
+		t.Fatalf("RefreshLabels: %v", err)
+	}
+	if got := refreshed.BaselineStateValue("ci-base"); got != BaselineStateWarming {
+		t.Fatalf("RefreshLabels lost warming override: got %q", got)
+	}
+	if err := w.SetBaselineState(t.Context(), "ci-base", ""); err != nil {
+		t.Fatalf("SetBaselineState(clear): %v", err)
+	}
+	if got := w.Labels().BaselineStateValue("ci-base"); got != BaselineStateFresh {
+		t.Fatalf("BaselineStateValue after clear = %q, want fresh", got)
 	}
 }
