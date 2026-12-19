@@ -219,7 +219,15 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			MinCPU:      int(cfg.SmallestJob.CPU),
 			MinMemGiB:   int(cfg.SmallestJob.MemGiB),
 			MinDiskGiB:  int(cfg.SmallestJob.DiskGiB),
-			Logger:      log,
+			LogSink: func(ctx context.Context, taskRunExternalID, message string) {
+				if worker == nil {
+					return
+				}
+				if perr := worker.Services().PutLog(ctx, taskRunExternalID, message); perr != nil {
+					log.Debug("ci-rehearsal live PutLog skipped", slog.String("error", perr.Error()))
+				}
+			},
+			Logger: log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("daemon: init ci-rehearsal runner: %w", err)

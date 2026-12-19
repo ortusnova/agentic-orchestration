@@ -351,7 +351,10 @@ func (c *GitHubAppClient) ListOpenPullRequests(ctx context.Context, fullRepo str
 			State   string `json:"state"`
 			Draft   bool   `json:"draft"`
 			HTMLURL string `json:"html_url"`
-			Head    struct {
+			Labels  []struct {
+				Name string `json:"name"`
+			} `json:"labels"`
+			Head struct {
 				SHA string `json:"sha"`
 				Ref string `json:"ref"`
 			} `json:"head"`
@@ -363,6 +366,12 @@ func (c *GitHubAppClient) ListOpenPullRequests(ctx context.Context, fullRepo str
 			return nil, fmt.Errorf("cirehearsal: decode open PRs for %s/%s: %w", owner, repo, err)
 		}
 		for _, item := range pageItems {
+			var labels []string
+			for _, lbl := range item.Labels {
+				if name := strings.TrimSpace(lbl.Name); name != "" {
+					labels = append(labels, name)
+				}
+			}
 			out = append(out, PullRequest{
 				Number:  item.Number,
 				Title:   item.Title,
@@ -372,6 +381,7 @@ func (c *GitHubAppClient) ListOpenPullRequests(ctx context.Context, fullRepo str
 				HTMLURL: item.HTMLURL,
 				Draft:   item.Draft,
 				State:   item.State,
+				Labels:  labels,
 			})
 		}
 		curURL, err = c.nextPageURL(linkHdr)

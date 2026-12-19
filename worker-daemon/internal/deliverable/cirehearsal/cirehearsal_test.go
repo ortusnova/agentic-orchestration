@@ -882,3 +882,79 @@ func TestFormatLogDetailsAndTailOutput(t *testing.T) {
 		t.Fatalf("expected tailOutput to prefer stdout over single-line purging stderr, got: %q", tail)
 	}
 }
+
+func TestRunnerStreamsLiveLogsToSink(t *testing.T) {
+	t.Parallel()
+
+	worker := capableWorkerLabels("compat-1")
+	script := filepath.Join(t.TempDir(), "rehearse.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'phase1: waking vm'\necho 'phase2: k8s-verify ok' >&2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		taskIDs  []string
+		messages []string
+	)
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:    worker.WorkerID,
+		DeployEnv:   "prod",
+		Labels:      func() hatchet.WorkerLabels { return worker },
+		HostCommand: []string{script},
+		LogSink: func(_ context.Context, taskID, msg string) {
+			mu.Lock()
+			defer mu.Unlock()
+			taskIDs = append(taskIDs, taskID)
+			messages = append(messages, msg)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	in := RehearsalInput{
+		DeployEnv:         "prod",
+		Repository:        "acme/infra",
+		PRNumber:          483,
+		HeadSHA:           "abcdef1234567890abcdef1234567890abcdef12",
+		Pack:              "homelab.smolmachine",
+		Baseline:          "ci-master",
+		TaskRunExternalID: "task-stream-42",
+	}
+	res, err := runner.Execute(t.Context(), in)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Conclusion != ConclusionSuccess {
+		t.Fatalf("Conclusion = %q, want success", res.Conclusion)
+	}
+
+	mu.Lock()
+	joined := strings.Join(messages, "\n")
+	gotIDs := slices.Clone(taskIDs)
+	mu.Unlock()
+	if len(gotIDs) == 0 || gotIDs[0] != "task-stream-42" {
+		t.Fatalf("taskIDs = %v, want [task-stream-42...]", gotIDs)
+	}
+	if !strings.Contains(joined, "phase1: waking vm") || !strings.Contains(joined, "phase2: k8s-verify ok") {
+		t.Fatalf("streamed logs missing expected lines: %q", joined)
+	}
+
+	// Verify Hatchet StepInput decodes TaskRunExternalID cleanly.
+	decoded, err := decodeStepInput(hatchet.StepInput{
+		TaskRunExternalID: "task-from-step-99",
+		WorkflowRunID:     "wf-99",
+		Payload: map[string]any{
+			"repository": "acme/infra",
+			"pr_number":  483,
+			"head_sha":   "abcdef1234567890abcdef1234567890abcdef12",
+		},
+	}, "prod")
+	if err != nil {
+		t.Fatalf("decodeStepInput: %v", err)
+	}
+	if decoded.TaskRunExternalID != "task-from-step-99" {
+		t.Fatalf("decoded.TaskRunExternalID = %q, want task-from-step-99", decoded.TaskRunExternalID)
+	}
+}

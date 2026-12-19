@@ -41,6 +41,20 @@ const (
 	// dispatched Hatchet ci-rehearsal run to complete.
 	DefaultRehearsalTimeout = 75 * time.Minute
 
+	// DefaultProgressUpdateInterval throttles intermediate GitHub Check Run
+	// progress updates while a Hatchet rehearsal is running.
+	DefaultProgressUpdateInterval = 15 * time.Second
+
+	// ApprovalLabel is the human CODEOWNER label that unlocks a one-time
+	// automatic re-dispatch when a prior warm-vm Check Run failed before the
+	// label was applied.
+	ApprovalLabel = "ratchet-approved"
+
+	// ApprovalLabelMarker is embedded in Check Run markdown text whenever a
+	// rehearsal was dispatched with ApprovalLabel present so the poller
+	// auto-redispatches at most once per (repo, pr, head_sha) across HA restarts.
+	ApprovalLabelMarker = "<!-- approval-label:ratchet-approved -->"
+
 	// DefaultTokenRefreshLeeway proactively refreshes cached GitHub App
 	// installation tokens ahead of expiry.
 	DefaultTokenRefreshLeeway = 5 * time.Minute
@@ -87,14 +101,30 @@ var (
 
 // PullRequest describes an open GitHub pull request discovered via outbound polling.
 type PullRequest struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title,omitempty"`
-	HeadSHA string `json:"head_sha"`
-	HeadRef string `json:"head_ref,omitempty"`
-	BaseRef string `json:"base_ref,omitempty"`
-	HTMLURL string `json:"html_url,omitempty"`
-	Draft   bool   `json:"draft,omitempty"`
-	State   string `json:"state,omitempty"`
+	Number  int      `json:"number"`
+	Title   string   `json:"title,omitempty"`
+	HeadSHA string   `json:"head_sha"`
+	HeadRef string   `json:"head_ref,omitempty"`
+	BaseRef string   `json:"base_ref,omitempty"`
+	HTMLURL string   `json:"html_url,omitempty"`
+	Draft   bool     `json:"draft,omitempty"`
+	State   string   `json:"state,omitempty"`
+	Labels  []string `json:"labels,omitempty"`
+}
+
+// HasLabel reports whether the pull request carries the given label name
+// (case-insensitive).
+func (p PullRequest) HasLabel(name string) bool {
+	want := strings.TrimSpace(name)
+	if want == "" {
+		return false
+	}
+	for _, lbl := range p.Labels {
+		if strings.EqualFold(strings.TrimSpace(lbl), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // ChangedFile is one file reported by GitHub's PR files endpoint.
@@ -183,6 +213,17 @@ type DispatchReceipt struct {
 	WorkflowRunID string `json:"workflow_run_id"`
 	RunURL        string `json:"run_url,omitempty"`
 	Accepted      bool   `json:"accepted"`
+}
+
+// RehearsalProgress carries an intermediate snapshot of a running Hatchet
+// ci-rehearsal workflow used to update the GitHub Check Run while in_progress.
+type RehearsalProgress struct {
+	Status         string        `json:"status,omitempty"`
+	WorkerID       string        `json:"worker_id,omitempty"`
+	TaskExternalID string        `json:"task_external_id,omitempty"`
+	Elapsed        time.Duration `json:"elapsed,omitempty"`
+	LogTail        string        `json:"log_tail,omitempty"`
+	RunURL         string        `json:"run_url,omitempty"`
 }
 
 // RehearsalOutcome is the terminal result reported for a dispatched rehearsal.

@@ -47,6 +47,20 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 		return ProbeResult{}, fmt.Errorf("POST /api/v1/remote-tasks did not return task_id: %s", truncateStr(string(rawTask), 200))
 	}
 
+	// Issue cancel immediately after creation so fast mock backends (e.g. kind
+	// fake-llm) don't finish before /cancel arrives; if a fast backend still
+	// completes in-flight, verify the terminal-state 409 guard matches GET status.
+	cst, _, craw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", operator, nil, map[string]any{
+		"reason": "e2e cancel",
+	})
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("POST /api/v1/remote-tasks/%s/cancel: %w", taskID, err)
+	}
+	alreadyTerminal := cst == http.StatusConflict && strings.Contains(string(craw), "task_already_terminal")
+	if (cst < 200 || cst >= 300) && !alreadyTerminal {
+		return ProbeResult{}, fmt.Errorf("POST /api/v1/remote-tasks/%s/cancel returned HTTP %d: %s", taskID, cst, truncateStr(string(craw), 200))
+	}
+
 	lst, _, lraw, err := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/remote-tasks", operator, nil, nil)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("GET /api/v1/remote-tasks: %w", err)
@@ -55,22 +69,21 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 		return ProbeResult{}, fmt.Errorf("GET /api/v1/remote-tasks returned HTTP %d: %s", lst, truncateStr(string(lraw), 200))
 	}
 
-	gst, _, graw, err := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID), operator, nil, nil)
+	gst, gdoc, graw, err := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID), operator, nil, nil)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("GET /api/v1/remote-tasks/%s: %w", taskID, err)
 	}
 	if gst != http.StatusOK {
 		return ProbeResult{}, fmt.Errorf("GET /api/v1/remote-tasks/%s returned HTTP %d: %s", taskID, gst, truncateStr(string(graw), 200))
 	}
-
-	cst, _, craw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", operator, nil, map[string]any{
-		"reason": "e2e cancel",
-	})
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("POST /api/v1/remote-tasks/%s/cancel: %w", taskID, err)
-	}
-	if cst < 200 || cst >= 300 {
-		return ProbeResult{}, fmt.Errorf("POST /api/v1/remote-tasks/%s/cancel returned HTTP %d: %s", taskID, cst, truncateStr(string(craw), 200))
+	if alreadyTerminal {
+		target := gdoc
+		if inner, ok := gdoc["task"].(map[string]any); ok {
+			target = inner
+		}
+		if stStr := strings.ToLower(asString(target["status"])); stStr != "completed" && stStr != "succeeded" && stStr != "cancelled" {
+			return ProbeResult{}, fmt.Errorf("POST /api/v1/remote-tasks/%s/cancel returned 409 task_already_terminal but GET status=%q", taskID, stStr)
+		}
 	}
 
 	// 2. Interactive session create -> `ao session grant` -> checkpoint -> delete.

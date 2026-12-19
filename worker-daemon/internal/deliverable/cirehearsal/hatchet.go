@@ -129,6 +129,9 @@ func decodeStepInput(in hatchet.StepInput, defaultDeployEnv string) (RehearsalIn
 	if req.WorkstreamID == "" {
 		req.WorkstreamID = in.WorkflowRunID
 	}
+	if req.TaskRunExternalID == "" {
+		req.TaskRunExternalID = in.TaskRunExternalID
+	}
 	if req.Pack == "" && len(in.Requirements.RequiredPacks) > 0 {
 		req.Pack = in.Requirements.RequiredPacks[0]
 	}
