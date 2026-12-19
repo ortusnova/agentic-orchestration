@@ -236,7 +236,13 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		return ProbeResult{}, fmt.Errorf("unauthenticated POST %s expected HTTP 401, got %d", mcpURL, unauthSt)
 	}
 
-	actor, err := r.ResolveActor(ctx, "operator")
+	// Bearer deployments wire AGENT_FACTORY_OPERATOR_TOKEN to org-context;
+	// local kind (OIDC mode) mounts the shared control-token file.
+	actorRole := "control"
+	if r.cfg.AuthMode == "bearer" {
+		actorRole = "operator"
+	}
+	actor, err := r.ResolveActor(ctx, actorRole)
 	if err != nil {
 		return ProbeResult{}, err
 	}

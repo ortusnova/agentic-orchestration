@@ -577,6 +577,35 @@ func TestProbeContextOrgContextOperatorTokenAndDummyLLMPlumbing(t *testing.T) {
 	}
 }
 
+func TestProbeContextOrgContextOIDCUsesControlToken(t *testing.T) {
+	const ctrlTok = "ctrl-tok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer "+ctrlTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      body["id"],
+			"result":  map[string]any{"content": []any{}, "isError": false},
+		})
+	}))
+	defer srv.Close()
+
+	r, err := NewRunner(Config{ControlURL: srv.URL, OrgContextURL: srv.URL, AuthMode: "oidc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.controlToken = ctrlTok
+	r.operatorToken = "wrong-op-tok"
+	r.capSet = map[string]struct{}{"org-context": {}}
+	if _, err := probeContextOrgContextEmbeddings(context.Background(), r, FlowSpec{}); err != nil {
+		t.Fatalf("expected oidc mode to authenticate to org-context with control token: %v", err)
+	}
+}
+
 func TestProbePlanningSpecPRsOfflineForge(t *testing.T) {
 	const opTok = "op-tok"
 	specStatus := http.StatusBadGateway
