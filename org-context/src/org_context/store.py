@@ -575,6 +575,13 @@ class PostgresContextStore:
                     for mig in migrations:
                         if mig.version in existing:
                             if existing[mig.version] != mig.checksum:
+                                if mig.version == "001" and self._reconcile_embedding_dimension(
+                                    cur,
+                                    stored_checksum=existing[mig.version],
+                                    target_checksum=mig.checksum,
+                                ):
+                                    applied_now.append(f"001:dim={self._embedding_dimension}")
+                                    continue
                                 raise MigrationError(
                                     f"Checksum mismatch for applied migration {mig.version} "
                                     f"({mig.filename}): stored={existing[mig.version]!r}, "
@@ -595,6 +602,61 @@ class PostgresContextStore:
                 self._rollback_quietly(conn)
                 raise
         return applied_now
+
+    def _reconcile_embedding_dimension(
+        self,
+        cur: Any,
+        *,
+        stored_checksum: str,
+        target_checksum: str,
+    ) -> bool:
+        """Atomically migrate ``context_chunks.embedding`` when ``ORG_CONTEXT_EMBED_DIM`` changes.
+
+        Only runs when the stored checksum for migration ``001`` matches the
+        exact ``001_init.sql`` checksum of the live column's current dimension
+        (fail-closed against arbitrary migration tampering). Clears incompatible
+        prior vectors, alters the column type, rebuilds the cosine HNSW index,
+        and updates the recorded ``001`` checksum so future starts are no-ops.
+        """
+        cur.execute(
+            """
+            SELECT format_type(a.atttypid, a.atttypmod)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relname = 'context_chunks'
+              AND n.nspname = current_schema()
+              AND a.attname = 'embedding'
+              AND NOT a.attisdropped
+            """
+        )
+        row = cur.fetchone()
+        if not row or not row[0]:
+            return False
+        match = re.fullmatch(r"vector\((\d+)\)", str(row[0]).strip())
+        if not match:
+            return False
+        current_dim = int(match.group(1))
+        if current_dim == self._embedding_dimension:
+            return False
+        prev_migrations = discover_migrations(embedding_dimension=current_dim)
+        prev_init = next((m for m in prev_migrations if m.version == "001"), None)
+        if prev_init is None or stored_checksum != prev_init.checksum:
+            return False
+
+        new_dim = int(self._embedding_dimension)
+        cur.execute("DROP INDEX IF EXISTS idx_context_chunks_embedding_hnsw")
+        cur.execute("UPDATE context_chunks SET embedding = NULL WHERE embedding IS NOT NULL")
+        cur.execute(f"ALTER TABLE context_chunks ALTER COLUMN embedding TYPE vector({new_dim})")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_context_chunks_embedding_hnsw "
+            "ON context_chunks USING hnsw (embedding vector_cosine_ops)"
+        )
+        cur.execute(
+            "UPDATE org_context_migrations SET checksum = %s WHERE version = %s",
+            (target_checksum, "001"),
+        )
+        return True
 
     @_retry_pg_disconnect
     def applied_migrations(self) -> list[str]:

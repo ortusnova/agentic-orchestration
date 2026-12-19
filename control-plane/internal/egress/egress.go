@@ -525,6 +525,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveGatewayModels(w, r)
 		return
 	}
+	if r.Method != http.MethodConnect && r.URL.Path == GatewayRealtimePath {
+		g.serveGatewayRealtime(w, r)
+		return
+	}
 	if r.Method != http.MethodConnect {
 		if path, bedrockAlias, matched := matchGatewayInferencePath(r.URL); matched {
 			if g.cfg.LLMGateway == nil {
