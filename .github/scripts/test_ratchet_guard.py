@@ -497,7 +497,7 @@ class RatchetGuardEvaluationTests(unittest.TestCase):
             head_files={".github/CODEOWNERS": SAMPLE_CODEOWNERS},
         )
 
-        # Without label -> FAIL CLOSED
+        # Without label -> FAIL CLOSED asking for arch-approved (not ratchet-approved)
         def no_label_api(url: str, token: str, method: str = "GET", payload=None):
             if url.endswith("/pulls/30"):
                 return {"user": {"login": "alice", "type": "User"}, "labels": []}, {}
@@ -516,10 +516,11 @@ class RatchetGuardEvaluationTests(unittest.TestCase):
             request_fn=no_label_api,
         )
         self.assertFalse(res_fail.ok)
-        self.assertIn("ratchet-approved", res_fail.approval_message)
+        self.assertIn("arch-approved", res_fail.approval_message)
+        self.assertNotIn("ratchet-approved", res_fail.approval_message)
 
-        # With human-applied label by sole CODEOWNER alice -> PASS
-        def labeled_api(url: str, token: str, method: str = "GET", payload=None):
+        # Wrong label (`ratchet-approved` on architecture/governance edit) -> STILL FAIL CLOSED
+        def wrong_label_api(url: str, token: str, method: str = "GET", payload=None):
             if url.endswith("/pulls/30"):
                 return {
                     "user": {"login": "alice", "type": "User"},
@@ -527,11 +528,35 @@ class RatchetGuardEvaluationTests(unittest.TestCase):
                 }, {}
             if "/pulls/30/reviews" in url:
                 return [], {}
+            raise AssertionError(f"unexpected URL: {url}")
+
+        res_wrong = RG.evaluate_ratchet_guard(
+            repo_root=Path("/tmp"),
+            base_ref="base_sha",
+            head_ref="HEAD",
+            repo="org/repo",
+            pr_number=30,
+            token="tok",
+            run_git=fake_git,
+            request_fn=wrong_label_api,
+        )
+        self.assertFalse(res_wrong.ok)
+        self.assertIn("arch-approved", res_wrong.approval_message)
+
+        # With human-applied `arch-approved` label by sole CODEOWNER alice -> PASS
+        def labeled_api(url: str, token: str, method: str = "GET", payload=None):
+            if url.endswith("/pulls/30"):
+                return {
+                    "user": {"login": "alice", "type": "User"},
+                    "labels": [{"name": "arch-approved"}],
+                }, {}
+            if "/pulls/30/reviews" in url:
+                return [], {}
             if "/issues/30/events" in url:
                 return [
                     {
                         "event": "labeled",
-                        "label": {"name": "ratchet-approved"},
+                        "label": {"name": "arch-approved"},
                         "actor": {"login": "alice", "type": "User"},
                     }
                 ], {}
@@ -551,6 +576,110 @@ class RatchetGuardEvaluationTests(unittest.TestCase):
         )
         self.assertTrue(res_ok.ok, res_ok.approval_message)
         self.assertEqual(res_ok.approval_method, "solo-maintainer-label")
+
+    def test_solo_maintainer_separates_ratchet_and_arch_labels(self) -> None:
+        base_budget = json.dumps({"schema_version": 1, "profiles": {"pr": {"max_total_s": 300}}})
+        head_budget = json.dumps({"schema_version": 1, "profiles": {"pr": {"max_total_s": 600}}})
+
+        # 1. Pure numeric ratchet loosening requires `ratchet-approved`, NOT `arch-approved`.
+        ratchet_git = make_fake_git(
+            changed_files=["scripts/vmhost/rehearsal-budgets.json"],
+            base_files={
+                ".github/CODEOWNERS": SAMPLE_CODEOWNERS,
+                "scripts/vmhost/rehearsal-budgets.json": base_budget,
+            },
+            head_files={
+                ".github/CODEOWNERS": SAMPLE_CODEOWNERS,
+                "scripts/vmhost/rehearsal-budgets.json": head_budget,
+            },
+        )
+
+        def make_label_api(pr_num: int, labels: list[str]):
+            def api(url: str, token: str, method: str = "GET", payload=None):
+                if url.endswith(f"/pulls/{pr_num}"):
+                    return {
+                        "user": {"login": "alice", "type": "User"},
+                        "labels": [{"name": lbl} for lbl in labels],
+                    }, {}
+                if f"/pulls/{pr_num}/reviews" in url:
+                    return [], {}
+                if f"/issues/{pr_num}/events" in url:
+                    return [
+                        {
+                            "event": "labeled",
+                            "label": {"name": lbl},
+                            "actor": {"login": "alice", "type": "User"},
+                        }
+                        for lbl in labels
+                    ], {}
+                if url.endswith("/collaborators/alice/permission"):
+                    return {"permission": "admin", "role_name": "admin"}, {}
+                raise AssertionError(f"unexpected URL: {url}")
+
+            return api
+
+        res_arch_only = RG.evaluate_ratchet_guard(
+            repo_root=Path("/tmp"),
+            base_ref="base_sha",
+            head_ref="HEAD",
+            repo="org/repo",
+            pr_number=31,
+            token="tok",
+            run_git=ratchet_git,
+            request_fn=make_label_api(31, ["arch-approved"]),
+        )
+        self.assertFalse(res_arch_only.ok)
+        self.assertIn("ratchet-approved", res_arch_only.approval_message)
+
+        res_ratchet_ok = RG.evaluate_ratchet_guard(
+            repo_root=Path("/tmp"),
+            base_ref="base_sha",
+            head_ref="HEAD",
+            repo="org/repo",
+            pr_number=31,
+            token="tok",
+            run_git=ratchet_git,
+            request_fn=make_label_api(31, ["ratchet-approved"]),
+        )
+        self.assertTrue(res_ratchet_ok.ok, res_ratchet_ok.approval_message)
+
+        # 2. Mixed PR (loosened ratchet + .ael/ edit) requires BOTH labels.
+        solo_codeowners = "/.ael/ @alice\n/scripts/vmhost/rehearsal-budgets.json @alice\n"
+        mixed_git = make_fake_git(
+            changed_files=[".ael/system.k", "scripts/vmhost/rehearsal-budgets.json"],
+            base_files={
+                ".github/CODEOWNERS": solo_codeowners,
+                "scripts/vmhost/rehearsal-budgets.json": base_budget,
+            },
+            head_files={
+                ".github/CODEOWNERS": solo_codeowners,
+                "scripts/vmhost/rehearsal-budgets.json": head_budget,
+            },
+        )
+        res_mixed_missing_arch = RG.evaluate_ratchet_guard(
+            repo_root=Path("/tmp"),
+            base_ref="base_sha",
+            head_ref="HEAD",
+            repo="org/repo",
+            pr_number=32,
+            token="tok",
+            run_git=mixed_git,
+            request_fn=make_label_api(32, ["ratchet-approved"]),
+        )
+        self.assertFalse(res_mixed_missing_arch.ok)
+        self.assertIn("arch-approved", res_mixed_missing_arch.approval_message)
+
+        res_mixed_both = RG.evaluate_ratchet_guard(
+            repo_root=Path("/tmp"),
+            base_ref="base_sha",
+            head_ref="HEAD",
+            repo="org/repo",
+            pr_number=32,
+            token="tok",
+            run_git=mixed_git,
+            request_fn=make_label_api(32, ["ratchet-approved", "arch-approved"]),
+        )
+        self.assertTrue(res_mixed_both.ok, res_mixed_both.approval_message)
 
     def test_team_codeowner_checks_repo_permission(self) -> None:
         fake_git = make_fake_git(
