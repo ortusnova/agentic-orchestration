@@ -29,10 +29,17 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 		return ProbeResult{}, fmt.Errorf("unauthenticated GET /api/v1/boundary-proposals expected HTTP 401, got %d", unauthSt)
 	}
 
-	// 2. Fail-closed 403 when an operator attempts direct dispatch of governed
-	//    workclasses (`arch-boundary`, `arch-proposal`, `upstream-contribution`)
-	//    without signed pre-execute approval.
-	governedClasses := []string{"arch-boundary", "arch-proposal", "upstream-contribution"}
+	distinctActors := HasDistinctActors(operator, approver)
+
+	// 2. Fail-closed 403 on direct dispatch of governed workclasses without
+	//    required authorization. `arch-boundary` and `arch-proposal` require
+	//    server-verified signed approval (always 403 even for approver);
+	//    `upstream-contribution` requires human approver role (403 check
+	//    applies only when operator and approver are distinct identities).
+	governedClasses := []string{"arch-boundary", "arch-proposal"}
+	if distinctActors {
+		governedClasses = append(governedClasses, "upstream-contribution")
+	}
 	for _, wc := range governedClasses {
 		st, _, raw, derr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks", operator, nil, map[string]any{
 			"workclass": wc,
@@ -52,7 +59,7 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 	//    - Approver posts a run-scoped arch_boundary proposal item to /api/v1/inbox.
 	//    - Operator reads /api/v1/boundary-proposals and verifies enriched metadata
 	//      (forge_merge_required, proposal_pr_only, breaking_change, touched_proposal_paths).
-	//    - Operator is denied 403 on gate resolution; approver resolves with audit_id > 0.
+	//    - Operator is denied 403 on gate resolution (when distinct from approver); approver resolves with audit_id > 0.
 	proposalID := "att-" + r.runID + "-boundary"
 	proposalPath := "pkg/workclass/" + r.runID + "-proposal.json"
 	postSt, _, postRaw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/inbox", approver, nil, map[string]any{
@@ -112,15 +119,17 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 		return ProbeResult{}, fmt.Errorf("boundary proposal %s missing proposal_pr_only=true", proposalID)
 	}
 
-	opDenySt, _, _, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/ao/gates/"+url.PathEscape(proposalID)+"/decision", operator, nil, map[string]any{
-		"decision": "approve",
-		"reason":   "operator must be denied",
-	})
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("operator boundary gate decision check: %w", err)
-	}
-	if opDenySt != http.StatusForbidden {
-		return ProbeResult{}, fmt.Errorf("operator boundary gate decision expected HTTP 403, got %d", opDenySt)
+	if distinctActors {
+		opDenySt, _, _, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/ao/gates/"+url.PathEscape(proposalID)+"/decision", operator, nil, map[string]any{
+			"decision": "approve",
+			"reason":   "operator must be denied",
+		})
+		if err != nil {
+			return ProbeResult{}, fmt.Errorf("operator boundary gate decision check: %w", err)
+		}
+		if opDenySt != http.StatusForbidden {
+			return ProbeResult{}, fmt.Errorf("operator boundary gate decision expected HTTP 403, got %d", opDenySt)
+		}
 	}
 
 	appSt, appDoc, appRaw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/ao/gates/"+url.PathEscape(proposalID)+"/decision", approver, nil, map[string]any{
@@ -220,8 +229,12 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 		}
 	}
 
+	rbacNote := "boundary-proposals RBAC"
+	if !distinctActors {
+		rbacNote = "boundary-proposals (distinct-actor 403 skipped: shared actor)"
+	}
 	return ProbeResult{
-		Detail: fmt.Sprintf("governed workclasses 403 fail-closed + boundary-proposals RBAC (audit=%d) + protected-path escalation=%s", auditID, firstNonEmptyStr(escalatedRunID, "skipped")),
+		Detail: fmt.Sprintf("governed workclasses 403 fail-closed + %s (audit=%d) + protected-path escalation=%s", rbacNote, auditID, firstNonEmptyStr(escalatedRunID, "skipped")),
 		Artifacts: map[string]any{
 			"proposal_id":      proposalID,
 			"audit_id":         auditID,

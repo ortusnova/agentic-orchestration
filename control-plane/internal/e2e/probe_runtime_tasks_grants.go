@@ -129,18 +129,21 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil, nil)
 	}()
 
-	// Verify operator cannot grant external scopes (403 approver_required), then approver succeeds.
-	opGrSt, _, _, opGrErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/grant", operator, nil, map[string]any{
-		"kind":        "path",
-		"target":      "docs/",
-		"ttl_seconds": 300,
-		"reason":      "operator should be denied",
-	})
-	if opGrErr != nil {
-		return ProbeResult{}, fmt.Errorf("operator POST /api/v1/sessions/%s/grant: %w", sessionID, opGrErr)
-	}
-	if opGrSt != http.StatusForbidden {
-		return ProbeResult{}, fmt.Errorf("operator POST /api/v1/sessions/%s/grant expected HTTP 403, got %d", sessionID, opGrSt)
+	// Verify operator cannot grant external scopes (403 approver_required) when distinct from approver, then approver succeeds.
+	distinctActors := HasDistinctActors(operator, approver)
+	if distinctActors {
+		opGrSt, _, _, opGrErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/grant", operator, nil, map[string]any{
+			"kind":        "path",
+			"target":      "docs/",
+			"ttl_seconds": 300,
+			"reason":      "operator should be denied",
+		})
+		if opGrErr != nil {
+			return ProbeResult{}, fmt.Errorf("operator POST /api/v1/sessions/%s/grant: %w", sessionID, opGrErr)
+		}
+		if opGrSt != http.StatusForbidden {
+			return ProbeResult{}, fmt.Errorf("operator POST /api/v1/sessions/%s/grant expected HTTP 403, got %d", sessionID, opGrSt)
+		}
 	}
 
 	grantOut, grantErr := bytes.Buffer{}, bytes.Buffer{}
@@ -176,8 +179,12 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 		return ProbeResult{}, fmt.Errorf("POST /api/v1/sessions/%s/checkpoint returned HTTP %d: %s", sessionID, cpSt, truncateStr(string(cpRaw), 200))
 	}
 
+	detail := fmt.Sprintf("remote-task=%s dispatched+cancelled; session=%s grant+checkpoint+delete ok", taskID, sessionID)
+	if !distinctActors {
+		detail += " (distinct-actor 403 skipped: shared actor)"
+	}
 	return ProbeResult{
-		Detail: fmt.Sprintf("remote-task=%s dispatched+cancelled; session=%s grant+checkpoint+delete ok", taskID, sessionID),
+		Detail: detail,
 		Artifacts: map[string]any{
 			"remote_task_id": taskID,
 			"session_id":     sessionID,
