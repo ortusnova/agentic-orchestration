@@ -43,6 +43,17 @@ class _FakePgCursor:
             version, _name, checksum = params
             self._conn.applied[str(version)] = str(checksum)
             self._rows = []
+        elif normalized.startswith("update org_context_migrations set checksum"):
+            assert params is not None
+            checksum, version = params
+            self._conn.applied[str(version)] = str(checksum)
+            self._rows = []
+        elif normalized.startswith("select format_type(a.atttypid, a.atttypmod)"):
+            self._rows = [(f"vector({self._conn.column_dim})",)] if self._conn.column_dim else []
+        elif normalized.startswith("alter table context_chunks alter column embedding type vector("):
+            dim_str = normalized.split("type vector(", 1)[1].split(")", 1)[0]
+            self._conn.column_dim = int(dim_str)
+            self._rows = []
         else:
             self._rows = []
 
@@ -54,7 +65,7 @@ class _FakePgCursor:
 
 
 class _FakePgConn:
-    def __init__(self, *, fail_on_sql: str | None = None) -> None:
+    def __init__(self, *, fail_on_sql: str | None = None, column_dim: int | None = None) -> None:
         self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
         self.applied: dict[str, str] = {}
         self.commits = 0
@@ -62,6 +73,7 @@ class _FakePgConn:
         self.in_transaction = False
         self.closed = False
         self.fail_on_sql = fail_on_sql
+        self.column_dim = column_dim
 
     def cursor(self) -> _FakePgCursor:
         return _FakePgCursor(self)
@@ -164,7 +176,7 @@ def test_postgres_store_applies_001_init_idempotently() -> None:
 
 
 def test_postgres_store_detects_migration_checksum_drift() -> None:
-    fake_conn = _FakePgConn()
+    fake_conn = _FakePgConn(column_dim=1536)
     fake_conn.applied["001"] = "tampered-checksum"
 
     with PostgresContextStore(
@@ -175,6 +187,35 @@ def test_postgres_store_detects_migration_checksum_drift() -> None:
         with pytest.raises(MigrationError, match="Checksum mismatch"):
             store.migrate()
         assert fake_conn.rollbacks == 1
+
+
+def test_postgres_store_migrates_embedding_dimension_safely() -> None:
+    """Changing ORG_CONTEXT_EMBED_DIM (e.g. 1536 -> 1024) atomically alters
+    context_chunks.embedding, rebuilds HNSW, clears stale vectors, and updates
+    001's checksum while remaining fail-closed against arbitrary tampering.
+    """
+    fake_conn = _FakePgConn(column_dim=1536)
+    migs_1536 = discover_migrations(embedding_dimension=1536)
+    for m in migs_1536:
+        fake_conn.applied[m.version] = m.checksum
+
+    with PostgresContextStore(
+        "postgresql://cnpg-rw:5432/orgctx",
+        embedding_dimension=1024,
+        auto_migrate=False,
+        connect_fn=lambda _url: fake_conn,
+    ) as store:
+        applied = store.migrate()
+        assert applied == ["001:dim=1024"]
+        assert fake_conn.column_dim == 1024
+        sqls = [sql for sql, _ in fake_conn.executed]
+        assert any("DROP INDEX IF EXISTS idx_context_chunks_embedding_hnsw" in s for s in sqls)
+        assert any("UPDATE context_chunks SET embedding = NULL" in s for s in sqls)
+        assert any("ALTER TABLE context_chunks ALTER COLUMN embedding TYPE vector(1024)" in s for s in sqls)
+        assert any("USING hnsw (embedding vector_cosine_ops)" in s for s in sqls)
+
+        # Subsequent migrate is a zero-op because 001's checksum now matches 1024.
+        assert store.migrate() == []
 
 
 def test_postgres_store_rolls_back_on_migration_sql_error() -> None:
