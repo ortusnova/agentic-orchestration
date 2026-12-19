@@ -363,6 +363,31 @@ func TestBaselineCoordinationCompatCohortFanOutGatingAndCircuitBreaker(t *testin
 	if !strings.Contains(rep3.Results[0].CheckRun.Output.Text, "bad kernel") {
 		t.Fatalf("expected refresh error in Check Run output: %+v", rep3.Results[0].CheckRun.Output)
 	}
+
+	// Recovery test: once an online worker advertises poisonedOSHash as fresh
+	// (e.g., via another HA replica or manual recovery), the stale in-memory
+	// circuit breaker must auto-clear and unblock new PRs.
+	ghSrv.prsByRepo["acme/infra"] = []PullRequest{
+		{Number: 57, HeadSHA: "cccccccccccccccccccccccccccccccccccccccc"},
+	}
+	ghSrv.filesByPR["acme/infra#57"] = []ChangedFile{{Filename: "lib/k8s/verify.sh"}}
+	disp.workers = []WorkerInfo{
+		mkWorker("nixos-big", poisonedOSHash, "compat-nixos", "fresh", 64),
+		mkWorker("nixos-peer", newOSHash, "compat-nixos", "fresh", 32),
+	}
+	beforeRehearsals := len(disp.rehearsals)
+	beforePulls := len(disp.refreshes)
+
+	rep4 := poller.PollOnce(t.Context())
+	if len(rep4.Errors) != 0 {
+		t.Fatalf("sweep 4 errors after worker recovered fresh = %v", rep4.Errors)
+	}
+	if len(disp.rehearsals) != beforeRehearsals+1 || disp.rehearsals[beforeRehearsals].TargetOSLayerHash != poisonedOSHash {
+		t.Fatalf("expected recovered worker to clear stale circuit breaker and dispatch rehearsal, got rehearsals=%+v", disp.rehearsals)
+	}
+	if len(disp.refreshes) != beforePulls+1 || disp.refreshes[beforePulls].WorkerID != "nixos-peer" || disp.refreshes[beforePulls].Mode != RefreshModePull {
+		t.Fatalf("expected cleared breaker to resume S3-pull fan-out to stale peer, got refreshes=%+v", disp.refreshes)
+	}
 }
 
 func TestBoundaryPathsScopingCompletesSuccessNonDeadlockingAndGatesBoundaries(t *testing.T) {

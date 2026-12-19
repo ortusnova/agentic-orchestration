@@ -109,16 +109,6 @@ func (p *Poller) coordinateBaselines(ctx context.Context) (BaselineCoordStatus, 
 		return status, nil
 	}
 
-	// Check circuit breaker before inspecting/dispatching refreshes.
-	p.baselineMu.Lock()
-	breaker := p.refreshBreakers[targetOS]
-	p.baselineMu.Unlock()
-	if breaker.ConsecutiveFailures >= p.maxRefreshFailures {
-		status.CircuitTripped = true
-		status.CircuitError = firstNonEmpty(breaker.LastError, fmt.Sprintf("warm-baseline-refresh failed %d consecutive times for %s", breaker.ConsecutiveFailures, targetOS))
-		return status, nil
-	}
-
 	if p.workerLister == nil {
 		return status, fmt.Errorf("cirehearsal: worker lister is required when baseline coordination is enabled")
 	}
@@ -171,6 +161,28 @@ func (p *Poller) coordinateBaselines(ctx context.Context) (BaselineCoordStatus, 
 		}
 	}
 	status.OnlineWorkerCount = len(online)
+
+	// Inspect the per-hash refresh circuit breaker AFTER checking live workers:
+	// if an online worker already advertises targetOS as fresh (for example via
+	// another HA replica or operator recovery), clear stale tripped state so PRs
+	// are never deadlocked behind an already-recovered baseline.
+	p.baselineMu.Lock()
+	breaker := p.refreshBreakers[targetOS]
+	if status.HasFreshWorker && breaker.ConsecutiveFailures > 0 {
+		delete(p.refreshBreakers, targetOS)
+		breaker = hashBreakerState{}
+		p.baselineMu.Unlock()
+		p.log.Info("cleared stale baseline refresh circuit breaker: online worker already fresh",
+			slog.String("baseline", p.baselineName),
+			slog.String("target_os_layer_hash", targetOS))
+	} else {
+		p.baselineMu.Unlock()
+	}
+	if !status.HasFreshWorker && breaker.ConsecutiveFailures >= p.maxRefreshFailures {
+		status.CircuitTripped = true
+		status.CircuitError = firstNonEmpty(breaker.LastError, fmt.Sprintf("warm-baseline-refresh failed %d consecutive times for %s", breaker.ConsecutiveFailures, targetOS))
+		return status, nil
+	}
 
 	if len(online) == 0 || p.refreshDispatcher == nil {
 		return status, nil
