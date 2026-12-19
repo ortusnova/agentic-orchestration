@@ -463,3 +463,310 @@ func TestProbeProviderCustodyAndCIRehearsalFakeFixturesGate(t *testing.T) {
 		t.Fatalf("expected fake-fixtures ci-rehearsal probe to execute trigger")
 	}
 }
+
+func TestFlowCIRehearsalRequiresCapability(t *testing.T) {
+	root := repoRootFromE2ETest(t)
+	reg, err := LoadRegistry(filepath.Join(root, "e2e", "flows.yaml"), nil)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	for _, prof := range []string{"default", "local"} {
+		spec, ok := reg.Profiles[prof]
+		if !ok {
+			t.Fatalf("profile %q missing from e2e/flows.yaml", prof)
+		}
+		if !slices.Contains(spec.Capabilities, "ci-rehearsal") {
+			t.Fatalf("profile %q capabilities = %v, want ci-rehearsal", prof, spec.Capabilities)
+		}
+	}
+	var found bool
+	for _, f := range reg.Flows {
+		if f.ID == "flow.ci.rehearsal_trigger_and_fail_closed" {
+			found = true
+			if !slices.Contains(f.Requires, "ci-rehearsal") {
+				t.Fatalf("flow.ci.rehearsal_trigger_and_fail_closed requires = %v, want ci-rehearsal", f.Requires)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("flow.ci.rehearsal_trigger_and_fail_closed not found in e2e/flows.yaml")
+	}
+}
+
+func TestProbeContextOrgContextOperatorTokenAndDummyLLMPlumbing(t *testing.T) {
+	const (
+		opTok   = "op-tok"
+		ctrlTok = "ctrl-tok"
+	)
+	var egressStatus int
+	var egressCode string
+
+	orgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+opTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req["id"],
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}, "isError": false},
+		})
+	}))
+	defer orgSrv.Close()
+
+	egressSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/llm/embeddings" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+ctrlTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(egressStatus)
+		if egressCode != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": egressCode, "message": "upstream"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	defer egressSrv.Close()
+
+	r, err := NewRunner(Config{
+		ControlURL:       orgSrv.URL,
+		EgressURL:        egressSrv.URL,
+		OrgContextURL:    orgSrv.URL,
+		AuthMode:         "bearer",
+		AllowDummyLLMKey: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.operatorToken = opTok
+	r.controlToken = ctrlTok
+	r.capSet = map[string]struct{}{"org-context": {}}
+
+	// 502 upstream_unavailable passes in dummy-key plumbing mode.
+	egressStatus = http.StatusBadGateway
+	egressCode = "upstream_unavailable"
+	res, err := probeContextOrgContextEmbeddings(context.Background(), r, FlowSpec{})
+	if err != nil {
+		t.Fatalf("dummy-key 502 upstream_unavailable failed: %v", err)
+	}
+	if !strings.Contains(res.Detail, "dummy-key mode") {
+		t.Fatalf("expected dummy-key note in detail, got %q", res.Detail)
+	}
+	if got, _ := res.Artifacts["egress_embeddings_plumbing_only"].(bool); !got {
+		t.Fatalf("expected egress_embeddings_plumbing_only=true, got %v", res.Artifacts)
+	}
+
+	// Non-upstream_unavailable 502 still fails closed.
+	egressStatus = http.StatusBadGateway
+	egressCode = "other_error"
+	if _, err := probeContextOrgContextEmbeddings(context.Background(), r, FlowSpec{}); err == nil {
+		t.Fatalf("expected non-upstream_unavailable 502 to fail")
+	}
+
+	// 403 on egress still fails closed.
+	egressStatus = http.StatusForbidden
+	egressCode = ""
+	if _, err := probeContextOrgContextEmbeddings(context.Background(), r, FlowSpec{}); err == nil {
+		t.Fatalf("expected 403 on egress embeddings to fail")
+	}
+}
+
+func TestProbePlanningSpecPRsOfflineForge(t *testing.T) {
+	const opTok = "op-tok"
+	specStatus := http.StatusBadGateway
+	specCode := "forge_error"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+opTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+		case "/api/v1/plan/status", "/api/v1/deliveries", "/api/v1/backlog/next", "/api/v1/planning-store/snapshot":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/v1/spec-prs":
+			w.WriteHeader(specStatus)
+			if specStatus == http.StatusOK {
+				_ = json.NewEncoder(w).Encode(map[string]any{"prs": []any{}})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": specCode, "message": "forge 401"}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Default strict mode rejects 502 forge_error.
+	rStrict, err := NewRunner(Config{ControlURL: srv.URL, AuthMode: "bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rStrict.operatorToken = opTok
+	if _, err := probePlanningProjectsGraphSyncAndSpecPRs(context.Background(), rStrict, FlowSpec{}); err == nil {
+		t.Fatalf("expected strict mode to reject 502 forge_error")
+	}
+
+	// Offline forge mode accepts typed 502 forge_error.
+	rOffline, err := NewRunner(Config{ControlURL: srv.URL, AuthMode: "bearer", AllowOfflineForge: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rOffline.operatorToken = opTok
+	res, err := probePlanningProjectsGraphSyncAndSpecPRs(context.Background(), rOffline, FlowSpec{})
+	if err != nil {
+		t.Fatalf("offline-forge mode failed on typed 502 forge_error: %v", err)
+	}
+	if !strings.Contains(res.Detail, "offline-forge") {
+		t.Fatalf("expected offline-forge note in detail, got %q", res.Detail)
+	}
+
+	// Even in offline-forge mode, 502 with a different error code fails.
+	specCode = "internal_error"
+	if _, err := probePlanningProjectsGraphSyncAndSpecPRs(context.Background(), rOffline, FlowSpec{}); err == nil {
+		t.Fatalf("expected offline-forge mode to reject non-forge_error 502")
+	}
+}
+
+func TestProbeStewardsPropagateDeployEnv(t *testing.T) {
+	var mu sync.Mutex
+	seenEnv := map[string]string{}
+
+	hatchetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/workflow-runs/trigger") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			wf := asString(body["workflowName"])
+			input, _ := body["input"].(map[string]any)
+			mu.Lock()
+			seenEnv[wf] = asString(input["deploy_env"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"workflowRunId": "run-" + wf})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/stable/workflow-runs/") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"run": map[string]any{"status": "COMPLETED"}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer hatchetSrv.Close()
+
+	r, err := NewRunner(Config{
+		ControlURL:    hatchetSrv.URL,
+		HatchetURL:    hatchetSrv.URL,
+		HatchetTenant: "tenant-1",
+		DeployEnv:     "prod",
+		TargetRepo:    "org/repo",
+		AuthMode:      "bearer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.hatchetToken = "h-tok"
+
+	if _, err := probeStewardPlannerSpecReleaseRuns(context.Background(), r, FlowSpec{}); err != nil {
+		t.Fatalf("probeStewardPlannerSpecReleaseRuns: %v", err)
+	}
+	if _, err := probeStewardOpsRepairRun(context.Background(), r, FlowSpec{}); err != nil {
+		t.Fatalf("probeStewardOpsRepairRun: %v", err)
+	}
+
+	for _, wf := range []string{"planner-steward", "spec-steward", "release-steward", "ops-repair"} {
+		if got := seenEnv[wf]; got != "prod" {
+			t.Fatalf("workflow %s deploy_env = %q, want %q", wf, got, "prod")
+		}
+	}
+}
+
+func TestProbeMCPStdioDispatchCapabilityGate(t *testing.T) {
+	const opTok = "op-tok"
+	var mu sync.Mutex
+	var sawDispatch bool
+	var sawCancel bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mcp/ro/factory-state", "/mcp/ro/cluster-ro":
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  map[string]any{"content": []any{}, "isError": false},
+			})
+		case "/mcp/remote":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch asString(req["method"]) {
+			case "initialize":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{}})
+			case "tools/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"tools": []any{map[string]any{"name": "dispatch_task"}}}})
+			case "tools/call":
+				params, _ := req["params"].(map[string]any)
+				switch asString(params["name"]) {
+				case "dispatch_task":
+					mu.Lock()
+					sawDispatch = true
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"structuredContent": map[string]any{"task_id": "t-1"}}})
+				case "task_status":
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"structuredContent": map[string]any{"status": "queued"}}})
+				case "cancel_task":
+					mu.Lock()
+					sawCancel = true
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{}})
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Without k8s-sandbox: initialize + tools/list + /mcp/ro/* 401 + factory-state + cluster-ro run, dispatch_task skipped.
+	rNoSandbox, err := NewRunner(Config{ControlURL: srv.URL, TargetRepo: "org/repo", AuthMode: "bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rNoSandbox.operatorToken = opTok
+	rNoSandbox.controlToken = opTok
+	rNoSandbox.capSet = map[string]struct{}{}
+	resNo, err := probeMCPStdioDispatchAndReadonlySecurity(context.Background(), rNoSandbox, FlowSpec{})
+	if err != nil {
+		t.Fatalf("without k8s-sandbox: %v", err)
+	}
+	if sawDispatch || sawCancel {
+		t.Fatalf("expected dispatch_task/cancel_task skipped without k8s-sandbox, sawDispatch=%v sawCancel=%v", sawDispatch, sawCancel)
+	}
+	if !strings.Contains(resNo.Detail, "skipped without k8s-sandbox") {
+		t.Fatalf("expected skip note in detail, got %q", resNo.Detail)
+	}
+
+	// With k8s-sandbox: full dispatch_task -> task_status -> cancel_task runs.
+	rSandbox, err := NewRunner(Config{ControlURL: srv.URL, TargetRepo: "org/repo", AuthMode: "bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rSandbox.operatorToken = opTok
+	rSandbox.controlToken = opTok
+	rSandbox.capSet = map[string]struct{}{"k8s-sandbox": {}}
+	if _, err := probeMCPStdioDispatchAndReadonlySecurity(context.Background(), rSandbox, FlowSpec{}); err != nil {
+		t.Fatalf("with k8s-sandbox: %v", err)
+	}
+	if !sawDispatch || !sawCancel {
+		t.Fatalf("expected dispatch_task/cancel_task with k8s-sandbox, sawDispatch=%v sawCancel=%v", sawDispatch, sawCancel)
+	}
+}

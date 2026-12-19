@@ -92,27 +92,41 @@ func probePlanningProjectsGraphSyncAndSpecPRs(ctx context.Context, r *Runner, _ 
 			}
 		}
 	}
+	specPROfflineForge := false
 	if specPRCount < 0 {
 		sst, sdoc, sraw, serr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/spec-prs?limit=10", operator, nil, nil)
 		if serr != nil {
 			return ProbeResult{}, fmt.Errorf("GET /api/v1/spec-prs: %w", serr)
 		}
-		if sst != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("GET /api/v1/spec-prs returned HTTP %d: %s", sst, truncateStr(string(sraw), 200))
+		errCode := ""
+		if errObj, ok := sdoc["error"].(map[string]any); ok {
+			errCode = asString(errObj["code"])
 		}
-		if prs, ok := sdoc["prs"].([]any); ok {
+		if sst == http.StatusBadGateway && r.cfg.AllowOfflineForge && errCode == "forge_error" {
+			specPROfflineForge = true
+			specPRCount = 0
+		} else if sst != http.StatusOK {
+			return ProbeResult{}, fmt.Errorf("GET /api/v1/spec-prs returned HTTP %d: %s", sst, truncateStr(string(sraw), 200))
+		} else if prs, ok := sdoc["prs"].([]any); ok {
 			specPRCount = len(prs)
 		} else {
 			specPRCount = 0
 		}
 	}
 
+	detail := fmt.Sprintf("projects=%d (inspected=%q graph/validation/sync-retry ok); planning endpoints ok; spec-prs=%d", len(slugs), inspectedSlug, specPRCount)
+	artifacts := map[string]any{
+		"project_count":  len(slugs),
+		"inspected_slug": inspectedSlug,
+		"spec_pr_count":  specPRCount,
+	}
+	if specPROfflineForge {
+		detail += " (offline-forge: typed 502 forge_error)"
+		artifacts["spec_prs_offline_forge"] = true
+	}
+
 	return ProbeResult{
-		Detail: fmt.Sprintf("projects=%d (inspected=%q graph/validation/sync-retry ok); planning endpoints ok; spec-prs=%d", len(slugs), inspectedSlug, specPRCount),
-		Artifacts: map[string]any{
-			"project_count":  len(slugs),
-			"inspected_slug": inspectedSlug,
-			"spec_pr_count":  specPRCount,
-		},
+		Detail:    detail,
+		Artifacts: artifacts,
 	}, nil
 }

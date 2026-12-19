@@ -21,6 +21,7 @@ profiles:
       - fault-injection
       - org-context
       - fake-fixtures
+      - ci-rehearsal
   local:
     description: Local kind split-role dev stack with Dex OIDC SSO and offline fixtures.
     capabilities:
@@ -29,6 +30,7 @@ profiles:
       - fault-injection
       - org-context
       - fake-fixtures
+      - ci-rehearsal
 
 ratchet:
   default: 90.0
@@ -390,7 +392,8 @@ flows:
     priority: P1
     tier: behavioral_e2e
     probe: probe.ci.rehearsal_trigger_and_fail_closed
-    requires: []
+    requires:
+      - ci-rehearsal
     covers:
       roles:
         - control

@@ -236,7 +236,7 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		return ProbeResult{}, fmt.Errorf("unauthenticated POST %s expected HTTP 401, got %d", mcpURL, unauthSt)
 	}
 
-	actor, err := r.ResolveActor(ctx, "control")
+	actor, err := r.ResolveActor(ctx, "operator")
 	if err != nil {
 		return ProbeResult{}, err
 	}
@@ -301,6 +301,10 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 	}
 
 	embedDelta := 0
+	detail := "org-context 401 fail-closed + sources + hybrid search ok"
+	artifacts := map[string]any{
+		"embeddings_delta": embedDelta,
+	}
 	if r.HasCapability("fake-fixtures") {
 		reqs, ferr := r.fakeLLMRequests(ctx)
 		if ferr != nil {
@@ -310,13 +314,49 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		if embedDelta <= 0 {
 			return ProbeResult{}, fmt.Errorf("expected >=1 /v1/embeddings request in fake-llm via ao-egress, observed delta=%d", embedDelta)
 		}
+		artifacts["embeddings_delta"] = embedDelta
+		detail = fmt.Sprintf("org-context 401 fail-closed + sources + hybrid search ok (embeddings_delta=%d)", embedDelta)
+	} else if r.cfg.AllowDummyLLMKey && r.cfg.EgressURL != "" {
+		ctrlActor, cerr := r.ResolveActor(ctx, "control")
+		if cerr != nil {
+			return ProbeResult{}, cerr
+		}
+		egressEmbedURL := strings.TrimRight(r.cfg.EgressURL, "/") + "/v1/llm/embeddings"
+		embedBody := map[string]any{
+			"model": "embed",
+			"input": "e2e embeddings plumbing probe",
+		}
+		egUnauthSt, _, _, uerr := r.doJSON(ctx, http.MethodPost, egressEmbedURL, nil, nil, embedBody)
+		if uerr != nil {
+			return ProbeResult{}, fmt.Errorf("unauthenticated POST %s: %w", egressEmbedURL, uerr)
+		}
+		if egUnauthSt != http.StatusUnauthorized {
+			return ProbeResult{}, fmt.Errorf("unauthenticated POST %s expected HTTP 401, got %d", egressEmbedURL, egUnauthSt)
+		}
+		egAuthSt, egDoc, egRaw, aerr := r.doJSON(ctx, http.MethodPost, egressEmbedURL, ctrlActor, nil, embedBody)
+		if aerr != nil {
+			return ProbeResult{}, fmt.Errorf("authenticated POST %s: %w", egressEmbedURL, aerr)
+		}
+		egErrCode := ""
+		if errObj, ok := egDoc["error"].(map[string]any); ok {
+			egErrCode = asString(errObj["code"])
+		}
+		if egAuthSt != http.StatusOK && !(egAuthSt == http.StatusBadGateway && egErrCode == "upstream_unavailable") {
+			return ProbeResult{}, fmt.Errorf(
+				"authenticated POST %s expected HTTP 200 or 502 upstream_unavailable (dummy-key plumbing), got HTTP %d: %s",
+				egressEmbedURL, egAuthSt, truncateStr(string(egRaw), 200),
+			)
+		}
+		artifacts["egress_embeddings_status"] = egAuthSt
+		artifacts["egress_embeddings_plumbing_only"] = egAuthSt != http.StatusOK
+		detail = fmt.Sprintf("org-context 401 fail-closed + sources + hybrid search ok; egress /v1/llm/embeddings 401/routed(HTTP %d, dummy-key mode)", egAuthSt)
+	} else {
+		detail = fmt.Sprintf("org-context 401 fail-closed + sources + hybrid search ok (embeddings_delta=%d)", embedDelta)
 	}
 
 	return ProbeResult{
-		Detail: fmt.Sprintf("org-context 401 fail-closed + sources + hybrid search ok (embeddings_delta=%d)", embedDelta),
-		Artifacts: map[string]any{
-			"embeddings_delta": embedDelta,
-		},
+		Detail:    detail,
+		Artifacts: artifacts,
 	}, nil
 }
 
