@@ -220,6 +220,29 @@ type Hatchet struct {
 	// in-pack rehearsal command.
 	CIRehearsalCommand []string `json:"ci_rehearsal_command,omitempty"`
 
+	// BaselineName optionally names the canonical warm nested-VM baseline
+	// managed by this worker (default: "ci-base").
+	BaselineName string `json:"baseline_name,omitempty"`
+
+	// BaselineCompatHash optionally pins this worker's host storage
+	// compatibility hash so nested workers advertise their compat cohort even
+	// when the local baseline directory is missing on disk.
+	BaselineCompatHash string `json:"baseline_compat_hash,omitempty"`
+
+	// BaselineRefreshCommand optionally names a deployment-provided executable
+	// and arguments (argv[0] must be an absolute path) executed inside a real
+	// worker slot by the Hatchet warm-baseline-refresh workflow.
+	BaselineRefreshCommand []string `json:"baseline_refresh_command,omitempty"`
+
+	// OrphanGCCommand optionally names a deployment-provided executable and
+	// arguments (argv[0] must be an absolute path) invoked periodically by
+	// worker-daemon's in-process orphan sandbox GC ticker (default every 5m).
+	OrphanGCCommand []string `json:"orphan_gc_command,omitempty"`
+
+	// OrphanGCInterval optionally overrides the in-process orphan GC ticker
+	// cadence (default: 5m).
+	OrphanGCInterval Duration `json:"orphan_gc_interval,omitempty"`
+
 	// ControlTokenFile optionally names an absolute path to a bearer token
 	// authenticating ao-control bundle, checkpoint, review, egress, and session
 	// callback requests (defaults to ACPGateway.TokenFile, then TokenFile).
@@ -910,15 +933,36 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	if h.ReleaseStewardConfig != "" && (!filepath.IsAbs(h.ReleaseStewardConfig) || strings.ContainsRune(h.ReleaseStewardConfig, 0)) {
 		return fieldError("hatchet.release_steward_config", "must be an absolute path")
 	}
-	if len(h.CIRehearsalCommand) > 0 {
-		if !filepath.IsAbs(h.CIRehearsalCommand[0]) || strings.ContainsRune(h.CIRehearsalCommand[0], 0) {
-			return fieldError("hatchet.ci_rehearsal_command", "argv[0] must be an absolute path")
-		}
-		for i, arg := range h.CIRehearsalCommand {
-			if strings.ContainsRune(arg, 0) {
-				return fieldError("hatchet.ci_rehearsal_command", fmt.Sprintf("argument %d contains NUL byte", i))
+	for _, cmdSpec := range []struct {
+		field string
+		argv  []string
+	}{
+		{"hatchet.ci_rehearsal_command", h.CIRehearsalCommand},
+		{"hatchet.baseline_refresh_command", h.BaselineRefreshCommand},
+		{"hatchet.orphan_gc_command", h.OrphanGCCommand},
+	} {
+		if len(cmdSpec.argv) > 0 {
+			if !filepath.IsAbs(cmdSpec.argv[0]) || strings.ContainsRune(cmdSpec.argv[0], 0) {
+				return fieldError(cmdSpec.field, "argv[0] must be an absolute path")
+			}
+			for i, arg := range cmdSpec.argv {
+				if strings.ContainsRune(arg, 0) {
+					return fieldError(cmdSpec.field, fmt.Sprintf("argument %d contains NUL byte", i))
+				}
 			}
 		}
+	}
+	if h.BaselineName != "" && !workerIDPattern.MatchString(h.BaselineName) {
+		return fieldError("hatchet.baseline_name", fmt.Sprintf("invalid baseline_name %q", h.BaselineName))
+	}
+	if h.BaselineCompatHash != "" && !labelValuePattern.MatchString(h.BaselineCompatHash) {
+		return fieldError("hatchet.baseline_compat_hash", fmt.Sprintf("invalid baseline_compat_hash %q", h.BaselineCompatHash))
+	}
+	if h.OrphanGCInterval.err != nil {
+		return fieldError("hatchet.orphan_gc_interval", h.OrphanGCInterval.err.Error())
+	}
+	if h.OrphanGCInterval != (Duration{}) && (!isFiniteNonNeg(h.OrphanGCInterval.Seconds) || h.OrphanGCInterval.Seconds > maxDurationSeconds) {
+		return fieldError("hatchet.orphan_gc_interval", fmt.Sprintf("must be a non-negative finite duration up to %gs", maxDurationSeconds))
 	}
 	if h.ACPGateway != nil {
 		if err := h.ACPGateway.normalize(); err != nil {
@@ -959,6 +1003,21 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		return fieldError("hatchet.webdav_space_prefix", fmt.Sprintf("invalid prefix %q", h.WebDAVSpacePrefix))
 	}
 	return nil
+}
+
+// DefaultBaselineName is the canonical warm nested-VM baseline name when
+// hatchet.baseline_name is omitted from worker.json.
+const DefaultBaselineName = "ci-base"
+
+// EffectiveBaselineName returns the configured warm baseline name, defaulting
+// to DefaultBaselineName ("ci-base").
+func (h *Hatchet) EffectiveBaselineName() string {
+	if h != nil {
+		if name := strings.TrimSpace(h.BaselineName); name != "" {
+			return name
+		}
+	}
+	return DefaultBaselineName
 }
 
 func (g *HatchetACPGateway) normalize() error {

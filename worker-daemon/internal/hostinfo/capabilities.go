@@ -28,6 +28,7 @@ const (
 // on disk from <baselinesDir>/<name>/baseline.json.
 type WarmBaseline struct {
 	Name              string `json:"name"`
+	OSLayerHash       string `json:"os_layer_hash,omitempty"`
 	StorageCompatHash string `json:"storage_compat_hash,omitempty"`
 }
 
@@ -193,13 +194,22 @@ func readBaselineMetadata(name, path string) (WarmBaseline, bool) {
 		return WarmBaseline{}, false
 	}
 	var doc struct {
+		OSLayerHash       string `json:"os_layer_hash"`
+		InputsHash        string `json:"inputs_hash"`
 		StorageCompatHash string `json:"storage_compat_hash"`
 	}
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return WarmBaseline{}, false
 	}
+	osHash := strings.TrimSpace(doc.OSLayerHash)
+	if osHash == "" {
+		if legacy := strings.TrimSpace(doc.InputsHash); strings.HasPrefix(legacy, "vm-") {
+			osHash = strings.TrimSpace(strings.TrimPrefix(legacy, "vm-"))
+		}
+	}
 	return WarmBaseline{
 		Name:              name,
+		OSLayerHash:       osHash,
 		StorageCompatHash: strings.TrimSpace(doc.StorageCompatHash),
 	}, true
 }
