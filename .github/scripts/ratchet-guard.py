@@ -22,9 +22,14 @@ Design invariants:
 4. Solo-maintainer bootstrap handling: GitHub forbids self-reviewing your own
    PR. When a PR author is a non-bot human AND is the sole CODEOWNER for every
    flagged path (no other individual or team owners), the guard STILL fails
-   closed by default, but accepts a human-applied `ratchet-approved` label
-   verified via the issue events audit trail (`actor.type == "User"`,
-   `actor in human_owners`, write/maintain/admin permission). Bot-authored PRs
+   closed by default, but accepts category-scoped human-applied labels verified
+   via the issue events audit trail (`actor.type == "User"`,
+   `actor in human_owners`, write/maintain/admin permission):
+   - `ratchet-approved` strictly for loosened/removed numeric performance or
+     budget ratchets.
+   - `arch-approved` strictly for architecture / CODEOWNERS-protected
+     governance edits (`.ael/`, `.github/CODEOWNERS`, `pkg/workclass/`, etc.).
+   If a PR touches both categories, BOTH labels are required. Bot-authored PRs
    NEVER qualify for label approval and ALWAYS require a human CODEOWNER
    `APPROVED` review on exact `HEAD`.
 
@@ -50,6 +55,7 @@ from typing import Any
 
 DEFAULT_API_BASE = "https://api.github.com"
 DEFAULT_APPROVAL_LABEL = "ratchet-approved"
+DEFAULT_ARCH_APPROVAL_LABEL = "arch-approved"
 ALLOWED_PERMISSIONS = frozenset({"admin", "write"})
 DISALLOWED_ROLES = frozenset({"read", "triage", "none"})
 
@@ -141,6 +147,7 @@ class FlaggedFile:
     path: str
     reasons: tuple[str, ...]
     owners: tuple[str, ...]
+    category: str = "architecture"  # "ratchet" | "architecture"
 
 
 @dataclass
@@ -1263,6 +1270,7 @@ def verify_human_codeowner_approval(
     flagged_files: list[FlaggedFile],
     token: str,
     approval_label: str = DEFAULT_APPROVAL_LABEL,
+    arch_approval_label: str = DEFAULT_ARCH_APPROVAL_LABEL,
     api_base: str = DEFAULT_API_BASE,
     base_codeowners_present: bool = True,
     request_fn: RequestFn = default_request_fn,
@@ -1369,9 +1377,10 @@ def verify_human_codeowner_approval(
     # -----------------------------------------------------------------------
     # GitHub does not allow a human PR author to approve their own PR. When
     # pr_author is a non-bot human AND is the sole CODEOWNER for every
-    # uncovered path (or CODEOWNERS is not yet present on base), accept a
-    # human-applied `ratchet-approved` label verified via the issue events
-    # audit trail. NEVER accept labels for bot-authored PRs!
+    # uncovered path (or CODEOWNERS is not yet present on base), accept
+    # category-scoped human-applied labels verified via the issue events
+    # audit trail (`ratchet-approved` for numeric ratchets, `arch-approved`
+    # for architecture/governance edits). NEVER accept labels for bot PRs!
     if author_is_human and pr_author:
         sole_owner_eligible = True
         for flagged in uncovered:
@@ -1396,20 +1405,34 @@ def verify_human_codeowner_approval(
                     break
 
         if sole_owner_eligible:
-            label_ok, label_msg = _verify_solo_maintainer_label(
-                repo=repo,
-                pr_number=pr_number,
-                pr_data=pr_data,
-                allowed_actor=pr_author.lower(),
-                approval_label=approval_label,
-                token=token,
-                api_base=api_base,
-                request_fn=request_fn,
-                perm_cache=perm_cache,
-            )
-            if label_ok:
-                return True, "solo-maintainer-label", label_msg
-            rejected_notes.append(label_msg)
+            required_labels: list[str] = []
+            if any(f.category == "ratchet" for f in uncovered):
+                required_labels.append(approval_label)
+            if any(f.category != "ratchet" for f in uncovered):
+                if arch_approval_label not in required_labels:
+                    required_labels.append(arch_approval_label)
+
+            verified_msgs: list[str] = []
+            all_labels_ok = True
+            for req_label in required_labels:
+                label_ok, label_msg = _verify_solo_maintainer_label(
+                    repo=repo,
+                    pr_number=pr_number,
+                    pr_data=pr_data,
+                    allowed_actor=pr_author.lower(),
+                    approval_label=req_label,
+                    token=token,
+                    api_base=api_base,
+                    request_fn=request_fn,
+                    perm_cache=perm_cache,
+                )
+                if label_ok:
+                    verified_msgs.append(label_msg)
+                else:
+                    all_labels_ok = False
+                    rejected_notes.append(label_msg)
+            if all_labels_ok and verified_msgs:
+                return True, "solo-maintainer-label", "; ".join(verified_msgs)
 
     missing_desc = "; ".join(
         f"{f.path} (owners: {', '.join(f.owners) if f.owners else 'repo maintainer'})"
@@ -1513,6 +1536,7 @@ def evaluate_ratchet_guard(
     pr_number: int = 0,
     token: str = "",
     approval_label: str = DEFAULT_APPROVAL_LABEL,
+    arch_approval_label: str = DEFAULT_ARCH_APPROVAL_LABEL,
     api_base: str = DEFAULT_API_BASE,
     run_git: GitRunner | None = None,
     request_fn: RequestFn | None = None,
@@ -1584,7 +1608,7 @@ def evaluate_ratchet_guard(
                     for m in l_list
                 )
                 result.flagged_files.append(
-                    FlaggedFile(path=rel_path, reasons=reasons, owners=base_owners)
+                    FlaggedFile(path=rel_path, reasons=reasons, owners=base_owners, category="ratchet")
                 )
             continue
 
@@ -1596,7 +1620,7 @@ def evaluate_ratchet_guard(
                 else "protected governance path modified"
             )
             result.flagged_files.append(
-                FlaggedFile(path=rel_path, reasons=(reason,), owners=base_owners)
+                FlaggedFile(path=rel_path, reasons=(reason,), owners=base_owners, category="architecture")
             )
 
     if not result.flagged_files:
@@ -1618,6 +1642,7 @@ def evaluate_ratchet_guard(
         flagged_files=result.flagged_files,
         token=token,
         approval_label=approval_label,
+        arch_approval_label=arch_approval_label,
         api_base=api_base,
         base_codeowners_present=base_codeowners_present,
         request_fn=request_fn,
@@ -1717,7 +1742,12 @@ def main(
     parser.add_argument(
         "--approval-label",
         default=DEFAULT_APPROVAL_LABEL,
-        help="Solo-maintainer bootstrap approval label (never accepted for bot PRs)",
+        help="Solo-maintainer bootstrap approval label for loosened numeric ratchets (never accepted for bot PRs)",
+    )
+    parser.add_argument(
+        "--arch-approval-label",
+        default=DEFAULT_ARCH_APPROVAL_LABEL,
+        help="Solo-maintainer bootstrap approval label for architecture/governance edits (never accepted for bot PRs)",
     )
     parser.add_argument(
         "--summary-file",
@@ -1743,6 +1773,7 @@ def main(
         pr_number=args.pr,
         token=token,
         approval_label=args.approval_label,
+        arch_approval_label=args.arch_approval_label,
         api_base=api_base,
         run_git=run_git,
         request_fn=request_fn,
