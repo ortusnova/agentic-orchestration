@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -27,6 +28,8 @@ const (
 	GatewayResponsesPath = "/v1/llm/responses"
 	// GatewayEmbeddingsPath serves POST /v1/llm/embeddings (openai-chat).
 	GatewayEmbeddingsPath = "/v1/llm/embeddings"
+	// GatewayRerankPath serves POST /v1/llm/rerank (OpenAI/Jina/llama-server rerank).
+	GatewayRerankPath = "/v1/llm/rerank"
 	// GatewayMessagesPath serves POST /v1/llm/messages (anthropic-messages).
 	GatewayMessagesPath = "/v1/llm/messages"
 	// GatewayAnthropicMessagesV1Path serves POST /v1/llm/v1/messages for
@@ -52,7 +55,7 @@ func matchGatewayInferencePath(u *url.URL) (gatewayPath, bedrockAlias string, ok
 	}
 	p := u.Path
 	switch p {
-	case GatewayChatPath, GatewayResponsesPath, GatewayEmbeddingsPath:
+	case GatewayChatPath, GatewayResponsesPath, GatewayEmbeddingsPath, GatewayRerankPath:
 		return strings.TrimPrefix(p, "/v1/llm"), "", true
 	case GatewayMessagesPath, GatewayAnthropicMessagesV1Path, "/v1/llm/anthropic/messages", "/v1/llm/anthropic/v1/messages":
 		return "/messages", "", true
@@ -200,10 +203,14 @@ func (b *gatewayBreakers) lastFailureStatus(key string) int {
 var errClientCanceled = errors.New("gateway client context canceled")
 
 func gatewaySpanName(path string) string {
-	if path == "/embeddings" {
+	switch path {
+	case "/embeddings":
 		return "gen_ai.embeddings"
+	case "/rerank":
+		return "gen_ai.rerank"
+	default:
+		return "gen_ai.chat"
 	}
-	return "gen_ai.chat"
 }
 
 // serveGateway serves one request of the protocol-native gateway: it admits
@@ -665,7 +672,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		}
 		g.breakers.success(key)
 		retryAfter := resp.Header.Get("Retry-After")
-		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, candidate.body)
+		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, path, candidate.body)
 		out.retryAfter = retryAfter
 		out.backend = target.Backend
 		out.requested = target.Model
@@ -983,7 +990,7 @@ func reapGatewayResponse(resp *http.Response) string {
 // false) is metered by a conservative estimate over request and response bytes,
 // and a driver whose response or stream is not OpenAI's translates it into
 // canonical events first.
-func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, reqBody []byte) *gatewayOutcome {
+func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, gatewayPath string, reqBody []byte) *gatewayOutcome {
 	defer func() { _ = resp.Body.Close() }()
 	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
 	flusher, canFlush := w.(http.Flusher)
@@ -1069,6 +1076,23 @@ func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response,
 			errSnippet: strings.TrimSpace(string(body)),
 			status:     resp.StatusCode,
 			failure:    ClassifyStatus(resp.StatusCode),
+		}
+	}
+
+	if gatewayPath == "/embeddings" && resp.Header.Get("Content-Encoding") == "" {
+		if dims := gatewayRequestedEmbeddingDimensions(reqBody); dims > 0 {
+			truncated, truncErr := truncateMatryoshkaEmbeddings(body, dims, be.MatryoshkaDimensions)
+			if truncErr != nil {
+				writeGatewayError(w, truncErr)
+				if canFlush {
+					flusher.Flush()
+				}
+				return &gatewayOutcome{
+					status:     truncErr.Status,
+					errSnippet: truncErr.Message,
+				}
+			}
+			body = truncated
 		}
 	}
 
@@ -1190,4 +1214,93 @@ func gatewayRequestBodyModel(body []byte) (string, bool) {
 		return "", false
 	}
 	return fields.Model, true
+}
+
+// gatewayRequestedEmbeddingDimensions extracts a positive integer "dimensions"
+// parameter from an OpenAI /v1/embeddings request body.
+func gatewayRequestedEmbeddingDimensions(body []byte) int {
+	var fields struct {
+		Dimensions int `json:"dimensions"`
+	}
+	if err := json.Unmarshal(body, &fields); err != nil || fields.Dimensions <= 0 {
+		return 0
+	}
+	return fields.Dimensions
+}
+
+// truncateMatryoshkaEmbeddings slices float embedding vectors in an OpenAI
+// /v1/embeddings JSON response that exceed dims down to dims and L2
+// re-normalizes them — ONLY when dims is explicitly listed in the backend's
+// allowed Matryoshka dimensions. If an upstream returns vectors longer than
+// dims for a backend that does not declare Matryoshka support for dims, it
+// fails closed with HTTP 400 so non-Matryoshka embeddings are never silently
+// corrupted. Responses that already match dims, use non-float encoding, or
+// fail parsing are returned untouched.
+func truncateMatryoshkaEmbeddings(body []byte, dims int, allowed []int) ([]byte, *GatewayError) {
+	if dims <= 0 || len(body) == 0 {
+		return body, nil
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return body, nil
+	}
+	rawData, ok := root["data"]
+	if !ok {
+		return body, nil
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(rawData, &items); err != nil || len(items) == 0 {
+		return body, nil
+	}
+	modified := false
+	for i, item := range items {
+		rawVec, ok := item["embedding"]
+		if !ok {
+			continue
+		}
+		var vec []float64
+		if err := json.Unmarshal(rawVec, &vec); err != nil || len(vec) <= dims {
+			continue
+		}
+		if !slices.Contains(allowed, dims) {
+			msg := fmt.Sprintf("requested dimensions=%d does not match upstream embedding dimension %d; backend does not allow Matryoshka truncation to %d", dims, len(vec), dims)
+			if len(allowed) > 0 {
+				msg = fmt.Sprintf("requested dimensions=%d is not in allowed matryoshka_dimensions %v (upstream returned %d)", dims, allowed, len(vec))
+			}
+			return nil, &GatewayError{
+				Status:  http.StatusBadRequest,
+				Type:    "invalid_request_error",
+				Message: msg,
+			}
+		}
+		truncated := vec[:dims]
+		var sumSq float64
+		for _, v := range truncated {
+			sumSq += v * v
+		}
+		if norm := math.Sqrt(sumSq); norm > 0 {
+			for j := range truncated {
+				truncated[j] /= norm
+			}
+		}
+		encoded, err := json.Marshal(truncated)
+		if err != nil {
+			return body, nil
+		}
+		items[i]["embedding"] = encoded
+		modified = true
+	}
+	if !modified {
+		return body, nil
+	}
+	encodedData, err := json.Marshal(items)
+	if err != nil {
+		return body, nil
+	}
+	root["data"] = encodedData
+	out, err := json.Marshal(root)
+	if err != nil {
+		return body, nil
+	}
+	return out, nil
 }
