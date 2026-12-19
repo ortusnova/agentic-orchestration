@@ -437,6 +437,18 @@ ael.Decision("single_worker_binary") {
     }
 }
 
+ael.Decision("worker_coordinated_warm_caches") {
+    title = "Worker-Daemon + Hatchet + AO-Control as Sole Deployment-Agnostic Warm-Cache Coordinator"
+    statement = "worker-daemon, Hatchet, and ao-control are the sole coordinators of warm nested-VM baseline lifecycle and orphan sandbox garbage collection, configured strictly via deployment-agnostic worker.json and control-plane flags/env knobs; out-of-band systemd warm-baseline/reaper timers, inline PR baseline rebuilds, and hardcoded deployment scripts/prefixes in agentic-orchestration are forbidden."
+    rationale = "Out-of-band systemd timers and inline PR fallbacks launch heavy nested VMs outside Hatchet slot/RAM visibility, race PR rehearsals, and leak deployment-specific paths; slot-bounded Hatchet warm-baseline-refresh workflows, dynamic worker labels (baseline_ci_base_os, baseline_ci_base_compat, baseline_ci_base_state), ListWorkers freshness gating, and in-process worker GC keep scheduling atomic and portable across heterogeneous hosts."
+    governs = [ref.component("worker_daemon"), ref.component("ao_control"), ref.component("hatchet")]
+    rejected_alternatives = {
+        out_of_band_systemd_timers = "Running systemd warm-baseline-refresh or sandbox-reaper timers on worker hosts launches 28 GiB nested VMs invisible to Hatchet slot accounting and races active CI jobs."
+        inline_pr_baseline_rebuilds = "Falling back to cold 20-minute baseline rebuilds inside a PR ci-rehearsal slot starves PR queues and masks stale worker state; workers bounce mismatches with retryable ErrCapacityUnavailable instead."
+        hardcoded_deployment_scripts = "Hardcoding deployment-specific repository paths, script names, or sandbox prefixes inside worker-daemon or ao-control breaks deployment-agnostic portability."
+    }
+}
+
 ael.Decision("pure_go_core_libraries") {
     title = "Pure-Go Core Libraries (workclass_policy, slim openspec) & Retired Python Workbench"
     statement = "workclass_policy and slim pure-Go openspec are the single canonical Go libraries; Python workbench and legacy Python planlib are retired with the pruned Svelte SPA embedded directly in ao-control."
