@@ -119,6 +119,13 @@ def test_glob_filtering_excludes_lockfiles_and_binaries() -> None:
     assert should_index_path(".git/HEAD") is False
     assert should_index_path("workbench/frontend/node_modules/pkg/index.js") is False
     assert should_index_path("assets/logo.png") is False
+    assert should_index_path("control-plane/internal/egress/gateway_proxy_test.go") is False
+    assert should_index_path("org-context/tests/test_store.py") is False
+    assert should_index_path("worker-daemon/v1/workflows.pb.go") is False
+    assert should_index_path("apps/base/agent-sandbox/crds.yaml") is False
+    assert should_index_path("clusters/metal/flux-system/gotk-components.yaml") is False
+    assert should_index_path("openspec/changes/archive/2026-10-16-old/proposal.md") is False
+    assert should_index_path("go.sum") is False
 
 
 def test_source_config_rejects_embedded_credentials_and_loads_json(tmp_path: Path) -> None:
