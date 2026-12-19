@@ -63,19 +63,22 @@ func probeAOGoalStoryLifecycleAndCommands(ctx context.Context, r *Runner, _ Flow
 		return ProbeResult{}, fmt.Errorf("expected reprioritized priority 15, got %v", prio)
 	}
 
-	// 3. Story reject RBAC + lifecycle: operator gets 403, approver succeeds.
+	// 3. Story reject RBAC + lifecycle: operator gets 403 (when distinct from approver), approver succeeds.
+	distinctActors := HasDistinctActors(operator, approver)
 	rejectStoryID, err := r.createSyntheticStory(ctx, planner, goalID, fmt.Sprintf("[%s] reject-story", r.runID))
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("create reject story: %w", err)
 	}
-	opRejSt, _, _, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(rejectStoryID)+"/reject", operator, nil, map[string]any{
-		"reason": "operator should be forbidden",
-	})
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("operator reject story: %w", err)
-	}
-	if opRejSt != http.StatusForbidden {
-		return ProbeResult{}, fmt.Errorf("operator POST /api/v1/stories/{id}/reject expected HTTP 403, got %d", opRejSt)
+	if distinctActors {
+		opRejSt, _, _, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(rejectStoryID)+"/reject", operator, nil, map[string]any{
+			"reason": "operator should be forbidden",
+		})
+		if err != nil {
+			return ProbeResult{}, fmt.Errorf("operator reject story: %w", err)
+		}
+		if opRejSt != http.StatusForbidden {
+			return ProbeResult{}, fmt.Errorf("operator POST /api/v1/stories/{id}/reject expected HTTP 403, got %d", opRejSt)
+		}
 	}
 	appRejSt, _, rawRej, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(rejectStoryID)+"/reject", approver, nil, map[string]any{
 		"reason": "e2e rejection",
@@ -118,8 +121,12 @@ func probeAOGoalStoryLifecycleAndCommands(ctx context.Context, r *Runner, _ Flow
 		return ProbeResult{}, fmt.Errorf("unauthenticated workstream command expected HTTP 401, got %d", unauthCmdSt)
 	}
 
+	rejectNote := "403/200"
+	if !distinctActors {
+		rejectNote = "200; distinct-actor 403 skipped"
+	}
 	return ProbeResult{
-		Detail: fmt.Sprintf("goal=%s pause/resume/reprioritize(15); story reject(403/200)=%s cancel=%s; workstreams ok", goalID, rejectStoryID, cancelStoryID),
+		Detail: fmt.Sprintf("goal=%s pause/resume/reprioritize(15); story reject(%s)=%s cancel=%s; workstreams ok", goalID, rejectNote, rejectStoryID, cancelStoryID),
 		Artifacts: map[string]any{
 			"goal_id":         goalID,
 			"reject_story_id": rejectStoryID,

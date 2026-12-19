@@ -41,10 +41,21 @@ func probeCIRehearsalTriggerAndFailClosed(ctx context.Context, r *Runner, _ Flow
 		return ProbeResult{}, fmt.Errorf("unconfigured repo POST /api/v1/ci/rehearse expected HTTP 400, got %d", badRepoSt)
 	}
 
-	// 3. Trigger rehearsal on a real PR in fake-git (if fake-fixtures is active) or synthetic PR #1.
+	// 3. Trigger rehearsal on a real PR in fake-git only when fake-fixtures is active;
+	//    never fire `force: true` CI triggers against real repositories.
+	if !r.HasCapability("fake-fixtures") {
+		return ProbeResult{
+			Detail: fmt.Sprintf("ci-rehearsal 401/400 fail-closed ok (force trigger skipped without fake-fixtures, repo=%s)", r.cfg.TargetRepo),
+			Artifacts: map[string]any{
+				"repository":      r.cfg.TargetRepo,
+				"trigger_skipped": true,
+			},
+		}, nil
+	}
+
 	prNumber := 1
 	headSHA := "0000000000000000000000000000000000000000"
-	if r.HasCapability("fake-fixtures") && r.cfg.FakeGitURL != "" {
+	if r.cfg.FakeGitURL != "" {
 		st, _, raw, perr := r.doRaw(ctx, http.MethodGet, r.cfg.FakeGitURL+"/repos/"+r.cfg.TargetRepo+"/pulls?state=open", nil, nil)
 		if perr == nil && st == http.StatusOK {
 			var prs []map[string]any

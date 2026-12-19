@@ -23,6 +23,22 @@ type ActorAuth struct {
 	Email       string
 }
 
+// HasDistinctActors reports whether a and b represent distinct authenticated
+// identities (differing non-empty session cookies or differing non-empty bearer
+// tokens) rather than the same shared fallback bearer token.
+func HasDistinctActors(a, b *ActorAuth) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Cookie != "" && b.Cookie != "" && a.Cookie != b.Cookie {
+		return true
+	}
+	if a.BearerToken != "" && b.BearerToken != "" && a.BearerToken != b.BearerToken {
+		return true
+	}
+	return false
+}
+
 func (a *ActorAuth) applyHeaders(hdrs map[string]string, method string) {
 	if a == nil {
 		return

@@ -72,10 +72,28 @@ func probeAuthProviderCustodyAndModels(ctx context.Context, r *Runner, _ FlowSpe
 		}
 	}
 
-	// 4. `ao auth connect` -> `ao auth status` -> `ao auth revoke` lifecycle.
+	// 4. Read-only custody status check; mutate via connect/revoke only when fake-fixtures is active.
+	const testProvider = "openai"
+	if !r.HasCapability("fake-fixtures") {
+		pst, _, praw, perr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/auth/providers", operator, nil, nil)
+		if perr != nil {
+			return ProbeResult{}, fmt.Errorf("GET /api/v1/auth/providers: %w", perr)
+		}
+		if pst != http.StatusOK {
+			return ProbeResult{}, fmt.Errorf("GET /api/v1/auth/providers returned HTTP %d: %s", pst, truncateStr(string(praw), 200))
+		}
+		return ProbeResult{
+			Detail: fmt.Sprintf("models=%d; /api/v1/auth/providers read-only ok (401 fail-closed ok; mutating connect/revoke skipped without fake-fixtures)", modelCount),
+			Artifacts: map[string]any{
+				"model_count":             modelCount,
+				"mutating_checks_skipped": true,
+			},
+		}, nil
+	}
+
+	// `ao auth connect` -> `ao auth status` -> `ao auth revoke` lifecycle.
 	// In environments without OpenBao (like local kind `ao-dev`), acp-gateway
 	// returns 502 `openbao credential custody is not configured` fail-closed.
-	const testProvider = "openai"
 	custodyConfigured := true
 	connectOut, connectErr := bytes.Buffer{}, bytes.Buffer{}
 	connArgs := append([]string{

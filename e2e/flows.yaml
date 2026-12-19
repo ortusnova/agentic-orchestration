@@ -198,7 +198,8 @@ flows:
     priority: P1
     tier: behavioral_e2e
     probe: probe.hitl.escalation_sse_and_budget_override
-    requires: []
+    requires:
+      - k8s-sandbox
     covers:
       roles:
         - control
