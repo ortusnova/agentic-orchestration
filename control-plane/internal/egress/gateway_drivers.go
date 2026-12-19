@@ -38,6 +38,7 @@ func (d openAIChatDriver) DefaultCapabilities() BackendCapabilities {
 func (d openAIChatDriver) SupportsGatewayPath(gatewayPath string) bool {
 	return strings.HasSuffix(gatewayPath, "/chat/completions") ||
 		strings.HasSuffix(gatewayPath, "/embeddings") ||
+		strings.HasSuffix(gatewayPath, "/rerank") ||
 		strings.HasSuffix(gatewayPath, "/responses")
 }
 

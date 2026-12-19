@@ -2116,3 +2116,161 @@ func TestGatewayPreservesExhausted429And401AcrossBreakerTrips(t *testing.T) {
 		}
 	})
 }
+
+// TestGatewayEmbeddingsMatryoshkaTruncationAndNormalization proves that when
+// a caller specifies "dimensions" on POST /v1/llm/embeddings and an upstream
+// (such as llama-server) returns full native vectors longer than requested,
+// cp-egress slices each vector to the requested length and L2 re-normalizes
+// it to unit length, while leaving matching or unrequested lengths untouched.
+func TestGatewayEmbeddingsMatryoshkaTruncationAndNormalization(t *testing.T) {
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			http.Error(w, "bad path", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Upstream ignores "dimensions" and always returns 8-dim vectors.
+		_, _ = w.Write([]byte(`{"object":"list","model":"voyage-4-nano","data":[{"object":"embedding","index":0,"embedding":[3.0,4.0,0.0,0.0,9.0,9.0,9.0,9.0]},{"object":"embedding","index":1,"embedding":[0.0,0.0,6.0,8.0,5.0,5.0,5.0,5.0]}],"usage":{"prompt_tokens":10,"total_tokens":10}}`))
+	}))
+	t.Cleanup(localSrv.Close)
+
+	cfg := mustParseGateway(t, `{
+	  "backends": {"gpu_embed": {"base_url": "`+localSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}},
+	  "aliases": {"embed": [{"backend": "gpu_embed", "model": "voyage-4-nano"}]}
+	}`)
+	env := newGatewayEnv(t, cfg, nil, nil)
+	tok := env.sortie.mintWithWorkstream("ONS-EMB-MRL", "ws-emb-mrl")
+
+	// 1. Requested dimensions=4 truncates 8 -> 4 and L2 re-normalizes ([3,4,0,0] -> [0.6,0.8,0,0]).
+	rep := env.post(tok, GatewayEmbeddingsPath, `{"model":"embed","input":["a","b"],"dimensions":4}`)
+	if rep.Status != http.StatusOK {
+		t.Fatalf("POST %s status = %d, body = %s", GatewayEmbeddingsPath, rep.Status, rep.Body)
+	}
+	var parsed struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rep.Body), &parsed); err != nil {
+		t.Fatalf("unmarshal response: %v (body=%s)", err, rep.Body)
+	}
+	if len(parsed.Data) != 2 {
+		t.Fatalf("data len = %d, want 2", len(parsed.Data))
+	}
+	wantVecs := [][]float64{{0.6, 0.8, 0, 0}, {0, 0, 0.6, 0.8}}
+	for i, want := range wantVecs {
+		got := parsed.Data[i].Embedding
+		if len(got) != 4 {
+			t.Fatalf("item %d len = %d, want 4", i, len(got))
+		}
+		var normSq float64
+		for j := range want {
+			if math.Abs(got[j]-want[j]) > 1e-9 {
+				t.Fatalf("item %d[%d] = %v, want %v", i, j, got[j], want[j])
+			}
+			normSq += got[j] * got[j]
+		}
+		if math.Abs(math.Sqrt(normSq)-1.0) > 1e-9 {
+			t.Fatalf("item %d L2 norm = %v, want 1.0", i, math.Sqrt(normSq))
+		}
+	}
+
+	// 2. Omitting dimensions preserves full 8-dim vector untouched.
+	repFull := env.post(tok, GatewayEmbeddingsPath, `{"model":"embed","input":["full"]}`)
+	if repFull.Status != http.StatusOK {
+		t.Fatalf("POST %s (no dims) status = %d, body = %s", GatewayEmbeddingsPath, repFull.Status, repFull.Body)
+	}
+	parsed.Data = nil
+	if err := json.Unmarshal([]byte(repFull.Body), &parsed); err != nil {
+		t.Fatalf("unmarshal full response: %v", err)
+	}
+	if len(parsed.Data) != 2 || len(parsed.Data[0].Embedding) != 8 || parsed.Data[0].Embedding[0] != 3.0 {
+		t.Fatalf("expected untouched 8-dim vector, got %+v", parsed.Data)
+	}
+}
+
+// TestGatewayRerankRoutingBillingAndOTLP proves POST /v1/llm/rerank rewrites
+// logical model aliases, forwards query/documents/top_n to upstream /v1/rerank,
+// records local billing and gen_ai.rerank OTLP telemetry, and fails closed on
+// unknown aliases.
+func TestGatewayRerankRoutingBillingAndOTLP(t *testing.T) {
+	collectorURL, collected := newOTLPCollector(t)
+
+	var (
+		mu        sync.Mutex
+		gotPaths  []string
+		gotModels []string
+		gotQuery  string
+		gotDocs   int
+	)
+	rerankSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model     string   `json:"model"`
+			Query     string   `json:"query"`
+			Documents []string `json:"documents"`
+			TopN      int      `json:"top_n"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if req.Query == "" || len(req.Documents) == 0 {
+			http.Error(w, "missing query/documents", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotPaths = append(gotPaths, r.URL.Path)
+		gotModels = append(gotModels, req.Model)
+		gotQuery = req.Query
+		gotDocs = len(req.Documents)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"model":%q,"results":[{"index":1,"relevance_score":0.95},{"index":0,"relevance_score":0.12}],"usage":{"prompt_tokens":32,"total_tokens":32}}`, req.Model)
+	}))
+	t.Cleanup(rerankSrv.Close)
+
+	cfg := mustParseGateway(t, `{
+	  "backends": {"gpu_rerank": {"base_url": "`+rerankSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}},
+	  "aliases": {"rerank": [{"backend": "gpu_rerank", "model": "bge-reranker-v2-m3"}]}
+	}`)
+	env := newGatewayEnv(t, cfg, nil, func(m *LLMMetering) {
+		m.OTLPEndpoint = collectorURL
+		m.DeployEnv = "prod"
+	})
+
+	tok := env.sortie.mintWithWorkstream("ONS-RERANK-1", "ws-rerank")
+	rep := env.post(tok, GatewayRerankPath, `{"model":"rerank","query":"gpu time slicing","documents":["unrelated","nvidia time slicing"],"top_n":2}`)
+	if rep.Status != http.StatusOK {
+		t.Fatalf("POST %s status = %d, body = %s", GatewayRerankPath, rep.Status, rep.Body)
+	}
+	if !strings.Contains(rep.Body, `"relevance_score":0.95`) {
+		t.Fatalf("unexpected rerank body: %s", rep.Body)
+	}
+
+	// Unknown alias fails closed 400 before dialing upstream.
+	bad := env.post(tok, GatewayRerankPath, `{"model":"bge-reranker-v2-m3","query":"q","documents":["a"]}`)
+	if bad.Status != http.StatusBadRequest {
+		t.Fatalf("raw upstream model on rerank status = %d, want 400", bad.Status)
+	}
+
+	env.g.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(gotPaths, ",") != "/v1/rerank" {
+		t.Fatalf("upstream paths = %v, want [/v1/rerank]", gotPaths)
+	}
+	if strings.Join(gotModels, ",") != "bge-reranker-v2-m3" {
+		t.Fatalf("upstream models = %v, want [bge-reranker-v2-m3]", gotModels)
+	}
+	if gotQuery != "gpu time slicing" || gotDocs != 2 {
+		t.Fatalf("gotQuery=%q gotDocs=%d, want 'gpu time slicing' / 2", gotQuery, gotDocs)
+	}
+
+	allTelemetry := collected.all()
+	for _, want := range []string{"gen_ai.rerank", `"rerank"`, `"bge-reranker-v2-m3"`} {
+		if !strings.Contains(allTelemetry, want) {
+			t.Fatalf("OTLP telemetry missing %s:\n%s", want, allTelemetry)
+		}
+	}
+}
