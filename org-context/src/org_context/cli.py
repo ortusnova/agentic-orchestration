@@ -345,6 +345,7 @@ def _run_serve(args: argparse.Namespace, env: Mapping[str, str]) -> int:
             )
 
             bg_thread: threading.Thread | None = None
+            indexer: GitIndexer | None = None
             if index_sources:
                 indexer = GitIndexer(
                     store,
@@ -352,34 +353,21 @@ def _run_serve(args: argparse.Namespace, env: Mapping[str, str]) -> int:
                     workdir=workdir,
                     env=merged_env,
                 )
-                try:
-                    initial_report = indexer.index_all(index_sources)
-                    logger.info(
-                        "initial git index completed: %s",
-                        json.dumps(initial_report.as_dict()["totals"]),
-                    )
-                except IndexerError as exc:
-                    logger.error(
-                        "initial git index failed (continuing to serve and retry periodically): %s",
-                        mcp_app.redactor.scrub_text(str(exc)),
-                    )
-                if args.index_interval > 0:
-                    def _loop() -> None:
-                        while not stop_event.wait(args.index_interval):
-                            try:
-                                rep = indexer.index_all(index_sources)
-                                logger.info(
-                                    "periodic git index completed: %s",
-                                    json.dumps(rep.as_dict()["totals"]),
-                                )
-                            except Exception as exc:
-                                logger.error(
-                                    "periodic git index failed: %s",
-                                    mcp_app.redactor.scrub_text(str(exc)),
-                                )
-
-                    bg_thread = threading.Thread(target=_loop, daemon=True)
-                    bg_thread.start()
+                if args.index_interval <= 0:
+                    # One-shot serve mode (--index-interval=0): complete initial
+                    # index before binding HTTP so callers searching immediately
+                    # after /readyz see indexed documents.
+                    try:
+                        initial_report = indexer.index_all(index_sources)
+                        logger.info(
+                            "initial git index completed: %s",
+                            json.dumps(initial_report.as_dict()["totals"]),
+                        )
+                    except IndexerError as exc:
+                        logger.error(
+                            "initial git index failed (continuing to serve): %s",
+                            mcp_app.redactor.scrub_text(str(exc)),
+                        )
 
             httpd = create_http_server(mcp_app, host=args.host, port=args.port)
             logger.info(
@@ -389,6 +377,31 @@ def _run_serve(args: argparse.Namespace, env: Mapping[str, str]) -> int:
                 mcp_app.route_path,
                 store.backend_name,
             )
+            if indexer is not None and args.index_interval > 0:
+                def _loop() -> None:
+                    # Periodic daemon mode: run the initial index asynchronously
+                    # after :port binds so /healthz and /readyz stay responsive
+                    # during cold-start or embedding-dimension full re-indexes.
+                    first_pass = True
+                    while first_pass or not stop_event.wait(args.index_interval):
+                        label = "initial" if first_pass else "periodic"
+                        first_pass = False
+                        try:
+                            rep = indexer.index_all(index_sources)
+                            logger.info(
+                                "%s git index completed: %s",
+                                label,
+                                json.dumps(rep.as_dict()["totals"]),
+                            )
+                        except Exception as exc:
+                            logger.error(
+                                "%s git index failed: %s",
+                                label,
+                                mcp_app.redactor.scrub_text(str(exc)),
+                            )
+
+                bg_thread = threading.Thread(target=_loop, daemon=True)
+                bg_thread.start()
             watcher = threading.Thread(
                 target=_shutdown_on_stop,
                 args=(httpd, stop_event),
