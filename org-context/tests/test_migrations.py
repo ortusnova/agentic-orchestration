@@ -49,8 +49,11 @@ class _FakePgCursor:
             self._conn.applied[str(version)] = str(checksum)
             self._rows = []
         elif normalized.startswith("select format_type(a.atttypid, a.atttypmod)"):
-            self._rows = [(f"vector({self._conn.column_dim})",)] if self._conn.column_dim else []
-        elif normalized.startswith("alter table context_chunks alter column embedding type vector("):
+            dim = self._conn.column_dim
+            self._rows = [(f"vector({dim})",)] if dim else []
+        elif normalized.startswith(
+            "alter table context_chunks alter column embedding type vector("
+        ):
             dim_str = normalized.split("type vector(", 1)[1].split(")", 1)[0]
             self._conn.column_dim = int(dim_str)
             self._rows = []
@@ -211,7 +214,10 @@ def test_postgres_store_migrates_embedding_dimension_safely() -> None:
         sqls = [sql for sql, _ in fake_conn.executed]
         assert any("DROP INDEX IF EXISTS idx_context_chunks_embedding_hnsw" in s for s in sqls)
         assert any("UPDATE context_chunks SET embedding = NULL" in s for s in sqls)
-        assert any("ALTER TABLE context_chunks ALTER COLUMN embedding TYPE vector(1024)" in s for s in sqls)
+        assert any(
+            "ALTER TABLE context_chunks ALTER COLUMN embedding TYPE vector(1024)" in s
+            for s in sqls
+        )
         assert any("USING hnsw (embedding vector_cosine_ops)" in s for s in sqls)
 
         # Subsequent migrate is a zero-op because 001's checksum now matches 1024.
