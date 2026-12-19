@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -280,4 +281,108 @@ func TestCIRehearsalBouncesOSHashMismatchAndWarmingStateWithRetryableCapacityErr
 			t.Fatal("expected OnRefreshLabels callback to run on exit 75 bounce")
 		}
 	})
+}
+
+func TestRefreshRunnerInProcessSingleFlightPreservesWarmingLabel(t *testing.T) {
+	var mu sync.Mutex
+	var transitions []string
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	labels := capableWorkerLabels("compat-1")
+	labels.MemGiB = 64
+
+	runner, err := NewRefreshRunner(RefreshRunnerConfig{
+		WorkerID:     "worker-2slot",
+		DeployEnv:    "prod",
+		BaselineName: DefaultBaseline,
+		Command:      []string{"/opt/scripts/refresh-baseline.sh"},
+		Labels:       func() hatchet.WorkerLabels { return labels },
+		SetBaselineState: func(_ context.Context, name, state string) error {
+			mu.Lock()
+			transitions = append(transitions, name+":"+state)
+			mu.Unlock()
+			return nil
+		},
+		RefreshAndUpsert: func(_ context.Context) (hatchet.WorkerLabels, error) {
+			labels.BaselineOSHashes = map[string]string{DefaultBaseline: "0123456789abcdef"}
+			return labels, nil
+		},
+		Exec: func(_ context.Context, _, _ []string) (string, string, int, error) {
+			close(started)
+			<-release
+			return "ok", "", 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	in := RefreshInput{
+		DeployEnv:         "prod",
+		WorkerID:          "worker-2slot",
+		TargetOSLayerHash: "0123456789abcdef",
+		Mode:              RefreshModeBuild,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := runner.Execute(t.Context(), in)
+		errCh <- err
+	}()
+
+	<-started
+
+	// Second concurrent refresh on slot 2 MUST bounce with ErrCapacityUnavailable
+	// WITHOUT touching or clearing slot 1's warming label!
+	_, err2 := runner.Execute(t.Context(), in)
+	if !errors.Is(err2, hatchet.ErrCapacityUnavailable) {
+		close(release)
+		t.Fatalf("concurrent slot 2 err = %v, want ErrCapacityUnavailable", err2)
+	}
+	mu.Lock()
+	midTransitions := slices.Clone(transitions)
+	mu.Unlock()
+	if !slices.Equal(midTransitions, []string{"ci-base:warming"}) {
+		close(release)
+		t.Fatalf("concurrent bounce must not touch warming state; transitions=%v", midTransitions)
+	}
+
+	close(release)
+	if err1 := <-errCh; err1 != nil {
+		t.Fatalf("slot 1 Execute err = %v", err1)
+	}
+}
+
+func TestRefreshRunnerFailsClosedWhenExitZeroLeavesOSHashEmpty(t *testing.T) {
+	labels := capableWorkerLabels("compat-1")
+	labels.MemGiB = 64
+
+	runner, err := NewRefreshRunner(RefreshRunnerConfig{
+		WorkerID:     "worker-nested-01",
+		DeployEnv:    "prod",
+		BaselineName: DefaultBaseline,
+		Command:      []string{"/opt/scripts/refresh-baseline.sh"},
+		Labels:       func() hatchet.WorkerLabels { return labels },
+		RefreshAndUpsert: func(_ context.Context) (hatchet.WorkerLabels, error) {
+			// Baseline still missing os_layer_hash after exit 0.
+			return labels, nil
+		},
+		Exec: func(_ context.Context, _, _ []string) (string, string, int, error) {
+			return "skipped\n", "", 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, execErr := runner.Execute(t.Context(), RefreshInput{
+		DeployEnv:         "prod",
+		WorkerID:          "worker-nested-01",
+		TargetOSLayerHash: "0123456789abcdef",
+		Mode:              RefreshModeBuild,
+	})
+	if execErr == nil || res.Success {
+		t.Fatalf("expected failure when os_layer_hash remains empty after exit 0, got res=%+v err=%v", res, execErr)
+	}
 }

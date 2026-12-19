@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
@@ -142,6 +143,9 @@ type RefreshRunner struct {
 	cfg   RefreshRunnerConfig
 	nowFn func() time.Time
 	log   *slog.Logger
+
+	mu     sync.Mutex
+	active map[string]bool
 }
 
 // NewRefreshRunner validates cfg and constructs a RefreshRunner.
@@ -170,9 +174,10 @@ func NewRefreshRunner(cfg RefreshRunnerConfig) (*RefreshRunner, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &RefreshRunner{
-		cfg:   cfg,
-		nowFn: nowFn,
-		log:   log,
+		cfg:    cfg,
+		nowFn:  nowFn,
+		log:    log,
+		active: map[string]bool{},
 	}, nil
 }
 
@@ -222,6 +227,23 @@ func (r *RefreshRunner) Execute(ctx context.Context, in RefreshInput) (RefreshRe
 			return RefreshResult{}, capacityBounceErr(fmt.Sprintf("worker %s capacity probe failed: %v", r.cfg.WorkerID, err))
 		}
 	}
+
+	// Per-baseline in-process single-flight guard: on multi-slot workers (e.g.
+	// slots=2), a second concurrent warm-baseline-refresh for the same baseline
+	// bounces immediately with retryable ErrCapacityUnavailable WITHOUT touching
+	// or clearing the active slot's "warming" label.
+	r.mu.Lock()
+	if r.active[in.Baseline] {
+		r.mu.Unlock()
+		return RefreshResult{}, capacityBounceErr(fmt.Sprintf("worker %s already running warm-baseline-refresh for %q", r.cfg.WorkerID, in.Baseline))
+	}
+	r.active[in.Baseline] = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.active, in.Baseline)
+		r.mu.Unlock()
+	}()
 
 	// Immediately flip baseline_<slug>_state="warming" via UpsertWorkerLabels so
 	// Hatchet stops routing PR ci-rehearsal jobs onto this worker during refresh.
@@ -315,6 +337,12 @@ func (r *RefreshRunner) Execute(ctx context.Context, in RefreshInput) (RefreshRe
 		if uerr == nil {
 			res.OSLayerHash = updated.BaselineOSHash(in.Baseline)
 			res.StorageCompatHash = updated.BaselineCompatHash(in.Baseline)
+		}
+		if res.OSLayerHash == "" {
+			res.Success = false
+			res.Error = fmt.Sprintf("baseline %q still missing os_layer_hash after refresh command exited 0", in.Baseline)
+			res.Summary = fmt.Sprintf("warm-baseline-refresh failed on %s: %s", r.cfg.WorkerID, res.Error)
+			return res, fmt.Errorf("%w: %s", hatchet.ErrNonRetryable, res.Error)
 		}
 	}
 
