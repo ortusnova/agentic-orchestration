@@ -23,8 +23,10 @@ func probeMCPStdioDispatchAndReadonlySecurity(ctx context.Context, r *Runner, _ 
 	}
 
 	// 1. Exercise `ao mcp-serve --transport stdio` -> POST /mcp/remote:
-	//    initialize -> tools/list -> dispatch_task -> task_status -> cancel_task.
-	taskID, toolNames, err := r.exerciseMCPStdio(ctx, operator)
+	//    initialize -> tools/list (+ dispatch_task -> task_status -> cancel_task
+	//    when k8s-sandbox execution workers are active).
+	dispatchEnabled := r.HasCapability("k8s-sandbox")
+	taskID, toolNames, err := r.exerciseMCPStdio(ctx, operator, dispatchEnabled)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("ao mcp-serve stdio /mcp/remote: %w", err)
 	}
@@ -54,21 +56,30 @@ func probeMCPStdioDispatchAndReadonlySecurity(ctx context.Context, r *Runner, _ 
 		return ProbeResult{}, fmt.Errorf("romcp cluster-ro list_pods: %w", err)
 	}
 
+	detail := fmt.Sprintf("mcp-serve stdio dispatched task=%s (tools=%d); /mcp/ro/* 401 fail-closed + factory-state & cluster-ro ok", taskID, len(toolNames))
+	artifacts := map[string]any{
+		"task_id": taskID,
+		"tools":   toolNames,
+	}
+	if !dispatchEnabled {
+		detail = fmt.Sprintf("mcp-serve stdio initialize+tools/list ok (tools=%d; dispatch_task skipped without k8s-sandbox); /mcp/ro/* 401 fail-closed + factory-state & cluster-ro ok", len(toolNames))
+		artifacts["dispatch_skipped"] = true
+	}
+
 	return ProbeResult{
-		Detail: fmt.Sprintf("mcp-serve stdio dispatched task=%s (tools=%d); /mcp/ro/* 401 fail-closed + factory-state & cluster-ro ok", taskID, len(toolNames)),
-		Artifacts: map[string]any{
-			"task_id": taskID,
-			"tools":   toolNames,
-		},
+		Detail:    detail,
+		Artifacts: artifacts,
 	}, nil
 }
 
-func (r *Runner) exerciseMCPStdio(ctx context.Context, actor *ActorAuth) (string, []string, error) {
-	// Step 1: initialize + tools/list + dispatch_task through `ao mcp-serve --transport stdio`.
+func (r *Runner) exerciseMCPStdio(ctx context.Context, actor *ActorAuth, dispatchEnabled bool) (string, []string, error) {
+	// Step 1: initialize + tools/list (+ dispatch_task when k8s-sandbox is active) through `ao mcp-serve --transport stdio`.
 	step1 := []map[string]any{
 		{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-06-18"}},
 		{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": map[string]any{}},
-		{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": map[string]any{
+	}
+	if dispatchEnabled {
+		step1 = append(step1, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": map[string]any{
 			"name": "dispatch_task",
 			"arguments": map[string]any{
 				"workclass": "research-spike",
@@ -76,14 +87,15 @@ func (r *Runner) exerciseMCPStdio(ctx context.Context, actor *ActorAuth) (string
 				"repo":      r.cfg.TargetRepo,
 				"prompt":    "Synthetic E2E MCP stdio dispatch verification",
 			},
-		}},
+		}})
 	}
 	resps1, err := r.runMCPStdioBatch(ctx, actor, step1)
 	if err != nil {
 		return "", nil, err
 	}
-	if len(resps1) < 3 {
-		return "", nil, fmt.Errorf("expected 3 JSON-RPC responses from mcp-serve, got %d", len(resps1))
+	wantCount := len(step1)
+	if len(resps1) < wantCount {
+		return "", nil, fmt.Errorf("expected %d JSON-RPC responses from mcp-serve, got %d", wantCount, len(resps1))
 	}
 	if errObj, ok := resps1[0]["error"].(map[string]any); ok {
 		return "", nil, fmt.Errorf("MCP initialize error: %s", asString(errObj["message"]))
@@ -97,6 +109,9 @@ func (r *Runner) exerciseMCPStdio(ctx context.Context, actor *ActorAuth) (string
 		if n := asString(t["name"]); n != "" {
 			toolNames = append(toolNames, n)
 		}
+	}
+	if !dispatchEnabled {
+		return "", toolNames, nil
 	}
 	if errObj, ok := resps1[2]["error"].(map[string]any); ok {
 		return "", toolNames, fmt.Errorf("MCP dispatch_task error: %s", asString(errObj["message"]))

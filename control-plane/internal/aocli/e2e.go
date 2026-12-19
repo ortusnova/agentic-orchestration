@@ -49,6 +49,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 
 	var (
 		envProfile           string
+		deployEnv            string
 		flowsPath            string
 		overlays             stringSliceFlag
 		authMode             string
@@ -73,6 +74,8 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		controlTokenFile     string
 		eventIntakeTokenFile string
 		allowExternalProbes  bool
+		allowDummyLLMKey     bool
+		allowOfflineForge    bool
 		externalResultsPath  string
 		filter               string
 		jsonOutput           = g.JSON
@@ -82,6 +85,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 	)
 
 	fs.StringVar(&envProfile, "env", "local", "target E2E profile name from flows.yaml/overlays (default: local)")
+	fs.StringVar(&deployEnv, "deploy-env", "", "deploy_env payload value for steward workflow triggers (env: AO_E2E_DEPLOY_ENV; default: dev)")
 	fs.StringVar(&flowsPath, "flows", "", "path to base e2e/flows.yaml (auto-discovered if omitted)")
 	fs.Var(&overlays, "overlay", "path to overlay YAML file (repeatable)")
 	fs.StringVar(&authMode, "auth-mode", "", "authentication mode: oidc or bearer (default: bearer when token files set, else oidc)")
@@ -106,6 +110,8 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 	fs.StringVar(&controlTokenFile, "control-token-file", "", "bearer token file for control/romcp/org-context endpoints")
 	fs.StringVar(&eventIntakeTokenFile, "event-intake-token-file", "", "optional dedicated bearer token file for POST /v1/events/intake")
 	fs.BoolVar(&allowExternalProbes, "allow-external-probes", false, "defer unregistered overlay probes instead of failing closed")
+	fs.BoolVar(&allowDummyLLMKey, "allow-dummy-llm-key", false, "rehearsal-only: verify org-context MCP and egress /v1/llm/embeddings routing plumbing without requiring live upstream embedding inference")
+	fs.BoolVar(&allowOfflineForge, "allow-offline-forge", false, "rehearsal-only: accept typed 502 forge_error on GET /api/v1/spec-prs after 401 fail-closed and planning checks when no live forge token is configured")
 	fs.StringVar(&externalResultsPath, "external-results", "", "JSON file of external probe outcomes to merge into unified scoring")
 	fs.StringVar(&filter, "filter", "", "substring filter matching flow ID or probe ID")
 	fs.BoolVar(&jsonOutput, "json", jsonOutput, "emit machine-readable JSON coverage scorecard")
@@ -132,6 +138,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 
 	cfg := e2e.Config{
 		Env:                  firstNonEmpty(envProfile, opts.Env("AO_E2E_ENV"), "local"),
+		DeployEnv:            firstNonEmpty(deployEnv, opts.Env("AO_E2E_DEPLOY_ENV")),
 		FlowsPath:            firstNonEmpty(flowsPath, opts.Env("AO_E2E_FLOWS")),
 		Overlays:             overlays,
 		AuthMode:             firstNonEmpty(authMode, opts.Env("AO_E2E_AUTH_MODE")),
@@ -155,6 +162,8 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		ControlTokenFile:     firstNonEmpty(controlTokenFile, opts.Env("AO_E2E_CONTROL_TOKEN_FILE")),
 		EventIntakeTokenFile: firstNonEmpty(eventIntakeTokenFile, opts.Env("AO_E2E_EVENT_INTAKE_TOKEN_FILE")),
 		AllowExternalProbes:  allowExternalProbes,
+		AllowDummyLLMKey:     allowDummyLLMKey || strings.EqualFold(strings.TrimSpace(opts.Env("AO_E2E_ALLOW_DUMMY_LLM_KEY")), "true"),
+		AllowOfflineForge:    allowOfflineForge || strings.EqualFold(strings.TrimSpace(opts.Env("AO_E2E_ALLOW_OFFLINE_FORGE")), "true"),
 		ExternalResultsPath:  externalResultsPath,
 		Filter:               filter,
 		JSONOutput:           jsonOutput,

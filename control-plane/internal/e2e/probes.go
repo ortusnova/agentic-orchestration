@@ -108,6 +108,8 @@ type Config struct {
 	ApproverEmail        string
 	ApproverPassword     string
 	AllowExternalProbes  bool
+	AllowDummyLLMKey     bool
+	AllowOfflineForge    bool
 	ExternalResultsPath  string
 	Filter               string
 	JSONOutput           bool
