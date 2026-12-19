@@ -1,0 +1,19 @@
+# Declarative CI rehearsal path-scoping policy (read from origin/<base_ref>).
+# Changes whose paths all match non_image_paths never alter deployed OCI images,
+# so Hatchet ci-rehearsal may skip BuildKit/cosign rebuilds while still running
+# ratchet-guard and live Tier-2 ENV=vm verification. Any path outside this list,
+# an empty/unparseable diff, or a change to this file itself fails closed to a
+# full image build (validated by deploy/workflow/ci_rehearsal_test.go).
+schema_version: 1
+non_image_paths:
+  - "deploy/kind/**"
+  - "e2e/**"
+  - "**/*_test.go"
+  - "**/tests/**"
+  - ".github/**"
+  - ".ael/**"
+  - "docs/**"
+  - "specs/**"
+  - "sortie/**"
+  - "*.md"
+  - "LICENSE*"
