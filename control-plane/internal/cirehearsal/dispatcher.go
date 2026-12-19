@@ -20,6 +20,18 @@ type WorkflowDispatcher interface {
 	DispatchCIRehearsal(ctx context.Context, req DispatchRequest) (DispatchReceipt, error)
 }
 
+// WorkerLister inspects registered Hatchet workers and their advertised labels
+// via GET /api/v1/tenants/{tenant}/worker.
+type WorkerLister interface {
+	ListWorkers(ctx context.Context) ([]WorkerInfo, error)
+}
+
+// BaselineRefreshDispatcher triggers Hatchet's warm-baseline-refresh workflow
+// on a targeted nested worker.
+type BaselineRefreshDispatcher interface {
+	DispatchBaselineRefresh(ctx context.Context, req BaselineRefreshRequest) (DispatchReceipt, error)
+}
+
 // WorkflowWaiter optionally awaits completion of a dispatched ci-rehearsal run
 // so the poller can finalize the GitHub Check Run with its terminal outcome.
 type WorkflowWaiter interface {
@@ -140,6 +152,7 @@ func (d *HTTPHatchetDispatcher) DispatchCIRehearsal(ctx context.Context, req Dis
 			"pack":                  pack,
 			"baseline":              req.Baseline,
 			"baseline_compat_hash":  req.BaselineCompatHash,
+			"target_os_layer_hash":  req.TargetOSLayerHash,
 			"requested_by":          req.RequestedBy,
 			"desired_worker_labels": req.DesiredWorkerLabels,
 			"requires": map[string]any{
@@ -222,6 +235,193 @@ func (d *HTTPHatchetDispatcher) DispatchCIRehearsal(ctx context.Context, req Dis
 	)
 	if runID == "" {
 		return DispatchReceipt{}, errors.New("cirehearsal: hatchet trigger response omitted workflow_run_id")
+	}
+	runURL := strings.TrimSpace(parsed.RunURL)
+	if runURL == "" && d.runURLBase != "" {
+		runURL = d.runURLBase + "/workflow-runs/" + url.PathEscape(runID)
+	}
+	return DispatchReceipt{
+		WorkflowRunID: runID,
+		RunURL:        runURL,
+		Accepted:      true,
+	}, nil
+}
+
+// ListWorkers queries Hatchet's GET /api/v1/tenants/{tenant}/worker endpoint
+// and returns each worker's status and advertised scalar labels.
+func (d *HTTPHatchetDispatcher) ListWorkers(ctx context.Context) ([]WorkerInfo, error) {
+	if d == nil {
+		return nil, errors.New("cirehearsal: hatchet dispatcher is nil")
+	}
+	endpoint := d.baseURL.JoinPath("/api/v1/tenants", d.tenant, "worker").String()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) // #nosec G704 -- operator-configured Hatchet URL
+	if err != nil {
+		return nil, fmt.Errorf("cirehearsal: build hatchet list workers request: %w", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+d.token)
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := d.client.Do(httpReq) // #nosec G704 -- operator-configured Hatchet URL
+	if err != nil {
+		return nil, fmt.Errorf("cirehearsal: hatchet list workers request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseSize))
+	if err != nil {
+		return nil, fmt.Errorf("cirehearsal: read hatchet list workers response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := d.sanitizeErrorBody(raw)
+		if detail != "" {
+			return nil, fmt.Errorf("cirehearsal: hatchet list workers answered HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return nil, fmt.Errorf("cirehearsal: hatchet list workers answered HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		Rows []struct {
+			Metadata struct {
+				ID string `json:"id"`
+			} `json:"metadata"`
+			ID     string `json:"id"`
+			Name   string `json:"name"`
+			Status string `json:"status"`
+			Labels []struct {
+				Key   string `json:"key"`
+				Value any    `json:"value"`
+			} `json:"labels"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("cirehearsal: decode hatchet list workers response: %w", err)
+	}
+
+	out := make([]WorkerInfo, 0, len(parsed.Rows))
+	for _, row := range parsed.Rows {
+		w := WorkerInfo{
+			ID:        firstNonEmpty(row.Metadata.ID, row.ID),
+			Name:      strings.TrimSpace(row.Name),
+			Status:    strings.TrimSpace(row.Status),
+			Labels:    make(map[string]string, len(row.Labels)),
+			IntLabels: make(map[string]int64),
+		}
+		for _, lbl := range row.Labels {
+			k := strings.TrimSpace(lbl.Key)
+			if k == "" {
+				continue
+			}
+			switch v := lbl.Value.(type) {
+			case string:
+				w.Labels[k] = v
+			case float64:
+				w.IntLabels[k] = int64(v)
+				w.Labels[k] = fmt.Sprintf("%d", int64(v))
+			case nil:
+			default:
+				w.Labels[k] = fmt.Sprint(v)
+			}
+		}
+		out = append(out, w)
+	}
+	return out, nil
+}
+
+// DispatchBaselineRefresh triggers Hatchet's warm-baseline-refresh workflow
+// for a specific worker and target_os_layer_hash.
+func (d *HTTPHatchetDispatcher) DispatchBaselineRefresh(ctx context.Context, req BaselineRefreshRequest) (DispatchReceipt, error) {
+	if d == nil {
+		return DispatchReceipt{}, errors.New("cirehearsal: hatchet dispatcher is nil")
+	}
+	if strings.TrimSpace(req.DeployEnv) == "" || strings.TrimSpace(req.TargetOSLayerHash) == "" {
+		return DispatchReceipt{}, fmt.Errorf("%w: deploy_env and target_os_layer_hash are required for baseline refresh", ErrInvalidRequest)
+	}
+	baseline := strings.TrimSpace(req.Baseline)
+	if baseline == "" {
+		baseline = DefaultBaselineName
+	}
+
+	body := map[string]any{
+		"workflowName": RefreshWorkflowName,
+		"input": map[string]any{
+			"deploy_env":           req.DeployEnv,
+			"worker_id":            req.WorkerID,
+			"target_os_layer_hash": req.TargetOSLayerHash,
+			"baseline":             baseline,
+			"mode":                 req.Mode,
+			"force":                req.Force,
+		},
+		"additionalMetadata": map[string]string{
+			"deploy_env":           req.DeployEnv,
+			"worker_id":            req.WorkerID,
+			"target_os_layer_hash": req.TargetOSLayerHash,
+			"baseline":             baseline,
+			"mode":                 req.Mode,
+		},
+	}
+
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return DispatchReceipt{}, fmt.Errorf("cirehearsal: marshal baseline refresh payload: %w", err)
+	}
+
+	endpoint := d.baseURL.JoinPath("/api/v1/stable/tenants", d.tenant, "workflow-runs/trigger").String()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded)) // #nosec G704 -- operator-configured Hatchet URL
+	if err != nil {
+		return DispatchReceipt{}, fmt.Errorf("cirehearsal: build baseline refresh request: %w", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+d.token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := d.client.Do(httpReq) // #nosec G704 -- operator-configured Hatchet URL
+	if err != nil {
+		return DispatchReceipt{}, fmt.Errorf("cirehearsal: baseline refresh request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseSize))
+	if err != nil {
+		return DispatchReceipt{}, fmt.Errorf("cirehearsal: read baseline refresh response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := d.sanitizeErrorBody(raw)
+		if detail != "" {
+			return DispatchReceipt{}, fmt.Errorf("cirehearsal: baseline refresh answered HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return DispatchReceipt{}, fmt.Errorf("cirehearsal: baseline refresh answered HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		WorkflowRunID      string `json:"workflow_run_id"`
+		WorkflowRunIDCamel string `json:"workflowRunId"`
+		RunID              string `json:"run_id"`
+		ID                 string `json:"id"`
+		RunURL             string `json:"run_url"`
+		Metadata           struct {
+			ID string `json:"id"`
+		} `json:"metadata"`
+		Run struct {
+			Metadata struct {
+				ID string `json:"id"`
+			} `json:"metadata"`
+		} `json:"run"`
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return DispatchReceipt{}, fmt.Errorf("cirehearsal: decode baseline refresh response: %w", err)
+		}
+	}
+	runID := firstNonEmpty(
+		parsed.Run.Metadata.ID,
+		parsed.Metadata.ID,
+		parsed.WorkflowRunIDCamel,
+		parsed.WorkflowRunID,
+		parsed.RunID,
+		parsed.ID,
+	)
+	if runID == "" {
+		return DispatchReceipt{}, errors.New("cirehearsal: baseline refresh response omitted workflow_run_id")
 	}
 	runURL := strings.TrimSpace(parsed.RunURL)
 	if runURL == "" && d.runURLBase != "" {
