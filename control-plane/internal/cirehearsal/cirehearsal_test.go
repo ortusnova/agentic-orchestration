@@ -1352,10 +1352,10 @@ func TestPollerStreamsLiveProgressAndHatchetLogsToCheckRun(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/workflow-runs/run-live-1":
 			statusCalls++
 			if statusCalls == 1 {
-				_, _ = w.Write([]byte(`{"run":{"status":"RUNNING"},"tasks":[{"taskExternalId":"task-live-1","status":"RUNNING","workerId":"worker-taichi"}]}`))
+				_, _ = w.Write([]byte(`{"run":{"status":"RUNNING"},"tasks":[{"taskExternalId":"task-live-1","status":"RUNNING","workerId":"worker-nested-1"}]}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"run":{"status":"COMPLETED","duration":125000,"output":{"conclusion":"success","summary":"warm-vm passed","worker_id":"worker-taichi"}}}`))
+			_, _ = w.Write([]byte(`{"run":{"status":"COMPLETED","duration":125000,"output":{"conclusion":"success","summary":"warm-vm passed","worker_id":"worker-nested-1"}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stable/tasks/task-live-1/logs":
 			_, _ = w.Write([]byte(`{"rows":[{"message":"[00:01:02Z] wakeup: cluster ready"},{"message":"PASS: steady-state base RAM within budget"}]}`))
 		default:
@@ -1414,7 +1414,7 @@ func TestPollerStreamsLiveProgressAndHatchetLogsToCheckRun(t *testing.T) {
 			if u.DetailsURL != "https://hatchet.example.test/workflow-runs/run-live-1" {
 				t.Fatalf("progress DetailsURL = %q, want hatchet run URL", u.DetailsURL)
 			}
-			if !strings.Contains(u.Output.Title, "worker-taichi") {
+			if !strings.Contains(u.Output.Title, "worker-nested-1") {
 				t.Fatalf("progress Title = %q, want worker name", u.Output.Title)
 			}
 		}
