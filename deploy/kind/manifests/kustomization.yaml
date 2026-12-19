@@ -4,6 +4,7 @@ kind: Kustomization
 resources:
   - namespaces.yaml
   - postgres.yaml
+  - openbao.yaml
   - dex.yaml
   - hatchet.yaml
   - fixtures.yaml

@@ -135,6 +135,9 @@ spec:
             - -egress-token-file=/run/secrets/ao/control-token
             - -identity-header=X-Sortie-Worker-Identity
             - -acp-work-dir=/tmp
+            - -openbao-addr=http://openbao.ao-dev.svc:8200
+            - -openbao-token-file=/run/secrets/ao/openbao-token
+            - -allow-http-openbao=true
           env:
             - name: HOME
               value: /var/lib/acp-gateway
@@ -195,6 +198,8 @@ spec:
             items:
               - key: control-token
                 path: control-token
+              - key: openbao-token
+                path: openbao-token
         - name: state
           emptyDir:
             sizeLimit: 128Mi

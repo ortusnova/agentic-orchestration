@@ -9,6 +9,7 @@
 /.github/CODEOWNERS @briancappello
 /.github/workflows/architecture.yml @briancappello
 /.github/workflows/ci.yml @briancappello
+/.github/workflows/e2e-kind.yml @briancappello
 /.github/scripts/ @briancappello
 
 # Canonical WorkClass security boundary and presets

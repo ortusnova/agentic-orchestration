@@ -323,6 +323,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResul
 		HeadSHA:      in.HeadSHA,
 		ExitCode:     exitCode,
 		CacheLevers:  levers,
+		DetailsText:  formatLogDetails(stdoutBuf.String(), stderrBuf.String()),
 	}
 
 	if execErr != nil || exitCode != 0 {
@@ -452,6 +453,7 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 		HeadSHA:      in.HeadSHA,
 		ExitCode:     exitCode,
 		CacheLevers:  levers,
+		DetailsText:  formatLogDetails(stdoutStr, stderrStr),
 	}
 	if execErr != nil || exitCode != 0 {
 		res.Conclusion = ConclusionFailure
@@ -804,10 +806,49 @@ func shortSHA(sha string) string {
 	return sha[:12]
 }
 
+const maxDetailsLogBytes = 16 * 1024
+
+func tailString(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
+		return s
+	}
+	return "...(truncated)\n" + s[len(s)-maxBytes:]
+}
+
+func formatLogDetails(stdout, stderr string) string {
+	var b strings.Builder
+	if out := tailString(stdout, maxDetailsLogBytes); out != "" {
+		b.WriteString("### stdout (tail)\n```text\n")
+		b.WriteString(out)
+		b.WriteString("\n```")
+	}
+	if errOut := tailString(stderr, maxDetailsLogBytes); errOut != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("### stderr (tail)\n```text\n")
+		b.WriteString(errOut)
+		b.WriteString("\n```")
+	}
+	return b.String()
+}
+
 func tailOutput(stderr, stdout string) string {
-	text := strings.TrimSpace(stderr)
+	errText := strings.TrimSpace(stderr)
+	outText := strings.TrimSpace(stdout)
+	// When an EXIT trap logs only sandbox cleanup to stderr, prefer stdout if present.
+	if errText == "" || (outText != "" && strings.Contains(errText, "purging sandbox in ") && !strings.Contains(errText, "\n")) {
+		if outText != "" {
+			if len(outText) > 240 {
+				return outText[len(outText)-240:]
+			}
+			return outText
+		}
+	}
+	text := errText
 	if text == "" {
-		text = strings.TrimSpace(stdout)
+		text = outText
 	}
 	if len(text) > 240 {
 		return text[len(text)-240:]

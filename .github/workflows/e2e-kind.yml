@@ -7,34 +7,8 @@ name: E2E (kind)
 
 on:
   pull_request:
-    paths:
-      - "Makefile"
-      - "go.work"
-      - "go.work.sum"
-      - "pkg/**"
-      - "control-plane/**"
-      - "worker-daemon/**"
-      - "acp-broker/**"
-      - "workbench/**"
-      - "org-context/**"
-      - "deploy/kind/**"
-      - "e2e/**"
-      - ".github/workflows/e2e-kind.yml"
   push:
     branches: [main]
-    paths:
-      - "Makefile"
-      - "go.work"
-      - "go.work.sum"
-      - "pkg/**"
-      - "control-plane/**"
-      - "worker-daemon/**"
-      - "acp-broker/**"
-      - "workbench/**"
-      - "org-context/**"
-      - "deploy/kind/**"
-      - "e2e/**"
-      - ".github/workflows/e2e-kind.yml"
   workflow_dispatch:
 
 permissions:
@@ -52,8 +26,65 @@ env:
   CONTAINER_ENGINE: docker
 
 jobs:
-  e2e-kind:
-    name: Portable E2E (kind)
+  changes:
+    name: Detect E2E runtime changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check runtime paths
+        id: filter
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event ($GITHUB_EVENT_NAME): running Portable E2E (kind)."
+            exit 0
+          fi
+
+          git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
+          base="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+          if [ -z "$base" ]; then
+            echo "ERROR: failed to resolve merge-base against origin/$GITHUB_BASE_REF" >&2
+            exit 1
+          fi
+
+          changed="$(git diff --name-only "${base}...HEAD" -- \
+            Makefile \
+            go.work \
+            go.work.sum \
+            pkg/ \
+            control-plane/ \
+            worker-daemon/ \
+            acp-broker/ \
+            workbench/ \
+            org-context/ \
+            deploy/kind/ \
+            e2e/ \
+            .github/workflows/e2e-kind.yml)"
+          if [ -n "$changed" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Runtime paths changed — running Portable E2E (kind):"
+            echo "$changed"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Zero runtime paths changed — skipping heavy kind boot."
+          fi
+
+  e2e-kind-run:
+    name: Portable E2E (kind) — Run
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -151,3 +182,31 @@ jobs:
       - name: Tear down kind cluster
         if: always()
         run: make dev-down || true
+
+  e2e-kind:
+    name: Portable E2E (kind)
+    needs: [changes, e2e-kind-run]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate Portable E2E (kind) gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          SHOULD_RUN: ${{ needs.changes.outputs.run }}
+          RUN_RESULT: ${{ needs.e2e-kind-run.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "ERROR: runtime change detection failed (result=${CHANGES_RESULT})." >&2
+            exit 1
+          fi
+          if [ "$SHOULD_RUN" = "true" ]; then
+            if [ "$RUN_RESULT" != "success" ]; then
+              echo "ERROR: Portable E2E (kind) — Run did not succeed (result=${RUN_RESULT})." >&2
+              exit 1
+            fi
+            echo "Portable E2E (kind) passed."
+            exit 0
+          fi
+          echo "Portable E2E (kind) skipped cleanly: zero runtime paths changed."

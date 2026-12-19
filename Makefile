@@ -15,6 +15,7 @@ test: ## Run every component's tests and the deploy kit's
 	@echo "== deploy: test"; $(MAKE) -s -C deploy test
 	@echo "== ci-scripts: test"; python3 .github/scripts/test_ci_changes.py
 	@echo "== ael-gates: test"; python3 .github/scripts/test_ael_gates.py
+	@echo "== ratchet-guard: test"; python3 .github/scripts/test_ratchet_guard.py
 
 lint: licenses no-placeholder no-personal-hostnames specs ael-check ## Lint every component, check licenses, placeholders, hostnames, specs, and AEL architecture gates
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done

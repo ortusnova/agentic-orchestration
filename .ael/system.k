@@ -322,6 +322,16 @@ ael.Invariant("rbac_approvals_authoritative") {
     ]
 }
 
+ael.Invariant("cirehearsal_execution_logs_captured") {
+    title = "CI Rehearsal Execution Logs Captured Centrally"
+    statement = "Every ci-rehearsal execution must capture both stdout and stderr tails (regardless of exit status or executing worker) and surface them centrally in the CheckRun output so failures are never stranded solely on a worker's local disk."
+    category = "consistency"
+    scope = [
+        ref.component("ci_rehearsal"),
+        ref.component("worker_deliverables"),
+    ]
+}
+
 # ============================================================================
 # Core States & End-to-End Flows
 # ============================================================================

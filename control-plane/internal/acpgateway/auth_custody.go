@@ -176,7 +176,7 @@ func parseUserIdentifier(raw string) (string, bool) {
 		// Reject non-user principals (e.g. service:autonomous) for personal custody.
 		return "", false
 	}
-	if !validCredentialSegment(cleaned) {
+	if !validUserSegment(cleaned) {
 		return "", false
 	}
 	return cleaned, true

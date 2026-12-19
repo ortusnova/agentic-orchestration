@@ -17,7 +17,7 @@ LABEL org.opencontainers.image.title="fake-git" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
       org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git \
+ && apt-get install -y --no-install-recommends ca-certificates git tini \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 fake-git \
  && useradd --system --uid 10001 --gid 10001 --home-dir /var/lib/fake-git --no-create-home fake-git \
@@ -31,4 +31,4 @@ ENV PATH=/usr/local/bin:/usr/bin:/bin \
 USER 10001:10001
 WORKDIR /var/lib/fake-git
 EXPOSE 8091 8444
-ENTRYPOINT ["/usr/local/bin/fake-git"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/fake-git"]
