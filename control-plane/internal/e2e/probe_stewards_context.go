@@ -301,7 +301,7 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 	}
 
 	embedDelta := 0
-	detail := "org-context 401 fail-closed + sources + hybrid search ok"
+	var detail string
 	artifacts := map[string]any{
 		"embeddings_delta": embedDelta,
 	}
@@ -341,7 +341,7 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		if errObj, ok := egDoc["error"].(map[string]any); ok {
 			egErrCode = asString(errObj["code"])
 		}
-		if egAuthSt != http.StatusOK && !(egAuthSt == http.StatusBadGateway && egErrCode == "upstream_unavailable") {
+		if egAuthSt != http.StatusOK && (egAuthSt != http.StatusBadGateway || egErrCode != "upstream_unavailable") {
 			return ProbeResult{}, fmt.Errorf(
 				"authenticated POST %s expected HTTP 200 or 502 upstream_unavailable (dummy-key plumbing), got HTTP %d: %s",
 				egressEmbedURL, egAuthSt, truncateStr(string(egRaw), 200),
