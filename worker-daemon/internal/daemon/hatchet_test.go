@@ -647,8 +647,8 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 		cirehearsal.WorkflowName,
 	}
 	waitFor(t, "core workflows and worker registration", func() bool {
-		regs, _ := engine.counts()
-		if regs == 0 {
+		regs, listens := engine.counts()
+		if regs == 0 || listens == 0 {
 			return false
 		}
 		got := engine.registeredWorkflowNames()
