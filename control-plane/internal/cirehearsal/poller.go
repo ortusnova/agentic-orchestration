@@ -181,8 +181,9 @@ type Poller struct {
 	nowFn              func() time.Time
 	log                *slog.Logger
 
-	mu   sync.Mutex
-	seen map[dedupKey]time.Time
+	mu          sync.Mutex
+	seen        map[dedupKey]time.Time
+	activeWaits map[string]struct{}
 
 	baselineMu           sync.Mutex
 	baselineHashETag     string
@@ -339,6 +340,7 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		nowFn:              nowFn,
 		log:                log,
 		seen:               map[dedupKey]time.Time{},
+		activeWaits:        map[string]struct{}{},
 		refreshInFlight:    map[refreshFlightKey]time.Time{},
 		refreshBreakers:    map[string]hashBreakerState{},
 	}, nil
@@ -532,6 +534,30 @@ func (p *Poller) unclaim(key dedupKey) {
 	delete(p.seen, key)
 }
 
+func (p *Poller) claimWait(workflowRunID string) bool {
+	id := strings.TrimSpace(workflowRunID)
+	if id == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, exists := p.activeWaits[id]; exists {
+		return false
+	}
+	p.activeWaits[id] = struct{}{}
+	return true
+}
+
+func (p *Poller) releaseWait(workflowRunID string) {
+	id := strings.TrimSpace(workflowRunID)
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.activeWaits, id)
+}
+
 func (p *Poller) pruneClosedRepoKeys(repo string, active map[dedupKey]struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -573,8 +599,57 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 					// A previous sweep parked this PR in queued state while ci-base warmed.
 					existingWarmingCR = &warmCR
 				} else if !shouldRedispatchOnApproval(existing, approved) {
+					latest := latestCheckRun(existing)
+					if latest.Status == CheckStatusInProgress &&
+						strings.TrimSpace(latest.ExternalID) != "" &&
+						p.waiter != nil &&
+						p.claimWait(latest.ExternalID) {
+						adoptedReceipt := DispatchReceipt{
+							WorkflowRunID: strings.TrimSpace(latest.ExternalID),
+							RunURL:        strings.TrimSpace(latest.DetailsURL),
+							Accepted:      true,
+						}
+						res.CheckRun = latest
+						res.Receipt = adoptedReceipt
+						p.log.Info("adopted orphaned in_progress warm-vm check run",
+							slog.String("repo", rc.Repository),
+							slog.Int("pr_number", pr.Number),
+							slog.String("head_sha", pr.HeadSHA),
+							slog.Int64("check_run_id", latest.ID),
+							slog.String("workflow_run_id", adoptedReceipt.WorkflowRunID),
+						)
+						timeout := rc.Timeout
+						if timeout <= 0 {
+							timeout = p.rehearsalTimeout
+						}
+						if p.asyncWait {
+							waitParent := context.WithoutCancel(ctx)
+							go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration, hasApproval bool) {
+								defer p.releaseWait(r.WorkflowRunID)
+								if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
+									p.log.Warn("adopted ci rehearsal background wait completed with error",
+										slog.String("repo", repo),
+										slog.Int64("check_run_id", checkRunID),
+										slog.String("workflow_run_id", r.WorkflowRunID),
+										slog.String("error", wErr.Error()),
+									)
+								}
+							}(rc.Repository, latest.ID, adoptedReceipt, timeout, approved)
+							return res, nil
+						}
+						defer p.releaseWait(adoptedReceipt.WorkflowRunID)
+						completedCR, outcome, waitErr := p.awaitAndComplete(ctx, rc.Repository, latest.ID, adoptedReceipt, timeout, approved)
+						if completedCR.ID != 0 {
+							res.CheckRun = completedCR
+						}
+						res.Outcome = &outcome
+						if waitErr != nil {
+							return res, waitErr
+						}
+						return res, nil
+					}
 					res.Deduplicated = true
-					res.CheckRun = latestCheckRun(existing)
+					res.CheckRun = latest
 					return res, nil
 				}
 			}
@@ -820,9 +895,13 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 	}
 
 	if p.waiter != nil {
+		claimed := p.claimWait(receipt.WorkflowRunID)
 		if p.asyncWait {
 			waitParent := context.WithoutCancel(ctx)
-			go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration, hasApproval bool) {
+			go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration, hasApproval, release bool) {
+				if release {
+					defer p.releaseWait(r.WorkflowRunID)
+				}
 				if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
 					p.log.Warn("ci rehearsal background wait completed with error",
 						slog.String("repo", repo),
@@ -831,8 +910,11 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 						slog.String("error", wErr.Error()),
 					)
 				}
-			}(rc.Repository, queuedCR.ID, receipt, timeout, approved)
+			}(rc.Repository, queuedCR.ID, receipt, timeout, approved, claimed)
 			return res, nil
+		}
+		if claimed {
+			defer p.releaseWait(receipt.WorkflowRunID)
 		}
 		completedCR, outcome, waitErr := p.awaitAndComplete(ctx, rc.Repository, queuedCR.ID, receipt, timeout, approved)
 		if completedCR.ID != 0 {
