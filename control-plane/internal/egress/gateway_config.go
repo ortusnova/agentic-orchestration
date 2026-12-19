@@ -123,6 +123,11 @@ type GatewayBackend struct {
 	SigV4 *GatewaySigV4Config
 	// OAuth configures OpenBao-backed OAuth token refresh when TransportKind is oauth-refresh.
 	OAuth *GatewayOAuthConfig
+	// MatryoshkaDimensions is the opt-in allowlist of Matryoshka embedding
+	// dimensions this backend supports when an upstream returns full native
+	// vectors without honoring the request's "dimensions" field. Empty means
+	// the gateway never silently truncates embeddings for this backend.
+	MatryoshkaDimensions []int
 }
 
 // Auth returns the backend's auth/transport kind: how its request reaches it,
@@ -178,6 +183,7 @@ type gatewayBackendFileEntry struct {
 	AllowHTTP             bool                   `json:"allow_http"`
 	SigV4                 *gatewaySigV4FileEntry `json:"sigv4,omitempty"`
 	OAuth                 *gatewayOAuthFileEntry `json:"oauth,omitempty"`
+	MatryoshkaDimensions  []int                  `json:"matryoshka_dimensions,omitempty"`
 }
 
 // gatewayConfigFile is the declarative JSON shape of a gateway configuration.
@@ -690,6 +696,17 @@ func validateGatewayBackend(name string, entry gatewayBackendFileEntry, protocol
 			return be, err
 		}
 		be.OAuth = oauthCfg
+	}
+	if len(entry.MatryoshkaDimensions) > 0 {
+		dims := make([]int, 0, len(entry.MatryoshkaDimensions))
+		for _, d := range entry.MatryoshkaDimensions {
+			if d <= 0 {
+				return be, fmt.Errorf("llm gateway config: backend %q matryoshka_dimensions entries must be positive integers, got %d", name, d)
+			}
+			dims = append(dims, d)
+		}
+		slices.Sort(dims)
+		be.MatryoshkaDimensions = slices.Compact(dims)
 	}
 	return be, nil
 }

@@ -1081,7 +1081,18 @@ func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response,
 
 	if gatewayPath == "/embeddings" && resp.Header.Get("Content-Encoding") == "" {
 		if dims := gatewayRequestedEmbeddingDimensions(reqBody); dims > 0 {
-			body = truncateMatryoshkaEmbeddings(body, dims)
+			truncated, truncErr := truncateMatryoshkaEmbeddings(body, dims, be.MatryoshkaDimensions)
+			if truncErr != nil {
+				writeGatewayError(w, truncErr)
+				if canFlush {
+					flusher.Flush()
+				}
+				return &gatewayOutcome{
+					status:     truncErr.Status,
+					errSnippet: truncErr.Message,
+				}
+			}
+			body = truncated
 		}
 	}
 
@@ -1217,27 +1228,29 @@ func gatewayRequestedEmbeddingDimensions(body []byte) int {
 	return fields.Dimensions
 }
 
-// truncateMatryoshkaEmbeddings slices any float embedding vectors in an OpenAI
+// truncateMatryoshkaEmbeddings slices float embedding vectors in an OpenAI
 // /v1/embeddings JSON response that exceed dims down to dims and L2
-// re-normalizes them. This bridges inference servers (such as llama-server)
-// that return full native Matryoshka vectors without honoring "dimensions".
-// Responses that already match dims, use non-float encoding, or fail parsing
-// are returned untouched.
-func truncateMatryoshkaEmbeddings(body []byte, dims int) []byte {
+// re-normalizes them — ONLY when dims is explicitly listed in the backend's
+// allowed Matryoshka dimensions. If an upstream returns vectors longer than
+// dims for a backend that does not declare Matryoshka support for dims, it
+// fails closed with HTTP 400 so non-Matryoshka embeddings are never silently
+// corrupted. Responses that already match dims, use non-float encoding, or
+// fail parsing are returned untouched.
+func truncateMatryoshkaEmbeddings(body []byte, dims int, allowed []int) ([]byte, *GatewayError) {
 	if dims <= 0 || len(body) == 0 {
-		return body
+		return body, nil
 	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil {
-		return body
+		return body, nil
 	}
 	rawData, ok := root["data"]
 	if !ok {
-		return body
+		return body, nil
 	}
 	var items []map[string]json.RawMessage
 	if err := json.Unmarshal(rawData, &items); err != nil || len(items) == 0 {
-		return body
+		return body, nil
 	}
 	modified := false
 	for i, item := range items {
@@ -1248,6 +1261,17 @@ func truncateMatryoshkaEmbeddings(body []byte, dims int) []byte {
 		var vec []float64
 		if err := json.Unmarshal(rawVec, &vec); err != nil || len(vec) <= dims {
 			continue
+		}
+		if !slices.Contains(allowed, dims) {
+			msg := fmt.Sprintf("requested dimensions=%d does not match upstream embedding dimension %d; backend does not allow Matryoshka truncation to %d", dims, len(vec), dims)
+			if len(allowed) > 0 {
+				msg = fmt.Sprintf("requested dimensions=%d is not in allowed matryoshka_dimensions %v (upstream returned %d)", dims, allowed, len(vec))
+			}
+			return nil, &GatewayError{
+				Status:  http.StatusBadRequest,
+				Type:    "invalid_request_error",
+				Message: msg,
+			}
 		}
 		truncated := vec[:dims]
 		var sumSq float64
@@ -1261,22 +1285,22 @@ func truncateMatryoshkaEmbeddings(body []byte, dims int) []byte {
 		}
 		encoded, err := json.Marshal(truncated)
 		if err != nil {
-			return body
+			return body, nil
 		}
 		items[i]["embedding"] = encoded
 		modified = true
 	}
 	if !modified {
-		return body
+		return body, nil
 	}
 	encodedData, err := json.Marshal(items)
 	if err != nil {
-		return body
+		return body, nil
 	}
 	root["data"] = encodedData
 	out, err := json.Marshal(root)
 	if err != nil {
-		return body
+		return body, nil
 	}
-	return out
+	return out, nil
 }

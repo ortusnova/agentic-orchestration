@@ -2135,13 +2135,19 @@ func TestGatewayEmbeddingsMatryoshkaTruncationAndNormalization(t *testing.T) {
 	t.Cleanup(localSrv.Close)
 
 	cfg := mustParseGateway(t, `{
-	  "backends": {"gpu_embed": {"base_url": "`+localSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}},
-	  "aliases": {"embed": [{"backend": "gpu_embed", "model": "voyage-4-nano"}]}
+	  "backends": {
+	    "gpu_embed": {"base_url": "`+localSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local", "matryoshka_dimensions": [2, 4, 8]},
+	    "non_mrl": {"base_url": "`+localSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "embed": [{"backend": "gpu_embed", "model": "voyage-4-nano"}],
+	    "embed-strict": [{"backend": "non_mrl", "model": "bge-large"}]
+	  }
 	}`)
 	env := newGatewayEnv(t, cfg, nil, nil)
 	tok := env.sortie.mintWithWorkstream("ONS-EMB-MRL", "ws-emb-mrl")
 
-	// 1. Requested dimensions=4 truncates 8 -> 4 and L2 re-normalizes ([3,4,0,0] -> [0.6,0.8,0,0]).
+	// 1. Requested dimensions=4 (in matryoshka_dimensions [2, 4, 8]) truncates 8 -> 4 and L2 re-normalizes.
 	rep := env.post(tok, GatewayEmbeddingsPath, `{"model":"embed","input":["a","b"],"dimensions":4}`)
 	if rep.Status != http.StatusOK {
 		t.Fatalf("POST %s status = %d, body = %s", GatewayEmbeddingsPath, rep.Status, rep.Body)
@@ -2176,7 +2182,19 @@ func TestGatewayEmbeddingsMatryoshkaTruncationAndNormalization(t *testing.T) {
 		}
 	}
 
-	// 2. Omitting dimensions preserves full 8-dim vector untouched.
+	// 2. Disallowed dimension (3 not in [2, 4, 8]) fails closed 400.
+	badDim := env.post(tok, GatewayEmbeddingsPath, `{"model":"embed","input":["a"],"dimensions":3}`)
+	if badDim.Status != http.StatusBadRequest || !strings.Contains(badDim.Body, "matryoshka_dimensions") {
+		t.Fatalf("disallowed dim status=%d body=%s, want 400 mentioning matryoshka_dimensions", badDim.Status, badDim.Body)
+	}
+
+	// 3. Backend without matryoshka_dimensions fails closed 400 rather than silently slicing non-MRL vectors.
+	nonMRL := env.post(tok, GatewayEmbeddingsPath, `{"model":"embed-strict","input":["a"],"dimensions":4}`)
+	if nonMRL.Status != http.StatusBadRequest || !strings.Contains(nonMRL.Body, "does not allow Matryoshka truncation") {
+		t.Fatalf("non-MRL truncation status=%d body=%s, want 400 fail-closed", nonMRL.Status, nonMRL.Body)
+	}
+
+	// 4. Omitting dimensions preserves full 8-dim vector untouched.
 	repFull := env.post(tok, GatewayEmbeddingsPath, `{"model":"embed","input":["full"]}`)
 	if repFull.Status != http.StatusOK {
 		t.Fatalf("POST %s (no dims) status = %d, body = %s", GatewayEmbeddingsPath, repFull.Status, repFull.Body)
@@ -2187,6 +2205,11 @@ func TestGatewayEmbeddingsMatryoshkaTruncationAndNormalization(t *testing.T) {
 	}
 	if len(parsed.Data) != 2 || len(parsed.Data[0].Embedding) != 8 || parsed.Data[0].Embedding[0] != 3.0 {
 		t.Fatalf("expected untouched 8-dim vector, got %+v", parsed.Data)
+	}
+
+	// 5. Invalid non-positive matryoshka_dimensions entry fails config parsing.
+	if _, err := ParseLLMGatewayConfig([]byte(`{"backends":{"bad":{"base_url":"http://127.0.0.1:8080/v1","transport":"direct","allow_http":true,"matryoshka_dimensions":[0]}},"aliases":{"e":[{"backend":"bad","model":"m"}]}}`)); err == nil {
+		t.Fatalf("expected ParseLLMGatewayConfig to reject non-positive matryoshka_dimensions")
 	}
 }
 
