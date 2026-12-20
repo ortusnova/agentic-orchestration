@@ -136,6 +136,7 @@ type OIDCConfig struct {
 	RedirectURL       string
 	Scopes            []string
 	RolesClaim        string
+	OrgIDClaim        string
 	ApproverGroups    []string
 	PlannerGroups     []string
 	OperatorGroups    []string
@@ -223,6 +224,9 @@ type normalizedOIDCConfig struct {
 	redirectURL       string
 	scopes            []string
 	rolesClaim        string
+	rolesClaims       []string
+	orgIDClaim        string
+	orgIDClaims       []string
 	approverGroups    map[string]struct{}
 	plannerGroups     map[string]struct{}
 	operatorGroups    map[string]struct{}
@@ -478,13 +482,21 @@ func normalizeOIDCConfig(cfg *OIDCConfig) (*normalizedOIDCConfig, error) {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 
+	rolesClaim := defaultString(cfg.RolesClaim, "groups")
+	rolesClaims := parseClaimNames(rolesClaim)
+	orgIDClaim := strings.TrimSpace(cfg.OrgIDClaim)
+	orgIDClaims := parseClaimNames(orgIDClaim)
+
 	return &normalizedOIDCConfig{
 		issuer:            issuer,
 		clientID:          clientID,
 		clientSecret:      cfg.ClientSecret,
 		redirectURL:       redirectURL,
 		scopes:            scopes,
-		rolesClaim:        defaultString(cfg.RolesClaim, "groups"),
+		rolesClaim:        rolesClaim,
+		rolesClaims:       rolesClaims,
+		orgIDClaim:        orgIDClaim,
+		orgIDClaims:       orgIDClaims,
 		approverGroups:    parseGroupSet(cfg.ApproverGroups),
 		plannerGroups:     parseGroupSet(cfg.PlannerGroups),
 		operatorGroups:    parseGroupSet(cfg.OperatorGroups),
@@ -504,6 +516,22 @@ func defaultString(val, fallback string) string {
 		return trimmed
 	}
 	return fallback
+}
+
+func parseClaimNames(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		clean := strings.TrimSpace(p)
+		if clean == "" || slices.Contains(out, clean) {
+			continue
+		}
+		out = append(out, clean)
+	}
+	return out
 }
 
 func normalizeScopes(raw []string) []string {

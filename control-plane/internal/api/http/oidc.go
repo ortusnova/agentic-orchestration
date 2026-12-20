@@ -285,8 +285,9 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 		name = sub
 	}
 
-	groups := extractStringSliceClaim(claims[c.cfg.rolesClaim])
+	groups := extractRoleClaims(claims, c.cfg.rolesClaims)
 	roles := mapGroupsToRoles(groups, c.cfg.approverGroups, c.cfg.plannerGroups, c.cfg.operatorGroups, "")
+	orgID := extractFirstStringClaim(claims, c.cfg.orgIDClaims)
 	amr := extractStringSliceClaim(claims["amr"])
 
 	method := domain.AuthMethodOIDC
@@ -301,6 +302,7 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 		Email:      email,
 		Name:       name,
 		UID:        sub,
+		OrgID:      orgID,
 		Roles:      roles,
 		Groups:     groups,
 		AuthMethod: method,
@@ -793,4 +795,46 @@ func extractStringSliceClaim(raw any) []string {
 	default:
 		return nil
 	}
+}
+
+// extractRoleClaimValues extracts role/group names from either flat string-list
+// claims (string, []any, []string) or map-keyed claims such as Zitadel's
+// `urn:zitadel:iam:org:project:roles` (`{"role-name": {"org-id": "domain"}}`).
+func extractRoleClaimValues(raw any) []string {
+	if vals := extractStringSliceClaim(raw); len(vals) > 0 {
+		return vals
+	}
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		if trimmed := strings.TrimSpace(k); trimmed != "" && !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func extractRoleClaims(claims map[string]any, claimNames []string) []string {
+	var out []string
+	for _, name := range claimNames {
+		for _, role := range extractRoleClaimValues(claims[name]) {
+			if !slices.Contains(out, role) {
+				out = append(out, role)
+			}
+		}
+	}
+	return out
+}
+
+func extractFirstStringClaim(claims map[string]any, claimNames []string) string {
+	for _, name := range claimNames {
+		if val := strings.TrimSpace(stringClaim(claims, name)); val != "" {
+			return val
+		}
+	}
+	return ""
 }

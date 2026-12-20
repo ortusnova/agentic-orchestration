@@ -27,6 +27,7 @@ type sessionCookiePayload struct {
 	Email      string            `json:"email,omitempty"`
 	Name       string            `json:"name,omitempty"`
 	UID        string            `json:"uid,omitempty"`
+	OrgID      string            `json:"org_id,omitempty"`
 	Roles      []domain.Role     `json:"roles"`
 	Groups     []string          `json:"groups,omitempty"`
 	AuthMethod domain.AuthMethod `json:"auth_method"`
@@ -94,6 +95,7 @@ func (s *cookieSigner) issueSession(p domain.Principal) (string, error) {
 		Email:      p.Email,
 		Name:       p.Name,
 		UID:        p.UID,
+		OrgID:      p.OrgID,
 		Roles:      domain.NormalizeRoles(p.Roles),
 		Groups:     p.Groups,
 		AuthMethod: p.AuthMethod,
@@ -130,6 +132,7 @@ func (s *cookieSigner) verifySession(token string) (domain.Principal, bool) {
 		Email:      strings.TrimSpace(payload.Email),
 		Name:       strings.TrimSpace(payload.Name),
 		UID:        strings.TrimSpace(payload.UID),
+		OrgID:      strings.TrimSpace(payload.OrgID),
 		Roles:      domain.NormalizeRoles(payload.Roles),
 		Groups:     payload.Groups,
 		AuthMethod: payload.AuthMethod,

@@ -68,6 +68,8 @@ type oidcModeInfo struct {
 	DeviceClientID              string   `json:"device_client_id,omitempty"`
 	Scopes                      []string `json:"scopes"`
 	DeviceScopes                []string `json:"device_scopes,omitempty"`
+	RolesClaim                  string   `json:"roles_claim,omitempty"`
+	OrgIDClaim                  string   `json:"org_id_claim,omitempty"`
 	AuthorizationEndpoint       string   `json:"authorization_endpoint,omitempty"`
 	TokenEndpoint               string   `json:"token_endpoint,omitempty"`
 	DeviceAuthorizationEndpoint string   `json:"device_authorization_endpoint,omitempty"`
@@ -98,6 +100,8 @@ func (rt *AuthRouter) handleAuthMode(w http.ResponseWriter, r *http.Request) {
 			DeviceClientID: oc.deviceClientID,
 			Scopes:         oc.scopes,
 			DeviceScopes:   oc.deviceScopes,
+			RolesClaim:     oc.rolesClaim,
+			OrgIDClaim:     oc.orgIDClaim,
 			BrowserLogin:   rt.auth.oidcBrowserEnabled(),
 		}
 		if doc, err := rt.auth.oidc.Discovery(r.Context()); err == nil && doc != nil {
@@ -130,6 +134,7 @@ type principalIdentityDTO struct {
 	Email      string            `json:"email"`
 	Username   string            `json:"username"`
 	UID        string            `json:"uid"`
+	OrgID      string            `json:"org_id,omitempty"`
 	Roles      []domain.Role     `json:"roles"`
 	Groups     []string          `json:"groups"`
 	AuthMethod domain.AuthMethod `json:"auth_method"`
@@ -150,6 +155,7 @@ type meResponse struct {
 	Email      string               `json:"email"`
 	Name       string               `json:"name"`
 	UID        string               `json:"uid"`
+	OrgID      string               `json:"org_id,omitempty"`
 	Roles      []domain.Role        `json:"roles"`
 	Groups     []string             `json:"groups"`
 	AuthMethod domain.AuthMethod    `json:"auth_method"`
@@ -184,6 +190,7 @@ func (rt *AuthRouter) handleMe(w http.ResponseWriter, r *http.Request) {
 		Email:      p.Email,
 		Username:   p.Username,
 		UID:        p.UID,
+		OrgID:      p.OrgID,
 		Roles:      roles,
 		Groups:     groups,
 		AuthMethod: p.AuthMethod,
@@ -204,6 +211,7 @@ func (rt *AuthRouter) handleMe(w http.ResponseWriter, r *http.Request) {
 		Email:      p.Email,
 		Name:       idDTO.Name,
 		UID:        p.UID,
+		OrgID:      p.OrgID,
 		Roles:      roles,
 		Groups:     groups,
 		AuthMethod: p.AuthMethod,

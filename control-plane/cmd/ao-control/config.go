@@ -90,7 +90,10 @@ type Config struct {
 	OIDCClientSecret      string
 	OIDCRedirectURL       string
 	OIDCDeviceClientID    string
+	OIDCScopes            []string
+	OIDCDeviceScopes      []string
 	OIDCRolesClaim        string
+	OIDCOrgIDClaim        string
 	OIDCApproverGroups    []string
 	OIDCPlannerGroups     []string
 	OIDCOperatorGroups    []string
@@ -204,6 +207,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	// Auth flags (all 4 coexisting modes)
 	var trustedCIDRsCSV, allowedOriginsCSV, operatorTokenRolesCSV string
 	var proxyApproverCSV, proxyPlannerCSV, proxyOperatorCSV string
+	var oidcScopesRaw, oidcDeviceScopesRaw string
 	var oidcApproverCSV, oidcPlannerCSV, oidcOperatorCSV, oidcAudiencesCSV string
 	fs.StringVar(&cfg.SessionSecret, "session-secret", os.Getenv("AO_SESSION_SECRET"), "HMAC-SHA256 secret signing session and OIDC login cookies")
 	fs.StringVar(&cfg.SessionSecretFile, "session-secret-file", os.Getenv("AO_SESSION_SECRET_FILE"), "file containing HMAC-SHA256 session secret")
@@ -220,7 +224,10 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.OIDCClientSecret, "oidc-client-secret", os.Getenv("AO_OIDC_CLIENT_SECRET"), "OIDC confidential client secret")
 	fs.StringVar(&cfg.OIDCRedirectURL, "oidc-redirect-url", os.Getenv("AO_OIDC_REDIRECT_URL"), "OIDC browser callback redirect URL")
 	fs.StringVar(&cfg.OIDCDeviceClientID, "oidc-device-client-id", os.Getenv("AO_OIDC_DEVICE_CLIENT_ID"), "OIDC RFC 8628 device flow client ID")
-	fs.StringVar(&cfg.OIDCRolesClaim, "oidc-roles-claim", os.Getenv("AO_OIDC_ROLES_CLAIM"), "OIDC JWT groups/roles claim name")
+	fs.StringVar(&oidcScopesRaw, "oidc-scopes", os.Getenv("AO_OIDC_SCOPES"), "space- or comma-separated OIDC scopes for browser PKCE flow")
+	fs.StringVar(&oidcDeviceScopesRaw, "oidc-device-scopes", os.Getenv("AO_OIDC_DEVICE_SCOPES"), "space- or comma-separated OIDC scopes for RFC 8628 device flow")
+	fs.StringVar(&cfg.OIDCRolesClaim, "oidc-roles-claim", os.Getenv("AO_OIDC_ROLES_CLAIM"), "OIDC JWT groups/roles claim name(s), comma-separated (supports flat arrays or map-keyed claims)")
+	fs.StringVar(&cfg.OIDCOrgIDClaim, "oidc-org-id-claim", os.Getenv("AO_OIDC_ORG_ID_CLAIM"), "optional OIDC JWT organization ID claim name(s), comma-separated")
 	fs.StringVar(&oidcApproverCSV, "oidc-approver-groups", os.Getenv("AO_OIDC_APPROVER_GROUPS"), "comma-separated OIDC groups granting approver role")
 	fs.StringVar(&oidcPlannerCSV, "oidc-planner-groups", os.Getenv("AO_OIDC_PLANNER_GROUPS"), "comma-separated OIDC groups granting planner role")
 	fs.StringVar(&oidcOperatorCSV, "oidc-operator-groups", os.Getenv("AO_OIDC_OPERATOR_GROUPS"), "comma-separated OIDC groups granting operator role")
@@ -411,6 +418,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.ProxyApproverGroups = splitCSV(proxyApproverCSV)
 	cfg.ProxyPlannerGroups = splitCSV(proxyPlannerCSV)
 	cfg.ProxyOperatorGroups = splitCSV(proxyOperatorCSV)
+	cfg.OIDCScopes = splitCSV(oidcScopesRaw)
+	cfg.OIDCDeviceScopes = splitCSV(oidcDeviceScopesRaw)
 	cfg.OIDCApproverGroups = splitCSV(oidcApproverCSV)
 	cfg.OIDCPlannerGroups = splitCSV(oidcPlannerCSV)
 	cfg.OIDCOperatorGroups = splitCSV(oidcOperatorCSV)
@@ -571,11 +580,14 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 			ClientID:         strings.TrimSpace(c.OIDCClientID),
 			ClientSecret:     strings.TrimSpace(c.OIDCClientSecret),
 			RedirectURL:      strings.TrimSpace(c.OIDCRedirectURL),
+			Scopes:           c.OIDCScopes,
 			RolesClaim:       strings.TrimSpace(c.OIDCRolesClaim),
+			OrgIDClaim:       strings.TrimSpace(c.OIDCOrgIDClaim),
 			ApproverGroups:   c.OIDCApproverGroups,
 			PlannerGroups:    c.OIDCPlannerGroups,
 			OperatorGroups:   c.OIDCOperatorGroups,
 			DeviceClientID:   strings.TrimSpace(c.OIDCDeviceClientID),
+			DeviceScopes:     c.OIDCDeviceScopes,
 			AllowedAudiences: c.OIDCAllowedAudiences,
 		}
 	}

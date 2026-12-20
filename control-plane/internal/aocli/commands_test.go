@@ -635,35 +635,41 @@ func TestLoginNestedAuthModeDiscoveryAndDexDeviceFlow(t *testing.T) {
 	fixedNow := time.Unix(1_750_000_000, 0)
 
 	// Unit check of discoverOIDCFromAuthMode preference rules.
-	iss, cid := discoverOIDCFromAuthMode(map[string]any{
+	d := discoverOIDCFromAuthMode(map[string]any{
 		"mode": "oidc",
 		"oidc": map[string]any{
 			"issuer":           "http://dex.localhost:5556/dex/",
 			"client_id":        "ao-workbench",
 			"device_client_id": "ao-cli",
+			"scopes":           []any{"openid", "profile", "email", "groups"},
+			"device_scopes":    []any{"openid", "profile", "email", "urn:zitadel:iam:org:project:roles"},
+			"roles_claim":      "urn:zitadel:iam:org:project:roles",
+			"org_id_claim":     "urn:zitadel:iam:user:resourceowner:id",
 		},
 	}, "device")
-	if iss != "http://dex.localhost:5556/dex" || cid != "ao-cli" {
-		t.Fatalf("device discovery = (%q, %q), want (http://dex.localhost:5556/dex, ao-cli)", iss, cid)
+	if d.issuer != "http://dex.localhost:5556/dex" || d.clientID != "ao-cli" || d.scopes != "openid profile email urn:zitadel:iam:org:project:roles" || d.rolesClaim != "urn:zitadel:iam:org:project:roles" || d.orgIDClaim != "urn:zitadel:iam:user:resourceowner:id" {
+		t.Fatalf("device discovery = %+v", d)
 	}
-	iss, cid = discoverOIDCFromAuthMode(map[string]any{
+	d = discoverOIDCFromAuthMode(map[string]any{
 		"oidc": map[string]any{
 			"issuer":    "http://dex.localhost:5556/dex",
 			"client_id": "ao-workbench",
 		},
 	}, "device")
-	if iss != "http://dex.localhost:5556/dex" || cid != "ao-workbench" {
-		t.Fatalf("device fallback discovery = (%q, %q), want (http://dex.localhost:5556/dex, ao-workbench)", iss, cid)
+	if d.issuer != "http://dex.localhost:5556/dex" || d.clientID != "ao-workbench" {
+		t.Fatalf("device fallback discovery = %+v", d)
 	}
-	iss, cid = discoverOIDCFromAuthMode(map[string]any{
+	d = discoverOIDCFromAuthMode(map[string]any{
 		"oidc": map[string]any{
 			"issuer":           "http://dex.localhost:5556/dex",
 			"client_id":        "ao-workbench",
 			"device_client_id": "ao-cli",
+			"scopes":           []any{"openid", "profile", "email"},
+			"device_scopes":    []any{"openid", "offline_access"},
 		},
 	}, "pkce")
-	if iss != "http://dex.localhost:5556/dex" || cid != "ao-workbench" {
-		t.Fatalf("pkce discovery = (%q, %q), want (http://dex.localhost:5556/dex, ao-workbench)", iss, cid)
+	if d.issuer != "http://dex.localhost:5556/dex" || d.clientID != "ao-workbench" || d.scopes != "openid profile email" {
+		t.Fatalf("pkce discovery = %+v", d)
 	}
 
 	// End-to-end ao login against nested /api/auth/mode + Dex v2.45+ RFC 8628 Device Flow

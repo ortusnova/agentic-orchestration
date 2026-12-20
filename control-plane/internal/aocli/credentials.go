@@ -22,6 +22,7 @@ type Credentials struct {
 	Sub             string   `json:"sub"`
 	Username        string   `json:"username"`
 	Email           string   `json:"email"`
+	OrgID           string   `json:"org_id,omitempty"`
 	Groups          []string `json:"groups"`
 	ExpiresAt       float64  `json:"expires_at"`
 	SavedAt         float64  `json:"saved_at"`
@@ -48,6 +49,9 @@ func (c Credentials) SafeSummary(credsPath string) map[string]any {
 		"expires_at":       c.ExpiresAt,
 		"saved_at":         c.SavedAt,
 		"credentials_file": credsPath,
+	}
+	if c.OrgID != "" {
+		out["org_id"] = c.OrgID
 	}
 	if c.ControlPlaneURL != "" {
 		out["url"] = c.ControlPlaneURL
