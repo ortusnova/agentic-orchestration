@@ -651,3 +651,237 @@ func TestCoexistingAuthentikForwardAuthAndOIDCDeviceFlowBearerJWT(t *testing.T) 
 		})
 	}
 }
+
+func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
+	now := time.Date(2026, 12, 19, 22, 0, 0, 0, time.UTC)
+	provider := newFakeOIDCProvider(t, func() time.Time { return now })
+
+	zitadelScopes := []string{
+		"openid",
+		"profile",
+		"email",
+		"urn:zitadel:iam:org:project:roles",
+		"urn:zitadel:iam:user:resourceowner",
+	}
+	auth, err := NewAuthenticator(AuthConfig{
+		SessionSecret: "zitadel-session-secret-0123456789",
+		CookieSecure:  false,
+		OIDC: &OIDCConfig{
+			Issuer:           provider.issuer(),
+			ClientID:         "zitadel-web-client",
+			RedirectURL:      "https://control.example.com/api/auth/callback",
+			DeviceClientID:   "zitadel-cli-client",
+			Scopes:           zitadelScopes,
+			DeviceScopes:     zitadelScopes,
+			RolesClaim:       "groups,urn:zitadel:iam:org:project:roles",
+			OrgIDClaim:       "org_id,urn:zitadel:iam:user:resourceowner:id",
+			ApproverGroups:   []string{"ao-approvers"},
+			PlannerGroups:    []string{"ao-planners"},
+			OperatorGroups:   []string{"ao-operators"},
+			AllowedAudiences: []string{"zitadel-project-999"},
+			HTTPClient:       provider.server.Client(),
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	auth.RegisterAuthRoutes(mux)
+	mux.Handle("GET /api/op-only", auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, _ := PrincipalFromContext(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"org_id": p.OrgID,
+			"roles":  p.Roles,
+			"groups": p.Groups,
+		})
+	})))
+
+	// 1. /api/auth/mode advertises Zitadel scopes and claim names for CLI discovery.
+	modeRec := httptest.NewRecorder()
+	mux.ServeHTTP(modeRec, httptest.NewRequest(http.MethodGet, "/api/auth/mode", http.NoBody))
+	if modeRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/auth/mode = %d, want 200", modeRec.Code)
+	}
+	var modeDoc map[string]any
+	if err := json.Unmarshal(modeRec.Body.Bytes(), &modeDoc); err != nil {
+		t.Fatalf("decode /api/auth/mode: %v", err)
+	}
+	oidcDoc, _ := modeDoc["oidc"].(map[string]any)
+	if oidcDoc["roles_claim"] != "groups,urn:zitadel:iam:org:project:roles" {
+		t.Fatalf("unexpected roles_claim: %+v", oidcDoc["roles_claim"])
+	}
+	if oidcDoc["org_id_claim"] != "org_id,urn:zitadel:iam:user:resourceowner:id" {
+		t.Fatalf("unexpected org_id_claim: %+v", oidcDoc["org_id_claim"])
+	}
+
+	// 2. Browser PKCE login with Zitadel native map-keyed roles + resourceowner org ID
+	// persists roles, sorted groups, and org_id through the signed session cookie.
+	provider.mu.Lock()
+	provider.defaultClaims = map[string]any{
+		"sub":                "zitadel-user-1",
+		"preferred_username": "maya@acme.example",
+		"name":               "Maya Lin",
+		"email":              "maya@acme.example",
+		"urn:zitadel:iam:org:project:roles": map[string]any{
+			"ao-operators": map[string]any{"org-acme-1": "acme.example"},
+			"ao-approvers": map[string]any{"org-acme-1": "acme.example"},
+		},
+		"urn:zitadel:iam:user:resourceowner:id": "org-acme-1",
+		"amr":                                   []string{"hwk", "mfa"},
+	}
+	provider.mu.Unlock()
+
+	loginRec := httptest.NewRecorder()
+	mux.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/api/auth/login?next=/dashboard", http.NoBody))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("GET /api/auth/login = %d, want 302", loginRec.Code)
+	}
+	loc := loginRec.Header().Get("Location")
+	authURL, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("parse authorize URL: %v", err)
+	}
+	if !strings.Contains(authURL.Query().Get("scope"), "urn:zitadel:iam:org:project:roles") {
+		t.Fatalf("expected Zitadel roles scope in authorize URL, got %q", authURL.Query().Get("scope"))
+	}
+	code, state := provider.authorize(t, loc)
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state), http.NoBody)
+	for _, c := range loginRec.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRec := httptest.NewRecorder()
+	mux.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("callback status = %d, body = %s", cbRec.Code, cbRec.Body.String())
+	}
+	var sessCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == DefaultSessionCookieName && c.Value != "" {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatalf("missing session cookie")
+	}
+
+	meReq := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
+	meReq.AddCookie(sessCookie)
+	meRec := httptest.NewRecorder()
+	mux.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/me = %d, body = %s", meRec.Code, meRec.Body.String())
+	}
+	var meBody map[string]any
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meBody); err != nil {
+		t.Fatalf("decode /api/me: %v", err)
+	}
+	if meBody["org_id"] != "org-acme-1" {
+		t.Fatalf("expected org_id=org-acme-1, got %+v", meBody["org_id"])
+	}
+	if meBody["can_approve"] != true || meBody["can_plan"] != true || meBody["can_operate"] != true {
+		t.Fatalf("expected approver/planner/operator capabilities, got %+v", meBody)
+	}
+	wantGroups := []any{"ao-approvers", "ao-operators"}
+	if gotGroups, ok := meBody["groups"].([]any); !ok || len(gotGroups) != len(wantGroups) || gotGroups[0] != wantGroups[0] || gotGroups[1] != wantGroups[1] {
+		t.Fatalf("expected sorted groups %v, got %+v", wantGroups, meBody["groups"])
+	}
+
+	// 3. RFC 8628 Device Flow Bearer JWT with multi-audience aud + Action-projected
+	// flat groups + org_id works cleanly and sets auth_method=oidc_device.
+	deviceJWT := provider.signRS256(map[string]any{
+		"iss":                provider.issuer(),
+		"sub":                "zitadel-cli-user",
+		"preferred_username": "cli@beta.example",
+		"email":              "cli@beta.example",
+		"aud":                []string{"zitadel-cli-client", "zitadel-project-999"},
+		"azp":                "zitadel-cli-client",
+		"groups":             []string{"ao-planners"},
+		"org_id":             "org-beta-2",
+		"exp":                now.Add(10 * time.Minute).Unix(),
+		"iat":                now.Unix(),
+	}, nil)
+	cliReq := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
+	cliReq.Header.Set("Authorization", "Bearer "+deviceJWT)
+	cliRec := httptest.NewRecorder()
+	mux.ServeHTTP(cliRec, cliReq)
+	if cliRec.Code != http.StatusOK {
+		t.Fatalf("device GET /api/me = %d, body = %s", cliRec.Code, cliRec.Body.String())
+	}
+	var cliMe map[string]any
+	if err := json.Unmarshal(cliRec.Body.Bytes(), &cliMe); err != nil {
+		t.Fatalf("decode device /api/me: %v", err)
+	}
+	if cliMe["auth_method"] != string(domain.AuthMethodOIDCDevice) {
+		t.Fatalf("expected auth_method=oidc_device, got %+v", cliMe["auth_method"])
+	}
+	if cliMe["org_id"] != "org-beta-2" {
+		t.Fatalf("expected org_id=org-beta-2, got %+v", cliMe["org_id"])
+	}
+	if cliMe["can_plan"] != true || cliMe["can_approve"] != false {
+		t.Fatalf("expected planner-only capabilities, got %+v", cliMe)
+	}
+
+	// 4. Unmapped Zitadel role map keys fail closed with 403 on RequireOperator.
+	unmappedJWT := provider.signRS256(map[string]any{
+		"iss": provider.issuer(),
+		"sub": "guest-1",
+		"aud": "zitadel-cli-client",
+		"urn:zitadel:iam:org:project:roles": map[string]any{
+			"viewer-only": map[string]any{"org-acme-1": "acme.example"},
+		},
+		"exp": now.Add(10 * time.Minute).Unix(),
+		"iat": now.Unix(),
+	}, nil)
+	unmappedReq := httptest.NewRequest(http.MethodGet, "/api/op-only", http.NoBody)
+	unmappedReq.Header.Set("Authorization", "Bearer "+unmappedJWT)
+	unmappedRec := httptest.NewRecorder()
+	mux.ServeHTTP(unmappedRec, unmappedReq)
+	if unmappedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unmapped Zitadel roles, got %d (%s)", unmappedRec.Code, unmappedRec.Body.String())
+	}
+
+	// 5. When OrgIDClaim is not configured, org_id is omitted fail-closed even if present in token.
+	noOrgAuth, err := NewAuthenticator(AuthConfig{
+		OIDC: &OIDCConfig{
+			Issuer:         provider.issuer(),
+			DeviceClientID: "zitadel-cli-client",
+			RolesClaim:     "urn:zitadel:iam:org:project:roles",
+			OperatorGroups: []string{"ao-operators"},
+			HTTPClient:     provider.server.Client(),
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator(noOrgAuth): %v", err)
+	}
+	noOrgMux := http.NewServeMux()
+	noOrgAuth.RegisterAuthRoutes(noOrgMux)
+	opJWT := provider.signRS256(map[string]any{
+		"iss": provider.issuer(),
+		"sub": "op-1",
+		"aud": "zitadel-cli-client",
+		"urn:zitadel:iam:org:project:roles": map[string]any{
+			"ao-operators": map[string]any{"org-acme-1": "acme.example"},
+		},
+		"urn:zitadel:iam:user:resourceowner:id": "org-acme-1",
+		"org_id":                                "org-acme-1",
+		"exp":                                   now.Add(10 * time.Minute).Unix(),
+		"iat":                                   now.Unix(),
+	}, nil)
+	noOrgReq := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
+	noOrgReq.Header.Set("Authorization", "Bearer "+opJWT)
+	noOrgRec := httptest.NewRecorder()
+	noOrgMux.ServeHTTP(noOrgRec, noOrgReq)
+	if noOrgRec.Code != http.StatusOK {
+		t.Fatalf("noOrg GET /api/me = %d, body = %s", noOrgRec.Code, noOrgRec.Body.String())
+	}
+	var noOrgMe map[string]any
+	if err := json.Unmarshal(noOrgRec.Body.Bytes(), &noOrgMe); err != nil {
+		t.Fatalf("decode noOrg /api/me: %v", err)
+	}
+	if _, exists := noOrgMe["org_id"]; exists {
+		t.Fatalf("expected org_id omitted when OrgIDClaim is empty, got %+v", noOrgMe["org_id"])
+	}
+}

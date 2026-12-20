@@ -80,6 +80,7 @@ type Principal struct {
 	Email      string
 	Name       string
 	UID        string
+	OrgID      string
 	Roles      []Role
 	Groups     []string
 	AuthMethod AuthMethod

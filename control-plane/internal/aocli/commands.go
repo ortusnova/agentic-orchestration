@@ -124,7 +124,9 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 	issuer = strings.TrimRight(strings.TrimSpace(firstNonEmpty(issuer, opts.Env("AO_OIDC_ISSUER"))), "/")
 	clientID = strings.TrimSpace(firstNonEmpty(clientID, opts.Env("AO_OIDC_CLIENT_ID")))
 	clientSecret = strings.TrimSpace(firstNonEmpty(clientSecret, opts.Env("AO_OIDC_CLIENT_SECRET")))
-	scopes = strings.TrimSpace(firstNonEmpty(scopes, opts.Env("AO_OIDC_SCOPES"), "openid profile email groups"))
+	scopes = strings.TrimSpace(firstNonEmpty(scopes, opts.Env("AO_OIDC_SCOPES")))
+	rolesClaim := strings.TrimSpace(opts.Env("AO_OIDC_ROLES_CLAIM"))
+	orgIDClaim := strings.TrimSpace(opts.Env("AO_OIDC_ORG_ID_CLAIM"))
 
 	selectedFlow := strings.ToLower(strings.TrimSpace(flow))
 	if deviceFlag {
@@ -138,25 +140,37 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		return ExitUsage
 	}
 
-	// If --issuer or --client-id was omitted and --url is set, discover OIDC
-	// metadata from GET {url}/api/auth/mode (both nested "oidc" and legacy
-	// top-level keys).
-	if (issuer == "" || clientID == "") && controlPlaneURL != "" {
+	// If --issuer, --client-id, or --scopes was omitted and --url is set,
+	// discover OIDC metadata from GET {url}/api/auth/mode (both nested "oidc"
+	// and legacy top-level keys).
+	if (issuer == "" || clientID == "" || scopes == "" || rolesClaim == "" || orgIDClaim == "") && controlPlaneURL != "" {
 		if cpClient, err := NewControlPlaneClient(ClientConfig{
 			BaseURL:    controlPlaneURL,
 			Timeout:    time.Duration(g.Timeout * float64(time.Second)),
 			HTTPClient: opts.HTTPClient,
 		}); err == nil {
 			if modeDoc, err := cpClient.AuthMode(ctx); err == nil {
-				discoveredIssuer, discoveredClientID := discoverOIDCFromAuthMode(modeDoc, selectedFlow)
-				if issuer == "" && discoveredIssuer != "" {
-					issuer = discoveredIssuer
+				discovered := discoverOIDCFromAuthMode(modeDoc, selectedFlow)
+				if issuer == "" && discovered.issuer != "" {
+					issuer = discovered.issuer
 				}
-				if clientID == "" && discoveredClientID != "" {
-					clientID = discoveredClientID
+				if clientID == "" && discovered.clientID != "" {
+					clientID = discovered.clientID
+				}
+				if scopes == "" && discovered.scopes != "" {
+					scopes = discovered.scopes
+				}
+				if rolesClaim == "" && discovered.rolesClaim != "" {
+					rolesClaim = discovered.rolesClaim
+				}
+				if orgIDClaim == "" && discovered.orgIDClaim != "" {
+					orgIDClaim = discovered.orgIDClaim
 				}
 			}
 		}
+	}
+	if scopes == "" {
+		scopes = "openid profile email groups"
 	}
 
 	// Support saving an explicit bearer token (--token / AO_TOKEN) when no OIDC
@@ -204,6 +218,8 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		ClientID:          clientID,
 		ClientSecret:      clientSecret,
 		Scopes:            scopes,
+		RolesClaim:        rolesClaim,
+		OrgIDClaim:        orgIDClaim,
 		RedirectURI:       redirectURI,
 		CredentialsPath:   credsPath,
 		ControlPlaneURL:   controlPlaneURL,
@@ -245,6 +261,9 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		"expires_at":       creds.ExpiresAt,
 		"credentials_file": credsPath,
 	}
+	if creds.OrgID != "" {
+		summary["org_id"] = creds.OrgID
+	}
 	if g.JSON {
 		_ = writeJSON(opts.Stdout, summary)
 	} else {
@@ -254,20 +273,31 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 	return ExitOK
 }
 
-// discoverOIDCFromAuthMode extracts the OIDC issuer and client ID from
-// GET /api/auth/mode, supporting ao-control's nested "oidc" object (preferring
-// device_client_id for RFC 8628 device flow and client_id for PKCE) while
-// remaining backwards-compatible with flat top-level keys.
-func discoverOIDCFromAuthMode(modeDoc map[string]any, selectedFlow string) (issuer, clientID string) {
+type discoveredOIDCMode struct {
+	issuer     string
+	clientID   string
+	scopes     string
+	rolesClaim string
+	orgIDClaim string
+}
+
+// discoverOIDCFromAuthMode extracts the OIDC issuer, client ID, scopes, and
+// optional claim names from GET /api/auth/mode, supporting ao-control's nested
+// "oidc" object (preferring device_client_id / device_scopes for RFC 8628
+// device flow and client_id / scopes for PKCE) while remaining
+// backwards-compatible with flat top-level keys.
+func discoverOIDCFromAuthMode(modeDoc map[string]any, selectedFlow string) discoveredOIDCMode {
 	if modeDoc == nil {
-		return "", ""
+		return discoveredOIDCMode{}
 	}
 	oidcDoc, _ := modeDoc["oidc"].(map[string]any)
-	issuer = strings.TrimRight(strings.TrimSpace(firstNonEmpty(
+	issuer := strings.TrimRight(strings.TrimSpace(firstNonEmpty(
 		stringField(oidcDoc, "issuer", ""),
 		stringField(modeDoc, "oidc_issuer", ""),
 		stringField(modeDoc, "issuer", ""),
 	)), "/")
+	var clientID string
+	var scopes string
 	if selectedFlow == "pkce" {
 		clientID = strings.TrimSpace(firstNonEmpty(
 			stringField(oidcDoc, "client_id", ""),
@@ -277,6 +307,10 @@ func discoverOIDCFromAuthMode(modeDoc map[string]any, selectedFlow string) (issu
 			stringField(modeDoc, "oidc_device_client_id", ""),
 			stringField(modeDoc, "device_client_id", ""),
 		))
+		scopes = firstNonEmpty(
+			joinStringListField(oidcDoc, "scopes"),
+			joinStringListField(oidcDoc, "device_scopes"),
+		)
 	} else {
 		clientID = strings.TrimSpace(firstNonEmpty(
 			stringField(oidcDoc, "device_client_id", ""),
@@ -286,8 +320,52 @@ func discoverOIDCFromAuthMode(modeDoc map[string]any, selectedFlow string) (issu
 			stringField(modeDoc, "oidc_client_id", ""),
 			stringField(modeDoc, "client_id", ""),
 		))
+		scopes = firstNonEmpty(
+			joinStringListField(oidcDoc, "device_scopes"),
+			joinStringListField(oidcDoc, "scopes"),
+		)
 	}
-	return issuer, clientID
+	return discoveredOIDCMode{
+		issuer:     issuer,
+		clientID:   clientID,
+		scopes:     scopes,
+		rolesClaim: strings.TrimSpace(stringField(oidcDoc, "roles_claim", "")),
+		orgIDClaim: strings.TrimSpace(stringField(oidcDoc, "org_id_claim", "")),
+	}
+}
+
+func joinStringListField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case []any:
+		var parts []string
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+		}
+		return strings.Join(parts, " ")
+	case []string:
+		var parts []string
+		for _, s := range v {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		return strings.Join(parts, " ")
+	default:
+		return ""
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,6 +60,8 @@ type LoginOptions struct {
 	ClientID          string
 	ClientSecret      string
 	Scopes            string
+	RolesClaim        string
+	OrgIDClaim        string
 	RedirectURI       string
 	CredentialsPath   string
 	ControlPlaneURL   string
@@ -240,7 +244,7 @@ func RunOIDCDeviceLogin(ctx context.Context, opts LoginOptions) (Credentials, er
 		}
 	}
 
-	return finalizeLoginTokens(ctx, hc, doc, "device", cleanIssuer, opts.ClientID, "", opts.ControlPlaneURL, opts.CredentialsPath, tokBody, nowFn)
+	return finalizeLoginTokens(ctx, hc, doc, "device", cleanIssuer, opts.ClientID, "", opts.RolesClaim, opts.OrgIDClaim, opts.ControlPlaneURL, opts.CredentialsPath, tokBody, nowFn)
 }
 
 func pollDeviceToken(
@@ -283,6 +287,10 @@ func pollDeviceToken(
 	}
 	if errCode == "" {
 		errCode = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	errDesc := strings.TrimSpace(stringField(body, "error_description", ""))
+	if errDesc != "" {
+		return "", nil, &OIDCError{Message: fmt.Sprintf("device login failed: %s (%s)", errCode, errDesc)}
 	}
 	return "", nil, &OIDCError{Message: "device login failed: " + errCode}
 }
@@ -444,7 +452,7 @@ func RunOIDCPKCELogin(ctx context.Context, opts LoginOptions) (Credentials, erro
 		return Credentials{}, &OIDCError{Message: "token exchange returned invalid JSON"}
 	}
 
-	return finalizeLoginTokens(ctx, hc, doc, "pkce", cleanIssuer, opts.ClientID, nonce, opts.ControlPlaneURL, opts.CredentialsPath, tokBody, nowFn)
+	return finalizeLoginTokens(ctx, hc, doc, "pkce", cleanIssuer, opts.ClientID, nonce, opts.RolesClaim, opts.OrgIDClaim, opts.ControlPlaneURL, opts.CredentialsPath, tokBody, nowFn)
 }
 
 func finalizeLoginTokens(
@@ -455,6 +463,8 @@ func finalizeLoginTokens(
 	cleanIssuer string,
 	clientID string,
 	expectedNonce string,
+	rolesClaim string,
+	orgIDClaim string,
 	controlPlaneURL string,
 	credentialsPath string,
 	tokBody map[string]any,
@@ -493,17 +503,11 @@ func finalizeLoginTokens(
 		email,
 		sub,
 	)
-	var groups []string
-	if rawGroups, ok := claims["groups"].([]any); ok {
-		for _, g := range rawGroups {
-			if gs, ok := g.(string); ok {
-				groups = append(groups, gs)
-			}
-		}
-	}
+	groups := extractCLIRoleClaims(claims, rolesClaim)
 	if groups == nil {
 		groups = []string{}
 	}
+	orgID := extractCLIOrgIDClaim(claims, orgIDClaim)
 
 	creds := Credentials{
 		Flow:            flow,
@@ -516,6 +520,7 @@ func finalizeLoginTokens(
 		Sub:             sub,
 		Username:        username,
 		Email:           email,
+		OrgID:           orgID,
 		Groups:          groups,
 		ExpiresAt:       expiresAt,
 		SavedAt:         nowSec,
@@ -651,14 +656,16 @@ func verifyJWTSignature(ctx context.Context, hc *http.Client, jwksURI, alg, kid,
 		return &OIDCError{Message: "JWKS endpoint returned invalid JSON"}
 	}
 
-	hash := sha256.Sum256([]byte(signingInput))
 	var matched bool
 	for _, k := range set.Keys {
 		if kid != "" && k.Kid != "" && k.Kid != kid {
 			continue
 		}
+		if k.Alg != "" && k.Alg != alg {
+			continue
+		}
 		switch alg {
-		case "RS256":
+		case "RS256", "RS384", "RS512":
 			if k.Kty != "RSA" {
 				continue
 			}
@@ -667,19 +674,19 @@ func verifyJWTSignature(ctx context.Context, hc *http.Client, jwksURI, alg, kid,
 				continue
 			}
 			matched = true
-			if rsa.VerifyPKCS1v15(pub, crypto.SHA256, hash[:], sig) == nil {
+			if verifyRSASig(pub, alg, []byte(signingInput), sig) {
 				return nil
 			}
-		case "ES256":
-			if k.Kty != "EC" || (k.Crv != "" && k.Crv != "P-256") {
+		case "ES256", "ES384", "ES512":
+			if k.Kty != "EC" {
 				continue
 			}
-			pub, err := parseECPublicJWK(k)
+			pub, crv, err := parseECPublicJWK(k)
 			if err != nil {
 				continue
 			}
 			matched = true
-			if verifyES256RawSig(pub, hash[:], sig) {
+			if verifyECDSARawSig(pub, crv, alg, []byte(signingInput), sig) {
 				return nil
 			}
 		default:
@@ -714,32 +721,169 @@ func parseRSAPublicJWK(k jwkKey) (*rsa.PublicKey, error) {
 	}, nil
 }
 
-func parseECPublicJWK(k jwkKey) (*ecdsa.PublicKey, error) {
+func verifyRSASig(pub *rsa.PublicKey, alg string, signingInput, sig []byte) bool {
+	switch alg {
+	case "RS256":
+		sum := sha256.Sum256(signingInput)
+		return rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig) == nil
+	case "RS384":
+		sum := sha512.Sum384(signingInput)
+		return rsa.VerifyPKCS1v15(pub, crypto.SHA384, sum[:], sig) == nil
+	case "RS512":
+		sum := sha512.Sum512(signingInput)
+		return rsa.VerifyPKCS1v15(pub, crypto.SHA512, sum[:], sig) == nil
+	default:
+		return false
+	}
+}
+
+func parseECPublicJWK(k jwkKey) (*ecdsa.PublicKey, string, error) {
+	var (
+		curve     elliptic.Curve
+		coordSize int
+		crv       = k.Crv
+	)
+	if crv == "" {
+		crv = "P-256"
+	}
+	switch crv {
+	case "P-256":
+		curve = elliptic.P256()
+		coordSize = 32
+	case "P-384":
+		curve = elliptic.P384()
+		coordSize = 48
+	case "P-521":
+		curve = elliptic.P521()
+		coordSize = 66
+	default:
+		return nil, "", fmt.Errorf("unsupported EC curve %q", k.Crv)
+	}
 	xb, err := base64.RawURLEncoding.DecodeString(k.X)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	yb, err := base64.RawURLEncoding.DecodeString(k.Y)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if len(xb) > 32 || len(yb) > 32 {
-		return nil, errors.New("invalid P-256 coordinate length")
+	if len(xb) > coordSize || len(yb) > coordSize {
+		return nil, "", fmt.Errorf("invalid %s coordinate length", crv)
 	}
-	uncompressed := make([]byte, 65)
+	uncompressed := make([]byte, 1+2*coordSize)
 	uncompressed[0] = 0x04
-	copy(uncompressed[1+(32-len(xb)):33], xb)
-	copy(uncompressed[33+(32-len(yb)):65], yb)
-	return ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+	copy(uncompressed[1+(coordSize-len(xb)):1+coordSize], xb)
+	copy(uncompressed[1+coordSize+(coordSize-len(yb)):], yb)
+	pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
+	if err != nil {
+		return nil, "", err
+	}
+	return pub, crv, nil
 }
 
-func verifyES256RawSig(pub *ecdsa.PublicKey, digest, sig []byte) bool {
-	if len(sig) != 64 {
+func verifyECDSARawSig(pub *ecdsa.PublicKey, crv, alg string, signingInput, sig []byte) bool {
+	switch alg {
+	case "ES256":
+		if crv != "P-256" || len(sig) != 64 {
+			return false
+		}
+		sum := sha256.Sum256(signingInput)
+		r := new(big.Int).SetBytes(sig[:32])
+		s := new(big.Int).SetBytes(sig[32:])
+		return ecdsa.Verify(pub, sum[:], r, s)
+	case "ES384":
+		if crv != "P-384" || len(sig) != 96 {
+			return false
+		}
+		sum := sha512.Sum384(signingInput)
+		r := new(big.Int).SetBytes(sig[:48])
+		s := new(big.Int).SetBytes(sig[48:])
+		return ecdsa.Verify(pub, sum[:], r, s)
+	case "ES512":
+		if crv != "P-521" || len(sig) != 132 {
+			return false
+		}
+		sum := sha512.Sum512(signingInput)
+		r := new(big.Int).SetBytes(sig[:66])
+		s := new(big.Int).SetBytes(sig[66:])
+		return ecdsa.Verify(pub, sum[:], r, s)
+	default:
 		return false
 	}
-	r := new(big.Int).SetBytes(sig[:32])
-	s := new(big.Int).SetBytes(sig[32:])
-	return ecdsa.Verify(pub, digest, r, s)
+}
+
+func extractCLIRoleClaims(claims map[string]any, rolesClaim string) []string {
+	if len(claims) == 0 {
+		return nil
+	}
+	var names []string
+	for part := range strings.SplitSeq(rolesClaim, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" && !slices.Contains(names, trimmed) {
+			names = append(names, trimmed)
+		}
+	}
+	if len(names) == 0 {
+		names = []string{"groups", "urn:zitadel:iam:org:project:roles"}
+	}
+	var out []string
+	for _, name := range names {
+		raw, ok := claims[name]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			replaced := strings.ReplaceAll(v, "|", ",")
+			for part := range strings.SplitSeq(replaced, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" && !slices.Contains(out, trimmed) {
+					out = append(out, trimmed)
+				}
+			}
+		case []any:
+			for _, item := range v {
+				if gs, ok := item.(string); ok {
+					if trimmed := strings.TrimSpace(gs); trimmed != "" && !slices.Contains(out, trimmed) {
+						out = append(out, trimmed)
+					}
+				}
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				if trimmed := strings.TrimSpace(k); trimmed != "" {
+					keys = append(keys, trimmed)
+				}
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				if !slices.Contains(out, k) {
+					out = append(out, k)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractCLIOrgIDClaim(claims map[string]any, orgIDClaim string) string {
+	if len(claims) == 0 {
+		return ""
+	}
+	var names []string
+	for part := range strings.SplitSeq(orgIDClaim, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" && !slices.Contains(names, trimmed) {
+			names = append(names, trimmed)
+		}
+	}
+	if len(names) == 0 {
+		names = []string{"org_id", "urn:zitadel:iam:user:resourceowner:id"}
+	}
+	for _, name := range names {
+		if val := strings.TrimSpace(stringField(claims, name, "")); val != "" {
+			return val
+		}
+	}
+	return ""
 }
 
 func asOptFloat(v any) (float64, bool) {
