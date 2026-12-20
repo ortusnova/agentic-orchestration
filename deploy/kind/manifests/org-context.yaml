@@ -100,6 +100,8 @@ spec:
               value: /run/secrets/ao/control-token
             - name: SSL_CERT_FILE
               value: /etc/ssl/certs/ca-certificates.crt
+            - name: GOGC
+              value: "50"
           ports:
             - name: http
               containerPort: 8090
@@ -120,11 +122,11 @@ spec:
             timeoutSeconds: 3
           resources:
             requests:
-              cpu: 50m
-              memory: 128Mi
+              cpu: 25m
+              memory: 64Mi
             limits:
               cpu: 500m
-              memory: 384Mi
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

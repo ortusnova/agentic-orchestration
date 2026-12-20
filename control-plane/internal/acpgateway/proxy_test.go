@@ -48,6 +48,7 @@ func TestConnectProxyL7DomainAllowlist(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+	defer client.CloseIdleConnections()
 
 	// All 5 permitted Antigravity & Google OAuth hosts succeed on port 443.
 	for _, host := range PermittedEgressHosts {
@@ -93,7 +94,7 @@ func TestConnectProxyL7DomainAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
 	}
-	_, _ = io.WriteString(rawConn, "CONNECT evil.example.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n")
+	_, _ = io.WriteString(rawConn, "CONNECT evil.example.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nConnection: close\r\n\r\n")
 	rawResp, _ := io.ReadAll(rawConn)
 	_ = rawConn.Close()
 	if !strings.Contains(string(rawResp), "403 Forbidden") {
