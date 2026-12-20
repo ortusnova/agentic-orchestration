@@ -5,6 +5,7 @@ use (
 	./control-plane
 	./deploy/envfile
 	./deploy/workflow
+	./org-context
 	./pkg/openspec
 	./pkg/workclass
 	./smol-builder

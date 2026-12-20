@@ -231,11 +231,11 @@ ext.Library("workclass_policy") {
 }
 
 ext.Deployable("org_context") {
-    title = "Org Context (Optional Pluggable MCP)"
-    statement = "Optional, cleanly isolated MCP knowledge retrieval service (pgvector + FTS); replaceable by any standard MCP knowledge server."
+    title = "Org Context (Optional Pluggable MCP, Go)"
+    statement = "Optional, cleanly isolated pure-Go MCP knowledge retrieval service (pgvector + FTS); replaceable by any standard MCP knowledge server."
     placement = "optional_edge"
     binary = "org-context"
-    runtime = "python_service"
+    runtime = "go_single_binary"
     implements = [ref.interface("org_context_mcp")]
     uses = [
         ael.Use(ref.component("cnpg")) { purpose = "Store pgvector embeddings and FTS index." }
@@ -558,10 +558,9 @@ impl.Bind(ref.component("workclass_policy")) {
 impl.Bind(ref.component("org_context")) {
     owns = [
         impl.glob("org-context/Makefile"),
-        impl.glob("org-context/src/org_context/*.py"),
-        impl.glob("org-context/src/org_context/migrations/*.py"),
-        impl.glob("org-context/src/org_context/migrations/*.sql"),
-        impl.glob("org-context/tests/*.py"),
+        impl.glob("org-context/cmd/org-context/*.go"),
+        impl.glob("org-context/internal/orgctx/*.go"),
+        impl.glob("org-context/internal/orgctx/migrations/*.sql"),
         impl.glob("control-plane/images/org-context.Dockerfile"),
     ]
 }

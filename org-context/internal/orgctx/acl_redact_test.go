@@ -1,0 +1,84 @@
+package orgctx
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestACLValidationAndCallerAccess(t *testing.T) {
+	for _, valid := range []string{"public", "operator-private", "workstream:ws-123", "space:team-a"} {
+		if _, err := ValidateACLScope(valid); err != nil {
+			t.Fatalf("expected valid scope %q, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", "private", "workstream:", "workstream:a..b", "space:", "space:../x", "space:bad/id"} {
+		if _, err := ValidateACLScope(invalid); err == nil {
+			t.Fatalf("expected invalid scope %q to fail", invalid)
+		}
+	}
+
+	// Space ACL requires owner_principal or allowed_groups.
+	if _, _, _, _, err := ValidateSpaceACL("space:alpha", "alpha", "", nil); err == nil {
+		t.Fatalf("expected space without owner or groups to fail closed")
+	}
+
+	wsACL, err := CallerACLForWorkstream("ws-1", true, "alice", []string{"eng"})
+	if err != nil {
+		t.Fatalf("CallerACLForWorkstream: %v", err)
+	}
+	if !wsACL.AllowsRow("public", "default", "", "", nil) {
+		t.Fatalf("expected public row allowed")
+	}
+	if !wsACL.AllowsRow("workstream:ws-1", "default", "", "", nil) {
+		t.Fatalf("expected matching workstream row allowed")
+	}
+	if wsACL.AllowsRow("workstream:ws-2", "default", "", "", nil) {
+		t.Fatalf("expected cross-workstream row denied")
+	}
+	if wsACL.AllowsRow("operator-private", "default", "", "", nil) {
+		t.Fatalf("expected operator-private denied to worker")
+	}
+	if !wsACL.AllowsRow("space:alpha", "files", "alpha", "user:alice", nil) {
+		t.Fatalf("expected owner principal allowed on space")
+	}
+	if !wsACL.AllowsRow("space:beta", "files", "beta", "user:bob", []string{"eng"}) {
+		t.Fatalf("expected group member allowed on space")
+	}
+	if wsACL.AllowsRow("space:gamma", "files", "gamma", "user:bob", []string{"finance"}) {
+		t.Fatalf("expected unrelated space denied")
+	}
+}
+
+func TestSecretRedactorAndBoundedJSON(t *testing.T) {
+	red := NewSecretRedactor("super-secret-token-value")
+	raw := "Authorization: Bearer super-secret-token-value gh_tok=ghp_123456789012345678901234567890123456 dsn=postgres://user:pass123@db:5432/ctx"
+	scrubbed := red.ScrubText(raw)
+	for _, leaked := range []string{"super-secret-token-value", "ghp_123456789012345678901234567890123456", "pass123"} {
+		if strings.Contains(scrubbed, leaked) {
+			t.Fatalf("redactor leaked %q in %q", leaked, scrubbed)
+		}
+	}
+
+	// Non-secret token metrics must be preserved while *_token string fields are redacted.
+	val := map[string]any{
+		"token_count":  42,
+		"input_tokens": 100,
+		"access_token": "secret-access-token",
+		"content":      strings.Repeat("hello world ", 200),
+	}
+	bounded := red.FormatBoundedJSON(val, 256)
+	if len(bounded) > 256 {
+		t.Fatalf("FormatBoundedJSON exceeded maxBytes: %d > 256", len(bounded))
+	}
+	if strings.Contains(bounded, "secret-access-token") {
+		t.Fatalf("FormatBoundedJSON leaked access_token: %s", bounded)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(bounded), &decoded); err != nil {
+		t.Fatalf("bounded JSON invalid: %v (%s)", err, bounded)
+	}
+	if decoded["token_count"] != float64(42) || decoded["truncated"] != true {
+		t.Fatalf("unexpected bounded JSON payload: %+v", decoded)
+	}
+}

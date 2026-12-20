@@ -67,7 +67,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Org context",
         "paths": [
             "org-context",
-            *SHARED_CI_PATHS,
+            *GO_SHARED_PATHS,
         ],
     },
     "deploy": {

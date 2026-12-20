@@ -139,8 +139,6 @@ jobs:
     needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    env:
-      PYTEST_ADDOPTS: -rs
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan)['org-context'].run }}
@@ -153,18 +151,22 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         with:
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: org-context/uv.lock
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          install-only: true
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context lint
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
-        run: make -C org-context wheel
+        run: make -C org-context build
 
   deploy:
     name: Deploy kit
@@ -252,14 +254,13 @@ jobs:
         with:
           go-version-file: go.work
           cache-dependency-path: "**/go.sum"
-      - name: Cache npm and uv for lean images
+      - name: Cache npm for lean images
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/cp-build-npm
-            ~/.cache/cp-build-uv
-          key: cp-lean-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'org-context/uv.lock') }}
+          key: cp-lean-deps-${{ runner.os }}-${{ hashFiles('workbench/frontend/package-lock.json', 'org-context/go.sum') }}
           restore-keys: |
             cp-lean-deps-${{ runner.os }}-
       - name: Install podman

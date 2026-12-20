@@ -112,7 +112,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: e2e-kind-buildx-${{ runner.os }}-${{ hashFiles('**/go.sum', 'workbench/frontend/package-lock.json', 'org-context/uv.lock', 'control-plane/images/*.Dockerfile', 'deploy/kind/fixtures/*/Dockerfile') }}
+          key: e2e-kind-buildx-${{ runner.os }}-${{ hashFiles('**/go.sum', 'workbench/frontend/package-lock.json', 'control-plane/images/*.Dockerfile', 'deploy/kind/fixtures/*/Dockerfile') }}
           restore-keys: |
             e2e-kind-buildx-${{ runner.os }}-
 
