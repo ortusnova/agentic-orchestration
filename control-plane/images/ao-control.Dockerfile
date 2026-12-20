@@ -6,7 +6,7 @@
 # Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
 # readOnlyRootFilesystem-ready.
 # Build from the repository root: make -C control-plane lean-images.
-FROM docker.io/library/node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a AS frontend
+FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff AS frontend
 WORKDIR /src/workbench/frontend
 COPY workbench/frontend/package.json workbench/frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -26,7 +26,7 @@ RUN mkdir -p /out \
  && cd control-plane \
  && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/ao-control ./cmd/ao-control
 
-FROM ghcr.io/nolabs-ai/nono:0.83.0@sha256:e5d5b91dc7a7ade7d413b72cb3d93d69d8a2f0d19610d339895343b3663b510d AS nono
+FROM ghcr.io/nolabs-ai/nono:0.84.0@sha256:a9597cbe13e04655a07cc139dd05bb8872c8664f35979d737212caf883f38c98 AS nono
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG REVISION=unknown

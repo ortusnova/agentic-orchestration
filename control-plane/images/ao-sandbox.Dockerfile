@@ -14,7 +14,7 @@ RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
       cd acp-broker && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/acp-broker ./cmd/acp-broker; \
     fi
 
-FROM docker.io/library/node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a AS node
+FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff AS node
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG REVISION=unknown

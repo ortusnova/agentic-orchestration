@@ -18,7 +18,7 @@ RUN mkdir -p /out && if [ -x /staged/ao-control ]; then \
       cd control-plane && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/ao-control ./cmd/ao-control; \
     fi
 
-FROM docker.io/library/node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
+FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff
 ARG REVISION=unknown
 ARG PI_CODING_AGENT_PKG=@earendil-works/pi-coding-agent@1.0.0
 LABEL org.opencontainers.image.title="ao-acp" \
