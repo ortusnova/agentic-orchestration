@@ -82,26 +82,37 @@ jobs:
                 ael --no-daemon diff --base "$target" --pr-comment HEAD > "$comment_file" || true
                 ael --no-daemon diff --base "$target" HEAD > "$summary_file" || true
 
+                breaking_args=()
+                is_breaking=0
+                if ! ael --no-daemon diff --base "$target" --fail-on-breaking HEAD; then
+                  is_breaking=1
+                  breaking_args=(--breaking)
+                fi
+
                 if [ -s "$comment_file" ]; then
                   cat "$comment_file" >> "$GITHUB_STEP_SUMMARY"
                   python3 .github/scripts/ael-pr-gate.py upsert-comment \
                     --repo "$GITHUB_REPOSITORY" \
                     --pr "$PR_NUMBER" \
-                    --body-file "$comment_file"
+                    --body-file "$comment_file" \
+                    --approval-label arch-approved \
+                    "${breaking_args[@]}"
                 elif [ -s "$summary_file" ]; then
                   cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
                   python3 .github/scripts/ael-pr-gate.py upsert-comment \
                     --repo "$GITHUB_REPOSITORY" \
                     --pr "$PR_NUMBER" \
-                    --body-file "$summary_file"
+                    --body-file "$summary_file" \
+                    --approval-label arch-approved \
+                    "${breaking_args[@]}"
                 fi
 
-                if ! ael --no-daemon diff --base "$target" --fail-on-breaking HEAD; then
-                  echo "::warning::ael diff --fail-on-breaking detected breaking architecture changes; checking human-maintainer ael-breaking-approved label."
+                if [ "$is_breaking" -eq 1 ]; then
+                  echo "::warning::ael diff --fail-on-breaking detected breaking architecture changes; checking human-maintainer arch-approved label."
                   python3 .github/scripts/ael-pr-gate.py verify-breaking-label \
                     --repo "$GITHUB_REPOSITORY" \
                     --pr "$PR_NUMBER" \
-                    --label ael-breaking-approved
+                    --label arch-approved
                 fi
               else
                 echo "Bootstrap PR: .ael/ introduced in this PR; ael diff activates on subsequent PRs." >> "$GITHUB_STEP_SUMMARY"
@@ -125,6 +136,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/test_ael_gates.py
           python3 .github/scripts/test_ratchet_guard.py
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_review" ]; then
             git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"

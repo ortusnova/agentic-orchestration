@@ -8,7 +8,7 @@ name: Dependabot Auto-Merge
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["CI", "E2E (kind)", "Architecture (AEL)"]
     types: [completed]
   workflow_dispatch:
 
@@ -43,9 +43,28 @@ jobs:
         run: |
           set -euo pipefail
 
+          ci_succeeded() {
+            local expected_sha="$1"
+            local conclusion
+            conclusion=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${expected_sha}&per_page=10" \
+              | jq -r '
+                (.workflow_runs | sort_by(.created_at) | last) as $r
+                | if $r == null then "none"
+                  elif $r.status == "completed" then $r.conclusion
+                  else "pending"
+                  end
+              ')
+            [ "$conclusion" = "success" ]
+          }
+
           merge_pr() {
             local pr_number="$1"
             local expected_sha="$2"
+
+            if ! ci_succeeded "$expected_sha"; then
+              echo "PR #${pr_number} (${expected_sha}): CI workflow has not succeeded yet; skipping."
+              return 0
+            fi
 
             # Wait briefly if GitHub has not finished computing mergeability.
             local pr_json mergeable_state head_sha
@@ -74,8 +93,13 @@ jobs:
               return 0
             fi
 
-            echo "PR #${pr_number}: CI passed on ${expected_sha}; merging."
-            gh pr merge "$pr_number" --repo "$REPO" --merge --match-head-commit "$expected_sha"
+            if [ "$mergeable_state" = "clean" ]; then
+              echo "PR #${pr_number}: all required checks passed on ${expected_sha}; merging immediately."
+              gh pr merge "$pr_number" --repo "$REPO" --merge --match-head-commit "$expected_sha"
+            else
+              echo "PR #${pr_number}: CI passed on ${expected_sha} (mergeable_state=${mergeable_state}); enabling auto-merge."
+              gh pr merge "$pr_number" --repo "$REPO" --auto --merge --match-head-commit "$expected_sha"
+            fi
           }
 
           if [ "$EVENT_NAME" = "workflow_run" ]; then
@@ -118,17 +142,5 @@ jobs:
 
           while read -r pr_number head_sha; do
             [ -n "$pr_number" ] || continue
-            conclusion=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head_sha}&per_page=10" \
-              | jq -r '
-                (.workflow_runs | sort_by(.created_at) | last) as $r
-                | if $r == null then "none"
-                  elif $r.status == "completed" then $r.conclusion
-                  else "pending"
-                  end
-              ')
-            if [ "$conclusion" != "success" ]; then
-              echo "PR #${pr_number} (${head_sha}): latest CI run is '${conclusion}', skipping."
-              continue
-            fi
             merge_pr "$pr_number" "$head_sha"
           done <<<"$prs"

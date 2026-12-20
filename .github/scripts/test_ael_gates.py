@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,6 +24,7 @@ def load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -378,15 +380,36 @@ security.Label(ref.component("api_http").operation("auth_ingress")) {
 
 
 class AelPrGateTests(unittest.TestCase):
+    def test_approval_label_contract_matches_ratchet_guard_and_workflow(self) -> None:
+        ratchet_guard = load_module(
+            "ratchet_guard", Path(__file__).resolve().parent / "ratchet-guard.py"
+        )
+        self.assertEqual(PR_GATE.DEFAULT_LABEL, "arch-approved")
+        self.assertEqual(PR_GATE.DEFAULT_LABEL, ratchet_guard.DEFAULT_ARCH_APPROVAL_LABEL)
+
+        workflow_text = (REPO_ROOT / ".github" / "workflows" / "architecture.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("--label arch-approved", workflow_text)
+        self.assertIn("--approval-label arch-approved", workflow_text)
+        self.assertIn("python3 .github/scripts/test_ael_gates.py", workflow_text)
+        self.assertNotIn("ael-breaking-approved", workflow_text)
+
+        dependabot_wf = (
+            REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"E2E (kind)"', dependabot_wf)
+        self.assertIn("--auto", dependabot_wf)
+
     def test_verify_breaking_label_accepts_human_maintainer(self) -> None:
         def fake_req(url: str, token: str, method: str = "GET", payload=None):
             if url.endswith("/issues/42"):
-                return {"labels": [{"name": "ael-breaking-approved"}]}, {}
+                return {"labels": [{"name": "arch-approved"}]}, {}
             if "/issues/42/events" in url:
                 return [
-                    {"event": "labeled", "label": {"name": "ael-breaking-approved"}, "actor": {"type": "Bot", "login": "ci-bot[bot]"}},
-                    {"event": "unlabeled", "label": {"name": "ael-breaking-approved"}, "actor": {"type": "User", "login": "alice"}},
-                    {"event": "labeled", "label": {"name": "ael-breaking-approved"}, "actor": {"type": "User", "login": "alice"}},
+                    {"event": "labeled", "label": {"name": "arch-approved"}, "actor": {"type": "Bot", "login": "ci-bot[bot]"}},
+                    {"event": "unlabeled", "label": {"name": "arch-approved"}, "actor": {"type": "User", "login": "alice"}},
+                    {"event": "labeled", "label": {"name": "arch-approved"}, "actor": {"type": "User", "login": "alice"}},
                 ], {}
             if url.endswith("/collaborators/alice/permission"):
                 return {"permission": "admin", "role_name": "admin"}, {}
@@ -402,10 +425,10 @@ class AelPrGateTests(unittest.TestCase):
         # Bot actor rejected even if label is present
         def bot_req(url: str, token: str, method: str = "GET", payload=None):
             if url.endswith("/issues/7"):
-                return {"labels": [{"name": "ael-breaking-approved"}]}, {}
+                return {"labels": [{"name": "arch-approved"}]}, {}
             if "/issues/7/events" in url:
                 return [
-                    {"event": "labeled", "label": {"name": "ael-breaking-approved"}, "actor": {"type": "Bot", "login": "github-actions[bot]"}},
+                    {"event": "labeled", "label": {"name": "arch-approved"}, "actor": {"type": "Bot", "login": "github-actions[bot]"}},
                 ], {}
             raise AssertionError(f"should not query collaborator for bot: {url}")
 
@@ -418,10 +441,10 @@ class AelPrGateTests(unittest.TestCase):
         # Human with triage/read permission rejected
         def triage_req(url: str, token: str, method: str = "GET", payload=None):
             if url.endswith("/issues/8"):
-                return {"labels": [{"name": "ael-breaking-approved"}]}, {}
+                return {"labels": [{"name": "arch-approved"}]}, {}
             if "/issues/8/events" in url:
                 return [
-                    {"event": "labeled", "label": {"name": "ael-breaking-approved"}, "actor": {"type": "User", "login": "triager"}},
+                    {"event": "labeled", "label": {"name": "arch-approved"}, "actor": {"type": "User", "login": "triager"}},
                 ], {}
             if url.endswith("/collaborators/triager/permission"):
                 return {"permission": "read", "role_name": "triage"}, {}
@@ -453,13 +476,21 @@ class AelPrGateTests(unittest.TestCase):
             return {"id": 99}, {}
 
         ok, msg = PR_GATE.upsert_pr_comment(
-            repo="org/repo", pr_number=10, body_text="## Diff", token="tok", request_fn=create_req
+            repo="org/repo",
+            pr_number=10,
+            body_text="## Diff",
+            token="tok",
+            request_fn=create_req,
+            breaking=True,
+            approval_label="arch-approved",
         )
         self.assertTrue(ok, msg)
         self.assertEqual(calls[-1][0], "POST")
-        self.assertIn("<!-- ael-diff-summary -->", calls[-1][2]["body"])
+        body = calls[-1][2]["body"]
+        self.assertIn("<!-- ael-diff-summary -->", body)
+        self.assertIn("Requires `CODEOWNERS` review and `arch-approved` label to approve.", body)
 
-        # Update existing sticky comment
+        # Update existing sticky comment (non-breaking)
         calls.clear()
 
         def update_req(url: str, token: str, method: str = "GET", payload=None):
@@ -469,11 +500,18 @@ class AelPrGateTests(unittest.TestCase):
             return {"id": 555}, {}
 
         ok, msg = PR_GATE.upsert_pr_comment(
-            repo="org/repo", pr_number=10, body_text="## New Diff", token="tok", request_fn=update_req
+            repo="org/repo",
+            pr_number=10,
+            body_text="## New Diff",
+            token="tok",
+            request_fn=update_req,
+            breaking=False,
+            approval_label="arch-approved",
         )
         self.assertTrue(ok, msg)
         self.assertEqual(calls[-1][0], "PATCH")
         self.assertTrue(calls[-1][1].endswith("/issues/comments/555"))
+        self.assertIn("`CODEOWNERS` review (or solo-maintainer `arch-approved` label)", calls[-1][2]["body"])
 
         # Degrade gracefully on 403 (read-only fork PR token)
         def fork_403(url: str, token: str, method: str = "GET", payload=None):

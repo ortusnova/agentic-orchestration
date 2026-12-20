@@ -6,7 +6,7 @@ Provides two deterministic, zero-third-party-dependency subcommands:
      comment marker (e.g. <!-- ael-diff-summary -->). Degrades cleanly on
      read-only fork PR tokens (HTTP 401/403) without failing the workflow.
   2. verify-breaking-label: Fail-closed verification that the PR currently has
-     the breaking-change override label (default: ael-breaking-approved) AND
+     the breaking-change override label (default: arch-approved) AND
      that the most recent label event was applied by a human user
      (actor.type == "User", not a bot) with write/maintain/admin repository
      permission.
@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 DEFAULT_API_BASE = "https://api.github.com"
 DEFAULT_MARKER = "<!-- ael-diff-summary -->"
-DEFAULT_LABEL = "ael-breaking-approved"
+DEFAULT_LABEL = "arch-approved"
 ALLOWED_PERMISSIONS = {"admin", "write"}
 DISALLOWED_ROLES = {"read", "triage", "none"}
 
@@ -103,6 +103,21 @@ def _paginate(
     return items
 
 
+def render_approval_footer(breaking: bool, label: str = DEFAULT_LABEL) -> str:
+    """Render the standard CODEOWNERS + label approval callout for AEL comments."""
+    if breaking:
+        return (
+            "---\n"
+            f"> **Approval required:** Breaking architecture changes detected in `.ael/`. "
+            f"Requires `CODEOWNERS` review and `{label}` label to approve."
+        )
+    return (
+        "---\n"
+        f"> **Approval required:** Architecture changes in `.ael/` require `CODEOWNERS` review "
+        f"(or solo-maintainer `{label}` label) to approve."
+    )
+
+
 def upsert_pr_comment(
     repo: str,
     pr_number: int,
@@ -111,6 +126,8 @@ def upsert_pr_comment(
     marker: str = DEFAULT_MARKER,
     api_base: str = DEFAULT_API_BASE,
     request_fn: Callable[..., tuple[Any, dict[str, str]]] = _make_request,
+    breaking: bool = False,
+    approval_label: str | None = None,
 ) -> tuple[bool, str]:
     """Create or update a sticky PR comment. Returns (ok, message)."""
     if not token:
@@ -120,7 +137,12 @@ def upsert_pr_comment(
     if not trimmed:
         return True, "skipping PR comment upsert: empty diff body"
 
-    full_body = f"{marker}\n{trimmed}\n"
+    footer = (
+        f"\n\n{render_approval_footer(breaking=breaking, label=approval_label)}"
+        if approval_label
+        else ""
+    )
+    full_body = f"{marker}\n{trimmed}{footer}\n"
     comments_url = f"{api_base}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
     try:
         comments = _paginate(comments_url, token, request_fn=request_fn)
@@ -253,10 +275,20 @@ def main(argv: list[str] | None = None) -> int:
     p_comment.add_argument("--pr", required=True, type=int, help="PR number")
     p_comment.add_argument("--body-file", required=True, help="Markdown file path")
     p_comment.add_argument("--marker", default=DEFAULT_MARKER)
+    p_comment.add_argument(
+        "--approval-label",
+        default=DEFAULT_LABEL,
+        help="PR approval label named in the sticky comment footer (pass empty string to omit).",
+    )
+    p_comment.add_argument(
+        "--breaking",
+        action="store_true",
+        help="Mark the sticky comment footer as requiring breaking-change approval.",
+    )
 
     p_label = sub.add_parser(
         "verify-breaking-label",
-        help="Verify human maintainer applied ael-breaking-approved label.",
+        help="Verify human maintainer applied arch-approved label.",
     )
     p_label.add_argument("--repo", required=True, help="owner/repo")
     p_label.add_argument("--pr", required=True, type=int, help="PR number")
@@ -276,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
             token=token,
             marker=args.marker,
             api_base=api_base,
+            breaking=args.breaking,
+            approval_label=args.approval_label or None,
         )
         print(f"ael-pr-gate: {msg}")
         if not ok:
