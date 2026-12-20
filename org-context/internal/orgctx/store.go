@@ -134,8 +134,24 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, &StoreError{Message: "discover migrations", Err: err}
 	}
+
+	// Acquire a session-level advisory lock serialized across HA replicas so
+	// concurrent startup migrations never race on DDL or pgvector dim changes.
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, &StoreError{Message: "acquire migration connection", Err: err}
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('org_context_migrations'))`); err != nil {
+		return nil, &StoreError{Message: "acquire migration advisory lock", Err: err}
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('org_context_migrations'))`)
+	}()
+
 	// Ensure migrations table exists before reading existing versions.
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS org_context_migrations (
 			version    TEXT PRIMARY KEY,
 			name       TEXT NOT NULL,
@@ -146,7 +162,7 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 	}
 
 	existing := make(map[string]string)
-	rows, err := s.pool.Query(ctx, `SELECT version, checksum FROM org_context_migrations ORDER BY version`)
+	rows, err := conn.Query(ctx, `SELECT version, checksum FROM org_context_migrations ORDER BY version`)
 	if err != nil {
 		return nil, &StoreError{Message: "query applied migrations", Err: err}
 	}
@@ -170,7 +186,7 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 				continue
 			}
 			if m.Version == "001" {
-				reconciled, rerr := s.reconcileEmbeddingDimension(ctx, m, storedSum)
+				reconciled, rerr := s.reconcileEmbeddingDimension(ctx, conn, m, storedSum)
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -184,7 +200,7 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 			}
 		}
 
-		tx, err := s.pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return nil, &StoreError{Message: "begin migration tx", Err: err}
 		}
@@ -207,9 +223,9 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 // reconcileEmbeddingDimension performs automatic pgvector column dimension
 // migration (#374) fail-closed after verifying the stored 001 checksum matches
 // the exact previous dimension rendering of 001_init.sql.
-func (s *PostgresContextStore) reconcileEmbeddingDimension(ctx context.Context, m001 Migration, storedChecksum string) (bool, error) {
+func (s *PostgresContextStore) reconcileEmbeddingDimension(ctx context.Context, conn *pgxpool.Conn, m001 Migration, storedChecksum string) (bool, error) {
 	var colType string
-	err := s.pool.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, `
 		SELECT format_type(a.atttypid, a.atttypmod)
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
@@ -248,7 +264,7 @@ func (s *PostgresContextStore) reconcileEmbeddingDimension(ctx context.Context, 
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return false, &StoreError{Message: "begin dimension migration tx", Err: err}
 	}
@@ -399,6 +415,11 @@ func (s *PostgresContextStore) UpsertDocumentWithChunks(ctx context.Context, doc
 		return &StoreError{Message: "begin document upsert tx", Err: err}
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize concurrent multi-replica upserts of the same document.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('org_context_doc:' || $1))`, doc.ID); err != nil {
+		return &StoreError{Message: "lock document upsert", Err: err}
+	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO context_documents (id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, updated_at)
