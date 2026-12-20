@@ -136,6 +136,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/test_ael_gates.py
           python3 .github/scripts/test_ratchet_guard.py
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_review" ]; then
             git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
