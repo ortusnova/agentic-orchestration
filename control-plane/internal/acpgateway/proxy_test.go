@@ -48,6 +48,7 @@ func TestConnectProxyL7DomainAllowlist(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+	defer client.CloseIdleConnections()
 
 	// All 5 permitted Antigravity & Google OAuth hosts succeed on port 443.
 	for _, host := range PermittedEgressHosts {
