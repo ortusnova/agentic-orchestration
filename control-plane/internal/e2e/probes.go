@@ -58,8 +58,9 @@ const (
 	DefaultApproverEmail    = "approver@example.local"
 	DefaultApproverPassword = "dev-password"
 
-	DefaultTargetRepo = "demo/sample-app"
-	DefaultFaultModel = "fault-primary"
+	DefaultTargetRepo     = "demo/sample-app"
+	DefaultFaultModel     = "fault-primary"
+	DefaultSessionProfile = "standard"
 )
 
 // AORunner invokes an `ao` CLI subcommand in-process or via subprocess.
@@ -97,6 +98,7 @@ type Config struct {
 	Kubeconfig           string
 	TargetRepo           string
 	FaultModel           string
+	SessionProfile       string
 	OperatorTokenFile    string
 	ApproverTokenFile    string
 	ControlTokenFile     string
@@ -206,6 +208,9 @@ func NewRunner(cfg Config) (*Runner, error) {
 	}
 	if strings.TrimSpace(cfg.FaultModel) == "" {
 		cfg.FaultModel = DefaultFaultModel
+	}
+	if strings.TrimSpace(cfg.SessionProfile) == "" {
+		cfg.SessionProfile = firstNonEmptyStr(os.Getenv("AO_E2E_SESSION_PROFILE"), DefaultSessionProfile)
 	}
 	if strings.TrimSpace(cfg.OperatorEmail) == "" {
 		cfg.OperatorEmail = firstNonEmptyStr(os.Getenv("AO_E2E_OPERATOR_EMAIL"), DefaultOperatorEmail)

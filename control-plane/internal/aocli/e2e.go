@@ -69,6 +69,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		kubeconfig           string
 		targetRepo           string
 		faultModel           string
+		sessionProfile       string
 		operatorTokenFile    string
 		approverTokenFile    string
 		controlTokenFile     string
@@ -105,6 +106,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 	fs.StringVar(&kubeconfig, "kubeconfig", "", "optional kubeconfig path (env: KUBECONFIG)")
 	fs.StringVar(&targetRepo, "target-repo", "", "target repository slug for workstream probes (default: demo/sample-app)")
 	fs.StringVar(&faultModel, "fault-model", "", "model alias triggering deterministic 429 failover (default: fault-primary)")
+	fs.StringVar(&sessionProfile, "session-profile", "", "interactive session profile name for session probes (env: AO_E2E_SESSION_PROFILE, default: standard)")
 	fs.StringVar(&operatorTokenFile, "operator-token-file", "", "bearer token file for operator persona")
 	fs.StringVar(&approverTokenFile, "approver-token-file", "", "bearer token file for approver persona")
 	fs.StringVar(&controlTokenFile, "control-token-file", "", "bearer token file for control/romcp/org-context endpoints")
@@ -157,6 +159,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		Kubeconfig:           firstNonEmpty(kubeconfig, opts.Env("KUBECONFIG")),
 		TargetRepo:           firstNonEmpty(targetRepo, opts.Env("AO_E2E_TARGET_REPO"), e2e.DefaultTargetRepo),
 		FaultModel:           firstNonEmpty(faultModel, opts.Env("AO_E2E_FAULT_MODEL"), e2e.DefaultFaultModel),
+		SessionProfile:       firstNonEmpty(sessionProfile, opts.Env("AO_E2E_SESSION_PROFILE"), e2e.DefaultSessionProfile),
 		OperatorTokenFile:    firstNonEmpty(operatorTokenFile, opts.Env("AO_E2E_OPERATOR_TOKEN_FILE")),
 		ApproverTokenFile:    firstNonEmpty(approverTokenFile, opts.Env("AO_E2E_APPROVER_TOKEN_FILE")),
 		ControlTokenFile:     firstNonEmpty(controlTokenFile, opts.Env("AO_E2E_CONTROL_TOKEN_FILE")),
