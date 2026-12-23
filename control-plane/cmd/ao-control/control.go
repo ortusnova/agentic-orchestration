@@ -74,9 +74,12 @@ func buildControlRuntime(
 	rt := &controlRuntime{controlToken: resolvedControlToken}
 
 	// 1. Open CNPG PostgreSQL or pure-Go SQLite store and run embedded migrations 001..004.
+	// Retry transient Postgres startup errors (CNPG DatabaseRole/Database reconciliation)
+	// within startupProbe bounds instead of dropping into kubelet CrashLoopBackOff.
 	st, err := store.Open(ctx, store.Config{
-		DatabaseURL: cfg.DatabaseURL,
-		SQLitePath:  cfg.SQLitePath,
+		DatabaseURL:         cfg.DatabaseURL,
+		SQLitePath:          cfg.SQLitePath,
+		ConnectRetryTimeout: 90 * time.Second,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("control store: %w", err)

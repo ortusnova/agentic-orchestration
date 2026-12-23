@@ -2,8 +2,10 @@ package orgctx
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeEmbedder struct {
@@ -146,5 +148,76 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 	}
 	if !strings.Contains(migs[0].SQL, "vector(1024)") || strings.Contains(migs[0].SQL, "vector(1536)") {
 		t.Fatalf("expected vector(1024) substitution in 001_init.sql")
+	}
+}
+
+func TestOpenAndMigrateWithRetry(t *testing.T) {
+	t.Parallel()
+
+	if isRetryableStartupDBError(nil) || isRetryableStartupDBError(context.Canceled) {
+		t.Fatal("nil and context.Canceled must not be retryable")
+	}
+	if isRetryableStartupDBError(errors.New("invalid migration checksum")) {
+		t.Fatal("checksum mismatch must not be retryable")
+	}
+	for _, msg := range []string{
+		`ping postgres: FATAL: database "org_context" does not exist (SQLSTATE 3D000)`,
+		`ping postgres: FATAL: password authentication failed for user "org_context"`,
+		`type "vector" does not exist (SQLSTATE 42704)`,
+	} {
+		if !isRetryableStartupDBError(errors.New(msg)) {
+			t.Fatalf("expected %q to be retryable", msg)
+		}
+	}
+
+	calls := 0
+	st, err := openAndMigrateWithRetry(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(context.Context) (ContextStore, error) {
+		calls++
+		if calls < 3 {
+			return nil, &StoreError{Message: "ping postgres", Err: errors.New(`FATAL: database "org_context" does not exist`)}
+		}
+		return NewSQLiteStore(":memory:", 3)
+	})
+	if err != nil || st == nil || calls != 3 {
+		t.Fatalf("expected retry success on call 3, calls=%d err=%v", calls, err)
+	}
+	_ = st.Close()
+
+	nonRetryCalls := 0
+	if _, err := openAndMigrateWithRetry(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(context.Context) (ContextStore, error) {
+		nonRetryCalls++
+		return nil, errors.New("checksum mismatch")
+	}); err == nil || nonRetryCalls != 1 {
+		t.Fatalf("expected fail-fast on non-retryable error, calls=%d err=%v", nonRetryCalls, err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := openAndMigrateWithRetry(cancelCtx, time.Second, 50*time.Millisecond, func(context.Context) (ContextStore, error) {
+		return nil, errors.New("connection refused")
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	timeoutCalls := 0
+	if _, err := openAndMigrateWithRetry(context.Background(), 25*time.Millisecond, 10*time.Millisecond, func(context.Context) (ContextStore, error) {
+		timeoutCalls++
+		return nil, errors.New(`FATAL: role "org_context" does not exist`)
+	}); err == nil || timeoutCalls < 2 {
+		t.Fatalf("expected timeout error after retries, calls=%d err=%v", timeoutCalls, err)
+	}
+
+	// OpenAndMigrateStore works end-to-end with SQLite and applies migrations.
+	liveStore, err := OpenAndMigrateStore(context.Background(), "", ":memory:", 3, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("OpenAndMigrateStore sqlite: %v", err)
+	}
+	defer func() { _ = liveStore.Close() }()
+	applied, err := liveStore.AppliedMigrations(context.Background())
+	if err != nil || len(applied) != 2 {
+		t.Fatalf("expected 2 applied migrations, got %v err=%v", applied, err)
 	}
 }

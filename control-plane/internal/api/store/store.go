@@ -52,6 +52,12 @@ type Config struct {
 	SQLitePath string
 	// Now overrides the clock for deterministic tests; defaults to time.Now.
 	Now func() time.Time
+	// ConnectRetryTimeout bounds how long Postgres startup waits for CNPG
+	// database/role provisioning before failing (0 disables retries).
+	ConnectRetryTimeout time.Duration
+	// ConnectRetryInterval sets the initial retry delay (defaults to 1s,
+	// capped at 3s).
+	ConnectRetryInterval time.Duration
 }
 
 // Migration represents one embedded versioned SQL migration file.
@@ -210,9 +216,15 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("unsupported dialect %q", dialect))
 	}
 
-	if err := db.PingContext(ctx); err != nil {
+	var pingErr error
+	if dialect == DialectPostgres && cfg.ConnectRetryTimeout > 0 {
+		pingErr = retryPostgresStartup(ctx, cfg.ConnectRetryTimeout, cfg.ConnectRetryInterval, db.PingContext)
+	} else {
+		pingErr = db.PingContext(ctx)
+	}
+	if pingErr != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping %s store: %w", dialect, err)
+		return nil, fmt.Errorf("ping %s store: %w", dialect, pingErr)
 	}
 
 	s := &Store{
@@ -226,6 +238,75 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func isRetryableStartupDBError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"connection refused",
+		"connection reset",
+		"unexpected eof",
+		"eof",
+		"no such host",
+		"i/o timeout",
+		"dial tcp",
+		"starting up",
+		"in recovery",
+		"cannot connect now",
+		"not yet accepting connections",
+		"does not exist",
+		"password authentication failed",
+		"sqlstate 57p03",
+		"sqlstate 3d000",
+		"sqlstate 28p01",
+		"sqlstate 28000",
+		"sqlstate 08006",
+		"sqlstate 08001",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryPostgresStartup(
+	ctx context.Context,
+	timeout, interval time.Duration,
+	attempt func(context.Context) error,
+) error {
+	err := attempt(ctx)
+	if err == nil || timeout <= 0 || !isRetryableStartupDBError(err) {
+		return err
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+	maxDelay := min(max(interval*3, 3*time.Second), timeout)
+	deadline := time.Now().Add(timeout)
+	delay := interval
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		sleepFor := min(delay, remaining)
+		timer := time.NewTimer(sleepFor)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		err = attempt(ctx)
+		if err == nil || !isRetryableStartupDBError(err) {
+			return err
+		}
+		delay = min(delay*2, maxDelay)
+	}
 }
 
 // Dialect returns the active SQL dialect (postgres or sqlite).
