@@ -166,10 +166,15 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 		}
 	}
 
-	// 2. ao-acp.Dockerfile: pinned Node + pi-coding-agent + ao-control --role=acp.
+	// 2. ao-acp.Dockerfile: pinned Node + pi-coding-agent + multi-arch SHA512-verified agy + ao-control --role=acp.
 	aoACP := readDF("ao-acp.Dockerfile")
 	for _, want := range []string{
 		"@earendil-works/pi-coding-agent@",
+		"ARG TARGETARCH",
+		"AGY_AMD64_SHA512=",
+		"AGY_ARM64_SHA512=",
+		"sha512sum -c -",
+		"/usr/local/bin/agy",
 		"USER 10001:10001",
 		"/var/lib/acp-gateway",
 		"/run/acp-gateway/creds",
