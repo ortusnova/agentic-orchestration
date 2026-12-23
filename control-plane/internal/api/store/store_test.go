@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -710,5 +711,74 @@ func TestInteractiveSessionsGrantsEventsAndProviders(t *testing.T) {
 	allConns, err := st.ListProviderConnections(ctx, "user:alice", true)
 	if err != nil || len(allConns) != 1 {
 		t.Fatalf("expected 1 total provider connection, got %d", len(allConns))
+	}
+}
+
+func TestRetryPostgresStartup(t *testing.T) {
+	t.Parallel()
+
+	if isRetryableStartupDBError(nil) {
+		t.Fatal("nil error must not be retryable")
+	}
+	if isRetryableStartupDBError(context.Canceled) {
+		t.Fatal("context.Canceled must not be retryable")
+	}
+	if isRetryableStartupDBError(errors.New("syntax error at or near SELECT")) {
+		t.Fatal("SQL syntax error must not be retryable")
+	}
+	for _, msg := range []string{
+		`FATAL: database "workbench" does not exist (SQLSTATE 3D000)`,
+		`FATAL: password authentication failed for user "workbench" (SQLSTATE 28P01)`,
+		`dial tcp 10.96.0.10:5432: connect: connection refused`,
+	} {
+		if !isRetryableStartupDBError(errors.New(msg)) {
+			t.Fatalf("expected %q to be retryable", msg)
+		}
+	}
+
+	// Transient CNPG bootstrap errors succeed once the database appears.
+	attempts := 0
+	err := retryPostgresStartup(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(context.Context) error {
+		attempts++
+		if attempts < 3 {
+			return errors.New(`FATAL: database "workbench" does not exist (SQLSTATE 3D000)`)
+		}
+		return nil
+	})
+	if err != nil || attempts != 3 {
+		t.Fatalf("expected success on attempt 3, got attempts=%d err=%v", attempts, err)
+	}
+
+	// Non-retryable error returns immediately on attempt 1.
+	nonRetryCalls := 0
+	err = retryPostgresStartup(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(context.Context) error {
+		nonRetryCalls++
+		return errors.New("unsupported SSL mode")
+	})
+	if err == nil || nonRetryCalls != 1 {
+		t.Fatalf("expected immediate failure on non-retryable error, calls=%d err=%v", nonRetryCalls, err)
+	}
+
+	// Context cancellation aborts wait promptly.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	err = retryPostgresStartup(cancelCtx, time.Second, 50*time.Millisecond, func(context.Context) error {
+		return errors.New("connection refused")
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Exhausting timeout returns the last startup error.
+	timeoutCalls := 0
+	err = retryPostgresStartup(context.Background(), 25*time.Millisecond, 10*time.Millisecond, func(context.Context) error {
+		timeoutCalls++
+		return errors.New(`FATAL: role "workbench" does not exist`)
+	})
+	if err == nil || timeoutCalls < 2 {
+		t.Fatalf("expected timeout error after retries, calls=%d err=%v", timeoutCalls, err)
 	}
 }

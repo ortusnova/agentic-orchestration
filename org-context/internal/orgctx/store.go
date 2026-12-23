@@ -57,6 +57,98 @@ type ContextStore interface {
 	FTSSearch(ctx context.Context, query string, acl CallerACL, sourceIDs []string, limit int) ([]ScoredChunk, error)
 }
 
+// OpenAndMigrateStore opens the configured store and runs migrations, retrying
+// transient Postgres startup errors (such as CNPG DatabaseRole/Database/pgvector
+// extension reconciliation) up to retryTimeout so pods never drop into kubelet
+// CrashLoopBackOff on cold bootstrap.
+func OpenAndMigrateStore(
+	ctx context.Context,
+	databaseURL, sqlitePath string,
+	embeddingDim int,
+	retryTimeout time.Duration,
+) (ContextStore, error) {
+	return openAndMigrateWithRetry(ctx, retryTimeout, time.Second, func(attemptCtx context.Context) (ContextStore, error) {
+		st, err := OpenStore(attemptCtx, databaseURL, sqlitePath, embeddingDim)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := st.Migrate(attemptCtx); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		return st, nil
+	})
+}
+
+func isRetryableStartupDBError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"connection refused",
+		"connection reset",
+		"unexpected eof",
+		"eof",
+		"no such host",
+		"i/o timeout",
+		"dial tcp",
+		"starting up",
+		"in recovery",
+		"cannot connect now",
+		"not yet accepting connections",
+		"does not exist",
+		"password authentication failed",
+		"sqlstate 57p03",
+		"sqlstate 3d000",
+		"sqlstate 28p01",
+		"sqlstate 28000",
+		"sqlstate 08006",
+		"sqlstate 08001",
+		"sqlstate 42704",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAndMigrateWithRetry(
+	ctx context.Context,
+	timeout, interval time.Duration,
+	attempt func(context.Context) (ContextStore, error),
+) (ContextStore, error) {
+	st, err := attempt(ctx)
+	if err == nil || timeout <= 0 || !isRetryableStartupDBError(err) {
+		return st, err
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+	maxDelay := min(max(interval*3, 3*time.Second), timeout)
+	deadline := time.Now().Add(timeout)
+	delay := interval
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, err
+		}
+		timer := time.NewTimer(min(delay, remaining))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		st, err = attempt(ctx)
+		if err == nil || !isRetryableStartupDBError(err) {
+			return st, err
+		}
+		delay = min(delay*2, maxDelay)
+	}
+}
+
 // OpenStore opens either PostgresContextStore or SQLiteContextStore based on
 // databaseURL / sqlitePath.
 func OpenStore(ctx context.Context, databaseURL, sqlitePath string, embeddingDim int) (ContextStore, error) {

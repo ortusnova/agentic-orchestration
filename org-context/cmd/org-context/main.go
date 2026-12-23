@@ -307,14 +307,11 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	if err != nil {
 		return err
 	}
-	store, err := orgctx.OpenStore(ctx, dbURL, sqlitePath, dim)
+	store, err := orgctx.OpenAndMigrateStore(ctx, dbURL, sqlitePath, dim, 90*time.Second)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	if _, err := store.Migrate(ctx); err != nil {
-		return err
-	}
 
 	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken)
 	gitIdx := orgctx.NewGitContextIndexer(store, embedder, workdir, env, redactor, logger)
@@ -460,14 +457,11 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
 
-	store, err := orgctx.OpenStore(ctx, dbURL, sqlitePath, dim)
+	store, err := orgctx.OpenAndMigrateStore(ctx, dbURL, sqlitePath, dim, 90*time.Second)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	if _, err := store.Migrate(ctx); err != nil {
-		return err
-	}
 
 	var opTokens []string
 	if opTok != "" {
