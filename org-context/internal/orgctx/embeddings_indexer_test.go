@@ -138,6 +138,64 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 	if rep2.DocsSkipped != 1 || rep2.EmbeddingsCalled != 0 {
 		t.Fatalf("expected skip on unchanged repo: %+v", rep2)
 	}
+
+	// Shallow-clone check via file:// URL so git enforces --depth 1 on both
+	// initial clone and subsequent fetch passes (prevents large-history repos
+	// from overflowing emptyDir scratch volumes).
+	shallowOrigin := filepath.Join(tmp, "shallow-origin")
+	if err := os.MkdirAll(shallowOrigin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(shallowOrigin, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(shallowOrigin, "README.md"), []byte("# v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(shallowOrigin, "add", ".")
+	runGit(shallowOrigin, "commit", "-m", "c1")
+	if err := os.WriteFile(filepath.Join(shallowOrigin, "README.md"), []byte("# v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(shallowOrigin, "add", ".")
+	runGit(shallowOrigin, "commit", "-m", "c2")
+
+	shallowSrc := GitSourceConfig{
+		ID:       "shallow-sample",
+		RepoURL:  "file://" + shallowOrigin,
+		Branch:   "main",
+		ACLScope: "public",
+	}
+	if _, err := idx.IndexSource(ctx, shallowSrc); err != nil {
+		t.Fatalf("shallow IndexSource #1: %v", err)
+	}
+	clonedDir := filepath.Join(tmp, "workdir", "shallow-sample")
+	countOut, err := exec.Command("git", "-C", clonedDir, "rev-list", "--count", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("rev-list #1: %v (%s)", err, countOut)
+	}
+	if got := strings.TrimSpace(string(countOut)); got != "1" {
+		t.Fatalf("expected shallow clone depth 1, got %s commits", got)
+	}
+
+	// Add a third commit and verify the fetch pass stays shallow and indexes v3.
+	if err := os.WriteFile(filepath.Join(shallowOrigin, "README.md"), []byte("# v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(shallowOrigin, "add", ".")
+	runGit(shallowOrigin, "commit", "-m", "c3")
+	rep3, err := idx.IndexSource(ctx, shallowSrc)
+	if err != nil {
+		t.Fatalf("shallow IndexSource #2: %v", err)
+	}
+	if rep3.DocsIndexed != 1 {
+		t.Fatalf("expected updated README re-indexed on v3, got %+v", rep3)
+	}
+	countOut2, err := exec.Command("git", "-C", clonedDir, "rev-list", "--count", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("rev-list #2: %v (%s)", err, countOut2)
+	}
+	if got := strings.TrimSpace(string(countOut2)); got != "1" {
+		t.Fatalf("expected shallow fetch depth 1, got %s commits", got)
+	}
 }
 
 func TestWebDAVIndexerWalkSyncAndPruning(t *testing.T) {

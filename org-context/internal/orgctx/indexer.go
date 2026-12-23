@@ -573,7 +573,7 @@ func (idx *GitContextIndexer) runGit(ctx context.Context, dir, repoURL, token st
 func (idx *GitContextIndexer) syncGitRepo(ctx context.Context, src GitSourceConfig, repoDir, token string) (string, error) {
 	if _, err := os.Stat(filepath.Join(repoDir, ".git")); os.IsNotExist(err) {
 		_ = os.RemoveAll(repoDir)
-		cloneArgs := []string{"clone", "--no-tags"}
+		cloneArgs := []string{"clone", "--no-tags", "--depth", "1"}
 		if src.Branch != "" {
 			cloneArgs = append(cloneArgs, "--branch", src.Branch, "--single-branch")
 		}
@@ -585,7 +585,7 @@ func (idx *GitContextIndexer) syncGitRepo(ctx context.Context, src GitSourceConf
 		if _, err := idx.runGit(ctx, repoDir, src.RepoURL, token, "remote", "set-url", "origin", src.RepoURL); err != nil {
 			return "", err
 		}
-		if _, err := idx.runGit(ctx, repoDir, src.RepoURL, token, "fetch", "--prune", "--no-tags", "origin"); err != nil {
+		if _, err := idx.runGit(ctx, repoDir, src.RepoURL, token, "fetch", "--prune", "--no-tags", "--depth", "1", "origin"); err != nil {
 			return "", err
 		}
 		target := "origin/HEAD"
