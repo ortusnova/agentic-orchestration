@@ -234,7 +234,7 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 
 	// 1. Create a run-scoped interactive session to attach escalation + SSE stream.
 	st, sdoc, sraw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions", operator, nil, map[string]any{
-		"profile":       "standard",
+		"profile":       r.cfg.SessionProfile,
 		"workspace_uri": "scratch://" + r.runID + "-hitl",
 	})
 	if err != nil {

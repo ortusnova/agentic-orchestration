@@ -65,7 +65,7 @@ func probeInteractiveACPSessionAndProxy(ctx context.Context, r *Runner, _ FlowSp
 	var outBuf, errBuf bytes.Buffer
 	createArgs := append([]string{
 		"session", "create",
-		"--profile", "standard",
+		"--profile", r.cfg.SessionProfile,
 		"--workspace", workspaceURI,
 		"--url", r.cfg.ControlURL,
 		"--json",
@@ -83,7 +83,7 @@ func probeInteractiveACPSessionAndProxy(ctx context.Context, r *Runner, _ FlowSp
 	}
 	if sessionID == "" {
 		st, sdoc, sraw, serr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions", actor, nil, map[string]any{
-			"profile":       "standard",
+			"profile":       r.cfg.SessionProfile,
 			"workspace_uri": workspaceURI,
 		})
 		if serr != nil {
@@ -325,7 +325,7 @@ func probeEgressProviderFailover429(ctx context.Context, r *Runner, _ FlowSpec) 
 	// Create an interactive session pinned to the deterministic fault-injection model alias.
 	workspaceURI := "scratch://" + r.runID + "-failover"
 	st, sdoc, sraw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions", actor, nil, map[string]any{
-		"profile":       "standard",
+		"profile":       r.cfg.SessionProfile,
 		"workspace_uri": workspaceURI,
 		"model":         r.cfg.FaultModel,
 	})

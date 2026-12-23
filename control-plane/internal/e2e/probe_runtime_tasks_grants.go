@@ -108,6 +108,7 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 	}
 	if sessionID == "" {
 		sst, sdoc, sraw, serr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions", operator, nil, map[string]any{
+			"profile":       r.cfg.SessionProfile,
 			"workspace_uri": workspaceURI,
 		})
 		if serr != nil {

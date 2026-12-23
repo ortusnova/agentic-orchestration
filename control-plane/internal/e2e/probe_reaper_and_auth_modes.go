@@ -42,6 +42,7 @@ func probeRuntimeSessionReaperAndAuthModes(ctx context.Context, r *Runner, _ Flo
 	// 2. Create an interactive session with short idle_timeout_seconds=2 and verify IdleSessionReaper sweeps it.
 	workspaceURI := fmt.Sprintf("scratch://e2e-reaper-%s", r.runID)
 	st, sdoc, sraw, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions", operator, nil, map[string]any{
+		"profile":              r.cfg.SessionProfile,
 		"workspace_uri":        workspaceURI,
 		"idle_timeout_seconds": 2,
 	})

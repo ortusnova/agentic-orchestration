@@ -323,3 +323,58 @@ func TestProbeEventIntakeAndOrgContextOffline(t *testing.T) {
 		t.Fatalf("probeContextOrgContextEmbeddings: %v", err)
 	}
 }
+
+func TestSessionProfileConfigPropagatesToSessionProbes(t *testing.T) {
+	var gotProfile string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/sessions" && r.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotProfile = asString(body["profile"])
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"session": map[string]any{"id": "sess-custom-1"}})
+		case r.URL.Path == "/api/v1/sessions/sess-custom-1/grant":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"granted": true})
+		case r.URL.Path == "/api/v1/sessions/sess-custom-1/checkpoint":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"checkpoint_ref": "chk-1"})
+		case r.URL.Path == "/api/v1/sessions/sess-custom-1" && r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/api/v1/remote-tasks" && r.Method == http.MethodGet:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": []any{}})
+		case r.URL.Path == "/api/v1/remote-tasks" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"task_id": "rtask-1"})
+		case r.URL.Path == "/api/v1/remote-tasks/rtask-1/cancel":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "cancelled"})
+		case r.URL.Path == "/api/v1/remote-tasks/rtask-1":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"task": map[string]any{"id": "rtask-1", "status": "cancelled"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	r, err := NewRunner(Config{
+		ControlURL:     srv.URL,
+		AuthMode:       "bearer",
+		SessionProfile: "interactive-ro",
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	r.controlToken = "op-tok"
+	r.capSet = map[string]struct{}{"k8s-sandbox": {}}
+
+	if _, err := probeRuntimeRemoteTaskCancelAndSessionGrant(context.Background(), r, FlowSpec{}); err != nil {
+		t.Fatalf("probeRuntimeRemoteTaskCancelAndSessionGrant: %v", err)
+	}
+	if gotProfile != "interactive-ro" {
+		t.Fatalf("POST /api/v1/sessions profile = %q, want %q", gotProfile, "interactive-ro")
+	}
+}
