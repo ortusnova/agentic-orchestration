@@ -53,6 +53,7 @@ const (
 // pending human approval item rather than executed.
 type PendingApproval struct {
 	ID                 string                    `json:"id"`
+	TenantID           string                    `json:"tenant_id,omitempty"`
 	Status             PendingApprovalStatus     `json:"status"`
 	RequestedWorkClass string                    `json:"requested_workclass"`
 	CallerWorkClass    string                    `json:"caller_workclass"`

@@ -550,7 +550,7 @@ func TestSpawnWorkstream_PrivilegeEscalationAndArchBoundaryDeferredToPendingAppr
 	if te.PendingApproval.Status != ApprovalStatusPending || te.PendingApproval.RequestedWorkClass != workclass.PresetArchBoundary {
 		t.Errorf("pending approval item = %+v", te.PendingApproval)
 	}
-	saved, ok := approvals.Get(te.PendingApprovalID)
+	saved, ok := approvals.Get(context.Background(), te.PendingApprovalID)
 	if !ok || saved.ParentWorkstreamID != "ws-planner-sec" || saved.ChildSpawnDepth != 2 {
 		t.Errorf("stored approval item = %+v (ok=%t)", saved, ok)
 	}
@@ -569,8 +569,8 @@ func TestSpawnWorkstream_PrivilegeEscalationAndArchBoundaryDeferredToPendingAppr
 	if te2.Code != ErrCodeArchBoundaryApproval || te2.PendingApprovalID == "" || len(te2.Violations) == 0 {
 		t.Fatalf("protected path error = %+v, want arch_boundary_approval_required with violations", te2)
 	}
-	if len(approvals.List()) != 2 {
-		t.Fatalf("pending approvals count = %d, want 2", len(approvals.List()))
+	if len(approvals.List(context.Background())) != 2 {
+		t.Fatalf("pending approvals count = %d, want 2", len(approvals.List(context.Background())))
 	}
 
 	// 3. Path traversal in target_paths -> refused fail-closed without creating bogus approval item.
@@ -582,8 +582,8 @@ func TestSpawnWorkstream_PrivilegeEscalationAndArchBoundaryDeferredToPendingAppr
 	if rec3.Code != http.StatusForbidden || decodeTypedError(t, resp3).Code != ErrCodePathViolation {
 		t.Fatalf("traversal = %d %s, want 403 protected_path_violation", rec3.Code, rec3.Body.String())
 	}
-	if len(approvals.List()) != 2 {
-		t.Fatalf("traversal should not create approval item; count = %d", len(approvals.List()))
+	if len(approvals.List(context.Background())) != 2 {
+		t.Fatalf("traversal should not create approval item; count = %d", len(approvals.List(context.Background())))
 	}
 
 	// 4. Trigger spoofing (claiming trigger="human_signed") -> 403 privilege_escalation
@@ -658,8 +658,8 @@ func TestSpawnWorkstream_ServerVerifiedArchBoundaryApprovalAndWorkflowBinding(t 
 	if rec.Code != http.StatusForbidden || decodeTypedError(t, resp).Code != ErrCodeArchBoundaryApproval {
 		t.Fatalf("unverified arch-boundary = %d %s, want 403 arch_boundary_approval_required", rec.Code, rec.Body.String())
 	}
-	if len(approvals.List()) != 1 || len(sub.list()) != 0 {
-		t.Fatalf("expected 1 pending approval and 0 submissions, got %d / %d", len(approvals.List()), len(sub.list()))
+	if len(approvals.List(context.Background())) != 1 || len(sub.list()) != 0 {
+		t.Fatalf("expected 1 pending approval and 0 submissions, got %d / %d", len(approvals.List(context.Background())), len(sub.list()))
 	}
 
 	// Server-verified signed approval allows arch-boundary with human_signed trigger and target workflow_name.

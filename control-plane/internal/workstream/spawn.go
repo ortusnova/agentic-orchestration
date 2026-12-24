@@ -28,6 +28,7 @@ var DefaultAllowedCallerWorkClasses = []string{
 // SpawnDepth come from control-plane token introspection, never from untrusted guest
 // arguments.
 type CallerIdentity struct {
+	TenantID     string `json:"tenant_id,omitempty"`
 	Worker       string
 	Job          string
 	Attempt      uint64
@@ -159,8 +160,8 @@ type BudgetProvider interface {
 // that were converted into pending human approval items rather than executed.
 type PendingApprovalStore interface {
 	Create(ctx context.Context, item PendingApproval) (PendingApproval, error)
-	List() []PendingApproval
-	Get(id string) (PendingApproval, bool)
+	List(ctx context.Context) []PendingApproval
+	Get(ctx context.Context, id string) (PendingApproval, bool)
 }
 
 // InMemoryApprovalStore is a thread-safe PendingApprovalStore.
@@ -178,11 +179,14 @@ func NewInMemoryApprovalStore() *InMemoryApprovalStore {
 }
 
 // Create stores item and returns the saved copy.
-func (s *InMemoryApprovalStore) Create(_ context.Context, item PendingApproval) (PendingApproval, error) {
+func (s *InMemoryApprovalStore) Create(ctx context.Context, item PendingApproval) (PendingApproval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if item.ID == "" {
 		item.ID = "apr-" + randomID()
+	}
+	if strings.TrimSpace(item.TenantID) == "" {
+		item.TenantID = TenantIDFromContext(ctx)
 	}
 	if item.Status == "" {
 		item.Status = ApprovalStatusPending
@@ -196,13 +200,18 @@ func (s *InMemoryApprovalStore) Create(_ context.Context, item PendingApproval) 
 	return item, nil
 }
 
-// List returns all pending approvals in insertion order.
-func (s *InMemoryApprovalStore) List() []PendingApproval {
+// List returns pending approvals in insertion order, filtered to TenantIDFromContext(ctx)
+// when a verified tenant context is attached.
+func (s *InMemoryApprovalStore) List(ctx context.Context) []PendingApproval {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	tenantID := TenantIDFromContext(ctx)
 	out := make([]PendingApproval, 0, len(s.order))
 	for _, id := range s.order {
 		item := s.items[id]
+		if tenantID != "" && item.TenantID != tenantID {
+			continue
+		}
 		item.TargetPaths = slices.Clone(item.TargetPaths)
 		item.Violations = slices.Clone(item.Violations)
 		out = append(out, item)
@@ -210,12 +219,16 @@ func (s *InMemoryApprovalStore) List() []PendingApproval {
 	return out
 }
 
-// Get retrieves a pending approval item by ID.
-func (s *InMemoryApprovalStore) Get(id string) (PendingApproval, bool) {
+// Get retrieves a pending approval item by ID, enforcing tenant isolation when
+// TenantIDFromContext(ctx) is non-empty.
+func (s *InMemoryApprovalStore) Get(ctx context.Context, id string) (PendingApproval, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	item, ok := s.items[id]
 	if !ok {
+		return PendingApproval{}, false
+	}
+	if tenantID := TenantIDFromContext(ctx); tenantID != "" && item.TenantID != tenantID {
 		return PendingApproval{}, false
 	}
 	item.TargetPaths = slices.Clone(item.TargetPaths)
@@ -252,6 +265,7 @@ type SpawnWorkstreamRequest struct {
 
 // SpawnWorkstreamResponse is the structured success response of spawn_workstream.
 type SpawnWorkstreamResponse struct {
+	TenantID           string            `json:"tenant_id,omitempty"`
 	Status             string            `json:"status"`
 	WorkstreamID       string            `json:"workstream_id"`
 	ParentWorkstreamID string            `json:"parent_workstream_id"`
@@ -276,6 +290,8 @@ type SpawnerConfig struct {
 	AllowedCallerWorkClasses []string
 	CallerTargetAllowlist    map[string][]string
 	VerifySignedApproval     SignedApprovalVerifier
+	MultiTenant              bool
+	DefaultTenantID          string
 	DeployEnv                string
 	Now                      func() time.Time
 	Logger                   *slog.Logger
@@ -293,6 +309,8 @@ type Spawner struct {
 	allowedCallers        []string
 	callerTargetAllowlist map[string][]string
 	verifySigned          SignedApprovalVerifier
+	multiTenant           bool
+	defaultTenantID       string
 	deployEnv             string
 	nowFn                 func() time.Time
 	log                   *slog.Logger
@@ -352,6 +370,8 @@ func NewSpawner(cfg SpawnerConfig) *Spawner {
 		allowedCallers:        allowedCallers,
 		callerTargetAllowlist: targetAllow,
 		verifySigned:          cfg.VerifySignedApproval,
+		multiTenant:           cfg.MultiTenant,
+		defaultTenantID:       strings.TrimSpace(cfg.DefaultTenantID),
 		deployEnv:             strings.TrimSpace(cfg.DeployEnv),
 		nowFn:                 nowFn,
 		log:                   log,
@@ -388,6 +408,17 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	}
 
 	// 1. Validate authenticated caller authority (fail-closed).
+	candidateTenant := strings.TrimSpace(caller.TenantID)
+	if candidateTenant == "" {
+		candidateTenant = TenantIDFromContext(ctx)
+	}
+	tenantID, ok := resolveTenantID(candidateTenant, s.multiTenant, s.defaultTenantID)
+	if !ok {
+		return SpawnWorkstreamResponse{}, newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "caller token lacks required tenant_id")
+	}
+	caller.TenantID = tenantID
+	ctx = ContextWithTenantID(ctx, tenantID)
+
 	parentWS := caller.EffectiveWorkstreamID()
 	callerWCID := strings.TrimSpace(caller.WorkClass)
 	if parentWS == "" || callerWCID == "" {
@@ -710,6 +741,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	childWSID := buildChildWorkstreamID(targetID, req.GoalID, req.PlanFingerprint)
 
 	corr := CorrelationMeta{
+		TenantID:           tenantID,
 		CorrelationID:      corrID,
 		Source:             "spawn_workstream",
 		Fingerprint:        firstNonEmpty(req.PlanFingerprint, childWSID),
@@ -727,9 +759,11 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		PlanFingerprint:    strings.TrimSpace(req.PlanFingerprint),
 	}
 
-	stampedMeta := make(map[string]string, len(req.Metadata)+12)
+	stampedMeta := make(map[string]string, len(req.Metadata)+14)
 	maps.Copy(stampedMeta, req.Metadata)
 	// Control-plane stamped lineage keys always win over caller-supplied metadata.
+	stampedMeta["tenant_id"] = tenantID
+	stampedMeta["workstream.tenant_id"] = tenantID
 	stampedMeta["workstream.id"] = childWSID
 	stampedMeta["workstream.parent_id"] = parentWS
 	stampedMeta["parent_workstream_id"] = parentWS
@@ -748,6 +782,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	}
 
 	submission := ChildWorkstreamSubmission{
+		TenantID:           tenantID,
 		WorkstreamID:       childWSID,
 		ParentWorkstreamID: parentWS,
 		SpawnDepth:         childDepth,
@@ -800,6 +835,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		slog.String("workflow_run_id", receipt.WorkflowRunID))
 
 	return SpawnWorkstreamResponse{
+		TenantID:           tenantID,
 		Status:             "spawned",
 		WorkstreamID:       childWSID,
 		ParentWorkstreamID: parentWS,
@@ -829,6 +865,7 @@ func (s *Spawner) deferToPendingApproval(
 ) (SpawnWorkstreamResponse, *TypedError) {
 	item := PendingApproval{
 		ID:                 "apr-" + randomID(),
+		TenantID:           caller.TenantID,
 		Status:             ApprovalStatusPending,
 		RequestedWorkClass: targetWC.ID,
 		CallerWorkClass:    caller.WorkClass,
@@ -844,6 +881,7 @@ func (s *Spawner) deferToPendingApproval(
 		Message:            msg,
 		Violations:         slices.Clone(violations),
 		Correlation: CorrelationMeta{
+			TenantID:           caller.TenantID,
 			CorrelationID:      corrID,
 			Source:             "spawn_workstream",
 			DeployEnv:          s.deployEnv,
