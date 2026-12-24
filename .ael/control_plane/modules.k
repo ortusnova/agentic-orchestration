@@ -109,6 +109,48 @@ ext.Module("cp_ports") {
     ]
 }
 
+ext.Module("cp_forge") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Git Forge Providers & Webhook Verifiers"
+    statement = "GitHub and Forgejo implementations of ports.ForgeProvider encapsulating REST closed-PR pagination, commit message lookup, rate-limit parsing, and fail-closed HMAC webhook signature verification."
+    runtime = "in_process_go_package"
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Use canonical domain.ForgeKind identifiers." }
+        ael.Use(ref.component("cp_ports")) { purpose = "Implement ports.ForgeProvider, ports.ForgeClient, and normalized ForgePR/WebhookPREvent contracts." }
+        ael.Use(ref.component("forge_and_specs")) { purpose = "Query GitHub and Forgejo REST APIs for closed PRs and merge commit messages." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cnpg")) { reason = "Forge adapters are pure wire clients and never import SQL drivers." }
+        ael.Forbid(ref.component("hatchet")) { reason = "Forge adapters never import orchestrator SDKs." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Forge adapters never import egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Forge adapters never import ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Forge adapters never import read-only MCP internals." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Forge adapters never import chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Forge adapters never import embedded SPA handlers." }
+    ]
+}
+
+ext.Module("cp_orchestrator") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Durable Orchestrator Adapter (Hatchet)"
+    statement = "Canonical Hatchet v1 REST adapter implementing ports.Orchestrator (workflow trigger, run status, run cancel, worker/run listing, and event emission) shared by control-plane callers."
+    runtime = "in_process_go_package"
+    uses = [
+        ael.Use(ref.component("cp_ports")) { purpose = "Implement ports.Orchestrator and normalized workflow/worker DTOs." }
+        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Invoke Hatchet v1 REST endpoints for workflow dispatch, status, cancellation, and fleet listing." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cnpg")) { reason = "Orchestrator adapter never imports SQL drivers." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Orchestrator adapter never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Orchestrator adapter never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Orchestrator adapter never imports read-only MCP internals." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Orchestrator adapter never imports chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Orchestrator adapter never imports embedded SPA handlers." }
+    ]
+}
+
 ext.Module("api_http") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -123,6 +165,8 @@ ext.Module("api_http") {
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on pluggable Orchestrator, IdentityProvider, ForgeProvider, and ObservabilityProvider interfaces." }
+        ael.Use(ref.component("cp_forge")) { purpose = "Delegate GitHub/Forgejo API clients and HMAC webhook verification to internal/forge providers." }
+        ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate interactive sandbox lease Hatchet REST calls to the canonical internal/orchestrator adapter." }
         ael.Use(ref.component("api_store_tenant")) { purpose = "Persist and query tenant-scoped stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations via Store.Read/WithTx." }
         ael.Use(ref.component("api_store_system")) { purpose = "Resolve verified tenant_memberships and tenants via Store.System." }
         ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
@@ -235,6 +279,8 @@ ext.Module("story_dispatcher") {
     uses = [
         ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass scope, pre_execute gates, concurrency, open-PR, and budget ceilings fail-closed." }
         ael.Use(ref.component("attempt_tokens")) { purpose = "Mint and fail-closed revoke scoped per-attempt tokens and forge grants." }
+        ael.Use(ref.component("cp_ports")) { purpose = "Depend on ports.Orchestrator contracts for workflow dispatch." }
+        ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate Hatchet REST workflow triggering to the canonical internal/orchestrator adapter." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger durable Hatchet engineering Deliverable Adapter workflows." }
     ]
     forbids = [
@@ -318,6 +364,8 @@ ext.Module("workstream_dispatch") {
     preserves = [ref.invariant("workclass_fail_closed")]
     uses = [
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce fail-closed workclass admission before dispatching." }
+        ael.Use(ref.component("cp_ports")) { purpose = "Depend on ports.Orchestrator contracts for workstream submission." }
+        ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate Hatchet REST workflow submission and event emission to the canonical internal/orchestrator adapter." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger durable Hatchet workflows." }
     ]
     forbids = [
@@ -455,6 +503,14 @@ impl.Bind(ref.component("api_store_system")) {
 
 impl.Bind(ref.component("cp_ports")) {
     owns = [impl.glob("control-plane/internal/ports/*.go")]
+}
+
+impl.Bind(ref.component("cp_forge")) {
+    owns = [impl.glob("control-plane/internal/forge/*.go")]
+}
+
+impl.Bind(ref.component("cp_orchestrator")) {
+    owns = [impl.glob("control-plane/internal/orchestrator/*.go")]
 }
 
 impl.Bind(ref.component("api_http")) {
