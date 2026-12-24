@@ -157,7 +157,7 @@ chmod +x "$tmp/bin/opencode"
 smoke_out=$tmp/smoke.out
 env -i \
   HOME="$tmp/home" \
-  PATH="$tmp/bin:/usr/bin:/bin" \
+  PATH="$tmp/bin:$PATH" \
   SORTIE_RULE=build \
   WORKER_LLM_URL="http://127.0.0.1:$(cat "$gw_port")/v1" \
   HTTPS_PROXY="http://127.0.0.1:$(cat "$trap_port")" \
@@ -197,7 +197,7 @@ if [[ -n $opencode_bin ]]; then
     XDG_DATA_HOME="$tmp/realdata" \
     XDG_STATE_HOME="$tmp/realstate" \
     XDG_CACHE_HOME="$tmp/realcache" \
-    PATH="$tmp/realbin:/usr/bin:/bin" \
+    PATH="$tmp/realbin:$PATH" \
     SORTIE_RULE=build \
     WORKER_LLM_URL="http://127.0.0.1:$(cat "$gw_port")/v1" \
     HTTPS_PROXY="http://127.0.0.1:$(cat "$trap_port")" \
