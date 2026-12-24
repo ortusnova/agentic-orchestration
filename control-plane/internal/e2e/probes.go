@@ -44,6 +44,7 @@ const (
 	ProbeCIRehearsalTriggerAndFailClosed      = "probe.ci.rehearsal_trigger_and_fail_closed"
 	ProbeStewardOpsRepairRun                  = "probe.steward.ops_repair_run"
 	ProbeRuntimeSessionReaperAndAuthModes     = "probe.runtime.session_reaper_and_auth_modes"
+	ProbeCatalogFlowsProjectsAndMetering      = "probe.catalog.flows_projects_and_metering"
 
 	DefaultControlURL    = "http://ao.localhost:8793"
 	DefaultOIDCIssuer    = "http://dex.localhost:5556/dex"
@@ -168,6 +169,7 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 		ProbeCIRehearsalTriggerAndFailClosed:      probeCIRehearsalTriggerAndFailClosed,
 		ProbeStewardOpsRepairRun:                  probeStewardOpsRepairRun,
 		ProbeRuntimeSessionReaperAndAuthModes:     probeRuntimeSessionReaperAndAuthModes,
+		ProbeCatalogFlowsProjectsAndMetering:      probeCatalogFlowsProjectsAndMetering,
 	}
 }
 
