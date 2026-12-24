@@ -246,6 +246,16 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 			if mkErr := os.MkdirAll(filepath.Dir(target), 0o750); mkErr != nil {
 				return nil, fmt.Errorf("create sqlite parent dir: %w", mkErr)
 			}
+			// Configure per-connection PRAGMAs and BEGIN IMMEDIATE for write
+			// transactions on file-backed SQLite so multi-handle tests and
+			// concurrent writers wait cleanly via busy_timeout instead of
+			// hitting immediate SQLITE_BUSY read->write upgrade deadlocks.
+			q := url.Values{}
+			q.Add("_pragma", "foreign_keys(1)")
+			q.Add("_pragma", "busy_timeout(15000)")
+			q.Add("_pragma", "journal_mode(WAL)")
+			q.Set("_txlock", "immediate")
+			dsn = (&url.URL{Scheme: "file", Path: target, RawQuery: q.Encode()}).String()
 		}
 		db, err = sql.Open("sqlite", dsn)
 		if err != nil {
@@ -259,7 +269,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("enable sqlite foreign_keys: %w", err)
 		}
-		if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
+		if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 15000"); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("set sqlite busy_timeout: %w", err)
 		}
@@ -512,7 +522,7 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	}
 
 	var opts *sql.TxOptions
-	if readOnly && s.dialect == DialectPostgres {
+	if readOnly {
 		opts = &sql.TxOptions{ReadOnly: true}
 	}
 	tx, err := s.db.BeginTx(ctx, opts)
