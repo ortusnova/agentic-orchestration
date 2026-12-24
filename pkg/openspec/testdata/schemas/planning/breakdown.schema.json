@@ -15,7 +15,7 @@
       "enum": ["draft", "approved"]
     },
     "repository": {
-      "description": "The repository every deliverable of this change lands in, by the name Sortie's workflow lists it under. A deliverable's own repository overrides it. Absent: the workflow's default repository.",
+      "description": "The repository every deliverable of this change lands in, by the name the platform workflow lists it under. A deliverable's own repository overrides it. Absent: the workflow's default repository.",
       "$ref": "#/$defs/kebab"
     },
     "approved_digest": {
@@ -74,7 +74,7 @@
         },
         "notes": { "type": "string" },
         "review": {
-          "description": "How the work is reviewed before it merges: human (a person merges the pull request) or criteria (a separate agent checks the acceptance criteria), or ui (a story whose interface the operator approved as a design prototype before it was written, and whose acceptance criteria name that prototype: it is built without a further approval once it covers a requirement, and after its criteria review and CI pass its pull request is deployed as a preview, where a review clicks every action its criteria name; Sortie merges it once those click-proofs are recorded). Default human.",
+          "description": "How the work is reviewed before it merges: human (a person merges the pull request) or criteria (a separate agent checks the acceptance criteria), or ui (a story whose interface the operator approved as a design prototype before it was written, and whose acceptance criteria name that prototype: it is built without a further approval once it covers a requirement, and after its criteria review and CI pass its pull request is deployed as a preview, where a review clicks every action its criteria name; the platform merges it once those click-proofs are recorded). Default human.",
           "enum": ["human", "criteria", "ui"]
         },
         "supersedes": {
@@ -82,7 +82,7 @@
           "$ref": "#/$defs/deliverable_ref"
         },
         "repository": {
-          "description": "The repository this deliverable lands in, by the name Sortie's workflow lists it under; overrides the breakdown's repository.",
+          "description": "The repository this deliverable lands in, by the name the platform workflow lists it under; overrides the breakdown's repository.",
           "$ref": "#/$defs/kebab"
         },
         "delivered_by": {
