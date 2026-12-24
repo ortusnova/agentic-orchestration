@@ -51,12 +51,12 @@ worker-daemon run   -config /etc/worker-daemon/config.json
 
 # Combined execution + steward workflows:
 worker-daemon run -config /etc/worker-daemon/config.json \
-  -workflows /etc/steward-worker/steward-workflows.yaml \
+  -workflows /etc/worker-daemon/steward-workflows.yaml \
   [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]
 
-# Standalone steward mode (folded cmd/steward-worker):
-worker-daemon check -workflows /etc/steward-worker/steward-workflows.yaml [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run]
-worker-daemon run   -workflows /etc/steward-worker/steward-workflows.yaml [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]
+# Standalone steward mode:
+worker-daemon check -workflows /etc/worker-daemon/steward-workflows.yaml [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run]
+worker-daemon run   -workflows /etc/worker-daemon/steward-workflows.yaml [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]
 ```
 
 Environment fallbacks for steward flags: `STEWARD_WORKFLOWS_FILE` (or
@@ -120,7 +120,7 @@ it and exits. Unknown keys (including deprecated `agy_acp`) fail closed.
 | `deploy_env` | recommended | | Environment tag (`dev`, `vm`, `prod`); Hatchet steps targeting another environment are refused fail-closed. |
 | `backend` | no | `smolvm` | Execution backend: `smolvm` (host microVMs) or `k8s-sandbox` (in-cluster gVisor pods configured via `k8s_sandbox`). |
 | `control_plane.url` | yes | | `ao-control` (or Pomerium mTLS) base URL (`http` or `https`). The daemon never reads `HTTP_PROXY`/`HTTPS_PROXY` from its own environment. |
-| `control_plane.identity_header` | no | `X-Sortie-Worker-Identity` | Worker identity header overwritten by Pomerium from the mTLS client certificate CN/SAN. |
+| `control_plane.identity_header` | no | `X-Sortie-Worker-Identity` | Worker identity header overwritten by Pomerium from the mTLS client certificate CN/SAN (legacy default header name preserved for control-plane/proxy compatibility). |
 | `control_plane.tls.*` | no | system roots | Client cert/key (PEM), server CA file, and optional `server_name` for mTLS to Pomerium / `ao-control` / Hatchet. |
 | `hatchet` | yes (Hatchet mode) | auto if `/run/worker/hatchet-token` exists | Hatchet v1 gRPC worker settings, GPU/extra labels, ACP gateway, bundles/egress URLs, and optional steward config. See [docs/hatchet.md](hatchet.md). |
 | `run_slots` | no | computed from host | Concurrent step slots. When `0`, computed from `(CPUs - reserve)` and `(MemTotal - reserve)` divided by `smallest_job`, at least `1`. |

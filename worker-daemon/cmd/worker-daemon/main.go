@@ -1,9 +1,8 @@
 // Command worker-daemon runs a worker host's jobs and steward workflows for
-// the control plane. It connects to Hatchet (and legacy control-plane worker
-// API protocol 1 while retiring Sortie), runs each job in a smolvm or
-// k8s-sandbox environment, carries the job's data-plane flows, and registers
-// configured steward workflows (ops-triage, ops-repair, release-steward,
-// spec-steward, planner-steward).
+// the control plane. It connects outbound to Hatchet (v1 gRPC) and ao-control,
+// runs each job in a smolvm or k8s-sandbox environment, carries the job's
+// data-plane flows, and registers configured steward workflows (ops-triage,
+// ops-repair, release-steward, spec-steward, planner-steward).
 //
 // Usage:
 //
@@ -36,13 +35,13 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 )
 
-const defaultStewardWorkflowsPath = "/etc/steward-worker/steward-workflows.yaml"
+const defaultStewardWorkflowsPath = "/etc/worker-daemon/steward-workflows.yaml"
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
-	os.Exit(runWithProg(os.Args[0], os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func usage(w io.Writer) {
@@ -50,24 +49,12 @@ func usage(w io.Writer) {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	return runWithProg("worker-daemon", args, stdout, stderr)
-}
-
-func isStewardProg(prog string) bool {
-	return filepath.Base(prog) == "steward-worker"
-}
-
-func runWithProg(prog string, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
 	}
 	switch args[0] {
 	case "version", "-version", "--version":
-		if isStewardProg(prog) {
-			fmt.Fprintf(stdout, "steward-worker %s\n", version)
-			return 0
-		}
 		printVersion(stdout)
 		return 0
 	case "run", "check":
@@ -105,9 +92,9 @@ func runWithProg(prog string, args []string, stdout, stderr io.Writer) int {
 			visited["register-workflows"]
 		hasStewardEnv := defaultWorkflows != ""
 
-		// Standalone steward role mode preserves full CLI/env compatibility
-		// with the folded cmd/steward-worker entrypoint.
-		if !visited["config"] && (isStewardProg(prog) || hasStewardFlag || hasStewardEnv) {
+		// Standalone steward mode runs configured steward workflows without a
+		// sandbox execution config file.
+		if !visited["config"] && (hasStewardFlag || hasStewardEnv) {
 			wfPath := *workflowsPath
 			if !visited["workflows"] && wfPath == "" {
 				wfPath = defaultStewardWorkflowsPath
@@ -292,8 +279,8 @@ func parseRoles(raw string) []string {
 
 // loadConfig reads an operator's configuration file and enables the Hatchet
 // worker when a host prepared its token. A host that mounted only
-// /run/worker/hatchet-token needs no other change: the worker starts when one
-// is present, and Sortie polling alone runs when none is.
+// /run/worker/hatchet-token needs no other change: the Hatchet worker starts
+// automatically when the token file is present.
 func loadConfig(path string) (config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
