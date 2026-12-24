@@ -40,14 +40,17 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.UpsertWorkstream(ctx, domain.Workstream{
-		ID:     "rtask-demo-1",
-		Kind:   "remote-task",
-		Status: domain.WorkstreamStatusQueued,
-		Metadata: map[string]any{
-			"repository": "example/demo",
-			"branch":     "main",
-		},
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		_, upErr := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+			ID:     "rtask-demo-1",
+			Kind:   "remote-task",
+			Status: domain.WorkstreamStatusQueued,
+			Metadata: map[string]any{
+				"repository": "example/demo",
+				"branch":     "main",
+			},
+		})
+		return upErr
 	}); err != nil {
 		t.Fatalf("UpsertWorkstream: %v", err)
 	}

@@ -13,14 +13,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/dispatcher"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
@@ -398,16 +401,160 @@ func inProcessForgeTokenFn(svc *tokens.Service) func(ctx context.Context, rawTok
 }
 
 // ---------------------------------------------------------------------------
+// romcp PlanningStateProvider tenant-context adapter
+// ---------------------------------------------------------------------------
+
+var _ romcp.PlanningStateProvider = (*romcpPlanningStateAdapter)(nil)
+
+type romcpPlanningStateAdapter struct {
+	provider        romcp.PlanningStateProvider
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+}
+
+func (a *romcpPlanningStateAdapter) scopedContext(ctx context.Context) (context.Context, error) {
+	if a == nil || a.provider == nil {
+		return nil, errors.New("planning state provider unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tid := domain.TenantID(romcp.TenantIDFromContext(ctx)).Normalized()
+	if tid.IsEmpty() {
+		if a.multiTenant {
+			return nil, domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
+		}
+		tid = a.defaultTenantID.Normalized()
+		if tid.IsEmpty() {
+			tid = domain.DefaultTenantID
+		}
+	}
+	if err := tid.Validate(); err != nil {
+		return nil, err
+	}
+	return apihttp.ContextWithTenantID(ctx, tid), nil
+}
+
+func (a *romcpPlanningStateAdapter) GetGoals(ctx context.Context, statusFilter string, limit int) (any, error) {
+	scopedCtx, err := a.scopedContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return a.provider.GetGoals(scopedCtx, statusFilter, limit)
+}
+
+func (a *romcpPlanningStateAdapter) GetPlanStatus(ctx context.Context, changeFilter, storyFilter string, limit int) (any, error) {
+	scopedCtx, err := a.scopedContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return a.provider.GetPlanStatus(scopedCtx, changeFilter, storyFilter, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Interactive session callback token verifier backed by tokens.Service
+// ---------------------------------------------------------------------------
+
+var _ apihttp.CallbackTokenVerifier = (*sessionCallbackTokenVerifier)(nil)
+
+type sessionCallbackTokenVerifier struct {
+	tokens          *tokens.Service
+	sharedToken     string
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+}
+
+func (v *sessionCallbackTokenVerifier) VerifySessionCallbackToken(ctx context.Context, sessionID, rawToken string) (apihttp.SessionCallbackIdentity, bool) {
+	if v == nil {
+		return apihttp.SessionCallbackIdentity{}, false
+	}
+	cand := strings.TrimSpace(rawToken)
+	if cand == "" {
+		return apihttp.SessionCallbackIdentity{}, false
+	}
+	if v.tokens != nil {
+		if grant, err := v.tokens.Introspect(ctx, cand); err == nil && grant != nil {
+			if sid := strings.TrimSpace(grant.SessionID); sid != "" && sid != sessionID {
+				return apihttp.SessionCallbackIdentity{}, false
+			}
+			tid := domain.TenantID(grant.TenantID).Normalized()
+			if tid.IsEmpty() {
+				if v.multiTenant {
+					return apihttp.SessionCallbackIdentity{}, false
+				}
+				tid = v.defaultTenantID.Normalized()
+				if tid.IsEmpty() {
+					tid = domain.DefaultTenantID
+				}
+			}
+			if err := tid.Validate(); err != nil {
+				return apihttp.SessionCallbackIdentity{}, false
+			}
+			return apihttp.SessionCallbackIdentity{
+				TenantID:  tid,
+				SessionID: sessionID,
+				WorkerID:  strings.TrimSpace(grant.Job),
+			}, true
+		}
+	}
+	// Static unscoped shared tokens are permitted only in single-tenant mode.
+	if v.multiTenant || strings.TrimSpace(v.sharedToken) == "" {
+		return apihttp.SessionCallbackIdentity{}, false
+	}
+	tid := v.defaultTenantID.Normalized()
+	if tid.IsEmpty() {
+		tid = domain.DefaultTenantID
+	}
+	return apihttp.StaticCallbackTokenVerifier{
+		TenantID:    tid,
+		SharedToken: v.sharedToken,
+	}.VerifySessionCallbackToken(ctx, sessionID, cand)
+}
+
+// ---------------------------------------------------------------------------
 // Durable Postgres/SQLite HITL approval adapter replacing InMemoryApprovalStore
 // ---------------------------------------------------------------------------
 
+var _ workstream.PendingApprovalStore = (*storeApprovalAdapter)(nil)
+
 type storeApprovalAdapter struct {
-	store *store.Store
+	store           *store.Store
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+}
+
+func (a *storeApprovalAdapter) resolveTenant(ctx context.Context, explicit string) (domain.TenantID, error) {
+	ctxTid := domain.TenantID(workstream.TenantIDFromContext(ctx)).Normalized()
+	expTid := domain.TenantID(explicit).Normalized()
+	if !ctxTid.IsEmpty() && !expTid.IsEmpty() && ctxTid != expTid {
+		return "", domain.NewError(domain.ErrCodeForbidden, "tenant context mismatch")
+	}
+	tid := ctxTid
+	if tid.IsEmpty() {
+		tid = expTid
+	}
+	if tid.IsEmpty() {
+		if a != nil && a.multiTenant {
+			return "", domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
+		}
+		tid = domain.DefaultTenantID
+		if a != nil && !a.defaultTenantID.IsEmpty() {
+			tid = a.defaultTenantID.Normalized()
+		}
+	}
+	if err := tid.Validate(); err != nil {
+		return "", err
+	}
+	return tid, nil
 }
 
 func (a *storeApprovalAdapter) Create(ctx context.Context, item workstream.PendingApproval) (workstream.PendingApproval, error) {
 	if a == nil || a.store == nil {
 		return workstream.PendingApproval{}, errors.New("hitl approval store unavailable")
+	}
+	tenantID, err := a.resolveTenant(ctx, item.TenantID)
+	if err != nil {
+		return workstream.PendingApproval{}, err
 	}
 	violations := make([]map[string]any, 0, len(item.Violations))
 	for _, v := range item.Violations {
@@ -423,65 +570,100 @@ func (a *storeApprovalAdapter) Create(ctx context.Context, item workstream.Pendi
 	if raw, err := json.Marshal(item.Correlation); err == nil {
 		_ = json.Unmarshal(raw, &corr)
 	}
-	created, err := a.store.CreateHITLApproval(ctx, domain.HITLApproval{
-		ID:                 item.ID,
-		Status:             domain.HITLApprovalStatus(item.Status),
-		RequestedWorkClass: item.RequestedWorkClass,
-		CallerWorkClass:    item.CallerWorkClass,
-		CallerWorker:       item.CallerWorker,
-		CallerJob:          item.CallerJob,
-		ParentWorkstreamID: item.ParentWorkstreamID,
-		ChildSpawnDepth:    item.ChildSpawnDepth,
-		Repository:         item.Repo,
-		Title:              item.Title,
-		Description:        item.Description,
-		TargetPaths:        item.TargetPaths,
-		DenialReason:       string(item.Reason),
-		Message:            item.Message,
-		Violations:         violations,
-		Correlation:        corr,
-		CreatedAt:          item.CreatedAt,
-	})
-	if err != nil {
+	var created domain.HITLApproval
+	if err := a.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var createErr error
+		created, createErr = repos.Approvals.CreateHITLApproval(ctx, domain.HITLApproval{
+			ID:                 item.ID,
+			Status:             domain.HITLApprovalStatus(item.Status),
+			RequestedWorkClass: item.RequestedWorkClass,
+			CallerWorkClass:    item.CallerWorkClass,
+			CallerWorker:       item.CallerWorker,
+			CallerJob:          item.CallerJob,
+			ParentWorkstreamID: item.ParentWorkstreamID,
+			ChildSpawnDepth:    item.ChildSpawnDepth,
+			Repository:         item.Repo,
+			Title:              item.Title,
+			Description:        item.Description,
+			TargetPaths:        item.TargetPaths,
+			DenialReason:       string(item.Reason),
+			Message:            item.Message,
+			Violations:         violations,
+			Correlation:        corr,
+			CreatedAt:          item.CreatedAt,
+		})
+		return createErr
+	}); err != nil {
 		return workstream.PendingApproval{}, err
 	}
 	item.ID = created.ID
+	item.TenantID = string(tenantID)
 	item.Status = workstream.PendingApprovalStatus(created.Status)
 	item.CreatedAt = created.CreatedAt
 	return item, nil
 }
 
-func (a *storeApprovalAdapter) List() []workstream.PendingApproval {
+func (a *storeApprovalAdapter) List(ctx context.Context) []workstream.PendingApproval {
 	if a == nil || a.store == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rows, err := a.store.ListHITLApprovals(ctx, store.HITLApprovalFilter{})
+	tenantID, err := a.resolveTenant(ctx, "")
 	if err != nil {
+		return nil
+	}
+	readCtx := ctx
+	if readCtx == nil {
+		readCtx = context.Background()
+	}
+	if _, hasDeadline := readCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(readCtx, 5*time.Second)
+		defer cancel()
+	}
+	var rows []domain.HITLApproval
+	if err := a.store.Read(readCtx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		rows, listErr = repos.Approvals.ListHITLApprovals(readCtx, store.HITLApprovalFilter{})
+		return listErr
+	}); err != nil {
 		return nil
 	}
 	out := make([]workstream.PendingApproval, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, hitlToWorkstreamApproval(r))
+		out = append(out, hitlToWorkstreamApproval(tenantID, r))
 	}
 	return out
 }
 
-func (a *storeApprovalAdapter) Get(id string) (workstream.PendingApproval, bool) {
+func (a *storeApprovalAdapter) Get(ctx context.Context, id string) (workstream.PendingApproval, bool) {
 	if a == nil || a.store == nil {
 		return workstream.PendingApproval{}, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	row, err := a.store.GetHITLApproval(ctx, id)
+	tenantID, err := a.resolveTenant(ctx, "")
 	if err != nil {
 		return workstream.PendingApproval{}, false
 	}
-	return hitlToWorkstreamApproval(row), true
+	readCtx := ctx
+	if readCtx == nil {
+		readCtx = context.Background()
+	}
+	if _, hasDeadline := readCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(readCtx, 5*time.Second)
+		defer cancel()
+	}
+	var row domain.HITLApproval
+	if err := a.store.Read(readCtx, tenantID, func(repos store.Repos) error {
+		var getErr error
+		row, getErr = repos.Approvals.GetHITLApproval(readCtx, id)
+		return getErr
+	}); err != nil {
+		return workstream.PendingApproval{}, false
+	}
+	return hitlToWorkstreamApproval(tenantID, row), true
 }
 
-func hitlToWorkstreamApproval(r domain.HITLApproval) workstream.PendingApproval {
+func hitlToWorkstreamApproval(tenantID domain.TenantID, r domain.HITLApproval) workstream.PendingApproval {
 	violations := make([]workclass.PathViolation, 0, len(r.Violations))
 	for _, m := range r.Violations {
 		rawPath, _ := m["raw_path"].(string)
@@ -505,6 +687,7 @@ func hitlToWorkstreamApproval(r domain.HITLApproval) workstream.PendingApproval 
 	}
 	return workstream.PendingApproval{
 		ID:                 r.ID,
+		TenantID:           string(tenantID),
 		Status:             workstream.PendingApprovalStatus(r.Status),
 		RequestedWorkClass: r.RequestedWorkClass,
 		CallerWorkClass:    r.CallerWorkClass,
@@ -529,55 +712,246 @@ func hitlToWorkstreamApproval(r domain.HITLApproval) workstream.PendingApproval 
 // ---------------------------------------------------------------------------
 
 type storeStoryLedgerAdapter struct {
-	store *store.Store
+	store           *store.Store
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+
+	mu             sync.RWMutex
+	storyTenantMap map[string]domain.TenantID
+}
+
+func newStoreStoryLedgerAdapter(st *store.Store, multiTenant bool, defaultTenantID domain.TenantID) *storeStoryLedgerAdapter {
+	return &storeStoryLedgerAdapter{
+		store:           st,
+		multiTenant:     multiTenant,
+		defaultTenantID: defaultTenantID.Normalized(),
+		storyTenantMap:  make(map[string]domain.TenantID),
+	}
+}
+
+func (a *storeStoryLedgerAdapter) effectiveDefaultTenant() domain.TenantID {
+	if a != nil && !a.defaultTenantID.IsEmpty() {
+		return a.defaultTenantID
+	}
+	return domain.DefaultTenantID
+}
+
+func (a *storeStoryLedgerAdapter) rememberStoryTenant(storyID string, tenantID domain.TenantID) {
+	if a == nil || storyID == "" || tenantID.IsEmpty() {
+		return
+	}
+	a.mu.Lock()
+	if a.storyTenantMap == nil {
+		a.storyTenantMap = make(map[string]domain.TenantID)
+	}
+	a.storyTenantMap[storyID] = tenantID.Normalized()
+	a.mu.Unlock()
+}
+
+func (a *storeStoryLedgerAdapter) lookupStoryTenant(storyID string) (domain.TenantID, bool) {
+	if a == nil || storyID == "" {
+		return "", false
+	}
+	a.mu.RLock()
+	tid, ok := a.storyTenantMap[storyID]
+	a.mu.RUnlock()
+	return tid, ok
+}
+
+func (a *storeStoryLedgerAdapter) tenantsToScan(ctx context.Context) ([]domain.TenantID, error) {
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		tid := p.TenantID.Normalized()
+		if err := tid.Validate(); err != nil {
+			return nil, err
+		}
+		return []domain.TenantID{tid}, nil
+	}
+	if !a.multiTenant {
+		tid := a.effectiveDefaultTenant()
+		if err := tid.Validate(); err != nil {
+			return nil, err
+		}
+		return []domain.TenantID{tid}, nil
+	}
+	var tenants []domain.Tenant
+	if err := a.store.System(ctx, func(sys system.Repos) error {
+		var listErr error
+		tenants, listErr = sys.Tenants.ListTenants(ctx)
+		return listErr
+	}); err != nil {
+		return nil, err
+	}
+	out := make([]domain.TenantID, 0, len(tenants))
+	for _, t := range tenants {
+		if t.Status == domain.TenantStatusActive {
+			out = append(out, t.ID)
+		}
+	}
+	return out, nil
+}
+
+func (a *storeStoryLedgerAdapter) resolveStoryTenant(ctx context.Context, storyID string) (domain.TenantID, error) {
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		tid := p.TenantID.Normalized()
+		if err := tid.Validate(); err != nil {
+			return "", err
+		}
+		return tid, nil
+	}
+	if tid, ok := a.lookupStoryTenant(storyID); ok && !tid.IsEmpty() {
+		return tid, nil
+	}
+	if !a.multiTenant {
+		return a.effectiveDefaultTenant(), nil
+	}
+	tenants, err := a.tenantsToScan(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, tid := range tenants {
+		found := false
+		if err := a.store.Read(ctx, tid, func(repos store.Repos) error {
+			if _, getErr := repos.Work.GetStory(ctx, storyID); getErr == nil {
+				found = true
+				return nil
+			} else {
+				var de *domain.Error
+				if errors.As(getErr, &de) && de.Code == domain.ErrCodeNotFound {
+					return nil
+				}
+				return getErr
+			}
+		}); err != nil {
+			return "", err
+		}
+		if found {
+			a.rememberStoryTenant(storyID, tid)
+			return tid, nil
+		}
+	}
+	return "", domain.NewError(domain.ErrCodeNotFound, fmt.Sprintf("story %q not found", storyID))
 }
 
 func (a *storeStoryLedgerAdapter) ListDispatchable(ctx context.Context) ([]dispatcher.StoryRecord, error) {
-	stories, err := a.store.ListStories(ctx, store.StoryFilter{Status: domain.StoryStatusApproved})
+	tenants, err := a.tenantsToScan(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]dispatcher.StoryRecord, 0, len(stories))
-	for _, st := range stories {
-		if st.NeedsReapproval {
-			continue
+	var out []dispatcher.StoryRecord
+	for _, tid := range tenants {
+		if err := a.store.Read(ctx, tid, func(repos store.Repos) error {
+			stories, listErr := repos.Work.ListStories(ctx, store.StoryFilter{Status: domain.StoryStatusApproved})
+			if listErr != nil {
+				return listErr
+			}
+			for _, st := range stories {
+				if st.NeedsReapproval {
+					continue
+				}
+				var audits []domain.ApprovalRecord
+				if st.Status == domain.StoryStatusApproved {
+					audits, _ = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
+						StoryID: st.ID,
+						Limit:   1,
+					})
+				}
+				a.rememberStoryTenant(st.ID, tid)
+				out = append(out, domainStoryToDispatcherRecord(tid, st, audits))
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
-		out = append(out, domainStoryToDispatcherRecord(ctx, a.store, st))
 	}
 	return out, nil
 }
 
 func (a *storeStoryLedgerAdapter) GetStory(ctx context.Context, storyID string) (dispatcher.StoryRecord, bool, error) {
-	st, err := a.store.GetStory(ctx, storyID)
-	if err != nil {
-		var de *domain.Error
-		if errors.As(err, &de) && de.Code == domain.ErrCodeNotFound {
-			return dispatcher.StoryRecord{}, false, nil
+	readInTenant := func(tid domain.TenantID) (dispatcher.StoryRecord, bool, error) {
+		var (
+			st     domain.Story
+			audits []domain.ApprovalRecord
+			found  bool
+		)
+		err := a.store.Read(ctx, tid, func(repos store.Repos) error {
+			got, getErr := repos.Work.GetStory(ctx, storyID)
+			if getErr != nil {
+				var de *domain.Error
+				if errors.As(getErr, &de) && de.Code == domain.ErrCodeNotFound {
+					return nil
+				}
+				return getErr
+			}
+			st = got
+			found = true
+			if st.Status == domain.StoryStatusApproved && !st.NeedsReapproval {
+				audits, _ = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
+					StoryID: st.ID,
+					Limit:   1,
+				})
+			}
+			return nil
+		})
+		if err != nil || !found {
+			return dispatcher.StoryRecord{}, false, err
 		}
+		a.rememberStoryTenant(st.ID, tid)
+		return domainStoryToDispatcherRecord(tid, st, audits), true, nil
+	}
+
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		return readInTenant(p.TenantID.Normalized())
+	}
+	if tid, ok := a.lookupStoryTenant(storyID); ok && !tid.IsEmpty() {
+		rec, found, err := readInTenant(tid)
+		if err != nil || found {
+			return rec, found, err
+		}
+	}
+	tenants, err := a.tenantsToScan(ctx)
+	if err != nil {
 		return dispatcher.StoryRecord{}, false, err
 	}
-	return domainStoryToDispatcherRecord(ctx, a.store, st), true, nil
+	for _, tid := range tenants {
+		rec, found, err := readInTenant(tid)
+		if err != nil || found {
+			return rec, found, err
+		}
+	}
+	return dispatcher.StoryRecord{}, false, nil
 }
 
 func (a *storeStoryLedgerAdapter) MarkDispatched(ctx context.Context, storyID, _ string, _ int) error {
-	_, err := a.store.UpdateStoryStatus(ctx, storyID, domain.StoryStatusRunning)
-	return err
+	tid, err := a.resolveStoryTenant(ctx, storyID)
+	if err != nil {
+		return err
+	}
+	return a.store.WithTx(ctx, tid, func(repos store.Repos) error {
+		_, updErr := repos.Work.UpdateStoryStatus(ctx, storyID, domain.StoryStatusRunning)
+		return updErr
+	})
 }
 
 func (a *storeStoryLedgerAdapter) RecordDispatchFailure(ctx context.Context, storyID, reason string) error {
-	_, _, err := a.store.CreateAttentionItem(ctx, domain.AttentionItem{
-		Kind:     domain.AttentionKindEscalation,
-		Category: domain.AttentionCategoryRuntime,
-		Source:   "story-dispatcher",
-		Severity: domain.SeverityMedium,
-		Title:    "Story dispatch refused: " + storyID,
-		Summary:  reason,
-		DedupKey: "dispatch-failure:" + storyID,
+	tid, err := a.resolveStoryTenant(ctx, storyID)
+	if err != nil {
+		return err
+	}
+	return a.store.WithTx(ctx, tid, func(repos store.Repos) error {
+		_, _, createErr := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+			Kind:     domain.AttentionKindEscalation,
+			Category: domain.AttentionCategoryRuntime,
+			Source:   "story-dispatcher",
+			Severity: domain.SeverityMedium,
+			Title:    "Story dispatch refused: " + storyID,
+			Summary:  reason,
+			DedupKey: "dispatch-failure:" + storyID,
+		})
+		return createErr
 	})
-	return err
 }
 
-func domainStoryToDispatcherRecord(ctx context.Context, st *store.Store, s domain.Story) dispatcher.StoryRecord {
+func domainStoryToDispatcherRecord(tenantID domain.TenantID, s domain.Story, audits []domain.ApprovalRecord) dispatcher.StoryRecord {
 	wcID := workclass.PresetAutonomousFeature
 	if rawWC, ok := s.Metadata["workclass"].(string); ok && strings.TrimSpace(rawWC) != "" {
 		wcID = strings.TrimSpace(rawWC)
@@ -592,28 +966,64 @@ func domainStoryToDispatcherRecord(ctx context.Context, st *store.Store, s domai
 		Status:             string(s.Status),
 		GoalID:             s.EpicID,
 		ChangeID:           s.ChangeName,
+		Labels:             map[string]string{"tenant_id": string(tenantID)},
 	}
-	if s.Status == domain.StoryStatusApproved && !s.NeedsReapproval {
-		audits, err := st.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
-			StoryID: s.ID,
-			Limit:   1,
-		})
-		if err == nil && len(audits) > 0 && audits[0].Decision == domain.DecisionApprove {
-			roles := make([]string, 0, len(audits[0].Roles))
-			for _, r := range audits[0].Roles {
-				roles = append(roles, string(r))
-			}
-			rec.HumanApproved = true
-			rec.Approval = &dispatcher.ApprovalAttestation{
-				ApprovedBy: audits[0].Principal,
-				Roles:      roles,
-				AuthMethod: string(audits[0].AuthMethod),
-				AuditID:    fmt.Sprintf("%d", audits[0].ID),
-				Status:     "approved",
-			}
+	if s.Status == domain.StoryStatusApproved && !s.NeedsReapproval && len(audits) > 0 && audits[0].Decision == domain.DecisionApprove {
+		roles := make([]string, 0, len(audits[0].Roles))
+		for _, r := range audits[0].Roles {
+			roles = append(roles, string(r))
+		}
+		rec.HumanApproved = true
+		rec.Approval = &dispatcher.ApprovalAttestation{
+			ApprovedBy: audits[0].Principal,
+			Roles:      roles,
+			AuthMethod: string(audits[0].AuthMethod),
+			AuditID:    fmt.Sprintf("%d", audits[0].ID),
+			Status:     "approved",
 		}
 	}
 	return rec
+}
+
+// tenantAwareTokenMinter binds dispatcher story attempt tokens to the owning
+// story's verified TenantID so multi-tenant token mint/revoke stays fail-closed.
+type tenantAwareTokenMinter struct {
+	tokens          dispatcher.TokenMinter
+	ledger          *storeStoryLedgerAdapter
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+}
+
+func (m *tenantAwareTokenMinter) resolveTenantForJob(ctx context.Context, job string) string {
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		return string(p.TenantID.Normalized())
+	}
+	if m.ledger != nil && strings.TrimSpace(job) != "" {
+		if tid, ok := m.ledger.lookupStoryTenant(job); ok && !tid.IsEmpty() {
+			return string(tid)
+		}
+	}
+	if !m.multiTenant {
+		if !m.defaultTenantID.IsEmpty() {
+			return string(m.defaultTenantID)
+		}
+		return string(domain.DefaultTenantID)
+	}
+	return ""
+}
+
+func (m *tenantAwareTokenMinter) Mint(ctx context.Context, req tokens.MintRequest) (tokens.MintResponse, error) {
+	if strings.TrimSpace(req.TenantID) == "" {
+		req.TenantID = m.resolveTenantForJob(ctx, req.Job)
+	}
+	return m.tokens.Mint(ctx, req)
+}
+
+func (m *tenantAwareTokenMinter) Revoke(ctx context.Context, req tokens.RevokeRequest) (tokens.RevokeResponse, error) {
+	if strings.TrimSpace(req.TenantID) == "" {
+		req.TenantID = m.resolveTenantForJob(ctx, req.Job)
+	}
+	return m.tokens.Revoke(ctx, req)
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,15 +1549,38 @@ func parseRFC3339Epoch(raw string) *float64 {
 // ---------------------------------------------------------------------------
 
 type httpWorkstreamRelay struct {
-	store  *store.Store
-	client *http.Client
+	store           *store.Store
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+	client          *http.Client
 }
 
-func newHTTPWorkstreamRelay(st *store.Store) *httpWorkstreamRelay {
+func newHTTPWorkstreamRelay(st *store.Store, multiTenant bool, defaultTenantID domain.TenantID) *httpWorkstreamRelay {
 	return &httpWorkstreamRelay{
-		store:  st,
-		client: &http.Client{Timeout: 30 * time.Second},
+		store:           st,
+		multiTenant:     multiTenant,
+		defaultTenantID: defaultTenantID.Normalized(),
+		client:          &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+func (r *httpWorkstreamRelay) resolveTenantID(ctx context.Context) (domain.TenantID, bool) {
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		tid := p.TenantID.Normalized()
+		if tid.Validate() == nil {
+			return tid, true
+		}
+	}
+	if r != nil && !r.multiTenant {
+		tid := r.defaultTenantID.Normalized()
+		if tid.IsEmpty() {
+			tid = domain.DefaultTenantID
+		}
+		if tid.Validate() == nil {
+			return tid, true
+		}
+	}
+	return "", false
 }
 
 func (r *httpWorkstreamRelay) resolveBrokerURL(ctx context.Context, ws domain.Workstream) string {
@@ -1157,11 +1590,20 @@ func (r *httpWorkstreamRelay) resolveBrokerURL(ctx context.Context, ws domain.Wo
 		}
 	}
 	if r != nil && r.store != nil {
+		tenantID, ok := r.resolveTenantID(ctx)
+		if !ok {
+			return ""
+		}
 		for _, sid := range []string{mapString(ws.Metadata, "session_id"), ws.ID} {
 			if sid == "" {
 				continue
 			}
-			if sess, err := r.store.GetSession(ctx, sid); err == nil {
+			var sess domain.Session
+			if err := r.store.Read(ctx, tenantID, func(repos store.Repos) error {
+				var getErr error
+				sess, getErr = repos.Sessions.GetSession(ctx, sid)
+				return getErr
+			}); err == nil {
 				if u := strings.TrimSpace(sess.BrokerURL); u != "" {
 					return u
 				}

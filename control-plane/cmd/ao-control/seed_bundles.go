@@ -14,7 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
 )
 
@@ -140,6 +143,60 @@ func (s *onDemandBundleSeeder) Seed(ctx context.Context, key string, query url.V
 	return true, nil
 }
 
+func (s *onDemandBundleSeeder) lookupWorkstream(ctx context.Context, wsID string) (domain.Workstream, bool) {
+	if s.workStore == nil || strings.TrimSpace(wsID) == "" {
+		return domain.Workstream{}, false
+	}
+	readOne := func(tid domain.TenantID) (domain.Workstream, bool) {
+		var ws domain.Workstream
+		err := s.workStore.Read(ctx, tid, func(repos store.Repos) error {
+			var getErr error
+			ws, getErr = repos.Execution.GetWorkstream(ctx, wsID)
+			return getErr
+		})
+		if err != nil {
+			return domain.Workstream{}, false
+		}
+		return ws, true
+	}
+
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		return readOne(p.TenantID.Normalized())
+	}
+	if !s.cfg.MultiTenant {
+		tid := domain.TenantID(s.cfg.DefaultTenantID).Normalized()
+		if tid.IsEmpty() {
+			tid = domain.DefaultTenantID
+		}
+		return readOne(tid)
+	}
+
+	var tenants []domain.Tenant
+	if err := s.workStore.System(ctx, func(sys system.Repos) error {
+		var listErr error
+		tenants, listErr = sys.Tenants.ListTenants(ctx)
+		return listErr
+	}); err != nil {
+		return domain.Workstream{}, false
+	}
+	var matched domain.Workstream
+	matchCount := 0
+	for _, t := range tenants {
+		if t.Status != domain.TenantStatusActive {
+			continue
+		}
+		if ws, ok := readOne(t.ID); ok {
+			matched = ws
+			matchCount++
+			if matchCount > 1 {
+				// Fail closed on ambiguous workstream ID across tenants.
+				return domain.Workstream{}, false
+			}
+		}
+	}
+	return matched, matchCount == 1
+}
+
 func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, key string, query url.Values) (repo, baseBranch string, fromLedger, ok bool) {
 	parts := strings.Split(key, "/")
 	switch {
@@ -147,23 +204,21 @@ func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, key string, qu
 		wsID := parts[0]
 		qRepo := strings.TrimSpace(query.Get("repo"))
 		qBranch := strings.TrimSpace(query.Get("base_branch"))
-		if s.workStore != nil {
-			if ws, err := s.workStore.GetWorkstream(ctx, wsID); err == nil {
-				wsRepo := firstNonEmpty(
-					stringMetaVal(ws.Metadata, "repository"),
-					stringMetaVal(ws.Metadata, "repo"),
-				)
-				wsBranch := firstNonEmpty(
-					stringMetaVal(ws.Metadata, "base_branch"),
-					stringMetaVal(ws.Metadata, "branch"),
-				)
-				if wsRepo != "" {
-					repo = wsRepo
-					fromLedger = true
-				}
-				if wsBranch != "" {
-					baseBranch = wsBranch
-				}
+		if ws, found := s.lookupWorkstream(ctx, wsID); found {
+			wsRepo := firstNonEmpty(
+				stringMetaVal(ws.Metadata, "repository"),
+				stringMetaVal(ws.Metadata, "repo"),
+			)
+			wsBranch := firstNonEmpty(
+				stringMetaVal(ws.Metadata, "base_branch"),
+				stringMetaVal(ws.Metadata, "branch"),
+			)
+			if wsRepo != "" {
+				repo = wsRepo
+				fromLedger = true
+			}
+			if wsBranch != "" {
+				baseBranch = wsBranch
 			}
 		}
 		if repo == "" && qRepo != "" {
