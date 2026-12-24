@@ -1,15 +1,18 @@
 // Package store implements the dual-dialect CNPG PostgreSQL (pgx/v5) and pure-Go
-// SQLite (modernc.org/sqlite) persistence layer, embedded versioned SQL
-// migrations, and internal pkg/openspec PlanSync importer for ao-control.
+// SQLite (modernc.org/sqlite) Unit-of-Work persistence coordinator and embedded
+// versioned SQL migrations for ao-control.
+//
+// Callers never access *sql.DB directly. Global system tables (tenants,
+// tenant_memberships, control_tokens) enter through Store.System, and all
+// tenant-scoped reads and atomic multi-repository writes enter through
+// Store.Read or Store.WithTx with a verified non-empty domain.TenantID.
 package store
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,20 +21,27 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
 )
 
 //go:embed migrations/postgres/*.sql migrations/sqlite/*.sql
 var migrationsFS embed.FS
+
+// Compile-time check that *Store satisfies tenant.TenantTxRunner.
+var _ tenant.TenantTxRunner = (*Store)(nil)
 
 // Dialect identifies the active SQL backend.
 type Dialect string
@@ -40,6 +50,36 @@ const (
 	DialectPostgres Dialect = "postgres"
 	DialectSQLite   Dialect = "sqlite"
 )
+
+// Re-exported type aliases for convenience across callers of Store.System /
+// Store.Read / Store.WithTx.
+type (
+	SystemRepos              = system.Repos
+	ControlTokenRecord       = system.ControlTokenRecord
+	Repos                    = tenant.Repos
+	TenantTxRunner           = tenant.TenantTxRunner
+	PlanSyncConfig           = tenant.PlanSyncConfig
+	PlanSyncSummary          = tenant.PlanSyncSummary
+	PlanSyncer               = tenant.PlanSyncer
+	EpicFilter               = tenant.EpicFilter
+	StoryFilter              = tenant.StoryFilter
+	ApprovalAuditFilter      = tenant.ApprovalAuditFilter
+	HITLApprovalFilter       = tenant.HITLApprovalFilter
+	GateResolution           = tenant.GateResolution
+	DeliveryFilter           = tenant.DeliveryFilter
+	WorkstreamFilter         = tenant.WorkstreamFilter
+	AttentionFilter          = tenant.AttentionFilter
+	ReconcileResult          = tenant.ReconcileResult
+	GoalFilter               = tenant.GoalFilter
+	ForgeSyncUpdate          = tenant.ForgeSyncUpdate
+	InteractiveSessionFilter = tenant.InteractiveSessionFilter
+	InteractiveSessionUpdate = tenant.InteractiveSessionUpdate
+)
+
+// NewPlanSyncer constructs a tenant-scoped OpenSpec PlanSyncer backed by runner.
+func NewPlanSyncer(runner TenantTxRunner, cfg PlanSyncConfig) (*PlanSyncer, error) {
+	return tenant.NewPlanSyncer(runner, cfg)
+}
 
 // Config configures Store initialization.
 type Config struct {
@@ -75,7 +115,9 @@ type MigrationRecord struct {
 	AppliedAt time.Time
 }
 
-// Store is the thread-safe CNPG PostgreSQL / SQLite persistence store.
+type activeTxKey struct{}
+
+// Store is the thread-safe CNPG PostgreSQL / SQLite Unit-of-Work root store.
 type Store struct {
 	dialect Dialect
 	target  string
@@ -84,6 +126,14 @@ type Store struct {
 
 	mu     sync.RWMutex
 	closed bool
+
+	localLocksMu sync.Mutex
+	localLocks   map[int64]struct{}
+
+	// Re-entrancy guard for single-connection SQLite transactions (and
+	// context-propagated re-entrancy across all dialects).
+	sqliteTxActive atomic.Bool
+	sqliteTxOwner  atomic.Int64
 }
 
 var reMigrationFile = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
@@ -228,10 +278,11 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 
 	s := &Store{
-		dialect: dialect,
-		target:  target,
-		db:      db,
-		nowFn:   nowFn,
+		dialect:    dialect,
+		target:     target,
+		db:         db,
+		nowFn:      nowFn,
+		localLocks: make(map[int64]struct{}),
 	}
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
@@ -314,10 +365,237 @@ func (s *Store) Dialect() Dialect {
 	return s.dialect
 }
 
-// DB returns the underlying *sql.DB handle (intended for health checks and
-// low-level diagnostics).
-func (s *Store) DB() *sql.DB {
-	return s.db
+// Ping verifies database connectivity for health probes without exposing *sql.DB.
+func (s *Store) Ping(ctx context.Context) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	return s.db.PingContext(ctx)
+}
+
+// TryAdvisoryLock attempts to acquire a non-blocking session-scoped advisory
+// lock keyed by key. On PostgreSQL this holds a dedicated connection with
+// pg_try_advisory_lock (discarding the connection via driver.ErrBadConn if
+// unlock fails so PostgreSQL releases the lock on close). On SQLite this uses
+// an in-process mutex map.
+func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (release func(), acquired bool, err error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, false, err
+	}
+	if s.dialect != DialectPostgres {
+		s.localLocksMu.Lock()
+		if _, held := s.localLocks[key]; held {
+			s.localLocksMu.Unlock()
+			return nil, false, nil
+		}
+		s.localLocks[key] = struct{}{}
+		s.localLocksMu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				s.localLocksMu.Lock()
+				delete(s.localLocks, key)
+				s.localLocksMu.Unlock()
+			})
+		}, true, nil
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire advisory lock conn: %w", err)
+	}
+	var ok bool
+	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&ok); err != nil {
+		_ = conn.Close()
+		return nil, false, fmt.Errorf("pg_try_advisory_lock(%d): %w", key, err)
+	}
+	if !ok {
+		_ = conn.Close()
+		return nil, false, nil
+	}
+
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var unlocked bool
+			if uErr := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", key).Scan(&unlocked); uErr != nil || !unlocked {
+				_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+			}
+			_ = conn.Close()
+		})
+	}
+	return release, true, nil
+}
+
+// System executes fn inside a transaction against global system registry tables
+// (`tenants`, `tenant_memberships`, `control_tokens`). Fails fast on nested/
+// re-entrant calls to prevent SQLite single-connection deadlocks and rolls back
+// (re-panicking on panic) on any failure.
+func (s *Store) System(ctx context.Context, fn func(system.Repos) error) (retErr error) {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return domain.NewError(domain.ErrCodeValidation, "store system callback is nil")
+	}
+	if isActiveTx(ctx) || s.isSameGoroutineSQLiteTx() {
+		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin system tx: %w", err)
+	}
+	releaseOwner := s.acquireSQLiteTxOwner()
+	committed := false
+	defer func() {
+		if r := recover(); r != nil {
+			_ = tx.Rollback()
+			releaseOwner()
+			panic(r)
+		}
+		if !committed {
+			_ = tx.Rollback()
+		}
+		releaseOwner()
+	}()
+
+	repos := system.NewRepos(tx, system.Dialect(s.dialect), s.nowFn)
+	if err := fn(repos); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit system tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// Read executes fn inside a tenant-scoped read transaction. On PostgreSQL this
+// always opens a read-only transaction and sets transaction-local `app.tenant_id`
+// via `set_config('app.tenant_id', $1, true)` so FORCE ROW LEVEL SECURITY is
+// pool-safe and cannot leak across connections. Empty/invalid tenantID fails
+// closed without opening a database transaction.
+func (s *Store) Read(ctx context.Context, tenantID domain.TenantID, fn func(tenant.Repos) error) error {
+	return s.runTenantTx(ctx, tenantID, true, fn)
+}
+
+// WithTx executes fn inside a tenant-scoped read-write Unit-of-Work transaction.
+// All repositories on tenant.Repos share the same *sql.Tx and commit atomically
+// on nil return, or roll back completely on error or panic (re-panicking).
+// Empty/invalid tenantID fails closed without opening a database transaction.
+func (s *Store) WithTx(ctx context.Context, tenantID domain.TenantID, fn func(tenant.Repos) error) error {
+	return s.runTenantTx(ctx, tenantID, false, fn)
+}
+
+func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readOnly bool, fn func(tenant.Repos) error) (retErr error) {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return domain.NewError(domain.ErrCodeValidation, "store transaction callback is nil")
+	}
+	cleanTenant := tenantID.Normalized()
+	if err := cleanTenant.Validate(); err != nil {
+		return err
+	}
+	if isActiveTx(ctx) || s.isSameGoroutineSQLiteTx() {
+		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
+	}
+
+	var opts *sql.TxOptions
+	if readOnly && s.dialect == DialectPostgres {
+		opts = &sql.TxOptions{ReadOnly: true}
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return fmt.Errorf("begin tenant tx: %w", err)
+	}
+	releaseOwner := s.acquireSQLiteTxOwner()
+	committed := false
+	defer func() {
+		if r := recover(); r != nil {
+			_ = tx.Rollback()
+			releaseOwner()
+			panic(r)
+		}
+		if !committed {
+			_ = tx.Rollback()
+		}
+		releaseOwner()
+	}()
+
+	if s.dialect == DialectPostgres {
+		if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", string(cleanTenant)); err != nil {
+			return fmt.Errorf("bind postgres app.tenant_id: %w", err)
+		}
+	}
+
+	repos := tenant.NewRepos(tx, cleanTenant, tenant.Dialect(s.dialect), s.nowFn)
+	if err := fn(repos); err != nil {
+		return err
+	}
+	if readOnly {
+		// Read transactions always roll back cleanly on exit so no writes persist.
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tenant tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func (s *Store) isSameGoroutineSQLiteTx() bool {
+	if s.dialect != DialectSQLite || !s.sqliteTxActive.Load() {
+		return false
+	}
+	owner := s.sqliteTxOwner.Load()
+	return owner != 0 && owner == currentGoroutineID()
+}
+
+func (s *Store) acquireSQLiteTxOwner() func() {
+	if s.dialect != DialectSQLite {
+		return func() {}
+	}
+	s.sqliteTxOwner.Store(currentGoroutineID())
+	s.sqliteTxActive.Store(true)
+	return func() {
+		s.sqliteTxActive.Store(false)
+		s.sqliteTxOwner.Store(0)
+	}
+}
+
+func currentGoroutineID() int64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	// Header format: "goroutine <id> [...]"
+	line := string(buf[:n])
+	rest, ok := strings.CutPrefix(line, "goroutine ")
+	if !ok {
+		return 0
+	}
+	idStr, _, _ := strings.Cut(rest, " ")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+// WithActiveTxContext returns a derived context tagged as executing inside an
+// active store transaction so nested calls fail fast across all dialects.
+func WithActiveTxContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, activeTxKey{}, true)
+}
+
+func isActiveTx(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(activeTxKey{}).(bool)
+	return v
 }
 
 // Close closes the underlying database connection pool.
@@ -605,8 +883,6 @@ func triggerStatementPrefix(prefix string) bool {
 	return strings.Contains(upper, "CREATE TRIGGER")
 }
 
-// rebind converts SQLite-style '?' positional placeholders outside single-quoted
-// literals into PostgreSQL '$1, $2, ...' placeholders when using Postgres.
 func (s *Store) rebind(query string) string {
 	if s.dialect != DialectPostgres {
 		return query
@@ -645,24 +921,11 @@ func (s *Store) rebind(query string) string {
 	return out.String()
 }
 
-type queryable interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 func timeToEpoch(t time.Time) float64 {
 	if t.IsZero() {
 		return 0
 	}
 	return float64(t.UTC().UnixNano()) / 1e9
-}
-
-func nullableTimeToEpoch(t *time.Time) any {
-	if t == nil || t.IsZero() {
-		return nil
-	}
-	return timeToEpoch(*t)
 }
 
 func epochToTime(epoch float64) time.Time {
@@ -671,98 +934,4 @@ func epochToTime(epoch float64) time.Time {
 	}
 	sec, frac := math.Modf(epoch)
 	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
-}
-
-func nullFloatToTimePtr(nf sql.NullFloat64) *time.Time {
-	if !nf.Valid {
-		return nil
-	}
-	t := epochToTime(nf.Float64)
-	return &t
-}
-
-func marshalJSONObj(m map[string]any) string {
-	if len(m) == 0 {
-		return "{}"
-	}
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return "{}"
-	}
-	return string(raw)
-}
-
-func marshalJSONSlice[T any](items []T) string {
-	if len(items) == 0 {
-		return "[]"
-	}
-	raw, err := json.Marshal(items)
-	if err != nil {
-		return "[]"
-	}
-	return string(raw)
-}
-
-func unmarshalJSONObj(raw string) map[string]any {
-	out := map[string]any{}
-	if strings.TrimSpace(raw) == "" {
-		return out
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return map[string]any{}
-	}
-	return out
-}
-
-func unmarshalJSONStringSlice(raw string) []string {
-	var out []string
-	if strings.TrimSpace(raw) == "" {
-		return []string{}
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []string{}
-	}
-	return out
-}
-
-func unmarshalJSONRoleSlice(raw string) []domain.Role {
-	strs := unmarshalJSONStringSlice(raw)
-	if len(strs) == 0 {
-		return []domain.Role{}
-	}
-	roles := make([]domain.Role, 0, len(strs))
-	for _, s := range strs {
-		roles = append(roles, domain.Role(s))
-	}
-	return domain.NormalizeRoles(roles)
-}
-
-func unmarshalJSONMapSlice(raw string) []map[string]any {
-	var out []map[string]any
-	if strings.TrimSpace(raw) == "" {
-		return []map[string]any{}
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []map[string]any{}
-	}
-	return out
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-func randomHex(nBytes int) string {
-	buf := make([]byte, nBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 16)
-	}
-	return hex.EncodeToString(buf)
-}
-
-func collapseWhitespace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }
