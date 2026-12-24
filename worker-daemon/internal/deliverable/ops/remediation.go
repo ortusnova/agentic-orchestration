@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -39,25 +38,14 @@ var (
 	// ErrAntiThrashTripped indicates the per-fingerprint attempt budget in the
 	// anti-thrash window has been exhausted.
 	ErrAntiThrashTripped = errors.New("ops: anti-thrash attempt cap reached for incident fingerprint")
-	// ErrFaultNotStale indicates a Sortie platform fault has not remained open
-	// longer than the 5-minute threshold.
-	ErrFaultNotStale = errors.New("ops: sortie platform fault is within 5m grace threshold")
-	// ErrHealthProbeFailed indicates platform health probes did not confirm
-	// recovery before clearing a transient Sortie fault.
-	ErrHealthProbeFailed = errors.New("ops: recovery health probe failed")
 )
 
 // BoundedRemediationPolicy governs opt-in bounded low-risk autonomous
-// remediation (clearing recovered transient Sortie faults and staging,
-// verifying, and optionally merging non-security operational fixes strictly
-// outside workclasses.json protected_paths).
+// remediation (staging, verifying, and optionally merging non-security
+// operational fixes strictly outside workclasses.json protected_paths).
 type BoundedRemediationPolicy struct {
 	// Enabled is strictly opt-in and defaults to false.
 	Enabled bool `json:"enabled"`
-	// AllowSortieFaultClear enables health-verified clearing of transient Sortie
-	// platform faults open > 5m via POST /api/v1/platform-faults/{id}/action-done
-	// when Enabled is true. Nil defaults to true (gated by Enabled).
-	AllowSortieFaultClear *bool `json:"allow_sortie_fault_clear,omitempty"`
 	// AllowBoundedPRMerge enables auto-merging bounded non-security operational
 	// PRs strictly outside protected_paths after mandatory dev/ENV=vm
 	// verification passes when Enabled is true. Defaults to false.
@@ -71,9 +59,6 @@ type BoundedRemediationPolicy struct {
 	// MaxAttemptsPerWindow bounds total autonomous remediation attempts per
 	// incident_fingerprint within AntiThrashWindow. Default: 2.
 	MaxAttemptsPerWindow int `json:"max_attempts_per_window,omitempty"`
-	// SortieFaultMinAge is the minimum duration a transient Sortie fault must
-	// remain open before autonomous clear. Default: 5m.
-	SortieFaultMinAge time.Duration `json:"sortie_fault_min_age,omitempty"`
 	// ProtectedPaths carries workclasses.json protected_paths globs enforced in
 	// addition to DefaultProtectedPaths and MandatorySecurityBoundaryPaths.
 	ProtectedPaths []string `json:"protected_paths,omitempty"`
@@ -91,27 +76,8 @@ func (p BoundedRemediationPolicy) Normalize() BoundedRemediationPolicy {
 	if out.MaxAttemptsPerWindow <= 0 {
 		out.MaxAttemptsPerWindow = DefaultRemediationMaxAttempts
 	}
-	if out.SortieFaultMinAge <= 0 {
-		out.SortieFaultMinAge = SortieFaultStaleThreshold
-	}
-	if out.AllowSortieFaultClear == nil {
-		t := true
-		out.AllowSortieFaultClear = &t
-	}
 	out.ProtectedPaths = slices.Clone(out.ProtectedPaths)
 	return out
-}
-
-// CanClearSortieFault reports whether autonomous transient Sortie fault
-// clearing is opted in.
-func (p BoundedRemediationPolicy) CanClearSortieFault() bool {
-	if !p.Enabled {
-		return false
-	}
-	if p.AllowSortieFaultClear == nil {
-		return true
-	}
-	return *p.AllowSortieFaultClear
 }
 
 // CanAutoMergeBoundedFix reports whether bounded non-security PR auto-merge is
@@ -227,156 +193,6 @@ func (t *MemoryCooldownTracker) pruneLocked(fp string, now time.Time, window tim
 }
 
 // -----------------------------------------------------------------------------
-// Sortie platform fault & health probe contracts
-// -----------------------------------------------------------------------------
-
-// SortieFault describes a live platform fault record returned by Sortie.
-type SortieFault struct {
-	ID           string    `json:"id"`
-	Kind         string    `json:"kind,omitempty"`
-	Message      string    `json:"message,omitempty"`
-	PersonAction string    `json:"person_action,omitempty"`
-	Open         bool      `json:"open"`
-	OpenedAt     time.Time `json:"opened_at"`
-	Holds        []string  `json:"holds,omitempty"`
-}
-
-// SortieActionDoneResult records the outcome of POST /api/v1/platform-faults/{id}/action-done.
-type SortieActionDoneResult struct {
-	FaultID string `json:"fault_id"`
-	Cleared bool   `json:"cleared"`
-	Status  string `json:"status,omitempty"`
-	Message string `json:"message,omitempty"`
-}
-
-// SortieClient queries and clears recovered transient Sortie platform faults.
-type SortieClient interface {
-	GetPlatformFault(ctx context.Context, faultID string) (SortieFault, error)
-	ClearPlatformFault(ctx context.Context, faultID, note string) (SortieActionDoneResult, error)
-}
-
-// HTTPSortieClient implements SortieClient over Sortie's HTTP control API.
-type HTTPSortieClient struct {
-	BaseURL   string
-	TokenFile string
-	HTTP      *http.Client
-	Timeout   time.Duration
-}
-
-// GetPlatformFault fetches GET <BaseURL>/api/v1/platform-faults/{id}.
-func (c *HTTPSortieClient) GetPlatformFault(ctx context.Context, faultID string) (SortieFault, error) {
-	if c == nil || strings.TrimSpace(c.BaseURL) == "" {
-		return SortieFault{}, errors.New("ops: sortie client base_url is not configured")
-	}
-	id := strings.TrimSpace(faultID)
-	if id == "" {
-		return SortieFault{}, errors.New("ops: sortie fault_id is required")
-	}
-	endpoint := strings.TrimRight(c.BaseURL, "/") + "/api/v1/platform-faults/" + url.PathEscape(id)
-	var out SortieFault
-	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &out); err != nil {
-		return SortieFault{}, err
-	}
-	if out.ID == "" {
-		out.ID = id
-	}
-	return out, nil
-}
-
-// ClearPlatformFault invokes POST <BaseURL>/api/v1/platform-faults/{id}/action-done.
-func (c *HTTPSortieClient) ClearPlatformFault(ctx context.Context, faultID, note string) (SortieActionDoneResult, error) {
-	if c == nil || strings.TrimSpace(c.BaseURL) == "" {
-		return SortieActionDoneResult{}, errors.New("ops: sortie client base_url is not configured")
-	}
-	id := strings.TrimSpace(faultID)
-	if id == "" {
-		return SortieActionDoneResult{}, errors.New("ops: sortie fault_id is required")
-	}
-	endpoint := strings.TrimRight(c.BaseURL, "/") + "/api/v1/platform-faults/" + url.PathEscape(id) + "/action-done"
-	payload := map[string]string{}
-	if strings.TrimSpace(note) != "" {
-		payload["note"] = strings.TrimSpace(note)
-	}
-	var out SortieActionDoneResult
-	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, &out); err != nil {
-		return SortieActionDoneResult{}, err
-	}
-	if out.FaultID == "" {
-		out.FaultID = id
-	}
-	if !out.Cleared && (out.Status == "" || strings.EqualFold(out.Status, "cleared") || strings.EqualFold(out.Status, "ok")) {
-		out.Cleared = true
-	}
-	return out, nil
-}
-
-func (c *HTTPSortieClient) doJSON(ctx context.Context, method, endpoint string, body any, out any) error {
-	timeout := c.Timeout
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return fmt.Errorf("ops: encode sortie request: %w", err)
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(reqCtx, method, endpoint, reader)
-	if err != nil {
-		return fmt.Errorf("ops: build sortie request: %w", err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if strings.TrimSpace(c.TokenFile) != "" {
-		tok, err := readBearerTokenFile(c.TokenFile)
-		if err != nil {
-			return fmt.Errorf("ops: read sortie token_file: %w", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return fmt.Errorf("ops: sortie %s %s: %w", method, endpoint, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("ops: read sortie response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("ops: sortie %s %s: HTTP %d: %s", method, endpoint, resp.StatusCode, strings.TrimSpace(string(respBody)))
-	}
-	if out != nil && len(bytes.TrimSpace(respBody)) > 0 {
-		if err := json.Unmarshal(respBody, out); err != nil {
-			return fmt.Errorf("ops: decode sortie response: %w", err)
-		}
-	}
-	return nil
-}
-
-// HealthProbeResult records live recovery verification prior to autonomous fault clear.
-type HealthProbeResult struct {
-	Healthy bool              `json:"healthy"`
-	Checks  map[string]string `json:"checks,omitempty"`
-	Summary string            `json:"summary"`
-}
-
-// HealthProber verifies live platform health before clearing a transient Sortie fault.
-type HealthProber interface {
-	CheckHealth(ctx context.Context, service, namespace string) (HealthProbeResult, error)
-}
-
-// -----------------------------------------------------------------------------
 // Optional bounded merge SCM contract (strictly gated by RemediationEngine)
 // -----------------------------------------------------------------------------
 
@@ -416,7 +232,6 @@ const (
 	OutcomeRemediated         AfterActionOutcome = "remediated"
 	OutcomePROpened           AfterActionOutcome = "pr_opened"
 	OutcomePRMerged           AfterActionOutcome = "pr_merged"
-	OutcomeFaultCleared       AfterActionOutcome = "fault_cleared"
 	OutcomeBlockedHumanWait   AfterActionOutcome = "blocked_human_wait"
 	OutcomeCooldownSuppressed AfterActionOutcome = "cooldown_suppressed"
 	OutcomeDryRun             AfterActionOutcome = "dry_run"
@@ -424,8 +239,8 @@ const (
 )
 
 // AfterActionReport is the structured JSON+Markdown report emitted to ao inbox
-// and configured intake connectors after triage, remediation, fault clearing,
-// or fail-closed security-boundary blocking.
+// and configured intake connectors after triage, remediation, or fail-closed
+// security-boundary blocking.
 type AfterActionReport struct {
 	ReportID            string                `json:"report_id"`
 	WorkstreamID        string                `json:"workstream_id"`
@@ -443,13 +258,10 @@ type AfterActionReport struct {
 	TargetPaths         []string              `json:"target_paths,omitempty"`
 	BlockedPaths        []string              `json:"blocked_paths,omitempty"`
 	Verification        *VerificationResult   `json:"verification,omitempty"`
-	HealthProbe         *HealthProbeResult    `json:"health_probe,omitempty"`
 	PRNumber            int                   `json:"pr_number,omitempty"`
 	PRURL               string                `json:"pr_url,omitempty"`
 	Merged              bool                  `json:"merged,omitempty"`
 	MergeCommit         string                `json:"merge_commit,omitempty"`
-	FaultID             string                `json:"fault_id,omitempty"`
-	FaultCleared        bool                  `json:"fault_cleared,omitempty"`
 	ACPSession          ACPSessionHandle      `json:"acp_session,omitempty"`
 	ActionsTaken        []string              `json:"actions_taken,omitempty"`
 	PolicyDecisions     []string              `json:"policy_decisions,omitempty"`
@@ -486,9 +298,6 @@ func (r AfterActionReport) RenderMarkdown() string {
 	if r.PRURL != "" {
 		fmt.Fprintf(&sb, "| `pull_request` | #%d (%s) merged=`%t` |\n", r.PRNumber, r.PRURL, r.Merged)
 	}
-	if r.FaultID != "" {
-		fmt.Fprintf(&sb, "| `sortie_fault` | `%s` cleared=`%t` |\n", r.FaultID, r.FaultCleared)
-	}
 	if r.ACPSession.AttachURI != "" {
 		fmt.Fprintf(&sb, "| `acp_session` | `%s` |\n", r.ACPSession.AttachURI)
 	}
@@ -509,14 +318,6 @@ func (r AfterActionReport) RenderMarkdown() string {
 		fmt.Fprintf(&sb, "- **Environment:** `%s` (`ENV=%s`)\n", r.Verification.Environment, r.Verification.EnvMode)
 		if r.Verification.Summary != "" {
 			fmt.Fprintf(&sb, "- **Summary:** %s\n", r.Verification.Summary)
-		}
-		sb.WriteString("\n")
-	}
-	if r.HealthProbe != nil {
-		sb.WriteString("## Recovery Health Probe\n\n")
-		fmt.Fprintf(&sb, "- **Healthy:** `%t`\n", r.HealthProbe.Healthy)
-		if r.HealthProbe.Summary != "" {
-			fmt.Fprintf(&sb, "- **Summary:** %s\n", r.HealthProbe.Summary)
 		}
 		sb.WriteString("\n")
 	}
@@ -734,21 +535,6 @@ func (m *MultiAfterActionSink) EmitAfterAction(ctx context.Context, doc AfterAct
 // Bounded Low-Risk Autonomous Remediation Engine
 // -----------------------------------------------------------------------------
 
-// SortieFaultClearRequest requests bounded autonomous clearing of a recovered
-// transient Sortie platform fault open > 5m.
-type SortieFaultClearRequest struct {
-	Workstream          deliverable.WorkstreamContext
-	IncidentFingerprint string
-	FaultID             string
-	Service             string
-	Namespace           string
-	PersonAction        string
-	OpenDuration        time.Duration
-	OpenedAt            time.Time
-	Brief               *IncidentBrief
-	DryRun              bool
-}
-
 // BoundedFixRequest requests bounded staging, dev/ENV=vm verification, and
 // optional low-risk auto-merge of a non-security operational fix strictly
 // outside workclasses.json protected_paths.
@@ -770,12 +556,10 @@ type BoundedFixRequest struct {
 type RemediationOutcome struct {
 	Executed     bool                 `json:"executed"`
 	DryRun       bool                 `json:"dry_run,omitempty"`
-	FaultCleared bool                 `json:"fault_cleared,omitempty"`
 	PR           *PullRequest         `json:"pr,omitempty"`
 	Merged       bool                 `json:"merged,omitempty"`
 	MergeCommit  string               `json:"merge_commit,omitempty"`
 	Verification *VerificationResult  `json:"verification,omitempty"`
-	HealthProbe  *HealthProbeResult   `json:"health_probe,omitempty"`
 	AfterAction  *AfterActionDocument `json:"after_action,omitempty"`
 	Receipt      AfterActionReceipt   `json:"receipt,omitempty"`
 }
@@ -788,8 +572,6 @@ type RemediationEngine struct {
 	Policy      BoundedRemediationPolicy
 	PolicyEval  PolicyEvaluator
 	Cooldown    CooldownTracker
-	Sortie      SortieClient
-	Health      HealthProber
 	Verifier    DevVerifier
 	SCM         SCMClient
 	MergeSCM    BoundedMergeSCM
@@ -879,188 +661,6 @@ func (e *RemediationEngine) ValidatePaths(ctx context.Context, paths []string) (
 		}
 	}
 	return res, nil
-}
-
-// ClearTransientSortieFault verifies that bounded remediation is opted in,
-// confirms the fault has no person_action and has been open > 5m, enforces
-// per-fingerprint anti-thrash cooldown, verifies live recovery via HealthProber,
-// calls Sortie POST /api/v1/platform-faults/{id}/action-done, and emits a
-// structured JSON+Markdown after-action report.
-func (e *RemediationEngine) ClearTransientSortieFault(ctx context.Context, req SortieFaultClearRequest) (RemediationOutcome, error) {
-	now := e.now()
-	pol := e.policy()
-	fp := strings.TrimSpace(req.IncidentFingerprint)
-	if fp == "" {
-		fp = "sortie-fault-" + safeName(req.FaultID)
-	}
-
-	report := AfterActionReport{
-		ReportID:            fmt.Sprintf("aar-%s-%s", safeName(fp), safeName(firstNonEmpty(req.Workstream.RunID, now.Format("20060102T150405Z")))),
-		WorkstreamID:        req.Workstream.WorkstreamID,
-		RunID:               req.Workstream.RunID,
-		DeployEnv:           req.Workstream.DeployEnv,
-		IncidentFingerprint: fp,
-		PlaybookID:          PlaybookSortieTransientFault,
-		PlaybookName:        "Sortie Stale Transient Platform Fault Clear",
-		FailureMode:         "Sortie transient platform fault open > 5m without person_action",
-		ActionKind:          ActionSortieFaultClear,
-		FaultID:             req.FaultID,
-		DryRun:              req.DryRun,
-		CreatedAt:           now,
-	}
-	if req.Brief != nil {
-		report.RootCause = req.Brief.RootCause
-		report.Confidence = req.Brief.Confidence
-		report.ACPSession = req.Brief.ACPSession
-	}
-
-	// 1. Strict opt-in policy flag (enabled: false default).
-	if !pol.CanClearSortieFault() {
-		report.Outcome = OutcomeBlockedHumanWait
-		report.Summary = "Autonomous Sortie transient fault clearing is disabled (enabled: false); escalating fail-closed to human operator."
-		report.PolicyDecisions = append(report.PolicyDecisions, "bounded_remediation.enabled=false -> ErrHumanWait")
-		doc, rec, _ := e.EmitReport(ctx, report)
-		return RemediationOutcome{AfterAction: &doc, Receipt: rec}, ErrRemediationDisabled
-	}
-
-	// 2. Confirm fault metadata and enforce no person_action + open > 5m.
-	faultID := strings.TrimSpace(req.FaultID)
-	if faultID == "" {
-		return RemediationOutcome{}, errors.New("ops: sortie fault_id is required")
-	}
-	personAction := normalizePersonAction(req.PersonAction)
-	openDur := req.OpenDuration
-	if openDur == 0 && !req.OpenedAt.IsZero() && now.After(req.OpenedAt) {
-		openDur = now.Sub(req.OpenedAt)
-	}
-
-	if !req.DryRun && e.Sortie != nil {
-		live, err := e.Sortie.GetPlatformFault(ctx, faultID)
-		if err != nil {
-			report.Outcome = OutcomeFailed
-			report.Summary = fmt.Sprintf("Failed to inspect live Sortie platform fault %q: %v", faultID, err)
-			doc, rec, _ := e.EmitReport(ctx, report)
-			return RemediationOutcome{AfterAction: &doc, Receipt: rec}, err
-		}
-		if pa := normalizePersonAction(live.PersonAction); pa != "" {
-			personAction = pa
-		}
-		if !live.OpenedAt.IsZero() && now.After(live.OpenedAt) {
-			openDur = now.Sub(live.OpenedAt)
-		}
-		if !live.Open {
-			report.Outcome = OutcomeRemediated
-			report.FaultCleared = true
-			report.Summary = fmt.Sprintf("Sortie platform fault %q is already cleared.", faultID)
-			report.ActionsTaken = append(report.ActionsTaken, fmt.Sprintf("Verified Sortie platform fault %q already closed", faultID))
-			doc, rec, err := e.EmitReport(ctx, report)
-			return RemediationOutcome{Executed: false, FaultCleared: true, AfterAction: &doc, Receipt: rec}, err
-		}
-	}
-
-	if personAction != "" {
-		report.Outcome = OutcomeBlockedHumanWait
-		report.Summary = fmt.Sprintf("Sortie platform fault %q carries person_action (%s); refusing autonomous clear fail-closed.", faultID, personAction)
-		report.PolicyDecisions = append(report.PolicyDecisions, fmt.Sprintf("person_action=%q -> ErrHumanWait", personAction))
-		doc, rec, _ := e.EmitReport(ctx, report)
-		return RemediationOutcome{AfterAction: &doc, Receipt: rec}, fmt.Errorf("%w: sortie fault %q requires person_action %q", deliverable.ErrHumanWait, faultID, personAction)
-	}
-
-	if openDur <= pol.SortieFaultMinAge {
-		report.Outcome = OutcomeFailed
-		report.Summary = fmt.Sprintf("Sortie fault %q has only been open %s (<= %s threshold); refusing premature clear.", faultID, openDur.Round(time.Second), pol.SortieFaultMinAge)
-		return RemediationOutcome{}, fmt.Errorf("%w: fault %q open %s <= %s", ErrFaultNotStale, faultID, openDur.Round(time.Second), pol.SortieFaultMinAge)
-	}
-
-	// 3. Dry-run returns plan and after-action report without calling action-done.
-	if req.DryRun {
-		if e.Cooldown != nil {
-			if err := e.Cooldown.Check(fp, now, pol); err != nil {
-				report.Outcome = OutcomeCooldownSuppressed
-				report.Summary = fmt.Sprintf("Dry-run suppressed by anti-thrash cooldown: %v", err)
-				report.PolicyDecisions = append(report.PolicyDecisions, err.Error())
-				doc, rec, _ := e.EmitReport(ctx, report)
-				return RemediationOutcome{DryRun: true, AfterAction: &doc, Receipt: rec}, err
-			}
-		}
-		report.Outcome = OutcomeDryRun
-		report.Summary = fmt.Sprintf("dry_run: would verify health and POST /api/v1/platform-faults/%s/action-done for stale transient fault (open %s)", faultID, openDur.Round(time.Second))
-		report.ActionsTaken = append(report.ActionsTaken, "dry_run: skipped health-verified Sortie action-done POST")
-		report.PolicyDecisions = append(report.PolicyDecisions, "bounded_remediation.enabled=true; dry_run=true")
-		doc, rec, err := e.EmitReport(ctx, report)
-		return RemediationOutcome{Executed: false, DryRun: true, AfterAction: &doc, Receipt: rec}, err
-	}
-
-	// 4. Mandatory recovery health probe BEFORE mutating Sortie state.
-	if e.Health == nil {
-		return RemediationOutcome{}, fmt.Errorf("%w: health prober is not configured (fail-closed)", ErrHealthProbeFailed)
-	}
-	probeRes, err := e.Health.CheckHealth(ctx, firstNonEmpty(req.Service, "sortie"), req.Namespace)
-	if err != nil {
-		report.Outcome = OutcomeFailed
-		report.Summary = fmt.Sprintf("Health probe error while verifying recovery for Sortie fault %q: %v", faultID, err)
-		doc, rec, _ := e.EmitReport(ctx, report)
-		return RemediationOutcome{AfterAction: &doc, Receipt: rec}, fmt.Errorf("%w: %v", ErrHealthProbeFailed, err)
-	}
-	report.HealthProbe = &probeRes
-	if !probeRes.Healthy {
-		report.Outcome = OutcomeFailed
-		report.Summary = fmt.Sprintf("Health probes reported unhealthy (%s); refusing to clear Sortie fault %q.", probeRes.Summary, faultID)
-		report.PolicyDecisions = append(report.PolicyDecisions, "health_probe.healthy=false -> refused clear")
-		doc, rec, _ := e.EmitReport(ctx, report)
-		return RemediationOutcome{HealthProbe: &probeRes, AfterAction: &doc, Receipt: rec}, fmt.Errorf("%w: %s", ErrHealthProbeFailed, probeRes.Summary)
-	}
-
-	// 5. Atomic per-fingerprint cooldown & anti-thrash reservation.
-	if e.Cooldown != nil {
-		if err := e.Cooldown.CheckAndRecord(fp, now, pol); err != nil {
-			report.Outcome = OutcomeCooldownSuppressed
-			report.Summary = fmt.Sprintf("Suppressed Sortie fault %q clear due to anti-thrash cooldown: %v", faultID, err)
-			report.PolicyDecisions = append(report.PolicyDecisions, err.Error())
-			doc, rec, _ := e.EmitReport(ctx, report)
-			return RemediationOutcome{HealthProbe: &probeRes, AfterAction: &doc, Receipt: rec}, err
-		}
-	}
-
-	if e.Sortie == nil {
-		return RemediationOutcome{}, errors.New("ops: sortie client is not configured")
-	}
-
-	// 6. Invoke POST /api/v1/platform-faults/{id}/action-done.
-	note := fmt.Sprintf("bounded-ops-remediation: verified health recovery (%s) after %s open duration (fingerprint=%s)", firstNonEmpty(probeRes.Summary, "healthy"), openDur.Round(time.Second), fp)
-	clearRes, err := e.Sortie.ClearPlatformFault(ctx, faultID, note)
-	if err != nil {
-		report.Outcome = OutcomeFailed
-		report.Summary = fmt.Sprintf("Failed to clear Sortie platform fault %q via action-done: %v", faultID, err)
-		doc, rec, _ := e.EmitReport(ctx, report)
-		return RemediationOutcome{HealthProbe: &probeRes, AfterAction: &doc, Receipt: rec}, err
-	}
-
-	report.Outcome = OutcomeFaultCleared
-	report.FaultCleared = clearRes.Cleared
-	if report.RootCause == "" {
-		report.RootCause = fmt.Sprintf("Transient Sortie platform fault %q remained open %s (> 5m) after platform recovery", faultID, openDur.Round(time.Second))
-	}
-	report.Summary = fmt.Sprintf("Verified recovery health and cleared stale transient Sortie platform fault %q via POST /api/v1/platform-faults/%s/action-done.", faultID, faultID)
-	report.ActionsTaken = []string{
-		fmt.Sprintf("Verified Sortie fault %q open %s (> %s) with no person_action", faultID, openDur.Round(time.Second), pol.SortieFaultMinAge),
-		fmt.Sprintf("Confirmed recovery via health probe: %s", firstNonEmpty(probeRes.Summary, "healthy")),
-		fmt.Sprintf("Invoked POST /api/v1/platform-faults/%s/action-done (cleared=%t)", faultID, clearRes.Cleared),
-	}
-	report.PolicyDecisions = []string{
-		"bounded_remediation.enabled=true",
-		"person_action=none",
-		fmt.Sprintf("cooldown=%s anti_thrash_window=%s max_attempts=%d passed", pol.Cooldown, pol.AntiThrashWindow, pol.MaxAttemptsPerWindow),
-	}
-
-	doc, rec, emitErr := e.EmitReport(ctx, report)
-	return RemediationOutcome{
-		Executed:     true,
-		FaultCleared: clearRes.Cleared,
-		HealthProbe:  &probeRes,
-		AfterAction:  &doc,
-		Receipt:      rec,
-	}, emitErr
 }
 
 // ExecuteBoundedFix enforces fail-closed security-boundary blocking, opt-in

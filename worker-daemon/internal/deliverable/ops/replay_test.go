@@ -20,20 +20,6 @@ import (
 
 // ---- Test doubles for replay & bounded remediation -------------------------
 
-type mockHealthProber struct {
-	mu    sync.Mutex
-	res   HealthProbeResult
-	err   error
-	calls int
-}
-
-func (m *mockHealthProber) CheckHealth(_ context.Context, _, _ string) (HealthProbeResult, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.calls++
-	return m.res, m.err
-}
-
 type mockBoundedMergeSCM struct {
 	mu        sync.Mutex
 	prReqs    []PullRequestRequest
@@ -350,13 +336,13 @@ func TestReplayACPGatewayMemoryStallToRepairPRAndAfterActionReport(t *testing.T)
 	}
 }
 
-// ---- All 5 Live Operational Failure Mode Playbooks -------------------------
+// ---- All 4 Live Operational Failure Mode Playbooks -------------------------
 
-func TestAllFiveSREPlaybooks(t *testing.T) {
+func TestAllSREPlaybooks(t *testing.T) {
 	now := time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)
 
-	if len(DefaultPlaybooks()) != 5 {
-		t.Fatalf("expected 5 registered SRE playbooks, got %d", len(DefaultPlaybooks()))
+	if len(DefaultPlaybooks()) != 4 {
+		t.Fatalf("expected 4 registered SRE playbooks, got %d", len(DefaultPlaybooks()))
 	}
 
 	t.Run("1_acp_gateway_memory_pressure_and_initialize_failed", func(t *testing.T) {
@@ -382,53 +368,12 @@ func TestAllFiveSREPlaybooks(t *testing.T) {
 		}
 	})
 
-	t.Run("2_sortie_transient_platform_fault_open_gt_5m", func(t *testing.T) {
-		spec := OpsSpec{
-			Workflow: WorkflowTriage,
-			SortieFault: &SortieFaultInput{
-				FaultID:      "flt-transient-42",
-				Kind:         "forge_rate_limit",
-				OpenedAt:     now.Add(-8 * time.Minute),
-				Service:      "sortie",
-				Namespace:    "factory",
-				PersonAction: "",
-			},
-		}
-		match, ok := EvaluatePlaybooks(spec, CorrelationEvidence{}, now)
-		if !ok || match.ID != PlaybookSortieTransientFault {
-			t.Fatalf("got %+v, ok=%v; want %s", match, ok, PlaybookSortieTransientFault)
-		}
-		if match.RecommendedAction.Kind != ActionSortieFaultClear || !match.AutoRemediable || match.Findings["fault_id"] != "flt-transient-42" {
-			t.Fatalf("expected ActionSortieFaultClear for >5m transient fault, got %+v", match)
-		}
-
-		// Fault within 5m grace window -> ActionNoOp.
-		specFresh := spec
-		freshCopy := *spec.SortieFault
-		freshCopy.OpenedAt = now.Add(-3 * time.Minute)
-		specFresh.SortieFault = &freshCopy
-		matchFresh, ok := EvaluatePlaybooks(specFresh, CorrelationEvidence{}, now)
-		if !ok || matchFresh.RecommendedAction.Kind != ActionNoOp || matchFresh.AutoRemediable {
-			t.Fatalf("expected ActionNoOp within 5m grace window, got %+v", matchFresh)
-		}
-
-		// Fault with person_action -> human gate escalation, NEVER auto-clear!
-		specPerson := spec
-		personCopy := *spec.SortieFault
-		personCopy.PersonAction = "Rotate Forgejo PAT in ESO"
-		specPerson.SortieFault = &personCopy
-		matchPerson, ok := EvaluatePlaybooks(specPerson, CorrelationEvidence{}, now)
-		if !ok || matchPerson.AutoRemediable || !matchPerson.RequiresHumanGate || matchPerson.RecommendedAction.Kind != ActionManualInvestigation {
-			t.Fatalf("fault with person_action must escalate to human, got %+v", matchPerson)
-		}
-	})
-
-	t.Run("3_plan_sync_sidecar_all_three_submodes", func(t *testing.T) {
-		// 3a: could not clone/fetch
+	t.Run("2_plan_sync_all_three_submodes", func(t *testing.T) {
+		// 2a: could not clone/fetch
 		mClone, ok := EvaluatePlaybooks(OpsSpec{
 			Workflow:    WorkflowTriage,
 			Repository:  "ortusnova/agentic-orchestration",
-			TargetPaths: []string{"control-plane/internal/plansync/sync.go"},
+			TargetPaths: []string{"control-plane/internal/api/store/plansync.go"},
 			Alert: &AlertInput{
 				AlertName: "PlanSyncFetchFailure",
 				Service:   "plan-sync",
@@ -440,23 +385,23 @@ func TestAllFiveSREPlaybooks(t *testing.T) {
 			t.Fatalf("unexpected plan-sync clone/fetch match: %+v", mClone)
 		}
 
-		// 3b: planlib graph failed
+		// 2b: openspec graph failed
 		mGraph, ok := EvaluatePlaybooks(OpsSpec{
 			Workflow:    WorkflowTriage,
 			Repository:  "ortusnova/agentic-orchestration",
-			TargetPaths: []string{"sortie/internal/planlib/graph.go"},
+			TargetPaths: []string{"pkg/openspec/graph.go"},
 			Alert: &AlertInput{
 				AlertName: "PlanSyncGraphFailed",
 				Service:   "plan-sync",
 				Namespace: "factory",
-				Summary:   "plan-sync sidecar: planlib graph failed: dependency cycle detected",
+				Summary:   "plan-sync: openspec graph failed: dependency cycle detected",
 			},
 		}, CorrelationEvidence{}, now)
-		if !ok || mGraph.ID != PlaybookPlanSyncFailure || mGraph.SubMode != "planlib_graph_failed" || mGraph.RecommendedAction.Kind != ActionCodeFix {
-			t.Fatalf("unexpected plan-sync planlib graph match: %+v", mGraph)
+		if !ok || mGraph.ID != PlaybookPlanSyncFailure || mGraph.SubMode != "openspec_graph_failed" || mGraph.RecommendedAction.Kind != ActionCodeFix {
+			t.Fatalf("unexpected plan-sync openspec graph match: %+v", mGraph)
 		}
 
-		// 3c: history rewrite refused -> strict human gate + security boundary, never auto-remediate!
+		// 2c: history rewrite refused -> strict human gate + security boundary, never auto-remediate!
 		mRewrite, ok := EvaluatePlaybooks(OpsSpec{
 			Workflow: WorkflowTriage,
 			Alert: &AlertInput{
@@ -531,198 +476,6 @@ func TestAllFiveSREPlaybooks(t *testing.T) {
 		}
 		if !mPod.AutoRemediable || mPod.RecommendedAction.Kind != ActionCodeFix || !slices.Contains(mPod.RecommendedAction.TargetPaths, "workbench/src/workbench/metrics.py") {
 			t.Fatalf("expected bounded code fix for correlated OOM/CrashLoop commit, got %+v", mPod)
-		}
-	})
-}
-
-// ---- Scenario 2: Transient Sortie Fault Clearing ---------------------------
-
-func TestSortieTransientFaultAutonomousClearAndOptIn(t *testing.T) {
-	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
-
-	var (
-		mu             sync.Mutex
-		actionDoneHits int
-		lastAuth       string
-		liveFault      = SortieFault{
-			ID:       "flt-901",
-			Kind:     "transient_github_502",
-			Open:     true,
-			OpenedAt: now.Add(-7 * time.Minute),
-		}
-	)
-	sortieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		lastAuth = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/platform-faults/flt-901":
-			_ = json.NewEncoder(w).Encode(liveFault)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/platform-faults/flt-901/action-done":
-			actionDoneHits++
-			_ = json.NewEncoder(w).Encode(SortieActionDoneResult{FaultID: "flt-901", Cleared: true, Status: "cleared"})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer sortieSrv.Close()
-
-	tokPath := filepath.Join(t.TempDir(), "sortie-token")
-	if err := os.WriteFile(tokPath, []byte("sortie-ctrl-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sortieClient := &HTTPSortieClient{BaseURL: sortieSrv.URL, TokenFile: tokPath}
-
-	t.Run("disabled_by_default_blocks_with_ErrHumanWait", func(t *testing.T) {
-		sink := &MemoryAfterActionSink{Name: "ao-inbox"}
-		eng := &RemediationEngine{
-			Policy:      BoundedRemediationPolicy{}, // Enabled defaults to false!
-			Cooldown:    NewMemoryCooldownTracker(),
-			Sortie:      sortieClient,
-			Health:      &mockHealthProber{res: HealthProbeResult{Healthy: true, Summary: "all healthy"}},
-			AfterAction: sink,
-			Now:         func() time.Time { return now },
-		}
-		_, err := eng.ClearTransientSortieFault(context.Background(), SortieFaultClearRequest{
-			Workstream:          deliverable.WorkstreamContext{WorkstreamID: "ws-flt-1", RunID: "r1", DeployEnv: "prod"},
-			IncidentFingerprint: "inc-flt-901",
-			FaultID:             "flt-901",
-			OpenDuration:        7 * time.Minute,
-		})
-		if !errors.Is(err, deliverable.ErrHumanWait) || !errors.Is(err, ErrRemediationDisabled) {
-			t.Fatalf("disabled policy must fail closed with ErrHumanWait, got %v", err)
-		}
-		if actionDoneHits != 0 {
-			t.Fatalf("expected 0 action-done calls when disabled, got %d", actionDoneHits)
-		}
-	})
-
-	t.Run("opted_in_clears_recovered_stale_transient_fault_and_emits_report", func(t *testing.T) {
-		inbox := &mockInbox{}
-		intakeSink := &MemoryAfterActionSink{Name: "workstream-intake"}
-		cooldown := NewMemoryCooldownTracker()
-		health := &mockHealthProber{res: HealthProbeResult{Healthy: true, Summary: "sortie + forge probes 200 OK"}}
-
-		eng := &RemediationEngine{
-			Policy: BoundedRemediationPolicy{
-				Enabled:  true,
-				Cooldown: 15 * time.Minute,
-			},
-			Cooldown: cooldown,
-			Sortie:   sortieClient,
-			Health:   health,
-			AfterAction: &MultiAfterActionSink{
-				Sinks: []AfterActionSink{
-					&InboxAfterActionSink{Inbox: inbox},
-					intakeSink,
-				},
-			},
-			Now: func() time.Time { return now },
-		}
-
-		// Run end-to-end through ops-triage adapter!
-		adapter := &Adapter{
-			OpenObserve: &mockOpenObserveRO{},
-			Cluster:     &mockClusterRO{},
-			Policy:      DefaultPolicyEvaluator(),
-			Inbox:       inbox,
-			Remediation: eng,
-			Now:         func() time.Time { return now },
-		}
-		reg := deliverable.NewRegistry()
-		_ = reg.Register(adapter)
-
-		ws := deliverable.WorkstreamContext{
-			WorkstreamID: "ws-sortie-clear-1",
-			RunID:        "run-1",
-			Deliverable:  Kind,
-			DeployEnv:    "prod",
-			Input: mustJSON(t, OpsSpec{
-				Workflow:            WorkflowTriage,
-				EventKind:           EventAlertFired,
-				IncidentFingerprint: "inc-sortie-flt-901",
-				SortieFault: &SortieFaultInput{
-					FaultID:   "flt-901",
-					Kind:      "transient_github_502",
-					OpenedAt:  now.Add(-7 * time.Minute),
-					Service:   "sortie",
-					Namespace: "factory",
-				},
-			}),
-		}
-
-		out, err := deliverable.Run(context.Background(), reg, ws, nil)
-		if err != nil {
-			t.Fatalf("ops-triage Sortie fault clear failed: %v", err)
-		}
-		if !out.Ship.Shipped || out.Ship.Metadata["fault_cleared"] != "true" || out.Ship.Metadata["fault_id"] != "flt-901" {
-			t.Fatalf("unexpected ship result: %+v", out.Ship)
-		}
-		mu.Lock()
-		hits := actionDoneHits
-		auth := lastAuth
-		mu.Unlock()
-		if hits != 1 || auth != "Bearer sortie-ctrl-token" {
-			t.Fatalf("expected 1 authenticated POST action-done, got hits=%d auth=%q", hits, auth)
-		}
-		if len(inbox.items) != 1 || len(intakeSink.Reports()) != 1 {
-			t.Fatalf("expected after-action report at ao inbox and intake sink: inbox=%d intake=%d", len(inbox.items), len(intakeSink.Reports()))
-		}
-		if intakeSink.Reports()[0].Report.Outcome != OutcomeFaultCleared {
-			t.Fatalf("outcome = %q, want %q", intakeSink.Reports()[0].Report.Outcome, OutcomeFaultCleared)
-		}
-
-		// Immediate second attempt with same fingerprint is suppressed by cooldown!
-		_, err2 := eng.ClearTransientSortieFault(context.Background(), SortieFaultClearRequest{
-			Workstream:          ws,
-			IncidentFingerprint: "inc-sortie-flt-901",
-			FaultID:             "flt-901",
-			OpenDuration:        8 * time.Minute,
-		})
-		if !errors.Is(err2, ErrCooldownActive) {
-			t.Fatalf("expected ErrCooldownActive on immediate repeat, got %v", err2)
-		}
-	})
-
-	t.Run("refuses_when_health_unhealthy_or_person_action_present", func(t *testing.T) {
-		beforeHits := actionDoneHits
-		eng := &RemediationEngine{
-			Policy:   BoundedRemediationPolicy{Enabled: true},
-			Cooldown: NewMemoryCooldownTracker(),
-			Sortie:   sortieClient,
-			Health:   &mockHealthProber{res: HealthProbeResult{Healthy: false, Summary: "forge still returning 502"}},
-			Now:      func() time.Time { return now },
-		}
-		_, err := eng.ClearTransientSortieFault(context.Background(), SortieFaultClearRequest{
-			IncidentFingerprint: "inc-unhealthy",
-			FaultID:             "flt-901",
-			OpenDuration:        9 * time.Minute,
-		})
-		if !errors.Is(err, ErrHealthProbeFailed) {
-			t.Fatalf("expected ErrHealthProbeFailed when unhealthy, got %v", err)
-		}
-
-		// Live fault suddenly has person_action -> ErrHumanWait.
-		mu.Lock()
-		liveFault.PersonAction = "Manual operator verification required"
-		mu.Unlock()
-		defer func() {
-			mu.Lock()
-			liveFault.PersonAction = ""
-			mu.Unlock()
-		}()
-		eng.Health = &mockHealthProber{res: HealthProbeResult{Healthy: true, Summary: "healthy"}}
-		_, err = eng.ClearTransientSortieFault(context.Background(), SortieFaultClearRequest{
-			IncidentFingerprint: "inc-person-action",
-			FaultID:             "flt-901",
-			OpenDuration:        9 * time.Minute,
-		})
-		if !errors.Is(err, deliverable.ErrHumanWait) {
-			t.Fatalf("expected ErrHumanWait when person_action present, got %v", err)
-		}
-		if actionDoneHits != beforeHits {
-			t.Fatalf("expected zero additional action-done POSTs, got %d", actionDoneHits-beforeHits)
 		}
 	})
 }

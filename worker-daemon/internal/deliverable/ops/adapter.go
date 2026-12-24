@@ -702,62 +702,9 @@ func (a *Adapter) verifyTriageGate(ctx context.Context, ws deliverable.Workstrea
 		}, nil
 	}
 
-	// Safety rail 2c: Sortie transient fault clearing requires opt-in bounded remediation.
-	if brief.RecommendedAction.Kind == ActionSortieFaultClear {
-		if a.Remediation == nil || !a.Remediation.Policy.CanClearSortieFault() {
-			reason := "autonomous Sortie transient fault clearing is disabled (enabled: false); escalating fail-closed to human inbox"
-			receipt, escErr := a.deliverEscalation(ctx, ws, spec, WorkClassOpsTriage, brief, plan, EscalationHumanRequired, reason, targetPaths, []string{"bounded_remediation_disabled"}, dryRun)
-			if escErr != nil {
-				return deliverable.GateResult{}, fmt.Errorf("ops: deliver sortie-fault escalation: %w", escErr)
-			}
-			evidence["escalation_kind"] = string(EscalationHumanRequired)
-			evidence["inbox_item_id"] = receipt.ItemID
-			a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, nil,
-				BoolAttr(AttrOpsEscalated, true),
-				StrAttr(AttrOpsEscalationKind, string(EscalationHumanRequired)),
-				BoolAttr(AttrOpsDryRun, dryRun),
-			)
-			return deliverable.GateResult{
-				Passed:        false,
-				NeedsHuman:    true,
-				GateName:      "ops-remediation-policy-gate",
-				VerdictReason: reason,
-				Evidence:      evidence,
-			}, nil
-		}
-		if !dryRun && a.Remediation.Cooldown != nil {
-			if cerr := a.Remediation.Cooldown.Check(brief.IncidentFingerprint, a.now(), a.Remediation.Policy); cerr != nil {
-				evidence["escalation_kind"] = string(EscalationCooldownActive)
-				a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, cerr,
-					BoolAttr(AttrOpsEscalated, false),
-					StrAttr(AttrOpsEscalationKind, string(EscalationCooldownActive)),
-					BoolAttr(AttrOpsDryRun, dryRun),
-				)
-				return deliverable.GateResult{
-					Passed:        false,
-					NeedsHuman:    false,
-					GateName:      "ops-cooldown-gate",
-					VerdictReason: cerr.Error(),
-					Evidence:      evidence,
-				}, nil
-			}
-		}
-		a.recordSpan(ctx, ws, spec, "ops.triage.verify_gate", started, nil,
-			BoolAttr(AttrOpsEscalated, false),
-			BoolAttr(AttrOpsDryRun, dryRun),
-		)
-		return deliverable.GateResult{
-			Passed:        true,
-			GateName:      "ops-triage-policy",
-			VerdictReason: "transient Sortie fault cleared opt-in bounded remediation policy rails",
-			Evidence:      evidence,
-		}, nil
-	}
-
 	// Safety rail 3: manual investigation, unknown action kinds, or low-confidence diagnoses pause for operator review.
 	unknownAction := brief.RecommendedAction.Kind != ActionCodeFix &&
 		brief.RecommendedAction.Kind != ActionManifestFix &&
-		brief.RecommendedAction.Kind != ActionSortieFaultClear &&
 		brief.RecommendedAction.Kind != ActionNoOp
 	if brief.RecommendedAction.Kind == ActionManualInvestigation || unknownAction || ((brief.RecommendedAction.Kind == ActionCodeFix || brief.RecommendedAction.Kind == ActionManifestFix) && brief.Confidence < a.minRepairConfidence()) {
 		escKind := EscalationHumanRequired
@@ -1021,60 +968,6 @@ func (a *Adapter) shipTriage(ctx context.Context, ws deliverable.WorkstreamConte
 				"incident_fingerprint": brief.IncidentFingerprint,
 				"dry_run":              "false",
 				"repair_spawned":       "false",
-			},
-		}, nil
-	}
-
-	if brief.RecommendedAction.Kind == ActionSortieFaultClear {
-		if a.Remediation == nil {
-			return deliverable.ShipResult{}, ErrRemediationDisabled
-		}
-		faultID, personAction, openDur, faultService, faultNS := extractSortieFaultDetails(spec, brief.Evidence, collectDiagnosticTextWithMetadata(spec, brief.Evidence), a.now())
-		if faultID == "" && brief.Playbook != nil {
-			faultID = brief.Playbook.Findings["fault_id"]
-		}
-		var openedAt time.Time
-		if spec.SortieFault != nil {
-			openedAt = spec.SortieFault.OpenedAt
-		}
-		outcome, rerr := a.Remediation.ClearTransientSortieFault(ctx, SortieFaultClearRequest{
-			Workstream:          ws,
-			IncidentFingerprint: brief.IncidentFingerprint,
-			FaultID:             faultID,
-			Service:             firstNonEmpty(faultService, brief.Trigger.Service),
-			Namespace:           firstNonEmpty(faultNS, brief.Trigger.Namespace),
-			PersonAction:        personAction,
-			OpenDuration:        openDur,
-			OpenedAt:            openedAt,
-			Brief:               &brief,
-			DryRun:              dryRun,
-		})
-		if rerr != nil {
-			a.recordSpan(ctx, ws, spec, "ops.triage.ship_deliverable", started, rerr,
-				StrAttr(AttrOpsAction, string(ActionSortieFaultClear)),
-			)
-			return deliverable.ShipResult{}, rerr
-		}
-		reportID := ""
-		if outcome.AfterAction != nil {
-			reportID = outcome.AfterAction.Report.ReportID
-		}
-		a.recordSpan(ctx, ws, spec, "ops.triage.ship_deliverable", started, nil,
-			BoolAttr(AttrOpsDryRun, dryRun),
-			StrAttr(AttrOpsAction, string(ActionSortieFaultClear)),
-		)
-		return deliverable.ShipResult{
-			Shipped: true,
-			Metadata: map[string]string{
-				"workflow":               WorkflowTriage,
-				"brief_id":               brief.BriefID,
-				"incident_fingerprint":   brief.IncidentFingerprint,
-				"fault_id":               faultID,
-				"fault_cleared":          strconv.FormatBool(outcome.FaultCleared),
-				"after_action_report_id": reportID,
-				"delivered_to":           strings.Join(outcome.Receipt.DeliveredTo, ","),
-				"dry_run":                strconv.FormatBool(dryRun),
-				"repair_spawned":         "false",
 			},
 		}, nil
 	}

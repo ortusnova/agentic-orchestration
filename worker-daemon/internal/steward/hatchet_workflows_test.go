@@ -330,7 +330,7 @@ goals:
 
 	worker, err := hatchet.NewWorker(hatchet.Options{
 		Config: config.Config{
-			WorkerID:  "steward-worker-1",
+			WorkerID:  "worker-steward-1",
 			DeployEnv: "prod",
 			DiskPath:  t.TempDir(),
 			Hatchet: &config.Hatchet{
