@@ -87,6 +87,7 @@ type SandboxStats struct {
 
 type sandboxEntry struct {
 	key          SandboxKey
+	tenantID     string
 	mode         string
 	worker       string
 	endpointURL  string
@@ -215,6 +216,11 @@ func (r *SandboxRegistry) purgeIfExpiredLocked(key SandboxKey, now time.Time) (*
 // Protocols so conflicting dials are rejected prior to hijacking and concurrent
 // session claims wait for Activate rather than observing ErrSandboxNotFound.
 func (r *SandboxRegistry) ReserveTunnel(key SandboxKey, worker, token string, ttl time.Duration) (*PendingTunnel, error) {
+	return r.ReserveTunnelForTenant(key, worker, token, "", ttl)
+}
+
+// ReserveTunnelForTenant atomically reserves key bound to a verified tenantID.
+func (r *SandboxRegistry) ReserveTunnelForTenant(key SandboxKey, worker, token, tenantID string, ttl time.Duration) (*PendingTunnel, error) {
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
@@ -234,6 +240,7 @@ func (r *SandboxRegistry) ReserveTunnel(key SandboxKey, worker, token string, tt
 	}
 	e := &sandboxEntry{
 		key:          key,
+		tenantID:     strings.TrimSpace(tenantID),
 		mode:         SandboxModeTunnel,
 		worker:       strings.TrimSpace(worker),
 		endpointURL:  "http://sandboxmcp.tunnel/mcp",
@@ -293,6 +300,12 @@ func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, m
 // RegisterHTTP registers a validated cluster-internal gVisor sandboxmcp HTTP
 // endpoint for key with an in-memory single-use sandbox_token.
 func (r *SandboxRegistry) RegisterHTTP(key SandboxKey, rawURL, token string, ttl time.Duration) error {
+	return r.RegisterHTTPForTenant(key, rawURL, token, "", ttl)
+}
+
+// RegisterHTTPForTenant registers a validated cluster-internal gVisor sandboxmcp
+// HTTP endpoint for key bound to a verified tenantID.
+func (r *SandboxRegistry) RegisterHTTPForTenant(key SandboxKey, rawURL, token, tenantID string, ttl time.Duration) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
@@ -316,6 +329,7 @@ func (r *SandboxRegistry) RegisterHTTP(key SandboxKey, rawURL, token string, ttl
 	}
 	r.entries[key] = &sandboxEntry{
 		key:          key,
+		tenantID:     strings.TrimSpace(tenantID),
 		mode:         SandboxModeHTTP,
 		worker:       "cluster-internal",
 		endpointURL:  cleanURL,
@@ -347,6 +361,16 @@ func (l *SandboxLease) Mode() string { return l.entry.mode }
 
 // Worker returns the worker identity associated with this lease.
 func (l *SandboxLease) Worker() string { return l.entry.worker }
+
+// TenantID returns the verified tenant identifier bound to this sandbox lease.
+func (l *SandboxLease) TenantID() string {
+	if l == nil || l.entry == nil {
+		return ""
+	}
+	l.registry.mu.RLock()
+	defer l.registry.mu.RUnlock()
+	return l.entry.tenantID
+}
 
 // Release immediately purges the single-use sandbox_token and tears down any
 // associated reverse tunnel so the credential cannot outlive the session.
@@ -453,16 +477,29 @@ func (r *SandboxRegistry) HasActive(key SandboxKey) bool {
 // Delete removes key's registration, zeroes its single-use sandbox_token, and
 // closes any associated reverse tunnel.
 func (r *SandboxRegistry) Delete(key SandboxKey) bool {
+	deleted, _ := r.DeleteForTenant(key, "")
+	return deleted
+}
+
+// DeleteForTenant removes key's registration only if tenantID is empty or
+// matches the registered entry's tenantID. When a cross-tenant mismatch is
+// detected, it returns (false, true) without modifying the entry.
+func (r *SandboxRegistry) DeleteForTenant(key SandboxKey, tenantID string) (deleted bool, forbidden bool) {
+	wantTenant := strings.TrimSpace(tenantID)
 	r.mu.Lock()
 	e, ok := r.entries[key]
 	if ok {
+		if wantTenant != "" && e.tenantID != "" && e.tenantID != wantTenant {
+			r.mu.Unlock()
+			return false, true
+		}
 		r.purgeLocked(key, e)
 	}
 	r.mu.Unlock()
 	if ok && e.mux != nil {
 		_ = e.mux.Close()
 	}
-	return ok
+	return ok, false
 }
 
 // DeleteIfMux removes key only if the currently registered entry holds mux
