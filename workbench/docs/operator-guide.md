@@ -2,8 +2,8 @@
 
 The `workbench/` directory is the frontend-only Svelte 5 + TypeScript SPA
 served by `ao-control` (`--role=control` or `--role=all`, default `:8793`).
-There is no separate Python backend process, Huly dependency, or Sortie process:
-`ao-control` serves both `/api/*` and the embedded SPA fallback at `/`.
+`ao-control` serves both `/api/*` and the embedded SPA fallback at `/` from a
+single binary with no separate backend process.
 
 ## Architecture
 

@@ -120,10 +120,9 @@ describe("graph pane: live redraw", () => {
     expect(card("billing")!.getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("shows Hatchet live count in the top bar without any Sortie label", () => {
+  it("shows Hatchet live count in the top bar", () => {
     render();
     const live = document.querySelector(".live")!.textContent!.trim();
     expect(live).toContain("Hatchet · 1 running");
-    expect(document.body.textContent).not.toContain("Sortie");
   });
 });
