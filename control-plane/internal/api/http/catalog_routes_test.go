@@ -14,7 +14,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
-func setupCatalogRoutesTest(t *testing.T) (*http.ServeMux, *Authenticator, *spyObservability) {
+func setupCatalogRoutesTest(t *testing.T) (*http.ServeMux, *spyObservability) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(ctx, store.Config{
@@ -73,7 +73,7 @@ func setupCatalogRoutesTest(t *testing.T) (*http.ServeMux, *Authenticator, *spyO
 		Store:         st,
 		Observability: obs,
 	})
-	return mux, auth, obs
+	return mux, obs
 }
 
 func doCatalogReq(t *testing.T, mux http.Handler, method, target, bearer string, body any) *httptest.ResponseRecorder {
@@ -97,7 +97,7 @@ func doCatalogReq(t *testing.T, mux http.Handler, method, target, bearer string,
 }
 
 func TestCatalogRoutesCRUDRBACAndCrossTenantIsolation(t *testing.T) {
-	mux, _, obs := setupCatalogRoutesTest(t)
+	mux, obs := setupCatalogRoutesTest(t)
 
 	// 1. Unauthenticated request fails closed (401).
 	if rec := doCatalogReq(t, mux, http.MethodGet, "/api/v1/flows", "", nil); rec.Code != http.StatusUnauthorized {
@@ -334,7 +334,7 @@ func TestCatalogRoutesCRUDRBACAndCrossTenantIsolation(t *testing.T) {
 }
 
 func TestCatalogRoutesCSRFEnforcement(t *testing.T) {
-	mux, _, _ := setupCatalogRoutesTest(t)
+	mux, _ := setupCatalogRoutesTest(t)
 
 	// Sign in via local password to obtain a real signed session cookie.
 	loginReq := httptest.NewRequest(http.MethodPost, "http://catalog.example.test/api/login", bytes.NewBufferString(`{"password":"s3cr3t-pass"}`))

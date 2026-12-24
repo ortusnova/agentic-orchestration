@@ -511,9 +511,8 @@ func (p *jsonScanner) parseString() bool {
 				if p.pos+4 > len(p.s) {
 					return false
 				}
-				for i := 0; i < 4; i++ {
-					h := p.s[p.pos+i]
-					if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
+				for i := range 4 {
+					if !isHexDigit(p.s[p.pos+i]) {
 						return false
 					}
 				}
@@ -577,4 +576,8 @@ func (p *jsonScanner) consumeLiteral(lit string) bool {
 	}
 	p.pos += len(lit)
 	return true
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }

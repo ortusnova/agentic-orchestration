@@ -52,7 +52,9 @@ func TestWorkstreamFlowValidate(t *testing.T) {
 		{"negative_step_timeout", func(f *WorkstreamFlow) { f.Steps[0].TimeoutSeconds = -5 }},
 		{"missing_step_kind", func(f *WorkstreamFlow) { f.Steps[0].Kind = "" }},
 		{"dangling_gate_after_step", func(f *WorkstreamFlow) { f.Gates = []FlowGate{{AfterStep: "nonexistent", Kind: "hitl"}} }},
-		{"invalid_gate_role", func(f *WorkstreamFlow) { f.Gates = []FlowGate{{AfterStep: "plan", Kind: "hitl", RequiredRole: "superadmin"}} }},
+		{"invalid_gate_role", func(f *WorkstreamFlow) {
+			f.Gates = []FlowGate{{AfterStep: "plan", Kind: "hitl", RequiredRole: "superadmin"}}
+		}},
 		{"empty_gate_kind", func(f *WorkstreamFlow) { f.Gates = []FlowGate{{AfterStep: "plan", Kind: ""}} }},
 	}
 	for _, tc := range cases {
