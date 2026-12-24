@@ -91,6 +91,7 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 	var outBuf, errBuf bytes.Buffer
 	createArgs := append([]string{
 		"session", "create",
+		"--profile", r.cfg.SessionProfile,
 		"--workspace", workspaceURI,
 		"--url", r.cfg.ControlURL,
 		"--json",
