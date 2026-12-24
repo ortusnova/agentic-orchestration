@@ -129,6 +129,7 @@ ext.Module("attempt_tokens") {
     runtime = "in_process_go_package"
     implements = [ref.interface("control_api")]
     uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Validate canonical TenantID values for tenant-scoped attempt and session tokens." }
         ael.Use(ref.component("forge_and_specs")) { purpose = "Mint repository-scoped GitHub App installation access tokens." }
         ael.Use(ref.component("api_store_system")) { purpose = "Persist, introspect, and tenant-scoped revoke control_tokens via SystemRepos." }
     ]
