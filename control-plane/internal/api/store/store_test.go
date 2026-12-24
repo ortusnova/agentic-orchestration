@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -349,14 +350,9 @@ func TestCrossTenantIsolation(t *testing.T) {
 
 func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, assertPostgresRLS bool) {
 	t.Helper()
-	tenantA := domain.TenantID("tenant-a-" + strings.ReplaceAll(t.Name(), "/", "-"))
-	tenantB := domain.TenantID("tenant-b-" + strings.ReplaceAll(t.Name(), "/", "-"))
-	if len(tenantA) > 64 {
-		tenantA = tenantA[:64]
-	}
-	if len(tenantB) > 64 {
-		tenantB = tenantB[:64]
-	}
+	suffix := fmt.Sprintf("%x", time.Now().UnixNano())
+	tenantA := domain.TenantID("tenant-a-" + suffix)
+	tenantB := domain.TenantID("tenant-b-" + suffix)
 
 	if err := st.System(ctx, func(sys system.Repos) error {
 		if _, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tenantA, Slug: string(tenantA), Name: "Tenant A"}); err != nil {
