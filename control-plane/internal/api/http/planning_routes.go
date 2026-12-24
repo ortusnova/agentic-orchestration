@@ -37,26 +37,26 @@ var (
 	reSnapshotSupersededBy  = regexp.MustCompile(`(?im)^(?:\*\*|)?superseded[\s_-]*by(?:\*\*|)?\s*:\s*` + "`?" + `([A-Za-z0-9][A-Za-z0-9._-]*)` + "`?")
 )
 
-// WorkLedgerStore is the full persistence contract required by WorkLedgerRouter.
-// *store.Store implements this interface directly.
+// WorkLedgerStore is the tenant-scoped Unit-of-Work persistence contract
+// required by WorkLedgerRouter. *store.Store implements this interface directly.
 type WorkLedgerStore interface {
 	StoryLedgerStore
 	ForgeSyncStore
 	ProjectGraphStore
-	CreateAttentionItem(ctx context.Context, item domain.AttentionItem) (domain.AttentionItem, bool, error)
-	ListGoals(ctx context.Context, filter store.GoalFilter) ([]domain.Goal, error)
 }
 
 // WorkLedgerConfig configures WorkLedgerRouter and all Step C2a HTTP routes.
 type WorkLedgerConfig struct {
 	Auth                  *Authenticator
 	Store                 WorkLedgerStore
-	PlanSyncStore         *store.Store // optional concrete store for PlanSyncer sync/retry
+	PlanSyncStore         store.TenantTxRunner // optional runner for PlanSyncer sync/retry
 	Projects              *ProjectRegistry
 	ForgeSync             *ForgeSyncService
 	SpecPRClient          SpecPRClient
 	Escalations           *EscalationEmitter
 	InternalToken         string // optional internal bearer token for /api/v1/planning-store/snapshot
+	MultiTenant           bool
+	DefaultTenantID       domain.TenantID
 	RequireMFA            bool
 	RequireReasonOnReject bool
 	Logger                *slog.Logger
@@ -66,16 +66,18 @@ type WorkLedgerConfig struct {
 // WorkLedgerRouter mounts all Step C2a work ledger, forge sync, backlog,
 // planning snapshot, operator read, telemetry, and declarative project routes.
 type WorkLedgerRouter struct {
-	auth          *Authenticator
-	store         WorkLedgerStore
-	projects      *ProjectRegistry
-	stories       *StoriesHandler
-	forgeSync     *ForgeSyncService
-	specPRClient  SpecPRClient
-	escalations   *EscalationEmitter
-	internalToken string
-	log           *slog.Logger
-	nowFn         func() time.Time
+	auth            *Authenticator
+	store           WorkLedgerStore
+	projects        *ProjectRegistry
+	stories         *StoriesHandler
+	forgeSync       *ForgeSyncService
+	specPRClient    SpecPRClient
+	escalations     *EscalationEmitter
+	internalToken   string
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+	log             *slog.Logger
+	nowFn           func() time.Time
 
 	errMu      sync.Mutex
 	errWindows map[string][]time.Time
@@ -97,6 +99,13 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	multiTenant := cfg.MultiTenant || cfg.Auth.MultiTenant()
+	defaultTenant := cfg.DefaultTenantID.Normalized()
+	if multiTenant {
+		defaultTenant = ""
+	} else if defaultTenant.IsEmpty() {
+		defaultTenant = cfg.Auth.DefaultTenantID()
+	}
 
 	projects := cfg.Projects
 	if projects == nil {
@@ -104,6 +113,8 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 		projects, err = NewProjectRegistry(ProjectRegistryConfig{
 			Store:         cfg.Store,
 			PlanSyncStore: cfg.PlanSyncStore,
+			TenantID:      defaultTenant,
+			MultiTenant:   multiTenant,
 			Now:           nowFn,
 			Logger:        log,
 		})
@@ -119,8 +130,11 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 		RequireReasonOnReject: cfg.RequireReasonOnReject,
 		Logger:                log,
 		OnStoryChanged: func(project string) {
+			if multiTenant {
+				return
+			}
 			if _, ok := projects.GetConfig(project); ok {
-				_, _ = projects.Rebuild(context.Background(), project)
+				_, _ = projects.Rebuild(ContextWithTenantID(context.Background(), defaultTenant), project)
 			}
 		},
 	})
@@ -129,17 +143,19 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 	}
 
 	return &WorkLedgerRouter{
-		auth:          cfg.Auth,
-		store:         cfg.Store,
-		projects:      projects,
-		stories:       storiesHandler,
-		forgeSync:     cfg.ForgeSync,
-		specPRClient:  cfg.SpecPRClient,
-		escalations:   cfg.Escalations,
-		internalToken: strings.TrimSpace(cfg.InternalToken),
-		log:           log,
-		nowFn:         nowFn,
-		errWindows:    make(map[string][]time.Time),
+		auth:            cfg.Auth,
+		store:           cfg.Store,
+		projects:        projects,
+		stories:         storiesHandler,
+		forgeSync:       cfg.ForgeSync,
+		specPRClient:    cfg.SpecPRClient,
+		escalations:     cfg.Escalations,
+		internalToken:   strings.TrimSpace(cfg.InternalToken),
+		multiTenant:     multiTenant,
+		defaultTenantID: defaultTenant,
+		log:             log,
+		nowFn:           nowFn,
+		errWindows:      make(map[string][]time.Time),
 	}, nil
 }
 
@@ -453,6 +469,10 @@ func (rt *WorkLedgerRouter) GetGoals(ctx context.Context, statusFilter string, l
 }
 
 func (rt *WorkLedgerRouter) buildGoalsResponse(ctx context.Context, statusFilter, project string, limit int) (map[string]any, error) {
+	tenantID, err := tenantIDFromContext(ctx, rt.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 	var stFilter domain.GoalStatus
 	if raw := strings.ToLower(strings.TrimSpace(statusFilter)); raw != "" {
 		st := domain.GoalStatus(raw)
@@ -461,9 +481,14 @@ func (rt *WorkLedgerRouter) buildGoalsResponse(ctx context.Context, statusFilter
 		}
 		stFilter = st
 	}
-	goals, err := rt.store.ListGoals(ctx, store.GoalFilter{
-		Status:  stFilter,
-		Project: strings.TrimSpace(project),
+	var goals []domain.Goal
+	err = rt.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		goals, listErr = repos.Execution.ListGoals(ctx, store.GoalFilter{
+			Status:  stFilter,
+			Project: strings.TrimSpace(project),
+		})
+		return listErr
 	})
 	if err != nil {
 		return nil, err
@@ -482,6 +507,9 @@ func (rt *WorkLedgerRouter) buildGoalsResponse(ctx context.Context, statusFilter
 }
 
 func (rt *WorkLedgerRouter) handleGoals(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+		return
+	}
 	q := r.URL.Query()
 	limit := 100
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
@@ -506,19 +534,30 @@ func (rt *WorkLedgerRouter) GetPlanStatus(ctx context.Context, changeFilter, sto
 }
 
 func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project, changeFilter, storyFilter string, limit int) (map[string]any, error) {
+	tenantID, err := tenantIDFromContext(ctx, rt.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	proj := strings.TrimSpace(project)
-	epics, err := rt.store.ListEpics(ctx, store.EpicFilter{Project: proj})
-	if err != nil {
-		return nil, err
-	}
-	stories, err := rt.store.ListStories(ctx, store.StoryFilter{Project: proj, ChangeName: strings.TrimSpace(changeFilter), Limit: 2000})
-	if err != nil {
-		return nil, err
-	}
-	deliveredKeys, err := rt.store.DeliveredPlanKeys(ctx, proj)
+	var (
+		epics         []domain.Epic
+		stories       []domain.Story
+		deliveredKeys map[string]struct{}
+	)
+	err = rt.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var readErr error
+		if epics, readErr = repos.Work.ListEpics(ctx, store.EpicFilter{Project: proj}); readErr != nil {
+			return readErr
+		}
+		if stories, readErr = repos.Work.ListStories(ctx, store.StoryFilter{Project: proj, ChangeName: strings.TrimSpace(changeFilter), Limit: 2000}); readErr != nil {
+			return readErr
+		}
+		deliveredKeys, readErr = repos.Execution.DeliveredPlanKeys(ctx, proj)
+		return readErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -614,6 +653,9 @@ func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project
 }
 
 func (rt *WorkLedgerRouter) handlePlanStatus(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+		return
+	}
 	q := r.URL.Query()
 	limit := 100
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
@@ -637,6 +679,10 @@ func (rt *WorkLedgerRouter) handlePlanStatus(w http.ResponseWriter, r *http.Requ
 // ---------------------------------------------------------------------------
 
 func (rt *WorkLedgerRouter) reconcileBacklogs(ctx context.Context, project string) (map[string]BacklogProjection, error) {
+	tenantID, err := tenantIDFromContext(ctx, rt.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
 	var targets []ProjectConfig
 	trimmed := strings.TrimSpace(project)
 	if trimmed != "" {
@@ -661,20 +707,28 @@ func (rt *WorkLedgerRouter) reconcileBacklogs(ctx context.Context, project strin
 				vr = res
 			}
 		}
-		doc, err := ComputeBacklogProjection(ctx, rt.store, pc.Slug, vr)
-		if err != nil {
+		var doc BacklogProjection
+		if err := rt.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			var projErr error
+			doc, projErr = computeBacklogProjectionFromRepos(ctx, repos, pc.Slug, vr)
+			if projErr != nil {
+				return projErr
+			}
+			items := ProjectBacklogToAttentionItems(pc.Slug, doc)
+			_, recErr := repos.Execution.ReconcileBacklogItems(ctx, pc.Slug, items)
+			return recErr
+		}); err != nil {
 			return nil, err
 		}
 		out[pc.Slug] = doc
-		items := ProjectBacklogToAttentionItems(pc.Slug, doc)
-		if _, err := rt.store.ReconcileBacklogItems(ctx, pc.Slug, items); err != nil {
-			return nil, err
-		}
 	}
 	return out, nil
 }
 
 func (rt *WorkLedgerRouter) handleBacklogNext(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+		return
+	}
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	backlogs, err := rt.reconcileBacklogs(r.Context(), project)
 	if err != nil {
@@ -685,6 +739,10 @@ func (rt *WorkLedgerRouter) handleBacklogNext(w http.ResponseWriter, r *http.Req
 }
 
 func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	project := strings.TrimSpace(q.Get("project"))
 	refresh := true
@@ -722,13 +780,24 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 		filter.Severity = domain.NormalizeSeverity(sev)
 	}
 
-	items, err := rt.store.ListAttentionItems(r.Context(), filter)
+	var (
+		items            []domain.AttentionItem
+		waitingByBlocker map[string][]string
+	)
+	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var readErr error
+		items, readErr = repos.Execution.ListAttentionItems(r.Context(), filter)
+		if readErr != nil {
+			return readErr
+		}
+		waitingByBlocker = loadWaitingStoriesByBlockerFromRepos(r.Context(), repos, project)
+		return nil
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	inbox := GroupAttentionInbox(items)
-	waitingByBlocker := loadWaitingStoriesByBlocker(r.Context(), rt.store, project)
 	if len(waitingByBlocker) > 0 {
 		itemsByID := make(map[string]domain.AttentionItem, len(items))
 		for _, it := range items {
@@ -761,6 +830,9 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 }
 
 func (rt *WorkLedgerRouter) handleListBoundaryProposals(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+		return
+	}
 	q := r.URL.Query()
 	project := strings.TrimSpace(q.Get("project"))
 	includeResolved := parseBoolParam(q.Get("include_resolved"))
@@ -797,27 +869,39 @@ type createInboxRequest struct {
 }
 
 func (rt *WorkLedgerRouter) handleCreateInboxItem(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	var req createInboxRequest
 	if err := decodeBoundedJSON(r.Body, maxInboxCreateBodyBytes, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	item, created, err := rt.store.CreateAttentionItem(r.Context(), domain.AttentionItem{
-		ID:              strings.TrimSpace(req.ID),
-		Kind:            domain.AttentionKind(strings.ToLower(strings.TrimSpace(req.Kind))),
-		Title:           req.Title,
-		Summary:         req.Summary,
-		Source:          req.Source,
-		Severity:        domain.NormalizeSeverity(req.Severity),
-		DecisionMode:    domain.DecisionMode(strings.TrimSpace(req.DecisionMode)),
-		DecisionCommand: req.DecisionCommand,
-		WorkstreamID:    req.WorkstreamID,
-		GateID:          req.GateID,
-		Project:         req.Project,
-		Environment:     req.Environment,
-		URL:             req.URL,
-		DedupKey:        req.DedupKey,
-		Metadata:        req.Metadata,
+	var (
+		item    domain.AttentionItem
+		created bool
+	)
+	err := rt.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		item, created, txErr = repos.Execution.CreateAttentionItem(r.Context(), domain.AttentionItem{
+			ID:              strings.TrimSpace(req.ID),
+			Kind:            domain.AttentionKind(strings.ToLower(strings.TrimSpace(req.Kind))),
+			Title:           req.Title,
+			Summary:         req.Summary,
+			Source:          req.Source,
+			Severity:        domain.NormalizeSeverity(req.Severity),
+			DecisionMode:    domain.DecisionMode(strings.TrimSpace(req.DecisionMode)),
+			DecisionCommand: req.DecisionCommand,
+			WorkstreamID:    req.WorkstreamID,
+			GateID:          req.GateID,
+			Project:         req.Project,
+			Environment:     req.Environment,
+			URL:             req.URL,
+			DedupKey:        req.DedupKey,
+			Metadata:        req.Metadata,
+		})
+		return txErr
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -865,6 +949,10 @@ func (rt *WorkLedgerRouter) handleCreateInboxItem(w http.ResponseWriter, r *http
 }
 
 func (rt *WorkLedgerRouter) handleListDeliveries(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	filter := store.DeliveryFilter{
 		Project:    strings.TrimSpace(q.Get("project")),
@@ -884,12 +972,18 @@ func (rt *WorkLedgerRouter) handleListDeliveries(w http.ResponseWriter, r *http.
 		filter.Limit = n
 	}
 
-	deliveries, err := rt.store.ListDeliveries(r.Context(), filter)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	states, err := rt.store.ListForgeSyncStates(r.Context(), "", filter.Repository)
+	var (
+		deliveries []domain.Delivery
+		states     []domain.ForgeSyncState
+	)
+	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var readErr error
+		if deliveries, readErr = repos.Execution.ListDeliveries(r.Context(), filter); readErr != nil {
+			return readErr
+		}
+		states, readErr = repos.Forge.ListForgeSyncStates(r.Context(), "", filter.Repository)
+		return readErr
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -957,6 +1051,10 @@ func toWorkstreamDTO(ws domain.Workstream) WorkstreamDTO {
 }
 
 func (rt *WorkLedgerRouter) handleListWorkstreams(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	filter := store.WorkstreamFilter{
 		Project: strings.TrimSpace(q.Get("project")),
@@ -971,7 +1069,12 @@ func (rt *WorkLedgerRouter) handleListWorkstreams(w http.ResponseWriter, r *http
 		}
 		filter.Status = st
 	}
-	list, err := rt.store.ListWorkstreams(r.Context(), filter)
+	var list []domain.Workstream
+	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var listErr error
+		list, listErr = repos.Execution.ListWorkstreams(r.Context(), filter)
+		return listErr
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return

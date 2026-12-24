@@ -65,9 +65,7 @@ func ToBoundaryProposalReviewDTO(rev domain.BoundaryProposalReview) BoundaryProp
 }
 
 type boundaryProposalStore interface {
-	ListAttentionItems(ctx context.Context, filter store.AttentionFilter) ([]domain.AttentionItem, error)
-	ListStories(ctx context.Context, filter store.StoryFilter) ([]domain.Story, error)
-	ListStoryDependencies(ctx context.Context, blockedID string) ([]domain.StoryDependency, error)
+	store.TenantTxRunner
 }
 
 // StoreBoundaryProposalService implements BoundaryProposalReviewService backed
@@ -89,14 +87,30 @@ func (s *StoreBoundaryProposalService) ListBoundaryProposals(ctx context.Context
 	if s == nil || s.store == nil {
 		return []BoundaryProposalReviewDTO{}, nil
 	}
-	items, err := s.store.ListAttentionItems(ctx, store.AttentionFilter{
-		Project:         strings.TrimSpace(project),
-		IncludeResolved: includeResolved,
+	tenantID, err := tenantIDFromContext(ctx, domain.DefaultTenantID)
+	if err != nil {
+		return nil, err
+	}
+	cleanProject := strings.TrimSpace(project)
+	var (
+		items            []domain.AttentionItem
+		waitingByBlocker map[string][]string
+	)
+	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var readErr error
+		items, readErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{
+			Project:         cleanProject,
+			IncludeResolved: includeResolved,
+		})
+		if readErr != nil {
+			return readErr
+		}
+		waitingByBlocker = loadWaitingStoriesByBlockerFromRepos(ctx, repos, cleanProject)
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	waitingByBlocker := loadWaitingStoriesByBlocker(ctx, s.store, strings.TrimSpace(project))
 	ranked := domain.RankAttentionItems(items)
 	out := make([]BoundaryProposalReviewDTO, 0)
 	for _, it := range ranked {
@@ -113,15 +127,12 @@ func (s *StoreBoundaryProposalService) ListBoundaryProposals(ctx context.Context
 	return out, nil
 }
 
-func loadWaitingStoriesByBlocker(ctx context.Context, st boundaryProposalStore, project string) map[string][]string {
-	if st == nil {
-		return nil
-	}
-	deps, err := st.ListStoryDependencies(ctx, "")
+func loadWaitingStoriesByBlockerFromRepos(ctx context.Context, repos store.Repos, project string) map[string][]string {
+	deps, err := repos.Work.ListStoryDependencies(ctx, "")
 	if err != nil || len(deps) == 0 {
 		return nil
 	}
-	stories, err := st.ListStories(ctx, store.StoryFilter{Project: project})
+	stories, err := repos.Work.ListStories(ctx, store.StoryFilter{Project: project})
 	if err != nil {
 		return nil
 	}

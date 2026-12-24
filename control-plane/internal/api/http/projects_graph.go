@@ -120,14 +120,11 @@ type HatchetReader interface {
 	ListRuns(ctx context.Context, limit int) ([]HatchetRun, error)
 }
 
-// ProjectGraphStore defines the api_store read operations used to build a
-// project's MergedGraph and ProjectSummary. *store.Store satisfies this interface.
+// ProjectGraphStore defines the tenant-scoped Unit-of-Work store contract used
+// to build a project's MergedGraph and ProjectSummary. *store.Store satisfies
+// this interface directly.
 type ProjectGraphStore interface {
 	BacklogStore
-	ListEpics(ctx context.Context, filter store.EpicFilter) ([]domain.Epic, error)
-	ListDeliveries(ctx context.Context, filter store.DeliveryFilter) ([]domain.Delivery, error)
-	ListAttentionItems(ctx context.Context, filter store.AttentionFilter) ([]domain.AttentionItem, error)
-	ListApprovalAudit(ctx context.Context, filter store.ApprovalAuditFilter) ([]domain.ApprovalRecord, error)
 }
 
 // ---------------------------------------------------------------------------
@@ -341,7 +338,9 @@ type MergedGraph struct {
 type ProjectRegistryConfig struct {
 	Projects          []ProjectConfig
 	Store             ProjectGraphStore
-	PlanSyncStore     *store.Store
+	PlanSyncStore     store.TenantTxRunner
+	TenantID          domain.TenantID
+	MultiTenant       bool
 	Hatchet           HatchetReader
 	HeartbeatInterval time.Duration
 	Now               func() time.Time
@@ -358,17 +357,19 @@ type projectState struct {
 	lastVal    *openspec.ValidationResult
 	graph      MergedGraph
 	syncStatus SyncStatus
-	subs       map[chan MergedGraph]struct{}
+	subs       map[chan MergedGraph]domain.TenantID
 }
 
 // ProjectRegistry manages declarative read-only projects, Go MergedGraph
 // computation, PlanSync retry triggers, and live SSE event fan-out.
 type ProjectRegistry struct {
-	store     ProjectGraphStore
-	hatchet   HatchetReader
-	heartbeat time.Duration
-	nowFn     func() time.Time
-	log       *slog.Logger
+	store           ProjectGraphStore
+	hatchet         HatchetReader
+	defaultTenantID domain.TenantID
+	multiTenant     bool
+	heartbeat       time.Duration
+	nowFn           func() time.Time
+	log             *slog.Logger
 
 	mu       sync.RWMutex
 	order    []string
@@ -389,13 +390,21 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	defaultTenant := cfg.TenantID.Normalized()
+	if cfg.MultiTenant {
+		defaultTenant = ""
+	} else if defaultTenant.IsEmpty() {
+		defaultTenant = domain.DefaultTenantID
+	}
 	reg := &ProjectRegistry{
-		store:     cfg.Store,
-		hatchet:   cfg.Hatchet,
-		heartbeat: hb,
-		nowFn:     nowFn,
-		log:       log,
-		projects:  make(map[string]*projectState, len(cfg.Projects)),
+		store:           cfg.Store,
+		hatchet:         cfg.Hatchet,
+		defaultTenantID: defaultTenant,
+		multiTenant:     cfg.MultiTenant,
+		heartbeat:       hb,
+		nowFn:           nowFn,
+		log:             log,
+		projects:        make(map[string]*projectState, len(cfg.Projects)),
 	}
 
 	now := nowFn().UTC()
@@ -416,10 +425,10 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 		}
 		var syncer *store.PlanSyncer
 		syncState := SyncStatus{State: "disabled"}
-		if cleanCfg.StorePath != "" && cfg.PlanSyncStore != nil {
+		if cleanCfg.StorePath != "" && cfg.PlanSyncStore != nil && !defaultTenant.IsEmpty() {
 			var err error
-			syncer, err = store.NewPlanSyncer(store.PlanSyncConfig{
-				Store:     cfg.PlanSyncStore,
+			syncer, err = store.NewPlanSyncer(cfg.PlanSyncStore, store.PlanSyncConfig{
+				TenantID:  defaultTenant,
 				Project:   slug,
 				StoreRoot: cleanCfg.StorePath,
 				Logger:    log,
@@ -439,7 +448,7 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 			syncer:     syncer,
 			createdAt:  now,
 			syncStatus: syncState,
-			subs:       make(map[chan MergedGraph]struct{}),
+			subs:       make(map[chan MergedGraph]domain.TenantID),
 			graph:      emptyMergedGraph(now),
 		}
 		reg.projects[slug] = ps
@@ -524,6 +533,7 @@ func (r *ProjectRegistry) rebuildOne(ctx context.Context, slug string) (MergedGr
 	if err != nil {
 		return MergedGraph{}, err
 	}
+	graphTenant, _ := tenantIDFromContext(ctx, r.defaultTenantID)
 
 	ps.mu.Lock()
 	ps.version++
@@ -533,10 +543,14 @@ func (r *ProjectRegistry) rebuildOne(ctx context.Context, slug string) (MergedGr
 		graph.Home.Version = ps.version
 	}
 	ps.lastVal = valRes
-	ps.graph = graph
+	if !r.multiTenant {
+		ps.graph = graph
+	}
 	subs := make([]chan MergedGraph, 0, len(ps.subs))
-	for ch := range ps.subs {
-		subs = append(subs, ch)
+	for ch, subTenant := range ps.subs {
+		if subTenant == graphTenant {
+			subs = append(subs, ch)
+		}
 	}
 	ps.mu.Unlock()
 
@@ -640,22 +654,35 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	var workstreams []domain.Workstream
 	var attentionItems []domain.AttentionItem
 	var audits []domain.ApprovalRecord
+	var deps []domain.StoryDependency
 
 	if r.store != nil {
-		var err error
-		if stories, err = r.store.ListStories(ctx, store.StoryFilter{Project: slug, Limit: 2000}); err != nil {
+		tenantID, err := tenantIDFromContext(ctx, r.defaultTenantID)
+		if err != nil {
 			return MergedGraph{}, err
 		}
-		if deliveries, err = r.store.ListDeliveries(ctx, store.DeliveryFilter{Project: slug, Limit: 200}); err != nil {
-			return MergedGraph{}, err
-		}
-		if workstreams, err = r.store.ListWorkstreams(ctx, store.WorkstreamFilter{Project: slug}); err != nil {
-			return MergedGraph{}, err
-		}
-		if attentionItems, err = r.store.ListAttentionItems(ctx, store.AttentionFilter{Project: slug, IncludeResolved: false}); err != nil {
-			return MergedGraph{}, err
-		}
-		if audits, err = r.store.ListApprovalAudit(ctx, store.ApprovalAuditFilter{Limit: 2000}); err != nil {
+		if err := r.store.Read(ctx, tenantID, func(repos store.Repos) error {
+			var readErr error
+			if stories, readErr = repos.Work.ListStories(ctx, store.StoryFilter{Project: slug, Limit: 2000}); readErr != nil {
+				return readErr
+			}
+			if deliveries, readErr = repos.Execution.ListDeliveries(ctx, store.DeliveryFilter{Project: slug, Limit: 200}); readErr != nil {
+				return readErr
+			}
+			if workstreams, readErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{Project: slug}); readErr != nil {
+				return readErr
+			}
+			if attentionItems, readErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{Project: slug, IncludeResolved: false}); readErr != nil {
+				return readErr
+			}
+			if audits, readErr = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{Limit: 2000}); readErr != nil {
+				return readErr
+			}
+			if valRes == nil || valRes.Graph == nil {
+				deps, _ = repos.Work.ListStoryDependencies(ctx, "")
+			}
+			return nil
+		}); err != nil {
 			return MergedGraph{}, err
 		}
 	}
@@ -762,15 +789,11 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 		for _, st := range stories {
 			graph.Nodes = append(graph.Nodes, buildMergedNodeFromStory(st, latestApprovalByStory, deliveriesByPlanKey, activeWSByPlanKey, activeRunByPlanKey))
 		}
-		if r.store != nil {
-			if deps, err := r.store.ListStoryDependencies(ctx, ""); err == nil {
-				for _, d := range deps {
-					graph.Blocks = append(graph.Blocks, openspec.BlockEdge{
-						Blocker: d.BlockerID,
-						Blocked: d.BlockedID,
-					})
-				}
-			}
+		for _, d := range deps {
+			graph.Blocks = append(graph.Blocks, openspec.BlockEdge{
+				Blocker: d.BlockerID,
+				Blocked: d.BlockedID,
+			})
 		}
 	}
 
@@ -1193,17 +1216,28 @@ func (r *ProjectRegistry) RegisterProjectRoutes(mux *http.ServeMux, auth *Authen
 }
 
 func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) ProjectSummary {
-	ps.mu.RLock()
-	needInit := ps.version == 0
-	ps.mu.RUnlock()
-	if needInit {
-		_, _ = r.rebuildOne(ctx, ps.cfg.Slug)
+	var g MergedGraph
+	if r.multiTenant {
+		rebuilt, err := r.rebuildOne(ctx, ps.cfg.Slug)
+		if err == nil {
+			g = rebuilt
+		} else {
+			g = emptyMergedGraph(r.nowFn().UTC())
+		}
+	} else {
+		ps.mu.RLock()
+		needInit := ps.version == 0
+		ps.mu.RUnlock()
+		if needInit {
+			_, _ = r.rebuildOne(ctx, ps.cfg.Slug)
+		}
+		ps.mu.RLock()
+		g = ps.graph
+		ps.mu.RUnlock()
 	}
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
 	epics := 0
 	stories := 0
-	for _, n := range ps.graph.Nodes {
+	for _, n := range g.Nodes {
 		switch n.Kind {
 		case "epic":
 			epics++
@@ -1218,8 +1252,8 @@ func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) 
 		StorePath:     ps.cfg.StorePath,
 		Repository:    ps.cfg.Repository,
 		CreatedAt:     timeToUnixFloat(ps.createdAt),
-		Valid:         ps.graph.Validation.Valid,
-		Errors:        len(ps.graph.Validation.Errors),
+		Valid:         g.Validation.Valid,
+		Errors:        len(g.Validation.Errors),
 		Epics:         epics,
 		Stories:       stories,
 		SessionActive: false,
@@ -1227,6 +1261,9 @@ func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) 
 }
 
 func (r *ProjectRegistry) handleListProjects(w http.ResponseWriter, req *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, req); !ok {
+		return
+	}
 	slugs := r.Slugs()
 	out := make([]ProjectSummary, 0, len(slugs))
 	for _, slug := range slugs {
@@ -1238,6 +1275,9 @@ func (r *ProjectRegistry) handleListProjects(w http.ResponseWriter, req *http.Re
 }
 
 func (r *ProjectRegistry) handleGetProject(w http.ResponseWriter, req *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, req); !ok {
+		return
+	}
 	slug := strings.TrimSpace(req.PathValue("slug"))
 	ps, ok := r.lookup(slug)
 	if !ok || ps.cfg.Slug != slug {
@@ -1252,6 +1292,9 @@ func (r *ProjectRegistry) handleGetProject(w http.ResponseWriter, req *http.Requ
 }
 
 func (r *ProjectRegistry) handleSyncRetry(w http.ResponseWriter, req *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, req); !ok {
+		return
+	}
 	slug := strings.TrimSpace(req.PathValue("slug"))
 	ps, ok := r.lookup(slug)
 	if !ok || ps.cfg.Slug != slug {
@@ -1267,6 +1310,9 @@ func (r *ProjectRegistry) handleSyncRetry(w http.ResponseWriter, req *http.Reque
 }
 
 func (r *ProjectRegistry) handleValidation(w http.ResponseWriter, req *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, req); !ok {
+		return
+	}
 	slug := strings.TrimSpace(req.PathValue("slug"))
 	ps, ok := r.lookup(slug)
 	if !ok || ps.cfg.Slug != slug {
@@ -1287,6 +1333,9 @@ func (r *ProjectRegistry) handleValidation(w http.ResponseWriter, req *http.Requ
 }
 
 func (r *ProjectRegistry) handleGraph(w http.ResponseWriter, req *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, req); !ok {
+		return
+	}
 	slug := strings.TrimSpace(req.PathValue("slug"))
 	ps, ok := r.lookup(slug)
 	if !ok || ps.cfg.Slug != slug {
@@ -1302,6 +1351,10 @@ func (r *ProjectRegistry) handleGraph(w http.ResponseWriter, req *http.Request) 
 }
 
 func (r *ProjectRegistry) handleEvents(w http.ResponseWriter, req *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, req)
+	if !ok {
+		return
+	}
 	slug := strings.TrimSpace(req.PathValue("slug"))
 	ps, ok := r.lookup(slug)
 	if !ok || ps.cfg.Slug != slug {
@@ -1322,7 +1375,7 @@ func (r *ProjectRegistry) handleEvents(w http.ResponseWriter, req *http.Request)
 
 	ch := make(chan MergedGraph, 4)
 	ps.mu.Lock()
-	ps.subs[ch] = struct{}{}
+	ps.subs[ch] = tenantID
 	ps.mu.Unlock()
 	defer func() {
 		ps.mu.Lock()

@@ -254,7 +254,12 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 	}
 
 	// Verify cursor_updated_at and last_pr_number stayed empty/zero after webhook!
-	stateAfterWH, err := st.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
+	var stateAfterWH domain.ForgeSyncState
+	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var getErr error
+		stateAfterWH, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
+		return getErr
+	})
 	if err != nil {
 		t.Fatalf("GetForgeSyncState after webhook: %v", err)
 	}
@@ -275,7 +280,12 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 	if pollRes.CreatedCount != 1 {
 		t.Fatalf("poll #1 created_count = %d, want 1 (missed PR #102)", pollRes.CreatedCount)
 	}
-	stateAfterPoll, err := st.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
+	var stateAfterPoll domain.ForgeSyncState
+	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var getErr error
+		stateAfterPoll, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
+		return getErr
+	})
 	if err != nil {
 		t.Fatalf("GetForgeSyncState after poll: %v", err)
 	}
@@ -305,7 +315,12 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 	if _, err := svc.HandleWebhook(context.Background(), wh120, hdr2, "github"); err != nil {
 		t.Fatalf("HandleWebhook #120: %v", err)
 	}
-	stateAfterWH2, err := st.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
+	var stateAfterWH2 domain.ForgeSyncState
+	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var getErr error
+		stateAfterWH2, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
+		return getErr
+	})
 	if err != nil {
 		t.Fatalf("GetForgeSyncState after webhook #2: %v", err)
 	}
@@ -326,7 +341,12 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 	if pollRes2.CreatedCount != 1 {
 		t.Fatalf("poll #2 created_count = %d, want 1 (missed PR #115)", pollRes2.CreatedCount)
 	}
-	delivered, err := st.DeliveredPlanKeys(context.Background(), "")
+	var delivered map[string]struct{}
+	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var getErr error
+		delivered, getErr = repos.Execution.DeliveredPlanKeys(context.Background(), "")
+		return getErr
+	})
 	if err != nil {
 		t.Fatalf("DeliveredPlanKeys: %v", err)
 	}

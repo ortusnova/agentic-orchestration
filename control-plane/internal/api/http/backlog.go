@@ -11,14 +11,11 @@ import (
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
 
-// BacklogStore defines the store methods needed to compute backlog projections
-// and reconcile backlog attention items. *store.Store implements this interface.
+// BacklogStore defines the tenant-scoped Unit-of-Work store contract needed to
+// compute backlog projections and reconcile backlog attention items.
+// *store.Store implements this interface directly.
 type BacklogStore interface {
-	ListStories(ctx context.Context, filter store.StoryFilter) ([]domain.Story, error)
-	ListStoryDependencies(ctx context.Context, blockedID string) ([]domain.StoryDependency, error)
-	DeliveredPlanKeys(ctx context.Context, project string) (map[string]struct{}, error)
-	ListWorkstreams(ctx context.Context, filter store.WorkstreamFilter) ([]domain.Workstream, error)
-	ReconcileBacklogItems(ctx context.Context, project string, items []domain.AttentionItem) (store.ReconcileResult, error)
+	store.TenantTxRunner
 }
 
 // BacklogStoryItem describes one ready, blocked, or in-progress story in a
@@ -140,20 +137,39 @@ func ComputeBacklogProjection(
 	if st == nil {
 		return doc, nil
 	}
+	tenantID, err := tenantIDFromContext(ctx, domain.DefaultTenantID)
+	if err != nil {
+		return doc, err
+	}
+	err = st.Read(ctx, tenantID, func(repos store.Repos) error {
+		var projErr error
+		doc, projErr = computeBacklogProjectionFromRepos(ctx, repos, project, validationResult)
+		return projErr
+	})
+	return doc, err
+}
 
-	stories, err := st.ListStories(ctx, store.StoryFilter{Project: project, Limit: 2000})
+func computeBacklogProjectionFromRepos(
+	ctx context.Context,
+	repos store.Repos,
+	project string,
+	validationResult *openspec.ValidationResult,
+) (BacklogProjection, error) {
+	doc := EmptyBacklog(project)
+
+	stories, err := repos.Work.ListStories(ctx, store.StoryFilter{Project: project, Limit: 2000})
 	if err != nil {
 		return doc, err
 	}
-	deps, err := st.ListStoryDependencies(ctx, "")
+	deps, err := repos.Work.ListStoryDependencies(ctx, "")
 	if err != nil {
 		return doc, err
 	}
-	deliveredKeys, err := st.DeliveredPlanKeys(ctx, project)
+	deliveredKeys, err := repos.Execution.DeliveredPlanKeys(ctx, project)
 	if err != nil {
 		return doc, err
 	}
-	workstreams, err := st.ListWorkstreams(ctx, store.WorkstreamFilter{Project: project})
+	workstreams, err := repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{Project: project})
 	if err != nil {
 		return doc, err
 	}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 )
 
 const (
@@ -40,14 +41,10 @@ var (
 	reLinkNext     = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 )
 
-// ForgeSyncStore defines the persistence operations needed by ForgeSyncService.
-// *store.Store satisfies this interface directly.
+// ForgeSyncStore defines the tenant-scoped Unit-of-Work persistence contract
+// needed by ForgeSyncService. *store.Store satisfies this interface directly.
 type ForgeSyncStore interface {
-	RecordDelivery(ctx context.Context, d domain.Delivery) (domain.Delivery, bool, error)
-	RecordWebhookEvent(ctx context.Context, evt domain.ForgeWebhookEvent) (bool, error)
-	GetForgeSyncState(ctx context.Context, forgeKind domain.ForgeKind, repo string) (domain.ForgeSyncState, error)
-	ListForgeSyncStates(ctx context.Context, forgeKind domain.ForgeKind, repo string) ([]domain.ForgeSyncState, error)
-	UpdateForgeSyncState(ctx context.Context, upd store.ForgeSyncUpdate) (domain.ForgeSyncState, error)
+	store.TenantTxRunner
 }
 
 // ForgePR is the normalized pull request payload returned by a ForgeClient or
@@ -308,6 +305,15 @@ func extractStoryTrailers(text string) []string {
 	return out
 }
 
+// TenantForgeBinding binds a verified tenant to its forge kind, repositories,
+// and dedicated webhook HMAC secret (required for multi-tenant webhook routing).
+type TenantForgeBinding struct {
+	TenantID      domain.TenantID
+	ForgeKind     domain.ForgeKind
+	WebhookSecret string
+	Repositories  []string
+}
+
 // ForgeSyncConfig configures ForgeSyncService.
 type ForgeSyncConfig struct {
 	Store               ForgeSyncStore
@@ -315,11 +321,22 @@ type ForgeSyncConfig struct {
 	ForgeKind           domain.ForgeKind
 	WebhookSecret       string
 	Repositories        []string
+	TenantID            domain.TenantID
+	MultiTenant         bool
+	TenantBindings      []TenantForgeBinding
 	DeliveredByProvider func() map[string][]string
 	ProjectForPlanKey   func(planKey, repository string) string
 	OnDeliveriesChanged func(planKeys []string)
 	Now                 func() time.Time
 	Logger              *slog.Logger
+}
+
+type normalizedTenantForgeBinding struct {
+	tenantID      domain.TenantID
+	forgeKind     domain.ForgeKind
+	webhookSecret string
+	repositories  []string
+	repoSet       map[string]struct{}
 }
 
 // ForgeSyncService handles authenticated GitHub/Forgejo merge webhook ingestion
@@ -330,6 +347,9 @@ type ForgeSyncService struct {
 	forgeKind           domain.ForgeKind
 	webhookSecret       string
 	repositories        []string
+	tenantID            domain.TenantID
+	multiTenant         bool
+	tenantBindings      []normalizedTenantForgeBinding
 	deliveredByProvider func() map[string][]string
 	projectForPlanKey   func(planKey, repository string) string
 	onDeliveriesChanged func(planKeys []string)
@@ -377,12 +397,67 @@ func NewForgeSyncService(cfg ForgeSyncConfig) (*ForgeSyncService, error) {
 		fk = domain.ForgeKindGitHub
 	}
 
+	bindings := make([]normalizedTenantForgeBinding, 0, len(cfg.TenantBindings))
+	for _, b := range cfg.TenantBindings {
+		tid := b.TenantID.Normalized()
+		if err := tid.Validate(); err != nil {
+			return nil, err
+		}
+		bfk := b.ForgeKind
+		if bfk == "" {
+			bfk = fk
+		}
+		bSeen := make(map[string]struct{}, len(b.Repositories))
+		bRepos := make([]string, 0, len(b.Repositories))
+		for _, r := range b.Repositories {
+			clean := strings.TrimSpace(r)
+			if !strings.Contains(clean, "/") {
+				continue
+			}
+			if _, dup := bSeen[clean]; dup {
+				continue
+			}
+			bSeen[clean] = struct{}{}
+			bRepos = append(bRepos, clean)
+		}
+		sort.Strings(bRepos)
+		bindings = append(bindings, normalizedTenantForgeBinding{
+			tenantID:      tid,
+			forgeKind:     bfk,
+			webhookSecret: b.WebhookSecret,
+			repositories:  bRepos,
+			repoSet:       bSeen,
+		})
+	}
+
+	tenantID := cfg.TenantID.Normalized()
+	if cfg.MultiTenant {
+		if tenantID.IsEmpty() && len(bindings) == 0 {
+			return nil, domain.NewError(domain.ErrCodeValidation, "multi-tenant forge sync requires TenantID or TenantBindings")
+		}
+		if !tenantID.IsEmpty() {
+			if err := tenantID.Validate(); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if tenantID.IsEmpty() {
+			tenantID = domain.DefaultTenantID
+		}
+		if err := tenantID.Validate(); err != nil {
+			return nil, err
+		}
+	}
+
 	return &ForgeSyncService{
 		store:               cfg.Store,
 		client:              cfg.Client,
 		forgeKind:           fk,
 		webhookSecret:       cfg.WebhookSecret,
 		repositories:        repos,
+		tenantID:            tenantID,
+		multiTenant:         cfg.MultiTenant,
+		tenantBindings:      bindings,
 		deliveredByProvider: cfg.DeliveredByProvider,
 		projectForPlanKey:   cfg.ProjectForPlanKey,
 		onDeliveriesChanged: cfg.OnDeliveriesChanged,
@@ -555,6 +630,64 @@ type WebhookResult struct {
 	CreatedCount int              `json:"created_count"`
 }
 
+func (s *ForgeSyncService) verifyWebhookTenant(rawBody []byte, headers http.Header, forgeHint string) (domain.TenantID, domain.ForgeKind, map[string]struct{}, error) {
+	if len(s.tenantBindings) > 0 {
+		var lastErr error
+		hint := domain.ForgeKind(strings.ToLower(strings.TrimSpace(forgeHint)))
+		for _, b := range s.tenantBindings {
+			if hint != "" && b.forgeKind != "" && b.forgeKind != hint {
+				continue
+			}
+			if b.webhookSecret == "" {
+				continue
+			}
+			fk, err := VerifyWebhookSignature(rawBody, headers, b.webhookSecret, forgeHint)
+			if err == nil {
+				return b.tenantID, fk, b.repoSet, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return "", "", nil, lastErr
+		}
+		return "", "", nil, &WebhookAuthError{
+			Code:    "webhook_not_configured",
+			Message: "forge webhook secret is not configured",
+		}
+	}
+	fk, err := VerifyWebhookSignature(rawBody, headers, s.webhookSecret, forgeHint)
+	if err != nil {
+		return "", "", nil, err
+	}
+	tid := s.tenantID.Normalized()
+	if err := tid.Validate(); err != nil {
+		return "", "", nil, &WebhookAuthError{
+			Code:    "webhook_not_configured",
+			Message: "forge webhook tenant binding is not configured",
+		}
+	}
+	return tid, fk, nil, nil
+}
+
+func (s *ForgeSyncService) resolvePollTenant(ctx context.Context, repository string) (domain.TenantID, error) {
+	if tid, err := tenantIDFromContext(ctx, ""); err == nil {
+		return tid, nil
+	}
+	repo := strings.TrimSpace(repository)
+	for _, b := range s.tenantBindings {
+		if _, ok := b.repoSet[repo]; ok {
+			return b.tenantID, nil
+		}
+	}
+	if tid := s.tenantID.Normalized(); !tid.IsEmpty() {
+		if err := tid.Validate(); err != nil {
+			return "", err
+		}
+		return tid, nil
+	}
+	return "", domain.NewError(domain.ErrCodeForbidden, "forge poll requires a verified tenant context")
+}
+
 // HandleWebhook authenticates, deduplicates, and ingests a GitHub or Forgejo
 // merge webhook event.
 //
@@ -567,7 +700,7 @@ func (s *ForgeSyncService) HandleWebhook(
 	headers http.Header,
 	forgeHint string,
 ) (WebhookResult, error) {
-	forgeKind, err := VerifyWebhookSignature(rawBody, headers, s.webhookSecret, forgeHint)
+	tenantID, forgeKind, allowedRepos, err := s.verifyWebhookTenant(rawBody, headers, forgeHint)
 	if err != nil {
 		return WebhookResult{}, err
 	}
@@ -593,14 +726,27 @@ func (s *ForgeSyncService) HandleWebhook(
 	}
 
 	repo := extractRepoFullName(payload)
+	if len(allowedRepos) > 0 && repo != "" {
+		if _, ok := allowedRepos[repo]; !ok {
+			return WebhookResult{}, &WebhookAuthError{
+				Code:    "repository_not_bound",
+				Message: fmt.Sprintf("repository %q is not bound to verified webhook tenant", repo),
+			}
+		}
+	}
 
-	isNew, err := s.store.RecordWebhookEvent(ctx, domain.ForgeWebhookEvent{
-		ForgeKind:     forgeKind,
-		DeliveryID:    deliveryID,
-		EventType:     eventType,
-		Repository:    repo,
-		PayloadSHA256: bodySHA,
-		Status:        "processed",
+	var isNew bool
+	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		isNew, txErr = repos.Forge.RecordWebhookEvent(ctx, domain.ForgeWebhookEvent{
+			ForgeKind:     forgeKind,
+			DeliveryID:    deliveryID,
+			EventType:     eventType,
+			Repository:    repo,
+			PayloadSHA256: bodySHA,
+			Status:        "processed",
+		})
+		return txErr
 	})
 	if err != nil {
 		return WebhookResult{}, err
@@ -665,6 +811,14 @@ func (s *ForgeSyncService) HandleWebhook(
 	if !strings.Contains(repo, "/") {
 		return WebhookResult{}, &WebhookPayloadError{Message: "merged pull_request payload is missing repository.full_name"}
 	}
+	if len(allowedRepos) > 0 {
+		if _, ok := allowedRepos[repo]; !ok {
+			return WebhookResult{}, &WebhookAuthError{
+				Code:    "repository_not_bound",
+				Message: fmt.Sprintf("repository %q is not bound to verified webhook tenant", repo),
+			}
+		}
+	}
 	if pr.Number <= 0 {
 		return WebhookResult{}, &WebhookPayloadError{Message: "merged pull_request payload has invalid pull_request.number"}
 	}
@@ -694,49 +848,56 @@ func (s *ForgeSyncService) HandleWebhook(
 	if prURL == "" {
 		prURL = pr.URL
 	}
-	for _, attr := range attributions {
-		proj := ""
-		if s.projectForPlanKey != nil {
-			proj = s.projectForPlanKey(attr.PlanKey, repo)
-		}
-		rec, created, recErr := s.store.RecordDelivery(ctx, domain.Delivery{
-			Project:        proj,
-			PlanKey:        attr.PlanKey,
-			ForgeKind:      forgeKind,
-			Repository:     repo,
-			PRNumber:       pr.Number,
-			PRURL:          prURL,
-			PRTitle:        pr.Title,
-			HeadBranch:     pr.HeadBranch,
-			MergeCommitSHA: pr.MergeCommitSHA,
-			Attribution:    attr.Attribution,
-			Source:         domain.DeliverySourceWebhook,
-			DeliveryID:     deliveryID,
-			MergedAt:       pr.MergedAt,
-			Metadata: map[string]any{
-				"event_type": firstNonEmptyString(eventType, "pull_request"),
-				"action":     action,
-			},
-		})
-		if recErr != nil {
-			return WebhookResult{}, recErr
-		}
-		recorded = append(recorded, toDeliveryDTO(rec))
-		if created {
-			createdKeys = append(createdKeys, attr.PlanKey)
-		}
-	}
 
+	// Atomically record all attributed deliveries and the webhook receipt.
 	// CRITICAL INVARIANT: Record webhook receipt ONLY (last_delivery_id,
 	// last_webhook_at, synced_delta). NEVER pass CursorUpdatedAt or LastPRNumber!
 	now := s.nowFn().UTC()
-	if _, err := s.store.UpdateForgeSyncState(ctx, store.ForgeSyncUpdate{
-		ForgeKind:      forgeKind,
-		Repository:     repo,
-		LastDeliveryID: &deliveryID,
-		LastWebhookAt:  &now,
-		SyncedDelta:    len(createdKeys),
-	}); err != nil {
+	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		recorded = recorded[:0]
+		createdKeys = nil
+		for _, attr := range attributions {
+			proj := ""
+			if s.projectForPlanKey != nil {
+				proj = s.projectForPlanKey(attr.PlanKey, repo)
+			}
+			rec, created, recErr := repos.Execution.RecordDelivery(ctx, domain.Delivery{
+				Project:        proj,
+				PlanKey:        attr.PlanKey,
+				ForgeKind:      forgeKind,
+				Repository:     repo,
+				PRNumber:       pr.Number,
+				PRURL:          prURL,
+				PRTitle:        pr.Title,
+				HeadBranch:     pr.HeadBranch,
+				MergeCommitSHA: pr.MergeCommitSHA,
+				Attribution:    attr.Attribution,
+				Source:         domain.DeliverySourceWebhook,
+				DeliveryID:     deliveryID,
+				MergedAt:       pr.MergedAt,
+				Metadata: map[string]any{
+					"event_type": firstNonEmptyString(eventType, "pull_request"),
+					"action":     action,
+				},
+			})
+			if recErr != nil {
+				return recErr
+			}
+			recorded = append(recorded, toDeliveryDTO(rec))
+			if created {
+				createdKeys = append(createdKeys, attr.PlanKey)
+			}
+		}
+		_, updErr := repos.Forge.UpdateForgeSyncState(ctx, store.ForgeSyncUpdate{
+			ForgeKind:      forgeKind,
+			Repository:     repo,
+			LastDeliveryID: &deliveryID,
+			LastWebhookAt:  &now,
+			SyncedDelta:    len(createdKeys),
+		})
+		return updErr
+	})
+	if err != nil {
 		return WebhookResult{}, err
 	}
 
@@ -805,9 +966,19 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 		}
 	}
 
+	tenantID, err := s.resolvePollTenant(ctx, repo)
+	if err != nil {
+		return PollResult{}, err
+	}
+
 	var cursorTS string
 	var lastPR int
-	existingState, err := s.store.GetForgeSyncState(ctx, kind, repo)
+	var existingState domain.ForgeSyncState
+	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var getErr error
+		existingState, getErr = repos.Forge.GetForgeSyncState(ctx, kind, repo)
+		return getErr
+	})
 	if err == nil {
 		cursorTS = existingState.CursorUpdatedAt
 		lastPR = existingState.LastPRNumber
@@ -821,11 +992,14 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 			s.recordRateLimit(kind, repo, rlErr, now)
 		}
 		errMsg := err.Error()
-		_, _ = s.store.UpdateForgeSyncState(ctx, store.ForgeSyncUpdate{
-			ForgeKind:  kind,
-			Repository: repo,
-			LastPollAt: &now,
-			LastError:  &errMsg,
+		_ = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			_, updErr := repos.Forge.UpdateForgeSyncState(ctx, store.ForgeSyncUpdate{
+				ForgeKind:  kind,
+				Repository: repo,
+				LastPollAt: &now,
+				LastError:  &errMsg,
+			})
+			return updErr
 		})
 		return PollResult{}, err
 	}
@@ -897,7 +1071,10 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 				}
 				errMsg := fetchErr.Error()
 				upd.LastError = &errMsg
-				_, _ = s.store.UpdateForgeSyncState(ctx, upd)
+				_ = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+					_, updErr := repos.Forge.UpdateForgeSyncState(ctx, upd)
+					return updErr
+				})
 				if len(createdKeys) > 0 && s.onDeliveriesChanged != nil {
 					s.onDeliveriesChanged(createdKeys)
 				}
@@ -911,32 +1088,45 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 		if prURL == "" {
 			prURL = c.pr.URL
 		}
-		for _, attr := range attributions {
-			proj := ""
-			if s.projectForPlanKey != nil {
-				proj = s.projectForPlanKey(attr.PlanKey, repo)
+		if len(attributions) > 0 {
+			var prRecorded []DeliveryDTO
+			var prCreated []string
+			if txErr := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+				prRecorded = make([]DeliveryDTO, 0, len(attributions))
+				prCreated = nil
+				for _, attr := range attributions {
+					proj := ""
+					if s.projectForPlanKey != nil {
+						proj = s.projectForPlanKey(attr.PlanKey, repo)
+					}
+					rec, created, recErr := repos.Execution.RecordDelivery(ctx, domain.Delivery{
+						Project:        proj,
+						PlanKey:        attr.PlanKey,
+						ForgeKind:      kind,
+						Repository:     repo,
+						PRNumber:       c.num,
+						PRURL:          prURL,
+						PRTitle:        c.pr.Title,
+						HeadBranch:     c.pr.HeadBranch,
+						MergeCommitSHA: c.pr.MergeCommitSHA,
+						Attribution:    attr.Attribution,
+						Source:         domain.DeliverySourcePoll,
+						MergedAt:       c.pr.MergedAt,
+					})
+					if recErr != nil {
+						return recErr
+					}
+					prRecorded = append(prRecorded, toDeliveryDTO(rec))
+					if created {
+						prCreated = append(prCreated, attr.PlanKey)
+					}
+				}
+				return nil
+			}); txErr != nil {
+				return PollResult{}, txErr
 			}
-			rec, created, recErr := s.store.RecordDelivery(ctx, domain.Delivery{
-				Project:        proj,
-				PlanKey:        attr.PlanKey,
-				ForgeKind:      kind,
-				Repository:     repo,
-				PRNumber:       c.num,
-				PRURL:          prURL,
-				PRTitle:        c.pr.Title,
-				HeadBranch:     c.pr.HeadBranch,
-				MergeCommitSHA: c.pr.MergeCommitSHA,
-				Attribution:    attr.Attribution,
-				Source:         domain.DeliverySourcePoll,
-				MergedAt:       c.pr.MergedAt,
-			})
-			if recErr != nil {
-				return PollResult{}, recErr
-			}
-			recorded = append(recorded, toDeliveryDTO(rec))
-			if created {
-				createdKeys = append(createdKeys, attr.PlanKey)
-			}
+			recorded = append(recorded, prRecorded...)
+			createdKeys = append(createdKeys, prCreated...)
 		}
 
 		if c.ts != "" {
@@ -966,7 +1156,12 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 	if maxPR > 0 {
 		upd.LastPRNumber = &maxPR
 	}
-	syncState, err := s.store.UpdateForgeSyncState(ctx, upd)
+	var syncState domain.ForgeSyncState
+	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var updErr error
+		syncState, updErr = repos.Forge.UpdateForgeSyncState(ctx, upd)
+		return updErr
+	})
 	if err != nil {
 		return PollResult{}, err
 	}
@@ -1033,23 +1228,93 @@ func (s *ForgeSyncService) RunPollLoop(ctx context.Context, interval time.Durati
 }
 
 func (s *ForgeSyncService) runPollPass(ctx context.Context) {
-	if len(s.repositories) == 0 || s.client == nil {
+	if s.client == nil {
 		return
 	}
-	results, err := s.PollAll(ctx, nil)
-	if err != nil {
-		s.log.Warn("forge poll cycle failed", slog.String("error", err.Error()))
+	if len(s.tenantBindings) > 0 {
+		for _, b := range s.tenantBindings {
+			if len(b.repositories) == 0 {
+				continue
+			}
+			tCtx := ContextWithTenantID(ctx, b.tenantID)
+			results, err := s.PollAll(tCtx, b.repositories)
+			if err != nil {
+				s.log.Warn("forge poll cycle failed",
+					slog.String("tenant_id", string(b.tenantID)),
+					slog.String("error", err.Error()),
+				)
+				continue
+			}
+			created := 0
+			for _, r := range results {
+				created += r.CreatedCount
+			}
+			if created > 0 {
+				s.log.Info("forge poll cycle recorded deliveries",
+					slog.String("tenant_id", string(b.tenantID)),
+					slog.Int("repositories", len(results)),
+					slog.Int("created_count", created),
+				)
+			}
+		}
 		return
 	}
-	created := 0
-	for _, r := range results {
-		created += r.CreatedCount
+	if len(s.repositories) == 0 {
+		return
 	}
-	if created > 0 {
-		s.log.Info("forge poll cycle recorded deliveries",
-			slog.Int("repositories", len(results)),
-			slog.Int("created_count", created),
-		)
+	if !s.tenantID.IsEmpty() {
+		results, err := s.PollAll(ContextWithTenantID(ctx, s.tenantID), nil)
+		if err != nil {
+			s.log.Warn("forge poll cycle failed", slog.String("error", err.Error()))
+			return
+		}
+		created := 0
+		for _, r := range results {
+			created += r.CreatedCount
+		}
+		if created > 0 {
+			s.log.Info("forge poll cycle recorded deliveries",
+				slog.String("tenant_id", string(s.tenantID)),
+				slog.Int("repositories", len(results)),
+				slog.Int("created_count", created),
+			)
+		}
+		return
+	}
+	if sys, ok := s.store.(SystemStore); ok {
+		var tenants []domain.Tenant
+		if err := sys.System(ctx, func(sysRepos system.Repos) error {
+			var listErr error
+			tenants, listErr = sysRepos.Tenants.ListTenants(ctx)
+			return listErr
+		}); err != nil {
+			s.log.Warn("forge poll failed to enumerate tenants", slog.String("error", err.Error()))
+			return
+		}
+		for _, t := range tenants {
+			if t.Status != domain.TenantStatusActive {
+				continue
+			}
+			results, err := s.PollAll(ContextWithTenantID(ctx, t.ID), nil)
+			if err != nil {
+				s.log.Warn("forge poll cycle failed",
+					slog.String("tenant_id", string(t.ID)),
+					slog.String("error", err.Error()),
+				)
+				continue
+			}
+			created := 0
+			for _, r := range results {
+				created += r.CreatedCount
+			}
+			if created > 0 {
+				s.log.Info("forge poll cycle recorded deliveries",
+					slog.String("tenant_id", string(t.ID)),
+					slog.Int("repositories", len(results)),
+					slog.Int("created_count", created),
+				)
+			}
+		}
 	}
 }
 
@@ -1080,6 +1345,10 @@ func RegisterForgeSyncRoutes(mux *http.ServeMux, auth *Authenticator, svc *Forge
 }
 
 func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	var body struct {
 		Repositories []string `json:"repositories"`
 	}
@@ -1096,7 +1365,12 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 		writeDomainError(w, err)
 		return
 	}
-	states, err := svc.store.ListForgeSyncStates(r.Context(), "", "")
+	var states []domain.ForgeSyncState
+	err = svc.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var listErr error
+		states, listErr = repos.Forge.ListForgeSyncStates(r.Context(), "", "")
+		return listErr
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return

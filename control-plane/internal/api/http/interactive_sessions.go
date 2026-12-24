@@ -19,6 +19,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -31,26 +32,17 @@ const (
 	subscriberChannelBuffer       = 256
 )
 
-// InteractiveSessionStore abstracts CNPG/SQLite persistence for interactive
-// sandbox sessions, grants, and ordered lifecycle events. *store.Store
-// satisfies this interface directly.
+// InteractiveSessionStore abstracts tenant-scoped CNPG/SQLite persistence for
+// interactive sandbox sessions, grants, and ordered lifecycle events.
+// *store.Store satisfies this interface directly.
 type InteractiveSessionStore interface {
-	CreateSession(ctx context.Context, sess domain.Session) (domain.Session, error)
-	GetSession(ctx context.Context, sessionID string) (domain.Session, error)
-	ListSessions(ctx context.Context, filter store.SessionFilter) ([]domain.Session, error)
-	UpdateSession(ctx context.Context, sessionID string, patch store.SessionPatch) (domain.Session, error)
-	DeleteSession(ctx context.Context, sessionID string) (bool, error)
-	ListIdleSessions(ctx context.Context, now time.Time) ([]domain.Session, error)
-	RecordSessionGrant(ctx context.Context, grant domain.SessionGrant) (domain.SessionGrant, error)
-	ListSessionGrants(ctx context.Context, sessionID string, activeOnly bool, now time.Time) ([]domain.SessionGrant, error)
-	AppendSessionEvent(ctx context.Context, sessionID, eventType string, payload map[string]any) (domain.SessionEvent, error)
-	ListSessionEvents(ctx context.Context, sessionID string, afterSeq int64, limit int) ([]domain.SessionEvent, error)
+	store.TenantTxRunner
 }
 
 // EscalationStore optionally persists runtime attention_items produced by
 // POST /api/v1/sessions/{id}/escalate. *store.Store satisfies this interface.
 type EscalationStore interface {
-	CreateAttentionItem(ctx context.Context, item domain.AttentionItem) (domain.AttentionItem, bool, error)
+	store.TenantTxRunner
 }
 
 // OTLPSpan describes one interactive-session trace span exported to OpenObserve.
@@ -229,6 +221,8 @@ type InteractiveSessionConfig struct {
 	BrokerClient        *http.Client
 	DeployEnv           string
 	DefaultModel        string
+	MultiTenant         bool
+	DefaultTenantID     domain.TenantID
 	Logger              *slog.Logger
 	Clock               func() time.Time
 	AllowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
@@ -445,6 +439,7 @@ type InteractiveSessionManager struct {
 	brokerClient        *http.Client
 	deployEnv           string
 	defaultModel        string
+	defaultTenantID     domain.TenantID
 	log                 *slog.Logger
 	clock               func() time.Time
 	allowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
@@ -498,6 +493,12 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 	if brokerClient == nil {
 		brokerClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	defTenant := cfg.DefaultTenantID.Normalized()
+	if cfg.MultiTenant {
+		defTenant = ""
+	} else if defTenant.IsEmpty() {
+		defTenant = domain.DefaultTenantID
+	}
 	return &InteractiveSessionManager{
 		store:               cfg.Store,
 		escalations:         escalations,
@@ -510,6 +511,7 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		brokerClient:        brokerClient,
 		deployEnv:           strings.TrimSpace(cfg.DeployEnv),
 		defaultModel:        defModel,
+		defaultTenantID:     defTenant,
 		log:                 log,
 		clock:               clk,
 		allowedModelsFn:     cfg.AllowedModelsFn,
@@ -557,6 +559,10 @@ func (m *InteractiveSessionManager) FilesPolicy() *filespolicy.Engine {
 func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain.Principal, req CreateSessionRequest) (CreateSessionResponse, error) {
 	if !principal.IsAuthenticated() {
 		return CreateSessionResponse{}, newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
+	}
+	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	if err != nil {
+		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	if m.filesPolicy == nil {
 		return CreateSessionResponse{}, newSessionError(http.StatusForbidden, "files_policy_unconfigured", "session files policy is not configured")
@@ -666,24 +672,29 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	// Persist the session row BEFORE triggering Hatchet interactive:sandbox-lease
 	// so fast worker callbacks (POST /api/v1/sessions/{id}/broker) never race
 	// ahead of the initial INSERT and hit 404 session_not_found.
-	created, err := m.store.CreateSession(ctx, domain.Session{
-		ID:                 sid,
-		OwnerPrincipal:     principal.CanonicalID(),
-		OwnerKey:           principal.Key(),
-		OwnerGroups:        slices.Clone(principal.Groups),
-		Profile:            validated.Profile,
-		WorkClass:          validated.WorkClass,
-		Status:             domain.SessionStatusCreating,
-		WorkspaceURI:       primaryURI,
-		WorkspaceBindings:  bindingsMaps,
-		Model:              effModel,
-		Provider:           effProvider,
-		Nested:             placement.Nested,
-		Backend:            placement.Backend,
-		ACPSessionID:       sid,
-		CapabilityGrant:    grantSummary,
-		IdleTimeoutSeconds: effIdle,
-		Metadata:           meta,
+	var created domain.Session
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		created, txErr = repos.Sessions.CreateSession(ctx, domain.Session{
+			ID:                 sid,
+			OwnerPrincipal:     principal.CanonicalID(),
+			OwnerKey:           principal.Key(),
+			OwnerGroups:        slices.Clone(principal.Groups),
+			Profile:            validated.Profile,
+			WorkClass:          validated.WorkClass,
+			Status:             domain.SessionStatusCreating,
+			WorkspaceURI:       primaryURI,
+			WorkspaceBindings:  bindingsMaps,
+			Model:              effModel,
+			Provider:           effProvider,
+			Nested:             placement.Nested,
+			Backend:            placement.Backend,
+			ACPSessionID:       sid,
+			CapabilityGrant:    grantSummary,
+			IdleTimeoutSeconds: effIdle,
+			Metadata:           meta,
+		})
+		return txErr
 	})
 	if err != nil {
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
@@ -693,7 +704,10 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	if err != nil {
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if _, delErr := m.store.DeleteSession(delCtx, sid); delErr != nil {
+		if delErr := m.store.WithTx(delCtx, tenantID, func(repos store.Repos) error {
+			_, derr := repos.Sessions.DeleteSession(delCtx, sid)
+			return derr
+		}); delErr != nil {
 			m.log.Warn("interactive session cleanup failed after StartLease error",
 				slog.String("session_id", sid),
 				slog.String("error", delErr.Error()),
@@ -702,46 +716,62 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 
-	// Merge lease handle fields without clobbering BrokerURL/SandboxID/WorkerID
-	// already registered by an in-flight worker callback.
-	cur, curErr := m.store.GetSession(ctx, sid)
-	mergedMeta := make(map[string]any, len(meta)+1)
-	maps.Copy(mergedMeta, meta)
-	if curErr == nil && len(cur.Metadata) > 0 {
-		maps.Copy(mergedMeta, cur.Metadata)
-	}
-	mergedMeta["warm_pool"] = handle.WarmPool
+	// Atomically merge lease handle fields without clobbering BrokerURL/SandboxID/WorkerID
+	// already registered by an in-flight worker callback, and emit the initial state event.
+	var stateEv domain.SessionEvent
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		cur, curErr := repos.Sessions.GetSession(ctx, sid)
+		mergedMeta := make(map[string]any, len(meta)+1)
+		maps.Copy(mergedMeta, meta)
+		if curErr == nil && len(cur.Metadata) > 0 {
+			maps.Copy(mergedMeta, cur.Metadata)
+		}
+		mergedMeta["warm_pool"] = handle.WarmPool
 
-	runningStatus := domain.SessionStatusRunning
-	patch := store.SessionPatch{
-		Status:   &runningStatus,
-		Metadata: mergedMeta,
-	}
-	if handle.Backend != "" && (curErr != nil || cur.Backend == "") {
-		b := handle.Backend
-		patch.Backend = &b
-	}
-	if handle.WorkerID != "" && (curErr != nil || cur.WorkerID == "") {
-		w := handle.WorkerID
-		patch.WorkerID = &w
-	}
-	if handle.HatchetRunID != "" {
-		r := handle.HatchetRunID
-		patch.HatchetRunID = &r
-	}
-	if handle.SandboxID != "" && (curErr != nil || cur.SandboxID == "") {
-		sb := handle.SandboxID
-		patch.SandboxID = &sb
-	}
-	if handle.BrokerURL != "" && (curErr != nil || cur.BrokerURL == "") {
-		bu := handle.BrokerURL
-		patch.BrokerURL = &bu
-	}
-	if acpID := strings.TrimSpace(handle.ACPSessionID); acpID != "" {
-		patch.ACPSessionID = &acpID
-	}
-
-	created, err = m.store.UpdateSession(ctx, sid, patch)
+		runningStatus := domain.SessionStatusRunning
+		patch := store.InteractiveSessionUpdate{
+			Status:   &runningStatus,
+			Metadata: mergedMeta,
+		}
+		if handle.Backend != "" && (curErr != nil || cur.Backend == "") {
+			b := handle.Backend
+			patch.Backend = &b
+		}
+		if handle.WorkerID != "" && (curErr != nil || cur.WorkerID == "") {
+			w := handle.WorkerID
+			patch.WorkerID = &w
+		}
+		if handle.HatchetRunID != "" {
+			r := handle.HatchetRunID
+			patch.HatchetRunID = &r
+		}
+		if handle.SandboxID != "" && (curErr != nil || cur.SandboxID == "") {
+			sb := handle.SandboxID
+			patch.SandboxID = &sb
+		}
+		if handle.BrokerURL != "" && (curErr != nil || cur.BrokerURL == "") {
+			bu := handle.BrokerURL
+			patch.BrokerURL = &bu
+		}
+		if acpID := strings.TrimSpace(handle.ACPSessionID); acpID != "" {
+			patch.ACPSessionID = &acpID
+		}
+		var updErr error
+		created, updErr = repos.Sessions.UpdateSession(ctx, sid, patch)
+		if updErr != nil {
+			return updErr
+		}
+		stateEv, _ = repos.Sessions.AppendSessionEvent(ctx, sid, "state", map[string]any{
+			"type":        "state",
+			"floor":       "human",
+			"sessionId":   created.ACPSessionID,
+			"sessionMode": SessionModeInteractive,
+			"status":      string(created.Status),
+			"backend":     created.Backend,
+			"workerId":    created.WorkerID,
+		})
+		return nil
+	})
 	if err != nil {
 		// Best-effort cleanup of the started Hatchet lease and row so no orphan sandbox leaks.
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -753,19 +783,15 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 				slog.String("error", stopErr.Error()),
 			)
 		}
-		_, _ = m.store.DeleteSession(stopCtx, sid)
+		_ = m.store.WithTx(stopCtx, tenantID, func(repos store.Repos) error {
+			_, derr := repos.Sessions.DeleteSession(stopCtx, sid)
+			return derr
+		})
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
-
-	m.emitEvent(ctx, sid, "state", map[string]any{
-		"type":        "state",
-		"floor":       "human",
-		"sessionId":   created.ACPSessionID,
-		"sessionMode": SessionModeInteractive,
-		"status":      string(created.Status),
-		"backend":     created.Backend,
-		"workerId":    created.WorkerID,
-	})
+	if stateEv.Seq > 0 {
+		m.broadcastEvent(sid, stateEv)
+	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.create",
 		SessionID: sid,
@@ -805,7 +831,11 @@ func (m *InteractiveSessionManager) List(ctx context.Context, principal domain.P
 	if !principal.IsAuthenticated() {
 		return nil, newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
 	}
-	filter := store.SessionFilter{
+	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	if err != nil {
+		return nil, mapPolicyOrStoreErr(err)
+	}
+	filter := store.InteractiveSessionFilter{
 		OwnerPrincipal: principal.CanonicalID(),
 		Profile:        strings.TrimSpace(opts.Profile),
 		Limit:          opts.Limit,
@@ -820,7 +850,12 @@ func (m *InteractiveSessionManager) List(ctx context.Context, principal domain.P
 		}
 		filter.Status = ds
 	}
-	rows, err := m.store.ListSessions(ctx, filter)
+	var rows []domain.Session
+	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		rows, listErr = repos.Sessions.ListSessions(ctx, filter)
+		return listErr
+	})
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -833,11 +868,16 @@ func (m *InteractiveSessionManager) List(ctx context.Context, principal domain.P
 
 // Get returns a session and its active grants after enforcing owner/approver ACLs.
 func (m *InteractiveSessionManager) Get(ctx context.Context, principal domain.Principal, sessionID string) (SessionDTO, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return SessionDTO{}, err
 	}
-	grants, err := m.store.ListSessionGrants(ctx, sess.ID, true, m.clock().UTC())
+	var grants []domain.SessionGrant
+	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, m.clock().UTC())
+		return listErr
+	})
 	if err != nil {
 		return SessionDTO{}, mapPolicyOrStoreErr(err)
 	}
@@ -846,12 +886,13 @@ func (m *InteractiveSessionManager) Get(ctx context.Context, principal domain.Pr
 
 // GetDomainSession returns the raw domain.Session after enforcing owner/approver ACLs.
 func (m *InteractiveSessionManager) GetDomainSession(ctx context.Context, principal domain.Principal, sessionID string) (domain.Session, error) {
-	return m.requireAccess(ctx, principal, sessionID)
+	sess, _, err := m.requireAccess(ctx, principal, sessionID)
+	return sess, err
 }
 
 // Delete stops any running lease and removes the session, its grants, and events.
 func (m *InteractiveSessionManager) Delete(ctx context.Context, principal domain.Principal, sessionID string) (DeleteSessionResponse, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return DeleteSessionResponse{}, err
 	}
@@ -860,7 +901,10 @@ func (m *InteractiveSessionManager) Delete(ctx context.Context, principal domain
 			return DeleteSessionResponse{}, mapPolicyOrStoreErr(err)
 		}
 	}
-	if _, err := m.store.DeleteSession(ctx, sess.ID); err != nil {
+	if err := m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		_, derr := repos.Sessions.DeleteSession(ctx, sess.ID)
+		return derr
+	}); err != nil {
 		return DeleteSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	m.cancelActiveTurn(sess.ID)
@@ -872,7 +916,7 @@ func (m *InteractiveSessionManager) Delete(ctx context.Context, principal domain
 
 // Checkpoint checkpoints a running/hibernated session and optionally hibernates it.
 func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal domain.Principal, sessionID string, hibernate bool) (CheckpointSessionResponse, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return CheckpointSessionResponse{}, err
 	}
@@ -888,7 +932,7 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 	if hibernate || res.Hibernated {
 		nextStatus = domain.SessionStatusHibernated
 	}
-	patch := store.SessionPatch{
+	patch := store.InteractiveSessionUpdate{
 		Status:        &nextStatus,
 		CheckpointRef: &res.CheckpointRef,
 		TouchActivity: !hibernate,
@@ -899,17 +943,31 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 		patch.SandboxID = &empty
 		patch.BrokerURL = &empty
 	}
-	updated, err := m.store.UpdateSession(ctx, sess.ID, patch)
+	var (
+		updated domain.Session
+		ckptEv  domain.SessionEvent
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, patch)
+		if txErr != nil {
+			return txErr
+		}
+		ckptEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "checkpoint", map[string]any{
+			"type":          "checkpoint",
+			"sessionId":     updated.ACPSessionID,
+			"checkpointRef": res.CheckpointRef,
+			"hibernated":    nextStatus == domain.SessionStatusHibernated,
+			"status":        string(nextStatus),
+		})
+		return nil
+	})
 	if err != nil {
 		return CheckpointSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
-	m.emitEvent(ctx, sess.ID, "checkpoint", map[string]any{
-		"type":          "checkpoint",
-		"sessionId":     updated.ACPSessionID,
-		"checkpointRef": res.CheckpointRef,
-		"hibernated":    nextStatus == domain.SessionStatusHibernated,
-		"status":        string(nextStatus),
-	})
+	if ckptEv.Seq > 0 {
+		m.broadcastEvent(sess.ID, ckptEv)
+	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.checkpoint",
 		SessionID: sess.ID,
@@ -940,7 +998,7 @@ func (m *InteractiveSessionManager) Hibernate(ctx context.Context, principal dom
 // Resume ensures sessionID is running, transparently resuming hibernated
 // sessions via Hatchet v1 with capability-only placement.
 func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain.Principal, sessionID string) (domain.Session, bool, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return domain.Session{}, false, err
 	}
@@ -956,7 +1014,10 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 
 	startTime := m.clock().UTC()
 	resumingStatus := domain.SessionStatusResuming
-	if _, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{Status: &resumingStatus}); err != nil {
+	if err := m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		_, updErr := repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{Status: &resumingStatus})
+		return updErr
+	}); err != nil {
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
 	}
 
@@ -990,34 +1051,50 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 		// Revert to hibernated on lease failure if previously hibernated.
 		if sess.Status == domain.SessionStatusHibernated {
 			hib := domain.SessionStatusHibernated
-			_, _ = m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{Status: &hib})
+			_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+				_, updErr := repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{Status: &hib})
+				return updErr
+			})
 		}
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
 	}
 
 	runningStatus := domain.SessionStatusRunning
-	updated, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{
-		Status:        &runningStatus,
-		Backend:       &handle.Backend,
-		WorkerID:      &handle.WorkerID,
-		HatchetRunID:  &handle.HatchetRunID,
-		SandboxID:     &handle.SandboxID,
-		BrokerURL:     &handle.BrokerURL,
-		TouchActivity: true,
-		Metadata:      map[string]any{"resumed_from": sess.CheckpointRef},
+	var (
+		updated  domain.Session
+		resumeEv domain.SessionEvent
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+			Status:        &runningStatus,
+			Backend:       &handle.Backend,
+			WorkerID:      &handle.WorkerID,
+			HatchetRunID:  &handle.HatchetRunID,
+			SandboxID:     &handle.SandboxID,
+			BrokerURL:     &handle.BrokerURL,
+			TouchActivity: true,
+			Metadata:      map[string]any{"resumed_from": sess.CheckpointRef},
+		})
+		if txErr != nil {
+			return txErr
+		}
+		resumeEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "resumed", map[string]any{
+			"type":          "resumed",
+			"sessionId":     updated.ACPSessionID,
+			"checkpointRef": sess.CheckpointRef,
+			"backend":       updated.Backend,
+			"workerId":      updated.WorkerID,
+			"status":        string(updated.Status),
+		})
+		return nil
 	})
 	if err != nil {
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
 	}
-
-	m.emitEvent(ctx, sess.ID, "resumed", map[string]any{
-		"type":          "resumed",
-		"sessionId":     updated.ACPSessionID,
-		"checkpointRef": sess.CheckpointRef,
-		"backend":       updated.Backend,
-		"workerId":      updated.WorkerID,
-		"status":        string(updated.Status),
-	})
+	if resumeEv.Seq > 0 {
+		m.broadcastEvent(sess.ID, resumeEv)
+	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.resume",
 		SessionID: sess.ID,
@@ -1036,7 +1113,7 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 
 // Stop stops a running session via Hatchet v1 and marks it stopped.
 func (m *InteractiveSessionManager) Stop(ctx context.Context, principal domain.Principal, sessionID, reason string) (StopSessionResponse, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return StopSessionResponse{}, err
 	}
@@ -1058,23 +1135,37 @@ func (m *InteractiveSessionManager) Stop(ctx context.Context, principal domain.P
 	m.deleteBrokerToken(sess.ID)
 	stoppedStatus := domain.SessionStatusStopped
 	empty := ""
-	updated, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{
-		Status:        &stoppedStatus,
-		CheckpointRef: &ckptRef,
-		SandboxID:     &empty,
-		BrokerURL:     &empty,
-		Metadata:      map[string]any{"stop_reason": cleanReason},
+	var (
+		updated domain.Session
+		endedEv domain.SessionEvent
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+			Status:        &stoppedStatus,
+			CheckpointRef: &ckptRef,
+			SandboxID:     &empty,
+			BrokerURL:     &empty,
+			Metadata:      map[string]any{"stop_reason": cleanReason},
+		})
+		if txErr != nil {
+			return txErr
+		}
+		endedEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "ended", map[string]any{
+			"type":          "ended",
+			"sessionId":     updated.ACPSessionID,
+			"status":        string(updated.Status),
+			"checkpointRef": ckptRef,
+			"reason":        cleanReason,
+		})
+		return nil
 	})
 	if err != nil {
 		return StopSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
-	m.emitEvent(ctx, sess.ID, "ended", map[string]any{
-		"type":          "ended",
-		"sessionId":     updated.ACPSessionID,
-		"status":        string(updated.Status),
-		"checkpointRef": ckptRef,
-		"reason":        cleanReason,
-	})
+	if endedEv.Seq > 0 {
+		m.broadcastEvent(sess.ID, endedEv)
+	}
 	m.log.Info("interactive session stopped", slog.String("session_id", sess.ID), slog.String("reason", cleanReason))
 	return StopSessionResponse{
 		Session:       sessionToDTO(updated, nil),
@@ -1085,7 +1176,7 @@ func (m *InteractiveSessionManager) Stop(ctx context.Context, principal domain.P
 // Grant records a time-bounded runtime grant on sessionID and optionally issues
 // a group-scoped HMAC-signed filespolicy capability grant (fg1.*).
 func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.Principal, sessionID string, req GrantSessionRequest) (GrantSessionResponse, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return GrantSessionResponse{}, err
 	}
@@ -1143,30 +1234,43 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 	}
 
 	now := m.clock().UTC()
-	rec, err := m.store.RecordSessionGrant(ctx, domain.SessionGrant{
-		SessionID: sess.ID,
-		GrantKind: storeKind,
-		Target:    strings.TrimSpace(req.Target),
-		GrantedBy: principal.Key(),
-		Reason:    strings.TrimSpace(req.Reason),
-		ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
+	var (
+		rec     domain.SessionGrant
+		active  []domain.SessionGrant
+		grantEv domain.SessionEvent
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		rec, txErr = repos.Sessions.RecordSessionGrant(ctx, domain.SessionGrant{
+			SessionID: sess.ID,
+			GrantKind: storeKind,
+			Target:    strings.TrimSpace(req.Target),
+			GrantedBy: principal.Key(),
+			Reason:    strings.TrimSpace(req.Reason),
+			ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
+		})
+		if txErr != nil {
+			return txErr
+		}
+		active, txErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now)
+		if txErr != nil {
+			return txErr
+		}
+		grantEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "grant", map[string]any{
+			"type":      "grant",
+			"sessionId": sess.ACPSessionID,
+			"grant":     grantToDTO(rec),
+		})
+		return nil
 	})
-	if err != nil {
-		return GrantSessionResponse{}, mapPolicyOrStoreErr(err)
-	}
-
-	active, err := m.store.ListSessionGrants(ctx, sess.ID, true, now)
 	if err != nil {
 		return GrantSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	grantDTO := grantToDTO(rec)
 	activeDTOs := grantsToDTOs(active)
-
-	m.emitEvent(ctx, sess.ID, "grant", map[string]any{
-		"type":      "grant",
-		"sessionId": sess.ACPSessionID,
-		"grant":     grantDTO,
-	})
+	if grantEv.Seq > 0 {
+		m.broadcastEvent(sess.ID, grantEv)
+	}
 	return GrantSessionResponse{
 		Grant:           grantDTO,
 		ActiveGrants:    activeDTOs,
@@ -1184,7 +1288,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 	}
 	switch op {
 	case "state":
-		sess, err := m.requireAccess(ctx, principal, sessionID)
+		sess, _, err := m.requireAccess(ctx, principal, sessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -1216,16 +1320,27 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		if text == "" {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_command", "steer requires text")
 		}
+		tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+		if err != nil {
+			return nil, mapPolicyOrStoreErr(err)
+		}
 		sess, resumed, err := m.Resume(ctx, principal, sessionID)
 		if err != nil {
 			return nil, err
 		}
-		_, _ = m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{TouchActivity: true})
-		m.emitEvent(ctx, sess.ID, "steer", map[string]any{
-			"type":      "steer",
-			"sessionId": sess.ACPSessionID,
-			"text":      text,
+		var steerEv domain.SessionEvent
+		_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
+			steerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "steer", map[string]any{
+				"type":      "steer",
+				"sessionId": sess.ACPSessionID,
+				"text":      text,
+			})
+			return nil
 		})
+		if steerEv.Seq > 0 {
+			m.broadcastEvent(sess.ID, steerEv)
+		}
 		return map[string]any{
 			"type":        "state",
 			"floor":       "human",
@@ -1238,7 +1353,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		if _, err := m.CancelPrompt(ctx, principal, sessionID); err != nil {
 			return nil, err
 		}
-		sess, err := m.requireAccess(ctx, principal, sessionID)
+		sess, _, err := m.requireAccess(ctx, principal, sessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -1250,7 +1365,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		}, nil
 
 	case "permit":
-		sess, err := m.requireAccess(ctx, principal, sessionID)
+		sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -1259,13 +1374,20 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		if reqID == "" || opt == "" {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_command", "permit requires id and option")
 		}
-		_, _ = m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{TouchActivity: true})
-		m.emitEvent(ctx, sess.ID, "permission_resolved", map[string]any{
-			"type":       "permission_resolved",
-			"id":         reqID,
-			"option":     opt,
-			"resolvedBy": principal.CanonicalID(),
+		var permEv domain.SessionEvent
+		_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
+			permEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "permission_resolved", map[string]any{
+				"type":       "permission_resolved",
+				"id":         reqID,
+				"option":     opt,
+				"resolvedBy": principal.CanonicalID(),
+			})
+			return nil
 		})
+		if permEv.Seq > 0 {
+			m.broadcastEvent(sess.ID, permEv)
+		}
 		return map[string]any{
 			"type":      "permission_resolved",
 			"id":        reqID,
@@ -1292,12 +1414,20 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	if cleanText == "" {
 		return nil, newSessionError(http.StatusBadRequest, "empty_prompt", "prompt text is required")
 	}
+	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	if err != nil {
+		return nil, mapPolicyOrStoreErr(err)
+	}
 
 	sess, resumed, err := m.Resume(ctx, principal, sessionID)
 	if err != nil {
 		return nil, err
 	}
-	sess, err = m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{TouchActivity: true})
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		sess, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
+		return txErr
+	})
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -1312,7 +1442,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	}()
 
 	emitUpdate := func(updateObj map[string]any) {
-		m.emitEvent(ctx, sess.ID, "update", map[string]any{
+		m.emitEvent(ctx, tenantID, sess.ID, "update", map[string]any{
 			"type":      "update",
 			"sessionId": sess.ACPSessionID,
 			"update":    updateObj,
@@ -1324,13 +1454,14 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 
 	var denied []map[string]any
 	var allowed []map[string]any
+	capCtx := ContextWithTenantID(ctx, tenantID)
 	for idx, treq := range req.ToolRequests {
 		toolName := firstNonEmpty(asString(treq["tool"]), "workspace_tool")
 		toolPath := asString(treq["path"])
 		extScope := asString(treq["external_scope"])
 		callID := firstNonEmpty(asString(treq["call_id"]), fmt.Sprintf("call-%d", idx+1))
 
-		ok, reason := m.CheckCapability(ctx, sess, toolName, toolPath, extScope)
+		ok, reason := m.CheckCapability(capCtx, sess, toolName, toolPath, extScope)
 		entry := map[string]any{
 			"call_id":        callID,
 			"tool":           toolName,
@@ -1441,13 +1572,20 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 		result["stopReason"] = "cancelled"
 	}
 
-	_, _ = m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{TouchActivity: true})
-	m.emitEvent(ctx, sess.ID, "result", map[string]any{
-		"type":      "result",
-		"op":        "prompt",
-		"sessionId": sess.ACPSessionID,
-		"result":    result,
+	var resultEv domain.SessionEvent
+	_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		_, _ = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
+		resultEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "result", map[string]any{
+			"type":      "result",
+			"op":        "prompt",
+			"sessionId": sess.ACPSessionID,
+			"result":    result,
+		})
+		return nil
 	})
+	if resultEv.Seq > 0 {
+		m.broadcastEvent(sess.ID, resultEv)
+	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.turn",
 		SessionID: sess.ID,
@@ -1472,7 +1610,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 // CancelPrompt cancels any in-flight prompt turn for sessionID and notifies the
 // sandbox broker if running.
 func (m *InteractiveSessionManager) CancelPrompt(ctx context.Context, principal domain.Principal, sessionID string) (map[string]any, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1482,7 +1620,7 @@ func (m *InteractiveSessionManager) CancelPrompt(ctx context.Context, principal 
 		defer cancel()
 		_ = m.postBrokerCommand(bctx, sess.ID, sess.BrokerURL, map[string]any{"op": "interrupt"})
 	}
-	m.emitEvent(ctx, sess.ID, "cancelled", map[string]any{
+	m.emitEvent(ctx, tenantID, sess.ID, "cancelled", map[string]any{
 		"type":      "cancelled",
 		"sessionId": sess.ACPSessionID,
 	})
@@ -1498,7 +1636,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 	configID string,
 	value any,
 ) ([]ConfigOptionDTO, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1531,16 +1669,21 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		if p, _, ok := strings.Cut(modelVal, "/"); ok {
 			prov = p
 		}
-		updated, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{
-			Model:         &modelVal,
-			Provider:      &prov,
-			TouchActivity: true,
+		var updated domain.Session
+		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			var txErr error
+			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+				Model:         &modelVal,
+				Provider:      &prov,
+				TouchActivity: true,
+			})
+			return txErr
 		})
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
 		}
 		opts := m.ConfigOptions(updated, catalogModels)
-		m.emitEvent(ctx, sess.ID, "update", map[string]any{
+		m.emitEvent(ctx, tenantID, sess.ID, "update", map[string]any{
 			"sessionId": updated.ACPSessionID,
 			"update": map[string]any{
 				"sessionUpdate": "config_option_update",
@@ -1554,9 +1697,14 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		if !ok || secs <= 0 {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_idle_timeout", "idle_timeout_seconds must be a positive integer")
 		}
-		updated, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{
-			IdleTimeoutSeconds: &secs,
-			TouchActivity:      true,
+		var updated domain.Session
+		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			var txErr error
+			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+				IdleTimeoutSeconds: &secs,
+				TouchActivity:      true,
+			})
+			return txErr
 		})
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
@@ -1575,7 +1723,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 	if sid == "" {
 		return SessionEscalationResponse{}, newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
 	}
-	sess, err := m.store.GetSession(ctx, sid)
+	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
 	if err != nil {
 		return SessionEscalationResponse{}, mapPolicyOrStoreErr(err)
 	}
@@ -1601,47 +1749,103 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 		decisionMode = domain.DecisionModeRuntimeHITL
 	}
 
-	ev, err := m.store.AppendSessionEvent(ctx, sess.ID, "escalation", map[string]any{
-		"type":          "escalation",
-		"sessionId":     sess.ACPSessionID,
-		"kind":          kind,
-		"source":        source,
-		"severity":      string(severity),
-		"title":         title,
-		"message":       msg,
-		"url":           strings.TrimSpace(req.URL),
-		"decision_mode": string(decisionMode),
+	var (
+		sess    domain.Session
+		ev      domain.SessionEvent
+		resp    SessionEscalationResponse
+		sameEsc = m.escalations != nil && any(m.escalations) == any(m.store)
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		sess, txErr = repos.Sessions.GetSession(ctx, sid)
+		if txErr != nil {
+			return txErr
+		}
+		ev, txErr = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "escalation", map[string]any{
+			"type":          "escalation",
+			"sessionId":     sess.ACPSessionID,
+			"kind":          kind,
+			"source":        source,
+			"severity":      string(severity),
+			"title":         title,
+			"message":       msg,
+			"url":           strings.TrimSpace(req.URL),
+			"decision_mode": string(decisionMode),
+		})
+		if txErr != nil {
+			return txErr
+		}
+		resp = SessionEscalationResponse{
+			Escalated: true,
+			SessionID: sess.ID,
+			EventSeq:  ev.Seq,
+		}
+		if sameEsc {
+			attID := fmt.Sprintf("esc-%s-%d", sess.ID, ev.Seq)
+			item, created, aerr := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+				ID:           attID,
+				Kind:         domain.AttentionKindEscalation,
+				Category:     domain.AttentionCategoryRuntime,
+				Source:       source,
+				Severity:     severity,
+				Title:        title,
+				Summary:      msg,
+				Status:       domain.AttentionStatusPending,
+				DecisionMode: decisionMode,
+				WorkstreamID: firstNonEmpty(req.WorkstreamID, sess.ID),
+				URL:          strings.TrimSpace(req.URL),
+				Metadata: map[string]any{
+					"session_id": sess.ID,
+					"kind":       kind,
+					"url":        strings.TrimSpace(req.URL),
+					"principal":  sess.OwnerPrincipal,
+				},
+			})
+			if aerr != nil {
+				m.log.Warn("interactive session escalation failed to persist attention item",
+					slog.String("session_id", sess.ID),
+					slog.String("error", aerr.Error()),
+				)
+			} else {
+				resp.AttentionItemID = item.ID
+				resp.Deduplicated = !created
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return SessionEscalationResponse{}, mapPolicyOrStoreErr(err)
 	}
 	m.broadcastEvent(sess.ID, ev)
 
-	resp := SessionEscalationResponse{
-		Escalated: true,
-		SessionID: sess.ID,
-		EventSeq:  ev.Seq,
-	}
-	if m.escalations != nil {
+	if m.escalations != nil && !sameEsc {
 		attID := fmt.Sprintf("esc-%s-%d", sess.ID, ev.Seq)
-		item, created, aerr := m.escalations.CreateAttentionItem(ctx, domain.AttentionItem{
-			ID:           attID,
-			Kind:         domain.AttentionKindEscalation,
-			Category:     domain.AttentionCategoryRuntime,
-			Source:       source,
-			Severity:     severity,
-			Title:        title,
-			Summary:      msg,
-			Status:       domain.AttentionStatusPending,
-			DecisionMode: decisionMode,
-			WorkstreamID: firstNonEmpty(req.WorkstreamID, sess.ID),
-			URL:          strings.TrimSpace(req.URL),
-			Metadata: map[string]any{
-				"session_id": sess.ID,
-				"kind":       kind,
-				"url":        strings.TrimSpace(req.URL),
-				"principal":  sess.OwnerPrincipal,
-			},
+		var (
+			item    domain.AttentionItem
+			created bool
+		)
+		aerr := m.escalations.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			var txErr error
+			item, created, txErr = repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+				ID:           attID,
+				Kind:         domain.AttentionKindEscalation,
+				Category:     domain.AttentionCategoryRuntime,
+				Source:       source,
+				Severity:     severity,
+				Title:        title,
+				Summary:      msg,
+				Status:       domain.AttentionStatusPending,
+				DecisionMode: decisionMode,
+				WorkstreamID: firstNonEmpty(req.WorkstreamID, sess.ID),
+				URL:          strings.TrimSpace(req.URL),
+				Metadata: map[string]any{
+					"session_id": sess.ID,
+					"kind":       kind,
+					"url":        strings.TrimSpace(req.URL),
+					"principal":  sess.OwnerPrincipal,
+				},
+			})
+			return txErr
 		})
 		if aerr != nil {
 			m.log.Warn("interactive session escalation failed to persist attention item",
@@ -1663,11 +1867,10 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 	if sid == "" {
 		return BrokerCallbackResponse{}, newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
 	}
-	sess, err := m.store.GetSession(ctx, sid)
+	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
 	if err != nil {
 		return BrokerCallbackResponse{}, mapPolicyOrStoreErr(err)
 	}
-
 	brokerURL := firstNonEmpty(cb.BrokerURL, cb.HTTPURL)
 	if brokerURL != "" {
 		if _, uerr := parseStrictHTTPURL(brokerURL); uerr != nil {
@@ -1675,71 +1878,94 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 		}
 	}
 
-	patch := store.SessionPatch{
-		TouchActivity: true,
-		Metadata:      map[string]any{},
-	}
-	if brokerURL != "" {
-		patch.BrokerURL = &brokerURL
-	}
-	if w := strings.TrimSpace(cb.WorkerID); w != "" {
-		patch.WorkerID = &w
-	}
-	if sb := strings.TrimSpace(cb.SandboxID); sb != "" {
-		patch.SandboxID = &sb
-	}
-	if b := strings.TrimSpace(cb.Backend); b != "" {
-		patch.Backend = &b
-	}
-	if ckpt := strings.TrimSpace(cb.CheckpointRef); ckpt != "" {
-		patch.CheckpointRef = &ckpt
-	}
-	if wsID := strings.TrimSpace(cb.WorkstreamID); wsID != "" {
-		patch.Metadata["workstream_id"] = wsID
-	}
-	if tok := strings.TrimSpace(cb.ViewerToken); tok != "" {
-		// Record only presence in Postgres metadata; keep ephemeral viewer token strictly in memory.
-		patch.Metadata["viewer_token_configured"] = true
-		m.setBrokerToken(sess.ID, tok)
-	}
-	if reason := strings.TrimSpace(cb.Reason); reason != "" {
-		patch.Metadata["lease_reason"] = reason
-	}
-
 	state := strings.ToLower(strings.TrimSpace(cb.State))
-	switch state {
-	case "running", "hibernated", "stopped", "failed":
-		target := domain.SessionStatus(state)
-		if domain.CanTransitionSessionStatus(sess.Status, target) {
-			patch.Status = &target
-			if target == domain.SessionStatusHibernated || target == domain.SessionStatusStopped || target == domain.SessionStatusFailed {
-				m.deleteBrokerToken(sess.ID)
-				if target != domain.SessionStatusFailed {
-					empty := ""
-					patch.SandboxID = &empty
-					patch.BrokerURL = &empty
+	var (
+		updated  domain.Session
+		brokerEv domain.SessionEvent
+		clearTok bool
+		setTok   string
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		sess, getErr := repos.Sessions.GetSession(ctx, sid)
+		if getErr != nil {
+			return getErr
+		}
+		patch := store.InteractiveSessionUpdate{
+			TouchActivity: true,
+			Metadata:      map[string]any{},
+		}
+		if brokerURL != "" {
+			patch.BrokerURL = &brokerURL
+		}
+		if w := strings.TrimSpace(cb.WorkerID); w != "" {
+			patch.WorkerID = &w
+		}
+		if sb := strings.TrimSpace(cb.SandboxID); sb != "" {
+			patch.SandboxID = &sb
+		}
+		if b := strings.TrimSpace(cb.Backend); b != "" {
+			patch.Backend = &b
+		}
+		if ckpt := strings.TrimSpace(cb.CheckpointRef); ckpt != "" {
+			patch.CheckpointRef = &ckpt
+		}
+		if wsID := strings.TrimSpace(cb.WorkstreamID); wsID != "" {
+			patch.Metadata["workstream_id"] = wsID
+		}
+		if tok := strings.TrimSpace(cb.ViewerToken); tok != "" {
+			// Record only presence in Postgres metadata; keep ephemeral viewer token strictly in memory.
+			patch.Metadata["viewer_token_configured"] = true
+			setTok = tok
+		}
+		if reason := strings.TrimSpace(cb.Reason); reason != "" {
+			patch.Metadata["lease_reason"] = reason
+		}
+		switch state {
+		case "running", "hibernated", "stopped", "failed":
+			target := domain.SessionStatus(state)
+			if domain.CanTransitionSessionStatus(sess.Status, target) {
+				patch.Status = &target
+				if target == domain.SessionStatusHibernated || target == domain.SessionStatusStopped || target == domain.SessionStatusFailed {
+					clearTok = true
+					if target != domain.SessionStatusFailed {
+						empty := ""
+						patch.SandboxID = &empty
+						patch.BrokerURL = &empty
+					}
 				}
 			}
 		}
-	}
-
-	updated, err := m.store.UpdateSession(ctx, sess.ID, patch)
+		var updErr error
+		updated, updErr = repos.Sessions.UpdateSession(ctx, sess.ID, patch)
+		if updErr != nil {
+			return updErr
+		}
+		brokerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "broker", map[string]any{
+			"type":          "broker",
+			"sessionId":     updated.ACPSessionID,
+			"workerId":      updated.WorkerID,
+			"sandboxId":     updated.SandboxID,
+			"backend":       updated.Backend,
+			"brokerUrl":     updated.BrokerURL,
+			"checkpointRef": updated.CheckpointRef,
+			"state":         firstNonEmpty(state, string(updated.Status)),
+		})
+		return nil
+	})
 	if err != nil {
 		return BrokerCallbackResponse{}, mapPolicyOrStoreErr(err)
 	}
-
-	m.emitEvent(ctx, sess.ID, "broker", map[string]any{
-		"type":          "broker",
-		"sessionId":     updated.ACPSessionID,
-		"workerId":      updated.WorkerID,
-		"sandboxId":     updated.SandboxID,
-		"backend":       updated.Backend,
-		"brokerUrl":     updated.BrokerURL,
-		"checkpointRef": updated.CheckpointRef,
-		"state":         firstNonEmpty(state, string(updated.Status)),
-	})
+	if setTok != "" {
+		m.setBrokerToken(updated.ID, setTok)
+	}
+	if clearTok {
+		m.deleteBrokerToken(updated.ID)
+	}
+	if brokerEv.Seq > 0 {
+		m.broadcastEvent(updated.ID, brokerEv)
+	}
 	m.log.Info("interactive session broker callback recorded",
-		slog.String("session_id", sess.ID),
+		slog.String("session_id", updated.ID),
 		slog.String("worker_id", updated.WorkerID),
 		slog.String("state", firstNonEmpty(state, string(updated.Status))),
 	)
@@ -1758,7 +1984,7 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 	afterSeq int64,
 	follow bool,
 ) (<-chan domain.SessionEvent, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1769,7 +1995,12 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 		m.addSubscriber(sess.ID, liveCh)
 	}
 
-	history, err := m.store.ListSessionEvents(ctx, sess.ID, afterSeq, 2000)
+	var history []domain.SessionEvent
+	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		history, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID, afterSeq, 2000)
+		return listErr
+	})
 	if err != nil {
 		if liveCh != nil {
 			m.removeSubscriber(sess.ID, liveCh)
@@ -1827,18 +2058,33 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 
 // ListHistoryEvents returns historical events for sessionID with seq > afterSeq.
 func (m *InteractiveSessionManager) ListHistoryEvents(ctx context.Context, principal domain.Principal, sessionID string, afterSeq int64) ([]domain.SessionEvent, error) {
-	sess, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return nil, err
 	}
-	return m.store.ListSessionEvents(ctx, sess.ID, afterSeq, 2000)
+	var events []domain.SessionEvent
+	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		events, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID, afterSeq, 2000)
+		return listErr
+	})
+	return events, err
 }
 
 // CheckCapability evaluates a tool/path/external_scope request against the
 // session's capability grant and active runtime grants fail-closed.
 func (m *InteractiveSessionManager) CheckCapability(ctx context.Context, sess domain.Session, tool, targetPath, externalScope string) (bool, string) {
+	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
+	if err != nil {
+		return false, "tenant context is required"
+	}
 	now := m.clock().UTC()
-	grants, err := m.store.ListSessionGrants(ctx, sess.ID, true, now)
+	var grants []domain.SessionGrant
+	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now)
+		return listErr
+	})
 	if err != nil {
 		return false, "failed to load active session grants"
 	}
@@ -1926,40 +2172,86 @@ func (m *InteractiveSessionManager) ConfigOptions(sess domain.Session, available
 }
 
 // ReapIdleSessions checkpoints and hibernates all running sessions past their
-// idle_timeout_seconds. Failures on individual sessions are logged cleanly with
-// the actual error and session_id and recorded without aborting the sweep.
+// idle_timeout_seconds across all active tenants (via Store.System when
+// supported, or the context/configured tenant binding). Failures on individual
+// sessions are logged cleanly with the actual error and session_id and recorded
+// without aborting the sweep.
 func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) ReaperSweepResult {
 	now := m.clock().UTC()
 	res := ReaperSweepResult{
 		SweptAt: now,
 		Errors:  make(map[string]error),
 	}
-	idleRows, err := m.store.ListIdleSessions(ctx, now)
-	if err != nil {
-		m.log.Error("interactive session reaper: failed to list idle sessions", slog.String("error", err.Error()))
-		res.ListError = err
-		return res
+
+	var tenantIDs []domain.TenantID
+	if pinned, err := tenantIDFromContext(ctx, ""); err == nil {
+		tenantIDs = []domain.TenantID{pinned}
+	} else if sys, ok := m.store.(SystemStore); ok {
+		var tenants []domain.Tenant
+		if err := sys.System(ctx, func(sysRepos system.Repos) error {
+			var listErr error
+			tenants, listErr = sysRepos.Tenants.ListTenants(ctx)
+			return listErr
+		}); err != nil {
+			m.log.Error("interactive session reaper: failed to list tenants", slog.String("error", err.Error()))
+			res.ListError = err
+			return res
+		}
+		for _, t := range tenants {
+			if t.Status == domain.TenantStatusActive {
+				tenantIDs = append(tenantIDs, t.ID)
+			}
+		}
+	} else {
+		tid, tidErr := tenantIDFromContext(ctx, m.defaultTenantID)
+		if tidErr != nil {
+			res.ListError = tidErr
+			return res
+		}
+		tenantIDs = []domain.TenantID{tid}
 	}
-	for _, sess := range idleRows {
+
+	for _, tenantID := range tenantIDs {
 		if ctx.Err() != nil {
 			res.ListError = ctx.Err()
 			return res
 		}
-		if err := m.hibernateOneIdleSession(ctx, sess); err != nil {
-			m.log.Error("interactive session reaper: failed to hibernate idle session",
-				slog.String("session_id", sess.ID),
-				slog.String("hatchet_run_id", sess.HatchetRunID),
+		var idleRows []domain.Session
+		err := m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+			var listErr error
+			idleRows, listErr = repos.Sessions.ListIdleSessions(ctx, now)
+			return listErr
+		})
+		if err != nil {
+			m.log.Error("interactive session reaper: failed to list idle sessions",
+				slog.String("tenant_id", string(tenantID)),
 				slog.String("error", err.Error()),
 			)
-			res.Errors[sess.ID] = err
+			res.ListError = err
 			continue
 		}
-		res.Hibernated = append(res.Hibernated, sess.ID)
+		for _, sess := range idleRows {
+			if ctx.Err() != nil {
+				res.ListError = ctx.Err()
+				return res
+			}
+			if err := m.hibernateOneIdleSession(ctx, tenantID, sess); err != nil {
+				m.log.Error("interactive session reaper: failed to hibernate idle session",
+					slog.String("tenant_id", string(tenantID)),
+					slog.String("session_id", sess.ID),
+					slog.String("hatchet_run_id", sess.HatchetRunID),
+					slog.String("error", err.Error()),
+				)
+				res.Errors[sess.ID] = err
+				continue
+			}
+			res.Hibernated = append(res.Hibernated, sess.ID)
+		}
 	}
 	return res
 }
 
-func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context, sess domain.Session) error {
+func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context, tenantID domain.TenantID, sess domain.Session) error {
 	startTime := m.clock().UTC()
 	ckpt, err := m.hatchet.CheckpointLease(ctx, sess.ID, sess.HatchetRunID, true)
 	if err != nil {
@@ -1967,23 +2259,37 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 	}
 	hibStatus := domain.SessionStatusHibernated
 	empty := ""
-	updated, err := m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{
-		Status:        &hibStatus,
-		CheckpointRef: &ckpt.CheckpointRef,
-		SandboxID:     &empty,
-		BrokerURL:     &empty,
-		Metadata:      map[string]any{"hibernation_reason": "idle_timeout"},
+	var (
+		updated domain.Session
+		hibEv   domain.SessionEvent
+	)
+	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+			Status:        &hibStatus,
+			CheckpointRef: &ckpt.CheckpointRef,
+			SandboxID:     &empty,
+			BrokerURL:     &empty,
+			Metadata:      map[string]any{"hibernation_reason": "idle_timeout"},
+		})
+		if txErr != nil {
+			return txErr
+		}
+		hibEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "hibernated", map[string]any{
+			"type":          "hibernated",
+			"sessionId":     updated.ACPSessionID,
+			"checkpointRef": ckpt.CheckpointRef,
+			"reason":        "idle_timeout",
+		})
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("update hibernated session: %w", err)
 	}
 	m.cancelActiveTurn(sess.ID)
-	m.emitEvent(ctx, sess.ID, "hibernated", map[string]any{
-		"type":          "hibernated",
-		"sessionId":     updated.ACPSessionID,
-		"checkpointRef": ckpt.CheckpointRef,
-		"reason":        "idle_timeout",
-	})
+	if hibEv.Seq > 0 {
+		m.broadcastEvent(sess.ID, hibEv)
+	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.hibernate",
 		SessionID: sess.ID,
@@ -1999,28 +2305,38 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 		},
 	})
 	m.log.Info("interactive session hibernated due to idle timeout",
+		slog.String("tenant_id", string(tenantID)),
 		slog.String("session_id", sess.ID),
 		slog.String("checkpoint_ref", ckpt.CheckpointRef),
 	)
 	return nil
 }
 
-func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal domain.Principal, sessionID string) (domain.Session, error) {
+func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal domain.Principal, sessionID string) (domain.Session, domain.TenantID, error) {
 	if !principal.IsAuthenticated() {
-		return domain.Session{}, newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
+		return domain.Session{}, "", newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
+	}
+	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	if err != nil {
+		return domain.Session{}, "", mapPolicyOrStoreErr(err)
 	}
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
-		return domain.Session{}, newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
+		return domain.Session{}, "", newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
 	}
-	sess, err := m.store.GetSession(ctx, sid)
+	var sess domain.Session
+	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var getErr error
+		sess, getErr = repos.Sessions.GetSession(ctx, sid)
+		return getErr
+	})
 	if err != nil {
-		return domain.Session{}, mapPolicyOrStoreErr(err)
+		return domain.Session{}, "", mapPolicyOrStoreErr(err)
 	}
 	if sess.OwnerPrincipal != principal.CanonicalID() && !principal.CanApprove() {
-		return domain.Session{}, newSessionError(http.StatusForbidden, "session_forbidden", fmt.Sprintf("principal %q cannot access session %q", principal.CanonicalID(), sid))
+		return domain.Session{}, "", newSessionError(http.StatusForbidden, "session_forbidden", fmt.Sprintf("principal %q cannot access session %q", principal.CanonicalID(), sid))
 	}
-	return sess, nil
+	return sess, tenantID, nil
 }
 
 func (m *InteractiveSessionManager) setBrokerToken(sessionID, token string) {
@@ -2217,8 +2533,13 @@ func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, sessi
 	return nil
 }
 
-func (m *InteractiveSessionManager) emitEvent(ctx context.Context, sessionID, eventType string, payload map[string]any) {
-	ev, err := m.store.AppendSessionEvent(ctx, sessionID, eventType, payload)
+func (m *InteractiveSessionManager) emitEvent(ctx context.Context, tenantID domain.TenantID, sessionID, eventType string, payload map[string]any) {
+	var ev domain.SessionEvent
+	err := m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		var txErr error
+		ev, txErr = repos.Sessions.AppendSessionEvent(ctx, sessionID, eventType, payload)
+		return txErr
+	})
 	if err != nil {
 		m.log.Warn("interactive session failed to append event",
 			slog.String("session_id", sessionID),

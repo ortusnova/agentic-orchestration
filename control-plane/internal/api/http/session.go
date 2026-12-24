@@ -21,6 +21,7 @@ const (
 )
 
 type sessionCookiePayload struct {
+	TenantID   domain.TenantID   `json:"tenant_id,omitempty"`
 	Issuer     string            `json:"iss"`
 	Subject    string            `json:"sub"`
 	Username   string            `json:"username,omitempty"`
@@ -89,6 +90,7 @@ func (s *cookieSigner) issueSession(p domain.Principal) (string, error) {
 	}
 	now := s.now().UTC()
 	payload := sessionCookiePayload{
+		TenantID:   p.TenantID.Normalized(),
 		Issuer:     p.Issuer,
 		Subject:    p.Subject,
 		Username:   p.Username,
@@ -126,6 +128,7 @@ func (s *cookieSigner) verifySession(token string) (domain.Principal, bool) {
 		return domain.Principal{}, false
 	}
 	p := domain.Principal{
+		TenantID:   payload.TenantID.Normalized(),
 		Issuer:     strings.TrimSpace(payload.Issuer),
 		Subject:    strings.TrimSpace(payload.Subject),
 		Username:   strings.TrimSpace(payload.Username),

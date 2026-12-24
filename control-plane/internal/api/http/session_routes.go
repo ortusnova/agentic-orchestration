@@ -26,6 +26,7 @@ const (
 // SessionCallbackIdentity describes an authenticated worker-daemon or acp-broker
 // callback caller authorized for one interactive session.
 type SessionCallbackIdentity struct {
+	TenantID  domain.TenantID
 	SessionID string
 	WorkerID  string
 	Principal domain.Principal
@@ -40,6 +41,9 @@ type CallbackTokenVerifier interface {
 // StaticCallbackTokenVerifier verifies per-session or shared callback tokens
 // using constant-time SHA-256 comparison.
 type StaticCallbackTokenVerifier struct {
+	// TenantID optionally binds static callback tokens to a specific tenant
+	// (defaults to domain.DefaultTenantID in single-tenant compatibility mode).
+	TenantID domain.TenantID
 	// SharedToken optionally accepts one control-plane callback bearer token.
 	SharedToken string
 	// SessionTokens optionally maps session_id -> scoped session bearer token.
@@ -52,13 +56,18 @@ func (v StaticCallbackTokenVerifier) VerifySessionCallbackToken(_ context.Contex
 	if cand == "" {
 		return SessionCallbackIdentity{}, false
 	}
+	tid := v.TenantID.Normalized()
+	if tid.IsEmpty() {
+		tid = domain.DefaultTenantID
+	}
 	candDigest := sha256.Sum256([]byte(cand))
 	if expected, ok := v.SessionTokens[sessionID]; ok && strings.TrimSpace(expected) != "" {
 		expDigest := sha256.Sum256([]byte(strings.TrimSpace(expected)))
 		if subtle.ConstantTimeCompare(candDigest[:], expDigest[:]) == 1 {
 			return SessionCallbackIdentity{
+				TenantID:  tid,
 				SessionID: sessionID,
-				Principal: callbackServicePrincipal(sessionID),
+				Principal: callbackServicePrincipal(sessionID, tid),
 			}, true
 		}
 	}
@@ -66,16 +75,18 @@ func (v StaticCallbackTokenVerifier) VerifySessionCallbackToken(_ context.Contex
 		expDigest := sha256.Sum256([]byte(shared))
 		if subtle.ConstantTimeCompare(candDigest[:], expDigest[:]) == 1 {
 			return SessionCallbackIdentity{
+				TenantID:  tid,
 				SessionID: sessionID,
-				Principal: callbackServicePrincipal(sessionID),
+				Principal: callbackServicePrincipal(sessionID, tid),
 			}, true
 		}
 	}
 	return SessionCallbackIdentity{}, false
 }
 
-func callbackServicePrincipal(sessionID string) domain.Principal {
+func callbackServicePrincipal(sessionID string, tenantID domain.TenantID) domain.Principal {
 	return domain.Principal{
+		TenantID:   tenantID.Normalized(),
 		Issuer:     TokenIssuer,
 		Subject:    "session-callback:" + sessionID,
 		Username:   "session-callback",
@@ -191,9 +202,8 @@ func (rt *InteractiveSessionRouter) handleCreateSession(w http.ResponseWriter, r
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	var body CreateSessionRequest
@@ -212,9 +222,8 @@ func (rt *InteractiveSessionRouter) handleListSessions(w http.ResponseWriter, r 
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	q := r.URL.Query()
@@ -239,9 +248,8 @@ func (rt *InteractiveSessionRouter) handleGetSession(w http.ResponseWriter, r *h
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	sid, ok := extractPathSessionID(w, r)
@@ -260,9 +268,8 @@ func (rt *InteractiveSessionRouter) handleDeleteSession(w http.ResponseWriter, r
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	sid, ok := extractPathSessionID(w, r)
@@ -281,9 +288,8 @@ func (rt *InteractiveSessionRouter) handleCheckpointSession(w http.ResponseWrite
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	sid, ok := extractPathSessionID(w, r)
@@ -308,9 +314,8 @@ func (rt *InteractiveSessionRouter) handleStopSession(w http.ResponseWriter, r *
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	sid, ok := extractPathSessionID(w, r)
@@ -335,9 +340,8 @@ func (rt *InteractiveSessionRouter) handleGrantSession(w http.ResponseWriter, r 
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	sid, ok := extractPathSessionID(w, r)
@@ -392,9 +396,10 @@ func (rt *InteractiveSessionRouter) handleSessionEscalate(w http.ResponseWriter,
 	if !authed {
 		return
 	}
+	ctx := ContextWithPrincipal(r.Context(), p)
 	// If called by a human operator (not a verified session callback), enforce owner/approver ACL.
 	if !isCallback {
-		if _, err := rt.manager.GetDomainSession(r.Context(), p, sid); err != nil {
+		if _, err := rt.manager.GetDomainSession(ctx, p, sid); err != nil {
 			writeSessionErr(w, err)
 			return
 		}
@@ -403,7 +408,7 @@ func (rt *InteractiveSessionRouter) handleSessionEscalate(w http.ResponseWriter,
 	if !decodeJSONBody(w, r, &body, false) {
 		return
 	}
-	res, err := rt.manager.Escalate(r.Context(), sid, body)
+	res, err := rt.manager.Escalate(ctx, sid, body)
 	if err != nil {
 		writeSessionErr(w, err)
 		return
@@ -423,8 +428,9 @@ func (rt *InteractiveSessionRouter) handleSessionBroker(w http.ResponseWriter, r
 	if !authed {
 		return
 	}
+	ctx := ContextWithPrincipal(r.Context(), p)
 	if !isCallback {
-		if _, err := rt.manager.GetDomainSession(r.Context(), p, sid); err != nil {
+		if _, err := rt.manager.GetDomainSession(ctx, p, sid); err != nil {
 			writeSessionErr(w, err)
 			return
 		}
@@ -436,7 +442,7 @@ func (rt *InteractiveSessionRouter) handleSessionBroker(w http.ResponseWriter, r
 	if body.WorkerID == "" && cbID.WorkerID != "" {
 		body.WorkerID = cbID.WorkerID
 	}
-	res, err := rt.manager.HandleBrokerCallback(r.Context(), sid, body)
+	res, err := rt.manager.HandleBrokerCallback(ctx, sid, body)
 	if err != nil {
 		writeSessionErr(w, err)
 		return
@@ -448,9 +454,8 @@ func (rt *InteractiveSessionRouter) handleSessionEvents(w http.ResponseWriter, r
 	if !rt.ensureManager(w) {
 		return
 	}
-	p, ok := PrincipalFromContext(r.Context())
+	p, _, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	sid, ok := extractPathSessionID(w, r)
@@ -567,7 +572,9 @@ func (rt *InteractiveSessionRouter) tryVerifyCallbackToken(r *http.Request, sess
 		return SessionCallbackIdentity{}, false
 	}
 	if !cbID.Principal.IsAuthenticated() {
-		cbID.Principal = callbackServicePrincipal(sessionID)
+		cbID.Principal = callbackServicePrincipal(sessionID, cbID.TenantID)
+	} else if cbID.Principal.TenantID.IsEmpty() && !cbID.TenantID.IsEmpty() {
+		cbID.Principal.TenantID = cbID.TenantID.Normalized()
 	}
 	return cbID, true
 }

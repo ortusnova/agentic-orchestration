@@ -209,7 +209,12 @@ func TestStories_CRUDAndRBACApprovalAudit(t *testing.T) {
 		t.Fatalf("OnStoryChanged count = %d, want 4", *changes)
 	}
 	// Verify directly in store too.
-	audits, err := st.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{StoryID: "story-1"})
+	var audits []domain.ApprovalRecord
+	err := st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var listErr error
+		audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{StoryID: "story-1"})
+		return listErr
+	})
 	if err != nil || len(audits) != 3 {
 		t.Fatalf("store.ListApprovalAudit = %d, err=%v", len(audits), err)
 	}
@@ -217,12 +222,15 @@ func TestStories_CRUDAndRBACApprovalAudit(t *testing.T) {
 
 func TestStories_ApproverMFARequiredAndCSRFEnforced(t *testing.T) {
 	mux, st, _ := newTestStoriesEnv(t, true)
-	if _, err := st.CreateStory(context.Background(), domain.Story{
-		ID:      "story-mfa",
-		Project: "demo",
-		Title:   "Sensitive change",
-		Source:  domain.StorySourceNative,
-		Status:  domain.StoryStatusDraft,
+	if err := st.WithTx(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		_, err := repos.Work.CreateStory(context.Background(), domain.Story{
+			ID:      "story-mfa",
+			Project: "demo",
+			Title:   "Sensitive change",
+			Source:  domain.StorySourceNative,
+			Status:  domain.StoryStatusDraft,
+		})
+		return err
 	}); err != nil {
 		t.Fatalf("CreateStory: %v", err)
 	}
@@ -262,7 +270,12 @@ func TestStories_ApproverMFARequiredAndCSRFEnforced(t *testing.T) {
 		t.Fatalf("MFA approve = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
 
-	audits, err := st.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{StoryID: "story-mfa"})
+	var audits []domain.ApprovalRecord
+	err := st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var listErr error
+		audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{StoryID: "story-mfa"})
+		return listErr
+	})
 	if err != nil || len(audits) != 1 {
 		t.Fatalf("expected 1 audit record, got %d (err=%v)", len(audits), err)
 	}

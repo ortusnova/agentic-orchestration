@@ -27,64 +27,70 @@ func TestBoundaryProposalsHTTPAndInboxSurfaceE2E(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	// Seed Stage 1 contract story and two Stage 2 dependent stories waiting on Stage 1 merge.
-	epic, err := st.UpsertEpic(ctx, domain.Epic{
-		ID:         "epic-two-stage",
-		Project:    "demo",
-		ChangeName: "boundary-evolution",
-		Title:      "Boundary Evolution",
-		Source:     domain.StorySourceNative,
-	})
-	if err != nil {
-		t.Fatalf("UpsertEpic: %v", err)
-	}
-	stage1, err := st.CreateStory(ctx, domain.Story{
-		ID:         "story-stage1-contract",
-		PlanKey:    "boundary-evolution/stage1-contract",
-		EpicID:     epic.ID,
-		Project:    "demo",
-		ChangeName: "boundary-evolution",
-		StoryKey:   "stage1-contract",
-		Title:      "Stage 1: Propose service boundary contract",
-		Status:     domain.StoryStatusApproved,
-		Source:     domain.StorySourceNative,
-	})
-	if err != nil {
-		t.Fatalf("CreateStory stage1: %v", err)
-	}
-	stage2A, err := st.CreateStory(ctx, domain.Story{
-		ID:         "story-stage2-impl-a",
-		PlanKey:    "boundary-evolution/stage2-impl-a",
-		EpicID:     epic.ID,
-		Project:    "demo",
-		ChangeName: "boundary-evolution",
-		StoryKey:   "stage2-impl-a",
-		Title:      "Stage 2A: Implement API handler inside approved boundary",
-		Status:     domain.StoryStatusApproved,
-		Source:     domain.StorySourceNative,
-	})
-	if err != nil {
-		t.Fatalf("CreateStory stage2A: %v", err)
-	}
-	stage2B, err := st.CreateStory(ctx, domain.Story{
-		ID:         "story-stage2-impl-b",
-		PlanKey:    "boundary-evolution/stage2-impl-b",
-		EpicID:     epic.ID,
-		Project:    "demo",
-		ChangeName: "boundary-evolution",
-		StoryKey:   "stage2-impl-b",
-		Title:      "Stage 2B: Implement CLI consumer inside approved boundary",
-		Status:     domain.StoryStatusDraft,
-		Source:     domain.StorySourceNative,
-	})
-	if err != nil {
-		t.Fatalf("CreateStory stage2B: %v", err)
-	}
-	for _, blockedID := range []string{stage2A.ID, stage2B.ID} {
-		if err := st.ReplaceStoryDependencies(ctx, blockedID, []domain.StoryDependency{
-			{BlockerID: stage1.ID, BlockedID: blockedID, Kind: domain.DependencyBlocks},
-		}); err != nil {
-			t.Fatalf("ReplaceStoryDependencies(%s): %v", blockedID, err)
+	var stage1 domain.Story
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		epic, err := repos.Work.UpsertEpic(ctx, domain.Epic{
+			ID:         "epic-two-stage",
+			Project:    "demo",
+			ChangeName: "boundary-evolution",
+			Title:      "Boundary Evolution",
+			Source:     domain.StorySourceNative,
+		})
+		if err != nil {
+			return err
 		}
+		stage1, err = repos.Work.CreateStory(ctx, domain.Story{
+			ID:         "story-stage1-contract",
+			PlanKey:    "boundary-evolution/stage1-contract",
+			EpicID:     epic.ID,
+			Project:    "demo",
+			ChangeName: "boundary-evolution",
+			StoryKey:   "stage1-contract",
+			Title:      "Stage 1: Propose service boundary contract",
+			Status:     domain.StoryStatusApproved,
+			Source:     domain.StorySourceNative,
+		})
+		if err != nil {
+			return err
+		}
+		stage2A, err := repos.Work.CreateStory(ctx, domain.Story{
+			ID:         "story-stage2-impl-a",
+			PlanKey:    "boundary-evolution/stage2-impl-a",
+			EpicID:     epic.ID,
+			Project:    "demo",
+			ChangeName: "boundary-evolution",
+			StoryKey:   "stage2-impl-a",
+			Title:      "Stage 2A: Implement API handler inside approved boundary",
+			Status:     domain.StoryStatusApproved,
+			Source:     domain.StorySourceNative,
+		})
+		if err != nil {
+			return err
+		}
+		stage2B, err := repos.Work.CreateStory(ctx, domain.Story{
+			ID:         "story-stage2-impl-b",
+			PlanKey:    "boundary-evolution/stage2-impl-b",
+			EpicID:     epic.ID,
+			Project:    "demo",
+			ChangeName: "boundary-evolution",
+			StoryKey:   "stage2-impl-b",
+			Title:      "Stage 2B: Implement CLI consumer inside approved boundary",
+			Status:     domain.StoryStatusDraft,
+			Source:     domain.StorySourceNative,
+		})
+		if err != nil {
+			return err
+		}
+		for _, blockedID := range []string{stage2A.ID, stage2B.ID} {
+			if err := repos.Work.ReplaceStoryDependencies(ctx, blockedID, []domain.StoryDependency{
+				{BlockerID: stage1.ID, BlockedID: blockedID, Kind: domain.DependencyBlocks},
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed boundary proposal stories: %v", err)
 	}
 
 	auth, err := NewAuthenticator(AuthConfig{

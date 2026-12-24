@@ -148,22 +148,25 @@ func TestAOGateDecisionRBACDualAuditAndHITLSettle(t *testing.T) {
 
 	// Seed a pending attention item + paired pending HITL approval with same gate ID.
 	const gateID = "gate-hitl-42"
-	if _, _, err := st.CreateAttentionItem(ctx, domain.AttentionItem{
-		ID:           "att-42",
-		Kind:         domain.AttentionKindHITLGate,
-		Title:        "Approve staging deploy",
-		DecisionMode: domain.DecisionModeRuntimeHITL,
-		GateID:       gateID,
-		Project:      "ao",
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		if _, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+			ID:           "att-42",
+			Kind:         domain.AttentionKindHITLGate,
+			Title:        "Approve staging deploy",
+			DecisionMode: domain.DecisionModeRuntimeHITL,
+			GateID:       gateID,
+			Project:      "ao",
+		}); err != nil {
+			return err
+		}
+		_, err := repos.Approvals.CreateHITLApproval(ctx, domain.HITLApproval{
+			ID:                 gateID,
+			RequestedWorkClass: "ops-repair",
+			Title:              "Approve staging deploy",
+		})
+		return err
 	}); err != nil {
-		t.Fatalf("CreateAttentionItem: %v", err)
-	}
-	if _, err := st.CreateHITLApproval(ctx, domain.HITLApproval{
-		ID:                 gateID,
-		RequestedWorkClass: "ops-repair",
-		Title:              "Approve staging deploy",
-	}); err != nil {
-		t.Fatalf("CreateHITLApproval: %v", err)
+		t.Fatalf("seed attention item & HITL approval: %v", err)
 	}
 
 	var callbackRes *store.GateResolution
@@ -206,17 +209,32 @@ func TestAOGateDecisionRBACDualAuditAndHITLSettle(t *testing.T) {
 	}
 
 	// Verify durable ao_gate_audit, approval_audit, and settled hitl_approval in store.
-	gateAudits, err := st.ListGateAudits(ctx, gateID)
-	if err != nil || len(gateAudits) != 1 || gateAudits[0].Decision != domain.DecisionApprove {
-		t.Fatalf("unexpected ao_gate_audit rows: %+v err=%v", gateAudits, err)
+	var (
+		gateAudits []domain.GateAudit
+		hitl       domain.HITLApproval
+		approvals  []domain.ApprovalRecord
+	)
+	if err := st.Read(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		var readErr error
+		if gateAudits, readErr = repos.Approvals.ListGateAudits(ctx, gateID); readErr != nil {
+			return readErr
+		}
+		if hitl, readErr = repos.Approvals.GetHITLApproval(ctx, gateID); readErr != nil {
+			return readErr
+		}
+		approvals, readErr = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{GateID: gateID})
+		return readErr
+	}); err != nil {
+		t.Fatalf("read audit rows: %v", err)
 	}
-	hitl, err := st.GetHITLApproval(ctx, gateID)
-	if err != nil || hitl.Status != domain.HITLApprovalApproved {
-		t.Fatalf("expected hitl approval settled to approved, got %+v err=%v", hitl, err)
+	if len(gateAudits) != 1 || gateAudits[0].Decision != domain.DecisionApprove {
+		t.Fatalf("unexpected ao_gate_audit rows: %+v", gateAudits)
 	}
-	approvals, err := st.ListApprovalAudit(ctx, store.ApprovalAuditFilter{GateID: gateID})
-	if err != nil || len(approvals) < 1 {
-		t.Fatalf("expected canonical approval_audit rows for gate %s, got %+v err=%v", gateID, approvals, err)
+	if hitl.Status != domain.HITLApprovalApproved {
+		t.Fatalf("expected hitl approval settled to approved, got %+v", hitl)
+	}
+	if len(approvals) < 1 {
+		t.Fatalf("expected canonical approval_audit rows for gate %s, got %+v", gateID, approvals)
 	}
 }
 
@@ -225,10 +243,13 @@ func TestAOWorkstreamEventsSSEAndCommands(t *testing.T) {
 	auth := newTestAuthenticator(t)
 	ctx := context.Background()
 
-	if _, err := st.UpsertWorkstream(ctx, domain.Workstream{
-		ID:     "ws-live-1",
-		Kind:   "engineering",
-		Status: domain.WorkstreamStatusRunning,
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		_, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+			ID:     "ws-live-1",
+			Kind:   "engineering",
+			Status: domain.WorkstreamStatusRunning,
+		})
+		return err
 	}); err != nil {
 		t.Fatalf("UpsertWorkstream: %v", err)
 	}
