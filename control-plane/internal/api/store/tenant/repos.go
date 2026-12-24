@@ -42,6 +42,8 @@ type Repos struct {
 	Forge       *ForgeRepo
 	Sessions    *SessionRepo
 	Connections *ConnectionRepo
+	Catalog     *CatalogRepo
+	Metering    *MeteringRepo
 }
 
 // NewRepos constructs all tenant-scoped repositories bound to dbtx and tenantID.
@@ -64,6 +66,8 @@ func NewRepos(dbtx DBTX, tenantID domain.TenantID, dialect Dialect, nowFn func()
 		Forge:       &ForgeRepo{repoBase: base},
 		Sessions:    &SessionRepo{repoBase: base},
 		Connections: &ConnectionRepo{repoBase: base},
+		Catalog:     &CatalogRepo{repoBase: base},
+		Metering:    &MeteringRepo{repoBase: base},
 	}
 }
 

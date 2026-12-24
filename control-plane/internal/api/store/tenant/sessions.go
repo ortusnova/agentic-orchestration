@@ -16,12 +16,16 @@ import (
 type InteractiveSessionFilter struct {
 	OwnerPrincipal string
 	Status         domain.SessionStatus
+	Mode           domain.SessionMode
+	WorkstreamID   string
 	Profile        string
 	Limit          int
 }
 
 // InteractiveSessionUpdate specifies partial updates to an interactive session.
 type InteractiveSessionUpdate struct {
+	Mode               *domain.SessionMode
+	WorkstreamID       *string
 	Status             *domain.SessionStatus
 	Model              *string
 	Provider           *string
@@ -56,6 +60,13 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 	}
 	if !domain.IsValidSessionStatus(status) {
 		return domain.Session{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid session status %q", status))
+	}
+	mode := sess.Mode
+	if mode == "" {
+		mode = domain.SessionModeInteractive
+	}
+	if !domain.IsValidSessionMode(mode) {
+		return domain.Session{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid session mode %q", mode))
 	}
 	idleTimeout := sess.IdleTimeoutSeconds
 	if idleTimeout == 0 {
@@ -102,15 +113,17 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 		ctx,
 		r.rebind(`
 			INSERT INTO interactive_sessions (
-				tenant_id, id, owner_principal, owner_key, owner_groups_json, profile, workclass,
+				tenant_id, id, mode, workstream_id, owner_principal, owner_key, owner_groups_json, profile, workclass,
 				status, workspace_uri, workspace_bindings_json, model, provider,
 				nested, backend, worker_id, hatchet_run_id, sandbox_id, broker_url,
 				acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
 				last_activity_at, hibernated_at, created_at, updated_at, stopped_at, metadata_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`),
 		tid,
 		sid,
+		string(mode),
+		strings.TrimSpace(sess.WorkstreamID),
 		strings.TrimSpace(sess.OwnerPrincipal),
 		strings.TrimSpace(sess.OwnerKey),
 		marshalJSONSlice(sess.OwnerGroups),
@@ -152,7 +165,7 @@ func (r *SessionRepo) GetSession(ctx context.Context, sessionID string) (domain.
 	row := r.dbtx.QueryRowContext(
 		ctx,
 		r.rebind(`
-			SELECT id, owner_principal, owner_key, owner_groups_json, profile, workclass,
+			SELECT id, mode, workstream_id, owner_principal, owner_key, owner_groups_json, profile, workclass,
 				status, workspace_uri, workspace_bindings_json, model, provider,
 				nested, backend, worker_id, hatchet_run_id, sandbox_id, broker_url,
 				acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
@@ -185,6 +198,14 @@ func (r *SessionRepo) ListSessions(ctx context.Context, filter InteractiveSessio
 		clauses = append(clauses, "status = ?")
 		args = append(args, string(filter.Status))
 	}
+	if filter.Mode != "" {
+		clauses = append(clauses, "mode = ?")
+		args = append(args, string(filter.Mode))
+	}
+	if ws := strings.TrimSpace(filter.WorkstreamID); ws != "" {
+		clauses = append(clauses, "workstream_id = ?")
+		args = append(args, ws)
+	}
 	if prof := strings.TrimSpace(filter.Profile); prof != "" {
 		clauses = append(clauses, "profile = ?")
 		args = append(args, prof)
@@ -194,7 +215,7 @@ func (r *SessionRepo) ListSessions(ctx context.Context, filter InteractiveSessio
 		limit = 200
 	}
 	query := `
-		SELECT id, owner_principal, owner_key, owner_groups_json, profile, workclass,
+		SELECT id, mode, workstream_id, owner_principal, owner_key, owner_groups_json, profile, workclass,
 			status, workspace_uri, workspace_bindings_json, model, provider,
 			nested, backend, worker_id, hatchet_run_id, sandbox_id, broker_url,
 			acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
@@ -238,6 +259,16 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 			return domain.Session{}, err
 		}
 		nextStatus = *patch.Status
+	}
+	nextMode := existing.Mode
+	if nextMode == "" {
+		nextMode = domain.SessionModeInteractive
+	}
+	if patch.Mode != nil {
+		if !domain.IsValidSessionMode(*patch.Mode) {
+			return domain.Session{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid session mode %q", *patch.Mode))
+		}
+		nextMode = *patch.Mode
 	}
 
 	now := r.now()
@@ -289,13 +320,15 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 		ctx,
 		r.rebind(`
 			UPDATE interactive_sessions
-			SET status = ?, model = ?, provider = ?, backend = ?, worker_id = ?,
+			SET mode = ?, workstream_id = ?, status = ?, model = ?, provider = ?, backend = ?, worker_id = ?,
 				hatchet_run_id = ?, sandbox_id = ?, broker_url = ?, acp_session_id = ?,
 				checkpoint_ref = ?, capability_grant_json = ?, idle_timeout_seconds = ?,
 				last_activity_at = ?, hibernated_at = ?, updated_at = ?, stopped_at = ?,
 				metadata_json = ?
 			WHERE tenant_id = ? AND id = ?
 		`),
+		string(nextMode),
+		applyStr(existing.WorkstreamID, patch.WorkstreamID),
 		string(nextStatus),
 		applyStr(existing.Model, patch.Model),
 		applyStr(existing.Provider, patch.Provider),
@@ -358,7 +391,7 @@ func (r *SessionRepo) ListIdleSessions(ctx context.Context, now time.Time) ([]do
 	rows, err := r.dbtx.QueryContext(
 		ctx,
 		r.rebind(`
-			SELECT id, owner_principal, owner_key, owner_groups_json, profile, workclass,
+			SELECT id, mode, workstream_id, owner_principal, owner_key, owner_groups_json, profile, workclass,
 				status, workspace_uri, workspace_bindings_json, model, provider,
 				nested, backend, worker_id, hatchet_run_id, sandbox_id, broker_url,
 				acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
@@ -566,12 +599,12 @@ func (r *SessionRepo) ListSessionEvents(ctx context.Context, sessionID string, a
 
 func scanSession(sc scanner) (domain.Session, error) {
 	var sess domain.Session
-	var groupsRaw, status, bindingsRaw, grantRaw, metaRaw string
+	var mode, groupsRaw, status, bindingsRaw, grantRaw, metaRaw string
 	var nested int
 	var lastActEpoch, createdEpoch, updatedEpoch float64
 	var hibEpoch, stopEpoch sql.NullFloat64
 	err := sc.Scan(
-		&sess.ID, &sess.OwnerPrincipal, &sess.OwnerKey, &groupsRaw, &sess.Profile, &sess.WorkClass,
+		&sess.ID, &mode, &sess.WorkstreamID, &sess.OwnerPrincipal, &sess.OwnerKey, &groupsRaw, &sess.Profile, &sess.WorkClass,
 		&status, &sess.WorkspaceURI, &bindingsRaw, &sess.Model, &sess.Provider,
 		&nested, &sess.Backend, &sess.WorkerID, &sess.HatchetRunID, &sess.SandboxID, &sess.BrokerURL,
 		&sess.ACPSessionID, &sess.CheckpointRef, &grantRaw, &sess.IdleTimeoutSeconds,
@@ -579,6 +612,10 @@ func scanSession(sc scanner) (domain.Session, error) {
 	)
 	if err != nil {
 		return domain.Session{}, err
+	}
+	sess.Mode = domain.SessionMode(strings.TrimSpace(mode))
+	if sess.Mode == "" {
+		sess.Mode = domain.SessionModeInteractive
 	}
 	sess.OwnerGroups = unmarshalJSONStringSlice(groupsRaw)
 	sess.Status = domain.SessionStatus(status)

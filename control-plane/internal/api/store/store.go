@@ -74,6 +74,13 @@ type (
 	ForgeSyncUpdate          = tenant.ForgeSyncUpdate
 	InteractiveSessionFilter = tenant.InteractiveSessionFilter
 	InteractiveSessionUpdate = tenant.InteractiveSessionUpdate
+	WorkstreamFlowFilter     = tenant.WorkstreamFlowFilter
+	ProjectFilter            = tenant.ProjectFilter
+	RepositoryFilter         = tenant.RepositoryFilter
+	WorkClassFilter          = tenant.WorkClassFilter
+	UsageFilter              = tenant.UsageFilter
+	UsageAggregate           = tenant.UsageAggregate
+	QuotaWindowFilter        = tenant.QuotaWindowFilter
 )
 
 // NewPlanSyncer constructs a tenant-scoped OpenSpec PlanSyncer backed by runner.
