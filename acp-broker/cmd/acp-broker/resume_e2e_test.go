@@ -28,7 +28,7 @@ func resumedAgent(t *testing.T, dir, work string, flags []string) *brokerProcess
 	record := filepath.Join(dir, "agent-input")
 	args := append(flags, "--", exe, "fake-agent-replay", record)
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), "ACP_BROKER_TEST_ROLE=broker", "XDG_RUNTIME_DIR="+dir, "SORTIE_SESSION_PURPOSE=work")
+	cmd.Env = append(os.Environ(), "ACP_BROKER_TEST_ROLE=broker", "XDG_RUNTIME_DIR="+dir, "AO_SESSION_PURPOSE=work")
 	cmd.Dir = work
 	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()

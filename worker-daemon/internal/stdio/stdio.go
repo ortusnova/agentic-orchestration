@@ -1,4 +1,4 @@
-// Package stdio is the framed stream of the stdio flow, as Sortie serves
+// Package stdio is the framed stream of the stdio flow, as the control plane serves
 // it: an HTTP/1.1 request upgraded to sortie-stdio/1, then frames both
 // ways. A frame is one type byte, a four-byte big-endian payload length
 // of at most 1 MiB, and the payload. The control plane sends I (the

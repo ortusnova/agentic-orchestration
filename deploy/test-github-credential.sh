@@ -3,7 +3,7 @@
 # Checks the job machine's git credential for GitHub (pack/gitconfig-github,
 # pack/git-credential-sortie-github): git, through an HTTPS proxy as a
 # machine's egress is, sends for https://github.com/<owner>/... the
-# placeholder Sortie bound for that owner, SORTIE_GITHUB_TOKEN_<OWNER>, and
+# placeholder the worker bound for that owner, SORTIE_GITHUB_TOKEN_<OWNER>, and
 # nothing for an owner the job is granted nothing on. A fake proxy takes
 # the CONNECT, plays github.com with a test certificate, and records what
 # git sent. No network.
@@ -66,7 +66,7 @@ for _ in $(seq 100); do [[ -s $tmp/port ]] && break; sleep 0.05; done
 # this host's git settings.
 printf '[include]\n\tpath = %s\n' "$KIT/pack/gitconfig-github" > "$tmp/gitconfig"
 gitm() {
-  env -i PATH="$KIT/pack:/usr/local/bin:/usr/bin:/bin" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig" \
+  env -i PATH="$KIT/pack:$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig" \
     GIT_TERMINAL_PROMPT=0 SORTIE_GITHUB_TOKEN_ORTUSNOVA=sortie-credential-github-ortusnova \
     SORTIE_GITHUB_TOKEN_EXAMPLE_USER=sortie-credential-github-example-user \
     https_proxy="http://127.0.0.1:$(cat "$tmp/port")" GIT_SSL_CAINFO="$tmp/cert.pem" git "$@"

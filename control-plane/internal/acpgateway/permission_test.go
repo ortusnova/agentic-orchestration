@@ -11,7 +11,7 @@ func TestPermissionScopeFailClosedMatrix(t *testing.T) {
 	var scope PermissionScope
 	scope.Set("sess-active", []acpclient.MCPServer{
 		{Type: "http", Name: SandboxMCPName, URL: "http://127.0.0.1:9001/mcp"},
-		{Type: "http", Name: "sortie-tools", URL: "http://127.0.0.1:9002/mcp"},
+		{Type: "http", Name: "control-tools", URL: "http://127.0.0.1:9002/mcp"},
 	})
 
 	allowOpts := []acpclient.PermissionOption{
@@ -46,18 +46,18 @@ func TestPermissionScopeFailClosedMatrix(t *testing.T) {
 		}
 	}
 
-	// Declared Sortie MCP server tool is allowed.
-	sortieReq := acpclient.PermissionRequest{
+	// Declared control-plane MCP server tool is allowed.
+	controlReq := acpclient.PermissionRequest{
 		SessionID: "sess-active",
 		ToolCall: acpclient.PermissionToolCall{
 			Name:     "call_mcp_tool",
 			Kind:     "execute",
-			RawInput: json.RawMessage(`{"ServerName":"sortie-tools","ToolName":"tracker_api","Arguments":{"operation":"fetch_issue"}}`),
+			RawInput: json.RawMessage(`{"ServerName":"control-tools","ToolName":"tracker_api","Arguments":{"operation":"fetch_issue"}}`),
 		},
 		Options: allowOpts,
 	}
-	if got := scope.Evaluate(sortieReq); got != acpclient.PermissionAllowOnce {
-		t.Fatalf("declared sortie-tools: got %v, want PermissionAllowOnce", got)
+	if got := scope.Evaluate(controlReq); got != acpclient.PermissionAllowOnce {
+		t.Fatalf("declared control-tools: got %v, want PermissionAllowOnce", got)
 	}
 
 	deniedCases := []struct {
@@ -182,7 +182,7 @@ func TestPermissionScopeFailClosedMatrix(t *testing.T) {
 
 	// Clearing scope denies all subsequent requests.
 	scope.Clear()
-	if got := scope.Evaluate(sortieReq); got != acpclient.PermissionDeny {
+	if got := scope.Evaluate(controlReq); got != acpclient.PermissionDeny {
 		t.Fatalf("after Clear: got %v, want PermissionDeny", got)
 	}
 }

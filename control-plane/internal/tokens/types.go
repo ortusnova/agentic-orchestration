@@ -1,4 +1,4 @@
-// Package tokens implements Sortie-free control-plane attempt token minting,
+// Package tokens implements control-plane attempt token minting,
 // revocation, introspection, and scoped GitHub App installation token minting
 // for HA-safe on-demand egress hydration.
 package tokens
@@ -87,7 +87,7 @@ func (f *ForgeGrant) Clone() *ForgeGrant {
 }
 
 // Grant is the full claim set returned by POST /api/v1/tokens/introspect,
-// wire-compatible with egress.Grant and acpgateway.SortieGrant plus optional
+// wire-compatible with egress.Grant and acpgateway.TokenGrant plus optional
 // scoped forge repository grants.
 type Grant struct {
 	Job                string      `json:"job"`

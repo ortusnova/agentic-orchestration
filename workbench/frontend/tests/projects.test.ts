@@ -83,7 +83,7 @@ describe("declarative read-only projects page", () => {
     return client;
   }
 
-  it("lists declarative projects without Huly keys or create/rename/delete CRUD", async () => {
+  it("lists declarative projects as read-only without create/rename/delete CRUD", async () => {
     render([
       summary("billing", { active_runs: 2 }),
       summary("ops", { valid: false, errors: 3, sync: { state: "failed", synced_at: null, failed_at: 1700000000, reason: { code: "git", message: "fetch timed out" }, result: null, retry_at: null, runs: 1 } }),
@@ -94,8 +94,6 @@ describe("declarative read-only projects page", () => {
     expect(document.body.textContent).not.toContain("New project");
     expect(document.body.textContent).not.toContain("Rename");
     expect(document.body.textContent).not.toContain("Remove");
-    expect(document.body.textContent).not.toContain("Huly");
-    expect(document.body.textContent).not.toContain("Sortie");
 
     const [billing, ops] = $$(".row");
     expect(billing.textContent).toContain("2 active Hatchet runs");

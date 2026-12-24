@@ -82,8 +82,8 @@ func TestTelemetry_ExportsEachTurnWithItsLabels(t *testing.T) {
 	dir := shortTempDir(t)
 	headers := writeFile(t, dir, "headers", "# credentials for the collector\nAuthorization: Bearer collector-token-1234\n")
 	p := startBrokerProcessFlags(t, dir, []string{"-otlp-endpoint", sink.srv.URL, "-otlp-headers-file", headers}, 0, 0,
-		"SORTIE_ISSUE_IDENTIFIER=LIVE-1", "SORTIE_RULE=implement", "SORTIE_CHAIN_ID=c-42", "SORTIE_DISPATCH_ID=D1",
-		"SORTIE_ATTEMPT=2", "SORTIE_SESSION_PURPOSE=work")
+		"AO_SESSION_ID=LIVE-1", "AO_RULE=implement", "AO_CHAIN_ID=c-42", "AO_DISPATCH_ID=D1",
+		"AO_ATTEMPT=2", "AO_SESSION_PURPOSE=work")
 	runOneTurn(t, p)
 
 	// The broker flushes before it exits, so the export has arrived.
@@ -110,7 +110,7 @@ func TestTelemetry_CredentialCheckExportsNothing(t *testing.T) {
 	sink := newOTLPSink(t)
 	dir := shortTempDir(t)
 	p := startBrokerProcessFlags(t, dir, []string{"-otlp-endpoint", sink.srv.URL}, 0, 0,
-		"SORTIE_ISSUE_IDENTIFIER=LIVE-1", "SORTIE_SESSION_PURPOSE=credential-check")
+		"AO_SESSION_ID=LIVE-1", "AO_SESSION_PURPOSE=credential-check")
 	runOneTurn(t, p)
 	time.Sleep(50 * time.Millisecond)
 	if bodies, _ := sink.received(); len(bodies) != 0 {
@@ -123,7 +123,7 @@ func TestTelemetry_AgentEnvironmentIsUnchanged(t *testing.T) {
 	dir := shortTempDir(t)
 	headers := writeFile(t, dir, "headers", "Authorization: Bearer collector-token-1234\n")
 	environ := func(flags []string) string {
-		p := startBrokerProcessFlags(t, dir, flags, 0, 0, "SORTIE_ISSUE_IDENTIFIER=LIVE-1")
+		p := startBrokerProcessFlags(t, dir, flags, 0, 0, "AO_SESSION_ID=LIVE-1")
 		_ = p.stdin.Close()
 		p.exitCode(t)
 		for line := range strings.SplitSeq(p.recorded(t), "\n") {

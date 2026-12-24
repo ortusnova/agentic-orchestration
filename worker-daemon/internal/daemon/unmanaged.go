@@ -10,14 +10,14 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
-// ListEvery is how often the daemon lists the host's machines for the
-// ones no Sortie started: at most once per check-in, and no more often
-// than this.
+// ListEvery is how often the daemon lists the host's machines for unmanaged
+// ones not started by this daemon: at most once per check-in, and no more
+// often than this.
 var ListEvery = 30 * time.Second
 
 // listUnmanaged lists the host's machines, when the backend can and the
-// last list is older than ListEvery, and keeps the ones no Sortie
-// started. A failed list keeps the last one.
+// last list is older than ListEvery, and keeps unmanaged machines not started
+// by this daemon. A failed list keeps the last one.
 func (d *Daemon) listUnmanaged(ctx context.Context) {
 	lister, ok := d.backend.(machine.Lister)
 	if !ok {
@@ -51,7 +51,7 @@ func (d *Daemon) listUnmanaged(ctx context.Context) {
 		first, ok := d.firstSeen[l.Name]
 		if !ok {
 			first = now
-			d.log.Info("a machine no Sortie started runs on this host", slog.String("machine", l.Name))
+			d.log.Info("an unmanaged machine runs on this host", slog.String("machine", l.Name))
 		}
 		seen[l.Name] = first
 		since := first
@@ -64,7 +64,7 @@ func (d *Daemon) listUnmanaged(ctx context.Context) {
 	d.firstSeen, d.unmanaged, d.listedAt = seen, out, now
 }
 
-// unmanagedSeen is the last list of machines no Sortie started; never nil.
+// unmanagedSeen is the last list of unmanaged machines on this host; never nil.
 func (d *Daemon) unmanagedSeen() []protocol.Unmanaged {
 	d.umu.Lock()
 	defer d.umu.Unlock()

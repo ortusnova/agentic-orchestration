@@ -244,11 +244,11 @@ func Capture(ctx context.Context, workstreamID, sessionID, workerID, repoDir str
 		return Snapshot{}, nil, nil, err
 	}
 
-	dirtyPatch, err := runGit(ctx, repoDir, "diff", "--binary", "HEAD")
+	dirtyPatch, err := runGit(ctx, repoDir, "--no-optional-locks", "diff", "--binary", "HEAD")
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}
-	statusOut, err := runGit(ctx, repoDir, "status", "--short")
+	statusOut, err := runGit(ctx, repoDir, "--no-optional-locks", "status", "--short")
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}

@@ -60,6 +60,7 @@ smol-builder build --repo deploy/pack --output out/agent.smolmachine
 ```
 
 The agent pack ships no credentials: `gitconfig-github` and
-`git-credential-sortie-github` supply non-secret placeholders that
+`git-credential-sortie-github` (legacy helper name preserved for pack
+compatibility) supply non-secret placeholders that
 `ao-control --role=egress` and unmodified upstream `nono` replace outside the
 sandbox with scoped per-attempt tokens.

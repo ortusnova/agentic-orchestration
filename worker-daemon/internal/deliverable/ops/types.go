@@ -45,7 +45,6 @@ type RecommendedActionKind string
 const (
 	ActionCodeFix             RecommendedActionKind = "code_fix"
 	ActionManifestFix         RecommendedActionKind = "manifest_fix"
-	ActionSortieFaultClear    RecommendedActionKind = "sortie_fault_clear"
 	ActionProdClusterMutation RecommendedActionKind = "prod_cluster_mutation"
 	ActionManualInvestigation RecommendedActionKind = "manual_investigation"
 	ActionNoOp                RecommendedActionKind = "no_op"
@@ -74,32 +73,14 @@ const (
 	// pressure (memory.events max > 0 / high working set) and "initialize failed"
 	// session startup failures.
 	PlaybookACPGatewayMemoryPressure PlaybookID = "acp-gateway-cgroup-memory-pressure"
-	// PlaybookSortieTransientFault diagnoses Sortie transient platform faults
-	// open > 5m without a person_action and verifies health before clearing via
-	// POST /api/v1/platform-faults/{id}/action-done.
-	PlaybookSortieTransientFault PlaybookID = "sortie-transient-platform-fault"
-	// PlaybookPlanSyncFailure diagnoses plan-sync sidecar failures
-	// ("could not clone/fetch", "planlib graph failed", "history rewrite refused").
+	// PlaybookPlanSyncFailure diagnoses PlanSyncer failures
+	// ("could not clone/fetch", "openspec graph failed", "history rewrite refused").
 	PlaybookPlanSyncFailure PlaybookID = "plan-sync-sidecar-failure"
 	// PlaybookOTelCollectorMemory diagnoses otel-collector memory > 80% saturation.
 	PlaybookOTelCollectorMemory PlaybookID = "otel-collector-memory-high"
 	// PlaybookPodCrashLoopOOM diagnoses Kubernetes pod CrashLoopBackOff / OOMKilled.
 	PlaybookPodCrashLoopOOM PlaybookID = "pod-crashloop-oomkilled"
 )
-
-// SortieFaultInput carries structured Sortie platform-fault metadata when a
-// transient platform fault alert triggers ops-triage or bounded remediation.
-type SortieFaultInput struct {
-	FaultID      string        `json:"fault_id"`
-	Kind         string        `json:"kind,omitempty"`
-	Message      string        `json:"message,omitempty"`
-	PersonAction string        `json:"person_action,omitempty"`
-	OpenedAt     time.Time     `json:"opened_at,omitempty"`
-	OpenDuration time.Duration `json:"open_duration,omitempty"`
-	Service      string        `json:"service,omitempty"`
-	Namespace    string        `json:"namespace,omitempty"`
-	Endpoint     string        `json:"endpoint,omitempty"`
-}
 
 // PlaybookMatch records the concrete SRE playbook matched during ops-triage
 // correlation along with structured diagnostic findings and guidance.
@@ -151,29 +132,28 @@ type CIEventInput struct {
 // OpsSpec is the JSON input payload carried in WorkstreamContext.Input for
 // ops-triage and ops-repair workflows.
 type OpsSpec struct {
-	Workflow             string            `json:"workflow,omitempty"`
-	EventKind            string            `json:"event_kind,omitempty"`
-	IncidentFingerprint  string            `json:"incident_fingerprint,omitempty"`
-	DryRun               bool              `json:"dry_run,omitempty"`
-	WorkClass            WorkClass         `json:"work_class,omitempty"`
-	AllowClusterMutation bool              `json:"allow_cluster_mutation,omitempty"`
-	RequiresProdMutation bool              `json:"requires_prod_mutation,omitempty"`
-	Alert                *AlertInput       `json:"alert,omitempty"`
-	CI                   *CIEventInput     `json:"ci,omitempty"`
-	SortieFault          *SortieFaultInput `json:"sortie_fault,omitempty"`
-	AutoMerge            bool              `json:"auto_merge,omitempty"`
-	Repository           string            `json:"repository,omitempty"`
-	BaseBranch           string            `json:"base_branch,omitempty"`
-	Branch               string            `json:"branch,omitempty"`
-	TargetPaths          []string          `json:"target_paths,omitempty"`
-	VerificationEnv      string            `json:"verification_env,omitempty"`
-	EnvMode              string            `json:"env_mode,omitempty"`
-	MaxTurns             int               `json:"max_turns,omitempty"`
-	TimeoutSeconds       int               `json:"timeout_seconds,omitempty"`
-	MaxCostUSD           float64           `json:"max_cost_usd,omitempty"`
-	IncidentBrief        *IncidentBrief    `json:"incident_brief,omitempty"`
-	ProposedPlan         *RemediationPlan  `json:"proposed_plan,omitempty"`
-	LookbackMinutes      int               `json:"lookback_minutes,omitempty"`
+	Workflow             string           `json:"workflow,omitempty"`
+	EventKind            string           `json:"event_kind,omitempty"`
+	IncidentFingerprint  string           `json:"incident_fingerprint,omitempty"`
+	DryRun               bool             `json:"dry_run,omitempty"`
+	WorkClass            WorkClass        `json:"work_class,omitempty"`
+	AllowClusterMutation bool             `json:"allow_cluster_mutation,omitempty"`
+	RequiresProdMutation bool             `json:"requires_prod_mutation,omitempty"`
+	Alert                *AlertInput      `json:"alert,omitempty"`
+	CI                   *CIEventInput    `json:"ci,omitempty"`
+	AutoMerge            bool             `json:"auto_merge,omitempty"`
+	Repository           string           `json:"repository,omitempty"`
+	BaseBranch           string           `json:"base_branch,omitempty"`
+	Branch               string           `json:"branch,omitempty"`
+	TargetPaths          []string         `json:"target_paths,omitempty"`
+	VerificationEnv      string           `json:"verification_env,omitempty"`
+	EnvMode              string           `json:"env_mode,omitempty"`
+	MaxTurns             int              `json:"max_turns,omitempty"`
+	TimeoutSeconds       int              `json:"timeout_seconds,omitempty"`
+	MaxCostUSD           float64          `json:"max_cost_usd,omitempty"`
+	IncidentBrief        *IncidentBrief   `json:"incident_brief,omitempty"`
+	ProposedPlan         *RemediationPlan `json:"proposed_plan,omitempty"`
+	LookbackMinutes      int              `json:"lookback_minutes,omitempty"`
 }
 
 // RepairSpec is the validated input passed to bounded ops-repair executors and verifiers.
@@ -565,15 +545,6 @@ func ComputeFingerprint(spec OpsSpec) string {
 			strings.ToLower(strings.TrimSpace(spec.CI.WorkflowName)),
 			strings.ToLower(strings.TrimSpace(spec.CI.JobName)),
 			normalizeFingerprintText(spec.CI.FailureSummary),
-		)
-	}
-	if spec.SortieFault != nil {
-		parts = append(parts,
-			"sortie_fault",
-			strings.ToLower(strings.TrimSpace(spec.SortieFault.FaultID)),
-			strings.ToLower(strings.TrimSpace(spec.SortieFault.Kind)),
-			strings.ToLower(strings.TrimSpace(spec.SortieFault.Service)),
-			strings.ToLower(strings.TrimSpace(spec.SortieFault.Namespace)),
 		)
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))

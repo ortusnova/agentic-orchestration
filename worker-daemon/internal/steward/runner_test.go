@@ -134,7 +134,7 @@ func writeTestStewardConfigFiles(t *testing.T, dryRun bool) (wfPath, rsPath, wcP
 	wfPath = filepath.Join(dir, "steward-workflows.yaml")
 	wfYAML := `version: v1
 deploy_env: prod
-worker_id: steward-worker-prod-test
+worker_id: worker-steward-prod-test
 state_dir: ` + filepath.Join(dir, "state") + `
 dry_run: ` + dryRunStr + `
 hatchet:
@@ -447,7 +447,7 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 	cfg.Workflows.RegisterOnStart = true
 	cfg.Workflows.Hatchet.URL = "http://" + lis.Addr().String()
 
-	// No DialOptions override: steward-worker production dial path must handle
+	// No DialOptions override: steward production dial path must handle
 	// plaintext h2c and send BearerCredentials over insecure transport.
 	runner, err := NewRunner(cfg, RunnerDependencies{
 		Probe: fakeProbe{},
@@ -479,7 +479,7 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 	if len(auths) != len(want) || auths[0] != "Bearer test-hatchet-token" {
 		t.Fatalf("unexpected authorization metadata on plaintext h2c RPCs: %v", auths)
 	}
-	if len(workerIDs) != len(want) || workerIDs[0] != "steward-worker-prod-test" {
+	if len(workerIDs) != len(want) || workerIDs[0] != "worker-steward-prod-test" {
 		t.Fatalf("unexpected x-worker-id metadata: %v", workerIDs)
 	}
 	if len(deployEnvs) != len(want) || deployEnvs[0] != "prod" {
@@ -489,7 +489,7 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 
 func TestRunner_MCPAuthPlanningStoreAndOpsTriageEndToEnd(t *testing.T) {
 	dir := t.TempDir()
-	ctrlTokPath := filepath.Join(dir, "sortie-control-token")
+	ctrlTokPath := filepath.Join(dir, "control-token")
 	if err := os.WriteFile(ctrlTokPath, []byte("internal-ctrl-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +598,7 @@ func TestRunner_MCPAuthPlanningStoreAndOpsTriageEndToEnd(t *testing.T) {
 
 	wfYAML := `version: v1
 deploy_env: prod
-worker_id: steward-worker-test
+worker_id: worker-steward-test
 state_dir: ` + filepath.Join(dir, "state") + `
 dry_run: false
 release_steward_file: ` + rsPath + `
@@ -611,7 +611,7 @@ cluster_ro:
   url: ` + egressSrv.URL + `/mcp/ro/cluster-ro
 factory_state:
   url: ` + egressSrv.URL + `/mcp/ro/factory-state
-sortie:
+control_plane:
   url: http://127.0.0.1:7680
   token_file: ` + ctrlTokPath + `
 planning_store:
@@ -938,5 +938,36 @@ func TestHatchetWorkstreamSpawnerRoutingAndStorySpecPayload(t *testing.T) {
 	prCapReq.CurrentOpenPRs = 2
 	if _, err := checked.SpawnWorkstream(context.Background(), prCapReq); err == nil {
 		t.Fatal("expected max_open_prs spawn to be blocked")
+	}
+}
+
+func TestParseWorkflowsYAMLControlPlaneAndLegacySortieAlias(t *testing.T) {
+	cfg, err := ParseWorkflowsYAML([]byte(`
+version: v1
+deploy_env: dev
+control_plane:
+  url: http://ao-control.ao-dev.svc.cluster.local:8793
+  token_file: /run/secrets/control-token
+`))
+	if err != nil {
+		t.Fatalf("ParseWorkflowsYAML(control_plane): %v", err)
+	}
+	if cfg.ControlPlane.URL != "http://ao-control.ao-dev.svc.cluster.local:8793" || cfg.ControlPlane.TokenFile != "/run/secrets/control-token" {
+		t.Fatalf("unexpected ControlPlane: %+v", cfg.ControlPlane)
+	}
+
+	// Legacy sortie: key remains accepted as a deprecated alias while deploy manifests migrate.
+	legacy, err := ParseWorkflowsYAML([]byte(`
+version: v1
+deploy_env: dev
+sortie:
+  url: http://ao-control.ao-dev.svc.cluster.local:8793
+  token_file: /run/secrets/control-token
+`))
+	if err != nil {
+		t.Fatalf("ParseWorkflowsYAML(legacy sortie alias): %v", err)
+	}
+	if legacy.ControlPlane.URL != "http://ao-control.ao-dev.svc.cluster.local:8793" || legacy.ControlPlane.TokenFile != "/run/secrets/control-token" {
+		t.Fatalf("unexpected ControlPlane from legacy sortie alias: %+v", legacy.ControlPlane)
 	}
 }

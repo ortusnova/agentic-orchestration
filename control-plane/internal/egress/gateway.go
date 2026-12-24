@@ -59,7 +59,7 @@ func (g *Gate) matchesInternalGatewayToken(token string) bool {
 // extractGatewayToken pulls a caller's job or session token from standard
 // HTTP auth headers (Authorization Bearer, Proxy-Authorization, X-Session-Token,
 // or Anthropic SDK's X-Api-Key). Real provider keys never enter cp-egress from
-// clients; these headers only carry short-lived Sortie/session tokens.
+// clients; these headers only carry short-lived control-plane/session tokens.
 func extractGatewayToken(r *http.Request) string {
 	if t := strings.TrimSpace(r.Header.Get("X-Session-Token")); t != "" {
 		return t
@@ -77,7 +77,7 @@ func extractGatewayToken(r *http.Request) string {
 }
 
 // authenticateGateway verifies Pomerium's worker identity header and a live
-// Sortie job/session token admitting the llm, session, or egress flow before
+// control-plane job/session token admitting the llm, session, or egress flow before
 // serving any /v1/llm/* route, or (strictly when the worker identity header is
 // absent) an internal control-plane bearer token or verified interactive
 // session token (when AllowSessionTokens, SessionIntrospectURL, or

@@ -825,7 +825,7 @@ func isHopByHop(k string) bool {
 	return false
 }
 
-// requireControlAuth checks Authorization: Bearer <SORTIE_CONTROL_TOKEN> in
+// requireControlAuth checks Authorization: Bearer <AO_CONTROL_TOKEN> in
 // constant time; answers 401 when missing or mismatched.
 func (g *Gate) requireControlAuth(w http.ResponseWriter, r *http.Request) bool {
 	if t := bearer(r.Header.Get("Authorization")); t == "" || subtle.ConstantTimeCompare([]byte(t), []byte(g.controlToken)) != 1 {

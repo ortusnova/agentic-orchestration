@@ -47,7 +47,7 @@ func gatewayStreamHandler(model, input, output string) http.HandlerFunc {
 }
 
 // gatewayTestEnv is a gate serving the OpenAI-compatible gateway, with a mock
-// nono and a fake Sortie.
+// nono and a fake control-plane token introspector.
 type gatewayTestEnv struct {
 	t      *testing.T
 	sortie *fakeSortie
@@ -85,7 +85,7 @@ func newGatewayEnv(t *testing.T, cfg *LLMGatewayConfig, nonoHandler http.Handler
 	}
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             nono.addr,
 		NonoPassFile:     writeSecret(t, "nono-pass", nono.pass),
@@ -440,7 +440,7 @@ func TestGatewayStripsSensitiveAndIdentityHeaders(t *testing.T) {
 	certFile, keyFile := writeTestCAPEM(t, ca)
 	nono := startMockLLMNono(t, ca, "sk-real", nil)
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		IdentityHeader:   "X-Custom-Worker",
 		Nono:             nono.addr,
@@ -1670,7 +1670,7 @@ func TestGatewayUpstreamHostOverridesNonoConnectAndSNI(t *testing.T) {
 	}()
 
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             l2.Addr().String(),
 		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
@@ -1749,7 +1749,7 @@ func TestGatewayNonoConnectRefusalFailsOverWithoutLeakingBody(t *testing.T) {
 	t.Cleanup(local.Close)
 
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             l.Addr().String(),
 		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
@@ -1939,7 +1939,7 @@ func TestGatewayEmbeddingsRoutingBillingAndOTLP(t *testing.T) {
 
 // TestGatewayInternalControlServiceAuthPreservesWorkerIsolation proves that
 // cluster-internal control-plane services (such as org-context) can call
-// /v1/llm/embeddings without X-Sortie-Worker-Identity using SORTIE_CONTROL_TOKEN
+// /v1/llm/embeddings without X-Sortie-Worker-Identity using AO_CONTROL_TOKEN
 // (or a dedicated internal token) without tripping per-job loop lockouts, while
 // worker job isolation remains strictly fail-closed.
 func TestGatewayInternalControlServiceAuthPreservesWorkerIsolation(t *testing.T) {
@@ -1974,7 +1974,7 @@ func TestGatewayInternalControlServiceAuthPreservesWorkerIsolation(t *testing.T)
 	})
 	env.g.gatewayInternalTokens = []string{dedicatedInternalToken}
 
-	// 1. Cluster-internal caller using SORTIE_CONTROL_TOKEN without X-Sortie-Worker-Identity
+	// 1. Cluster-internal caller using AO_CONTROL_TOKEN without X-Sortie-Worker-Identity
 	//    succeeds repeatedly across identical requests (org-context search/index bursts).
 	for i := range 4 {
 		req, _ := http.NewRequest(http.MethodPost, env.raw.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["same query"]}`))
@@ -2021,7 +2021,7 @@ func TestGatewayInternalControlServiceAuthPreservesWorkerIsolation(t *testing.T)
 		t.Fatalf("job token without worker identity = %d, want 401", respNoID.StatusCode)
 	}
 
-	//    b) controlToken WITH X-Sortie-Worker-Identity still runs Sortie introspection and is refused 401.
+	//    b) controlToken WITH X-Sortie-Worker-Identity still runs token introspection and is refused 401.
 	reqSpoof, _ := http.NewRequest(http.MethodPost, env.gate.URL+GatewayEmbeddingsPath, strings.NewReader(`{"model":"local","input":["x"]}`))
 	reqSpoof.Header.Set("Authorization", "Bearer "+controlToken)
 	respSpoof, err := http.DefaultClient.Do(reqSpoof)

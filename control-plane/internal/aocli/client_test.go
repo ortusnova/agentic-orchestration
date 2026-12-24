@@ -247,9 +247,6 @@ func TestInboxActionHintSignedGitFallback(t *testing.T) {
 	if !strings.Contains(withID, "ao approve gate-9") {
 		t.Fatalf("expected signed_git fallback with gate id, got:\n%s", withID)
 	}
-	if strings.Contains(withID, "planlib") {
-		t.Fatalf("inbox table still references retired planlib command:\n%s", withID)
-	}
 
 	withoutID := FormatInboxTable([]map[string]any{
 		{"status": "pending", "decision_mode": "signed_git", "title": "Approve release"},

@@ -33,7 +33,7 @@ func IsKnownSandboxTool(name string) bool {
 
 // WorkspaceSystemPromptAppend builds the _meta.antigravity.systemPrompt.append
 // guidance instructing agy to route all workspace operations through the
-// `sandbox` MCP server and all control-plane tools through declared Sortie MCP
+// `sandbox` MCP server and all control-plane tools through declared MCP
 // servers.
 func WorkspaceSystemPromptAppend(servers []acpclient.MCPServer) string {
 	var extra []string
@@ -91,7 +91,7 @@ func (p *PermissionScope) Clear() {
 //   - valid RawInput with only {ServerName, ToolName, Arguments}
 //   - if Args is present and non-null, canonical RawInput and Args must match
 //   - req.SessionID matches the active sessionId
-//   - ServerName is in {sandbox, <declared Sortie MCP servers>}
+//   - ServerName is in {sandbox, <declared control-plane MCP servers>}
 //   - for ServerName == "sandbox", IsKnownSandboxTool(ToolName) must be true
 //   - req.Options contains an allow_once option with non-empty optionId
 //

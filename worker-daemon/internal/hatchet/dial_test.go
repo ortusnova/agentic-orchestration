@@ -79,7 +79,7 @@ func writeTestTokenFile(t *testing.T, tok string) string {
 func TestBearerCredentialsRequireTransportSecurityDefault(t *testing.T) {
 	tokFile := writeTestTokenFile(t, "secret-hatchet-token")
 
-	defaultCreds := BearerCredentials{TokenFile: tokFile, WorkerID: "steward-worker", DeployEnv: "dev"}
+	defaultCreds := BearerCredentials{TokenFile: tokFile, WorkerID: "worker-steward", DeployEnv: "dev"}
 	if !defaultCreds.RequireTransportSecurity() {
 		t.Fatal("zero-value BearerCredentials.AllowInsecure must require transport security by default")
 	}
@@ -93,7 +93,7 @@ func TestBearerCredentialsRequireTransportSecurityDefault(t *testing.T) {
 
 	insecureCreds := BearerCredentials{
 		TokenFile:     tokFile,
-		WorkerID:      "steward-worker",
+		WorkerID:      "worker-steward",
 		DeployEnv:     "dev",
 		AllowInsecure: true,
 	}
@@ -152,7 +152,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 
 	t.Run("cluster-internal http://hatchet-engine.homelab.svc:7070 dials plaintext h2c", func(t *testing.T) {
 		cfg := config.Config{
-			WorkerID:  "steward-worker-dev",
+			WorkerID:  "worker-steward-dev",
 			DeployEnv: "dev",
 			ControlPlane: config.ControlPlane{
 				TLS: config.TLS{ServerName: "pomerium.external.example"},
@@ -202,7 +202,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Dispatcher.Register over plaintext h2c failed: %v", err)
 		}
-		if resp.GetWorkerId() != "w-steward-worker-dev" {
+		if resp.GetWorkerId() != "w-worker-steward-dev" {
 			t.Fatalf("unexpected worker id: %q", resp.GetWorkerId())
 		}
 
@@ -211,7 +211,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 		if len(hatchetSrv.authHeaders) != 2 || hatchetSrv.authHeaders[0] != "Bearer vm-hatchet-token" {
 			t.Fatalf("unexpected authorization headers: %v", hatchetSrv.authHeaders)
 		}
-		if len(hatchetSrv.workerIDs) != 2 || hatchetSrv.workerIDs[0] != "steward-worker-dev" {
+		if len(hatchetSrv.workerIDs) != 2 || hatchetSrv.workerIDs[0] != "worker-steward-dev" {
 			t.Fatalf("unexpected worker id headers: %v", hatchetSrv.workerIDs)
 		}
 		if len(hatchetSrv.deployEnvs) != 2 || hatchetSrv.deployEnvs[0] != "dev" {
@@ -224,7 +224,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 
 	t.Run("cluster-internal fqdn http://hatchet-engine.homelab.svc.cluster.local:7070 dials plaintext", func(t *testing.T) {
 		cfg := config.Config{
-			WorkerID:  "steward-worker-dev",
+			WorkerID:  "worker-steward-dev",
 			DeployEnv: "dev",
 			Hatchet: &config.Hatchet{
 				URL:       "http://hatchet-engine.homelab.svc.cluster.local:7070",
@@ -250,7 +250,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 			"http://localhost:" + strings.Split(lis.Addr().String(), ":")[1],
 		} {
 			cfg := config.Config{
-				WorkerID:  "steward-worker-loopback",
+				WorkerID:  "worker-steward-loopback",
 				DeployEnv: "dev",
 				Hatchet: &config.Hatchet{
 					URL:       urlStr,
@@ -295,7 +295,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 			"http://foo..svc:7070",
 		} {
 			cfg := config.Config{
-				WorkerID:  "steward-worker-dev",
+				WorkerID:  "worker-steward-dev",
 				DeployEnv: "dev",
 				Hatchet: &config.Hatchet{
 					URL:       rawURL,
@@ -321,7 +321,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 			"https://" + lis.Addr().String(),
 		} {
 			cfg := config.Config{
-				WorkerID:  "steward-worker-prod",
+				WorkerID:  "worker-steward-prod",
 				DeployEnv: "prod",
 				Hatchet: &config.Hatchet{
 					URL:       rawURL,
@@ -354,7 +354,7 @@ func TestDialOptionsClusterInternalH2CAndHTTPSPolicy(t *testing.T) {
 
 		// Dialing a plaintext listener using https:// dialOptions must fail TLS handshake.
 		cfg := config.Config{
-			WorkerID:  "steward-worker-prod",
+			WorkerID:  "worker-steward-prod",
 			DeployEnv: "prod",
 			Hatchet: &config.Hatchet{
 				URL:       "https://" + lis.Addr().String(),

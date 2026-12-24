@@ -9,8 +9,7 @@ capabilities, installed packs (`pack_*`), warm baselines (`baseline_*`), and
 live PSI headroom, runs sandboxed Deliverable Adapters (`engineering`,
 `ci-rehearsal`, `ops`, `support`, `content`), and hosts folded steward
 workflows (`ops-triage`, `ops-repair`, `release-steward`, `spec-steward`,
-`planner-steward`) via `-workflows` mode (folding the former `cmd/steward-worker`
-binary back into `cmd/worker-daemon`).
+`planner-steward`) via `-workflows` mode.
 
 A sandbox with a network is denied all private/link-local/loopback ranges by
 default (`--deny-cidr` before `--allow-host-pattern`). A policy's `private[]`
@@ -30,7 +29,7 @@ make dist           # cross-platform release archives + SHA256SUMS
 worker-daemon version
 worker-daemon check -config /etc/worker-daemon/config.json
 worker-daemon run -config /etc/worker-daemon/config.json
-worker-daemon run -workflows /etc/steward-worker/steward-workflows.yaml
+worker-daemon run -workflows /etc/worker-daemon/steward-workflows.yaml
 ```
 
 See the [operator guide](docs/operator-guide.md) for host configuration,

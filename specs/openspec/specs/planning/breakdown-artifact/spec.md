@@ -20,7 +20,7 @@ A change that uses the planning schema SHALL have a `breakdown.yaml` artifact in
 ### Requirement: Published schema
 The breakdown format SHALL be defined by a versioned JSON Schema file, checked into the spec store. Every breakdown SHALL carry `schema_version`. The schema SHALL define these fields:
 - the top-level `status` and `approved_digest`, both optional and deprecated: they are read only to import approvals made before approvals moved to the workbench;
-- the top-level `repository`, optional and kebab-case: the repository every deliverable lands in, by the name Sortie's workflow lists it under;
+- the top-level `repository`, optional and kebab-case: the repository every deliverable lands in, by the name configured in the control plane's project repository registry;
 - a list `deliverables`.
 
 Each deliverable SHALL have these fields:
@@ -70,12 +70,12 @@ Approval SHALL be recorded per story by the plan workbench (`planning/story-appr
 A breakdown's deliverable SHALL accept an optional `delivered_by`: a list of one or more pull requests, each `owner/repo#number`. The plan validator SHALL refuse any other form, naming the deliverable and the value. The breakdown schema SHALL declare the field. `delivered_by` SHALL NOT count toward the digest a story's approval covers, so naming the pull request neither returns an approved story to draft nor counts as an edit to a started one.
 
 #### Scenario: Built by hand
-- **WHEN** `run-homelab-through-sortie/homelab-image` carries `delivered_by: [ortusnova/homelab#85]`
+- **WHEN** `deploy-pipeline/service-image` carries `delivered_by: [example-org/service#85]`
 - **THEN** the plan validates
 
 #### Scenario: Not a pull request
-- **WHEN** a deliverable carries `delivered_by: [homelab#85]`
-- **THEN** validation fails, naming the deliverable and `homelab#85`
+- **WHEN** a deliverable carries `delivered_by: [service#85]`
+- **THEN** validation fails, naming the deliverable and `service#85`
 
 #### Scenario: A store whose schema predates the field
 - **WHEN** the workbench opens a project whose store holds the workbench's older breakdown schema

@@ -1,7 +1,7 @@
 # planning/release-gate Specification
 
 ## Purpose
-Decides which approved stories go to the agents: a story is released once it and every story it directly depends on are approved, and Sortie's own blocker check orders the rest.
+Decides which approved stories go to the agents: a story is released once it and every story it directly depends on are approved, and the control plane's blocker check orders the rest.
 
 ## Requirements
 
@@ -16,7 +16,7 @@ An approved story SHALL be `ready` when every story it directly depends on is ap
 #### Scenario: Only direct blockers count
 - **WHEN** `c` depends on `b`, `b` depends on `a`, and all three are approved
 - **AND** `a` is not merged yet
-- **THEN** `c` is ready, and Sortie holds it on `b` until `b` merges
+- **THEN** `c` is ready, and the control plane holds dispatch on `b` until `b` merges
 
 ### Requirement: Release is one-way
 A released story SHALL stay released while it sits in the tracker. Only a pull-back SHALL undo a release. A release SHALL happen through a sync, never by itself.
@@ -27,7 +27,7 @@ A released story SHALL stay released while it sits in the tracker. Only a pull-b
 - **THEN** the workbench pulls it back before anything else changes
 
 ### Requirement: An edit to a released story pulls it back
-When the content of a released story that has not started changes, the workbench SHALL pull it back through Sortie before the next sync. When the pull-back fails because a worker claimed the story first, the story SHALL be frozen (`planning/story-lifecycle`) and the edit SHALL be refused as an edit to a frozen story.
+When the content of a released story that has not started changes, the control plane SHALL pull it back before dispatch. When the pull-back fails because a worker claimed the story first, the story SHALL be frozen (`planning/story-lifecycle`) and the edit SHALL be refused as an edit to a frozen story.
 
 #### Scenario: An edit before dispatch
 - **WHEN** story `billing/tax` is in `Todo`, not yet dispatched

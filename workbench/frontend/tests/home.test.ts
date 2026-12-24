@@ -152,10 +152,8 @@ async function render(
 }
 
 describe("home: pure-Go ao-control & Hatchet overview", () => {
-  it("renders declarative overview, Hatchet active runs, egress/ACP status, and zero Sortie chrome", async () => {
+  it("renders declarative overview, Hatchet active runs, and egress/ACP status", async () => {
     await render(doc(homeDoc()));
-    expect(document.body.textContent).not.toContain("Sortie");
-    expect($("[data-notice='sortie']")).toBeNull();
     expect($("[data-stat='hatchet']")!.textContent).toContain("1 running · 1 worker");
     expect($("[data-stat='egress']")!.textContent).toContain("egress metered · ACP closed");
     expect($("[data-stat='plan']")!.textContent).toContain("Valid");

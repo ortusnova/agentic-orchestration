@@ -122,7 +122,7 @@ func (d *Daemon) keepRefusals(ctx context.Context, log *slog.Logger, id string, 
 
 // logForge writes the job's GitHub access to the job's log: per owner,
 // its repositories and the permissions its token carries, and where
-// Sortie read them. It names no token; the offer carries none.
+// the control plane read them. It names no token; the offer carries none.
 func logForge(log *slog.Logger, f *protocol.Forge) {
 	if f == nil {
 		log.Info("forge: the offer names no GitHub access")

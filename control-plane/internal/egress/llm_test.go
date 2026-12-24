@@ -183,7 +183,7 @@ func newLLMTestEnv(t *testing.T, nonoHandler http.HandlerFunc, configure func(*L
 	}
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             nono.addr,
 		NonoPassFile:     writeSecret(t, "nono-pass", nono.pass),
@@ -847,7 +847,7 @@ func TestNonLLMHostStaysOnBlindConnectPipe(t *testing.T) {
 	}, nil)
 
 	tok := env.sortie.mintWithWorkstream("ONS-GH", "ws-gh")
-	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/ortusnova/sortie", nil)
+	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/ortusnova/agentic-orchestration", nil)
 	req.Header.Set("Authorization", "Bearer "+placeholder)
 	resp, err := env.agentClient(tok).Do(req)
 	if err != nil {

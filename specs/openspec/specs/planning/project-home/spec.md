@@ -23,23 +23,23 @@ The top of the home SHALL be a timeline across the page from the first milestone
 - **AND** M2's tick is marked as the goal
 
 #### Scenario: A blocker that needs a person
-- **WHEN** story `run-homelab-through-sortie/nested-opt-in`, in M1, has no spec
+- **WHEN** story `deploy-pipeline/nested-opt-in`, in M1, has no spec
 - **THEN** a blocker mark sits in M1's span
-- **AND** focusing it names `run-homelab-through-sortie/nested-opt-in` and "no spec"
+- **AND** focusing it names `deploy-pipeline/nested-opt-in` and "no spec"
 
 ### Requirement: Execution health
 The home SHALL show a verdict on whether the agents will stay busy, the first that applies of:
 
-1. **stuck**: Sortie is unreachable, the last sync failed, a run is held, or an agent slot is free while no released story is ready and released stories wait on reviews, merges, deploys, questions or held budgets;
+1. **stuck**: the orchestrator is unreachable, the last sync failed, a run is held, or an agent slot is free while no released story is ready and released stories wait on reviews, merges, deploys, questions or held budgets;
 2. **done**: no planned story is left to run;
 3. **idle now**: an agent slot is free and no released, unstarted story waits;
 4. **will idle**: every slot is busy and fewer released, unstarted stories wait than there are slots;
 5. **healthy**: every slot is busy and at least as many released, unstarted stories wait as there are slots.
 
-With the verdict it SHALL show its reasons (each held run and why, the failed sync and why, how many stories wait on how many of each thing, or the free slots against the stories waiting), the agent slots in use and free, the stories running, and the runway: the count of released, unstarted stories, beside the slot count. Agent slots SHALL be Sortie's concurrency cap.
+With the verdict it SHALL show its reasons (each held run and why, the failed sync and why, how many stories wait on how many of each thing, or the free slots against the stories waiting), the agent slots in use and free, the stories running, and the runway: the count of released, unstarted stories, beside the slot count. Agent slots SHALL reflect the orchestrator's active worker concurrency cap.
 
 #### Scenario: Free slots and nothing ready
-- **WHEN** Sortie runs 3 agents at most, none is running, and no released story waits
+- **WHEN** the worker fleet runs 3 agents at most, none is running, and no released story waits
 - **THEN** the verdict is "idle now", with the reason that 3 slots are free and 0 stories are ready
 
 #### Scenario: A held run
@@ -86,19 +86,19 @@ Every story, change and milestone shown on the home SHALL link into the graph vi
 
 #### Scenario: Planning the next item
 - **WHEN** a person selects `nested-opt-in` in "not ready to execute"
-- **THEN** the graph opens at epic `run-homelab-through-sortie` with `nested-opt-in` selected and attached to the planning chat
+- **THEN** the graph opens at epic `deploy-pipeline` with `nested-opt-in` selected and attached to the planning chat
 
 ### Requirement: Live and readable at a distance
-The home SHALL update as the plan, the tracker and the agents change, over the project's event stream, without a reload. A story whose state changed SHALL be marked for a few seconds. Motion SHALL stop under a reduced-motion preference. No state SHALL be shown by color alone.
+The home SHALL update as the plan, the ledger and the agents change, over the project's event stream, without a reload. A story whose state changed SHALL be marked for a few seconds. Motion SHALL stop under a reduced-motion preference. No state SHALL be shown by color alone.
 
 #### Scenario: A story finishes
-- **WHEN** a running story's pull request merges and Sortie marks it done
+- **WHEN** a running story's pull request merges and the control plane marks it done
 - **THEN** within one update the home's progress, timeline marker and execution health change, and the story is briefly marked
 
 ### Requirement: Honest when sources fail
-When the plan is invalid, when Sortie is unreachable, or when the store has no milestones file, the home SHALL say so and SHALL show what it still knows. Without a milestones file it SHALL show the project as one milestone and SHALL say that milestones can be declared in `openspec/milestones.yaml`. It SHALL NOT show a count or verdict that its sources cannot support.
+When the plan is invalid, when the orchestrator is unreachable, or when the store has no milestones file, the home SHALL say so and SHALL show what it still knows. Without a milestones file it SHALL show the project as one milestone and SHALL say that milestones can be declared in `openspec/milestones.yaml`. It SHALL NOT show a count or verdict that its sources cannot support.
 
-#### Scenario: Sortie unreachable
-- **WHEN** Sortie does not answer
-- **THEN** the verdict is "stuck" with the reason that Sortie is unreachable
+#### Scenario: Orchestrator unreachable
+- **WHEN** the orchestrator does not answer
+- **THEN** the verdict is "stuck" with the reason that the orchestrator is unreachable
 - **AND** progress that comes from the store alone still shows, and story progress is marked as last known

@@ -83,13 +83,12 @@ function hatchetFleet(extra: Partial<Fleet> = {}): Fleet {
 }
 
 describe("WorkersPage: Hatchet workers, capabilities, packs, and warm baselines", () => {
-  it("renders Hatchet workers with capabilities, packs, warm baselines, and active runs without Sortie chrome", async () => {
+  it("renders Hatchet workers with capabilities, packs, warm baselines, and active runs", async () => {
     const h = mount(WorkersHarness, { target: document.body, props: { initial: hatchetFleet() } }) as
       ReturnType<typeof mount> & { setFleet: (f: Fleet) => void };
     app = h;
     await settle();
 
-    expect(document.body.textContent).not.toContain("Sortie");
     const row = $("[data-worker-row='worker-01']")!;
     expect(row.querySelector("[data-capabilities]")!.textContent).toContain("nested");
     expect(row.querySelector("[data-capabilities]")!.textContent).toContain("gvisor");

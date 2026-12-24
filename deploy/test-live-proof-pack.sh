@@ -80,12 +80,12 @@ echo "nested-vm api.github.com: $( [ "$allowed" = api.github.com ] && echo reach
 echo "nested-vm example.com: $( [ "$allowed" = example.com ] && echo reached || echo refused)"
 SH
 chmod +x "$tools/smolvm"
-PATH=$tools:/usr/bin:/bin "$KIT/live-proof-pack/nested-probe.sh" api.github.com example.com > "$tmp/out" 2>&1
+PATH="$tools:$PATH" "$KIT/live-proof-pack/nested-probe.sh" api.github.com example.com > "$tmp/out" 2>&1
 grep -qx 'nested boot: booted' "$tmp/out" && grep -qx 'nested allowed: reached' "$tmp/out" && grep -qx 'nested denied: refused' "$tmp/out" \
   && grep -q '^\$ smolvm machine run .*--allow-host-pattern api.github.com' "$tmp/out" && grep -qx 'smolvm 1.33.0' "$tmp/out" \
   && ok "nested-probe.sh records the version, the commands, their output and the verdicts" || fail "nested-probe: $(cat "$tmp/out")"
 printf '#!/bin/sh\n[ "$1" = --version ] && echo "smolvm 1.33.0"; echo "no kvm" >&2; exit 1\n' > "$tools/smolvm"
-PATH=$tools:/usr/bin:/bin "$KIT/live-proof-pack/nested-probe.sh" api.github.com example.com > "$tmp/out" 2>&1
+PATH="$tools:$PATH" "$KIT/live-proof-pack/nested-probe.sh" api.github.com example.com > "$tmp/out" 2>&1
 grep -qx 'nested boot: failed' "$tmp/out" && grep -q 'no kvm' "$tmp/out" \
   && ok "nested-probe.sh records a machine that does not boot" || fail "nested-probe, no boot: $(cat "$tmp/out")"
 

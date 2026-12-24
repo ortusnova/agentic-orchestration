@@ -11,11 +11,11 @@
 //
 // Each broker serves its own socket, KEY.PID.sock, and writes a record,
 // KEY.PID.json, in the registry directory, $XDG_RUNTIME_DIR/acp-broker by
-// default. Under Sortie, KEY is the issue identifier; otherwise it is the
-// base name of the working directory. One issue has a new broker for every
-// dispatch; attach and send pick the newest live one for KEY, and attach
-// -follow moves to the next session when the current one ends. A broker
-// whose Sortie session only verifies a credential relays and nothing else.
+// default. Under a supervised session, KEY defaults to AO_SESSION_ID;
+// otherwise it is the base name of the working directory. Each execution
+// attempt starts a new broker; attach and send pick the newest live one for
+// KEY, and attach -follow moves to the next session when the current one ends.
+// A broker whose session purpose is credential-check relays and nothing else.
 package main
 
 import (

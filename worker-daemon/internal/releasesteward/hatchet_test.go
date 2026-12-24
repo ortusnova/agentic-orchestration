@@ -228,7 +228,7 @@ func TestReleaseStewardWorkflowRunsOnHatchetWorkerEndToEnd(t *testing.T) {
 	}
 
 	workerCfg := config.Config{
-		WorkerID:  "steward-worker-1",
+		WorkerID:  "worker-steward-1",
 		DeployEnv: "prod",
 		RunSlots:  2,
 		StateDir:  t.TempDir(),
@@ -490,7 +490,7 @@ func TestSkippedBatchWindowCompletesFourStepDAGCleanly(t *testing.T) {
 	}
 
 	workerCfg := config.Config{
-		WorkerID:     "steward-worker-skip",
+		WorkerID:     "worker-steward-skip",
 		DeployEnv:    "prod",
 		RunSlots:     2,
 		StateDir:     t.TempDir(),

@@ -105,7 +105,7 @@ func runFakeGatewayAgy(mode string) int {
 	}
 
 	var sandboxURL string
-	var sortieToolsURL string
+	var controlToolsURL string
 	var appliedModel string
 	var gotSysPrompt string
 	var rawNewSession string
@@ -155,8 +155,8 @@ func runFakeGatewayAgy(mode string) int {
 				switch s.Name {
 				case "sandbox":
 					sandboxURL = s.URL
-				case "sortie-tools":
-					sortieToolsURL = s.URL
+				case "control-tools":
+					controlToolsURL = s.URL
 				}
 			}
 			if p.Meta != nil && p.Meta.Antigravity != nil && p.Meta.Antigravity.SystemPrompt != nil {
@@ -252,18 +252,18 @@ func runFakeGatewayAgy(mode string) int {
 				}
 			}
 
-			// 3b. Call declared sortie-tools MCP server via the gateway's internal loopback relay (no token in agy!).
-			var sortieMCPRespBody string
-			if sortieToolsURL != "" {
+			// 3b. Call declared control-tools MCP server via the gateway's internal loopback relay (no token in agy!).
+			var controlMCPRespBody string
+			if controlToolsURL != "" {
 				httpClient := &http.Client{Timeout: 5 * time.Second}
-				reqBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sortie_status","arguments":{}}}`
-				resp, err := httpClient.Post(sortieToolsURL, "application/json", strings.NewReader(reqBody))
+				reqBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"control_status","arguments":{}}}`
+				resp, err := httpClient.Post(controlToolsURL, "application/json", strings.NewReader(reqBody))
 				if err != nil {
-					sortieMCPRespBody = "ERR:" + err.Error()
+					controlMCPRespBody = "ERR:" + err.Error()
 				} else {
 					b, _ := io.ReadAll(resp.Body)
 					_ = resp.Body.Close()
-					sortieMCPRespBody = string(bytes.TrimSpace(b))
+					controlMCPRespBody = string(bytes.TrimSpace(b))
 				}
 			}
 
@@ -302,7 +302,7 @@ func runFakeGatewayAgy(mode string) int {
 				"perm_ok":          permOK.Result,
 				"perm_bad":         permBad.Result,
 				"mcp_resp":         mcpRespBody,
-				"sortie_mcp_resp":  sortieMCPRespBody,
+				"control_mcp_resp": controlMCPRespBody,
 				"proxy_allowed_ok": proxyAllowedOK,
 				"proxy_blocked_ok": proxyBlockedOK,
 				"new_session_raw":  rawNewSession,
@@ -424,7 +424,7 @@ func startMockSandboxMCP(t *testing.T, wantToken, workspacePayload string) *http
 	}))
 }
 
-func startMockSortieIntrospect(t *testing.T, controlToken string, grants map[string]SortieGrant) *httptest.Server {
+func startMockTokenIntrospect(t *testing.T, controlToken string, grants map[string]TokenGrant) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/tokens/introspect" || r.Method != http.MethodPost {
@@ -494,10 +494,10 @@ func runSimpleSessionTurn(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 		t.Fatalf("initialize error: %v", initResp)
 	}
 
-	// session/new with a declared Sortie MCP server backed by a mock server requiring an auth header
-	const sortieMCPTok = "sortie-mcp-secret-tok-777"
-	sortieMCPSrv := startMockSandboxMCP(t, sortieMCPTok, "SORTIE_TOOLS_RELAY_OK")
-	defer sortieMCPSrv.Close()
+	// session/new with a declared control-plane MCP server backed by a mock server requiring an auth header
+	const controlMCPTok = "control-mcp-secret-tok-777"
+	controlMCPSrv := startMockSandboxMCP(t, controlMCPTok, "CONTROL_TOOLS_RELAY_OK")
+	defer controlMCPSrv.Close()
 
 	writeMsg(map[string]any{
 		"jsonrpc": "2.0",
@@ -508,10 +508,10 @@ func runSimpleSessionTurn(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 			"mcpServers": []map[string]any{
 				{
 					"type": "http",
-					"name": "sortie-tools",
-					"url":  sortieMCPSrv.URL + "/mcp",
+					"name": "control-tools",
+					"url":  controlMCPSrv.URL + "/mcp",
 					"headers": []map[string]any{
-						{"name": "Authorization", "value": "Bearer " + sortieMCPTok},
+						{"name": "Authorization", "value": "Bearer " + controlMCPTok},
 					},
 				},
 			},
@@ -578,11 +578,11 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 		secretPrompt = "TOP_SECRET_PROMPT_NEVER_LOG_OR_EXPORT"
 	)
 
-	sortie := startMockSortieIntrospect(t, controlToken, map[string]SortieGrant{
+	introspect := startMockTokenIntrospect(t, controlToken, map[string]TokenGrant{
 		jobToken1: {Job: "ONS-42", Attempt: 1, Flow: "sandbox", WorkstreamID: "ws-alpha"},
 		jobToken2: {Job: "ONS-42", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-alpha"},
 	})
-	defer sortie.Close()
+	defer introspect.Close()
 
 	// Local TLS upstream simulating daily-cloudcode-pa.googleapis.com:443.
 	allowedTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -609,11 +609,11 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gw, err := New(Config{
-		ConfigFile:   cfgFile,
-		SortieURL:    sortie.URL,
-		ControlToken: controlToken,
-		OTLPEndpoint: otlpSrv.URL,
-		DeployEnv:    "prod",
+		ConfigFile:      cfgFile,
+		ControlPlaneURL: introspect.URL,
+		ControlToken:    controlToken,
+		OTLPEndpoint:    otlpSrv.URL,
+		DeployEnv:       "prod",
 		ProxyDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, allowedAddr)
 		},
@@ -726,7 +726,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 		PermOK         json.RawMessage `json:"perm_ok"`
 		PermBad        json.RawMessage `json:"perm_bad"`
 		MCPResp        string          `json:"mcp_resp"`
-		SortieMCPResp  string          `json:"sortie_mcp_resp"`
+		ControlMCPResp string          `json:"control_mcp_resp"`
 		ProxyAllowedOK bool            `json:"proxy_allowed_ok"`
 		ProxyBlockedOK bool            `json:"proxy_blocked_ok"`
 		NewSessionRaw  string          `json:"new_session_raw"`
@@ -740,7 +740,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	if report.Model != "model-v1" {
 		t.Fatalf("model = %q, want model-v1", report.Model)
 	}
-	if !strings.Contains(report.SysPrompt, "WORKSPACE EXECUTION POLICY") || !strings.Contains(report.SysPrompt, "sortie-tools") {
+	if !strings.Contains(report.SysPrompt, "WORKSPACE EXECUTION POLICY") || !strings.Contains(report.SysPrompt, "control-tools") {
 		t.Fatalf("unexpected systemPrompt append: %q", report.SysPrompt)
 	}
 	if !report.FSDenied || !report.TermDenied {
@@ -755,14 +755,14 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	if !strings.Contains(report.MCPResp, "WORKSPACE_FROM_TUNNEL") {
 		t.Fatalf("expected MCP response over reverse tunnel, got %q", report.MCPResp)
 	}
-	if !strings.Contains(report.SortieMCPResp, "SORTIE_TOOLS_RELAY_OK") {
-		t.Fatalf("expected declared sortie-tools MCP response via loopback relay, got %q", report.SortieMCPResp)
+	if !strings.Contains(report.ControlMCPResp, "CONTROL_TOOLS_RELAY_OK") {
+		t.Fatalf("expected declared control-tools MCP response via loopback relay, got %q", report.ControlMCPResp)
 	}
 	if !report.ProxyAllowedOK || !report.ProxyBlockedOK || !report.EnvHasProxy {
 		t.Fatalf("proxy checks failed: allowed=%v blocked=%v env=%v", report.ProxyAllowedOK, report.ProxyBlockedOK, report.EnvHasProxy)
 	}
-	// Crucial security invariant: agy NEVER sees sandbox_token, control_token, or sortie MCP bearer token!
-	for _, secret := range []string{sandboxTok1, controlToken, "sortie-mcp-secret-tok-777"} {
+	// Crucial security invariant: agy NEVER sees sandbox_token, control_token, or control MCP bearer token!
+	for _, secret := range []string{sandboxTok1, controlToken, "control-mcp-secret-tok-777"} {
 		if strings.Contains(report.NewSessionRaw, secret) || strings.Contains(report.ArgsJoined, secret) || strings.Contains(report.EnvJoined, secret) {
 			t.Fatalf("secret %q leaked into agy subprocess", secret)
 		}
@@ -821,8 +821,8 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 		sandboxTok   = "gvisor-single-use-tok-987654"
 	)
 
-	sortie := startMockSortieIntrospect(t, controlToken, nil)
-	defer sortie.Close()
+	introspect := startMockTokenIntrospect(t, controlToken, nil)
+	defer introspect.Close()
 	allowedTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	}))
@@ -834,7 +834,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
-		SortieURL:               sortie.URL,
+		ControlPlaneURL:         introspect.URL,
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 		ProxyDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -931,8 +931,8 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		sandboxTok   = "breaker-sandbox-tok"
 	)
 
-	sortie := startMockSortieIntrospect(t, controlToken, nil)
-	defer sortie.Close()
+	introspect := startMockTokenIntrospect(t, controlToken, nil)
+	defer introspect.Close()
 
 	var otlpMu sync.Mutex
 	var otlpPayloads []string
@@ -953,7 +953,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
-		SortieURL:               sortie.URL,
+		ControlPlaneURL:         introspect.URL,
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
@@ -1193,17 +1193,17 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		goodEgress   = "flow-tok-egress-1"
 		badFlow      = "flow-tok-bundles-1"
 		sandboxTok   = "gvisor-flow-sandbox-tok-123"
-		tunnelTok    = "tunnel-sortie-fwd-tok-456"
+		tunnelTok    = "tunnel-mcp-fwd-tok-456"
 	)
 
 	var failIntrospect bool
 	var introspectMu sync.Mutex
-	grants := map[string]SortieGrant{
+	grants := map[string]TokenGrant{
 		goodSandbox: {Job: "ONS-101", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-flow"},
 		goodEgress:  {Job: "ONS-102", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"},
 		badFlow:     {Job: "ONS-101", Attempt: 2, Flow: "bundles", WorkstreamID: "ws-flow"},
 	}
-	sortie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	introspect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/tokens/introspect" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
@@ -1234,14 +1234,14 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(g)
 	}))
-	defer sortie.Close()
+	defer introspect.Close()
 
 	cfgFile := filepath.Join(t.TempDir(), "acp-gateway.json")
 	writePolicyFile(t, cfgFile, exe, "flow-model", "normal", nil)
 
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
-		SortieURL:               sortie.URL,
+		ControlPlaneURL:         introspect.URL,
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 	}, nil)
@@ -1405,7 +1405,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		t.Fatalf("egress flow POST = %d, want 201", st)
 	}
 
-	runGuestSortieSession := func(dispatchID, jobID string, attempt uint64, guestURL string) string {
+	runGuestMCPSession := func(dispatchID, jobID string, attempt uint64, guestURL string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		sc, derr := DialSession(ctx, fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=%d", gwSrv.URL, PathACPSession, dispatchID, jobID, attempt), http.Header{
@@ -1443,7 +1443,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 				"cwd": "/workspace",
 				"mcpServers": []map[string]any{{
 					"type": "http",
-					"name": "sortie-tools",
+					"name": "control-tools",
 					"url":  guestURL,
 				}},
 			},
@@ -1472,21 +1472,21 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		return out.String()
 	}
 
-	httpReport := runGuestSortieSession("d-flow-2", "ONS-102", 1, "http://127.0.0.1:47800/mcp?from=sortie")
-	if !strings.Contains(httpReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp?from=sortie") {
+	httpReport := runGuestMCPSession("d-flow-2", "ONS-102", 1, "http://127.0.0.1:47800/mcp?from=guest")
+	if !strings.Contains(httpReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp?from=guest") {
 		t.Fatalf("HTTP sandbox did not forward guest 47800 URL through /sortie-mcp: %s", httpReport)
 	}
-	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp?from=sortie") {
-		t.Fatalf("httpPaths = %v, want /mcp and /sortie-mcp/mcp?from=sortie", paths)
+	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp?from=guest") {
+		t.Fatalf("httpPaths = %v, want /mcp and /sortie-mcp/mcp?from=guest", paths)
 	}
 	if strings.Contains(httpReport, sandboxTok) {
-		t.Fatal("sandbox_token leaked into agy on forwarded sortie-tools")
+		t.Fatal("sandbox_token leaked into agy on forwarded control-tools")
 	}
 
 	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /sortie-mcp/mcp!
 	tunnelMCP, getTunPaths := startCombinedSandbox(t, tunnelTok)
 	tunnelAddr := strings.TrimPrefix(tunnelMCP.URL, "http://")
-	grants["tunnel-egress"] = SortieGrant{Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
+	grants["tunnel-egress"] = TokenGrant{Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
 	mux, err := DialTunnel(context.Background(), gwSrv.URL+PathSandboxTunnel+"?dispatch_id=d-tun-fwd&job_id=ONS-103&attempt=1", http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer tunnel-egress"},
@@ -1513,7 +1513,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 			}(st)
 		}
 	}()
-	tunReport := runGuestSortieSession("d-tun-fwd", "ONS-103", 1, "http://127.0.0.1:47802/mcp")
+	tunReport := runGuestMCPSession("d-tun-fwd", "ONS-103", 1, "http://127.0.0.1:47802/mcp")
 	if !strings.Contains(tunReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp") {
 		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /sortie-mcp: %s", tunReport)
 	}
@@ -1532,16 +1532,16 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	}
 	const controlToken = "ctrl-no404-token"
 
-	sortie := startMockSortieIntrospect(t, controlToken, nil)
-	defer sortie.Close()
+	introspect := startMockTokenIntrospect(t, controlToken, nil)
+	defer introspect.Close()
 
 	cfgFile := filepath.Join(t.TempDir(), "acp-gateway.json")
 	writePolicyFile(t, cfgFile, exe, "model-no404", "normal", nil)
 
 	gw, err := New(Config{
-		ConfigFile:   cfgFile,
-		SortieURL:    sortie.URL,
-		ControlToken: controlToken,
+		ConfigFile:      cfgFile,
+		ControlPlaneURL: introspect.URL,
+		ControlToken:    controlToken,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)

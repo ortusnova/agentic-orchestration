@@ -51,10 +51,6 @@ type TokenGrant struct {
 	PrincipalMaxTokens int64    `json:"principal_max_tokens,omitempty"`
 }
 
-// SortieGrant is a deprecated alias for [TokenGrant] retained for source
-// compatibility with existing callers and tests.
-type SortieGrant = TokenGrant
-
 // Workstream returns the authoritative workstream ID, falling back to Job.
 func (g TokenGrant) Workstream() string {
 	if ws := strings.TrimSpace(g.WorkstreamID); ws != "" {
@@ -71,9 +67,6 @@ type TokenIntrospector struct {
 	client       *http.Client
 	allowedFlows []string
 }
-
-// SortieIntrospector is a deprecated alias for [TokenIntrospector].
-type SortieIntrospector = TokenIntrospector
 
 // NewTokenIntrospector builds a control-plane token introspection client.
 func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
@@ -96,11 +89,6 @@ func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []s
 		client:       client,
 		allowedFlows: slices.Clone(allowedFlows),
 	}, nil
-}
-
-// NewSortieIntrospector is a deprecated alias for [NewTokenIntrospector].
-func NewSortieIntrospector(sortieURL, controlToken string, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
-	return NewTokenIntrospector(sortieURL, controlToken, allowedFlows, client)
 }
 
 // Introspect queries control-plane /api/v1/tokens/introspect for token. A 404

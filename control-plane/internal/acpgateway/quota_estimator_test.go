@@ -202,7 +202,7 @@ func TestGatewayStatusUncalibratedSeedAndUnseededNullPct(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            controlToken,
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
@@ -332,7 +332,7 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 		g, gerr := New(Config{
 			PolicyStore:             NewPolicyStore(pol, drivers),
 			Drivers:                 drivers,
-			SortieURL:               "http://127.0.0.1:1",
+			ControlPlaneURL:         "http://127.0.0.1:1",
 			ControlToken:            controlToken,
 			RequireStatusAuth:       true,
 			AllowLoopbackSandboxURL: true,
@@ -506,7 +506,7 @@ func TestGatewayConcurrentQuotaRecordingAndStatusRace(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            "ctrl-race",
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,

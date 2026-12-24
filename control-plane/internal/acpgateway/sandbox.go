@@ -658,7 +658,7 @@ type externalMCPTarget struct {
 }
 
 // sandboxRelay is a per-session internal loopback HTTP server given to agy acp
-// as the `sandbox` MCP server (and for relaying declared Sortie MCP servers
+// as the `sandbox` MCP server (and for relaying declared control-plane MCP servers
 // without exposing auth headers or colliding with agy's HTTP_PROXY). agy never
 // receives sandbox_token; the relay injects Authorization: Bearer <sandbox_token>
 // solely inside acp-gateway when forwarding over the matched reverse tunnel or
@@ -784,10 +784,10 @@ func (sr *sandboxRelay) RegisterExternal(srv acpclient.MCPServer) string {
 	return sr.baseURL + path
 }
 
-// RegisterSandboxForward registers a Sortie guest-loopback MCP server
+// RegisterSandboxForward registers a guest-loopback MCP server
 // (http://127.0.0.1:47800/mcp or :47802/mcp) so acp-gateway forwards calls
-// over the worker's authenticated sandbox transport (/sortie-mcp/*) instead of
-// dialing 127.0.0.1 inside the acp-gateway pod.
+// over the worker's authenticated sandbox transport (legacy /sortie-mcp/* path)
+// instead of dialing 127.0.0.1 inside the acp-gateway pod.
 func (sr *sandboxRelay) RegisterSandboxForward(srv acpclient.MCPServer, guestURL *url.URL) string {
 	targetURL := sr.buildSandboxForwardURL(guestURL)
 	sr.extMu.Lock()
@@ -824,7 +824,7 @@ func (sr *sandboxRelay) buildSandboxForwardURL(guestURL *url.URL) string {
 	return base.String()
 }
 
-func isGuestLoopbackSortieMCPURL(u *url.URL) bool {
+func isGuestLoopbackMCPURL(u *url.URL) bool {
 	if u == nil || u.Scheme != "http" {
 		return false
 	}

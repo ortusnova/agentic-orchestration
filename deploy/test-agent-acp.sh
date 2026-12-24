@@ -54,7 +54,7 @@ mkdir -p "$(dirname "$usage")"
 # --- Generic OpenAI-compatible path via CLI flags --------------------------
 echo '{"input_tokens": 1}' > "$usage"
 llm_key=llm-placeholder-$$-value
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build LLM_API_KEY="$llm_key" \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=build LLM_API_KEY="$llm_key" \
   sh "$KIT/pack/agent-acp" \
     --base-url https://api.example.test/v1/openai \
     --model org/model-v1 \
@@ -93,7 +93,7 @@ check "generic: an earlier run's usage file is gone before opencode starts" test
 # --- Generic path via ORTUS_LLM_* env vars + OPENAI_API_KEY fallback -------
 rm -f "$fake/acp-env" "$fake/imported" "$fake/logout" "$fake/import-config"
 oai_key=oai-placeholder-$$-value
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=build \
   ORTUS_LLM_PROVIDER=custom-prov ORTUS_LLM_BASE_URL=https://llm.local/v1 ORTUS_LLM_MODEL=my-model \
   OPENAI_API_KEY="$oai_key" \
   sh "$KIT/pack/agent-acp" 2> /dev/null
@@ -109,15 +109,15 @@ check "env-driven: opencode acp's environment lacks OPENAI_API_KEY and its value
 # --- Validation failures on generic path -----------------------------------
 rm -f "$fake/acp-env"
 check "generic: --base-url without --model fails cleanly" \
-  sh -c "! env -i HOME='$fake/home' FAKE_DIR='$fake' PATH='$fake:/usr/bin:/bin' LLM_API_KEY='$llm_key' sh '$KIT/pack/agent-acp' --base-url https://api.example.test/v1 2>'$fake/err1' && grep -q -- '--model' '$fake/err1' && test ! -e '$fake/acp-env'"
+  sh -c "! env -i HOME='$fake/home' FAKE_DIR='$fake' PATH='$fake:$PATH' LLM_API_KEY='$llm_key' sh '$KIT/pack/agent-acp' --base-url https://api.example.test/v1 2>'$fake/err1' && grep -q -- '--model' '$fake/err1' && test ! -e '$fake/acp-env'"
 check "generic: unset --api-key-env fails cleanly" \
-  sh -c "! env -i HOME='$fake/home' FAKE_DIR='$fake' PATH='$fake:/usr/bin:/bin' sh '$KIT/pack/agent-acp' --base-url https://api.example.test/v1 --model m1 --api-key-env MISSING_KEY 2>'$fake/err2' && grep -q 'MISSING_KEY' '$fake/err2' && test ! -e '$fake/acp-env'"
+  sh -c "! env -i HOME='$fake/home' FAKE_DIR='$fake' PATH='$fake:$PATH' sh '$KIT/pack/agent-acp' --base-url https://api.example.test/v1 --model m1 --api-key-env MISSING_KEY 2>'$fake/err2' && grep -q 'MISSING_KEY' '$fake/err2' && test ! -e '$fake/acp-env'"
 
 # --- Legacy/optional Claude OAuth token path -------------------------------
 rm -f "$fake/acp-env" "$fake/imported" "$fake/logout"
 echo '{"input_tokens": 1}' > "$usage"
 token=placeholder-$$-value
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build CLAUDE_CODE_OAUTH_TOKEN="$token" \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=build CLAUDE_CODE_OAUTH_TOKEN="$token" \
   sh "$KIT/pack/agent-acp" 2> /dev/null
 
 check "anthropic: logout targets anthropic" grep -q "logout --standalone anthropic " "$fake/logout"
@@ -134,7 +134,7 @@ check "anthropic: an earlier run's usage file is gone before opencode starts" te
 
 # --- Missing provider / credentials fail cleanly ---------------------------
 rm -f "$fake/acp-env" "$fake/imported" "$fake/logout"
-if env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build \
+if env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=build \
   sh "$KIT/pack/agent-acp" > "$fake/missing.out" 2> "$fake/missing.err"; then
   echo "FAIL: missing credentials should fail"
   failed=1
@@ -146,20 +146,20 @@ check "missing credentials does not launch opencode acp" test ! -e "$fake/acp-en
 
 # --- Claude Code rule and --which ------------------------------------------
 echo '{"input_tokens": 1}' > "$usage"
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=claude-build CLAUDE_CODE_OAUTH_TOKEN="$token" \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=claude-build CLAUDE_CODE_OAUTH_TOKEN="$token" \
   sh "$KIT/pack/agent-acp" --base-url https://api.example.test/v1 --model m1 -- --claude-arg 2> /dev/null
 check "a claude rule runs claude-agent-acp" test -f "$fake/claude-env"
 check "a claude rule strips agent-acp flags and forwards trailing args" grep -qx -- '--claude-arg' "$fake/claude-args"
 check "a Claude Code run leaves no earlier run's usage file" test ! -e "$usage"
 
 echo '{"input_tokens": 1}' > "$usage"
-env -i HOME="$fake/home" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build sh "$KIT/pack/agent-acp" --which > /dev/null
+env -i HOME="$fake/home" PATH="$fake:$PATH" SORTIE_RULE=build sh "$KIT/pack/agent-acp" --which > /dev/null
 check "agent-acp --which, which agent-usage runs, leaves the usage file" test -e "$usage"
 
 # --- Provider-blind WORKER_LLM_URL gateway mode (zero provider env vars) ----
 rm -f "$fake/acp-env" "$fake/imported" "$fake/logout" "$fake/import-config"
 echo '{"input_tokens": 1}' > "$usage"
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=build \
   WORKER_LLM_URL=http://127.0.0.1:47803/v1 \
   OPENAI_API_KEY=stale-oai ANTHROPIC_API_KEY=stale-ant DEEPINFRA_API_KEY=stale-di CLAUDE_CODE_OAUTH_TOKEN=stale-oauth \
   sh "$KIT/pack/agent-acp" 2> /dev/null
@@ -187,7 +187,7 @@ assert len(c) == 1 and c[0]["integrationID"] == "llm" and c[0]["value"] == {"typ
 
 # Custom logical alias (review) via --model alongside WORKER_LLM_URL
 rm -f "$fake/acp-env" "$fake/import-config"
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=review \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=review \
   WORKER_LLM_URL=http://127.0.0.1:47803/v1 \
   sh "$KIT/pack/agent-acp" --model review 2> /dev/null
 check "gateway: --model review selects llm/review with zero provider env vars" \
@@ -197,7 +197,7 @@ assert c["model"] == "llm/review", c' "$fake/import-config"
 
 # Fallback mode: agent-acp --acp-gateway-sandbox --model build strips acp-gateway flags cleanly
 rm -f "$fake/acp-env" "$fake/import-config" "$fake/acp-args"
-env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:/usr/bin:/bin" SORTIE_RULE=build \
+env -i HOME="$fake/home" FAKE_DIR="$fake" PATH="$fake:$PATH" SORTIE_RULE=build \
   WORKER_LLM_URL=http://127.0.0.1:47803/v1 \
   sh "$KIT/pack/agent-acp" --acp-gateway-sandbox --acp-gateway-url http://agent-factory-acp-gateway.homelab.svc:7692 --model build -- --extra-acp 2> /dev/null
 check "acp-gateway fallback: strips --acp-gateway-sandbox/--acp-gateway-url and launches opencode acp" \

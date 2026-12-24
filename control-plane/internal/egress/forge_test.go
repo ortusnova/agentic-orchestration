@@ -456,12 +456,12 @@ func TestForgeConfig(t *testing.T) {
 		"no key":    {Nono: "nono", CACert: "c", Dir: dir},
 		"no folder": {Nono: "nono", CACert: "c", CAKey: "k"},
 	} {
-		if _, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, ForgeTokens: &ft}, slog.New(slog.DiscardHandler)); err == nil {
+		if _, err := New(Config{ControlPlane: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, ForgeTokens: &ft}, slog.New(slog.DiscardHandler)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 	d := filepath.Join(dir, "forge")
-	if _, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass,
+	if _, err := New(Config{ControlPlane: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass,
 		ForgeTokens: &ForgeTokens{Nono: "nono", CACert: "c", CAKey: "k", Dir: d}}, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}

@@ -32,8 +32,8 @@ func TestVersion(t *testing.T) {
 }
 
 // TestLoadConfigEnablesHatchetFromTheHostsToken checks that an operator's
-// configuration with no Hatchet block keeps Sortie polling alone, and that a
-// host-prepared token file enables the worker without a configuration change.
+// configuration with no Hatchet block leaves Hatchet unset when absent, and
+// that a host-prepared token file enables the worker without a config change.
 func TestLoadConfigEnablesHatchetFromTheHostsToken(t *testing.T) {
 	old := daemon.HatchetTokenFilePath()
 	t.Cleanup(func() { daemon.SetHatchetTokenFile(old) })
@@ -134,7 +134,7 @@ func TestLoadConfigAndCheckInClusterK8sSandbox(t *testing.T) {
 	stateDir := t.TempDir()
 	cfgPath := filepath.Join(roDir, "config.json")
 	doc := `{"worker_id":"k8s-incluster-0","deploy_env":"prod","backend":"k8s-sandbox",` +
-		`"control_plane":{"url":"http://sortie.agent-factory.svc.cluster.local:7690"},` +
+		`"control_plane":{"url":"http://ao-control.ao-dev.svc.cluster.local:8793"},` +
 		`"k8s_sandbox":{"template":"agent-gvisor","warm_pool":"agent-gvisor-warm","sandbox_register_url":"http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"},` +
 		`"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"` + stateDir + `"}`
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o400); err != nil {
@@ -179,18 +179,11 @@ func TestLoadConfigAndCheckInClusterK8sSandbox(t *testing.T) {
 }
 
 // TestStewardCLICompatibilityAndRoleFiltering verifies that the unified
-// worker-daemon binary preserves full steward-worker CLI/env compatibility
-// (flags, STEWARD_* env vars, JSON check output, worker_id compatibility,
-// argv0 steward-worker compat) and supports role filtering and unified -config
-// + steward validation.
+// worker-daemon binary supports standalone steward mode (flags, STEWARD_* env
+// vars, JSON check output, and role filtering) as well as unified -config +
+// steward validation.
 func TestStewardCLICompatibilityAndRoleFiltering(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := runWithProg("/usr/local/bin/steward-worker", []string{"version"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("steward-worker version exit = %d, stderr=%s", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "steward-worker") {
-		t.Fatalf("unexpected steward-worker version output: %q", stdout.String())
-	}
 
 	dir := t.TempDir()
 	rsPath := filepath.Join(dir, "release-steward.json")
@@ -204,7 +197,7 @@ func TestStewardCLICompatibilityAndRoleFiltering(t *testing.T) {
 	wfPath := filepath.Join(dir, "steward-workflows.yaml")
 	wfYAML := `version: v1
 deploy_env: prod
-worker_id: steward-worker-cli-test
+worker_id: worker-steward-cli-test
 dry_run: true
 workflows:
   ops-triage:
@@ -242,7 +235,7 @@ workflows:
 	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
 		t.Fatalf("decode check output: %v\nraw: %s", err, stdout.String())
 	}
-	if parsed.Status != "ok" || parsed.DeployEnv != "prod" || parsed.WorkerID != "steward-worker-cli-test" || !parsed.DryRun {
+	if parsed.Status != "ok" || parsed.DeployEnv != "prod" || parsed.WorkerID != "worker-steward-cli-test" || !parsed.DryRun {
 		t.Fatalf("unexpected check summary: %+v", parsed)
 	}
 	for _, wf := range []string{"ops-triage", "ops-repair", "release-steward", "spec-steward", "planner-steward"} {
@@ -286,7 +279,7 @@ workflows:
 	if code := run([]string{"check"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("env check exit = %d, stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), `"worker_id": "steward-worker-cli-test"`) {
+	if !strings.Contains(stdout.String(), `"worker_id": "worker-steward-cli-test"`) {
 		t.Fatalf("env check missing worker_id in output: %s", stdout.String())
 	}
 

@@ -5,6 +5,10 @@ infrastructure stewards, and interactive sandbox sessions under one lean Go
 control plane (`ao-control`), Hatchet durable orchestration, and a single
 capability-advertising worker daemon (`worker-daemon`).
 
+See [PRODUCT.md](PRODUCT.md) for the executive product overview, component and
+domain glossary, the **12 Design Invariants**, and the **Agent & Architect
+Review Checklist**.
+
 ## Architecture
 
 - **One orchestrator:** Hatchet (all autonomous engineering stories, stewards,
@@ -30,14 +34,14 @@ capability-advertising worker daemon (`worker-daemon`).
 
 | Directory | What it is | Language |
 |---|---|---|
-| `control-plane/` | `ao-control` unified control plane (`--role=all\|control\|egress\|acp` and built-in `ao-control probe`), `ao` operator CLI, `nono` egress profile, and the 4 lean production Dockerfiles (`ao-control`, `ao-acp`, `worker-daemon`, `org-context`). | Go |
+| `control-plane/` | `ao-control` unified control plane (`--role=all\|control\|egress\|acp` and built-in `ao-control probe`), `ao` operator CLI, `nono` egress profile, and the 5 lean production Dockerfiles (`ao-control`, `ao-acp`, `ao-sandbox`, `worker-daemon`, `org-context`). | Go |
 | `worker-daemon/` | Unified capability-advertising worker daemon (`cmd/worker-daemon`): connects to Hatchet, boots `smolvm` or `k8s-sandbox` sandboxes, runs Deliverable Adapters and `ci-rehearsal`, and hosts steward workflows. Linux and macOS. | Go |
-| `pkg/workclass/` | Canonical pure-Go WorkClass policy library: unified `workclasses.json` schema, 9 embedded presets, fail-closed overlay loader, and case-insensitive union `mandatoryProtectedPaths` enforcement. | Go |
+| `pkg/workclass/` | Canonical pure-Go WorkClass policy library: unified `workclasses.json` schema, 10 embedded presets, fail-closed overlay loader, and case-insensitive union `mandatoryProtectedPaths` enforcement. | Go |
 | `pkg/openspec/` | Pure-Go OpenSpec YAML/schema/markdown validator, DAG builder, and `openspec-plan` CLI (zero Node.js or SSH-walk crypto). | Go |
 | `workbench/` | Frontend-only Svelte 5 + TypeScript SPA (`workbench/frontend/`), compiled and embedded directly into `ao-control` (`control-plane/internal/web_ui`). | TypeScript, Svelte |
 | `acp-broker/` | Tiny static in-sandbox binary multiplexing an Agent Client Protocol (ACP) agent's stdio for autonomous drivers and human viewers/steering. | Go |
 | `smol-builder/` | Build-time CLI turning a project's `smol-builder.toml` stack into reproducible `smolvm` `.smolmachine` packs. | Go |
-| `org-context/` | Optional, pluggable MCP knowledge retrieval service (CNPG `pgvector` + full-text search) with zero core coupling. | Python |
+| `org-context/` | Optional, pluggable MCP knowledge retrieval service (CNPG `pgvector` + full-text search) with zero core coupling. | Go |
 | `deploy/` | Environment schema validator (`envfile/`), egress/nono policy tests (`workflow/`), `smolvm` pack builders, and the disposable `ENV=vm` rehearsal helper (`deploy/ci/warm-vm-rehearsal.sh`). | Go, Shell |
 | `specs/` | Local OpenSpec store for component specifications. | Markdown |
 | `docs/` | System-wide architecture index and telemetry contract. | Markdown |
@@ -68,7 +72,7 @@ make lint                      # linters, license checks, placeholder guard, and
 make check-latest              # check Go dependencies and pinned nono against latest releases (network)
 make dist                      # release archives for acp-broker, smol-builder, worker-daemon, ao, ao-control
 make -C control-plane build    # build bin/ao-control and bin/ao for this host
-make -C control-plane images   # build the 4 lean production images with podman
+make -C control-plane images   # build the 5 lean production images with podman
 make -C control-plane live-test # run ao-control end-to-end integration tests
 ```
 
@@ -83,8 +87,8 @@ python3 .github/scripts/check-no-personal-hostnames.py
 
 Requirements: Go (see `go.work`), Node.js/npm (for `workbench/frontend`),
 `golangci-lint` and `shellcheck` (for `make lint`), the pinned `ortusnova/ael@ortusnova`
-CLI (`ael`, for `make ael-check` / `make lint`), `uv` (for optional
-`org-context`), and rootless `podman` (for `make -C control-plane images`).
+CLI (`ael`, for `make ael-check` / `make lint`), and rootless `podman` (for
+`make -C control-plane images`).
 
 ## License
 

@@ -11,11 +11,6 @@ import (
 
 // Operational playbook thresholds derived from live failure modes.
 const (
-	// SortieFaultStaleThreshold is the minimum open duration before a transient
-	// Sortie platform fault without a person_action is eligible for autonomous
-	// health verification and POST /api/v1/platform-faults/{id}/action-done clear.
-	SortieFaultStaleThreshold = 5 * time.Minute
-
 	// OTelCollectorMemoryThresholdPct is the memory saturation threshold above
 	// which the otel-collector memory playbook activates.
 	OTelCollectorMemoryThresholdPct = 80.0
@@ -30,7 +25,7 @@ type Playbook struct {
 	Evaluate    func(spec OpsSpec, ev CorrelationEvidence, now time.Time) (*PlaybookMatch, bool)
 }
 
-// DefaultPlaybooks returns the five concrete SRE diagnostic and remediation
+// DefaultPlaybooks returns the four concrete SRE diagnostic and remediation
 // playbooks in deterministic evaluation order (most specific first).
 func DefaultPlaybooks() []Playbook {
 	return []Playbook{
@@ -41,15 +36,9 @@ func DefaultPlaybooks() []Playbook {
 			Evaluate:    evaluateACPGatewayMemoryPlaybook,
 		},
 		{
-			ID:          PlaybookSortieTransientFault,
-			Name:        "Sortie Stale Transient Platform Fault Clear",
-			FailureMode: "Sortie transient platform fault open > 5m without person_action",
-			Evaluate:    evaluateSortieTransientFaultPlaybook,
-		},
-		{
 			ID:          PlaybookPlanSyncFailure,
-			Name:        "Plan-Sync Sidecar Failure Triage",
-			FailureMode: "plan-sync sidecar failure (could not clone/fetch, planlib graph failed, history rewrite refused)",
+			Name:        "Plan-Sync Failure Triage",
+			FailureMode: "plan-sync failure (could not clone/fetch, openspec graph failed, history rewrite refused)",
 			Evaluate:    evaluatePlanSyncPlaybook,
 		},
 		{
@@ -94,8 +83,6 @@ func EvaluatePlaybooks(spec OpsSpec, ev CorrelationEvidence, now time.Time) (*Pl
 var (
 	memoryEventsMaxRE = regexp.MustCompile(`(?i)memory\.events[^\n]*\bmax\s*(?:=|:|>|>=)?\s*(\d+)`)
 	memoryPctRE       = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*%`)
-	faultIDRE         = regexp.MustCompile(`(?i)(?:platform-faults/|fault[_\s-]*id[=:\s]+)([A-Za-z0-9][A-Za-z0-9._-]{0,127})`)
-	durationMinutesRE = regexp.MustCompile(`(?i)(?:open(?:ed)?(?:\s+for)?|age|duration)[=:\s>]*(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b`)
 )
 
 // -----------------------------------------------------------------------------
@@ -235,160 +222,7 @@ func evaluateACPGatewayMemoryPlaybook(spec OpsSpec, ev CorrelationEvidence, _ ti
 }
 
 // -----------------------------------------------------------------------------
-// Playbook 2: Sortie transient platform faults open > 5m
-// -----------------------------------------------------------------------------
-
-func evaluateSortieTransientFaultPlaybook(spec OpsSpec, ev CorrelationEvidence, now time.Time) (*PlaybookMatch, bool) {
-	combined := collectDiagnosticTextWithMetadata(spec, ev)
-	hasSortieFault := spec.SortieFault != nil ||
-		((strings.Contains(combined, "sortie") || strings.Contains(combined, "platform-fault") || strings.Contains(combined, "platform_fault")) &&
-			(strings.Contains(combined, "platform-fault") || strings.Contains(combined, "platform_fault") || strings.Contains(combined, "platform fault") || strings.Contains(combined, "action-done")))
-	if !hasSortieFault {
-		return nil, false
-	}
-
-	faultID, personAction, openDur, faultService, faultNS := extractSortieFaultDetails(spec, ev, combined, now)
-	findings := map[string]string{
-		"service":           firstNonEmpty(faultService, "sortie"),
-		"stale_threshold_s": strconv.Itoa(int(SortieFaultStaleThreshold.Seconds())),
-		"open_duration_s":   strconv.Itoa(int(openDur.Seconds())),
-		"has_person_action": strconv.FormatBool(personAction != ""),
-	}
-	if faultID != "" {
-		findings["fault_id"] = faultID
-	}
-	if faultNS != "" {
-		findings["namespace"] = faultNS
-	}
-	if personAction != "" {
-		findings["person_action"] = personAction
-	}
-
-	// Safety invariant: a Sortie fault carrying a person_action is NEVER
-	// transient and MUST wait for a human operator.
-	if personAction != "" {
-		steps := []string{
-			fmt.Sprintf("Inspect Sortie platform fault %q requiring person_action: %s", firstNonEmpty(faultID, "unknown"), personAction),
-			"Complete the required human action and confirm platform health",
-			fmt.Sprintf("Invoke POST /api/v1/platform-faults/%s/action-done after human completion", firstNonEmpty(faultID, "{id}")),
-		}
-		return &PlaybookMatch{
-			ID:          PlaybookSortieTransientFault,
-			Name:        "Sortie Stale Transient Platform Fault Clear",
-			FailureMode: "Sortie platform fault requires person_action",
-			SubMode:     "person_action_required",
-			Summary:     fmt.Sprintf("Sortie platform fault %q specifies person_action (%s); escalating fail-closed to human operator.", firstNonEmpty(faultID, "unknown"), personAction),
-			DiagnosticChecks: []string{
-				"Check Sortie platform fault person_action field",
-				"Check fault open duration against 5m threshold",
-			},
-			RemediationSteps:  steps,
-			Findings:          findings,
-			AutoRemediable:    false,
-			RequiresHumanGate: true,
-			RecommendedAction: RecommendedAction{
-				Kind:                 ActionManualInvestigation,
-				Summary:              fmt.Sprintf("Human action required for Sortie platform fault %q: %s", firstNonEmpty(faultID, "unknown"), personAction),
-				Steps:                steps,
-				RequiresProdMutation: false,
-				EstimatedRisk:        "medium",
-			},
-			SuggestedRootCause: fmt.Sprintf("Sortie platform fault %q has been open for %s and requires human person_action (%s)", firstNonEmpty(faultID, "unknown"), openDur.Round(time.Second), personAction),
-			ConfidenceFloor:    0.92,
-		}, true
-	}
-
-	// Within 5m grace window: observe without clearing yet.
-	if openDur <= SortieFaultStaleThreshold {
-		steps := []string{
-			fmt.Sprintf("Monitor Sortie transient platform fault %q (open %s <= %s grace threshold)", firstNonEmpty(faultID, "unknown"), openDur.Round(time.Second), SortieFaultStaleThreshold),
-			"Re-evaluate after 5m open duration with health probe verification",
-		}
-		return &PlaybookMatch{
-			ID:          PlaybookSortieTransientFault,
-			Name:        "Sortie Stale Transient Platform Fault Clear",
-			FailureMode: "Sortie transient platform fault open <= 5m (within grace window)",
-			SubMode:     "within_grace_window",
-			Summary:     fmt.Sprintf("Sortie transient fault %q has only been open %s (<= 5m threshold); deferring autonomous clear.", firstNonEmpty(faultID, "unknown"), openDur.Round(time.Second)),
-			DiagnosticChecks: []string{
-				"Check Sortie platform fault open duration (> 5m required)",
-			},
-			RemediationSteps: steps,
-			Findings:         findings,
-			AutoRemediable:   false,
-			RecommendedAction: RecommendedAction{
-				Kind:          ActionNoOp,
-				Summary:       fmt.Sprintf("Sortie fault %q is within the 5m observation window (%s); no action yet", firstNonEmpty(faultID, "unknown"), openDur.Round(time.Second)),
-				Steps:         steps,
-				EstimatedRisk: "low",
-			},
-			SuggestedRootCause: fmt.Sprintf("Sortie transient platform fault %q open for %s (below 5m stale threshold)", firstNonEmpty(faultID, "unknown"), openDur.Round(time.Second)),
-			ConfidenceFloor:    0.85,
-		}, true
-	}
-
-	if faultID == "" {
-		steps := []string{
-			"Query Sortie /api/v1/platform-faults to identify the open fault ID",
-			"Verify health probes confirm recovery and confirm no person_action is set",
-		}
-		return &PlaybookMatch{
-			ID:                PlaybookSortieTransientFault,
-			Name:              "Sortie Stale Transient Platform Fault Clear",
-			FailureMode:       "Sortie transient platform fault open > 5m (missing fault_id)",
-			SubMode:           "missing_fault_id",
-			Summary:           "Sortie transient fault alert exceeded 5m but did not carry a fault_id; escalating for inspection.",
-			RemediationSteps:  steps,
-			Findings:          findings,
-			AutoRemediable:    false,
-			RequiresHumanGate: true,
-			RecommendedAction: RecommendedAction{
-				Kind:          ActionManualInvestigation,
-				Summary:       "Missing fault_id for stale Sortie transient platform fault",
-				Steps:         steps,
-				EstimatedRisk: "low",
-			},
-			SuggestedRootCause: fmt.Sprintf("Sortie transient platform fault open for %s (> 5m) without identifiable fault_id", openDur.Round(time.Second)),
-			ConfidenceFloor:    0.75,
-		}, true
-	}
-
-	steps := []string{
-		fmt.Sprintf("Verify Sortie platform fault %q has no person_action and has been open %s (> 5m)", faultID, openDur.Round(time.Second)),
-		"Run health probes against affected control-plane / worker dependencies to confirm recovery",
-		"Verify per-fingerprint anti-thrash cooldown allows autonomous remediation",
-		fmt.Sprintf("Invoke POST /api/v1/platform-faults/%s/action-done to re-check and clear the recovered transient fault", faultID),
-		"Emit structured JSON+Markdown after-action report to ao inbox and intake connectors",
-	}
-	return &PlaybookMatch{
-		ID:          PlaybookSortieTransientFault,
-		Name:        "Sortie Stale Transient Platform Fault Clear",
-		FailureMode: "Sortie transient platform fault open > 5m without person_action",
-		SubMode:     "stale_transient_fault",
-		Summary:     fmt.Sprintf("Transient Sortie platform fault %q has been open %s (> 5m) with no person_action; eligible for health-verified action-done clear when bounded remediation is opted in.", faultID, openDur.Round(time.Second)),
-		DiagnosticChecks: []string{
-			"Sortie platform fault age > 5m",
-			"person_action empty / not required",
-			"Platform health probes confirm recovery",
-			"Per-fingerprint anti-thrash cooldown check",
-		},
-		RemediationSteps: steps,
-		Findings:         findings,
-		AutoRemediable:   true,
-		RecommendedAction: RecommendedAction{
-			Kind:                 ActionSortieFaultClear,
-			Summary:              fmt.Sprintf("Verify recovery health and clear stale transient Sortie platform fault %s via POST /api/v1/platform-faults/%s/action-done", faultID, faultID),
-			Steps:                steps,
-			RequiresProdMutation: false,
-			EstimatedRisk:        "low",
-		},
-		SuggestedRootCause: fmt.Sprintf("Transient Sortie platform fault %q remained open for %s (> 5m) with no person_action", faultID, openDur.Round(time.Second)),
-		ConfidenceFloor:    0.93,
-	}, true
-}
-
-// -----------------------------------------------------------------------------
-// Playbook 3: plan-sync sidecar failures
+// Playbook 2: plan-sync failures
 // -----------------------------------------------------------------------------
 
 func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time) (*PlaybookMatch, bool) {
@@ -399,15 +233,15 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 		strings.Contains(combined, "could not clone/fetch") ||
 		strings.Contains(combined, "git fetch failed") ||
 		strings.Contains(combined, "git clone failed")
-	hasPlanlibGraph := strings.Contains(combined, "planlib graph failed") ||
-		(strings.Contains(combined, "planlib") && strings.Contains(combined, "graph"))
+	hasOpenSpecGraph := strings.Contains(combined, "openspec graph failed") ||
+		(strings.Contains(combined, "openspec") && strings.Contains(combined, "graph"))
 	hasHistoryRewrite := strings.Contains(combined, "history rewrite refused") ||
 		(hasPlanSync && strings.Contains(combined, "non-fast-forward"))
 
-	if !hasPlanSync && !hasPlanlibGraph && !hasHistoryRewrite {
+	if !hasPlanSync && !hasOpenSpecGraph && !hasHistoryRewrite {
 		return nil, false
 	}
-	if !hasCloneFetch && !hasPlanlibGraph && !hasHistoryRewrite {
+	if !hasCloneFetch && !hasOpenSpecGraph && !hasHistoryRewrite {
 		return nil, false
 	}
 
@@ -420,24 +254,23 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 	envMode := firstNonEmpty(spec.EnvMode, "vm")
 	targetPaths := collectCandidatePaths(spec, ev)
 
-	// Sub-mode 3c: history rewrite refused — NEVER bypass rewrite guard or force-push!
+	// Sub-mode 2c: history rewrite refused — NEVER bypass rewrite guard or force-push!
 	if hasHistoryRewrite {
 		findings["plan_sync_error"] = "history_rewrite_refused"
 		findings["force_push_forbidden"] = "true"
 		steps := []string{
 			"Inspect plan-sync logs and compare local planning-store HEAD against remote branch ancestry",
-			"Verify commit signatures against allowed_signers before trusting any rewritten remote history",
+			"Verify commit signatures before trusting any rewritten remote history",
 			"Do NOT force-reset or bypass history rewrite protection autonomously; escalate to human operator with Incident Brief",
 		}
 		return &PlaybookMatch{
 			ID:          PlaybookPlanSyncFailure,
-			Name:        "Plan-Sync Sidecar Failure Triage",
-			FailureMode: "plan-sync sidecar failure: history rewrite refused",
+			Name:        "Plan-Sync Failure Triage",
+			FailureMode: "plan-sync failure: history rewrite refused",
 			SubMode:     "history_rewrite_refused",
-			Summary:     "plan-sync refused a remote history rewrite on the planning store; human verification of signed commit ancestry is required (never force-reset autonomously).",
+			Summary:     "plan-sync refused a remote history rewrite on the planning store; human verification of commit ancestry is required (never force-reset autonomously).",
 			DiagnosticChecks: []string{
 				"Verify git merge-base ancestry between local cache and remote planning-store ref",
-				"Verify signed commit trust chain against allowed_signers",
 			},
 			RemediationSteps:  steps,
 			Findings:          findings,
@@ -453,18 +286,18 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 				RequiresProdMutation: false,
 				EstimatedRisk:        "high",
 			},
-			SuggestedRootCause: "plan-sync sidecar reported 'history rewrite refused' after remote planning-store history diverged from verified local ancestry",
+			SuggestedRootCause: "plan-sync reported 'history rewrite refused' after remote planning-store history diverged from verified local ancestry",
 			ConfidenceFloor:    0.95,
 		}, true
 	}
 
-	// Sub-mode 3b: planlib graph failed
-	if hasPlanlibGraph {
-		findings["plan_sync_error"] = "planlib_graph_failed"
+	// Sub-mode 2b: openspec graph failed
+	if hasOpenSpecGraph {
+		findings["plan_sync_error"] = "openspec_graph_failed"
 		steps := []string{
-			"Inspect plan-sync logs for exact planlib DAG validation error (missing dependency, cycle, or malformed frontmatter)",
-			"Correlate recent commits in the planning store or planlib parser",
-			"Reproduce planlib graph build in dev / ENV=vm and draft a bounded remediation PR for non-protected files",
+			"Inspect plan-sync logs for exact pkg/openspec DAG validation error (missing dependency, cycle, or malformed frontmatter)",
+			"Correlate recent commits in the planning store or pkg/openspec parser",
+			"Reproduce openspec graph validation in dev / ENV=vm and draft a bounded remediation PR for non-protected files",
 		}
 		if len(targetPaths) > 0 {
 			kind := ActionCodeFix
@@ -473,20 +306,20 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 			}
 			return &PlaybookMatch{
 				ID:          PlaybookPlanSyncFailure,
-				Name:        "Plan-Sync Sidecar Failure Triage",
-				FailureMode: "plan-sync sidecar failure: planlib graph failed",
-				SubMode:     "planlib_graph_failed",
-				Summary:     "plan-sync failed to build the planlib dependency graph; correlated target paths for bounded dev/ENV=vm-verified repair.",
+				Name:        "Plan-Sync Failure Triage",
+				FailureMode: "plan-sync failure: openspec graph failed",
+				SubMode:     "openspec_graph_failed",
+				Summary:     "plan-sync failed to build the openspec dependency graph; correlated target paths for bounded dev/ENV=vm-verified repair.",
 				DiagnosticChecks: []string{
-					"Inspect planlib graph stderr for cycle or invalid story dependency",
-					"Correlate recent commits touching planning specs or planlib",
+					"Inspect openspec graph error for cycle or invalid story dependency",
+					"Correlate recent commits touching planning specs or pkg/openspec",
 				},
 				RemediationSteps: steps,
 				Findings:         findings,
 				AutoRemediable:   true,
 				RecommendedAction: RecommendedAction{
 					Kind:                 kind,
-					Summary:              fmt.Sprintf("Fix planlib graph failure in %s verified on dev/ENV=vm", strings.Join(targetPaths, ", ")),
+					Summary:              fmt.Sprintf("Fix openspec graph failure in %s verified on dev/ENV=vm", strings.Join(targetPaths, ", ")),
 					Steps:                steps,
 					TargetRepository:     repo,
 					TargetBaseBranch:     baseBranch,
@@ -496,54 +329,53 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 					EnvMode:              envMode,
 					EstimatedRisk:        "low",
 				},
-				SuggestedRootCause: "plan-sync sidecar failed with 'planlib graph failed' while compiling the story dependency graph",
+				SuggestedRootCause: "plan-sync failed with 'openspec graph failed' while compiling the story dependency graph",
 				ConfidenceFloor:    0.90,
 			}, true
 		}
 		return &PlaybookMatch{
 			ID:                PlaybookPlanSyncFailure,
-			Name:              "Plan-Sync Sidecar Failure Triage",
-			FailureMode:       "plan-sync sidecar failure: planlib graph failed",
-			SubMode:           "planlib_graph_failed",
-			Summary:           "plan-sync failed with 'planlib graph failed'; no concrete non-protected file path correlated yet, escalating with diagnostic guidance.",
-			DiagnosticChecks:  []string{"Inspect planlib graph stderr for cycle or invalid story dependency"},
+			Name:              "Plan-Sync Failure Triage",
+			FailureMode:       "plan-sync failure: openspec graph failed",
+			SubMode:           "openspec_graph_failed",
+			Summary:           "plan-sync failed with 'openspec graph failed'; no concrete non-protected file path correlated yet, escalating with diagnostic guidance.",
+			DiagnosticChecks:  []string{"Inspect openspec graph error for cycle or invalid story dependency"},
 			RemediationSteps:  steps,
 			Findings:          findings,
 			AutoRemediable:    false,
 			RequiresHumanGate: true,
 			RecommendedAction: RecommendedAction{
 				Kind:             ActionManualInvestigation,
-				Summary:          "Investigate plan-sync 'planlib graph failed' error via correlated logs",
+				Summary:          "Investigate plan-sync 'openspec graph failed' error via correlated logs",
 				Steps:            steps,
 				TargetRepository: repo,
 				TargetBaseBranch: baseBranch,
 				EstimatedRisk:    "medium",
 			},
-			SuggestedRootCause: "plan-sync sidecar failed with 'planlib graph failed' while compiling the story dependency graph",
+			SuggestedRootCause: "plan-sync failed with 'openspec graph failed' while compiling the story dependency graph",
 			ConfidenceFloor:    0.88,
 		}, true
 	}
 
-	// Sub-mode 3a: could not clone/fetch
+	// Sub-mode 2a: could not clone/fetch
 	findings["plan_sync_error"] = "could_not_clone_fetch"
 	isAuthOrBoundary := strings.Contains(combined, "401") ||
 		strings.Contains(combined, "403") ||
 		strings.Contains(combined, "permission denied") ||
 		strings.Contains(combined, "authentication failed") ||
 		strings.Contains(combined, "bad credentials") ||
-		strings.Contains(combined, "networkpolicy") ||
-		strings.Contains(combined, "allowed_signers")
+		strings.Contains(combined, "networkpolicy")
 	findings["auth_or_egress_suspected"] = strconv.FormatBool(isAuthOrBoundary)
 
 	if isAuthOrBoundary {
 		steps := []string{
 			"Inspect plan-sync git remote authentication, credential rotation, and egress/NetworkPolicy reachability",
-			"Do NOT autonomously mutate auth secrets, signing keys, or NetworkPolicy; escalate to human operator",
+			"Do NOT autonomously mutate auth secrets or NetworkPolicy; escalate to human operator",
 		}
 		return &PlaybookMatch{
 			ID:                PlaybookPlanSyncFailure,
-			Name:              "Plan-Sync Sidecar Failure Triage",
-			FailureMode:       "plan-sync sidecar failure: could not clone/fetch (auth/policy boundary)",
+			Name:              "Plan-Sync Failure Triage",
+			FailureMode:       "plan-sync failure: could not clone/fetch (auth/policy boundary)",
 			SubMode:           "clone_fetch_auth_boundary",
 			Summary:           "plan-sync failed to clone/fetch due to authentication, credentials, or egress NetworkPolicy restriction; escalating fail-closed to human operator.",
 			DiagnosticChecks:  []string{"Check git remote HTTP/SSH status code and token expiry", "Verify egress connectivity without mutating NetworkPolicy"},
@@ -560,14 +392,14 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 				TargetBaseBranch: baseBranch,
 				EstimatedRisk:    "high",
 			},
-			SuggestedRootCause: "plan-sync sidecar reported 'could not clone/fetch' with authentication or network-policy denial signals",
+			SuggestedRootCause: "plan-sync reported 'could not clone/fetch' with authentication or network-policy denial signals",
 			ConfidenceFloor:    0.90,
 		}, true
 	}
 
 	steps := []string{
 		"Check upstream Git forge availability, DNS resolution, and plan-sync retry/backoff configuration",
-		"Verify local git cache integrity inside the plan-sync sidecar emptyDir",
+		"Verify local git cache integrity inside the ao-control spec-store directory",
 		"If a non-protected plan-sync client/backoff bug is correlated, draft a dev/ENV=vm-verified fix PR",
 	}
 	if len(targetPaths) > 0 {
@@ -577,8 +409,8 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 		}
 		return &PlaybookMatch{
 			ID:               PlaybookPlanSyncFailure,
-			Name:             "Plan-Sync Sidecar Failure Triage",
-			FailureMode:      "plan-sync sidecar failure: could not clone/fetch",
+			Name:             "Plan-Sync Failure Triage",
+			FailureMode:      "plan-sync failure: could not clone/fetch",
 			SubMode:          "clone_fetch_error",
 			Summary:          "plan-sync failed to clone/fetch the planning repository; correlated non-protected code/manifest path for bounded dev/ENV=vm-verified repair.",
 			DiagnosticChecks: []string{"Inspect plan-sync clone/fetch stderr and upstream git reachability"},
@@ -597,16 +429,16 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 				EnvMode:              envMode,
 				EstimatedRisk:        "low",
 			},
-			SuggestedRootCause: "plan-sync sidecar failed with 'could not clone/fetch' while syncing the planning store",
+			SuggestedRootCause: "plan-sync failed with 'could not clone/fetch' while syncing the planning store",
 			ConfidenceFloor:    0.86,
 		}, true
 	}
 	return &PlaybookMatch{
 		ID:                PlaybookPlanSyncFailure,
-		Name:              "Plan-Sync Sidecar Failure Triage",
-		FailureMode:       "plan-sync sidecar failure: could not clone/fetch",
+		Name:              "Plan-Sync Failure Triage",
+		FailureMode:       "plan-sync failure: could not clone/fetch",
 		SubMode:           "clone_fetch_error",
-		Summary:           "plan-sync sidecar reported 'could not clone/fetch'; escalating for remote reachability and cache investigation.",
+		Summary:           "plan-sync reported 'could not clone/fetch'; escalating for remote reachability and cache investigation.",
 		DiagnosticChecks:  []string{"Inspect plan-sync clone/fetch stderr and upstream git reachability"},
 		RemediationSteps:  steps,
 		Findings:          findings,
@@ -620,7 +452,7 @@ func evaluatePlanSyncPlaybook(spec OpsSpec, ev CorrelationEvidence, _ time.Time)
 			TargetBaseBranch: baseBranch,
 			EstimatedRisk:    "medium",
 		},
-		SuggestedRootCause: "plan-sync sidecar failed with 'could not clone/fetch' while syncing the planning store",
+		SuggestedRootCause: "plan-sync failed with 'could not clone/fetch' while syncing the planning store",
 		ConfidenceFloor:    0.85,
 	}, true
 }
@@ -899,9 +731,6 @@ func collectDiagnosticTextWithMetadata(spec OpsSpec, ev CorrelationEvidence) str
 			parts = append(parts, k+"="+v)
 		}
 	}
-	if spec.SortieFault != nil {
-		parts = append(parts, "sortie", "platform-fault", spec.SortieFault.FaultID, spec.SortieFault.Kind, spec.SortieFault.Message, spec.SortieFault.Service, spec.SortieFault.Namespace, spec.SortieFault.PersonAction)
-	}
 	for _, a := range ev.Alerts {
 		parts = append(parts, a.Service, a.Namespace)
 		for k, v := range a.Labels {
@@ -1012,114 +841,4 @@ func extractMemoryPct(spec OpsSpec, ev CorrelationEvidence, combined string) (fl
 		}
 	}
 	return 0, false
-}
-
-func extractSortieFaultDetails(spec OpsSpec, ev CorrelationEvidence, combined string, now time.Time) (faultID, personAction string, openDur time.Duration, service, namespace string) {
-	if spec.SortieFault != nil {
-		faultID = strings.TrimSpace(spec.SortieFault.FaultID)
-		personAction = normalizePersonAction(spec.SortieFault.PersonAction)
-		service = spec.SortieFault.Service
-		namespace = spec.SortieFault.Namespace
-		if spec.SortieFault.OpenDuration > 0 {
-			openDur = spec.SortieFault.OpenDuration
-		} else if !spec.SortieFault.OpenedAt.IsZero() && now.After(spec.SortieFault.OpenedAt) {
-			openDur = now.Sub(spec.SortieFault.OpenedAt)
-		}
-	}
-	readLabels := func(labels map[string]string) {
-		if faultID == "" {
-			faultID = strings.TrimSpace(firstNonEmpty(labels["fault_id"], labels["platform_fault_id"]))
-		}
-		if personAction == "" {
-			personAction = normalizePersonAction(labels["person_action"])
-		}
-		if openDur == 0 {
-			if rawDur := strings.TrimSpace(labels["open_duration"]); rawDur != "" {
-				if d, err := time.ParseDuration(rawDur); err == nil && d > 0 {
-					openDur = d
-				}
-			} else if rawSec := strings.TrimSpace(labels["open_seconds"]); rawSec != "" {
-				if s, err := strconv.ParseFloat(rawSec, 64); err == nil && s > 0 {
-					openDur = time.Duration(s * float64(time.Second))
-				}
-			} else if rawOpened := strings.TrimSpace(labels["opened_at"]); rawOpened != "" {
-				if ts, err := time.Parse(time.RFC3339, rawOpened); err == nil && now.After(ts) {
-					openDur = now.Sub(ts)
-				}
-			}
-		}
-	}
-	if spec.Alert != nil {
-		readLabels(spec.Alert.Labels)
-		if service == "" {
-			service = spec.Alert.Service
-		}
-		if namespace == "" {
-			namespace = spec.Alert.Namespace
-		}
-		if openDur == 0 && !spec.Alert.FiredAt.IsZero() && now.After(spec.Alert.FiredAt) {
-			openDur = now.Sub(spec.Alert.FiredAt)
-		}
-	}
-	for _, a := range ev.Alerts {
-		readLabels(a.Labels)
-		if service == "" {
-			service = a.Service
-		}
-		if namespace == "" {
-			namespace = a.Namespace
-		}
-		if openDur == 0 && !a.Timestamp.IsZero() && now.After(a.Timestamp) {
-			openDur = now.Sub(a.Timestamp)
-		}
-	}
-	if faultID == "" {
-		rawText := collectRawDiagnosticText(spec, ev)
-		if m := faultIDRE.FindStringSubmatch(rawText); len(m) == 2 {
-			faultID = strings.TrimSpace(m[1])
-		}
-	}
-	if openDur == 0 {
-		if m := durationMinutesRE.FindStringSubmatch(combined); len(m) == 3 {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil && v > 0 {
-				unit := strings.ToLower(m[2])
-				switch {
-				case strings.HasPrefix(unit, "h"):
-					openDur = time.Duration(v * float64(time.Hour))
-				case strings.HasPrefix(unit, "m"):
-					openDur = time.Duration(v * float64(time.Minute))
-				default:
-					openDur = time.Duration(v * float64(time.Second))
-				}
-			}
-		}
-	}
-	return faultID, personAction, openDur, service, namespace
-}
-
-func collectRawDiagnosticText(spec OpsSpec, ev CorrelationEvidence) string {
-	var parts []string
-	if spec.Alert != nil {
-		parts = append(parts, spec.Alert.AlertName, spec.Alert.Summary, spec.Alert.Message)
-	}
-	if spec.SortieFault != nil {
-		parts = append(parts, spec.SortieFault.FaultID, spec.SortieFault.Message)
-	}
-	for _, a := range ev.Alerts {
-		parts = append(parts, a.Name, a.Message)
-	}
-	for _, l := range ev.Logs {
-		parts = append(parts, l.Message)
-	}
-	return strings.Join(parts, " ")
-}
-
-func normalizePersonAction(raw string) string {
-	s := strings.TrimSpace(raw)
-	switch strings.ToLower(s) {
-	case "", "none", "false", "null", "n/a", "-":
-		return ""
-	default:
-		return s
-	}
 }

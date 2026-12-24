@@ -99,8 +99,8 @@ func fakeAgent(args []string) int {
 		return 90
 	}
 	defer record.Close() //nolint:errcheck // test fixture
-	_, tokenSet := os.LookupEnv("SORTIE_SESSION_TOKEN")
-	_, _ = fmt.Fprintf(record, "env issue=%s token=%v\n", os.Getenv("SORTIE_ISSUE_IDENTIFIER"), tokenSet)
+	_, tokenSet := os.LookupEnv("AO_SESSION_TOKEN")
+	_, _ = fmt.Fprintf(record, "env session=%s token=%v\n", os.Getenv("AO_SESSION_ID"), tokenSet)
 	environ, _ := json.Marshal(slices.Sorted(slices.Values(os.Environ())))
 	_, _ = fmt.Fprintf(record, "environ %s\n", environ)
 	exitOnRequest, _ := strconv.Atoi(args[1])
@@ -289,12 +289,12 @@ func TestRelay_ClosingDriverInputClosesAgentInput(t *testing.T) {
 
 func TestAgentEnv_KeepsTheSessionButNotItsToken(t *testing.T) {
 	p := startBrokerProcess(t, 0, 0,
-		"SORTIE_ISSUE_IDENTIFIER=LIVE-1", "SORTIE_SESSION_TOKEN=_secret-session-token",
-		"SORTIE_SESSION_PURPOSE=work", "SORTIE_API_URL=http://127.0.0.1:1")
+		"AO_SESSION_ID=LIVE-1", "AO_SESSION_TOKEN=_secret-session-token",
+		"AO_SESSION_PURPOSE=work", "AO_CONTROL_URL=http://127.0.0.1:1")
 	_ = p.stdin.Close()
 	p.exitCode(t)
-	if got := p.recorded(t); !strings.HasPrefix(got, "env issue=LIVE-1 token=false\n") {
-		t.Errorf("agent saw %q, want SORTIE_ISSUE_IDENTIFIER and no SORTIE_SESSION_TOKEN", got)
+	if got := p.recorded(t); !strings.HasPrefix(got, "env session=LIVE-1 token=false\n") {
+		t.Errorf("agent saw %q, want AO_SESSION_ID and no AO_SESSION_TOKEN", got)
 	}
 }
 
@@ -352,10 +352,10 @@ func waitForRecord(t *testing.T, dir string, match func(map[string]any) bool) ma
 	return nil
 }
 
-func TestRegistry_RecordDescribesTheSortieSession(t *testing.T) {
+func TestRegistry_RecordDescribesTheSession(t *testing.T) {
 	p := startBrokerProcess(t, 0, 0,
-		"SORTIE_ISSUE_IDENTIFIER=LIVE-1", "SORTIE_RULE=implement", "SORTIE_CHAIN_ID=c-42", "SORTIE_ATTEMPT=",
-		"SORTIE_SESSION_PURPOSE=work")
+		"AO_SESSION_ID=LIVE-1", "AO_RULE=implement", "AO_CHAIN_ID=c-42", "AO_ATTEMPT=",
+		"AO_SESSION_PURPOSE=work")
 	p.sendLine(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
 	p.sendLine(t, `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}`)
 
@@ -389,7 +389,7 @@ func TestRegistry_CredentialCheckOnlyRelays(t *testing.T) {
 	dir := shortTempDir(t)
 	check := exec.Command(exe, "-http", "127.0.0.1:0", "--", exe, "fake-agent", filepath.Join(dir, "check-rec"), "0", "0")
 	check.Env = append(os.Environ(), "ACP_BROKER_TEST_ROLE=broker", "XDG_RUNTIME_DIR="+dir,
-		"SORTIE_ISSUE_IDENTIFIER=LIVE-2", "SORTIE_SESSION_PURPOSE=credential-check")
+		"AO_SESSION_ID=LIVE-2", "AO_SESSION_PURPOSE=credential-check")
 	in, _ := check.StdinPipe()
 	out, _ := check.StdoutPipe()
 	if err := check.Start(); err != nil {
@@ -415,7 +415,7 @@ func TestRegistry_CredentialCheckOnlyRelays(t *testing.T) {
 }
 
 func TestRegistry_AttachFollowsAKeyAcrossBrokers(t *testing.T) {
-	first := startBrokerProcess(t, 0, 0, "SORTIE_ISSUE_IDENTIFIER=LIVE-9", "SORTIE_SESSION_PURPOSE=work")
+	first := startBrokerProcess(t, 0, 0, "AO_SESSION_ID=LIVE-9", "AO_SESSION_PURPOSE=work")
 	dir := filepath.Dir(first.record)
 	waitForRecord(t, registryDirOf(first), func(r map[string]any) bool { return r["key"] == "LIVE-9" })
 
@@ -460,6 +460,6 @@ func TestRegistry_AttachFollowsAKeyAcrossBrokers(t *testing.T) {
 	// The first session ends and the next dispatch starts a new broker.
 	_ = first.stdin.Close()
 	first.exitCode(t)
-	second := startBrokerProcessIn(t, dir, "SORTIE_ISSUE_IDENTIFIER=LIVE-9", "SORTIE_SESSION_PURPOSE=work")
+	second := startBrokerProcessIn(t, dir, "AO_SESSION_ID=LIVE-9", "AO_SESSION_PURPOSE=work")
 	waitAttached(second.cmd.Process.Pid)
 }

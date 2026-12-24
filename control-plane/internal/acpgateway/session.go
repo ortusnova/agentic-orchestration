@@ -1031,7 +1031,7 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 	}
 
 	// Prepend the internal token-isolated sandbox relay (NO sandbox_token in
-	// agy arguments or headers) and relay declared HTTP Sortie MCP servers over
+	// agy arguments or headers) and relay declared HTTP MCP servers over
 	// loopback so agy reaches them even with HTTP_PROXY set and without seeing
 	// upstream MCP auth headers.
 	s.relay.ResetExternal()
@@ -1057,7 +1057,7 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 			continue
 		}
 		var relayURL string
-		if isGuestLoopbackSortieMCPURL(u) {
+		if isGuestLoopbackMCPURL(u) {
 			relayURL = s.relay.RegisterSandboxForward(srv, u)
 		} else {
 			relayURL = s.relay.RegisterExternal(srv)

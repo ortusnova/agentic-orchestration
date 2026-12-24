@@ -92,7 +92,7 @@ type Declaration struct {
 	// Used is what the running jobs were promised. Free plus Used is
 	// what the worker can give jobs.
 	Used Free `json:"used"`
-	// Unmanaged lists the machines on this host that no Sortie started.
+	// Unmanaged lists unmanaged machines on this host not started by this daemon.
 	Unmanaged []Unmanaged `json:"unmanaged"`
 	// DeployEnv is the environment the worker serves; a control plane
 	// whose workflow names another refuses the check-in. Omitted when the
@@ -134,8 +134,7 @@ func (d Declaration) AcceptsWork() bool {
 	return d.PressureGateOpen == nil || *d.PressureGateOpen
 }
 
-// Unmanaged is a machine on the worker that no Sortie started: neither
-// this daemon for a job nor a Sortie on the host.
+// Unmanaged is a machine on the worker not started by this daemon.
 type Unmanaged struct {
 	Name string `json:"name"`
 	// Since is when the machine was created, as smolvm says, or else

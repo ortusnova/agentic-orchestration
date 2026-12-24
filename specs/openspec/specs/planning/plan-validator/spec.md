@@ -50,12 +50,12 @@ When validation passes, the validator SHALL output the combined graph as JSON in
 - **THEN** the validator outputs a graph document that matches the graph schema
 
 #### Scenario: Run by the planning agent
-- **WHEN** the planning agent runs `planlib validate` with no approvals
+- **WHEN** the planning agent runs `openspec-plan validate` with no approvals
 - **THEN** every story reads as draft, and validation still checks every file
 
 #### Scenario: A story in the breakdown's repository
-- **WHEN** a breakdown names `repository: sortie` and its deliverable `daemon` names `repository: agentic-orchestration`
-- **THEN** the graph's node for `daemon` carries `repository: agentic-orchestration`, and every other story of that breakdown carries `repository: sortie`
+- **WHEN** a breakdown names `repository: service-api` and its deliverable `daemon` names `repository: agentic-orchestration`
+- **THEN** the graph's node for `daemon` carries `repository: agentic-orchestration`, and every other story of that breakdown carries `repository: service-api`
 
 #### Scenario: A story that names no repository
 - **WHEN** neither a deliverable nor its breakdown names a repository

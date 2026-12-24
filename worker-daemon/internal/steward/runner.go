@@ -124,7 +124,7 @@ type WorkflowsFileConfig struct {
 	OpenObserve          EndpointConfig               `json:"openobserve,omitempty"`
 	ClusterRO            EndpointConfig               `json:"cluster_ro,omitempty"`
 	FactoryState         EndpointConfig               `json:"factory_state,omitempty"`
-	Sortie               EndpointConfig               `json:"sortie,omitempty"`
+	ControlPlane         EndpointConfig               `json:"control_plane,omitempty"`
 	Inbox                EndpointConfig               `json:"inbox,omitempty"`
 	IntakeConnectors     []EndpointConfig             `json:"intake_connectors,omitempty"`
 	PlanningStore        PlanningStoreConfig          `json:"planning_store,omitempty"`
@@ -238,12 +238,27 @@ func ParseWorkflowsYAML(raw []byte) (WorkflowsFileConfig, error) {
 				return WorkflowsFileConfig{}, err
 			}
 			cfg.FactoryState = ep
+		case "control_plane":
+			ep, err := decodeEndpointYAML(node, "control_plane")
+			if err != nil {
+				return WorkflowsFileConfig{}, err
+			}
+			cfg.ControlPlane = ep
 		case "sortie":
+			// Deprecated alias for control_plane preserved while deploy manifests migrate.
 			ep, err := decodeEndpointYAML(node, "sortie")
 			if err != nil {
 				return WorkflowsFileConfig{}, err
 			}
-			cfg.Sortie = ep
+			if cfg.ControlPlane.URL == "" {
+				cfg.ControlPlane.URL = ep.URL
+			}
+			if cfg.ControlPlane.TokenFile == "" {
+				cfg.ControlPlane.TokenFile = ep.TokenFile
+			}
+			if cfg.ControlPlane.Timeout == 0 {
+				cfg.ControlPlane.Timeout = ep.Timeout
+			}
 		case "inbox":
 			ep, err := decodeEndpointYAML(node, "inbox")
 			if err != nil {
@@ -391,8 +406,6 @@ type RunnerDependencies struct {
 	OpsMergeSCM    ops.BoundedMergeSCM
 	OpsInbox       ops.InboxNotifier
 	OpsBriefs      ops.BriefStore
-	OpsSortie      ops.SortieClient
-	OpsHealth      ops.HealthProber
 	OpsAfterAction ops.AfterActionSink
 
 	// Optional overrides for release-steward.
@@ -440,10 +453,10 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		return nil, errors.New("steward: deploy_env is required in steward-workflows.yaml")
 	}
 	if wfCfg.WorkerID == "" {
-		wfCfg.WorkerID = "steward-worker-" + wfCfg.DeployEnv
+		wfCfg.WorkerID = "worker-steward-" + wfCfg.DeployEnv
 	}
 	if wfCfg.StateDir == "" {
-		wfCfg.StateDir = "/var/lib/steward-worker"
+		wfCfg.StateDir = "/var/lib/worker-daemon/stewards"
 	}
 	if cfg.ForceDryRun {
 		wfCfg.DryRun = true
@@ -549,22 +562,11 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		remPolicy.ProtectedPaths = slices.Clone(protectedPaths)
 
 		afterActionSink := buildAfterActionSink(wfCfg, deps, httpClient)
-		sortieClient := deps.OpsSortie
-		if sortieClient == nil && wfCfg.Sortie.URL != "" {
-			sortieClient = &ops.HTTPSortieClient{
-				BaseURL:   wfCfg.Sortie.URL,
-				TokenFile: wfCfg.Sortie.TokenFile,
-				HTTP:      httpClient,
-				Timeout:   wfCfg.Sortie.Timeout,
-			}
-		}
 
 		remEngine := &ops.RemediationEngine{
 			Policy:      remPolicy,
 			PolicyEval:  policyEval,
 			Cooldown:    ops.NewMemoryCooldownTracker(),
-			Sortie:      sortieClient,
-			Health:      deps.OpsHealth,
 			Verifier:    deps.OpsVerifier,
 			SCM:         deps.OpsSCM,
 			MergeSCM:    deps.OpsMergeSCM,
@@ -575,7 +577,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		ooClient := deps.OpsOpenObserve
 		if ooClient == nil && wfCfg.OpenObserve.URL != "" {
 			ep := wfCfg.OpenObserve
-			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.Sortie.TokenFile)
+			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.ControlPlane.TokenFile)
 			ooClient = ops.NewOpenObserveMCPClient(&httpMCPCaller{
 				endpoint: ep,
 				http:     httpClient,
@@ -584,7 +586,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		clClient := deps.OpsCluster
 		if clClient == nil && wfCfg.ClusterRO.URL != "" {
 			ep := wfCfg.ClusterRO
-			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.Sortie.TokenFile)
+			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.ControlPlane.TokenFile)
 			clClient = ops.NewClusterROMCPClient(&httpMCPCaller{
 				endpoint: ep,
 				http:     httpClient,
@@ -676,10 +678,10 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			slices.Sort(rsCfg.CanaryAutoPromote.ProtectedPaths)
 			rsCfg.CanaryAutoPromote.ProtectedPaths = slices.Compact(rsCfg.CanaryAutoPromote.ProtectedPaths)
 			if rsCfg.FactoryState.URL != "" && rsCfg.FactoryState.TokenFile == "" {
-				rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.Sortie.TokenFile)
+				rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile)
 			}
 			if rsCfg.OpenObserve.URL != "" && rsCfg.OpenObserve.TokenFile == "" {
-				rsCfg.OpenObserve.TokenFile = firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.Sortie.TokenFile)
+				rsCfg.OpenObserve.TokenFile = firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.ControlPlane.TokenFile)
 			}
 			cfg.ReleaseSteward = &rsCfg
 
@@ -734,7 +736,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		if strings.TrimSpace(wfCfg.PlanningStore.URL) != "" {
 			store = &HTTPPlanningStore{
 				BaseURL:   wfCfg.PlanningStore.URL,
-				TokenFile: firstNonEmptyStr(wfCfg.PlanningStore.TokenFile, wfCfg.Sortie.TokenFile),
+				TokenFile: firstNonEmptyStr(wfCfg.PlanningStore.TokenFile, wfCfg.ControlPlane.TokenFile),
 				HTTP:      httpClient,
 			}
 		} else {
@@ -758,7 +760,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	if (specEnabled || plannerEnabled) && fsReader == nil && wfCfg.FactoryState.URL != "" {
 		fsReader = &HTTPFactoryStateClient{
 			BaseURL:   wfCfg.FactoryState.URL,
-			TokenFile: firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.Sortie.TokenFile),
+			TokenFile: firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile),
 			HTTP:      httpClient,
 			Timeout:   wfCfg.FactoryState.Timeout,
 		}
@@ -767,7 +769,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	if (specEnabled || plannerEnabled) && ooReader == nil && wfCfg.OpenObserve.URL != "" {
 		ooReader = &HTTPOpenObserveClient{
 			BaseURL:   wfCfg.OpenObserve.URL,
-			TokenFile: firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.Sortie.TokenFile),
+			TokenFile: firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.ControlPlane.TokenFile),
 			HTTP:      httpClient,
 			Timeout:   wfCfg.OpenObserve.Timeout,
 		}
@@ -1634,12 +1636,6 @@ func decodeBoundedRemediationYAML(n *yamlNode) (ops.BoundedRemediationPolicy, er
 				return p, err
 			}
 			p.Enabled = v
-		case "allow_sortie_fault_clear":
-			v, err := f.asBool("bounded_remediation.allow_sortie_fault_clear")
-			if err != nil {
-				return p, err
-			}
-			p.AllowSortieFaultClear = &v
 		case "allow_bounded_pr_merge":
 			v, err := f.asBool("bounded_remediation.allow_bounded_pr_merge")
 			if err != nil {
@@ -1672,16 +1668,6 @@ func decodeBoundedRemediationYAML(n *yamlNode) (ops.BoundedRemediationPolicy, er
 				return p, err
 			}
 			p.MaxAttemptsPerWindow = v
-		case "sortie_fault_min_age":
-			v, err := f.asString("bounded_remediation.sortie_fault_min_age")
-			if err != nil {
-				return p, err
-			}
-			d, err := ParseDuration(v)
-			if err != nil {
-				return p, fmt.Errorf("steward: bounded_remediation.sortie_fault_min_age: %w", err)
-			}
-			p.SortieFaultMinAge = d
 		case "protected_paths":
 			v, err := f.asStringSlice("bounded_remediation.protected_paths")
 			if err != nil {

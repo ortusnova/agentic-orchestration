@@ -148,7 +148,7 @@ func TestServiceMintIntrospectRevokeAndExpiry(t *testing.T) {
 		return resp
 	}
 
-	// Mint full claim set matching egress.Grant and acpgateway.SortieGrant + ForgeGrant.
+	// Mint full claim set matching egress.Grant and acpgateway.TokenGrant + ForgeGrant.
 	mintResp := doJSON(PathMint, MintRequest{
 		Job:                "ONS-42",
 		Attempt:            2,

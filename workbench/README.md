@@ -4,8 +4,7 @@ Frontend-only Svelte 5 + TypeScript single-page application (SPA) for viewing
 project dependency graphs (DAGs), monitoring workers and runs, answering
 escalations, and performing RBAC-authenticated story and HITL gate approvals.
 
-The legacy Python `workbench` FastAPI backend and Python `planlib` package are
-retired:
+Platform integration:
 
 - The backend API, RBAC auth, CNPG PostgreSQL / SQLite work ledger, SSE event
   streams, and Hatchet dispatch live in `ao-control`

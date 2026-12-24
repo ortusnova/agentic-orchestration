@@ -80,14 +80,14 @@ type Daemon struct {
 	adopted []func()
 	wg      sync.WaitGroup
 
-	// The machines no Sortie started, as last listed, and when each
-	// was first seen.
+	// Unmanaged machines (started outside this daemon), as last listed, and
+	// when each was first seen.
 	umu       sync.Mutex
 	unmanaged []protocol.Unmanaged
 	firstSeen map[string]time.Time
 	listedAt  time.Time
 
-	// hatchet is the Hatchet worker beside Sortie polling, nil when the
+	// hatchet is the Hatchet worker runtime, nil when the
 	// configuration leaves Hatchet unset.
 	hatchetMu sync.Mutex
 	hatchet   *HatchetRuntime

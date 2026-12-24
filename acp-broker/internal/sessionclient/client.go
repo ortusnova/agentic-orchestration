@@ -4,8 +4,8 @@
 //
 // Calls authenticate with the session's scoped bearer token and never block
 // the caller: one background worker delivers queued escalations with capped
-// backoff. Durable step liveness is owned by Hatchet, so legacy Sortie
-// hold/release polling locks are retired.
+// backoff. Durable step liveness is owned by the orchestrator, so hold/release
+// polling locks are unnecessary.
 package sessionclient
 
 import (

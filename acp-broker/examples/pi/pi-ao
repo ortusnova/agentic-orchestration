@@ -1,0 +1,11 @@
+#!/bin/sh
+# Runs pi the way AO sandboxes need it behind pi-acp. Point pi-acp at this
+# script with PI_ACP_PI_COMMAND.
+#
+# PI_AO_AGENT_DIR is a pi agent directory just for AO sessions. It holds the
+# models.json and settings.json (default provider and model) these sessions
+# use, and keeps their sessions and extensions apart from your own pi setup.
+# The extension registers the MCP servers written in .ao/mcp.json.
+here=$(dirname "$(readlink -f "$0")")
+PI_CODING_AGENT_DIR=${PI_AO_AGENT_DIR:?set PI_AO_AGENT_DIR} \
+	exec pi -e "$here/ao-mcp.ts" "$@"

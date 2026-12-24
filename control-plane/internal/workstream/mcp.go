@@ -40,7 +40,7 @@ const (
 	rpcCodeBackendError   = -32050
 )
 
-// TokenGrant is the introspection record returned by Sortie for a live token.
+// TokenGrant is the introspection record returned by control-plane for a live token.
 type TokenGrant struct {
 	Job          string   `json:"job"`
 	Attempt      uint64   `json:"attempt"`
@@ -62,7 +62,7 @@ type Authenticator interface {
 }
 
 // IntrospectAuthenticator verifies Pomerium's worker identity header and a live
-// Sortie job token with an allowed flow and optional per-server MCP scope.
+// control-plane job token with an allowed flow and optional per-server MCP scope.
 type IntrospectAuthenticator struct {
 	IdentityHeader string
 	AllowedFlows   []string

@@ -1,6 +1,6 @@
 # What the control plane's image builds (control-plane/images) leave out of
 # their context, the repository root: version control, dependencies and
-# build output. Sortie's own internal/server/ui/dist stays: it is source.
+# build output.
 .git
 **/node_modules
 **/.venv

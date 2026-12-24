@@ -26,10 +26,10 @@ import (
 	"time"
 )
 
-// ForgeTokensPath is where Sortie registers an attempt's GitHub tokens:
+// ForgeTokensPath is where control-plane registers an attempt's GitHub tokens:
 // POST with a JSON [ForgeRegistration] registers them, replacing what
 // the gate held for that attempt; DELETE with the query job and attempt
-// forgets them. Both take Sortie's control token as a bearer token.
+// forgets them. Both take the control token as a bearer token.
 const ForgeTokensPath = "/v1/forge-tokens" // #nosec G101 -- a path, not a credential
 
 // CredentialCommand is cp-egress's subcommand that an attempt's nono
@@ -90,7 +90,7 @@ type ForgeRepository struct {
 	Token string `json:"token,omitempty"`
 }
 
-// ForgeRegistration is Sortie's registration of an attempt's tokens and
+// ForgeRegistration is control-plane's registration of an attempt's tokens and
 // optional per-repository access policy.
 type ForgeRegistration struct {
 	Job          string            `json:"job"`
@@ -117,7 +117,7 @@ const (
 )
 
 // forgeIdle is how long a registration lives after its tokens were last
-// written: Sortie rewrites them 10 minutes before each hour-long token
+// written: control-plane rewrites them 10 minutes before each hour-long token
 // expires, so a registration this old belongs to an attempt whose end
 // the gate was never told, and its tokens are dead.
 const forgeIdle = 70 * time.Minute
@@ -292,7 +292,7 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "want the query job and attempt", http.StatusBadRequest)
 			return
 		}
-		g.forge.unregister(job, attempt, "Sortie ended the attempt")
+		g.forge.unregister(job, attempt, "control-plane ended the attempt")
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Allow", "POST, DELETE")

@@ -137,24 +137,17 @@ type ProjectGraphStore interface {
 
 // ProjectSummary matches frontend ProjectSummary for GET /api/projects.
 type ProjectSummary struct {
-	ID            int                  `json:"id"`
-	Slug          string               `json:"slug"`
-	Name          string               `json:"name"`
-	StorePath     string               `json:"store_path"`
-	Repository    string               `json:"repository,omitempty"`
-	CreatedAt     float64              `json:"created_at"`
-	Valid         bool                 `json:"valid"`
-	Errors        int                  `json:"errors"`
-	Epics         int                  `json:"epics"`
-	Stories       int                  `json:"stories"`
-	SessionActive bool                 `json:"session_active"`
-	Sortie        ProjectSummarySortie `json:"sortie"`
-}
-
-// ProjectSummarySortie preserves the retired Sortie status shape as false.
-type ProjectSummarySortie struct {
-	Reachable  bool `json:"reachable"`
-	Dispatched bool `json:"dispatched"`
+	ID            int     `json:"id"`
+	Slug          string  `json:"slug"`
+	Name          string  `json:"name"`
+	StorePath     string  `json:"store_path"`
+	Repository    string  `json:"repository,omitempty"`
+	CreatedAt     float64 `json:"created_at"`
+	Valid         bool    `json:"valid"`
+	Errors        int     `json:"errors"`
+	Epics         int     `json:"epics"`
+	Stories       int     `json:"stories"`
+	SessionActive bool    `json:"session_active"`
 }
 
 // SyncReason describes a PlanSync error reason.
@@ -188,7 +181,6 @@ type MergedGraphRuntime struct {
 type MergedGraphRunState struct {
 	Status    string   `json:"status"` // running | stuck | waiting | pull
 	Worker    *string  `json:"worker"`
-	Sortie    *string  `json:"sortie"`
 	Slot      *int     `json:"slot"`
 	Why       string   `json:"why"`
 	Release   *string  `json:"release"`
@@ -261,20 +253,9 @@ type MergedGraphValidation struct {
 	Version int                  `json:"version"`
 }
 
-// MergedGraphSortie matches frontend MergedGraph.sortie (retired; always false).
-type MergedGraphSortie struct {
-	Reachable    bool     `json:"reachable"`
-	Error        *string  `json:"error"`
-	Capabilities []string `json:"capabilities"`
-	GeneratedAt  *string  `json:"generated_at"`
-	Project      string   `json:"project,omitempty"`
-	Dispatched   bool     `json:"dispatched"`
-}
-
 // MergedFleetWorker represents one Hatchet worker in the frontend Fleet schema.
 type MergedFleetWorker struct {
 	Name       string   `json:"name"`
-	Sortie     string   `json:"sortie"`
 	Remote     bool     `json:"remote"`
 	LastSeen   *float64 `json:"last_seen"`
 	Slots      int      `json:"slots"`
@@ -295,7 +276,6 @@ type MergedFleetWorker struct {
 // MergedFleet matches frontend Fleet populated from Hatchet workers & runs.
 type MergedFleet struct {
 	GeneratedAt float64             `json:"generated_at"`
-	Sorties     []any               `json:"sorties"`
 	Workers     []MergedFleetWorker `json:"workers"`
 	Pulls       []any               `json:"pulls"`
 	Runs        []HatchetRun        `json:"runs,omitempty"`
@@ -351,7 +331,6 @@ type MergedGraph struct {
 	Sync             *SyncStatus           `json:"sync"`
 	Home             *MergedHomeDoc        `json:"home"`
 	Fleet            *MergedFleet          `json:"fleet"`
-	Sortie           MergedGraphSortie     `json:"sortie"`
 }
 
 // ---------------------------------------------------------------------------
@@ -461,7 +440,7 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 			createdAt:  now,
 			syncStatus: syncState,
 			subs:       make(map[chan MergedGraph]struct{}),
-			graph:      emptyMergedGraph(slug, now),
+			graph:      emptyMergedGraph(now),
 		}
 		reg.projects[slug] = ps
 		reg.order = append(reg.order, slug)
@@ -650,7 +629,7 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	nowFloat := timeToUnixFloat(now)
 	slug := ps.cfg.Slug
 
-	graph := emptyMergedGraph(slug, now)
+	graph := emptyMergedGraph(now)
 	ps.mu.RLock()
 	syncCopy := ps.syncStatus
 	ps.mu.RUnlock()
@@ -809,7 +788,6 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 		}
 		fleetWorkers = append(fleetWorkers, MergedFleetWorker{
 			Name:       firstNonEmptyString(w.Name, w.ID),
-			Sortie:     "hatchet",
 			Remote:     true,
 			LastSeen:   w.LastSeen,
 			Slots:      w.Slots,
@@ -828,7 +806,6 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	}
 	graph.Fleet = &MergedFleet{
 		GeneratedAt: nowFloat,
-		Sorties:     []any{},
 		Workers:     fleetWorkers,
 		Pulls:       []any{},
 		Runs:        hatchetRuns,
@@ -1163,7 +1140,7 @@ func commitURLForDelivery(d domain.Delivery) *string {
 	return nil
 }
 
-func emptyMergedGraph(slug string, now time.Time) MergedGraph {
+func emptyMergedGraph(now time.Time) MergedGraph {
 	return MergedGraph{
 		Version:          0,
 		GeneratedAt:      timeToUnixFloat(now),
@@ -1172,12 +1149,6 @@ func emptyMergedGraph(slug string, now time.Time) MergedGraph {
 		Blocks:           []openspec.BlockEdge{},
 		UnplannedChanges: []string{},
 		Validation:       MergedGraphValidation{Valid: true, Errors: []openspec.PlanError{}, Version: 0},
-		Sortie: MergedGraphSortie{
-			Reachable:    false,
-			Capabilities: []string{},
-			Project:      slug,
-			Dispatched:   false,
-		},
 	}
 }
 
@@ -1208,9 +1179,6 @@ func stringPtrIfNotEmpty(s string) *string {
 //   - GET  /api/projects/{slug}/graph
 //   - GET  /api/projects/{slug}/events
 //   - GET  /api/projects/{slug}/changes/{change}/requirements
-//
-// Legacy SQLite CRUD (POST/PATCH/DELETE /api/projects, huly_project) and
-// Sortie-only /projects/{slug}/{home,workers,sync} routes are intentionally retired.
 func (r *ProjectRegistry) RegisterProjectRoutes(mux *http.ServeMux, auth *Authenticator) {
 	if auth == nil {
 		return
@@ -1255,7 +1223,6 @@ func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) 
 		Epics:         epics,
 		Stories:       stories,
 		SessionActive: false,
-		Sortie:        ProjectSummarySortie{Reachable: false, Dispatched: false},
 	}
 }
 
