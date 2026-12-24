@@ -88,31 +88,31 @@
                   }
                 },
                 {
-                  "key": "sortie.issue.identifier",
+                  "key": "ao.session.identifier",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "sortie.rule",
+                  "key": "ao.rule",
                   "value": {
                     "stringValue": "implement"
                   }
                 },
                 {
-                  "key": "sortie.chain.id",
+                  "key": "ao.chain.id",
                   "value": {
                     "stringValue": "c-42"
                   }
                 },
                 {
-                  "key": "sortie.dispatch.id",
+                  "key": "ao.dispatch.id",
                   "value": {
                     "stringValue": "D1"
                   }
                 },
                 {
-                  "key": "sortie.attempt",
+                  "key": "ao.attempt",
                   "value": {
                     "stringValue": "2"
                   }
@@ -231,31 +231,31 @@
                   }
                 },
                 {
-                  "key": "sortie.issue.identifier",
+                  "key": "ao.session.identifier",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "sortie.rule",
+                  "key": "ao.rule",
                   "value": {
                     "stringValue": "implement"
                   }
                 },
                 {
-                  "key": "sortie.chain.id",
+                  "key": "ao.chain.id",
                   "value": {
                     "stringValue": "c-42"
                   }
                 },
                 {
-                  "key": "sortie.dispatch.id",
+                  "key": "ao.dispatch.id",
                   "value": {
                     "stringValue": "D1"
                   }
                 },
                 {
-                  "key": "sortie.attempt",
+                  "key": "ao.attempt",
                   "value": {
                     "stringValue": "2"
                   }
@@ -377,31 +377,31 @@
                   }
                 },
                 {
-                  "key": "sortie.issue.identifier",
+                  "key": "ao.session.identifier",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "sortie.rule",
+                  "key": "ao.rule",
                   "value": {
                     "stringValue": "implement"
                   }
                 },
                 {
-                  "key": "sortie.chain.id",
+                  "key": "ao.chain.id",
                   "value": {
                     "stringValue": "c-42"
                   }
                 },
                 {
-                  "key": "sortie.dispatch.id",
+                  "key": "ao.dispatch.id",
                   "value": {
                     "stringValue": "D1"
                   }
                 },
                 {
-                  "key": "sortie.attempt",
+                  "key": "ao.attempt",
                   "value": {
                     "stringValue": "2"
                   }
