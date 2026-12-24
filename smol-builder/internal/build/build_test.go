@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/stack"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/layers"
@@ -347,6 +348,7 @@ func TestBuildCommandSequence(t *testing.T) {
 	}
 	sum := sha256.Sum256(data)
 	wantReport := &Report{
+		Target:     TargetSmolvm,
 		Layers:     []string{"base", "go", "project"},
 		Image:      project.Tag,
 		Reused:     []string{},
@@ -366,7 +368,7 @@ func TestBuildCommandSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"layers":`, `"image":`, `"pack":`, `"pack_sha256":`, `"pack_bytes":`, `"timings":`} {
+	for _, key := range []string{`"target":`, `"layers":`, `"image":`, `"pack":`, `"pack_sha256":`, `"pack_bytes":`, `"timings":`} {
 		if !strings.Contains(string(js), key) {
 			t.Errorf("report JSON %s lacks %s", js, key)
 		}
@@ -813,5 +815,175 @@ func TestBuildSweepsLeftBehindDirectories(t *testing.T) {
 		if exists := err == nil; exists != want {
 			t.Errorf("%s exists = %v, want %v", dir, exists, want)
 		}
+	}
+}
+
+func TestBuildOCIArchiveWithoutSmolvmOnPath(t *testing.T) {
+	f := newFixture(t, "podman", `layers = ["go"]`, nil)
+	f.output = filepath.Join(f.outDir, "app.tar")
+	// Only podman is on PATH — smolvm is intentionally absent.
+	f.builder.LookPath = lookPath("podman")
+
+	report, err := f.builder.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    f.output,
+		LayersDir: f.libDir,
+		Target:    factory.OCIArchiveName,
+	})
+	if err != nil {
+		t.Fatalf("Build(oci-archive): %v\nlog:\n%s", err, f.log)
+	}
+
+	for _, c := range f.tools.argvs() {
+		if strings.HasPrefix(c, "smolvm") {
+			t.Errorf("oci-archive target must not invoke smolvm, got call %q", c)
+		}
+	}
+
+	data, err := os.ReadFile(f.output)
+	if err != nil {
+		t.Fatalf("reading output archive: %v", err)
+	}
+	if string(data) != "archive" {
+		t.Fatalf("output archive = %q, want %q", data, "archive")
+	}
+	sum := sha256.Sum256(data)
+	wantSum := hex.EncodeToString(sum[:])
+
+	steps := f.chain(t)
+	lastStep := steps[len(steps)-1]
+
+	if report.Target != factory.OCIArchiveName {
+		t.Errorf("report.Target = %q, want %q", report.Target, factory.OCIArchiveName)
+	}
+	if report.Pack != f.output {
+		t.Errorf("report.Pack = %q, want %q", report.Pack, f.output)
+	}
+	if report.PackSHA256 != wantSum {
+		t.Errorf("report.PackSHA256 = %q, want %q", report.PackSHA256, wantSum)
+	}
+	if report.PackBytes != int64(len(data)) {
+		t.Errorf("report.PackBytes = %d, want %d", report.PackBytes, len(data))
+	}
+	if report.Timings.Builder != 0 {
+		t.Errorf("report.Timings.Builder = %v, want 0", report.Timings.Builder)
+	}
+
+	metaBytes, err := os.ReadFile(f.output + ".meta.json")
+	if err != nil {
+		t.Fatalf("reading sibling metadata: %v", err)
+	}
+	var meta factory.OCIArchiveMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatalf("unmarshaling sibling metadata: %v", err)
+	}
+	wantMeta := factory.OCIArchiveMeta{
+		Target:     factory.OCIArchiveName,
+		ImageTag:   lastStep.Tag,
+		Env:        []string{"PATH=/usr/local/go/bin:/usr/bin", "SORTIE_STACK_LAYERS=base+go"},
+		WorkingDir: "/workspace",
+		SHA256:     wantSum,
+		Bytes:      int64(len(data)),
+	}
+	if !reflect.DeepEqual(meta, wantMeta) {
+		t.Fatalf("metadata = %+v, want %+v", meta, wantMeta)
+	}
+	f.assertOutDir(t, "app.tar", "app.tar.meta.json")
+}
+
+func TestBuildUnknownTargetFailsClosed(t *testing.T) {
+	f := newFixture(t, "podman", `layers = []`, nil)
+	_, err := f.builder.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    f.output,
+		LayersDir: f.libDir,
+		Target:    "bogus",
+	})
+	if !errors.Is(err, factory.ErrUnknownTarget) {
+		t.Fatalf("err = %v, want factory.ErrUnknownTarget", err)
+	}
+	if len(f.tools.calls) != 0 {
+		t.Fatalf("unknown target should fail before running tools; ran %v", f.tools.argvs())
+	}
+}
+
+func TestNewRegistersDefaultTargetsAndRespectsBuilderCopyOverrides(t *testing.T) {
+	var logBuf bytes.Buffer
+	b := New(&logBuf)
+	if b.Targets == nil {
+		t.Fatal("New().Targets is nil")
+	}
+	if got, want := b.Targets.Names(), []string{factory.OCIArchiveName, TargetSmolvm}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("default targets = %v, want %v", got, want)
+	}
+
+	// Shallow copy with overridden Run/LookPath/Host (matching integration test pattern).
+	f := newFixture(t, "podman", `layers = []`, nil)
+	cp := *b
+	cp.Run = f.tools
+	cp.LookPath = lookPath("podman", "smolvm")
+	cp.Host = testHost()
+	cp.TempDir = t.TempDir()
+	report, err := cp.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    f.output,
+		LayersDir: f.libDir,
+	})
+	if err != nil {
+		t.Fatalf("copied Builder.Build: %v", err)
+	}
+	if report.Target != TargetSmolvm {
+		t.Fatalf("report.Target = %q, want %q", report.Target, TargetSmolvm)
+	}
+	if !slices.ContainsFunc(f.tools.argvs(), func(c string) bool { return strings.HasPrefix(c, "smolvm pack create") }) {
+		t.Fatalf("copied Builder did not route smolvm calls through overridden Run: %v", f.tools.argvs())
+	}
+}
+
+type customStubTarget struct {
+	name string
+	got  factory.PackageRequest
+}
+
+func (c *customStubTarget) Name() string                              { return c.name }
+func (c *customStubTarget) Detect(func(string) (string, error)) error { return nil }
+func (c *customStubTarget) Package(_ context.Context, req factory.PackageRequest) (*factory.PackageResult, error) {
+	c.got = req
+	if err := os.WriteFile(req.OutputPath, []byte("custom-artifact"), 0o600); err != nil {
+		return nil, err
+	}
+	return &factory.PackageResult{
+		TargetName:   c.name,
+		ArtifactPath: req.OutputPath,
+		SHA256:       "deadbeef",
+		Bytes:        int64(len("custom-artifact")),
+		PackageSecs:  0.2,
+	}, nil
+}
+
+func TestBuildCustomRegisteredTarget(t *testing.T) {
+	f := newFixture(t, "podman", `layers = []`, nil)
+	f.builder.LookPath = lookPath("podman")
+	custom := &customStubTarget{name: "gvisor-bundle"}
+	reg := DefaultRegistry(f.tools, f.builder.Host, f.log)
+	if err := reg.Register(custom); err != nil {
+		t.Fatal(err)
+	}
+	f.builder.Targets = reg
+
+	report, err := f.builder.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    f.output,
+		LayersDir: f.libDir,
+		Target:    "gvisor-bundle",
+	})
+	if err != nil {
+		t.Fatalf("Build(gvisor-bundle): %v", err)
+	}
+	if report.Target != "gvisor-bundle" || report.PackSHA256 != "deadbeef" {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if custom.got.Engine != "podman" || custom.got.OutputPath != f.output {
+		t.Fatalf("unexpected PackageRequest: %+v", custom.got)
 	}
 }

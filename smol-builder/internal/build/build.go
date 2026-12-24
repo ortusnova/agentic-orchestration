@@ -1,4 +1,6 @@
-// Package build turns a repository's stack definition into a smolvm pack.
+// Package build turns a repository's stack definition into a packaged
+// sandbox artifact via a pluggable Sandbox Factory target (smolvm microVM
+// pack, generic oci-archive, or any registered factory.Target).
 package build
 
 import (
@@ -6,7 +8,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/stack"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/layers"
@@ -41,14 +43,19 @@ const cleanupTimeout = 2 * time.Minute
 type Options struct {
 	// Repo is the repository root holding smol-builder.toml.
 	Repo string
-	// Output is the pack's path.
+	// Output is the packaged sandbox artifact's path.
 	Output string
 	// LayersDir is the layer library. Empty means the shipped library.
 	LayersDir string
+	// Target selects the Sandbox Factory target backend ("smolvm",
+	// "oci-archive", or a custom registered target). Empty defaults to "smolvm".
+	Target string
 }
 
 // Report describes a finished build.
 type Report struct {
+	// Target is the Sandbox Factory target that packaged the artifact.
+	Target string `json:"target,omitempty"`
 	// Layers is the applied layer list, in order: base, library layers,
 	// then "project" when there is a project layer.
 	Layers []string `json:"layers"`
@@ -70,12 +77,13 @@ type Timings struct {
 	Save float64 `json:"save"`
 	// Builder is creating, starting, and stopping the builder machine.
 	Builder float64 `json:"builder"`
-	// Pack is smolvm pack create.
+	// Pack is packaging the image archive into the target sandbox artifact.
 	Pack  float64 `json:"pack"`
 	Total float64 `json:"total"`
 }
 
-// Builder builds packs. The zero value is not usable; see New.
+// Builder builds sandbox artifacts via registered Sandbox Factory targets.
+// The zero value is not usable; see New.
 type Builder struct {
 	Run      runner.Runner
 	LookPath func(string) (string, error)
@@ -90,28 +98,79 @@ type Builder struct {
 	// Host tells which builds still run, to find the builder machines and
 	// temporary directories that interrupted builds left behind.
 	Host Host
+	// Targets holds the pluggable Sandbox Factory target backends. When nil,
+	// Build defaults to a registry with both "smolvm" and "oci-archive".
+	Targets *factory.Registry
 }
 
-// New returns a Builder that runs host programs and logs to log.
+// DefaultRegistry returns a Target Registry populated with the built-in
+// Sandbox Factory targets ("smolvm" and "oci-archive").
+func DefaultRegistry(run runner.Runner, host Host, log io.Writer) *factory.Registry {
+	reg := factory.NewRegistry()
+	_ = reg.Register(NewSmolvmTarget(run, host, log))
+	_ = reg.Register(factory.OCIArchiveTarget{})
+	return reg
+}
+
+// New returns a Builder that runs host programs, logs to log, and has both
+// "smolvm" and "oci-archive" targets registered by default.
 func New(log io.Writer) *Builder {
+	run := runner.Exec{Log: log}
+	host := systemHost{}
+	reg := factory.NewRegistry()
+	smol := NewSmolvmTarget(run, host, log)
+	smol.inheritBuilder = true
+	_ = reg.Register(smol)
+	_ = reg.Register(factory.OCIArchiveTarget{})
 	return &Builder{
-		Run:      runner.Exec{Log: log},
+		Run:      run,
 		LookPath: exec.LookPath,
 		Log:      log,
 		Library:  layers.FS,
-		Host:     systemHost{},
+		Host:     host,
+		Targets:  reg,
 	}
 }
 
 func (b *Builder) logf(format string, args ...any) {
-	fmt.Fprintf(b.Log, "smol-builder: "+format+"\n", args...)
+	if b.Log != nil {
+		fmt.Fprintf(b.Log, "smol-builder: "+format+"\n", args...)
+	}
 }
 
-// Build builds the pack described by opts.Repo into opts.Output. On failure
-// the file at opts.Output is left as it was, and no machine it created
+func (b *Builder) resolveTarget(name string) (factory.Target, error) {
+	if strings.TrimSpace(name) == "" {
+		name = DefaultTarget
+	}
+	reg := b.Targets
+	if reg == nil {
+		reg = DefaultRegistry(b.Run, b.Host, b.Log)
+	}
+	tgt, err := reg.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	if st, ok := tgt.(*SmolvmTarget); ok && st.inheritBuilder {
+		cp := *st
+		cp.Run = b.Run
+		cp.Host = b.Host
+		cp.Log = b.Log
+		return &cp, nil
+	}
+	return tgt, nil
+}
+
+// Build builds the sandbox artifact described by opts.Repo into opts.Output
+// using the target selected by opts.Target (default "smolvm"). On failure the
+// file at opts.Output is left as it was, and no builder machine it created
 // remains.
 func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	start := time.Now()
+
+	tgt, err := b.resolveTarget(opts.Target)
+	if err != nil {
+		return nil, err
+	}
 
 	output, err := filepath.Abs(opts.Output)
 	if err != nil {
@@ -128,7 +187,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	b.sweepDirs(b.TempDir, "smol-builder-*")
 	b.sweepDirs(outDir, packPattern)
 
-	work, err := b.ownedTempDir(b.TempDir, "smol-builder-")
+	work, err := ownedTempDir(b.Host, b.TempDir, "smol-builder-")
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +203,9 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	}
 	engineName, err := detectEngine(b.LookPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := tgt.Detect(b.LookPath); err != nil {
 		return nil, err
 	}
 	eng := engine{name: engineName, run: b.Run}
@@ -177,38 +239,31 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	}
 	report.Timings.Save = seconds(t)
 
-	suffix, err := randomHex(4)
+	pkgRes, err := tgt.Package(ctx, factory.PackageRequest{
+		Engine:      engineName,
+		ImageTag:    last.Tag,
+		ArchivePath: archive,
+		OutputPath:  output,
+		TempDir:     work,
+		ImageConfig: cfg,
+		Log:         b.Log,
+	})
 	if err != nil {
-		return nil, err
-	}
-	// smolvm writes the pack and a launcher; both go in a directory beside
-	// the output, so the pack can be renamed onto it.
-	packDir, err := b.ownedTempDir(outDir, packPattern)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err := os.RemoveAll(packDir); err != nil {
-			b.logf("removing %s: %v", packDir, err)
-		}
-	}()
-	stem := filepath.Join(packDir, "pack")
-
-	machine := BuilderPrefix + last.Hash[:12] + "-" + suffix
-	if err := b.pack(ctx, machine, archive, cfg, stem, &report.Timings); err != nil {
 		return nil, err
 	}
 
-	sum, size, err := hashFile(stem + packSuffix)
-	if err != nil {
-		return nil, fmt.Errorf("pack: %w", err)
+	report.Target = pkgRes.TargetName
+	if report.Target == "" {
+		report.Target = tgt.Name()
 	}
-	if err := os.Rename(stem+packSuffix, output); err != nil {
-		return nil, err
+	report.Pack = pkgRes.ArtifactPath
+	if report.Pack == "" {
+		report.Pack = output
 	}
-	report.Pack = output
-	report.PackSHA256 = sum
-	report.PackBytes = size
+	report.PackSHA256 = pkgRes.SHA256
+	report.PackBytes = pkgRes.Bytes
+	report.Timings.Builder = pkgRes.BuilderSecs
+	report.Timings.Pack = pkgRes.PackageSecs
 	report.Timings.Total = seconds(start)
 	return report, nil
 }
@@ -252,87 +307,6 @@ func (b *Builder) buildStep(ctx context.Context, eng engine, step stack.Step, ba
 		return 0, false, err
 	}
 	return seconds(t), false, nil
-}
-
-// pack boots a builder machine from the archive and packs it into stem.
-// A pack made with --from-vm drops the image's ENV and WORKDIR but keeps
-// the machine's own -e and -w, so the image config is passed as flags.
-// The machine is deleted on every path. Before creating it, pack deletes the
-// builder machines earlier runs left behind.
-func (b *Builder) pack(ctx context.Context, machine, archive string, cfg imageConfig, stem string, timings *Timings) (err error) {
-	created := false
-	defer func() {
-		if !created {
-			return
-		}
-		if derr := b.deleteMachine(ctx, machine); derr != nil {
-			err = errors.Join(err, derr)
-		}
-	}()
-
-	if err := b.sweep(ctx); err != nil {
-		return err
-	}
-
-	t := time.Now()
-	args := append([]string{"machine", "create", "--name", machine, "--image", archive}, b.builderLabels()...)
-	for _, kv := range cfg.Env {
-		args = append(args, "-e", kv)
-	}
-	if cfg.WorkingDir != "" {
-		args = append(args, "-w", cfg.WorkingDir)
-	}
-	b.logf("creating builder machine %s", machine)
-	// A create that fails part way may still leave the machine behind.
-	created = true
-	if err := b.Run.Run(ctx, "smolvm", args...); err != nil {
-		return fmt.Errorf("builder machine: %w", err)
-	}
-	if err := b.Run.Run(ctx, "smolvm", "machine", "start", "--name", machine); err != nil {
-		return fmt.Errorf("builder machine: %w", err)
-	}
-	if err := b.Run.Run(ctx, "smolvm", "machine", "stop", "--name", machine); err != nil {
-		return fmt.Errorf("builder machine: %w", err)
-	}
-	timings.Builder = seconds(t)
-
-	t = time.Now()
-	b.logf("packing %s", machine)
-	if err := b.Run.Run(ctx, "smolvm", "pack", "create", "--from-vm", machine, "-o", stem); err != nil {
-		return fmt.Errorf("pack: %w", err)
-	}
-	timings.Pack = seconds(t)
-	return nil
-}
-
-// deleteMachine deletes machine even when ctx is already done, so an
-// interrupted build still removes it.
-func (b *Builder) deleteMachine(ctx context.Context, machine string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	b.logf("deleting builder machine %s", machine)
-	_, err := b.Run.Output(ctx, "smolvm", "machine", "delete", "--name", machine, "-f")
-	if err == nil {
-		return nil
-	}
-	// A create that failed before registering the machine leaves nothing.
-	if exists, lerr := b.machineExists(ctx, machine); lerr == nil && !exists {
-		return nil
-	}
-	return fmt.Errorf("deleting builder machine %s (label %s): %w", machine, BuilderLabel, err)
-}
-
-func (b *Builder) machineExists(ctx context.Context, machine string) (bool, error) {
-	out, err := b.Run.Output(ctx, "smolvm", "machine", "ls", "-q")
-	if err != nil {
-		return false, err
-	}
-	for name := range strings.FieldsSeq(string(out)) {
-		if name == machine {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // hashFile returns the file's SHA-256 and size after flushing it to disk.

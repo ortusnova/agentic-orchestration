@@ -588,6 +588,7 @@ impl.Bind(ref.component("smol_builder")) {
         impl.glob("smol-builder/internal/latest/*.go"),
         impl.glob("smol-builder/internal/runner/*.go"),
         impl.glob("smol-builder/internal/stack/*.go"),
+        impl.glob("smol-builder/internal/factory/*.go"),
         impl.glob("smol-builder/layers/*.go"),
         impl.glob("smol-builder/layers/base/Dockerfile"),
         impl.glob("smol-builder/layers/go/Dockerfile"),

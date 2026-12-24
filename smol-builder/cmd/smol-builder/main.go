@@ -1,7 +1,8 @@
-// Command smol-builder turns a repository's smol-builder.toml into a smolvm
-// pack.
+// Command smol-builder turns a repository's smol-builder.toml into a packaged
+// sandbox artifact (smolvm microVM pack, generic oci-archive, or any
+// registered Sandbox Factory target).
 //
-//	smol-builder build --repo <dir> --output <file> [--layers <dir>]
+//	smol-builder build --repo <dir> --output <file> [--layers <dir>] [--target <name>]
 //
 // On success it prints one JSON report to standard output. Diagnostics go
 // to standard error.
@@ -21,7 +22,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/build"
 )
 
-const usage = "usage: smol-builder build --repo <dir> --output <file> [--layers <dir>]"
+const usage = "usage: smol-builder build --repo <dir> --output <file> [--layers <dir>] [--target <name>]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -50,6 +51,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, b packBui
 	fs.StringVar(&opts.Repo, "repo", "", "repository root holding smol-builder.toml")
 	fs.StringVar(&opts.Output, "output", "", "path to write the pack to")
 	fs.StringVar(&opts.LayersDir, "layers", "", "layer library directory (default: the shipped library)")
+	fs.StringVar(&opts.Target, "target", build.DefaultTarget, "sandbox factory target backend (smolvm, oci-archive)")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

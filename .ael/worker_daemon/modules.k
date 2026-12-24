@@ -72,6 +72,7 @@ ext.Module("worker_runtime") {
 impl.Bind(ref.component("worker_protocol")) {
     owns = [
         impl.glob("worker-daemon/internal/protocol/*.go"),
+        impl.glob("worker-daemon/internal/fabric/*.go"),
         impl.glob("worker-daemon/internal/config/*.go"),
         impl.glob("worker-daemon/internal/hostinfo/*.go"),
         impl.glob("worker-daemon/internal/hostinfo/cgroup/*.go"),
