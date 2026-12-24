@@ -74,6 +74,7 @@ func IsValidAuthMethod(m AuthMethod) bool {
 // Principal is the canonical authenticated human or operator identity resolved
 // by control-plane authentication.
 type Principal struct {
+	TenantID   TenantID
 	Issuer     string
 	Subject    string
 	Username   string
@@ -85,6 +86,11 @@ type Principal struct {
 	Groups     []string
 	AuthMethod AuthMethod
 	AMR        []string
+}
+
+// HasTenant reports whether the principal carries a valid non-empty TenantID.
+func (p Principal) HasTenant() bool {
+	return p.TenantID.Validate() == nil
 }
 
 // IsAuthenticated reports whether the principal carries a verified identity and
