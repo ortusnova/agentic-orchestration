@@ -1,0 +1,171 @@
+package apihttp
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+)
+
+// Middleware transforms an http.Handler into a wrapped http.Handler.
+type Middleware func(http.Handler) http.Handler
+
+// Chain composes middlewares around h so the first middleware in mws is the
+// outermost wrapper (executes first on incoming requests).
+//
+// Example:
+//
+//	Chain(handler, auth.Authenticate, auth.RequireTenantContext, auth.RequireApprover(true), auth.RequireCSRF, WithAudit(obs, "story.approve"))
+func Chain(h http.Handler, mws ...Middleware) http.Handler {
+	wrapped := h
+	for i := len(mws) - 1; i >= 0; i-- {
+		if mws[i] != nil {
+			wrapped = mws[i](wrapped)
+		}
+	}
+	return wrapped
+}
+
+// RouteSecurityOptions declares the declarative security & observability
+// middleware pipeline for a control-plane HTTP route:
+//
+//	Auth -> TenantContext -> RBAC/MFA -> CSRF -> Audit/Observability -> Handler
+type RouteSecurityOptions struct {
+	// Role restricts access to callers holding the required RBAC role.
+	// Empty requires any authenticated principal.
+	Role domain.Role
+	// RequireMFA enforces RFC 8176 MFA/WebAuthn AMR step-up when Role == RoleApprover.
+	RequireMFA bool
+	// RequireCSRF enforces Origin/CSRF validation on cookie-authenticated mutations.
+	RequireCSRF bool
+	// Action labels audit events and trace spans (e.g. "story.approve", "flow.create").
+	Action string
+	// Observability optionally receives correlated trace spans and audit records.
+	Observability ports.ObservabilityProvider
+}
+
+// Protect wraps h in the canonical fail-closed middleware pipeline described by
+// opts: Auth -> TenantContext -> RBAC/MFA -> CSRF -> Observability/Audit.
+func (a *Authenticator) Protect(h http.Handler, opts RouteSecurityOptions) http.Handler {
+	if a == nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator not configured")
+		})
+	}
+	mws := make([]Middleware, 0, 6)
+	mws = append(mws, a.RequireAuthenticated, a.RequireTenantContext)
+
+	switch opts.Role {
+	case "":
+		// Any authenticated principal with verified tenant context.
+	case domain.RoleOperator:
+		mws = append(mws, a.RequireOperator)
+	case domain.RolePlanner:
+		mws = append(mws, a.RequirePlanner)
+	case domain.RoleApprover:
+		mws = append(mws, a.RequireApprover(opts.RequireMFA))
+	default:
+		mws = append(mws, a.RequireRole(opts.Role))
+	}
+
+	if opts.RequireCSRF {
+		mws = append(mws, a.RequireCSRF)
+	}
+	if opts.Observability != nil && opts.Action != "" {
+		mws = append(mws, WithObservabilityAudit(opts.Observability, opts.Action))
+	}
+	return Chain(h, mws...)
+}
+
+// RequireTenantContext enforces that the authenticated request carries a valid,
+// non-empty, verified domain.TenantID, storing it explicitly on r.Context() and
+// failing closed with 403 tenant_required otherwise.
+func (a *Authenticator) RequireTenantContext(next http.Handler) http.Handler {
+	return a.RequireAuthenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, tid, ok := requirePrincipalTenant(w, r)
+		if !ok {
+			return
+		}
+		_ = p
+		ctx := ContextWithTenantID(r.Context(), tid)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	}))
+}
+
+// RequireCSRF enforces CSRF/Origin verification for cookie-authenticated
+// state-changing requests (fail-closed 403 csrf_origin_mismatch).
+func (a *Authenticator) RequireCSRF(next http.Handler) http.Handler {
+	return a.RequireOrigin(next)
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// WithObservabilityAudit records a correlated ports.AuditEvent and emits a
+// ports.TraceSpan for each handled HTTP request using the verified principal
+// and TenantID from r.Context().
+func WithObservabilityAudit(obs ports.ObservabilityProvider, action string) Middleware {
+	return func(next http.Handler) http.Handler {
+		if obs == nil {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now().UTC()
+			rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			end := time.Now().UTC()
+
+			p, _ := PrincipalFromContext(r.Context())
+			tid, _ := tenantIDFromContext(r.Context(), "")
+			traceID := r.Header.Get("X-Request-Id")
+			if tp := r.Header.Get("traceparent"); tp != "" {
+				traceID = tp
+			}
+
+			obs.RecordAudit(r.Context(), ports.AuditEvent{
+				Timestamp:  end,
+				Action:     action,
+				Method:     r.Method,
+				Path:       r.URL.Path,
+				StatusCode: rec.status,
+				TenantID:   tid,
+				Principal:  p.Subject,
+				Roles:      p.Roles,
+				TraceID:    traceID,
+				RequestID:  r.Header.Get("X-Request-Id"),
+				Duration:   end.Sub(start),
+			})
+
+			spanErr := ""
+			if rec.status >= 500 {
+				spanErr = http.StatusText(rec.status)
+			}
+			_ = obs.EmitSpan(r.Context(), ports.TraceSpan{
+				Name:        "http." + action,
+				TenantID:    tid,
+				Principal:   p.Subject,
+				StartTime:   start,
+				EndTime:     end,
+				StatusError: spanErr,
+				Attributes: map[string]any{
+					"http.method":      r.Method,
+					"http.route":       r.URL.Path,
+					"http.status_code": rec.status,
+					"ao.action":        action,
+				},
+			})
+		})
+	}
+}

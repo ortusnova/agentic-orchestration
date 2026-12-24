@@ -89,6 +89,26 @@ ext.Module("api_store_system") {
     ]
 }
 
+ext.Module("cp_ports") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Control-Plane Extension-Point Ports & Interfaces"
+    statement = "Pure dependency-free extension-point interfaces (Orchestrator, IdentityProvider, ForgeProvider, ObservabilityProvider) decoupling control-plane modules from vendor SDKs and third-party protocols."
+    runtime = "in_process_go_package"
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Reference canonical domain.Principal, domain.TenantID, domain.Role, and domain.ForgeKind types in extension-point contracts." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cnpg")) { reason = "Ports package is pure interface contracts and never imports SQL drivers." }
+        ael.Forbid(ref.component("hatchet")) { reason = "Ports package stays vendor-neutral and never imports Hatchet SDKs." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Ports package never imports egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Ports package never imports ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Ports package never imports read-only MCP internals." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Ports package never imports chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Ports package never imports embedded SPA handlers." }
+    ]
+}
+
 ext.Module("api_http") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -102,6 +122,7 @@ ext.Module("api_http") {
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
+        ael.Use(ref.component("cp_ports")) { purpose = "Depend on pluggable Orchestrator, IdentityProvider, ForgeProvider, and ObservabilityProvider interfaces." }
         ael.Use(ref.component("api_store_tenant")) { purpose = "Persist and query tenant-scoped stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations via Store.Read/WithTx." }
         ael.Use(ref.component("api_store_system")) { purpose = "Resolve verified tenant_memberships and tenants via Store.System." }
         ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
@@ -430,6 +451,10 @@ impl.Bind(ref.component("api_store_system")) {
         impl.glob("control-plane/internal/api/store/*.go"),
         impl.glob("control-plane/internal/api/store/system/*.go"),
     ]
+}
+
+impl.Bind(ref.component("cp_ports")) {
+    owns = [impl.glob("control-plane/internal/ports/*.go")]
 }
 
 impl.Bind(ref.component("api_http")) {

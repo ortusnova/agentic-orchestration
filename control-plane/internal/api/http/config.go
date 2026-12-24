@@ -12,6 +12,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 // SystemStore is the narrow global system-registry Unit-of-Work interface
@@ -106,6 +107,10 @@ type AuthConfig struct {
 	Local LocalAuthConfig
 	// BearerTokens configures Mode 4: static Bearer operator tokens.
 	BearerTokens []BearerTokenConfig
+	// IdentityProviders registers optional pluggable ports.IdentityProvider
+	// implementations (e.g. Pomerium JWT, mTLS, custom enterprise IdP) evaluated
+	// fail-closed inside the authentication chain.
+	IdentityProviders []ports.IdentityProvider
 
 	// AllowedOrigins lists additional normalized origins (e.g. "https://ao.example.com")
 	// accepted by CSRF/Origin validation alongside same-origin requests.
@@ -222,10 +227,11 @@ type normalizedConfig struct {
 	trustProxyHeaders bool
 	trustedProxyNets  []netip.Prefix
 
-	proxy        normalizedProxyConfig
-	oidc         *normalizedOIDCConfig
-	local        normalizedLocalConfig
-	bearerTokens []normalizedBearerToken
+	proxy             normalizedProxyConfig
+	oidc              *normalizedOIDCConfig
+	local             normalizedLocalConfig
+	bearerTokens      []normalizedBearerToken
+	identityProviders *ports.IdentityChain
 
 	allowedOrigins  map[string]struct{}
 	about           AboutConfig
@@ -316,6 +322,7 @@ func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
 		multiTenant:       cfg.MultiTenant,
 		defaultTenantID:   defaultTenantID,
 		systemStore:       cfg.SystemStore,
+		identityProviders: ports.NewIdentityChain(cfg.IdentityProviders...),
 		now:               cfg.Now,
 	}
 
