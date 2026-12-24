@@ -1,14 +1,12 @@
 package apihttp
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +16,8 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/orchestrator"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -38,7 +38,6 @@ const (
 
 	hatchetComparatorEqual    = "EQUAL"
 	hatchetComparatorNotEqual = "NOT_EQUAL"
-	maxHatchetResponseBytes   = 1 << 20
 )
 
 // InteractiveSessionError is a structured domain/transport error mapped cleanly
@@ -306,66 +305,45 @@ type HTTPHatchetLeaseConfig struct {
 	Timeout      time.Duration
 }
 
-// HTTPHatchetLeaseClient implements HatchetLeaseClient using real Hatchet v1
-// REST endpoints:
+// HTTPHatchetLeaseClient implements HatchetLeaseClient by delegating Hatchet v1
+// REST calls to the canonical orchestrator.HatchetClient adapter:
 //   - POST /api/v1/stable/tenants/{tenant}/workflow-runs/trigger
-//   - GET  /api/v1/stable/tenants/{tenant}/workflow-runs/{run}
-//   - POST /api/v1/stable/tenants/{tenant}/tasks/{run}/cancel
+//   - GET  /api/v1/stable/workflow-runs/{run}
+//   - POST /api/v1/stable/tenants/{tenant}/tasks/cancel
 type HTTPHatchetLeaseClient struct {
-	baseURL      *url.URL
-	tenant       string
-	token        string
+	orch         *orchestrator.HatchetClient
 	deployEnv    string
 	workflowName string
-	client       *http.Client
 }
 
 // NewHTTPHatchetLeaseClient validates cfg and constructs an HTTPHatchetLeaseClient.
 func NewHTTPHatchetLeaseClient(cfg HTTPHatchetLeaseConfig) (*HTTPHatchetLeaseClient, error) {
-	u, err := parseStrictHTTPURL(cfg.BaseURL)
+	orch, err := orchestrator.NewHatchetClient(orchestrator.HatchetConfig{
+		BaseURL:    cfg.BaseURL,
+		Tenant:     cfg.Tenant,
+		Token:      cfg.Token,
+		TokenFile:  cfg.TokenFile,
+		HTTPClient: cfg.HTTPClient,
+		Timeout:    cfg.Timeout,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("hatchet lease url: %w", err)
-	}
-	tenant := strings.TrimSpace(cfg.Tenant)
-	if tenant == "" {
-		return nil, errors.New("hatchet lease tenant is required")
-	}
-	if !isSafePathSegment(tenant) {
-		return nil, fmt.Errorf("hatchet lease tenant %q contains invalid characters", tenant)
-	}
-	tok, err := resolveTokenOrFile(cfg.Token, cfg.TokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("hatchet lease token: %w", err)
-	}
-	if tok == "" {
-		return nil, errors.New("hatchet lease token or token_file is required")
-	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		return nil, fmt.Errorf("hatchet lease: %w", err)
 	}
 	wf := strings.TrimSpace(cfg.WorkflowName)
 	if wf == "" {
 		wf = HatchetWorkflowSandboxLease
 	}
 	return &HTTPHatchetLeaseClient{
-		baseURL:      u,
-		tenant:       tenant,
-		token:        tok,
+		orch:         orch,
 		deployEnv:    strings.TrimSpace(cfg.DeployEnv),
 		workflowName: wf,
-		client:       client,
 	}, nil
 }
 
 // Close releases any idle transport resources.
 func (c *HTTPHatchetLeaseClient) Close() error {
-	if c != nil && c.client != nil {
-		c.client.CloseIdleConnections()
+	if c != nil && c.orch != nil {
+		return c.orch.Close()
 	}
 	return nil
 }
@@ -373,7 +351,7 @@ func (c *HTTPHatchetLeaseClient) Close() error {
 // StartLease triggers a new Hatchet v1 interactive:sandbox-lease workflow run
 // with capability-only DesiredWorkerLabels.
 func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec) (LeaseHandle, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return LeaseHandle{}, newSessionError(http.StatusBadGateway, "hatchet_unconfigured", "hatchet lease client is not configured")
 	}
 	placement := spec.Placement
@@ -453,37 +431,31 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 		}
 	}
 
-	reqBody := map[string]any{
-		"workflowName":        workflowName,
-		"input":               input,
-		"additionalMetadata":  additionalMeta,
-		"desiredWorkerLabels": desiredLabels,
+	triggerReq := ports.WorkflowTriggerRequest{
+		WorkflowName:        workflowName,
+		Input:               input,
+		AdditionalMetadata:  additionalMeta,
+		DesiredWorkerLabels: toPortWorkerLabels(desiredLabels),
 	}
 
-	endpoint := c.tenantPath("/workflow-runs/trigger")
-	respMap, status, err := c.doJSON(ctx, http.MethodPost, endpoint, reqBody)
-	if err != nil {
-		return LeaseHandle{}, err
-	}
+	receipt, respMap, err := c.orch.TriggerWorkflowRaw(ctx, triggerReq)
 	// If backend-scoped smolvm workflow is not yet registered on host workers,
 	// fall back to base interactive workflow cleanly during rolling upgrades.
-	if (status == http.StatusNotFound || status >= http.StatusInternalServerError) &&
-		workflowName == HatchetWorkflowSandboxLease+"-"+LeaseBackendSmolvm {
-		reqBody["workflowName"] = HatchetWorkflowSandboxLease
-		respMap, status, err = c.doJSON(ctx, http.MethodPost, endpoint, reqBody)
-		if err != nil {
-			return LeaseHandle{}, err
+	if err != nil && workflowName == HatchetWorkflowSandboxLease+"-"+LeaseBackendSmolvm {
+		if httpErr, ok := errors.AsType[*orchestrator.HTTPError](err); ok && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode >= http.StatusInternalServerError) {
+			triggerReq.WorkflowName = HatchetWorkflowSandboxLease
+			receipt, respMap, err = c.orch.TriggerWorkflowRaw(ctx, triggerReq)
 		}
 	}
-	if status < 200 || status >= 300 {
-		return LeaseHandle{}, hatchetStatusErr(status, respMap)
+	if err != nil {
+		return LeaseHandle{}, mapOrchestratorErr(err)
 	}
 
-	runID := extractFirstString(respMap, "run.metadata.id", "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
+	runID := receipt.RunID
 	if runID == "" {
 		return LeaseHandle{}, newSessionError(http.StatusBadGateway, "hatchet_invalid_response", "Hatchet trigger response omitted workflow_run_id")
 	}
-	backend := extractFirstString(respMap, "backend", "run.output.backend")
+	backend := receipt.Backend
 	if backend == "" {
 		backend = placement.Backend
 	}
@@ -516,47 +488,30 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 // GetLeaseStatus fetches the current status of a Hatchet v1 workflow run via
 // GET /api/v1/stable/workflow-runs/{run}.
 func (c *HTTPHatchetLeaseClient) GetLeaseStatus(ctx context.Context, hatchetRunID string) (LeaseRunStatus, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return LeaseRunStatus{}, newSessionError(http.StatusBadGateway, "hatchet_unconfigured", "hatchet lease client is not configured")
 	}
-	runID := strings.TrimSpace(hatchetRunID)
-	if !isSafePathSegment(runID) {
-		return LeaseRunStatus{}, newSessionError(http.StatusBadRequest, "invalid_hatchet_run_id", "invalid Hatchet workflow run ID")
-	}
-	endpoint := c.workflowRunPath(runID)
-	respMap, status, err := c.doJSON(ctx, http.MethodGet, endpoint, nil)
+	st, err := c.orch.GetRunStatus(ctx, hatchetRunID)
 	if err != nil {
-		return LeaseRunStatus{}, err
-	}
-	if status < 200 || status >= 300 {
-		return LeaseRunStatus{}, hatchetStatusErr(status, respMap)
-	}
-
-	var output map[string]any
-	if outObj, ok := respMap["output"].(map[string]any); ok {
-		output = outObj
-	} else if runObj, ok := respMap["run"].(map[string]any); ok {
-		if nestedOut, ok := runObj["output"].(map[string]any); ok {
-			output = nestedOut
-		}
+		return LeaseRunStatus{}, mapOrchestratorErr(err)
 	}
 
 	return LeaseRunStatus{
-		RunID:         firstNonEmpty(extractFirstString(respMap, "run.metadata.id", "metadata.id", "id"), runID),
-		Status:        extractFirstString(respMap, "run.status", "status"),
-		WorkerID:      extractFirstString(respMap, "run.workerId", "worker_id", "output.worker_id"),
-		CheckpointRef: extractFirstString(respMap, "checkpoint_ref", "output.checkpoint_ref", "run.output.checkpoint_ref"),
-		Output:        output,
+		RunID:         firstNonEmpty(st.RunID, strings.TrimSpace(hatchetRunID)),
+		Status:        st.Status,
+		WorkerID:      st.WorkerID,
+		CheckpointRef: extractFirstString(st.Output, "checkpoint_ref"),
+		Output:        st.Output,
 	}, nil
 }
 
 // CheckpointLease checkpoints a running interactive lease. When hibernate is
 // true, it cancels the Hatchet v1 task via
-// POST /api/v1/stable/tenants/{tenant}/tasks/{run}/cancel so the worker flushes
+// POST /api/v1/stable/tenants/{tenant}/tasks/cancel so the worker flushes
 // its workspace checkpoint and releases the sandbox. When hibernate is false,
-// it inspects GET /api/v1/stable/tenants/{tenant}/workflow-runs/{run}.
+// it inspects GET /api/v1/stable/workflow-runs/{run}.
 func (c *HTTPHatchetLeaseClient) CheckpointLease(ctx context.Context, sessionID, hatchetRunID string, hibernate bool) (CheckpointResult, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return CheckpointResult{}, newSessionError(http.StatusBadGateway, "hatchet_unconfigured", "hatchet lease client is not configured")
 	}
 	runID := strings.TrimSpace(hatchetRunID)
@@ -565,16 +520,9 @@ func (c *HTTPHatchetLeaseClient) CheckpointLease(ctx context.Context, sessionID,
 	}
 
 	if hibernate {
-		endpoint := c.tenantPath("/tasks/cancel")
-		body := map[string]any{
-			"externalIds": []string{runID},
-		}
-		respMap, status, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
+		respMap, err := c.orch.CancelRunRaw(ctx, runID)
 		if err != nil {
-			return CheckpointResult{}, err
-		}
-		if status < 200 || status >= 300 {
-			return CheckpointResult{}, hatchetStatusErr(status, respMap)
+			return CheckpointResult{}, mapOrchestratorErr(err)
 		}
 		ref := extractFirstString(respMap, "checkpoint_ref", "output.checkpoint_ref")
 		if ref == "" {
@@ -612,27 +560,16 @@ func (c *HTTPHatchetLeaseClient) ResumeLease(ctx context.Context, spec LeaseSpec
 // StopLease cancels the active Hatchet v1 interactive:sandbox-lease task via
 // POST /api/v1/stable/tenants/{tenant}/tasks/cancel.
 func (c *HTTPHatchetLeaseClient) StopLease(ctx context.Context, sessionID, hatchetRunID, reason string) (CheckpointResult, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return CheckpointResult{}, newSessionError(http.StatusBadGateway, "hatchet_unconfigured", "hatchet lease client is not configured")
 	}
-	runID := strings.TrimSpace(hatchetRunID)
-	if !isSafePathSegment(runID) {
-		return CheckpointResult{}, newSessionError(http.StatusBadRequest, "invalid_hatchet_run_id", "invalid Hatchet workflow run ID")
-	}
-	endpoint := c.tenantPath("/tasks/cancel")
-	body := map[string]any{
-		"externalIds": []string{runID},
-	}
-	respMap, status, err := c.doJSON(ctx, http.MethodPost, endpoint, body)
+	respMap, err := c.orch.CancelRunRaw(ctx, hatchetRunID)
 	if err != nil {
-		return CheckpointResult{}, err
-	}
-	if status == http.StatusNotFound {
-		// Already finished or gone in Hatchet; treat stop as idempotent.
-		return CheckpointResult{Hibernated: false}, nil
-	}
-	if status < 200 || status >= 300 {
-		return CheckpointResult{}, hatchetStatusErr(status, respMap)
+		if httpErr, ok := errors.AsType[*orchestrator.HTTPError](err); ok && httpErr.StatusCode == http.StatusNotFound {
+			// Already finished or gone in Hatchet; treat stop as idempotent.
+			return CheckpointResult{Hibernated: false}, nil
+		}
+		return CheckpointResult{}, mapOrchestratorErr(err)
 	}
 	return CheckpointResult{
 		CheckpointRef: extractFirstString(respMap, "checkpoint_ref", "output.checkpoint_ref"),
@@ -641,70 +578,44 @@ func (c *HTTPHatchetLeaseClient) StopLease(ctx context.Context, sessionID, hatch
 	}, nil
 }
 
-func (c *HTTPHatchetLeaseClient) tenantPath(suffix string) string {
-	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + suffix
-	return u.String()
-}
-
-func (c *HTTPHatchetLeaseClient) workflowRunPath(runID string) string {
-	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/workflow-runs/" + url.PathEscape(runID)
-	return u.String()
-}
-
-func (c *HTTPHatchetLeaseClient) doJSON(ctx context.Context, method, endpoint string, payload any) (map[string]any, int, error) {
-	var bodyReader io.Reader
-	if payload != nil {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return nil, 0, fmt.Errorf("marshal hatchet request: %w", err)
+func toPortWorkerLabels(in map[string]LeaseDesiredWorkerLabel) map[string]ports.WorkerLabelPredicate {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]ports.WorkerLabelPredicate, len(in))
+	for k, v := range in {
+		out[k] = ports.WorkerLabelPredicate{
+			StrValue:   v.StrValue,
+			IntValue:   v.IntValue,
+			Required:   v.Required,
+			Comparator: v.Comparator,
+			Weight:     v.Weight,
 		}
-		bodyReader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader) // #nosec G704 -- operator-configured Hatchet base URL with validated tenant and run ID
-	if err != nil {
-		return nil, 0, fmt.Errorf("build hatchet request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := c.client.Do(req) // #nosec G704 -- operator-configured Hatchet base URL with validated tenant and run ID
-	if err != nil {
-		return nil, 0, newSessionError(http.StatusBadGateway, "hatchet_unreachable", scrubSecretValues(fmt.Sprintf("cannot reach Hatchet: %v", err), c.token))
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxHatchetResponseBytes))
-	if err != nil {
-		return nil, resp.StatusCode, newSessionError(http.StatusBadGateway, "hatchet_read_error", scrubSecretValues(fmt.Sprintf("failed reading Hatchet response: %v", err), c.token))
-	}
-	if len(bytes.TrimSpace(rawResp)) == 0 {
-		return map[string]any{}, resp.StatusCode, nil
-	}
-	var out map[string]any
-	if err := json.Unmarshal(rawResp, &out); err != nil {
-		if resp.StatusCode >= 400 {
-			msg := strings.TrimSpace(scrubSecretValues(string(rawResp), c.token))
-			if len(msg) > 256 {
-				msg = msg[:256]
-			}
-			return map[string]any{"message": msg}, resp.StatusCode, nil
-		}
-		return map[string]any{}, resp.StatusCode, nil
-	}
-	return out, resp.StatusCode, nil
+	return out
 }
 
-func hatchetStatusErr(status int, body map[string]any) error {
-	msg := extractFirstString(body, "message", "error.message", "error")
-	if msg == "" {
-		msg = fmt.Sprintf("Hatchet returned HTTP %d", status)
+func mapOrchestratorErr(err error) error {
+	if err == nil {
+		return nil
 	}
-	return newSessionError(http.StatusBadGateway, "hatchet_error", msg)
+	if errors.Is(err, orchestrator.ErrInvalidRunID) {
+		return newSessionError(http.StatusBadRequest, "invalid_hatchet_run_id", "invalid Hatchet workflow run ID")
+	}
+	if errors.Is(err, orchestrator.ErrUnreachable) {
+		return newSessionError(http.StatusBadGateway, "hatchet_unreachable", err.Error())
+	}
+	if errors.Is(err, orchestrator.ErrResponseRead) {
+		return newSessionError(http.StatusBadGateway, "hatchet_read_error", err.Error())
+	}
+	if httpErr, ok := errors.AsType[*orchestrator.HTTPError](err); ok {
+		msg := httpErr.Message
+		if msg == "" {
+			msg = fmt.Sprintf("Hatchet returned HTTP %d", httpErr.StatusCode)
+		}
+		return newSessionError(http.StatusBadGateway, "hatchet_error", msg)
+	}
+	return newSessionError(http.StatusBadGateway, "hatchet_error", err.Error())
 }
 
 // LocalLeaseEvent records one operation invoked on LocalHatchetLeaseClient.

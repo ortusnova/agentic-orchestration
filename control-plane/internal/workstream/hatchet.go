@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/orchestrator"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -180,23 +182,28 @@ type HTTPHatchetConfig struct {
 }
 
 // HTTPHatchetClient implements both HatchetEventEmitter and WorkstreamSubmitter
-// against Hatchet v1's HTTP REST and gRPC (EventsService.Push) APIs using only
-// Go stdlib.
+// against Hatchet v1's HTTP REST (via orchestrator.HatchetClient) and gRPC
+// (EventsService.Push) APIs using only Go stdlib.
 type HTTPHatchetClient struct {
-	baseURL    *url.URL
+	orch       *orchestrator.HatchetClient
 	grpcURL    *url.URL
-	tenant     string
 	token      string
-	client     *http.Client
 	grpcClient *http.Client
 	redactor   *secretRedactor
 }
 
 // NewHTTPHatchetClient constructs a validated HTTPHatchetClient.
 func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
-	u, err := parseHTTPURL(cfg.BaseURL)
+	orch, err := orchestrator.NewHatchetClient(orchestrator.HatchetConfig{
+		BaseURL:    cfg.BaseURL,
+		Tenant:     cfg.Tenant,
+		Token:      cfg.Token,
+		TokenFile:  cfg.TokenFile,
+		HTTPClient: cfg.HTTPClient,
+		Timeout:    cfg.Timeout,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("hatchet url: %w", err)
+		return nil, err
 	}
 	var grpcU *url.URL
 	if strings.TrimSpace(cfg.GRPCURL) != "" {
@@ -205,27 +212,13 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 			return nil, fmt.Errorf("hatchet grpc url: %w", err)
 		}
 	}
-	tenant := strings.TrimSpace(cfg.Tenant)
-	if tenant == "" {
-		return nil, errors.New("hatchet tenant is required")
-	}
-	if strings.Contains(tenant, "..") || strings.ContainsAny(tenant, `/\?#%`+" \t\r\n") {
-		return nil, fmt.Errorf("hatchet tenant %q contains invalid characters", tenant)
-	}
-	tok, err := resolveSecret(cfg.Token, cfg.TokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("hatchet token: %w", err)
-	}
-	if tok == "" {
-		return nil, errors.New("hatchet token or token_file is required")
+	tok := ""
+	if secrets := orch.SecretValues(); len(secrets) > 0 {
+		tok = secrets[0]
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 15 * time.Second
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
 	}
 	var grpcClient *http.Client
 	if grpcU != nil {
@@ -245,11 +238,9 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 		}
 	}
 	return &HTTPHatchetClient{
-		baseURL:    u,
+		orch:       orch,
 		grpcURL:    grpcU,
-		tenant:     tenant,
 		token:      tok,
-		client:     client,
 		grpcClient: grpcClient,
 		redactor:   newSecretRedactor(tok),
 	}, nil
@@ -258,18 +249,18 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 // SecretValues returns the client's raw credentials so hosting servers can
 // register them with response/error redactors.
 func (c *HTTPHatchetClient) SecretValues() []string {
-	if c == nil || c.token == "" {
+	if c == nil || c.orch == nil {
 		return nil
 	}
-	return []string{c.token}
+	return c.orch.SecretValues()
 }
 
 // EmitEvent forwards a normalized event to Hatchet. When GRPCURL is configured
 // (required for Hatchet v1, where REST EventCreate is deprecated), it invokes
-// /EventsService/Push over HTTP/2 gRPC using Go stdlib. Otherwise it falls back
-// to the legacy REST endpoint.
+// /EventsService/Push over HTTP/2 gRPC using Go stdlib. Otherwise it delegates
+// to the canonical orchestrator.HatchetClient REST events endpoint.
 func (c *HTTPHatchetClient) EmitEvent(ctx context.Context, ev HatchetEvent) (EmitResult, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return EmitResult{}, errors.New("hatchet client is nil")
 	}
 	eventData := map[string]any{
@@ -298,19 +289,10 @@ func (c *HTTPHatchetClient) EmitEvent(ctx context.Context, ev HatchetEvent) (Emi
 		return c.emitEventGRPC(ctx, ev, eventData, additionalMeta)
 	}
 
-	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/tenants/" + url.PathEscape(c.tenant) + "/events"
-
-	reqBody := map[string]any{
-		"key":                ev.Key,
-		"data":               eventData,
-		"additionalMetadata": additionalMeta,
-	}
-	respMap, err := c.postJSON(ctx, u.String(), reqBody)
+	eventID, err := c.orch.EmitEvent(ctx, ev.Key, eventData, additionalMeta)
 	if err != nil {
 		return EmitResult{}, err
 	}
-	eventID := firstStringField(respMap, "metadata.id", "eventId", "event_id", "id")
 	if eventID == "" {
 		eventID = ev.EventID
 	}
@@ -485,9 +467,9 @@ func decodeEventIDFromGRPCFrame(frame []byte) string {
 }
 
 // SubmitWorkstream triggers a Hatchet v1 workflow run with stamped lineage and
-// correlation metadata via POST /api/v1/stable/tenants/{tenant}/workflow-runs/trigger.
+// correlation metadata via orchestrator.HatchetClient.
 func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorkstreamSubmission) (SpawnReceipt, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return SpawnReceipt{}, errors.New("hatchet client is nil")
 	}
 	wf := strings.TrimSpace(sub.WorkflowName)
@@ -497,8 +479,6 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 	if wf == "" {
 		wf = "engineering"
 	}
-	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + "/workflow-runs/trigger"
 
 	inputData := map[string]any{
 		"workstream_id":        sub.WorkstreamID,
@@ -522,86 +502,20 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 	if sub.TenantID != "" {
 		inputData["tenant_id"] = sub.TenantID
 	}
-	reqBody := map[string]any{
-		"workflowName":       wf,
-		"input":              inputData,
-		"additionalMetadata": sub.Metadata,
-	}
-	respMap, err := c.postJSON(ctx, u.String(), reqBody)
+	receipt, err := c.orch.TriggerWorkflow(ctx, ports.WorkflowTriggerRequest{
+		WorkflowName:       wf,
+		Input:              inputData,
+		AdditionalMetadata: sub.Metadata,
+	})
 	if err != nil {
 		return SpawnReceipt{}, err
 	}
-	runID := firstStringField(respMap, "run.metadata.id", "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
 	return SpawnReceipt{
 		WorkstreamID:  sub.WorkstreamID,
-		WorkflowRunID: runID,
+		WorkflowRunID: receipt.RunID,
 		WorkflowName:  wf,
 		Accepted:      true,
 	}, nil
-}
-
-func (c *HTTPHatchetClient) postJSON(ctx context.Context, endpoint string, payload any) (map[string]any, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal hatchet request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return nil, fmt.Errorf("build hatchet request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, errors.New(c.redactor.scrub(fmt.Sprintf("hatchet request failed: %v", err)))
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, errors.New(c.redactor.scrub(fmt.Sprintf("read hatchet response: %v", err)))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(c.redactor.scrub(string(body)))
-		if len(msg) > 256 {
-			msg = msg[:256]
-		}
-		return nil, fmt.Errorf("hatchet API returned HTTP %d: %s", resp.StatusCode, msg)
-	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return map[string]any{}, nil
-	}
-	var out map[string]any
-	if err := json.Unmarshal(body, &out); err != nil {
-		return map[string]any{}, nil
-	}
-	return out, nil
-}
-
-func firstStringField(m map[string]any, paths ...string) string {
-	for _, p := range paths {
-		cur := any(m)
-		ok := true
-		for seg := range strings.SplitSeq(p, ".") {
-			obj, isMap := cur.(map[string]any)
-			if !isMap {
-				ok = false
-				break
-			}
-			cur, ok = obj[seg]
-			if !ok {
-				break
-			}
-		}
-		if ok {
-			if s, isStr := cur.(string); isStr && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	return ""
 }
 
 func resolveSecret(inline, file string) (string, error) {
