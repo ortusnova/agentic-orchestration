@@ -108,7 +108,7 @@ func NewK8sSandboxBackend(cfg config.Config, opt InClusterBackendOptions) (*k8ss
 // configuration (resolving POD_IP into forwarder_host and enforcing
 // CAPABILITY_NESTED=false), initializes the k8s-sandbox backend via the
 // in-cluster ServiceAccount, and returns a Daemon ready to dial cluster-internal
-// Sortie and acp-gateway with zero host TLS certs or static credentials.
+// ao-control and acp-gateway with zero host TLS certs or static credentials.
 func NewInClusterK8sSandboxDaemon(cfg config.Config, opt InClusterDaemonOptions) (*Daemon, error) {
 	resolved, err := config.ApplyInClusterEnv(cfg, opt.Getenv)
 	if err != nil {

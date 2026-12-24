@@ -74,7 +74,7 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 	return b
 }
 
-func TestEngineeringAdapterParityWithSortie(t *testing.T) {
+func TestEngineeringAdapterFullLifecycle(t *testing.T) {
 	t.Run("approved_story_builds_verifies_and_auto_merges", func(t *testing.T) {
 		wsMgr := &fakeWorkspaces{}
 		scm := &fakeSCM{}

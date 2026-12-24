@@ -505,7 +505,7 @@ type K8sSandbox struct {
 	ForwarderAddrs map[string]string `json:"forwarder_addrs,omitempty"`
 	// SandboxRegisterURL optionally configures the cluster-internal
 	// acp-gateway base or /v1/sandbox/register URL used by k8s-sandbox pods
-	// when Sortie dispatches --acp-gateway-sandbox runs.
+	// when the control plane dispatches --acp-gateway-sandbox runs.
 	SandboxRegisterURL string `json:"sandbox_register_url,omitempty"`
 }
 

@@ -37,8 +37,7 @@ import (
 // HatchetRuntime binds the Deliverable Adapter registry, the concrete
 // engineering runtime, interactive sandbox lease manager, shared checkpoint
 // storage, and optional steward workflows to the Hatchet worker. A daemon whose
-// configuration names no Hatchet leaves it nil, and its Sortie polling runs
-// unchanged.
+// configuration names no Hatchet leaves it nil.
 type HatchetRuntime struct {
 	// Deliverables holds every adapter a step may run.
 	Deliverables *deliverable.Registry
@@ -141,8 +140,7 @@ type HatchetRuntimeFactory func(cfg config.Config) (*HatchetRuntime, error)
 
 // NewHatchetRuntime wires the Deliverable Adapter registry and the
 // engineering adapter for cfg, and builds the Hatchet worker when cfg
-// enables it. It returns nil, nil when cfg names no Hatchet: Sortie polling
-// then runs unchanged.
+// enables it. It returns nil, nil when cfg names no Hatchet.
 func NewHatchetRuntime(cfg config.Config, opt EngineeringOptions, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
 	return NewHatchetRuntimeWith(cfg, opt, HatchetWorkerOptions{TLS: tlsConfig, Log: log})
 }
@@ -503,8 +501,7 @@ func SetHatchetTokenFile(path string) { hatchetTokenFile = path }
 
 // HatchetConfigured returns cfg with Hatchet enabled when a host prepared a
 // Hatchet token for this worker's deploy_env and cfg names no Hatchet block;
-// cfg unchanged otherwise, so a host without Hatchet keeps Sortie polling
-// alone.
+// cfg unchanged otherwise.
 func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)) config.Config {
 	if cfg.Hatchet != nil || cfg.DeployEnv == "" {
 		return cfg
@@ -623,7 +620,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 func HTTPClient(tlsConfig *tls.Config) *http.Client { return cp.HTTPClient(tlsConfig) }
 
 // startHatchet builds the runtime this daemon's Hatchet configuration names
-// and starts its worker beside Sortie polling, stopping it with ctx. It is
+// and starts its Hatchet worker, stopping it with ctx. It is
 // only called when the configuration enables Hatchet.
 func (d *Daemon) startHatchet(ctx context.Context) error {
 	factory := d.HatchetRuntimeFactory

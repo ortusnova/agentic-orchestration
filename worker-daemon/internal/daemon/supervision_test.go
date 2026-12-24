@@ -100,7 +100,7 @@ func TestAMachineSortieDidNotStartIsDeclared(t *testing.T) {
 		names = append(names, u.Name)
 	}
 	if !slices.Equal(names, []string{"dev-scratch", "no-time"}) {
-		t.Fatalf("unmanaged = %q, want the two machines no Sortie started", names)
+		t.Fatalf("unmanaged = %q, want the two unmanaged machines", names)
 	}
 	if !d.Unmanaged[0].Since.Equal(created) || d.Unmanaged[0].State != "running" {
 		t.Errorf("dev-scratch = %+v, want its creation time and state", d.Unmanaged[0])

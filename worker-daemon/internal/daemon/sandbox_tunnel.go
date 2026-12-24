@@ -32,7 +32,7 @@ const (
 	sandboxDeregisterTimeout       = 5 * time.Second
 )
 
-// hasACPGatewaySandboxFlag inspects run.Args (prior to "--") for Sortie's
+// hasACPGatewaySandboxFlag inspects run.Args (prior to "--") for the
 // --acp-gateway-sandbox and optional --acp-gateway-url flags.
 func hasACPGatewaySandboxFlag(args []string) (active bool, gatewayURL string, err error) {
 	for i := 0; i < len(args); i++ {
@@ -277,7 +277,7 @@ func newSandboxTokenBytes() ([]byte, error) {
 
 // newSandboxTunnelHandler routes /mcp to the /workspace-confined sandboxmcp
 // server and optionally forwards /sortie-mcp/* (or /flows/mcp/*) to the job's
-// Sortie mcp flow after authenticating the same single-use sandbox_token.
+// control-plane mcp flow after authenticating the same single-use sandbox_token.
 func newSandboxTunnelHandler(srv *sandboxmcp.Server, jobFlows *flows.Job, forwardMCP bool) http.Handler {
 	var mcpForward http.Handler
 	if forwardMCP && jobFlows != nil {

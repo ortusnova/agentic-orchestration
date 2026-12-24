@@ -14,7 +14,7 @@ func TestApplyInClusterEnvResolvesPodIPAndEnforcesNestedFalse(t *testing.T) {
 		"worker_id": "k8s-worker-0",
 		"deploy_env": "prod",
 		"backend": "k8s-sandbox",
-		"control_plane": {"url": "http://sortie.agent-factory.svc.cluster.local:7690"},
+		"control_plane": {"url": "http://ao-control.ao-dev.svc.cluster.local:8793"},
 		"k8s_sandbox": {
 			"namespace": "agent-sandboxes",
 			"template": "agent-gvisor",
@@ -94,7 +94,7 @@ func TestApplyInClusterEnvFailClosedErrors(t *testing.T) {
 	baseJSON := `{
 		"worker_id": "k8s-worker-0",
 		"backend": "k8s-sandbox",
-		"control_plane": {"url": "http://sortie.agent-factory.svc.cluster.local:7690"},
+		"control_plane": {"url": "http://ao-control.ao-dev.svc.cluster.local:8793"},
 		"k8s_sandbox": {
 			"namespace": "agent-sandboxes",
 			"sandbox_register_url": "http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"
@@ -214,7 +214,7 @@ func TestValidateZeroHostCredentials(t *testing.T) {
 		"worker_id": "k8s-worker-0",
 		"deploy_env": "prod",
 		"backend": "k8s-sandbox",
-		"control_plane": {"url": "http://sortie.agent-factory.svc.cluster.local:7690"},
+		"control_plane": {"url": "http://ao-control.ao-dev.svc.cluster.local:8793"},
 		"k8s_sandbox": {
 			"namespace": "agent-sandboxes",
 			"sandbox_register_url": "http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"

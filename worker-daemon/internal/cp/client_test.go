@@ -152,7 +152,7 @@ func TestJobGoneAnswers(t *testing.T) {
 		switch r.URL.Path {
 		case protocol.AttemptPath("ONS-19", 1, "heartbeat"), protocol.AttemptPath("ONS-19", 1, "report"):
 			w.WriteHeader(http.StatusGone)
-			_, _ = w.Write([]byte(`{"error":{"code":"job_gone","message":"Sortie withdrew attempt 1 of job ONS-19"}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":"job_gone","message":"control plane withdrew attempt 1 of job ONS-19"}}`))
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":{"code":"recovering","message":"adopting"}}`))
@@ -163,7 +163,7 @@ func TestJobGoneAnswers(t *testing.T) {
 	ctx := context.Background()
 	_, err := c.Heartbeat(ctx, "ONS-19", 1, protocol.Beat{})
 	var se *StatusError
-	if !errors.Is(err, ErrJobGone) || !errors.As(err, &se) || se.Message != "Sortie withdrew attempt 1 of job ONS-19" {
+	if !errors.Is(err, ErrJobGone) || !errors.As(err, &se) || se.Message != "control plane withdrew attempt 1 of job ONS-19" {
 		t.Errorf("heartbeat 410 = %v, want ErrJobGone with the reason", err)
 	}
 	if err := c.Report(ctx, "ONS-19", 1, protocol.Report{}); !errors.Is(err, ErrJobGone) {

@@ -47,7 +47,7 @@ type gate3TokenGrant struct {
 	Revoked      bool   `json:"-"`
 }
 
-// gate3ControlPlane implements the real Sortie-free ao-control HTTP wire
+// gate3ControlPlane implements the real ao-control HTTP wire
 // contracts for /api/v1/tokens/{mint,introspect,revoke,forge-token},
 // /api/v1/bundles/{key}, and /api/v1/checkpoints/{key} with disk-backed
 // storage and strict X-Content-SHA256 verification.
@@ -427,7 +427,7 @@ func (s *gate3ControlPlane) revokeToken(t *testing.T, tok string) {
 }
 
 // gate3EgressProxy is a real HTTP/1.1 CONNECT proxy that authenticates every
-// tunnel via Sortie-free control-plane token introspection
+// tunnel via ao-control token introspection
 // (/api/v1/tokens/introspect), enforces per-attempt quota cutoffs (HTTP 429
 // quota_exceeded), and rejects missing/revoked tokens (HTTP 407).
 type gate3EgressProxy struct {
@@ -926,11 +926,11 @@ func (e *gate3SessionExecutor) RunSession(ctx context.Context, ws deliverable.Wo
 
 // TestGate3EngineeringEndToEndCrossWorkerAndCutover proves the complete Gate 3
 // lifecycle across two distinct Pomerium-mTLS Hatchet workers (worker-a and
-// worker-b) with zero Sortie involvement:
+// worker-b):
 //  1. Fail-closed RBAC ApprovalAttestation verification on prepare_workspace.
 //  2. Shared /api/v1/bundles/ seed fetch and cross-worker snapshot +
 //     /api/v1/checkpoints/ handoff from worker-a to worker-b.
-//  3. Sortie-free attempt-token introspection and egress quota cutoff producing
+//  3. Attempt-token introspection and egress quota cutoff producing
 //     non-retryable deliverable.ErrQuotaStopped (zero blind retry).
 //  4. verify_gate on worker-b enforcing pkg/workclass CheckPaths fail-closed on
 //     protected paths, warm-vm CI Check Run via egress-routed neutral CIGate,
@@ -972,7 +972,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 		t.Fatalf("upload seed bundle: %v", err)
 	}
 
-	// Mint a Sortie-free attempt token for the engineering run.
+	// Mint an attempt token for the engineering run.
 	attemptToken := controlPlane.mintToken(t, storyID, workstreamID, workclass.PresetAutonomousFeature, 50)
 	workClasses, err := engineering.NewCatalogWorkClassResolver("")
 	if err != nil {

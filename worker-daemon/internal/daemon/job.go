@@ -1226,7 +1226,7 @@ func (j *job) setup(ctx context.Context, m machine.Machine, script string) error
 // runAgent runs the agent with its standard streams on the stdio flow
 // until it exits, and then sends its exit status, the stream's last
 // frame. A stream that breaks before the control plane closed the
-// agent's input, as when Sortie restarts, does not end the job: the
+// agent's input, as when the control plane restarts, does not end the job: the
 // daemon stops the agent, keeps the machine, dials the stream again
 // until the control plane serves it, for at most a lease, and starts the
 // agent again in the same workspace, where the restarted control plane
@@ -1267,7 +1267,7 @@ var errStdioNotServed = errors.New("the stdio stream was not served again")
 // redialStdio dials the stdio stream until the control plane serves it,
 // for as long as the job's heartbeats renew its lease: the lease says
 // the control plane still wants the job, however long it takes to serve
-// the stream again, as a Sortie that adopts the run again may. It gives
+// the stream again, as a control plane that adopts the run again may. It gives
 // up when the job ends, as when the lease is lost or can no longer be
 // renewed, when the control plane answers that it no longer wants the
 // job (410), or when it refuses the job's token.
@@ -1289,7 +1289,7 @@ func (j *job) redialStdio(ctx context.Context) (*stdio.Conn, error) {
 }
 
 // retryable reports whether a control plane's answer may change once a
-// restarting Sortie is back: an attempt it has not opened yet, a stream
+// restarting control plane is back: an attempt it has not opened yet, a stream
 // it still holds, or a proxy in front of it.
 func retryable(status int) bool {
 	switch status {
