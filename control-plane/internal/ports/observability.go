@@ -70,21 +70,8 @@ type NoopObservabilityProvider struct {
 func (n NoopObservabilityProvider) EmitSpan(context.Context, TraceSpan) error { return nil }
 
 // RecordAudit implements ObservabilityProvider.
-func (n NoopObservabilityProvider) RecordAudit(_ context.Context, ev AuditEvent) {
-	if n.Log == nil {
-		return
-	}
-	n.Log.Info("audit",
-		"action", ev.Action,
-		"method", ev.Method,
-		"path", ev.Path,
-		"status", ev.StatusCode,
-		"tenant_id", string(ev.TenantID),
-		"principal", ev.Principal,
-		"trace_id", ev.TraceID,
-		"request_id", ev.RequestID,
-		"duration_ms", ev.Duration.Milliseconds(),
-	)
+func (n NoopObservabilityProvider) RecordAudit(ctx context.Context, ev AuditEvent) {
+	logAuditEvent(ctx, n.Log, ev)
 }
 
 // Close implements ObservabilityProvider.
@@ -142,20 +129,27 @@ func (p *OTLPObservabilityProvider) Close() error {
 }
 
 // RecordAudit emits a structured audit log entry.
-func (p *OTLPObservabilityProvider) RecordAudit(_ context.Context, ev AuditEvent) {
-	if p == nil || p.log == nil {
+func (p *OTLPObservabilityProvider) RecordAudit(ctx context.Context, ev AuditEvent) {
+	if p == nil {
 		return
 	}
-	p.log.Info("audit",
-		"action", ev.Action,
-		"method", ev.Method,
-		"path", ev.Path,
-		"status", ev.StatusCode,
-		"tenant_id", string(ev.TenantID),
-		"principal", ev.Principal,
-		"trace_id", ev.TraceID,
-		"request_id", ev.RequestID,
-		"duration_ms", ev.Duration.Milliseconds(),
+	logAuditEvent(ctx, p.log, ev)
+}
+
+func logAuditEvent(ctx context.Context, log *slog.Logger, ev AuditEvent) {
+	if log == nil {
+		return
+	}
+	log.LogAttrs(ctx, slog.LevelInfo, "audit",
+		slog.String("action", ev.Action),
+		slog.String("method", ev.Method),
+		slog.String("path", ev.Path),
+		slog.Int("status", ev.StatusCode),
+		slog.String("tenant_id", string(ev.TenantID)),
+		slog.String("principal", ev.Principal),
+		slog.String("trace_id", ev.TraceID),
+		slog.String("request_id", ev.RequestID),
+		slog.Int64("duration_ms", ev.Duration.Milliseconds()),
 	)
 }
 

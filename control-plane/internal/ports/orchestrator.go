@@ -63,14 +63,14 @@ type WorkflowTriggerReceipt struct {
 // WorkflowRunStatus reports the current state and optional output of a durable
 // workflow run.
 type WorkflowRunStatus struct {
-	RunID       string
-	Status      string
-	WorkerID    string
-	WorkerName  string
-	Output      map[string]any
-	Error       string
-	StartedAt   *time.Time
-	FinishedAt  *time.Time
+	RunID      string
+	Status     string
+	WorkerID   string
+	WorkerName string
+	Output     map[string]any
+	Error      string
+	StartedAt  *time.Time
+	FinishedAt *time.Time
 }
 
 // Orchestrator abstracts the durable workflow scheduler (e.g. Hatchet) so

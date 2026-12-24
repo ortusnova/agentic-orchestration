@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
@@ -19,9 +20,9 @@ type Middleware func(http.Handler) http.Handler
 //	Chain(handler, auth.Authenticate, auth.RequireTenantContext, auth.RequireApprover(true), auth.RequireCSRF, WithAudit(obs, "story.approve"))
 func Chain(h http.Handler, mws ...Middleware) http.Handler {
 	wrapped := h
-	for i := len(mws) - 1; i >= 0; i-- {
-		if mws[i] != nil {
-			wrapped = mws[i](wrapped)
+	for _, mw := range slices.Backward(mws) {
+		if mw != nil {
+			wrapped = mw(wrapped)
 		}
 	}
 	return wrapped
