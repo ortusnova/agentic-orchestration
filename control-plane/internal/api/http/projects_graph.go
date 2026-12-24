@@ -2,15 +2,9 @@ package apihttp
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,10 +14,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
-
-const defaultSSEHeartbeatInterval = 15 * time.Second
-
-var reValidChangeName = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 // ProjectConfig declares one read-only project backed by an optional local
 // OpenSpec store checkout and CNPG api_store.
@@ -128,7 +118,7 @@ type ProjectGraphStore interface {
 }
 
 // ---------------------------------------------------------------------------
-// Go MergedGraph, ProjectSummary, SyncStatus, Home, and Fleet Wire DTOs
+// Go MergedGraph, ProjectSummary, Home, and Fleet Wire DTOs
 // matching workbench/frontend/src/lib/{types.ts,home.ts,fleet.ts}
 // ---------------------------------------------------------------------------
 
@@ -145,24 +135,6 @@ type ProjectSummary struct {
 	Epics         int     `json:"epics"`
 	Stories       int     `json:"stories"`
 	SessionActive bool    `json:"session_active"`
-}
-
-// SyncReason describes a PlanSync error reason.
-type SyncReason struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
-
-// SyncStatus matches frontend SyncStatus for POST /api/projects/{slug}/sync/retry
-// and MergedGraph.sync.
-type SyncStatus struct {
-	State    string         `json:"state"` // idle | syncing | synced | failed | disabled
-	SyncedAt *float64       `json:"synced_at"`
-	FailedAt *float64       `json:"failed_at"`
-	Reason   *SyncReason    `json:"reason"`
-	Result   map[string]any `json:"result"`
-	RetryAt  *float64       `json:"retry_at"`
-	Runs     int            `json:"runs"`
 }
 
 // MergedGraphRuntime matches frontend Runtime on GraphNode.
@@ -241,13 +213,6 @@ type MergedGraphNode struct {
 	Supersedes         *string                `json:"supersedes,omitempty"`
 	State              string                 `json:"state,omitempty"`
 	Delivery           *MergedDelivery        `json:"delivery,omitempty"`
-}
-
-// MergedGraphValidation matches frontend MergedGraph.validation.
-type MergedGraphValidation struct {
-	Valid   bool                 `json:"valid"`
-	Errors  []openspec.PlanError `json:"errors"`
-	Version int                  `json:"version"`
 }
 
 // MergedFleetWorker represents one Hatchet worker in the frontend Fleet schema.
@@ -488,155 +453,9 @@ func (r *ProjectRegistry) lookup(slug string) (*projectState, bool) {
 	return ps, ok
 }
 
-// Rebuild recomputes MergedGraph for slug (or all projects when slug is empty)
-// and broadcasts updated graphs to all active SSE subscribers.
-func (r *ProjectRegistry) Rebuild(ctx context.Context, slug string) (MergedGraph, error) {
-	trimmed := strings.TrimSpace(slug)
-	if trimmed == "" {
-		var last MergedGraph
-		for _, s := range r.Slugs() {
-			g, err := r.rebuildOne(ctx, s)
-			if err != nil {
-				return last, err
-			}
-			last = g
-		}
-		return last, nil
-	}
-	return r.rebuildOne(ctx, trimmed)
-}
-
-func (r *ProjectRegistry) rebuildOne(ctx context.Context, slug string) (MergedGraph, error) {
-	ps, ok := r.lookup(slug)
-	if !ok {
-		return MergedGraph{}, domain.NewError(domain.ErrCodeNotFound, fmt.Sprintf("unknown project %q", slug))
-	}
-
-	var valRes *openspec.ValidationResult
-	if ps.cfg.StorePath != "" {
-		res, err := openspec.Validate(ps.cfg.StorePath)
-		if err != nil {
-			errMsg := err.Error()
-			valRes = &openspec.ValidationResult{
-				Errors: []openspec.PlanError{{
-					Code:    "load_error",
-					Message: errMsg,
-					Members: []string{},
-				}},
-			}
-		} else {
-			valRes = res
-		}
-	}
-
-	graph, err := r.buildMergedGraph(ctx, ps, valRes)
-	if err != nil {
-		return MergedGraph{}, err
-	}
-	graphTenant, _ := tenantIDFromContext(ctx, r.defaultTenantID)
-
-	ps.mu.Lock()
-	ps.version++
-	graph.Version = ps.version
-	graph.Validation.Version = ps.version
-	if graph.Home != nil {
-		graph.Home.Version = ps.version
-	}
-	ps.lastVal = valRes
-	if !r.multiTenant {
-		ps.graph = graph
-	}
-	subs := make([]chan MergedGraph, 0, len(ps.subs))
-	for ch, subTenant := range ps.subs {
-		if subTenant == graphTenant {
-			subs = append(subs, ch)
-		}
-	}
-	ps.mu.Unlock()
-
-	for _, ch := range subs {
-		select {
-		case ch <- graph:
-		default:
-			// Drop stale frame and deliver latest graph so slow clients never block.
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- graph:
-			default:
-			}
-		}
-	}
-	return graph, nil
-}
-
-// TriggerSyncRetry runs PlanSyncer.SyncOnce for slug (if configured), updates
-// SyncStatus, rebuilds the MergedGraph, and notifies SSE subscribers.
-func (r *ProjectRegistry) TriggerSyncRetry(ctx context.Context, slug string) (SyncStatus, error) {
-	ps, ok := r.lookup(slug)
-	if !ok {
-		return SyncStatus{}, domain.NewError(domain.ErrCodeNotFound, fmt.Sprintf("unknown project %q", slug))
-	}
-
-	now := r.nowFn().UTC()
-	nowFloat := timeToUnixFloat(now)
-
-	ps.mu.Lock()
-	ps.syncStatus.Runs++
-	ps.syncStatus.State = "syncing"
-	ps.mu.Unlock()
-
-	if ps.syncer != nil {
-		summary, err := ps.syncer.SyncOnce(ctx)
-		ps.mu.Lock()
-		if err != nil {
-			ps.syncStatus.State = "failed"
-			ps.syncStatus.FailedAt = &nowFloat
-			ps.syncStatus.Reason = &SyncReason{Code: "sync_failed", Message: err.Error()}
-			ps.syncStatus.Result = map[string]any{
-				"validation_errors": len(summary.ValidationErrors),
-			}
-		} else {
-			ps.syncStatus.State = "synced"
-			ps.syncStatus.SyncedAt = &nowFloat
-			ps.syncStatus.Reason = nil
-			ps.syncStatus.Result = map[string]any{
-				"source_digest":       summary.SourceDigest,
-				"epics_upserted":      summary.EpicsUpserted,
-				"stories_upserted":    summary.StoriesUpserted,
-				"stories_preserved":   summary.StoriesPreserved,
-				"stories_staled":      summary.StoriesStaled,
-				"dependencies_synced": summary.DependenciesSynced,
-			}
-		}
-		st := ps.syncStatus
-		ps.mu.Unlock()
-		_, _ = r.rebuildOne(ctx, slug)
-		return st, nil
-	}
-
-	// No PlanSyncer (read-only store path or native-only project): rebuild graph directly.
-	if _, err := r.rebuildOne(ctx, slug); err != nil {
-		ps.mu.Lock()
-		ps.syncStatus.State = "failed"
-		ps.syncStatus.FailedAt = &nowFloat
-		ps.syncStatus.Reason = &SyncReason{Code: "rebuild_failed", Message: err.Error()}
-		st := ps.syncStatus
-		ps.mu.Unlock()
-		return st, err
-	}
-	ps.mu.Lock()
-	if ps.syncStatus.State != "disabled" {
-		ps.syncStatus.State = "synced"
-		ps.syncStatus.SyncedAt = &nowFloat
-		ps.syncStatus.Reason = nil
-	}
-	st := ps.syncStatus
-	ps.mu.Unlock()
-	return st, nil
-}
+// ---------------------------------------------------------------------------
+// DAG/Graph, Fleet & Home Projections
+// ---------------------------------------------------------------------------
 
 func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState, valRes *openspec.ValidationResult) (MergedGraph, error) {
 	now := r.nowFn().UTC()
@@ -1175,292 +994,12 @@ func emptyMergedGraph(now time.Time) MergedGraph {
 	}
 }
 
-func nonNilPlanErrors(errs []openspec.PlanError) []openspec.PlanError {
-	if len(errs) == 0 {
-		return []openspec.PlanError{}
-	}
-	return append([]openspec.PlanError(nil), errs...)
-}
-
 func stringPtrIfNotEmpty(s string) *string {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return nil
 	}
 	return &trimmed
-}
-
-// ---------------------------------------------------------------------------
-// Declarative Read-Only Project Routes + SSE
-// ---------------------------------------------------------------------------
-
-// RegisterProjectRoutes mounts the declarative read-only project routes on mux:
-//   - GET  /api/projects
-//   - GET  /api/projects/{slug}
-//   - POST /api/projects/{slug}/sync/retry
-//   - GET  /api/projects/{slug}/validation
-//   - GET  /api/projects/{slug}/graph
-//   - GET  /api/projects/{slug}/events
-//   - GET  /api/projects/{slug}/changes/{change}/requirements
-func (r *ProjectRegistry) RegisterProjectRoutes(mux *http.ServeMux, auth *Authenticator) {
-	if auth == nil {
-		return
-	}
-	mux.Handle("GET /api/projects", auth.RequireOperator(http.HandlerFunc(r.handleListProjects)))
-	mux.Handle("GET /api/projects/{slug}", auth.RequireOperator(http.HandlerFunc(r.handleGetProject)))
-	mux.Handle("POST /api/projects/{slug}/sync/retry", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(r.handleSyncRetry))))
-	mux.Handle("GET /api/projects/{slug}/validation", auth.RequireOperator(http.HandlerFunc(r.handleValidation)))
-	mux.Handle("GET /api/projects/{slug}/graph", auth.RequireOperator(http.HandlerFunc(r.handleGraph)))
-	mux.Handle("GET /api/projects/{slug}/events", auth.RequireOperator(http.HandlerFunc(r.handleEvents)))
-	mux.Handle("GET /api/projects/{slug}/changes/{change}/requirements", auth.RequireOperator(http.HandlerFunc(r.handleChangeRequirements)))
-}
-
-func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) ProjectSummary {
-	var g MergedGraph
-	if r.multiTenant {
-		rebuilt, err := r.rebuildOne(ctx, ps.cfg.Slug)
-		if err == nil {
-			g = rebuilt
-		} else {
-			g = emptyMergedGraph(r.nowFn().UTC())
-		}
-	} else {
-		ps.mu.RLock()
-		needInit := ps.version == 0
-		ps.mu.RUnlock()
-		if needInit {
-			_, _ = r.rebuildOne(ctx, ps.cfg.Slug)
-		}
-		ps.mu.RLock()
-		g = ps.graph
-		ps.mu.RUnlock()
-	}
-	epics := 0
-	stories := 0
-	for _, n := range g.Nodes {
-		switch n.Kind {
-		case "epic":
-			epics++
-		case "story":
-			stories++
-		}
-	}
-	return ProjectSummary{
-		ID:            ps.id,
-		Slug:          ps.cfg.Slug,
-		Name:          ps.cfg.Name,
-		StorePath:     ps.cfg.StorePath,
-		Repository:    ps.cfg.Repository,
-		CreatedAt:     timeToUnixFloat(ps.createdAt),
-		Valid:         g.Validation.Valid,
-		Errors:        len(g.Validation.Errors),
-		Epics:         epics,
-		Stories:       stories,
-		SessionActive: false,
-	}
-}
-
-func (r *ProjectRegistry) handleListProjects(w http.ResponseWriter, req *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, req); !ok {
-		return
-	}
-	slugs := r.Slugs()
-	out := make([]ProjectSummary, 0, len(slugs))
-	for _, slug := range slugs {
-		if ps, ok := r.lookup(slug); ok {
-			out = append(out, r.projectSummary(req.Context(), ps))
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"projects": out})
-}
-
-func (r *ProjectRegistry) handleGetProject(w http.ResponseWriter, req *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, req); !ok {
-		return
-	}
-	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"project":       r.projectSummary(req.Context(), ps),
-		"tracker":       nil,
-		"tracker_error": nil,
-	})
-}
-
-func (r *ProjectRegistry) handleSyncRetry(w http.ResponseWriter, req *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, req); !ok {
-		return
-	}
-	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
-		return
-	}
-	st, err := r.TriggerSyncRetry(req.Context(), slug)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, st)
-}
-
-func (r *ProjectRegistry) handleValidation(w http.ResponseWriter, req *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, req); !ok {
-		return
-	}
-	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
-		return
-	}
-	g, err := r.rebuildOne(req.Context(), slug)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":   g.Validation.Version,
-		"valid":     g.Validation.Valid,
-		"errors":    g.Validation.Errors,
-		"has_graph": len(g.Nodes) > 0,
-	})
-}
-
-func (r *ProjectRegistry) handleGraph(w http.ResponseWriter, req *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, req); !ok {
-		return
-	}
-	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
-		return
-	}
-	g, err := r.rebuildOne(req.Context(), slug)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, g)
-}
-
-func (r *ProjectRegistry) handleEvents(w http.ResponseWriter, req *http.Request) {
-	_, tenantID, ok := requirePrincipalTenant(w, req)
-	if !ok {
-		return
-	}
-	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "streaming is not supported")
-		return
-	}
-
-	initial, err := r.rebuildOne(req.Context(), slug)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-
-	ch := make(chan MergedGraph, 4)
-	ps.mu.Lock()
-	ps.subs[ch] = tenantID
-	ps.mu.Unlock()
-	defer func() {
-		ps.mu.Lock()
-		delete(ps.subs, ch)
-		ps.mu.Unlock()
-	}()
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	if err := writeSSEEvent(w, "graph", initial); err != nil {
-		return
-	}
-	flusher.Flush()
-
-	ticker := time.NewTicker(r.heartbeat)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-req.Context().Done():
-			return
-		case g := <-ch:
-			if err := writeSSEEvent(w, "graph", g); err != nil {
-				return
-			}
-			flusher.Flush()
-		case <-ticker.C:
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-	}
-}
-
-func writeSSEEvent(w http.ResponseWriter, event string, payload any) error {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
-	return err
-}
-
-func (r *ProjectRegistry) handleChangeRequirements(w http.ResponseWriter, req *http.Request) {
-	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
-		return
-	}
-	change := strings.TrimSpace(req.PathValue("change"))
-	if !reValidChangeName.MatchString(change) || change == "archive" || ps.cfg.StorePath == "" {
-		writeError(w, http.StatusNotFound, "unknown_change", fmt.Sprintf("no change %q in the store", change))
-		return
-	}
-	changesRoot, err := os.OpenRoot(filepath.Join(ps.cfg.StorePath, "openspec", "changes"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			writeError(w, http.StatusNotFound, "unknown_change", fmt.Sprintf("no change %q in the store", change))
-			return
-		}
-		writeDomainError(w, err)
-		return
-	}
-	defer func() { _ = changesRoot.Close() }()
-	info, err := changesRoot.Stat(change)
-	if err != nil || !info.IsDir() {
-		if errors.Is(err, os.ErrNotExist) || err == nil {
-			writeError(w, http.StatusNotFound, "unknown_change", fmt.Sprintf("no change %q in the store", change))
-			return
-		}
-		writeDomainError(w, err)
-		return
-	}
-	resp, err := openspec.ChangeRequirements(ps.cfg.StorePath, change)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,11 +1202,4 @@ func toAttentionItemDTO(it domain.AttentionItem, rank int, group string) Attenti
 		Group:            group,
 		BoundaryProposal: bpDTO,
 	}
-}
-
-// ValidateProjectSlugs returns the sorted list of active project slugs.
-func (r *ProjectRegistry) ValidateProjectSlugs() []string {
-	slugs := r.Slugs()
-	sort.Strings(slugs)
-	return slugs
 }
