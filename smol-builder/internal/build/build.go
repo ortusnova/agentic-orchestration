@@ -1,6 +1,6 @@
 // Package build turns a repository's stack definition into a packaged
 // sandbox artifact via a pluggable Sandbox Factory target (smolvm microVM
-// pack, generic oci-archive, or any registered target.Target).
+// pack, generic oci-archive, or any registered factory.Target).
 package build
 
 import (
@@ -18,9 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/stack"
-	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/target"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/layers"
 )
 
@@ -100,15 +100,15 @@ type Builder struct {
 	Host Host
 	// Targets holds the pluggable Sandbox Factory target backends. When nil,
 	// Build defaults to a registry with both "smolvm" and "oci-archive".
-	Targets *target.Registry
+	Targets *factory.Registry
 }
 
 // DefaultRegistry returns a Target Registry populated with the built-in
 // Sandbox Factory targets ("smolvm" and "oci-archive").
-func DefaultRegistry(run runner.Runner, host Host, log io.Writer) *target.Registry {
-	reg := target.NewRegistry()
+func DefaultRegistry(run runner.Runner, host Host, log io.Writer) *factory.Registry {
+	reg := factory.NewRegistry()
 	_ = reg.Register(NewSmolvmTarget(run, host, log))
-	_ = reg.Register(target.OCIArchiveTarget{})
+	_ = reg.Register(factory.OCIArchiveTarget{})
 	return reg
 }
 
@@ -117,11 +117,11 @@ func DefaultRegistry(run runner.Runner, host Host, log io.Writer) *target.Regist
 func New(log io.Writer) *Builder {
 	run := runner.Exec{Log: log}
 	host := systemHost{}
-	reg := target.NewRegistry()
+	reg := factory.NewRegistry()
 	smol := NewSmolvmTarget(run, host, log)
 	smol.inheritBuilder = true
 	_ = reg.Register(smol)
-	_ = reg.Register(target.OCIArchiveTarget{})
+	_ = reg.Register(factory.OCIArchiveTarget{})
 	return &Builder{
 		Run:      run,
 		LookPath: exec.LookPath,
@@ -138,7 +138,7 @@ func (b *Builder) logf(format string, args ...any) {
 	}
 }
 
-func (b *Builder) resolveTarget(name string) (target.Target, error) {
+func (b *Builder) resolveTarget(name string) (factory.Target, error) {
 	if strings.TrimSpace(name) == "" {
 		name = DefaultTarget
 	}
@@ -239,7 +239,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	}
 	report.Timings.Save = seconds(t)
 
-	pkgRes, err := tgt.Package(ctx, target.PackageRequest{
+	pkgRes, err := tgt.Package(ctx, factory.PackageRequest{
 		Engine:      engineName,
 		ImageTag:    last.Tag,
 		ArchivePath: archive,

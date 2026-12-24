@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
-	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/target"
 )
 
 // TargetSmolvm is the canonical registry name for SmolvmTarget.
@@ -37,7 +37,7 @@ type SmolvmTarget struct {
 	inheritBuilder bool
 }
 
-var _ target.Target = (*SmolvmTarget)(nil)
+var _ factory.Target = (*SmolvmTarget)(nil)
 
 // NewSmolvmTarget returns a SmolvmTarget configured with run, host, and log.
 func NewSmolvmTarget(run runner.Runner, host Host, log io.Writer) *SmolvmTarget {
@@ -72,7 +72,7 @@ func (s *SmolvmTarget) logf(format string, args ...any) {
 // machine from req.ArchivePath, packs it into a sibling temporary directory,
 // hashes the resulting .smolmachine file, and atomically renames it onto
 // req.OutputPath.
-func (s *SmolvmTarget) Package(ctx context.Context, req target.PackageRequest) (*target.PackageResult, error) {
+func (s *SmolvmTarget) Package(ctx context.Context, req factory.PackageRequest) (*factory.PackageResult, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (s *SmolvmTarget) Package(ctx context.Context, req target.PackageRequest) (
 		return nil, err
 	}
 
-	return &target.PackageResult{
+	return &factory.PackageResult{
 		TargetName:   TargetSmolvm,
 		ArtifactPath: req.OutputPath,
 		SHA256:       sum,
@@ -144,7 +144,7 @@ func (s *SmolvmTarget) Package(ctx context.Context, req target.PackageRequest) (
 // the machine's own -e and -w, so the image config is passed as flags.
 // The machine is deleted on every path before pack returns. Before creating
 // it, pack deletes the builder machines earlier runs left behind.
-func (s *SmolvmTarget) pack(ctx context.Context, machine, archive string, cfg target.ImageConfig, stem string) (builderSecs, packSecs float64, err error) {
+func (s *SmolvmTarget) pack(ctx context.Context, machine, archive string, cfg factory.ImageConfig, stem string) (builderSecs, packSecs float64, err error) {
 	created := false
 	defer func() {
 		if !created {

@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
-	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/target"
 )
 
 // engine drives a container engine CLI. podman and docker differ only in
@@ -61,19 +61,19 @@ func (e engine) save(ctx context.Context, tag, archive string) error {
 	return e.run.Run(ctx, e.name, "save", "-o", archive, tag)
 }
 
-func (e engine) config(ctx context.Context, tag string) (target.ImageConfig, error) {
+func (e engine) config(ctx context.Context, tag string) (factory.ImageConfig, error) {
 	out, err := e.run.Output(ctx, e.name, "image", "inspect", tag)
 	if err != nil {
-		return target.ImageConfig{}, err
+		return factory.ImageConfig{}, err
 	}
 	var images []struct {
-		Config target.ImageConfig
+		Config factory.ImageConfig
 	}
 	if err := json.Unmarshal(out, &images); err != nil {
-		return target.ImageConfig{}, fmt.Errorf("%s image inspect %s: %w", e.name, tag, err)
+		return factory.ImageConfig{}, fmt.Errorf("%s image inspect %s: %w", e.name, tag, err)
 	}
 	if len(images) != 1 {
-		return target.ImageConfig{}, fmt.Errorf("%s image inspect %s: got %d images, want 1", e.name, tag, len(images))
+		return factory.ImageConfig{}, fmt.Errorf("%s image inspect %s: got %d images, want 1", e.name, tag, len(images))
 	}
 	return images[0].Config, nil
 }

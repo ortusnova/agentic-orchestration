@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/build"
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/stack"
-	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/target"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/layers"
 )
 
@@ -88,13 +88,13 @@ func TestRunTargetFlagPassedThrough(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	b := &fakeBuilder{}
 	code := run(context.Background(), []string{
-		"build", "--repo", "r", "--output", "out.tar", "--target", target.OCIArchiveName,
+		"build", "--repo", "r", "--output", "out.tar", "--target", factory.OCIArchiveName,
 	}, &stdout, &stderr, b)
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %s", code, stderr.String())
 	}
-	if b.opts.Target != target.OCIArchiveName {
-		t.Fatalf("opts.Target = %q, want %q", b.opts.Target, target.OCIArchiveName)
+	if b.opts.Target != factory.OCIArchiveName {
+		t.Fatalf("opts.Target = %q, want %q", b.opts.Target, factory.OCIArchiveName)
 	}
 }
 
@@ -173,7 +173,7 @@ func TestRunCLIWithOCIArchiveAndUnknownTarget(t *testing.T) {
 			Library:  layers.FS,
 		}
 		code := run(context.Background(), []string{
-			"build", "--repo", repo, "--output", output, "--layers", libDir, "--target", target.OCIArchiveName,
+			"build", "--repo", repo, "--output", output, "--layers", libDir, "--target", factory.OCIArchiveName,
 		}, &stdout, &stderr, b)
 		if code != 0 {
 			t.Fatalf("exit %d, stderr: %s", code, stderr.String())
@@ -182,8 +182,8 @@ func TestRunCLIWithOCIArchiveAndUnknownTarget(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 			t.Fatalf("unmarshal stdout %q: %v", stdout.String(), err)
 		}
-		if report.Target != target.OCIArchiveName {
-			t.Fatalf("report.Target = %q, want %q", report.Target, target.OCIArchiveName)
+		if report.Target != factory.OCIArchiveName {
+			t.Fatalf("report.Target = %q, want %q", report.Target, factory.OCIArchiveName)
 		}
 		if _, err := os.Stat(output + ".meta.json"); err != nil {
 			t.Fatalf("missing sibling metadata file: %v", err)
@@ -209,8 +209,8 @@ func TestRunCLIWithOCIArchiveAndUnknownTarget(t *testing.T) {
 		if stdout.Len() != 0 {
 			t.Fatalf("expected empty stdout on failure, got %q", stdout.String())
 		}
-		if !strings.Contains(stderr.String(), target.ErrUnknownTarget.Error()) {
-			t.Fatalf("stderr %q does not contain %q", stderr.String(), target.ErrUnknownTarget.Error())
+		if !strings.Contains(stderr.String(), factory.ErrUnknownTarget.Error()) {
+			t.Fatalf("stderr %q does not contain %q", stderr.String(), factory.ErrUnknownTarget.Error())
 		}
 	})
 }

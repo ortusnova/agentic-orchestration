@@ -18,9 +18,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/stack"
-	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/target"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/layers"
 )
 
@@ -828,7 +828,7 @@ func TestBuildOCIArchiveWithoutSmolvmOnPath(t *testing.T) {
 		Repo:      f.repo,
 		Output:    f.output,
 		LayersDir: f.libDir,
-		Target:    target.OCIArchiveName,
+		Target:    factory.OCIArchiveName,
 	})
 	if err != nil {
 		t.Fatalf("Build(oci-archive): %v\nlog:\n%s", err, f.log)
@@ -853,8 +853,8 @@ func TestBuildOCIArchiveWithoutSmolvmOnPath(t *testing.T) {
 	steps := f.chain(t)
 	lastStep := steps[len(steps)-1]
 
-	if report.Target != target.OCIArchiveName {
-		t.Errorf("report.Target = %q, want %q", report.Target, target.OCIArchiveName)
+	if report.Target != factory.OCIArchiveName {
+		t.Errorf("report.Target = %q, want %q", report.Target, factory.OCIArchiveName)
 	}
 	if report.Pack != f.output {
 		t.Errorf("report.Pack = %q, want %q", report.Pack, f.output)
@@ -873,12 +873,12 @@ func TestBuildOCIArchiveWithoutSmolvmOnPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading sibling metadata: %v", err)
 	}
-	var meta target.OCIArchiveMeta
+	var meta factory.OCIArchiveMeta
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		t.Fatalf("unmarshaling sibling metadata: %v", err)
 	}
-	wantMeta := target.OCIArchiveMeta{
-		Target:     target.OCIArchiveName,
+	wantMeta := factory.OCIArchiveMeta{
+		Target:     factory.OCIArchiveName,
 		ImageTag:   lastStep.Tag,
 		Env:        []string{"PATH=/usr/local/go/bin:/usr/bin", "SORTIE_STACK_LAYERS=base+go"},
 		WorkingDir: "/workspace",
@@ -899,8 +899,8 @@ func TestBuildUnknownTargetFailsClosed(t *testing.T) {
 		LayersDir: f.libDir,
 		Target:    "bogus",
 	})
-	if !errors.Is(err, target.ErrUnknownTarget) {
-		t.Fatalf("err = %v, want target.ErrUnknownTarget", err)
+	if !errors.Is(err, factory.ErrUnknownTarget) {
+		t.Fatalf("err = %v, want factory.ErrUnknownTarget", err)
 	}
 	if len(f.tools.calls) != 0 {
 		t.Fatalf("unknown target should fail before running tools; ran %v", f.tools.argvs())
@@ -913,7 +913,7 @@ func TestNewRegistersDefaultTargetsAndRespectsBuilderCopyOverrides(t *testing.T)
 	if b.Targets == nil {
 		t.Fatal("New().Targets is nil")
 	}
-	if got, want := b.Targets.Names(), []string{target.OCIArchiveName, TargetSmolvm}; !reflect.DeepEqual(got, want) {
+	if got, want := b.Targets.Names(), []string{factory.OCIArchiveName, TargetSmolvm}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("default targets = %v, want %v", got, want)
 	}
 
@@ -942,17 +942,17 @@ func TestNewRegistersDefaultTargetsAndRespectsBuilderCopyOverrides(t *testing.T)
 
 type customStubTarget struct {
 	name string
-	got  target.PackageRequest
+	got  factory.PackageRequest
 }
 
 func (c *customStubTarget) Name() string                              { return c.name }
 func (c *customStubTarget) Detect(func(string) (string, error)) error { return nil }
-func (c *customStubTarget) Package(_ context.Context, req target.PackageRequest) (*target.PackageResult, error) {
+func (c *customStubTarget) Package(_ context.Context, req factory.PackageRequest) (*factory.PackageResult, error) {
 	c.got = req
 	if err := os.WriteFile(req.OutputPath, []byte("custom-artifact"), 0o600); err != nil {
 		return nil, err
 	}
-	return &target.PackageResult{
+	return &factory.PackageResult{
 		TargetName:   c.name,
 		ArtifactPath: req.OutputPath,
 		SHA256:       "deadbeef",

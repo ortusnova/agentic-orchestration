@@ -1,9 +1,9 @@
-// Package target defines the pluggable Sandbox Factory Target contract so
+// Package factory defines the pluggable Sandbox Factory Target contract so
 // smol-builder can package reproducible sandbox environments for multiple
 // runtime backends (smolvm microVM packs, generic OCI archives for gVisor /
 // k8s-sandbox, or future custom runtimes) without coupling the build pipeline
 // to a single sandbox implementation (PRODUCT.md Design Invariants #1, #2, #5).
-package target
+package factory
 
 import (
 	"context"
