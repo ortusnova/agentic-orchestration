@@ -14,7 +14,7 @@
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
           "file": "control-plane/internal/api/http/ao_routes_test.go",
           "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
-          "body_hash": "ce2fa8a777ff1d93fe6c6aebf508fba1dd7a7816f5c9de95d084dcecf6583caa"
+          "body_hash": "731bb5fc6f16c13d6ac080dad2dc50e7e0a1c9c0e64321d0745dff2a6d4b6865"
         },
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
@@ -24,7 +24,16 @@
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
-          "body_hash": "38eb206f255570a4abcaf2efd7cea568a4cdf1a923e68ffae967c112f2ab25a2"
+          "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
+        }
+      }
+    },
+    "invariant.tenant_data_isolation": {
+      "verifier_symbols": {
+        "control-plane::internal::api::store::store_test::TestCrossTenantIsolation": {
+          "file": "control-plane/internal/api/store/store_test.go",
+          "signature_hash": "b26ac0f263471e37dc21741566ab30f18318a669c8784d88e12224cc4bdabba3",
+          "body_hash": "f274543783de2fd00f267a03463b2a868d505d46974e67d3a7e3b038caef87a6"
         }
       }
     },
@@ -175,7 +184,7 @@
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
           "file": "control-plane/internal/api/http/ao_routes_test.go",
           "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
-          "body_hash": "ce2fa8a777ff1d93fe6c6aebf508fba1dd7a7816f5c9de95d084dcecf6583caa"
+          "body_hash": "731bb5fc6f16c13d6ac080dad2dc50e7e0a1c9c0e64321d0745dff2a6d4b6865"
         }
       }
     },
@@ -190,12 +199,12 @@
         "control-plane::internal::api::http::stories_test::TestStories_ApproverMFARequiredAndCSRFEnforced": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "8545d3d0b497f88951cd43663a73ec193d8698bf61bd498e189ffb750d8e48b8",
-          "body_hash": "75d0902ab538cc075391a8cfba6deeebe2efca668cfd0e7756f1f0332cd87b9b"
+          "body_hash": "8fcdf5aa78f732fee86e24aaa2f24074af5986f982e244674957c5b35de7b7f1"
         },
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
-          "body_hash": "38eb206f255570a4abcaf2efd7cea568a4cdf1a923e68ffae967c112f2ab25a2"
+          "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
         }
       }
     },
