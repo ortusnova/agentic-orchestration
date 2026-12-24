@@ -66,36 +66,43 @@ func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
 		})
 	}
 
-	// Neutral AO_* variables take precedence over legacy SORTIE_* fallbacks.
+	// Neutral AO_* variables take precedence over SESSION_* aliases and remaining
+	// cross-component legacy fallbacks.
 	precedence := SessionFromEnv(envOf(map[string]string{
-		EnvControlURL:            "https://ao-control.example",
-		EnvLegacyAPIURL:          "http://legacy.example",
-		EnvSessionID:             "ao-sess-1",
-		EnvLegacyIssueIdentifier: "LEGACY-1",
-		EnvSessionPurpose:        PurposeInteractive,
-		EnvLegacySessionPurpose:  PurposeWork,
-		EnvSessionToken:          "ao-token-1234",
-		EnvLegacySessionToken:    "legacy-token-1234",
+		EnvControlURL:          "https://ao-control.example",
+		EnvSessionAPIURLAlias:  "http://alias.example",
+		EnvSessionID:           "ao-sess-1",
+		EnvSessionIDAlias:      "alias-sess-1",
+		EnvSessionPurpose:      PurposeInteractive,
+		EnvSessionPurposeAlias: PurposeWork,
+		EnvSessionToken:        "ao-token-1234",
+		EnvSessionTokenAlias:   "alias-token-1234",
+		EnvRule:                "review",
+		EnvLegacyRule:          "legacy-rule",
+		EnvDispatchID:          "disp-ao",
+		EnvLegacyDispatchID:    "disp-legacy",
 	}))
 	if precedence.APIURL != "https://ao-control.example" || precedence.SessionID != "ao-sess-1" ||
-		precedence.Purpose != PurposeInteractive || precedence.Token != "ao-token-1234" {
-		t.Errorf("neutral AO_* vars should win over legacy fallbacks: %+v", precedence)
+		precedence.Purpose != PurposeInteractive || precedence.Token != "ao-token-1234" ||
+		precedence.Rule != "review" || precedence.DispatchID != "disp-ao" {
+		t.Errorf("neutral AO_* vars should win over aliases and fallbacks: %+v", precedence)
 	}
 
-	// Legacy SORTIE_* fallbacks continue working until Step C4/D1 retires them.
-	legacy := SessionFromEnv(envOf(map[string]string{
-		EnvLegacyAPIURL:          "http://127.0.0.1:7678",
-		EnvLegacyIssueIdentifier: "LIVE-1",
-		EnvLegacySessionPurpose:  PurposeWork,
-		EnvLegacySessionToken:    "_tok-legacy-1234",
-		EnvLegacyRule:            "implement",
-		EnvLegacyChainID:         "c-42",
-		EnvLegacyDispatchID:      "D1",
-		EnvLegacyAttempt:         "3",
+	// SESSION_* aliases and remaining cross-component legacy fallbacks
+	// (SORTIE_RULE, SORTIE_DISPATCH_ID) continue working until retired.
+	fallback := SessionFromEnv(envOf(map[string]string{
+		EnvSessionAPIURLAlias:  "http://127.0.0.1:7678",
+		EnvSessionIDAlias:      "LIVE-1",
+		EnvSessionPurposeAlias: PurposeWork,
+		EnvSessionTokenAlias:   "_tok-alias-1234",
+		EnvLegacyRule:          "implement",
+		EnvChainIDAlias:        "c-42",
+		EnvLegacyDispatchID:    "D1",
+		EnvAttemptAlias:        "3",
 	}))
-	if !legacy.Supervised() || legacy.SessionID != "LIVE-1" || legacy.Identifier != "LIVE-1" ||
-		legacy.Rule != "implement" || legacy.ChainID != "c-42" || legacy.DispatchID != "D1" || legacy.Attempt != "3" {
-		t.Errorf("legacy fallback failed: %+v", legacy)
+	if !fallback.Supervised() || fallback.SessionID != "LIVE-1" || fallback.Identifier != "LIVE-1" ||
+		fallback.Rule != "implement" || fallback.ChainID != "c-42" || fallback.DispatchID != "D1" || fallback.Attempt != "3" {
+		t.Errorf("alias/legacy fallback failed: %+v", fallback)
 	}
 }
 
@@ -107,10 +114,9 @@ func TestAgentEnv_StripsAllControlAndSessionTokens(t *testing.T) {
 		"AO_SESSION_TOKEN=secret-1",
 		"AO_CONTROL_TOKEN=secret-2",
 		"SESSION_TOKEN=secret-3",
-		"SORTIE_SESSION_TOKEN=secret-4",
 		"AO_SESSION_ID=sess-99",
 		"AO_SESSION_TOKEN_X=keep",
-		"SORTIE_SESSION_TOKEN_X=keep",
+		"SESSION_TOKEN_X=keep",
 		"EMPTY=",
 	}
 	got := AgentEnv(in)
@@ -118,7 +124,7 @@ func TestAgentEnv_StripsAllControlAndSessionTokens(t *testing.T) {
 		"PATH=/bin",
 		"AO_SESSION_ID=sess-99",
 		"AO_SESSION_TOKEN_X=keep",
-		"SORTIE_SESSION_TOKEN_X=keep",
+		"SESSION_TOKEN_X=keep",
 		"EMPTY=",
 	}
 	if !slices.Equal(got, want) {

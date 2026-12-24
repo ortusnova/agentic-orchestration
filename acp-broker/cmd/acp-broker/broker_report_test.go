@@ -77,13 +77,13 @@ func TestBroker_ReportsItsHTTPListenerWithNeutralAOEnv(t *testing.T) {
 	p.exitCode(t)
 }
 
-func TestBroker_ReportsItsHTTPListenerWithLegacyEnvFallback(t *testing.T) {
+func TestBroker_ReportsItsHTTPListenerWithSessionAliases(t *testing.T) {
 	api := newFakeControlPlaneAPI(t)
 	dir := shortTempDir(t)
 	token := writeFile(t, dir, "viewer-token", "viewer-token-for-test-1234\n")
 	p := startBrokerProcessFlags(t, dir, []string{"-http", "127.0.0.1:0", "-viewer-token-file", token}, 0, 0,
-		"SORTIE_ISSUE_IDENTIFIER=LIVE-1", "SORTIE_SESSION_PURPOSE=work",
-		"SORTIE_API_URL="+api.srv.URL, "SORTIE_SESSION_TOKEN=_session-token-1234")
+		"SESSION_ID=LIVE-1", "SESSION_PURPOSE=work",
+		"SESSION_API_URL="+api.srv.URL, "SESSION_TOKEN=_session-token-1234")
 
 	path, report, auth := api.waitReport(t)
 	if path != "/api/v1/sessions/LIVE-1/broker" {

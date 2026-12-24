@@ -61,7 +61,7 @@ type brokerFlags struct {
 func parseBrokerFlags(args []string) (brokerFlags, []string, error) {
 	var f brokerFlags
 	fs := flag.NewFlagSet("acp-broker", flag.ContinueOnError)
-	fs.StringVar(&f.key, "key", "", "registry key (default: AO_SESSION_ID / legacy SORTIE_ISSUE_IDENTIFIER, else the base name of the working directory)")
+	fs.StringVar(&f.key, "key", "", "registry key (default: AO_SESSION_ID, else the base name of the working directory)")
 	fs.StringVar(&f.registryDir, "registry-dir", "", "registry directory for records and sockets (default: $XDG_RUNTIME_DIR/acp-broker)")
 	fs.StringVar(&f.socket, "socket", "", "viewer socket path (default: KEY.PID.sock in the registry directory)")
 	fs.StringVar(&f.logPath, "log", "", "log file path (default: KEY.log in the registry directory)")

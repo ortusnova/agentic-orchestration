@@ -3,8 +3,11 @@ package sessionclient
 import "strings"
 
 // Neutral session environment variables passed to acp-broker by worker-daemon
-// and ao-control. Legacy SORTIE_* names remain accepted as fallbacks during
-// migration until Step C4/D1 retires them.
+// and ao-control.
+//
+// Two legacy SORTIE_* fallbacks (SORTIE_RULE and SORTIE_DISPATCH_ID) remain
+// accepted until coordinated cross-component renames retire them in
+// deploy/pack/agent-acp and worker-daemon/internal/daemon/sandbox_tunnel.go.
 const (
 	EnvControlURL     = "AO_CONTROL_URL"
 	EnvSessionID      = "AO_SESSION_ID"
@@ -18,23 +21,20 @@ const (
 	EnvDispatchID     = "AO_DISPATCH_ID"
 
 	// Neutral SESSION_* aliases accepted as secondary fallbacks.
-	EnvSessionAPIURLAlias    = "SESSION_API_URL"
-	EnvSessionIDAlias        = "SESSION_ID"
-	EnvWorkstreamIDAlias     = "SESSION_WORKSTREAM_ID"
-	EnvSessionPurposeAlias   = "SESSION_PURPOSE"
-	EnvSessionTokenAlias     = "SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
-	EnvRuleAlias             = "SESSION_RULE"
-	EnvChainIDAlias          = "SESSION_CHAIN_ID"
-	EnvAttemptAlias          = "SESSION_ATTEMPT"
-	EnvDispatchIDAlias       = "SESSION_DISPATCH_ID"
-	EnvLegacyAPIURL          = "SORTIE_API_URL"
-	EnvLegacyIssueIdentifier = "SORTIE_ISSUE_IDENTIFIER"
-	EnvLegacySessionPurpose  = "SORTIE_SESSION_PURPOSE"
-	EnvLegacySessionToken    = "SORTIE_SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
-	EnvLegacyRule            = "SORTIE_RULE"
-	EnvLegacyChainID         = "SORTIE_CHAIN_ID"
-	EnvLegacyAttempt         = "SORTIE_ATTEMPT"
-	EnvLegacyDispatchID      = "SORTIE_DISPATCH_ID"
+	EnvSessionAPIURLAlias  = "SESSION_API_URL"
+	EnvSessionIDAlias      = "SESSION_ID"
+	EnvWorkstreamIDAlias   = "SESSION_WORKSTREAM_ID"
+	EnvSessionPurposeAlias = "SESSION_PURPOSE"
+	EnvSessionTokenAlias   = "SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvRuleAlias           = "SESSION_RULE"
+	EnvChainIDAlias        = "SESSION_CHAIN_ID"
+	EnvAttemptAlias        = "SESSION_ATTEMPT"
+	EnvDispatchIDAlias     = "SESSION_DISPATCH_ID"
+
+	// Legacy fallbacks still produced or consumed externally; keep until
+	// deploy/pack/agent-acp and worker-daemon complete their rename.
+	EnvLegacyRule       = "SORTIE_RULE"
+	EnvLegacyDispatchID = "SORTIE_DISPATCH_ID"
 )
 
 // Values of EnvSessionPurpose.
@@ -60,20 +60,21 @@ type Session struct {
 }
 
 // SessionFromEnv reads the session environment through getenv, preferring
-// neutral AO_* variables, then SESSION_* aliases, then legacy SORTIE_* names.
+// neutral AO_* variables, then SESSION_* aliases, and finally the remaining
+// cross-component legacy fallbacks (SORTIE_RULE, SORTIE_DISPATCH_ID).
 func SessionFromEnv(getenv func(string) string) Session {
-	id := firstTrimmed(getenv, EnvSessionID, EnvSessionIDAlias, EnvLegacyIssueIdentifier)
-	token := firstTrimmed(getenv, EnvSessionToken, EnvControlToken, EnvSessionTokenAlias, EnvLegacySessionToken)
+	id := firstTrimmed(getenv, EnvSessionID, EnvSessionIDAlias)
+	token := firstTrimmed(getenv, EnvSessionToken, EnvControlToken, EnvSessionTokenAlias)
 	return Session{
-		APIURL:       firstTrimmed(getenv, EnvControlURL, EnvSessionAPIURLAlias, EnvLegacyAPIURL),
+		APIURL:       firstTrimmed(getenv, EnvControlURL, EnvSessionAPIURLAlias),
 		SessionID:    id,
 		Identifier:   id,
 		WorkstreamID: firstTrimmed(getenv, EnvWorkstreamID, EnvWorkstreamIDAlias),
-		Purpose:      firstTrimmed(getenv, EnvSessionPurpose, EnvSessionPurposeAlias, EnvLegacySessionPurpose),
+		Purpose:      firstTrimmed(getenv, EnvSessionPurpose, EnvSessionPurposeAlias),
 		Token:        token,
 		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias, EnvLegacyRule),
-		ChainID:      firstRaw(getenv, EnvChainID, EnvChainIDAlias, EnvLegacyChainID),
-		Attempt:      firstRaw(getenv, EnvAttempt, EnvAttemptAlias, EnvLegacyAttempt),
+		ChainID:      firstRaw(getenv, EnvChainID, EnvChainIDAlias),
+		Attempt:      firstRaw(getenv, EnvAttempt, EnvAttemptAlias),
 		DispatchID:   firstTrimmed(getenv, EnvDispatchID, EnvDispatchIDAlias, EnvLegacyDispatchID),
 	}
 }
@@ -124,7 +125,7 @@ func (s Session) Config() Config {
 // must never be inherited by child agent processes.
 func isStrippedTokenVar(name string) bool {
 	switch name {
-	case EnvSessionToken, EnvControlToken, EnvSessionTokenAlias, EnvLegacySessionToken:
+	case EnvSessionToken, EnvControlToken, EnvSessionTokenAlias:
 		return true
 	default:
 		return false
