@@ -25,7 +25,7 @@ var DefaultAllowedCallerWorkClasses = []string{
 
 // CallerIdentity is the control-plane-authenticated identity of a workstream
 // session invoking spawn_workstream. Its WorkstreamID, WorkClass, and
-// SpawnDepth come from Sortie token introspection, never from untrusted guest
+// SpawnDepth come from control-plane token introspection, never from untrusted guest
 // arguments.
 type CallerIdentity struct {
 	Worker       string

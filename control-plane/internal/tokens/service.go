@@ -58,7 +58,7 @@ type cachedForgeTokens struct {
 	expiresAt time.Time
 }
 
-// Service owns Sortie-free attempt-token minting, revocation, introspection,
+// Service owns control-plane attempt-token minting, revocation, introspection,
 // and HA-safe on-demand GitHub App forge token hydration.
 type Service struct {
 	controlDigests     [][sha256.Size]byte

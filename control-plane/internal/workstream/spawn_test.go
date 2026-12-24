@@ -126,7 +126,7 @@ func newTestMCPServer(t *testing.T, grants map[string]TokenGrant, spawnerCfg Spa
 			mu.RLock()
 			defer mu.RUnlock()
 			if token == "trigger-introspect-err" {
-				return nil, errors.New("sortie down")
+				return nil, errors.New("control-plane introspection down")
 			}
 			g, ok := grants[token]
 			if !ok {
