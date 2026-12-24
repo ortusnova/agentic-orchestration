@@ -130,7 +130,7 @@ func probeCatalogFlowsProjectsAndMetering(ctx context.Context, r *Runner, _ Flow
 	if HasDistinctActors(operator, approver) {
 		st, _, _, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/catalog/workclasses", operator, nil, map[string]any{
 			"id":          wcID,
-			"name":        "Forbidden WC",
+			"name":        "forbidden-wc",
 			"config_json": "{}",
 		})
 		if err != nil {
@@ -143,7 +143,7 @@ func probeCatalogFlowsProjectsAndMetering(ctx context.Context, r *Runner, _ Flow
 
 	st, _, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/catalog/workclasses", approver, nil, map[string]any{
 		"id":          wcID,
-		"name":        "E2E Custom WorkClass",
+		"name":        "e2e-custom-workclass",
 		"description": "Created by E2E probe",
 		"config_json": `{"budget_usd":5}`,
 	})
