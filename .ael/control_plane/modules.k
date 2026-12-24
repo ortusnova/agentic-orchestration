@@ -33,7 +33,8 @@ ext.Module("api_domain") {
     runtime = "in_process_go_package"
     preserves = [ref.invariant("rbac_approvals_authoritative")]
     forbids = [
-        ael.Forbid(ref.component("api_store")) { reason = "Domain core never imports SQL persistence or migration internals." }
+        ael.Forbid(ref.component("api_store_tenant")) { reason = "Domain core never imports SQL persistence or migration internals." }
+        ael.Forbid(ref.component("api_store_system")) { reason = "Domain core never imports SQL persistence or migration internals." }
         ael.Forbid(ref.component("cp_egress")) { reason = "Domain core never imports egress proxy internals." }
         ael.Forbid(ref.component("acp_gateway")) { reason = "Domain core never imports ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "Domain core never imports read-only MCP handlers." }
@@ -45,23 +46,47 @@ ext.Module("api_domain") {
     ]
 }
 
-ext.Module("api_store") {
+ext.Module("api_store_tenant") {
     parent = ref.component("ao_control")
     visibility = "internal"
-    title = "Control-Plane CNPG Postgres & SQLite Store + PlanSync Importer"
-    statement = "Versioned embedded SQL migrations (001 execution state, 002 interactive sessions, 003 work ledger, append-only RBAC approval_audit, durable HITL approvals), dual-dialect pgx/v5 + pure-Go SQLite persistence, and internal pkg/openspec PlanSyncer."
+    title = "Tenant-Scoped Unit-of-Work Repositories & Migrations"
+    statement = "Per-entity repositories (WorkRepo, ApprovalRepo, ExecutionRepo, ForgeRepo, SessionRepo, ConnectionRepo) executing strictly within Store.Read / Store.WithTx under a verified non-empty domain.TenantID, composite (tenant_id, id) keys, and PostgreSQL FORCE ROW LEVEL SECURITY."
     runtime = "in_process_go_package"
-    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    preserves = [
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("tenant_data_isolation"),
+    ]
     uses = [
-        ael.Use(ref.component("api_domain")) { purpose = "Persist and validate canonical control-plane domain records and fail-closed RBAC approval transitions." }
+        ael.Use(ref.component("api_domain")) { purpose = "Persist and validate canonical tenant-scoped domain records and fail-closed RBAC approval transitions." }
         ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs via PlanSyncer." }
-        ael.Use(ref.component("cnpg")) { purpose = "Store authoritative execution state, interactive sessions, workstreams, stories, durable HITL approvals, and append-only approval_audit rows." }
+        ael.Use(ref.component("cnpg")) { purpose = "Store authoritative tenant-isolated execution state, interactive sessions, workstreams, stories, durable HITL approvals, and append-only approval_audit rows." }
     ]
     forbids = [
-        ael.Forbid(ref.component("cp_egress")) { reason = "Persistence store stays decoupled from egress proxy internals." }
-        ael.Forbid(ref.component("acp_gateway")) { reason = "Persistence store stays decoupled from ACP gateway internals." }
-        ael.Forbid(ref.component("romcp")) { reason = "Persistence store never imports read-only observability MCP handlers." }
-        ael.Forbid(ref.component("channel_adapters")) { reason = "Persistence store never imports external chat adapters." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Tenant persistence store stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Tenant persistence store stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Tenant persistence store never imports read-only observability MCP handlers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Tenant persistence store never imports external chat adapters." }
+    ]
+}
+
+ext.Module("api_store_system") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "System Registry Store, Root Store UoW & Embedded Migrations"
+    statement = "Root Store lifecycle (Open, System, Read, WithTx, Ping, TryAdvisoryLock), embedded versioned SQL migrations (001-005), and SystemRepos for global tenants, tenant_memberships, and tenant-bound control_tokens."
+    runtime = "in_process_go_package"
+    preserves = [ref.invariant("tenant_data_isolation")]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Validate canonical Tenant, TenantMembership, and TenantID values." }
+        ael.Use(ref.component("api_store_tenant")) { purpose = "Construct tenant-scoped Repos inside Store.Read and Store.WithTx." }
+        ael.Use(ref.component("openspec")) { purpose = "Transitional Stage 1 ownership of legacy store/plansync.go until Stage 2 migrates PlanSyncer into api_store_tenant." }
+        ael.Use(ref.component("cnpg")) { purpose = "Open CNPG PostgreSQL or pure-Go SQLite connections, apply migrations, and manage transactions." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("cp_egress")) { reason = "System persistence store stays decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "System persistence store stays decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "System persistence store never imports read-only observability MCP handlers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "System persistence store never imports external chat adapters." }
     ]
 }
 
@@ -72,10 +97,14 @@ ext.Module("api_http") {
     statement = "HTTP transport layer enforcing Authentik forward-auth, OIDC PKCE/JWKS/Device-Flow, local scrypt + HMAC sessions, Bearer operator tokens, CSRF/Origin checks, fail-closed operator/planner/approver RBAC middleware, and /api/{me,auth/mode,about,login,logout,auth/login,auth/callback} routes."
     runtime = "in_process_go_package"
     implements = [ref.interface("control_api")]
-    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    preserves = [
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("tenant_data_isolation"),
+    ]
     uses = [
-        ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
-        ael.Use(ref.component("api_store")) { purpose = "Persist and query stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations." }
+        ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
+        ael.Use(ref.component("api_store_tenant")) { purpose = "Persist and query tenant-scoped stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations via Store.Read/WithTx." }
+        ael.Use(ref.component("api_store_system")) { purpose = "Resolve verified tenant_memberships and tenants via Store.System." }
         ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
         ael.Use(ref.component("files_policy")) { purpose = "Validate session workspace bindings and mint/verify HMAC-SHA256 files:// WebDAV capability grants." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config, derive capability-only interactive session placement, and evaluate canonical WorkClass admission, scope, protected_paths, and budget ceilings fail-closed before dispatch." }
@@ -89,7 +118,7 @@ ext.Module("api_http") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "HTTP API layer stays decoupled from ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "HTTP API layer stays decoupled from read-only observability MCP handlers." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "HTTP API layer never imports optional external chat adapters." }
-        ael.Forbid(ref.component("cnpg")) { reason = "SQL drivers and database connections belong strictly in api_store, never api_http." }
+        ael.Forbid(ref.component("cnpg")) { reason = "SQL drivers and database connections belong strictly in api_store_system and api_store_tenant, never api_http." }
     ]
 }
 
@@ -102,8 +131,10 @@ ext.Module("attempt_tokens") {
     implements = [ref.interface("control_api")]
     uses = [
         ael.Use(ref.component("forge_and_specs")) { purpose = "Mint repository-scoped GitHub App installation access tokens." }
+        ael.Use(ref.component("api_store_system")) { purpose = "Persist, introspect, and tenant-scoped revoke control_tokens via SystemRepos." }
     ]
     forbids = [
+        ael.Forbid(ref.component("cnpg")) { reason = "Token service delegates SQL persistence to api_store_system, never importing SQL drivers directly." }
         ael.Forbid(ref.component("cp_egress")) { reason = "Token service stays decoupled from egress proxy internals." }
         ael.Forbid(ref.component("acp_gateway")) { reason = "Token service stays decoupled from ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "Token service never imports read-only observability MCPs." }
@@ -347,12 +378,13 @@ ext.Module("ao_control_cli") {
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Compose canonical domain types and RBAC role definitions across control-plane handlers and adapters." }
-        ael.Use(ref.component("api_store")) { purpose = "Open CNPG Postgres or SQLite store, run embedded migrations, and run PlanSyncer in control/all roles." }
+        ael.Use(ref.component("api_store_system")) { purpose = "Open CNPG Postgres or SQLite store, run embedded migrations, and expose System/Read/WithTx/Ping/TryAdvisoryLock in control/all roles." }
+        ael.Use(ref.component("api_store_tenant")) { purpose = "Run tenant-scoped PlanSyncer and repositories in control/all roles." }
         ael.Use(ref.component("api_http")) { purpose = "Mount auth, work ledger, forge sync, projects graph, remote tasks, ao, egress, MCP, interactive sessions, provider auth, and ACP WebSocket routes." }
         ael.Use(ref.component("cp_egress")) { purpose = "Run pure egress gate and credential helper fast-path in egress/all roles." }
         ael.Use(ref.component("acp_gateway")) { purpose = "Run ACP provider gateway in acp/all roles." }
         ael.Use(ref.component("romcp")) { purpose = "Mount read-only observability, cluster, and factory-state MCP servers in control/all roles." }
-        ael.Use(ref.component("workstream_dispatch")) { purpose = "Mount /v1/events/intake and /mcp/workstream wired to durable api_store HITL approvals in control/all roles." }
+        ael.Use(ref.component("workstream_dispatch")) { purpose = "Mount /v1/events/intake and /mcp/workstream wired to durable tenant-scoped HITL approvals in control/all roles." }
         ael.Use(ref.component("attempt_tokens")) { purpose = "Mount /api/v1/tokens/* attempt token service and wire in-process egress introspection in all role." }
         ael.Use(ref.component("bundle_store")) { purpose = "Mount /api/v1/bundles/* and /api/v1/checkpoints/* storage handlers in control/all roles." }
         ael.Use(ref.component("ci_rehearsal")) { purpose = "Mount /api/v1/ci/rehearse trigger and optional outbound PR poller in control/all roles." }
@@ -362,7 +394,7 @@ ext.Module("ao_control_cli") {
         ael.Use(ref.component("billing")) { purpose = "Share canonical billing types across egress and ACP in-process adapters." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Load canonical workclasses.json overlay fail-closed across control and egress roles." }
         ael.Use(ref.component("openspec")) { purpose = "Support declarative spec-store validation and PlanSync import." }
-        ael.Use(ref.component("cnpg")) { purpose = "Connect control/all roles to CNPG PostgreSQL via api_store." }
+        ael.Use(ref.component("cnpg")) { purpose = "Connect control/all roles to CNPG PostgreSQL via api_store_system and api_store_tenant." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Connect control/all roles to Hatchet workflow dispatch and interactive leases." }
         ael.Use(ref.component("nono")) { via = [ref.interface("nono_proxy")], purpose = "Chain egress/all roles strictly through unmodified upstream nono." }
         ael.Use(ref.component("openobserve")) { purpose = "Configure OTLP telemetry export and read-only OpenObserve MCP endpoints." }
@@ -385,11 +417,18 @@ impl.Bind(ref.component("api_domain")) {
     owns = [impl.glob("control-plane/internal/api/domain/*.go")]
 }
 
-impl.Bind(ref.component("api_store")) {
+impl.Bind(ref.component("api_store_tenant")) {
     owns = [
-        impl.glob("control-plane/internal/api/store/*.go"),
+        impl.glob("control-plane/internal/api/store/tenant/*.go"),
         impl.glob("control-plane/internal/api/store/migrations/postgres/*.sql"),
         impl.glob("control-plane/internal/api/store/migrations/sqlite/*.sql"),
+    ]
+}
+
+impl.Bind(ref.component("api_store_system")) {
+    owns = [
+        impl.glob("control-plane/internal/api/store/*.go"),
+        impl.glob("control-plane/internal/api/store/system/*.go"),
     ]
 }
 
@@ -475,7 +514,8 @@ impl.Bind(ref.component("ao_control_cli")) {
 # Security Pack Trust Boundaries & Primary R3/R4 Control-Plane Operations
 # ============================================================================
 
-security.Label(ref.component("api_store")) { privilege = "privileged" }
+security.Label(ref.component("api_store_tenant")) { privilege = "privileged" }
+security.Label(ref.component("api_store_system")) { privilege = "privileged" }
 security.Label(ref.component("attempt_tokens")) { privilege = "privileged" }
 security.Label(ref.component("cp_egress")) { privilege = "privileged" }
 security.Label(ref.component("api_http")) { privilege = "internal" }
@@ -484,11 +524,21 @@ security.Label(ref.component("files_policy")) { privilege = "internal" }
 security.Label(ref.component("story_dispatcher")) { privilege = "internal" }
 security.Label(ref.component("acp_gateway")) { privilege = "internal" }
 
-ael.Operation(ref.component("api_store"), "persist_approval_decision") {
-    title = "Persist RBAC Approval & Audit Record"
-    statement = "Atomically updates story/HITL approval state and appends an immutable RBAC approval_audit record in CNPG PostgreSQL."
-    writes = [ref.component("ao_control").state("work_and_approval_ledger")]
-    preserves = [ref.invariant("rbac_approvals_authoritative")]
+ael.Operation(ref.component("api_store_tenant"), "persist_approval_decision") {
+    title = "Persist Tenant-Scoped RBAC Approval & Audit Record"
+    statement = "Atomically updates tenant-scoped story/HITL approval state and appends an immutable RBAC approval_audit record inside Store.WithTx."
+    writes = [ref.component("api_store_tenant").state("tenant_ledger")]
+    preserves = [
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("tenant_data_isolation"),
+    ]
+}
+
+ael.Operation(ref.component("api_store_tenant"), "with_tx") {
+    title = "Execute Tenant-Scoped Unit-of-Work Transaction"
+    statement = "Validates non-empty domain.TenantID, binds transaction-local app.tenant_id for Postgres FORCE ROW LEVEL SECURITY, and executes per-entity repositories on a shared DBTX."
+    writes = [ref.component("api_store_tenant").state("tenant_ledger")]
+    preserves = [ref.invariant("tenant_data_isolation")]
 }
 
 ael.Operation(ref.component("attempt_tokens"), "mint_attempt_token") {
@@ -521,10 +571,22 @@ impl.Bind(ref.component("api_http").operation("authenticate_request")) {
     verified_by = [impl.symbol("TestAuthentikForwardAuthAndUntrustedPeerSpoofing")]
 }
 
+ael.Operation(ref.component("api_http"), "resolve_tenant_context") {
+    title = "Resolve Verified Tenant Context"
+    statement = "Populates Principal.TenantID exclusively from verified OIDC/Authentik claims, tenant_memberships, or introspected tokens, failing closed on empty TenantID in multi-tenant mode."
+    interface = ref.interface("control_api")
+    calls = [ref.component("api_store_tenant").operation("with_tx")]
+    preserves = [ref.invariant("tenant_data_isolation")]
+}
+
+security.Label(ref.component("api_http").operation("resolve_tenant_context")) {
+    sanitizes = [ref.invariant("tenant_data_isolation")]
+}
+
 ael.Operation(ref.component("api_http"), "handle_story_decision") {
     title = "Handle RBAC Story Approval Decision"
     statement = "Validates approver RBAC, MFA, and CSRF on story approval requests and persists the append-only audit decision."
-    calls = [ref.component("api_store").operation("persist_approval_decision")]
+    calls = [ref.component("api_store_tenant").operation("persist_approval_decision")]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }
 
@@ -539,7 +601,7 @@ impl.Bind(ref.component("api_http").operation("handle_story_decision")) {
 ael.Operation(ref.component("api_http"), "handle_gate_decision") {
     title = "Handle RBAC HITL Gate Approval Decision"
     statement = "Validates approver RBAC on HITL gate decisions, persists dual audit rows, and settles the durable gate."
-    calls = [ref.component("api_store").operation("persist_approval_decision")]
+    calls = [ref.component("api_store_tenant").operation("persist_approval_decision")]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }
 
@@ -646,7 +708,7 @@ ael.Operation(ref.component("api_http"), "handle_boundary_proposal_review") {
     statement = "Surfaces generic Stage 1 boundary proposals and waiting Stage 2 stories over authenticated control_api routes while enforcing RBAC approval custody and preserving forge CODEOWNERS merge protection."
     calls = [
         ref.component("api_domain").operation("validate_boundary_proposal"),
-        ref.component("api_store").operation("persist_approval_decision"),
+        ref.component("api_store_tenant").operation("persist_approval_decision"),
     ]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }

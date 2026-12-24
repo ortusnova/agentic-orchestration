@@ -113,6 +113,7 @@ ext.Deployable("ao_control") {
     preserves = [
         ref.invariant("rbac_approvals_authoritative"),
         ref.invariant("worker_capability_admission"),
+        ref.invariant("tenant_data_isolation"),
     ]
     implements = [
         ref.interface("control_api"),
@@ -317,7 +318,7 @@ ael.Invariant("rbac_approvals_authoritative") {
     scope = [
         ref.component("ao_control"),
         ref.component("api_http"),
-        ref.component("api_store"),
+        ref.component("api_store_tenant"),
         ref.component("story_dispatcher"),
     ]
 }
@@ -329,6 +330,18 @@ ael.Invariant("cirehearsal_execution_logs_captured") {
     scope = [
         ref.component("ci_rehearsal"),
         ref.component("worker_deliverables"),
+    ]
+}
+
+ael.Invariant("tenant_data_isolation") {
+    title = "Multi-Tenant Data Isolation"
+    statement = "Tenant-owned ledger rows are strictly isolated per verified TenantID across Go repository boundaries, composite (tenant_id, id) keys, and PostgreSQL FORCE ROW LEVEL SECURITY."
+    category = "security"
+    scope = [
+        ref.component("ao_control"),
+        ref.component("api_http"),
+        ref.component("api_store_tenant"),
+        ref.component("api_store_system"),
     ]
 }
 
@@ -345,14 +358,27 @@ ael.State(ref.component("openspec"), "plan_spec") {
     concurrency = "mvcc"
 }
 
-ael.State(ref.component("ao_control"), "work_and_approval_ledger") {
-    title = "Workstreams, Stories & RBAC Approval Audit Ledger"
-    statement = "CNPG PostgreSQL authoritative runtime ledger of epics, stories, workstreams, deliveries, and append-only RBAC-authorized human approval decisions (with principal, role, and MFA claims)."
+ael.State(ref.component("api_store_tenant"), "tenant_ledger") {
+    title = "Tenant-Scoped Workstreams, Stories, Sessions & RBAC Approval Audit Ledger"
+    statement = "CNPG PostgreSQL and SQLite authoritative tenant-isolated runtime ledger of epics, stories, workstreams, deliveries, interactive sessions, and append-only RBAC-authorized human approval decisions enforced by composite (tenant_id, id) keys and Postgres FORCE ROW LEVEL SECURITY."
     form = "store"
     persistence = "replicated"
-    access = "shared_read"
+    access = "owner_only"
     concurrency = "mvcc"
-    preserves = [ref.invariant("rbac_approvals_authoritative")]
+    preserves = [
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("tenant_data_isolation"),
+    ]
+}
+
+ael.State(ref.component("api_store_system"), "system_registry") {
+    title = "Global Tenants, Memberships & Control Tokens Registry"
+    statement = "Authoritative system-level registry of tenants, tenant_memberships, schema_migrations, and tenant-bound control_tokens."
+    form = "store"
+    persistence = "replicated"
+    access = "owner_only"
+    concurrency = "mvcc"
+    preserves = [ref.invariant("tenant_data_isolation")]
 }
 
 ael.State(ref.component("acp_broker"), "transcript_journal") {
@@ -386,6 +412,22 @@ ael.Flow("sandbox_egress_and_acp") {
         ael.Step(ref.component("acp_gateway")) { action = "Route ACP turns over reverse sandbox tunnel with provider failover and circuit breaker." }
         ael.Step(ref.component("cp_egress").operation("enforce_connect_gate")) { action = "Authenticate attempt token, enforce egress allowlist, meter LLM tokens/quotas, and emit OTLP telemetry." }
         ael.Step(ref.component("nono").operation("inject_credentials")) { action = "Inject real forge/provider credentials at the final hop outside the sandbox." }
+    ]
+}
+
+ael.Flow("tenant_approval_commit") {
+    title = "Tenant-Scoped Unit-of-Work Approval Commit"
+    statement = "Authenticates the caller, resolves a verified Principal.TenantID fail-closed, enters Store.WithTx with Postgres app.tenant_id RLS binding, and atomically commits story/gate state plus append-only RBAC audit rows."
+    mode = "pipeline"
+    trigger = "Authenticated POST /api/stories/:id/decision or POST /api/ao/gates/:id/decision"
+    steps = [
+        ael.Step(ref.component("api_http").operation("resolve_tenant_context")) { action = "Verify IdP/OIDC claims or introspected control_tokens and fail closed if Principal.TenantID is empty." }
+        ael.Step(ref.component("api_store_tenant").operation("with_tx")) { action = "Open a DBTX transaction, bind transaction-local app.tenant_id for Postgres FORCE ROW LEVEL SECURITY, and construct tenant-scoped Repos." }
+        ael.Step(ref.component("api_store_tenant").operation("persist_approval_decision")) { action = "Atomically update tenant-scoped story/HITL state via WorkRepo/ApprovalRepo and append immutable approval_audit rows." }
+    ]
+    preserves = [
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("tenant_data_isolation"),
     ]
 }
 
@@ -470,6 +512,24 @@ ael.Decision("optional_edge_uis_and_context") {
     rejected_alternatives = {
         mandatory_chat_intake = "Requiring Slack/Discord intake in core adds unneeded complexity when no chat users exist yet."
         heavyweight_onyx_vespa = "Onyx/Vespa requires 8-16 GiB RAM JVM/C++ + Redis + Celery and gates ACLs behind Enterprise."
+    }
+}
+
+ael.Decision("multi_tenant_uow_store") {
+    title = "Shared-Schema Multi-Tenant Isolation with Unit-of-Work Store & Per-Entity Repositories"
+    statement = "Isolate company data in a single PostgreSQL/SQLite schema via mandatory tenant_id columns, composite (tenant_id, id) keys, PostgreSQL FORCE ROW LEVEL SECURITY, and a Unit-of-Work Store (Store.System / Store.Read / Store.WithTx) handing per-entity repositories a shared DBTX with unexported TenantID."
+    rationale = "Eliminates scattered in-method BeginTx calls, makes cross-repository atomic commits the default, keeps SQLite test parity, and enforces defense-in-depth across Go's type system, SQL predicates, composite FKs, and Postgres RLS."
+    governs = [
+        ref.component("api_domain"),
+        ref.component("api_store_system"),
+        ref.component("api_store_tenant"),
+        ref.component("api_http"),
+        ref.component("attempt_tokens"),
+    ]
+    rejected_alternatives = {
+        db_per_tenant = "Physical DB-per-tenant sharding breaks SQLite test parity and complicates CNPG migrations, connection pooling, and Hatchet dispatch."
+        scattered_begin_tx_on_store = "Exposing un-scoped entity methods directly on Store with internal s.db.BeginTx prevents atomic multi-repo writes and allows handlers to forget tenant scoping."
+        ancestor_state_bypass = "Attaching ledger State to ao_control and bypassing arch/state-access for descendants weakens encapsulation; owning tenant_ledger on api_store_tenant and system_registry on api_store_system preserves strict owner_only state boundaries."
     }
 }
 
@@ -602,6 +662,14 @@ impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
     ]
 }
 
+impl.Bind(ref.invariant("tenant_data_isolation")) {
+    unverified = [
+        impl.Gap {
+            reason = "Stage 1 spec/architecture PR; Stage 2 adds TestCrossTenantIsolation covering SQLite and PostgreSQL FORCE ROW LEVEL SECURITY."
+        }
+    ]
+}
+
 # ============================================================================
 # Security Pack Trust Boundaries & Primary WorkClass/Nono Operations
 # ============================================================================
@@ -616,7 +684,8 @@ security.Label(ref.component("workclass_policy")) { privilege = "internal" }
 security.Label(ref.interface("control_api")) { integrity = "untrusted" }
 security.Label(ref.interface("egress_proxy")) { integrity = "untrusted" }
 security.Label(ref.interface("nono_proxy")) { confidentiality = "secret" }
-security.Label(ref.component("ao_control").state("work_and_approval_ledger")) { integrity = "trusted" }
+security.Label(ref.component("api_store_tenant").state("tenant_ledger")) { integrity = "trusted" }
+security.Label(ref.component("api_store_system").state("system_registry")) { integrity = "trusted" }
 
 ael.Operation(ref.component("nono"), "inject_credentials") {
     title = "Inject Final-Hop Forge & Provider Credentials"
