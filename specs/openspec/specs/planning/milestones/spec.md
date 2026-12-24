@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lets a spec store say which outcomes its plan works toward, as milestones that collect changes and stories, and lets planlib report each milestone's progress and critical path, counting work done by hand and by people as well as by agents.
+Lets a spec store say which outcomes its plan works toward, as milestones that collect changes and stories, and lets `pkg/openspec` (`openspec-plan`) report each milestone's progress and critical path, counting work done by hand and by people as well as by agents.
 
 ## Requirements
 
@@ -34,7 +34,7 @@ Unknown fields SHALL be rejected.
 - **THEN** validation fails with an error naming the milestone and `owner`
 
 ### Requirement: Milestones are validated with the plan
-planlib SHALL validate `milestones.yaml` with the plan. It SHALL report, each naming the milestone: an included change that `plan.yaml` does not list, an included or gate story that no breakdown holds, a `depends_on` id that no milestone has, a dependency cycle among milestones, and more than one milestone with `goal: true`. A store without the file SHALL validate as before.
+`pkg/openspec` SHALL validate `milestones.yaml` with the plan. It SHALL report, each naming the milestone: an included change that `plan.yaml` does not list, an included or gate story that no breakdown holds, a `depends_on` id that no milestone has, a dependency cycle among milestones, and more than one milestone with `goal: true`. A store without the file SHALL validate as before.
 
 #### Scenario: A cycle
 - **WHEN** `m1` depends on `m2` and `m2` depends on `m1`
@@ -56,14 +56,14 @@ The goal SHALL be the milestone with `goal: true`. Without one, it SHALL be the 
 - **THEN** `m3` is the goal
 
 ### Requirement: Task kinds
-planlib SHALL read each change's `tasks.md` checklist items. An item whose line ends with `[metal]` SHALL be a metal task, one ending with `[operator]` an operator task, and any other an agent task. A ticked box SHALL count as done. Metal and operator tasks together SHALL be person tasks.
+`pkg/openspec` SHALL read each change's `tasks.md` checklist items. An item whose line ends with `[metal]` SHALL be a metal task, one ending with `[operator]` an operator task, and any other an agent task. A ticked box SHALL count as done. Metal and operator tasks together SHALL be person tasks.
 
 #### Scenario: Three kinds
 - **WHEN** `tasks.md` holds `- [x] 1.1 Add rules.`, `- [ ] 1.2 Apply rules on metal. [metal]` and `- [ ] 1.3 Enroll the key. [operator]`
-- **THEN** planlib reports one agent task (done), one metal task and one operator task (both open)
+- **THEN** `pkg/openspec` reports one agent task (done), one metal task and one operator task (both open)
 
 ### Requirement: Milestone progress
-For each milestone, planlib SHALL report, separately and never summed: its stories done and total, its agent tasks done and total, and its person tasks done and total. A story SHALL count as done when its tracker issue is in the tracker's done state. The tasks counted SHALL be those of each included change whose kind its `tasks` setting selects. A milestone SHALL be done when it is declared `done: true`, when its gate story is done, or, without a gate, when every story and task it counts is done. A milestone declared done SHALL still report the counts its sources record.
+For each milestone, `pkg/openspec` SHALL report, separately and never summed: its stories done and total, its agent tasks done and total, and its person tasks done and total. A story SHALL count as done when its ledger record is in the done state. The tasks counted SHALL be those of each included change whose kind its `tasks` setting selects. A milestone SHALL be done when it is declared `done: true`, when its gate story is done, or, without a gate, when every story and task it counts is done. A milestone declared done SHALL still report the counts its sources record.
 
 #### Scenario: A change finished by hand
 - **WHEN** milestone `m0` includes change `move-plan`, whose five stories were never synced, and whose `tasks.md` items are all ticked

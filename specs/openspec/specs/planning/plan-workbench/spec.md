@@ -1,12 +1,12 @@
 # planning/plan-workbench Specification
 
 ## Purpose
-Defines the standalone web app where a person shapes the plan with a planning agent, watches the graph change, syncs it to the tracker, and then follows its execution. It shows draft, synced, and in-flight work as one graph.
+Defines the web workbench UI (embedded in `ao-control`) where a person shapes the plan with a planning agent, watches the graph change, syncs it to the control-plane ledger, and follows its execution. It shows draft, synced, and in-flight work as one graph.
 
 ## Requirements
 
 ### Requirement: Two-pane layout
-The workbench SHALL show a graph pane and a chat pane side by side. On viewports at least 1200px wide, the graph pane SHALL take 60% of the width and the chat pane 40%. On narrower viewports, the panes SHALL stack, with the graph first. The chat pane SHALL hold the planning session, or a worker's session that a person watches (`planning/worker-sessions`), and SHALL say which it holds. The workbench SHALL be a standalone application. It SHALL NOT be embedded in Sortie or in the tracker.
+The workbench SHALL show a graph pane and a chat pane side by side. On viewports at least 1200px wide, the graph pane SHALL take 60% of the width and the chat pane 40%. On narrower viewports, the panes SHALL stack, with the graph first. The chat pane SHALL hold the planning session, or an active interactive worker session that a person watches, and SHALL say which it holds. The workbench UI SHALL be a thin client communicating strictly over the `ao-control` API.
 
 #### Scenario: Desktop layout
 - **WHEN** the workbench opens at 1440px wide
@@ -32,14 +32,14 @@ The project level SHALL show only epics and the dependencies between epics. Open
 - **AND** a story that depends on `accounts-api/accounts-close` shows that dependency as a reference to it
 
 ### Requirement: Node encoding
-Every node SHALL show its plan key or tracker identifier, its title, and its state. The border colour SHALL encode done, in progress, or not started. A node without a spec SHALL be visibly distinct from a node with one, by fill and not only by colour. An epic node SHALL show its stories' progress as done out of total. A node with Sortie runtime state SHALL show it as a badge: running, retrying, or budget held. A story SHALL also show its plan status: draft, held, ready, released, frozen, or needs re-review.
+Every node SHALL show its plan key or workstream identifier, its title, and its state. The border colour SHALL encode done, in progress, or not started. A node without a spec SHALL be visibly distinct from a node with one, by fill and not only by colour. An epic node SHALL show its stories' progress as done out of total. A node with active orchestrator runtime state SHALL show it as a badge: running, retrying, or budget held. A story SHALL also show its plan status: draft, held, ready, released, frozen, or needs re-review.
 
 #### Scenario: An unplanned story
 - **WHEN** a story has no spec coverage
 - **THEN** its node has the unplanned fill and a "no spec" marker
 
 #### Scenario: A running agent
-- **WHEN** Sortie reports a running worker on a story
+- **WHEN** `ao-control` reports a running worker attempt on a story
 - **THEN** that story's node shows a running badge
 - **AND** its epic shows that an agent is running in it
 
@@ -47,13 +47,13 @@ Every node SHALL show its plan key or tracker identifier, its title, and its sta
 - **WHEN** a story is approved but a blocker is not
 - **THEN** its node reads "held"
 
-### Requirement: One graph from three sources
-The workbench backend SHALL build the graph from three sources, matching nodes by plan key:
-- the validated plan graph, from running the plan validator on the store;
-- Sortie's `/api/v1/plan/graph`;
-- Sortie's runtime state.
+### Requirement: One graph from validated store and ledger state
+`ao-control` SHALL build the graph by matching nodes on plan key across:
+- the validated plan graph, from running `pkg/openspec` on the spec store;
+- the control-plane ledger's synced plan graph;
+- active orchestrator execution runtime state.
 
-A node only in the store SHALL appear as a draft. A node in both SHALL appear as synced and SHALL show the tracker's state. A node in the tracker but no longer in the store SHALL appear as orphaned. The backend SHALL never call a tracker directly.
+A node only in the store SHALL appear as a draft. A node in both SHALL appear as synced and SHALL show the ledger's state. A node in the ledger but no longer in the store SHALL appear as orphaned. The frontend SHALL never call an external tracker directly.
 
 #### Scenario: Draft beside synced
 - **WHEN** `billing/invoice` is synced and the agent has just added `billing/tax` to the breakdown
@@ -61,7 +61,7 @@ A node only in the store SHALL appear as a draft. A node in both SHALL appear as
 - **AND** `billing/tax` is marked as a draft
 
 ### Requirement: Live redraw
-When a file in the store's `openspec/` tree changes, the graph pane SHALL redraw within two seconds without a page reload, and SHALL keep the person's current level, selection, and scroll position. The graph pane SHALL refresh Sortie runtime state at least every ten seconds.
+When a file in the store's `openspec/` tree changes, the graph pane SHALL redraw within two seconds without a page reload, and SHALL keep the person's current level, selection, and scroll position. The graph pane SHALL refresh runtime state at least every ten seconds.
 
 #### Scenario: The agent adds a deliverable
 - **WHEN** the planning agent saves a breakdown with a new deliverable
@@ -101,69 +101,61 @@ Selecting a node SHALL also offer it to the chat as context. With nothing select
 - **THEN** its details offer to watch the worker
 
 ### Requirement: Access
-The workbench SHALL require a person to sign in before showing any plan or chat. Sign-in and roles SHALL follow `planning/workbench-identity`. It SHALL use its own server-side credentials for Sortie and `acp-broker`, and SHALL never expose those credentials, or any identity provider token, to the browser.
+The workbench SHALL require a person to sign in before showing any plan or chat. Sign-in and roles SHALL follow `planning/workbench-identity`. `ao-control` SHALL keep server-side credentials for the orchestrator and `acp-broker` strictly server-side, and SHALL never expose those credentials, or any identity provider token, to the browser.
 
 #### Scenario: Credentials stay server-side
 - **WHEN** a person uses the workbench
-- **THEN** no response to the browser contains the Sortie or broker token
+- **THEN** no response to the browser contains internal orchestrator or broker tokens
 
 #### Scenario: Signed out
 - **WHEN** a person without a session opens a project
 - **THEN** the workbench shows no plan or chat before they sign in
 
 ### Requirement: The approved plan syncs on its own
-The workbench SHALL sync a project's plan to the tracker, through Sortie's preview and apply, without asking for confirmation. It SHALL start a sync no more than 2 seconds after any of these: an approval, a pull-back, a cancel, a confirmed supersede, or a change to the project's validated graph. It SHALL run at most one sync of a project at a time. A trigger during a sync SHALL cause exactly one more sync after it. The graph it sends SHALL carry, for each story, its approval, `release`, `review`, `approved_by`, and `approved_at`. While the plan is invalid, the workbench SHALL NOT sync it. When Sortie reports a missing tracker capability, it SHALL NOT apply.
+`ao-control` SHALL sync a project's validated plan into the control-plane ledger without asking for confirmation. It SHALL start a sync no more than 2 seconds after any of these: an approval, a pull-back, a cancel, a confirmed supersede, or a change to the project's validated graph. It SHALL run at most one sync of a project at a time. A trigger during a sync SHALL cause exactly one more sync after it. The graph it commits SHALL carry, for each story, its approval, `release`, `review`, `approved_by`, and `approved_at`, and trigger immediate Hatchet dispatch for newly released stories. While the plan is invalid, `ao-control` SHALL NOT sync it.
 
 #### Scenario: Approval starts the work
 - **WHEN** an approver approves story `billing/b1`, whose blockers are all approved or merged
-- **THEN** within 2 seconds the workbench syncs, and `billing/b1` is released
+- **THEN** within 2 seconds the control plane syncs, releases `billing/b1`, and dispatches it
 - **AND** no dialog asks the person to confirm
 
 #### Scenario: Several approvals in a row
 - **WHEN** an approver approves three stories, one after another, while a sync runs
-- **THEN** the workbench runs one more sync after the running one, and that sync carries all three approvals
+- **THEN** the control plane runs one more sync after the running one, and that sync carries all three approvals
 
 #### Scenario: An invalid plan
 - **WHEN** the planning agent leaves the plan invalid
 - **THEN** no sync runs until the plan is valid again
-- **AND** the top bar says the tracker is not updated because the plan is invalid
+- **AND** the top bar says the plan is not synced because the plan is invalid
 
-### Requirement: A release asks Sortie to poll at once
-After a sync that released at least one story, the workbench SHALL ask Sortie to poll its tracker at once (`POST /api/v1/refresh`, with Sortie's control token). A failure of that request SHALL NOT fail the sync; the story then starts at Sortie's next poll.
+### Requirement: Sync state stays unobtrusive when healthy
+Syncing SHALL be invisible while healthy. The workbench SHALL NOT show a sync status, a sync time, or the word "sync" while the ledger matches the plan, or while a sync runs. A story that is not approved SHALL read "Not approved", never "Not synced". When a sync fails, the top bar SHALL say that the ledger is not updated, and why, in words a person acts on; opening it SHALL show the failed write, if any, and when the next try runs. A failed sync SHALL be retried with backoff of at most 60 seconds, and at the next trigger. A person with the `planner` role SHALL be able to retry a failed sync at once. The notice SHALL disappear when a sync succeeds. A read-only workbench SHALL say it is read-only.
 
-#### Scenario: A released story starts without waiting for the poll
-- **WHEN** a sync releases `billing/b1`
-- **THEN** the workbench calls Sortie's refresh once
-- **AND** Sortie dispatches `billing/b1` on that poll, not on the next timed poll
-
-### Requirement: The tracker is never shown out of date
-Syncing SHALL be invisible. The workbench SHALL NOT show a sync status, a sync time, or the word "sync" while the tracker matches the plan, or while a sync runs. A story that is not approved SHALL read "Not approved", never "Not synced". When a sync fails, the top bar SHALL say that the tracker is not updated, and why, in words a person acts on; opening it SHALL show the failed write, if any, and when the next try runs. A failed sync SHALL be retried with backoff of at most 60 seconds, and at the next trigger. A person with the `planner` role SHALL be able to retry a failed sync at once. The notice SHALL disappear when a sync succeeds. A read-only workbench SHALL say it is read-only.
-
-#### Scenario: Sortie is unreachable
-- **WHEN** a sync fails because Sortie does not answer
-- **THEN** the top bar says the tracker is not updated, because Sortie is unreachable
+#### Scenario: Control plane unreachable
+- **WHEN** a sync fails because the control plane cannot be reached
+- **THEN** the top bar says the plan is not updated because the control plane is unreachable
 - **AND** the workbench retries within 60 seconds, and the notice disappears once a sync succeeds
 
 #### Scenario: Nothing to say
 - **WHEN** the last sync succeeded, or a sync is running, or none has run yet
-- **THEN** the top bar shows nothing about the tracker
+- **THEN** the top bar shows nothing about sync state
 
 #### Scenario: A story nobody approved
 - **WHEN** `billing/tax` is a draft
 - **THEN** its node reads "Not approved"
 
 ### Requirement: A delivered story reads as done
-The workbench SHALL look up each pull request a story names, on GitHub, with a token from its environment. When every one is merged, the story SHALL read as Done, with a link to each pull request and its merge commit, wherever and however the work was done. It SHALL count as done for its epic's progress and as approved and done for the release gate, so a story that depends on it can be released. It SHALL offer no Approve, and a sync SHALL NOT release it. When a pull request is open, closed without merging, or cannot be looked up, the story SHALL read "Delivery not confirmed", with the pull request and the reason, and SHALL count as not done. The workbench SHALL look a pull request up again at least every ten minutes until it is merged, and never again after.
+`ao-control` SHALL look up each pull request a story names on its configured Git forge. When every one is merged, the story SHALL read as Done, with a link to each pull request and its merge commit, wherever and however the work was done. It SHALL count as done for its epic's progress and as approved and done for the release gate, so a story that depends on it can be released. It SHALL offer no Approve, and a sync SHALL NOT release it. When a pull request is open, closed without merging, or cannot be looked up, the story SHALL read "Delivery not confirmed", with the pull request and the reason, and SHALL count as not done. The control plane SHALL look a pull request up again at least every ten minutes until it is merged, and never again after.
 
 #### Scenario: Merged by hand
-- **WHEN** `homelab-image` names `ortusnova/homelab#85`, which is merged
-- **THEN** its node reads Done, links to `ortusnova/homelab#85`, and offers no Approve
+- **WHEN** `service-image` names `example-org/service#85`, which is merged
+- **THEN** its node reads Done, links to `example-org/service#85`, and offers no Approve
 - **AND** a sync does not release it
 
 #### Scenario: A dependent is released
-- **WHEN** `homelab-pilot` is approved and depends on `taichi-instance` and `smolvm-machine-shape`
-- **AND** `taichi-instance` is delivered and `smolvm-machine-shape` is approved
-- **THEN** `homelab-pilot` is ready
+- **WHEN** `deployment-pilot` is approved and depends on `worker-node` and `sandbox-image-shape`
+- **AND** `worker-node` is delivered and `sandbox-image-shape` is approved
+- **THEN** `deployment-pilot` is ready
 
 #### Scenario: Not merged yet
 - **WHEN** a story names a pull request that is still open
