@@ -434,3 +434,22 @@ flows:
       surfaces:
         - session-reaper
         - auth-modes
+
+  - id: flow.catalog.flows_projects_and_metering
+    title: WorkstreamFlow, DB-backed catalog (projects/repositories/workclasses), and metering RBAC lifecycle
+    description: >-
+      Verifies fail-closed 401 on unauthenticated /api/v1/flows, /api/v1/catalog/*,
+      and /api/v1/metering/* routes, verifies RBAC 403 denial for operator writes,
+      and exercises planner/approver CRUD round-trips for WorkstreamFlow, Project,
+      Repository, WorkClass, UsageRecord, and QuotaWindow backed by Postgres RLS.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.catalog.flows_projects_and_metering
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - workstream-flows
+        - catalog-api
+        - metering-api

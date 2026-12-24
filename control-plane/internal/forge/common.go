@@ -1,0 +1,509 @@
+// Package forge implements ports.ForgeProvider adapters for GitHub and
+// Forgejo/Gitea REST APIs, webhook HMAC-SHA256 verification, and pull_request
+// webhook payload normalization.
+package forge
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+)
+
+const (
+	// DefaultHTTPTimeout is the default timeout for outbound Git forge HTTP requests.
+	DefaultHTTPTimeout = 15 * time.Second
+	// MaxResponseBytes caps upstream Git forge HTTP response bodies at 4 MiB.
+	MaxResponseBytes = 4 << 20
+	// DefaultPageSize is the default per-page size for offset-paginated forges.
+	DefaultPageSize = 50
+
+	maxPaginationPages = 100
+)
+
+var reLinkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+
+// WebhookPayloadError reports malformed or incomplete webhook JSON payloads.
+type WebhookPayloadError struct {
+	Message string
+}
+
+func (e *WebhookPayloadError) Error() string { return e.Message }
+
+// NewProvider constructs a ports.ForgeProvider for github or forgejo.
+func NewProvider(kind domain.ForgeKind, baseURL, token string, client *http.Client) (ports.ForgeProvider, error) {
+	if !domain.IsValidForgeKind(kind) {
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid forge kind %q", kind))
+	}
+	switch kind {
+	case domain.ForgeKindGitHub:
+		return NewGitHubProvider(baseURL, token, client)
+	case domain.ForgeKindForgejo:
+		return NewForgejoProvider(baseURL, token, client)
+	default:
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid forge kind %q", kind))
+	}
+}
+
+// WebhookProvider returns a stateless ports.ForgeProvider capable of verifying
+// webhook signatures and parsing pull_request webhook payloads for kind without
+// requiring an outbound API base URL.
+func WebhookProvider(kind domain.ForgeKind) (ports.ForgeProvider, error) {
+	switch kind {
+	case domain.ForgeKindGitHub:
+		return &GitHubProvider{}, nil
+	case domain.ForgeKindForgejo:
+		return &ForgejoProvider{}, nil
+	default:
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid forge kind %q", kind))
+	}
+}
+
+// SignGitHubWebhook computes the GitHub X-Hub-Signature-256 header value.
+func SignGitHubWebhook(secret string, rawBody []byte) string {
+	return "sha256=" + hex.EncodeToString(computeHMACSHA256(secret, rawBody))
+}
+
+// SignForgejoWebhook computes the Forgejo X-Forgejo-Signature hex digest value.
+func SignForgejoWebhook(secret string, rawBody []byte) string {
+	return hex.EncodeToString(computeHMACSHA256(secret, rawBody))
+}
+
+// DetectWebhookForge determines the ForgeKind from an optional forgeHint or
+// inbound webhook headers.
+func DetectWebhookForge(headers http.Header, forgeHint string) domain.ForgeKind {
+	hint := domain.ForgeKind(strings.ToLower(strings.TrimSpace(forgeHint)))
+	if domain.IsValidForgeKind(hint) {
+		return hint
+	}
+	if HeaderLookup(headers, "X-Forgejo-Signature") != "" ||
+		HeaderLookup(headers, "X-Gitea-Signature") != "" ||
+		HeaderLookup(headers, "X-Forgejo-Event") != "" ||
+		HeaderLookup(headers, "X-Forgejo-Delivery") != "" ||
+		HeaderLookup(headers, "X-Gitea-Event") != "" ||
+		HeaderLookup(headers, "X-Gitea-Delivery") != "" {
+		return domain.ForgeKindForgejo
+	}
+	return domain.ForgeKindGitHub
+}
+
+// VerifyWebhookSignature verifies GitHub X-Hub-Signature-256 and/or Forgejo
+// X-Forgejo-Signature / X-Gitea-Signature HMAC-SHA256 headers in constant time.
+// Returns the detected ForgeKind or a *ports.WebhookAuthError fail-closed.
+func VerifyWebhookSignature(rawBody []byte, headers http.Header, secret, forgeHint string) (domain.ForgeKind, error) {
+	kind := DetectWebhookForge(headers, forgeHint)
+	provider, err := WebhookProvider(kind)
+	if err != nil {
+		return "", &ports.WebhookAuthError{
+			Code:    "invalid_forge",
+			Message: err.Error(),
+		}
+	}
+	if err := provider.VerifyWebhookSignature(headers, rawBody, secret); err != nil {
+		return "", err
+	}
+	return kind, nil
+}
+
+// WebhookEventType returns the lowercased webhook event type header for kind.
+func WebhookEventType(headers http.Header, kind domain.ForgeKind) string {
+	var raw string
+	switch kind {
+	case domain.ForgeKindForgejo:
+		raw = FirstHeaderValue(headers, "X-Forgejo-Event", "X-Gitea-Event", "X-GitHub-Event")
+	default:
+		raw = FirstHeaderValue(headers, "X-GitHub-Event", "X-Forgejo-Event", "X-Gitea-Event")
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// ParseNextLink extracts the rel="next" URL from an HTTP Link header.
+func ParseNextLink(linkHeader string) string {
+	if m := reLinkNext.FindStringSubmatch(linkHeader); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+// ParseRateLimitHeaders extracts Retry-After and X-RateLimit-Reset from HTTP
+// response headers.
+func ParseRateLimitHeaders(hdr http.Header, now time.Time) (time.Duration, time.Time) {
+	var retryAfter time.Duration
+	if raw := strings.TrimSpace(hdr.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.ParseFloat(raw, 64); err == nil && secs > 0 {
+			retryAfter = time.Duration(secs * float64(time.Second))
+		} else if t, err := http.ParseTime(raw); err == nil && t.After(now) {
+			retryAfter = t.Sub(now)
+		}
+	}
+	var resetAt time.Time
+	if raw := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); raw != "" {
+		if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 {
+			resetAt = time.Unix(epoch, 0).UTC()
+		}
+	}
+	return retryAfter, resetAt
+}
+
+// ParsePRFromMap decodes a GitHub or Forgejo pull request JSON object into a
+// normalized ports.ForgePR.
+func ParsePRFromMap(m map[string]any) ports.ForgePR {
+	pr := ports.ForgePR{
+		Number:         intFromMap(m, "number"),
+		Title:          stringFromMap(m, "title"),
+		Body:           stringFromMap(m, "body"),
+		State:          stringFromMap(m, "state"),
+		MergedAt:       stringFromMap(m, "merged_at"),
+		UpdatedAt:      stringFromMap(m, "updated_at"),
+		ClosedAt:       stringFromMap(m, "closed_at"),
+		HTMLURL:        stringFromMap(m, "html_url"),
+		URL:            stringFromMap(m, "url"),
+		MergeCommitSHA: stringFromMap(m, "merge_commit_sha"),
+	}
+	if b, ok := m["merged"].(bool); ok {
+		pr.Merged = b
+	}
+	if head, ok := m["head"].(map[string]any); ok {
+		pr.HeadBranch = stringFromMap(head, "ref")
+	}
+	if mc, ok := m["merge_commit"].(map[string]any); ok {
+		pr.MergeCommitMessage = stringFromMap(mc, "message")
+	}
+	return pr
+}
+
+// HeaderLookup returns the first non-empty trimmed header value matching name
+// case-insensitively.
+func HeaderLookup(h http.Header, name string) string {
+	if h == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(h.Get(name)); v != "" {
+		return v
+	}
+	for k, vals := range h {
+		if strings.EqualFold(k, name) {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// FirstHeaderValue returns the first non-empty header value among keys.
+func FirstHeaderValue(h http.Header, keys ...string) string {
+	for _, k := range keys {
+		if v := HeaderLookup(h, k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// CompareRFC3339 compares two RFC3339/RFC3339Nano timestamps (falling back to
+// lexical comparison if either cannot be parsed).
+func CompareRFC3339(left, right string) int {
+	lt, lOK := parseTimestamp(left)
+	rt, rOK := parseTimestamp(right)
+	if lOK && rOK {
+		if lt.Before(rt) {
+			return -1
+		}
+		if lt.After(rt) {
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(strings.TrimSpace(left), strings.TrimSpace(right))
+}
+
+type httpClient struct {
+	kind    domain.ForgeKind
+	baseURL string
+	token   string
+	client  *http.Client
+	nowFn   func() time.Time
+}
+
+func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Client) (httpClient, error) {
+	cleanURL, err := validateBaseURL(kind, baseURL)
+	if err != nil {
+		return httpClient{}, err
+	}
+	if client == nil {
+		client = &http.Client{Timeout: DefaultHTTPTimeout}
+	}
+	return httpClient{
+		kind:    kind,
+		baseURL: cleanURL,
+		token:   strings.TrimSpace(token),
+		client:  client,
+		nowFn:   time.Now,
+	}, nil
+}
+
+func validateBaseURL(kind domain.ForgeKind, baseURL string) (string, error) {
+	cleanURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if cleanURL == "" {
+		if kind == domain.ForgeKindGitHub {
+			cleanURL = "https://api.github.com"
+		} else {
+			return "", domain.NewError(domain.ErrCodeValidation, "forgejo requires a base URL")
+		}
+	}
+	if !strings.HasPrefix(cleanURL, "http://") && !strings.HasPrefix(cleanURL, "https://") {
+		return "", domain.NewError(domain.ErrCodeValidation, "forge base URL must start with http:// or https://")
+	}
+	return cleanURL, nil
+}
+
+func splitRepository(kind domain.ForgeKind, repository string) (string, string, error) {
+	owner, repo, ok := strings.Cut(strings.TrimSpace(repository), "/")
+	if !ok || owner == "" || repo == "" {
+		return "", "", &ports.ForgeError{Forge: kind, Message: fmt.Sprintf("invalid repository %q", repository)}
+	}
+	return owner, repo, nil
+}
+
+func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func(*http.Request)) ([]byte, http.Header, error) {
+	if c.baseURL == "" {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "forge base URL is not configured"}
+	}
+	baseParsed, err := url.Parse(c.baseURL)
+	if err != nil {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "invalid forge base URL", Cause: err}
+	}
+	targetParsed, err := url.Parse(endpoint)
+	if err != nil || !strings.EqualFold(targetParsed.Scheme, baseParsed.Scheme) || !strings.EqualFold(targetParsed.Host, baseParsed.Host) {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "refused cross-origin forge endpoint"}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetParsed.String(), http.NoBody) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
+	if err != nil {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "build request failed", Cause: err}
+	}
+	if setHeaders != nil {
+		setHeaders(req)
+	}
+	client := c.client
+	if client == nil {
+		client = &http.Client{Timeout: DefaultHTTPTimeout}
+	}
+	resp, err := client.Do(req) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
+	if err != nil {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "request failed", Cause: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readBoundedBody(resp.Body, MaxResponseBytes)
+	if err != nil {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, StatusCode: resp.StatusCode, Message: "read response failed", Cause: err}
+	}
+	if isRateLimitedResponse(resp.StatusCode, resp.Header, body) {
+		nowFn := c.nowFn
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		retryAfter, resetAt := ParseRateLimitHeaders(resp.Header, nowFn().UTC())
+		return nil, resp.Header, &ports.ForgeRateLimitError{
+			ForgeError: ports.ForgeError{
+				Forge:      c.kind,
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("HTTP %d rate limited", resp.StatusCode),
+			},
+			RetryAfter: retryAfter,
+			ResetAt:    resetAt,
+		}
+	}
+	if resp.StatusCode >= 400 {
+		return nil, resp.Header, &ports.ForgeError{
+			Forge:      c.kind,
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("HTTP %d from %s", resp.StatusCode, endpoint),
+		}
+	}
+	return body, resp.Header, nil
+}
+
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, limit))
+}
+
+func isRateLimitedResponse(statusCode int, hdr http.Header, body []byte) bool {
+	if statusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if statusCode == http.StatusForbidden {
+		if hdr.Get("X-RateLimit-Remaining") == "0" || strings.Contains(strings.ToLower(string(body)), "rate limit") {
+			return true
+		}
+	}
+	return false
+}
+
+func computeHMACSHA256(secret string, body []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return mac.Sum(nil)
+}
+
+func verifyHMACSHA256Hex(expectedBytes []byte, gotHex string) bool {
+	gotBytes, err := hex.DecodeString(strings.TrimSpace(gotHex))
+	if err != nil {
+		return false
+	}
+	return hmac.Equal(gotBytes, expectedBytes)
+}
+
+func verifyHubSignature256(hubSig string, expectedBytes []byte) error {
+	if len(hubSig) < 7 || !strings.EqualFold(hubSig[:7], "sha256=") {
+		return &ports.WebhookAuthError{
+			Code:    "invalid_signature",
+			Message: "X-Hub-Signature-256 must start with sha256=",
+		}
+	}
+	if !verifyHMACSHA256Hex(expectedBytes, hubSig[7:]) {
+		return &ports.WebhookAuthError{
+			Code:    "invalid_signature",
+			Message: "X-Hub-Signature-256 verification failed",
+		}
+	}
+	return nil
+}
+
+func parsePullRequestWebhook(
+	kind domain.ForgeKind,
+	headers http.Header,
+	body []byte,
+	eventHeaders []string,
+	deliveryHeaders []string,
+) (ports.WebhookPREvent, bool, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return ports.WebhookPREvent{}, false, &WebhookPayloadError{Message: "webhook payload must be a valid JSON object"}
+	}
+
+	bodySum := sha256.Sum256(body)
+	deliveryID := FirstHeaderValue(headers, deliveryHeaders...)
+	if deliveryID == "" {
+		deliveryID = "sha256:" + hex.EncodeToString(bodySum[:])
+	}
+
+	ev := ports.WebhookPREvent{
+		Forge:      kind,
+		Repository: extractRepoFullName(payload),
+		Action:     strings.ToLower(strings.TrimSpace(stringFromMap(payload, "action"))),
+		DeliveryID: deliveryID,
+	}
+
+	eventType := strings.ToLower(strings.TrimSpace(FirstHeaderValue(headers, eventHeaders...)))
+	if eventType != "" && eventType != "pull_request" {
+		return ev, false, nil
+	}
+
+	prMap, ok := payload["pull_request"].(map[string]any)
+	if !ok || prMap == nil {
+		return ev, false, nil
+	}
+
+	ev.PR = ParsePRFromMap(prMap)
+	if ev.Repository == "" {
+		ev.Repository = extractBaseRepoFullName(prMap)
+	}
+
+	// Validate required fields on merged PRs.
+	isMergedAction := ev.Action == "" || ev.Action == "closed" || ev.Action == "merged"
+	if isMergedAction && ev.PR.IsMerged() {
+		if !strings.Contains(ev.Repository, "/") {
+			return ev, false, &WebhookPayloadError{Message: "merged pull_request payload is missing repository.full_name"}
+		}
+		if ev.PR.Number <= 0 {
+			return ev, false, &WebhookPayloadError{Message: "merged pull_request payload has invalid pull_request.number"}
+		}
+	}
+	return ev, true, nil
+}
+
+func decodeCommitMessage(kind domain.ForgeKind, raw []byte) (string, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", &ports.ForgeError{Forge: kind, Message: "invalid commit JSON", Cause: err}
+	}
+	if commitObj, ok := doc["commit"].(map[string]any); ok {
+		return stringFromMap(commitObj, "message"), nil
+	}
+	return stringFromMap(doc, "message"), nil
+}
+
+func extractRepoFullName(payload map[string]any) string {
+	if repoObj, ok := payload["repository"].(map[string]any); ok {
+		return strings.TrimSpace(stringFromMap(repoObj, "full_name"))
+	}
+	return ""
+}
+
+func extractBaseRepoFullName(prMap map[string]any) string {
+	base, ok := prMap["base"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	repoObj, ok := base["repo"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(stringFromMap(repoObj, "full_name"))
+}
+
+func stringFromMap(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func intFromMap(m map[string]any, key string) int {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func parseTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}

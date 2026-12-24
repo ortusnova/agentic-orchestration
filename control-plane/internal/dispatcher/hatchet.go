@@ -1,17 +1,14 @@
 package dispatcher
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/orchestrator"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 // HTTPHatchetConfig configures the stdlib HTTP/REST Hatchet v1 trigger client.
@@ -27,56 +24,33 @@ type HTTPHatchetConfig struct {
 }
 
 // HTTPHatchetTrigger implements HatchetTrigger against Hatchet v1's REST API
-// (POST /api/v1/stable/tenants/{tenant}/workflow-runs/trigger) using pure Go
-// stdlib, matching control-plane/internal/workstream/hatchet.go conventions.
+// by delegating workflow trigger transport to the canonical
+// orchestrator.HatchetClient adapter.
 type HTTPHatchetTrigger struct {
-	baseURL *url.URL
-	tenant  string
-	token   string
-	client  *http.Client
+	orch ports.Orchestrator
 }
 
 // NewHTTPHatchetTrigger constructs a validated HTTPHatchetTrigger.
 func NewHTTPHatchetTrigger(cfg HTTPHatchetConfig) (*HTTPHatchetTrigger, error) {
-	u, err := parseHTTPURL(cfg.BaseURL)
+	orch, err := orchestrator.NewHatchetClient(orchestrator.HatchetConfig{
+		BaseURL:    cfg.BaseURL,
+		Tenant:     cfg.Tenant,
+		Token:      cfg.Token,
+		TokenFile:  cfg.TokenFile,
+		HTTPClient: cfg.HTTPClient,
+		Timeout:    cfg.Timeout,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("dispatcher: hatchet url: %w", err)
+		return nil, fmt.Errorf("dispatcher: %w", err)
 	}
-	tenant := strings.TrimSpace(cfg.Tenant)
-	if tenant == "" {
-		return nil, errors.New("dispatcher: hatchet tenant is required")
-	}
-	if strings.Contains(tenant, "..") || strings.ContainsAny(tenant, `/\?#%`+" \t\r\n") {
-		return nil, fmt.Errorf("dispatcher: hatchet tenant %q contains invalid characters", tenant)
-	}
-	tok, err := resolveSecret(cfg.Token, cfg.TokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("dispatcher: hatchet token: %w", err)
-	}
-	if tok == "" {
-		return nil, errors.New("dispatcher: hatchet token or token_file is required")
-	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
-	return &HTTPHatchetTrigger{
-		baseURL: u,
-		tenant:  tenant,
-		token:   tok,
-		client:  client,
-	}, nil
+	return &HTTPHatchetTrigger{orch: orch}, nil
 }
 
 // TriggerEngineering submits a Hatchet v1 workflow run for the engineering
 // Deliverable Adapter with the exact StorySpec JSON, StepRequirements,
 // DesiredWorkerLabels, and minted attempt token.
 func (c *HTTPHatchetTrigger) TriggerEngineering(ctx context.Context, req TriggerRequest) (TriggerReceipt, error) {
-	if c == nil {
+	if c == nil || c.orch == nil {
 		return TriggerReceipt{}, fmt.Errorf("%w: hatchet trigger client is nil", ErrTriggerFailed)
 	}
 	wf := strings.TrimSpace(req.WorkflowName)
@@ -91,35 +65,33 @@ func (c *HTTPHatchetTrigger) TriggerEngineering(ctx context.Context, req Trigger
 		}
 	}
 
-	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + "/workflow-runs/trigger"
-
-	inputPayload := buildWorkflowInput(req)
-	body := map[string]any{
-		"workflowName":        wf,
-		"input":               inputPayload,
-		"additionalMetadata":  req.Metadata,
-		"desiredWorkerLabels": req.DesiredWorkerLabels,
+	triggerReq := ports.WorkflowTriggerRequest{
+		WorkflowName:        wf,
+		Input:               buildWorkflowInput(req),
+		AdditionalMetadata:  req.Metadata,
+		DesiredWorkerLabels: toPortWorkerLabels(req.DesiredWorkerLabels),
 	}
 
-	respMap, err := c.postJSON(ctx, u.String(), body, req.AttemptToken)
+	receipt, err := c.orch.TriggerWorkflow(ctx, triggerReq)
 	if err != nil && wf == DefaultWorkflowName+"-smolvm" {
-		body["workflowName"] = DefaultWorkflowName
-		if fallbackResp, fbErr := c.postJSON(ctx, u.String(), body, req.AttemptToken); fbErr == nil {
-			respMap = fallbackResp
+		triggerReq.WorkflowName = DefaultWorkflowName
+		if fallbackReceipt, fbErr := c.orch.TriggerWorkflow(ctx, triggerReq); fbErr == nil {
+			receipt = fallbackReceipt
 			wf = DefaultWorkflowName
 			err = nil
 		}
 	}
 	if err != nil {
+		if req.AttemptToken != "" && strings.Contains(err.Error(), req.AttemptToken) {
+			return TriggerReceipt{}, fmt.Errorf("%w: %s", ErrTriggerFailed, scrubSecrets(err.Error(), req.AttemptToken))
+		}
 		return TriggerReceipt{}, fmt.Errorf("%w: %w", ErrTriggerFailed, err)
 	}
-	runID := firstStringField(respMap, "run.metadata.id", "metadata.id", "workflowRunId", "workflow_run_id", "run_id", "id")
-	if runID == "" {
+	if receipt.RunID == "" {
 		return TriggerReceipt{}, fmt.Errorf("%w: hatchet trigger response omitted workflow_run_id", ErrTriggerFailed)
 	}
 	return TriggerReceipt{
-		WorkflowRunID: runID,
+		WorkflowRunID: receipt.RunID,
 		WorkflowName:  wf,
 		Accepted:      true,
 	}, nil
@@ -207,44 +179,21 @@ func buildWorkflowInput(req TriggerRequest) map[string]any {
 	return input
 }
 
-func (c *HTTPHatchetTrigger) postJSON(ctx context.Context, endpoint string, payload any, attemptToken string) (map[string]any, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal hatchet request: %w", err)
+func toPortWorkerLabels(in map[string]DesiredWorkerLabel) map[string]ports.WorkerLabelPredicate {
+	if len(in) == 0 {
+		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw)) // #nosec G704 -- operator-configured Hatchet base URL and validated tenant
-	if err != nil {
-		return nil, fmt.Errorf("build hatchet request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.client.Do(req) // #nosec G704 -- operator-configured Hatchet base URL and validated tenant
-	if err != nil {
-		return nil, errors.New(scrubSecrets(fmt.Sprintf("hatchet request failed: %v", err), c.token, attemptToken))
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, errors.New(scrubSecrets(fmt.Sprintf("read hatchet response: %v", err), c.token, attemptToken))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(scrubSecrets(string(body), c.token, attemptToken))
-		if len(msg) > 256 {
-			msg = msg[:256]
+	out := make(map[string]ports.WorkerLabelPredicate, len(in))
+	for k, v := range in {
+		out[k] = ports.WorkerLabelPredicate{
+			StrValue:   v.StrValue,
+			IntValue:   v.IntValue,
+			Required:   v.Required,
+			Comparator: v.Comparator,
+			Weight:     v.Weight,
 		}
-		return nil, fmt.Errorf("hatchet API returned HTTP %d: %s", resp.StatusCode, msg)
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return map[string]any{}, nil
-	}
-	var out map[string]any
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("decode hatchet response: %w", err)
-	}
-	return out, nil
+	return out
 }
 
 func scrubSecrets(s string, secrets ...string) string {
@@ -254,61 +203,4 @@ func scrubSecrets(s string, secrets ...string) string {
 		}
 	}
 	return s
-}
-
-func firstStringField(m map[string]any, paths ...string) string {
-	for _, p := range paths {
-		cur := any(m)
-		ok := true
-		for seg := range strings.SplitSeq(p, ".") {
-			obj, isMap := cur.(map[string]any)
-			if !isMap {
-				ok = false
-				break
-			}
-			cur, ok = obj[seg]
-			if !ok {
-				break
-			}
-		}
-		if ok {
-			if s, isStr := cur.(string); isStr && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	return ""
-}
-
-func resolveSecret(inline, file string) (string, error) {
-	if s := strings.TrimSpace(inline); s != "" {
-		return s, nil
-	}
-	file = strings.TrimSpace(file)
-	if file == "" {
-		return "", nil
-	}
-	b, err := os.ReadFile(file) // #nosec G304 -- operator-configured secret file path
-	if err != nil {
-		return "", err
-	}
-	s := strings.TrimSpace(string(b))
-	if s == "" {
-		return "", fmt.Errorf("secret file %q is empty", file)
-	}
-	return s, nil
-}
-
-func parseHTTPURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return nil, err
-	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("%q is not a valid http(s) URL", raw)
-	}
-	if u.User != nil {
-		return nil, errors.New("credentials must not be embedded in URL; use token_file instead")
-	}
-	return u, nil
 }

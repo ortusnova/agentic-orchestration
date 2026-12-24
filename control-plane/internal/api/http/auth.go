@@ -321,6 +321,29 @@ func (a *Authenticator) resolveRequest(r *http.Request) authResult {
 		}
 	}
 
+	// 2b. Pluggable ports.IdentityProvider chain (e.g. Pomerium JWT, mTLS, custom IdP).
+	if a.cfg.identityProviders != nil {
+		if res := a.cfg.identityProviders.Authenticate(r.Context(), r); res.Matched {
+			if res.ErrStatus != 0 || res.ErrMessage != "" {
+				status := res.ErrStatus
+				if status == 0 {
+					status = http.StatusUnauthorized
+				}
+				return authResult{
+					evaluated: true,
+					viaCookie: res.ViaCookie,
+					errStatus: status,
+					errCode:   res.ErrCode,
+					errMsg:    res.ErrMessage,
+				}
+			}
+			if !res.Principal.IsAuthenticated() {
+				return authResult{evaluated: true, errStatus: http.StatusUnauthorized, errCode: "unauthorized", errMsg: "invalid principal from identity provider"}
+			}
+			return a.finalizeAuthResult(r, res.Principal, res.ViaCookie)
+		}
+	}
+
 	// 3. Signed HMAC-SHA256 session cookie (only when Local or OIDC browser login is enabled).
 	if a.sessionCookieEnabled() && a.signer != nil {
 		if cookie, err := r.Cookie(a.cfg.sessionCookieName); err == nil && cookie.Value != "" {

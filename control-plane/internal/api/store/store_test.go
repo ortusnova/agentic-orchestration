@@ -53,10 +53,10 @@ func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 5 {
-		t.Fatalf("applied migrations = %d, want 5: %+v", len(applied), applied)
+	if len(applied) != 6 {
+		t.Fatalf("applied migrations = %d, want 6: %+v", len(applied), applied)
 	}
-	for i, want := range []int{1, 2, 3, 4, 5} {
+	for i, want := range []int{1, 2, 3, 4, 5, 6} {
 		if applied[i].Version != want {
 			t.Fatalf("applied[%d].Version = %d, want %d", i, applied[i].Version, want)
 		}
@@ -89,10 +89,10 @@ func TestPostgresMigrationsParseAndIncludeRLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(postgres): %v", err)
 	}
-	if len(migs) != 5 {
-		t.Fatalf("postgres migration count = %d, want 5", len(migs))
+	if len(migs) != 6 {
+		t.Fatalf("postgres migration count = %d, want 6", len(migs))
 	}
-	var mig5 Migration
+	var mig5, mig6 Migration
 	for _, m := range migs {
 		stmts, err := SplitSQLStatements(m.SQL)
 		if err != nil {
@@ -103,6 +103,9 @@ func TestPostgresMigrationsParseAndIncludeRLS(t *testing.T) {
 		}
 		if m.Version == 5 {
 			mig5 = m
+		}
+		if m.Version == 6 {
+			mig6 = m
 		}
 	}
 	for _, mustContain := range []string{
@@ -117,6 +120,22 @@ func TestPostgresMigrationsParseAndIncludeRLS(t *testing.T) {
 	} {
 		if !strings.Contains(mig5.SQL, mustContain) {
 			t.Fatalf("postgres 005_multi_tenant.sql missing %q", mustContain)
+		}
+	}
+	for _, mustContain := range []string{
+		"CREATE TABLE IF NOT EXISTS workstream_flows",
+		"CREATE TABLE IF NOT EXISTS projects",
+		"CREATE TABLE IF NOT EXISTS repositories",
+		"CREATE TABLE IF NOT EXISTS workclasses",
+		"CREATE TABLE IF NOT EXISTS usage_records",
+		"CREATE TABLE IF NOT EXISTS quota_windows",
+		"ENABLE ROW LEVEL SECURITY",
+		"FORCE ROW LEVEL SECURITY",
+		"app.tenant_id",
+		"WITH CHECK",
+	} {
+		if !strings.Contains(mig6.SQL, mustContain) {
+			t.Fatalf("postgres 006_domain_entities.sql missing %q", mustContain)
 		}
 	}
 }
@@ -369,6 +388,9 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 	// Seed identical IDs in Tenant A and Tenant B (proving composite PKs allow independent ID spaces).
 	storyID := "story-shared-id"
 	sessionID := "sess-shared-id"
+	flowID := "flow-shared-id"
+	projectID := "proj-shared-id"
+	usageID := "usg-shared-id"
 	if err := st.WithTx(ctx, tenantA, func(repos tenant.Repos) error {
 		if _, err := repos.Work.CreateStory(ctx, domain.Story{
 			ID: storyID, Project: "proj", PlanKey: "c1/s1", Title: "Tenant A Story", Source: domain.StorySourceNative,
@@ -381,7 +403,35 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 			return err
 		}
 		if _, err := repos.Sessions.CreateSession(ctx, domain.Session{
-			ID: sessionID, OwnerPrincipal: "user:alice", OwnerKey: "iss|a", Profile: "standard", WorkspaceURI: "scratch://a",
+			ID: sessionID, Mode: domain.SessionModeHybrid, WorkstreamID: "ws-a", OwnerPrincipal: "user:alice", OwnerKey: "iss|a", Profile: "standard", WorkspaceURI: "scratch://a",
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Catalog.CreateFlow(ctx, domain.WorkstreamFlow{
+			ID:      flowID,
+			Slug:    "feature-dev",
+			Name:    "Tenant A Flow",
+			Enabled: true,
+			Steps:   []domain.FlowStep{{ID: "plan", Name: "Plan", Kind: "agent"}},
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Catalog.CreateProject(ctx, domain.ProjectRecord{
+			ID:   projectID,
+			Slug: "core-proj",
+			Name: "Tenant A Project",
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
+			ID:           usageID,
+			WorkstreamID: "ws-a",
+			Provider:     "anthropic",
+			Model:        "claude-sonnet-4",
+			BillingMode:  "api",
+			InputTokens:  500,
+			OutputTokens: 100,
+			CostUSD:      0.01,
 		}); err != nil {
 			return err
 		}
@@ -390,7 +440,7 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		t.Fatalf("seed tenant A: %v", err)
 	}
 
-	// Tenant B cannot see Tenant A's story, audit rows, or session.
+	// Tenant B cannot see Tenant A's story, audit rows, session, flow, project, or usage.
 	if err := st.Read(ctx, tenantB, func(repos tenant.Repos) error {
 		if _, err := repos.Work.GetStory(ctx, storyID); !domain.IsCode(err, domain.ErrCodeNotFound) {
 			t.Fatalf("tenant B saw tenant A story: err=%v", err)
@@ -403,6 +453,18 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		}
 		if _, err := repos.Sessions.GetSession(ctx, sessionID); !domain.IsCode(err, domain.ErrCodeNotFound) {
 			t.Fatalf("tenant B saw tenant A session: err=%v", err)
+		}
+		if _, err := repos.Catalog.GetFlow(ctx, flowID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+			t.Fatalf("tenant B saw tenant A flow: err=%v", err)
+		}
+		if _, err := repos.Catalog.GetProject(ctx, projectID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+			t.Fatalf("tenant B saw tenant A project: err=%v", err)
+		}
+		if _, err := repos.Metering.GetUsage(ctx, usageID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+			t.Fatalf("tenant B saw tenant A usage record: err=%v", err)
+		}
+		if usageList, err := repos.Metering.ListUsage(ctx, UsageFilter{}); err != nil || len(usageList) != 0 {
+			t.Fatalf("tenant B ListUsage = %d, err=%v; want 0", len(usageList), err)
 		}
 		return nil
 	}); err != nil {
@@ -422,16 +484,44 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		t.Fatalf("cross-tenant FK check: %v", err)
 	}
 
-	// Tenant B can create its own story with the same ID without colliding with Tenant A.
+	// Tenant B can create its own story, flow, project, and usage record with identical IDs without colliding with Tenant A.
 	if err := st.WithTx(ctx, tenantB, func(repos tenant.Repos) error {
 		if _, err := repos.Work.CreateStory(ctx, domain.Story{
 			ID: storyID, Project: "proj", PlanKey: "c1/s1", Title: "Tenant B Story", Source: domain.StorySourceNative,
 		}); err != nil {
 			return err
 		}
+		if _, err := repos.Catalog.CreateFlow(ctx, domain.WorkstreamFlow{
+			ID:      flowID,
+			Slug:    "feature-dev",
+			Name:    "Tenant B Flow",
+			Enabled: true,
+			Steps:   []domain.FlowStep{{ID: "plan", Name: "Plan", Kind: "agent"}},
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Catalog.CreateProject(ctx, domain.ProjectRecord{
+			ID:   projectID,
+			Slug: "core-proj",
+			Name: "Tenant B Project",
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
+			ID:           usageID,
+			WorkstreamID: "ws-b",
+			Provider:     "openai",
+			Model:        "gpt-4.1",
+			BillingMode:  "api",
+			InputTokens:  700,
+			OutputTokens: 200,
+			CostUSD:      0.02,
+		}); err != nil {
+			return err
+		}
 		return nil
 	}); err != nil {
-		t.Fatalf("seed tenant B same-ID story: %v", err)
+		t.Fatalf("seed tenant B same-ID entities: %v", err)
 	}
 
 	// Verify Tenant A's story is untouched and Tenant B's is separate.
@@ -494,6 +584,27 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO stories (tenant_id, id, title, created_at, updated_at) VALUES ($1, $2, 'spoof', 1.0, 1.0)", string(tenantB), "rls-spoof-id"); err == nil {
 			t.Fatal("Postgres FORCE RLS WITH CHECK failed to reject mismatched tenant_id insert")
+		}
+		_ = tx.Rollback()
+
+		// Open a fresh transaction after the expected RLS rejection (PostgreSQL aborts the tx on SQL errors).
+		tx2, err := st.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin raw pg rls tx2: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+		if _, err := tx2.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", string(tenantA)); err != nil {
+			t.Fatalf("set app.tenant_id on tx2: %v", err)
+		}
+		var flowCount int
+		if err := tx2.QueryRowContext(ctx, "SELECT COUNT(*) FROM workstream_flows WHERE id = $1", flowID).Scan(&flowCount); err != nil {
+			t.Fatalf("raw RLS select on workstream_flows: %v", err)
+		}
+		if flowCount != 1 {
+			t.Fatalf("Postgres FORCE RLS select on workstream_flows without tenant_id predicate returned %d rows, want 1 (only tenant A)", flowCount)
+		}
+		if _, err := tx2.ExecContext(ctx, "INSERT INTO workstream_flows (tenant_id, id, slug, name, created_at, updated_at) VALUES ($1, $2, 'spoof', 'Spoof', 1.0, 1.0)", string(tenantB), "rls-spoof-flow"); err == nil {
+			t.Fatal("Postgres FORCE RLS WITH CHECK on workstream_flows failed to reject mismatched tenant_id insert")
 		}
 	}
 }

@@ -6,6 +6,25 @@ import (
 	"time"
 )
 
+// SessionMode distinguishes interactive, autonomous, and hybrid sandbox sessions.
+type SessionMode string
+
+const (
+	SessionModeInteractive SessionMode = "interactive"
+	SessionModeAutonomous  SessionMode = "autonomous"
+	SessionModeHybrid      SessionMode = "hybrid"
+)
+
+// IsValidSessionMode reports whether m is a recognized SessionMode.
+func IsValidSessionMode(m SessionMode) bool {
+	switch m {
+	case SessionModeInteractive, SessionModeAutonomous, SessionModeHybrid:
+		return true
+	default:
+		return false
+	}
+}
+
 // SessionStatus is the canonical lifecycle state of an interactive sandbox session.
 type SessionStatus string
 
@@ -69,9 +88,12 @@ func ValidateSessionTransition(from, to SessionStatus) error {
 	return nil
 }
 
-// Session represents an interactive sandbox session persisted in interactive_sessions.
+// Session represents a unified sandbox session (interactive, autonomous, or
+// hybrid) persisted in interactive_sessions.
 type Session struct {
 	ID                 string
+	Mode               SessionMode
+	WorkstreamID       string
 	OwnerPrincipal     string
 	OwnerKey           string
 	OwnerGroups        []string

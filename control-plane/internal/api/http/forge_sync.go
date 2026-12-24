@@ -2,19 +2,15 @@ package apihttp
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,23 +18,21 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/forge"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 const (
-	// MaxWebhookBodyBytes caps incoming GitHub/Forgejo webhook bodies at 2 MiB.
-	MaxWebhookBodyBytes = 2 << 20
-
 	defaultForgeRateLimitBackoff = 300 * time.Second
 	maxForgeRateLimitBackoff     = 3600 * time.Second
-	defaultForgeHTTPTimeout      = 15 * time.Second
-	maxForgeResponseBytes        = 4 << 20 // 4 MiB
+	defaultForgeHTTPTimeout      = forge.DefaultHTTPTimeout
+	maxForgeResponseBytes        = forge.MaxResponseBytes
 	storyBranchPrefix            = "sortie/"
 )
 
 var (
 	reStoryTrailer = regexp.MustCompile(`(?im)^[ \t]*Story:[ \t]*` + "`?" + `([a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*)` + "`?" + `[ \t]*\r?$`)
 	rePlanKeySeg   = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
-	reLinkNext     = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 )
 
 // ForgeSyncStore defines the tenant-scoped Unit-of-Work persistence contract
@@ -47,85 +41,17 @@ type ForgeSyncStore interface {
 	store.TenantTxRunner
 }
 
-// ForgePR is the normalized pull request payload returned by a ForgeClient or
-// decoded from a GitHub/Forgejo webhook event.
-type ForgePR struct {
-	Number             int    `json:"number"`
-	Title              string `json:"title"`
-	Body               string `json:"body"`
-	State              string `json:"state"`
-	Merged             bool   `json:"merged"`
-	MergedAt           string `json:"merged_at"`
-	UpdatedAt          string `json:"updated_at"`
-	ClosedAt           string `json:"closed_at"`
-	HTMLURL            string `json:"html_url"`
-	URL                string `json:"url"`
-	HeadBranch         string `json:"head_branch"`
-	MergeCommitSHA     string `json:"merge_commit_sha"`
-	MergeCommitMessage string `json:"merge_commit_message"`
-}
-
-// IsMerged reports whether pr represents a merged pull request.
-func (p ForgePR) IsMerged() bool {
-	return p.Merged || strings.TrimSpace(p.MergedAt) != ""
-}
-
-// EffectiveTimestamp returns the canonical ordering timestamp for pr.
-func (p ForgePR) EffectiveTimestamp() string {
-	for _, ts := range []string{p.UpdatedAt, p.MergedAt, p.ClosedAt} {
-		if trimmed := strings.TrimSpace(ts); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-// ForgeClient abstracts read-only closed-PR pagination and commit message
-// lookups against GitHub or Forgejo.
-type ForgeClient interface {
-	Kind() domain.ForgeKind
-	PullsSince(ctx context.Context, repository, since string) ([]ForgePR, error)
-	CommitMessage(ctx context.Context, repository, sha string) (string, error)
-}
-
-// ForgeError reports a failed upstream GitHub or Forgejo API request.
-type ForgeError struct {
-	Forge      domain.ForgeKind
-	StatusCode int
-	Message    string
-	Cause      error
-}
-
-func (e *ForgeError) Error() string {
-	if e.Cause != nil {
-		return fmt.Sprintf("forge %s error: %s: %v", e.Forge, e.Message, e.Cause)
-	}
-	return fmt.Sprintf("forge %s error: %s", e.Forge, e.Message)
-}
-
-func (e *ForgeError) Unwrap() error { return e.Cause }
-
-// ForgeRateLimitError reports an HTTP 403/429 rate-limit response from a forge.
-type ForgeRateLimitError struct {
-	ForgeError
-	RetryAfter time.Duration
-	ResetAt    time.Time
-}
-
-// WebhookAuthError reports failed HMAC verification or missing webhook secret.
-type WebhookAuthError struct {
-	Code    string
-	Message string
-}
-
-func (e *WebhookAuthError) Error() string { return e.Code + ": " + e.Message }
-
-// WebhookPayloadError reports malformed or incomplete webhook JSON payloads.
-type WebhookPayloadError struct {
-	Message string
-}
-
-func (e *WebhookPayloadError) Error() string { return e.Message }
+// Type aliases onto canonical control-plane ports and forge contracts keep
+// existing apihttp callers and tests seamlessly compatible.
+type (
+	ForgePR             = ports.ForgePR
+	ForgeClient         = ports.ForgeClient
+	ForgeProvider       = ports.ForgeProvider
+	ForgeError          = ports.ForgeError
+	ForgeRateLimitError = ports.ForgeRateLimitError
+	WebhookAuthError    = ports.WebhookAuthError
+	WebhookPayloadError = forge.WebhookPayloadError
+)
 
 // StoryAttribution pairs a canonical "<change>/<story>" plan key with how it
 // was attributed from a merged pull request.
@@ -136,89 +62,33 @@ type StoryAttribution struct {
 
 // SignGitHubWebhook computes the GitHub X-Hub-Signature-256 header value.
 func SignGitHubWebhook(secret string, rawBody []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(rawBody)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return forge.SignGitHubWebhook(secret, rawBody)
 }
 
 // SignForgejoWebhook computes the Forgejo X-Forgejo-Signature hex digest value.
 func SignForgejoWebhook(secret string, rawBody []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(rawBody)
-	return hex.EncodeToString(mac.Sum(nil))
+	return forge.SignForgejoWebhook(secret, rawBody)
 }
 
 // VerifyWebhookSignature verifies GitHub X-Hub-Signature-256 and/or Forgejo
 // X-Forgejo-Signature / X-Gitea-Signature HMAC-SHA256 headers in constant time.
 // Returns the detected ForgeKind or a *WebhookAuthError fail-closed.
 func VerifyWebhookSignature(rawBody []byte, headers http.Header, secret, forgeHint string) (domain.ForgeKind, error) {
-	if secret == "" {
-		return "", &WebhookAuthError{
-			Code:    "webhook_not_configured",
-			Message: "forge webhook secret is not configured",
-		}
-	}
+	return forge.VerifyWebhookSignature(rawBody, headers, secret, forgeHint)
+}
 
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(rawBody)
-	expectedBytes := mac.Sum(nil)
+// HTTPForgeClient wraps a ports.ForgeProvider backed by control-plane/internal/forge.
+type HTTPForgeClient struct {
+	ports.ForgeProvider
+}
 
-	hubSig := headerLookup(headers, "X-Hub-Signature-256")
-	forgejoSig := headerLookup(headers, "X-Forgejo-Signature")
-	if forgejoSig == "" {
-		forgejoSig = headerLookup(headers, "X-Gitea-Signature")
+// NewHTTPForgeClient constructs an HTTPForgeClient for github or forgejo.
+func NewHTTPForgeClient(kind domain.ForgeKind, baseURL, token string, client *http.Client) (*HTTPForgeClient, error) {
+	provider, err := forge.NewProvider(kind, baseURL, token, client)
+	if err != nil {
+		return nil, err
 	}
-
-	if hubSig == "" && forgejoSig == "" {
-		return "", &WebhookAuthError{
-			Code:    "missing_signature",
-			Message: "missing X-Hub-Signature-256 or X-Forgejo-Signature header",
-		}
-	}
-
-	if hubSig != "" {
-		if len(hubSig) < 7 || !strings.EqualFold(hubSig[:7], "sha256=") {
-			return "", &WebhookAuthError{
-				Code:    "invalid_signature",
-				Message: "X-Hub-Signature-256 must start with sha256=",
-			}
-		}
-		gotHex := strings.TrimSpace(hubSig[7:])
-		gotBytes, err := hex.DecodeString(gotHex)
-		if err != nil || !hmac.Equal(gotBytes, expectedBytes) {
-			return "", &WebhookAuthError{
-				Code:    "invalid_signature",
-				Message: "X-Hub-Signature-256 verification failed",
-			}
-		}
-	}
-
-	if forgejoSig != "" {
-		rawHex := forgejoSig
-		if len(rawHex) >= 7 && strings.EqualFold(rawHex[:7], "sha256=") {
-			rawHex = strings.TrimSpace(rawHex[7:])
-		}
-		gotBytes, err := hex.DecodeString(rawHex)
-		if err != nil || !hmac.Equal(gotBytes, expectedBytes) {
-			return "", &WebhookAuthError{
-				Code:    "invalid_signature",
-				Message: "X-Forgejo-Signature verification failed",
-			}
-		}
-	}
-
-	hint := domain.ForgeKind(strings.ToLower(strings.TrimSpace(forgeHint)))
-	if domain.IsValidForgeKind(hint) {
-		return hint, nil
-	}
-	if forgejoSig != "" ||
-		headerLookup(headers, "X-Forgejo-Event") != "" ||
-		headerLookup(headers, "X-Forgejo-Delivery") != "" ||
-		headerLookup(headers, "X-Gitea-Event") != "" ||
-		headerLookup(headers, "X-Gitea-Delivery") != "" {
-		return domain.ForgeKindForgejo, nil
-	}
-	return domain.ForgeKindGitHub, nil
+	return &HTTPForgeClient{ForgeProvider: provider}, nil
 }
 
 // ExtractPRStoryAttributions returns deduplicated story attributions for a
@@ -630,6 +500,13 @@ type WebhookResult struct {
 	CreatedCount int              `json:"created_count"`
 }
 
+func (s *ForgeSyncService) webhookProvider(kind domain.ForgeKind) (ports.ForgeProvider, error) {
+	if p, ok := s.client.(ports.ForgeProvider); ok && p.Kind() == kind {
+		return p, nil
+	}
+	return forge.WebhookProvider(kind)
+}
+
 func (s *ForgeSyncService) verifyWebhookTenant(rawBody []byte, headers http.Header, forgeHint string) (domain.TenantID, domain.ForgeKind, map[string]struct{}, error) {
 	if len(s.tenantBindings) > 0 {
 		var lastErr error
@@ -705,27 +582,13 @@ func (s *ForgeSyncService) HandleWebhook(
 		return WebhookResult{}, err
 	}
 
-	var payload map[string]any
-	if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
-		return WebhookResult{}, &WebhookPayloadError{Message: "webhook payload must be a valid JSON object"}
+	provider, err := s.webhookProvider(forgeKind)
+	if err != nil {
+		return WebhookResult{}, err
 	}
 
-	eventType := firstHeaderValue(headers, "X-Forgejo-Event", "X-Gitea-Event", "X-GitHub-Event")
-	if eventType == "" {
-		if _, ok := payload["pull_request"].(map[string]any); ok {
-			eventType = "pull_request"
-		}
-	}
-	eventType = strings.ToLower(strings.TrimSpace(eventType))
-
-	bodySum := sha256.Sum256(rawBody)
-	bodySHA := hex.EncodeToString(bodySum[:])
-	deliveryID := firstHeaderValue(headers, "X-Forgejo-Delivery", "X-Gitea-Delivery", "X-GitHub-Delivery")
-	if deliveryID == "" {
-		deliveryID = "sha256:" + bodySHA
-	}
-
-	repo := extractRepoFullName(payload)
+	ev, isPR, parseErr := provider.ParsePullRequestWebhook(headers, rawBody)
+	repo := strings.TrimSpace(ev.Repository)
 	if len(allowedRepos) > 0 && repo != "" {
 		if _, ok := allowedRepos[repo]; !ok {
 			return WebhookResult{}, &WebhookAuthError{
@@ -733,6 +596,21 @@ func (s *ForgeSyncService) HandleWebhook(
 				Message: fmt.Sprintf("repository %q is not bound to verified webhook tenant", repo),
 			}
 		}
+	}
+	if parseErr != nil {
+		return WebhookResult{}, parseErr
+	}
+
+	eventType := forge.WebhookEventType(headers, forgeKind)
+	if eventType == "" && isPR {
+		eventType = "pull_request"
+	}
+
+	bodySum := sha256.Sum256(rawBody)
+	bodySHA := hex.EncodeToString(bodySum[:])
+	deliveryID := strings.TrimSpace(ev.DeliveryID)
+	if deliveryID == "" {
+		deliveryID = "sha256:" + bodySHA
 	}
 
 	var isNew bool
@@ -763,35 +641,25 @@ func (s *ForgeSyncService) HandleWebhook(
 		}, nil
 	}
 
-	if eventType != "" && eventType != "pull_request" {
+	if !isPR {
+		reason := "payload has no pull_request object"
+		if eventType != "" && eventType != "pull_request" {
+			reason = fmt.Sprintf("event %q is not pull_request", eventType)
+		}
 		return WebhookResult{
 			Status:       "ignored",
 			Replayed:     false,
 			Forge:        forgeKind,
 			DeliveryID:   deliveryID,
 			Repository:   repo,
-			Reason:       fmt.Sprintf("event %q is not pull_request", eventType),
+			Reason:       reason,
 			Recorded:     []DeliveryDTO{},
 			CreatedCount: 0,
 		}, nil
 	}
 
-	prMap, ok := payload["pull_request"].(map[string]any)
-	if !ok || prMap == nil {
-		return WebhookResult{
-			Status:       "ignored",
-			Replayed:     false,
-			Forge:        forgeKind,
-			DeliveryID:   deliveryID,
-			Repository:   repo,
-			Reason:       "payload has no pull_request object",
-			Recorded:     []DeliveryDTO{},
-			CreatedCount: 0,
-		}, nil
-	}
-
-	action := strings.ToLower(strings.TrimSpace(stringFromMap(payload, "action")))
-	pr := parseForgePRFromMap(prMap)
+	action := strings.ToLower(strings.TrimSpace(ev.Action))
+	pr := ev.PR
 	if (action != "" && action != "closed" && action != "merged") || !pr.IsMerged() {
 		return WebhookResult{
 			Status:       "ignored",
@@ -805,9 +673,6 @@ func (s *ForgeSyncService) HandleWebhook(
 		}, nil
 	}
 
-	if repo == "" {
-		repo = extractBaseRepoFullName(prMap)
-	}
 	if !strings.Contains(repo, "/") {
 		return WebhookResult{}, &WebhookPayloadError{Message: "merged pull_request payload is missing repository.full_name"}
 	}
@@ -1017,7 +882,7 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 		ts := pr.EffectiveTimestamp()
 		if cursorTS != "" {
 			if ts != "" {
-				cmp := compareRFC3339(ts, cursorTS)
+				cmp := forge.CompareRFC3339(ts, cursorTS)
 				if cmp < 0 || (cmp == 0 && pr.Number <= lastPR) {
 					continue
 				}
@@ -1032,7 +897,7 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 
 	// Process oldest-to-newest so partial failures never skip earlier PRs.
 	sort.Slice(candidates, func(i, j int) bool {
-		if cmp := compareRFC3339(candidates[i].ts, candidates[j].ts); cmp != 0 {
+		if cmp := forge.CompareRFC3339(candidates[i].ts, candidates[j].ts); cmp != 0 {
 			return cmp < 0
 		}
 		return candidates[i].num < candidates[j].num
@@ -1130,10 +995,10 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 		}
 
 		if c.ts != "" {
-			if maxTS == "" || compareRFC3339(c.ts, maxTS) > 0 {
+			if maxTS == "" || forge.CompareRFC3339(c.ts, maxTS) > 0 {
 				maxTS = c.ts
 				maxPR = c.num
-			} else if compareRFC3339(c.ts, maxTS) == 0 && c.num > maxPR {
+			} else if forge.CompareRFC3339(c.ts, maxTS) == 0 && c.num > maxPR {
 				maxPR = c.num
 			}
 		} else if maxTS == "" && c.num > maxPR {
@@ -1318,422 +1183,9 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 	}
 }
 
-// RegisterForgeSyncRoutes mounts the forge sync and webhook endpoints on mux:
-//   - POST /api/v1/forge/sync
-//   - POST /api/v1/webhooks/forge
-//   - POST /api/v1/webhooks/{forge}
-func RegisterForgeSyncRoutes(mux *http.ServeMux, auth *Authenticator, svc *ForgeSyncService) {
-	if svc == nil {
-		return
-	}
-	if auth != nil {
-		mux.Handle("POST /api/v1/forge/sync", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleTriggerForgeSync(w, r, svc)
-		}))))
-	}
-	mux.Handle("POST /api/v1/webhooks/forge", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleForgeWebhook(w, r, svc, "")
-	}))
-	mux.Handle("POST /api/v1/webhooks/{forge}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		forge := strings.ToLower(strings.TrimSpace(r.PathValue("forge")))
-		if forge != string(domain.ForgeKindGitHub) && forge != string(domain.ForgeKindForgejo) {
-			writeError(w, http.StatusNotFound, "unknown_forge", fmt.Sprintf("unsupported forge %q", forge))
-			return
-		}
-		handleForgeWebhook(w, r, svc, forge)
-	}))
-}
-
-func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService) {
-	_, tenantID, ok := requirePrincipalTenant(w, r)
-	if !ok {
-		return
-	}
-	var body struct {
-		Repositories []string `json:"repositories"`
-	}
-	if err := decodeBoundedJSON(r.Body, maxDecisionBodyBytes, &body, true); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	results, err := svc.PollAll(r.Context(), body.Repositories)
-	if err != nil {
-		if _, isForge := errors.AsType[*ForgeError](err); isForge {
-			writeError(w, http.StatusBadGateway, "forge_error", err.Error())
-			return
-		}
-		writeDomainError(w, err)
-		return
-	}
-	var states []domain.ForgeSyncState
-	err = svc.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		states, listErr = repos.Forge.ListForgeSyncStates(r.Context(), "", "")
-		return listErr
-	})
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	stateDTOs := make([]ForgeSyncStateDTO, 0, len(states))
-	for _, st := range states {
-		stateDTOs = append(stateDTOs, toForgeSyncStateDTO(st))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"results":    results,
-		"sync_state": stateDTOs,
-	})
-}
-
-func handleForgeWebhook(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService, forgeHint string) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxWebhookBodyBytes+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "failed to read webhook body")
-		return
-	}
-	if len(raw) > MaxWebhookBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("webhook body exceeds %d bytes", MaxWebhookBodyBytes))
-		return
-	}
-	res, err := svc.HandleWebhook(r.Context(), raw, r.Header, forgeHint)
-	if err != nil {
-		if authErr, ok := errors.AsType[*WebhookAuthError](err); ok {
-			writeError(w, http.StatusUnauthorized, authErr.Code, authErr.Message)
-			return
-		}
-		if payloadErr, ok := errors.AsType[*WebhookPayloadError](err); ok {
-			writeError(w, http.StatusBadRequest, "invalid_payload", payloadErr.Message)
-			return
-		}
-		writeDomainError(w, err)
-		return
-	}
-	code := http.StatusOK
-	if res.CreatedCount > 0 {
-		code = http.StatusAccepted
-	}
-	writeJSON(w, code, res)
-}
-
 // ---------------------------------------------------------------------------
-// HTTP Forge Clients (GitHub & Forgejo)
+// Package-shared map/string helpers (used by spec_prs.go and projects_graph.go)
 // ---------------------------------------------------------------------------
-
-// HTTPForgeClient implements ForgeClient over HTTP for GitHub or Forgejo.
-type HTTPForgeClient struct {
-	kind     domain.ForgeKind
-	baseURL  string
-	token    string
-	pageSize int
-	client   *http.Client
-	nowFn    func() time.Time
-}
-
-// NewHTTPForgeClient constructs an HTTPForgeClient for github or forgejo.
-func NewHTTPForgeClient(kind domain.ForgeKind, baseURL, token string, client *http.Client) (*HTTPForgeClient, error) {
-	if !domain.IsValidForgeKind(kind) {
-		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid forge kind %q", kind))
-	}
-	cleanURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if cleanURL == "" {
-		if kind == domain.ForgeKindGitHub {
-			cleanURL = "https://api.github.com"
-		} else {
-			return nil, domain.NewError(domain.ErrCodeValidation, "forgejo requires a base URL")
-		}
-	}
-	if !strings.HasPrefix(cleanURL, "http://") && !strings.HasPrefix(cleanURL, "https://") {
-		return nil, domain.NewError(domain.ErrCodeValidation, "forge base URL must start with http:// or https://")
-	}
-	if client == nil {
-		client = &http.Client{Timeout: defaultForgeHTTPTimeout}
-	}
-	return &HTTPForgeClient{
-		kind:     kind,
-		baseURL:  cleanURL,
-		token:    strings.TrimSpace(token),
-		pageSize: 50,
-		client:   client,
-		nowFn:    time.Now,
-	}, nil
-}
-
-// Kind returns the forge kind ("github" or "forgejo").
-func (c *HTTPForgeClient) Kind() domain.ForgeKind { return c.kind }
-
-// PullsSince paginates closed PRs sorted by recent update and stops once PR
-// timestamps fall before since.
-func (c *HTTPForgeClient) PullsSince(ctx context.Context, repository, since string) ([]ForgePR, error) {
-	owner, repo, ok := strings.Cut(strings.TrimSpace(repository), "/")
-	if !ok || owner == "" || repo == "" {
-		return nil, &ForgeError{Forge: c.kind, Message: fmt.Sprintf("invalid repository %q", repository)}
-	}
-	if c.kind == domain.ForgeKindGitHub {
-		return c.githubPullsSince(ctx, owner, repo, since)
-	}
-	return c.forgejoPullsSince(ctx, owner, repo, since)
-}
-
-func (c *HTTPForgeClient) githubPullsSince(ctx context.Context, owner, repo, since string) ([]ForgePR, error) {
-	nextURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=closed&sort=updated&direction=desc&per_page=100",
-		c.baseURL, url.PathEscape(owner), url.PathEscape(repo))
-	var out []ForgePR
-	for nextURL != "" {
-		raw, hdr, err := c.doGet(ctx, nextURL)
-		if err != nil {
-			return nil, err
-		}
-		var items []map[string]any
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, &ForgeError{Forge: c.kind, Message: "invalid pull list JSON", Cause: err}
-		}
-		if len(items) == 0 {
-			break
-		}
-		reachedCursor := false
-		for _, m := range items {
-			pr := parseForgePRFromMap(m)
-			ts := pr.EffectiveTimestamp()
-			if since != "" && ts != "" && compareRFC3339(ts, since) < 0 {
-				reachedCursor = true
-				break
-			}
-			out = append(out, pr)
-		}
-		if reachedCursor {
-			break
-		}
-		nextURL = parseNextLink(hdr.Get("Link"))
-	}
-	return out, nil
-}
-
-func (c *HTTPForgeClient) forgejoPullsSince(ctx context.Context, owner, repo, since string) ([]ForgePR, error) {
-	pageSize := c.pageSize
-	if pageSize <= 0 {
-		pageSize = 50
-	}
-	var out []ForgePR
-	for page := 1; page <= 100; page++ {
-		endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls?state=closed&sort=recentupdate&limit=%d&page=%d",
-			c.baseURL, url.PathEscape(owner), url.PathEscape(repo), pageSize, page)
-		raw, _, err := c.doGet(ctx, endpoint)
-		if err != nil {
-			return nil, err
-		}
-		var items []map[string]any
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, &ForgeError{Forge: c.kind, Message: "invalid pull list JSON", Cause: err}
-		}
-		if len(items) == 0 {
-			break
-		}
-		reachedCursor := false
-		for _, m := range items {
-			pr := parseForgePRFromMap(m)
-			ts := pr.EffectiveTimestamp()
-			if since != "" && ts != "" && compareRFC3339(ts, since) < 0 {
-				reachedCursor = true
-				break
-			}
-			out = append(out, pr)
-		}
-		if reachedCursor || len(items) < pageSize {
-			break
-		}
-	}
-	return out, nil
-}
-
-// CommitMessage fetches the commit message for sha from GitHub or Forgejo.
-func (c *HTTPForgeClient) CommitMessage(ctx context.Context, repository, sha string) (string, error) {
-	owner, repo, ok := strings.Cut(strings.TrimSpace(repository), "/")
-	if !ok || owner == "" || repo == "" {
-		return "", &ForgeError{Forge: c.kind, Message: fmt.Sprintf("invalid repository %q", repository)}
-	}
-	cleanSHA := strings.TrimSpace(sha)
-	if cleanSHA == "" {
-		return "", nil
-	}
-	var endpoint string
-	if c.kind == domain.ForgeKindGitHub {
-		endpoint = fmt.Sprintf("%s/repos/%s/%s/commits/%s", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(cleanSHA))
-	} else {
-		endpoint = fmt.Sprintf("%s/api/v1/repos/%s/%s/git/commits/%s", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(cleanSHA))
-	}
-	raw, _, err := c.doGet(ctx, endpoint)
-	if err != nil {
-		return "", err
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", &ForgeError{Forge: c.kind, Message: "invalid commit JSON", Cause: err}
-	}
-	if commitObj, ok := doc["commit"].(map[string]any); ok {
-		return stringFromMap(commitObj, "message"), nil
-	}
-	return stringFromMap(doc, "message"), nil
-}
-
-func (c *HTTPForgeClient) doGet(ctx context.Context, endpoint string) ([]byte, http.Header, error) {
-	baseParsed, err := url.Parse(c.baseURL)
-	if err != nil {
-		return nil, nil, &ForgeError{Forge: c.kind, Message: "invalid forge base URL", Cause: err}
-	}
-	targetParsed, err := url.Parse(endpoint)
-	if err != nil || !strings.EqualFold(targetParsed.Scheme, baseParsed.Scheme) || !strings.EqualFold(targetParsed.Host, baseParsed.Host) {
-		return nil, nil, &ForgeError{Forge: c.kind, Message: "refused cross-origin forge endpoint"}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetParsed.String(), http.NoBody) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
-	if err != nil {
-		return nil, nil, &ForgeError{Forge: c.kind, Message: "build request failed", Cause: err}
-	}
-	if c.kind == domain.ForgeKindGitHub {
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		if c.token != "" {
-			req.Header.Set("Authorization", "Bearer "+c.token)
-		}
-	} else {
-		req.Header.Set("Accept", "application/json")
-		if c.token != "" {
-			req.Header.Set("Authorization", "token "+c.token)
-		}
-	}
-
-	resp, err := c.client.Do(req) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
-	if err != nil {
-		return nil, nil, &ForgeError{Forge: c.kind, Message: "request failed", Cause: err}
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxForgeResponseBytes))
-	if err != nil {
-		return nil, nil, &ForgeError{Forge: c.kind, StatusCode: resp.StatusCode, Message: "read response failed", Cause: err}
-	}
-	if resp.StatusCode == http.StatusTooManyRequests ||
-		(resp.StatusCode == http.StatusForbidden && (resp.Header.Get("X-RateLimit-Remaining") == "0" || strings.Contains(strings.ToLower(string(body)), "rate limit"))) {
-		retryAfter, resetAt := parseRateLimitHeaders(resp.Header, c.nowFn().UTC())
-		return nil, resp.Header, &ForgeRateLimitError{
-			ForgeError: ForgeError{
-				Forge:      c.kind,
-				StatusCode: resp.StatusCode,
-				Message:    fmt.Sprintf("HTTP %d rate limited", resp.StatusCode),
-			},
-			RetryAfter: retryAfter,
-			ResetAt:    resetAt,
-		}
-	}
-	if resp.StatusCode >= 400 {
-		return nil, resp.Header, &ForgeError{
-			Forge:      c.kind,
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("HTTP %d from %s", resp.StatusCode, endpoint),
-		}
-	}
-	return body, resp.Header, nil
-}
-
-func parseRateLimitHeaders(hdr http.Header, now time.Time) (time.Duration, time.Time) {
-	var retryAfter time.Duration
-	if raw := strings.TrimSpace(hdr.Get("Retry-After")); raw != "" {
-		if secs, err := strconv.ParseFloat(raw, 64); err == nil && secs > 0 {
-			retryAfter = time.Duration(secs * float64(time.Second))
-		} else if t, err := http.ParseTime(raw); err == nil && t.After(now) {
-			retryAfter = t.Sub(now)
-		}
-	}
-	var resetAt time.Time
-	if raw := strings.TrimSpace(hdr.Get("X-RateLimit-Reset")); raw != "" {
-		if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 {
-			resetAt = time.Unix(epoch, 0).UTC()
-		}
-	}
-	return retryAfter, resetAt
-}
-
-func parseNextLink(linkHeader string) string {
-	if m := reLinkNext.FindStringSubmatch(linkHeader); len(m) == 2 {
-		return strings.TrimSpace(m[1])
-	}
-	return ""
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-func parseForgePRFromMap(m map[string]any) ForgePR {
-	pr := ForgePR{
-		Number:         intFromMap(m, "number"),
-		Title:          stringFromMap(m, "title"),
-		Body:           stringFromMap(m, "body"),
-		State:          stringFromMap(m, "state"),
-		MergedAt:       stringFromMap(m, "merged_at"),
-		UpdatedAt:      stringFromMap(m, "updated_at"),
-		ClosedAt:       stringFromMap(m, "closed_at"),
-		HTMLURL:        stringFromMap(m, "html_url"),
-		URL:            stringFromMap(m, "url"),
-		MergeCommitSHA: stringFromMap(m, "merge_commit_sha"),
-	}
-	if b, ok := m["merged"].(bool); ok {
-		pr.Merged = b
-	}
-	if head, ok := m["head"].(map[string]any); ok {
-		pr.HeadBranch = stringFromMap(head, "ref")
-	}
-	if mc, ok := m["merge_commit"].(map[string]any); ok {
-		pr.MergeCommitMessage = stringFromMap(mc, "message")
-	}
-	return pr
-}
-
-func extractRepoFullName(payload map[string]any) string {
-	if repoObj, ok := payload["repository"].(map[string]any); ok {
-		return strings.TrimSpace(stringFromMap(repoObj, "full_name"))
-	}
-	return ""
-}
-
-func extractBaseRepoFullName(prMap map[string]any) string {
-	base, ok := prMap["base"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	repoObj, ok := base["repo"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(stringFromMap(repoObj, "full_name"))
-}
-
-func headerLookup(h http.Header, name string) string {
-	if h == nil {
-		return ""
-	}
-	if v := strings.TrimSpace(h.Get(name)); v != "" {
-		return v
-	}
-	for k, vals := range h {
-		if strings.EqualFold(k, name) {
-			for _, v := range vals {
-				if trimmed := strings.TrimSpace(v); trimmed != "" {
-					return trimmed
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func firstHeaderValue(h http.Header, keys ...string) string {
-	for _, k := range keys {
-		if v := headerLookup(h, k); v != "" {
-			return v
-		}
-	}
-	return ""
-}
 
 func stringFromMap(m map[string]any, key string) string {
 	if m == nil {
@@ -1769,32 +1221,4 @@ func firstNonEmptyString(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func compareRFC3339(left, right string) int {
-	lt, lOK := parseTimestamp(left)
-	rt, rOK := parseTimestamp(right)
-	if lOK && rOK {
-		if lt.Before(rt) {
-			return -1
-		}
-		if lt.After(rt) {
-			return 1
-		}
-		return 0
-	}
-	return strings.Compare(strings.TrimSpace(left), strings.TrimSpace(right))
-}
-
-func parseTimestamp(raw string) (time.Time, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return time.Time{}, false
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC(), true
-		}
-	}
-	return time.Time{}, false
 }
