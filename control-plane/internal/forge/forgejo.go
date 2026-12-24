@@ -1,0 +1,168 @@
+package forge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+)
+
+var _ ports.ForgeProvider = (*ForgejoProvider)(nil)
+
+// ForgejoProvider implements ports.ForgeProvider for the Forgejo/Gitea REST API
+// and Forgejo/Gitea pull_request webhooks.
+type ForgejoProvider struct {
+	http     httpClient
+	pageSize int
+}
+
+// NewForgejoProvider constructs a ForgejoProvider targeting baseURL.
+func NewForgejoProvider(baseURL, token string, client *http.Client) (*ForgejoProvider, error) {
+	hc, err := newHTTPClient(domain.ForgeKindForgejo, baseURL, token, client)
+	if err != nil {
+		return nil, err
+	}
+	return &ForgejoProvider{
+		http:     hc,
+		pageSize: DefaultPageSize,
+	}, nil
+}
+
+// Kind returns domain.ForgeKindForgejo.
+func (p *ForgejoProvider) Kind() domain.ForgeKind {
+	return domain.ForgeKindForgejo
+}
+
+// PullsSince paginates closed Forgejo/Gitea pull requests sorted by recent
+// update and stops once timestamps precede since.
+func (p *ForgejoProvider) PullsSince(ctx context.Context, repository, since string) ([]ports.ForgePR, error) {
+	owner, repo, err := splitRepository(domain.ForgeKindForgejo, repository)
+	if err != nil {
+		return nil, err
+	}
+	if p.http.baseURL == "" {
+		return nil, &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "forge base URL is not configured"}
+	}
+	pageSize := p.pageSize
+	if pageSize <= 0 {
+		pageSize = DefaultPageSize
+	}
+
+	var out []ports.ForgePR
+	for page := 1; page <= maxPaginationPages; page++ {
+		endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls?state=closed&sort=recentupdate&limit=%d&page=%d",
+			p.http.baseURL, url.PathEscape(owner), url.PathEscape(repo), pageSize, page)
+		raw, _, err := p.http.doGet(ctx, endpoint, p.setHeaders)
+		if err != nil {
+			return nil, err
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "invalid pull list JSON", Cause: err}
+		}
+		if len(items) == 0 {
+			break
+		}
+		reachedCursor := false
+		for _, m := range items {
+			pr := ParsePRFromMap(m)
+			ts := pr.EffectiveTimestamp()
+			if since != "" && ts != "" && CompareRFC3339(ts, since) < 0 {
+				reachedCursor = true
+				break
+			}
+			out = append(out, pr)
+		}
+		if reachedCursor || len(items) < pageSize {
+			break
+		}
+	}
+	return out, nil
+}
+
+// CommitMessage fetches the commit message for sha from Forgejo/Gitea.
+func (p *ForgejoProvider) CommitMessage(ctx context.Context, repository, sha string) (string, error) {
+	owner, repo, err := splitRepository(domain.ForgeKindForgejo, repository)
+	if err != nil {
+		return "", err
+	}
+	cleanSHA := strings.TrimSpace(sha)
+	if cleanSHA == "" {
+		return "", nil
+	}
+	if p.http.baseURL == "" {
+		return "", &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "forge base URL is not configured"}
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/git/commits/%s",
+		p.http.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(cleanSHA))
+	raw, _, err := p.http.doGet(ctx, endpoint, p.setHeaders)
+	if err != nil {
+		return "", err
+	}
+	return decodeCommitMessage(domain.ForgeKindForgejo, raw)
+}
+
+// VerifyWebhookSignature verifies X-Forgejo-Signature, X-Gitea-Signature,
+// and/or X-Hub-Signature-256 HMAC-SHA256 headers in constant time. Every
+// present signature header must match; missing secret or missing headers fail
+// closed.
+func (p *ForgejoProvider) VerifyWebhookSignature(headers http.Header, body []byte, secret string) error {
+	if secret == "" {
+		return &ports.WebhookAuthError{
+			Code:    "webhook_not_configured",
+			Message: "forge webhook secret is not configured",
+		}
+	}
+	forgejoSig := FirstHeaderValue(headers, "X-Forgejo-Signature", "X-Gitea-Signature")
+	hubSig := HeaderLookup(headers, "X-Hub-Signature-256")
+	if forgejoSig == "" && hubSig == "" {
+		return &ports.WebhookAuthError{
+			Code:    "missing_signature",
+			Message: "missing X-Forgejo-Signature, X-Gitea-Signature, or X-Hub-Signature-256 header",
+		}
+	}
+
+	expectedBytes := computeHMACSHA256(secret, body)
+	if forgejoSig != "" {
+		rawHex := forgejoSig
+		if len(rawHex) >= 7 && strings.EqualFold(rawHex[:7], "sha256=") {
+			rawHex = strings.TrimSpace(rawHex[7:])
+		}
+		if !verifyHMACSHA256Hex(expectedBytes, rawHex) {
+			return &ports.WebhookAuthError{
+				Code:    "invalid_signature",
+				Message: "X-Forgejo-Signature verification failed",
+			}
+		}
+	}
+	if hubSig != "" {
+		if err := verifyHubSignature256(hubSig, expectedBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ParsePullRequestWebhook decodes a Forgejo/Gitea pull_request webhook payload
+// into a normalized ports.WebhookPREvent.
+func (p *ForgejoProvider) ParsePullRequestWebhook(headers http.Header, body []byte) (ports.WebhookPREvent, bool, error) {
+	return parsePullRequestWebhook(
+		domain.ForgeKindForgejo,
+		headers,
+		body,
+		[]string{"X-Forgejo-Event", "X-Gitea-Event", "X-GitHub-Event"},
+		[]string{"X-Forgejo-Delivery", "X-Gitea-Delivery", "X-GitHub-Delivery"},
+	)
+}
+
+func (p *ForgejoProvider) setHeaders(req *http.Request) {
+	req.Header.Set("Accept", "application/json")
+	if p.http.token != "" {
+		req.Header.Set("Authorization", "token "+p.http.token)
+	}
+}
