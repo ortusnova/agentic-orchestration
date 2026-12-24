@@ -35,7 +35,7 @@ const (
 	credential   = "the-credential-nono-holds"
 )
 
-// fakeSortie answers token introspection as Sortie does.
+// fakeSortie answers token introspection as control-plane does.
 type fakeSortie struct {
 	*httptest.Server
 	mu     sync.Mutex
@@ -279,7 +279,7 @@ func newHarnessWith(t *testing.T, configure func(*harness, *Config)) *harness {
 	h := &harness{t: t, sortie: newFakeSortie(t), ca: newTestCA(t), log: &syncBuffer{}}
 	h.nono = startFakeNono(t, h.ca)
 	cfg := Config{
-		Sortie:           h.sortie.URL,
+		ControlPlane:     h.sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             h.nono.addr,
 		NonoPassFile:     writeSecret(t, "nono-pass", h.nono.pass),
@@ -410,10 +410,10 @@ func TestOnlyConnect(t *testing.T) {
 	}
 }
 
-// While Sortie cannot answer, as while it restarts, nothing is admitted,
+// While control-plane cannot answer, as while it restarts, nothing is admitted,
 // and the answer is 503, not 407: the worker dials again and keeps its
 // machine, where a refusal would tell it the job is gone.
-func TestSortieDownIsUnavailableNotRefused(t *testing.T) {
+func TestControlPlaneDownIsUnavailableNotRefused(t *testing.T) {
 	h := newHarness(t)
 	tok := h.sortie.mint("ONS-7", Flow)
 	h.sortie.Close()
@@ -430,17 +430,17 @@ func TestSortieDownIsUnavailableNotRefused(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
-		t.Errorf("with Sortie down: %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+		t.Errorf("with control-plane down: %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	if resp.Header.Get("Proxy-Authenticate") != "" {
-		t.Error("with Sortie down the gate asked for another token, as for a refused one")
+		t.Error("with control-plane down the gate asked for another token, as for a refused one")
 	}
 	if seen := h.nono.seen(); len(seen) != 0 {
-		t.Errorf("nono was reached with Sortie down: %v", seen)
+		t.Errorf("nono was reached with control-plane down: %v", seen)
 	}
 	// A request without a token is still refused: there is nothing to check.
 	if status := h.connect("api.anthropic.com:443", ""); status != http.StatusProxyAuthRequired {
-		t.Errorf("no token with Sortie down: %d, want 407", status)
+		t.Errorf("no token with control-plane down: %d, want 407", status)
 	}
 }
 
@@ -493,13 +493,13 @@ func TestLiveProofConfig(t *testing.T) {
 		"the kit's":    {Nono: "127.0.0.1:7690", JobsFile: "/x/active"},
 		"no jobs file": {Nono: "127.0.0.1:7691"},
 	} {
-		_, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler))
+		_, err := New(Config{ControlPlane: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler))
 		if err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 	lp := &LiveProof{Nono: "127.0.0.1:7691", JobsFile: "/x/active"}
-	if _, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler)); err != nil {
+	if _, err := New(Config{ControlPlane: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler)); err != nil {
 		t.Errorf("a live-proof nono: %v", err)
 	}
 }

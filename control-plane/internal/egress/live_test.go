@@ -23,7 +23,7 @@ import (
 // TestLiveNono runs the nono scenarios against the real thing: the pinned
 // nono with the control plane's egress profile (../../nono), the credential
 // hosts alone, and the real credentials, through the gate, with a fake
-// Sortie for introspection. It reaches api.anthropic.com, so it runs only
+// control-plane for introspection. It reaches api.anthropic.com, so it runs only
 // from deploy/test-egress-live.sh on a worker host, which sets CP_EGRESS_LIVE_NONO to
 // the nono binary and the CP_EGRESS_* credentials as run-nono.sh does.
 func TestLiveNono(t *testing.T) {

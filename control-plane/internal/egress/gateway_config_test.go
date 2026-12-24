@@ -383,7 +383,7 @@ func newGatewayTestGate(t *testing.T, raw string) (*Gate, *fakeSortie, *syncBuff
 	certFile, keyFile := writeTestCAPEM(t, newTestCA(t))
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             "nono:7690",
 		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),

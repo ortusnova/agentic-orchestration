@@ -337,7 +337,7 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		Sortie:             sortie.URL,
+		ControlPlane:       sortie.URL,
 		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
 		Nono:               nono.addr,
 		NonoPassFile:       writeSecret(t, "nono-pass", nono.pass),
@@ -661,7 +661,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 	}`)
 
 	g, err := New(Config{
-		Sortie:             sortie.URL,
+		ControlPlane:       sortie.URL,
 		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
 		Nono:               "127.0.0.1:7690",
 		NonoPassFile:       writeSecret(t, "nono-pass", "pass"),
@@ -831,7 +831,7 @@ func TestSessionFlowRequiresVerifiedPrincipalAndSessionID(t *testing.T) {
 	}`)
 
 	g, err := New(Config{
-		Sortie:             sortie.URL,
+		ControlPlane:       sortie.URL,
 		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
 		Nono:               "127.0.0.1:7690",
 		NonoPassFile:       writeSecret(t, "nono-pass", "pass"),

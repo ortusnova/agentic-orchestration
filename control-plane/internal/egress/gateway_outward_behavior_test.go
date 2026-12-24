@@ -848,7 +848,7 @@ func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
 	  "aliases": {"local": [{"backend": "local", "model": "local-model"}]}
 	}`)
 	g, err := New(Config{
-		Sortie:           sortie.URL,
+		ControlPlane:     sortie.URL,
 		ControlTokenFile: ctrlFile,
 		Nono:             "127.0.0.1:7690",
 		NonoPassFile:     passFile,

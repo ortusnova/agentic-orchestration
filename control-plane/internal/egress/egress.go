@@ -1,7 +1,7 @@
 // Package egress is the egress gate: the service behind Pomerium's
 // egress route. Pomerium has admitted the worker by its client
 // certificate and named it in the identity header; the gate admits each
-// CONNECT only when Sortie's token introspection says its job token is
+// CONNECT only when control-plane token introspection says its job token is
 // live and granted for the egress flow, logs it with the worker, job and
 // attempt, and tunnels it through nono's proxy, which holds the
 // credentials and decides the host. Its route picks the nono: an attempt
@@ -77,8 +77,8 @@ type Config struct {
 	// /api/v1/tokens/forge-token hydration). Takes precedence over deprecated
 	// Sortie when set.
 	ControlPlane string
-	// Sortie is a deprecated alias for ControlPlane kept for backward
-	// compatibility until Step C4/D1 retires legacy compose/livetest flags.
+	// Sortie is a deprecated alias for ControlPlane retained while AEL-pinned
+	// verifier TestWorkClassPolicyWiring still references it.
 	Sortie string
 	// ControlToken optionally supplies the control bearer secret in memory
 	// (used in --role=all or tests). Takes precedence over ControlTokenFile.
@@ -118,7 +118,7 @@ type Config struct {
 	WorkClasses *workclass.Catalog
 	// GatewayInternalTokenFile optionally points to a bearer token secret file
 	// authenticating cluster-internal control-plane services (such as org-context)
-	// on /v1/llm/* routes without X-Sortie-Worker-Identity. SORTIE_CONTROL_TOKEN
+	// on /v1/llm/* routes without X-Sortie-Worker-Identity. AO_CONTROL_TOKEN
 	// (ControlTokenFile) is always accepted for internal /v1/llm/* callers.
 	GatewayInternalTokenFile string
 	// GatewayInternalTokens optionally supplies in-memory internal gateway bearer
@@ -193,7 +193,7 @@ func (gr Grant) EffectiveJob() string {
 }
 
 // Workstream returns the authoritative workstream identifier for this grant,
-// falling back to EffectiveJob when Sortie did not assign a separate workstream_id.
+// falling back to EffectiveJob when control-plane did not assign a separate workstream_id.
 func (gr Grant) Workstream() string {
 	if ws := strings.TrimSpace(gr.WorkstreamID); ws != "" {
 		return ws
@@ -633,14 +633,14 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pipe(client, buf.Reader, upstream, br)
 }
 
-// admit asks Sortie what token grants, and admits only an egress grant.
-// An error means Sortie could not answer, as while it restarts: nothing
+// admit asks control-plane what token grants, and admits only an egress grant.
+// An error means control-plane could not answer, as while it restarts: nothing
 // is admitted, but the token is not refused either.
 func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
 	return g.admitFlow(ctx, token, Flow)
 }
 
-// admitGateway asks Sortie (or the configured session introspector) what token
+// admitGateway asks control-plane (or the configured session introspector) what token
 // grants for /v1/llm/* gateway calls, admitting scoped llm, session, and egress
 // flow tokens. Session-flow tokens must carry a verified principal and session_id.
 func (g *Gate) admitGateway(ctx context.Context, token string) (Grant, bool, error) {
@@ -684,12 +684,12 @@ func (g *Gate) admitFlow(ctx context.Context, token string, allowed ...string) (
 	return *grant, true, nil
 }
 
-// unavailable answers a CONNECT whose token Sortie could not check. It is
+// unavailable answers a CONNECT whose token control-plane could not check. It is
 // 503, which a worker retries while keeping its machine; a 407 would tell
 // it the control plane no longer knows the job.
 func unavailable(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
-	http.Error(w, "Sortie cannot check the job token now; try again", http.StatusServiceUnavailable)
+	http.Error(w, "control-plane cannot check the job token now; try again", http.StatusServiceUnavailable)
 }
 
 // route returns the nono that serves grant's CONNECT for host, and the
