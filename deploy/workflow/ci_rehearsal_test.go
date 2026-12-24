@@ -105,7 +105,6 @@ func TestThisRepositoryDeclaresCIRehearsalPolicy(t *testing.T) {
 		".ael/**",
 		"docs/**",
 		"specs/**",
-		"sortie/**",
 		"*.md",
 		"LICENSE*",
 	}

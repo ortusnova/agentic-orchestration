@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Sourced by deploy.sh, and by test-smolvm-version.sh.
 
-# The oldest smolvm release Sortie accepts. There is no upper bound.
+# The oldest smolvm release the platform accepts. There is no upper bound.
 SMOLVM_MIN=1.32.4
 
 # smolvm_version_ok: the smolvm on PATH is SMOLVM_MIN or later. It prints

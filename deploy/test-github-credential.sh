@@ -3,7 +3,7 @@
 # Checks the job machine's git credential for GitHub (pack/gitconfig-github,
 # pack/git-credential-sortie-github): git, through an HTTPS proxy as a
 # machine's egress is, sends for https://github.com/<owner>/... the
-# placeholder Sortie bound for that owner, SORTIE_GITHUB_TOKEN_<OWNER>, and
+# placeholder the worker bound for that owner, SORTIE_GITHUB_TOKEN_<OWNER>, and
 # nothing for an owner the job is granted nothing on. A fake proxy takes
 # the CONNECT, plays github.com with a test certificate, and records what
 # git sent. No network.

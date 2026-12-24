@@ -67,7 +67,7 @@ The `base` layer's Debian packages come from the mirrors at build time. apt chec
 
 No layer holds a credential, a token, or an API key. The opencode config in `base` sets policy only. Credentials are bound to a machine when it is created, never baked into a pack.
 
-Each layer appends its name to `SORTIE_STACK_LAYERS`. In a machine built from `layers = ["go", "node"]` it is `base+go+node`.
+Each layer appends its name to `SORTIE_STACK_LAYERS` (legacy env var name preserved for pack compatibility). In a machine built from `layers = ["go", "node"]` it is `base+go+node`.
 
 ### Writing a library layer
 

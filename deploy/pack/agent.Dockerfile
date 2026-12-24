@@ -5,8 +5,8 @@ FROM ${BASE}
 COPY install-harness.sh install-opencode-plugins.sh agent-acp agent-usage sortie-usage.js claude-settings.json git-credential-sortie-github gitconfig-github opencode.json check-tools.sh /opt/stage0-harness/
 RUN chmod 0755 /opt/stage0-harness/check-tools.sh \
  && /opt/stage0-harness/install-harness.sh root /root
-# The linters `make lint` runs in Go and shell repositories (sortie,
-# agentic-orchestration, homelab).
+# The linters `make lint` runs in Go and shell repositories
+# (agentic-orchestration, homelab).
 ARG GOLANGCI_LINT_VERSION=2.15.0
 ARG GOLANGCI_LINT_SHA256=9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea
 ARG SHELLCHECK_VERSION=0.11.0

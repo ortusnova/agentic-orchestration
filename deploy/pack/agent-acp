@@ -1,7 +1,8 @@
 #!/bin/sh
-# The one ACP agent command of the worker pack. Sortie sets SORTIE_RULE to the
-# dispatch rule a run was dispatched under: a rule whose name starts with
-# "claude" runs Claude Code (claude-agent-acp), anything else opencode.
+# The one ACP agent command of the worker pack. The worker runtime sets
+# SORTIE_RULE (legacy env var name) to the dispatch rule a run was dispatched
+# under: a rule whose name starts with "claude" runs Claude Code
+# (claude-agent-acp), anything else opencode.
 #
 # The pack's opencode.json carries NO hardcoded model provider, model ID, or
 # plugin. When WORKER_LLM_URL is set (provider-blind gateway mode) or an

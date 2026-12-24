@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ortusnova/sortie/blob/main/docs/egress.schema.json",
-  "title": "Sortie egress policy",
+  "$id": "https://github.com/ortusnova/agentic-orchestration/blob/main/deploy/workflow/testdata/egress.schema.json",
+  "title": "Sandbox egress policy",
   "description": "The egress of a repository's jobs, in .sandbox/egress.yaml at the repository root, and the hosts of the agent harness. Duplicate entries (the same host, the same udp cidr and port, or the same private cidr), CIDRs with host bits set, port ranges that start above their end, and addresses with an octet above 255 are also refused.",
   "type": "object",
   "additionalProperties": false,
