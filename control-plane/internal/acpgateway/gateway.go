@@ -44,10 +44,8 @@ type Config struct {
 	// Drivers overrides DefaultDrivers() when non-nil.
 	Drivers *DriverRegistry
 	// ControlPlaneURL is control-plane's internal base URL for
-	// /api/v1/tokens/introspect. Takes precedence over deprecated SortieURL.
+	// /api/v1/tokens/introspect.
 	ControlPlaneURL string
-	// SortieURL is a deprecated alias for ControlPlaneURL retained until Step C4/D1.
-	SortieURL string
 	// ControlToken is the shared control token authenticating /v1/acp/session,
 	// /v1/acp/breaker/reset, /v1/sandbox/register, and control-plane introspection.
 	ControlToken string
@@ -74,10 +72,8 @@ type Config struct {
 	// proxy (for tests).
 	ProxyDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// ControlPlaneHTTPClient optionally overrides the HTTP client used to call
-	// control-plane introspection (takes precedence over deprecated SortieHTTPClient).
+	// control-plane introspection.
 	ControlPlaneHTTPClient *http.Client
-	// SortieHTTPClient is a deprecated alias for ControlPlaneHTTPClient.
-	SortieHTTPClient *http.Client
 	// PricingFile optionally points to a versioned JSON pricing table used to
 	// compute cost_usd for billing_mode="api" agents/policies.
 	PricingFile string
@@ -146,7 +142,7 @@ type Gateway struct {
 	egressHTTPClient  *http.Client
 	credBaseDir       string
 	otlp              *otlpExporter
-	introspector      *SortieIntrospector
+	introspector      *TokenIntrospector
 	pricing           *billing.PricingConfig
 	estimator         *QuotaEstimator
 	usageMu           sync.Mutex
@@ -205,12 +201,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		controlToken = tok
 	}
 
-	controlPlaneURL := cmp.Or(strings.TrimSpace(cfg.ControlPlaneURL), strings.TrimSpace(cfg.SortieURL))
-	introspectClient := cfg.ControlPlaneHTTPClient
-	if introspectClient == nil {
-		introspectClient = cfg.SortieHTTPClient
-	}
-	introspector, err := NewTokenIntrospector(controlPlaneURL, controlToken, cfg.AllowedTunnelFlows, introspectClient)
+	introspector, err := NewTokenIntrospector(strings.TrimSpace(cfg.ControlPlaneURL), controlToken, cfg.AllowedTunnelFlows, cfg.ControlPlaneHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -706,13 +697,13 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 	if !matchesTokenDigest(r, g.controlDigest) {
 		grant, err := g.introspector.Introspect(r.Context(), jobTok)
 		if err != nil {
-			g.log.Warn("acp-gateway tunnel: sortie introspection unavailable",
+			g.log.Warn("acp-gateway tunnel: control-plane token introspection unavailable",
 				slog.String("worker", worker),
 				slog.String("job_id", key.JobID),
 				slog.String("error", err.Error()),
 			)
 			w.Header().Set("Retry-After", "1")
-			writeJSONError(w, http.StatusServiceUnavailable, "sortie token introspection unavailable")
+			writeJSONError(w, http.StatusServiceUnavailable, "control-plane token introspection unavailable")
 			return
 		}
 		if grant == nil {
@@ -903,7 +894,7 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Request) (*SortieGrant, bool) {
+func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Request) (*TokenGrant, bool) {
 	tok := bearerToken(r.Header.Get("Authorization"))
 	if tok == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
@@ -915,12 +906,12 @@ func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Req
 	}
 	grant, err := g.introspector.Introspect(r.Context(), tok)
 	if err != nil {
-		g.log.Warn("acp-gateway sandbox: sortie introspection unavailable",
+		g.log.Warn("acp-gateway sandbox: control-plane token introspection unavailable",
 			slog.String("method", r.Method),
 			slog.String("error", err.Error()),
 		)
 		w.Header().Set("Retry-After", "1")
-		writeJSONError(w, http.StatusServiceUnavailable, "sortie token introspection unavailable")
+		writeJSONError(w, http.StatusServiceUnavailable, "control-plane token introspection unavailable")
 		return nil, false
 	}
 	if grant == nil {
@@ -931,7 +922,7 @@ func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Req
 	return grant, true
 }
 
-func (g *Gateway) authorizeSandboxRegisterScope(w http.ResponseWriter, r *http.Request, grant *SortieGrant, key SandboxKey) bool {
+func (g *Gateway) authorizeSandboxRegisterScope(w http.ResponseWriter, r *http.Request, grant *TokenGrant, key SandboxKey) bool {
 	if grant == nil {
 		return true
 	}

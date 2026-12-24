@@ -559,7 +559,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	bao.Put("bob", "agy", map[string]any{
 		"files":                map[string]any{"oauth_creds.json": `{"access_token":"bob-agy"}`},
 		"allow_delegation":     true,
-		"delegated_principals": []any{"service:sortie"},
+		"delegated_principals": []any{"service:ao-dispatcher"},
 	})
 	bao.Put("bob", "codex-sub", map[string]any{
 		"files":            map[string]any{"oauth.json": `{"access_token":"bob-codex"}`},
@@ -653,7 +653,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
@@ -726,26 +726,26 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		}
 	}
 
-	// 3. Autonomous service:sortie with delegated_by: user:bob sees bob's opted-in
+	// 3. Autonomous service:ao-dispatcher with delegated_by: user:bob sees bob's opted-in
 	//    agy only (NOT bob's non-opted-in codex-sub, NOT alice's claude-sub).
 	status, delCat := fetchCatalog(map[string]string{
-		HeaderPrincipal:   "service:sortie",
+		HeaderPrincipal:   "service:ao-dispatcher",
 		HeaderDelegatedBy: "user:bob",
 	})
 	if status != http.StatusOK {
 		t.Fatalf("delegated catalog status = %d, want 200", status)
 	}
 	if _, ok := delCat.Providers["agy"]; !ok {
-		t.Fatalf("delegated service:sortie missing bob's opted-in agy: %+v", delCat.Providers)
+		t.Fatalf("delegated service:ao-dispatcher missing bob's opted-in agy: %+v", delCat.Providers)
 	}
 	if _, ok := delCat.Providers["codex-sub"]; ok {
-		t.Fatalf("delegated service:sortie MUST NOT see bob's non-opted-in codex-sub")
+		t.Fatalf("delegated service:ao-dispatcher MUST NOT see bob's non-opted-in codex-sub")
 	}
 
 	// 4. Session authorization checks:
 	//    - alice accessing bob's credentials -> 403
 	//    - alice accessing unentitled org provider openai -> 403
-	//    - autonomous service:sortie accessing non-opted-in codex-sub -> 403
+	//    - autonomous service:ao-dispatcher accessing non-opted-in codex-sub -> 403
 	//    - autonomous service:other accessing bob's agy (not in delegated_principals) -> 403
 	//    - autonomous without delegated_by accessing personal agy -> 403
 	registerHTTP := func(dispatch, job string, attempt uint64) {
@@ -773,9 +773,9 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		{"alice_impersonate_bob_delegated", map[string]string{HeaderPrincipal: "user:alice", HeaderDelegatedBy: "user:bob", HeaderProvider: "agy"}},
 		{"alice_impersonate_bob_owner", map[string]string{HeaderPrincipal: "user:alice", HeaderCredentialOwner: "user:bob", HeaderProvider: "agy"}},
 		{"alice_unentitled_org_group", map[string]string{HeaderPrincipal: "user:alice", HeaderPrincipalGroups: "eng", HeaderProvider: "openai"}},
-		{"sortie_non_opted_in_codex", map[string]string{HeaderPrincipal: "service:sortie", HeaderDelegatedBy: "user:bob", HeaderProvider: "codex-sub"}},
+		{"dispatcher_non_opted_in_codex", map[string]string{HeaderPrincipal: "service:ao-dispatcher", HeaderDelegatedBy: "user:bob", HeaderProvider: "codex-sub"}},
 		{"unauthorized_service_delegation", map[string]string{HeaderPrincipal: "service:rogue", HeaderDelegatedBy: "user:bob", HeaderProvider: "agy"}},
-		{"autonomous_missing_delegated_by", map[string]string{HeaderPrincipal: "service:sortie", HeaderProvider: "agy"}},
+		{"autonomous_missing_delegated_by", map[string]string{HeaderPrincipal: "service:ao-dispatcher", HeaderProvider: "agy"}},
 	}
 	for i, tc := range deniedCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -796,7 +796,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	// 5. Authorized sessions:
 	//    (a) user:alice runs on her own agy subscription
 	//    (b) user:alice runs on group-entitled org anthropic (pi-http)
-	//    (c) autonomous service:sortie runs with delegated_by: user:bob on bob's opted-in agy
+	//    (c) autonomous service:ao-dispatcher runs with delegated_by: user:bob on bob's opted-in agy
 	runSimpleSession := func(dispatch, job string, attempt uint64, extra map[string]string) string {
 		registerHTTP(dispatch, job, attempt)
 		conn, err := dialWithHeaders(dispatch, job, attempt, extra)
@@ -862,7 +862,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	}
 
 	delegatedOut := runSimpleSession("disp-del-bob", "JOB-DEL1", 1, map[string]string{
-		HeaderPrincipal:   "service:sortie",
+		HeaderPrincipal:   "service:ao-dispatcher",
 		HeaderDelegatedBy: "user:bob",
 		HeaderProvider:    "agy",
 	})
@@ -877,7 +877,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	otlpMu.Unlock()
 	for _, want := range []string{
 		`"principal"`, `"user:alice"`,
-		`"service:sortie"`, `"delegated_by"`, `"user:bob"`,
+		`"service:ao-dispatcher"`, `"delegated_by"`, `"user:bob"`,
 		`"session.mode"`, `"interactive"`, `"autonomous"`,
 		`"acp.provider"`, `"acp.adapter"`, `"pi-http"`, `"acp-sub"`,
 	} {
@@ -955,7 +955,7 @@ func TestMultiplexedPiHTTPWithFakeCPEgressAndSandboxMCP(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"result":  map[string]any{"tools": []map[string]any{{"name": "status", "description": "Sortie status"}}},
+				"result":  map[string]any{"tools": []map[string]any{{"name": "status", "description": "Control-plane status"}}},
 			})
 		case "tools/call":
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1090,7 +1090,7 @@ func TestMultiplexedPiHTTPWithFakeCPEgressAndSandboxMCP(t *testing.T) {
 	}
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 	}, nil)
@@ -1161,7 +1161,7 @@ func TestMultiplexedPiHTTPWithFakeCPEgressAndSandboxMCP(t *testing.T) {
 					"cwd": GuestWorkspace,
 					"mcpServers": []map[string]any{{
 						"type":    "http",
-						"name":    "sortie-tools",
+						"name":    "control-tools",
 						"url":     extMCPSrv.URL,
 						"headers": []map[string]string{{"name": "X-Ext-Secret", "value": "ext-secret-123"}},
 					}},
@@ -1343,7 +1343,7 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 		OpenBao: OpenBaoConfig{
@@ -1577,7 +1577,7 @@ done
 		CWD: GuestWorkspace,
 		MCPServers: []acpclient.MCPServer{
 			{Type: "http", Name: SandboxMCPName, URL: "http://127.0.0.1:41111/mcp"},
-			{Type: "http", Name: "sortie-tools", URL: "http://127.0.0.1:41111/mcp/ext/1"},
+			{Type: "http", Name: "control-tools", URL: "http://127.0.0.1:41111/mcp/ext/1"},
 		},
 	})
 	if err != nil {
@@ -1606,7 +1606,7 @@ done
 		"egress=http://cp-egress.internal:8443/v1/llm",
 		"no_host=1",
 		"sandbox",
-		"sortie-tools",
+		"control-tools",
 		`"hostTools":false`,
 	} {
 		if !strings.Contains(gotText.String(), want) {
@@ -1766,7 +1766,7 @@ func TestPiHTTPOpenAIResponsesAndAnthropicMultiToolCoalescing(t *testing.T) {
 	}
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            "ctrl-proto",
 		AllowLoopbackSandboxURL: true,
 	}, nil)
@@ -1861,7 +1861,7 @@ func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *test
 
 	// Cross-user mismatch under delegated_by fails Validate() closed.
 	if err := (PrincipalContext{
-		Principal:      "service:sortie",
+		Principal:      "service:ao-dispatcher",
 		DelegatedBy:    "user:bob",
 		RequestedOwner: "user:alice",
 	}).Validate(); !errors.Is(err, ErrCrossUserAccess) {
@@ -1905,7 +1905,7 @@ func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *test
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            "ctrl-evict",
 		AllowLoopbackSandboxURL: true,
 		OpenBao: OpenBaoConfig{

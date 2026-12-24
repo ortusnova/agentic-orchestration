@@ -410,7 +410,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            controlToken,
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
@@ -605,7 +605,7 @@ func TestGatewaySubscriptionRollingWindowAccumulationAndReset(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
-		SortieURL:               "http://127.0.0.1:1",
+		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            controlToken,
 		AllowLoopbackSandboxURL: true,
 		Now:                     nowFn,
