@@ -126,8 +126,6 @@ func (c *Config) ApplyEnv(getenv func(string) string) (enabled bool, err error) 
 	// Factory state
 	setIfEmpty(&c.FactoryState.PlanningStore, "CP_PLANNING_STORE")
 	setIfEmpty(&c.FactoryState.PlanningStoreTokenFile, "CP_PLANNING_STORE_TOKEN_FILE")
-	setIfEmpty(&c.FactoryState.SortieURL, "CP_FACTORY_SORTIE_URL")
-	setIfEmpty(&c.FactoryState.SortieControlTokenFile, "CP_FACTORY_SORTIE_TOKEN_FILE")
 	setIfEmpty(&c.FactoryState.ForgeURL, "CP_FORGE_URL")
 	setIfEmpty(&c.FactoryState.ForgeKind, "CP_FORGE_KIND")
 	setIfEmpty(&c.FactoryState.ForgeDefaultRepo, "CP_FORGE_REPO")

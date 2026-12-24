@@ -41,11 +41,6 @@ type FactoryStateConfig struct {
 	PlanningStoreTokenFile string                `json:"planning_store_token_file,omitempty"`
 	PlanningProvider       PlanningStateProvider `json:"-"`
 
-	// SortieURL optionally enriches get_plan_status with live Sortie state.
-	SortieURL              string `json:"sortie_url,omitempty"`
-	SortieControlToken     string `json:"-"`
-	SortieControlTokenFile string `json:"sortie_control_token_file,omitempty"`
-
 	// Forge configures GitHub or Forgejo/Gitea read-only PR and CI inspection.
 	ForgeURL         string `json:"forge_url,omitempty"`
 	ForgeKind        string `json:"forge_kind,omitempty"` // "github", "forgejo", or "" (auto)
@@ -85,9 +80,6 @@ type factoryClient struct {
 	planningProvider   PlanningStateProvider
 	planningStoreURL   *url.URL
 	planningStoreToken string
-
-	sortieURL   *url.URL
-	sortieToken string
 
 	forgeURL         *url.URL
 	forgeKind        string
@@ -141,10 +133,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("planning_store token: %w", err)
 	}
-	sortieToken, err := resolveSecret(cfg.SortieControlToken, cfg.SortieControlTokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("sortie control token: %w", err)
-	}
 	forgeToken, err := resolveSecret(cfg.ForgeToken, cfg.ForgeTokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("forge token: %w", err)
@@ -169,7 +157,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	fc := &factoryClient{
 		planningProvider:    cfg.PlanningProvider,
 		planningStoreToken:  planToken,
-		sortieToken:         sortieToken,
 		forgeDefaultRepo:    strings.TrimSpace(cfg.ForgeDefaultRepo),
 		forgeToken:          forgeToken,
 		hatchetTenant:       strings.TrimSpace(cfg.HatchetTenant),
@@ -184,13 +171,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 			return nil, fmt.Errorf("planning_store URL: %w", err)
 		}
 		fc.planningStoreURL = u
-	}
-	if strings.TrimSpace(cfg.SortieURL) != "" {
-		u, err := parseHTTPURL(cfg.SortieURL)
-		if err != nil {
-			return nil, fmt.Errorf("sortie_url: %w", err)
-		}
-		fc.sortieURL = u
 	}
 	if strings.TrimSpace(cfg.ForgeURL) != "" {
 		u, err := parseHTTPURL(cfg.ForgeURL)
@@ -244,7 +224,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 
 	redactor := NewRedactor(
 		planToken,
-		sortieToken,
 		forgeToken,
 		zotToken,
 		zotPass,
@@ -293,7 +272,7 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		{
 			Descriptor: ToolDescriptor{
 				Name:        "get_plan_status",
-				Description: "Read OpenSpec plan changes, deliverables, and optional live Sortie plan status from planning_store (read-only).",
+				Description: "Read OpenSpec plan changes and deliverables from planning_store (read-only).",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -523,7 +502,7 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 	if err != nil {
 		return nil, err
 	}
-	if c.planningProvider == nil && c.planningStoreURL == nil && c.sortieURL == nil {
+	if c.planningProvider == nil && c.planningStoreURL == nil {
 		return unconfiguredBackend("planning_store", "planning_store is not configured"), nil
 	}
 
@@ -565,23 +544,6 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 		}
 		result["source"] = "http"
 		result["plan"] = data
-	}
-
-	if c.sortieURL != nil {
-		auth := ""
-		if c.sortieToken != "" {
-			auth = "Bearer " + c.sortieToken
-		}
-		u := *c.sortieURL
-		u.Path = strings.TrimRight(c.sortieURL.Path, "/") + "/api/v1/state"
-		_, sortieData, err := c.doGetJSON(ctx, u.String(), auth, nil)
-		if err != nil {
-			result["sortie_available"] = false
-			result["sortie_warning"] = c.redactor.String(err.Error())
-		} else {
-			result["sortie_available"] = true
-			result["sortie_state"] = sortieData
-		}
 	}
 
 	return result, nil

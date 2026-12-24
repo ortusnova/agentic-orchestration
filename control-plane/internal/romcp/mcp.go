@@ -52,8 +52,8 @@ var (
 	ErrUnknownTool = errors.New("unknown tool")
 )
 
-// Identity is the authenticated caller context asserted by Pomerium + Sortie
-// job-token introspection.
+// Identity is the authenticated caller context asserted by Pomerium +
+// control-plane job-token introspection.
 type Identity struct {
 	Worker       string
 	Job          string
@@ -63,7 +63,7 @@ type Identity struct {
 	AllowedMCP   []string
 }
 
-// TokenGrant is the introspection record returned by Sortie for a live token.
+// TokenGrant is the introspection record returned by control-plane for a live token.
 type TokenGrant struct {
 	Job          string   `json:"job"`
 	Attempt      uint64   `json:"attempt"`
@@ -89,7 +89,7 @@ type Authenticator interface {
 type IntrospectFunc func(ctx context.Context, token string) (*TokenGrant, error)
 
 // IntrospectAuthenticator validates Pomerium's worker identity header and a
-// live Sortie job token with an allowed flow and optional per-server scope.
+// live control-plane job token with an allowed flow and optional per-server scope.
 // InternalTokens optionally authenticates trusted cluster-internal control-plane
 // services (such as steward-worker) presenting Authorization: Bearer <token>
 // without Pomerium's worker identity header.

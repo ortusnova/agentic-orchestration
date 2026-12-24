@@ -272,7 +272,7 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 					"properties": map[string]any{
 						"namespace":      map[string]any{"type": "string", "description": "Optional Kubernetes namespace; omit for all namespaces or configured default."},
 						"all_namespaces": map[string]any{"type": "boolean", "description": "List pods across all namespaces even when default_namespace is configured."},
-						"label_selector": map[string]any{"type": "string", "description": "Optional Kubernetes label selector (e.g. app=sortie)."},
+						"label_selector": map[string]any{"type": "string", "description": "Optional Kubernetes label selector (e.g. app=ao-control)."},
 						"field_selector": map[string]any{"type": "string", "description": "Optional Kubernetes field selector (e.g. status.phase=Running)."},
 						"limit":          map[string]any{"type": "integer", "description": "Maximum pods to return (default 100, max 500)."},
 					},

@@ -130,7 +130,7 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 				"data": map[string]any{
 					"resultType": "vector",
 					"result": []any{
-						map[string]any{"metric": map[string]any{"job": "sortie"}, "value": []any{1700000000, "42"}},
+						map[string]any{"metric": map[string]any{"job": "ao-control"}, "value": []any{1700000000, "42"}},
 					},
 				},
 			})
@@ -161,7 +161,7 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 				"took":  5,
 				"total": 1,
 				"hits": []any{
-					map[string]any{"trace_id": "tr-1", "service_name": "sortie", "duration": 250000},
+					map[string]any{"trace_id": "tr-1", "service_name": "ao-control", "duration": 250000},
 				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/prod/alerts":
@@ -306,7 +306,7 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "search_traces",
-			"arguments": map[string]any{"service": "sortie", "min_duration_ms": 100},
+			"arguments": map[string]any{"service": "ao-control", "min_duration_ms": 100},
 		},
 	})
 	if rec.Code != http.StatusOK {

@@ -32,13 +32,13 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []any{
 					map[string]any{
-						"metadata": map[string]any{"name": "sortie-0", "namespace": "factory", "labels": map[string]any{"app": "sortie"}},
+						"metadata": map[string]any{"name": "ao-control-0", "namespace": "factory", "labels": map[string]any{"app": "ao-control"}},
 						"spec": map[string]any{
 							"nodeName": "talos-w1",
 							// Ensure raw container env secrets are never projected into output.
 							"containers": []any{
 								map[string]any{
-									"name": "sortie",
+									"name": "ao-control",
 									"env":  []any{map[string]any{"name": "DB_PASSWORD", "value": "raw-pod-env-secret"}},
 								},
 							},
@@ -47,13 +47,13 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 							"phase": "Running",
 							"podIP": "10.244.1.12",
 							"containerStatuses": []any{
-								map[string]any{"name": "sortie", "image": "zot/sortie:v1", "ready": true, "restartCount": 1},
+								map[string]any{"name": "ao-control", "image": "zot/ao-control:v1", "ready": true, "restartCount": 1},
 							},
 						},
 					},
 				},
 			})
-		case "/api/v1/namespaces/factory/pods/sortie-0/log":
+		case "/api/v1/namespaces/factory/pods/ao-control-0/log":
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte("line1 ok\nline2 Authorization: Bearer super-secret-jwt-token\nline3 leaked=" + k8sToken + "\nline4 api_key=sk-ant-998877665544\n"))
 		case "/api/v1/namespaces/external-secrets/pods":
@@ -74,9 +74,9 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 						"metadata":       map[string]any{"name": "ev-pod-1", "namespace": "factory"},
 						"type":           "Normal",
 						"reason":         "Started",
-						"message":        "Started container sortie",
+						"message":        "Started container ao-control",
 						"count":          1,
-						"involvedObject": map[string]any{"kind": "Pod", "name": "sortie-0", "namespace": "factory"},
+						"involvedObject": map[string]any{"kind": "Pod", "name": "ao-control-0", "namespace": "factory"},
 					},
 					map[string]any{
 						"metadata":       map[string]any{"name": "ev-secret-1", "namespace": "factory"},
@@ -110,11 +110,11 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 					},
 				},
 			})
-		case "/apis/apps/v1/namespaces/factory/deployments/sortie":
+		case "/apis/apps/v1/namespaces/factory/deployments/ao-control":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"kind":     "Deployment",
-				"metadata": map[string]any{"name": "sortie", "namespace": "factory"},
+				"metadata": map[string]any{"name": "ao-control", "namespace": "factory"},
 				"spec":     map[string]any{"replicas": 2},
 				"status": map[string]any{
 					"replicas":            2,
@@ -184,7 +184,7 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 		"jsonrpc": "2.0",
 		"id":      3,
 		"method":  "tools/call",
-		"params":  map[string]any{"name": "get_pod_logs", "arguments": map[string]any{"pod": "sortie-0", "tail_lines": 50}},
+		"params":  map[string]any{"name": "get_pod_logs", "arguments": map[string]any{"pod": "ao-control-0", "tail_lines": 50}},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get_pod_logs status=%d", rec.Code)
@@ -240,7 +240,7 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 		"jsonrpc": "2.0",
 		"id":      6,
 		"method":  "tools/call",
-		"params":  map[string]any{"name": "get_workload_health", "arguments": map[string]any{"kind": "Deployment", "name": "sortie"}},
+		"params":  map[string]any{"name": "get_workload_health", "arguments": map[string]any{"kind": "Deployment", "name": "ao-control"}},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get_workload_health status=%d", rec.Code)
