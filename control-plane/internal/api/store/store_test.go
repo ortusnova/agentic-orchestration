@@ -585,14 +585,25 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		if _, err := tx.ExecContext(ctx, "INSERT INTO stories (tenant_id, id, title, created_at, updated_at) VALUES ($1, $2, 'spoof', 1.0, 1.0)", string(tenantB), "rls-spoof-id"); err == nil {
 			t.Fatal("Postgres FORCE RLS WITH CHECK failed to reject mismatched tenant_id insert")
 		}
+		_ = tx.Rollback()
+
+		// Open a fresh transaction after the expected RLS rejection (PostgreSQL aborts the tx on SQL errors).
+		tx2, err := st.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin raw pg rls tx2: %v", err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+		if _, err := tx2.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", string(tenantA)); err != nil {
+			t.Fatalf("set app.tenant_id on tx2: %v", err)
+		}
 		var flowCount int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM workstream_flows WHERE id = $1", flowID).Scan(&flowCount); err != nil {
+		if err := tx2.QueryRowContext(ctx, "SELECT COUNT(*) FROM workstream_flows WHERE id = $1", flowID).Scan(&flowCount); err != nil {
 			t.Fatalf("raw RLS select on workstream_flows: %v", err)
 		}
 		if flowCount != 1 {
 			t.Fatalf("Postgres FORCE RLS select on workstream_flows without tenant_id predicate returned %d rows, want 1 (only tenant A)", flowCount)
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO workstream_flows (tenant_id, id, slug, name, created_at, updated_at) VALUES ($1, $2, 'spoof', 'Spoof', 1.0, 1.0)", string(tenantB), "rls-spoof-flow"); err == nil {
+		if _, err := tx2.ExecContext(ctx, "INSERT INTO workstream_flows (tenant_id, id, slug, name, created_at, updated_at) VALUES ($1, $2, 'spoof', 'Spoof', 1.0, 1.0)", string(tenantB), "rls-spoof-flow"); err == nil {
 			t.Fatal("Postgres FORCE RLS WITH CHECK on workstream_flows failed to reject mismatched tenant_id insert")
 		}
 	}
