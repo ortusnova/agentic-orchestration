@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
@@ -173,7 +174,12 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 	}
 
 	// Verify raw credential NEVER entered api_store (Postgres).
-	storedConns, err := st.ListProviderConnections(context.Background(), "user:alice", true)
+	var storedConns []domain.UserProviderConnection
+	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		var listErr error
+		storedConns, listErr = repos.Connections.ListProviderConnections(context.Background(), "user:alice", true)
+		return listErr
+	})
 	if err != nil || len(storedConns) != 1 {
 		t.Fatalf("expected 1 stored connection for alice, got %+v (%v)", storedConns, err)
 	}

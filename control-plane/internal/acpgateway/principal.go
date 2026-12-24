@@ -45,11 +45,13 @@ var (
 	credentialSegmentRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	principalRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$`)
 	groupNameRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,63}$`)
+	tenantIDRe          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 )
 
-// PrincipalContext carries the verified caller identity, group memberships,
-// optional autonomous delegation principal, and session mode.
+// PrincipalContext carries the verified caller identity, tenant binding, group
+// memberships, optional autonomous delegation principal, and session mode.
 type PrincipalContext struct {
+	TenantID       string `json:"tenant_id,omitempty"`
 	Principal      string
 	DelegatedBy    string
 	Groups         []string
@@ -89,6 +91,11 @@ func validCredentialSegment(seg string) bool {
 // Validate checks that all non-empty principal, delegation, and group fields
 // are syntactically valid and free of cross-user impersonation attempts.
 func (p PrincipalContext) Validate() error {
+	if p.TenantID != "" {
+		if strings.Contains(p.TenantID, "..") || !tenantIDRe.MatchString(p.TenantID) {
+			return fmt.Errorf("%w: invalid tenant_id %q", ErrPrincipalRequired, p.TenantID)
+		}
+	}
 	if p.Principal != "" {
 		if strings.Contains(p.Principal, "..") || !principalRe.MatchString(p.Principal) {
 			return fmt.Errorf("%w: invalid principal %q", ErrPrincipalRequired, p.Principal)
@@ -318,7 +325,12 @@ func parsePrincipalContextFromRequest(r *http.Request) PrincipalContext {
 		strings.TrimSpace(q.Get("credential_owner")),
 	)
 	sessTok := strings.TrimSpace(r.Header.Get(HeaderSessionToken))
+	tenantID := cmp.Or(
+		TenantIDFromContext(r.Context()),
+		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+	)
 	return PrincipalContext{
+		TenantID:       tenantID,
 		Principal:      principal,
 		DelegatedBy:    delegatedBy,
 		Groups:         groups,

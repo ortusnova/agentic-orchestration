@@ -26,6 +26,9 @@ const (
 	MCPProtocolVersion = "2025-06-18"
 	// DefaultIdentityHeader is Pomerium's worker identity header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	// DefaultTenantID is the fallback tenant identifier used in single-tenant
+	// compatibility mode (MultiTenant == false).
+	DefaultTenantID = "default"
 
 	defaultMCPMaxRequestBytes int64 = 1 << 20 // 1 MiB
 	defaultMCPRequestTimeout        = 15 * time.Second
@@ -40,8 +43,48 @@ const (
 	rpcCodeBackendError   = -32050
 )
 
+type tenantContextKey struct{}
+
+// ContextWithTenantID attaches a verified tenant identifier to ctx for
+// downstream workstream stores, budget checks, and intake emitters.
+func ContextWithTenantID(ctx context.Context, tenantID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tenantContextKey{}, strings.TrimSpace(tenantID))
+}
+
+// TenantIDFromContext retrieves the verified tenant identifier attached to ctx.
+func TenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if tid, ok := ctx.Value(tenantContextKey{}).(string); ok {
+		return strings.TrimSpace(tid)
+	}
+	return ""
+}
+
+func effectiveDefaultTenantID(defaultTenantID string) string {
+	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
+		return clean
+	}
+	return DefaultTenantID
+}
+
+func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+	if clean := strings.TrimSpace(candidate); clean != "" {
+		return clean, true
+	}
+	if multiTenant {
+		return "", false
+	}
+	return effectiveDefaultTenantID(defaultTenantID), true
+}
+
 // TokenGrant is the introspection record returned by control-plane for a live token.
 type TokenGrant struct {
+	TenantID     string   `json:"tenant_id,omitempty"`
 	Job          string   `json:"job"`
 	Attempt      uint64   `json:"attempt"`
 	Flow         string   `json:"flow"`
@@ -64,9 +107,11 @@ type Authenticator interface {
 // IntrospectAuthenticator verifies Pomerium's worker identity header and a live
 // control-plane job token with an allowed flow and optional per-server MCP scope.
 type IntrospectAuthenticator struct {
-	IdentityHeader string
-	AllowedFlows   []string
-	Introspect     IntrospectFunc
+	IdentityHeader  string
+	AllowedFlows    []string
+	Introspect      IntrospectFunc
+	MultiTenant     bool
+	DefaultTenantID string
 }
 
 // Authenticate validates the incoming HTTP request fail-closed.
@@ -103,7 +148,12 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	if len(grant.AllowedMCP) > 0 && !slices.Contains(grant.AllowedMCP, serverName) && !slices.Contains(grant.AllowedMCP, ToolSpawnWorkstream) {
 		return CallerIdentity{}, newTypedError(http.StatusForbidden, ErrCodeForbiddenMCPScope, fmt.Sprintf("job token is not scoped for MCP server %q", serverName))
 	}
+	tenantID, ok := resolveTenantID(grant.TenantID, a.MultiTenant, a.DefaultTenantID)
+	if !ok {
+		return CallerIdentity{}, newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "job token lacks required tenant_id")
+	}
 	return CallerIdentity{
+		TenantID:     tenantID,
 		Worker:       worker,
 		Job:          grant.Job,
 		Attempt:      grant.Attempt,
@@ -121,6 +171,8 @@ type MCPConfig struct {
 	AllowedFlows    []string
 	MaxRequestBytes int64
 	RequestTimeout  time.Duration
+	MultiTenant     bool
+	DefaultTenantID string
 	Authenticator   Authenticator
 	Spawner         *Spawner
 	// SpawnerConfig is used to construct Spawner automatically when Spawner is nil.
@@ -134,6 +186,8 @@ type MCPServer struct {
 	routePath       string
 	maxRequestBytes int64
 	requestTimeout  time.Duration
+	multiTenant     bool
+	defaultTenantID string
 	auth            Authenticator
 	spawner         *Spawner
 	log             *slog.Logger
@@ -166,12 +220,20 @@ func NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 		if sc.Logger == nil {
 			sc.Logger = log
 		}
+		if !sc.MultiTenant && cfg.MultiTenant {
+			sc.MultiTenant = true
+		}
+		if strings.TrimSpace(sc.DefaultTenantID) == "" {
+			sc.DefaultTenantID = cfg.DefaultTenantID
+		}
 		spawner = NewSpawner(sc)
 	}
 	return &MCPServer{
 		routePath:       routePath,
 		maxRequestBytes: maxReq,
 		requestTimeout:  timeout,
+		multiTenant:     cfg.MultiTenant,
+		defaultTenantID: strings.TrimSpace(cfg.DefaultTenantID),
 		auth:            cfg.Authenticator,
 		spawner:         spawner,
 		log:             log,
@@ -247,6 +309,25 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	candidateTenant := strings.TrimSpace(caller.TenantID)
+	if candidateTenant == "" {
+		candidateTenant = TenantIDFromContext(r.Context())
+	}
+	resolvedTenant, ok := resolveTenantID(candidateTenant, s.multiTenant, s.defaultTenantID)
+	if !ok {
+		te := newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "caller identity lacks required tenant_id")
+		s.log.Info("workstream mcp auth refused: missing tenant_id",
+			slog.String("worker", caller.Worker),
+			slog.String("job", caller.Job))
+		writeRPC(w, te.HTTPStatus, rpcResponse{
+			JSONRPC: "2.0",
+			Error:   rpcErrorFromTyped(te),
+		})
+		return
+	}
+	caller.TenantID = resolvedTenant
+	reqCtx := ContextWithTenantID(r.Context(), resolvedTenant)
+
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		te := newTypedError(http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "POST is required for MCP JSON-RPC")
@@ -304,7 +385,7 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, resp, hasResp := s.dispatchRPC(r.Context(), caller, req)
+	status, resp, hasResp := s.dispatchRPC(reqCtx, caller, req)
 	if !hasResp {
 		w.WriteHeader(http.StatusAccepted)
 		return

@@ -563,6 +563,9 @@ func (s *piHTTPSession) buildEgressRequest(ctx context.Context, path string, bod
 	} else if tok := strings.TrimSpace(s.opts.EgressToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
+	if s.opts.Principal.TenantID != "" {
+		req.Header.Set(HeaderTenantID, s.opts.Principal.TenantID)
+	}
 	if s.opts.Principal.Principal != "" {
 		req.Header.Set(HeaderPrincipal, s.opts.Principal.Principal)
 	}

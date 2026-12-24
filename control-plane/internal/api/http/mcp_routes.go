@@ -152,21 +152,34 @@ func (h *mcpHandler) handleMethodNotAllowed(w http.ResponseWriter, r *http.Reque
 func (h *mcpHandler) requireMCPPrincipal(w http.ResponseWriter, r *http.Request) (domain.Principal, bool) {
 	res, _ := authResultFromContext(r.Context())
 	if !res.principal.IsAuthenticated() {
+		status := res.errStatus
+		if status == 0 {
+			status = http.StatusUnauthorized
+		}
+		code := res.errCode
+		if code == "" {
+			code = "unauthorized"
+		}
 		msg := res.errMsg
 		if msg == "" {
 			msg = "authentication required"
 		}
-		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-control-mcp"`)
-		h.writeRPC(w, http.StatusUnauthorized, mcpRPCResponse{
+		rpcCode := mcpRPCCodeUnauthorized
+		if status == http.StatusForbidden {
+			rpcCode = mcpRPCCodeForbidden
+		} else {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ao-control-mcp"`)
+		}
+		h.writeRPC(w, status, mcpRPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error: &mcpRPCError{
-				Code:    mcpRPCCodeUnauthorized,
+				Code:    rpcCode,
 				Message: h.redactor.Scrub(msg),
 				Data: map[string]any{
-					"code":        "unauthorized",
+					"code":        code,
 					"message":     h.redactor.Scrub(msg),
-					"http_status": http.StatusUnauthorized,
+					"http_status": status,
 				},
 			},
 		})

@@ -18,18 +18,10 @@ import (
 
 var allowedWorkstreamCommandOps = []string{"steer", "prompt", "permit", "interrupt", "handback", "state"}
 
-// AOStore is the persistence interface required by `/api/ao/*` operator routes,
-// satisfied directly by *store.Store.
+// AOStore is the tenant-scoped Unit-of-Work persistence interface required by
+// `/api/ao/*` operator routes, satisfied directly by *store.Store.
 type AOStore interface {
-	AddGoal(ctx context.Context, goal domain.Goal) (domain.Goal, error)
-	GetGoal(ctx context.Context, goalID string) (domain.Goal, error)
-	ListGoals(ctx context.Context, filter store.GoalFilter) ([]domain.Goal, error)
-	SetGoalStatus(ctx context.Context, goalID string, status domain.GoalStatus, reason string) (domain.Goal, error)
-	ReprioritizeGoal(ctx context.Context, goalID string, priority int, reason string) (domain.Goal, error)
-	ResolveGate(ctx context.Context, gateID string, principal domain.Principal, decision domain.ApprovalDecision, reason, comment string) (store.GateResolution, error)
-	GetHITLApproval(ctx context.Context, id string) (domain.HITLApproval, error)
-	ResolveHITLApproval(ctx context.Context, id string, principal domain.Principal, decision domain.ApprovalDecision, reason string) (domain.HITLApproval, domain.ApprovalRecord, error)
-	GetWorkstream(ctx context.Context, id string) (domain.Workstream, error)
+	store.TenantTxRunner
 }
 
 // WorkstreamRelay abstracts live acp-broker event streaming and steering command
@@ -223,6 +215,10 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	var statusFilter domain.GoalStatus
 	if rawStatus := strings.TrimSpace(q.Get("status")); rawStatus != "" {
@@ -232,9 +228,14 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	goals, err := h.store.ListGoals(r.Context(), store.GoalFilter{
-		Status:  statusFilter,
-		Project: strings.TrimSpace(q.Get("project")),
+	var goals []domain.Goal
+	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var listErr error
+		goals, listErr = repos.Execution.ListGoals(r.Context(), store.GoalFilter{
+			Status:  statusFilter,
+			Project: strings.TrimSpace(q.Get("project")),
+		})
+		return listErr
 	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
@@ -255,12 +256,21 @@ func (h *aoHandler) handleGetGoal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "validation_error", "goal id is required")
 		return
 	}
-	goal, err := h.store.GetGoal(r.Context(), id)
+	var goal domain.Goal
+	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var getErr error
+		goal, getErr = repos.Execution.GetGoal(r.Context(), id)
+		return getErr
+	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
 		return
@@ -273,9 +283,8 @@ func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	raw, err := readLimitedBody(w, r, maxJSONBodyBytes)
@@ -304,14 +313,19 @@ func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
 		priority = *req.Priority
 	}
 	actor := firstNonEmpty(principal.DisplayName(), principal.Email, principal.Key())
-	goal, err := h.store.AddGoal(r.Context(), domain.Goal{
-		ID:          strings.TrimSpace(req.ID),
-		Title:       req.Title,
-		Description: req.Description,
-		Priority:    priority,
-		Project:     req.Project,
-		Tags:        req.Tags,
-		CreatedBy:   actor,
+	var goal domain.Goal
+	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		goal, txErr = repos.Execution.CreateGoal(r.Context(), domain.Goal{
+			ID:          strings.TrimSpace(req.ID),
+			Title:       req.Title,
+			Description: req.Description,
+			Priority:    priority,
+			Project:     req.Project,
+			Tags:        req.Tags,
+			CreatedBy:   actor,
+		})
+		return txErr
 	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
@@ -337,9 +351,8 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -367,7 +380,12 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 		}
 		reason = body.Reason
 	}
-	goal, err := h.store.SetGoalStatus(r.Context(), id, target, reason)
+	var goal domain.Goal
+	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		goal, txErr = repos.Execution.UpdateGoalStatus(r.Context(), id, target, reason)
+		return txErr
+	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
 		return
@@ -384,9 +402,8 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -415,7 +432,12 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "validation_error", "priority is required")
 		return
 	}
-	goal, err := h.store.ReprioritizeGoal(r.Context(), id, *body.Priority, body.Reason)
+	var goal domain.Goal
+	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		goal, txErr = repos.Execution.ReprioritizeGoal(r.Context(), id, *body.Priority, body.Reason)
+		return txErr
+	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
 		return
@@ -436,9 +458,8 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	gateID := strings.TrimSpace(r.PathValue("id"))
@@ -470,55 +491,67 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.store.ResolveGate(r.Context(), gateID, principal, action, body.Reason, body.Comment)
-	if err != nil {
-		// If no attention_items row matched, check if gateID refers directly to a
-		// durable hitl_approvals row and settle it atomically with approval_audit.
-		if domain.IsCode(err, domain.ErrCodeNotFound) {
-			if hitl, rec, hitlErr := h.store.ResolveHITLApproval(r.Context(), gateID, principal, action, body.Reason); hitlErr == nil {
-				resolvedEpoch := timeToEpochFloat(rec.CreatedAt)
-				if hitl.ResolvedAt != nil {
-					resolvedEpoch = timeToEpochFloat(*hitl.ResolvedAt)
-				}
-				h.log.Info("ao hitl approval resolved",
-					slog.String("gate_id", hitl.ID),
-					slog.String("decision", string(action)),
-					slog.Int64("approval_audit_id", rec.ID),
-					slog.String("actor", principal.Key()))
-				writeJSON(w, http.StatusOK, map[string]any{
-					"status":            "resolved",
-					"audit_id":          rec.ID,
-					"approval_audit_id": rec.ID,
-					"gate_id":           hitl.ID,
-					"item_id":           hitl.ID,
-					"decision":          string(action),
-					"actor": map[string]string{
-						"key":  principal.Key(),
-						"name": principal.DisplayName(),
-					},
-					"reason":        strings.TrimSpace(body.Reason),
-					"comment":       strings.TrimSpace(body.Comment),
-					"resolved_at":   resolvedEpoch,
-					"hitl_approval": hitl,
-				})
-				return
-			} else if !domain.IsCode(hitlErr, domain.ErrCodeNotFound) {
-				writeRedactedDomainError(w, hitlErr, h.redactor)
-				return
+	var (
+		res          store.GateResolution
+		directHITL   bool
+		hitlApproval domain.HITLApproval
+		hitlRec      domain.ApprovalRecord
+	)
+	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		res, txErr = repos.Approvals.ResolveGate(r.Context(), gateID, principal, action, body.Reason, body.Comment)
+		if txErr == nil {
+			return nil
+		}
+		if domain.IsCode(txErr, domain.ErrCodeNotFound) {
+			hItem, rec, hitlErr := repos.Approvals.ResolveHITLApproval(r.Context(), gateID, principal, action, body.Reason)
+			if hitlErr == nil {
+				directHITL = true
+				hitlApproval = hItem
+				hitlRec = rec
+				return nil
+			}
+			if !domain.IsCode(hitlErr, domain.ErrCodeNotFound) {
+				return hitlErr
 			}
 		}
+		return txErr
+	})
+	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
 		return
 	}
 
-	// Best-effort settle any paired pending hitl_approvals record referencing the same gate ID.
-	hitlSettled := false
-	if existingHITL, hitlLookupErr := h.store.GetHITLApproval(r.Context(), res.GateID); hitlLookupErr == nil && existingHITL.Status == domain.HITLApprovalPending {
-		if _, _, settleErr := h.store.ResolveHITLApproval(r.Context(), res.GateID, principal, action, body.Reason); settleErr == nil {
-			hitlSettled = true
+	if directHITL {
+		resolvedEpoch := timeToEpochFloat(hitlRec.CreatedAt)
+		if hitlApproval.ResolvedAt != nil {
+			resolvedEpoch = timeToEpochFloat(*hitlApproval.ResolvedAt)
 		}
+		h.log.Info("ao hitl approval resolved",
+			slog.String("gate_id", hitlApproval.ID),
+			slog.String("decision", string(action)),
+			slog.Int64("approval_audit_id", hitlRec.ID),
+			slog.String("actor", principal.Key()))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":            "resolved",
+			"audit_id":          hitlRec.ID,
+			"approval_audit_id": hitlRec.ID,
+			"gate_id":           hitlApproval.ID,
+			"item_id":           hitlApproval.ID,
+			"decision":          string(action),
+			"actor": map[string]string{
+				"key":  principal.Key(),
+				"name": principal.DisplayName(),
+			},
+			"reason":        strings.TrimSpace(body.Reason),
+			"comment":       strings.TrimSpace(body.Comment),
+			"resolved_at":   resolvedEpoch,
+			"hitl_approval": hitlApproval,
+		})
+		return
 	}
 
+	hitlSettled := res.HITLSettled
 	if h.onGateResolved != nil {
 		h.onGateResolved(r.Context(), res)
 	}
@@ -564,12 +597,21 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	wsID := strings.TrimSpace(r.PathValue("id"))
 	if wsID == "" {
 		writeError(w, http.StatusBadRequest, "validation_error", "workstream id is required")
 		return
 	}
-	ws, err := h.store.GetWorkstream(r.Context(), wsID)
+	var ws domain.Workstream
+	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var getErr error
+		ws, getErr = repos.Execution.GetWorkstream(r.Context(), wsID)
+		return getErr
+	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
 		return
@@ -710,9 +752,8 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	if h.relay == nil {
@@ -724,7 +765,12 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "validation_error", "workstream id is required")
 		return
 	}
-	ws, err := h.store.GetWorkstream(r.Context(), wsID)
+	var ws domain.Workstream
+	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var getErr error
+		ws, getErr = repos.Execution.GetWorkstream(r.Context(), wsID)
+		return getErr
+	})
 	if err != nil {
 		writeRedactedDomainError(w, err, h.redactor)
 		return

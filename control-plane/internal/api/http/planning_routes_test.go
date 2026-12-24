@@ -141,26 +141,32 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 	t.Cleanup(func() { _ = st.Close() })
 
 	// Seed goals, synced OpenSpec stories, delivery, workstream, and attention item.
-	if _, err := st.AddGoal(ctx, domain.Goal{ID: "goal-1", Title: "Consolidate control plane", Priority: 10, Project: "demo"}); err != nil {
-		t.Fatalf("AddGoal: %v", err)
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		_, err := repos.Execution.CreateGoal(ctx, domain.Goal{ID: "goal-1", Title: "Consolidate control plane", Priority: 10, Project: "demo"})
+		return err
+	}); err != nil {
+		t.Fatalf("CreateGoal: %v", err)
 	}
-	syncer, err := store.NewPlanSyncer(store.PlanSyncConfig{Store: st, Project: "demo", StoreRoot: storeRoot})
+	syncer, err := store.NewPlanSyncer(st, store.PlanSyncConfig{TenantID: domain.DefaultTenantID, Project: "demo", StoreRoot: storeRoot})
 	if err != nil {
 		t.Fatalf("NewPlanSyncer: %v", err)
 	}
 	if _, err := syncer.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce: %v", err)
 	}
-	if _, _, err := st.RecordDelivery(ctx, domain.Delivery{
-		Project: "demo", PlanKey: "work-ledger/stories-api", ForgeKind: domain.ForgeKindGitHub,
-		Repository: "ortusnova/factory", PRNumber: 55, Attribution: domain.AttributionBranch, Source: domain.DeliverySourcePoll,
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		if _, _, err := repos.Execution.RecordDelivery(ctx, domain.Delivery{
+			Project: "demo", PlanKey: "work-ledger/stories-api", ForgeKind: domain.ForgeKindGitHub,
+			Repository: "ortusnova/factory", PRNumber: 55, Attribution: domain.AttributionBranch, Source: domain.DeliverySourcePoll,
+		}); err != nil {
+			return err
+		}
+		_, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+			ID: "ws-1", Project: "demo", PlanKey: "work-ledger/stories-api", Kind: "engineering", Status: domain.WorkstreamStatusRunning,
+		})
+		return err
 	}); err != nil {
-		t.Fatalf("RecordDelivery: %v", err)
-	}
-	if _, err := st.UpsertWorkstream(ctx, domain.Workstream{
-		ID: "ws-1", Project: "demo", PlanKey: "work-ledger/stories-api", Kind: "engineering", Status: domain.WorkstreamStatusRunning,
-	}); err != nil {
-		t.Fatalf("UpsertWorkstream: %v", err)
+		t.Fatalf("seed delivery & workstream: %v", err)
 	}
 
 	auth, err := NewAuthenticator(AuthConfig{

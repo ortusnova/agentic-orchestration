@@ -288,6 +288,7 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 	groups := extractRoleClaims(claims, c.cfg.rolesClaims)
 	roles := mapGroupsToRoles(groups, c.cfg.approverGroups, c.cfg.plannerGroups, c.cfg.operatorGroups, "")
 	orgID := extractFirstStringClaim(claims, c.cfg.orgIDClaims)
+	tenantID := domain.TenantID(extractFirstStringClaim(claims, c.cfg.tenantIDClaims)).Normalized()
 	amr := extractStringSliceClaim(claims["amr"])
 
 	method := domain.AuthMethodOIDC
@@ -296,6 +297,7 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 	}
 
 	return domain.Principal{
+		TenantID:   tenantID,
 		Issuer:     iss,
 		Subject:    sub,
 		Username:   username,

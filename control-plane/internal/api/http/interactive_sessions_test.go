@@ -304,7 +304,12 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 	if !escResp.Escalated || escResp.AttentionItemID == "" {
 		t.Fatalf("expected persisted attention item ID, got %+v", escResp)
 	}
-	attItem, err := st.GetAttentionItem(ctx, escResp.AttentionItemID)
+	var attItem domain.AttentionItem
+	err = st.Read(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		var getErr error
+		attItem, getErr = repos.Execution.GetAttentionItem(ctx, escResp.AttentionItemID)
+		return getErr
+	})
 	if err != nil {
 		t.Fatalf("GetAttentionItem: %v", err)
 	}

@@ -31,6 +31,8 @@ type ClusterConfig struct {
 	MaxResponseBytes int    `json:"-"`
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
+	MultiTenant      bool   `json:"-"`
+	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
 }
@@ -360,6 +362,8 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only Kubernetes cluster observability server. Strictly HTTP GET only; Kubernetes Secret resources are unconditionally refused.",
 		Authenticator:    cfg.Authenticator,
+		MultiTenant:      cfg.MultiTenant,
+		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,

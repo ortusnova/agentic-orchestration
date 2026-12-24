@@ -34,6 +34,8 @@ type OpenObserveConfig struct {
 	MaxResponseBytes int    `json:"-"`
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
+	MultiTenant      bool   `json:"-"`
+	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
 }
@@ -370,6 +372,8 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only OpenObserve observability server (PromQL, logs, traces, alerts). Mutating, delete, and admin endpoints are strictly prohibited.",
 		Authenticator:    cfg.Authenticator,
+		MultiTenant:      cfg.MultiTenant,
+		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,

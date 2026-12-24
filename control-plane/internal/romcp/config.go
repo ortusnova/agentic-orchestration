@@ -28,6 +28,8 @@ type Config struct {
 	MaxResponseBytes int                `json:"max_response_bytes,omitempty"`
 	RequestTimeout   time.Duration      `json:"-"`
 	TimeoutSeconds   int                `json:"timeout_seconds,omitempty"`
+	MultiTenant      bool               `json:"multi_tenant,omitempty"`
+	DefaultTenantID  string             `json:"default_tenant_id,omitempty"`
 	OpenObserve      OpenObserveConfig  `json:"openobserve"`
 	Cluster          ClusterConfig      `json:"cluster"`
 	FactoryState     FactoryStateConfig `json:"factory_state"`
@@ -164,21 +166,21 @@ func NewRouter(cfg Config) (*Router, error) {
 	}
 
 	ooCfg := cfg.OpenObserve
-	applyShared(&ooCfg.MaxRequestBytes, &ooCfg.MaxResponseBytes, &ooCfg.RequestTimeout, &ooCfg.Authenticator, &ooCfg.Logger, cfg)
+	applyShared(&ooCfg.MaxRequestBytes, &ooCfg.MaxResponseBytes, &ooCfg.RequestTimeout, &ooCfg.Authenticator, &ooCfg.MultiTenant, &ooCfg.DefaultTenantID, &ooCfg.Logger, cfg)
 	ooSrv, err := NewOpenObserveServer(ooCfg)
 	if err != nil {
 		return nil, err
 	}
 
 	clCfg := cfg.Cluster
-	applyShared(&clCfg.MaxRequestBytes, &clCfg.MaxResponseBytes, &clCfg.RequestTimeout, &clCfg.Authenticator, &clCfg.Logger, cfg)
+	applyShared(&clCfg.MaxRequestBytes, &clCfg.MaxResponseBytes, &clCfg.RequestTimeout, &clCfg.Authenticator, &clCfg.MultiTenant, &clCfg.DefaultTenantID, &clCfg.Logger, cfg)
 	clSrv, err := NewClusterServer(clCfg)
 	if err != nil {
 		return nil, err
 	}
 
 	fsCfg := cfg.FactoryState
-	applyShared(&fsCfg.MaxRequestBytes, &fsCfg.MaxResponseBytes, &fsCfg.RequestTimeout, &fsCfg.Authenticator, &fsCfg.Logger, cfg)
+	applyShared(&fsCfg.MaxRequestBytes, &fsCfg.MaxResponseBytes, &fsCfg.RequestTimeout, &fsCfg.Authenticator, &fsCfg.MultiTenant, &fsCfg.DefaultTenantID, &fsCfg.Logger, cfg)
 	fsSrv, err := NewFactoryStateServer(fsCfg)
 	if err != nil {
 		return nil, err
@@ -194,7 +196,7 @@ func NewRouter(cfg Config) (*Router, error) {
 	}, nil
 }
 
-func applyShared(maxReq *int64, maxResp *int, timeout *time.Duration, auth *Authenticator, logger **slog.Logger, cfg Config) {
+func applyShared(maxReq *int64, maxResp *int, timeout *time.Duration, auth *Authenticator, multiTenant *bool, defaultTenantID *string, logger **slog.Logger, cfg Config) {
 	if *maxReq <= 0 {
 		*maxReq = cfg.MaxRequestBytes
 	}
@@ -206,6 +208,12 @@ func applyShared(maxReq *int64, maxResp *int, timeout *time.Duration, auth *Auth
 	}
 	if *auth == nil {
 		*auth = cfg.Authenticator
+	}
+	if !*multiTenant && cfg.MultiTenant {
+		*multiTenant = true
+	}
+	if strings.TrimSpace(*defaultTenantID) == "" {
+		*defaultTenantID = cfg.DefaultTenantID
 	}
 	if *logger == nil {
 		*logger = cfg.Logger

@@ -396,10 +396,14 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		}
 		defer func() { _ = roStore.Close() }()
 
-		audits, err := roStore.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{
-			StoryID: "story-live-approval-1",
-		})
-		if err != nil {
+		var audits []domain.ApprovalRecord
+		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+			var listErr error
+			audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{
+				StoryID: "story-live-approval-1",
+			})
+			return listErr
+		}); err != nil {
 			t.Fatalf("ListApprovalAudit: %v", err)
 		}
 		if len(audits) != 1 {
@@ -425,8 +429,12 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		}
 		defer func() { _ = roStore.Close() }()
 
-		before, err := roStore.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
-		if err != nil {
+		var before domain.ForgeSyncState
+		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+			var getErr error
+			before, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
+			return getErr
+		}); err != nil {
 			t.Fatalf("GetForgeSyncState before webhook: %v", err)
 		}
 		if before.CursorUpdatedAt != "2026-06-01T10:00:00Z" || before.LastPRNumber != 10 {
@@ -491,8 +499,12 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		}
 
 		// Cursor invariant: webhook MUST NOT advance cursor_updated_at or last_pr_number!
-		after, err := roStore.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
-		if err != nil {
+		var after domain.ForgeSyncState
+		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+			var getErr error
+			after, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
+			return getErr
+		}); err != nil {
 			t.Fatalf("GetForgeSyncState after webhook: %v", err)
 		}
 		if after.CursorUpdatedAt != before.CursorUpdatedAt || after.LastPRNumber != before.LastPRNumber {
@@ -962,20 +974,23 @@ deliverables:
 		t.Fatalf("open split store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	if _, err := st.UpsertWorkstream(context.Background(), domain.Workstream{
-		ID:       "ws-live-broker",
-		Project:  "default",
-		Status:   domain.WorkstreamStatusRunning,
-		Metadata: map[string]any{"broker_url": brokerSrv.URL},
+	if err := st.WithTx(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if _, upErr := repos.Execution.UpsertWorkstream(context.Background(), domain.Workstream{
+			ID:       "ws-live-broker",
+			Project:  "default",
+			Status:   domain.WorkstreamStatusRunning,
+			Metadata: map[string]any{"broker_url": brokerSrv.URL},
+		}); upErr != nil {
+			return upErr
+		}
+		_, upErr := repos.Execution.UpsertWorkstream(context.Background(), domain.Workstream{
+			ID:      "ws-no-broker",
+			Project: "default",
+			Status:  domain.WorkstreamStatusQueued,
+		})
+		return upErr
 	}); err != nil {
-		t.Fatalf("UpsertWorkstream ws-live-broker: %v", err)
-	}
-	if _, err := st.UpsertWorkstream(context.Background(), domain.Workstream{
-		ID:      "ws-no-broker",
-		Project: "default",
-		Status:  domain.WorkstreamStatusQueued,
-	}); err != nil {
-		t.Fatalf("UpsertWorkstream ws-no-broker: %v", err)
+		t.Fatalf("UpsertWorkstream seed: %v", err)
 	}
 
 	// Assert POST /api/ao/workstreams/{id}/commands relays steer to acp-broker (never 501).

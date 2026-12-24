@@ -79,7 +79,6 @@ ext.Module("api_store_system") {
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Validate canonical Tenant, TenantMembership, and TenantID values." }
         ael.Use(ref.component("api_store_tenant")) { purpose = "Construct tenant-scoped Repos inside Store.Read and Store.WithTx." }
-        ael.Use(ref.component("openspec")) { purpose = "Transitional Stage 1 ownership of legacy store/plansync.go until Stage 2 migrates PlanSyncer into api_store_tenant." }
         ael.Use(ref.component("cnpg")) { purpose = "Open CNPG PostgreSQL or pure-Go SQLite connections, apply migrations, and manage transactions." }
     ]
     forbids = [
@@ -130,6 +129,7 @@ ext.Module("attempt_tokens") {
     runtime = "in_process_go_package"
     implements = [ref.interface("control_api")]
     uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Validate canonical TenantID values for tenant-scoped attempt and session tokens." }
         ael.Use(ref.component("forge_and_specs")) { purpose = "Mint repository-scoped GitHub App installation access tokens." }
         ael.Use(ref.component("api_store_system")) { purpose = "Persist, introspect, and tenant-scoped revoke control_tokens via SystemRepos." }
     ]

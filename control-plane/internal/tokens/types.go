@@ -90,6 +90,7 @@ func (f *ForgeGrant) Clone() *ForgeGrant {
 // wire-compatible with egress.Grant and acpgateway.TokenGrant plus optional
 // scoped forge repository grants.
 type Grant struct {
+	TenantID           string      `json:"tenant_id,omitempty"`
 	Job                string      `json:"job"`
 	Attempt            uint64      `json:"attempt"`
 	Flow               string      `json:"flow"`
@@ -118,6 +119,7 @@ func (g Grant) Clone() Grant {
 
 // MintRequest is the JSON payload for POST /api/v1/tokens/mint.
 type MintRequest struct {
+	TenantID           string      `json:"tenant_id,omitempty"`
 	Job                string      `json:"job,omitempty"`
 	Attempt            uint64      `json:"attempt,omitempty"`
 	Flow               string      `json:"flow"`
@@ -148,6 +150,7 @@ type MintResponse struct {
 // Exactly one target selector (token, job [+ optional attempt], or session_id)
 // must be provided.
 type RevokeRequest struct {
+	TenantID  string `json:"tenant_id,omitempty"`
 	Token     string `json:"token,omitempty"`
 	Job       string `json:"job,omitempty"`
 	Attempt   uint64 `json:"attempt,omitempty"`

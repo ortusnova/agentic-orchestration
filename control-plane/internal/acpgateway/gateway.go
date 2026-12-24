@@ -105,6 +105,12 @@ type Config struct {
 	// RequireStatusAuth enforces control bearer authentication on
 	// GET /v1/acp/status (fail-closed 401 when missing or invalid).
 	RequireStatusAuth bool
+	// MultiTenant enables fail-closed tenant enforcement on token introspection
+	// and sandbox/session bindings.
+	MultiTenant bool
+	// DefaultTenantID is the fallback tenant identifier used when MultiTenant == false
+	// (defaults to DefaultTenantID = "default").
+	DefaultTenantID string
 	// CredentialBaseDir overrides the pod-local emptyDir base directory for
 	// OpenBao credential hydration.
 	CredentialBaseDir string
@@ -137,6 +143,8 @@ type Gateway struct {
 	openBao           *OpenBaoCredentialStore
 	custodian         ProviderSecretCustodian
 	requireStatusAuth bool
+	multiTenant       bool
+	defaultTenantID   string
 	egressURL         string
 	egressToken       string
 	egressHTTPClient  *http.Client
@@ -205,6 +213,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
+	introspector.SetTenantConfig(cfg.MultiTenant, cfg.DefaultTenantID)
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	proxy, err := StartConnectProxy(baseCtx, store, cfg.ProxyDial, log)
@@ -290,6 +299,8 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		openBao:           openBaoStore,
 		custodian:         custodian,
 		requireStatusAuth: cfg.RequireStatusAuth,
+		multiTenant:       cfg.MultiTenant,
+		defaultTenantID:   strings.TrimSpace(cfg.DefaultTenantID),
 		egressURL:         strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
 		egressToken:       egressToken,
 		egressHTTPClient:  cfg.EgressHTTPClient,
@@ -694,9 +705,18 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "missing job bearer token")
 		return
 	}
+	var tenantID string
 	if !matchesTokenDigest(r, g.controlDigest) {
 		grant, err := g.introspector.Introspect(r.Context(), jobTok)
 		if err != nil {
+			if errors.Is(err, ErrMissingTenantID) {
+				g.log.Warn("acp-gateway tunnel: job token missing required tenant_id",
+					slog.String("worker", worker),
+					slog.String("job_id", key.JobID),
+				)
+				writeJSONError(w, http.StatusForbidden, "job token lacks required tenant_id")
+				return
+			}
 			g.log.Warn("acp-gateway tunnel: control-plane token introspection unavailable",
 				slog.String("worker", worker),
 				slog.String("job_id", key.JobID),
@@ -722,6 +742,15 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "job token does not match requested job, attempt, or flow")
 			return
 		}
+		tenantID = grant.TenantID
+	} else {
+		candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), strings.TrimSpace(r.Header.Get(HeaderTenantID)))
+		var ok bool
+		tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "sandbox tunnel lacks required tenant_id in multi-tenant mode")
+			return
+		}
 	}
 
 	if g.baseCtx.Err() != nil {
@@ -729,7 +758,7 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pending, err := g.sandboxes.ReserveTunnel(key, worker, sandboxTok, DefaultSandboxTTL)
+	pending, err := g.sandboxes.ReserveTunnelForTenant(key, worker, sandboxTok, tenantID, DefaultSandboxTTL)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, ErrSandboxConflict) {
@@ -786,6 +815,7 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 type registerSandboxRequest struct {
+	TenantID     string `json:"tenant_id,omitempty"`
 	DispatchID   string `json:"dispatch_id"`
 	JobID        string `json:"job_id"`
 	Attempt      uint64 `json:"attempt"`
@@ -849,7 +879,27 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		if !g.authorizeSandboxRegisterScope(w, r, grant, key) {
 			return
 		}
-		if err := g.sandboxes.RegisterHTTP(key, req.EndpointURL, req.SandboxToken, ttl); err != nil {
+		var tenantID string
+		if grant != nil {
+			tenantID = grant.TenantID
+			if reqTenant := strings.TrimSpace(req.TenantID); reqTenant != "" && reqTenant != tenantID {
+				writeJSONError(w, http.StatusForbidden, "requested tenant_id does not match authenticated token tenant")
+				return
+			}
+		} else {
+			candidateTenant := cmp.Or(
+				TenantIDFromContext(r.Context()),
+				strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+				strings.TrimSpace(req.TenantID),
+			)
+			var ok bool
+			tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+			if !ok {
+				writeJSONError(w, http.StatusForbidden, "sandbox registration lacks required tenant_id in multi-tenant mode")
+				return
+			}
+		}
+		if err := g.sandboxes.RegisterHTTPForTenant(key, req.EndpointURL, req.SandboxToken, tenantID, ttl); err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, ErrSandboxConflict) {
 				status = http.StatusConflict
@@ -858,11 +908,13 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g.log.Info("acp-gateway sandbox: cluster-internal http endpoint registered",
+			slog.String("tenant_id", tenantID),
 			slog.String("job_id", key.JobID),
 			slog.Uint64("attempt", key.Attempt),
 		)
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"status":      "registered",
+			"tenant_id":   tenantID,
 			"dispatch_id": key.DispatchID,
 			"job_id":      key.JobID,
 			"attempt":     key.Attempt,
@@ -877,7 +929,18 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		if !g.authorizeSandboxRegisterScope(w, r, grant, key) {
 			return
 		}
-		if !g.sandboxes.Delete(key) {
+		deleteTenant := ""
+		if grant != nil {
+			deleteTenant = grant.TenantID
+		} else {
+			deleteTenant = cmp.Or(TenantIDFromContext(r.Context()), strings.TrimSpace(r.Header.Get(HeaderTenantID)))
+		}
+		deleted, forbidden := g.sandboxes.DeleteForTenant(key, deleteTenant)
+		if forbidden {
+			writeJSONError(w, http.StatusForbidden, "sandbox registration belongs to a different tenant")
+			return
+		}
+		if !deleted {
 			writeJSONError(w, http.StatusNotFound, "sandbox registration not found")
 			return
 		}
@@ -906,6 +969,13 @@ func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Req
 	}
 	grant, err := g.introspector.Introspect(r.Context(), tok)
 	if err != nil {
+		if errors.Is(err, ErrMissingTenantID) {
+			g.log.Warn("acp-gateway sandbox: token missing required tenant_id",
+				slog.String("method", r.Method),
+			)
+			writeJSONError(w, http.StatusForbidden, "job token lacks required tenant_id")
+			return nil, false
+		}
 		g.log.Warn("acp-gateway sandbox: control-plane token introspection unavailable",
 			slog.String("method", r.Method),
 			slog.String("error", err.Error()),

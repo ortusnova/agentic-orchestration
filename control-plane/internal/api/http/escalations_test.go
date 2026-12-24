@@ -90,12 +90,15 @@ func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
 
 	// 3. Store-backed dedup suppresses a fresh emitter instance when an earlier
 	// attention_item with the same dedup_key already exists within TTL.
-	if _, _, err := st.CreateAttentionItem(ctx, domain.AttentionItem{
-		ID:       "inc-1",
-		Kind:     domain.AttentionKindIncidentBrief,
-		Severity: domain.SeverityCritical,
-		Title:    "Cluster degraded",
-		DedupKey: "incident:cluster-degraded",
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		_, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+			ID:       "inc-1",
+			Kind:     domain.AttentionKindIncidentBrief,
+			Severity: domain.SeverityCritical,
+			Title:    "Cluster degraded",
+			DedupKey: "incident:cluster-degraded",
+		})
+		return err
 	}); err != nil {
 		t.Fatalf("CreateAttentionItem: %v", err)
 	}

@@ -20,6 +20,7 @@ import (
 // CorrelationMeta carries cross-service correlation and parent-child lineage
 // metadata attached to Hatchet events and spawned child workstreams.
 type CorrelationMeta struct {
+	TenantID           string `json:"tenant_id,omitempty"`
 	CorrelationID      string `json:"correlation_id"`
 	Source             string `json:"source,omitempty"`
 	Fingerprint        string `json:"fingerprint,omitempty"`
@@ -46,6 +47,7 @@ type CorrelationMeta struct {
 // HatchetEvent is a normalized, deduplicated control-plane event forwarded to
 // Hatchet via HatchetEventEmitter.
 type HatchetEvent struct {
+	TenantID    string            `json:"tenant_id,omitempty"`
 	Key         string            `json:"key"`
 	EventID     string            `json:"event_id"`
 	Source      EventSource       `json:"source"`
@@ -70,6 +72,7 @@ type HatchetEventEmitter interface {
 // ChildWorkstreamSubmission is the policy-validated child workstream payload
 // submitted to Hatchet with authoritative lineage and correlation metadata.
 type ChildWorkstreamSubmission struct {
+	TenantID           string            `json:"tenant_id,omitempty"`
 	WorkstreamID       string            `json:"workstream_id"`
 	ParentWorkstreamID string            `json:"parent_workstream_id"`
 	SpawnDepth         int               `json:"spawn_depth"`
@@ -118,7 +121,31 @@ func (s EventWorkstreamSubmitter) SubmitWorkstream(ctx context.Context, sub Chil
 	if s.Emitter == nil {
 		return SpawnReceipt{}, errors.New("hatchet event emitter is not configured")
 	}
+	payload := map[string]any{
+		"workstream_id":        sub.WorkstreamID,
+		"parent_workstream_id": sub.ParentWorkstreamID,
+		"spawn_depth":          sub.SpawnDepth,
+		"workclass_id":         sub.WorkClassID,
+		"deliverable_adapter":  sub.DeliverableAdapter,
+		"workflow_name":        sub.WorkflowName,
+		"trigger":              sub.Trigger,
+		"title":                sub.Title,
+		"description":          sub.Description,
+		"repo":                 sub.Repo,
+		"goal_id":              sub.GoalID,
+		"change_id":            sub.ChangeID,
+		"slice_key":            sub.SliceKey,
+		"plan_fingerprint":     sub.PlanFingerprint,
+		"target_paths":         sub.TargetPaths,
+		"estimated_usd":        sub.EstimatedUSD,
+		"metadata":             sub.Metadata,
+		"input":                sub.Input,
+	}
+	if sub.TenantID != "" {
+		payload["tenant_id"] = sub.TenantID
+	}
 	res, err := s.Emitter.EmitEvent(ctx, HatchetEvent{
+		TenantID:    sub.TenantID,
 		Key:         "workstream.spawned",
 		EventID:     sub.WorkstreamID,
 		Source:      SourceHatchet,
@@ -126,26 +153,7 @@ func (s EventWorkstreamSubmitter) SubmitWorkstream(ctx context.Context, sub Chil
 		Trigger:     sub.Trigger,
 		OccurredAt:  sub.SubmittedAt,
 		Correlation: sub.Correlation,
-		Payload: map[string]any{
-			"workstream_id":        sub.WorkstreamID,
-			"parent_workstream_id": sub.ParentWorkstreamID,
-			"spawn_depth":          sub.SpawnDepth,
-			"workclass_id":         sub.WorkClassID,
-			"deliverable_adapter":  sub.DeliverableAdapter,
-			"workflow_name":        sub.WorkflowName,
-			"trigger":              sub.Trigger,
-			"title":                sub.Title,
-			"description":          sub.Description,
-			"repo":                 sub.Repo,
-			"goal_id":              sub.GoalID,
-			"change_id":            sub.ChangeID,
-			"slice_key":            sub.SliceKey,
-			"plan_fingerprint":     sub.PlanFingerprint,
-			"target_paths":         sub.TargetPaths,
-			"estimated_usd":        sub.EstimatedUSD,
-			"metadata":             sub.Metadata,
-			"input":                sub.Input,
-		},
+		Payload:     payload,
 	})
 	if err != nil {
 		return SpawnReceipt{}, err
@@ -281,6 +289,10 @@ func (c *HTTPHatchetClient) EmitEvent(ctx context.Context, ev HatchetEvent) (Emi
 		"fingerprint":    ev.Fingerprint,
 		"event_id":       ev.EventID,
 		"deploy_env":     ev.Correlation.DeployEnv,
+	}
+	if ev.TenantID != "" {
+		eventData["tenant_id"] = ev.TenantID
+		additionalMeta["tenant_id"] = ev.TenantID
 	}
 	if c.grpcURL != nil {
 		return c.emitEventGRPC(ctx, ev, eventData, additionalMeta)
@@ -488,27 +500,31 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 	u := *c.baseURL
 	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(c.tenant) + "/workflow-runs/trigger"
 
+	inputData := map[string]any{
+		"workstream_id":        sub.WorkstreamID,
+		"parent_workstream_id": sub.ParentWorkstreamID,
+		"spawn_depth":          sub.SpawnDepth,
+		"workclass_id":         sub.WorkClassID,
+		"deliverable_adapter":  sub.DeliverableAdapter,
+		"trigger":              sub.Trigger,
+		"title":                sub.Title,
+		"description":          sub.Description,
+		"repo":                 sub.Repo,
+		"goal_id":              sub.GoalID,
+		"change_id":            sub.ChangeID,
+		"slice_key":            sub.SliceKey,
+		"plan_fingerprint":     sub.PlanFingerprint,
+		"target_paths":         sub.TargetPaths,
+		"estimated_usd":        sub.EstimatedUSD,
+		"correlation":          sub.Correlation,
+		"input":                sub.Input,
+	}
+	if sub.TenantID != "" {
+		inputData["tenant_id"] = sub.TenantID
+	}
 	reqBody := map[string]any{
-		"workflowName": wf,
-		"input": map[string]any{
-			"workstream_id":        sub.WorkstreamID,
-			"parent_workstream_id": sub.ParentWorkstreamID,
-			"spawn_depth":          sub.SpawnDepth,
-			"workclass_id":         sub.WorkClassID,
-			"deliverable_adapter":  sub.DeliverableAdapter,
-			"trigger":              sub.Trigger,
-			"title":                sub.Title,
-			"description":          sub.Description,
-			"repo":                 sub.Repo,
-			"goal_id":              sub.GoalID,
-			"change_id":            sub.ChangeID,
-			"slice_key":            sub.SliceKey,
-			"plan_fingerprint":     sub.PlanFingerprint,
-			"target_paths":         sub.TargetPaths,
-			"estimated_usd":        sub.EstimatedUSD,
-			"correlation":          sub.Correlation,
-			"input":                sub.Input,
-		},
+		"workflowName":       wf,
+		"input":              inputData,
 		"additionalMetadata": sub.Metadata,
 	}
 	respMap, err := c.postJSON(ctx, u.String(), reqBody)

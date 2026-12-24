@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 )
 
 const defaultIdleReaperInterval = 30 * time.Second
@@ -20,6 +22,7 @@ type ReaperSweepResult struct {
 // IdleSessionReaperConfig configures an IdleSessionReaper.
 type IdleSessionReaperConfig struct {
 	Manager  *InteractiveSessionManager
+	TenantID domain.TenantID // optional explicit tenant pin; empty sweeps all active tenants via Store.System
 	Interval time.Duration
 	Logger   *slog.Logger
 }
@@ -30,6 +33,7 @@ type IdleSessionReaperConfig struct {
 // session_id without aborting the sweep or crashing the loop.
 type IdleSessionReaper struct {
 	manager  *InteractiveSessionManager
+	tenantID domain.TenantID
 	interval time.Duration
 	log      *slog.Logger
 }
@@ -38,6 +42,12 @@ type IdleSessionReaper struct {
 func NewIdleSessionReaper(cfg IdleSessionReaperConfig) (*IdleSessionReaper, error) {
 	if cfg.Manager == nil {
 		return nil, errors.New("apihttp: idle session reaper requires an InteractiveSessionManager")
+	}
+	tid := cfg.TenantID.Normalized()
+	if !tid.IsEmpty() {
+		if err := tid.Validate(); err != nil {
+			return nil, err
+		}
 	}
 	interval := cfg.Interval
 	if interval <= 0 {
@@ -49,6 +59,7 @@ func NewIdleSessionReaper(cfg IdleSessionReaperConfig) (*IdleSessionReaper, erro
 	}
 	return &IdleSessionReaper{
 		manager:  cfg.Manager,
+		tenantID: tid,
 		interval: interval,
 		log:      log,
 	}, nil
@@ -56,7 +67,11 @@ func NewIdleSessionReaper(cfg IdleSessionReaperConfig) (*IdleSessionReaper, erro
 
 // SweepOnce runs a single idle-session hibernation sweep immediately.
 func (r *IdleSessionReaper) SweepOnce(ctx context.Context) ReaperSweepResult {
-	res := r.manager.ReapIdleSessions(ctx)
+	sweepCtx := ctx
+	if !r.tenantID.IsEmpty() {
+		sweepCtx = ContextWithTenantID(ctx, r.tenantID)
+	}
+	res := r.manager.ReapIdleSessions(sweepCtx)
 	if len(res.Hibernated) > 0 || len(res.Errors) > 0 || res.ListError != nil {
 		r.log.Info("interactive session reaper sweep completed",
 			slog.Int("hibernated_count", len(res.Hibernated)),

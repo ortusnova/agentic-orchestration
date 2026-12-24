@@ -72,6 +72,8 @@ type FactoryStateConfig struct {
 	MaxResponseBytes int
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
+	MultiTenant      bool   `json:"-"`
+	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
 }
@@ -366,6 +368,8 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only factory state server spanning planning_store, Forgejo/GitHub, zot, Hatchet, and egress spend. All upstream credentials stay on the control plane.",
 		Authenticator:    cfg.Authenticator,
+		MultiTenant:      cfg.MultiTenant,
+		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,

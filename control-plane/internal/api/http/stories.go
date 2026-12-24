@@ -2,7 +2,6 @@ package apihttp
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,16 +20,11 @@ const (
 	maxDecisionBodyBytes = 16 << 10 // 16 KiB
 )
 
-// StoryLedgerStore defines the persistence operations required by the RBAC
-// work and approval ledger HTTP routes. *store.Store implements this interface.
+// StoryLedgerStore defines the tenant-scoped Unit-of-Work persistence interface
+// required by the RBAC work and approval ledger HTTP routes. *store.Store
+// implements this interface directly.
 type StoryLedgerStore interface {
-	CreateStory(ctx context.Context, story domain.Story) (domain.Story, error)
-	GetStory(ctx context.Context, id string) (domain.Story, error)
-	ListStories(ctx context.Context, filter store.StoryFilter) ([]domain.Story, error)
-	ReplaceStoryDependencies(ctx context.Context, blockedID string, deps []domain.StoryDependency) error
-	ListStoryDependencies(ctx context.Context, blockedID string) ([]domain.StoryDependency, error)
-	RecordApproval(ctx context.Context, principal domain.Principal, req domain.DecisionRequest) (domain.Story, domain.ApprovalRecord, error)
-	ListApprovalAudit(ctx context.Context, filter store.ApprovalAuditFilter) ([]domain.ApprovalRecord, error)
+	store.TenantTxRunner
 }
 
 // StoriesConfig configures the RBAC story and approval HTTP handlers.
@@ -253,6 +247,10 @@ func toApprovalAuditDTO(rec domain.ApprovalRecord) ApprovalAuditDTO {
 }
 
 func (h *StoriesHandler) handleListStories(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	filter := store.StoryFilter{
 		Project:    strings.TrimSpace(q.Get("project")),
@@ -295,7 +293,12 @@ func (h *StoriesHandler) handleListStories(w http.ResponseWriter, r *http.Reques
 		filter.Limit = n
 	}
 
-	stories, err := h.store.ListStories(r.Context(), filter)
+	var stories []domain.Story
+	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var listErr error
+		stories, listErr = repos.Work.ListStories(r.Context(), filter)
+		return listErr
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -333,9 +336,8 @@ type createStoryRequest struct {
 }
 
 func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Request) {
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 
@@ -345,61 +347,67 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	story, err := h.store.CreateStory(r.Context(), domain.Story{
-		ID:                 strings.TrimSpace(req.ID),
-		PlanKey:            strings.TrimSpace(req.PlanKey),
-		EpicID:             strings.TrimSpace(req.EpicID),
-		Project:            strings.TrimSpace(req.Project),
-		ChangeName:         strings.TrimSpace(req.ChangeName),
-		StoryKey:           strings.TrimSpace(req.StoryKey),
-		Title:              req.Title,
-		Body:               req.Body,
-		DeliverableKind:    strings.TrimSpace(req.DeliverableKind),
-		Source:             domain.StorySourceNative,
-		Status:             domain.StoryStatusDraft,
-		Repository:         strings.TrimSpace(req.Repository),
-		ReviewMode:         strings.TrimSpace(req.ReviewMode),
-		Depth:              req.Depth,
-		HasSpec:            req.HasSpec,
-		Covers:             req.Covers,
-		AcceptanceCriteria: req.AcceptanceCriteria,
-		Supersedes:         strings.TrimSpace(req.Supersedes),
-		Metadata:           req.Metadata,
-		CreatedBy:          principal.CanonicalID(),
+	rawDeps := req.Dependencies
+	if len(rawDeps) == 0 && len(req.DependsOn) > 0 {
+		rawDeps = req.DependsOn
+	}
+
+	var (
+		story      domain.Story
+		storedDeps []domain.StoryDependency
+	)
+	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		story, txErr = repos.Work.CreateStory(r.Context(), domain.Story{
+			ID:                 strings.TrimSpace(req.ID),
+			PlanKey:            strings.TrimSpace(req.PlanKey),
+			EpicID:             strings.TrimSpace(req.EpicID),
+			Project:            strings.TrimSpace(req.Project),
+			ChangeName:         strings.TrimSpace(req.ChangeName),
+			StoryKey:           strings.TrimSpace(req.StoryKey),
+			Title:              req.Title,
+			Body:               req.Body,
+			DeliverableKind:    strings.TrimSpace(req.DeliverableKind),
+			Source:             domain.StorySourceNative,
+			Status:             domain.StoryStatusDraft,
+			Repository:         strings.TrimSpace(req.Repository),
+			ReviewMode:         strings.TrimSpace(req.ReviewMode),
+			Depth:              req.Depth,
+			HasSpec:            req.HasSpec,
+			Covers:             req.Covers,
+			AcceptanceCriteria: req.AcceptanceCriteria,
+			Supersedes:         strings.TrimSpace(req.Supersedes),
+			Metadata:           req.Metadata,
+			CreatedBy:          principal.CanonicalID(),
+		})
+		if txErr != nil {
+			return txErr
+		}
+		deps := make([]domain.StoryDependency, 0, len(rawDeps))
+		for _, blocker := range rawDeps {
+			clean := strings.TrimSpace(blocker)
+			if clean == "" {
+				continue
+			}
+			deps = append(deps, domain.StoryDependency{
+				BlockerID: clean,
+				BlockedID: story.ID,
+				Kind:      domain.DependencyBlocks,
+			})
+		}
+		if len(deps) > 0 {
+			if txErr = repos.Work.ReplaceStoryDependencies(r.Context(), story.ID, deps); txErr != nil {
+				return txErr
+			}
+		}
+		storedDeps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID)
+		return txErr
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 
-	rawDeps := req.Dependencies
-	if len(rawDeps) == 0 && len(req.DependsOn) > 0 {
-		rawDeps = req.DependsOn
-	}
-	deps := make([]domain.StoryDependency, 0, len(rawDeps))
-	for _, blocker := range rawDeps {
-		clean := strings.TrimSpace(blocker)
-		if clean == "" {
-			continue
-		}
-		deps = append(deps, domain.StoryDependency{
-			BlockerID: clean,
-			BlockedID: story.ID,
-			Kind:      domain.DependencyBlocks,
-		})
-	}
-	if len(deps) > 0 {
-		if err := h.store.ReplaceStoryDependencies(r.Context(), story.ID, deps); err != nil {
-			writeDomainError(w, err)
-			return
-		}
-	}
-
-	storedDeps, err := h.store.ListStoryDependencies(r.Context(), story.ID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
 	depDTOs := make([]StoryDependencyDTO, 0, len(storedDeps))
 	for _, d := range storedDeps {
 		depDTOs = append(depDTOs, toStoryDependencyDTO(d))
@@ -421,23 +429,34 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *StoriesHandler) handleGetStory(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "validation_error", "story id is required")
 		return
 	}
 
-	story, err := h.store.GetStory(r.Context(), id)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	deps, err := h.store.ListStoryDependencies(r.Context(), story.ID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	audits, err := h.store.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID})
+	var (
+		story  domain.Story
+		deps   []domain.StoryDependency
+		audits []domain.ApprovalRecord
+	)
+	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		story, txErr = repos.Work.GetStory(r.Context(), id)
+		if txErr != nil {
+			return txErr
+		}
+		deps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID)
+		if txErr != nil {
+			return txErr
+		}
+		audits, txErr = repos.Approvals.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID})
+		return txErr
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -466,9 +485,8 @@ type storyDecisionRequest struct {
 }
 
 func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Request, decision domain.ApprovalDecision) {
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
 	storyID := strings.TrimSpace(r.PathValue("id"))
@@ -487,13 +505,21 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 		reason = strings.TrimSpace(req.Comment)
 	}
 
-	updated, audit, err := h.store.RecordApproval(r.Context(), principal, domain.DecisionRequest{
-		StoryID:               storyID,
-		Decision:              decision,
-		Reason:                reason,
-		StoryDigest:           strings.TrimSpace(req.StoryDigest),
-		RequireMFA:            h.requireMFA,
-		RequireReasonOnReject: h.requireReasonOnReject,
+	var (
+		updated domain.Story
+		audit   domain.ApprovalRecord
+	)
+	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
+		var txErr error
+		updated, audit, txErr = repos.Approvals.RecordApproval(r.Context(), principal, domain.DecisionRequest{
+			StoryID:               storyID,
+			Decision:              decision,
+			Reason:                reason,
+			StoryDigest:           strings.TrimSpace(req.StoryDigest),
+			RequireMFA:            h.requireMFA,
+			RequireReasonOnReject: h.requireReasonOnReject,
+		})
+		return txErr
 	})
 	if err != nil {
 		writeDomainError(w, err)

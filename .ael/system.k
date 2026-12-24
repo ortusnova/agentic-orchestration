@@ -663,10 +663,8 @@ impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
 }
 
 impl.Bind(ref.invariant("tenant_data_isolation")) {
-    unverified = [
-        impl.Gap {
-            reason = "Stage 1 spec/architecture PR; Stage 2 adds TestCrossTenantIsolation covering SQLite and PostgreSQL FORCE ROW LEVEL SECURITY."
-        }
+    verified_by = [
+        impl.symbol("TestCrossTenantIsolation"),
     ]
 }
 

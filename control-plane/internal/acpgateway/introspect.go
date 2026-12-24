@@ -19,9 +19,54 @@ import (
 const (
 	// DefaultIdentityHeader is Pomerium's worker identity header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	// DefaultTenantID is the fallback tenant identifier used in single-tenant
+	// compatibility mode (MultiTenant == false).
+	DefaultTenantID = "default"
 
 	tokenIntrospectPath = "/api/v1/tokens/introspect" // #nosec G101 -- HTTP route path, not a credential
 )
+
+// ErrMissingTenantID is returned by TokenIntrospector.Introspect in
+// multi-tenant mode when control-plane returns a grant with an empty TenantID.
+var ErrMissingTenantID = errors.New("acp-gateway auth: token grant missing required tenant_id")
+
+type tenantContextKey struct{}
+
+// ContextWithTenantID attaches a verified tenant identifier to ctx.
+func ContextWithTenantID(ctx context.Context, tenantID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tenantContextKey{}, strings.TrimSpace(tenantID))
+}
+
+// TenantIDFromContext retrieves the verified tenant identifier attached to ctx.
+func TenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if tid, ok := ctx.Value(tenantContextKey{}).(string); ok {
+		return strings.TrimSpace(tid)
+	}
+	return ""
+}
+
+func effectiveDefaultTenantID(defaultTenantID string) string {
+	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
+		return clean
+	}
+	return DefaultTenantID
+}
+
+func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+	if clean := strings.TrimSpace(candidate); clean != "" {
+		return clean, true
+	}
+	if multiTenant {
+		return "", false
+	}
+	return effectiveDefaultTenantID(defaultTenantID), true
+}
 
 // DefaultTunnelFlows lists the attempt-token flows admitted for outbound
 // worker sandbox reverse tunnels.
@@ -34,6 +79,7 @@ var DefaultTunnelFlows = []string{
 
 // TokenGrant is the response from control-plane POST /api/v1/tokens/introspect.
 type TokenGrant struct {
+	TenantID           string   `json:"tenant_id,omitempty"`
 	Job                string   `json:"job"`
 	Attempt            uint64   `json:"attempt"`
 	Flow               string   `json:"flow"`
@@ -62,10 +108,22 @@ func (g TokenGrant) Workstream() string {
 // TokenIntrospector validates worker attempt tokens against control-plane's
 // /api/v1/tokens/introspect endpoint using the control token.
 type TokenIntrospector struct {
-	baseURL      *url.URL
-	controlToken string
-	client       *http.Client
-	allowedFlows []string
+	baseURL         *url.URL
+	controlToken    string
+	client          *http.Client
+	allowedFlows    []string
+	multiTenant     bool
+	defaultTenantID string
+}
+
+// SetTenantConfig configures multi-tenant fail-closed enforcement and the
+// single-tenant fallback default on s.
+func (s *TokenIntrospector) SetTenantConfig(multiTenant bool, defaultTenantID string) {
+	if s == nil {
+		return
+	}
+	s.multiTenant = multiTenant
+	s.defaultTenantID = strings.TrimSpace(defaultTenantID)
 }
 
 // NewTokenIntrospector builds a control-plane token introspection client.
@@ -121,6 +179,11 @@ func (s *TokenIntrospector) Introspect(ctx context.Context, token string) (*Toke
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&grant); err != nil {
 			return nil, fmt.Errorf("decode introspect response: %w", err)
 		}
+		tenantID, ok := resolveTenantID(grant.TenantID, s.multiTenant, s.defaultTenantID)
+		if !ok {
+			return nil, ErrMissingTenantID
+		}
+		grant.TenantID = tenantID
 		return &grant, nil
 	case http.StatusNotFound:
 		return nil, nil

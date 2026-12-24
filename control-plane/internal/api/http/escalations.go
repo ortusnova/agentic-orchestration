@@ -66,9 +66,9 @@ type EscalationBackend interface {
 }
 
 // EscalationDedupStore optionally backs escalation deduplication against api_store
-// across process restarts. *store.Store implements this interface.
+// across process restarts. *store.Store implements this interface directly.
 type EscalationDedupStore interface {
-	ListAttentionItems(ctx context.Context, filter store.AttentionFilter) ([]domain.AttentionItem, error)
+	store.TenantTxRunner
 }
 
 // EmitResult summarizes the outcome of emitting (or suppressing) an escalation.
@@ -449,6 +449,11 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		return EmitResult{Sent: false, Deduplicated: false, Attempts: 0, Reason: reason}
 	}
 	key := esc.EffectiveDedupKey()
+	tenantID, tidErr := tenantIDFromContext(ctx, domain.DefaultTenantID)
+	memKey := key
+	if tidErr == nil {
+		memKey = string(tenantID) + ":" + key
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -456,7 +461,7 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 	now := e.nowFn().UTC()
 	e.pruneLocked(now)
 
-	if prev, exists := e.delivered[key]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
+	if prev, exists := e.delivered[memKey]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
 		return EmitResult{
 			Sent:         false,
 			Deduplicated: true,
@@ -469,9 +474,9 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 	// Cross-restart deduplication backed by api_store attention_items: if a
 	// distinct earlier attention item carrying the same dedup_key was created
 	// within DedupTTL, suppress duplicate outbound notification.
-	if e.store != nil && e.dedupTTL > 0 {
-		if dup := e.hasStoreDuplicate(ctx, esc, key, now); dup {
-			e.delivered[key] = now
+	if e.store != nil && e.dedupTTL > 0 && tidErr == nil {
+		if dup := e.hasStoreDuplicate(ctx, tenantID, esc, key, now); dup {
+			e.delivered[memKey] = now
 			return EmitResult{
 				Sent:         false,
 				Deduplicated: true,
@@ -531,7 +536,7 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		sc := statusCode
 		lastStatus = &sc
 		if statusCode >= 200 && statusCode < 300 {
-			e.delivered[key] = e.nowFn().UTC()
+			e.delivered[memKey] = e.nowFn().UTC()
 			e.log.Info("escalation delivered",
 				slog.String("backend", e.backend.Kind()),
 				slog.String("dedup_key", key),
@@ -588,11 +593,16 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 	}
 }
 
-func (e *EscalationEmitter) hasStoreDuplicate(ctx context.Context, esc domain.Escalation, key string, now time.Time) bool {
-	items, err := e.store.ListAttentionItems(ctx, store.AttentionFilter{
-		Kind:            esc.Kind,
-		Category:        domain.AttentionCategoryRuntime,
-		IncludeResolved: true,
+func (e *EscalationEmitter) hasStoreDuplicate(ctx context.Context, tenantID domain.TenantID, esc domain.Escalation, key string, now time.Time) bool {
+	var items []domain.AttentionItem
+	err := e.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		items, listErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{
+			Kind:            esc.Kind,
+			Category:        domain.AttentionCategoryRuntime,
+			IncludeResolved: true,
+		})
+		return listErr
 	})
 	if err != nil {
 		return false

@@ -32,6 +32,9 @@ const (
 	DefaultRequestTimeout = 15 * time.Second
 	// DefaultIdentityHeader is Pomerium's worker identity header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	// DefaultTenantID is the fallback tenant identifier used in single-tenant
+	// compatibility mode (MultiTenant == false).
+	DefaultTenantID = "default"
 
 	// JSON-RPC 2.0 error codes.
 	codeParse          = -32700
@@ -52,9 +55,71 @@ var (
 	ErrUnknownTool = errors.New("unknown tool")
 )
 
+type tenantContextKey struct{}
+type identityContextKey struct{}
+
+// ContextWithTenantID attaches a verified tenant identifier to ctx for
+// downstream read-only MCP providers (such as PlanningStateProvider).
+func ContextWithTenantID(ctx context.Context, tenantID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tenantContextKey{}, strings.TrimSpace(tenantID))
+}
+
+// TenantIDFromContext returns the verified tenant identifier attached to ctx,
+// falling back to IdentityFromContext when present.
+func TenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if tid, ok := ctx.Value(tenantContextKey{}).(string); ok && strings.TrimSpace(tid) != "" {
+		return strings.TrimSpace(tid)
+	}
+	if id, ok := IdentityFromContext(ctx); ok && strings.TrimSpace(id.TenantID) != "" {
+		return strings.TrimSpace(id.TenantID)
+	}
+	return ""
+}
+
+// ContextWithIdentity attaches the authenticated caller Identity to ctx.
+func ContextWithIdentity(ctx context.Context, id Identity) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, identityContextKey{}, id)
+}
+
+// IdentityFromContext retrieves the authenticated caller Identity attached to ctx.
+func IdentityFromContext(ctx context.Context) (Identity, bool) {
+	if ctx == nil {
+		return Identity{}, false
+	}
+	id, ok := ctx.Value(identityContextKey{}).(Identity)
+	return id, ok
+}
+
+func effectiveDefaultTenantID(defaultTenantID string) string {
+	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
+		return clean
+	}
+	return DefaultTenantID
+}
+
+func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+	if clean := strings.TrimSpace(candidate); clean != "" {
+		return clean, true
+	}
+	if multiTenant {
+		return "", false
+	}
+	return effectiveDefaultTenantID(defaultTenantID), true
+}
+
 // Identity is the authenticated caller context asserted by Pomerium +
 // control-plane job-token introspection.
 type Identity struct {
+	TenantID     string `json:"tenant_id,omitempty"`
 	Worker       string
 	Job          string
 	Attempt      uint64
@@ -65,6 +130,7 @@ type Identity struct {
 
 // TokenGrant is the introspection record returned by control-plane for a live token.
 type TokenGrant struct {
+	TenantID     string   `json:"tenant_id,omitempty"`
 	Job          string   `json:"job"`
 	Attempt      uint64   `json:"attempt"`
 	Flow         string   `json:"flow"`
@@ -94,10 +160,12 @@ type IntrospectFunc func(ctx context.Context, token string) (*TokenGrant, error)
 // services (such as steward-worker) presenting Authorization: Bearer <token>
 // without Pomerium's worker identity header.
 type IntrospectAuthenticator struct {
-	IdentityHeader string
-	AllowedFlows   []string
-	Introspect     IntrospectFunc
-	InternalTokens []string
+	IdentityHeader  string
+	AllowedFlows    []string
+	Introspect      IntrospectFunc
+	InternalTokens  []string
+	MultiTenant     bool
+	DefaultTenantID string
 }
 
 // Authenticate verifies worker identity and job-token scope fail-closed.
@@ -107,9 +175,14 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	}
 	token, hasToken := extractBearerToken(r.Header.Values("Authorization"))
 	if hasToken && matchInternalToken(a.InternalTokens, token) {
+		tenantID, ok := resolveTenantID(TenantIDFromContext(ctx), a.MultiTenant, a.DefaultTenantID)
+		if !ok {
+			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "unscoped internal token is forbidden in multi-tenant mode without verified tenant context"}
+		}
 		return Identity{
-			Worker: "internal-service",
-			Flow:   "mcp",
+			TenantID: tenantID,
+			Worker:   "internal-service",
+			Flow:     "mcp",
 		}, nil
 	}
 	if a.Introspect == nil {
@@ -143,7 +216,12 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	if len(grant.AllowedMCP) > 0 && !slices.Contains(grant.AllowedMCP, serverName) {
 		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("job token is not scoped for MCP server %q", serverName)}
 	}
+	tenantID, ok := resolveTenantID(grant.TenantID, a.MultiTenant, a.DefaultTenantID)
+	if !ok {
+		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "job token lacks required tenant_id"}
+	}
 	return Identity{
+		TenantID:     tenantID,
 		Worker:       worker,
 		Job:          grant.Job,
 		Attempt:      grant.Attempt,
@@ -218,6 +296,8 @@ type ServerOptions struct {
 	Version          string
 	Instructions     string
 	Authenticator    Authenticator
+	MultiTenant      bool
+	DefaultTenantID  string
 	Redactor         *Redactor
 	MaxRequestBytes  int64
 	MaxResponseBytes int
@@ -340,6 +420,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	candidateTenant := strings.TrimSpace(id.TenantID)
+	if candidateTenant == "" {
+		candidateTenant = TenantIDFromContext(r.Context())
+	}
+	resolvedTenant, ok := resolveTenantID(candidateTenant, s.opts.MultiTenant, s.opts.DefaultTenantID)
+	if !ok {
+		s.opts.Logger.Info("readonly mcp auth refused: missing tenant_id",
+			slog.String("server", s.opts.Name),
+			slog.String("worker", id.Worker),
+			slog.String("job", id.Job))
+		writeRPC(w, http.StatusForbidden, rpcResponse{
+			JSONRPC: "2.0",
+			Error:   &rpcError{Code: codeForbidden, Message: "authenticated identity lacks required tenant_id", Data: map[string]any{"http_status": http.StatusForbidden}},
+		})
+		return
+	}
+	id.TenantID = resolvedTenant
+	reqCtx := ContextWithIdentity(ContextWithTenantID(r.Context(), id.TenantID), id)
+	r = r.WithContext(reqCtx)
 
 	switch r.Method {
 	case http.MethodPost:
@@ -514,6 +614,7 @@ func (s *Server) callTool(ctx context.Context, id Identity, raw json.RawMessage)
 	s.opts.Logger.Info("readonly mcp tool call",
 		slog.String("server", s.opts.Name),
 		slog.String("tool", p.Name),
+		slog.String("tenant_id", id.TenantID),
 		slog.String("worker", id.Worker),
 		slog.String("job", id.Job))
 

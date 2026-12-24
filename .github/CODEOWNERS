@@ -26,6 +26,7 @@
 /control-plane/internal/api/http/stories_test.go @briancappello
 /control-plane/internal/api/http/hatchet_lease_test.go @briancappello
 /control-plane/internal/api/http/ao_routes_test.go @briancappello
+/control-plane/internal/api/store/store_test.go @briancappello
 /control-plane/internal/aocli/boundary_proposals_contract_test.go @briancappello
 /worker-daemon/internal/daemon/adaptive_test.go @briancappello
 /worker-daemon/internal/deliverable/engineering/workclass_test.go @briancappello

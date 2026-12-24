@@ -213,6 +213,7 @@ type Policy struct {
 // SessionContext carries the session metadata used for policy/provider
 // resolution and authorization.
 type SessionContext struct {
+	TenantID   string
 	Policy     string
 	Provider   string
 	Model      string

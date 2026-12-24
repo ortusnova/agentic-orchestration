@@ -61,6 +61,10 @@ type Config struct {
 	ACPListen     string
 	DeployEnv     string
 
+	// Multi-tenant isolation settings
+	MultiTenant     bool
+	DefaultTenantID string
+
 	// Shared policy & internal tokens
 	WorkClassConfigFile string
 	WorkClasses         *workclass.Catalog
@@ -189,6 +193,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.EgressListen, "egress-listen", firstNonEmpty(os.Getenv("AO_EGRESS_LISTEN"), DefaultEgressListen), "egress proxy HTTP listen address (env: AO_EGRESS_LISTEN)")
 	fs.StringVar(&cfg.ACPListen, "acp-listen", firstNonEmpty(os.Getenv("AO_ACP_LISTEN"), DefaultACPListen), "ACP gateway HTTP listen address (env: AO_ACP_LISTEN)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", firstNonEmpty(os.Getenv("DEPLOY_ENV"), "dev"), "deployment environment tag (env: DEPLOY_ENV)")
+	fs.BoolVar(&cfg.MultiTenant, "multi-tenant", parseBoolEnv("AO_MULTI_TENANT"), "enforce strict fail-closed multi-tenant isolation (env: AO_MULTI_TENANT)")
+	fs.StringVar(&cfg.DefaultTenantID, "default-tenant-id", firstNonEmpty(os.Getenv("AO_DEFAULT_TENANT_ID"), string(domain.DefaultTenantID)), "default tenant ID bound in single-tenant compatibility mode (env: AO_DEFAULT_TENANT_ID)")
 
 	// Shared policy & internal tokens
 	fs.StringVar(&cfg.WorkClassConfigFile, "workclass-config", os.Getenv("AO_WORKCLASS_CONFIG"), "optional declarative JSON WorkClass deployment overlay config (fail-closed on invalid overlay)")
@@ -401,6 +407,14 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	}
 	cfg.Role = role
 
+	defaultTenant := domain.TenantID(cfg.DefaultTenantID).Normalized()
+	if !cfg.MultiTenant || !defaultTenant.IsEmpty() {
+		if err := defaultTenant.Validate(); err != nil {
+			return Config{}, fmt.Errorf("-default-tenant-id: %w", err)
+		}
+	}
+	cfg.DefaultTenantID = string(defaultTenant)
+
 	// Always validate -workclass-config fail-closed whenever provided!
 	workclasses, err := workclass.LoadOverlay(cfg.WorkClassConfigFile)
 	if err != nil {
@@ -492,6 +506,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.ACP.EgressURL = cfg.SplitEgressURL
 	cfg.ACP.EgressTokenFile = cfg.SplitEgressTokenFile
 	cfg.ACP.RequireStatusAuth = true
+	cfg.ACP.MultiTenant = cfg.MultiTenant
+	cfg.ACP.DefaultTenantID = cfg.DefaultTenantID
 
 	// Control-only features (NEVER parsed/mounted in --role=egress or --role=acp!)
 	if cfg.Role.runsControl() {
@@ -610,8 +626,10 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 			PasswordHash: strings.TrimSpace(c.LocalPasswordHash),
 			Username:     strings.TrimSpace(c.LocalUsername),
 		},
-		BearerTokens:   bearerTokens,
-		AllowedOrigins: c.AllowedOrigins,
+		BearerTokens:    bearerTokens,
+		AllowedOrigins:  c.AllowedOrigins,
+		MultiTenant:     c.MultiTenant,
+		DefaultTenantID: domain.TenantID(c.DefaultTenantID).Normalized(),
 	}, nil
 }
 

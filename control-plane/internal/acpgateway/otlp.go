@@ -21,6 +21,7 @@ import (
 type OTLPEvent struct {
 	Start                 time.Time
 	End                   time.Time
+	TenantID              string
 	WorkstreamID          string
 	JobID                 string
 	Attempt               uint64
@@ -218,6 +219,9 @@ func (e *otlpExporter) eventAttrs(ev OTLPEvent) []otlpKV {
 		kvStr("acp.model", ev.Model),
 		kvStr("acp.stop_cause", ev.StopCause),
 		kvInt("acp.fallback_count", ev.FallbackCount),
+	}
+	if ev.TenantID != "" {
+		attrs = append(attrs, kvStr("tenant.id", ev.TenantID))
 	}
 	if ev.Principal != "" {
 		attrs = append(attrs, kvStr("principal", ev.Principal))

@@ -3,8 +3,11 @@ package tokens
 import (
 	"context"
 	"crypto/sha256"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 )
 
 // TokenRecord is the stored representation of a live attempt or session token.
@@ -23,8 +26,8 @@ type TokenStore interface {
 	Put(ctx context.Context, rec TokenRecord) error
 	Lookup(ctx context.Context, hash [sha256.Size]byte, now time.Time) (*TokenRecord, error)
 	RevokeByHash(ctx context.Context, hash [sha256.Size]byte) (int, error)
-	RevokeByJob(ctx context.Context, job string, attempt uint64) (int, error)
-	RevokeBySession(ctx context.Context, sessionID string) (int, error)
+	RevokeByJob(ctx context.Context, tenantID, job string, attempt uint64) (int, error)
+	RevokeBySession(ctx context.Context, tenantID, sessionID string) (int, error)
 	SweepExpired(ctx context.Context, now time.Time) (int, error)
 }
 
@@ -46,7 +49,12 @@ func (s *MemoryStore) Put(ctx context.Context, rec TokenRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	cleanTenant := domain.TenantID(rec.Grant.TenantID).Normalized()
+	if err := cleanTenant.Validate(); err != nil {
+		return err
+	}
 	rec.Grant = rec.Grant.Clone()
+	rec.Grant.TenantID = string(cleanTenant)
 	s.mu.Lock()
 	s.records[rec.Hash] = rec
 	s.mu.Unlock()
@@ -91,16 +99,24 @@ func (s *MemoryStore) RevokeByHash(ctx context.Context, hash [sha256.Size]byte) 
 	return 1, nil
 }
 
-// RevokeByJob removes all tokens matching job (and attempt when attempt > 0).
-func (s *MemoryStore) RevokeByJob(ctx context.Context, job string, attempt uint64) (int, error) {
+// RevokeByJob removes all tokens matching tenantID and job (and attempt when attempt > 0).
+func (s *MemoryStore) RevokeByJob(ctx context.Context, tenantID, job string, attempt uint64) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	cleanTenant := domain.TenantID(tenantID).Normalized()
+	if err := cleanTenant.Validate(); err != nil {
+		return 0, err
+	}
+	cleanJob := strings.TrimSpace(job)
+	if cleanJob == "" {
+		return 0, domain.NewError(domain.ErrCodeValidation, "job is required")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	removed := 0
 	for k, rec := range s.records {
-		if rec.Grant.Job != job {
+		if rec.Grant.TenantID != string(cleanTenant) || rec.Grant.Job != cleanJob {
 			continue
 		}
 		if attempt > 0 && rec.Grant.Attempt != attempt {
@@ -112,16 +128,24 @@ func (s *MemoryStore) RevokeByJob(ctx context.Context, job string, attempt uint6
 	return removed, nil
 }
 
-// RevokeBySession removes all tokens matching sessionID.
-func (s *MemoryStore) RevokeBySession(ctx context.Context, sessionID string) (int, error) {
+// RevokeBySession removes all tokens matching tenantID and sessionID.
+func (s *MemoryStore) RevokeBySession(ctx context.Context, tenantID, sessionID string) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	cleanTenant := domain.TenantID(tenantID).Normalized()
+	if err := cleanTenant.Validate(); err != nil {
+		return 0, err
+	}
+	cleanSession := strings.TrimSpace(sessionID)
+	if cleanSession == "" {
+		return 0, domain.NewError(domain.ErrCodeValidation, "session_id is required")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	removed := 0
 	for k, rec := range s.records {
-		if rec.Grant.SessionID != sessionID {
+		if rec.Grant.TenantID != string(cleanTenant) || rec.Grant.SessionID != cleanSession {
 			continue
 		}
 		delete(s.records, k)

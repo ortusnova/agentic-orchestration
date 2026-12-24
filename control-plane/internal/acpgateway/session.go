@@ -44,6 +44,7 @@ const (
 	HeaderRole             = "X-Ortus-Role"
 	HeaderHarness          = "X-Ortus-Harness"
 	HeaderPrincipal        = "X-Ortus-Principal"
+	HeaderTenantID         = "X-Ortus-Tenant-ID"
 	HeaderDelegatedBy      = "X-Ortus-Delegated-By"
 	HeaderPrincipalGroups  = "X-Ortus-Groups"
 	HeaderSessionMode      = "X-Ortus-Session-Mode"
@@ -200,6 +201,7 @@ func DialSession(ctx context.Context, rawURL string, header http.Header, tlsConf
 type acpBridgeSession struct {
 	gw              *Gateway
 	key             SandboxKey
+	tenantID        string
 	workstreamID    string
 	principal       PrincipalContext
 	credAccess      CredentialAccess
@@ -282,6 +284,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	keepSandbox := parseKeepSandboxFromRequest(r)
 
 	sc := SessionContext{
+		TenantID:   pc.TenantID,
 		Policy:     cmp.Or(strings.TrimSpace(r.URL.Query().Get("policy")), strings.TrimSpace(r.Header.Get(HeaderPolicy))),
 		Provider:   cmp.Or(strings.TrimSpace(r.URL.Query().Get("provider")), strings.TrimSpace(r.Header.Get(HeaderProvider))),
 		Model:      cmp.Or(strings.TrimSpace(r.URL.Query().Get("model")), strings.TrimSpace(r.Header.Get(HeaderModelRequest))),
@@ -340,6 +343,22 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+
+	leaseTenant := lease.TenantID()
+	if pc.TenantID != "" && leaseTenant != "" && pc.TenantID != leaseTenant {
+		lease.Detach()
+		writeJSONError(w, http.StatusForbidden, "sandbox registration belongs to a different tenant")
+		return
+	}
+	tenantID, ok := resolveTenantID(cmp.Or(pc.TenantID, leaseTenant), g.multiTenant, g.defaultTenantID)
+	if !ok {
+		lease.Detach()
+		writeJSONError(w, http.StatusForbidden, "session lacks required tenant_id in multi-tenant mode")
+		return
+	}
+	pc.TenantID = tenantID
+	sc.TenantID = tenantID
+	sc.Principal = pc
 
 	// Re-resolve if worker identity came from the claimed tunnel and wasn't in headers.
 	if sc.Worker == "" && lease.Worker() != "" {
@@ -410,6 +429,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	sess := &acpBridgeSession{
 		gw:             g,
 		key:            key,
+		tenantID:       tenantID,
 		workstreamID:   workstreamID,
 		principal:      pc,
 		credAccess:     credAccess,
@@ -485,6 +505,7 @@ func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workst
 	g.otlp.emit(OTLPEvent{
 		Start:         now,
 		End:           now,
+		TenantID:      pc.TenantID,
 		WorkstreamID:  workstreamID,
 		JobID:         key.JobID,
 		Attempt:       key.Attempt,
@@ -554,7 +575,7 @@ func (g *Gateway) checkBreaker(resolved ResolvedPolicy, ownerUID string, countBl
 
 func (s *acpBridgeSession) run(parentCtx context.Context) {
 	startTime := s.gw.now().UTC()
-	ctx, cancel := context.WithCancel(parentCtx)
+	ctx, cancel := context.WithCancel(ContextWithTenantID(parentCtx, s.tenantID))
 	defer cancel()
 
 	// Guarantee immediate token purge (or sandbox detach for handoff),
@@ -619,6 +640,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		ev := OTLPEvent{
 			Start:            startTime,
 			End:              s.gw.now().UTC(),
+			TenantID:         s.tenantID,
 			WorkstreamID:     s.workstreamID,
 			JobID:            s.key.JobID,
 			Attempt:          s.key.Attempt,
@@ -1129,6 +1151,7 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 	s.mu.Unlock()
 
 	s.gw.log.Info("acp-gateway session: opened",
+		slog.String("tenant_id", s.tenantID),
 		slog.String("job_id", s.key.JobID),
 		slog.Uint64("attempt", s.key.Attempt),
 		slog.String("agent", s.resolved.AgentName),

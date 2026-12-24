@@ -24,36 +24,39 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 	// s2 (draft, depends on s1) -> READY
 	// s3 (running) -> IN_PROGRESS
 	// s4 (draft, depends on s3) -> BLOCKED by s3
-	for _, s := range []domain.Story{
-		{ID: "demo:c1/s1", PlanKey: "c1/s1", Project: "demo", ChangeName: "c1", StoryKey: "s1", Title: "Delivered story", Status: domain.StoryStatusApproved},
-		{ID: "demo:c1/s2", PlanKey: "c1/s2", Project: "demo", ChangeName: "c1", StoryKey: "s2", Title: "Ready draft story", Status: domain.StoryStatusDraft},
-		{ID: "demo:c1/s3", PlanKey: "c1/s3", Project: "demo", ChangeName: "c1", StoryKey: "s3", Title: "Running story", Status: domain.StoryStatusRunning},
-		{ID: "demo:c1/s4", PlanKey: "c1/s4", Project: "demo", ChangeName: "c1", StoryKey: "s4", Title: "Blocked story", Status: domain.StoryStatusDraft},
-	} {
-		if _, err := st.CreateStory(ctx, s); err != nil {
-			t.Fatalf("CreateStory %s: %v", s.ID, err)
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		for _, s := range []domain.Story{
+			{ID: "demo:c1/s1", PlanKey: "c1/s1", Project: "demo", ChangeName: "c1", StoryKey: "s1", Title: "Delivered story", Status: domain.StoryStatusApproved},
+			{ID: "demo:c1/s2", PlanKey: "c1/s2", Project: "demo", ChangeName: "c1", StoryKey: "s2", Title: "Ready draft story", Status: domain.StoryStatusDraft},
+			{ID: "demo:c1/s3", PlanKey: "c1/s3", Project: "demo", ChangeName: "c1", StoryKey: "s3", Title: "Running story", Status: domain.StoryStatusRunning},
+			{ID: "demo:c1/s4", PlanKey: "c1/s4", Project: "demo", ChangeName: "c1", StoryKey: "s4", Title: "Blocked story", Status: domain.StoryStatusDraft},
+		} {
+			if _, err := repos.Work.CreateStory(ctx, s); err != nil {
+				return err
+			}
 		}
-	}
-	if err := st.ReplaceStoryDependencies(ctx, "demo:c1/s2", []domain.StoryDependency{
-		{BlockerID: "demo:c1/s1", BlockedID: "demo:c1/s2", Kind: domain.DependencyBlocks},
+		if err := repos.Work.ReplaceStoryDependencies(ctx, "demo:c1/s2", []domain.StoryDependency{
+			{BlockerID: "demo:c1/s1", BlockedID: "demo:c1/s2", Kind: domain.DependencyBlocks},
+		}); err != nil {
+			return err
+		}
+		if err := repos.Work.ReplaceStoryDependencies(ctx, "demo:c1/s4", []domain.StoryDependency{
+			{BlockerID: "demo:c1/s3", BlockedID: "demo:c1/s4", Kind: domain.DependencyBlocks},
+		}); err != nil {
+			return err
+		}
+		_, _, err := repos.Execution.RecordDelivery(ctx, domain.Delivery{
+			Project:     "demo",
+			PlanKey:     "c1/s1",
+			ForgeKind:   domain.ForgeKindGitHub,
+			Repository:  "ortusnova/demo",
+			PRNumber:    11,
+			Attribution: domain.AttributionBranch,
+			Source:      domain.DeliverySourceWebhook,
+		})
+		return err
 	}); err != nil {
-		t.Fatalf("ReplaceStoryDependencies s2: %v", err)
-	}
-	if err := st.ReplaceStoryDependencies(ctx, "demo:c1/s4", []domain.StoryDependency{
-		{BlockerID: "demo:c1/s3", BlockedID: "demo:c1/s4", Kind: domain.DependencyBlocks},
-	}); err != nil {
-		t.Fatalf("ReplaceStoryDependencies s4: %v", err)
-	}
-	if _, _, err := st.RecordDelivery(ctx, domain.Delivery{
-		Project:     "demo",
-		PlanKey:     "c1/s1",
-		ForgeKind:   domain.ForgeKindGitHub,
-		Repository:  "ortusnova/demo",
-		PRNumber:    11,
-		Attribution: domain.AttributionBranch,
-		Source:      domain.DeliverySourceWebhook,
-	}); err != nil {
-		t.Fatalf("RecordDelivery: %v", err)
+		t.Fatalf("seed backlog stories and delivery: %v", err)
 	}
 
 	proj, err := ComputeBacklogProjection(ctx, st, "demo", nil)
@@ -81,7 +84,12 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 	if len(items) != 1 || items[0].Kind != domain.AttentionKindDraftApprovalBatch {
 		t.Fatalf("ProjectBacklogToAttentionItems = %+v, want 1 draft_approval_batch", items)
 	}
-	res, err := st.ReconcileBacklogItems(ctx, "demo", items)
+	var res store.ReconcileResult
+	err = st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		var txErr error
+		res, txErr = repos.Execution.ReconcileBacklogItems(ctx, "demo", items)
+		return txErr
+	})
 	if err != nil || res.Upserted != 1 {
 		t.Fatalf("ReconcileBacklogItems: res=%+v err=%v", res, err)
 	}

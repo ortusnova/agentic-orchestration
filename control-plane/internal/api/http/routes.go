@@ -130,6 +130,7 @@ func (rt *AuthRouter) handleAbout(w http.ResponseWriter, _ *http.Request) {
 
 type principalIdentityDTO struct {
 	ID         string            `json:"id"`
+	TenantID   domain.TenantID   `json:"tenant_id,omitempty"`
 	Name       string            `json:"name"`
 	Email      string            `json:"email"`
 	Username   string            `json:"username"`
@@ -149,6 +150,7 @@ type meResponse struct {
 	SignedIn   bool                 `json:"signed_in"`
 	Mode       string               `json:"mode"`
 	ID         string               `json:"id"`
+	TenantID   domain.TenantID      `json:"tenant_id,omitempty"`
 	Issuer     string               `json:"issuer"`
 	Subject    string               `json:"subject"`
 	Username   string               `json:"username"`
@@ -186,6 +188,7 @@ func (rt *AuthRouter) handleMe(w http.ResponseWriter, r *http.Request) {
 
 	idDTO := principalIdentityDTO{
 		ID:         p.Key(),
+		TenantID:   p.TenantID,
 		Name:       p.DisplayName(),
 		Email:      p.Email,
 		Username:   p.Username,
@@ -205,6 +208,7 @@ func (rt *AuthRouter) handleMe(w http.ResponseWriter, r *http.Request) {
 		SignedIn:   true,
 		Mode:       uiModeForAuthMethod(p.AuthMethod),
 		ID:         idDTO.ID,
+		TenantID:   p.TenantID,
 		Issuer:     p.Issuer,
 		Subject:    p.Subject,
 		Username:   p.Username,
@@ -265,6 +269,7 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	lc := rt.auth.cfg.local
 	principal := domain.Principal{
+		TenantID:   lc.tenantID,
 		Issuer:     LocalIssuer,
 		Subject:    lc.username,
 		Username:   lc.username,
@@ -274,8 +279,13 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Roles:      lc.roles,
 		AuthMethod: domain.AuthMethodLocalScrypt,
 	}
+	resolved, status, code, msg := rt.auth.resolveTenantContext(r.Context(), r, principal, false)
+	if status != 0 {
+		writeError(w, status, code, msg)
+		return
+	}
 
-	if err := rt.setSessionCookie(w, principal); err != nil {
+	if err := rt.setSessionCookie(w, resolved); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to issue session cookie")
 		return
 	}
@@ -393,6 +403,12 @@ func (rt *AuthRouter) handleOIDCCallback(w http.ResponseWriter, r *http.Request)
 		refuse("unverified")
 		return
 	}
+	resolved, status, _, _ := rt.auth.resolveTenantContext(r.Context(), r, principal, false)
+	if status != 0 {
+		refuse("unverified")
+		return
+	}
+	principal = resolved
 	if len(domain.NormalizeRoles(principal.Roles)) == 0 {
 		refuse("no_role")
 		return

@@ -1,4 +1,4 @@
-package store
+package tenant
 
 import (
 	"bytes"
@@ -27,9 +27,16 @@ const (
 	defaultPlanSyncGitTimeout = 60 * time.Second
 )
 
+// TenantTxRunner is the narrow Unit-of-Work boundary implemented by the root
+// store.Store so PlanSyncer stays decoupled from concrete pool/driver wiring.
+type TenantTxRunner interface {
+	Read(ctx context.Context, tenantID domain.TenantID, fn func(Repos) error) error
+	WithTx(ctx context.Context, tenantID domain.TenantID, fn func(Repos) error) error
+}
+
 // PlanSyncConfig configures the internal Go pkg/openspec spec importer.
 type PlanSyncConfig struct {
-	Store        *Store
+	TenantID     domain.TenantID
 	Project      string
 	StoreRoot    string
 	RepoURL      string
@@ -37,13 +44,14 @@ type PlanSyncConfig struct {
 	GitToken     string
 	GitTimeout   time.Duration
 	PollInterval time.Duration
-	OnSynced     func(SyncSummary)
+	OnSynced     func(PlanSyncSummary)
 	Logger       *slog.Logger
 	Now          func() time.Time
 }
 
-// SyncSummary reports the outcome of one PlanSyncer.SyncOnce pass.
-type SyncSummary struct {
+// PlanSyncSummary reports the outcome of one PlanSyncer.SyncOnce pass.
+type PlanSyncSummary struct {
+	TenantID           domain.TenantID
 	Project            string
 	SourceDigest       string
 	EpicsUpserted      int
@@ -57,10 +65,11 @@ type SyncSummary struct {
 }
 
 // PlanSyncer imports validated OpenSpec plans/breakdowns from a local Git
-// spec-store checkout into api_store (replacing the legacy Python workbench
-// plan-sync sidecar) while preserving Postgres RBAC approvals and audit trails.
+// spec-store checkout into tenant-scoped repositories via TenantTxRunner while
+// preserving Postgres RBAC approvals and append-only audit trails.
 type PlanSyncer struct {
-	store        *Store
+	runner       TenantTxRunner
+	tenantID     domain.TenantID
 	project      string
 	storeRoot    string
 	repoURL      string
@@ -68,7 +77,7 @@ type PlanSyncer struct {
 	gitToken     string
 	gitTimeout   time.Duration
 	pollInterval time.Duration
-	onSynced     func(SyncSummary)
+	onSynced     func(PlanSyncSummary)
 	log          *slog.Logger
 	nowFn        func() time.Time
 
@@ -78,10 +87,14 @@ type PlanSyncer struct {
 	gitRemoteConfigured bool
 }
 
-// NewPlanSyncer validates cfg and constructs a PlanSyncer.
-func NewPlanSyncer(cfg PlanSyncConfig) (*PlanSyncer, error) {
-	if cfg.Store == nil {
-		return nil, domain.NewError(domain.ErrCodeValidation, "plan sync store is required")
+// NewPlanSyncer validates runner and cfg fail-closed and constructs a PlanSyncer.
+func NewPlanSyncer(runner TenantTxRunner, cfg PlanSyncConfig) (*PlanSyncer, error) {
+	if runner == nil {
+		return nil, domain.NewError(domain.ErrCodeValidation, "plan sync runner is required")
+	}
+	tid := cfg.TenantID.Normalized()
+	if err := tid.Validate(); err != nil {
+		return nil, err
 	}
 	root := strings.TrimSpace(cfg.StoreRoot)
 	if root == "" {
@@ -114,10 +127,11 @@ func NewPlanSyncer(cfg PlanSyncConfig) (*PlanSyncer, error) {
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
-		nowFn = cfg.Store.now
+		nowFn = time.Now
 	}
 	return &PlanSyncer{
-		store:        cfg.Store,
+		runner:       runner,
+		tenantID:     tid,
 		project:      strings.TrimSpace(cfg.Project),
 		storeRoot:    root,
 		repoURL:      repoURL,
@@ -149,7 +163,8 @@ func validatePlanSyncRepoURL(raw string) error {
 }
 
 // SyncOnce validates the local OpenSpec store via pkg/openspec.Validate and
-// transactionally upserts epics, stories, and story_dependencies into api_store.
+// transactionally upserts epics, stories, and story_dependencies via
+// TenantTxRunner.WithTx under the configured TenantID.
 //
 // Invariants:
 //   - Validation errors fail closed without modifying existing DB rows.
@@ -158,16 +173,14 @@ func validatePlanSyncRepoURL(raw string) error {
 //   - When a previously approved or queued story's story_digest changes,
 //     needs_reapproval is flagged true and status resets to draft so an approver
 //     must re-approve the modified specification before execution.
-func (p *PlanSyncer) SyncOnce(ctx context.Context) (SyncSummary, error) {
+func (p *PlanSyncer) SyncOnce(ctx context.Context) (PlanSyncSummary, error) {
 	return p.sync(ctx, true)
 }
 
-func (p *PlanSyncer) sync(ctx context.Context, force bool) (SyncSummary, error) {
-	if err := p.store.checkOpen(); err != nil {
-		return SyncSummary{}, err
-	}
+func (p *PlanSyncer) sync(ctx context.Context, force bool) (PlanSyncSummary, error) {
 	now := p.nowFn().UTC()
-	summary := SyncSummary{
+	summary := PlanSyncSummary{
+		TenantID: p.tenantID,
 		Project:  p.project,
 		SyncedAt: now,
 	}
@@ -205,203 +218,145 @@ func (p *PlanSyncer) sync(ctx context.Context, force bool) (SyncSummary, error) 
 		}
 	}
 
-	tx, err := p.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return summary, fmt.Errorf("begin plan sync tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
+	err = p.runner.WithTx(ctx, p.tenantID, func(repos Repos) error {
+		tid, tidErr := repos.Work.requireTenant()
+		if tidErr != nil {
+			return tidErr
+		}
+		epicIDByChange := make(map[string]string)
+		storyIDByPlanKey := make(map[string]string)
+		syncedBlockedIDs := make([]string, 0, len(res.Graph.Nodes))
 
-	epicIDByChange := make(map[string]string)
-	storyIDByPlanKey := make(map[string]string)
-	syncedBlockedIDs := make([]string, 0, len(res.Graph.Nodes))
-
-	for _, node := range res.Graph.Nodes {
-		if node.Kind != "epic" {
-			continue
-		}
-		epicID := p.scopedID(node.Change)
-		ep, err := p.store.upsertEpicTx(ctx, tx, domain.Epic{
-			ID:           epicID,
-			Project:      p.project,
-			ChangeName:   node.Change,
-			Title:        node.Title,
-			Body:         node.Body,
-			Source:       domain.StorySourceOpenSpec,
-			HasSpec:      node.HasSpec,
-			Depth:        node.Depth,
-			SourceDigest: res.Graph.SourceDigest,
-		})
-		if err != nil {
-			return summary, fmt.Errorf("upsert epic %q: %w", node.Change, err)
-		}
-		epicIDByChange[node.Change] = ep.ID
-		syncedBlockedIDs = append(syncedBlockedIDs, ep.ID)
-		summary.EpicsUpserted++
-	}
-
-	nowEpoch := timeToEpoch(now)
-	for _, node := range res.Graph.Nodes {
-		if node.Kind != "story" {
-			continue
-		}
-		meta := res.Stories[node.PlanKey]
-		epicID := epicIDByChange[node.Change]
-		if epicID == "" {
-			epicID = p.scopedID(node.Change)
-		}
-		storyID := p.scopedID(node.PlanKey)
-		delivKind := "story"
-		if node.DeliverableKind != nil && strings.TrimSpace(*node.DeliverableKind) != "" {
-			delivKind = strings.TrimSpace(*node.DeliverableKind)
-		}
-		reviewMode := strings.TrimSpace(meta.Review)
-		if reviewMode == "" {
-			reviewMode = strings.TrimSpace(node.Review)
-		}
-		if reviewMode == "" {
-			reviewMode = "human"
-		}
-		repo := strings.TrimSpace(meta.Repository)
-		if repo == "" {
-			repo = strings.TrimSpace(node.Repository)
-		}
-		supersedes := ""
-		if meta.Supersedes != nil {
-			supersedes = strings.TrimSpace(*meta.Supersedes)
-		}
-		storyKey := meta.ID
-		if storyKey == "" {
-			_, storyKey, _ = strings.Cut(node.PlanKey, "/")
-		}
-
-		existing, lookupErr := p.store.getStoryByPlanKeyTx(ctx, tx, p.project, node.PlanKey)
-		switch {
-		case domain.IsCode(lookupErr, domain.ErrCodeNotFound):
-			initialStatus := domain.StoryStatusDraft
-			if len(meta.DeliveredBy) > 0 {
-				initialStatus = domain.StoryStatusDelivered
+		for _, node := range res.Graph.Nodes {
+			if node.Kind != "epic" {
+				continue
 			}
-			if _, execErr := tx.ExecContext(
-				ctx,
-				p.store.rebind(`
-					INSERT INTO stories (
-						id, plan_key, epic_id, project, change_name, story_key, title, body,
-						deliverable_kind, source, status, repository, review_mode, depth, has_spec,
-						covers_json, acceptance_criteria_json, story_digest, approved_digest,
-						needs_reapproval, supersedes, delivered_by_json, metadata_json, created_by,
-						created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'openspec', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, '{}', 'plansync', ?, ?)
-				`),
-				storyID, node.PlanKey, epicID, p.project, node.Change, storyKey,
-				collapseWhitespace(node.Title), node.Body, delivKind, string(initialStatus),
-				repo, reviewMode, node.Depth, boolToInt(node.HasSpec),
-				marshalJSONSlice(node.Covers), marshalJSONSlice(node.AcceptanceCriteria),
-				strings.TrimSpace(meta.Digest), supersedes, marshalJSONSlice(meta.DeliveredBy),
-				nowEpoch, nowEpoch,
-			); execErr != nil {
-				return summary, fmt.Errorf("insert openspec story %q: %w", node.PlanKey, execErr)
+			epicID := p.scopedID(node.Change)
+			ep, upErr := repos.Work.UpsertEpic(ctx, domain.Epic{
+				ID:           epicID,
+				Project:      p.project,
+				ChangeName:   node.Change,
+				Title:        node.Title,
+				Body:         node.Body,
+				Source:       domain.StorySourceOpenSpec,
+				HasSpec:      node.HasSpec,
+				Depth:        node.Depth,
+				SourceDigest: res.Graph.SourceDigest,
+			})
+			if upErr != nil {
+				return fmt.Errorf("upsert epic %q: %w", node.Change, upErr)
 			}
-			storyIDByPlanKey[node.PlanKey] = storyID
-			syncedBlockedIDs = append(syncedBlockedIDs, storyID)
-			summary.StoriesUpserted++
-		case lookupErr != nil:
-			return summary, fmt.Errorf("lookup story %q: %w", node.PlanKey, lookupErr)
-		default:
-			nextStatus := existing.Status
-			nextNeedsReapproval := existing.NeedsReapproval
-			newDigest := strings.TrimSpace(meta.Digest)
+			epicIDByChange[node.Change] = ep.ID
+			syncedBlockedIDs = append(syncedBlockedIDs, ep.ID)
+			summary.EpicsUpserted++
+		}
 
-			if existing.StoryDigest == newDigest {
+		for _, node := range res.Graph.Nodes {
+			if node.Kind != "story" {
+				continue
+			}
+			meta := res.Stories[node.PlanKey]
+			epicID := epicIDByChange[node.Change]
+			if epicID == "" {
+				epicID = p.scopedID(node.Change)
+			}
+			storyID := p.scopedID(node.PlanKey)
+			delivKind := "story"
+			if node.DeliverableKind != nil && strings.TrimSpace(*node.DeliverableKind) != "" {
+				delivKind = strings.TrimSpace(*node.DeliverableKind)
+			}
+			reviewMode := strings.TrimSpace(meta.Review)
+			if reviewMode == "" {
+				reviewMode = strings.TrimSpace(node.Review)
+			}
+			if reviewMode == "" {
+				reviewMode = "human"
+			}
+			repo := strings.TrimSpace(meta.Repository)
+			if repo == "" {
+				repo = strings.TrimSpace(node.Repository)
+			}
+			supersedes := ""
+			if meta.Supersedes != nil {
+				supersedes = strings.TrimSpace(*meta.Supersedes)
+			}
+			storyKey := meta.ID
+			if storyKey == "" {
+				_, storyKey, _ = strings.Cut(node.PlanKey, "/")
+			}
+
+			outcome, upErr := repos.Work.upsertOpenSpecStory(ctx, openSpecStoryInput{
+				ID:                 storyID,
+				PlanKey:            node.PlanKey,
+				EpicID:             epicID,
+				Project:            p.project,
+				ChangeName:         node.Change,
+				StoryKey:           storyKey,
+				Title:              node.Title,
+				Body:               node.Body,
+				DeliverableKind:    delivKind,
+				Repository:         repo,
+				ReviewMode:         reviewMode,
+				Depth:              node.Depth,
+				HasSpec:            node.HasSpec,
+				Covers:             node.Covers,
+				AcceptanceCriteria: node.AcceptanceCriteria,
+				Digest:             meta.Digest,
+				Supersedes:         supersedes,
+				DeliveredBy:        meta.DeliveredBy,
+				Now:                now,
+			})
+			if upErr != nil {
+				return upErr
+			}
+			if outcome.Preserved {
 				summary.StoriesPreserved++
-			} else if existing.Status != domain.StoryStatusDelivered {
-				switch existing.Status {
-				case domain.StoryStatusApproved, domain.StoryStatusQueued:
-					nextStatus = domain.StoryStatusDraft
-					nextNeedsReapproval = true
-					summary.StoriesStaled++
-				case domain.StoryStatusRunning:
-					nextNeedsReapproval = true
-					summary.StoriesStaled++
-				default:
-					if existing.ApprovedDigest != "" && existing.ApprovedDigest != newDigest {
-						nextNeedsReapproval = true
-						summary.StoriesStaled++
-					}
-				}
 			}
-
-			if _, execErr := tx.ExecContext(
-				ctx,
-				p.store.rebind(`
-					UPDATE stories
-					SET epic_id = ?, change_name = ?, story_key = ?, title = ?, body = ?,
-						deliverable_kind = ?, status = ?, repository = ?, review_mode = ?,
-						depth = ?, has_spec = ?, covers_json = ?, acceptance_criteria_json = ?,
-						story_digest = ?, needs_reapproval = ?, supersedes = ?,
-						delivered_by_json = ?, updated_at = ?
-					WHERE id = ?
-				`),
-				epicID, node.Change, storyKey, collapseWhitespace(node.Title), node.Body,
-				delivKind, string(nextStatus), repo, reviewMode,
-				node.Depth, boolToInt(node.HasSpec), marshalJSONSlice(node.Covers),
-				marshalJSONSlice(node.AcceptanceCriteria), newDigest,
-				boolToInt(nextNeedsReapproval), supersedes, marshalJSONSlice(meta.DeliveredBy),
-				nowEpoch, existing.ID,
-			); execErr != nil {
-				return summary, fmt.Errorf("update openspec story %q: %w", existing.ID, execErr)
+			if outcome.Staled {
+				summary.StoriesStaled++
 			}
-			storyIDByPlanKey[node.PlanKey] = existing.ID
-			syncedBlockedIDs = append(syncedBlockedIDs, existing.ID)
+			storyIDByPlanKey[node.PlanKey] = outcome.StoryID
+			syncedBlockedIDs = append(syncedBlockedIDs, outcome.StoryID)
 			summary.StoriesUpserted++
 		}
+
+		// Replace dependency edges strictly for the synced OpenSpec epics/stories,
+		// leaving any native Postgres stories' dependencies untouched.
+		for _, blockedID := range syncedBlockedIDs {
+			if clearErr := repos.Work.clearStoryDependencies(ctx, tid, blockedID); clearErr != nil {
+				return clearErr
+			}
+		}
+
+		resolveNodeID := func(planKey string) string {
+			if id, ok := storyIDByPlanKey[planKey]; ok {
+				return id
+			}
+			if id, ok := epicIDByChange[planKey]; ok {
+				return id
+			}
+			return p.scopedID(planKey)
+		}
+
+		nowEpoch := timeToEpoch(now)
+		for _, edge := range res.Graph.Blocks {
+			kind := domain.DependencyBlocks
+			if !strings.Contains(edge.Blocker, "/") && !strings.Contains(edge.Blocked, "/") {
+				kind = domain.DependencyEpicBlocks
+			}
+			blockerID := resolveNodeID(edge.Blocker)
+			blockedID := resolveNodeID(edge.Blocked)
+			if depErr := repos.Work.insertStoryDependency(ctx, tid, blockerID, blockedID, kind, nowEpoch); depErr != nil {
+				return depErr
+			}
+			summary.DependenciesSynced++
+		}
+		return nil
+	})
+	if err != nil {
+		return summary, err
 	}
 
-	// Replace dependency edges strictly for the synced OpenSpec epics/stories,
-	// leaving any native Postgres stories' dependencies untouched.
-	for _, blockedID := range syncedBlockedIDs {
-		if _, execErr := tx.ExecContext(
-			ctx,
-			p.store.rebind("DELETE FROM story_dependencies WHERE blocked_id = ?"),
-			blockedID,
-		); execErr != nil {
-			return summary, fmt.Errorf("clear dependencies for %q: %w", blockedID, execErr)
-		}
-	}
-
-	resolveNodeID := func(planKey string) string {
-		if id, ok := storyIDByPlanKey[planKey]; ok {
-			return id
-		}
-		if id, ok := epicIDByChange[planKey]; ok {
-			return id
-		}
-		return p.scopedID(planKey)
-	}
-
-	for _, edge := range res.Graph.Blocks {
-		kind := domain.DependencyBlocks
-		if !strings.Contains(edge.Blocker, "/") && !strings.Contains(edge.Blocked, "/") {
-			kind = domain.DependencyEpicBlocks
-		}
-		blockerID := resolveNodeID(edge.Blocker)
-		blockedID := resolveNodeID(edge.Blocked)
-		if _, execErr := tx.ExecContext(
-			ctx,
-			p.store.rebind(`
-				INSERT INTO story_dependencies (blocker_id, blocked_id, kind, created_at)
-				VALUES (?, ?, ?, ?)
-				ON CONFLICT (blocker_id, blocked_id, kind) DO NOTHING
-			`),
-			blockerID, blockedID, string(kind), nowEpoch,
-		); execErr != nil {
-			return summary, fmt.Errorf("insert dependency %q -> %q: %w", blockerID, blockedID, execErr)
-		}
-		summary.DependenciesSynced++
-	}
-
-	if err := tx.Commit(); err != nil {
-		return summary, fmt.Errorf("commit plan sync: %w", err)
-	}
 	p.mu.Lock()
 	p.lastSyncedDigest = contentDigest
 	p.mu.Unlock()
@@ -463,60 +418,44 @@ func (p *PlanSyncer) dbMatchesGraph(ctx context.Context, graph *openspec.Graph) 
 	if len(expectedEpics) == 0 {
 		return false, nil
 	}
-	rows, err := p.store.db.QueryContext(
-		ctx,
-		p.store.rebind(`
-			SELECT id, title, body, has_spec, depth, source_digest
-			FROM epics
-			WHERE project = ? AND source = 'openspec'
-		`),
-		p.project,
-	)
+
+	var matched bool
+	err := p.runner.Read(ctx, p.tenantID, func(repos Repos) error {
+		epics, listErr := repos.Work.ListEpics(ctx, EpicFilter{
+			Project: p.project,
+			Source:  domain.StorySourceOpenSpec,
+		})
+		if listErr != nil {
+			return listErr
+		}
+		if len(epics) != len(expectedEpics) {
+			return nil
+		}
+		for _, ep := range epics {
+			want, ok := expectedEpics[ep.ID]
+			if !ok {
+				return nil
+			}
+			if ep.Title != want.title || ep.Body != want.body || ep.HasSpec != want.hasSpec || ep.Depth != want.depth || ep.SourceDigest != want.sourceDigest {
+				return nil
+			}
+		}
+		storyCount, countErr := repos.Work.countOpenSpecStories(ctx, p.project)
+		if countErr != nil {
+			return countErr
+		}
+		matched = storyCount == expectedStories
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	matchedEpics := 0
-	for rows.Next() {
-		var id, title, body, digest string
-		var hasSpecInt, depth int
-		if err := rows.Scan(&id, &title, &body, &hasSpecInt, &depth, &digest); err != nil {
-			return false, err
-		}
-		want, ok := expectedEpics[id]
-		if !ok {
-			return false, nil
-		}
-		if title != want.title || body != want.body || (hasSpecInt != 0) != want.hasSpec || depth != want.depth || digest != want.sourceDigest {
-			return false, nil
-		}
-		matchedEpics++
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	if matchedEpics != len(expectedEpics) {
-		return false, nil
-	}
-	var storyCount int
-	if err := p.store.db.QueryRowContext(
-		ctx,
-		p.store.rebind(`
-			SELECT COUNT(*)
-			FROM stories
-			WHERE project = ? AND source = 'openspec'
-		`),
-		p.project,
-	).Scan(&storyCount); err != nil {
-		return false, err
-	}
-	return storyCount == expectedStories, nil
+	return matched, nil
 }
 
-// Run executes an initial SyncOnce pass and then periodically re-syncs the
+// RunLoop executes an initial sync pass and then periodically re-syncs the
 // OpenSpec store on PollInterval until ctx is canceled.
-func (p *PlanSyncer) Run(ctx context.Context) error {
+func (p *PlanSyncer) RunLoop(ctx context.Context) error {
 	p.runPass(ctx)
 
 	ticker := time.NewTicker(p.pollInterval)
@@ -543,6 +482,7 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 		gitHead, err = p.syncGitRepo(ctx)
 		if err != nil {
 			p.log.Warn("openspec git sync failed",
+				slog.String("tenant_id", p.tenantID.String()),
 				slog.String("project", p.project),
 				slog.String("store_root", p.storeRoot),
 				slog.String("repo_url", p.repoURL),
@@ -556,6 +496,7 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 			p.mu.Unlock()
 			if unchangedHead {
 				p.log.Debug("openspec plan sync skipped: git head unchanged",
+					slog.String("tenant_id", p.tenantID.String()),
 					slog.String("project", p.project),
 					slog.String("git_head", gitHead),
 					slog.String("source_digest", digest),
@@ -567,12 +508,14 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 	if _, err := os.Stat(filepath.Join(p.storeRoot, "openspec")); os.IsNotExist(err) {
 		if p.repoURL != "" {
 			p.log.Warn("openspec plan sync skipped: openspec directory missing after git sync",
+				slog.String("tenant_id", p.tenantID.String()),
 				slog.String("project", p.project),
 				slog.String("store_root", p.storeRoot),
 				slog.String("repo_url", p.repoURL),
 			)
 		} else {
 			p.log.Debug("openspec plan sync skipped: spec store not initialized",
+				slog.String("tenant_id", p.tenantID.String()),
 				slog.String("project", p.project),
 				slog.String("store_root", p.storeRoot),
 			)
@@ -582,6 +525,7 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 	summary, err := p.sync(ctx, false)
 	if err != nil {
 		p.log.Warn("openspec plan sync failed",
+			slog.String("tenant_id", p.tenantID.String()),
 			slog.String("project", p.project),
 			slog.String("store_root", p.storeRoot),
 			slog.Int("validation_errors", len(summary.ValidationErrors)),
@@ -600,12 +544,14 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 				p.onSynced(summary)
 			}
 			p.log.Info("openspec plan sync already up to date in store",
+				slog.String("tenant_id", p.tenantID.String()),
 				slog.String("project", p.project),
 				slog.String("source_digest", summary.SourceDigest),
 			)
 			return
 		}
 		p.log.Debug("openspec plan sync skipped: source digest unchanged",
+			slog.String("tenant_id", p.tenantID.String()),
 			slog.String("project", p.project),
 			slog.String("source_digest", summary.SourceDigest),
 		)
@@ -615,6 +561,7 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 		p.onSynced(summary)
 	}
 	p.log.Info("openspec plan sync completed",
+		slog.String("tenant_id", p.tenantID.String()),
 		slog.String("project", p.project),
 		slog.String("source_digest", summary.SourceDigest),
 		slog.Int("epics_upserted", summary.EpicsUpserted),
@@ -625,11 +572,6 @@ func (p *PlanSyncer) runPass(ctx context.Context) {
 	)
 }
 
-// syncGitRepo initializes or fast-forwards StoreRoot from p.repoURL (branch
-// p.repoBranch) using git with non-interactive env auth so stateless emptyDir
-// pods self-hydrate without a sidecar container or RWO PVC. It returns the
-// fetched commit SHA so callers can skip redundant validation and DB writes
-// when HEAD has not moved.
 func (p *PlanSyncer) syncGitRepo(ctx context.Context) (string, error) {
 	if err := os.MkdirAll(p.storeRoot, 0o750); err != nil {
 		return "", fmt.Errorf("create store root %q: %w", p.storeRoot, err)

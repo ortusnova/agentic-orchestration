@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 )
@@ -30,8 +31,9 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	}
 	defer func() { _ = stB.Close() }()
 
-	sqlA := tokens.NewSQLStore(stA.DB(), stA.Dialect() == store.DialectPostgres)
-	sqlB := tokens.NewSQLStore(stB.DB(), stB.Dialect() == store.DialectPostgres)
+	sqlA := tokens.NewSQLStore(stA)
+	sqlB := tokens.NewSQLStore(stB)
+	const defaultTenant = string(domain.DefaultTenantID)
 
 	h1 := sha256.Sum256([]byte("tok-job-1"))
 	h2 := sha256.Sum256([]byte("tok-job-2"))
@@ -40,6 +42,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	rec1 := tokens.TokenRecord{
 		Hash: h1,
 		Grant: tokens.Grant{
+			TenantID:     defaultTenant,
 			Job:          "ONS-42",
 			Attempt:      1,
 			Flow:         "llm",
@@ -55,9 +58,10 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	rec2 := tokens.TokenRecord{
 		Hash: h2,
 		Grant: tokens.Grant{
-			Job:     "ONS-42",
-			Attempt: 2,
-			Flow:    "egress",
+			TenantID: defaultTenant,
+			Job:      "ONS-42",
+			Attempt:  2,
+			Flow:     "egress",
 		},
 		CreatedAt: now,
 		ExpiresAt: now.Add(20 * time.Minute),
@@ -65,6 +69,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	rec3 := tokens.TokenRecord{
 		Hash: h3,
 		Grant: tokens.Grant{
+			TenantID:    defaultTenant,
 			Flow:        "session",
 			Principal:   "user:alice",
 			SessionID:   "isess-99",
@@ -94,7 +99,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	}
 
 	// RevokeByJob scoped to attempt 1 leaves attempt 2 intact.
-	revoked, err := sqlB.RevokeByJob(ctx, "ONS-42", 1)
+	revoked, err := sqlB.RevokeByJob(ctx, defaultTenant, "ONS-42", 1)
 	if err != nil || revoked != 1 {
 		t.Fatalf("RevokeByJob(ONS-42, 1) = (%d, %v), want (1, nil)", revoked, err)
 	}
@@ -103,7 +108,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	}
 
 	// RevokeByJob with attempt=0 revokes remaining attempts.
-	revoked, err = sqlB.RevokeByJob(ctx, "ONS-42", 0)
+	revoked, err = sqlB.RevokeByJob(ctx, defaultTenant, "ONS-42", 0)
 	if err != nil || revoked != 1 {
 		t.Fatalf("RevokeByJob(ONS-42, 0) = (%d, %v), want (1, nil)", revoked, err)
 	}
@@ -112,7 +117,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	if err := sqlA.Put(ctx, rec3); err != nil {
 		t.Fatalf("re-Put(h3): %v", err)
 	}
-	revoked, err = sqlB.RevokeBySession(ctx, "isess-99")
+	revoked, err = sqlB.RevokeBySession(ctx, defaultTenant, "isess-99")
 	if err != nil || revoked != 1 {
 		t.Fatalf("RevokeBySession(isess-99) = (%d, %v), want (1, nil)", revoked, err)
 	}
