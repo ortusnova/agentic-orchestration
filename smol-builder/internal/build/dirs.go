@@ -14,17 +14,20 @@ const ownerFile = ".smol-builder-owner"
 
 // ownedTempDir makes a temporary directory, as os.MkdirTemp does, and
 // records this build as its owner.
-func (b *Builder) ownedTempDir(parent, pattern string) (string, error) {
+func ownedTempDir(host Host, parent, pattern string) (string, error) {
+	if host == nil {
+		host = systemHost{}
+	}
 	dir, err := os.MkdirTemp(parent, pattern)
 	if err != nil {
 		return "", err
 	}
-	self := b.Host.Self()
+	self := host.Self()
 	owner := map[string]string{LabelPID: strconv.Itoa(self.PID)}
 	if self.Start != "" {
 		owner[LabelStart] = self.Start
 	}
-	if boot := b.Host.BootID(); boot != "" {
+	if boot := host.BootID(); boot != "" {
 		owner[LabelBoot] = boot
 	}
 	data, err := json.Marshal(owner)
@@ -50,7 +53,11 @@ func (b *Builder) sweepDirs(parent, pattern string) {
 	if err != nil {
 		return
 	}
-	boot := b.Host.BootID()
+	host := b.Host
+	if host == nil {
+		host = systemHost{}
+	}
+	boot := host.BootID()
 	for _, dir := range matches {
 		data, err := os.ReadFile(filepath.Join(dir, ownerFile)) //nolint:gosec // a directory name this tool chose
 		if err != nil {
@@ -60,7 +67,7 @@ func (b *Builder) sweepDirs(parent, pattern string) {
 		if json.Unmarshal(data, &owner) != nil {
 			continue
 		}
-		reason, ok := leftBehind(owner, boot, b.Host)
+		reason, ok := leftBehind(owner, boot, host)
 		if !ok {
 			continue
 		}
