@@ -91,7 +91,7 @@ data:
     factory_state:
       url: http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/factory-state
       token_file: /run/secrets/hatchet/control-token
-    sortie:
+    control_plane:
       url: http://ao-control.ao-dev.svc.cluster.local:8793
       token_file: /run/secrets/hatchet/control-token
     inbox:

@@ -14,6 +14,5 @@ non_image_paths:
   - ".ael/**"
   - "docs/**"
   - "specs/**"
-  - "sortie/**"
   - "*.md"
   - "LICENSE*"

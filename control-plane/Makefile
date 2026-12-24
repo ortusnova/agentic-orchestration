@@ -1,5 +1,5 @@
 # Build, test and lint the lean Go control plane (ao-control and ao CLI) and
-# its 4 production container images. The root Makefile's test and lint run these too.
+# its 5 production container images. The root Makefile's test and lint run these too.
 
 SHELL := bash
 

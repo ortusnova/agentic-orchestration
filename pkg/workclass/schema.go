@@ -55,7 +55,7 @@ const (
 )
 
 // KnownGoalWorkClasses returns every valid WorkClass ID accepted in goals.yaml
-// (all 9 canonical presets plus the goal-planning taxonomy classes) in sorted
+// (all 10 canonical presets plus the goal-planning taxonomy classes) in sorted
 // order.
 func KnownGoalWorkClasses() []string {
 	return uniqueSortedStrings(append(BuiltinPresetIDs(),

@@ -81,7 +81,7 @@ Architectural boundaries are defined by the **Component** role below—never cou
 | **ACP Broker** | Tiny static in-sandbox binary multiplexing an Agent Client Protocol (ACP) agent's stdio for autonomous drivers, live human viewers/steering, and portable transcript recording. | **In-sandbox binary** (zero control-plane or worker coupling) | `acp-broker` (Go) |
 | **Credential Proxy** | Isolated final-hop secret-injecting egress proxy sitting strictly behind Control Plane egress. Injects real forge/provider/API credentials only after egress policy and quota checks pass. | **Privileged egress vault** (unreachable directly from Workers/Sandboxes) | Unmodified upstream `nono` |
 | **Thin Operator Surfaces** | Pure wire clients consuming the Control Plane API and OIDC auth—replaceable or extensible by any custom tenant frontend. | **Untrusted client surfaces** | `ao` CLI (Go), embedded Svelte SPA, IDE ACP/MCP proxies |
-| **Org Context** | Optional, pluggable MCP knowledge retrieval service providing tenant-partitioned hybrid vector + full-text search. | **Optional edge** (zero core dependency) | `org-context` (Python + `pgvector`) |
+| **Org Context** | Optional, pluggable MCP knowledge retrieval service providing tenant-partitioned hybrid vector + full-text search. | **Optional edge** (zero core dependency) | `org-context` (Go + `pgvector`) |
 | **Core Policy & Spec Leaves** | Pure, zero-infrastructure shared libraries defining canonical domain contracts, WorkClass policy evaluation, and optional declarative spec/DAG validation. | **Pure leaf libraries** | `pkg/workclass`, `pkg/openspec` (Go) |
 
 ### B. Framework Extension Points & Plugin Surfaces
