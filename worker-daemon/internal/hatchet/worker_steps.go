@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
@@ -95,6 +96,8 @@ type Options struct {
 	OnPressureYield func(ctx context.Context, taskRunID, reason string) string
 	// Now optionally supplies the clock for pressure hysteresis evaluation.
 	Now func() time.Time
+	// Telemetry optionally records correlated OTLP spans forwarded via Control Plane.
+	Telemetry cp.SpanRecorder
 }
 
 // Worker is one Hatchet worker: it registers over Pomerium downstream_mtls,

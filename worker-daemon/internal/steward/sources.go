@@ -334,7 +334,7 @@ type GitPlanningStore struct {
 	BaseBranch  string // default: "main"
 	Git         string // default: "git"
 	AuthorName  string // default: "spec-steward"
-	AuthorEmail string // default: "spec-steward@ortusnova.local"
+	AuthorEmail string // default: "spec-steward@ao.invalid"
 	PRCreator   SCMPRCreator
 	Timeout     time.Duration // default: 30s
 
@@ -678,7 +678,7 @@ func (s *GitPlanningStore) OpenHygienePR(ctx context.Context, req PRRequest) (PR
 	}
 	authorEmail := s.AuthorEmail
 	if authorEmail == "" {
-		authorEmail = "spec-steward@ortusnova.local"
+		authorEmail = "spec-steward@ao.invalid"
 	}
 	commitMsg := strings.TrimSpace(req.CommitMessage)
 	if commitMsg == "" {

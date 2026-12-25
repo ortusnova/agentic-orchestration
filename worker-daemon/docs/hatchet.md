@@ -62,8 +62,8 @@ Deliverable Adapters (`engineering`, `ci-rehearsal`, `ops`, `support`,
      keys).
    - **Installed packs:** each installed `smolvm` pack is normalized to a
      lowercase ASCII snake_case slug and advertised as
-     `pack_<slug>="true"` (e.g., `homelab.smolmachine` ->
-     `pack_homelab_smolmachine="true"`).
+     `pack_<slug>="true"` (e.g., `sandbox.smolmachine` ->
+     `pack_sandbox_smolmachine="true"`).
    - **Warm baselines:** each cached `fast-vm-sandboxes` warm baseline is
      advertised as `baseline_<slug>="<storage_compat_hash>"` (or `"present"`
      when unhashed; e.g., `ci-master` -> `baseline_ci_master`) and refreshed on

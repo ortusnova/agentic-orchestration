@@ -147,24 +147,25 @@ in the control plane:
 
 ```json
 "images": {
-  "homelab.smolmachine": {
+  "sandbox.smolmachine": {
     "user": "builder",
-    "lib_dir": "/var/cache/homelab/libkrunfw",
+    "lib_dir": "/var/cache/ao-sandbox/libkrunfw",
     "mounts": [
-      { "host": "/var/cache/homelab-sources", "guest": "/home/builder/.cache/homelab-sources", "read_only": true },
-      { "host": "/var/lib/worker-daemon/recorder", "guest": "/var/log/homelab-recorder", "per_job": true }
+      { "host": "/var/cache/ao-sources", "guest": "/home/builder/.cache/ao-sources", "read_only": true },
+      { "host": "/var/lib/worker-daemon/recorder", "guest": "/var/log/ao-recorder", "per_job": true }
     ],
     "env": { "NODE_EXTRA_CA_CERTS": "/usr/local/share/ca-certificates/ortus-egress.crt" },
-    "env_files": { "VM_AGE_KEY": "/etc/worker-daemon/inputs/vm-age-keys.txt" },
-    "setup": ["sudo /opt/homelab-sandbox/guest-start.sh \"$(id -u)\""]
+    "setup": ["sudo /opt/ao-sandbox/guest-start.sh \"$(id -u)\""]
   }
 }
 ```
 
 - `mounts` may not overlap `/workspace` or `/run/worker`; `per_job: true` mounts
   `host/<job>`.
-- `env_files` values are read at job start, stripped of trailing newlines,
-  injected into guest command environments, and never logged.
+- Raw host secret injection via `env_files` is forbidden fail-closed by default
+  across both `k8s-sandbox` and `smolvm` (use Control Plane Egress + Credential
+  Proxy instead). Setting `smolvm.allow_unsafe_env_files: true` enables
+  `env_files` strictly for unsafe local development on `smolvm` only.
 - A job requiring `nested` receives `smolvm machine create --nested` and is
   scheduled strictly onto workers advertising `nested=true`.
 

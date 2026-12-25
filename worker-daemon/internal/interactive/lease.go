@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 
@@ -102,6 +103,7 @@ type ManagerConfig struct {
 	Leaser           SandboxLeaser
 	Broker           BrokerStarter
 	Callbacks        LeaseCallbacks
+	Telemetry        cp.SpanRecorder
 	Now              func() time.Time
 	Log              *slog.Logger
 }
@@ -167,6 +169,7 @@ type LeaseManager struct {
 	leaser           SandboxLeaser
 	broker           BrokerStarter
 	callbacks        LeaseCallbacks
+	telemetry        cp.SpanRecorder
 	now              func() time.Time
 	log              *slog.Logger
 
@@ -207,6 +210,7 @@ func NewLeaseManager(cfg ManagerConfig) *LeaseManager {
 		leaser:           leaser,
 		broker:           cfg.Broker,
 		callbacks:        cfg.Callbacks,
+		telemetry:        cfg.Telemetry,
 		now:              nowFn,
 		log:              log,
 		active:           make(map[string]*activeLease),
@@ -286,7 +290,34 @@ func (m *LeaseManager) sendControl(ctx context.Context, sessionID string, req co
 
 // RunLease executes one durable interactive:sandbox-lease run until idle
 // hibernation, explicit stop, or context cancellation.
-func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseResult, error) {
+func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res LeaseResult, retErr error) {
+	started := m.now().UTC()
+	defer func() {
+		if m.telemetry != nil {
+			sp := cp.OTLPSpan{
+				ServiceName:  "worker-daemon",
+				ScopeName:    "worker-daemon/interactive",
+				Name:         "interactive.sandbox-lease",
+				TenantID:     req.TenantID,
+				WorkstreamID: req.WorkstreamID,
+				JobID:        req.SessionID,
+				Attempt:      1,
+				DeployEnv:    req.DeployEnv,
+				Model:        req.Model,
+				StartTime:    started,
+				EndTime:      m.now().UTC(),
+				Status:       "ok",
+				Attributes: []cp.OTLPAttribute{
+					cp.StrAttr(cp.AttrSessionID, req.SessionID),
+				},
+			}
+			if retErr != nil {
+				sp.Status = "error"
+				sp.ErrorMessage = retErr.Error()
+			}
+			m.telemetry.RecordSpan(ctx, sp)
+		}
+	}()
 	if err := req.Validate(); err != nil {
 		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
 	}

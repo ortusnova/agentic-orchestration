@@ -25,8 +25,8 @@ const (
 	// StepRunRehearsal is the single Hatchet task readable ID for ci-rehearsal.
 	StepRunRehearsal = "run_rehearsal"
 
-	// DefaultPack is the smolvm pack image required for warm-vm CI rehearsals.
-	DefaultPack = "homelab.smolmachine"
+	// DefaultPack is the default smolvm pack image required for warm-vm CI rehearsals.
+	DefaultPack = "sandbox.smolmachine"
 
 	// DefaultBaseline is the warm baseline name required for warm-vm CI rehearsals.
 	DefaultBaseline = "ci-base"
@@ -38,7 +38,7 @@ const (
 	// TargetEnvVM is the sole target environment permitted for PR CI rehearsals.
 	TargetEnvVM = "vm"
 
-	// DefaultGuestUser is the non-root guest user inside homelab.smolmachine.
+	// DefaultGuestUser is the non-root guest user inside the rehearsal sandbox.
 	DefaultGuestUser = "builder"
 
 	// DefaultTimeout bounds one CoW smolvm warm-vm rehearsal execution (sized
@@ -77,20 +77,20 @@ const (
 	PreferredMinMemGiB    int32 = 32
 	PreferredMinMemWeight int32 = 50
 
-	// Guest fast-vm-sandboxes cache mount paths inside homelab.smolmachine.
-	GuestVMHostCacheDir   = "/home/builder/.cache/homelab-vmhost"
-	GuestBaselinesDir     = "/home/builder/.cache/homelab-sandbox/baselines"
-	GuestSeedGoldenDir    = "/home/builder/.cache/homelab-vmhost/seed-golden"
-	GuestNixBinaryCache   = "/home/builder/.cache/homelab-vmhost/nix-binary-cache"
-	GuestRegistryCacheDir = "/home/builder/.cache/homelab-vmhost/registry-cache"
+	// Guest warm-VM cache mount paths inside the rehearsal sandbox.
+	GuestVMHostCacheDir   = "/home/builder/.cache/ao-vmhost"
+	GuestBaselinesDir     = "/home/builder/.cache/ao-sandbox/baselines"
+	GuestSeedGoldenDir    = "/home/builder/.cache/ao-vmhost/seed-golden"
+	GuestNixBinaryCache   = "/home/builder/.cache/ao-vmhost/nix-binary-cache"
+	GuestRegistryCacheDir = "/home/builder/.cache/ao-vmhost/registry-cache"
 )
 
 var (
 	// ErrInvalidInput indicates a malformed or policy-invalid ci-rehearsal input.
 	ErrInvalidInput = errors.New("cirehearsal: invalid input")
-	// ErrForbiddenMetalAccess indicates a fail-closed refusal of ENV=metal or
-	// metal-sops credentials inside PR CI rehearsal.
-	ErrForbiddenMetalAccess = errors.New("cirehearsal: ENV=metal and metal-sops credentials are forbidden in warm-vm CI rehearsal")
+	// ErrForbiddenMetalAccess indicates a fail-closed refusal of production
+	// environment targets or production secret credentials inside PR CI rehearsal.
+	ErrForbiddenMetalAccess = errors.New("cirehearsal: production environment targets and production secret credentials are forbidden in warm-vm CI rehearsal")
 	// ErrMissingPack indicates the configured smolvm pack path is missing on the worker host.
 	ErrMissingPack = errors.New("cirehearsal: required smolvm pack path not configured")
 	// ErrBaselineMismatch indicates the worker's cached baseline does not match
@@ -160,10 +160,11 @@ type RehearsalResult struct {
 //  5. SANDBOX_REGISTRY_CACHE registry mirror/cache
 type CacheConfig struct {
 	// VMHostCacheDir is the host $VMHOST_CACHE directory (defaults to
-	// $VMHOST_CACHE or $HOME/.cache/homelab-vmhost).
+	// $VMHOST_CACHE or $HOME/.cache/ao-vmhost).
 	VMHostCacheDir string
 	// BaselinesDir is the host directory containing <baseline>/baseline.json
-	// (defaults to $VMHOST_CACHE/baselines or $HOME/.cache/homelab-sandbox/baselines).
+	// (defaults to $AO_SANDBOX_CACHE/baselines, $VMHOST_CACHE/baselines, or
+	// $HOME/.cache/ao-sandbox/baselines).
 	BaselinesDir string
 	// SeedGoldenDir overrides $VMHOST_CACHE/seed-golden.
 	SeedGoldenDir string
@@ -185,15 +186,17 @@ func (c CacheConfig) Resolve() CacheConfig {
 		if envDir := strings.TrimSpace(os.Getenv("VMHOST_CACHE")); envDir != "" {
 			out.VMHostCacheDir = filepath.Clean(envDir)
 		} else if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			out.VMHostCacheDir = filepath.Join(home, ".cache", "homelab-vmhost")
+			out.VMHostCacheDir = filepath.Join(home, ".cache", "ao-vmhost")
 		}
 	} else {
 		out.VMHostCacheDir = filepath.Clean(out.VMHostCacheDir)
 	}
 
 	if strings.TrimSpace(out.BaselinesDir) == "" {
-		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			out.BaselinesDir = filepath.Join(home, ".cache", "homelab-sandbox", "baselines")
+		if sandboxCache := strings.TrimSpace(os.Getenv("AO_SANDBOX_CACHE")); sandboxCache != "" {
+			out.BaselinesDir = filepath.Join(filepath.Clean(sandboxCache), "baselines")
+		} else if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			out.BaselinesDir = filepath.Join(home, ".cache", "ao-sandbox", "baselines")
 		} else if out.VMHostCacheDir != "" {
 			out.BaselinesDir = filepath.Join(out.VMHostCacheDir, "baselines")
 		}

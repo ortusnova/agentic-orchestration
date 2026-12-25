@@ -164,6 +164,8 @@ type HatchetWorkerOptions struct {
 	PressureGate *hostinfo.PressureGate
 	// OnPressureYield optionally checkpoints active steps on sustained PSI yield.
 	OnPressureYield func(ctx context.Context, taskRunID, reason string) string
+	// Telemetry optionally overrides the shared Control-Plane-forwarded OTLP recorder.
+	Telemetry cp.SpanRecorder
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -201,6 +203,23 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	}
 	cpHTTP := cp.HTTPClient(tlsConfig)
 
+	telemetryRecorder := wopt.Telemetry
+	if telemetryRecorder == nil && strings.TrimSpace(cfg.ControlPlane.URL) != "" {
+		controlTok := resolveControlTokenFile(cfg)
+		if strings.TrimSpace(controlTok) != "" {
+			telemetryRecorder = &cp.OTLPExporter{
+				ControlPlaneURL: cfg.ControlPlane.URL,
+				TokenFile:       controlTok,
+				IdentityHeader:  cfg.ControlPlane.IdentityHeader,
+				WorkerID:        cfg.WorkerID,
+				TenantID:        cfg.Hatchet.TenantID,
+				DeployEnv:       cfg.DeployEnv,
+				HTTP:            cpHTTP,
+				Log:             log.With(slog.String("component", "telemetry")),
+			}
+		}
+	}
+
 	sessions := opt.Sessions
 	if sessions == nil {
 		sessions = defaultHatchetSessions(cfg, tlsConfig, opt.MachineFactory, opt.Bundles)
@@ -213,6 +232,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		WorkClasses: opt.WorkClasses,
 		Reviewer:    opt.Reviewer,
 		Diffs:       opt.Diffs,
+		Telemetry:   telemetryRecorder,
 	}
 	deliverables := deliverable.NewRegistry()
 	if err := deliverables.Register(adapter); err != nil {
@@ -224,7 +244,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			Config: content.Config{
 				WorkspaceRoot: filepath.Join(cfg.StateDir, "content-workspaces"),
 			},
-			Log: log.With(slog.String("deliverable", content.Kind)),
+			Telemetry: telemetryRecorder,
+			Log:       log.With(slog.String("deliverable", content.Kind)),
 		}
 	}
 	if err := deliverables.Register(contentAdapter); err != nil {
@@ -236,7 +257,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			Config: support.Config{
 				WorkspaceRoot: filepath.Join(cfg.StateDir, "support-workspaces"),
 			},
-			Log: log.With(slog.String("deliverable", support.Kind)),
+			Telemetry: &support.CPSpanRecorderAdapter{Recorder: telemetryRecorder},
+			Log:       log.With(slog.String("deliverable", support.Kind)),
 		}
 	}
 	if err := deliverables.Register(supportAdapter); err != nil {
@@ -245,7 +267,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	opsAdapter := wopt.Ops
 	if opsAdapter == nil {
 		opsAdapter = &ops.Adapter{
-			Log: log.With(slog.String("deliverable", ops.Kind)),
+			Telemetry: &ops.CPSpanRecorderAdapter{Recorder: telemetryRecorder},
+			Log:       log.With(slog.String("deliverable", ops.Kind)),
 		}
 	}
 	if err := deliverables.Register(opsAdapter); err != nil {
@@ -354,7 +377,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 					log.Debug("ci-rehearsal label refresh after bounce failed", slog.String("error", rerr.Error()))
 				}
 			},
-			Logger: log,
+			Telemetry: telemetryRecorder,
+			Logger:    log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("daemon: init ci-rehearsal runner: %w", err)
@@ -451,6 +475,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		RunningJobs:     wopt.RunningJobs,
 		PressureGate:    wopt.PressureGate,
 		OnPressureYield: wopt.OnPressureYield,
+		Telemetry:       telemetryRecorder,
 	})
 	if err != nil {
 		return nil, err
@@ -1424,6 +1449,19 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			Log:            log,
 		})
 	}
+	var intTelemetry cp.SpanRecorder
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
+		intTelemetry = &cp.OTLPExporter{
+			ControlPlaneURL: cfg.ControlPlane.URL,
+			TokenFile:       controlTok,
+			IdentityHeader:  cfg.ControlPlane.IdentityHeader,
+			WorkerID:        cfg.WorkerID,
+			TenantID:        defaultTenantID,
+			DeployEnv:       cfg.DeployEnv,
+			HTTP:            cpHTTP,
+			Log:             log.With(slog.String("component", "telemetry")),
+		}
+	}
 	return interactive.NewLeaseManager(interactive.ManagerConfig{
 		WorkerID:      cfg.WorkerID,
 		WorkspaceRoot: filepath.Join(cfg.StateDir, "interactive-workspaces"),
@@ -1431,6 +1469,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		Leaser:        leaser,
 		Broker:        broker,
 		Callbacks:     callbacks,
+		Telemetry:     intTelemetry,
 		Log:           log,
 	}), nil
 }

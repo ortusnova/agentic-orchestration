@@ -2,25 +2,22 @@ package support
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
-// Canonical OTLP correlation attribute keys for support deliverable workflows
-// (docs/telemetry.md plus support triage, escalation, and HITL gate tags).
+// Canonical OTLP correlation attribute keys for support deliverable workflows.
 const (
-	AttrWorkstreamID        = "workstream.id"
-	AttrDeployEnv           = "deploy.env"
+	AttrWorkstreamID        = cp.AttrWorkstreamID
+	AttrDeployEnv           = cp.AttrDeployEnv
 	AttrRunID               = "run.id"
-	AttrAttempt             = "attempt"
-	AttrDeliverableStep     = "deliverable.step"
+	AttrAttempt             = cp.AttrAttempt
+	AttrDeliverableStep     = cp.AttrDeliverableStep
 	AttrTicketID            = "support.ticket_id"
 	AttrThreadID            = "support.thread_id"
 	AttrChannel             = "support.channel"
@@ -44,41 +41,28 @@ const (
 	AttrDryRun              = "support.dry_run"
 )
 
-// Attribute is a single OTLP key-value pair serialized in OTLP/HTTP JSON format.
-type Attribute struct {
-	Key         string   `json:"key"`
-	StringValue *string  `json:"string_value,omitempty"`
-	IntValue    *int64   `json:"int_value,omitempty"`
-	FloatValue  *float64 `json:"float_value,omitempty"`
-	BoolValue   *bool    `json:"bool_value,omitempty"`
-}
+// Attribute aliases the shared cp.OTLPAttribute type.
+type Attribute = cp.OTLPAttribute
 
 // StrAttr creates a string OTLP attribute.
-func StrAttr(key, value string) Attribute {
-	return Attribute{Key: key, StringValue: &value}
-}
+func StrAttr(key, value string) Attribute { return cp.StrAttr(key, value) }
 
 // IntAttr creates an integer OTLP attribute.
-func IntAttr(key string, value int64) Attribute {
-	return Attribute{Key: key, IntValue: &value}
-}
+func IntAttr(key string, value int64) Attribute { return cp.IntAttr(key, value) }
 
 // FloatAttr creates a floating-point OTLP attribute.
-func FloatAttr(key string, value float64) Attribute {
-	return Attribute{Key: key, FloatValue: &value}
-}
+func FloatAttr(key string, value float64) Attribute { return cp.FloatAttr(key, value) }
 
 // BoolAttr creates a boolean OTLP attribute.
-func BoolAttr(key string, value bool) Attribute {
-	return Attribute{Key: key, BoolValue: &value}
-}
+func BoolAttr(key string, value bool) Attribute { return cp.BoolAttr(key, value) }
 
 // OTLPSpan is one structured OTLP trace span emitted by support workflows.
-// Span attributes are strictly PII-free and carry workstream.id and ticket_id
-// correlation tags alongside escalation and HITL audit metadata.
+// Span attributes are strictly PII-free and carry workstream.id, tenant.id,
+// and ticket_id correlation tags alongside escalation and HITL audit metadata.
 type OTLPSpan struct {
 	TraceID      string      `json:"trace_id"`
 	SpanID       string      `json:"span_id"`
+	TenantID     string      `json:"tenant_id,omitempty"`
 	Name         string      `json:"name"`
 	WorkstreamID string      `json:"workstream_id"`
 	TicketID     string      `json:"ticket_id"`
@@ -119,10 +103,56 @@ func (s OTLPSpan) AttributeMap() map[string]string {
 	return out
 }
 
+func (s OTLPSpan) toCPSpan() cp.OTLPSpan {
+	var resAttrs []cp.OTLPAttribute
+	if s.TicketID != "" {
+		resAttrs = append(resAttrs, cp.StrAttr(AttrTicketID, s.TicketID))
+	}
+	attrs := make([]cp.OTLPAttribute, 0, len(s.Attributes)+2)
+	if s.TicketID != "" {
+		attrs = append(attrs, cp.StrAttr(AttrTicketID, s.TicketID))
+	}
+	attrs = append(attrs, cp.BoolAttr(AttrDryRun, s.DryRun))
+	attrs = append(attrs, s.Attributes...)
+	errMsg := s.ErrorMessage
+	if errMsg != "" {
+		errMsg, _ = RedactPII(errMsg)
+	}
+	return cp.OTLPSpan{
+		TraceID:       s.TraceID,
+		SpanID:        s.SpanID,
+		ServiceName:   "worker-daemon-support",
+		ScopeName:     "worker-daemon/deliverable/support",
+		Name:          firstNonEmpty(s.Name, "support.step"),
+		TenantID:      s.TenantID,
+		WorkstreamID:  s.WorkstreamID,
+		DeployEnv:     s.DeployEnv,
+		StartTime:     s.StartTime,
+		EndTime:       s.EndTime,
+		Status:        s.Status,
+		ErrorMessage:  errMsg,
+		ResourceAttrs: resAttrs,
+		Attributes:    attrs,
+	}
+}
+
 // TelemetryRecorder receives structured OTLP spans emitted during support
 // deliverable lifecycle steps.
 type TelemetryRecorder interface {
 	RecordSpan(ctx context.Context, span OTLPSpan)
+}
+
+// CPSpanRecorderAdapter adapts a shared cp.SpanRecorder to support.TelemetryRecorder.
+type CPSpanRecorderAdapter struct {
+	Recorder cp.SpanRecorder
+}
+
+// RecordSpan delegates to Recorder.
+func (a *CPSpanRecorderAdapter) RecordSpan(ctx context.Context, span OTLPSpan) {
+	if a == nil || a.Recorder == nil {
+		return
+	}
+	a.Recorder.RecordSpan(ctx, span.toCPSpan())
 }
 
 // MemoryTelemetryRecorder stores emitted OTLPSpans in memory for tests and diagnostics.
@@ -145,128 +175,9 @@ func (m *MemoryTelemetryRecorder) Spans() []OTLPSpan {
 	return slices.Clone(m.spans)
 }
 
-type otlpKV struct {
-	Key   string       `json:"key"`
-	Value otlpAnyValue `json:"value"`
-}
-
-type otlpAnyValue struct {
-	StringValue *string  `json:"stringValue,omitempty"`
-	IntValue    *string  `json:"intValue,omitempty"`
-	DoubleValue *float64 `json:"doubleValue,omitempty"`
-	BoolValue   *bool    `json:"boolValue,omitempty"`
-}
-
-func toOTLPKV(a Attribute) otlpKV {
-	switch {
-	case a.StringValue != nil:
-		v := *a.StringValue
-		return otlpKV{Key: a.Key, Value: otlpAnyValue{StringValue: &v}}
-	case a.IntValue != nil:
-		v := strconv.FormatInt(*a.IntValue, 10)
-		return otlpKV{Key: a.Key, Value: otlpAnyValue{IntValue: &v}}
-	case a.FloatValue != nil:
-		v := *a.FloatValue
-		return otlpKV{Key: a.Key, Value: otlpAnyValue{DoubleValue: &v}}
-	case a.BoolValue != nil:
-		v := *a.BoolValue
-		return otlpKV{Key: a.Key, Value: otlpAnyValue{BoolValue: &v}}
-	default:
-		empty := ""
-		return otlpKV{Key: a.Key, Value: otlpAnyValue{StringValue: &empty}}
-	}
-}
-
-// BuildOTLPTracePayload serializes span into an OTLP/HTTP JSON
-// ExportTraceServiceRequest document carrying workstream.id and support.ticket_id.
+// BuildOTLPTracePayload delegates OTLP/HTTP JSON serialization to the shared cp package.
 func BuildOTLPTracePayload(span OTLPSpan) map[string]any {
-	traceID := span.TraceID
-	if traceID == "" {
-		traceID = randomHex(16)
-	}
-	spanID := span.SpanID
-	if spanID == "" {
-		spanID = randomHex(8)
-	}
-	start := span.StartTime
-	if start.IsZero() {
-		start = time.Now().UTC()
-	}
-	end := span.EndTime
-	if end.IsZero() || end.Before(start) {
-		end = start
-	}
-
-	resourceAttrs := []otlpKV{
-		toOTLPKV(StrAttr("service.name", "worker-daemon-support")),
-		toOTLPKV(StrAttr(AttrDeployEnv, firstNonEmpty(span.DeployEnv, "unknown"))),
-	}
-	if span.WorkstreamID != "" {
-		resourceAttrs = append(resourceAttrs, toOTLPKV(StrAttr(AttrWorkstreamID, span.WorkstreamID)))
-	}
-	if span.TicketID != "" {
-		resourceAttrs = append(resourceAttrs, toOTLPKV(StrAttr(AttrTicketID, span.TicketID)))
-	}
-
-	seen := map[string]struct{}{}
-	spanAttrs := make([]otlpKV, 0, len(span.Attributes)+4)
-	addAttr := func(a Attribute) {
-		if _, dup := seen[a.Key]; dup {
-			return
-		}
-		seen[a.Key] = struct{}{}
-		spanAttrs = append(spanAttrs, toOTLPKV(a))
-	}
-	if span.WorkstreamID != "" {
-		addAttr(StrAttr(AttrWorkstreamID, span.WorkstreamID))
-	}
-	if span.TicketID != "" {
-		addAttr(StrAttr(AttrTicketID, span.TicketID))
-	}
-	if span.DeployEnv != "" {
-		addAttr(StrAttr(AttrDeployEnv, span.DeployEnv))
-	}
-	addAttr(BoolAttr(AttrDryRun, span.DryRun))
-	for _, a := range span.Attributes {
-		addAttr(a)
-	}
-
-	statusCode := 1 // STATUS_CODE_OK
-	if span.Status == "error" || span.ErrorMessage != "" {
-		statusCode = 2 // STATUS_CODE_ERROR
-	}
-	statusObj := map[string]any{"code": statusCode}
-	if span.ErrorMessage != "" {
-		redactedErr, _ := RedactPII(span.ErrorMessage)
-		statusObj["message"] = redactedErr
-	}
-
-	return map[string]any{
-		"resourceSpans": []map[string]any{
-			{
-				"resource": map[string]any{
-					"attributes": resourceAttrs,
-				},
-				"scopeSpans": []map[string]any{
-					{
-						"scope": map[string]any{"name": "worker-daemon/deliverable/support"},
-						"spans": []map[string]any{
-							{
-								"traceId":           traceID,
-								"spanId":            spanID,
-								"name":              firstNonEmpty(span.Name, "support.step"),
-								"kind":              1,
-								"startTimeUnixNano": strconv.FormatInt(start.UnixNano(), 10),
-								"endTimeUnixNano":   strconv.FormatInt(end.UnixNano(), 10),
-								"attributes":        spanAttrs,
-								"status":            statusObj,
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return cp.BuildOTLPTracePayload(span.toCPSpan())
 }
 
 // StepTelemetryObserver implements deliverable.StepObserver so deliverable.Run
@@ -319,8 +230,9 @@ func (o *StepTelemetryObserver) OnStepEnd(ctx context.Context, ws deliverable.Wo
 		dryRun = spec.DryRun
 	}
 	span := OTLPSpan{
-		TraceID:      randomHex(16),
-		SpanID:       randomHex(8),
+		TraceID:      cp.NewTraceID(),
+		SpanID:       cp.NewSpanID(),
+		TenantID:     ws.TenantID,
 		Name:         "support." + step,
 		WorkstreamID: ws.WorkstreamID,
 		TicketID:     ticketID,
@@ -344,9 +256,8 @@ func (o *StepTelemetryObserver) OnStepEnd(ctx context.Context, ws deliverable.Wo
 }
 
 func randomHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
-		return strings.Repeat("0", nBytes*2)
+	if nBytes == 16 {
+		return cp.NewTraceID()
 	}
-	return hex.EncodeToString(b)
+	return cp.NewSpanID()
 }

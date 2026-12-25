@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 )
 
@@ -320,10 +321,41 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 	}
 	log.Info("step started", slog.String("deliverable_step", action.Step))
 
-	started := time.Now()
+	started := time.Now().UTC()
+	traceID := cp.NewTraceID()
+	spanID := cp.NewSpanID()
+	stepCtx = cp.WithTraceContext(stepCtx, cp.TraceContext{TraceID: traceID, SpanID: spanID, Flags: "01"})
+	if req.TenantID != "" {
+		stepCtx = cp.WithTenantID(stepCtx, req.TenantID)
+	}
 	out, err := action.Run(stepCtx, in)
 	if cause := context.Cause(stepCtx); errors.Is(cause, ErrPressureYield) {
 		err = cause
+	}
+	if w.opts.Telemetry != nil {
+		sp := cp.OTLPSpan{
+			TraceID:      traceID,
+			SpanID:       spanID,
+			ServiceName:  "worker-daemon",
+			ScopeName:    "worker-daemon/hatchet",
+			Name:         "hatchet.step." + a.GetActionId(),
+			TenantID:     req.TenantID,
+			WorkstreamID: req.WorkstreamID,
+			JobID:        a.GetTaskRunExternalId(),
+			Attempt:      int(a.GetRetryCount()) + 1,
+			DeployEnv:    w.opts.Config.DeployEnv,
+			StartTime:    started,
+			EndTime:      time.Now().UTC(),
+			Status:       "ok",
+			Attributes: []cp.OTLPAttribute{
+				cp.StrAttr(cp.AttrDeliverableStep, action.Step),
+			},
+		}
+		if err != nil {
+			sp.Status = "error"
+			sp.ErrorMessage = Redact(err.Error())
+		}
+		w.opts.Telemetry.RecordSpan(workerCtx, sp)
 	}
 	if errors.Is(context.Cause(stepCtx), errEngineCancelled) {
 		if workerCtx.Err() == nil {

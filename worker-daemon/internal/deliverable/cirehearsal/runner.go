@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
@@ -119,6 +120,8 @@ type RunnerConfig struct {
 	RunURLBase string
 	// Now optionally overrides the clock for deterministic tests.
 	Now func() time.Time
+	// Telemetry optionally records correlated OTLP spans forwarded via Control Plane.
+	Telemetry cp.SpanRecorder
 	// Logger receives structured diagnostics (never logs tokens).
 	Logger *slog.Logger
 }
@@ -177,8 +180,35 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 // Execute validates capabilities and ENV=vm boundaries, performs defense-in-depth
 // path classification, provisions an isolated CoW smolvm sandbox with all five
 // fast-vm-sandboxes acceleration levers, and returns a structured RehearsalResult.
-func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (RehearsalResult, error) {
+func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalResult, retErr error) {
 	start := r.nowFn()
+	defer func() {
+		if r.cfg.Telemetry != nil {
+			sp := cp.OTLPSpan{
+				ServiceName:  "worker-daemon",
+				ScopeName:    "worker-daemon/deliverable/cirehearsal",
+				Name:         "ci-rehearsal.run_rehearsal",
+				TenantID:     in.TenantID,
+				WorkstreamID: in.WorkstreamID,
+				JobID:        in.TaskRunExternalID,
+				Attempt:      1,
+				DeployEnv:    in.DeployEnv,
+				StartTime:    start.UTC(),
+				EndTime:      r.nowFn().UTC(),
+				Status:       "ok",
+				Attributes: []cp.OTLPAttribute{
+					cp.StrAttr("cirehearsal.repository", in.Repository),
+					cp.IntAttr("cirehearsal.pr_number", int64(in.PRNumber)),
+					cp.StrAttr("cirehearsal.conclusion", out.Conclusion),
+				},
+			}
+			if retErr != nil {
+				sp.Status = "error"
+				sp.ErrorMessage = retErr.Error()
+			}
+			r.cfg.Telemetry.RecordSpan(ctx, sp)
+		}
+	}()
 	if err := in.Validate(); err != nil {
 		return RehearsalResult{}, fmt.Errorf("%w: %w", hatchet.ErrNonRetryable, err)
 	}
