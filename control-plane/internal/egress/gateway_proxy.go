@@ -940,6 +940,45 @@ func applyGatewayHeaders(out *http.Request, be GatewayBackend) {
 	}
 }
 
+// isStrippedCallerHeader reports whether header k carries caller credentials,
+// cookies, proxy auth, worker identity, tenant metadata, or Pomerium assertions
+// that must never be forwarded to upstream LLM/realtime backends.
+func isStrippedCallerHeader(k, identityHeader string) bool {
+	lk := strings.ToLower(k)
+	switch {
+	case strings.EqualFold(k, "Authorization"),
+		strings.EqualFold(k, "Proxy-Authorization"),
+		strings.EqualFold(k, "Proxy-Connection"),
+		strings.EqualFold(k, "X-Api-Key"),
+		strings.EqualFold(k, "Api-Key"),
+		strings.EqualFold(k, "X-Goog-Api-Key"),
+		strings.EqualFold(k, "X-Session-Token"),
+		strings.EqualFold(k, "X-Amz-Security-Token"),
+		strings.EqualFold(k, "X-Amz-Date"),
+		strings.EqualFold(k, "X-Amz-Content-Sha256"),
+		strings.EqualFold(k, "X-Amz-Signature"),
+		strings.EqualFold(k, "X-Amz-Credential"),
+		strings.EqualFold(k, "Cookie"),
+		strings.EqualFold(k, "X-Tenant-ID"),
+		strings.EqualFold(k, JobHeader),
+		strings.EqualFold(k, identityHeader),
+		strings.EqualFold(k, DefaultIdentityHeader),
+		strings.HasPrefix(lk, "x-pomerium-"):
+		return true
+	}
+	return false
+}
+
+// stripCallerAuthHeaders deletes every caller auth, identity, cookie, and
+// tenant header from h in place so upstream backends never see caller tokens.
+func stripCallerAuthHeaders(h http.Header, identityHeader string) {
+	for k := range h {
+		if isStrippedCallerHeader(k, identityHeader) {
+			h.Del(k)
+		}
+	}
+}
+
 // gatewayRequest builds the upstream request from the worker's, keeping the
 // request's safe headers while stripping hop-by-hop, identity, and credential headers.
 func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, body []byte) (*http.Request, error) {
@@ -951,27 +990,12 @@ func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL 
 	connHop := connectionHeaderTokens(client.Header)
 	for k, vals := range client.Header {
 		lk := strings.ToLower(k)
-		switch {
-		case isHopByHop(k),
-			connHop[lk],
-			strings.EqualFold(k, "Content-Length"),
-			strings.EqualFold(k, "Accept-Encoding"),
-			strings.EqualFold(k, "Host"),
-			strings.EqualFold(k, "Authorization"),
-			strings.EqualFold(k, "X-Api-Key"),
-			strings.EqualFold(k, "Api-Key"),
-			strings.EqualFold(k, "X-Goog-Api-Key"),
-			strings.EqualFold(k, "X-Session-Token"),
-			strings.EqualFold(k, "X-Amz-Security-Token"),
-			strings.EqualFold(k, "X-Amz-Date"),
-			strings.EqualFold(k, "X-Amz-Content-Sha256"),
-			strings.EqualFold(k, "X-Amz-Signature"),
-			strings.EqualFold(k, "X-Amz-Credential"),
-			strings.EqualFold(k, "Cookie"),
-			strings.EqualFold(k, "X-Sortie-Job"),
-			strings.EqualFold(k, g.identityHeader),
-			strings.EqualFold(k, DefaultIdentityHeader),
-			strings.HasPrefix(lk, "x-pomerium-"):
+		if isHopByHop(k) ||
+			connHop[lk] ||
+			strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Accept-Encoding") ||
+			strings.EqualFold(k, "Host") ||
+			isStrippedCallerHeader(k, g.identityHeader) {
 			continue
 		}
 		for _, v := range vals {

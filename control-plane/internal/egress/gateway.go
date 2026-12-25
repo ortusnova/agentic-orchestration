@@ -97,8 +97,13 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 					Flow:         GatewayFlow,
 					WorkstreamID: "control-plane",
 				}
-				if !g.cfg.MultiTenant && grant.TenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-					grant.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+				if !g.normalizeGrantTenant(&grant) {
+					writeGatewayError(w, &GatewayError{
+						Status:  http.StatusBadRequest,
+						Type:    "invalid_request_error",
+						Message: "X-Tenant-ID is required for internal gateway calls in multi-tenant mode",
+					})
+					return gatewayCaller{}, false
 				}
 				return gatewayCaller{
 					worker:   "control-plane",

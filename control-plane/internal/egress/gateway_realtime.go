@@ -2,13 +2,16 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -242,6 +245,12 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 
 	targetPath := strings.TrimRight(base.Path, "/") + "/realtime"
 	sw := &realtimeStatusWriter{ResponseWriter: w}
+	var (
+		respMu         sync.Mutex
+		upstreamStatus int
+		errSnippet     string
+		retryAfter     string
+	)
 	proxy := &httputil.ReverseProxy{
 		Transport:     g.directTransport(),
 		FlushInterval: -1,
@@ -254,18 +263,37 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 			q.Set("model", chosenTarget.Model)
 			pr.Out.URL.RawQuery = q.Encode()
 			pr.Out.Host = base.Host
-			// Strip caller/gateway auth headers before forwarding upstream.
-			pr.Out.Header.Del("Authorization")
-			pr.Out.Header.Del("Proxy-Authorization")
-			pr.Out.Header.Del("X-Session-Token")
-			pr.Out.Header.Del(g.IdentityHeader())
-			pr.Out.Header.Del(JobHeader)
+			// Strip all caller auth, identity, cookie, tenant, and Pomerium
+			// headers via the shared gateway header-stripping helper.
+			stripCallerAuthHeaders(pr.Out.Header, g.IdentityHeader())
 			pr.Out.Header.Set("Traceparent", outboundTP)
 			for k, v := range chosenBackend.Headers {
 				pr.Out.Header.Set(k, v)
 			}
 		},
-		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+		ModifyResponse: func(resp *http.Response) error {
+			respMu.Lock()
+			upstreamStatus = resp.StatusCode
+			retryAfter = resp.Header.Get("Retry-After")
+			respMu.Unlock()
+			if resp.StatusCode >= 400 && resp.Body != nil {
+				snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+				resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(snippetBytes), resp.Body))
+				respMu.Lock()
+				errSnippet = string(snippetBytes)
+				respMu.Unlock()
+			}
+			return nil
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, dialErr error) {
+			respMu.Lock()
+			upstreamStatus = http.StatusBadGateway
+			if dialErr != nil {
+				errSnippet = dialErr.Error()
+			} else {
+				errSnippet = "realtime upstream unavailable"
+			}
+			respMu.Unlock()
 			writeGatewayError(rw, &GatewayError{
 				Status:  http.StatusBadGateway,
 				Type:    "api_error",
@@ -275,7 +303,14 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 	}
 	proxy.ServeHTTP(sw, r)
 
-	statusCode := sw.status
+	respMu.Lock()
+	statusCode := upstreamStatus
+	capturedSnippet := errSnippet
+	capturedRetryAfter := retryAfter
+	respMu.Unlock()
+	if statusCode == 0 {
+		statusCode = sw.status
+	}
 	if statusCode == 0 {
 		statusCode = http.StatusSwitchingProtocols
 	}
@@ -284,6 +319,15 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 		var costUSD *float64
 		if g.meter.pricing != nil {
 			costUSD = g.meter.pricing.CostUSDForBilling(billingMode, chosenTarget.Model, usage)
+		}
+		var errHash string
+		if statusCode >= 400 {
+			errHash = hashErrorSignature(statusCode, capturedSnippet)
+		}
+		quotaTrip := billingMode == BillingSubscription && IsUpstreamQuotaTrip(statusCode, capturedSnippet)
+		var observedCooldown time.Duration
+		if quotaTrip {
+			observedCooldown = ParseRetryAfter(capturedRetryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
 		}
 		var quotaSnap *SubscriptionQuotaStatus
 		if g.meter.store != nil {
@@ -298,6 +342,9 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 				SubscriptionWindow:    chosenBackend.SubscriptionWindow,
 				EstimatedWindowTokens: chosenBackend.EstimatedWindowTokens,
 				StatusCode:            statusCode,
+				ErrHash:               errHash,
+				QuotaTrip:             quotaTrip,
+				ObservedCooldown:      observedCooldown,
 				Internal:              caller.internal,
 			})
 		}

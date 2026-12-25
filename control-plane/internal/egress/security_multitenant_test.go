@@ -155,7 +155,7 @@ func TestMultiTenantQuotaOverrideAndFailClosedAdmission(t *testing.T) {
 		},
 	})
 
-	callChat := func(tok string) *http.Response {
+	callChat := func(tok string) (int, http.Header) {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"fast","messages":[{"role":"user","content":"hi"}]}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(DefaultIdentityHeader, "worker-1")
@@ -164,14 +164,15 @@ func TestMultiTenantQuotaOverrideAndFailClosedAdmission(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST chat: %v", err)
 		}
-		return resp
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header
 	}
 
 	// 1. Missing TenantID in MultiTenant mode fails closed on /v1/llm/*.
-	resp := callChat("tok-noten")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("missing tenant on gateway = %d, want 401", resp.StatusCode)
+	code, _ := callChat("tok-noten")
+	if code != http.StatusUnauthorized {
+		t.Fatalf("missing tenant on gateway = %d, want 401", code)
 	}
 
 	// 2. Missing TenantID fails closed on CONNECT as well.
@@ -192,22 +193,19 @@ func TestMultiTenantQuotaOverrideAndFailClosedAdmission(t *testing.T) {
 	}
 
 	// 3. Tenant-a consumes 1500 tokens (hits limit) and gets blocked on next request.
-	resp = callChat("tok-a")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("tenant-a req 1 = %d, want 200", resp.StatusCode)
+	code, _ = callChat("tok-a")
+	if code != http.StatusOK {
+		t.Fatalf("tenant-a req 1 = %d, want 200", code)
 	}
-	resp = callChat("tok-a")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get(StopReasonHeader) != StopReasonQuotaExceeded {
-		t.Fatalf("tenant-a req 2 = %d (reason=%q), want 429 quota_exceeded", resp.StatusCode, resp.Header.Get(StopReasonHeader))
+	code, hdr := callChat("tok-a")
+	if code != http.StatusTooManyRequests || hdr.Get(StopReasonHeader) != StopReasonQuotaExceeded {
+		t.Fatalf("tenant-a req 2 = %d (reason=%q), want 429 quota_exceeded", code, hdr.Get(StopReasonHeader))
 	}
 
 	// 4. Tenant-b using exact same job/workstream ID MUST still succeed (isolated!).
-	resp = callChat("tok-b")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("tenant-b req 1 = %d, want 200 (isolated from tenant-a)", resp.StatusCode)
+	code, _ = callChat("tok-b")
+	if code != http.StatusOK {
+		t.Fatalf("tenant-b req 1 = %d, want 200 (isolated from tenant-a)", code)
 	}
 
 	// 5. UsageSnapshotForTenant returns strictly tenant-scoped data.
@@ -246,16 +244,14 @@ func TestMultiTenantQuotaOverrideAndFailClosedAdmission(t *testing.T) {
 		t.Fatalf("ApplyBudgetOverrideForTenant(tenant-a) = (%+v, %+v, %v)", sub, rec, err)
 	}
 	// tenant-b must still be blocked on its next request (override did not leak to tenant-b!).
-	resp = callChat("tok-b")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("tenant-b req 2 = %d, want 429 (tenant-a override must not leak)", resp.StatusCode)
+	code, _ = callChat("tok-b")
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("tenant-b req 2 = %d, want 429 (tenant-a override must not leak)", code)
 	}
 	// tenant-a now succeeds.
-	resp = callChat("tok-a")
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("tenant-a req 3 after override = %d, want 200", resp.StatusCode)
+	code, _ = callChat("tok-a")
+	if code != http.StatusOK {
+		t.Fatalf("tenant-a req 3 after override = %d, want 200", code)
 	}
 }
 
@@ -738,5 +734,238 @@ func TestRealtimeQuotasRunawayAndCorrelatedOTLP(t *testing.T) {
 	snap := g.UsageSnapshotForTenant("tenant-rt", "", "")
 	if !snap.Jobs["job-rt"].RunawayLocked || snap.Jobs["job-rt"].Breaches < 1 {
 		t.Fatalf("realtime job usage not tracked: %+v", snap.Jobs["job-rt"])
+	}
+}
+
+func TestRealtimeStripsAllCallerAuthAndIdentityHeaders(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		gotHdrs http.Header
+	)
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotHdrs = r.Header.Clone()
+		mu.Unlock()
+		key := r.Header.Get("Sec-WebSocket-Key")
+		hj, _ := w.(http.Hijacker)
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAcceptKey(key) + "\r\n\r\n")
+		_ = rw.Flush()
+	}))
+	t.Cleanup(upSrv.Close)
+
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "voice_be": {"base_url": "`+upSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "voice": [{"backend": "voice_be", "model": "audio-v1"}]
+	  }
+	}`)
+
+	_, srv := newTestGateMultiTenant(t, Config{
+		MultiTenant: true,
+		LLMGateway:  gwCfg,
+		LLMMetering: &LLMMetering{},
+		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {
+			if tok == "tok-hdr-strip" {
+				return &Grant{TenantID: "tenant-a", Job: "job-1", Attempt: 1, Flow: GatewayFlow}, nil
+			}
+			return nil, nil
+		},
+	})
+
+	gateURL, _ := url.Parse(srv.URL)
+	conn, err := net.Dial("tcp", gateURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	rawReq := "GET " + GatewayRealtimePath + "?model=voice HTTP/1.1\r\n" +
+		"Host: " + gateURL.Host + "\r\n" +
+		DefaultIdentityHeader + ": worker-1\r\n" +
+		JobHeader + ": job-1\r\n" +
+		"Authorization: Bearer tok-hdr-strip\r\n" +
+		"Proxy-Authorization: Bearer proxy-secret\r\n" +
+		"X-Session-Token: sess-secret\r\n" +
+		"X-Api-Key: sk-caller-secret\r\n" +
+		"Api-Key: azure-caller-secret\r\n" +
+		"X-Goog-Api-Key: google-caller-secret\r\n" +
+		"Cookie: workbench_session=cookie-secret\r\n" +
+		"X-Tenant-ID: tenant-a\r\n" +
+		"X-Pomerium-Jwt-Assertion: pom-jwt-secret\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	_, _ = io.WriteString(conn, rawReq)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("realtime status = %d, want 101", resp.StatusCode)
+	}
+
+	mu.Lock()
+	hdrs := gotHdrs
+	mu.Unlock()
+	for _, forbidden := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Session-Token",
+		"X-Api-Key",
+		"Api-Key",
+		"X-Goog-Api-Key",
+		"Cookie",
+		"X-Tenant-ID",
+		DefaultIdentityHeader,
+		JobHeader,
+		"X-Pomerium-Jwt-Assertion",
+	} {
+		if v := hdrs.Get(forbidden); v != "" {
+			t.Errorf("upstream realtime backend received forbidden header %s=%q", forbidden, v)
+		}
+	}
+}
+
+func TestInternalGatewayTokenEnforcesMultiTenantFailClosed(t *testing.T) {
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	}))
+	t.Cleanup(upSrv.Close)
+
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "local_api": {"base_url": "`+upSrv.URL+`/v1", "transport": "direct", "allow_http": true}
+	  },
+	  "aliases": {
+	    "fast": [{"backend": "local_api", "model": "gpt-4o"}]
+	  }
+	}`)
+
+	_, srv := newTestGateMultiTenant(t, Config{
+		MultiTenant:           true,
+		GatewayInternalTokens: []string{"internal-svc-tok"},
+		LLMGateway:            gwCfg,
+		LLMMetering:           &LLMMetering{},
+		IntrospectFunc:        func(context.Context, string) (*Grant, error) { return nil, nil },
+	})
+
+	// Missing X-Tenant-ID on internal bearer call MUST fail closed 400.
+	reqNoTenant, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"fast","messages":[{"role":"user","content":"hi"}]}`))
+	reqNoTenant.Header.Set("Authorization", "Bearer internal-svc-tok")
+	resp1, err := http.DefaultClient.Do(reqNoTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusBadRequest {
+		t.Fatalf("internal bearer without X-Tenant-ID in MultiTenant = %d, want 400", resp1.StatusCode)
+	}
+
+	// With X-Tenant-ID, internal bearer call succeeds 200.
+	reqWithTenant, _ := http.NewRequest(http.MethodPost, srv.URL+GatewayChatPath, strings.NewReader(`{"model":"fast","messages":[{"role":"user","content":"hi"}]}`))
+	reqWithTenant.Header.Set("Authorization", "Bearer internal-svc-tok")
+	reqWithTenant.Header.Set("X-Tenant-ID", "tenant-internal")
+	resp2, err := http.DefaultClient.Do(reqWithTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("internal bearer with X-Tenant-ID = %d, want 200", resp2.StatusCode)
+	}
+}
+
+func TestRealtimeUpstreamErrorLoopTriggersRunawayLock(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		upstreamUp int
+	)
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamUp++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":"identical backend failure"}`)
+	}))
+	t.Cleanup(upSrv.Close)
+
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "voice_be": {"base_url": "`+upSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "voice": [{"backend": "voice_be", "model": "audio-v1"}]
+	  }
+	}`)
+
+	g, srv := newTestGateMultiTenant(t, Config{
+		MultiTenant: true,
+		LLMGateway:  gwCfg,
+		LLMMetering: &LLMMetering{
+			Limits: QuotaLimits{
+				MaxIdenticalLoops: 2, // 2 identical 500s lock the job
+			},
+		},
+		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {
+			if tok == "tok-errloop" {
+				return &Grant{TenantID: "tenant-err", Job: "job-err", Attempt: 1, Flow: GatewayFlow}, nil
+			}
+			return nil, nil
+		},
+	})
+
+	gateURL, _ := url.Parse(srv.URL)
+	dialWS := func(reqNum string) (int, string) {
+		conn, err := net.Dial("tcp", gateURL.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		// Distinct query param so request-hash loop detector doesn't trip first;
+		// only the upstream error-loop detector triggers!
+		rawReq := "GET " + GatewayRealtimePath + "?model=voice&seq=" + reqNum + " HTTP/1.1\r\n" +
+			"Host: " + gateURL.Host + "\r\n" +
+			DefaultIdentityHeader + ": worker-1\r\n" +
+			"Authorization: Bearer tok-errloop\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+			"Sec-WebSocket-Version: 13\r\n\r\n"
+		_, _ = io.WriteString(conn, rawReq)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get(StopReasonHeader)
+	}
+
+	if code, _ := dialWS("1"); code != http.StatusInternalServerError {
+		t.Fatalf("realtime error req 1 = %d, want 500", code)
+	}
+	if code, _ := dialWS("2"); code != http.StatusInternalServerError {
+		t.Fatalf("realtime error req 2 = %d, want 500", code)
+	}
+	// 3rd request must be blocked fail-closed 429 runaway_loop BEFORE dialing upstream!
+	if code, reason := dialWS("3"); code != http.StatusTooManyRequests || reason != StopReasonRunawayLoop {
+		t.Fatalf("realtime error req 3 = (%d, %q), want (429, runaway_loop)", code, reason)
+	}
+	mu.Lock()
+	if upstreamUp != 2 {
+		t.Fatalf("upstream dialed %d times, want 2 (3rd must fail closed before dialing)", upstreamUp)
+	}
+	mu.Unlock()
+	if snap := g.UsageSnapshotForTenant("tenant-err", "", ""); !snap.Jobs["job-err"].RunawayLocked {
+		t.Fatalf("job-err should be RunawayLocked after 2 identical realtime errors: %+v", snap.Jobs["job-err"])
 	}
 }
