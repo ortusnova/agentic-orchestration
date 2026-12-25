@@ -18,13 +18,19 @@ type TenantRouteDeps struct {
 	SystemStore   SystemStore
 	Observability ports.ObservabilityProvider
 	RequireMFA    bool
-	Logger        *slog.Logger
+	// PlatformAdminCheck optionally authorizes cross-tenant / platform-level
+	// tenant lifecycle operations (creating new tenants or modifying/suspending
+	// other tenants) in multi-tenant mode. Nil fails closed so tenant-scoped
+	// approvers can NEVER create, overwrite, or suspend other tenants.
+	PlatformAdminCheck func(p domain.Principal) bool
+	Logger             *slog.Logger
 }
 
 type tenantHandler struct {
-	auth        *Authenticator
-	systemStore SystemStore
-	log         *slog.Logger
+	auth               *Authenticator
+	systemStore        SystemStore
+	platformAdminCheck func(p domain.Principal) bool
+	log                *slog.Logger
 }
 
 // RegisterTenantRoutes mounts the tenant and membership management REST API:
@@ -46,9 +52,10 @@ func RegisterTenantRoutes(mux *http.ServeMux, auth *Authenticator, deps TenantRo
 		log = slog.New(slog.DiscardHandler)
 	}
 	h := &tenantHandler{
-		auth:        auth,
-		systemStore: sysStore,
-		log:         log,
+		auth:               auth,
+		systemStore:        sysStore,
+		platformAdminCheck: deps.PlatformAdminCheck,
+		log:                log,
 	}
 
 	protect := func(fn http.HandlerFunc, role domain.Role, requireMFA, requireCSRF bool, action string) http.Handler {
@@ -135,9 +142,18 @@ func (h *tenantHandler) handleListTenants(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (h *tenantHandler) isPlatformAdmin(p domain.Principal) bool {
+	return h.platformAdminCheck != nil && h.platformAdminCheck(p)
+}
+
 func (h *tenantHandler) handleUpsertTenant(w http.ResponseWriter, r *http.Request) {
 	if h.systemStore == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "tenant store not configured")
+		return
+	}
+	p, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
 		return
 	}
 	var req struct {
@@ -155,6 +171,15 @@ func (h *tenantHandler) handleUpsertTenant(w http.ResponseWriter, r *http.Reques
 		writeDomainError(w, err)
 		return
 	}
+
+	platformAdmin := h.isPlatformAdmin(p)
+	if h.auth.MultiTenant() && !platformAdmin {
+		if p.TenantID.Normalized() != tid {
+			writeError(w, http.StatusForbidden, "tenant_forbidden", "tenant approver cannot create, modify, or suspend another tenant; platform admin is required")
+			return
+		}
+	}
+
 	slug := strings.TrimSpace(req.Slug)
 	if slug == "" {
 		slug = string(tid)
@@ -169,6 +194,16 @@ func (h *tenantHandler) handleUpsertTenant(w http.ResponseWriter, r *http.Reques
 	}
 	var saved domain.Tenant
 	if err := h.systemStore.System(r.Context(), func(sys system.Repos) error {
+		if h.auth.MultiTenant() && !platformAdmin {
+			existing, getErr := sys.Tenants.GetTenant(r.Context(), tid)
+			if getErr != nil {
+				return domain.NewError(domain.ErrCodeForbidden, "only platform admins may provision new tenants")
+			}
+			if req.Status != "" && req.Status != existing.Status {
+				return domain.NewError(domain.ErrCodeForbidden, "only platform admins may change tenant status")
+			}
+			status = existing.Status
+		}
 		var txErr error
 		saved, txErr = sys.Tenants.UpsertTenant(r.Context(), domain.Tenant{
 			ID:     tid,
@@ -195,9 +230,10 @@ func (h *tenantHandler) requireTenantAdminScope(w http.ResponseWriter, r *http.R
 		writeDomainError(w, err)
 		return "", false
 	}
-	// In multi-tenant mode, an approver may only manage memberships of their
-	// active verified tenant (preventing cross-tenant privilege escalation).
-	if h.auth.MultiTenant() && p.TenantID.Normalized() != target {
+	// In multi-tenant mode, a non-platform-admin approver may only manage
+	// memberships of their active verified tenant (preventing cross-tenant
+	// privilege escalation).
+	if h.auth.MultiTenant() && !h.isPlatformAdmin(p) && p.TenantID.Normalized() != target {
 		writeError(w, http.StatusForbidden, "tenant_forbidden", "approver can only manage memberships for their active verified tenant")
 		return "", false
 	}

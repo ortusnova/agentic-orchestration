@@ -382,6 +382,14 @@ func TestSecurityMultiTenantAllRoleIntegration(t *testing.T) {
 	}); stCode != http.StatusForbidden {
 		t.Fatalf("cross-tenant membership upsert = %d, want 403", stCode)
 	}
+	// Cross-tenant suspend/overwrite via POST /api/v1/tenants MUST fail closed 403.
+	if stCode, _ := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tenants", apprAMFA, map[string]any{
+		"id":     "tenant-b",
+		"name":   "Suspended By A",
+		"status": "suspended",
+	}); stCode != http.StatusForbidden {
+		t.Fatalf("cross-tenant POST /api/v1/tenants = %d, want 403", stCode)
+	}
 
 	// 7. Authenticated OTLP relay (/api/v1/telemetry/otlp/v1/traces & /v1/metrics).
 	const wantTP = "00-11112222333344445555666677778888-9999aaaabbbbcccc-01"

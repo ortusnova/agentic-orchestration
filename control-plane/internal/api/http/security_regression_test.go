@@ -449,6 +449,43 @@ func TestSecurityRegression_TenantsAndMembershipsAPI(t *testing.T) {
 		t.Fatalf("operator POST /api/v1/tenants = %d, want 403", rec.Code)
 	}
 
+	// Tenant A approver CANNOT suspend or overwrite Tenant B via POST /api/v1/tenants (cross-tenant DoS blocked).
+	if rec := doReq(http.MethodPost, "/api/v1/tenants", "acme-approver", map[string]any{
+		"id": "beta", "name": "Hacked Beta", "status": "suspended",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("acme approver POST /api/v1/tenants for beta = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+	// Verify beta remains active and unmodified in the DB.
+	var betaAfter domain.Tenant
+	if err := st.System(context.Background(), func(sys system.Repos) error {
+		var gErr error
+		betaAfter, gErr = sys.Tenants.GetTenant(context.Background(), "beta")
+		return gErr
+	}); err != nil {
+		t.Fatalf("GetTenant(beta): %v", err)
+	}
+	if betaAfter.Status != domain.TenantStatusActive || betaAfter.Name != "Beta" {
+		t.Fatalf("beta tenant was mutated by acme approver: %+v", betaAfter)
+	}
+
+	// Tenant A approver CANNOT provision an arbitrary new tenant or change own tenant status.
+	if rec := doReq(http.MethodPost, "/api/v1/tenants", "acme-approver", map[string]any{
+		"id": "gamma", "name": "Gamma",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("acme approver POST /api/v1/tenants for new gamma = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/tenants", "acme-approver", map[string]any{
+		"id": "acme", "name": "Acme", "status": "suspended",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("acme approver suspending own tenant = %d, want 403", rec.Code)
+	}
+	// Tenant A approver CAN update own tenant display name while keeping status unchanged.
+	if rec := doReq(http.MethodPost, "/api/v1/tenants", "acme-approver", map[string]any{
+		"id": "acme", "name": "Acme Corp",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("acme approver updating own tenant name = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
 	// Approver in acme CANNOT manage beta memberships (cross-tenant escalation blocked).
 	if rec := doReq(http.MethodPost, "/api/v1/tenants/beta/memberships", "acme-approver", map[string]any{
 		"issuer": "oidc", "subject": "user-1", "roles": []string{"operator"},

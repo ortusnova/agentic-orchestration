@@ -172,7 +172,7 @@ func TestEgressRoutesMergedHTTPAdaptersAndGracefulDegradation(t *testing.T) {
 		t.Fatalf("expected warnings in degraded response: %s", recDeg.Body.String())
 	}
 
-	// 3. Unknown project returns 404; readonly project rejects override with 409.
+	// 3. Unknown project returns 404; operator budget-override fails closed 403; readonly project rejects approver override with 409.
 	reqMissing := httptest.NewRequest(http.MethodGet, "/api/projects/missing/egress/usage", http.NoBody)
 	reqMissing.Header.Set("Authorization", "Bearer op-token")
 	recMissing := httptest.NewRecorder()
@@ -181,17 +181,25 @@ func TestEgressRoutesMergedHTTPAdaptersAndGracefulDegradation(t *testing.T) {
 		t.Fatalf("missing project usage status = %d, want 404", recMissing.Code)
 	}
 
+	reqOpDenied := httptest.NewRequest(http.MethodPost, "/api/egress/budget-override", strings.NewReader(`{"job":"job-api","add_usd":5,"reason":"op attempt"}`))
+	reqOpDenied.Header.Set("Authorization", "Bearer op-token")
+	recOpDenied := httptest.NewRecorder()
+	mux.ServeHTTP(recOpDenied, reqOpDenied)
+	if recOpDenied.Code != http.StatusForbidden {
+		t.Fatalf("operator POST /api/egress/budget-override status = %d, want 403 (fail-closed approver default)", recOpDenied.Code)
+	}
+
 	reqRO := httptest.NewRequest(http.MethodPost, "/api/projects/readonly/egress/budget-override", strings.NewReader(`{"job":"j1","add_usd":5,"reason":"bump"}`))
-	reqRO.Header.Set("Authorization", "Bearer op-token")
+	reqRO.Header.Set("Authorization", "Bearer appr-token")
 	recRO := httptest.NewRecorder()
 	mux.ServeHTTP(recRO, reqRO)
 	if recRO.Code != http.StatusConflict {
 		t.Fatalf("readonly project override status = %d, want 409", recRO.Code)
 	}
 
-	// 4. Budget override validates inputs and passes authenticated operator identity & reason.
+	// 4. Budget override validates inputs and passes authenticated approver identity & reason.
 	reqBad := httptest.NewRequest(http.MethodPost, "/api/egress/budget-override", strings.NewReader(`{"job":"j1","workstream_id":"ws1","add_usd":5,"reason":"both"}`))
-	reqBad.Header.Set("Authorization", "Bearer op-token")
+	reqBad.Header.Set("Authorization", "Bearer appr-token")
 	recBad := httptest.NewRecorder()
 	mux.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest {

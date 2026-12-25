@@ -71,9 +71,11 @@ type ProjectAccessChecker func(ctx context.Context, slug string) (exists bool, r
 
 // EgressRouteDeps groups dependencies for RegisterEgressRoutes.
 type EgressRouteDeps struct {
-	Egress                      EgressUsageClient
-	ACP                         ACPStatusClient
-	CheckProject                ProjectAccessChecker
+	Egress       EgressUsageClient
+	ACP          ACPStatusClient
+	CheckProject ProjectAccessChecker
+	// RequireApproverForOverrides is retained for backwards compatibility;
+	// budget overrides ALWAYS require RoleApprover fail-closed.
 	RequireApproverForOverrides bool
 	RequireMFA                  bool
 	Redactor                    *SecretRedactor
@@ -103,21 +105,9 @@ func RegisterEgressRoutes(mux *http.ServeMux, auth *Authenticator, deps EgressRo
 		log:          log,
 	}
 
-	overrideRole := auth.RequireOperator
-	if deps.RequireApproverForOverrides {
-		overrideRole = auth.RequireApprover(deps.RequireMFA)
-	} else if deps.RequireMFA {
-		overrideRole = func(next http.Handler) http.Handler {
-			return auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				p, ok := PrincipalFromContext(r.Context())
-				if !ok || !p.HasMFA() {
-					writeError(w, http.StatusForbidden, "mfa_required", "MFA step-up is required for budget overrides")
-					return
-				}
-				next.ServeHTTP(w, r)
-			}))
-		}
-	}
+	// Fail closed by default: budget overrides always require RoleApprover
+	// (and MFA step-up when deps.RequireMFA is enabled).
+	overrideRole := auth.RequireApprover(deps.RequireMFA)
 
 	mux.Handle("GET /api/egress/usage", auth.RequireOperator(http.HandlerFunc(h.handleGlobalUsage)))
 	mux.Handle("POST /api/egress/budget-override", auth.RequireOrigin(overrideRole(http.HandlerFunc(h.handleGlobalOverride))))
