@@ -211,7 +211,7 @@ func (r *Runner) callROMCPTool(ctx context.Context, actor *ActorAuth, path, tool
 	if st == http.StatusForbidden && strings.TrimSpace(r.controlToken) != "" {
 		approver, _ := r.ResolveActor(ctx, "approver")
 		tenantID := firstNonEmptyStr(r.discoverActorTenantID(ctx, approver), "tenant-a")
-		if tok, merr := r.mintTenantToken(ctx, tenantID, "romcp-"+r.runID, "ops-triage", []string{"cluster-ro", "factory-state"}); merr == nil {
+		if tok, merr := r.mintTenantToken(ctx, tenantID, "romcp-"+r.runID, "mcp", []string{"cluster-ro", "factory-state"}); merr == nil {
 			scopedActor := &ActorAuth{Role: "romcp-worker", BearerToken: tok}
 			st, doc, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+path, scopedActor, map[string]string{
 				"X-Sortie-Worker-Identity": "e2e-romcp",

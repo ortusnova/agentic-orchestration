@@ -224,7 +224,8 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		}
 		bundlesChecked = true
 
-		// romcp: unscoped static control token -> 403; Tenant B minted token succeeds strictly within Tenant B.
+		// romcp: unscoped static control token -> 403; wrong flow ("engineering") -> 403;
+		// Tenant B least-privilege flow="mcp" token succeeds strictly within Tenant B.
 		roPayload := map[string]any{
 			"jsonrpc": "2.0",
 			"id":      1,
@@ -239,7 +240,21 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		if roUnscopedSt != http.StatusForbidden {
 			return ProbeResult{}, fmt.Errorf("unscoped static token POST /mcp/ro/factory-state expected HTTP 403 in multi-tenant mode, got %d", roUnscopedSt)
 		}
-		tokBActor := &ActorAuth{Role: "worker-b", BearerToken: tokB}
+		tokBWrongFlowActor := &ActorAuth{Role: "worker-b-eng", BearerToken: tokB}
+		roWrongFlowSt, _, _, rErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/mcp/ro/factory-state", tokBWrongFlowActor, map[string]string{
+			"X-Sortie-Worker-Identity": "e2e-mt-worker",
+		}, roPayload)
+		if rErr != nil {
+			return ProbeResult{}, fmt.Errorf("wrong-flow romcp check: %w", rErr)
+		}
+		if roWrongFlowSt != http.StatusForbidden {
+			return ProbeResult{}, fmt.Errorf("engineering-flow token POST /mcp/ro/factory-state expected HTTP 403 (fail-closed flow scope), got %d", roWrongFlowSt)
+		}
+		tokBROMCP, merr := r.mintTenantToken(ctx, tenantB, "mt-romcp-b-"+r.runID, "mcp", []string{"cluster-ro", "factory-state"})
+		if merr != nil {
+			return ProbeResult{}, merr
+		}
+		tokBActor := &ActorAuth{Role: "worker-b", BearerToken: tokBROMCP}
 		roBSt, _, roBRaw, rErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/mcp/ro/factory-state", tokBActor, map[string]string{
 			"X-Sortie-Worker-Identity": "e2e-mt-worker",
 		}, roPayload)

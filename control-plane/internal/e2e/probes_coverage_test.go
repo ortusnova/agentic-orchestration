@@ -183,7 +183,8 @@ func TestProbeMultitenantCrossTenantIsolation(t *testing.T) {
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			tid := asString(req["tenant_id"])
-			tok := fmt.Sprintf("minted-%s-%d", tid, time.Now().UnixNano())
+			flow := asString(req["flow"])
+			tok := fmt.Sprintf("minted-%s-%s-%d", tid, flow, time.Now().UnixNano())
 			mu.Lock()
 			tokens[tok] = tid
 			mu.Unlock()
@@ -344,6 +345,11 @@ func TestProbeMultitenantCrossTenantIsolation(t *testing.T) {
 			}
 			if tenantForReq() == "" {
 				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			rawTok := strings.TrimPrefix(auth, "Bearer ")
+			if !strings.Contains(rawTok, "-mcp-") {
+				w.WriteHeader(http.StatusForbidden)
 				return
 			}
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))

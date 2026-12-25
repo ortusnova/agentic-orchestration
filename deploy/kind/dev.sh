@@ -695,8 +695,8 @@ print("""
 BEGIN;
 SET LOCAL app.tenant_id = 'tenant-a';
 INSERT INTO projects (tenant_id, id, slug, name, description, default_branch, spec_store_path, metadata_json, created_at, updated_at)
-VALUES ('tenant-a', 'proj-demo', 'demo', 'Demo Project', 'Local kind demo project', 'main', '', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
-ON CONFLICT DO NOTHING;
+VALUES ('tenant-a', 'proj-demo', 'spec-store', 'Demo Project', 'Local kind demo project', 'main', '', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (tenant_id, id) DO UPDATE SET slug = EXCLUDED.slug, updated_at = EXTRACT(EPOCH FROM NOW());
 INSERT INTO repositories (tenant_id, id, project_id, forge_kind, slug, default_branch, metadata_json, created_at, updated_at)
 VALUES
   ('tenant-a', 'repo-demo-sample-app', 'proj-demo', 'github', 'demo/sample-app', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW())),
@@ -735,7 +735,7 @@ PY
       -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
       -H "Authorization: Bearer ${worker_tok}" \
       -H "Content-Type: application/json" \
-      -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"ops-triage","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
+      -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"mcp","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
       mint_ok=1
       break
     fi

@@ -92,13 +92,17 @@ func probeStewardPlannerSpecReleaseRuns(ctx context.Context, r *Runner, _ FlowSp
 	// three steward workflows directly (release-steward with dry_run=true).
 	if r.cfg.HatchetURL != "" && r.cfg.HatchetTenant != "" && r.hatchetToken != "" {
 		deployEnv := firstNonEmptyStr(r.cfg.DeployEnv, "dev")
+		tenantID := "tenant-a"
+		if approver, aerr := r.ResolveActor(ctx, "approver"); aerr == nil {
+			tenantID = firstNonEmptyStr(r.discoverActorTenantID(ctx, approver), "tenant-a")
+		}
 		stewards := []struct {
 			name  string
 			input map[string]any
 		}{
-			{name: "planner-steward", input: map[string]any{"deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
-			{name: "spec-steward", input: map[string]any{"deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
-			{name: "release-steward", input: map[string]any{"deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "planner-steward", input: map[string]any{"tenant_id": tenantID, "deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "spec-steward", input: map[string]any{"tenant_id": tenantID, "deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
+			{name: "release-steward", input: map[string]any{"tenant_id": tenantID, "deploy_env": deployEnv, "trigger": "e2e", "e2e_run_id": r.runID, "dry_run": true}},
 		}
 		runIDs := map[string]string{}
 		for _, sw := range stewards {
