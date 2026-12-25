@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type BrokerCommandBody } from "../lib/api";
+  import { api, attachSSEAuthGuard, type BrokerCommandBody } from "../lib/api";
   import { applyEvent, emptyTranscript, groupTurns, type BrokerEvent, type ChatBlock, type Transcript as TranscriptState } from "../lib/chat";
   import { duration, type Fleet } from "../lib/fleet";
   import { can, session } from "../lib/identity.svelte";
@@ -96,9 +96,9 @@
         ingestSSE((ev as MessageEvent).data, kind);
       });
     }
-    es.onerror = () => {
+    attachSSEAuthGuard(es, () => {
       streamConnected = false;
-    };
+    });
     return () => {
       streamConnected = false;
       es.close();

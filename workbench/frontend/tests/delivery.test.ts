@@ -9,17 +9,17 @@ import type { StoryActions } from "../src/lib/sync";
 import type { DeliveryPull, GraphNode, MergedGraph } from "../src/lib/types";
 
 const C = "hatchet-deliverables";
-const IMAGE = `${C}/homelab-image`;
-const PR = "ortusnova/homelab#85";
+const IMAGE = `${C}/example-image`;
+const PR = "example-org/example-app#85";
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
 function pull(state: DeliveryPull["state"], extra: Partial<DeliveryPull> = {}): DeliveryPull {
   return {
     ref: PR,
     state,
-    url: "https://github.com/ortusnova/homelab/pull/85",
+    url: "https://github.com/example-org/example-app/pull/85",
     merge_commit: state === "merged" ? SHA : null,
-    merge_commit_url: state === "merged" ? `https://github.com/ortusnova/homelab/commit/${SHA}` : null,
+    merge_commit_url: state === "merged" ? `https://github.com/example-org/example-app/commit/${SHA}` : null,
     merged_at: state === "merged" ? "2026-10-30T12:00:00Z" : null,
     reason: state === "merged" ? null : state === "open" ? "it is open" : "GitHub answered 401: Bad credentials",
     ...extra,
@@ -34,14 +34,14 @@ function unconfirmed(state: DeliveryPull["state"] = "open"): Partial<GraphNode> 
   return { plan_status: "delivery_unconfirmed", approval: "draft", delivery: { state: "unconfirmed", pulls: [pull(state)] } };
 }
 
-function homelab(image: Partial<GraphNode>): MergedGraph {
+function exampleGraph(image: Partial<GraphNode>): MergedGraph {
   return graph(
     [
       node(C, { approval: "approved" }),
       node(IMAGE, { approval: "draft", ...image }),
-      node(`${C}/homelab-pilot`, { approval: "approved", plan_status: "ready" }),
+      node(`${C}/example-pilot`, { approval: "approved", plan_status: "ready" }),
     ],
-    [[IMAGE, `${C}/homelab-pilot`]],
+    [[IMAGE, `${C}/example-pilot`]],
   );
 }
 
@@ -72,29 +72,29 @@ function select(doc: MergedGraph, key: string) {
 
 describe("a delivered story", () => {
   it("reads Done, counts toward its epic, and unblocks its dependent", () => {
-    const m = new GraphModel(homelab(delivered()));
+    const m = new GraphModel(exampleGraph(delivered()));
     const image = m.node(IMAGE)!;
     expect(m.statusClass(image)).toBe("done");
     expect(m.statusLabel(image)).toBe("Done");
     expect(m.progress(m.node(C)!)).toEqual({ done: 1, total: 2 });
-    expect(m.isReady(m.node(`${C}/homelab-pilot`)!)).toBe(true);
+    expect(m.isReady(m.node(`${C}/example-pilot`)!)).toBe(true);
   });
 
   it("links to the pull request and its merge commit, and offers no Approve", async () => {
-    select(homelab(delivered()), IMAGE);
+    select(exampleGraph(delivered()), IMAGE);
     await settle();
     expect($(".chips .chip.done")!.textContent).toContain("Done");
     const link = $<HTMLAnchorElement>(`[data-pull='${PR}'] a.ext-link`)!;
     expect(link.textContent).toContain(PR);
-    expect(link.href).toBe("https://github.com/ortusnova/homelab/pull/85");
-    expect($<HTMLAnchorElement>(`[data-commit='${SHA}']`)!.href).toBe(`https://github.com/ortusnova/homelab/commit/${SHA}`);
+    expect(link.href).toBe("https://github.com/example-org/example-app/pull/85");
+    expect($<HTMLAnchorElement>(`[data-commit='${SHA}']`)!.href).toBe(`https://github.com/example-org/example-app/commit/${SHA}`);
     expect($("[data-act='approve']")).toBeNull();
   });
 });
 
 describe("a delivery not confirmed", () => {
   it("reads Delivery not confirmed, naming the pull request and why", async () => {
-    select(homelab(unconfirmed("open")), IMAGE);
+    select(exampleGraph(unconfirmed("open")), IMAGE);
     await settle();
     expect($(".chips .chip.todo")!.textContent).toContain("Delivery not confirmed");
     expect($("[data-why='delivery']")!.textContent).toBe(`Delivery not confirmed: ${PR}: it is open.`);
@@ -103,14 +103,14 @@ describe("a delivery not confirmed", () => {
   });
 
   it("counts as not done, and holds its dependent", () => {
-    const m = new GraphModel(homelab(unconfirmed("unknown")));
+    const m = new GraphModel(exampleGraph(unconfirmed("unknown")));
     expect(m.isDone(m.node(IMAGE))).toBe(false);
     expect(m.progress(m.node(C)!)).toEqual({ done: 0, total: 2 });
-    expect(m.isReady(m.node(`${C}/homelab-pilot`)!)).toBe(false);
+    expect(m.isReady(m.node(`${C}/example-pilot`)!)).toBe(false);
   });
 
   it("turns Done on the card when the merge arrives, without a reload", async () => {
-    const h = mount(GraphHarness, { target: document.body, props: { initial: homelab(unconfirmed("open")), initialView: { epic: C, selected: null, showCross: true } } }) as
+    const h = mount(GraphHarness, { target: document.body, props: { initial: exampleGraph(unconfirmed("open")), initialView: { epic: C, selected: null, showCross: true } } }) as
       ReturnType<typeof mount> & { setDoc: (d: MergedGraph) => void };
     app = h;
     await settle();
@@ -118,7 +118,7 @@ describe("a delivery not confirmed", () => {
     expect(card().querySelector(".st")!.textContent).toBe("Delivery not confirmed");
     expect(card().querySelector(".meta")!.textContent).toBe(`${PR} open`);
     expect(card().classList.contains("done")).toBe(false);
-    h.setDoc({ ...homelab(delivered()), version: 2 });
+    h.setDoc({ ...exampleGraph(delivered()), version: 2 });
     await settle();
     expect(card().querySelector(".st")!.textContent).toBe("Done");
     expect(card().classList.contains("done")).toBe(true);

@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { api, type BrokerCommandBody, type InteractiveSession, type ModelCatalogEntry } from "../lib/api";
+  import { api, attachSSEAuthGuard, type BrokerCommandBody, type CreateSessionBody, type InteractiveSession, type ModelCatalogEntry } from "../lib/api";
   import { applyEvent, emptyTranscript, groupTurns, type BrokerEvent, type Transcript as TranscriptState } from "../lib/chat";
   import { session } from "../lib/identity.svelte";
   import TopBar, { type Tab } from "./TopBar.svelte";
@@ -23,6 +23,9 @@
   let models: ModelCatalogEntry[] = $state([]);
   let selectedId: string | null = $state(null);
   let selectedModel = $state("");
+  let sessionProfile = $state("");
+  let sessionWorkclass = $state("");
+  let sessionWorkspace = $state("");
   let loading = $state(true);
   let creating = $state(false);
   let busy = $state(false);
@@ -106,9 +109,9 @@
         ingestEvent((ev as MessageEvent).data, kind);
       });
     }
-    es.onerror = () => {
+    attachSSEAuthGuard(es, () => {
       streamLive = false;
-    };
+    });
     return () => {
       streamLive = false;
       es.close();
@@ -120,7 +123,18 @@
     error = "";
     note = "";
     try {
-      const res = await api.createSession({ model: selectedModel || undefined });
+      const profile = sessionProfile.trim() || undefined;
+      const workclass = sessionWorkclass.trim() || undefined;
+      const workspace = sessionWorkspace.trim() || undefined;
+      const body: CreateSessionBody = {
+        model: selectedModel || undefined,
+        profile,
+        workclass,
+        workspace,
+        workspace_uri: workspace,
+        metadata: workclass ? { workclass } : undefined,
+      };
+      const res = await api.createSession(body);
       const created = res.session;
       sessions = [created, ...sessions.filter((s) => s.id !== created.id)];
       selectedId = created.id;
@@ -205,6 +219,27 @@
           {/each}
         </select>
       {/if}
+      <input
+        type="text"
+        bind:value={sessionProfile}
+        placeholder="Profile (e.g. standard)"
+        aria-label="Session profile"
+        data-session-profile
+      />
+      <input
+        type="text"
+        bind:value={sessionWorkclass}
+        placeholder="WorkClass (e.g. feature-dev)"
+        aria-label="Session workclass"
+        data-session-workclass
+      />
+      <input
+        type="text"
+        bind:value={sessionWorkspace}
+        placeholder="Workspace URI (e.g. scratch://default)"
+        aria-label="Workspace URI"
+        data-session-workspace
+      />
       <button type="button" class="primary" data-act="new-session" disabled={creating} onclick={startSession}>
         {creating ? "Starting…" : "New session"}
       </button>
@@ -285,7 +320,7 @@
   .sessions-page { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: 300px 1fr; }
   .sidebar { border-right: 1px solid var(--hair); display: flex; flex-direction: column; min-height: 0; background: var(--strip); }
   .new-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px; border-bottom: 1px solid var(--hair); }
-  .new-bar select { flex: 1 1 120px; height: 32px; border: 1px solid var(--line); border-radius: var(--r-button); background: #fff; padding: 0 8px; font-size: 12px; }
+  .new-bar select, .new-bar input { flex: 1 1 120px; height: 32px; border: 1px solid var(--line); border-radius: var(--r-button); background: #fff; padding: 0 8px; font-size: 12px; }
   .session-list { list-style: none; margin: 0; padding: 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
   .session-item { width: 100%; text-align: left; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--r-card); background: transparent; display: flex; flex-direction: column; gap: 2px; }
   .session-item:hover { background: #fff; border-color: var(--hair); }

@@ -52,9 +52,9 @@ function item(key: string, extra: Partial<NotReadyItem> = {}): NotReadyItem {
 function homeDoc(extra: Partial<HomeDoc> = {}): HomeDoc {
   const items: NotReadyItem[] = [
     item("apw/worker-daemon", { rank: 1, critical: true, story_id: "story-wd" }),
-    item("apw/homelab-instance", {
+    item("apw/example-instance", {
       rank: 2, reason: "no_spec", column: "spec", slack: 1, urgency: "soon", critical: true,
-      after: ["apw/control-plane-images"], action: { kind: "plan", story: "apw/homelab-instance" },
+      after: ["apw/control-plane-images"], action: { kind: "plan", story: "apw/example-instance" },
     }),
     item("ops#1.2", {
       kind: "task", rank: 3, label: "1.2", title: "Provision **NVMe** volume on `worker-01`.",
@@ -177,11 +177,11 @@ describe("home: pure-Go ao-control & Hatchet overview", () => {
     await render(doc(homeDoc()));
     expect($$("[data-column]").map((el) => el.dataset.column)).toEqual(["approve", "spec", "operator"]);
     expect(text("[data-key='apw/worker-daemon'] .sl")).toBe("blocking now");
-    expect(text("[data-key='apw/homelab-instance'] .sl")).toBe("blocks in 1 story");
+    expect(text("[data-key='apw/example-instance'] .sl")).toBe("blocks in 1 story");
     expect(text("[data-key='ops#1.2'] .name")).toBe("Provision NVMe volume on worker-01.");
     expect(text("[data-waits-on-work]")).toContain("1 more story waits on work only");
-    const plan = $<HTMLAnchorElement>("[data-key='apw/homelab-instance'] a.btn")!;
-    expect(parseRoute(plan.getAttribute("href")!)).toMatchObject({ page: "graph", view: { epic: "apw", selected: "apw/homelab-instance" } });
+    const plan = $<HTMLAnchorElement>("[data-key='apw/example-instance'] a.btn")!;
+    expect(parseRoute(plan.getAttribute("href")!)).toMatchObject({ page: "graph", view: { epic: "apw", selected: "apw/example-instance" } });
   });
 
   it("wires RBAC story approve, reject, and cancel actions with optional reason and approver gating", async () => {

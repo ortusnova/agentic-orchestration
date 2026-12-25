@@ -29,8 +29,8 @@
 <div style="display:flex;flex-direction:column;height:900px">
   <HomePage
     {doc}
-    slug="homelab"
-    projectName="Homelab"
+    slug="example-app"
+    projectName="Example App"
     {marks}
     {egress}
     {onapprove}
@@ -38,9 +38,9 @@
     {oncancel}
     {ongatedecide}
     tabs={[
-      { label: "Home", href: "#/p/homelab", current: true },
-      { label: "Graph", href: "#/p/homelab/graph", current: false },
-      { label: "Workers", href: "#/p/homelab/workers", current: false },
+      { label: "Home", href: "#/p/example-app", current: true },
+      { label: "Graph", href: "#/p/example-app/graph", current: false },
+      { label: "Workers", href: "#/p/example-app/workers", current: false },
     ]}
   />
 </div>
