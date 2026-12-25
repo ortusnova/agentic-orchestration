@@ -142,16 +142,17 @@ func TestBackendRuntimeAdapterValidationAndHealthProbe(t *testing.T) {
 	// Fail-closed validation cases.
 	for _, tc := range []struct {
 		name string
+		rt   *machine.BackendRuntimeAdapter
 		spec fabric.SandboxCreateSpec
 	}{
-		{name: "missing name", spec: fabric.SandboxCreateSpec{PackOrImage: "img:1"}},
-		{name: "missing image", spec: fabric.SandboxCreateSpec{Name: "sb-1"}},
-		{name: "negative memory", spec: fabric.SandboxCreateSpec{Name: "sb-1", PackOrImage: "img:1", Resources: fabric.ComputeResources{MemoryMiB: -1}}},
-		{name: "nested on k8s-sandbox", spec: fabric.SandboxCreateSpec{Name: "sb-1", PackOrImage: "img:1", Nested: true}},
-		{name: "resources nested_kvm on k8s-sandbox", spec: fabric.SandboxCreateSpec{Name: "sb-1", PackOrImage: "img:1", Resources: fabric.ComputeResources{NestedKVM: true}}},
+		{name: "missing name", rt: k8s, spec: fabric.SandboxCreateSpec{PackOrImage: "img:1"}},
+		{name: "missing pack on smolvm", rt: machine.NewSmolvmRuntime(&fakemachine.Backend{Dir: t.TempDir()}, true, false), spec: fabric.SandboxCreateSpec{Name: "sb-1"}},
+		{name: "negative memory", rt: k8s, spec: fabric.SandboxCreateSpec{Name: "sb-1", PackOrImage: "img:1", Resources: fabric.ComputeResources{MemoryMiB: -1}}},
+		{name: "nested on k8s-sandbox", rt: k8s, spec: fabric.SandboxCreateSpec{Name: "sb-1", PackOrImage: "img:1", Nested: true}},
+		{name: "resources nested_kvm on k8s-sandbox", rt: k8s, spec: fabric.SandboxCreateSpec{Name: "sb-1", PackOrImage: "img:1", Resources: fabric.ComputeResources{NestedKVM: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := k8s.Provision(ctx, tc.spec); err == nil {
+			if _, err := tc.rt.Provision(ctx, tc.spec); err == nil {
 				t.Fatalf("expected Provision(%s) to fail closed", tc.name)
 			}
 		})

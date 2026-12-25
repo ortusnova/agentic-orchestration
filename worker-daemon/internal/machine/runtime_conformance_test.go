@@ -154,13 +154,31 @@ func TestBackendRuntimeAdapterConformanceSmolvmAndK8sSandbox(t *testing.T) {
 				t.Fatalf("HostEnv not preserved: %+v", got.HostEnv)
 			}
 
-			// k8s-sandbox must reject nested=true fail-closed.
+			// k8s-sandbox must reject nested=true fail-closed, and must allow empty
+			// PackOrImage because SandboxTemplate supplies the container image in cluster mode.
 			if !tc.nestedOK {
 				nestedSpec := spec
 				nestedSpec.Name = "sb-nested-denied"
 				nestedSpec.Nested = true
 				if _, err := rt.Provision(context.Background(), nestedSpec); err == nil {
 					t.Fatalf("%s runtime must reject nested=true fail-closed", tc.kind)
+				}
+
+				tmplSpec := spec
+				tmplSpec.Name = "sb-template-image"
+				tmplSpec.PackOrImage = ""
+				tmplHandle, err := rt.Provision(context.Background(), tmplSpec)
+				if err != nil {
+					t.Fatalf("%s runtime must allow empty PackOrImage when SandboxTemplate supplies image: %v", tc.kind, err)
+				}
+				_ = tmplHandle.Destroy(context.Background())
+			} else {
+				// Non-template backends (smolvm) still require explicit PackOrImage fail-closed.
+				noPackSpec := spec
+				noPackSpec.Name = "sb-missing-pack"
+				noPackSpec.PackOrImage = ""
+				if _, err := rt.Provision(context.Background(), noPackSpec); err == nil {
+					t.Fatalf("%s runtime must still reject empty PackOrImage fail-closed", tc.kind)
 				}
 			}
 		})

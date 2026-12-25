@@ -135,7 +135,7 @@ func (a *BackendRuntimeAdapter) Provision(ctx context.Context, spec fabric.Sandb
 		return nil, errors.New("machine: sandbox name is required")
 	}
 	pack := strings.TrimSpace(spec.PackOrImage)
-	if pack == "" {
+	if pack == "" && a.caps.Kind != fabric.BackendK8sSandbox && a.caps.Kind != fabric.BackendGVisor {
 		return nil, errors.New("machine: sandbox pack_or_image is required")
 	}
 	if spec.Resources.VCPUs < 0 || spec.Resources.MemoryMiB < 0 || spec.Resources.DiskMiB < 0 {

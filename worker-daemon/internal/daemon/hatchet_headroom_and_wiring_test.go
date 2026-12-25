@@ -496,3 +496,48 @@ func TestGitEgressTokenFuncIncludesScopedForgeRepoGrant(t *testing.T) {
 		t.Fatalf("unexpected forge repo grant: %+v", repo)
 	}
 }
+
+func TestDefaultHatchetMachineFactoryK8sSandboxTemplateModeAllowsEmptyPackOrImage(t *testing.T) {
+	t.Parallel()
+
+	// Mirrors deploy/kind/manifests/worker-daemon.yaml: backend=k8s-sandbox
+	// with template+warm_pool set and image="" (supplied by SandboxTemplate).
+	cfg := config.Config{
+		WorkerID:  "ao-dev-worker",
+		DeployEnv: "dev",
+		Backend:   config.BackendK8sSandbox,
+		StateDir:  t.TempDir(),
+		K8sSandbox: &config.K8sSandbox{
+			Namespace:     "agent-sandboxes",
+			Template:      "ao-sandbox-dev",
+			WarmPool:      "ao-sandbox-warm",
+			ContainerName: "sandbox",
+		},
+		SmallestJob: config.Size{CPU: 0.25, MemGiB: 0.25, DiskGiB: 0.25},
+	}
+	fb := &fakemachine.Backend{Dir: t.TempDir()}
+	tracker := newHatchetMachineTracker()
+	tracked := wrapTrackingBackend(fb, tracker)
+	fabricReg, err := machine.NewDefaultRuntimeRegistry(nil, tracked, false)
+	if err != nil {
+		t.Fatalf("NewDefaultRuntimeRegistry(k8s-sandbox): %v", err)
+	}
+	probe := &fakeProbe{s: hostinfo.Snapshot{
+		OS: "linux", Arch: "amd64", CPUs: 4, MemTotalGiB: 16, MemAvailableGiB: 12, DiskTotalGiB: 100, DiskAvailableGiB: 80,
+	}}
+	factory := defaultHatchetMachineFactory(cfg, tracked, fabricReg, probe, tracker)
+	m, cleanup, err := factory(context.Background(), deliverable.WorkstreamContext{
+		WorkstreamID: "ws-kind-1",
+		TenantID:     "tenant-dev",
+	}, engineering.StorySpec{StoryID: "story-kind-1"}, deliverable.Workspace{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("defaultHatchetMachineFactory(k8s-sandbox template mode): %v", err)
+	}
+	defer cleanup()
+	if m == nil || m.Name() == "" {
+		t.Fatalf("expected provisioned k8s-sandbox machine, got %+v", m)
+	}
+	if running := tracker.RunningJobs(context.Background()); len(running) != 1 {
+		t.Fatalf("expected 1 tracked k8s-sandbox machine, got %d", len(running))
+	}
+}
