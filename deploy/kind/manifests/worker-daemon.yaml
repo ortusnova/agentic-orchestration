@@ -2,7 +2,8 @@
 # Invoked with `run -config /etc/worker-daemon/config.json` so one pod runs BOTH
 # `k8s-sandbox` workflow execution and steward workflows (`ops-triage`,
 # `planner-steward`, `spec-steward` live; `ops-repair` and `release-steward` dry_run: true).
-# Holds zero PostgreSQL credentials and zero upstream LLM provider keys.
+# Holds zero PostgreSQL credentials, zero master control-token, and zero upstream LLM provider keys:
+# receives only a least-privilege worker-operator-token and a tenant-scoped steward-token.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -33,10 +34,10 @@ data:
         "review_gateway_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
         "forge_api_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
         "forge_git_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
-        "control_token_file": "/run/secrets/hatchet/control-token",
+        "control_token_file": "/run/secrets/hatchet/steward-token",
         "acp_gateway": {
           "url": "http://ao-acp.ao-dev.svc.cluster.local:7692",
-          "token_file": "/run/secrets/hatchet/control-token",
+          "token_file": "/run/secrets/hatchet/steward-token",
           "sandbox_mode": "http",
           "sandbox_url": "http://ao-acp.ao-dev.svc.cluster.local:7692/v1/sandbox/register"
         }
@@ -87,19 +88,19 @@ data:
       slots: 2
     cluster_ro:
       url: http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/cluster-ro
-      token_file: /run/secrets/hatchet/control-token
+      token_file: /run/secrets/hatchet/steward-token
     factory_state:
       url: http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/factory-state
-      token_file: /run/secrets/hatchet/control-token
+      token_file: /run/secrets/hatchet/steward-token
     control_plane:
       url: http://ao-control.ao-dev.svc.cluster.local:8793
-      token_file: /run/secrets/hatchet/control-token
+      token_file: /run/secrets/hatchet/worker-operator-token
     inbox:
       url: http://ao-control.ao-dev.svc.cluster.local:8793
-      token_file: /run/secrets/hatchet/control-token
+      token_file: /run/secrets/hatchet/worker-operator-token
     planning_store:
       url: http://ao-control.ao-dev.svc.cluster.local:8793/api/v1/planning-store
-      token_file: /run/secrets/hatchet/control-token
+      token_file: /run/secrets/hatchet/worker-operator-token
       repo: demo/sample-specs
       base_branch: main
     workflows:
@@ -126,7 +127,7 @@ data:
       "zot": {},
       "factory_state": {
         "url": "http://ao-control.ao-dev.svc.cluster.local:8793/mcp/ro/factory-state",
-        "token_file": "/run/secrets/hatchet/control-token"
+        "token_file": "/run/secrets/hatchet/steward-token"
       }
     }
 ---
@@ -249,8 +250,10 @@ spec:
                 path: hatchet-api-token
               - key: hatchet-tenant-id
                 path: hatchet-tenant-id
-              - key: control-token
-                path: control-token
+              - key: worker-operator-token
+                path: worker-operator-token
+              - key: steward-token
+                path: steward-token
         - name: ca-bundle
           configMap:
             name: dev-ca-bundle

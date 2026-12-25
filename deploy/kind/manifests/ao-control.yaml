@@ -144,7 +144,10 @@ spec:
             - --role=control
             - -control-listen=:8793
             - -deploy-env=dev
+            - -multi-tenant=true
+            - -default-tenant-id=tenant-a
             - -control-token-file=/run/secrets/ao/control-token
+            - -operator-token-file=/run/secrets/ao/worker-operator-token
             - -session-secret-file=/run/secrets/ao/session-secret
             - -cookie-secure=false
             - -allowed-origins=http://ao.localhost:8793
@@ -296,6 +299,8 @@ spec:
             items:
               - key: control-token
                 path: control-token
+              - key: worker-operator-token
+                path: worker-operator-token
               - key: session-secret
                 path: session-secret
               - key: forge-token

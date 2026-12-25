@@ -18,7 +18,8 @@ data:
           "branch": "main",
           "source_type": "git",
           "acl_scope": "public",
-          "namespace": "default"
+          "namespace": "default",
+          "tenant_id": "tenant-a"
         },
         {
           "id": "demo-sample-specs",
@@ -27,7 +28,8 @@ data:
           "branch": "main",
           "source_type": "git",
           "acl_scope": "public",
-          "namespace": "default"
+          "namespace": "default",
+          "tenant_id": "tenant-a"
         }
       ]
     }
@@ -71,7 +73,12 @@ spec:
             - 0.0.0.0
             - --port
             - "8090"
+            - --multi-tenant
           env:
+            - name: ORG_CONTEXT_MULTI_TENANT
+              value: "true"
+            - name: ORG_CONTEXT_DEFAULT_TENANT_ID
+              value: tenant-a
             - name: ORG_CONTEXT_DATABASE_URL
               valueFrom:
                 secretKeyRef:

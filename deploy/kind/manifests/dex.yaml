@@ -29,7 +29,9 @@ data:
       - id: ao-cli
         name: "AO CLI"
         public: true
-    # All three static dev personas share password: dev-password
+    # All static dev personas share password: dev-password
+    # Tenant A personas (0001-0003) preserve default E2E identities;
+    # Tenant B personas (0011, 0013) exercise strict cross-tenant isolation.
     staticPasswords:
       - email: approver@example.local
         hash: "$2a$10$aAf2bxLyBXKbdg1d/sgmGOapJkh4GCYrQWk4fdxu.63tnVQ7uE/RK"
@@ -50,6 +52,20 @@ data:
         hash: "$2a$10$aAf2bxLyBXKbdg1d/sgmGOapJkh4GCYrQWk4fdxu.63tnVQ7uE/RK"
         username: operator
         userID: "00000000-0000-0000-0000-000000000003"
+        groups:
+          - ao-operators
+      - email: approver-b@example.local
+        hash: "$2a$10$aAf2bxLyBXKbdg1d/sgmGOapJkh4GCYrQWk4fdxu.63tnVQ7uE/RK"
+        username: approver-b
+        userID: "00000000-0000-0000-0000-000000000011"
+        groups:
+          - ao-operators
+          - ao-planners
+          - ao-approvers
+      - email: operator-b@example.local
+        hash: "$2a$10$aAf2bxLyBXKbdg1d/sgmGOapJkh4GCYrQWk4fdxu.63tnVQ7uE/RK"
+        username: operator-b
+        userID: "00000000-0000-0000-0000-000000000013"
         groups:
           - ao-operators
 ---

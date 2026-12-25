@@ -1,6 +1,6 @@
 # Split-role ACP gateway (`ao-control --role=acp`, :7692).
 # Routes multiplexed `pi-http` primary, fault-injected, and fallback providers
-# strictly through `ao-egress` (`/v1/llm`) with zero OpenBao or DB credentials.
+# strictly through `ao-egress` (`/v1/llm`) with zero DB credentials; isolated OpenBao custody vault access.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -128,6 +128,8 @@ spec:
             - --role=acp
             - -acp-listen=:7692
             - -deploy-env=dev
+            - -multi-tenant=true
+            - -default-tenant-id=tenant-a
             - -acp-gateway-config=/etc/ao-acp/acp-gateway.json
             - -control-plane=http://ao-control.ao-dev.svc:8793
             - -control-token-file=/run/secrets/ao/control-token
