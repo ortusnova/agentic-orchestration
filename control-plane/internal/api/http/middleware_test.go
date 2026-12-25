@@ -140,6 +140,7 @@ func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 	reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/flows/f1/approve", nil)
 	reqOK.Header.Set("X-Custom-IdP-User", "carol")
 	reqOK.Header.Set("X-Request-Id", "req-42")
+	reqOK.Header.Set("Origin", "http://example.com")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqOK)
 	if rec.Code != http.StatusCreated {

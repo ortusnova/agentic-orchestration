@@ -88,6 +88,18 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_idle_timeout", "idle_timeout_seconds must be positive")
 	}
 
+	effMode := domain.SessionMode(strings.ToLower(strings.TrimSpace(string(req.Mode))))
+	if effMode == "" {
+		effMode = domain.SessionModeInteractive
+	}
+	if !domain.IsValidSessionMode(effMode) {
+		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_session_mode", fmt.Sprintf("invalid session mode %q (want interactive, autonomous, or hybrid)", req.Mode))
+	}
+	wsID := strings.TrimSpace(req.WorkstreamID)
+	if wsID != "" && !isSafePathSegment(wsID) {
+		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_workstream_id", "workstream_id contains invalid characters")
+	}
+
 	effModel := strings.TrimSpace(req.Model)
 	if effModel == "" {
 		effModel = m.defaultModel
@@ -114,7 +126,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		Model:              effModel,
 		CapabilityGrantID:  capGrant.GrantID,
 		IdleTimeoutSeconds: effIdle,
-		SessionMode:        SessionModeInteractive,
+		SessionMode:        string(effMode),
 		Placement:          placement,
 	}
 
@@ -123,7 +135,10 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 
 	meta := make(map[string]any, len(req.Metadata)+4)
 	maps.Copy(meta, req.Metadata)
-	meta["session_mode"] = SessionModeInteractive
+	meta["session_mode"] = string(effMode)
+	if wsID != "" {
+		meta["workstream_id"] = wsID
+	}
 	if len(placement.Packs) > 0 {
 		meta["packs"] = placement.Packs
 	}
@@ -139,6 +154,8 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		var txErr error
 		created, txErr = repos.Sessions.CreateSession(ctx, domain.Session{
 			ID:                 sid,
+			Mode:               effMode,
+			WorkstreamID:       wsID,
 			OwnerPrincipal:     principal.CanonicalID(),
 			OwnerKey:           principal.Key(),
 			OwnerGroups:        slices.Clone(principal.Groups),

@@ -46,11 +46,14 @@ type WorkflowRunSummary struct {
 // WorkflowTriggerRequest submits a durable workflow execution to an
 // Orchestrator implementation.
 type WorkflowTriggerRequest struct {
+	TenantID            string
 	WorkflowName        string
 	Input               map[string]any
 	AdditionalMetadata  map[string]string
 	DesiredWorkerLabels map[string]WorkerLabelPredicate
 	Priority            int32
+	Traceparent         string
+	RequestID           string
 }
 
 // WorkflowTriggerReceipt acknowledges an accepted workflow run.

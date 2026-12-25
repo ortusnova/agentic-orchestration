@@ -27,6 +27,7 @@ type RemoteTaskStore interface {
 // TaskDispatchRequest carries a validated, policy-admitted remote task ready for
 // backend execution (e.g. Hatchet workflow trigger).
 type TaskDispatchRequest struct {
+	TenantID            domain.TenantID
 	TaskID              string
 	WorkstreamID        string
 	WorkClassID         string
@@ -143,6 +144,7 @@ type RemoteTaskConfig struct {
 	Store                  RemoteTaskStore
 	Evaluator              *workclass.PolicyEvaluator
 	Catalog                *workclass.Catalog
+	WorkClassResolver      func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
 	CatalogError           string
 	Dispatcher             TaskDispatcher
 	Events                 TaskEventProvider
@@ -168,27 +170,34 @@ type ListTasksFilter struct {
 	Limit     int
 }
 
+type tenantTaskKey struct {
+	tenantID domain.TenantID
+	taskID   string
+}
+
 // RemoteTaskService implements fail-closed WorkClass admission, deterministic
 // capability routing, durable CNPG/SQLite task persistence, and live SSE event
 // streaming shared by `/api/v1/remote-tasks*`, `/mcp/remote`, and `/mcp/workstream`.
 type RemoteTaskService struct {
-	store            RemoteTaskStore
-	evaluator        *workclass.PolicyEvaluator
-	catalogErr       string
-	dispatcher       TaskDispatcher
-	events           TaskEventProvider
-	signedVerifier   SignedApprovalVerifier
-	spans            SpanEmitter
-	redactor         *SecretRedactor
-	deployEnv        string
-	defaultBrokerURL string
-	defaultTenantID  domain.TenantID
-	sseHeartbeat     time.Duration
-	now              func() time.Time
-	log              *slog.Logger
+	store             RemoteTaskStore
+	evaluator         *workclass.PolicyEvaluator
+	workClassResolver func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
+	catalogErr        string
+	dispatcher        TaskDispatcher
+	events            TaskEventProvider
+	signedVerifier    SignedApprovalVerifier
+	spans             SpanEmitter
+	redactor          *SecretRedactor
+	deployEnv         string
+	defaultBrokerURL  string
+	defaultTenantID   domain.TenantID
+	sseHeartbeat      time.Duration
+	now               func() time.Time
+	log               *slog.Logger
 
+	// subMu guards subscribers for live SSE fanout, strictly scoped by (tenantID, taskID).
 	subMu       sync.RWMutex
-	subscribers map[string]map[chan TaskEvent]struct{}
+	subscribers map[tenantTaskKey]map[chan TaskEvent]struct{}
 }
 
 // NewRemoteTaskService constructs a RemoteTaskService from cfg.
@@ -224,21 +233,22 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 		defTenant = domain.DefaultTenantID
 	}
 	return &RemoteTaskService{
-		store:            cfg.Store,
-		evaluator:        eval,
-		catalogErr:       strings.TrimSpace(cfg.CatalogError),
-		dispatcher:       cfg.Dispatcher,
-		events:           cfg.Events,
-		signedVerifier:   cfg.SignedApprovalVerifier,
-		spans:            cfg.SpanEmitter,
-		redactor:         redactor,
-		deployEnv:        deployEnv,
-		defaultBrokerURL: strings.TrimRight(strings.TrimSpace(cfg.DefaultBrokerURL), "/"),
-		defaultTenantID:  defTenant,
-		sseHeartbeat:     hb,
-		now:              clock,
-		log:              log,
-		subscribers:      make(map[string]map[chan TaskEvent]struct{}),
+		store:             cfg.Store,
+		evaluator:         eval,
+		workClassResolver: cfg.WorkClassResolver,
+		catalogErr:        strings.TrimSpace(cfg.CatalogError),
+		dispatcher:        cfg.Dispatcher,
+		events:            cfg.Events,
+		signedVerifier:    cfg.SignedApprovalVerifier,
+		spans:             cfg.SpanEmitter,
+		redactor:          redactor,
+		deployEnv:         deployEnv,
+		defaultBrokerURL:  strings.TrimRight(strings.TrimSpace(cfg.DefaultBrokerURL), "/"),
+		defaultTenantID:   defTenant,
+		sseHeartbeat:      hb,
+		now:               clock,
+		log:               log,
+		subscribers:       make(map[tenantTaskKey]map[chan TaskEvent]struct{}),
 	}
 }
 
@@ -250,14 +260,30 @@ func (s *RemoteTaskService) Redactor() *SecretRedactor {
 	return s.redactor
 }
 
-// PublishEvent fans out a redacted event to active SSE subscribers of taskID.
+func (s *RemoteTaskService) tenantIDFromCtx(ctx context.Context) (domain.TenantID, error) {
+	return tenantIDFromContext(ctx, s.defaultTenantID)
+}
+
+// PublishEvent fans out a redacted event to active SSE subscribers of taskID
+// in the service's default tenant. Multi-tenant callers should prefer
+// PublishEventForTenant.
 func (s *RemoteTaskService) PublishEvent(taskID string, ev TaskEvent) {
 	if s == nil {
 		return
 	}
+	s.PublishEventForTenant(s.defaultTenantID, taskID, ev)
+}
+
+// PublishEventForTenant fans out a redacted event strictly to active SSE
+// subscribers bound to (tenantID, taskID).
+func (s *RemoteTaskService) PublishEventForTenant(tenantID domain.TenantID, taskID string, ev TaskEvent) {
+	if s == nil {
+		return
+	}
+	key := tenantTaskKey{tenantID: tenantID.Normalized(), taskID: taskID}
 	clean := s.scrubEvent(ev)
 	s.subMu.RLock()
-	subs := s.subscribers[taskID]
+	subs := s.subscribers[key]
 	for ch := range subs {
 		select {
 		case ch <- clean:
@@ -268,20 +294,21 @@ func (s *RemoteTaskService) PublishEvent(taskID string, ev TaskEvent) {
 	s.subMu.RUnlock()
 }
 
-func (s *RemoteTaskService) subscribe(taskID string) (chan TaskEvent, func()) {
+func (s *RemoteTaskService) subscribe(tenantID domain.TenantID, taskID string) (chan TaskEvent, func()) {
+	key := tenantTaskKey{tenantID: tenantID.Normalized(), taskID: taskID}
 	ch := make(chan TaskEvent, 64)
 	s.subMu.Lock()
-	if s.subscribers[taskID] == nil {
-		s.subscribers[taskID] = make(map[chan TaskEvent]struct{})
+	if s.subscribers[key] == nil {
+		s.subscribers[key] = make(map[chan TaskEvent]struct{})
 	}
-	s.subscribers[taskID][ch] = struct{}{}
+	s.subscribers[key][ch] = struct{}{}
 	s.subMu.Unlock()
 	return ch, func() {
 		s.subMu.Lock()
-		if subs, ok := s.subscribers[taskID]; ok {
+		if subs, ok := s.subscribers[key]; ok {
 			delete(subs, ch)
 			if len(subs) == 0 {
-				delete(s.subscribers, taskID)
+				delete(s.subscribers, key)
 			}
 		}
 		s.subMu.Unlock()
@@ -411,6 +438,7 @@ func (s *RemoteTaskService) DispatchTask(
 		effectiveBackend = routing.PreferredBackend
 	}
 	// Authoritative control-plane lineage keys cannot be overwritten by caller metadata.
+	stampedMeta["tenant_id"] = string(tenantID)
 	stampedMeta["workstream.id"] = workstreamID
 	stampedMeta["correlation_id"] = trace.CorrelationID
 	stampedMeta["request_id"] = trace.RequestID
@@ -431,6 +459,7 @@ func (s *RemoteTaskService) DispatchTask(
 	}
 
 	receipt, err := s.dispatcher.DispatchTask(ctx, TaskDispatchRequest{
+		TenantID:            tenantID,
 		TaskID:              taskID,
 		WorkstreamID:        workstreamID,
 		WorkClassID:         wc.ID,
@@ -526,20 +555,55 @@ func (s *RemoteTaskService) DispatchTask(
 		"buffered_events": []any{eventToMap(dispatchedEvent)},
 	}
 
+	flowID := stringArg(args, "flow_id")
+	parentWSID := stringArg(args, "parent_workstream_id")
+	currentStage := stringArg(args, "current_stage")
+	goalID := stringArg(args, "goal_id")
+	storyID := stringArg(args, "story_id")
+
 	var ws domain.Workstream
 	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
 		var txErr error
 		ws, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:         workstreamID,
-			Project:    project,
-			PlanKey:    planKey,
-			Kind:       string(wc.DeliverableAdapter),
-			Status:     normStatus,
-			Repository: repo,
-			Branch:     branch,
-			WorkerHost: receipt.WorkerHost,
-			SessionID:  receipt.SessionID,
-			Metadata:   metaDoc,
+			ID:                 workstreamID,
+			Project:            project,
+			PlanKey:            planKey,
+			Kind:               string(wc.DeliverableAdapter),
+			Status:             normStatus,
+			Repository:         repo,
+			Branch:             branch,
+			WorkerHost:         receipt.WorkerHost,
+			SessionID:          receipt.SessionID,
+			FlowID:             flowID,
+			ParentWorkstreamID: parentWSID,
+			CurrentStage:       currentStage,
+			GoalID:             goalID,
+			StoryID:            storyID,
+			Metadata:           metaDoc,
+		})
+		if txErr != nil {
+			return txErr
+		}
+		attemptStatus := domain.ExecutionAttemptQueued
+		if normStatus == domain.WorkstreamStatusRunning {
+			attemptStatus = domain.ExecutionAttemptRunning
+		}
+		_, txErr = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+			WorkstreamID:   workstreamID,
+			StoryID:        storyID,
+			SessionID:      receipt.SessionID,
+			AttemptNumber:  1,
+			Status:         attemptStatus,
+			WorkflowRunID:  receipt.WorkflowRunID,
+			WorkerID:       receipt.WorkerHost,
+			SandboxRuntime: effectiveBackend,
+			WorkClass:      wc.ID,
+			StartedAt:      now,
+			Metadata: map[string]any{
+				"workclass_id":  wc.ID,
+				"backend":       effectiveBackend,
+				"current_stage": currentStage,
+			},
 		})
 		return txErr
 	})
@@ -547,7 +611,7 @@ func (s *RemoteTaskService) DispatchTask(
 		return nil, err
 	}
 
-	s.PublishEvent(taskID, dispatchedEvent)
+	s.PublishEventForTenant(tenantID, taskID, dispatchedEvent)
 	s.emitSpan(ctx, "remote_mcp.dispatch_task", trace, start, map[string]any{
 		"workstream.id":           workstreamID,
 		"workclass.id":            wc.ID,
@@ -639,7 +703,7 @@ func (s *RemoteTaskService) TaskStatus(
 			if upErr == nil {
 				ws = updated
 				if statusEv != nil {
-					s.PublishEvent(ws.ID, *statusEv)
+					s.PublishEventForTenant(tenantID, ws.ID, *statusEv)
 				}
 			}
 		}
@@ -804,7 +868,7 @@ func (s *RemoteTaskService) CancelTask(
 		return nil, err
 	}
 
-	s.PublishEvent(ws.ID, cancelEv)
+	s.PublishEventForTenant(tenantID, ws.ID, cancelEv)
 	s.emitSpan(ctx, "remote_mcp.cancel_task", trace, start, map[string]any{
 		"workstream.id":           ws.ID,
 		"hatchet.workflow_run_id": runID,

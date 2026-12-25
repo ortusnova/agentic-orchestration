@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
@@ -67,7 +66,6 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 		cloneURLFn: func(_ Config, _ string) string {
 			return "file://" + srcRepo
 		},
-		keyLock: make(map[string]*sync.Mutex),
 	}
 
 	h, err := bundles.NewHandler(bundles.HandlerConfig{
@@ -127,6 +125,52 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	// 3. Non-seed snapshot key returns (false, nil) so 404 is preserved.
 	if seeded, err := seeder.Seed(ctx, "rtask-demo-1/snapshots/s1.bundle", nil); err != nil || seeded {
 		t.Fatalf("snapshot key Seed = (%v, %v), want (false, nil)", seeded, err)
+	}
+
+	// 4. Empty ForgeRepos FAILS CLOSED unless repository is registered in tenant DB catalog.
+	emptyAllowSeeder := &onDemandBundleSeeder{
+		cfg:       Config{MultiTenant: true},
+		workStore: st,
+		bStore:    bStore,
+		gitBin:    "git",
+		cloneURLFn: func(_ Config, _ string) string {
+			return "file://" + srcRepo
+		},
+	}
+	tenantCtx := bundles.ContextWithTenant(ctx, string(domain.DefaultTenantID))
+	if _, err := emptyAllowSeeder.Seed(tenantCtx, "ws-unregistered/seed.bundle", url.Values{"repo": {"evil/unregistered"}}); err == nil {
+		t.Fatal("expected empty ForgeRepos with unregistered repo to fail closed")
+	}
+
+	// Register repo in DB catalog -> now allowed for that tenant, still denied for another tenant.
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+		proj, err := repos.Catalog.CreateProject(ctx, domain.ProjectRecord{Slug: "demo-proj", Name: "Demo"})
+		if err != nil {
+			return err
+		}
+		_, err = repos.Catalog.CreateRepository(ctx, domain.RepositoryRecord{
+			ProjectID: proj.ID,
+			ForgeKind: domain.ForgeKindGitHub,
+			Slug:      "tenant-org/registered-repo",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("register repo in catalog: %v", err)
+	}
+	if !emptyAllowSeeder.repoAllowed(tenantCtx, domain.DefaultTenantID, "tenant-org/registered-repo") {
+		t.Fatal("expected registered tenant DB repo to be allowed")
+	}
+	if emptyAllowSeeder.repoAllowed(tenantCtx, domain.TenantID("other-tenant"), "tenant-org/registered-repo") {
+		t.Fatal("other tenant must not inherit default tenant registered repo")
+	}
+	// Verify keyLocks map cleans up entries after unlock (zero memory leak).
+	unlock := emptyAllowSeeder.acquireKeyLock("k1")
+	unlock()
+	emptyAllowSeeder.keyMu.Lock()
+	leaked := len(emptyAllowSeeder.keyLocks)
+	emptyAllowSeeder.keyMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("expected keyLocks map to evict released key, got %d entries", leaked)
 	}
 }
 

@@ -36,6 +36,14 @@ type WorkClassFilter struct {
 	Limit       int
 }
 
+// ProviderRouteFilter filters ListProviderRoutes queries.
+type ProviderRouteFilter struct {
+	Alias       string
+	Provider    string
+	EnabledOnly bool
+	Limit       int
+}
+
 // CatalogRepo is the tenant-scoped repository for WorkstreamFlow,
 // ProjectRecord, RepositoryRecord, and WorkClassRecord entities.
 type CatalogRepo struct {
@@ -391,6 +399,53 @@ func (r *CatalogRepo) ListProjects(ctx context.Context, filter ProjectFilter) ([
 	return out, rows.Err()
 }
 
+// UpdateProject validates and replaces a tenant-scoped ProjectRecord by ID.
+func (r *CatalogRepo) UpdateProject(ctx context.Context, proj domain.ProjectRecord) (domain.ProjectRecord, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.ProjectRecord{}, err
+	}
+	id := strings.TrimSpace(proj.ID)
+	if id == "" {
+		return domain.ProjectRecord{}, domain.NewError(domain.ErrCodeValidation, "project id is required")
+	}
+	if err := proj.Validate(); err != nil {
+		return domain.ProjectRecord{}, err
+	}
+	if _, err := r.GetProject(ctx, id); err != nil {
+		return domain.ProjectRecord{}, err
+	}
+	slug := strings.TrimSpace(proj.Slug)
+	var conflictID string
+	err = r.dbtx.QueryRowContext(
+		ctx,
+		r.rebind("SELECT id FROM projects WHERE tenant_id = ? AND slug = ? AND id <> ?"),
+		tid, slug, id,
+	).Scan(&conflictID)
+	if err == nil {
+		return domain.ProjectRecord{}, domain.NewError(domain.ErrCodeConflict, fmt.Sprintf("project slug %q already in use by %q", slug, conflictID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return domain.ProjectRecord{}, fmt.Errorf("check project slug conflict: %w", err)
+	}
+	nowEpoch := timeToEpoch(r.now())
+	if _, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			UPDATE projects
+			SET slug = ?, name = ?, description = ?, default_branch = ?,
+				spec_store_path = ?, metadata_json = ?, updated_at = ?
+			WHERE tenant_id = ? AND id = ?
+		`),
+		slug, strings.TrimSpace(proj.Name), strings.TrimSpace(proj.Description),
+		strings.TrimSpace(proj.DefaultBranch), strings.TrimSpace(proj.SpecStorePath),
+		marshalJSONObj(proj.Metadata), nowEpoch, tid, id,
+	); err != nil {
+		return domain.ProjectRecord{}, fmt.Errorf("update project %q: %w", id, err)
+	}
+	return r.GetProject(ctx, id)
+}
+
 // DeleteProject deletes a tenant-scoped ProjectRecord (cascading tenant repositories).
 func (r *CatalogRepo) DeleteProject(ctx context.Context, id string) (bool, error) {
 	tid, err := r.requireTenant()
@@ -529,6 +584,57 @@ func (r *CatalogRepo) ListRepositories(ctx context.Context, filter RepositoryFil
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+// UpdateRepository validates and replaces a tenant-scoped RepositoryRecord by ID.
+func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.RepositoryRecord) (domain.RepositoryRecord, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.RepositoryRecord{}, err
+	}
+	id := strings.TrimSpace(repo.ID)
+	if id == "" {
+		return domain.RepositoryRecord{}, domain.NewError(domain.ErrCodeValidation, "repository id is required")
+	}
+	if err := repo.Validate(); err != nil {
+		return domain.RepositoryRecord{}, err
+	}
+	if _, err := r.GetRepository(ctx, id); err != nil {
+		return domain.RepositoryRecord{}, err
+	}
+	projectID := strings.TrimSpace(repo.ProjectID)
+	if _, err := r.GetProject(ctx, projectID); err != nil {
+		return domain.RepositoryRecord{}, err
+	}
+	fk := domain.ForgeKind(strings.ToLower(strings.TrimSpace(string(repo.ForgeKind))))
+	slug := strings.TrimSpace(repo.Slug)
+	var conflictID string
+	err = r.dbtx.QueryRowContext(
+		ctx,
+		r.rebind("SELECT id FROM repositories WHERE tenant_id = ? AND forge_kind = ? AND slug = ? AND id <> ?"),
+		tid, string(fk), slug, id,
+	).Scan(&conflictID)
+	if err == nil {
+		return domain.RepositoryRecord{}, domain.NewError(domain.ErrCodeConflict, fmt.Sprintf("repository %s:%s already in use by %q", fk, slug, conflictID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return domain.RepositoryRecord{}, fmt.Errorf("check repository conflict: %w", err)
+	}
+	nowEpoch := timeToEpoch(r.now())
+	if _, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			UPDATE repositories
+			SET project_id = ?, forge_kind = ?, slug = ?, default_branch = ?,
+				metadata_json = ?, updated_at = ?
+			WHERE tenant_id = ? AND id = ?
+		`),
+		projectID, string(fk), slug, strings.TrimSpace(repo.DefaultBranch),
+		marshalJSONObj(repo.Metadata), nowEpoch, tid, id,
+	); err != nil {
+		return domain.RepositoryRecord{}, fmt.Errorf("update repository %q: %w", id, err)
+	}
+	return r.GetRepository(ctx, id)
 }
 
 // DeleteRepository deletes a tenant-scoped RepositoryRecord by ID.
@@ -681,6 +787,54 @@ func (r *CatalogRepo) ListWorkClasses(ctx context.Context, filter WorkClassFilte
 	return out, rows.Err()
 }
 
+// UpdateWorkClass validates and replaces a tenant-scoped WorkClassRecord by ID.
+func (r *CatalogRepo) UpdateWorkClass(ctx context.Context, wc domain.WorkClassRecord) (domain.WorkClassRecord, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.WorkClassRecord{}, err
+	}
+	id := strings.TrimSpace(wc.ID)
+	if id == "" {
+		return domain.WorkClassRecord{}, domain.NewError(domain.ErrCodeValidation, "workclass id is required")
+	}
+	if err := wc.Validate(); err != nil {
+		return domain.WorkClassRecord{}, err
+	}
+	if _, err := r.GetWorkClass(ctx, id); err != nil {
+		return domain.WorkClassRecord{}, err
+	}
+	name := strings.TrimSpace(wc.Name)
+	cfgJSON := strings.TrimSpace(wc.ConfigJSON)
+	if cfgJSON == "" {
+		cfgJSON = "{}"
+	}
+	var conflictID string
+	err = r.dbtx.QueryRowContext(
+		ctx,
+		r.rebind("SELECT id FROM workclasses WHERE tenant_id = ? AND name = ? AND id <> ?"),
+		tid, name, id,
+	).Scan(&conflictID)
+	if err == nil {
+		return domain.WorkClassRecord{}, domain.NewError(domain.ErrCodeConflict, fmt.Sprintf("workclass name %q already in use by %q", name, conflictID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return domain.WorkClassRecord{}, fmt.Errorf("check workclass conflict: %w", err)
+	}
+	nowEpoch := timeToEpoch(r.now())
+	if _, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			UPDATE workclasses
+			SET name = ?, description = ?, config_json = ?, enabled = ?, updated_at = ?
+			WHERE tenant_id = ? AND id = ?
+		`),
+		name, strings.TrimSpace(wc.Description), cfgJSON, boolToInt(wc.Enabled), nowEpoch, tid, id,
+	); err != nil {
+		return domain.WorkClassRecord{}, fmt.Errorf("update workclass %q: %w", id, err)
+	}
+	return r.GetWorkClass(ctx, id)
+}
+
 // DeleteWorkClass deletes a tenant-scoped WorkClassRecord by ID.
 func (r *CatalogRepo) DeleteWorkClass(ctx context.Context, id string) (bool, error) {
 	tid, err := r.requireTenant()
@@ -697,6 +851,157 @@ func (r *CatalogRepo) DeleteWorkClass(ctx context.Context, id string) (bool, err
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// CreateProviderRoute validates and inserts a tenant-scoped ProviderRoute.
+func (r *CatalogRepo) CreateProviderRoute(ctx context.Context, route domain.ProviderRoute) (domain.ProviderRoute, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.ProviderRoute{}, err
+	}
+	if err := route.Validate(); err != nil {
+		return domain.ProviderRoute{}, err
+	}
+	id := strings.TrimSpace(route.ID)
+	if id == "" {
+		id = "pr-" + randomHex(6)
+	}
+	alias := strings.TrimSpace(route.Alias)
+	provider := strings.TrimSpace(route.Provider)
+	model := strings.TrimSpace(route.Model)
+	bm := strings.ToLower(strings.TrimSpace(route.BillingMode))
+	if bm == "" {
+		bm = "api"
+	}
+	var existingID string
+	err = r.dbtx.QueryRowContext(
+		ctx,
+		r.rebind("SELECT id FROM provider_routes WHERE tenant_id = ? AND (id = ? OR (alias = ? AND provider = ? AND model = ?))"),
+		tid, id, alias, provider, model,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.ProviderRoute{}, domain.NewError(domain.ErrCodeConflict, fmt.Sprintf("provider route %q already exists", id))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return domain.ProviderRoute{}, fmt.Errorf("check provider route conflict: %w", err)
+	}
+	nowEpoch := timeToEpoch(r.now())
+	if _, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			INSERT INTO provider_routes (
+				tenant_id, id, alias, provider, model, billing_mode, priority,
+				enabled, fallback_alias, metadata_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`),
+		tid, id, alias, provider, model, bm, route.Priority, boolToInt(route.Enabled),
+		strings.TrimSpace(route.FallbackAlias), marshalJSONObj(route.Metadata), nowEpoch, nowEpoch,
+	); err != nil {
+		return domain.ProviderRoute{}, fmt.Errorf("insert provider_route %q: %w", id, err)
+	}
+	return r.GetProviderRoute(ctx, id)
+}
+
+// GetProviderRoute fetches a tenant-scoped ProviderRoute by ID.
+func (r *CatalogRepo) GetProviderRoute(ctx context.Context, id string) (domain.ProviderRoute, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.ProviderRoute{}, err
+	}
+	row := r.dbtx.QueryRowContext(
+		ctx,
+		r.rebind(`
+			SELECT id, alias, provider, model, billing_mode, priority, enabled,
+				fallback_alias, metadata_json, created_at, updated_at
+			FROM provider_routes WHERE tenant_id = ? AND id = ?
+		`),
+		tid, strings.TrimSpace(id),
+	)
+	rec, err := scanProviderRoute(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ProviderRoute{}, domain.NewError(domain.ErrCodeNotFound, fmt.Sprintf("provider route %q not found", id))
+	}
+	return rec, err
+}
+
+// ListProviderRoutes lists tenant-scoped ProviderRoutes ordered by alias ASC, priority ASC, id ASC.
+func (r *CatalogRepo) ListProviderRoutes(ctx context.Context, filter ProviderRouteFilter) ([]domain.ProviderRoute, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return nil, err
+	}
+	clauses := []string{"tenant_id = ?"}
+	args := []any{tid}
+	if a := strings.TrimSpace(filter.Alias); a != "" {
+		clauses = append(clauses, "alias = ?")
+		args = append(args, a)
+	}
+	if p := strings.TrimSpace(filter.Provider); p != "" {
+		clauses = append(clauses, "provider = ?")
+		args = append(args, p)
+	}
+	if filter.EnabledOnly {
+		clauses = append(clauses, "enabled = 1")
+	}
+	limit := normalizeCatalogLimit(filter.Limit)
+	query := `
+		SELECT id, alias, provider, model, billing_mode, priority, enabled,
+			fallback_alias, metadata_json, created_at, updated_at
+		FROM provider_routes
+		WHERE ` + strings.Join(clauses, " AND ") + `
+		ORDER BY alias ASC, priority ASC, id ASC LIMIT ?`
+	args = append(args, limit)
+	rows, err := r.dbtx.QueryContext(ctx, r.rebind(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list provider_routes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]domain.ProviderRoute, 0)
+	for rows.Next() {
+		rec, scanErr := scanProviderRoute(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan provider_route: %w", scanErr)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// DeleteProviderRoute deletes a tenant-scoped ProviderRoute by ID.
+func (r *CatalogRepo) DeleteProviderRoute(ctx context.Context, id string) (bool, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return false, err
+	}
+	res, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind("DELETE FROM provider_routes WHERE tenant_id = ? AND id = ?"),
+		tid, strings.TrimSpace(id),
+	)
+	if err != nil {
+		return false, fmt.Errorf("delete provider_route %q: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func scanProviderRoute(sc scanner) (domain.ProviderRoute, error) {
+	var rec domain.ProviderRoute
+	var enabled int
+	var metaRaw string
+	var createdEpoch, updatedEpoch float64
+	if err := sc.Scan(
+		&rec.ID, &rec.Alias, &rec.Provider, &rec.Model, &rec.BillingMode, &rec.Priority,
+		&enabled, &rec.FallbackAlias, &metaRaw, &createdEpoch, &updatedEpoch,
+	); err != nil {
+		return domain.ProviderRoute{}, err
+	}
+	rec.Enabled = enabled != 0
+	rec.Metadata = unmarshalJSONObj(metaRaw)
+	rec.CreatedAt = epochToTime(createdEpoch)
+	rec.UpdatedAt = epochToTime(updatedEpoch)
+	return rec, nil
 }
 
 func normalizeCatalogLimit(limit int) int {

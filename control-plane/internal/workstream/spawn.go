@@ -67,74 +67,152 @@ type SpawnRecorder interface {
 	RecordComplete(workstreamID string)
 }
 
-// InMemoryRuntimeState is a thread-safe RuntimeStateProvider + SpawnRecorder
-// tracking active child runs and open PR counts per WorkClass.
+// TenantSpawnRecorder is the tenant-scoped extension of SpawnRecorder so
+// concurrent runs in different tenants never collide or starve each other.
+type TenantSpawnRecorder interface {
+	RecordSpawnForTenant(tenantID, workstreamID, workClassID string)
+	RecordCompleteForTenant(tenantID, workstreamID string)
+}
+
+type runtimeTenantKey struct {
+	tenantID string
+	key      string
+}
+
+func normalizeRuntimeTenant(tid string) string {
+	if clean := strings.TrimSpace(tid); clean != "" {
+		return clean
+	}
+	return DefaultTenantID
+}
+
+// InMemoryRuntimeState is a thread-safe RuntimeStateProvider + SpawnRecorder +
+// TenantSpawnRecorder tracking active child runs and open PR counts per
+// (tenant_id, workclass_id).
 type InMemoryRuntimeState struct {
 	mu           sync.Mutex
-	activeByWS   map[string]string // workstream_id -> workclass_id
-	activeByWC   map[string]int
-	openPRsByWC  map[string]int
-	openPRsTotal int
+	activeByWS   map[runtimeTenantKey]string // (tenant_id, workstream_id) -> workclass_id
+	activeByWC   map[runtimeTenantKey]int
+	openPRsByWC  map[runtimeTenantKey]int
+	openPRsTotal map[string]int
 }
 
 // NewInMemoryRuntimeState creates an initialized InMemoryRuntimeState.
 func NewInMemoryRuntimeState() *InMemoryRuntimeState {
 	return &InMemoryRuntimeState{
-		activeByWS:  make(map[string]string),
-		activeByWC:  make(map[string]int),
-		openPRsByWC: make(map[string]int),
+		activeByWS:   make(map[runtimeTenantKey]string),
+		activeByWC:   make(map[runtimeTenantKey]int),
+		openPRsByWC:  make(map[runtimeTenantKey]int),
+		openPRsTotal: make(map[string]int),
 	}
 }
 
-// WorkClassMetrics returns current active runs and open PRs for workClassID.
-func (s *InMemoryRuntimeState) WorkClassMetrics(_ context.Context, workClassID, _ string) (WorkClassMetrics, error) {
+// WorkClassMetrics returns current active runs and open PRs for workClassID
+// scoped to TenantIDFromContext(ctx) (defaulting to DefaultTenantID).
+func (s *InMemoryRuntimeState) WorkClassMetrics(ctx context.Context, workClassID, _ string) (WorkClassMetrics, error) {
+	tid := normalizeRuntimeTenant(TenantIDFromContext(ctx))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	openPRs := max(s.openPRsByWC[workClassID], s.openPRsTotal)
+	k := runtimeTenantKey{tenantID: tid, key: workClassID}
+	openPRs := max(s.openPRsByWC[k], s.openPRsTotal[tid])
 	return WorkClassMetrics{
-		ActiveRuns: s.activeByWC[workClassID],
+		ActiveRuns: s.activeByWC[k],
 		OpenPRs:    openPRs,
 	}, nil
 }
 
-// RecordSpawn records a newly spawned active workstream.
+// RecordSpawn records a newly spawned active workstream in DefaultTenantID.
 func (s *InMemoryRuntimeState) RecordSpawn(workstreamID, workClassID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.activeByWS[workstreamID]; exists {
-		return
-	}
-	s.activeByWS[workstreamID] = workClassID
-	s.activeByWC[workClassID]++
+	s.RecordSpawnForTenant(DefaultTenantID, workstreamID, workClassID)
 }
 
-// RecordComplete marks a workstream as finished and releases its active run slot.
+// RecordSpawnForTenant records a newly spawned active workstream for tenantID.
+func (s *InMemoryRuntimeState) RecordSpawnForTenant(tenantID, workstreamID, workClassID string) {
+	tid := normalizeRuntimeTenant(tenantID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wsKey := runtimeTenantKey{tenantID: tid, key: workstreamID}
+	if _, exists := s.activeByWS[wsKey]; exists {
+		return
+	}
+	s.activeByWS[wsKey] = workClassID
+	s.activeByWC[runtimeTenantKey{tenantID: tid, key: workClassID}]++
+}
+
+// RecordComplete marks a workstream as finished and releases its active run
+// slot in DefaultTenantID (or the unique tenant holding workstreamID).
 func (s *InMemoryRuntimeState) RecordComplete(workstreamID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wc, ok := s.activeByWS[workstreamID]
+	defKey := runtimeTenantKey{tenantID: DefaultTenantID, key: workstreamID}
+	if wc, ok := s.activeByWS[defKey]; ok {
+		delete(s.activeByWS, defKey)
+		s.decrementWCLocked(DefaultTenantID, wc)
+		return
+	}
+	var matchKey runtimeTenantKey
+	matches := 0
+	for k := range s.activeByWS {
+		if k.key == workstreamID {
+			matchKey = k
+			matches++
+		}
+	}
+	if matches == 1 {
+		wc := s.activeByWS[matchKey]
+		delete(s.activeByWS, matchKey)
+		s.decrementWCLocked(matchKey.tenantID, wc)
+	}
+}
+
+// RecordCompleteForTenant marks a workstream as finished in tenantID and
+// releases its active run slot.
+func (s *InMemoryRuntimeState) RecordCompleteForTenant(tenantID, workstreamID string) {
+	tid := normalizeRuntimeTenant(tenantID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wsKey := runtimeTenantKey{tenantID: tid, key: workstreamID}
+	wc, ok := s.activeByWS[wsKey]
 	if !ok {
 		return
 	}
-	delete(s.activeByWS, workstreamID)
-	if s.activeByWC[wc] > 0 {
-		s.activeByWC[wc]--
+	delete(s.activeByWS, wsKey)
+	s.decrementWCLocked(tid, wc)
+}
+
+func (s *InMemoryRuntimeState) decrementWCLocked(tenantID, workClassID string) {
+	wcKey := runtimeTenantKey{tenantID: tenantID, key: workClassID}
+	if s.activeByWC[wcKey] > 1 {
+		s.activeByWC[wcKey]--
+	} else {
+		delete(s.activeByWC, wcKey)
 	}
 }
 
-// SetActiveRuns sets the active run count for workClassID (useful for tests or
-// periodic reconciliation against Hatchet).
+// SetActiveRuns sets the active run count for workClassID in DefaultTenantID.
 func (s *InMemoryRuntimeState) SetActiveRuns(workClassID string, count int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.activeByWC[workClassID] = count
+	s.SetActiveRunsForTenant(DefaultTenantID, workClassID, count)
 }
 
-// SetOpenPRs sets the open PR count for workClassID.
-func (s *InMemoryRuntimeState) SetOpenPRs(workClassID string, count int) {
+// SetActiveRunsForTenant sets the active run count for (tenantID, workClassID).
+func (s *InMemoryRuntimeState) SetActiveRunsForTenant(tenantID, workClassID string, count int) {
+	tid := normalizeRuntimeTenant(tenantID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.openPRsByWC[workClassID] = count
+	s.activeByWC[runtimeTenantKey{tenantID: tid, key: workClassID}] = count
+}
+
+// SetOpenPRs sets the open PR count for workClassID in DefaultTenantID.
+func (s *InMemoryRuntimeState) SetOpenPRs(workClassID string, count int) {
+	s.SetOpenPRsForTenant(DefaultTenantID, workClassID, count)
+}
+
+// SetOpenPRsForTenant sets the open PR count for (tenantID, workClassID).
+func (s *InMemoryRuntimeState) SetOpenPRsForTenant(tenantID, workClassID string, count int) {
+	tid := normalizeRuntimeTenant(tenantID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.openPRsByWC[runtimeTenantKey{tenantID: tid, key: workClassID}] = count
 }
 
 // BudgetSnapshot reports remaining cp-egress LLM budget and block status for a
@@ -282,6 +360,8 @@ type SpawnWorkstreamResponse struct {
 // SpawnerConfig configures the policy-checked child workstream spawner.
 type SpawnerConfig struct {
 	Policy                   *workclass.PolicyEvaluator
+	WorkClassResolver        func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
+	OnWorkstreamSpawned      func(ctx context.Context, resp SpawnWorkstreamResponse, req SpawnWorkstreamRequest)
 	Submitter                WorkstreamSubmitter
 	Emitter                  HatchetEventEmitter
 	RuntimeState             RuntimeStateProvider
@@ -302,6 +382,8 @@ type SpawnerConfig struct {
 // child workstreams into Hatchet.
 type Spawner struct {
 	policy                *workclass.PolicyEvaluator
+	workClassResolver     func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
+	onWorkstreamSpawned   func(ctx context.Context, resp SpawnWorkstreamResponse, req SpawnWorkstreamRequest)
 	submitter             WorkstreamSubmitter
 	runtimeState          RuntimeStateProvider
 	budget                BudgetProvider
@@ -317,7 +399,7 @@ type Spawner struct {
 	redactor              *secretRedactor
 
 	mu             sync.Mutex
-	inFlightSpawns map[string]int
+	inFlightSpawns map[runtimeTenantKey]int
 }
 
 // NewSpawner constructs a Spawner from cfg.
@@ -363,6 +445,8 @@ func NewSpawner(cfg SpawnerConfig) *Spawner {
 
 	return &Spawner{
 		policy:                cfg.Policy,
+		workClassResolver:     cfg.WorkClassResolver,
+		onWorkstreamSpawned:   cfg.OnWorkstreamSpawned,
 		submitter:             submitter,
 		runtimeState:          runtimeState,
 		budget:                cfg.Budget,
@@ -376,7 +460,7 @@ func NewSpawner(cfg SpawnerConfig) *Spawner {
 		nowFn:                 nowFn,
 		log:                   log,
 		redactor:              newSecretRedactor(secrets...),
-		inFlightSpawns:        make(map[string]int),
+		inFlightSpawns:        make(map[runtimeTenantKey]int),
 	}
 }
 
@@ -419,6 +503,17 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	caller.TenantID = tenantID
 	ctx = ContextWithTenantID(ctx, tenantID)
 
+	eval := s.policy
+	if s.workClassResolver != nil {
+		tenantCat, err := s.workClassResolver(ctx, tenantID)
+		if err != nil {
+			return SpawnWorkstreamResponse{}, newTypedError(http.StatusServiceUnavailable, ErrCodePolicyUnavailable, "failed to resolve tenant workclass policy catalog")
+		}
+		if tenantCat != nil {
+			eval = workclass.NewPolicyEvaluator(tenantCat)
+		}
+	}
+
 	parentWS := caller.EffectiveWorkstreamID()
 	callerWCID := strings.TrimSpace(caller.WorkClass)
 	if parentWS == "" || callerWCID == "" {
@@ -435,7 +530,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 			WorkClassID: callerWCID,
 		}
 	}
-	callerWC, ok := s.policy.Catalog().Get(callerWCID)
+	callerWC, ok := eval.Catalog().Get(callerWCID)
 	if !ok {
 		return SpawnWorkstreamResponse{}, &TypedError{
 			Code:         ErrCodeUnauthorizedCaller,
@@ -485,7 +580,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		}
 	}
 
-	targetWC, ok := s.policy.Catalog().Get(targetID)
+	targetWC, ok := eval.Catalog().Get(targetID)
 	if !ok {
 		return SpawnWorkstreamResponse{}, &TypedError{
 			Code:         ErrCodeUnknownWorkClass,
@@ -525,7 +620,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		for _, p := range req.TargetPaths {
 			entries = append(entries, workclass.DiffEntry{Operation: workclass.DiffModify, Path: p})
 		}
-		pathDec := s.policy.CheckPaths(workclass.PathCheckRequest{
+		pathDec := eval.CheckPaths(workclass.PathCheckRequest{
 			WorkClassID:                targetID,
 			Repo:                       repo,
 			Entries:                    entries,
@@ -584,7 +679,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		effectiveTrigger = workclass.TriggerHumanSigned
 	}
 
-	trigDec := s.policy.CheckTrigger(workclass.TriggerRequest{
+	trigDec := eval.CheckTrigger(workclass.TriggerRequest{
 		WorkClassID: targetID,
 		Trigger:     effectiveTrigger,
 		Repo:        repo,
@@ -697,7 +792,8 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	}
 
 	// 7. Atomically evaluate runtime metrics + PolicyEvaluator.CheckSpawn and
-	//    reserve an in-flight concurrency slot for targetID.
+	//    reserve an in-flight concurrency slot for (tenantID, targetID).
+	inFlightKey := runtimeTenantKey{tenantID: tenantID, key: targetID}
 	s.mu.Lock()
 	var metrics WorkClassMetrics
 	if s.runtimeState != nil {
@@ -708,8 +804,8 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 			return SpawnWorkstreamResponse{}, newTypedError(http.StatusServiceUnavailable, ErrCodeStateUnavailable, "runtime state lookup unavailable; refusing spawn fail-closed")
 		}
 	}
-	effectiveActive := metrics.ActiveRuns + s.inFlightSpawns[targetID]
-	spawnDec := s.policy.CheckSpawn(workclass.SpawnRequest{
+	effectiveActive := metrics.ActiveRuns + s.inFlightSpawns[inFlightKey]
+	spawnDec := eval.CheckSpawn(workclass.SpawnRequest{
 		WorkClassID:  targetID,
 		ActiveRuns:   effectiveActive,
 		OpenPRs:      metrics.OpenPRs,
@@ -722,15 +818,17 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		s.mu.Unlock()
 		return SpawnWorkstreamResponse{}, typedErrorFromSpawnDecision(spawnDec, childDepth, effectiveActive, metrics.OpenPRs, spentUSD, req.EstimatedUSD)
 	}
-	s.inFlightSpawns[targetID]++
+	s.inFlightSpawns[inFlightKey]++
 	s.mu.Unlock()
 
 	committed := false
 	defer func() {
 		if !committed {
 			s.mu.Lock()
-			if s.inFlightSpawns[targetID] > 0 {
-				s.inFlightSpawns[targetID]--
+			if s.inFlightSpawns[inFlightKey] > 1 {
+				s.inFlightSpawns[inFlightKey]--
+			} else {
+				delete(s.inFlightSpawns, inFlightKey)
 			}
 			s.mu.Unlock()
 		}
@@ -817,16 +915,21 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 
 	// Atomically promote in-flight reservation into recorded active run.
 	s.mu.Lock()
-	if rec, ok := s.runtimeState.(SpawnRecorder); ok {
+	if trec, ok := s.runtimeState.(TenantSpawnRecorder); ok {
+		trec.RecordSpawnForTenant(tenantID, childWSID, targetID)
+	} else if rec, ok := s.runtimeState.(SpawnRecorder); ok {
 		rec.RecordSpawn(childWSID, targetID)
 	}
-	if s.inFlightSpawns[targetID] > 0 {
-		s.inFlightSpawns[targetID]--
+	if s.inFlightSpawns[inFlightKey] > 1 {
+		s.inFlightSpawns[inFlightKey]--
+	} else {
+		delete(s.inFlightSpawns, inFlightKey)
 	}
 	committed = true
 	s.mu.Unlock()
 
 	s.log.Info("spawn_workstream submitted",
+		slog.String("tenant_id", tenantID),
 		slog.String("caller_workclass", callerWCID),
 		slog.String("parent_workstream_id", parentWS),
 		slog.String("child_workstream_id", childWSID),
@@ -834,7 +937,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		slog.Int("spawn_depth", childDepth),
 		slog.String("workflow_run_id", receipt.WorkflowRunID))
 
-	return SpawnWorkstreamResponse{
+	resp := SpawnWorkstreamResponse{
 		TenantID:           tenantID,
 		Status:             "spawned",
 		WorkstreamID:       childWSID,
@@ -847,7 +950,11 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 		EventID:            receipt.EventID,
 		Correlation:        corr,
 		Metadata:           stampedMeta,
-	}, nil
+	}
+	if s.onWorkstreamSpawned != nil {
+		s.onWorkstreamSpawned(ctx, resp, req)
+	}
+	return resp, nil
 }
 
 func (s *Spawner) deferToPendingApproval(

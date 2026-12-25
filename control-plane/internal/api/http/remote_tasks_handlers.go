@@ -215,6 +215,11 @@ func (h *remoteTaskHandler) handleEvents(w http.ResponseWriter, r *http.Request)
 		h.writeTaskError(w, err)
 		return
 	}
+	tenantID, err := h.svc.tenantIDFromCtx(r.Context())
+	if err != nil {
+		h.writeTaskError(w, err)
+		return
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -256,7 +261,7 @@ func (h *remoteTaskHandler) handleEvents(w http.ResponseWriter, r *http.Request)
 	var subCh chan TaskEvent
 	var unsub func()
 	if follow && !domain.IsTerminalWorkstreamStatus(ws.Status) {
-		subCh, unsub = h.svc.subscribe(taskID)
+		subCh, unsub = h.svc.subscribe(tenantID, taskID)
 		defer unsub()
 	}
 

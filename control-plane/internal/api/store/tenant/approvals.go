@@ -25,6 +25,13 @@ type HITLApprovalFilter struct {
 	Limit              int
 }
 
+// ApprovalPolicy controls MFA step-up and rejection reason enforcement on
+// runtime gate and HITL approval decisions.
+type ApprovalPolicy struct {
+	RequireMFA            bool
+	RequireReasonOnReject bool
+}
+
 // GateResolution summarizes a resolved attention gate and its dual audit rows.
 type GateResolution struct {
 	GateAuditID     int64
@@ -384,6 +391,7 @@ func (r *ApprovalRepo) ResolveHITLApproval(
 	principal domain.Principal,
 	decision domain.ApprovalDecision,
 	reason string,
+	policy ...ApprovalPolicy,
 ) (domain.HITLApproval, domain.ApprovalRecord, error) {
 	tid, err := r.requireTenant()
 	if err != nil {
@@ -392,11 +400,17 @@ func (r *ApprovalRepo) ResolveHITLApproval(
 	if decision != domain.DecisionApprove && decision != domain.DecisionReject {
 		return domain.HITLApproval{}, domain.ApprovalRecord{}, domain.NewError(domain.ErrCodeValidation, "hitl approval decision must be 'approve' or 'reject'")
 	}
+	var pol ApprovalPolicy
+	if len(policy) > 0 {
+		pol = policy[0]
+	}
 	now := r.now()
 	auditRec, err := domain.NewApprovalRecord(principal, domain.DecisionRequest{
-		GateID:   strings.TrimSpace(id),
-		Decision: decision,
-		Reason:   reason,
+		GateID:                strings.TrimSpace(id),
+		Decision:              decision,
+		Reason:                reason,
+		RequireMFA:            pol.RequireMFA,
+		RequireReasonOnReject: pol.RequireReasonOnReject,
 	}, now)
 	if err != nil {
 		return domain.HITLApproval{}, domain.ApprovalRecord{}, err
@@ -453,6 +467,7 @@ func (r *ApprovalRepo) ResolveGate(
 	principal domain.Principal,
 	decision domain.ApprovalDecision,
 	reason, comment string,
+	policy ...ApprovalPolicy,
 ) (GateResolution, error) {
 	tid, err := r.requireTenant()
 	if err != nil {
@@ -461,11 +476,17 @@ func (r *ApprovalRepo) ResolveGate(
 	if decision != domain.DecisionApprove && decision != domain.DecisionReject {
 		return GateResolution{}, domain.NewError(domain.ErrCodeValidation, "gate decision must be 'approve' or 'reject'")
 	}
+	var pol ApprovalPolicy
+	if len(policy) > 0 {
+		pol = policy[0]
+	}
 	now := r.now()
 	auditRec, err := domain.NewApprovalRecord(principal, domain.DecisionRequest{
-		GateID:   strings.TrimSpace(gateID),
-		Decision: decision,
-		Reason:   reason,
+		GateID:                strings.TrimSpace(gateID),
+		Decision:              decision,
+		Reason:                reason,
+		RequireMFA:            pol.RequireMFA,
+		RequireReasonOnReject: pol.RequireReasonOnReject,
 	}, now)
 	if err != nil {
 		return GateResolution{}, err

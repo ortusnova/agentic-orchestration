@@ -25,6 +25,7 @@ func newTestStoriesEnv(t *testing.T, requireMFA bool) (*http.ServeMux, *store.St
 
 	auth, err := NewAuthenticator(AuthConfig{
 		TrustProxyHeaders: true,
+		TrustedProxyCIDRs: []string{"192.0.2.0/24", "127.0.0.1/32"},
 		Proxy: ProxyAuthConfig{
 			Enabled:        true,
 			ApproverGroups: []string{"ao-approvers"},

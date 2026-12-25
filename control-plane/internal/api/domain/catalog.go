@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -179,7 +180,8 @@ type WorkClassRecord struct {
 }
 
 // Validate enforces fail-closed invariants on a WorkClassRecord, including
-// rejecting malformed or non-object ConfigJSON payloads.
+// rejecting malformed or non-object ConfigJSON payloads, negative budgets,
+// invalid gate modes, or attempts to weaken mandatory protected paths.
 func (w WorkClassRecord) Validate() error {
 	if err := validateCatalogSlug("name", w.Name); err != nil {
 		return err
@@ -188,6 +190,150 @@ func (w WorkClassRecord) Validate() error {
 	if raw != "" {
 		if !isValidJSONObject(raw) {
 			return NewError(ErrCodeValidation, "config_json must be a valid JSON object")
+		}
+		if err := validateWorkClassConfigJSON(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateWorkClassConfigJSON performs fail-closed structural and invariant
+// validation of a WorkClassRecord's ConfigJSON (budget bounds, gate enums,
+// and mandatory protected-path non-weakening) using a zero-dependency pure-Go
+// JSON object parser so api/domain retains zero encoding/json imports. Full
+// overlay compilation against embedded presets runs at the HTTP/resolver
+// boundary via pkg/workclass.
+func validateWorkClassConfigJSON(raw string) error {
+	p := &jsonScanner{s: raw}
+	p.skipWS()
+	root, ok := p.readObject(0)
+	if !ok {
+		return NewError(ErrCodeValidation, "config_json must be a valid JSON object")
+	}
+	p.skipWS()
+	if p.pos != len(p.s) {
+		return NewError(ErrCodeValidation, "config_json has trailing data")
+	}
+	if budgetRaw, ok := root["budget"]; ok && budgetRaw != nil {
+		budget, ok := budgetRaw.(map[string]any)
+		if !ok {
+			return NewError(ErrCodeValidation, "config_json.budget must be a JSON object")
+		}
+		for _, field := range []string{"max_usd", "max_retries", "max_open_prs", "max_spawn_depth", "concurrency"} {
+			v, exists := budget[field]
+			if !exists || v == nil {
+				continue
+			}
+			num, ok := v.(float64)
+			if !ok || math.IsNaN(num) || math.IsInf(num, 0) || num < 0 {
+				return NewError(ErrCodeValidation, fmt.Sprintf("config_json.budget.%s must be a non-negative number", field))
+			}
+			if field == "concurrency" && num == 0 {
+				return NewError(ErrCodeValidation, "config_json.budget.concurrency must be >= 1")
+			}
+		}
+	}
+	if gatesRaw, ok := root["gates"]; ok && gatesRaw != nil {
+		gates, ok := gatesRaw.(map[string]any)
+		if !ok {
+			return NewError(ErrCodeValidation, "config_json.gates must be a JSON object")
+		}
+		for _, gateName := range []string{"pre_execute", "ship"} {
+			gv, exists := gates[gateName]
+			if !exists || gv == nil {
+				continue
+			}
+			gs, ok := gv.(string)
+			if !ok {
+				return NewError(ErrCodeValidation, fmt.Sprintf("config_json.gates.%s must be a string", gateName))
+			}
+			trimmedGate := strings.TrimSpace(gs)
+			valid := false
+			switch gateName {
+			case "pre_execute":
+				switch trimmedGate {
+				case "auto", "deny", "human_approval", "signed_approval":
+					valid = true
+				}
+			case "ship":
+				switch trimmedGate {
+				case "auto_merge", "auto_merge_main", "deny", "human_approval", "pr_review", "report_only", "signed_approval":
+					valid = true
+				}
+			}
+			if !valid {
+				return NewError(ErrCodeValidation, fmt.Sprintf("config_json.gates.%s has invalid policy %q", gateName, gs))
+			}
+		}
+	}
+	if scopeRaw, ok := root["scope"]; ok && scopeRaw != nil {
+		scope, ok := scopeRaw.(map[string]any)
+		if !ok {
+			return NewError(ErrCodeValidation, "config_json.scope must be a JSON object")
+		}
+		if remRaw, exists := scope["remove_protected_paths"]; exists && remRaw != nil {
+			remSlice, ok := remRaw.([]any)
+			if !ok {
+				return NewError(ErrCodeValidation, "config_json.scope.remove_protected_paths must be an array")
+			}
+			for _, item := range remSlice {
+				s, ok := item.(string)
+				if !ok {
+					return NewError(ErrCodeValidation, "config_json.scope.remove_protected_paths entries must be strings")
+				}
+				lower := strings.ToLower(strings.TrimSpace(s))
+				for _, mandatory := range []string{".ael/**", ".github/codeowners", ".github/workflows/**", "pkg/workclass/**", "workclasses.json"} {
+					if lower == mandatory || strings.HasPrefix(lower, strings.TrimSuffix(mandatory, "/**")) {
+						return NewError(ErrCodeValidation, fmt.Sprintf("config_json.scope.remove_protected_paths cannot weaken mandatory protected path %q", s))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// ProviderRoute configures a tenant-scoped logical model alias routing rule
+// for centralized LLM/ACP routing and failover.
+type ProviderRoute struct {
+	ID            string         `json:"id"`
+	Alias         string         `json:"alias"`
+	Provider      string         `json:"provider"`
+	Model         string         `json:"model"`
+	BillingMode   string         `json:"billing_mode"`
+	Priority      int            `json:"priority"`
+	Enabled       bool           `json:"enabled"`
+	FallbackAlias string         `json:"fallback_alias,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
+}
+
+// Validate enforces fail-closed invariants on a ProviderRoute.
+func (r ProviderRoute) Validate() error {
+	if err := validateCatalogSlug("alias", r.Alias); err != nil {
+		return err
+	}
+	if strings.TrimSpace(r.Provider) == "" {
+		return NewError(ErrCodeValidation, "provider route provider is required")
+	}
+	if strings.TrimSpace(r.Model) == "" {
+		return NewError(ErrCodeValidation, "provider route model is required")
+	}
+	bm := strings.ToLower(strings.TrimSpace(r.BillingMode))
+	if bm == "" {
+		bm = "api"
+	}
+	if !IsValidBillingMode(bm) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid provider route billing_mode %q", r.BillingMode))
+	}
+	if r.Priority < 0 {
+		return NewError(ErrCodeValidation, "provider route priority must be non-negative")
+	}
+	if fb := strings.TrimSpace(r.FallbackAlias); fb != "" {
+		if err := validateCatalogSlug("fallback_alias", fb); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -580,4 +726,182 @@ func (p *jsonScanner) consumeLiteral(lit string) bool {
 
 func isHexDigit(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func (p *jsonScanner) readValue(depth int) (any, bool) {
+	if depth > maxJSONNestingDepth {
+		return nil, false
+	}
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, false
+	}
+	switch p.s[p.pos] {
+	case '{':
+		return p.readObject(depth + 1)
+	case '[':
+		return p.readArray(depth + 1)
+	case '"':
+		return p.readString()
+	case 't':
+		if p.consumeLiteral("true") {
+			return true, true
+		}
+		return nil, false
+	case 'f':
+		if p.consumeLiteral("false") {
+			return false, true
+		}
+		return nil, false
+	case 'n':
+		if p.consumeLiteral("null") {
+			return nil, true
+		}
+		return nil, false
+	default:
+		start := p.pos
+		if !p.parseNumber() {
+			return nil, false
+		}
+		num, err := strconv.ParseFloat(p.s[start:p.pos], 64)
+		if err != nil {
+			return nil, false
+		}
+		return num, true
+	}
+}
+
+func (p *jsonScanner) readObject(depth int) (map[string]any, bool) {
+	if depth > maxJSONNestingDepth || p.pos >= len(p.s) || p.s[p.pos] != '{' {
+		return nil, false
+	}
+	p.pos++
+	p.skipWS()
+	out := make(map[string]any)
+	if p.pos < len(p.s) && p.s[p.pos] == '}' {
+		p.pos++
+		return out, true
+	}
+	for {
+		p.skipWS()
+		key, ok := p.readString()
+		if !ok {
+			return nil, false
+		}
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
+			return nil, false
+		}
+		p.pos++
+		val, ok := p.readValue(depth)
+		if !ok {
+			return nil, false
+		}
+		out[key] = val
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, false
+		}
+		if p.s[p.pos] == '}' {
+			p.pos++
+			return out, true
+		}
+		if p.s[p.pos] != ',' {
+			return nil, false
+		}
+		p.pos++
+	}
+}
+
+func (p *jsonScanner) readArray(depth int) ([]any, bool) {
+	if depth > maxJSONNestingDepth || p.pos >= len(p.s) || p.s[p.pos] != '[' {
+		return nil, false
+	}
+	p.pos++
+	p.skipWS()
+	out := make([]any, 0)
+	if p.pos < len(p.s) && p.s[p.pos] == ']' {
+		p.pos++
+		return out, true
+	}
+	for {
+		val, ok := p.readValue(depth)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, val)
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, false
+		}
+		if p.s[p.pos] == ']' {
+			p.pos++
+			return out, true
+		}
+		if p.s[p.pos] != ',' {
+			return nil, false
+		}
+		p.pos++
+	}
+}
+
+func (p *jsonScanner) readString() (string, bool) {
+	if p.pos >= len(p.s) || p.s[p.pos] != '"' {
+		return "", false
+	}
+	p.pos++
+	var b strings.Builder
+	for p.pos < len(p.s) {
+		ch := p.s[p.pos]
+		if ch == '"' {
+			p.pos++
+			return b.String(), true
+		}
+		if ch < 0x20 {
+			return "", false
+		}
+		if ch == '\\' {
+			p.pos++
+			if p.pos >= len(p.s) {
+				return "", false
+			}
+			switch p.s[p.pos] {
+			case '"', '\\', '/':
+				b.WriteByte(p.s[p.pos])
+				p.pos++
+			case 'b':
+				b.WriteByte('\b')
+				p.pos++
+			case 'f':
+				b.WriteByte('\f')
+				p.pos++
+			case 'n':
+				b.WriteByte('\n')
+				p.pos++
+			case 'r':
+				b.WriteByte('\r')
+				p.pos++
+			case 't':
+				b.WriteByte('\t')
+				p.pos++
+			case 'u':
+				p.pos++
+				if p.pos+4 > len(p.s) {
+					return "", false
+				}
+				v, err := strconv.ParseInt(p.s[p.pos:p.pos+4], 16, 32)
+				if err != nil || v < 0 || v > 0xFFFF {
+					return "", false
+				}
+				b.WriteRune(rune(v))
+				p.pos += 4
+			default:
+				return "", false
+			}
+			continue
+		}
+		b.WriteByte(ch)
+		p.pos++
+	}
+	return "", false
 }

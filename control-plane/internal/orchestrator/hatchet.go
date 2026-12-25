@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -209,16 +210,25 @@ func (c *HatchetClient) TriggerWorkflowRaw(ctx context.Context, req ports.Workfl
 		return ports.WorkflowTriggerReceipt{}, nil, errors.New("orchestrator: workflow name is required")
 	}
 
-	input := req.Input
-	if input == nil {
-		input = map[string]any{}
+	input := make(map[string]any, len(req.Input)+1)
+	maps.Copy(input, req.Input)
+	tenantID := strings.TrimSpace(req.TenantID)
+	if tenantID != "" {
+		if _, exists := input["tenant_id"]; !exists {
+			input["tenant_id"] = tenantID
+		}
+	}
+	meta := make(map[string]string, len(req.AdditionalMetadata)+1)
+	maps.Copy(meta, req.AdditionalMetadata)
+	if tenantID != "" {
+		meta["tenant_id"] = tenantID
 	}
 	body := map[string]any{
 		"workflowName": wfName,
 		"input":        input,
 	}
-	if len(req.AdditionalMetadata) > 0 {
-		body["additionalMetadata"] = req.AdditionalMetadata
+	if len(meta) > 0 {
+		body["additionalMetadata"] = meta
 	}
 	if len(req.DesiredWorkerLabels) > 0 {
 		body["desiredWorkerLabels"] = req.DesiredWorkerLabels
@@ -227,7 +237,18 @@ func (c *HatchetClient) TriggerWorkflowRaw(ctx context.Context, req ports.Workfl
 		body["priority"] = req.Priority
 	}
 
-	respMap, err := c.doJSONMap(ctx, http.MethodPost, c.tenantStablePath("/workflow-runs/trigger"), body)
+	var extraHdrs map[string]string
+	if tp := strings.TrimSpace(req.Traceparent); tp != "" {
+		extraHdrs = map[string]string{"traceparent": tp}
+	}
+	if rid := strings.TrimSpace(req.RequestID); rid != "" {
+		if extraHdrs == nil {
+			extraHdrs = map[string]string{}
+		}
+		extraHdrs["X-Request-ID"] = rid
+	}
+
+	respMap, err := c.doJSONMapWithHeaders(ctx, http.MethodPost, c.tenantStablePath("/workflow-runs/trigger"), body, extraHdrs)
 	if err != nil {
 		return ports.WorkflowTriggerReceipt{}, nil, err
 	}
@@ -237,6 +258,174 @@ func (c *HatchetClient) TriggerWorkflowRaw(ctx context.Context, req ports.Workfl
 		Backend: firstStringField(respMap, "backend", "run.output.backend"),
 	}
 	return receipt, respMap, nil
+}
+
+// GetRunRaw fetches the raw JSON object for GET /api/v1/stable/workflow-runs/{runID}.
+func (c *HatchetClient) GetRunRaw(ctx context.Context, runID string) (map[string]any, error) {
+	if c == nil {
+		return nil, errors.New("orchestrator: hatchet client is nil")
+	}
+	cleanRunID := strings.TrimSpace(runID)
+	if !isSafePathSegment(cleanRunID) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRunID, runID)
+	}
+	return c.doJSONMap(ctx, http.MethodGet, c.workflowRunPath(cleanRunID), nil)
+}
+
+// ListWorkersRaw fetches the raw worker row objects from GET /api/v1/tenants/{tenant}/worker.
+func (c *HatchetClient) ListWorkersRaw(ctx context.Context) ([]map[string]any, error) {
+	if c == nil {
+		return nil, errors.New("orchestrator: hatchet client is nil")
+	}
+	data, err := c.doJSONAny(ctx, http.MethodGet, c.tenantV1Path("/worker"), nil)
+	if err != nil {
+		return nil, err
+	}
+	var rawRows []any
+	switch v := data.(type) {
+	case map[string]any:
+		if rows, ok := v["rows"].([]any); ok {
+			rawRows = rows
+		}
+	case []any:
+		rawRows = v
+	}
+	out := make([]map[string]any, 0, len(rawRows))
+	for _, item := range rawRows {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// GetTaskLogTail queries Hatchet's task log endpoint best-effort, returning up
+// to maxBytes of trailing log lines.
+func (c *HatchetClient) GetTaskLogTail(ctx context.Context, taskID string, maxBytes int) string {
+	if c == nil {
+		return ""
+	}
+	id := strings.TrimSpace(taskID)
+	if !isSafePathSegment(id) {
+		return ""
+	}
+	if maxBytes <= 0 {
+		maxBytes = 12 * 1024
+	}
+	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	for _, suffix := range []string{
+		"/api/v1/stable/tasks/" + url.PathEscape(id) + "/logs?limit=100",
+		"/api/v1/tasks/" + url.PathEscape(id) + "/logs?limit=100",
+	} {
+		u := *c.baseURL
+		pathPart, queryPart, _ := strings.Cut(suffix, "?")
+		u.Path = strings.TrimRight(c.baseURL.Path, "/") + pathPart
+		u.RawQuery = queryPart
+		raw, err := c.doJSONRawWithHeaders(logCtx, http.MethodGet, u.String(), nil, nil)
+		if err != nil {
+			continue
+		}
+		var body struct {
+			Rows []struct {
+				Message string `json:"message"`
+			} `json:"rows"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return ""
+		}
+		var b strings.Builder
+		for _, row := range body.Rows {
+			msg := strings.TrimRight(row.Message, "\r\n")
+			if msg == "" {
+				continue
+			}
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(msg)
+		}
+		text := b.String()
+		if len(text) > maxBytes {
+			text = text[len(text)-maxBytes:]
+			if nl := strings.IndexByte(text, '\n'); nl >= 0 && nl+1 < len(text) {
+				text = text[nl+1:]
+			}
+		}
+		return text
+	}
+	return ""
+}
+
+// RunListOptions filters ListRunsFiltered queries against Hatchet v1.
+type RunListOptions struct {
+	// HatchetTenant optionally overrides the Hatchet API tenant path segment
+	// (for example from a per-tenant TenantHatchetMap). Defaults to c.tenant.
+	HatchetTenant string
+	// TenantID filters runs by additional_metadata=tenant_id:<tid> AND enforces
+	// defense-in-depth post-filtering on returned runs unless SkipTenantPostFilter is set.
+	TenantID             string
+	SkipTenantPostFilter bool
+	Status               string
+	WorkflowID           string
+	WorkflowName         string
+	Limit                int
+}
+
+// ListRunsFiltered fetches recent workflow runs filtered by optional tenant
+// additional_metadata, status, workflow ID, and workflow name, with
+// defense-in-depth tenant_id post-filtering when TenantID is set.
+func (c *HatchetClient) ListRunsFiltered(ctx context.Context, opts RunListOptions) ([]ports.WorkflowRunSummary, error) {
+	if c == nil {
+		return nil, errors.New("orchestrator: hatchet client is nil")
+	}
+	limit := opts.Limit
+	if limit <= 0 || limit > MaxListRunsLimit {
+		limit = DefaultListRunsLimit
+	}
+	hatchetTenant := strings.TrimSpace(opts.HatchetTenant)
+	if hatchetTenant == "" {
+		hatchetTenant = c.tenant
+	}
+	if !isSafePathSegment(hatchetTenant) {
+		return nil, fmt.Errorf("orchestrator: invalid hatchet tenant %q", hatchetTenant)
+	}
+	u := *c.baseURL
+	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(hatchetTenant) + "/workflow-runs"
+
+	nowFn := c.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	q := u.Query()
+	q.Set("limit", strconv.Itoa(limit))
+	q.Set("since", nowFn().UTC().Add(-24*time.Hour).Format(time.RFC3339))
+	q.Set("only_tasks", "false")
+	tid := strings.TrimSpace(opts.TenantID)
+	if tid != "" {
+		q.Add("additional_metadata", "tenant_id:"+tid)
+	}
+	if st := strings.TrimSpace(opts.Status); st != "" {
+		q.Add("statuses", strings.ToUpper(st))
+	}
+	if wfID := strings.TrimSpace(opts.WorkflowID); wfID != "" {
+		q.Set("workflow_ids", wfID)
+	}
+	if wf := strings.TrimSpace(opts.WorkflowName); wf != "" {
+		q.Set("workflow_name", wf)
+	}
+	u.RawQuery = q.Encode()
+
+	data, err := c.doJSONAny(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	postFilterTenant := ""
+	if tid != "" && !opts.SkipTenantPostFilter {
+		postFilterTenant = tid
+	}
+	return decodeWorkflowRunSummaries(data, limit, postFilterTenant), nil
 }
 
 // GetRunStatus fetches the current status of a Hatchet v1 workflow run via
@@ -418,30 +607,10 @@ func (c *HatchetClient) ListWorkers(ctx context.Context) ([]ports.WorkerInfo, er
 // ListRuns fetches recent workflow runs for the Hatchet tenant via
 // GET /api/v1/stable/tenants/{tenant}/workflow-runs.
 func (c *HatchetClient) ListRuns(ctx context.Context, limit int) ([]ports.WorkflowRunSummary, error) {
-	if c == nil {
-		return nil, errors.New("orchestrator: hatchet client is nil")
-	}
-	if limit <= 0 || limit > MaxListRunsLimit {
-		limit = DefaultListRunsLimit
-	}
-	u, err := url.Parse(c.tenantStablePath("/workflow-runs"))
-	if err != nil {
-		return nil, err
-	}
-	nowFn := c.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	q := u.Query()
-	q.Set("limit", strconv.Itoa(limit))
-	q.Set("since", nowFn().UTC().Add(-24*time.Hour).Format(time.RFC3339))
-	q.Set("only_tasks", "false")
-	u.RawQuery = q.Encode()
+	return c.ListRunsFiltered(ctx, RunListOptions{Limit: limit})
+}
 
-	data, err := c.doJSONAny(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
+func decodeWorkflowRunSummaries(data any, limit int, filterTenantID string) []ports.WorkflowRunSummary {
 	var rawRuns []any
 	switch v := data.(type) {
 	case map[string]any:
@@ -461,6 +630,9 @@ func (c *HatchetClient) ListRuns(ctx context.Context, limit int) ([]ports.Workfl
 		}
 		m, ok := item.(map[string]any)
 		if !ok {
+			continue
+		}
+		if filterTenantID != "" && !hatchetRunMatchesTenant(m, filterTenantID) {
 			continue
 		}
 		id := mapString(m, "id")
@@ -487,7 +659,21 @@ func (c *HatchetClient) ListRuns(ctx context.Context, limit int) ([]ports.Workfl
 			Error:        mapString(m, "errorMessage"),
 		})
 	}
-	return out, nil
+	return out
+}
+
+func hatchetRunMatchesTenant(m map[string]any, tenantID string) bool {
+	if am, ok := m["additionalMetadata"].(map[string]any); ok {
+		if v, ok := am["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+	}
+	if inp, ok := m["input"].(map[string]any); ok {
+		if v, ok := inp["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *HatchetClient) tenantStablePath(suffix string) string {
@@ -509,6 +695,10 @@ func (c *HatchetClient) workflowRunPath(runID string) string {
 }
 
 func (c *HatchetClient) doJSONRaw(ctx context.Context, method, endpoint string, payload any) ([]byte, error) {
+	return c.doJSONRawWithHeaders(ctx, method, endpoint, payload, nil)
+}
+
+func (c *HatchetClient) doJSONRawWithHeaders(ctx context.Context, method, endpoint string, payload any, extraHeaders map[string]string) ([]byte, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -525,6 +715,11 @@ func (c *HatchetClient) doJSONRaw(ctx context.Context, method, endpoint string, 
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 
 	resp, err := c.client.Do(req) // #nosec G704 -- operator-configured Hatchet base URL with validated tenant and run ID
@@ -562,7 +757,11 @@ func (c *HatchetClient) doJSONRaw(ctx context.Context, method, endpoint string, 
 }
 
 func (c *HatchetClient) doJSONMap(ctx context.Context, method, endpoint string, payload any) (map[string]any, error) {
-	rawResp, err := c.doJSONRaw(ctx, method, endpoint, payload)
+	return c.doJSONMapWithHeaders(ctx, method, endpoint, payload, nil)
+}
+
+func (c *HatchetClient) doJSONMapWithHeaders(ctx context.Context, method, endpoint string, payload any, extraHeaders map[string]string) (map[string]any, error) {
+	rawResp, err := c.doJSONRawWithHeaders(ctx, method, endpoint, payload, extraHeaders)
 	if err != nil {
 		return nil, err
 	}

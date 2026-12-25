@@ -25,6 +25,8 @@ const (
 	headerOrtusPrincipal   = "X-Ortus-Principal"
 	headerOrtusGroups      = "X-Ortus-Groups"
 	headerOrtusSessionMode = "X-Ortus-Session-Mode"
+	headerOrtusTenantID    = "X-Ortus-Tenant-ID"
+	headerTenantID         = "X-Tenant-ID"
 
 	maxGatewayResponseBytes = 1 << 20
 )
@@ -33,6 +35,7 @@ var providerSlugRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // GatewayProvidersRequest queries acp-gateway GET /v1/providers for a caller.
 type GatewayProvidersRequest struct {
+	TenantID    string
 	Principal   string
 	Groups      []string
 	SessionMode string
@@ -66,6 +69,7 @@ type GatewayCatalogResponse struct {
 // POST /v1/auth/providers/{provider}/connect. Raw credentials are sent strictly
 // to acp-gateway (OpenBao custody) and are never persisted in Postgres.
 type GatewayConnectProviderRequest struct {
+	TenantID        string            `json:"tenant_id,omitempty"`
 	Principal       string            `json:"principal"`
 	Provider        string            `json:"provider"`
 	Credential      string            `json:"credential,omitempty"`
@@ -79,6 +83,7 @@ type GatewayConnectProviderRequest struct {
 // GatewayRevokeProviderRequest is forwarded to acp-gateway
 // POST /v1/auth/providers/{provider}/revoke.
 type GatewayRevokeProviderRequest struct {
+	TenantID  string `json:"tenant_id,omitempty"`
 	Principal string `json:"principal"`
 	Provider  string `json:"provider"`
 }
@@ -154,6 +159,10 @@ func (c *HTTPACPGatewayClient) ListProviders(ctx context.Context, req GatewayPro
 	if len(req.Groups) > 0 {
 		httpReq.Header.Set(headerOrtusGroups, strings.Join(req.Groups, ","))
 	}
+	if tid := firstNonEmpty(req.TenantID, contextTenantString(ctx)); tid != "" {
+		httpReq.Header.Set(headerOrtusTenantID, tid)
+		httpReq.Header.Set(headerTenantID, tid)
+	}
 	mode := strings.TrimSpace(req.SessionMode)
 	if mode == "" {
 		mode = SessionModeInteractive
@@ -203,7 +212,7 @@ func (c *HTTPACPGatewayClient) ConnectProvider(ctx context.Context, req GatewayC
 	for _, v := range req.Env {
 		secretsToScrub = append(secretsToScrub, v)
 	}
-	return c.postAuthJSON(ctx, endpoint, req.Principal, req, secretsToScrub)
+	return c.postAuthJSON(ctx, endpoint, req.Principal, req.TenantID, req, secretsToScrub)
 }
 
 // RevokeProvider calls POST /v1/auth/providers/{provider}/revoke on acp-gateway.
@@ -217,10 +226,10 @@ func (c *HTTPACPGatewayClient) RevokeProvider(ctx context.Context, req GatewayRe
 	}
 	req.Provider = prov
 	endpoint := c.buildPath("/v1/auth/providers/" + url.PathEscape(prov) + "/revoke")
-	return c.postAuthJSON(ctx, endpoint, req.Principal, req, []string{c.token})
+	return c.postAuthJSON(ctx, endpoint, req.Principal, req.TenantID, req, []string{c.token})
 }
 
-func (c *HTTPACPGatewayClient) postAuthJSON(ctx context.Context, endpoint, principal string, payload any, secrets []string) (map[string]any, error) {
+func (c *HTTPACPGatewayClient) postAuthJSON(ctx context.Context, endpoint, principal, tenantID string, payload any, secrets []string) (map[string]any, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal acp-gateway request: %w", err)
@@ -234,6 +243,10 @@ func (c *HTTPACPGatewayClient) postAuthJSON(ctx context.Context, endpoint, princ
 	httpReq.Header.Set("Accept", "application/json")
 	if p := strings.TrimSpace(principal); p != "" {
 		httpReq.Header.Set(headerOrtusPrincipal, p)
+	}
+	if tid := firstNonEmpty(tenantID, contextTenantString(ctx)); tid != "" {
+		httpReq.Header.Set(headerOrtusTenantID, tid)
+		httpReq.Header.Set(headerTenantID, tid)
 	}
 
 	resp, err := c.client.Do(httpReq) // #nosec G704 -- operator-configured acp-gateway URL with validated provider slug
@@ -384,9 +397,6 @@ func NewProviderAuthRouter(auth *Authenticator, deps ProviderAuthRouteDeps) *Pro
 		log = slog.New(slog.DiscardHandler)
 	}
 	defModel := strings.TrimSpace(deps.DefaultModel)
-	if defModel == "" {
-		defModel = defaultInteractiveModel
-	}
 	multiTenant := deps.MultiTenant || (auth != nil && auth.MultiTenant())
 	defTenant := deps.DefaultTenantID.Normalized()
 	if multiTenant {
@@ -486,7 +496,9 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 	var entries []GatewayProviderEntry
 
 	if rt.gateway != nil {
+		resolvedTid, _ := tenantIDFromPrincipal(p, rt.defaultTenantID)
 		cat, err := rt.gateway.ListProviders(ctx, GatewayProvidersRequest{
+			TenantID:    string(resolvedTid),
 			Principal:   p.CanonicalID(),
 			Groups:      p.Groups,
 			SessionMode: SessionModeInteractive,
@@ -528,7 +540,7 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 				})
 			}
 		}
-	} else {
+	} else if rt.defaultModel != "" {
 		defProv := "default"
 		if prov, _, ok := strings.Cut(rt.defaultModel, "/"); ok && prov != "" {
 			defProv = prov
@@ -646,7 +658,8 @@ func (rt *ProviderAuthRouter) handleConnectProvider(w http.ResponseWriter, r *ht
 
 	gwMeta := map[string]any{}
 	if rt.gateway != nil {
-		res, err := rt.gateway.ConnectProvider(r.Context(), GatewayConnectProviderRequest{
+		res, err := rt.gateway.ConnectProvider(ContextWithTenantID(r.Context(), tenantID), GatewayConnectProviderRequest{
+			TenantID:        string(tenantID),
 			Principal:       p.CanonicalID(),
 			Provider:        prov,
 			Credential:      body.Credential,
@@ -720,7 +733,8 @@ func (rt *ProviderAuthRouter) handleRevokeProvider(w http.ResponseWriter, r *htt
 
 	gwMeta := map[string]any{}
 	if rt.gateway != nil {
-		res, err := rt.gateway.RevokeProvider(r.Context(), GatewayRevokeProviderRequest{
+		res, err := rt.gateway.RevokeProvider(ContextWithTenantID(r.Context(), tenantID), GatewayRevokeProviderRequest{
+			TenantID:  string(tenantID),
 			Principal: p.CanonicalID(),
 			Provider:  prov,
 		})
@@ -766,6 +780,13 @@ func (rt *ProviderAuthRouter) handleRevokeProvider(w http.ResponseWriter, r *htt
 
 func isValidProviderSlug(prov string) bool {
 	return prov != "" && !strings.Contains(prov, "..") && providerSlugRe.MatchString(prov)
+}
+
+func contextTenantString(ctx context.Context) string {
+	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		return string(tid)
+	}
+	return ""
 }
 
 func filterAllowedModels(provID string, models []string, allowed map[string]struct{}) []string {

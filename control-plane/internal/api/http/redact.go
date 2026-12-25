@@ -316,6 +316,7 @@ type SpanEmitter interface {
 type OTLPHTTPExporterConfig struct {
 	Endpoint    string
 	ServiceName string
+	DeployEnv   string
 	Headers     map[string]string
 	HTTPClient  *http.Client
 	Redactor    *SecretRedactor
@@ -327,6 +328,7 @@ type OTLPHTTPExporterConfig struct {
 type OTLPHTTPExporter struct {
 	endpoint    string
 	serviceName string
+	deployEnv   string
 	headers     map[string]string
 	client      *http.Client
 	redactor    *SecretRedactor
@@ -334,15 +336,19 @@ type OTLPHTTPExporter struct {
 }
 
 // NewOTLPHTTPExporter constructs an OTLPHTTPExporter, returning nil when endpoint
-// is empty so callers can treat telemetry export as optional.
+// is empty so callers can treat telemetry export as optional. Base collector
+// URLs automatically get `/v1/traces` appended (matching ports/observability.go).
 func NewOTLPHTTPExporter(cfg OTLPHTTPExporterConfig) *OTLPHTTPExporter {
-	ep := strings.TrimSpace(cfg.Endpoint)
+	ep := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
 	if ep == "" {
 		return nil
 	}
 	u, err := url.Parse(ep)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil
+	}
+	if !strings.HasSuffix(u.Path, "/v1/traces") {
+		u.Path = strings.TrimRight(u.Path, "/") + "/v1/traces"
 	}
 	svc := strings.TrimSpace(cfg.ServiceName)
 	if svc == "" {
@@ -359,8 +365,9 @@ func NewOTLPHTTPExporter(cfg OTLPHTTPExporterConfig) *OTLPHTTPExporter {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &OTLPHTTPExporter{
-		endpoint:    ep,
+		endpoint:    u.String(),
 		serviceName: svc,
+		deployEnv:   strings.TrimSpace(cfg.DeployEnv),
 		headers:     hdrs,
 		client:      hc,
 		redactor:    cfg.Redactor,
@@ -373,7 +380,13 @@ func (e *OTLPHTTPExporter) EmitSpan(ctx context.Context, span SpanRecord) {
 	if e == nil || e.endpoint == "" {
 		return
 	}
-	attrs := make([]map[string]any, 0, len(span.Attributes)+2)
+	attrs := make([]map[string]any, 0, len(span.Attributes)+5)
+	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		attrs = append(attrs, otlpStringAttr("tenant.id", string(tid)))
+	}
+	if e.deployEnv != "" {
+		attrs = append(attrs, otlpStringAttr("deploy.env", e.deployEnv))
+	}
 	if span.Trace.CorrelationID != "" {
 		attrs = append(attrs, otlpStringAttr("correlation_id", e.redactor.Scrub(span.Trace.CorrelationID)))
 	}

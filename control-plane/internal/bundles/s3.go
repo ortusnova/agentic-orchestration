@@ -44,6 +44,9 @@ type S3StoreConfig struct {
 	UsePathStyle *bool
 	// MaxBytes bounds a single uploaded object (defaults to DefaultMaxObjectBytes).
 	MaxBytes int64
+	// RequireTenant fails closed with ErrInvalidKey when ContextWithTenant is
+	// missing or empty on Store operations.
+	RequireTenant bool
 	// HTTPClient optionally overrides the HTTP client.
 	HTTPClient *http.Client
 	// Now optionally overrides the clock for deterministic SigV4 tests.
@@ -53,17 +56,18 @@ type S3StoreConfig struct {
 // S3Store stores Git seed bundles and interactive checkpoints in an
 // S3/MinIO-compatible object store with SHA-256 integrity metadata.
 type S3Store struct {
-	endpoint     *url.URL
-	bucket       string
-	region       string
-	prefix       string
-	accessKey    string
-	secretKey    string
-	sessionToken string
-	usePathStyle bool
-	maxBytes     int64
-	client       *http.Client
-	nowFn        func() time.Time
+	endpoint      *url.URL
+	bucket        string
+	region        string
+	prefix        string
+	accessKey     string
+	secretKey     string
+	sessionToken  string
+	usePathStyle  bool
+	maxBytes      int64
+	requireTenant bool
+	client        *http.Client
+	nowFn         func() time.Time
 }
 
 // NewS3Store validates cfg and constructs a ready S3Store.
@@ -108,21 +112,22 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 		nowFn = time.Now
 	}
 	return &S3Store{
-		endpoint:     u,
-		bucket:       bucket,
-		region:       region,
-		prefix:       prefix,
-		accessKey:    ak,
-		secretKey:    sk,
-		sessionToken: strings.TrimSpace(cfg.SessionToken),
-		usePathStyle: usePathStyle,
-		maxBytes:     maxBytes,
-		client:       client,
-		nowFn:        nowFn,
+		endpoint:      u,
+		bucket:        bucket,
+		region:        region,
+		prefix:        prefix,
+		accessKey:     ak,
+		secretKey:     sk,
+		sessionToken:  strings.TrimSpace(cfg.SessionToken),
+		usePathStyle:  usePathStyle,
+		maxBytes:      maxBytes,
+		requireTenant: cfg.RequireTenant,
+		client:        client,
+		nowFn:         nowFn,
 	}, nil
 }
 
-func (s *S3Store) objectURL(ns Namespace, rawKey string) (cleanKey, fullURL string, err error) {
+func (s *S3Store) objectURL(ctx context.Context, ns Namespace, rawKey string) (cleanKey, fullURL string, err error) {
 	if err := ValidateNamespace(ns); err != nil {
 		return "", "", err
 	}
@@ -131,6 +136,13 @@ func (s *S3Store) objectURL(ns Namespace, rawKey string) (cleanKey, fullURL stri
 		return "", "", err
 	}
 	objPath := string(ns) + "/" + key
+	if rawTenant, hasTenant := TenantFromContext(ctx); hasTenant || s.requireTenant {
+		cleanTenant, terr := SanitizeTenantID(rawTenant)
+		if terr != nil {
+			return "", "", terr
+		}
+		objPath = "tenants/" + cleanTenant + "/" + objPath
+	}
 	if s.prefix != "" {
 		objPath = s.prefix + "/" + objPath
 	}
@@ -152,7 +164,7 @@ func (s *S3Store) Put(ctx context.Context, ns Namespace, key string, r io.Reader
 	if r == nil {
 		return ObjectMeta{}, errors.New("bundles: reader is nil")
 	}
-	cleanKey, targetURL, err := s.objectURL(ns, key)
+	cleanKey, targetURL, err := s.objectURL(ctx, ns, key)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -211,7 +223,7 @@ func (s *S3Store) Put(ctx context.Context, ns Namespace, key string, r io.Reader
 // Get fetches an object from S3 and wraps its body in a SHA-256 verifier when
 // X-Amz-Meta-Sha256 metadata is present.
 func (s *S3Store) Get(ctx context.Context, ns Namespace, key string) (io.ReadCloser, ObjectMeta, error) {
-	cleanKey, targetURL, err := s.objectURL(ns, key)
+	cleanKey, targetURL, err := s.objectURL(ctx, ns, key)
 	if err != nil {
 		return nil, ObjectMeta{}, err
 	}
@@ -239,7 +251,7 @@ func (s *S3Store) Get(ctx context.Context, ns Namespace, key string) (io.ReadClo
 
 // Head queries object metadata from S3 without downloading its body.
 func (s *S3Store) Head(ctx context.Context, ns Namespace, key string) (ObjectMeta, error) {
-	cleanKey, targetURL, err := s.objectURL(ns, key)
+	cleanKey, targetURL, err := s.objectURL(ctx, ns, key)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -265,7 +277,7 @@ func (s *S3Store) Head(ctx context.Context, ns Namespace, key string) (ObjectMet
 
 // Delete removes an object from S3.
 func (s *S3Store) Delete(ctx context.Context, ns Namespace, key string) error {
-	_, targetURL, err := s.objectURL(ns, key)
+	_, targetURL, err := s.objectURL(ctx, ns, key)
 	if err != nil {
 		return err
 	}

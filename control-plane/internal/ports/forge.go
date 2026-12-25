@@ -93,6 +93,28 @@ func (e *WebhookAuthError) Error() string {
 	return e.Code + ": " + e.Message
 }
 
+// OpenPullRequest carries normalized metadata for an open pull request
+// fetched via OpenPRClient.
+type OpenPullRequest struct {
+	Number     int    `json:"number"`
+	Title      string `json:"title"`
+	HTMLURL    string `json:"html_url"`
+	Author     string `json:"author"`
+	Draft      bool   `json:"draft"`
+	HeadBranch string `json:"head_branch"`
+	HeadSHA    string `json:"head_sha"`
+	BaseBranch string `json:"base_branch"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+// OpenPRClient is an optional extension of ForgeProvider for read-only open
+// pull request and changed-file listings (used by spec-PR and read-only MCP
+// endpoints so GitHub/Forgejo REST transport stays in one canonical adapter).
+type OpenPRClient interface {
+	ListOpenPulls(ctx context.Context, owner, repo string, limit int) ([]OpenPullRequest, error)
+	PullFiles(ctx context.Context, owner, repo string, number int) ([]string, error)
+}
+
 // ForgeClient abstracts read-only closed-PR pagination and commit message
 // lookups against a Git forge (GitHub, Forgejo, or any future adapter).
 type ForgeClient interface {

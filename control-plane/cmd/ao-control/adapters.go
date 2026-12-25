@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -21,6 +21,7 @@ import (
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/dispatcher"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
@@ -34,14 +35,39 @@ import (
 // ---------------------------------------------------------------------------
 
 type inProcessEgressClient struct {
-	gate *egress.Gate
+	gate            *egress.Gate
+	multiTenant     bool
+	defaultTenantID domain.TenantID
 }
 
-func (c *inProcessEgressClient) Usage(_ context.Context, job, workstreamID string) (map[string]any, error) {
+func resolveEgressTenant(ctx context.Context, explicit string, multiTenant bool, defaultTenant domain.TenantID) (string, error) {
+	if tid := strings.TrimSpace(explicit); tid != "" {
+		return tid, nil
+	}
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		return string(p.TenantID.Normalized()), nil
+	}
+	if tid := strings.TrimSpace(workstream.TenantIDFromContext(ctx)); tid != "" {
+		return tid, nil
+	}
+	if multiTenant {
+		return "", &apihttp.UpstreamClientError{Status: http.StatusForbidden, Code: "tenant_required", Message: "verified tenant context is required"}
+	}
+	if !defaultTenant.IsEmpty() {
+		return string(defaultTenant.Normalized()), nil
+	}
+	return string(domain.DefaultTenantID), nil
+}
+
+func (c *inProcessEgressClient) Usage(ctx context.Context, job, workstreamID string) (map[string]any, error) {
 	if c == nil || c.gate == nil {
 		return nil, &apihttp.UpstreamClientError{Status: http.StatusServiceUnavailable, Code: "egress_unavailable", Message: "egress gate is not active"}
 	}
-	snap := c.gate.UsageSnapshot(job, workstreamID)
+	tenantID, err := resolveEgressTenant(ctx, "", c.multiTenant, c.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
+	snap := c.gate.UsageSnapshotForTenant(tenantID, job, workstreamID)
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return nil, err
@@ -53,11 +79,16 @@ func (c *inProcessEgressClient) Usage(_ context.Context, job, workstreamID strin
 	return out, nil
 }
 
-func (c *inProcessEgressClient) BudgetOverride(_ context.Context, req apihttp.BudgetOverrideRequest) (map[string]any, error) {
+func (c *inProcessEgressClient) BudgetOverride(ctx context.Context, req apihttp.BudgetOverrideRequest) (map[string]any, error) {
 	if c == nil || c.gate == nil {
 		return nil, &apihttp.UpstreamClientError{Status: http.StatusServiceUnavailable, Code: "egress_unavailable", Message: "egress gate is not active"}
 	}
-	usage, rec, err := c.gate.ApplyBudgetOverride(egress.BudgetOverrideRequest{
+	tenantID, err := resolveEgressTenant(ctx, req.TenantID, c.multiTenant, c.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
+	usage, rec, err := c.gate.ApplyBudgetOverrideForTenant(tenantID, egress.BudgetOverrideRequest{
+		TenantID:     tenantID,
 		Job:          req.Job,
 		WorkstreamID: req.WorkstreamID,
 		AddUSD:       req.AddUSD,
@@ -70,6 +101,7 @@ func (c *inProcessEgressClient) BudgetOverride(_ context.Context, req apihttp.Bu
 		return nil, &apihttp.UpstreamClientError{Status: http.StatusBadRequest, Code: "invalid_override", Message: err.Error()}
 	}
 	raw, err := json.Marshal(map[string]any{
+		"subject":  usage,
 		"usage":    usage,
 		"override": rec,
 	})
@@ -84,65 +116,156 @@ func (c *inProcessEgressClient) BudgetOverride(_ context.Context, req apihttp.Bu
 }
 
 type inProcessBudgetProvider struct {
-	gate *egress.Gate
+	gate            *egress.Gate
+	store           *store.Store
+	multiTenant     bool
+	defaultTenantID domain.TenantID
 }
 
-func (p *inProcessBudgetProvider) WorkstreamBudget(_ context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
-	if p == nil || p.gate == nil {
-		return workstream.BudgetSnapshot{WorkstreamID: workstreamID}, nil
+func (p *inProcessBudgetProvider) WorkstreamBudget(ctx context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
+	tenantID, err := resolveEgressTenant(ctx, "", p.multiTenant, p.defaultTenantID)
+	if err != nil {
+		return workstream.BudgetSnapshot{}, err
 	}
-	return budgetSnapshotFromEgress(p.gate.UsageSnapshot(job, workstreamID), workstreamID, job), nil
+	out := workstream.BudgetSnapshot{WorkstreamID: workstreamID}
+	if p != nil && p.gate != nil {
+		out = budgetSnapshotFromEgress(p.gate.UsageSnapshotForTenant(tenantID, job, workstreamID), workstreamID, job)
+	}
+	if p != nil && p.store != nil {
+		if qErr := applyQuotaWindowsToBudget(ctx, p.store, domain.TenantID(tenantID), workstreamID, job, &out); qErr != nil {
+			return workstream.BudgetSnapshot{}, qErr
+		}
+	}
+	return out, nil
 }
 
 // httpBudgetProvider queries `--role=egress` GET /v1/usage over HTTP when
-// running in split `--role=control` mode.
+// running in split `--role=control` mode, and checks DB QuotaWindow caps.
 type httpBudgetProvider struct {
-	baseURL string
-	token   string
-	client  *http.Client
+	baseURL         string
+	token           string
+	store           *store.Store
+	multiTenant     bool
+	defaultTenantID domain.TenantID
+	client          *http.Client
 }
 
 func (p *httpBudgetProvider) WorkstreamBudget(ctx context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
-	if p == nil || strings.TrimSpace(p.baseURL) == "" {
-		return workstream.BudgetSnapshot{WorkstreamID: workstreamID}, nil
-	}
-	u, err := url.Parse(strings.TrimRight(p.baseURL, "/") + egress.UsagePath)
+	tenantID, err := resolveEgressTenant(ctx, "", p.multiTenant, p.defaultTenantID)
 	if err != nil {
 		return workstream.BudgetSnapshot{}, err
 	}
-	q := u.Query()
-	if job != "" {
-		q.Set("job", job)
-	}
-	if workstreamID != "" {
-		q.Set("workstream_id", workstreamID)
-	}
-	u.RawQuery = q.Encode()
+	out := workstream.BudgetSnapshot{WorkstreamID: workstreamID}
+	if p != nil && strings.TrimSpace(p.baseURL) != "" {
+		u, err := url.Parse(strings.TrimRight(p.baseURL, "/") + egress.UsagePath)
+		if err != nil {
+			return workstream.BudgetSnapshot{}, err
+		}
+		q := u.Query()
+		if tenantID != "" {
+			q.Set("tenant_id", tenantID)
+		}
+		if job != "" {
+			q.Set("job", job)
+		}
+		if workstreamID != "" {
+			q.Set("workstream_id", workstreamID)
+		}
+		u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) // #nosec G704 -- operator-configured split-role egress URL
-	if err != nil {
-		return workstream.BudgetSnapshot{}, err
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) // #nosec G704 -- operator-configured split-role egress URL
+		if err != nil {
+			return workstream.BudgetSnapshot{}, err
+		}
+		if p.token != "" {
+			req.Header.Set("Authorization", "Bearer "+p.token)
+		}
+		if tenantID != "" {
+			req.Header.Set("X-Tenant-ID", tenantID)
+			req.Header.Set("X-Ortus-Tenant-ID", tenantID)
+		}
+		cl := p.client
+		if cl == nil {
+			cl = &http.Client{Timeout: 10 * time.Second}
+		}
+		resp, err := cl.Do(req) // #nosec G704 -- operator-configured split-role egress URL
+		if err != nil {
+			return workstream.BudgetSnapshot{}, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return workstream.BudgetSnapshot{}, fmt.Errorf("egress usage answered %s", resp.Status)
+		}
+		var snap egress.UsageSnapshot
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&snap); err != nil {
+			return workstream.BudgetSnapshot{}, err
+		}
+		out = budgetSnapshotFromEgress(snap, workstreamID, job)
 	}
-	if p.token != "" {
-		req.Header.Set("Authorization", "Bearer "+p.token)
+	if p != nil && p.store != nil {
+		if qErr := applyQuotaWindowsToBudget(ctx, p.store, domain.TenantID(tenantID), workstreamID, job, &out); qErr != nil {
+			return workstream.BudgetSnapshot{}, qErr
+		}
 	}
-	cl := p.client
-	if cl == nil {
-		cl = &http.Client{Timeout: 10 * time.Second}
+	return out, nil
+}
+
+// applyQuotaWindowsToBudget enforces active tenant/workstream/job QuotaWindow
+// rows from Postgres fail-closed on workstream spawns and prompt turns.
+func applyQuotaWindowsToBudget(ctx context.Context, st *store.Store, tenantID domain.TenantID, workstreamID, job string, snap *workstream.BudgetSnapshot) error {
+	if st == nil || tenantID.IsEmpty() || snap == nil {
+		return nil
 	}
-	resp, err := cl.Do(req) // #nosec G704 -- operator-configured split-role egress URL
-	if err != nil {
-		return workstream.BudgetSnapshot{}, err
+	now := time.Now().UTC()
+	var windows []domain.QuotaWindow
+	if err := st.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		windows, listErr = repos.Metering.ListQuotaWindows(ctx, store.QuotaWindowFilter{})
+		return listErr
+	}); err != nil {
+		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return workstream.BudgetSnapshot{}, fmt.Errorf("egress usage answered %s", resp.Status)
+	for _, qw := range windows {
+		if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
+			continue
+		}
+		matches := false
+		switch strings.ToLower(strings.TrimSpace(qw.Scope)) {
+		case "tenant":
+			matches = qw.ScopeID == "" || qw.ScopeID == string(tenantID)
+		case "workstream":
+			matches = workstreamID != "" && qw.ScopeID == workstreamID
+		case "job":
+			matches = job != "" && qw.ScopeID == job
+		}
+		if !matches {
+			continue
+		}
+		if qw.IsExceeded() {
+			snap.Blocked = true
+			snap.StopReason = "quota_window_exceeded"
+		}
+		if qw.LimitUSD > 0 && (snap.LimitUSD == 0 || qw.LimitUSD-qw.SpentUSD < snap.LimitUSD-snap.SpentUSD) {
+			snap.LimitUSD = qw.LimitUSD
+			if qw.SpentUSD > snap.SpentUSD {
+				snap.SpentUSD = qw.SpentUSD
+			}
+		}
+		if qw.LimitTokens > 0 && (snap.LimitTokens == 0 || qw.LimitTokens-qw.SpentTokens < snap.LimitTokens-snap.TotalTokens) {
+			snap.LimitTokens = qw.LimitTokens
+			if qw.SpentTokens > snap.TotalTokens {
+				snap.TotalTokens = qw.SpentTokens
+			}
+		}
 	}
-	var snap egress.UsageSnapshot
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&snap); err != nil {
-		return workstream.BudgetSnapshot{}, err
+	if snap.LimitUSD > 0 {
+		rem := snap.LimitUSD - snap.SpentUSD
+		if rem < 0 {
+			rem = 0
+		}
+		snap.RemainingUSD = rem
 	}
-	return budgetSnapshotFromEgress(snap, workstreamID, job), nil
+	return nil
 }
 
 func budgetSnapshotFromEgress(snap egress.UsageSnapshot, workstreamID, job string) workstream.BudgetSnapshot {
@@ -263,7 +386,13 @@ func (c *inProcessACPClient) doJSON(ctx context.Context, method, path string, he
 }
 
 func (c *inProcessACPClient) Status(ctx context.Context) (map[string]any, error) {
-	code, raw, err := c.doJSON(ctx, http.MethodGet, acpgateway.PathACPStatus, nil, nil)
+	hdrs := map[string]string{}
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		tid := string(p.TenantID.Normalized())
+		hdrs["X-Ortus-Tenant-ID"] = tid
+		hdrs["X-Tenant-ID"] = tid
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, acpgateway.PathACPStatus, hdrs, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +412,16 @@ func (c *inProcessACPClient) ListProviders(ctx context.Context, req apihttp.Gate
 		"X-Ortus-Groups":       strings.Join(req.Groups, ","),
 		"X-Ortus-Session-Mode": req.SessionMode,
 	}
+	tid := strings.TrimSpace(req.TenantID)
+	if tid == "" {
+		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+			tid = string(p.TenantID.Normalized())
+		}
+	}
+	if tid != "" {
+		hdrs["X-Ortus-Tenant-ID"] = tid
+		hdrs["X-Tenant-ID"] = tid
+	}
 	code, raw, err := c.doJSON(ctx, http.MethodGet, acpgateway.PathProviders, hdrs, nil)
 	if err != nil {
 		return apihttp.GatewayCatalogResponse{}, err
@@ -298,8 +437,21 @@ func (c *inProcessACPClient) ListProviders(ctx context.Context, req apihttp.Gate
 }
 
 func (c *inProcessACPClient) ConnectProvider(ctx context.Context, req apihttp.GatewayConnectProviderRequest) (map[string]any, error) {
+	hdrs := map[string]string{
+		"X-Ortus-Principal": req.Principal,
+	}
+	tid := strings.TrimSpace(req.TenantID)
+	if tid == "" {
+		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+			tid = string(p.TenantID.Normalized())
+		}
+	}
+	if tid != "" {
+		hdrs["X-Ortus-Tenant-ID"] = tid
+		hdrs["X-Tenant-ID"] = tid
+	}
 	path := acpgateway.PathAuthProvidersPrefix + url.PathEscape(req.Provider) + "/connect"
-	code, raw, err := c.doJSON(ctx, http.MethodPost, path, nil, req)
+	code, raw, err := c.doJSON(ctx, http.MethodPost, path, hdrs, req)
 	if err != nil {
 		return nil, err
 	}
@@ -312,8 +464,21 @@ func (c *inProcessACPClient) ConnectProvider(ctx context.Context, req apihttp.Ga
 }
 
 func (c *inProcessACPClient) RevokeProvider(ctx context.Context, req apihttp.GatewayRevokeProviderRequest) (map[string]any, error) {
+	hdrs := map[string]string{
+		"X-Ortus-Principal": req.Principal,
+	}
+	tid := strings.TrimSpace(req.TenantID)
+	if tid == "" {
+		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+			tid = string(p.TenantID.Normalized())
+		}
+	}
+	if tid != "" {
+		hdrs["X-Ortus-Tenant-ID"] = tid
+		hdrs["X-Tenant-ID"] = tid
+	}
 	path := acpgateway.PathAuthProvidersPrefix + url.PathEscape(req.Provider) + "/revoke"
-	code, raw, err := c.doJSON(ctx, http.MethodPost, path, nil, req)
+	code, raw, err := c.doJSON(ctx, http.MethodPost, path, hdrs, req)
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +501,7 @@ func inProcessIntrospectFn(svc *tokens.Service) func(ctx context.Context, token 
 			return nil, err
 		}
 		out := &egress.Grant{
+			TenantID:           g.TenantID,
 			Job:                g.Job,
 			Attempt:            g.Attempt,
 			Flow:               g.Flow,
@@ -866,44 +1032,54 @@ func (a *storeStoryLedgerAdapter) ListDispatchable(ctx context.Context) ([]dispa
 	return out, nil
 }
 
-func (a *storeStoryLedgerAdapter) GetStory(ctx context.Context, storyID string) (dispatcher.StoryRecord, bool, error) {
-	readInTenant := func(tid domain.TenantID) (dispatcher.StoryRecord, bool, error) {
-		var (
-			st     domain.Story
-			audits []domain.ApprovalRecord
-			found  bool
-		)
-		err := a.store.Read(ctx, tid, func(repos store.Repos) error {
-			got, getErr := repos.Work.GetStory(ctx, storyID)
-			if getErr != nil {
-				var de *domain.Error
-				if errors.As(getErr, &de) && de.Code == domain.ErrCodeNotFound {
-					return nil
-				}
-				return getErr
-			}
-			st = got
-			found = true
-			if st.Status == domain.StoryStatusApproved && !st.NeedsReapproval {
-				audits, _ = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
-					StoryID: st.ID,
-					Limit:   1,
-				})
-			}
-			return nil
-		})
-		if err != nil || !found {
-			return dispatcher.StoryRecord{}, false, err
+func (a *storeStoryLedgerAdapter) GetStoryForTenant(ctx context.Context, tenantID, storyID string) (dispatcher.StoryRecord, bool, error) {
+	tid := domain.TenantID(tenantID).Normalized()
+	if tid.IsEmpty() {
+		if a.multiTenant {
+			return dispatcher.StoryRecord{}, false, nil
 		}
-		a.rememberStoryTenant(st.ID, tid)
-		return domainStoryToDispatcherRecord(tid, st, audits), true, nil
+		tid = a.effectiveDefaultTenant()
 	}
+	var (
+		st     domain.Story
+		audits []domain.ApprovalRecord
+		found  bool
+	)
+	err := a.store.Read(ctx, tid, func(repos store.Repos) error {
+		got, getErr := repos.Work.GetStory(ctx, storyID)
+		if getErr != nil {
+			var de *domain.Error
+			if errors.As(getErr, &de) && de.Code == domain.ErrCodeNotFound {
+				return nil
+			}
+			return getErr
+		}
+		st = got
+		found = true
+		if st.Status == domain.StoryStatusApproved && !st.NeedsReapproval {
+			audits, _ = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
+				StoryID: st.ID,
+				Limit:   1,
+			})
+		}
+		return nil
+	})
+	if err != nil || !found {
+		return dispatcher.StoryRecord{}, false, err
+	}
+	a.rememberStoryTenant(st.ID, tid)
+	return domainStoryToDispatcherRecord(tid, st, audits), true, nil
+}
 
+func (a *storeStoryLedgerAdapter) GetStory(ctx context.Context, storyID string) (dispatcher.StoryRecord, bool, error) {
+	if tid := strings.TrimSpace(dispatcher.TenantIDFromContext(ctx)); tid != "" {
+		return a.GetStoryForTenant(ctx, tid, storyID)
+	}
 	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
-		return readInTenant(p.TenantID.Normalized())
+		return a.GetStoryForTenant(ctx, string(p.TenantID.Normalized()), storyID)
 	}
 	if tid, ok := a.lookupStoryTenant(storyID); ok && !tid.IsEmpty() {
-		rec, found, err := readInTenant(tid)
+		rec, found, err := a.GetStoryForTenant(ctx, string(tid), storyID)
 		if err != nil || found {
 			return rec, found, err
 		}
@@ -913,7 +1089,7 @@ func (a *storeStoryLedgerAdapter) GetStory(ctx context.Context, storyID string) 
 		return dispatcher.StoryRecord{}, false, err
 	}
 	for _, tid := range tenants {
-		rec, found, err := readInTenant(tid)
+		rec, found, err := a.GetStoryForTenant(ctx, string(tid), storyID)
 		if err != nil || found {
 			return rec, found, err
 		}
@@ -922,9 +1098,15 @@ func (a *storeStoryLedgerAdapter) GetStory(ctx context.Context, storyID string) 
 }
 
 func (a *storeStoryLedgerAdapter) MarkDispatched(ctx context.Context, storyID, _ string, _ int) error {
-	tid, err := a.resolveStoryTenant(ctx, storyID)
-	if err != nil {
-		return err
+	var tid domain.TenantID
+	if ctxTid := strings.TrimSpace(dispatcher.TenantIDFromContext(ctx)); ctxTid != "" {
+		tid = domain.TenantID(ctxTid).Normalized()
+	} else {
+		var err error
+		tid, err = a.resolveStoryTenant(ctx, storyID)
+		if err != nil {
+			return err
+		}
 	}
 	return a.store.WithTx(ctx, tid, func(repos store.Repos) error {
 		_, updErr := repos.Work.UpdateStoryStatus(ctx, storyID, domain.StoryStatusRunning)
@@ -933,9 +1115,15 @@ func (a *storeStoryLedgerAdapter) MarkDispatched(ctx context.Context, storyID, _
 }
 
 func (a *storeStoryLedgerAdapter) RecordDispatchFailure(ctx context.Context, storyID, reason string) error {
-	tid, err := a.resolveStoryTenant(ctx, storyID)
-	if err != nil {
-		return err
+	var tid domain.TenantID
+	if ctxTid := strings.TrimSpace(dispatcher.TenantIDFromContext(ctx)); ctxTid != "" {
+		tid = domain.TenantID(ctxTid).Normalized()
+	} else {
+		var err error
+		tid, err = a.resolveStoryTenant(ctx, storyID)
+		if err != nil {
+			return err
+		}
 	}
 	return a.store.WithTx(ctx, tid, func(repos store.Repos) error {
 		_, _, createErr := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
@@ -957,6 +1145,7 @@ func domainStoryToDispatcherRecord(tenantID domain.TenantID, s domain.Story, aud
 		wcID = strings.TrimSpace(rawWC)
 	}
 	rec := dispatcher.StoryRecord{
+		TenantID:           string(tenantID),
 		StoryID:            s.ID,
 		Title:              s.Title,
 		Repository:         s.Repository,
@@ -1027,472 +1216,459 @@ func (m *tenantAwareTokenMinter) Revoke(ctx context.Context, req tokens.RevokeRe
 }
 
 // ---------------------------------------------------------------------------
-// Hatchet v1 REST TaskDispatcher adapter (wires RemoteTaskService & /mcp/remote)
+// Canonical Hatchet v1 REST adapters (backed by internal/orchestrator via apihttp)
 // ---------------------------------------------------------------------------
-
-type httpHatchetTaskDispatcher struct {
-	baseURL string
-	tenant  string
-	token   string
-	client  *http.Client
-}
 
 func newHTTPHatchetTaskDispatcher(baseURL, tenant, token string) apihttp.TaskDispatcher {
-	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if u == "" || strings.TrimSpace(tenant) == "" {
+	d, err := apihttp.NewHatchetTaskDispatcher(apihttp.HatchetClientConfig{
+		BaseURL: baseURL,
+		Tenant:  tenant,
+		Token:   token,
+	})
+	if err != nil {
 		return nil
 	}
-	return &httpHatchetTaskDispatcher{
-		baseURL: u,
-		tenant:  strings.TrimSpace(tenant),
-		token:   strings.TrimSpace(token),
-		client:  &http.Client{Timeout: 15 * time.Second},
-	}
+	return d
 }
 
-func (d *httpHatchetTaskDispatcher) doHatchetJSON(ctx context.Context, method, path string, body any, trace apihttp.TraceContext) (int, []byte, error) {
-	var rdr io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return 0, nil, err
-		}
-		rdr = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, d.baseURL+path, rdr) // #nosec G704 -- operator-configured Hatchet control-plane URL
+func newHTTPHatchetReader(baseURL, tenant, token string) apihttp.HatchetReader {
+	r, err := apihttp.NewHatchetReader(apihttp.HatchetClientConfig{
+		BaseURL: baseURL,
+		Tenant:  tenant,
+		Token:   token,
+	})
 	if err != nil {
-		return 0, nil, err
+		return nil
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if d.token != "" {
-		req.Header.Set("Authorization", "Bearer "+d.token)
-	}
-	if tp := trace.Traceparent(); tp != "" {
-		req.Header.Set("traceparent", tp)
-	}
-	if trace.RequestID != "" {
-		req.Header.Set("X-Request-ID", trace.RequestID)
-	}
-	resp, err := d.client.Do(req) // #nosec G704 -- operator-configured Hatchet control-plane URL
+	return r
+}
+
+// canonicalCIRehearsalHatchetAdapter implements cirehearsal's Hatchet interfaces
+// by delegating transport to apihttp.OrchestratorBridge (orchestrator.HatchetClient).
+type canonicalCIRehearsalHatchetAdapter struct {
+	bridge       *apihttp.OrchestratorBridge
+	runURLBase   string
+	pollInterval time.Duration
+}
+
+func newCanonicalCIRehearsalHatchetAdapter(cfg Config) (*canonicalCIRehearsalHatchetAdapter, error) {
+	bridge, err := apihttp.NewOrchestratorBridge(apihttp.HatchetClientConfig{
+		BaseURL:   cfg.HatchetURL,
+		Tenant:    cfg.HatchetTenant,
+		Token:     cfg.HatchetToken,
+		TokenFile: cfg.HatchetTokenFile,
+	})
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, raw, nil
+	return &canonicalCIRehearsalHatchetAdapter{
+		bridge:       bridge,
+		runURLBase:   strings.TrimRight(strings.TrimSpace(cfg.CIRehearsalRunURLBase), "/"),
+		pollInterval: 5 * time.Second,
+	}, nil
 }
 
-func resolveTaskWorkflowName(req apihttp.TaskDispatchRequest) string {
-	wf := strings.TrimSpace(req.WorkflowName)
-	useSmolvm := req.Nested || req.RequiresKVM || strings.EqualFold(strings.TrimSpace(req.Routing.Backend), "smolvm")
-	backendSuffix := "gvisor"
-	if useSmolvm {
-		backendSuffix = "smolvm"
+func (a *canonicalCIRehearsalHatchetAdapter) DispatchCIRehearsal(ctx context.Context, req cirehearsal.DispatchRequest) (cirehearsal.DispatchReceipt, error) {
+	if len(req.DesiredWorkerLabels) == 0 {
+		return cirehearsal.DispatchReceipt{}, fmt.Errorf("%w: desired_worker_labels is required", cirehearsal.ErrInvalidRequest)
 	}
-	switch strings.ToLower(wf) {
-	case "", "deliverable:execute", "engineering", "research", "planning", "ops":
-		return "engineering-" + backendSuffix
-	default:
-		return wf
+	baselineReq := firstNonEmpty(req.Baseline, cirehearsal.DefaultBaselineName)
+	if req.BaselineCompatHash != "" {
+		baselineReq = baselineReq + "=" + req.BaselineCompatHash
 	}
-}
-
-func buildRemoteTaskHatchetInput(req apihttp.TaskDispatchRequest) map[string]any {
-	input := map[string]any{}
-	maps.Copy(input, req.Input)
-	backend := strings.TrimSpace(req.Routing.Backend)
-	if backend == "" {
-		if req.Nested || req.RequiresKVM {
-			backend = "smolvm"
-		} else {
-			backend = "gvisor"
-		}
-	}
-	input["task_id"] = req.TaskID
-	input["story_id"] = req.TaskID
-	input["workstream_id"] = req.WorkstreamID
-	input["work_class_id"] = req.WorkClassID
-	input["deploy_env"] = req.DeployEnv
-	input["nested"] = req.Nested
-	input["requires_kvm"] = req.RequiresKVM
-	input["backend"] = backend
-	if len(req.DesiredWorkerLabels) > 0 {
-		input["desired_worker_labels"] = req.DesiredWorkerLabels
-	}
-	if _, hasNestedSpec := input["input"]; !hasNestedSpec {
-		baseBranch := strings.TrimSpace(req.Branch)
-		if baseBranch == "" {
-			baseBranch = "main"
-		}
-		desc := firstNonEmpty(req.Prompt, req.Description, req.Title)
-		input["input"] = map[string]any{
-			"story_id":            req.TaskID,
-			"repository":          req.Repository,
-			"base_branch":         baseBranch,
-			"branch":              "ao/" + req.TaskID,
-			"title":               req.Title,
-			"description":         desc,
-			"acceptance_criteria": desc,
-			"prompt":              req.Prompt,
-			"project":             req.Project,
-			"plan_key":            req.PlanKey,
-			"target_paths":        req.TargetPaths,
-			"workclass":           req.WorkClassID,
-			"work_class_id":       req.WorkClassID,
-		}
-	}
-	return input
-}
-
-func (d *httpHatchetTaskDispatcher) DispatchTask(ctx context.Context, req apihttp.TaskDispatchRequest) (apihttp.TaskDispatchReceipt, error) {
-	workflowName := resolveTaskWorkflowName(req)
-	payload := map[string]any{
-		"workflowName": workflowName,
-		"input":        buildRemoteTaskHatchetInput(req),
-		"additionalMetadata": map[string]any{
-			"task_id":       req.TaskID,
-			"workstream_id": req.WorkstreamID,
-			"workclass":     req.WorkClassID,
-			"deploy_env":    req.DeployEnv,
+	pack := firstNonEmpty(req.Pack, cirehearsal.DefaultPackName)
+	input := map[string]any{
+		"deploy_env":            req.DeployEnv,
+		"workstream_id":         req.WorkstreamID,
+		"repository":            req.Repository,
+		"pr_number":             req.PRNumber,
+		"head_sha":              req.HeadSHA,
+		"base_ref":              req.BaseRef,
+		"head_ref":              req.HeadRef,
+		"check_run_id":          req.CheckRunID,
+		"changed_files":         req.ChangedFiles,
+		"target_env":            "vm",
+		"pack":                  pack,
+		"baseline":              req.Baseline,
+		"baseline_compat_hash":  req.BaselineCompatHash,
+		"target_os_layer_hash":  req.TargetOSLayerHash,
+		"requested_by":          req.RequestedBy,
+		"desired_worker_labels": req.DesiredWorkerLabels,
+		"requires": map[string]any{
+			"deploy_env":         req.DeployEnv,
+			"workstream_id":      req.WorkstreamID,
+			"nested":             true,
+			"backend":            cirehearsal.DefaultBackendName,
+			"required_packs":     []string{pack},
+			"required_baselines": []string{baselineReq},
 		},
 	}
-	if len(req.DesiredWorkerLabels) > 0 {
-		payload["desiredWorkerLabels"] = req.DesiredWorkerLabels
+	meta := map[string]string{
+		"deploy_env":   req.DeployEnv,
+		"repository":   req.Repository,
+		"head_sha":     req.HeadSHA,
+		"check_run_id": strconv.FormatInt(req.CheckRunID, 10),
+		"pr_number":    strconv.Itoa(req.PRNumber),
 	}
-	path := fmt.Sprintf("/api/v1/stable/tenants/%s/workflow-runs/trigger", url.PathEscape(d.tenant))
-	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, payload, req.Trace)
+	runID, raw, err := a.bridge.TriggerWorkflow(ctx, "", cirehearsal.WorkflowName, input, meta)
 	if err != nil {
-		return apihttp.TaskDispatchReceipt{}, err
+		return cirehearsal.DispatchReceipt{}, err
 	}
-	if (code == http.StatusNotFound || code >= http.StatusInternalServerError) && workflowName == "engineering-smolvm" {
-		payload["workflowName"] = "engineering"
-		code, raw, err = d.doHatchetJSON(ctx, http.MethodPost, path, payload, req.Trace)
-		if err != nil {
-			return apihttp.TaskDispatchReceipt{}, err
-		}
-	}
-	if code < 200 || code >= 300 {
-		return apihttp.TaskDispatchReceipt{}, fmt.Errorf("hatchet trigger returned %d: %s", code, strings.TrimSpace(string(raw)))
-	}
-	var parsed struct {
-		Run struct {
-			Metadata struct {
-				ID string `json:"id"`
-			} `json:"metadata"`
-			Status   string `json:"status"`
-			WorkerID string `json:"workerId"`
-		} `json:"run"`
-		WorkflowRunID string `json:"workflowRunId"`
-		Metadata      struct {
-			ID string `json:"id"`
-		} `json:"metadata"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	runID := firstNonEmpty(parsed.Run.Metadata.ID, parsed.WorkflowRunID, parsed.Metadata.ID)
 	if runID == "" {
-		runID = req.TaskID
+		return cirehearsal.DispatchReceipt{}, errors.New("cirehearsal: hatchet trigger response omitted workflow_run_id")
 	}
-	return apihttp.TaskDispatchReceipt{
-		WorkflowRunID:   runID,
-		HatchetStatus:   firstNonEmpty(parsed.Run.Status, "QUEUED"),
-		Status:          domain.WorkstreamStatusQueued,
-		DispatchBackend: "hatchet",
-		WorkerHost:      parsed.Run.WorkerID,
-	}, nil
+	runURL := mapString(raw, "run_url")
+	if runURL == "" && a.runURLBase != "" {
+		runURL = a.runURLBase + "/workflow-runs/" + url.PathEscape(runID)
+	}
+	return cirehearsal.DispatchReceipt{WorkflowRunID: runID, RunURL: runURL, Accepted: true}, nil
 }
 
-func (d *httpHatchetTaskDispatcher) GetTaskStatus(ctx context.Context, _, workflowRunID string, trace apihttp.TraceContext) (apihttp.TaskLiveStatus, error) {
-	if strings.TrimSpace(workflowRunID) == "" {
-		return apihttp.TaskLiveStatus{}, nil
-	}
-	path := fmt.Sprintf("/api/v1/stable/workflow-runs/%s", url.PathEscape(workflowRunID))
-	code, raw, err := d.doHatchetJSON(ctx, http.MethodGet, path, nil, trace)
-	if err != nil {
-		return apihttp.TaskLiveStatus{}, err
-	}
-	if code == http.StatusNotFound {
-		return apihttp.TaskLiveStatus{}, nil
-	}
-	if code < 200 || code >= 300 {
-		return apihttp.TaskLiveStatus{}, fmt.Errorf("hatchet status returned %d: %s", code, strings.TrimSpace(string(raw)))
-	}
-	var parsed struct {
-		Run struct {
-			Status       string `json:"status"`
-			WorkerID     string `json:"workerId"`
-			Output       any    `json:"output"`
-			ErrorMessage string `json:"errorMessage"`
-		} `json:"run"`
-		Tasks []struct {
-			Status       string `json:"status"`
-			ErrorMessage string `json:"errorMessage"`
-			WorkerID     string `json:"workerId"`
-		} `json:"tasks"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	errMsg := strings.TrimSpace(parsed.Run.ErrorMessage)
-	workerHost := strings.TrimSpace(parsed.Run.WorkerID)
-	for _, task := range parsed.Tasks {
-		if workerHost == "" && strings.TrimSpace(task.WorkerID) != "" {
-			workerHost = strings.TrimSpace(task.WorkerID)
-		}
-		if errMsg == "" && strings.TrimSpace(task.ErrorMessage) != "" {
-			errMsg = strings.TrimSpace(task.ErrorMessage)
-		}
-	}
-	return apihttp.TaskLiveStatus{
-		Status:        mapHatchetRunToWorkstreamStatus(parsed.Run.Status),
-		HatchetStatus: parsed.Run.Status,
-		WorkerHost:    workerHost,
-		Output:        parsed.Run.Output,
-		Error:         errMsg,
-	}, nil
-}
-
-func mapHatchetRunToWorkstreamStatus(hatchetStatus string) domain.WorkstreamStatus {
-	switch strings.ToUpper(strings.TrimSpace(hatchetStatus)) {
-	case "QUEUED", "PENDING":
-		return domain.WorkstreamStatusQueued
-	case "RUNNING":
-		return domain.WorkstreamStatusRunning
-	case "COMPLETED", "SUCCEEDED":
-		return domain.WorkstreamStatusCompleted
-	case "FAILED":
-		return domain.WorkstreamStatusFailed
-	case "CANCELLED", "CANCELED":
-		return domain.WorkstreamStatusCancelled
-	default:
-		return ""
-	}
-}
-
-func (d *httpHatchetTaskDispatcher) CancelTask(ctx context.Context, _, workflowRunID, _ string, trace apihttp.TraceContext) error {
-	if strings.TrimSpace(workflowRunID) == "" {
-		return nil
-	}
-	path := fmt.Sprintf("/api/v1/stable/tenants/%s/tasks/cancel", url.PathEscape(d.tenant))
-	code, raw, err := d.doHatchetJSON(ctx, http.MethodPost, path, map[string]any{"externalIds": []string{workflowRunID}}, trace)
-	if err != nil {
-		return err
-	}
-	if code == http.StatusNotFound {
-		return nil
-	}
-	if code < 200 || code >= 300 {
-		return fmt.Errorf("hatchet cancel returned %d: %s", code, strings.TrimSpace(string(raw)))
-	}
-	return nil
-}
-
-// ---------------------------------------------------------------------------
-// Production apihttp.HatchetReader over Hatchet v1 REST API
-// ---------------------------------------------------------------------------
-
-type httpHatchetReader struct {
-	baseURL string
-	tenant  string
-	token   string
-	client  *http.Client
-}
-
-func newHTTPHatchetReader(baseURL, tenant, token string) *httpHatchetReader {
-	return &httpHatchetReader{
-		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		tenant:  strings.TrimSpace(tenant),
-		token:   strings.TrimSpace(token),
-		client:  &http.Client{Timeout: 10 * time.Second},
-	}
-}
-
-func (h *httpHatchetReader) doGetJSON(ctx context.Context, fullURL string) (any, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil) // #nosec G704 -- operator-configured Hatchet API URL
+func (a *canonicalCIRehearsalHatchetAdapter) ListWorkers(ctx context.Context) ([]cirehearsal.WorkerInfo, error) {
+	rows, err := a.bridge.ListWorkersRaw(ctx)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-	if h.token != "" {
-		req.Header.Set("Authorization", "Bearer "+h.token)
-	}
-	resp, err := h.client.Do(req) // #nosec G704 -- operator-configured Hatchet API URL
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("hatchet returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	var out any
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return map[string]any{}, nil
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (h *httpHatchetReader) ListWorkers(ctx context.Context) ([]apihttp.HatchetWorker, error) {
-	if h == nil || h.baseURL == "" || h.tenant == "" {
-		return nil, nil
-	}
-	endpoint := fmt.Sprintf("%s/api/v1/tenants/%s/worker", h.baseURL, url.PathEscape(h.tenant))
-	data, err := h.doGetJSON(ctx, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	var rawRows []any
-	if m, ok := data.(map[string]any); ok {
-		if rows, ok := m["rows"].([]any); ok {
-			rawRows = rows
-		}
-	} else if rows, ok := data.([]any); ok {
-		rawRows = rows
-	}
-
-	out := make([]apihttp.HatchetWorker, 0, len(rawRows))
-	for _, item := range rawRows {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		status := strings.ToUpper(strings.TrimSpace(mapString(m, "status")))
-		if status == "INACTIVE" {
-			continue
-		}
-		id := mapString(m, "id")
+	out := make([]cirehearsal.WorkerInfo, 0, len(rows))
+	for _, row := range rows {
+		id := mapString(row, "id")
 		if id == "" {
-			if meta, ok := m["metadata"].(map[string]any); ok {
+			if meta, ok := row["metadata"].(map[string]any); ok {
 				id = mapString(meta, "id")
 			}
 		}
-		name := firstNonEmpty(mapString(m, "name"), id)
-		maxRuns := mapInt(m, "maxRuns")
-		availRuns := mapInt(m, "availableRuns")
-		active := max(0, maxRuns-availRuns)
-		if sc, ok := m["slotConfig"].(map[string]any); ok {
-			if def, ok := sc["default"].(map[string]any); ok {
-				if lim := mapInt(def, "limit"); lim > 0 {
-					maxRuns = lim
-				}
-				if av := mapInt(def, "available"); av >= 0 && maxRuns >= av {
-					active = maxRuns - av
-				}
-			}
+		w := cirehearsal.WorkerInfo{
+			ID:        id,
+			Name:      mapString(row, "name"),
+			Status:    mapString(row, "status"),
+			Labels:    make(map[string]string),
+			IntLabels: make(map[string]int64),
 		}
-		var labels []string
-		if rawLabels, ok := m["labels"].([]any); ok {
+		if rawLabels, ok := row["labels"].([]any); ok {
 			for _, rl := range rawLabels {
 				lm, ok := rl.(map[string]any)
 				if !ok {
 					continue
 				}
-				k := strings.TrimSpace(mapString(lm, "key"))
-				v := strings.TrimSpace(mapString(lm, "value"))
-				if k != "" {
-					if v != "" {
-						labels = append(labels, k+"="+v)
-					} else {
-						labels = append(labels, k)
-					}
+				k := mapString(lm, "key")
+				if k == "" {
+					continue
+				}
+				switch v := lm["value"].(type) {
+				case string:
+					w.Labels[k] = v
+				case float64:
+					w.IntLabels[k] = int64(v)
+					w.Labels[k] = strconv.FormatInt(int64(v), 10)
+				case nil:
+				default:
+					w.Labels[k] = fmt.Sprint(v)
 				}
 			}
 		}
-		var lastSeen *float64
-		if ts := parseRFC3339Epoch(mapString(m, "lastHeartbeatAt")); ts != nil {
-			lastSeen = ts
-		}
-		out = append(out, apihttp.HatchetWorker{
-			ID:       id,
-			Name:     name,
-			Status:   firstNonEmpty(status, "ACTIVE"),
-			Slots:    maxRuns,
-			Active:   active,
-			Labels:   labels,
-			LastSeen: lastSeen,
-		})
+		out = append(out, w)
 	}
 	return out, nil
 }
 
-func (h *httpHatchetReader) ListRuns(ctx context.Context, limit int) ([]apihttp.HatchetRun, error) {
-	if h == nil || h.baseURL == "" || h.tenant == "" {
-		return nil, nil
+func (a *canonicalCIRehearsalHatchetAdapter) DispatchBaselineRefresh(ctx context.Context, req cirehearsal.BaselineRefreshRequest) (cirehearsal.DispatchReceipt, error) {
+	if strings.TrimSpace(req.DeployEnv) == "" || strings.TrimSpace(req.TargetOSLayerHash) == "" {
+		return cirehearsal.DispatchReceipt{}, fmt.Errorf("%w: deploy_env and target_os_layer_hash are required for baseline refresh", cirehearsal.ErrInvalidRequest)
 	}
-	if limit <= 0 || limit > 200 {
-		limit = 50
+	baseline := firstNonEmpty(req.Baseline, cirehearsal.DefaultBaselineName)
+	input := map[string]any{
+		"deploy_env":           req.DeployEnv,
+		"worker_id":            req.WorkerID,
+		"target_os_layer_hash": req.TargetOSLayerHash,
+		"baseline":             baseline,
+		"mode":                 req.Mode,
+		"force":                req.Force,
 	}
-	u, err := url.Parse(fmt.Sprintf("%s/api/v1/stable/tenants/%s/workflow-runs", h.baseURL, url.PathEscape(h.tenant)))
+	meta := map[string]string{
+		"deploy_env":           req.DeployEnv,
+		"worker_id":            req.WorkerID,
+		"target_os_layer_hash": req.TargetOSLayerHash,
+		"baseline":             baseline,
+		"mode":                 req.Mode,
+	}
+	runID, raw, err := a.bridge.TriggerWorkflow(ctx, "", cirehearsal.RefreshWorkflowName, input, meta)
 	if err != nil {
-		return nil, err
+		return cirehearsal.DispatchReceipt{}, err
 	}
-	q := u.Query()
-	q.Set("limit", strconv.Itoa(limit))
-	q.Set("since", time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339))
-	q.Set("only_tasks", "false")
-	u.RawQuery = q.Encode()
+	runURL := mapString(raw, "run_url")
+	if runURL == "" && a.runURLBase != "" {
+		runURL = a.runURLBase + "/workflow-runs/" + url.PathEscape(runID)
+	}
+	return cirehearsal.DispatchReceipt{WorkflowRunID: runID, RunURL: runURL, Accepted: true}, nil
+}
 
-	data, err := h.doGetJSON(ctx, u.String())
-	if err != nil {
-		return nil, err
-	}
-	var rawRuns []any
-	if m, ok := data.(map[string]any); ok {
-		if rows, ok := m["rows"].([]any); ok {
-			rawRuns = rows
-		} else if rows, ok := m["runs"].([]any); ok {
-			rawRuns = rows
-		}
-	} else if rows, ok := data.([]any); ok {
-		rawRuns = rows
-	}
+func (a *canonicalCIRehearsalHatchetAdapter) WaitCIRehearsal(ctx context.Context, workflowRunID string) (cirehearsal.RehearsalOutcome, error) {
+	return a.WaitCIRehearsalWithProgress(ctx, workflowRunID, nil)
+}
 
-	out := make([]apihttp.HatchetRun, 0, len(rawRuns))
-	for _, item := range rawRuns {
-		if len(out) >= limit {
-			break
+func (a *canonicalCIRehearsalHatchetAdapter) WaitCIRehearsalWithProgress(
+	ctx context.Context,
+	workflowRunID string,
+	onProgress func(cirehearsal.RehearsalProgress),
+) (cirehearsal.RehearsalOutcome, error) {
+	started := time.Now()
+	ticker := time.NewTicker(a.pollInterval)
+	defer ticker.Stop()
+	for {
+		raw, err := a.bridge.GetRunRaw(ctx, workflowRunID)
+		if err != nil {
+			return cirehearsal.RehearsalOutcome{}, err
 		}
-		m, ok := item.(map[string]any)
-		if !ok {
+		runObj, _ := raw["run"].(map[string]any)
+		status := strings.ToUpper(firstNonEmpty(mapString(runObj, "status"), mapString(raw, "status")))
+		runURL := ""
+		if a.runURLBase != "" {
+			runURL = a.runURLBase + "/workflow-runs/" + url.PathEscape(workflowRunID)
+		}
+		var taskID, taskWorker, taskErr string
+		outMap, _ := runObj["output"].(map[string]any)
+		if tasks, ok := raw["tasks"].([]any); ok {
+			for _, rt := range tasks {
+				tm, ok := rt.(map[string]any)
+				if !ok {
+					continue
+				}
+				if taskID == "" {
+					taskID = mapString(tm, "taskExternalId")
+					if taskID == "" {
+						if m, ok := tm["metadata"].(map[string]any); ok {
+							taskID = mapString(m, "id")
+						}
+					}
+				}
+				if taskWorker == "" {
+					taskWorker = mapString(tm, "workerId")
+				}
+				if taskErr == "" {
+					taskErr = mapString(tm, "errorMessage")
+				}
+				if len(outMap) == 0 {
+					if to, ok := tm["output"].(map[string]any); ok {
+						outMap = to
+					}
+				}
+			}
+		}
+		switch status {
+		case "", "QUEUED", "RUNNING", "PENDING":
+			if onProgress != nil {
+				var logTail string
+				if taskID != "" {
+					logTail = a.bridge.GetTaskLogTail(ctx, taskID, 12*1024)
+				}
+				onProgress(cirehearsal.RehearsalProgress{
+					Status:         firstNonEmpty(status, "RUNNING"),
+					WorkerID:       taskWorker,
+					TaskExternalID: taskID,
+					Elapsed:        time.Since(started),
+					LogTail:        logTail,
+					RunURL:         runURL,
+				})
+			}
+			select {
+			case <-ctx.Done():
+				return cirehearsal.RehearsalOutcome{}, ctx.Err()
+			case <-ticker.C:
+			}
 			continue
 		}
-		id := mapString(m, "id")
-		if id == "" {
-			if meta, ok := m["metadata"].(map[string]any); ok {
-				id = mapString(meta, "id")
-			}
+		outcome := cirehearsal.RehearsalOutcome{
+			Conclusion:   cirehearsal.ConclusionFailure,
+			Summary:      mapString(outMap, "summary"),
+			DetailsText:  mapString(outMap, "details_text"),
+			RunURL:       firstNonEmpty(mapString(outMap, "run_url"), runURL),
+			WorkerID:     firstNonEmpty(mapString(outMap, "worker_id"), taskWorker),
+			BaselineHash: mapString(outMap, "baseline_hash"),
+			Error:        firstNonEmpty(mapString(outMap, "error"), mapString(runObj, "errorMessage"), taskErr),
 		}
-		wfName := firstNonEmpty(mapString(m, "workflowName"), mapString(m, "displayName"))
-		wfID := mapString(m, "workflowId")
-		status := strings.ToUpper(strings.TrimSpace(mapString(m, "status")))
-		planKey := mapString(m, "planKey")
-		if meta, ok := m["additionalMetadata"].(map[string]any); ok {
-			if planKey == "" {
-				planKey = firstNonEmpty(mapString(meta, "plan_key"), mapString(meta, "story_id"))
+		if status == "COMPLETED" {
+			conc := strings.ToLower(mapString(outMap, "conclusion"))
+			if (conc == "" || conc == cirehearsal.ConclusionSuccess) && outcome.Error == "" {
+				outcome.Conclusion = cirehearsal.ConclusionSuccess
+				if outcome.Summary == "" {
+					outcome.Summary = "warm-vm rehearsal succeeded"
+				}
+			} else if outcome.Summary == "" {
+				outcome.Summary = "warm-vm rehearsal failed"
 			}
+		} else if outcome.Summary == "" {
+			outcome.Summary = fmt.Sprintf("Hatchet ci-rehearsal ended with status %s; failing closed.", status)
 		}
-		out = append(out, apihttp.HatchetRun{
-			ID:           id,
-			WorkflowID:   wfID,
-			WorkflowName: wfName,
-			Status:       status,
-			PlanKey:      planKey,
-			WorkerID:     mapString(m, "workerId"),
-			WorkerName:   mapString(m, "workerName"),
-			StartedAt:    parseRFC3339Epoch(firstNonEmpty(mapString(m, "startedAt"), mapString(m, "createdAt"))),
-			FinishedAt:   parseRFC3339Epoch(mapString(m, "finishedAt")),
-			Error:        mapString(m, "errorMessage"),
-		})
+		return outcome, nil
 	}
-	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// HITL OnGateResolved workstream resume & WorkstreamFlow stage advancement
+// ---------------------------------------------------------------------------
+
+func newOnGateResolvedHandler(
+	st *store.Store,
+	multiTenant bool,
+	defaultTenantID domain.TenantID,
+	log *slog.Logger,
+) func(ctx context.Context, res store.GateResolution) {
+	return func(ctx context.Context, res store.GateResolution) {
+		if st == nil || res.Decision != domain.DecisionApprove {
+			return
+		}
+		var tenantID domain.TenantID
+		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+			tenantID = p.TenantID.Normalized()
+		} else if !multiTenant {
+			tenantID = defaultTenantID.Normalized()
+			if tenantID.IsEmpty() {
+				tenantID = domain.DefaultTenantID
+			}
+		}
+		if tenantID.IsEmpty() {
+			return
+		}
+		now := time.Now().UTC()
+
+		// 1. If a deferred HITLApproval was settled as approved, create/resume
+		//    the deferred child workstream and record an execution attempt.
+		if res.HITLSettled && res.GateID != "" {
+			if err := st.WithTx(ctx, tenantID, func(repos store.Repos) error {
+				hitl, err := repos.Approvals.GetHITLApproval(ctx, res.GateID)
+				if err != nil {
+					return err
+				}
+				childWSID := "ws-resumed-" + hitl.ID
+				kind := firstNonEmpty(hitl.RequestedWorkClass, "engineering")
+				meta := map[string]any{
+					"resumed_from_hitl_id": hitl.ID,
+					"workclass_id":         hitl.RequestedWorkClass,
+					"caller_workclass":     hitl.CallerWorkClass,
+					"title":                hitl.Title,
+					"target_paths":         hitl.TargetPaths,
+					"approved_by":          res.Approval.Principal,
+					"approval_audit_id":    res.ApprovalAuditID,
+					"gate_audit_id":        res.GateAuditID,
+				}
+				_, err = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+					ID:                 childWSID,
+					Kind:               kind,
+					Status:             domain.WorkstreamStatusQueued,
+					Repository:         hitl.Repository,
+					ParentWorkstreamID: hitl.ParentWorkstreamID,
+					CurrentStage:       "execute",
+					Metadata:           meta,
+				})
+				if err != nil {
+					return err
+				}
+				_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+					WorkstreamID:  childWSID,
+					AttemptNumber: 1,
+					WorkClass:     hitl.RequestedWorkClass,
+					Status:        domain.ExecutionAttemptQueued,
+					StartedAt:     now,
+					Metadata: map[string]any{
+						"resumed_from_hitl_id": hitl.ID,
+						"approved_by":          res.Approval.Principal,
+					},
+				})
+				return err
+			}); err != nil && log != nil {
+				log.Warn("failed to resume HITL-approved workstream",
+					slog.String("tenant_id", string(tenantID)),
+					slog.String("gate_id", res.GateID),
+					slog.String("error", err.Error()),
+				)
+			}
+		}
+
+		// 2. If the gate is attached to a workstream executing a WorkstreamFlow,
+		//    advance current_stage to the next step (or mark completed).
+		wsID := strings.TrimSpace(res.Item.WorkstreamID)
+		if wsID == "" {
+			return
+		}
+		if err := st.WithTx(ctx, tenantID, func(repos store.Repos) error {
+			ws, err := repos.Execution.GetWorkstream(ctx, wsID)
+			if err != nil {
+				if domain.IsCode(err, domain.ErrCodeNotFound) {
+					return nil
+				}
+				return err
+			}
+			if strings.TrimSpace(ws.FlowID) == "" {
+				return nil
+			}
+			flow, err := repos.Catalog.GetFlow(ctx, ws.FlowID)
+			if err != nil {
+				if domain.IsCode(err, domain.ErrCodeNotFound) {
+					return nil
+				}
+				return err
+			}
+			nextStage := ""
+			nextStatus := domain.WorkstreamStatusRunning
+			nextWC := flow.WorkClass
+			if len(flow.Steps) > 0 {
+				curIdx := -1
+				for i, step := range flow.Steps {
+					if step.ID == ws.CurrentStage || step.Name == ws.CurrentStage {
+						curIdx = i
+						break
+					}
+				}
+				if curIdx+1 < len(flow.Steps) {
+					step := flow.Steps[curIdx+1]
+					nextStage = step.ID
+					if step.WorkClass != "" {
+						nextWC = step.WorkClass
+					}
+				} else {
+					nextStage = ws.CurrentStage
+					nextStatus = domain.WorkstreamStatusCompleted
+				}
+			}
+			ws.CurrentStage = nextStage
+			ws.Status = nextStatus
+			if ws.Metadata == nil {
+				ws.Metadata = map[string]any{}
+			}
+			ws.Metadata["last_gate_approved_id"] = res.GateID
+			ws.Metadata["last_gate_approved_by"] = res.Approval.Principal
+			if nextStatus == domain.WorkstreamStatusCompleted {
+				ws.CompletedAt = &now
+			}
+			if _, err := repos.Execution.UpsertWorkstream(ctx, ws); err != nil {
+				return err
+			}
+			if nextStatus == domain.WorkstreamStatusRunning {
+				existing, _ := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: ws.ID})
+				_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+					WorkstreamID:  ws.ID,
+					StoryID:       ws.StoryID,
+					AttemptNumber: len(existing) + 1,
+					WorkClass:     nextWC,
+					Status:        domain.ExecutionAttemptQueued,
+					StartedAt:     now,
+					Metadata: map[string]any{
+						"flow_id":       ws.FlowID,
+						"current_stage": nextStage,
+						"gate_id":       res.GateID,
+					},
+				})
+				return err
+			}
+			return nil
+		}); err != nil && log != nil {
+			log.Warn("failed to advance workstream flow after gate approval",
+				slog.String("tenant_id", string(tenantID)),
+				slog.String("workstream_id", wsID),
+				slog.String("error", err.Error()),
+			)
+		}
+	}
 }
 
 func mapString(m map[string]any, key string) string {
@@ -1510,38 +1686,6 @@ func mapString(m map[string]any, key string) string {
 	default:
 		return ""
 	}
-}
-
-func mapInt(m map[string]any, key string) int {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return 0
-	}
-	switch t := v.(type) {
-	case float64:
-		return int(t)
-	case int:
-		return t
-	case string:
-		n, _ := strconv.Atoi(strings.TrimSpace(t))
-		return n
-	default:
-		return 0
-	}
-}
-
-func parseRFC3339Epoch(raw string) *float64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, raw); err == nil {
-			sec := float64(t.UnixNano()) / 1e9
-			return &sec
-		}
-	}
-	return nil
 }
 
 // ---------------------------------------------------------------------------

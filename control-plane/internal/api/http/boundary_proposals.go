@@ -72,12 +72,31 @@ type boundaryProposalStore interface {
 // by api_store, correlating Stage 1 boundary-proposal attention items with
 // dependent Stage 2 stories blocked on Stage 1 merge.
 type StoreBoundaryProposalService struct {
-	store boundaryProposalStore
+	store           boundaryProposalStore
+	multiTenant     bool
+	defaultTenantID domain.TenantID
 }
 
 // NewStoreBoundaryProposalService creates a StoreBoundaryProposalService over st.
 func NewStoreBoundaryProposalService(st boundaryProposalStore) *StoreBoundaryProposalService {
-	return &StoreBoundaryProposalService{store: st}
+	return &StoreBoundaryProposalService{store: st, defaultTenantID: domain.DefaultTenantID}
+}
+
+// NewStoreBoundaryProposalServiceWithTenantConfig creates a tenant-aware
+// StoreBoundaryProposalService that fails closed when multiTenant is true and
+// no verified tenant context is bound on ctx.
+func NewStoreBoundaryProposalServiceWithTenantConfig(st boundaryProposalStore, multiTenant bool, defaultTenantID domain.TenantID) *StoreBoundaryProposalService {
+	dt := defaultTenantID.Normalized()
+	if multiTenant {
+		dt = ""
+	} else if dt.IsEmpty() {
+		dt = domain.DefaultTenantID
+	}
+	return &StoreBoundaryProposalService{
+		store:           st,
+		multiTenant:     multiTenant,
+		defaultTenantID: dt,
+	}
 }
 
 // ListBoundaryProposals returns all generic Stage 1 boundary proposals for
@@ -87,7 +106,11 @@ func (s *StoreBoundaryProposalService) ListBoundaryProposals(ctx context.Context
 	if s == nil || s.store == nil {
 		return []BoundaryProposalReviewDTO{}, nil
 	}
-	tenantID, err := tenantIDFromContext(ctx, domain.DefaultTenantID)
+	fallback := s.defaultTenantID
+	if s.multiTenant {
+		fallback = ""
+	}
+	tenantID, err := tenantIDFromContext(ctx, fallback)
 	if err != nil {
 		return nil, err
 	}

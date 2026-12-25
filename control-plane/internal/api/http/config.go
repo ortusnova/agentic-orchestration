@@ -95,8 +95,9 @@ type AuthConfig struct {
 	// Origin validation). Fail-closed when false.
 	TrustProxyHeaders bool
 	// TrustedProxyCIDRs restricts which direct peer IPs (r.RemoteAddr) may supply
-	// trusted proxy headers when TrustProxyHeaders is true. Empty means any direct
-	// peer when TrustProxyHeaders is explicitly enabled.
+	// trusted proxy headers when TrustProxyHeaders is true. Must be non-empty
+	// whenever TrustProxyHeaders is enabled; empty TrustedProxyCIDRs fails closed
+	// at both startup validation and request evaluation.
 	TrustedProxyCIDRs []string
 
 	// Proxy configures Mode 1: Authentik reverse-proxy forward-auth.
@@ -372,6 +373,10 @@ func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
 			addr = addr.Unmap()
 			nc.trustedProxyNets = append(nc.trustedProxyNets, netip.PrefixFrom(addr, addr.BitLen()))
 		}
+	}
+
+	if nc.trustProxyHeaders && len(nc.trustedProxyNets) == 0 {
+		return nil, fmt.Errorf("apihttp: TrustedProxyCIDRs must not be empty when TrustProxyHeaders is enabled")
 	}
 
 	for _, rawOrigin := range cfg.AllowedOrigins {

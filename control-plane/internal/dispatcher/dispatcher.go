@@ -24,10 +24,16 @@ const revokeTimeout = 5 * time.Second
 type Config struct {
 	DeployEnv               string
 	Catalog                 *workclass.Catalog
+	WorkClassResolver       func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
 	Ledger                  StoryLedger
 	Tokens                  TokenMinter
 	Hatchet                 HatchetTrigger
 	Metrics                 MetricsProvider
+	Locker                  AdvisoryLocker
+	AdvisoryLockKey         int64
+	OnAttemptDispatched     func(ctx context.Context, tenantID string, story StoryRecord, outcome DispatchOutcome)
+	MultiTenant             bool
+	DefaultTenantID         string
 	WorkflowName            string
 	PollInterval            time.Duration
 	MaxConcurrent           int
@@ -38,17 +44,28 @@ type Config struct {
 	Now                     func() time.Time
 }
 
+type tenantSlotKey struct {
+	tenantID string
+	id       string
+}
+
 // Dispatcher evaluates ready stories from StoryLedger against RBAC approval
 // attestations and canonical pkg/workclass policies fail-closed, mints scoped
 // per-attempt tokens, and triggers Hatchet's engineering Deliverable Adapter.
 type Dispatcher struct {
 	deployEnv               string
 	catalog                 *workclass.Catalog
+	workClassResolver       func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
 	evaluator               *workclass.PolicyEvaluator
 	ledger                  StoryLedger
 	tokens                  TokenMinter
 	hatchet                 HatchetTrigger
 	metrics                 MetricsProvider
+	locker                  AdvisoryLocker
+	advisoryLockKey         int64
+	onAttemptDispatched     func(ctx context.Context, tenantID string, story StoryRecord, outcome DispatchOutcome)
+	multiTenant             bool
+	defaultTenantID         string
 	workflowName            string
 	pollInterval            time.Duration
 	maxConcurrent           int
@@ -61,8 +78,8 @@ type Dispatcher struct {
 	tickActive atomic.Bool
 
 	mu         sync.Mutex
-	inFlight   map[string]string // story_id -> workclass_id
-	inFlightWC map[string]int    // workclass_id -> count
+	inFlight   map[tenantSlotKey]string // (tenant_id, story_id) -> workclass_id
+	inFlightWC map[tenantSlotKey]int    // (tenant_id, workclass_id) -> count
 }
 
 // New constructs a validated Dispatcher. Fails closed if any mandatory
@@ -111,14 +128,29 @@ func New(cfg Config) (*Dispatcher, error) {
 		nowFn = time.Now
 	}
 
+	lockKey := cfg.AdvisoryLockKey
+	if lockKey == 0 {
+		lockKey = DefaultAdvisoryLockKey
+	}
+	defaultTenant := strings.TrimSpace(cfg.DefaultTenantID)
+	if defaultTenant == "" {
+		defaultTenant = DefaultTenantID
+	}
+
 	return &Dispatcher{
 		deployEnv:               deployEnv,
 		catalog:                 cfg.Catalog,
+		workClassResolver:       cfg.WorkClassResolver,
 		evaluator:               workclass.NewPolicyEvaluator(cfg.Catalog),
 		ledger:                  cfg.Ledger,
 		tokens:                  cfg.Tokens,
 		hatchet:                 cfg.Hatchet,
 		metrics:                 cfg.Metrics,
+		locker:                  cfg.Locker,
+		advisoryLockKey:         lockKey,
+		onAttemptDispatched:     cfg.OnAttemptDispatched,
+		multiTenant:             cfg.MultiTenant,
+		defaultTenantID:         defaultTenant,
 		workflowName:            wf,
 		pollInterval:            poll,
 		maxConcurrent:           cfg.MaxConcurrent,
@@ -127,8 +159,8 @@ func New(cfg Config) (*Dispatcher, error) {
 		defaultSessionMaxTokens: cfg.DefaultSessionMaxTokens,
 		log:                     log,
 		nowFn:                   nowFn,
-		inFlight:                make(map[string]string),
-		inFlightWC:              make(map[string]int),
+		inFlight:                make(map[tenantSlotKey]string),
+		inFlightWC:              make(map[tenantSlotKey]int),
 	}, nil
 }
 
@@ -155,7 +187,8 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 }
 
 // ReleaseStory releases the in-flight dedup and concurrency slot for storyID
-// once Hatchet reports completion or terminal failure.
+// once Hatchet reports completion or terminal failure. Prefer
+// ReleaseStoryForTenant in multi-tenant deployments.
 func (d *Dispatcher) ReleaseStory(storyID string) {
 	id := strings.TrimSpace(storyID)
 	if id == "" {
@@ -163,24 +196,83 @@ func (d *Dispatcher) ReleaseStory(storyID string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if wc, ok := d.inFlight[id]; ok {
-		delete(d.inFlight, id)
-		if d.inFlightWC[wc] > 0 {
-			d.inFlightWC[wc]--
+	defKey := tenantSlotKey{tenantID: d.defaultTenantID, id: id}
+	if wc, ok := d.inFlight[defKey]; ok {
+		delete(d.inFlight, defKey)
+		d.decrementWCLocked(d.defaultTenantID, wc)
+		return
+	}
+	var matchKey tenantSlotKey
+	matches := 0
+	for k := range d.inFlight {
+		if k.id == id {
+			matchKey = k
+			matches++
 		}
+	}
+	if matches == 1 {
+		wc := d.inFlight[matchKey]
+		delete(d.inFlight, matchKey)
+		d.decrementWCLocked(matchKey.tenantID, wc)
 	}
 }
 
-// InFlightCount returns the number of stories currently tracked as in-flight.
+// ReleaseStoryForTenant releases the in-flight dedup and concurrency slot for
+// (tenantID, storyID) once Hatchet reports completion or terminal failure.
+func (d *Dispatcher) ReleaseStoryForTenant(tenantID, storyID string) {
+	id := strings.TrimSpace(storyID)
+	if id == "" {
+		return
+	}
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = d.defaultTenantID
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	k := tenantSlotKey{tenantID: tid, id: id}
+	if wc, ok := d.inFlight[k]; ok {
+		delete(d.inFlight, k)
+		d.decrementWCLocked(tid, wc)
+	}
+}
+
+func (d *Dispatcher) decrementWCLocked(tenantID, wc string) {
+	wcKey := tenantSlotKey{tenantID: tenantID, id: wc}
+	if d.inFlightWC[wcKey] > 1 {
+		d.inFlightWC[wcKey]--
+	} else {
+		delete(d.inFlightWC, wcKey)
+	}
+}
+
+// InFlightCount returns the total number of stories currently tracked as in-flight.
 func (d *Dispatcher) InFlightCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return len(d.inFlight)
 }
 
+// InFlightCountForTenant returns the number of stories currently in-flight for tenantID.
+func (d *Dispatcher) InFlightCountForTenant(tenantID string) int {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = d.defaultTenantID
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for k := range d.inFlight {
+		if k.tenantID == tid {
+			n++
+		}
+	}
+	return n
+}
+
 func isTerminalStoryStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "done", "completed", "merged", "failed", "canceled", "cancelled", "rejected", "archived":
+	case "done", "completed", "delivered", "merged", "failed", "canceled", "cancelled", "rejected", "archived":
 		return true
 	default:
 		return false
@@ -188,11 +280,12 @@ func isTerminalStoryStatus(status string) bool {
 }
 
 // reconcileInFlight releases in-flight concurrency slots for stories that have
-// transitioned to a terminal ledger status (e.g. done, merged, failed, canceled)
-// or been deleted since dispatch.
+// transitioned to a terminal ledger status (e.g. done, delivered, merged,
+// failed, canceled) or been deleted since dispatch.
 func (d *Dispatcher) reconcileInFlight(ctx context.Context) {
-	getter, ok := d.ledger.(StoryGetter)
-	if !ok {
+	tgetter, hasTenantGetter := d.ledger.(TenantStoryGetter)
+	getter, hasGetter := d.ledger.(StoryGetter)
+	if !hasTenantGetter && !hasGetter {
 		return
 	}
 	d.mu.Lock()
@@ -200,31 +293,53 @@ func (d *Dispatcher) reconcileInFlight(ctx context.Context) {
 		d.mu.Unlock()
 		return
 	}
-	ids := make([]string, 0, len(d.inFlight))
-	for id := range d.inFlight {
-		ids = append(ids, id)
+	keys := make([]tenantSlotKey, 0, len(d.inFlight))
+	for k := range d.inFlight {
+		keys = append(keys, k)
 	}
 	d.mu.Unlock()
 
-	for _, id := range ids {
-		rec, found, err := getter.GetStory(ctx, id)
+	for _, k := range keys {
+		tctx := ContextWithTenantID(ctx, k.tenantID)
+		var (
+			rec   StoryRecord
+			found bool
+			err   error
+		)
+		if hasTenantGetter {
+			rec, found, err = tgetter.GetStoryForTenant(tctx, k.tenantID, k.id)
+		} else {
+			rec, found, err = getter.GetStory(tctx, k.id)
+		}
 		if err != nil || !found {
 			continue
 		}
 		if isTerminalStoryStatus(rec.Status) {
-			d.ReleaseStory(id)
+			d.ReleaseStoryForTenant(k.tenantID, k.id)
 		}
 	}
 }
 
 // Tick runs one single-flight dispatch pass over StoryLedger.ListDispatchable.
-// If another tick is already in progress, Tick returns immediately with
-// Skipped=true rather than overlapping ledger scans.
+// If another tick is already in progress locally or on another HA replica
+// holding the advisory lock, Tick returns immediately with Skipped=true rather
+// than overlapping ledger scans.
 func (d *Dispatcher) Tick(ctx context.Context) (TickResult, error) {
 	if !d.tickActive.CompareAndSwap(false, true) {
 		return TickResult{Skipped: true}, nil
 	}
 	defer d.tickActive.Store(false)
+
+	if d.locker != nil {
+		release, acquired, err := d.locker.TryAdvisoryLock(ctx, d.advisoryLockKey)
+		if err != nil {
+			return TickResult{}, fmt.Errorf("dispatcher: acquire advisory lock: %w", err)
+		}
+		if !acquired {
+			return TickResult{Skipped: true}, nil
+		}
+		defer release()
+	}
 
 	d.reconcileInFlight(ctx)
 
@@ -310,6 +425,15 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 		outcome.WorkstreamID = storyID
 	}
 
+	tenantID, err := d.resolveTenantID(ctx, story)
+	if err != nil {
+		outcome.Reason = err.Error()
+		return outcome, err
+	}
+	story.TenantID = tenantID
+	outcome.TenantID = tenantID
+	ctx = ContextWithTenantID(ctx, tenantID)
+
 	// Refuse stories whose status or dependency flag indicates they are not dispatchable.
 	if err := validateStoryLifecycleState(story); err != nil {
 		outcome.Reason = err.Error()
@@ -325,8 +449,16 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 		return outcome, err
 	}
 
+	// Resolve tenant-scoped WorkClass catalog (falling back to base catalog).
+	cat, eval, err := d.catalogForTenant(ctx, tenantID)
+	if err != nil {
+		outcome.Reason = err.Error()
+		d.recordFailure(ctx, storyID, outcome.Reason)
+		return outcome, err
+	}
+
 	// Resolve canonical WorkClass from pkg/workclass catalog fail-closed.
-	wc, err := d.resolveWorkClass(story, normalizedRepo)
+	wc, err := d.resolveWorkClassInCatalog(cat, eval, story, normalizedRepo)
 	if err != nil {
 		outcome.DenialReason = denialReasonFromErr(err)
 		outcome.Reason = err.Error()
@@ -383,13 +515,13 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 	}
 	spentUSD := max(story.SpentUSD, metrics.SpentUSD)
 
-	// Reconcile terminal in-flight stories so completed/canceled workstreams
+	// Reconcile terminal in-flight stories so completed/canceled/delivered workstreams
 	// free concurrency slots before checking caps.
 	d.reconcileInFlight(ctx)
 
-	// Atomically check per-story dedup, global cap, and WorkClass CheckSpawn,
+	// Atomically check per-(tenant, story) dedup, global cap, and WorkClass CheckSpawn,
 	// then reserve the in-flight slot so concurrent ticks/calls cannot race past caps.
-	if dec, rerr := d.reserveSlot(storyID, wc, normalizedRepo, metrics, story.SpawnDepth, retries, spentUSD, story.EstimatedUSD); rerr != nil {
+	if dec, rerr := d.reserveSlot(eval, tenantID, storyID, wc, normalizedRepo, metrics, story.SpawnDepth, retries, spentUSD, story.EstimatedUSD); rerr != nil {
 		outcome.DenialReason = dec.Reason
 		outcome.Reason = rerr.Error()
 		if errors.Is(rerr, ErrAlreadyInFlight) {
@@ -404,7 +536,7 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 	dispatched := false
 	defer func() {
 		if !dispatched {
-			d.ReleaseStory(storyID)
+			d.ReleaseStoryForTenant(tenantID, storyID)
 		}
 	}()
 
@@ -426,6 +558,7 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 	// Build exact engineering.StorySpec wire payload and Hatchet TriggerRequest.
 	resolvedWC := wc.Clone()
 	spec := StorySpec{
+		TenantID:           tenantID,
 		StoryID:            storyID,
 		Repository:         normalizedRepo,
 		BaseBranch:         baseBranch,
@@ -448,6 +581,7 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 
 	meta := buildTriggerMetadata(story, outcome.WorkstreamID, wc.ID, normalizedRepo, d.deployEnv, attempt, att)
 	triggerReq := TriggerRequest{
+		TenantID:            tenantID,
 		WorkflowName:        d.workflowName,
 		WorkstreamID:        outcome.WorkstreamID,
 		StoryID:             storyID,
@@ -491,6 +625,7 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 		outcome.Attempt = attempt
 		outcome.Reason = fmt.Sprintf("hatchet run %s triggered but ledger MarkDispatched failed: %v", receipt.WorkflowRunID, err)
 		d.log.Error("story triggered in hatchet but ledger update failed",
+			slog.String("tenant_id", tenantID),
 			slog.String("story_id", storyID),
 			slog.String("workflow_run_id", receipt.WorkflowRunID),
 			slog.Int("attempt", attempt),
@@ -500,6 +635,7 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 	}
 
 	d.log.Info("story dispatched to hatchet engineering workflow",
+		slog.String("tenant_id", tenantID),
 		slog.String("story_id", storyID),
 		slog.String("workstream_id", outcome.WorkstreamID),
 		slog.String("work_class", wc.ID),
@@ -511,6 +647,9 @@ func (d *Dispatcher) DispatchStory(ctx context.Context, story StoryRecord) (Disp
 	outcome.Dispatched = true
 	outcome.WorkflowRunID = receipt.WorkflowRunID
 	outcome.Attempt = attempt
+	if d.onAttemptDispatched != nil {
+		d.onAttemptDispatched(ctx, tenantID, story, outcome)
+	}
 	return outcome, nil
 }
 
@@ -588,7 +727,39 @@ func denialReasonFromErr(err error) workclass.DenialReason {
 	return workclass.ReasonNone
 }
 
-func (d *Dispatcher) resolveWorkClass(story StoryRecord, normalizedRepo string) (workclass.WorkClass, error) {
+func (d *Dispatcher) resolveTenantID(ctx context.Context, story StoryRecord) (string, error) {
+	if tid := strings.TrimSpace(story.TenantID); tid != "" {
+		return tid, nil
+	}
+	if tid := TenantIDFromContext(ctx); tid != "" {
+		return tid, nil
+	}
+	if d.multiTenant {
+		return "", fmt.Errorf("%w: story %s lacks verified tenant_id in multi-tenant mode", ErrPolicyDenied, story.StoryID)
+	}
+	return d.defaultTenantID, nil
+}
+
+func (d *Dispatcher) catalogForTenant(ctx context.Context, tenantID string) (*workclass.Catalog, *workclass.PolicyEvaluator, error) {
+	if d.workClassResolver == nil {
+		return d.catalog, d.evaluator, nil
+	}
+	cat, err := d.workClassResolver(ctx, tenantID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: resolve tenant workclass catalog for %q: %w", ErrPolicyDenied, tenantID, err)
+	}
+	if cat == nil {
+		return d.catalog, d.evaluator, nil
+	}
+	return cat, workclass.NewPolicyEvaluator(cat), nil
+}
+
+func (d *Dispatcher) resolveWorkClassInCatalog(
+	cat *workclass.Catalog,
+	eval *workclass.PolicyEvaluator,
+	story StoryRecord,
+	normalizedRepo string,
+) (workclass.WorkClass, error) {
 	wcID := strings.TrimSpace(story.WorkClassID)
 	if wcID == "" {
 		return workclass.WorkClass{}, &policyError{
@@ -597,7 +768,7 @@ func (d *Dispatcher) resolveWorkClass(story StoryRecord, normalizedRepo string) 
 			msg:    fmt.Sprintf("%s: story %s omits required work_class_id", ErrPolicyDenied, story.StoryID),
 		}
 	}
-	wc, ok := d.catalog.Get(wcID)
+	wc, ok := cat.Get(wcID)
 	if !ok {
 		return workclass.WorkClass{}, &policyError{
 			base:   ErrPolicyDenied,
@@ -638,7 +809,7 @@ func (d *Dispatcher) resolveWorkClass(story StoryRecord, normalizedRepo string) 
 		}
 	}
 	if story.Trigger != "" {
-		dec := d.evaluator.CheckTrigger(workclass.TriggerRequest{
+		dec := eval.CheckTrigger(workclass.TriggerRequest{
 			WorkClassID: wc.ID,
 			Trigger:     story.Trigger,
 			Repo:        normalizedRepo,
@@ -692,12 +863,14 @@ func (d *Dispatcher) authorizePreExecute(story StoryRecord, wc workclass.WorkCla
 		SignedApproved:             rbacApproved,
 		ArchBoundarySignedApproval: archApproved,
 	}
-	catDec := d.evaluator.CheckGate(gateReq)
-	if !catDec.Allowed {
-		return nil, false, &policyError{
-			base:   ErrNotAuthorized,
-			reason: catDec.Reason,
-			msg:    fmt.Sprintf("%s: %s", ErrNotAuthorized, catDec.Message),
+	if _, inBase := d.catalog.Get(wc.ID); inBase {
+		catDec := d.evaluator.CheckGate(gateReq)
+		if !catDec.Allowed {
+			return nil, false, &policyError{
+				base:   ErrNotAuthorized,
+				reason: catDec.Reason,
+				msg:    fmt.Sprintf("%s: %s", ErrNotAuthorized, catDec.Message),
+			}
 		}
 	}
 	inlineDec := workclass.EvaluateGate(wc, gateReq)
@@ -734,6 +907,8 @@ func (d *Dispatcher) buildStepRequirements(story StoryRecord, workstreamID strin
 }
 
 func (d *Dispatcher) reserveSlot(
+	eval *workclass.PolicyEvaluator,
+	tenantID string,
 	storyID string,
 	wc workclass.WorkClass,
 	normalizedRepo string,
@@ -744,7 +919,8 @@ func (d *Dispatcher) reserveSlot(
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if _, exists := d.inFlight[storyID]; exists {
+	storyKey := tenantSlotKey{tenantID: tenantID, id: storyID}
+	if _, exists := d.inFlight[storyKey]; exists {
 		return workclass.Decision{}, fmt.Errorf("%w: story %s", ErrAlreadyInFlight, storyID)
 	}
 
@@ -759,9 +935,10 @@ func (d *Dispatcher) reserveSlot(
 		return dec, fmt.Errorf("%w: %w: %s", ErrPolicyDenied, ErrConcurrencyLimited, dec.Message)
 	}
 
-	activeRuns := metrics.ActiveRuns + d.inFlightWC[wc.ID]
-	openPRs := metrics.OpenPRs + d.inFlightWC[wc.ID]
-	spawnDec := d.evaluator.CheckSpawn(workclass.SpawnRequest{
+	wcKey := tenantSlotKey{tenantID: tenantID, id: wc.ID}
+	activeRuns := metrics.ActiveRuns + d.inFlightWC[wcKey]
+	openPRs := metrics.OpenPRs + d.inFlightWC[wcKey]
+	spawnDec := eval.CheckSpawn(workclass.SpawnRequest{
 		WorkClassID:  wc.ID,
 		ActiveRuns:   activeRuns,
 		OpenPRs:      openPRs,
@@ -778,8 +955,8 @@ func (d *Dispatcher) reserveSlot(
 		return spawnDec, fmt.Errorf("%w: %s", ErrPolicyDenied, spawnDec.Message)
 	}
 
-	d.inFlight[storyID] = wc.ID
-	d.inFlightWC[wc.ID]++
+	d.inFlight[storyKey] = wc.ID
+	d.inFlightWC[wcKey]++
 	return spawnDec, nil
 }
 
@@ -834,6 +1011,7 @@ func (d *Dispatcher) buildMintRequest(
 	forgeGrant := buildForgeGrant(normalizedRepo, story.Repositories)
 
 	return tokens.MintRequest{
+		TenantID:         strings.TrimSpace(story.TenantID),
 		Job:              strings.TrimSpace(story.StoryID),
 		Attempt:          uint64(attempt), // #nosec G115 -- attempt validated > 0 above
 		Flow:             DefaultTokenFlow,
@@ -913,6 +1091,9 @@ func buildTriggerMetadata(
 		"repository":    normalizedRepo,
 		"deploy_env":    deployEnv,
 		"attempt":       strconv.Itoa(attempt),
+	}
+	if tid := strings.TrimSpace(story.TenantID); tid != "" {
+		meta["tenant_id"] = tid
 	}
 	if att != nil {
 		if att.AuditID != "" {

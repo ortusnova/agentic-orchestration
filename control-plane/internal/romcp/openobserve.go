@@ -21,34 +21,43 @@ const ServerNameOpenObserve = "openobserve-ro"
 
 // OpenObserveConfig configures the openobserve-ro MCP server.
 type OpenObserveConfig struct {
-	BaseURL          string `json:"base_url,omitempty"`
-	Org              string `json:"org,omitempty"`
-	LogsStream       string `json:"logs_stream,omitempty"`
-	TracesStream     string `json:"traces_stream,omitempty"`
-	Token            string `json:"-"`
-	TokenFile        string `json:"token_file,omitempty"`
-	Username         string `json:"username,omitempty"`
-	Password         string `json:"-"`
-	PasswordFile     string `json:"password_file,omitempty"`
-	MaxRequestBytes  int64  `json:"-"`
-	MaxResponseBytes int    `json:"-"`
-	RequestTimeout   time.Duration
-	Authenticator    Authenticator
-	MultiTenant      bool   `json:"-"`
-	DefaultTenantID  string `json:"-"`
-	Logger           *slog.Logger
-	HTTPClient       *http.Client
+	BaseURL             string              `json:"base_url,omitempty"`
+	Org                 string              `json:"org,omitempty"`
+	LogsStream          string              `json:"logs_stream,omitempty"`
+	TracesStream        string              `json:"traces_stream,omitempty"`
+	TenantOrgs          map[string][]string `json:"tenant_orgs,omitempty"`
+	TenantStreams       map[string][]string `json:"tenant_streams,omitempty"`
+	TenantLabelField    string              `json:"tenant_label_field,omitempty"`
+	EnforceTenantFilter bool                `json:"enforce_tenant_filter,omitempty"`
+	Token               string              `json:"-"`
+	TokenFile           string              `json:"token_file,omitempty"`
+	Username            string              `json:"username,omitempty"`
+	Password            string              `json:"-"`
+	PasswordFile        string              `json:"password_file,omitempty"`
+	MaxRequestBytes     int64               `json:"-"`
+	MaxResponseBytes    int                 `json:"-"`
+	RequestTimeout      time.Duration
+	Authenticator       Authenticator
+	MultiTenant         bool   `json:"-"`
+	DefaultTenantID     string `json:"-"`
+	Logger              *slog.Logger
+	HTTPClient          *http.Client
 }
 
 type openObserveClient struct {
-	baseURL      *url.URL
-	org          string
-	logsStream   string
-	tracesStream string
-	authHeader   string
-	httpClient   *http.Client
-	redactor     *Redactor
-	maxReadBytes int64
+	baseURL             *url.URL
+	org                 string
+	logsStream          string
+	tracesStream        string
+	multiTenant         bool
+	tenantOrgs          map[string][]string
+	tenantStreams       map[string][]string
+	tenantLabelField    string
+	enforceTenantFilter bool
+	authHeader          string
+	httpClient          *http.Client
+	redactor            *Redactor
+	maxReadBytes        int64
 }
 
 var (
@@ -276,15 +285,28 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 	}
 	maxRead := max(int64(maxResp)*4, 512<<10)
 
+	tenantLabelField := strings.TrimSpace(cfg.TenantLabelField)
+	if tenantLabelField == "" {
+		tenantLabelField = "tenant_id"
+	}
+	if err := validateSafeIdentifier(tenantLabelField, "tenant_label_field"); err != nil {
+		return nil, err
+	}
+
 	oc := &openObserveClient{
-		baseURL:      baseURL,
-		org:          org,
-		logsStream:   logsStream,
-		tracesStream: tracesStream,
-		authHeader:   authHeader,
-		httpClient:   httpClient,
-		redactor:     redactor,
-		maxReadBytes: maxRead,
+		baseURL:             baseURL,
+		org:                 org,
+		logsStream:          logsStream,
+		tracesStream:        tracesStream,
+		multiTenant:         cfg.MultiTenant,
+		tenantOrgs:          cloneStringSliceMap(cfg.TenantOrgs),
+		tenantStreams:       cloneStringSliceMap(cfg.TenantStreams),
+		tenantLabelField:    tenantLabelField,
+		enforceTenantFilter: cfg.EnforceTenantFilter,
+		authHeader:          authHeader,
+		httpClient:          httpClient,
+		redactor:            redactor,
+		maxReadBytes:        maxRead,
 	}
 
 	tools := []Tool{
@@ -382,18 +404,604 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 	}, tools), nil
 }
 
-func (c *openObserveClient) resolveOrg(args map[string]any) (string, error) {
+func cloneStringSliceMap(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, vals := range in {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" {
+			continue
+		}
+		cleaned := make([]string, 0, len(vals))
+		for _, v := range vals {
+			if cv := strings.TrimSpace(v); cv != "" {
+				cleaned = append(cleaned, cv)
+			}
+		}
+		if len(cleaned) > 0 {
+			out[cleanKey] = cleaned
+		}
+	}
+	return out
+}
+
+func containsCaseFold(items []string, target string) bool {
+	for _, it := range items {
+		if strings.EqualFold(it, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *openObserveClient) requireTenantScope(id Identity) (string, error) {
+	if !c.multiTenant {
+		return strings.TrimSpace(id.TenantID), nil
+	}
+	tid := strings.TrimSpace(id.TenantID)
+	if tid == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required on openobserve-ro in multi-tenant mode", ErrForbidden)
+	}
+	if err := validateSafeIdentifier(tid, "tenant_id"); err != nil {
+		return "", err
+	}
+	if len(c.tenantOrgs[tid]) == 0 && !c.enforceTenantFilter {
+		return "", fmt.Errorf("%w: openobserve-ro tenant isolation mapping/filter is not configured for tenant %q", ErrForbidden, tid)
+	}
+	return tid, nil
+}
+
+func (c *openObserveClient) resolveOrg(id Identity, args map[string]any) (string, error) {
 	org, err := optString(args, "org")
 	if err != nil {
 		return "", err
 	}
-	if org == "" {
+	if c.multiTenant {
+		tid, err := c.requireTenantScope(id)
+		if err != nil {
+			return "", err
+		}
+		if allowed := c.tenantOrgs[tid]; len(allowed) > 0 {
+			if org == "" {
+				org = allowed[0]
+			} else if !containsCaseFold(allowed, org) {
+				return "", fmt.Errorf("%w: org %q is not allowed for tenant %q", ErrForbidden, org, tid)
+			}
+		} else {
+			if org != "" && !strings.EqualFold(org, c.org) {
+				return "", fmt.Errorf("%w: org override %q is forbidden for tenant %q", ErrForbidden, org, tid)
+			}
+			org = c.org
+		}
+	} else if org == "" {
 		org = c.org
 	}
 	if err := validateSafeIdentifier(org, "org"); err != nil {
 		return "", err
 	}
 	return org, nil
+}
+
+func (c *openObserveClient) resolveStream(id Identity, defaultStream string, args map[string]any) (string, error) {
+	stream, err := optString(args, "stream")
+	if err != nil {
+		return "", err
+	}
+	if c.multiTenant {
+		tid, err := c.requireTenantScope(id)
+		if err != nil {
+			return "", err
+		}
+		if allowed := c.tenantStreams[tid]; len(allowed) > 0 {
+			if stream == "" {
+				stream = allowed[0]
+			} else if !containsCaseFold(allowed, stream) {
+				return "", fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
+			}
+		}
+	}
+	if stream == "" {
+		stream = defaultStream
+	}
+	if err := validateSafeIdentifier(stream, "stream"); err != nil {
+		return "", err
+	}
+	return stream, nil
+}
+
+// enforcePromQLTenantPredicate parses and rewrites PromQL queries in
+// multi-tenant mode so EVERY vector selector (metric{...}, {...}, and bare
+// metric names) is bound to exact `<tenantLabelField>="<tenantID>"` and any
+// conflicting/cross-tenant/regex/negated matcher (including single-quoted and
+// backtick strings) is rejected fail-closed.
+func (c *openObserveClient) enforcePromQLTenantPredicate(query, tenantID string) (string, error) {
+	if !c.multiTenant || tenantID == "" {
+		return query, nil
+	}
+	tokens, err := tokenizePromQL(query)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid PromQL in multi-tenant mode: %v", ErrForbidden, err)
+	}
+	if len(tokens) == 0 {
+		return "", fmt.Errorf("%w: empty PromQL query", ErrBadArgs)
+	}
+
+	type promEdit struct {
+		start int
+		end   int
+		text  string
+	}
+	var edits []promEdit
+	selectorCount := 0
+	parenDepth := 0
+	matcherText := fmt.Sprintf(`%s="%s"`, c.tenantLabelField, tenantID)
+
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch tok.kind {
+		case promTokLParen:
+			parenDepth++
+		case promTokRParen:
+			parenDepth--
+			if parenDepth < 0 {
+				return "", fmt.Errorf("%w: unbalanced ')' in PromQL query", ErrForbidden)
+			}
+		case promTokLBrack:
+			// Range vector or subquery duration: [5m] or [30m:1m]. Only durations,
+			// numbers, and ':' are allowed inside brackets.
+			j := i + 1
+			for j < len(tokens) && tokens[j].kind != promTokRBrack {
+				if tokens[j].kind != promTokNumber && (tokens[j].kind != promTokOp || tokens[j].raw != ":") {
+					return "", fmt.Errorf("%w: unsupported token %q inside PromQL range/subquery brackets", ErrForbidden, tokens[j].raw)
+				}
+				j++
+			}
+			if j >= len(tokens) {
+				return "", fmt.Errorf("%w: unclosed '[' in PromQL query", ErrForbidden)
+			}
+			i = j
+		case promTokRBrack:
+			return "", fmt.Errorf("%w: unexpected ']' in PromQL query", ErrForbidden)
+		case promTokRBrace:
+			return "", fmt.Errorf("%w: unexpected '}' in PromQL query", ErrForbidden)
+		case promTokLBrace:
+			endIdx := i + 1
+			for endIdx < len(tokens) && tokens[endIdx].kind != promTokRBrace {
+				if tokens[endIdx].kind == promTokLBrace {
+					return "", fmt.Errorf("%w: nested '{' inside PromQL selector", ErrForbidden)
+				}
+				endIdx++
+			}
+			if endIdx >= len(tokens) {
+				return "", fmt.Errorf("%w: unclosed '{' in PromQL selector", ErrForbidden)
+			}
+			inner := tokens[i+1 : endIdx]
+			hasExactTenant, matcherCount, err := validatePromQLLabelMatchers(inner, c.tenantLabelField, tenantID)
+			if err != nil {
+				return "", err
+			}
+			selectorCount++
+			if !hasExactTenant {
+				if matcherCount == 0 {
+					edits = append(edits, promEdit{start: tok.start, end: tok.end, text: "{" + matcherText})
+				} else {
+					edits = append(edits, promEdit{start: tok.start, end: tok.end, text: "{" + matcherText + ","})
+				}
+			}
+			i = endIdx
+		case promTokIdent:
+			lower := strings.ToLower(tok.raw)
+			// Skip modifier clauses that carry a parenthesized label list:
+			// by (...), without (...), on (...), ignoring (...), group_left (...), group_right (...).
+			if isPromQLModifierKeyword(lower) {
+				if i+1 < len(tokens) && tokens[i+1].kind == promTokLParen {
+					j := i + 2
+					for j < len(tokens) && tokens[j].kind != promTokRParen {
+						if tokens[j].kind != promTokIdent && tokens[j].kind != promTokComma {
+							return "", fmt.Errorf("%w: invalid token %q inside PromQL %s(...) label list", ErrForbidden, tokens[j].raw, lower)
+						}
+						j++
+					}
+					if j >= len(tokens) {
+						return "", fmt.Errorf("%w: unclosed '(' in PromQL %s(...) label list", ErrForbidden, lower)
+					}
+					i = j
+				}
+				continue
+			}
+			if isPromQLKeyword(lower) {
+				continue
+			}
+			// Aggregation operator followed by "by"/"without" (e.g. "sum by (job) (...)").
+			if isPromQLAggOperator(lower) && i+1 < len(tokens) && tokens[i+1].kind == promTokIdent {
+				nextLower := strings.ToLower(tokens[i+1].raw)
+				if nextLower == "by" || nextLower == "without" {
+					continue
+				}
+			}
+			// Function or aggregation call: ident(...)
+			if i+1 < len(tokens) && tokens[i+1].kind == promTokLParen {
+				continue
+			}
+			// Metric name with explicit brace selector: ident{...} (handled on next token).
+			if i+1 < len(tokens) && tokens[i+1].kind == promTokLBrace {
+				continue
+			}
+			// Bare metric vector selector: rewrite ident -> ident{tenant_id="<tid>"}.
+			selectorCount++
+			edits = append(edits, promEdit{
+				start: tok.start,
+				end:   tok.end,
+				text:  tok.raw + "{" + matcherText + "}",
+			})
+		}
+	}
+	if parenDepth != 0 {
+		return "", fmt.Errorf("%w: unbalanced '(' in PromQL query", ErrForbidden)
+	}
+	if selectorCount == 0 {
+		return "", fmt.Errorf("%w: PromQL query in multi-tenant mode must include at least one metric selector scoped to %s", ErrForbidden, matcherText)
+	}
+	if len(edits) == 0 {
+		return query, nil
+	}
+	var b strings.Builder
+	cursor := 0
+	for _, ed := range edits {
+		b.WriteString(query[cursor:ed.start])
+		b.WriteString(ed.text)
+		cursor = ed.end
+	}
+	b.WriteString(query[cursor:])
+	return b.String(), nil
+}
+
+type promTokenKind int
+
+const (
+	promTokIdent promTokenKind = iota
+	promTokString
+	promTokNumber
+	promTokLBrace
+	promTokRBrace
+	promTokLParen
+	promTokRParen
+	promTokLBrack
+	promTokRBrack
+	promTokComma
+	promTokOp
+)
+
+type promToken struct {
+	kind  promTokenKind
+	raw   string
+	val   string
+	start int
+	end   int
+}
+
+func tokenizePromQL(src string) ([]promToken, error) {
+	var out []promToken
+	n := len(src)
+	i := 0
+	for i < n {
+		ch := src[i]
+		// Skip whitespace.
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		// Skip PromQL line comments (# ...).
+		if ch == '#' {
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Double-quoted string literal.
+		if ch == '"' {
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < n {
+				c := src[i]
+				i++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated double-quoted string at offset %d", start)
+			}
+			raw := src[start:i]
+			val, err := strconv.Unquote(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid double-quoted string at offset %d: %w", start, err)
+			}
+			out = append(out, promToken{kind: promTokString, raw: raw, val: val, start: start, end: i})
+			continue
+		}
+		// Single-quoted string literal.
+		if ch == '\'' {
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < n {
+				c := src[i]
+				i++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '\'' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated single-quoted string at offset %d", start)
+			}
+			raw := src[start:i]
+			val, err := unquotePromSingleString(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid single-quoted string at offset %d: %w", start, err)
+			}
+			out = append(out, promToken{kind: promTokString, raw: raw, val: val, start: start, end: i})
+			continue
+		}
+		// Backtick raw string literal (no escape processing).
+		if ch == '`' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if src[i] == '`' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated backtick string at offset %d", start)
+			}
+			raw := src[start:i]
+			out = append(out, promToken{kind: promTokString, raw: raw, val: raw[1 : len(raw)-1], start: start, end: i})
+			continue
+		}
+		// Number or duration literal (starts with digit, or '.' followed by digit).
+		if (ch >= '0' && ch <= '9') || (ch == '.' && i+1 < n && src[i+1] >= '0' && src[i+1] <= '9') {
+			start := i
+			if ch == '0' && i+1 < n && (src[i+1] == 'x' || src[i+1] == 'X') {
+				i += 2
+				for i < n && isHexDigit(src[i]) {
+					i++
+				}
+			} else {
+				for i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] == '.' || src[i] == '_') {
+					i++
+				}
+				if i < n && (src[i] == 'e' || src[i] == 'E') {
+					i++
+					if i < n && (src[i] == '+' || src[i] == '-') {
+						i++
+					}
+					for i < n && src[i] >= '0' && src[i] <= '9' {
+						i++
+					}
+				} else {
+					// Optional compound PromQL duration suffix such as 5m, 1h30m, 500ms.
+					for i < n && ((src[i] >= '0' && src[i] <= '9') || (src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+						i++
+					}
+				}
+			}
+			out = append(out, promToken{kind: promTokNumber, raw: src[start:i], start: start, end: i})
+			continue
+		}
+		// Identifier / metric name (may include ':' for recording rules, except
+		// standalone ':' or ':1m' subquery step where ':' is an operator).
+		if isPromIdentStart(ch) {
+			start := i
+			if ch == ':' && (i+1 >= n || !isPromIdentStart(src[i+1])) {
+				i++
+				out = append(out, promToken{kind: promTokOp, raw: ":", start: start, end: i})
+				continue
+			}
+			i++
+			for i < n && isPromIdentContinue(src[i]) {
+				i++
+			}
+			out = append(out, promToken{kind: promTokIdent, raw: src[start:i], start: start, end: i})
+			continue
+		}
+		// Two-character operators.
+		if i+1 < n {
+			two := src[i : i+2]
+			switch two {
+			case "=~", "!~", "!=", "==", "<=", ">=":
+				out = append(out, promToken{kind: promTokOp, raw: two, start: i, end: i + 2})
+				i += 2
+				continue
+			}
+		}
+		// Single-character delimiters and operators.
+		start := i
+		i++
+		switch ch {
+		case '{':
+			out = append(out, promToken{kind: promTokLBrace, raw: "{", start: start, end: i})
+		case '}':
+			out = append(out, promToken{kind: promTokRBrace, raw: "}", start: start, end: i})
+		case '(':
+			out = append(out, promToken{kind: promTokLParen, raw: "(", start: start, end: i})
+		case ')':
+			out = append(out, promToken{kind: promTokRParen, raw: ")", start: start, end: i})
+		case '[':
+			out = append(out, promToken{kind: promTokLBrack, raw: "[", start: start, end: i})
+		case ']':
+			out = append(out, promToken{kind: promTokRBrack, raw: "]", start: start, end: i})
+		case ',':
+			out = append(out, promToken{kind: promTokComma, raw: ",", start: start, end: i})
+		case '=', '<', '>', '+', '-', '*', '/', '%', '^', '@':
+			out = append(out, promToken{kind: promTokOp, raw: string(ch), start: start, end: i})
+		default:
+			return nil, fmt.Errorf("unexpected character %q at offset %d", ch, start)
+		}
+	}
+	return out, nil
+}
+
+func unquotePromSingleString(raw string) (string, error) {
+	if len(raw) < 2 || raw[0] != '\'' || raw[len(raw)-1] != '\'' {
+		return "", fmt.Errorf("malformed single-quoted string")
+	}
+	inner := raw[1 : len(raw)-1]
+	// Convert single-quoted PromQL literal to Go double-quoted literal so
+	// strconv.Unquote decodes all escapes (\n, \xNN, \uNNNN, \UNNNNNNNN, octal)
+	// identically to PromQL.
+	var b strings.Builder
+	b.Grow(len(inner) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' && i+1 < len(inner) {
+			next := inner[i+1]
+			if next == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			b.WriteByte('\\')
+			b.WriteByte(next)
+			i++
+			continue
+		}
+		if c == '"' {
+			b.WriteString(`\"`)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	return strconv.Unquote(b.String())
+}
+
+func isPromIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == ':'
+}
+
+func isPromIdentContinue(ch byte) bool {
+	return isPromIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+func isHexDigit(ch byte) bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+func isPromQLModifierKeyword(lower string) bool {
+	switch lower {
+	case "by", "without", "on", "ignoring", "group_left", "group_right":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPromQLKeyword(lower string) bool {
+	switch lower {
+	case "and", "or", "unless", "bool", "offset", "atan2", "inf", "nan":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPromQLAggOperator(lower string) bool {
+	switch lower {
+	case "sum", "min", "max", "avg", "group", "stddev", "stdvar", "count",
+		"count_values", "bottomk", "topk", "quantile", "limitk", "limit_ratio":
+		return true
+	default:
+		return false
+	}
+}
+
+func validatePromQLLabelMatchers(inner []promToken, tenantLabelField, tenantID string) (hasExactTenant bool, matcherCount int, err error) {
+	i := 0
+	for i < len(inner) {
+		if inner[i].kind != promTokIdent || strings.Contains(inner[i].raw, ":") {
+			return false, 0, fmt.Errorf("%w: unsupported PromQL label matcher starting with %q", ErrForbidden, inner[i].raw)
+		}
+		if i+2 >= len(inner) {
+			return false, 0, fmt.Errorf("%w: incomplete PromQL label matcher for %q", ErrForbidden, inner[i].raw)
+		}
+		labelName := inner[i].raw
+		opTok := inner[i+1]
+		valTok := inner[i+2]
+		if opTok.kind != promTokOp || (opTok.raw != "=" && opTok.raw != "!=" && opTok.raw != "=~" && opTok.raw != "!~") {
+			return false, 0, fmt.Errorf("%w: unsupported PromQL matcher operator %q", ErrForbidden, opTok.raw)
+		}
+		if valTok.kind != promTokString {
+			return false, 0, fmt.Errorf("%w: PromQL matcher value for %q must be a string literal", ErrForbidden, labelName)
+		}
+		if strings.EqualFold(labelName, tenantLabelField) {
+			if opTok.raw != "=" || valTok.val != tenantID {
+				return false, 0, fmt.Errorf("%w: PromQL query attempts to select %s outside tenant %q", ErrForbidden, tenantLabelField, tenantID)
+			}
+			hasExactTenant = true
+		}
+		matcherCount++
+		i += 3
+		if i < len(inner) {
+			if inner[i].kind != promTokComma {
+				return false, 0, fmt.Errorf("%w: expected ',' between PromQL label matchers, got %q", ErrForbidden, inner[i].raw)
+			}
+			i++
+		}
+	}
+	return hasExactTenant, matcherCount, nil
+}
+
+func (c *openObserveClient) enforceSQLTenantPredicate(sqlQuery, tenantID string) (string, error) {
+	if !c.multiTenant || tenantID == "" {
+		return sqlQuery, nil
+	}
+	// In multi-tenant shared-org mode, arbitrary raw SQL cannot be safely
+	// isolated via subquery wrapping (e.g. alias spoofing `SELECT 'tenant-a' AS
+	// tenant_id, * FROM default` or parenthesis breakouts). Fail closed and
+	// require structured search parameters or dedicated per-tenant OpenObserve
+	// orgs configured via TenantOrgs.
+	if len(c.tenantOrgs[tenantID]) == 0 {
+		return "", fmt.Errorf("%w: raw SQL queries are forbidden in multi-tenant shared-org mode; use structured search parameters or configure dedicated per-tenant orgs", ErrForbidden)
+	}
+	if regexp.MustCompile(`(?i)\bunion\b`).MatchString(sqlQuery) {
+		return "", fmt.Errorf("%w: UNION SQL queries are forbidden in multi-tenant mode", ErrForbidden)
+	}
+	// Wrap the read-only SELECT inside the tenant's dedicated org so the tenant
+	// predicate filters results consistently.
+	return fmt.Sprintf(`SELECT * FROM (%s) AS _ao_tenant_scope WHERE "%s" = '%s'`,
+		strings.TrimSpace(sqlQuery),
+		strings.ReplaceAll(c.tenantLabelField, `"`, `""`),
+		escapeSQLString(tenantID),
+	), nil
 }
 
 func (c *openObserveClient) unconfiguredResult() map[string]any {
@@ -456,7 +1064,7 @@ func (c *openObserveClient) doJSON(ctx context.Context, method, fullURL string, 
 	return parsed, nil
 }
 
-func (c *openObserveClient) queryPromQL(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) queryPromQL(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
@@ -467,10 +1075,19 @@ func (c *openObserveClient) queryPromQL(ctx context.Context, _ Identity, args ma
 	if err != nil {
 		return nil, err
 	}
-	org, err := c.resolveOrg(args)
+	tid, err := c.requireTenantScope(id)
 	if err != nil {
 		return nil, err
 	}
+	org, err := c.resolveOrg(id, args)
+	if err != nil {
+		return nil, err
+	}
+	scopedQuery, err := c.enforcePromQLTenantPredicate(query, tid)
+	if err != nil {
+		return nil, err
+	}
+	query = scopedQuery
 	if c.baseURL == nil {
 		return c.unconfiguredResult(), nil
 	}
@@ -536,28 +1153,32 @@ func (c *openObserveClient) queryPromQL(ctx context.Context, _ Identity, args ma
 	}, nil
 }
 
-func (c *openObserveClient) searchLogs(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) searchLogs(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet, http.MethodPost); err != nil {
 		return nil, err
 	}
 	if err := validateOpenObserveEndpointArg(args); err != nil {
 		return nil, err
 	}
-	return c.executeSearch(ctx, "logs", c.logsStream, args)
+	return c.executeSearch(ctx, id, "logs", c.logsStream, args)
 }
 
-func (c *openObserveClient) searchTraces(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) searchTraces(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet, http.MethodPost); err != nil {
 		return nil, err
 	}
 	if err := validateOpenObserveEndpointArg(args); err != nil {
 		return nil, err
 	}
-	return c.executeSearch(ctx, "traces", c.tracesStream, args)
+	return c.executeSearch(ctx, id, "traces", c.tracesStream, args)
 }
 
-func (c *openObserveClient) executeSearch(ctx context.Context, searchType, defaultStream string, args map[string]any) (any, error) {
-	org, err := c.resolveOrg(args)
+func (c *openObserveClient) executeSearch(ctx context.Context, id Identity, searchType, defaultStream string, args map[string]any) (any, error) {
+	tid, err := c.requireTenantScope(id)
+	if err != nil {
+		return nil, err
+	}
+	org, err := c.resolveOrg(id, args)
 	if err != nil {
 		return nil, err
 	}
@@ -573,22 +1194,24 @@ func (c *openObserveClient) executeSearch(ctx context.Context, searchType, defau
 	if err != nil {
 		return nil, err
 	}
-	stream, err := optString(args, "stream")
+	stream, err := c.resolveStream(id, defaultStream, args)
 	if err != nil {
-		return nil, err
-	}
-	if stream == "" {
-		stream = defaultStream
-	}
-	if err := validateSafeIdentifier(stream, "stream"); err != nil {
 		return nil, err
 	}
 	if sqlQuery != "" {
 		if err := validateReadOnlySQL(sqlQuery); err != nil {
 			return nil, err
 		}
+		sqlQuery, err = c.enforceSQLTenantPredicate(sqlQuery, tid)
+		if err != nil {
+			return nil, err
+		}
 	} else {
-		sqlQuery, err = buildSafeSearchSQL(searchType, stream, args, limit)
+		tenantFilter := ""
+		if c.multiTenant {
+			tenantFilter = fmt.Sprintf(`"%s" = '%s'`, strings.ReplaceAll(c.tenantLabelField, `"`, `""`), escapeSQLString(tid))
+		}
+		sqlQuery, err = buildSafeSearchSQL(searchType, stream, args, limit, tenantFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -671,8 +1294,13 @@ func (c *openObserveClient) executeSearch(ctx context.Context, searchType, defau
 	return respMap, nil
 }
 
-func buildSafeSearchSQL(searchType, stream string, args map[string]any, limit int) (string, error) {
+func buildSafeSearchSQL(searchType, stream string, args map[string]any, limit int, extraClauses ...string) (string, error) {
 	var clauses []string
+	for _, extra := range extraClauses {
+		if strings.TrimSpace(extra) != "" {
+			clauses = append(clauses, extra)
+		}
+	}
 	if searchType == "traces" {
 		if svc, err := optString(args, "service"); err != nil {
 			return "", err
@@ -715,20 +1343,29 @@ func normalizeMicros(ts int64) int64 {
 	return ts
 }
 
-func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) listAlerts(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
 	if err := validateOpenObserveEndpointArg(args); err != nil {
 		return nil, err
 	}
-	org, err := c.resolveOrg(args)
+	tid, err := c.requireTenantScope(id)
+	if err != nil {
+		return nil, err
+	}
+	org, err := c.resolveOrg(id, args)
 	if err != nil {
 		return nil, err
 	}
 	stream, err := optString(args, "stream")
 	if err != nil {
 		return nil, err
+	}
+	if c.multiTenant {
+		if allowed := c.tenantStreams[tid]; len(allowed) > 0 && stream != "" && !containsCaseFold(allowed, stream) {
+			return nil, fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
+		}
 	}
 	if err := validateSafeIdentifier(stream, "stream"); err != nil {
 		return nil, err
@@ -779,6 +1416,20 @@ func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map
 	case []any:
 		list = v
 	}
+	if c.multiTenant && len(c.tenantOrgs[tid]) == 0 {
+		// Shared org in multi-tenant mode: filter alerts to those belonging to tid.
+		filtered := make([]any, 0, len(list))
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if alertMatchesTenant(m, c.tenantLabelField, tid) {
+				filtered = append(filtered, item)
+			}
+		}
+		list = filtered
+	}
 	truncated := false
 	total := len(list)
 	if len(list) > limit {
@@ -793,4 +1444,22 @@ func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map
 		"total":      total,
 		"truncated":  truncated,
 	}, nil
+}
+
+func alertMatchesTenant(m map[string]any, field, tenantID string) bool {
+	if v, ok := m[field].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+		return true
+	}
+	if v, ok := m["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+		return true
+	}
+	if labels, ok := m["labels"].(map[string]any); ok {
+		if v, ok := labels[field].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+		if v, ok := labels["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+	}
+	return false
 }

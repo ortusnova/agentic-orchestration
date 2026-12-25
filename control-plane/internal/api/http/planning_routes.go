@@ -76,6 +76,7 @@ type WorkLedgerRouter struct {
 	internalToken   string
 	multiTenant     bool
 	defaultTenantID domain.TenantID
+	requireMFA      bool
 	log             *slog.Logger
 	nowFn           func() time.Time
 
@@ -153,6 +154,7 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 		internalToken:   strings.TrimSpace(cfg.InternalToken),
 		multiTenant:     multiTenant,
 		defaultTenantID: defaultTenant,
+		requireMFA:      cfg.RequireMFA,
 		log:             log,
 		nowFn:           nowFn,
 		errWindows:      make(map[string][]time.Time),
@@ -178,9 +180,9 @@ func (rt *WorkLedgerRouter) RegisterRoutes(mux *http.ServeMux) {
 	// 2. Forge sync & HMAC webhooks
 	RegisterForgeSyncRoutes(mux, rt.auth, rt.forgeSync)
 
-	// 3. Spec PRs (read-only; retired 409 /approve)
-	RegisterSpecPRRoutes(mux, rt.auth, func(project string) (string, string, bool) {
-		pc, ok := rt.projects.GetConfig(project)
+	// 3. Spec PRs (read-only; retired 409 /approve), strictly tenant-scoped.
+	RegisterTenantSpecPRRoutes(mux, rt.auth, func(ctx context.Context, tenantID domain.TenantID, project string) (string, string, bool) {
+		pc, ok := rt.projects.ResolveForTenant(ctx, tenantID, project)
 		if !ok {
 			return "", "", false
 		}
@@ -195,7 +197,7 @@ func (rt *WorkLedgerRouter) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/goals", rt.auth.RequireOperator(http.HandlerFunc(rt.handleGoals)))
 	mux.Handle("GET /api/v1/plan/status", rt.auth.RequireOperator(http.HandlerFunc(rt.handlePlanStatus)))
 	mux.Handle("GET /api/v1/inbox", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListInbox)))
-	mux.Handle("POST /api/v1/inbox", rt.auth.RequireOrigin(rt.auth.RequireApprover(false)(http.HandlerFunc(rt.handleCreateInboxItem))))
+	mux.Handle("POST /api/v1/inbox", rt.auth.RequireOrigin(rt.auth.RequireApprover(rt.requireMFA)(http.HandlerFunc(rt.handleCreateInboxItem))))
 	mux.Handle("GET /api/v1/boundary-proposals", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListBoundaryProposals)))
 	mux.Handle("GET /api/v1/deliveries", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListDeliveries)))
 	mux.Handle("GET /api/v1/workstreams", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListWorkstreams)))
@@ -398,10 +400,35 @@ func (rt *WorkLedgerRouter) matchesInternalBearer(authHeader string) bool {
 }
 
 func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r *http.Request) {
-	authorized := rt.matchesInternalBearer(r.Header.Get("Authorization"))
-	if !authorized {
+	authorized := false
+	var tenantID domain.TenantID
+	if rt.matchesInternalBearer(r.Header.Get("Authorization")) {
+		authorized = true
+		if rawTid := strings.TrimSpace(firstNonEmpty(r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Ortus-Tenant-ID"))); rawTid != "" {
+			tid := domain.TenantID(rawTid).Normalized()
+			if err := tid.Validate(); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_tenant", "invalid tenant header")
+				return
+			}
+			tenantID = tid
+		} else if !rt.multiTenant {
+			tenantID = rt.defaultTenantID
+			if tenantID.IsEmpty() {
+				tenantID = domain.DefaultTenantID
+			}
+		} else {
+			writeError(w, http.StatusForbidden, "tenant_required", "internal planning snapshot requires verified tenant header in multi-tenant mode")
+			return
+		}
+	} else {
 		r = rt.auth.ensureAuthenticated(r)
 		if p, ok := PrincipalFromContext(r.Context()); ok && p.CanOperate() {
+			tid, err := tenantIDFromPrincipal(p, rt.defaultTenantID)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			tenantID = tid
 			authorized = true
 		}
 	}
@@ -410,8 +437,9 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 		return
 	}
 
+	ctx := ContextWithTenantID(r.Context(), tenantID)
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
-	pc, ok := rt.projects.GetConfig(project)
+	pc, ok := rt.projects.ResolveForTenant(ctx, tenantID, project)
 	if !ok || pc.StorePath == "" {
 		writeError(w, http.StatusNotFound, "no_planning_store", "no planning store configured")
 		return
@@ -836,7 +864,7 @@ func (rt *WorkLedgerRouter) handleListBoundaryProposals(w http.ResponseWriter, r
 	q := r.URL.Query()
 	project := strings.TrimSpace(q.Get("project"))
 	includeResolved := parseBoolParam(q.Get("include_resolved"))
-	svc := NewStoreBoundaryProposalService(rt.store)
+	svc := NewStoreBoundaryProposalServiceWithTenantConfig(rt.store, rt.multiTenant, rt.defaultTenantID)
 	proposals, err := svc.ListBoundaryProposals(r.Context(), project, includeResolved)
 	if err != nil {
 		writeDomainError(w, err)

@@ -172,6 +172,9 @@ func (p *OTLPObservabilityProvider) EmitSpan(ctx context.Context, span TraceSpan
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if len(span.TraceID) == 32 && len(span.SpanID) == 16 {
+		req.Header.Set("traceparent", fmt.Sprintf("00-%s-%s-01", span.TraceID, span.SpanID))
+	}
 	for k, v := range p.headers {
 		req.Header.Set(k, v)
 	}
@@ -209,9 +212,12 @@ func (p *OTLPObservabilityProvider) buildOTLPPayload(span TraceSpan) map[string]
 		end = start
 	}
 
-	attrs := make([]map[string]any, 0, len(span.Attributes)+4)
+	attrs := make([]map[string]any, 0, len(span.Attributes)+5)
 	if !span.TenantID.IsEmpty() {
-		attrs = append(attrs, otlpStringAttr("ao.tenant_id", string(span.TenantID)))
+		attrs = append(attrs,
+			otlpStringAttr("tenant.id", string(span.TenantID)),
+			otlpStringAttr("ao.tenant_id", string(span.TenantID)),
+		)
 	}
 	if span.SessionID != "" {
 		attrs = append(attrs, otlpStringAttr("session.id", span.SessionID))

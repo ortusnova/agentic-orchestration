@@ -22,10 +22,23 @@ type DeliveryFilter struct {
 
 // WorkstreamFilter filters ListWorkstreams results.
 type WorkstreamFilter struct {
-	Project string
-	PlanKey string
-	Status  domain.WorkstreamStatus
-	Kind    string
+	Project            string
+	PlanKey            string
+	Status             domain.WorkstreamStatus
+	Kind               string
+	FlowID             string
+	ParentWorkstreamID string
+	GoalID             string
+	StoryID            string
+}
+
+// ExecutionAttemptFilter filters ListExecutionAttempts results.
+type ExecutionAttemptFilter struct {
+	WorkstreamID string
+	StoryID      string
+	SessionID    string
+	Status       domain.ExecutionAttemptStatus
+	Limit        int
 }
 
 // AttentionFilter filters ListAttentionItems results.
@@ -576,12 +589,15 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 			r.rebind(`
 				INSERT INTO workstreams (
 					tenant_id, id, project, plan_key, kind, status, repository, branch, pr_ref,
-					worker_host, session_id, metadata_json, created_at, updated_at, completed_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					worker_host, session_id, flow_id, parent_workstream_id, current_stage,
+					goal_id, story_id, metadata_json, created_at, updated_at, completed_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`),
 			tid, wid, strings.TrimSpace(ws.Project), strings.ToLower(strings.TrimSpace(ws.PlanKey)),
 			kind, string(status), strings.TrimSpace(ws.Repository), strings.TrimSpace(ws.Branch),
 			strings.TrimSpace(ws.PRRef), strings.TrimSpace(ws.WorkerHost), strings.TrimSpace(ws.SessionID),
+			strings.TrimSpace(ws.FlowID), strings.TrimSpace(ws.ParentWorkstreamID), strings.TrimSpace(ws.CurrentStage),
+			strings.TrimSpace(ws.GoalID), strings.TrimSpace(ws.StoryID),
 			marshalJSONObj(ws.Metadata), nowEpoch, nowEpoch, completedAt,
 		); execErr != nil {
 			return domain.Workstream{}, fmt.Errorf("insert workstream %q: %w", wid, execErr)
@@ -597,6 +613,11 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 		prRef := firstNonEmptyStr(strings.TrimSpace(ws.PRRef), existing.PRRef)
 		workerHost := firstNonEmptyStr(strings.TrimSpace(ws.WorkerHost), existing.WorkerHost)
 		sessionID := firstNonEmptyStr(strings.TrimSpace(ws.SessionID), existing.SessionID)
+		flowID := firstNonEmptyStr(strings.TrimSpace(ws.FlowID), existing.FlowID)
+		parentWSID := firstNonEmptyStr(strings.TrimSpace(ws.ParentWorkstreamID), existing.ParentWorkstreamID)
+		currentStage := firstNonEmptyStr(strings.TrimSpace(ws.CurrentStage), existing.CurrentStage)
+		goalID := firstNonEmptyStr(strings.TrimSpace(ws.GoalID), existing.GoalID)
+		storyID := firstNonEmptyStr(strings.TrimSpace(ws.StoryID), existing.StoryID)
 		meta := existing.Metadata
 		if ws.Metadata != nil {
 			meta = ws.Metadata
@@ -606,11 +627,13 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 			r.rebind(`
 				UPDATE workstreams
 				SET project = ?, plan_key = ?, kind = ?, status = ?, repository = ?, branch = ?,
-					pr_ref = ?, worker_host = ?, session_id = ?, metadata_json = ?,
-					updated_at = ?, completed_at = COALESCE(?, completed_at)
+					pr_ref = ?, worker_host = ?, session_id = ?, flow_id = ?,
+					parent_workstream_id = ?, current_stage = ?, goal_id = ?, story_id = ?,
+					metadata_json = ?, updated_at = ?, completed_at = COALESCE(?, completed_at)
 				WHERE tenant_id = ? AND id = ?
 			`),
 			project, planKey, wsKind, string(status), repo, branch, prRef, workerHost, sessionID,
+			flowID, parentWSID, currentStage, goalID, storyID,
 			marshalJSONObj(meta), nowEpoch, completedAt, tid, wid,
 		); execErr != nil {
 			return domain.Workstream{}, fmt.Errorf("update workstream %q: %w", wid, execErr)
@@ -630,7 +653,8 @@ func (r *ExecutionRepo) GetWorkstream(ctx context.Context, id string) (domain.Wo
 		ctx,
 		r.rebind(`
 			SELECT id, project, plan_key, kind, status, repository, branch, pr_ref,
-				worker_host, session_id, metadata_json, created_at, updated_at, completed_at
+				worker_host, session_id, flow_id, parent_workstream_id, current_stage,
+				goal_id, story_id, metadata_json, created_at, updated_at, completed_at
 			FROM workstreams WHERE tenant_id = ? AND id = ?
 		`),
 		tid, strings.TrimSpace(id),
@@ -667,9 +691,26 @@ func (r *ExecutionRepo) ListWorkstreams(ctx context.Context, filter WorkstreamFi
 		clauses = append(clauses, "kind = ?")
 		args = append(args, k)
 	}
+	if fid := strings.TrimSpace(filter.FlowID); fid != "" {
+		clauses = append(clauses, "flow_id = ?")
+		args = append(args, fid)
+	}
+	if pws := strings.TrimSpace(filter.ParentWorkstreamID); pws != "" {
+		clauses = append(clauses, "parent_workstream_id = ?")
+		args = append(args, pws)
+	}
+	if gid := strings.TrimSpace(filter.GoalID); gid != "" {
+		clauses = append(clauses, "goal_id = ?")
+		args = append(args, gid)
+	}
+	if sid := strings.TrimSpace(filter.StoryID); sid != "" {
+		clauses = append(clauses, "story_id = ?")
+		args = append(args, sid)
+	}
 	query := `
 		SELECT id, project, plan_key, kind, status, repository, branch, pr_ref,
-			worker_host, session_id, metadata_json, created_at, updated_at, completed_at
+			worker_host, session_id, flow_id, parent_workstream_id, current_stage,
+			goal_id, story_id, metadata_json, created_at, updated_at, completed_at
 		FROM workstreams
 		WHERE ` + strings.Join(clauses, " AND ") + `
 		ORDER BY updated_at DESC, id ASC`
@@ -903,7 +944,8 @@ func scanWorkstream(sc scanner) (domain.Workstream, error) {
 	var completedEpoch sql.NullFloat64
 	err := sc.Scan(
 		&ws.ID, &ws.Project, &ws.PlanKey, &ws.Kind, &status, &ws.Repository, &ws.Branch,
-		&ws.PRRef, &ws.WorkerHost, &ws.SessionID, &metaRaw, &createdEpoch, &updatedEpoch, &completedEpoch,
+		&ws.PRRef, &ws.WorkerHost, &ws.SessionID, &ws.FlowID, &ws.ParentWorkstreamID,
+		&ws.CurrentStage, &ws.GoalID, &ws.StoryID, &metaRaw, &createdEpoch, &updatedEpoch, &completedEpoch,
 	)
 	if err != nil {
 		return domain.Workstream{}, err
@@ -914,6 +956,202 @@ func scanWorkstream(sc scanner) (domain.Workstream, error) {
 	ws.UpdatedAt = epochToTime(updatedEpoch)
 	ws.CompletedAt = nullFloatToTimePtr(completedEpoch)
 	return ws, nil
+}
+
+// ---------------------------------------------------------------------------
+// Execution Attempts
+// ---------------------------------------------------------------------------
+
+// CreateExecutionAttempt records a new tenant-scoped ExecutionAttempt.
+func (r *ExecutionRepo) CreateExecutionAttempt(ctx context.Context, att domain.ExecutionAttempt) (domain.ExecutionAttempt, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.ExecutionAttempt{}, err
+	}
+	id := strings.TrimSpace(att.ID)
+	if id == "" {
+		id = "att-" + randomHex(8)
+	}
+	status := att.Status
+	if status == "" {
+		status = domain.ExecutionAttemptQueued
+	}
+	if !domain.IsValidExecutionAttemptStatus(status) {
+		return domain.ExecutionAttempt{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid execution attempt status %q", status))
+	}
+	attemptNum := att.AttemptNumber
+	if attemptNum <= 0 {
+		attemptNum = 1
+	}
+	now := r.now()
+	startedAt := att.StartedAt
+	if startedAt.IsZero() {
+		startedAt = now
+	}
+	var completedAt any
+	if att.CompletedAt != nil && !att.CompletedAt.IsZero() {
+		completedAt = timeToEpoch(*att.CompletedAt)
+	} else if domain.IsTerminalExecutionAttemptStatus(status) {
+		completedAt = timeToEpoch(now)
+	}
+	if _, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			INSERT INTO execution_attempts (
+				tenant_id, id, workstream_id, story_id, session_id, attempt_number,
+				workflow_run_id, worker_id, sandbox_runtime, workclass, status,
+				error_message, metadata_json, started_at, completed_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`),
+		tid, id, strings.TrimSpace(att.WorkstreamID), strings.TrimSpace(att.StoryID),
+		strings.TrimSpace(att.SessionID), attemptNum, strings.TrimSpace(att.WorkflowRunID),
+		strings.TrimSpace(att.WorkerID), strings.TrimSpace(att.SandboxRuntime),
+		strings.TrimSpace(att.WorkClass), string(status), strings.TrimSpace(att.ErrorMessage),
+		marshalJSONObj(att.Metadata), timeToEpoch(startedAt), completedAt, timeToEpoch(now),
+	); err != nil {
+		return domain.ExecutionAttempt{}, fmt.Errorf("insert execution_attempt %q: %w", id, err)
+	}
+	return r.GetExecutionAttempt(ctx, id)
+}
+
+// GetExecutionAttempt fetches a tenant-scoped ExecutionAttempt by ID.
+func (r *ExecutionRepo) GetExecutionAttempt(ctx context.Context, id string) (domain.ExecutionAttempt, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.ExecutionAttempt{}, err
+	}
+	row := r.dbtx.QueryRowContext(
+		ctx,
+		r.rebind(`
+			SELECT id, workstream_id, story_id, session_id, attempt_number, workflow_run_id,
+				worker_id, sandbox_runtime, workclass, status, error_message, metadata_json,
+				started_at, completed_at, updated_at
+			FROM execution_attempts WHERE tenant_id = ? AND id = ?
+		`),
+		tid, strings.TrimSpace(id),
+	)
+	att, err := scanExecutionAttempt(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ExecutionAttempt{}, domain.NewError(domain.ErrCodeNotFound, fmt.Sprintf("execution attempt %q not found", id))
+	}
+	return att, err
+}
+
+// UpdateExecutionAttemptStatus updates a tenant-scoped ExecutionAttempt's status,
+// optional worker/run metadata, and error message.
+func (r *ExecutionRepo) UpdateExecutionAttemptStatus(
+	ctx context.Context,
+	id string,
+	status domain.ExecutionAttemptStatus,
+	workerID, errMsg string,
+) (domain.ExecutionAttempt, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return domain.ExecutionAttempt{}, err
+	}
+	if !domain.IsValidExecutionAttemptStatus(status) {
+		return domain.ExecutionAttempt{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid execution attempt status %q", status))
+	}
+	existing, err := r.GetExecutionAttempt(ctx, id)
+	if err != nil {
+		return domain.ExecutionAttempt{}, err
+	}
+	nowEpoch := timeToEpoch(r.now())
+	var completedAt any
+	if domain.IsTerminalExecutionAttemptStatus(status) {
+		completedAt = nowEpoch
+	}
+	nextWorker := firstNonEmptyStr(strings.TrimSpace(workerID), existing.WorkerID)
+	nextErr := strings.TrimSpace(errMsg)
+	if nextErr == "" {
+		nextErr = existing.ErrorMessage
+	}
+	if _, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			UPDATE execution_attempts
+			SET status = ?, worker_id = ?, error_message = ?,
+				completed_at = COALESCE(?, completed_at), updated_at = ?
+			WHERE tenant_id = ? AND id = ?
+		`),
+		string(status), nextWorker, nextErr, completedAt, nowEpoch, tid, existing.ID,
+	); err != nil {
+		return domain.ExecutionAttempt{}, fmt.Errorf("update execution_attempt %q: %w", existing.ID, err)
+	}
+	return r.GetExecutionAttempt(ctx, existing.ID)
+}
+
+// ListExecutionAttempts returns tenant-scoped ExecutionAttempts ordered by started_at DESC.
+func (r *ExecutionRepo) ListExecutionAttempts(ctx context.Context, filter ExecutionAttemptFilter) ([]domain.ExecutionAttempt, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return nil, err
+	}
+	clauses := []string{"tenant_id = ?"}
+	args := []any{tid}
+	if ws := strings.TrimSpace(filter.WorkstreamID); ws != "" {
+		clauses = append(clauses, "workstream_id = ?")
+		args = append(args, ws)
+	}
+	if st := strings.TrimSpace(filter.StoryID); st != "" {
+		clauses = append(clauses, "story_id = ?")
+		args = append(args, st)
+	}
+	if sid := strings.TrimSpace(filter.SessionID); sid != "" {
+		clauses = append(clauses, "session_id = ?")
+		args = append(args, sid)
+	}
+	if filter.Status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, string(filter.Status))
+	}
+	limit := filter.Limit
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	query := `
+		SELECT id, workstream_id, story_id, session_id, attempt_number, workflow_run_id,
+			worker_id, sandbox_runtime, workclass, status, error_message, metadata_json,
+			started_at, completed_at, updated_at
+		FROM execution_attempts
+		WHERE ` + strings.Join(clauses, " AND ") + `
+		ORDER BY started_at DESC, id ASC LIMIT ?`
+	args = append(args, limit)
+	rows, err := r.dbtx.QueryContext(ctx, r.rebind(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list execution_attempts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]domain.ExecutionAttempt, 0)
+	for rows.Next() {
+		att, scanErr := scanExecutionAttempt(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan execution_attempt: %w", scanErr)
+		}
+		out = append(out, att)
+	}
+	return out, rows.Err()
+}
+
+func scanExecutionAttempt(sc scanner) (domain.ExecutionAttempt, error) {
+	var att domain.ExecutionAttempt
+	var status, metaRaw string
+	var startedEpoch, updatedEpoch float64
+	var completedEpoch sql.NullFloat64
+	if err := sc.Scan(
+		&att.ID, &att.WorkstreamID, &att.StoryID, &att.SessionID, &att.AttemptNumber,
+		&att.WorkflowRunID, &att.WorkerID, &att.SandboxRuntime, &att.WorkClass,
+		&status, &att.ErrorMessage, &metaRaw, &startedEpoch, &completedEpoch, &updatedEpoch,
+	); err != nil {
+		return domain.ExecutionAttempt{}, err
+	}
+	att.Status = domain.ExecutionAttemptStatus(status)
+	att.Metadata = unmarshalJSONObj(metaRaw)
+	att.StartedAt = epochToTime(startedEpoch)
+	att.CompletedAt = nullFloatToTimePtr(completedEpoch)
+	att.UpdatedAt = epochToTime(updatedEpoch)
+	return att, nil
 }
 
 func scanGoal(sc scanner) (domain.Goal, error) {

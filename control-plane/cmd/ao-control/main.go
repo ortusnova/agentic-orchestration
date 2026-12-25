@@ -259,6 +259,10 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		// servers start listening!).
 		var tokenSvcRef *tokens.Service
 		egCfg := cfg
+		egCfg.Egress.MultiTenant = cfg.MultiTenant
+		if strings.TrimSpace(egCfg.Egress.DefaultTenantID) == "" {
+			egCfg.Egress.DefaultTenantID = cfg.DefaultTenantID
+		}
 		egCfg.Egress.ControlPlane = controlBaseURL
 		egCfg.Egress.ControlToken = resolvedControlToken
 		if strings.TrimSpace(egCfg.Egress.NonoPass) == "" && strings.TrimSpace(egCfg.Egress.NonoPassFile) == "/run/secrets/nono-pass" {

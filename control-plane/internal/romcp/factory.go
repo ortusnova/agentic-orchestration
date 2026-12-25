@@ -23,6 +23,13 @@ const ServerNameFactoryState = "factory-state"
 // directly from cp-egress's LLM metering store) without an extra HTTP round trip.
 type EgressUsageProvider func(ctx context.Context, job, workstreamID string) (any, error)
 
+// TenantEgressUsageProvider returns a live tenant-isolated spend/quota snapshot
+// in-process (bound strictly to the verified tenantID).
+type TenantEgressUsageProvider func(ctx context.Context, tenantID, job, workstreamID string) (any, error)
+
+// TenantRepoAllowFunc reports whether repo (owner/name) belongs to tenantID.
+type TenantRepoAllowFunc func(ctx context.Context, tenantID, repo string) (bool, error)
+
 // PlanningStateProvider returns read-only factory goals and OpenSpec plan
 // status in-process (for example in ao-control --role=all or --role=control)
 // without coupling romcp to control-plane persistence or HTTP packages.
@@ -42,31 +49,42 @@ type FactoryStateConfig struct {
 	PlanningProvider       PlanningStateProvider `json:"-"`
 
 	// Forge configures GitHub or Forgejo/Gitea read-only PR and CI inspection.
-	ForgeURL         string `json:"forge_url,omitempty"`
-	ForgeKind        string `json:"forge_kind,omitempty"` // "github", "forgejo", or "" (auto)
-	ForgeDefaultRepo string `json:"forge_default_repo,omitempty"`
-	ForgeToken       string `json:"-"`
-	ForgeTokenFile   string `json:"forge_token_file,omitempty"`
+	ForgeURL          string              `json:"forge_url,omitempty"`
+	ForgeKind         string              `json:"forge_kind,omitempty"` // "github", "forgejo", or "" (auto)
+	ForgeDefaultRepo  string              `json:"forge_default_repo,omitempty"`
+	ForgeToken        string              `json:"-"`
+	ForgeTokenFile    string              `json:"forge_token_file,omitempty"`
+	TenantRepos       map[string][]string `json:"tenant_repos,omitempty"`
+	TenantRepoAllowFn TenantRepoAllowFunc `json:"-"`
+	// ListPRsFn optionally delegates open PR listing to the control plane's
+	// canonical ports.ForgeProvider adapter instead of direct HTTP calls.
+	ListPRsFn func(ctx context.Context, owner, repo, state string, limit int) (any, error) `json:"-"`
 
 	// Zot configures an OCI Distribution / zot registry for image digest inspection.
-	ZotURL          string `json:"zot_url,omitempty"`
-	ZotToken        string `json:"-"`
-	ZotTokenFile    string `json:"zot_token_file,omitempty"`
-	ZotUsername     string `json:"zot_username,omitempty"`
-	ZotPassword     string `json:"-"`
-	ZotPasswordFile string `json:"zot_password_file,omitempty"`
+	ZotURL            string              `json:"zot_url,omitempty"`
+	ZotToken          string              `json:"-"`
+	ZotTokenFile      string              `json:"zot_token_file,omitempty"`
+	ZotUsername       string              `json:"zot_username,omitempty"`
+	ZotPassword       string              `json:"-"`
+	ZotPasswordFile   string              `json:"zot_password_file,omitempty"`
+	TenantZotPrefixes map[string][]string `json:"tenant_zot_prefixes,omitempty"`
 
 	// Hatchet configures Hatchet read-only workflow run inspection.
-	HatchetURL       string `json:"hatchet_url,omitempty"`
-	HatchetTenant    string `json:"hatchet_tenant,omitempty"`
-	HatchetToken     string `json:"-"`
-	HatchetTokenFile string `json:"hatchet_token_file,omitempty"`
+	HatchetURL       string            `json:"hatchet_url,omitempty"`
+	HatchetTenant    string            `json:"hatchet_tenant,omitempty"`
+	HatchetToken     string            `json:"-"`
+	HatchetTokenFile string            `json:"hatchet_token_file,omitempty"`
+	TenantHatchetMap map[string]string `json:"tenant_hatchet_map,omitempty"`
+	// ListHatchetRunsFn optionally delegates Hatchet run listing to the control
+	// plane's canonical ports.Orchestrator adapter.
+	ListHatchetRunsFn func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error) `json:"-"`
 
 	// EgressUsage configures read-only spend queries via HTTP or in-process callback.
-	EgressUsageURL       string `json:"egress_usage_url,omitempty"`
-	EgressUsageToken     string `json:"-"`
-	EgressUsageTokenFile string `json:"egress_usage_token_file,omitempty"`
-	EgressUsageProvider  EgressUsageProvider
+	EgressUsageURL            string `json:"egress_usage_url,omitempty"`
+	EgressUsageToken          string `json:"-"`
+	EgressUsageTokenFile      string `json:"egress_usage_token_file,omitempty"`
+	EgressUsageProvider       EgressUsageProvider
+	TenantEgressUsageProvider TenantEgressUsageProvider
 
 	MaxRequestBytes  int64
 	MaxResponseBytes int
@@ -79,25 +97,33 @@ type FactoryStateConfig struct {
 }
 
 type factoryClient struct {
+	multiTenant        bool
 	planningProvider   PlanningStateProvider
 	planningStoreURL   *url.URL
 	planningStoreToken string
 
-	forgeURL         *url.URL
-	forgeKind        string
-	forgeDefaultRepo string
-	forgeToken       string
+	forgeURL          *url.URL
+	forgeKind         string
+	forgeDefaultRepo  string
+	forgeToken        string
+	tenantRepos       map[string][]string
+	tenantRepoAllowFn TenantRepoAllowFunc
+	listPRsFn         func(ctx context.Context, owner, repo, state string, limit int) (any, error)
 
-	zotURL  *url.URL
-	zotAuth string
+	zotURL            *url.URL
+	zotAuth           string
+	tenantZotPrefixes map[string][]string
 
-	hatchetURL    *url.URL
-	hatchetTenant string
-	hatchetToken  string
+	hatchetURL        *url.URL
+	hatchetTenant     string
+	hatchetToken      string
+	tenantHatchetMap  map[string]string
+	listHatchetRunsFn func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error)
 
-	egressUsageURL      *url.URL
-	egressUsageToken    string
-	egressUsageProvider EgressUsageProvider
+	egressUsageURL            *url.URL
+	egressUsageToken          string
+	egressUsageProvider       EgressUsageProvider
+	tenantEgressUsageProvider TenantEgressUsageProvider
 
 	httpClient   *http.Client
 	redactor     *Redactor
@@ -157,14 +183,22 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	}
 
 	fc := &factoryClient{
-		planningProvider:    cfg.PlanningProvider,
-		planningStoreToken:  planToken,
-		forgeDefaultRepo:    strings.TrimSpace(cfg.ForgeDefaultRepo),
-		forgeToken:          forgeToken,
-		hatchetTenant:       strings.TrimSpace(cfg.HatchetTenant),
-		hatchetToken:        hatchetToken,
-		egressUsageToken:    egressToken,
-		egressUsageProvider: cfg.EgressUsageProvider,
+		multiTenant:               cfg.MultiTenant,
+		planningProvider:          cfg.PlanningProvider,
+		planningStoreToken:        planToken,
+		forgeDefaultRepo:          strings.TrimSpace(cfg.ForgeDefaultRepo),
+		forgeToken:                forgeToken,
+		tenantRepos:               cloneStringSliceMap(cfg.TenantRepos),
+		tenantRepoAllowFn:         cfg.TenantRepoAllowFn,
+		listPRsFn:                 cfg.ListPRsFn,
+		tenantZotPrefixes:         cloneStringSliceMap(cfg.TenantZotPrefixes),
+		hatchetTenant:             strings.TrimSpace(cfg.HatchetTenant),
+		hatchetToken:              hatchetToken,
+		tenantHatchetMap:          cloneStringMap(cfg.TenantHatchetMap),
+		listHatchetRunsFn:         cfg.ListHatchetRunsFn,
+		egressUsageToken:          egressToken,
+		egressUsageProvider:       cfg.EgressUsageProvider,
+		tenantEgressUsageProvider: cfg.TenantEgressUsageProvider,
 	}
 
 	if ps := strings.TrimSpace(cfg.PlanningStore); ps != "" {
@@ -431,9 +465,16 @@ func (c *factoryClient) doGetJSON(ctx context.Context, fullURL, authHeader strin
 
 // --- 1. get_goals ---
 
-func (c *factoryClient) getGoals(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) getGoals(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
+	}
+	tid, err := c.requireVerifiedTenant(id)
+	if err != nil {
+		return nil, err
+	}
+	if tid != "" {
+		ctx = ContextWithTenantID(ctx, tid)
 	}
 	statusFilter, err := optString(args, "status")
 	if err != nil {
@@ -464,6 +505,7 @@ func (c *factoryClient) getGoals(ctx context.Context, _ Identity, args map[strin
 	if c.planningStoreToken != "" {
 		auth = "Bearer " + c.planningStoreToken
 	}
+	headers := tenantHTTPHeaders(tid)
 	u := *c.planningStoreURL
 	u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/api/v1/goals"
 	q := url.Values{}
@@ -472,10 +514,10 @@ func (c *factoryClient) getGoals(ctx context.Context, _ Identity, args map[strin
 	}
 	q.Set("limit", strconv.Itoa(limit))
 	u.RawQuery = q.Encode()
-	status, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
+	status, data, err := c.doGetJSON(ctx, u.String(), auth, headers)
 	if err != nil && status == http.StatusNotFound {
 		u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/goals"
-		_, data, err = c.doGetJSON(ctx, u.String(), auth, nil)
+		_, data, err = c.doGetJSON(ctx, u.String(), auth, headers)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("planning_store goals: %w", err)
@@ -490,9 +532,16 @@ func (c *factoryClient) getGoals(ctx context.Context, _ Identity, args map[strin
 
 // --- 2. get_plan_status ---
 
-func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) getPlanStatus(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
+	}
+	tid, err := c.requireVerifiedTenant(id)
+	if err != nil {
+		return nil, err
+	}
+	if tid != "" {
+		ctx = ContextWithTenantID(ctx, tid)
 	}
 	changeFilter, err := optString(args, "change")
 	if err != nil {
@@ -527,6 +576,7 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 		if c.planningStoreToken != "" {
 			auth = "Bearer " + c.planningStoreToken
 		}
+		headers := tenantHTTPHeaders(tid)
 		u := *c.planningStoreURL
 		u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/api/v1/plan/status"
 		q := url.Values{}
@@ -538,10 +588,10 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 		}
 		q.Set("limit", strconv.Itoa(limit))
 		u.RawQuery = q.Encode()
-		status, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
+		status, data, err := c.doGetJSON(ctx, u.String(), auth, headers)
 		if err != nil && status == http.StatusNotFound {
 			u.Path = strings.TrimRight(c.planningStoreURL.Path, "/") + "/plan/status"
-			_, data, err = c.doGetJSON(ctx, u.String(), auth, nil)
+			_, data, err = c.doGetJSON(ctx, u.String(), auth, headers)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("planning_store plan status: %w", err)
@@ -555,13 +605,50 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, _ Identity, args map[
 
 // --- 3. list_prs ---
 
-func (c *factoryClient) resolveForgeRepo(args map[string]any) (string, string, error) {
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		ck, cv := strings.TrimSpace(k), strings.TrimSpace(v)
+		if ck != "" && cv != "" {
+			out[ck] = cv
+		}
+	}
+	return out
+}
+
+func tenantHTTPHeaders(tid string) map[string]string {
+	if strings.TrimSpace(tid) == "" {
+		return nil
+	}
+	return map[string]string{"X-Tenant-ID": strings.TrimSpace(tid)}
+}
+
+func (c *factoryClient) requireVerifiedTenant(id Identity) (string, error) {
+	tid := strings.TrimSpace(id.TenantID)
+	if c.multiTenant && tid == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required on factory-state in multi-tenant mode", ErrForbidden)
+	}
+	return tid, nil
+}
+
+func (c *factoryClient) resolveForgeRepo(ctx context.Context, id Identity, args map[string]any) (string, string, error) {
+	tid, err := c.requireVerifiedTenant(id)
+	if err != nil {
+		return "", "", err
+	}
 	repo, err := optString(args, "repo")
 	if err != nil {
 		return "", "", err
 	}
 	if repo == "" {
-		repo = c.forgeDefaultRepo
+		if c.multiTenant && len(c.tenantRepos[tid]) > 0 {
+			repo = c.tenantRepos[tid][0]
+		} else if !c.multiTenant {
+			repo = c.forgeDefaultRepo
+		}
 	}
 	if repo == "" {
 		return "", "", fmt.Errorf("%w: missing required %q (owner/repo)", ErrBadArgs, "repo")
@@ -569,8 +656,44 @@ func (c *factoryClient) resolveForgeRepo(args map[string]any) (string, string, e
 	if strings.Contains(repo, "..") || !reForgeRepo.MatchString(repo) {
 		return "", "", fmt.Errorf("%w: repo %q must match owner/repo", ErrBadArgs, repo)
 	}
+	if c.multiTenant {
+		allowed, err := c.isTenantRepoAllowed(ctx, tid, repo)
+		if err != nil {
+			return "", "", fmt.Errorf("verify tenant repository ownership: %w", err)
+		}
+		if !allowed {
+			return "", "", fmt.Errorf("%w: repository %q is not owned by tenant %q", ErrForbidden, repo, tid)
+		}
+	}
 	owner, name, _ := strings.Cut(repo, "/")
 	return owner, name, nil
+}
+
+func (c *factoryClient) isTenantRepoAllowed(ctx context.Context, tenantID, repo string) (bool, error) {
+	if containsCaseFold(c.tenantRepos[tenantID], repo) {
+		return true, nil
+	}
+	if c.tenantRepoAllowFn != nil {
+		return c.tenantRepoAllowFn(ctx, tenantID, repo)
+	}
+	return false, nil
+}
+
+func ociRepoMatchesPrefix(repo, prefix string) bool {
+	p := strings.Trim(strings.TrimSpace(prefix), "/")
+	if p == "" {
+		return false
+	}
+	return repo == p || strings.HasPrefix(repo, p+"/")
+}
+
+func ociRepoAllowed(repo string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if ociRepoMatchesPrefix(repo, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *factoryClient) forgeAuthAndHeaders() (string, map[string]string) {
@@ -591,14 +714,14 @@ func (c *factoryClient) forgeAuthAndHeaders() (string, map[string]string) {
 	return auth, nil
 }
 
-func (c *factoryClient) listPRs(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) listPRs(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
-	if c.forgeURL == nil {
+	if c.forgeURL == nil && c.listPRsFn == nil {
 		return unconfiguredBackend("forge", "forge backend is not configured"), nil
 	}
-	owner, repo, err := c.resolveForgeRepo(args)
+	owner, repo, err := c.resolveForgeRepo(ctx, id, args)
 	if err != nil {
 		return nil, err
 	}
@@ -618,6 +741,9 @@ func (c *factoryClient) listPRs(ctx context.Context, _ Identity, args map[string
 	limit, err := optInt(args, "limit", 30, 1, 100)
 	if err != nil {
 		return nil, err
+	}
+	if c.listPRsFn != nil && state == "open" {
+		return c.listPRsFn(ctx, owner, repo, state, limit)
 	}
 
 	u := *c.forgeURL
@@ -691,7 +817,7 @@ func normalizePR(m map[string]any) map[string]any {
 
 // --- 4. get_ci_status ---
 
-func (c *factoryClient) getCIStatus(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) getCIStatus(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
@@ -705,7 +831,7 @@ func (c *factoryClient) getCIStatus(ctx context.Context, _ Identity, args map[st
 	if c.forgeURL == nil {
 		return unconfiguredBackend("forge", "forge backend is not configured"), nil
 	}
-	owner, repo, err := c.resolveForgeRepo(args)
+	owner, repo, err := c.resolveForgeRepo(ctx, id, args)
 	if err != nil {
 		return nil, err
 	}
@@ -829,9 +955,20 @@ func deriveOverallState(checks []map[string]any) string {
 
 const ociManifestAccept = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json"
 
-func (c *factoryClient) listZotDigests(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) listZotDigests(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet, http.MethodHead); err != nil {
 		return nil, err
+	}
+	tid, err := c.requireVerifiedTenant(id)
+	if err != nil {
+		return nil, err
+	}
+	var allowedPrefixes []string
+	if c.multiTenant {
+		allowedPrefixes = c.tenantZotPrefixes[tid]
+		if len(allowedPrefixes) == 0 {
+			return nil, fmt.Errorf("%w: zot registry access is not configured for tenant %q", ErrForbidden, tid)
+		}
 	}
 	repo, err := optString(args, "repository")
 	if err != nil {
@@ -840,6 +977,9 @@ func (c *factoryClient) listZotDigests(ctx context.Context, _ Identity, args map
 	if repo != "" {
 		if strings.Contains(repo, "..") || !reOCIRepo.MatchString(repo) {
 			return nil, fmt.Errorf("%w: invalid OCI repository %q", ErrBadArgs, repo)
+		}
+		if c.multiTenant && !ociRepoAllowed(repo, allowedPrefixes) {
+			return nil, fmt.Errorf("%w: OCI repository %q is outside tenant %q allowed prefixes", ErrForbidden, repo, tid)
 		}
 	}
 	tag, err := optString(args, "tag")
@@ -875,6 +1015,15 @@ func (c *factoryClient) listZotDigests(ctx context.Context, _ Identity, args map
 		var repos []any
 		if obj, ok := data.(map[string]any); ok {
 			repos, _ = obj["repositories"].([]any)
+		}
+		if c.multiTenant {
+			filtered := make([]any, 0, len(repos))
+			for _, rawRepo := range repos {
+				if s, ok := rawRepo.(string); ok && ociRepoAllowed(s, allowedPrefixes) {
+					filtered = append(filtered, s)
+				}
+			}
+			repos = filtered
 		}
 		truncated := false
 		if len(repos) > limit {
@@ -974,16 +1123,37 @@ func (c *factoryClient) headZotManifest(ctx context.Context, repo, tag string) (
 
 // --- 6. list_hatchet_runs ---
 
-func (c *factoryClient) listHatchetRuns(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
-	tenant, err := optString(args, "tenant")
+	tid, err := c.requireVerifiedTenant(id)
 	if err != nil {
 		return nil, err
 	}
-	if tenant == "" {
-		tenant = c.hatchetTenant
+	callerTenant, err := optString(args, "tenant")
+	if err != nil {
+		return nil, err
+	}
+	// Never allow caller-supplied tenant overrides to pivot across tenants.
+	var hatchetTenant string
+	if c.multiTenant {
+		if callerTenant != "" && callerTenant != tid && callerTenant != c.tenantHatchetMap[tid] {
+			return nil, fmt.Errorf("%w: tenant override %q is forbidden in multi-tenant mode", ErrForbidden, callerTenant)
+		}
+		if mapped := c.tenantHatchetMap[tid]; mapped != "" {
+			hatchetTenant = mapped
+		} else {
+			hatchetTenant = c.hatchetTenant
+		}
+	} else {
+		if callerTenant != "" && c.hatchetTenant != "" && callerTenant != c.hatchetTenant {
+			return nil, fmt.Errorf("%w: tenant override %q does not match configured hatchet_tenant", ErrForbidden, callerTenant)
+		}
+		hatchetTenant = c.hatchetTenant
+		if hatchetTenant == "" {
+			hatchetTenant = callerTenant
+		}
 	}
 	workflowID, err := optString(args, "workflow_id")
 	if err != nil {
@@ -997,22 +1167,34 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, _ Identity, args ma
 	if err != nil {
 		return nil, err
 	}
+	if c.listHatchetRunsFn != nil {
+		if hatchetTenant == "" {
+			return nil, fmt.Errorf("%w: hatchet_tenant is not configured", ErrBadArgs)
+		}
+		if strings.Contains(hatchetTenant, "..") || strings.ContainsAny(hatchetTenant, `/\?#%`+" \t\r\n") {
+			return nil, fmt.Errorf("%w: invalid tenant %q", ErrBadArgs, hatchetTenant)
+		}
+		return c.listHatchetRunsFn(ctx, hatchetTenant, tid, statusFilter, workflowID, limit)
+	}
 	if c.hatchetURL == nil {
 		return unconfiguredBackend("hatchet", "hatchet backend is not configured"), nil
 	}
-	if tenant == "" {
-		return nil, fmt.Errorf("%w: missing required %q (or configure hatchet_tenant)", ErrBadArgs, "tenant")
+	if hatchetTenant == "" {
+		return nil, fmt.Errorf("%w: hatchet_tenant is not configured", ErrBadArgs)
 	}
-	if strings.Contains(tenant, "..") || strings.ContainsAny(tenant, `/\?#%`+" \t\r\n") {
-		return nil, fmt.Errorf("%w: invalid tenant %q", ErrBadArgs, tenant)
+	if strings.Contains(hatchetTenant, "..") || strings.ContainsAny(hatchetTenant, `/\?#%`+" \t\r\n") {
+		return nil, fmt.Errorf("%w: invalid tenant %q", ErrBadArgs, hatchetTenant)
 	}
 
 	u := *c.hatchetURL
-	u.Path = strings.TrimRight(c.hatchetURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(tenant) + "/workflow-runs"
+	u.Path = strings.TrimRight(c.hatchetURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(hatchetTenant) + "/workflow-runs"
 	q := url.Values{}
 	q.Set("limit", strconv.Itoa(limit))
 	q.Set("since", time.Now().UTC().Add(-7*24*time.Hour).Format(time.RFC3339))
 	q.Set("only_tasks", "false")
+	if c.multiTenant {
+		q.Add("additional_metadata", "tenant_id:"+tid)
+	}
 	if workflowID != "" {
 		q.Set("workflow_ids", workflowID)
 	}
@@ -1051,6 +1233,13 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, _ Identity, args ma
 		if !ok {
 			continue
 		}
+		if c.multiTenant && c.tenantHatchetMap[tid] == "" {
+			// Defense in depth when sharing one Hatchet tenant: drop any run
+			// whose additionalMetadata does not match the caller's verified tenant.
+			if !hatchetRunMatchesTenant(m, tid) {
+				continue
+			}
+		}
 		runID := m["id"]
 		if runID == nil {
 			if meta, ok := m["metadata"].(map[string]any); ok {
@@ -1077,18 +1266,39 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, _ Identity, args ma
 	return map[string]any{
 		"configured": true,
 		"available":  true,
-		"tenant":     tenant,
+		"tenant":     hatchetTenant,
 		"runs":       runs,
-		"total":      len(rawRuns),
+		"total":      len(runs),
 		"truncated":  len(rawRuns) > len(runs),
 	}, nil
 }
 
+func hatchetRunMatchesTenant(m map[string]any, tid string) bool {
+	if am, ok := m["additionalMetadata"].(map[string]any); ok {
+		if v, ok := am["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tid) {
+			return true
+		}
+	}
+	if inp, ok := m["input"].(map[string]any); ok {
+		if v, ok := inp["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tid) {
+			return true
+		}
+	}
+	return false
+}
+
 // --- 7. get_egress_spend ---
 
-func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *factoryClient) getEgressSpend(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
+	}
+	tid, err := c.requireVerifiedTenant(id)
+	if err != nil {
+		return nil, err
+	}
+	if tid != "" {
+		ctx = ContextWithTenantID(ctx, tid)
 	}
 	job, err := optString(args, "job")
 	if err != nil {
@@ -1099,6 +1309,19 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map
 		return nil, err
 	}
 
+	if c.tenantEgressUsageProvider != nil {
+		snap, err := c.tenantEgressUsageProvider(ctx, tid, job, workstreamID)
+		if err != nil {
+			return nil, fmt.Errorf("egress usage snapshot: %w", err)
+		}
+		return map[string]any{
+			"configured": true,
+			"available":  true,
+			"source":     "in_process",
+			"tenant_id":  tid,
+			"usage":      snap,
+		}, nil
+	}
 	if c.egressUsageProvider != nil {
 		snap, err := c.egressUsageProvider(ctx, job, workstreamID)
 		if err != nil {
@@ -1108,6 +1331,7 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map
 			"configured": true,
 			"available":  true,
 			"source":     "in_process",
+			"tenant_id":  tid,
 			"usage":      snap,
 		}, nil
 	}
@@ -1120,6 +1344,9 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map
 		u.Path = strings.TrimRight(u.Path, "/") + "/v1/usage"
 	}
 	q := url.Values{}
+	if tid != "" {
+		q.Set("tenant_id", tid)
+	}
 	if job != "" {
 		q.Set("job", job)
 	}
@@ -1132,7 +1359,7 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map
 	if c.egressUsageToken != "" {
 		auth = "Bearer " + c.egressUsageToken
 	}
-	_, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
+	_, data, err := c.doGetJSON(ctx, u.String(), auth, tenantHTTPHeaders(tid))
 	if err != nil {
 		return nil, fmt.Errorf("egress spend query: %w", err)
 	}
@@ -1140,6 +1367,7 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, _ Identity, args map
 		"configured": true,
 		"available":  true,
 		"source":     "http",
+		"tenant_id":  tid,
 		"usage":      data,
 	}, nil
 }

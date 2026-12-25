@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -251,7 +252,8 @@ func boolToInt(b bool) int {
 func randomHex(nBytes int) string {
 	buf := make([]byte, nBytes)
 	if _, err := rand.Read(buf); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 16)
+		// Fail closed: never fall back to predictable timestamps for IDs.
+		panic(fmt.Sprintf("crypto/rand.Read failed: %v", err))
 	}
 	return hex.EncodeToString(buf)
 }

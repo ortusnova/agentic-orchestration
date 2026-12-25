@@ -113,6 +113,9 @@ func buildWorkflowInput(req TriggerRequest) map[string]any {
 		"desired_worker_labels": req.DesiredWorkerLabels,
 		"input":                 req.Spec,
 	}
+	if req.TenantID != "" {
+		input["tenant_id"] = req.TenantID
+	}
 	if req.AttemptToken != "" {
 		input["attempt_token"] = req.AttemptToken
 	}

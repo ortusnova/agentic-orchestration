@@ -26,7 +26,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -64,6 +63,7 @@ type (
 	EpicFilter               = tenant.EpicFilter
 	StoryFilter              = tenant.StoryFilter
 	ApprovalAuditFilter      = tenant.ApprovalAuditFilter
+	ApprovalPolicy           = tenant.ApprovalPolicy
 	HITLApprovalFilter       = tenant.HITLApprovalFilter
 	GateResolution           = tenant.GateResolution
 	DeliveryFilter           = tenant.DeliveryFilter
@@ -81,6 +81,8 @@ type (
 	UsageFilter              = tenant.UsageFilter
 	UsageAggregate           = tenant.UsageAggregate
 	QuotaWindowFilter        = tenant.QuotaWindowFilter
+	ExecutionAttemptFilter   = tenant.ExecutionAttemptFilter
+	ProviderRouteFilter      = tenant.ProviderRouteFilter
 )
 
 // NewPlanSyncer constructs a tenant-scoped OpenSpec PlanSyncer backed by runner.
@@ -137,10 +139,10 @@ type Store struct {
 	localLocksMu sync.Mutex
 	localLocks   map[int64]struct{}
 
-	// Re-entrancy guard for single-connection SQLite transactions (and
-	// context-propagated re-entrancy across all dialects).
-	sqliteTxActive atomic.Bool
-	sqliteTxOwner  atomic.Int64
+	// Re-entrancy guard tracking active transactions per goroutine across ALL
+	// dialects (PostgreSQL and SQLite), complemented by context-propagated
+	// WithActiveTxContext checks.
+	activeTxGoroutines sync.Map
 }
 
 var reMigrationFile = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
@@ -457,14 +459,15 @@ func (s *Store) System(ctx context.Context, fn func(system.Repos) error) (retErr
 	if fn == nil {
 		return domain.NewError(domain.ErrCodeValidation, "store system callback is nil")
 	}
-	if isActiveTx(ctx) || s.isSameGoroutineSQLiteTx() {
+	if isActiveTx(ctx) || s.isSameGoroutineActiveTx() {
 		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	txCtx := WithActiveTxContext(ctx)
+	tx, err := s.db.BeginTx(txCtx, nil)
 	if err != nil {
 		return fmt.Errorf("begin system tx: %w", err)
 	}
-	releaseOwner := s.acquireSQLiteTxOwner()
+	releaseOwner := s.acquireActiveTxOwner()
 	committed := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -517,7 +520,7 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	if err := cleanTenant.Validate(); err != nil {
 		return err
 	}
-	if isActiveTx(ctx) || s.isSameGoroutineSQLiteTx() {
+	if isActiveTx(ctx) || s.isSameGoroutineActiveTx() {
 		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
 	}
 
@@ -525,11 +528,12 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	if readOnly {
 		opts = &sql.TxOptions{ReadOnly: true}
 	}
-	tx, err := s.db.BeginTx(ctx, opts)
+	txCtx := WithActiveTxContext(ctx)
+	tx, err := s.db.BeginTx(txCtx, opts)
 	if err != nil {
 		return fmt.Errorf("begin tenant tx: %w", err)
 	}
-	releaseOwner := s.acquireSQLiteTxOwner()
+	releaseOwner := s.acquireActiveTxOwner()
 	committed := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -544,7 +548,7 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	}()
 
 	if s.dialect == DialectPostgres {
-		if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", string(cleanTenant)); err != nil {
+		if _, err := tx.ExecContext(txCtx, "SELECT set_config('app.tenant_id', $1, true)", string(cleanTenant)); err != nil {
 			return fmt.Errorf("bind postgres app.tenant_id: %w", err)
 		}
 	}
@@ -564,23 +568,23 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	return nil
 }
 
-func (s *Store) isSameGoroutineSQLiteTx() bool {
-	if s.dialect != DialectSQLite || !s.sqliteTxActive.Load() {
+func (s *Store) isSameGoroutineActiveTx() bool {
+	gid := currentGoroutineID()
+	if gid == 0 {
 		return false
 	}
-	owner := s.sqliteTxOwner.Load()
-	return owner != 0 && owner == currentGoroutineID()
+	_, active := s.activeTxGoroutines.Load(gid)
+	return active
 }
 
-func (s *Store) acquireSQLiteTxOwner() func() {
-	if s.dialect != DialectSQLite {
+func (s *Store) acquireActiveTxOwner() func() {
+	gid := currentGoroutineID()
+	if gid == 0 {
 		return func() {}
 	}
-	s.sqliteTxOwner.Store(currentGoroutineID())
-	s.sqliteTxActive.Store(true)
+	s.activeTxGoroutines.Store(gid, struct{}{})
 	return func() {
-		s.sqliteTxActive.Store(false)
-		s.sqliteTxOwner.Store(0)
+		s.activeTxGoroutines.Delete(gid)
 	}
 }
 
@@ -643,30 +647,40 @@ func (s *Store) now() time.Time {
 }
 
 // Migrate idempotently applies any pending embedded SQL migrations for the
-// active dialect. Compatible with existing CNPG schema_migrations tables.
+// active dialect. Compatible with existing CNPG schema_migrations tables and
+// least-privilege NOBYPASSRLS runtime roles (when migrations are already
+// applied by an admin/migration role, Migrate succeeds without requiring DDL
+// CREATE privileges on the schema).
 func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	tsType := "REAL"
-	if s.dialect == DialectPostgres {
-		tsType = "DOUBLE PRECISION"
-	}
-	createTableSQL := fmt.Sprintf(`
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version    INTEGER PRIMARY KEY,
-			name       TEXT NOT NULL,
-			applied_at %s NOT NULL
-		)
-	`, tsType)
-	if _, err := s.db.ExecContext(ctx, createTableSQL); err != nil {
-		return fmt.Errorf("ensure schema_migrations: %w", err)
+	migs, err := LoadMigrations(s.dialect)
+	if err != nil {
+		return err
 	}
 
 	applied := make(map[int]struct{})
-	rows, err := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
-	if err != nil {
-		return fmt.Errorf("query schema_migrations: %w", err)
+	rows, qErr := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if qErr != nil {
+		tsType := "REAL"
+		if s.dialect == DialectPostgres {
+			tsType = "DOUBLE PRECISION"
+		}
+		createTableSQL := fmt.Sprintf(`
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+				version    INTEGER PRIMARY KEY,
+				name       TEXT NOT NULL,
+				applied_at %s NOT NULL
+			)
+		`, tsType)
+		if _, err := s.db.ExecContext(ctx, createTableSQL); err != nil {
+			return fmt.Errorf("ensure schema_migrations: %w", err)
+		}
+		rows, err = s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+		if err != nil {
+			return fmt.Errorf("query schema_migrations: %w", err)
+		}
 	}
 	for rows.Next() {
 		var ver int
@@ -681,11 +695,6 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("iterate schema_migrations: %w", err)
 	}
 	_ = rows.Close()
-
-	migs, err := LoadMigrations(s.dialect)
-	if err != nil {
-		return err
-	}
 
 	for _, mig := range migs {
 		if _, done := applied[mig.Version]; done {

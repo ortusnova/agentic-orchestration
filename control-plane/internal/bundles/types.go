@@ -26,6 +26,15 @@ const (
 	// NamespaceCheckpoints stores cross-worker interactive workspace checkpoints
 	// (/api/v1/checkpoints/).
 	NamespaceCheckpoints Namespace = "checkpoints"
+	// NamespaceTranscripts stores tenant-scoped acp-broker session transcripts
+	// (/v1/workstreams/{ws}/sessions/{sess}).
+	NamespaceTranscripts Namespace = "transcripts"
+	// NamespaceSnapshots stores tenant-scoped acp-broker workspace resume
+	// snapshots (/v1/snapshots).
+	NamespaceSnapshots Namespace = "snapshots"
+
+	// DefaultTenantID is the single-tenant compatibility tenant identifier.
+	DefaultTenantID = "default"
 
 	// BundlesPrefix is the HTTP route prefix for Git seed/snapshot bundles.
 	BundlesPrefix = "/api/v1/bundles/"
@@ -44,6 +53,54 @@ const (
 	maxKeyLength   = 256
 	maxKeySegments = 6
 )
+
+// GrantInfo describes a verified dynamic bearer token grant returned by
+// HandlerConfig.IntrospectGrant.
+type GrantInfo struct {
+	Active    bool
+	TenantID  string
+	Job       string
+	SessionID string
+}
+
+type tenantContextKey struct{}
+
+// ContextWithTenant returns a derived context carrying a verified tenant ID.
+func ContextWithTenant(ctx context.Context, tenantID string) context.Context {
+	return context.WithValue(ctx, tenantContextKey{}, strings.TrimSpace(tenantID))
+}
+
+// TenantFromContext extracts a tenant ID attached via ContextWithTenant.
+func TenantFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	v, ok := ctx.Value(tenantContextKey{}).(string)
+	if !ok {
+		return "", false
+	}
+	return v, true
+}
+
+// SanitizeTenantID validates a tenant identifier as a single safe path segment,
+// rejecting empty values, traversal, slashes, percent encodings, and control chars.
+func SanitizeTenantID(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", fmt.Errorf("%w: tenant_id must be non-empty without surrounding whitespace", ErrInvalidKey)
+	}
+	if strings.ContainsAny(raw, `/\%`) || strings.Contains(raw, "..") {
+		return "", fmt.Errorf("%w: forbidden characters in tenant_id %q", ErrInvalidKey, raw)
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: control character in tenant_id", ErrInvalidKey)
+		}
+	}
+	if !keySegmentRe.MatchString(raw) {
+		return "", fmt.Errorf("%w: invalid tenant_id %q", ErrInvalidKey, raw)
+	}
+	return raw, nil
+}
 
 var (
 	// ErrNotFound indicates the requested bundle or checkpoint does not exist.
@@ -90,7 +147,7 @@ type Store interface {
 // ValidateNamespace checks that ns is a supported storage namespace.
 func ValidateNamespace(ns Namespace) error {
 	switch ns {
-	case NamespaceBundles, NamespaceCheckpoints:
+	case NamespaceBundles, NamespaceCheckpoints, NamespaceTranscripts, NamespaceSnapshots:
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported namespace %q", ErrInvalidKey, ns)

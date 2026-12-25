@@ -12,7 +12,10 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
-var _ ports.ForgeProvider = (*GitHubProvider)(nil)
+var (
+	_ ports.ForgeProvider = (*GitHubProvider)(nil)
+	_ ports.OpenPRClient  = (*GitHubProvider)(nil)
+)
 
 // GitHubProvider implements ports.ForgeProvider for the GitHub REST API and
 // GitHub pull_request webhooks.
@@ -99,6 +102,31 @@ func (p *GitHubProvider) CommitMessage(ctx context.Context, repository, sha stri
 		return "", err
 	}
 	return decodeCommitMessage(domain.ForgeKindGitHub, raw)
+}
+
+// ListOpenPulls returns open pull requests for owner/repo ordered by recent update.
+func (p *GitHubProvider) ListOpenPulls(ctx context.Context, owner, repo string, limit int) ([]ports.OpenPullRequest, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d",
+		p.http.baseURL, url.PathEscape(owner), url.PathEscape(repo), limit)
+	raw, _, err := p.http.doGet(ctx, endpoint, p.setHeaders)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOpenPullRequests(domain.ForgeKindGitHub, raw)
+}
+
+// PullFiles returns the file paths modified by PR number on GitHub.
+func (p *GitHubProvider) PullFiles(ctx context.Context, owner, repo string, number int) ([]string, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=100",
+		p.http.baseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	raw, _, err := p.http.doGet(ctx, endpoint, p.setHeaders)
+	if err != nil {
+		return nil, err
+	}
+	return decodePullFiles(domain.ForgeKindGitHub, raw)
 }
 
 // VerifyWebhookSignature verifies the GitHub X-Hub-Signature-256 HMAC-SHA256

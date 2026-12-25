@@ -449,6 +449,51 @@ func decodeCommitMessage(kind domain.ForgeKind, raw []byte) (string, error) {
 	return stringFromMap(doc, "message"), nil
 }
 
+func decodeOpenPullRequests(kind domain.ForgeKind, raw []byte) ([]ports.OpenPullRequest, error) {
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, &ports.ForgeError{Forge: kind, Message: "invalid open pull list JSON", Cause: err}
+	}
+	out := make([]ports.OpenPullRequest, 0, len(items))
+	for _, m := range items {
+		pr := ports.OpenPullRequest{
+			Number:    intFromMap(m, "number"),
+			Title:     stringFromMap(m, "title"),
+			HTMLURL:   stringFromMap(m, "html_url"),
+			UpdatedAt: stringFromMap(m, "updated_at"),
+		}
+		if d, ok := m["draft"].(bool); ok {
+			pr.Draft = d
+		}
+		if u, ok := m["user"].(map[string]any); ok {
+			pr.Author = stringFromMap(u, "login")
+		}
+		if h, ok := m["head"].(map[string]any); ok {
+			pr.HeadBranch = stringFromMap(h, "ref")
+			pr.HeadSHA = stringFromMap(h, "sha")
+		}
+		if b, ok := m["base"].(map[string]any); ok {
+			pr.BaseBranch = stringFromMap(b, "ref")
+		}
+		out = append(out, pr)
+	}
+	return out, nil
+}
+
+func decodePullFiles(kind domain.ForgeKind, raw []byte) ([]string, error) {
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, &ports.ForgeError{Forge: kind, Message: "invalid pull files JSON", Cause: err}
+	}
+	out := make([]string, 0, len(items))
+	for _, m := range items {
+		if fn := stringFromMap(m, "filename"); fn != "" {
+			out = append(out, fn)
+		}
+	}
+	return out, nil
+}
+
 func extractRepoFullName(payload map[string]any) string {
 	if repoObj, ok := payload["repository"].(map[string]any); ok {
 		return strings.TrimSpace(stringFromMap(repoObj, "full_name"))

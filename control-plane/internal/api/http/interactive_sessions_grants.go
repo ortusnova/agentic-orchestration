@@ -418,8 +418,14 @@ func sessionToDTO(s domain.Session, activeGrants []domain.SessionGrant) SessionD
 	if meta == nil {
 		meta = map[string]any{}
 	}
+	mode := s.Mode
+	if mode == "" {
+		mode = domain.SessionModeInteractive
+	}
 	dto := SessionDTO{
 		ID:                 s.ID,
+		Mode:               mode,
+		WorkstreamID:       s.WorkstreamID,
 		OwnerPrincipal:     s.OwnerPrincipal,
 		OwnerKey:           s.OwnerKey,
 		OwnerGroups:        groups,
