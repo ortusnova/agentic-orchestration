@@ -17,7 +17,11 @@ RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
 FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff AS node
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG TARGETARCH
 ARG REVISION=unknown
+ARG UV_VERSION=0.13.6
+ARG UV_SHA256_AMD64=f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645
+ARG UV_SHA256_ARM64=229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d
 LABEL org.opencontainers.image.title="ao-sandbox" \
       org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
       org.opencontainers.image.revision="${REVISION}"
@@ -39,8 +43,21 @@ RUN apt-get update \
       tar \
       unzip \
       xz-utils \
- && pip install --no-cache-dir --break-system-packages 'uv>=0.9' \
  && rm -rf /var/lib/apt/lists/* \
+ && set -eu; \
+    arch="${TARGETARCH:-$(uname -m)}"; \
+    case "${arch}" in \
+      amd64|x86_64) uv_triple="x86_64-unknown-linux-gnu"; uv_sum="${UV_SHA256_AMD64}" ;; \
+      arm64|aarch64) uv_triple="aarch64-unknown-linux-gnu"; uv_sum="${UV_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture for uv: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    test -n "${uv_sum}"; \
+    curl -fsSLo /tmp/uv.tgz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_triple}.tar.gz"; \
+    printf '%s  /tmp/uv.tgz\n' "${uv_sum}" | sha256sum -c -; \
+    tar --no-same-owner -xzf /tmp/uv.tgz -C /usr/local/bin --strip-components=1; \
+    chmod 0755 /usr/local/bin/uv /usr/local/bin/uvx; \
+    rm -f /tmp/uv.tgz; \
+    /usr/local/bin/uv --version \
  && groupadd --gid 1000 sandbox \
  && useradd --uid 1000 --gid 1000 --home-dir /workspace --no-create-home --shell /bin/bash sandbox \
  && install -d -o 1000 -g 1000 -m 0755 /workspace /run/worker \

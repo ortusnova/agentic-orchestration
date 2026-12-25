@@ -62,19 +62,39 @@ stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linu
 	@set -euo pipefail; \
 	mkdir -p "$(STAGE_DIR)"; \
 	rm -f "$(STAGE_DIR)/.tag"; \
-	need_worker_daemon=0; need_ao_control=0; need_acp_broker=0; need_org_context=0; \
+	need_worker_daemon=0; need_ao_control=0; need_ao_control_ui=0; need_acp_broker=0; need_org_context=0; \
 	for img in $(IMAGES); do \
 	  case $$img in \
 	    worker-daemon) need_worker_daemon=1 ;; \
 	    ao-acp) need_ao_control=1 ;; \
+	    ao-control) need_ao_control=1; need_ao_control_ui=1 ;; \
 	    ao-sandbox) need_acp_broker=1 ;; \
 	    org-context) need_org_context=1 ;; \
-	    ao-control) ;; \
 	  esac; \
 	done; \
 	if [[ $$need_ao_control == 1 ]]; then \
-	  echo "== building linux/$(TARGET_ARCH) ao-control"; \
-	  (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/ao-control" ./cmd/ao-control); \
+	  if [[ $$need_ao_control_ui == 1 ]]; then \
+	    if command -v npm >/dev/null 2>&1; then \
+	      echo "== building workbench/frontend SPA for staged ao-control"; \
+	      (cd "$(ROOT)/workbench/frontend" && npm ci --no-audit --no-fund && npx vite build --logLevel warn); \
+	      dist_bak=$$(mktemp -d); \
+	      cp -a "$(CURDIR)/internal/web_ui/dist" "$$dist_bak/dist"; \
+	      restore_dist() { rm -rf "$(CURDIR)/internal/web_ui/dist" && cp -a "$$dist_bak/dist" "$(CURDIR)/internal/web_ui/dist" && rm -rf "$$dist_bak"; }; \
+	      trap restore_dist EXIT; \
+	      rm -rf "$(CURDIR)/internal/web_ui/dist"; \
+	      cp -a "$(ROOT)/workbench/frontend/dist" "$(CURDIR)/internal/web_ui/dist"; \
+	      echo "== building linux/$(TARGET_ARCH) ao-control (with embedded SPA)"; \
+	      (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/ao-control" ./cmd/ao-control); \
+	      restore_dist; \
+	      trap - EXIT; \
+	    else \
+	      echo "== npm unavailable on host; skipping staged ao-control so ao-control.Dockerfile builds embedded SPA"; \
+	      rm -f "$(STAGE_DIR)/ao-control"; \
+	    fi; \
+	  else \
+	    echo "== building linux/$(TARGET_ARCH) ao-control"; \
+	    (cd "$(CURDIR)" && CGO_ENABLED=0 GOOS=linux GOARCH="$(TARGET_ARCH)" GOWORK=off go build -trimpath -ldflags "-s -w" -o "$(STAGE_DIR)/ao-control" ./cmd/ao-control); \
+	  fi; \
 	fi; \
 	if [[ $$need_worker_daemon == 1 ]]; then \
 	  echo "== building linux/$(TARGET_ARCH) worker-daemon"; \

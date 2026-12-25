@@ -144,10 +144,11 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 		return string(b)
 	}
 
-	// 1. ao-control.Dockerfile: embedded Vite dist, static ao-control, unmodified nono, zero Python/Node/SSH in final stage.
+	// 1. ao-control.Dockerfile: embedded Vite dist, static ao-control (with /staged fast-path), unmodified nono, zero Python/Node/SSH in final stage.
 	aoControl := readDF("ao-control.Dockerfile")
 	for _, want := range []string{
 		"COPY --from=frontend /src/workbench/frontend/dist/ control-plane/internal/web_ui/dist/",
+		"[ -x /staged/ao-control ]",
 		"COPY --from=nono /usr/bin/nono /usr/local/bin/nono",
 		"ghcr.io/nolabs-ai/nono:",
 		"USER 10001:10001",
@@ -225,7 +226,7 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 		}
 	}
 
-	// 5. ao-sandbox.Dockerfile: non-root UID 1000, dev toolchain, zero SSH or cp-probe.
+	// 5. ao-sandbox.Dockerfile: non-root UID 1000, dev toolchain, pinned SHA256 uv, zero SSH or cp-probe.
 	sandboxBody := stripComments(readDF("ao-sandbox.Dockerfile"))
 	for _, want := range []string{
 		"USER 1000:1000",
@@ -235,13 +236,16 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 		"git",
 		"ripgrep",
 		"shellcheck",
-		"uv>=0.9",
+		"ARG UV_VERSION=",
+		"ARG UV_SHA256_AMD64=",
+		"ARG UV_SHA256_ARM64=",
+		"sha256sum -c -",
 	} {
 		if !strings.Contains(sandboxBody, want) {
 			t.Errorf("ao-sandbox.Dockerfile missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"openssh-client", "cp-probe"} {
+	for _, forbidden := range []string{"openssh-client", "cp-probe", "uv>=0.9"} {
 		if strings.Contains(sandboxBody, forbidden) {
 			t.Errorf("ao-sandbox.Dockerfile must not contain %q", forbidden)
 		}

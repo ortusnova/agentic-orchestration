@@ -18,13 +18,15 @@ ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY pkg/ pkg/
 COPY control-plane/go.mod control-plane/go.sum* control-plane/
-RUN cd control-plane && go mod download
+RUN cd control-plane && ([ -x /staged/ao-control ] || go mod download)
 COPY control-plane/ control-plane/
 RUN rm -rf control-plane/internal/web_ui/dist
 COPY --from=frontend /src/workbench/frontend/dist/ control-plane/internal/web_ui/dist/
-RUN mkdir -p /out \
- && cd control-plane \
- && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/ao-control ./cmd/ao-control
+RUN mkdir -p /out && if [ -x /staged/ao-control ]; then \
+      cp /staged/ao-control /out/ao-control; \
+    else \
+      cd control-plane && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/ao-control ./cmd/ao-control; \
+    fi
 
 FROM ghcr.io/nolabs-ai/nono:0.84.0@sha256:a9597cbe13e04655a07cc139dd05bb8872c8664f35979d737212caf883f38c98 AS nono
 
