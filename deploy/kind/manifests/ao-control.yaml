@@ -355,9 +355,9 @@ spec:
       nodePort: 30793
       protocol: TCP
 ---
-# Per-tenant Kubernetes namespace allowlist for /mcp/ro/cluster-ro in
-# -multi-tenant=true mode. Tenant B is intentionally omitted so cluster-ro
-# remains fail-closed 403 for unconfigured tenants.
+# Per-tenant Kubernetes namespace & repository allowlists for /mcp/ro/* in
+# -multi-tenant=true mode. Tenant B is intentionally omitted so both cluster-ro
+# and factory-state repo access remain fail-closed for unconfigured tenants.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -372,6 +372,11 @@ data:
       "cluster": {
         "tenant_namespaces": {
           "tenant-a": ["ao-dev", "agent-sandboxes"]
+        }
+      },
+      "factory_state": {
+        "tenant_repos": {
+          "tenant-a": ["demo/sample-app", "demo/sample-specs"]
         }
       }
     }
