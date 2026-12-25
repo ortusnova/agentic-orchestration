@@ -248,9 +248,21 @@ func validateWorkClassConfigJSON(raw string) error {
 			if !ok {
 				return NewError(ErrCodeValidation, fmt.Sprintf("config_json.gates.%s must be a string", gateName))
 			}
-			switch strings.TrimSpace(gs) {
-			case "auto", "human_pr", "signed_approval", "human_hitl":
-			default:
+			trimmedGate := strings.TrimSpace(gs)
+			valid := false
+			switch gateName {
+			case "pre_execute":
+				switch trimmedGate {
+				case "auto", "deny", "human_approval", "signed_approval":
+					valid = true
+				}
+			case "ship":
+				switch trimmedGate {
+				case "auto_merge", "auto_merge_main", "deny", "human_approval", "pr_review", "report_only", "signed_approval":
+					valid = true
+				}
+			}
+			if !valid {
 				return NewError(ErrCodeValidation, fmt.Sprintf("config_json.gates.%s has invalid policy %q", gateName, gs))
 			}
 		}

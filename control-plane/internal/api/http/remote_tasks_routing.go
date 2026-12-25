@@ -436,7 +436,7 @@ func (s *RemoteTaskService) evaluatePolicy(
 		return workclass.WorkClass{}, nil, false, err
 	}
 
-	spawnDec := s.evaluator.CheckSpawn(workclass.SpawnRequest{
+	spawnDec := eval.CheckSpawn(workclass.SpawnRequest{
 		WorkClassID:  wc.ID,
 		ActiveRuns:   activeCount,
 		SpawnDepth:   spawnDepth,
