@@ -27,7 +27,8 @@ const (
 	maxForgeRateLimitBackoff     = 3600 * time.Second
 	defaultForgeHTTPTimeout      = forge.DefaultHTTPTimeout
 	maxForgeResponseBytes        = forge.MaxResponseBytes
-	storyBranchPrefix            = "sortie/"
+	storyBranchPrefix            = "ao/"
+	legacyStoryBranchPrefix      = "sortie/"
 )
 
 var (
@@ -122,6 +123,10 @@ func ExtractPRStoryAttributions(
 		if pk := planKeyFromBranchSuffix(suffix); pk != "" {
 			add(pk, domain.AttributionBranch)
 		}
+	} else if suffix, ok := strings.CutPrefix(headBranch, legacyStoryBranchPrefix); ok {
+		if pk := planKeyFromBranchSuffix(suffix); pk != "" {
+			add(pk, domain.AttributionBranch)
+		}
 	}
 
 	for _, pk := range extractStoryTrailers(pr.Body) {
@@ -193,6 +198,7 @@ type ForgeSyncConfig struct {
 	Repositories        []string
 	TenantID            domain.TenantID
 	MultiTenant         bool
+	UseTenantCatalog    bool
 	TenantBindings      []TenantForgeBinding
 	DeliveredByProvider func() map[string][]string
 	ProjectForPlanKey   func(planKey, repository string) string
@@ -219,6 +225,7 @@ type ForgeSyncService struct {
 	repositories        []string
 	tenantID            domain.TenantID
 	multiTenant         bool
+	useTenantCatalog    bool
 	tenantBindings      []normalizedTenantForgeBinding
 	deliveredByProvider func() map[string][]string
 	projectForPlanKey   func(planKey, repository string) string
@@ -302,8 +309,9 @@ func NewForgeSyncService(cfg ForgeSyncConfig) (*ForgeSyncService, error) {
 
 	tenantID := cfg.TenantID.Normalized()
 	if cfg.MultiTenant {
-		if tenantID.IsEmpty() && len(bindings) == 0 {
-			return nil, domain.NewError(domain.ErrCodeValidation, "multi-tenant forge sync requires TenantID or TenantBindings")
+		_, hasSystemStore := cfg.Store.(SystemStore)
+		if tenantID.IsEmpty() && len(bindings) == 0 && (!cfg.UseTenantCatalog || !hasSystemStore) {
+			return nil, domain.NewError(domain.ErrCodeValidation, "multi-tenant forge sync requires TenantID, TenantBindings, or UseTenantCatalog with a SystemStore")
 		}
 		if !tenantID.IsEmpty() {
 			if err := tenantID.Validate(); err != nil {
@@ -327,6 +335,7 @@ func NewForgeSyncService(cfg ForgeSyncConfig) (*ForgeSyncService, error) {
 		repositories:        repos,
 		tenantID:            tenantID,
 		multiTenant:         cfg.MultiTenant,
+		useTenantCatalog:    cfg.UseTenantCatalog,
 		tenantBindings:      bindings,
 		deliveredByProvider: cfg.DeliveredByProvider,
 		projectForPlanKey:   cfg.ProjectForPlanKey,
@@ -1160,7 +1169,17 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 			if t.Status != domain.TenantStatusActive {
 				continue
 			}
-			results, err := s.PollAll(ContextWithTenantID(ctx, t.ID), nil)
+			tenantRepos := s.tenantDBRepositories(ctx, t.ID)
+			if len(tenantRepos) == 0 {
+				if s.multiTenant {
+					continue
+				}
+				tenantRepos = s.repositories
+			}
+			if len(tenantRepos) == 0 {
+				continue
+			}
+			results, err := s.PollAll(ContextWithTenantID(ctx, t.ID), tenantRepos)
 			if err != nil {
 				s.log.Warn("forge poll cycle failed",
 					slog.String("tenant_id", string(t.ID)),
@@ -1181,6 +1200,48 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// tenantDBRepositories loads enabled owner/repo slugs registered for tenantID
+// in the tenant catalog repositories table.
+func (s *ForgeSyncService) tenantDBRepositories(ctx context.Context, tenantID domain.TenantID) []string {
+	var rows []domain.RepositoryRecord
+	if err := s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+		var listErr error
+		rows, listErr = repos.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
+		return listErr
+	}); err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		owner, repo, ok := ParseRepoSlug(r.Slug)
+		if !ok {
+			continue
+		}
+		slug := owner + "/" + repo
+		if _, dup := seen[slug]; dup {
+			continue
+		}
+		seen[slug] = struct{}{}
+		out = append(out, slug)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// HasDynamicTargets reports whether the service has static repositories,
+// tenant bindings, or a multi-tenant DB catalog store to poll.
+func (s *ForgeSyncService) HasDynamicTargets() bool {
+	if s == nil || s.client == nil {
+		return false
+	}
+	if len(s.repositories) > 0 || len(s.tenantBindings) > 0 {
+		return true
+	}
+	_, hasSys := s.store.(SystemStore)
+	return s.multiTenant && s.useTenantCatalog && hasSys
 }
 
 // ---------------------------------------------------------------------------

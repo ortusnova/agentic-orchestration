@@ -237,7 +237,23 @@ func (s *RemoteTaskService) evaluatePolicy(
 	args map[string]any,
 	caller domain.Principal,
 ) (workclass.WorkClass, []string, bool, error) {
-	if s.evaluator == nil || s.evaluator.Catalog() == nil {
+	eval := s.evaluator
+	if s.workClassResolver != nil {
+		if tid, err := tenantIDFromContext(ctx, s.defaultTenantID); err == nil && !tid.IsEmpty() {
+			tenantCat, rerr := s.workClassResolver(ctx, tid)
+			if rerr != nil {
+				return workclass.WorkClass{}, nil, false, &RemoteTaskError{
+					Status:  http.StatusServiceUnavailable,
+					Code:    "policy_unavailable",
+					Message: s.redactor.Scrub("failed to resolve tenant workclass catalog: " + rerr.Error()),
+				}
+			}
+			if tenantCat != nil {
+				eval = workclass.NewPolicyEvaluator(tenantCat)
+			}
+		}
+	}
+	if eval == nil || eval.Catalog() == nil {
 		msg := "workclasses.json policy catalog is not loaded; refusing dispatch fail-closed"
 		if s.catalogErr != "" {
 			msg += " (" + s.catalogErr + ")"
@@ -257,7 +273,7 @@ func (s *RemoteTaskService) evaluatePolicy(
 			Message: "workclass is required",
 		}
 	}
-	wc, ok := s.evaluator.Catalog().Get(wcID)
+	wc, ok := eval.Catalog().Get(wcID)
 	if !ok {
 		return workclass.WorkClass{}, nil, false, &RemoteTaskError{
 			Status:  http.StatusForbidden,
@@ -304,7 +320,7 @@ func (s *RemoteTaskService) evaluatePolicy(
 
 	repo := firstNonEmpty(stringArg(args, "repo"), stringArg(args, "repository"))
 	if trigger := stringArg(args, "trigger"); trigger != "" {
-		dec := s.evaluator.CheckTrigger(workclass.TriggerRequest{
+		dec := eval.CheckTrigger(workclass.TriggerRequest{
 			WorkClassID: wc.ID,
 			Trigger:     workclass.Trigger(trigger),
 			Repo:        repo,
@@ -336,7 +352,7 @@ func (s *RemoteTaskService) evaluatePolicy(
 		entries = append(entries, workclass.DiffEntry{Path: p})
 	}
 	if len(entries) > 0 {
-		pathDec := s.evaluator.CheckPaths(workclass.PathCheckRequest{
+		pathDec := eval.CheckPaths(workclass.PathCheckRequest{
 			WorkClassID:                wc.ID,
 			Repo:                       repo,
 			Entries:                    entries,

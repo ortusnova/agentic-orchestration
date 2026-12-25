@@ -34,12 +34,18 @@ const (
 
 // MCPRouteDeps groups dependencies for RegisterMCPRoutes.
 type MCPRouteDeps struct {
-	RemoteTasks     *RemoteTaskService
-	SpanEmitter     SpanEmitter
-	Redactor        *SecretRedactor
-	MaxRequestBytes int64
-	RequestTimeout  time.Duration
-	Logger          *slog.Logger
+	RemoteTasks *RemoteTaskService
+	// WorkstreamWorkerHandler optionally handles worker-sandbox requests on
+	// /mcp/workstream carrying the worker identity header (e.g.
+	// workstream.MCPServer), avoiding colliding ServeMux registrations while
+	// keeping operator/OIDC requests on RemoteTaskService.
+	WorkstreamWorkerHandler http.Handler
+	WorkerIdentityHeader    string
+	SpanEmitter             SpanEmitter
+	Redactor                *SecretRedactor
+	MaxRequestBytes         int64
+	RequestTimeout          time.Duration
+	Logger                  *slog.Logger
 }
 
 // RegisterMCPRoutes mounts unified Streamable HTTP MCP JSON-RPC 2.0 endpoints:
@@ -77,9 +83,26 @@ func RegisterMCPRoutes(mux *http.ServeMux, auth *Authenticator, deps MCPRouteDep
 		log:      log,
 	}
 
+	workerHeader := strings.TrimSpace(deps.WorkerIdentityHeader)
+	if workerHeader == "" {
+		workerHeader = "X-Sortie-Worker-Identity"
+	}
+
 	mux.Handle("POST /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleRemotePost)))
 	mux.Handle("GET /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
-	mux.Handle("POST /mcp/workstream", auth.Authenticate(http.HandlerFunc(h.handleWorkstreamPost)))
+	wsPost := auth.Authenticate(http.HandlerFunc(h.handleWorkstreamPost))
+	if deps.WorkstreamWorkerHandler != nil {
+		wsHandler := deps.WorkstreamWorkerHandler
+		mux.Handle("POST /mcp/workstream", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(r.Header.Get(workerHeader)) != "" {
+				wsHandler.ServeHTTP(w, r)
+				return
+			}
+			wsPost.ServeHTTP(w, r)
+		}))
+	} else {
+		mux.Handle("POST /mcp/workstream", wsPost)
+	}
 	mux.Handle("GET /mcp/workstream", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
 }
 

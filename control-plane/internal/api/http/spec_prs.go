@@ -3,12 +3,9 @@ package apihttp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -17,6 +14,8 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/forge"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 var (
@@ -72,6 +71,11 @@ type SpecPRClient interface {
 // SpecStoreRepoResolver resolves the spec store checkout path and optional
 // configured "owner/repo" slug for a project query parameter.
 type SpecStoreRepoResolver func(project string) (storePath string, configuredRepo string, found bool)
+
+// TenantSpecStoreRepoResolver is the tenant-scoped counterpart of
+// SpecStoreRepoResolver used in multi-tenant mode to ensure each tenant only
+// queries spec PRs for repositories owned by that tenant.
+type TenantSpecStoreRepoResolver func(ctx context.Context, tenantID domain.TenantID, project string) (storePath string, configuredRepo string, found bool)
 
 // ParseRepoSlug parses "owner/repo" or a GitHub/Forgejo HTTPS/SSH remote URL
 // into (owner, repo, true).
@@ -213,10 +217,32 @@ func RegisterSpecPRRoutes(
 	resolver SpecStoreRepoResolver,
 	client SpecPRClient,
 ) {
+	var tenantResolver TenantSpecStoreRepoResolver
+	if resolver != nil {
+		tenantResolver = func(_ context.Context, _ domain.TenantID, project string) (string, string, bool) {
+			return resolver(project)
+		}
+	}
+	RegisterTenantSpecPRRoutes(mux, auth, tenantResolver, client)
+}
+
+// RegisterTenantSpecPRRoutes mounts GET /api/v1/spec-prs on mux with explicit
+// tenant-scoped repository resolution.
+func RegisterTenantSpecPRRoutes(
+	mux *http.ServeMux,
+	auth *Authenticator,
+	resolver TenantSpecStoreRepoResolver,
+	client SpecPRClient,
+) {
 	if auth == nil {
 		return
 	}
 	mux.Handle("GET /api/v1/spec-prs", auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, tenantID, ok := requirePrincipalTenant(w, r)
+		if !ok {
+			return
+		}
+		ctx := ContextWithTenantID(r.Context(), tenantID)
 		q := r.URL.Query()
 		project := strings.TrimSpace(q.Get("project"))
 		limit := 30
@@ -231,7 +257,7 @@ func RegisterSpecPRRoutes(
 
 		var storePath, configuredRepo string
 		if resolver != nil {
-			sp, cr, found := resolver(project)
+			sp, cr, found := resolver(ctx, tenantID, project)
 			if project != "" && !found {
 				writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", project))
 				return
@@ -239,7 +265,7 @@ func RegisterSpecPRRoutes(
 			storePath, configuredRepo = sp, cr
 		}
 
-		res, err := ListSpecPRs(r.Context(), client, storePath, configuredRepo, limit)
+		res, err := ListSpecPRs(ctx, client, storePath, configuredRepo, limit)
 		if err != nil {
 			if _, isForge := errors.AsType[*ForgeError](err); isForge {
 				writeError(w, http.StatusBadGateway, "forge_error", err.Error())
@@ -252,152 +278,60 @@ func RegisterSpecPRRoutes(
 	})))
 }
 
-// HTTPSpecPRClient implements SpecPRClient against GitHub or Forgejo REST APIs.
+// HTTPSpecPRClient implements SpecPRClient by delegating directly to the
+// canonical control-plane/internal/forge ports.OpenPRClient adapter.
 type HTTPSpecPRClient struct {
-	kind    domain.ForgeKind
-	baseURL string
-	token   string
-	client  *http.Client
+	kind   domain.ForgeKind
+	client ports.OpenPRClient
 }
 
-// NewHTTPSpecPRClient builds an HTTPSpecPRClient for github or forgejo.
+// NewHTTPSpecPRClient builds an HTTPSpecPRClient for github or forgejo backed
+// by control-plane/internal/forge.
 func NewHTTPSpecPRClient(kind domain.ForgeKind, baseURL, token string, client *http.Client) (*HTTPSpecPRClient, error) {
-	if !domain.IsValidForgeKind(kind) {
-		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid forge kind %q", kind))
+	prov, err := forge.NewProvider(kind, baseURL, token, client)
+	if err != nil {
+		return nil, err
 	}
-	cleanURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if cleanURL == "" {
-		if kind == domain.ForgeKindGitHub {
-			cleanURL = "https://api.github.com"
-		} else {
-			return nil, domain.NewError(domain.ErrCodeValidation, "forgejo requires a base URL")
-		}
-	}
-	if !strings.HasPrefix(cleanURL, "http://") && !strings.HasPrefix(cleanURL, "https://") {
-		return nil, domain.NewError(domain.ErrCodeValidation, "forge base URL must start with http:// or https://")
-	}
-	if client == nil {
-		client = &http.Client{Timeout: defaultForgeHTTPTimeout}
+	prClient, ok := prov.(ports.OpenPRClient)
+	if !ok {
+		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("forge provider %q does not support open PR inspection", kind))
 	}
 	return &HTTPSpecPRClient{
-		kind:    kind,
-		baseURL: cleanURL,
-		token:   strings.TrimSpace(token),
-		client:  client,
+		kind:   kind,
+		client: prClient,
 	}, nil
 }
 
 // ListOpenPulls returns open pull requests for owner/repo.
 func (c *HTTPSpecPRClient) ListOpenPulls(ctx context.Context, owner, repo string, limit int) ([]SpecPullRequest, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 30
+	if c == nil || c.client == nil {
+		return nil, &ForgeError{Forge: c.kind, Message: "spec PR client is not configured"}
 	}
-	var endpoint string
-	if c.kind == domain.ForgeKindGitHub {
-		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d",
-			c.baseURL, url.PathEscape(owner), url.PathEscape(repo), limit)
-	} else {
-		endpoint = fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls?state=open&sort=recentupdate&limit=%d",
-			c.baseURL, url.PathEscape(owner), url.PathEscape(repo), limit)
-	}
-	raw, err := c.doGet(ctx, endpoint)
+	raw, err := c.client.ListOpenPulls(ctx, owner, repo, limit)
 	if err != nil {
 		return nil, err
 	}
-	var items []map[string]any
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, &ForgeError{Forge: c.kind, Message: "invalid spec PR list JSON", Cause: err}
-	}
-	out := make([]SpecPullRequest, 0, len(items))
-	for _, m := range items {
-		pr := SpecPullRequest{
-			Number:    intFromMap(m, "number"),
-			Title:     stringFromMap(m, "title"),
-			HTMLURL:   stringFromMap(m, "html_url"),
-			UpdatedAt: stringFromMap(m, "updated_at"),
-		}
-		if d, ok := m["draft"].(bool); ok {
-			pr.Draft = d
-		}
-		if u, ok := m["user"].(map[string]any); ok {
-			pr.Author = stringFromMap(u, "login")
-		}
-		if h, ok := m["head"].(map[string]any); ok {
-			pr.HeadBranch = stringFromMap(h, "ref")
-			pr.HeadSHA = stringFromMap(h, "sha")
-		}
-		if b, ok := m["base"].(map[string]any); ok {
-			pr.BaseBranch = stringFromMap(b, "ref")
-		}
-		out = append(out, pr)
+	out := make([]SpecPullRequest, 0, len(raw))
+	for _, pr := range raw {
+		out = append(out, SpecPullRequest{
+			Number:     pr.Number,
+			Title:      pr.Title,
+			HTMLURL:    pr.HTMLURL,
+			Author:     pr.Author,
+			Draft:      pr.Draft,
+			HeadBranch: pr.HeadBranch,
+			HeadSHA:    pr.HeadSHA,
+			BaseBranch: pr.BaseBranch,
+			UpdatedAt:  pr.UpdatedAt,
+		})
 	}
 	return out, nil
 }
 
 // PullFiles returns the list of file paths modified by PR number.
 func (c *HTTPSpecPRClient) PullFiles(ctx context.Context, owner, repo string, number int) ([]string, error) {
-	var endpoint string
-	if c.kind == domain.ForgeKindGitHub {
-		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=100",
-			c.baseURL, url.PathEscape(owner), url.PathEscape(repo), number)
-	} else {
-		endpoint = fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/files?limit=100",
-			c.baseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	if c == nil || c.client == nil {
+		return nil, &ForgeError{Forge: c.kind, Message: "spec PR client is not configured"}
 	}
-	raw, err := c.doGet(ctx, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	var items []map[string]any
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, &ForgeError{Forge: c.kind, Message: "invalid spec PR files JSON", Cause: err}
-	}
-	out := make([]string, 0, len(items))
-	for _, m := range items {
-		if fn := stringFromMap(m, "filename"); fn != "" {
-			out = append(out, fn)
-		}
-	}
-	return out, nil
-}
-
-func (c *HTTPSpecPRClient) doGet(ctx context.Context, endpoint string) ([]byte, error) {
-	baseParsed, err := url.Parse(c.baseURL)
-	if err != nil {
-		return nil, &ForgeError{Forge: c.kind, Message: "invalid forge base URL", Cause: err}
-	}
-	targetParsed, err := url.Parse(endpoint)
-	if err != nil || !strings.EqualFold(targetParsed.Scheme, baseParsed.Scheme) || !strings.EqualFold(targetParsed.Host, baseParsed.Host) {
-		return nil, &ForgeError{Forge: c.kind, Message: "refused cross-origin forge endpoint"}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetParsed.String(), http.NoBody) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
-	if err != nil {
-		return nil, &ForgeError{Forge: c.kind, Message: "build request failed", Cause: err}
-	}
-	if c.kind == domain.ForgeKindGitHub {
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		if c.token != "" {
-			req.Header.Set("Authorization", "Bearer "+c.token)
-		}
-	} else {
-		req.Header.Set("Accept", "application/json")
-		if c.token != "" {
-			req.Header.Set("Authorization", "token "+c.token)
-		}
-	}
-	resp, err := c.client.Do(req) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
-	if err != nil {
-		return nil, &ForgeError{Forge: c.kind, Message: "request failed", Cause: err}
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxForgeResponseBytes))
-	if err != nil {
-		return nil, &ForgeError{Forge: c.kind, StatusCode: resp.StatusCode, Message: "read response failed", Cause: err}
-	}
-	if resp.StatusCode >= 400 {
-		return nil, &ForgeError{Forge: c.kind, StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d from forge", resp.StatusCode)}
-	}
-	return body, nil
+	return c.client.PullFiles(ctx, owner, repo, number)
 }

@@ -243,14 +243,19 @@ func writeSSEEvent(w http.ResponseWriter, event string, payload any) error {
 }
 
 func (r *ProjectRegistry) handleChangeRequirements(w http.ResponseWriter, req *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, req)
+	if !ok {
+		return
+	}
+	ctx := ContextWithTenantID(req.Context(), tenantID)
 	slug := strings.TrimSpace(req.PathValue("slug"))
-	ps, ok := r.lookup(slug)
-	if !ok || ps.cfg.Slug != slug {
+	pc, found := r.ResolveForTenant(ctx, tenantID, slug)
+	if !found || pc.Slug != slug {
 		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown project %q", slug))
 		return
 	}
 	change := strings.TrimSpace(req.PathValue("change"))
-	resp, err := loadChangeRequirements(ps.cfg.StorePath, change)
+	resp, err := loadChangeRequirements(pc.StorePath, change)
 	if err != nil {
 		if errors.Is(err, errUnknownChange) {
 			writeError(w, http.StatusNotFound, "unknown_change", fmt.Sprintf("no change %q in the store", change))

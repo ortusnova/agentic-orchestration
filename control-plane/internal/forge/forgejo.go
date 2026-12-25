@@ -12,7 +12,10 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
-var _ ports.ForgeProvider = (*ForgejoProvider)(nil)
+var (
+	_ ports.ForgeProvider = (*ForgejoProvider)(nil)
+	_ ports.OpenPRClient  = (*ForgejoProvider)(nil)
+)
 
 // ForgejoProvider implements ports.ForgeProvider for the Forgejo/Gitea REST API
 // and Forgejo/Gitea pull_request webhooks.
@@ -105,6 +108,31 @@ func (p *ForgejoProvider) CommitMessage(ctx context.Context, repository, sha str
 		return "", err
 	}
 	return decodeCommitMessage(domain.ForgeKindForgejo, raw)
+}
+
+// ListOpenPulls returns open pull requests for owner/repo ordered by recent update.
+func (p *ForgejoProvider) ListOpenPulls(ctx context.Context, owner, repo string, limit int) ([]ports.OpenPullRequest, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls?state=open&sort=recentupdate&limit=%d",
+		p.http.baseURL, url.PathEscape(owner), url.PathEscape(repo), limit)
+	raw, _, err := p.http.doGet(ctx, endpoint, p.setHeaders)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOpenPullRequests(domain.ForgeKindForgejo, raw)
+}
+
+// PullFiles returns the file paths modified by PR number on Forgejo/Gitea.
+func (p *ForgejoProvider) PullFiles(ctx context.Context, owner, repo string, number int) ([]string, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/files?limit=100",
+		p.http.baseURL, url.PathEscape(owner), url.PathEscape(repo), number)
+	raw, _, err := p.http.doGet(ctx, endpoint, p.setHeaders)
+	if err != nil {
+		return nil, err
+	}
+	return decodePullFiles(domain.ForgeKindForgejo, raw)
 }
 
 // VerifyWebhookSignature verifies X-Forgejo-Signature, X-Gitea-Signature,

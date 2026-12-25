@@ -42,6 +42,8 @@ type RouteSecurityOptions struct {
 	RequireCSRF bool
 	// Action labels audit events and trace spans (e.g. "story.approve", "flow.create").
 	Action string
+	// DeployEnv stamps deploy.env on emitted spans when non-empty.
+	DeployEnv string
 	// Observability optionally receives correlated trace spans and audit records.
 	Observability ports.ObservabilityProvider
 }
@@ -74,7 +76,7 @@ func (a *Authenticator) Protect(h http.Handler, opts RouteSecurityOptions) http.
 		mws = append(mws, a.RequireCSRF)
 	}
 	if opts.Observability != nil && opts.Action != "" {
-		mws = append(mws, WithObservabilityAudit(opts.Observability, opts.Action))
+		mws = append(mws, WithObservabilityAuditWithEnv(opts.Observability, opts.Action, opts.DeployEnv))
 	}
 	return Chain(h, mws...)
 }
@@ -118,21 +120,32 @@ func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
 // ports.TraceSpan for each handled HTTP request using the verified principal
 // and TenantID from r.Context().
 func WithObservabilityAudit(obs ports.ObservabilityProvider, action string) Middleware {
+	return WithObservabilityAuditWithEnv(obs, action, "")
+}
+
+// WithObservabilityAuditWithEnv records a correlated ports.AuditEvent and emits
+// a W3C traceparent-linked ports.TraceSpan carrying tenant.id, deploy.env,
+// workstream.id, job.id, and attempt when present.
+func WithObservabilityAuditWithEnv(obs ports.ObservabilityProvider, action, deployEnv string) Middleware {
 	return func(next http.Handler) http.Handler {
 		if obs == nil {
 			return next
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now().UTC()
+			tc := TraceContextFromRequest(r, "", "")
 			rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
 			end := time.Now().UTC()
 
 			p, _ := PrincipalFromContext(r.Context())
 			tid, _ := tenantIDFromContext(r.Context(), "")
-			traceID := r.Header.Get("X-Request-Id")
-			if tp := r.Header.Get("traceparent"); tp != "" {
-				traceID = tp
+			if tid.IsEmpty() && !p.TenantID.IsEmpty() {
+				tid = p.TenantID.Normalized()
+			}
+			traceID := tc.TraceID
+			if traceID == "" {
+				traceID = r.Header.Get("X-Request-Id")
 			}
 
 			obs.RecordAudit(r.Context(), ports.AuditEvent{
@@ -145,7 +158,7 @@ func WithObservabilityAudit(obs ports.ObservabilityProvider, action string) Midd
 				Principal:  p.Subject,
 				Roles:      p.Roles,
 				TraceID:    traceID,
-				RequestID:  r.Header.Get("X-Request-Id"),
+				RequestID:  tc.RequestID,
 				Duration:   end.Sub(start),
 			})
 
@@ -153,19 +166,38 @@ func WithObservabilityAudit(obs ports.ObservabilityProvider, action string) Midd
 			if rec.status >= 500 {
 				spanErr = http.StatusText(rec.status)
 			}
+			attrs := map[string]any{
+				"http.method":      r.Method,
+				"http.route":       r.URL.Path,
+				"http.status_code": rec.status,
+				"ao.action":        action,
+			}
+			if !tid.IsEmpty() {
+				attrs["tenant.id"] = string(tid)
+			}
+			if deployEnv != "" {
+				attrs["deploy.env"] = deployEnv
+			}
+			if wsID := firstNonEmpty(r.PathValue("workstream_id"), r.PathValue("ws"), r.URL.Query().Get("workstream_id"), r.Header.Get("X-Workstream-ID")); wsID != "" {
+				attrs["workstream.id"] = wsID
+			}
+			if jobID := firstNonEmpty(r.URL.Query().Get("job"), r.Header.Get("X-Job-ID")); jobID != "" {
+				attrs["job.id"] = jobID
+			}
+			if attempt := firstNonEmpty(r.URL.Query().Get("attempt"), r.Header.Get("X-Attempt")); attempt != "" {
+				attrs["attempt"] = attempt
+			}
 			_ = obs.EmitSpan(r.Context(), ports.TraceSpan{
 				Name:        "http." + action,
+				TraceID:     tc.TraceID,
+				SpanID:      tc.SpanID,
+				ParentID:    tc.ParentSpanID,
 				TenantID:    tid,
 				Principal:   p.Subject,
 				StartTime:   start,
 				EndTime:     end,
 				StatusError: spanErr,
-				Attributes: map[string]any{
-					"http.method":      r.Method,
-					"http.route":       r.URL.Path,
-					"http.status_code": rec.status,
-					"ao.action":        action,
-				},
+				Attributes:  attrs,
 			})
 		})
 	}

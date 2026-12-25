@@ -329,6 +329,7 @@ type projectState struct {
 // computation, PlanSync retry triggers, and live SSE event fan-out.
 type ProjectRegistry struct {
 	store           ProjectGraphStore
+	planSyncStore   store.TenantTxRunner
 	hatchet         HatchetReader
 	defaultTenantID domain.TenantID
 	multiTenant     bool
@@ -363,6 +364,7 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 	}
 	reg := &ProjectRegistry{
 		store:           cfg.Store,
+		planSyncStore:   cfg.PlanSyncStore,
 		hatchet:         cfg.Hatchet,
 		defaultTenantID: defaultTenant,
 		multiTenant:     cfg.MultiTenant,
@@ -437,6 +439,54 @@ func (r *ProjectRegistry) GetConfig(slug string) (ProjectConfig, bool) {
 		return ProjectConfig{}, false
 	}
 	return ps.cfg, true
+}
+
+// ResolveForTenant verifies that project (or the tenant's first project when
+// empty) is accessible to tenantID, checking tenant DB projects in multi-tenant
+// mode before falling back to declarative store configs.
+func (r *ProjectRegistry) ResolveForTenant(ctx context.Context, tenantID domain.TenantID, slug string) (ProjectConfig, bool) {
+	trimmed := strings.TrimSpace(slug)
+	if r.multiTenant && r.store != nil {
+		var dbProjects []domain.ProjectRecord
+		var dbRepos []domain.RepositoryRecord
+		_ = r.store.Read(ctx, tenantID, func(repos store.Repos) error {
+			var err error
+			dbProjects, err = repos.Catalog.ListProjects(ctx, store.ProjectFilter{})
+			if err != nil {
+				return err
+			}
+			dbRepos, _ = repos.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
+			return nil
+		})
+		if len(dbProjects) > 0 {
+			for _, p := range dbProjects {
+				if trimmed == "" || p.Slug == trimmed || p.ID == trimmed {
+					cfg := ProjectConfig{
+						Slug: p.Slug,
+						Name: p.Name,
+					}
+					if decl, ok := r.lookup(p.Slug); ok && decl.cfg.Slug == p.Slug {
+						cfg.StorePath = decl.cfg.StorePath
+						cfg.Repository = decl.cfg.Repository
+					}
+					if cfg.Repository == "" {
+						for _, repo := range dbRepos {
+							if repo.ProjectID == p.ID {
+								if owner, name, ok := ParseRepoSlug(repo.Slug); ok {
+									cfg.Repository = owner + "/" + name
+									break
+								}
+							}
+						}
+					}
+					return cfg, true
+				}
+			}
+			// Tenant has DB projects registered; refuse access to unregistered slugs.
+			return ProjectConfig{}, false
+		}
+	}
+	return r.GetConfig(trimmed)
 }
 
 func (r *ProjectRegistry) lookup(slug string) (*projectState, bool) {

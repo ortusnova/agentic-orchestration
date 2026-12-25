@@ -56,6 +56,9 @@ type FactoryStateConfig struct {
 	ForgeTokenFile    string              `json:"forge_token_file,omitempty"`
 	TenantRepos       map[string][]string `json:"tenant_repos,omitempty"`
 	TenantRepoAllowFn TenantRepoAllowFunc `json:"-"`
+	// ListPRsFn optionally delegates open PR listing to the control plane's
+	// canonical ports.ForgeProvider adapter instead of direct HTTP calls.
+	ListPRsFn func(ctx context.Context, owner, repo, state string, limit int) (any, error) `json:"-"`
 
 	// Zot configures an OCI Distribution / zot registry for image digest inspection.
 	ZotURL            string              `json:"zot_url,omitempty"`
@@ -72,6 +75,9 @@ type FactoryStateConfig struct {
 	HatchetToken     string            `json:"-"`
 	HatchetTokenFile string            `json:"hatchet_token_file,omitempty"`
 	TenantHatchetMap map[string]string `json:"tenant_hatchet_map,omitempty"`
+	// ListHatchetRunsFn optionally delegates Hatchet run listing to the control
+	// plane's canonical ports.Orchestrator adapter.
+	ListHatchetRunsFn func(ctx context.Context, tenantID, status, workflowID string, limit int) (any, error) `json:"-"`
 
 	// EgressUsage configures read-only spend queries via HTTP or in-process callback.
 	EgressUsageURL            string `json:"egress_usage_url,omitempty"`
@@ -102,15 +108,17 @@ type factoryClient struct {
 	forgeToken        string
 	tenantRepos       map[string][]string
 	tenantRepoAllowFn TenantRepoAllowFunc
+	listPRsFn         func(ctx context.Context, owner, repo, state string, limit int) (any, error)
 
 	zotURL            *url.URL
 	zotAuth           string
 	tenantZotPrefixes map[string][]string
 
-	hatchetURL       *url.URL
-	hatchetTenant    string
-	hatchetToken     string
-	tenantHatchetMap map[string]string
+	hatchetURL        *url.URL
+	hatchetTenant     string
+	hatchetToken      string
+	tenantHatchetMap  map[string]string
+	listHatchetRunsFn func(ctx context.Context, tenantID, status, workflowID string, limit int) (any, error)
 
 	egressUsageURL            *url.URL
 	egressUsageToken          string
@@ -182,10 +190,12 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		forgeToken:                forgeToken,
 		tenantRepos:               cloneStringSliceMap(cfg.TenantRepos),
 		tenantRepoAllowFn:         cfg.TenantRepoAllowFn,
+		listPRsFn:                 cfg.ListPRsFn,
 		tenantZotPrefixes:         cloneStringSliceMap(cfg.TenantZotPrefixes),
 		hatchetTenant:             strings.TrimSpace(cfg.HatchetTenant),
 		hatchetToken:              hatchetToken,
 		tenantHatchetMap:          cloneStringMap(cfg.TenantHatchetMap),
+		listHatchetRunsFn:         cfg.ListHatchetRunsFn,
 		egressUsageToken:          egressToken,
 		egressUsageProvider:       cfg.EgressUsageProvider,
 		tenantEgressUsageProvider: cfg.TenantEgressUsageProvider,
@@ -708,7 +718,7 @@ func (c *factoryClient) listPRs(ctx context.Context, id Identity, args map[strin
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
-	if c.forgeURL == nil {
+	if c.forgeURL == nil && c.listPRsFn == nil {
 		return unconfiguredBackend("forge", "forge backend is not configured"), nil
 	}
 	owner, repo, err := c.resolveForgeRepo(ctx, id, args)
@@ -731,6 +741,9 @@ func (c *factoryClient) listPRs(ctx context.Context, id Identity, args map[strin
 	limit, err := optInt(args, "limit", 30, 1, 100)
 	if err != nil {
 		return nil, err
+	}
+	if c.listPRsFn != nil && state == "open" {
+		return c.listPRsFn(ctx, owner, repo, state, limit)
 	}
 
 	u := *c.forgeURL
@@ -1153,6 +1166,9 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args m
 	limit, err := optInt(args, "limit", 50, 1, 200)
 	if err != nil {
 		return nil, err
+	}
+	if c.listHatchetRunsFn != nil {
+		return c.listHatchetRunsFn(ctx, tid, statusFilter, workflowID, limit)
 	}
 	if c.hatchetURL == nil {
 		return unconfiguredBackend("hatchet", "hatchet backend is not configured"), nil

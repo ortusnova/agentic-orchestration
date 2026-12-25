@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
 
@@ -146,8 +147,22 @@ func (r *ProjectRegistry) TriggerSyncRetry(ctx context.Context, slug string) (Sy
 	ps.syncStatus.State = "syncing"
 	ps.mu.Unlock()
 
-	if ps.syncer != nil {
-		summary, err := ps.syncer.SyncOnce(ctx)
+	syncer := ps.syncer
+	if syncer == nil && ps.cfg.StorePath != "" && r.planSyncStore != nil {
+		if tid, err := tenantIDFromContext(ctx, r.defaultTenantID); err == nil && !tid.IsEmpty() {
+			if dynSyncer, serr := store.NewPlanSyncer(r.planSyncStore, store.PlanSyncConfig{
+				TenantID:  tid,
+				Project:   ps.cfg.Slug,
+				StoreRoot: ps.cfg.StorePath,
+				Logger:    r.log,
+				Now:       r.nowFn,
+			}); serr == nil {
+				syncer = dynSyncer
+			}
+		}
+	}
+	if syncer != nil {
+		summary, err := syncer.SyncOnce(ctx)
 		ps.mu.Lock()
 		if err != nil {
 			ps.syncStatus.State = "failed"

@@ -180,9 +180,9 @@ func (rt *WorkLedgerRouter) RegisterRoutes(mux *http.ServeMux) {
 	// 2. Forge sync & HMAC webhooks
 	RegisterForgeSyncRoutes(mux, rt.auth, rt.forgeSync)
 
-	// 3. Spec PRs (read-only; retired 409 /approve)
-	RegisterSpecPRRoutes(mux, rt.auth, func(project string) (string, string, bool) {
-		pc, ok := rt.projects.GetConfig(project)
+	// 3. Spec PRs (read-only; retired 409 /approve), strictly tenant-scoped.
+	RegisterTenantSpecPRRoutes(mux, rt.auth, func(ctx context.Context, tenantID domain.TenantID, project string) (string, string, bool) {
+		pc, ok := rt.projects.ResolveForTenant(ctx, tenantID, project)
 		if !ok {
 			return "", "", false
 		}
@@ -400,10 +400,35 @@ func (rt *WorkLedgerRouter) matchesInternalBearer(authHeader string) bool {
 }
 
 func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r *http.Request) {
-	authorized := rt.matchesInternalBearer(r.Header.Get("Authorization"))
-	if !authorized {
+	authorized := false
+	var tenantID domain.TenantID
+	if rt.matchesInternalBearer(r.Header.Get("Authorization")) {
+		authorized = true
+		if rawTid := strings.TrimSpace(firstNonEmpty(r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Ortus-Tenant-ID"))); rawTid != "" {
+			tid := domain.TenantID(rawTid).Normalized()
+			if err := tid.Validate(); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_tenant", "invalid tenant header")
+				return
+			}
+			tenantID = tid
+		} else if !rt.multiTenant {
+			tenantID = rt.defaultTenantID
+			if tenantID.IsEmpty() {
+				tenantID = domain.DefaultTenantID
+			}
+		} else {
+			writeError(w, http.StatusForbidden, "tenant_required", "internal planning snapshot requires verified tenant header in multi-tenant mode")
+			return
+		}
+	} else {
 		r = rt.auth.ensureAuthenticated(r)
 		if p, ok := PrincipalFromContext(r.Context()); ok && p.CanOperate() {
+			tid, err := tenantIDFromPrincipal(p, rt.defaultTenantID)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			tenantID = tid
 			authorized = true
 		}
 	}
@@ -412,8 +437,9 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 		return
 	}
 
+	ctx := ContextWithTenantID(r.Context(), tenantID)
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
-	pc, ok := rt.projects.GetConfig(project)
+	pc, ok := rt.projects.ResolveForTenant(ctx, tenantID, project)
 	if !ok || pc.StorePath == "" {
 		writeError(w, http.StatusNotFound, "no_planning_store", "no planning store configured")
 		return

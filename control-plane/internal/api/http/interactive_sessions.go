@@ -18,7 +18,6 @@ import (
 )
 
 const (
-	defaultInteractiveModel       = "anthropic/claude-sonnet-4-5"
 	defaultSessionIdleTimeoutSecs = 900
 	defaultGrantTTLSeconds        = 900
 	maxBrokerResponseBytes        = 256 << 10
@@ -108,10 +107,8 @@ func (e *HTTPOTLPInteractiveExporter) EmitSpan(ctx context.Context, span OTLPSpa
 		attrs[k] = v
 	}
 	attrs["session.mode"] = SessionModeInteractive
-	attrs["langfuse.trace.metadata.session_mode"] = SessionModeInteractive
 	if span.SessionID != "" {
 		attrs["acp.session.id"] = span.SessionID
-		attrs["langfuse.session.id"] = span.SessionID
 	}
 	if span.Principal != "" {
 		attrs["ao.principal"] = span.Principal
@@ -172,6 +169,8 @@ type InteractiveSessionConfig struct {
 
 // CreateSessionRequest is the wire payload for POST /api/v1/sessions.
 type CreateSessionRequest struct {
+	Mode               domain.SessionMode           `json:"mode,omitempty"`
+	WorkstreamID       string                       `json:"workstream_id,omitempty"`
 	Profile            string                       `json:"profile"`
 	WorkspaceURI       string                       `json:"workspace_uri"`
 	Bindings           []filespolicy.BindingRequest `json:"bindings"`
@@ -189,34 +188,36 @@ type CreateSessionRequest struct {
 // SessionDTO is the JSON wire representation of a persisted interactive session,
 // matching workbench/src/workbench/interactive_sessions.py and ao_cli.py.
 type SessionDTO struct {
-	ID                 string           `json:"id"`
-	OwnerPrincipal     string           `json:"owner_principal"`
-	OwnerKey           string           `json:"owner_key"`
-	OwnerGroups        []string         `json:"owner_groups"`
-	Profile            string           `json:"profile"`
-	WorkClass          string           `json:"workclass"`
-	Status             string           `json:"status"`
-	WorkspaceURI       string           `json:"workspace_uri"`
-	WorkspaceBindings  []map[string]any `json:"workspace_bindings"`
-	Model              string           `json:"model"`
-	Provider           string           `json:"provider"`
-	Nested             bool             `json:"nested"`
-	Backend            string           `json:"backend"`
-	WorkerID           string           `json:"worker_id"`
-	HatchetRunID       string           `json:"hatchet_run_id"`
-	SandboxID          string           `json:"sandbox_id"`
-	BrokerURL          string           `json:"broker_url"`
-	ACPSessionID       string           `json:"acp_session_id"`
-	CheckpointRef      string           `json:"checkpoint_ref"`
-	CapabilityGrant    map[string]any   `json:"capability_grant"`
-	IdleTimeoutSeconds int              `json:"idle_timeout_seconds"`
-	LastActivityAt     float64          `json:"last_activity_at"`
-	HibernatedAt       *float64         `json:"hibernated_at"`
-	CreatedAt          float64          `json:"created_at"`
-	UpdatedAt          float64          `json:"updated_at"`
-	StoppedAt          *float64         `json:"stopped_at"`
-	Metadata           map[string]any   `json:"metadata"`
-	ActiveGrants       []GrantDTO       `json:"active_grants,omitempty"`
+	ID                 string             `json:"id"`
+	Mode               domain.SessionMode `json:"mode"`
+	WorkstreamID       string             `json:"workstream_id,omitempty"`
+	OwnerPrincipal     string             `json:"owner_principal"`
+	OwnerKey           string             `json:"owner_key"`
+	OwnerGroups        []string           `json:"owner_groups"`
+	Profile            string             `json:"profile"`
+	WorkClass          string             `json:"workclass"`
+	Status             string             `json:"status"`
+	WorkspaceURI       string             `json:"workspace_uri"`
+	WorkspaceBindings  []map[string]any   `json:"workspace_bindings"`
+	Model              string             `json:"model"`
+	Provider           string             `json:"provider"`
+	Nested             bool               `json:"nested"`
+	Backend            string             `json:"backend"`
+	WorkerID           string             `json:"worker_id"`
+	HatchetRunID       string             `json:"hatchet_run_id"`
+	SandboxID          string             `json:"sandbox_id"`
+	BrokerURL          string             `json:"broker_url"`
+	ACPSessionID       string             `json:"acp_session_id"`
+	CheckpointRef      string             `json:"checkpoint_ref"`
+	CapabilityGrant    map[string]any     `json:"capability_grant"`
+	IdleTimeoutSeconds int                `json:"idle_timeout_seconds"`
+	LastActivityAt     float64            `json:"last_activity_at"`
+	HibernatedAt       *float64           `json:"hibernated_at"`
+	CreatedAt          float64            `json:"created_at"`
+	UpdatedAt          float64            `json:"updated_at"`
+	StoppedAt          *float64           `json:"stopped_at"`
+	Metadata           map[string]any     `json:"metadata"`
+	ActiveGrants       []GrantDTO         `json:"active_grants,omitempty"`
 }
 
 // GrantDTO is the JSON wire representation of one interactive_session_grants record.
@@ -428,9 +429,6 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		clk = time.Now
 	}
 	defModel := strings.TrimSpace(cfg.DefaultModel)
-	if defModel == "" {
-		defModel = defaultInteractiveModel
-	}
 	brokerClient := cfg.BrokerClient
 	if brokerClient == nil {
 		brokerClient = &http.Client{Timeout: 30 * time.Second}

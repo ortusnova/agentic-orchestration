@@ -23,6 +23,7 @@ import (
 // BudgetOverrideRequest carries a validated operator budget override sent to
 // the egress metering plane (`POST /v1/budget-override`).
 type BudgetOverrideRequest struct {
+	TenantID     string  `json:"tenant_id,omitempty"`
 	Job          string  `json:"job,omitempty"`
 	WorkstreamID string  `json:"workstream_id,omitempty"`
 	AddUSD       float64 `json:"add_usd,omitempty"`
@@ -74,6 +75,7 @@ type EgressRouteDeps struct {
 	ACP                         ACPStatusClient
 	CheckProject                ProjectAccessChecker
 	RequireApproverForOverrides bool
+	RequireMFA                  bool
 	Redactor                    *SecretRedactor
 	Logger                      *slog.Logger
 }
@@ -103,7 +105,18 @@ func RegisterEgressRoutes(mux *http.ServeMux, auth *Authenticator, deps EgressRo
 
 	overrideRole := auth.RequireOperator
 	if deps.RequireApproverForOverrides {
-		overrideRole = auth.RequireApprover(false)
+		overrideRole = auth.RequireApprover(deps.RequireMFA)
+	} else if deps.RequireMFA {
+		overrideRole = func(next http.Handler) http.Handler {
+			return auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				p, ok := PrincipalFromContext(r.Context())
+				if !ok || !p.HasMFA() {
+					writeError(w, http.StatusForbidden, "mfa_required", "MFA step-up is required for budget overrides")
+					return
+				}
+				next.ServeHTTP(w, r)
+			}))
+		}
 	}
 
 	mux.Handle("GET /api/egress/usage", auth.RequireOperator(http.HandlerFunc(h.handleGlobalUsage)))
@@ -144,6 +157,9 @@ func NewHTTPEgressUsageClient(baseURL, bearerToken string, httpClient *http.Clie
 // Usage queries GET /v1/usage on the egress server.
 func (c *HTTPEgressUsageClient) Usage(ctx context.Context, job, workstreamID string) (map[string]any, error) {
 	q := url.Values{}
+	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		q.Set("tenant_id", string(tid))
+	}
 	if j := strings.TrimSpace(job); j != "" {
 		q.Set("job", j)
 	}
@@ -159,6 +175,11 @@ func (c *HTTPEgressUsageClient) Usage(ctx context.Context, job, workstreamID str
 
 // BudgetOverride submits POST /v1/budget-override on the egress server.
 func (c *HTTPEgressUsageClient) BudgetOverride(ctx context.Context, req BudgetOverrideRequest) (map[string]any, error) {
+	if strings.TrimSpace(req.TenantID) == "" {
+		if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+			req.TenantID = string(tid)
+		}
+	}
 	return doUpstreamJSON(ctx, c.client, http.MethodPost, c.baseURL+"/v1/budget-override", c.token, req, "cp-egress", "egress_unreachable", "egress_error")
 }
 
@@ -232,6 +253,10 @@ func doUpstreamJSON(
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
+	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		req.Header.Set("X-Tenant-ID", string(tid))
+		req.Header.Set("X-Ortus-Tenant-ID", string(tid))
+	}
 	//nolint:gosec // G704: upstream role base URL is server-configured and scheme-validated at startup.
 	resp, err := client.Do(req)
 	if err != nil {
@@ -290,8 +315,13 @@ type egressHandler struct {
 }
 
 func (h *egressHandler) handleGlobalUsage(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	ctx := ContextWithTenantID(r.Context(), tenantID)
 	q := r.URL.Query()
-	doc, err := h.fetchUsage(r.Context(), strings.TrimSpace(q.Get("job")), strings.TrimSpace(q.Get("workstream_id")))
+	doc, err := h.fetchUsage(ctx, strings.TrimSpace(q.Get("job")), strings.TrimSpace(q.Get("workstream_id")))
 	if err != nil {
 		h.writeUpstreamError(w, err)
 		return
@@ -300,13 +330,18 @@ func (h *egressHandler) handleGlobalUsage(w http.ResponseWriter, r *http.Request
 }
 
 func (h *egressHandler) handleProjectUsage(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	ctx := ContextWithTenantID(r.Context(), tenantID)
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	if slug == "" {
 		writeError(w, http.StatusBadRequest, "validation_error", "project slug is required")
 		return
 	}
 	if h.checkProject != nil {
-		exists, _, err := h.checkProject(r.Context(), slug)
+		exists, _, err := h.checkProject(ctx, slug)
 		if err != nil {
 			writeRedactedDomainError(w, err, h.redactor)
 			return
@@ -317,7 +352,7 @@ func (h *egressHandler) handleProjectUsage(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	q := r.URL.Query()
-	doc, err := h.fetchUsage(r.Context(), strings.TrimSpace(q.Get("job")), strings.TrimSpace(q.Get("workstream_id")))
+	doc, err := h.fetchUsage(ctx, strings.TrimSpace(q.Get("job")), strings.TrimSpace(q.Get("workstream_id")))
 	if err != nil {
 		h.writeUpstreamError(w, err)
 		return
@@ -330,13 +365,18 @@ func (h *egressHandler) handleGlobalOverride(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *egressHandler) handleProjectOverride(w http.ResponseWriter, r *http.Request) {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	ctx := ContextWithTenantID(r.Context(), tenantID)
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	if slug == "" {
 		writeError(w, http.StatusBadRequest, "validation_error", "project slug is required")
 		return
 	}
 	if h.checkProject != nil {
-		exists, readOnly, err := h.checkProject(r.Context(), slug)
+		exists, readOnly, err := h.checkProject(ctx, slug)
 		if err != nil {
 			writeRedactedDomainError(w, err, h.redactor)
 			return
@@ -358,11 +398,11 @@ func (h *egressHandler) applyOverrideRequest(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusNotImplemented, "egress_unconfigured", "egress metering backend is not configured")
 		return
 	}
-	principal, ok := PrincipalFromContext(r.Context())
+	principal, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return
 	}
+	ctx := ContextWithTenantID(r.Context(), tenantID)
 	raw, err := readLimitedBody(w, r, maxJSONBodyBytes)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
@@ -405,7 +445,8 @@ func (h *egressHandler) applyOverrideRequest(w http.ResponseWriter, r *http.Requ
 	}
 
 	operator := firstNonEmpty(principal.DisplayName(), principal.Email, principal.Key())
-	res, err := h.egress.BudgetOverride(r.Context(), BudgetOverrideRequest{
+	res, err := h.egress.BudgetOverride(ctx, BudgetOverrideRequest{
+		TenantID:     string(tenantID),
 		Job:          job,
 		WorkstreamID: ws,
 		AddUSD:       body.AddUSD,
