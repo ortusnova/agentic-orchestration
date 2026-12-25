@@ -230,7 +230,10 @@ func ValidateWorkspacesAgainstPolicy(req LeaseRequest, bindings []workspace.Bind
 	if wcID == workclass.WorkClassProdMutation {
 		return fmt.Errorf("%w: workclass %q is unconditionally forbidden", ErrPolicyDenied, wcID)
 	}
-	if wcID != "" && catalog != nil {
+	if wcID != "" {
+		if catalog == nil {
+			return fmt.Errorf("%w: workclass catalog is required to validate workclass %q", ErrPolicyDenied, wcID)
+		}
 		if _, found := catalog.Get(wcID); !found {
 			return fmt.Errorf("%w: unknown workclass %q", ErrPolicyDenied, wcID)
 		}

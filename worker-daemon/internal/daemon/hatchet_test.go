@@ -712,13 +712,24 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 		},
 	}
 
+	ctrlTok := baseCfg.Hatchet.TokenFile
 	// Default production config stays egress-routed against api.github.com / github.com.
-	prodSCM, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	prodSCM, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok)
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(default): %v", err)
 	}
 	if !prodSCM.EgressRouted || prodSCM.EgressProxyURL != "http://ao-egress:7691" || prodSCM.AllowAnonymous {
 		t.Fatalf("default SCM = %+v, want EgressRouted=true with proxy and AllowAnonymous=false", prodSCM)
+	}
+
+	// Missing ControlPlane.URL or control token MUST fail closed (never fall back to raw TokenFile).
+	noCPCfg := baseCfg
+	noCPCfg.ControlPlane.URL = ""
+	if _, err := buildHatchetSCM(noCPCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok); err == nil {
+		t.Fatal("expected buildHatchetSCM without ControlPlane.URL to fail closed")
+	}
+	if _, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, ""); err == nil {
+		t.Fatal("expected buildHatchetSCM without control token to fail closed")
 	}
 
 	// Explicit api.github.com still stays egress-routed.
@@ -727,7 +738,7 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 	hGH.ForgeAPIURL = "https://api.github.com"
 	hGH.ForgeGitURL = "https://github.com"
 	ghCfg.Hatchet = &hGH
-	ghSCM, err := buildHatchetSCM(ghCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	ghSCM, err := buildHatchetSCM(ghCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok)
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(github.com): %v", err)
 	}
@@ -755,7 +766,7 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 	hHTTPS.ForgeAPIURL = "https://git.example.test/api/v1"
 	hHTTPS.ForgeGitURL = "https://git.example.test"
 	httpsCfg.Hatchet = &hHTTPS
-	httpsSCM, err := buildHatchetSCM(httpsCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	httpsSCM, err := buildHatchetSCM(httpsCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok)
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(https custom): %v", err)
 	}
@@ -771,7 +782,7 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 	hRaw := *httpsCfg.Hatchet
 	hRaw.ForgeTokenFile = filepath.Join(t.TempDir(), "raw-forge-pat")
 	rawTokCfg.Hatchet = &hRaw
-	if _, err := buildHatchetSCM(rawTokCfg, nil, &http.Client{}, baseCfg.StateDir, ""); err == nil {
+	if _, err := buildHatchetSCM(rawTokCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok); err == nil {
 		t.Fatal("expected buildHatchetSCM to reject raw hatchet.forge_token_file fail-closed")
 	}
 }

@@ -49,8 +49,7 @@ func TestDefaultWebDAVProviderWiresControlPlaneTokenSource(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		mintHits int
-		gotFlow  string
-		gotTID   string
+		gotReq   cp.TokenMintRequest
 		gotAuth  string
 	)
 	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,8 +59,7 @@ func TestDefaultWebDAVProviderWiresControlPlaneTokenSource(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
 			mintHits++
-			gotFlow = req.Flow
-			gotTID = req.TenantID
+			gotReq = req
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(cp.TokenMintResponse{
@@ -105,9 +103,11 @@ func TestDefaultWebDAVProviderWiresControlPlaneTokenSource(t *testing.T) {
 		t.Fatalf("defaultInteractiveLeaseManager: %v", err)
 	}
 	binding := workspace.Binding{
-		URI:      "files://docs",
-		Mode:     workspace.ModeReadOnly,
-		TenantID: "tenant-files",
+		URI:       "files://docs",
+		Mode:      workspace.ModeReadOnly,
+		TenantID:  "tenant-files",
+		Principal: "user:alice",
+		SessionID: "sess-webdav-7",
 	}
 	// Production wiring must NOT fail Validate with ErrMissingCredentials!
 	if err := mgr.Workspaces().Validate(binding); err != nil {
@@ -121,8 +121,8 @@ func TestDefaultWebDAVProviderWiresControlPlaneTokenSource(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if mintHits != 1 || gotFlow != "webdav" || gotTID != "tenant-files" {
-		t.Fatalf("unexpected WebDAV token mint: hits=%d flow=%q tenant=%q", mintHits, gotFlow, gotTID)
+	if mintHits != 1 || gotReq.Flow != "webdav" || gotReq.TenantID != "tenant-files" || gotReq.SessionMode != "ro" || gotReq.Principal != "user:alice" || gotReq.SessionID != "sess-webdav-7" {
+		t.Fatalf("unexpected WebDAV token mint: hits=%d req=%+v", mintHits, gotReq)
 	}
 	if gotAuth != "Bearer webdav-scoped-tok-1" {
 		t.Fatalf("WebDAV request auth = %q, want Bearer webdav-scoped-tok-1", gotAuth)

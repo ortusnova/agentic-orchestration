@@ -62,6 +62,7 @@ func BoolAttr(key string, value bool) Attribute { return cp.BoolAttr(key, value)
 type OTLPSpan struct {
 	TraceID      string      `json:"trace_id"`
 	SpanID       string      `json:"span_id"`
+	ParentSpanID string      `json:"parent_span_id,omitempty"`
 	TenantID     string      `json:"tenant_id,omitempty"`
 	Name         string      `json:"name"`
 	WorkstreamID string      `json:"workstream_id"`
@@ -121,6 +122,7 @@ func (s OTLPSpan) toCPSpan() cp.OTLPSpan {
 	return cp.OTLPSpan{
 		TraceID:       s.TraceID,
 		SpanID:        s.SpanID,
+		ParentSpanID:  s.ParentSpanID,
 		ServiceName:   "worker-daemon-support",
 		ScopeName:     "worker-daemon/deliverable/support",
 		Name:          firstNonEmpty(s.Name, "support.step"),
@@ -229,9 +231,16 @@ func (o *StepTelemetryObserver) OnStepEnd(ctx context.Context, ws deliverable.Wo
 		ticketID = spec.TicketID
 		dryRun = spec.DryRun
 	}
+	traceID := cp.NewTraceID()
+	parentSpanID := ""
+	if tc, ok := cp.TraceContextFrom(ctx); ok {
+		traceID = tc.TraceID
+		parentSpanID = tc.SpanID
+	}
 	span := OTLPSpan{
-		TraceID:      cp.NewTraceID(),
+		TraceID:      traceID,
 		SpanID:       cp.NewSpanID(),
+		ParentSpanID: parentSpanID,
 		TenantID:     ws.TenantID,
 		Name:         "support." + step,
 		WorkstreamID: ws.WorkstreamID,

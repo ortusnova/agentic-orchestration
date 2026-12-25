@@ -132,3 +132,55 @@ func TestOTLPExporterForwardsViaControlPlaneWithBearerAuthTraceparentAndAttribut
 		}
 	}
 }
+
+func TestOTLPExporterFlushesOnCancelledContextAndScrubsSecrets(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		hits    int
+		payload string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		hits++
+		payload = string(body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	const resolvedTok = "super-secret-worker-bearer-tok"
+	exp := &OTLPExporter{
+		ControlPlaneURL: srv.URL,
+		BearerToken:     resolvedTok,
+		HTTP:            srv.Client(),
+	}
+
+	// Cancel caller context BEFORE RecordSpan — terminal error spans MUST still flush!
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	exp.RecordSpan(ctx, OTLPSpan{
+		Name:         "step.cancelled",
+		WorkstreamID: "ws-cancel",
+		Status:       "error",
+		ErrorMessage: "upstream rejected " + resolvedTok + " and Authorization: Bearer inline-leaked-tok, retrying",
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("expected terminal span flushed despite cancelled ctx, got %d hits", hits)
+	}
+	if strings.Contains(payload, resolvedTok) {
+		t.Fatalf("resolved bearer token leaked into OTLP payload: %s", payload)
+	}
+	if strings.Contains(payload, "inline-leaked-tok") {
+		t.Fatalf("inline Bearer secret leaked into OTLP payload: %s", payload)
+	}
+	if !strings.Contains(payload, "[redacted]") {
+		t.Fatalf("expected [redacted] marker in scrubbed payload: %s", payload)
+	}
+}

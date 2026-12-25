@@ -366,6 +366,9 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 		}
 		sessionTok = tok
 	}
+	if sessionTok == "" && strings.TrimSpace(s.cfg.ControlPlaneURL) != "" {
+		return BrokerHandle{}, errors.New("interactive: control_plane_url requires a scoped session token source (SessionTokenFunc or BearerToken); refusing to launch acp-broker without AO_SESSION_TOKEN")
+	}
 	if sessionTok != "" {
 		env = append(env, "AO_SESSION_TOKEN="+sessionTok)
 	}

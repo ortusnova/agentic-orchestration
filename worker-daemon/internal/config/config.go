@@ -254,17 +254,18 @@ type Hatchet struct {
 	ControlTokenFile string `json:"control_token_file,omitempty"`
 
 	// ForgeAPIURL optionally overrides the GitHub-compatible REST API base URL
-	// (default: https://api.github.com). When set to a non-github.com URL (for
-	// example an in-cluster http://fake-git fixture), GitHubSCM dials it
-	// directly without CONNECT tunneling through cp-egress.
+	// (default: https://api.github.com). All HTTPS forges route through Control
+	// Plane Egress + Credential Proxy; only anonymous local http:// test
+	// fixtures bypass egress.
 	ForgeAPIURL string `json:"forge_api_url,omitempty"`
 
 	// ForgeGitURL optionally overrides the Git remote base URL used when
 	// pushing story branches (default: https://github.com).
 	ForgeGitURL string `json:"forge_git_url,omitempty"`
 
-	// ForgeTokenFile optionally names an absolute path to a bearer/git token
-	// used when dialing a direct custom ForgeAPIURL/ForgeGitURL.
+	// ForgeTokenFile is deprecated and rejected fail-closed at config parse
+	// time; credentialed forges must route through Control Plane Egress +
+	// Credential Proxy with zero worker-held forge secrets.
 	ForgeTokenFile string `json:"forge_token_file,omitempty"`
 }
 
@@ -1005,11 +1006,13 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	}{
 		{"hatchet.workclass_overlay", h.WorkClassOverlay},
 		{"hatchet.control_token_file", h.ControlTokenFile},
-		{"hatchet.forge_token_file", h.ForgeTokenFile},
 	} {
 		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
 			return fieldError(f.name, "must be an absolute path")
 		}
+	}
+	if strings.TrimSpace(h.ForgeTokenFile) != "" {
+		return fieldError("hatchet.forge_token_file", "raw worker forge_token_file is forbidden; route credentialed forges through Control Plane Egress + Credential Proxy")
 	}
 	if h.WebDAVSpacePrefix != "" && (strings.ContainsRune(h.WebDAVSpacePrefix, 0) || strings.Contains(h.WebDAVSpacePrefix, "..")) {
 		return fieldError("hatchet.webdav_space_prefix", fmt.Sprintf("invalid prefix %q", h.WebDAVSpacePrefix))

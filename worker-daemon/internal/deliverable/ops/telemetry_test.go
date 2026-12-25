@@ -97,12 +97,18 @@ func TestStepTelemetryObserverTagsDeliverableRun(t *testing.T) {
 		Attempt:      1,
 		Input:        input,
 	}
-	obs.OnStepStart(context.Background(), ws, deliverable.StepExecuteSession)
-	obs.OnStepEnd(context.Background(), ws, deliverable.StepExecuteSession, nil)
+	parentTrace := "0af7651916cd43dd8448eb211c80319c"
+	parentSpan := "b7ad6b7169203331"
+	ctx := cp.WithTraceContext(context.Background(), cp.TraceContext{TraceID: parentTrace, SpanID: parentSpan})
+	obs.OnStepStart(ctx, ws, deliverable.StepExecuteSession)
+	obs.OnStepEnd(ctx, ws, deliverable.StepExecuteSession, nil)
 
 	spans := rec.Spans()
 	if len(spans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].TraceID != parentTrace || spans[0].ParentSpanID != parentSpan {
+		t.Fatalf("expected inherited trace (%q/%q), got (%q/%q)", parentTrace, parentSpan, spans[0].TraceID, spans[0].ParentSpanID)
 	}
 	attrs := spans[0].AttributeMap()
 	if attrs[AttrWorkstreamID] != "ws-obs-9" || attrs[AttrIncidentFingerprint] != "inc-obs-1" {

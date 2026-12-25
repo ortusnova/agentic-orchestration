@@ -446,9 +446,12 @@ func (e *OTLPExporter) RecordSpan(ctx context.Context, span OTLPSpan) {
 	tok, err := e.resolveToken(ctx)
 	if err != nil {
 		if e.Log != nil {
-			e.Log.Warn("otlp trace export skipped: missing bearer token", slog.String("error", err.Error()))
+			e.Log.Warn("otlp trace export skipped: missing bearer token", slog.String("error", scrubTelemetrySecret(err.Error(), "")))
 		}
 		return
+	}
+	if span.ErrorMessage != "" {
+		span.ErrorMessage = scrubTelemetrySecret(span.ErrorMessage, tok)
 	}
 
 	payload, err := json.Marshal(BuildOTLPTracePayload(span))
@@ -459,7 +462,9 @@ func (e *OTLPExporter) RecordSpan(ctx context.Context, span OTLPSpan) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	// Detach caller cancellation so terminal/cancelled step error spans are
+	// still flushed within the bounded export timeout.
+	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload)) // #nosec G704 -- operator-configured Control Plane URL
@@ -485,7 +490,7 @@ func (e *OTLPExporter) RecordSpan(ctx context.Context, span OTLPSpan) {
 	resp, err := client.Do(req) // #nosec G704 -- operator-configured Control Plane URL
 	if err != nil {
 		if e.Log != nil {
-			e.Log.Warn("control-plane otlp trace export failed", slog.String("error", err.Error()))
+			e.Log.Warn("control-plane otlp trace export failed", slog.String("error", scrubTelemetrySecret(err.Error(), tok)))
 		}
 		return
 	}
@@ -494,6 +499,41 @@ func (e *OTLPExporter) RecordSpan(ctx context.Context, span OTLPSpan) {
 	if resp.StatusCode >= http.StatusBadRequest && e.Log != nil {
 		e.Log.Warn("control-plane otlp trace export rejected", slog.Int("status", resp.StatusCode))
 	}
+}
+
+func scrubTelemetrySecret(msg, resolvedTok string) string {
+	if msg == "" {
+		return ""
+	}
+	out := msg
+	if t := strings.TrimSpace(resolvedTok); t != "" {
+		out = strings.ReplaceAll(out, t, "[redacted]")
+	}
+	// Redact every inline "Bearer <token>" substring in error text or logs.
+	pos := 0
+	for pos < len(out) {
+		lower := strings.ToLower(out[pos:])
+		rel := strings.Index(lower, "bearer ")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel + len("bearer ")
+		end := start
+		for end < len(out) && out[end] != ' ' && out[end] != '\t' && out[end] != '\n' && out[end] != '\r' && out[end] != '"' && out[end] != '\'' && out[end] != ',' && out[end] != ';' {
+			end++
+		}
+		if end == start {
+			pos = start
+			continue
+		}
+		if out[start:end] == "[redacted]" {
+			pos = end
+			continue
+		}
+		out = out[:start] + "[redacted]" + out[end:]
+		pos = start + len("[redacted]")
+	}
+	return out
 }
 
 func (e *OTLPExporter) resolveToken(ctx context.Context) (string, error) {

@@ -925,19 +925,18 @@ func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Clie
 			return forgeGit + "/" + strings.TrimPrefix(repository, "/") + ".git"
 		}
 	}
-	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
-		minter := &engineering.ControlPlaneEgressTokenMinter{
-			BaseURL:        cfg.ControlPlane.URL,
-			HTTP:           cpHTTP,
-			TokenFile:      controlTok,
-			IdentityHeader: cfg.ControlPlane.IdentityHeader,
-			WorkerID:       cfg.WorkerID,
-			TenantID:       cfg.Hatchet.TenantID,
-		}
-		egressSCMConfig.TokenFunc = minter.TokenForContext
-	} else {
-		egressSCMConfig.TokenFile = controlTok
+	if strings.TrimSpace(cfg.ControlPlane.URL) == "" || strings.TrimSpace(controlTok) == "" {
+		return nil, errors.New("daemon: control_plane.url and control token are required to mint scoped egress SCM tokens (refusing raw token_file fallback)")
 	}
+	minter := &engineering.ControlPlaneEgressTokenMinter{
+		BaseURL:        cfg.ControlPlane.URL,
+		HTTP:           cpHTTP,
+		TokenFile:      controlTok,
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+		TenantID:       cfg.Hatchet.TenantID,
+	}
+	egressSCMConfig.TokenFunc = minter.TokenForContext
 	return engineering.NewEgressGitHubSCM(egressSCMConfig)
 }
 
@@ -1593,12 +1592,16 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 	}
 	if strings.TrimSpace(webdavBase) != "" {
 		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Token, error) {
+			meta := workspace.BindingMetaFromContext(ctx)
 			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
-				TenantID:   cmp.Or(cp.TenantIDFromContext(ctx), defaultTenantID),
-				Job:        "webdav-" + sanitizeMachineSegment(spec.Space),
-				Attempt:    1,
-				Flow:       "webdav",
-				TTLSeconds: 900,
+				TenantID:    cmp.Or(cp.TenantIDFromContext(ctx), defaultTenantID),
+				Job:         "webdav-" + sanitizeMachineSegment(spec.Space),
+				Attempt:     1,
+				Flow:        "webdav",
+				Principal:   meta.Principal,
+				SessionID:   meta.SessionID,
+				SessionMode: string(mode),
+				TTLSeconds:  900,
 			})
 			if merr != nil {
 				return secret.Token{}, merr

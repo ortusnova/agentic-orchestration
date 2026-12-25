@@ -199,6 +199,57 @@ func TestACPBrokerStarterMintsScopedAttemptTokenAndNeverLeaksWorkerControlToken(
 	}
 }
 
+func TestACPBrokerStarterAndWorkClassCatalogFailClosed(t *testing.T) {
+	t.Parallel()
+
+	backend := &recordingBackend{name: "smolvm"}
+	leaser, err := NewBackendSandboxLeaser(BackendLeaserConfig{
+		Backend:     backend,
+		WorkerID:    "worker-fc",
+		DefaultPack: "/packs/agent.smolmachine",
+	})
+	if err != nil {
+		t.Fatalf("NewBackendSandboxLeaser: %v", err)
+	}
+	sb, err := leaser.Acquire(context.Background(), SandboxSpec{
+		SessionID:    "sess-fc",
+		Principal:    "user:alice",
+		Profile:      "standard",
+		WorkspaceDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+
+	// ControlPlaneURL set with NO session token source MUST fail closed.
+	noTokStarter := NewACPBrokerStarter(ACPBrokerConfig{
+		MachineLookup:   leaser.Machine,
+		ControlPlaneURL: "https://control.example",
+	})
+	if _, err := noTokStarter.Start(context.Background(), BrokerSpec{
+		SessionID: "sess-fc",
+		Sandbox:   sb,
+	}); err == nil {
+		t.Fatal("expected ControlPlaneURL without session token source to fail closed")
+	}
+
+	// ValidateWorkspacesAgainstPolicy MUST fail closed when workclass is set and catalog is nil.
+	err = ValidateWorkspacesAgainstPolicy(LeaseRequest{
+		SessionID:    "sess-nil-cat",
+		Principal:    "user:alice",
+		Profile:      "standard",
+		Workclass:    workclass.PresetAutonomousFeature,
+		WorkspaceURI: "scratch://notes",
+	}, []workspace.Binding{{
+		URI:       "scratch://notes",
+		Mode:      workspace.ModeReadWrite,
+		MountPath: "/workspace",
+	}}, nil, nil)
+	if !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("expected ErrPolicyDenied when wcID != '' and catalog == nil, got %v", err)
+	}
+}
+
 func TestLeaseManagerWorkClassAndSessionProfileValidationFailsClosed(t *testing.T) {
 	t.Parallel()
 
