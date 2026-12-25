@@ -476,12 +476,9 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		_, err := repos.Sessions.RecordSessionGrant(ctx, domain.SessionGrant{
 			ID: "grant-xtenant", SessionID: sessionID, GrantKind: domain.SessionGrantPath, Target: "/secret", GrantedBy: "user:mallory", ExpiresAt: time.Now().Add(time.Hour),
 		})
-		if err == nil {
-			t.Fatal("expected composite FK to reject tenant B grant pointing to tenant A session")
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("cross-tenant FK check: %v", err)
+		return err
+	}); err == nil {
+		t.Fatal("expected composite FK to reject tenant B grant pointing to tenant A session")
 	}
 
 	// Tenant B can create its own story, flow, project, and usage record with identical IDs without colliding with Tenant A.
