@@ -53,16 +53,16 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(applied) != 2 {
-		t.Fatalf("expected 2 migrations applied, got %v", applied)
+	if len(applied) != 3 {
+		t.Fatalf("expected 3 migrations applied, got %v", applied)
 	}
 
 	// Seed public, workstream, operator-private, and space-scoped docs.
 	sources := []ContextSource{
-		{ID: "pub", Name: "Public Docs", SourceType: "git", URI: "https://git.example/pub", ACLScope: "public", Namespace: "default"},
-		{ID: "ws1", Name: "WS1", SourceType: "git", URI: "https://git.example/ws1", ACLScope: "workstream:ws-1", Namespace: "default"},
-		{ID: "priv", Name: "Ops", SourceType: "git", URI: "https://git.example/ops", ACLScope: "operator-private", Namespace: "default"},
-		{ID: "space:team-a", Name: "Team A", SourceType: "webdav", URI: "files://team-a", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
+		{TenantID: DefaultTenantID, ID: "pub", Name: "Public Docs", SourceType: "git", URI: "https://git.example/pub", ACLScope: "public", Namespace: "default"},
+		{TenantID: DefaultTenantID, ID: "ws1", Name: "WS1", SourceType: "git", URI: "https://git.example/ws1", ACLScope: "workstream:ws-1", Namespace: "default"},
+		{TenantID: DefaultTenantID, ID: "priv", Name: "Ops", SourceType: "git", URI: "https://git.example/ops", ACLScope: "operator-private", Namespace: "default"},
+		{TenantID: DefaultTenantID, ID: "space:team-a", Name: "Team A", SourceType: "webdav", URI: "files://team-a", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
 	}
 	for _, s := range sources {
 		if err := store.UpsertSource(ctx, s); err != nil {
@@ -75,19 +75,19 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 		ch  ContextChunk
 	}{
 		{
-			doc: ContextDocument{ID: "pub:README.md", SourceID: "pub", ExternalID: "README.md", Title: "Public Guide", ACLScope: "public", Namespace: "default"},
+			doc: ContextDocument{TenantID: DefaultTenantID, ID: "pub:README.md", SourceID: "pub", ExternalID: "README.md", Title: "Public Guide", ACLScope: "public", Namespace: "default"},
 			ch:  ContextChunk{ID: "pub:README.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment runbook for platform services", Embedding: []float64{1, 0, 0}},
 		},
 		{
-			doc: ContextDocument{ID: "ws1:plan.md", SourceID: "ws1", ExternalID: "plan.md", Title: "WS1 Plan", ACLScope: "workstream:ws-1", Namespace: "default"},
+			doc: ContextDocument{TenantID: DefaultTenantID, ID: "ws1:plan.md", SourceID: "ws1", ExternalID: "plan.md", Title: "WS1 Plan", ACLScope: "workstream:ws-1", Namespace: "default"},
 			ch:  ContextChunk{ID: "ws1:plan.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment secret plan for ws1", Embedding: []float64{0.9, 0.1, 0}},
 		},
 		{
-			doc: ContextDocument{ID: "priv:ops.md", SourceID: "priv", ExternalID: "ops.md", Title: "Ops Secret", ACLScope: "operator-private", Namespace: "default"},
+			doc: ContextDocument{TenantID: DefaultTenantID, ID: "priv:ops.md", SourceID: "priv", ExternalID: "ops.md", Title: "Ops Secret", ACLScope: "operator-private", Namespace: "default"},
 			ch:  ContextChunk{ID: "priv:ops.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment operator private key rotation", Embedding: []float64{0.95, 0.05, 0}},
 		},
 		{
-			doc: ContextDocument{ID: "space:team-a::notes.md", SourceID: "space:team-a", ExternalID: "notes.md", Title: "Team A Notes", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
+			doc: ContextDocument{TenantID: DefaultTenantID, ID: "space:team-a::notes.md", SourceID: "space:team-a", ExternalID: "notes.md", Title: "Team A Notes", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
 			ch:  ContextChunk{ID: "space:team-a::notes.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment notes for Team A space", Embedding: []float64{0.85, 0.15, 0}},
 		},
 	}
@@ -123,7 +123,7 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 	}
 
 	// Revoking alice via SyncSpaceACL immediately hides space:team-a from alice.
-	if err := store.SyncSpaceACL(ctx, "team-a", "user:bob", []string{"finance"}); err != nil {
+	if err := store.SyncSpaceACL(ctx, DefaultTenantID, "team-a", "user:bob", []string{"finance"}); err != nil {
 		t.Fatalf("SyncSpaceACL: %v", err)
 	}
 	aliceAfter, err := HybridSearch(ctx, store, emb, "Kubernetes deployment", aliceACL, nil, 10, SearchOptions{}, nil)
@@ -143,7 +143,7 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 
 	// Migration SQL dimension substitution check.
 	migs, err := DiscoverMigrations(1024)
-	if err != nil || len(migs) != 2 {
+	if err != nil || len(migs) != 3 {
 		t.Fatalf("DiscoverMigrations(1024): %v (%d)", err, len(migs))
 	}
 	if !strings.Contains(migs[0].SQL, "vector(1024)") || strings.Contains(migs[0].SQL, "vector(1536)") {
@@ -217,7 +217,7 @@ func TestOpenAndMigrateWithRetry(t *testing.T) {
 	}
 	defer func() { _ = liveStore.Close() }()
 	applied, err := liveStore.AppliedMigrations(context.Background())
-	if err != nil || len(applied) != 2 {
-		t.Fatalf("expected 2 applied migrations, got %v err=%v", applied, err)
+	if err != nil || len(applied) != 3 {
+		t.Fatalf("expected 3 applied migrations, got %v err=%v", applied, err)
 	}
 }

@@ -82,6 +82,7 @@ type PathACLRule struct {
 
 // GitSourceConfig declares one Git repository source for indexing.
 type GitSourceConfig struct {
+	TenantID          string        `json:"tenant_id,omitempty"`
 	ID                string        `json:"id"`
 	RepoURL           string        `json:"repo_url"`
 	Name              string        `json:"name,omitempty"`
@@ -154,6 +155,11 @@ func NormalizeGitSource(src *GitSourceConfig) error {
 }
 
 func normalizeGitSource(src *GitSourceConfig) error {
+	tid, err := ValidateTenantID(defaultStr(src.TenantID, DefaultTenantID))
+	if err != nil {
+		return &IndexerConfigError{Message: fmt.Sprintf("source %q: %v", src.ID, err)}
+	}
+	src.TenantID = tid
 	src.ID = strings.TrimSpace(src.ID)
 	if src.ID == "" || strings.Contains(src.ID, "..") || strings.ContainsAny(src.ID, "/\\") {
 		return &IndexerConfigError{Message: fmt.Sprintf("invalid source id %q", src.ID)}
@@ -286,6 +292,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	}
 
 	if err := idx.store.UpsertSource(ctx, ContextSource{
+		TenantID:   src.TenantID,
 		ID:         src.ID,
 		Name:       src.Name,
 		SourceType: src.SourceType,
@@ -300,7 +307,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 		return rep, err
 	}
 
-	existingDocs, err := idx.store.ListDocumentsForSource(ctx, src.ID)
+	existingDocs, err := idx.store.ListDocumentsForSource(ctx, src.TenantID, src.ID)
 	if err != nil {
 		return rep, err
 	}
@@ -335,7 +342,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	}
 	for docID := range existingByID {
 		if _, kept := trackedSet[docID]; !kept {
-			idx.collectReusableEmbeddings(ctx, docID, embedKey, expectedDim, reusableVecs)
+			idx.collectReusableEmbeddings(ctx, src.TenantID, docID, embedKey, expectedDim, reusableVecs)
 		}
 	}
 
@@ -371,7 +378,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 				rep.DocsSkipped++
 				continue
 			}
-			idx.collectReusableEmbeddings(ctx, docID, embedKey, expectedDim, reusableVecs)
+			idx.collectReusableEmbeddings(ctx, src.TenantID, docID, embedKey, expectedDim, reusableVecs)
 		}
 
 		chunks := ChunkText(relPath, text, src.MaxChunkChars, src.ChunkOverlapChars, src.MaxChunkLines, src.ChunkOverlapLines)
@@ -412,6 +419,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 				}
 			}
 			docChunks[i] = ContextChunk{
+				TenantID:   src.TenantID,
 				ID:         fmt.Sprintf("%s::chunk-%d", docID, i),
 				DocumentID: docID,
 				SourceID:   src.ID,
@@ -451,6 +459,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 		effCfgHash := computeChunkConfigHash(src.MaxChunkChars, src.ChunkOverlapChars, src.MaxChunkLines, src.ChunkOverlapLines, effectiveEmbedKey)
 
 		doc := ContextDocument{
+			TenantID:    src.TenantID,
 			ID:          docID,
 			SourceID:    src.ID,
 			ExternalID:  relPath,
@@ -476,7 +485,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 
 	for docID := range existingByID {
 		if _, ok := seenDocIDs[docID]; !ok {
-			if err := idx.store.DeleteDocument(ctx, docID); err != nil {
+			if err := idx.store.DeleteDocument(ctx, src.TenantID, docID); err != nil {
 				return rep, err
 			}
 			rep.DocsDeleted++
@@ -486,11 +495,11 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	return rep, nil
 }
 
-func (idx *GitContextIndexer) collectReusableEmbeddings(ctx context.Context, docID, embedKey string, expectedDim int, cache map[string][]float64) {
+func (idx *GitContextIndexer) collectReusableEmbeddings(ctx context.Context, tenantID, docID, embedKey string, expectedDim int, cache map[string][]float64) {
 	if embedKey == "none" {
 		return
 	}
-	chunks, err := idx.store.GetChunksForDocumentUnscoped(ctx, docID)
+	chunks, err := idx.store.GetChunksForDocumentUnscoped(ctx, tenantID, docID)
 	if err != nil {
 		return
 	}

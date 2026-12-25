@@ -19,9 +19,9 @@ func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 	defer func() { _ = store.Close() }()
 	_, _ = store.Migrate(ctx)
 
-	_ = store.UpsertSource(ctx, ContextSource{ID: "demo", Name: "Demo", SourceType: "git", ACLScope: "public", Namespace: "default"})
+	_ = store.UpsertSource(ctx, ContextSource{TenantID: DefaultTenantID, ID: "demo", Name: "Demo", SourceType: "git", ACLScope: "public", Namespace: "default"})
 	_ = store.UpsertDocumentWithChunks(ctx, ContextDocument{
-		ID: "demo:README.md", SourceID: "demo", ExternalID: "README.md", Title: "Demo README", ACLScope: "public", Namespace: "default",
+		TenantID: DefaultTenantID, ID: "demo:README.md", SourceID: "demo", ExternalID: "README.md", Title: "Demo README", ACLScope: "public", Namespace: "default",
 	}, []ContextChunk{{
 		ID: "demo:README.md::chunk-0", ChunkIndex: 0, Content: "Sample application README for org-context testing", Embedding: []float64{1, 0, 0},
 	}})

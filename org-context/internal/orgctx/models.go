@@ -13,6 +13,7 @@ const DefaultEmbeddingDimension = 1536
 
 // ContextSource represents a configured Git or WebDAV knowledge source.
 type ContextSource struct {
+	TenantID       string         `json:"tenant_id"`
 	ID             string         `json:"id"`
 	Name           string         `json:"name"`
 	SourceType     string         `json:"source_type"`
@@ -29,6 +30,7 @@ type ContextSource struct {
 
 // ContextDocument represents an indexed document belonging to a ContextSource.
 type ContextDocument struct {
+	TenantID       string         `json:"tenant_id"`
 	ID             string         `json:"id"`
 	SourceID       string         `json:"source_id"`
 	ExternalID     string         `json:"external_id"`
@@ -47,6 +49,7 @@ type ContextDocument struct {
 
 // ContextChunk represents an indexed text chunk with an optional dense embedding.
 type ContextChunk struct {
+	TenantID       string         `json:"tenant_id"`
 	ID             string         `json:"id"`
 	DocumentID     string         `json:"document_id"`
 	SourceID       string         `json:"source_id"`

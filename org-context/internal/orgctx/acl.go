@@ -13,9 +13,11 @@ const (
 	WorkstreamPrefix     = "workstream:"
 	SpacePrefix          = "space:"
 	DefaultNamespace     = "default"
+	DefaultTenantID      = "default"
 )
 
 var (
+	reTenantID     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 	reWorkstreamID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 	reSpaceID      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 	rePrincipal    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$`)
@@ -51,6 +53,15 @@ func ValidateACLScope(scope string) (string, error) {
 		return SpacePrefix + spID, nil
 	}
 	return "", &ACLError{Message: fmt.Sprintf("invalid acl_scope %q", scope)}
+}
+
+// ValidateTenantID validates a non-empty tenant identifier fail-closed.
+func ValidateTenantID(id string) (string, error) {
+	s := strings.TrimSpace(id)
+	if s == "" || strings.Contains(s, "..") || !reTenantID.MatchString(s) {
+		return "", &ACLError{Message: fmt.Sprintf("invalid tenant_id %q", id)}
+	}
+	return s, nil
 }
 
 // ValidateWorkstreamID validates a workstream identifier.
@@ -155,6 +166,7 @@ func ValidateSpaceACL(aclScope, spaceID, ownerPrincipal string, allowedGroups []
 
 // CallerACL represents the fail-closed effective permissions of an MCP caller.
 type CallerACL struct {
+	TenantID   string
 	Scopes     []string
 	Namespaces []string // nil means all namespaces allowed
 	Principal  string
@@ -162,7 +174,17 @@ type CallerACL struct {
 	SpaceIDs   []string // nil means any accessible space (when HasSpaceIdentity)
 }
 
-// NewCallerACL constructs a validated CallerACL.
+// WithTenant returns a copy of a bound to a validated non-empty tenant ID.
+func (a CallerACL) WithTenant(tenantID string) (CallerACL, error) {
+	tid, err := ValidateTenantID(tenantID)
+	if err != nil {
+		return CallerACL{}, err
+	}
+	a.TenantID = tid
+	return a, nil
+}
+
+// NewCallerACL constructs a validated CallerACL bound to DefaultTenantID.
 func NewCallerACL(scopes, namespaces []string, principal string, groups, spaceIDs []string) (CallerACL, error) {
 	normScopes := make([]string, 0, len(scopes))
 	for _, sc := range scopes {
@@ -209,6 +231,7 @@ func NewCallerACL(scopes, namespaces []string, principal string, groups, spaceID
 		}
 	}
 	return CallerACL{
+		TenantID:   DefaultTenantID,
 		Scopes:     normScopes,
 		Namespaces: normNS,
 		Principal:  normPrincipal,
@@ -242,8 +265,13 @@ func (a CallerACL) AllowsSpace(spaceID, ownerPrincipal string, allowedGroups []s
 	return false
 }
 
-// AllowsRow performs defense-in-depth authorization checks on any stored row.
-func (a CallerACL) AllowsRow(aclScope, namespace, spaceID, ownerPrincipal string, allowedGroups []string) bool {
+// AllowsRow performs defense-in-depth authorization checks on any stored row,
+// enforcing strict fail-closed tenant isolation across all scopes (including
+// public and operator-private).
+func (a CallerACL) AllowsRow(tenantID, aclScope, namespace, spaceID, ownerPrincipal string, allowedGroups []string) bool {
+	if a.TenantID == "" || tenantID == "" || a.TenantID != tenantID {
+		return false
+	}
 	if a.Namespaces != nil && !slices.Contains(a.Namespaces, namespace) {
 		return false
 	}

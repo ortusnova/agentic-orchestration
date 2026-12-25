@@ -42,16 +42,17 @@ type ContextStore interface {
 	AppliedMigrations(ctx context.Context) ([]string, error)
 
 	UpsertSource(ctx context.Context, src ContextSource) error
+	GetSource(ctx context.Context, sourceID string, acl CallerACL) (*ContextSource, error)
 	ListSources(ctx context.Context, acl CallerACL, sourceType string, limit int) ([]ContextSource, int, error)
 
 	UpsertDocumentWithChunks(ctx context.Context, doc ContextDocument, chunks []ContextChunk) error
 	GetDocument(ctx context.Context, docID string, acl CallerACL) (*ContextDocument, error)
 	GetDocumentByPath(ctx context.Context, sourceID, relPath string, acl CallerACL) (*ContextDocument, error)
 	GetDocumentChunks(ctx context.Context, docID string, acl CallerACL, maxChunks int) ([]ContextChunk, error)
-	ListDocumentsForSource(ctx context.Context, sourceID string) ([]ContextDocument, error)
-	GetChunksForDocumentUnscoped(ctx context.Context, docID string) ([]ContextChunk, error)
-	DeleteDocument(ctx context.Context, docID string) error
-	SyncSpaceACL(ctx context.Context, spaceID, ownerPrincipal string, allowedGroups []string) error
+	ListDocumentsForSource(ctx context.Context, tenantID, sourceID string) ([]ContextDocument, error)
+	GetChunksForDocumentUnscoped(ctx context.Context, tenantID, docID string) ([]ContextChunk, error)
+	DeleteDocument(ctx context.Context, tenantID, docID string) error
+	SyncSpaceACL(ctx context.Context, tenantID, spaceID, ownerPrincipal string, allowedGroups []string) error
 
 	VectorSearch(ctx context.Context, embedding []float64, acl CallerACL, sourceIDs []string, limit int) ([]ScoredChunk, error)
 	FTSSearch(ctx context.Context, query string, acl CallerACL, sourceIDs []string, limit int) ([]ScoredChunk, error)
@@ -402,7 +403,154 @@ func (s *PostgresContextStore) AppliedMigrations(ctx context.Context) ([]string,
 	return out, nil
 }
 
+// withTenantTx executes fn inside a PostgreSQL transaction whose local
+// app.tenant_id GUC is bound to a validated non-empty tenantID, enforcing
+// PostgreSQL FORCE ROW LEVEL SECURITY fail-closed on every query/mutation.
+func (s *PostgresContextStore) withTenantTx(ctx context.Context, tenantID string, readOnly bool, fn func(pgx.Tx) error) error {
+	tid, err := ValidateTenantID(tenantID)
+	if err != nil {
+		return err
+	}
+	txOpts := pgx.TxOptions{}
+	if readOnly {
+		txOpts.AccessMode = pgx.ReadOnly
+	}
+	tx, err := s.pool.BeginTx(ctx, txOpts)
+	if err != nil {
+		return &StoreError{Message: "begin tenant tx", Err: err}
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tid); err != nil {
+		return &StoreError{Message: "set tenant context", Err: err}
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return &StoreError{Message: "commit tenant tx", Err: err}
+	}
+	return nil
+}
+
+type validatedDocWrite struct {
+	tenantID string
+	scope    string
+	ns       string
+	spaceID  string
+	owner    string
+	groups   []string
+	docMeta  string
+	chunks   []validatedChunkWrite
+}
+
+type validatedChunkWrite struct {
+	chunk ContextChunk
+	meta  string
+}
+
+// validateDocumentAndChunks validates and normalizes a document and its chunks,
+// failing closed if TenantID is missing or any chunk contradicts its parent
+// document's TenantID, ACLScope, SpaceID, or Namespace.
+func validateDocumentAndChunks(doc ContextDocument, chunks []ContextChunk) (validatedDocWrite, error) {
+	tid, err := ValidateTenantID(doc.TenantID)
+	if err != nil {
+		return validatedDocWrite{}, err
+	}
+	normScope, sp, owner, groups, err := ValidateSpaceACL(doc.ACLScope, doc.SpaceID, doc.OwnerPrincipal, doc.AllowedGroups)
+	if err != nil {
+		return validatedDocWrite{}, err
+	}
+	ns, err := ValidateNamespace(defaultStr(doc.Namespace, DefaultNamespace))
+	if err != nil {
+		return validatedDocWrite{}, err
+	}
+	docMeta, err := marshalMetadata(doc.Metadata)
+	if err != nil {
+		return validatedDocWrite{}, err
+	}
+
+	outChunks := make([]validatedChunkWrite, len(chunks))
+	for i, ch := range chunks {
+		if strings.TrimSpace(ch.TenantID) != "" {
+			cTid, terr := ValidateTenantID(ch.TenantID)
+			if terr != nil {
+				return validatedDocWrite{}, terr
+			}
+			if cTid != tid {
+				return validatedDocWrite{}, &ACLError{Message: fmt.Sprintf("chunk %q tenant_id %q does not match document tenant_id %q", ch.ID, cTid, tid)}
+			}
+		}
+		if strings.TrimSpace(ch.ACLScope) != "" {
+			cScope, serr := ValidateACLScope(ch.ACLScope)
+			if serr != nil {
+				return validatedDocWrite{}, serr
+			}
+			if cScope != normScope {
+				return validatedDocWrite{}, &ACLError{Message: fmt.Sprintf("chunk %q acl_scope %q does not match document acl_scope %q", ch.ID, cScope, normScope)}
+			}
+		}
+		if strings.TrimSpace(ch.SpaceID) != "" && strings.TrimSpace(ch.SpaceID) != sp {
+			return validatedDocWrite{}, &ACLError{Message: fmt.Sprintf("chunk %q space_id %q does not match document space_id %q", ch.ID, ch.SpaceID, sp)}
+		}
+		if strings.TrimSpace(ch.Namespace) != "" {
+			cNS, nerr := ValidateNamespace(ch.Namespace)
+			if nerr != nil {
+				return validatedDocWrite{}, nerr
+			}
+			if cNS != ns {
+				return validatedDocWrite{}, &ACLError{Message: fmt.Sprintf("chunk %q namespace %q does not match document namespace %q", ch.ID, cNS, ns)}
+			}
+		}
+		if strings.TrimSpace(ch.OwnerPrincipal) != "" {
+			cOwner, oerr := NormalizePrincipal(ch.OwnerPrincipal)
+			if oerr != nil {
+				return validatedDocWrite{}, oerr
+			}
+			if cOwner != owner {
+				return validatedDocWrite{}, &ACLError{Message: fmt.Sprintf("chunk %q owner_principal %q does not match document owner_principal %q", ch.ID, cOwner, owner)}
+			}
+		}
+		if len(ch.AllowedGroups) > 0 {
+			cGroups, gerr := NormalizeGroups(ch.AllowedGroups)
+			if gerr != nil {
+				return validatedDocWrite{}, gerr
+			}
+			if !sameStringSet(cGroups, groups) {
+				return validatedDocWrite{}, &ACLError{Message: fmt.Sprintf("chunk %q allowed_groups does not match document allowed_groups", ch.ID)}
+			}
+		}
+		cMeta, merr := marshalMetadata(ch.Metadata)
+		if merr != nil {
+			return validatedDocWrite{}, merr
+		}
+		ch.TenantID = tid
+		ch.DocumentID = doc.ID
+		ch.SourceID = doc.SourceID
+		ch.ACLScope = normScope
+		ch.Namespace = ns
+		ch.SpaceID = sp
+		ch.OwnerPrincipal = owner
+		ch.AllowedGroups = NonNilStrings(groups)
+		outChunks[i] = validatedChunkWrite{chunk: ch, meta: cMeta}
+	}
+
+	return validatedDocWrite{
+		tenantID: tid,
+		scope:    normScope,
+		ns:       ns,
+		spaceID:  sp,
+		owner:    owner,
+		groups:   groups,
+		docMeta:  docMeta,
+		chunks:   outChunks,
+	}, nil
+}
+
 func (s *PostgresContextStore) UpsertSource(ctx context.Context, src ContextSource) error {
+	tid, err := ValidateTenantID(src.TenantID)
+	if err != nil {
+		return err
+	}
 	normScope, sp, owner, groups, err := ValidateSpaceACL(src.ACLScope, src.SpaceID, src.OwnerPrincipal, src.AllowedGroups)
 	if err != nil {
 		return err
@@ -415,187 +563,246 @@ func (s *PostgresContextStore) UpsertSource(ctx context.Context, src ContextSour
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO context_sources (id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW())
-		ON CONFLICT (id) DO UPDATE SET
-			name = EXCLUDED.name,
-			source_type = EXCLUDED.source_type,
-			uri = EXCLUDED.uri,
-			acl_scope = EXCLUDED.acl_scope,
-			namespace = EXCLUDED.namespace,
-			space_id = EXCLUDED.space_id,
-			owner_principal = EXCLUDED.owner_principal,
-			allowed_groups = EXCLUDED.allowed_groups,
-			metadata = EXCLUDED.metadata,
-			updated_at = NOW()
-	`, src.ID, src.Name, src.SourceType, src.URI, normScope, ns, sp, owner, groups, metaJSON)
+	return s.withTenantTx(ctx, tid, false, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO context_sources (tenant_id, id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, NOW())
+			ON CONFLICT (tenant_id, id) DO UPDATE SET
+				name = EXCLUDED.name,
+				source_type = EXCLUDED.source_type,
+				uri = EXCLUDED.uri,
+				acl_scope = EXCLUDED.acl_scope,
+				namespace = EXCLUDED.namespace,
+				space_id = EXCLUDED.space_id,
+				owner_principal = EXCLUDED.owner_principal,
+				allowed_groups = EXCLUDED.allowed_groups,
+				metadata = EXCLUDED.metadata,
+				updated_at = NOW()
+		`, tid, src.ID, src.Name, src.SourceType, src.URI, normScope, ns, sp, owner, groups, metaJSON)
+		if err != nil {
+			return &StoreError{Message: "upsert context source", Err: err}
+		}
+		return nil
+	})
+}
+
+func (s *PostgresContextStore) GetSource(ctx context.Context, sourceID string, acl CallerACL) (*ContextSource, error) {
+	tid, err := ValidateTenantID(acl.TenantID)
 	if err != nil {
-		return &StoreError{Message: "upsert context source", Err: err}
+		return nil, err
 	}
-	return nil
+	whereACL, args := buildPGACLClause("", acl, 3)
+	allArgs := append([]any{tid, sourceID}, args...)
+	var out *ContextSource
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT tenant_id, id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_sources
+			WHERE tenant_id = $1 AND id = $2 AND `+whereACL, allArgs...)
+		var src ContextSource
+		var metaRaw []byte
+		err := row.Scan(&src.TenantID, &src.ID, &src.Name, &src.SourceType, &src.URI, &src.ACLScope, &src.Namespace, &src.SpaceID, &src.OwnerPrincipal, &src.AllowedGroups, &metaRaw, &src.CreatedAt, &src.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return &StoreError{Message: "scan source", Err: err}
+		}
+		src.AllowedGroups = NonNilStrings(src.AllowedGroups)
+		src.Metadata = unmarshalMetadata(metaRaw)
+		if !acl.AllowsRow(src.TenantID, src.ACLScope, src.Namespace, src.SpaceID, src.OwnerPrincipal, src.AllowedGroups) {
+			return &ACLError{Message: "post-query ACL violation on context_sources"}
+		}
+		out = &src
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *PostgresContextStore) ListSources(ctx context.Context, acl CallerACL, sourceType string, limit int) ([]ContextSource, int, error) {
+	tid, err := ValidateTenantID(acl.TenantID)
+	if err != nil {
+		return nil, 0, err
+	}
 	if limit <= 0 {
 		limit = 50
 	}
-	whereACL, args := buildPGACLClause("", acl, 1)
-	conds := []string{whereACL}
+	whereACL, aclArgs := buildPGACLClause("", acl, 2)
+	args := append([]any{tid}, aclArgs...)
+	conds := []string{"tenant_id = $1", whereACL}
 	if st := strings.TrimSpace(sourceType); st != "" {
 		conds = append(conds, fmt.Sprintf("source_type = $%d", len(args)+1))
 		args = append(args, st)
 	}
 	where := strings.Join(conds, " AND ")
 
-	var total int
-	if err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM context_sources WHERE "+where, args...).Scan(&total); err != nil {
-		return nil, 0, &StoreError{Message: "count sources", Err: err}
-	}
-
-	query := fmt.Sprintf(`
-		SELECT id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
-		FROM context_sources
-		WHERE %s
-		ORDER BY id ASC
-		LIMIT $%d
-	`, where, len(args)+1)
-	args = append(args, limit)
-
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, 0, &StoreError{Message: "list sources", Err: err}
-	}
-	defer rows.Close()
-
 	var out []ContextSource
-	for rows.Next() {
-		var src ContextSource
-		var metaRaw []byte
-		if err := rows.Scan(&src.ID, &src.Name, &src.SourceType, &src.URI, &src.ACLScope, &src.Namespace, &src.SpaceID, &src.OwnerPrincipal, &src.AllowedGroups, &metaRaw, &src.CreatedAt, &src.UpdatedAt); err != nil {
-			return nil, 0, &StoreError{Message: "scan source", Err: err}
+	var total int
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM context_sources WHERE "+where, args...).Scan(&total); err != nil {
+			return &StoreError{Message: "count sources", Err: err}
 		}
-		src.AllowedGroups = NonNilStrings(src.AllowedGroups)
-		src.Metadata = unmarshalMetadata(metaRaw)
-		if !acl.AllowsRow(src.ACLScope, src.Namespace, src.SpaceID, src.OwnerPrincipal, src.AllowedGroups) {
-			return nil, 0, &ACLError{Message: "post-query ACL violation on context_sources"}
+
+		query := fmt.Sprintf(`
+			SELECT tenant_id, id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_sources
+			WHERE %s
+			ORDER BY id ASC
+			LIMIT $%d
+		`, where, len(args)+1)
+		qArgs := append(append([]any{}, args...), limit)
+
+		rows, err := tx.Query(ctx, query, qArgs...)
+		if err != nil {
+			return &StoreError{Message: "list sources", Err: err}
 		}
-		out = append(out, src)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, &StoreError{Message: "iterate sources", Err: err}
+		defer rows.Close()
+
+		for rows.Next() {
+			var src ContextSource
+			var metaRaw []byte
+			if err := rows.Scan(&src.TenantID, &src.ID, &src.Name, &src.SourceType, &src.URI, &src.ACLScope, &src.Namespace, &src.SpaceID, &src.OwnerPrincipal, &src.AllowedGroups, &metaRaw, &src.CreatedAt, &src.UpdatedAt); err != nil {
+				return &StoreError{Message: "scan source", Err: err}
+			}
+			src.AllowedGroups = NonNilStrings(src.AllowedGroups)
+			src.Metadata = unmarshalMetadata(metaRaw)
+			if !acl.AllowsRow(src.TenantID, src.ACLScope, src.Namespace, src.SpaceID, src.OwnerPrincipal, src.AllowedGroups) {
+				return &ACLError{Message: "post-query ACL violation on context_sources"}
+			}
+			out = append(out, src)
+		}
+		if err := rows.Err(); err != nil {
+			return &StoreError{Message: "iterate sources", Err: err}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return out, total, nil
 }
 
 func (s *PostgresContextStore) UpsertDocumentWithChunks(ctx context.Context, doc ContextDocument, chunks []ContextChunk) error {
-	normScope, sp, owner, groups, err := ValidateSpaceACL(doc.ACLScope, doc.SpaceID, doc.OwnerPrincipal, doc.AllowedGroups)
-	if err != nil {
-		return err
-	}
-	ns, err := ValidateNamespace(defaultStr(doc.Namespace, DefaultNamespace))
-	if err != nil {
-		return err
-	}
-	docMeta, err := marshalMetadata(doc.Metadata)
+	v, err := validateDocumentAndChunks(doc, chunks)
 	if err != nil {
 		return err
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return &StoreError{Message: "begin document upsert tx", Err: err}
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Serialize concurrent multi-replica upserts of the same document.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('org_context_doc:' || $1))`, doc.ID); err != nil {
-		return &StoreError{Message: "lock document upsert", Err: err}
-	}
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO context_documents (id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, NOW())
-		ON CONFLICT (id) DO UPDATE SET
-			source_id = EXCLUDED.source_id,
-			external_id = EXCLUDED.external_id,
-			title = EXCLUDED.title,
-			uri = EXCLUDED.uri,
-			content_hash = EXCLUDED.content_hash,
-			acl_scope = EXCLUDED.acl_scope,
-			namespace = EXCLUDED.namespace,
-			space_id = EXCLUDED.space_id,
-			owner_principal = EXCLUDED.owner_principal,
-			allowed_groups = EXCLUDED.allowed_groups,
-			metadata = EXCLUDED.metadata,
-			updated_at = NOW()
-	`, doc.ID, doc.SourceID, doc.ExternalID, doc.Title, doc.URI, doc.ContentHash, normScope, ns, sp, owner, groups, docMeta); err != nil {
-		return &StoreError{Message: "upsert document", Err: err}
-	}
-
-	if _, err := tx.Exec(ctx, `DELETE FROM context_chunks WHERE document_id = $1`, doc.ID); err != nil {
-		return &StoreError{Message: "delete previous chunks", Err: err}
-	}
-
-	for _, ch := range chunks {
-		cScope, cSp, cOwner, cGroups, cerr := ValidateSpaceACL(defaultStr(ch.ACLScope, normScope), defaultStr(ch.SpaceID, sp), defaultStr(ch.OwnerPrincipal, owner), chooseGroups(ch.AllowedGroups, groups))
-		if cerr != nil {
-			return cerr
+	return s.withTenantTx(ctx, v.tenantID, false, func(tx pgx.Tx) error {
+		// Serialize concurrent multi-replica upserts of the same tenant+document.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('org_context_doc:' || $1 || ':' || $2))`, v.tenantID, doc.ID); err != nil {
+			return &StoreError{Message: "lock document upsert", Err: err}
 		}
-		cNS, cerr := ValidateNamespace(defaultStr(ch.Namespace, ns))
-		if cerr != nil {
-			return cerr
-		}
-		cMeta, cerr := marshalMetadata(ch.Metadata)
-		if cerr != nil {
-			return cerr
-		}
-		var vecArg any
-		if len(ch.Embedding) > 0 {
-			lit, verr := VectorLiteral(ch.Embedding)
-			if verr != nil {
-				return verr
-			}
-			vecArg = lit
-		}
+
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO context_chunks (id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, embedding, metadata, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector, $13::jsonb, NOW())
-		`, ch.ID, doc.ID, doc.SourceID, ch.ChunkIndex, ch.Content, ch.TokenCount, cScope, cNS, cSp, cOwner, cGroups, vecArg, cMeta); err != nil {
-			return &StoreError{Message: "insert chunk", Err: err}
+			INSERT INTO context_documents (tenant_id, id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, NOW())
+			ON CONFLICT (tenant_id, id) DO UPDATE SET
+				source_id = EXCLUDED.source_id,
+				external_id = EXCLUDED.external_id,
+				title = EXCLUDED.title,
+				uri = EXCLUDED.uri,
+				content_hash = EXCLUDED.content_hash,
+				acl_scope = EXCLUDED.acl_scope,
+				namespace = EXCLUDED.namespace,
+				space_id = EXCLUDED.space_id,
+				owner_principal = EXCLUDED.owner_principal,
+				allowed_groups = EXCLUDED.allowed_groups,
+				metadata = EXCLUDED.metadata,
+				updated_at = NOW()
+		`, v.tenantID, doc.ID, doc.SourceID, doc.ExternalID, doc.Title, doc.URI, doc.ContentHash, v.scope, v.ns, v.spaceID, v.owner, v.groups, v.docMeta); err != nil {
+			return &StoreError{Message: "upsert document", Err: err}
 		}
-	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return &StoreError{Message: "commit document upsert", Err: err}
-	}
-	return nil
+		if _, err := tx.Exec(ctx, `DELETE FROM context_chunks WHERE tenant_id = $1 AND document_id = $2`, v.tenantID, doc.ID); err != nil {
+			return &StoreError{Message: "delete previous chunks", Err: err}
+		}
+
+		for _, cw := range v.chunks {
+			ch := cw.chunk
+			if len(ch.Embedding) > 0 {
+				lit, verr := VectorLiteral(ch.Embedding)
+				if verr != nil {
+					return verr
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO context_chunks (tenant_id, id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, embedding, metadata, updated_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::vector, $14::jsonb, NOW())
+				`, v.tenantID, ch.ID, doc.ID, doc.SourceID, ch.ChunkIndex, ch.Content, ch.TokenCount, ch.ACLScope, ch.Namespace, ch.SpaceID, ch.OwnerPrincipal, ch.AllowedGroups, lit, cw.meta); err != nil {
+					return &StoreError{Message: "insert chunk", Err: err}
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO context_chunks (tenant_id, id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, updated_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, NOW())
+				`, v.tenantID, ch.ID, doc.ID, doc.SourceID, ch.ChunkIndex, ch.Content, ch.TokenCount, ch.ACLScope, ch.Namespace, ch.SpaceID, ch.OwnerPrincipal, ch.AllowedGroups, cw.meta); err != nil {
+					return &StoreError{Message: "insert chunk", Err: err}
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (s *PostgresContextStore) GetDocument(ctx context.Context, docID string, acl CallerACL) (*ContextDocument, error) {
-	whereACL, args := buildPGACLClause("", acl, 2)
-	allArgs := append([]any{docID}, args...)
-	row := s.pool.QueryRow(ctx, `
-		SELECT id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
-		FROM context_documents
-		WHERE id = $1 AND `+whereACL, allArgs...)
-	return scanPGDocument(row, acl)
+	tid, err := ValidateTenantID(acl.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	whereACL, args := buildPGACLClause("", acl, 3)
+	allArgs := append([]any{tid, docID}, args...)
+	var out *ContextDocument
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT tenant_id, id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_documents
+			WHERE tenant_id = $1 AND id = $2 AND `+whereACL, allArgs...)
+		doc, serr := scanPGDocument(row, acl)
+		if serr != nil {
+			return serr
+		}
+		out = doc
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *PostgresContextStore) GetDocumentByPath(ctx context.Context, sourceID, relPath string, acl CallerACL) (*ContextDocument, error) {
-	whereACL, args := buildPGACLClause("", acl, 3)
-	allArgs := append([]any{sourceID, relPath}, args...)
-	row := s.pool.QueryRow(ctx, `
-		SELECT id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
-		FROM context_documents
-		WHERE source_id = $1 AND external_id = $2 AND `+whereACL, allArgs...)
-	return scanPGDocument(row, acl)
+	tid, err := ValidateTenantID(acl.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	whereACL, args := buildPGACLClause("", acl, 4)
+	allArgs := append([]any{tid, sourceID, relPath}, args...)
+	var out *ContextDocument
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT tenant_id, id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_documents
+			WHERE tenant_id = $1 AND source_id = $2 AND external_id = $3 AND `+whereACL, allArgs...)
+		doc, serr := scanPGDocument(row, acl)
+		if serr != nil {
+			return serr
+		}
+		out = doc
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func scanPGDocument(row pgx.Row, acl CallerACL) (*ContextDocument, error) {
 	var doc ContextDocument
 	var metaRaw []byte
-	err := row.Scan(&doc.ID, &doc.SourceID, &doc.ExternalID, &doc.Title, &doc.URI, &doc.ContentHash, &doc.ACLScope, &doc.Namespace, &doc.SpaceID, &doc.OwnerPrincipal, &doc.AllowedGroups, &metaRaw, &doc.CreatedAt, &doc.UpdatedAt)
+	err := row.Scan(&doc.TenantID, &doc.ID, &doc.SourceID, &doc.ExternalID, &doc.Title, &doc.URI, &doc.ContentHash, &doc.ACLScope, &doc.Namespace, &doc.SpaceID, &doc.OwnerPrincipal, &doc.AllowedGroups, &metaRaw, &doc.CreatedAt, &doc.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -604,132 +811,188 @@ func scanPGDocument(row pgx.Row, acl CallerACL) (*ContextDocument, error) {
 	}
 	doc.AllowedGroups = NonNilStrings(doc.AllowedGroups)
 	doc.Metadata = unmarshalMetadata(metaRaw)
-	if !acl.AllowsRow(doc.ACLScope, doc.Namespace, doc.SpaceID, doc.OwnerPrincipal, doc.AllowedGroups) {
+	if !acl.AllowsRow(doc.TenantID, doc.ACLScope, doc.Namespace, doc.SpaceID, doc.OwnerPrincipal, doc.AllowedGroups) {
 		return nil, &ACLError{Message: "post-query ACL violation on context_documents"}
 	}
 	return &doc, nil
 }
 
 func (s *PostgresContextStore) GetDocumentChunks(ctx context.Context, docID string, acl CallerACL, maxChunks int) ([]ContextChunk, error) {
+	tid, err := ValidateTenantID(acl.TenantID)
+	if err != nil {
+		return nil, err
+	}
 	if maxChunks <= 0 {
 		maxChunks = 50
 	}
-	whereACL, args := buildPGACLClause("", acl, 2)
-	allArgs := append([]any{docID}, args...)
+	whereChunkACL, chunkArgs := buildPGACLClause("c.", acl, 3)
+	whereDocACL, docArgs := buildPGACLClause("d.", acl, 3+len(chunkArgs))
+	allArgs := append([]any{tid, docID}, chunkArgs...)
+	allArgs = append(allArgs, docArgs...)
 	limitIdx := len(allArgs) + 1
 	allArgs = append(allArgs, maxChunks)
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
-		SELECT id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
-		FROM context_chunks
-		WHERE document_id = $1 AND %s
-		ORDER BY chunk_index ASC
-		LIMIT $%d
-	`, whereACL, limitIdx), allArgs...)
-	if err != nil {
-		return nil, &StoreError{Message: "query document chunks", Err: err}
-	}
-	defer rows.Close()
+
 	var out []ContextChunk
-	for rows.Next() {
-		var ch ContextChunk
-		var metaRaw []byte
-		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.SourceID, &ch.ChunkIndex, &ch.Content, &ch.TokenCount, &ch.ACLScope, &ch.Namespace, &ch.SpaceID, &ch.OwnerPrincipal, &ch.AllowedGroups, &metaRaw, &ch.CreatedAt, &ch.UpdatedAt); err != nil {
-			return nil, &StoreError{Message: "scan chunk", Err: err}
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, fmt.Sprintf(`
+			SELECT c.tenant_id, c.id, c.document_id, c.source_id, c.chunk_index, c.content, c.token_count,
+			       c.acl_scope, c.namespace, c.space_id, c.owner_principal, c.allowed_groups, c.metadata,
+			       c.created_at, c.updated_at,
+			       d.tenant_id, d.acl_scope, d.namespace, d.space_id, d.owner_principal, d.allowed_groups
+			FROM context_chunks c
+			JOIN context_documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id
+			WHERE c.tenant_id = $1 AND d.tenant_id = $1 AND c.document_id = $2 AND %s AND %s
+			ORDER BY c.chunk_index ASC
+			LIMIT $%d
+		`, whereChunkACL, whereDocACL, limitIdx), allArgs...)
+		if err != nil {
+			return &StoreError{Message: "query document chunks", Err: err}
 		}
-		ch.AllowedGroups = NonNilStrings(ch.AllowedGroups)
-		ch.Metadata = unmarshalMetadata(metaRaw)
-		if !acl.AllowsRow(ch.ACLScope, ch.Namespace, ch.SpaceID, ch.OwnerPrincipal, ch.AllowedGroups) {
-			return nil, &ACLError{Message: "post-query ACL violation on context_chunks"}
+		defer rows.Close()
+		for rows.Next() {
+			var ch ContextChunk
+			var metaRaw []byte
+			var dTenant, dScope, dNS, dSpace, dOwner string
+			var dGroups []string
+			if err := rows.Scan(
+				&ch.TenantID, &ch.ID, &ch.DocumentID, &ch.SourceID, &ch.ChunkIndex, &ch.Content, &ch.TokenCount,
+				&ch.ACLScope, &ch.Namespace, &ch.SpaceID, &ch.OwnerPrincipal, &ch.AllowedGroups, &metaRaw,
+				&ch.CreatedAt, &ch.UpdatedAt,
+				&dTenant, &dScope, &dNS, &dSpace, &dOwner, &dGroups,
+			); err != nil {
+				return &StoreError{Message: "scan chunk", Err: err}
+			}
+			ch.AllowedGroups = NonNilStrings(ch.AllowedGroups)
+			ch.Metadata = unmarshalMetadata(metaRaw)
+			if !acl.AllowsRow(ch.TenantID, ch.ACLScope, ch.Namespace, ch.SpaceID, ch.OwnerPrincipal, ch.AllowedGroups) ||
+				!acl.AllowsRow(dTenant, dScope, dNS, dSpace, dOwner, NonNilStrings(dGroups)) {
+				return &ACLError{Message: "post-query ACL violation on context_chunks"}
+			}
+			out = append(out, ch)
 		}
-		out = append(out, ch)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, &StoreError{Message: "iterate chunks", Err: err}
+		if err := rows.Err(); err != nil {
+			return &StoreError{Message: "iterate chunks", Err: err}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-func (s *PostgresContextStore) ListDocumentsForSource(ctx context.Context, sourceID string) ([]ContextDocument, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
-		FROM context_documents
-		WHERE source_id = $1
-		ORDER BY id ASC
-	`, sourceID)
+func (s *PostgresContextStore) ListDocumentsForSource(ctx context.Context, tenantID, sourceID string) ([]ContextDocument, error) {
+	tid, err := ValidateTenantID(tenantID)
 	if err != nil {
-		return nil, &StoreError{Message: "list documents for source", Err: err}
+		return nil, err
 	}
-	defer rows.Close()
 	var out []ContextDocument
-	for rows.Next() {
-		var doc ContextDocument
-		var metaRaw []byte
-		if err := rows.Scan(&doc.ID, &doc.SourceID, &doc.ExternalID, &doc.Title, &doc.URI, &doc.ContentHash, &doc.ACLScope, &doc.Namespace, &doc.SpaceID, &doc.OwnerPrincipal, &doc.AllowedGroups, &metaRaw, &doc.CreatedAt, &doc.UpdatedAt); err != nil {
-			return nil, &StoreError{Message: "scan source document", Err: err}
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT tenant_id, id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_documents
+			WHERE tenant_id = $1 AND source_id = $2
+			ORDER BY id ASC
+		`, tid, sourceID)
+		if err != nil {
+			return &StoreError{Message: "list documents for source", Err: err}
 		}
-		doc.AllowedGroups = NonNilStrings(doc.AllowedGroups)
-		doc.Metadata = unmarshalMetadata(metaRaw)
-		out = append(out, doc)
-	}
-	return out, rows.Err()
-}
-
-func (s *PostgresContextStore) GetChunksForDocumentUnscoped(ctx context.Context, docID string) ([]ContextChunk, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, embedding::text, metadata, created_at, updated_at
-		FROM context_chunks
-		WHERE document_id = $1
-		ORDER BY chunk_index ASC
-	`, docID)
+		defer rows.Close()
+		for rows.Next() {
+			var doc ContextDocument
+			var metaRaw []byte
+			if err := rows.Scan(&doc.TenantID, &doc.ID, &doc.SourceID, &doc.ExternalID, &doc.Title, &doc.URI, &doc.ContentHash, &doc.ACLScope, &doc.Namespace, &doc.SpaceID, &doc.OwnerPrincipal, &doc.AllowedGroups, &metaRaw, &doc.CreatedAt, &doc.UpdatedAt); err != nil {
+				return &StoreError{Message: "scan source document", Err: err}
+			}
+			doc.AllowedGroups = NonNilStrings(doc.AllowedGroups)
+			doc.Metadata = unmarshalMetadata(metaRaw)
+			out = append(out, doc)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		return nil, &StoreError{Message: "query unscoped chunks", Err: err}
+		return nil, err
 	}
-	defer rows.Close()
+	return out, nil
+}
+
+func (s *PostgresContextStore) GetChunksForDocumentUnscoped(ctx context.Context, tenantID, docID string) ([]ContextChunk, error) {
+	tid, err := ValidateTenantID(tenantID)
+	if err != nil {
+		return nil, err
+	}
 	var out []ContextChunk
-	for rows.Next() {
-		var ch ContextChunk
-		var embText *string
-		var metaRaw []byte
-		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.SourceID, &ch.ChunkIndex, &ch.Content, &ch.TokenCount, &ch.ACLScope, &ch.Namespace, &ch.SpaceID, &ch.OwnerPrincipal, &ch.AllowedGroups, &embText, &metaRaw, &ch.CreatedAt, &ch.UpdatedAt); err != nil {
-			return nil, &StoreError{Message: "scan unscoped chunk", Err: err}
+	err = s.withTenantTx(ctx, tid, true, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT tenant_id, id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, embedding::text, metadata, created_at, updated_at
+			FROM context_chunks
+			WHERE tenant_id = $1 AND document_id = $2
+			ORDER BY chunk_index ASC
+		`, tid, docID)
+		if err != nil {
+			return &StoreError{Message: "query unscoped chunks", Err: err}
 		}
-		ch.AllowedGroups = NonNilStrings(ch.AllowedGroups)
-		ch.Metadata = unmarshalMetadata(metaRaw)
-		if embText != nil && strings.TrimSpace(*embText) != "" {
-			ch.Embedding = parseVectorLiteral(*embText)
+		defer rows.Close()
+		for rows.Next() {
+			var ch ContextChunk
+			var embText *string
+			var metaRaw []byte
+			if err := rows.Scan(&ch.TenantID, &ch.ID, &ch.DocumentID, &ch.SourceID, &ch.ChunkIndex, &ch.Content, &ch.TokenCount, &ch.ACLScope, &ch.Namespace, &ch.SpaceID, &ch.OwnerPrincipal, &ch.AllowedGroups, &embText, &metaRaw, &ch.CreatedAt, &ch.UpdatedAt); err != nil {
+				return &StoreError{Message: "scan unscoped chunk", Err: err}
+			}
+			ch.AllowedGroups = NonNilStrings(ch.AllowedGroups)
+			ch.Metadata = unmarshalMetadata(metaRaw)
+			if embText != nil && strings.TrimSpace(*embText) != "" {
+				ch.Embedding = parseVectorLiteral(*embText)
+			}
+			out = append(out, ch)
 		}
-		out = append(out, ch)
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-func (s *PostgresContextStore) DeleteDocument(ctx context.Context, docID string) error {
-	if _, err := s.pool.Exec(ctx, `DELETE FROM context_documents WHERE id = $1`, docID); err != nil {
-		return &StoreError{Message: "delete document", Err: err}
+func (s *PostgresContextStore) DeleteDocument(ctx context.Context, tenantID, docID string) error {
+	tid, err := ValidateTenantID(tenantID)
+	if err != nil {
+		return err
 	}
-	return nil
+	return s.withTenantTx(ctx, tid, false, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM context_documents WHERE tenant_id = $1 AND id = $2`, tid, docID); err != nil {
+			return &StoreError{Message: "delete document", Err: err}
+		}
+		return nil
+	})
 }
 
-func (s *PostgresContextStore) SyncSpaceACL(ctx context.Context, spaceID, ownerPrincipal string, allowedGroups []string) error {
+func (s *PostgresContextStore) SyncSpaceACL(ctx context.Context, tenantID, spaceID, ownerPrincipal string, allowedGroups []string) error {
+	tid, err := ValidateTenantID(tenantID)
+	if err != nil {
+		return err
+	}
 	_, sp, owner, groups, err := ValidateSpaceACL(SpacePrefix+spaceID, spaceID, ownerPrincipal, allowedGroups)
 	if err != nil {
 		return err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return &StoreError{Message: "begin sync space acl", Err: err}
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	for _, tbl := range []string{"context_sources", "context_documents", "context_chunks"} {
-		q := fmt.Sprintf(`UPDATE %s SET owner_principal = $1, allowed_groups = $2, updated_at = NOW() WHERE space_id = $3`, tbl)
-		if _, err := tx.Exec(ctx, q, owner, groups, sp); err != nil {
-			return &StoreError{Message: "sync space acl on " + tbl, Err: err}
+	return s.withTenantTx(ctx, tid, false, func(tx pgx.Tx) error {
+		for _, tbl := range []string{"context_sources", "context_documents", "context_chunks"} {
+			q := fmt.Sprintf(`UPDATE %s SET owner_principal = $1, allowed_groups = $2, updated_at = NOW() WHERE tenant_id = $3 AND space_id = $4`, tbl)
+			if _, err := tx.Exec(ctx, q, owner, groups, tid, sp); err != nil {
+				return &StoreError{Message: "sync space acl on " + tbl, Err: err}
+			}
 		}
-	}
-	return tx.Commit(ctx)
+		return nil
+	})
 }
 
 func (s *PostgresContextStore) VectorSearch(ctx context.Context, embedding []float64, acl CallerACL, sourceIDs []string, limit int) ([]ScoredChunk, error) {
+	tid, err := ValidateTenantID(acl.TenantID)
+	if err != nil {
+		return nil, err
+	}
 	if len(embedding) == 0 || limit <= 0 {
 		return nil, nil
 	}
@@ -737,9 +1000,17 @@ func (s *PostgresContextStore) VectorSearch(ctx context.Context, embedding []flo
 	if err != nil {
 		return nil, err
 	}
-	whereACL, args := buildPGACLClause("c.", acl, 2)
-	allArgs := append([]any{vecLit}, args...)
-	conds := []string{"c.embedding IS NOT NULL", whereACL}
+	whereChunkACL, chunkArgs := buildPGACLClause("c.", acl, 3)
+	whereDocACL, docArgs := buildPGACLClause("d.", acl, 3+len(chunkArgs))
+	allArgs := append([]any{vecLit, tid}, chunkArgs...)
+	allArgs = append(allArgs, docArgs...)
+	conds := []string{
+		"c.tenant_id = $2",
+		"d.tenant_id = $2",
+		"c.embedding IS NOT NULL",
+		whereChunkACL,
+		whereDocACL,
+	}
 	if len(sourceIDs) > 0 {
 		conds = append(conds, fmt.Sprintf("c.source_id = ANY($%d)", len(allArgs)+1))
 		allArgs = append(allArgs, sourceIDs)
@@ -748,27 +1019,40 @@ func (s *PostgresContextStore) VectorSearch(ctx context.Context, embedding []flo
 	allArgs = append(allArgs, limit)
 
 	query := fmt.Sprintf(`
-		SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, c.token_count,
+		SELECT c.tenant_id, c.id, c.document_id, c.source_id, c.chunk_index, c.content, c.token_count,
 		       c.acl_scope, c.namespace, c.space_id, c.owner_principal, c.allowed_groups, c.metadata,
 		       c.created_at, c.updated_at, d.title, d.uri, d.external_id,
+		       d.tenant_id, d.acl_scope, d.namespace, d.space_id, d.owner_principal, d.allowed_groups,
 		       (1.0 - (c.embedding <=> $1::vector)) AS score
 		FROM context_chunks c
-		JOIN context_documents d ON d.id = c.document_id
+		JOIN context_documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id
 		WHERE %s
 		ORDER BY c.embedding <=> $1::vector ASC, c.id ASC
 		LIMIT $%d
 	`, strings.Join(conds, " AND "), limitIdx)
 
-	return s.scanScoredChunks(ctx, query, allArgs, acl)
+	return s.scanScoredChunks(ctx, tid, query, allArgs, acl)
 }
 
 func (s *PostgresContextStore) FTSSearch(ctx context.Context, queryText string, acl CallerACL, sourceIDs []string, limit int) ([]ScoredChunk, error) {
+	tid, err := ValidateTenantID(acl.TenantID)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(queryText) == "" || limit <= 0 {
 		return nil, nil
 	}
-	whereACL, args := buildPGACLClause("c.", acl, 2)
-	allArgs := append([]any{queryText}, args...)
-	conds := []string{"c.content_tsv @@ q.tsq", whereACL}
+	whereChunkACL, chunkArgs := buildPGACLClause("c.", acl, 3)
+	whereDocACL, docArgs := buildPGACLClause("d.", acl, 3+len(chunkArgs))
+	allArgs := append([]any{queryText, tid}, chunkArgs...)
+	allArgs = append(allArgs, docArgs...)
+	conds := []string{
+		"c.tenant_id = $2",
+		"d.tenant_id = $2",
+		"c.content_tsv @@ q.tsq",
+		whereChunkACL,
+		whereDocACL,
+	}
 	if len(sourceIDs) > 0 {
 		conds = append(conds, fmt.Sprintf("c.source_id = ANY($%d)", len(allArgs)+1))
 		allArgs = append(allArgs, sourceIDs)
@@ -778,49 +1062,61 @@ func (s *PostgresContextStore) FTSSearch(ctx context.Context, queryText string, 
 
 	query := fmt.Sprintf(`
 		WITH q AS (SELECT websearch_to_tsquery('english', $1) AS tsq)
-		SELECT c.id, c.document_id, c.source_id, c.chunk_index, c.content, c.token_count,
+		SELECT c.tenant_id, c.id, c.document_id, c.source_id, c.chunk_index, c.content, c.token_count,
 		       c.acl_scope, c.namespace, c.space_id, c.owner_principal, c.allowed_groups, c.metadata,
 		       c.created_at, c.updated_at, d.title, d.uri, d.external_id,
+		       d.tenant_id, d.acl_scope, d.namespace, d.space_id, d.owner_principal, d.allowed_groups,
 		       ts_rank_cd(c.content_tsv, q.tsq)::double precision AS score
 		FROM context_chunks c
-		JOIN context_documents d ON d.id = c.document_id
+		JOIN context_documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id
 		CROSS JOIN q
 		WHERE %s
 		ORDER BY score DESC, c.id ASC
 		LIMIT $%d
 	`, strings.Join(conds, " AND "), limitIdx)
 
-	return s.scanScoredChunks(ctx, query, allArgs, acl)
+	return s.scanScoredChunks(ctx, tid, query, allArgs, acl)
 }
 
-func (s *PostgresContextStore) scanScoredChunks(ctx context.Context, query string, args []any, acl CallerACL) ([]ScoredChunk, error) {
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, &StoreError{Message: "search context chunks", Err: err}
-	}
-	defer rows.Close()
+func (s *PostgresContextStore) scanScoredChunks(ctx context.Context, tenantID, query string, args []any, acl CallerACL) ([]ScoredChunk, error) {
 	var out []ScoredChunk
-	for rows.Next() {
-		var sc ScoredChunk
-		var metaRaw []byte
-		if err := rows.Scan(
-			&sc.Chunk.ID, &sc.Chunk.DocumentID, &sc.Chunk.SourceID, &sc.Chunk.ChunkIndex,
-			&sc.Chunk.Content, &sc.Chunk.TokenCount, &sc.Chunk.ACLScope, &sc.Chunk.Namespace,
-			&sc.Chunk.SpaceID, &sc.Chunk.OwnerPrincipal, &sc.Chunk.AllowedGroups, &metaRaw,
-			&sc.Chunk.CreatedAt, &sc.Chunk.UpdatedAt, &sc.DocumentTitle, &sc.DocumentURI,
-			&sc.DocumentExternal, &sc.Score,
-		); err != nil {
-			return nil, &StoreError{Message: "scan scored chunk", Err: err}
+	err := s.withTenantTx(ctx, tenantID, true, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return &StoreError{Message: "search context chunks", Err: err}
 		}
-		sc.Chunk.AllowedGroups = NonNilStrings(sc.Chunk.AllowedGroups)
-		sc.Chunk.Metadata = unmarshalMetadata(metaRaw)
-		if !acl.AllowsRow(sc.Chunk.ACLScope, sc.Chunk.Namespace, sc.Chunk.SpaceID, sc.Chunk.OwnerPrincipal, sc.Chunk.AllowedGroups) {
-			return nil, &ACLError{Message: "post-query ACL violation on search result"}
+		defer rows.Close()
+		for rows.Next() {
+			var sc ScoredChunk
+			var metaRaw []byte
+			var dTenant, dScope, dNS, dSpace, dOwner string
+			var dGroups []string
+			if err := rows.Scan(
+				&sc.Chunk.TenantID, &sc.Chunk.ID, &sc.Chunk.DocumentID, &sc.Chunk.SourceID, &sc.Chunk.ChunkIndex,
+				&sc.Chunk.Content, &sc.Chunk.TokenCount, &sc.Chunk.ACLScope, &sc.Chunk.Namespace,
+				&sc.Chunk.SpaceID, &sc.Chunk.OwnerPrincipal, &sc.Chunk.AllowedGroups, &metaRaw,
+				&sc.Chunk.CreatedAt, &sc.Chunk.UpdatedAt, &sc.DocumentTitle, &sc.DocumentURI,
+				&sc.DocumentExternal,
+				&dTenant, &dScope, &dNS, &dSpace, &dOwner, &dGroups,
+				&sc.Score,
+			); err != nil {
+				return &StoreError{Message: "scan scored chunk", Err: err}
+			}
+			sc.Chunk.AllowedGroups = NonNilStrings(sc.Chunk.AllowedGroups)
+			sc.Chunk.Metadata = unmarshalMetadata(metaRaw)
+			if !acl.AllowsRow(sc.Chunk.TenantID, sc.Chunk.ACLScope, sc.Chunk.Namespace, sc.Chunk.SpaceID, sc.Chunk.OwnerPrincipal, sc.Chunk.AllowedGroups) ||
+				!acl.AllowsRow(dTenant, dScope, dNS, dSpace, dOwner, NonNilStrings(dGroups)) {
+				return &ACLError{Message: "post-query ACL violation on search result"}
+			}
+			out = append(out, sc)
 		}
-		out = append(out, sc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, &StoreError{Message: "iterate search results", Err: err}
+		if err := rows.Err(); err != nil {
+			return &StoreError{Message: "iterate search results", Err: err}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -937,13 +1233,17 @@ func defaultStr(val, fallback string) string {
 	return fallback
 }
 
-func chooseGroups(primary, fallback []string) []string {
-	if len(primary) > 0 {
-		return primary
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return fallback
+	for _, x := range a {
+		if !slices.Contains(b, x) {
+			return false
+		}
+	}
+	return true
 }
 
 // Helper to suppress unused import if time is used via ContextSource timestamps.
 var _ = time.Now
-var _ = slices.Contains[[]string, string]
