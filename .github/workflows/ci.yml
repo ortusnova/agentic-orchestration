@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [pkg/workclass, pkg/openspec, acp-broker, control-plane, smol-builder, worker-daemon]
+        module: [pkg/workclass, pkg/openspec, acp-broker, smol-builder, worker-daemon]
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
@@ -100,6 +100,76 @@ jobs:
       # The worker daemon ships for linux/amd64, linux/arm64 and darwin/arm64.
       - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run && matrix.module == 'worker-daemon' }}
         run: make -C worker-daemon cross
+
+  go-control-plane:
+    name: Go (control-plane)
+    needs: changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Skip (unchanged)
+        if: ${{ !fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        env:
+          REASON: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].reason }}
+        run: |
+          echo "$REASON"
+          echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          install-only: true
+      - name: Provision ao_control database and NOSUPERUSER NOBYPASSRLS role
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends postgresql-client
+          fi
+          psql "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ao_app') THEN
+              CREATE ROLE ao_app LOGIN PASSWORD 'ao_test_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+            END IF;
+          END
+          $$;
+          SELECT 'CREATE DATABASE ao_control OWNER ao_app'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'ao_control')\gexec
+          SQL
+          psql "postgres://postgres@127.0.0.1:5432/ao_control?sslmode=disable" -v ON_ERROR_STOP=1 \
+            -c "GRANT ALL ON SCHEMA public TO ao_app;"
+      - name: Run control-plane tests (including real PostgreSQL FORCE RLS)
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        env:
+          AO_TEST_POSTGRES_URL: postgres://ao_app:ao_test_pass@127.0.0.1:5432/ao_control?sslmode=disable
+          AO_TEST_POSTGRES_ADMIN_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: make -C control-plane test
+      - if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        run: make -C control-plane lint LINTER=golangci-lint
 
   workbench:
     name: Workbench
@@ -139,6 +209,19 @@ jobs:
     needs: changes
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Skip (unchanged)
         if: ${{ !fromJSON(needs.changes.outputs.plan)['org-context'].run }}
@@ -161,7 +244,32 @@ jobs:
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           install-only: true
-      - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+      - name: Provision org_context database, pgvector extension, and NOSUPERUSER NOBYPASSRLS role
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends postgresql-client
+          fi
+          psql "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orgctx_app') THEN
+              CREATE ROLE orgctx_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+            END IF;
+          END
+          $$;
+          SELECT 'CREATE DATABASE org_context'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'org_context')\gexec
+          SQL
+          psql "postgres://postgres@127.0.0.1:5432/org_context?sslmode=disable" -v ON_ERROR_STOP=1 \
+            -c "CREATE EXTENSION IF NOT EXISTS vector;" \
+            -c "GRANT USAGE ON SCHEMA public TO orgctx_app;"
+      - name: Run org-context tests (including real pgvector & FORCE RLS)
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        env:
+          ORG_CONTEXT_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/org_context?sslmode=disable
         run: make -C org-context test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context lint
@@ -190,6 +298,10 @@ jobs:
         with:
           go-version-file: go.work
           cache-dependency-path: "**/go.sum"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
+        with:
+          node-version-file: .nvmrc
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         with:
@@ -231,7 +343,8 @@ jobs:
           python3 .github/scripts/test_ci_changes.py
 
   # Verify base-image digest pins, run the lean Go ao-control end-to-end
-  # integration tests, and build the 4 lean production container images.
+  # integration tests + live nono credential-proxy proof, and build the 5 lean
+  # production container images.
   control-plane:
     name: Control plane (lean images, pins, live integration)
     needs: changes
@@ -279,11 +392,13 @@ jobs:
       - name: Run lean Go ao-control end-to-end integration tests
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: make -C control-plane live-test
-      - name: Build the 4 lean production images, tagged with the commit
+      - name: Run live nono + ao-control --role=egress credential-proxy proof
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
+        run: ./deploy/test-egress-live.sh
+      - name: Build the 5 lean production images, tagged with the commit
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane-live'].run }}
         run: |
           CP_NPM_CACHE="$HOME/.cache/cp-build-npm" \
-          CP_UV_CACHE="$HOME/.cache/cp-build-uv" \
           make -C control-plane lean-images
 
   # NOTE: Mandatory ENV=vm CoW Talos/Flux PR rehearsals (`warm-vm`) are
