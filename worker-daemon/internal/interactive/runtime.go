@@ -110,9 +110,9 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 	if strings.TrimSpace(spec.TenantID) != "" {
 		labels["ao.tenant_id"] = strings.TrimSpace(spec.TenantID)
 	}
-	shareDir := spec.WorkspaceDir
-	var extraMounts []machine.Mount
+	var mounts []machine.Mount
 	if len(spec.Workspaces) > 0 {
+		mounts = make([]machine.Mount, 0, len(spec.Workspaces))
 		for i, ws := range spec.Workspaces {
 			guestPath := strings.TrimSpace(ws.MountPath)
 			if guestPath == "" {
@@ -122,16 +122,17 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 					guestPath = fmt.Sprintf("/workspace-%d", i)
 				}
 			}
-			if i == 0 && guestPath == machine.GuestWorkspace {
-				shareDir = ws.LocalDir
-				continue
-			}
-			extraMounts = append(extraMounts, machine.Mount{
+			mounts = append(mounts, machine.Mount{
 				Host:     ws.LocalDir,
 				Guest:    guestPath,
 				ReadOnly: ws.ReadOnly,
 			})
 		}
+	} else if dir := strings.TrimSpace(spec.WorkspaceDir); dir != "" {
+		mounts = []machine.Mount{{
+			Host:  dir,
+			Guest: machine.GuestWorkspace,
+		}}
 	}
 	mspec := machine.Spec{
 		Name:    name,
@@ -141,8 +142,7 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 		MemMiB:  l.cfg.DefaultMemMiB,
 		DiskGiB: l.cfg.DefaultDiskGiB,
 		Labels:  labels,
-		Share:   shareDir,
-		Mounts:  extraMounts,
+		Mounts:  mounts,
 		Nested:  spec.Nested,
 		Cgroup:  l.cfg.Cgroup,
 	}

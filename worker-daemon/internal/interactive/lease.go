@@ -466,6 +466,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	m.active[req.SessionID] = lease
 	m.mu.Unlock()
 
+	if strings.TrimSpace(req.TenantID) != "" {
+		ctx = cp.WithTenantID(ctx, req.TenantID)
+	}
 	if m.callbacks != nil {
 		status := lease.snapshot()
 		status.ViewerToken = brokerHandle.ViewerToken
@@ -480,6 +483,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	}()
 
 	checkpointAll := func(cctx context.Context) (string, []workspace.SyncResult, error) {
+		if strings.TrimSpace(req.TenantID) != "" {
+			cctx = cp.WithTenantID(cctx, req.TenantID)
+		}
 		var (
 			primaryRef string
 			results    []workspace.SyncResult

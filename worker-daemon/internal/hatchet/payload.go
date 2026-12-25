@@ -20,6 +20,8 @@ import (
 type StepEnvelope struct {
 	// WorkstreamID names the workstream, when the input carries one.
 	WorkstreamID string `json:"workstream_id,omitempty"`
+	// TenantID scopes multi-tenant execution, checkpoints, tokens, and telemetry.
+	TenantID string `json:"tenant_id,omitempty"`
 	// Branch names the workstream's branch, when the input carries one.
 	Branch string `json:"branch,omitempty"`
 	// Input is the run's input as given.
@@ -66,6 +68,7 @@ func (e StepEnvelope) RequirementsErr() (StepRequirements, error) {
 	req := StepRequirements{
 		DeployEnv:         e.DeployEnv,
 		WorkstreamID:      e.WorkstreamID,
+		TenantID:          e.TenantID,
 		Nested:            e.Nested,
 		GPU:               e.GPU,
 		GPUVRAMGiB:        e.GPUVRAMGiB,
@@ -136,6 +139,7 @@ type Payload struct {
 	Input        json.RawMessage          `json:"input,omitempty"`
 	DeployEnv    string                   `json:"deploy_env"`
 	WorkstreamID string                   `json:"workstream_id,omitempty"`
+	TenantID     string                   `json:"tenant_id,omitempty"`
 	Branch       string                   `json:"branch,omitempty"`
 	Repositories []protocol.RunRepository `json:"repositories,omitempty"`
 }
@@ -257,6 +261,12 @@ func mergeRequirements(dst *StepRequirements, layer StepRequirements) error {
 			return fmt.Errorf("conflicting workstream_id (%q vs %q)", dst.WorkstreamID, layer.WorkstreamID)
 		}
 		dst.WorkstreamID = layer.WorkstreamID
+	}
+	if layer.TenantID != "" {
+		if dst.TenantID != "" && dst.TenantID != layer.TenantID {
+			return fmt.Errorf("conflicting tenant_id (%q vs %q)", dst.TenantID, layer.TenantID)
+		}
+		dst.TenantID = layer.TenantID
 	}
 	if layer.GPU != "" {
 		if dst.GPU != "" && dst.GPU != layer.GPU {

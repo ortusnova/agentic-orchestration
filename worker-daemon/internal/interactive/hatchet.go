@@ -140,6 +140,11 @@ func decodeLeaseRequest(in hatchet.StepInput) (LeaseRequest, error) {
 	if req.DeployEnv == "" {
 		req.DeployEnv = in.Requirements.DeployEnv
 	}
+	if req.TenantID == "" {
+		req.TenantID = in.Requirements.TenantID
+	} else if in.Requirements.TenantID != "" && req.TenantID != in.Requirements.TenantID {
+		return LeaseRequest{}, fmt.Errorf("interactive: conflicting tenant_id (%q vs %q)", req.TenantID, in.Requirements.TenantID)
+	}
 	if req.SessionMode == "" {
 		req.SessionMode = SessionModeInteractive
 	}

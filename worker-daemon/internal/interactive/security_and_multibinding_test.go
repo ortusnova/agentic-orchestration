@@ -17,6 +17,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -390,20 +391,45 @@ func TestLeaseManagerMountsAllBindingsAndPropagatesTenantID(t *testing.T) {
 	if mspec.Labels["ao.tenant_id"] != "tenant-omega" {
 		t.Fatalf("machine label ao.tenant_id = %q, want tenant-omega", mspec.Labels["ao.tenant_id"])
 	}
-	if mspec.Share == "" {
-		t.Fatal("expected primary binding mounted on machine.Spec.Share")
+	if mspec.Share != "" {
+		t.Fatalf("expected machine.Spec.Share to stay empty (workspace bindings belong in Mounts, not /run/worker), got %q", mspec.Share)
 	}
-	if len(mspec.Mounts) != 2 {
-		t.Fatalf("expected 2 additional bindings mounted on machine.Spec.Mounts, got %d: %+v", len(mspec.Mounts), mspec.Mounts)
+	if len(mspec.Mounts) != 3 {
+		t.Fatalf("expected all 3 bindings mounted on machine.Spec.Mounts, got %d: %+v", len(mspec.Mounts), mspec.Mounts)
 	}
-	if mspec.Mounts[0].Guest != "/docs" || !mspec.Mounts[0].ReadOnly {
-		t.Errorf("mount[0] = %+v, want guest=/docs ro=true", mspec.Mounts[0])
+	if mspec.Mounts[0].Guest != "/workspace" || mspec.Mounts[0].ReadOnly {
+		t.Errorf("mount[0] = %+v, want guest=/workspace ro=false", mspec.Mounts[0])
 	}
-	if mspec.Mounts[1].Guest != "/data" || mspec.Mounts[1].ReadOnly {
-		t.Errorf("mount[1] = %+v, want guest=/data ro=false", mspec.Mounts[1])
+	if mspec.Mounts[1].Guest != "/docs" || !mspec.Mounts[1].ReadOnly {
+		t.Errorf("mount[1] = %+v, want guest=/docs ro=true", mspec.Mounts[1])
 	}
-	if mspec.Share == mspec.Mounts[0].Host || mspec.Share == mspec.Mounts[1].Host || mspec.Mounts[0].Host == mspec.Mounts[1].Host {
-		t.Fatalf("all 3 bindings must have distinct host dirs: share=%q m0=%q m1=%q", mspec.Share, mspec.Mounts[0].Host, mspec.Mounts[1].Host)
+	if mspec.Mounts[2].Guest != "/data" || mspec.Mounts[2].ReadOnly {
+		t.Errorf("mount[2] = %+v, want guest=/data ro=false", mspec.Mounts[2])
+	}
+	if mspec.Mounts[0].Host == mspec.Mounts[1].Host || mspec.Mounts[0].Host == mspec.Mounts[2].Host || mspec.Mounts[1].Host == mspec.Mounts[2].Host {
+		t.Fatalf("all 3 bindings must have distinct host dirs: %+v", mspec.Mounts)
+	}
+
+	// Verify smolvm CreateArgs maps every binding to its exact guest path with :ro enforced
+	// and never mounts any workspace binding onto /run/worker.
+	smolArgs, err := machine.CreateArgs(mspec)
+	if err != nil {
+		t.Fatalf("machine.CreateArgs: %v", err)
+	}
+	wantMounts := []string{
+		mspec.Mounts[0].Host + ":/workspace",
+		mspec.Mounts[1].Host + ":/docs:ro",
+		mspec.Mounts[2].Host + ":/data",
+	}
+	for _, want := range wantMounts {
+		if !slices.Contains(smolArgs, want) {
+			t.Errorf("smolvm CreateArgs missing %q; args=%v", want, smolArgs)
+		}
+	}
+	for _, arg := range smolArgs {
+		if strings.HasSuffix(arg, ":"+machine.GuestShare) {
+			t.Errorf("smolvm CreateArgs unexpectedly mounted workspace on %s: %q", machine.GuestShare, arg)
+		}
 	}
 
 	broker.mu.Lock()
@@ -422,6 +448,167 @@ func TestLeaseManagerMountsAllBindingsAndPropagatesTenantID(t *testing.T) {
 	res := <-doneCh
 	if res.TenantID != "tenant-omega" {
 		t.Fatalf("LeaseResult.TenantID = %q, want tenant-omega", res.TenantID)
+	}
+}
+
+type tenantRecordingCallbacks struct {
+	mu         sync.Mutex
+	startedTID string
+	ckptTID    string
+	ckptRef    string
+	endedTID   string
+}
+
+func (c *tenantRecordingCallbacks) OnLeaseStarted(ctx context.Context, st LeaseStatus) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tid := cp.TenantIDFromContext(ctx); tid != "" {
+		c.startedTID = tid
+	} else {
+		c.startedTID = st.TenantID
+	}
+}
+func (c *tenantRecordingCallbacks) OnLeaseActivity(context.Context, string, time.Time) {}
+func (c *tenantRecordingCallbacks) OnLeaseCheckpointed(ctx context.Context, _ string, ref string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ckptTID = cp.TenantIDFromContext(ctx)
+	c.ckptRef = ref
+}
+func (c *tenantRecordingCallbacks) OnLeaseHibernated(context.Context, LeaseStatus) {}
+func (c *tenantRecordingCallbacks) OnLeaseEnded(ctx context.Context, res LeaseResult) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tid := cp.TenantIDFromContext(ctx); tid != "" {
+		c.endedTID = tid
+	} else {
+		c.endedTID = res.TenantID
+	}
+}
+
+type tenantCheckingCheckpointStore struct {
+	mu      sync.Mutex
+	putTIDs []string
+	inner   *workspace.DirCheckpointStore
+}
+
+func (s *tenantCheckingCheckpointStore) Put(ctx context.Context, key string, data []byte) (string, error) {
+	s.mu.Lock()
+	s.putTIDs = append(s.putTIDs, cp.TenantIDFromContext(ctx))
+	s.mu.Unlock()
+	return s.inner.Put(ctx, key, data)
+}
+func (s *tenantCheckingCheckpointStore) Get(ctx context.Context, ref string) ([]byte, error) {
+	return s.inner.Get(ctx, ref)
+}
+
+func TestHatchetInteractiveStepPropagatesTenantIDEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	ckptStore := &tenantCheckingCheckpointStore{inner: &workspace.DirCheckpointStore{Dir: t.TempDir()}}
+	wsReg := workspace.NewRegistry(
+		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
+	)
+	backend := &recordingBackend{name: "smolvm"}
+	leaser, err := NewBackendSandboxLeaser(BackendLeaserConfig{
+		Backend:     backend,
+		WorkerID:    "worker-tenant",
+		DefaultPack: "/packs/agent.smolmachine",
+	})
+	if err != nil {
+		t.Fatalf("NewBackendSandboxLeaser: %v", err)
+	}
+	cbs := &tenantRecordingCallbacks{}
+	mgr := NewLeaseManager(ManagerConfig{
+		WorkerID:      "worker-tenant",
+		WorkspaceRoot: t.TempDir(),
+		Workspaces:    wsReg,
+		Leaser:        leaser,
+		Broker:        &fakeBrokerStarter{},
+		Callbacks:     cbs,
+	})
+
+	step, err := Step(mgr)
+	if err != nil {
+		t.Fatalf("Step: %v", err)
+	}
+
+	// Build a Hatchet StepInput where tenant_id arrives ONLY in Requirements
+	// (decoded from StepEnvelope / additional_metadata) and verify fallback propagation.
+	stepIn := hatchet.StepInput{
+		WorkflowRunID: "run-tenant-1",
+		WorkerID:      "worker-tenant",
+		Requirements: hatchet.StepRequirements{
+			DeployEnv: "prod",
+			TenantID:  "tenant-e2e-42",
+		},
+		Payload: map[string]any{
+			"input": map[string]any{
+				"session_id":           "sess-tenant-e2e",
+				"workstream_id":        "ws-tenant-e2e",
+				"principal":            "user:carol",
+				"profile":              "standard",
+				"workclass":            workclass.PresetAutonomousFeature,
+				"workspace_uri":        "scratch://work",
+				"workspace_mode":       "rw",
+				"idle_timeout_seconds": 60,
+			},
+		},
+	}
+
+	doneCh := make(chan any, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, rerr := step.Run(context.Background(), stepIn)
+		doneCh <- res
+		errCh <- rerr
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := mgr.Active("sess-tenant-e2e"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Trigger explicit checkpoint and verify TenantID reached CheckpointStore + callback!
+	ref, _, err := mgr.Checkpoint(context.Background(), "sess-tenant-e2e", false)
+	if err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if ref == "" {
+		t.Fatal("expected non-empty checkpoint ref")
+	}
+
+	if _, err := mgr.Stop(context.Background(), "sess-tenant-e2e", "done"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("step.Run: %v", err)
+	}
+	res := (<-doneCh).(LeaseResult)
+	if res.TenantID != "tenant-e2e-42" {
+		t.Fatalf("LeaseResult.TenantID = %q, want tenant-e2e-42", res.TenantID)
+	}
+
+	ckptStore.mu.Lock()
+	putTIDs := slices.Clone(ckptStore.putTIDs)
+	ckptStore.mu.Unlock()
+	if len(putTIDs) == 0 || putTIDs[0] != "tenant-e2e-42" {
+		t.Fatalf("CheckpointStore Put received tenant IDs %v, want [tenant-e2e-42]", putTIDs)
+	}
+
+	cbs.mu.Lock()
+	defer cbs.mu.Unlock()
+	if cbs.startedTID != "tenant-e2e-42" {
+		t.Errorf("OnLeaseStarted tenant = %q, want tenant-e2e-42", cbs.startedTID)
+	}
+	if cbs.ckptTID != "tenant-e2e-42" {
+		t.Errorf("OnLeaseCheckpointed ctx tenant = %q, want tenant-e2e-42", cbs.ckptTID)
+	}
+	if cbs.endedTID != "tenant-e2e-42" {
+		t.Errorf("OnLeaseEnded tenant = %q, want tenant-e2e-42", cbs.endedTID)
 	}
 }
 
