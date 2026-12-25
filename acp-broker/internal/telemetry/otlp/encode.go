@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
@@ -84,10 +85,10 @@ func (e Encoder) span(sp telemetry.Span) span {
 		kv = append(kv, boolean("acp.unfinished", true))
 	}
 	if sp.Input != "" || sp.InputCut {
-		kv = append(kv, content("langfuse.observation.input", sp.Input, sp.InputCut))
+		kv = append(kv, content("acp.observation.input", sp.Input, sp.InputCut))
 	}
 	if sp.Output != "" || sp.OutputCut {
-		kv = append(kv, content("langfuse.observation.output", sp.Output, sp.OutputCut))
+		kv = append(kv, content("acp.observation.output", sp.Output, sp.OutputCut))
 	}
 	s.Attributes = e.attrs(kv...)
 	if sp.Error != "" {
@@ -96,25 +97,24 @@ func (e Encoder) span(sp telemetry.Span) span {
 	return s
 }
 
-// sessionAttrs are the labels every span carries, so that Langfuse can
-// filter and group observations as well as traces.
+// sessionAttrs are the canonical OpenTelemetry correlation labels every span
+// carries across any OTLP-compatible observability backend.
 func (e Encoder) sessionAttrs(sp telemetry.Span) []attr {
 	l := sp.Session.Labels
-	sessionID := l.DispatchID
-	if sessionID == "" {
-		sessionID = sp.Session.ID
+	jobID := l.JobID
+	if jobID == "" {
+		jobID = l.Issue
+	}
+	workstreamID := l.WorkstreamID
+	if workstreamID == "" {
+		workstreamID = jobID
 	}
 	return []attr{
-		str("langfuse.session.id", sessionID),
-		str("langfuse.trace.name", "agent turn ("+string(sp.Origin)+")"),
-		str("langfuse.trace.metadata.issue", l.Issue),
-		str("langfuse.trace.metadata.rule", l.Rule),
-		str("langfuse.trace.metadata.chain_id", l.ChainID),
-		str("langfuse.trace.metadata.dispatch_id", l.DispatchID),
-		str("langfuse.trace.metadata.attempt", l.Attempt),
-		str("langfuse.trace.metadata.origin", string(sp.Origin)),
-		str("langfuse.trace.metadata.agent", sp.Session.AgentName),
-		str("langfuse.trace.metadata.session_mode", l.SessionMode),
+		str("tenant.id", l.TenantID),
+		str("workstream.id", workstreamID),
+		str("job.id", jobID),
+		str("attempt", l.Attempt),
+		str("deploy.env", l.DeployEnv),
 		str("session.mode", l.SessionMode),
 		str("ao.session.identifier", l.Issue),
 		str("ao.rule", l.Rule),
@@ -127,35 +127,51 @@ func (e Encoder) sessionAttrs(sp telemetry.Span) []attr {
 	}
 }
 
+func inferGenAISystem(model, agentName string) string {
+	lower := strings.ToLower(strings.TrimSpace(model + " " + agentName))
+	switch {
+	case strings.Contains(lower, "anthropic") || strings.Contains(lower, "claude"):
+		return "anthropic"
+	case strings.Contains(lower, "openai") || strings.Contains(lower, "gpt-") || strings.Contains(lower, "codex"):
+		return "openai"
+	case strings.Contains(lower, "google") || strings.Contains(lower, "gemini"):
+		return "google"
+	case strings.Contains(lower, "bedrock"):
+		return "aws.bedrock"
+	case model != "" || agentName != "":
+		return "acp"
+	default:
+		return ""
+	}
+}
+
 func (e Encoder) turnAttrs(sp telemetry.Span) []attr {
 	kv := []attr{
-		str("langfuse.observation.type", "generation"),
+		str("acp.span.type", "generation"),
 		str("acp.turn.origin", string(sp.Origin)),
 		str("acp.turn.stop_reason", sp.StopReason),
 		str("acp.turn.cancelled_for", sp.CancelledFor),
+		str("gen_ai.system", inferGenAISystem(sp.Model, sp.Session.AgentName)),
 		str("gen_ai.request.model", sp.Model),
-		str("langfuse.observation.model.name", sp.Model),
 	}
 	if u := sp.Usage; u != nil {
-		details := map[string]int64{}
-		add := func(key string, v *int64) {
-			if v != nil {
-				details[key] = *v
-			}
-		}
-		add("input", u.Input)
-		add("output", u.Output)
-		add("cache_read_input_tokens", u.CachedRead)
-		add("cache_creation_input_tokens", u.CachedWrite)
-		add("total", u.Total)
-		add("reasoning", u.Reasoning)
-		b, _ := json.Marshal(details)
-		kv = append(kv, str("langfuse.observation.usage_details", string(b)))
 		if u.Input != nil {
 			kv = append(kv, integer("gen_ai.usage.input_tokens", *u.Input))
 		}
 		if u.Output != nil {
 			kv = append(kv, integer("gen_ai.usage.output_tokens", *u.Output))
+		}
+		if u.CachedRead != nil {
+			kv = append(kv, integer("gen_ai.usage.cache_read_input_tokens", *u.CachedRead))
+		}
+		if u.CachedWrite != nil {
+			kv = append(kv, integer("gen_ai.usage.cache_creation_input_tokens", *u.CachedWrite))
+		}
+		if u.Total != nil {
+			kv = append(kv, integer("gen_ai.usage.total_tokens", *u.Total))
+		}
+		if u.Reasoning != nil {
+			kv = append(kv, integer("gen_ai.usage.reasoning_tokens", *u.Reasoning))
 		}
 	} else {
 		kv = append(kv, boolean("acp.usage.reported", false))
@@ -171,7 +187,7 @@ func (e Encoder) turnAttrs(sp telemetry.Span) []attr {
 
 func (e Encoder) toolAttrs(sp telemetry.Span) []attr {
 	return []attr{
-		str("langfuse.observation.type", "tool"),
+		str("acp.span.type", "tool"),
 		str("acp.tool.call_id", sp.CallID),
 		str("acp.tool.kind", sp.ToolKind),
 		title("acp.tool.title", sp.Title),

@@ -1,8 +1,11 @@
 package aocli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,8 @@ type Credentials struct {
 	Flow            string   `json:"flow"`
 	Issuer          string   `json:"issuer"`
 	ClientID        string   `json:"client_id"`
+	TokenEndpoint   string   `json:"token_endpoint,omitempty"`
+	JWKSURI         string   `json:"jwks_uri,omitempty"`
 	IDToken         string   `json:"id_token"`
 	AccessToken     string   `json:"access_token"`
 	RefreshToken    string   `json:"refresh_token"`
@@ -29,15 +34,33 @@ type Credentials struct {
 	ControlPlaneURL string   `json:"url,omitempty"`
 }
 
+// IsExpired reports whether the stored credential has an explicit expiry at or
+// before now.
+func (c Credentials) IsExpired(now time.Time) bool {
+	return c.ExpiresAt > 0 && c.ExpiresAt <= float64(now.Unix())
+}
+
 // SafeSummary returns a credential summary with all token secrets stripped.
+// Callers with a clock (such as `ao login --status`) should use SafeSummaryAt
+// to evaluate token expiry accurately.
 func (c Credentials) SafeSummary(credsPath string) map[string]any {
-	authenticated := strings.TrimSpace(c.IDToken) != "" || strings.TrimSpace(c.AccessToken) != ""
+	return c.SafeSummaryAt(credsPath, time.Time{})
+}
+
+// SafeSummaryAt returns a credential summary evaluated at now with all token
+// secrets stripped. When now is non-zero, expired credentials are reported
+// with authenticated=false and expired=true.
+func (c Credentials) SafeSummaryAt(credsPath string, now time.Time) map[string]any {
+	hasToken := strings.TrimSpace(c.IDToken) != "" || strings.TrimSpace(c.AccessToken) != ""
+	expired := !now.IsZero() && c.IsExpired(now)
+	authenticated := hasToken && !expired
 	groups := c.Groups
 	if groups == nil {
 		groups = []string{}
 	}
 	out := map[string]any{
 		"authenticated":    authenticated,
+		"expired":          expired,
 		"flow":             c.Flow,
 		"issuer":           c.Issuer,
 		"client_id":        c.ClientID,
@@ -182,20 +205,72 @@ func LoadCredentials(path string) (Credentials, bool) {
 	return creds, true
 }
 
+// RemoveCredentials deletes stored credentials at path (idempotent if missing).
+func RemoveCredentials(path string) (bool, error) {
+	if strings.TrimSpace(path) == "" {
+		return false, nil
+	}
+	err := os.Remove(filepath.Clean(path))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // LoadStoredToken returns a non-expired bearer token from ao credentials
 // storage, preferring id_token over access_token.
 func LoadStoredToken(getenv func(string) string, credentialsFile string, now time.Time) string {
-	path := DefaultCredentialsPath(getenv)
-	if strings.TrimSpace(credentialsFile) != "" {
-		path = ExpandHome(credentialsFile, getenv)
-	}
+	path := resolveCredentialsPath(getenv, credentialsFile)
 	creds, ok := LoadCredentials(path)
 	if !ok {
 		return ""
 	}
-	if creds.ExpiresAt > 0 && creds.ExpiresAt <= float64(now.Unix()) {
+	if creds.IsExpired(now) {
 		return ""
 	}
+	return preferredToken(creds)
+}
+
+// LoadOrRefreshStoredToken returns a valid bearer token from ao credentials
+// storage, automatically exchanging refresh_token at token_endpoint and
+// persisting refreshed credentials when the stored access/ID token has expired.
+func LoadOrRefreshStoredToken(ctx context.Context, hc *http.Client, getenv func(string) string, credentialsFile string, nowFn func() time.Time) string {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	path := resolveCredentialsPath(getenv, credentialsFile)
+	creds, ok := LoadCredentials(path)
+	if !ok {
+		return ""
+	}
+	now := nowFn()
+	if !creds.IsExpired(now) {
+		return preferredToken(creds)
+	}
+	if strings.TrimSpace(creds.RefreshToken) == "" {
+		return ""
+	}
+	if strings.TrimSpace(creds.TokenEndpoint) == "" && strings.TrimSpace(creds.Issuer) == "" {
+		return ""
+	}
+	refreshed, err := RefreshStoredCredentials(ctx, hc, path, creds, nowFn)
+	if err != nil {
+		return ""
+	}
+	return preferredToken(refreshed)
+}
+
+func resolveCredentialsPath(getenv func(string) string, credentialsFile string) string {
+	if strings.TrimSpace(credentialsFile) != "" {
+		return ExpandHome(credentialsFile, getenv)
+	}
+	return DefaultCredentialsPath(getenv)
+}
+
+func preferredToken(creds Credentials) string {
 	if tok := strings.TrimSpace(creds.IDToken); tok != "" {
 		return tok
 	}

@@ -26,6 +26,11 @@ type Options struct {
 	// Labels are the session labels every span carries.
 	Labels Labels
 
+	// TraceParent optionally supplies an inbound W3C Trace Context traceparent
+	// header ("00-<trace-id>-<parent-span-id>-<flags>") so emitted turn spans
+	// correlate as children of the upstream Control Plane / Worker trace.
+	TraceParent string
+
 	// Content records transcript content: prompt text, agent messages,
 	// and tool input and output. ContentMax bounds each value in bytes;
 	// zero selects DefaultContentMax.
@@ -48,6 +53,10 @@ type Recorder struct {
 	session Session
 	model   string
 
+	hasParent     bool
+	parentTraceID [16]byte
+	parentSpanID  [8]byte
+
 	turns   map[string]*Span
 	current *Span // the open turn session updates belong to
 	tools   map[string]*Span
@@ -67,12 +76,18 @@ func NewRecorder(opts Options) *Recorder {
 	if opts.Emit == nil {
 		opts.Emit = func(Span) {}
 	}
-	return &Recorder{
+	rec := &Recorder{
 		opts:    opts,
 		session: Session{Labels: opts.Labels},
 		turns:   map[string]*Span{},
 		tools:   map[string]*Span{},
 	}
+	if tid, pid, ok := ParseTraceParent(opts.TraceParent); ok {
+		rec.hasParent = true
+		rec.parentTraceID = tid
+		rec.parentSpanID = pid
+	}
+	return rec
 }
 
 // ContentMax returns the export limit for each transcript value.
@@ -107,8 +122,14 @@ func (r *Recorder) TurnStarted(key string, origin Origin, params json.RawMessage
 	if r == nil {
 		return
 	}
+	traceID := newTraceID()
+	var parentID [8]byte
+	if r.hasParent {
+		traceID = r.parentTraceID
+		parentID = r.parentSpanID
+	}
 	sp := &Span{
-		Kind: KindTurn, TraceID: newTraceID(), SpanID: newSpanID(), Start: r.opts.Now(),
+		Kind: KindTurn, TraceID: traceID, ParentID: parentID, SpanID: newSpanID(), Start: r.opts.Now(),
 		Origin: origin, Model: r.model, SteerCount: steers,
 	}
 	if r.opts.Content {
@@ -181,11 +202,8 @@ func (r *Recorder) Update(update json.RawMessage) {
 		return
 	}
 	var u struct {
-		Kind    string `json:"sessionUpdate"`
-		Content struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
+		Kind    string          `json:"sessionUpdate"`
+		Content json.RawMessage `json:"content"`
 	}
 	if json.Unmarshal(update, &u) != nil {
 		return
@@ -202,8 +220,14 @@ func (r *Recorder) Update(update json.RawMessage) {
 			r.outside++
 			return
 		}
-		if r.opts.Content && u.Content.Type == "text" {
-			r.current.Output, r.current.OutputCut = r.keep(r.current.Output, r.current.OutputCut, u.Content.Text)
+		if r.opts.Content {
+			var chunk struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(u.Content, &chunk) == nil && chunk.Type == "text" {
+				r.current.Output, r.current.OutputCut = r.keep(r.current.Output, r.current.OutputCut, chunk.Text)
+			}
 		}
 	}
 }

@@ -114,6 +114,8 @@ func TestAgentEnv_StripsAllControlAndSessionTokens(t *testing.T) {
 		"AO_SESSION_TOKEN=secret-1",
 		"AO_CONTROL_TOKEN=secret-2",
 		"SESSION_TOKEN=secret-3",
+		"AO_OTLP_BEARER_TOKEN=secret-4",
+		"AO_OTLP_BEARER_TOKEN_FILE=/run/secrets/otlp-token",
 		"AO_SESSION_ID=sess-99",
 		"AO_SESSION_TOKEN_X=keep",
 		"SESSION_TOKEN_X=keep",

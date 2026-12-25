@@ -294,6 +294,18 @@ func AuthorizeProviderAccess(pc PrincipalContext, agent AgentConfig, optIn *Dele
 	}, nil
 }
 
+// requestTenantHeader extracts the inbound tenant identifier from either the
+// canonical X-Ortus-Tenant-ID header or the standard X-Tenant-ID header.
+func requestTenantHeader(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	return cmp.Or(
+		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+		strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+	)
+}
+
 func parsePrincipalContextFromRequest(r *http.Request) PrincipalContext {
 	q := r.URL.Query()
 	principal := cmp.Or(
@@ -327,7 +339,7 @@ func parsePrincipalContextFromRequest(r *http.Request) PrincipalContext {
 	sessTok := strings.TrimSpace(r.Header.Get(HeaderSessionToken))
 	tenantID := cmp.Or(
 		TenantIDFromContext(r.Context()),
-		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+		requestTenantHeader(r),
 	)
 	return PrincipalContext{
 		TenantID:       tenantID,

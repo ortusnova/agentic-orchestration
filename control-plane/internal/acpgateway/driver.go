@@ -102,6 +102,7 @@ type DriverStartOptions struct {
 	Principal         PrincipalContext
 	Provider          string
 	Model             string
+	TraceParent       string
 	Logger            *slog.Logger
 	OnUpdate          acpclient.UpdateHandler
 	PermissionHandler acpclient.PermissionHandler

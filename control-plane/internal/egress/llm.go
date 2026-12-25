@@ -383,6 +383,7 @@ func (g *Gate) serveLLM(w http.ResponseWriter, r *http.Request, worker string, g
 func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant, targetHostPort, targetHost, nono string, attrs []any) {
 	start := time.Now().UTC()
 	system := genAISystem(targetHost)
+	traceID, spanID, parentSpanID, outboundTP := childTraceContext(r)
 
 	var bodyBytes []byte
 	if r.Body != nil {
@@ -443,8 +444,23 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		reqHash = hashPromptRequest(r.Method, r.URL.Path, rewritten)
 	}
 
-	// Fail-closed quota & runaway watchdog check BEFORE dialing nono.
-	if breach := g.meter.store.checkAndTrack(grant, reqHash); breach != nil {
+	// Fail-closed WorkClass, quota, rolling-window & runaway watchdog check BEFORE dialing nono.
+	var breach *Breach
+	if wcBreach := g.checkWorkClassAdmission(grant); wcBreach != nil {
+		breach = wcBreach
+	} else {
+		breach = g.meter.store.checkAndTrack(grant, reqHash)
+	}
+	if breach == nil && resolvedBackend != nil {
+		effectiveBilling := g.meter.pricing.EffectiveBillingMode(resolvedBackend.BillingMode, reqModel)
+		if effectiveBilling == BillingSubscription {
+			breach = g.meter.store.checkRollingWindow(
+				grant.TenantID, resolvedBackend.Name, resolvedBackend.Account, reqModel,
+				resolvedBackend.EstimatedWindowTokens, grant,
+			)
+		}
+	}
+	if breach != nil {
 		end := time.Now().UTC()
 		breachAttrs := append(attrs,
 			slog.String("stop_reason", breach.StopReason),
@@ -458,19 +474,23 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 		}
 		g.log.Warn("egress llm blocked", breachAttrs...)
 		g.meter.otlp.emit(otlpEvent{
-			Start:       start,
-			End:         end,
-			JobID:       grant.EffectiveJob(),
-			Workstream:  grant.Workstream(),
-			Attempt:     grant.Attempt,
-			Principal:   grant.Principal,
-			DelegatedBy: grant.DelegatedBy,
-			SessionID:   grant.SessionID,
-			SessionMode: grant.EffectiveSessionMode(),
-			System:      system,
-			Model:       reqModel,
-			StatusCode:  http.StatusTooManyRequests,
-			StopReason:  breach.StopReason,
+			Start:        start,
+			End:          end,
+			TenantID:     grant.TenantID,
+			JobID:        grant.EffectiveJob(),
+			Workstream:   grant.Workstream(),
+			Attempt:      grant.Attempt,
+			Principal:    grant.Principal,
+			DelegatedBy:  grant.DelegatedBy,
+			SessionID:    grant.SessionID,
+			SessionMode:  grant.EffectiveSessionMode(),
+			TraceID:      traceID,
+			SpanID:       spanID,
+			ParentSpanID: parentSpanID,
+			System:       system,
+			Model:        reqModel,
+			StatusCode:   http.StatusTooManyRequests,
+			StopReason:   breach.StopReason,
 		})
 		writeBreachResponse(w, breach)
 		return
@@ -496,6 +516,9 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")
 	outReq.Header.Set("Accept-Encoding", normalizeAcceptEncoding(r.Header.Get("Accept-Encoding")))
+	if outboundTP != "" {
+		outReq.Header.Set("Traceparent", outboundTP)
+	}
 	if len(preparedBody) > 0 {
 		outReq.ContentLength = int64(len(preparedBody))
 		outReq.Header.Del("Transfer-Encoding")
@@ -613,22 +636,26 @@ func (g *Gate) handleLLMHTTP(w http.ResponseWriter, r *http.Request, grant Grant
 
 	end := time.Now().UTC()
 	ev := otlpEvent{
-		Start:       start,
-		End:         end,
-		JobID:       grant.EffectiveJob(),
-		Workstream:  grant.Workstream(),
-		Attempt:     grant.Attempt,
-		Principal:   grant.Principal,
-		DelegatedBy: grant.DelegatedBy,
-		SessionID:   grant.SessionID,
-		SessionMode: grant.EffectiveSessionMode(),
-		System:      system,
-		Model:       model,
-		Billing:     billingMode,
-		Account:     account,
-		StatusCode:  resp.StatusCode,
-		Usage:       parsed.usage,
-		CostUSD:     costUSD,
+		Start:        start,
+		End:          end,
+		TenantID:     grant.TenantID,
+		JobID:        grant.EffectiveJob(),
+		Workstream:   grant.Workstream(),
+		Attempt:      grant.Attempt,
+		Principal:    grant.Principal,
+		DelegatedBy:  grant.DelegatedBy,
+		SessionID:    grant.SessionID,
+		SessionMode:  grant.EffectiveSessionMode(),
+		TraceID:      traceID,
+		SpanID:       spanID,
+		ParentSpanID: parentSpanID,
+		System:       system,
+		Model:        model,
+		Billing:      billingMode,
+		Account:      account,
+		StatusCode:   resp.StatusCode,
+		Usage:        parsed.usage,
+		CostUSD:      costUSD,
 	}
 	if quotaSnap != nil {
 		ev.WindowTokens = quotaSnap.TotalTokens
@@ -778,6 +805,9 @@ func writeBreachResponse(w http.ResponseWriter, b *Breach) {
 		"total_tokens":  b.TotalTokens,
 		"limit_tokens":  b.LimitTokens,
 	}
+	if b.TenantID != "" {
+		payload["tenant_id"] = b.TenantID
+	}
 	if b.Principal != "" {
 		payload["principal"] = b.Principal
 	}
@@ -851,7 +881,15 @@ func (g *Gate) serveUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	snap := g.meter.store.snapshotFiltered(q.Get("job"), q.Get("workstream_id"), q.Get("principal"), q.Get("session_id"))
+	tenantID := strings.TrimSpace(q.Get("tenant_id"))
+	if tenantID == "" {
+		tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	}
+	if g.cfg.MultiTenant && tenantID == "" {
+		http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+		return
+	}
+	snap := g.meter.store.snapshotForTenant(tenantID, q.Get("job"), q.Get("workstream_id"), q.Get("principal"), q.Get("session_id"))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(snap)
@@ -875,6 +913,16 @@ func (g *Gate) serveBudgetOverride(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, "the budget override request is not JSON", http.StatusBadRequest)
 		return
+	}
+	if strings.TrimSpace(req.TenantID) == "" {
+		req.TenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	}
+	if g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" {
+		http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+		return
+	}
+	if !g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
+		req.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 	}
 	subject, rec, err := g.meter.store.applyOverride(req)
 	if err != nil {

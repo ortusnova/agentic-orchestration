@@ -203,6 +203,10 @@ type acpBridgeSession struct {
 	key             SandboxKey
 	tenantID        string
 	workstreamID    string
+	traceID         string
+	spanID          string
+	parentSpanID    string
+	outboundTP      string
 	principal       PrincipalContext
 	credAccess      CredentialAccess
 	resolved        ResolvedPolicy
@@ -267,6 +271,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		key.JobID,
 	)
 
+	traceID, spanID, parentSpanID, outboundTP := childTraceContext(r)
 	pc := parsePrincipalContextFromRequest(r)
 	if err := pc.Validate(); err != nil {
 		status := http.StatusBadRequest
@@ -275,6 +280,9 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, status, err.Error())
 		return
+	}
+	if pc.TenantID != "" {
+		key.TenantID = pc.TenantID
 	}
 	handoffPrompt, err := parseHandoffPromptFromRequest(r)
 	if err != nil {
@@ -309,9 +317,9 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast-fail when the scoped (provider, owner) breaker is open.
-	if open, snap := g.checkBreaker(resolved, credAccess.CredentialOwnerUID, true); open {
-		g.writeBreakerOpen(w, key, workstreamID, pc, resolved, snap)
+	// Fast-fail when the scoped (tenant, provider, owner) breaker is open.
+	if open, snap := g.checkBreaker(pc.TenantID, resolved, credAccess.CredentialOwnerUID, true); open {
+		g.writeBreakerOpen(w, key, workstreamID, pc, resolved, snap, traceID, spanID, parentSpanID)
 		return
 	}
 
@@ -332,6 +340,8 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 	cancelClaim()
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrSandboxTenantMismatch):
+			writeJSONError(w, http.StatusForbidden, err.Error())
 		case errors.Is(err, ErrSandboxNotFound):
 			writeJSONError(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, ErrSandboxAlreadyClaimed):
@@ -357,8 +367,16 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pc.TenantID = tenantID
+	key.TenantID = tenantID
 	sc.TenantID = tenantID
 	sc.Principal = pc
+
+	// Re-check tenant-scoped breaker when tenant was inherited from the sandbox lease.
+	if open, snap := g.checkBreaker(tenantID, resolved, credAccess.CredentialOwnerUID, true); open {
+		lease.Detach()
+		g.writeBreakerOpen(w, key, workstreamID, pc, resolved, snap, traceID, spanID, parentSpanID)
+		return
+	}
 
 	// Re-resolve if worker identity came from the claimed tunnel and wasn't in headers.
 	if sc.Worker == "" && lease.Worker() != "" {
@@ -378,9 +396,9 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if updated.Provider != resolved.Provider || nextAccess.CredentialOwnerUID != credAccess.CredentialOwnerUID {
-				if open, snap := g.checkBreaker(updated, nextAccess.CredentialOwnerUID, true); open {
+				if open, snap := g.checkBreaker(tenantID, updated, nextAccess.CredentialOwnerUID, true); open {
 					lease.Release()
-					g.writeBreakerOpen(w, key, workstreamID, pc, updated, snap)
+					g.writeBreakerOpen(w, key, workstreamID, pc, updated, snap, traceID, spanID, parentSpanID)
 					return
 				}
 			}
@@ -431,6 +449,10 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		key:            key,
 		tenantID:       tenantID,
 		workstreamID:   workstreamID,
+		traceID:        traceID,
+		spanID:         spanID,
+		parentSpanID:   parentSpanID,
+		outboundTP:     outboundTP,
 		principal:      pc,
 		credAccess:     credAccess,
 		resolved:       resolved,
@@ -485,10 +507,13 @@ func (g *Gateway) authorizeSessionAccess(ctx context.Context, pc PrincipalContex
 	if store == nil {
 		return CredentialAccess{}, http.StatusServiceUnavailable, ErrOpenBaoNotConfigured
 	}
-	meta, err := store.InspectMetadata(ctx, delUID, agent.EffectiveCredentialProvider())
+	meta, err := store.InspectMetadataForTenant(ctx, g.openBaoTenant(pc.TenantID), delUID, agent.EffectiveCredentialProvider())
 	if err != nil {
 		if errors.Is(err, ErrOpenBaoNotFound) {
 			return CredentialAccess{}, http.StatusForbidden, fmt.Errorf("%w: no opted-in credential for %s/%s", ErrDelegationDenied, delUID, agent.EffectiveCredentialProvider())
+		}
+		if errors.Is(err, ErrMissingTenantID) {
+			return CredentialAccess{}, http.StatusForbidden, err
 		}
 		return CredentialAccess{}, http.StatusServiceUnavailable, fmt.Errorf("acp-gateway openbao: %w", err)
 	}
@@ -499,7 +524,7 @@ func (g *Gateway) authorizeSessionAccess(ctx context.Context, pc PrincipalContex
 	return access, http.StatusOK, nil
 }
 
-func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workstreamID string, pc PrincipalContext, resolved ResolvedPolicy, snap BreakerStatus) {
+func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workstreamID string, pc PrincipalContext, resolved ResolvedPolicy, snap BreakerStatus, traceID, spanID, parentSpanID string) {
 	g.fallbackSessions.Add(1)
 	now := g.now().UTC()
 	g.otlp.emit(OTLPEvent{
@@ -509,6 +534,9 @@ func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workst
 		WorkstreamID:  workstreamID,
 		JobID:         key.JobID,
 		Attempt:       key.Attempt,
+		TraceID:       traceID,
+		SpanID:        spanID,
+		ParentSpanID:  parentSpanID,
 		Principal:     pc.Principal,
 		DelegatedBy:   pc.DelegatedBy,
 		SessionMode:   pc.EffectiveSessionMode(),
@@ -558,19 +586,20 @@ func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workst
 	writeJSON(w, http.StatusServiceUnavailable, respBody)
 }
 
-func (g *Gateway) checkBreaker(resolved ResolvedPolicy, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
-	if open, snap := g.scopedBreakers.Check(resolved.Provider, ownerUID, countBlocked); open {
-		if ownerUID == "" && resolved.Adapter == AdapterTypeACPSub && countBlocked {
+func (g *Gateway) checkBreaker(tenantID string, resolved ResolvedPolicy, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
+	scopeTenant := g.openBaoTenant(tenantID)
+	if open, snap := g.scopedBreakers.CheckForTenant(scopeTenant, resolved.Provider, ownerUID, countBlocked); open {
+		if !g.multiTenant && ownerUID == "" && resolved.Adapter == AdapterTypeACPSub && countBlocked {
 			g.breaker.Check(true)
 		}
 		return true, snap
 	}
-	if ownerUID == "" && resolved.Adapter == AdapterTypeACPSub {
+	if !g.multiTenant && ownerUID == "" && resolved.Adapter == AdapterTypeACPSub {
 		if open, snap := g.breaker.Check(countBlocked); open {
 			return true, snap
 		}
 	}
-	return false, BreakerStatus{State: BreakerStateClosed}
+	return false, BreakerStatus{TenantID: scopeTenant, State: BreakerStateClosed}
 }
 
 func (s *acpBridgeSession) run(parentCtx context.Context) {
@@ -644,6 +673,9 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 			WorkstreamID:     s.workstreamID,
 			JobID:            s.key.JobID,
 			Attempt:          s.key.Attempt,
+			TraceID:          s.traceID,
+			SpanID:           s.spanID,
+			ParentSpanID:     s.parentSpanID,
 			Principal:        s.principal.Principal,
 			DelegatedBy:      s.principal.DelegatedBy,
 			SessionMode:      s.principal.EffectiveSessionMode(),
@@ -691,7 +723,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 
 	usePooledACPSub := s.resolved.Adapter == AdapterTypeACPSub && (s.resolved.Agent.Multiplexed || s.credAccess.CredentialOwnerUID != "")
 	if usePooledACPSub {
-		poolLease, perr := s.gw.acpSubPool.Acquire(ctx, s.credAccess.CredentialOwnerUID, s.resolved.Agent, s.driver, s.gw.proxy.URL())
+		poolLease, perr := s.gw.acpSubPool.AcquireForTenant(ctx, s.gw.openBaoTenant(s.tenantID), s.credAccess.CredentialOwnerUID, s.resolved.Agent, s.driver, s.gw.proxy.URL())
 		if perr != nil {
 			if cause, fb := ClassifyFallback(perr); fb {
 				s.handleFallback(nil, cause, perr)
@@ -743,6 +775,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 			Principal:         s.principal,
 			Provider:          s.resolved.Provider,
 			Model:             s.resolved.Model,
+			TraceParent:       s.outboundTP,
 			Logger:            s.gw.log,
 			OnUpdate:          s.onUpdate,
 			PermissionHandler: s.permScope.Evaluate,
@@ -935,15 +968,16 @@ func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, e
 		cooldown = pol.Breaker.QuotaCooldown
 	}
 
-	tripped, _ := s.gw.scopedBreakers.Trip(s.resolved.Provider, s.credAccess.CredentialOwnerUID, cause, err.Error(), cooldown)
-	if s.credAccess.CredentialOwnerUID == "" && s.resolved.Adapter == AdapterTypeACPSub {
+	scopeTenant := s.gw.openBaoTenant(s.tenantID)
+	tripped, _ := s.gw.scopedBreakers.TripForTenant(scopeTenant, s.resolved.Provider, s.credAccess.CredentialOwnerUID, cause, err.Error(), cooldown)
+	if !s.gw.multiTenant && s.credAccess.CredentialOwnerUID == "" && s.resolved.Adapter == AdapterTypeACPSub {
 		globalTripped, _ := s.gw.breaker.Trip(cause, err.Error(), cooldown)
 		tripped = tripped || globalTripped
 	}
 	s.gw.fallbackSessions.Add(1)
 	if cause == StopQuotaExceeded {
 		observedCooldown := ParseQuotaCooldown(err, s.gw.now().UTC(), cooldown)
-		if qSnap := s.gw.recordQuotaTrip(s.resolved, s.currentModel(), observedCooldown); qSnap != nil {
+		if qSnap := s.gw.recordQuotaTripForTenant(s.gw.openBaoTenant(s.tenantID), s.resolved, s.currentModel(), observedCooldown); qSnap != nil {
 			s.usageMu.Lock()
 			q := *qSnap
 			s.lastQuotaSnap = &q
@@ -1420,7 +1454,7 @@ func (s *acpBridgeSession) recordCompletedTurn() {
 	s.usageMu.Unlock()
 
 	model := s.currentModel()
-	costUSD, quotaSnap := s.gw.recordUsage(s.workstreamID, s.key.JobID, s.resolved, model, turnUsage)
+	costUSD, quotaSnap := s.gw.recordUsageForTenant(s.gw.openBaoTenant(s.tenantID), s.workstreamID, s.key.JobID, s.resolved, model, turnUsage)
 
 	s.usageMu.Lock()
 	s.sessUsage.InputTokens += turnUsage.InputTokens

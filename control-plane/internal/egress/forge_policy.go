@@ -417,17 +417,17 @@ func requiredAPIPermissions(subParts []string) []string {
 	}
 }
 
-func (f *forge) enforcesPolicy(job string, attempt uint64) bool {
-	return f.policyFor(job, attempt) != nil
+func (f *forge) enforcesPolicy(tenantID, job string, attempt uint64) bool {
+	return f.policyFor(tenantID, job, attempt) != nil
 }
 
-func (f *forge) policyFor(job string, attempt uint64) *forgePolicy {
+func (f *forge) policyFor(tenantID, job string, attempt uint64) *forgePolicy {
 	if f == nil {
 		return nil
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	a, ok := f.reg[attemptKey(job, attempt)]
+	a, ok := f.reg[attemptKey(tenantID, job, attempt)]
 	if !ok {
 		return nil
 	}
@@ -741,7 +741,7 @@ func (g *Gate) handleForgeHTTP(
 		}
 	}
 
-	policy := g.forge.policyFor(grant.Job, grant.Attempt)
+	policy := g.forge.policyFor(grant.TenantID, grant.Job, grant.Attempt)
 	decision := policy.check(hostKind, r)
 	if !decision.Allowed {
 		g.log.Warn("forge egress refused",

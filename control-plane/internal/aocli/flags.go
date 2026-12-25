@@ -70,6 +70,7 @@ type globalFlags struct {
 	Headers         stringSliceFlag
 	Timeout         float64
 	Project         string
+	Tenant          string
 	JSON            bool
 }
 
@@ -82,6 +83,7 @@ func (g *globalFlags) register(fs *flag.FlagSet) {
 	fs.Var(&g.Headers, "header", "extra HTTP header NAME:VALUE (repeatable)")
 	fs.Float64Var(&g.Timeout, "timeout", g.Timeout, "HTTP request timeout in seconds")
 	fs.StringVar(&g.Project, "project", g.Project, "optional project slug filter/scope")
+	fs.StringVar(&g.Tenant, "tenant", g.Tenant, "optional tenant ID sent as X-Tenant-ID (default: $AO_TENANT or $AO_TENANT_ID)")
 	fs.BoolVar(&g.JSON, "json", g.JSON, "emit machine-readable JSON output")
 }
 

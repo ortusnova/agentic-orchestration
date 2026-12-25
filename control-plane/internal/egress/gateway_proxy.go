@@ -232,12 +232,16 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedroc
 		return
 	}
 
+	traceID, spanID, parentSpanID, outboundTP := childTraceContext(r)
 	attrs := []any{
 		slog.String("worker", worker),
 		slog.String("job", grant.EffectiveJob()),
 		slog.Uint64("attempt", grant.Attempt),
 		slog.String("workstream_id", grant.Workstream()),
 		slog.String("path", r.URL.Path),
+	}
+	if grant.TenantID != "" {
+		attrs = append(attrs, slog.String("tenant_id", grant.TenantID))
 	}
 	if grant.Principal != "" {
 		attrs = append(attrs, slog.String("principal", grant.Principal))
@@ -266,37 +270,49 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedroc
 			return
 		}
 	}
-	// Fail-closed quota & runaway watchdog check BEFORE dialing nono, SigV4,
-	// OAuth, or any local backend, over the body exactly as the caller sent it.
+	// Fail-closed WorkClass, quota & runaway watchdog check BEFORE dialing nono,
+	// SigV4, OAuth, or any local backend, over the body exactly as the caller sent it.
 	// Trusted cluster-internal control-plane services still record request counts
 	// without applying per-job runaway loop or budget lockouts.
 	if caller.internal {
 		g.meter.store.recordRequest(grant)
-	} else if breach := g.meter.store.checkAndTrack(grant, hashPromptRequest(r.Method, r.URL.Path, body)); breach != nil {
-		g.log.Warn("egress gateway blocked",
-			append(attrs, slog.String("stop_reason", breach.StopReason), slog.String("scope", breach.Scope))...)
-		model := bedrockAlias
-		if model == "" {
-			model, _ = gatewayRequestBodyModel(body)
+	} else {
+		var breach *Breach
+		if wcBreach := g.checkWorkClassAdmission(grant); wcBreach != nil {
+			breach = wcBreach
+		} else {
+			breach = g.meter.store.checkAndTrack(grant, hashPromptRequest(r.Method, r.URL.Path, body))
 		}
-		g.meter.otlp.emit(otlpEvent{
-			Start:       start,
-			End:         time.Now().UTC(),
-			SpanName:    gatewaySpanName(path),
-			JobID:       grant.EffectiveJob(),
-			Workstream:  grant.Workstream(),
-			Attempt:     grant.Attempt,
-			Principal:   grant.Principal,
-			DelegatedBy: grant.DelegatedBy,
-			SessionID:   grant.SessionID,
-			SessionMode: grant.EffectiveSessionMode(),
-			Alias:       model,
-			Channel:     GatewayChannel,
-			StatusCode:  http.StatusTooManyRequests,
-			StopReason:  breach.StopReason,
-		})
-		writeBreachResponse(w, breach)
-		return
+		if breach != nil {
+			g.log.Warn("egress gateway blocked",
+				append(attrs, slog.String("stop_reason", breach.StopReason), slog.String("scope", breach.Scope))...)
+			model := bedrockAlias
+			if model == "" {
+				model, _ = gatewayRequestBodyModel(body)
+			}
+			g.meter.otlp.emit(otlpEvent{
+				Start:        start,
+				End:          time.Now().UTC(),
+				SpanName:     gatewaySpanName(path),
+				TenantID:     grant.TenantID,
+				JobID:        grant.EffectiveJob(),
+				Workstream:   grant.Workstream(),
+				Attempt:      grant.Attempt,
+				Principal:    grant.Principal,
+				DelegatedBy:  grant.DelegatedBy,
+				SessionID:    grant.SessionID,
+				SessionMode:  grant.EffectiveSessionMode(),
+				TraceID:      traceID,
+				SpanID:       spanID,
+				ParentSpanID: parentSpanID,
+				Alias:        model,
+				Channel:      GatewayChannel,
+				StatusCode:   http.StatusTooManyRequests,
+				StopReason:   breach.StopReason,
+			})
+			writeBreachResponse(w, breach)
+			return
+		}
 	}
 
 	var fields map[string]any
@@ -313,7 +329,7 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedroc
 		return
 	}
 
-	out := g.tryGatewayTargets(w, r, grant, *alias, attrs, body, path, start)
+	out := g.tryGatewayTargetsWithTrace(w, r, caller.internal, grant, *alias, attrs, body, path, start, traceID, spanID, parentSpanID, outboundTP)
 	if out == nil {
 		return
 	}
@@ -356,32 +372,36 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedroc
 		Internal:              caller.internal,
 	})
 	ev := otlpEvent{
-		Start:       start,
-		End:         time.Now().UTC(),
-		SpanName:    gatewaySpanName(path),
-		JobID:       grant.EffectiveJob(),
-		Workstream:  grant.Workstream(),
-		Attempt:     grant.Attempt,
-		Principal:   grant.Principal,
-		DelegatedBy: grant.DelegatedBy,
-		SessionID:   grant.SessionID,
-		SessionMode: grant.EffectiveSessionMode(),
-		System:      genAISystem(out.backend),
-		Model:       model,
-		Alias:       alias.Name,
-		Requested:   out.requested,
-		Served:      model,
-		Backend:     out.backend,
-		Protocol:    out.protocol,
-		AuthMode:    out.authMode,
-		Billing:     billing,
-		Account:     out.account,
-		Fallbacks:   out.fallbacks,
-		Channel:     GatewayChannel,
-		StatusCode:  out.status,
-		Usage:       usage,
-		CostUSD:     costUSD,
-		Estimated:   out.estimated,
+		Start:        start,
+		End:          time.Now().UTC(),
+		SpanName:     gatewaySpanName(path),
+		TenantID:     grant.TenantID,
+		JobID:        grant.EffectiveJob(),
+		Workstream:   grant.Workstream(),
+		Attempt:      grant.Attempt,
+		Principal:    grant.Principal,
+		DelegatedBy:  grant.DelegatedBy,
+		SessionID:    grant.SessionID,
+		SessionMode:  grant.EffectiveSessionMode(),
+		TraceID:      traceID,
+		SpanID:       spanID,
+		ParentSpanID: parentSpanID,
+		System:       genAISystem(out.backend),
+		Model:        model,
+		Alias:        alias.Name,
+		Requested:    out.requested,
+		Served:       model,
+		Backend:      out.backend,
+		Protocol:     out.protocol,
+		AuthMode:     out.authMode,
+		Billing:      billing,
+		Account:      out.account,
+		Fallbacks:    out.fallbacks,
+		Channel:      GatewayChannel,
+		StatusCode:   out.status,
+		Usage:        usage,
+		CostUSD:      costUSD,
+		Estimated:    out.estimated,
 	}
 	if quotaSnap != nil {
 		ev.WindowTokens = quotaSnap.TotalTokens
@@ -533,6 +553,11 @@ func unsupportedCapabilityError(alias string, needs RequestNeeds, skipped []gate
 // and metered at that target's own billing mode. It answers the worker itself
 // and returns nil when no target served.
 func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant Grant, alias GatewayAlias, attrs []any, body []byte, path string, start time.Time) *gatewayOutcome {
+	traceID, spanID, parentSpanID, outboundTP := childTraceContext(r)
+	return g.tryGatewayTargetsWithTrace(w, r, false, grant, alias, attrs, body, path, start, traceID, spanID, parentSpanID, outboundTP)
+}
+
+func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request, internal bool, grant Grant, alias GatewayAlias, attrs []any, body []byte, path string, start time.Time, traceID, spanID, parentSpanID, outboundTP string) *gatewayOutcome {
 	needs := requestNeeds(path, body)
 	cfg := g.cfg.LLMGateway
 	candidates := make([]gatewayCandidate, 0, len(alias.Targets))
@@ -567,10 +592,27 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 	var lastErr string
 	var lastStatus int
 	var skippedStatus int
+	var rollingBreach *Breach
 	lastFailure := FailureRetryableFailover
 	tried := 0
 	for _, candidate := range candidates {
 		target, be, driver := candidate.target, candidate.backend, candidate.driver
+		if !internal && g.meter != nil && g.meter.store != nil {
+			effectiveBilling := g.meter.pricing.EffectiveBillingMode(be.BillingMode, target.Model)
+			if effectiveBilling == BillingSubscription {
+				if rwBreach := g.meter.store.checkRollingWindow(
+					grant.TenantID, be.Name, be.Account, target.Model,
+					be.EstimatedWindowTokens, grant,
+				); rwBreach != nil {
+					rollingBreach = rwBreach
+					g.log.Warn("egress gateway skips rolling-window capped target", append(attrs,
+						slog.String("alias", alias.Name),
+						slog.String("backend", target.Backend),
+						slog.String("model", target.Model))...)
+					continue
+				}
+			}
+		}
 		outURL, protocol, err := gatewayServiceTarget(be, driver, path, target.Model)
 		if err != nil {
 			writeGatewayError(w, err)
@@ -593,7 +635,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		}
 		// Every path below closes resp's body: the failover paths reap it,
 		// the served path streams it to the worker.
-		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded) //nolint:bodyclose
+		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded, outboundTP) //nolint:bodyclose
 		if err != nil {
 			if errors.Is(err, errClientCanceled) || r.Context().Err() != nil {
 				if probing {
@@ -639,6 +681,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 				if billing == BillingSubscription {
 					cooldown := ParseRetryAfter(retryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
 					qSnap := g.meter.store.recordQuotaTrip(
+						grant.TenantID,
 						be.Name,
 						be.Account,
 						target.Model,
@@ -686,6 +729,31 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		return out
 	}
 
+	if rollingBreach != nil && tried == 0 && skippedStatus == 0 {
+		g.meter.otlp.emit(otlpEvent{
+			Start:        start,
+			End:          time.Now().UTC(),
+			SpanName:     gatewaySpanName(path),
+			TenantID:     grant.TenantID,
+			JobID:        grant.EffectiveJob(),
+			Workstream:   grant.Workstream(),
+			Attempt:      grant.Attempt,
+			Principal:    grant.Principal,
+			DelegatedBy:  grant.DelegatedBy,
+			SessionID:    grant.SessionID,
+			SessionMode:  grant.EffectiveSessionMode(),
+			TraceID:      traceID,
+			SpanID:       spanID,
+			ParentSpanID: parentSpanID,
+			Alias:        alias.Name,
+			Channel:      GatewayChannel,
+			StatusCode:   http.StatusTooManyRequests,
+			StopReason:   rollingBreach.StopReason,
+		})
+		writeBreachResponse(w, rollingBreach)
+		return nil
+	}
+
 	effectiveStatus := lastStatus
 	if effectiveStatus == 0 {
 		effectiveStatus = skippedStatus
@@ -713,6 +781,7 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		Start:        start,
 		End:          time.Now().UTC(),
 		SpanName:     gatewaySpanName(path),
+		TenantID:     grant.TenantID,
 		JobID:        grant.EffectiveJob(),
 		Workstream:   grant.Workstream(),
 		Attempt:      grant.Attempt,
@@ -720,6 +789,9 @@ func (g *Gate) tryGatewayTargets(w http.ResponseWriter, r *http.Request, grant G
 		DelegatedBy:  grant.DelegatedBy,
 		SessionID:    grant.SessionID,
 		SessionMode:  grant.EffectiveSessionMode(),
+		TraceID:      traceID,
+		SpanID:       spanID,
+		ParentSpanID: parentSpanID,
 		Alias:        alias.Name,
 		Channel:      GatewayChannel,
 		StatusCode:   status,
@@ -781,7 +853,7 @@ func gatewayTargetURLWithRawPath(be GatewayBackend, path, rawPath string) (*url.
 // decides how: through unmodified nono, with the config's non-secret headers,
 // or at its own base URL from the gate. The timeout bounds headers only so
 // long streaming responses are not aborted mid-stream.
-func (g *Gate) dialGatewayTarget(ctx context.Context, client *http.Request, be GatewayBackend, outURL *url.URL, body []byte) (*http.Response, error) {
+func (g *Gate) dialGatewayTarget(ctx context.Context, client *http.Request, be GatewayBackend, outURL *url.URL, body []byte, outboundTP string) (*http.Response, error) {
 	timeout := be.Timeout
 	if timeout <= 0 {
 		timeout = DefaultGatewayTimeout
@@ -800,6 +872,9 @@ func (g *Gate) dialGatewayTarget(ctx context.Context, client *http.Request, be G
 		timer.Stop()
 		dialCancel()
 		return nil, err
+	}
+	if outboundTP != "" {
+		outReq.Header.Set("Traceparent", outboundTP)
 	}
 	applyGatewayHeaders(outReq, be)
 	transport, ok := gatewayTransport(g.cfg.LLMGateway.transports, be)
@@ -865,6 +940,45 @@ func applyGatewayHeaders(out *http.Request, be GatewayBackend) {
 	}
 }
 
+// isStrippedCallerHeader reports whether header k carries caller credentials,
+// cookies, proxy auth, worker identity, tenant metadata, or Pomerium assertions
+// that must never be forwarded to upstream LLM/realtime backends.
+func isStrippedCallerHeader(k, identityHeader string) bool {
+	lk := strings.ToLower(k)
+	switch {
+	case strings.EqualFold(k, "Authorization"),
+		strings.EqualFold(k, "Proxy-Authorization"),
+		strings.EqualFold(k, "Proxy-Connection"),
+		strings.EqualFold(k, "X-Api-Key"),
+		strings.EqualFold(k, "Api-Key"),
+		strings.EqualFold(k, "X-Goog-Api-Key"),
+		strings.EqualFold(k, "X-Session-Token"),
+		strings.EqualFold(k, "X-Amz-Security-Token"),
+		strings.EqualFold(k, "X-Amz-Date"),
+		strings.EqualFold(k, "X-Amz-Content-Sha256"),
+		strings.EqualFold(k, "X-Amz-Signature"),
+		strings.EqualFold(k, "X-Amz-Credential"),
+		strings.EqualFold(k, "Cookie"),
+		strings.EqualFold(k, "X-Tenant-ID"),
+		strings.EqualFold(k, JobHeader),
+		strings.EqualFold(k, identityHeader),
+		strings.EqualFold(k, DefaultIdentityHeader),
+		strings.HasPrefix(lk, "x-pomerium-"):
+		return true
+	}
+	return false
+}
+
+// stripCallerAuthHeaders deletes every caller auth, identity, cookie, and
+// tenant header from h in place so upstream backends never see caller tokens.
+func stripCallerAuthHeaders(h http.Header, identityHeader string) {
+	for k := range h {
+		if isStrippedCallerHeader(k, identityHeader) {
+			h.Del(k)
+		}
+	}
+}
+
 // gatewayRequest builds the upstream request from the worker's, keeping the
 // request's safe headers while stripping hop-by-hop, identity, and credential headers.
 func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL *url.URL, body []byte) (*http.Request, error) {
@@ -876,27 +990,12 @@ func (g *Gate) gatewayRequest(ctx context.Context, client *http.Request, outURL 
 	connHop := connectionHeaderTokens(client.Header)
 	for k, vals := range client.Header {
 		lk := strings.ToLower(k)
-		switch {
-		case isHopByHop(k),
-			connHop[lk],
-			strings.EqualFold(k, "Content-Length"),
-			strings.EqualFold(k, "Accept-Encoding"),
-			strings.EqualFold(k, "Host"),
-			strings.EqualFold(k, "Authorization"),
-			strings.EqualFold(k, "X-Api-Key"),
-			strings.EqualFold(k, "Api-Key"),
-			strings.EqualFold(k, "X-Goog-Api-Key"),
-			strings.EqualFold(k, "X-Session-Token"),
-			strings.EqualFold(k, "X-Amz-Security-Token"),
-			strings.EqualFold(k, "X-Amz-Date"),
-			strings.EqualFold(k, "X-Amz-Content-Sha256"),
-			strings.EqualFold(k, "X-Amz-Signature"),
-			strings.EqualFold(k, "X-Amz-Credential"),
-			strings.EqualFold(k, "Cookie"),
-			strings.EqualFold(k, "X-Sortie-Job"),
-			strings.EqualFold(k, g.identityHeader),
-			strings.EqualFold(k, DefaultIdentityHeader),
-			strings.HasPrefix(lk, "x-pomerium-"):
+		if isHopByHop(k) ||
+			connHop[lk] ||
+			strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Accept-Encoding") ||
+			strings.EqualFold(k, "Host") ||
+			isStrippedCallerHeader(k, g.identityHeader) {
 			continue
 		}
 		for _, v := range vals {

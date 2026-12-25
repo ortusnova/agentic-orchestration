@@ -33,19 +33,23 @@ Usage:
   ao [global flags] <command> [command flags] [args]
 
 Commands:
-  login         authenticate via OIDC Device Flow (RFC 8628) or PKCE
-  goal          manage operator goals (list, add, pause, resume, reprioritize)
-  inbox         show unified ranked human-attention & backlog inbox
-  spec-prs      list open spec-store PRs
-  usage         show LLM billing modes, token totals, API spend, and subscription quotas (alias: quotas)
-  approve       approve a pending HITL gate or RBAC story
-  reject        reject a pending HITL gate or RBAC story
-  attach        attach interactively to a live workstream or session SSE stream
-  session       manage interactive sandbox sessions (create, list, get, checkpoint, stop, delete, grant, attach, models)
-  auth          manage personal LLM provider connections (connect, revoke, status)
-  acp-proxy     bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
-  mcp-serve     stdio JSON-RPC 2.0 MCP bridge forwarding to ao-control (/mcp/remote)
-  e2e           run portable behavioral E2E flow suite and evaluate coverage ratchet
+  login            authenticate via OIDC Device Flow (RFC 8628) or PKCE
+  logout           clear stored credentials and end control-plane session
+  goal             manage operator goals (list, add, pause, resume, reprioritize)
+  workstream       manage durable workstreams (list, get, create, cancel)
+  budget-override  grant additional USD/token budget or reset runaway lock
+  catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas)
+  inbox            show unified ranked human-attention & backlog inbox
+  spec-prs         list open spec-store PRs
+  usage            show LLM billing modes, token totals, API spend, and subscription quotas (alias: quotas)
+  approve          approve a pending HITL gate or RBAC story
+  reject           reject a pending HITL gate or RBAC story
+  attach           attach interactively to a live workstream or session SSE stream
+  session          manage interactive sandbox sessions (create, list, get, checkpoint, stop, delete, grant, attach, models)
+  auth             manage personal LLM provider connections (connect, revoke, status)
+  acp-proxy        bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
+  mcp-serve        stdio JSON-RPC 2.0 MCP bridge forwarding to ao-control (/mcp/remote)
+  e2e              run portable behavioral E2E flow suite and evaluate coverage ratchet
 
 Global Flags:
   --url               control-plane base URL (env: AO_URL, AO_CONTROL_PLANE_URL)
@@ -56,6 +60,7 @@ Global Flags:
   --header            extra HTTP header NAME:VALUE (repeatable)
   --timeout           HTTP request timeout in seconds (default: 15)
   --project           optional project slug filter/scope (env: AO_PROJECT)
+  --tenant            optional tenant ID sent as X-Tenant-ID (env: AO_TENANT, AO_TENANT_ID)
   --json              emit machine-readable JSON output
 `
 
@@ -112,8 +117,16 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return ExitOK
 	case "login":
 		return runLoginCmd(ctx, cmdArgs, g, opts)
+	case "logout":
+		return runLogoutCmd(ctx, cmdArgs, g, opts)
 	case "goal":
 		return runGoalCmd(ctx, cmdArgs, g, opts)
+	case "workstream", "workstreams":
+		return runWorkstreamCmd(ctx, cmdArgs, g, opts)
+	case "budget-override":
+		return runBudgetOverrideCmd(ctx, cmdArgs, g, opts)
+	case "catalog":
+		return runCatalogCmd(ctx, cmdArgs, g, opts)
 	case "inbox":
 		return runInboxCmd(ctx, cmdArgs, g, opts)
 	case "spec-prs":
@@ -158,7 +171,7 @@ func resolveBaseURL(g *globalFlags, getenv func(string) string) string {
 	), "/")
 }
 
-func resolveToken(g *globalFlags, getenv func(string) string, now time.Time) (string, error) {
+func resolveTokenWithRefresh(ctx context.Context, hc *http.Client, g *globalFlags, getenv func(string) string, nowFn func() time.Time) (string, error) {
 	if tok := strings.TrimSpace(g.Token); tok != "" {
 		return tok, nil
 	}
@@ -173,21 +186,55 @@ func resolveToken(g *globalFlags, getenv func(string) string, now time.Time) (st
 	if tok := firstNonEmpty(getenv("AO_TOKEN"), getenv("AO_API_TOKEN"), getenv("WORKBENCH_OPERATOR_TOKEN")); tok != "" {
 		return tok, nil
 	}
-	return LoadStoredToken(getenv, g.CredentialsFile, now), nil
+	return LoadOrRefreshStoredToken(ctx, hc, getenv, g.CredentialsFile, nowFn), nil
 }
 
-func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
-	token, err := resolveToken(g, opts.Env, opts.Now())
+type resolvedClientAuth struct {
+	Token   string
+	Cookie  string
+	Headers map[string]string
+}
+
+// resolveClientAuth resolves the bearer token (with automatic OAuth2 refresh
+// when expired), session cookie, extra headers, and X-Tenant-ID from flags/env
+// in one shared choke point used by HTTP API commands, ao acp-proxy, and ao mcp-serve.
+func resolveClientAuth(ctx context.Context, g *globalFlags, opts Options) (resolvedClientAuth, int) {
+	token, err := resolveTokenWithRefresh(ctx, opts.HTTPClient, g, opts.Env, opts.Now)
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return nil, "", ExitUsage
+		return resolvedClientAuth{}, ExitUsage
 	}
 	extraHeaders, err := parseExtraHeaders(g.Headers)
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return nil, "", ExitUsage
+		return resolvedClientAuth{}, ExitUsage
 	}
-	cookie := firstNonEmpty(g.Cookie, opts.Env("AO_SESSION_COOKIE"))
+	tenant := firstNonEmpty(g.Tenant, opts.Env("AO_TENANT"), opts.Env("AO_TENANT_ID"))
+	if tenant != "" {
+		hasTenantHeader := false
+		for k := range extraHeaders {
+			if strings.EqualFold(k, "X-Tenant-ID") {
+				hasTenantHeader = true
+				break
+			}
+		}
+		if !hasTenantHeader {
+			extraHeaders["X-Tenant-ID"] = tenant
+		}
+	}
+	cookie := strings.TrimSpace(firstNonEmpty(g.Cookie, opts.Env("AO_SESSION_COOKIE")))
+	return resolvedClientAuth{
+		Token:   token,
+		Cookie:  cookie,
+		Headers: extraHeaders,
+	}, ExitOK
+}
+
+func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
+	auth, rc := resolveClientAuth(context.Background(), g, opts)
+	if rc != ExitOK {
+		return nil, "", rc
+	}
 	baseURL := resolveBaseURL(g, opts.Env)
 	if baseURL == "" {
 		_, _ = fmt.Fprintln(opts.Stderr, "ao: control-plane URL is required (pass --url or set AO_URL / AO_CONTROL_PLANE_URL)")
@@ -201,9 +248,9 @@ func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, stri
 	}
 	client, err := NewControlPlaneClient(ClientConfig{
 		BaseURL:    baseURL,
-		Token:      token,
-		Cookie:     cookie,
-		Headers:    extraHeaders,
+		Token:      auth.Token,
+		Cookie:     auth.Cookie,
+		Headers:    auth.Headers,
 		Timeout:    timeout,
 		HTTPClient: opts.HTTPClient,
 	})

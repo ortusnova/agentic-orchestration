@@ -1035,7 +1035,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 				deadline := time.Now().Add(3 * time.Second)
 				alive := true
 				for time.Now().Before(deadline) {
-					if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+					if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) || isZombiePID(pid) {
 						alive = false
 						break
 					}

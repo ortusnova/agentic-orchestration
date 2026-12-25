@@ -82,7 +82,10 @@ func TestTelemetry_ExportsEachTurnWithItsLabels(t *testing.T) {
 	dir := shortTempDir(t)
 	headers := writeFile(t, dir, "headers", "# credentials for the collector\nAuthorization: Bearer collector-token-1234\n")
 	p := startBrokerProcessFlags(t, dir, []string{"-otlp-endpoint", sink.srv.URL, "-otlp-headers-file", headers}, 0, 0,
-		"AO_SESSION_ID=LIVE-1", "AO_RULE=implement", "AO_CHAIN_ID=c-42", "AO_DISPATCH_ID=D1",
+		"AO_SESSION_ID=LIVE-1", "AO_WORKSTREAM_ID=ws-live-1", "AO_JOB_ID=job-live-1",
+		"AO_DEPLOY_ENV=prod", "AO_TENANT_ID=acme",
+		"TRACEPARENT=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"AO_RULE=implement", "AO_CHAIN_ID=c-42", "AO_DISPATCH_ID=D1",
 		"AO_ATTEMPT=2", "AO_SESSION_PURPOSE=work")
 	runOneTurn(t, p)
 
@@ -93,13 +96,27 @@ func TestTelemetry_ExportsEachTurnWithItsLabels(t *testing.T) {
 		t.Fatalf("exports = %d with auth %q, want the turn exported with the configured header", len(bodies), auth)
 	}
 	for _, want := range []string{
-		`"name":"turn driver"`, `"langfuse.session.id","value":{"stringValue":"D1"}`,
-		`"langfuse.trace.metadata.rule","value":{"stringValue":"implement"}`, `"acp.agent.name","value":{"stringValue":"fake-agent"}`,
-		`"langfuse.observation.usage_details","value":{"stringValue":"{\"input\":4,\"output\":102,\"total\":106}"}`,
+		`"name":"turn driver"`,
+		`"traceId":"4bf92f3577b34da6a3ce929d0e0e4736"`,
+		`"parentSpanId":"00f067aa0ba902b7"`,
+		`"tenant.id","value":{"stringValue":"acme"}`,
+		`"workstream.id","value":{"stringValue":"ws-live-1"}`,
+		`"job.id","value":{"stringValue":"job-live-1"}`,
+		`"attempt","value":{"stringValue":"2"}`,
+		`"deploy.env","value":{"stringValue":"prod"}`,
+		`"ao.dispatch.id","value":{"stringValue":"D1"}`,
+		`"ao.rule","value":{"stringValue":"implement"}`,
+		`"acp.agent.name","value":{"stringValue":"fake-agent"}`,
+		`"gen_ai.usage.input_tokens","value":{"intValue":"4"}`,
+		`"gen_ai.usage.output_tokens","value":{"intValue":"102"}`,
+		`"gen_ai.usage.total_tokens","value":{"intValue":"106"}`,
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("export lacks %s:\n%s", want, all)
 		}
+	}
+	if strings.Contains(all, "langfuse.") {
+		t.Errorf("export contains forbidden vendor-specific langfuse.* attributes:\n%s", all)
 	}
 	if strings.Contains(all, "do the ticket") {
 		t.Errorf("export carries the prompt text without -telemetry-content:\n%s", all)
@@ -182,29 +199,32 @@ func TestTelemetry_NeutralAOEnvTagsAndStripsSessionTokenFromAgent(t *testing.T) 
 	sink := newOTLPSink(t)
 	dir := shortTempDir(t)
 	p := startBrokerProcessFlags(t, dir, []string{"-otlp-endpoint", sink.srv.URL, "-telemetry-content"}, 0, 0,
-		"AO_SESSION_ID=sess-otlp-1", "AO_RULE=review", "AO_CHAIN_ID=chain-9", "AO_DISPATCH_ID=disp-9",
+		"AO_SESSION_ID=sess-otlp-1", "AO_WORKSTREAM_ID=ws-9", "AO_JOB_ID=job-9", "AO_TENANT_ID=t-9", "AO_DEPLOY_ENV=dev",
+		"AO_RULE=review", "AO_CHAIN_ID=chain-9", "AO_DISPATCH_ID=disp-9",
 		"AO_ATTEMPT=4", "AO_SESSION_PURPOSE=work", "AO_SESSION_TOKEN=super-secret-session-token-9999",
-		"AO_CONTROL_TOKEN=super-secret-control-token-8888")
+		"AO_CONTROL_TOKEN=super-secret-control-token-8888", "AO_OTLP_BEARER_TOKEN=otlp-forward-bearer-7777")
 	runOneTurn(t, p)
 
 	rec := p.recorded(t)
-	if strings.Contains(rec, "super-secret-session-token-9999") || strings.Contains(rec, "super-secret-control-token-8888") {
-		t.Fatalf("child agent inherited stripped control/session token in environ:\n%s", rec)
+	if strings.Contains(rec, "super-secret-session-token-9999") || strings.Contains(rec, "super-secret-control-token-8888") || strings.Contains(rec, "otlp-forward-bearer-7777") {
+		t.Fatalf("child agent inherited stripped control/session/otlp token in environ:\n%s", rec)
 	}
-	bodies, _ := sink.received()
+	bodies, auth := sink.received()
 	all := strings.Join(bodies, "\n")
-	if len(bodies) == 0 {
-		t.Fatal("expected OTLP trace export with neutral AO_* labels")
+	if len(bodies) == 0 || auth[0] != "Bearer otlp-forward-bearer-7777" {
+		t.Fatalf("expected OTLP trace export with AO_OTLP_BEARER_TOKEN auth, got %d bodies, auth=%v", len(bodies), auth)
 	}
 	for _, want := range []string{
-		`"langfuse.session.id","value":{"stringValue":"disp-9"}`,
-		`"langfuse.trace.metadata.rule","value":{"stringValue":"review"}`,
+		`"ao.dispatch.id","value":{"stringValue":"disp-9"}`,
+		`"ao.rule","value":{"stringValue":"review"}`,
+		`"workstream.id","value":{"stringValue":"ws-9"}`,
+		`"tenant.id","value":{"stringValue":"t-9"}`,
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("export lacks %s:\n%s", want, all)
 		}
 	}
-	if strings.Contains(all, "super-secret-session-token-9999") || strings.Contains(all, "super-secret-control-token-8888") {
-		t.Errorf("OTLP export leaked session/control token:\n%s", all)
+	if strings.Contains(all, "super-secret-session-token-9999") || strings.Contains(all, "super-secret-control-token-8888") || strings.Contains(all, "otlp-forward-bearer-7777") {
+		t.Errorf("OTLP export leaked session/control/otlp token:\n%s", all)
 	}
 }

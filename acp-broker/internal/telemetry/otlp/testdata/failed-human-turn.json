@@ -33,57 +33,33 @@
               "endTimeUnixNano": "1791752401000000000",
               "attributes": [
                 {
-                  "key": "langfuse.session.id",
+                  "key": "tenant.id",
                   "value": {
-                    "stringValue": "D1"
+                    "stringValue": "tenant-a"
                   }
                 },
                 {
-                  "key": "langfuse.trace.name",
+                  "key": "workstream.id",
                   "value": {
-                    "stringValue": "agent turn (human)"
+                    "stringValue": "ws-live-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.issue",
+                  "key": "job.id",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.rule",
-                  "value": {
-                    "stringValue": "implement"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.chain_id",
-                  "value": {
-                    "stringValue": "c-42"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.dispatch_id",
-                  "value": {
-                    "stringValue": "D1"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.attempt",
+                  "key": "attempt",
                   "value": {
                     "stringValue": "2"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.origin",
+                  "key": "deploy.env",
                   "value": {
-                    "stringValue": "human"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.agent",
-                  "value": {
-                    "stringValue": "opencode"
+                    "stringValue": "staging"
                   }
                 },
                 {
@@ -135,7 +111,7 @@
                   }
                 },
                 {
-                  "key": "langfuse.observation.type",
+                  "key": "acp.span.type",
                   "value": {
                     "stringValue": "generation"
                   }
@@ -153,13 +129,13 @@
                   }
                 },
                 {
-                  "key": "gen_ai.request.model",
+                  "key": "gen_ai.system",
                   "value": {
-                    "stringValue": "haiku"
+                    "stringValue": "acp"
                   }
                 },
                 {
-                  "key": "langfuse.observation.model.name",
+                  "key": "gen_ai.request.model",
                   "value": {
                     "stringValue": "haiku"
                   }

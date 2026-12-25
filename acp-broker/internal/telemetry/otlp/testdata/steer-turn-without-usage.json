@@ -33,30 +33,6 @@
               "endTimeUnixNano": "1791752401000000000",
               "attributes": [
                 {
-                  "key": "langfuse.session.id",
-                  "value": {
-                    "stringValue": "s1"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.name",
-                  "value": {
-                    "stringValue": "agent turn (steer)"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.origin",
-                  "value": {
-                    "stringValue": "steer"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.agent",
-                  "value": {
-                    "stringValue": "pi-acp"
-                  }
-                },
-                {
                   "key": "acp.session.id",
                   "value": {
                     "stringValue": "s1"
@@ -69,7 +45,7 @@
                   }
                 },
                 {
-                  "key": "langfuse.observation.type",
+                  "key": "acp.span.type",
                   "value": {
                     "stringValue": "generation"
                   }
@@ -84,6 +60,12 @@
                   "key": "acp.turn.stop_reason",
                   "value": {
                     "stringValue": "end_turn"
+                  }
+                },
+                {
+                  "key": "gen_ai.system",
+                  "value": {
+                    "stringValue": "acp"
                   }
                 },
                 {

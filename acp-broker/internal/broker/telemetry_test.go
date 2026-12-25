@@ -476,7 +476,7 @@ func TestTelemetry_DefaultExportCarriesNoTranscript(t *testing.T) {
 			t.Errorf("default export carries %q: %s", leaked, out)
 		}
 	}
-	for _, kept := range []string{`"turn human"`, `"tool read"`, `"acp.tool.title"`, `"langfuse.observation.usage_details"`} {
+	for _, kept := range []string{`"turn human"`, `"tool read"`, `"acp.tool.title"`, `"gen_ai.usage.input_tokens"`} {
 		if !strings.Contains(out, kept) {
 			t.Errorf("default export lacks %s", kept)
 		}

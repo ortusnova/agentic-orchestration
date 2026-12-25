@@ -107,13 +107,15 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 
 	if statusOnly {
 		creds, _ := LoadCredentials(credsPath)
-		summary := creds.SafeSummary(credsPath)
+		summary := creds.SafeSummaryAt(credsPath, opts.Now())
 		if g.JSON {
 			_ = writeJSON(opts.Stdout, summary)
 		} else if auth, _ := summary["authenticated"].(bool); auth {
 			who := stringField(summary, "username", stringField(summary, "sub", "user"))
 			_, _ = fmt.Fprintf(opts.Stdout, "Signed in as %s (issuer=%s, flow=%s)\n",
 				who, stringField(summary, "issuer", "-"), stringField(summary, "flow", "-"))
+		} else if expired, _ := summary["expired"].(bool); expired {
+			_, _ = fmt.Fprintln(opts.Stdout, "Session expired. Run `ao login` to sign in again.")
 		} else {
 			_, _ = fmt.Fprintln(opts.Stdout, "Not signed in.")
 		}
@@ -1678,17 +1680,11 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		return ExitUsage
 	}
 
-	token, err := resolveToken(g, opts.Env, opts.Now())
-	if err != nil {
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return ExitUsage
+	auth, rc := resolveClientAuth(ctx, g, opts)
+	if rc != ExitOK {
+		return rc
 	}
-	extraHeaders, err := parseExtraHeaders(g.Headers)
-	if err != nil {
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return ExitUsage
-	}
-	cookie := strings.TrimSpace(firstNonEmpty(g.Cookie, opts.Env("AO_SESSION_COOKIE")))
+	token, cookie, extraHeaders := auth.Token, auth.Cookie, auth.Headers
 
 	rawTarget := strings.TrimSpace(firstNonEmpty(
 		wsURLFlag,
@@ -1777,24 +1773,18 @@ func runMCPServeCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		return ExitUsage
 	}
 
-	token, err := resolveToken(g, opts.Env, opts.Now())
-	if err != nil {
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return ExitUsage
+	auth, rc := resolveClientAuth(ctx, g, opts)
+	if rc != ExitOK {
+		return rc
 	}
-	extraHeaders, err := parseExtraHeaders(g.Headers)
-	if err != nil {
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return ExitUsage
-	}
-	cookie := strings.TrimSpace(firstNonEmpty(g.Cookie, opts.Env("AO_SESSION_COOKIE")))
+	token, cookie, extraHeaders := auth.Token, auth.Cookie, auth.Headers
 
 	timeout := time.Duration(g.Timeout * float64(time.Second))
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 
-	err = RunMCPStdioBridge(ctx, MCPBridgeOptions{
+	err := RunMCPStdioBridge(ctx, MCPBridgeOptions{
 		URL:        targetURL,
 		Token:      token,
 		Cookie:     cookie,

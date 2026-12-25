@@ -106,7 +106,7 @@ func (g *Gateway) BuildCatalog(ctx context.Context, pc PrincipalContext) (Catalo
 		if store == nil {
 			continue
 		}
-		meta, err := store.InspectMetadata(ctx, targetUID, agentCfg.EffectiveCredentialProvider())
+		meta, err := store.InspectMetadataForTenant(ctx, g.openBaoTenant(pc.TenantID), targetUID, agentCfg.EffectiveCredentialProvider())
 		if err != nil {
 			continue
 		}

@@ -9,21 +9,31 @@ import "strings"
 // accepted until coordinated cross-component renames retire them in
 // deploy/pack/agent-acp and worker-daemon/internal/daemon/sandbox_tunnel.go.
 const (
-	EnvControlURL     = "AO_CONTROL_URL"
-	EnvSessionID      = "AO_SESSION_ID"
-	EnvWorkstreamID   = "AO_WORKSTREAM_ID"
-	EnvSessionPurpose = "AO_SESSION_PURPOSE"
-	EnvSessionToken   = "AO_SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
-	EnvControlToken   = "AO_CONTROL_TOKEN" //nolint:gosec // a variable name, not a credential
-	EnvRule           = "AO_RULE"
-	EnvChainID        = "AO_CHAIN_ID"
-	EnvAttempt        = "AO_ATTEMPT"
-	EnvDispatchID     = "AO_DISPATCH_ID"
+	EnvControlURL          = "AO_CONTROL_URL"
+	EnvSessionID           = "AO_SESSION_ID"
+	EnvWorkstreamID        = "AO_WORKSTREAM_ID"
+	EnvJobID               = "AO_JOB_ID"
+	EnvDeployEnv           = "AO_DEPLOY_ENV"
+	EnvTenantID            = "AO_TENANT_ID"
+	EnvTraceParent         = "TRACEPARENT"
+	EnvTraceParentAlias    = "AO_TRACEPARENT"
+	EnvOTLPBearerToken     = "AO_OTLP_BEARER_TOKEN"      //nolint:gosec // a variable name, not a credential
+	EnvOTLPBearerTokenFile = "AO_OTLP_BEARER_TOKEN_FILE" //nolint:gosec // a variable name, not a credential
+	EnvSessionPurpose      = "AO_SESSION_PURPOSE"
+	EnvSessionToken        = "AO_SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvControlToken        = "AO_CONTROL_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvRule                = "AO_RULE"
+	EnvChainID             = "AO_CHAIN_ID"
+	EnvAttempt             = "AO_ATTEMPT"
+	EnvDispatchID          = "AO_DISPATCH_ID"
 
 	// Neutral SESSION_* aliases accepted as secondary fallbacks.
 	EnvSessionAPIURLAlias  = "SESSION_API_URL"
 	EnvSessionIDAlias      = "SESSION_ID"
 	EnvWorkstreamIDAlias   = "SESSION_WORKSTREAM_ID"
+	EnvJobIDAlias          = "SESSION_JOB_ID"
+	EnvDeployEnvAlias      = "DEPLOY_ENV"
+	EnvTenantIDAlias       = "TENANT_ID"
 	EnvSessionPurposeAlias = "SESSION_PURPOSE"
 	EnvSessionTokenAlias   = "SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
 	EnvRuleAlias           = "SESSION_RULE"
@@ -51,6 +61,10 @@ type Session struct {
 	SessionID    string
 	Identifier   string
 	WorkstreamID string
+	JobID        string
+	DeployEnv    string
+	TenantID     string
+	TraceParent  string
 	Purpose      string
 	Token        string
 	Rule         string
@@ -70,6 +84,10 @@ func SessionFromEnv(getenv func(string) string) Session {
 		SessionID:    id,
 		Identifier:   id,
 		WorkstreamID: firstTrimmed(getenv, EnvWorkstreamID, EnvWorkstreamIDAlias),
+		JobID:        firstTrimmed(getenv, EnvJobID, EnvJobIDAlias),
+		DeployEnv:    firstTrimmed(getenv, EnvDeployEnv, EnvDeployEnvAlias),
+		TenantID:     firstTrimmed(getenv, EnvTenantID, EnvTenantIDAlias),
+		TraceParent:  firstTrimmed(getenv, EnvTraceParent, EnvTraceParentAlias),
 		Purpose:      firstTrimmed(getenv, EnvSessionPurpose, EnvSessionPurposeAlias),
 		Token:        token,
 		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias, EnvLegacyRule),
@@ -125,7 +143,7 @@ func (s Session) Config() Config {
 // must never be inherited by child agent processes.
 func isStrippedTokenVar(name string) bool {
 	switch name {
-	case EnvSessionToken, EnvControlToken, EnvSessionTokenAlias:
+	case EnvSessionToken, EnvControlToken, EnvSessionTokenAlias, EnvOTLPBearerToken, EnvOTLPBearerTokenFile:
 		return true
 	default:
 		return false

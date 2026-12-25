@@ -57,12 +57,15 @@ func (g *Gate) matchesInternalGatewayToken(token string) bool {
 }
 
 // extractGatewayToken pulls a caller's job or session token from standard
-// HTTP auth headers (Authorization Bearer, Proxy-Authorization, X-Session-Token,
-// or Anthropic SDK's X-Api-Key). Real provider keys never enter cp-egress from
-// clients; these headers only carry short-lived control-plane/session tokens.
-func extractGatewayToken(r *http.Request) string {
-	if t := strings.TrimSpace(r.Header.Get("X-Session-Token")); t != "" {
-		return t
+// HTTP auth headers (Authorization Bearer, Proxy-Authorization, X-Session-Token
+// when allowSessionTokens is enabled, or Anthropic SDK's X-Api-Key). Real
+// provider keys never enter egress from clients; these headers only carry
+// short-lived control-plane/session tokens.
+func extractGatewayToken(r *http.Request, allowSessionTokens bool) string {
+	if allowSessionTokens {
+		if t := strings.TrimSpace(r.Header.Get("X-Session-Token")); t != "" {
+			return t
+		}
 	}
 	if t := bearer(r.Header.Get("Authorization")); t != "" {
 		return t
@@ -80,23 +83,37 @@ func extractGatewayToken(r *http.Request) string {
 // control-plane job/session token admitting the llm, session, or egress flow before
 // serving any /v1/llm/* route, or (strictly when the worker identity header is
 // absent) an internal control-plane bearer token or verified interactive
-// session token (when AllowSessionTokens, SessionIntrospectURL, or
-// X-Session-Token is present).
+// session token (strictly when AllowSessionTokens is enabled).
 func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gatewayCaller, bool) {
 	worker := strings.TrimSpace(r.Header.Get(g.identityHeader))
 	if worker == "" {
 		authVals := r.Header.Values("Authorization")
 		if len(authVals) == 1 {
 			if token := bearer(authVals[0]); g.matchesInternalGatewayToken(token) {
+				grant := Grant{
+					TenantID:     strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+					Job:          "control-plane",
+					Attempt:      1,
+					Flow:         GatewayFlow,
+					WorkstreamID: "control-plane",
+				}
+				if !g.normalizeGrantTenant(&grant) {
+					writeGatewayError(w, &GatewayError{
+						Status:  http.StatusBadRequest,
+						Type:    "invalid_request_error",
+						Message: "X-Tenant-ID is required for internal gateway calls in multi-tenant mode",
+					})
+					return gatewayCaller{}, false
+				}
 				return gatewayCaller{
 					worker:   "control-plane",
-					grant:    Grant{Job: "control-plane", Attempt: 1, Flow: GatewayFlow, WorkstreamID: "control-plane"},
+					grant:    grant,
 					internal: true,
 				}, true
 			}
 		}
-		if g.cfg.AllowSessionTokens || g.sessionIntrospect != nil || strings.TrimSpace(r.Header.Get("X-Session-Token")) != "" {
-			if token := extractGatewayToken(r); token != "" {
+		if g.cfg.AllowSessionTokens {
+			if token := extractGatewayToken(r, true); token != "" {
 				grant, ok, err := g.admitSession(r.Context(), token)
 				if err != nil {
 					unavailable(w)
@@ -126,13 +143,13 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 		})
 		return gatewayCaller{}, false
 	}
-	token := extractGatewayToken(r)
+	token := extractGatewayToken(r, g.cfg.AllowSessionTokens)
 	grant, ok, err := g.admitGateway(r.Context(), token)
 	if err != nil {
 		unavailable(w)
 		return gatewayCaller{}, false
 	}
-	if !ok && g.sessionIntrospect != nil && token != "" {
+	if !ok && g.cfg.AllowSessionTokens && g.sessionIntrospect != nil && token != "" {
 		grant, ok, err = g.admitSession(r.Context(), token)
 		if err != nil {
 			unavailable(w)

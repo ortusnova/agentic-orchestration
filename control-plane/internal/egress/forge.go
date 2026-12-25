@@ -93,6 +93,7 @@ type ForgeRepository struct {
 // ForgeRegistration is control-plane's registration of an attempt's tokens and
 // optional per-repository access policy.
 type ForgeRegistration struct {
+	TenantID     string            `json:"tenant_id,omitempty"`
 	Job          string            `json:"job"`
 	Attempt      uint64            `json:"attempt"`
 	Tokens       map[string]string `json:"tokens,omitempty"`
@@ -132,6 +133,7 @@ var (
 // attemptNono is a registered attempt and the nono that serves it.
 type attemptNono struct {
 	key           string
+	tenantID      string
 	job           string
 	att           uint64
 	dir           string
@@ -181,6 +183,9 @@ func newForge(cfg ForgeTokens, pass string, log *slog.Logger) (*forge, error) {
 	if err := os.Chmod(cfg.Dir, 0o700); err != nil { // #nosec G302 -- a directory: its owner needs to enter it
 		return nil, fmt.Errorf("forge tokens: %w", err)
 	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
 	f := &forge{
 		cfg:        cfg,
 		upstreams:  github,
@@ -193,8 +198,13 @@ func newForge(cfg ForgeTokens, pass string, log *slog.Logger) (*forge, error) {
 	return f, nil
 }
 
-func attemptKey(job string, attempt uint64) string {
-	return job + "#" + strconv.FormatUint(attempt, 10)
+func attemptKey(tenantID, job string, attempt uint64) string {
+	base := job + "#" + strconv.FormatUint(attempt, 10)
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return base
+	}
+	return t + "\x00" + base
 }
 
 // hostport is the CONNECT target of an upstream URL.
@@ -225,13 +235,13 @@ func (f *forge) now() time.Time {
 	return time.Now()
 }
 
-func (f *forge) hydrationState(job string, attempt uint64, now time.Time) (exists, hydrated, fresh bool) {
+func (f *forge) hydrationState(tenantID, job string, attempt uint64, now time.Time) (exists, hydrated, fresh bool) {
 	if f == nil {
 		return false, false, false
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	a, ok := f.reg[attemptKey(job, attempt)]
+	a, ok := f.reg[attemptKey(tenantID, job, attempt)]
 	if !ok {
 		return false, false, false
 	}
@@ -243,14 +253,20 @@ func (f *forge) hydrationState(job string, attempt uint64, now time.Time) (exist
 }
 
 // route returns the address of the nono that serves job's attempt on
-// host, when the attempt is registered and host is one of GitHub's.
+// host in the default/unscoped tenant.
 func (f *forge) route(job string, attempt uint64, host string) (string, bool) {
+	return f.routeForTenant("", job, attempt, host)
+}
+
+// routeForTenant returns the address of the nono that serves (tenant, job,
+// attempt) on host, when the attempt is registered and host is one of GitHub's.
+func (f *forge) routeForTenant(tenantID, job string, attempt uint64, host string) (string, bool) {
 	if !f.isForgeHost(host) {
 		return "", false
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	a, ok := f.reg[attemptKey(job, attempt)]
+	a, ok := f.reg[attemptKey(tenantID, job, attempt)]
 	if !ok {
 		return "", false
 	}
@@ -275,24 +291,45 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "the registration is not JSON", http.StatusBadRequest)
 			return
 		}
+		if strings.TrimSpace(reg.TenantID) == "" {
+			reg.TenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+		}
+		if g.cfg.MultiTenant && strings.TrimSpace(reg.TenantID) == "" {
+			http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+			return
+		}
+		if !g.cfg.MultiTenant && strings.TrimSpace(reg.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
+			reg.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+		}
 		if err := reg.validate(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if err := g.forge.register(reg); err != nil {
-			g.log.Warn("GitHub tokens not registered", slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("error", err.Error()))
+			g.log.Warn("GitHub tokens not registered", slog.String("tenant_id", reg.TenantID), slog.String("job", reg.Job), slog.Uint64("attempt", reg.Attempt), slog.String("error", err.Error()))
 			http.Error(w, "the attempt's GitHub egress could not start", http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodDelete:
+		tenantID := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+		if tenantID == "" {
+			tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+		}
+		if g.cfg.MultiTenant && tenantID == "" {
+			http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+			return
+		}
+		if !g.cfg.MultiTenant && tenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
+			tenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+		}
 		job := r.URL.Query().Get("job")
 		attempt, err := strconv.ParseUint(r.URL.Query().Get("attempt"), 10, 64)
 		if job == "" || err != nil || attempt == 0 {
 			http.Error(w, "want the query job and attempt", http.StatusBadRequest)
 			return
 		}
-		g.forge.unregister(job, attempt, "control-plane ended the attempt")
+		g.forge.unregisterForTenant(tenantID, job, attempt, "control-plane ended the attempt")
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Allow", "POST, DELETE")
@@ -386,7 +423,8 @@ func (f *forge) registerWithMeta(reg ForgeRegistration, hydrated bool, hydrateUn
 	}
 	f.ops.Lock()
 	defer f.ops.Unlock()
-	key := attemptKey(reg.Job, reg.Attempt)
+	tenantID := strings.TrimSpace(reg.TenantID)
+	key := attemptKey(tenantID, reg.Job, reg.Attempt)
 	f.mu.RLock()
 	a, ok := f.reg[key]
 	f.mu.RUnlock()
@@ -429,6 +467,7 @@ func (f *forge) registerWithMeta(reg ForgeRegistration, hydrated bool, hydrateUn
 	sum := sha256.Sum256([]byte(key))
 	a = &attemptNono{
 		key:           key,
+		tenantID:      tenantID,
 		job:           reg.Job,
 		att:           reg.Attempt,
 		dir:           filepath.Join(f.cfg.Dir, "a-"+hex.EncodeToString(sum[:12])),
@@ -460,7 +499,11 @@ func (f *forge) prepare(a *attemptNono, tokens map[string]string, repos []ForgeR
 			return err
 		}
 	}
-	meta, err := json.Marshal(map[string]any{"job": a.job, "attempt": a.att})
+	metaPayload := map[string]any{"job": a.job, "attempt": a.att}
+	if a.tenantID != "" {
+		metaPayload["tenant_id"] = a.tenantID
+	}
+	meta, err := json.Marshal(metaPayload)
 	if err != nil {
 		return err
 	}
@@ -584,14 +627,21 @@ func (f *forge) launch(a *attemptNono) error {
 	return nil
 }
 
-// unregister stops the attempt's nono and deletes its directory: its
-// tokens, its profile and what nono kept there.
+// unregister stops the attempt's nono and deletes its directory in the
+// default/unscoped tenant.
 func (f *forge) unregister(job string, attempt uint64, why string) {
+	f.unregisterForTenant("", job, attempt, why)
+}
+
+// unregisterForTenant stops the attempt's nono and deletes its directory: its
+// tokens, its profile and what nono kept there.
+func (f *forge) unregisterForTenant(tenantID, job string, attempt uint64, why string) {
 	f.ops.Lock()
 	defer f.ops.Unlock()
+	key := attemptKey(tenantID, job, attempt)
 	f.mu.Lock()
-	a, ok := f.reg[attemptKey(job, attempt)]
-	delete(f.reg, attemptKey(job, attempt))
+	a, ok := f.reg[key]
+	delete(f.reg, key)
 	f.mu.Unlock()
 	if !ok {
 		return
@@ -643,8 +693,9 @@ func readAttempt(dir string) (*attemptNono, error) {
 		return nil, err
 	}
 	var meta struct {
-		Job     string `json:"job"`
-		Attempt uint64 `json:"attempt"`
+		TenantID string `json:"tenant_id,omitempty"`
+		Job      string `json:"job"`
+		Attempt  uint64 `json:"attempt"`
 	}
 	if err := json.Unmarshal(b, &meta); err != nil || meta.Job == "" || meta.Attempt == 0 {
 		return nil, errors.New("attempt.json does not name the attempt")
@@ -653,7 +704,7 @@ func readAttempt(dir string) (*attemptNono, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &attemptNono{key: attemptKey(meta.Job, meta.Attempt), job: meta.Job, att: meta.Attempt, dir: dir, policy: policy}, nil
+	return &attemptNono{key: attemptKey(meta.TenantID, meta.Job, meta.Attempt), tenantID: strings.TrimSpace(meta.TenantID), job: meta.Job, att: meta.Attempt, dir: dir, policy: policy}, nil
 }
 
 // tokensWritten is when the newest token file of dir was written.
@@ -682,7 +733,7 @@ func (f *forge) sweep(now time.Time) {
 	}
 	f.mu.RUnlock()
 	for _, a := range stale {
-		f.unregister(a.job, a.att, "its tokens expired or were not refreshed within their hour")
+		f.unregisterForTenant(a.tenantID, a.job, a.att, "its tokens expired or were not refreshed within their hour")
 	}
 }
 
