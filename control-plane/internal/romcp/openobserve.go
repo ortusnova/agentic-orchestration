@@ -21,34 +21,43 @@ const ServerNameOpenObserve = "openobserve-ro"
 
 // OpenObserveConfig configures the openobserve-ro MCP server.
 type OpenObserveConfig struct {
-	BaseURL          string `json:"base_url,omitempty"`
-	Org              string `json:"org,omitempty"`
-	LogsStream       string `json:"logs_stream,omitempty"`
-	TracesStream     string `json:"traces_stream,omitempty"`
-	Token            string `json:"-"`
-	TokenFile        string `json:"token_file,omitempty"`
-	Username         string `json:"username,omitempty"`
-	Password         string `json:"-"`
-	PasswordFile     string `json:"password_file,omitempty"`
-	MaxRequestBytes  int64  `json:"-"`
-	MaxResponseBytes int    `json:"-"`
-	RequestTimeout   time.Duration
-	Authenticator    Authenticator
-	MultiTenant      bool   `json:"-"`
-	DefaultTenantID  string `json:"-"`
-	Logger           *slog.Logger
-	HTTPClient       *http.Client
+	BaseURL             string              `json:"base_url,omitempty"`
+	Org                 string              `json:"org,omitempty"`
+	LogsStream          string              `json:"logs_stream,omitempty"`
+	TracesStream        string              `json:"traces_stream,omitempty"`
+	TenantOrgs          map[string][]string `json:"tenant_orgs,omitempty"`
+	TenantStreams       map[string][]string `json:"tenant_streams,omitempty"`
+	TenantLabelField    string              `json:"tenant_label_field,omitempty"`
+	EnforceTenantFilter bool                `json:"enforce_tenant_filter,omitempty"`
+	Token               string              `json:"-"`
+	TokenFile           string              `json:"token_file,omitempty"`
+	Username            string              `json:"username,omitempty"`
+	Password            string              `json:"-"`
+	PasswordFile        string              `json:"password_file,omitempty"`
+	MaxRequestBytes     int64               `json:"-"`
+	MaxResponseBytes    int                 `json:"-"`
+	RequestTimeout      time.Duration
+	Authenticator       Authenticator
+	MultiTenant         bool   `json:"-"`
+	DefaultTenantID     string `json:"-"`
+	Logger              *slog.Logger
+	HTTPClient          *http.Client
 }
 
 type openObserveClient struct {
-	baseURL      *url.URL
-	org          string
-	logsStream   string
-	tracesStream string
-	authHeader   string
-	httpClient   *http.Client
-	redactor     *Redactor
-	maxReadBytes int64
+	baseURL             *url.URL
+	org                 string
+	logsStream          string
+	tracesStream        string
+	multiTenant         bool
+	tenantOrgs          map[string][]string
+	tenantStreams       map[string][]string
+	tenantLabelField    string
+	enforceTenantFilter bool
+	authHeader          string
+	httpClient          *http.Client
+	redactor            *Redactor
+	maxReadBytes        int64
 }
 
 var (
@@ -276,15 +285,28 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 	}
 	maxRead := max(int64(maxResp)*4, 512<<10)
 
+	tenantLabelField := strings.TrimSpace(cfg.TenantLabelField)
+	if tenantLabelField == "" {
+		tenantLabelField = "tenant_id"
+	}
+	if err := validateSafeIdentifier(tenantLabelField, "tenant_label_field"); err != nil {
+		return nil, err
+	}
+
 	oc := &openObserveClient{
-		baseURL:      baseURL,
-		org:          org,
-		logsStream:   logsStream,
-		tracesStream: tracesStream,
-		authHeader:   authHeader,
-		httpClient:   httpClient,
-		redactor:     redactor,
-		maxReadBytes: maxRead,
+		baseURL:             baseURL,
+		org:                 org,
+		logsStream:          logsStream,
+		tracesStream:        tracesStream,
+		multiTenant:         cfg.MultiTenant,
+		tenantOrgs:          cloneStringSliceMap(cfg.TenantOrgs),
+		tenantStreams:       cloneStringSliceMap(cfg.TenantStreams),
+		tenantLabelField:    tenantLabelField,
+		enforceTenantFilter: cfg.EnforceTenantFilter,
+		authHeader:          authHeader,
+		httpClient:          httpClient,
+		redactor:            redactor,
+		maxReadBytes:        maxRead,
 	}
 
 	tools := []Tool{
@@ -382,18 +404,161 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 	}, tools), nil
 }
 
-func (c *openObserveClient) resolveOrg(args map[string]any) (string, error) {
+func cloneStringSliceMap(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, vals := range in {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" {
+			continue
+		}
+		cleaned := make([]string, 0, len(vals))
+		for _, v := range vals {
+			if cv := strings.TrimSpace(v); cv != "" {
+				cleaned = append(cleaned, cv)
+			}
+		}
+		if len(cleaned) > 0 {
+			out[cleanKey] = cleaned
+		}
+	}
+	return out
+}
+
+func containsCaseFold(items []string, target string) bool {
+	for _, it := range items {
+		if strings.EqualFold(it, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *openObserveClient) requireTenantScope(id Identity) (string, error) {
+	if !c.multiTenant {
+		return strings.TrimSpace(id.TenantID), nil
+	}
+	tid := strings.TrimSpace(id.TenantID)
+	if tid == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required on openobserve-ro in multi-tenant mode", ErrForbidden)
+	}
+	if err := validateSafeIdentifier(tid, "tenant_id"); err != nil {
+		return "", err
+	}
+	if len(c.tenantOrgs[tid]) == 0 && !c.enforceTenantFilter {
+		return "", fmt.Errorf("%w: openobserve-ro tenant isolation mapping/filter is not configured for tenant %q", ErrForbidden, tid)
+	}
+	return tid, nil
+}
+
+func (c *openObserveClient) resolveOrg(id Identity, args map[string]any) (string, error) {
 	org, err := optString(args, "org")
 	if err != nil {
 		return "", err
 	}
-	if org == "" {
+	if c.multiTenant {
+		tid, err := c.requireTenantScope(id)
+		if err != nil {
+			return "", err
+		}
+		if allowed := c.tenantOrgs[tid]; len(allowed) > 0 {
+			if org == "" {
+				org = allowed[0]
+			} else if !containsCaseFold(allowed, org) {
+				return "", fmt.Errorf("%w: org %q is not allowed for tenant %q", ErrForbidden, org, tid)
+			}
+		} else {
+			if org != "" && !strings.EqualFold(org, c.org) {
+				return "", fmt.Errorf("%w: org override %q is forbidden for tenant %q", ErrForbidden, org, tid)
+			}
+			org = c.org
+		}
+	} else if org == "" {
 		org = c.org
 	}
 	if err := validateSafeIdentifier(org, "org"); err != nil {
 		return "", err
 	}
 	return org, nil
+}
+
+func (c *openObserveClient) resolveStream(id Identity, defaultStream string, args map[string]any) (string, error) {
+	stream, err := optString(args, "stream")
+	if err != nil {
+		return "", err
+	}
+	if c.multiTenant {
+		tid, err := c.requireTenantScope(id)
+		if err != nil {
+			return "", err
+		}
+		if allowed := c.tenantStreams[tid]; len(allowed) > 0 {
+			if stream == "" {
+				stream = allowed[0]
+			} else if !containsCaseFold(allowed, stream) {
+				return "", fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
+			}
+		}
+	}
+	if stream == "" {
+		stream = defaultStream
+	}
+	if err := validateSafeIdentifier(stream, "stream"); err != nil {
+		return "", err
+	}
+	return stream, nil
+}
+
+// enforcePromQLTenantPredicate injects or enforces a tenant label predicate on
+// PromQL queries in multi-tenant mode, rejecting explicit cross-tenant label
+// selectors fail-closed.
+func (c *openObserveClient) enforcePromQLTenantPredicate(query, tenantID string) (string, error) {
+	if !c.multiTenant || tenantID == "" {
+		return query, nil
+	}
+	// Reject any existing tenant label matcher targeting another tenant or regex negation.
+	reExistingTenant := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(c.tenantLabelField) + `\s*(=~|!=|!~|=)\s*"([^"]*)"`)
+	matches := reExistingTenant.FindAllStringSubmatch(query, -1)
+	for _, m := range matches {
+		op, val := m[1], m[2]
+		if op != "=" || val != tenantID {
+			return "", fmt.Errorf("%w: PromQL query attempts to select %s outside tenant %q", ErrForbidden, c.tenantLabelField, tenantID)
+		}
+	}
+	if len(matches) > 0 {
+		return query, nil
+	}
+	// Inject tenant matcher into the first selector block if present, or wrap
+	// bare metric name selectors with {tenant_id="<tid>"}.
+	matcher := fmt.Sprintf(`%s="%s"`, c.tenantLabelField, tenantID)
+	if idx := strings.IndexByte(query, '{'); idx >= 0 {
+		if idx+1 < len(query) && query[idx+1] == '}' {
+			return query[:idx+1] + matcher + query[idx+1:], nil
+		}
+		return query[:idx+1] + matcher + "," + query[idx+1:], nil
+	}
+	if reSafeIdent.MatchString(strings.TrimSpace(query)) {
+		return strings.TrimSpace(query) + "{" + matcher + "}", nil
+	}
+	return "", fmt.Errorf("%w: PromQL query in multi-tenant mode must include %s selector", ErrForbidden, matcher)
+}
+
+func (c *openObserveClient) enforceSQLTenantPredicate(sqlQuery, tenantID string) (string, error) {
+	if !c.multiTenant || tenantID == "" {
+		return sqlQuery, nil
+	}
+	if regexp.MustCompile(`(?i)\bunion\b`).MatchString(sqlQuery) {
+		return "", fmt.Errorf("%w: UNION SQL queries are forbidden in multi-tenant mode", ErrForbidden)
+	}
+	// Wrap the read-only SELECT so the tenant predicate ALWAYS filters the
+	// result set even if caller SQL contains complex OR clauses.
+	return fmt.Sprintf(`SELECT * FROM (%s) AS _ao_tenant_scope WHERE "%s" = '%s'`,
+		strings.TrimSpace(sqlQuery),
+		strings.ReplaceAll(c.tenantLabelField, `"`, `""`),
+		escapeSQLString(tenantID),
+	), nil
 }
 
 func (c *openObserveClient) unconfiguredResult() map[string]any {
@@ -456,7 +621,7 @@ func (c *openObserveClient) doJSON(ctx context.Context, method, fullURL string, 
 	return parsed, nil
 }
 
-func (c *openObserveClient) queryPromQL(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) queryPromQL(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
@@ -467,10 +632,19 @@ func (c *openObserveClient) queryPromQL(ctx context.Context, _ Identity, args ma
 	if err != nil {
 		return nil, err
 	}
-	org, err := c.resolveOrg(args)
+	tid, err := c.requireTenantScope(id)
 	if err != nil {
 		return nil, err
 	}
+	org, err := c.resolveOrg(id, args)
+	if err != nil {
+		return nil, err
+	}
+	scopedQuery, err := c.enforcePromQLTenantPredicate(query, tid)
+	if err != nil {
+		return nil, err
+	}
+	query = scopedQuery
 	if c.baseURL == nil {
 		return c.unconfiguredResult(), nil
 	}
@@ -536,28 +710,32 @@ func (c *openObserveClient) queryPromQL(ctx context.Context, _ Identity, args ma
 	}, nil
 }
 
-func (c *openObserveClient) searchLogs(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) searchLogs(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet, http.MethodPost); err != nil {
 		return nil, err
 	}
 	if err := validateOpenObserveEndpointArg(args); err != nil {
 		return nil, err
 	}
-	return c.executeSearch(ctx, "logs", c.logsStream, args)
+	return c.executeSearch(ctx, id, "logs", c.logsStream, args)
 }
 
-func (c *openObserveClient) searchTraces(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) searchTraces(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet, http.MethodPost); err != nil {
 		return nil, err
 	}
 	if err := validateOpenObserveEndpointArg(args); err != nil {
 		return nil, err
 	}
-	return c.executeSearch(ctx, "traces", c.tracesStream, args)
+	return c.executeSearch(ctx, id, "traces", c.tracesStream, args)
 }
 
-func (c *openObserveClient) executeSearch(ctx context.Context, searchType, defaultStream string, args map[string]any) (any, error) {
-	org, err := c.resolveOrg(args)
+func (c *openObserveClient) executeSearch(ctx context.Context, id Identity, searchType, defaultStream string, args map[string]any) (any, error) {
+	tid, err := c.requireTenantScope(id)
+	if err != nil {
+		return nil, err
+	}
+	org, err := c.resolveOrg(id, args)
 	if err != nil {
 		return nil, err
 	}
@@ -573,22 +751,24 @@ func (c *openObserveClient) executeSearch(ctx context.Context, searchType, defau
 	if err != nil {
 		return nil, err
 	}
-	stream, err := optString(args, "stream")
+	stream, err := c.resolveStream(id, defaultStream, args)
 	if err != nil {
-		return nil, err
-	}
-	if stream == "" {
-		stream = defaultStream
-	}
-	if err := validateSafeIdentifier(stream, "stream"); err != nil {
 		return nil, err
 	}
 	if sqlQuery != "" {
 		if err := validateReadOnlySQL(sqlQuery); err != nil {
 			return nil, err
 		}
+		sqlQuery, err = c.enforceSQLTenantPredicate(sqlQuery, tid)
+		if err != nil {
+			return nil, err
+		}
 	} else {
-		sqlQuery, err = buildSafeSearchSQL(searchType, stream, args, limit)
+		tenantFilter := ""
+		if c.multiTenant {
+			tenantFilter = fmt.Sprintf(`"%s" = '%s'`, strings.ReplaceAll(c.tenantLabelField, `"`, `""`), escapeSQLString(tid))
+		}
+		sqlQuery, err = buildSafeSearchSQL(searchType, stream, args, limit, tenantFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -671,8 +851,13 @@ func (c *openObserveClient) executeSearch(ctx context.Context, searchType, defau
 	return respMap, nil
 }
 
-func buildSafeSearchSQL(searchType, stream string, args map[string]any, limit int) (string, error) {
+func buildSafeSearchSQL(searchType, stream string, args map[string]any, limit int, extraClauses ...string) (string, error) {
 	var clauses []string
+	for _, extra := range extraClauses {
+		if strings.TrimSpace(extra) != "" {
+			clauses = append(clauses, extra)
+		}
+	}
 	if searchType == "traces" {
 		if svc, err := optString(args, "service"); err != nil {
 			return "", err
@@ -715,20 +900,29 @@ func normalizeMicros(ts int64) int64 {
 	return ts
 }
 
-func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *openObserveClient) listAlerts(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectMutatingMethodArg(args, http.MethodGet); err != nil {
 		return nil, err
 	}
 	if err := validateOpenObserveEndpointArg(args); err != nil {
 		return nil, err
 	}
-	org, err := c.resolveOrg(args)
+	tid, err := c.requireTenantScope(id)
+	if err != nil {
+		return nil, err
+	}
+	org, err := c.resolveOrg(id, args)
 	if err != nil {
 		return nil, err
 	}
 	stream, err := optString(args, "stream")
 	if err != nil {
 		return nil, err
+	}
+	if c.multiTenant {
+		if allowed := c.tenantStreams[tid]; len(allowed) > 0 && stream != "" && !containsCaseFold(allowed, stream) {
+			return nil, fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
+		}
 	}
 	if err := validateSafeIdentifier(stream, "stream"); err != nil {
 		return nil, err
@@ -779,6 +973,20 @@ func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map
 	case []any:
 		list = v
 	}
+	if c.multiTenant && len(c.tenantOrgs[tid]) == 0 {
+		// Shared org in multi-tenant mode: filter alerts to those belonging to tid.
+		filtered := make([]any, 0, len(list))
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if alertMatchesTenant(m, c.tenantLabelField, tid) {
+				filtered = append(filtered, item)
+			}
+		}
+		list = filtered
+	}
 	truncated := false
 	total := len(list)
 	if len(list) > limit {
@@ -793,4 +1001,22 @@ func (c *openObserveClient) listAlerts(ctx context.Context, _ Identity, args map
 		"total":      total,
 		"truncated":  truncated,
 	}, nil
+}
+
+func alertMatchesTenant(m map[string]any, field, tenantID string) bool {
+	if v, ok := m[field].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+		return true
+	}
+	if v, ok := m["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+		return true
+	}
+	if labels, ok := m["labels"].(map[string]any); ok {
+		if v, ok := labels[field].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+		if v, ok := labels["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+	}
+	return false
 }

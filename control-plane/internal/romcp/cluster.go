@@ -22,13 +22,14 @@ const ServerNameCluster = "cluster-ro"
 
 // ClusterConfig configures the cluster-ro MCP server.
 type ClusterConfig struct {
-	APIServerURL     string `json:"api_server_url,omitempty"`
-	Token            string `json:"-"`
-	TokenFile        string `json:"token_file,omitempty"`
-	CAFile           string `json:"ca_file,omitempty"`
-	DefaultNamespace string `json:"default_namespace,omitempty"`
-	MaxRequestBytes  int64  `json:"-"`
-	MaxResponseBytes int    `json:"-"`
+	APIServerURL     string              `json:"api_server_url,omitempty"`
+	Token            string              `json:"-"`
+	TokenFile        string              `json:"token_file,omitempty"`
+	CAFile           string              `json:"ca_file,omitempty"`
+	DefaultNamespace string              `json:"default_namespace,omitempty"`
+	TenantNamespaces map[string][]string `json:"tenant_namespaces,omitempty"`
+	MaxRequestBytes  int64               `json:"-"`
+	MaxResponseBytes int                 `json:"-"`
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
 	MultiTenant      bool   `json:"-"`
@@ -40,6 +41,8 @@ type ClusterConfig struct {
 type clusterClient struct {
 	baseURL          *url.URL
 	defaultNamespace string
+	multiTenant      bool
+	tenantNamespaces map[string][]string
 	bearerToken      string
 	httpClient       *http.Client
 	redactor         *Redactor
@@ -257,6 +260,8 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 	cc := &clusterClient{
 		baseURL:          baseURL,
 		defaultNamespace: strings.TrimSpace(cfg.DefaultNamespace),
+		multiTenant:      cfg.MultiTenant,
+		tenantNamespaces: cloneStringSliceMap(cfg.TenantNamespaces),
 		bearerToken:      token,
 		httpClient:       httpClient,
 		redactor:         redactor,
@@ -381,7 +386,7 @@ func (c *clusterClient) unconfiguredResult() map[string]any {
 	}
 }
 
-func (c *clusterClient) resolveNamespace(args map[string]any, required bool) (string, error) {
+func (c *clusterClient) resolveNamespace(id Identity, args map[string]any, required bool) (string, error) {
 	ns, err := optString(args, "namespace")
 	if err != nil {
 		return "", err
@@ -390,7 +395,24 @@ func (c *clusterClient) resolveNamespace(args map[string]any, required bool) (st
 	if err != nil {
 		return "", err
 	}
-	if ns == "" && !allNS {
+	if c.multiTenant {
+		tid := strings.TrimSpace(id.TenantID)
+		if tid == "" {
+			return "", fmt.Errorf("%w: verified tenant_id is required on cluster-ro in multi-tenant mode", ErrForbidden)
+		}
+		allowed := c.tenantNamespaces[tid]
+		if len(allowed) == 0 {
+			return "", fmt.Errorf("%w: no Kubernetes namespaces configured for tenant %q", ErrForbidden, tid)
+		}
+		if allNS {
+			return "", fmt.Errorf("%w: all_namespaces is forbidden in multi-tenant mode", ErrForbidden)
+		}
+		if ns == "" {
+			ns = allowed[0]
+		} else if !containsCaseFold(allowed, ns) {
+			return "", fmt.Errorf("%w: namespace %q is not allowed for tenant %q", ErrForbidden, ns, tid)
+		}
+	} else if ns == "" && !allNS {
 		ns = c.defaultNamespace
 	}
 	if required && ns == "" {
@@ -487,11 +509,11 @@ type k8sPodList struct {
 	Items []k8sPod `json:"items"`
 }
 
-func (c *clusterClient) listPods(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *clusterClient) listPods(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectClusterPolicyArgs(args); err != nil {
 		return nil, err
 	}
-	ns, err := c.resolveNamespace(args, false)
+	ns, err := c.resolveNamespace(id, args, false)
 	if err != nil {
 		return nil, err
 	}
@@ -577,7 +599,7 @@ func summarizePod(p k8sPod) map[string]any {
 	}
 }
 
-func (c *clusterClient) getPodLogs(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *clusterClient) getPodLogs(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectClusterPolicyArgs(args); err != nil {
 		return nil, err
 	}
@@ -588,7 +610,7 @@ func (c *clusterClient) getPodLogs(ctx context.Context, _ Identity, args map[str
 	if err := validateK8sObjectName(pod, "pod"); err != nil {
 		return nil, err
 	}
-	ns, err := c.resolveNamespace(args, true)
+	ns, err := c.resolveNamespace(id, args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -668,11 +690,11 @@ type k8sEventList struct {
 	} `json:"items"`
 }
 
-func (c *clusterClient) listEvents(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *clusterClient) listEvents(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectClusterPolicyArgs(args); err != nil {
 		return nil, err
 	}
-	ns, err := c.resolveNamespace(args, false)
+	ns, err := c.resolveNamespace(id, args, false)
 	if err != nil {
 		return nil, err
 	}
@@ -787,11 +809,11 @@ type k8sKustomizationList struct {
 	} `json:"items"`
 }
 
-func (c *clusterClient) listKustomizations(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *clusterClient) listKustomizations(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectClusterPolicyArgs(args); err != nil {
 		return nil, err
 	}
-	ns, err := c.resolveNamespace(args, false)
+	ns, err := c.resolveNamespace(id, args, false)
 	if err != nil {
 		return nil, err
 	}
@@ -918,7 +940,7 @@ type k8sWorkloadObj struct {
 	} `json:"status"`
 }
 
-func (c *clusterClient) getWorkloadHealth(ctx context.Context, _ Identity, args map[string]any) (any, error) {
+func (c *clusterClient) getWorkloadHealth(ctx context.Context, id Identity, args map[string]any) (any, error) {
 	if err := rejectClusterPolicyArgs(args); err != nil {
 		return nil, err
 	}
@@ -940,7 +962,7 @@ func (c *clusterClient) getWorkloadHealth(ctx context.Context, _ Identity, args 
 	if err := validateK8sObjectName(name, "name"); err != nil {
 		return nil, err
 	}
-	ns, err := c.resolveNamespace(args, name != "")
+	ns, err := c.resolveNamespace(id, args, name != "")
 	if err != nil {
 		return nil, err
 	}
