@@ -743,11 +743,12 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 	cpHTTP := cp.HTTPClient(tlsConfig)
 	wsRoot := filepath.Join(cfg.StateDir, "workspaces")
 	controlTok := resolveControlTokenFile(cfg)
+	tokenMinter := newHatchetTokenMinter(cfg, cpHTTP, controlTok)
 
 	bundleClient := &cp.BundleClient{
 		BaseURL:        cmp.Or(cfg.Hatchet.BundlesURL, cfg.ControlPlane.URL),
 		HTTP:           cpHTTP,
-		TokenFile:      controlTok,
+		TokenFunc:      newMintedTokenFunc(tokenMinter, cfg.Hatchet.TenantID, cfg.WorkerID, "bundles", "bundle-"),
 		IdentityHeader: cfg.ControlPlane.IdentityHeader,
 		WorkerID:       cfg.WorkerID,
 		TenantID:       cfg.Hatchet.TenantID,
@@ -764,9 +765,29 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		gwURL = cfg.Hatchet.ACPGateway.URL
 	}
 	reviewer := &engineering.GatewayAdversarialReviewer{
-		BaseURL:   cmp.Or(cfg.Hatchet.ReviewGatewayURL, cfg.Hatchet.EgressURL, gwURL, cfg.ControlPlane.URL),
-		TokenFile: controlTok,
-		HTTP:      cpHTTP,
+		BaseURL:        cmp.Or(cfg.Hatchet.ReviewGatewayURL, cfg.Hatchet.EgressURL, gwURL, cfg.ControlPlane.URL),
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+		HTTP:           cpHTTP,
+	}
+	if tokenMinter != nil {
+		defaultTenant := strings.TrimSpace(cfg.Hatchet.TenantID)
+		reviewer.TokenFunc = func(ctx context.Context, req engineering.AdversarialReviewRequest) (string, error) {
+			attempt := max(1, req.Attempt)
+			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+				TenantID:     cmp.Or(strings.TrimSpace(req.TenantID), cp.TenantIDFromContext(ctx), defaultTenant),
+				Job:          "review-" + sanitizeMachineSegment(cmp.Or(req.StoryID, req.WorkstreamID, req.RunID, cfg.WorkerID)),
+				Attempt:      uint64(attempt), // #nosec G115 -- max(1, req.Attempt) is always positive
+				Flow:         "egress",
+				WorkstreamID: strings.TrimSpace(req.WorkstreamID),
+				WorkClass:    strings.TrimSpace(req.WorkClassID),
+				TTLSeconds:   300,
+			})
+			if merr != nil {
+				return "", merr
+			}
+			return resp.Token, nil
+		}
 	}
 
 	scm, err := buildHatchetSCM(cfg, tlsConfig, cpHTTP, wsRoot, controlTok)
@@ -1508,11 +1529,12 @@ func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client, log *slog.Lo
 
 	switch {
 	case baseURL != "" && tokFile != "":
+		tokenMinter := newHatchetTokenMinter(cfg, cpHTTP, tokFile)
 		return &workspace.HTTPCheckpointStore{
 			Client: &cp.BundleClient{
 				BaseURL:        baseURL,
 				HTTP:           cpHTTP,
-				TokenFile:      tokFile,
+				TokenFunc:      newMintedTokenFunc(tokenMinter, defaultTenantID, cfg.WorkerID, "checkpoints", "ckpt-"),
 				IdentityHeader: cfg.ControlPlane.IdentityHeader,
 				WorkerID:       cfg.WorkerID,
 				TenantID:       defaultTenantID,
@@ -1674,14 +1696,33 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 	}
 	var callbacks interactive.LeaseCallbacks
 	if strings.TrimSpace(cfg.ControlPlane.URL) != "" {
-		callbacks = interactive.NewControlPlaneCallbacks(interactive.ControlPlaneCallbacksConfig{
+		cbCfg := interactive.ControlPlaneCallbacksConfig{
 			BaseURL:        cfg.ControlPlane.URL,
 			HTTP:           cpHTTP,
-			TokenFile:      controlTok,
 			IdentityHeader: cfg.ControlPlane.IdentityHeader,
 			WorkerID:       cfg.WorkerID,
 			Log:            log,
-		})
+		}
+		if strings.TrimSpace(controlTok) != "" {
+			cbCfg.SessionTokenFunc = func(ctx context.Context, sessionID, workstreamID, tenantID, principal string) (string, error) {
+				resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+					TenantID:     cmp.Or(strings.TrimSpace(tenantID), defaultTenantID),
+					Job:          "interactive-" + sanitizeMachineSegment(sessionID),
+					Attempt:      1,
+					Flow:         "session",
+					WorkstreamID: cmp.Or(strings.TrimSpace(workstreamID), strings.TrimSpace(sessionID)),
+					Principal:    cmp.Or(strings.TrimSpace(principal), "worker:"+cmp.Or(strings.TrimSpace(cfg.WorkerID), "worker-daemon")),
+					SessionID:    strings.TrimSpace(sessionID),
+					SessionMode:  interactive.SessionModeInteractive,
+					TTLSeconds:   900,
+				})
+				if merr != nil {
+					return "", merr
+				}
+				return resp.Token, nil
+			}
+		}
+		callbacks = interactive.NewControlPlaneCallbacks(cbCfg)
 	}
 	var intTelemetry cp.SpanRecorder
 	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
@@ -1745,6 +1786,7 @@ func defaultHatchetSessions(cfg config.Config, tlsConfig *tls.Config, machineFac
 		HTTPClient:      cp.HTTPClient(tlsConfig),
 		IdentityHeader:  cfg.ControlPlane.IdentityHeader,
 		WorkerID:        cfg.WorkerID,
+		TenantID:        cfg.Hatchet.TenantID,
 		Policy:          gw.Policy,
 		SandboxMode:     mode,
 		ListenAddr:      gw.ListenAddr,
@@ -1752,5 +1794,46 @@ func defaultHatchetSessions(cfg config.Config, tlsConfig *tls.Config, machineFac
 		FallbackCommand: append([]string(nil), gw.FallbackCommand...),
 		MachineFactory:  machineFactory,
 		Export:          exportFn,
+	}
+}
+
+func newHatchetTokenMinter(cfg config.Config, cpHTTP *http.Client, controlTok string) *cp.TokenMinter {
+	var defaultTenantID, bundlesURL string
+	if cfg.Hatchet != nil {
+		defaultTenantID = strings.TrimSpace(cfg.Hatchet.TenantID)
+		bundlesURL = strings.TrimSpace(cfg.Hatchet.BundlesURL)
+	}
+	baseURL := cmp.Or(strings.TrimSpace(cfg.ControlPlane.URL), bundlesURL)
+	if baseURL == "" || strings.TrimSpace(controlTok) == "" {
+		return nil
+	}
+	return &cp.TokenMinter{
+		BaseURL:        baseURL,
+		HTTP:           cpHTTP,
+		TokenFile:      controlTok,
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+		TenantID:       defaultTenantID,
+	}
+}
+
+func newMintedTokenFunc(minter *cp.TokenMinter, defaultTenantID, workerID, flow, jobPrefix string) func(ctx context.Context) (string, error) {
+	if minter == nil {
+		return nil
+	}
+	job := jobPrefix + sanitizeMachineSegment(cmp.Or(strings.TrimSpace(workerID), "worker"))
+	fallbackTenant := strings.TrimSpace(defaultTenantID)
+	return func(ctx context.Context) (string, error) {
+		resp, err := minter.Mint(ctx, cp.TokenMintRequest{
+			TenantID:   cmp.Or(cp.TenantIDFromContext(ctx), fallbackTenant),
+			Job:        job,
+			Attempt:    1,
+			Flow:       flow,
+			TTLSeconds: 300,
+		})
+		if err != nil {
+			return "", err
+		}
+		return resp.Token, nil
 	}
 }

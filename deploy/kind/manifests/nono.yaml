@@ -1,4 +1,4 @@
-# Unmodified upstream nono credential-injecting HTTP/CONNECT proxy (v0.83.0)
+# Unmodified upstream nono credential-injecting HTTP/CONNECT proxy (v0.84.0)
 # chained behind ao-egress. Mounts both the disposable dev CA keypair (for TLS
 # interception) and the combined system+dev CA bundle at /etc/ssl/certs/ca-certificates.crt
 # + SSL_CERT_FILE so rustls-native-certs trusts local HTTPS fixtures as well as
@@ -69,7 +69,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: nono
-          image: ghcr.io/nolabs-ai/nono:0.83.0@sha256:e5d5b91dc7a7ade7d413b72cb3d93d69d8a2f0d19610d339895343b3663b510d
+          image: ghcr.io/nolabs-ai/nono:0.84.0@sha256:a9597cbe13e04655a07cc139dd05bb8872c8664f35979d737212caf883f38c98
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

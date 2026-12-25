@@ -22,10 +22,10 @@ dockerfile=$KIT/live-proof-pack/Dockerfile
 pin() { sed -n "s/^ARG $1=//p" "$dockerfile"; }
 
 # The pins.
-smolvm_pin=$(pin SMOLVM_VERSION) smolvm_sha=$(pin SMOLVM_SHA256) go_pin=$(pin GO_VERSION)
+smolvm_pin=$(pin SMOLVM_VERSION) smolvm_sha=$(pin SMOLVM_SHA256) smolvm_sha_arm64=$(pin SMOLVM_SHA256_ARM64) go_pin=$(pin GO_VERSION)
 passt_pin=$(pin PASST_VERSION) dnsmasq_pin=$(pin DNSMASQ_VERSION)
-[[ $smolvm_sha =~ ^[0-9a-f]{64}$ ]] && grep -q 'sha256sum -c' "$dockerfile" \
-  && ok "smolvm $smolvm_pin is pinned by its SHA-256, checked before use" || fail "smolvm's checksum: $smolvm_sha"
+[[ $smolvm_sha =~ ^[0-9a-f]{64}$ && $smolvm_sha_arm64 =~ ^[0-9a-f]{64}$ ]] && grep -q 'sha256sum -c' "$dockerfile" \
+  && ok "smolvm $smolvm_pin is pinned by amd64+arm64 SHA-256, checked before use" || fail "smolvm's checksum: amd64=$smolvm_sha arm64=$smolvm_sha_arm64"
 mkdir -p "$tmp/fake"
 printf '#!/bin/sh\necho "smolvm %s"\n' "$smolvm_pin" > "$tmp/fake/smolvm"
 chmod +x "$tmp/fake/smolvm"

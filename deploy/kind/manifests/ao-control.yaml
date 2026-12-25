@@ -144,7 +144,12 @@ spec:
             - --role=control
             - -control-listen=:8793
             - -deploy-env=dev
+            - -multi-tenant=true
+            - -default-tenant-id=tenant-a
             - -control-token-file=/run/secrets/ao/control-token
+            - -worker-token-file=/run/secrets/ao/worker-token
+            - -operator-token-file=/run/secrets/ao/worker-operator-token
+            - -operator-token-tenant=tenant-a
             - -session-secret-file=/run/secrets/ao/session-secret
             - -cookie-secure=false
             - -allowed-origins=http://ao.localhost:8793
@@ -181,6 +186,7 @@ spec:
             - -event-intake-token-file=/run/secrets/ao/event-intake-token
             - -workstream-spawn-mcp-path=/mcp/workstream
             - -readonly-mcp-enable=true
+            - -readonly-mcp-config=/etc/ao-control/readonly-mcp.json
             - -k8s-api-url=https://kubernetes.default.svc
             - -k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token
             - -k8s-ca-file=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
@@ -284,18 +290,29 @@ spec:
               mountPath: /etc/ssl/certs/ca-certificates.crt
               subPath: ca-bundle.crt
               readOnly: true
+            - name: romcp-config
+              mountPath: /etc/ao-control/readonly-mcp.json
+              subPath: readonly-mcp.json
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: data
           emptyDir:
             sizeLimit: 512Mi
+        - name: romcp-config
+          configMap:
+            name: ao-control-romcp
         - name: ao-secrets
           secret:
             secretName: ao-dev-secrets
             items:
               - key: control-token
                 path: control-token
+              - key: worker-token
+                path: worker-token
+              - key: worker-operator-token
+                path: worker-operator-token
               - key: session-secret
                 path: session-secret
               - key: forge-token
@@ -337,3 +354,29 @@ spec:
       targetPort: http
       nodePort: 30793
       protocol: TCP
+---
+# Per-tenant Kubernetes namespace & repository allowlists for /mcp/ro/* in
+# -multi-tenant=true mode. Tenant B is intentionally omitted so both cluster-ro
+# and factory-state repo access remain fail-closed for unconfigured tenants.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ao-control-romcp
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: ao-control
+    app.kubernetes.io/part-of: agentic-orchestration
+data:
+  readonly-mcp.json: |
+    {
+      "cluster": {
+        "tenant_namespaces": {
+          "tenant-a": ["ao-dev", "agent-sandboxes"]
+        }
+      },
+      "factory_state": {
+        "tenant_repos": {
+          "tenant-a": ["demo/sample-app", "demo/sample-specs"]
+        }
+      }
+    }

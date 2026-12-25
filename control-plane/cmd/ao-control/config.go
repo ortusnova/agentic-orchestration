@@ -70,6 +70,8 @@ type Config struct {
 	WorkClasses         *workclass.Catalog
 	ControlToken        string
 	ControlTokenFile    string
+	WorkerToken         string
+	WorkerTokenFile     string
 	ControlPlaneURL     string
 
 	// Control-plane persistence, planning, auth, and orchestration
@@ -108,6 +110,7 @@ type Config struct {
 	OperatorToken         string
 	OperatorTokenFile     string
 	OperatorTokenRoles    []domain.Role
+	OperatorTokenTenant   string
 	AllowedOrigins        []string
 	RequireMFA            bool
 	RequireReasonOnReject bool
@@ -200,6 +203,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.WorkClassConfigFile, "workclass-config", os.Getenv("AO_WORKCLASS_CONFIG"), "optional declarative JSON WorkClass deployment overlay config (fail-closed on invalid overlay)")
 	fs.StringVar(&cfg.ControlToken, "control-token", os.Getenv("AO_CONTROL_TOKEN"), "internal control-plane bearer token (env: AO_CONTROL_TOKEN)")
 	fs.StringVar(&cfg.ControlTokenFile, "control-token-file", firstNonEmpty(os.Getenv("CP_CONTROL_TOKEN_FILE"), os.Getenv("CONTROL_TOKEN_FILE")), "path to internal control bearer token file")
+	fs.StringVar(&cfg.WorkerToken, "worker-token", os.Getenv("AO_WORKER_TOKEN"), "least-privilege worker-fabric bearer token for mint/OTLP/ACP sandbox registration (env: AO_WORKER_TOKEN)")
+	fs.StringVar(&cfg.WorkerTokenFile, "worker-token-file", os.Getenv("AO_WORKER_TOKEN_FILE"), "path to least-privilege worker-fabric bearer token file (env: AO_WORKER_TOKEN_FILE)")
 	fs.StringVar(&cfg.ControlPlaneURL, "control-plane", firstNonEmpty(os.Getenv("CP_CONTROL_PLANE_URL"), os.Getenv("CONTROL_PLANE_URL")), "control-plane internal base URL used by split egress/acp roles")
 
 	// Control-plane DB & planning store
@@ -244,6 +249,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.OperatorToken, "operator-token", os.Getenv("AO_OPERATOR_TOKEN"), "static Bearer operator token (defaults to least-privilege operator role only)")
 	fs.StringVar(&cfg.OperatorTokenFile, "operator-token-file", os.Getenv("AO_OPERATOR_TOKEN_FILE"), "file containing static Bearer operator token")
 	fs.StringVar(&operatorTokenRolesCSV, "operator-token-roles", os.Getenv("AO_OPERATOR_TOKEN_ROLES"), "optional comma-separated canonical roles for static --operator-token (operator,planner,approver; env: AO_OPERATOR_TOKEN_ROLES)")
+	fs.StringVar(&cfg.OperatorTokenTenant, "operator-token-tenant", os.Getenv("AO_OPERATOR_TOKEN_TENANT"), "optional tenant ID pinning static --operator-token in multi-tenant mode (defaults to -default-tenant-id; env: AO_OPERATOR_TOKEN_TENANT)")
 	fs.StringVar(&allowedOriginsCSV, "allowed-origins", os.Getenv("AO_ALLOWED_ORIGINS"), "comma-separated extra allowed CSRF/WS origins")
 	fs.BoolVar(&cfg.RequireMFA, "require-mfa", parseBoolEnv("AO_REQUIRE_MFA"), "require MFA amr claim for approver actions")
 	fs.BoolVar(&cfg.RequireReasonOnReject, "require-reason-on-reject", false, "require non-empty reason on story rejection")
@@ -583,8 +589,15 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 				roles = append(roles, norm)
 			}
 		}
+		opTenant := domain.TenantID(firstNonEmpty(c.OperatorTokenTenant, c.DefaultTenantID)).Normalized()
+		if !opTenant.IsEmpty() {
+			if err := opTenant.Validate(); err != nil {
+				return apihttp.AuthConfig{}, fmt.Errorf("-operator-token-tenant: %w", err)
+			}
+		}
 		bearerTokens = append(bearerTokens, apihttp.BearerTokenConfig{
 			Token:    opTok,
+			TenantID: opTenant,
 			Subject:  "operator",
 			Username: "operator",
 			Name:     "Operator",
@@ -641,6 +654,16 @@ func (c Config) resolveControlToken() (string, error) {
 		return tok, nil
 	}
 	if path := strings.TrimSpace(c.ControlTokenFile); path != "" {
+		return readTrimmedSecret(path)
+	}
+	return "", nil
+}
+
+func (c Config) resolveWorkerToken() (string, error) {
+	if tok := strings.TrimSpace(c.WorkerToken); tok != "" {
+		return tok, nil
+	}
+	if path := strings.TrimSpace(c.WorkerTokenFile); path != "" {
 		return readTrimmedSecret(path)
 	}
 	return "", nil

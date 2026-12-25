@@ -51,6 +51,12 @@ type Config struct {
 	ControlToken string
 	// ControlTokenFile is read when ControlToken is empty.
 	ControlTokenFile string
+	// WorkerToken optionally supplies a least-privilege worker-fabric token
+	// accepted ONLY on /v1/acp/session, /v1/sandbox/register, and /v1/sandbox/tunnel
+	// (never on /v1/acp/status, /v1/acp/breaker/reset, or provider custody routes).
+	WorkerToken string
+	// WorkerTokenFile is read when WorkerToken is empty.
+	WorkerTokenFile string
 	// IdentityHeader is Pomerium's worker identity header (defaults to
 	// DefaultIdentityHeader).
 	IdentityHeader string
@@ -164,6 +170,8 @@ type Gateway struct {
 	billingModes      map[BillingMode]*BillingModeUsageSummary
 	billingModeJobs   map[BillingMode]map[string]struct{}
 	controlDigest     [sha256.Size]byte
+	workerDigest      [sha256.Size]byte
+	hasWorkerToken    bool
 	identityHeader    string
 	workBaseDir       string
 	now               func() time.Time
@@ -212,6 +220,20 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 			return nil, fmt.Errorf("acp-gateway: control token: %w", err)
 		}
 		controlToken = tok
+	}
+
+	workerToken := strings.TrimSpace(cfg.WorkerToken)
+	if workerToken == "" && strings.TrimSpace(cfg.WorkerTokenFile) != "" {
+		tok, err := ReadSecret(cfg.WorkerTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("acp-gateway: worker token: %w", err)
+		}
+		workerToken = tok
+	}
+	var workerDigest [sha256.Size]byte
+	hasWorkerToken := workerToken != ""
+	if hasWorkerToken {
+		workerDigest = sha256.Sum256([]byte(workerToken))
 	}
 
 	introspector, err := NewTokenIntrospector(strings.TrimSpace(cfg.ControlPlaneURL), controlToken, cfg.AllowedTunnelFlows, cfg.ControlPlaneHTTPClient)
@@ -322,6 +344,8 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		billingModes:      map[BillingMode]*BillingModeUsageSummary{},
 		billingModeJobs:   map[BillingMode]map[string]struct{}{},
 		controlDigest:     sha256.Sum256([]byte(controlToken)),
+		workerDigest:      workerDigest,
+		hasWorkerToken:    hasWorkerToken,
 		identityHeader:    cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
 		workBaseDir:       workBase,
 		now:               nowFn,
@@ -836,7 +860,7 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var tenantID string
-	if !matchesTokenDigest(r, g.controlDigest) {
+	if !g.matchesWorkerOrControl(r) {
 		grant, err := g.introspector.Introspect(r.Context(), jobTok)
 		if err != nil {
 			if errors.Is(err, ErrMissingTenantID) {
@@ -1101,6 +1125,13 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (g *Gateway) matchesWorkerOrControl(r *http.Request) bool {
+	if matchesTokenDigest(r, g.controlDigest) {
+		return true
+	}
+	return g.hasWorkerToken && matchesTokenDigest(r, g.workerDigest)
+}
+
 func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Request) (*TokenGrant, bool) {
 	tok := bearerToken(r.Header.Get("Authorization"))
 	if tok == "" {
@@ -1108,7 +1139,7 @@ func (g *Gateway) authenticateSandboxRegister(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return nil, false
 	}
-	if matchesTokenDigest(r, g.controlDigest) {
+	if g.matchesWorkerOrControl(r) {
 		return nil, true
 	}
 	grant, err := g.introspector.Introspect(r.Context(), tok)

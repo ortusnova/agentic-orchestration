@@ -980,3 +980,66 @@ func TestRealtimeUpstreamErrorLoopTriggersRunawayLock(t *testing.T) {
 		t.Fatalf("job-err should be RunawayLocked after 2 identical realtime errors: %+v", snap.Jobs["job-err"])
 	}
 }
+
+func TestMultiTenantInternalGatewayTenantHeaders(t *testing.T) {
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat-int-1","model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	}))
+	t.Cleanup(upSrv.Close)
+
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "local_api": {"base_url": "`+upSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "api"}
+	  },
+	  "aliases": {
+	    "fast": [{"backend": "local_api", "model": "gpt-4o"}]
+	  }
+	}`)
+
+	const internalTok = "internal-gw-secret-123"
+	_, srv := newTestGateMultiTenant(t, Config{
+		MultiTenant:           true,
+		LLMGateway:            gwCfg,
+		LLMMetering:           &LLMMetering{},
+		GatewayInternalTokens: []string{internalTok},
+		IntrospectFunc:        func(context.Context, string) (*Grant, error) { return nil, nil },
+	})
+
+	callInternal := func(hdrs map[string]string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+GatewayChatPath,
+			strings.NewReader(`{"model":"fast","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+internalTok)
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Missing tenant header fails closed 400.
+	if st := callInternal(nil); st != http.StatusBadRequest {
+		t.Fatalf("internal call without tenant header = %d, want 400", st)
+	}
+	// Legacy X-Ortus-Tenant-ID header succeeds 200.
+	if st := callInternal(map[string]string{"X-Ortus-Tenant-ID": "tenant-a"}); st != http.StatusOK {
+		t.Fatalf("internal call with X-Ortus-Tenant-ID = %d, want 200", st)
+	}
+	// Canonical X-Tenant-ID + matching X-Ortus-Tenant-ID succeeds 200.
+	if st := callInternal(map[string]string{"X-Tenant-ID": "tenant-a", "X-Ortus-Tenant-ID": "tenant-a"}); st != http.StatusOK {
+		t.Fatalf("internal call with matching tenant headers = %d, want 200", st)
+	}
+	// Conflicting X-Tenant-ID vs X-Ortus-Tenant-ID MUST fail closed 400.
+	if st := callInternal(map[string]string{"X-Tenant-ID": "tenant-a", "X-Ortus-Tenant-ID": "tenant-b"}); st != http.StatusBadRequest {
+		t.Fatalf("internal call with conflicting tenant headers = %d, want 400", st)
+	}
+}

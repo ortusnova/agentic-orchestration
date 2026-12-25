@@ -30,11 +30,15 @@ const (
 // Config configures a control-plane attempt token [Service].
 type Config struct {
 	// ControlTokens supplies one or more bearer secrets authenticating internal
-	// callers (control-plane services, egress, acp-gateway, workers).
+	// callers (control-plane services, egress, acp-gateway).
 	ControlTokens []string
 	// ControlTokenFile optionally loads an additional control bearer secret from
 	// disk. At least one non-empty control token is required (fail-closed).
 	ControlTokenFile string
+	// WorkerTokens optionally supplies least-privilege worker-fabric bearer
+	// secrets admitted ONLY on POST /api/v1/tokens/mint (never revoke,
+	// introspect, or forge-token).
+	WorkerTokens []string
 	// Store persists active token hashes and grants. Defaults to NewMemoryStore().
 	Store TokenStore
 	// ForgeMinter optionally mints repository-scoped GitHub App installation
@@ -72,6 +76,7 @@ type cachedForgeTokens struct {
 // and HA-safe on-demand GitHub App forge token hydration.
 type Service struct {
 	controlDigests     [][sha256.Size]byte
+	workerDigests      [][sha256.Size]byte
 	store              TokenStore
 	forgeMinter        ForgeMinter
 	defaultTTL         time.Duration
@@ -107,6 +112,12 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	if len(digests) == 0 {
 		return nil, errors.New("tokens: at least one control token or control_token_file is required")
+	}
+	var workerDigests [][sha256.Size]byte
+	for _, raw := range cfg.WorkerTokens {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			workerDigests = append(workerDigests, sha256.Sum256([]byte(trimmed)))
+		}
 	}
 
 	store := cfg.Store
@@ -146,6 +157,7 @@ func NewService(cfg Config) (*Service, error) {
 
 	return &Service{
 		controlDigests:     digests,
+		workerDigests:      workerDigests,
 		store:              store,
 		forgeMinter:        cfg.ForgeMinter,
 		defaultTTL:         defaultTTL,
@@ -161,7 +173,7 @@ func NewService(cfg Config) (*Service, error) {
 
 // RegisterRoutes mounts the token endpoints on mux (ready for ao-control --role=control).
 func (s *Service) RegisterRoutes(mux *http.ServeMux) {
-	mux.Handle(PathMint, s.AuthMiddleware(http.HandlerFunc(s.handleMint)))
+	mux.Handle(PathMint, s.MintAuthMiddleware(http.HandlerFunc(s.handleMint)))
 	mux.Handle(PathRevoke, s.AuthMiddleware(http.HandlerFunc(s.handleRevoke)))
 	mux.Handle(PathIntrospect, s.AuthMiddleware(http.HandlerFunc(s.handleIntrospect)))
 	mux.Handle(PathForgeToken, s.AuthMiddleware(http.HandlerFunc(s.handleForgeToken)))
@@ -171,7 +183,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case PathMint:
-		s.AuthMiddleware(http.HandlerFunc(s.handleMint)).ServeHTTP(w, r)
+		s.MintAuthMiddleware(http.HandlerFunc(s.handleMint)).ServeHTTP(w, r)
 	case PathRevoke:
 		s.AuthMiddleware(http.HandlerFunc(s.handleRevoke)).ServeHTTP(w, r)
 	case PathIntrospect:
@@ -181,6 +193,20 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// MintAuthMiddleware admits control bearer tokens as well as dedicated
+// least-privilege worker-fabric tokens strictly for POST /api/v1/tokens/mint.
+func (s *Service) MintAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := bearerToken(r.Header.Get("Authorization"))
+		if !s.authorized(tok) && !s.authorizedWorker(tok) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="control-plane"`)
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "control or worker bearer token required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // AuthMiddleware enforces constant-time internal bearer authentication.
@@ -203,6 +229,18 @@ func (s *Service) authorized(tok string) bool {
 	got := sha256.Sum256([]byte(tok))
 	matched := 0
 	for _, want := range s.controlDigests {
+		matched |= subtle.ConstantTimeCompare(got[:], want[:])
+	}
+	return matched == 1
+}
+
+func (s *Service) authorizedWorker(tok string) bool {
+	if tok == "" || len(s.workerDigests) == 0 {
+		return false
+	}
+	got := sha256.Sum256([]byte(tok))
+	matched := 0
+	for _, want := range s.workerDigests {
 		matched |= subtle.ConstantTimeCompare(got[:], want[:])
 	}
 	return matched == 1

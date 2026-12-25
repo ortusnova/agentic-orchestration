@@ -1,4 +1,6 @@
 # Local PostgreSQL 17 with pgvector for ao_control, hatchet, and org_context.
+# Dedicated non-superuser NOBYPASSRLS runtime roles (ao_app, orgctx_app) ensure
+# PostgreSQL FORCE ROW LEVEL SECURITY is genuinely enforced on every query.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,12 +10,43 @@ metadata:
     app.kubernetes.io/name: postgres
     app.kubernetes.io/part-of: agentic-orchestration
 data:
-  01-init.sql: |
-    CREATE DATABASE ao_control;
+  01-init.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      -v ao_app_pass="$AO_APP_PASSWORD" \
+      -v orgctx_app_pass="$ORGCTX_APP_PASSWORD" <<'EOSQL'
+    CREATE ROLE ao_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'ao_app_pass';
+    CREATE ROLE orgctx_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'orgctx_app_pass';
+
+    CREATE DATABASE ao_control OWNER ao_app;
     CREATE DATABASE hatchet;
-    CREATE DATABASE org_context;
+    CREATE DATABASE org_context OWNER orgctx_app;
+
+    REVOKE ALL ON DATABASE ao_control FROM PUBLIC;
+    GRANT ALL PRIVILEGES ON DATABASE ao_control TO ao_app;
+    REVOKE ALL ON DATABASE org_context FROM PUBLIC;
+    GRANT ALL PRIVILEGES ON DATABASE org_context TO orgctx_app;
+
+    \connect ao_control
+    ALTER SCHEMA public OWNER TO ao_app;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    GRANT ALL ON SCHEMA public TO ao_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ao_app IN SCHEMA public
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ao_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ao_app IN SCHEMA public
+      GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO ao_app;
+
     \connect org_context
     CREATE EXTENSION IF NOT EXISTS vector;
+    ALTER SCHEMA public OWNER TO orgctx_app;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    GRANT ALL ON SCHEMA public TO orgctx_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE orgctx_app IN SCHEMA public
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO orgctx_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE orgctx_app IN SCHEMA public
+      GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO orgctx_app;
+    EOSQL
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -39,6 +72,13 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: docker.io/pgvector/pgvector:0.8.0-pg17@sha256:40b404964359299eefdd5f8518facf1886c562848cf4de13b6eaf91cb70c2b87
@@ -51,6 +91,16 @@ spec:
                 secretKeyRef:
                   name: ao-dev-secrets
                   key: postgres-password
+            - name: AO_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: ao-app-password
+            - name: ORGCTX_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: orgctx-app-password
             - name: POSTGRES_DB
               value: postgres
             - name: PGDATA
@@ -88,9 +138,18 @@ spec:
             limits:
               cpu: "1"
               memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
+            - name: pgrun
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
             - name: init-sql
               mountPath: /docker-entrypoint-initdb.d
               readOnly: true
@@ -98,9 +157,16 @@ spec:
         - name: pgdata
           emptyDir:
             sizeLimit: 2Gi
+        - name: pgrun
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
         - name: init-sql
           configMap:
             name: postgres-init
+            defaultMode: 0755
 ---
 apiVersion: v1
 kind: Service

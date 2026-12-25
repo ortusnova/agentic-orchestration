@@ -1,0 +1,108 @@
+# Self-hosted single-box reference stack: unified ao-control (--role=all) +
+# SQLite + unmodified upstream nono (v0.84.0) Credential Proxy.
+# Bind all published ports to 127.0.0.1 behind your TLS / Identity Proxy
+# (see pomerium.yaml).
+services:
+  nono:
+    image: ghcr.io/nolabs-ai/nono:0.84.0@sha256:a9597cbe13e04655a07cc139dd05bb8872c8664f35979d737212caf883f38c98
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        exec /usr/bin/nono proxy -v --listen 0.0.0.0 --port 7690
+        --profile /etc/nono/egress-profile.json
+        --proxy-ca-cert /run/secrets/ca.crt
+        --proxy-ca-key /run/secrets/ca.key
+    environment:
+      NONO_NO_UPDATE_CHECK: "1"
+      HOME: /tmp/nono
+      TMPDIR: /tmp
+      NONO_PROXY_PASS: "${NONO_PROXY_PASS:?set NONO_PROXY_PASS}"
+      CP_EGRESS_ANTHROPIC: "${CP_EGRESS_ANTHROPIC:-}"
+      CP_EGRESS_OPENAI: "${CP_EGRESS_OPENAI:-}"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - ./egress-profile.json:/etc/nono/egress-profile.json:ro
+      - ./secrets/ca.crt:/run/secrets/ca.crt:ro
+      - ./secrets/ca.key:/run/secrets/ca.key:ro
+    networks:
+      - egress-vault
+      - outbound
+    restart: unless-stopped
+
+  ao-control:
+    image: "${AO_CONTROL_IMAGE:-localhost/ortus-nova/ao-control:local}"
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      - nono
+    command:
+      - --role=all
+      - -control-listen=0.0.0.0:8793
+      - -egress-listen=0.0.0.0:7691
+      - -acp-listen=0.0.0.0:7692
+      - -deploy-env=self-hosted
+      - -multi-tenant=${AO_MULTI_TENANT:-true}
+      - -default-tenant-id=${AO_DEFAULT_TENANT_ID:-default}
+      - -sqlite-path=/var/lib/ao-control/ao.db
+      - -bundles-dir=/var/lib/ao-control/bundles
+      - -control-token-file=/run/secrets/control-token
+      - -session-secret-file=/run/secrets/session-secret
+      - -nono=nono:7690
+      - -nono-pass-file=/run/secrets/nono-pass
+      - -llm-ca-cert=/run/secrets/ca.crt
+      - -llm-ca-key=/run/secrets/ca.key
+      - -require-mfa=${AO_REQUIRE_MFA:-true}
+      - -cookie-secure=${AO_COOKIE_SECURE:-true}
+      - -allowed-origins=${AO_ALLOWED_ORIGINS:-https://ao.example.com}
+      - -oidc-issuer=${AO_OIDC_ISSUER:-}
+      - -oidc-client-id=${AO_OIDC_CLIENT_ID:-ao-workbench}
+      - -oidc-device-client-id=${AO_OIDC_DEVICE_CLIENT_ID:-ao-cli}
+      - -oidc-redirect-url=${AO_OIDC_REDIRECT_URL:-https://ao.example.com/api/auth/callback}
+      - -oidc-roles-claim=${AO_OIDC_ROLES_CLAIM:-groups}
+      - -oidc-operator-groups=${AO_OIDC_OPERATOR_GROUPS:-ao-operators}
+      - -oidc-planner-groups=${AO_OIDC_PLANNER_GROUPS:-ao-planners}
+      - -oidc-approver-groups=${AO_OIDC_APPROVER_GROUPS:-ao-approvers}
+      - -event-intake-enable=true
+      - -event-intake-allow-mtls=true
+    environment:
+      HOME: /var/lib/ao-control
+      TMPDIR: /tmp
+      AO_OIDC_CLIENT_SECRET: "${AO_OIDC_CLIENT_SECRET:-}"
+      OTLP_ENDPOINT: "${OTLP_ENDPOINT:-}"
+    ports:
+      - "127.0.0.1:8793:8793"
+      - "127.0.0.1:7691:7691"
+      - "127.0.0.1:7692:7692"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+      - /run/forge-tokens:rw,noexec,nosuid,size=32m
+    volumes:
+      - ./data:/var/lib/ao-control
+      - ./secrets/control-token:/run/secrets/control-token:ro
+      - ./secrets/session-secret:/run/secrets/session-secret:ro
+      - ./secrets/nono-pass:/run/secrets/nono-pass:ro
+      - ./secrets/ca.crt:/run/secrets/ca.crt:ro
+      - ./secrets/ca.key:/run/secrets/ca.key:ro
+    networks:
+      - egress-vault
+      - outbound
+    restart: unless-stopped
+
+networks:
+  egress-vault:
+    driver: bridge
+    internal: true
+  outbound:
+    driver: bridge

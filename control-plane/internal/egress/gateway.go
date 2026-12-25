@@ -79,6 +79,21 @@ func extractGatewayToken(r *http.Request, allowSessionTokens bool) string {
 	return ""
 }
 
+// internalGatewayTenantHeader extracts the tenant ID from canonical
+// "X-Tenant-ID" or legacy "X-Ortus-Tenant-ID", failing closed if both headers
+// are present with conflicting values.
+func internalGatewayTenantHeader(h http.Header) (string, bool) {
+	canonical := strings.TrimSpace(h.Get("X-Tenant-ID"))
+	legacy := strings.TrimSpace(h.Get("X-Ortus-Tenant-ID"))
+	if canonical != "" && legacy != "" && canonical != legacy {
+		return "", false
+	}
+	if canonical != "" {
+		return canonical, true
+	}
+	return legacy, true
+}
+
 // authenticateGateway verifies Pomerium's worker identity header and a live
 // control-plane job/session token admitting the llm, session, or egress flow before
 // serving any /v1/llm/* route, or (strictly when the worker identity header is
@@ -90,14 +105,29 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 		authVals := r.Header.Values("Authorization")
 		if len(authVals) == 1 {
 			if token := bearer(authVals[0]); g.matchesInternalGatewayToken(token) {
+				tenantID, ok := internalGatewayTenantHeader(r.Header)
+				if !ok {
+					g.log.Warn("egress gateway refused",
+						slog.String("path", r.URL.Path),
+						slog.String("reason", "conflicting_tenant_headers"))
+					writeGatewayError(w, &GatewayError{
+						Status:  http.StatusBadRequest,
+						Type:    "invalid_request_error",
+						Message: "conflicting X-Tenant-ID and X-Ortus-Tenant-ID headers",
+					})
+					return gatewayCaller{}, false
+				}
 				grant := Grant{
-					TenantID:     strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+					TenantID:     tenantID,
 					Job:          "control-plane",
 					Attempt:      1,
 					Flow:         GatewayFlow,
 					WorkstreamID: "control-plane",
 				}
 				if !g.normalizeGrantTenant(&grant) {
+					g.log.Warn("egress gateway refused",
+						slog.String("path", r.URL.Path),
+						slog.String("reason", "missing_internal_tenant_id"))
 					writeGatewayError(w, &GatewayError{
 						Status:  http.StatusBadRequest,
 						Type:    "invalid_request_error",

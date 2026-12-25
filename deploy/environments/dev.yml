@@ -1,23 +1,29 @@
-# The dev environment: the platform's control plane for local development
+# The dev environment: generic local development control-plane & worker topology
 # (deploy/README.md). Checked against environment.schema.json.
-version: 1
+version: 2
 hosts:
-  control: {runs: [control, worker]}
+  control: {runs: [all, worker]}
   worker:  {runs: [worker]}
 control:
-  front_port: 8443          # TLS front; the URL is https://<control host's FQDN>:<front_port>
+  role: all
+  front_port: 8443          # TLS/IdP front; the URL is https://<control host>:<front_port>
+  multi_tenant: true
 ports:                      # loopback ports on the hosts of this environment
-  sortie: 7680
-  workbench: 8793
-  nono: 7690
-  nono_live_proof: 7691
-  egress_gate: 7692
+  control: 8793             # ao-control HTTP API, embedded Svelte UI, WS /api/v1/acp
+  egress: 7691              # ao-control --role=egress (attempt-token gate + LLM metering)
+  acp: 7692                 # ao-control --role=acp (provider router + sandbox tunnels)
+  nono: 7690                # unmodified upstream nono Credential Proxy
   previews_from: 8800
-tracker:
-  url: http://localhost:8087
-  workspace: dev
-  project: DEV
-plan:
-  root_key: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+database:
+  kind: postgres
+  url: postgres://ao_app@127.0.0.1:5432/ao_control?sslmode=disable
+orchestrator:
+  kind: hatchet
+  api_url: http://127.0.0.1:8088
+  grpc_url: 127.0.0.1:7070
+idp:
+  issuer: http://dex.localhost:5556/dex
+  client_id: ao-workbench
+  device_client_id: ao-cli
 local_names:
-  workbench: workbench.homelab.dev
+  control: ao.localhost

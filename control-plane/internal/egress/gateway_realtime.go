@@ -245,12 +245,51 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 
 	targetPath := strings.TrimRight(base.Path, "/") + "/realtime"
 	sw := &realtimeStatusWriter{ResponseWriter: w}
+	usage := UsageTokens{Model: chosenTarget.Model}
+	var costUSD *float64
+	if g.meter != nil && g.meter.pricing != nil {
+		costUSD = g.meter.pricing.CostUSDForBilling(billingMode, chosenTarget.Model, usage)
+	}
 	var (
 		respMu         sync.Mutex
 		upstreamStatus int
 		errSnippet     string
 		retryAfter     string
+		meterOnce      sync.Once
+		quotaSnap      *SubscriptionQuotaStatus
 	)
+	recordMeterOnce := func(code int, snippet, retryHdr string) {
+		meterOnce.Do(func() {
+			if g.meter == nil || g.meter.store == nil {
+				return
+			}
+			var errHash string
+			if code >= 400 {
+				errHash = hashErrorSignature(code, snippet)
+			}
+			quotaTrip := billingMode == BillingSubscription && IsUpstreamQuotaTrip(code, snippet)
+			var observedCooldown time.Duration
+			if quotaTrip {
+				observedCooldown = ParseRetryAfter(retryHdr, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
+			}
+			quotaSnap = g.meter.store.recordResponse(responseRecord{
+				Grant:                 grant,
+				Usage:                 usage,
+				CostUSD:               costUSD,
+				BillingMode:           billingMode,
+				Provider:              chosenBackend.Name,
+				Account:               chosenBackend.Account,
+				Model:                 chosenTarget.Model,
+				SubscriptionWindow:    chosenBackend.SubscriptionWindow,
+				EstimatedWindowTokens: chosenBackend.EstimatedWindowTokens,
+				StatusCode:            code,
+				ErrHash:               errHash,
+				QuotaTrip:             quotaTrip,
+				ObservedCooldown:      observedCooldown,
+				Internal:              caller.internal,
+			})
+		})
+	}
 	proxy := &httputil.ReverseProxy{
 		Transport:     g.directTransport(),
 		FlushInterval: -1,
@@ -272,28 +311,34 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			respMu.Lock()
-			upstreamStatus = resp.StatusCode
-			retryAfter = resp.Header.Get("Retry-After")
-			respMu.Unlock()
+			retryHdr := resp.Header.Get("Retry-After")
+			var snippet string
 			if resp.StatusCode >= 400 && resp.Body != nil {
 				snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 				resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(snippetBytes), resp.Body))
-				respMu.Lock()
-				errSnippet = string(snippetBytes)
-				respMu.Unlock()
+				snippet = string(snippetBytes)
 			}
+			respMu.Lock()
+			upstreamStatus = resp.StatusCode
+			retryAfter = retryHdr
+			errSnippet = snippet
+			respMu.Unlock()
+			// Commit metering & runaway-lock state BEFORE ReverseProxy flushes
+			// the HTTP response to the caller so rapid follow-up requests observe
+			// any newly tripped lock deterministically.
+			recordMeterOnce(resp.StatusCode, snippet, retryHdr)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, dialErr error) {
+			snippet := "realtime upstream unavailable"
+			if dialErr != nil {
+				snippet = dialErr.Error()
+			}
 			respMu.Lock()
 			upstreamStatus = http.StatusBadGateway
-			if dialErr != nil {
-				errSnippet = dialErr.Error()
-			} else {
-				errSnippet = "realtime upstream unavailable"
-			}
+			errSnippet = snippet
 			respMu.Unlock()
+			recordMeterOnce(http.StatusBadGateway, snippet, "")
 			writeGatewayError(rw, &GatewayError{
 				Status:  http.StatusBadGateway,
 				Type:    "api_error",
@@ -315,39 +360,8 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 		statusCode = http.StatusSwitchingProtocols
 	}
 	if g.meter != nil {
-		usage := UsageTokens{Model: chosenTarget.Model}
-		var costUSD *float64
-		if g.meter.pricing != nil {
-			costUSD = g.meter.pricing.CostUSDForBilling(billingMode, chosenTarget.Model, usage)
-		}
-		var errHash string
-		if statusCode >= 400 {
-			errHash = hashErrorSignature(statusCode, capturedSnippet)
-		}
-		quotaTrip := billingMode == BillingSubscription && IsUpstreamQuotaTrip(statusCode, capturedSnippet)
-		var observedCooldown time.Duration
-		if quotaTrip {
-			observedCooldown = ParseRetryAfter(capturedRetryAfter, g.meter.store.nowFn().UTC(), gatewayBreakerCooldown)
-		}
-		var quotaSnap *SubscriptionQuotaStatus
-		if g.meter.store != nil {
-			quotaSnap = g.meter.store.recordResponse(responseRecord{
-				Grant:                 grant,
-				Usage:                 usage,
-				CostUSD:               costUSD,
-				BillingMode:           billingMode,
-				Provider:              chosenBackend.Name,
-				Account:               chosenBackend.Account,
-				Model:                 chosenTarget.Model,
-				SubscriptionWindow:    chosenBackend.SubscriptionWindow,
-				EstimatedWindowTokens: chosenBackend.EstimatedWindowTokens,
-				StatusCode:            statusCode,
-				ErrHash:               errHash,
-				QuotaTrip:             quotaTrip,
-				ObservedCooldown:      observedCooldown,
-				Internal:              caller.internal,
-			})
-		}
+		// Fallback for any path where neither ModifyResponse nor ErrorHandler fired.
+		recordMeterOnce(statusCode, capturedSnippet, capturedRetryAfter)
 		ev := otlpEvent{
 			Start:        start,
 			End:          time.Now().UTC(),

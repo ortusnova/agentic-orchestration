@@ -87,6 +87,8 @@ spec:
             - --role=egress
             - -egress-listen=:7691
             - -deploy-env=dev
+            - -multi-tenant=true
+            - -default-tenant-id=tenant-a
             - -control-plane=http://ao-control.ao-dev.svc:8793
             - -control-token-file=/run/secrets/ao/control-token
             - -nono=nono.ao-dev.svc:7690

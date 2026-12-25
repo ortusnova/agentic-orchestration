@@ -1,27 +1,31 @@
 # Deploy Kit
 
-Deployment tooling, schema validation, `smolvm` pack definitions, egress/nono
-policy verification, and the disposable `ENV=vm` rehearsal helper for
+Deployment tooling, schema validation, local `kind` split-role dev stack,
+single-box self-hosted reference kit, `smolvm` pack definitions, live `nono`
+credential-proxy verification, and the disposable `ENV=vm` rehearsal helper for
 `agentic-orchestration`.
 
 Per `ortus-nova-specs/BOUNDARIES.md`, private production manifests, Flux/CNPG/ESO
-CRDs, and `environments/{vm,metal}.yml` live in the private estate repository;
-this directory holds only deployment-agnostic tooling, pack definitions, and the
-disposable `dev` environment template (`environments/dev.yml`).
+CRDs, and private environment files live in the operator's estate repository;
+this directory holds only deployment-agnostic tooling, reference kits, pack
+definitions, and the disposable `dev` environment template
+(`environments/dev.yml`).
 
 ## Contents
 
 | Path | What it is |
 |---|---|
-| `environments/` | `environment.schema.json` and the disposable `dev.yml` template (generic `control` and `worker` host roles, zero personal hostnames). |
+| `kind/` | Self-contained local Kubernetes (`kind`) multi-tenant split-role dev stack (`dev.sh`, Kustomize manifests, `PodSecurity: restricted`, Postgres `NOBYPASSRLS`, sandbox `NetworkPolicy`, offline `fake-llm` & `fake-git` fixtures). See [`kind/README.md`](kind/README.md). |
+| `self-hosted/` | Runnable single-box reference kit for `ao-control --role=all` + SQLite + unmodified `nono` (`v0.84.0`) + Pomerium OIDC/forward-auth & remote-worker mTLS example. See [`self-hosted/README.md`](self-hosted/README.md). |
+| `environments/` | Schema v2 (`environment.schema.json`) and disposable `dev.yml` template modeling `ao-control` roles (`all`, `control`, `egress`, `acp`), Hatchet, OIDC IdP, and Postgres/SQLite with zero personal hostnames. |
 | `envfile/` | Go schema validator (`go run . check ../environments`) checking every `environments/<env>.yml` against `environment.schema.json` and enforcing non-overlapping ports and local names. |
 | `workflow/` | Go tests validating `control-plane/nono/egress-profile.json` and egress allowlist invariants. |
-| `pack/` | Standard agent `smolvm` pack (`smol-builder.toml`, `agent.Dockerfile`, `agent-acp`, `agent-usage`, `opencode.json`, `claude-settings.json`, `git-credential-sortie-github`, `check-tools.sh`). |
-| `homelab-pack/` | Nested-VM `smolvm` pack definition (`smol-builder.toml`, `Dockerfile`). |
-| `live-proof-pack/` & `live-proof-pack.sh` | Live-proof nested-VM pack definition and verification script. |
-| `ci/warm-vm-rehearsal.sh` | Strictly `ENV=vm` PR rehearsal wrapper invoking `homelab`'s `scripts/vmhost/warm-vm-app-rehearsal.sh` (refuses non-`vm` environments and production SOPS keys). |
-| `check-forge-rules.py` | Read-only GitHub API checker reporting branch rulesets bounding forge-ceiling repositories (`make check-forge-rules`). |
-| `staged-pack.sh`, `store-sync.sh`, `names.sh`, `nono-version.sh`, `smolvm-version.sh`, `refresh-token.sh`, `anthropic-token.py` | Pack staging, spec-store fast-forward sync, environment naming, pinned `nono` / `smolvm` version checks, and token helpers. |
+| `nono-version.sh` & `test-egress-live.sh` | Pinned `nono` `v0.84.0` SHA-256 checksums + OCI digest and live credential-proxy proof harness against real `nono` + `ao-control --role=egress`. |
+| `pack/` | Multi-arch (`amd64` + `arm64`, SHA-256 verified) standard agent `smolvm` pack (`smol-builder.toml`, `agent.Dockerfile`, `agent-acp`, `agent-usage`, `opencode.json`, `claude-settings.json`, `git-credential-sortie-github`, `check-tools.sh`). |
+| `homelab-pack/` | Nested-VM CI `smolvm` pack template (`smol-builder.toml`, `Dockerfile`). |
+| `live-proof-pack/` & `live-proof-pack.sh` | Multi-arch (`amd64` + `arm64`) live-proof nested-VM pack definition and verification script. |
+| `ci/warm-vm-rehearsal.sh` | Strictly `ENV=vm` PR rehearsal wrapper invoking an operator-provided rehearsal helper via `--infra-dir` / `--helper`, `--estate-dir`, and `--app` (refuses non-`vm` environments and production SOPS keys). |
+| `staged-pack.sh`, `smolvm-version.sh` | Pack staging helper and pinned `smolvm` minimum version check. |
 | `test-*.sh` & `usage-test/` | Automated shell and ESM harness tests run by `make -C deploy test`. |
 
 ## Commands
@@ -29,25 +33,25 @@ disposable `dev` environment template (`environments/dev.yml`).
 From the repository root or inside `deploy/`:
 
 ```sh
-make -C deploy test                # validate environments/, run envfile + workflow Go tests, and run all test-*.sh scripts
+make -C deploy test                # validate environments/, run envfile + workflow + kind fixture Go tests, and run offline test-*.sh scripts
+make -C deploy test-egress-live    # run real nono v0.84.0 + ao-control --role=egress live credential-injection & quota proof
 make -C deploy check-environments  # validate environments/*.yml against environment.schema.json
-make -C deploy lint                # golangci-lint on envfile/ and workflow/, plus shellcheck on *.sh and ci/*.sh
-make -C deploy check-forge-rules   # report GitHub branch rulesets for forge_ceiling repositories (read-only API)
+make -C deploy lint                # golangci-lint on envfile/, workflow/, kind/fixtures/* + shellcheck on *.sh, ci/*.sh, kind/*.sh, pack/*.sh, live-proof-pack/*.sh
 make -C deploy check-latest        # check envfile Go dependencies and pinned nono-version.sh against latest releases (network)
 ```
 
 ## Disposable `ENV=vm` Rehearsal
 
 Before promoting control-plane or worker changes to production, rehearse the PR
-revision in a disposable `ENV=vm` CoW Talos/Flux cluster:
+revision in a disposable `ENV=vm` CoW cluster:
 
 ```sh
-deploy/ci/warm-vm-rehearsal.sh --env vm [--homelab-dir PATH] [--estate-dir PATH] [--app agent-factory] [--dry-run]
+deploy/ci/warm-vm-rehearsal.sh --env vm --infra-dir /path/to/infra --estate-dir /path/to/estate --app <app-name> [--dry-run]
 ```
 
-The script fails closed if `--env` is anything other than `vm`, or if metal SOPS
-environment variables (`SOPS_AGE_KEY_FILE` pointing to `metal-sops`,
-`HOMELAB_YUBIKEY_STAND_IN`) are set.
+The script fails closed if `--env` is anything other than `vm`, if required
+paths (`--infra-dir` / `--helper`, `--estate-dir`, `--app`) are unset, or if
+production/metal SOPS environment variables are set.
 
 ## Building Agent Packs
 
@@ -62,5 +66,5 @@ smol-builder build --repo deploy/pack --output out/agent.smolmachine
 The agent pack ships no credentials: `gitconfig-github` and
 `git-credential-sortie-github` (legacy helper name preserved for pack
 compatibility) supply non-secret placeholders that
-`ao-control --role=egress` and unmodified upstream `nono` replace outside the
-sandbox with scoped per-attempt tokens.
+`ao-control --role=egress` and unmodified upstream `nono` (`v0.84.0`) replace
+outside the sandbox with scoped per-attempt tokens.

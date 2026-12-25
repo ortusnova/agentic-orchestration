@@ -1,19 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ortusnova/agentic-orchestration/deploy/environments/environment.schema.json",
-  "title": "An environment of the agent platform",
-  "description": "deploy/environments/<env>.yml: which host runs what, and the environment's own values (spec store deploy-environments, design D2). A key this schema does not define is refused, never ignored.",
+  "title": "An environment of the agentic-orchestration platform",
+  "description": "deploy/environments/<env>.yml: host topology, ao-control roles (all|control|egress|acp), Hatchet orchestrator, OIDC IdP, and Postgres/SQLite store. Unknown keys are refused fail-closed.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "hosts", "control", "ports", "tracker", "plan"],
+  "required": ["version", "hosts", "control", "ports", "database", "orchestrator", "idp"],
   "properties": {
-    "version": { "const": 1 },
-    "stage0_names": {
-      "description": "A host installed under the stage-0 names deploys as this environment, under those names, until it is migrated (design D6). At most one environment sets it; drop-stage0-names removes the key.",
-      "type": "boolean"
-    },
+    "version": { "const": 2 },
     "hosts": {
-      "description": "Each machine id, the host's lower-case short host name (hostname -s), and what it runs. Exactly one host runs control.",
+      "description": "Each machine id (DNS label) and the roles it runs. Either exactly one host runs 'all' (unified ao-control) or exactly one host runs 'control' (split-role ao-control).",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "$ref": "#/$defs/dns_label" },
@@ -23,7 +19,7 @@
         "required": ["runs"],
         "properties": {
           "ssh": {
-            "description": "The SSH destination the control host reaches this host by (design D3); the machine id when unset. The only place it is declared.",
+            "description": "Optional SSH destination for this host; defaults to the machine id.",
             "type": "string",
             "pattern": "^[A-Za-z0-9._@-]+$"
           },
@@ -31,7 +27,7 @@
             "type": "array",
             "minItems": 1,
             "uniqueItems": true,
-            "items": { "enum": ["control", "worker"] }
+            "items": { "enum": ["all", "control", "egress", "acp", "worker"] }
           }
         }
       }
@@ -39,57 +35,85 @@
     "control": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["front_port"],
+      "required": ["role", "front_port"],
       "properties": {
+        "role": {
+          "description": "Deployment mode for ao-control (--role=all|control|egress|acp).",
+          "enum": ["all", "control", "egress", "acp"]
+        },
         "front_port": {
-          "description": "Pomerium's port; the control plane's URL is https://<control host's FQDN>:<front_port>.",
+          "description": "Identity proxy / TLS front port; the control plane URL is https://<control host>:<front_port>.",
           "$ref": "#/$defs/port"
+        },
+        "multi_tenant": {
+          "description": "Enable strict fail-closed multi-tenant isolation (-multi-tenant=true).",
+          "type": "boolean"
         }
       }
     },
     "ports": {
-      "description": "Loopback ports on the hosts of this environment. No two environments share one.",
+      "description": "Loopback/service ports on the hosts of this environment. No two environments share a port.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["sortie", "workbench", "nono", "nono_live_proof", "egress_gate", "previews_from"],
+      "required": ["control", "egress", "acp", "nono", "previews_from"],
       "properties": {
-        "sortie": { "$ref": "#/$defs/port" },
-        "workbench": { "$ref": "#/$defs/port" },
-        "nono": { "$ref": "#/$defs/port" },
-        "nono_live_proof": { "$ref": "#/$defs/port" },
-        "egress_gate": { "$ref": "#/$defs/port" },
-        "previews_from": { "description": "The first preview port.", "$ref": "#/$defs/port" }
+        "control": { "description": "ao-control HTTP API & embedded SPA port.", "$ref": "#/$defs/port" },
+        "egress": { "description": "ao-control --role=egress port.", "$ref": "#/$defs/port" },
+        "acp": { "description": "ao-control --role=acp port.", "$ref": "#/$defs/port" },
+        "nono": { "description": "Unmodified upstream nono Credential Proxy port.", "$ref": "#/$defs/port" },
+        "previews_from": { "description": "First preview port.", "$ref": "#/$defs/port" }
       }
     },
-    "tracker": {
+    "database": {
+      "description": "Control-plane persistence backend (PostgreSQL with NOBYPASSRLS FORCE RLS, or local SQLite for single-box self-hosting).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["url", "workspace", "project"],
+      "required": ["kind"],
       "properties": {
-        "url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
-        "workspace": { "type": "string", "minLength": 1 },
-        "project": { "type": "string", "pattern": "^[A-Z][A-Z0-9]*$" }
-      }
-    },
-    "plan": {
-      "description": "The spec store's plan configuration (legacy field preserved for environment file compatibility).",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["root_key"],
-      "properties": {
-        "root_key": {
-          "description": "Pinned SHA-256 key fingerprint (ssh-keygen -lf) retained for legacy environment file compatibility.",
+        "kind": { "enum": ["postgres", "sqlite"] },
+        "url": {
+          "description": "PostgreSQL connection URL (required when kind=postgres).",
           "type": "string",
-          "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"
+          "pattern": "^postgres(ql)?://[^\\s]+$"
+        },
+        "sqlite_path": {
+          "description": "SQLite database file path (required when kind=sqlite).",
+          "type": "string",
+          "minLength": 1
         }
       }
     },
+    "orchestrator": {
+      "description": "Single durable workflow orchestrator (Hatchet).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "api_url"],
+      "properties": {
+        "kind": { "const": "hatchet" },
+        "api_url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
+        "grpc_url": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]+$" }
+      }
+    },
+    "idp": {
+      "description": "External OIDC Identity & Credential Provider.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "client_id"],
+      "properties": {
+        "issuer": { "type": "string", "pattern": "^https?://[^\\s]+$" },
+        "client_id": { "type": "string", "minLength": 1 },
+        "device_client_id": { "type": "string", "minLength": 1 }
+      }
+    },
     "local_names": {
-      "description": "Local names in homelab's local-names directory; empty for none. No two environments share one.",
+      "description": "Optional local DNS names for this environment. No two environments share a name.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "workbench": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" }
+        "control": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+        }
       }
     }
   },

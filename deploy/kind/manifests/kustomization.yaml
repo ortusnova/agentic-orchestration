@@ -17,5 +17,6 @@ resources:
   - agent-sandbox/rbac.yaml
   - agent-sandbox/controller.yaml
   - agent-sandbox/sandbox-template.yaml
+  - agent-sandbox/network-policy.yaml
   - agent-sandbox/warmpool.yaml
   - worker-daemon.yaml

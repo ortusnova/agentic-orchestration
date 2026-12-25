@@ -367,3 +367,55 @@ func TestPrincipalContext_TenantValidationAndQueryParamIgnored(t *testing.T) {
 		t.Fatalf("unexpected Validate() error for valid tenant_id: %v", err)
 	}
 }
+
+func TestPiHTTPBuildEgressRequestSetsCanonicalTenantHeader(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		seenCanonical  string
+		seenLegacy     string
+		seenAuthHeader string
+	)
+	egressSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenCanonical = r.Header.Get("X-Tenant-ID")
+		seenLegacy = r.Header.Get(HeaderTenantID)
+		seenAuthHeader = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer egressSrv.Close()
+
+	sess := &piHTTPSession{
+		egressURL: egressSrv.URL,
+		opts: DriverStartOptions{
+			EgressToken: "internal-egress-tok",
+			Principal: PrincipalContext{
+				TenantID: "tenant-a",
+			},
+		},
+	}
+	req, err := sess.buildEgressRequest(t.Context(), "/v1/llm/chat/completions", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("buildEgressRequest: %v", err)
+	}
+	if got := req.Header.Get("X-Tenant-ID"); got != "tenant-a" {
+		t.Fatalf("buildEgressRequest X-Tenant-ID = %q, want tenant-a", got)
+	}
+	if got := req.Header.Get(HeaderTenantID); got != "tenant-a" {
+		t.Fatalf("buildEgressRequest %s = %q, want tenant-a", HeaderTenantID, got)
+	}
+
+	resp, err := egressSrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("send egress request: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if seenCanonical != "tenant-a" || seenLegacy != "tenant-a" || seenAuthHeader != "Bearer internal-egress-tok" {
+		t.Fatalf("egress received canonical=%q legacy=%q auth=%q, want tenant-a / tenant-a / Bearer internal-egress-tok",
+			seenCanonical, seenLegacy, seenAuthHeader)
+	}
+}

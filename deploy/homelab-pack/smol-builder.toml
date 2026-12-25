@@ -1,7 +1,6 @@
-# The homelab nested-VM worker pack: homelab's sandbox image plus the
-# agent harness. staged-pack.sh stages this file and Dockerfile with
-# homelab's image scripts (homelab/) and the harness (harness/), then builds
-# the pack with smol-builder --repo <staged dir>. homelab installs its own Go
-# and uv (scripts/vmhost/install-tools.sh); Node is for Claude Code.
+# Generic nested-VM CI worker pack template (directory name retained for
+# backwards compatibility with existing pack staging callers). staged-pack.sh
+# stages this file and Dockerfile with the target repo's sandbox scripts and
+# the agent harness (harness/), then builds via smol-builder --repo <staged dir>.
 layers = ["node"]
 project_layer = "Dockerfile"

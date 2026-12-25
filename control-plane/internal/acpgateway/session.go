@@ -248,7 +248,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	if !matchesTokenDigest(r, g.controlDigest) {
+	if !g.matchesWorkerOrControl(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -925,6 +925,14 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 				fallbackCount = 1
 				errored = true
 				return
+			}
+			if s.gw != nil && s.gw.log != nil {
+				s.gw.log.Warn("acp-gateway session: request failed",
+					slog.String("method", msg.Method),
+					slog.String("tenant_id", s.tenantID),
+					slog.String("job_id", s.key.JobID),
+					slog.String("error", acpclient.RedactSecrets(handleErr.Error())),
+				)
 			}
 			if s.poolLease != nil && errors.Is(handleErr, acpclient.ErrProcess) {
 				s.poolFatal = true

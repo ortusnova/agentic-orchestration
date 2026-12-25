@@ -16,11 +16,24 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: openbao
+        app.kubernetes.io/part-of: agentic-orchestration
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: openbao
-          image: ghcr.io/openbao/openbao:2.2.0
+          image: ghcr.io/openbao/openbao:2.2.0@sha256:19612d67a4a95d05a7b77c6ebc6c2ac5dac67a8712d8df2e4c31ad28bee7edaa
           imagePullPolicy: IfNotPresent
+          command:
+            - bao
           args:
             - server
             - -dev
@@ -32,6 +45,8 @@ spec:
                   name: ao-dev-secrets
                   key: openbao-token
             - name: HOME
+              value: /tmp
+            - name: TMPDIR
               value: /tmp
           ports:
             - name: http
@@ -58,6 +73,19 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service

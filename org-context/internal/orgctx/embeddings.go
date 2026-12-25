@@ -131,25 +131,27 @@ func ResolveEmbeddingsURL(rawBase string) (string, error) {
 
 // EmbeddingConfig configures EgressEmbeddingClient.
 type EmbeddingConfig struct {
-	EgressURL  string
-	ModelAlias string
-	Dimensions int // 0 means omit dimensions field
-	BatchSize  int
-	Timeout    time.Duration
-	Token      string
-	HTTPClient *http.Client
-	Tracer     *Tracer
+	EgressURL       string
+	ModelAlias      string
+	Dimensions      int // 0 means omit dimensions field
+	BatchSize       int
+	Timeout         time.Duration
+	Token           string
+	DefaultTenantID string
+	HTTPClient      *http.Client
+	Tracer          *Tracer
 }
 
 // EgressEmbeddingClient calls ao-control's OpenAI-compatible embeddings route.
 type EgressEmbeddingClient struct {
-	endpoint   string
-	model      string
-	dimensions int
-	batchSize  int
-	token      string
-	httpClient *http.Client
-	tracer     *Tracer
+	endpoint        string
+	model           string
+	dimensions      int
+	batchSize       int
+	token           string
+	defaultTenantID string
+	httpClient      *http.Client
+	tracer          *Tracer
 }
 
 // NewEgressEmbeddingClient validates cfg and creates an EgressEmbeddingClient.
@@ -186,14 +188,19 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}
 	}
+	defTenant := strings.TrimSpace(cfg.DefaultTenantID)
+	if defTenant == "" {
+		defTenant = strings.TrimSpace(os.Getenv("ORG_CONTEXT_DEFAULT_TENANT_ID"))
+	}
 	return &EgressEmbeddingClient{
-		endpoint:   endpoint,
-		model:      model,
-		dimensions: cfg.Dimensions,
-		batchSize:  batch,
-		token:      tok,
-		httpClient: hc,
-		tracer:     cfg.Tracer,
+		endpoint:        endpoint,
+		model:           model,
+		dimensions:      cfg.Dimensions,
+		batchSize:       batch,
+		token:           tok,
+		defaultTenantID: defTenant,
+		httpClient:      hc,
+		tracer:          cfg.Tracer,
 	}, nil
 }
 
@@ -263,6 +270,13 @@ func (c *EgressEmbeddingClient) embedBatch(ctx context.Context, batch []string) 
 	req.Header.Set("Accept", "application/json")
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	tenantID := strings.TrimSpace(CorrelationFromContext(ctx).TenantID)
+	if tenantID == "" {
+		tenantID = c.defaultTenantID
+	}
+	if tenantID != "" {
+		req.Header.Set(DefaultTenantHeader, tenantID)
 	}
 	InjectTraceContext(spanCtx, req.Header)
 

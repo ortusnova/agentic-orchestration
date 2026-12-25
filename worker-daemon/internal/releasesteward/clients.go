@@ -61,12 +61,25 @@ type FleetSCMClient interface {
 // server. Credentials are never stored in memory or config; TokenFile is read
 // per request.
 type MCPClient struct {
-	Endpoint  string
-	TokenFile string
-	HTTP      *http.Client
-	Timeout   time.Duration
+	Endpoint       string
+	TokenFile      string
+	IdentityHeader string
+	WorkerID       string
+	HTTP           *http.Client
+	Timeout        time.Duration
 
 	nextID atomic.Int64
+}
+
+func newMCPClient(ep MCPEndpoint, httpClient *http.Client) *MCPClient {
+	return &MCPClient{
+		Endpoint:       ep.URL,
+		TokenFile:      ep.TokenFile,
+		IdentityHeader: ep.IdentityHeader,
+		WorkerID:       ep.WorkerID,
+		HTTP:           httpClient,
+		Timeout:        ep.Timeout,
+	}
 }
 
 type jsonRPCRequest struct {
@@ -137,6 +150,13 @@ func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any
 			return fmt.Errorf("release-steward: read mcp token for %s: %w", tool, terr)
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if wid := strings.TrimSpace(c.WorkerID); wid != "" {
+		idHdr := strings.TrimSpace(c.IdentityHeader)
+		if idHdr == "" {
+			idHdr = "X-Sortie-Worker-Identity"
+		}
+		req.Header.Set(idHdr, wid)
 	}
 
 	httpClient := c.HTTP
@@ -254,12 +274,7 @@ type MCPFactoryStateClient struct {
 // NewMCPFactoryStateClient constructs a FactoryStateClient from MCPEndpoint.
 func NewMCPFactoryStateClient(ep MCPEndpoint, httpClient *http.Client) *MCPFactoryStateClient {
 	return &MCPFactoryStateClient{
-		Client: &MCPClient{
-			Endpoint:  ep.URL,
-			TokenFile: ep.TokenFile,
-			HTTP:      httpClient,
-			Timeout:   ep.Timeout,
-		},
+		Client: newMCPClient(ep, httpClient),
 	}
 }
 
@@ -364,12 +379,7 @@ type MCPOpenObserveClient struct {
 // NewMCPOpenObserveClient constructs an OpenObserveClient from MCPEndpoint.
 func NewMCPOpenObserveClient(ep MCPEndpoint, httpClient *http.Client) *MCPOpenObserveClient {
 	return &MCPOpenObserveClient{
-		Client: &MCPClient{
-			Endpoint:  ep.URL,
-			TokenFile: ep.TokenFile,
-			HTTP:      httpClient,
-			Timeout:   ep.Timeout,
-		},
+		Client: newMCPClient(ep, httpClient),
 	}
 }
 
@@ -433,12 +443,7 @@ type MCPFleetSCMClient struct {
 // NewMCPFleetSCMClient constructs a FleetSCMClient from MCPEndpoint.
 func NewMCPFleetSCMClient(ep MCPEndpoint, httpClient *http.Client) *MCPFleetSCMClient {
 	return &MCPFleetSCMClient{
-		Client: &MCPClient{
-			Endpoint:  ep.URL,
-			TokenFile: ep.TokenFile,
-			HTTP:      httpClient,
-			Timeout:   ep.Timeout,
-		},
+		Client: newMCPClient(ep, httpClient),
 	}
 }
 

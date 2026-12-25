@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -64,6 +65,7 @@ type ACPGatewayExecutor struct {
 	HTTPClient     *http.Client
 	IdentityHeader string
 	WorkerID       string
+	TenantID       string
 	Policy         string
 	Role           string
 	Harness        string
@@ -127,8 +129,12 @@ func (e *ACPGatewayExecutor) RunSession(ctx context.Context, ws deliverable.Work
 	attempt := max(1, ws.Attempt)
 	jobID := firstNonEmpty(ws.WorkstreamID, ws.RunID, spec.StoryID)
 	dispatchID := fmt.Sprintf("hatchet-%s-%d", jobID, attempt)
+	tenantID := firstNonEmpty(strings.TrimSpace(ws.TenantID), cp.TenantIDFromContext(ctx), strings.TrimSpace(e.TenantID))
+	if tenantID != "" {
+		ctx = cp.WithTenantID(ctx, tenantID)
+	}
 
-	exp, err := e.startSandboxExposure(ctx, m, token, dispatchID, jobID, attempt)
+	exp, err := e.startSandboxExposure(ctx, m, token, tenantID, dispatchID, jobID, attempt)
 	if err != nil {
 		return ExecutionOutput{}, err
 	}
@@ -141,7 +147,7 @@ func (e *ACPGatewayExecutor) RunSession(ctx context.Context, ws deliverable.Work
 	turnCtx, cancelTurn := context.WithTimeout(ctx, turnTimeout)
 	defer cancelTurn()
 
-	sessID, transcript, fbCause, err := e.runGatewaySession(turnCtx, token, dispatchID, jobID, attempt, ws, spec)
+	sessID, transcript, fbCause, err := e.runGatewaySession(turnCtx, token, tenantID, dispatchID, jobID, attempt, ws, spec)
 	// Purge single-use sandbox_token and tear down sandboxmcp exposure immediately
 	// after the ACP gateway turn ends or before running in-workspace fallback.
 	exp.close()
@@ -315,7 +321,7 @@ func (e *ACPGatewayExecutor) effectiveSandboxMode() string {
 	}
 }
 
-func (e *ACPGatewayExecutor) startSandboxExposure(ctx context.Context, m machine.Machine, authToken, dispatchID, jobID string, attempt int) (*gatewayExposure, error) {
+func (e *ACPGatewayExecutor) startSandboxExposure(ctx context.Context, m machine.Machine, authToken, tenantID, dispatchID, jobID string, attempt int) (*gatewayExposure, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, fmt.Errorf("engineering: sandbox token: %w", err)
@@ -335,16 +341,16 @@ func (e *ACPGatewayExecutor) startSandboxExposure(ctx context.Context, m machine
 
 	switch e.effectiveSandboxMode() {
 	case protocol.SandboxTunnelModeTunnel:
-		return e.startTunnelExposure(ctx, srv, tokBytes, authToken, dispatchID, jobID, attempt)
+		return e.startTunnelExposure(ctx, srv, tokBytes, authToken, tenantID, dispatchID, jobID, attempt)
 	case protocol.SandboxTunnelModeHTTP:
-		return e.startHTTPExposure(ctx, srv, tokBytes, authToken, dispatchID, jobID, attempt)
+		return e.startHTTPExposure(ctx, srv, tokBytes, authToken, tenantID, dispatchID, jobID, attempt)
 	default:
 		_ = srv.Close()
 		return nil, fmt.Errorf("engineering: unknown sandbox mode %q", e.SandboxMode)
 	}
 }
 
-func (e *ACPGatewayExecutor) startTunnelExposure(ctx context.Context, srv *sandboxmcp.Server, tokBytes []byte, authToken, dispatchID, jobID string, attempt int) (*gatewayExposure, error) {
+func (e *ACPGatewayExecutor) startTunnelExposure(ctx context.Context, srv *sandboxmcp.Server, tokBytes []byte, authToken, tenantID, dispatchID, jobID string, attempt int) (*gatewayExposure, error) {
 	base, err := url.Parse(e.sandboxBaseURL())
 	if err != nil {
 		_ = srv.Close()
@@ -359,6 +365,9 @@ func (e *ACPGatewayExecutor) startTunnelExposure(ctx context.Context, srv *sandb
 	h.Set(protocol.OrtusJobIDHeader, jobID)
 	h.Set(protocol.OrtusAttemptHeader, strconv.Itoa(attempt))
 	h.Set(protocol.OrtusSandboxTokenHeader, string(tokBytes))
+	if tenantID != "" {
+		h.Set(cp.HeaderTenantID, tenantID)
+	}
 	if e.WorkerID != "" {
 		idHdr := cmp.Or(strings.TrimSpace(e.IdentityHeader), protocol.DefaultIdentityHeader)
 		h.Set(idHdr, e.WorkerID)
@@ -406,7 +415,7 @@ func (e *ACPGatewayExecutor) startTunnelExposure(ctx context.Context, srv *sandb
 	return exp, nil
 }
 
-func (e *ACPGatewayExecutor) startHTTPExposure(ctx context.Context, srv *sandboxmcp.Server, tokBytes []byte, authToken, dispatchID, jobID string, attempt int) (*gatewayExposure, error) {
+func (e *ACPGatewayExecutor) startHTTPExposure(ctx context.Context, srv *sandboxmcp.Server, tokBytes []byte, authToken, tenantID, dispatchID, jobID string, attempt int) (*gatewayExposure, error) {
 	listenAddr, advHost := resolveClusterListen(e.ListenAddr, e.AdvertiseHost)
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", listenAddr)
@@ -448,6 +457,9 @@ func (e *ACPGatewayExecutor) startHTTPExposure(ctx context.Context, srv *sandbox
 		q.Set("dispatch_id", dispatchID)
 		q.Set("job_id", jobID)
 		q.Set("attempt", strconv.Itoa(attempt))
+		if tenantID != "" {
+			q.Set("tenant_id", tenantID)
+		}
 		u.RawQuery = q.Encode()
 		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -456,18 +468,25 @@ func (e *ACPGatewayExecutor) startHTTPExposure(ctx context.Context, srv *sandbox
 			return
 		}
 		req.Header.Set("Authorization", "Bearer "+authToken)
+		if tenantID != "" {
+			req.Header.Set(cp.HeaderTenantID, tenantID)
+		}
 		if resp, derr := e.httpClient().Do(req); derr == nil { // #nosec G704 -- operator-configured gateway URL
 			_ = resp.Body.Close()
 		}
 	}
 
-	payload, err := json.Marshal(map[string]any{
+	regBody := map[string]any{
 		"dispatch_id":   dispatchID,
 		"job_id":        jobID,
 		"attempt":       attempt,
 		"endpoint_url":  endpointURL,
 		"sandbox_token": string(tokBytes),
-	})
+	}
+	if tenantID != "" {
+		regBody["tenant_id"] = tenantID
+	}
+	payload, err := json.Marshal(regBody)
 	if err != nil {
 		exp.close()
 		return nil, err
@@ -486,6 +505,9 @@ func (e *ACPGatewayExecutor) startHTTPExposure(ctx context.Context, srv *sandbox
 	req.Header.Set(protocol.OrtusDispatchIDHeader, dispatchID)
 	req.Header.Set(protocol.OrtusJobIDHeader, jobID)
 	req.Header.Set(protocol.OrtusAttemptHeader, strconv.Itoa(attempt))
+	if tenantID != "" {
+		req.Header.Set(cp.HeaderTenantID, tenantID)
+	}
 
 	exp.deregisterFn = deregister
 	resp, err := e.httpClient().Do(req) // #nosec G704 -- operator-configured gateway URL
@@ -556,7 +578,7 @@ func (e *ACPGatewayExecutor) dialTimeout() time.Duration {
 	return defaultACPDialTimeout
 }
 
-func (e *ACPGatewayExecutor) runGatewaySession(ctx context.Context, authToken, dispatchID, jobID string, attempt int, ws deliverable.WorkstreamContext, spec StorySpec) (sessionID, transcript, fallbackCause string, err error) {
+func (e *ACPGatewayExecutor) runGatewaySession(ctx context.Context, authToken, tenantID, dispatchID, jobID string, attempt int, ws deliverable.WorkstreamContext, spec StorySpec) (sessionID, transcript, fallbackCause string, err error) {
 	u, err := url.Parse(strings.TrimRight(e.GatewayURL, "/") + acpSessionPath)
 	if err != nil {
 		return "", "", "", fmt.Errorf("engineering: acp session URL: %w", err)
@@ -574,6 +596,9 @@ func (e *ACPGatewayExecutor) runGatewaySession(ctx context.Context, authToken, d
 	h.Set(protocol.OrtusJobIDHeader, jobID)
 	h.Set(protocol.OrtusAttemptHeader, strconv.Itoa(attempt))
 	h.Set(headerWorkstreamID, firstNonEmpty(ws.WorkstreamID, ws.RunID, spec.StoryID))
+	if tenantID != "" {
+		h.Set(cp.HeaderTenantID, tenantID)
+	}
 	if pol := firstNonEmpty(ws.Labels["acp_policy"], ws.Labels["policy"], e.Policy); pol != "" {
 		h.Set(headerPolicy, pol)
 	}

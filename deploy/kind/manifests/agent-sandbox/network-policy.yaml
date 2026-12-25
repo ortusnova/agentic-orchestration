@@ -1,0 +1,65 @@
+# Fail-closed Kubernetes NetworkPolicy isolating ephemeral agent sandboxes in
+# namespace `agent-sandboxes`.
+#
+# Enforced at the packet layer on NetworkPolicy-capable CNIs (Calico, Cilium,
+# etc.) and applied as the declarative isolation contract on stock kind
+# (`kindnet`, which does not enforce NetworkPolicy rules at L3/L4).
+#
+# Sandboxes may ONLY egress to:
+#   1. kube-dns (UDP/TCP :53) for service resolution
+#   2. ao-egress in namespace ao-dev (TCP :7691) for attempt-token-gated egress & LLM metering
+#   3. ao-acp in namespace ao-dev (TCP :7692) for sandbox ACP registration & reverse tunnels
+#
+# All direct connections to nono (:7690), postgres (:5432), openbao (:8200),
+# hatchet-engine (:7070), hatchet-api (:8080), fake-llm (:8090/:8443),
+# fake-git (:8091/:8444), ao-control (:8793), and arbitrary internet hosts
+# are denied by default.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-strict-egress
+  namespace: agent-sandboxes
+  labels:
+    app.kubernetes.io/component: sandbox-network-policy
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: sandbox
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ao-dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ao-egress
+      ports:
+        - protocol: TCP
+          port: 7691
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ao-dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ao-acp
+      ports:
+        - protocol: TCP
+          port: 7692

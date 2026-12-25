@@ -453,3 +453,81 @@ flows:
         - workstream-flows
         - catalog-api
         - metering-api
+
+  - id: flow.multitenant.cross_tenant_isolation
+    title: Cross-tenant isolation across Dex OIDC, Postgres NOBYPASSRLS RLS, bundles, egress, romcp, and org-context
+    description: >-
+      Authenticates as distinct Tenant A and Tenant B principals via real OIDC PKCE,
+      creates Tenant A stories, flows, quotas, and bundles, and asserts strict
+      403/404/empty isolation for Tenant B across ao-control, bundles, egress usage,
+      romcp, and org-context.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.multitenant.cross_tenant_isolation
+    requires:
+      - oidc
+    covers:
+      roles:
+        - control
+        - egress
+      surfaces:
+        - multi-tenant-rls
+        - bundles
+        - romcp
+        - org-context-mcp
+
+  - id: flow.sandbox.network_egress_isolation
+    title: Sandbox network egress routing through ao-egress and nono with fail-closed rejection
+    description: >-
+      Verifies fail-closed authentication and allowlist enforcement on sandbox egress
+      through ao-egress and unmodified nono, confirming unauthorized targets and
+      unauthenticated requests fail closed while authorized attempt tokens route
+      cleanly without leaking raw secrets.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.sandbox.network_egress_isolation
+    requires:
+      - k8s-sandbox
+    covers:
+      roles:
+        - egress
+      surfaces:
+        - egress-nono
+        - sandbox-network-policy
+
+  - id: flow.observability.correlated_otlp_relay
+    title: Authenticated OTLP trace relay with fail-closed auth and server-side tenant.id enforcement
+    description: >-
+      Verifies unauthenticated and invalid-token POST /api/v1/telemetry/otlp/v1/traces
+      requests fail closed with HTTP 401, posts a correlated W3C traceparent OTLP
+      batch with a worker attempt token and spoofed tenant.id, and confirms HTTP 202
+      with server-side authoritative tenant_id enforcement.
+    priority: P1
+    tier: behavioral_e2e
+    probe: probe.observability.correlated_otlp_relay
+    requires: []
+    covers:
+      roles:
+        - control
+      surfaces:
+        - otlp-relay
+        - correlated-telemetry
+
+  - id: flow.governance.audit_immutability_and_approver_rbac
+    title: Approver RBAC on budget overrides and append-only story approval audit immutability
+    description: >-
+      Verifies operator callers are denied HTTP 403 on egress budget overrides and
+      story approvals while approvers succeed, and confirms append-only approval_audit
+      records remain immutable and intact across subsequent story lifecycle mutations.
+    priority: P0
+    tier: behavioral_e2e
+    probe: probe.governance.audit_immutability_and_approver_rbac
+    requires: []
+    covers:
+      roles:
+        - control
+        - egress
+      surfaces:
+        - rbac
+        - budget-override
+        - audit-immutability

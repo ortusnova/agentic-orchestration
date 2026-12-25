@@ -359,6 +359,14 @@ EOF
 
 ensure_ao_secrets() {
   if kube -n ao-dev get secret ao-dev-secrets >/dev/null 2>&1; then
+    local existing_db_url existing_org_db_url
+    existing_db_url="$(read_secret_key ao-dev ao-dev-secrets database-url 2>/dev/null || true)"
+    existing_org_db_url="$(read_secret_key ao-dev ao-dev-secrets org-context-database-url 2>/dev/null || true)"
+    if [[ "$existing_db_url" == postgres://ao:* || "$existing_db_url" == postgresql://ao:* \
+      || "$existing_org_db_url" == postgres://ao:* || "$existing_org_db_url" == postgresql://ao:* ]]; then
+      die "existing ao-dev-secrets still uses superuser 'ao' DB URLs; run 'make dev-down && make dev-up' to recreate with least-privilege NOBYPASSRLS roles (ao_app / orgctx_app)"
+    fi
+
     local patch_args=()
     if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.openbao-token}' 2>/dev/null | grep -q .; then
       local ob_b64
@@ -369,6 +377,26 @@ ensure_ao_secrets() {
       local gh_b64
       gh_b64="$(openssl genrsa 2048 2>/dev/null | base64 -w0)"
       patch_args+=("\"github-app-key\":\"${gh_b64}\"")
+    fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.ao-app-password}' 2>/dev/null | grep -q .; then
+      local ao_pw_b64
+      ao_pw_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"ao-app-password\":\"${ao_pw_b64}\"")
+    fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.orgctx-app-password}' 2>/dev/null | grep -q .; then
+      local org_pw_b64
+      org_pw_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"orgctx-app-password\":\"${org_pw_b64}\"")
+    fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.worker-token}' 2>/dev/null | grep -q .; then
+      local wtok_b64
+      wtok_b64="$(openssl rand -hex 32 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"worker-token\":\"${wtok_b64}\"")
+    fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.worker-operator-token}' 2>/dev/null | grep -q .; then
+      local wop_b64
+      wop_b64="$(openssl rand -hex 32 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"worker-operator-token\":\"${wop_b64}\"")
     fi
     if [[ ${#patch_args[@]} -gt 0 ]]; then
       log "Patching existing ao-dev-secrets with new keys"
@@ -383,9 +411,13 @@ ensure_ao_secrets() {
 
   log "Generating disposable dev secrets (ao-dev-secrets)"
 
-  local pg_pass control_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
+  local pg_pass ao_app_pass orgctx_app_pass control_tok worker_tok worker_op_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
   pg_pass="$(openssl rand -hex 24)"
+  ao_app_pass="$(openssl rand -hex 24)"
+  orgctx_app_pass="$(openssl rand -hex 24)"
   control_tok="$(openssl rand -hex 32)"
+  worker_tok="$(openssl rand -hex 32)"
+  worker_op_tok="$(openssl rand -hex 32)"
   session_sec="$(openssl rand -hex 32)"
   nono_pass="$(openssl rand -hex 32)"
   intake_tok="$(openssl rand -hex 32)"
@@ -394,9 +426,13 @@ ensure_ao_secrets() {
 
   kube -n ao-dev create secret generic ao-dev-secrets \
     --from-literal=postgres-password="$pg_pass" \
-    --from-literal=database-url="postgres://ao:${pg_pass}@postgres.ao-dev.svc:5432/ao_control?sslmode=disable" \
-    --from-literal=org-context-database-url="postgresql://ao:${pg_pass}@postgres.ao-dev.svc:5432/org_context?sslmode=disable" \
+    --from-literal=ao-app-password="$ao_app_pass" \
+    --from-literal=orgctx-app-password="$orgctx_app_pass" \
+    --from-literal=database-url="postgres://ao_app:${ao_app_pass}@postgres.ao-dev.svc:5432/ao_control?sslmode=disable" \
+    --from-literal=org-context-database-url="postgresql://orgctx_app:${orgctx_app_pass}@postgres.ao-dev.svc:5432/org_context?sslmode=disable" \
     --from-literal=control-token="$control_tok" \
+    --from-literal=worker-token="$worker_tok" \
+    --from-literal=worker-operator-token="$worker_op_tok" \
     --from-literal=session-secret="$session_sec" \
     --from-literal=oidc-client-secret="ao-workbench-dev-secret" \
     --from-literal=nono-pass="$nono_pass" \
@@ -470,6 +506,22 @@ ensure_hatchet_keysets() {
 ensure_hatchet_seed_and_token() {
   if kube -n ao-dev get secret hatchet-client-secret >/dev/null 2>&1 \
     && kube -n agent-sandboxes get secret hatchet-client-secret >/dev/null 2>&1; then
+    local patch_args=()
+    if ! kube -n agent-sandboxes get secret hatchet-client-secret -o jsonpath='{.data.worker-token}' 2>/dev/null | grep -q .; then
+      local wtok_b64
+      wtok_b64="$(read_secret_key ao-dev ao-dev-secrets worker-token | base64 -w0)"
+      patch_args+=("\"worker-token\":\"${wtok_b64}\"")
+    fi
+    if ! kube -n agent-sandboxes get secret hatchet-client-secret -o jsonpath='{.data.worker-operator-token}' 2>/dev/null | grep -q .; then
+      local wop_b64
+      wop_b64="$(read_secret_key ao-dev ao-dev-secrets worker-operator-token | base64 -w0)"
+      patch_args+=("\"worker-operator-token\":\"${wop_b64}\"")
+    fi
+    if [[ ${#patch_args[@]} -gt 0 ]]; then
+      local joined
+      joined="$(IFS=,; echo "${patch_args[*]}")"
+      kube -n agent-sandboxes patch secret hatchet-client-secret --type=merge -p "{\"data\":{${joined}}}" >/dev/null
+    fi
     log "Reusing existing Hatchet tenant token (hatchet-client-secret)"
     return 0
   fi
@@ -569,25 +621,147 @@ EOF
 
   kube -n ao-dev wait --for=condition=complete job/hatchet-bootstrap --timeout="$WAIT_TIMEOUT" >/dev/null
 
-  local jwt control_tok
+  local jwt worker_tok worker_op_tok
   jwt="$(kube -n ao-dev logs job/hatchet-bootstrap -c bootstrap | grep -E '^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' | tail -n 1 | tr -d ' \t\r\n')"
   if [[ -z "$jwt" ]]; then
     die "failed to extract Hatchet JWT from job/hatchet-bootstrap logs"
   fi
-  control_tok="$(read_secret_key ao-dev ao-dev-secrets control-token)"
+  worker_tok="$(read_secret_key ao-dev ao-dev-secrets worker-token)"
+  worker_op_tok="$(read_secret_key ao-dev ao-dev-secrets worker-operator-token)"
 
   kube -n ao-dev create secret generic hatchet-client-secret \
     --from-literal=hatchet-api-token="$jwt" \
     --from-literal=hatchet-tenant-id="$HATCHET_TENANT_ID" \
     --dry-run=client -o yaml | kube apply -f - >/dev/null
 
+  # Security invariant: NEVER copy master control-token into untrusted agent-sandboxes.
+  # worker-daemon receives only least-privilege worker-token (mint/bundles/OTLP/ACP),
+  # tenant-bound worker-operator-token, and a minted tenant-scoped steward-token.
   kube -n agent-sandboxes create secret generic hatchet-client-secret \
     --from-literal=hatchet-api-token="$jwt" \
     --from-literal=hatchet-tenant-id="$HATCHET_TENANT_ID" \
-    --from-literal=control-token="$control_tok" \
+    --from-literal=worker-token="$worker_tok" \
+    --from-literal=worker-operator-token="$worker_op_tok" \
+    --from-literal=steward-token="$worker_op_tok" \
     --dry-run=client -o yaml | kube apply -f - >/dev/null
 
   kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
+}
+
+seed_multi_tenant_dev_state() {
+  log "Seeding Tenant A & Tenant B records, catalog repos, Dex memberships, and least-privilege steward token"
+  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+
+  local seed_sql
+  seed_sql="$(python3 - <<'PY'
+import base64
+
+def dex_sub(user_id: str, conn_id: str = "local") -> str:
+    # Dex IDTokenSubject protobuf: field 1 = user_id (string), field 2 = conn_id (string)
+    u = user_id.encode("utf-8")
+    c = conn_id.encode("utf-8")
+    wire = bytes([0x0a, len(u)]) + u + bytes([0x12, len(c)]) + c
+    return base64.b64encode(wire).decode("ascii")
+
+issuer = "http://dex.localhost:5556/dex"
+memberships = [
+    ("00000000-0000-0000-0000-000000000001", "tenant-a", '["operator","planner","approver"]'),
+    ("00000000-0000-0000-0000-000000000002", "tenant-a", '["operator","planner"]'),
+    ("00000000-0000-0000-0000-000000000003", "tenant-a", '["operator"]'),
+    ("00000000-0000-0000-0000-000000000011", "tenant-b", '["operator","planner","approver"]'),
+    ("00000000-0000-0000-0000-000000000013", "tenant-b", '["operator"]'),
+]
+
+print("""
+INSERT INTO tenants (id, slug, name, status, created_at)
+VALUES
+  ('tenant-a', 'tenant-a', 'Tenant A', 'active', EXTRACT(EPOCH FROM NOW())),
+  ('tenant-b', 'tenant-b', 'Tenant B', 'active', EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (id) DO UPDATE SET status = 'active', name = EXCLUDED.name;
+""")
+for uid, tid, roles_json in memberships:
+    sub = dex_sub(uid)
+    print(f"""
+INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
+VALUES ('{issuer}', '{sub}', '{tid}', '{roles_json}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
+  SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+
+# Seed default tenant-a catalog project & demo repositories so multi-tenant
+# ForgeSyncService (UseTenantCatalog=true) reconciles PR deliveries automatically.
+# Executed inside a transaction with app.tenant_id set for NOBYPASSRLS FORCE RLS.
+print("""
+BEGIN;
+SET LOCAL app.tenant_id = 'tenant-a';
+INSERT INTO projects (tenant_id, id, slug, name, description, default_branch, spec_store_path, metadata_json, created_at, updated_at)
+VALUES ('tenant-a', 'proj-demo', 'spec-store', 'Demo Project', 'Local kind demo project', 'main', '', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (tenant_id, id) DO UPDATE SET slug = EXCLUDED.slug, updated_at = EXTRACT(EPOCH FROM NOW());
+INSERT INTO repositories (tenant_id, id, project_id, forge_kind, slug, default_branch, metadata_json, created_at, updated_at)
+VALUES
+  ('tenant-a', 'repo-demo-sample-app', 'proj-demo', 'github', 'demo/sample-app', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW())),
+  ('tenant-a', 'repo-demo-sample-specs', 'proj-demo', 'github', 'demo/sample-specs', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT DO NOTHING;
+COMMIT;
+""")
+PY
+)"
+  printf '%s\n' "$seed_sql" | kube -n ao-dev exec -i deploy/postgres -- psql -v ON_ERROR_STOP=1 -U ao_app -d ao_control >/dev/null
+
+  # Wait for the kind NodePort path (127.0.0.1:8793 -> svc/ao-control) to finish
+  # programming endpoints; kube-proxy/Docker port-forwarding can briefly reset
+  # connections (curl exit 56) immediately after pod rollout completes.
+  require_cmd curl
+  local ready_ok=0 _try
+  for _try in $(seq 1 30); do
+    if curl -fsS --max-time 2 http://127.0.0.1:8793/readyz >/dev/null 2>&1; then
+      ready_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready_ok" != "1" ]]; then
+    die "ao-control NodePort http://127.0.0.1:8793/readyz did not become ready within 30s"
+  fi
+
+  # Mint a tenant-scoped steward token via ao-control using the dedicated worker-token
+  # so worker-daemon can access /mcp/ro/{cluster-ro,factory-state} in multi-tenant mode
+  # without holding master control-token. Retry transient transport errors in bash
+  # (portable across curl versions) and fail fast if minting still fails.
+  local worker_tok minted_resp="" steward_tok mint_ok=0
+  worker_tok="$(read_secret_key ao-dev ao-dev-secrets worker-token)"
+  for _try in $(seq 1 10); do
+    if minted_resp="$(curl -fsS --max-time 5 \
+      -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
+      -H "Authorization: Bearer ${worker_tok}" \
+      -H "Content-Type: application/json" \
+      -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"mcp","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
+      mint_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$mint_ok" != "1" ]]; then
+    die "failed to mint tenant-scoped steward token via http://127.0.0.1:8793/api/v1/tokens/mint"
+  fi
+  steward_tok="$(MINT_RESP="$minted_resp" python3 - <<'PY'
+import json, os
+raw = os.environ.get("MINT_RESP", "").strip()
+if not raw:
+    raise SystemExit(1)
+doc = json.loads(raw)
+tok = doc.get("token", "").strip()
+if not tok:
+    raise SystemExit(1)
+print(tok)
+PY
+)" || die "ao-control /api/v1/tokens/mint returned an invalid or empty steward token payload"
+
+  local st_b64
+  st_b64="$(printf '%s' "$steward_tok" | base64 -w0)"
+  kube -n agent-sandboxes patch secret hatchet-client-secret --type=merge \
+    -p "{\"data\":{\"steward-token\":\"${st_b64}\"}}" >/dev/null
+  kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
 }
 
 apply_env_local_overrides() {
@@ -780,6 +954,7 @@ wait_for_stack() {
   log "Waiting for split-role AO stack to become Ready (timeout: $WAIT_TIMEOUT)"
   kube -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout="$WAIT_TIMEOUT"
   kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout status deployment/openbao --timeout="$WAIT_TIMEOUT"
   kube -n ao-dev rollout status deployment/dex --timeout="$WAIT_TIMEOUT"
   kube -n ao-dev rollout status statefulset/hatchet-engine --timeout="$WAIT_TIMEOUT"
   kube -n ao-dev rollout status deployment/hatchet-api --timeout="$WAIT_TIMEOUT"
@@ -832,6 +1007,7 @@ cmd_up() {
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
   kube -n ao-dev scale deployment/hatchet-frontend --replicas="$HATCHET_UI_REPLICAS" >/dev/null
 
+  seed_multi_tenant_dev_state
   wait_for_stack
   cmd_status
 }
@@ -959,9 +1135,11 @@ cmd_status() {
   printf '  org-context MCP    : http://org-context.localhost:8092/mcp/org-context\n'
 
   printf '\n=== Seeded Dex OIDC Personas (password: dev-password) ===\n'
-  printf '  approver@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
-  printf '  planner@example.local   groups: [ao-operators, ao-planners]\n'
-  printf '  operator@example.local  groups: [ao-operators]\n'
+  printf '  [tenant-a] approver@example.local    groups: [ao-operators, ao-planners, ao-approvers]\n'
+  printf '  [tenant-a] planner@example.local     groups: [ao-operators, ao-planners]\n'
+  printf '  [tenant-a] operator@example.local    groups: [ao-operators]\n'
+  printf '  [tenant-b] approver-b@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
+  printf '  [tenant-b] operator-b@example.local  groups: [ao-operators]\n'
 
   printf '\n=== CLI Quickstart ===\n'
   printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
@@ -991,7 +1169,7 @@ cmd_logs() {
     hatchet-engine)
       kube -n ao-dev logs --tail=200 -f statefulset/hatchet-engine
       ;;
-    ao-control|ao-egress|ao-acp|nono|org-context|dex|postgres|hatchet-api|hatchet-frontend|fake-llm|fake-git)
+    ao-control|ao-egress|ao-acp|nono|openbao|org-context|dex|postgres|hatchet-api|hatchet-frontend|fake-llm|fake-git)
       kube -n ao-dev logs --tail=200 -f "deployment/${comp}"
       ;;
     *)
@@ -1003,6 +1181,8 @@ cmd_logs() {
 cmd_e2e() {
   require_cmd kubectl
   require_cmd go
+  require_cmd curl
+  require_cmd python3
   detect_engine
   cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running (run 'make dev-up' first)"
 
@@ -1013,10 +1193,14 @@ cmd_e2e() {
 
   _E2E_WORKDIR="$(mktemp -d)"
   _E2E_PF_PID=""
+  _E2E_EGRESS_PF_PID=""
   chmod 700 "$_E2E_WORKDIR"
   cleanup_e2e() {
     if [[ -n "${_E2E_PF_PID:-}" ]]; then
       kill "$_E2E_PF_PID" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${_E2E_EGRESS_PF_PID:-}" ]]; then
+      kill "$_E2E_EGRESS_PF_PID" >/dev/null 2>&1 || true
     fi
     if [[ -n "${_E2E_WORKDIR:-}" ]]; then
       rm -rf "$_E2E_WORKDIR"
@@ -1035,9 +1219,11 @@ cmd_e2e() {
   local ui_ready
   ui_ready="$(kube -n ao-dev get deployment hatchet-frontend -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
   if [[ -z "$ui_ready" || "$ui_ready" == "0" ]]; then
-    kube -n ao-dev port-forward svc/hatchet-api 18080:8080 >/dev/null 2>&1 &
+    local pf_port
+    pf_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+    kube -n ao-dev port-forward svc/hatchet-api "${pf_port}:8080" >/dev/null 2>&1 &
     _E2E_PF_PID="$!"
-    hatchet_url="http://127.0.0.1:18080"
+    hatchet_url="http://127.0.0.1:${pf_port}"
     local _
     for _ in $(seq 1 20); do
       if curl -fsS "${hatchet_url}/api/ready" >/dev/null 2>&1; then
@@ -1047,12 +1233,32 @@ cmd_e2e() {
     done
   fi
 
+  # Port-forward svc/ao-egress on an ephemeral localhost port so flow.sandbox.network_egress_isolation
+  # exercises the live ao-egress -> nono proxy path rather than skipping direct egress checks.
+  local egress_pf_port egress_url egress_ready=0
+  egress_pf_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+  kube -n ao-dev port-forward svc/ao-egress "${egress_pf_port}:7691" >/dev/null 2>&1 &
+  _E2E_EGRESS_PF_PID="$!"
+  egress_url="http://127.0.0.1:${egress_pf_port}"
+  local _i
+  for _i in $(seq 1 20); do
+    if curl -fsS "${egress_url}/readyz" >/dev/null 2>&1; then
+      egress_ready=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "$egress_ready" != "1" ]]; then
+    die "port-forward to svc/ao-egress (${egress_url}/readyz) did not become ready"
+  fi
+
   log "Running portable E2E suite (env=local, enforce-ratchet)"
   "$ao_bin" e2e \
     --env local \
     --flows "$REPO_ROOT/e2e/flows.yaml" \
     --auth-mode oidc \
     --control-url http://ao.localhost:8793 \
+    --egress-url "$egress_url" \
     --oidc-issuer http://dex.localhost:5556/dex \
     --fake-llm-url http://fake-llm.localhost:8090 \
     --fake-git-url http://fake-git.localhost:8091 \

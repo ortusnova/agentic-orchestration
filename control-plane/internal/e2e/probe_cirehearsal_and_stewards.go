@@ -99,7 +99,12 @@ func probeCIRehearsalTriggerAndFailClosed(ctx context.Context, r *Runner, _ Flow
 func probeStewardOpsRepairRun(ctx context.Context, r *Runner, _ FlowSpec) (ProbeResult, error) {
 	if r.cfg.HatchetURL != "" && r.cfg.HatchetTenant != "" && r.hatchetToken != "" {
 		deployEnv := firstNonEmptyStr(r.cfg.DeployEnv, "dev")
+		tenantID := "tenant-a"
+		if approver, aerr := r.ResolveActor(ctx, "approver"); aerr == nil {
+			tenantID = firstNonEmptyStr(r.discoverActorTenantID(ctx, approver), "tenant-a")
+		}
 		input := map[string]any{
+			"tenant_id":            tenantID,
 			"deploy_env":           deployEnv,
 			"trigger":              "e2e",
 			"e2e_run_id":           r.runID,

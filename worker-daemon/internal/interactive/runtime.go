@@ -416,18 +416,44 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	}, nil
 }
 
+type sessionCallbackMeta struct {
+	workstreamID string
+	principal    string
+}
+
+type sessionCallbackMetaKey struct{}
+
+func withSessionCallbackMeta(ctx context.Context, workstreamID, principal string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sessionCallbackMetaKey{}, sessionCallbackMeta{
+		workstreamID: strings.TrimSpace(workstreamID),
+		principal:    strings.TrimSpace(principal),
+	})
+}
+
+func sessionCallbackMetaFrom(ctx context.Context) sessionCallbackMeta {
+	if ctx == nil {
+		return sessionCallbackMeta{}
+	}
+	meta, _ := ctx.Value(sessionCallbackMetaKey{}).(sessionCallbackMeta)
+	return meta
+}
+
 // ControlPlaneCallbacksConfig configures ao-control HTTP session callbacks
 // targeting POST /api/v1/sessions/{id}/broker and POST /api/v1/sessions/{id}/escalate.
 type ControlPlaneCallbacksConfig struct {
-	BaseURL        string
-	HTTP           *http.Client
-	TokenFile      string
-	BearerToken    string
-	TokenFunc      func(ctx context.Context) (string, error)
-	IdentityHeader string
-	WorkerID       string
-	Timeout        time.Duration
-	Log            *slog.Logger
+	BaseURL          string
+	HTTP             *http.Client
+	TokenFile        string
+	BearerToken      string
+	TokenFunc        func(ctx context.Context) (string, error)
+	SessionTokenFunc func(ctx context.Context, sessionID, workstreamID, tenantID, principal string) (string, error)
+	IdentityHeader   string
+	WorkerID         string
+	Timeout          time.Duration
+	Log              *slog.Logger
 }
 
 // ControlPlaneCallbacks delivers interactive lease lifecycle metadata and
@@ -470,6 +496,7 @@ func (c *ControlPlaneCallbacks) OnLeaseStarted(ctx context.Context, status Lease
 		payload["tenant_id"] = strings.TrimSpace(status.TenantID)
 		ctx = cp.WithTenantID(ctx, status.TenantID)
 	}
+	ctx = withSessionCallbackMeta(ctx, status.WorkstreamID, status.Principal)
 	if err := c.postSession(ctx, status.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease started callback failed",
 			slog.String("session_id", status.SessionID),
@@ -512,6 +539,7 @@ func (c *ControlPlaneCallbacks) OnLeaseEnded(ctx context.Context, result LeaseRe
 		payload["tenant_id"] = strings.TrimSpace(result.TenantID)
 		ctx = cp.WithTenantID(ctx, result.TenantID)
 	}
+	ctx = withSessionCallbackMeta(ctx, result.WorkstreamID, result.Principal)
 	if err := c.postSession(ctx, result.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease ended callback failed",
 			slog.String("session_id", result.SessionID),
@@ -564,15 +592,31 @@ func (c *ControlPlaneCallbacks) postSession(ctx context.Context, sessionID, acti
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok, err := resolveToken(rctx, c.cfg.TokenFunc, c.cfg.TokenFile, c.cfg.BearerToken); err != nil {
-		return err
-	} else if tok != "" {
+	tid := cp.TenantIDFromContext(ctx)
+	var tok string
+	if c.cfg.SessionTokenFunc != nil {
+		meta := sessionCallbackMetaFrom(ctx)
+		tok, err = c.cfg.SessionTokenFunc(rctx, sessionID, meta.workstreamID, tid, meta.principal)
+		if err != nil {
+			return fmt.Errorf("interactive: resolve session callback token: %w", err)
+		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return errors.New("interactive: session callback token func returned empty token")
+		}
+	} else {
+		tok, err = resolveToken(rctx, c.cfg.TokenFunc, c.cfg.TokenFile, c.cfg.BearerToken)
+		if err != nil {
+			return err
+		}
+	}
+	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	if c.cfg.IdentityHeader != "" && c.cfg.WorkerID != "" {
 		req.Header.Set(c.cfg.IdentityHeader, c.cfg.WorkerID)
 	}
-	if tid := cp.TenantIDFromContext(ctx); tid != "" {
+	if tid != "" {
 		req.Header.Set(cp.HeaderTenantID, tid)
 	}
 	resp, err := c.cfg.HTTP.Do(req)
