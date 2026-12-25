@@ -126,8 +126,14 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("authenticator: %w", err)
 	}
 
+	resolvedWorkerToken, err := cfg.resolveWorkerToken()
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("resolve worker token: %w", err)
+	}
+
 	// 4. Secret redactor & optional OTLP exporters.
-	redactor := apihttp.NewSecretRedactor(resolvedControlToken, cfg.ForgeToken, cfg.HatchetToken, cfg.EscalationToken)
+	redactor := apihttp.NewSecretRedactor(resolvedControlToken, resolvedWorkerToken, cfg.ForgeToken, cfg.HatchetToken, cfg.EscalationToken)
 	var spanEmitter apihttp.SpanEmitter
 	var interactiveOTLP apihttp.OTLPSpanExporter
 	if ep := strings.TrimSpace(cfg.OTLPEndpoint); ep != "" {
@@ -170,8 +176,13 @@ func buildControlRuntime(
 			}
 			forgeMinter = minter
 		}
+		var workerTokens []string
+		if resolvedWorkerToken != "" {
+			workerTokens = []string{resolvedWorkerToken}
+		}
 		tokenSvc, err = tokens.NewService(tokens.Config{
 			ControlTokens:   []string{resolvedControlToken},
+			WorkerTokens:    workerTokens,
 			Store:           tokens.NewSQLStore(st),
 			ForgeMinter:     forgeMinter,
 			MultiTenant:     cfg.MultiTenant,
@@ -603,7 +614,10 @@ func buildControlRuntime(
 	})
 	var otlpControlTokens []string
 	if resolvedControlToken != "" {
-		otlpControlTokens = []string{resolvedControlToken}
+		otlpControlTokens = append(otlpControlTokens, resolvedControlToken)
+	}
+	if resolvedWorkerToken != "" {
+		otlpControlTokens = append(otlpControlTokens, resolvedWorkerToken)
 	}
 	var otlpIntrospect func(ctx context.Context, tok string) (*apihttp.OTLPRelayGrant, error)
 	if tokenSvc != nil {

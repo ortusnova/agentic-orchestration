@@ -25,6 +25,15 @@ func buildACPGateway(cfg Config, controlURL, resolvedControlToken string, log *s
 	if strings.TrimSpace(acpCfg.ControlToken) == "" && resolvedControlToken != "" {
 		acpCfg.ControlToken = resolvedControlToken
 	}
+	if strings.TrimSpace(acpCfg.WorkerToken) == "" && strings.TrimSpace(acpCfg.WorkerTokenFile) == "" {
+		wtok, err := cfg.resolveWorkerToken()
+		if err != nil {
+			return nil, nil, fmt.Errorf("acp gateway worker token: %w", err)
+		}
+		if wtok != "" {
+			acpCfg.WorkerToken = wtok
+		}
+	}
 	if strings.TrimSpace(acpCfg.ControlPlaneURL) == "" && strings.TrimSpace(controlURL) != "" {
 		acpCfg.ControlPlaneURL = controlURL
 	}

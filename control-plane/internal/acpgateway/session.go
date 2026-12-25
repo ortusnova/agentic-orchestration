@@ -248,7 +248,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	if !matchesTokenDigest(r, g.controlDigest) {
+	if !g.matchesWorkerOrControl(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
