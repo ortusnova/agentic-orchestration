@@ -708,17 +708,40 @@ PY
 )"
   printf '%s\n' "$seed_sql" | kube -n ao-dev exec -i deploy/postgres -- psql -v ON_ERROR_STOP=1 -U ao_app -d ao_control >/dev/null
 
+  # Wait for the kind NodePort path (127.0.0.1:8793 -> svc/ao-control) to finish
+  # programming endpoints; kube-proxy/Docker port-forwarding can briefly reset
+  # connections (curl exit 56) immediately after pod rollout completes.
+  require_cmd curl
+  local ready_ok=0 _try
+  for _try in $(seq 1 30); do
+    if curl -fsS --max-time 2 http://127.0.0.1:8793/readyz >/dev/null 2>&1; then
+      ready_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready_ok" != "1" ]]; then
+    die "ao-control NodePort http://127.0.0.1:8793/readyz did not become ready within 30s"
+  fi
+
   # Mint a tenant-scoped steward token via ao-control using the dedicated worker-token
   # so worker-daemon can access /mcp/ro/{cluster-ro,factory-state} in multi-tenant mode
-  # without holding master control-token. Fail fast if minting fails.
-  require_cmd curl
-  local worker_tok minted_resp steward_tok
+  # without holding master control-token. Retry transient transport errors in bash
+  # (portable across curl versions) and fail fast if minting still fails.
+  local worker_tok minted_resp="" steward_tok mint_ok=0
   worker_tok="$(read_secret_key ao-dev ao-dev-secrets worker-token)"
-  if ! minted_resp="$(curl -fsS --retry 5 --retry-delay 1 --retry-connrefused \
-    -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
-    -H "Authorization: Bearer ${worker_tok}" \
-    -H "Content-Type: application/json" \
-    -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"ops-triage","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
+  for _try in $(seq 1 10); do
+    if minted_resp="$(curl -fsS --max-time 5 \
+      -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
+      -H "Authorization: Bearer ${worker_tok}" \
+      -H "Content-Type: application/json" \
+      -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"ops-triage","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
+      mint_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$mint_ok" != "1" ]]; then
     die "failed to mint tenant-scoped steward token via http://127.0.0.1:8793/api/v1/tokens/mint"
   fi
   steward_tok="$(MINT_RESP="$minted_resp" python3 - <<'PY'
