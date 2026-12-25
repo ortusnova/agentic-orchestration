@@ -247,9 +247,10 @@ func nan() float64 { return math.NaN() }
 
 func TestBuildLabelsRefreshesHeadroomFromSnapshot(t *testing.T) {
 	mem, disk := 4.0, 10.0
-	cfg := config.Config{WorkerID: "talos", DeployEnv: "prod",
+	cfg := config.Config{WorkerID: "gvisor-node-1", DeployEnv: "prod",
+		Hatchet: &config.Hatchet{Backend: BackendGVisor},
 		Reserve: &config.Reserve{MemGiB: &mem, CPU: 1}, Floor: &config.Floor{DiskGiB: &disk}}
-	before := hostinfo.Snapshot{OS: "talos", Arch: "arm64", CPUs: 16, MemAvailableGiB: 32, DiskAvailableGiB: 100,
+	before := hostinfo.Snapshot{OS: "linux", Arch: "arm64", CPUs: 16, MemAvailableGiB: 32, DiskAvailableGiB: 100,
 		PSIAvailable: true, CPU: hostinfo.Pressure{Some10: 1}, Memory: hostinfo.Pressure{Some10: 2}, IO: hostinfo.Pressure{Some10: 3}}
 	l := BuildLabels(cfg, before)
 	if l.CPU != 15 || l.MemGiB != 28 || l.DiskGiB != 90 || l.Backend != BackendGVisor || !l.PressureGateOpen {

@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,7 +27,11 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/content"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/support"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
@@ -44,6 +51,18 @@ type HatchetRuntime struct {
 	Deliverables *deliverable.Registry
 	// Engineering is the concrete engineering adapter.
 	Engineering *engineering.Adapter
+	// Content is the concrete content deliverable adapter.
+	Content *content.Adapter
+	// Support is the concrete support deliverable adapter.
+	Support *support.Adapter
+	// Ops is the concrete ops deliverable adapter.
+	Ops *ops.Adapter
+	// FabricRegistry holds the Track 4 pluggable SandboxRuntime registry.
+	FabricRegistry *fabric.RuntimeRegistry
+	// FabricCache holds the Track 4 L1/L2 TieredCache (local reflink/LRU + HTTP CAS).
+	FabricCache *fabric.TieredCache
+	// FabricJobs exposes the Track 4 in-process ComputeJob runner backed by FabricRegistry.
+	FabricJobs *InProcessJobClient
 	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
 	Interactive *interactive.LeaseManager
 	// Checkpoints is the interactive workspace CheckpointStore (shared
@@ -132,6 +151,19 @@ type HatchetWorkerOptions struct {
 	BaselineRefresh *cirehearsal.RefreshRunner
 	// OrphanGC optionally overrides the in-process orphan GC loop.
 	OrphanGC *OrphanGCLoop
+	// Content optionally overrides the registered content Deliverable Adapter.
+	Content *content.Adapter
+	// Support optionally overrides the registered support Deliverable Adapter.
+	Support *support.Adapter
+	// Ops optionally overrides the registered ops Deliverable Adapter.
+	Ops *ops.Adapter
+	// RunningJobs optionally overrides live ResourceMeter running-job sampling
+	// for Hatchet headroom deduction.
+	RunningJobs func(ctx context.Context) []hostinfo.Job
+	// PressureGate optionally supplies a shared PSI + swap-in hysteresis gate.
+	PressureGate *hostinfo.PressureGate
+	// OnPressureYield optionally checkpoints active steps on sustained PSI yield.
+	OnPressureYield func(ctx context.Context, taskRunID, reason string) string
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -186,7 +218,80 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := deliverables.Register(adapter); err != nil {
 		return nil, err
 	}
+	contentAdapter := wopt.Content
+	if contentAdapter == nil {
+		contentAdapter = &content.Adapter{
+			Config: content.Config{
+				WorkspaceRoot: filepath.Join(cfg.StateDir, "content-workspaces"),
+			},
+			Log: log.With(slog.String("deliverable", content.Kind)),
+		}
+	}
+	if err := deliverables.Register(contentAdapter); err != nil {
+		return nil, err
+	}
+	supportAdapter := wopt.Support
+	if supportAdapter == nil {
+		supportAdapter = &support.Adapter{
+			Config: support.Config{
+				WorkspaceRoot: filepath.Join(cfg.StateDir, "support-workspaces"),
+			},
+			Log: log.With(slog.String("deliverable", support.Kind)),
+		}
+	}
+	if err := deliverables.Register(supportAdapter); err != nil {
+		return nil, err
+	}
+	opsAdapter := wopt.Ops
+	if opsAdapter == nil {
+		opsAdapter = &ops.Adapter{
+			Log: log.With(slog.String("deliverable", ops.Kind)),
+		}
+	}
+	if err := deliverables.Register(opsAdapter); err != nil {
+		return nil, err
+	}
+
 	steps, err := hatchet.EngineerSteps(deliverables)
+	if err != nil {
+		return nil, err
+	}
+	contentSteps, err := content.Steps(deliverables)
+	if err != nil {
+		return nil, err
+	}
+	steps = append(steps, contentSteps...)
+	supportSteps, err := support.Steps(deliverables)
+	if err != nil {
+		return nil, err
+	}
+	steps = append(steps, supportSteps...)
+	opsTriageSteps, err := ops.TriageSteps(deliverables)
+	if err != nil {
+		return nil, err
+	}
+	opsRepairSteps, err := ops.RepairSteps(deliverables)
+	if err != nil {
+		return nil, err
+	}
+	opsSteps := append(opsTriageSteps, opsRepairSteps...)
+	// If a steward runner is configured, it owns ops-triage:* / ops-repair:*;
+	// skip any duplicate action names cleanly.
+	stewardNames := map[string]struct{}{}
+	if wopt.Steward != nil {
+		for _, st := range wopt.Steward.Steps() {
+			stewardNames[st.Name] = struct{}{}
+		}
+	}
+	for _, osStep := range opsSteps {
+		if _, dup := stewardNames[osStep.Name]; !dup {
+			steps = append(steps, osStep)
+		}
+	}
+
+	// Wire Track 4 Compute Fabric: RuntimeRegistry, TieredCache (L1 reflink/LRU + optional L2),
+	// and InProcessJobClient.
+	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(cfg, wopt.Backend, cpHTTP, log)
 	if err != nil {
 		return nil, err
 	}
@@ -336,13 +441,16 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		return nil, err
 	}
 	worker, err = hatchet.NewWorker(hatchet.Options{
-		Config:       cfg,
-		Registry:     registry,
-		Deliverables: deliverables,
-		Probe:        wopt.Probe,
-		Log:          log,
-		TLS:          tlsConfig,
-		DialOptions:  wopt.DialOptions,
+		Config:          cfg,
+		Registry:        registry,
+		Deliverables:    deliverables,
+		Probe:           wopt.Probe,
+		Log:             log,
+		TLS:             tlsConfig,
+		DialOptions:     wopt.DialOptions,
+		RunningJobs:     wopt.RunningJobs,
+		PressureGate:    wopt.PressureGate,
+		OnPressureYield: wopt.OnPressureYield,
 	})
 	if err != nil {
 		return nil, err
@@ -357,6 +465,12 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	return &HatchetRuntime{
 		Deliverables:    deliverables,
 		Engineering:     adapter,
+		Content:         contentAdapter,
+		Support:         supportAdapter,
+		Ops:             opsAdapter,
+		FabricRegistry:  fabricReg,
+		FabricCache:     fabricCache,
+		FabricJobs:      fabricJobs,
 		Interactive:     intMgr,
 		Checkpoints:     ckptStore,
 		MachineFactory:  opt.MachineFactory,
@@ -414,6 +528,39 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 				}); err != nil {
 					return err
 				}
+			}
+		}
+		if r.Content != nil {
+			if err := r.registerCoreWorkflow(ctx, content.WorkflowName, func(svc *hatchet.Services) error {
+				admin, err := svc.AdminService()
+				if err != nil {
+					return err
+				}
+				return content.RegisterWorkflow(ctx, admin)
+			}); err != nil {
+				return err
+			}
+		}
+		if r.Support != nil {
+			if err := r.registerCoreWorkflow(ctx, support.WorkflowSupport, func(svc *hatchet.Services) error {
+				admin, err := svc.AdminService()
+				if err != nil {
+					return err
+				}
+				return support.RegisterWorkflows(ctx, admin)
+			}); err != nil {
+				return err
+			}
+		}
+		if r.Ops != nil {
+			if err := r.registerCoreWorkflow(ctx, ops.WorkflowTriage, func(svc *hatchet.Services) error {
+				admin, err := svc.AdminService()
+				if err != nil {
+					return err
+				}
+				return ops.RegisterWorkflows(ctx, admin)
+			}); err != nil {
+				return err
 			}
 		}
 		if r.Interactive != nil {
@@ -595,7 +742,14 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		SCM:     scm,
 		RepoDir: wsRoot,
 	}
-	machineFactory := defaultHatchetMachineFactory(cfg, backend)
+	tracker := newHatchetMachineTracker()
+	probe := &hostinfo.Sampler{
+		Slice:            cfg.CgroupSettings().Slice,
+		PackDir:          cfg.Smolvm.PackDir,
+		ConfiguredPacks:  cfg.Smolvm.Packs,
+		DisableBaselines: cfg.Backend == config.BackendK8sSandbox,
+	}
+	machineFactory := defaultHatchetMachineFactory(cfg, backend, probe, tracker)
 	ckptStore, err := defaultCheckpointStore(cfg, cpHTTP, log)
 	if err != nil {
 		return nil, err
@@ -606,6 +760,8 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		Log:         log,
 		Backend:     backend,
 		Checkpoints: ckptStore,
+		Probe:       probe,
+		RunningJobs: tracker.RunningJobs,
 	}
 	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
 	if err != nil {
@@ -822,7 +978,205 @@ func defaultCgroupForConfig(cfg config.Config) *machine.Cgroup {
 
 var hatchetMachineSeq atomic.Uint64
 
-func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
+const defaultLocalCASMaxBytes int64 = 2 << 30 // 2 GiB bounded LRU cache
+
+type trackedHatchetMachine struct {
+	machine machine.Machine
+	cpus    int
+	memMiB  int
+	diskGiB int
+}
+
+type hatchetMachineTracker struct {
+	mu       sync.Mutex
+	machines map[string]trackedHatchetMachine
+}
+
+func newHatchetMachineTracker() *hatchetMachineTracker {
+	return &hatchetMachineTracker{
+		machines: make(map[string]trackedHatchetMachine),
+	}
+}
+
+func (t *hatchetMachineTracker) Track(name string, m machine.Machine, cpus, memMiB, diskGiB int) {
+	if t == nil || m == nil {
+		return
+	}
+	t.mu.Lock()
+	t.machines[name] = trackedHatchetMachine{
+		machine: m,
+		cpus:    cpus,
+		memMiB:  memMiB,
+		diskGiB: diskGiB,
+	}
+	t.mu.Unlock()
+}
+
+func (t *hatchetMachineTracker) Untrack(name string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.machines, name)
+	t.mu.Unlock()
+}
+
+// RunningJobs samples live machine.ResourceMeter RSS/CPU/Disk stats from all
+// active Hatchet sandboxes so Hatchet headroom reflects real consumption.
+func (t *hatchetMachineTracker) RunningJobs(ctx context.Context) []hostinfo.Job {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	snap := make([]trackedHatchetMachine, 0, len(t.machines))
+	for _, tm := range t.machines {
+		snap = append(snap, tm)
+	}
+	t.mu.Unlock()
+
+	if len(snap) == 0 {
+		return nil
+	}
+	out := make([]hostinfo.Job, 0, len(snap))
+	for _, tm := range snap {
+		rj := hostinfo.Job{
+			AllocatedCPU: float64(tm.cpus),
+			MinMemGiB:    float64(tm.memMiB) / 1024.0,
+			MinDiskGiB:   float64(tm.diskGiB),
+		}
+		if meter, ok := tm.machine.(machine.ResourceMeter); ok {
+			sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			stats, err := meter.ResourceStats(sctx)
+			cancel()
+			if err == nil {
+				if stats.CPUUsage > rj.AllocatedCPU {
+					rj.AllocatedCPU = stats.CPUUsage
+				}
+				if stats.RSSBytes > 0 {
+					rj.ActualRSSGiB = float64(stats.RSSBytes) / float64(hostinfo.GiB)
+				}
+				if stats.DiskBytes > 0 {
+					rj.ActualDiskGiB = float64(stats.DiskBytes) / float64(hostinfo.GiB)
+				}
+			}
+		}
+		out = append(out, rj)
+	}
+	return out
+}
+
+func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *http.Client, log *slog.Logger) (*fabric.RuntimeRegistry, *fabric.TieredCache, *InProcessJobClient, error) {
+	var (
+		smolvmBackend machine.Backend
+		k8sBackend    machine.Backend
+	)
+	if backend != nil {
+		if cfg.Backend == config.BackendK8sSandbox || backend.Name() == config.BackendK8sSandbox {
+			k8sBackend = backend
+		} else {
+			smolvmBackend = backend
+		}
+	}
+	nestedKVM := cfg.Smolvm.Nested == nil || *cfg.Smolvm.Nested
+	reg, err := machine.NewDefaultRuntimeRegistry(smolvmBackend, k8sBackend, nestedKVM)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("daemon: init fabric runtime registry: %w", err)
+	}
+
+	var tieredCache *fabric.TieredCache
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		l1, l1Err := machine.NewLocalFSCacheWithLimit(filepath.Join(cfg.StateDir, "cas-cache"), defaultLocalCASMaxBytes)
+		if l1Err != nil {
+			return nil, nil, nil, fmt.Errorf("daemon: init local CAS cache: %w", l1Err)
+		}
+		var l2 fabric.CacheStore
+		baseURL := strings.TrimSpace(cfg.ControlPlane.URL)
+		if cfg.Hatchet != nil && strings.TrimSpace(cfg.Hatchet.BundlesURL) != "" {
+			baseURL = strings.TrimSpace(cfg.Hatchet.BundlesURL)
+		}
+		if baseURL != "" {
+			if httpCache, l2Err := machine.NewHTTPCache(machine.HTTPCacheConfig{
+				BaseURL: strings.TrimRight(baseURL, "/") + "/api/v1/cas",
+				Client:  cpHTTP,
+			}); l2Err == nil {
+				l2 = httpCache
+			}
+		}
+		tieredCache = &fabric.TieredCache{L1: l1, L2: l2}
+	}
+
+	var jobClient *InProcessJobClient
+	if len(reg.Kinds()) > 0 {
+		jc, jcErr := NewInProcessJobClient(InProcessJobClientConfig{
+			Registry: reg,
+			WorkerID: cfg.WorkerID,
+		})
+		if jcErr != nil {
+			return nil, nil, nil, fmt.Errorf("daemon: init fabric InProcessJobClient: %w", jcErr)
+		}
+		jobClient = jc
+	}
+	_ = log
+	return reg, tieredCache, jobClient, nil
+}
+
+func resolveHatchetMachineSizing(cfg config.Config, ws deliverable.WorkstreamContext, probe hostinfo.Probe, tracker *hatchetMachineTracker) (cpus, memMiB, diskGiB int) {
+	cpus = max(2, int(math.Ceil(cfg.SmallestJob.CPU)))
+	memMiB = max(2048, int(math.Ceil(cfg.SmallestJob.MemGiB*1024)))
+	diskGiB = max(20, int(math.Ceil(cfg.SmallestJob.DiskGiB)))
+
+	if v, ok := parsePositiveLabelInt(ws.Labels, "cpu", "min_cpu", "cpus"); ok {
+		cpus = v
+	}
+	if v, ok := parsePositiveLabelInt(ws.Labels, "mem_mib"); ok {
+		memMiB = v
+	} else if v, ok := parsePositiveLabelInt(ws.Labels, "mem_gib", "min_mem_gib"); ok {
+		memMiB = v * 1024
+	}
+	if v, ok := parsePositiveLabelInt(ws.Labels, "disk_gib", "min_disk_gib"); ok {
+		diskGiB = v
+	}
+
+	if probe != nil {
+		if snap, err := probe.Snapshot(cfg.DiskPath); err == nil {
+			res := hostinfo.Reserve{
+				CPU:     cfg.ReserveCPU(snap.CPUs),
+				MemGiB:  cfg.ReserveMemFor(snap.MemTotalGiB),
+				DiskGiB: cfg.FloorDiskFor(snap.DiskTotalGiB),
+			}
+			var running []hostinfo.Job
+			if tracker != nil {
+				running = tracker.RunningJobs(context.Background())
+			}
+			h := snap.Headroom(res, running)
+			if availCPU := int(math.Floor(h.CPU)); availCPU > 0 && cpus > availCPU {
+				cpus = availCPU
+			}
+			if availMemMiB := int(math.Floor(h.MemGiB * 1024)); availMemMiB > 0 && memMiB > availMemMiB {
+				memMiB = availMemMiB
+			}
+			if availDiskGiB := int(math.Floor(h.DiskGiB)); availDiskGiB > 0 && diskGiB > availDiskGiB {
+				diskGiB = availDiskGiB
+			}
+		}
+	}
+	return max(1, cpus), max(512, memMiB), max(1, diskGiB)
+}
+
+func parsePositiveLabelInt(labels map[string]string, keys ...string) (int, bool) {
+	for _, k := range keys {
+		raw := strings.TrimSpace(labels[k])
+		if raw == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, probe hostinfo.Probe, tracker *hatchetMachineTracker) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
 	if backend == nil {
 		return nil
 	}
@@ -839,13 +1193,17 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) fu
 		if cfg.WorkerID != "" {
 			labels[machine.LabelWorker] = cfg.WorkerID
 		}
+		if strings.TrimSpace(ws.TenantID) != "" {
+			labels["ao.tenant_id"] = strings.TrimSpace(ws.TenantID)
+		}
+		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(cfg, ws, probe, tracker)
 		mspec := machine.Spec{
 			Name:    name,
 			Pack:    defaultPack,
 			User:    cfg.Smolvm.User,
-			CPUs:    2,
-			MemMiB:  2048,
-			DiskGiB: 20,
+			CPUs:    cpus,
+			MemMiB:  memMiB,
+			DiskGiB: diskGiB,
 			Labels:  labels,
 			Cgroup:  cg,
 		}
@@ -853,7 +1211,9 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) fu
 		if err != nil {
 			return nil, nil, fmt.Errorf("daemon: create %s machine for %s: %w", backend.Name(), id, err)
 		}
+		tracker.Track(name, m, cpus, memMiB, diskGiB)
 		cleanup := func() {
+			tracker.Untrack(name)
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			_ = m.Stop(cleanCtx)

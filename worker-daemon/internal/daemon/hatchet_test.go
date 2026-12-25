@@ -193,8 +193,8 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	if r == nil || r.Worker == nil {
 		t.Fatal("the daemon records the runtime it started")
 	}
-	if got := r.Worker.Actions(); len(got) != 5 {
-		t.Fatalf("the four engineering steps plus interactive:sandbox-lease are wired: %v", got)
+	if got := r.Worker.Actions(); len(got) < 17 {
+		t.Fatalf("expected all deliverable steps plus interactive:sandbox-lease wired, got %d: %v", len(got), got)
 	}
 	if r.Worker.WorkerID() != "w-worker-gpu-1" {
 		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
@@ -484,8 +484,8 @@ func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
 	if r.Steward != stRunner || r.Steward.ReleaseSteward() != wf {
 		t.Fatal("runtime did not record Steward runner")
 	}
-	if got := r.Worker.Actions(); len(got) != 9 {
-		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); !slices.Contains(got, "release-steward:collect_and_verify") || !slices.Contains(got, "engineering:execute_session") || !slices.Contains(got, "content:execute_session") || !slices.Contains(got, "support:execute_session") {
+		t.Fatalf("expected engineering, content, support, ops, interactive, and release-steward actions, got %d: %v", len(got), got)
 	}
 }
 
@@ -519,8 +519,8 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	if r == nil || r.Steward == nil || r.Steward.ReleaseSteward() == nil {
 		t.Fatal("expected Steward runner with ReleaseSteward loaded from config file")
 	}
-	if got := r.Worker.Actions(); len(got) != 10 {
-		t.Fatalf("expected 10 actions (4 engineering + 1 interactive + 1 ci-rehearsal + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); !slices.Contains(got, "ci-rehearsal:run_rehearsal") || !slices.Contains(got, "release-steward:stage_promotion") || !slices.Contains(got, "content:ship_deliverable") || !slices.Contains(got, "support:ship_deliverable") {
+		t.Fatalf("expected engineering, content, support, ops, interactive, ci-rehearsal, and release-steward actions, got %d: %v", len(got), got)
 	}
 
 	// Mismatched deploy_env in release_steward_config must fail closed.

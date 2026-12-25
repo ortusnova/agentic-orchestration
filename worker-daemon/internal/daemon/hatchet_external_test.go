@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
@@ -92,10 +91,33 @@ func TestRuntimeWiresEngineeringSteps(t *testing.T) {
 	if r == nil || r.Worker == nil {
 		t.Fatal("a Hatchet-configured daemon builds the worker")
 	}
-	got := strings.Join(sortedCopy(r.Worker.Actions()), ",")
-	want := "engineering:execute_session,engineering:prepare_workspace,engineering:ship_deliverable,engineering:verify_gate,interactive:sandbox-lease"
-	if got != want {
-		t.Fatalf("the four engineering steps plus interactive:sandbox-lease are wired:\n got %s\nwant %s", got, want)
+	got := sortedCopy(r.Worker.Actions())
+	for _, wantAction := range []string{
+		"engineering:prepare_workspace",
+		"engineering:execute_session",
+		"engineering:verify_gate",
+		"engineering:ship_deliverable",
+		"content:prepare_workspace",
+		"content:execute_session",
+		"content:verify_gate",
+		"content:ship_deliverable",
+		"support:prepare_workspace",
+		"support:execute_session",
+		"support:verify_gate",
+		"support:ship_deliverable",
+		"ops-triage:prepare_workspace",
+		"ops-triage:execute_session",
+		"ops-triage:verify_gate",
+		"ops-triage:ship_deliverable",
+		"ops-repair:prepare_workspace",
+		"ops-repair:execute_session",
+		"ops-repair:verify_gate",
+		"ops-repair:ship_deliverable",
+		"interactive:sandbox-lease",
+	} {
+		if !slices.Contains(got, wantAction) {
+			t.Fatalf("missing expected action %q in %v", wantAction, got)
+		}
 	}
 	if r.Worker.Labels().DeployEnv != "dev" {
 		t.Fatalf("the worker advertises its deploy_env: %+v", r.Worker.Labels())

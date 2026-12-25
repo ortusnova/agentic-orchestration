@@ -173,6 +173,9 @@ func (w *Worker) registerStepCancel(taskRunID string, cancel context.CancelCause
 	if w.cancels == nil {
 		w.cancels = map[string]context.CancelCauseFunc{}
 	}
+	if _, exists := w.cancels[taskRunID]; !exists {
+		w.stepOrder = append(w.stepOrder, taskRunID)
+	}
 	w.cancels[taskRunID] = cancel
 	w.mu.Unlock()
 }
@@ -183,7 +186,35 @@ func (w *Worker) unregisterStepCancel(taskRunID string) {
 	}
 	w.mu.Lock()
 	delete(w.cancels, taskRunID)
+	for i, id := range w.stepOrder {
+		if id == taskRunID {
+			w.stepOrder = append(w.stepOrder[:i], w.stepOrder[i+1:]...)
+			break
+		}
+	}
 	w.mu.Unlock()
+}
+
+// yieldNewestStep cancels the most recently started active step with
+// YieldFor(reason, workerID, resumeRef) under sustained host pressure.
+func (w *Worker) yieldNewestStep(ctx context.Context, reason string) string {
+	w.mu.Lock()
+	if len(w.stepOrder) == 0 {
+		w.mu.Unlock()
+		return ""
+	}
+	targetID := w.stepOrder[len(w.stepOrder)-1]
+	cancel := w.cancels[targetID]
+	w.mu.Unlock()
+	if cancel == nil {
+		return ""
+	}
+	var resumeRef string
+	if w.opts.OnPressureYield != nil {
+		resumeRef = strings.TrimSpace(w.opts.OnPressureYield(ctx, targetID, reason))
+	}
+	cancel(YieldFor(reason, w.opts.Config.WorkerID, resumeRef))
+	return targetID
 }
 
 func (w *Worker) cancelStep(taskRunID string) bool {
@@ -291,6 +322,9 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 
 	started := time.Now()
 	out, err := action.Run(stepCtx, in)
+	if cause := context.Cause(stepCtx); errors.Is(cause, ErrPressureYield) {
+		err = cause
+	}
 	if errors.Is(context.Cause(stepCtx), errEngineCancelled) {
 		if workerCtx.Err() == nil {
 			log.Info("step cancelled by engine", slog.Duration("took", time.Since(started)))

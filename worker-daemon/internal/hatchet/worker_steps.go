@@ -83,6 +83,18 @@ type Options struct {
 	DialOptions []grpc.DialOption
 	// Dial opens a connection; nil is grpc.NewClient.
 	Dial func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error)
+	// RunningJobs optionally returns live per-job resource accounting sampled
+	// from running sandboxes (via machine.ResourceMeter) so advertised Hatchet
+	// headroom deducts real active consumption instead of passing nil.
+	RunningJobs func(ctx context.Context) []hostinfo.Job
+	// PressureGate optionally supplies a shared stateful PSI + swap-in
+	// hysteresis gate. When nil, NewWorker builds one from cfg.PressureSettings().
+	PressureGate *hostinfo.PressureGate
+	// OnPressureYield optionally checkpoints the active step before cancelling
+	// it with YieldFor under sustained host pressure, returning a resume snapshot ref.
+	OnPressureYield func(ctx context.Context, taskRunID, reason string) string
+	// Now optionally supplies the clock for pressure hysteresis evaluation.
+	Now func() time.Time
 }
 
 // Worker is one Hatchet worker: it registers over Pomerium downstream_mtls,
@@ -110,7 +122,9 @@ type Worker struct {
 	advertisedDynamic      map[string]struct{}
 	lastPublishedWorkerID  string
 	lastPublishedLabels    map[string]*dispatcher.WorkerLabels
+	pressureGate           *hostinfo.PressureGate
 	cancels                map[string]context.CancelCauseFunc
+	stepOrder              []string
 	running                sync.WaitGroup
 
 	listenReset     chan struct{}
@@ -152,13 +166,34 @@ func NewWorker(opt Options) (*Worker, error) {
 	if err := missingToken(cfg.Hatchet.TokenFile); err != nil {
 		return nil, err
 	}
+	nowFn := opt.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	pg := opt.PressureGate
+	if pg == nil {
+		pcfg := cfg.PressureSettings()
+		pg = hostinfo.NewPressureGate(hostinfo.PressureConfig{
+			HighPct:           pcfg.HighPct,
+			RecoveryPct:       pcfg.RecoveryPct,
+			SwapInPagesPerSec: pcfg.SwapInPagesPerSec,
+			YieldAfter:        time.Duration(pcfg.YieldAfter.Nanoseconds()),
+		}, nowFn)
+	}
+	capLabels := BuildCapabilityLabels(cfg, snap)
+	var running []hostinfo.Job
+	if opt.RunningJobs != nil {
+		running = opt.RunningJobs(context.Background())
+	}
+	initLabels, _ := ApplyHeadroomWithRunning(cloneLabels(capLabels), cfg, snap, running, pg, nowFn())
 	return &Worker{
 		opts:                   opt,
 		log:                    opt.Log.With(slog.String("component", "hatchet-worker"), slog.String("deploy_env", cfg.DeployEnv)),
-		labels:                 BuildLabels(cfg, snap),
-		capability:             BuildCapabilityLabels(cfg, snap),
+		labels:                 initLabels,
+		capability:             capLabels,
 		baselineStateOverrides: map[string]string{},
 		advertisedDynamic:      map[string]struct{}{},
+		pressureGate:           pg,
 		slots:                  max(1, cfg.Slots(snap.CPUs, snap.MemTotalGiB)),
 		cancels:                map[string]context.CancelCauseFunc{},
 		listenReset:            make(chan struct{}, 1),
@@ -218,15 +253,41 @@ func (w *Worker) RefreshLabels() (WorkerLabels, error) {
 }
 
 // RefreshLabelsFrom re-advertises the host as the caller already read it,
-// for a heartbeat that probes once for both the daemon and the engine.
+// deducting live running-sandbox consumption and evaluating PSI hysteresis.
 func (w *Worker) RefreshLabelsFrom(snap hostinfo.Snapshot) WorkerLabels {
+	labels, _ := w.RefreshLabelsFromWithPressure(context.Background(), snap)
+	return labels
+}
+
+// RefreshLabelsFromWithPressure refreshes live headroom and PSI hysteresis
+// state from snap and returns both updated WorkerLabels and PressureState.
+func (w *Worker) RefreshLabelsFromWithPressure(ctx context.Context, snap hostinfo.Snapshot) (WorkerLabels, hostinfo.PressureState) {
+	var running []hostinfo.Job
+	if w.opts.RunningJobs != nil {
+		running = w.opts.RunningJobs(ctx)
+	}
+	nowFn := w.opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	w.mu.Lock()
-	fresh := ApplyHeadroom(cloneLabels(w.capability), w.opts.Config, snap)
+	fresh, pstate := ApplyHeadroomWithRunning(cloneLabels(w.capability), w.opts.Config, snap, running, w.pressureGate, nowFn())
 	w.applyBaselineOverridesLocked(&fresh)
 	w.labels = fresh
 	out := cloneLabels(fresh)
 	w.mu.Unlock()
-	return out
+	return out, pstate
+}
+
+// RefreshLabelsWithPressure snapshots the host, refreshes headroom/PSI
+// hysteresis, and returns both updated WorkerLabels and PressureState.
+func (w *Worker) RefreshLabelsWithPressure(ctx context.Context) (WorkerLabels, hostinfo.PressureState, error) {
+	snap, err := w.opts.Probe.Snapshot(w.opts.Config.DiskPath)
+	if err != nil {
+		return w.Labels(), hostinfo.PressureState{}, fmt.Errorf("hatchet: refresh the host's labels: %w", err)
+	}
+	labels, pstate := w.RefreshLabelsFromWithPressure(ctx, snap)
+	return labels, pstate, nil
 }
 
 func (w *Worker) applyBaselineOverridesLocked(l *WorkerLabels) {
@@ -634,9 +695,20 @@ func (w *Worker) heartbeatLoop(ctx context.Context, client dispatcher.Dispatcher
 			return
 		case <-t.C:
 		}
-		labels, rerr := w.RefreshLabels()
+		labels, pstate, rerr := w.RefreshLabelsWithPressure(ctx)
 		if rerr != nil && ctx.Err() == nil {
 			w.log.Warn("heartbeat keeps the labels it had", slog.String("error", Redact(rerr.Error())))
+		} else if pstate.ShouldYield {
+			if yieldedID := w.yieldNewestStep(ctx, pstate.DeferralReason); yieldedID != "" {
+				w.log.Warn("yielded active hatchet step under sustained host pressure",
+					slog.String("task_run", yieldedID),
+					slog.String("reason", pstate.DeferralReason),
+					slog.Duration("sustained_for", pstate.SustainedFor),
+				)
+				if w.pressureGate != nil {
+					w.pressureGate.MarkYielded()
+				}
+			}
 		}
 		// The engine's HeartbeatRequest carries no labels: the live
 		// headroom and pressure go to an engine that serves label
