@@ -3,7 +3,8 @@
 # `k8s-sandbox` workflow execution and steward workflows (`ops-triage`,
 # `planner-steward`, `spec-steward` live; `ops-repair` and `release-steward` dry_run: true).
 # Holds zero PostgreSQL credentials, zero master control-token, and zero upstream LLM provider keys:
-# receives only a least-privilege worker-operator-token and a tenant-scoped steward-token.
+# receives only a least-privilege worker-token (mint/OTLP/ACP sandbox register),
+# a tenant-pinned worker-operator-token (read-only planning/inbox), and a tenant-scoped steward-token.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -34,10 +35,10 @@ data:
         "review_gateway_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
         "forge_api_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
         "forge_git_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
-        "control_token_file": "/run/secrets/hatchet/steward-token",
+        "control_token_file": "/run/secrets/hatchet/worker-token",
         "acp_gateway": {
           "url": "http://ao-acp.ao-dev.svc.cluster.local:7692",
-          "token_file": "/run/secrets/hatchet/steward-token",
+          "token_file": "/run/secrets/hatchet/worker-token",
           "sandbox_mode": "http",
           "sandbox_url": "http://ao-acp.ao-dev.svc.cluster.local:7692/v1/sandbox/register"
         }
@@ -250,6 +251,8 @@ spec:
                 path: hatchet-api-token
               - key: hatchet-tenant-id
                 path: hatchet-tenant-id
+              - key: worker-token
+                path: worker-token
               - key: worker-operator-token
                 path: worker-operator-token
               - key: steward-token

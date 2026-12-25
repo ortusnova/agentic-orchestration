@@ -93,5 +93,5 @@ make dev-reload COMPONENT=config
 - **`agent-sandbox-system` namespace (`PodSecurity: restricted`):** official `kubernetes-sigs/agent-sandbox` controller (`v1.0.13`).
 - **`agent-sandboxes` namespace (`PodSecurity: restricted`):**
   - `SandboxTemplate/ao-sandbox-dev` (`readOnlyRootFilesystem: true`, UID/GID `1000`, `drop: [ALL]`, `automountServiceAccountToken: false`, `RuntimeDefault` seccomp, `NO_PROXY` limited strictly to loopback + `ao-egress`/`ao-acp`).
-  - `NetworkPolicy/sandbox-strict-egress` restricts sandbox egress strictly to DNS (`:53`), `ao-egress` (`:7691`), and `ao-acp` (`:7692`), blocking direct connections to `nono`, `postgres`, `openbao`, `hatchet-engine`, `fake-llm`, and `ao-control`.
-  - `SandboxWarmPool/ao-sandbox-warm` and unified `worker-daemon` holding zero master `control-token` (only least-privilege `worker-operator-token` + tenant-scoped minted `steward-token`).
+  - `NetworkPolicy/sandbox-strict-egress` declares strict sandbox egress to DNS (`:53`), `ao-egress` (`:7691`), and `ao-acp` (`:7692`), blocking direct connections to `nono`, `postgres`, `openbao`, `hatchet-engine`, `fake-llm`, and `ao-control` on NetworkPolicy-capable CNIs (Calico/Cilium) and serving as the declarative contract on stock `kind` (`kindnet`).
+  - `SandboxWarmPool/ao-sandbox-warm` and unified `worker-daemon` holding zero master `control-token` (only least-privilege `worker-token`, tenant-pinned `worker-operator-token`, and minted tenant-scoped `steward-token`).

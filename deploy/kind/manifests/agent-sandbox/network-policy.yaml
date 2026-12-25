@@ -1,6 +1,10 @@
 # Fail-closed Kubernetes NetworkPolicy isolating ephemeral agent sandboxes in
 # namespace `agent-sandboxes`.
 #
+# Enforced at the packet layer on NetworkPolicy-capable CNIs (Calico, Cilium,
+# etc.) and applied as the declarative isolation contract on stock kind
+# (`kindnet`, which does not enforce NetworkPolicy rules at L3/L4).
+#
 # Sandboxes may ONLY egress to:
 #   1. kube-dns (UDP/TCP :53) for service resolution
 #   2. ao-egress in namespace ao-dev (TCP :7691) for attempt-token-gated egress & LLM metering

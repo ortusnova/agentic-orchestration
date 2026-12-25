@@ -133,6 +133,7 @@ spec:
             - -acp-gateway-config=/etc/ao-acp/acp-gateway.json
             - -control-plane=http://ao-control.ao-dev.svc:8793
             - -control-token-file=/run/secrets/ao/control-token
+            - -worker-token-file=/run/secrets/ao/worker-token
             - -egress-url=http://ao-egress.ao-dev.svc:7691/v1/llm
             - -egress-token-file=/run/secrets/ao/control-token
             - -identity-header=X-Sortie-Worker-Identity
@@ -200,6 +201,8 @@ spec:
             items:
               - key: control-token
                 path: control-token
+              - key: worker-token
+                path: worker-token
               - key: openbao-token
                 path: openbao-token
         - name: state
