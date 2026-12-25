@@ -292,6 +292,25 @@ func (h *machineHandleAdapter) Destroy(ctx context.Context) error {
 	return h.machine.Delete(ctx)
 }
 
+// Machine returns the underlying [Machine] backing this fabric sandbox handle.
+func (h *machineHandleAdapter) Machine() Machine {
+	if h == nil {
+		return nil
+	}
+	return h.machine
+}
+
+// UnwrapMachine extracts the underlying [Machine] from a [fabric.SandboxHandle]
+// provisioned by [BackendRuntimeAdapter].
+func UnwrapMachine(handle fabric.SandboxHandle) (Machine, bool) {
+	if u, ok := handle.(interface{ Machine() Machine }); ok {
+		if m := u.Machine(); m != nil {
+			return m, true
+		}
+	}
+	return nil, false
+}
+
 func mergeEnvMaps(base, override map[string]string) []string {
 	if len(base) == 0 && len(override) == 0 {
 		return nil

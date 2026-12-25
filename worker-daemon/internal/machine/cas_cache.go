@@ -167,23 +167,36 @@ func (c *LocalFSCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writ
 
 	h := sha256.New()
 	var n int64
-	if dstFile, ok := dst.(*os.File); ok && tryReflink(dstFile, f) == nil {
+	dstFile, isFile := dst.(*os.File)
+	if isFile && tryReflink(dstFile, f) == nil {
 		// Reflink succeeded; verify SHA-256 directly over source bytes.
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = dstFile.Truncate(0)
+			_, _ = dstFile.Seek(0, io.SeekStart)
 			return fabric.CacheEntry{}, fmt.Errorf("machine: rewind local cache entry %s: %w", key.String(), err)
 		}
 		n, err = io.Copy(h, ctxReader{ctx: ctx, r: f})
 		if err != nil {
+			_ = dstFile.Truncate(0)
+			_, _ = dstFile.Seek(0, io.SeekStart)
 			return fabric.CacheEntry{}, fmt.Errorf("machine: hash reflinked cache entry %s: %w", key.String(), err)
 		}
 	} else {
 		n, err = io.Copy(io.MultiWriter(dst, h), ctxReader{ctx: ctx, r: f})
 		if err != nil {
+			if isFile && dstFile != nil {
+				_ = dstFile.Truncate(0)
+				_, _ = dstFile.Seek(0, io.SeekStart)
+			}
 			return fabric.CacheEntry{}, fmt.Errorf("machine: read local cache entry %s: %w", key.String(), err)
 		}
 	}
 	gotDigest := hex.EncodeToString(h.Sum(nil))
 	if digest != "" && !strings.EqualFold(gotDigest, digest) {
+		if isFile && dstFile != nil {
+			_ = dstFile.Truncate(0)
+			_, _ = dstFile.Seek(0, io.SeekStart)
+		}
 		return fabric.CacheEntry{}, fmt.Errorf("%w: local cache %s expected %s, got %s", fabric.ErrDigestMismatch, key.String(), digest, gotDigest)
 	}
 	c.touchAccess(relPath)
@@ -193,6 +206,12 @@ func (c *LocalFSCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writ
 		Size:   n,
 		Tier:   c.Name(),
 	}, nil
+}
+
+// GetToFile implements [fabric.FileCacheStore], preserving zero-copy CoW
+// reflink directly into dst when invoked through [fabric.TieredCache.Resolve].
+func (c *LocalFSCache) GetToFile(ctx context.Context, key fabric.CacheKey, dst *os.File) (fabric.CacheEntry, error) {
+	return c.Get(ctx, key, dst)
 }
 
 // Put implements [fabric.CacheStore], computing SHA-256 while writing to a
@@ -397,6 +416,9 @@ type HTTPCacheConfig struct {
 	Name string
 	// BearerToken optionally sets Authorization: Bearer <token> on requests.
 	BearerToken string
+	// TokenFunc optionally resolves a fresh bearer token per request (takes
+	// precedence over BearerToken).
+	TokenFunc func(ctx context.Context) (string, error)
 	// MaxBytes bounds GET response payload sizes. Defaults to DefaultHTTPCacheMaxBytes.
 	MaxBytes int64
 	// Client optionally overrides the HTTP client. Defaults to an http.Client
@@ -411,6 +433,7 @@ type HTTPCache struct {
 	baseURL     string
 	name        string
 	bearerToken string
+	tokenFunc   func(ctx context.Context) (string, error)
 	maxBytes    int64
 	client      *http.Client
 }
@@ -448,6 +471,7 @@ func NewHTTPCache(cfg HTTPCacheConfig) (*HTTPCache, error) {
 		baseURL:     strings.TrimRight(u.String(), "/"),
 		name:        name,
 		bearerToken: cfg.BearerToken,
+		tokenFunc:   cfg.TokenFunc,
 		maxBytes:    maxBytes,
 		client:      client,
 	}, nil
@@ -478,8 +502,8 @@ func (c *HTTPCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writer)
 	if err != nil {
 		return fabric.CacheEntry{}, fmt.Errorf("machine: build http cache GET request: %w", err)
 	}
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if err := c.applyAuth(ctx, req); err != nil {
+		return fabric.CacheEntry{}, fmt.Errorf("machine: http cache GET auth: %w", err)
 	}
 
 	resp, err := c.client.Do(req) // #nosec G704 -- URL is operator-configured and key segments are strictly validated and path-escaped
@@ -530,6 +554,24 @@ func (c *HTTPCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writer)
 	}, nil
 }
 
+func (c *HTTPCache) applyAuth(ctx context.Context, req *http.Request) error {
+	if c.tokenFunc != nil {
+		tok, err := c.tokenFunc(ctx)
+		if err != nil {
+			return err
+		}
+		tok = strings.TrimSpace(tok)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		return nil
+	}
+	if tok := strings.TrimSpace(c.bearerToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return nil
+}
+
 // Put implements [fabric.CacheStore] via HTTP PUT <baseURL>/<namespace>/<name>[/<digest>].
 // It spools the payload to a temporary file to compute and verify SHA-256 and
 // set an exact Content-Length before transmitting.
@@ -578,8 +620,8 @@ func (c *HTTPCache) Put(ctx context.Context, key fabric.CacheKey, src io.Reader)
 	req.ContentLength = n
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Content-SHA256", gotDigest)
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if err := c.applyAuth(ctx, req); err != nil {
+		return fabric.CacheEntry{}, fmt.Errorf("machine: http cache PUT auth: %w", err)
 	}
 
 	resp, err := c.client.Do(req) // #nosec G704 -- URL is operator-configured and key segments are strictly validated and path-escaped

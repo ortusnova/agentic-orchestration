@@ -20,6 +20,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/support"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -276,6 +277,7 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 			IdentityHeader: protocol.DefaultIdentityHeader,
 		},
 		SmallestJob: config.Size{CPU: 3, MemGiB: 4, DiskGiB: 30},
+		Smolvm:      config.Smolvm{Packs: map[string]string{"agent": "/packs/agent.smolmachine"}},
 		Hatchet: &config.Hatchet{
 			URL:              "https://hatchet.example",
 			TokenFile:        tokFile,
@@ -293,7 +295,9 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 		DiskTotalGiB:     500,
 		DiskAvailableGiB: 250,
 	}}
-	rt, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
+	// 1. Default runtime must NOT register unconfigured empty content/support/ops shells
+	//    and must NOT point an unauthenticated L2 cache at nonexistent /api/v1/cas.
+	rtDefault, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
 		WorkspaceRoot: filepath.Join(dir, "ws"),
 	}, HatchetWorkerOptions{
 		Probe:   probe,
@@ -301,11 +305,46 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 		Log:     quietLog(),
 	})
 	if err != nil {
-		t.Fatalf("NewHatchetRuntimeWith: %v", err)
+		t.Fatalf("NewHatchetRuntimeWith default: %v", err)
 	}
-	if rt.FabricRegistry == nil || rt.FabricCache == nil || rt.FabricJobs == nil {
+	if rtDefault.FabricRegistry == nil || rtDefault.FabricCache == nil || rtDefault.FabricJobs == nil {
 		t.Fatalf("expected Track 4 FabricRegistry, FabricCache, and FabricJobs wired: reg=%v cache=%v jobs=%v",
-			rt.FabricRegistry != nil, rt.FabricCache != nil, rt.FabricJobs != nil)
+			rtDefault.FabricRegistry != nil, rtDefault.FabricCache != nil, rtDefault.FabricJobs != nil)
+	}
+	if rtDefault.FabricCache.L2 != nil {
+		t.Fatalf("expected L2 cache nil when hatchet.cas_cache_url is unset, got %T", rtDefault.FabricCache.L2)
+	}
+	for _, kind := range []string{content.Kind, support.Kind, ops.Kind} {
+		if _, err := rtDefault.Deliverables.Get(kind); err == nil {
+			t.Errorf("unconfigured empty deliverable shell %q should not be auto-registered", kind)
+		}
+	}
+
+	// 2. Explicitly configured content/support/ops adapters ARE registered cleanly,
+	//    and explicit hatchet.cas_cache_url wires an authenticated L2 HTTPCache.
+	var casAuth string
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		casAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer casSrv.Close()
+	cfgWithCAS := cfg
+	hCopy := *cfg.Hatchet
+	hCopy.CASCacheURL = casSrv.URL
+	cfgWithCAS.Hatchet = &hCopy
+
+	rt, err := NewHatchetRuntimeWith(cfgWithCAS, EngineeringOptions{
+		WorkspaceRoot: filepath.Join(dir, "ws2"),
+	}, HatchetWorkerOptions{
+		Probe:   probe,
+		Backend: fb,
+		Content: &content.Adapter{Config: content.Config{WorkspaceRoot: filepath.Join(dir, "content-ws")}},
+		Support: &support.Adapter{Config: support.Config{WorkspaceRoot: filepath.Join(dir, "support-ws")}},
+		Ops:     &ops.Adapter{},
+		Log:     quietLog(),
+	})
+	if err != nil {
+		t.Fatalf("NewHatchetRuntimeWith configured adapters: %v", err)
 	}
 	for _, kind := range []string{engineering.Kind, content.Kind, support.Kind, ops.Kind} {
 		if _, err := rt.Deliverables.Get(kind); err != nil {
@@ -315,21 +354,38 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 	if rt.CIRehearsal == nil {
 		t.Error("expected CIRehearsal runner wired on smolvm backend")
 	}
+	if rt.FabricCache.L2 == nil {
+		t.Fatal("expected L2 HTTPCache wired when hatchet.cas_cache_url is set")
+	}
+	_, _ = rt.FabricCache.L2.Get(context.Background(), fabric.CacheKey{Namespace: "bundles", Name: "probe"}, &strings.Builder{})
+	if casAuth != "Bearer hatchet-tok" {
+		t.Fatalf("L2 CAS auth header = %q, want %q", casAuth, "Bearer hatchet-tok")
+	}
 
-	// Headroom-aware machine factory respects WorkstreamContext labels / SmallestJob instead of hardcoded 2/2048/20.
+	// 3. Live Track 4 FabricRegistry provisioning + unified trackingBackend across
+	//    engineering, interactive, and ci-rehearsal sandboxes.
 	tracker := newHatchetMachineTracker()
-	factory := defaultHatchetMachineFactory(cfg, fb, probe, tracker)
+	trackedFB := wrapTrackingBackend(fb, tracker)
+	fabricReg, err := machine.NewDefaultRuntimeRegistry(trackedFB, nil, true)
+	if err != nil {
+		t.Fatalf("NewDefaultRuntimeRegistry: %v", err)
+	}
+	factory := defaultHatchetMachineFactory(cfg, trackedFB, fabricReg, probe, tracker)
 	m, cleanup, err := factory(context.Background(), deliverable.WorkstreamContext{
 		TenantID:     "tenant-size",
 		WorkstreamID: "ws-sized",
 		Labels:       map[string]string{"cpu": "6", "mem_gib": "12", "disk_gib": "50"},
 	}, engineering.StorySpec{StoryID: "ST-1"}, deliverable.Workspace{RootDir: t.TempDir()})
 	if err != nil {
-		t.Fatalf("defaultHatchetMachineFactory: %v", err)
+		t.Fatalf("defaultHatchetMachineFactory via FabricRegistry: %v", err)
 	}
-	fm, ok := m.(*fakemachine.Machine)
+	tm, ok := m.(*trackedMachine)
 	if !ok {
-		t.Fatalf("expected *fakemachine.Machine, got %T", m)
+		t.Fatalf("expected *trackedMachine unwrapped from fabric handle, got %T", m)
+	}
+	fm, ok := tm.inner.(*fakemachine.Machine)
+	if !ok {
+		t.Fatalf("expected inner *fakemachine.Machine, got %T", tm.inner)
 	}
 	spec := fm.Spec()
 	if spec.CPUs != 6 || spec.MemMiB != 12*1024 || spec.DiskGiB != 50 || spec.Labels["ao.tenant_id"] != "tenant-size" {
@@ -338,12 +394,23 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 	if running := tracker.RunningJobs(context.Background()); len(running) != 1 {
 		t.Fatalf("expected 1 tracked running machine, got %d", len(running))
 	}
+	// Simulate an interactive or ci-rehearsal sandbox created directly on trackedFB:
+	extraM, err := trackedFB.Create(context.Background(), machine.Spec{
+		Name: "interactive-sess-1", Pack: "/packs/agent.smolmachine", CPUs: 2, MemMiB: 2048, DiskGiB: 10,
+	})
+	if err != nil {
+		t.Fatalf("trackedFB.Create interactive: %v", err)
+	}
+	if running := tracker.RunningJobs(context.Background()); len(running) != 2 {
+		t.Fatalf("expected 2 tracked running machines (engineering + interactive), got %d", len(running))
+	}
+	_ = extraM.Delete(context.Background())
 	cleanup()
 	if running := tracker.RunningJobs(context.Background()); len(running) != 0 {
 		t.Fatalf("expected 0 tracked running machines after cleanup, got %d", len(running))
 	}
 
-	// ACPGatewayExecutor MUST fail closed when MachineFactory == nil (no host OS execution fallback!).
+	// 4. ACPGatewayExecutor MUST fail closed when MachineFactory == nil (no host OS execution fallback!).
 	exec := &engineering.ACPGatewayExecutor{
 		GatewayURL:   "https://acp.example",
 		ControlToken: "tok",
@@ -357,5 +424,75 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 	}
 	if errors.Is(err, context.Canceled) {
 		t.Fatalf("unexpected context error: %v", err)
+	}
+}
+
+func TestGitEgressTokenFuncIncludesScopedForgeRepoGrant(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu     sync.Mutex
+		gotReq cp.TokenMintRequest
+	)
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != cp.TokenMintPath {
+			http.NotFound(w, r)
+			return
+		}
+		var req cp.TokenMintRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		gotReq = req
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cp.TokenMintResponse{
+			Token:     "egress-forge-tok",
+			ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+		})
+	}))
+	defer cpSrv.Close()
+
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "ctrl")
+	if err := os.WriteFile(tokFile, []byte("ctrl-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		WorkerID:  "worker-git-forge",
+		DeployEnv: "prod",
+		StateDir:  dir,
+		ControlPlane: config.ControlPlane{
+			URL:            cpSrv.URL,
+			IdentityHeader: protocol.DefaultIdentityHeader,
+		},
+		Hatchet: &config.Hatchet{
+			URL:              cpSrv.URL,
+			TokenFile:        tokFile,
+			ControlTokenFile: tokFile,
+			EgressURL:        "http://127.0.0.1:1", // unreachable proxy; token mint happens before clone
+			TenantID:         "tenant-forge",
+		},
+	}
+	mgr, err := defaultInteractiveLeaseManager(cfg, nil, &workspace.DirCheckpointStore{Dir: t.TempDir()}, cpSrv.Client(), quietLog())
+	if err != nil {
+		t.Fatalf("defaultInteractiveLeaseManager: %v", err)
+	}
+	// Materializing git:// triggers EgressTokenFunc before contacting the proxy.
+	_, _ = mgr.Workspaces().Materialize(context.Background(), workspace.Binding{
+		URI:       "git://github.com/acme/service@main",
+		Mode:      workspace.ModeReadWrite,
+		Principal: "user:dev",
+		SessionID: "sess-git-1",
+		TenantID:  "tenant-forge",
+	}, filepath.Join(dir, "ws-git"))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotReq.Flow != "egress" || gotReq.Forge == nil || len(gotReq.Forge.Repositories) != 1 {
+		t.Fatalf("expected forge repo grant in mint request, got %+v", gotReq)
+	}
+	repo := gotReq.Forge.Repositories[0]
+	if repo.Repository != "acme/service" || repo.Access != "write" || repo.Permissions["contents"] != "write" {
+		t.Fatalf("unexpected forge repo grant: %+v", repo)
 	}
 }

@@ -247,4 +247,55 @@ func TestLocalFSCacheReflinkAndBoundedLRUEviction(t *testing.T) {
 	if _, err := cache.Get(ctx, keyC, &buf); err != nil || !bytes.Equal(buf.Bytes(), dataC) {
 		t.Fatalf("expected newest entry C retained, err=%v data=%q", err, buf.String())
 	}
+
+	// TieredCache.Resolve into *os.File preserves FileCacheStore.GetToFile zero-copy path.
+	tc := &fabric.TieredCache{L1: cache}
+	resolvedPath := filepath.Join(t.TempDir(), "tiered-a.bin")
+	resolvedFile, err := os.Create(resolvedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryTiered, err := tc.Resolve(ctx, keyA, resolvedFile)
+	_ = resolvedFile.Close()
+	if err != nil {
+		t.Fatalf("TieredCache.Resolve into *os.File: %v", err)
+	}
+	if entryTiered.SHA256 != keyA.Digest || entryTiered.Tier != "L1:"+cache.Name() {
+		t.Fatalf("unexpected tiered entry: %+v", entryTiered)
+	}
+	gotTiered, err := os.ReadFile(resolvedPath)
+	if err != nil || !bytes.Equal(gotTiered, dataA) {
+		t.Fatalf("tiered resolved file = %q (err=%v), want %q", gotTiered, err, dataA)
+	}
+
+	// Corrupt cached file on disk -> Get into *os.File MUST return ErrDigestMismatch and leave dstFile truncated!
+	corruptCacheDir := filepath.Join(t.TempDir(), "corrupt-cas")
+	corruptCache, err := machine.NewLocalFSCache(corruptCacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corruptCache.Put(ctx, keyA, bytes.NewReader(dataA)); err != nil {
+		t.Fatal(err)
+	}
+	blobPath := filepath.Join(corruptCacheDir, keyA.Namespace, keyA.Name, keyA.Digest+".blob")
+	if err := os.WriteFile(blobPath, []byte("CORRUPTED!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badDstPath := filepath.Join(t.TempDir(), "bad-dst.bin")
+	badDst, err := os.Create(badDstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, getErr := corruptCache.Get(ctx, keyA, badDst)
+	_ = badDst.Close()
+	if !errors.Is(getErr, fabric.ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch on corrupted blob, got %v", getErr)
+	}
+	info, statErr := os.Stat(badDstPath)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("expected corrupted dstFile truncated to 0 bytes, got %d bytes", info.Size())
+	}
 }

@@ -1,7 +1,10 @@
 package engineering
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -18,6 +22,9 @@ import (
 // /api/v1/checkpoints/ endpoints via cp.BundleClient.
 type ControlPlaneBundles struct {
 	Client *cp.BundleClient
+	// Cache optionally backs immutable snapshot bundle fetches with the Track 4
+	// fabric TieredCache (L1 reflink/LRU + optional authenticated L2).
+	Cache *fabric.TieredCache
 }
 
 // FetchBundle implements BundleFetcher. When snapshotRef is non-empty, it
@@ -35,6 +42,27 @@ func (b *ControlPlaneBundles) FetchBundle(ctx context.Context, ws WorkstreamKey,
 	var query url.Values
 	if strings.TrimSpace(snapshotRef) == "" {
 		query = seedBundleQuery(firstNonEmpty(ws.Repository, ws.SourceRepo), ws.BaseBranch)
+		return b.streamToWithQuery(ctx, ns, key, query, w)
+	}
+	if b.Cache != nil {
+		sum := sha256.Sum256([]byte(string(ns) + ":" + key))
+		cacheKey := fabric.CacheKey{
+			Namespace: "bundles",
+			Name:      hex.EncodeToString(sum[:16]),
+		}
+		if _, err := b.Cache.Resolve(ctx, cacheKey, w); err == nil {
+			return nil
+		}
+		var buf bytes.Buffer
+		if err := b.streamToWithQuery(ctx, ns, key, nil, &buf); err != nil {
+			return err
+		}
+		payload := buf.Bytes()
+		_, _ = b.Cache.Publish(ctx, cacheKey, func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		})
+		_, err := w.Write(payload)
+		return err
 	}
 	return b.streamToWithQuery(ctx, ns, key, query, w)
 }

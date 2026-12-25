@@ -49,19 +49,65 @@ func TenantIDFromContext(ctx context.Context) string {
 // configured or failed closed.
 var ErrTokenMintUnavailable = errors.New("cp: token minting unavailable")
 
+// ForgeRepoGrant declares least-privilege repository access for a minted token,
+// wire-compatible with control-plane/internal/tokens.ForgeRepoGrant.
+type ForgeRepoGrant struct {
+	Repository  string            `json:"repository"`
+	Access      string            `json:"access,omitempty"`
+	Permissions map[string]string `json:"permissions,omitempty"`
+}
+
+// ForgeGrant attaches scoped forge repository grants to a minted token so
+// egress replicas can hydrate per-attempt forge credentials via
+// POST /api/v1/tokens/forge-token.
+type ForgeGrant struct {
+	Repositories []ForgeRepoGrant `json:"repositories,omitempty"`
+}
+
+// NewForgeRepoGrant constructs a least-privilege ForgeGrant for a single
+// repository ("owner/repo"). When write is false, read-only permissions are
+// granted; when write is true, contents and pull_requests write permissions
+// are included. Returns nil when repo is empty.
+func NewForgeRepoGrant(repo string, write bool) *ForgeGrant {
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return nil
+	}
+	access := "read"
+	perms := map[string]string{
+		"contents":      "read",
+		"pull_requests": "read",
+		"checks":        "read",
+		"statuses":      "read",
+	}
+	if write {
+		access = "write"
+		perms["contents"] = "write"
+		perms["pull_requests"] = "write"
+	}
+	return &ForgeGrant{
+		Repositories: []ForgeRepoGrant{{
+			Repository:  repo,
+			Access:      access,
+			Permissions: perms,
+		}},
+	}
+}
+
 // TokenMintRequest is the wire payload for POST /api/v1/tokens/mint.
 type TokenMintRequest struct {
-	TenantID     string   `json:"tenant_id,omitempty"`
-	Job          string   `json:"job,omitempty"`
-	Attempt      uint64   `json:"attempt,omitempty"`
-	Flow         string   `json:"flow"`
-	WorkstreamID string   `json:"workstream_id,omitempty"`
-	WorkClass    string   `json:"workclass,omitempty"`
-	AllowedMCP   []string `json:"allowed_mcp,omitempty"`
-	Principal    string   `json:"principal,omitempty"`
-	SessionID    string   `json:"session_id,omitempty"`
-	SessionMode  string   `json:"session_mode,omitempty"`
-	TTLSeconds   int64    `json:"ttl_seconds,omitempty"`
+	TenantID     string      `json:"tenant_id,omitempty"`
+	Job          string      `json:"job,omitempty"`
+	Attempt      uint64      `json:"attempt,omitempty"`
+	Flow         string      `json:"flow"`
+	WorkstreamID string      `json:"workstream_id,omitempty"`
+	WorkClass    string      `json:"workclass,omitempty"`
+	AllowedMCP   []string    `json:"allowed_mcp,omitempty"`
+	Principal    string      `json:"principal,omitempty"`
+	SessionID    string      `json:"session_id,omitempty"`
+	SessionMode  string      `json:"session_mode,omitempty"`
+	TTLSeconds   int64       `json:"ttl_seconds,omitempty"`
+	Forge        *ForgeGrant `json:"forge,omitempty"`
 }
 
 // TokenMintResponse is the wire response from POST /api/v1/tokens/mint.

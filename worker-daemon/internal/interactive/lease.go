@@ -228,6 +228,24 @@ func (m *LeaseManager) Active(sessionID string) (LeaseStatus, bool) {
 	return a.snapshot(), true
 }
 
+// ActiveSessionIDs returns a snapshot of all currently active interactive
+// session IDs on this worker (for graceful checkpointing on pressure yield).
+func (m *LeaseManager) ActiveSessionIDs() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.active) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(m.active))
+	for id := range m.active {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // Touch resets the idle hibernation timer for an active interactive lease.
 func (m *LeaseManager) Touch(sessionID string) error {
 	return m.sendControl(context.Background(), sessionID, controlRequest{op: opTouch})

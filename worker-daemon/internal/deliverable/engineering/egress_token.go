@@ -1,21 +1,19 @@
 package engineering
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 )
 
 const (
-	controlPlaneTokenMintPath = "/api/v1/tokens/mint" // #nosec G101 -- HTTP route path, not a credential
+	controlPlaneTokenMintPath = cp.TokenMintPath
 	defaultEgressMintTTL      = 10 * time.Minute
 	egressTokenRefreshLeeway  = 60 * time.Second
 )
@@ -169,93 +167,32 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 	}
 	m.mu.Unlock()
 
-	ctrlTok, err := m.controlToken()
-	if err != nil {
-		return "", err
-	}
-
 	ttl := m.TTL
 	if ttl <= 0 {
 		ttl = defaultEgressMintTTL
 	}
-	payload := map[string]any{
-		"job":         job,
-		"attempt":     attempt,
-		"flow":        "egress",
-		"ttl_seconds": max(int64(60), int64(ttl/time.Second)),
+	minter := &cp.TokenMinter{
+		BaseURL:        m.BaseURL,
+		HTTP:           m.HTTP,
+		TokenFile:      m.TokenFile,
+		BearerToken:    m.BearerToken,
+		IdentityHeader: m.IdentityHeader,
+		WorkerID:       m.WorkerID,
+		TenantID:       tenantID,
 	}
-	if tenantID != "" {
-		payload["tenant_id"] = tenantID
-	}
-	if wsID := strings.TrimSpace(scope.WorkstreamID); wsID != "" {
-		payload["workstream_id"] = wsID
-	}
-	if repo != "" {
-		perms := map[string]string{
-			"contents":      "read",
-			"pull_requests": "read",
-			"checks":        "read",
-			"statuses":      "read",
-		}
-		if scope.Write {
-			perms["contents"] = "write"
-			perms["pull_requests"] = "write"
-		}
-		payload["forge"] = map[string]any{
-			"repositories": []map[string]any{{
-				"repository":  repo,
-				"access":      access,
-				"permissions": perms,
-			}},
-		}
-	}
-
-	rawReq, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("engineering: marshal egress token mint request: %w", err)
-	}
-	endpoint := strings.TrimRight(strings.TrimSpace(m.BaseURL), "/") + controlPlaneTokenMintPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq)) // #nosec G704 -- operator-configured control-plane URL
-	if err != nil {
-		return "", fmt.Errorf("engineering: build egress token mint request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+ctrlTok)
-	if hdr := strings.TrimSpace(m.IdentityHeader); hdr != "" && strings.TrimSpace(m.WorkerID) != "" {
-		req.Header.Set(hdr, strings.TrimSpace(m.WorkerID))
-	}
-	if tenantID != "" {
-		req.Header.Set("X-Tenant-ID", tenantID)
-	}
-
-	client := m.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-	resp, err := client.Do(req) // #nosec G704 -- operator-configured control-plane URL
+	parsed, err := minter.Mint(ctx, cp.TokenMintRequest{
+		TenantID:     tenantID,
+		Job:          job,
+		Attempt:      attempt,
+		Flow:         "egress",
+		WorkstreamID: strings.TrimSpace(scope.WorkstreamID),
+		TTLSeconds:   max(int64(60), int64(ttl/time.Second)),
+		Forge:        cp.NewForgeRepoGrant(repo, scope.Write),
+	})
 	if err != nil {
 		return "", fmt.Errorf("engineering: mint egress token: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return "", fmt.Errorf("engineering: read egress token mint response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("engineering: mint egress token HTTP %d: %s", resp.StatusCode, redactSecret(strings.TrimSpace(string(rawResp)), ctrlTok))
-	}
-
-	var parsed struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
-	}
-	if err := json.Unmarshal(rawResp, &parsed); err != nil {
-		return "", fmt.Errorf("engineering: decode egress token mint response: %w", err)
-	}
 	tok := strings.TrimSpace(parsed.Token)
-	if tok == "" {
-		return "", errors.New("engineering: mint egress token returned empty token")
-	}
 	exp := parsed.ExpiresAt.UTC()
 	if exp.IsZero() {
 		exp = now.Add(ttl)
@@ -267,25 +204,6 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 	}
 	m.cache[key] = cachedEgressToken{token: tok, expiresAt: exp}
 	m.mu.Unlock()
-	return tok, nil
-}
-
-func (m *ControlPlaneEgressTokenMinter) controlToken() (string, error) {
-	if tok := strings.TrimSpace(m.BearerToken); tok != "" {
-		return tok, nil
-	}
-	if strings.TrimSpace(m.TokenFile) == "" {
-		return "", errors.New("engineering: control token file is required to mint egress tokens")
-	}
-	b, err := os.ReadFile(m.TokenFile) // #nosec G304 -- operator-configured control token path
-	if err != nil {
-		return "", fmt.Errorf("engineering: read control token for egress mint: %w", err)
-	}
-	tok := strings.TrimSpace(string(b))
-	clear(b)
-	if tok == "" {
-		return "", fmt.Errorf("engineering: control token file %s is empty", m.TokenFile)
-	}
 	return tok, nil
 }
 

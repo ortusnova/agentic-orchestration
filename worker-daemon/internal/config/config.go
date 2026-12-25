@@ -214,6 +214,11 @@ type Hatchet struct {
 	// (defaults to "/dav/spaces").
 	WebDAVSpacePrefix string `json:"webdav_space_prefix,omitempty"`
 
+	// CASCacheURL optionally sets a remote HTTP/S3-compatible L2 CAS endpoint
+	// used by the Track 4 fabric TieredCache. When unset, only the local L1
+	// reflink/LRU cache is used (never probing an unconfigured control-plane path).
+	CASCacheURL string `json:"cas_cache_url,omitempty"`
+
 	// CIRehearsalCommand optionally names a host-side executable and arguments
 	// (argv[0] must be an absolute path) that runs isolated ENV=vm CoW
 	// ci-rehearsal jobs on this worker instead of invoking the default
@@ -980,6 +985,7 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		ptr   *string
 	}{
 		{"hatchet.bundles_url", &h.BundlesURL},
+		{"hatchet.cas_cache_url", &h.CASCacheURL},
 		{"hatchet.egress_url", &h.EgressURL},
 		{"hatchet.review_gateway_url", &h.ReviewGatewayURL},
 		{"hatchet.webdav_url", &h.WebDAVURL},

@@ -166,6 +166,12 @@ type HatchetWorkerOptions struct {
 	OnPressureYield func(ctx context.Context, taskRunID, reason string) string
 	// Telemetry optionally overrides the shared Control-Plane-forwarded OTLP recorder.
 	Telemetry cp.SpanRecorder
+	// FabricRegistry optionally supplies a pre-built Track 4 RuntimeRegistry.
+	FabricRegistry *fabric.RuntimeRegistry
+	// FabricCache optionally supplies a pre-built Track 4 TieredCache.
+	FabricCache *fabric.TieredCache
+	// FabricJobs optionally supplies a pre-built Track 4 InProcessJobClient.
+	FabricJobs *InProcessJobClient
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -238,85 +244,85 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := deliverables.Register(adapter); err != nil {
 		return nil, err
 	}
-	contentAdapter := wopt.Content
-	if contentAdapter == nil {
-		contentAdapter = &content.Adapter{
-			Config: content.Config{
-				WorkspaceRoot: filepath.Join(cfg.StateDir, "content-workspaces"),
-			},
-			Telemetry: telemetryRecorder,
-			Log:       log.With(slog.String("deliverable", content.Kind)),
-		}
-	}
-	if err := deliverables.Register(contentAdapter); err != nil {
-		return nil, err
-	}
-	supportAdapter := wopt.Support
-	if supportAdapter == nil {
-		supportAdapter = &support.Adapter{
-			Config: support.Config{
-				WorkspaceRoot: filepath.Join(cfg.StateDir, "support-workspaces"),
-			},
-			Telemetry: &support.CPSpanRecorderAdapter{Recorder: telemetryRecorder},
-			Log:       log.With(slog.String("deliverable", support.Kind)),
-		}
-	}
-	if err := deliverables.Register(supportAdapter); err != nil {
-		return nil, err
-	}
-	opsAdapter := wopt.Ops
-	if opsAdapter == nil {
-		opsAdapter = &ops.Adapter{
-			Telemetry: &ops.CPSpanRecorderAdapter{Recorder: telemetryRecorder},
-			Log:       log.With(slog.String("deliverable", ops.Kind)),
-		}
-	}
-	if err := deliverables.Register(opsAdapter); err != nil {
-		return nil, err
-	}
-
 	steps, err := hatchet.EngineerSteps(deliverables)
 	if err != nil {
 		return nil, err
 	}
-	contentSteps, err := content.Steps(deliverables)
-	if err != nil {
-		return nil, err
-	}
-	steps = append(steps, contentSteps...)
-	supportSteps, err := support.Steps(deliverables)
-	if err != nil {
-		return nil, err
-	}
-	steps = append(steps, supportSteps...)
-	opsTriageSteps, err := ops.TriageSteps(deliverables)
-	if err != nil {
-		return nil, err
-	}
-	opsRepairSteps, err := ops.RepairSteps(deliverables)
-	if err != nil {
-		return nil, err
-	}
-	opsSteps := append(opsTriageSteps, opsRepairSteps...)
-	// If a steward runner is configured, it owns ops-triage:* / ops-repair:*;
-	// skip any duplicate action names cleanly.
-	stewardNames := map[string]struct{}{}
-	if wopt.Steward != nil {
-		for _, st := range wopt.Steward.Steps() {
-			stewardNames[st.Name] = struct{}{}
+
+	// Only register content, support, and ops Deliverable Adapters & Hatchet
+	// workflows when they are explicitly configured with real collaborators,
+	// and never let bare ops steps clobber Steward when Steward owns
+	// ops-triage / ops-repair.
+	contentAdapter := wopt.Content
+	if contentAdapter != nil {
+		if contentAdapter.Telemetry == nil {
+			contentAdapter.Telemetry = telemetryRecorder
 		}
-	}
-	for _, osStep := range opsSteps {
-		if _, dup := stewardNames[osStep.Name]; !dup {
-			steps = append(steps, osStep)
+		if err := deliverables.Register(contentAdapter); err != nil {
+			return nil, err
 		}
+		contentSteps, err := content.Steps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, contentSteps...)
+	}
+	supportAdapter := wopt.Support
+	if supportAdapter != nil {
+		if supportAdapter.Telemetry == nil && telemetryRecorder != nil {
+			supportAdapter.Telemetry = &support.CPSpanRecorderAdapter{Recorder: telemetryRecorder}
+		}
+		if err := deliverables.Register(supportAdapter); err != nil {
+			return nil, err
+		}
+		supportSteps, err := support.Steps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, supportSteps...)
+	}
+	opsAdapter := wopt.Ops
+	if opsAdapter != nil && wopt.Steward == nil {
+		if opsAdapter.Telemetry == nil && telemetryRecorder != nil {
+			opsAdapter.Telemetry = &ops.CPSpanRecorderAdapter{Recorder: telemetryRecorder}
+		}
+		if err := deliverables.Register(opsAdapter); err != nil {
+			return nil, err
+		}
+		opsTriageSteps, err := ops.TriageSteps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		opsRepairSteps, err := ops.RepairSteps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, opsTriageSteps...)
+		steps = append(steps, opsRepairSteps...)
+	} else if wopt.Steward != nil {
+		// Steward owns ops-triage / ops-repair; never register competing ops workflow definitions.
+		opsAdapter = nil
 	}
 
 	// Wire Track 4 Compute Fabric: RuntimeRegistry, TieredCache (L1 reflink/LRU + optional L2),
 	// and InProcessJobClient.
-	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(cfg, wopt.Backend, cpHTTP, log)
-	if err != nil {
-		return nil, err
+	fabricReg := wopt.FabricRegistry
+	fabricCache := wopt.FabricCache
+	fabricJobs := wopt.FabricJobs
+	if fabricReg == nil || fabricCache == nil || fabricJobs == nil {
+		builtReg, builtCache, builtJobs, err := buildFabricComponents(cfg, wopt.Backend, cpHTTP, log)
+		if err != nil {
+			return nil, err
+		}
+		if fabricReg == nil {
+			fabricReg = builtReg
+		}
+		if fabricCache == nil {
+			fabricCache = builtCache
+		}
+		if fabricJobs == nil {
+			fabricJobs = builtJobs
+		}
 	}
 
 	ckptStore := wopt.Checkpoints
@@ -464,6 +470,10 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := registry.Register(steps...); err != nil {
 		return nil, err
 	}
+	onPressureYield := wopt.OnPressureYield
+	if onPressureYield == nil && intMgr != nil {
+		onPressureYield = defaultPressureYieldCallback(intMgr, log)
+	}
 	worker, err = hatchet.NewWorker(hatchet.Options{
 		Config:          cfg,
 		Registry:        registry,
@@ -474,7 +484,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		DialOptions:     wopt.DialOptions,
 		RunningJobs:     wopt.RunningJobs,
 		PressureGate:    wopt.PressureGate,
-		OnPressureYield: wopt.OnPressureYield,
+		OnPressureYield: onPressureYield,
 		Telemetry:       telemetryRecorder,
 	})
 	if err != nil {
@@ -577,7 +587,7 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 				return err
 			}
 		}
-		if r.Ops != nil {
+		if r.Ops != nil && r.Steward == nil {
 			if err := r.registerCoreWorkflow(ctx, ops.WorkflowTriage, func(svc *hatchet.Services) error {
 				admin, err := svc.AdminService()
 				if err != nil {
@@ -768,25 +778,34 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		RepoDir: wsRoot,
 	}
 	tracker := newHatchetMachineTracker()
+	trackedBackend := wrapTrackingBackend(backend, tracker)
 	probe := &hostinfo.Sampler{
 		Slice:            cfg.CgroupSettings().Slice,
 		PackDir:          cfg.Smolvm.PackDir,
 		ConfiguredPacks:  cfg.Smolvm.Packs,
 		DisableBaselines: cfg.Backend == config.BackendK8sSandbox,
 	}
-	machineFactory := defaultHatchetMachineFactory(cfg, backend, probe, tracker)
+	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(cfg, trackedBackend, cpHTTP, log)
+	if err != nil {
+		return nil, err
+	}
+	bundles.Cache = fabricCache
+	machineFactory := defaultHatchetMachineFactory(cfg, trackedBackend, fabricReg, probe, tracker)
 	ckptStore, err := defaultCheckpointStore(cfg, cpHTTP, log)
 	if err != nil {
 		return nil, err
 	}
 
 	wopt := HatchetWorkerOptions{
-		TLS:         tlsConfig,
-		Log:         log,
-		Backend:     backend,
-		Checkpoints: ckptStore,
-		Probe:       probe,
-		RunningJobs: tracker.RunningJobs,
+		TLS:            tlsConfig,
+		Log:            log,
+		Backend:        trackedBackend,
+		Checkpoints:    ckptStore,
+		Probe:          probe,
+		RunningJobs:    tracker.RunningJobs,
+		FabricRegistry: fabricReg,
+		FabricCache:    fabricCache,
+		FabricJobs:     fabricJobs,
 	}
 	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
 	if err != nil {
@@ -1115,17 +1134,36 @@ func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *h
 			return nil, nil, nil, fmt.Errorf("daemon: init local CAS cache: %w", l1Err)
 		}
 		var l2 fabric.CacheStore
-		baseURL := strings.TrimSpace(cfg.ControlPlane.URL)
-		if cfg.Hatchet != nil && strings.TrimSpace(cfg.Hatchet.BundlesURL) != "" {
-			baseURL = strings.TrimSpace(cfg.Hatchet.BundlesURL)
+		casURL := ""
+		if cfg.Hatchet != nil {
+			casURL = strings.TrimSpace(cfg.Hatchet.CASCacheURL)
 		}
-		if baseURL != "" {
-			if httpCache, l2Err := machine.NewHTTPCache(machine.HTTPCacheConfig{
-				BaseURL: strings.TrimRight(baseURL, "/") + "/api/v1/cas",
-				Client:  cpHTTP,
-			}); l2Err == nil {
-				l2 = httpCache
+		if casURL != "" {
+			controlTok := strings.TrimSpace(resolveControlTokenFile(cfg))
+			var tokFunc func(context.Context) (string, error)
+			if controlTok != "" {
+				tokFunc = func(context.Context) (string, error) {
+					b, rerr := os.ReadFile(controlTok) // #nosec G304 -- operator-configured control token path
+					if rerr != nil {
+						return "", rerr
+					}
+					tok := strings.TrimSpace(string(b))
+					clear(b)
+					if tok == "" {
+						return "", fmt.Errorf("daemon: control token file %s is empty", controlTok)
+					}
+					return tok, nil
+				}
 			}
+			httpCache, l2Err := machine.NewHTTPCache(machine.HTTPCacheConfig{
+				BaseURL:   casURL,
+				TokenFunc: tokFunc,
+				Client:    cpHTTP,
+			})
+			if l2Err != nil {
+				return nil, nil, nil, fmt.Errorf("daemon: init remote L2 CAS cache: %w", l2Err)
+			}
+			l2 = httpCache
 		}
 		tieredCache = &fabric.TieredCache{L1: l1, L2: l2}
 	}
@@ -1201,8 +1239,8 @@ func parsePositiveLabelInt(labels map[string]string, keys ...string) (int, bool)
 	return 0, false
 }
 
-func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, probe hostinfo.Probe, tracker *hatchetMachineTracker) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
-	if backend == nil {
+func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fabricReg *fabric.RuntimeRegistry, probe hostinfo.Probe, tracker *hatchetMachineTracker) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
+	if backend == nil && (fabricReg == nil || len(fabricReg.Kinds()) == 0) {
 		return nil
 	}
 	prefix := cmp.Or(cfg.MachinePrefix, config.DefaultMachinePrefix)
@@ -1222,6 +1260,61 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, pr
 			labels["ao.tenant_id"] = strings.TrimSpace(ws.TenantID)
 		}
 		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(cfg, ws, probe, tracker)
+
+		// Route live sandbox provisioning through Track 4 fabric.RuntimeRegistry
+		// when registered so all capability selection & runtime adaptation flows
+		// through the canonical fabric SandboxRuntime contract.
+		if fabricReg != nil && len(fabricReg.Kinds()) > 0 {
+			var fabricCG *fabric.SandboxCgroup
+			if cg != nil {
+				fabricCG = &fabric.SandboxCgroup{
+					Slice:          cg.Slice,
+					CPUWeight:      cg.CPUWeight,
+					IOWeight:       cg.IOWeight,
+					Nice:           cg.Nice,
+					OOMScoreAdjust: cg.OOMScoreAdjust,
+					MemoryHighPct:  cg.MemoryHighPct,
+					MemTotalBytes:  cg.MemTotalBytes,
+				}
+			}
+			var preferred fabric.SandboxBackendKind
+			if cfg.Backend != "" {
+				preferred = fabric.SandboxBackendKind(cfg.Backend)
+			}
+			rt, rerr := fabricReg.Resolve(preferred, false)
+			if rerr != nil {
+				return nil, nil, fmt.Errorf("daemon: select fabric runtime for %s: %w", id, rerr)
+			}
+			handle, cerr := rt.Provision(ctx, fabric.SandboxCreateSpec{
+				Name:        name,
+				PackOrImage: defaultPack,
+				User:        cfg.Smolvm.User,
+				Resources: fabric.ComputeResources{
+					VCPUs:     cpus,
+					MemoryMiB: memMiB,
+					DiskMiB:   diskGiB * 1024,
+				},
+				Labels: labels,
+				Cgroup: fabricCG,
+			})
+			if cerr != nil {
+				return nil, nil, fmt.Errorf("daemon: create %s fabric sandbox for %s: %w", rt.Capabilities().Kind, id, cerr)
+			}
+			m, ok := machine.UnwrapMachine(handle)
+			if !ok {
+				m = &fabricHandleMachine{handle: handle}
+			}
+			tracker.Track(name, m, cpus, memMiB, diskGiB)
+			cleanup := func() {
+				tracker.Untrack(name)
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_ = handle.Stop(cleanCtx)
+				_ = handle.Destroy(cleanCtx)
+			}
+			return m, cleanup, nil
+		}
+
 		mspec := machine.Spec{
 			Name:    name,
 			Pack:    defaultPack,
@@ -1245,6 +1338,143 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, pr
 			_ = m.Delete(cleanCtx)
 		}
 		return m, cleanup, nil
+	}
+}
+
+// trackingBackend wraps any machine.Backend so every sandbox provisioned across
+// engineering (via FabricRegistry), interactive leases, and ci-rehearsal is
+// registered in hatchetMachineTracker for live ResourceMeter headroom deduction.
+type trackingBackend struct {
+	inner   machine.Backend
+	tracker *hatchetMachineTracker
+}
+
+func wrapTrackingBackend(b machine.Backend, tracker *hatchetMachineTracker) machine.Backend {
+	if b == nil || tracker == nil {
+		return b
+	}
+	if tb, ok := b.(*trackingBackend); ok && tb.tracker == tracker {
+		return b
+	}
+	return &trackingBackend{inner: b, tracker: tracker}
+}
+
+func (b *trackingBackend) Name() string                        { return b.inner.Name() }
+func (b *trackingBackend) Available(ctx context.Context) error { return b.inner.Available(ctx) }
+
+func (b *trackingBackend) Create(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
+	m, err := b.inner.Create(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	name := cmp.Or(m.Name(), spec.Name)
+	b.tracker.Track(name, m, spec.CPUs, spec.MemMiB, spec.DiskGiB)
+	return &trackedMachine{inner: m, name: name, tracker: b.tracker}, nil
+}
+
+func (b *trackingBackend) Reopen(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
+	ro, ok := b.inner.(machine.Reopener)
+	if !ok {
+		return nil, nil
+	}
+	m, err := ro.Reopen(ctx, spec)
+	if err != nil || m == nil {
+		return m, err
+	}
+	name := cmp.Or(m.Name(), spec.Name)
+	b.tracker.Track(name, m, spec.CPUs, spec.MemMiB, spec.DiskGiB)
+	return &trackedMachine{inner: m, name: name, tracker: b.tracker}, nil
+}
+
+func (b *trackingBackend) List(ctx context.Context) ([]machine.Listed, error) {
+	l, ok := b.inner.(machine.Lister)
+	if !ok {
+		return nil, nil
+	}
+	return l.List(ctx)
+}
+
+type trackedMachine struct {
+	inner   machine.Machine
+	name    string
+	tracker *hatchetMachineTracker
+}
+
+func (m *trackedMachine) Name() string { return m.inner.Name() }
+func (m *trackedMachine) Exec(ctx context.Context, e machine.Exec) (int, error) {
+	return m.inner.Exec(ctx, e)
+}
+func (m *trackedMachine) GuestAddr(forward string) string { return m.inner.GuestAddr(forward) }
+func (m *trackedMachine) Stop(ctx context.Context) error {
+	m.tracker.Untrack(m.name)
+	return m.inner.Stop(ctx)
+}
+func (m *trackedMachine) Delete(ctx context.Context) error {
+	m.tracker.Untrack(m.name)
+	return m.inner.Delete(ctx)
+}
+func (m *trackedMachine) ResourceStats(ctx context.Context) (machine.ResourceStats, error) {
+	if meter, ok := m.inner.(machine.ResourceMeter); ok {
+		return meter.ResourceStats(ctx)
+	}
+	return machine.ResourceStats{}, nil
+}
+
+type fabricHandleMachine struct {
+	handle fabric.SandboxHandle
+}
+
+func (m *fabricHandleMachine) Name() string                     { return m.handle.ID() }
+func (m *fabricHandleMachine) GuestAddr(string) string          { return "" }
+func (m *fabricHandleMachine) Stop(ctx context.Context) error   { return m.handle.Stop(ctx) }
+func (m *fabricHandleMachine) Delete(ctx context.Context) error { return m.handle.Destroy(ctx) }
+func (m *fabricHandleMachine) Exec(ctx context.Context, e machine.Exec) (int, error) {
+	env := make(map[string]string, len(e.Env))
+	for _, kv := range e.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	return m.handle.Exec(ctx, fabric.SandboxExecSpec{
+		Command: e.Argv,
+		WorkDir: e.Workdir,
+		Env:     env,
+		Stdin:   e.Stdin,
+		Stdout:  e.Stdout,
+		Stderr:  e.Stderr,
+	})
+}
+
+func defaultPressureYieldCallback(intMgr *interactive.LeaseManager, log *slog.Logger) func(ctx context.Context, taskRunID, reason string) string {
+	return func(ctx context.Context, taskRunID, reason string) string {
+		if intMgr == nil {
+			return ""
+		}
+		ids := intMgr.ActiveSessionIDs()
+		if len(ids) == 0 {
+			return ""
+		}
+		ckptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		var firstRef string
+		for _, sid := range ids {
+			ref, _, err := intMgr.Checkpoint(ckptCtx, sid, true)
+			if err != nil {
+				if log != nil {
+					log.Warn("pressure yield interactive checkpoint failed",
+						slog.String("session_id", sid),
+						slog.String("task_run_id", taskRunID),
+						slog.String("reason", reason),
+						slog.String("error", err.Error()),
+					)
+				}
+				continue
+			}
+			if firstRef == "" && strings.TrimSpace(ref) != "" {
+				firstRef = strings.TrimSpace(ref)
+			}
+		}
+		return firstRef
 	}
 }
 
@@ -1348,6 +1578,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				Principal:  strings.TrimSpace(binding.Principal),
 				SessionID:  strings.TrimSpace(binding.SessionID),
 				TTLSeconds: 900,
+				Forge:      cp.NewForgeRepoGrant(spec.RepoPath(), binding.Mode == workspace.ModeReadWrite),
 			})
 			if merr != nil {
 				return "", merr
