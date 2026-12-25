@@ -444,7 +444,7 @@ func TestMultiTenantWorkerTokenMintedFlowsEndToEnd(t *testing.T) {
 	if lerr := <-leaseErrCh; lerr != nil {
 		t.Fatalf("LeaseManager.RunLease returned error: %v", lerr)
 	}
-	_ = <-leaseDone
+	<-leaseDone
 
 	// Also exercise failure escalation through the exact wired callbacks from defaultInteractiveLeaseManager.
 	lm.Callbacks().OnLeaseEnded(ctx, interactive.LeaseResult{
