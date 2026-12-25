@@ -750,7 +750,7 @@ onto.Datum("session_profile") {
 
 onto.Datum("provider_route") {
     title = "LLM / ACP Provider Route"
-    statement = "Tenant-scoped LLM/ACP provider route entry persisted in `provider_routes` (`007_immutability_and_runtime_wiring.sql`) and layered onto gateway routing configuration (alias, provider, model, billing mode, priority, fallback alias)."
+    statement = "Tenant-scoped LLM/ACP provider route entry persisted in `provider_routes` (`007_immutability_and_runtime_wiring.sql`) that must govern live `cp_egress` and `acp_gateway` routing per `tenant_scoped_provider_routing_and_credentials` and `write_to_effect_control_plane_wiring` (alias, provider, model, billing mode, priority, fallback alias)."
     avoid = ["hardcoded_api_url"]
     owner = ref.component("acp_gateway")
     state = ref.component("api_store_tenant").state("tenant_ledger")

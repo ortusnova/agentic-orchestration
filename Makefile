@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames write-to-effect specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -15,9 +15,10 @@ test: ## Run every component's tests and the deploy kit's
 	@echo "== deploy: test"; $(MAKE) -s -C deploy test
 	@echo "== ci-scripts: test"; python3 .github/scripts/test_ci_changes.py
 	@echo "== ael-gates: test"; python3 .github/scripts/test_ael_gates.py
+	@echo "== write-to-effect: test"; python3 .github/scripts/test_write_to_effect.py
 	@echo "== ratchet-guard: test"; python3 .github/scripts/test_ratchet_guard.py
 
-lint: licenses no-placeholder no-personal-hostnames specs ael-check ## Lint every component, check licenses, placeholders, hostnames, specs, and AEL architecture gates
+lint: licenses no-placeholder no-personal-hostnames write-to-effect specs ael-check ## Lint every component, check licenses, placeholders, hostnames, write-to-effect, specs, and AEL architecture gates
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
 	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
 
@@ -34,6 +35,9 @@ no-placeholder: ## Fail if a tracked file spells smolvm's credential-placeholder
 
 no-personal-hostnames: ## Fail if a tracked source, config, or test file leaks personal hostnames, domains, or usernames
 	@python3 .github/scripts/check-no-personal-hostnames.py
+
+write-to-effect: ## Fail if any persisted catalog/policy/metering API resource has zero runtime consumers without an explicit .ael/ impl.Gap
+	@python3 .github/scripts/check-write-to-effect.py
 
 licenses: ## Check that each component ships the repository's LICENSE unchanged
 	@set -e; for c in $(COMPONENTS); do cmp -s LICENSE $$c/LICENSE || { echo "$$c/LICENSE differs from LICENSE"; exit 1; }; done; echo "licenses: ok"
