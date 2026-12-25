@@ -37,14 +37,19 @@ type deltaHeader struct {
 }
 
 func isFenceLine(line string, inFence bool, fenceChar byte, fenceLen int) (matched bool, nextIn bool, nextChar byte, nextLen int) {
-	m := reFence.FindStringSubmatch(line)
+	m := reFence.FindStringSubmatchIndex(line)
 	if m == nil {
 		return false, inFence, fenceChar, fenceLen
 	}
-	marker := m[1]
+	marker := line[m[2]:m[3]]
 	ch := marker[0]
 	n := len(marker)
 	if !inFence {
+		// Per CommonMark, an opening backtick fence's info string cannot contain
+		// backticks (e.g. ```inline``` is an inline code span, not a fence).
+		if ch == '`' && strings.ContainsRune(line[m[3]:], '`') {
+			return false, false, 0, 0
+		}
 		return true, true, ch, n
 	}
 	// Closing fence must use the same character and be at least as long, with
@@ -57,7 +62,57 @@ func isFenceLine(line string, inFence bool, fenceChar byte, fenceLen int) (match
 	return false, true, fenceChar, fenceLen
 }
 
-func collectSpecFiles(specsDir string) ([]string, error) {
+// verifyPathWithinBase verifies that targetPath (including after resolving any
+// existing symlinks) stays strictly within baseDir.
+func verifyPathWithinBase(baseDir, targetPath string) error {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return fmt.Errorf("resolve base directory: %w", err)
+	}
+	absBase = filepath.Clean(absBase)
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return fmt.Errorf("resolve target path: %w", err)
+	}
+	absTarget = filepath.Clean(absTarget)
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path escapes store root")
+	}
+
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("resolve base symlinks: %w", err)
+	}
+	cur := absTarget
+	for {
+		realCur, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			realRel, relErr := filepath.Rel(realBase, realCur)
+			if relErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+				return fmt.Errorf("path escapes store root via symlink")
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("resolve path symlinks: %w", err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == absBase {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+func collectSpecFiles(storeRoot, specsDir string) ([]string, error) {
+	if err := verifyPathWithinBase(storeRoot, specsDir); err != nil {
+		return nil, err
+	}
 	info, err := os.Stat(specsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -74,6 +129,9 @@ func collectSpecFiles(specsDir string) ([]string, error) {
 			return werr
 		}
 		if !d.IsDir() && d.Name() == "spec.md" {
+			if err := verifyPathWithinBase(storeRoot, p); err != nil {
+				return err
+			}
 			files = append(files, p)
 		}
 		return nil
@@ -103,36 +161,8 @@ func resolveStoreSubpath(baseDir string, relParts ...string) (string, error) {
 	absBase = filepath.Clean(absBase)
 	parts := append([]string{absBase}, relParts...)
 	target := filepath.Clean(filepath.Join(parts...))
-	rel, err := filepath.Rel(absBase, target)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path escapes store root")
-	}
-
-	realBase, err := filepath.EvalSymlinks(absBase)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return target, nil
-		}
-		return "", fmt.Errorf("resolve base symlinks: %w", err)
-	}
-	cur := target
-	for {
-		realCur, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			realRel, relErr := filepath.Rel(realBase, realCur)
-			if relErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
-				return "", fmt.Errorf("path escapes store root via symlink")
-			}
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("resolve path symlinks: %w", err)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur || parent == absBase {
-			break
-		}
-		cur = parent
+	if err := verifyPathWithinBase(absBase, target); err != nil {
+		return "", err
 	}
 	return target, nil
 }
@@ -346,7 +376,7 @@ func RequirementNames(storeRoot, change string) (map[string]map[string]struct{},
 		return nil, err
 	}
 	specsDir := filepath.Join(changeDir, "specs")
-	files, err := collectSpecFiles(specsDir)
+	files, err := collectSpecFiles(storeRoot, specsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +409,7 @@ func RequirementDetails(storeRoot, change string) (map[string][]Requirement, err
 		return nil, err
 	}
 	specsDir := filepath.Join(changeDir, "specs")
-	files, err := collectSpecFiles(specsDir)
+	files, err := collectSpecFiles(storeRoot, specsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +469,7 @@ func RenamedFrom(storeRoot, change string) (map[RenameKey]string, error) {
 		return nil, err
 	}
 	specsDir := filepath.Join(changeDir, "specs")
-	files, err := collectSpecFiles(specsDir)
+	files, err := collectSpecFiles(storeRoot, specsDir)
 	if err != nil {
 		return nil, err
 	}

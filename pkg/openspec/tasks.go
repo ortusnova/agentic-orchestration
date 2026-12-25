@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -92,7 +91,13 @@ func ReadTasks(storeRoot, change string) ([]TaskItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := filepath.Join(changeDir, TasksFile)
+	p, err := resolveStoreSubpath(changeDir, TasksFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyPathWithinBase(storeRoot, p); err != nil {
+		return nil, err
+	}
 	raw, err := os.ReadFile(p) // #nosec G304 -- validated change tasks.md path under store root
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

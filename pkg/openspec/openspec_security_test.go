@@ -268,6 +268,50 @@ func TestPathTraversalRejected(t *testing.T) {
 	if _, err := ChangeRequirements(root, "evil-change"); err == nil {
 		t.Fatal("ChangeRequirements followed symlink escaping storeRoot")
 	}
+
+	// File-level symlinks inside a valid change directory must also fail closed.
+	writeFixture(t, outside, "secret-tasks.md", "- [ ] 1.1 Leaked secret task\n")
+	nestedCapDir := filepath.Join(root, "openspec", "changes", "symlink-file-change", "specs", "cap")
+	if err := os.MkdirAll(nestedCapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "spec.md"), filepath.Join(nestedCapDir, "spec.md")); err != nil {
+		t.Skipf("symlink creation unsupported: %v", err)
+	}
+	if _, err := ChangeRequirements(root, "symlink-file-change"); err == nil {
+		t.Fatal("ChangeRequirements followed file-level symlink spec.md escaping storeRoot")
+	}
+	if _, err := RequirementNames(root, "symlink-file-change"); err == nil {
+		t.Fatal("RequirementNames followed file-level symlink spec.md escaping storeRoot")
+	}
+	if _, err := RenamedFrom(root, "symlink-file-change"); err == nil {
+		t.Fatal("RenamedFrom followed file-level symlink spec.md escaping storeRoot")
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret-tasks.md"), filepath.Join(root, "openspec", "changes", "symlink-file-change", "tasks.md")); err != nil {
+		t.Skipf("symlink creation unsupported: %v", err)
+	}
+	if _, err := ReadTasks(root, "symlink-file-change"); err == nil {
+		t.Fatal("ReadTasks followed file-level symlink tasks.md escaping storeRoot")
+	}
+}
+
+func TestInlineBacktickCodeNotTreatedAsFence(t *testing.T) {
+	tasksMD := "# Tasks\n\n" +
+		"```inline code span```\n" +
+		"- [ ] 1.1 Task after inline triple backticks\n" +
+		"- [x] 1.2 Second task\n"
+	items := ParseTasks(tasksMD, "demo")
+	if len(items) != 2 {
+		t.Fatalf("inline backtick line swallowed subsequent tasks: got %d (%+v), want 2", len(items), items)
+	}
+
+	specMD := "# cap\n\n## ADDED Requirements\n\n" +
+		"```inline code```\n\n" +
+		"### Requirement: After Inline Backticks\nMust still be parsed.\n"
+	headers := parseDeltaHeaders(specMD)
+	if len(headers) != 1 || headers[0].name != "After Inline Backticks" {
+		t.Fatalf("inline backtick line swallowed requirement header: got %+v", headers)
+	}
 }
 
 func TestParseTasksFencesAndNeutralTags(t *testing.T) {
