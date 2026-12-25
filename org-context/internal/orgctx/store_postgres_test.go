@@ -543,6 +543,57 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 		t.Fatalf("expected 0 hits for tenant-other, got %+v err=%v", hitsOther, err)
 	}
 
+	// Verify composite (tenant_id, id) PK/UNIQUE/FK constraints work for BOTH:
+	// (a) updating the migrated 'default' rows via ON CONFLICT(tenant_id, id) DO UPDATE
+	// (b) inserting colliding IDs for 'tenant-b' without PK collision!
+	if err := st.UpsertSource(ctx, ContextSource{
+		TenantID: DefaultTenantID, ID: "legacy", Name: "Legacy Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+	}); err != nil {
+		t.Fatalf("UpsertSource update migrated default row failed: %v", err)
+	}
+	if err := st.UpsertDocumentWithChunks(ctx, ContextDocument{
+		TenantID: DefaultTenantID, ID: "legacy:doc.md", SourceID: "legacy", ExternalID: "doc.md", Title: "Legacy Doc Updated", ACLScope: ScopePublic, Namespace: "default",
+	}, []ContextChunk{{
+		ID: "legacy:doc.md::chunk-0", ChunkIndex: 0, Content: "legacy deployment guide updated default", Embedding: []float64{1, 0, 0},
+	}}); err != nil {
+		t.Fatalf("UpsertDocumentWithChunks update migrated default row failed: %v", err)
+	}
+
+	if err := st.UpsertSource(ctx, ContextSource{
+		TenantID: "tenant-b", ID: "legacy", Name: "Tenant B Legacy", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+	}); err != nil {
+		t.Fatalf("UpsertSource colliding ID for tenant-b failed: %v", err)
+	}
+	if err := st.UpsertDocumentWithChunks(ctx, ContextDocument{
+		TenantID: "tenant-b", ID: "legacy:doc.md", SourceID: "legacy", ExternalID: "doc.md", Title: "Tenant B Doc", ACLScope: ScopePublic, Namespace: "default",
+	}, []ContextChunk{{
+		ID: "legacy:doc.md::chunk-0", ChunkIndex: 0, Content: "legacy deployment guide tenant-b", Embedding: []float64{1, 0, 0},
+	}}); err != nil {
+		t.Fatalf("UpsertDocumentWithChunks colliding ID for tenant-b failed: %v", err)
+	}
+
+	defSrc, err := st.GetSource(ctx, "legacy", defACL)
+	if err != nil || defSrc == nil || defSrc.Name != "Legacy Updated" {
+		t.Fatalf("GetSource(default, legacy) = %+v, err=%v", defSrc, err)
+	}
+	tbACL, _ := defACL.WithTenant("tenant-b")
+	tbSrc, err := st.GetSource(ctx, "legacy", tbACL)
+	if err != nil || tbSrc == nil || tbSrc.Name != "Tenant B Legacy" {
+		t.Fatalf("GetSource(tenant-b, legacy) = %+v, err=%v", tbSrc, err)
+	}
+	hitsDefAfter, err := st.FTSSearch(ctx, "legacy deployment", defACL, nil, 10)
+	if err != nil || len(hitsDefAfter) != 1 || !strings.Contains(hitsDefAfter[0].Chunk.Content, "updated default") {
+		t.Fatalf("FTSSearch(default after upgrade writes) = %+v, err=%v", hitsDefAfter, err)
+	}
+	hitsTBAfter, err := st.FTSSearch(ctx, "legacy deployment", tbACL, nil, 10)
+	if err != nil || len(hitsTBAfter) != 1 || !strings.Contains(hitsTBAfter[0].Chunk.Content, "tenant-b") {
+		t.Fatalf("FTSSearch(tenant-b after upgrade writes) = %+v, err=%v", hitsTBAfter, err)
+	}
+	vecTBAfter, err := st.VectorSearch(ctx, []float64{1, 0, 0}, tbACL, nil, 10)
+	if err != nil || len(vecTBAfter) != 1 || vecTBAfter[0].Chunk.TenantID != "tenant-b" {
+		t.Fatalf("VectorSearch(tenant-b after upgrade writes) = %+v, err=%v", vecTBAfter, err)
+	}
+
 	// Fail-closed empty TenantID checks on SQLite store as well.
 	emptyACL := CallerACL{Scopes: []string{ScopePublic}}
 	if _, err := st.GetSource(ctx, "legacy", emptyACL); err == nil {
@@ -556,6 +607,193 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	}
 	if err := st.UpsertSource(ctx, ContextSource{ID: "x", Name: "x", SourceType: "git", ACLScope: ScopePublic}); err == nil {
 		t.Fatal("SQLite UpsertSource allowed empty TenantID")
+	}
+}
+
+func TestPostgresPre003UpgradeToForceRLS(t *testing.T) {
+	// Verify real PostgreSQL in-place upgrade of populated pre-003 tables
+	// (after 001 + 002) via unmodified 003_multi_tenant.sql, then test both
+	// migrated 'default' rows and colliding IDs for 'tenant-b' under a
+	// NOSUPERUSER NOBYPASSRLS runtime role.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	adminDSN := strings.TrimSpace(os.Getenv("ORG_CONTEXT_TEST_POSTGRES_URL"))
+	if adminDSN == "" {
+		initdbPath, err := exec.LookPath("initdb")
+		if err != nil {
+			t.Skip("initdb not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
+		}
+		pgCtlPath, err := exec.LookPath("pg_ctl")
+		if err != nil {
+			t.Skip("pg_ctl not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
+		}
+		dataDir := filepath.Join(t.TempDir(), "pgdata-upgrade")
+		sockDir, err := os.MkdirTemp("", "ao-pgupg-*")
+		if err != nil {
+			t.Fatalf("create socket dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+		logFile := filepath.Join(t.TempDir(), "postgres.log")
+		if out, err := exec.CommandContext(ctx, initdbPath, "-D", dataDir, "-U", "pgadmin", "--auth=trust", "--no-sync", "--encoding=UTF8", "--locale=C").CombinedOutput(); err != nil {
+			t.Fatalf("initdb failed: %v\n%s", err, out)
+		}
+		opts := fmt.Sprintf("-k %s -h '' -p 5432 -F -c fsync=off -c synchronous_commit=off", sockDir)
+		if out, err := exec.CommandContext(ctx, pgCtlPath, "-D", dataDir, "-l", logFile, "-o", opts, "-w", "start").CombinedOutput(); err != nil {
+			logBytes, _ := os.ReadFile(logFile)
+			t.Fatalf("pg_ctl start failed: %v\n%s\n%s", err, out, logBytes)
+		}
+		t.Cleanup(func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stopCancel()
+			_ = exec.CommandContext(stopCtx, pgCtlPath, "-D", dataDir, "-m", "immediate", "stop").Run()
+		})
+		adminDSN = fmt.Sprintf("postgres://pgadmin@/postgres?host=%s&port=5432&sslmode=disable", sockDir)
+	}
+
+	adminPool, err := pgxpool.New(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("connect admin postgres: %v", err)
+	}
+	defer adminPool.Close()
+
+	dbName := fmt.Sprintf("orgctx_upg_%d", time.Now().UnixNano())
+	roleName := fmt.Sprintf("orgctx_upg_app_%d", time.Now().UnixNano())
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %s`, dbName)); err != nil {
+		t.Fatalf("create db: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE ROLE %s LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`, roleName)); err != nil {
+		t.Fatalf("create role: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		p, err := pgxpool.New(cleanCtx, adminDSN)
+		if err != nil {
+			return
+		}
+		defer p.Close()
+		_, _ = p.Exec(cleanCtx, fmt.Sprintf(`DROP DATABASE IF EXISTS %s WITH (FORCE)`, dbName))
+		_, _ = p.Exec(cleanCtx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleName))
+	})
+
+	dbAdminDSN := replacePGDBAndUser(adminDSN, "", dbName)
+	dbRuntimeDSN := replacePGDBAndUser(adminDSN, roleName, dbName)
+
+	var hasVector bool
+	if err := adminPool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name = 'vector')`).Scan(&hasVector); err != nil {
+		t.Fatalf("check pgvector: %v", err)
+	}
+
+	adminStore, err := NewPostgresStore(ctx, dbAdminDSN, 3)
+	if err != nil {
+		t.Fatalf("open admin store: %v", err)
+	}
+	defer func() { _ = adminStore.Close() }()
+
+	// Apply 001 + 002 ONLY (pre-003 schema).
+	migs, err := DiscoverMigrations(3)
+	if err != nil || len(migs) != 3 {
+		t.Fatalf("DiscoverMigrations: %v (%d)", err, len(migs))
+	}
+	sql001 := migs[0].SQL
+	if !hasVector {
+		sql001 = strings.ReplaceAll(sql001, "CREATE EXTENSION IF NOT EXISTS vector;", "-- pgvector unavailable")
+		sql001 = strings.ReplaceAll(sql001, "embedding   vector(3),", "embedding   TEXT,")
+		sql001 = strings.ReplaceAll(sql001, "CREATE INDEX IF NOT EXISTS idx_context_chunks_embedding_hnsw\n    ON context_chunks USING hnsw (embedding vector_cosine_ops);", "-- hnsw skipped")
+	}
+	if _, err := adminStore.pool.Exec(ctx, sql001); err != nil {
+		t.Fatalf("apply 001: %v", err)
+	}
+	if _, err := adminStore.pool.Exec(ctx, `INSERT INTO org_context_migrations (version, name, checksum) VALUES ($1, $2, $3)`, migs[0].Version, migs[0].Name, migs[0].Checksum); err != nil {
+		t.Fatalf("record 001: %v", err)
+	}
+	if _, err := adminStore.pool.Exec(ctx, migs[1].SQL); err != nil {
+		t.Fatalf("apply 002: %v", err)
+	}
+	if _, err := adminStore.pool.Exec(ctx, `INSERT INTO org_context_migrations (version, name, checksum) VALUES ($1, $2, $3)`, migs[1].Version, migs[1].Name, migs[1].Checksum); err != nil {
+		t.Fatalf("record 002: %v", err)
+	}
+
+	// Seed pre-003 rows (no tenant_id column yet!).
+	if _, err := adminStore.pool.Exec(ctx, `
+		INSERT INTO context_sources (id, name, source_type, uri, acl_scope, namespace)
+		VALUES ('pre003', 'Pre-003 Source', 'git', 'https://git.example/pre003', 'public', 'default');
+		INSERT INTO context_documents (id, source_id, external_id, title, uri, content_hash, acl_scope, namespace)
+		VALUES ('pre003:README.md', 'pre003', 'README.md', 'Pre-003 Guide', 'https://git.example/pre003#README.md', 'abc', 'public', 'default');
+		INSERT INTO context_chunks (id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace)
+		VALUES ('pre003:README.md::chunk-0', 'pre003:README.md', 'pre003', 0, 'Pre-003 upgraded deployment runbook', 5, 'public', 'default');
+	`); err != nil {
+		t.Fatalf("seed pre-003 rows: %v", err)
+	}
+
+	// Execute real 003_multi_tenant.sql via Migrate().
+	applied, err := adminStore.Migrate(ctx)
+	if err != nil || len(applied) != 1 || applied[0] != "003" {
+		t.Fatalf("Migrate(003) = %v, err=%v", applied, err)
+	}
+
+	// Grant minimal DML to NOSUPERUSER NOBYPASSRLS role and verify.
+	for _, stmt := range []string{
+		fmt.Sprintf(`GRANT USAGE ON SCHEMA public TO %s`, roleName),
+		fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %s`, roleName),
+	} {
+		if _, err := adminStore.pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("grant runtime privileges: %v", err)
+		}
+	}
+
+	rtStore, err := NewPostgresStore(ctx, dbRuntimeDSN, 3)
+	if err != nil {
+		t.Fatalf("open runtime store: %v", err)
+	}
+	defer func() { _ = rtStore.Close() }()
+
+	defACL, _ := CallerACLForPublic("", nil)
+	tbACL, _ := defACL.WithTenant("tenant-b")
+
+	// Migrated pre-003 rows work under 'default' and are hidden from 'tenant-b'.
+	srcDef, err := rtStore.GetSource(ctx, "pre003", defACL)
+	if err != nil || srcDef == nil || srcDef.TenantID != DefaultTenantID || srcDef.Name != "Pre-003 Source" {
+		t.Fatalf("GetSource(default, pre003) = %+v, err=%v", srcDef, err)
+	}
+	hitsDef, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", defACL, nil, 10)
+	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != DefaultTenantID {
+		t.Fatalf("FTSSearch(default) = %+v, err=%v", hitsDef, err)
+	}
+	hitsTBEmpty, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", tbACL, nil, 10)
+	if err != nil || len(hitsTBEmpty) != 0 {
+		t.Fatalf("FTSSearch(tenant-b before insert) expected 0 hits, got %+v err=%v", hitsTBEmpty, err)
+	}
+
+	// Colliding IDs for 'tenant-b' succeed cleanly under NOSUPERUSER NOBYPASSRLS.
+	if err := rtStore.UpsertSource(ctx, ContextSource{
+		TenantID: "tenant-b", ID: "pre003", Name: "Tenant B Source", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+	}); err != nil {
+		t.Fatalf("UpsertSource(tenant-b, colliding id): %v", err)
+	}
+	if err := rtStore.UpsertDocumentWithChunks(ctx, ContextDocument{
+		TenantID: "tenant-b", ID: "pre003:README.md", SourceID: "pre003", ExternalID: "README.md", Title: "Tenant B Guide", ACLScope: ScopePublic, Namespace: "default",
+	}, []ContextChunk{{
+		ID: "pre003:README.md::chunk-0", ChunkIndex: 0, Content: "Tenant B upgraded deployment runbook",
+	}}); err != nil {
+		t.Fatalf("UpsertDocumentWithChunks(tenant-b, colliding id): %v", err)
+	}
+
+	hitsTB, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", tbACL, nil, 10)
+	if err != nil || len(hitsTB) != 1 || hitsTB[0].Chunk.TenantID != "tenant-b" || !strings.Contains(hitsTB[0].Chunk.Content, "Tenant B") {
+		t.Fatalf("FTSSearch(tenant-b) = %+v, err=%v", hitsTB, err)
+	}
+	// Updating migrated 'default' row via ON CONFLICT(tenant_id, id) works cleanly too.
+	if err := rtStore.UpsertSource(ctx, ContextSource{
+		TenantID: DefaultTenantID, ID: "pre003", Name: "Pre-003 Source Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+	}); err != nil {
+		t.Fatalf("UpsertSource(default update): %v", err)
+	}
+	srcDefAfter, err := rtStore.GetSource(ctx, "pre003", defACL)
+	if err != nil || srcDefAfter == nil || srcDefAfter.Name != "Pre-003 Source Updated" {
+		t.Fatalf("GetSource(default updated) = %+v, err=%v", srcDefAfter, err)
 	}
 }
 

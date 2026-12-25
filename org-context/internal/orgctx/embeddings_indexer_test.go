@@ -167,7 +167,7 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 	if _, err := idx.IndexSource(ctx, shallowSrc); err != nil {
 		t.Fatalf("shallow IndexSource #1: %v", err)
 	}
-	clonedDir := filepath.Join(tmp, "workdir", "shallow-sample")
+	clonedDir := filepath.Join(tmp, "workdir", DefaultTenantID, "shallow-sample")
 	countOut, err := exec.Command("git", "-C", clonedDir, "rev-list", "--count", "HEAD").CombinedOutput()
 	if err != nil {
 		t.Fatalf("rev-list #1: %v (%s)", err, countOut)
@@ -195,6 +195,58 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(countOut2)); got != "1" {
 		t.Fatalf("expected shallow fetch depth 1, got %s commits", got)
+	}
+
+	// Multi-tenant workdir isolation: two tenants indexing distinct repositories
+	// with the exact same source.id ("shared-docs") must use isolated directories
+	// on disk and remain strictly isolated in the store.
+	originA := filepath.Join(tmp, "tenant-a-origin")
+	originB := filepath.Join(tmp, "tenant-b-origin")
+	for _, pair := range []struct {
+		dir, content string
+	}{
+		{originA, "# Tenant A Docs\n\nExclusive tenant-a secret handbook.\n"},
+		{originB, "# Tenant B Docs\n\nExclusive tenant-b secret handbook.\n"},
+	} {
+		if err := os.MkdirAll(pair.dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(pair.dir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(pair.dir, "GUIDE.md"), []byte(pair.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(pair.dir, "add", ".")
+		runGit(pair.dir, "commit", "-m", "init")
+	}
+
+	repA, err := idx.IndexSource(ctx, GitSourceConfig{TenantID: "tenant-a", ID: "shared-docs", RepoURL: originA, Branch: "main", ACLScope: ScopePublic})
+	if err != nil || repA.DocsIndexed != 1 {
+		t.Fatalf("IndexSource(tenant-a/shared-docs) = %+v, %v", repA, err)
+	}
+	repB, err := idx.IndexSource(ctx, GitSourceConfig{TenantID: "tenant-b", ID: "shared-docs", RepoURL: originB, Branch: "main", ACLScope: ScopePublic})
+	if err != nil || repB.DocsIndexed != 1 {
+		t.Fatalf("IndexSource(tenant-b/shared-docs) = %+v, %v", repB, err)
+	}
+	// Verify distinct on-disk directories preserve each tenant's files independently.
+	rawA, err := os.ReadFile(filepath.Join(tmp, "workdir", "tenant-a", "shared-docs", "GUIDE.md"))
+	if err != nil || !strings.Contains(string(rawA), "tenant-a") || strings.Contains(string(rawA), "tenant-b") {
+		t.Fatalf("tenant-a workdir polluted or missing: %q err=%v", rawA, err)
+	}
+	rawB, err := os.ReadFile(filepath.Join(tmp, "workdir", "tenant-b", "shared-docs", "GUIDE.md"))
+	if err != nil || !strings.Contains(string(rawB), "tenant-b") || strings.Contains(string(rawB), "tenant-a") {
+		t.Fatalf("tenant-b workdir polluted or missing: %q err=%v", rawB, err)
+	}
+	aclA, _ := CallerACLForPublic("", nil)
+	aclA, _ = aclA.WithTenant("tenant-a")
+	aclB, _ := CallerACLForPublic("", nil)
+	aclB, _ = aclB.WithTenant("tenant-b")
+	hitsA, err := store.FTSSearch(ctx, "secret handbook", aclA, nil, 10)
+	if err != nil || len(hitsA) != 1 || hitsA[0].Chunk.TenantID != "tenant-a" || !strings.Contains(hitsA[0].Chunk.Content, "tenant-a") {
+		t.Fatalf("tenant-a search = %+v, err=%v", hitsA, err)
+	}
+	hitsB, err := store.FTSSearch(ctx, "secret handbook", aclB, nil, 10)
+	if err != nil || len(hitsB) != 1 || hitsB[0].Chunk.TenantID != "tenant-b" || !strings.Contains(hitsB[0].Chunk.Content, "tenant-b") {
+		t.Fatalf("tenant-b search = %+v, err=%v", hitsB, err)
 	}
 }
 

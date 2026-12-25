@@ -363,8 +363,7 @@ func (s *PostgresContextStore) reconcileEmbeddingDimension(ctx context.Context, 
 	}
 	stmts := []string{
 		`DROP INDEX IF EXISTS idx_context_chunks_embedding_hnsw`,
-		`UPDATE context_chunks SET embedding = NULL WHERE embedding IS NOT NULL`,
-		fmt.Sprintf(`ALTER TABLE context_chunks ALTER COLUMN embedding TYPE vector(%d)`, s.embeddingDim),
+		fmt.Sprintf(`ALTER TABLE context_chunks ALTER COLUMN embedding TYPE vector(%d) USING NULL`, s.embeddingDim),
 		`CREATE INDEX IF NOT EXISTS idx_context_chunks_embedding_hnsw ON context_chunks USING hnsw (embedding vector_cosine_ops)`,
 	}
 	for _, stmt := range stmts {

@@ -277,10 +277,10 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	}
 	rep := IndexReport{SourceID: src.ID}
 
-	if err := os.MkdirAll(idx.workdir, 0o700); err != nil {
-		return rep, &IndexerError{Message: "create workdir", Err: err}
+	repoDir := filepath.Join(idx.workdir, src.TenantID, src.ID)
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o700); err != nil {
+		return rep, &IndexerError{Message: "create tenant workdir", Err: err}
 	}
-	repoDir := filepath.Join(idx.workdir, src.ID)
 	token := idx.resolveGitToken(src)
 	if token != "" {
 		idx.redactor.AddSecrets(token)

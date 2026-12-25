@@ -153,12 +153,13 @@ CREATE INDEX IF NOT EXISTS idx_context_chunks_tenant_doc ON context_chunks (tena
 CREATE INDEX IF NOT EXISTS idx_context_chunks_tenant_source ON context_chunks (tenant_id, source_id);
 `
 
-func (s *SQLiteContextStore) tableHasColumn(ctx context.Context, table, column string) (bool, error) {
+func (s *SQLiteContextStore) tableInfoColumns(ctx context.Context, table string) (hasTenantCol, hasCompositePK bool, err error) {
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = rows.Close() }()
+	var tenantPK, idPK bool
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -166,13 +167,112 @@ func (s *SQLiteContextStore) tableHasColumn(ctx context.Context, table, column s
 		var dflt sql.NullString
 		var pk int
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return false, err
+			return false, false, err
 		}
-		if strings.EqualFold(name, column) {
-			return true, nil
+		if strings.EqualFold(name, "tenant_id") {
+			hasTenantCol = true
+			if pk > 0 {
+				tenantPK = true
+			}
+		}
+		if strings.EqualFold(name, "id") && pk > 0 {
+			idPK = true
 		}
 	}
-	return false, rows.Err()
+	return hasTenantCol, tenantPK && idPK, rows.Err()
+}
+
+func (s *SQLiteContextStore) rebuildLegacyTablesForMultiTenant(ctx context.Context, srcHasTenant, docHasTenant, chunkHasTenant bool) error {
+	// PRAGMA foreign_keys must be toggled outside a transaction in SQLite.
+	if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return &StoreError{Message: "disable sqlite foreign_keys for legacy upgrade", Err: err}
+	}
+	defer func() {
+		_, _ = s.db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return &StoreError{Message: "begin sqlite legacy upgrade tx", Err: err}
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		DROP TRIGGER IF EXISTS context_chunks_ai;
+		DROP TRIGGER IF EXISTS context_chunks_ad;
+		DROP TRIGGER IF EXISTS context_chunks_au;
+		DROP TABLE IF EXISTS context_chunks_fts;
+		ALTER TABLE context_chunks RENAME TO context_chunks_legacy;
+		ALTER TABLE context_documents RENAME TO context_documents_legacy;
+		ALTER TABLE context_sources RENAME TO context_sources_legacy;
+	`); err != nil {
+		return &StoreError{Message: "rename legacy sqlite tables", Err: err}
+	}
+
+	if _, err := tx.ExecContext(ctx, sqliteSchema); err != nil {
+		return &StoreError{Message: "create multi-tenant sqlite tables", Err: err}
+	}
+
+	tenantExpr := func(hasCol bool) string {
+		if hasCol {
+			return `COALESCE(NULLIF(trim(tenant_id), ''), 'default')`
+		}
+		return `'default'`
+	}
+
+	copyStmts := []string{
+		fmt.Sprintf(`
+			INSERT INTO context_sources (tenant_id, id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at)
+			SELECT %s, id, name, source_type, uri, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_sources_legacy
+		`, tenantExpr(srcHasTenant)),
+		fmt.Sprintf(`
+			INSERT INTO context_documents (tenant_id, id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at)
+			SELECT %s, id, source_id, external_id, title, uri, content_hash, acl_scope, namespace, space_id, owner_principal, allowed_groups, metadata, created_at, updated_at
+			FROM context_documents_legacy
+		`, tenantExpr(docHasTenant)),
+		fmt.Sprintf(`
+			INSERT INTO context_chunks (tenant_id, id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, embedding_json, metadata, created_at, updated_at)
+			SELECT %s, id, document_id, source_id, chunk_index, content, token_count, acl_scope, namespace, space_id, owner_principal, allowed_groups, embedding_json, metadata, created_at, updated_at
+			FROM context_chunks_legacy
+		`, tenantExpr(chunkHasTenant)),
+	}
+	for _, stmt := range copyStmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return &StoreError{Message: "copy legacy sqlite rows into multi-tenant schema", Err: err}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DROP TABLE context_chunks_legacy;
+		DROP TABLE context_documents_legacy;
+		DROP TABLE context_sources_legacy;
+	`); err != nil {
+		return &StoreError{Message: "drop legacy sqlite tables", Err: err}
+	}
+
+	if _, err := tx.ExecContext(ctx, sqliteFTSSchema); err != nil {
+		return &StoreError{Message: "recreate sqlite fts schema", Err: err}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO context_chunks_fts(tenant_id, chunk_id, content) SELECT tenant_id, id, content FROM context_chunks`); err != nil {
+		return &StoreError{Message: "repopulate sqlite fts table", Err: err}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return &StoreError{Message: "commit sqlite legacy upgrade", Err: err}
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		return &StoreError{Message: "re-enable sqlite foreign_keys", Err: err}
+	}
+	rows, err := s.db.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return &StoreError{Message: "check sqlite foreign keys after upgrade", Err: err}
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return &StoreError{Message: "sqlite foreign_key_check failed after multi-tenant upgrade"}
+	}
+	return rows.Err()
 }
 
 func (s *SQLiteContextStore) Migrate(ctx context.Context) ([]string, error) {
@@ -182,45 +282,51 @@ func (s *SQLiteContextStore) Migrate(ctx context.Context) ([]string, error) {
 		return nil, &StoreError{Message: "apply sqlite schema", Err: err}
 	}
 
-	// Safely migrate any pre-003 SQLite tables missing tenant_id.
-	for _, tbl := range []string{"context_sources", "context_documents", "context_chunks"} {
-		hasCol, err := s.tableHasColumn(ctx, tbl, "tenant_id")
-		if err != nil {
-			return nil, &StoreError{Message: "inspect sqlite table " + tbl, Err: err}
-		}
-		if !hasCol {
-			stmt := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'`, tbl)
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-				return nil, &StoreError{Message: "add tenant_id column to " + tbl, Err: err}
-			}
-		}
+	// Safely rebuild any pre-003 SQLite tables lacking composite (tenant_id, id)
+	// primary/foreign/unique keys inside a single transaction while preserving
+	// all existing rows under DefaultTenantID.
+	srcHasTenant, srcCompositePK, err := s.tableInfoColumns(ctx, "context_sources")
+	if err != nil {
+		return nil, &StoreError{Message: "inspect sqlite table context_sources", Err: err}
 	}
-
-	// Ensure FTS5 virtual table and triggers carry tenant_id. If an existing
-	// pre-003 FTS5 table lacks tenant_id, rebuild and repopulate it cleanly.
-	var ftsTableSQL sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'context_chunks_fts'`).Scan(&ftsTableSQL)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, &StoreError{Message: "inspect sqlite fts table", Err: err}
+	docHasTenant, docCompositePK, err := s.tableInfoColumns(ctx, "context_documents")
+	if err != nil {
+		return nil, &StoreError{Message: "inspect sqlite table context_documents", Err: err}
 	}
-	if ftsTableSQL.Valid && !strings.Contains(strings.ToLower(ftsTableSQL.String), "tenant_id") {
-		if _, err := s.db.ExecContext(ctx, `
-			DROP TRIGGER IF EXISTS context_chunks_ai;
-			DROP TRIGGER IF EXISTS context_chunks_ad;
-			DROP TRIGGER IF EXISTS context_chunks_au;
-			DROP TABLE IF EXISTS context_chunks_fts;
-		`); err != nil {
-			return nil, &StoreError{Message: "rebuild legacy sqlite fts table", Err: err}
-		}
-		if _, err := s.db.ExecContext(ctx, sqliteFTSSchema); err != nil {
-			return nil, &StoreError{Message: "recreate sqlite fts schema", Err: err}
-		}
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO context_chunks_fts(tenant_id, chunk_id, content) SELECT tenant_id, id, content FROM context_chunks`); err != nil {
-			return nil, &StoreError{Message: "repopulate sqlite fts table", Err: err}
+	chunkHasTenant, chunkCompositePK, err := s.tableInfoColumns(ctx, "context_chunks")
+	if err != nil {
+		return nil, &StoreError{Message: "inspect sqlite table context_chunks", Err: err}
+	}
+	if !srcCompositePK || !docCompositePK || !chunkCompositePK {
+		if err := s.rebuildLegacyTablesForMultiTenant(ctx, srcHasTenant, docHasTenant, chunkHasTenant); err != nil {
+			return nil, err
 		}
 	} else {
-		if _, err := s.db.ExecContext(ctx, sqliteFTSSchema); err != nil {
-			return nil, &StoreError{Message: "apply sqlite fts schema", Err: err}
+		// Ensure FTS5 virtual table and triggers carry tenant_id.
+		var ftsTableSQL sql.NullString
+		err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'context_chunks_fts'`).Scan(&ftsTableSQL)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, &StoreError{Message: "inspect sqlite fts table", Err: err}
+		}
+		if ftsTableSQL.Valid && !strings.Contains(strings.ToLower(ftsTableSQL.String), "tenant_id") {
+			if _, err := s.db.ExecContext(ctx, `
+				DROP TRIGGER IF EXISTS context_chunks_ai;
+				DROP TRIGGER IF EXISTS context_chunks_ad;
+				DROP TRIGGER IF EXISTS context_chunks_au;
+				DROP TABLE IF EXISTS context_chunks_fts;
+			`); err != nil {
+				return nil, &StoreError{Message: "rebuild legacy sqlite fts table", Err: err}
+			}
+			if _, err := s.db.ExecContext(ctx, sqliteFTSSchema); err != nil {
+				return nil, &StoreError{Message: "recreate sqlite fts schema", Err: err}
+			}
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO context_chunks_fts(tenant_id, chunk_id, content) SELECT tenant_id, id, content FROM context_chunks`); err != nil {
+				return nil, &StoreError{Message: "repopulate sqlite fts table", Err: err}
+			}
+		} else {
+			if _, err := s.db.ExecContext(ctx, sqliteFTSSchema); err != nil {
+				return nil, &StoreError{Message: "apply sqlite fts schema", Err: err}
+			}
 		}
 	}
 
