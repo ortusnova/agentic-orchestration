@@ -305,21 +305,24 @@ PY
     -llm-job-max-tokens=100 > "$workdir/egress.log" 2>&1 &
   LIVE_PIDS+=("$!")
 
-  # Wait for nono and ao-egress readiness.
-  python3 - "$nono_port" "$egress_port" <<'PY'
+  # Wait for mock upstream/control-plane, nono, and ao-egress readiness.
+  python3 - "$upstream_port" "$cp_port" "$nono_port" "$egress_port" <<'PY'
 import socket, sys, time, urllib.request
-nono_port, egress_port = int(sys.argv[1]), int(sys.argv[2])
+upstream_port, cp_port, nono_port, egress_port = (int(a) for a in sys.argv[1:5])
 deadline = time.time() + 20
+last_err = None
 while time.time() < deadline:
     try:
-        with socket.create_connection(("127.0.0.1", nono_port), timeout=1):
-            pass
+        for port in (upstream_port, cp_port, nono_port):
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                pass
         with urllib.request.urlopen(f"http://127.0.0.1:{egress_port}/readyz", timeout=1) as resp:
             if resp.status == 200:
                 sys.exit(0)
-    except Exception:
+    except Exception as exc:
+        last_err = exc
         time.sleep(0.2)
-raise SystemExit("timed out waiting for nono and ao-egress readiness")
+raise SystemExit(f"timed out waiting for mock upstream/cp, nono, and ao-egress readiness: {last_err}")
 PY
 
   # 5. Execute all 4 live security assertions.
