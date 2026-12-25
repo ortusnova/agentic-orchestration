@@ -376,6 +376,7 @@ func TestACPBrokerStarterBindsAllInterfacesAndAdvertisesPodIP(t *testing.T) {
 			return nil, false
 		},
 		ControlPlaneURL: "http://ao-control:8793",
+		BearerToken:     "scoped-session-tok",
 		EgressURL:       "http://ao-egress:7691",
 		ACPURL:          "http://ao-acp:7692",
 	})

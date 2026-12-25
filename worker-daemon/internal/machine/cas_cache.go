@@ -8,11 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
@@ -37,31 +41,68 @@ var (
 )
 
 // LocalFSCache implements [fabric.CacheStore] backed by a local filesystem
-// directory tree with fail-closed key validation, atomic temp-file + rename
-// writes, and SHA-256 verification.
+// directory tree with fail-closed key validation, Linux FICLONE CoW reflink
+// acceleration (with transparent io.Copy fallback), atomic temp-file + rename
+// writes, SHA-256 verification, and bounded LRU max-size eviction.
 //
 // Artifacts are stored under:
 //   - <root>/<namespace>/<name>/<digest>.blob when key.Digest is non-empty
 //   - <root>/<namespace>/<name>.blob when key.Digest is empty
 type LocalFSCache struct {
-	root string
-	name string
+	root     string
+	name     string
+	maxBytes int64
+
+	lruMu  sync.Mutex
+	lruSeq uint64
+	access map[string]uint64
 }
 
-// NewLocalFSCache creates a [LocalFSCache] rooted at root.
+// NewLocalFSCache creates a [LocalFSCache] rooted at root with unbounded size.
 func NewLocalFSCache(root string) (*LocalFSCache, error) {
+	return NewLocalFSCacheWithLimit(root, 0)
+}
+
+// NewLocalFSCacheWithLimit creates a [LocalFSCache] rooted at root with a
+// bounded LRU eviction limit maxBytes (<= 0 disables eviction).
+func NewLocalFSCacheWithLimit(root string, maxBytes int64) (*LocalFSCache, error) {
 	trimmed := strings.TrimSpace(root)
 	if trimmed == "" {
 		return nil, errors.New("machine: local fs cache root is required")
+	}
+	if maxBytes < 0 {
+		return nil, errors.New("machine: local fs cache maxBytes must be non-negative")
 	}
 	abs, err := filepath.Abs(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("machine: resolve local fs cache root: %w", err)
 	}
 	return &LocalFSCache{
-		root: filepath.Clean(abs),
-		name: defaultLocalFSCacheName,
+		root:     filepath.Clean(abs),
+		name:     defaultLocalFSCacheName,
+		maxBytes: maxBytes,
+		access:   make(map[string]uint64),
 	}, nil
+}
+
+// MaxBytes returns the configured LRU size limit in bytes (0 means unbounded).
+func (c *LocalFSCache) MaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.lruMu.Lock()
+	defer c.lruMu.Unlock()
+	return c.maxBytes
+}
+
+// SetMaxBytes updates the LRU eviction limit (<= 0 disables eviction).
+func (c *LocalFSCache) SetMaxBytes(maxBytes int64) {
+	if c == nil || maxBytes < 0 {
+		return
+	}
+	c.lruMu.Lock()
+	c.maxBytes = maxBytes
+	c.lruMu.Unlock()
 }
 
 // Name implements [fabric.CacheStore].
@@ -125,20 +166,52 @@ func (c *LocalFSCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writ
 	}
 
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dst, h), ctxReader{ctx: ctx, r: f})
-	if err != nil {
-		return fabric.CacheEntry{}, fmt.Errorf("machine: read local cache entry %s: %w", key.String(), err)
+	var n int64
+	dstFile, isFile := dst.(*os.File)
+	if isFile && tryReflink(dstFile, f) == nil {
+		// Reflink succeeded; verify SHA-256 directly over source bytes.
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = dstFile.Truncate(0)
+			_, _ = dstFile.Seek(0, io.SeekStart)
+			return fabric.CacheEntry{}, fmt.Errorf("machine: rewind local cache entry %s: %w", key.String(), err)
+		}
+		n, err = io.Copy(h, ctxReader{ctx: ctx, r: f})
+		if err != nil {
+			_ = dstFile.Truncate(0)
+			_, _ = dstFile.Seek(0, io.SeekStart)
+			return fabric.CacheEntry{}, fmt.Errorf("machine: hash reflinked cache entry %s: %w", key.String(), err)
+		}
+	} else {
+		n, err = io.Copy(io.MultiWriter(dst, h), ctxReader{ctx: ctx, r: f})
+		if err != nil {
+			if isFile && dstFile != nil {
+				_ = dstFile.Truncate(0)
+				_, _ = dstFile.Seek(0, io.SeekStart)
+			}
+			return fabric.CacheEntry{}, fmt.Errorf("machine: read local cache entry %s: %w", key.String(), err)
+		}
 	}
 	gotDigest := hex.EncodeToString(h.Sum(nil))
 	if digest != "" && !strings.EqualFold(gotDigest, digest) {
+		if isFile && dstFile != nil {
+			_ = dstFile.Truncate(0)
+			_, _ = dstFile.Seek(0, io.SeekStart)
+		}
 		return fabric.CacheEntry{}, fmt.Errorf("%w: local cache %s expected %s, got %s", fabric.ErrDigestMismatch, key.String(), digest, gotDigest)
 	}
+	c.touchAccess(relPath)
 	return fabric.CacheEntry{
 		Key:    key,
 		SHA256: gotDigest,
 		Size:   n,
 		Tier:   c.Name(),
 	}, nil
+}
+
+// GetToFile implements [fabric.FileCacheStore], preserving zero-copy CoW
+// reflink directly into dst when invoked through [fabric.TieredCache.Resolve].
+func (c *LocalFSCache) GetToFile(ctx context.Context, key fabric.CacheKey, dst *os.File) (fabric.CacheEntry, error) {
+	return c.Get(ctx, key, dst)
 }
 
 // Put implements [fabric.CacheStore], computing SHA-256 while writing to a
@@ -191,7 +264,19 @@ func (c *LocalFSCache) Put(ctx context.Context, key fabric.CacheKey, src io.Read
 	}()
 
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(tmp, h), ctxReader{ctx: ctx, r: src})
+	var (
+		n       int64
+		copyErr error
+	)
+	if srcFile, ok := src.(*os.File); ok && tryReflink(tmp, srcFile) == nil {
+		if _, err := srcFile.Seek(0, io.SeekStart); err != nil {
+			_ = tmp.Close()
+			return fabric.CacheEntry{}, fmt.Errorf("machine: rewind source for reflink %s: %w", key.String(), err)
+		}
+		n, copyErr = io.Copy(h, ctxReader{ctx: ctx, r: srcFile})
+	} else {
+		n, copyErr = io.Copy(io.MultiWriter(tmp, h), ctxReader{ctx: ctx, r: src})
+	}
 	if copyErr != nil {
 		_ = tmp.Close()
 		return fabric.CacheEntry{}, fmt.Errorf("machine: write local cache entry %s: %w", key.String(), copyErr)
@@ -213,6 +298,8 @@ func (c *LocalFSCache) Put(ctx context.Context, key fabric.CacheKey, src io.Read
 		return fabric.CacheEntry{}, fmt.Errorf("machine: commit local cache entry %s: %w", key.String(), err)
 	}
 	keep = true
+	c.touchAccess(relPath)
+	c.evictLRU(relPath)
 
 	return fabric.CacheEntry{
 		Key:    key,
@@ -220,6 +307,104 @@ func (c *LocalFSCache) Put(ctx context.Context, key fabric.CacheKey, src io.Read
 		Size:   n,
 		Tier:   c.Name(),
 	}, nil
+}
+
+func (c *LocalFSCache) touchAccess(relPath string) {
+	if c == nil {
+		return
+	}
+	norm := filepath.ToSlash(relPath)
+	c.lruMu.Lock()
+	if c.access == nil {
+		c.access = make(map[string]uint64)
+	}
+	c.lruSeq++
+	c.access[norm] = c.lruSeq
+	c.lruMu.Unlock()
+	now := time.Now()
+	_ = os.Chtimes(filepath.Join(c.root, relPath), now, now)
+}
+
+func (c *LocalFSCache) evictLRU(keepRel string) {
+	if c == nil {
+		return
+	}
+	c.lruMu.Lock()
+	limit := c.maxBytes
+	if limit <= 0 {
+		c.lruMu.Unlock()
+		return
+	}
+	accessSnap := maps.Clone(c.access)
+	c.lruMu.Unlock()
+
+	type blobEntry struct {
+		rel     string
+		abs     string
+		size    int64
+		seq     uint64
+		modTime time.Time
+	}
+	var entries []blobEntry
+	var total int64
+	_ = filepath.WalkDir(c.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".blob") {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(c.root, p)
+		if relErr != nil {
+			return nil
+		}
+		norm := filepath.ToSlash(rel)
+		entries = append(entries, blobEntry{
+			rel:     norm,
+			abs:     p,
+			size:    info.Size(),
+			seq:     accessSnap[norm],
+			modTime: info.ModTime(),
+		})
+		total += info.Size()
+		return nil
+	})
+	if total <= limit {
+		return
+	}
+
+	keepNorm := filepath.ToSlash(keepRel)
+	slices.SortFunc(entries, func(a, b blobEntry) int {
+		if a.seq != b.seq {
+			if a.seq < b.seq {
+				return -1
+			}
+			return 1
+		}
+		if !a.modTime.Equal(b.modTime) {
+			if a.modTime.Before(b.modTime) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.rel, b.rel)
+	})
+
+	for _, e := range entries {
+		if total <= limit {
+			break
+		}
+		if e.rel == keepNorm {
+			continue
+		}
+		if err := os.Remove(e.abs); err == nil {
+			total -= e.size
+			c.lruMu.Lock()
+			delete(c.access, e.rel)
+			c.lruMu.Unlock()
+		}
+	}
 }
 
 // HTTPCacheConfig configures an [HTTPCache] remote L2 CAS store.
@@ -231,6 +416,9 @@ type HTTPCacheConfig struct {
 	Name string
 	// BearerToken optionally sets Authorization: Bearer <token> on requests.
 	BearerToken string
+	// TokenFunc optionally resolves a fresh bearer token per request (takes
+	// precedence over BearerToken).
+	TokenFunc func(ctx context.Context) (string, error)
 	// MaxBytes bounds GET response payload sizes. Defaults to DefaultHTTPCacheMaxBytes.
 	MaxBytes int64
 	// Client optionally overrides the HTTP client. Defaults to an http.Client
@@ -245,6 +433,7 @@ type HTTPCache struct {
 	baseURL     string
 	name        string
 	bearerToken string
+	tokenFunc   func(ctx context.Context) (string, error)
 	maxBytes    int64
 	client      *http.Client
 }
@@ -282,6 +471,7 @@ func NewHTTPCache(cfg HTTPCacheConfig) (*HTTPCache, error) {
 		baseURL:     strings.TrimRight(u.String(), "/"),
 		name:        name,
 		bearerToken: cfg.BearerToken,
+		tokenFunc:   cfg.TokenFunc,
 		maxBytes:    maxBytes,
 		client:      client,
 	}, nil
@@ -312,8 +502,8 @@ func (c *HTTPCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writer)
 	if err != nil {
 		return fabric.CacheEntry{}, fmt.Errorf("machine: build http cache GET request: %w", err)
 	}
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if err := c.applyAuth(ctx, req); err != nil {
+		return fabric.CacheEntry{}, fmt.Errorf("machine: http cache GET auth: %w", err)
 	}
 
 	resp, err := c.client.Do(req) // #nosec G704 -- URL is operator-configured and key segments are strictly validated and path-escaped
@@ -364,6 +554,24 @@ func (c *HTTPCache) Get(ctx context.Context, key fabric.CacheKey, dst io.Writer)
 	}, nil
 }
 
+func (c *HTTPCache) applyAuth(ctx context.Context, req *http.Request) error {
+	if c.tokenFunc != nil {
+		tok, err := c.tokenFunc(ctx)
+		if err != nil {
+			return err
+		}
+		tok = strings.TrimSpace(tok)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		return nil
+	}
+	if tok := strings.TrimSpace(c.bearerToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	return nil
+}
+
 // Put implements [fabric.CacheStore] via HTTP PUT <baseURL>/<namespace>/<name>[/<digest>].
 // It spools the payload to a temporary file to compute and verify SHA-256 and
 // set an exact Content-Length before transmitting.
@@ -412,8 +620,8 @@ func (c *HTTPCache) Put(ctx context.Context, key fabric.CacheKey, src io.Reader)
 	req.ContentLength = n
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Content-SHA256", gotDigest)
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if err := c.applyAuth(ctx, req); err != nil {
+		return fabric.CacheEntry{}, fmt.Errorf("machine: http cache PUT auth: %w", err)
 	}
 
 	resp, err := c.client.Do(req) // #nosec G704 -- URL is operator-configured and key segments are strictly validated and path-escaped

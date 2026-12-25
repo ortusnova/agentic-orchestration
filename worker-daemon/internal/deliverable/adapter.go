@@ -48,6 +48,7 @@ func (e *RetryAfterError) Unwrap() error { return e.Err }
 // WorkstreamContext carries immutable universal Hatchet metadata through every
 // stage of a deliverable lifecycle.
 type WorkstreamContext struct {
+	TenantID     string            `json:"tenant_id,omitempty"`
 	WorkstreamID string            `json:"workstream_id"`
 	RunID        string            `json:"run_id"`
 	Deliverable  string            `json:"deliverable"`

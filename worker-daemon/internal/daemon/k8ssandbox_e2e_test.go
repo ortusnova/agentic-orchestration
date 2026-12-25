@@ -789,6 +789,7 @@ func reportOf(fake *fakecp.Fake, jobID string, attempt int) (protocol.Report, bo
 // while non-nested coding and review jobs claim warm gVisor SandboxClaims on
 // k8s-sandbox.
 func TestConcurrentSmolvmAndK8sSandboxCapabilityRoutingE2E(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	fakeCP.LeaseMS = 600
 	t.Cleanup(fakeCP.Close)
@@ -988,6 +989,7 @@ func TestConcurrentSmolvmAndK8sSandboxCapabilityRoutingE2E(t *testing.T) {
 // zero raw provider, forge, or flow tokens in pod specs, guest env vars, or
 // /run/worker, and keeps credential hosts off NO_PROXY.
 func TestK8sSandboxNetworkAndCredentialIsolationE2E(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	fakeCP.LeaseMS = 1000
 	t.Cleanup(fakeCP.Close)
@@ -1227,6 +1229,7 @@ func TestK8sSandboxNetworkAndCredentialIsolationE2E(t *testing.T) {
 // between dev and prod k8s-sandbox workers in both routed dispatch and direct
 // defense-in-depth misrouting refusal.
 func TestK8sSandboxDeployEnvIsolationE2E(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	fakeCP.LeaseMS = 600
 	t.Cleanup(fakeCP.Close)
@@ -1363,6 +1366,7 @@ func TestK8sSandboxDeployEnvIsolationE2E(t *testing.T) {
 // rejection (with immediate cleanup and zero execs) when a SandboxClaim binds a
 // Sandbox with a non-gvisor runtimeClassName or when nested: true is requested.
 func TestK8sSandboxFailsClosedOnNonGVisorRuntimeClassAndNestedE2E(t *testing.T) {
+	t.Parallel()
 	runc := "runc"
 	runtimeCases := []struct {
 		name         string

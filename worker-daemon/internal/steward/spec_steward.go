@@ -703,8 +703,8 @@ func inferChangeID(storyID, branch string) string {
 			return ch
 		}
 	}
-	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "sortie/") {
-		rest := strings.TrimPrefix(b, "sortie/")
+	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "ao/") || strings.HasPrefix(b, "sortie/") {
+		rest := strings.TrimPrefix(strings.TrimPrefix(b, "ao/"), "sortie/")
 		if ch, slug, ok := strings.Cut(rest, "--"); ok && ch != "" && slug != "" {
 			return ch
 		}
@@ -748,9 +748,9 @@ func collectEvidenceTokens(storyID string, taskRefs []string, branch, title stri
 	for _, tr := range taskRefs {
 		add(tr)
 	}
-	// Extract branch story slug if formatted as sortie/<change>--<story>.
-	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "sortie/") {
-		rest := strings.TrimPrefix(b, "sortie/")
+	// Extract branch story slug if formatted as ao/<change>--<story> (or legacy sortie/).
+	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "ao/") || strings.HasPrefix(b, "sortie/") {
+		rest := strings.TrimPrefix(strings.TrimPrefix(b, "ao/"), "sortie/")
 		add(rest)
 		if _, slug, ok := strings.Cut(rest, "--"); ok && slug != "" {
 			add(slug)

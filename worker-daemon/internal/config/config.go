@@ -214,6 +214,11 @@ type Hatchet struct {
 	// (defaults to "/dav/spaces").
 	WebDAVSpacePrefix string `json:"webdav_space_prefix,omitempty"`
 
+	// CASCacheURL optionally sets a remote HTTP/S3-compatible L2 CAS endpoint
+	// used by the Track 4 fabric TieredCache. When unset, only the local L1
+	// reflink/LRU cache is used (never probing an unconfigured control-plane path).
+	CASCacheURL string `json:"cas_cache_url,omitempty"`
+
 	// CIRehearsalCommand optionally names a host-side executable and arguments
 	// (argv[0] must be an absolute path) that runs isolated ENV=vm CoW
 	// ci-rehearsal jobs on this worker instead of invoking the default
@@ -249,17 +254,18 @@ type Hatchet struct {
 	ControlTokenFile string `json:"control_token_file,omitempty"`
 
 	// ForgeAPIURL optionally overrides the GitHub-compatible REST API base URL
-	// (default: https://api.github.com). When set to a non-github.com URL (for
-	// example an in-cluster http://fake-git fixture), GitHubSCM dials it
-	// directly without CONNECT tunneling through cp-egress.
+	// (default: https://api.github.com). All HTTPS forges route through Control
+	// Plane Egress + Credential Proxy; only anonymous local http:// test
+	// fixtures bypass egress.
 	ForgeAPIURL string `json:"forge_api_url,omitempty"`
 
 	// ForgeGitURL optionally overrides the Git remote base URL used when
 	// pushing story branches (default: https://github.com).
 	ForgeGitURL string `json:"forge_git_url,omitempty"`
 
-	// ForgeTokenFile optionally names an absolute path to a bearer/git token
-	// used when dialing a direct custom ForgeAPIURL/ForgeGitURL.
+	// ForgeTokenFile is deprecated and rejected fail-closed at config parse
+	// time; credentialed forges must route through Control Plane Egress +
+	// Credential Proxy with zero worker-held forge secrets.
 	ForgeTokenFile string `json:"forge_token_file,omitempty"`
 }
 
@@ -625,8 +631,14 @@ type Smolvm struct {
 
 	// Images holds what a job of an image reference gets on this host
 	// beyond its pack: its user, guest kernel, host folders, environment
-	// values read from files, and setup commands.
+	// values, and setup commands.
 	Images map[string]Image `json:"images"`
+
+	// AllowUnsafeEnvFiles explicitly opts into raw host file injection via
+	// smolvm.images.*.env_files for local development ONLY. Defaults to false
+	// (fail-closed) so production sandboxes never receive raw host secrets.
+	// Always forbidden on k8s-sandbox regardless of this flag.
+	AllowUnsafeEnvFiles bool `json:"allow_unsafe_env_files,omitempty"`
 }
 
 // Image is what this host gives every job of one image.
@@ -799,7 +811,7 @@ func (c *Config) normalize() error {
 		return fieldError("smolvm.pack_dir", "must be absolute")
 	}
 	for ref, img := range c.Smolvm.Images {
-		if err := img.validate("smolvm.images." + ref); err != nil {
+		if err := img.validate("smolvm.images."+ref, c.Backend != BackendK8sSandbox && c.Smolvm.AllowUnsafeEnvFiles); err != nil {
 			return err
 		}
 	}
@@ -974,6 +986,7 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 		ptr   *string
 	}{
 		{"hatchet.bundles_url", &h.BundlesURL},
+		{"hatchet.cas_cache_url", &h.CASCacheURL},
 		{"hatchet.egress_url", &h.EgressURL},
 		{"hatchet.review_gateway_url", &h.ReviewGatewayURL},
 		{"hatchet.webdav_url", &h.WebDAVURL},
@@ -993,11 +1006,13 @@ func (h *Hatchet) Normalize(defaultURL, deployEnv string) error {
 	}{
 		{"hatchet.workclass_overlay", h.WorkClassOverlay},
 		{"hatchet.control_token_file", h.ControlTokenFile},
-		{"hatchet.forge_token_file", h.ForgeTokenFile},
 	} {
 		if f.path != "" && (!filepath.IsAbs(f.path) || strings.ContainsRune(f.path, 0)) {
 			return fieldError(f.name, "must be an absolute path")
 		}
+	}
+	if strings.TrimSpace(h.ForgeTokenFile) != "" {
+		return fieldError("hatchet.forge_token_file", "raw worker forge_token_file is forbidden; route credentialed forges through Control Plane Egress + Credential Proxy")
 	}
 	if h.WebDAVSpacePrefix != "" && (strings.ContainsRune(h.WebDAVSpacePrefix, 0) || strings.Contains(h.WebDAVSpacePrefix, "..")) {
 		return fieldError("hatchet.webdav_space_prefix", fmt.Sprintf("invalid prefix %q", h.WebDAVSpacePrefix))
@@ -1073,7 +1088,7 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // guestReserved are the guest paths the daemon itself gives a machine.
 var guestReserved = []string{"/workspace", "/run/worker"}
 
-func (img Image) validate(field string) error {
+func (img Image) validate(field string, allowUnsafeEnvFiles bool) error {
 	if img.LibDir != "" && !filepath.IsAbs(img.LibDir) {
 		return fieldError(field+".lib_dir", "must be absolute")
 	}
@@ -1098,6 +1113,9 @@ func (img Image) validate(field string) error {
 		if _, dup := img.EnvFiles[name]; dup {
 			return fieldError(field+".env."+name, "is in env_files too")
 		}
+	}
+	if len(img.EnvFiles) > 0 && !allowUnsafeEnvFiles {
+		return fieldError(field+".env_files", "raw host secret injection via env_files is forbidden (use Control Plane Egress + Credential Proxy, or set smolvm.allow_unsafe_env_files=true for unsafe local dev only)")
 	}
 	for name, path := range img.EnvFiles {
 		if !envNamePattern.MatchString(name) {

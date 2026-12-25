@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -164,7 +165,28 @@ func (t *TieredCache) Publish(ctx context.Context, key CacheKey, openSrc func() 
 	return last, nil
 }
 
+// FileCacheStore is an optional CacheStore extension enabling zero-copy
+// reflink/CoW materialization directly into a destination *os.File while still
+// verifying SHA-256 integrity.
+type FileCacheStore interface {
+	GetToFile(ctx context.Context, key CacheKey, dst *os.File) (CacheEntry, error)
+}
+
 func verifiedGet(ctx context.Context, store CacheStore, key CacheKey, dst io.Writer) (CacheEntry, error) {
+	if dstFile, ok := dst.(*os.File); ok {
+		if fstore, fok := store.(FileCacheStore); fok {
+			entry, err := fstore.GetToFile(ctx, key, dstFile)
+			if err != nil {
+				return CacheEntry{}, err
+			}
+			if key.Digest != "" && !strings.EqualFold(entry.SHA256, key.Digest) {
+				_ = dstFile.Truncate(0)
+				_, _ = dstFile.Seek(0, io.SeekStart)
+				return CacheEntry{}, fmt.Errorf("%w: key %s expected %s, got %s", ErrDigestMismatch, key.String(), key.Digest, entry.SHA256)
+			}
+			return entry, nil
+		}
+	}
 	h := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(dst, h)}
 	entry, err := store.Get(ctx, key, cw)

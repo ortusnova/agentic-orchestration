@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -16,10 +17,11 @@ func TestOTLPTracePayloadAndHTTPExporter(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		received []map[string]any
+		gotAuth  string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/traces" {
-			t.Errorf("unexpected path %q", r.URL.Path)
+		if r.URL.Path != cp.OTLPTracesPath {
+			t.Errorf("unexpected path %q, want %q", r.URL.Path, cp.OTLPTracesPath)
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -30,13 +32,14 @@ func TestOTLPTracePayloadAndHTTPExporter(t *testing.T) {
 			return
 		}
 		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
 		received = append(received, doc)
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
-	exp := &OTLPHTTPExporter{Endpoint: srv.URL, Client: srv.Client(), Timeout: 2 * time.Second}
+	exp := &OTLPHTTPExporter{Endpoint: srv.URL, BearerToken: "ops-otlp-tok", Client: srv.Client(), Timeout: 2 * time.Second}
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	exp.RecordSpan(context.Background(), OTLPSpan{
 		Name:                "ops.triage.execute_session",
@@ -55,6 +58,9 @@ func TestOTLPTracePayloadAndHTTPExporter(t *testing.T) {
 	defer mu.Unlock()
 	if len(received) != 1 {
 		t.Fatalf("expected 1 OTLP trace POST, got %d", len(received))
+	}
+	if gotAuth != "Bearer ops-otlp-tok" {
+		t.Fatalf("Authorization = %q, want Bearer ops-otlp-tok", gotAuth)
 	}
 	raw, _ := json.Marshal(received[0])
 	body := string(raw)
@@ -91,12 +97,18 @@ func TestStepTelemetryObserverTagsDeliverableRun(t *testing.T) {
 		Attempt:      1,
 		Input:        input,
 	}
-	obs.OnStepStart(context.Background(), ws, deliverable.StepExecuteSession)
-	obs.OnStepEnd(context.Background(), ws, deliverable.StepExecuteSession, nil)
+	parentTrace := "0af7651916cd43dd8448eb211c80319c"
+	parentSpan := "b7ad6b7169203331"
+	ctx := cp.WithTraceContext(context.Background(), cp.TraceContext{TraceID: parentTrace, SpanID: parentSpan})
+	obs.OnStepStart(ctx, ws, deliverable.StepExecuteSession)
+	obs.OnStepEnd(ctx, ws, deliverable.StepExecuteSession, nil)
 
 	spans := rec.Spans()
 	if len(spans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].TraceID != parentTrace || spans[0].ParentSpanID != parentSpan {
+		t.Fatalf("expected inherited trace (%q/%q), got (%q/%q)", parentTrace, parentSpan, spans[0].TraceID, spans[0].ParentSpanID)
 	}
 	attrs := spans[0].AttributeMap()
 	if attrs[AttrWorkstreamID] != "ws-obs-9" || attrs[AttrIncidentFingerprint] != "inc-obs-1" {

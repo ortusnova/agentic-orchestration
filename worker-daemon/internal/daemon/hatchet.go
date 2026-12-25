@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,12 +27,17 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/content"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/support"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -43,6 +51,18 @@ type HatchetRuntime struct {
 	Deliverables *deliverable.Registry
 	// Engineering is the concrete engineering adapter.
 	Engineering *engineering.Adapter
+	// Content is the concrete content deliverable adapter.
+	Content *content.Adapter
+	// Support is the concrete support deliverable adapter.
+	Support *support.Adapter
+	// Ops is the concrete ops deliverable adapter.
+	Ops *ops.Adapter
+	// FabricRegistry holds the Track 4 pluggable SandboxRuntime registry.
+	FabricRegistry *fabric.RuntimeRegistry
+	// FabricCache holds the Track 4 L1/L2 TieredCache (local reflink/LRU + HTTP CAS).
+	FabricCache *fabric.TieredCache
+	// FabricJobs exposes the Track 4 in-process ComputeJob runner backed by FabricRegistry.
+	FabricJobs *InProcessJobClient
 	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
 	Interactive *interactive.LeaseManager
 	// Checkpoints is the interactive workspace CheckpointStore (shared
@@ -131,6 +151,27 @@ type HatchetWorkerOptions struct {
 	BaselineRefresh *cirehearsal.RefreshRunner
 	// OrphanGC optionally overrides the in-process orphan GC loop.
 	OrphanGC *OrphanGCLoop
+	// Content optionally overrides the registered content Deliverable Adapter.
+	Content *content.Adapter
+	// Support optionally overrides the registered support Deliverable Adapter.
+	Support *support.Adapter
+	// Ops optionally overrides the registered ops Deliverable Adapter.
+	Ops *ops.Adapter
+	// RunningJobs optionally overrides live ResourceMeter running-job sampling
+	// for Hatchet headroom deduction.
+	RunningJobs func(ctx context.Context) []hostinfo.Job
+	// PressureGate optionally supplies a shared PSI + swap-in hysteresis gate.
+	PressureGate *hostinfo.PressureGate
+	// OnPressureYield optionally checkpoints active steps on sustained PSI yield.
+	OnPressureYield func(ctx context.Context, taskRunID, reason string) string
+	// Telemetry optionally overrides the shared Control-Plane-forwarded OTLP recorder.
+	Telemetry cp.SpanRecorder
+	// FabricRegistry optionally supplies a pre-built Track 4 RuntimeRegistry.
+	FabricRegistry *fabric.RuntimeRegistry
+	// FabricCache optionally supplies a pre-built Track 4 TieredCache.
+	FabricCache *fabric.TieredCache
+	// FabricJobs optionally supplies a pre-built Track 4 InProcessJobClient.
+	FabricJobs *InProcessJobClient
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -168,6 +209,23 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	}
 	cpHTTP := cp.HTTPClient(tlsConfig)
 
+	telemetryRecorder := wopt.Telemetry
+	if telemetryRecorder == nil && strings.TrimSpace(cfg.ControlPlane.URL) != "" {
+		controlTok := resolveControlTokenFile(cfg)
+		if strings.TrimSpace(controlTok) != "" {
+			telemetryRecorder = &cp.OTLPExporter{
+				ControlPlaneURL: cfg.ControlPlane.URL,
+				TokenFile:       controlTok,
+				IdentityHeader:  cfg.ControlPlane.IdentityHeader,
+				WorkerID:        cfg.WorkerID,
+				TenantID:        cfg.Hatchet.TenantID,
+				DeployEnv:       cfg.DeployEnv,
+				HTTP:            cpHTTP,
+				Log:             log.With(slog.String("component", "telemetry")),
+			}
+		}
+	}
+
 	sessions := opt.Sessions
 	if sessions == nil {
 		sessions = defaultHatchetSessions(cfg, tlsConfig, opt.MachineFactory, opt.Bundles)
@@ -180,6 +238,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		WorkClasses: opt.WorkClasses,
 		Reviewer:    opt.Reviewer,
 		Diffs:       opt.Diffs,
+		Telemetry:   telemetryRecorder,
 	}
 	deliverables := deliverable.NewRegistry()
 	if err := deliverables.Register(adapter); err != nil {
@@ -190,9 +249,88 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		return nil, err
 	}
 
+	// Only register content, support, and ops Deliverable Adapters & Hatchet
+	// workflows when they are explicitly configured with real collaborators,
+	// and never let bare ops steps clobber Steward when Steward owns
+	// ops-triage / ops-repair.
+	contentAdapter := wopt.Content
+	if contentAdapter != nil {
+		if contentAdapter.Telemetry == nil {
+			contentAdapter.Telemetry = telemetryRecorder
+		}
+		if err := deliverables.Register(contentAdapter); err != nil {
+			return nil, err
+		}
+		contentSteps, err := content.Steps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, contentSteps...)
+	}
+	supportAdapter := wopt.Support
+	if supportAdapter != nil {
+		if supportAdapter.Telemetry == nil && telemetryRecorder != nil {
+			supportAdapter.Telemetry = &support.CPSpanRecorderAdapter{Recorder: telemetryRecorder}
+		}
+		if err := deliverables.Register(supportAdapter); err != nil {
+			return nil, err
+		}
+		supportSteps, err := support.Steps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, supportSteps...)
+	}
+	opsAdapter := wopt.Ops
+	if opsAdapter != nil && wopt.Steward == nil {
+		if opsAdapter.Telemetry == nil && telemetryRecorder != nil {
+			opsAdapter.Telemetry = &ops.CPSpanRecorderAdapter{Recorder: telemetryRecorder}
+		}
+		if err := deliverables.Register(opsAdapter); err != nil {
+			return nil, err
+		}
+		opsTriageSteps, err := ops.TriageSteps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		opsRepairSteps, err := ops.RepairSteps(deliverables)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, opsTriageSteps...)
+		steps = append(steps, opsRepairSteps...)
+	} else if wopt.Steward != nil {
+		// Steward owns ops-triage / ops-repair; never register competing ops workflow definitions.
+		opsAdapter = nil
+	}
+
+	// Wire Track 4 Compute Fabric: RuntimeRegistry, TieredCache (L1 reflink/LRU + optional L2),
+	// and InProcessJobClient.
+	fabricReg := wopt.FabricRegistry
+	fabricCache := wopt.FabricCache
+	fabricJobs := wopt.FabricJobs
+	if fabricReg == nil || fabricCache == nil || fabricJobs == nil {
+		builtReg, builtCache, builtJobs, err := buildFabricComponents(cfg, wopt.Backend, cpHTTP, log)
+		if err != nil {
+			return nil, err
+		}
+		if fabricReg == nil {
+			fabricReg = builtReg
+		}
+		if fabricCache == nil {
+			fabricCache = builtCache
+		}
+		if fabricJobs == nil {
+			fabricJobs = builtJobs
+		}
+	}
+
 	ckptStore := wopt.Checkpoints
 	if ckptStore == nil {
-		ckptStore = defaultCheckpointStore(cfg, cpHTTP)
+		ckptStore, err = defaultCheckpointStore(cfg, cpHTTP, log)
+		if err != nil {
+			return nil, err
+		}
 	}
 	intMgr := wopt.Interactive
 	if intMgr == nil {
@@ -245,7 +383,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 					log.Debug("ci-rehearsal label refresh after bounce failed", slog.String("error", rerr.Error()))
 				}
 			},
-			Logger: log,
+			Telemetry: telemetryRecorder,
+			Logger:    log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("daemon: init ci-rehearsal runner: %w", err)
@@ -331,14 +470,22 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := registry.Register(steps...); err != nil {
 		return nil, err
 	}
+	onPressureYield := wopt.OnPressureYield
+	if onPressureYield == nil && intMgr != nil {
+		onPressureYield = defaultPressureYieldCallback(intMgr, log)
+	}
 	worker, err = hatchet.NewWorker(hatchet.Options{
-		Config:       cfg,
-		Registry:     registry,
-		Deliverables: deliverables,
-		Probe:        wopt.Probe,
-		Log:          log,
-		TLS:          tlsConfig,
-		DialOptions:  wopt.DialOptions,
+		Config:          cfg,
+		Registry:        registry,
+		Deliverables:    deliverables,
+		Probe:           wopt.Probe,
+		Log:             log,
+		TLS:             tlsConfig,
+		DialOptions:     wopt.DialOptions,
+		RunningJobs:     wopt.RunningJobs,
+		PressureGate:    wopt.PressureGate,
+		OnPressureYield: onPressureYield,
+		Telemetry:       telemetryRecorder,
 	})
 	if err != nil {
 		return nil, err
@@ -353,6 +500,12 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	return &HatchetRuntime{
 		Deliverables:    deliverables,
 		Engineering:     adapter,
+		Content:         contentAdapter,
+		Support:         supportAdapter,
+		Ops:             opsAdapter,
+		FabricRegistry:  fabricReg,
+		FabricCache:     fabricCache,
+		FabricJobs:      fabricJobs,
 		Interactive:     intMgr,
 		Checkpoints:     ckptStore,
 		MachineFactory:  opt.MachineFactory,
@@ -410,6 +563,39 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 				}); err != nil {
 					return err
 				}
+			}
+		}
+		if r.Content != nil {
+			if err := r.registerCoreWorkflow(ctx, content.WorkflowName, func(svc *hatchet.Services) error {
+				admin, err := svc.AdminService()
+				if err != nil {
+					return err
+				}
+				return content.RegisterWorkflow(ctx, admin)
+			}); err != nil {
+				return err
+			}
+		}
+		if r.Support != nil {
+			if err := r.registerCoreWorkflow(ctx, support.WorkflowSupport, func(svc *hatchet.Services) error {
+				admin, err := svc.AdminService()
+				if err != nil {
+					return err
+				}
+				return support.RegisterWorkflows(ctx, admin)
+			}); err != nil {
+				return err
+			}
+		}
+		if r.Ops != nil && r.Steward == nil {
+			if err := r.registerCoreWorkflow(ctx, ops.WorkflowTriage, func(svc *hatchet.Services) error {
+				admin, err := svc.AdminService()
+				if err != nil {
+					return err
+				}
+				return ops.RegisterWorkflows(ctx, admin)
+			}); err != nil {
+				return err
 			}
 		}
 		if r.Interactive != nil {
@@ -564,6 +750,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		TokenFile:      controlTok,
 		IdentityHeader: cfg.ControlPlane.IdentityHeader,
 		WorkerID:       cfg.WorkerID,
+		TenantID:       cfg.Hatchet.TenantID,
 	}
 	bundles := &engineering.ControlPlaneBundles{Client: bundleClient}
 
@@ -590,14 +777,35 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		SCM:     scm,
 		RepoDir: wsRoot,
 	}
-	machineFactory := defaultHatchetMachineFactory(cfg, backend)
-	ckptStore := defaultCheckpointStore(cfg, cpHTTP)
+	tracker := newHatchetMachineTracker()
+	trackedBackend := wrapTrackingBackend(backend, tracker)
+	probe := &hostinfo.Sampler{
+		Slice:            cfg.CgroupSettings().Slice,
+		PackDir:          cfg.Smolvm.PackDir,
+		ConfiguredPacks:  cfg.Smolvm.Packs,
+		DisableBaselines: cfg.Backend == config.BackendK8sSandbox,
+	}
+	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(cfg, trackedBackend, cpHTTP, log)
+	if err != nil {
+		return nil, err
+	}
+	bundles.Cache = fabricCache
+	machineFactory := defaultHatchetMachineFactory(cfg, trackedBackend, fabricReg, probe, tracker)
+	ckptStore, err := defaultCheckpointStore(cfg, cpHTTP, log)
+	if err != nil {
+		return nil, err
+	}
 
 	wopt := HatchetWorkerOptions{
-		TLS:         tlsConfig,
-		Log:         log,
-		Backend:     backend,
-		Checkpoints: ckptStore,
+		TLS:            tlsConfig,
+		Log:            log,
+		Backend:        trackedBackend,
+		Checkpoints:    ckptStore,
+		Probe:          probe,
+		RunningJobs:    tracker.RunningJobs,
+		FabricRegistry: fabricReg,
+		FabricCache:    fabricCache,
+		FabricJobs:     fabricJobs,
 	}
 	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
 	if err != nil {
@@ -681,19 +889,28 @@ var ErrNoHatchetWorker = errors.New("daemon: the hatchet runtime has no worker")
 func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Client, wsRoot, controlTok string) (*engineering.GitHubSCM, error) {
 	forgeAPI := strings.TrimRight(strings.TrimSpace(cfg.Hatchet.ForgeAPIURL), "/")
 	forgeGit := strings.TrimRight(strings.TrimSpace(cfg.Hatchet.ForgeGitURL), "/")
-	if isCustomDirectForge(forgeAPI, forgeGit) {
+	tokFile := strings.TrimSpace(cfg.Hatchet.ForgeTokenFile)
+
+	// Only unauthenticated plain-HTTP local test fixtures (e.g. in-cluster
+	// http://fake-git:8091) bypass Control Plane Egress. All HTTPS forges—both
+	// github.com and self-hosted forges—route strictly through Egress +
+	// Credential Proxy with zero raw worker forge credentials.
+	if isLocalPlainHTTPForge(forgeAPI, forgeGit) {
+		if tokFile != "" {
+			return nil, errors.New("daemon: hatchet.forge_token_file is forbidden; route credentialed forges through Control Plane Egress + Credential Proxy")
+		}
 		apiURL := cmp.Or(forgeAPI, forgeGit)
 		gitURL := cmp.Or(forgeGit, forgeAPI)
-		tokFile := strings.TrimSpace(cfg.Hatchet.ForgeTokenFile)
-		allowAnon := tokFile == "" && isPlainHTTPURL(apiURL) && isPlainHTTPURL(gitURL)
 		return engineering.NewDirectGitHubSCM(engineering.DirectGitHubConfig{
 			API:            apiURL,
 			GitBaseURL:     gitURL,
-			TokenFile:      tokFile,
-			AllowAnonymous: allowAnon,
+			AllowAnonymous: true,
 			WorkspaceRoot:  wsRoot,
 			Timeout:        30 * time.Second,
 		})
+	}
+	if tokFile != "" {
+		return nil, errors.New("daemon: hatchet.forge_token_file raw worker forge token bypass is forbidden; use Control Plane Egress + Credential Proxy")
 	}
 
 	egressSCMConfig := engineering.EgressGitHubConfig{
@@ -708,38 +925,32 @@ func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Clie
 			return forgeGit + "/" + strings.TrimPrefix(repository, "/") + ".git"
 		}
 	}
-	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
-		minter := &engineering.ControlPlaneEgressTokenMinter{
-			BaseURL:        cfg.ControlPlane.URL,
-			HTTP:           cpHTTP,
-			TokenFile:      controlTok,
-			IdentityHeader: cfg.ControlPlane.IdentityHeader,
-			WorkerID:       cfg.WorkerID,
-		}
-		egressSCMConfig.TokenFunc = minter.TokenForContext
-	} else {
-		egressSCMConfig.TokenFile = controlTok
+	if strings.TrimSpace(cfg.ControlPlane.URL) == "" || strings.TrimSpace(controlTok) == "" {
+		return nil, errors.New("daemon: control_plane.url and control token are required to mint scoped egress SCM tokens (refusing raw token_file fallback)")
 	}
+	minter := &engineering.ControlPlaneEgressTokenMinter{
+		BaseURL:        cfg.ControlPlane.URL,
+		HTTP:           cpHTTP,
+		TokenFile:      controlTok,
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+		TenantID:       cfg.Hatchet.TenantID,
+	}
+	egressSCMConfig.TokenFunc = minter.TokenForContext
 	return engineering.NewEgressGitHubSCM(egressSCMConfig)
 }
 
-func isCustomDirectForge(apiURL, gitURL string) bool {
-	if apiURL != "" && !isPublicGitHubHost(apiURL) {
-		return true
-	}
-	if gitURL != "" && !isPublicGitHubHost(gitURL) {
-		return true
-	}
-	return false
-}
-
-func isPublicGitHubHost(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Hostname() == "" {
+func isLocalPlainHTTPForge(apiURL, gitURL string) bool {
+	if apiURL == "" && gitURL == "" {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
-	return h == "github.com" || h == "api.github.com"
+	if apiURL != "" && !isPlainHTTPURL(apiURL) {
+		return false
+	}
+	if gitURL != "" && !isPlainHTTPURL(gitURL) {
+		return false
+	}
+	return true
 }
 
 func isPlainHTTPURL(raw string) bool {
@@ -810,8 +1021,225 @@ func defaultCgroupForConfig(cfg config.Config) *machine.Cgroup {
 
 var hatchetMachineSeq atomic.Uint64
 
-func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
-	if backend == nil {
+const defaultLocalCASMaxBytes int64 = 2 << 30 // 2 GiB bounded LRU cache
+
+type trackedHatchetMachine struct {
+	machine machine.Machine
+	cpus    int
+	memMiB  int
+	diskGiB int
+}
+
+type hatchetMachineTracker struct {
+	mu       sync.Mutex
+	machines map[string]trackedHatchetMachine
+}
+
+func newHatchetMachineTracker() *hatchetMachineTracker {
+	return &hatchetMachineTracker{
+		machines: make(map[string]trackedHatchetMachine),
+	}
+}
+
+func (t *hatchetMachineTracker) Track(name string, m machine.Machine, cpus, memMiB, diskGiB int) {
+	if t == nil || m == nil {
+		return
+	}
+	t.mu.Lock()
+	t.machines[name] = trackedHatchetMachine{
+		machine: m,
+		cpus:    cpus,
+		memMiB:  memMiB,
+		diskGiB: diskGiB,
+	}
+	t.mu.Unlock()
+}
+
+func (t *hatchetMachineTracker) Untrack(name string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.machines, name)
+	t.mu.Unlock()
+}
+
+// RunningJobs samples live machine.ResourceMeter RSS/CPU/Disk stats from all
+// active Hatchet sandboxes so Hatchet headroom reflects real consumption.
+func (t *hatchetMachineTracker) RunningJobs(ctx context.Context) []hostinfo.Job {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	snap := make([]trackedHatchetMachine, 0, len(t.machines))
+	for _, tm := range t.machines {
+		snap = append(snap, tm)
+	}
+	t.mu.Unlock()
+
+	if len(snap) == 0 {
+		return nil
+	}
+	out := make([]hostinfo.Job, 0, len(snap))
+	for _, tm := range snap {
+		rj := hostinfo.Job{
+			AllocatedCPU: float64(tm.cpus),
+			MinMemGiB:    float64(tm.memMiB) / 1024.0,
+			MinDiskGiB:   float64(tm.diskGiB),
+		}
+		if meter, ok := tm.machine.(machine.ResourceMeter); ok {
+			sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			stats, err := meter.ResourceStats(sctx)
+			cancel()
+			if err == nil {
+				if stats.CPUUsage > rj.AllocatedCPU {
+					rj.AllocatedCPU = stats.CPUUsage
+				}
+				if stats.RSSBytes > 0 {
+					rj.ActualRSSGiB = float64(stats.RSSBytes) / float64(hostinfo.GiB)
+				}
+				if stats.DiskBytes > 0 {
+					rj.ActualDiskGiB = float64(stats.DiskBytes) / float64(hostinfo.GiB)
+				}
+			}
+		}
+		out = append(out, rj)
+	}
+	return out
+}
+
+func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *http.Client, log *slog.Logger) (*fabric.RuntimeRegistry, *fabric.TieredCache, *InProcessJobClient, error) {
+	var (
+		smolvmBackend machine.Backend
+		k8sBackend    machine.Backend
+	)
+	if backend != nil {
+		if cfg.Backend == config.BackendK8sSandbox || backend.Name() == config.BackendK8sSandbox {
+			k8sBackend = backend
+		} else {
+			smolvmBackend = backend
+		}
+	}
+	nestedKVM := cfg.Smolvm.Nested == nil || *cfg.Smolvm.Nested
+	reg, err := machine.NewDefaultRuntimeRegistry(smolvmBackend, k8sBackend, nestedKVM)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("daemon: init fabric runtime registry: %w", err)
+	}
+
+	var tieredCache *fabric.TieredCache
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		l1, l1Err := machine.NewLocalFSCacheWithLimit(filepath.Join(cfg.StateDir, "cas-cache"), defaultLocalCASMaxBytes)
+		if l1Err != nil {
+			return nil, nil, nil, fmt.Errorf("daemon: init local CAS cache: %w", l1Err)
+		}
+		var l2 fabric.CacheStore
+		casURL := ""
+		if cfg.Hatchet != nil {
+			casURL = strings.TrimSpace(cfg.Hatchet.CASCacheURL)
+		}
+		if casURL != "" {
+			controlTok := strings.TrimSpace(resolveControlTokenFile(cfg))
+			var tokFunc func(context.Context) (string, error)
+			if controlTok != "" {
+				tokFunc = func(context.Context) (string, error) {
+					b, rerr := os.ReadFile(controlTok) // #nosec G304 -- operator-configured control token path
+					if rerr != nil {
+						return "", rerr
+					}
+					tok := strings.TrimSpace(string(b))
+					clear(b)
+					if tok == "" {
+						return "", fmt.Errorf("daemon: control token file %s is empty", controlTok)
+					}
+					return tok, nil
+				}
+			}
+			httpCache, l2Err := machine.NewHTTPCache(machine.HTTPCacheConfig{
+				BaseURL:   casURL,
+				TokenFunc: tokFunc,
+				Client:    cpHTTP,
+			})
+			if l2Err != nil {
+				return nil, nil, nil, fmt.Errorf("daemon: init remote L2 CAS cache: %w", l2Err)
+			}
+			l2 = httpCache
+		}
+		tieredCache = &fabric.TieredCache{L1: l1, L2: l2}
+	}
+
+	var jobClient *InProcessJobClient
+	if len(reg.Kinds()) > 0 {
+		jc, jcErr := NewInProcessJobClient(InProcessJobClientConfig{
+			Registry: reg,
+			WorkerID: cfg.WorkerID,
+		})
+		if jcErr != nil {
+			return nil, nil, nil, fmt.Errorf("daemon: init fabric InProcessJobClient: %w", jcErr)
+		}
+		jobClient = jc
+	}
+	_ = log
+	return reg, tieredCache, jobClient, nil
+}
+
+func resolveHatchetMachineSizing(cfg config.Config, ws deliverable.WorkstreamContext, probe hostinfo.Probe, tracker *hatchetMachineTracker) (cpus, memMiB, diskGiB int) {
+	cpus = max(2, int(math.Ceil(cfg.SmallestJob.CPU)))
+	memMiB = max(2048, int(math.Ceil(cfg.SmallestJob.MemGiB*1024)))
+	diskGiB = max(20, int(math.Ceil(cfg.SmallestJob.DiskGiB)))
+
+	if v, ok := parsePositiveLabelInt(ws.Labels, "cpu", "min_cpu", "cpus"); ok {
+		cpus = v
+	}
+	if v, ok := parsePositiveLabelInt(ws.Labels, "mem_mib"); ok {
+		memMiB = v
+	} else if v, ok := parsePositiveLabelInt(ws.Labels, "mem_gib", "min_mem_gib"); ok {
+		memMiB = v * 1024
+	}
+	if v, ok := parsePositiveLabelInt(ws.Labels, "disk_gib", "min_disk_gib"); ok {
+		diskGiB = v
+	}
+
+	if probe != nil {
+		if snap, err := probe.Snapshot(cfg.DiskPath); err == nil {
+			res := hostinfo.Reserve{
+				CPU:     cfg.ReserveCPU(snap.CPUs),
+				MemGiB:  cfg.ReserveMemFor(snap.MemTotalGiB),
+				DiskGiB: cfg.FloorDiskFor(snap.DiskTotalGiB),
+			}
+			var running []hostinfo.Job
+			if tracker != nil {
+				running = tracker.RunningJobs(context.Background())
+			}
+			h := snap.Headroom(res, running)
+			if availCPU := int(math.Floor(h.CPU)); availCPU > 0 && cpus > availCPU {
+				cpus = availCPU
+			}
+			if availMemMiB := int(math.Floor(h.MemGiB * 1024)); availMemMiB > 0 && memMiB > availMemMiB {
+				memMiB = availMemMiB
+			}
+			if availDiskGiB := int(math.Floor(h.DiskGiB)); availDiskGiB > 0 && diskGiB > availDiskGiB {
+				diskGiB = availDiskGiB
+			}
+		}
+	}
+	return max(1, cpus), max(512, memMiB), max(1, diskGiB)
+}
+
+func parsePositiveLabelInt(labels map[string]string, keys ...string) (int, bool) {
+	for _, k := range keys {
+		raw := strings.TrimSpace(labels[k])
+		if raw == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fabricReg *fabric.RuntimeRegistry, probe hostinfo.Probe, tracker *hatchetMachineTracker) func(ctx context.Context, ws deliverable.WorkstreamContext, spec engineering.StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
+	if backend == nil && (fabricReg == nil || len(fabricReg.Kinds()) == 0) {
 		return nil
 	}
 	prefix := cmp.Or(cfg.MachinePrefix, config.DefaultMachinePrefix)
@@ -827,13 +1255,72 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) fu
 		if cfg.WorkerID != "" {
 			labels[machine.LabelWorker] = cfg.WorkerID
 		}
+		if strings.TrimSpace(ws.TenantID) != "" {
+			labels["ao.tenant_id"] = strings.TrimSpace(ws.TenantID)
+		}
+		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(cfg, ws, probe, tracker)
+
+		// Route live sandbox provisioning through Track 4 fabric.RuntimeRegistry
+		// when registered so all capability selection & runtime adaptation flows
+		// through the canonical fabric SandboxRuntime contract.
+		if fabricReg != nil && len(fabricReg.Kinds()) > 0 {
+			var fabricCG *fabric.SandboxCgroup
+			if cg != nil {
+				fabricCG = &fabric.SandboxCgroup{
+					Slice:          cg.Slice,
+					CPUWeight:      cg.CPUWeight,
+					IOWeight:       cg.IOWeight,
+					Nice:           cg.Nice,
+					OOMScoreAdjust: cg.OOMScoreAdjust,
+					MemoryHighPct:  cg.MemoryHighPct,
+					MemTotalBytes:  cg.MemTotalBytes,
+				}
+			}
+			var preferred fabric.SandboxBackendKind
+			if cfg.Backend != "" {
+				preferred = fabric.SandboxBackendKind(cfg.Backend)
+			}
+			rt, rerr := fabricReg.Resolve(preferred, false)
+			if rerr != nil {
+				return nil, nil, fmt.Errorf("daemon: select fabric runtime for %s: %w", id, rerr)
+			}
+			handle, cerr := rt.Provision(ctx, fabric.SandboxCreateSpec{
+				Name:        name,
+				PackOrImage: defaultPack,
+				User:        cfg.Smolvm.User,
+				Resources: fabric.ComputeResources{
+					VCPUs:     cpus,
+					MemoryMiB: memMiB,
+					DiskMiB:   diskGiB * 1024,
+				},
+				Labels: labels,
+				Cgroup: fabricCG,
+			})
+			if cerr != nil {
+				return nil, nil, fmt.Errorf("daemon: create %s fabric sandbox for %s: %w", rt.Capabilities().Kind, id, cerr)
+			}
+			m, ok := machine.UnwrapMachine(handle)
+			if !ok {
+				m = &fabricHandleMachine{handle: handle}
+			}
+			tracker.Track(name, m, cpus, memMiB, diskGiB)
+			cleanup := func() {
+				tracker.Untrack(name)
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_ = handle.Stop(cleanCtx)
+				_ = handle.Destroy(cleanCtx)
+			}
+			return m, cleanup, nil
+		}
+
 		mspec := machine.Spec{
 			Name:    name,
 			Pack:    defaultPack,
 			User:    cfg.Smolvm.User,
-			CPUs:    2,
-			MemMiB:  2048,
-			DiskGiB: 20,
+			CPUs:    cpus,
+			MemMiB:  memMiB,
+			DiskGiB: diskGiB,
 			Labels:  labels,
 			Cgroup:  cg,
 		}
@@ -841,13 +1328,152 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend) fu
 		if err != nil {
 			return nil, nil, fmt.Errorf("daemon: create %s machine for %s: %w", backend.Name(), id, err)
 		}
+		tracker.Track(name, m, cpus, memMiB, diskGiB)
 		cleanup := func() {
+			tracker.Untrack(name)
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			_ = m.Stop(cleanCtx)
 			_ = m.Delete(cleanCtx)
 		}
 		return m, cleanup, nil
+	}
+}
+
+// trackingBackend wraps any machine.Backend so every sandbox provisioned across
+// engineering (via FabricRegistry), interactive leases, and ci-rehearsal is
+// registered in hatchetMachineTracker for live ResourceMeter headroom deduction.
+type trackingBackend struct {
+	inner   machine.Backend
+	tracker *hatchetMachineTracker
+}
+
+func wrapTrackingBackend(b machine.Backend, tracker *hatchetMachineTracker) machine.Backend {
+	if b == nil || tracker == nil {
+		return b
+	}
+	if tb, ok := b.(*trackingBackend); ok && tb.tracker == tracker {
+		return b
+	}
+	return &trackingBackend{inner: b, tracker: tracker}
+}
+
+func (b *trackingBackend) Name() string                        { return b.inner.Name() }
+func (b *trackingBackend) Available(ctx context.Context) error { return b.inner.Available(ctx) }
+
+func (b *trackingBackend) Create(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
+	m, err := b.inner.Create(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	name := cmp.Or(m.Name(), spec.Name)
+	b.tracker.Track(name, m, spec.CPUs, spec.MemMiB, spec.DiskGiB)
+	return &trackedMachine{inner: m, name: name, tracker: b.tracker}, nil
+}
+
+func (b *trackingBackend) Reopen(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
+	ro, ok := b.inner.(machine.Reopener)
+	if !ok {
+		return nil, nil
+	}
+	m, err := ro.Reopen(ctx, spec)
+	if err != nil || m == nil {
+		return m, err
+	}
+	name := cmp.Or(m.Name(), spec.Name)
+	b.tracker.Track(name, m, spec.CPUs, spec.MemMiB, spec.DiskGiB)
+	return &trackedMachine{inner: m, name: name, tracker: b.tracker}, nil
+}
+
+func (b *trackingBackend) List(ctx context.Context) ([]machine.Listed, error) {
+	l, ok := b.inner.(machine.Lister)
+	if !ok {
+		return nil, nil
+	}
+	return l.List(ctx)
+}
+
+type trackedMachine struct {
+	inner   machine.Machine
+	name    string
+	tracker *hatchetMachineTracker
+}
+
+func (m *trackedMachine) Name() string { return m.inner.Name() }
+func (m *trackedMachine) Exec(ctx context.Context, e machine.Exec) (int, error) {
+	return m.inner.Exec(ctx, e)
+}
+func (m *trackedMachine) GuestAddr(forward string) string { return m.inner.GuestAddr(forward) }
+func (m *trackedMachine) Stop(ctx context.Context) error {
+	m.tracker.Untrack(m.name)
+	return m.inner.Stop(ctx)
+}
+func (m *trackedMachine) Delete(ctx context.Context) error {
+	m.tracker.Untrack(m.name)
+	return m.inner.Delete(ctx)
+}
+func (m *trackedMachine) ResourceStats(ctx context.Context) (machine.ResourceStats, error) {
+	if meter, ok := m.inner.(machine.ResourceMeter); ok {
+		return meter.ResourceStats(ctx)
+	}
+	return machine.ResourceStats{}, nil
+}
+
+type fabricHandleMachine struct {
+	handle fabric.SandboxHandle
+}
+
+func (m *fabricHandleMachine) Name() string                     { return m.handle.ID() }
+func (m *fabricHandleMachine) GuestAddr(string) string          { return "" }
+func (m *fabricHandleMachine) Stop(ctx context.Context) error   { return m.handle.Stop(ctx) }
+func (m *fabricHandleMachine) Delete(ctx context.Context) error { return m.handle.Destroy(ctx) }
+func (m *fabricHandleMachine) Exec(ctx context.Context, e machine.Exec) (int, error) {
+	env := make(map[string]string, len(e.Env))
+	for _, kv := range e.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	return m.handle.Exec(ctx, fabric.SandboxExecSpec{
+		Command: e.Argv,
+		WorkDir: e.Workdir,
+		Env:     env,
+		Stdin:   e.Stdin,
+		Stdout:  e.Stdout,
+		Stderr:  e.Stderr,
+	})
+}
+
+func defaultPressureYieldCallback(intMgr *interactive.LeaseManager, log *slog.Logger) func(ctx context.Context, taskRunID, reason string) string {
+	return func(ctx context.Context, taskRunID, reason string) string {
+		if intMgr == nil {
+			return ""
+		}
+		ids := intMgr.ActiveSessionIDs()
+		if len(ids) == 0 {
+			return ""
+		}
+		ckptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		var firstRef string
+		for _, sid := range ids {
+			ref, _, err := intMgr.Checkpoint(ckptCtx, sid, true)
+			if err != nil {
+				if log != nil {
+					log.Warn("pressure yield interactive checkpoint failed",
+						slog.String("session_id", sid),
+						slog.String("task_run_id", taskRunID),
+						slog.String("reason", reason),
+						slog.String("error", err.Error()),
+					)
+				}
+				continue
+			}
+			if firstRef == "" && strings.TrimSpace(ref) != "" {
+				firstRef = strings.TrimSpace(ref)
+			}
+		}
+		return firstRef
 	}
 }
 
@@ -868,15 +1494,20 @@ func sanitizeMachineSegment(s string) string {
 	return strings.ToLower(out)
 }
 
-func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client) workspace.CheckpointStore {
+func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client, log *slog.Logger) (workspace.CheckpointStore, error) {
 	baseURL := ""
+	defaultTenantID := ""
 	if cfg.Hatchet != nil {
 		baseURL = cmp.Or(cfg.Hatchet.BundlesURL, cfg.ControlPlane.URL)
+		defaultTenantID = strings.TrimSpace(cfg.Hatchet.TenantID)
 	} else {
 		baseURL = cfg.ControlPlane.URL
 	}
-	tokFile := resolveControlTokenFile(cfg)
-	if strings.TrimSpace(baseURL) != "" && strings.TrimSpace(tokFile) != "" {
+	baseURL = strings.TrimSpace(baseURL)
+	tokFile := strings.TrimSpace(resolveControlTokenFile(cfg))
+
+	switch {
+	case baseURL != "" && tokFile != "":
 		return &workspace.HTTPCheckpointStore{
 			Client: &cp.BundleClient{
 				BaseURL:        baseURL,
@@ -884,30 +1515,104 @@ func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client) workspace.Ch
 				TokenFile:      tokFile,
 				IdentityHeader: cfg.ControlPlane.IdentityHeader,
 				WorkerID:       cfg.WorkerID,
+				TenantID:       defaultTenantID,
 			},
+			TenantID: defaultTenantID,
+		}, nil
+	case baseURL != "" && tokFile == "":
+		if log != nil {
+			log.Error("distributed checkpoint store URL configured without control token; refusing silent local-disk downgrade",
+				slog.String("bundles_url", baseURL),
+			)
 		}
-	}
-	return &workspace.DirCheckpointStore{
-		Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+		return nil, fmt.Errorf("daemon: distributed checkpoint store URL %q requires a control token (refusing silent node-local fallback)", baseURL)
+	case baseURL == "" && tokFile != "":
+		if log != nil {
+			log.Error("control token configured without distributed checkpoint store URL; refusing silent local-disk downgrade")
+		}
+		return nil, errors.New("daemon: control token configured without distributed checkpoint store URL (refusing silent node-local fallback)")
+	default:
+		// Explicit single-node local mode (neither remote Control Plane/Bundles URL nor token configured).
+		return &workspace.DirCheckpointStore{
+			Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+		}, nil
 	}
 }
 
 func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, ckptStore workspace.CheckpointStore, cpHTTP *http.Client, log *slog.Logger) (*interactive.LeaseManager, error) {
-	providers := []workspace.WorkspaceProvider{
-		workspace.NewGitProvider(workspace.GitProviderConfig{Checkpoints: ckptStore}),
-		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
-	}
+	controlTok := resolveControlTokenFile(cfg)
+	var egressURL, acpURL, defaultTenantID, webdavPrefix string
 	webdavBase := cfg.ControlPlane.URL
-	var webdavPrefix string
 	if cfg.Hatchet != nil {
+		egressURL = cfg.Hatchet.EgressURL
+		defaultTenantID = strings.TrimSpace(cfg.Hatchet.TenantID)
 		webdavBase = cmp.Or(cfg.Hatchet.WebDAVURL, cfg.ControlPlane.URL)
 		webdavPrefix = cfg.Hatchet.WebDAVSpacePrefix
+		if cfg.Hatchet.ACPGateway != nil {
+			acpURL = cfg.Hatchet.ACPGateway.URL
+		}
+	}
+
+	tokenMinter := &cp.TokenMinter{
+		BaseURL:        cfg.ControlPlane.URL,
+		HTTP:           cpHTTP,
+		TokenFile:      controlTok,
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+		TenantID:       defaultTenantID,
+	}
+
+	gitCfg := workspace.GitProviderConfig{
+		Checkpoints:    ckptStore,
+		EgressProxyURL: egressURL,
+		RequireEgress:  strings.TrimSpace(egressURL) != "",
+	}
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
+		gitCfg.EgressTokenFunc = func(ctx context.Context, spec workspace.GitSpec, binding workspace.Binding) (string, error) {
+			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+				TenantID:   cmp.Or(strings.TrimSpace(binding.TenantID), defaultTenantID),
+				Job:        "git-" + sanitizeMachineSegment(cmp.Or(binding.SessionID, spec.RepoPath())),
+				Attempt:    1,
+				Flow:       "egress",
+				Principal:  strings.TrimSpace(binding.Principal),
+				SessionID:  strings.TrimSpace(binding.SessionID),
+				TTLSeconds: 900,
+				Forge:      cp.NewForgeRepoGrant(spec.RepoPath(), binding.Mode == workspace.ModeReadWrite),
+			})
+			if merr != nil {
+				return "", merr
+			}
+			return resp.Token, nil
+		}
+	}
+
+	providers := []workspace.WorkspaceProvider{
+		workspace.NewGitProvider(gitCfg),
+		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
 	}
 	if strings.TrimSpace(webdavBase) != "" {
+		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Token, error) {
+			meta := workspace.BindingMetaFromContext(ctx)
+			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+				TenantID:    cmp.Or(cp.TenantIDFromContext(ctx), defaultTenantID),
+				Job:         "webdav-" + sanitizeMachineSegment(spec.Space),
+				Attempt:     1,
+				Flow:        "webdav",
+				Principal:   meta.Principal,
+				SessionID:   meta.SessionID,
+				SessionMode: string(mode),
+				TTLSeconds:  900,
+			})
+			if merr != nil {
+				return secret.Token{}, merr
+			}
+			return secret.New(resp.Token), nil
+		})
 		webdavProv, err := workspace.NewWebDAVProvider(workspace.WebDAVConfig{
 			BaseURL:         webdavBase,
 			SpacePathPrefix: webdavPrefix,
 			HTTPClient:      cpHTTP,
+			TokenSource:     webdavTokenSource,
 			Logger:          log,
 		})
 		if err != nil {
@@ -917,7 +1622,6 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 	}
 	wsReg := workspace.NewRegistry(providers...)
 
-	controlTok := resolveControlTokenFile(cfg)
 	var (
 		leaser interactive.SandboxLeaser
 		broker interactive.BrokerStarter
@@ -940,21 +1644,32 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		if cfg.Backend == config.BackendK8sSandbox {
 			listenAddr = "0.0.0.0:7700"
 		}
-		var egressURL, acpURL string
-		if cfg.Hatchet != nil {
-			egressURL = cfg.Hatchet.EgressURL
-			if cfg.Hatchet.ACPGateway != nil {
-				acpURL = cfg.Hatchet.ACPGateway.URL
-			}
-		}
 		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
 			MachineLookup:   bl.Machine,
 			ListenAddr:      listenAddr,
 			ControlPlaneURL: cfg.ControlPlane.URL,
 			EgressURL:       egressURL,
 			ACPURL:          acpURL,
-			TokenFile:       controlTok,
-			Log:             log,
+			SessionTokenFunc: func(ctx context.Context, spec interactive.BrokerSpec) (string, error) {
+				resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+					TenantID:     cmp.Or(strings.TrimSpace(spec.TenantID), defaultTenantID),
+					Job:          "interactive-" + sanitizeMachineSegment(spec.SessionID),
+					Attempt:      1,
+					Flow:         "session",
+					WorkstreamID: cmp.Or(strings.TrimSpace(spec.WorkstreamID), strings.TrimSpace(spec.SessionID)),
+					WorkClass:    strings.TrimSpace(spec.Workclass),
+					Principal:    strings.TrimSpace(spec.Principal),
+					SessionID:    strings.TrimSpace(spec.SessionID),
+					SessionMode:  cmp.Or(strings.TrimSpace(spec.SessionMode), interactive.SessionModeInteractive),
+					AllowedMCP:   []string{"romcp"},
+					TTLSeconds:   900,
+				})
+				if merr != nil {
+					return "", merr
+				}
+				return resp.Token, nil
+			},
+			Log: log,
 		})
 	}
 	var callbacks interactive.LeaseCallbacks
@@ -968,6 +1683,19 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			Log:            log,
 		})
 	}
+	var intTelemetry cp.SpanRecorder
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
+		intTelemetry = &cp.OTLPExporter{
+			ControlPlaneURL: cfg.ControlPlane.URL,
+			TokenFile:       controlTok,
+			IdentityHeader:  cfg.ControlPlane.IdentityHeader,
+			WorkerID:        cfg.WorkerID,
+			TenantID:        defaultTenantID,
+			DeployEnv:       cfg.DeployEnv,
+			HTTP:            cpHTTP,
+			Log:             log.With(slog.String("component", "telemetry")),
+		}
+	}
 	return interactive.NewLeaseManager(interactive.ManagerConfig{
 		WorkerID:      cfg.WorkerID,
 		WorkspaceRoot: filepath.Join(cfg.StateDir, "interactive-workspaces"),
@@ -975,6 +1703,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		Leaser:        leaser,
 		Broker:        broker,
 		Callbacks:     callbacks,
+		Telemetry:     intTelemetry,
 		Log:           log,
 	}), nil
 }

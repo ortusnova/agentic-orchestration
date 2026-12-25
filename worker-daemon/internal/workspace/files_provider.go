@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
@@ -172,6 +173,34 @@ func (p *WebDAVProvider) effectiveMaxBytes(requestedMB int64) (int64, error) {
 	return limitMB * bytesPerMiB, nil
 }
 
+type bindingMetaCtxKey struct{}
+
+// BindingMeta holds caller identity metadata propagated to TokenSource via ctx.
+type BindingMeta struct {
+	Principal string
+	SessionID string
+}
+
+// WithBindingMeta attaches principal and session metadata to ctx for TokenSource.
+func WithBindingMeta(ctx context.Context, meta BindingMeta) context.Context {
+	if strings.TrimSpace(meta.Principal) == "" && strings.TrimSpace(meta.SessionID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, bindingMetaCtxKey{}, BindingMeta{
+		Principal: strings.TrimSpace(meta.Principal),
+		SessionID: strings.TrimSpace(meta.SessionID),
+	})
+}
+
+// BindingMetaFromContext extracts BindingMeta attached to ctx, if any.
+func BindingMetaFromContext(ctx context.Context) BindingMeta {
+	if ctx == nil {
+		return BindingMeta{}
+	}
+	m, _ := ctx.Value(bindingMetaCtxKey{}).(BindingMeta)
+	return m
+}
+
 func (p *WebDAVProvider) resolveToken(ctx context.Context, binding Binding, spec FilesSpec, mode Mode) (secret.Token, error) {
 	if !binding.Token.Empty() {
 		return binding.Token, nil
@@ -179,6 +208,13 @@ func (p *WebDAVProvider) resolveToken(ctx context.Context, binding Binding, spec
 	if p.tokenSource == nil {
 		return secret.Token{}, ErrMissingCredentials
 	}
+	if binding.TenantID != "" {
+		ctx = cp.WithTenantID(ctx, binding.TenantID)
+	}
+	ctx = WithBindingMeta(ctx, BindingMeta{
+		Principal: binding.Principal,
+		SessionID: binding.SessionID,
+	})
 	tok, err := p.tokenSource.TokenForBinding(ctx, spec, mode)
 	if err != nil {
 		return secret.Token{}, fmt.Errorf("acquire WebDAV token: %w", err)

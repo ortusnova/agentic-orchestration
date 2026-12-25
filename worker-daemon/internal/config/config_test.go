@@ -166,17 +166,24 @@ func TestPackAndUsageCommand(t *testing.T) {
 }
 
 func TestParseImages(t *testing.T) {
-	doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"images":{"homelab.smolmachine":{"user":"builder","lib_dir":"/k",
-		"mounts":[{"host":"/c/sources","guest":"/home/builder/.cache/homelab-sources","read_only":true},
-		{"host":"/s/recorder","guest":"/var/log/homelab-recorder","per_job":true}],
-		"env_files":{"HOMELAB_VM_AGE_KEY":"/s/inputs/vm-age/keys.txt"},"setup":["true"]}}},"state_dir"`, 1)
+	// Default fail-closed: env_files without allow_unsafe_env_files is rejected.
+	docForbidden := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"images":{"custom.smolmachine":{"env_files":{"VM_AGE_KEY":"/s/inputs/vm-age/keys.txt"}}}},"state_dir"`, 1)
+	if _, err := Parse([]byte(docForbidden)); err == nil || !strings.Contains(err.Error(), "env_files") {
+		t.Fatalf("expected fail-closed error for env_files without allow_unsafe_env_files, got %v", err)
+	}
+
+	// Explicit unsafe dev opt-in allows smolvm env_files with validation.
+	doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"allow_unsafe_env_files":true,"images":{"custom.smolmachine":{"user":"builder","lib_dir":"/k",
+		"mounts":[{"host":"/c/sources","guest":"/home/builder/.cache/sources","read_only":true},
+		{"host":"/s/recorder","guest":"/var/log/recorder","per_job":true}],
+		"env_files":{"VM_AGE_KEY":"/s/inputs/vm-age/keys.txt"},"setup":["true"]}}},"state_dir"`, 1)
 	c, err := Parse([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
-	img := c.Smolvm.Images["homelab.smolmachine"]
+	img := c.Smolvm.Images["custom.smolmachine"]
 	if img.User != "builder" || len(img.Mounts) != 2 || !img.Mounts[0].ReadOnly || !img.Mounts[1].PerJob ||
-		img.EnvFiles["HOMELAB_VM_AGE_KEY"] == "" || len(img.Setup) != 1 {
+		img.EnvFiles["VM_AGE_KEY"] == "" || len(img.Setup) != 1 {
 		t.Errorf("image = %+v", img)
 	}
 	for name, tc := range map[string]struct{ image, field string }{
@@ -193,7 +200,7 @@ func TestParseImages(t *testing.T) {
 		"unknown key":     {`{"net":"virtio"}`, "net"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"images":{"i":`+tc.image+`}},"state_dir"`, 1)
+			doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"allow_unsafe_env_files":true,"images":{"i":`+tc.image+`}},"state_dir"`, 1)
 			_, err := Parse([]byte(doc))
 			if err == nil || !strings.Contains(err.Error(), tc.field) {
 				t.Errorf("err = %v, want one naming %s", err, tc.field)
@@ -644,23 +651,24 @@ func TestHatchetBaselineAndOrphanGCConfig(t *testing.T) {
 }
 
 func TestHatchetForgeURLConfig(t *testing.T) {
-	doc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token","forge_api_url":"http://fake-git:8091/","forge_git_url":"http://fake-git:8091/","forge_token_file":"/run/worker/forge-token"}}`
+	doc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token","forge_api_url":"http://fake-git:8091/","forge_git_url":"http://fake-git:8091/"}}`
 	cfg, err := Parse([]byte(doc))
 	if err != nil {
 		t.Fatalf("Parse forge URLs: %v", err)
 	}
-	if cfg.Hatchet.ForgeAPIURL != "http://fake-git:8091" || cfg.Hatchet.ForgeGitURL != "http://fake-git:8091" || cfg.Hatchet.ForgeTokenFile != "/run/worker/forge-token" {
+	if cfg.Hatchet.ForgeAPIURL != "http://fake-git:8091" || cfg.Hatchet.ForgeGitURL != "http://fake-git:8091" {
 		t.Fatalf("Hatchet forge fields = %+v", cfg.Hatchet)
 	}
 	for name, patch := range map[string]string{
 		"bad forge_api_url":    `"forge_api_url":"ftp://fake-git"`,
 		"bad forge_git_url":    `"forge_git_url":"http://user:pass@fake-git"`,
 		"rel forge_token_file": `"forge_token_file":"relative/tok"`,
+		"abs forge_token_file": `"forge_token_file":"/run/worker/forge-token"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			badDoc := `{"worker_id":"worker-a","deploy_env":"dev","control_plane":{"url":"http://ao-control:8793"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token",` + patch + `}}`
 			if _, err := Parse([]byte(badDoc)); err == nil {
-				t.Fatalf("%s: expected validation error", name)
+				t.Fatalf("%s: expected fail-closed validation error", name)
 			}
 		})
 	}

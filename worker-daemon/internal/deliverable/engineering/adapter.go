@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
@@ -196,6 +198,7 @@ type Adapter struct {
 	WorkClasses WorkClassResolver
 	Reviewer    AdversarialReviewer
 	Diffs       PRDiffInspector
+	Telemetry   cp.SpanRecorder
 }
 
 // Kind implements deliverable.Adapter.
@@ -443,6 +446,7 @@ func (a *Adapter) authorizePreExecute(wc workclass.WorkClass, spec StorySpec) (A
 // quota/runaway cutoffs into deliverable.ErrQuotaStopped so Hatchet parks
 // immediately without retrying blindly.
 func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace) (deliverable.SessionResult, error) {
+	started := time.Now().UTC()
 	spec, err := parseSpec(ws.Input)
 	if err != nil {
 		return deliverable.SessionResult{}, err
@@ -451,6 +455,30 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 		return deliverable.SessionResult{}, errors.New("engineering: session executor is not configured")
 	}
 	out, err := a.Sessions.RunSession(ctx, ws, spec, space)
+	if a.Telemetry != nil {
+		sp := cp.OTLPSpan{
+			ServiceName:  "worker-daemon",
+			ScopeName:    "worker-daemon/deliverable/engineering",
+			Name:         "engineering.execute_session",
+			TenantID:     ws.TenantID,
+			WorkstreamID: ws.WorkstreamID,
+			JobID:        firstNonEmpty(spec.StoryID, ws.RunID),
+			Attempt:      max(1, ws.Attempt),
+			DeployEnv:    ws.DeployEnv,
+			StartTime:    started,
+			EndTime:      time.Now().UTC(),
+			Status:       "ok",
+			Attributes: []cp.OTLPAttribute{
+				cp.StrAttr(cp.AttrDeliverableStep, deliverable.StepExecuteSession),
+				cp.StrAttr(cp.AttrSessionID, out.SessionID),
+			},
+		}
+		if err != nil {
+			sp.Status = "error"
+			sp.ErrorMessage = err.Error()
+		}
+		a.Telemetry.RecordSpan(ctx, sp)
+	}
 	if err != nil {
 		return deliverable.SessionResult{}, err
 	}
@@ -493,6 +521,7 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 	}
 	headSHA := session.Metadata["head_sha"]
 	ctx = WithEgressScope(ctx, EgressScope{
+		TenantID:     ws.TenantID,
 		Job:          spec.StoryID,
 		Attempt:      uint64(max(1, ws.Attempt)), // #nosec G115 -- max(1, ws.Attempt) is always positive
 		WorkstreamID: ws.WorkstreamID,
@@ -907,6 +936,7 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		return deliverable.ShipResult{}, err
 	}
 	ctx = WithEgressScope(ctx, EgressScope{
+		TenantID:     ws.TenantID,
 		Job:          spec.StoryID,
 		Attempt:      uint64(max(1, ws.Attempt)), // #nosec G115 -- max(1, ws.Attempt) is always positive
 		WorkstreamID: ws.WorkstreamID,

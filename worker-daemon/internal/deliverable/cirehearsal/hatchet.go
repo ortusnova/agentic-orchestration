@@ -129,6 +129,11 @@ func decodeStepInput(in hatchet.StepInput, defaultDeployEnv string) (RehearsalIn
 	if req.WorkstreamID == "" {
 		req.WorkstreamID = in.WorkflowRunID
 	}
+	if req.TenantID == "" {
+		req.TenantID = in.Requirements.TenantID
+	} else if in.Requirements.TenantID != "" && req.TenantID != in.Requirements.TenantID {
+		return RehearsalInput{}, fmt.Errorf("cirehearsal: conflicting tenant_id (%q vs %q)", req.TenantID, in.Requirements.TenantID)
+	}
 	if req.TaskRunExternalID == "" {
 		req.TaskRunExternalID = in.TaskRunExternalID
 	}

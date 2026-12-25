@@ -45,6 +45,7 @@ func scenarioEgress() *protocol.Egress {
 // so the credential host and an undeclared host still go to the egress
 // forward.
 func TestTheOffersPolicyIsTheMachinesNetwork(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, map[string]string{
 		"AGENT_MODEL_HOST":    "api.anthropic.com",
@@ -128,6 +129,7 @@ func TestTheOffersPolicyIsTheMachinesNetwork(t *testing.T) {
 // Scenario: Absent. An offer with no run.egress gets a machine with no
 // network, as before.
 func TestNoPolicyNoNetwork(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, nil)
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -152,6 +154,7 @@ func TestNoPolicyNoNetwork(t *testing.T) {
 // Scenario: Invalid. A malformed run.egress gets no machine and one
 // failed report that names the entry.
 func TestAMalformedPolicyGetsNoMachine(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Run.Egress = json.RawMessage(`{"repository": {"version": 1, "hosts": [{"host": "*", "reason": "everything"}]}}`)
@@ -175,6 +178,7 @@ func TestAMalformedPolicyGetsNoMachine(t *testing.T) {
 // its members, each policy's lists never null, and a UDP port as a
 // string.
 func TestTheFakeServesRunEgress(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) { j.Egress = scenarioEgress() })
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -210,6 +214,7 @@ func TestTheFakeServesRunEgress(t *testing.T) {
 // A job a restarted daemon cannot adopt keeps its machine's refusals
 // too, and keeps its network when it is reopened.
 func TestAnAdoptedMachineKeepsItsRefusals(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	h.offerJob("ONS-7", 1, map[string]string{"AGENT_MODE": "hold-first"}, func(j *fakecp.Job) {
 		j.KeepInputOpen = true
@@ -235,6 +240,7 @@ func TestAnAdoptedMachineKeepsItsRefusals(t *testing.T) {
 // Scenario: After the machine. A refusal of ONS-30 attempt 1 is in the
 // daemon's state directory after its machine is deleted.
 func TestRefusalsAreKeptWithTheRun(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.backend.Refuse(h.d.MachineName("ONS-30", 1), "pastebin.com")
 	h.offerJob("ONS-30", 1, nil, func(j *fakecp.Job) { j.Egress = scenarioEgress() })
@@ -273,6 +279,7 @@ func flagValues(args []string, flag string) []string {
 // --allow-cidr and left out of the deny set, every other address of
 // 192.168.0.0/16 is denied, and --allow-private is never passed.
 func TestADeclaredPrivateRange(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Egress = &protocol.Egress{Repository: &protocol.EgressPolicy{
@@ -315,6 +322,7 @@ func TestADeclaredPrivateRange(t *testing.T) {
 // network, so no --allow-cidr or --allow-udp without a host pattern, the
 // gap of --block-private that the operator guide measured.
 func TestUDPAndPrivateOnlyGetNoNetwork(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Egress = &protocol.Egress{Repository: &protocol.EgressPolicy{
@@ -342,6 +350,7 @@ func TestUDPAndPrivateOnlyGetNoNetwork(t *testing.T) {
 // link-local or a public range gets no machine and one failed report
 // that names the entry.
 func TestAPrivateEntryOfLoopbackGetsNoMachine(t *testing.T) {
+	t.Parallel()
 	for i, cidr := range []string{"127.0.0.0/8", "fe80::/64", "8.8.8.0/24"} {
 		t.Run(cidr, func(t *testing.T) {
 			h := newHarness(t, defaults())
@@ -369,6 +378,7 @@ func TestAPrivateEntryOfLoopbackGetsNoMachine(t *testing.T) {
 // writes run.forge to the job's log, per owner, with where Sortie read
 // it, so the operator sees what the job may reach on GitHub.
 func TestTheJobLogNamesItsGitHubAccess(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-40", 1, nil, func(j *fakecp.Job) {
 		j.Run.Forge = &protocol.Forge{

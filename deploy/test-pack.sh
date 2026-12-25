@@ -4,7 +4,7 @@
 # node, and python; smol-builder/layers/python/Dockerfile pins uv with SHA-256
 # and installs python3; agent.Dockerfile pins golangci-lint (matching CI) and
 # pinned shellcheck with SHA-256 and runs check-tools.sh as root and nobody;
-# and check-tools.sh verifies SORTIE_STACK_LAYERS and every required tool on
+# and check-tools.sh verifies AO_STACK_LAYERS and every required tool on
 # PATH.
 set -euo pipefail
 
@@ -28,13 +28,14 @@ grep -q '^layers = \["go", "node", "python"\]$' "$toml" \
   || fail "pack/smol-builder.toml: $(cat "$toml")"
 
 uv_pin=$(sed -n 's/^ARG UV_VERSION=//p' "$python_dockerfile")
-uv_sha=$(sed -n 's/^ARG UV_SHA256=//p' "$python_dockerfile")
+uv_sha_amd64=$(sed -n 's/^ARG UV_SHA256_AMD64=//p' "$python_dockerfile")
+uv_sha_arm64=$(sed -n 's/^ARG UV_SHA256_ARM64=//p' "$python_dockerfile")
 py_pin=$(sed -n 's/^ARG PYTHON_VERSION=//p' "$python_dockerfile")
-[[ -n $uv_pin && -n $py_pin && $uv_sha =~ ^[0-9a-f]{64}$ ]] \
+[[ -n $uv_pin && -n $py_pin && $uv_sha_amd64 =~ ^[0-9a-f]{64}$ && $uv_sha_arm64 =~ ^[0-9a-f]{64}$ ]] \
   && grep -q 'sha256sum -c' "$python_dockerfile" \
   && grep -q 'UV_PYTHON_BIN_DIR=/usr/local/bin' "$python_dockerfile" \
-  && grep -q '^ENV SORTIE_STACK_LAYERS=\${SORTIE_STACK_LAYERS}+python$' "$python_dockerfile" \
-  && ok "smol-builder/layers/python/Dockerfile pins uv $uv_pin (SHA-256) and Python $py_pin on /usr/local/bin" \
+  && grep -q '^ENV AO_STACK_LAYERS=\${AO_STACK_LAYERS}+python$' "$python_dockerfile" \
+  && ok "smol-builder/layers/python/Dockerfile pins uv $uv_pin (amd64+arm64 SHA-256) and Python $py_pin on /usr/local/bin" \
   || fail "smol-builder/layers/python/Dockerfile missing python/uv pins or PATH setup"
 
 gl_pin=$(pin GOLANGCI_LINT_VERSION)
@@ -81,12 +82,12 @@ fake_tools() { # GOLANGCI_LINT SHELLCHECK PYTHON UV
 }
 
 check_tools() {
-  PATH=$tools:$base SORTIE_STACK_LAYERS=${1:-base+go+node+python} "$KIT/pack/check-tools.sh" "$gl_pin" "$sc_pin"
+  PATH=$tools:$base AO_STACK_LAYERS=${1:-base+go+node+python} "$KIT/pack/check-tools.sh" "$gl_pin" "$sc_pin"
 }
 
 fake_tools "$gl_pin" "$sc_pin" "$py_pin" "$uv_pin"
 check_tools "base+go+node+python" > "$tmp/out" 2>&1 \
-  && grep -qx "SORTIE_STACK_LAYERS base+go+node+python" "$tmp/out" \
+  && grep -qx "AO_STACK_LAYERS base+go+node+python" "$tmp/out" \
   && grep -qx "golangci-lint $gl_pin" "$tmp/out" \
   && grep -qx "shellcheck $sc_pin" "$tmp/out" \
   && grep -qx "python3: Python $py_pin" "$tmp/out" \
@@ -94,9 +95,14 @@ check_tools "base+go+node+python" > "$tmp/out" 2>&1 \
   && ok "check-tools.sh passes when all pack tools and layers match" \
   || fail "check-tools.sh pass case: $(cat "$tmp/out")"
 
+PATH=$tools:$base AO_STACK_LAYERS="" SORTIE_STACK_LAYERS="base+go+node+python" "$KIT/pack/check-tools.sh" "$gl_pin" "$sc_pin" > "$tmp/out" 2>&1 \
+  && grep -qx "AO_STACK_LAYERS base+go+node+python" "$tmp/out" \
+  && ok "check-tools.sh falls back to SORTIE_STACK_LAYERS when AO_STACK_LAYERS is unset" \
+  || fail "check-tools.sh legacy SORTIE_STACK_LAYERS fallback: $(cat "$tmp/out")"
+
 check_tools "base+go+node" > "$tmp/out" 2>&1 \
   && fail "check-tools.sh passed without +python layer" \
-  || { grep -q '^SORTIE_STACK_LAYERS: want base+go+node+python' "$tmp/out" && ok "check-tools.sh fails when +python is missing from SORTIE_STACK_LAYERS"; } \
+  || { grep -q '^AO_STACK_LAYERS: want base+go+node+python' "$tmp/out" && ok "check-tools.sh fails when +python is missing from AO_STACK_LAYERS"; } \
   || fail "check-tools.sh missing python layer: $(cat "$tmp/out")"
 
 fake_tools "2.14.0" "0.10.0" "$py_pin" "$uv_pin"

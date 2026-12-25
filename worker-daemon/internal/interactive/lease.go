@@ -12,20 +12,34 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
+
+// WorkspaceMount describes one materialized workspace binding mounted into the
+// leased interactive sandbox.
+type WorkspaceMount struct {
+	URI       string
+	LocalDir  string
+	MountPath string
+	ReadOnly  bool
+}
 
 // SandboxSpec describes the sandbox a SandboxLeaser should allocate for an
 // interactive session.
 type SandboxSpec struct {
 	SessionID    string
+	TenantID     string
 	Principal    string
 	Profile      string
+	Workclass    string
 	Nested       bool
 	Backend      string
 	WorkspaceDir string
 	MountPath    string
 	ReadOnly     bool
+	Workspaces   []WorkspaceMount
 	SandboxEnv   map[string]string
 	ResumedFrom  string
 	SessionMode  string
@@ -47,12 +61,16 @@ type SandboxLeaser interface {
 
 // BrokerSpec configures the human-first acp-broker attached to a leased sandbox.
 type BrokerSpec struct {
-	SessionID   string
-	Sandbox     SandboxHandle
-	SessionMode string
-	Workspace   string
-	Model       string
-	ResumedFrom string
+	SessionID    string
+	TenantID     string
+	WorkstreamID string
+	Workclass    string
+	Principal    string
+	Sandbox      SandboxHandle
+	SessionMode  string
+	Workspace    string
+	Model        string
+	ResumedFrom  string
 }
 
 // BrokerHandle represents a running human-first acp-broker instance.
@@ -77,14 +95,17 @@ type LeaseCallbacks interface {
 
 // ManagerConfig configures a LeaseManager.
 type ManagerConfig struct {
-	WorkerID      string
-	WorkspaceRoot string
-	Workspaces    *workspace.Registry
-	Leaser        SandboxLeaser
-	Broker        BrokerStarter
-	Callbacks     LeaseCallbacks
-	Now           func() time.Time
-	Log           *slog.Logger
+	WorkerID         string
+	WorkspaceRoot    string
+	Workspaces       *workspace.Registry
+	WorkClassCatalog *workclass.Catalog
+	Profiles         map[string]SessionProfilePolicy
+	Leaser           SandboxLeaser
+	Broker           BrokerStarter
+	Callbacks        LeaseCallbacks
+	Telemetry        cp.SpanRecorder
+	Now              func() time.Time
+	Log              *slog.Logger
 }
 
 type controlOp int
@@ -111,6 +132,7 @@ type controlReply struct {
 type activeLease struct {
 	mu           sync.RWMutex
 	sessionID    string
+	tenantID     string
 	backend      string
 	sandboxID    string
 	brokerURL    string
@@ -125,6 +147,7 @@ func (a *activeLease) snapshot() LeaseStatus {
 	defer a.mu.RUnlock()
 	return LeaseStatus{
 		SessionID:     a.sessionID,
+		TenantID:      a.tenantID,
 		State:         LeaseStateRunning,
 		Backend:       a.backend,
 		SandboxID:     a.sandboxID,
@@ -138,14 +161,17 @@ func (a *activeLease) snapshot() LeaseStatus {
 // coordinating pluggable WorkspaceProviders, sandbox allocation, human-first
 // acp-broker hosting, idle hibernation, and transparent resume.
 type LeaseManager struct {
-	workerID      string
-	workspaceRoot string
-	workspaces    *workspace.Registry
-	leaser        SandboxLeaser
-	broker        BrokerStarter
-	callbacks     LeaseCallbacks
-	now           func() time.Time
-	log           *slog.Logger
+	workerID         string
+	workspaceRoot    string
+	workspaces       *workspace.Registry
+	workClassCatalog *workclass.Catalog
+	profiles         map[string]SessionProfilePolicy
+	leaser           SandboxLeaser
+	broker           BrokerStarter
+	callbacks        LeaseCallbacks
+	telemetry        cp.SpanRecorder
+	now              func() time.Time
+	log              *slog.Logger
 
 	mu     sync.RWMutex
 	active map[string]*activeLease
@@ -165,16 +191,29 @@ func NewLeaseManager(cfg ManagerConfig) *LeaseManager {
 	if leaser == nil {
 		leaser = &noopSandboxLeaser{}
 	}
+	catalog := cfg.WorkClassCatalog
+	if catalog == nil {
+		if presets, err := workclass.LoadPresets(); err == nil {
+			catalog = presets
+		}
+	}
+	profiles := cfg.Profiles
+	if len(profiles) == 0 {
+		profiles = DefaultSessionProfilePolicies()
+	}
 	return &LeaseManager{
-		workerID:      cfg.WorkerID,
-		workspaceRoot: cfg.WorkspaceRoot,
-		workspaces:    cfg.Workspaces,
-		leaser:        leaser,
-		broker:        cfg.Broker,
-		callbacks:     cfg.Callbacks,
-		now:           nowFn,
-		log:           log,
-		active:        make(map[string]*activeLease),
+		workerID:         cfg.WorkerID,
+		workspaceRoot:    cfg.WorkspaceRoot,
+		workspaces:       cfg.Workspaces,
+		workClassCatalog: catalog,
+		profiles:         profiles,
+		leaser:           leaser,
+		broker:           cfg.Broker,
+		callbacks:        cfg.Callbacks,
+		telemetry:        cfg.Telemetry,
+		now:              nowFn,
+		log:              log,
+		active:           make(map[string]*activeLease),
 	}
 }
 
@@ -187,6 +226,24 @@ func (m *LeaseManager) Active(sessionID string) (LeaseStatus, bool) {
 		return LeaseStatus{}, false
 	}
 	return a.snapshot(), true
+}
+
+// ActiveSessionIDs returns a snapshot of all currently active interactive
+// session IDs on this worker (for graceful checkpointing on pressure yield).
+func (m *LeaseManager) ActiveSessionIDs() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.active) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(m.active))
+	for id := range m.active {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // Touch resets the idle hibernation timer for an active interactive lease.
@@ -251,7 +308,34 @@ func (m *LeaseManager) sendControl(ctx context.Context, sessionID string, req co
 
 // RunLease executes one durable interactive:sandbox-lease run until idle
 // hibernation, explicit stop, or context cancellation.
-func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseResult, error) {
+func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res LeaseResult, retErr error) {
+	started := m.now().UTC()
+	defer func() {
+		if m.telemetry != nil {
+			sp := cp.OTLPSpan{
+				ServiceName:  "worker-daemon",
+				ScopeName:    "worker-daemon/interactive",
+				Name:         "interactive.sandbox-lease",
+				TenantID:     req.TenantID,
+				WorkstreamID: req.WorkstreamID,
+				JobID:        req.SessionID,
+				Attempt:      1,
+				DeployEnv:    req.DeployEnv,
+				Model:        req.Model,
+				StartTime:    started,
+				EndTime:      m.now().UTC(),
+				Status:       "ok",
+				Attributes: []cp.OTLPAttribute{
+					cp.StrAttr(cp.AttrSessionID, req.SessionID),
+				},
+			}
+			if retErr != nil {
+				sp.Status = "error"
+				sp.ErrorMessage = retErr.Error()
+			}
+			m.telemetry.RecordSpan(ctx, sp)
+		}
+	}()
 	if err := req.Validate(); err != nil {
 		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
 	}
@@ -260,9 +344,12 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	}
 
 	bindings := req.EffectiveBindings()
+	if err := ValidateWorkspacesAgainstPolicy(req, bindings, m.profiles, m.workClassCatalog); err != nil {
+		return LeaseResult{SessionID: req.SessionID, TenantID: req.TenantID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+	}
 	for _, b := range bindings {
 		if err := m.workspaces.Validate(b); err != nil {
-			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+			return LeaseResult{SessionID: req.SessionID, TenantID: req.TenantID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
 		}
 	}
 
@@ -302,16 +389,36 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	}
 
 	primary := materialized[0]
+	mounts := make([]WorkspaceMount, len(materialized))
+	for i, ws := range materialized {
+		mountPath := strings.TrimSpace(ws.Binding.MountPath)
+		if mountPath == "" {
+			if i == 0 {
+				mountPath = "/workspace"
+			} else {
+				mountPath = fmt.Sprintf("/workspace-%d", i)
+			}
+		}
+		mounts[i] = WorkspaceMount{
+			URI:       ws.Binding.URI,
+			LocalDir:  ws.LocalDir,
+			MountPath: mountPath,
+			ReadOnly:  ws.ReadOnly,
+		}
+	}
 	backend := TargetBackend(req.Nested)
 	sbSpec := SandboxSpec{
 		SessionID:    req.SessionID,
+		TenantID:     req.TenantID,
 		Principal:    req.Principal,
 		Profile:      req.Profile,
+		Workclass:    req.Workclass,
 		Nested:       req.Nested,
 		Backend:      backend,
 		WorkspaceDir: primary.LocalDir,
-		MountPath:    primary.Binding.MountPath,
+		MountPath:    mounts[0].MountPath,
 		ReadOnly:     primary.ReadOnly,
+		Workspaces:   mounts,
 		SandboxEnv:   mergedEnv,
 		ResumedFrom:  req.ResumeCheckpointRef,
 		SessionMode:  SessionModeInteractive,
@@ -328,12 +435,16 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	var brokerHandle BrokerHandle
 	if m.broker != nil {
 		brokerHandle, err = m.broker.Start(ctx, BrokerSpec{
-			SessionID:   req.SessionID,
-			Sandbox:     sb,
-			SessionMode: SessionModeInteractive,
-			Workspace:   primary.LocalDir,
-			Model:       req.Model,
-			ResumedFrom: req.ResumeCheckpointRef,
+			SessionID:    req.SessionID,
+			TenantID:     req.TenantID,
+			WorkstreamID: req.WorkstreamID,
+			Workclass:    req.Workclass,
+			Principal:    req.Principal,
+			Sandbox:      sb,
+			SessionMode:  SessionModeInteractive,
+			Workspace:    primary.LocalDir,
+			Model:        req.Model,
+			ResumedFrom:  req.ResumeCheckpointRef,
 		})
 		if err != nil {
 			relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -346,6 +457,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 
 	lease := &activeLease{
 		sessionID:    req.SessionID,
+		tenantID:     req.TenantID,
 		backend:      backend,
 		sandboxID:    sb.ID,
 		brokerURL:    brokerHandle.URL,
@@ -372,6 +484,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	m.active[req.SessionID] = lease
 	m.mu.Unlock()
 
+	if strings.TrimSpace(req.TenantID) != "" {
+		ctx = cp.WithTenantID(ctx, req.TenantID)
+	}
 	if m.callbacks != nil {
 		status := lease.snapshot()
 		status.ViewerToken = brokerHandle.ViewerToken
@@ -386,6 +501,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	}()
 
 	checkpointAll := func(cctx context.Context) (string, []workspace.SyncResult, error) {
+		if strings.TrimSpace(req.TenantID) != "" {
+			cctx = cp.WithTenantID(cctx, req.TenantID)
+		}
 		var (
 			primaryRef string
 			results    []workspace.SyncResult
@@ -428,6 +546,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 		now := m.now().UTC()
 		res := LeaseResult{
 			SessionID:     req.SessionID,
+			TenantID:      req.TenantID,
 			State:         state,
 			Backend:       backend,
 			WorkerID:      m.workerID,

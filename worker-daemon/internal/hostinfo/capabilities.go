@@ -97,8 +97,9 @@ func DiscoverPacksInDir(dir string) []string {
 }
 
 // DefaultBaselinesDirs returns the default host directories scanned for cached
-// fast-vm-sandboxes warm baselines: $VMHOST_CACHE/baselines (when VMHOST_CACHE
-// is set) followed by $HOME/.cache/homelab-sandbox/baselines.
+// warm VM baselines: $VMHOST_CACHE/baselines (when VMHOST_CACHE is set),
+// $AO_SANDBOX_CACHE/baselines (when AO_SANDBOX_CACHE is set), followed by
+// $HOME/.cache/ao-sandbox/baselines.
 func DefaultBaselinesDirs() []string {
 	var dirs []string
 	seen := map[string]struct{}{}
@@ -116,8 +117,11 @@ func DefaultBaselinesDirs() []string {
 	if cacheDir := strings.TrimSpace(os.Getenv("VMHOST_CACHE")); cacheDir != "" {
 		add(filepath.Join(cacheDir, "baselines"))
 	}
+	if sandboxCache := strings.TrimSpace(os.Getenv("AO_SANDBOX_CACHE")); sandboxCache != "" {
+		add(filepath.Join(sandboxCache, "baselines"))
+	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		add(filepath.Join(home, ".cache", "homelab-sandbox", "baselines"))
+		add(filepath.Join(home, ".cache", "ao-sandbox", "baselines"))
 	}
 	return dirs
 }

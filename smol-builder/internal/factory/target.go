@@ -31,6 +31,8 @@ type ImageConfig struct {
 type PackageRequest struct {
 	// Engine is the container engine used ("podman" or "docker").
 	Engine string
+	// Platform is the optional OCI target platform (e.g., "linux/amd64", "linux/arm64").
+	Platform string
 	// ImageTag is the local built container image tag.
 	ImageTag string
 	// ArchivePath is the saved OCI/docker-archive tar path produced by the build step.

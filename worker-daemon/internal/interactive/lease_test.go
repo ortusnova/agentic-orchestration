@@ -60,14 +60,14 @@ func (f *fakeBrokerStarter) Start(_ context.Context, spec BrokerSpec) (BrokerHan
 	}, nil
 }
 
-func TestCapabilityRoutingNestedFalseGVisorVsNestedTrueTaichiSmolvm(t *testing.T) {
+func TestCapabilityRoutingNestedFalseGVisorVsNestedTrueSmolvm(t *testing.T) {
 	t.Parallel()
 
 	hosts := []hatchet.HostPlacement{
 		{
 			Labels: hatchet.WorkerLabels{
 				DeployEnv:        "prod",
-				WorkerID:         "talos-gvisor-pool-1",
+				WorkerID:         "gvisor-pool-1",
 				OS:               "linux",
 				Arch:             "amd64",
 				Backend:          hatchet.BackendK8sSandbox,
@@ -105,8 +105,8 @@ func TestCapabilityRoutingNestedFalseGVisorVsNestedTrueTaichiSmolvm(t *testing.T
 		DeployEnv: "prod",
 		Nested:    false,
 	}))
-	if nonNested.Worker != "talos-gvisor-pool-1" {
-		t.Fatalf("nested=false routed to %q, want talos-gvisor-pool-1 (reason: %s)", nonNested.Worker, nonNested.Reason)
+	if nonNested.Worker != "gvisor-pool-1" {
+		t.Fatalf("nested=false routed to %q, want gvisor-pool-1 (reason: %s)", nonNested.Worker, nonNested.Reason)
 	}
 
 	nested := hatchet.SelectWorker(hosts, RouteRequirements(LeaseRequest{

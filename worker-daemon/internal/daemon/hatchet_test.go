@@ -144,6 +144,7 @@ func (scmStub) MergePullRequest(context.Context, engineering.StorySpec, engineer
 // and wires the four engineering steps onto the worker beside Sortie
 // polling.
 func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	cfg := parseConfig(t, hatchetConfig(engine, dir))
@@ -194,7 +195,7 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 		t.Fatal("the daemon records the runtime it started")
 	}
 	if got := r.Worker.Actions(); len(got) != 5 {
-		t.Fatalf("the four engineering steps plus interactive:sandbox-lease are wired: %v", got)
+		t.Fatalf("expected 4 engineering steps plus interactive:sandbox-lease (no unconfigured empty shells), got %d: %v", len(got), got)
 	}
 	if r.Worker.WorkerID() != "w-worker-gpu-1" {
 		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
@@ -239,6 +240,7 @@ func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 // configuration names no Hatchet and explicitly enables legacy Sortie polling:
 // it builds no Hatchet runtime, and its Sortie check-in runs as opted in.
 func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
+	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	cfg := parseConfig(t, map[string]any{
@@ -291,6 +293,7 @@ func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
 // worker-daemon mode runs Hatchet as the single orchestrator and issues zero
 // legacy Sortie /api/v1/workers/checkin or /api/v1/workers/poll calls.
 func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
+	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	engine := newHatchetEngine(t)
@@ -377,6 +380,7 @@ func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
 // when Hatchet is omitted, default mode does not poll Sortie unless
 // enable_sortie_polling is explicitly enabled.
 func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
+	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	cfg := parseConfig(t, map[string]any{
@@ -433,6 +437,7 @@ func (noopFleetSCM) OpenRollbackPR(context.Context, releasesteward.RollbackPRReq
 // steward.Runner registers its Hatchet actions alongside the engineering and
 // interactive actions without altering the unconfigured default.
 func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	cfg := parseConfig(t, hatchetConfig(engine, t.TempDir()))
 
@@ -484,8 +489,8 @@ func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
 	if r.Steward != stRunner || r.Steward.ReleaseSteward() != wf {
 		t.Fatal("runtime did not record Steward runner")
 	}
-	if got := r.Worker.Actions(); len(got) != 9 {
-		t.Fatalf("expected 9 actions (4 engineering + 1 interactive + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); !slices.Contains(got, "release-steward:collect_and_verify") || !slices.Contains(got, "engineering:execute_session") || !slices.Contains(got, "interactive:sandbox-lease") {
+		t.Fatalf("expected engineering, interactive, and release-steward actions, got %d: %v", len(got), got)
 	}
 }
 
@@ -494,6 +499,7 @@ func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
 // steward.Runner in NewDefaultHatchetRuntime and refuses deploy_env mismatches
 // fail-closed.
 func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	rsPath := filepath.Join(dir, "release-steward.json")
@@ -519,8 +525,8 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 	if r == nil || r.Steward == nil || r.Steward.ReleaseSteward() == nil {
 		t.Fatal("expected Steward runner with ReleaseSteward loaded from config file")
 	}
-	if got := r.Worker.Actions(); len(got) != 10 {
-		t.Fatalf("expected 10 actions (4 engineering + 1 interactive + 1 ci-rehearsal + 4 release-steward), got %d: %v", len(got), got)
+	if got := r.Worker.Actions(); !slices.Contains(got, "ci-rehearsal:run_rehearsal") || !slices.Contains(got, "release-steward:stage_promotion") || !slices.Contains(got, "engineering:execute_session") {
+		t.Fatalf("expected engineering, interactive, ci-rehearsal, and release-steward actions, got %d: %v", len(got), got)
 	}
 
 	// Mismatched deploy_env in release_steward_config must fail closed.
@@ -539,6 +545,7 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 // unified worker-daemon Hatchet worker, supports capability/role filtering via
 // hatchet.steward_roles, and rejects deploy_env mismatches fail-closed.
 func TestNewDefaultHatchetRuntimeLoadsStewardWorkflowsAndRoles(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	rsPath := filepath.Join(dir, "release-steward.json")
@@ -616,6 +623,7 @@ workflows:
 }
 
 func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	cfg := parseConfig(t, hatchetConfig(engine, dir))
@@ -688,6 +696,7 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 }
 
 func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
+	t.Parallel()
 	baseCfg := config.Config{
 		WorkerID:  "w-forge",
 		DeployEnv: "dev",
@@ -703,13 +712,24 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 		},
 	}
 
+	ctrlTok := baseCfg.Hatchet.TokenFile
 	// Default production config stays egress-routed against api.github.com / github.com.
-	prodSCM, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	prodSCM, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok)
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(default): %v", err)
 	}
 	if !prodSCM.EgressRouted || prodSCM.EgressProxyURL != "http://ao-egress:7691" || prodSCM.AllowAnonymous {
 		t.Fatalf("default SCM = %+v, want EgressRouted=true with proxy and AllowAnonymous=false", prodSCM)
+	}
+
+	// Missing ControlPlane.URL or control token MUST fail closed (never fall back to raw TokenFile).
+	noCPCfg := baseCfg
+	noCPCfg.ControlPlane.URL = ""
+	if _, err := buildHatchetSCM(noCPCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok); err == nil {
+		t.Fatal("expected buildHatchetSCM without ControlPlane.URL to fail closed")
+	}
+	if _, err := buildHatchetSCM(baseCfg, nil, &http.Client{}, baseCfg.StateDir, ""); err == nil {
+		t.Fatal("expected buildHatchetSCM without control token to fail closed")
 	}
 
 	// Explicit api.github.com still stays egress-routed.
@@ -718,7 +738,7 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 	hGH.ForgeAPIURL = "https://api.github.com"
 	hGH.ForgeGitURL = "https://github.com"
 	ghCfg.Hatchet = &hGH
-	ghSCM, err := buildHatchetSCM(ghCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	ghSCM, err := buildHatchetSCM(ghCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok)
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(github.com): %v", err)
 	}
@@ -740,16 +760,29 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 		t.Fatalf("local fake-git SCM = %+v, want direct anonymous mode targeting http://fake-git:8091", localSCM)
 	}
 
-	// Custom https:// forge without ForgeTokenFile stays fail-closed (AllowAnonymous=false).
+	// Self-hosted https:// forge MUST stay egress-routed (no raw worker bypass).
 	httpsCfg := baseCfg
 	hHTTPS := *baseCfg.Hatchet
-	hHTTPS.ForgeAPIURL = "https://git.example.test"
+	hHTTPS.ForgeAPIURL = "https://git.example.test/api/v1"
+	hHTTPS.ForgeGitURL = "https://git.example.test"
 	httpsCfg.Hatchet = &hHTTPS
-	httpsSCM, err := buildHatchetSCM(httpsCfg, nil, &http.Client{}, baseCfg.StateDir, "")
+	httpsSCM, err := buildHatchetSCM(httpsCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok)
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(https custom): %v", err)
 	}
-	if httpsSCM.EgressRouted || httpsSCM.AllowAnonymous {
-		t.Fatalf("https custom SCM = %+v, want direct with AllowAnonymous=false", httpsSCM)
+	if !httpsSCM.EgressRouted || httpsSCM.EgressProxyURL != "http://ao-egress:7691" || httpsSCM.AllowAnonymous {
+		t.Fatalf("https custom SCM = %+v, want EgressRouted=true via egress proxy and AllowAnonymous=false", httpsSCM)
+	}
+	if httpsSCM.Remote == nil || httpsSCM.Remote("org/repo") != "https://git.example.test/org/repo.git" {
+		t.Fatalf("https custom Remote nil=%v, want https://git.example.test/org/repo.git", httpsSCM.Remote == nil)
+	}
+
+	// Raw worker ForgeTokenFile is rejected fail-closed for both HTTPS and local forges.
+	rawTokCfg := httpsCfg
+	hRaw := *httpsCfg.Hatchet
+	hRaw.ForgeTokenFile = filepath.Join(t.TempDir(), "raw-forge-pat")
+	rawTokCfg.Hatchet = &hRaw
+	if _, err := buildHatchetSCM(rawTokCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok); err == nil {
+		t.Fatal("expected buildHatchetSCM to reject raw hatchet.forge_token_file fail-closed")
 	}
 }

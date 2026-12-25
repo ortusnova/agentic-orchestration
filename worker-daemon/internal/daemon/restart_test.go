@@ -17,6 +17,7 @@ import (
 // in the same workspace; the job then ends with one result and one
 // report, as if nothing happened.
 func TestARestartingControlPlaneKeepsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, map[string]string{"AGENT_MODE": "hold-first"}, func(j *fakecp.Job) { j.KeepInputOpen = true })
 	h.waitFor("the agent to hold its turn", 20*time.Second, func() bool {

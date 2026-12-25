@@ -168,7 +168,7 @@ func TestIntegrationBuildGoPack(t *testing.T) {
 		smolvm(t, "machine", "create", "--name", name, "--from", output, "--label", testMachineLabel)
 		smolvm(t, "machine", "start", "--name", name)
 		out := smolvm(t, "machine", "exec", "--name", name, "--",
-			"sh", "-c", `command -v go && go version && echo "layers=$SORTIE_STACK_LAYERS" && pwd`)
+			"sh", "-c", `command -v go && go version && echo "layers=$AO_STACK_LAYERS" && pwd`)
 		t.Logf("exec output:\n%s", out)
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		if len(lines) < 4 {
@@ -181,7 +181,7 @@ func TestIntegrationBuildGoPack(t *testing.T) {
 			t.Errorf("go version = %q", lines[1])
 		}
 		if lines[2] != "layers=base+go" {
-			t.Errorf("SORTIE_STACK_LAYERS line = %q", lines[2])
+			t.Errorf("AO_STACK_LAYERS line = %q", lines[2])
 		}
 		if lines[len(lines)-1] != "/workspace" {
 			t.Errorf("pwd = %q, want /workspace", lines[len(lines)-1])

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -106,6 +107,33 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 	if l.cfg.WorkerID != "" {
 		labels[machine.LabelWorker] = l.cfg.WorkerID
 	}
+	if strings.TrimSpace(spec.TenantID) != "" {
+		labels["ao.tenant_id"] = strings.TrimSpace(spec.TenantID)
+	}
+	var mounts []machine.Mount
+	if len(spec.Workspaces) > 0 {
+		mounts = make([]machine.Mount, 0, len(spec.Workspaces))
+		for i, ws := range spec.Workspaces {
+			guestPath := strings.TrimSpace(ws.MountPath)
+			if guestPath == "" {
+				if i == 0 {
+					guestPath = machine.GuestWorkspace
+				} else {
+					guestPath = fmt.Sprintf("/workspace-%d", i)
+				}
+			}
+			mounts = append(mounts, machine.Mount{
+				Host:     ws.LocalDir,
+				Guest:    guestPath,
+				ReadOnly: ws.ReadOnly,
+			})
+		}
+	} else if dir := strings.TrimSpace(spec.WorkspaceDir); dir != "" {
+		mounts = []machine.Mount{{
+			Host:  dir,
+			Guest: machine.GuestWorkspace,
+		}}
+	}
 	mspec := machine.Spec{
 		Name:    name,
 		Pack:    pack,
@@ -114,7 +142,7 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 		MemMiB:  l.cfg.DefaultMemMiB,
 		DiskGiB: l.cfg.DefaultDiskGiB,
 		Labels:  labels,
-		Share:   spec.WorkspaceDir,
+		Mounts:  mounts,
 		Nested:  spec.Nested,
 		Cgroup:  l.cfg.Cgroup,
 	}
@@ -175,6 +203,12 @@ type ACPBrokerConfig struct {
 	ControlPlaneURL string
 	EgressURL       string
 	ACPURL          string
+	// SessionTokenFunc mints a short-lived, session-scoped Attempt Token via
+	// Control Plane POST /api/v1/tokens/mint (bound to session_id,
+	// workstream_id, tenant_id, and minimal scopes). Fails closed on error.
+	SessionTokenFunc func(ctx context.Context, spec BrokerSpec) (string, error)
+	// TokenFile is rejected fail-closed in ACPBrokerStarter to guarantee raw
+	// worker control tokens or Hatchet JWTs never leak into sandbox env.
 	TokenFile       string
 	BearerToken     string
 	TokenFunc       func(ctx context.Context) (string, error)
@@ -311,10 +345,32 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	if model := strings.TrimSpace(spec.Model); model != "" {
 		env = append(env, "AO_MODEL="+model)
 	}
-	if tok, err := resolveToken(ctx, s.cfg.TokenFunc, s.cfg.TokenFile, s.cfg.BearerToken); err != nil {
-		return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
-	} else if tok != "" {
-		env = append(env, "AO_SESSION_TOKEN="+tok)
+	var sessionTok string
+	switch {
+	case s.cfg.SessionTokenFunc != nil:
+		tok, err := s.cfg.SessionTokenFunc(ctx, spec)
+		if err != nil {
+			return BrokerHandle{}, fmt.Errorf("interactive: mint scoped session attempt token: %w", err)
+		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return BrokerHandle{}, errors.New("interactive: scoped session attempt token minter returned empty token")
+		}
+		sessionTok = tok
+	case strings.TrimSpace(s.cfg.TokenFile) != "":
+		return BrokerHandle{}, errors.New("interactive: raw worker token_file must not be injected into sandbox AO_SESSION_TOKEN; configure SessionTokenFunc to mint a scoped attempt token")
+	default:
+		tok, err := resolveToken(ctx, s.cfg.TokenFunc, "", s.cfg.BearerToken)
+		if err != nil {
+			return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
+		}
+		sessionTok = tok
+	}
+	if sessionTok == "" && strings.TrimSpace(s.cfg.ControlPlaneURL) != "" {
+		return BrokerHandle{}, errors.New("interactive: control_plane_url requires a scoped session token source (SessionTokenFunc or BearerToken); refusing to launch acp-broker without AO_SESSION_TOKEN")
+	}
+	if sessionTok != "" {
+		env = append(env, "AO_SESSION_TOKEN="+sessionTok)
 	}
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -410,6 +466,10 @@ func (c *ControlPlaneCallbacks) OnLeaseStarted(ctx context.Context, status Lease
 	if strings.TrimSpace(status.ViewerToken) != "" {
 		payload["viewer_token"] = strings.TrimSpace(status.ViewerToken)
 	}
+	if strings.TrimSpace(status.TenantID) != "" {
+		payload["tenant_id"] = strings.TrimSpace(status.TenantID)
+		ctx = cp.WithTenantID(ctx, status.TenantID)
+	}
 	if err := c.postSession(ctx, status.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease started callback failed",
 			slog.String("session_id", status.SessionID),
@@ -447,6 +507,10 @@ func (c *ControlPlaneCallbacks) OnLeaseEnded(ctx context.Context, result LeaseRe
 		"broker_url":     result.BrokerURL,
 		"checkpoint_ref": result.CheckpointRef,
 		"reason":         result.Reason,
+	}
+	if strings.TrimSpace(result.TenantID) != "" {
+		payload["tenant_id"] = strings.TrimSpace(result.TenantID)
+		ctx = cp.WithTenantID(ctx, result.TenantID)
 	}
 	if err := c.postSession(ctx, result.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease ended callback failed",
@@ -507,6 +571,9 @@ func (c *ControlPlaneCallbacks) postSession(ctx context.Context, sessionID, acti
 	}
 	if c.cfg.IdentityHeader != "" && c.cfg.WorkerID != "" {
 		req.Header.Set(c.cfg.IdentityHeader, c.cfg.WorkerID)
+	}
+	if tid := cp.TenantIDFromContext(ctx); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	}
 	resp, err := c.cfg.HTTP.Do(req)
 	if err != nil {

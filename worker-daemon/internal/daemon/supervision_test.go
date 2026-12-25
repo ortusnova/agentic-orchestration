@@ -16,6 +16,7 @@ import (
 // (agent-platform/run-supervision): the job writes its step to the file
 // SORTIE_STEP_FILE names, and each heartbeat carries the last one.
 func TestTheStepAJobReportsReachesTheHeartbeat(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_STEPS": "seed-vm-create,seed-vm-recreate", "AGENT_DELAY": "700ms"})
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -45,6 +46,7 @@ func TestTheStepAJobReportsReachesTheHeartbeat(t *testing.T) {
 }
 
 func TestReadStep(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "step")
 	if b := daemon.ReadStep(path); b.Step != "" || b.StepAt != nil {
@@ -120,6 +122,7 @@ func TestAMachineSortieDidNotStartIsDeclared(t *testing.T) {
 }
 
 func TestParseSmolvmList(t *testing.T) {
+	t.Parallel()
 	out := []byte(`[
 	  {"name": "wd-ONS-7-1", "state": "running", "labels": {"worker-daemon.job": "ONS-7"}},
 	  {"name": "scratch", "status": "stopped", "created_at": "2026-11-02T18:00:00Z"},

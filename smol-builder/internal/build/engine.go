@@ -8,6 +8,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/factory"
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/runner"
+	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/stack"
 )
 
 // engine drives a container engine CLI. podman and docker differ only in
@@ -45,8 +46,11 @@ func (e engine) exists(ctx context.Context, tag string) (bool, error) {
 	}
 }
 
-func (e engine) build(ctx context.Context, tag, base, dockerfile, context string) error {
+func (e engine) build(ctx context.Context, tag, base, dockerfile, context, platform string) error {
 	args := []string{"build", "-t", tag}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
 	if base != "" {
 		args = append(args, "--build-arg", "BASE="+base)
 	}
@@ -54,11 +58,34 @@ func (e engine) build(ctx context.Context, tag, base, dockerfile, context string
 	return e.run.Run(ctx, e.name, args...)
 }
 
-func (e engine) save(ctx context.Context, tag, archive string) error {
-	if e.name == "podman" {
-		return e.run.Run(ctx, e.name, "save", "--format", "docker-archive", "-o", archive, tag)
+func (e engine) save(ctx context.Context, last stack.Step, base, archive, targetName, platform string) error {
+	if targetName == factory.OCIArchiveName {
+		// Emit a true OCI Image Layout archive (not docker-archive).
+		if e.name == "podman" {
+			return e.run.Run(ctx, e.name, "save", "--format", "oci-archive", "-o", archive, last.Tag)
+		}
+		if e.name == "docker" {
+			// Docker does not support `docker save --format oci-archive`; export
+			// a true OCI Image Layout tarball via `docker buildx build --output type=oci,dest=...`.
+			args := []string{"buildx", "build", "--output", "type=oci,dest=" + archive}
+			if platform != "" {
+				args = append(args, "--platform", platform)
+			}
+			if base != "" {
+				args = append(args, "--build-arg", "BASE="+base)
+			}
+			args = append(args, "-f", last.Dockerfile, last.Context)
+			if err := e.run.Run(ctx, e.name, args...); err != nil {
+				return fmt.Errorf("docker oci-archive export via buildx failed (requires docker buildx with OCI exporter): %w", err)
+			}
+			return nil
+		}
+		return fmt.Errorf("engine %q does not support oci-archive export", e.name)
 	}
-	return e.run.Run(ctx, e.name, "save", "-o", archive, tag)
+	if e.name == "podman" {
+		return e.run.Run(ctx, e.name, "save", "--format", "docker-archive", "-o", archive, last.Tag)
+	}
+	return e.run.Run(ctx, e.name, "save", "-o", archive, last.Tag)
 }
 
 func (e engine) config(ctx context.Context, tag string) (factory.ImageConfig, error) {

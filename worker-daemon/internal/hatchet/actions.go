@@ -230,6 +230,7 @@ func WorkstreamFrom(in StepInput, kind string) (deliverable.WorkstreamContext, e
 	p := StepInputPayload(in)
 	ws := deliverable.WorkstreamContext{
 		WorkstreamID: in.Requirements.WorkstreamID,
+		TenantID:     in.Requirements.TenantID,
 		RunID:        in.WorkflowRunID,
 		Deliverable:  kind,
 		DeployEnv:    in.Requirements.DeployEnv,

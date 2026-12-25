@@ -108,6 +108,7 @@ func fileSHA256(t *testing.T, p string) string {
 }
 
 func TestStdio3NegotiationAndFallbackInDaemon(t *testing.T) {
+	t.Parallel()
 	t.Run("negotiates sortie-stdio/3 by default", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		offerShellJob(t, h, "ONS-S3", `read line; echo "ok:$line"`, nil)
@@ -156,6 +157,7 @@ cat >/dev/null
 }
 
 func TestBetweenTurnWorkspaceProbeOverStdio3(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	// Create > MaxWorkspaceProbeCommits commits, > MaxWorkspaceProbeFiles
 	// untracked files, a dirty tracked file, and .sortie/{pr.json,criteria.json}
@@ -246,6 +248,7 @@ echo "got-second:$second_turn"
 }
 
 func TestWIPPreservationOnTimeoutExclusionsIndexSafetyAndGitApply(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	seed := seedBundle(t, "sortie/ONS-TIMEOUT")
 	// Agent modifies README.md, creates untracked files (including nested dir
@@ -362,6 +365,7 @@ sleep 60
 }
 
 func TestWIPPreservationOnMaxTurnsAndNonZeroExit(t *testing.T) {
+	t.Parallel()
 	t.Run("max_turns status=0 with 0 new commits and dirty edits", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		seed := seedBundle(t, "sortie/ONS-MT0")
@@ -486,6 +490,7 @@ printf "keep me\n" > real_work.go
 }
 
 func TestWIPPatchSizeCapAndCleanTruncation(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	seed := seedBundle(t, "sortie/ONS-BIG")
 	// Create three ~900 KiB text files (~2.7 MiB total, exceeding MaxWIPPatchFile
@@ -546,6 +551,7 @@ printf "small surviving edit\n" > small_z.txt
 }
 
 func TestWIPCleanTreeNoOpAndNormalCommitSuccessUnchanged(t *testing.T) {
+	t.Parallel()
 	t.Run("clean working tree with 0 commits and status file skips WIP capture", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		script := `
@@ -625,6 +631,7 @@ printf '{"title":"feat","body":"done"}' > .sortie/pr.json
 }
 
 func TestWIPPatchHTTP400FallbackForOlderControlPlane(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.fake.RejectWIPPatch = true
 	script := `
@@ -667,6 +674,7 @@ printf '{"title":"wip","body":"not committed"}' > .sortie/pr.json
 }
 
 func TestWIPSkippedOnReleasedOrLeaseLostJob(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		trigger func(h *harness, id string)
@@ -710,6 +718,7 @@ sleep 60
 }
 
 func TestWorkspaceProbeStatusMarkerAndLargeTrackedFileEdit(t *testing.T) {
+	t.Parallel()
 	t.Run("commit subject containing STATUS_BEGIN does not corrupt dirty status", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		script := `

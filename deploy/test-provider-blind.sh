@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015 # ok and fail always succeed
 # Smoke test for provider-blind harness execution:
-#   - smol-builder/layers/base/opencode.json and deploy/pack/opencode.json hold
-#     no model, no providers, and no plugins; base/Dockerfile disables remote
-#     model-catalog and update fetches.
+#   - deploy/pack/opencode.json holds no model, no providers, and no plugins;
+#     smol-builder/layers/base stays harness-agnostic (no opencode.json or
+#     provider coupling, non-root UID 1000).
 #   - Launching deploy/pack/agent-acp against a fixed internal gateway endpoint
 #     (WORKER_LLM_URL=http://127.0.0.1:<port>/v1) with logical alias "build"
 #     and zero provider env vars succeeds over OpenAI-compatible HTTP/SSE while
@@ -29,9 +29,7 @@ ok() { echo "ok: $*"; }
 fail() { echo "FAIL: $*"; failed=1; }
 
 # --- 1. Static provider-blind config checks ----------------------------------
-for cfg in "$KIT/pack/opencode.json" "$ROOT/smol-builder/layers/base/opencode.json"; do
-  name=${cfg#"$ROOT"/}
-  python3 - "$cfg" <<'PY' && ok "$name is 100% provider-blind" || fail "$name has provider assumptions"
+python3 - "$KIT/pack/opencode.json" <<'PY' && ok "deploy/pack/opencode.json is 100% provider-blind" || fail "deploy/pack/opencode.json has provider assumptions"
 import json, sys
 raw = open(sys.argv[1]).read()
 c = json.loads(raw)
@@ -40,11 +38,11 @@ assert c.get("plugins") == [], c
 for bad in ("anthropic", "openai", "deepinfra", "claude", "models.opencode.ai"):
     assert bad not in raw.lower(), f"found {bad}"
 PY
-done
-grep -q 'OPENCODE_DISABLE_MODELS_FETCH=1' "$ROOT/smol-builder/layers/base/Dockerfile" \
-  && grep -q 'OPENCODE_DISABLE_AUTOUPDATE=1' "$ROOT/smol-builder/layers/base/Dockerfile" \
-  && ok "smol-builder/layers/base/Dockerfile disables remote catalog and update fetches" \
-  || fail "smol-builder/layers/base/Dockerfile missing disable env vars"
+[[ ! -e "$ROOT/smol-builder/layers/base/opencode.json" ]] \
+  && ! grep -qiE 'opencode|anthropic|openai|deepinfra|claude|firecrawl' "$ROOT/smol-builder/layers/base/Dockerfile" \
+  && grep -q '^USER 1000:1000$' "$ROOT/smol-builder/layers/base/Dockerfile" \
+  && ok "smol-builder/layers/base is harness-agnostic and non-root (UID 1000)" \
+  || fail "smol-builder/layers/base has harness/provider coupling or missing non-root USER"
 
 # --- 2. Start local mock gateway + blocked-egress trap proxy -----------------
 gw_port=$tmp/gw.port

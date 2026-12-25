@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -42,6 +43,7 @@ type Adapter struct {
 	Approvals  ApprovalStore
 	Notifier   ApprovalNotifier
 	Publisher  Publisher
+	Telemetry  cp.SpanRecorder
 	Log        *slog.Logger
 	Now        func() time.Time
 }
@@ -82,7 +84,33 @@ func (a *Adapter) PrepareWorkspace(_ context.Context, ws deliverable.WorkstreamC
 // ExecuteSession runs the three content production stages in strict order:
 // research -> draft -> editorial review, writes the final draft files into the
 // workspace, and records the canonical draft_sha256 and per-file checksums.
-func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace) (deliverable.SessionResult, error) {
+func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace) (res deliverable.SessionResult, retErr error) {
+	started := time.Now().UTC()
+	defer func() {
+		if a.Telemetry != nil {
+			sp := cp.OTLPSpan{
+				ServiceName:  "worker-daemon",
+				ScopeName:    "worker-daemon/deliverable/content",
+				Name:         "content.execute_session",
+				TenantID:     ws.TenantID,
+				WorkstreamID: ws.WorkstreamID,
+				JobID:        ws.RunID,
+				Attempt:      max(1, ws.Attempt),
+				DeployEnv:    ws.DeployEnv,
+				StartTime:    started,
+				EndTime:      time.Now().UTC(),
+				Status:       "ok",
+				Attributes: []cp.OTLPAttribute{
+					cp.StrAttr(cp.AttrDeliverableStep, deliverable.StepExecuteSession),
+				},
+			}
+			if retErr != nil {
+				sp.Status = "error"
+				sp.ErrorMessage = retErr.Error()
+			}
+			a.Telemetry.RecordSpan(ctx, sp)
+		}
+	}()
 	spec, err := ParseSpec(ws)
 	if err != nil {
 		return deliverable.SessionResult{}, err

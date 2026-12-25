@@ -126,23 +126,23 @@ func capableWorkerLabels(compatHash string) hatchet.WorkerLabels {
 func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 	req := StepRequirements("prod", DefaultPack, DefaultBaseline, "compat-v1")
 
-	t.Run("missing homelab.smolmachine pack refused with pack:homelab.smolmachine", func(t *testing.T) {
+	t.Run("missing sandbox.smolmachine pack refused with pack:sandbox.smolmachine", func(t *testing.T) {
 		worker := capableWorkerLabels("compat-v1")
 		worker.Packs = []string{"agent.smolmachine"}
 
 		res := hatchet.Match(worker, req)
 		if res.Allowed {
-			t.Fatal("worker without homelab.smolmachine must be refused")
+			t.Fatal("worker without sandbox.smolmachine must be refused")
 		}
 		foundCode := false
 		for _, r := range res.Refusals {
-			if r.Code == "pack:homelab.smolmachine" {
+			if r.Code == "pack:sandbox.smolmachine" {
 				foundCode = true
 				break
 			}
 		}
 		if !foundCode {
-			t.Fatalf("expected refusal code pack:homelab.smolmachine, got %+v", res.Refusals)
+			t.Fatalf("expected refusal code pack:sandbox.smolmachine, got %+v", res.Refusals)
 		}
 
 		backend := &recordingBackend{}
@@ -151,7 +151,7 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 			DeployEnv: "prod",
 			Labels:    func() hatchet.WorkerLabels { return worker },
 			Backend:   backend,
-			PackPaths: map[string]string{DefaultPack: "/var/lib/packs/homelab.smolmachine"},
+			PackPaths: map[string]string{DefaultPack: "/var/lib/packs/sandbox.smolmachine"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -166,7 +166,7 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		if !errors.Is(execErr, hatchet.ErrStepRefused) {
 			t.Fatalf("Execute error = %v, want ErrStepRefused", execErr)
 		}
-		if !strings.Contains(execErr.Error(), "homelab.smolmachine") {
+		if !strings.Contains(execErr.Error(), "sandbox.smolmachine") {
 			t.Fatalf("refusal error = %q, want pack mention", execErr.Error())
 		}
 		if len(backend.createdSpecs) != 0 {
@@ -199,7 +199,7 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 			DeployEnv: "prod",
 			Labels:    func() hatchet.WorkerLabels { return worker },
 			Backend:   backend,
-			PackPaths: map[string]string{DefaultPack: "/var/lib/packs/homelab.smolmachine"},
+			PackPaths: map[string]string{DefaultPack: "/var/lib/packs/sandbox.smolmachine"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -238,7 +238,7 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		check("deploy_env", "prod", v1.WorkerLabelComparator_EQUAL)
 		check("nested", "true", v1.WorkerLabelComparator_EQUAL)
 		check("backend", hatchet.BackendSmolvm, v1.WorkerLabelComparator_EQUAL)
-		check("pack_homelab_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
+		check("pack_sandbox_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
 		check("baseline_ci_base", "compat-v2", v1.WorkerLabelComparator_EQUAL)
 		check("baseline_ci_base_state", hatchet.BaselineStateFresh, v1.WorkerLabelComparator_EQUAL)
 		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
@@ -289,8 +289,8 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 
 func TestCapableWorkerExecutesAllFiveFastVMSandboxesLeversAndReportsResult(t *testing.T) {
 	tmp := t.TempDir()
-	vmhostCache := filepath.Join(tmp, "homelab-vmhost")
-	baselinesDir := filepath.Join(tmp, "homelab-sandbox", "baselines")
+	vmhostCache := filepath.Join(tmp, "ao-vmhost")
+	baselinesDir := filepath.Join(tmp, "ao-sandbox", "baselines")
 	baselineDir := filepath.Join(baselinesDir, DefaultBaseline)
 	if err := os.MkdirAll(baselineDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -322,7 +322,7 @@ func TestCapableWorkerExecutesAllFiveFastVMSandboxesLeversAndReportsResult(t *te
 		DeployEnv:  "prod",
 		Labels:     func() hatchet.WorkerLabels { return worker },
 		Backend:    backend,
-		PackPaths:  map[string]string{DefaultPack: "/var/lib/smolvm/homelab.smolmachine"},
+		PackPaths:  map[string]string{DefaultPack: "/var/lib/smolvm/sandbox.smolmachine"},
 		Tokens:     tokens,
 		Egress:     egress,
 		Reporter:   reporter,
@@ -396,7 +396,7 @@ func TestCapableWorkerExecutesAllFiveFastVMSandboxesLeversAndReportsResult(t *te
 		t.Fatalf("expected sandbox Stop+Delete cleanup, got stop=%d delete=%d", backend.stopped, backend.deleted)
 	}
 	spec := backend.createdSpecs[0]
-	if !spec.Nested || spec.Pack != "/var/lib/smolvm/homelab.smolmachine" || spec.Network == nil || spec.Cgroup == nil {
+	if !spec.Nested || spec.Pack != "/var/lib/smolvm/sandbox.smolmachine" || spec.Network == nil || spec.Cgroup == nil {
 		t.Fatalf("unexpected machine spec: %+v", spec)
 	}
 	mountByGuest := map[string]machine.Mount{}
@@ -455,7 +455,7 @@ func TestRefusesEnvMetalAndMetalSopsFailClosed(t *testing.T) {
 		DeployEnv: "prod",
 		Labels:    func() hatchet.WorkerLabels { return worker },
 		Backend:   backend,
-		PackPaths: map[string]string{DefaultPack: "/packs/homelab.smolmachine"},
+		PackPaths: map[string]string{DefaultPack: "/packs/sandbox.smolmachine"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -550,7 +550,7 @@ func TestDefenseInDepthDocsOnlyAndFailureReporting(t *testing.T) {
 		DeployEnv: "prod",
 		Labels:    func() hatchet.WorkerLabels { return worker },
 		Backend:   backend,
-		PackPaths: map[string]string{DefaultPack: "/packs/homelab.smolmachine"},
+		PackPaths: map[string]string{DefaultPack: "/packs/sandbox.smolmachine"},
 		Reporter:  reporter,
 	})
 	if err != nil {
@@ -922,7 +922,7 @@ func TestRunnerStreamsLiveLogsToSink(t *testing.T) {
 		Repository:        "acme/infra",
 		PRNumber:          483,
 		HeadSHA:           "abcdef1234567890abcdef1234567890abcdef12",
-		Pack:              "homelab.smolmachine",
+		Pack:              "sandbox.smolmachine",
 		Baseline:          DefaultBaseline,
 		TaskRunExternalID: "task-stream-42",
 	}

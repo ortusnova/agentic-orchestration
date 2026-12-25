@@ -193,7 +193,7 @@ func TestCIRehearsalBouncesOSHashMismatchAndWarmingStateWithRetryableCapacityErr
 			DeployEnv: "prod",
 			Labels:    func() hatchet.WorkerLabels { return worker },
 			Backend:   backend,
-			PackPaths: map[string]string{DefaultPack: "/packs/homelab.smolmachine"},
+			PackPaths: map[string]string{DefaultPack: "/packs/sandbox.smolmachine"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -231,7 +231,7 @@ func TestCIRehearsalBouncesOSHashMismatchAndWarmingStateWithRetryableCapacityErr
 			DeployEnv: "prod",
 			Labels:    func() hatchet.WorkerLabels { return worker },
 			Backend:   backend,
-			PackPaths: map[string]string{DefaultPack: "/packs/homelab.smolmachine"},
+			PackPaths: map[string]string{DefaultPack: "/packs/sandbox.smolmachine"},
 		})
 		if err != nil {
 			t.Fatal(err)

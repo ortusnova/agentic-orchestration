@@ -21,6 +21,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
@@ -343,8 +344,6 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 	}
 	if backendOverride != "" {
 		backend = backendOverride
-	} else if cfg.Backend != config.BackendK8sSandbox && !snap.KVM && strings.Contains(strings.ToLower(snap.OS), "talos") {
-		backend = BackendGVisor
 	}
 	if backend == BackendK8sSandbox {
 		kvm = false
@@ -531,51 +530,88 @@ func safeFloorInt(x float64) int {
 
 // ApplyHeadroom refreshes what changes as the host fills up and its
 // pressure moves: the free CPU, memory and disk, the PSI stall figures, the
-// pressure level and gate, and the typed reason the gate is closed. It is
-// what a periodic Hatchet heartbeat advertises, so a worker that filled up
-// since it registered no longer claims headroom it no longer has.
+// pressure level and gate, and the typed reason the gate is closed.
 func ApplyHeadroom(l WorkerLabels, cfg config.Config, snap hostinfo.Snapshot) WorkerLabels {
+	updated, _ := ApplyHeadroomWithRunning(l, cfg, snap, nil, nil, time.Time{})
+	return updated
+}
+
+// ApplyHeadroomWithRunning refreshes live headroom (deducting active running
+// sandboxes measured via ResourceMeter) and evaluates the unified PSI + swap-in
+// hysteresis PressureGate when gate is non-nil.
+func ApplyHeadroomWithRunning(
+	l WorkerLabels,
+	cfg config.Config,
+	snap hostinfo.Snapshot,
+	running []hostinfo.Job,
+	gate *hostinfo.PressureGate,
+	at time.Time,
+) (WorkerLabels, hostinfo.PressureState) {
 	res := hostinfo.Reserve{
 		CPU:     cfg.ReserveCPU(snap.CPUs),
 		MemGiB:  cfg.ReserveMemFor(snap.MemTotalGiB),
 		DiskGiB: cfg.FloorDiskFor(snap.DiskTotalGiB),
 	}
-	h := snap.Headroom(res, nil)
+	h := snap.Headroom(res, running)
 	l.CPU = safeFloorInt(h.CPU)
 	l.MemGiB = safeFloorInt(h.MemGiB)
 	l.DiskGiB = safeFloorInt(h.DiskGiB)
 
-	if !snap.PSIAvailable {
-		l = ApplyPressure(l, math.NaN(), math.NaN(), math.NaN())
+	var pstate hostinfo.PressureState
+	if gate != nil {
+		if at.IsZero() {
+			pstate = gate.Evaluate(snap)
+		} else {
+			pstate = gate.EvaluateAt(snap, at)
+		}
+		if !pstate.Available {
+			l = ApplyPressure(l, math.NaN(), math.NaN(), math.NaN())
+		} else {
+			l.PSICPUAvg10 = snap.CPU.Some10
+			l.PSIMemAvg10 = snap.Memory.Some10
+			l.PSIIOAvg10 = snap.IO.Some10
+			l.PressureKnown = true
+			l.Pressure = pstate.Level
+			l.PressureGateOpen = pstate.Open
+			l.DeferralReason = pstate.DeferralReason
+		}
 	} else {
-		l = ApplyPressure(l, snap.CPU.Some10, snap.Memory.Some10, snap.IO.Some10)
-		// Close immediately on corrupted/critical full-memory PSI or when an
-		// explicit config.Pressure high watermark is breached.
-		if math.IsInf(snap.Memory.Full10, 0) || snap.Memory.Full10 < 0 || snap.Memory.Full10 > 100 || snap.Memory.Full10 >= PSICritical {
-			l.Pressure = PressureCritical
-			l.PressureGateOpen = false
-			l.DeferralReason = DeferralPSIMem
-		} else if cfg.Pressure != nil && cfg.Pressure.HighPct > 0 && l.PressureGateOpen {
-			for _, a := range []struct {
-				name string
-				avg  float64
-			}{{"cpu", snap.CPU.Some10}, {"mem", max(snap.Memory.Some10, snap.Memory.Full10)}, {"io", snap.IO.Some10}} {
-				if !math.IsNaN(a.avg) && a.avg >= cfg.Pressure.HighPct {
-					l.Pressure = PressureCritical
-					l.PressureGateOpen = false
-					l.DeferralReason = "psi_" + a.name
-					break
+		if !snap.PSIAvailable {
+			l = ApplyPressure(l, math.NaN(), math.NaN(), math.NaN())
+		} else {
+			l = ApplyPressure(l, snap.CPU.Some10, snap.Memory.Some10, snap.IO.Some10)
+			if math.IsInf(snap.Memory.Full10, 0) || snap.Memory.Full10 < 0 || snap.Memory.Full10 > 100 || snap.Memory.Full10 >= PSICritical {
+				l.Pressure = PressureCritical
+				l.PressureGateOpen = false
+				l.DeferralReason = DeferralPSIMem
+			} else if cfg.Pressure != nil && cfg.Pressure.HighPct > 0 && l.PressureGateOpen {
+				for _, a := range []struct {
+					name string
+					avg  float64
+				}{{"cpu", snap.CPU.Some10}, {"mem", max(snap.Memory.Some10, snap.Memory.Full10)}, {"io", snap.IO.Some10}} {
+					if !math.IsNaN(a.avg) && a.avg >= cfg.Pressure.HighPct {
+						l.Pressure = PressureCritical
+						l.PressureGateOpen = false
+						l.DeferralReason = "psi_" + a.name
+						break
+					}
 				}
 			}
 		}
-	}
-	swapThreshold := cfg.PressureSettings().SwapInPagesPerSec
-	if math.IsInf(snap.SwapInPagesPerSec, 0) || snap.SwapInPagesPerSec < 0 ||
-		(swapThreshold > 0 && !math.IsNaN(snap.SwapInPagesPerSec) && snap.SwapInPagesPerSec >= swapThreshold) {
-		l.Pressure = PressureCritical
-		l.PressureGateOpen = false
-		if l.DeferralReason == "" {
-			l.DeferralReason = DeferralSwapIn
+		swapThreshold := cfg.PressureSettings().SwapInPagesPerSec
+		if math.IsInf(snap.SwapInPagesPerSec, 0) || snap.SwapInPagesPerSec < 0 ||
+			(swapThreshold > 0 && !math.IsNaN(snap.SwapInPagesPerSec) && snap.SwapInPagesPerSec >= swapThreshold) {
+			l.Pressure = PressureCritical
+			l.PressureGateOpen = false
+			if l.DeferralReason == "" {
+				l.DeferralReason = DeferralSwapIn
+			}
+		}
+		pstate = hostinfo.PressureState{
+			Available:      snap.PSIAvailable,
+			Open:           l.PressureGateOpen,
+			Level:          l.Pressure,
+			DeferralReason: l.DeferralReason,
 		}
 	}
 	if l.Backend == BackendK8sSandbox {
@@ -607,7 +643,7 @@ func ApplyHeadroom(l WorkerLabels, cfg config.Config, snap hostinfo.Snapshot) Wo
 			l.BaselineStates = nil
 		}
 	}
-	return l
+	return l, pstate
 }
 
 // ApplyPressure sets the labels' pressure: the three PSI stall figures,
@@ -799,6 +835,7 @@ type PreferredIntLabel struct {
 // eligibility tests; its three resource bounds are independent axes, each
 // a {min, max} pair that never says anything about a capability.
 type StepRequirements struct {
+	TenantID  string `json:"tenant_id,omitempty"`
 	DeployEnv string `json:"deploy_env"`
 	// WorkstreamID names the workstream, for logs and events.
 	WorkstreamID string `json:"workstream_id,omitempty"`

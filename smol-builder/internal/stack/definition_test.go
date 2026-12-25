@@ -75,8 +75,8 @@ func TestShippedLibrary(t *testing.T) {
 	if got, want := lib.Names(), []string{"go", "node", "python", "rust"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Names() = %v, want %v", got, want)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "base", "opencode.json")); err != nil {
-		t.Fatalf("base layer file not extracted: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "base", "Dockerfile")); err != nil {
+		t.Fatalf("base layer Dockerfile not extracted: %v", err)
 	}
 	// Every library layer except base must itself be a valid chain step.
 	for _, name := range lib.Names() {

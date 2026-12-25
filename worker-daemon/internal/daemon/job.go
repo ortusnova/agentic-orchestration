@@ -776,7 +776,7 @@ func (j *job) execute(dir string) (string, string) {
 	if err != nil {
 		return failed("%v", err)
 	}
-	if j.inputEnv, err = imageEnv(img); err != nil {
+	if j.inputEnv, err = imageEnv(img, !j.d.isK8sSandbox() && j.d.cfg.Smolvm.AllowUnsafeEnvFiles); err != nil {
 		return failed("%v", err)
 	}
 	m, err := j.d.backend.Create(ctx, spec)
@@ -1189,16 +1189,20 @@ func (j *job) mounts(img config.Image) ([]machine.Mount, error) {
 	return out, nil
 }
 
-// imageEnv returns the image's plain values and reads the values of
-// its files, each sorted by name. A file's value is never logged; an
-// error names the variable and the file only.
-func imageEnv(img config.Image) ([]string, error) {
+// imageEnv returns the image's plain values and, only when allowUnsafeEnvFiles
+// is explicitly enabled for local development, reads the values of its files,
+// each sorted by name. Raw host secret injection via env_files fails closed by
+// default across both k8s-sandbox and smolvm.
+func imageEnv(img config.Image, allowUnsafeEnvFiles bool) ([]string, error) {
 	var env []string
 	for _, name := range slices.Sorted(maps.Keys(img.Env)) {
 		env = append(env, name+"="+img.Env[name])
 	}
+	if len(img.EnvFiles) > 0 && !allowUnsafeEnvFiles {
+		return nil, errors.New("env_files: raw host secret injection via env_files is forbidden (use Control Plane Egress + Credential Proxy, or set smolvm.allow_unsafe_env_files=true for unsafe local dev only)")
+	}
 	for _, name := range slices.Sorted(maps.Keys(img.EnvFiles)) {
-		b, err := os.ReadFile(img.EnvFiles[name]) // #nosec G304 -- the operator names the file
+		b, err := os.ReadFile(img.EnvFiles[name]) // #nosec G304 -- explicit unsafe local dev opt-in
 		if err != nil {
 			return nil, fmt.Errorf("%s: cannot read %s", name, img.EnvFiles[name])
 		}

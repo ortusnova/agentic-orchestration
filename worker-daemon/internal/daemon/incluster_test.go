@@ -340,6 +340,7 @@ func (fk *inClusterFakeK8s) counts() (claims, sandboxes, delClaims, delSandboxes
 //   - gVisor SandboxClaim creation, POST /v1/sandbox/register, live sandboxmcp tool call,
 //     clean completion, DELETE /v1/sandbox/register, and token purge with zero host credentials.
 func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentials(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
 
@@ -650,6 +651,7 @@ func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentia
 // (CapabilityNested or predicates.nested: true) fail-closed without creating any
 // SandboxClaim or Sandbox on the Kubernetes API server.
 func TestInClusterK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
+	t.Parallel()
 	nestedTrue := true
 	cases := map[string]protocol.Requires{
 		"CapabilityNested": {
@@ -768,6 +770,7 @@ func TestInClusterK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 }
 
 func TestNewInClusterK8sSandboxDaemonFailClosed(t *testing.T) {
+	t.Parallel()
 	fk := startInClusterFakeK8s(t)
 
 	baseCfg, err := config.Parse([]byte(fmt.Sprintf(`{
@@ -827,6 +830,7 @@ func TestNewInClusterK8sSandboxDaemonFailClosed(t *testing.T) {
 // or --acp-gateway-sandbox flag still resolves k8s_sandbox.sandbox_register_url
 // and registers/deregisters over cluster-internal HTTP using POD_IP.
 func TestInClusterK8sSandboxAcceptsACPGatewayHarnessWithoutSandboxFlow(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
 	fk := startInClusterFakeK8s(t)

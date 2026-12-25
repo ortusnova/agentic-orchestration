@@ -1,6 +1,7 @@
 package k8ssandbox
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -8,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -214,6 +217,9 @@ func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machin
 	if err := machine.ValidateRepoMounts(spec.RepoMounts); err != nil {
 		return nil, fmt.Errorf("k8s-sandbox: %w", err)
 	}
+	if err := validateMounts(spec.Mounts); err != nil {
+		return nil, fmt.Errorf("k8s-sandbox: %w", err)
+	}
 	k8sName := sanitizeK8sName(spec.Name)
 	labels, annotations := b.buildMetadata(spec)
 
@@ -241,15 +247,16 @@ func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machin
 		podName:       resolvePodName(sb),
 		containerName: b.resolveContainerName(sb),
 		shareDir:      spec.Share,
+		mounts:        slices.Clone(spec.Mounts),
 		addrs:         b.forwardAddrs(spec.Forwards),
 	}
 
-	if spec.Share != "" {
+	if spec.Share != "" || len(spec.Mounts) > 0 {
 		if err := m.SyncAllToGuest(ctx); err != nil {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			_ = m.Delete(dctx)
 			cancel()
-			return nil, fmt.Errorf("k8s-sandbox: copy share files to %s: %w", machine.GuestShare, err)
+			return nil, fmt.Errorf("k8s-sandbox: sync host files to guest: %w", err)
 		}
 	}
 	return m, nil
@@ -404,11 +411,26 @@ func (b *Backend) buildSandbox(k8sName string, spec machine.Spec, image string, 
 		{Name: "workspace", EmptyDir: &EmptyDirVolumeSource{}},
 		{Name: "worker-share", EmptyDir: &EmptyDirVolumeSource{}},
 	}
+	mountedPaths := map[string]bool{
+		machine.GuestWorkspace: true,
+		machine.GuestShare:     true,
+	}
 	for i, rm := range spec.RepoMounts {
 		guestPath := rm.ResolvedGuestPath()
 		volName := fmt.Sprintf("repo-%d", i)
 		volumes = append(volumes, Volume{Name: volName, EmptyDir: &EmptyDirVolumeSource{}})
 		volumeMounts = append(volumeMounts, VolumeMount{Name: volName, MountPath: guestPath})
+		mountedPaths[path.Clean(guestPath)] = true
+	}
+	for i, mnt := range spec.Mounts {
+		guestPath := path.Clean(strings.TrimSpace(mnt.Guest))
+		if guestPath == "" || mountedPaths[guestPath] {
+			continue
+		}
+		volName := fmt.Sprintf("mount-%d", i)
+		volumes = append(volumes, Volume{Name: volName, EmptyDir: &EmptyDirVolumeSource{}})
+		volumeMounts = append(volumeMounts, VolumeMount{Name: volName, MountPath: guestPath})
+		mountedPaths[guestPath] = true
 	}
 
 	// Never inject raw credentials or host secrets into pod env.
@@ -569,6 +591,7 @@ func (b *Backend) Reopen(ctx context.Context, spec machine.Spec) (machine.Machin
 		podName:       resolvePodName(sb),
 		containerName: b.resolveContainerName(sb),
 		shareDir:      spec.Share,
+		mounts:        slices.Clone(spec.Mounts),
 		addrs:         b.forwardAddrs(spec.Forwards),
 	}, nil
 }
@@ -732,6 +755,7 @@ type Machine struct {
 	podName       string
 	containerName string
 	shareDir      string
+	mounts        []machine.Mount
 	addrs         map[string]string
 }
 
@@ -762,27 +786,236 @@ func (m *Machine) Exec(ctx context.Context, e machine.Exec) (int, error) {
 }
 
 // SyncAllToGuest copies every regular file in the job's host share directory
-// into machine.GuestShare (/run/worker) inside the sandbox pod.
+// into machine.GuestShare (/run/worker) and recursively streams each configured
+// machine.Mount directory into its exact guest path inside the sandbox pod
+// (applying chmod -R a-w when ReadOnly is true).
 func (m *Machine) SyncAllToGuest(ctx context.Context) error {
-	if m.shareDir == "" {
-		return nil
-	}
-	entries, err := os.ReadDir(m.shareDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if m.shareDir != "" {
+		entries, err := os.ReadDir(m.shareDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			if err := m.SyncShareToGuest(ctx, entry.Name()); err != nil {
+				return err
+			}
 		}
-		if err := m.SyncShareToGuest(ctx, entry.Name()); err != nil {
+	}
+	for _, mnt := range m.mounts {
+		if err := m.syncMountToGuest(ctx, mnt); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validateMounts(mounts []machine.Mount) error {
+	seen := make(map[string]struct{}, len(mounts))
+	for _, mnt := range mounts {
+		host := strings.TrimSpace(mnt.Host)
+		guest := strings.TrimSpace(mnt.Guest)
+		if host == "" || guest == "" {
+			return errors.New("mount host and guest paths must be non-empty")
+		}
+		if strings.ContainsRune(host, 0) || strings.ContainsRune(guest, 0) {
+			return fmt.Errorf("mount path contains NUL byte: host=%q guest=%q", host, guest)
+		}
+		if !strings.HasPrefix(guest, "/") {
+			return fmt.Errorf("mount guest path %q must be absolute", guest)
+		}
+		for seg := range strings.SplitSeq(guest, "/") {
+			if seg == ".." {
+				return fmt.Errorf("mount guest path %q must not contain '..'", guest)
+			}
+		}
+		cleanGuest := path.Clean(guest)
+		if cleanGuest == "/" || cleanGuest == machine.GuestShare || strings.HasPrefix(cleanGuest, machine.GuestShare+"/") {
+			return fmt.Errorf("mount guest path %q is reserved", guest)
+		}
+		if _, dup := seen[cleanGuest]; dup {
+			return fmt.Errorf("duplicate mount guest path %q", cleanGuest)
+		}
+		seen[cleanGuest] = struct{}{}
+	}
+	return nil
+}
+
+func (m *Machine) syncMountToGuest(ctx context.Context, mnt machine.Mount) error {
+	hostPath := strings.TrimSpace(mnt.Host)
+	guestPath := path.Clean(strings.TrimSpace(mnt.Guest))
+	info, err := os.Stat(hostPath)
+	if err != nil {
+		return fmt.Errorf("k8s-sandbox: stat mount host %q: %w", hostPath, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("k8s-sandbox: mount host %q must be a directory", hostPath)
+	}
+	archive, err := archiveMountDir(hostPath)
+	if err != nil {
+		return fmt.Errorf("k8s-sandbox: archive mount %q: %w", hostPath, err)
+	}
+	script := `set -e; mkdir -p -- "$1" && tar -xf - -C "$1"`
+	if mnt.ReadOnly {
+		script = `set -e; mkdir -p -- "$1" && tar -xf - -C "$1" && chmod -R a-w -- "$1"`
+	}
+	var stderr bytes.Buffer
+	code, err := m.Exec(ctx, machine.Exec{
+		Argv:   []string{"sh", "-c", script, "sh", guestPath},
+		Stdin:  bytes.NewReader(archive),
+		Stdout: io.Discard,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return fmt.Errorf("k8s-sandbox: sync mount %q -> %q: %w", hostPath, guestPath, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("k8s-sandbox: sync mount %q -> %q exited %d: %s", hostPath, guestPath, code, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func archiveMountDir(root string) ([]byte, error) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = filepath.Clean(root)
+	}
+	dirRoot, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	err = filepath.WalkDir(realRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(realRoot, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			if err := validateMountSymlinkHops(realRoot, p, relSlash); err != nil {
+				return err
+			}
+			hdr := &tar.Header{
+				Name:     relSlash,
+				Mode:     0o777,
+				Typeflag: tar.TypeSymlink,
+				Linkname: target,
+			}
+			return tw.WriteHeader(hdr)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			hdr := &tar.Header{
+				Name:     relSlash + "/",
+				Mode:     int64(info.Mode().Perm()),
+				Typeflag: tar.TypeDir,
+				ModTime:  info.ModTime(),
+			}
+			return tw.WriteHeader(hdr)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		hdr := &tar.Header{
+			Name:     relSlash,
+			Mode:     int64(info.Mode().Perm()),
+			Size:     info.Size(),
+			Typeflag: tar.TypeReg,
+			ModTime:  info.ModTime(),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		f, err := dirRoot.Open(rel)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(tw, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+	if err != nil {
+		_ = tw.Close()
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+const maxMountSymlinkHops = 40
+
+// validateMountSymlinkHops rejects host-absolute symlinks fail-closed and
+// iteratively chases relative symlink hops against realRoot with cycle and
+// max-hop guards so 1-hop and multi-hop dangling escapes cannot slip through.
+func validateMountSymlinkHops(realRoot, startPath, relLabel string) error {
+	cur := filepath.Clean(startPath)
+	seen := map[string]struct{}{cur: {}}
+	for range maxMountSymlinkHops {
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return fmt.Errorf("symlink %q: %w", relLabel, err)
+		}
+		if filepath.IsAbs(target) {
+			return fmt.Errorf("absolute symlink %q -> %q refused inside mount root", relLabel, target)
+		}
+		next := filepath.Clean(filepath.Join(filepath.Dir(cur), target))
+		if evalParent, perr := filepath.EvalSymlinks(filepath.Dir(next)); perr == nil {
+			next = filepath.Join(evalParent, filepath.Base(next))
+		}
+		within, rerr := filepath.Rel(realRoot, next)
+		if rerr != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink %q escapes mount root", relLabel)
+		}
+		info, lerr := os.Lstat(next)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				// Dangling endpoint stays strictly inside realRoot.
+				return nil
+			}
+			return fmt.Errorf("symlink %q: %w", relLabel, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if _, dup := seen[next]; dup {
+				return fmt.Errorf("symlink %q: symlink cycle detected", relLabel)
+			}
+			seen[next] = struct{}{}
+			cur = next
+			continue
+		}
+		realFinal, evalErr := filepath.EvalSymlinks(next)
+		if evalErr != nil {
+			return fmt.Errorf("symlink %q: %w", relLabel, evalErr)
+		}
+		withinFinal, rerr := filepath.Rel(realRoot, realFinal)
+		if rerr != nil || withinFinal == ".." || strings.HasPrefix(withinFinal, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink %q escapes mount root", relLabel)
+		}
+		return nil
+	}
+	return fmt.Errorf("symlink %q: too many symlink hops", relLabel)
 }
 
 // SyncShareToGuest copies a single file from the host share directory to

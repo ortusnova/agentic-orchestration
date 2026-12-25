@@ -119,9 +119,9 @@ func TestDefaultBaselinesDirsAndPriority(t *testing.T) {
 	t.Setenv("HOME", homeDir)
 	t.Setenv("VMHOST_CACHE", vmhostCache)
 
-	homeBase := filepath.Join(homeDir, ".cache", "homelab-sandbox", "baselines", "ci-master")
+	homeBase := filepath.Join(homeDir, ".cache", "ao-sandbox", "baselines", "ci-master")
 	vmhostBase := filepath.Join(vmhostCache, "baselines", "ci-master")
-	homeOnly := filepath.Join(homeDir, ".cache", "homelab-sandbox", "baselines", "staging")
+	homeOnly := filepath.Join(homeDir, ".cache", "ao-sandbox", "baselines", "staging")
 	for _, d := range []string{homeBase, vmhostBase, homeOnly} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -138,7 +138,7 @@ func TestDefaultBaselinesDirsAndPriority(t *testing.T) {
 	}
 
 	dirs := DefaultBaselinesDirs()
-	if len(dirs) != 2 || dirs[0] != filepath.Join(vmhostCache, "baselines") || dirs[1] != filepath.Join(homeDir, ".cache", "homelab-sandbox", "baselines") {
+	if len(dirs) != 2 || dirs[0] != filepath.Join(vmhostCache, "baselines") || dirs[1] != filepath.Join(homeDir, ".cache", "ao-sandbox", "baselines") {
 		t.Fatalf("DefaultBaselinesDirs = %v", dirs)
 	}
 

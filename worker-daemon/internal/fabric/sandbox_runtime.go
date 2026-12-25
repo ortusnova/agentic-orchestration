@@ -43,6 +43,49 @@ type RuntimeCapabilities struct {
 	NetworkMode string             `json:"network_mode"`
 }
 
+// SandboxNetwork declares a sandbox's fail-closed egress network allowlist.
+type SandboxNetwork struct {
+	Hosts   []string `json:"hosts,omitempty"`
+	UDP     []string `json:"udp,omitempty"`
+	Private []string `json:"private,omitempty"`
+}
+
+// SandboxForward maps a guest loopback port to a host Unix socket.
+type SandboxForward struct {
+	Name       string `json:"name"`
+	HostSocket string `json:"host_socket"`
+	GuestPort  int    `json:"guest_port"`
+}
+
+// SandboxMount maps a host directory into the sandbox guest filesystem.
+type SandboxMount struct {
+	Host     string `json:"host"`
+	Guest    string `json:"guest"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+// SandboxRepoMount maps a sibling repository directory inside /workspace.
+type SandboxRepoMount struct {
+	Name      string `json:"name"`
+	Repo      string `json:"repo,omitempty"`
+	RelPath   string `json:"rel_path,omitempty"`
+	HostPath  string `json:"host_path,omitempty"`
+	GuestPath string `json:"guest_path"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
+}
+
+// SandboxCgroup configures the back-seat Linux cgroup v2 slice and priority
+// applied to a provisioned sandbox.
+type SandboxCgroup struct {
+	Slice          string  `json:"slice,omitempty"`
+	CPUWeight      int     `json:"cpu_weight,omitempty"`
+	IOWeight       int     `json:"io_weight,omitempty"`
+	Nice           int     `json:"nice,omitempty"`
+	OOMScoreAdjust int     `json:"oom_score_adjust,omitempty"`
+	MemoryHighPct  float64 `json:"memory_high_pct,omitempty"`
+	MemTotalBytes  uint64  `json:"mem_total_bytes,omitempty"`
+}
+
 // SandboxCreateSpec describes a generic sandbox instance to provision.
 type SandboxCreateSpec struct {
 	Name        string
@@ -53,6 +96,12 @@ type SandboxCreateSpec struct {
 	Resources   ComputeResources
 	Env         map[string]string
 	Labels      map[string]string
+	Network     *SandboxNetwork
+	Forwards    []SandboxForward
+	Mounts      []SandboxMount
+	RepoMounts  []SandboxRepoMount
+	Cgroup      *SandboxCgroup
+	HostEnv     []string
 }
 
 // SandboxExecSpec describes a single command invocation inside a sandbox.

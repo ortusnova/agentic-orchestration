@@ -135,7 +135,7 @@ func (a *BackendRuntimeAdapter) Provision(ctx context.Context, spec fabric.Sandb
 		return nil, errors.New("machine: sandbox name is required")
 	}
 	pack := strings.TrimSpace(spec.PackOrImage)
-	if pack == "" {
+	if pack == "" && a.caps.Kind != fabric.BackendK8sSandbox && a.caps.Kind != fabric.BackendGVisor {
 		return nil, errors.New("machine: sandbox pack_or_image is required")
 	}
 	if spec.Resources.VCPUs < 0 || spec.Resources.MemoryMiB < 0 || spec.Resources.DiskMiB < 0 {
@@ -157,6 +157,58 @@ func (a *BackendRuntimeAdapter) Provision(ctx context.Context, spec fabric.Sandb
 		Labels:  maps.Clone(spec.Labels),
 		Share:   spec.ShareDir,
 		Nested:  nested,
+		HostEnv: slices.Clone(spec.HostEnv),
+	}
+	if spec.Network != nil {
+		mSpec.Network = &Network{
+			Hosts:   slices.Clone(spec.Network.Hosts),
+			UDP:     slices.Clone(spec.Network.UDP),
+			Private: slices.Clone(spec.Network.Private),
+		}
+	}
+	if len(spec.Forwards) > 0 {
+		mSpec.Forwards = make([]Forward, len(spec.Forwards))
+		for i, f := range spec.Forwards {
+			mSpec.Forwards[i] = Forward{
+				Name:       f.Name,
+				HostSocket: f.HostSocket,
+				GuestPort:  f.GuestPort,
+			}
+		}
+	}
+	if len(spec.Mounts) > 0 {
+		mSpec.Mounts = make([]Mount, len(spec.Mounts))
+		for i, mt := range spec.Mounts {
+			mSpec.Mounts[i] = Mount{
+				Host:     mt.Host,
+				Guest:    mt.Guest,
+				ReadOnly: mt.ReadOnly,
+			}
+		}
+	}
+	if len(spec.RepoMounts) > 0 {
+		mSpec.RepoMounts = make([]RepoMount, len(spec.RepoMounts))
+		for i, rm := range spec.RepoMounts {
+			mSpec.RepoMounts[i] = RepoMount{
+				Name:      rm.Name,
+				Repo:      rm.Repo,
+				RelPath:   rm.RelPath,
+				HostPath:  rm.HostPath,
+				GuestPath: rm.GuestPath,
+				ReadOnly:  rm.ReadOnly,
+			}
+		}
+	}
+	if spec.Cgroup != nil {
+		mSpec.Cgroup = &Cgroup{
+			Slice:          spec.Cgroup.Slice,
+			CPUWeight:      spec.Cgroup.CPUWeight,
+			IOWeight:       spec.Cgroup.IOWeight,
+			Nice:           spec.Cgroup.Nice,
+			OOMScoreAdjust: spec.Cgroup.OOMScoreAdjust,
+			MemoryHighPct:  spec.Cgroup.MemoryHighPct,
+			MemTotalBytes:  spec.Cgroup.MemTotalBytes,
+		}
 	}
 
 	m, err := a.backend.Create(ctx, mSpec)
@@ -238,6 +290,25 @@ func (h *machineHandleAdapter) Destroy(ctx context.Context) error {
 		return errors.New("machine: nil sandbox handle")
 	}
 	return h.machine.Delete(ctx)
+}
+
+// Machine returns the underlying [Machine] backing this fabric sandbox handle.
+func (h *machineHandleAdapter) Machine() Machine {
+	if h == nil {
+		return nil
+	}
+	return h.machine
+}
+
+// UnwrapMachine extracts the underlying [Machine] from a [fabric.SandboxHandle]
+// provisioned by [BackendRuntimeAdapter].
+func UnwrapMachine(handle fabric.SandboxHandle) (Machine, bool) {
+	if u, ok := handle.(interface{ Machine() Machine }); ok {
+		if m := u.Machine(); m != nil {
+			return m, true
+		}
+	}
+	return nil, false
 }
 
 func mergeEnvMaps(base, override map[string]string) []string {

@@ -20,7 +20,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -78,9 +77,9 @@ type ACPGatewayExecutor struct {
 	Commit func(ctx context.Context, spec StorySpec, root, branch string) (string, error)
 	Export func(ctx context.Context, spec StorySpec, root, branch string) (string, error)
 
-	// MachineFactory optionally creates a sandbox machine (for example smolvm or
-	// k8s-sandbox) mapped to space.RootDir. When nil, a confined local workspace
-	// machine executes sandboxmcp tool calls strictly inside space.RootDir.
+	// MachineFactory creates an isolated sandbox machine (smolvm or k8s-sandbox)
+	// mapped to space.RootDir. Required: when nil, RunSession fails closed rather
+	// than falling back to host OS execution.
 	MachineFactory func(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (machine.Machine, func(), error)
 
 	// Fallback handles sessions when acp-gateway returns 503 (breaker open) or
@@ -257,14 +256,10 @@ func (e *ACPGatewayExecutor) resolveControlToken() (string, error) {
 }
 
 func (e *ACPGatewayExecutor) openMachine(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (machine.Machine, func(), error) {
-	if e.MachineFactory != nil {
-		return e.MachineFactory(ctx, ws, spec, space)
+	if e.MachineFactory == nil {
+		return nil, nil, errors.New("engineering: acp_gateway requires an isolated sandbox MachineFactory (host OS execution fallback is forbidden)")
 	}
-	m, err := newWorkspaceMachine(firstNonEmpty(spec.StoryID, ws.WorkstreamID, "hatchet"), space.RootDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	return m, func() { _ = m.Close() }, nil
+	return e.MachineFactory(ctx, ws, spec, space)
 }
 
 type gatewayExposure struct {
@@ -947,82 +942,6 @@ func readBoundedACPLine(br *bufio.Reader) ([]byte, error) {
 		}
 		return nil, err
 	}
-}
-
-// workspaceMachine adapts a host prepared workspace directory (space.RootDir) to
-// machine.Machine so sandboxmcp executes strictly confined inside space.RootDir.
-type workspaceMachine struct {
-	name string
-	root string
-	home string
-}
-
-func newWorkspaceMachine(name, root string) (*workspaceMachine, error) {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return nil, err
-	}
-	homeDir, err := os.MkdirTemp("", "hatchet-ws-home-*")
-	if err != nil {
-		return nil, err
-	}
-	return &workspaceMachine{name: name, root: absRoot, home: homeDir}, nil
-}
-
-func (m *workspaceMachine) Name() string { return m.name }
-
-func (m *workspaceMachine) GuestAddr(string) string { return "" }
-
-func (m *workspaceMachine) Stop(context.Context) error { return nil }
-
-func (m *workspaceMachine) Delete(context.Context) error {
-	return m.Close()
-}
-
-func (m *workspaceMachine) Close() error {
-	if m.home != "" {
-		return os.RemoveAll(m.home)
-	}
-	return nil
-}
-
-func (m *workspaceMachine) mapArg(s string) string {
-	return strings.ReplaceAll(s, machine.GuestWorkspace, m.root)
-}
-
-func (m *workspaceMachine) Exec(ctx context.Context, e machine.Exec) (int, error) {
-	if len(e.Argv) == 0 {
-		return -1, errors.New("engineering: empty command")
-	}
-	argv := make([]string, len(e.Argv))
-	for i, a := range e.Argv {
-		argv[i] = m.mapArg(a)
-	}
-	workdir := m.root
-	if e.Workdir != "" {
-		candidate := m.mapArg(e.Workdir)
-		confined, err := confineDir(m.root, candidate)
-		if err != nil {
-			return -1, err
-		}
-		workdir = confined
-	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- sandboxmcp validated argv
-	cmd.Dir = workdir
-	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + m.home}, e.Env...)
-	cmd.Stdout, cmd.Stderr = e.Stdout, e.Stderr
-	cmd.WaitDelay = 2 * time.Second
-	if err := machine.StartStdin(cmd, e.Stdin); err != nil {
-		return -1, err
-	}
-	err := cmd.Run()
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && ctx.Err() == nil {
-		return exitErr.ExitCode(), nil
-	}
-	if err != nil {
-		return -1, fmt.Errorf("engineering: workspace exec: %w", err)
-	}
-	return 0, nil
 }
 
 // syncWorkspaceToMachine hydrates machine.GuestWorkspace (/workspace) inside an

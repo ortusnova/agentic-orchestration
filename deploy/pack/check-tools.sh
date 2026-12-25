@@ -54,7 +54,8 @@ check_on_path() { # CMD
   fi
 }
 
-check SORTIE_STACK_LAYERS "base+go+node+python" "${SORTIE_STACK_LAYERS:-}"
+stack_layers=${AO_STACK_LAYERS:-${SORTIE_STACK_LAYERS:-}}
+check AO_STACK_LAYERS "base+go+node+python" "$stack_layers"
 
 if command -v golangci-lint > /dev/null 2>&1; then
   gl_got=$(golangci-lint --version 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "version") {sub(/^v/, "", $(i + 1)); print $(i + 1); exit}}')

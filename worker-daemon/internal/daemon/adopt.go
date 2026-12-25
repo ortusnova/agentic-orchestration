@@ -154,7 +154,7 @@ func (d *Daemon) adoptJob(ctx context.Context, dir string, rec record) bool {
 		fail(m, "the worker daemon restarted before the job's agent started")
 		return false
 	}
-	if j.inputEnv, err = imageEnv(img); err != nil {
+	if j.inputEnv, err = imageEnv(img, !d.isK8sSandbox() && d.cfg.Smolvm.AllowUnsafeEnvFiles); err != nil {
 		cancel(nil)
 		fail(m, err.Error())
 		return false

@@ -67,6 +67,8 @@ type Binding struct {
 	Token secret.Token `json:"-"`
 	// SessionID identifies the owning interactive session (used in conflict copy names).
 	SessionID string `json:"session_id,omitempty"`
+	// TenantID identifies the owning tenant for multi-tenant isolation.
+	TenantID string `json:"tenant_id,omitempty"`
 	// Principal identifies the authenticated caller (e.g. "user:alice").
 	Principal string `json:"principal,omitempty"`
 	// CheckpointRef optionally points to a previously saved checkpoint to restore
