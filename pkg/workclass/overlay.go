@@ -175,17 +175,17 @@ func applyOverlay(base *Catalog, raw []byte, strictTenantLayer bool) (*Catalog, 
 	if node != "" && !slugPattern.MatchString(node) {
 		return nil, fmt.Errorf("workclass overlay: invalid node %q: must match %s", ov.Node, slugPattern.String())
 	}
-	if strictTenantLayer && base.node != "" {
+	if strictTenantLayer {
 		if node != "" && node != base.node {
-			return nil, fmt.Errorf("workclass overlay: cannot override base node %q with %q", base.node, node)
+			return nil, fmt.Errorf("workclass overlay: tenant overlay cannot set or override node (got %q, base %q)", node, base.node)
 		}
 		node = base.node
 	}
 
 	var ps *PlanningStoreConfig
 	if ov.PlanningStore != nil {
-		if strictTenantLayer && base.planningStore != nil {
-			return nil, errors.New("workclass overlay: cannot override base planning_store")
+		if strictTenantLayer {
+			return nil, errors.New("workclass overlay: tenant overlay cannot set or override planning_store")
 		}
 		ps, err = validatePlanningStore(ov.PlanningStore)
 		if err != nil {
@@ -238,6 +238,15 @@ func applyOverlay(base *Catalog, raw []byte, strictTenantLayer bool) (*Catalog, 
 			}
 		} else if strictTenantLayer {
 			if err := validateTenantBudgetCeilings(wc, patch.Budget); err != nil {
+				return nil, err
+			}
+			if err := validateTenantGateTightening(wc, patch.Gates); err != nil {
+				return nil, err
+			}
+			if err := validateTenantVerificationTightening(wc, patch.VerificationBar); err != nil {
+				return nil, err
+			}
+			if err := validateTenantScopeReposTightening(wc, patch.Scope); err != nil {
 				return nil, err
 			}
 			protectedFloor = appendUniqueStrings(
@@ -305,6 +314,125 @@ func validateTenantBudgetCeilings(baseWC WorkClass, bp *budgetPatch) error {
 	}
 	if bp.Concurrency != nil && baseWC.Budget.Concurrency > 0 && *bp.Concurrency > baseWC.Budget.Concurrency {
 		return fmt.Errorf("workclass overlay: workclass %q: budget.concurrency %d exceeds base ceiling %d", baseWC.ID, *bp.Concurrency, baseWC.Budget.Concurrency)
+	}
+	return nil
+}
+
+func preExecuteGateStrictnessRank(g GatePolicy) int {
+	switch g {
+	case GateAuto:
+		return 1
+	case GateHumanApproval:
+		return 2
+	case GateSignedApproval:
+		return 3
+	case GateDeny:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func shipGateStrictnessRank(g GatePolicy) int {
+	switch g {
+	case GateAutoMerge, GateAutoMergeMain:
+		return 1
+	case GatePRReview:
+		return 2
+	case GateHumanApproval:
+		return 3
+	case GateSignedApproval:
+		return 4
+	case GateReportOnly:
+		return 5
+	case GateDeny:
+		return 6
+	default:
+		return 0
+	}
+}
+
+func validateTenantGateTightening(baseWC WorkClass, gp *gatesPatch) error {
+	if gp == nil {
+		return nil
+	}
+	if gp.PreExecute != nil {
+		if !gp.PreExecute.ValidForPreExecute() {
+			return fmt.Errorf("workclass overlay: workclass %q: unknown pre_execute gate %q (want one of %s)",
+				baseWC.ID, *gp.PreExecute, joinKinds(KnownPreExecuteGates()))
+		}
+		if preExecuteGateStrictnessRank(*gp.PreExecute) < preExecuteGateStrictnessRank(baseWC.Gates.PreExecute) {
+			return fmt.Errorf("workclass overlay: workclass %q: gates.pre_execute %q weakens base gate %q",
+				baseWC.ID, *gp.PreExecute, baseWC.Gates.PreExecute)
+		}
+	}
+	if gp.Ship != nil {
+		if !gp.Ship.ValidForShip() {
+			return fmt.Errorf("workclass overlay: workclass %q: unknown ship gate %q (want one of %s)",
+				baseWC.ID, *gp.Ship, joinKinds(KnownShipGates()))
+		}
+		if shipGateStrictnessRank(*gp.Ship) < shipGateStrictnessRank(baseWC.Gates.Ship) {
+			return fmt.Errorf("workclass overlay: workclass %q: gates.ship %q weakens base gate %q",
+				baseWC.ID, *gp.Ship, baseWC.Gates.Ship)
+		}
+	}
+	return nil
+}
+
+func validateTenantVerificationTightening(baseWC WorkClass, vp *verificationBarPatch) error {
+	if vp == nil {
+		return nil
+	}
+	boolChecks := []struct {
+		name    string
+		baseVal bool
+		patch   *bool
+	}{
+		{"require_tests", baseWC.VerificationBar.RequireTests, vp.RequireTests},
+		{"require_lint", baseWC.VerificationBar.RequireLint, vp.RequireLint},
+		{"require_ci", baseWC.VerificationBar.RequireCI, vp.RequireCI},
+		{"require_criteria_review", baseWC.VerificationBar.RequireCriteriaReview, vp.RequireCriteriaReview},
+		{"require_adversarial_review", baseWC.VerificationBar.RequireAdversarialReview, vp.RequireAdversarialReview},
+		{"require_live_proof", baseWC.VerificationBar.RequireLiveProof, vp.RequireLiveProof},
+		{"require_dev_vm_proof", baseWC.VerificationBar.RequireDevVMProof, vp.RequireDevVMProof},
+	}
+	for _, chk := range boolChecks {
+		if chk.baseVal && chk.patch != nil && !*chk.patch {
+			return fmt.Errorf("workclass overlay: workclass %q: verification_bar.%s cannot weaken base true requirement to false",
+				baseWC.ID, chk.name)
+		}
+	}
+	if vp.RequiredChecks != nil {
+		for _, baseReq := range baseWC.VerificationBar.RequiredChecks {
+			if !slices.Contains(*vp.RequiredChecks, baseReq) {
+				return fmt.Errorf("workclass overlay: workclass %q: verification_bar.required_checks cannot remove base required check %q",
+					baseWC.ID, baseReq)
+			}
+		}
+	}
+	return nil
+}
+
+func validateTenantScopeReposTightening(baseWC WorkClass, sp *scopePatch) error {
+	if sp == nil || sp.Repos == nil {
+		return nil
+	}
+	if len(baseWC.Scope.Repos) == 0 || slices.Contains(baseWC.Scope.Repos, "*") {
+		return nil
+	}
+	if len(*sp.Repos) == 0 {
+		return fmt.Errorf("workclass overlay: workclass %q: scope.repos cannot be emptied to widen base repo restriction %v",
+			baseWC.ID, baseWC.Scope.Repos)
+	}
+	for _, r := range *sp.Repos {
+		if r == "*" {
+			return fmt.Errorf("workclass overlay: workclass %q: scope.repos cannot use wildcard \"*\" to widen base repo restriction %v",
+				baseWC.ID, baseWC.Scope.Repos)
+		}
+		if !RepoAllowed(r, baseWC.Scope.Repos) {
+			return fmt.Errorf("workclass overlay: workclass %q: scope.repos entry %q is outside base scope.repos %v",
+				baseWC.ID, r, baseWC.Scope.Repos)
+		}
 	}
 	return nil
 }

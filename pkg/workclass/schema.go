@@ -98,6 +98,12 @@ func DefaultAutonomousGoalWorkClasses() []string {
 // slugPattern validates WorkClass, node, and check identifiers.
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
+// IsValidID reports whether id matches the canonical WorkClass identifier slug
+// format (^[a-z0-9][a-z0-9._-]{0,63}$).
+func IsValidID(id string) bool {
+	return slugPattern.MatchString(id)
+}
+
 // mandatorySecurityBoundaryPaths are hard-blocked, repository-agnostic
 // security-boundary glob patterns that autonomous workstreams may NEVER mutate
 // or auto-merge without explicit arch-boundary approval. Patterns are evaluated

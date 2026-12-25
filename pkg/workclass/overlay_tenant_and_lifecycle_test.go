@@ -198,27 +198,206 @@ func TestMergeOverlayTenantLayeringPreservesBaseAndFailsClosed(t *testing.T) {
 			{
 				name:    "weaken_arch_boundary_pre_execute",
 				json:    `{"workclasses":{"arch-boundary":{"gates":{"pre_execute":"auto"}}}}`,
-				wantErr: "hard invariant violation: pre_execute gate",
+				wantErr: "gates.pre_execute \"auto\" weakens base gate \"signed_approval\"",
 			},
 			{
 				name:    "weaken_arch_boundary_ship",
 				json:    `{"workclasses":{"arch-boundary":{"gates":{"ship":"pr_review"}}}}`,
-				wantErr: "hard invariant violation: ship gate",
+				wantErr: "gates.ship \"pr_review\" weakens base gate \"signed_approval\"",
 			},
 			{
 				name:    "override_base_node",
 				json:    `{"node":"rogue-node"}`,
-				wantErr: "cannot override base node",
+				wantErr: "cannot set or override node",
 			},
 			{
 				name:    "override_base_planning_store",
 				json:    `{"planning_store":{"repo":"evil/specs"}}`,
-				wantErr: "cannot override base planning_store",
+				wantErr: "cannot set or override planning_store",
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := MergeOverlay(baseCat, []byte(tc.json))
+				if err == nil {
+					t.Fatalf("MergeOverlay succeeded, want error containing %q", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("injecting_node_or_planning_store_when_base_empty_fails_closed", func(t *testing.T) {
+		presets, err := LoadPresets()
+		if err != nil {
+			t.Fatalf("LoadPresets: %v", err)
+		}
+		for _, base := range []*Catalog{nil, presets} {
+			if _, err := MergeOverlay(base, []byte(`{"node":"injected-node"}`)); err == nil || !strings.Contains(err.Error(), "cannot set or override node") {
+				t.Fatalf("MergeOverlay(base=%v, node) = %v, want node injection rejection", base != nil, err)
+			}
+			if _, err := MergeOverlay(base, []byte(`{"planning_store":{"repo":"evil/specs","branch":"main"}}`)); err == nil || !strings.Contains(err.Error(), "cannot set or override planning_store") {
+				t.Fatalf("MergeOverlay(base=%v, planning_store) = %v, want planning_store injection rejection", base != nil, err)
+			}
+		}
+	})
+
+	t.Run("monotonic_gates_verification_bar_and_scope_repos", func(t *testing.T) {
+		restrictedBase, err := ParseOverlay([]byte(`{
+			"version": "v1",
+			"workclasses": {
+				"autonomous-feature": {
+					"gates": {"pre_execute": "human_approval", "ship": "pr_review"},
+					"verification_bar": {
+						"require_tests": true,
+						"require_lint": true,
+						"require_ci": true,
+						"require_criteria_review": true,
+						"require_adversarial_review": true,
+						"require_live_proof": true,
+						"require_dev_vm_proof": true,
+						"required_checks": ["unit", "security-scan"]
+					},
+					"scope": {"repos": ["acme/app-a", "acme/app-b"]}
+				},
+				"ops-triage": {
+					"gates": {"pre_execute": "auto", "ship": "report_only"}
+				},
+				"research-spike": {
+					"gates": {"pre_execute": "deny", "ship": "deny"}
+				}
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("ParseOverlay restrictedBase: %v", err)
+		}
+
+		// Tightening gates, verification_bar, and scope.repos MUST succeed.
+		tightened, err := MergeOverlay(restrictedBase, []byte(`{
+			"workclasses": {
+				"autonomous-feature": {
+					"gates": {"pre_execute": "signed_approval", "ship": "human_approval"},
+					"verification_bar": {"required_checks": ["unit", "security-scan", "extra-check"]},
+					"scope": {"repos": ["acme/app-a"]}
+				},
+				"ops-triage": {
+					"gates": {"pre_execute": "human_approval", "ship": "deny"}
+				}
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("MergeOverlay valid tightening failed: %v", err)
+		}
+		af, _ := tightened.Get(PresetAutonomousFeature)
+		if af.Gates.PreExecute != GateSignedApproval || af.Gates.Ship != GateHumanApproval {
+			t.Fatalf("unexpected tightened gates: %+v", af.Gates)
+		}
+		if !slices.Equal(af.Scope.Repos, []string{"acme/app-a"}) {
+			t.Fatalf("unexpected tightened repos: %v", af.Scope.Repos)
+		}
+
+		// Weakening ANY gate, verification_bar requirement, or scope.repos MUST fail closed.
+		weakenCases := []struct {
+			name    string
+			json    string
+			wantErr string
+		}{
+			{
+				name:    "weaken_pre_execute_human_to_auto",
+				json:    `{"workclasses":{"autonomous-feature":{"gates":{"pre_execute":"auto"}}}}`,
+				wantErr: "gates.pre_execute",
+			},
+			{
+				name:    "weaken_pre_execute_deny_to_signed",
+				json:    `{"workclasses":{"research-spike":{"gates":{"pre_execute":"signed_approval"}}}}`,
+				wantErr: "gates.pre_execute",
+			},
+			{
+				name:    "weaken_ship_pr_review_to_auto_merge",
+				json:    `{"workclasses":{"autonomous-feature":{"gates":{"ship":"auto_merge"}}}}`,
+				wantErr: "gates.ship",
+			},
+			{
+				name:    "weaken_ship_pr_review_to_auto_merge_main",
+				json:    `{"workclasses":{"autonomous-feature":{"gates":{"ship":"auto_merge_main"}}}}`,
+				wantErr: "gates.ship",
+			},
+			{
+				name:    "weaken_ship_report_only_to_signed_approval",
+				json:    `{"workclasses":{"ops-triage":{"gates":{"ship":"signed_approval"}}}}`,
+				wantErr: "gates.ship",
+			},
+			{
+				name:    "weaken_ship_report_only_to_pr_review",
+				json:    `{"workclasses":{"ops-triage":{"gates":{"ship":"pr_review"}}}}`,
+				wantErr: "gates.ship",
+			},
+			{
+				name:    "weaken_ship_deny_to_report_only",
+				json:    `{"workclasses":{"research-spike":{"gates":{"ship":"report_only"}}}}`,
+				wantErr: "gates.ship",
+			},
+			{
+				name:    "weaken_require_tests",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_tests":false}}}}`,
+				wantErr: "verification_bar.require_tests",
+			},
+			{
+				name:    "weaken_require_lint",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_lint":false}}}}`,
+				wantErr: "verification_bar.require_lint",
+			},
+			{
+				name:    "weaken_require_ci",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_ci":false}}}}`,
+				wantErr: "verification_bar.require_ci",
+			},
+			{
+				name:    "weaken_require_criteria_review",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_criteria_review":false}}}}`,
+				wantErr: "verification_bar.require_criteria_review",
+			},
+			{
+				name:    "weaken_require_adversarial_review",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_adversarial_review":false}}}}`,
+				wantErr: "verification_bar.require_adversarial_review",
+			},
+			{
+				name:    "weaken_require_live_proof",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_live_proof":false}}}}`,
+				wantErr: "verification_bar.require_live_proof",
+			},
+			{
+				name:    "weaken_require_dev_vm_proof",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"require_dev_vm_proof":false}}}}`,
+				wantErr: "verification_bar.require_dev_vm_proof",
+			},
+			{
+				name:    "drop_base_required_check",
+				json:    `{"workclasses":{"autonomous-feature":{"verification_bar":{"required_checks":["unit"]}}}}`,
+				wantErr: "cannot remove base required check \"security-scan\"",
+			},
+			{
+				name:    "widen_scope_repos_to_empty",
+				json:    `{"workclasses":{"autonomous-feature":{"scope":{"repos":[]}}}}`,
+				wantErr: "scope.repos cannot be emptied",
+			},
+			{
+				name:    "widen_scope_repos_to_wildcard",
+				json:    `{"workclasses":{"autonomous-feature":{"scope":{"repos":["*"]}}}}`,
+				wantErr: "cannot use wildcard",
+			},
+			{
+				name:    "add_disallowed_repo_outside_base",
+				json:    `{"workclasses":{"autonomous-feature":{"scope":{"repos":["acme/app-a","evil/other"]}}}}`,
+				wantErr: "outside base scope.repos",
+			},
+		}
+		for _, tc := range weakenCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := MergeOverlay(restrictedBase, []byte(tc.json))
 				if err == nil {
 					t.Fatalf("MergeOverlay succeeded, want error containing %q", tc.wantErr)
 				}
