@@ -171,10 +171,6 @@ func resolveBaseURL(g *globalFlags, getenv func(string) string) string {
 	), "/")
 }
 
-func resolveToken(g *globalFlags, getenv func(string) string, now time.Time) (string, error) {
-	return resolveTokenWithRefresh(context.Background(), nil, g, getenv, func() time.Time { return now })
-}
-
 func resolveTokenWithRefresh(ctx context.Context, hc *http.Client, g *globalFlags, getenv func(string) string, nowFn func() time.Time) (string, error) {
 	if tok := strings.TrimSpace(g.Token); tok != "" {
 		return tok, nil
@@ -193,16 +189,25 @@ func resolveTokenWithRefresh(ctx context.Context, hc *http.Client, g *globalFlag
 	return LoadOrRefreshStoredToken(ctx, hc, getenv, g.CredentialsFile, nowFn), nil
 }
 
-func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
-	token, err := resolveTokenWithRefresh(context.Background(), opts.HTTPClient, g, opts.Env, opts.Now)
+type resolvedClientAuth struct {
+	Token   string
+	Cookie  string
+	Headers map[string]string
+}
+
+// resolveClientAuth resolves the bearer token (with automatic OAuth2 refresh
+// when expired), session cookie, extra headers, and X-Tenant-ID from flags/env
+// in one shared choke point used by HTTP API commands, ao acp-proxy, and ao mcp-serve.
+func resolveClientAuth(ctx context.Context, g *globalFlags, opts Options) (resolvedClientAuth, int) {
+	token, err := resolveTokenWithRefresh(ctx, opts.HTTPClient, g, opts.Env, opts.Now)
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return nil, "", ExitUsage
+		return resolvedClientAuth{}, ExitUsage
 	}
 	extraHeaders, err := parseExtraHeaders(g.Headers)
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
-		return nil, "", ExitUsage
+		return resolvedClientAuth{}, ExitUsage
 	}
 	tenant := firstNonEmpty(g.Tenant, opts.Env("AO_TENANT"), opts.Env("AO_TENANT_ID"))
 	if tenant != "" {
@@ -217,7 +222,19 @@ func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, stri
 			extraHeaders["X-Tenant-ID"] = tenant
 		}
 	}
-	cookie := firstNonEmpty(g.Cookie, opts.Env("AO_SESSION_COOKIE"))
+	cookie := strings.TrimSpace(firstNonEmpty(g.Cookie, opts.Env("AO_SESSION_COOKIE")))
+	return resolvedClientAuth{
+		Token:   token,
+		Cookie:  cookie,
+		Headers: extraHeaders,
+	}, ExitOK
+}
+
+func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
+	auth, rc := resolveClientAuth(context.Background(), g, opts)
+	if rc != ExitOK {
+		return nil, "", rc
+	}
 	baseURL := resolveBaseURL(g, opts.Env)
 	if baseURL == "" {
 		_, _ = fmt.Fprintln(opts.Stderr, "ao: control-plane URL is required (pass --url or set AO_URL / AO_CONTROL_PLANE_URL)")
@@ -231,9 +248,9 @@ func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, stri
 	}
 	client, err := NewControlPlaneClient(ClientConfig{
 		BaseURL:    baseURL,
-		Token:      token,
-		Cookie:     cookie,
-		Headers:    extraHeaders,
+		Token:      auth.Token,
+		Cookie:     auth.Cookie,
+		Headers:    auth.Headers,
 		Timeout:    timeout,
 		HTTPClient: opts.HTTPClient,
 	})

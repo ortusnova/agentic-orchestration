@@ -104,8 +104,22 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 		fs := flag.NewFlagSet("ao workstream list", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
 		g.register(fs)
-		var status string
+		var (
+			status    string
+			workclass string
+			repo      string
+			limit     int
+			persisted bool
+			planKey   string
+			kind      string
+		)
 		fs.StringVar(&status, "status", "", "filter by workstream status")
+		fs.StringVar(&workclass, "workclass", "", "filter remote tasks by WorkClass ID")
+		fs.StringVar(&repo, "repo", "", "filter remote tasks by repository")
+		fs.IntVar(&limit, "limit", 0, "maximum remote tasks to return")
+		fs.BoolVar(&persisted, "persisted", false, "list all persisted ledger workstreams via GET /api/v1/workstreams")
+		fs.StringVar(&planKey, "plan-key", "", "filter persisted workstreams by plan_key (requires --persisted)")
+		fs.StringVar(&kind, "kind", "", "filter persisted workstreams by kind (requires --persisted)")
 		if err := parseFlagsInterspersed(fs, subArgs); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				fs.Usage()
@@ -117,7 +131,44 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 		if rc != ExitOK {
 			return rc
 		}
-		res, err := client.ListWorkstreams(ctx, status, project)
+		var (
+			res map[string]any
+			err error
+		)
+		if persisted {
+			q := url.Values{}
+			if status != "" {
+				q.Set("status", status)
+			}
+			if project != "" {
+				q.Set("project", project)
+			}
+			if planKey != "" {
+				q.Set("plan_key", planKey)
+			}
+			if kind != "" {
+				q.Set("kind", kind)
+			}
+			res, err = client.ListPersistedWorkstreams(ctx, q)
+		} else {
+			q := url.Values{}
+			if status != "" {
+				q.Set("status", status)
+			}
+			if project != "" {
+				q.Set("project", project)
+			}
+			if workclass != "" {
+				q.Set("workclass", workclass)
+			}
+			if repo != "" {
+				q.Set("repo", repo)
+			}
+			if limit > 0 {
+				q.Set("limit", fmt.Sprintf("%d", limit))
+			}
+			res, err = client.ListRemoteTasks(ctx, q)
+		}
 		if err != nil {
 			return handleClientError(err, opts.Stderr)
 		}
@@ -125,17 +176,37 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			_ = writeJSON(opts.Stdout, res)
 			return ExitOK
 		}
-		items := toMapSlice(res["workstreams"])
+		if persisted {
+			items := toMapSlice(res["workstreams"])
+			if len(items) == 0 {
+				_, _ = fmt.Fprintln(opts.Stdout, "No workstreams found.")
+				return ExitOK
+			}
+			for _, ws := range items {
+				meta, _ := ws["metadata"].(map[string]any)
+				wcID := stringField(meta, "workclass_id", stringField(ws, "kind", "-"))
+				title := stringField(meta, "title", stringField(ws, "repository", "-"))
+				_, _ = fmt.Fprintf(opts.Stdout, "%s\t%s\t%s\t%s\n",
+					stringField(ws, "id", "-"),
+					stringField(ws, "status", "-"),
+					wcID,
+					title,
+				)
+			}
+			return ExitOK
+		}
+		items := toMapSlice(res["tasks"])
 		if len(items) == 0 {
 			_, _ = fmt.Fprintln(opts.Stdout, "No workstreams found.")
 			return ExitOK
 		}
-		for _, ws := range items {
+		for _, task := range items {
+			id := stringField(task, "task_id", stringField(task, "workstream_id", "-"))
 			_, _ = fmt.Fprintf(opts.Stdout, "%s\t%s\t%s\t%s\n",
-				stringField(ws, "id", "-"),
-				stringField(ws, "status", "-"),
-				stringField(ws, "workclass", "-"),
-				stringField(ws, "title", stringField(ws, "summary", "-")),
+				id,
+				stringField(task, "status", "-"),
+				stringField(task, "workclass_id", "-"),
+				stringField(task, "title", "-"),
 			)
 		}
 		return ExitOK
@@ -152,7 +223,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			return ExitUsage
 		}
 		if fs.NArg() < 1 {
-			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream get requires <workstream-id>")
+			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream get requires <task-id>")
 			return ExitUsage
 		}
 		client, _, rc := newClientFromFlags(g, opts)
@@ -171,19 +242,25 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 		fs.SetOutput(opts.Stderr)
 		g.register(fs)
 		var (
-			title       string
-			description string
-			workclass   string
-			flow        string
-			repo        string
-			goalID      string
+			title        string
+			prompt       string
+			description  string
+			workclass    string
+			workflowName string
+			repo         string
+			branch       string
+			planKey      string
+			deployEnv    string
 		)
-		fs.StringVar(&title, "title", "", "workstream title (required)")
+		fs.StringVar(&title, "title", "", "workstream task title")
+		fs.StringVar(&prompt, "prompt", "", "workstream task prompt")
 		fs.StringVar(&description, "description", "", "workstream description")
 		fs.StringVar(&workclass, "workclass", "", "WorkClass ID")
-		fs.StringVar(&flow, "flow", "", "WorkstreamFlow ID or slug")
+		fs.StringVar(&workflowName, "workflow-name", "", "explicit workflow name bound to the WorkClass")
 		fs.StringVar(&repo, "repo", "", "target repository (owner/name)")
-		fs.StringVar(&goalID, "goal-id", "", "optional parent goal ID")
+		fs.StringVar(&branch, "branch", "", "target branch")
+		fs.StringVar(&planKey, "plan-key", "", "optional plan key")
+		fs.StringVar(&deployEnv, "deploy-env", "", "optional deploy environment")
 		if err := parseFlagsInterspersed(fs, subArgs); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				fs.Usage()
@@ -191,35 +268,47 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			}
 			return ExitUsage
 		}
-		if strings.TrimSpace(title) == "" && fs.NArg() > 0 {
+		if strings.TrimSpace(title) == "" && strings.TrimSpace(prompt) == "" && fs.NArg() > 0 {
 			title = strings.Join(fs.Args(), " ")
 		}
-		if strings.TrimSpace(title) == "" {
-			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream create requires --title")
+		if strings.TrimSpace(title) == "" && strings.TrimSpace(prompt) == "" {
+			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream create requires --title or --prompt")
 			return ExitUsage
 		}
 		client, project, rc := newClientFromFlags(g, opts)
 		if rc != ExitOK {
 			return rc
 		}
-		payload := map[string]any{"title": strings.TrimSpace(title)}
+		payload := map[string]any{}
+		if strings.TrimSpace(title) != "" {
+			payload["title"] = strings.TrimSpace(title)
+		}
+		if strings.TrimSpace(prompt) != "" {
+			payload["prompt"] = strings.TrimSpace(prompt)
+		}
 		if description != "" {
 			payload["description"] = description
 		}
 		if workclass != "" {
 			payload["workclass"] = workclass
 		}
-		if flow != "" {
-			payload["flow"] = flow
+		if workflowName != "" {
+			payload["workflow_name"] = workflowName
 		}
 		if repo != "" {
 			payload["repo"] = repo
 		}
+		if branch != "" {
+			payload["branch"] = branch
+		}
 		if project != "" {
 			payload["project"] = project
 		}
-		if goalID != "" {
-			payload["goal_id"] = goalID
+		if planKey != "" {
+			payload["plan_key"] = planKey
+		}
+		if deployEnv != "" {
+			payload["deploy_env"] = deployEnv
 		}
 		res, err := client.CreateWorkstream(ctx, payload)
 		if err != nil {
@@ -228,10 +317,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 		if g.JSON {
 			_ = writeJSON(opts.Stdout, res)
 		} else {
-			id := stringField(res, "id", "")
-			if wsMap, ok := res["workstream"].(map[string]any); ok && id == "" {
-				id = stringField(wsMap, "id", "-")
-			}
+			id := stringField(res, "task_id", stringField(res, "workstream_id", stringField(res, "id", "-")))
 			_, _ = fmt.Fprintf(opts.Stdout, "Created workstream %s\n", id)
 		}
 		return ExitOK
@@ -250,7 +336,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			return ExitUsage
 		}
 		if fs.NArg() < 1 {
-			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream cancel requires <workstream-id>")
+			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream cancel requires <task-id>")
 			return ExitUsage
 		}
 		client, _, rc := newClientFromFlags(g, opts)
@@ -286,22 +372,16 @@ func runBudgetOverrideCmd(ctx context.Context, args []string, g *globalFlags, op
 	var (
 		job          string
 		workstreamID string
-		principal    string
-		sessionID    string
 		addUSD       float64
 		addTokens    int64
 		resetRunaway bool
-		operator     string
 		reason       string
 	)
 	fs.StringVar(&job, "job", "", "target job ID")
 	fs.StringVar(&workstreamID, "workstream", "", "target workstream ID")
-	fs.StringVar(&principal, "principal", "", "target principal")
-	fs.StringVar(&sessionID, "session", "", "target session ID")
 	fs.Float64Var(&addUSD, "add-usd", 0, "additional USD budget headroom")
 	fs.Int64Var(&addTokens, "add-tokens", 0, "additional token budget headroom")
 	fs.BoolVar(&resetRunaway, "reset-runaway", false, "clear runaway loop lock")
-	fs.StringVar(&operator, "operator", "", "operator identifier (optional; server uses authenticated principal)")
 	fs.StringVar(&reason, "reason", "", "audit reason for the budget override (required)")
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
@@ -312,14 +392,10 @@ func runBudgetOverrideCmd(ctx context.Context, args []string, g *globalFlags, op
 		return ExitUsage
 	}
 
-	specified := 0
-	for _, s := range []string{strings.TrimSpace(job), strings.TrimSpace(workstreamID), strings.TrimSpace(principal), strings.TrimSpace(sessionID)} {
-		if s != "" {
-			specified++
-		}
-	}
-	if specified != 1 {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: budget-override requires exactly one of --job, --workstream, --principal, or --session")
+	job = strings.TrimSpace(job)
+	workstreamID = strings.TrimSpace(workstreamID)
+	if (job == "" && workstreamID == "") || (job != "" && workstreamID != "") {
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: budget-override requires exactly one of --job or --workstream")
 		return ExitUsage
 	}
 	if strings.TrimSpace(reason) == "" {
@@ -339,16 +415,10 @@ func runBudgetOverrideCmd(ctx context.Context, args []string, g *globalFlags, op
 		"reason": strings.TrimSpace(reason),
 	}
 	if job != "" {
-		payload["job"] = strings.TrimSpace(job)
+		payload["job"] = job
 	}
 	if workstreamID != "" {
-		payload["workstream_id"] = strings.TrimSpace(workstreamID)
-	}
-	if principal != "" {
-		payload["principal"] = strings.TrimSpace(principal)
-	}
-	if sessionID != "" {
-		payload["session_id"] = strings.TrimSpace(sessionID)
+		payload["workstream_id"] = workstreamID
 	}
 	if addUSD > 0 {
 		payload["add_usd"] = addUSD
@@ -358,9 +428,6 @@ func runBudgetOverrideCmd(ctx context.Context, args []string, g *globalFlags, op
 	}
 	if resetRunaway {
 		payload["reset_runaway"] = true
-	}
-	if strings.TrimSpace(operator) != "" {
-		payload["operator"] = strings.TrimSpace(operator)
 	}
 
 	res, err := client.ApplyBudgetOverride(ctx, project, payload)
@@ -376,12 +443,37 @@ func runBudgetOverrideCmd(ctx context.Context, args []string, g *globalFlags, op
 }
 
 // ---------------------------------------------------------------------------
-// ao catalog <flows|workclasses|projects|repos|quotas> <list|get|create|delete>
+// ao catalog <flows|workclasses|projects|repos|quotas> <list|get|create|set|update|delete>
 // ---------------------------------------------------------------------------
+
+func readCatalogJSONPayload(rawData, file, resource, action string, opts Options) (map[string]any, int) {
+	var payloadBytes []byte
+	switch {
+	case strings.TrimSpace(rawData) != "":
+		payloadBytes = []byte(rawData)
+	case strings.TrimSpace(file) != "":
+		var err error
+		// #nosec G304 -- operator-supplied JSON file path
+		payloadBytes, err = os.ReadFile(filepath.Clean(ExpandHome(file, opts.Env)))
+		if err != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read %s: %v\n", file, err)
+			return nil, ExitUsage
+		}
+	default:
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s %s requires --data <json> or --file <path>\n", resource, action)
+		return nil, ExitUsage
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(payloadBytes, &payload); err != nil || payload == nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s %s payload must be a valid JSON object\n", resource, action)
+		return nil, ExitUsage
+	}
+	return payload, ExitOK
+}
 
 func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Options) int {
 	if len(args) < 2 || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(opts.Stderr, "Usage: ao catalog <flows|workclasses|projects|repos|quotas> <list|get|create|delete> [flags] [args]")
+		_, _ = fmt.Fprintln(opts.Stderr, "Usage: ao catalog <flows|workclasses|projects|repos|quotas> <list|get|create|set|update|delete> [flags] [args]")
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 			return ExitOK
 		}
@@ -391,7 +483,8 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 	action := args[1]
 	subArgs := args[2:]
 
-	if _, _, ok := catalogResourceEndpoints(resource); !ok {
+	spec, ok := catalogResourceEndpoints(resource)
+	if !ok {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: unknown catalog resource %q (expected flows, workclasses, projects, repos, quotas)\n", resource)
 		return ExitUsage
 	}
@@ -426,6 +519,10 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		return ExitOK
 
 	case "get":
+		if !spec.supportsGet {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s does not support action %q\n", resource, action)
+			return ExitUsage
+		}
 		fs := flag.NewFlagSet("ao catalog "+resource+" get", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
 		g.register(fs)
@@ -451,8 +548,12 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		_ = writeJSON(opts.Stdout, res)
 		return ExitOK
 
-	case "create":
-		fs := flag.NewFlagSet("ao catalog "+resource+" create", flag.ContinueOnError)
+	case "create", "set":
+		if action == "set" && spec.createMethod != "PUT" {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s does not support action %q (use create or update)\n", resource, action)
+			return ExitUsage
+		}
+		fs := flag.NewFlagSet("ao catalog "+resource+" "+action, flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
 		g.register(fs)
 		var (
@@ -468,26 +569,9 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			}
 			return ExitUsage
 		}
-		var payloadBytes []byte
-		switch {
-		case strings.TrimSpace(rawData) != "":
-			payloadBytes = []byte(rawData)
-		case strings.TrimSpace(file) != "":
-			var err error
-			// #nosec G304 -- operator-supplied JSON file path
-			payloadBytes, err = os.ReadFile(filepath.Clean(ExpandHome(file, opts.Env)))
-			if err != nil {
-				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read %s: %v\n", file, err)
-				return ExitUsage
-			}
-		default:
-			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s create requires --data <json> or --file <path>\n", resource)
-			return ExitUsage
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(payloadBytes, &payload); err != nil || payload == nil {
-			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s create payload must be a valid JSON object\n", resource)
-			return ExitUsage
+		payload, rc := readCatalogJSONPayload(rawData, file, resource, action, opts)
+		if rc != ExitOK {
+			return rc
 		}
 		client, _, rc := newClientFromFlags(g, opts)
 		if rc != ExitOK {
@@ -500,7 +584,51 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		_ = writeJSON(opts.Stdout, res)
 		return ExitOK
 
+	case "update":
+		if !spec.supportsPutID {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s does not support action %q\n", resource, action)
+			return ExitUsage
+		}
+		fs := flag.NewFlagSet("ao catalog "+resource+" update", flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		g.register(fs)
+		var (
+			rawData string
+			file    string
+		)
+		fs.StringVar(&rawData, "data", "", "JSON object payload for catalog resource")
+		fs.StringVar(&file, "file", "", "path to JSON file containing catalog resource payload")
+		if err := parseFlagsInterspersed(fs, subArgs); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fs.Usage()
+				return ExitOK
+			}
+			return ExitUsage
+		}
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s update requires <id>\n", resource)
+			return ExitUsage
+		}
+		payload, rc := readCatalogJSONPayload(rawData, file, resource, action, opts)
+		if rc != ExitOK {
+			return rc
+		}
+		client, _, rc := newClientFromFlags(g, opts)
+		if rc != ExitOK {
+			return rc
+		}
+		res, err := client.UpdateCatalog(ctx, resource, fs.Arg(0), payload)
+		if err != nil {
+			return handleClientError(err, opts.Stderr)
+		}
+		_ = writeJSON(opts.Stdout, res)
+		return ExitOK
+
 	case "delete":
+		if !spec.supportsDel {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s does not support action %q\n", resource, action)
+			return ExitUsage
+		}
 		fs := flag.NewFlagSet("ao catalog "+resource+" delete", flag.ContinueOnError)
 		fs.SetOutput(opts.Stderr)
 		g.register(fs)
@@ -531,7 +659,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		return ExitOK
 
 	default:
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: unknown catalog action %q (expected list, get, create, delete)\n", action)
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: unknown catalog action %q (expected list, get, create, set, update, delete)\n", action)
 		return ExitUsage
 	}
 }

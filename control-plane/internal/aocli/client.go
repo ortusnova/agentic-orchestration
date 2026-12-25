@@ -597,7 +597,15 @@ func (c *ControlPlaneClient) Logout(ctx context.Context) (map[string]any, error)
 	return c.doJSON(ctx, http.MethodPost, "/api/logout", nil, map[string]any{})
 }
 
-// Workstreams
+// Workstreams / Remote Tasks
+
+func (c *ControlPlaneClient) ListRemoteTasks(ctx context.Context, query url.Values) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/remote-tasks", query, nil)
+}
+
+func (c *ControlPlaneClient) ListPersistedWorkstreams(ctx context.Context, query url.Values) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/workstreams", query, nil)
+}
 
 func (c *ControlPlaneClient) ListWorkstreams(ctx context.Context, status, project string) (map[string]any, error) {
 	q := url.Values{}
@@ -607,19 +615,19 @@ func (c *ControlPlaneClient) ListWorkstreams(ctx context.Context, status, projec
 	if project != "" {
 		q.Set("project", project)
 	}
-	return c.doJSON(ctx, http.MethodGet, "/api/v1/workstreams", q, nil)
+	return c.ListRemoteTasks(ctx, q)
 }
 
-func (c *ControlPlaneClient) GetWorkstream(ctx context.Context, workstreamID string) (map[string]any, error) {
-	return c.doJSON(ctx, http.MethodGet, "/api/v1/workstreams/"+url.PathEscape(workstreamID), nil, nil)
+func (c *ControlPlaneClient) GetWorkstream(ctx context.Context, taskID string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/remote-tasks/"+url.PathEscape(taskID), nil, nil)
 }
 
 func (c *ControlPlaneClient) CreateWorkstream(ctx context.Context, payload map[string]any) (map[string]any, error) {
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/workstreams", nil, payload)
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/remote-tasks", nil, payload)
 }
 
-func (c *ControlPlaneClient) CancelWorkstream(ctx context.Context, workstreamID, reason string) (map[string]any, error) {
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/workstreams/"+url.PathEscape(workstreamID)+"/cancel", nil, map[string]any{
+func (c *ControlPlaneClient) CancelWorkstream(ctx context.Context, taskID, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", nil, map[string]any{
 		"reason": reason,
 	})
 }
@@ -636,53 +644,103 @@ func (c *ControlPlaneClient) ApplyBudgetOverride(ctx context.Context, project st
 
 // Tenant Catalog (flows, workclasses, projects, repositories, quotas)
 
-func catalogResourceEndpoints(resource string) (basePath, createMethod string, ok bool) {
+type catalogResourceSpec struct {
+	basePath      string
+	createMethod  string
+	supportsGet   bool
+	supportsPutID bool
+	supportsDel   bool
+}
+
+func catalogResourceEndpoints(resource string) (catalogResourceSpec, bool) {
 	switch strings.ToLower(strings.TrimSpace(resource)) {
 	case "flows", "flow":
-		return "/api/v1/flows", http.MethodPost, true
+		return catalogResourceSpec{
+			basePath:      "/api/v1/flows",
+			createMethod:  http.MethodPost,
+			supportsGet:   true,
+			supportsPutID: true,
+			supportsDel:   true,
+		}, true
 	case "workclasses", "workclass":
-		return "/api/v1/catalog/workclasses", http.MethodPost, true
+		return catalogResourceSpec{
+			basePath:     "/api/v1/catalog/workclasses",
+			createMethod: http.MethodPost,
+			supportsGet:  true,
+			supportsDel:  true,
+		}, true
 	case "projects", "project":
-		return "/api/v1/catalog/projects", http.MethodPost, true
+		return catalogResourceSpec{
+			basePath:     "/api/v1/catalog/projects",
+			createMethod: http.MethodPost,
+			supportsGet:  true,
+			supportsDel:  true,
+		}, true
 	case "repos", "repo", "repositories", "repository":
-		return "/api/v1/catalog/repositories", http.MethodPost, true
+		return catalogResourceSpec{
+			basePath:     "/api/v1/catalog/repositories",
+			createMethod: http.MethodPost,
+			supportsGet:  true,
+			supportsDel:  true,
+		}, true
 	case "quotas", "quota":
-		return "/api/v1/metering/quotas", http.MethodPut, true
+		// catalog_routes.go mounts only GET and PUT on /api/v1/metering/quotas.
+		return catalogResourceSpec{
+			basePath:     "/api/v1/metering/quotas",
+			createMethod: http.MethodPut,
+		}, true
 	default:
-		return "", "", false
+		return catalogResourceSpec{}, false
 	}
 }
 
 func (c *ControlPlaneClient) ListCatalog(ctx context.Context, resource string, query url.Values) (map[string]any, error) {
-	base, _, ok := catalogResourceEndpoints(resource)
+	spec, ok := catalogResourceEndpoints(resource)
 	if !ok {
 		return nil, fmt.Errorf("unknown catalog resource %q", resource)
 	}
-	return c.doJSON(ctx, http.MethodGet, base, query, nil)
+	return c.doJSON(ctx, http.MethodGet, spec.basePath, query, nil)
 }
 
 func (c *ControlPlaneClient) GetCatalog(ctx context.Context, resource, id string) (map[string]any, error) {
-	base, _, ok := catalogResourceEndpoints(resource)
+	spec, ok := catalogResourceEndpoints(resource)
 	if !ok {
 		return nil, fmt.Errorf("unknown catalog resource %q", resource)
 	}
-	return c.doJSON(ctx, http.MethodGet, base+"/"+url.PathEscape(id), nil, nil)
+	if !spec.supportsGet {
+		return nil, fmt.Errorf("catalog resource %q does not support get by id", resource)
+	}
+	return c.doJSON(ctx, http.MethodGet, spec.basePath+"/"+url.PathEscape(id), nil, nil)
 }
 
 func (c *ControlPlaneClient) CreateCatalog(ctx context.Context, resource string, payload map[string]any) (map[string]any, error) {
-	base, method, ok := catalogResourceEndpoints(resource)
+	spec, ok := catalogResourceEndpoints(resource)
 	if !ok {
 		return nil, fmt.Errorf("unknown catalog resource %q", resource)
 	}
-	return c.doJSON(ctx, method, base, nil, payload)
+	return c.doJSON(ctx, spec.createMethod, spec.basePath, nil, payload)
+}
+
+func (c *ControlPlaneClient) UpdateCatalog(ctx context.Context, resource, id string, payload map[string]any) (map[string]any, error) {
+	spec, ok := catalogResourceEndpoints(resource)
+	if !ok {
+		return nil, fmt.Errorf("unknown catalog resource %q", resource)
+	}
+	if !spec.supportsPutID {
+		return nil, fmt.Errorf("catalog resource %q does not support update by id", resource)
+	}
+	return c.doJSON(ctx, http.MethodPut, spec.basePath+"/"+url.PathEscape(id), nil, payload)
 }
 
 func (c *ControlPlaneClient) DeleteCatalog(ctx context.Context, resource, id string) (map[string]any, error) {
-	base, _, ok := catalogResourceEndpoints(resource)
+	spec, ok := catalogResourceEndpoints(resource)
 	if !ok {
 		return nil, fmt.Errorf("unknown catalog resource %q", resource)
 	}
-	return c.doJSON(ctx, http.MethodDelete, base+"/"+url.PathEscape(id), nil, nil)
+	if !spec.supportsDel {
+		return nil, fmt.Errorf("catalog resource %q does not support delete by id", resource)
+	}
+	return c.doJSON(ctx, http.MethodDelete, spec.basePath+"/"+url.PathEscape(id), nil, nil)
 }
 
 func (c *ControlPlaneClient) streamSSE(
