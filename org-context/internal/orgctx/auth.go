@@ -288,7 +288,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "missing or invalid proxy secret"}
 		}
 
-		user := a.readHeaderWithFallback(r, a.operatorUserHeader, DefaultOperatorUserHeader, LegacyOperatorUserHeader)
+		user := strings.TrimSpace(r.Header.Get(a.operatorUserHeader))
+		usedLegacyUserHeader := false
+		if user == "" && strings.EqualFold(a.operatorUserHeader, DefaultOperatorUserHeader) {
+			user = strings.TrimSpace(r.Header.Get(LegacyOperatorUserHeader))
+			usedLegacyUserHeader = user != ""
+		}
 		if user == "" {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "authentication required"}
 		}
@@ -297,7 +302,15 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 			return AuthenticatedCaller{}, err
 		}
 
-		rawGroups := a.readHeaderWithFallback(r, a.operatorGroupsHeader, DefaultOperatorGroupsHeader, LegacyOperatorGroupsHeader)
+		// Pair header families strictly so an attacker cannot inject legacy
+		// Authentik group headers when the proxy authenticates via neutral
+		// X-Forwarded-User/X-Forwarded-Groups (or vice versa).
+		var rawGroups string
+		if usedLegacyUserHeader && strings.EqualFold(a.operatorGroupsHeader, DefaultOperatorGroupsHeader) {
+			rawGroups = strings.TrimSpace(r.Header.Get(LegacyOperatorGroupsHeader))
+		} else {
+			rawGroups = strings.TrimSpace(r.Header.Get(a.operatorGroupsHeader))
+		}
 		groups := splitGroupHeader(rawGroups)
 		normPrincipal, err := NormalizePrincipal(user)
 		if err != nil {

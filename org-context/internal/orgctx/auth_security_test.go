@@ -107,6 +107,45 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	if err != nil || !callerLegacy.IsOperator || callerLegacy.Subject != "carol" {
 		t.Fatalf("expected operator_proxy via legacy fallback headers, got %+v err=%v", callerLegacy, err)
 	}
+
+	// 6. Proxy header-confusion defense: X-Forwarded-User + empty X-Forwarded-Groups +
+	// spoofed X-authentik-groups: operators MUST NOT escalate to operator_proxy.
+	bothProxyModes := NewAuthenticator(AuthConfig{
+		TrustOperatorProxy:  true,
+		TrustUserProxy:      true,
+		OperatorProxyGroups: []string{"operators"},
+		OperatorProxySecret: "top-secret-proxy-key",
+	})
+	reqSpoofLegacyGroups := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+	reqSpoofLegacyGroups.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
+	reqSpoofLegacyGroups.Header.Set(DefaultOperatorUserHeader, "bob")
+	reqSpoofLegacyGroups.Header.Set(DefaultOperatorGroupsHeader, "")
+	reqSpoofLegacyGroups.Header.Set(LegacyOperatorGroupsHeader, "operators")
+	spoofedCaller, err := bothProxyModes.Authenticate(context.Background(), reqSpoofLegacyGroups)
+	if err != nil {
+		t.Fatalf("expected user_proxy fallback for bob, got err=%v", err)
+	}
+	if spoofedCaller.AuthKind != "user_proxy" || spoofedCaller.IsOperator || len(spoofedCaller.ACL.Groups) != 0 {
+		t.Fatalf("header-confusion escalation! expected non-operator user_proxy with no groups, got %+v", spoofedCaller)
+	}
+	if _, err := opWithSecret.Authenticate(context.Background(), reqSpoofLegacyGroups); err == nil {
+		t.Fatal("expected 403 when TrustUserProxy=false and only spoofed legacy groups header is present")
+	}
+
+	// Reverse direction: X-authentik-username + empty X-authentik-groups + spoofed X-Forwarded-Groups
+	// MUST NOT escalate to operator_proxy either.
+	reqSpoofNeutralGroups := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+	reqSpoofNeutralGroups.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
+	reqSpoofNeutralGroups.Header.Set(LegacyOperatorUserHeader, "bob")
+	reqSpoofNeutralGroups.Header.Set(LegacyOperatorGroupsHeader, "")
+	reqSpoofNeutralGroups.Header.Set(DefaultOperatorGroupsHeader, "operators")
+	spoofedReverse, err := bothProxyModes.Authenticate(context.Background(), reqSpoofNeutralGroups)
+	if err != nil {
+		t.Fatalf("expected user_proxy fallback for legacy bob, got err=%v", err)
+	}
+	if spoofedReverse.AuthKind != "user_proxy" || spoofedReverse.IsOperator || len(spoofedReverse.ACL.Groups) != 0 {
+		t.Fatalf("reverse header-confusion escalation! expected user_proxy with no groups, got %+v", spoofedReverse)
+	}
 }
 
 func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
