@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // ProjectStep names the project layer's step in a chain and in reports.
@@ -38,11 +39,22 @@ type Step struct {
 // order, then the project layer. Each step's hash covers every step before
 // it, so equal hashes mean equal inputs all the way down to the base.
 func Resolve(lib *Library, def *Definition) ([]Step, error) {
+	return ResolveForPlatform(lib, def, "")
+}
+
+// ResolveForPlatform orders def into a platform-scoped chain. When platform is
+// non-empty (e.g. "linux/amd64" or "linux/arm64"), it is mixed into every
+// step's hash and image tag so cross-architecture builds never poison or reuse
+// another architecture's cached tag.
+func ResolveForPlatform(lib *Library, def *Definition, platform string) ([]Step, error) {
 	names := append([]string{BaseLayer}, def.Layers...)
 	sort.Strings(names[1:])
 
 	var steps []Step
 	prev := "smol-builder chain v1"
+	if p := strings.ToLower(strings.TrimSpace(platform)); p != "" {
+		prev += "\x00platform=" + p
+	}
 	add := func(name, context, dockerfile string) error {
 		rel, err := filepath.Rel(context, dockerfile)
 		if err != nil {

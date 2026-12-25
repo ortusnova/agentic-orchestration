@@ -97,7 +97,7 @@ func (f *fakeTools) do(ctx context.Context, argv []string) ([]byte, error) {
 		if !f.images[last] {
 			return nil, exitErr(argv, 1)
 		}
-		return []byte(`[{"Config":{"Env":["PATH=/usr/local/go/bin:/usr/bin","SORTIE_STACK_LAYERS=base+go"],"WorkingDir":"/workspace"}}]`), nil
+		return []byte(`[{"Config":{"Env":["PATH=/usr/local/go/bin:/usr/bin","AO_STACK_LAYERS=base+go"],"WorkingDir":"/workspace"}}]`), nil
 	case argv[0] == f.engine && argv[1] == "build":
 		if _, err := os.Stat(last); err != nil {
 			f.t.Errorf("build context %s: %v", last, err)
@@ -106,6 +106,19 @@ func (f *fakeTools) do(ctx context.Context, argv []string) ([]byte, error) {
 			f.t.Errorf("build Dockerfile: %v", err)
 		}
 		f.images[flagValue(argv, "-t")] = true
+	case argv[0] == f.engine && verb == f.engine+" buildx build":
+		if _, err := os.Stat(last); err != nil {
+			f.t.Errorf("buildx context %s: %v", last, err)
+		}
+		if _, err := os.Stat(flagValue(argv, "-f")); err != nil {
+			f.t.Errorf("buildx Dockerfile: %v", err)
+		}
+		outSpec := flagValue(argv, "--output")
+		if _, dest, ok := strings.Cut(outSpec, "dest="); ok && dest != "" {
+			if err := os.WriteFile(dest, []byte("oci-archive"), 0o600); err != nil {
+				return nil, err
+			}
+		}
 	case argv[0] == f.engine && argv[1] == "save":
 		if err := os.WriteFile(flagValue(argv, "-o"), []byte("archive"), 0o600); err != nil {
 			return nil, err
@@ -318,7 +331,7 @@ func TestBuildCommandSequence(t *testing.T) {
 		"smolvm machine ls --json",
 		"smolvm machine create --name " + machine + " --image " + archive + " --label smol-builder=1" +
 			" --label smol-builder.pid=4242 --label smol-builder.start=777 --label smol-builder.boot=boot-now" +
-			" -e PATH=/usr/local/go/bin:/usr/bin -e SORTIE_STACK_LAYERS=base+go -w /workspace",
+			" -e PATH=/usr/local/go/bin:/usr/bin -e AO_STACK_LAYERS=base+go -w /workspace",
 		"smolvm machine start --name " + machine,
 		"smolvm machine stop --name " + machine,
 		"smolvm pack create --from-vm " + machine + " -o " + stem,
@@ -883,7 +896,7 @@ func TestBuildOCIArchiveWithoutSmolvmOnPath(t *testing.T) {
 	wantMeta := factory.OCIArchiveMeta{
 		Target:     factory.OCIArchiveName,
 		ImageTag:   lastStep.Tag,
-		Env:        []string{"PATH=/usr/local/go/bin:/usr/bin", "SORTIE_STACK_LAYERS=base+go"},
+		Env:        []string{"PATH=/usr/local/go/bin:/usr/bin", "AO_STACK_LAYERS=base+go"},
 		WorkingDir: "/workspace",
 		SHA256:     wantSum,
 		Bytes:      int64(len(data)),

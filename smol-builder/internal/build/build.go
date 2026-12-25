@@ -222,7 +222,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}()
 
-	steps, err := b.resolve(work, opts)
+	steps, err := b.resolve(work, opts, platform)
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +237,10 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 
 	report := &Report{Platform: platform, Reused: []string{}, Timings: Timings{Layers: map[string]float64{}}}
 	prev := ""
+	lastBase := ""
 	for _, step := range steps {
 		report.Layers = append(report.Layers, step.Name)
+		lastBase = prev
 		secs, reused, err := b.buildStep(ctx, eng, step, prev, platform)
 		if err != nil {
 			return nil, fmt.Errorf("layer %s: %w", step.Name, err)
@@ -255,7 +257,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	t := time.Now()
 	archive := filepath.Join(work, "image.tar")
 	b.logf("saving %s", last.Tag)
-	if err := eng.save(ctx, last.Tag, archive, tgt.Name()); err != nil {
+	if err := eng.save(ctx, last, lastBase, archive, tgt.Name(), platform); err != nil {
 		return nil, fmt.Errorf("saving %s: %w", last.Tag, err)
 	}
 	cfg, err := eng.config(ctx, last.Tag)
@@ -300,7 +302,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 
 // resolve opens the layer library, extracting the shipped one into work when
 // opts names none, and resolves the repository's stack into a chain.
-func (b *Builder) resolve(work string, opts Options) ([]stack.Step, error) {
+func (b *Builder) resolve(work string, opts Options, platform string) ([]stack.Step, error) {
 	dir := opts.LayersDir
 	if dir == "" {
 		dir = filepath.Join(work, "layers")
@@ -319,7 +321,7 @@ func (b *Builder) resolve(work string, opts Options) ([]stack.Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	return stack.Resolve(lib, def)
+	return stack.ResolveForPlatform(lib, def, platform)
 }
 
 func (b *Builder) buildStep(ctx context.Context, eng engine, step stack.Step, base, platform string) (float64, bool, error) {

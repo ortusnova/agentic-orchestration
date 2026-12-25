@@ -141,49 +141,110 @@ func resolveInRepo(repo, rel string) (string, error) {
 }
 
 // validateBuildContextNoEscape verifies that the build-context directory and
-// every symlink inside it resolve strictly within repoRoot, preventing build
-// context symlink escapes outside the repository.
+// every symlink inside it (including multi-hop dangling symlinks and files
+// reachable through in-repo symlinked directories) resolve strictly within
+// repoRoot, preventing build-context symlink escapes outside the repository.
 func validateBuildContextNoEscape(repoRoot, contextDir string) error {
+	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		realRoot = filepath.Clean(repoRoot)
+	}
 	realCtx, err := filepath.EvalSymlinks(contextDir)
 	if err != nil {
 		return fmt.Errorf("build context: %w", err)
 	}
-	relCtx, err := filepath.Rel(repoRoot, realCtx)
-	if err != nil || (relCtx != "." && !filepath.IsLocal(relCtx)) {
+	if !pathWithinRoot(realRoot, realCtx) {
 		return fmt.Errorf("build context: %w", errOutsideRepo)
 	}
-	return filepath.WalkDir(realCtx, func(p string, d fs.DirEntry, walkErr error) error {
+	visitedDirs := map[string]struct{}{}
+	return walkContextNoEscape(realRoot, realCtx, visitedDirs)
+}
+
+func pathWithinRoot(repoRoot, target string) bool {
+	rel, err := filepath.Rel(repoRoot, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || filepath.IsLocal(rel)
+}
+
+func walkContextNoEscape(repoRoot, dir string, visitedDirs map[string]struct{}) error {
+	cleanDir := filepath.Clean(dir)
+	if _, seen := visitedDirs[cleanDir]; seen {
+		return nil
+	}
+	visitedDirs[cleanDir] = struct{}{}
+
+	return filepath.WalkDir(cleanDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.Type()&os.ModeSymlink == 0 {
 			return nil
 		}
-		// Reject symlinks whose targets resolve outside repoRoot (including
-		// dangling symlinks whose lexical destination leaves repoRoot).
-		resolved, evalErr := filepath.EvalSymlinks(p)
-		if evalErr != nil {
-			linkTarget, readErr := os.Readlink(p)
-			if readErr != nil {
-				return fmt.Errorf("build context symlink %q: %w", p, evalErr)
-			}
-			dest := linkTarget
-			if !filepath.IsAbs(dest) {
-				dest = filepath.Join(filepath.Dir(p), dest)
-			}
-			dest = filepath.Clean(dest)
-			relDest, relErr := filepath.Rel(repoRoot, dest)
-			if relErr != nil || (relDest != "." && !filepath.IsLocal(relDest)) {
-				return fmt.Errorf("build context symlink %q: %w", p, errOutsideRepo)
-			}
-			return nil
+		resolved, isDir, err := resolveSymlinkHops(repoRoot, p)
+		if err != nil {
+			return err
 		}
-		relTarget, relErr := filepath.Rel(repoRoot, resolved)
-		if relErr != nil || (relTarget != "." && !filepath.IsLocal(relTarget)) {
-			return fmt.Errorf("build context symlink %q: %w", p, errOutsideRepo)
+		if isDir {
+			return walkContextNoEscape(repoRoot, resolved, visitedDirs)
 		}
 		return nil
 	})
+}
+
+const maxSymlinkHops = 40
+
+// resolveSymlinkHops iteratively follows symlink hops from startPath, checking
+// every intermediate and final target against repoRoot even for multi-hop
+// dangling symlinks, and rejecting symlink cycles fail-closed.
+func resolveSymlinkHops(repoRoot, startPath string) (finalPath string, isDir bool, err error) {
+	cur := filepath.Clean(startPath)
+	seen := map[string]struct{}{cur: {}}
+	for range maxSymlinkHops {
+		target, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return "", false, fmt.Errorf("build context symlink %q: %w", startPath, rerr)
+		}
+		next := target
+		if !filepath.IsAbs(next) {
+			next = filepath.Join(filepath.Dir(cur), next)
+		}
+		next = filepath.Clean(next)
+		// Also check canonicalized parent directory in case an intermediate path
+		// segment itself is a symlink escaping repoRoot.
+		if evalParent, perr := filepath.EvalSymlinks(filepath.Dir(next)); perr == nil {
+			next = filepath.Join(evalParent, filepath.Base(next))
+		}
+		if !pathWithinRoot(repoRoot, next) {
+			return "", false, fmt.Errorf("build context symlink %q: %w", startPath, errOutsideRepo)
+		}
+		info, lerr := os.Lstat(next)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				// Dangling endpoint stays strictly within repoRoot.
+				return next, false, nil
+			}
+			return "", false, fmt.Errorf("build context symlink %q: %w", startPath, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if _, dup := seen[next]; dup {
+				return "", false, fmt.Errorf("build context symlink %q: symlink cycle detected", startPath)
+			}
+			seen[next] = struct{}{}
+			cur = next
+			continue
+		}
+		realFinal, evalErr := filepath.EvalSymlinks(next)
+		if evalErr != nil {
+			return "", false, fmt.Errorf("build context symlink %q: %w", startPath, evalErr)
+		}
+		if !pathWithinRoot(repoRoot, realFinal) {
+			return "", false, fmt.Errorf("build context symlink %q: %w", startPath, errOutsideRepo)
+		}
+		return realFinal, info.IsDir(), nil
+	}
+	return "", false, fmt.Errorf("build context symlink %q: too many symlink hops", startPath)
 }
 
 // checkProjectHeader requires the Dockerfile's first two instructions to be

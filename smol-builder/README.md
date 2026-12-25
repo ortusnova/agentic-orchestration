@@ -65,9 +65,9 @@ Every pin is the latest stable release of its project: for Node, the newest LTS 
 
 The `base` layer's Debian packages come from the mirrors at build time. apt checks their signatures, but their versions are not pinned.
 
-No layer holds a credential, a token, or an API key. The opencode config in `base` sets policy only. Credentials are bound to a machine when it is created, never baked into a pack.
+No layer holds a credential, a token, or an API key, and the `base` layer stays harness-agnostic (running as non-root UID/GID 1000 for `k8s-sandbox` PodSecurity `restricted` parity). Credentials are bound to a machine when it is created, never baked into a pack.
 
-Each layer appends its name to `SORTIE_STACK_LAYERS` (legacy env var name preserved for pack compatibility). In a machine built from `layers = ["go", "node"]` it is `base+go+node`.
+Each layer appends its name to `AO_STACK_LAYERS`. In a machine built from `layers = ["go", "node"]` it is `base+go+node`.
 
 ### Writing a library layer
 
@@ -78,7 +78,7 @@ ARG BASE
 FROM ${BASE}
 # Download with a pinned version, check the SHA-256, install into its own prefix.
 ENV PATH=/opt/<tool>/bin:${PATH}
-ENV SORTIE_STACK_LAYERS=${SORTIE_STACK_LAYERS}+<name>
+ENV AO_STACK_LAYERS=${AO_STACK_LAYERS}+<name>
 ```
 
 ## A project layer
@@ -125,11 +125,11 @@ Create a machine from the pack and check the stack:
 ```sh
 smolvm machine create --name sb-demo --from out/go-libpq.smolmachine --label smol-builder-example=1
 smolvm machine start --name sb-demo
-smolvm machine exec --name sb-demo -- sh -c 'go version && dpkg -s libpq-dev | grep Status && echo "$SORTIE_STACK_LAYERS" && pwd'
+smolvm machine exec --name sb-demo -- sh -c 'go version && dpkg -s libpq-dev | grep Status && echo "$AO_STACK_LAYERS" && pwd'
 smolvm machine delete --name sb-demo -f
 ```
 
-The exec prints the Go version, `Status: install ok installed`, `base+go`, and `/workspace`. The project layer does not change `SORTIE_STACK_LAYERS` unless its Dockerfile does.
+The exec prints the Go version, `Status: install ok installed`, `base+go`, and `/workspace`. The project layer does not change `AO_STACK_LAYERS` unless its Dockerfile does.
 
 ### What a build does
 

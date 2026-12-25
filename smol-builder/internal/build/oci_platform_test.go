@@ -79,3 +79,78 @@ func TestOCIArchiveUsesTrueOCIFormatAndSupportsMultiArchPlatform(t *testing.T) {
 		t.Fatalf("expected fail-closed unsupported platform error, got %v", err)
 	}
 }
+
+func TestMultiArchPlatformIsolationPreventsCacheTagPoisoning(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, "podman", `layers = ["go"]`, nil)
+	f.builder.LookPath = lookPath("podman")
+
+	amdOut := filepath.Join(f.outDir, "sandbox-amd64.tar")
+	repAMD, err := f.builder.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    amdOut,
+		LayersDir: f.libDir,
+		Target:    factory.OCIArchiveName,
+		Platform:  "linux/amd64",
+	})
+	if err != nil {
+		t.Fatalf("Build(linux/amd64): %v", err)
+	}
+
+	// Building linux/arm64 right after linux/amd64 on the SAME engine cache
+	// MUST produce a distinct image tag and MUST NOT reuse the amd64 tags!
+	armOut := filepath.Join(f.outDir, "sandbox-arm64.tar")
+	repARM, err := f.builder.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    armOut,
+		LayersDir: f.libDir,
+		Target:    factory.OCIArchiveName,
+		Platform:  "linux/arm64",
+	})
+	if err != nil {
+		t.Fatalf("Build(linux/arm64): %v", err)
+	}
+	if repAMD.Image == repARM.Image {
+		t.Fatalf("multi-arch tag cache poisoning: amd64 and arm64 shared image tag %q", repAMD.Image)
+	}
+	if len(repARM.Reused) != 0 {
+		t.Fatalf("arm64 build unexpectedly reused amd64 cached layers: %v", repARM.Reused)
+	}
+}
+
+func TestDockerOCIArchiveUsesBuildxOCIExporterNotSaveFormat(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, "docker", `layers = ["go"]`, nil)
+	f.output = filepath.Join(f.outDir, "sandbox-docker-oci.tar")
+	f.builder.LookPath = lookPath("docker")
+
+	rep, err := f.builder.Build(context.Background(), Options{
+		Repo:      f.repo,
+		Output:    f.output,
+		LayersDir: f.libDir,
+		Target:    factory.OCIArchiveName,
+		Platform:  "linux/amd64",
+	})
+	if err != nil {
+		t.Fatalf("Build(docker, oci-archive): %v\nlog:\n%s", err, f.log)
+	}
+	if rep.Target != factory.OCIArchiveName || rep.ArtifactPath != f.output {
+		t.Fatalf("unexpected docker oci-archive report: %+v", rep)
+	}
+
+	buildxCall := f.findCall(t, "docker buildx build")
+	outFlag := flagValue(buildxCall.argv, "--output")
+	if !strings.HasPrefix(outFlag, "type=oci,dest=") {
+		t.Fatalf("expected docker buildx build --output type=oci,dest=..., got argv=%v", buildxCall.argv)
+	}
+	if flagValue(buildxCall.argv, "--platform") != "linux/amd64" {
+		t.Fatalf("expected --platform linux/amd64 on buildx call, got argv=%v", buildxCall.argv)
+	}
+	for _, c := range f.tools.calls {
+		if len(c.argv) >= 2 && c.argv[0] == "docker" && c.argv[1] == "save" {
+			t.Fatalf("docker + oci-archive must NOT invoke unsupported docker save --format; got %v", c.argv)
+		}
+	}
+}
