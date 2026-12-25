@@ -15,9 +15,13 @@ import (
 )
 
 const (
-	DefaultIdentityHeader       = "X-Sortie-Worker-Identity"
-	DefaultOperatorUserHeader   = "X-authentik-username"
-	DefaultOperatorGroupsHeader = "X-authentik-groups"
+	DefaultIdentityHeader       = "X-AO-Worker-Identity"
+	LegacyIdentityHeader        = "X-Sortie-Worker-Identity"
+	DefaultOperatorUserHeader   = "X-Forwarded-User"
+	LegacyOperatorUserHeader    = "X-authentik-username"
+	DefaultOperatorGroupsHeader = "X-Forwarded-Groups"
+	LegacyOperatorGroupsHeader  = "X-authentik-groups"
+	DefaultTenantHeader         = "X-Tenant-ID"
 	// #nosec G101 -- HTTP header name, not a credential value
 	DefaultProxySecretHeader = "X-Org-Context-Proxy-Secret"
 	WorkstreamsHeader        = "X-Org-Context-Workstreams"
@@ -33,18 +37,23 @@ type AuthError struct {
 
 func (e *AuthError) Error() string { return e.Message }
 
-// AuthenticatedCaller carries the verified identity and ACL of an MCP caller.
+// AuthenticatedCaller carries the verified identity, tenant, and ACL of an MCP caller.
 type AuthenticatedCaller struct {
-	Subject    string
-	AuthKind   string // "worker_token" | "operator_token" | "operator_proxy" | "user_proxy"
-	IsOperator bool
-	ACL        CallerACL
+	TenantID     string
+	Subject      string
+	AuthKind     string // "worker_token" | "operator_token" | "operator_proxy" | "user_proxy"
+	IsOperator   bool
+	WorkstreamID string
+	JobID        string
+	ACL          CallerACL
 }
 
-// AuthConfig configures OrgContextAuthenticator.
+// AuthConfig configures the org-context Authenticator.
 type AuthConfig struct {
-	SortieURL            string
-	SortieControlToken   string
+	ControlPlaneURL      string
+	ControlPlaneToken    string
+	SortieURL            string // Deprecated alias for ControlPlaneURL
+	SortieControlToken   string // Deprecated alias for ControlPlaneToken
 	IdentityHeader       string
 	AllowedFlows         []string
 	OperatorTokens       []string
@@ -54,13 +63,30 @@ type AuthConfig struct {
 	OperatorGroupsHeader string
 	OperatorProxyGroups  []string
 	OperatorProxySecret  string
+	TenantHeader         string
+	MultiTenant          bool
+	DefaultTenantID      string
 	HTTPClient           *http.Client
 }
 
-// Authenticator enforces fail-closed authentication for all MCP requests.
+// Validate enforces fail-closed security invariants on AuthConfig at startup.
+func (cfg AuthConfig) Validate() error {
+	if (cfg.TrustOperatorProxy || cfg.TrustUserProxy) && strings.TrimSpace(cfg.OperatorProxySecret) == "" {
+		return &ACLError{Message: "proxy authentication enabled without operator-proxy-secret: refusing to trust unverified forward-auth headers"}
+	}
+	if strings.TrimSpace(cfg.DefaultTenantID) != "" {
+		if _, err := ValidateTenantID(cfg.DefaultTenantID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Authenticator enforces fail-closed authentication and tenant binding for all
+// MCP requests.
 type Authenticator struct {
-	sortieURL            string
-	sortieControlToken   string
+	controlPlaneURL      string
+	controlPlaneToken    string
 	identityHeader       string
 	allowedFlows         []string
 	operatorTokenDigests [][32]byte
@@ -71,19 +97,29 @@ type Authenticator struct {
 	operatorProxyGroups  []string
 	proxySecretDigest    [32]byte
 	hasProxySecret       bool
+	tenantHeader         string
+	multiTenant          bool
+	defaultTenantID      string
 	httpClient           *http.Client
 	secrets              []string
 }
 
-// NewAuthenticator validates cfg and constructs an Authenticator.
+// NewAuthenticator constructs an Authenticator from cfg. Callers should also
+// invoke cfg.Validate() at startup; runtime Authenticate() additionally fails
+// closed on misconfigured proxy or multi-tenant settings.
 func NewAuthenticator(cfg AuthConfig) *Authenticator {
+	cpURL := defaultStr(cfg.ControlPlaneURL, cfg.SortieURL)
+	cpTok := defaultStr(cfg.ControlPlaneToken, cfg.SortieControlToken)
 	idHdr := defaultStr(cfg.IdentityHeader, DefaultIdentityHeader)
 	userHdr := defaultStr(cfg.OperatorUserHeader, DefaultOperatorUserHeader)
 	grpHdr := defaultStr(cfg.OperatorGroupsHeader, DefaultOperatorGroupsHeader)
+	tenantHdr := defaultStr(cfg.TenantHeader, DefaultTenantHeader)
+
 	flows := cfg.AllowedFlows
 	if len(flows) == 0 {
 		flows = []string{"mcp", "egress"}
 	}
+
 	var opDigests [][32]byte
 	var secrets []string
 	for _, tok := range cfg.OperatorTokens {
@@ -94,10 +130,11 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		opDigests = append(opDigests, sha256.Sum256([]byte(t)))
 		secrets = append(secrets, t)
 	}
-	ctrlTok := strings.TrimSpace(cfg.SortieControlToken)
+	ctrlTok := strings.TrimSpace(cpTok)
 	if ctrlTok != "" {
 		secrets = append(secrets, ctrlTok)
 	}
+
 	var proxyDigest [32]byte
 	hasProxySecret := false
 	if ps := strings.TrimSpace(cfg.OperatorProxySecret); ps != "" {
@@ -105,13 +142,31 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		hasProxySecret = true
 		secrets = append(secrets, ps)
 	}
+
+	var opGroups []string
+	for _, g := range cfg.OperatorProxyGroups {
+		if trimmed := strings.TrimSpace(g); trimmed != "" && !slices.Contains(opGroups, trimmed) {
+			opGroups = append(opGroups, trimmed)
+		}
+	}
+
+	defTenant := strings.TrimSpace(cfg.DefaultTenantID)
+	if defTenant == "" {
+		defTenant = DefaultTenantID
+	} else if valid, err := ValidateTenantID(defTenant); err == nil {
+		defTenant = valid
+	} else {
+		// Fail closed if misconfigured directly without Validate().
+		defTenant = ""
+	}
+
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}
 	return &Authenticator{
-		sortieURL:            strings.TrimRight(strings.TrimSpace(cfg.SortieURL), "/"),
-		sortieControlToken:   ctrlTok,
+		controlPlaneURL:      strings.TrimRight(strings.TrimSpace(cpURL), "/"),
+		controlPlaneToken:    ctrlTok,
 		identityHeader:       idHdr,
 		allowedFlows:         flows,
 		operatorTokenDigests: opDigests,
@@ -119,9 +174,12 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		trustUserProxy:       cfg.TrustUserProxy,
 		operatorUserHeader:   userHdr,
 		operatorGroupsHeader: grpHdr,
-		operatorProxyGroups:  cfg.OperatorProxyGroups,
+		operatorProxyGroups:  opGroups,
 		proxySecretDigest:    proxyDigest,
 		hasProxySecret:       hasProxySecret,
+		tenantHeader:         tenantHdr,
+		multiTenant:          cfg.MultiTenant,
+		defaultTenantID:      defTenant,
 		httpClient:           hc,
 		secrets:              secrets,
 	}
@@ -135,20 +193,48 @@ func (a *Authenticator) Secrets() []string {
 	return a.secrets
 }
 
+func (a *Authenticator) resolveTenantID(candidate string) (string, error) {
+	raw := strings.TrimSpace(candidate)
+	if raw != "" {
+		tid, err := ValidateTenantID(raw)
+		if err != nil {
+			return "", &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
+		}
+		return tid, nil
+	}
+	if a.multiTenant {
+		return "", &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "missing tenant_id in multi-tenant mode"}
+	}
+	if a.defaultTenantID == "" {
+		return "", &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "invalid default_tenant_id configuration"}
+	}
+	return a.defaultTenantID, nil
+}
+
+func (a *Authenticator) readHeaderWithFallback(r *http.Request, primary, defaultName, legacyName string) string {
+	if v := strings.TrimSpace(r.Header.Get(primary)); v != "" {
+		return v
+	}
+	if strings.EqualFold(primary, defaultName) {
+		return strings.TrimSpace(r.Header.Get(legacyName))
+	}
+	return ""
+}
+
 // Authenticate validates the incoming request fail-closed across worker token,
-// operator bearer token, and forward-auth proxy modes.
+// operator bearer token, and verified forward-auth proxy modes.
 func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (AuthenticatedCaller, error) {
 	if a == nil {
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "authentication required"}
 	}
 
-	// Path 1: Worker token introspection when identity header is present.
-	if workerID := strings.TrimSpace(r.Header.Get(a.identityHeader)); workerID != "" {
+	// Path 1: Worker token introspection when worker identity header is present.
+	if workerID := a.readHeaderWithFallback(r, a.identityHeader, DefaultIdentityHeader, LegacyIdentityHeader); workerID != "" {
 		tok, err := parseSingleBearer(r)
 		if err != nil {
 			return AuthenticatedCaller{}, err
 		}
-		return a.authenticateWorkerToken(ctx, workerID, tok)
+		return a.authenticateWorkerToken(ctx, workerID, tok, strings.TrimSpace(r.Header.Get(a.tenantHeader)))
 	}
 
 	// Path 2: Operator Bearer token (when Authorization header is present).
@@ -160,6 +246,10 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		if !a.matchOperatorToken(tok) {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "invalid operator bearer token"}
 		}
+		tenantID, err := a.resolveTenantID(r.Header.Get(a.tenantHeader))
+		if err != nil {
+			return AuthenticatedCaller{}, err
+		}
 		wsIDs, err := parseWorkstreamsHeader(r.Header.Get(WorkstreamsHeader))
 		if err != nil {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusBadRequest, RPCCode: -32602, Message: err.Error()}
@@ -168,28 +258,46 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		if err != nil {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusBadRequest, RPCCode: -32602, Message: err.Error()}
 		}
+		acl, err = acl.WithTenant(tenantID)
+		if err != nil {
+			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
+		}
+		var wsID string
+		if len(wsIDs) == 1 {
+			wsID = wsIDs[0]
+		}
 		return AuthenticatedCaller{
-			Subject:    "operator",
-			AuthKind:   "operator_token",
-			IsOperator: true,
-			ACL:        acl,
+			TenantID:     tenantID,
+			Subject:      "operator",
+			AuthKind:     "operator_token",
+			IsOperator:   true,
+			WorkstreamID: wsID,
+			ACL:          acl,
 		}, nil
 	}
 
-	// Path 3: Trusted forward-auth proxy headers (operator or user).
+	// Path 3: Verified forward-auth proxy headers (operator or user).
 	if a.trustOperatorProxy || a.trustUserProxy {
-		if a.hasProxySecret {
-			got := strings.TrimSpace(r.Header.Get(DefaultProxySecretHeader))
-			gotSum := sha256.Sum256([]byte(got))
-			if got == "" || subtle.ConstantTimeCompare(gotSum[:], a.proxySecretDigest[:]) != 1 {
-				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "missing or invalid proxy secret"}
-			}
+		// Fail closed: never trust raw proxy headers without a verified shared secret.
+		if !a.hasProxySecret {
+			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "proxy authentication disabled: missing operator_proxy_secret"}
 		}
-		user := strings.TrimSpace(r.Header.Get(a.operatorUserHeader))
+		got := strings.TrimSpace(r.Header.Get(DefaultProxySecretHeader))
+		gotSum := sha256.Sum256([]byte(got))
+		if got == "" || subtle.ConstantTimeCompare(gotSum[:], a.proxySecretDigest[:]) != 1 {
+			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "missing or invalid proxy secret"}
+		}
+
+		user := a.readHeaderWithFallback(r, a.operatorUserHeader, DefaultOperatorUserHeader, LegacyOperatorUserHeader)
 		if user == "" {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "authentication required"}
 		}
-		rawGroups := r.Header.Get(a.operatorGroupsHeader)
+		tenantID, err := a.resolveTenantID(r.Header.Get(a.tenantHeader))
+		if err != nil {
+			return AuthenticatedCaller{}, err
+		}
+
+		rawGroups := a.readHeaderWithFallback(r, a.operatorGroupsHeader, DefaultOperatorGroupsHeader, LegacyOperatorGroupsHeader)
 		groups := splitGroupHeader(rawGroups)
 		normPrincipal, err := NormalizePrincipal(user)
 		if err != nil {
@@ -199,7 +307,9 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		if err != nil {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: err.Error()}
 		}
-		isOpGroup := len(a.operatorProxyGroups) == 0 || hasGroupIntersection(normGroups, a.operatorProxyGroups)
+
+		// Fail closed: empty OperatorProxyGroups never promotes arbitrary users to operator_proxy.
+		isOpGroup := len(a.operatorProxyGroups) > 0 && hasGroupIntersection(normGroups, a.operatorProxyGroups)
 		if a.trustOperatorProxy && isOpGroup {
 			wsIDs, werr := parseWorkstreamsHeader(r.Header.Get(WorkstreamsHeader))
 			if werr != nil {
@@ -209,11 +319,21 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 			if aerr != nil {
 				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusBadRequest, RPCCode: -32602, Message: aerr.Error()}
 			}
+			acl, aerr = acl.WithTenant(tenantID)
+			if aerr != nil {
+				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: aerr.Error()}
+			}
+			var wsID string
+			if len(wsIDs) == 1 {
+				wsID = wsIDs[0]
+			}
 			return AuthenticatedCaller{
-				Subject:    user,
-				AuthKind:   "operator_proxy",
-				IsOperator: true,
-				ACL:        acl,
+				TenantID:     tenantID,
+				Subject:      user,
+				AuthKind:     "operator_proxy",
+				IsOperator:   true,
+				WorkstreamID: wsID,
+				ACL:          acl,
 			}, nil
 		}
 		if a.trustUserProxy {
@@ -221,7 +341,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 			if aerr != nil {
 				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: aerr.Error()}
 			}
+			acl, aerr = acl.WithTenant(tenantID)
+			if aerr != nil {
+				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: aerr.Error()}
+			}
 			return AuthenticatedCaller{
+				TenantID:   tenantID,
 				Subject:    user,
 				AuthKind:   "user_proxy",
 				IsOperator: false,
@@ -234,18 +359,19 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 	return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "authentication required"}
 }
 
-func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, tok string) (AuthenticatedCaller, error) {
-	if a.sortieURL == "" || a.sortieControlToken == "" {
+func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, tok, claimedTenant string) (AuthenticatedCaller, error) {
+	if a.controlPlaneURL == "" || a.controlPlaneToken == "" {
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusServiceUnavailable, RPCCode: -32001, Message: "token introspection backend not configured", RetryAfter: "1"}
 	}
 	payload, _ := json.Marshal(map[string]string{"token": tok})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.sortieURL+"/api/v1/tokens/introspect", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.controlPlaneURL+"/api/v1/tokens/introspect", bytes.NewReader(payload))
 	if err != nil {
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusServiceUnavailable, RPCCode: -32001, Message: "token introspection unavailable", RetryAfter: "1"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+a.sortieControlToken)
+	req.Header.Set("Authorization", "Bearer "+a.controlPlaneToken)
+	InjectTraceContext(ctx, req.Header)
 
 	resp, err := a.httpClient.Do(req) // #nosec G704 -- operator-configured control-plane URL
 	if err != nil {
@@ -265,6 +391,7 @@ func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, t
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusServiceUnavailable, RPCCode: -32001, Message: "read token introspection response failed", RetryAfter: "1"}
 	}
 	var grant struct {
+		TenantID     string   `json:"tenant_id"`
 		Flow         string   `json:"flow"`
 		WorkstreamID string   `json:"workstream_id"`
 		Job          string   `json:"job"`
@@ -283,6 +410,15 @@ func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, t
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: "token grant does not allow org-context MCP"}
 	}
 
+	tenantID, err := a.resolveTenantID(grant.TenantID)
+	if err != nil {
+		return AuthenticatedCaller{}, err
+	}
+	// Never allow a caller-supplied tenant header to disagree with the verified token grant.
+	if claimedTenant != "" && claimedTenant != tenantID {
+		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: "tenant header does not match verified token grant"}
+	}
+
 	normPrincipal, err := NormalizePrincipal(grant.Principal)
 	if err != nil {
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
@@ -293,8 +429,9 @@ func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, t
 	}
 
 	wsID := strings.TrimSpace(grant.WorkstreamID)
+	jobID := strings.TrimSpace(grant.Job)
 	if wsID == "" {
-		wsID = strings.TrimSpace(grant.Job)
+		wsID = jobID
 	}
 	var acl CallerACL
 	if wsID != "" {
@@ -305,11 +442,18 @@ func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, t
 	if err != nil {
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
 	}
+	acl, err = acl.WithTenant(tenantID)
+	if err != nil {
+		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
+	}
 	return AuthenticatedCaller{
-		Subject:    workerID,
-		AuthKind:   "worker_token",
-		IsOperator: false,
-		ACL:        acl,
+		TenantID:     tenantID,
+		Subject:      workerID,
+		AuthKind:     "worker_token",
+		IsOperator:   false,
+		WorkstreamID: wsID,
+		JobID:        jobID,
+		ACL:          acl,
 	}, nil
 }
 

@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,8 +26,6 @@ const (
 
 var (
 	reEmbedAlias = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-
-	allowedEmbedAliases = []string{"local", "embed"}
 
 	forbiddenUpstreamProviderEnvVars = []string{
 		"OPENAI_API_KEY",
@@ -140,6 +138,7 @@ type EmbeddingConfig struct {
 	Timeout    time.Duration
 	Token      string
 	HTTPClient *http.Client
+	Tracer     *Tracer
 }
 
 // EgressEmbeddingClient calls ao-control's OpenAI-compatible embeddings route.
@@ -150,6 +149,7 @@ type EgressEmbeddingClient struct {
 	batchSize  int
 	token      string
 	httpClient *http.Client
+	tracer     *Tracer
 }
 
 // NewEgressEmbeddingClient validates cfg and creates an EgressEmbeddingClient.
@@ -162,8 +162,8 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 	if model == "" {
 		model = DefaultEmbedModel
 	}
-	if !reEmbedAlias.MatchString(model) || !slices.Contains(allowedEmbedAliases, model) {
-		return nil, &EmbeddingConfigError{Message: fmt.Sprintf("unsupported embedding model alias %q (allowed: %s)", model, strings.Join(allowedEmbedAliases, ", "))}
+	if !reEmbedAlias.MatchString(model) {
+		return nil, &EmbeddingConfigError{Message: fmt.Sprintf("invalid embedding model alias %q (must match %s)", model, reEmbedAlias.String())}
 	}
 	if cfg.Dimensions < 0 || cfg.Dimensions > MaxEmbedDim {
 		return nil, &EmbeddingConfigError{Message: fmt.Sprintf("invalid embedding dimensions %d", cfg.Dimensions)}
@@ -193,6 +193,7 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 		batchSize:  batch,
 		token:      tok,
 		httpClient: hc,
+		tracer:     cfg.Tracer,
 	}, nil
 }
 
@@ -232,6 +233,12 @@ func (c *EgressEmbeddingClient) Embed(ctx context.Context, texts []string) ([][]
 }
 
 func (c *EgressEmbeddingClient) embedBatch(ctx context.Context, batch []string) ([][]float64, error) {
+	spanCtx, span := c.tracer.StartSpan(ctx, "embeddings.request", SpanKindClient, map[string]string{
+		"gen_ai.request.model":         c.model,
+		"org_context.embed.batch_size": strconv.Itoa(len(batch)),
+	})
+	defer span.End()
+
 	payload := map[string]any{
 		"model":           c.model,
 		"input":           batch,
@@ -242,30 +249,41 @@ func (c *EgressEmbeddingClient) embedBatch(ctx context.Context, batch []string) 
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, &EmbeddingError{Message: "marshal embeddings request", Err: err}
+		e := &EmbeddingError{Message: "marshal embeddings request", Err: err}
+		span.SetError(e)
+		return nil, e
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(bodyBytes)) // #nosec G704 -- validated operator egress URL
+	req, err := http.NewRequestWithContext(spanCtx, http.MethodPost, c.endpoint, bytes.NewReader(bodyBytes)) // #nosec G704 -- validated operator egress URL
 	if err != nil {
-		return nil, &EmbeddingError{Message: "build embeddings request", Err: err}
+		e := &EmbeddingError{Message: "build embeddings request", Err: err}
+		span.SetError(e)
+		return nil, e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	InjectTraceContext(spanCtx, req.Header)
 
 	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured egress endpoint
 	if err != nil {
-		return nil, &EmbeddingError{Message: "egress embeddings request failed", Err: err}
+		e := &EmbeddingError{Message: "egress embeddings request failed", Err: err}
+		span.SetError(e)
+		return nil, e
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedRespBytes))
 	if err != nil {
-		return nil, &EmbeddingError{Message: "read embeddings response", Err: err}
+		e := &EmbeddingError{Message: "read embeddings response", Err: err}
+		span.SetError(e)
+		return nil, e
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &EmbeddingError{Message: fmt.Sprintf("egress embeddings returned HTTP %d", resp.StatusCode)}
+		e := &EmbeddingError{Message: fmt.Sprintf("egress embeddings returned HTTP %d", resp.StatusCode)}
+		span.SetError(e)
+		return nil, e
 	}
 
 	var parsed struct {
@@ -275,19 +293,27 @@ func (c *EgressEmbeddingClient) embedBatch(ctx context.Context, batch []string) 
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, &EmbeddingError{Message: "decode embeddings response", Err: err}
+		e := &EmbeddingError{Message: "decode embeddings response", Err: err}
+		span.SetError(e)
+		return nil, e
 	}
 	if len(parsed.Data) != len(batch) {
-		return nil, &EmbeddingError{Message: fmt.Sprintf("egress embeddings returned %d vectors for %d inputs", len(parsed.Data), len(batch))}
+		e := &EmbeddingError{Message: fmt.Sprintf("egress embeddings returned %d vectors for %d inputs", len(parsed.Data), len(batch))}
+		span.SetError(e)
+		return nil, e
 	}
 	sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })
 	vecs := make([][]float64, len(batch))
 	for i, item := range parsed.Data {
 		if len(item.Embedding) == 0 {
-			return nil, &EmbeddingError{Message: fmt.Sprintf("empty embedding vector at index %d", i)}
+			e := &EmbeddingError{Message: fmt.Sprintf("empty embedding vector at index %d", i)}
+			span.SetError(e)
+			return nil, e
 		}
 		if c.dimensions > 0 && len(item.Embedding) != c.dimensions {
-			return nil, &EmbeddingError{Message: fmt.Sprintf("embedding dimension mismatch: got %d, want %d", len(item.Embedding), c.dimensions)}
+			e := &EmbeddingError{Message: fmt.Sprintf("embedding dimension mismatch: got %d, want %d", len(item.Embedding), c.dimensions)}
+			span.SetError(e)
+			return nil, e
 		}
 		vecs[i] = item.Embedding
 	}
