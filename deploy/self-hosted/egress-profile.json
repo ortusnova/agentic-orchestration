@@ -1,0 +1,30 @@
+{
+  "meta": {
+    "name": "ao-self-hosted-egress",
+    "description": "Fail-closed default nono Credential Proxy profile for self-hosted ao-control --role=all."
+  },
+  "network": {
+    "allow_domain": [
+      "api.anthropic.com",
+      "api.openai.com"
+    ],
+    "credentials": [
+      "anthropic",
+      "openai"
+    ],
+    "custom_credentials": {
+      "anthropic": {
+        "upstream": "https://api.anthropic.com",
+        "credential_key": "env://CP_EGRESS_ANTHROPIC",
+        "inject_header": "x-api-key",
+        "credential_format": "{}"
+      },
+      "openai": {
+        "upstream": "https://api.openai.com",
+        "credential_key": "env://CP_EGRESS_OPENAI",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}"
+      }
+    }
+  }
+}

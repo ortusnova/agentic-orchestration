@@ -1,0 +1,53 @@
+# Reference Pomerium Identity & Credential Provider configuration for a
+# self-hosted single-box `ao-control --role=all` deployment.
+#
+# Replace example.com domains, IdP client credentials, and CA paths with your
+# organization's values before deployment. Never commit real secrets.
+authenticate_service_url: https://authenticate.example.com
+idp_provider: oidc
+idp_provider_url: https://idp.example.com/application/o/ao/
+idp_client_id: ao-pomerium
+idp_client_secret: "${POMERIUM_IDP_CLIENT_SECRET}"
+
+# Enforce client certificate mTLS CA for remote worker enrollment routes.
+downstream_mtlsca_file: /etc/pomerium/worker-client-ca.pem
+
+routes:
+  # 1. Human operators / planners / approvers (Web UI + Control API + WS ACP)
+  - from: https://ao.example.com
+    to: http://127.0.0.1:8793
+    allow_websockets: true
+    pass_identity_headers: true
+    policy:
+      - allow:
+          or:
+            - claim/groups: ao-operators
+            - claim/groups: ao-planners
+            - claim/groups: ao-approvers
+
+  # 2. Remote workers (mTLS client certificates -> OTLP relay, intake, bundles, egress)
+  - from: https://workers.ao.example.com
+    to: http://127.0.0.1:8793
+    tls_downstream_client_ca_file: /etc/pomerium/worker-client-ca.pem
+    policy:
+      - allow:
+          and:
+            - valid_client_certificate: true
+    prefix: /api/v1/telemetry/otlp/
+
+  - from: https://workers.ao.example.com
+    to: http://127.0.0.1:8793
+    tls_downstream_client_ca_file: /etc/pomerium/worker-client-ca.pem
+    policy:
+      - allow:
+          and:
+            - valid_client_certificate: true
+    prefix: /v1/events/intake
+
+  - from: https://egress.ao.example.com
+    to: http://127.0.0.1:7691
+    tls_downstream_client_ca_file: /etc/pomerium/worker-client-ca.pem
+    policy:
+      - allow:
+          and:
+            - valid_client_certificate: true

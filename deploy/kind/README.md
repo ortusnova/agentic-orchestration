@@ -1,6 +1,6 @@
-# Local `kind` Split-Role Development Stack
+# Local `kind` Multi-Tenant Split-Role Development Stack
 
-Self-contained, offline-by-default local Kubernetes (`kind`) environment for developing, interactively testing, and running portable E2E suites against the full split-role `agentic-orchestration` platform with **zero** KVM, cloud accounts, GitHub tokens, or LLM API keys.
+Self-contained, offline-by-default local Kubernetes (`kind`) environment for developing, interactively testing, and running portable E2E suites against the full multi-tenant split-role `agentic-orchestration` platform with **zero** KVM, cloud accounts, GitHub tokens, or LLM API keys.
 
 ## Host Requirements
 
@@ -11,19 +11,24 @@ Self-contained, offline-by-default local Kubernetes (`kind`) environment for dev
 
 ```bash
 # Build all local images + control-plane/bin/ao, create the kind cluster,
-# generate a disposable dev CA, bootstrap Hatchet zero-touch, and start the stack:
+# generate a disposable dev CA, bootstrap Hatchet zero-touch, seed Tenant A &
+# Tenant B memberships, and start the stack:
 make dev-up
 
 # Inspect pods, clickable *.localhost URLs, Dex persona logins, and CLI hints:
 make dev-status
 ```
 
-### Interactive UI & CLI Login
+### Interactive UI & CLI Login (Multi-Tenant Personas)
 
 1. **Browser SSO (PKCE via Dex):** Open `http://ao.localhost:8793` and sign in with one of the seeded Dex personas (all share password `dev-password`):
-   - `approver@example.local` (`[ao-operators, ao-planners, ao-approvers]`)
-   - `planner@example.local` (`[ao-operators, ao-planners]`)
-   - `operator@example.local` (`[ao-operators]`)
+   - **Tenant A (`tenant-a`):**
+     - `approver@example.local` (`[ao-operators, ao-planners, ao-approvers]`)
+     - `planner@example.local` (`[ao-operators, ao-planners]`)
+     - `operator@example.local` (`[ao-operators]`)
+   - **Tenant B (`tenant-b`):**
+     - `approver-b@example.local` (`[ao-operators, ao-planners, ao-approvers]`)
+     - `operator-b@example.local` (`[ao-operators]`)
 2. **Terminal CLI (RFC 8628 Device Flow):**
    ```bash
    export PATH="$PWD/control-plane/bin:$PATH"
@@ -34,19 +39,20 @@ make dev-status
 > **Note on `*.localhost` resolution:** Modern Linux (`systemd-resolved`), macOS, and WSL2 resolve `*.localhost` to `127.0.0.1` per RFC 6761 automatically. **Do not** browse to `http://127.0.0.1:8793` for OIDC login because `--oidc-redirect-url` is bound to `http://ao.localhost:8793/api/auth/callback` (a host mismatch causes a `workbench_login` cookie mismatch). On environments without RFC 6761 wildcard resolution, add this line to `/etc/hosts`:
 >
 > ```text
-> 127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost
+> 127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost
 > ```
 
 ## Day-to-Day Commands
 
 | Command | Description |
 | --- | --- |
-| `make dev-up` | Create/converge the `ao-dev` `kind` cluster, build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet, and wait for Ready. |
+| `make dev-up` | Create/converge the `ao-dev` `kind` cluster, build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet + multi-tenant memberships, and wait for Ready. |
 | `make dev-reload COMPONENT=<name>` | Rebuild and reload a single component (`ao-control`, `ao-egress`, `ao-acp`, `worker-daemon`, `ao-sandbox`, `org-context`, `fake-llm`, `fake-git`, `nono`, `config`) while preserving Postgres and Hatchet state. |
 | `make dev-reset` | Reset `fake-llm` and `fake-git` fixture state and restart `ao-control` without recreating the cluster. |
-| `make dev-status` | Show pod status, `*.localhost` URLs, Dex persona credentials, and CLI quickstart commands. |
+| `make dev-status` | Show pod status, `*.localhost` URLs, Tenant A & Tenant B Dex personas, and CLI quickstart commands. |
 | `make dev-logs [COMPONENT=<name>]` | Tail logs for a specific component (or recent logs across `ao-dev`). |
 | `make dev-down` | Delete the `ao-dev` `kind` cluster cleanly. |
+| `make e2e` | Run the full portable E2E suite against the running `kind` cluster with `--enforce-ratchet`. |
 
 Optional environment knobs:
 
@@ -64,6 +70,7 @@ All `kind` `extraPortMappings` bind strictly to loopback `127.0.0.1`:
 - `http://hatchet.localhost:8088` -> Hatchet dashboard (with `/api/*` proxied to `hatchet-api`)
 - `http://fake-llm.localhost:8090` -> `fake-llm` admin inspection (`/__admin/requests`)
 - `http://fake-git.localhost:8091` -> `fake-git` smart-HTTP and GitHub-compatible REST API
+- `http://org-context.localhost:8092` -> `org-context` multi-tenant MCP service (`/mcp/org-context`)
 
 ## Optional Real-Provider Override (`.env.local`)
 
@@ -77,6 +84,14 @@ make dev-reload COMPONENT=config
 
 ## Topology & Security Boundaries
 
-- **`ao-dev` namespace:** `postgres` (`pgvector/pgvector:0.8.0-pg17`), `dex` (`v2.45.1`), `hatchet-engine` + `hatchet-api` + `hatchet-frontend` (`v0.124.6`), `fake-llm` (TLS `:8443` + HTTP `:8090`), `fake-git` (`:8091` + TLS `:8444`), unmodified `nono` (`v0.83.0` trusting the combined system + disposable dev CA bundle via `SSL_CERT_FILE` and `/etc/ssl/certs/ca-certificates.crt`), `ao-egress` (`--role=egress`), `ao-acp` (`--role=acp`), `ao-control` (`--role=control`, least-privilege `ao-cluster-ro` RBAC without Secrets), and `org-context`.
-- **`agent-sandbox-system` namespace:** official `kubernetes-sigs/agent-sandbox` controller (`v1.0.13`).
-- **`agent-sandboxes` namespace (`PodSecurity: restricted`):** `SandboxTemplate/ao-sandbox-dev` (`readOnlyRootFilesystem: true`, UID/GID `1000`, `drop: [ALL]`, `automountServiceAccountToken: false`, `RuntimeDefault` seccomp, writable `/workspace` + `/tmp`, local `runc`), `SandboxWarmPool/ao-sandbox-warm`, and unified `worker-daemon` (`k8s-sandbox` + stewards with `ops-triage`/`planner-steward`/`spec-steward` live and `ops-repair`/`release-steward` `dry_run: true`).
+- **`ao-dev` namespace (`PodSecurity: restricted`):**
+  - `postgres` (`pgvector/pgvector:0.8.0-pg17`, non-root UID `999`) initializes dedicated non-superuser `NOBYPASSRLS` runtime roles (`ao_app` for `ao_control` and `orgctx_app` for `org_context`) so PostgreSQL `FORCE ROW LEVEL SECURITY` is genuinely enforced on every query.
+  - `openbao` (`2.2.0`, digest-pinned, non-root) provides isolated per-user provider credential custody strictly to `ao-acp`.
+  - `dex` (`v2.45.1`), `hatchet-engine` + `hatchet-api` + `hatchet-frontend` (`v0.124.6`), `fake-llm` (TLS `:8443` + HTTP `:8090`), `fake-git` (`:8091` + TLS `:8444`).
+  - Unmodified upstream `nono` (`v0.84.0`, digest-pinned, trusting the combined system + disposable dev CA bundle).
+  - Multi-tenant split-role `ao-egress` (`--role=egress -multi-tenant=true`), `ao-acp` (`--role=acp -multi-tenant=true`, zero DB credentials; isolated OpenBao custody vault access), `ao-control` (`--role=control -multi-tenant=true`, least-privilege `ao-cluster-ro` RBAC without Secrets), and `org-context` (`--multi-tenant`).
+- **`agent-sandbox-system` namespace (`PodSecurity: restricted`):** official `kubernetes-sigs/agent-sandbox` controller (`v1.0.13`).
+- **`agent-sandboxes` namespace (`PodSecurity: restricted`):**
+  - `SandboxTemplate/ao-sandbox-dev` (`readOnlyRootFilesystem: true`, UID/GID `1000`, `drop: [ALL]`, `automountServiceAccountToken: false`, `RuntimeDefault` seccomp, `NO_PROXY` limited strictly to loopback + `ao-egress`/`ao-acp`).
+  - `NetworkPolicy/sandbox-strict-egress` restricts sandbox egress strictly to DNS (`:53`), `ao-egress` (`:7691`), and `ao-acp` (`:7692`), blocking direct connections to `nono`, `postgres`, `openbao`, `hatchet-engine`, `fake-llm`, and `ao-control`.
+  - `SandboxWarmPool/ao-sandbox-warm` and unified `worker-daemon` holding zero master `control-token` (only least-privilege `worker-operator-token` + tenant-scoped minted `steward-token`).

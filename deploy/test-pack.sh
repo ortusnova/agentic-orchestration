@@ -40,15 +40,17 @@ py_pin=$(sed -n 's/^ARG PYTHON_VERSION=//p' "$python_dockerfile")
 
 gl_pin=$(pin GOLANGCI_LINT_VERSION)
 gl_sha=$(pin GOLANGCI_LINT_SHA256)
+gl_sha_arm64=$(pin GOLANGCI_LINT_SHA256_ARM64)
 sc_pin=$(pin SHELLCHECK_VERSION)
 sc_sha=$(pin SHELLCHECK_SHA256)
+sc_sha_arm64=$(pin SHELLCHECK_SHA256_ARM64)
 ci_gl=$(sed -n 's/^  GOLANGCI_LINT_VERSION: v\{0,1\}//p' "$ci_yml" | head -n 1)
-[[ -n $gl_pin && $gl_pin == "$ci_gl" && $gl_sha =~ ^[0-9a-f]{64}$ ]] \
-  && ok "golangci-lint $gl_pin matches CI ($ci_gl) and is pinned by SHA-256" \
-  || fail "golangci-lint pin ($gl_pin, sha=$gl_sha) vs CI ($ci_gl)"
-[[ -n $sc_pin && $sc_sha =~ ^[0-9a-f]{64}$ ]] \
-  && ok "shellcheck $sc_pin is pinned by SHA-256" \
-  || fail "shellcheck pin ($sc_pin, sha=$sc_sha)"
+[[ -n $gl_pin && $gl_pin == "$ci_gl" && $gl_sha =~ ^[0-9a-f]{64}$ && $gl_sha_arm64 =~ ^[0-9a-f]{64}$ ]] \
+  && ok "golangci-lint $gl_pin matches CI ($ci_gl) and is pinned by amd64+arm64 SHA-256" \
+  || fail "golangci-lint pin ($gl_pin, sha=$gl_sha, arm64=$gl_sha_arm64) vs CI ($ci_gl)"
+[[ -n $sc_pin && $sc_sha =~ ^[0-9a-f]{64}$ && $sc_sha_arm64 =~ ^[0-9a-f]{64}$ ]] \
+  && ok "shellcheck $sc_pin is pinned by amd64+arm64 SHA-256" \
+  || fail "shellcheck pin ($sc_pin, sha=$sc_sha, arm64=$sc_sha_arm64)"
 [[ $(grep -c 'sha256sum -c' "$dockerfile") -ge 2 ]] \
   && grep -q -- '--no-same-owner' "$dockerfile" \
   && grep -q 'chmod 0755 /usr/local/bin/golangci-lint' "$dockerfile" \

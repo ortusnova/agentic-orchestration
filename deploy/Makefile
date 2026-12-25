@@ -1,28 +1,36 @@
 # Test and lint the deploy kit: environment schema validation (envfile/),
-# egress/nono profile checks (workflow/), smolvm pack scripts, and warm-vm
-# rehearsal helper. The root Makefile's test and lint run these too.
+# egress/nono profile checks (workflow/), kind fixture servers (fake-git,
+# fake-llm), smolvm pack scripts, and warm-vm rehearsal helper.
+# The root Makefile's test and lint run these too.
 
 SHELL := bash
 
-.PHONY: help test lint check-environments check-latest
+.PHONY: help test test-egress-live lint check-environments check-latest
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-20s %s\n", $$1, $$2}'
 
-KIT_TESTS := $(wildcard test-*.sh)
+KIT_TESTS := $(filter-out test-egress-live.sh,$(wildcard test-*.sh))
 
-test: check-environments ## Run the envfile, workflow, and kit script tests
-	cd envfile && go test -race -count=1 ./...
-	cd workflow && go test -race -count=1 ./...
+test: check-environments ## Run envfile, workflow, kind fixture Go tests, and offline kit script tests
+	cd envfile && GOWORK=off go test -race -count=1 ./...
+	cd workflow && GOWORK=off go test -race -count=1 ./...
+	cd kind/fixtures/fake-git && GOWORK=off go test -race -count=1 ./...
+	cd kind/fixtures/fake-llm && GOWORK=off go test -race -count=1 ./...
 	@set -e; for t in $(KIT_TESTS); do echo "== $$t"; ./$$t; done
 
-check-environments: ## Check every environments/<env>.yml against the schema, and that no two share a port or a local name
-	cd envfile && go run . check ../environments
+test-egress-live: ## Run live credential-proxy proof against real nono + ao-control --role=egress
+	./test-egress-live.sh
 
-lint: ## Lint the Go packages and shellcheck the kit's scripts
-	cd envfile && golangci-lint run ./...
-	cd workflow && golangci-lint run ./...
-	shellcheck -x *.sh ci/*.sh kind/*.sh
+check-environments: ## Check every environments/<env>.yml against the schema, and that no two share a port or a local name
+	cd envfile && GOWORK=off go run . check ../environments
+
+lint: ## Lint the Go packages and shellcheck all deploy/pack/kind/ci scripts
+	cd envfile && GOWORK=off golangci-lint run ./...
+	cd workflow && GOWORK=off golangci-lint run ./...
+	cd kind/fixtures/fake-git && GOWORK=off golangci-lint run ./...
+	cd kind/fixtures/fake-llm && GOWORK=off golangci-lint run ./...
+	shellcheck -x *.sh ci/*.sh kind/*.sh pack/*.sh live-proof-pack/*.sh
 
 check-latest: ## Fail when a module envfile requires, or nono, is behind its latest stable release (network)
 	@cd envfile && out=$$(go list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' $$(go mod edit -json | jq -r '.Require[].Path') | grep . || true); \
