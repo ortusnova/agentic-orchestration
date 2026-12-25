@@ -2,6 +2,7 @@ package openspec
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -92,11 +93,93 @@ func capabilityFromSpecPath(specsDir, specPath string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
+// resolveStoreSubpath joins relParts under baseDir and fails closed if the
+// resulting path (or any existing symlink ancestor) escapes baseDir.
+func resolveStoreSubpath(baseDir string, relParts ...string) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve base directory: %w", err)
+	}
+	absBase = filepath.Clean(absBase)
+	parts := append([]string{absBase}, relParts...)
+	target := filepath.Clean(filepath.Join(parts...))
+	rel, err := filepath.Rel(absBase, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path escapes store root")
+	}
+
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return target, nil
+		}
+		return "", fmt.Errorf("resolve base symlinks: %w", err)
+	}
+	cur := target
+	for {
+		realCur, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			realRel, relErr := filepath.Rel(realBase, realCur)
+			if relErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+				return "", fmt.Errorf("path escapes store root via symlink")
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve path symlinks: %w", err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == absBase {
+			break
+		}
+		cur = parent
+	}
+	return target, nil
+}
+
+// safeChangeDir validates change as a single relative directory segment (no
+// path separators, no "..", no absolute paths) and resolves it under
+// <storeRoot>/openspec/changes.
+func safeChangeDir(storeRoot, change string) (string, error) {
+	if change == "" || change == "." || change == ".." ||
+		strings.ContainsAny(change, `/\`+"\x00") ||
+		filepath.IsAbs(change) || filepath.VolumeName(change) != "" {
+		return "", fmt.Errorf("invalid change name %q: must be a single relative directory name", change)
+	}
+	changesRoot := filepath.Join(storeRoot, filepath.FromSlash(ChangesDir))
+	return resolveStoreSubpath(changesRoot, change)
+}
+
+// safeCapabilitySpecPath validates capability as a safe relative capability
+// path (rejecting "..", backslashes, absolute paths, empty segments, and
+// escapes outside <storeRoot>/openspec/specs) and returns its spec.md path.
+func safeCapabilitySpecPath(storeRoot, capability string) (string, error) {
+	if capability == "" ||
+		strings.ContainsAny(capability, `\`+"\x00") ||
+		strings.HasPrefix(capability, "/") ||
+		strings.HasSuffix(capability, "/") ||
+		filepath.IsAbs(capability) ||
+		filepath.VolumeName(capability) != "" {
+		return "", fmt.Errorf("invalid capability path %q: must be a relative capability path", capability)
+	}
+	segments := strings.Split(capability, "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid capability path %q: traversal or empty segment not allowed", capability)
+		}
+	}
+	specsRoot := filepath.Join(storeRoot, "openspec", "specs")
+	parts := append(segments, "spec.md")
+	return resolveStoreSubpath(specsRoot, parts...)
+}
+
 // ParseDeltaHeaders parses live delta requirement headers (ADDED, MODIFIED,
-// REMOVED, RENAMED TO:) from markdown text, skipping fenced code blocks.
+// REMOVED, RENAMED TO: with a preceding FROM:) from markdown text, skipping
+// fenced code blocks.
 func parseDeltaHeaders(text string) []deltaHeader {
 	var out []deltaHeader
 	section := ""
+	hasRenameFrom := false
 	inFence := false
 	var fenceChar byte
 	fenceLen := 0
@@ -110,18 +193,23 @@ func parseDeltaHeaders(text string) []deltaHeader {
 		}
 		if m := reSection.FindStringSubmatch(line); m != nil {
 			section = m[1]
+			hasRenameFrom = false
 			continue
 		}
 		if strings.HasPrefix(line, "## ") && !strings.HasPrefix(line, "### ") {
 			section = ""
+			hasRenameFrom = false
 			continue
 		}
 		if section == "" {
 			continue
 		}
 		if section == "RENAMED" {
-			if m := reRenameTo.FindStringSubmatch(line); m != nil {
+			if reRenameFrom.MatchString(line) {
+				hasRenameFrom = true
+			} else if m := reRenameTo.FindStringSubmatch(line); m != nil && hasRenameFrom {
 				out = append(out, deltaHeader{operation: "RENAMED", name: m[1]})
+				hasRenameFrom = false
 			}
 			continue
 		}
@@ -169,8 +257,17 @@ func parseDetails(text string, main bool) []Requirement {
 		var matched bool
 		matched, inFence, fenceChar, fenceLen = isFenceLine(line, inFence, fenceChar, fenceLen)
 		if matched || inFence {
-			if req != nil && scenario == nil {
-				body = append(body, line)
+			if req != nil {
+				if scenario == nil {
+					body = append(body, line)
+				} else if len(scenario.Steps) > 0 {
+					last := &scenario.Steps[len(scenario.Steps)-1]
+					if last.Text == "" {
+						last.Text = line
+					} else {
+						last.Text += "\n" + line
+					}
+				}
 			}
 			continue
 		}
@@ -244,7 +341,11 @@ func parseDetails(text string, main bool) []Requirement {
 // RequirementNames maps each capability path in change's delta specs to the
 // set of live requirement names (ADDED, MODIFIED, and RENAMED TO:).
 func RequirementNames(storeRoot, change string) (map[string]map[string]struct{}, error) {
-	specsDir := filepath.Join(storeRoot, filepath.FromSlash(ChangesDir), change, "specs")
+	changeDir, err := safeChangeDir(storeRoot, change)
+	if err != nil {
+		return nil, err
+	}
+	specsDir := filepath.Join(changeDir, "specs")
 	files, err := collectSpecFiles(specsDir)
 	if err != nil {
 		return nil, err
@@ -273,7 +374,11 @@ func RequirementNames(storeRoot, change string) (map[string]map[string]struct{},
 // RequirementDetails returns each capability of change with its ADDED and
 // MODIFIED requirements in file order.
 func RequirementDetails(storeRoot, change string) (map[string][]Requirement, error) {
-	specsDir := filepath.Join(storeRoot, filepath.FromSlash(ChangesDir), change, "specs")
+	changeDir, err := safeChangeDir(storeRoot, change)
+	if err != nil {
+		return nil, err
+	}
+	specsDir := filepath.Join(changeDir, "specs")
 	files, err := collectSpecFiles(specsDir)
 	if err != nil {
 		return nil, err
@@ -312,8 +417,11 @@ func ChangeRequirements(storeRoot, change string) (ChangeRequirementsResponse, e
 // MainRequirementDetails parses requirements from the base capability spec at
 // openspec/specs/<capability>/spec.md. A missing file returns an empty slice.
 func MainRequirementDetails(storeRoot, capability string) ([]Requirement, error) {
-	specPath := filepath.Join(storeRoot, "openspec", "specs", filepath.FromSlash(capability), "spec.md")
-	raw, err := os.ReadFile(specPath) // #nosec G304 -- store capability spec path
+	specPath, err := safeCapabilitySpecPath(storeRoot, capability)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(specPath) // #nosec G304 -- validated store capability spec path
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []Requirement{}, nil
@@ -326,7 +434,11 @@ func MainRequirementDetails(storeRoot, capability string) ([]Requirement, error)
 // RenamedFrom returns the change's RENAMED pairs mapping (capability, newName)
 // to oldName, skipping fenced code blocks.
 func RenamedFrom(storeRoot, change string) (map[RenameKey]string, error) {
-	specsDir := filepath.Join(storeRoot, filepath.FromSlash(ChangesDir), change, "specs")
+	changeDir, err := safeChangeDir(storeRoot, change)
+	if err != nil {
+		return nil, err
+	}
+	specsDir := filepath.Join(changeDir, "specs")
 	files, err := collectSpecFiles(specsDir)
 	if err != nil {
 		return nil, err

@@ -152,11 +152,10 @@ func LoadStore(root string, schemas *Schemas) (*LoadedStore, error) {
 }
 
 func parseAndCheck(schemas *Schemas, k string, raw []byte, file, change string) (map[string]any, []PlanError) {
-	var parsed any
-	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+	normalized, err := unmarshalStrictYAML(raw)
+	if err != nil {
 		return nil, []PlanError{newPlanError("yaml", fmt.Sprintf("not valid YAML: %v", err), file, change, "")}
 	}
-	normalized := normalizeYAML(parsed)
 	errs := schemas.Check(k, normalized, file, change)
 	if len(errs) > 0 {
 		return nil, errs
@@ -166,6 +165,67 @@ func parseAndCheck(schemas *Schemas, k string, raw []byte, file, change string) 
 		return nil, []PlanError{newPlanError("schema", "the file must hold a mapping", file, change, "")}
 	}
 	return m, nil
+}
+
+// unmarshalStrictYAML parses YAML into a normalized Go value while rejecting
+// duplicate mapping keys anywhere in the document tree fail-closed.
+func unmarshalStrictYAML(raw []byte) (any, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		return nil, err
+	}
+	if err := checkDuplicateYAMLKeys(&root, ""); err != nil {
+		return nil, err
+	}
+	var parsed any
+	if err := root.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	return normalizeYAML(parsed), nil
+}
+
+func checkDuplicateYAMLKeys(node *yaml.Node, path string) error {
+	if node == nil {
+		return nil
+	}
+	switch node.Kind {
+	case yaml.DocumentNode:
+		for _, child := range node.Content {
+			if err := checkDuplicateYAMLKeys(child, path); err != nil {
+				return err
+			}
+		}
+	case yaml.MappingNode:
+		seen := make(map[string]struct{}, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			keyNode := node.Content[i]
+			valNode := node.Content[i+1]
+			var keyVal any
+			if err := keyNode.Decode(&keyVal); err != nil {
+				return fmt.Errorf("decode mapping key at line %d: %w", keyNode.Line, err)
+			}
+			k := fmt.Sprint(keyVal)
+			if _, dup := seen[k]; dup {
+				loc := "document root"
+				if path != "" {
+					loc = path
+				}
+				return fmt.Errorf("duplicate mapping key %q in %s (line %d)", k, loc, keyNode.Line)
+			}
+			seen[k] = struct{}{}
+			if err := checkDuplicateYAMLKeys(valNode, joinField(path, k)); err != nil {
+				return err
+			}
+		}
+	case yaml.SequenceNode:
+		for i, child := range node.Content {
+			childPath := fmt.Sprintf("%s[%d]", path, i)
+			if err := checkDuplicateYAMLKeys(child, childPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // normalizeYAML converts any map[any]any produced by YAML decoding into

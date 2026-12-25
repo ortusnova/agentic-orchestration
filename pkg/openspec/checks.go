@@ -20,7 +20,8 @@ func ResolveRef(change, ref string) string {
 // replaces it (one step).
 func Replacements(store *LoadedStore) map[string]string {
 	out := make(map[string]string)
-	for change, bd := range store.Breakdowns {
+	for _, change := range sortedKeys(store.Breakdowns) {
+		bd := store.Breakdowns[change]
 		for _, d := range bd.Doc.Deliverables {
 			if d.Supersedes != "" {
 				out[ResolveRef(change, d.Supersedes)] = change + "/" + d.ID
@@ -67,10 +68,11 @@ func CheckGraph(store *LoadedStore, namesFor NamesFunc) []PlanError {
 	var errs []PlanError
 	errs = append(errs, checkPlan(store)...)
 	errs = append(errs, checkDeliverables(store)...)
-	errs = append(errs, checkCycles(store)...)
-	errs = append(errs, checkCrossChange(store)...)
-	errs = append(errs, checkCovers(store, namesFor)...)
 	errs = append(errs, checkSupersedes(store)...)
+	replacedBy := Replacements(store)
+	errs = append(errs, checkCycles(store, replacedBy)...)
+	errs = append(errs, checkCrossChange(store, replacedBy)...)
+	errs = append(errs, checkCovers(store, namesFor)...)
 	return errs
 }
 
@@ -141,7 +143,7 @@ func checkDeliverables(store *LoadedStore) []PlanError {
 	return errs
 }
 
-func checkCycles(store *LoadedStore) []PlanError {
+func checkCycles(store *LoadedStore, replacedBy map[string]string) []PlanError {
 	var errs []PlanError
 	epics := planGraphAdj(store)
 	for _, members := range findCycles(epics) {
@@ -154,7 +156,8 @@ func checkCycles(store *LoadedStore) []PlanError {
 
 	stories := make(map[string][]string)
 	files := make(map[string]string)
-	for change, bd := range store.Breakdowns {
+	for _, change := range sortedKeys(store.Breakdowns) {
+		bd := store.Breakdowns[change]
 		for _, d := range bd.Doc.Deliverables {
 			key := change + "/" + d.ID
 			files[key] = bd.File
@@ -162,7 +165,8 @@ func checkCycles(store *LoadedStore) []PlanError {
 				stories[key] = []string{}
 			}
 			for _, ref := range d.DependsOn {
-				stories[key] = append(stories[key], ResolveRef(change, ref))
+				effective := LineageEnd(replacedBy, ResolveRef(change, ref), key)
+				stories[key] = append(stories[key], effective)
 			}
 		}
 	}
@@ -178,7 +182,7 @@ func checkCycles(store *LoadedStore) []PlanError {
 	return errs
 }
 
-func checkCrossChange(store *LoadedStore) []PlanError {
+func checkCrossChange(store *LoadedStore, replacedBy map[string]string) []PlanError {
 	if store.Plan == nil {
 		return nil
 	}
@@ -190,12 +194,11 @@ func checkCrossChange(store *LoadedStore) []PlanError {
 		}
 		bd := store.Breakdowns[change]
 		for _, d := range bd.Doc.Deliverables {
+			key := change + "/" + d.ID
 			for _, ref := range d.DependsOn {
-				if !strings.Contains(ref, "/") {
-					continue
-				}
-				other, _, _ := strings.Cut(ref, "/")
-				if other == change {
+				effective := LineageEnd(replacedBy, ResolveRef(change, ref), key)
+				other, _, hasSlash := strings.Cut(effective, "/")
+				if !hasSlash || other == change {
 					continue
 				}
 				if _, ok := epics[other]; ok && hasPath(epics, change, other) {
@@ -203,8 +206,8 @@ func checkCrossChange(store *LoadedStore) []PlanError {
 				}
 				errs = append(errs, newPlanError(
 					"cross_change_not_in_plan",
-					fmt.Sprintf("'%s/%s' depends on '%s', but the plan does not order change '%s' after change '%s'", change, d.ID, ref, change, other),
-					bd.File, change, d.ID, change+"/"+d.ID, ref, change, other,
+					fmt.Sprintf("'%s/%s' depends on '%s', but the plan does not order change '%s' after change '%s'", change, d.ID, effective, change, other),
+					bd.File, change, d.ID, change+"/"+d.ID, effective, change, other,
 				))
 			}
 		}
