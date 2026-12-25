@@ -342,6 +342,7 @@ func enrichOTLPResourceAttributes(payload map[string]any, topKey string, grant O
 			"value": map[string]any{"intValue": strconv.FormatUint(grant.Attempt, 10)},
 		}
 	}
+	orderedKeys := []string{"tenant.id", "ao.tenant_id", "deploy.env", "workstream.id", "job.id", "attempt"}
 
 	for _, rawItem := range items {
 		itemMap, ok := rawItem.(map[string]any)
@@ -353,24 +354,144 @@ func enrichOTLPResourceAttributes(payload map[string]any, topKey string, grant O
 			resMap = map[string]any{}
 			itemMap["resource"] = resMap
 		}
-		existingAttrs, _ := resMap["attributes"].([]any)
-		filtered := make([]any, 0, len(existingAttrs)+len(overrides))
-		for _, ra := range existingAttrs {
-			am, ok := ra.(map[string]any)
-			if !ok {
-				continue
+		resMap["attributes"] = overwriteOTLPAttributes(resMap["attributes"], overrides, orderedKeys, true)
+
+		// Defense-in-depth: scrub/overwrite authoritative identity attributes on
+		// nested scope, span, span event, span link, metric dataPoint, and
+		// exemplar attribute arrays so spoofed tenant.id / workstream.id / job.id
+		// values cannot pass through into telemetry backends.
+		if scopeSpans, ok := itemMap["scopeSpans"].([]any); ok {
+			for _, rs := range scopeSpans {
+				sm, ok := rs.(map[string]any)
+				if !ok || sm == nil {
+					continue
+				}
+				scrubOTLPScopeMap(sm, overrides, orderedKeys)
+				if spans, ok := sm["spans"].([]any); ok {
+					for _, rawSpan := range spans {
+						sp, ok := rawSpan.(map[string]any)
+						if !ok || sp == nil {
+							continue
+						}
+						if _, has := sp["attributes"]; has {
+							sp["attributes"] = overwriteOTLPAttributes(sp["attributes"], overrides, orderedKeys, false)
+						}
+						if events, ok := sp["events"].([]any); ok {
+							for _, rawEv := range events {
+								ev, ok := rawEv.(map[string]any)
+								if !ok || ev == nil {
+									continue
+								}
+								if _, has := ev["attributes"]; has {
+									ev["attributes"] = overwriteOTLPAttributes(ev["attributes"], overrides, orderedKeys, false)
+								}
+							}
+						}
+						if links, ok := sp["links"].([]any); ok {
+							for _, rawLink := range links {
+								lk, ok := rawLink.(map[string]any)
+								if !ok || lk == nil {
+									continue
+								}
+								if _, has := lk["attributes"]; has {
+									lk["attributes"] = overwriteOTLPAttributes(lk["attributes"], overrides, orderedKeys, false)
+								}
+							}
+						}
+					}
+				}
 			}
-			k := stringFromMap(am, "key")
-			if _, replaced := overrides[k]; replaced {
-				continue
-			}
-			filtered = append(filtered, am)
 		}
-		for _, key := range []string{"tenant.id", "ao.tenant_id", "deploy.env", "workstream.id", "job.id", "attempt"} {
-			if attr, present := overrides[key]; present {
-				filtered = append(filtered, attr)
+
+		if scopeMetrics, ok := itemMap["scopeMetrics"].([]any); ok {
+			for _, rm := range scopeMetrics {
+				sm, ok := rm.(map[string]any)
+				if !ok || sm == nil {
+					continue
+				}
+				scrubOTLPScopeMap(sm, overrides, orderedKeys)
+				if metrics, ok := sm["metrics"].([]any); ok {
+					for _, rawMetric := range metrics {
+						mm, ok := rawMetric.(map[string]any)
+						if !ok || mm == nil {
+							continue
+						}
+						for _, metricKind := range []string{"gauge", "sum", "histogram", "exponentialHistogram", "summary"} {
+							container, ok := mm[metricKind].(map[string]any)
+							if !ok || container == nil {
+								continue
+							}
+							dps, ok := container["dataPoints"].([]any)
+							if !ok {
+								continue
+							}
+							for _, rawDP := range dps {
+								dp, ok := rawDP.(map[string]any)
+								if !ok || dp == nil {
+									continue
+								}
+								if _, has := dp["attributes"]; has {
+									dp["attributes"] = overwriteOTLPAttributes(dp["attributes"], overrides, orderedKeys, false)
+								}
+								if exemplars, ok := dp["exemplars"].([]any); ok {
+									for _, rawEx := range exemplars {
+										ex, ok := rawEx.(map[string]any)
+										if !ok || ex == nil {
+											continue
+										}
+										if _, has := ex["filteredAttributes"]; has {
+											ex["filteredAttributes"] = overwriteOTLPAttributes(ex["filteredAttributes"], overrides, orderedKeys, false)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 			}
 		}
-		resMap["attributes"] = filtered
 	}
+}
+
+func scrubOTLPScopeMap(container map[string]any, overrides map[string]map[string]any, orderedKeys []string) {
+	scope, ok := container["scope"].(map[string]any)
+	if !ok || scope == nil {
+		return
+	}
+	if _, has := scope["attributes"]; has {
+		scope["attributes"] = overwriteOTLPAttributes(scope["attributes"], overrides, orderedKeys, false)
+	}
+}
+
+// overwriteOTLPAttributes strips any incoming entries whose key matches an
+// authoritative identity key (case-insensitively). When stampAll is true
+// (resource.attributes), every key in overrides is stamped unconditionally;
+// when stampAll is false (nested scope/span/event/dataPoint attributes), any
+// matched key is overwritten in place with its verified authoritative value.
+func overwriteOTLPAttributes(rawAttrs any, overrides map[string]map[string]any, orderedKeys []string, stampAll bool) []any {
+	existingAttrs, _ := rawAttrs.([]any)
+	filtered := make([]any, 0, len(existingAttrs)+len(overrides))
+	matched := make(map[string]bool, len(overrides))
+	for _, ra := range existingAttrs {
+		am, ok := ra.(map[string]any)
+		if !ok {
+			continue
+		}
+		lowerKey := strings.ToLower(strings.TrimSpace(stringFromMap(am, "key")))
+		if _, replaced := overrides[lowerKey]; replaced {
+			matched[lowerKey] = true
+			continue
+		}
+		filtered = append(filtered, am)
+	}
+	for _, key := range orderedKeys {
+		attr, present := overrides[key]
+		if !present {
+			continue
+		}
+		if stampAll || matched[key] {
+			filtered = append(filtered, attr)
+		}
+	}
+	return filtered
 }

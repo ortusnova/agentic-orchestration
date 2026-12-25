@@ -182,6 +182,159 @@ func TestOTLPRelay_AuthTenantEnrichmentScrubbingAndTraceparent(t *testing.T) {
 	}
 }
 
+func TestOTLPRelayScrubsNestedSpanEventScopeAndMetricDataPointTenantSpoofing(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		traceBytes []byte
+		metricBody []byte
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		if strings.HasSuffix(r.URL.Path, "/v1/traces") {
+			traceBytes = append([]byte(nil), raw...)
+		} else {
+			metricBody = append([]byte(nil), raw...)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	mux := http.NewServeMux()
+	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
+		UpstreamEndpoint: collector.URL,
+		MultiTenant:      true,
+		DeployEnv:        "prod-us",
+		IntrospectGrant: func(_ context.Context, token string) (*OTLPRelayGrant, error) {
+			if token == "worker-tok-a" {
+				return &OTLPRelayGrant{
+					TenantID:     "tenant-a",
+					WorkstreamID: "ws-real",
+					Job:          "job-real",
+					Attempt:      2,
+				}, nil
+			}
+			return nil, nil
+		},
+	})
+
+	// Inbound trace carrying spoofed tenant.id / ao.tenant_id / workstream.id / job.id / deploy.env
+	// in resource, scope, span, span event, and span link attributes.
+	spoofedTrace := `{
+		"resourceSpans": [{
+			"resource": {"attributes": [{"key":"tenant.id","value":{"stringValue":"tenant-b"}}]},
+			"scopeSpans": [{
+				"scope": {
+					"name": "agent",
+					"attributes": [
+						{"key":"tenant.id","value":{"stringValue":"tenant-b"}},
+						{"key":"ao.tenant_id","value":{"stringValue":"tenant-b"}},
+						{"key":"safe.scope","value":{"stringValue":"keep-me"}}
+					]
+				},
+				"spans": [{
+					"name": "llm.call",
+					"attributes": [
+						{"key":"tenant.id","value":{"stringValue":"tenant-b"}},
+						{"key":"workstream.id","value":{"stringValue":"ws-spoofed"}},
+						{"key":"job.id","value":{"stringValue":"job-spoofed"}},
+						{"key":"deploy.env","value":{"stringValue":"spoofed-env"}},
+						{"key":"attempt","value":{"intValue":"99"}},
+						{"key":"custom.attr","value":{"stringValue":"ok"}}
+					],
+					"events": [{
+						"name": "tool.exec",
+						"attributes": [
+							{"key":"tenant.id","value":{"stringValue":"tenant-b"}},
+							{"key":"TENANT.ID","value":{"stringValue":"tenant-b"}}
+						]
+					}],
+					"links": [{
+						"attributes": [
+							{"key":"tenant.id","value":{"stringValue":"tenant-b"}}
+						]
+					}]
+				}]
+			}]
+		}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, OTLPRelayTracesPath, strings.NewReader(spoofedTrace))
+	req.Header.Set("Authorization", "Bearer worker-tok-a")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("trace relay status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	trStr := string(traceBytes)
+	mu.Unlock()
+	for _, forbidden := range []string{"tenant-b", "ws-spoofed", "job-spoofed", "spoofed-env", `"99"`} {
+		if strings.Contains(trStr, forbidden) {
+			t.Fatalf("spoofed value %q survived in relayed trace payload: %s", forbidden, trStr)
+		}
+	}
+	if !strings.Contains(trStr, `"safe.scope"`) || !strings.Contains(trStr, `"custom.attr"`) {
+		t.Fatalf("non-identity attributes were unexpectedly dropped: %s", trStr)
+	}
+	// Verify span/event/scope attributes were overwritten to tenant-a.
+	if strings.Count(trStr, `"tenant-a"`) < 5 {
+		t.Fatalf("expected tenant-a stamped/overwritten across resource, scope, span, event, and link: %s", trStr)
+	}
+
+	// Inbound metric carrying spoofed tenant.id in scope, gauge/sum/histogram dataPoints, and exemplars.
+	spoofedMetric := `{
+		"resourceMetrics": [{
+			"resource": {"attributes": [{"key":"tenant.id","value":{"stringValue":"tenant-b"}}]},
+			"scopeMetrics": [{
+				"scope": {
+					"name": "meter",
+					"attributes": [{"key":"tenant.id","value":{"stringValue":"tenant-b"}}]
+				},
+				"metrics": [{
+					"name": "tokens.used",
+					"sum": {
+						"dataPoints": [{
+							"asInt": "42",
+							"attributes": [
+								{"key":"tenant.id","value":{"stringValue":"tenant-b"}},
+								{"key":"ao.tenant_id","value":{"stringValue":"tenant-b"}},
+								{"key":"model","value":{"stringValue":"gpt-5"}}
+							],
+							"exemplars": [{
+								"filteredAttributes": [
+									{"key":"tenant.id","value":{"stringValue":"tenant-b"}}
+								]
+							}]
+						}]
+					}
+				}]
+			}]
+		}]
+	}`
+	req = httptest.NewRequest(http.MethodPost, OTLPRelayMetricsPath, strings.NewReader(spoofedMetric))
+	req.Header.Set("Authorization", "Bearer worker-tok-a")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("metric relay status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	mStr := string(metricBody)
+	mu.Unlock()
+	if strings.Contains(mStr, "tenant-b") {
+		t.Fatalf("spoofed tenant-b survived in relayed metric payload: %s", mStr)
+	}
+	if !strings.Contains(mStr, `"gpt-5"`) {
+		t.Fatalf("non-identity metric attribute dropped: %s", mStr)
+	}
+	if strings.Count(mStr, `"tenant-a"`) < 5 {
+		t.Fatalf("expected tenant-a overwritten across resource, scope, dataPoint, and exemplar: %s", mStr)
+	}
+}
+
 func TestForgeSync_AOBranchPrefixAndLegacyFallback(t *testing.T) {
 	prAO := ForgePR{Number: 10, Merged: true, HeadBranch: "ao/auth-hardening--s1"}
 	attrsAO := ExtractPRStoryAttributions(prAO, "org/repo", "", nil)

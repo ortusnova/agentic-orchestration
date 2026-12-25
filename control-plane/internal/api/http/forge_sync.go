@@ -1133,11 +1133,15 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 		}
 		return
 	}
-	if len(s.repositories) == 0 {
-		return
-	}
 	if !s.tenantID.IsEmpty() {
-		results, err := s.PollAll(ContextWithTenantID(ctx, s.tenantID), nil)
+		repos := s.repositories
+		if len(repos) == 0 && s.useTenantCatalog {
+			repos = s.tenantDBRepositories(ctx, s.tenantID)
+		}
+		if len(repos) == 0 {
+			return
+		}
+		results, err := s.PollAll(ContextWithTenantID(ctx, s.tenantID), repos)
 		if err != nil {
 			s.log.Warn("forge poll cycle failed", slog.String("error", err.Error()))
 			return
@@ -1156,6 +1160,9 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 		return
 	}
 	if sys, ok := s.store.(SystemStore); ok {
+		if len(s.repositories) == 0 && !s.useTenantCatalog {
+			return
+		}
 		var tenants []domain.Tenant
 		if err := sys.System(ctx, func(sysRepos system.Repos) error {
 			var listErr error
