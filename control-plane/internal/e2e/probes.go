@@ -45,6 +45,10 @@ const (
 	ProbeStewardOpsRepairRun                  = "probe.steward.ops_repair_run"
 	ProbeRuntimeSessionReaperAndAuthModes     = "probe.runtime.session_reaper_and_auth_modes"
 	ProbeCatalogFlowsProjectsAndMetering      = "probe.catalog.flows_projects_and_metering"
+	ProbeMultitenantCrossTenantIsolation      = "probe.multitenant.cross_tenant_isolation"
+	ProbeSandboxNetworkEgressIsolation        = "probe.sandbox.network_egress_isolation"
+	ProbeObservabilityCorrelatedOTLPRelay     = "probe.observability.correlated_otlp_relay"
+	ProbeGovernanceAuditImmutabilityAndRBAC   = "probe.governance.audit_immutability_and_approver_rbac"
 
 	DefaultControlURL    = "http://ao.localhost:8793"
 	DefaultOIDCIssuer    = "http://dex.localhost:5556/dex"
@@ -52,12 +56,14 @@ const (
 	DefaultFakeGitURL    = "http://fake-git.localhost:8091"
 	DefaultOrgContextURL = "http://org-context.localhost:8092"
 
-	DefaultOperatorEmail    = "operator@example.local"
-	DefaultOperatorPassword = "dev-password"
-	DefaultPlannerEmail     = "planner@example.local"
-	DefaultPlannerPassword  = "dev-password"
-	DefaultApproverEmail    = "approver@example.local"
-	DefaultApproverPassword = "dev-password"
+	DefaultOperatorEmail        = "operator@example.local"
+	DefaultOperatorPassword     = "dev-password"
+	DefaultPlannerEmail         = "planner@example.local"
+	DefaultPlannerPassword      = "dev-password"
+	DefaultApproverEmail        = "approver@example.local"
+	DefaultApproverPassword     = "dev-password"
+	DefaultTenantBApproverEmail = "approver-b@example.local"
+	DefaultTenantBOperatorEmail = "operator-b@example.local"
 
 	DefaultTargetRepo     = "demo/sample-app"
 	DefaultFaultModel     = "fault-primary"
@@ -79,51 +85,55 @@ type ProbeFunc func(ctx context.Context, r *Runner, flow FlowSpec) (ProbeResult,
 
 // Config configures the portable AO E2E runner.
 type Config struct {
-	Env                  string
-	DeployEnv            string
-	FlowsPath            string
-	Overlays             []string
-	AuthMode             string // "oidc" or "bearer"
-	ControlURL           string
-	EgressURL            string
-	ACPURL               string
-	HatchetURL           string
-	HatchetTenant        string
-	HatchetTokenFile     string
-	OIDCIssuer           string
-	OIDCClientID         string
-	OIDCDeviceClientID   string
-	FakeLLMURL           string
-	FakeGitURL           string
-	OrgContextURL        string
-	Kubeconfig           string
-	TargetRepo           string
-	FaultModel           string
-	SessionProfile       string
-	OperatorTokenFile    string
-	ApproverTokenFile    string
-	ControlTokenFile     string
-	EventIntakeTokenFile string
-	OperatorEmail        string
-	OperatorPassword     string
-	PlannerEmail         string
-	PlannerPassword      string
-	ApproverEmail        string
-	ApproverPassword     string
-	AllowExternalProbes  bool
-	AllowDummyLLMKey     bool
-	AllowOfflineForge    bool
-	ExternalResultsPath  string
-	Filter               string
-	JSONOutput           bool
-	EnforceRatchet       bool
-	Timeout              time.Duration
-	ProbeTimeout         time.Duration
-	HTTPClient           *http.Client
-	RunAO                AORunner
-	AOBinary             string
-	Stdout               io.Writer
-	Stderr               io.Writer
+	Env                     string
+	DeployEnv               string
+	FlowsPath               string
+	Overlays                []string
+	AuthMode                string // "oidc" or "bearer"
+	ControlURL              string
+	EgressURL               string
+	ACPURL                  string
+	HatchetURL              string
+	HatchetTenant           string
+	HatchetTokenFile        string
+	OIDCIssuer              string
+	OIDCClientID            string
+	OIDCDeviceClientID      string
+	FakeLLMURL              string
+	FakeGitURL              string
+	OrgContextURL           string
+	Kubeconfig              string
+	TargetRepo              string
+	FaultModel              string
+	SessionProfile          string
+	OperatorTokenFile       string
+	ApproverTokenFile       string
+	ControlTokenFile        string
+	EventIntakeTokenFile    string
+	OperatorEmail           string
+	OperatorPassword        string
+	PlannerEmail            string
+	PlannerPassword         string
+	ApproverEmail           string
+	ApproverPassword        string
+	TenantBApproverEmail    string
+	TenantBApproverPassword string
+	TenantBOperatorEmail    string
+	TenantBOperatorPassword string
+	AllowExternalProbes     bool
+	AllowDummyLLMKey        bool
+	AllowOfflineForge       bool
+	ExternalResultsPath     string
+	Filter                  string
+	JSONOutput              bool
+	EnforceRatchet          bool
+	Timeout                 time.Duration
+	ProbeTimeout            time.Duration
+	HTTPClient              *http.Client
+	RunAO                   AORunner
+	AOBinary                string
+	Stdout                  io.Writer
+	Stderr                  io.Writer
 }
 
 // Runner executes canonical and overlay E2E probes and scores coverage.
@@ -170,6 +180,10 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 		ProbeStewardOpsRepairRun:                  probeStewardOpsRepairRun,
 		ProbeRuntimeSessionReaperAndAuthModes:     probeRuntimeSessionReaperAndAuthModes,
 		ProbeCatalogFlowsProjectsAndMetering:      probeCatalogFlowsProjectsAndMetering,
+		ProbeMultitenantCrossTenantIsolation:      probeMultitenantCrossTenantIsolation,
+		ProbeSandboxNetworkEgressIsolation:        probeSandboxNetworkEgressIsolation,
+		ProbeObservabilityCorrelatedOTLPRelay:     probeObservabilityCorrelatedOTLPRelay,
+		ProbeGovernanceAuditImmutabilityAndRBAC:   probeGovernanceAuditImmutabilityAndApproverRBAC,
 	}
 }
 
@@ -232,6 +246,18 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if strings.TrimSpace(cfg.ApproverPassword) == "" {
 		cfg.ApproverPassword = firstNonEmptyStr(os.Getenv("AO_E2E_APPROVER_PASSWORD"), DefaultApproverPassword)
 	}
+	if strings.TrimSpace(cfg.TenantBApproverEmail) == "" {
+		cfg.TenantBApproverEmail = firstNonEmptyStr(os.Getenv("AO_E2E_TENANT_B_APPROVER_EMAIL"), DefaultTenantBApproverEmail)
+	}
+	if strings.TrimSpace(cfg.TenantBApproverPassword) == "" {
+		cfg.TenantBApproverPassword = firstNonEmptyStr(os.Getenv("AO_E2E_TENANT_B_APPROVER_PASSWORD"), DefaultApproverPassword)
+	}
+	if strings.TrimSpace(cfg.TenantBOperatorEmail) == "" {
+		cfg.TenantBOperatorEmail = firstNonEmptyStr(os.Getenv("AO_E2E_TENANT_B_OPERATOR_EMAIL"), DefaultTenantBOperatorEmail)
+	}
+	if strings.TrimSpace(cfg.TenantBOperatorPassword) == "" {
+		cfg.TenantBOperatorPassword = firstNonEmptyStr(os.Getenv("AO_E2E_TENANT_B_OPERATOR_PASSWORD"), DefaultOperatorPassword)
+	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Minute
 	}
@@ -290,7 +316,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 	}
 
 	var secrets []string
-	for _, s := range []string{opTok, appTok, ctrlTok, intakeTok, hatTok, cfg.OperatorPassword, cfg.PlannerPassword, cfg.ApproverPassword} {
+	for _, s := range []string{opTok, appTok, ctrlTok, intakeTok, hatTok, cfg.OperatorPassword, cfg.PlannerPassword, cfg.ApproverPassword, cfg.TenantBApproverPassword, cfg.TenantBOperatorPassword} {
 		if strings.TrimSpace(s) != "" {
 			secrets = append(secrets, s)
 		}

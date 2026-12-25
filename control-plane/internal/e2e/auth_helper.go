@@ -114,15 +114,15 @@ func (r *Runner) ResolveActor(ctx context.Context, role string) (*ActorAuth, err
 		} else {
 			return nil, errors.New("no control/approver/operator token configured for control role")
 		}
-	case "operator", "planner", "approver":
+	case "operator", "planner", "approver", "approver-b", "operator-b":
 		if r.cfg.AuthMode == "bearer" {
 			var tok string
 			switch role {
-			case "operator":
+			case "operator", "operator-b":
 				tok = firstNonEmptyStr(r.operatorToken, r.approverToken, r.controlToken)
 			case "planner":
 				tok = firstNonEmptyStr(r.approverToken, r.operatorToken, r.controlToken)
-			case "approver":
+			case "approver", "approver-b":
 				tok = firstNonEmptyStr(r.approverToken, r.controlToken)
 			}
 			if tok == "" {
@@ -154,6 +154,10 @@ func (r *Runner) credentialsForRole(role string) (email, password string) {
 		return r.cfg.OperatorEmail, r.cfg.OperatorPassword
 	case "planner":
 		return r.cfg.PlannerEmail, r.cfg.PlannerPassword
+	case "approver-b":
+		return r.cfg.TenantBApproverEmail, r.cfg.TenantBApproverPassword
+	case "operator-b":
+		return r.cfg.TenantBOperatorEmail, r.cfg.TenantBOperatorPassword
 	default:
 		return r.cfg.ApproverEmail, r.cfg.ApproverPassword
 	}

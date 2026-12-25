@@ -40,9 +40,22 @@ func probeStewardEventIntakeAndOpsTriage(ctx context.Context, r *Runner, _ FlowS
 	}
 
 	// 2. Authenticated intake emission triggers ops-triage.
+	// In multi-tenant mode, static unscoped intake tokens fail closed 403; mint a
+	// tenant-scoped attempt token when controlToken is available.
 	st1, doc1, raw1, err := r.doJSON(ctx, http.MethodPost, intakeURL, controlActor, nil, alertPayload)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("POST /v1/events/intake: %w", err)
+	}
+	if st1 == http.StatusForbidden && strings.TrimSpace(r.controlToken) != "" {
+		approver, _ := r.ResolveActor(ctx, "approver")
+		tenantID := firstNonEmptyStr(r.discoverActorTenantID(ctx, approver), "tenant-a")
+		if tok, merr := r.mintTenantToken(ctx, tenantID, "intake-"+r.runID, "ops-triage", nil); merr == nil {
+			controlActor = &ActorAuth{Role: "intake-scoped", BearerToken: tok}
+			st1, doc1, raw1, err = r.doJSON(ctx, http.MethodPost, intakeURL, controlActor, nil, alertPayload)
+			if err != nil {
+				return ProbeResult{}, fmt.Errorf("POST /v1/events/intake (tenant-scoped): %w", err)
+			}
+		}
 	}
 	if st1 != http.StatusOK && st1 != http.StatusAccepted {
 		return ProbeResult{}, fmt.Errorf("POST /v1/events/intake returned HTTP %d: %s", st1, truncateStr(string(raw1), 200))
@@ -256,8 +269,16 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		beforeEmbedCount = countEmbeddingRequests(reqs)
 	}
 
+	// Discover active tenant ID for multi-tenant org-context deployments.
+	var orgHdrs map[string]string
+	if approver, aerr := r.ResolveActor(ctx, "approver"); aerr == nil {
+		if tid := r.discoverActorTenantID(ctx, approver); tid != "" {
+			orgHdrs = map[string]string{"X-Tenant-ID": tid}
+		}
+	}
+
 	// 2. Verify indexed repository sources via list_context_sources.
-	lstSt, lstDoc, lstRaw, err := r.doJSON(ctx, http.MethodPost, mcpURL, actor, nil, map[string]any{
+	lstSt, lstDoc, lstRaw, err := r.doJSON(ctx, http.MethodPost, mcpURL, actor, orgHdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "tools/call",
@@ -277,7 +298,7 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 	}
 
 	// 3. Execute live hybrid search (`search_org_context`), routing query embeddings through ao-egress.
-	srchSt, srchDoc, srchRaw, err := r.doJSON(ctx, http.MethodPost, mcpURL, actor, nil, map[string]any{
+	srchSt, srchDoc, srchRaw, err := r.doJSON(ctx, http.MethodPost, mcpURL, actor, orgHdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      3,
 		"method":  "tools/call",
