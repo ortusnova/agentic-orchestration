@@ -10,21 +10,24 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 const maxCatalogBodyBytes = 128 << 10 // 128 KiB
 
 // CatalogRouteDeps configures the catalog, WorkstreamFlow, and metering REST routes.
 type CatalogRouteDeps struct {
-	Store         store.TenantTxRunner
-	Observability ports.ObservabilityProvider
-	RequireMFA    bool
-	Logger        *slog.Logger
+	Store            store.TenantTxRunner
+	WorkClassCatalog *workclass.Catalog
+	Observability    ports.ObservabilityProvider
+	RequireMFA       bool
+	Logger           *slog.Logger
 }
 
 type catalogHandler struct {
-	store store.TenantTxRunner
-	log   *slog.Logger
+	store            store.TenantTxRunner
+	workClassCatalog *workclass.Catalog
+	log              *slog.Logger
 }
 
 // RegisterCatalogRoutes mounts the tenant-isolated WorkstreamFlow, catalog
@@ -39,8 +42,9 @@ func RegisterCatalogRoutes(mux *http.ServeMux, auth *Authenticator, deps Catalog
 		log = slog.New(slog.DiscardHandler)
 	}
 	h := &catalogHandler{
-		store: deps.Store,
-		log:   log,
+		store:            deps.Store,
+		workClassCatalog: deps.WorkClassCatalog,
+		log:              log,
 	}
 
 	protect := func(fn http.HandlerFunc, role domain.Role, requireMFA, requireCSRF bool, action string) http.Handler {
@@ -632,7 +636,7 @@ func (h *catalogHandler) handleCreateWorkClass(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := ValidateWorkClassRecordPolicy(req.Name, req.ConfigJSON); err != nil {
+	if err := ValidateWorkClassRecordPolicy(h.workClassCatalog, req.Name, req.ConfigJSON); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -701,7 +705,7 @@ func (h *catalogHandler) handleUpdateWorkClass(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := ValidateWorkClassRecordPolicy(req.Name, req.ConfigJSON); err != nil {
+	if err := ValidateWorkClassRecordPolicy(h.workClassCatalog, req.Name, req.ConfigJSON); err != nil {
 		writeDomainError(w, err)
 		return
 	}

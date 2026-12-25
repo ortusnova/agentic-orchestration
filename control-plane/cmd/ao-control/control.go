@@ -569,9 +569,10 @@ func buildControlRuntime(
 	})
 	workLedger.RegisterRoutes(mux)
 	apihttp.RegisterCatalogRoutes(mux, auth, apihttp.CatalogRouteDeps{
-		Store:      st,
-		RequireMFA: cfg.RequireMFA,
-		Logger:     log,
+		Store:            st,
+		WorkClassCatalog: catalog,
+		RequireMFA:       cfg.RequireMFA,
+		Logger:           log,
 	})
 	apihttp.RegisterRemoteTaskRoutes(mux, auth, remoteTasks)
 	apihttp.RegisterAORoutes(mux, auth, apihttp.AORouteDeps{
