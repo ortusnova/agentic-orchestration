@@ -50,7 +50,7 @@ ext.Module("api_store_tenant") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "Tenant-Scoped Unit-of-Work Repositories & Migrations"
-    statement = "Per-entity repositories (WorkRepo, ApprovalRepo, ExecutionRepo, ForgeRepo, SessionRepo, ConnectionRepo) executing strictly within Store.Read / Store.WithTx under a verified non-empty domain.TenantID, composite (tenant_id, id) keys, and PostgreSQL FORCE ROW LEVEL SECURITY."
+    statement = "Per-entity repositories (WorkRepo, ApprovalRepo, ExecutionRepo, ForgeRepo, SessionRepo, ConnectionRepo, CatalogRepo, MeteringRepo) managing workclasses, usage_records, execution_attempts, provider_routes, and core ledger entities strictly within Store.Read / Store.WithTx under a verified non-empty domain.TenantID, composite (tenant_id, id) keys, and PostgreSQL FORCE ROW LEVEL SECURITY."
     runtime = "in_process_go_package"
     preserves = [
         ref.invariant("rbac_approvals_authoritative"),
@@ -73,7 +73,7 @@ ext.Module("api_store_system") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "System Registry Store, Root Store UoW & Embedded Migrations"
-    statement = "Root Store lifecycle (Open, System, Read, WithTx, Ping, TryAdvisoryLock), embedded versioned SQL migrations (001-005), and SystemRepos for global tenants, tenant_memberships, and tenant-bound control_tokens."
+    statement = "Root Store lifecycle (Open, System, Read, WithTx, Ping, TryAdvisoryLock), embedded versioned SQL migrations (001-007), and SystemRepos for global tenants, tenant_memberships, and tenant-bound control_tokens."
     runtime = "in_process_go_package"
     preserves = [ref.invariant("tenant_data_isolation")]
     uses = [
@@ -115,6 +115,7 @@ ext.Module("cp_forge") {
     title = "Git Forge Providers & Webhook Verifiers"
     statement = "GitHub and Forgejo implementations of ports.ForgeProvider encapsulating REST closed-PR pagination, commit message lookup, rate-limit parsing, and fail-closed HMAC webhook signature verification."
     runtime = "in_process_go_package"
+    implements = [ref.interface("forge_provider")]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Use canonical domain.ForgeKind identifiers." }
         ael.Use(ref.component("cp_ports")) { purpose = "Implement ports.ForgeProvider, ports.ForgeClient, and normalized ForgePR/WebhookPREvent contracts." }
@@ -173,7 +174,6 @@ ext.Module("api_http") {
         ael.Use(ref.component("files_policy")) { purpose = "Validate session workspace bindings and mint/verify HMAC-SHA256 files:// WebDAV capability grants." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config, derive capability-only interactive session placement, and evaluate canonical WorkClass admission, scope, protected_paths, and budget ceilings fail-closed before dispatch." }
         ael.Use(ref.component("billing")) { purpose = "Normalize billing modes, usage summaries, and empirical subscription quota DTOs for /api/egress/*." }
-        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger, inspect, and cancel Hatchet v1 interactive:sandbox-lease runs." }
         ael.Use(ref.component("openobserve")) { purpose = "Propagate W3C traceparent/request correlation and emit OTLP/HTTP trace spans for remote tasks, MCP calls, and interactive session turns." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals via Authentik forward-auth headers, OIDC PKCE/JWKS, and RFC 8628 Device Flow." }
     ]
@@ -281,7 +281,6 @@ ext.Module("story_dispatcher") {
         ael.Use(ref.component("attempt_tokens")) { purpose = "Mint and fail-closed revoke scoped per-attempt tokens and forge grants." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on ports.Orchestrator contracts for workflow dispatch." }
         ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate Hatchet REST workflow triggering to the canonical internal/orchestrator adapter." }
-        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger durable Hatchet engineering Deliverable Adapter workflows." }
     ]
     forbids = [
         ael.Forbid(ref.component("cp_egress")) { reason = "Story dispatcher stays decoupled from egress proxy internals." }
@@ -330,6 +329,10 @@ ext.Module("cp_egress") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "Egress proxy stays decoupled from ACP provider gateway." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Egress proxy never imports external chat adapters." }
         ael.Forbid(ref.component("web_ui")) { reason = "Egress proxy never imports embedded SPA handlers." }
+        ael.Forbid(ref.component("api_store_tenant")) { reason = "Isolated egress role never imports tenant SQL persistence (Invariant 11)." }
+        ael.Forbid(ref.component("api_store_system")) { reason = "Isolated egress role never imports system SQL persistence (Invariant 11)." }
+        ael.Forbid(ref.component("api_http")) { reason = "Isolated egress role never imports control HTTP/UI handlers (Invariant 11)." }
+        ael.Forbid(ref.component("hatchet")) { reason = "Isolated egress role never connects directly to the durable orchestrator (Invariant 11)." }
     ]
 }
 
@@ -351,6 +354,10 @@ ext.Module("acp_gateway") {
         ael.Forbid(ref.component("romcp")) { reason = "ACP gateway never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "ACP gateway never imports external chat adapters." }
         ael.Forbid(ref.component("web_ui")) { reason = "ACP gateway never imports embedded SPA handlers." }
+        ael.Forbid(ref.component("api_store_tenant")) { reason = "Isolated ACP role never imports tenant SQL persistence (Invariant 11)." }
+        ael.Forbid(ref.component("api_store_system")) { reason = "Isolated ACP role never imports system SQL persistence (Invariant 11)." }
+        ael.Forbid(ref.component("api_http")) { reason = "Isolated ACP role never imports control HTTP/UI handlers (Invariant 11)." }
+        ael.Forbid(ref.component("hatchet")) { reason = "Isolated ACP role never connects directly to the durable orchestrator (Invariant 11)." }
     ]
 }
 
@@ -366,7 +373,6 @@ ext.Module("workstream_dispatch") {
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce fail-closed workclass admission before dispatching." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on ports.Orchestrator contracts for workstream submission." }
         ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate Hatchet REST workflow submission and event emission to the canonical internal/orchestrator adapter." }
-        ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Trigger durable Hatchet workflows." }
     ]
     forbids = [
         ael.Forbid(ref.component("acp_gateway")) { reason = "Workstream dispatcher stays decoupled from ACP gateway transport." }

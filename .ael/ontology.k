@@ -185,6 +185,18 @@ onto.Play(ref.component("billing")) {
     roles = [onto.arch_ref("pure_leaf_library"), onto.arch_ref("data_class")]
 }
 
+onto.Play(ref.component("cp_ports")) {
+    roles = [onto.arch_ref("pure_leaf_library")]
+}
+
+onto.Play(ref.component("cp_forge")) {
+    roles = [onto.arch_ref("control_plane_feature")]
+}
+
+onto.Play(ref.component("cp_orchestrator")) {
+    roles = [onto.arch_ref("control_plane_feature")]
+}
+
 onto.Play(ref.component("api_store_tenant")) {
     roles = [onto.arch_ref("tenant_repository_store"), onto.arch_ref("disk_format")]
     traits = [onto.trait_ref("tenant_scoped"), onto.trait_ref("injectable")]
@@ -395,6 +407,31 @@ onto.Rule("ao_core_never_imports_optional_edges") {
     ]
 }
 
+onto.Rule("ao_edge_gateways_isolated_from_control_and_store") {
+    pack = "ao.architecture"
+    per = [ref.decision("lean_modular_monolith_control_plane")]
+    title = "Isolated Edge Gateways (cp_egress & acp_gateway) Never Import Control HTTP, Stores, or Orchestrator"
+    statement = "Split-role edge gateways (`cp_egress`, `acp_gateway`) stay isolated from SQL persistence, control HTTP handlers, thin frontends, and the durable orchestrator (Invariant 11)."
+    for_each = onto.Selector { archetypes = [onto.arch_ref("edge_gateway")] }
+    forbids = [
+        onto.EdgeConstraint {
+            predicate = "imports"
+            target = onto.Selector {
+                archetypes = [
+                    onto.arch_ref("tenant_repository_store"),
+                    onto.arch_ref("system_registry_store"),
+                    onto.arch_ref("sql_database_dep"),
+                    onto.arch_ref("orchestrator_dep"),
+                    onto.arch_ref("wire_format"),
+                    onto.arch_ref("thin_frontend"),
+                ]
+            }
+            per = [ref.decision("lean_modular_monolith_control_plane")]
+            reason = "Role-isolated egress and ACP gateways must never import control-plane persistence, UI/HTTP handlers, or orchestrator SDKs."
+        }
+    ]
+}
+
 onto.Rule("ao_thin_frontends_wire_only") {
     pack = "ao.architecture"
     per = [ref.decision("lean_modular_monolith_control_plane")]
@@ -495,8 +532,8 @@ onto.Unit("control_token_repo") {
 # --- Per-Entity Tenant Repositories (`api_store_tenant`, inside `Repos`) ---
 
 onto.Unit("project_repo") {
-    title = "Project, Repository & WorkClass Repository"
-    statement = "Tenant-scoped Data Mapper repository over `DBTX` managing `projects`, `repositories`, and tenant `work_classes` policies."
+    title = "Catalog Repository (Projects, Repositories, WorkClasses, ProviderRoutes)"
+    statement = "Tenant-scoped Data Mapper repository (`CatalogRepo` in `catalog.go`) over `DBTX` managing `projects`, `repositories`, tenant `workclasses` policies, and `provider_routes`."
     in_component = ref.component("api_store_tenant")
     roles = [onto.arch_ref("tenant_repository_store")]
     traits = [onto.trait_ref("tenant_scoped"), onto.trait_ref("injectable")]
@@ -508,6 +545,7 @@ onto.Unit("project_repo") {
         onto.Relation { verb = "maps", target = onto.datum_ref("project") }
         onto.Relation { verb = "maps", target = onto.datum_ref("repository") }
         onto.Relation { verb = "maps", target = onto.datum_ref("work_class") }
+        onto.Relation { verb = "maps", target = onto.datum_ref("provider_route") }
     ]
 }
 
@@ -545,7 +583,7 @@ onto.Unit("approval_repo") {
 
 onto.Unit("execution_repo") {
     title = "Execution State Repository"
-    statement = "Tenant-scoped Data Mapper repository over `DBTX` managing `workstream_flows`, `ao_goals`, nested `workstreams`, `deliveries`, and `attention_items`."
+    statement = "Tenant-scoped Data Mapper repository (`ExecutionRepo` in `execution.go`) over `DBTX` managing `workstream_flows`, `ao_goals`, nested `workstreams`, `deliveries`, `attention_items`, and `execution_attempts`."
     in_component = ref.component("api_store_tenant")
     roles = [onto.arch_ref("tenant_repository_store")]
     traits = [onto.trait_ref("tenant_scoped"), onto.trait_ref("injectable")]
@@ -556,6 +594,7 @@ onto.Unit("execution_repo") {
         onto.Relation { verb = "maps", target = onto.datum_ref("workstream") }
         onto.Relation { verb = "maps", target = onto.datum_ref("delivery") }
         onto.Relation { verb = "maps", target = onto.datum_ref("attention_item") }
+        onto.Relation { verb = "maps", target = onto.datum_ref("execution_attempt") }
     ]
 }
 
@@ -600,7 +639,7 @@ onto.Unit("connection_repo") {
 
 onto.Unit("metering_repo") {
     title = "LLM Metering & Quota Repository"
-    statement = "Tenant-scoped Data Mapper repository managing append-only `llm_usage_records` and `quota_windows` spend caps."
+    statement = "Tenant-scoped Data Mapper repository (`MeteringRepo` in `metering.go`) managing append-only `usage_records` and `quota_windows` spend caps."
     in_component = ref.component("api_store_tenant")
     roles = [onto.arch_ref("tenant_repository_store")]
     traits = [onto.trait_ref("tenant_scoped"), onto.trait_ref("injectable")]
@@ -612,6 +651,14 @@ onto.Unit("metering_repo") {
         onto.Relation { verb = "maps", target = onto.datum_ref("usage_record") }
         onto.Relation { verb = "maps", target = onto.datum_ref("quota_window") }
     ]
+}
+
+onto.Unit("worker_fabric") {
+    title = "Worker Compute Fabric Contracts (JobClient, SandboxRuntime, TieredCache)"
+    statement = "Least-privilege compute-fabric interfaces in `worker-daemon/internal/fabric` separating sandbox provisioning and tiered artifact caching from domain Deliverable Adapters (Invariants 2 & 5)."
+    in_component = ref.component("worker_protocol")
+    roles = [onto.arch_ref("pure_leaf_library")]
+    preserves = [ref.invariant("worker_capability_admission")]
 }
 
 # --- Auth, Controllers, Services & Composition Root ---
