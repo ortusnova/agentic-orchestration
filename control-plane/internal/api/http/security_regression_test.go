@@ -310,7 +310,7 @@ func TestSecurityRegression_WorkClassCatalogValidationAndPUTEndpoints(t *testing
 	badPayloads := []map[string]any{
 		{"name": "bad-budget", "config_json": `{"budget":{"max_usd":-10}}`},
 		{"name": "bad-gate", "config_json": `{"gates":{"pre_execute":"bypass_all"}}`},
-		{"name": "weaken-ael", "config_json": `{"scope":{"remove_protected_paths":[".ael/**"]}}`},
+		{"name": "weaken-secrets", "config_json": `{"scope":{"remove_protected_paths":["**/secrets/**"]}}`},
 		{"name": "unknown-field", "config_json": `{"evil_flag":true}`},
 	}
 	for _, p := range badPayloads {

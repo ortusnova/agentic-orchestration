@@ -925,7 +925,7 @@ func TestHatchetWorkstreamSpawnerRoutingAndStorySpecPayload(t *testing.T) {
 		t.Fatal("expected arch-boundary spawn to be blocked")
 	}
 	protReq := baseReq
-	protReq.TargetPaths = []string{".ael/architecture.k"}
+	protReq.TargetPaths = []string{".github/CODEOWNERS"}
 	if _, err := checked.SpawnWorkstream(context.Background(), protReq); err == nil {
 		t.Fatal("expected protected path spawn to be blocked")
 	}

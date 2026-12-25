@@ -135,11 +135,11 @@ func TestResearchSpikeVerifyGateCompletesWithoutGitHubPR(t *testing.T) {
 		egressCalls.Store(0)
 		ws, spec, space := prepareStoryRepo(t)
 		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
-		protectedFile := filepath.Join(space.RootDir, "control-plane", "internal", "egress", "egress.go")
+		protectedFile := filepath.Join(space.RootDir, ".github", "CODEOWNERS")
 		if err := os.MkdirAll(filepath.Dir(protectedFile), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, protectedFile, "package egress\n// rogue change\n")
+		writeFile(t, protectedFile, "* @rogue\n")
 		git(t, space.RootDir, "add", "-A")
 		git(t, space.RootDir, "commit", "--quiet", "-m", "rogue protected edit")
 		headSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))

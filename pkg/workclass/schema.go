@@ -37,7 +37,7 @@ const WorkClassProdMutation = "prod-mutation"
 // control-plane LLM gateway when a WorkClass does not override it.
 const DefaultAdversarialReviewModel = "review"
 
-// Goal taxonomy WorkClass identifiers recognized alongside the 9 canonical
+// Goal taxonomy WorkClass identifiers recognized alongside the 10 canonical
 // presets in goals.yaml plans.
 const (
 	GoalWorkClassBugfix           = "bugfix"
@@ -55,7 +55,7 @@ const (
 )
 
 // KnownGoalWorkClasses returns every valid WorkClass ID accepted in goals.yaml
-// (all 9 canonical presets plus the goal-planning taxonomy classes) in sorted
+// (all 10 canonical presets plus the goal-planning taxonomy classes) in sorted
 // order.
 func KnownGoalWorkClasses() []string {
 	return uniqueSortedStrings(append(BuiltinPresetIDs(),
@@ -98,9 +98,11 @@ func DefaultAutonomousGoalWorkClasses() []string {
 // slugPattern validates WorkClass, node, and check identifiers.
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
-// mandatorySecurityBoundaryPaths are hard-blocked security-boundary glob
-// patterns that autonomous workstreams may NEVER mutate or auto-merge without
-// explicit arch-boundary approval. Patterns are evaluated case-insensitively.
+// mandatorySecurityBoundaryPaths are hard-blocked, repository-agnostic
+// security-boundary glob patterns that autonomous workstreams may NEVER mutate
+// or auto-merge without explicit arch-boundary approval. Patterns are evaluated
+// case-insensitively. Repository- or tool-specific paths (such as `.ael/**`)
+// belong in deployment/repository overlays rather than generic upstream presets.
 var mandatorySecurityBoundaryPaths = []string{
 	// Auth / RBAC / identity
 	"**/auth/**",
@@ -108,14 +110,13 @@ var mandatorySecurityBoundaryPaths = []string{
 	"**/*auth*.yaml",
 	"**/*auth*.yml",
 	"**/*auth*.json",
-	"control-plane/internal/auth/**",
 	"**/rbac/**",
 	"rbac/**",
 	"**/pomerium/**",
 	"**/oidc/**",
 	"**/oauth/**",
 	"**/jwt/**",
-	// Signing / PKI / trust roots / signed decisions
+	// Signing / PKI / trust roots / secrets
 	"**/signing/**",
 	"signing/**",
 	"**/*signing*",
@@ -126,28 +127,20 @@ var mandatorySecurityBoundaryPaths = []string{
 	"**/keys.yml",
 	"keys.yml",
 	"**/*cosign*",
-	"control-plane/internal/pki/**",
-	"openspec/decisions/**",
-	"decisions/**/decision.json",
+	"**/.env*",
+	".env*",
+	"**/secrets/**",
+	"secrets/**",
+	"**/sops/**",
+	"sops/**",
+	"**/*.age",
 	// NetworkPolicy
 	"**/*networkpolicy*",
 	"**/*network-policy*",
 	"**/*network_policy*",
 	"**/networkpolicies/**",
 	"**/network-policies/**",
-	// Control plane / cp-egress / ao-control / quotas / nono egress gate
-	"control-plane/internal/egress/**",
-	"control-plane/internal/api/domain/**",
-	"control-plane/internal/api/http/**",
-	"control-plane/internal/tokens/**",
-	"control-plane/internal/filespolicy/**",
-	"control-plane/cmd/ao-control/**",
-	"control-plane/cmd/cp-egress/**",
-	"control-plane/egress/**",
-	"**/ao-control/**",
-	"**/*ao-control*",
-	"**/cp-egress/**",
-	"**/*cp-egress*",
+	// Quotas, sandbox egress & credential proxy configuration
 	"**/quotas/**",
 	"quotas/**",
 	"**/*quota*.yaml",
@@ -159,27 +152,16 @@ var mandatorySecurityBoundaryPaths = []string{
 	".sandbox/forge.yml",
 	".sandbox/repositories.yaml",
 	".sandbox/repositories.yml",
-	".sortie/egress.yaml",
-	".sortie/egress.yml",
-	".sortie/forge.yaml",
-	".sortie/forge.yml",
-	"control-plane/nono/**",
 	"**/nono/**",
 	"**/nono-*",
 	"**/run-nono*",
-	// Shared Go core libraries, AEL architecture guardrails, WorkClass policy definitions
-	"pkg/workclass/**",
-	"pkg/openspec/**",
-	".ael/**",
-	".ael/ael.lock",
-	".ael/ael.pins",
+	// WorkClass policy definitions
 	"workclasses.*",
 	"**/workclasses.*",
 	"**/workclass*.json",
 	"**/workclass*.yaml",
 	"**/workclass*.yml",
-	"control-plane/internal/workclass/**",
-	// Canonical repository boundaries & CI review/guardrail scripts
+	// Canonical repository governance & CI guardrail scripts
 	".github/CODEOWNERS",
 	".github/scripts/**",
 	"BOUNDARIES.md",
@@ -187,8 +169,8 @@ var mandatorySecurityBoundaryPaths = []string{
 }
 
 // mandatoryProtectedPaths are the hard-invariant protected path globs unioned
-// fail-closed onto every WorkClass (security boundaries, CI workflows, and
-// production Flux / metal environment definitions). An overlay may add to
+// fail-closed onto every WorkClass (universal security boundaries, CI workflows,
+// and production GitOps/cluster definitions). An overlay may add to
 // protected_paths, never weaken or remove any mandatory pattern.
 var mandatoryProtectedPaths = appendUniqueStrings(
 	mandatorySecurityBoundaryPaths,
@@ -199,22 +181,14 @@ var mandatoryProtectedPaths = appendUniqueStrings(
 		"flux/prod/**",
 		"cluster/prod/**",
 		"clusters/prod/**",
-		"deploy/environments/metal.yml",
-		"deploy/environments/metal.yaml",
-		"**/environments/metal.yml",
-		"**/environments/metal.yaml",
 	},
 )
 
 // defaultOpsProtectedPaths extends mandatoryProtectedPaths with deployment-agnostic
-// production infrastructure, Talos, secrets, ESO, and CNPG manifest globs for
-// autonomous ops-repair workflows.
+// production infrastructure, Talos, secrets, SOPS, ESO, and CNPG manifest globs
+// for autonomous ops-repair workflows.
 var defaultOpsProtectedPaths = appendUniqueStrings(
 	[]string{
-		"deploy/environments/metal.yml",
-		"deploy/environments/metal.yaml",
-		"**/environments/metal.yml",
-		"**/environments/metal.yaml",
 		"deploy/environments/prod*.yml",
 		"deploy/environments/prod*.yaml",
 		"deploy/environments/*prod*",
@@ -224,6 +198,11 @@ var defaultOpsProtectedPaths = appendUniqueStrings(
 		"**/*secret*.yaml",
 		"**/*secret*.yml",
 		"**/*secret*.json",
+		"sops/**",
+		"**/sops/**",
+		"**/*.age",
+		".env*",
+		"**/.env*",
 		"cluster/prod/**",
 		"clusters/prod/**",
 		"flux/prod/**",
@@ -243,7 +222,7 @@ var defaultOpsProtectedPaths = appendUniqueStrings(
 // that automated release promotion must unconditionally escalate to humans.
 var hardBlockedSecurityComponents = []string{
 	"ao-control",
-	"cp-egress",
+	"egress",
 	"quota",
 	"nono",
 	"auth",
@@ -257,8 +236,8 @@ var hardBlockedSecurityComponents = []string{
 
 // nonProposableSecurityPaths lists core security-root globs that MUST NEVER be
 // opted into scope.proposal_paths by any overlay or WorkClass. They cover CI
-// workflows/scripts, WorkClass policy definitions, signing keys/roots,
-// credential vaults/egress, auth/RBAC, and production Flux/metal pins.
+// workflows/scripts, WorkClass policy definitions, signing keys/secrets/sops,
+// credential vaults/egress, auth/RBAC, and production GitOps/cluster pins.
 var nonProposableSecurityPaths = []string{
 	// CI workflows, CODEOWNERS, and enforcement scripts
 	".github/workflows/**",
@@ -266,14 +245,12 @@ var nonProposableSecurityPaths = []string{
 	".github/scripts/**",
 	".forgejo/workflows/**",
 	// WorkClass policy definitions
-	"pkg/workclass/**",
 	"workclasses.*",
 	"**/workclasses.*",
 	"**/workclass*.json",
 	"**/workclass*.yaml",
 	"**/workclass*.yml",
-	"control-plane/internal/workclass/**",
-	// Signing / PKI / keys / trust roots
+	// Signing / PKI / keys / secrets / trust roots
 	"**/signing/**",
 	"signing/**",
 	"**/*signing*",
@@ -284,20 +261,17 @@ var nonProposableSecurityPaths = []string{
 	"**/keys.yml",
 	"keys.yml",
 	"**/*cosign*",
-	"control-plane/internal/pki/**",
-	"openspec/decisions/**",
-	"decisions/**/decision.json",
-	// Credential vaults, egress gate, and control-plane security core
+	"**/.env*",
+	".env*",
+	"**/secrets/**",
+	"secrets/**",
+	"**/sops/**",
+	"sops/**",
+	"**/*.age",
+	// Credential vaults and sandbox egress configs
 	"**/nono/**",
-	"control-plane/nono/**",
 	"**/nono-*",
 	"**/run-nono*",
-	"control-plane/internal/egress/**",
-	"control-plane/cmd/ao-control/**",
-	"control-plane/cmd/cp-egress/**",
-	"control-plane/egress/**",
-	"**/ao-control/**",
-	"**/cp-egress/**",
 	".sandbox/egress.yaml",
 	".sandbox/egress.yml",
 	".sandbox/forge.yaml",
@@ -311,36 +285,26 @@ var nonProposableSecurityPaths = []string{
 	"**/oidc/**",
 	"**/oauth/**",
 	"**/jwt/**",
-	"control-plane/internal/auth/**",
-	"control-plane/internal/api/http/**",
-	"control-plane/internal/tokens/**",
-	"control-plane/internal/filespolicy/**",
-	// Prod Flux / metal pins
+	// Production GitOps / cluster pins
 	"flux/prod/**",
 	"**/flux-system/**",
 	"cluster/prod/**",
 	"clusters/prod/**",
-	"deploy/environments/metal.yml",
-	"deploy/environments/metal.yaml",
-	"**/environments/metal.yml",
-	"**/environments/metal.yaml",
 }
 
 // nonProposableSentinelPaths are concrete representative paths across every
 // non-proposable security root so overly broad proposal_paths wildcards (such
-// as "**", "*", ".github/**", "control-plane/**", "pkg/**", "**/*.yml") are
-// caught and rejected fail-closed at config load time.
+// as "**", "*", ".github/**", "secrets/**", "**/*.yml") are caught and rejected
+// fail-closed at config load time.
 var nonProposableSentinelPaths = []string{
 	".github/workflows/ci.yml",
 	".github/CODEOWNERS",
 	".github/scripts/gate.py",
 	".forgejo/workflows/ci.yml",
-	"pkg/workclass/schema.go",
 	"workclasses.json",
 	"config/workclasses.json",
 	"config/workclass-override.yaml",
 	"config/workclass-override.yml",
-	"control-plane/internal/workclass/policy.go",
 	"signing/root.pub",
 	"ops/signing/key.pem",
 	"allowed_signers",
@@ -349,17 +313,17 @@ var nonProposableSentinelPaths = []string{
 	"ops/keys.yaml",
 	"keys.yml",
 	"release/cosign.pub",
-	"control-plane/internal/pki/ca.go",
-	"openspec/decisions/d1.yaml",
-	"decisions/a/decision.json",
-	"control-plane/nono/config.json",
+	".env",
+	".env.production",
+	"config/.env.prod",
+	"secrets/db.yaml",
+	"deploy/secrets/api.yaml",
+	"sops/prod.yaml",
+	"deploy/sops/secrets.yaml",
+	"secrets/prod.age",
 	"deploy/nono/profile.json",
 	"deploy/nono-config.json",
 	"deploy/run-nono.sh",
-	"control-plane/internal/egress/egress.go",
-	"control-plane/cmd/ao-control/main.go",
-	"control-plane/cmd/cp-egress/main.go",
-	"control-plane/egress/policy.json",
 	".sandbox/egress.yaml",
 	".sandbox/egress.yml",
 	".sandbox/forge.yaml",
@@ -372,17 +336,9 @@ var nonProposableSentinelPaths = []string{
 	"internal/oidc/client.go",
 	"internal/oauth/token.go",
 	"internal/jwt/verify.go",
-	"control-plane/internal/auth/auth.go",
-	"control-plane/internal/api/http/auth.go",
-	"control-plane/internal/tokens/tokens.go",
-	"control-plane/internal/filespolicy/policy.go",
 	"flux/prod/kustomization.yaml",
 	"clusters/prod/flux-system/gotk-sync.yaml",
 	"cluster/prod/apps.yaml",
-	"deploy/environments/metal.yml",
-	"deploy/environments/metal.yaml",
-	"ops/environments/metal.yml",
-	"ops/environments/metal.yaml",
 }
 
 // NonProposableSecurityPaths returns a copy of the core security-root globs
@@ -546,6 +502,23 @@ func KnownLifecycleStages() []LifecycleStage {
 // Valid reports whether s is a known LifecycleStage.
 func (s LifecycleStage) Valid() bool {
 	return slices.Contains(KnownLifecycleStages(), s)
+}
+
+// lifecycleStageRank returns the canonical monotonic execution order of s
+// (prepare_workspace < execute_session < verify_gate < ship_deliverable).
+func lifecycleStageRank(s LifecycleStage) int {
+	switch s {
+	case StagePrepareWorkspace:
+		return 1
+	case StageExecuteSession:
+		return 2
+	case StageVerifyGate:
+		return 3
+	case StageShipDeliverable:
+		return 4
+	default:
+		return 0
+	}
 }
 
 // GatePhase identifies which execution boundary a gate governs.
@@ -903,19 +876,8 @@ func (w WorkClass) Validate() error {
 		}
 		seenTriggers[tr] = true
 	}
-	if len(w.Lifecycle) == 0 {
-		return fmt.Errorf("workclass %q: lifecycle must not be empty", w.ID)
-	}
-	seenStages := make(map[LifecycleStage]bool, len(w.Lifecycle))
-	for _, st := range w.Lifecycle {
-		if !st.Valid() {
-			return fmt.Errorf("workclass %q: unknown lifecycle stage %q (want one of %s)",
-				w.ID, st, joinKinds(KnownLifecycleStages()))
-		}
-		if seenStages[st] {
-			return fmt.Errorf("workclass %q: duplicate lifecycle stage %q", w.ID, st)
-		}
-		seenStages[st] = true
+	if err := validateLifecycle(w.ID, w.Lifecycle, true); err != nil {
+		return err
 	}
 	if err := validateBudget(w.ID, w.Budget); err != nil {
 		return err
@@ -929,9 +891,12 @@ func (w WorkClass) Validate() error {
 // ValidatePolicy validates an inline WorkClass policy carried by an execution
 // payload (where catalog-only fields like triggers, lifecycle, or budget caps
 // may be omitted), while enforcing all gate, arch-boundary, verification_bar,
-// scope/glob, and non-negative budget invariants fail-closed.
+// scope/glob, lifecycle ordering, and non-negative budget invariants fail-closed.
 func (w WorkClass) ValidatePolicy() error {
 	if err := w.validateCore(false); err != nil {
+		return err
+	}
+	if err := validateLifecycle(w.ID, w.Lifecycle, false); err != nil {
 		return err
 	}
 	if err := validateOptionalBudget(w.ID, w.Budget); err != nil {
@@ -939,6 +904,36 @@ func (w WorkClass) ValidatePolicy() error {
 	}
 	if err := validateEscalation(w.ID, w.Escalation, false); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validateLifecycle(id string, stages []LifecycleStage, required bool) error {
+	if len(stages) == 0 {
+		if required {
+			return fmt.Errorf("workclass %q: lifecycle must not be empty", id)
+		}
+		return nil
+	}
+	seenStages := make(map[LifecycleStage]bool, len(stages))
+	prevRank := 0
+	var prevStage LifecycleStage
+	for _, st := range stages {
+		if !st.Valid() {
+			return fmt.Errorf("workclass %q: unknown lifecycle stage %q (want one of %s)",
+				id, st, joinKinds(KnownLifecycleStages()))
+		}
+		if seenStages[st] {
+			return fmt.Errorf("workclass %q: duplicate lifecycle stage %q", id, st)
+		}
+		rank := lifecycleStageRank(st)
+		if rank <= prevRank {
+			return fmt.Errorf("workclass %q: lifecycle stage %q is out of order after %q (must follow prepare_workspace < execute_session < verify_gate < ship_deliverable)",
+				id, st, prevStage)
+		}
+		seenStages[st] = true
+		prevRank = rank
+		prevStage = st
 	}
 	return nil
 }

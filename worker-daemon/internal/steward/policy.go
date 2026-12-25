@@ -268,6 +268,7 @@ var planningStoreImmutableGlobs = append(
 	".git/**",
 	"**/.git/**",
 	"decisions/**",
+	"openspec/decisions/**",
 	"**/decision.json",
 )
 

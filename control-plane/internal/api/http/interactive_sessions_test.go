@@ -238,9 +238,9 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 
 	// Protected path denial fail-closed; approver can grant explicit path override.
 	deniedRes, err := mgr.ExecutePrompt(ctx, alice, sid, PromptRequest{
-		PromptText: "edit ael",
+		PromptText: "edit codeowners",
 		ToolRequests: []map[string]any{
-			{"call_id": "c2", "tool": "write_file", "path": "/workspace/.ael/system.k"},
+			{"call_id": "c2", "tool": "write_file", "path": "/workspace/.github/CODEOWNERS"},
 		},
 	}, nil)
 	if err != nil {
@@ -253,14 +253,14 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 	// Non-approver Alice cannot self-grant protected path override.
 	if _, err := mgr.Grant(ctx, alice, sid, GrantSessionRequest{
 		GrantKind: "path",
-		Target:    ".ael/system.k",
+		Target:    ".github/CODEOWNERS",
 	}); err == nil {
 		t.Fatal("expected non-approver path grant to fail closed")
 	}
 	// Approver Carol can grant path override AND issue a refreshed files:// capability grant.
 	grantResp, err := mgr.Grant(ctx, admin, sid, GrantSessionRequest{
 		GrantKind:            "path",
-		Target:               ".ael/system.k",
+		Target:               ".github/CODEOWNERS",
 		TTLSeconds:           300,
 		Reason:               "approved arch review",
 		IssueCapabilityGrant: true,

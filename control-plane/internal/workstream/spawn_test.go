@@ -559,8 +559,8 @@ func TestSpawnWorkstream_PrivilegeEscalationAndArchBoundaryDeferredToPendingAppr
 	//    converted into pending human approval item rather than executed!
 	rec2, resp2 := callSpawnMCP(t, srv, "w1", "tok-planner", map[string]any{
 		"workclass":    workclass.PresetOpsRepair,
-		"title":        "Tweak workclass policy engine",
-		"target_paths": []string{"control-plane/internal/workclass/evaluator.go"},
+		"title":        "Tweak workclass policy config",
+		"target_paths": []string{"deploy/workclasses.json"},
 	})
 	if rec2.Code != http.StatusForbidden {
 		t.Fatalf("protected path status = %d, want 403; body=%s", rec2.Code, rec2.Body.String())

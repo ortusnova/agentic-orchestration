@@ -12,29 +12,30 @@ import (
 type DenialReason string
 
 const (
-	ReasonNone                DenialReason = ""
-	ReasonUnknownWorkClass    DenialReason = "unknown_workclass"
-	ReasonInvalidWorkClass    DenialReason = "invalid_workclass"
-	ReasonUnknownTrigger      DenialReason = "unknown_trigger"
-	ReasonTriggerNotAllowed   DenialReason = "trigger_not_allowed"
-	ReasonUnknownGatePhase    DenialReason = "unknown_gate_phase"
-	ReasonGateDenied          DenialReason = "gate_denied"
-	ReasonApprovalRequired    DenialReason = "approval_required"
-	ReasonSignedApprovalReq   DenialReason = "signed_approval_required"
-	ReasonReviewRequired      DenialReason = "review_required"
-	ReasonReportOnly          DenialReason = "report_only"
-	ReasonVerificationFailed  DenialReason = "verification_bar_unmet"
-	ReasonProtectedPath       DenialReason = "protected_path_violation"
-	ReasonMalformedPath       DenialReason = "malformed_path"
-	ReasonPathTraversal       DenialReason = "path_traversal"
-	ReasonRepoOutOfScope      DenialReason = "repo_out_of_scope"
-	ReasonConcurrencyExceeded DenialReason = "concurrency_limit_exceeded"
-	ReasonOpenPRsExceeded     DenialReason = "open_prs_limit_exceeded"
-	ReasonSpawnDepthExceeded  DenialReason = "spawn_depth_exceeded"
-	ReasonBudgetExceeded      DenialReason = "budget_usd_exceeded"
-	ReasonWallClockExceeded   DenialReason = "wall_clock_exceeded"
-	ReasonRetriesExceeded     DenialReason = "retries_limit_exceeded"
-	ReasonInvalidRequest      DenialReason = "invalid_request"
+	ReasonNone                       DenialReason = ""
+	ReasonUnknownWorkClass           DenialReason = "unknown_workclass"
+	ReasonInvalidWorkClass           DenialReason = "invalid_workclass"
+	ReasonUnknownTrigger             DenialReason = "unknown_trigger"
+	ReasonTriggerNotAllowed          DenialReason = "trigger_not_allowed"
+	ReasonUnknownGatePhase           DenialReason = "unknown_gate_phase"
+	ReasonGateDenied                 DenialReason = "gate_denied"
+	ReasonApprovalRequired           DenialReason = "approval_required"
+	ReasonSignedApprovalReq          DenialReason = "signed_approval_required"
+	ReasonReviewRequired             DenialReason = "review_required"
+	ReasonReportOnly                 DenialReason = "report_only"
+	ReasonVerificationFailed         DenialReason = "verification_bar_unmet"
+	ReasonProtectedPath              DenialReason = "protected_path_violation"
+	ReasonMalformedPath              DenialReason = "malformed_path"
+	ReasonPathTraversal              DenialReason = "path_traversal"
+	ReasonRepoOutOfScope             DenialReason = "repo_out_of_scope"
+	ReasonConcurrencyExceeded        DenialReason = "concurrency_limit_exceeded"
+	ReasonOpenPRsExceeded            DenialReason = "open_prs_limit_exceeded"
+	ReasonSpawnDepthExceeded         DenialReason = "spawn_depth_exceeded"
+	ReasonBudgetExceeded             DenialReason = "budget_usd_exceeded"
+	ReasonWallClockExceeded          DenialReason = "wall_clock_exceeded"
+	ReasonRetriesExceeded            DenialReason = "retries_limit_exceeded"
+	ReasonInvalidRequest             DenialReason = "invalid_request"
+	ReasonInvalidLifecycleTransition DenialReason = "invalid_lifecycle_transition"
 )
 
 // GateAction communicates the required control-plane action after a gate check.
@@ -837,5 +838,120 @@ func (e *PolicyEvaluator) CheckSpawn(req SpawnRequest) Decision {
 	return Decision{
 		Allowed:     true,
 		WorkClassID: wc.ID,
+	}
+}
+
+// CheckLifecycle enforces monotonic, non-skipping progression through
+// workClassID's declared lifecycle stages (prepare_workspace < execute_session
+// < verify_gate < ship_deliverable). Pass an empty fromStage to validate
+// initial entry into the first declared lifecycle stage.
+func (e *PolicyEvaluator) CheckLifecycle(workClassID string, fromStage, toStage LifecycleStage) Decision {
+	wc, deny := e.lookup(workClassID)
+	if deny != nil {
+		return *deny
+	}
+	return evaluateLifecycle(wc, fromStage, toStage)
+}
+
+// EvaluateLifecycle evaluates a lifecycle stage transition directly against an
+// inline WorkClass policy, validating wc fail-closed first.
+func EvaluateLifecycle(wc WorkClass, fromStage, toStage LifecycleStage) Decision {
+	if err := wc.Validate(); err != nil {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidWorkClass,
+			Message:     err.Error(),
+			GateAction:  GateActionDeny,
+			Escalation:  EscalationHalt,
+		}
+	}
+	return evaluateLifecycle(wc, fromStage, toStage)
+}
+
+func evaluateLifecycle(wc WorkClass, fromStage, toStage LifecycleStage) Decision {
+	if len(wc.Lifecycle) == 0 {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidLifecycleTransition,
+			Message:     fmt.Sprintf("workclass %q: lifecycle has no stages configured", wc.ID),
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
+	if !toStage.Valid() {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidLifecycleTransition,
+			Message:     fmt.Sprintf("workclass %q: unknown target lifecycle stage %q", wc.ID, toStage),
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
+	toIdx := slices.Index(wc.Lifecycle, toStage)
+	if toIdx < 0 {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidLifecycleTransition,
+			Message:     fmt.Sprintf("workclass %q: target lifecycle stage %q is not declared in lifecycle", wc.ID, toStage),
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
+	if fromStage == "" {
+		if toIdx != 0 {
+			return Decision{
+				Allowed:     false,
+				WorkClassID: wc.ID,
+				Reason:      ReasonInvalidLifecycleTransition,
+				Message:     fmt.Sprintf("workclass %q: initial lifecycle stage must be %q, not %q", wc.ID, wc.Lifecycle[0], toStage),
+				GateAction:  GateActionDeny,
+				Escalation:  wc.Escalation.OnPolicyDenial,
+			}
+		}
+		return Decision{
+			Allowed:     true,
+			WorkClassID: wc.ID,
+			GateAction:  GateActionAllow,
+		}
+	}
+	if !fromStage.Valid() {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidLifecycleTransition,
+			Message:     fmt.Sprintf("workclass %q: unknown source lifecycle stage %q", wc.ID, fromStage),
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
+	fromIdx := slices.Index(wc.Lifecycle, fromStage)
+	if fromIdx < 0 {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidLifecycleTransition,
+			Message:     fmt.Sprintf("workclass %q: source lifecycle stage %q is not declared in lifecycle", wc.ID, fromStage),
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
+	if toIdx != fromIdx+1 || lifecycleStageRank(toStage) <= lifecycleStageRank(fromStage) {
+		return Decision{
+			Allowed:     false,
+			WorkClassID: wc.ID,
+			Reason:      ReasonInvalidLifecycleTransition,
+			Message:     fmt.Sprintf("workclass %q: invalid lifecycle transition %q -> %q", wc.ID, fromStage, toStage),
+			GateAction:  GateActionDeny,
+			Escalation:  wc.Escalation.OnPolicyDenial,
+		}
+	}
+	return Decision{
+		Allowed:     true,
+		WorkClassID: wc.ID,
+		GateAction:  GateActionAllow,
 	}
 }

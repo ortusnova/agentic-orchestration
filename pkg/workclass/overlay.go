@@ -116,37 +116,83 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
+	return applyOverlay(base, raw, false)
+}
+
+// MergeOverlay layers a tenant overlay JSON document onto an operator's base
+// Catalog (e.g. loaded via -workclass-config, or embedded presets when base is
+// nil). It strictly preserves base's node, planning_store, custom workclasses,
+// global and per-workclass protected_paths, and mandatory protected paths, and
+// fails closed if the overlay attempts to weaken base/mandatory protected
+// paths, loosen base budget ceilings, or weaken arch-boundary gates.
+func MergeOverlay(base *Catalog, raw []byte) (*Catalog, error) {
+	if base == nil {
+		var err error
+		base, err = LoadPresets()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return applyOverlay(base, raw, true)
+}
+
+func decodeOverlayFile(raw []byte) (overlayFile, string, error) {
+	if len(raw) > maxOverlayConfigBytes {
+		return overlayFile{}, "", fmt.Errorf("workclass overlay: exceeds %d bytes", maxOverlayConfigBytes)
+	}
 	if err := requireJSONObjectRoot(raw, "overlay"); err != nil {
-		return nil, err
+		return overlayFile{}, "", err
 	}
 	if err := rejectDuplicateJSONKeys(raw, "overlay"); err != nil {
-		return nil, err
+		return overlayFile{}, "", err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var ov overlayFile
 	if err := dec.Decode(&ov); err != nil {
-		return nil, fmt.Errorf("workclass overlay: decode JSON: %w", err)
+		return overlayFile{}, "", fmt.Errorf("workclass overlay: decode JSON: %w", err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("workclass overlay: trailing data after JSON object")
+		return overlayFile{}, "", errors.New("workclass overlay: trailing data after JSON object")
 	}
 
 	version := strings.TrimSpace(ov.Version)
 	if version == "" {
 		version = SchemaVersionV1
 	} else if version != SchemaVersionV1 {
-		return nil, fmt.Errorf("workclass overlay: unsupported version %q (want %q)", version, SchemaVersionV1)
+		return overlayFile{}, "", fmt.Errorf("workclass overlay: unsupported version %q (want %q)", version, SchemaVersionV1)
+	}
+	return ov, version, nil
+}
+
+func applyOverlay(base *Catalog, raw []byte, strictTenantLayer bool) (*Catalog, error) {
+	ov, version, err := decodeOverlayFile(raw)
+	if err != nil {
+		return nil, err
 	}
 
 	node := strings.TrimSpace(ov.Node)
 	if node != "" && !slugPattern.MatchString(node) {
 		return nil, fmt.Errorf("workclass overlay: invalid node %q: must match %s", ov.Node, slugPattern.String())
 	}
+	if strictTenantLayer && base.node != "" {
+		if node != "" && node != base.node {
+			return nil, fmt.Errorf("workclass overlay: cannot override base node %q with %q", base.node, node)
+		}
+		node = base.node
+	}
 
-	ps, err := validatePlanningStore(ov.PlanningStore)
-	if err != nil {
-		return nil, err
+	var ps *PlanningStoreConfig
+	if ov.PlanningStore != nil {
+		if strictTenantLayer && base.planningStore != nil {
+			return nil, errors.New("workclass overlay: cannot override base planning_store")
+		}
+		ps, err = validatePlanningStore(ov.PlanningStore)
+		if err != nil {
+			return nil, err
+		}
+	} else if base.planningStore != nil {
+		ps = base.PlanningStore()
 	}
 
 	for _, pat := range ov.ProtectedPaths {
@@ -154,6 +200,7 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 			return nil, fmt.Errorf("workclass overlay: invalid global protected_paths glob %q: %w", pat, err)
 		}
 	}
+	globalProtected := appendUniqueStrings(base.globalProtectedPaths, ov.ProtectedPaths)
 
 	classes := make(map[string]WorkClass, len(base.classes)+len(ov.WorkClasses))
 	for id, wc := range base.classes {
@@ -178,15 +225,27 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 			return nil, fmt.Errorf("workclass overlay: workclass %q declares mismatched id %q", id, *patch.ID)
 		}
 		wc, exists := classes[id]
+		var protectedFloor []string
 		if !exists {
 			wc = WorkClass{
 				ID: id,
 				Scope: Scope{
-					ProtectedPaths: MandatoryProtectedPaths(),
+					ProtectedPaths: appendUniqueStrings(mandatoryProtectedPaths, globalProtected),
 				},
 			}
+			if strictTenantLayer {
+				protectedFloor = appendUniqueStrings(mandatoryProtectedPaths, globalProtected)
+			}
+		} else if strictTenantLayer {
+			if err := validateTenantBudgetCeilings(wc, patch.Budget); err != nil {
+				return nil, err
+			}
+			protectedFloor = appendUniqueStrings(
+				appendUniqueStrings(mandatoryProtectedPaths, globalProtected),
+				wc.Scope.ProtectedPaths,
+			)
 		}
-		merged, err := applyWorkClassPatch(wc, *patch)
+		merged, err := applyWorkClassPatch(wc, *patch, protectedFloor)
 		if err != nil {
 			return nil, err
 		}
@@ -204,8 +263,8 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 	for _, id := range allIDs {
 		wc := classes[id]
 		wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, mandatoryProtectedPaths)
-		if len(ov.ProtectedPaths) > 0 {
-			wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, ov.ProtectedPaths)
+		if len(globalProtected) > 0 {
+			wc.Scope.ProtectedPaths = appendUniqueStrings(wc.Scope.ProtectedPaths, globalProtected)
 		}
 		if err := wc.Validate(); err != nil {
 			return nil, fmt.Errorf("workclass overlay: %w", err)
@@ -220,9 +279,50 @@ func ParseOverlay(raw []byte) (*Catalog, error) {
 		version:              version,
 		node:                 node,
 		planningStore:        ps,
-		globalProtectedPaths: slices.Clone(ov.ProtectedPaths),
+		globalProtectedPaths: slices.Clone(globalProtected),
 		classes:              classes,
 	}, nil
+}
+
+func validateTenantBudgetCeilings(baseWC WorkClass, bp *budgetPatch) error {
+	if bp == nil {
+		return nil
+	}
+	if bp.MaxUSD != nil && baseWC.Budget.MaxUSD > 0 && *bp.MaxUSD > baseWC.Budget.MaxUSD {
+		return fmt.Errorf("workclass overlay: workclass %q: budget.max_usd %g exceeds base ceiling %g", baseWC.ID, *bp.MaxUSD, baseWC.Budget.MaxUSD)
+	}
+	if bp.MaxWallClock != nil && baseWC.Budget.MaxWallClock > 0 && *bp.MaxWallClock > baseWC.Budget.MaxWallClock {
+		return fmt.Errorf("workclass overlay: workclass %q: budget.max_wall_clock %s exceeds base ceiling %s", baseWC.ID, bp.MaxWallClock.Duration(), baseWC.Budget.MaxWallClock.Duration())
+	}
+	if bp.MaxRetries != nil && baseWC.Budget.MaxRetries > 0 && *bp.MaxRetries > baseWC.Budget.MaxRetries {
+		return fmt.Errorf("workclass overlay: workclass %q: budget.max_retries %d exceeds base ceiling %d", baseWC.ID, *bp.MaxRetries, baseWC.Budget.MaxRetries)
+	}
+	if bp.MaxOpenPRs != nil && baseWC.Budget.MaxOpenPRs > 0 && *bp.MaxOpenPRs > baseWC.Budget.MaxOpenPRs {
+		return fmt.Errorf("workclass overlay: workclass %q: budget.max_open_prs %d exceeds base ceiling %d", baseWC.ID, *bp.MaxOpenPRs, baseWC.Budget.MaxOpenPRs)
+	}
+	if bp.MaxSpawnDepth != nil && baseWC.Budget.MaxSpawnDepth > 0 && *bp.MaxSpawnDepth > baseWC.Budget.MaxSpawnDepth {
+		return fmt.Errorf("workclass overlay: workclass %q: budget.max_spawn_depth %d exceeds base ceiling %d", baseWC.ID, *bp.MaxSpawnDepth, baseWC.Budget.MaxSpawnDepth)
+	}
+	if bp.Concurrency != nil && baseWC.Budget.Concurrency > 0 && *bp.Concurrency > baseWC.Budget.Concurrency {
+		return fmt.Errorf("workclass overlay: workclass %q: budget.concurrency %d exceeds base ceiling %d", baseWC.ID, *bp.Concurrency, baseWC.Budget.Concurrency)
+	}
+	return nil
+}
+
+func patternWeakensFloor(rem string, floor []string) bool {
+	lowerRem := strings.ToLower(strings.TrimSpace(rem))
+	for _, basePat := range floor {
+		lowerBase := strings.ToLower(strings.TrimSpace(basePat))
+		if lowerRem == lowerBase {
+			return true
+		}
+		if prefix, ok := strings.CutSuffix(lowerBase, "/**"); ok {
+			if lowerRem == prefix || strings.HasPrefix(lowerRem, prefix+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validatePlanningStore(p *planningStorePatch) (*PlanningStoreConfig, error) {
@@ -266,7 +366,7 @@ func validatePlanningStore(p *planningStorePatch) (*PlanningStoreConfig, error) 
 	}, nil
 }
 
-func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
+func applyWorkClassPatch(base WorkClass, p workClassPatch, protectedFloor []string) (WorkClass, error) {
 	wc := base.Clone()
 	if p.Description != nil {
 		wc.Description = *p.Description
@@ -339,6 +439,9 @@ func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
 			if isMandatoryProtectedPath(rem) {
 				return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: hard invariant violation: cannot remove mandatory protected_paths pattern %q", wc.ID, rem)
 			}
+			if len(protectedFloor) > 0 && patternWeakensFloor(rem, protectedFloor) {
+				return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: cannot weaken base or mandatory protected_paths pattern %q", wc.ID, rem)
+			}
 		}
 		if p.Scope.ProtectedPaths != nil {
 			for _, pat := range *p.Scope.ProtectedPaths {
@@ -346,9 +449,13 @@ func applyWorkClassPatch(base WorkClass, p workClassPatch) (WorkClass, error) {
 					return WorkClass{}, fmt.Errorf("workclass overlay: workclass %q: invalid protected_paths glob %q: %w", wc.ID, pat, err)
 				}
 			}
-			// Union semantics: overlays never need to copy mandatory base
-			// patterns verbatim, and mandatory boundaries are always retained.
-			wc.Scope.ProtectedPaths = appendUniqueStrings(mandatoryProtectedPaths, *p.Scope.ProtectedPaths)
+			// Union semantics: overlays never need to copy mandatory or base
+			// patterns verbatim, and protected boundaries are always retained.
+			floor := mandatoryProtectedPaths
+			if len(protectedFloor) > 0 {
+				floor = protectedFloor
+			}
+			wc.Scope.ProtectedPaths = appendUniqueStrings(floor, *p.Scope.ProtectedPaths)
 		}
 		if len(p.Scope.RemoveProtectedPaths) > 0 {
 			filtered := make([]string, 0, len(wc.Scope.ProtectedPaths))

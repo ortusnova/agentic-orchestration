@@ -125,7 +125,7 @@ func TestHatchetStepsEnforceWorkflowIsolationAndHumanWait(t *testing.T) {
 		Payload: map[string]any{
 			"input": map[string]any{
 				"repository":       "ortusnova/agentic-orchestration",
-				"target_paths":     []string{"deploy/environments/metal.yml"},
+				"target_paths":     []string{"deploy/environments/prod.yml"},
 				"verification_env": "dev",
 				"env_mode":         "vm",
 			},
