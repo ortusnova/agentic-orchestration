@@ -77,7 +77,7 @@ type FactoryStateConfig struct {
 	TenantHatchetMap map[string]string `json:"tenant_hatchet_map,omitempty"`
 	// ListHatchetRunsFn optionally delegates Hatchet run listing to the control
 	// plane's canonical ports.Orchestrator adapter.
-	ListHatchetRunsFn func(ctx context.Context, tenantID, status, workflowID string, limit int) (any, error) `json:"-"`
+	ListHatchetRunsFn func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error) `json:"-"`
 
 	// EgressUsage configures read-only spend queries via HTTP or in-process callback.
 	EgressUsageURL            string `json:"egress_usage_url,omitempty"`
@@ -118,7 +118,7 @@ type factoryClient struct {
 	hatchetTenant     string
 	hatchetToken      string
 	tenantHatchetMap  map[string]string
-	listHatchetRunsFn func(ctx context.Context, tenantID, status, workflowID string, limit int) (any, error)
+	listHatchetRunsFn func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error)
 
 	egressUsageURL            *url.URL
 	egressUsageToken          string
@@ -1168,7 +1168,13 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args m
 		return nil, err
 	}
 	if c.listHatchetRunsFn != nil {
-		return c.listHatchetRunsFn(ctx, tid, statusFilter, workflowID, limit)
+		if hatchetTenant == "" {
+			return nil, fmt.Errorf("%w: hatchet_tenant is not configured", ErrBadArgs)
+		}
+		if strings.Contains(hatchetTenant, "..") || strings.ContainsAny(hatchetTenant, `/\?#%`+" \t\r\n") {
+			return nil, fmt.Errorf("%w: invalid tenant %q", ErrBadArgs, hatchetTenant)
+		}
+		return c.listHatchetRunsFn(ctx, hatchetTenant, tid, statusFilter, workflowID, limit)
 	}
 	if c.hatchetURL == nil {
 		return unconfiguredBackend("hatchet", "hatchet backend is not configured"), nil

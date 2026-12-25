@@ -360,14 +360,22 @@ func (c *HatchetClient) GetTaskLogTail(ctx context.Context, taskID string, maxBy
 
 // RunListOptions filters ListRunsFiltered queries against Hatchet v1.
 type RunListOptions struct {
-	TenantID     string
-	Status       string
-	WorkflowName string
-	Limit        int
+	// HatchetTenant optionally overrides the Hatchet API tenant path segment
+	// (for example from a per-tenant TenantHatchetMap). Defaults to c.tenant.
+	HatchetTenant string
+	// TenantID filters runs by additional_metadata=tenant_id:<tid> AND enforces
+	// defense-in-depth post-filtering on returned runs unless SkipTenantPostFilter is set.
+	TenantID             string
+	SkipTenantPostFilter bool
+	Status               string
+	WorkflowID           string
+	WorkflowName         string
+	Limit                int
 }
 
 // ListRunsFiltered fetches recent workflow runs filtered by optional tenant
-// additional_metadata, status, and workflow name.
+// additional_metadata, status, workflow ID, and workflow name, with
+// defense-in-depth tenant_id post-filtering when TenantID is set.
 func (c *HatchetClient) ListRunsFiltered(ctx context.Context, opts RunListOptions) ([]ports.WorkflowRunSummary, error) {
 	if c == nil {
 		return nil, errors.New("orchestrator: hatchet client is nil")
@@ -376,10 +384,16 @@ func (c *HatchetClient) ListRunsFiltered(ctx context.Context, opts RunListOption
 	if limit <= 0 || limit > MaxListRunsLimit {
 		limit = DefaultListRunsLimit
 	}
-	u, err := url.Parse(c.tenantStablePath("/workflow-runs"))
-	if err != nil {
-		return nil, err
+	hatchetTenant := strings.TrimSpace(opts.HatchetTenant)
+	if hatchetTenant == "" {
+		hatchetTenant = c.tenant
 	}
+	if !isSafePathSegment(hatchetTenant) {
+		return nil, fmt.Errorf("orchestrator: invalid hatchet tenant %q", hatchetTenant)
+	}
+	u := *c.baseURL
+	u.Path = strings.TrimRight(c.baseURL.Path, "/") + "/api/v1/stable/tenants/" + url.PathEscape(hatchetTenant) + "/workflow-runs"
+
 	nowFn := c.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -388,11 +402,15 @@ func (c *HatchetClient) ListRunsFiltered(ctx context.Context, opts RunListOption
 	q.Set("limit", strconv.Itoa(limit))
 	q.Set("since", nowFn().UTC().Add(-24*time.Hour).Format(time.RFC3339))
 	q.Set("only_tasks", "false")
-	if tid := strings.TrimSpace(opts.TenantID); tid != "" {
+	tid := strings.TrimSpace(opts.TenantID)
+	if tid != "" {
 		q.Add("additional_metadata", "tenant_id:"+tid)
 	}
 	if st := strings.TrimSpace(opts.Status); st != "" {
 		q.Add("statuses", strings.ToUpper(st))
+	}
+	if wfID := strings.TrimSpace(opts.WorkflowID); wfID != "" {
+		q.Set("workflow_ids", wfID)
 	}
 	if wf := strings.TrimSpace(opts.WorkflowName); wf != "" {
 		q.Set("workflow_name", wf)
@@ -403,7 +421,11 @@ func (c *HatchetClient) ListRunsFiltered(ctx context.Context, opts RunListOption
 	if err != nil {
 		return nil, err
 	}
-	return decodeWorkflowRunSummaries(data, limit), nil
+	postFilterTenant := ""
+	if tid != "" && !opts.SkipTenantPostFilter {
+		postFilterTenant = tid
+	}
+	return decodeWorkflowRunSummaries(data, limit, postFilterTenant), nil
 }
 
 // GetRunStatus fetches the current status of a Hatchet v1 workflow run via
@@ -588,7 +610,7 @@ func (c *HatchetClient) ListRuns(ctx context.Context, limit int) ([]ports.Workfl
 	return c.ListRunsFiltered(ctx, RunListOptions{Limit: limit})
 }
 
-func decodeWorkflowRunSummaries(data any, limit int) []ports.WorkflowRunSummary {
+func decodeWorkflowRunSummaries(data any, limit int, filterTenantID string) []ports.WorkflowRunSummary {
 	var rawRuns []any
 	switch v := data.(type) {
 	case map[string]any:
@@ -608,6 +630,9 @@ func decodeWorkflowRunSummaries(data any, limit int) []ports.WorkflowRunSummary 
 		}
 		m, ok := item.(map[string]any)
 		if !ok {
+			continue
+		}
+		if filterTenantID != "" && !hatchetRunMatchesTenant(m, filterTenantID) {
 			continue
 		}
 		id := mapString(m, "id")
@@ -635,6 +660,20 @@ func decodeWorkflowRunSummaries(data any, limit int) []ports.WorkflowRunSummary 
 		})
 	}
 	return out
+}
+
+func hatchetRunMatchesTenant(m map[string]any, tenantID string) bool {
+	if am, ok := m["additionalMetadata"].(map[string]any); ok {
+		if v, ok := am["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+	}
+	if inp, ok := m["input"].(map[string]any); ok {
+		if v, ok := inp["tenant_id"].(string); ok && strings.EqualFold(strings.TrimSpace(v), tenantID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *HatchetClient) tenantStablePath(suffix string) string {

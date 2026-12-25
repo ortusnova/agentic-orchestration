@@ -590,6 +590,34 @@ func TestFactoryStateMultiTenantIsolationAll7Tools(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestFactoryStateListHatchetRunsRespectsTenantHatchetMapWithInjectedLister(t *testing.T) {
+	var gotHatchetTenant, gotTenantID, gotWorkflowID string
+	auth := staticTenantAuth{tokens: map[string]Identity{
+		"tok-acme": {TenantID: "acme", Worker: "w1", Job: "j1"},
+	}}
+	srv, err := NewFactoryStateServer(FactoryStateConfig{
+		MultiTenant:      true,
+		Authenticator:    auth,
+		HatchetTenant:    "shared-default",
+		TenantHatchetMap: map[string]string{"acme": "hatchet-acme-dedicated"},
+		ListHatchetRunsFn: func(_ context.Context, hatchetTenant, tenantID, _, workflowID string, _ int) (any, error) {
+			gotHatchetTenant = hatchetTenant
+			gotTenantID = tenantID
+			gotWorkflowID = workflowID
+			return map[string]any{"configured": true, "available": true, "tenant": hatchetTenant, "runs": []any{}, "total": 0}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFactoryStateServer: %v", err)
+	}
+	if _, isErr, msg := callMCPTool(t, srv, "tok-acme", "list_hatchet_runs", map[string]any{"workflow_id": "wf-abc"}); isErr {
+		t.Fatalf("list_hatchet_runs failed: %s", msg)
+	}
+	if gotHatchetTenant != "hatchet-acme-dedicated" || gotTenantID != "acme" || gotWorkflowID != "wf-abc" {
+		t.Fatalf("injected lister got hatchetTenant=%q tenantID=%q workflowID=%q", gotHatchetTenant, gotTenantID, gotWorkflowID)
+	}
+}
+
 type funcPlanningProvider struct {
 	goalsFn func(ctx context.Context, status string, limit int) (any, error)
 	planFn  func(ctx context.Context, change, story string, limit int) (any, error)

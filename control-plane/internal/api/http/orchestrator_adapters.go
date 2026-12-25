@@ -322,17 +322,27 @@ func toPortWorkerLabelsFromAny(in map[string]map[string]any) map[string]ports.Wo
 
 // NewHatchetRunsLister returns a tenant-scoped Hatchet run lister backed by
 // orchestrator.HatchetClient for injection into romcp.FactoryStateConfig.
-func NewHatchetRunsLister(cfg HatchetClientConfig) (func(ctx context.Context, tenantID, status, workflowID string, limit int) (any, error), error) {
+func NewHatchetRunsLister(cfg HatchetClientConfig) (func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error), error) {
 	cl, err := newCanonicalHatchetClient(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, tenantID, status, workflowID string, limit int) (any, error) {
+	return func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error) {
+		targetHatchetTenant := strings.TrimSpace(hatchetTenant)
+		if targetHatchetTenant == "" {
+			targetHatchetTenant = cl.Tenant()
+		}
+		// Dedicated per-tenant Hatchet orgs (via TenantHatchetMap) isolate runs at
+		// the Hatchet tenant boundary; shared Hatchet tenants always enforce
+		// defense-in-depth tenant_id post-filtering.
+		dedicatedHatchetTenant := targetHatchetTenant != "" && cl.Tenant() != "" && !strings.EqualFold(targetHatchetTenant, cl.Tenant())
 		runs, err := cl.ListRunsFiltered(ctx, orchestrator.RunListOptions{
-			TenantID:     tenantID,
-			Status:       status,
-			WorkflowName: workflowID,
-			Limit:        limit,
+			HatchetTenant:        targetHatchetTenant,
+			TenantID:             tenantID,
+			SkipTenantPostFilter: dedicatedHatchetTenant,
+			Status:               status,
+			WorkflowID:           workflowID,
+			Limit:                limit,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("hatchet list runs: %w", err)
@@ -355,7 +365,7 @@ func NewHatchetRunsLister(cfg HatchetClientConfig) (func(ctx context.Context, te
 		return map[string]any{
 			"configured": true,
 			"available":  true,
-			"tenant":     cl.Tenant(),
+			"tenant":     targetHatchetTenant,
 			"runs":       out,
 			"total":      len(out),
 		}, nil
