@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
@@ -178,6 +179,9 @@ func (p *WebDAVProvider) resolveToken(ctx context.Context, binding Binding, spec
 	}
 	if p.tokenSource == nil {
 		return secret.Token{}, ErrMissingCredentials
+	}
+	if binding.TenantID != "" {
+		ctx = cp.WithTenantID(ctx, binding.TenantID)
 	}
 	tok, err := p.tokenSource.TokenForBinding(ctx, spec, mode)
 	if err != nil {

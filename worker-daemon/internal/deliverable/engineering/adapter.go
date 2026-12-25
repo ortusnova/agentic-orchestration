@@ -493,6 +493,7 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 	}
 	headSHA := session.Metadata["head_sha"]
 	ctx = WithEgressScope(ctx, EgressScope{
+		TenantID:     ws.TenantID,
 		Job:          spec.StoryID,
 		Attempt:      uint64(max(1, ws.Attempt)), // #nosec G115 -- max(1, ws.Attempt) is always positive
 		WorkstreamID: ws.WorkstreamID,
@@ -907,6 +908,7 @@ func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.Workstream
 		return deliverable.ShipResult{}, err
 	}
 	ctx = WithEgressScope(ctx, EgressScope{
+		TenantID:     ws.TenantID,
 		Job:          spec.StoryID,
 		Attempt:      uint64(max(1, ws.Attempt)), // #nosec G115 -- max(1, ws.Attempt) is always positive
 		WorkstreamID: ws.WorkstreamID,

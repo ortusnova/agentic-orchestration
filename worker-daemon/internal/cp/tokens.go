@@ -25,6 +25,26 @@ const (
 	defaultSessionMintTTL   = 15 * time.Minute
 )
 
+type tenantIDCtxKey struct{}
+
+// WithTenantID attaches a tenant ID to ctx for downstream Control Plane clients.
+func WithTenantID(ctx context.Context, tenantID string) context.Context {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, tenantIDCtxKey{}, tid)
+}
+
+// TenantIDFromContext returns the tenant ID attached to ctx, if any.
+func TenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tid, _ := ctx.Value(tenantIDCtxKey{}).(string)
+	return strings.TrimSpace(tid)
+}
+
 // ErrTokenMintUnavailable indicates that Control Plane token minting is not
 // configured or failed closed.
 var ErrTokenMintUnavailable = errors.New("cp: token minting unavailable")

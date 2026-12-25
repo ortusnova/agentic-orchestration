@@ -799,6 +799,7 @@ type PreferredIntLabel struct {
 // eligibility tests; its three resource bounds are independent axes, each
 // a {min, max} pair that never says anything about a capability.
 type StepRequirements struct {
+	TenantID  string `json:"tenant_id,omitempty"`
 	DeployEnv string `json:"deploy_env"`
 	// WorkstreamID names the workstream, for logs and events.
 	WorkstreamID string `json:"workstream_id,omitempty"`

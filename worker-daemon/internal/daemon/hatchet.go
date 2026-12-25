@@ -30,6 +30,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -192,7 +193,10 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 
 	ckptStore := wopt.Checkpoints
 	if ckptStore == nil {
-		ckptStore = defaultCheckpointStore(cfg, cpHTTP)
+		ckptStore, err = defaultCheckpointStore(cfg, cpHTTP, log)
+		if err != nil {
+			return nil, err
+		}
 	}
 	intMgr := wopt.Interactive
 	if intMgr == nil {
@@ -564,6 +568,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		TokenFile:      controlTok,
 		IdentityHeader: cfg.ControlPlane.IdentityHeader,
 		WorkerID:       cfg.WorkerID,
+		TenantID:       cfg.Hatchet.TenantID,
 	}
 	bundles := &engineering.ControlPlaneBundles{Client: bundleClient}
 
@@ -591,7 +596,10 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		RepoDir: wsRoot,
 	}
 	machineFactory := defaultHatchetMachineFactory(cfg, backend)
-	ckptStore := defaultCheckpointStore(cfg, cpHTTP)
+	ckptStore, err := defaultCheckpointStore(cfg, cpHTTP, log)
+	if err != nil {
+		return nil, err
+	}
 
 	wopt := HatchetWorkerOptions{
 		TLS:         tlsConfig,
@@ -872,15 +880,20 @@ func sanitizeMachineSegment(s string) string {
 	return strings.ToLower(out)
 }
 
-func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client) workspace.CheckpointStore {
+func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client, log *slog.Logger) (workspace.CheckpointStore, error) {
 	baseURL := ""
+	defaultTenantID := ""
 	if cfg.Hatchet != nil {
 		baseURL = cmp.Or(cfg.Hatchet.BundlesURL, cfg.ControlPlane.URL)
+		defaultTenantID = strings.TrimSpace(cfg.Hatchet.TenantID)
 	} else {
 		baseURL = cfg.ControlPlane.URL
 	}
-	tokFile := resolveControlTokenFile(cfg)
-	if strings.TrimSpace(baseURL) != "" && strings.TrimSpace(tokFile) != "" {
+	baseURL = strings.TrimSpace(baseURL)
+	tokFile := strings.TrimSpace(resolveControlTokenFile(cfg))
+
+	switch {
+	case baseURL != "" && tokFile != "":
 		return &workspace.HTTPCheckpointStore{
 			Client: &cp.BundleClient{
 				BaseURL:        baseURL,
@@ -888,30 +901,99 @@ func defaultCheckpointStore(cfg config.Config, cpHTTP *http.Client) workspace.Ch
 				TokenFile:      tokFile,
 				IdentityHeader: cfg.ControlPlane.IdentityHeader,
 				WorkerID:       cfg.WorkerID,
+				TenantID:       defaultTenantID,
 			},
+			TenantID: defaultTenantID,
+		}, nil
+	case baseURL != "" && tokFile == "":
+		if log != nil {
+			log.Error("distributed checkpoint store URL configured without control token; refusing silent local-disk downgrade",
+				slog.String("bundles_url", baseURL),
+			)
 		}
-	}
-	return &workspace.DirCheckpointStore{
-		Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+		return nil, fmt.Errorf("daemon: distributed checkpoint store URL %q requires a control token (refusing silent node-local fallback)", baseURL)
+	case baseURL == "" && tokFile != "":
+		if log != nil {
+			log.Error("control token configured without distributed checkpoint store URL; refusing silent local-disk downgrade")
+		}
+		return nil, errors.New("daemon: control token configured without distributed checkpoint store URL (refusing silent node-local fallback)")
+	default:
+		// Explicit single-node local mode (neither remote Control Plane/Bundles URL nor token configured).
+		return &workspace.DirCheckpointStore{
+			Dir: filepath.Join(cfg.StateDir, "interactive-checkpoints"),
+		}, nil
 	}
 }
 
 func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, ckptStore workspace.CheckpointStore, cpHTTP *http.Client, log *slog.Logger) (*interactive.LeaseManager, error) {
-	providers := []workspace.WorkspaceProvider{
-		workspace.NewGitProvider(workspace.GitProviderConfig{Checkpoints: ckptStore}),
-		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
-	}
+	controlTok := resolveControlTokenFile(cfg)
+	var egressURL, acpURL, defaultTenantID, webdavPrefix string
 	webdavBase := cfg.ControlPlane.URL
-	var webdavPrefix string
 	if cfg.Hatchet != nil {
+		egressURL = cfg.Hatchet.EgressURL
+		defaultTenantID = strings.TrimSpace(cfg.Hatchet.TenantID)
 		webdavBase = cmp.Or(cfg.Hatchet.WebDAVURL, cfg.ControlPlane.URL)
 		webdavPrefix = cfg.Hatchet.WebDAVSpacePrefix
+		if cfg.Hatchet.ACPGateway != nil {
+			acpURL = cfg.Hatchet.ACPGateway.URL
+		}
+	}
+
+	tokenMinter := &cp.TokenMinter{
+		BaseURL:        cfg.ControlPlane.URL,
+		HTTP:           cpHTTP,
+		TokenFile:      controlTok,
+		IdentityHeader: cfg.ControlPlane.IdentityHeader,
+		WorkerID:       cfg.WorkerID,
+		TenantID:       defaultTenantID,
+	}
+
+	gitCfg := workspace.GitProviderConfig{
+		Checkpoints:    ckptStore,
+		EgressProxyURL: egressURL,
+		RequireEgress:  strings.TrimSpace(egressURL) != "",
+	}
+	if strings.TrimSpace(cfg.ControlPlane.URL) != "" && strings.TrimSpace(controlTok) != "" {
+		gitCfg.EgressTokenFunc = func(ctx context.Context, spec workspace.GitSpec, binding workspace.Binding) (string, error) {
+			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+				TenantID:   cmp.Or(strings.TrimSpace(binding.TenantID), defaultTenantID),
+				Job:        "git-" + sanitizeMachineSegment(cmp.Or(binding.SessionID, spec.RepoPath())),
+				Attempt:    1,
+				Flow:       "egress",
+				Principal:  strings.TrimSpace(binding.Principal),
+				SessionID:  strings.TrimSpace(binding.SessionID),
+				TTLSeconds: 900,
+			})
+			if merr != nil {
+				return "", merr
+			}
+			return resp.Token, nil
+		}
+	}
+
+	providers := []workspace.WorkspaceProvider{
+		workspace.NewGitProvider(gitCfg),
+		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
 	}
 	if strings.TrimSpace(webdavBase) != "" {
+		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Token, error) {
+			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+				TenantID:   cmp.Or(cp.TenantIDFromContext(ctx), defaultTenantID),
+				Job:        "webdav-" + sanitizeMachineSegment(spec.Space),
+				Attempt:    1,
+				Flow:       "webdav",
+				TTLSeconds: 900,
+			})
+			if merr != nil {
+				return secret.Token{}, merr
+			}
+			return secret.New(resp.Token), nil
+		})
 		webdavProv, err := workspace.NewWebDAVProvider(workspace.WebDAVConfig{
 			BaseURL:         webdavBase,
 			SpacePathPrefix: webdavPrefix,
 			HTTPClient:      cpHTTP,
+			TokenSource:     webdavTokenSource,
 			Logger:          log,
 		})
 		if err != nil {
@@ -921,7 +1003,6 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 	}
 	wsReg := workspace.NewRegistry(providers...)
 
-	controlTok := resolveControlTokenFile(cfg)
 	var (
 		leaser interactive.SandboxLeaser
 		broker interactive.BrokerStarter
@@ -944,22 +1025,6 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		if cfg.Backend == config.BackendK8sSandbox {
 			listenAddr = "0.0.0.0:7700"
 		}
-		var egressURL, acpURL, defaultTenantID string
-		if cfg.Hatchet != nil {
-			egressURL = cfg.Hatchet.EgressURL
-			defaultTenantID = cfg.Hatchet.TenantID
-			if cfg.Hatchet.ACPGateway != nil {
-				acpURL = cfg.Hatchet.ACPGateway.URL
-			}
-		}
-		sessionMinter := &cp.TokenMinter{
-			BaseURL:        cfg.ControlPlane.URL,
-			HTTP:           cpHTTP,
-			TokenFile:      controlTok,
-			IdentityHeader: cfg.ControlPlane.IdentityHeader,
-			WorkerID:       cfg.WorkerID,
-			TenantID:       defaultTenantID,
-		}
 		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
 			MachineLookup:   bl.Machine,
 			ListenAddr:      listenAddr,
@@ -967,8 +1032,8 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			EgressURL:       egressURL,
 			ACPURL:          acpURL,
 			SessionTokenFunc: func(ctx context.Context, spec interactive.BrokerSpec) (string, error) {
-				resp, merr := sessionMinter.Mint(ctx, cp.TokenMintRequest{
-					TenantID:     cmp.Or(strings.TrimSpace(spec.TenantID), strings.TrimSpace(defaultTenantID)),
+				resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
+					TenantID:     cmp.Or(strings.TrimSpace(spec.TenantID), defaultTenantID),
 					Job:          "interactive-" + sanitizeMachineSegment(spec.SessionID),
 					Attempt:      1,
 					Flow:         "session",

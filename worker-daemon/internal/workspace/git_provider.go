@@ -772,18 +772,23 @@ func restoreGitCheckpoint(ctx context.Context, targetDir string, blob []byte, ma
 	_ = tmpBundle.Close()
 	defer func() { _ = os.Remove(bundlePath) }()
 
+	if manifest.Branch == "" && manifest.HeadSHA == "" {
+		return fmt.Errorf("%w: checkpoint manifest requires branch or head_sha", ErrInvalidURI)
+	}
 	if manifest.Branch != "" {
 		if err := validateSafeGitRef(manifest.Branch); err != nil {
 			return fmt.Errorf("%w: invalid checkpoint branch %q", ErrInvalidURI, manifest.Branch)
+		}
+	}
+	if manifest.HeadSHA != "" {
+		if err := validateSafeGitRef(manifest.HeadSHA); err != nil {
+			return fmt.Errorf("%w: invalid checkpoint head_sha %q", ErrInvalidURI, manifest.HeadSHA)
 		}
 	}
 	if err := cloneGitRepo(ctx, bundlePath, manifest.Branch, targetDir, "", ""); err != nil {
 		return err
 	}
 	if manifest.HeadSHA != "" && manifest.Branch == "" {
-		if strings.HasPrefix(manifest.HeadSHA, "-") || !gitRefRe.MatchString(manifest.HeadSHA) {
-			return fmt.Errorf("%w: invalid checkpoint head_sha %q", ErrInvalidURI, manifest.HeadSHA)
-		}
 		if _, err := runGitOutput(ctx, targetDir, "checkout", "--detach", manifest.HeadSHA); err != nil {
 			return err
 		}

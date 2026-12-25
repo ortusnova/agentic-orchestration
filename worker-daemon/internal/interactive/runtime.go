@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -106,6 +107,32 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 	if l.cfg.WorkerID != "" {
 		labels[machine.LabelWorker] = l.cfg.WorkerID
 	}
+	if strings.TrimSpace(spec.TenantID) != "" {
+		labels["ao.tenant_id"] = strings.TrimSpace(spec.TenantID)
+	}
+	shareDir := spec.WorkspaceDir
+	var extraMounts []machine.Mount
+	if len(spec.Workspaces) > 0 {
+		for i, ws := range spec.Workspaces {
+			guestPath := strings.TrimSpace(ws.MountPath)
+			if guestPath == "" {
+				if i == 0 {
+					guestPath = machine.GuestWorkspace
+				} else {
+					guestPath = fmt.Sprintf("/workspace-%d", i)
+				}
+			}
+			if i == 0 && guestPath == machine.GuestWorkspace {
+				shareDir = ws.LocalDir
+				continue
+			}
+			extraMounts = append(extraMounts, machine.Mount{
+				Host:     ws.LocalDir,
+				Guest:    guestPath,
+				ReadOnly: ws.ReadOnly,
+			})
+		}
+	}
 	mspec := machine.Spec{
 		Name:    name,
 		Pack:    pack,
@@ -114,7 +141,8 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 		MemMiB:  l.cfg.DefaultMemMiB,
 		DiskGiB: l.cfg.DefaultDiskGiB,
 		Labels:  labels,
-		Share:   spec.WorkspaceDir,
+		Share:   shareDir,
+		Mounts:  extraMounts,
 		Nested:  spec.Nested,
 		Cgroup:  l.cfg.Cgroup,
 	}
@@ -435,6 +463,10 @@ func (c *ControlPlaneCallbacks) OnLeaseStarted(ctx context.Context, status Lease
 	if strings.TrimSpace(status.ViewerToken) != "" {
 		payload["viewer_token"] = strings.TrimSpace(status.ViewerToken)
 	}
+	if strings.TrimSpace(status.TenantID) != "" {
+		payload["tenant_id"] = strings.TrimSpace(status.TenantID)
+		ctx = cp.WithTenantID(ctx, status.TenantID)
+	}
 	if err := c.postSession(ctx, status.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease started callback failed",
 			slog.String("session_id", status.SessionID),
@@ -472,6 +504,10 @@ func (c *ControlPlaneCallbacks) OnLeaseEnded(ctx context.Context, result LeaseRe
 		"broker_url":     result.BrokerURL,
 		"checkpoint_ref": result.CheckpointRef,
 		"reason":         result.Reason,
+	}
+	if strings.TrimSpace(result.TenantID) != "" {
+		payload["tenant_id"] = strings.TrimSpace(result.TenantID)
+		ctx = cp.WithTenantID(ctx, result.TenantID)
 	}
 	if err := c.postSession(ctx, result.SessionID, "broker", payload); err != nil {
 		c.cfg.Log.Warn("control-plane lease ended callback failed",
@@ -532,6 +568,9 @@ func (c *ControlPlaneCallbacks) postSession(ctx context.Context, sessionID, acti
 	}
 	if c.cfg.IdentityHeader != "" && c.cfg.WorkerID != "" {
 		req.Header.Set(c.cfg.IdentityHeader, c.cfg.WorkerID)
+	}
+	if tid := cp.TenantIDFromContext(ctx); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	}
 	resp, err := c.cfg.HTTP.Do(req)
 	if err != nil {

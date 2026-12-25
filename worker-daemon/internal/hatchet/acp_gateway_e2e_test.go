@@ -23,6 +23,8 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 )
 
 var (
@@ -387,6 +389,8 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	e.deployEn = "prod"
 	cfg := f.config(e)
 
+	fb := &fakemachine.Backend{Dir: t.TempDir()}
+	var mseq int
 	scm := &realSCM{}
 	adapter := &engineering.Adapter{
 		Workspaces: &engineering.GitWorkspaces{Root: t.TempDir(), Bundles: seedBundle(t)},
@@ -397,6 +401,17 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 			Policy:          "build",
 			SandboxMode:     "tunnel",
 			FallbackCommand: []string{self, "fake-fallback"},
+			MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, spec engineering.StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
+				mseq++
+				m, merr := fb.Create(ctx, machine.Spec{Name: fmt.Sprintf("hatchet-acp-%s-%d", spec.StoryID, mseq)})
+				if merr != nil {
+					return nil, nil, merr
+				}
+				return m, func() {
+					_ = m.Stop(context.Background())
+					_ = m.Delete(context.Background())
+				}, nil
+			},
 		},
 		Gates: passingGate{},
 		SCM:   scm,

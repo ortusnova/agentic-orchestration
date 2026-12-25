@@ -7,9 +7,13 @@ package interactive
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -67,10 +71,17 @@ func (r LeaseRequest) EffectiveBindings() []workspace.Binding {
 				b.Mode = workspace.ModeReadWrite
 			}
 			if b.MountPath == "" {
-				b.MountPath = "/workspace"
+				if i == 0 {
+					b.MountPath = "/workspace"
+				} else {
+					b.MountPath = fmt.Sprintf("/workspace-%d", i)
+				}
 			}
 			if b.SessionID == "" {
 				b.SessionID = r.SessionID
+			}
+			if b.TenantID == "" {
+				b.TenantID = r.TenantID
 			}
 			if b.Principal == "" {
 				b.Principal = r.Principal
@@ -94,6 +105,7 @@ func (r LeaseRequest) EffectiveBindings() []workspace.Binding {
 		Mode:          mode,
 		MountPath:     "/workspace",
 		SessionID:     r.SessionID,
+		TenantID:      r.TenantID,
 		Principal:     r.Principal,
 		CheckpointRef: r.ResumeCheckpointRef,
 	}}
@@ -130,6 +142,139 @@ func TargetBackend(nested bool) string {
 	return hatchet.BackendGVisor
 }
 
+// SessionProfilePolicy constrains interactive session workspaces and runtime
+// capabilities fail-closed on the worker side, mirroring control-plane
+// filespolicy.SessionProfile and pkg/workclass policy rules.
+type SessionProfilePolicy struct {
+	Name           string
+	WorkClass      string
+	AllowedSchemes []string
+	AllowedModes   []workspace.Mode
+	AllowNested    bool
+	MaxWorkspaceMB int64
+	MaxBindings    int
+}
+
+// DefaultSessionProfilePolicies returns the canonical built-in session profile
+// policies aligned with control-plane filespolicy.DefaultSessionProfiles().
+func DefaultSessionProfilePolicies() map[string]SessionProfilePolicy {
+	allSchemes := []string{"files", "git", "scratch"}
+	rwModes := []workspace.Mode{workspace.ModeReadOnly, workspace.ModeReadWrite}
+	roOnly := []workspace.Mode{workspace.ModeReadOnly}
+	return map[string]SessionProfilePolicy{
+		"standard": {
+			Name:           "standard",
+			WorkClass:      workclass.PresetAutonomousFeature,
+			AllowedSchemes: allSchemes,
+			AllowedModes:   rwModes,
+			AllowNested:    false,
+			MaxWorkspaceMB: workspace.DefaultMaxWorkspaceMB,
+			MaxBindings:    8,
+		},
+		"nested": {
+			Name:           "nested",
+			WorkClass:      workclass.PresetAutonomousFeature,
+			AllowedSchemes: allSchemes,
+			AllowedModes:   rwModes,
+			AllowNested:    true,
+			MaxWorkspaceMB: workspace.DefaultMaxWorkspaceMB,
+			MaxBindings:    8,
+		},
+		"research": {
+			Name:           "research",
+			WorkClass:      workclass.PresetResearchSpike,
+			AllowedSchemes: allSchemes,
+			AllowedModes:   rwModes,
+			AllowNested:    false,
+			MaxWorkspaceMB: workspace.DefaultMaxWorkspaceMB,
+			MaxBindings:    8,
+		},
+		"readonly": {
+			Name:           "readonly",
+			WorkClass:      workclass.PresetOpsTriage,
+			AllowedSchemes: allSchemes,
+			AllowedModes:   roOnly,
+			AllowNested:    false,
+			MaxWorkspaceMB: workspace.DefaultMaxWorkspaceMB,
+			MaxBindings:    8,
+		},
+	}
+}
+
+// ErrPolicyDenied indicates that a LeaseRequest violated SessionProfile or WorkClass policy.
+var ErrPolicyDenied = errors.New("interactive: workspace policy denied")
+
+// ValidateWorkspacesAgainstPolicy validates req and all effective workspace
+// bindings fail-closed against the active SessionProfilePolicy map and
+// pkg/workclass.Catalog.
+func ValidateWorkspacesAgainstPolicy(req LeaseRequest, bindings []workspace.Binding, profiles map[string]SessionProfilePolicy, catalog *workclass.Catalog) error {
+	if len(profiles) == 0 {
+		profiles = DefaultSessionProfilePolicies()
+	}
+	profileName := strings.TrimSpace(req.Profile)
+	if profileName == "" {
+		return fmt.Errorf("%w: session profile is required", ErrPolicyDenied)
+	}
+	prof, ok := profiles[profileName]
+	if !ok {
+		return fmt.Errorf("%w: unknown session profile %q", ErrPolicyDenied, profileName)
+	}
+	if req.Nested && !prof.AllowNested {
+		return fmt.Errorf("%w: session profile %q forbids nested virtualization", ErrPolicyDenied, profileName)
+	}
+
+	wcID := strings.TrimSpace(req.Workclass)
+	if wcID == "" {
+		wcID = strings.TrimSpace(prof.WorkClass)
+	}
+	if wcID == workclass.WorkClassProdMutation {
+		return fmt.Errorf("%w: workclass %q is unconditionally forbidden", ErrPolicyDenied, wcID)
+	}
+	if wcID != "" && catalog != nil {
+		if _, found := catalog.Get(wcID); !found {
+			return fmt.Errorf("%w: unknown workclass %q", ErrPolicyDenied, wcID)
+		}
+	}
+
+	if prof.MaxBindings > 0 && len(bindings) > prof.MaxBindings {
+		return fmt.Errorf("%w: %d workspace bindings exceed profile %q max_bindings %d", ErrPolicyDenied, len(bindings), profileName, prof.MaxBindings)
+	}
+
+	seenMounts := make(map[string]struct{}, len(bindings))
+	for i, b := range bindings {
+		u, err := url.Parse(strings.TrimSpace(b.URI))
+		if err != nil || strings.TrimSpace(u.Scheme) == "" {
+			return fmt.Errorf("%w: binding[%d] has invalid URI %q", ErrPolicyDenied, i, b.URI)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if len(prof.AllowedSchemes) > 0 && !slices.Contains(prof.AllowedSchemes, scheme) {
+			return fmt.Errorf("%w: profile %q forbids workspace scheme %q", ErrPolicyDenied, profileName, scheme)
+		}
+		mode, err := workspace.ParseMode(string(b.Mode))
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrPolicyDenied, err)
+		}
+		if len(prof.AllowedModes) > 0 && !slices.Contains(prof.AllowedModes, mode) {
+			return fmt.Errorf("%w: profile %q forbids workspace mode %q", ErrPolicyDenied, profileName, mode)
+		}
+		if wcID == workclass.PresetOpsTriage && mode != workspace.ModeReadOnly {
+			return fmt.Errorf("%w: workclass %q forbids read-write workspace mode %q", ErrPolicyDenied, wcID, mode)
+		}
+		if prof.MaxWorkspaceMB > 0 && b.MaxWorkspaceMB > prof.MaxWorkspaceMB {
+			return fmt.Errorf("%w: binding[%d] max_workspace_mb %d exceeds profile %q limit %d", ErrPolicyDenied, i, b.MaxWorkspaceMB, profileName, prof.MaxWorkspaceMB)
+		}
+		mount := path.Clean(strings.TrimSpace(b.MountPath))
+		if mount == "" || mount == "." || !strings.HasPrefix(mount, "/") || strings.Contains(b.MountPath, "..") {
+			return fmt.Errorf("%w: binding[%d] invalid mount_path %q", ErrPolicyDenied, i, b.MountPath)
+		}
+		if _, dup := seenMounts[mount]; dup {
+			return fmt.Errorf("%w: duplicate workspace mount_path %q", ErrPolicyDenied, mount)
+		}
+		seenMounts[mount] = struct{}{}
+	}
+	return nil
+}
+
 // RouteRequirements builds the Hatchet placement requirements for an interactive
 // sandbox lease:
 //   - nested: false -> non-nested placement preferring the gVisor warm pool
@@ -137,6 +282,7 @@ func TargetBackend(nested bool) string {
 //   - nested: true  -> hard nested + smolvm placement routing to nested smolvm workers.
 func RouteRequirements(req LeaseRequest) hatchet.StepRequirements {
 	sr := hatchet.StepRequirements{
+		TenantID:          req.TenantID,
 		DeployEnv:         req.DeployEnv,
 		WorkstreamID:      req.SessionID,
 		Nested:            req.Nested,
@@ -152,6 +298,7 @@ func RouteRequirements(req LeaseRequest) hatchet.StepRequirements {
 // hibernated or stopped.
 type LeaseResult struct {
 	SessionID     string                 `json:"session_id"`
+	TenantID      string                 `json:"tenant_id,omitempty"`
 	State         LeaseState             `json:"state"`
 	Backend       string                 `json:"backend"`
 	WorkerID      string                 `json:"worker_id,omitempty"`
@@ -169,6 +316,7 @@ type LeaseResult struct {
 // LeaseStatus describes an active interactive sandbox lease hosted on this worker.
 type LeaseStatus struct {
 	SessionID     string     `json:"session_id"`
+	TenantID      string     `json:"tenant_id,omitempty"`
 	State         LeaseState `json:"state"`
 	Backend       string     `json:"backend"`
 	SandboxID     string     `json:"sandbox_id"`

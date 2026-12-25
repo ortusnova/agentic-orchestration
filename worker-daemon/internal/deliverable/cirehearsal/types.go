@@ -106,6 +106,7 @@ var (
 
 // RehearsalInput is the Hatchet step payload for ci-rehearsal:run_rehearsal.
 type RehearsalInput struct {
+	TenantID           string            `json:"tenant_id,omitempty"`
 	DeployEnv          string            `json:"deploy_env"`
 	WorkstreamID       string            `json:"workstream_id,omitempty"`
 	Repository         string            `json:"repository"`

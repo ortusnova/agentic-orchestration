@@ -84,6 +84,9 @@ type BundleClient struct {
 	// IdentityHeader and WorkerID optionally attach worker identity headers.
 	IdentityHeader string
 	WorkerID       string
+	// TenantID optionally scopes bundle and checkpoint requests via X-Tenant-ID.
+	// A tenant ID attached via WithTenantID(ctx, ...) takes precedence per call.
+	TenantID string
 	// Timeout bounds each HTTP request. Default: 2 minutes.
 	Timeout time.Duration
 }
@@ -137,7 +140,7 @@ func (c *BundleClient) Put(ctx context.Context, ns BundleNamespace, key string, 
 	if err != nil {
 		return BundleObjectMeta{}, err
 	}
-	c.setAuthHeaders(req, tok)
+	c.setAuthHeaders(ctx, req, tok)
 	ct := strings.TrimSpace(contentType)
 	if ct == "" {
 		ct = defaultBundleContentType
@@ -204,7 +207,7 @@ func (c *BundleClient) GetWithQuery(ctx context.Context, ns BundleNamespace, key
 	if err != nil {
 		return nil, BundleObjectMeta{}, err
 	}
-	c.setAuthHeaders(req, tok)
+	c.setAuthHeaders(ctx, req, tok)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, BundleObjectMeta{}, fmt.Errorf("cp: bundle get %s/%s: %w", ns, cleanKey, err)
@@ -262,7 +265,7 @@ func (c *BundleClient) Head(ctx context.Context, ns BundleNamespace, key string)
 	if err != nil {
 		return BundleObjectMeta{}, err
 	}
-	c.setAuthHeaders(req, tok)
+	c.setAuthHeaders(ctx, req, tok)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return BundleObjectMeta{}, fmt.Errorf("cp: bundle head %s/%s: %w", ns, cleanKey, err)
@@ -291,7 +294,7 @@ func (c *BundleClient) Delete(ctx context.Context, ns BundleNamespace, key strin
 	if err != nil {
 		return err
 	}
-	c.setAuthHeaders(req, tok)
+	c.setAuthHeaders(ctx, req, tok)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("cp: bundle delete %s/%s: %w", ns, cleanKey, err)
@@ -354,10 +357,15 @@ func (c *BundleClient) token(ctx context.Context) (string, error) {
 	return "", ErrBundleAuthRequired
 }
 
-func (c *BundleClient) setAuthHeaders(req *http.Request, tok string) {
+func (c *BundleClient) setAuthHeaders(ctx context.Context, req *http.Request, tok string) {
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if c.IdentityHeader != "" && c.WorkerID != "" {
 		req.Header.Set(c.IdentityHeader, c.WorkerID)
+	}
+	if tid := TenantIDFromContext(ctx); tid != "" {
+		req.Header.Set(HeaderTenantID, tid)
+	} else if tid := strings.TrimSpace(c.TenantID); tid != "" {
+		req.Header.Set(HeaderTenantID, tid)
 	}
 }
 

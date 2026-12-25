@@ -16,6 +16,7 @@ import (
 // one worker and resume transparently on any other worker in the pool.
 type HTTPCheckpointStore struct {
 	Client   *cp.BundleClient
+	TenantID string
 	MaxBytes int64
 }
 
@@ -31,6 +32,9 @@ func (s *HTTPCheckpointStore) Put(ctx context.Context, key string, data []byte) 
 	sum := sha256.Sum256(data)
 	prefix := sanitizeKeyPrefix(key)
 	ref := fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(sum[:12]))
+	if s.TenantID != "" && cp.TenantIDFromContext(ctx) == "" {
+		ctx = cp.WithTenantID(ctx, s.TenantID)
+	}
 	if _, err := s.Client.Put(ctx, cp.BundleNamespaceCheckpoints, ref, data, "application/octet-stream"); err != nil {
 		return "", fmt.Errorf("workspace: upload checkpoint %q: %w", ref, err)
 	}
@@ -49,6 +53,9 @@ func (s *HTTPCheckpointStore) Get(ctx context.Context, ref string) ([]byte, erro
 	clean := strings.TrimSpace(ref)
 	if !checkpointRefRe.MatchString(clean) || strings.Contains(clean, "..") {
 		return nil, fmt.Errorf("%w: invalid checkpoint ref %q", ErrPathTraversal, ref)
+	}
+	if s.TenantID != "" && cp.TenantIDFromContext(ctx) == "" {
+		ctx = cp.WithTenantID(ctx, s.TenantID)
 	}
 	data, _, err := s.Client.GetBytes(ctx, cp.BundleNamespaceCheckpoints, clean, s.MaxBytes)
 	if err != nil {
