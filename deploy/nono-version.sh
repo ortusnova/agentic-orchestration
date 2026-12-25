@@ -3,14 +3,15 @@
 # the release's SHA256SUMS.txt, also in nono's flake.nix after each release.
 # To move to a new release, change NONO_VERSION and both sums together;
 # `make -C deploy check-latest` says when a newer one is out.
-NONO_VERSION=0.82.0
+NONO_VERSION=0.84.0
 NONO_RELEASES=${NONO_RELEASES:-https://github.com/nolabs-ai/nono/releases/download}
+export NONO_OCI_IMAGE="ghcr.io/nolabs-ai/nono:0.84.0@sha256:a9597cbe13e04655a07cc139dd05bb8872c8664f35979d737212caf883f38c98"
 
 # nono_sha256 ARCH: the pinned sum of the archive for ARCH (uname -m).
 nono_sha256() {
   case $1 in
-    x86_64) echo 81d7a5616622dcf68ca0ed2b7e6b3af08c1216fb0c42dc6d7ecfbd2bbf2d3f50 ;;
-    aarch64) echo de16b663f1941b4ff8500f75f34d10a497ef1d1934281573888fb9e808dab53e ;;
+    x86_64) echo 2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85 ;;
+    aarch64) echo 537361bf7d6d442e393f7879c7dd0867a451141a0f7523857c5da068fe7a5d11 ;;
     *) return 1 ;;
   esac
 }
