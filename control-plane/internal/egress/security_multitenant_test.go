@@ -710,24 +710,35 @@ func TestRealtimeQuotasRunawayAndCorrelatedOTLP(t *testing.T) {
 		t.Fatalf("outbound Traceparent = %q, want trace %s with new child span", tpOut, inboundTraceID)
 	}
 
-	// Flush OTLP queue by checking captured traces.
+	// Flush OTLP queue by checking captured traces order-independently (async
+	// HTTP POSTs for the 101 upgrade and 429 runaway_loop may arrive in either order).
 	traces := otlp.waitTraces(t, 2)
-	resAttrs, scopeName, span1, spanAttrs1 := extractSpanFromTracePayload(t, traces[0])
-	if resAttrs["service.name"] != "ao-control-egress" || scopeName != "ao-control-egress" {
-		t.Fatalf("OTLP service/scope = (%v, %q), want ao-control-egress", resAttrs["service.name"], scopeName)
+	var runawayCount, normalCount int
+	for i, tr := range traces {
+		resAttrs, scopeName, span, spanAttrs := extractSpanFromTracePayload(t, tr)
+		if resAttrs["service.name"] != "ao-control-egress" || scopeName != "ao-control-egress" {
+			t.Fatalf("trace[%d] OTLP service/scope = (%v, %q), want ao-control-egress", i, resAttrs["service.name"], scopeName)
+		}
+		if span["name"] != "gen_ai.realtime" || span["traceId"] != inboundTraceID || span["parentSpanId"] != inboundParentID {
+			t.Fatalf("trace[%d] realtime span correlation mismatch: %+v", i, span)
+		}
+		if spanAttrs["tenant.id"] != "tenant-rt" || spanAttrs["workstream.id"] != "ws-rt" ||
+			spanAttrs["job.id"] != "job-rt" || spanAttrs["attempt"] != "3" ||
+			spanAttrs["deploy.env"] != "staging" || spanAttrs["gen_ai.request.model"] != "voice" {
+			t.Fatalf("trace[%d] realtime span attributes missing canonical labels: %+v", i, spanAttrs)
+		}
+		stopReason, hasStopReason := spanAttrs["egress.stop_reason"]
+		switch {
+		case stopReason == StopReasonRunawayLoop:
+			runawayCount++
+		case !hasStopReason || stopReason == "" || stopReason == nil:
+			normalCount++
+		default:
+			t.Fatalf("trace[%d] unexpected egress.stop_reason = %v", i, stopReason)
+		}
 	}
-	if span1["name"] != "gen_ai.realtime" || span1["traceId"] != inboundTraceID || span1["parentSpanId"] != inboundParentID {
-		t.Fatalf("realtime span correlation mismatch: %+v", span1)
-	}
-	if spanAttrs1["tenant.id"] != "tenant-rt" || spanAttrs1["workstream.id"] != "ws-rt" ||
-		spanAttrs1["job.id"] != "job-rt" || spanAttrs1["attempt"] != "3" ||
-		spanAttrs1["deploy.env"] != "staging" || spanAttrs1["gen_ai.request.model"] != "voice" {
-		t.Fatalf("realtime span attributes missing canonical labels: %+v", spanAttrs1)
-	}
-
-	_, _, _, spanAttrs2 := extractSpanFromTracePayload(t, traces[1])
-	if spanAttrs2["egress.stop_reason"] != StopReasonRunawayLoop {
-		t.Fatalf("blocked realtime span stop_reason = %v, want %s", spanAttrs2["egress.stop_reason"], StopReasonRunawayLoop)
+	if runawayCount != 1 || normalCount != 1 {
+		t.Fatalf("expected 1 normal realtime span and 1 runaway_loop span, got normal=%d runaway=%d", normalCount, runawayCount)
 	}
 
 	// Verify UsageSnapshotForTenant reflects the realtime request + breach.
