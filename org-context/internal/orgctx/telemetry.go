@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -151,14 +153,40 @@ func CorrelationFromContext(ctx context.Context) CorrelationAttrs {
 	return c
 }
 
+// TelemetryConfigError represents an invalid telemetry exporter configuration.
+type TelemetryConfigError struct {
+	Message string
+}
+
+func (e *TelemetryConfigError) Error() string { return e.Message }
+
 // TelemetryConfig configures the lightweight OTLP/HTTP trace exporter.
 type TelemetryConfig struct {
-	Endpoint    string
-	BearerToken string
-	DeployEnv   string
-	ServiceName string
-	HTTPClient  *http.Client
-	Logger      *slog.Logger
+	Endpoint     string
+	BearerToken  string
+	DeployEnv    string
+	ServiceName  string
+	CloseTimeout time.Duration
+	Redactor     *SecretRedactor
+	HTTPClient   *http.Client
+	Logger       *slog.Logger
+}
+
+// Validate checks TelemetryConfig fail-closed, rejecting invalid schemes or
+// embedded URL userinfo credentials.
+func (cfg TelemetryConfig) Validate() error {
+	ep := strings.TrimSpace(cfg.Endpoint)
+	if ep == "" {
+		return nil
+	}
+	u, err := url.Parse(ep)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return &TelemetryConfigError{Message: fmt.Sprintf("invalid otlp endpoint %q", cfg.Endpoint)}
+	}
+	if u.User != nil {
+		return &TelemetryConfigError{Message: "otlp endpoint must not contain embedded userinfo credentials"}
+	}
+	return nil
 }
 
 type exportedSpan struct {
@@ -177,12 +205,17 @@ type exportedSpan struct {
 // dependencies. A nil Tracer is safe to use and still creates/propagates W3C
 // traceparent contexts.
 type Tracer struct {
-	tracesURL   string
-	bearerToken string
-	deployEnv   string
-	serviceName string
-	client      *http.Client
-	logger      *slog.Logger
+	tracesURL    string
+	bearerToken  string
+	deployEnv    string
+	serviceName  string
+	closeTimeout time.Duration
+	redactor     *SecretRedactor
+	client       *http.Client
+	logger       *slog.Logger
+
+	drainCtx    context.Context
+	drainCancel context.CancelFunc
 
 	ch     chan exportedSpan
 	wg     sync.WaitGroup
@@ -191,10 +224,26 @@ type Tracer struct {
 }
 
 // NewTracer constructs a Tracer targeting an OTLP/HTTP endpoint (direct or
-// forwarded via ao-control). Returns nil when Endpoint is empty.
+// forwarded via ao-control). Returns nil when Endpoint is empty or invalid.
 func NewTracer(cfg TelemetryConfig) *Tracer {
 	ep := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
 	if ep == "" {
+		return nil
+	}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	red := cfg.Redactor
+	if red == nil {
+		red = NewSecretRedactor()
+	}
+	tok := strings.TrimSpace(cfg.BearerToken)
+	if tok != "" {
+		red.AddSecrets(tok)
+	}
+	if err := cfg.Validate(); err != nil {
+		log.Warn("org-context otlp: invalid endpoint configuration; disabling exporter", slog.String("error", red.ScrubText(err.Error())))
 		return nil
 	}
 	if !strings.HasSuffix(ep, "/v1/traces") {
@@ -208,22 +257,27 @@ func NewTracer(cfg TelemetryConfig) *Tracer {
 	if env == "" {
 		env = "unknown"
 	}
+	closeTimeout := cfg.CloseTimeout
+	if closeTimeout <= 0 {
+		closeTimeout = 5 * time.Second
+	}
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Second}
 	}
-	log := cfg.Logger
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
-	}
+	drainCtx, drainCancel := context.WithCancel(context.Background())
 	t := &Tracer{
-		tracesURL:   ep,
-		bearerToken: strings.TrimSpace(cfg.BearerToken),
-		deployEnv:   env,
-		serviceName: svc,
-		client:      hc,
-		logger:      log,
-		ch:          make(chan exportedSpan, 256),
+		tracesURL:    ep,
+		bearerToken:  tok,
+		deployEnv:    env,
+		serviceName:  svc,
+		closeTimeout: closeTimeout,
+		redactor:     red,
+		client:       hc,
+		logger:       log,
+		drainCtx:     drainCtx,
+		drainCancel:  drainCancel,
+		ch:           make(chan exportedSpan, 256),
 	}
 	t.wg.Go(t.loop)
 	return t
@@ -367,7 +421,8 @@ func (t *Tracer) enqueue(ev exportedSpan) {
 	}
 }
 
-// Close flushes queued spans and shuts down the background export worker.
+// Close flushes queued spans up to the bounded CloseTimeout deadline and shuts
+// down the background export worker cleanly.
 func (t *Tracer) Close() {
 	if t == nil {
 		return
@@ -378,11 +433,18 @@ func (t *Tracer) Close() {
 		close(t.ch)
 	}
 	t.mu.Unlock()
+
+	timer := time.AfterFunc(t.closeTimeout, t.drainCancel)
 	t.wg.Wait()
+	timer.Stop()
+	t.drainCancel()
 }
 
 func (t *Tracer) loop() {
 	for ev := range t.ch {
+		if t.drainCtx.Err() != nil {
+			return
+		}
 		t.sendSpan(ev)
 	}
 }
@@ -414,7 +476,11 @@ func (t *Tracer) buildPayload(ev exportedSpan) map[string]any {
 
 	status := map[string]any{"code": 1} // OK
 	if ev.errMsg != "" {
-		status = map[string]any{"code": 2, "message": ev.errMsg} // ERROR
+		msg := ev.errMsg
+		if t.redactor != nil {
+			msg = t.redactor.ScrubText(msg)
+		}
+		status = map[string]any{"code": 2, "message": msg} // ERROR
 	}
 
 	spanObj := map[string]any{
@@ -452,7 +518,7 @@ func (t *Tracer) sendSpan(ev exportedSpan) {
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.drainCtx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.tracesURL, bytes.NewReader(b)) // #nosec G704 -- operator-configured OTLP endpoint
 	if err != nil {
@@ -464,7 +530,11 @@ func (t *Tracer) sendSpan(ev exportedSpan) {
 	}
 	resp, err := t.client.Do(req) // #nosec G704 -- operator-configured OTLP endpoint
 	if err != nil {
-		t.logger.Warn("org-context otlp: trace export failed", slog.String("error", err.Error()))
+		errMsg := err.Error()
+		if t.redactor != nil {
+			errMsg = t.redactor.ScrubText(errMsg)
+		}
+		t.logger.Warn("org-context otlp: trace export failed", slog.String("error", errMsg))
 		return
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))

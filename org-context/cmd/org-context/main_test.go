@@ -174,6 +174,32 @@ func TestCLIIndexSubcommandAndConfigValidation(t *testing.T) {
 		t.Fatalf("expected exit 2 on invalid default-tenant-id, got %d (%s)", code, errBuf.String())
 	}
 
+	// Serve & index fail closed (exit 2) when --otlp-endpoint embeds userinfo credentials.
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{
+		"serve",
+		"--sqlite-path", dbPath,
+		"--no-embed",
+		"--otlp-endpoint", "https://user:secret@otlp.example:4318",
+	}, map[string]string{}, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "userinfo") {
+		t.Fatalf("expected exit 2 rejecting OTLP userinfo on serve, got %d (%s)", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{
+		"index",
+		"--sqlite-path", dbPath,
+		"--workdir", workdir,
+		"--source", "demo=" + repoDir,
+		"--no-embed",
+		"--otlp-endpoint", "https://user:secret@otlp.example:4318",
+	}, map[string]string{}, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "userinfo") {
+		t.Fatalf("expected exit 2 rejecting OTLP userinfo on index, got %d (%s)", code, errBuf.String())
+	}
+
 	// Version, help, and unknown subcommand.
 	out.Reset()
 	errBuf.Reset()

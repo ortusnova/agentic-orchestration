@@ -366,7 +366,8 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 
 		effectiveEmbedKey := embedKey
 		if embedAvailable && len(needTexts) > 0 {
-			vecs, eerr := w.embedder.Embed(ctx, needTexts)
+			embedCtx := WithCorrelation(ctx, CorrelationAttrs{TenantID: sp.TenantID})
+			vecs, eerr := w.embedder.Embed(embedCtx, needTexts)
 			if eerr != nil {
 				embedAvailable = false
 				effectiveEmbedKey = "none"

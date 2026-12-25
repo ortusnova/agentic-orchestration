@@ -435,7 +435,8 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 
 		effectiveEmbedKey := embedKey
 		if embedAvailable && len(needTexts) > 0 {
-			vecs, eerr := idx.embedder.Embed(ctx, needTexts)
+			embedCtx := WithCorrelation(ctx, CorrelationAttrs{TenantID: src.TenantID})
+			vecs, eerr := idx.embedder.Embed(embedCtx, needTexts)
 			if eerr != nil {
 				embedAvailable = false
 				effectiveEmbedKey = "none"

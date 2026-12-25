@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
@@ -533,5 +539,199 @@ func TestW3CTraceparentPropagationAndOTLPExport(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("OTLP trace payload missing %s:\n%s", want, joined)
 		}
+	}
+}
+
+type failingSearchStore struct {
+	ContextStore
+	err error
+}
+
+func (f *failingSearchStore) FTSSearch(context.Context, string, CallerACL, []string, int) ([]ScoredChunk, error) {
+	return nil, f.err
+}
+
+type correlationCapturingEmbedder struct {
+	mu      sync.Mutex
+	tenants []string
+}
+
+func (c *correlationCapturingEmbedder) ModelAlias() string { return "bge-m3" }
+func (c *correlationCapturingEmbedder) ExpectedDim() int   { return 3 }
+func (c *correlationCapturingEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, error) {
+	corr := CorrelationFromContext(ctx)
+	c.mu.Lock()
+	c.tenants = append(c.tenants, corr.TenantID)
+	c.mu.Unlock()
+	out := make([][]float64, len(texts))
+	for i := range texts {
+		out[i] = []float64{1, 0, 0}
+	}
+	return out, nil
+}
+
+func TestTelemetrySecurityScrubbingBoundedShutdownAndIndexerCorrelation(t *testing.T) {
+	// 1. TelemetryConfig.Validate and NewTracer reject embedded userinfo and invalid schemes.
+	for _, bad := range []string{
+		"https://user:secret-pass@otlp.example:4318",
+		"ftp://otlp.example:4318",
+		"not-a-url",
+	} {
+		cfg := TelemetryConfig{Endpoint: bad}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected TelemetryConfig.Validate(%q) to fail", bad)
+		}
+		if tr := NewTracer(cfg); tr != nil {
+			tr.Close()
+			t.Fatalf("expected NewTracer(%q) to return nil", bad)
+		}
+	}
+
+	// 2. MCP dispatchTool scrubs secrets from error messages before recording OTLP span status.
+	var (
+		mu       sync.Mutex
+		payloads []string
+	)
+	otlpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
+		payloads = append(payloads, buf.String())
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otlpSrv.Close()
+
+	baseStore, _ := NewSQLiteStore(":memory:", 3)
+	defer func() { _ = baseStore.Close() }()
+	_, _ = baseStore.Migrate(context.Background())
+
+	secretLiteral := "ultra-secret-db-token-999"
+	red := NewSecretRedactor(secretLiteral)
+	tr := NewTracer(TelemetryConfig{
+		Endpoint:   otlpSrv.URL,
+		DeployEnv:  "test",
+		Redactor:   red,
+		HTTPClient: otlpSrv.Client(),
+	})
+	auth := NewAuthenticator(AuthConfig{OperatorTokens: []string{"op-tok"}})
+	srv := NewMCPServer(ServerConfig{
+		Store: &failingSearchStore{
+			ContextStore: baseStore,
+			err:          errors.New("db failed with secret=" + secretLiteral + " dsn=postgres://u:pw1234@db:5432/ctx"),
+		},
+		Authenticator: auth,
+		Redactor:      red,
+		Tracer:        tr,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/mcp/org-context", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_org_context","arguments":{"query":"hello"}}}`))
+	req.Header.Set("Authorization", "Bearer op-tok")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	tr.Close()
+
+	mu.Lock()
+	joined := strings.Join(payloads, "\n")
+	mu.Unlock()
+	if strings.Contains(joined, secretLiteral) || strings.Contains(joined, "pw1234") {
+		t.Fatalf("OTLP span status leaked secret: %s", joined)
+	}
+	if !strings.Contains(joined, RedactedPlaceholder) {
+		t.Fatalf("expected [REDACTED] in OTLP error span: %s", joined)
+	}
+
+	// 3. Tracer.Close() bounds total drain time against a hung collector (not 256 * 5s).
+	unblock := make(chan struct{})
+	hungSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer hungSrv.Close()
+	defer close(unblock)
+
+	var logBuf bytes.Buffer
+	hungLogger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	hungTracer := NewTracer(TelemetryConfig{
+		Endpoint:     hungSrv.URL,
+		BearerToken:  "hung-secret-bearer-token",
+		CloseTimeout: 120 * time.Millisecond,
+		Logger:       hungLogger,
+		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+	})
+	for range 8 {
+		_, sp := hungTracer.StartSpan(context.Background(), "search_context", SpanKindServer, nil)
+		sp.End()
+	}
+	start := time.Now()
+	hungTracer.Close()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Tracer.Close() took %v on hung collector, want bounded shutdown (~120ms)", elapsed)
+	}
+	if strings.Contains(logBuf.String(), "hung-secret-bearer-token") {
+		t.Fatalf("tracer warning logs leaked bearer token: %s", logBuf.String())
+	}
+
+	// 4. GitContextIndexer and WebDAVSpaceIndexer propagate tenant correlation to Embedder.
+	tmp := t.TempDir()
+	origin := filepath.Join(tmp, "origin")
+	if err := os.MkdirAll(origin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = origin
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(origin, "README.md"), []byte("# Correlated\nhello\n"), 0o644)
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = origin
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@e.com", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@e.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	capEmb := &correlationCapturingEmbedder{}
+	gitIdx := NewGitContextIndexer(baseStore, capEmb, filepath.Join(tmp, "work"), nil, nil, nil)
+	if _, err := gitIdx.IndexSource(context.Background(), GitSourceConfig{
+		TenantID: "tenant-git", ID: "repo", RepoURL: origin, Branch: "main", ACLScope: ScopePublic,
+	}); err != nil {
+		t.Fatalf("Git IndexSource: %v", err)
+	}
+
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/dav/sp/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/dav/sp/note.md</d:href><d:propstat><d:prop><d:getetag>"v1"</d:getetag><d:getcontentlength>18</d:getcontentlength></d:prop></d:propstat></d:response>
+			</d:multistatus>`))
+		case http.MethodGet:
+			_, _ = w.Write([]byte("# Note\nhello dav\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer davSrv.Close()
+	davIdx := NewWebDAVSpaceIndexer(baseStore, capEmb, nil, nil, davSrv.Client(), nil)
+	if _, err := davIdx.IndexSpace(context.Background(), WebDAVSpaceConfig{
+		TenantID: "tenant-dav", SpaceID: "sp", WebDAVURL: davSrv.URL + "/dav/sp", OwnerPrincipal: "alice",
+	}); err != nil {
+		t.Fatalf("WebDAV IndexSpace: %v", err)
+	}
+
+	capEmb.mu.Lock()
+	gotTenants := append([]string(nil), capEmb.tenants...)
+	capEmb.mu.Unlock()
+	if len(gotTenants) != 2 || gotTenants[0] != "tenant-git" || gotTenants[1] != "tenant-dav" {
+		t.Fatalf("expected embedder correlation tenants [tenant-git tenant-dav], got %v", gotTenants)
 	}
 }

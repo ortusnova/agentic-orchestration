@@ -383,7 +383,7 @@ func (s *MCPServer) dispatchTool(ctx context.Context, name string, args map[stri
 	for _, k := range spoofingArgKeys {
 		if _, exists := args[k]; exists {
 			err := forbiddenToolError{msg: fmt.Sprintf("caller-supplied %q argument is forbidden", k)}
-			span.SetError(err)
+			span.SetError(errors.New(s.redactor.ScrubText(err.Error())))
 			return nil, err
 		}
 	}
@@ -402,7 +402,7 @@ func (s *MCPServer) dispatchTool(ctx context.Context, name string, args map[stri
 		err = badArgsError{msg: fmt.Sprintf("unknown tool %q", name)}
 	}
 	if err != nil {
-		span.SetError(err)
+		span.SetError(errors.New(s.redactor.ScrubText(err.Error())))
 		return nil, err
 	}
 	return res, nil

@@ -89,7 +89,8 @@ func run(ctx context.Context, args []string, env map[string]string, stdout, stde
 		var cfgErr *orgctx.EmbeddingConfigError
 		var idxCfgErr *orgctx.IndexerConfigError
 		var aclErr *orgctx.ACLError
-		if errors.As(err, &cfgErr) || errors.As(err, &idxCfgErr) || errors.As(err, &aclErr) || errors.Is(err, flag.ErrHelp) {
+		var telCfgErr *orgctx.TelemetryConfigError
+		if errors.As(err, &cfgErr) || errors.As(err, &idxCfgErr) || errors.As(err, &aclErr) || errors.As(err, &telCfgErr) || errors.Is(err, flag.ErrHelp) {
 			return 2
 		}
 		return 1
@@ -322,12 +323,18 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	if err != nil {
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
-	tracer := orgctx.NewTracer(orgctx.TelemetryConfig{
+	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, otlpTok)
+	telemetryCfg := orgctx.TelemetryConfig{
 		Endpoint:    otlpEndpoint,
 		BearerToken: otlpTok,
 		DeployEnv:   deployEnv,
+		Redactor:    redactor,
 		Logger:      logger,
-	})
+	}
+	if err := telemetryCfg.Validate(); err != nil {
+		return err
+	}
+	tracer := orgctx.NewTracer(telemetryCfg)
 	defer tracer.Close()
 
 	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, tracer)
@@ -340,7 +347,6 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	}
 	defer func() { _ = store.Close() }()
 
-	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, otlpTok)
 	gitIdx := orgctx.NewGitContextIndexer(store, embedder, workdir, env, redactor, logger)
 	davIdx := orgctx.NewWebDAVSpaceIndexer(store, embedder, env, redactor, nil, logger)
 
@@ -534,12 +540,18 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		return err
 	}
 
-	tracer := orgctx.NewTracer(orgctx.TelemetryConfig{
+	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, ctrlTok, opTok, proxySec, otlpTok)
+	telemetryCfg := orgctx.TelemetryConfig{
 		Endpoint:    otlpEndpoint,
 		BearerToken: otlpTok,
 		DeployEnv:   deployEnv,
+		Redactor:    redactor,
 		Logger:      logger,
-	})
+	}
+	if err := telemetryCfg.Validate(); err != nil {
+		return err
+	}
+	tracer := orgctx.NewTracer(telemetryCfg)
 	defer tracer.Close()
 
 	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, tracer)
@@ -554,7 +566,6 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 	defer func() { _ = store.Close() }()
 
 	auth := orgctx.NewAuthenticator(authCfg)
-	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, ctrlTok, opTok, proxySec, otlpTok)
 	mcpSrv := orgctx.NewMCPServer(orgctx.ServerConfig{
 		Store:            store,
 		Embedder:         embedder,

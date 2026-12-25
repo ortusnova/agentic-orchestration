@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -230,6 +231,55 @@ func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), "Engineering Docs") {
 		t.Fatalf("list_context_sources = %d %s", recList.Code, recList.Body.String())
 	}
+
+	// Regression: toolGetDoc resolves source_name via GetSource even when >200 sources
+	// exist in the store (would have been missed by ListSources(..., 200)), AND falls
+	// back safely to doc.SourceID when the parent source is outside caller ACL.
+	for i := range 210 {
+		sid := fmt.Sprintf("src-%03d", i)
+		if err := baseStore.UpsertSource(ctx, ContextSource{
+			TenantID: DefaultTenantID, ID: sid, Name: fmt.Sprintf("Source Name %03d", i), SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := baseStore.UpsertDocumentWithChunks(ctx, ContextDocument{
+		TenantID: DefaultTenantID, ID: "src-205:guide.md", SourceID: "src-205", ExternalID: "guide.md", Title: "Guide 205", ACLScope: ScopePublic, Namespace: "default",
+	}, []ContextChunk{{
+		ID: "src-205:guide.md::chunk-0", ChunkIndex: 0, Content: "Guide beyond 200 sources",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	spy.getSourceCalls = 0
+	spy.listSourcesCalls = 0
+	rec205 := sendRaw(http.MethodPost, opHdrs, []byte(`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_context_doc","arguments":{"doc_id":"src-205:guide.md"}}}`))
+	if rec205.Code != http.StatusOK || !strings.Contains(rec205.Body.String(), "Source Name 205") {
+		t.Fatalf("get_context_doc beyond 200 sources failed: %d %s", rec205.Code, rec205.Body.String())
+	}
+	if spy.getSourceCalls != 1 || spy.listSourcesCalls != 0 {
+		t.Fatalf("expected GetSource=1 ListSources=0 beyond 200 sources, got %d/%d", spy.getSourceCalls, spy.listSourcesCalls)
+	}
+
+	// Parent source is operator-private while path-ACL-overridden doc is public:
+	// non-operator user_proxy still retrieves the public doc and source_name safely
+	// falls back to doc.SourceID without leaking the private source's name.
+	if err := baseStore.UpsertSource(ctx, ContextSource{
+		TenantID: DefaultTenantID, ID: "priv-parent", Name: "Secret Internal Source Name", SourceType: "git", ACLScope: ScopeOperatorPrivate, Namespace: "default",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := baseStore.UpsertDocumentWithChunks(ctx, ContextDocument{
+		TenantID: DefaultTenantID, ID: "priv-parent:public-doc.md", SourceID: "priv-parent", ExternalID: "public-doc.md", Title: "Public Subdoc", ACLScope: ScopePublic, Namespace: "default",
+	}, []ContextChunk{{
+		ID: "priv-parent:public-doc.md::chunk-0", ChunkIndex: 0, Content: "Publicly readable excerpt",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	recFallback := sendRaw(http.MethodPost, aliceHdrs, []byte(`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"get_context_doc","arguments":{"doc_id":"priv-parent:public-doc.md"}}}`))
+	bodyFallback := recFallback.Body.String()
+	if recFallback.Code != http.StatusOK || !strings.Contains(bodyFallback, `\"source_name\":\"priv-parent\"`) || strings.Contains(bodyFallback, "Secret Internal Source Name") {
+		t.Fatalf("expected safe source_name fallback without leaking private source name: %d %s", recFallback.Code, bodyFallback)
+	}
 }
 
 func TestMatchGlobCaseInsensitiveAndLinearDPPerformance(t *testing.T) {
@@ -239,6 +289,8 @@ func TestMatchGlobCaseInsensitiveAndLinearDPPerformance(t *testing.T) {
 		path string
 		want bool
 	}{
+		{"*.md", "README.MD", true},
+		{"docs/**/01.md", "DOCS/ADR/01.MD", true},
 		{".env", ".ENV", true},
 		{".env", "config/.Env", true},
 		{"*.env", "deploy/PROD.ENV", true},
@@ -269,22 +321,44 @@ func TestMatchGlobCaseInsensitiveAndLinearDPPerformance(t *testing.T) {
 }
 
 func TestArbitraryEmbedAliasesAndEmbeddingEdgeCases(t *testing.T) {
-	// Any valid logical alias matching reEmbedAlias is accepted.
-	for _, alias := range []string{"embed", "local", "bge-m3", "nomic-embed-text.v1", "qwen3_embed-8b"} {
-		c, err := NewEgressEmbeddingClient(EmbeddingConfig{
-			EgressURL:  "http://ao-control:7691",
-			ModelAlias: alias,
-			Dimensions: 768,
-		})
-		if err != nil || c.ModelAlias() != alias {
-			t.Fatalf("expected valid alias %q accepted, got err=%v", alias, err)
-		}
+	// Table-driven validation of arbitrary valid vs invalid logical model aliases.
+	aliasCases := []struct {
+		name      string
+		alias     string
+		wantAlias string
+		wantErr   bool
+	}{
+		{"empty_defaults_to_embed", "", DefaultEmbedModel, false},
+		{"embed", "embed", "embed", false},
+		{"local", "local", "local", false},
+		{"bge-m3", "bge-m3", "bge-m3", false},
+		{"text-embedding-3-large", "text-embedding-3-large", "text-embedding-3-large", false},
+		{"nomic-embed-text.v1", "nomic-embed-text.v1", "nomic-embed-text.v1", false},
+		{"qwen3_embed-8b", "qwen3_embed-8b", "qwen3_embed-8b", false},
+		{"reject_upper", "UPPER", "", true},
+		{"reject_mixed_case", "BadUpper", "", true},
+		{"reject_slash", "bad/alias", "", true},
+		{"reject_traversal", "../evil", "", true},
+		{"reject_leading_dash", "-leading", "", true},
+		{"reject_spaces", "has space", "", true},
 	}
-	// Invalid aliases rejected.
-	for _, bad := range []string{"BadUpper", "../escape", "-leading", "has space"} {
-		if _, err := NewEgressEmbeddingClient(EmbeddingConfig{EgressURL: "http://ao-control:7691", ModelAlias: bad}); err == nil {
-			t.Fatalf("expected invalid alias %q rejected", bad)
-		}
+	for _, tc := range aliasCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewEgressEmbeddingClient(EmbeddingConfig{
+				EgressURL:  "http://ao-control:7691",
+				ModelAlias: tc.alias,
+				Dimensions: 768,
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected invalid alias %q rejected", tc.alias)
+				}
+				return
+			}
+			if err != nil || c.ModelAlias() != tc.wantAlias {
+				t.Fatalf("expected alias %q -> %q, got client=%v err=%v", tc.alias, tc.wantAlias, c, err)
+			}
+		})
 	}
 	if _, err := NewEgressEmbeddingClient(EmbeddingConfig{EgressURL: "http://ao-control:7691", Dimensions: MaxEmbedDim + 1}); err == nil {
 		t.Fatal("expected oversized dimensions rejected")
