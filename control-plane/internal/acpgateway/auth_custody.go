@@ -195,10 +195,7 @@ func hasControlChars(s string) bool {
 
 func (g *Gateway) resolveCustodyTenant(r *http.Request, bodyTenant string) (string, int, string) {
 	ctxTenant := TenantIDFromContext(r.Context())
-	hdrTenant := strings.TrimSpace(r.Header.Get(HeaderTenantID))
-	if hdrTenant == "" {
-		hdrTenant = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
-	}
+	hdrTenant := requestTenantHeader(r)
 	bodyTenant = strings.TrimSpace(bodyTenant)
 
 	trusted := ctxTenant

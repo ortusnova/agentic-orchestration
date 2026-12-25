@@ -589,6 +589,7 @@ func (r *SandboxRegistry) DeleteIfMux(key SandboxKey, mux *TunnelMux) {
 	if mux == nil {
 		return
 	}
+	key = key.normalized("")
 	r.mu.Lock()
 	if e, ok := r.entries[key]; ok && e.mux == mux {
 		r.purgeLocked(key, e)

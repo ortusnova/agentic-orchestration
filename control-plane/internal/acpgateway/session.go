@@ -512,6 +512,9 @@ func (g *Gateway) authorizeSessionAccess(ctx context.Context, pc PrincipalContex
 		if errors.Is(err, ErrOpenBaoNotFound) {
 			return CredentialAccess{}, http.StatusForbidden, fmt.Errorf("%w: no opted-in credential for %s/%s", ErrDelegationDenied, delUID, agent.EffectiveCredentialProvider())
 		}
+		if errors.Is(err, ErrMissingTenantID) {
+			return CredentialAccess{}, http.StatusForbidden, err
+		}
 		return CredentialAccess{}, http.StatusServiceUnavailable, fmt.Errorf("acp-gateway openbao: %w", err)
 	}
 	access, err := AuthorizeProviderAccess(pc, agent, &meta.OptIn)

@@ -1,13 +1,16 @@
 package acpgateway
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -559,5 +562,246 @@ func TestACPGatewayOTLPGenAIAttributesAndTraceParent(t *testing.T) {
 	prx.ServeHTTP(rr, cReq)
 	if rr.Code != http.StatusForbidden || strings.Contains(rr.Body.String(), "Antigravity") || !strings.Contains(rr.Body.String(), "configured provider allowlist") {
 		t.Fatalf("proxy refusal = %d %q, want 403 vendor-agnostic message", rr.Code, rr.Body.String())
+	}
+}
+
+func TestMultiTenantSandboxTunnelCloseCleansRegistryAndToken(t *testing.T) {
+	pol := &Policy{
+		DefaultPolicy: "default",
+		Agents: map[string]AgentConfig{
+			"pi": {
+				Provider:    "openai",
+				Adapter:     AdapterTypePiHTTP,
+				Driver:      DriverNamePiHTTP,
+				BillingMode: BillingModeAPI,
+				Models:      []string{"fast"},
+			},
+		},
+		Policies: map[string]PolicyTarget{
+			"default": {Agent: "pi", Model: "fast"},
+		},
+	}
+	gw, err := New(Config{
+		ControlToken:    "ctrl-secret",
+		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
+		MultiTenant:     true,
+		ControlPlaneURL: "http://127.0.0.1:1",
+		IdentityHeader:  "X-Pomerium-Claim-Email",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gw.Close)
+
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dialTunnel := func(token string) (net.Conn, int) {
+		conn, err := net.Dial("tcp", u.Host)
+		if err != nil {
+			t.Fatalf("dial tunnel: %v", err)
+		}
+		reqStr := "GET " + PathSandboxTunnel + "?dispatch_id=d-1&job_id=j-1&attempt=1 HTTP/1.1\r\n" +
+			"Host: " + u.Host + "\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: " + TunnelProtocol + "\r\n" +
+			"Authorization: Bearer ctrl-secret\r\n" +
+			"X-Pomerium-Claim-Email: worker-1\r\n" +
+			"X-Tenant-ID: tenant-alpha\r\n" +
+			HeaderSandboxToken + ": " + token + "\r\n\r\n"
+		if _, err := io.WriteString(conn, reqStr); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write upgrade request: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("read upgrade response: %v", err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			_ = resp.Body.Close()
+			_ = conn.Close()
+			return nil, resp.StatusCode
+		}
+		return conn, resp.StatusCode
+	}
+
+	conn1, status := dialTunnel("sbx-secret-one")
+	if status != http.StatusSwitchingProtocols {
+		t.Fatalf("first tunnel status = %d, want 101", status)
+	}
+
+	key := SandboxKey{TenantID: "tenant-alpha", DispatchID: "d-1", JobID: "j-1", Attempt: 1}
+	if !gw.sandboxes.HasActive(key) {
+		_ = conn1.Close()
+		t.Fatal("expected active tenant-scoped sandbox tunnel")
+	}
+
+	// Capture pointer to underlying sandboxEntry so we can verify sandboxToken is zeroed on close.
+	gw.sandboxes.mu.RLock()
+	entry := gw.sandboxes.entries[key]
+	gw.sandboxes.mu.RUnlock()
+	if entry == nil {
+		_ = conn1.Close()
+		t.Fatal("expected entry under tenant-qualified key in SandboxRegistry")
+	}
+
+	// Close the client side of the reverse tunnel; DeleteIfMux must immediately
+	// remove the tenant-scoped entry and zero sandboxToken.
+	_ = conn1.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !gw.sandboxes.HasActive(key) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if gw.sandboxes.HasActive(key) {
+		t.Fatal("tenant-scoped tunnel leaked in SandboxRegistry after close")
+	}
+	gw.sandboxes.mu.RLock()
+	tokCopy := append([]byte(nil), entry.sandboxToken...)
+	gw.sandboxes.mu.RUnlock()
+	if len(tokCopy) != 0 {
+		t.Fatalf("sandboxToken not wiped after tunnel close: %q", string(tokCopy))
+	}
+
+	// Immediate reconnect with the same key must succeed (no 409 Conflict from leaked entry).
+	conn2, status2 := dialTunnel("sbx-secret-two")
+	if status2 != http.StatusSwitchingProtocols {
+		t.Fatalf("reconnect tunnel status = %d, want 101 (leaked entry causes 409)", status2)
+	}
+	_ = conn2.Close()
+}
+
+func TestMultiTenantSandboxDeleteFailClosedAndHeaderConsistency(t *testing.T) {
+	pol := &Policy{
+		DefaultPolicy: "default",
+		Agents: map[string]AgentConfig{
+			"pi": {
+				Provider:    "openai",
+				Adapter:     AdapterTypePiHTTP,
+				Driver:      DriverNamePiHTTP,
+				BillingMode: BillingModeAPI,
+				Models:      []string{"fast"},
+			},
+		},
+		Policies: map[string]PolicyTarget{
+			"default": {Agent: "pi", Model: "fast"},
+		},
+	}
+	gw, err := New(Config{
+		ControlToken:    "ctrl-secret",
+		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
+		MultiTenant:     true,
+		ControlPlaneURL: "http://127.0.0.1:1",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gw.Close)
+
+	// Verify parsePrincipalContextFromRequest honors standard X-Tenant-ID as well as X-Ortus-Tenant-ID.
+	pReq := httptest.NewRequest(http.MethodGet, "/v1/session", nil)
+	pReq.Header.Set("X-Tenant-ID", "tenant-std")
+	if pc := parsePrincipalContextFromRequest(pReq); pc.TenantID != "tenant-std" {
+		t.Fatalf("parsePrincipalContextFromRequest X-Tenant-ID = %q, want tenant-std", pc.TenantID)
+	}
+
+	// Register HTTP sandbox via standard X-Tenant-ID header.
+	regBody := `{"dispatch_id":"d-del","job_id":"j-del","attempt":1,"endpoint_url":"http://pod.sandbox.svc.cluster.local:8080","sandbox_token":"sbx-del-tok"}`
+	postReq := httptest.NewRequest(http.MethodPost, PathSandboxRegister, strings.NewReader(regBody))
+	postReq.Header.Set("Authorization", "Bearer ctrl-secret")
+	postReq.Header.Set("X-Tenant-ID", "tenant-alpha")
+	postRR := httptest.NewRecorder()
+	gw.ServeHTTP(postRR, postReq)
+	if postRR.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/sandbox/register with X-Tenant-ID = %d %s, want 201", postRR.Code, postRR.Body.String())
+	}
+
+	// DELETE without tenant header MUST fail closed with 403 in MultiTenant mode.
+	delNoTenant := httptest.NewRequest(http.MethodDelete, PathSandboxRegister+"?dispatch_id=d-del&job_id=j-del&attempt=1", nil)
+	delNoTenant.Header.Set("Authorization", "Bearer ctrl-secret")
+	rrNoTenant := httptest.NewRecorder()
+	gw.ServeHTTP(rrNoTenant, delNoTenant)
+	if rrNoTenant.Code != http.StatusForbidden {
+		t.Fatalf("DELETE without tenant in MultiTenant = %d %s, want 403", rrNoTenant.Code, rrNoTenant.Body.String())
+	}
+
+	// DELETE with wrong tenant MUST fail with 403.
+	delWrong := httptest.NewRequest(http.MethodDelete, PathSandboxRegister+"?dispatch_id=d-del&job_id=j-del&attempt=1", nil)
+	delWrong.Header.Set("Authorization", "Bearer ctrl-secret")
+	delWrong.Header.Set("X-Tenant-ID", "tenant-beta")
+	rrWrong := httptest.NewRecorder()
+	gw.ServeHTTP(rrWrong, delWrong)
+	if rrWrong.Code != http.StatusForbidden {
+		t.Fatalf("DELETE cross-tenant = %d %s, want 403", rrWrong.Code, rrWrong.Body.String())
+	}
+
+	// DELETE with matching X-Tenant-ID MUST succeed with 200.
+	delOK := httptest.NewRequest(http.MethodDelete, PathSandboxRegister+"?dispatch_id=d-del&job_id=j-del&attempt=1", nil)
+	delOK.Header.Set("Authorization", "Bearer ctrl-secret")
+	delOK.Header.Set("X-Tenant-ID", "tenant-alpha")
+	rrOK := httptest.NewRecorder()
+	gw.ServeHTTP(rrOK, delOK)
+	if rrOK.Code != http.StatusOK {
+		t.Fatalf("DELETE matching tenant = %d %s, want 200", rrOK.Code, rrOK.Body.String())
+	}
+}
+
+func TestAuthorizeSessionAccessMapsMissingTenantIDTo403(t *testing.T) {
+	mockBao := newMockTenantOpenBaoServer(t)
+
+	pol := &Policy{
+		DefaultPolicy: "default",
+		Agents: map[string]AgentConfig{
+			"claude-personal": {
+				Provider:           "anthropic",
+				Driver:             DriverNameAgy,
+				Scope:              ScopePersonal,
+				CredentialProvider: "claude",
+				Models:             []string{"claude-sonnet-4"},
+			},
+		},
+		Policies: map[string]PolicyTarget{
+			"default": {Agent: "claude-personal", Model: "claude-sonnet-4"},
+		},
+	}
+	gw, err := New(Config{
+		ControlToken:    "ctrl-secret",
+		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
+		MultiTenant:     true,
+		ControlPlaneURL: "http://127.0.0.1:1",
+		OpenBao: OpenBaoConfig{
+			Addr:        mockBao.srv.URL,
+			Token:       "bao-tok",
+			MultiTenant: true,
+			AllowHTTP:   true,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gw.Close)
+
+	_, status, authErr := gw.authorizeSessionAccess(
+		context.Background(),
+		PrincipalContext{
+			Principal:   "service:autonomous",
+			DelegatedBy: "user:alice",
+			SessionMode: SessionModeAutonomous,
+			TenantID:    "", // Missing in MultiTenant mode
+		},
+		pol.Agents["claude-personal"],
+	)
+	if status != http.StatusForbidden || !errors.Is(authErr, ErrMissingTenantID) {
+		t.Fatalf("authorizeSessionAccess missing tenant = (%d, %v), want (403, ErrMissingTenantID)", status, authErr)
 	}
 }

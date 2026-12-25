@@ -730,8 +730,7 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	tenantID := cmp.Or(
 		TenantIDFromContext(r.Context()),
-		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
-		strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+		requestTenantHeader(r),
 		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
 	)
 	if g.multiTenant && tenantID == "" {
@@ -776,8 +775,7 @@ func (g *Gateway) serveBreakerReset(w http.ResponseWriter, r *http.Request) {
 	}
 	tenantID := cmp.Or(
 		TenantIDFromContext(r.Context()),
-		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
-		strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+		requestTenantHeader(r),
 		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
 	)
 	if g.multiTenant && tenantID == "" {
@@ -876,7 +874,7 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 		tenantID = grant.TenantID
 	} else {
-		candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), strings.TrimSpace(r.Header.Get(HeaderTenantID)))
+		candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), requestTenantHeader(r))
 		var ok bool
 		tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
 		if !ok {
@@ -890,6 +888,9 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Bind key.TenantID BEFORE reserving so the mux onClose callback passes the
+	// exact tenant-scoped map key to DeleteIfMux, preventing tunnel and token leaks.
+	key = key.normalized(tenantID)
 	pending, err := g.sandboxes.ReserveTunnelForTenant(key, worker, sandboxTok, tenantID, DefaultSandboxTTL)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -957,6 +958,7 @@ type registerSandboxRequest struct {
 }
 
 type deleteSandboxRequest struct {
+	TenantID   string `json:"tenant_id,omitempty"`
 	DispatchID string `json:"dispatch_id"`
 	JobID      string `json:"job_id"`
 	Attempt    uint64 `json:"attempt"`
@@ -1021,7 +1023,7 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		} else {
 			candidateTenant := cmp.Or(
 				TenantIDFromContext(r.Context()),
-				strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+				requestTenantHeader(r),
 				strings.TrimSpace(req.TenantID),
 			)
 			var ok bool
@@ -1061,11 +1063,21 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		if !g.authorizeSandboxRegisterScope(w, r, grant, key) {
 			return
 		}
-		deleteTenant := ""
+		var deleteTenant string
 		if grant != nil {
 			deleteTenant = grant.TenantID
+			if key.TenantID != "" && key.TenantID != deleteTenant {
+				writeJSONError(w, http.StatusForbidden, "requested tenant_id does not match authenticated token tenant")
+				return
+			}
 		} else {
-			deleteTenant = cmp.Or(TenantIDFromContext(r.Context()), strings.TrimSpace(r.Header.Get(HeaderTenantID)))
+			candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), requestTenantHeader(r), key.TenantID)
+			var ok bool
+			deleteTenant, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+			if !ok {
+				writeJSONError(w, http.StatusForbidden, "sandbox deletion lacks required tenant_id in multi-tenant mode")
+				return
+			}
 		}
 		deleted, forbidden := g.sandboxes.DeleteForTenant(key, deleteTenant)
 		if forbidden {
@@ -1158,6 +1170,7 @@ func parseDeleteSandboxKey(w http.ResponseWriter, r *http.Request) (SandboxKey, 
 		return SandboxKey{}, errors.New("trailing data in delete body")
 	}
 	key := SandboxKey{
+		TenantID:   strings.TrimSpace(req.TenantID),
 		DispatchID: strings.TrimSpace(req.DispatchID),
 		JobID:      strings.TrimSpace(req.JobID),
 		Attempt:    req.Attempt,
