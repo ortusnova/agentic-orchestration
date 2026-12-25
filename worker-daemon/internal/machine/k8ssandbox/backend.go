@@ -907,17 +907,8 @@ func archiveMountDir(root string) ([]byte, error) {
 			if err != nil {
 				return err
 			}
-			resolved := target
-			if !filepath.IsAbs(resolved) {
-				resolved = filepath.Join(filepath.Dir(p), resolved)
-			}
-			resolved = filepath.Clean(resolved)
-			if eval, eerr := filepath.EvalSymlinks(resolved); eerr == nil {
-				resolved = eval
-			}
-			within, rerr := filepath.Rel(realRoot, resolved)
-			if rerr != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("symlink %q escapes mount root %q", relSlash, root)
+			if err := validateMountSymlinkHops(realRoot, p, relSlash); err != nil {
+				return err
 			}
 			hdr := &tar.Header{
 				Name:     relSlash,
@@ -972,6 +963,59 @@ func archiveMountDir(root string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+const maxMountSymlinkHops = 40
+
+// validateMountSymlinkHops rejects host-absolute symlinks fail-closed and
+// iteratively chases relative symlink hops against realRoot with cycle and
+// max-hop guards so 1-hop and multi-hop dangling escapes cannot slip through.
+func validateMountSymlinkHops(realRoot, startPath, relLabel string) error {
+	cur := filepath.Clean(startPath)
+	seen := map[string]struct{}{cur: {}}
+	for range maxMountSymlinkHops {
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return fmt.Errorf("symlink %q: %w", relLabel, err)
+		}
+		if filepath.IsAbs(target) {
+			return fmt.Errorf("absolute symlink %q -> %q refused inside mount root", relLabel, target)
+		}
+		next := filepath.Clean(filepath.Join(filepath.Dir(cur), target))
+		if evalParent, perr := filepath.EvalSymlinks(filepath.Dir(next)); perr == nil {
+			next = filepath.Join(evalParent, filepath.Base(next))
+		}
+		within, rerr := filepath.Rel(realRoot, next)
+		if rerr != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink %q escapes mount root", relLabel)
+		}
+		info, lerr := os.Lstat(next)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				// Dangling endpoint stays strictly inside realRoot.
+				return nil
+			}
+			return fmt.Errorf("symlink %q: %w", relLabel, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if _, dup := seen[next]; dup {
+				return fmt.Errorf("symlink %q: symlink cycle detected", relLabel)
+			}
+			seen[next] = struct{}{}
+			cur = next
+			continue
+		}
+		realFinal, evalErr := filepath.EvalSymlinks(next)
+		if evalErr != nil {
+			return fmt.Errorf("symlink %q: %w", relLabel, evalErr)
+		}
+		withinFinal, rerr := filepath.Rel(realRoot, realFinal)
+		if rerr != nil || withinFinal == ".." || strings.HasPrefix(withinFinal, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink %q escapes mount root", relLabel)
+		}
+		return nil
+	}
+	return fmt.Errorf("symlink %q: too many symlink hops", relLabel)
 }
 
 // SyncShareToGuest copies a single file from the host share directory to

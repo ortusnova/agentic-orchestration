@@ -1,7 +1,7 @@
 package engineering
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,32 +39,81 @@ func (b *ControlPlaneBundles) FetchBundle(ctx context.Context, ws WorkstreamKey,
 	if err != nil {
 		return err
 	}
-	var query url.Values
 	if strings.TrimSpace(snapshotRef) == "" {
-		query = seedBundleQuery(firstNonEmpty(ws.Repository, ws.SourceRepo), ws.BaseBranch)
+		query := seedBundleQuery(firstNonEmpty(ws.Repository, ws.SourceRepo), ws.BaseBranch)
 		return b.streamToWithQuery(ctx, ns, key, query, w)
 	}
 	if b.Cache != nil {
-		sum := sha256.Sum256([]byte(string(ns) + ":" + key))
-		cacheKey := fabric.CacheKey{
-			Namespace: "bundles",
-			Name:      hex.EncodeToString(sum[:16]),
+		return b.fetchCachedSnapshot(ctx, ns, key, w)
+	}
+	return b.streamToWithQuery(ctx, ns, key, nil, w)
+}
+
+func (b *ControlPlaneBundles) fetchCachedSnapshot(ctx context.Context, ns cp.BundleNamespace, key string, w io.Writer) error {
+	// Enforce live Control-Plane authorization + tenant ownership and obtain
+	// the authoritative X-Content-SHA256 digest before consulting any cache tier.
+	meta, err := b.Client.Head(ctx, ns, key)
+	if err != nil {
+		if errors.Is(err, cp.ErrBundleMethodNotAllowed) {
+			return b.streamToWithQuery(ctx, ns, key, nil, w)
 		}
-		if _, err := b.Cache.Resolve(ctx, cacheKey, w); err == nil {
-			return nil
-		}
-		var buf bytes.Buffer
-		if err := b.streamToWithQuery(ctx, ns, key, nil, &buf); err != nil {
-			return err
-		}
-		payload := buf.Bytes()
-		_, _ = b.Cache.Publish(ctx, cacheKey, func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(payload)), nil
-		})
-		_, err := w.Write(payload)
 		return err
 	}
-	return b.streamToWithQuery(ctx, ns, key, query, w)
+	if meta.SHA256 == "" {
+		return b.streamToWithQuery(ctx, ns, key, nil, w)
+	}
+
+	tenantID := cmp.Or(cp.TenantIDFromContext(ctx), strings.TrimSpace(b.Client.TenantID))
+	sum := sha256.Sum256([]byte(tenantID + "\x00" + string(ns) + "\x00" + key))
+	cacheKey := fabric.CacheKey{
+		Namespace: "bundles",
+		Name:      hex.EncodeToString(sum[:16]),
+		Digest:    meta.SHA256,
+	}
+
+	// Stage through a temporary *os.File so a failing Resolve never leaves
+	// partial bytes in w, RAM stays bounded, and Linux FICLONE reflink works
+	// end-to-end on both Resolve and Publish.
+	stage, err := os.CreateTemp("", "ao-bundle-stage-*")
+	if err != nil {
+		return fmt.Errorf("engineering: create bundle cache staging file: %w", err)
+	}
+	stagePath := stage.Name()
+	defer func() {
+		_ = stage.Close()
+		_ = os.Remove(stagePath)
+	}()
+
+	if _, rerr := b.Cache.Resolve(ctx, cacheKey, stage); rerr == nil {
+		if _, err := stage.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("engineering: rewind cached bundle staging file: %w", err)
+		}
+		_, err = io.Copy(w, stage)
+		return err
+	}
+
+	// Clear any partial bytes written by a failed Resolve before streaming from Control Plane.
+	if err := stage.Truncate(0); err != nil {
+		return fmt.Errorf("engineering: truncate bundle staging file: %w", err)
+	}
+	if _, err := stage.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("engineering: rewind bundle staging file: %w", err)
+	}
+
+	if err := b.streamToWithQuery(ctx, ns, key, nil, stage); err != nil {
+		return err
+	}
+	if err := stage.Sync(); err != nil {
+		return fmt.Errorf("engineering: sync bundle staging file: %w", err)
+	}
+	_, _ = b.Cache.Publish(ctx, cacheKey, func() (io.ReadCloser, error) {
+		return os.Open(stagePath) // #nosec G304 -- private temp staging file created by os.CreateTemp above
+	})
+	if _, err := stage.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("engineering: rewind fetched bundle staging file: %w", err)
+	}
+	_, err = io.Copy(w, stage)
+	return err
 }
 
 // FetchSiblingBundle implements SiblingBundleFetcher for declarative sibling

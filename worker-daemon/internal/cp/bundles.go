@@ -53,6 +53,9 @@ var (
 	ErrBundleIntegrity = errors.New("cp: bundle sha256 integrity mismatch")
 	// ErrBundleAuthRequired indicates no bearer token was configured for bundle requests.
 	ErrBundleAuthRequired = errors.New("cp: bundle bearer token is required")
+	// ErrBundleMethodNotAllowed indicates the bundle server returned HTTP 405
+	// (e.g., HEAD not supported by an older or minimal bundle endpoint).
+	ErrBundleMethodNotAllowed = errors.New("cp: bundle method not allowed")
 
 	bundleKeySegRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	sha256HexRe    = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -392,6 +395,8 @@ func (c *BundleClient) statusErr(op string, ns BundleNamespace, key string, stat
 		return fmt.Errorf("%w: %s %s/%s: %s", ErrBundleIntegrity, op, ns, key, msg)
 	case http.StatusBadRequest:
 		return fmt.Errorf("%w: %s %s/%s: %s", ErrBundleInvalidKey, op, ns, key, msg)
+	case http.StatusMethodNotAllowed:
+		return fmt.Errorf("%w: %s %s/%s: %s", ErrBundleMethodNotAllowed, op, ns, key, msg)
 	default:
 		return fmt.Errorf("cp: bundle %s %s/%s: HTTP %d: %s", op, ns, key, status, msg)
 	}

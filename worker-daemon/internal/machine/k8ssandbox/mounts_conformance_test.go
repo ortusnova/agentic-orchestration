@@ -182,3 +182,94 @@ func TestK8sSandboxValidateMountsRejectsInvalidAndReservedPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestK8sSandboxArchiveMountDirSymlinkHygiene(t *testing.T) {
+	t.Parallel()
+
+	outsideSecret := filepath.Join(t.TempDir(), "host-secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("rejects host-absolute symlink outside root", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.Symlink(outsideSecret, filepath.Join(root, "abs-escape")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archiveMountDir(root); err == nil || !strings.Contains(err.Error(), "absolute symlink") {
+			t.Fatalf("expected absolute symlink refusal, got %v", err)
+		}
+	})
+
+	t.Run("rejects host-absolute symlink even pointing inside root", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		inFile := filepath.Join(root, "in.txt")
+		if err := os.WriteFile(inFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(inFile, filepath.Join(root, "abs-in")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archiveMountDir(root); err == nil || !strings.Contains(err.Error(), "absolute symlink") {
+			t.Fatalf("expected absolute symlink refusal, got %v", err)
+		}
+	})
+
+	t.Run("rejects 1-hop relative escaping symlink", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.Symlink("../../../../etc/passwd", filepath.Join(root, "one-hop")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archiveMountDir(root); err == nil || !strings.Contains(err.Error(), "escapes mount root") {
+			t.Fatalf("expected 1-hop escape refusal, got %v", err)
+		}
+	})
+
+	t.Run("rejects 2-hop dangling escaping symlink", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.Symlink("../../../../etc/nonexistent-secret", filepath.Join(root, "hop-b")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("hop-b", filepath.Join(root, "hop-a")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archiveMountDir(root); err == nil || !strings.Contains(err.Error(), "escapes mount root") {
+			t.Fatalf("expected 2-hop dangling escape refusal, got %v", err)
+		}
+	})
+
+	t.Run("rejects symlink cycle", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.Symlink("cyc-b", filepath.Join(root, "cyc-a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("cyc-a", filepath.Join(root, "cyc-b")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archiveMountDir(root); err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("expected symlink cycle refusal, got %v", err)
+		}
+	})
+
+	t.Run("allows safe in-mount relative symlink", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "sub"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "sub", "data.txt"), []byte("safe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("sub/data.txt", filepath.Join(root, "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archiveMountDir(root); err != nil {
+			t.Fatalf("expected safe relative symlink to succeed, got %v", err)
+		}
+	})
+}
