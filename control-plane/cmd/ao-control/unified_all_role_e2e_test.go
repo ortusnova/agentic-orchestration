@@ -348,15 +348,24 @@ func TestUnifiedAllRoleLiveE2EWithOIDCAndCLI(t *testing.T) {
 		t.Fatalf("POST /api/v1/flows = %d %s", stCode, string(raw))
 	}
 	wcPayload := map[string]any{
-		"id":              "wc-unified-a",
-		"name":            "unified-workclass-a",
-		"base_preset":     "autonomous-feature",
-		"max_budget_usd":  15.0,
-		"protected_paths": []string{".ael/**"},
+		"id":          "wc-unified-a",
+		"name":        "unified-workclass-a",
+		"description": "Tenant A hardened workclass overlay",
+		"config_json": `{"budget":{"max_usd":15},"scope":{"protected_paths":[".ael/**"]}}`,
 	}
 	// Approver WITHOUT MFA must be denied 403 on WorkClass creation.
 	if stCode, _ := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/catalog/workclasses", authHdr(jwtApprANoMFA), wcPayload); stCode != http.StatusForbidden {
 		t.Fatalf("POST /api/v1/catalog/workclasses without MFA = %d, want 403", stCode)
+	}
+	// Weakening overlay attempting to remove a mandatory protected path MUST fail closed 400.
+	weakeningWCPayload := map[string]any{
+		"id":          "wc-unified-weak",
+		"name":        "unified-workclass-weak",
+		"description": "Weakening overlay must be rejected",
+		"config_json": `{"scope":{"remove_protected_paths":[".github/CODEOWNERS"]}}`,
+	}
+	if stCode, raw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/catalog/workclasses", authHdr(jwtApprAMFA), weakeningWCPayload); stCode != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/catalog/workclasses weakening overlay = %d %s, want 400", stCode, string(raw))
 	}
 	if stCode, raw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/catalog/workclasses", authHdr(jwtApprAMFA), wcPayload); stCode != http.StatusCreated {
 		t.Fatalf("POST /api/v1/catalog/workclasses with MFA = %d %s", stCode, string(raw))
