@@ -926,6 +926,14 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 				errored = true
 				return
 			}
+			if s.gw != nil && s.gw.log != nil {
+				s.gw.log.Warn("acp-gateway session: request failed",
+					slog.String("method", msg.Method),
+					slog.String("tenant_id", s.tenantID),
+					slog.String("job_id", s.key.JobID),
+					slog.String("error", acpclient.RedactSecrets(handleErr.Error())),
+				)
+			}
 			if s.poolLease != nil && errors.Is(handleErr, acpclient.ErrProcess) {
 				s.poolFatal = true
 			}
