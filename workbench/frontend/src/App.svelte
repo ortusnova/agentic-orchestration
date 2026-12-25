@@ -3,7 +3,7 @@
   import ProjectsPage from "./components/ProjectsPage.svelte";
   import ProjectView from "./components/ProjectView.svelte";
   import { api } from "./lib/api";
-  import { session } from "./lib/identity.svelte";
+  import { session, setAvailableTenants, syncIdentityFromMe } from "./lib/identity.svelte";
   import { formatRoute, parseRoute, type Route } from "./lib/router";
 
   let signedIn: boolean | null = $state(null);
@@ -27,9 +27,15 @@
   async function start() {
     try {
       const me = await api.me();
-      session.identity = me.identity;
-      session.mode = me.mode;
+      syncIdentityFromMe(me);
       signedIn = true;
+      api.tenants()
+        .then((res) => {
+          if (Array.isArray(res?.tenants) && res.tenants.length > 0) {
+            setAvailableTenants(res.tenants);
+          }
+        })
+        .catch(() => {});
     } catch {
       session.identity = null;
       try {
@@ -41,7 +47,7 @@
     }
   }
   start();
-  api.about().then((a) => (session.about = a)).catch(() => {});
+  api.about().then((a) => { session.about = a; }).catch(() => {});
 </script>
 
 <svelte:window {onhashchange} />
@@ -56,13 +62,15 @@
 {#if signedIn === false}
   <Login mode={session.mode} error={signInError} onsignedin={start} />
 {:else if signedIn}
-  {#if route.name === "projects"}
-    <ProjectsPage />
-  {:else}
-    {#key route.slug}
-      <ProjectView slug={route.slug} page={route.page} bind:view={route.view} onmissing={() => (location.hash = "#/")} />
-    {/key}
-  {/if}
+  {#key session.activeTenant}
+    {#if route.name === "projects"}
+      <ProjectsPage />
+    {:else}
+      {#key route.slug}
+        <ProjectView slug={route.slug} page={route.page} bind:view={route.view} onmissing={() => (location.hash = "#/")} />
+      {/key}
+    {/if}
+  {/key}
 {/if}
 
 <style>

@@ -110,16 +110,13 @@ func (s *Schemas) Has(k string) bool {
 	return ok
 }
 
-// Version returns the declared schema_version for k, defaulting to 2 for
-// plan-graph when absent or SupportedVersions[k] otherwise.
+// Version returns the declared schema_version for k, defaulting to
+// SupportedVersions[k] when absent.
 func (s *Schemas) Version(k string) int {
 	if s != nil {
 		if v, ok := s.versions[k]; ok {
 			return v
 		}
-	}
-	if k == "plan-graph" {
-		return 2
 	}
 	return SupportedVersions[k]
 }

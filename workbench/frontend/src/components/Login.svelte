@@ -38,7 +38,7 @@
   {:else if mode === "proxy"}
     <div class="box">
       <h1>Plan workbench</h1>
-      <p>Authentication is managed by the access proxy. Reload after signing in through Authentik.</p>
+      <p>Authentication is managed by the access proxy. Reload after signing in through your identity provider.</p>
       {#if shown}<p class="error" role="alert">{shown}</p>{/if}
     </div>
   {:else}

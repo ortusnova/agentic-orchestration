@@ -106,7 +106,14 @@ func BuildGraph(store *LoadedStore, namesFor NamesFunc, schemas *Schemas) (*Grap
 			blocks = append(blocks, BlockEdge{Blocker: dep, Blocked: entry.Name})
 		}
 	}
-	epicDepth := dagDepths(planned, epicPreds)
+	epicDepth, epicCycle := dagDepths(planned, epicPreds)
+	if len(epicCycle) > 0 {
+		return nil, nil, []PlanError{newPlanError(
+			"cycle",
+			"changes depend on each other in a cycle: "+strings.Join(epicCycle, " -> "),
+			PlanFile, epicCycle[0], "", epicCycle...,
+		)}
+	}
 	replacedBy := Replacements(store)
 
 	for _, change := range planned {
@@ -158,7 +165,17 @@ func BuildGraph(store *LoadedStore, namesFor NamesFunc, schemas *Schemas) (*Grap
 				}
 			}
 		}
-		storyDepth := dagDepths(storyKeys, storyPreds)
+		storyDepth, storyCycle := dagDepths(storyKeys, storyPreds)
+		if len(storyCycle) > 0 {
+			first := storyCycle[0]
+			c, did, _ := strings.Cut(first, "/")
+			errs = append(errs, newPlanError(
+				"cycle",
+				"deliverables depend on each other in a cycle: "+strings.Join(storyCycle, " -> "),
+				bd.File, c, did, storyCycle...,
+			))
+			continue
+		}
 		reqLookup := RequirementLookup(store.Root, change)
 
 		for idx, d := range bd.Doc.Deliverables {
@@ -256,33 +273,55 @@ func BuildGraph(store *LoadedStore, namesFor NamesFunc, schemas *Schemas) (*Grap
 }
 
 // dagDepths computes the generation depth of each node in a DAG: 0 for nodes
-// with no blockers, else 1 + max depth of blockers.
-func dagDepths(nodes []string, preds map[string][]string) map[string]int {
+// with no blockers, else 1 + max depth of blockers. If a cycle is encountered,
+// it fails closed by returning the cycle members instead of masking it.
+func dagDepths(nodes []string, preds map[string][]string) (map[string]int, []string) {
 	depth := make(map[string]int, len(nodes))
 	visiting := make(map[string]bool, len(nodes))
+	var stack []string
+	var cycle []string
 	var compute func(n string) int
 	compute = func(n string) int {
+		if len(cycle) > 0 {
+			return 0
+		}
 		if d, ok := depth[n]; ok {
 			return d
 		}
 		if visiting[n] {
+			for idx, s := range stack {
+				if s == n {
+					cycle = slices.Clone(stack[idx:])
+					return 0
+				}
+			}
+			cycle = []string{n}
 			return 0
 		}
 		visiting[n] = true
+		stack = append(stack, n)
 		best := -1
 		for _, p := range preds[n] {
-			if pd := compute(p); pd > best {
+			pd := compute(p)
+			if len(cycle) > 0 {
+				return 0
+			}
+			if pd > best {
 				best = pd
 			}
 		}
+		stack = stack[:len(stack)-1]
 		visiting[n] = false
 		depth[n] = best + 1
 		return best + 1
 	}
 	for _, n := range nodes {
 		compute(n)
+		if len(cycle) > 0 {
+			return nil, cycle
+		}
 	}
-	return depth
+	return depth, nil
 }
 
 func epicBody(storeRoot, change string) string {

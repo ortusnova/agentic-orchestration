@@ -22,7 +22,10 @@ export function renderMarkdown(text: string): string {
   // A table scrolls sideways in its own box instead of crushing its columns.
   const html = (marked.parse(text) as string).trim()
     .replaceAll("<table>", '<div class="table-scroll"><table>').replaceAll("</table>", "</table></div>");
-  return DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "form", "input", "img"], FORBID_ATTR: ["style"] });
+  return DOMPurify.sanitize(html, {
+    FORBID_TAGS: ["style", "form", "input", "img", "svg", "math", "iframe"],
+    FORBID_ATTR: ["style"],
+  });
 }
 
 /** One line of Markdown (code spans, emphasis, links) as safe inline HTML, with no paragraph around it. */

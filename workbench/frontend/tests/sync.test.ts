@@ -185,19 +185,19 @@ describe("RBAC story approve, reject, and cancel API & ContextCard actions", () 
   it("approves all draft stories of an epic via RBAC story approve calls", async () => {
     approver();
     const doc = graph([
-      node("homelab-gate", { approval: "draft" }),
-      node("homelab-gate/a", { approval: "draft", plan_status: "draft" }),
-      node("homelab-gate/b", { approval: "draft", plan_status: "draft" }),
-      node("homelab-gate/no-spec", { approval: "draft", plan_status: "needs_spec", has_spec: false, covers: [] }),
+      node("example-gate", { approval: "draft" }),
+      node("example-gate/a", { approval: "draft", plan_status: "draft" }),
+      node("example-gate/b", { approval: "draft", plan_status: "draft" }),
+      node("example-gate/no-spec", { approval: "draft", plan_status: "needs_spec", has_spec: false, covers: [] }),
     ]);
     const sync = new FakeSync();
     const h = ctx(doc, sync);
     await settle();
-    h.select("homelab-gate");
+    h.select("example-gate");
     await settle();
     $<HTMLButtonElement>("[data-act='approve-epic']")!.click();
     await settle();
-    expect(sync.approved.map((x) => x.id)).toEqual(["homelab-gate/a", "homelab-gate/b"]);
+    expect(sync.approved.map((x) => x.id)).toEqual(["example-gate/a", "example-gate/b"]);
   });
 
   it("hides every RBAC story mutation action from a planner without approver role", async () => {

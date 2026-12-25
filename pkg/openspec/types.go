@@ -222,7 +222,7 @@ type TaskItem struct {
 	ID     string  `json:"id"`
 	Number *string `json:"number"`
 	Text   string  `json:"text"`
-	Kind   string  `json:"kind"` // "agent", "operator", or "metal"
+	Kind   string  `json:"kind"` // defaults to "agent"; any lowercase [tag] such as "operator" or "manual"
 	Done   bool    `json:"done"`
 	Line   int     `json:"line"`
 }
@@ -235,9 +235,10 @@ type TaskCountPair struct {
 
 // TaskCounts summarizes task completion by kind.
 type TaskCounts struct {
-	Agent    TaskCountPair `json:"agent"`
-	Operator TaskCountPair `json:"operator"`
-	Metal    TaskCountPair `json:"metal"`
+	Agent    TaskCountPair            `json:"agent"`
+	Operator TaskCountPair            `json:"operator"`
+	Metal    TaskCountPair            `json:"metal"`
+	ByKind   map[string]TaskCountPair `json:"by_kind,omitempty"`
 }
 
 // GoalDriftEntry describes one goal-to-change drift record from goals.yaml.

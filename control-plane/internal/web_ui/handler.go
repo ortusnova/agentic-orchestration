@@ -21,16 +21,21 @@ import (
 //go:embed all:dist
 var embeddedDist embed.FS
 
-// reservedPrefixes are control-plane API, MCP, and probe routes that must
-// never receive an SPA index.html fallback.
+// reservedPrefixes are control-plane API, MCP, WebSocket, and probe routes that
+// must never receive an SPA index.html fallback.
 var reservedPrefixes = []string{
 	"/api",
 	"/mcp",
 	"/v1",
+	"/ws",
 	"/healthz",
 	"/readyz",
 	"/metrics",
 }
+
+// contentSecurityPolicy enforces strict script/framing isolation while remaining
+// compatible with Vite/Svelte ES module bundles, inline style bindings, and WS/SSE.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 // staticExtensions are file extensions treated as missing static assets (404)
 // rather than client-side SPA routes when not found in the filesystem.
@@ -117,7 +122,9 @@ func NewHandler(fsys fs.FS) http.Handler {
 
 func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 }
 
 func hasUnsafePath(p string) bool {

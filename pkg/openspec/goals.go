@@ -6,11 +6,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"go.yaml.in/yaml/v4"
 )
 
 var goalsCandidates = []string{"goals.yaml", "openspec/goals.yaml"}
+
+func isTerminalNonDoneStatus(status string) bool {
+	switch status {
+	case "cancelled", "canceled", "deferred", "superseded":
+		return true
+	default:
+		return false
+	}
+}
 
 // DetectGoalsDrift compares goals.yaml (or openspec/goals.yaml) against the
 // store's active changes, reporting missing_linked_changes,
@@ -49,8 +56,8 @@ func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
 		}
 	}
 
-	var parsed any
-	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+	parsed, err := unmarshalStrictYAML(raw)
+	if err != nil {
 		return GoalsDrift{
 			Present:               true,
 			Path:                  &pathCopy,
@@ -61,7 +68,7 @@ func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
 			UnlinkedChanges:       []string{},
 		}
 	}
-	doc, ok := normalizeYAML(parsed).(map[string]any)
+	doc, ok := parsed.(map[string]any)
 	if !ok || doc == nil {
 		return GoalsDrift{
 			Present:               true,
@@ -84,6 +91,7 @@ func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
 	missingLinked := []GoalDriftEntry{}
 	doneActive := []GoalDriftEntry{}
 	linkedAll := make(map[string]struct{})
+	seenGoalIDs := make(map[string]struct{})
 
 	goals, _ := doc["goals"].([]any)
 	for _, item := range goals {
@@ -93,7 +101,21 @@ func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
 		}
 		gid := ""
 		if v := g["id"]; v != nil {
-			gid = fmt.Sprint(v)
+			gid = strings.TrimSpace(fmt.Sprint(v))
+		}
+		if gid != "" {
+			if _, dup := seenGoalIDs[gid]; dup {
+				return GoalsDrift{
+					Present:               true,
+					Path:                  &pathCopy,
+					HasDrift:              true,
+					Error:                 fmt.Sprintf("duplicate goal id %q", gid),
+					MissingLinkedChanges:  []GoalDriftEntry{},
+					DoneGoalActiveChanges: []GoalDriftEntry{},
+					UnlinkedChanges:       []string{},
+				}
+			}
+			seenGoalIDs[gid] = struct{}{}
 		}
 		status := ""
 		if v := g["status"]; v != nil {
@@ -111,12 +133,18 @@ func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
 			}
 			linkedAll[change] = struct{}{}
 			_, isActive := active[change]
-			if status == "done" {
+			switch {
+			case status == "done":
 				if isActive {
 					doneActive = append(doneActive, GoalDriftEntry{Goal: gid, Status: status, Change: change})
 				}
-			} else if !isActive {
-				missingLinked = append(missingLinked, GoalDriftEntry{Goal: gid, Status: status, Change: change})
+			case isTerminalNonDoneStatus(status):
+				// Terminal non-done goals (cancelled, deferred, superseded) are not
+				// expected to keep linked changes active and are not flagged as drift.
+			default:
+				if !isActive {
+					missingLinked = append(missingLinked, GoalDriftEntry{Goal: gid, Status: status, Change: change})
+				}
 			}
 		}
 	}

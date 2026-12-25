@@ -8,4 +8,4 @@
   export function setFleet(next: Fleet) { fleet = next; }
 </script>
 
-<WorkersPage {fleet} slug="homelab" />
+<WorkersPage {fleet} slug="example-app" />

@@ -72,7 +72,7 @@ function makeAttentionItem(partial: Partial<AttentionItem> & { id: string; kind:
     decision_command: "",
     workstream_id: "",
     gate_id: "",
-    project: "homelab",
+    project: "example-app",
     environment: "",
     url: "",
     metadata: {},
@@ -99,7 +99,7 @@ function fullAttentionInbox(): AttentionInbox {
       group: "runtime",
     }),
     makeAttentionItem({
-      id: "backlog:homelab:goals-drift",
+      id: "backlog:example-app:goals-drift",
       kind: "goals_drift",
       severity: "high",
       title: "Goals drift detected in goals.yaml",
@@ -116,8 +116,8 @@ function fullAttentionInbox(): AttentionInbox {
       },
     }),
     makeAttentionItem({
-      id: "backlog:homelab:draft-batch:alpha",
-      gate_id: "backlog:homelab:draft-batch:alpha",
+      id: "backlog:example-app:draft-batch:alpha",
+      gate_id: "backlog:example-app:draft-batch:alpha",
       kind: "draft_approval_batch",
       severity: "high",
       title: "Approve 2 unblocked draft story(s) in alpha",
@@ -131,7 +131,7 @@ function fullAttentionInbox(): AttentionInbox {
       },
     }),
     makeAttentionItem({
-      id: "backlog:homelab:needs-breakdown:upcoming-nb",
+      id: "backlog:example-app:needs-breakdown:upcoming-nb",
       kind: "needs_breakdown",
       severity: "high",
       title: "Break down change upcoming-nb (2 unchecked task(s))",
@@ -144,7 +144,7 @@ function fullAttentionInbox(): AttentionInbox {
       },
     }),
     makeAttentionItem({
-      id: "backlog:homelab:operator-task:alpha#1.1",
+      id: "backlog:example-app:operator-task:alpha#1.1",
       kind: "operator_task",
       severity: "high",
       title: "[operator] alpha#1.1: Rotate staging TLS certificate",
@@ -154,7 +154,7 @@ function fullAttentionInbox(): AttentionInbox {
       metadata: { id: "alpha#1.1", change: "alpha", kind: "operator", line: 3 },
     }),
     makeAttentionItem({
-      id: "backlog:homelab:metal-task:alpha#1.2",
+      id: "backlog:example-app:metal-task:alpha#1.2",
       kind: "metal_task",
       severity: "high",
       title: "[metal] alpha#1.2: Provision NVMe volume on worker-01",
@@ -186,22 +186,22 @@ function fullAttentionInbox(): AttentionInbox {
 describe("CNPG-backed automatic deliveries with PR and commit attribution", () => {
   const ghDelivery: HomeDelivery = {
     id: 1,
-    project: "homelab",
+    project: "example-app",
     plan_key: "alpha/s1",
     change: "alpha",
     story: "s1",
     label: "s1",
     story_title: "Deliver s1",
     forge_kind: "github",
-    repository: "ortusnova/homelab",
+    repository: "example-org/example-app",
     pr_number: 42,
-    pr_ref: "ortusnova/homelab#42",
-    pr_url: "https://github.com/ortusnova/homelab/pull/42",
+    pr_ref: "example-org/example-app#42",
+    pr_url: "https://github.com/example-org/example-app/pull/42",
     pr_title: "feat(alpha): s1",
     head_branch: "workstream/alpha--s1",
     merge_commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
     commit_short: "abcdef1",
-    commit_url: "https://github.com/ortusnova/homelab/commit/abcdef1234567890abcdef1234567890abcdef12",
+    commit_url: "https://github.com/example-org/example-app/commit/abcdef1234567890abcdef1234567890abcdef12",
     attribution: "branch",
     source: "webhook",
     merged_at: "2026-12-11T08:15:00Z",
@@ -210,22 +210,22 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
 
   const fjDelivery: HomeDelivery = {
     id: 2,
-    project: "homelab",
+    project: "example-app",
     plan_key: "alpha/s2",
     change: "alpha",
     story: "s2",
     label: "s2",
     story_title: "Deliver s2",
     forge_kind: "forgejo",
-    repository: "ortusnova/homelab",
+    repository: "example-org/example-app",
     pr_number: 43,
-    pr_ref: "ortusnova/homelab#43",
-    pr_url: "https://forge.example.com/ortusnova/homelab/pulls/43",
+    pr_ref: "example-org/example-app#43",
+    pr_url: "https://forge.example.com/example-org/example-app/pulls/43",
     pr_title: "feat(alpha): s2",
     head_branch: "feat/custom-branch",
     merge_commit_sha: "1234567890abcdef1234567890abcdef12345678",
     commit_short: "1234567",
-    commit_url: "https://forge.example.com/ortusnova/homelab/commit/1234567890abcdef1234567890abcdef12345678",
+    commit_url: "https://forge.example.com/example-org/example-app/commit/1234567890abcdef1234567890abcdef12345678",
     attribution: "trailer",
     source: "poll",
     merged_at: "2026-12-11T08:20:00Z",
@@ -241,11 +241,11 @@ describe("CNPG-backed automatic deliveries with PR and commit attribution", () =
 
     const row1 = $("[data-delivery='alpha/s1']")!;
     expect(row1.dataset.deliveryAttribution).toBe("branch");
-    const pr1 = row1.querySelector<HTMLAnchorElement>("[data-delivery-pr='ortusnova/homelab#42']")!;
-    expect(pr1.href).toBe("https://github.com/ortusnova/homelab/pull/42");
+    const pr1 = row1.querySelector<HTMLAnchorElement>("[data-delivery-pr='example-org/example-app#42']")!;
+    expect(pr1.href).toBe("https://github.com/example-org/example-app/pull/42");
     const commit1 = row1.querySelector<HTMLAnchorElement>("[data-delivery-commit='abcdef1234567890abcdef1234567890abcdef12']")!;
     expect(commit1.textContent).toBe("abcdef1");
-    expect(commit1.href).toBe("https://github.com/ortusnova/homelab/commit/abcdef1234567890abcdef1234567890abcdef12");
+    expect(commit1.href).toBe("https://github.com/example-org/example-app/commit/abcdef1234567890abcdef1234567890abcdef12");
     expect(row1.textContent).toContain("workstream branch");
     expect(row1.textContent).toContain("webhook · github");
 
@@ -359,28 +359,28 @@ describe("Attention Inbox with RBAC story approval batches, person tasks, goals 
 
     // Live SSE update clears resolved gate & goals drift and displays new delivery.
     const nextInbox = fullAttentionInbox();
-    const filteredItems = nextInbox.items.filter((i) => i.id !== "rt-inc-1" && i.id !== "backlog:homelab:goals-drift");
+    const filteredItems = nextInbox.items.filter((i) => i.id !== "rt-inc-1" && i.id !== "backlog:example-app:goals-drift");
     const updatedHome = baseHome({
       version: 2,
       goals_drift: { ...drift, has_drift: false, missing_linked_changes: [], done_goal_active_changes: [], unlinked_changes: [] },
       deliveries: [{
         id: 99,
-        project: "homelab",
+        project: "example-app",
         plan_key: "alpha/s1",
         change: "alpha",
         story: "s1",
         label: "s1",
         story_title: "Deliver s1",
         forge_kind: "github",
-        repository: "ortusnova/homelab",
+        repository: "example-org/example-app",
         pr_number: 99,
-        pr_ref: "ortusnova/homelab#99",
-        pr_url: "https://github.com/ortusnova/homelab/pull/99",
+        pr_ref: "example-org/example-app#99",
+        pr_url: "https://github.com/example-org/example-app/pull/99",
         pr_title: "feat(alpha): s1",
         head_branch: "workstream/alpha--s1",
         merge_commit_sha: "9999999890abcdef1234567890abcdef12345678",
         commit_short: "9999999",
-        commit_url: "https://github.com/ortusnova/homelab/commit/9999999890abcdef1234567890abcdef12345678",
+        commit_url: "https://github.com/example-org/example-app/commit/9999999890abcdef1234567890abcdef12345678",
         attribution: "branch",
         source: "webhook",
         merged_at: "2026-12-11T09:00:00Z",
@@ -402,6 +402,6 @@ describe("Attention Inbox with RBAC story approval batches, person tasks, goals 
     expect($("[data-notice='goals-drift']")).toBeNull();
     expect($("[data-inbox-group='runtime'] [data-inbox-item='rt-inc-1']")).toBeNull();
     expect($("[data-deliveries] [data-delivery='alpha/s1']")).not.toBeNull();
-    expect($("[data-delivery-pr='ortusnova/homelab#99']")).not.toBeNull();
+    expect($("[data-delivery-pr='example-org/example-app#99']")).not.toBeNull();
   });
 });

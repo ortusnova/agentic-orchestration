@@ -1,5 +1,5 @@
 /** Lightweight, deduplicated browser error reporter -> POST /api/v1/telemetry/client-error. */
-import { session } from "./identity.svelte";
+import { session, tenantHeaders } from "./identity.svelte";
 
 export interface ClientErrorEvent {
   kind: string;
@@ -40,7 +40,7 @@ export function reportClientError(ev: ClientErrorEvent): void {
       credentials: "same-origin",
       redirect: "manual",
       keepalive: true,
-      headers: { "Content-Type": "application/json" },
+      headers: tenantHeaders(true),
       body: JSON.stringify({
         kind,
         message,
