@@ -244,7 +244,7 @@ jobs:
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           install-only: true
-      - name: Provision org_context database, pgvector extension, and NOSUPERUSER NOBYPASSRLS role
+      - name: Provision org_context database and pgvector extension for per-test NOBYPASSRLS harness
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: |
           set -euo pipefail
@@ -253,19 +253,11 @@ jobs:
             sudo apt-get install -y -q --no-install-recommends postgresql-client
           fi
           psql "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" -v ON_ERROR_STOP=1 <<'SQL'
-          DO $$
-          BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orgctx_app') THEN
-              CREATE ROLE orgctx_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-            END IF;
-          END
-          $$;
           SELECT 'CREATE DATABASE org_context'
           WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'org_context')\gexec
           SQL
           psql "postgres://postgres@127.0.0.1:5432/org_context?sslmode=disable" -v ON_ERROR_STOP=1 \
-            -c "CREATE EXTENSION IF NOT EXISTS vector;" \
-            -c "GRANT USAGE ON SCHEMA public TO orgctx_app;"
+            -c "CREATE EXTENSION IF NOT EXISTS vector;"
       - name: Run org-context tests (including real pgvector & FORCE RLS)
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         env:

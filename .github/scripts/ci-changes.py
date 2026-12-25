@@ -109,6 +109,8 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "workbench/frontend",
             "org-context",
             "worker-daemon",
+            "deploy/test-egress-live.sh",
+            "deploy/nono-version.sh",
             "Makefile",
             "LICENSE",
             ".dockerignore",

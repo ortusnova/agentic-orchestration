@@ -308,7 +308,7 @@ onto.Realization("go_ao_append_only_mapper") {
     target_archetype = onto.arch_ref("tenant_repository_store")
     when_traits = [onto.trait_ref("append_only")]
     in_component = ref.component("api_store_tenant")
-    statement = "Append-only audit repositories (`approval_audit`, `ao_gate_audit`, `forge_webhook_events`, `interactive_session_events`) forbid Update/Delete methods."
+    statement = "Append-only audit and metering repositories (`approval_audit`, `ao_gate_audit`, `forge_webhook_events`, `interactive_session_events`, `usage_records`) forbid Update/Delete methods."
     slot = onto.Slot {
         path_template = "control-plane/internal/api/store/tenant/{repo:snake}.go"
         forbid_methods = ["Update*", "Delete*", "Remove*", "Mutate*"]
