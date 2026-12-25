@@ -170,7 +170,7 @@ func (r *SessionRepo) GetSession(ctx context.Context, sessionID string) (domain.
 				nested, backend, worker_id, hatchet_run_id, sandbox_id, broker_url,
 				acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
 				last_activity_at, hibernated_at, created_at, updated_at, stopped_at, metadata_json
-			FROM interactive_sessions WHERE tenant_id = ? AND id = ?
+			FROM interactive_sessions WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL
 		`),
 		tid, strings.TrimSpace(sessionID),
 	)
@@ -188,7 +188,7 @@ func (r *SessionRepo) ListSessions(ctx context.Context, filter InteractiveSessio
 	if err != nil {
 		return nil, err
 	}
-	clauses := []string{"tenant_id = ?"}
+	clauses := []string{"tenant_id = ?", "deleted_at IS NULL"}
 	args := []any{tid}
 	if p := strings.TrimSpace(filter.OwnerPrincipal); p != "" {
 		clauses = append(clauses, "owner_principal = ?")
@@ -355,8 +355,8 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 	return r.GetSession(ctx, existing.ID)
 }
 
-// DeleteSession deletes a tenant-scoped interactive session and its child
-// grants and events on the caller's injected DBTX transaction.
+// DeleteSession soft-deletes a tenant-scoped interactive session and revokes
+// its grants while preserving append-only interactive_session_events immutably.
 func (r *SessionRepo) DeleteSession(ctx context.Context, sessionID string) (bool, error) {
 	tid, err := r.requireTenant()
 	if err != nil {
@@ -367,10 +367,16 @@ func (r *SessionRepo) DeleteSession(ctx context.Context, sessionID string) (bool
 	if _, err := r.dbtx.ExecContext(ctx, r.rebind("DELETE FROM interactive_session_grants WHERE tenant_id = ? AND session_id = ?"), tid, sid); err != nil {
 		return false, fmt.Errorf("delete session grants: %w", err)
 	}
-	if _, err := r.dbtx.ExecContext(ctx, r.rebind("DELETE FROM interactive_session_events WHERE tenant_id = ? AND session_id = ?"), tid, sid); err != nil {
-		return false, fmt.Errorf("delete session events: %w", err)
-	}
-	res, err := r.dbtx.ExecContext(ctx, r.rebind("DELETE FROM interactive_sessions WHERE tenant_id = ? AND id = ?"), tid, sid)
+	nowEpoch := timeToEpoch(r.now())
+	res, err := r.dbtx.ExecContext(
+		ctx,
+		r.rebind(`
+			UPDATE interactive_sessions
+			SET status = 'stopped', stopped_at = COALESCE(stopped_at, ?), updated_at = ?, deleted_at = ?
+			WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL
+		`),
+		nowEpoch, nowEpoch, nowEpoch, tid, sid,
+	)
 	if err != nil {
 		return false, fmt.Errorf("delete session: %w", err)
 	}
@@ -397,7 +403,7 @@ func (r *SessionRepo) ListIdleSessions(ctx context.Context, now time.Time) ([]do
 				acp_session_id, checkpoint_ref, capability_grant_json, idle_timeout_seconds,
 				last_activity_at, hibernated_at, created_at, updated_at, stopped_at, metadata_json
 			FROM interactive_sessions
-			WHERE tenant_id = ? AND status = 'running' AND (? - last_activity_at) >= idle_timeout_seconds
+			WHERE tenant_id = ? AND deleted_at IS NULL AND status = 'running' AND (? - last_activity_at) >= idle_timeout_seconds
 			ORDER BY last_activity_at ASC, id ASC
 		`),
 		tid, timeToEpoch(now),

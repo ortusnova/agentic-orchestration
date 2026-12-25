@@ -41,20 +41,75 @@ func IsTerminalWorkstreamStatus(s WorkstreamStatus) bool {
 
 // Workstream is a live or historical runtime workstream execution record.
 type Workstream struct {
-	ID          string
-	Project     string
-	PlanKey     string
-	Kind        string
-	Status      WorkstreamStatus
-	Repository  string
-	Branch      string
-	PRRef       string
-	WorkerHost  string
-	SessionID   string
-	Metadata    map[string]any
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-	CompletedAt *time.Time
+	ID                 string
+	Project            string
+	PlanKey            string
+	Kind               string
+	Status             WorkstreamStatus
+	Repository         string
+	Branch             string
+	PRRef              string
+	WorkerHost         string
+	SessionID          string
+	FlowID             string
+	ParentWorkstreamID string
+	CurrentStage       string
+	GoalID             string
+	StoryID            string
+	Metadata           map[string]any
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	CompletedAt        *time.Time
+}
+
+// ExecutionAttemptStatus is the lifecycle state of a durable ExecutionAttempt.
+type ExecutionAttemptStatus string
+
+const (
+	ExecutionAttemptQueued    ExecutionAttemptStatus = "queued"
+	ExecutionAttemptRunning   ExecutionAttemptStatus = "running"
+	ExecutionAttemptSucceeded ExecutionAttemptStatus = "succeeded"
+	ExecutionAttemptFailed    ExecutionAttemptStatus = "failed"
+	ExecutionAttemptCancelled ExecutionAttemptStatus = "cancelled"
+)
+
+// IsValidExecutionAttemptStatus reports whether s is a valid ExecutionAttemptStatus.
+func IsValidExecutionAttemptStatus(s ExecutionAttemptStatus) bool {
+	switch s {
+	case ExecutionAttemptQueued,
+		ExecutionAttemptRunning,
+		ExecutionAttemptSucceeded,
+		ExecutionAttemptFailed,
+		ExecutionAttemptCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminalExecutionAttemptStatus reports whether s is a terminal attempt state.
+func IsTerminalExecutionAttemptStatus(s ExecutionAttemptStatus) bool {
+	return s == ExecutionAttemptSucceeded || s == ExecutionAttemptFailed || s == ExecutionAttemptCancelled
+}
+
+// ExecutionAttempt records a concrete orchestrator dispatch/lease attempt for a
+// Workstream, Story, or Session within a tenant.
+type ExecutionAttempt struct {
+	ID             string                 `json:"id"`
+	WorkstreamID   string                 `json:"workstream_id,omitempty"`
+	StoryID        string                 `json:"story_id,omitempty"`
+	SessionID      string                 `json:"session_id,omitempty"`
+	AttemptNumber  int                    `json:"attempt_number"`
+	WorkflowRunID  string                 `json:"workflow_run_id,omitempty"`
+	WorkerID       string                 `json:"worker_id,omitempty"`
+	SandboxRuntime string                 `json:"sandbox_runtime,omitempty"`
+	WorkClass      string                 `json:"workclass,omitempty"`
+	Status         ExecutionAttemptStatus `json:"status"`
+	ErrorMessage   string                 `json:"error_message,omitempty"`
+	Metadata       map[string]any         `json:"metadata,omitempty"`
+	StartedAt      time.Time              `json:"started_at"`
+	CompletedAt    *time.Time             `json:"completed_at,omitempty"`
+	UpdatedAt      time.Time              `json:"updated_at"`
 }
 
 // ForgeKind identifies a supported Git forge backend.
