@@ -68,6 +68,7 @@ type QuotaTripObservation struct {
 // calibration snapshot exposed for one (provider, account, model) subscription
 // tuple on GET /v1/usage and GET /v1/acp/status.
 type SubscriptionQuotaStatus struct {
+	TenantID                      string                 `json:"tenant_id,omitempty"`
 	Provider                      string                 `json:"provider"`
 	Account                       string                 `json:"account"`
 	Model                         string                 `json:"model"`
@@ -102,6 +103,7 @@ type SubscriptionQuotaStatus struct {
 // snapshot for callers reading subscription_windows.
 func (s SubscriptionQuotaStatus) WindowUsage() SubscriptionWindowUsage {
 	return SubscriptionWindowUsage{
+		TenantID:              s.TenantID,
 		Provider:              s.Provider,
 		Account:               s.Account,
 		Model:                 s.Model,
@@ -227,6 +229,7 @@ func (e *SubscriptionQuotaEstimator) ensureEntryLocked(key TokenWindowKey, windo
 	if !ok {
 		ent = &quotaEntry{
 			window: SubscriptionWindowUsage{
+				TenantID:       key.TenantID,
 				Provider:       key.Provider,
 				Account:        key.Account,
 				Model:          key.Model,
@@ -268,10 +271,23 @@ func expireWindowLocked(w *SubscriptionWindowUsage, now time.Time) {
 }
 
 // RecordUsage accumulates token usage into the active (provider, account, model)
-// rolling window (resetting automatically once window elapses), persists state
-// if StateFile is configured, and returns the updated quota status.
+// rolling window for the default/unscoped tenant, persists state if StateFile
+// is configured, and returns the updated quota status.
 func (e *SubscriptionQuotaEstimator) RecordUsage(
 	provider, account, model string,
+	window time.Duration,
+	estimatedWindowTokens int64,
+	usage UsageTokens,
+) SubscriptionQuotaStatus {
+	return e.RecordUsageForTenant("", provider, account, model, window, estimatedWindowTokens, usage)
+}
+
+// RecordUsageForTenant accumulates token usage into the active
+// (tenant, provider, account, model) rolling window (resetting automatically
+// once window elapses), persists state if StateFile is configured, and returns
+// the updated quota status.
+func (e *SubscriptionQuotaEstimator) RecordUsageForTenant(
+	tenantID, provider, account, model string,
 	window time.Duration,
 	estimatedWindowTokens int64,
 	usage UsageTokens,
@@ -280,7 +296,7 @@ func (e *SubscriptionQuotaEstimator) RecordUsage(
 		window = DefaultSubscriptionWindow
 	}
 	now := e.nowFn().UTC()
-	key := normalizeWindowKey(provider, account, model)
+	key := normalizeWindowKeyForTenant(tenantID, provider, account, model)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -312,10 +328,22 @@ func (e *SubscriptionQuotaEstimator) RecordUsage(
 }
 
 // RecordQuotaTrip records a real upstream 429 / RESOURCE_EXHAUSTED quota-trip
-// observation for (provider, account, model), updating empirical capacity and
-// confidence when positive window tokens were consumed before tripping.
+// observation for (provider, account, model) in the default/unscoped tenant.
 func (e *SubscriptionQuotaEstimator) RecordQuotaTrip(
 	provider, account, model string,
+	window time.Duration,
+	estimatedWindowTokens int64,
+	observedCooldown time.Duration,
+) SubscriptionQuotaStatus {
+	return e.RecordQuotaTripForTenant("", provider, account, model, window, estimatedWindowTokens, observedCooldown)
+}
+
+// RecordQuotaTripForTenant records a real upstream 429 / RESOURCE_EXHAUSTED
+// quota-trip observation for (tenant, provider, account, model), updating
+// empirical capacity and confidence when positive window tokens were consumed
+// before tripping.
+func (e *SubscriptionQuotaEstimator) RecordQuotaTripForTenant(
+	tenantID, provider, account, model string,
 	window time.Duration,
 	estimatedWindowTokens int64,
 	observedCooldown time.Duration,
@@ -327,7 +355,7 @@ func (e *SubscriptionQuotaEstimator) RecordQuotaTrip(
 		observedCooldown = 0
 	}
 	now := e.nowFn().UTC()
-	key := normalizeWindowKey(provider, account, model)
+	key := normalizeWindowKeyForTenant(tenantID, provider, account, model)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -377,9 +405,40 @@ func (e *SubscriptionQuotaEstimator) RecordQuotaTrip(
 	return status
 }
 
+// StatusForTenant looks up the current rolling window and calibration status
+// for one (tenant, provider, account, model) bucket, expiring the window if
+// its duration has elapsed.
+func (e *SubscriptionQuotaEstimator) StatusForTenant(tenantID, provider, account, model string) (SubscriptionQuotaStatus, bool) {
+	if e == nil {
+		return SubscriptionQuotaStatus{}, false
+	}
+	now := e.nowFn().UTC()
+	key := normalizeWindowKeyForTenant(tenantID, provider, account, model)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	ent, ok := e.entries[key]
+	if !ok {
+		return SubscriptionQuotaStatus{}, false
+	}
+	expireWindowLocked(&ent.window, now)
+	return ent.statusLocked(now), true
+}
+
 // Snapshot returns a deterministic, race-free copy of all tracked
-// (provider, account, model) subscription quota statuses sorted by tuple.
+// (tenant, provider, account, model) subscription quota statuses sorted by tuple.
 func (e *SubscriptionQuotaEstimator) Snapshot() []SubscriptionQuotaStatus {
+	return e.snapshotFiltered(false, "")
+}
+
+// SnapshotForTenant returns a deterministic, race-free copy of all tracked
+// subscription quota statuses belonging to tenantID.
+func (e *SubscriptionQuotaEstimator) SnapshotForTenant(tenantID string) []SubscriptionQuotaStatus {
+	return e.snapshotFiltered(true, strings.TrimSpace(tenantID))
+}
+
+func (e *SubscriptionQuotaEstimator) snapshotFiltered(filterTenant bool, tenantID string) []SubscriptionQuotaStatus {
 	if e == nil {
 		return []SubscriptionQuotaStatus{}
 	}
@@ -393,10 +452,16 @@ func (e *SubscriptionQuotaEstimator) Snapshot() []SubscriptionQuotaStatus {
 	}
 	out := make([]SubscriptionQuotaStatus, 0, len(e.entries))
 	for _, ent := range e.entries {
+		if filterTenant && ent.window.TenantID != tenantID {
+			continue
+		}
 		expireWindowLocked(&ent.window, now)
 		out = append(out, ent.statusLocked(now))
 	}
 	slices.SortFunc(out, func(a, b SubscriptionQuotaStatus) int {
+		if a.TenantID != b.TenantID {
+			return strings.Compare(a.TenantID, b.TenantID)
+		}
 		if a.Provider != b.Provider {
 			return strings.Compare(a.Provider, b.Provider)
 		}
@@ -411,7 +476,16 @@ func (e *SubscriptionQuotaEstimator) Snapshot() []SubscriptionQuotaStatus {
 // WindowSnapshots returns the legacy SubscriptionWindowUsage slice derived
 // atomically from the estimator's rolling windows.
 func (e *SubscriptionQuotaEstimator) WindowSnapshots() []SubscriptionWindowUsage {
-	quotas := e.Snapshot()
+	return windowSnapshotsFromStatuses(e.Snapshot())
+}
+
+// WindowSnapshotsForTenant returns the legacy SubscriptionWindowUsage slice
+// scoped to tenantID.
+func (e *SubscriptionQuotaEstimator) WindowSnapshotsForTenant(tenantID string) []SubscriptionWindowUsage {
+	return windowSnapshotsFromStatuses(e.SnapshotForTenant(tenantID))
+}
+
+func windowSnapshotsFromStatuses(quotas []SubscriptionQuotaStatus) []SubscriptionWindowUsage {
 	if len(quotas) == 0 {
 		return nil
 	}
@@ -459,6 +533,9 @@ func (e *SubscriptionQuotaEstimator) exportStateLocked(now time.Time) []Persiste
 		})
 	}
 	slices.SortFunc(out, func(a, b PersistedQuotaEntry) int {
+		if a.Window.TenantID != b.Window.TenantID {
+			return strings.Compare(a.Window.TenantID, b.Window.TenantID)
+		}
 		if a.Window.Provider != b.Window.Provider {
 			return strings.Compare(a.Window.Provider, b.Window.Provider)
 		}
@@ -479,9 +556,10 @@ func (e *SubscriptionQuotaEstimator) LoadEntries(entries []PersistedQuotaEntry) 
 	defer e.mu.Unlock()
 
 	for _, pe := range entries {
-		key := normalizeWindowKey(pe.Window.Provider, pe.Window.Account, pe.Window.Model)
+		key := normalizeWindowKeyForTenant(pe.Window.TenantID, pe.Window.Provider, pe.Window.Account, pe.Window.Model)
 		dur := parseWindowDuration(pe.Window.Window, pe.Window.WindowSeconds)
 		w := pe.Window
+		w.TenantID = key.TenantID
 		w.Provider = key.Provider
 		w.Account = key.Account
 		w.Model = key.Model
@@ -542,12 +620,13 @@ func (e *SubscriptionQuotaEstimator) LoadLegacyWindows(windows []SubscriptionWin
 	defer e.mu.Unlock()
 
 	for _, w := range windows {
-		key := normalizeWindowKey(w.Provider, w.Account, w.Model)
+		key := normalizeWindowKeyForTenant(w.TenantID, w.Provider, w.Account, w.Model)
 		if _, exists := e.entries[key]; exists {
 			continue
 		}
 		dur := parseWindowDuration(w.Window, w.WindowSeconds)
 		cp := w
+		cp.TenantID = key.TenantID
 		cp.Provider = key.Provider
 		cp.Account = key.Account
 		cp.Model = key.Model
@@ -608,6 +687,7 @@ func (ent *quotaEntry) statusLocked(now time.Time) SubscriptionQuotaStatus {
 	}
 
 	return SubscriptionQuotaStatus{
+		TenantID:                      w.TenantID,
 		Provider:                      w.Provider,
 		Account:                       w.Account,
 		Model:                         w.Model,

@@ -23,6 +23,7 @@ const (
 // omit/null CostUSD.
 type SubjectUsage struct {
 	ID               string    `json:"id"`
+	TenantID         string    `json:"tenant_id,omitempty"`
 	Scope            string    `json:"scope"` // "job", "workstream", "principal", or "session"
 	WorkstreamID     string    `json:"workstream_id,omitempty"`
 	Principal        string    `json:"principal,omitempty"`
@@ -71,18 +72,20 @@ func CloneFloat64Ptr(p *float64) *float64 {
 }
 
 // TokenWindowKey uniquely identifies one subscription provider's rolling token
-// accounting bucket: (provider, account, model).
+// accounting bucket: (tenant, provider, account, model).
 type TokenWindowKey struct {
-	Provider string
-	Account  string
-	Model    string
+	TenantID string `json:"tenant_id,omitempty"`
+	Provider string `json:"provider"`
+	Account  string `json:"account"`
+	Model    string `json:"model"`
 }
 
 // SubscriptionWindowUsage tracks rolling token consumption for one
-// (provider, account, model) tuple under a subscription billing_mode.
+// (tenant, provider, account, model) tuple under a subscription billing_mode.
 // CostUSD is intentionally absent so subscription telemetry never reports a
 // fake USD spend.
 type SubscriptionWindowUsage struct {
+	TenantID              string    `json:"tenant_id,omitempty"`
 	Provider              string    `json:"provider"`
 	Account               string    `json:"account"`
 	Model                 string    `json:"model"`
@@ -124,7 +127,8 @@ func NewRollingWindowTracker(nowFn func() time.Time) *RollingWindowTracker {
 	}
 }
 
-func normalizeWindowKey(provider, account, model string) TokenWindowKey {
+func normalizeWindowKeyForTenant(tenantID, provider, account, model string) TokenWindowKey {
+	t := strings.TrimSpace(tenantID)
 	p := strings.TrimSpace(provider)
 	if p == "" {
 		p = "default"
@@ -137,17 +141,25 @@ func normalizeWindowKey(provider, account, model string) TokenWindowKey {
 	if m == "" {
 		m = "unknown"
 	}
-	return TokenWindowKey{Provider: p, Account: a, Model: m}
+	return TokenWindowKey{TenantID: t, Provider: p, Account: a, Model: m}
 }
 
 // Record accumulates usage tokens into the active (provider, account, model)
-// rolling window, resetting the window automatically once window elapses.
+// rolling window for the default/unscoped tenant, resetting the window
+// automatically once window elapses.
 func (t *RollingWindowTracker) Record(provider, account, model string, window time.Duration, estimatedWindowTokens int64, usage UsageTokens) SubscriptionWindowUsage {
+	return t.RecordForTenant("", provider, account, model, window, estimatedWindowTokens, usage)
+}
+
+// RecordForTenant accumulates usage tokens into the active
+// (tenant, provider, account, model) rolling window, resetting the window
+// automatically once window elapses.
+func (t *RollingWindowTracker) RecordForTenant(tenantID, provider, account, model string, window time.Duration, estimatedWindowTokens int64, usage UsageTokens) SubscriptionWindowUsage {
 	if window <= 0 {
 		window = DefaultSubscriptionWindow
 	}
 	now := t.nowFn().UTC()
-	key := normalizeWindowKey(provider, account, model)
+	key := normalizeWindowKeyForTenant(tenantID, provider, account, model)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -155,6 +167,7 @@ func (t *RollingWindowTracker) Record(provider, account, model string, window ti
 	w, ok := t.windows[key]
 	if !ok {
 		w = &SubscriptionWindowUsage{
+			TenantID:        key.TenantID,
 			Provider:        key.Provider,
 			Account:         key.Account,
 			Model:           key.Model,
@@ -201,9 +214,39 @@ func (t *RollingWindowTracker) Record(provider, account, model string, window ti
 	return *w
 }
 
+// LookupForTenant returns the current rolling window state for a specific
+// (tenant, provider, account, model) bucket, resetting it if elapsed.
+func (t *RollingWindowTracker) LookupForTenant(tenantID, provider, account, model string) (SubscriptionWindowUsage, bool) {
+	if t == nil {
+		return SubscriptionWindowUsage{}, false
+	}
+	now := t.nowFn().UTC()
+	key := normalizeWindowKeyForTenant(tenantID, provider, account, model)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	w, ok := t.windows[key]
+	if !ok {
+		return SubscriptionWindowUsage{}, false
+	}
+	expireWindowLocked(w, now)
+	return *w, true
+}
+
 // Snapshot returns a deterministic copy of all tracked subscription windows,
 // resetting any window whose duration has elapsed as of nowFn().
 func (t *RollingWindowTracker) Snapshot() []SubscriptionWindowUsage {
+	return t.snapshotFiltered(false, "")
+}
+
+// SnapshotForTenant returns a deterministic copy of all tracked subscription
+// windows belonging to tenantID.
+func (t *RollingWindowTracker) SnapshotForTenant(tenantID string) []SubscriptionWindowUsage {
+	return t.snapshotFiltered(true, strings.TrimSpace(tenantID))
+}
+
+func (t *RollingWindowTracker) snapshotFiltered(filterTenant bool, tenantID string) []SubscriptionWindowUsage {
 	if t == nil {
 		return nil
 	}
@@ -217,22 +260,19 @@ func (t *RollingWindowTracker) Snapshot() []SubscriptionWindowUsage {
 	}
 	out := make([]SubscriptionWindowUsage, 0, len(t.windows))
 	for _, w := range t.windows {
-		if !w.WindowResetsAt.IsZero() && !now.Before(w.WindowResetsAt) {
-			w.WindowStartedAt = time.Time{}
-			w.WindowResetsAt = time.Time{}
-			w.Active = false
-			w.InputTokens = 0
-			w.OutputTokens = 0
-			w.CacheReadTokens = 0
-			w.CacheWriteTokens = 0
-			w.TotalTokens = 0
-			w.Requests = 0
-		} else {
-			w.Active = !w.WindowStartedAt.IsZero() && now.Before(w.WindowResetsAt)
+		if filterTenant && w.TenantID != tenantID {
+			continue
 		}
+		expireWindowLocked(w, now)
 		out = append(out, *w)
 	}
+	if len(out) == 0 {
+		return nil
+	}
 	slices.SortFunc(out, func(a, b SubscriptionWindowUsage) int {
+		if a.TenantID != b.TenantID {
+			return strings.Compare(a.TenantID, b.TenantID)
+		}
 		if a.Provider != b.Provider {
 			return strings.Compare(a.Provider, b.Provider)
 		}
@@ -253,7 +293,7 @@ func (t *RollingWindowTracker) Load(windows []SubscriptionWindowUsage) {
 	defer t.mu.Unlock()
 
 	for _, w := range windows {
-		key := normalizeWindowKey(w.Provider, w.Account, w.Model)
+		key := normalizeWindowKeyForTenant(w.TenantID, w.Provider, w.Account, w.Model)
 		dur := DefaultSubscriptionWindow
 		if w.Window != "" {
 			if parsed, err := time.ParseDuration(w.Window); err == nil && parsed > 0 {
@@ -263,6 +303,7 @@ func (t *RollingWindowTracker) Load(windows []SubscriptionWindowUsage) {
 			dur = time.Duration(w.WindowSeconds) * time.Second
 		}
 		cp := w
+		cp.TenantID = key.TenantID
 		cp.Provider = key.Provider
 		cp.Account = key.Account
 		cp.Model = key.Model
