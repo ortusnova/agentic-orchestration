@@ -177,7 +177,7 @@ func (m *multiStringFlag) Set(v string) error {
 	return nil
 }
 
-func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, batchSize int, timeoutSec float64, egressTok, egressTokFile string, noEmbed bool) (orgctx.Embedder, int, error) {
+func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, batchSize int, timeoutSec float64, egressTok, egressTokFile string, noEmbed bool, tracer *orgctx.Tracer) (orgctx.Embedder, int, error) {
 	dim, err := parseEmbedDim(embedDimRaw)
 	if err != nil {
 		return nil, 0, err
@@ -190,7 +190,10 @@ func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, 
 		return nil, 0, &orgctx.EmbeddingConfigError{Message: err.Error()}
 	}
 	if tok == "" {
-		tok, err = orgctx.ReadTokenFromEnvOrFile(env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"])
+		tok, err = orgctx.ReadTokenFromEnvOrFile(
+			defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"]),
+			defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"]),
+		)
 		if err != nil {
 			return nil, 0, &orgctx.EmbeddingConfigError{Message: err.Error()}
 		}
@@ -202,6 +205,7 @@ func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, 
 		BatchSize:  batchSize,
 		Timeout:    time.Duration(timeoutSec * float64(time.Second)),
 		Token:      tok,
+		Tracer:     tracer,
 	})
 	if err != nil {
 		return nil, 0, err
@@ -218,6 +222,7 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 		configPath    string
 		webdavConfig  string
 		cliSources    multiStringFlag
+		tenantID      string
 		branch        string
 		aclScope      string
 		namespace     string
@@ -232,6 +237,10 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 		embedTimeout  float64
 		egressToken   string
 		egressTokFile string
+		otlpEndpoint  string
+		otlpToken     string
+		otlpTokFile   string
+		deployEnv     string
 		noEmbed       bool
 		watch         bool
 		interval      float64
@@ -240,6 +249,7 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	fs.StringVar(&configPath, "config", env["ORG_CONTEXT_SOURCES_CONFIG"], "Git sources JSON config path")
 	fs.StringVar(&webdavConfig, "webdav-config", env["ORG_CONTEXT_WEBDAV_SPACES_CONFIG"], "WebDAV spaces JSON config path")
 	fs.Var(&cliSources, "source", "inline Git source ID=URL (repeatable)")
+	fs.StringVar(&tenantID, "tenant-id", defaultVal(env["ORG_CONTEXT_DEFAULT_TENANT_ID"], orgctx.DefaultTenantID), "default tenant ID for --source")
 	fs.StringVar(&branch, "branch", "", "default branch for --source")
 	fs.StringVar(&aclScope, "acl-scope", orgctx.ScopePublic, "default ACL scope for --source")
 	fs.StringVar(&namespace, "namespace", orgctx.DefaultNamespace, "default namespace for --source")
@@ -254,6 +264,10 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	fs.Float64Var(&embedTimeout, "embed-timeout", parseFloatEnv(env["ORG_CONTEXT_EMBED_TIMEOUT"], 30.0), "embedding HTTP timeout seconds")
 	fs.StringVar(&egressToken, "egress-token", "", "egress bearer token")
 	fs.StringVar(&egressTokFile, "egress-token-file", "", "egress bearer token file")
+	fs.StringVar(&otlpEndpoint, "otlp-endpoint", env["ORG_CONTEXT_OTLP_ENDPOINT"], "OTLP/HTTP trace endpoint (direct or via ao-control)")
+	fs.StringVar(&otlpToken, "otlp-token", "", "optional OTLP bearer token")
+	fs.StringVar(&otlpTokFile, "otlp-token-file", "", "optional OTLP bearer token file")
+	fs.StringVar(&deployEnv, "deploy-env", defaultVal(env["ORG_CONTEXT_DEPLOY_ENV"], "unknown"), "deployment environment tag for telemetry")
 	fs.BoolVar(&noEmbed, "no-embed", false, "disable embeddings (FTS only)")
 	fs.BoolVar(&watch, "watch", false, "run indexing periodically")
 	fs.Float64Var(&interval, "interval", 300.0, "watch interval seconds")
@@ -277,6 +291,7 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 			return &orgctx.IndexerConfigError{Message: fmt.Sprintf("invalid --source %q (expected ID=URL)", spec)}
 		}
 		src := orgctx.GitSourceConfig{
+			TenantID:   tenantID,
 			ID:         strings.TrimSpace(id),
 			RepoURL:    strings.TrimSpace(repoURL),
 			Branch:     branch,
@@ -303,7 +318,19 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 		return &orgctx.IndexerConfigError{Message: "at least one Git source (--config/--source) or WebDAV space (--webdav-config) is required"}
 	}
 
-	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed)
+	otlpTok, err := resolveExclusiveToken(otlpToken, otlpTokFile, env["ORG_CONTEXT_OTLP_TOKEN"], env["ORG_CONTEXT_OTLP_TOKEN_FILE"])
+	if err != nil {
+		return &orgctx.IndexerConfigError{Message: err.Error()}
+	}
+	tracer := orgctx.NewTracer(orgctx.TelemetryConfig{
+		Endpoint:    otlpEndpoint,
+		BearerToken: otlpTok,
+		DeployEnv:   deployEnv,
+		Logger:      logger,
+	})
+	defer tracer.Close()
+
+	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, tracer)
 	if err != nil {
 		return err
 	}
@@ -313,7 +340,7 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	}
 	defer func() { _ = store.Close() }()
 
-	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken)
+	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, otlpTok)
 	gitIdx := orgctx.NewGitContextIndexer(store, embedder, workdir, env, redactor, logger)
 	davIdx := orgctx.NewWebDAVSpaceIndexer(store, embedder, env, redactor, nil, logger)
 
@@ -381,9 +408,12 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		egressToken       string
 		egressTokFile     string
 		noEmbed           bool
-		sortieURL         string
-		sortieToken       string
-		sortieTokFile     string
+		controlPlaneURL   string
+		controlPlaneTok   string
+		controlPlaneFile  string
+		legacySortieURL   string
+		legacySortieTok   string
+		legacySortieFile  string
 		identityHeader    string
 		allowedFlowsRaw   string
 		operatorToken     string
@@ -395,6 +425,13 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		opGroupsRaw       string
 		opProxySecret     string
 		opProxySecretFile string
+		tenantHeader      string
+		multiTenant       bool
+		defaultTenantID   string
+		otlpEndpoint      string
+		otlpToken         string
+		otlpTokFile       string
+		deployEnv         string
 		maxReqBytes       int
 		maxRespBytes      int
 		indexConfig       string
@@ -415,20 +452,30 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 	fs.StringVar(&egressToken, "egress-token", "", "egress bearer token")
 	fs.StringVar(&egressTokFile, "egress-token-file", "", "egress bearer token file")
 	fs.BoolVar(&noEmbed, "no-embed", false, "disable embeddings")
-	fs.StringVar(&sortieURL, "sortie-url", env["ORG_CONTEXT_SORTIE_URL"], "control-plane URL for worker token introspection")
-	fs.StringVar(&sortieToken, "sortie-control-token", "", "control-plane introspection bearer token")
-	fs.StringVar(&sortieTokFile, "sortie-control-token-file", "", "control-plane introspection bearer token file")
+	fs.StringVar(&controlPlaneURL, "control-plane-url", defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_URL"], env["ORG_CONTEXT_SORTIE_URL"]), "ao-control URL for worker token introspection")
+	fs.StringVar(&controlPlaneTok, "control-plane-token", "", "ao-control introspection bearer token")
+	fs.StringVar(&controlPlaneFile, "control-plane-token-file", "", "ao-control introspection bearer token file")
+	fs.StringVar(&legacySortieURL, "sortie-url", "", "deprecated alias for --control-plane-url")
+	fs.StringVar(&legacySortieTok, "sortie-control-token", "", "deprecated alias for --control-plane-token")
+	fs.StringVar(&legacySortieFile, "sortie-control-token-file", "", "deprecated alias for --control-plane-token-file")
 	fs.StringVar(&identityHeader, "identity-header", defaultVal(env["ORG_CONTEXT_IDENTITY_HEADER"], orgctx.DefaultIdentityHeader), "worker identity header")
 	fs.StringVar(&allowedFlowsRaw, "allowed-flows", defaultVal(env["ORG_CONTEXT_ALLOWED_FLOWS"], "mcp,egress"), "comma-separated allowed worker token flows")
 	fs.StringVar(&operatorToken, "operator-token", "", "operator bearer token")
 	fs.StringVar(&operatorTokFile, "operator-token-file", "", "operator bearer token file")
-	fs.BoolVar(&trustOpProxy, "trust-operator-proxy", parseBoolEnv(env["ORG_CONTEXT_TRUST_OPERATOR_PROXY"]), "trust operator forward-auth proxy headers")
-	fs.BoolVar(&trustUserProxy, "trust-user-proxy", parseBoolEnv(env["ORG_CONTEXT_TRUST_USER_PROXY"]), "trust user forward-auth proxy headers")
+	fs.BoolVar(&trustOpProxy, "trust-operator-proxy", parseBoolEnv(env["ORG_CONTEXT_TRUST_OPERATOR_PROXY"]), "trust operator forward-auth proxy headers (requires operator-proxy-secret)")
+	fs.BoolVar(&trustUserProxy, "trust-user-proxy", parseBoolEnv(env["ORG_CONTEXT_TRUST_USER_PROXY"]), "trust user forward-auth proxy headers (requires operator-proxy-secret)")
 	fs.StringVar(&opUserHeader, "operator-proxy-user-header", defaultVal(env["ORG_CONTEXT_OPERATOR_USER_HEADER"], orgctx.DefaultOperatorUserHeader), "proxy user header")
 	fs.StringVar(&opGroupsHeader, "operator-proxy-groups-header", defaultVal(env["ORG_CONTEXT_OPERATOR_GROUPS_HEADER"], orgctx.DefaultOperatorGroupsHeader), "proxy groups header")
 	fs.StringVar(&opGroupsRaw, "operator-proxy-groups", defaultVal(env["ORG_CONTEXT_OPERATOR_GROUPS"], "operators,approvers"), "comma-separated operator proxy groups")
 	fs.StringVar(&opProxySecret, "operator-proxy-secret", "", "shared proxy secret")
 	fs.StringVar(&opProxySecretFile, "operator-proxy-secret-file", "", "shared proxy secret file")
+	fs.StringVar(&tenantHeader, "tenant-header", defaultVal(env["ORG_CONTEXT_TENANT_HEADER"], orgctx.DefaultTenantHeader), "verified tenant ID header")
+	fs.BoolVar(&multiTenant, "multi-tenant", parseBoolEnv(env["ORG_CONTEXT_MULTI_TENANT"]), "fail closed if tenant_id is missing on any request")
+	fs.StringVar(&defaultTenantID, "default-tenant-id", defaultVal(env["ORG_CONTEXT_DEFAULT_TENANT_ID"], orgctx.DefaultTenantID), "default tenant ID in single-tenant mode")
+	fs.StringVar(&otlpEndpoint, "otlp-endpoint", env["ORG_CONTEXT_OTLP_ENDPOINT"], "OTLP/HTTP trace endpoint (direct or via ao-control)")
+	fs.StringVar(&otlpToken, "otlp-token", "", "optional OTLP bearer token")
+	fs.StringVar(&otlpTokFile, "otlp-token-file", "", "optional OTLP bearer token file")
+	fs.StringVar(&deployEnv, "deploy-env", defaultVal(env["ORG_CONTEXT_DEPLOY_ENV"], "unknown"), "deployment environment tag for telemetry")
 	fs.IntVar(&maxReqBytes, "max-request-bytes", orgctx.DefaultMaxRequestBytes, "max MCP request bytes")
 	fs.IntVar(&maxRespBytes, "max-response-bytes", orgctx.DefaultMaxRespBytes, "max MCP response bytes")
 	fs.StringVar(&indexConfig, "index-config", "", "optional Git sources config for background indexing")
@@ -440,11 +487,13 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
 
-	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed)
-	if err != nil {
-		return err
-	}
-	ctrlTok, err := resolveExclusiveToken(sortieToken, sortieTokFile, env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"])
+	effectiveCPURL := defaultVal(controlPlaneURL, legacySortieURL)
+	ctrlTok, err := resolveExclusiveToken(
+		defaultVal(controlPlaneTok, legacySortieTok),
+		defaultVal(controlPlaneFile, legacySortieFile),
+		defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"]),
+		defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"]),
+	)
 	if err != nil {
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
@@ -456,20 +505,18 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 	if err != nil {
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
-
-	store, err := orgctx.OpenAndMigrateStore(ctx, dbURL, sqlitePath, dim, 90*time.Second)
+	otlpTok, err := resolveExclusiveToken(otlpToken, otlpTokFile, env["ORG_CONTEXT_OTLP_TOKEN"], env["ORG_CONTEXT_OTLP_TOKEN_FILE"])
 	if err != nil {
-		return err
+		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
-	defer func() { _ = store.Close() }()
 
 	var opTokens []string
 	if opTok != "" {
 		opTokens = []string{opTok}
 	}
-	auth := orgctx.NewAuthenticator(orgctx.AuthConfig{
-		SortieURL:            sortieURL,
-		SortieControlToken:   ctrlTok,
+	authCfg := orgctx.AuthConfig{
+		ControlPlaneURL:      effectiveCPURL,
+		ControlPlaneToken:    ctrlTok,
 		IdentityHeader:       identityHeader,
 		AllowedFlows:         splitCSV(allowedFlowsRaw),
 		OperatorTokens:       opTokens,
@@ -479,13 +526,41 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		OperatorGroupsHeader: opGroupsHeader,
 		OperatorProxyGroups:  splitCSV(opGroupsRaw),
 		OperatorProxySecret:  proxySec,
+		TenantHeader:         tenantHeader,
+		MultiTenant:          multiTenant,
+		DefaultTenantID:      defaultTenantID,
+	}
+	if err := authCfg.Validate(); err != nil {
+		return err
+	}
+
+	tracer := orgctx.NewTracer(orgctx.TelemetryConfig{
+		Endpoint:    otlpEndpoint,
+		BearerToken: otlpTok,
+		DeployEnv:   deployEnv,
+		Logger:      logger,
 	})
-	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, ctrlTok, opTok, proxySec)
+	defer tracer.Close()
+
+	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, tracer)
+	if err != nil {
+		return err
+	}
+
+	store, err := orgctx.OpenAndMigrateStore(ctx, dbURL, sqlitePath, dim, 90*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+
+	auth := orgctx.NewAuthenticator(authCfg)
+	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, ctrlTok, opTok, proxySec, otlpTok)
 	mcpSrv := orgctx.NewMCPServer(orgctx.ServerConfig{
 		Store:            store,
 		Embedder:         embedder,
 		Authenticator:    auth,
 		Redactor:         redactor,
+		Tracer:           tracer,
 		RoutePath:        routePath,
 		MaxRequestBytes:  maxReqBytes,
 		MaxResponseBytes: maxRespBytes,

@@ -898,45 +898,47 @@ func ShouldIncludePath(relPath string, includeGlobs, excludeGlobs []string) bool
 	return false
 }
 
-// MatchGlob matches POSIX-style globs including `**` directory wildcards and
-// basename matching when pat contains no `/`.
+// MatchGlob matches POSIX-style globs case-insensitively including `**`
+// directory wildcards and basename matching when pat contains no `/`.
+// Segment matching uses O(P*N) dynamic programming to prevent exponential
+// backtracking on patterns containing multiple `**` wildcards.
 func MatchGlob(pattern, relPath string) bool {
-	pat := strings.TrimSpace(pattern)
+	pat := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/"))
 	if pat == "" {
 		return false
 	}
+	normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
 	if !strings.Contains(pat, "/") {
-		ok, _ := path.Match(pat, path.Base(relPath))
+		ok, _ := path.Match(pat, path.Base(normPath))
 		return ok
 	}
-	return matchSegments(strings.Split(pat, "/"), strings.Split(relPath, "/"))
+	return matchSegmentsDP(strings.Split(pat, "/"), strings.Split(normPath, "/"))
 }
 
-func matchSegments(patSegs, pathSegs []string) bool {
-	for len(patSegs) > 0 {
-		if patSegs[0] == "**" {
-			patSegs = patSegs[1:]
-			if len(patSegs) == 0 {
-				return true
+func matchSegmentsDP(patSegs, pathSegs []string) bool {
+	n := len(pathSegs)
+	prev := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	prev[0] = true
+
+	for _, ps := range patSegs {
+		clear(curr)
+		if ps == "**" {
+			curr[0] = prev[0]
+			for j := 1; j <= n; j++ {
+				curr[j] = prev[j] || curr[j-1]
 			}
-			for i := 0; i <= len(pathSegs); i++ {
-				if matchSegments(patSegs, pathSegs[i:]) {
-					return true
+		} else {
+			for j := 1; j <= n; j++ {
+				if prev[j-1] {
+					ok, _ := path.Match(ps, pathSegs[j-1])
+					curr[j] = ok
 				}
 			}
-			return false
 		}
-		if len(pathSegs) == 0 {
-			return false
-		}
-		ok, _ := path.Match(patSegs[0], pathSegs[0])
-		if !ok {
-			return false
-		}
-		patSegs = patSegs[1:]
-		pathSegs = pathSegs[1:]
+		prev, curr = curr, prev
 	}
-	return len(pathSegs) == 0
+	return prev[n]
 }
 
 func resolvePathACL(relPath, defaultScope, defaultNS string, rules []PathACLRule) (string, string) {
