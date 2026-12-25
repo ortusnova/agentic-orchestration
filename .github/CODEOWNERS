@@ -23,6 +23,7 @@
 
 # AEL-pinned security & safety verifier tests
 /control-plane/cmd/ao-control/main_test.go @briancappello
+/control-plane/internal/acpgateway/multitenant_isolation_test.go @briancappello
 /control-plane/internal/dispatcher/dispatcher_test.go @briancappello
 /control-plane/internal/egress/egress_test.go @briancappello
 /control-plane/internal/workstream/spawn_test.go @briancappello

@@ -55,6 +55,7 @@ ext.Module("api_store_tenant") {
     preserves = [
         ref.invariant("rbac_approvals_authoritative"),
         ref.invariant("tenant_data_isolation"),
+        ref.invariant("write_to_effect_control_plane_wiring"),
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Persist and validate canonical tenant-scoped domain records and fail-closed RBAC approval transitions." }
@@ -162,6 +163,7 @@ ext.Module("api_http") {
     preserves = [
         ref.invariant("rbac_approvals_authoritative"),
         ref.invariant("tenant_data_isolation"),
+        ref.invariant("write_to_effect_control_plane_wiring"),
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
@@ -317,7 +319,11 @@ ext.Module("cp_egress") {
     statement = "Sandbox CONNECT allowlist, LLM TLS-MITM metering, quotas, and OTLP telemetry chained in front of unmodified nono under --role=egress."
     runtime = "in_process_go_package"
     implements = [ref.interface("egress_proxy")]
-    preserves = [ref.invariant("egress_fail_closed_through_nono")]
+    preserves = [
+        ref.invariant("egress_fail_closed_through_nono"),
+        ref.invariant("tenant_scoped_provider_routing_and_credentials"),
+        ref.invariant("write_to_effect_control_plane_wiring"),
+    ]
     uses = [
         ael.Use(ref.component("billing")) { purpose = "Share canonical billing modes, pricing, usage DTOs, and subscription quota calibration." }
         ael.Use(ref.component("attempt_tokens")) { via = [ref.interface("control_api")], purpose = "Introspect attempt tokens and hydrate scoped ForgeTokens on demand." }
@@ -343,6 +349,10 @@ ext.Module("acp_gateway") {
     statement = "Centralized LLM/ACP provider catalog, circuit breaker, and reverse tunnel broker for sandboxed agents."
     runtime = "in_process_go_package"
     implements = [ref.interface("acp_tunnel")]
+    preserves = [
+        ref.invariant("tenant_scoped_provider_routing_and_credentials"),
+        ref.invariant("write_to_effect_control_plane_wiring"),
+    ]
     uses = [
         ael.Use(ref.component("billing")) { purpose = "Share canonical billing modes, pricing, usage DTOs, and subscription quota calibration without importing egress." }
         ael.Use(ref.component("attempt_tokens")) { via = [ref.interface("control_api")], purpose = "Introspect worker attempt tokens for sandbox tunnels." }

@@ -380,6 +380,30 @@ ael.Invariant("tenant_data_isolation") {
     ]
 }
 
+ael.Invariant("tenant_scoped_provider_routing_and_credentials") {
+    title = "Tenant & User-Scoped Provider Routing and Credential Isolation"
+    statement = "Every LLM and ACP provider route, upstream credential resolution (org or personal scope), and outward backend health circuit breaker is isolated per verified TenantID (and Principal/DelegatedBy for personal scope) across both cp_egress and acp_gateway, never falling back globally across tenants or users."
+    category = "security"
+    scope = [
+        ref.component("api_http"),
+        ref.component("api_store_tenant"),
+        ref.component("cp_egress"),
+        ref.component("acp_gateway"),
+    ]
+}
+
+ael.Invariant("write_to_effect_control_plane_wiring") {
+    title = "Write-to-Effect Control-Plane Wiring (No Dead-End Catalog/Policy Tables)"
+    statement = "Every persisted tenant catalog, routing, credential, quota, or policy record exposed via control_api must be consumed by its runtime dataplane and proven by behavioral two-tenant tests showing API mutations alter live execution (or explicitly tracked as an architecture-reviewed impl.Gap)."
+    category = "consistency"
+    scope = [
+        ref.component("api_http"),
+        ref.component("api_store_tenant"),
+        ref.component("cp_egress"),
+        ref.component("acp_gateway"),
+    ]
+}
+
 # ============================================================================
 # Core States & End-to-End Flows
 # ============================================================================
@@ -702,6 +726,29 @@ impl.Bind(ref.invariant("tenant_data_isolation")) {
     verified_by = [
         impl.symbol("TestCrossTenantIsolation"),
         impl.symbol("TestPostgresRLSAll24TenantTablesAndImmutability"),
+    ]
+}
+
+impl.Bind(ref.invariant("tenant_scoped_provider_routing_and_credentials")) {
+    verified_by = [
+        impl.symbol("TestOpenBaoMultiTenantPathIsolationAndFailClosed"),
+        impl.symbol("TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation"),
+    ]
+    unverified = [
+        impl.Gap {
+            reason = "cp_egress still resolves routes from global static LLMGatewayConfig, static oauth_refresh/sigv4/nono credential bindings, and global gatewayBreakers; Part 2 wires tenant-scoped provider_routes and per-tenant/per-user credential & breaker isolation into cp_egress with two-tenant behavioral tests."
+        }
+    ]
+}
+
+impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
+    verified_by = [
+        impl.symbol("TestWorkClassConfigFlagInvalidOverlayFailsClosed"),
+    ]
+    unverified = [
+        impl.Gap {
+            reason = "provider_routes: table and /api/v1/catalog/provider-routes CRUD exist in api_store_tenant/api_http, but neither cp_egress nor acp_gateway consumes provider_routes at runtime yet (tracked for Part 2 via an explicit ports contract respecting Invariant 11)."
+        }
     ]
 }
 
