@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { api } from "../lib/api";
+  import { api, ApiError, isAuthExpiredError } from "../lib/api";
   import { session, setActiveTenant, syncIdentityFromMe } from "../lib/identity.svelte";
+
+  let switching = $state(false);
+  let switchError = $state("");
 
   const activeTenantLabel = $derived(
     session.tenants.find((t) => t.id === session.activeTenant)?.name
@@ -10,14 +13,28 @@
   );
 
   async function switchTenant(event: Event) {
-    const next = (event.currentTarget as HTMLSelectElement).value;
-    if (!next || next === session.activeTenant) return;
+    const select = event.currentTarget as HTMLSelectElement;
+    const next = select.value;
+    const previous = session.activeTenant;
+    if (!next || next === previous || switching) return;
+    switchError = "";
+    switching = true;
     setActiveTenant(next);
     try {
       const me = await api.me();
       syncIdentityFromMe(me);
-    } catch {
-      // Keep the selected tenant in client state; the backend enforces authorization fail-closed.
+    } catch (err) {
+      setActiveTenant(previous);
+      select.value = previous;
+      if (isAuthExpiredError(err)) {
+        switchError = "Session expired; sign in again to switch tenants.";
+      } else if (err instanceof ApiError && err.status === 403) {
+        switchError = err.message || `Access denied for tenant "${next}".`;
+      } else {
+        switchError = err instanceof Error ? err.message : `Could not switch to tenant "${next}".`;
+      }
+    } finally {
+      switching = false;
     }
   }
 
@@ -37,6 +54,7 @@
           aria-label="Active tenant"
           data-tenant-switcher
           value={session.activeTenant}
+          disabled={switching}
           onchange={switchTenant}
         >
           {#each session.tenants as t (t.id)}
@@ -48,6 +66,9 @@
       <span class="tenant-pill" data-tenant-id={session.activeTenant || session.identity.tenant_id} title="Active tenant">
         {activeTenantLabel}
       </span>
+    {/if}
+    {#if switchError}
+      <span class="tenant-err" role="alert" data-tenant-error>{switchError}</span>
     {/if}
     {#if session.identity.has_mfa}
       <span class="mfa-pill" data-mfa-verified title="MFA verified">MFA</span>
@@ -81,6 +102,14 @@
     background: var(--ink-raised, #242730);
     color: #fff;
     font: 600 11.5px var(--font-mono);
+  }
+  .tenant-err {
+    font-size: 11px;
+    font-weight: 600;
+    color: #fecaca;
+    max-width: 24ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .mfa-pill {
     font: 700 10px var(--font-mono);

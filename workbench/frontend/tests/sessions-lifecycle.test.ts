@@ -2,7 +2,8 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionsPage from "../src/components/SessionsPage.svelte";
 import WorkerPane from "../src/components/WorkerPane.svelte";
-import { clearAuthExpired, session } from "../src/lib/identity.svelte";
+import { api, projectApi } from "../src/lib/api";
+import { clearAuthExpired, session, setActiveTenant } from "../src/lib/identity.svelte";
 import type { GraphNode } from "../src/lib/types";
 
 class FakeEventSource {
@@ -64,6 +65,7 @@ beforeEach(() => {
     roles: ["operator", "planner", "approver"],
     tenant_id: "tenant-1",
   };
+  setActiveTenant("tenant-1");
   session.mode = "local";
   vi.stubGlobal("EventSource", FakeEventSource);
 });
@@ -76,6 +78,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   clearAuthExpired();
   session.identity = null;
+  setActiveTenant("");
 });
 
 describe("SessionsPage lifecycle and SSE auth-expiry teardown", () => {
@@ -91,17 +94,27 @@ describe("SessionsPage lifecycle and SSE auth-expiry teardown", () => {
         return jsonResp({ sessions: [], total: 0 });
       }
       if (url === "/api/v1/models" && method === "GET") {
-        return jsonResp({ models: [{ id: "anthropic/claude-sonnet", alias: "sonnet" }], default_model: "sonnet" });
+        return jsonResp({
+          models: [{
+            id: "anthropic/claude-sonnet",
+            model: "claude-sonnet",
+            provider: "anthropic",
+            scope: "org",
+            billing_mode: "api",
+            available: true,
+          }],
+        });
       }
       if (url === "/api/v1/sessions" && method === "POST") {
         return jsonResp({
           session: {
             id: "sess-1",
             status: "running",
-            model: "sonnet",
+            model: "anthropic/claude-sonnet",
             profile: "standard",
             workclass: "feature-dev",
             workspace_uri: "scratch://dev",
+            worker_id: "worker-a",
           },
         }, 201);
       }
@@ -128,16 +141,17 @@ describe("SessionsPage lifecycle and SSE auth-expiry teardown", () => {
 
     const createCall = calls.find((c) => c.url === "/api/v1/sessions" && c.method === "POST");
     expect(createCall?.body).toMatchObject({
-      model: "sonnet",
+      model: "anthropic/claude-sonnet",
       profile: "standard",
       workclass: "feature-dev",
       workspace: "scratch://dev",
       workspace_uri: "scratch://dev",
     });
+    expect(document.body.textContent).toContain("worker-a");
 
-    // SSE stream opened for sess-1
+    // SSE stream opened for sess-1 with tenant_id query param
     const es = FakeEventSource.instances.at(-1)!;
-    expect(es.url).toBe("/api/v1/sessions/sess-1/events");
+    expect(es.url).toBe("/api/v1/sessions/sess-1/events?tenant_id=tenant-1");
 
     // Emit permission request and click Allow option -> permit command
     es.emit("permission", {
@@ -244,7 +258,7 @@ describe("SessionsPage lifecycle and SSE auth-expiry teardown", () => {
     await settle();
 
     const es = FakeEventSource.instances.at(-1)!;
-    expect(es.url).toBe("/api/ao/workstreams/ws-exp-1/events");
+    expect(es.url).toBe("/api/ao/workstreams/ws-exp-1/events?tenant_id=tenant-1");
     expect(es.closed).toBe(false);
 
     es.triggerError();
@@ -252,5 +266,17 @@ describe("SessionsPage lifecycle and SSE auth-expiry teardown", () => {
 
     expect(session.authExpired).toBe(true);
     expect(es.closed).toBe(true);
+  });
+
+  it("appends ?tenant_id= to graph, session, and workstream SSE URLs when activeTenant is set", () => {
+    setActiveTenant("tenant-xyz");
+    expect(projectApi("demo").events).toBe("/api/projects/demo/events?tenant_id=tenant-xyz");
+    expect(api.sessionEventsUrl("s-1")).toBe("/api/v1/sessions/s-1/events?tenant_id=tenant-xyz");
+    expect(api.workstreamEventsUrl("ws-1")).toBe("/api/ao/workstreams/ws-1/events?tenant_id=tenant-xyz");
+
+    setActiveTenant("");
+    expect(projectApi("demo").events).toBe("/api/projects/demo/events");
+    expect(api.sessionEventsUrl("s-1")).toBe("/api/v1/sessions/s-1/events");
+    expect(api.workstreamEventsUrl("ws-1")).toBe("/api/ao/workstreams/ws-1/events");
   });
 });

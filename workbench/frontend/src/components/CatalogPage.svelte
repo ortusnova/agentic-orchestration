@@ -37,39 +37,100 @@
   let loading = $state(true);
   let error = $state("");
 
+  let reqSeq = 0;
+  let lastTenant = "";
+
   const fmtUsd = (n: number | undefined | null) =>
     typeof n === "number" && Number.isFinite(n) ? `$${n.toFixed(2)}` : "$0.00";
   const fmtTokens = (n: number | undefined | null) =>
     typeof n === "number" && Number.isFinite(n) ? n.toLocaleString() : "0";
 
+  function summarizeConfig(raw: string | undefined): string {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed);
+        if (!entries.length) return "";
+        return entries
+          .slice(0, 4)
+          .map(([k, v]) => `${k}: ${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`)
+          .join(" · ");
+      }
+    } catch {
+      // Fall back to raw snippet if config_json is non-JSON text.
+    }
+    return trimmed.slice(0, 120);
+  }
+
+  function clearState() {
+    flows = [];
+    workclasses = [];
+    catalogProjects = [];
+    catalogRepos = [];
+    usageRecords = [];
+    usageAggregate = null;
+    quotas = [];
+  }
+
   async function refresh() {
+    const seq = ++reqSeq;
+    const tenant = session.activeTenant;
+    if (tenant !== lastTenant) {
+      lastTenant = tenant;
+      clearState();
+    }
     loading = true;
     error = "";
-    try {
-      const [flowRes, wcRes, projRes, repoRes, usageRes, quotaRes] = await Promise.all([
-        api.flows(),
-        api.catalogWorkclasses(),
-        api.catalogProjects(),
-        api.catalogRepositories(),
-        api.meteringUsage({ limit: 25 }),
-        api.meteringQuotas(),
-      ]);
-      flows = flowRes.flows ?? [];
-      workclasses = wcRes.workclasses ?? [];
-      catalogProjects = projRes.projects ?? [];
-      catalogRepos = repoRes.repositories ?? [];
-      usageRecords = usageRes.records ?? [];
-      usageAggregate = usageRes.aggregate ?? null;
-      quotas = quotaRes.quotas ?? [];
-    } catch (err) {
-      if (isAuthExpiredError(err)) {
-        error = "Your session expired. Sign in again to reload catalog data.";
+
+    const [flowRes, wcRes, projRes, repoRes, usageRes, quotaRes] = await Promise.allSettled([
+      api.flows(),
+      api.catalogWorkclasses(),
+      api.catalogProjects(),
+      api.catalogRepositories(),
+      api.meteringUsage({ limit: 25 }),
+      api.meteringQuotas(),
+    ]);
+
+    if (seq !== reqSeq) return;
+
+    const failures: string[] = [];
+    const recordFailure = (label: string, reason: unknown) => {
+      if (isAuthExpiredError(reason)) {
+        failures.push("Your session expired. Sign in again to reload catalog data.");
       } else {
-        error = err instanceof Error ? err.message : "Could not load catalog and metering data.";
+        const msg = reason instanceof Error ? reason.message : "request failed";
+        failures.push(`${label}: ${msg}`);
       }
-    } finally {
-      loading = false;
+    };
+
+    if (flowRes.status === "fulfilled") flows = flowRes.value.flows ?? [];
+    else { flows = []; recordFailure("Flows", flowRes.reason); }
+
+    if (wcRes.status === "fulfilled") workclasses = wcRes.value.workclasses ?? [];
+    else { workclasses = []; recordFailure("WorkClasses", wcRes.reason); }
+
+    if (projRes.status === "fulfilled") catalogProjects = projRes.value.projects ?? [];
+    else { catalogProjects = []; recordFailure("Projects", projRes.reason); }
+
+    if (repoRes.status === "fulfilled") catalogRepos = repoRes.value.repositories ?? [];
+    else { catalogRepos = []; recordFailure("Repositories", repoRes.reason); }
+
+    if (usageRes.status === "fulfilled") {
+      usageRecords = usageRes.value.records ?? [];
+      usageAggregate = usageRes.value.aggregate ?? null;
+    } else {
+      usageRecords = [];
+      usageAggregate = null;
+      recordFailure("Metering usage", usageRes.reason);
     }
+
+    if (quotaRes.status === "fulfilled") quotas = quotaRes.value.quotas ?? [];
+    else { quotas = []; recordFailure("Quotas", quotaRes.reason); }
+
+    error = [...new Set(failures)].join(" · ");
+    loading = false;
   }
 
   $effect(() => {
@@ -134,15 +195,15 @@
       {:else}
         <ul class="list">
           {#each workclasses as wc (wc.id)}
+            {@const cfgSummary = summarizeConfig(wc.config_json)}
             <li data-workclass={wc.id}>
               <div class="row-top">
                 <b>{wc.name || wc.id}</b>
-                {#if wc.risk_tier}<span class="pill">{wc.risk_tier}</span>{/if}
+                <span class="pill" class:off={!wc.enabled}>{wc.enabled ? "enabled" : "disabled"}</span>
               </div>
               <p class="meta">
                 <code>{wc.id}</code>
-                {#if wc.preset} · preset: <code>{wc.preset}</code>{/if}
-                {#if wc.max_budget_usd != null} · cap: {fmtUsd(wc.max_budget_usd)}{/if}
+                {#if cfgSummary} · {cfgSummary}{/if}
               </p>
               {#if wc.description}<p class="desc">{wc.description}</p>{/if}
             </li>
@@ -168,6 +229,13 @@
                   <b>{p.name}</b>
                   <code>{p.slug}</code>
                 </div>
+                {#if p.spec_store_path || p.default_branch}
+                  <p class="meta">
+                    {#if p.default_branch}branch: <code>{p.default_branch}</code>{/if}
+                    {#if p.default_branch && p.spec_store_path} · {/if}
+                    {#if p.spec_store_path}store: <code>{p.spec_store_path}</code>{/if}
+                  </p>
+                {/if}
                 {#if p.description}<p class="desc">{p.description}</p>{/if}
               </li>
             {/each}
@@ -180,9 +248,8 @@
               <li data-catalog-repo={r.slug}>
                 <div class="row-top">
                   <code>{r.slug}</code>
-                  {#if r.default_branch}<span class="pill">{r.default_branch}</span>{/if}
+                  <span class="pill">{r.forge_kind}{r.default_branch ? ` · ${r.default_branch}` : ""}</span>
                 </div>
-                {#if r.url}<p class="meta">{r.url}</p>{/if}
               </li>
             {/each}
           </ul>
@@ -197,7 +264,7 @@
       </header>
       {#if usageAggregate}
         <dl class="summary" data-metering-aggregate>
-          <div><dt>Total spend</dt><dd>{fmtUsd(usageAggregate.cost_usd)}</dd></div>
+          <div><dt>Total spend</dt><dd>{fmtUsd(usageAggregate.total_cost_usd)}</dd></div>
           <div><dt>Input tokens</dt><dd>{fmtTokens(usageAggregate.input_tokens)}</dd></div>
           <div><dt>Output tokens</dt><dd>{fmtTokens(usageAggregate.output_tokens)}</dd></div>
           <div><dt>Records</dt><dd>{usageAggregate.record_count ?? usageRecords.length}</dd></div>

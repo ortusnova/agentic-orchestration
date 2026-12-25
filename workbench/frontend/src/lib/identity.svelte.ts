@@ -64,7 +64,11 @@ export function normalizeTenants(raw?: (string | TenantOption)[] | null, current
       if (id && !seen.has(id)) seen.set(id, { id, name: id });
     } else if (entry && typeof entry.id === "string") {
       const id = entry.id.trim();
-      if (id) seen.set(id, { id, name: entry.name?.trim() || id });
+      if (id) {
+        const existing = seen.get(id);
+        const label = entry.name?.trim();
+        seen.set(id, { id, name: (label && label !== id ? label : existing?.name) || id });
+      }
     }
   }
   const cur = (currentTenant ?? "").trim();
@@ -90,7 +94,17 @@ export const session = $state<{
   tenants: [],
 });
 
-/** Populate session identity, capabilities, and tenant context from GET /api/me. */
+/** Build standard request headers, attaching X-Tenant-ID when an active tenant is set. */
+export function tenantHeaders(hasJsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (hasJsonBody) headers["Content-Type"] = "application/json";
+  const tenant = session.activeTenant.trim();
+  if (tenant) headers["X-Tenant-ID"] = tenant;
+  return headers;
+}
+
+/** Populate session identity, capabilities, and tenant context from GET /api/me.
+ * Preserves any previously discovered tenants when /api/me does not include a tenants list. */
 export function syncIdentityFromMe(me: MePayload): Identity {
   const raw = me.identity;
   const tenantId = (raw.tenant_id ?? me.tenant_id ?? "").trim() || undefined;
@@ -119,19 +133,15 @@ export function syncIdentityFromMe(me: MePayload): Identity {
   session.identity = identity;
   session.mode = me.mode;
 
-  const list = normalizeTenants(rawTenants, tenantId);
-  if (list.length > 0) {
-    session.tenants = list;
-  } else if (tenantId) {
-    session.tenants = [{ id: tenantId, name: tenantId }];
-  } else {
-    session.tenants = [];
-  }
+  const mergedInputs: (string | TenantOption)[] = [...session.tenants, ...(rawTenants ?? [])];
+  session.tenants = normalizeTenants(mergedInputs, tenantId);
 
   const saved = session.activeTenant.trim();
   const savedValid = saved !== "" && session.tenants.some((t) => t.id === saved);
-  if (!savedValid) {
-    setActiveTenant(tenantId ?? session.tenants[0]?.id ?? "");
+  if (tenantId && (!savedValid || saved !== tenantId)) {
+    setActiveTenant(tenantId);
+  } else if (!savedValid) {
+    setActiveTenant(session.tenants[0]?.id ?? "");
   }
   return identity;
 }
@@ -139,13 +149,13 @@ export function syncIdentityFromMe(me: MePayload): Identity {
 /** Merge available tenants returned by /api/v1/tenants into session state. */
 export function setAvailableTenants(raw: (string | TenantOption)[]): void {
   const current = session.activeTenant || session.identity?.tenant_id || "";
-  session.tenants = normalizeTenants(raw, current);
+  session.tenants = normalizeTenants([...session.tenants, ...raw], current);
   if (!session.activeTenant && session.tenants.length > 0) {
     setActiveTenant(session.tenants[0].id);
   }
 }
 
-/** Set active tenant ID for subsequent X-Tenant-ID API requests. */
+/** Set active tenant ID for subsequent X-Tenant-ID / ?tenant_id= API requests. */
 export function setActiveTenant(tenantId: string): void {
   const clean = tenantId.trim();
   session.activeTenant = clean;

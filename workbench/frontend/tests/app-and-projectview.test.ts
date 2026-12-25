@@ -313,4 +313,38 @@ describe("ProjectView error differentiation (401 / 403-MFA / 403-role / 404 / 50
     await settle();
     expect(document.body.textContent).toContain("requires the approver role");
   });
+
+  it("does not leak an EventSource if unmounted while initial project fetch is still pending", async () => {
+    let createdSources = 0;
+    class TrackingEventSource extends FakeEventSource {
+      constructor(url: string) {
+        super(url);
+        createdSources++;
+      }
+    }
+    vi.stubGlobal("EventSource", TrackingEventSource);
+
+    let resolveProject!: (r: Response) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/projects/demo") {
+        return new Promise<Response>((resolve) => { resolveProject = resolve; });
+      }
+      return Promise.resolve(jsonResp(graph([])));
+    });
+
+    app = mount(ProjectView, {
+      target: document.body,
+      props: { slug: "demo", page: "home", view: emptyView(), onmissing: vi.fn() },
+    });
+    await settle(2);
+
+    // Unmount before /api/projects/demo resolves
+    unmount(app);
+    app = undefined;
+    resolveProject(jsonResp({ project: { slug: "demo", name: "Demo", store_path: "/spec", epics: 0, stories: 0, valid: true, errors: 0 } }));
+    await settle();
+
+    expect(createdSources).toBe(0);
+  });
 });

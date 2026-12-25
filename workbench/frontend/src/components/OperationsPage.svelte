@@ -38,6 +38,9 @@
   let error = $state("");
   let note = $state("");
 
+  let reqSeq = 0;
+  let lastScopeKey = "";
+
   // Goal creation & reprioritize form state
   let newGoalTitle = $state("");
   let newGoalDesc = $state("");
@@ -64,30 +67,69 @@
     return err instanceof Error ? err.message : fallback;
   }
 
+  function clearState() {
+    goals = [];
+    priorityDrafts = {};
+    remoteTasks = [];
+    specPrs = [];
+    proposals = [];
+    providers = [];
+  }
+
   async function refresh() {
+    const seq = ++reqSeq;
+    const scopeKey = `${session.activeTenant}|${slug}`;
+    if (scopeKey !== lastScopeKey) {
+      lastScopeKey = scopeKey;
+      clearState();
+    }
     loading = true;
     error = "";
-    try {
-      const [gRes, rtRes, prRes, bpRes, paRes] = await Promise.all([
-        api.goals({ project: slug }).catch(() => ({ goals: [] as AOGoal[], total: 0 })),
-        api.remoteTasks({ project: slug }).catch(() => ({ tasks: [] as RemoteTask[], total: 0 })),
-        api.specPrs(slug).catch(() => ({ pulls: [] as SpecPRSummary[], total: 0 })),
-        api.boundaryProposals(slug).catch(() => ({ proposals: [] as BoundaryProposal[], total: 0 })),
-        api.authProviders().catch(() => ({ providers: [] as ProviderConnection[], total: 0 })),
-      ]);
-      goals = gRes.goals ?? [];
+
+    const [gRes, rtRes, prRes, bpRes, paRes] = await Promise.allSettled([
+      api.goals({ project: slug }),
+      api.remoteTasks({ project: slug }),
+      api.specPrs(slug),
+      api.boundaryProposals(slug),
+      api.authProviders(),
+    ]);
+
+    if (seq !== reqSeq) return;
+
+    const failures: string[] = [];
+    const recordFailure = (label: string, reason: unknown) => {
+      if (isAuthExpiredError(reason)) {
+        failures.push("Your session expired. Sign in again to continue.");
+      } else {
+        failures.push(`${label}: ${describeError(reason, "request failed")}`);
+      }
+    };
+
+    if (gRes.status === "fulfilled") {
+      goals = gRes.value.goals ?? [];
       const nextDrafts: Record<string, string> = {};
       for (const g of goals) nextDrafts[g.id] = String(g.priority ?? 50);
       priorityDrafts = nextDrafts;
-      remoteTasks = rtRes.tasks ?? [];
-      specPrs = prRes.pulls ?? [];
-      proposals = bpRes.proposals ?? [];
-      providers = paRes.providers ?? [];
-    } catch (err) {
-      error = describeError(err, "Failed to load operations data.");
-    } finally {
-      loading = false;
+    } else {
+      goals = [];
+      priorityDrafts = {};
+      recordFailure("Goals", gRes.reason);
     }
+
+    if (rtRes.status === "fulfilled") remoteTasks = rtRes.value.tasks ?? [];
+    else { remoteTasks = []; recordFailure("Remote tasks", rtRes.reason); }
+
+    if (prRes.status === "fulfilled") specPrs = prRes.value.pulls ?? [];
+    else { specPrs = []; recordFailure("Spec PRs", prRes.reason); }
+
+    if (bpRes.status === "fulfilled") proposals = bpRes.value.proposals ?? [];
+    else { proposals = []; recordFailure("Boundary proposals", bpRes.reason); }
+
+    if (paRes.status === "fulfilled") providers = paRes.value.providers ?? [];
+    else { providers = []; recordFailure("Provider auth", paRes.reason); }
+
+    error = [...new Set(failures)].join(" · ");
+    loading = false;
   }
 
   $effect(() => {
@@ -336,7 +378,7 @@
               </div>
               <p class="meta">
                 <code>{tid}</code>
-                {#if t.workclass} · {t.workclass}{/if}
+                {#if t.workclass_id} · {t.workclass_id}{/if}
                 {#if t.repository} · {t.repository}{/if}
               </p>
               {#if t.status !== "cancelled" && t.status !== "completed" && t.status !== "failed"}

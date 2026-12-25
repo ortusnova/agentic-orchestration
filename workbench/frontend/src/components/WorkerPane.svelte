@@ -78,6 +78,7 @@
 
   $effect(() => {
     const wsId = workstreamId;
+    void session.activeTenant;
     liveTr = emptyTranscript();
     streamConnected = false;
     if (!wsId || typeof EventSource === "undefined" || session.authExpired) return;

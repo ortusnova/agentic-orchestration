@@ -44,12 +44,12 @@
     try {
       const [sRes, mRes] = await Promise.all([
         api.sessions(true),
-        api.models().catch(() => ({ models: [] as ModelCatalogEntry[], default_model: "" })),
+        api.models().catch(() => ({ models: [] as ModelCatalogEntry[] })),
       ]);
       sessions = sRes.sessions ?? [];
       models = mRes.models ?? [];
       if (!selectedModel) {
-        selectedModel = mRes.default_model || models[0]?.alias || models[0]?.id || "";
+        selectedModel = models[0]?.id || models[0]?.model || "";
       }
       if (!selectedId && sessions.length) {
         selectedId = sessions[0].id;
@@ -92,6 +92,7 @@
 
   $effect(() => {
     const sid = selectedId;
+    void session.activeTenant;
     tr = emptyTranscript();
     streamLive = false;
     if (!sid || typeof EventSource === "undefined" || session.authExpired) return;
@@ -215,7 +216,7 @@
       {#if models.length}
         <select bind:value={selectedModel} aria-label="Model">
           {#each models as m (m.id)}
-            <option value={m.alias || m.id}>{m.alias || m.id}</option>
+            <option value={m.id}>{m.id}{m.billing_mode ? ` (${m.billing_mode})` : ""}</option>
           {/each}
         </select>
       {/if}
@@ -262,7 +263,7 @@
               onclick={() => (selectedId = s.id)}
             >
               <span class="sid">{s.id}</span>
-              <span class="smeta">{s.status}{s.model ? ` · ${s.model}` : ""}{s.worker_host ? ` · ${s.worker_host}` : ""}</span>
+              <span class="smeta">{s.status}{s.model ? ` · ${s.model}` : ""}{s.worker_id ? ` · ${s.worker_id}` : ""}</span>
             </button>
           </li>
         {/each}
@@ -276,7 +277,7 @@
         <div>
           <b>{activeSession.id}</b>
           <span class="smeta">
-            {activeSession.status}{streamLive ? " · live SSE" : ""}{activeSession.worker_host ? ` · ${activeSession.worker_host}` : ""}
+            {activeSession.status}{streamLive ? " · live SSE" : ""}{activeSession.worker_id ? ` · ${activeSession.worker_id}` : ""}
           </span>
         </div>
         <div class="viewer-acts">

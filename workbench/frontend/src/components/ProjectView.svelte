@@ -49,6 +49,8 @@
   // svelte-ignore state_referenced_locally
   const specs = httpSpecs(slug);
   let unsubscribe: (() => void) | null = null;
+  let destroyed = false;
+  let loadToken = 0;
 
   const model = $derived(new GraphModel(doc));
   const inspectedNode = $derived(inspectingRun ? model.node(inspectingRun) : undefined);
@@ -164,15 +166,20 @@
   }
 
   async function start() {
+    const token = ++loadToken;
     loadError = null;
     unsubscribe?.();
     unsubscribe = null;
     try {
       const detail = await api.project(slug);
+      if (destroyed || token !== loadToken) return;
       name = detail.project.name;
-      show(await projectApi(slug).graph());
+      const g = await projectApi(slug).graph();
+      if (destroyed || token !== loadToken) return;
+      show(g);
       unsubscribe = subscribeGraph(slug, show);
     } catch (err) {
+      if (destroyed || token !== loadToken) return;
       if (isAuthExpiredError(err)) {
         loadError = { kind: "auth", message: "Your session expired. Sign in again to load this project." };
         return;
@@ -196,7 +203,12 @@
     }
   }
   start();
-  onDestroy(() => unsubscribe?.());
+  onDestroy(() => {
+    destroyed = true;
+    loadToken++;
+    unsubscribe?.();
+    unsubscribe = null;
+  });
 </script>
 
 <svelte:head><title>{title}</title></svelte:head>

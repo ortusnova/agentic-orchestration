@@ -3,6 +3,7 @@ import {
   clearAuthExpired,
   markAuthExpired,
   session,
+  tenantHeaders,
   type About,
   type MePayload,
   type TenantOption,
@@ -29,12 +30,12 @@ export function isMfaRequiredError(err: unknown): boolean {
   return err.code === "mfa_required" || /\bmfa\b/i.test(err.message);
 }
 
-function buildHeaders(hasBody: boolean): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (hasBody) headers["Content-Type"] = "application/json";
+/** Append ?tenant_id= for browser EventSource SSE endpoints (which cannot send custom headers)
+ * and proxy-mode requests where ao-control resolves tenant_id from query params. */
+function withTenantQuery(base: string): string {
   const tenant = session.activeTenant.trim();
-  if (tenant) headers["X-Tenant-ID"] = tenant;
-  return headers;
+  if (!tenant) return base;
+  return withQuery(base, { tenant_id: tenant });
 }
 
 /** Probe /api/me to distinguish an expired forward-auth cookie from a backend disconnect. */
@@ -45,7 +46,7 @@ export async function probeAuthSession(): Promise<boolean> {
       method: "GET",
       credentials: "same-origin",
       redirect: "manual",
-      headers: buildHeaders(false),
+      headers: tenantHeaders(false),
     });
     if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400) || r.status === 401) {
       if (session.identity !== null) markAuthExpired();
@@ -81,7 +82,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       method,
       credentials: "same-origin",
       redirect: "manual",
-      headers: buildHeaders(body !== undefined),
+      headers: tenantHeaders(body !== undefined),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (err) {
@@ -113,12 +114,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 function withQuery(base: string, params: Record<string, string | number | boolean | undefined>): string {
-  const q = new URLSearchParams();
+  const [rawPath, existingQuery = ""] = base.split("?");
+  const q = new URLSearchParams(existingQuery);
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== "") q.set(k, String(v));
   }
   const s = q.toString();
-  return s ? `${base}?${s}` : base;
+  return s ? `${rawPath}?${s}` : rawPath;
 }
 
 export interface StoryDecisionBody {
@@ -139,25 +141,37 @@ export interface BrokerCommandBody {
   option_id?: string;
 }
 
+/** Matches SessionDTO in control-plane/internal/api/http/interactive_sessions.go. */
 export interface InteractiveSession {
   id: string;
   owner_principal?: string;
+  owner_key?: string;
   status: string;
   model?: string;
+  provider?: string;
   profile?: string;
   workclass?: string;
   workspace_uri?: string;
-  worker_host?: string;
+  worker_id?: string;
+  hatchet_run_id?: string;
+  sandbox_id?: string;
   broker_url?: string;
+  acp_session_id?: string;
+  checkpoint_ref?: string;
   created_at?: number;
   updated_at?: number;
 }
 
+/** Matches ModelCatalogItem in control-plane/internal/api/http/provider_auth_routes.go. */
 export interface ModelCatalogEntry {
   id: string;
-  alias?: string;
-  provider?: string;
-  billing_mode?: string;
+  model: string;
+  provider: string;
+  scope: string;
+  billing_mode: string;
+  adapter?: string;
+  available: boolean;
+  connected?: boolean;
 }
 
 export interface CreateSessionBody {
@@ -169,52 +183,59 @@ export interface CreateSessionBody {
   metadata?: Record<string, unknown>;
 }
 
-/** WorkstreamFlow catalog item from /api/v1/flows. */
+/** Matches WorkstreamFlow in control-plane/internal/api/domain/catalog.go. */
 export interface WorkstreamFlow {
   id: string;
   slug: string;
   name: string;
   description?: string;
   workclass?: string;
-  steps?: { id?: string; name?: string; kind?: string; adapter?: string }[];
-  gates?: { id?: string; name?: string; stage?: string; mode?: string }[];
+  steps?: { id: string; name: string; kind: string; workclass?: string; agent?: string; timeout_seconds?: number }[];
+  gates?: { after_step: string; kind: string; required_role?: string; require_mfa?: boolean; description?: string }[];
   default_budget_usd?: number;
   enabled: boolean;
+  metadata?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
 }
 
-/** Catalog WorkClass record from /api/v1/catalog/workclasses. */
+/** Matches WorkClassRecord in control-plane/internal/api/domain/catalog.go. */
 export interface CatalogWorkClass {
   id: string;
-  name?: string;
+  name: string;
   description?: string;
-  preset?: string;
-  risk_tier?: string;
-  max_budget_usd?: number;
-  protected_paths?: string[];
-  enabled?: boolean;
+  config_json: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
-/** Catalog project record from /api/v1/catalog/projects. */
+/** Matches ProjectRecord in control-plane/internal/api/domain/catalog.go. */
 export interface CatalogProject {
   id: string;
   slug: string;
   name: string;
   description?: string;
   default_branch?: string;
-  spec_store_url?: string;
+  spec_store_path?: string;
+  metadata?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
 }
 
-/** Catalog repository record from /api/v1/catalog/repositories. */
+/** Matches RepositoryRecord in control-plane/internal/api/domain/catalog.go. */
 export interface CatalogRepository {
   id: string;
-  project_id?: string;
+  project_id: string;
+  forge_kind: string;
   slug: string;
-  url?: string;
   default_branch?: string;
-  forge?: string;
+  metadata?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
 }
 
-/** Metering usage record from /api/v1/metering/usage. */
+/** Matches UsageRecord in control-plane/internal/api/domain/metering.go. */
 export interface MeteringUsageRecord {
   id: string;
   workstream_id?: string;
@@ -229,16 +250,17 @@ export interface MeteringUsageRecord {
   recorded_at?: string;
 }
 
+/** Matches UsageAggregate in control-plane/internal/api/store/tenant/metering.go. */
 export interface MeteringUsageAggregate {
+  record_count: number;
   input_tokens: number;
   output_tokens: number;
-  cached_tokens?: number;
-  total_tokens?: number;
-  cost_usd: number;
-  record_count?: number;
+  cached_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
 }
 
-/** Metering quota window from /api/v1/metering/quotas. */
+/** Matches QuotaWindow in control-plane/internal/api/domain/metering.go. */
 export interface MeteringQuotaWindow {
   id: string;
   scope: string;
@@ -275,16 +297,25 @@ export interface CreateGoalBody {
   tags?: string[];
 }
 
-/** Remote task / workstream record from /api/v1/remote-tasks. */
+/** Matches formatTask() in control-plane/internal/api/http/remote_tasks.go. */
 export interface RemoteTask {
   task_id?: string;
   workstream_id?: string;
   id?: string;
   title?: string;
-  workclass?: string;
+  workclass_id?: string;
+  workflow_name?: string;
+  workflow_run_id?: string;
+  hatchet_status?: string;
+  dispatch_backend?: string;
   status: string;
   repository?: string;
+  branch?: string;
+  pr_ref?: string;
   project?: string;
+  plan_key?: string;
+  worker_host?: string;
+  session_id?: string;
   created_at?: number;
   updated_at?: number;
 }
@@ -370,7 +401,7 @@ export const api = {
   cancelStory: (storyId: string, body: StoryDecisionBody = {}) =>
     request<StoryDecisionResponse>("POST", `/api/v1/stories/${encodeURIComponent(storyId)}/cancel`, body),
   workstreamEventsUrl: (workstreamId: string) =>
-    `/api/ao/workstreams/${encodeURIComponent(workstreamId)}/events`,
+    withTenantQuery(`/api/ao/workstreams/${encodeURIComponent(workstreamId)}/events`),
   workstreamCommand: (workstreamId: string, body: BrokerCommandBody) =>
     request<Record<string, unknown>>("POST", `/api/ao/workstreams/${encodeURIComponent(workstreamId)}/commands`, body),
   sessions: (all = false) =>
@@ -378,14 +409,21 @@ export const api = {
   createSession: (body: CreateSessionBody) =>
     request<{ session: InteractiveSession }>("POST", "/api/v1/sessions", body),
   sessionEventsUrl: (sessionId: string) =>
-    `/api/v1/sessions/${encodeURIComponent(sessionId)}/events`,
+    withTenantQuery(`/api/v1/sessions/${encodeURIComponent(sessionId)}/events`),
   sessionCommand: (sessionId: string, body: BrokerCommandBody) =>
     request<Record<string, unknown>>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/commands`, body),
   checkpointSession: (sessionId: string) =>
     request<Record<string, unknown>>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/checkpoint`, {}),
   stopSession: (sessionId: string) =>
     request<Record<string, unknown>>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/stop`, {}),
-  models: () => request<{ models: ModelCatalogEntry[]; default_model?: string }>("GET", "/api/v1/models"),
+  models: () =>
+    request<{
+      principal?: string;
+      session_mode?: string;
+      providers?: Record<string, string[]>;
+      models: ModelCatalogEntry[];
+      connected_providers?: ProviderConnection[];
+    }>("GET", "/api/v1/models"),
   // WorkstreamFlows, Catalog, and Metering
   flows: (params: { enabled?: boolean; workclass?: string } = {}) =>
     request<{ flows: WorkstreamFlow[] }>("GET", withQuery("/api/v1/flows", params)),
@@ -462,7 +500,9 @@ export function projectApi(slug: string) {
       request<{ ok: boolean; subject: EgressSubjectUsage; override: EgressOverrideRecord }>("POST", `${p}/egress/budget-override`, body),
     changeRequirements: <T>(change: string) =>
       request<{ capabilities: T }>("GET", `${p}/changes/${encodeURIComponent(change)}/requirements`),
-    events: `${p}/events`,
+    get events() {
+      return withTenantQuery(`${p}/events`);
+    },
   };
 }
 
