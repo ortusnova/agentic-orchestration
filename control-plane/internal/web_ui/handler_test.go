@@ -46,8 +46,18 @@ func TestEmbeddedHandlerServesStubIndex(t *testing.T) {
 	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
 	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
 	if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
 		t.Fatalf("Referrer-Policy = %q, want strict-origin-when-cross-origin", got)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("Content-Security-Policy = %q, want frame-ancestors 'none'", csp)
+	}
+	if !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("Content-Security-Policy = %q, want script-src 'self'", csp)
 	}
 	if !strings.Contains(rec.Body.String(), `<div id="app">`) {
 		t.Fatalf("unexpected embedded index.html body: %q", rec.Body.String())
@@ -104,8 +114,14 @@ func TestStaticAssetsAndCacheHeaders(t *testing.T) {
 			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 				t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", tc.path, got)
 			}
+			if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Fatalf("GET %s X-Frame-Options = %q, want DENY", tc.path, got)
+			}
 			if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
 				t.Fatalf("GET %s Referrer-Policy = %q, want strict-origin-when-cross-origin", tc.path, got)
+			}
+			if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") {
+				t.Fatalf("GET %s Content-Security-Policy = %q, want frame-ancestors 'none'", tc.path, csp)
 			}
 			if !strings.Contains(rec.Body.String(), tc.wantBody) {
 				t.Fatalf("GET %s body = %q, want substring %q", tc.path, rec.Body.String(), tc.wantBody)
@@ -120,9 +136,9 @@ func TestSPAFallbackAndHeadRequests(t *testing.T) {
 	spaRoutes := []string{
 		"/",
 		"/projects",
-		"/p/homelab",
-		"/p/homelab/graph",
-		"/p/homelab/workers",
+		"/p/example-app",
+		"/p/example-app/graph",
+		"/p/example-app/workers",
 		"/p/team.alpha/graph",
 	}
 	for _, route := range spaRoutes {
@@ -160,6 +176,9 @@ func TestReservedPrefixesAndMissingAssetsReturn404(t *testing.T) {
 		"/mcp/workstream",
 		"/v1",
 		"/v1/events/intake",
+		"/ws",
+		"/ws/",
+		"/ws/acp/sess-1",
 		"/healthz",
 		"/healthz/live",
 		"/readyz",
@@ -255,7 +274,7 @@ func TestConcurrentRequestsRaceFree(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	paths := []string{"/", "/assets/app-abc123.js", "/p/homelab/graph", "/api/me", "/favicon.svg"}
+	paths := []string{"/", "/assets/app-abc123.js", "/p/example-app/graph", "/api/me", "/ws/acp/sess-1", "/favicon.svg"}
 	var wg sync.WaitGroup
 	for i := range 20 {
 		wg.Add(1)
