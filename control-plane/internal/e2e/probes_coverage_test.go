@@ -249,26 +249,39 @@ func TestProbeMultitenantCrossTenantIsolation(t *testing.T) {
 
 		case r.URL.Path == "/api/v1/metering/quotas":
 			tid := tenantForReq()
-			if r.Method == http.MethodPost {
+			switch r.Method {
+			case http.MethodPost:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			case http.MethodPut:
 				var req map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&req)
+				if strings.TrimSpace(asString(req["period"])) == "" {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "period is required"})
+					return
+				}
 				mu.Lock()
 				quotas[asString(req["id"])] = tid
 				mu.Unlock()
-				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusOK)
 				_ = json.NewEncoder(w).Encode(map[string]any{"quota": req})
 				return
-			}
-			mu.Lock()
-			var list []map[string]any
-			for qid, qtid := range quotas {
-				if qtid == tid {
-					list = append(list, map[string]any{"id": qid})
+			case http.MethodGet:
+				mu.Lock()
+				var list []map[string]any
+				for qid, qtid := range quotas {
+					if qtid == tid {
+						list = append(list, map[string]any{"id": qid})
+					}
 				}
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"quotas": list})
+				return
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
 			}
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"quotas": list})
-			return
 
 		case strings.HasPrefix(r.URL.Path, "/api/v1/tenants/") && strings.HasSuffix(r.URL.Path, "/memberships"):
 			target := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/tenants/"), "/memberships")
@@ -446,6 +459,21 @@ func TestProbeSandboxNetworkEgressIsolation(t *testing.T) {
 	allowConnect.Store(true)
 	if _, err := probeSandboxNetworkEgressIsolation(context.Background(), r, FlowSpec{}); err == nil || !strings.Contains(err.Error(), "allowlist failed open") {
 		t.Fatalf("expected allowlist failed open error, got: %v", err)
+	}
+	allowConnect.Store(false)
+
+	// Negative case: env=local with empty EgressURL MUST fail closed instead of skipping direct egress check.
+	rLocalNoEgress, err := NewRunner(Config{
+		Env:              "local",
+		ControlURL:       ctrlSrv.URL,
+		AuthMode:         "bearer",
+		ControlTokenFile: writeTempToken(t, ctrlTok),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner(local no egress): %v", err)
+	}
+	if _, err := probeSandboxNetworkEgressIsolation(context.Background(), rLocalNoEgress, FlowSpec{}); err == nil || !strings.Contains(err.Error(), "requires --egress-url in local env") {
+		t.Fatalf("expected fail-closed error for env=local without --egress-url, got: %v", err)
 	}
 }
 

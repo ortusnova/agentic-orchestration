@@ -123,19 +123,20 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 
 	quotaID := fmt.Sprintf("e2e-mt-quota-%s", r.runID)
 	now := time.Now().UTC()
-	st, _, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/metering/quotas", apprA, nil, map[string]any{
-		"id":                quotaID,
-		"scope":             "tenant",
-		"scope_id":          tenantA,
-		"window_start":      now.Add(-time.Hour).Format(time.RFC3339),
-		"window_end":        now.Add(24 * time.Hour).Format(time.RFC3339),
-		"limit_usd":         25.0,
-		"limit_tokens":      100000,
-		"warn_threshold":    0.8,
-		"enforce_fail_open": false,
+	st, _, raw, err = r.doJSON(ctx, http.MethodPut, r.cfg.ControlURL+"/api/v1/metering/quotas", apprA, nil, map[string]any{
+		"id":           quotaID,
+		"scope":        "tenant",
+		"scope_id":     tenantA,
+		"period":       "daily",
+		"limit_usd":    25.0,
+		"spent_usd":    0.0,
+		"limit_tokens": 100000,
+		"spent_tokens": 0,
+		"window_start": now.Add(-time.Hour),
+		"window_end":   now.Add(24 * time.Hour),
 	})
-	if err != nil || (st != http.StatusCreated && st != http.StatusOK) {
-		return ProbeResult{}, fmt.Errorf("tenant A POST /api/v1/metering/quotas: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+	if err != nil || st != http.StatusOK {
+		return ProbeResult{}, fmt.Errorf("tenant A PUT /api/v1/metering/quotas: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
 	}
 
 	// 2. Assert Tenant B gets 404/403/empty across ao-control RLS endpoints.
@@ -312,8 +313,14 @@ func probeSandboxNetworkEgressIsolation(ctx context.Context, r *Runner, _ FlowSp
 	tenantA := firstNonEmptyStr(r.discoverActorTenantID(ctx, approver), "tenant-a")
 
 	// 1. Verify direct ao-egress enforcement when EgressURL is directly reachable.
+	// In local/kind mode, fail closed when --egress-url is unset rather than
+	// silently skipping direct egress enforcement checks.
 	directChecked := false
-	if strings.TrimSpace(r.cfg.EgressURL) != "" {
+	if strings.TrimSpace(r.cfg.EgressURL) == "" {
+		if strings.EqualFold(strings.TrimSpace(r.cfg.Env), "local") {
+			return ProbeResult{}, fmt.Errorf("sandbox egress isolation requires --egress-url in local env (fail-closed)")
+		}
+	} else {
 		llmURL := strings.TrimRight(r.cfg.EgressURL, "/") + "/v1/llm/chat/completions"
 		body := map[string]any{
 			"model":    "default",
