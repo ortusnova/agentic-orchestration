@@ -10,3 +10,10 @@
 
 # Local kind dev stack real-provider overrides (never commit secrets)
 deploy/kind/.env.local
+
+# Python bytecode caches (e.g. .github/scripts tests)
+__pycache__/
+*.pyc
+
+# Auto-generated Go workspace checksum file
+go.work.sum
