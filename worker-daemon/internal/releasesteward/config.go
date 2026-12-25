@@ -174,6 +174,11 @@ type MCPEndpoint struct {
 	URL string `json:"url,omitempty"`
 	// TokenFile is an optional absolute path to a bearer token read per call.
 	TokenFile string `json:"token_file,omitempty"`
+	// IdentityHeader optionally overrides the worker identity HTTP header name
+	// (defaults to X-Sortie-Worker-Identity when WorkerID is non-empty).
+	IdentityHeader string `json:"identity_header,omitempty"`
+	// WorkerID optionally identifies the calling worker for /mcp/ro/* endpoints.
+	WorkerID string `json:"worker_id,omitempty"`
 	// Timeout bounds one MCP tool call. Default: 30s.
 	Timeout time.Duration `json:"timeout,omitempty"`
 }

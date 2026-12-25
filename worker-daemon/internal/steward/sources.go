@@ -243,7 +243,9 @@ func isReadOnlyMCPEndpoint(rawURL string) bool {
 	return strings.Contains(strings.TrimSpace(rawURL), "/mcp/ro/")
 }
 
-func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, token, tool string, args any) (json.RawMessage, error) {
+const defaultWorkerIdentityHeader = "X-Sortie-Worker-Identity"
+
+func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, token, identityHeader, workerID, tool string, args any) (json.RawMessage, error) {
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -264,6 +266,13 @@ func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, toke
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if wid := strings.TrimSpace(workerID); wid != "" {
+		idHdr := strings.TrimSpace(identityHeader)
+		if idHdr == "" {
+			idHdr = defaultWorkerIdentityHeader
+		}
+		req.Header.Set(idHdr, wid)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -921,11 +930,13 @@ type FactoryStateReader interface {
 // HTTPFactoryStateClient reads FactoryState from a factory-state HTTP or
 // read-only MCP (/mcp/ro/factory-state) endpoint.
 type HTTPFactoryStateClient struct {
-	BaseURL   string
-	Token     string
-	TokenFile string
-	HTTP      *http.Client
-	Timeout   time.Duration
+	BaseURL        string
+	Token          string
+	TokenFile      string
+	IdentityHeader string
+	WorkerID       string
+	HTTP           *http.Client
+	Timeout        time.Duration
 }
 
 // ReadFactoryState performs a read-only query against factory-state.
@@ -981,7 +992,7 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 func (c *HTTPFactoryStateClient) readFactoryStateMCP(ctx context.Context, client *http.Client, tok string) (FactoryState, error) {
 	state := FactoryState{GeneratedAt: time.Now().UTC()}
 
-	prRaw, err := callJSONRPCMCPTool(ctx, client, c.BaseURL, tok, "list_prs", map[string]any{"state": "open", "limit": 50})
+	prRaw, err := callJSONRPCMCPTool(ctx, client, c.BaseURL, tok, c.IdentityHeader, c.WorkerID, "list_prs", map[string]any{"state": "open", "limit": 50})
 	if err != nil {
 		return FactoryState{}, fmt.Errorf("steward: factory-state mcp list_prs: %w", err)
 	}
@@ -1015,7 +1026,7 @@ func (c *HTTPFactoryStateClient) readFactoryStateMCP(ctx context.Context, client
 		}
 	}
 
-	runsRaw, err := callJSONRPCMCPTool(ctx, client, c.BaseURL, tok, "list_hatchet_runs", map[string]any{"limit": 50})
+	runsRaw, err := callJSONRPCMCPTool(ctx, client, c.BaseURL, tok, c.IdentityHeader, c.WorkerID, "list_hatchet_runs", map[string]any{"limit": 50})
 	if err == nil {
 		var runResp struct {
 			Runs []struct {
@@ -1072,16 +1083,18 @@ type OpenObserveReader interface {
 // or cp-egress's read-only MCP endpoint (/mcp/ro/openobserve-ro). It never
 // performs write or ingest operations.
 type HTTPOpenObserveClient struct {
-	BaseURL   string
-	Org       string // default: "default"
-	Stream    string // default: "default"
-	Token     string
-	TokenFile string
-	Username  string
-	Password  string
-	HTTP      *http.Client
-	Timeout   time.Duration
-	Now       func() time.Time
+	BaseURL        string
+	Org            string // default: "default"
+	Stream         string // default: "default"
+	Token          string
+	TokenFile      string
+	IdentityHeader string
+	WorkerID       string
+	Username       string
+	Password       string
+	HTTP           *http.Client
+	Timeout        time.Duration
+	Now            func() time.Time
 }
 
 // QueryTelemetry issues a read-only query against OpenObserve (either via
@@ -1125,7 +1138,7 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 		return ObservabilitySnapshot{}, fmt.Errorf("steward: read openobserve-ro token_file: %w", err)
 	}
 	if isReadOnlyMCPEndpoint(c.BaseURL) {
-		raw, err := callJSONRPCMCPTool(cctx, client, c.BaseURL, tok, "search_logs", map[string]any{
+		raw, err := callJSONRPCMCPTool(cctx, client, c.BaseURL, tok, c.IdentityHeader, c.WorkerID, "search_logs", map[string]any{
 			"start_time": start.UnixMicro(),
 			"end_time":   end.UnixMicro(),
 			"limit":      200,

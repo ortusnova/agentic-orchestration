@@ -574,13 +574,16 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			Now:         deps.Clock,
 		}
 
+		idHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
 		ooClient := deps.OpsOpenObserve
 		if ooClient == nil && wfCfg.OpenObserve.URL != "" {
 			ep := wfCfg.OpenObserve
 			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.ControlPlane.TokenFile)
 			ooClient = ops.NewOpenObserveMCPClient(&httpMCPCaller{
-				endpoint: ep,
-				http:     httpClient,
+				endpoint:       ep,
+				identityHeader: idHdr,
+				workerID:       wfCfg.WorkerID,
+				http:           httpClient,
 			})
 		}
 		clClient := deps.OpsCluster
@@ -588,8 +591,10 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			ep := wfCfg.ClusterRO
 			ep.TokenFile = firstNonEmptyStr(ep.TokenFile, wfCfg.ControlPlane.TokenFile)
 			clClient = ops.NewClusterROMCPClient(&httpMCPCaller{
-				endpoint: ep,
-				http:     httpClient,
+				endpoint:       ep,
+				identityHeader: idHdr,
+				workerID:       wfCfg.WorkerID,
+				http:           httpClient,
 			})
 		}
 		briefs := deps.OpsBriefs
@@ -677,11 +682,28 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			rsCfg.CanaryAutoPromote.ProtectedPaths = append(slices.Clone(rsCfg.CanaryAutoPromote.ProtectedPaths), protectedPaths...)
 			slices.Sort(rsCfg.CanaryAutoPromote.ProtectedPaths)
 			rsCfg.CanaryAutoPromote.ProtectedPaths = slices.Compact(rsCfg.CanaryAutoPromote.ProtectedPaths)
-			if rsCfg.FactoryState.URL != "" && rsCfg.FactoryState.TokenFile == "" {
-				rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile)
+			rsIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+			if rsCfg.FactoryState.URL != "" {
+				if rsCfg.FactoryState.TokenFile == "" {
+					rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile)
+				}
+				if rsCfg.FactoryState.IdentityHeader == "" {
+					rsCfg.FactoryState.IdentityHeader = rsIdentityHdr
+				}
+				if rsCfg.FactoryState.WorkerID == "" {
+					rsCfg.FactoryState.WorkerID = wfCfg.WorkerID
+				}
 			}
-			if rsCfg.OpenObserve.URL != "" && rsCfg.OpenObserve.TokenFile == "" {
-				rsCfg.OpenObserve.TokenFile = firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.ControlPlane.TokenFile)
+			if rsCfg.OpenObserve.URL != "" {
+				if rsCfg.OpenObserve.TokenFile == "" {
+					rsCfg.OpenObserve.TokenFile = firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.ControlPlane.TokenFile)
+				}
+				if rsCfg.OpenObserve.IdentityHeader == "" {
+					rsCfg.OpenObserve.IdentityHeader = rsIdentityHdr
+				}
+				if rsCfg.OpenObserve.WorkerID == "" {
+					rsCfg.OpenObserve.WorkerID = wfCfg.WorkerID
+				}
 			}
 			cfg.ReleaseSteward = &rsCfg
 
@@ -756,22 +778,27 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			}
 		}
 	}
+	roIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
 	fsReader := deps.FactoryState
 	if (specEnabled || plannerEnabled) && fsReader == nil && wfCfg.FactoryState.URL != "" {
 		fsReader = &HTTPFactoryStateClient{
-			BaseURL:   wfCfg.FactoryState.URL,
-			TokenFile: firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile),
-			HTTP:      httpClient,
-			Timeout:   wfCfg.FactoryState.Timeout,
+			BaseURL:        wfCfg.FactoryState.URL,
+			TokenFile:      firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile),
+			IdentityHeader: roIdentityHdr,
+			WorkerID:       wfCfg.WorkerID,
+			HTTP:           httpClient,
+			Timeout:        wfCfg.FactoryState.Timeout,
 		}
 	}
 	ooReader := deps.OpenObserve
 	if (specEnabled || plannerEnabled) && ooReader == nil && wfCfg.OpenObserve.URL != "" {
 		ooReader = &HTTPOpenObserveClient{
-			BaseURL:   wfCfg.OpenObserve.URL,
-			TokenFile: firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.ControlPlane.TokenFile),
-			HTTP:      httpClient,
-			Timeout:   wfCfg.OpenObserve.Timeout,
+			BaseURL:        wfCfg.OpenObserve.URL,
+			TokenFile:      firstNonEmptyStr(wfCfg.OpenObserve.TokenFile, wfCfg.ControlPlane.TokenFile),
+			IdentityHeader: roIdentityHdr,
+			WorkerID:       wfCfg.WorkerID,
+			HTTP:           httpClient,
+			Timeout:        wfCfg.OpenObserve.Timeout,
 		}
 	}
 
@@ -1334,8 +1361,10 @@ func buildWorkerConfig(wfCfg WorkflowsFileConfig) config.Config {
 }
 
 type httpMCPCaller struct {
-	endpoint EndpointConfig
-	http     *http.Client
+	endpoint       EndpointConfig
+	identityHeader string
+	workerID       string
+	http           *http.Client
 }
 
 func (c *httpMCPCaller) CallTool(ctx context.Context, server, tool string, args any) (json.RawMessage, error) {
@@ -1359,7 +1388,7 @@ func (c *httpMCPCaller) CallTool(ctx context.Context, server, tool string, args 
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}
 	}
-	res, err := callJSONRPCMCPTool(reqCtx, hc, c.endpoint.URL, tok, wireTool, wireArgs)
+	res, err := callJSONRPCMCPTool(reqCtx, hc, c.endpoint.URL, tok, c.identityHeader, c.workerID, wireTool, wireArgs)
 	if err != nil {
 		return nil, fmt.Errorf("steward: mcp %s/%s: %w", server, wireTool, err)
 	}
