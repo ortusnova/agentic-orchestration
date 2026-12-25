@@ -53,11 +53,15 @@ var (
 	// ErrSandboxAlreadyClaimed reports that a single-use sandbox registration
 	// has already been claimed by an active session.
 	ErrSandboxAlreadyClaimed = errors.New("acp-gateway sandbox: registration already claimed")
+	// ErrSandboxTenantMismatch reports that a sandbox registration for the same
+	// (dispatch_id, job_id, attempt) belongs to a different tenant.
+	ErrSandboxTenantMismatch = errors.New("acp-gateway sandbox: registration belongs to a different tenant")
 )
 
 // SandboxKey strictly keys every sandbox registration and session binding by
-// (dispatch_id, job_id, attempt).
+// (tenant_id, dispatch_id, job_id, attempt).
 type SandboxKey struct {
+	TenantID   string
 	DispatchID string
 	JobID      string
 	Attempt    uint64
@@ -65,6 +69,9 @@ type SandboxKey struct {
 
 // Validate checks that all key components are present and well-formed.
 func (k SandboxKey) Validate() error {
+	if t := strings.TrimSpace(k.TenantID); t != "" && !validTenantSegment(t) {
+		return errors.New("invalid tenant_id")
+	}
 	if strings.TrimSpace(k.DispatchID) == "" || strings.ContainsAny(k.DispatchID, " \t\r\n") {
 		return errors.New("dispatch_id is required")
 	}
@@ -75,6 +82,16 @@ func (k SandboxKey) Validate() error {
 		return errors.New("attempt must be > 0")
 	}
 	return nil
+}
+
+func (k SandboxKey) normalized(tenantOverride string) SandboxKey {
+	k.DispatchID = strings.TrimSpace(k.DispatchID)
+	k.JobID = strings.TrimSpace(k.JobID)
+	k.TenantID = strings.TrimSpace(k.TenantID)
+	if t := strings.TrimSpace(tenantOverride); t != "" {
+		k.TenantID = t
+	}
+	return k
 }
 
 // SandboxStats reports non-secret sandbox registry counters for status.
@@ -221,6 +238,7 @@ func (r *SandboxRegistry) ReserveTunnel(key SandboxKey, worker, token string, tt
 
 // ReserveTunnelForTenant atomically reserves key bound to a verified tenantID.
 func (r *SandboxRegistry) ReserveTunnelForTenant(key SandboxKey, worker, token, tenantID string, ttl time.Duration) (*PendingTunnel, error) {
+	key = key.normalized(tenantID)
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
@@ -240,7 +258,7 @@ func (r *SandboxRegistry) ReserveTunnelForTenant(key SandboxKey, worker, token, 
 	}
 	e := &sandboxEntry{
 		key:          key,
-		tenantID:     strings.TrimSpace(tenantID),
+		tenantID:     key.TenantID,
 		mode:         SandboxModeTunnel,
 		worker:       strings.TrimSpace(worker),
 		endpointURL:  "http://sandboxmcp.tunnel/mcp",
@@ -260,6 +278,7 @@ func (r *SandboxRegistry) ReserveTunnelForTenant(key SandboxKey, worker, token, 
 // RegisterTunnel registers an outbound worker reverse tunnel for key with an
 // in-memory single-use sandbox_token.
 func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, mux *TunnelMux, ttl time.Duration) error {
+	key = key.normalized("")
 	if err := key.Validate(); err != nil {
 		return err
 	}
@@ -282,6 +301,7 @@ func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, m
 	}
 	r.entries[key] = &sandboxEntry{
 		key:          key,
+		tenantID:     key.TenantID,
 		mode:         SandboxModeTunnel,
 		worker:       strings.TrimSpace(worker),
 		endpointURL:  "http://sandboxmcp.tunnel/mcp",
@@ -300,12 +320,13 @@ func (r *SandboxRegistry) RegisterTunnel(key SandboxKey, worker, token string, m
 // RegisterHTTP registers a validated cluster-internal gVisor sandboxmcp HTTP
 // endpoint for key with an in-memory single-use sandbox_token.
 func (r *SandboxRegistry) RegisterHTTP(key SandboxKey, rawURL, token string, ttl time.Duration) error {
-	return r.RegisterHTTPForTenant(key, rawURL, token, "", ttl)
+	return r.RegisterHTTPForTenant(key, rawURL, token, key.TenantID, ttl)
 }
 
 // RegisterHTTPForTenant registers a validated cluster-internal gVisor sandboxmcp
 // HTTP endpoint for key bound to a verified tenantID.
 func (r *SandboxRegistry) RegisterHTTPForTenant(key SandboxKey, rawURL, token, tenantID string, ttl time.Duration) error {
+	key = key.normalized(tenantID)
 	if err := key.Validate(); err != nil {
 		return err
 	}
@@ -329,7 +350,7 @@ func (r *SandboxRegistry) RegisterHTTPForTenant(key SandboxKey, rawURL, token, t
 	}
 	r.entries[key] = &sandboxEntry{
 		key:          key,
-		tenantID:     strings.TrimSpace(tenantID),
+		tenantID:     key.TenantID,
 		mode:         SandboxModeHTTP,
 		worker:       "cluster-internal",
 		endpointURL:  cleanURL,
@@ -416,6 +437,7 @@ func (r *SandboxRegistry) ClaimContext(ctx context.Context, key SandboxKey) (*Sa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	key = key.normalized("")
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
@@ -423,14 +445,39 @@ func (r *SandboxRegistry) ClaimContext(ctx context.Context, key SandboxKey) (*Sa
 	for {
 		now := r.now()
 		r.mu.Lock()
-		e, ok := r.entries[key]
+		lookupKey := key
+		e, ok := r.entries[lookupKey]
 		if !ok {
-			r.mu.Unlock()
-			return nil, ErrSandboxNotFound
+			// Check whether another tenant owns (DispatchID, JobID, Attempt).
+			var matched []*sandboxEntry
+			for k, ent := range r.entries {
+				if k.DispatchID == key.DispatchID && k.JobID == key.JobID && k.Attempt == key.Attempt && !ent.closed && now.Before(ent.expiresAt) {
+					matched = append(matched, ent)
+				}
+			}
+			if key.TenantID != "" {
+				if len(matched) > 0 {
+					r.mu.Unlock()
+					return nil, ErrSandboxTenantMismatch
+				}
+				r.mu.Unlock()
+				return nil, ErrSandboxNotFound
+			}
+			switch len(matched) {
+			case 0:
+				r.mu.Unlock()
+				return nil, ErrSandboxNotFound
+			case 1:
+				e = matched[0]
+				lookupKey = e.key
+			default:
+				r.mu.Unlock()
+				return nil, ErrSandboxTenantMismatch
+			}
 		}
 		if !now.Before(e.expiresAt) {
 			mux := e.mux
-			r.purgeLocked(key, e)
+			r.purgeLocked(lookupKey, e)
 			r.mu.Unlock()
 			if mux != nil {
 				_ = mux.Close()
@@ -467,17 +514,27 @@ func (r *SandboxRegistry) ClaimContext(ctx context.Context, key SandboxKey) (*Sa
 
 // HasActive reports whether key currently has an unexpired registration.
 func (r *SandboxRegistry) HasActive(key SandboxKey) bool {
+	key = key.normalized("")
 	now := r.now()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	e, ok := r.entries[key]
-	return ok && !e.closed && now.Before(e.expiresAt)
+	if e, ok := r.entries[key]; ok {
+		return !e.closed && now.Before(e.expiresAt)
+	}
+	if key.TenantID == "" {
+		for k, e := range r.entries {
+			if k.DispatchID == key.DispatchID && k.JobID == key.JobID && k.Attempt == key.Attempt && !e.closed && now.Before(e.expiresAt) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Delete removes key's registration, zeroes its single-use sandbox_token, and
 // closes any associated reverse tunnel.
 func (r *SandboxRegistry) Delete(key SandboxKey) bool {
-	deleted, _ := r.DeleteForTenant(key, "")
+	deleted, _ := r.DeleteForTenant(key, key.TenantID)
 	return deleted
 }
 
@@ -486,20 +543,44 @@ func (r *SandboxRegistry) Delete(key SandboxKey) bool {
 // detected, it returns (false, true) without modifying the entry.
 func (r *SandboxRegistry) DeleteForTenant(key SandboxKey, tenantID string) (deleted bool, forbidden bool) {
 	wantTenant := strings.TrimSpace(tenantID)
+	exactKey := key.normalized(wantTenant)
 	r.mu.Lock()
-	e, ok := r.entries[key]
+	e, ok := r.entries[exactKey]
 	if ok {
 		if wantTenant != "" && e.tenantID != "" && e.tenantID != wantTenant {
 			r.mu.Unlock()
 			return false, true
 		}
-		r.purgeLocked(key, e)
+		r.purgeLocked(exactKey, e)
+		r.mu.Unlock()
+		if e.mux != nil {
+			_ = e.mux.Close()
+		}
+		return true, false
+	}
+	// If exact match was not found, check if another tenant owns the same tuple.
+	var otherMatch *sandboxEntry
+	var otherCount int
+	for k, ent := range r.entries {
+		if k.DispatchID == exactKey.DispatchID && k.JobID == exactKey.JobID && k.Attempt == exactKey.Attempt {
+			otherMatch = ent
+			otherCount++
+		}
+	}
+	if wantTenant != "" && otherCount > 0 {
+		r.mu.Unlock()
+		return false, true
+	}
+	if wantTenant == "" && otherCount == 1 {
+		r.purgeLocked(otherMatch.key, otherMatch)
+		r.mu.Unlock()
+		if otherMatch.mux != nil {
+			_ = otherMatch.mux.Close()
+		}
+		return true, false
 	}
 	r.mu.Unlock()
-	if ok && e.mux != nil {
-		_ = e.mux.Close()
-	}
-	return ok, false
+	return false, false
 }
 
 // DeleteIfMux removes key only if the currently registered entry holds mux

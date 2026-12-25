@@ -66,6 +66,7 @@ type OpenBaoConfig struct {
 	Namespace        string
 	CAFile           string
 	AllowHTTP        bool
+	MultiTenant      bool
 	HydrationBaseDir string
 	HTTPClient       *http.Client
 }
@@ -104,6 +105,7 @@ func (c OpenBaoConfig) Enabled() bool {
 // ProviderCredentialRecord describes a user's personal provider credential
 // submission for per-user custody in OpenBao KV v2.
 type ProviderCredentialRecord struct {
+	TenantID        string
 	UID             string
 	Provider        string
 	Credential      string            // raw API key, OAuth token, or JSON credential blob (never logged or echoed)
@@ -118,6 +120,7 @@ type ProviderCredentialRecord struct {
 // storing a user's provider credential. It never contains credential bytes.
 type ProviderCredentialReceipt struct {
 	Status          string   `json:"status"`
+	TenantID        string   `json:"tenant_id,omitempty"`
 	Principal       string   `json:"principal"`
 	UID             string   `json:"uid"`
 	Provider        string   `json:"provider"`
@@ -134,9 +137,17 @@ type ProviderSecretCustodian interface {
 	RevokeProviderCredential(ctx context.Context, uid, provider string) error
 }
 
+// TenantProviderSecretCustodian extends ProviderSecretCustodian with explicit
+// tenant-scoped revocation so distinct tenants sharing a UID never collide.
+type TenantProviderSecretCustodian interface {
+	ProviderSecretCustodian
+	RevokeProviderCredentialForTenant(ctx context.Context, tenantID, uid, provider string) error
+}
+
 // OpenBaoCredentialMetadata is the non-secret summary returned when checking
 // whether a user has a credential and whether autonomous delegation is opted in.
 type OpenBaoCredentialMetadata struct {
+	TenantID string
 	UID      string
 	Provider string
 	Version  int
@@ -144,8 +155,9 @@ type OpenBaoCredentialMetadata struct {
 }
 
 // HydratedCredential holds the pod-local emptyDir directory and OpenBao KV v2
-// version state for one active (user, provider) acp-sub process.
+// version state for one active (tenant, user, provider) acp-sub process.
 type HydratedCredential struct {
+	TenantID   string
 	UID        string
 	Provider   string
 	Dir        string
@@ -252,31 +264,66 @@ func NewOpenBaoCredentialStore(cfg OpenBaoConfig, log *slog.Logger) (*OpenBaoCre
 	}, nil
 }
 
-func (s *OpenBaoCredentialStore) dataEndpoint(uid, provider string) (string, error) {
+func validTenantSegment(seg string) bool {
+	if seg == "" || strings.Contains(seg, "..") || strings.ContainsAny(seg, `/\`) {
+		return false
+	}
+	return tenantIDRe.MatchString(seg)
+}
+
+func (s *OpenBaoCredentialStore) scopedPath(tenantID, uid, provider string) (string, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		if s.cfg.MultiTenant {
+			return "", ErrMissingTenantID
+		}
+	} else if !validTenantSegment(tenantID) {
+		return "", fmt.Errorf("acp-gateway openbao: invalid tenant_id %q", tenantID)
+	}
 	if !validUserSegment(uid) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
 	}
+	if provider != "" && !validCredentialSegment(provider) {
+		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
+	}
+	prefix := s.cfg.PathPrefix
+	if tenantID != "" {
+		prefix = "tenants/" + tenantID + "/" + s.cfg.PathPrefix
+	}
+	if provider == "" {
+		return prefix + "/" + uid, nil
+	}
+	return prefix + "/" + uid + "/" + provider, nil
+}
+
+func (s *OpenBaoCredentialStore) dataEndpointForTenant(tenantID, uid, provider string) (string, error) {
 	if !validCredentialSegment(provider) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
 	}
-	return fmt.Sprintf("%s/v1/%s/data/%s/%s/%s", s.cfg.Addr, s.cfg.Mount, s.cfg.PathPrefix, uid, provider), nil
+	rel, err := s.scopedPath(tenantID, uid, provider)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/v1/%s/data/%s", s.cfg.Addr, s.cfg.Mount, rel), nil
 }
 
-func (s *OpenBaoCredentialStore) metadataEndpoint(uid, provider string) (string, error) {
-	if !validUserSegment(uid) {
-		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
-	}
+func (s *OpenBaoCredentialStore) metadataEndpointForTenant(tenantID, uid, provider string) (string, error) {
 	if !validCredentialSegment(provider) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
 	}
-	return fmt.Sprintf("%s/v1/%s/metadata/%s/%s/%s", s.cfg.Addr, s.cfg.Mount, s.cfg.PathPrefix, uid, provider), nil
+	rel, err := s.scopedPath(tenantID, uid, provider)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/v1/%s/metadata/%s", s.cfg.Addr, s.cfg.Mount, rel), nil
 }
 
-func (s *OpenBaoCredentialStore) listMetadataEndpoint(uid string) (string, error) {
-	if !validUserSegment(uid) {
-		return "", fmt.Errorf("acp-gateway openbao: invalid uid %q", uid)
+func (s *OpenBaoCredentialStore) listMetadataEndpointForTenant(tenantID, uid string) (string, error) {
+	rel, err := s.scopedPath(tenantID, uid, "")
+	if err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("%s/v1/%s/metadata/%s/%s?list=true", s.cfg.Addr, s.cfg.Mount, s.cfg.PathPrefix, uid), nil
+	return fmt.Sprintf("%s/v1/%s/metadata/%s?list=true", s.cfg.Addr, s.cfg.Mount, rel), nil
 }
 
 func (s *OpenBaoCredentialStore) token() (string, error) {
@@ -294,8 +341,8 @@ type openBaoSecretRecord struct {
 	env     map[string]string
 }
 
-func (s *OpenBaoCredentialStore) readSecret(ctx context.Context, uid, provider string) (*openBaoSecretRecord, error) {
-	endpoint, err := s.dataEndpoint(uid, provider)
+func (s *OpenBaoCredentialStore) readSecret(ctx context.Context, tenantID, uid, provider string) (*openBaoSecretRecord, error) {
+	endpoint, err := s.dataEndpointForTenant(tenantID, uid, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -367,14 +414,23 @@ func (s *OpenBaoCredentialStore) readSecret(ctx context.Context, uid, provider s
 // InspectMetadata reads non-secret metadata (existence, version, delegation
 // opt-in) for users/<uid>/<provider> without materializing secrets to disk.
 func (s *OpenBaoCredentialStore) InspectMetadata(ctx context.Context, uid, provider string) (*OpenBaoCredentialMetadata, error) {
+	return s.InspectMetadataForTenant(ctx, "", uid, provider)
+}
+
+// InspectMetadataForTenant reads non-secret metadata for
+// tenants/<tenant>/users/<uid>/<provider> (or legacy users/<uid>/<provider>
+// when tenantID is empty and MultiTenant is false).
+func (s *OpenBaoCredentialStore) InspectMetadataForTenant(ctx context.Context, tenantID, uid, provider string) (*OpenBaoCredentialMetadata, error) {
 	if s == nil {
 		return nil, ErrOpenBaoNotConfigured
 	}
-	rec, err := s.readSecret(ctx, uid, provider)
+	tenantID = strings.TrimSpace(tenantID)
+	rec, err := s.readSecret(ctx, tenantID, uid, provider)
 	if err != nil {
 		return nil, err
 	}
 	return &OpenBaoCredentialMetadata{
+		TenantID: tenantID,
 		UID:      uid,
 		Provider: provider,
 		Version:  rec.version,
@@ -384,10 +440,16 @@ func (s *OpenBaoCredentialStore) InspectMetadata(ctx context.Context, uid, provi
 
 // ListUserProviders lists provider keys stored under users/<uid>/ in OpenBao.
 func (s *OpenBaoCredentialStore) ListUserProviders(ctx context.Context, uid string) ([]string, error) {
+	return s.ListUserProvidersForTenant(ctx, "", uid)
+}
+
+// ListUserProvidersForTenant lists provider keys stored under
+// tenants/<tenant>/users/<uid>/ in OpenBao.
+func (s *OpenBaoCredentialStore) ListUserProvidersForTenant(ctx context.Context, tenantID, uid string) ([]string, error) {
 	if s == nil {
 		return nil, ErrOpenBaoNotConfigured
 	}
-	endpoint, err := s.listMetadataEndpoint(uid)
+	endpoint, err := s.listMetadataEndpointForTenant(tenantID, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -440,15 +502,27 @@ func (s *OpenBaoCredentialStore) ListUserProviders(ctx context.Context, uid stri
 // Hydrate reads users/<uid>/<provider> from OpenBao KV v2 and materializes it
 // into a fresh 0700 pod-local emptyDir directory with 0600 files.
 func (s *OpenBaoCredentialStore) Hydrate(ctx context.Context, uid, provider string) (*HydratedCredential, error) {
+	return s.HydrateForTenant(ctx, "", uid, provider)
+}
+
+// HydrateForTenant reads tenants/<tenant>/users/<uid>/<provider> (or legacy
+// users/<uid>/<provider> when tenantID is empty in single-tenant mode) from
+// OpenBao KV v2 and materializes it into a tenant-isolated 0700 pod-local
+// emptyDir directory with 0600 files.
+func (s *OpenBaoCredentialStore) HydrateForTenant(ctx context.Context, tenantID, uid, provider string) (*HydratedCredential, error) {
 	if s == nil {
 		return nil, ErrOpenBaoNotConfigured
 	}
-	rec, err := s.readSecret(ctx, uid, provider)
+	tenantID = strings.TrimSpace(tenantID)
+	rec, err := s.readSecret(ctx, tenantID, uid, provider)
 	if err != nil {
 		return nil, err
 	}
 
 	userBase := filepath.Join(s.cfg.HydrationBaseDir, uid)
+	if tenantID != "" {
+		userBase = filepath.Join(s.cfg.HydrationBaseDir, "tenants", tenantID, uid)
+	}
 	if err := os.MkdirAll(userBase, 0o700); err != nil {
 		return nil, fmt.Errorf("acp-gateway openbao: mkdir user cred base: %w", err)
 	}
@@ -480,6 +554,7 @@ func (s *OpenBaoCredentialStore) Hydrate(ctx context.Context, uid, provider stri
 	_ = os.MkdirAll(appDataDir, 0o700)
 
 	return &HydratedCredential{
+		TenantID:   tenantID,
 		UID:        uid,
 		Provider:   provider,
 		Dir:        dir,
@@ -536,7 +611,7 @@ func (s *OpenBaoCredentialStore) SyncWriteBack(ctx context.Context, cred *Hydrat
 	// also mirror refreshed top-level OAuth metadata fields when present.
 	mirrorOAuthFields(updatedFields, currentFiles)
 
-	endpoint, err := s.dataEndpoint(cred.UID, cred.Provider)
+	endpoint, err := s.dataEndpointForTenant(cred.TenantID, cred.UID, cred.Provider)
 	if err != nil {
 		return false, err
 	}
@@ -609,10 +684,14 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 	if s == nil {
 		return ProviderCredentialReceipt{}, ErrOpenBaoNotConfigured
 	}
+	tenantID := strings.TrimSpace(rec.TenantID)
 	uid := strings.TrimSpace(rec.UID)
 	provider := strings.TrimSpace(rec.Provider)
-	endpoint, err := s.dataEndpoint(uid, provider)
+	endpoint, err := s.dataEndpointForTenant(tenantID, uid, provider)
 	if err != nil {
+		if errors.Is(err, ErrMissingTenantID) {
+			return ProviderCredentialReceipt{}, err
+		}
 		return ProviderCredentialReceipt{}, fmt.Errorf("%w: %w", ErrInvalidCredentialInput, err)
 	}
 	cred := strings.TrimSpace(rec.Credential)
@@ -747,6 +826,7 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 	)
 	return ProviderCredentialReceipt{
 		Status:          "connected",
+		TenantID:        tenantID,
 		Principal:       "user:" + uid,
 		UID:             uid,
 		Provider:        provider,
@@ -761,12 +841,20 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 // for users/<uid>/<provider> in OpenBao. A 404 response is treated as already
 // revoked (idempotent).
 func (s *OpenBaoCredentialStore) RevokeProviderCredential(ctx context.Context, uid, provider string) error {
+	return s.RevokeProviderCredentialForTenant(ctx, "", uid, provider)
+}
+
+// RevokeProviderCredentialForTenant permanently deletes all KV v2 versions and
+// metadata for tenants/<tenant>/users/<uid>/<provider> (or legacy path when
+// tenantID is empty in single-tenant mode).
+func (s *OpenBaoCredentialStore) RevokeProviderCredentialForTenant(ctx context.Context, tenantID, uid, provider string) error {
 	if s == nil {
 		return ErrOpenBaoNotConfigured
 	}
+	tenantID = strings.TrimSpace(tenantID)
 	uid = strings.TrimSpace(uid)
 	provider = strings.TrimSpace(provider)
-	endpoint, err := s.metadataEndpoint(uid, provider)
+	endpoint, err := s.metadataEndpointForTenant(tenantID, uid, provider)
 	if err != nil {
 		return err
 	}

@@ -104,7 +104,12 @@ type Config struct {
 	Custodian ProviderSecretCustodian
 	// RequireStatusAuth enforces control bearer authentication on
 	// GET /v1/acp/status (fail-closed 401 when missing or invalid).
+	// GET /v1/acp/status is fail-closed by default; set
+	// AllowUnauthenticatedStatus to opt out explicitly.
 	RequireStatusAuth bool
+	// AllowUnauthenticatedStatus explicitly permits unauthenticated
+	// GET /v1/acp/status calls when RequireStatusAuth is false (dev/test only).
+	AllowUnauthenticatedStatus bool
 	// MultiTenant enables fail-closed tenant enforcement on token introspection
 	// and sandbox/session bindings.
 	MultiTenant bool
@@ -277,6 +282,9 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	if openBaoCfg.HydrationBaseDir == "" && strings.TrimSpace(cfg.CredentialBaseDir) != "" {
 		openBaoCfg.HydrationBaseDir = strings.TrimSpace(cfg.CredentialBaseDir)
 	}
+	if cfg.MultiTenant {
+		openBaoCfg.MultiTenant = true
+	}
 	openBaoStore, err := NewOpenBaoCredentialStore(openBaoCfg, log)
 	if err != nil {
 		baseCancel()
@@ -298,7 +306,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		scopedBreakers:    NewScopedBreakerRegistry(nowFn),
 		openBao:           openBaoStore,
 		custodian:         custodian,
-		requireStatusAuth: cfg.RequireStatusAuth,
+		requireStatusAuth: cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
 		multiTenant:       cfg.MultiTenant,
 		defaultTenantID:   strings.TrimSpace(cfg.DefaultTenantID),
 		egressURL:         strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
@@ -448,8 +456,10 @@ func (g *Gateway) serveHealthz(w http.ResponseWriter, r *http.Request) {
 
 // StatusResponse is the non-secret payload of GET /v1/acp/status.
 type StatusResponse struct {
+	TenantID           string                             `json:"tenant_id,omitempty"`
 	Policy             PolicySummary                      `json:"policy"`
 	Breaker            BreakerStatus                      `json:"breaker"`
+	ScopedBreakers     map[string]BreakerStatus           `json:"scoped_breakers,omitempty"`
 	Sandbox            SandboxStats                       `json:"sandboxes"`
 	Proxy              ConnectProxyStats                  `json:"proxy"`
 	Session            SessionStats                       `json:"sessions"`
@@ -457,6 +467,36 @@ type StatusResponse struct {
 	Usage              UsageSnapshot                      `json:"usage"`
 	BillingModes       map[string]BillingModeUsageSummary `json:"billing_modes"`
 	SubscriptionQuotas []SubscriptionQuotaStatus          `json:"subscription_quotas"`
+}
+
+func tenantUsageKey(tenantID, id string) string {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return id
+	}
+	return t + "\x00" + id
+}
+
+func usageSnapshotKey(tenantFilter string, u *billing.SubjectUsage) string {
+	if strings.TrimSpace(tenantFilter) != "" || strings.TrimSpace(u.TenantID) == "" {
+		return u.ID
+	}
+	return u.TenantID + "/" + u.ID
+}
+
+// openBaoTenant returns the tenant prefix to use for OpenBao KV v2 paths:
+// always non-empty in MultiTenant mode, or the explicit tenant when supplied,
+// preserving legacy users/<uid>/<provider> paths when single-tenant callers
+// omit an explicit tenant.
+func (g *Gateway) openBaoTenant(tenantID string) string {
+	t := strings.TrimSpace(tenantID)
+	if g.multiTenant {
+		return t
+	}
+	if t == effectiveDefaultTenantID(g.defaultTenantID) {
+		return ""
+	}
+	return t
 }
 
 // SessionStats summarizes ACP gateway session counts.
@@ -470,10 +510,23 @@ type SessionStats struct {
 // nullable API USD cost, per-billing_mode summaries, and calibrated
 // per-(provider, account, model) subscription quotas.
 func (g *Gateway) UsageSnapshot() UsageSnapshot {
+	return g.UsageSnapshotForTenant("")
+}
+
+// UsageSnapshotForTenant returns a consistent, race-free copy of cumulative
+// token usage and subscription quotas scoped strictly to tenantID (or all
+// tenants when tenantID is empty).
+func (g *Gateway) UsageSnapshotForTenant(tenantID string) UsageSnapshot {
+	tenantFilter := strings.TrimSpace(tenantID)
 	g.usageMu.Lock()
 	defer g.usageMu.Unlock()
 
-	quotas := g.estimator.Snapshot()
+	var quotas []SubscriptionQuotaStatus
+	if tenantFilter != "" {
+		quotas = g.estimator.SnapshotForTenant(tenantFilter)
+	} else {
+		quotas = g.estimator.Snapshot()
+	}
 	var windows []billing.SubscriptionWindowUsage
 	if len(quotas) > 0 {
 		windows = make([]billing.SubscriptionWindowUsage, 0, len(quotas))
@@ -483,34 +536,68 @@ func (g *Gateway) UsageSnapshot() UsageSnapshot {
 	}
 	out := UsageSnapshot{
 		PricingVersion:      g.pricing.Version,
-		Jobs:                make(map[string]billing.SubjectUsage, len(g.jobUsage)),
-		Workstreams:         make(map[string]billing.SubjectUsage, len(g.wsUsage)),
-		BillingModes:        make(map[string]BillingModeUsageSummary, len(g.billingModes)),
+		Jobs:                make(map[string]billing.SubjectUsage),
+		Workstreams:         make(map[string]billing.SubjectUsage),
+		BillingModes:        make(map[string]BillingModeUsageSummary),
 		SubscriptionWindows: windows,
 		SubscriptionQuotas:  quotas,
 	}
-	for id, u := range g.jobUsage {
+	for _, u := range g.jobUsage {
+		if tenantFilter != "" && u.TenantID != tenantFilter {
+			continue
+		}
 		cp := *u
 		if u.CostUSD != nil {
 			v := *u.CostUSD
 			cp.CostUSD = &v
 		}
-		out.Jobs[id] = cp
+		out.Jobs[usageSnapshotKey(tenantFilter, u)] = cp
 	}
-	for id, u := range g.wsUsage {
+	for _, u := range g.wsUsage {
+		if tenantFilter != "" && u.TenantID != tenantFilter {
+			continue
+		}
 		cp := *u
 		if u.CostUSD != nil {
 			v := *u.CostUSD
 			cp.CostUSD = &v
 		}
-		out.Workstreams[id] = cp
+		out.Workstreams[usageSnapshotKey(tenantFilter, u)] = cp
 	}
-	for mode, bm := range g.billingModes {
-		cp := bm.Clone()
-		if jobs := g.billingModeJobs[mode]; len(jobs) > 0 {
-			cp.JobCount = len(jobs)
+	if tenantFilter == "" {
+		for mode, bm := range g.billingModes {
+			cp := bm.Clone()
+			if jobs := g.billingModeJobs[mode]; len(jobs) > 0 {
+				cp.JobCount = len(jobs)
+			}
+			out.BillingModes[string(mode)] = cp
 		}
-		out.BillingModes[string(mode)] = cp
+	} else {
+		for _, j := range out.Jobs {
+			mode := j.BillingMode.Normalize()
+			if j.BillingMode == "" {
+				mode = BillingModeAPI
+			}
+			key := string(mode)
+			bm := out.BillingModes[key]
+			bm.BillingMode = mode
+			bm.InputTokens += j.InputTokens
+			bm.OutputTokens += j.OutputTokens
+			bm.CacheReadTokens += j.CacheReadTokens
+			bm.CacheWriteTokens += j.CacheWriteTokens
+			bm.TotalTokens += j.TotalTokens
+			bm.Requests += j.Requests
+			bm.JobCount++
+			if mode == BillingModeAPI && j.CostUSD != nil {
+				var cur float64
+				if bm.CostUSD != nil {
+					cur = *bm.CostUSD
+				}
+				next := cur + *j.CostUSD
+				bm.CostUSD = &next
+			}
+			out.BillingModes[key] = bm
+		}
 	}
 	return out
 }
@@ -528,7 +615,12 @@ func resolveEffectiveBilling(resolved ResolvedPolicy) BillingMode {
 }
 
 func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolicy, model string, usage billing.UsageTokens) (*float64, *SubscriptionQuotaStatus) {
+	return g.recordUsageForTenant("", workstreamID, jobID, resolved, model, usage)
+}
+
+func (g *Gateway) recordUsageForTenant(tenantID, workstreamID, jobID string, resolved ResolvedPolicy, model string, usage billing.UsageTokens) (*float64, *SubscriptionQuotaStatus) {
 	now := g.now().UTC()
+	tenantID = strings.TrimSpace(tenantID)
 	ws := strings.TrimSpace(workstreamID)
 	if ws == "" {
 		ws = jobID
@@ -546,10 +638,11 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 		if id == "" {
 			return
 		}
-		u, ok := m[id]
+		key := tenantUsageKey(tenantID, id)
+		u, ok := m[key]
 		if !ok {
-			u = &billing.SubjectUsage{ID: id, Scope: scope, WorkstreamID: ws}
-			m[id] = u
+			u = &billing.SubjectUsage{ID: id, TenantID: tenantID, Scope: scope, WorkstreamID: ws}
+			m[key] = u
 		} else if u.WorkstreamID == "" && ws != "" {
 			u.WorkstreamID = ws
 		}
@@ -592,7 +685,7 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 		if g.billingModeJobs[billingMode] == nil {
 			g.billingModeJobs[billingMode] = map[string]struct{}{}
 		}
-		g.billingModeJobs[billingMode][jobID] = struct{}{}
+		g.billingModeJobs[billingMode][tenantUsageKey(tenantID, jobID)] = struct{}{}
 		bm.JobCount = len(g.billingModeJobs[billingMode])
 	}
 	g.usageMu.Unlock()
@@ -600,13 +693,17 @@ func (g *Gateway) recordUsage(workstreamID, jobID string, resolved ResolvedPolic
 	var quotaSnap *SubscriptionQuotaStatus
 	if billingMode == BillingModeSubscription {
 		provider := cmp.Or(resolved.AgentName, resolved.Agent.Driver, DriverNameAgy)
-		snap := g.estimator.RecordUsage(provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, usage)
+		snap := g.estimator.RecordUsageForTenant(tenantID, provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, usage)
 		quotaSnap = &snap
 	}
 	return costUSD, quotaSnap
 }
 
 func (g *Gateway) recordQuotaTrip(resolved ResolvedPolicy, model string, observedCooldown time.Duration) *SubscriptionQuotaStatus {
+	return g.recordQuotaTripForTenant("", resolved, model, observedCooldown)
+}
+
+func (g *Gateway) recordQuotaTripForTenant(tenantID string, resolved ResolvedPolicy, model string, observedCooldown time.Duration) *SubscriptionQuotaStatus {
 	if resolveEffectiveBilling(resolved) != BillingModeSubscription {
 		return nil
 	}
@@ -614,7 +711,7 @@ func (g *Gateway) recordQuotaTrip(resolved ResolvedPolicy, model string, observe
 		model = resolved.Model
 	}
 	provider := cmp.Or(resolved.AgentName, resolved.Agent.Driver, DriverNameAgy)
-	snap := g.estimator.RecordQuotaTrip(provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, observedCooldown)
+	snap := g.estimator.RecordQuotaTripForTenant(strings.TrimSpace(tenantID), provider, resolved.Account, model, resolved.SubscriptionWindow, resolved.EstimatedWindowTokens, observedCooldown)
 	return &snap
 }
 
@@ -631,13 +728,29 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	tenantID := cmp.Or(
+		TenantIDFromContext(r.Context()),
+		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+		strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
+	)
+	if g.multiTenant && tenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "tenant_id is required for status in multi-tenant mode")
+		return
+	}
 	pol := g.policy.Current()
-	usage := g.UsageSnapshot()
+	usage := g.UsageSnapshotForTenant(tenantID)
+	var scopedBreakers map[string]BreakerStatus
+	if tenantID != "" {
+		scopedBreakers = g.scopedBreakers.StatusForTenant(tenantID)
+	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Policy:  pol.Summary(),
-		Breaker: g.breaker.Status(),
-		Sandbox: g.sandboxes.Stats(),
-		Proxy:   g.proxy.Stats(),
+		TenantID:       tenantID,
+		Policy:         pol.Summary(),
+		Breaker:        g.breaker.Status(),
+		ScopedBreakers: scopedBreakers,
+		Sandbox:        g.sandboxes.Stats(),
+		Proxy:          g.proxy.Stats(),
 		Session: SessionStats{
 			Active:    g.activeSessions.Load(),
 			Total:     g.totalSessions.Load(),
@@ -659,6 +772,25 @@ func (g *Gateway) serveBreakerReset(w http.ResponseWriter, r *http.Request) {
 	if !matchesTokenDigest(r, g.controlDigest) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="acp-gateway"`)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	tenantID := cmp.Or(
+		TenantIDFromContext(r.Context()),
+		strings.TrimSpace(r.Header.Get(HeaderTenantID)),
+		strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
+		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
+	)
+	if g.multiTenant && tenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "tenant_id is required to reset circuit breakers in multi-tenant mode")
+		return
+	}
+	if tenantID != "" {
+		resetCount := g.scopedBreakers.ResetTenant(tenantID)
+		g.log.Info("acp-gateway: tenant circuit breakers reset by operator",
+			slog.String("tenant_id", tenantID),
+			slog.Int("reset_count", resetCount),
+		)
+		writeJSON(w, http.StatusOK, BreakerStatus{TenantID: tenantID, State: BreakerStateClosed})
 		return
 	}
 	snap := g.breaker.Reset()

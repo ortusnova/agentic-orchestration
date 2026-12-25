@@ -25,6 +25,9 @@ type OTLPEvent struct {
 	WorkstreamID          string
 	JobID                 string
 	Attempt               uint64
+	TraceID               string
+	SpanID                string
+	ParentSpanID          string
 	Principal             string
 	DelegatedBy           string
 	SessionMode           string
@@ -238,6 +241,12 @@ func (e *otlpExporter) eventAttrs(ev OTLPEvent) []otlpKV {
 	if ev.Adapter != "" {
 		attrs = append(attrs, kvStr("acp.adapter", ev.Adapter))
 	}
+	if sys := acpGenAISystem(ev); sys != "" {
+		attrs = append(attrs, kvStr("gen_ai.system", sys))
+	}
+	if ev.Model != "" {
+		attrs = append(attrs, kvStr("gen_ai.request.model", ev.Model))
+	}
 	if ev.BillingMode != "" {
 		norm := ev.BillingMode.Normalize()
 		attrs = append(attrs,
@@ -410,15 +419,26 @@ func (e *otlpExporter) buildTracesPayload(ev OTLPEvent) map[string]any {
 			attrs = append(attrs, kvFloat("acp.subscription.estimated_quota_used_pct", *ev.QuotaUsedPct))
 		}
 	}
+	traceID := ev.TraceID
+	if !isValidHexID(traceID, 32) {
+		traceID = randomHex(16)
+	}
+	spanID := ev.SpanID
+	if !isValidHexID(spanID, 16) {
+		spanID = randomHex(8)
+	}
 	span := map[string]any{
-		"traceId":           randomHex(16),
-		"spanId":            randomHex(8),
+		"traceId":           traceID,
+		"spanId":            spanID,
 		"name":              "acp.session",
 		"kind":              2, // SPAN_KIND_SERVER
 		"startTimeUnixNano": strconv.FormatInt(ev.Start.UnixNano(), 10),
 		"endTimeUnixNano":   strconv.FormatInt(ev.End.UnixNano(), 10),
 		"attributes":        attrs,
 		"status":            status,
+	}
+	if isValidHexID(ev.ParentSpanID, 16) {
+		span["parentSpanId"] = ev.ParentSpanID
 	}
 	return map[string]any{
 		"resourceSpans": []map[string]any{{
@@ -429,6 +449,81 @@ func (e *otlpExporter) buildTracesPayload(ev OTLPEvent) map[string]any {
 			}},
 		}},
 	}
+}
+
+func acpGenAISystem(ev OTLPEvent) string {
+	lower := strings.ToLower(strings.TrimSpace(ev.Provider + " " + ev.Agent + " " + ev.Model))
+	switch {
+	case strings.Contains(lower, "anthropic") || strings.Contains(lower, "claude"):
+		return "anthropic"
+	case strings.Contains(lower, "openai") || strings.Contains(lower, "gpt-") || strings.Contains(lower, "codex"):
+		return "openai"
+	case strings.Contains(lower, "google") || strings.Contains(lower, "gemini") || strings.Contains(lower, "agy"):
+		return "google"
+	case strings.Contains(lower, "bedrock"):
+		return "aws.bedrock"
+	case ev.Provider != "":
+		return ev.Provider
+	case ev.Adapter != "":
+		return ev.Adapter
+	default:
+		return "acp"
+	}
+}
+
+// parseTraceParent parses a W3C Trace Context traceparent header
+// ("00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>").
+func parseTraceParent(raw string) (traceID, parentSpanID string, ok bool) {
+	parts := strings.Split(strings.TrimSpace(raw), "-")
+	if len(parts) != 4 {
+		return "", "", false
+	}
+	if len(parts[0]) != 2 || parts[0] == "ff" || !isHexString(parts[0]) {
+		return "", "", false
+	}
+	tid := strings.ToLower(parts[1])
+	pid := strings.ToLower(parts[2])
+	flags := strings.ToLower(parts[3])
+	if !isValidHexID(tid, 32) || !isValidHexID(pid, 16) || len(flags) != 2 || !isHexString(flags) {
+		return "", "", false
+	}
+	return tid, pid, true
+}
+
+func childTraceContext(r *http.Request) (traceID, spanID, parentSpanID, outboundTraceParent string) {
+	if r != nil {
+		if tid, pid, ok := parseTraceParent(r.Header.Get("Traceparent")); ok {
+			traceID = tid
+			parentSpanID = pid
+		}
+	}
+	if traceID == "" {
+		traceID = randomHex(16)
+	}
+	spanID = randomHex(8)
+	return traceID, spanID, parentSpanID, "00-" + traceID + "-" + spanID + "-01"
+}
+
+func isValidHexID(s string, wantLen int) bool {
+	if len(s) != wantLen || !isHexString(s) {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] != '0' {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexString(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func randomHex(n int) string {

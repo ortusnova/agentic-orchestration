@@ -575,6 +575,9 @@ func (s *piHTTPSession) buildEgressRequest(ctx context.Context, path string, bod
 	if mode := s.opts.Principal.EffectiveSessionMode(); mode != "" {
 		req.Header.Set(HeaderSessionMode, mode)
 	}
+	if tp := strings.TrimSpace(s.opts.TraceParent); tp != "" {
+		req.Header.Set("Traceparent", tp)
+	}
 	return req, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,9 +65,10 @@ func (r *MultiPermissionRouter) Evaluate(req acpclient.PermissionRequest) acpcli
 }
 
 // acpSubPoolKey strictly partitions multiplexed acp-sub subprocesses by
-// (credential owner UID, logical provider, agent name). Distinct users NEVER
-// share a pool entry, subprocess, or hydrated emptyDir.
+// (tenant, credential owner UID, logical provider, agent name). Distinct
+// tenants or users NEVER share a pool entry, subprocess, or hydrated emptyDir.
 type acpSubPoolKey struct {
+	TenantID  string
 	UID       string
 	Provider  string
 	AgentName string
@@ -213,10 +215,19 @@ func (p *ACPSubPool) lockForKey(k acpSubPoolKey) *sync.Mutex {
 }
 
 // Acquire returns a lease on the single active multiplexed acp-sub process for
-// (uid, provider), spawning and hydrating from OpenBao if none is active or if
-// the existing process exceeded its bounded uptime/session limits.
+// (uid, provider) in the default/unscoped tenant.
 func (p *ACPSubPool) Acquire(ctx context.Context, uid string, agentCfg AgentConfig, drv ACPAgentDriver, proxyURL string) (*ACPSubLease, error) {
+	return p.AcquireForTenant(ctx, "", uid, agentCfg, drv, proxyURL)
+}
+
+// AcquireForTenant returns a lease on the single active multiplexed acp-sub
+// process for (tenantID, uid, provider), spawning and hydrating from OpenBao
+// if none is active or if the existing process exceeded its bounded
+// uptime/session limits.
+func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string, agentCfg AgentConfig, drv ACPAgentDriver, proxyURL string) (*ACPSubLease, error) {
+	tenantID = strings.TrimSpace(tenantID)
 	key := acpSubPoolKey{
+		TenantID:  tenantID,
 		UID:       uid,
 		Provider:  agentCfg.EffectiveProvider(),
 		AgentName: agentCfg.Name,
@@ -294,7 +305,7 @@ func (p *ACPSubPool) Acquire(ctx context.Context, uid string, agentCfg AgentConf
 		if store == nil {
 			return nil, ErrOpenBaoNotConfigured
 		}
-		cred, err = store.Hydrate(ctx, uid, agentCfg.EffectiveCredentialProvider())
+		cred, err = store.HydrateForTenant(ctx, tenantID, uid, agentCfg.EffectiveCredentialProvider())
 		if err != nil {
 			return nil, err
 		}
@@ -537,20 +548,27 @@ func (p *ACPSubPool) SweepIdle(now time.Time) {
 }
 
 // EvictUserProvider immediately removes and tears down any pooled acp-sub
-// processes for (uid, provider) without writing stale or revoked credentials
-// back to OpenBao. Processes with zero active sessions are retired immediately;
-// processes with in-flight sessions are marked draining so subsequent turns
-// cannot reuse them.
+// processes for (uid, provider) in the default/unscoped tenant.
 func (p *ACPSubPool) EvictUserProvider(uid, provider string) int {
+	return p.EvictUserProviderForTenant("", uid, provider)
+}
+
+// EvictUserProviderForTenant immediately removes and tears down any pooled
+// acp-sub processes for (tenantID, uid, provider) without writing stale or
+// revoked credentials back to OpenBao. Processes with zero active sessions are
+// retired immediately; processes with in-flight sessions are marked draining so
+// subsequent turns cannot reuse them.
+func (p *ACPSubPool) EvictUserProviderForTenant(tenantID, uid, provider string) int {
 	if p == nil || uid == "" || provider == "" {
 		return 0
 	}
+	tenantID = strings.TrimSpace(tenantID)
 	var toRetire []*pooledACPSub
 	evicted := 0
 
 	p.mu.Lock()
 	for key, proc := range p.active {
-		if key.UID != uid || key.Provider != provider {
+		if key.TenantID != tenantID || key.UID != uid || key.Provider != provider {
 			continue
 		}
 		delete(p.active, key)

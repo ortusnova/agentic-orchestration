@@ -3,6 +3,7 @@ package acpgateway
 import (
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +42,7 @@ func ClassifyFallback(err error) (string, bool) {
 // BreakerStatus is the JSON snapshot reported by GET /v1/acp/status and
 // POST /v1/acp/breaker/reset.
 type BreakerStatus struct {
+	TenantID          string     `json:"tenant_id,omitempty"`
 	State             string     `json:"state"`
 	StopCause         string     `json:"stop_cause,omitempty"`
 	TrippedAt         *time.Time `json:"tripped_at,omitempty"`
@@ -170,14 +172,18 @@ func (b *CircuitBreaker) snapshotLocked(now time.Time) BreakerStatus {
 	return st
 }
 
-// ScopedBreakerRegistry isolates circuit breakers by (provider, owner) so one
-// user's personal subscription quota exhaustion does not block other users or
-// fallback adapters (such as pi-http), while org-scoped trips still update the
-// central fallback breaker view.
+// ScopedBreakerRegistry isolates circuit breakers by (tenant, provider, owner)
+// so one tenant's or user's subscription quota exhaustion never blocks other
+// tenants, other users, or fallback adapters (such as pi-http).
 type ScopedBreakerRegistry struct {
 	mu       sync.Mutex
 	now      func() time.Time
-	breakers map[string]*CircuitBreaker
+	breakers map[string]*scopedBreakerEntry
+}
+
+type scopedBreakerEntry struct {
+	tenantID string
+	breaker  *CircuitBreaker
 }
 
 // NewScopedBreakerRegistry creates an empty scoped circuit-breaker registry.
@@ -187,46 +193,115 @@ func NewScopedBreakerRegistry(now func() time.Time) *ScopedBreakerRegistry {
 	}
 	return &ScopedBreakerRegistry{
 		now:      now,
-		breakers: make(map[string]*CircuitBreaker),
+		breakers: make(map[string]*scopedBreakerEntry),
 	}
 }
 
-func breakerScopeKey(provider, ownerUID string) string {
+func breakerScopeKey(tenantID, provider, ownerUID string) string {
+	t := strings.TrimSpace(tenantID)
+	suffix := provider + "|org"
 	if ownerUID != "" {
-		return provider + "|user:" + ownerUID
+		suffix = provider + "|user:" + ownerUID
 	}
-	return provider + "|org"
+	if t != "" {
+		return "tenant:" + t + "|" + suffix
+	}
+	return suffix
 }
 
-func (r *ScopedBreakerRegistry) getOrCreate(key string) *CircuitBreaker {
+func (r *ScopedBreakerRegistry) getOrCreate(tenantID, key string) *CircuitBreaker {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	b, ok := r.breakers[key]
+	ent, ok := r.breakers[key]
 	if !ok {
-		b = NewCircuitBreaker(r.now)
-		r.breakers[key] = b
+		ent = &scopedBreakerEntry{
+			tenantID: strings.TrimSpace(tenantID),
+			breaker:  NewCircuitBreaker(r.now),
+		}
+		r.breakers[key] = ent
 	}
-	return b
+	return ent.breaker
 }
 
-// Check returns whether the breaker for (provider, ownerUID) is currently open.
+// Check returns whether the breaker for (provider, ownerUID) in the
+// default/unscoped tenant is currently open.
 func (r *ScopedBreakerRegistry) Check(provider, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
+	return r.CheckForTenant("", provider, ownerUID, countBlocked)
+}
+
+// CheckForTenant returns whether the breaker for (tenantID, provider, ownerUID)
+// is currently open.
+func (r *ScopedBreakerRegistry) CheckForTenant(tenantID, provider, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
 	if r == nil {
 		return false, BreakerStatus{State: BreakerStateClosed}
 	}
-	key := breakerScopeKey(provider, ownerUID)
+	tenantID = strings.TrimSpace(tenantID)
+	key := breakerScopeKey(tenantID, provider, ownerUID)
 	r.mu.Lock()
-	b, ok := r.breakers[key]
+	ent, ok := r.breakers[key]
 	r.mu.Unlock()
 	if !ok {
-		return false, BreakerStatus{State: BreakerStateClosed}
+		return false, BreakerStatus{TenantID: tenantID, State: BreakerStateClosed}
 	}
-	return b.Check(countBlocked)
+	open, st := ent.breaker.Check(countBlocked)
+	st.TenantID = ent.tenantID
+	return open, st
 }
 
-// Trip opens the breaker for (provider, ownerUID).
+// Trip opens the breaker for (provider, ownerUID) in the default/unscoped tenant.
 func (r *ScopedBreakerRegistry) Trip(provider, ownerUID, cause, detail string, cooldown time.Duration) (bool, BreakerStatus) {
-	return r.getOrCreate(breakerScopeKey(provider, ownerUID)).Trip(cause, detail, cooldown)
+	return r.TripForTenant("", provider, ownerUID, cause, detail, cooldown)
+}
+
+// TripForTenant opens the breaker for (tenantID, provider, ownerUID).
+func (r *ScopedBreakerRegistry) TripForTenant(tenantID, provider, ownerUID, cause, detail string, cooldown time.Duration) (bool, BreakerStatus) {
+	tenantID = strings.TrimSpace(tenantID)
+	tripped, st := r.getOrCreate(tenantID, breakerScopeKey(tenantID, provider, ownerUID)).Trip(cause, detail, cooldown)
+	st.TenantID = tenantID
+	return tripped, st
+}
+
+// ResetTenant closes every scoped breaker belonging strictly to tenantID and
+// returns how many breakers were reset.
+func (r *ScopedBreakerRegistry) ResetTenant(tenantID string) int {
+	if r == nil {
+		return 0
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, ent := range r.breakers {
+		if ent.tenantID == tenantID {
+			ent.breaker.Reset()
+			count++
+		}
+	}
+	return count
+}
+
+// StatusForTenant returns non-mutating status snapshots for all scoped
+// breakers belonging to tenantID.
+func (r *ScopedBreakerRegistry) StatusForTenant(tenantID string) map[string]BreakerStatus {
+	if r == nil {
+		return nil
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]BreakerStatus)
+	for key, ent := range r.breakers {
+		if ent.tenantID != tenantID {
+			continue
+		}
+		st := ent.breaker.Status()
+		st.TenantID = ent.tenantID
+		out[key] = st
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ResetAll closes every scoped breaker.
@@ -236,7 +311,7 @@ func (r *ScopedBreakerRegistry) ResetAll() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, b := range r.breakers {
-		b.Reset()
+	for _, ent := range r.breakers {
+		ent.breaker.Reset()
 	}
 }

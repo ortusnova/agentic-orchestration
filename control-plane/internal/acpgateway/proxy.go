@@ -159,7 +159,7 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.log.Warn("acp-gateway proxy: blocked disallowed egress host",
 			slog.String("host", host),
 		)
-		http.Error(w, "egress host is not in the Antigravity/Google OAuth allowlist", http.StatusForbidden)
+		http.Error(w, "egress host is not in the configured provider allowlist", http.StatusForbidden)
 		return
 	}
 

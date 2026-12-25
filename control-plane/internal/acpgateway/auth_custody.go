@@ -17,6 +17,7 @@ const (
 )
 
 type connectProviderRequest struct {
+	TenantID        string            `json:"tenant_id,omitempty"`
 	Principal       string            `json:"principal"`
 	UserID          string            `json:"user_id"`
 	Provider        string            `json:"provider"`
@@ -29,6 +30,7 @@ type connectProviderRequest struct {
 }
 
 type revokeProviderRequest struct {
+	TenantID  string `json:"tenant_id,omitempty"`
 	Principal string `json:"principal"`
 	UserID    string `json:"user_id"`
 	Provider  string `json:"provider"`
@@ -191,6 +193,34 @@ func hasControlChars(s string) bool {
 	return false
 }
 
+func (g *Gateway) resolveCustodyTenant(r *http.Request, bodyTenant string) (string, int, string) {
+	ctxTenant := TenantIDFromContext(r.Context())
+	hdrTenant := strings.TrimSpace(r.Header.Get(HeaderTenantID))
+	if hdrTenant == "" {
+		hdrTenant = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	}
+	bodyTenant = strings.TrimSpace(bodyTenant)
+
+	trusted := ctxTenant
+	if trusted == "" {
+		trusted = hdrTenant
+	}
+	if trusted != "" && bodyTenant != "" && trusted != bodyTenant {
+		return "", http.StatusForbidden, "cross-tenant credential custody denied"
+	}
+	tenantID := trusted
+	if tenantID == "" {
+		tenantID = bodyTenant
+	}
+	if tenantID != "" && !validTenantSegment(tenantID) {
+		return "", http.StatusBadRequest, "invalid tenant_id"
+	}
+	if g.multiTenant && tenantID == "" {
+		return "", http.StatusForbidden, "tenant_id is required for credential custody in multi-tenant mode"
+	}
+	return tenantID, 0, ""
+}
+
 func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Request, provider string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthCustodyBodyBytes)
 	dec := json.NewDecoder(r.Body)
@@ -213,6 +243,11 @@ func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Reques
 	uid, errStatus, errMsg := resolveCustodyUserUID(r, req.Principal, req.UserID)
 	if errStatus != 0 {
 		writeJSONError(w, errStatus, errMsg)
+		return
+	}
+	tenantID, tStatus, tMsg := g.resolveCustodyTenant(r, req.TenantID)
+	if tStatus != 0 {
+		writeJSONError(w, tStatus, tMsg)
 		return
 	}
 
@@ -243,6 +278,7 @@ func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Reques
 
 	credProvider := g.resolveCredentialProvider(provider)
 	receipt, err := custodian.StoreProviderCredential(r.Context(), ProviderCredentialRecord{
+		TenantID:        tenantID,
 		UID:             uid,
 		Provider:        credProvider,
 		Credential:      req.Credential,
@@ -257,11 +293,16 @@ func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Reques
 			writeJSONError(w, http.StatusServiceUnavailable, "openbao credential custody is not configured")
 			return
 		}
+		if errors.Is(err, ErrMissingTenantID) {
+			writeJSONError(w, http.StatusForbidden, "tenant_id is required for credential custody")
+			return
+		}
 		if errors.Is(err, ErrInvalidCredentialInput) {
 			writeJSONError(w, http.StatusBadRequest, "invalid credential payload")
 			return
 		}
 		g.log.Warn("acp-gateway auth custody: failed to store provider credential",
+			slog.String("tenant_id", tenantID),
 			slog.String("uid", uid),
 			slog.String("provider", provider),
 		)
@@ -270,13 +311,14 @@ func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Reques
 	}
 
 	if g.acpSubPool != nil {
-		g.acpSubPool.EvictUserProvider(uid, provider)
+		g.acpSubPool.EvictUserProviderForTenant(tenantID, uid, provider)
 		if credProvider != provider {
-			g.acpSubPool.EvictUserProvider(uid, credProvider)
+			g.acpSubPool.EvictUserProviderForTenant(tenantID, uid, credProvider)
 		}
 	}
 
 	receipt.Status = "connected"
+	receipt.TenantID = tenantID
 	receipt.UID = uid
 	receipt.Principal = "user:" + uid
 	receipt.Provider = provider
@@ -312,6 +354,11 @@ func (g *Gateway) serveAuthProviderRevoke(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, errStatus, errMsg)
 		return
 	}
+	tenantID, tStatus, tMsg := g.resolveCustodyTenant(r, req.TenantID)
+	if tStatus != 0 {
+		writeJSONError(w, tStatus, tMsg)
+		return
+	}
 
 	custodian := g.providerCustodian()
 	if custodian == nil {
@@ -320,12 +367,23 @@ func (g *Gateway) serveAuthProviderRevoke(w http.ResponseWriter, r *http.Request
 	}
 
 	credProvider := g.resolveCredentialProvider(provider)
-	if err := custodian.RevokeProviderCredential(r.Context(), uid, credProvider); err != nil {
-		if errors.Is(err, ErrOpenBaoNotConfigured) {
+	var revokeErr error
+	if tc, ok := custodian.(TenantProviderSecretCustodian); ok {
+		revokeErr = tc.RevokeProviderCredentialForTenant(r.Context(), tenantID, uid, credProvider)
+	} else {
+		revokeErr = custodian.RevokeProviderCredential(r.Context(), uid, credProvider)
+	}
+	if revokeErr != nil {
+		if errors.Is(revokeErr, ErrOpenBaoNotConfigured) {
 			writeJSONError(w, http.StatusServiceUnavailable, "openbao credential custody is not configured")
 			return
 		}
+		if errors.Is(revokeErr, ErrMissingTenantID) {
+			writeJSONError(w, http.StatusForbidden, "tenant_id is required for credential custody")
+			return
+		}
 		g.log.Warn("acp-gateway auth custody: failed to revoke provider credential",
+			slog.String("tenant_id", tenantID),
 			slog.String("uid", uid),
 			slog.String("provider", provider),
 		)
@@ -334,17 +392,21 @@ func (g *Gateway) serveAuthProviderRevoke(w http.ResponseWriter, r *http.Request
 	}
 
 	if g.acpSubPool != nil {
-		g.acpSubPool.EvictUserProvider(uid, provider)
+		g.acpSubPool.EvictUserProviderForTenant(tenantID, uid, provider)
 		if credProvider != provider {
-			g.acpSubPool.EvictUserProvider(uid, credProvider)
+			g.acpSubPool.EvictUserProviderForTenant(tenantID, uid, credProvider)
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"status":    "revoked",
 		"revoked":   true,
 		"principal": "user:" + uid,
 		"uid":       uid,
 		"provider":  provider,
-	})
+	}
+	if tenantID != "" {
+		resp["tenant_id"] = tenantID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
