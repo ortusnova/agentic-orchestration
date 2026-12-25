@@ -90,11 +90,13 @@ func NewSecretRedactorFromEnv(env map[string]string, extra ...string) *SecretRed
 	directKeys := []string{
 		"ORG_CONTEXT_FORGEJO_TOKEN",
 		"ORG_CONTEXT_GIT_TOKEN",
+		"ORG_CONTEXT_CONTROL_PLANE_TOKEN",
 		"ORG_CONTEXT_SORTIE_CONTROL_TOKEN",
 		"ORG_CONTEXT_OPERATOR_TOKEN",
 		"ORG_CONTEXT_EGRESS_TOKEN",
 		"ORG_CONTEXT_OPERATOR_PROXY_SECRET",
 		"ORG_CONTEXT_WEBDAV_TOKEN",
+		"ORG_CONTEXT_OTLP_TOKEN",
 	}
 	for _, k := range directKeys {
 		if v := strings.TrimSpace(env[k]); v != "" {

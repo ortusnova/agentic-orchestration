@@ -82,6 +82,7 @@ type PathACLRule struct {
 
 // GitSourceConfig declares one Git repository source for indexing.
 type GitSourceConfig struct {
+	TenantID          string        `json:"tenant_id,omitempty"`
 	ID                string        `json:"id"`
 	RepoURL           string        `json:"repo_url"`
 	Name              string        `json:"name,omitempty"`
@@ -154,6 +155,11 @@ func NormalizeGitSource(src *GitSourceConfig) error {
 }
 
 func normalizeGitSource(src *GitSourceConfig) error {
+	tid, err := ValidateTenantID(defaultStr(src.TenantID, DefaultTenantID))
+	if err != nil {
+		return &IndexerConfigError{Message: fmt.Sprintf("source %q: %v", src.ID, err)}
+	}
+	src.TenantID = tid
 	src.ID = strings.TrimSpace(src.ID)
 	if src.ID == "" || strings.Contains(src.ID, "..") || strings.ContainsAny(src.ID, "/\\") {
 		return &IndexerConfigError{Message: fmt.Sprintf("invalid source id %q", src.ID)}
@@ -271,10 +277,10 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	}
 	rep := IndexReport{SourceID: src.ID}
 
-	if err := os.MkdirAll(idx.workdir, 0o700); err != nil {
-		return rep, &IndexerError{Message: "create workdir", Err: err}
+	repoDir := filepath.Join(idx.workdir, src.TenantID, src.ID)
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o700); err != nil {
+		return rep, &IndexerError{Message: "create tenant workdir", Err: err}
 	}
-	repoDir := filepath.Join(idx.workdir, src.ID)
 	token := idx.resolveGitToken(src)
 	if token != "" {
 		idx.redactor.AddSecrets(token)
@@ -286,6 +292,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	}
 
 	if err := idx.store.UpsertSource(ctx, ContextSource{
+		TenantID:   src.TenantID,
 		ID:         src.ID,
 		Name:       src.Name,
 		SourceType: src.SourceType,
@@ -300,7 +307,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 		return rep, err
 	}
 
-	existingDocs, err := idx.store.ListDocumentsForSource(ctx, src.ID)
+	existingDocs, err := idx.store.ListDocumentsForSource(ctx, src.TenantID, src.ID)
 	if err != nil {
 		return rep, err
 	}
@@ -335,7 +342,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	}
 	for docID := range existingByID {
 		if _, kept := trackedSet[docID]; !kept {
-			idx.collectReusableEmbeddings(ctx, docID, embedKey, expectedDim, reusableVecs)
+			idx.collectReusableEmbeddings(ctx, src.TenantID, docID, embedKey, expectedDim, reusableVecs)
 		}
 	}
 
@@ -371,7 +378,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 				rep.DocsSkipped++
 				continue
 			}
-			idx.collectReusableEmbeddings(ctx, docID, embedKey, expectedDim, reusableVecs)
+			idx.collectReusableEmbeddings(ctx, src.TenantID, docID, embedKey, expectedDim, reusableVecs)
 		}
 
 		chunks := ChunkText(relPath, text, src.MaxChunkChars, src.ChunkOverlapChars, src.MaxChunkLines, src.ChunkOverlapLines)
@@ -412,6 +419,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 				}
 			}
 			docChunks[i] = ContextChunk{
+				TenantID:   src.TenantID,
 				ID:         fmt.Sprintf("%s::chunk-%d", docID, i),
 				DocumentID: docID,
 				SourceID:   src.ID,
@@ -427,7 +435,8 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 
 		effectiveEmbedKey := embedKey
 		if embedAvailable && len(needTexts) > 0 {
-			vecs, eerr := idx.embedder.Embed(ctx, needTexts)
+			embedCtx := WithCorrelation(ctx, CorrelationAttrs{TenantID: src.TenantID})
+			vecs, eerr := idx.embedder.Embed(embedCtx, needTexts)
 			if eerr != nil {
 				embedAvailable = false
 				effectiveEmbedKey = "none"
@@ -451,6 +460,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 		effCfgHash := computeChunkConfigHash(src.MaxChunkChars, src.ChunkOverlapChars, src.MaxChunkLines, src.ChunkOverlapLines, effectiveEmbedKey)
 
 		doc := ContextDocument{
+			TenantID:    src.TenantID,
 			ID:          docID,
 			SourceID:    src.ID,
 			ExternalID:  relPath,
@@ -476,7 +486,7 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 
 	for docID := range existingByID {
 		if _, ok := seenDocIDs[docID]; !ok {
-			if err := idx.store.DeleteDocument(ctx, docID); err != nil {
+			if err := idx.store.DeleteDocument(ctx, src.TenantID, docID); err != nil {
 				return rep, err
 			}
 			rep.DocsDeleted++
@@ -486,11 +496,11 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 	return rep, nil
 }
 
-func (idx *GitContextIndexer) collectReusableEmbeddings(ctx context.Context, docID, embedKey string, expectedDim int, cache map[string][]float64) {
+func (idx *GitContextIndexer) collectReusableEmbeddings(ctx context.Context, tenantID, docID, embedKey string, expectedDim int, cache map[string][]float64) {
 	if embedKey == "none" {
 		return
 	}
-	chunks, err := idx.store.GetChunksForDocumentUnscoped(ctx, docID)
+	chunks, err := idx.store.GetChunksForDocumentUnscoped(ctx, tenantID, docID)
 	if err != nil {
 		return
 	}
@@ -889,45 +899,47 @@ func ShouldIncludePath(relPath string, includeGlobs, excludeGlobs []string) bool
 	return false
 }
 
-// MatchGlob matches POSIX-style globs including `**` directory wildcards and
-// basename matching when pat contains no `/`.
+// MatchGlob matches POSIX-style globs case-insensitively including `**`
+// directory wildcards and basename matching when pat contains no `/`.
+// Segment matching uses O(P*N) dynamic programming to prevent exponential
+// backtracking on patterns containing multiple `**` wildcards.
 func MatchGlob(pattern, relPath string) bool {
-	pat := strings.TrimSpace(pattern)
+	pat := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/"))
 	if pat == "" {
 		return false
 	}
+	normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
 	if !strings.Contains(pat, "/") {
-		ok, _ := path.Match(pat, path.Base(relPath))
+		ok, _ := path.Match(pat, path.Base(normPath))
 		return ok
 	}
-	return matchSegments(strings.Split(pat, "/"), strings.Split(relPath, "/"))
+	return matchSegmentsDP(strings.Split(pat, "/"), strings.Split(normPath, "/"))
 }
 
-func matchSegments(patSegs, pathSegs []string) bool {
-	for len(patSegs) > 0 {
-		if patSegs[0] == "**" {
-			patSegs = patSegs[1:]
-			if len(patSegs) == 0 {
-				return true
+func matchSegmentsDP(patSegs, pathSegs []string) bool {
+	n := len(pathSegs)
+	prev := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	prev[0] = true
+
+	for _, ps := range patSegs {
+		clear(curr)
+		if ps == "**" {
+			curr[0] = prev[0]
+			for j := 1; j <= n; j++ {
+				curr[j] = prev[j] || curr[j-1]
 			}
-			for i := 0; i <= len(pathSegs); i++ {
-				if matchSegments(patSegs, pathSegs[i:]) {
-					return true
+		} else {
+			for j := 1; j <= n; j++ {
+				if prev[j-1] {
+					ok, _ := path.Match(ps, pathSegs[j-1])
+					curr[j] = ok
 				}
 			}
-			return false
 		}
-		if len(pathSegs) == 0 {
-			return false
-		}
-		ok, _ := path.Match(patSegs[0], pathSegs[0])
-		if !ok {
-			return false
-		}
-		patSegs = patSegs[1:]
-		pathSegs = pathSegs[1:]
+		prev, curr = curr, prev
 	}
-	return len(pathSegs) == 0
+	return prev[n]
 }
 
 func resolvePathACL(relPath, defaultScope, defaultNS string, rules []PathACLRule) (string, string) {

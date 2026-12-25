@@ -23,7 +23,7 @@ const (
 	DefaultMaxRespBytes    = 65536
 )
 
-var spoofingArgKeys = []string{"principal", "owner_principal", "groups", "allowed_groups"}
+var spoofingArgKeys = []string{"tenant_id", "principal", "owner_principal", "groups", "allowed_groups"}
 
 type badArgsError struct{ msg string }
 
@@ -43,6 +43,7 @@ type ServerConfig struct {
 	Embedder         Embedder
 	Authenticator    *Authenticator
 	Redactor         *SecretRedactor
+	Tracer           *Tracer
 	RoutePath        string
 	MaxRequestBytes  int
 	MaxResponseBytes int
@@ -55,6 +56,7 @@ type MCPServer struct {
 	embedder         Embedder
 	auth             *Authenticator
 	redactor         *SecretRedactor
+	tracer           *Tracer
 	routePath        string
 	maxRequestBytes  int
 	maxResponseBytes int
@@ -82,11 +84,15 @@ func NewMCPServer(cfg ServerConfig) *MCPServer {
 	if cfg.Authenticator != nil {
 		red.AddSecrets(cfg.Authenticator.Secrets()...)
 	}
+	if cfg.Tracer != nil {
+		red.AddSecrets(cfg.Tracer.Secrets()...)
+	}
 	return &MCPServer{
 		store:            cfg.Store,
 		embedder:         cfg.Embedder,
 		auth:             cfg.Authenticator,
 		redactor:         red,
+		tracer:           cfg.Tracer,
 		routePath:        routePath,
 		maxRequestBytes:  maxReq,
 		maxResponseBytes: maxResp,
@@ -118,8 +124,13 @@ func (s *MCPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqCtx := r.Context()
+	if tc, ok := ExtractTraceContext(r.Header); ok {
+		reqCtx = WithTraceContext(reqCtx, tc)
+	}
+
 	// Fail-closed auth runs BEFORE HTTP verb checks.
-	caller, err := s.auth.Authenticate(r.Context(), r)
+	caller, err := s.auth.Authenticate(reqCtx, r)
 	if err != nil {
 		if ae, ok := errors.AsType[*AuthError](err); ok {
 			if ae.HTTPStatus == http.StatusUnauthorized {
@@ -228,7 +239,7 @@ func (s *MCPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeRPCResult(w, rawID, map[string]any{"tools": toolDefinitions()})
 	case "tools/call":
-		s.handleToolsCall(w, r.Context(), rawID, isNotification, envelope["params"], caller)
+		s.handleToolsCall(w, reqCtx, rawID, isNotification, envelope["params"], caller)
 	default:
 		if isNotification {
 			w.WriteHeader(http.StatusAccepted)
@@ -346,22 +357,55 @@ func (s *MCPServer) handleToolsCall(w http.ResponseWriter, ctx context.Context, 
 	})
 }
 
+func spanNameForTool(toolName string) string {
+	switch toolName {
+	case "search_org_context":
+		return "search_context"
+	default:
+		return toolName
+	}
+}
+
 func (s *MCPServer) dispatchTool(ctx context.Context, name string, args map[string]any, caller AuthenticatedCaller) (any, error) {
+	corr := CorrelationAttrs{
+		TenantID:     caller.TenantID,
+		WorkstreamID: caller.WorkstreamID,
+		JobID:        caller.JobID,
+	}
+	ctx = WithCorrelation(ctx, corr)
+	spanAttrs := map[string]string{
+		"mcp.tool":  name,
+		"auth.kind": caller.AuthKind,
+	}
+	spanCtx, span := s.tracer.StartSpan(ctx, spanNameForTool(name), SpanKindServer, spanAttrs)
+	defer span.End()
+
 	for _, k := range spoofingArgKeys {
 		if _, exists := args[k]; exists {
-			return nil, forbiddenToolError{msg: fmt.Sprintf("caller-supplied %q argument is forbidden", k)}
+			err := forbiddenToolError{msg: fmt.Sprintf("caller-supplied %q argument is forbidden", k)}
+			span.SetError(errors.New(s.redactor.ScrubText(err.Error())))
+			return nil, err
 		}
 	}
+	var (
+		res any
+		err error
+	)
 	switch name {
 	case "search_org_context":
-		return s.toolSearch(ctx, args, caller)
+		res, err = s.toolSearch(spanCtx, args, caller)
 	case "get_context_doc":
-		return s.toolGetDoc(ctx, args, caller)
+		res, err = s.toolGetDoc(spanCtx, args, caller)
 	case "list_context_sources":
-		return s.toolListSources(ctx, args, caller)
+		res, err = s.toolListSources(spanCtx, args, caller)
 	default:
-		return nil, badArgsError{msg: fmt.Sprintf("unknown tool %q", name)}
+		err = badArgsError{msg: fmt.Sprintf("unknown tool %q", name)}
 	}
+	if err != nil {
+		span.SetError(errors.New(s.redactor.ScrubText(err.Error())))
+		return nil, err
+	}
+	return res, nil
 }
 
 func effectiveACL(caller AuthenticatedCaller, args map[string]any) (CallerACL, error) {
@@ -471,6 +515,7 @@ func (s *MCPServer) toolSearch(ctx context.Context, args map[string]any, caller 
 		heading, _ := h.Chunk.Metadata["heading"].(string)
 		docType, _ := h.Chunk.Metadata["doc_type"].(string)
 		outHits = append(outHits, map[string]any{
+			"tenant_id":       h.Chunk.TenantID,
 			"doc_id":          h.Chunk.DocumentID,
 			"chunk_id":        h.Chunk.ID,
 			"source_id":       h.Chunk.SourceID,
@@ -549,16 +594,12 @@ func (s *MCPServer) toolGetDoc(ctx context.Context, args map[string]any, caller 
 		})
 	}
 	sourceName := doc.SourceID
-	if sources, _, serr := s.store.ListSources(ctx, acl, "", 200); serr == nil {
-		for _, src := range sources {
-			if src.ID == doc.SourceID {
-				sourceName = src.Name
-				break
-			}
-		}
+	if src, serr := s.store.GetSource(ctx, doc.SourceID, acl); serr == nil && src != nil && src.Name != "" {
+		sourceName = src.Name
 	}
 
 	return map[string]any{
+		"tenant_id":       doc.TenantID,
 		"doc_id":          doc.ID,
 		"source_id":       doc.SourceID,
 		"source_name":     sourceName,
@@ -593,6 +634,7 @@ func (s *MCPServer) toolListSources(ctx context.Context, args map[string]any, ca
 	out := make([]map[string]any, 0, len(sources))
 	for _, src := range sources {
 		out = append(out, map[string]any{
+			"tenant_id":       src.TenantID,
 			"id":              src.ID,
 			"name":            src.Name,
 			"source_type":     src.SourceType,
@@ -611,6 +653,7 @@ func (s *MCPServer) toolListSources(ctx context.Context, args map[string]any, ca
 		"returned": len(out),
 		"total":    total,
 		"caller": map[string]any{
+			"tenant_id": acl.TenantID,
 			"subject":   caller.Subject,
 			"auth_kind": caller.AuthKind,
 			"scopes":    NonNilStrings(acl.Scopes),

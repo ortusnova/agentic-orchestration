@@ -19,6 +19,7 @@ import (
 
 // WebDAVSpaceConfig configures one OpenCloud/WebDAV space for ACL-filtered indexing.
 type WebDAVSpaceConfig struct {
+	TenantID          string   `json:"tenant_id,omitempty"`
 	SpaceID           string   `json:"space_id"`
 	WebDAVURL         string   `json:"webdav_url"`
 	OwnerPrincipal    string   `json:"owner_principal,omitempty"`
@@ -72,6 +73,11 @@ func LoadWebDAVSpacesConfig(cfgPath string) ([]WebDAVSpaceConfig, error) {
 }
 
 func normalizeWebDAVSpace(sp *WebDAVSpaceConfig) error {
+	tid, err := ValidateTenantID(defaultStr(sp.TenantID, DefaultTenantID))
+	if err != nil {
+		return &IndexerConfigError{Message: fmt.Sprintf("space %q: %v", sp.SpaceID, err)}
+	}
+	sp.TenantID = tid
 	id, err := ValidateSpaceID(sp.SpaceID)
 	if err != nil {
 		return &IndexerConfigError{Message: err.Error()}
@@ -207,10 +213,11 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 	rep := IndexReport{SourceID: sourceID}
 
 	// Atomically sync existing ACLs up front so revoked principals/groups immediately lose access.
-	if err := w.store.SyncSpaceACL(ctx, sp.SpaceID, sp.OwnerPrincipal, sp.AllowedGroups); err != nil {
+	if err := w.store.SyncSpaceACL(ctx, sp.TenantID, sp.SpaceID, sp.OwnerPrincipal, sp.AllowedGroups); err != nil {
 		return rep, err
 	}
 	if err := w.store.UpsertSource(ctx, ContextSource{
+		TenantID:       sp.TenantID,
 		ID:             sourceID,
 		Name:           sp.Name,
 		SourceType:     "webdav",
@@ -241,7 +248,7 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 		return rep, err
 	}
 
-	existingDocs, err := w.store.ListDocumentsForSource(ctx, sourceID)
+	existingDocs, err := w.store.ListDocumentsForSource(ctx, sp.TenantID, sourceID)
 	if err != nil {
 		return rep, err
 	}
@@ -281,7 +288,7 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 				rep.DocsSkipped++
 				continue
 			}
-			w.collectReusableEmbeddings(ctx, docID, embedKey, expectedDim, reusableVecs)
+			w.collectReusableEmbeddings(ctx, sp.TenantID, docID, embedKey, expectedDim, reusableVecs)
 		}
 
 		raw, gerr := w.fetchFile(ctx, entry.fullURL, token, sp.MaxFileBytes)
@@ -340,6 +347,7 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 				}
 			}
 			docChunks[i] = ContextChunk{
+				TenantID:       sp.TenantID,
 				ID:             fmt.Sprintf("%s::chunk-%d", docID, i),
 				DocumentID:     docID,
 				SourceID:       sourceID,
@@ -358,7 +366,8 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 
 		effectiveEmbedKey := embedKey
 		if embedAvailable && len(needTexts) > 0 {
-			vecs, eerr := w.embedder.Embed(ctx, needTexts)
+			embedCtx := WithCorrelation(ctx, CorrelationAttrs{TenantID: sp.TenantID})
+			vecs, eerr := w.embedder.Embed(embedCtx, needTexts)
 			if eerr != nil {
 				embedAvailable = false
 				effectiveEmbedKey = "none"
@@ -379,6 +388,7 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 		effCfgHash := computeChunkConfigHash(sp.MaxChunkChars, sp.ChunkOverlapChars, sp.MaxChunkLines, sp.ChunkOverlapLines, effectiveEmbedKey)
 
 		doc := ContextDocument{
+			TenantID:       sp.TenantID,
 			ID:             docID,
 			SourceID:       sourceID,
 			ExternalID:     entry.relPath,
@@ -407,7 +417,7 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 
 	for docID := range existingByID {
 		if _, ok := seenDocIDs[docID]; !ok {
-			if err := w.store.DeleteDocument(ctx, docID); err != nil {
+			if err := w.store.DeleteDocument(ctx, sp.TenantID, docID); err != nil {
 				return rep, err
 			}
 			rep.DocsDeleted++
@@ -416,11 +426,11 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 	return rep, nil
 }
 
-func (w *WebDAVSpaceIndexer) collectReusableEmbeddings(ctx context.Context, docID, embedKey string, expectedDim int, cache map[string][]float64) {
+func (w *WebDAVSpaceIndexer) collectReusableEmbeddings(ctx context.Context, tenantID, docID, embedKey string, expectedDim int, cache map[string][]float64) {
 	if embedKey == "none" {
 		return
 	}
-	chunks, err := w.store.GetChunksForDocumentUnscoped(ctx, docID)
+	chunks, err := w.store.GetChunksForDocumentUnscoped(ctx, tenantID, docID)
 	if err != nil {
 		return
 	}
