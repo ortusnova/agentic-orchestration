@@ -186,6 +186,7 @@ spec:
             - -event-intake-token-file=/run/secrets/ao/event-intake-token
             - -workstream-spawn-mcp-path=/mcp/workstream
             - -readonly-mcp-enable=true
+            - -readonly-mcp-config=/etc/ao-control/readonly-mcp.json
             - -k8s-api-url=https://kubernetes.default.svc
             - -k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token
             - -k8s-ca-file=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
@@ -289,12 +290,19 @@ spec:
               mountPath: /etc/ssl/certs/ca-certificates.crt
               subPath: ca-bundle.crt
               readOnly: true
+            - name: romcp-config
+              mountPath: /etc/ao-control/readonly-mcp.json
+              subPath: readonly-mcp.json
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: data
           emptyDir:
             sizeLimit: 512Mi
+        - name: romcp-config
+          configMap:
+            name: ao-control-romcp
         - name: ao-secrets
           secret:
             secretName: ao-dev-secrets
@@ -346,3 +354,24 @@ spec:
       targetPort: http
       nodePort: 30793
       protocol: TCP
+---
+# Per-tenant Kubernetes namespace allowlist for /mcp/ro/cluster-ro in
+# -multi-tenant=true mode. Tenant B is intentionally omitted so cluster-ro
+# remains fail-closed 403 for unconfigured tenants.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ao-control-romcp
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: ao-control
+    app.kubernetes.io/part-of: agentic-orchestration
+data:
+  readonly-mcp.json: |
+    {
+      "cluster": {
+        "tenant_namespaces": {
+          "tenant-a": ["ao-dev", "agent-sandboxes"]
+        }
+      }
+    }
