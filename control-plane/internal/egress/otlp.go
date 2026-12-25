@@ -18,22 +18,26 @@ import (
 // otlpEvent is one telemetry event (LLM call or quota/runaway breach) exported
 // via OTLP/HTTP JSON using Go's standard library only.
 type otlpEvent struct {
-	Start       time.Time
-	End         time.Time
-	JobID       string
-	Workstream  string
-	Attempt     uint64
-	Principal   string
-	DelegatedBy string
-	SessionID   string
-	SessionMode string
-	System      string
-	Model       string
-	StatusCode  int
-	Usage       UsageTokens
-	CostUSD     *float64
-	StopReason  string // non-empty on quota_exceeded / runaway_loop breach
-	SpanName    string // optional OTLP span name (defaults to "gen_ai.chat")
+	Start        time.Time
+	End          time.Time
+	TenantID     string
+	JobID        string
+	Workstream   string
+	Attempt      uint64
+	Principal    string
+	DelegatedBy  string
+	SessionID    string
+	SessionMode  string
+	TraceID      string
+	SpanID       string
+	ParentSpanID string
+	System       string
+	Model        string
+	StatusCode   int
+	Usage        UsageTokens
+	CostUSD      *float64
+	StopReason   string // non-empty on quota_exceeded / runaway_loop breach
+	SpanName     string // optional OTLP span name (defaults to "gen_ai.chat")
 
 	// Channel is the meter that answered: empty for the TLS-MITM path, and
 	// GatewayChannel for the OpenAI-compatible gateway.
@@ -216,7 +220,7 @@ func kvFloat(k string, v float64) otlpKV {
 
 func (e *otlpExporter) resourceAttrs() []otlpKV {
 	return []otlpKV{
-		kvStr("service.name", "cp-egress"),
+		kvStr("service.name", "ao-control-egress"),
 		kvStr("deploy.env", e.deployEnv),
 	}
 }
@@ -227,6 +231,9 @@ func (e *otlpExporter) baseAttrs(ev otlpEvent) []otlpKV {
 		kvStr("job.id", ev.JobID),
 		kvInt("attempt", int64(ev.Attempt)), // #nosec G115 -- attempt counter is small
 		kvStr("deploy.env", e.deployEnv),
+	}
+	if ev.TenantID != "" {
+		attrs = append(attrs, kvStr("tenant.id", ev.TenantID))
 	}
 	if ev.Principal != "" {
 		attrs = append(attrs, kvStr("principal", ev.Principal))
@@ -406,7 +413,7 @@ func (e *otlpExporter) buildMetricsPayload(ev otlpEvent) map[string]any {
 		"resourceMetrics": []map[string]any{{
 			"resource": map[string]any{"attributes": e.resourceAttrs()},
 			"scopeMetrics": []map[string]any{{
-				"scope":   map[string]any{"name": "cp-egress"},
+				"scope":   map[string]any{"name": "ao-control-egress"},
 				"metrics": metrics,
 			}},
 		}},
@@ -459,9 +466,17 @@ func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
 	if spanName == "" {
 		spanName = "gen_ai.chat"
 	}
+	traceID := ev.TraceID
+	if !isValidHexID(traceID, 32) {
+		traceID = randomHex(16)
+	}
+	spanID := ev.SpanID
+	if !isValidHexID(spanID, 16) {
+		spanID = randomHex(8)
+	}
 	span := map[string]any{
-		"traceId":           randomHex(16),
-		"spanId":            randomHex(8),
+		"traceId":           traceID,
+		"spanId":            spanID,
 		"name":              spanName,
 		"kind":              3, // SPAN_KIND_CLIENT
 		"startTimeUnixNano": strconv.FormatInt(ev.Start.UnixNano(), 10),
@@ -469,15 +484,75 @@ func (e *otlpExporter) buildTracesPayload(ev otlpEvent) map[string]any {
 		"attributes":        attrs,
 		"status":            status,
 	}
+	if isValidHexID(ev.ParentSpanID, 16) {
+		span["parentSpanId"] = ev.ParentSpanID
+	}
 	return map[string]any{
 		"resourceSpans": []map[string]any{{
 			"resource": map[string]any{"attributes": e.resourceAttrs()},
 			"scopeSpans": []map[string]any{{
-				"scope": map[string]any{"name": "cp-egress"},
+				"scope": map[string]any{"name": "ao-control-egress"},
 				"spans": []map[string]any{span},
 			}},
 		}},
 	}
+}
+
+// parseTraceParent extracts a W3C Trace Context traceparent header
+// ("00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>").
+func parseTraceParent(raw string) (traceID, parentSpanID string, ok bool) {
+	parts := strings.Split(strings.TrimSpace(raw), "-")
+	if len(parts) != 4 {
+		return "", "", false
+	}
+	if len(parts[0]) != 2 || parts[0] == "ff" || !isHexString(parts[0]) {
+		return "", "", false
+	}
+	tid := strings.ToLower(parts[1])
+	pid := strings.ToLower(parts[2])
+	flags := strings.ToLower(parts[3])
+	if !isValidHexID(tid, 32) || !isValidHexID(pid, 16) || len(flags) != 2 || !isHexString(flags) {
+		return "", "", false
+	}
+	return tid, pid, true
+}
+
+// childTraceContext extracts inbound W3C traceparent from r (or mints a fresh
+// trace ID) and generates a child span ID and outbound W3C traceparent header.
+func childTraceContext(r *http.Request) (traceID, spanID, parentSpanID, outboundTraceParent string) {
+	if r != nil {
+		if tid, pid, ok := parseTraceParent(r.Header.Get("Traceparent")); ok {
+			traceID = tid
+			parentSpanID = pid
+		}
+	}
+	if traceID == "" {
+		traceID = randomHex(16)
+	}
+	spanID = randomHex(8)
+	return traceID, spanID, parentSpanID, "00-" + traceID + "-" + spanID + "-01"
+}
+
+func isValidHexID(s string, wantLen int) bool {
+	if len(s) != wantLen || !isHexString(s) {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] != '0' {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexString(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func randomHex(n int) string {

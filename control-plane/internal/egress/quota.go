@@ -41,21 +41,23 @@ const (
 // QuotaLimits configures per-job, per-workstream, per-principal, and
 // per-session ceilings and runaway detection.
 type QuotaLimits struct {
-	JobMaxUSD           float64       `json:"job_max_usd"`
-	JobSoftUSD          float64       `json:"job_soft_usd"`
-	JobMaxTokens        int64         `json:"job_max_tokens"`
-	WorkstreamMaxUSD    float64       `json:"workstream_max_usd"`
-	WorkstreamSoftUSD   float64       `json:"workstream_soft_usd"`
-	WorkstreamMaxTokens int64         `json:"workstream_max_tokens"`
-	PrincipalMaxUSD     float64       `json:"principal_max_usd,omitempty"`
-	PrincipalSoftUSD    float64       `json:"principal_soft_usd,omitempty"`
-	PrincipalMaxTokens  int64         `json:"principal_max_tokens,omitempty"`
-	SessionMaxUSD       float64       `json:"session_max_usd,omitempty"`
-	SessionSoftUSD      float64       `json:"session_soft_usd,omitempty"`
-	SessionMaxTokens    int64         `json:"session_max_tokens,omitempty"`
-	MaxRequestsPerMin   int           `json:"max_requests_per_min"`
-	MaxIdenticalLoops   int           `json:"max_identical_loops"`
-	Window              time.Duration `json:"-"`
+	JobMaxUSD                float64       `json:"job_max_usd"`
+	JobSoftUSD               float64       `json:"job_soft_usd"`
+	JobMaxTokens             int64         `json:"job_max_tokens"`
+	WorkstreamMaxUSD         float64       `json:"workstream_max_usd"`
+	WorkstreamSoftUSD        float64       `json:"workstream_soft_usd"`
+	WorkstreamMaxTokens      int64         `json:"workstream_max_tokens"`
+	PrincipalMaxUSD          float64       `json:"principal_max_usd,omitempty"`
+	PrincipalSoftUSD         float64       `json:"principal_soft_usd,omitempty"`
+	PrincipalMaxTokens       int64         `json:"principal_max_tokens,omitempty"`
+	SessionMaxUSD            float64       `json:"session_max_usd,omitempty"`
+	SessionSoftUSD           float64       `json:"session_soft_usd,omitempty"`
+	SessionMaxTokens         int64         `json:"session_max_tokens,omitempty"`
+	MaxRequestsPerMin        int           `json:"max_requests_per_min"`
+	MaxIdenticalLoops        int           `json:"max_identical_loops"`
+	EnforceRollingWindowCaps bool          `json:"enforce_rolling_window_caps,omitempty"`
+	RollingWindowHardCapPct  float64       `json:"rolling_window_hard_cap_pct,omitempty"`
+	Window                   time.Duration `json:"-"`
 }
 
 // SubjectUsage records cumulative usage, overrides, and stop status for one
@@ -99,6 +101,7 @@ func NewRollingWindowTracker(nowFn func() time.Time) *RollingWindowTracker {
 
 // OverrideRecord is one audited operator budget-override or runaway-reset event.
 type OverrideRecord struct {
+	TenantID     string    `json:"tenant_id,omitempty"`
 	Scope        string    `json:"scope"`
 	ID           string    `json:"id"`
 	AddUSD       float64   `json:"add_usd,omitempty"`
@@ -111,6 +114,7 @@ type OverrideRecord struct {
 
 // BudgetOverrideRequest is the JSON payload for POST /v1/budget-override.
 type BudgetOverrideRequest struct {
+	TenantID     string  `json:"tenant_id,omitempty"`
 	Job          string  `json:"job,omitempty"`
 	WorkstreamID string  `json:"workstream_id,omitempty"`
 	Principal    string  `json:"principal,omitempty"`
@@ -139,6 +143,7 @@ type UsageSnapshot struct {
 // Breach describes why an LLM request was refused fail-closed before dialing upstream.
 type Breach struct {
 	StopReason   string   `json:"stop_reason"`
+	TenantID     string   `json:"tenant_id,omitempty"`
 	Scope        string   `json:"scope"`
 	SubjectID    string   `json:"subject_id"`
 	Job          string   `json:"job"`
@@ -150,6 +155,21 @@ type Breach struct {
 	TotalTokens  int64    `json:"total_tokens"`
 	LimitTokens  int64    `json:"limit_tokens"`
 	Message      string   `json:"message"`
+}
+
+func tenantScopeKey(tenantID, id string) string {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return id
+	}
+	return t + "\x00" + id
+}
+
+func snapshotMapKey(tenantFilter string, u *SubjectUsage) string {
+	if strings.TrimSpace(tenantFilter) != "" || strings.TrimSpace(u.TenantID) == "" {
+		return u.ID
+	}
+	return u.TenantID + "/" + u.ID
 }
 
 type runawayState struct {
@@ -263,18 +283,10 @@ func (s *quotaStore) load() error {
 	if err := json.Unmarshal(b, &st); err != nil {
 		return fmt.Errorf("llm state file %s: %w", s.stateFile, err)
 	}
-	if st.Jobs != nil {
-		s.jobs = st.Jobs
-	}
-	if st.Workstreams != nil {
-		s.workstreams = st.Workstreams
-	}
-	if st.Principals != nil {
-		s.principals = st.Principals
-	}
-	if st.Sessions != nil {
-		s.sessions = st.Sessions
-	}
+	s.jobs = map[string]*SubjectUsage{}
+	s.workstreams = map[string]*SubjectUsage{}
+	s.principals = map[string]*SubjectUsage{}
+	s.sessions = map[string]*SubjectUsage{}
 	s.overrides = st.Overrides
 	if len(st.SubscriptionQuotas) > 0 {
 		s.estimator.LoadEntries(st.SubscriptionQuotas)
@@ -282,43 +294,71 @@ func (s *quotaStore) load() error {
 	if len(st.SubscriptionWindows) > 0 {
 		s.estimator.LoadLegacyWindows(st.SubscriptionWindows)
 	}
-	for id, u := range s.jobs {
-		u.ID = id
+	for rawKey, u := range st.Jobs {
+		if u == nil {
+			continue
+		}
+		if u.ID == "" {
+			u.ID = rawKey
+		}
+		u.TenantID = strings.TrimSpace(u.TenantID)
 		u.Scope = "job"
 		if u.BillingMode != "" {
 			u.BillingMode = u.BillingMode.Normalize()
 		}
 		s.refreshSubjectLocked(u)
+		s.jobs[tenantScopeKey(u.TenantID, u.ID)] = u
 	}
-	for id, u := range s.workstreams {
-		u.ID = id
+	for rawKey, u := range st.Workstreams {
+		if u == nil {
+			continue
+		}
+		if u.ID == "" {
+			u.ID = rawKey
+		}
+		u.TenantID = strings.TrimSpace(u.TenantID)
 		u.Scope = "workstream"
 		if u.BillingMode != "" {
 			u.BillingMode = u.BillingMode.Normalize()
 		}
 		s.refreshSubjectLocked(u)
+		s.workstreams[tenantScopeKey(u.TenantID, u.ID)] = u
 	}
-	for id, u := range s.principals {
-		u.ID = id
+	for rawKey, u := range st.Principals {
+		if u == nil {
+			continue
+		}
+		if u.ID == "" {
+			u.ID = rawKey
+		}
+		u.TenantID = strings.TrimSpace(u.TenantID)
 		u.Scope = "principal"
 		if u.Principal == "" {
-			u.Principal = id
+			u.Principal = u.ID
 		}
 		if u.BillingMode != "" {
 			u.BillingMode = u.BillingMode.Normalize()
 		}
 		s.refreshSubjectLocked(u)
+		s.principals[tenantScopeKey(u.TenantID, u.ID)] = u
 	}
-	for id, u := range s.sessions {
-		u.ID = id
+	for rawKey, u := range st.Sessions {
+		if u == nil {
+			continue
+		}
+		if u.ID == "" {
+			u.ID = rawKey
+		}
+		u.TenantID = strings.TrimSpace(u.TenantID)
 		u.Scope = "session"
 		if u.SessionID == "" {
-			u.SessionID = id
+			u.SessionID = u.ID
 		}
 		if u.BillingMode != "" {
 			u.BillingMode = u.BillingMode.Normalize()
 		}
 		s.refreshSubjectLocked(u)
+		s.sessions[tenantScopeKey(u.TenantID, u.ID)] = u
 	}
 	if len(st.BillingModes) > 0 {
 		for k, bm := range st.BillingModes {
@@ -422,11 +462,13 @@ func (s *quotaStore) saveLocked() {
 	}
 }
 
-func (s *quotaStore) jobLocked(job, ws string) *SubjectUsage {
-	u, ok := s.jobs[job]
+func (s *quotaStore) jobLocked(tenantID, job, ws string) *SubjectUsage {
+	tenantID = strings.TrimSpace(tenantID)
+	key := tenantScopeKey(tenantID, job)
+	u, ok := s.jobs[key]
 	if !ok {
-		u = &SubjectUsage{ID: job, Scope: "job", WorkstreamID: ws}
-		s.jobs[job] = u
+		u = &SubjectUsage{ID: job, TenantID: tenantID, Scope: "job", WorkstreamID: ws}
+		s.jobs[key] = u
 	} else if u.WorkstreamID == "" && ws != "" {
 		u.WorkstreamID = ws
 	}
@@ -434,21 +476,25 @@ func (s *quotaStore) jobLocked(job, ws string) *SubjectUsage {
 	return u
 }
 
-func (s *quotaStore) workstreamLocked(ws string) *SubjectUsage {
-	u, ok := s.workstreams[ws]
+func (s *quotaStore) workstreamLocked(tenantID, ws string) *SubjectUsage {
+	tenantID = strings.TrimSpace(tenantID)
+	key := tenantScopeKey(tenantID, ws)
+	u, ok := s.workstreams[key]
 	if !ok {
-		u = &SubjectUsage{ID: ws, Scope: "workstream", WorkstreamID: ws}
-		s.workstreams[ws] = u
+		u = &SubjectUsage{ID: ws, TenantID: tenantID, Scope: "workstream", WorkstreamID: ws}
+		s.workstreams[key] = u
 	}
 	s.refreshSubjectLocked(u)
 	return u
 }
 
-func (s *quotaStore) principalLocked(principal string, grant Grant) *SubjectUsage {
-	u, ok := s.principals[principal]
+func (s *quotaStore) principalLocked(tenantID, principal string, grant Grant) *SubjectUsage {
+	tenantID = strings.TrimSpace(tenantID)
+	key := tenantScopeKey(tenantID, principal)
+	u, ok := s.principals[key]
 	if !ok {
-		u = &SubjectUsage{ID: principal, Scope: "principal", Principal: principal}
-		s.principals[principal] = u
+		u = &SubjectUsage{ID: principal, TenantID: tenantID, Scope: "principal", Principal: principal}
+		s.principals[key] = u
 	}
 	if grant.DelegatedBy != "" && u.DelegatedBy == "" {
 		u.DelegatedBy = grant.DelegatedBy
@@ -463,11 +509,13 @@ func (s *quotaStore) principalLocked(principal string, grant Grant) *SubjectUsag
 	return u
 }
 
-func (s *quotaStore) sessionLocked(sessionID string, grant Grant) *SubjectUsage {
-	u, ok := s.sessions[sessionID]
+func (s *quotaStore) sessionLocked(tenantID, sessionID string, grant Grant) *SubjectUsage {
+	tenantID = strings.TrimSpace(tenantID)
+	key := tenantScopeKey(tenantID, sessionID)
+	u, ok := s.sessions[key]
 	if !ok {
-		u = &SubjectUsage{ID: sessionID, Scope: "session", SessionID: sessionID}
-		s.sessions[sessionID] = u
+		u = &SubjectUsage{ID: sessionID, TenantID: tenantID, Scope: "session", SessionID: sessionID}
+		s.sessions[key] = u
 	}
 	if grant.Principal != "" && u.Principal == "" {
 		u.Principal = grant.Principal
@@ -585,26 +633,103 @@ func formatSubjectSpendDetail(u *SubjectUsage) string {
 	return fmt.Sprintf("tokens %d", u.TotalTokens)
 }
 
-func (s *quotaStore) runawayLocked(job string) *runawayState {
-	rs, ok := s.runaway[job]
+func (s *quotaStore) runawayLocked(tenantID, job string) *runawayState {
+	key := tenantScopeKey(tenantID, job)
+	rs, ok := s.runaway[key]
 	if !ok {
 		rs = &runawayState{}
-		s.runaway[job] = rs
+		s.runaway[key] = rs
 	}
 	return rs
+}
+
+// subjectSpendAndOverrideUSD returns the current recorded USD spend and any
+// operator USD override for a tenant's job.
+func (s *quotaStore) subjectSpendAndOverrideUSD(tenantID, jobID string) (spendUSD, overrideUSD float64) {
+	if s == nil {
+		return 0, 0
+	}
+	key := tenantScopeKey(tenantID, jobID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.jobs[key]; ok && u != nil {
+		return u.CostUSDValue(), u.OverrideUSD
+	}
+	return 0, 0
+}
+
+// checkRollingWindow enforces a fail-closed rolling token cap for a
+// subscription-billed (tenant, provider, account, model) window when
+// limits.EnforceRollingWindowCaps is enabled.
+func (s *quotaStore) checkRollingWindow(
+	tenantID, provider, account, model string,
+	estimatedWindowTokens int64,
+	grant Grant,
+) *Breach {
+	if s == nil || !s.limits.EnforceRollingWindowCaps {
+		return nil
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st, ok := s.estimator.StatusForTenant(tenantID, provider, account, model)
+	if !ok || !st.Active {
+		return nil
+	}
+	var capTokens int64
+	if st.EstimatedWindowCapacityTokens != nil && *st.EstimatedWindowCapacityTokens > 0 {
+		capTokens = *st.EstimatedWindowCapacityTokens
+	} else if estimatedWindowTokens > 0 {
+		capTokens = estimatedWindowTokens
+	}
+	if capTokens <= 0 {
+		return nil
+	}
+	hardPct := s.limits.RollingWindowHardCapPct
+	if hardPct <= 0 {
+		hardPct = 100.0
+	}
+	threshold := max(int64(math.Ceil(float64(capTokens)*(hardPct/100.0))), 1)
+	if st.TokensConsumedInWindow >= threshold {
+		now := s.nowFn().UTC()
+		j := s.jobLocked(tenantID, grant.EffectiveJob(), grant.Workstream())
+		j.Breaches++
+		j.LastBreachAt = now
+		j.UpdatedAt = now
+		s.saveLocked()
+		return &Breach{
+			StopReason:   StopReasonQuotaExceeded,
+			TenantID:     tenantID,
+			Scope:        "subscription_window",
+			SubjectID:    st.Provider + "/" + st.Account + "/" + st.Model,
+			Job:          grant.EffectiveJob(),
+			WorkstreamID: grant.Workstream(),
+			Principal:    strings.TrimSpace(grant.Principal),
+			SessionID:    strings.TrimSpace(grant.SessionID),
+			TotalTokens:  st.TokensConsumedInWindow,
+			LimitTokens:  threshold,
+			Message: fmt.Sprintf(
+				"egress quota_exceeded: rolling subscription window %s/%s/%s consumed %d tokens (cap %d, %.0f%% of %d)",
+				st.Provider, st.Account, st.Model, st.TokensConsumedInWindow, threshold, hardPct, capTokens,
+			),
+		}
+	}
+	return nil
 }
 
 // recordRequest counts an internal control-plane request in usage metrics
 // without applying per-job quota or runaway-loop locks.
 func (s *quotaStore) recordRequest(grant Grant) {
 	now := s.nowFn().UTC()
+	tenantID := strings.TrimSpace(grant.TenantID)
 	ws := grant.Workstream()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j := s.jobLocked(grant.Job, ws)
-	w := s.workstreamLocked(ws)
+	j := s.jobLocked(tenantID, grant.EffectiveJob(), ws)
+	w := s.workstreamLocked(tenantID, ws)
 	j.Requests++
 	j.UpdatedAt = now
 	w.Requests++
@@ -615,6 +740,7 @@ func (s *quotaStore) recordRequest(grant Grant) {
 // When nil is returned, the request is permitted and tracked in the sliding window.
 func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	now := s.nowFn().UTC()
+	tenantID := strings.TrimSpace(grant.TenantID)
 	jobID := grant.EffectiveJob()
 	ws := grant.Workstream()
 	principal := strings.TrimSpace(grant.Principal)
@@ -623,14 +749,14 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j := s.jobLocked(jobID, ws)
-	w := s.workstreamLocked(ws)
+	j := s.jobLocked(tenantID, jobID, ws)
+	w := s.workstreamLocked(tenantID, ws)
 	var sess, p *SubjectUsage
 	if sessionID != "" {
-		sess = s.sessionLocked(sessionID, grant)
+		sess = s.sessionLocked(tenantID, sessionID, grant)
 	}
 	if principal != "" {
-		p = s.principalLocked(principal, grant)
+		p = s.principalLocked(tenantID, principal, grant)
 	}
 
 	// 1. Check runaway locks first.
@@ -670,7 +796,7 @@ func (s *quotaStore) checkAndTrack(grant Grant, reqHash string) *Breach {
 	}
 
 	// 3. Check sliding-window request rate burst.
-	rs := s.runawayLocked(jobID)
+	rs := s.runawayLocked(tenantID, jobID)
 	cutoff := now.Add(-s.limits.Window)
 	kept := rs.timestamps[:0]
 	for _, ts := range rs.timestamps {
@@ -742,6 +868,7 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 	s.saveLocked()
 	return &Breach{
 		StopReason:   reason,
+		TenantID:     strings.TrimSpace(grant.TenantID),
 		Scope:        u.Scope,
 		SubjectID:    u.ID,
 		Job:          grant.EffectiveJob(),
@@ -763,6 +890,7 @@ func (s *quotaStore) recordBreachLocked(u *SubjectUsage, grant Grant, reason, ms
 // (provider, account, model).
 func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus {
 	now := s.nowFn().UTC()
+	tenantID := strings.TrimSpace(rec.Grant.TenantID)
 	jobID := rec.Grant.EffectiveJob()
 	ws := rec.Grant.Workstream()
 	principal := strings.TrimSpace(rec.Grant.Principal)
@@ -775,14 +903,14 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	j := s.jobLocked(jobID, ws)
-	w := s.workstreamLocked(ws)
+	j := s.jobLocked(tenantID, jobID, ws)
+	w := s.workstreamLocked(tenantID, ws)
 	var sess, p *SubjectUsage
 	if sessionID != "" {
-		sess = s.sessionLocked(sessionID, rec.Grant)
+		sess = s.sessionLocked(tenantID, sessionID, rec.Grant)
 	}
 	if principal != "" {
-		p = s.principalLocked(principal, rec.Grant)
+		p = s.principalLocked(tenantID, principal, rec.Grant)
 	}
 
 	apply := func(u *SubjectUsage) {
@@ -826,7 +954,7 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	if p != nil {
 		apply(p)
 	}
-	s.accumulateBillingModeLocked(billingMode, jobID, rec.Usage, 1, rec.CostUSD)
+	s.accumulateBillingModeLocked(billingMode, tenantScopeKey(tenantID, jobID), rec.Usage, 1, rec.CostUSD)
 
 	var quotaSnap *SubscriptionQuotaStatus
 	if billingMode == BillingSubscription {
@@ -836,10 +964,10 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 		}
 		var st SubscriptionQuotaStatus
 		if !rec.QuotaTrip || rec.Usage.Total() > 0 {
-			st = s.estimator.RecordUsage(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.Usage)
+			st = s.estimator.RecordUsageForTenant(tenantID, rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.Usage)
 		}
 		if rec.QuotaTrip {
-			st = s.estimator.RecordQuotaTrip(rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.ObservedCooldown)
+			st = s.estimator.RecordQuotaTripForTenant(tenantID, rec.Provider, rec.Account, model, rec.SubscriptionWindow, rec.EstimatedWindowTokens, rec.ObservedCooldown)
 		}
 		quotaSnap = &st
 	}
@@ -847,7 +975,7 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	// Track consecutive identical upstream errors for runaway error-loop detection
 	// for job-scoped worker requests only.
 	if !rec.Internal {
-		rs := s.runawayLocked(jobID)
+		rs := s.runawayLocked(tenantID, jobID)
 		if rec.StatusCode >= 400 && rec.ErrHash != "" {
 			if rs.lastErrHash == rec.ErrHash {
 				rs.identicalErrCount++
@@ -873,9 +1001,10 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 }
 
 // recordQuotaTrip records a real upstream 429 / RESOURCE_EXHAUSTED quota trip
-// for a subscription-billed (provider, account, model) tuple and persists state.
+// for a subscription-billed (tenant, provider, account, model) tuple and
+// persists state.
 func (s *quotaStore) recordQuotaTrip(
-	provider, account, model string,
+	tenantID, provider, account, model string,
 	window time.Duration,
 	estimatedWindowTokens int64,
 	observedCooldown time.Duration,
@@ -883,29 +1012,54 @@ func (s *quotaStore) recordQuotaTrip(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	st := s.estimator.RecordQuotaTrip(provider, account, model, window, estimatedWindowTokens, observedCooldown)
+	st := s.estimator.RecordQuotaTripForTenant(tenantID, provider, account, model, window, estimatedWindowTokens, observedCooldown)
 	s.saveLocked()
 	return st
 }
 
 // snapshot returns a consistent copy of usage, optionally filtered by job or workstream.
 func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
-	return s.snapshotFiltered(jobFilter, wsFilter, "", "")
+	return s.snapshotForTenant("", jobFilter, wsFilter, "", "")
 }
 
 // snapshotFiltered returns a consistent copy of usage filtered by job,
 // workstream, principal, or session_id.
 func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sessionFilter string) UsageSnapshot {
+	return s.snapshotForTenant("", jobFilter, wsFilter, principalFilter, sessionFilter)
+}
+
+// snapshotForTenant returns a consistent copy of usage filtered by tenant,
+// job, workstream, principal, or session_id.
+func (s *quotaStore) snapshotForTenant(tenantFilter, jobFilter, wsFilter, principalFilter, sessionFilter string) UsageSnapshot {
+	tenantFilter = strings.TrimSpace(tenantFilter)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	quotas := s.estimator.Snapshot()
+	var quotas []SubscriptionQuotaStatus
+	if tenantFilter != "" {
+		quotas = s.estimator.SnapshotForTenant(tenantFilter)
+	} else {
+		quotas = s.estimator.Snapshot()
+	}
 	var windows []SubscriptionWindowUsage
 	if len(quotas) > 0 {
 		windows = make([]SubscriptionWindowUsage, 0, len(quotas))
 		for _, q := range quotas {
 			windows = append(windows, q.WindowUsage())
 		}
+	}
+	var overrides []OverrideRecord
+	if tenantFilter == "" {
+		overrides = slices.Clone(s.overrides)
+	} else {
+		for _, ov := range s.overrides {
+			if ov.TenantID == tenantFilter {
+				overrides = append(overrides, ov)
+			}
+		}
+	}
+	if overrides == nil {
+		overrides = []OverrideRecord{}
 	}
 	out := UsageSnapshot{
 		PricingVersion:      s.pricingVersion,
@@ -914,16 +1068,16 @@ func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sess
 		Workstreams:         map[string]SubjectUsage{},
 		Principals:          map[string]SubjectUsage{},
 		Sessions:            map[string]SubjectUsage{},
-		Overrides:           slices.Clone(s.overrides),
+		Overrides:           overrides,
 		BillingModes:        map[string]BillingModeUsageSummary{},
 		SubscriptionWindows: windows,
 		SubscriptionQuotas:  quotas,
 	}
-	if out.Overrides == nil {
-		out.Overrides = []OverrideRecord{}
-	}
-	for id, u := range s.jobs {
-		if jobFilter != "" && id != jobFilter {
+	for _, u := range s.jobs {
+		if tenantFilter != "" && u.TenantID != tenantFilter {
+			continue
+		}
+		if jobFilter != "" && u.ID != jobFilter {
 			continue
 		}
 		if wsFilter != "" && u.WorkstreamID != wsFilter {
@@ -936,14 +1090,17 @@ func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sess
 			continue
 		}
 		s.refreshSubjectLocked(u)
-		out.Jobs[id] = cloneSubjectUsage(u)
+		out.Jobs[snapshotMapKey(tenantFilter, u)] = cloneSubjectUsage(u)
 	}
-	for id, u := range s.workstreams {
-		if wsFilter != "" && id != wsFilter {
+	for _, u := range s.workstreams {
+		if tenantFilter != "" && u.TenantID != tenantFilter {
+			continue
+		}
+		if wsFilter != "" && u.ID != wsFilter {
 			continue
 		}
 		if jobFilter != "" {
-			if j, ok := s.jobs[jobFilter]; !ok || j.WorkstreamID != id {
+			if j, ok := s.jobs[tenantScopeKey(u.TenantID, jobFilter)]; !ok || j.WorkstreamID != u.ID {
 				continue
 			}
 		}
@@ -954,29 +1111,35 @@ func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sess
 			continue
 		}
 		s.refreshSubjectLocked(u)
-		out.Workstreams[id] = cloneSubjectUsage(u)
+		out.Workstreams[snapshotMapKey(tenantFilter, u)] = cloneSubjectUsage(u)
 	}
-	for id, u := range s.principals {
-		if principalFilter != "" && id != principalFilter {
+	for _, u := range s.principals {
+		if tenantFilter != "" && u.TenantID != tenantFilter {
+			continue
+		}
+		if principalFilter != "" && u.ID != principalFilter {
 			continue
 		}
 		if sessionFilter != "" {
-			if sess, ok := s.sessions[sessionFilter]; !ok || sess.Principal != id {
+			if sess, ok := s.sessions[tenantScopeKey(u.TenantID, sessionFilter)]; !ok || sess.Principal != u.ID {
 				continue
 			}
 		}
 		s.refreshSubjectLocked(u)
-		out.Principals[id] = cloneSubjectUsage(u)
+		out.Principals[snapshotMapKey(tenantFilter, u)] = cloneSubjectUsage(u)
 	}
-	for id, u := range s.sessions {
-		if sessionFilter != "" && id != sessionFilter {
+	for _, u := range s.sessions {
+		if tenantFilter != "" && u.TenantID != tenantFilter {
+			continue
+		}
+		if sessionFilter != "" && u.ID != sessionFilter {
 			continue
 		}
 		if principalFilter != "" && u.Principal != principalFilter {
 			continue
 		}
 		s.refreshSubjectLocked(u)
-		out.Sessions[id] = cloneSubjectUsage(u)
+		out.Sessions[snapshotMapKey(tenantFilter, u)] = cloneSubjectUsage(u)
 	}
 	if len(out.Principals) == 0 {
 		out.Principals = nil
@@ -984,7 +1147,7 @@ func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sess
 	if len(out.Sessions) == 0 {
 		out.Sessions = nil
 	}
-	if jobFilter == "" && wsFilter == "" && principalFilter == "" && sessionFilter == "" {
+	if tenantFilter == "" && jobFilter == "" && wsFilter == "" && principalFilter == "" && sessionFilter == "" {
 		for mode, bm := range s.billingModes {
 			cp := bm.Clone()
 			if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
@@ -1024,6 +1187,7 @@ func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sess
 
 // applyOverride grants additional USD/token budget and/or resets a runaway lock.
 func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, OverrideRecord, error) {
+	req.TenantID = strings.TrimSpace(req.TenantID)
 	req.Job = strings.TrimSpace(req.Job)
 	req.WorkstreamID = strings.TrimSpace(req.WorkstreamID)
 	req.Principal = strings.TrimSpace(req.Principal)
@@ -1054,21 +1218,22 @@ func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tenantID := req.TenantID
 	var target *SubjectUsage
 	var scope, id string
 	switch {
 	case req.Job != "":
 		scope, id = "job", req.Job
-		target = s.jobLocked(req.Job, req.Job)
+		target = s.jobLocked(tenantID, req.Job, req.Job)
 	case req.WorkstreamID != "":
 		scope, id = "workstream", req.WorkstreamID
-		target = s.workstreamLocked(req.WorkstreamID)
+		target = s.workstreamLocked(tenantID, req.WorkstreamID)
 	case req.Principal != "":
 		scope, id = "principal", req.Principal
-		target = s.principalLocked(req.Principal, Grant{Principal: req.Principal})
+		target = s.principalLocked(tenantID, req.Principal, Grant{TenantID: tenantID, Principal: req.Principal})
 	default:
 		scope, id = "session", req.SessionID
-		target = s.sessionLocked(req.SessionID, Grant{SessionID: req.SessionID})
+		target = s.sessionLocked(tenantID, req.SessionID, Grant{TenantID: tenantID, SessionID: req.SessionID})
 	}
 
 	target.OverrideUSD += req.AddUSD
@@ -1077,22 +1242,22 @@ func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 		target.RunawayLocked = false
 		switch scope {
 		case "job":
-			delete(s.runaway, id)
+			delete(s.runaway, tenantScopeKey(tenantID, id))
 		case "session":
-			delete(s.runaway, id)
+			delete(s.runaway, tenantScopeKey(tenantID, id))
 		case "workstream":
-			for jid, j := range s.jobs {
-				if j.WorkstreamID == id {
+			for jkey, j := range s.jobs {
+				if j.TenantID == tenantID && j.WorkstreamID == id {
 					j.RunawayLocked = false
-					delete(s.runaway, jid)
+					delete(s.runaway, jkey)
 					s.refreshSubjectLocked(j)
 				}
 			}
 		case "principal":
-			for sid, sess := range s.sessions {
-				if sess.Principal == id {
+			for skey, sess := range s.sessions {
+				if sess.TenantID == tenantID && sess.Principal == id {
 					sess.RunawayLocked = false
-					delete(s.runaway, sid)
+					delete(s.runaway, skey)
 					s.refreshSubjectLocked(sess)
 				}
 			}
@@ -1102,6 +1267,7 @@ func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 	s.refreshSubjectLocked(target)
 
 	rec := OverrideRecord{
+		TenantID:     tenantID,
 		Scope:        scope,
 		ID:           id,
 		AddUSD:       req.AddUSD,
@@ -1115,6 +1281,7 @@ func (s *quotaStore) applyOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 	s.saveLocked()
 
 	s.log.Info("budget override granted",
+		slog.String("tenant_id", tenantID),
 		slog.String("scope", scope), slog.String("id", id),
 		slog.Float64("add_usd", req.AddUSD), slog.Int64("add_tokens", req.AddTokens),
 		slog.Bool("reset_runaway", req.ResetRunaway),

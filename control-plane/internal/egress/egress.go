@@ -140,6 +140,17 @@ type Config struct {
 	// ao-control --role=all to avoid loopback HTTP hops). When nil, HTTP
 	// hydration against ControlPlane is used.
 	ForgeTokenFunc func(ctx context.Context, rawToken string) (reg *ForgeRegistration, expiresAt time.Time, found bool, err error)
+	// MultiTenant enforces fail-closed multi-tenant isolation: every admitted
+	// grant, forge registration, usage snapshot, and budget override MUST carry
+	// a non-empty TenantID.
+	MultiTenant bool
+	// DefaultTenantID optionally assigns a default tenant to grants and
+	// requests that omit tenant_id when MultiTenant is false.
+	DefaultTenantID string
+	// AllowedConnectHosts optionally enforces a defense-in-depth CONNECT target
+	// host allowlist (exact host, host:port, or *.domain wildcard) before
+	// dialing or tunneling to nono. Empty leaves host allowlisting to nono.
+	AllowedConnectHosts []string
 }
 
 // LiveProof is the egress of live-proof jobs (agent-platform/run-supervision,
@@ -164,6 +175,7 @@ type GrantForge struct {
 // Grant is what control-plane (or the session broker's) introspection says a
 // live token grants.
 type Grant struct {
+	TenantID           string      `json:"tenant_id,omitempty"`
 	Job                string      `json:"job"`
 	Attempt            uint64      `json:"attempt"`
 	Flow               string      `json:"flow"`
@@ -392,6 +404,13 @@ func (g *Gate) Introspect(ctx context.Context, token string) (*Grant, error) {
 // UsageSnapshot returns a consistent copy of LLM usage and quota state,
 // optionally filtered by job or workstream.
 func (g *Gate) UsageSnapshot(jobFilter, wsFilter string) UsageSnapshot {
+	return g.UsageSnapshotForTenant("", jobFilter, wsFilter)
+}
+
+// UsageSnapshotForTenant returns a consistent copy of LLM usage and quota
+// state scoped strictly to tenantID and optionally filtered by job or
+// workstream.
+func (g *Gate) UsageSnapshotForTenant(tenantID, jobFilter, wsFilter string) UsageSnapshot {
 	if g == nil || g.meter == nil || g.meter.store == nil {
 		return UsageSnapshot{
 			Jobs:         map[string]SubjectUsage{},
@@ -400,7 +419,7 @@ func (g *Gate) UsageSnapshot(jobFilter, wsFilter string) UsageSnapshot {
 			BillingModes: map[string]BillingModeUsageSummary{},
 		}
 	}
-	return g.meter.store.snapshot(jobFilter, wsFilter)
+	return g.meter.store.snapshotForTenant(tenantID, jobFilter, wsFilter, "", "")
 }
 
 // ApplyBudgetOverride grants additional USD/token budget or resets a runaway
@@ -409,7 +428,117 @@ func (g *Gate) ApplyBudgetOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 	if g == nil || g.meter == nil || g.meter.store == nil {
 		return SubjectUsage{}, OverrideRecord{}, errors.New("LLM metering is not enabled")
 	}
+	if g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" {
+		return SubjectUsage{}, OverrideRecord{}, errors.New("tenant_id is required in multi-tenant mode")
+	}
+	if !g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
+		req.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+	}
 	return g.meter.store.applyOverride(req)
+}
+
+// ApplyBudgetOverrideForTenant grants additional USD/token budget or resets a
+// runaway lock strictly within tenantID.
+func (g *Gate) ApplyBudgetOverrideForTenant(tenantID string, req BudgetOverrideRequest) (SubjectUsage, OverrideRecord, error) {
+	req.TenantID = strings.TrimSpace(tenantID)
+	return g.ApplyBudgetOverride(req)
+}
+
+// checkWorkClassAdmission evaluates the configured WorkClass policy (when
+// WorkClasses is loaded and grant.WorkClass is set), failing closed on unknown
+// WorkClasses, exceeded spawn depth, or exceeded USD spend ceiling.
+func (g *Gate) checkWorkClassAdmission(grant Grant) *Breach {
+	if g == nil || g.workclassPolicy == nil {
+		return nil
+	}
+	wcID := strings.TrimSpace(grant.WorkClass)
+	if wcID == "" {
+		return nil
+	}
+	var spendUSD, overrideUSD float64
+	if g.meter != nil && g.meter.store != nil {
+		spendUSD, overrideUSD = g.meter.store.subjectSpendAndOverrideUSD(grant.TenantID, grant.EffectiveJob())
+	}
+	effectiveSpend := max(0.0, spendUSD-overrideUSD)
+	dec := g.workclassPolicy.CheckSpawn(workclass.SpawnRequest{
+		WorkClassID: wcID,
+		SpawnDepth:  grant.SpawnDepth,
+		SpentUSD:    effectiveSpend,
+	})
+	if dec.Allowed {
+		return nil
+	}
+	var limitUSD float64
+	if g.cfg.WorkClasses != nil {
+		if wc, ok := g.cfg.WorkClasses.Get(wcID); ok {
+			limitUSD = wc.Budget.MaxUSD + overrideUSD
+		}
+	}
+	spendPtr := &spendUSD
+	return &Breach{
+		StopReason:   StopReasonQuotaExceeded,
+		TenantID:     strings.TrimSpace(grant.TenantID),
+		Scope:        "workclass",
+		SubjectID:    wcID,
+		Job:          grant.EffectiveJob(),
+		WorkstreamID: grant.Workstream(),
+		Principal:    strings.TrimSpace(grant.Principal),
+		SessionID:    strings.TrimSpace(grant.SessionID),
+		SpendUSD:     spendPtr,
+		LimitUSD:     limitUSD,
+		Message:      fmt.Sprintf("egress workclass denied (%s): %s", dec.Reason, dec.Message),
+	}
+}
+
+// isConnectHostAllowed enforces the optional defense-in-depth CONNECT target
+// host allowlist before dialing nono. When AllowedConnectHosts is empty, all
+// hosts are delegated to nono's allowlist.
+func (g *Gate) isConnectHostAllowed(target string) bool {
+	if g == nil || len(g.cfg.AllowedConnectHosts) == 0 {
+		return true
+	}
+	raw := strings.ToLower(strings.TrimSpace(target))
+	if raw == "" {
+		return false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if host == "" {
+		return false
+	}
+	for _, pat := range g.cfg.AllowedConnectHosts {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if p == raw || strings.TrimSuffix(p, ".") == host {
+			return true
+		}
+		if suffix, ok := strings.CutPrefix(p, "*."); ok {
+			suffix = strings.TrimSuffix(suffix, ".")
+			if suffix != "" && len(host) > len(suffix)+1 && strings.HasSuffix(host, "."+suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *Gate) normalizeGrantTenant(grant *Grant) bool {
+	if grant == nil {
+		return false
+	}
+	grant.TenantID = strings.TrimSpace(grant.TenantID)
+	if g.cfg.MultiTenant {
+		return grant.TenantID != ""
+	}
+	if grant.TenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
+		grant.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+	}
+	return true
 }
 
 // ControlToken returns the configured control bearer secret.
@@ -561,6 +690,19 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attrs := []any{slog.String("worker", worker), slog.String("job", grant.Job), slog.Uint64("attempt", grant.Attempt), slog.String("host", host)}
+	if grant.TenantID != "" {
+		attrs = append(attrs, slog.String("tenant_id", grant.TenantID))
+	}
+	if !g.isConnectHostAllowed(host) {
+		g.log.Info("egress refused", append(attrs, slog.String("reason", "host not in connect allowlist"))...)
+		http.Error(w, "the target host is not allowed by egress policy", http.StatusForbidden)
+		return
+	}
+	if breach := g.checkWorkClassAdmission(grant); breach != nil {
+		g.log.Warn("egress workclass blocked", append(attrs, slog.String("workclass", grant.WorkClass), slog.String("reason", breach.Message))...)
+		writeBreachResponse(w, breach)
+		return
+	}
 	if g.forge != nil && g.forge.isForgeHost(host) {
 		if err := g.ensureForgeHydrated(r.Context(), rawToken, grant); err != nil {
 			if errors.Is(err, errForgeTokenRevoked) {
@@ -579,7 +721,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveLLM(w, r, worker, grant, host, nono, profile)
 		return
 	}
-	if profile == "forge-tokens" && g.forge.enforcesPolicy(grant.Job, grant.Attempt) {
+	if profile == "forge-tokens" && g.forge.enforcesPolicy(grant.TenantID, grant.Job, grant.Attempt) {
 		g.serveForgeProxy(w, r, worker, rawToken, grant, host, nono, profile)
 		return
 	}
@@ -644,7 +786,11 @@ func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
 // grants for /v1/llm/* gateway calls, admitting scoped llm, session, and egress
 // flow tokens. Session-flow tokens must carry a verified principal and session_id.
 func (g *Gate) admitGateway(ctx context.Context, token string) (Grant, bool, error) {
-	grant, ok, err := g.admitFlow(ctx, token, GatewayFlow, Flow, SessionFlow)
+	allowed := []string{GatewayFlow, Flow}
+	if g.cfg.AllowSessionTokens {
+		allowed = append(allowed, SessionFlow)
+	}
+	grant, ok, err := g.admitFlow(ctx, token, allowed...)
 	if err != nil || !ok {
 		return Grant{}, false, err
 	}
@@ -666,6 +812,9 @@ func (g *Gate) admitSession(ctx context.Context, token string) (Grant, bool, err
 	if grant == nil || grant.Flow != SessionFlow || strings.TrimSpace(grant.Principal) == "" || strings.TrimSpace(grant.SessionID) == "" {
 		return Grant{}, false, nil
 	}
+	if !g.normalizeGrantTenant(grant) {
+		return Grant{}, false, nil
+	}
 	return *grant, true, nil
 }
 
@@ -679,6 +828,9 @@ func (g *Gate) admitFlow(ctx context.Context, token string, allowed ...string) (
 		return Grant{}, false, err
 	}
 	if grant == nil || !slices.Contains(allowed, grant.Flow) {
+		return Grant{}, false, nil
+	}
+	if !g.normalizeGrantTenant(grant) {
 		return Grant{}, false, nil
 	}
 	return *grant, true, nil
@@ -698,7 +850,7 @@ func unavailable(w http.ResponseWriter) {
 // live-proof nono's while its job is a live proof that runs, else the
 // shared nono's.
 func (g *Gate) route(grant Grant, host string) (addr, profile string) {
-	if addr, ok := g.forge.route(grant.Job, grant.Attempt, host); ok {
+	if addr, ok := g.forge.routeForTenant(grant.TenantID, grant.Job, grant.Attempt, host); ok {
 		return addr, "forge-tokens"
 	}
 	if g.liveProof(grant.Job) {
@@ -779,7 +931,7 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 		return nil
 	}
 	now := g.forge.now().UTC()
-	exists, hydrated, fresh := g.forge.hydrationState(grant.Job, grant.Attempt, now)
+	exists, hydrated, fresh := g.forge.hydrationState(grant.TenantID, grant.Job, grant.Attempt, now)
 	if exists && (!hydrated || fresh) {
 		return nil
 	}
@@ -788,13 +940,13 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 		return nil
 	}
 
-	key := attemptKey(grant.Job, grant.Attempt)
+	key := attemptKey(grant.TenantID, grant.Job, grant.Attempt)
 	mu := g.hydrateLockFor(key)
 	mu.Lock()
 	defer mu.Unlock()
 
 	now = g.forge.now().UTC()
-	exists, hydrated, fresh = g.forge.hydrationState(grant.Job, grant.Attempt, now)
+	exists, hydrated, fresh = g.forge.hydrationState(grant.TenantID, grant.Job, grant.Attempt, now)
 	if exists && (!hydrated || fresh) {
 		return nil
 	}
@@ -804,15 +956,21 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 		return err
 	}
 	if !found {
-		g.forge.unregister(grant.Job, grant.Attempt, "attempt token revoked or has no forge grants")
+		g.forge.unregisterForTenant(grant.TenantID, grant.Job, grant.Attempt, "attempt token revoked or has no forge grants")
 		return errForgeTokenRevoked
 	}
 	if reg == nil {
-		g.forge.unregister(grant.Job, grant.Attempt, "attempt has no forge grants")
+		g.forge.unregisterForTenant(grant.TenantID, grant.Job, grant.Attempt, "attempt has no forge grants")
 		return nil
 	}
 	if reg.Job != grant.Job || reg.Attempt != grant.Attempt {
 		return fmt.Errorf("forge token hydration mismatch: got %s#%d, want %s#%d", reg.Job, reg.Attempt, grant.Job, grant.Attempt)
+	}
+	if reg.TenantID != "" && grant.TenantID != "" && strings.TrimSpace(reg.TenantID) != strings.TrimSpace(grant.TenantID) {
+		return fmt.Errorf("forge token hydration tenant mismatch: got %q, want %q", reg.TenantID, grant.TenantID)
+	}
+	if reg.TenantID == "" {
+		reg.TenantID = grant.TenantID
 	}
 	if err := reg.validate(); err != nil {
 		return fmt.Errorf("forge token hydration invalid payload: %w", err)
@@ -821,7 +979,7 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 	hydrateUntil := now.Add(g.forgeHydrateTTL)
 	if !expiresAt.IsZero() {
 		if !expiresAt.After(now) {
-			g.forge.unregister(grant.Job, grant.Attempt, "hydrated forge tokens already expired")
+			g.forge.unregisterForTenant(grant.TenantID, grant.Job, grant.Attempt, "hydrated forge tokens already expired")
 			return errForgeTokenRevoked
 		}
 		if safeBefore := expiresAt.Add(-time.Minute); safeBefore.After(now) && safeBefore.Before(hydrateUntil) {
@@ -860,6 +1018,7 @@ func (g *Gate) fetchForgeTokens(ctx context.Context, rawToken string) (reg *Forg
 	switch resp.StatusCode {
 	case http.StatusOK:
 		var payload struct {
+			TenantID     string            `json:"tenant_id,omitempty"`
 			Job          string            `json:"job"`
 			Attempt      uint64            `json:"attempt"`
 			ExpiresAt    time.Time         `json:"expires_at"`
@@ -870,6 +1029,7 @@ func (g *Gate) fetchForgeTokens(ctx context.Context, rawToken string) (reg *Forg
 			return nil, time.Time{}, false, fmt.Errorf("forge token response: %w", err)
 		}
 		return &ForgeRegistration{
+			TenantID:     payload.TenantID,
 			Job:          payload.Job,
 			Attempt:      payload.Attempt,
 			Tokens:       payload.Tokens,

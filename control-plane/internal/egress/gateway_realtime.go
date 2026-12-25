@@ -1,11 +1,15 @@
 package egress
 
 import (
+	"bufio"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // GatewayRealtimePath serves WebSocket GET /v1/llm/realtime?model=<alias> for
@@ -25,11 +29,45 @@ func isWebSocketUpgrade(r *http.Request) bool {
 	return false
 }
 
-// serveGatewayRealtime authenticates a caller, resolves the requested logical
-// alias from ?model=<alias>, rewrites it to the backend's upstream model ID,
-// and reverse-proxies the RFC 6455 WebSocket upgrade bidirectionally to the
-// backend's /realtime endpoint.
+// realtimeStatusWriter wraps http.ResponseWriter to observe the HTTP response
+// status code while preserving Hijacker/Flusher/ResponseController support for
+// RFC 6455 WebSocket upgrades.
+type realtimeStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *realtimeStatusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *realtimeStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijack not supported")
+}
+
+func (w *realtimeStatusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *realtimeStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// serveGatewayRealtime authenticates a caller, enforces WorkClass/quota/runaway
+// admission fail-closed, resolves the requested logical alias from ?model=<alias>,
+// rewrites it to the backend's upstream model ID, reverse-proxies the RFC 6455
+// WebSocket upgrade bidirectionally to the backend's /realtime endpoint, and
+// emits correlated OTLP telemetry.
 func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
+	start := time.Now().UTC()
 	if g.cfg.LLMGateway == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -63,6 +101,8 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	grant := caller.grant
+	traceID, spanID, parentSpanID, outboundTP := childTraceContext(r)
 	aliasName := strings.TrimSpace(r.URL.Query().Get("model"))
 	if aliasName == "" {
 		writeGatewayError(w, &GatewayError{
@@ -73,6 +113,63 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	emitBreach := func(breach *Breach) {
+		g.log.Warn("egress gateway realtime blocked",
+			slog.String("worker", caller.worker),
+			slog.String("tenant_id", grant.TenantID),
+			slog.String("job", grant.EffectiveJob()),
+			slog.String("workstream_id", grant.Workstream()),
+			slog.String("alias", aliasName),
+			slog.String("stop_reason", breach.StopReason),
+			slog.String("scope", breach.Scope),
+		)
+		if g.meter != nil {
+			g.meter.otlp.emit(otlpEvent{
+				Start:        start,
+				End:          time.Now().UTC(),
+				SpanName:     "gen_ai.realtime",
+				TenantID:     grant.TenantID,
+				JobID:        grant.EffectiveJob(),
+				Workstream:   grant.Workstream(),
+				Attempt:      grant.Attempt,
+				Principal:    grant.Principal,
+				DelegatedBy:  grant.DelegatedBy,
+				SessionID:    grant.SessionID,
+				SessionMode:  grant.EffectiveSessionMode(),
+				TraceID:      traceID,
+				SpanID:       spanID,
+				ParentSpanID: parentSpanID,
+				Alias:        aliasName,
+				Channel:      GatewayChannel,
+				StatusCode:   http.StatusTooManyRequests,
+				StopReason:   breach.StopReason,
+			})
+		}
+		writeBreachResponse(w, breach)
+	}
+
+	// Enforce WorkClass admission fail-closed before resolving or upgrading.
+	if !caller.internal {
+		if breach := g.checkWorkClassAdmission(grant); breach != nil {
+			emitBreach(breach)
+			return
+		}
+	}
+
+	// Enforce quota ceilings and runaway locks BEFORE upgrading the WebSocket.
+	if g.meter != nil && g.meter.store != nil {
+		if caller.internal {
+			g.meter.store.recordRequest(grant)
+		} else {
+			reqHash := hashPromptRequest(r.Method, r.URL.RequestURI(), nil)
+			if breach := g.meter.store.checkAndTrack(grant, reqHash); breach != nil {
+				emitBreach(breach)
+				return
+			}
+		}
+	}
+
 	alias, _, resolveErr := g.cfg.LLMGateway.Resolve(aliasName)
 	if resolveErr != nil || len(alias.Targets) == 0 {
 		writeGatewayError(w, &GatewayError{
@@ -109,6 +206,21 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce fail-closed rolling window cap for subscription-billed backends.
+	billingMode := BillingAPI
+	if g.meter != nil && g.meter.pricing != nil {
+		billingMode = g.meter.pricing.EffectiveBillingMode(chosenBackend.BillingMode, chosenTarget.Model)
+	}
+	if !caller.internal && g.meter != nil && g.meter.store != nil && billingMode == BillingSubscription {
+		if breach := g.meter.store.checkRollingWindow(
+			grant.TenantID, chosenBackend.Name, chosenBackend.Account, chosenTarget.Model,
+			chosenBackend.EstimatedWindowTokens, grant,
+		); breach != nil {
+			emitBreach(breach)
+			return
+		}
+	}
+
 	base, err := url.Parse(chosenBackend.BaseURL)
 	if err != nil {
 		writeGatewayError(w, &GatewayError{
@@ -121,13 +233,15 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 
 	g.log.Info("egress gateway realtime",
 		slog.String("worker", caller.worker),
-		slog.String("job", caller.grant.EffectiveJob()),
+		slog.String("tenant_id", grant.TenantID),
+		slog.String("job", grant.EffectiveJob()),
 		slog.String("alias", aliasName),
 		slog.String("backend", chosenBackend.Name),
 		slog.String("model", chosenTarget.Model),
 	)
 
 	targetPath := strings.TrimRight(base.Path, "/") + "/realtime"
+	sw := &realtimeStatusWriter{ResponseWriter: w}
 	proxy := &httputil.ReverseProxy{
 		Transport:     g.directTransport(),
 		FlushInterval: -1,
@@ -143,8 +257,10 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 			// Strip caller/gateway auth headers before forwarding upstream.
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Proxy-Authorization")
+			pr.Out.Header.Del("X-Session-Token")
 			pr.Out.Header.Del(g.IdentityHeader())
 			pr.Out.Header.Del(JobHeader)
+			pr.Out.Header.Set("Traceparent", outboundTP)
 			for k, v := range chosenBackend.Headers {
 				pr.Out.Header.Set(k, v)
 			}
@@ -157,5 +273,72 @@ func (g *Gate) serveGatewayRealtime(w http.ResponseWriter, r *http.Request) {
 			})
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(sw, r)
+
+	statusCode := sw.status
+	if statusCode == 0 {
+		statusCode = http.StatusSwitchingProtocols
+	}
+	if g.meter != nil {
+		usage := UsageTokens{Model: chosenTarget.Model}
+		var costUSD *float64
+		if g.meter.pricing != nil {
+			costUSD = g.meter.pricing.CostUSDForBilling(billingMode, chosenTarget.Model, usage)
+		}
+		var quotaSnap *SubscriptionQuotaStatus
+		if g.meter.store != nil {
+			quotaSnap = g.meter.store.recordResponse(responseRecord{
+				Grant:                 grant,
+				Usage:                 usage,
+				CostUSD:               costUSD,
+				BillingMode:           billingMode,
+				Provider:              chosenBackend.Name,
+				Account:               chosenBackend.Account,
+				Model:                 chosenTarget.Model,
+				SubscriptionWindow:    chosenBackend.SubscriptionWindow,
+				EstimatedWindowTokens: chosenBackend.EstimatedWindowTokens,
+				StatusCode:            statusCode,
+				Internal:              caller.internal,
+			})
+		}
+		ev := otlpEvent{
+			Start:        start,
+			End:          time.Now().UTC(),
+			SpanName:     "gen_ai.realtime",
+			TenantID:     grant.TenantID,
+			JobID:        grant.EffectiveJob(),
+			Workstream:   grant.Workstream(),
+			Attempt:      grant.Attempt,
+			Principal:    grant.Principal,
+			DelegatedBy:  grant.DelegatedBy,
+			SessionID:    grant.SessionID,
+			SessionMode:  grant.EffectiveSessionMode(),
+			TraceID:      traceID,
+			SpanID:       spanID,
+			ParentSpanID: parentSpanID,
+			System:       genAISystem(chosenBackend.Name),
+			Model:        chosenTarget.Model,
+			Alias:        aliasName,
+			Requested:    chosenTarget.Model,
+			Served:       chosenTarget.Model,
+			Backend:      chosenBackend.Name,
+			Protocol:     chosenBackend.Protocol,
+			AuthMode:     gatewayAuthMode(chosenBackend),
+			Billing:      billingMode,
+			Account:      chosenBackend.Account,
+			Channel:      GatewayChannel,
+			StatusCode:   statusCode,
+			Usage:        usage,
+			CostUSD:      costUSD,
+		}
+		if quotaSnap != nil {
+			ev.WindowTokens = quotaSnap.TotalTokens
+			ev.WindowEstimatedTokens = quotaSnap.EstimatedWindowTokens
+			ev.WindowSeconds = quotaSnap.WindowSeconds
+			ev.QuotaUsedPct = cloneFloat64Ptr(quotaSnap.EstimatedQuotaUsedPct)
+			ev.CalibrationSamples = quotaSnap.CalibrationSamples
+			ev.Confidence = quotaSnap.Confidence
+		}
+		g.meter.otlp.emit(ev)
+	}
 }
