@@ -3,6 +3,7 @@ package apihttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -593,5 +594,226 @@ func extractStringSliceArg(args map[string]any, primary, fallback string) ([]str
 		return out, nil
 	default:
 		return nil, &RemoteTaskError{Status: http.StatusBadRequest, Code: "invalid_request", Message: primary + " must be a list of relative file paths"}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Provider-agnostic subagent delegation (list_providers & authorization)
+// ---------------------------------------------------------------------------
+
+const maxSubagentModelLen = 128
+
+func parseSubagentProviderArgs(args map[string]any) (provider, model, acpPolicy string, err error) {
+	provider = strings.ToLower(strings.TrimSpace(stringArg(args, "provider")))
+	model = strings.TrimSpace(stringArg(args, "model"))
+	acpPolicy = strings.TrimSpace(firstNonEmpty(stringArg(args, "acp_policy"), stringArg(args, "policy")))
+
+	if provider != "" && !providerSlugRe.MatchString(provider) {
+		return "", "", "", &RemoteTaskError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_provider",
+			Message: fmt.Sprintf("provider %q must be 1-64 alphanumeric, '.', '_' or '-' characters", provider),
+		}
+	}
+	if model != "" {
+		if len(model) > maxSubagentModelLen || containsControlChars(model) {
+			return "", "", "", &RemoteTaskError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_model",
+				Message: "model must be a non-empty string without control characters (max 128 chars)",
+			}
+		}
+	}
+	if acpPolicy != "" {
+		if !providerSlugRe.MatchString(acpPolicy) {
+			return "", "", "", &RemoteTaskError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_request",
+				Message: fmt.Sprintf("acp_policy %q must be 1-64 alphanumeric, '.', '_' or '-' characters", acpPolicy),
+			}
+		}
+	}
+	return provider, model, acpPolicy, nil
+}
+
+func containsControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// deriveSubagentDelegation derives the server-authoritative subagent identity
+// and human delegation attribution strictly from the verified caller principal
+// (never trusting caller-supplied metadata or headers).
+func deriveSubagentDelegation(workstreamID string, caller domain.Principal) (principal, delegatedBy string, groups []string) {
+	subagentID := strings.TrimSpace(workstreamID)
+	if subagentID == "" {
+		subagentID = "subagent"
+	}
+	principal = "bot:" + subagentID
+	groups = slices.Clone(caller.Groups)
+
+	rawSubj := strings.TrimSpace(caller.Subject)
+	rawUser := strings.TrimSpace(caller.Username)
+	if strings.HasPrefix(rawSubj, "bot:") || strings.HasPrefix(rawUser, "bot:") {
+		return principal, "", groups
+	}
+	if cid := strings.TrimSpace(caller.CanonicalID()); strings.HasPrefix(cid, "user:") && len(cid) > len("user:") {
+		delegatedBy = cid
+	}
+	return principal, delegatedBy, groups
+}
+
+// ListSubagentProviders returns all LLM and ACP providers and models authorized
+// for delegated subagent execution for the caller's tenant and principal
+// (spanning org-entitled providers and opted-in personal subscriptions).
+func (s *RemoteTaskService) ListSubagentProviders(ctx context.Context, caller domain.Principal) (map[string]any, error) {
+	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	if err != nil {
+		return nil, err
+	}
+	if s.providerCatalog == nil {
+		return nil, &RemoteTaskError{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "provider_catalog_unavailable",
+			Message: "provider catalog is not configured on this control plane",
+		}
+	}
+	subagentPrincipal, delegatedBy, groups := deriveSubagentDelegation("subagent-discovery", caller)
+	cat, err := s.providerCatalog.ListProviders(ctx, GatewayProvidersRequest{
+		TenantID:    string(tenantID),
+		Principal:   subagentPrincipal,
+		DelegatedBy: delegatedBy,
+		Groups:      groups,
+		SessionMode: sessionModeAutonomous,
+	})
+	if err != nil {
+		return nil, mapCatalogError(s.redactor, err)
+	}
+	if cat.Providers == nil {
+		cat.Providers = map[string][]string{}
+	}
+	entries := cat.Entries
+	if entries == nil {
+		entries = []GatewayProviderEntry{}
+	}
+	out := map[string]any{
+		"tenant_id":    string(tenantID),
+		"delegated_by": delegatedBy,
+		"session_mode": sessionModeAutonomous,
+		"providers":    cat.Providers,
+		"entries":      entries,
+	}
+	scrubbed, _ := s.redactor.ScrubValue(out).(map[string]any)
+	return scrubbed, nil
+}
+
+// authorizeSubagentProvider validates the requested (provider, model) against
+// the caller's authorized tenant/user provider catalog fail-closed when a
+// ProviderCatalog is wired.
+func (s *RemoteTaskService) authorizeSubagentProvider(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	subagentPrincipal, delegatedBy string,
+	groups []string,
+	provider, model string,
+) (string, string, error) {
+	if provider == "" {
+		return "", model, nil
+	}
+	if s.providerCatalog == nil {
+		return provider, model, nil
+	}
+	cat, err := s.providerCatalog.ListProviders(ctx, GatewayProvidersRequest{
+		TenantID:    string(tenantID),
+		Principal:   subagentPrincipal,
+		DelegatedBy: delegatedBy,
+		Groups:      groups,
+		SessionMode: sessionModeAutonomous,
+	})
+	if err != nil {
+		return "", "", mapCatalogError(s.redactor, err)
+	}
+
+	var matched *GatewayProviderEntry
+	for i := range cat.Entries {
+		if strings.EqualFold(strings.TrimSpace(cat.Entries[i].ID), provider) {
+			matched = &cat.Entries[i]
+			break
+		}
+	}
+	var allowedModels []string
+	resolvedProvider := provider
+	if matched != nil {
+		if !matched.Available {
+			return "", "", &RemoteTaskError{
+				Status:  http.StatusForbidden,
+				Code:    "provider_not_authorized",
+				Message: fmt.Sprintf("provider %q is not available for delegated subagent execution", provider),
+			}
+		}
+		resolvedProvider = strings.TrimSpace(matched.ID)
+		allowedModels = matched.Models
+	} else {
+		foundInMap := false
+		for k, models := range cat.Providers {
+			if strings.EqualFold(strings.TrimSpace(k), provider) {
+				resolvedProvider = strings.TrimSpace(k)
+				allowedModels = models
+				foundInMap = true
+				break
+			}
+		}
+		if !foundInMap {
+			return "", "", &RemoteTaskError{
+				Status:  http.StatusForbidden,
+				Code:    "provider_not_authorized",
+				Message: fmt.Sprintf("provider %q is not authorized or not opted in for autonomous subagent delegation for this principal/tenant", provider),
+			}
+		}
+	}
+
+	if model != "" && len(allowedModels) > 0 && !slices.Contains(allowedModels, model) {
+		return "", "", &RemoteTaskError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_model",
+			Message: fmt.Sprintf("model %q is not available on provider %q (allowed: %s)", model, resolvedProvider, strings.Join(allowedModels, ", ")),
+		}
+	}
+	return resolvedProvider, model, nil
+}
+
+func mapCatalogError(redactor *SecretRedactor, err error) *RemoteTaskError {
+	status := http.StatusBadGateway
+	code := "provider_catalog_error"
+	msg := err.Error()
+	if ue, ok := errors.AsType[*UpstreamClientError](err); ok {
+		if ue.Status >= 400 && ue.Status < 600 {
+			status = ue.Status
+		}
+		if ue.Code != "" {
+			code = ue.Code
+		}
+		if ue.Message != "" {
+			msg = ue.Message
+		}
+	} else if se, ok := errors.AsType[*InteractiveSessionError](err); ok {
+		if se.Status >= 400 && se.Status < 600 {
+			status = se.Status
+		}
+		if se.Code != "" {
+			code = se.Code
+		}
+		if se.Message != "" {
+			msg = se.Message
+		}
+	}
+	return &RemoteTaskError{
+		Status:  status,
+		Code:    code,
+		Message: redactor.Scrub(msg),
 	}
 }

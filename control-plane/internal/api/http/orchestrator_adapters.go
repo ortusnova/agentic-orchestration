@@ -152,6 +152,24 @@ func buildCanonicalTaskHatchetInput(req TaskDispatchRequest) map[string]any {
 	input["nested"] = req.Nested
 	input["requires_kvm"] = req.RequiresKVM
 	input["backend"] = backend
+	if prov := strings.TrimSpace(req.Provider); prov != "" {
+		input["provider"] = prov
+	}
+	if mod := strings.TrimSpace(req.Model); mod != "" {
+		input["model"] = mod
+	}
+	if pol := strings.TrimSpace(req.ACPPolicy); pol != "" {
+		input["acp_policy"] = pol
+	}
+	if p := strings.TrimSpace(req.Principal); p != "" {
+		input["principal"] = p
+	}
+	if d := strings.TrimSpace(req.DelegatedBy); d != "" {
+		input["delegated_by"] = d
+	}
+	if len(req.PrincipalGroups) > 0 {
+		input["principal_groups"] = req.PrincipalGroups
+	}
 	if len(req.DesiredWorkerLabels) > 0 {
 		input["desired_worker_labels"] = req.DesiredWorkerLabels
 	}
@@ -179,6 +197,24 @@ func buildCanonicalTaskHatchetInput(req TaskDispatchRequest) map[string]any {
 		if !req.TenantID.IsEmpty() {
 			nested["tenant_id"] = string(req.TenantID)
 		}
+		if prov := strings.TrimSpace(req.Provider); prov != "" {
+			nested["provider"] = prov
+		}
+		if mod := strings.TrimSpace(req.Model); mod != "" {
+			nested["model"] = mod
+		}
+		if pol := strings.TrimSpace(req.ACPPolicy); pol != "" {
+			nested["acp_policy"] = pol
+		}
+		if p := strings.TrimSpace(req.Principal); p != "" {
+			nested["principal"] = p
+		}
+		if d := strings.TrimSpace(req.DelegatedBy); d != "" {
+			nested["delegated_by"] = d
+		}
+		if len(req.PrincipalGroups) > 0 {
+			nested["principal_groups"] = req.PrincipalGroups
+		}
 		input["input"] = nested
 	}
 	return input
@@ -200,6 +236,18 @@ func (d *canonicalHatchetTaskDispatcher) DispatchTask(ctx context.Context, req T
 	}
 	if tenantStr != "" {
 		meta["tenant_id"] = tenantStr
+	}
+	if prov := strings.TrimSpace(req.Provider); prov != "" {
+		meta["provider"] = prov
+	}
+	if mod := strings.TrimSpace(req.Model); mod != "" {
+		meta["model"] = mod
+	}
+	if pol := strings.TrimSpace(req.ACPPolicy); pol != "" {
+		meta["acp_policy"] = pol
+	}
+	if d := strings.TrimSpace(req.DelegatedBy); d != "" {
+		meta["delegated_by"] = d
 	}
 	trigReq := ports.WorkflowTriggerRequest{
 		TenantID:            tenantStr,

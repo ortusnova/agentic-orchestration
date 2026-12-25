@@ -44,6 +44,12 @@ type TaskDispatchRequest struct {
 	DeployEnv           string
 	Nested              bool
 	RequiresKVM         bool
+	Provider            string
+	Model               string
+	ACPPolicy           string
+	Principal           string
+	DelegatedBy         string
+	PrincipalGroups     []string
 	Routing             CapabilityRouting
 	DesiredWorkerLabels map[string]map[string]any
 	Metadata            map[string]string
@@ -147,6 +153,7 @@ type RemoteTaskConfig struct {
 	WorkClassResolver      func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
 	CatalogError           string
 	Dispatcher             TaskDispatcher
+	ProviderCatalog        ACPGatewayClient
 	Events                 TaskEventProvider
 	SignedApprovalVerifier SignedApprovalVerifier
 	SpanEmitter            SpanEmitter
@@ -184,6 +191,7 @@ type RemoteTaskService struct {
 	workClassResolver func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
 	catalogErr        string
 	dispatcher        TaskDispatcher
+	providerCatalog   ACPGatewayClient
 	events            TaskEventProvider
 	signedVerifier    SignedApprovalVerifier
 	spans             SpanEmitter
@@ -238,6 +246,7 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 		workClassResolver: cfg.WorkClassResolver,
 		catalogErr:        strings.TrimSpace(cfg.CatalogError),
 		dispatcher:        cfg.Dispatcher,
+		providerCatalog:   cfg.ProviderCatalog,
 		events:            cfg.Events,
 		signedVerifier:    cfg.SignedApprovalVerifier,
 		spans:             cfg.SpanEmitter,
@@ -424,8 +433,25 @@ func (s *RemoteTaskService) DispatchTask(
 		}
 	}
 
+	provider, model, acpPolicy, err := parseSubagentProviderArgs(args)
+	if err != nil {
+		return nil, err
+	}
+
 	taskID := "rtask-" + randomHexBytes(6)
 	workstreamID := taskID
+
+	subagentPrincipal, delegatedBy, principalGroups := deriveSubagentDelegation(workstreamID, caller)
+	resolvedProvider, resolvedModel, err := s.authorizeSubagentProvider(ctx, tenantID, subagentPrincipal, delegatedBy, principalGroups, provider, model)
+	if err != nil {
+		s.emitSpan(ctx, "remote_mcp.dispatch_task", trace, start, map[string]any{
+			"workclass.id":         wc.ID,
+			"gen_ai.provider.name": provider,
+			"gen_ai.request.model": model,
+			"denied.code":          errorCodeOf(err),
+		}, false, err.Error())
+		return nil, err
+	}
 
 	stampedMeta := map[string]string{}
 	if rawUserMeta, ok := args["metadata"].(map[string]any); ok {
@@ -452,6 +478,27 @@ func (s *RemoteTaskService) DispatchTask(
 	stampedMeta["routing.preferred_backend"] = routing.PreferredBackend
 	stampedMeta["routing.backend"] = effectiveBackend
 	stampedMeta["actor"] = caller.Key()
+	stampedMeta["subagent.principal"] = subagentPrincipal
+	if delegatedBy != "" {
+		stampedMeta["subagent.delegated_by"] = delegatedBy
+	} else {
+		delete(stampedMeta, "subagent.delegated_by")
+	}
+	if resolvedProvider != "" {
+		stampedMeta["subagent.provider"] = resolvedProvider
+	} else {
+		delete(stampedMeta, "subagent.provider")
+	}
+	if resolvedModel != "" {
+		stampedMeta["subagent.model"] = resolvedModel
+	} else {
+		delete(stampedMeta, "subagent.model")
+	}
+	if acpPolicy != "" {
+		stampedMeta["subagent.acp_policy"] = acpPolicy
+	} else {
+		delete(stampedMeta, "subagent.acp_policy")
+	}
 
 	var userInput map[string]any
 	if m, ok := args["input"].(map[string]any); ok {
@@ -476,6 +523,12 @@ func (s *RemoteTaskService) DispatchTask(
 		DeployEnv:           deployEnv,
 		Nested:              nested,
 		RequiresKVM:         requiresKVM,
+		Provider:            resolvedProvider,
+		Model:               resolvedModel,
+		ACPPolicy:           acpPolicy,
+		Principal:           subagentPrincipal,
+		DelegatedBy:         delegatedBy,
+		PrincipalGroups:     principalGroups,
 		Routing:             routing,
 		DesiredWorkerLabels: routing.DesiredWorkerLabels,
 		Metadata:            stampedMeta,
@@ -509,18 +562,31 @@ func (s *RemoteTaskService) DispatchTask(
 	brokerURL := firstNonEmpty(strings.TrimRight(strings.TrimSpace(receipt.BrokerURL), "/"), strings.TrimRight(stringArg(args, "broker_url"), "/"), s.defaultBrokerURL)
 
 	now := s.now()
+	dispatchedEventData := map[string]any{
+		"task_id":         taskID,
+		"workstream_id":   workstreamID,
+		"workclass_id":    wc.ID,
+		"workflow_run_id": receipt.WorkflowRunID,
+		"runtime_class":   routing.RuntimeClass,
+		"backend":         effectiveBackend,
+	}
+	if resolvedProvider != "" {
+		dispatchedEventData["provider"] = resolvedProvider
+	}
+	if resolvedModel != "" {
+		dispatchedEventData["model"] = resolvedModel
+	}
+	if acpPolicy != "" {
+		dispatchedEventData["acp_policy"] = acpPolicy
+	}
+	if delegatedBy != "" {
+		dispatchedEventData["delegated_by"] = delegatedBy
+	}
 	dispatchedEvent := TaskEvent{
 		Seq:   1,
 		Event: "dispatched",
 		Time:  now.Format(time.RFC3339Nano),
-		Data: map[string]any{
-			"task_id":         taskID,
-			"workstream_id":   workstreamID,
-			"workclass_id":    wc.ID,
-			"workflow_run_id": receipt.WorkflowRunID,
-			"runtime_class":   routing.RuntimeClass,
-			"backend":         effectiveBackend,
-		},
+		Data:  dispatchedEventData,
 	}
 
 	metaDoc := map[string]any{
@@ -541,6 +607,10 @@ func (s *RemoteTaskService) DispatchTask(
 		"deploy_env":               deployEnv,
 		"nested":                   nested,
 		"requires_kvm":             requiresKVM,
+		"provider":                 resolvedProvider,
+		"model":                    resolvedModel,
+		"acp_policy":               acpPolicy,
+		"delegated_by":             delegatedBy,
 		"routing":                  routingToMap(routing),
 		"traceparent":              trace.Traceparent(),
 		"trace_id":                 trace.TraceID,
@@ -603,6 +673,10 @@ func (s *RemoteTaskService) DispatchTask(
 				"workclass_id":  wc.ID,
 				"backend":       effectiveBackend,
 				"current_stage": currentStage,
+				"provider":      resolvedProvider,
+				"model":         resolvedModel,
+				"acp_policy":    acpPolicy,
+				"delegated_by":  delegatedBy,
 			},
 		})
 		return txErr
@@ -612,7 +686,7 @@ func (s *RemoteTaskService) DispatchTask(
 	}
 
 	s.PublishEventForTenant(tenantID, taskID, dispatchedEvent)
-	s.emitSpan(ctx, "remote_mcp.dispatch_task", trace, start, map[string]any{
+	spanAttrs := map[string]any{
 		"workstream.id":           workstreamID,
 		"workclass.id":            wc.ID,
 		"routing.runtime_class":   routing.RuntimeClass,
@@ -621,7 +695,17 @@ func (s *RemoteTaskService) DispatchTask(
 		"routing.requires_kvm":    requiresKVM,
 		"hatchet.workflow_run_id": receipt.WorkflowRunID,
 		"deploy.env":              deployEnv,
-	}, true, "")
+	}
+	if resolvedProvider != "" {
+		spanAttrs["gen_ai.provider.name"] = resolvedProvider
+	}
+	if resolvedModel != "" {
+		spanAttrs["gen_ai.request.model"] = resolvedModel
+	}
+	if delegatedBy != "" {
+		spanAttrs["subagent.delegated_by"] = delegatedBy
+	}
+	s.emitSpan(ctx, "remote_mcp.dispatch_task", trace, start, spanAttrs, true, "")
 
 	s.log.Info("remote task dispatched",
 		slog.String("task_id", taskID),
@@ -1021,6 +1105,10 @@ func (s *RemoteTaskService) formatTask(ws domain.Workstream) map[string]any {
 		"deploy_env":       stringMeta(meta, "deploy_env"),
 		"nested":           boolMeta(meta, "nested"),
 		"requires_kvm":     boolMeta(meta, "requires_kvm"),
+		"provider":         stringMeta(meta, "provider"),
+		"model":            stringMeta(meta, "model"),
+		"acp_policy":       stringMeta(meta, "acp_policy"),
+		"delegated_by":     stringMeta(meta, "delegated_by"),
 		"routing":          routingVal,
 		"target_paths":     targetPathsVal,
 		"traceparent":      stringMeta(meta, "traceparent"),

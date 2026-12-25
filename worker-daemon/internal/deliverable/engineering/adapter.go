@@ -94,13 +94,22 @@ type StorySpec struct {
 	BaseBranch         string `json:"base_branch"`
 	Branch             string `json:"branch"`
 	Title              string `json:"title"`
+	Prompt             string `json:"prompt,omitempty"`
 	AcceptanceCriteria string `json:"acceptance_criteria,omitempty"`
-	ReviewMode         string `json:"review_mode,omitempty"` // "", "criteria", "ui", "human"
-	RequireCI          bool   `json:"require_ci,omitempty"`
-	AutoMerge          bool   `json:"auto_merge,omitempty"`
-	MergeStrategy      string `json:"merge_strategy,omitempty"`
-	ResumeSnapshotRef  string `json:"resume_snapshot_ref,omitempty"`
-	ResumeFromWorkerID string `json:"resume_from_worker_id,omitempty"`
+	// Provider, Model, and ACPPolicy allow delegated subagent tasks to target
+	// any provider/model exposed by acp-gateway (acp-sub or pi-http).
+	Provider           string   `json:"provider,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	ACPPolicy          string   `json:"acp_policy,omitempty"`
+	Principal          string   `json:"principal,omitempty"`
+	DelegatedBy        string   `json:"delegated_by,omitempty"`
+	PrincipalGroups    []string `json:"principal_groups,omitempty"`
+	ReviewMode         string   `json:"review_mode,omitempty"` // "", "criteria", "ui", "human"
+	RequireCI          bool     `json:"require_ci,omitempty"`
+	AutoMerge          bool     `json:"auto_merge,omitempty"`
+	MergeStrategy      string   `json:"merge_strategy,omitempty"`
+	ResumeSnapshotRef  string   `json:"resume_snapshot_ref,omitempty"`
+	ResumeFromWorkerID string   `json:"resume_from_worker_id,omitempty"`
 	// RemoteDir, when set, is the worker's checkout the branch is pushed
 	// from, and through which a review note is read.
 	RemoteDir string `json:"remote_dir,omitempty"`

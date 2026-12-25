@@ -579,6 +579,9 @@ func (h *mcpHandler) dispatchTool(
 			Limit:     limit,
 		})
 
+	case "list_providers":
+		return h.svc.ListSubagentProviders(ctx, caller)
+
 	default:
 		return nil, &RemoteTaskError{Status: http.StatusBadRequest, Code: "unknown_tool", Message: fmt.Sprintf("unknown tool %q", toolName)}
 	}
@@ -754,6 +757,9 @@ func mcpToolDescriptors(mode mcpEndpointMode) []map[string]any {
 				"nested":                 map[string]any{"type": "boolean", "default": false, "description": "True for nested VM workloads; routes exclusively to smolvm."},
 				"requires_kvm":           map[string]any{"type": "boolean", "default": false, "description": "True when KVM is required; routes exclusively to smolvm."},
 				"backend":                map[string]any{"type": "string", "description": "Optional sandbox backend (smolvm, k8s-sandbox, gvisor)."},
+				"provider":               map[string]any{"type": "string", "description": "Optional logical provider ID for subagent execution (from list_providers, e.g. antigravity, anthropic, openai, bedrock, local)."},
+				"model":                  map[string]any{"type": "string", "description": "Optional model ID or logical alias supported by the selected provider."},
+				"acp_policy":             map[string]any{"type": "string", "description": "Optional ACP routing policy name (e.g. build, review) when provider is omitted."},
 				"deploy_env":             map[string]any{"type": "string", "description": "Target deploy_env."},
 				"estimated_usd":          map[string]any{"type": "number", "description": "Estimated USD spend checked against budget.max_usd."},
 				"max_usd":                map[string]any{"type": "number", "description": "Requested max USD bound."},
@@ -854,6 +860,20 @@ func mcpToolDescriptors(mode mcpEndpointMode) []map[string]any {
 					"nested":    map[string]any{"type": "boolean", "description": "Filter by nested capability flag."},
 					"limit":     map[string]any{"type": "integer", "default": 50, "description": "Maximum tasks to return (1..500)."},
 				},
+			},
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+		},
+		{
+			"name":        "list_providers",
+			"description": "List all LLM and ACP providers and models authorized for delegated subagent execution for the caller's tenant and principal (including org-entitled providers and opted-in personal subscriptions).",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
 			},
 			"annotations": map[string]any{
 				"readOnlyHint":    true,

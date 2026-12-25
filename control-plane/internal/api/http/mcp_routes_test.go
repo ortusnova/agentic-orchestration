@@ -297,3 +297,234 @@ func TestMCPWorkstreamUnifiedAndErrorSecretRedaction(t *testing.T) {
 		t.Fatalf("workstream spawned on /mcp/workstream not visible on /mcp/remote: code=%d body=%s", recRemoteStatus.Code, recRemoteStatus.Body.String())
 	}
 }
+
+type stubSubagentCatalog struct {
+	mu      sync.Mutex
+	reqs    []GatewayProvidersRequest
+	catalog GatewayCatalogResponse
+	err     error
+}
+
+func (c *stubSubagentCatalog) ListProviders(_ context.Context, req GatewayProvidersRequest) (GatewayCatalogResponse, error) {
+	c.mu.Lock()
+	c.reqs = append(c.reqs, req)
+	cat := c.catalog
+	err := c.err
+	c.mu.Unlock()
+	return cat, err
+}
+
+func (c *stubSubagentCatalog) ConnectProvider(_ context.Context, _ GatewayConnectProviderRequest) (map[string]any, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *stubSubagentCatalog) RevokeProvider(_ context.Context, _ GatewayRevokeProviderRequest) (map[string]any, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestMCPRemoteSubagentProviderDiscoveryAndDelegation(t *testing.T) {
+	st := newTestStore(t)
+	auth := newTestAuthenticator(t)
+	wcCat := newDefaultWorkClassCatalog(t)
+	disp := &stubDispatcher{liveStatus: map[string]TaskLiveStatus{}}
+	provCat := &stubSubagentCatalog{
+		catalog: GatewayCatalogResponse{
+			Providers: map[string][]string{
+				"antigravity": {"gemini-4-neon-high", "claude-opus-5-5-high"},
+				"anthropic":   {"claude-opus-5-5"},
+				"local":       {"qwen3-coder"},
+			},
+			Entries: []GatewayProviderEntry{
+				{
+					ID:              "antigravity",
+					Adapter:         "acp-sub",
+					Driver:          "agy",
+					Scope:           "personal",
+					BillingMode:     "subscription",
+					Models:          []string{"gemini-4-neon-high", "claude-opus-5-5-high"},
+					Available:       true,
+					CredentialOwner: "user:op-token",
+					Delegated:       true,
+				},
+				{
+					ID:          "anthropic",
+					Adapter:     "pi-http",
+					Driver:      "pi-http",
+					Scope:       "org",
+					BillingMode: "api",
+					Models:      []string{"claude-opus-5-5"},
+					Available:   true,
+				},
+				{
+					ID:          "local",
+					Adapter:     "pi-http",
+					Driver:      "pi-http",
+					Scope:       "org",
+					BillingMode: "local",
+					Models:      []string{"qwen3-coder"},
+					Available:   true,
+				},
+			},
+		},
+	}
+
+	svc := NewRemoteTaskService(RemoteTaskConfig{
+		Store:           st,
+		Catalog:         wcCat,
+		Dispatcher:      disp,
+		ProviderCatalog: provCat,
+	})
+
+	mux := http.NewServeMux()
+	RegisterMCPRoutes(mux, auth, MCPRouteDeps{RemoteTasks: svc})
+
+	// 1. tools/list advertises list_providers and provider/model args on dispatch_task.
+	recTools := callMCP(t, mux, "/mcp/remote", "op-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/list",
+	}, nil)
+	if recTools.Code != http.StatusOK {
+		t.Fatalf("tools/list status=%d body=%s", recTools.Code, recTools.Body.String())
+	}
+	if !strings.Contains(recTools.Body.String(), `"list_providers"`) {
+		t.Fatalf("tools/list missing list_providers: %s", recTools.Body.String())
+	}
+	for _, field := range []string{`"provider"`, `"model"`, `"acp_policy"`} {
+		if !strings.Contains(recTools.Body.String(), field) {
+			t.Fatalf("dispatch_task schema missing %s: %s", field, recTools.Body.String())
+		}
+	}
+
+	// 2. list_providers returns all authorized providers/models under autonomous delegation mode.
+	recList := callMCP(t, mux, "/mcp/remote", "op-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "list_providers",
+			"arguments": map[string]any{},
+		},
+	}, nil)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("list_providers status=%d body=%s", recList.Code, recList.Body.String())
+	}
+	var listRPC struct {
+		Result struct {
+			StructuredContent struct {
+				SessionMode string              `json:"session_mode"`
+				DelegatedBy string              `json:"delegated_by"`
+				Providers   map[string][]string `json:"providers"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listRPC); err != nil {
+		t.Fatalf("decode list_providers: %v", err)
+	}
+	if listRPC.Result.StructuredContent.SessionMode != "autonomous" {
+		t.Fatalf("session_mode = %q, want autonomous", listRPC.Result.StructuredContent.SessionMode)
+	}
+	if !strings.HasPrefix(listRPC.Result.StructuredContent.DelegatedBy, "user:") {
+		t.Fatalf("expected user:* delegated_by, got %q", listRPC.Result.StructuredContent.DelegatedBy)
+	}
+	if len(listRPC.Result.StructuredContent.Providers) != 3 {
+		t.Fatalf("providers = %+v, want 3 providers", listRPC.Result.StructuredContent.Providers)
+	}
+
+	// 3. dispatch_task works for any authorized provider/model (acp-sub antigravity AND pi-http anthropic),
+	//    ignores spoofed metadata delegation keys, and populates Hatchet input cleanly.
+	for idx, tc := range []struct {
+		provider string
+		model    string
+		policy   string
+	}{
+		{provider: "antigravity", model: "gemini-4-neon-high", policy: "review"},
+		{provider: "anthropic", model: "claude-opus-5-5", policy: "build"},
+		{provider: "local", model: "qwen3-coder"},
+	} {
+		rec := callMCP(t, mux, "/mcp/remote", "op-token", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      10 + idx,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "dispatch_task",
+				"arguments": map[string]any{
+					"workclass":  "research-spike",
+					"title":      "Subagent on " + tc.provider,
+					"prompt":     "Inspect the repository and report findings.",
+					"provider":   tc.provider,
+					"model":      tc.model,
+					"acp_policy": tc.policy,
+					"metadata": map[string]any{
+						"subagent.delegated_by": "user:spoofed-victim",
+						"subagent.provider":     "spoofed-provider",
+					},
+				},
+			},
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("dispatch_task(%s/%s) status=%d body=%s", tc.provider, tc.model, rec.Code, rec.Body.String())
+		}
+		gotReq := disp.dispatched[len(disp.dispatched)-1]
+		if gotReq.Provider != tc.provider || gotReq.Model != tc.model || gotReq.ACPPolicy != tc.policy {
+			t.Fatalf("dispatched request mismatch: got (%q, %q, %q), want (%q, %q, %q)",
+				gotReq.Provider, gotReq.Model, gotReq.ACPPolicy, tc.provider, tc.model, tc.policy)
+		}
+		if gotReq.DelegatedBy == "user:spoofed-victim" || !strings.HasPrefix(gotReq.DelegatedBy, "user:") {
+			t.Fatalf("delegated_by must be server-derived caller, got %q", gotReq.DelegatedBy)
+		}
+		if gotReq.Metadata["subagent.delegated_by"] != gotReq.DelegatedBy || gotReq.Metadata["subagent.provider"] != tc.provider {
+			t.Fatalf("authoritative subagent metadata overwritten: %+v", gotReq.Metadata)
+		}
+
+		// Verify Hatchet payload builder propagates provider, model, acp_policy, principal, delegated_by.
+		hIn := buildCanonicalTaskHatchetInput(gotReq)
+		nested, _ := hIn["input"].(map[string]any)
+		if hIn["provider"] != tc.provider || nested["provider"] != tc.provider {
+			t.Fatalf("hatchet input missing provider %q: top=%v nested=%v", tc.provider, hIn["provider"], nested["provider"])
+		}
+		if hIn["model"] != tc.model || nested["model"] != tc.model {
+			t.Fatalf("hatchet input missing model %q: top=%v nested=%v", tc.model, hIn["model"], nested["model"])
+		}
+		if nested["delegated_by"] != gotReq.DelegatedBy || nested["principal"] != gotReq.Principal {
+			t.Fatalf("hatchet nested input missing delegation identity: %+v", nested)
+		}
+	}
+
+	// 4. Unauthorized / unconfigured provider fails closed 403 provider_not_authorized.
+	recDenied := callMCP(t, mux, "/mcp/remote", "op-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      30,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "dispatch_task",
+			"arguments": map[string]any{
+				"workclass": "research-spike",
+				"title":     "Denied provider",
+				"provider":  "openai",
+			},
+		},
+	}, nil)
+	if recDenied.Code != http.StatusForbidden || !strings.Contains(recDenied.Body.String(), "provider_not_authorized") {
+		t.Fatalf("expected 403 provider_not_authorized, got %d: %s", recDenied.Code, recDenied.Body.String())
+	}
+
+	// 5. Disallowed model on authorized provider fails closed 400 invalid_model.
+	recBadModel := callMCP(t, mux, "/mcp/remote", "op-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      31,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "dispatch_task",
+			"arguments": map[string]any{
+				"workclass": "research-spike",
+				"title":     "Invalid model",
+				"provider":  "antigravity",
+				"model":     "nonexistent-model-99",
+			},
+		},
+	}, nil)
+	if recBadModel.Code != http.StatusBadRequest || !strings.Contains(recBadModel.Body.String(), "invalid_model") {
+		t.Fatalf("expected 400 invalid_model, got %d: %s", recBadModel.Code, recBadModel.Body.String())
+	}
+}
