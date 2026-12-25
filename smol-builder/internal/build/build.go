@@ -50,23 +50,44 @@ type Options struct {
 	// Target selects the Sandbox Factory target backend ("smolvm",
 	// "oci-archive", or a custom registered target). Empty defaults to "smolvm".
 	Target string
+	// Platform optionally selects the OCI build target platform
+	// ("linux/amd64" or "linux/arm64"). Empty uses the host engine default.
+	Platform string
+}
+
+// ValidatePlatform validates an optional OCI platform string fail-closed.
+func ValidatePlatform(raw string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	switch p {
+	case "", "linux/amd64", "linux/arm64":
+		return p, nil
+	default:
+		return "", fmt.Errorf("unsupported platform %q (supported: linux/amd64, linux/arm64)", raw)
+	}
 }
 
 // Report describes a finished build.
 type Report struct {
 	// Target is the Sandbox Factory target that packaged the artifact.
 	Target string `json:"target,omitempty"`
+	// Platform is the OCI target platform when explicitly selected.
+	Platform string `json:"platform,omitempty"`
 	// Layers is the applied layer list, in order: base, library layers,
 	// then "project" when there is a project layer.
 	Layers []string `json:"layers"`
 	// Image is the last chain step's tag.
 	Image string `json:"image"`
 	// Reused lists the steps that already existed in the engine.
-	Reused     []string `json:"reused"`
-	Pack       string   `json:"pack"`
-	PackSHA256 string   `json:"pack_sha256"`
-	PackBytes  int64    `json:"pack_bytes"`
-	Timings    Timings  `json:"timings"`
+	Reused []string `json:"reused"`
+	// Target-neutral artifact fields.
+	ArtifactPath   string `json:"artifact_path,omitempty"`
+	ArtifactSHA256 string `json:"artifact_sha256,omitempty"`
+	ArtifactBytes  int64  `json:"artifact_bytes,omitempty"`
+	// Backward-compatible pack aliases.
+	Pack       string  `json:"pack"`
+	PackSHA256 string  `json:"pack_sha256"`
+	PackBytes  int64   `json:"pack_bytes"`
+	Timings    Timings `json:"timings"`
 }
 
 // Timings are wall-clock seconds per build phase.
@@ -171,6 +192,10 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	platform, err := ValidatePlatform(opts.Platform)
+	if err != nil {
+		return nil, err
+	}
 
 	output, err := filepath.Abs(opts.Output)
 	if err != nil {
@@ -210,11 +235,11 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	}
 	eng := engine{name: engineName, run: b.Run}
 
-	report := &Report{Reused: []string{}, Timings: Timings{Layers: map[string]float64{}}}
+	report := &Report{Platform: platform, Reused: []string{}, Timings: Timings{Layers: map[string]float64{}}}
 	prev := ""
 	for _, step := range steps {
 		report.Layers = append(report.Layers, step.Name)
-		secs, reused, err := b.buildStep(ctx, eng, step, prev)
+		secs, reused, err := b.buildStep(ctx, eng, step, prev, platform)
 		if err != nil {
 			return nil, fmt.Errorf("layer %s: %w", step.Name, err)
 		}
@@ -230,7 +255,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	t := time.Now()
 	archive := filepath.Join(work, "image.tar")
 	b.logf("saving %s", last.Tag)
-	if err := eng.save(ctx, last.Tag, archive); err != nil {
+	if err := eng.save(ctx, last.Tag, archive, tgt.Name()); err != nil {
 		return nil, fmt.Errorf("saving %s: %w", last.Tag, err)
 	}
 	cfg, err := eng.config(ctx, last.Tag)
@@ -241,6 +266,7 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 
 	pkgRes, err := tgt.Package(ctx, factory.PackageRequest{
 		Engine:      engineName,
+		Platform:    platform,
 		ImageTag:    last.Tag,
 		ArchivePath: archive,
 		OutputPath:  output,
@@ -256,10 +282,14 @@ func (b *Builder) Build(ctx context.Context, opts Options) (*Report, error) {
 	if report.Target == "" {
 		report.Target = tgt.Name()
 	}
-	report.Pack = pkgRes.ArtifactPath
-	if report.Pack == "" {
-		report.Pack = output
+	artifactPath := pkgRes.ArtifactPath
+	if artifactPath == "" {
+		artifactPath = output
 	}
+	report.ArtifactPath = artifactPath
+	report.ArtifactSHA256 = pkgRes.SHA256
+	report.ArtifactBytes = pkgRes.Bytes
+	report.Pack = artifactPath
 	report.PackSHA256 = pkgRes.SHA256
 	report.PackBytes = pkgRes.Bytes
 	report.Timings.Builder = pkgRes.BuilderSecs
@@ -292,7 +322,7 @@ func (b *Builder) resolve(work string, opts Options) ([]stack.Step, error) {
 	return stack.Resolve(lib, def)
 }
 
-func (b *Builder) buildStep(ctx context.Context, eng engine, step stack.Step, base string) (float64, bool, error) {
+func (b *Builder) buildStep(ctx context.Context, eng engine, step stack.Step, base, platform string) (float64, bool, error) {
 	ok, err := eng.exists(ctx, step.Tag)
 	if err != nil {
 		return 0, false, err
@@ -303,7 +333,7 @@ func (b *Builder) buildStep(ctx context.Context, eng engine, step stack.Step, ba
 	}
 	b.logf("%s: building %s", step.Name, step.Tag)
 	t := time.Now()
-	if err := eng.build(ctx, step.Tag, base, step.Dockerfile, step.Context); err != nil {
+	if err := eng.build(ctx, step.Tag, base, step.Dockerfile, step.Context, platform); err != nil {
 		return 0, false, err
 	}
 	return seconds(t), false, nil

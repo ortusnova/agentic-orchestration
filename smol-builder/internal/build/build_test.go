@@ -348,13 +348,16 @@ func TestBuildCommandSequence(t *testing.T) {
 	}
 	sum := sha256.Sum256(data)
 	wantReport := &Report{
-		Target:     TargetSmolvm,
-		Layers:     []string{"base", "go", "project"},
-		Image:      project.Tag,
-		Reused:     []string{},
-		Pack:       f.output,
-		PackSHA256: hex.EncodeToString(sum[:]),
-		PackBytes:  int64(len(data)),
+		Target:         TargetSmolvm,
+		Layers:         []string{"base", "go", "project"},
+		Image:          project.Tag,
+		Reused:         []string{},
+		ArtifactPath:   f.output,
+		ArtifactSHA256: hex.EncodeToString(sum[:]),
+		ArtifactBytes:  int64(len(data)),
+		Pack:           f.output,
+		PackSHA256:     hex.EncodeToString(sum[:]),
+		PackBytes:      int64(len(data)),
 	}
 	got := *report
 	got.Timings = Timings{}

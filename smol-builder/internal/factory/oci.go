@@ -22,6 +22,7 @@ const OCIArchiveName = "oci-archive"
 // can verify archive integrity and preserve image Env and WorkingDir.
 type OCIArchiveMeta struct {
 	Target     string   `json:"target"`
+	Platform   string   `json:"platform,omitempty"`
 	ImageTag   string   `json:"image_tag"`
 	Env        []string `json:"env"`
 	WorkingDir string   `json:"working_dir"`
@@ -108,6 +109,7 @@ func (OCIArchiveTarget) Package(ctx context.Context, req PackageRequest) (*Packa
 	}
 	meta := OCIArchiveMeta{
 		Target:     OCIArchiveName,
+		Platform:   req.Platform,
 		ImageTag:   req.ImageTag,
 		Env:        env,
 		WorkingDir: req.ImageConfig.WorkingDir,
@@ -148,12 +150,43 @@ func (OCIArchiveTarget) Package(ctx context.Context, req PackageRequest) (*Packa
 		return nil, err
 	}
 
+	// Preserve any existing output archive so the two-file (archive + meta)
+	// commit can roll back atomically if committing metadata fails.
+	var backupArchivePath string
+	if _, statErr := os.Lstat(req.OutputPath); statErr == nil {
+		backupFile, berr := os.CreateTemp(outDir, "."+filepath.Base(req.OutputPath)+".*.bak")
+		if berr != nil {
+			return nil, fmt.Errorf("oci-archive: preparing atomic rollback slot: %w", berr)
+		}
+		backupArchivePath = backupFile.Name()
+		_ = backupFile.Close()
+		_ = os.Remove(backupArchivePath)
+		if err := os.Link(req.OutputPath, backupArchivePath); err != nil {
+			// Fallback to copy when hardlinks are unsupported on the filesystem.
+			if cerr := copyFileExact(backupArchivePath, req.OutputPath); cerr != nil {
+				return nil, fmt.Errorf("oci-archive: snapshot previous archive for atomic commit: %w", cerr)
+			}
+		}
+		defer func() {
+			if backupArchivePath != "" {
+				_ = os.Remove(backupArchivePath)
+			}
+		}()
+	}
+
 	if err := os.Rename(tmpArchivePath, req.OutputPath); err != nil {
 		return nil, fmt.Errorf("oci-archive: committing archive %s: %w", req.OutputPath, err)
 	}
 	committedArchive = true
 
-	if err := os.Rename(tmpMetaPath, metaPath); err != nil {
+	if err := commitMetaRename(tmpMetaPath, metaPath); err != nil {
+		// Roll back req.OutputPath atomically so archive and meta never diverge.
+		if backupArchivePath != "" {
+			_ = os.Rename(backupArchivePath, req.OutputPath)
+			backupArchivePath = ""
+		} else {
+			_ = os.Remove(req.OutputPath)
+		}
 		return nil, fmt.Errorf("oci-archive: committing metadata %s: %w", metaPath, err)
 	}
 	committedMeta = true
@@ -169,6 +202,28 @@ func (OCIArchiveTarget) Package(ctx context.Context, req PackageRequest) (*Packa
 		Bytes:        size,
 		PackageSecs:  math.Round(time.Since(start).Seconds()*10) / 10,
 	}, nil
+}
+
+// commitMetaRename is a test hook over os.Rename for verifying atomic
+// rollback when metadata commit fails after archive commit.
+var commitMetaRename = os.Rename
+
+func copyFileExact(dstPath, srcPath string) error {
+	src, err := os.Open(srcPath) //nolint:gosec // operator output path
+	if err != nil {
+		return err
+	}
+	defer src.Close()                                                          //nolint:errcheck // read-only
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // temp backup path in outDir
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return dst.Close()
 }
 
 // copyWithContext streams from src to dst while checking ctx cancellation

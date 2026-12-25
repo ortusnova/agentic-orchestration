@@ -133,7 +133,57 @@ func resolveInRepo(repo, rel string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", errors.New("not a regular file")
 	}
+	contextDir := filepath.Dir(real)
+	if err := validateBuildContextNoEscape(root, contextDir); err != nil {
+		return "", err
+	}
 	return real, nil
+}
+
+// validateBuildContextNoEscape verifies that the build-context directory and
+// every symlink inside it resolve strictly within repoRoot, preventing build
+// context symlink escapes outside the repository.
+func validateBuildContextNoEscape(repoRoot, contextDir string) error {
+	realCtx, err := filepath.EvalSymlinks(contextDir)
+	if err != nil {
+		return fmt.Errorf("build context: %w", err)
+	}
+	relCtx, err := filepath.Rel(repoRoot, realCtx)
+	if err != nil || (relCtx != "." && !filepath.IsLocal(relCtx)) {
+		return fmt.Errorf("build context: %w", errOutsideRepo)
+	}
+	return filepath.WalkDir(realCtx, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		// Reject symlinks whose targets resolve outside repoRoot (including
+		// dangling symlinks whose lexical destination leaves repoRoot).
+		resolved, evalErr := filepath.EvalSymlinks(p)
+		if evalErr != nil {
+			linkTarget, readErr := os.Readlink(p)
+			if readErr != nil {
+				return fmt.Errorf("build context symlink %q: %w", p, evalErr)
+			}
+			dest := linkTarget
+			if !filepath.IsAbs(dest) {
+				dest = filepath.Join(filepath.Dir(p), dest)
+			}
+			dest = filepath.Clean(dest)
+			relDest, relErr := filepath.Rel(repoRoot, dest)
+			if relErr != nil || (relDest != "." && !filepath.IsLocal(relDest)) {
+				return fmt.Errorf("build context symlink %q: %w", p, errOutsideRepo)
+			}
+			return nil
+		}
+		relTarget, relErr := filepath.Rel(repoRoot, resolved)
+		if relErr != nil || (relTarget != "." && !filepath.IsLocal(relTarget)) {
+			return fmt.Errorf("build context symlink %q: %w", p, errOutsideRepo)
+		}
+		return nil
+	})
 }
 
 // checkProjectHeader requires the Dockerfile's first two instructions to be

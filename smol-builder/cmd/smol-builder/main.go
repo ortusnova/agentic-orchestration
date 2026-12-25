@@ -22,7 +22,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/smol-builder/internal/build"
 )
 
-const usage = "usage: smol-builder build --repo <dir> --output <file> [--layers <dir>] [--target <name>]"
+const usage = "usage: smol-builder build --repo <dir> --output <file> [--layers <dir>] [--target <name>] [--platform <os/arch>]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -52,6 +52,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, b packBui
 	fs.StringVar(&opts.Output, "output", "", "path to write the pack to")
 	fs.StringVar(&opts.LayersDir, "layers", "", "layer library directory (default: the shipped library)")
 	fs.StringVar(&opts.Target, "target", build.DefaultTarget, "sandbox factory target backend (smolvm, oci-archive)")
+	fs.StringVar(&opts.Platform, "platform", "", "optional OCI target platform (linux/amd64, linux/arm64)")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

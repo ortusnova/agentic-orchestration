@@ -45,8 +45,11 @@ func (e engine) exists(ctx context.Context, tag string) (bool, error) {
 	}
 }
 
-func (e engine) build(ctx context.Context, tag, base, dockerfile, context string) error {
+func (e engine) build(ctx context.Context, tag, base, dockerfile, context, platform string) error {
 	args := []string{"build", "-t", tag}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
 	if base != "" {
 		args = append(args, "--build-arg", "BASE="+base)
 	}
@@ -54,7 +57,11 @@ func (e engine) build(ctx context.Context, tag, base, dockerfile, context string
 	return e.run.Run(ctx, e.name, args...)
 }
 
-func (e engine) save(ctx context.Context, tag, archive string) error {
+func (e engine) save(ctx context.Context, tag, archive, targetName string) error {
+	if targetName == factory.OCIArchiveName {
+		// Emit a true OCI Image Layout archive (not docker-archive).
+		return e.run.Run(ctx, e.name, "save", "--format", "oci-archive", "-o", archive, tag)
+	}
 	if e.name == "podman" {
 		return e.run.Run(ctx, e.name, "save", "--format", "docker-archive", "-o", archive, tag)
 	}

@@ -90,13 +90,12 @@ func TestLatestLayerPins(t *testing.T) {
 		lookup func(df dockerfile) (latest.Version, error)
 	}
 	checks := map[string]check{
-		"OPENCODE_VERSION": {"opencode", nil},
-		"UV_VERSION":       {"uv", nil},
-		"GO_VERSION":       {"go", func(dockerfile) (latest.Version, error) { return c.GoStable(ctx) }},
-		"NODE_VERSION":     {"node", func(dockerfile) (latest.Version, error) { return c.NodeLTS(ctx) }},
-		"PYTHON_VERSION":   {"cpython", func(dockerfile) (latest.Version, error) { return c.CPython(ctx) }},
-		"RUSTUP_VERSION":   {"rustup", func(dockerfile) (latest.Version, error) { return c.RustupStable(ctx) }},
-		"RUST_TOOLCHAIN":   {"rust", func(dockerfile) (latest.Version, error) { return c.RustStable(ctx) }},
+		"UV_VERSION":     {"uv", nil},
+		"GO_VERSION":     {"go", func(dockerfile) (latest.Version, error) { return c.GoStable(ctx) }},
+		"NODE_VERSION":   {"node", func(dockerfile) (latest.Version, error) { return c.NodeLTS(ctx) }},
+		"PYTHON_VERSION": {"cpython", func(dockerfile) (latest.Version, error) { return c.CPython(ctx) }},
+		"RUSTUP_VERSION": {"rustup", func(dockerfile) (latest.Version, error) { return c.RustupStable(ctx) }},
+		"RUST_TOOLCHAIN": {"rust", func(dockerfile) (latest.Version, error) { return c.RustStable(ctx) }},
 	}
 	for arg, ck := range checks {
 		if ck.lookup == nil {
@@ -114,7 +113,7 @@ func TestLatestLayerPins(t *testing.T) {
 	seen := map[string]bool{}
 	for _, df := range readDockerfiles(t) {
 		for arg, pinned := range df.args {
-			if strings.HasSuffix(arg, "_SHA256") {
+			if strings.HasSuffix(arg, "_SHA256") || strings.Contains(arg, "_SHA256_") || arg == "TARGETARCH" {
 				continue
 			}
 			ck, ok := checks[arg]
