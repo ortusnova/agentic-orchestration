@@ -316,12 +316,23 @@ func TestACPGatewayExecutorTunnelAndHTTPEndToEnd(t *testing.T) {
 			tokFile := filepath.Join(t.TempDir(), "token")
 			writeFile(t, tokFile, "ctl-secret\n")
 
+			fb := &fakemachine.Backend{Dir: t.TempDir()}
 			exec := &ACPGatewayExecutor{
 				GatewayURL:  gw.srv.URL,
 				TokenFile:   tokFile,
 				WorkerID:    "worker-gpu-1",
 				Policy:      "build",
 				SandboxMode: mode,
+				MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, spec StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
+					m, err := fb.Create(ctx, machine.Spec{Name: "test-" + spec.StoryID + "-" + mode})
+					if err != nil {
+						return nil, nil, err
+					}
+					return m, func() {
+						_ = m.Stop(context.Background())
+						_ = m.Delete(context.Background())
+					}, nil
+				},
 			}
 			if mode == protocol.SandboxTunnelModeHTTP {
 				exec.ListenAddr = "127.0.0.1:0"
@@ -386,14 +397,25 @@ done
 			t.Fatal(err)
 		}
 
+		fb := &fakemachine.Backend{Dir: t.TempDir()}
 		exec := &ACPGatewayExecutor{
 			GatewayURL:      gw.srv.URL,
 			ControlToken:    "ctl-fb",
-			WorkerID:        "p1",
+			WorkerID:        "worker-1",
 			SandboxMode:     protocol.SandboxTunnelModeHTTP,
 			ListenAddr:      "127.0.0.1:0",
 			AdvertiseHost:   "127.0.0.1",
 			FallbackCommand: []string{fbScript},
+			MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, spec StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
+				m, err := fb.Create(ctx, machine.Spec{Name: "fb-" + spec.StoryID})
+				if err != nil {
+					return nil, nil, err
+				}
+				return m, func() {
+					_ = m.Stop(context.Background())
+					_ = m.Delete(context.Background())
+				}, nil
+			},
 		}
 		ws, spec, space := prepareStoryRepo(t)
 		out, err := exec.RunSession(context.Background(), ws, spec, space)
@@ -416,13 +438,24 @@ done
 		gw.breakerStop = protocol.StopQuotaExceeded
 		gw.mu.Unlock()
 
+		fb := &fakemachine.Backend{Dir: t.TempDir()}
 		exec := &ACPGatewayExecutor{
 			GatewayURL:    gw.srv.URL,
 			ControlToken:  "ctl-503",
-			WorkerID:      "p1",
+			WorkerID:      "worker-1",
 			SandboxMode:   protocol.SandboxTunnelModeHTTP,
 			ListenAddr:    "127.0.0.1:0",
 			AdvertiseHost: "127.0.0.1",
+			MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, spec StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
+				m, err := fb.Create(ctx, machine.Spec{Name: "breaker-" + spec.StoryID})
+				if err != nil {
+					return nil, nil, err
+				}
+				return m, func() {
+					_ = m.Stop(context.Background())
+					_ = m.Delete(context.Background())
+				}, nil
+			},
 		}
 		adapter := &Adapter{
 			Workspaces: &GitWorkspaces{Root: t.TempDir()},

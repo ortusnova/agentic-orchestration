@@ -740,16 +740,29 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 		t.Fatalf("local fake-git SCM = %+v, want direct anonymous mode targeting http://fake-git:8091", localSCM)
 	}
 
-	// Custom https:// forge without ForgeTokenFile stays fail-closed (AllowAnonymous=false).
+	// Self-hosted https:// forge MUST stay egress-routed (no raw worker bypass).
 	httpsCfg := baseCfg
 	hHTTPS := *baseCfg.Hatchet
-	hHTTPS.ForgeAPIURL = "https://git.example.test"
+	hHTTPS.ForgeAPIURL = "https://git.example.test/api/v1"
+	hHTTPS.ForgeGitURL = "https://git.example.test"
 	httpsCfg.Hatchet = &hHTTPS
 	httpsSCM, err := buildHatchetSCM(httpsCfg, nil, &http.Client{}, baseCfg.StateDir, "")
 	if err != nil {
 		t.Fatalf("buildHatchetSCM(https custom): %v", err)
 	}
-	if httpsSCM.EgressRouted || httpsSCM.AllowAnonymous {
-		t.Fatalf("https custom SCM = %+v, want direct with AllowAnonymous=false", httpsSCM)
+	if !httpsSCM.EgressRouted || httpsSCM.EgressProxyURL != "http://ao-egress:7691" || httpsSCM.AllowAnonymous {
+		t.Fatalf("https custom SCM = %+v, want EgressRouted=true via egress proxy and AllowAnonymous=false", httpsSCM)
+	}
+	if httpsSCM.Remote == nil || httpsSCM.Remote("org/repo") != "https://git.example.test/org/repo.git" {
+		t.Fatalf("https custom Remote nil=%v, want https://git.example.test/org/repo.git", httpsSCM.Remote == nil)
+	}
+
+	// Raw worker ForgeTokenFile is rejected fail-closed for both HTTPS and local forges.
+	rawTokCfg := httpsCfg
+	hRaw := *httpsCfg.Hatchet
+	hRaw.ForgeTokenFile = filepath.Join(t.TempDir(), "raw-forge-pat")
+	rawTokCfg.Hatchet = &hRaw
+	if _, err := buildHatchetSCM(rawTokCfg, nil, &http.Client{}, baseCfg.StateDir, ""); err == nil {
+		t.Fatal("expected buildHatchetSCM to reject raw hatchet.forge_token_file fail-closed")
 	}
 }

@@ -54,6 +54,9 @@ func (c Config) ValidateZeroHostCredentials() error {
 	if kcfg.TLS.CertFile != "" || kcfg.TLS.KeyFile != "" || kcfg.TLS.CAFile != "" {
 		return fieldError("k8s_sandbox.tls", "must be empty for zero-host-credential in-cluster operation")
 	}
+	if c.Smolvm.AllowUnsafeEnvFiles {
+		return fieldError("smolvm.allow_unsafe_env_files", "must be false for zero-host-credential in-cluster operation")
+	}
 	for ref, img := range c.Smolvm.Images {
 		if len(img.EnvFiles) > 0 {
 			return fieldError("smolvm.images."+ref+".env_files", "must be empty for zero-host-credential in-cluster operation")

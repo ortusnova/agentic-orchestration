@@ -166,17 +166,24 @@ func TestPackAndUsageCommand(t *testing.T) {
 }
 
 func TestParseImages(t *testing.T) {
-	doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"images":{"homelab.smolmachine":{"user":"builder","lib_dir":"/k",
-		"mounts":[{"host":"/c/sources","guest":"/home/builder/.cache/homelab-sources","read_only":true},
-		{"host":"/s/recorder","guest":"/var/log/homelab-recorder","per_job":true}],
-		"env_files":{"HOMELAB_VM_AGE_KEY":"/s/inputs/vm-age/keys.txt"},"setup":["true"]}}},"state_dir"`, 1)
+	// Default fail-closed: env_files without allow_unsafe_env_files is rejected.
+	docForbidden := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"images":{"custom.smolmachine":{"env_files":{"VM_AGE_KEY":"/s/inputs/vm-age/keys.txt"}}}},"state_dir"`, 1)
+	if _, err := Parse([]byte(docForbidden)); err == nil || !strings.Contains(err.Error(), "env_files") {
+		t.Fatalf("expected fail-closed error for env_files without allow_unsafe_env_files, got %v", err)
+	}
+
+	// Explicit unsafe dev opt-in allows smolvm env_files with validation.
+	doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"allow_unsafe_env_files":true,"images":{"custom.smolmachine":{"user":"builder","lib_dir":"/k",
+		"mounts":[{"host":"/c/sources","guest":"/home/builder/.cache/sources","read_only":true},
+		{"host":"/s/recorder","guest":"/var/log/recorder","per_job":true}],
+		"env_files":{"VM_AGE_KEY":"/s/inputs/vm-age/keys.txt"},"setup":["true"]}}},"state_dir"`, 1)
 	c, err := Parse([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
-	img := c.Smolvm.Images["homelab.smolmachine"]
+	img := c.Smolvm.Images["custom.smolmachine"]
 	if img.User != "builder" || len(img.Mounts) != 2 || !img.Mounts[0].ReadOnly || !img.Mounts[1].PerJob ||
-		img.EnvFiles["HOMELAB_VM_AGE_KEY"] == "" || len(img.Setup) != 1 {
+		img.EnvFiles["VM_AGE_KEY"] == "" || len(img.Setup) != 1 {
 		t.Errorf("image = %+v", img)
 	}
 	for name, tc := range map[string]struct{ image, field string }{
@@ -193,7 +200,7 @@ func TestParseImages(t *testing.T) {
 		"unknown key":     {`{"net":"virtio"}`, "net"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"images":{"i":`+tc.image+`}},"state_dir"`, 1)
+			doc := strings.Replace(minimal, `"state_dir"`, `"smolvm":{"allow_unsafe_env_files":true,"images":{"i":`+tc.image+`}},"state_dir"`, 1)
 			_, err := Parse([]byte(doc))
 			if err == nil || !strings.Contains(err.Error(), tc.field) {
 				t.Errorf("err = %v, want one naming %s", err, tc.field)

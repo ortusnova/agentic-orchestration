@@ -32,14 +32,19 @@ func imageInputs(t *testing.T, setupScript string) (setup, string) {
 		t.Fatal(err)
 	}
 	s := defaults()
+	s.configPatch = func(doc map[string]any) {
+		if sm, ok := doc["smolvm"].(map[string]any); ok {
+			sm["allow_unsafe_env_files"] = true
+		}
+	}
 	s.images = map[string]any{testImage: map[string]any{
-		"user": "builder", "lib_dir": "/opt/homelab-kernel",
+		"user": "builder", "lib_dir": "/opt/custom-kernel",
 		"mounts": []map[string]any{
-			{"host": filepath.Join(host, "sources"), "guest": "/home/builder/.cache/homelab-sources", "read_only": true},
-			{"host": filepath.Join(host, "recorder"), "guest": "/var/log/homelab-recorder", "per_job": true},
+			{"host": filepath.Join(host, "sources"), "guest": "/home/builder/.cache/sources", "read_only": true},
+			{"host": filepath.Join(host, "recorder"), "guest": "/var/log/recorder", "per_job": true},
 		},
 		"env":       map[string]string{"NODE_EXTRA_CA_CERTS": "/etc/egress-ca.crt"},
-		"env_files": map[string]string{"HOMELAB_VM_AGE_KEY": key},
+		"env_files": map[string]string{"VM_AGE_KEY": key},
 		"setup":     []string{setupScript},
 	}}
 	return s, host
@@ -63,7 +68,7 @@ func (h *harness) offerNested(id string) {
 // outlives the job), and the vm key in every guest command's environment,
 // setup's and the agent's, never in the daemon's log.
 func TestImageInputsReachTheJob(t *testing.T) {
-	s, host := imageInputs(t, `printf %s "$HOMELAB_VM_AGE_KEY" > setup-saw.txt`)
+	s, host := imageInputs(t, `printf %s "$VM_AGE_KEY" > setup-saw.txt`)
 	s.host.CPUs, s.host.MemAvailableGiB = 16, 64
 	h := newHarness(t, s)
 	h.offerNested("ONS-7")
@@ -76,12 +81,12 @@ func TestImageInputsReachTheJob(t *testing.T) {
 	}
 	m := h.machine("ONS-7", 1)
 	spec := m.Spec()
-	if !spec.Nested || spec.User != "builder" || !slices.Equal(spec.HostEnv, []string{"SMOLVM_LIB_DIR=/opt/homelab-kernel"}) {
+	if !spec.Nested || spec.User != "builder" || !slices.Equal(spec.HostEnv, []string{"SMOLVM_LIB_DIR=/opt/custom-kernel"}) {
 		t.Errorf("spec: nested %v, user %q, host env %q", spec.Nested, spec.User, spec.HostEnv)
 	}
 	want := []machine.Mount{
-		{Host: filepath.Join(host, "sources"), Guest: "/home/builder/.cache/homelab-sources", ReadOnly: true},
-		{Host: filepath.Join(host, "recorder", "ONS-7"), Guest: "/var/log/homelab-recorder"},
+		{Host: filepath.Join(host, "sources"), Guest: "/home/builder/.cache/sources", ReadOnly: true},
+		{Host: filepath.Join(host, "recorder", "ONS-7"), Guest: "/var/log/recorder"},
 	}
 	if !slices.Equal(spec.Mounts, want) {
 		t.Errorf("mounts = %+v\nwant %+v", spec.Mounts, want)
@@ -90,7 +95,7 @@ func TestImageInputsReachTheJob(t *testing.T) {
 		t.Errorf("the job's recorder folder is gone after the job: %v", err)
 	}
 	if b, _ := os.ReadFile(m.HostPath("/workspace/setup-saw.txt")); string(b) != testVMKey {
-		t.Errorf("setup saw HOMELAB_VM_AGE_KEY = %q", b)
+		t.Errorf("setup saw VM_AGE_KEY = %q", b)
 	}
 	execs := m.Execs()
 	setupAt, agentAt := -1, -1
@@ -103,8 +108,8 @@ func TestImageInputsReachTheJob(t *testing.T) {
 			if !slices.Contains(e.Env, "NODE_EXTRA_CA_CERTS=/etc/egress-ca.crt") {
 				t.Error("the agent's environment has no NODE_EXTRA_CA_CERTS")
 			}
-			if !slices.Contains(e.Env, "HOMELAB_VM_AGE_KEY="+testVMKey) {
-				t.Error("the agent's environment has no HOMELAB_VM_AGE_KEY")
+			if !slices.Contains(e.Env, "VM_AGE_KEY="+testVMKey) {
+				t.Error("the agent's environment has no VM_AGE_KEY")
 			}
 		}
 	}

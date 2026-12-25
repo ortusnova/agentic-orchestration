@@ -40,6 +40,8 @@ const (
 // LeaseRequest is the Hatchet input payload for interactive:sandbox-lease.
 type LeaseRequest struct {
 	SessionID           string              `json:"session_id"`
+	TenantID            string              `json:"tenant_id,omitempty"`
+	WorkstreamID        string              `json:"workstream_id,omitempty"`
 	Principal           string              `json:"principal"`
 	Profile             string              `json:"profile"`
 	Workclass           string              `json:"workclass,omitempty"`

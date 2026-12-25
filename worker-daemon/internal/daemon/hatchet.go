@@ -681,19 +681,28 @@ var ErrNoHatchetWorker = errors.New("daemon: the hatchet runtime has no worker")
 func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Client, wsRoot, controlTok string) (*engineering.GitHubSCM, error) {
 	forgeAPI := strings.TrimRight(strings.TrimSpace(cfg.Hatchet.ForgeAPIURL), "/")
 	forgeGit := strings.TrimRight(strings.TrimSpace(cfg.Hatchet.ForgeGitURL), "/")
-	if isCustomDirectForge(forgeAPI, forgeGit) {
+	tokFile := strings.TrimSpace(cfg.Hatchet.ForgeTokenFile)
+
+	// Only unauthenticated plain-HTTP local test fixtures (e.g. in-cluster
+	// http://fake-git:8091) bypass Control Plane Egress. All HTTPS forges—both
+	// github.com and self-hosted forges—route strictly through Egress +
+	// Credential Proxy with zero raw worker forge credentials.
+	if isLocalPlainHTTPForge(forgeAPI, forgeGit) {
+		if tokFile != "" {
+			return nil, errors.New("daemon: hatchet.forge_token_file is forbidden; route credentialed forges through Control Plane Egress + Credential Proxy")
+		}
 		apiURL := cmp.Or(forgeAPI, forgeGit)
 		gitURL := cmp.Or(forgeGit, forgeAPI)
-		tokFile := strings.TrimSpace(cfg.Hatchet.ForgeTokenFile)
-		allowAnon := tokFile == "" && isPlainHTTPURL(apiURL) && isPlainHTTPURL(gitURL)
 		return engineering.NewDirectGitHubSCM(engineering.DirectGitHubConfig{
 			API:            apiURL,
 			GitBaseURL:     gitURL,
-			TokenFile:      tokFile,
-			AllowAnonymous: allowAnon,
+			AllowAnonymous: true,
 			WorkspaceRoot:  wsRoot,
 			Timeout:        30 * time.Second,
 		})
+	}
+	if tokFile != "" {
+		return nil, errors.New("daemon: hatchet.forge_token_file raw worker forge token bypass is forbidden; use Control Plane Egress + Credential Proxy")
 	}
 
 	egressSCMConfig := engineering.EgressGitHubConfig{
@@ -715,6 +724,7 @@ func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Clie
 			TokenFile:      controlTok,
 			IdentityHeader: cfg.ControlPlane.IdentityHeader,
 			WorkerID:       cfg.WorkerID,
+			TenantID:       cfg.Hatchet.TenantID,
 		}
 		egressSCMConfig.TokenFunc = minter.TokenForContext
 	} else {
@@ -723,23 +733,17 @@ func buildHatchetSCM(cfg config.Config, tlsConfig *tls.Config, cpHTTP *http.Clie
 	return engineering.NewEgressGitHubSCM(egressSCMConfig)
 }
 
-func isCustomDirectForge(apiURL, gitURL string) bool {
-	if apiURL != "" && !isPublicGitHubHost(apiURL) {
-		return true
-	}
-	if gitURL != "" && !isPublicGitHubHost(gitURL) {
-		return true
-	}
-	return false
-}
-
-func isPublicGitHubHost(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Hostname() == "" {
+func isLocalPlainHTTPForge(apiURL, gitURL string) bool {
+	if apiURL == "" && gitURL == "" {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
-	return h == "github.com" || h == "api.github.com"
+	if apiURL != "" && !isPlainHTTPURL(apiURL) {
+		return false
+	}
+	if gitURL != "" && !isPlainHTTPURL(gitURL) {
+		return false
+	}
+	return true
 }
 
 func isPlainHTTPURL(raw string) bool {
@@ -940,12 +944,21 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		if cfg.Backend == config.BackendK8sSandbox {
 			listenAddr = "0.0.0.0:7700"
 		}
-		var egressURL, acpURL string
+		var egressURL, acpURL, defaultTenantID string
 		if cfg.Hatchet != nil {
 			egressURL = cfg.Hatchet.EgressURL
+			defaultTenantID = cfg.Hatchet.TenantID
 			if cfg.Hatchet.ACPGateway != nil {
 				acpURL = cfg.Hatchet.ACPGateway.URL
 			}
+		}
+		sessionMinter := &cp.TokenMinter{
+			BaseURL:        cfg.ControlPlane.URL,
+			HTTP:           cpHTTP,
+			TokenFile:      controlTok,
+			IdentityHeader: cfg.ControlPlane.IdentityHeader,
+			WorkerID:       cfg.WorkerID,
+			TenantID:       defaultTenantID,
 		}
 		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
 			MachineLookup:   bl.Machine,
@@ -953,8 +966,26 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			ControlPlaneURL: cfg.ControlPlane.URL,
 			EgressURL:       egressURL,
 			ACPURL:          acpURL,
-			TokenFile:       controlTok,
-			Log:             log,
+			SessionTokenFunc: func(ctx context.Context, spec interactive.BrokerSpec) (string, error) {
+				resp, merr := sessionMinter.Mint(ctx, cp.TokenMintRequest{
+					TenantID:     cmp.Or(strings.TrimSpace(spec.TenantID), strings.TrimSpace(defaultTenantID)),
+					Job:          "interactive-" + sanitizeMachineSegment(spec.SessionID),
+					Attempt:      1,
+					Flow:         "session",
+					WorkstreamID: cmp.Or(strings.TrimSpace(spec.WorkstreamID), strings.TrimSpace(spec.SessionID)),
+					WorkClass:    strings.TrimSpace(spec.Workclass),
+					Principal:    strings.TrimSpace(spec.Principal),
+					SessionID:    strings.TrimSpace(spec.SessionID),
+					SessionMode:  cmp.Or(strings.TrimSpace(spec.SessionMode), interactive.SessionModeInteractive),
+					AllowedMCP:   []string{"romcp"},
+					TTLSeconds:   900,
+				})
+				if merr != nil {
+					return "", merr
+				}
+				return resp.Token, nil
+			},
+			Log: log,
 		})
 	}
 	var callbacks interactive.LeaseCallbacks

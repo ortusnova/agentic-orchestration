@@ -47,12 +47,16 @@ type SandboxLeaser interface {
 
 // BrokerSpec configures the human-first acp-broker attached to a leased sandbox.
 type BrokerSpec struct {
-	SessionID   string
-	Sandbox     SandboxHandle
-	SessionMode string
-	Workspace   string
-	Model       string
-	ResumedFrom string
+	SessionID    string
+	TenantID     string
+	WorkstreamID string
+	Workclass    string
+	Principal    string
+	Sandbox      SandboxHandle
+	SessionMode  string
+	Workspace    string
+	Model        string
+	ResumedFrom  string
 }
 
 // BrokerHandle represents a running human-first acp-broker instance.
@@ -328,12 +332,16 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (LeaseRes
 	var brokerHandle BrokerHandle
 	if m.broker != nil {
 		brokerHandle, err = m.broker.Start(ctx, BrokerSpec{
-			SessionID:   req.SessionID,
-			Sandbox:     sb,
-			SessionMode: SessionModeInteractive,
-			Workspace:   primary.LocalDir,
-			Model:       req.Model,
-			ResumedFrom: req.ResumeCheckpointRef,
+			SessionID:    req.SessionID,
+			TenantID:     req.TenantID,
+			WorkstreamID: req.WorkstreamID,
+			Workclass:    req.Workclass,
+			Principal:    req.Principal,
+			Sandbox:      sb,
+			SessionMode:  SessionModeInteractive,
+			Workspace:    primary.LocalDir,
+			Model:        req.Model,
+			ResumedFrom:  req.ResumeCheckpointRef,
 		})
 		if err != nil {
 			relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)

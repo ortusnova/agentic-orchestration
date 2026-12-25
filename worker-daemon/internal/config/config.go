@@ -625,8 +625,14 @@ type Smolvm struct {
 
 	// Images holds what a job of an image reference gets on this host
 	// beyond its pack: its user, guest kernel, host folders, environment
-	// values read from files, and setup commands.
+	// values, and setup commands.
 	Images map[string]Image `json:"images"`
+
+	// AllowUnsafeEnvFiles explicitly opts into raw host file injection via
+	// smolvm.images.*.env_files for local development ONLY. Defaults to false
+	// (fail-closed) so production sandboxes never receive raw host secrets.
+	// Always forbidden on k8s-sandbox regardless of this flag.
+	AllowUnsafeEnvFiles bool `json:"allow_unsafe_env_files,omitempty"`
 }
 
 // Image is what this host gives every job of one image.
@@ -799,7 +805,7 @@ func (c *Config) normalize() error {
 		return fieldError("smolvm.pack_dir", "must be absolute")
 	}
 	for ref, img := range c.Smolvm.Images {
-		if err := img.validate("smolvm.images." + ref); err != nil {
+		if err := img.validate("smolvm.images."+ref, c.Backend != BackendK8sSandbox && c.Smolvm.AllowUnsafeEnvFiles); err != nil {
 			return err
 		}
 	}
@@ -1073,7 +1079,7 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // guestReserved are the guest paths the daemon itself gives a machine.
 var guestReserved = []string{"/workspace", "/run/worker"}
 
-func (img Image) validate(field string) error {
+func (img Image) validate(field string, allowUnsafeEnvFiles bool) error {
 	if img.LibDir != "" && !filepath.IsAbs(img.LibDir) {
 		return fieldError(field+".lib_dir", "must be absolute")
 	}
@@ -1098,6 +1104,9 @@ func (img Image) validate(field string) error {
 		if _, dup := img.EnvFiles[name]; dup {
 			return fieldError(field+".env."+name, "is in env_files too")
 		}
+	}
+	if len(img.EnvFiles) > 0 && !allowUnsafeEnvFiles {
+		return fieldError(field+".env_files", "raw host secret injection via env_files is forbidden (use Control Plane Egress + Credential Proxy, or set smolvm.allow_unsafe_env_files=true for unsafe local dev only)")
 	}
 	for name, path := range img.EnvFiles {
 		if !envNamePattern.MatchString(name) {

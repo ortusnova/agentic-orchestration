@@ -26,6 +26,7 @@ type egressScopeCtxKey struct{}
 // EgressScope describes the least-privilege job/repository scope needed when
 // minting an on-demand flow="egress" attempt token from ao-control.
 type EgressScope struct {
+	TenantID     string
 	Job          string
 	Attempt      uint64
 	WorkstreamID string
@@ -55,6 +56,9 @@ func egressTokenFromContext(ctx context.Context) string {
 // WithEgressScope attaches or refines the EgressScope carried on ctx.
 func WithEgressScope(ctx context.Context, scope EgressScope) context.Context {
 	if prev, ok := EgressScopeFromContext(ctx); ok {
+		if scope.TenantID == "" {
+			scope.TenantID = prev.TenantID
+		}
 		if scope.Job == "" {
 			scope.Job = prev.Job
 		}
@@ -101,6 +105,7 @@ type ControlPlaneEgressTokenMinter struct {
 	BearerToken    string
 	IdentityHeader string
 	WorkerID       string
+	TenantID       string
 	TTL            time.Duration
 	Now            func() time.Time
 
@@ -109,10 +114,11 @@ type ControlPlaneEgressTokenMinter struct {
 }
 
 type egressMintCacheKey struct {
-	job     string
-	attempt uint64
-	repo    string
-	access  string
+	tenantID string
+	job      string
+	attempt  uint64
+	repo     string
+	access   string
 }
 
 type cachedEgressToken struct {
@@ -143,12 +149,14 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 		access = "write"
 	}
 
+	tenantID := firstNonEmpty(strings.TrimSpace(scope.TenantID), strings.TrimSpace(m.TenantID))
 	now := m.now().UTC()
 	key := egressMintCacheKey{
-		job:     job,
-		attempt: attempt,
-		repo:    strings.ToLower(repo),
-		access:  access,
+		tenantID: tenantID,
+		job:      job,
+		attempt:  attempt,
+		repo:     strings.ToLower(repo),
+		access:   access,
 	}
 
 	m.mu.Lock()
@@ -175,6 +183,9 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 		"attempt":     attempt,
 		"flow":        "egress",
 		"ttl_seconds": max(int64(60), int64(ttl/time.Second)),
+	}
+	if tenantID != "" {
+		payload["tenant_id"] = tenantID
 	}
 	if wsID := strings.TrimSpace(scope.WorkstreamID); wsID != "" {
 		payload["workstream_id"] = wsID
@@ -212,6 +223,9 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 	req.Header.Set("Authorization", "Bearer "+ctrlTok)
 	if hdr := strings.TrimSpace(m.IdentityHeader); hdr != "" && strings.TrimSpace(m.WorkerID) != "" {
 		req.Header.Set(hdr, strings.TrimSpace(m.WorkerID))
+	}
+	if tenantID != "" {
+		req.Header.Set("X-Tenant-ID", tenantID)
 	}
 
 	client := m.HTTP

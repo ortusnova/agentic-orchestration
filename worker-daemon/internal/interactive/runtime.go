@@ -175,6 +175,12 @@ type ACPBrokerConfig struct {
 	ControlPlaneURL string
 	EgressURL       string
 	ACPURL          string
+	// SessionTokenFunc mints a short-lived, session-scoped Attempt Token via
+	// Control Plane POST /api/v1/tokens/mint (bound to session_id,
+	// workstream_id, tenant_id, and minimal scopes). Fails closed on error.
+	SessionTokenFunc func(ctx context.Context, spec BrokerSpec) (string, error)
+	// TokenFile is rejected fail-closed in ACPBrokerStarter to guarantee raw
+	// worker control tokens or Hatchet JWTs never leak into sandbox env.
 	TokenFile       string
 	BearerToken     string
 	TokenFunc       func(ctx context.Context) (string, error)
@@ -311,10 +317,29 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	if model := strings.TrimSpace(spec.Model); model != "" {
 		env = append(env, "AO_MODEL="+model)
 	}
-	if tok, err := resolveToken(ctx, s.cfg.TokenFunc, s.cfg.TokenFile, s.cfg.BearerToken); err != nil {
-		return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
-	} else if tok != "" {
-		env = append(env, "AO_SESSION_TOKEN="+tok)
+	var sessionTok string
+	switch {
+	case s.cfg.SessionTokenFunc != nil:
+		tok, err := s.cfg.SessionTokenFunc(ctx, spec)
+		if err != nil {
+			return BrokerHandle{}, fmt.Errorf("interactive: mint scoped session attempt token: %w", err)
+		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return BrokerHandle{}, errors.New("interactive: scoped session attempt token minter returned empty token")
+		}
+		sessionTok = tok
+	case strings.TrimSpace(s.cfg.TokenFile) != "":
+		return BrokerHandle{}, errors.New("interactive: raw worker token_file must not be injected into sandbox AO_SESSION_TOKEN; configure SessionTokenFunc to mint a scoped attempt token")
+	default:
+		tok, err := resolveToken(ctx, s.cfg.TokenFunc, "", s.cfg.BearerToken)
+		if err != nil {
+			return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
+		}
+		sessionTok = tok
+	}
+	if sessionTok != "" {
+		env = append(env, "AO_SESSION_TOKEN="+sessionTok)
 	}
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))

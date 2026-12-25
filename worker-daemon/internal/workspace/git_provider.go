@@ -123,6 +123,20 @@ type GitProviderConfig struct {
 	// clone URL (e.g. a local bare repo in tests or an internal forge mirror).
 	// When nil, GitSpec.DefaultCloneURL() is used.
 	ResolveCloneURL func(GitSpec) (string, error)
+	// SeedBundleFetcher optionally hydrates repositories from credential-free
+	// Control Plane Seed Bundles instead of cloning directly from a remote forge.
+	// When configured, it returns the path to a local git bundle file (and an
+	// optional cleanup func) that is cloned into targetDir with zero raw forge credentials.
+	SeedBundleFetcher func(ctx context.Context, spec GitSpec, binding Binding) (bundlePath string, cleanup func(), err error)
+	// EgressProxyURL optionally routes remote HTTPS git clones strictly through
+	// Control Plane Egress + Credential Proxy (never passing raw forge PATs).
+	EgressProxyURL string
+	// EgressTokenFunc optionally mints a short-lived flow="egress" attempt token
+	// used to authenticate to EgressProxyURL (Proxy-Authorization / http.proxy).
+	EgressTokenFunc func(ctx context.Context, spec GitSpec, binding Binding) (string, error)
+	// RequireEgress refuses raw worker-side forge tokens in binding.Token and
+	// requires SeedBundleFetcher or EgressProxyURL for remote HTTPS clones.
+	RequireEgress bool
 	// Checkpoints stores git bundle + dirty working-tree snapshots for
 	// hibernation and transparent auto-resume.
 	Checkpoints CheckpointStore
@@ -133,9 +147,13 @@ type GitProviderConfig struct {
 // GitProvider implements WorkspaceProvider for git://<host>/<owner>/<repo>[@<ref>]
 // workspaces with bundle+diff checkpointing and transparent resume.
 type GitProvider struct {
-	resolveURL     func(GitSpec) (string, error)
-	checkpoints    CheckpointStore
-	maxWorkspaceMB int64
+	resolveURL        func(GitSpec) (string, error)
+	seedBundleFetcher func(ctx context.Context, spec GitSpec, binding Binding) (string, func(), error)
+	egressProxyURL    string
+	egressTokenFunc   func(ctx context.Context, spec GitSpec, binding Binding) (string, error)
+	requireEgress     bool
+	checkpoints       CheckpointStore
+	maxWorkspaceMB    int64
 }
 
 // NewGitProvider constructs a git:// WorkspaceProvider.
@@ -145,9 +163,13 @@ func NewGitProvider(cfg GitProviderConfig) *GitProvider {
 		maxMB = DefaultMaxWorkspaceMB
 	}
 	return &GitProvider{
-		resolveURL:     cfg.ResolveCloneURL,
-		checkpoints:    cfg.Checkpoints,
-		maxWorkspaceMB: maxMB,
+		resolveURL:        cfg.ResolveCloneURL,
+		seedBundleFetcher: cfg.SeedBundleFetcher,
+		egressProxyURL:    strings.TrimSpace(cfg.EgressProxyURL),
+		egressTokenFunc:   cfg.EgressTokenFunc,
+		requireEgress:     cfg.RequireEgress,
+		checkpoints:       cfg.Checkpoints,
+		maxWorkspaceMB:    maxMB,
 	}
 }
 
@@ -230,6 +252,17 @@ func (p *GitProvider) Materialize(ctx context.Context, binding Binding, targetDi
 		if err := restoreGitCheckpoint(ctx, targetDir, blob, maxBytes); err != nil {
 			return nil, err
 		}
+	} else if p.seedBundleFetcher != nil {
+		bundlePath, cleanup, ferr := p.seedBundleFetcher(ctx, spec, binding)
+		if ferr != nil {
+			return nil, fmt.Errorf("workspace: fetch git seed bundle: %w", ferr)
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err := cloneGitRepo(ctx, bundlePath, spec.Ref, targetDir, "", ""); err != nil {
+			return nil, err
+		}
 	} else {
 		cloneURL := spec.DefaultCloneURL()
 		if p.resolveURL != nil {
@@ -239,7 +272,25 @@ func (p *GitProvider) Materialize(ctx context.Context, binding Binding, targetDi
 			}
 			cloneURL = resolved
 		}
-		if err := cloneGitRepo(ctx, cloneURL, spec.Ref, targetDir, binding.Token.Reveal()); err != nil {
+		proxyURL := p.egressProxyURL
+		token := ""
+		if proxyURL != "" {
+			if p.egressTokenFunc != nil {
+				etok, terr := p.egressTokenFunc(ctx, spec, binding)
+				if terr != nil {
+					return nil, fmt.Errorf("workspace: mint git egress token: %w", terr)
+				}
+				proxyURL, err = injectProxyCredentials(proxyURL, etok)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else if p.requireEgress && isRemoteHTTPURL(cloneURL) {
+			return nil, errors.New("workspace: git remote clone requires SeedBundleFetcher or EgressProxyURL (raw worker forge token bypass is forbidden)")
+		} else {
+			token = binding.Token.Reveal()
+		}
+		if err := cloneGitRepo(ctx, cloneURL, spec.Ref, targetDir, token, proxyURL); err != nil {
 			return nil, err
 		}
 	}
@@ -254,8 +305,16 @@ func (p *GitProvider) Materialize(ctx context.Context, binding Binding, targetDi
 	if mountPath == "" {
 		mountPath = "/workspace"
 	}
+	normBinding := binding
+	normBinding.URI = spec.CanonicalURI()
+	normBinding.Mode = mode
+	normBinding.MountPath = mountPath
+	// Strip the token from the exported Binding copy so callers inspecting
+	// MaterializedWorkspace.Binding cannot accidentally leak it into a sandbox.
+	normBinding.Token = secret.Token{}
+
 	return &MaterializedWorkspace{
-		Binding:       binding,
+		Binding:       normBinding,
 		LocalDir:      targetDir,
 		TotalBytes:    totalBytes,
 		ReadOnly:      mode == ModeReadOnly,
@@ -342,27 +401,30 @@ func (p *GitProvider) Cleanup(_ context.Context, ws *MaterializedWorkspace) erro
 	return nil
 }
 
-func cloneGitRepo(ctx context.Context, cloneURL, ref, targetDir, token string) error {
+func cloneGitRepo(ctx context.Context, cloneURL, ref, targetDir, token, proxyURL string) error {
 	args := []string{"clone", "--no-hardlinks"}
 	if ref != "" {
+		if err := validateSafeGitRef(ref); err != nil {
+			return err
+		}
 		args = append(args, "--branch", ref, "--single-branch")
 	}
 	args = append(args, "--", cloneURL, targetDir)
 
 	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- args strictly validated
-	cmd.Env = gitEnv(token)
+	cmd.Env = gitEnv(token, proxyURL)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// Fallback: ref may be a commit SHA rather than a branch/tag name.
 		if ref != "" {
 			_ = os.RemoveAll(targetDir)
 			cmd2 := exec.CommandContext(ctx, "git", "clone", "--no-hardlinks", "--", cloneURL, targetDir) // #nosec G204 -- validated
-			cmd2.Env = gitEnv(token)
+			cmd2.Env = gitEnv(token, proxyURL)
 			if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
 				return fmt.Errorf("workspace: git clone failed: %w: %s", err2, strings.TrimSpace(string(out2)))
 			}
 			co := exec.CommandContext(ctx, "git", "-C", targetDir, "checkout", "--detach", ref) // #nosec G204 -- validated (no leading dash)
-			co.Env = gitEnv("")
+			co.Env = gitEnv("", "")
 			if out3, err3 := co.CombinedOutput(); err3 != nil {
 				return fmt.Errorf("workspace: git checkout %q failed: %w: %s", ref, err3, strings.TrimSpace(string(out3)))
 			}
@@ -373,19 +435,55 @@ func cloneGitRepo(ctx context.Context, cloneURL, ref, targetDir, token string) e
 	return nil
 }
 
-func gitEnv(token string) []string {
+func validateSafeGitRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || !gitRefRe.MatchString(ref) {
+		return fmt.Errorf("%w: invalid git ref %q", ErrInvalidURI, ref)
+	}
+	return nil
+}
+
+func isRemoteHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")
+}
+
+func injectProxyCredentials(rawProxyURL, token string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawProxyURL))
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("workspace: invalid egress proxy URL %q", rawProxyURL)
+	}
+	if strings.TrimSpace(token) != "" {
+		u.User = url.UserPassword("egress", strings.TrimSpace(token))
+	}
+	return u.String(), nil
+}
+
+func gitEnv(token, proxyURL string) []string {
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"HOME=/nonexistent",
 	}
+	type cfgPair struct{ k, v string }
+	var pairs []cfgPair
 	if token != "" {
-		env = append(env,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.extraheader",
-			"GIT_CONFIG_VALUE_0=Authorization: Bearer "+token,
-		)
+		pairs = append(pairs, cfgPair{k: "http.extraheader", v: "Authorization: Bearer " + token})
+	}
+	if proxyURL != "" {
+		pairs = append(pairs, cfgPair{k: "http.proxy", v: proxyURL})
+	}
+	if len(pairs) > 0 {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(pairs)))
+		for i, p := range pairs {
+			env = append(env,
+				fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, p.k),
+				fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, p.v),
+			)
+		}
 	}
 	return env
 }
@@ -393,7 +491,7 @@ func gitEnv(token string) []string {
 func runGitOutput(ctx context.Context, dir string, args ...string) (string, error) {
 	full := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...) // #nosec G204 -- fixed git subcommands
-	cmd.Env = gitEnv("")
+	cmd.Env = gitEnv("", "")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -674,7 +772,12 @@ func restoreGitCheckpoint(ctx context.Context, targetDir string, blob []byte, ma
 	_ = tmpBundle.Close()
 	defer func() { _ = os.Remove(bundlePath) }()
 
-	if err := cloneGitRepo(ctx, bundlePath, manifest.Branch, targetDir, ""); err != nil {
+	if manifest.Branch != "" {
+		if err := validateSafeGitRef(manifest.Branch); err != nil {
+			return fmt.Errorf("%w: invalid checkpoint branch %q", ErrInvalidURI, manifest.Branch)
+		}
+	}
+	if err := cloneGitRepo(ctx, bundlePath, manifest.Branch, targetDir, "", ""); err != nil {
 		return err
 	}
 	if manifest.HeadSHA != "" && manifest.Branch == "" {
