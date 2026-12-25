@@ -307,6 +307,9 @@ func (a *Adapter) requireApproved(spec StorySpec) (ApprovalAttestation, error) {
 // (or evaluates the attached WorkClass pre_execute gate) and either restores a
 // cross-host workspace snapshot or seeds a fresh Git bundle.
 func (a *Adapter) PrepareWorkspace(ctx context.Context, ws deliverable.WorkstreamContext) (deliverable.Workspace, error) {
+	if tid := strings.TrimSpace(ws.TenantID); tid != "" {
+		ctx = cp.WithTenantID(ctx, tid)
+	}
 	spec, err := parseSpec(ws.Input)
 	if err != nil {
 		return deliverable.Workspace{}, err
@@ -447,6 +450,9 @@ func (a *Adapter) authorizePreExecute(wc workclass.WorkClass, spec StorySpec) (A
 // immediately without retrying blindly.
 func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace) (deliverable.SessionResult, error) {
 	started := time.Now().UTC()
+	if tid := strings.TrimSpace(ws.TenantID); tid != "" {
+		ctx = cp.WithTenantID(ctx, tid)
+	}
 	spec, err := parseSpec(ws.Input)
 	if err != nil {
 		return deliverable.SessionResult{}, err
@@ -508,6 +514,9 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 // the WorkClass verification_bar (CI, tests, lint, dev/VM proofs, required
 // checks), and the cross-model AdversarialReviewer stage.
 func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace, session deliverable.SessionResult) (deliverable.GateResult, error) {
+	if tid := strings.TrimSpace(ws.TenantID); tid != "" {
+		ctx = cp.WithTenantID(ctx, tid)
+	}
 	spec, err := parseSpec(ws.Input)
 	if err != nil {
 		return deliverable.GateResult{}, err
@@ -794,6 +803,7 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 			}, nil
 		}
 		revReq := AdversarialReviewRequest{
+			TenantID:           ws.TenantID,
 			WorkstreamID:       ws.WorkstreamID,
 			RunID:              ws.RunID,
 			Attempt:            ws.Attempt,
@@ -921,6 +931,9 @@ func (a *Adapter) verifyGateWorkClass(ctx context.Context, ws deliverable.Workst
 // when Gates.Ship permits auto-merge, every proof passes, and zero
 // protected_paths are touched.
 func (a *Adapter) ShipDeliverable(ctx context.Context, ws deliverable.WorkstreamContext, space deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+	if tid := strings.TrimSpace(ws.TenantID); tid != "" {
+		ctx = cp.WithTenantID(ctx, tid)
+	}
 	if gate.NeedsHuman {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: cannot ship gate %s awaiting human approval", deliverable.ErrHumanWait, gate.GateName)
 	}

@@ -133,6 +133,8 @@ type activeLease struct {
 	mu           sync.RWMutex
 	sessionID    string
 	tenantID     string
+	workstreamID string
+	principal    string
 	backend      string
 	sandboxID    string
 	brokerURL    string
@@ -148,6 +150,8 @@ func (a *activeLease) snapshot() LeaseStatus {
 	return LeaseStatus{
 		SessionID:     a.sessionID,
 		TenantID:      a.tenantID,
+		WorkstreamID:  a.workstreamID,
+		Principal:     a.principal,
 		State:         LeaseStateRunning,
 		Backend:       a.backend,
 		SandboxID:     a.sandboxID,
@@ -458,6 +462,8 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	lease := &activeLease{
 		sessionID:    req.SessionID,
 		tenantID:     req.TenantID,
+		workstreamID: req.WorkstreamID,
+		principal:    req.Principal,
 		backend:      backend,
 		sandboxID:    sb.ID,
 		brokerURL:    brokerHandle.URL,
@@ -504,6 +510,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		if strings.TrimSpace(req.TenantID) != "" {
 			cctx = cp.WithTenantID(cctx, req.TenantID)
 		}
+		cctx = withSessionCallbackMeta(cctx, req.WorkstreamID, req.Principal)
 		var (
 			primaryRef string
 			results    []workspace.SyncResult
@@ -547,6 +554,8 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		res := LeaseResult{
 			SessionID:     req.SessionID,
 			TenantID:      req.TenantID,
+			WorkstreamID:  req.WorkstreamID,
+			Principal:     req.Principal,
 			State:         state,
 			Backend:       backend,
 			WorkerID:      m.workerID,

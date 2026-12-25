@@ -302,6 +302,8 @@ func RouteRequirements(req LeaseRequest) hatchet.StepRequirements {
 type LeaseResult struct {
 	SessionID     string                 `json:"session_id"`
 	TenantID      string                 `json:"tenant_id,omitempty"`
+	WorkstreamID  string                 `json:"workstream_id,omitempty"`
+	Principal     string                 `json:"principal,omitempty"`
 	State         LeaseState             `json:"state"`
 	Backend       string                 `json:"backend"`
 	WorkerID      string                 `json:"worker_id,omitempty"`
@@ -320,6 +322,8 @@ type LeaseResult struct {
 type LeaseStatus struct {
 	SessionID     string     `json:"session_id"`
 	TenantID      string     `json:"tenant_id,omitempty"`
+	WorkstreamID  string     `json:"workstream_id,omitempty"`
+	Principal     string     `json:"principal,omitempty"`
 	State         LeaseState `json:"state"`
 	Backend       string     `json:"backend"`
 	SandboxID     string     `json:"sandbox_id"`

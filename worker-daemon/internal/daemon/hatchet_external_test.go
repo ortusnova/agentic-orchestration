@@ -205,8 +205,8 @@ func TestDefaultHatchetRuntimeWiresAllProductionCollaborators(t *testing.T) {
 		t.Fatalf("expected *engineering.GitWorkspaces with non-nil Bundles, got %#v", r.Engineering.Workspaces)
 	}
 	cpBundles, ok := gw.Bundles.(*engineering.ControlPlaneBundles)
-	if !ok || cpBundles.Client == nil || cpBundles.Client.BaseURL != "https://control.example" {
-		t.Fatalf("expected *engineering.ControlPlaneBundles targeting https://control.example, got %#v", gw.Bundles)
+	if !ok || cpBundles.Client == nil || cpBundles.Client.BaseURL != "https://control.example" || cpBundles.Client.TokenFunc == nil || cpBundles.Client.TokenFile != "" {
+		t.Fatalf("expected *engineering.ControlPlaneBundles targeting https://control.example with minted TokenFunc (no raw TokenFile), got %#v", gw.Bundles)
 	}
 
 	// 2. MachineFactory wired to configured backend.
@@ -223,8 +223,8 @@ func TestDefaultHatchetRuntimeWiresAllProductionCollaborators(t *testing.T) {
 		t.Fatalf("WorkClasses.ResolveWorkClass(autonomous-feature) = (%+v, %v, %v)", wc, found, err)
 	}
 	reviewer, ok := r.Engineering.Reviewer.(*engineering.GatewayAdversarialReviewer)
-	if !ok || reviewer.BaseURL != "https://review.example" || reviewer.TokenFile != ctrlTok {
-		t.Fatalf("unexpected Reviewer: %#v", r.Engineering.Reviewer)
+	if !ok || reviewer.BaseURL != "https://review.example" || reviewer.TokenFunc == nil || reviewer.TokenFile != "" {
+		t.Fatalf("expected GatewayAdversarialReviewer with minted TokenFunc (no raw TokenFile), got %#v", r.Engineering.Reviewer)
 	}
 	if r.Engineering.Diffs == nil {
 		t.Fatal("expected non-nil Engineering.Diffs")
@@ -251,8 +251,8 @@ func TestDefaultHatchetRuntimeWiresAllProductionCollaborators(t *testing.T) {
 
 	// 5. Shared cross-worker HTTPCheckpointStore (not host-local DirCheckpointStore).
 	httpCkpt, ok := r.Checkpoints.(*workspace.HTTPCheckpointStore)
-	if !ok || httpCkpt.Client == nil || httpCkpt.Client.BaseURL != "https://control.example" {
-		t.Fatalf("expected *workspace.HTTPCheckpointStore targeting https://control.example, got %T", r.Checkpoints)
+	if !ok || httpCkpt.Client == nil || httpCkpt.Client.BaseURL != "https://control.example" || httpCkpt.Client.TokenFunc == nil || httpCkpt.Client.TokenFile != "" {
+		t.Fatalf("expected *workspace.HTTPCheckpointStore targeting https://control.example with minted TokenFunc (no raw TokenFile), got %T", r.Checkpoints)
 	}
 
 	// 6. Real interactive LeaseManager collaborators (Leaser, Broker, Callbacks) and files:// WebDAVProvider.

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // DefaultAdversarialReviewModel is the logical model alias targeted on the
@@ -50,6 +52,7 @@ type ReviewFinding struct {
 // AdversarialReviewRequest carries the PR diff, acceptance criteria, and
 // verification output submitted to an independent cross-model review session.
 type AdversarialReviewRequest struct {
+	TenantID           string                `json:"tenant_id,omitempty"`
 	WorkstreamID       string                `json:"workstream_id"`
 	RunID              string                `json:"run_id"`
 	Attempt            int                   `json:"attempt"`
@@ -121,6 +124,14 @@ type GatewayAdversarialReviewer struct {
 	TokenFile string
 	// BearerToken optionally carries the gateway bearer token directly (for tests).
 	BearerToken string
+	// TokenFunc optionally mints a short-lived tenant-scoped attempt token per
+	// review request. When set, TokenFunc takes precedence and fails closed
+	// without falling back to TokenFile or BearerToken.
+	TokenFunc func(ctx context.Context, req AdversarialReviewRequest) (string, error)
+	// IdentityHeader and WorkerID optionally attach the worker identity header
+	// required by ao-egress (defaults to protocol.DefaultIdentityHeader when WorkerID is set).
+	IdentityHeader string
+	WorkerID       string
 	// HTTP is the HTTP client used for gateway calls (may carry Pomerium mTLS).
 	HTTP *http.Client
 	// Timeout bounds one review request. Default: 2 minutes.
@@ -153,7 +164,7 @@ func (g *GatewayAdversarialReviewer) Review(ctx context.Context, req Adversarial
 	if alias == "" {
 		alias = DefaultAdversarialReviewModel
 	}
-	tok, err := g.token()
+	tok, err := g.token(ctx, req)
 	if err != nil {
 		return AdversarialReviewResult{}, err
 	}
@@ -187,6 +198,13 @@ func (g *GatewayAdversarialReviewer) Review(ctx context.Context, req Adversarial
 	httpReq.Header.Set("Accept", "application/json")
 	if tok != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := firstNonEmpty(strings.TrimSpace(req.TenantID), cp.TenantIDFromContext(ctx)); tid != "" {
+		httpReq.Header.Set(cp.HeaderTenantID, tid)
+	}
+	if w := strings.TrimSpace(g.WorkerID); w != "" {
+		idHdr := firstNonEmpty(strings.TrimSpace(g.IdentityHeader), protocol.DefaultIdentityHeader)
+		httpReq.Header.Set(idHdr, w)
 	}
 
 	client := g.HTTP
@@ -247,7 +265,18 @@ func (g *GatewayAdversarialReviewer) chatEndpoint() (string, error) {
 	}
 }
 
-func (g *GatewayAdversarialReviewer) token() (string, error) {
+func (g *GatewayAdversarialReviewer) token(ctx context.Context, req AdversarialReviewRequest) (string, error) {
+	if g.TokenFunc != nil {
+		tok, err := g.TokenFunc(ctx, req)
+		if err != nil {
+			return "", fmt.Errorf("engineering: mint adversarial review token: %w", err)
+		}
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return "", errors.New("engineering: adversarial review token func returned empty token")
+		}
+		return tok, nil
+	}
 	if g.TokenFile != "" {
 		b, err := os.ReadFile(g.TokenFile) // #nosec G304 -- operator-configured secret path
 		if err != nil {

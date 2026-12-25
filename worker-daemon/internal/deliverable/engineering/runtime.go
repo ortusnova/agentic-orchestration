@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
@@ -145,6 +146,9 @@ func (g *GitWorkspaces) RestoreSnapshot(ctx context.Context, ws deliverable.Work
 }
 
 func (g *GitWorkspaces) prepareBundle(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, snapshotRef string) (string, string, error) {
+	if tid := strings.TrimSpace(ws.TenantID); tid != "" {
+		ctx = cp.WithTenantID(ctx, tid)
+	}
 	if !validBranchName(spec.Branch) {
 		return "", "", fmt.Errorf("engineering: invalid branch %q", spec.Branch)
 	}
