@@ -143,7 +143,7 @@ func (s Session) Config() Config {
 // must never be inherited by child agent processes.
 func isStrippedTokenVar(name string) bool {
 	switch name {
-	case EnvSessionToken, EnvControlToken, EnvSessionTokenAlias, EnvOTLPBearerToken:
+	case EnvSessionToken, EnvControlToken, EnvSessionTokenAlias, EnvOTLPBearerToken, EnvOTLPBearerTokenFile:
 		return true
 	default:
 		return false
