@@ -695,6 +695,7 @@ func assertGuestTokenIsolation(t *testing.T, m *fakemachine.Machine, sandboxToke
 // inside the sandbox pod, executes /workspace-confined tools, and deregisters
 // cleanly via DELETE /v1/sandbox/register on completion.
 func TestSandboxTunnelGVisorClusterInternalHTTPRegistration(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.noUsage = true
 	s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: "k8s-sandbox"}
@@ -793,6 +794,7 @@ func TestSandboxTunnelGVisorClusterInternalHTTPRegistration(t *testing.T) {
 // close the reverse tunnel or deregister the HTTP endpoint, purge the single-use
 // sandbox_token, and tear down the sandbox without reporting on 409/410.
 func TestSandboxTunnelTeardownOnLeaseLoss409Withdrawal410AndCancel(t *testing.T) {
+	t.Parallel()
 	modes := []struct {
 		name    string
 		mode    string
@@ -885,6 +887,7 @@ func TestSandboxTunnelTeardownOnLeaseLoss409Withdrawal410AndCancel(t *testing.T)
 //   - unclean k8s-sandbox daemon crash adoption (persisted job.json + Reopenable
 //     running sandbox + stale gateway entry -> adopt/resume/409 recovery).
 func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name               string
 		mode               string
@@ -1067,6 +1070,7 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 // single-use sandbox_token and tears down the tunnel BEFORE launching the
 // in-sandbox fallback agent (opencode via WORKER_LLM_URL) in the SAME /workspace.
 func TestSandboxTunnelTransparentInSandboxFallback(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	h, gw := newMTLSHarness(t, s)
 
@@ -1160,6 +1164,7 @@ func TestSandboxTunnelTransparentInSandboxFallback(t *testing.T) {
 // TestSandboxTunnelInvalidOffersRefusedFast verifies malformed sandbox_tunnel
 // offers are refused before creating a machine.
 func TestSandboxTunnelInvalidOffersRefusedFast(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		adjust func(*fakecp.Job)
@@ -1232,6 +1237,7 @@ func TestSandboxTunnelInvalidOffersRefusedFast(t *testing.T) {
 // worker, verifying that worker-daemon still issues DELETE /v1/sandbox/register,
 // closes the local sandboxmcp listener, and purges the single-use sandbox_token.
 func TestSandboxTunnelHTTPRegisterCanceledInFlightDeregisters(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.noUsage = true
 	s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: "k8s-sandbox"}
@@ -1311,6 +1317,7 @@ func TestSandboxTunnelHTTPRegisterCanceledInFlightDeregisters(t *testing.T) {
 // 409 Conflict from POST /v1/sandbox/register never deletes or clobbers the
 // existing owner's registration during teardown.
 func TestSandboxTunnelClusterHTTPPreserves409Owner(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.noUsage = true
 	s.machines = &fakemachine.Backend{Dir: t.TempDir(), BackendName: "k8s-sandbox"}
@@ -1365,6 +1372,7 @@ func TestSandboxTunnelClusterHTTPPreserves409Owner(t *testing.T) {
 // default, k8s-sandbox workers use k8s_sandbox.sandbox_register_url in HTTP
 // mode, and invalid --acp-gateway-url values fail fast before starting a machine.
 func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("smolvm_flag_and_mcp_forward", func(t *testing.T) {
 		s := defaults()
 		s.noUsage = true

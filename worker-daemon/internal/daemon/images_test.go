@@ -68,6 +68,7 @@ func (h *harness) offerNested(id string) {
 // outlives the job), and the vm key in every guest command's environment,
 // setup's and the agent's, never in the daemon's log.
 func TestImageInputsReachTheJob(t *testing.T) {
+	t.Parallel()
 	s, host := imageInputs(t, `printf %s "$VM_AGE_KEY" > setup-saw.txt`)
 	s.host.CPUs, s.host.MemAvailableGiB = 16, 64
 	h := newHarness(t, s)
@@ -124,6 +125,7 @@ func TestImageInputsReachTheJob(t *testing.T) {
 // A job of an image without host inputs, or one that does not require
 // nested, gets none of them.
 func TestNoInputsWithoutTheImage(t *testing.T) {
+	t.Parallel()
 	s, _ := imageInputs(t, "true")
 	s.images = map[string]any{"other.smolmachine": s.images[testImage]}
 	h := newHarness(t, s)
@@ -145,6 +147,7 @@ func TestNoInputsWithoutTheImage(t *testing.T) {
 // A setup script that fails fails the job before the agent starts, with
 // its standard error in the reason, and the machine is deleted.
 func TestFailedSetupFailsTheJob(t *testing.T) {
+	t.Parallel()
 	s, _ := imageInputs(t, `echo "no swap here" >&2; exit 4`)
 	s.host.CPUs, s.host.MemAvailableGiB = 16, 64
 	h := newHarness(t, s)
@@ -166,6 +169,7 @@ func TestFailedSetupFailsTheJob(t *testing.T) {
 // configuration withholds it: a worker without the inputs of the images
 // that need nested takes none of their jobs.
 func TestNestedDeclaration(t *testing.T) {
+	t.Parallel()
 	host := hostinfo.Snapshot{OS: "linux", Arch: "amd64", KVM: true, Nested: true, CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}
 	for _, tc := range []struct {
 		nested any

@@ -38,6 +38,7 @@ func is(kind, job string, attempt int) func(fakecp.Event) bool {
 // fake control plane that offers one job; the fake sees a check-in, a
 // poll, heartbeats while the job runs, and one report.
 func TestAgainstAFakeControlPlane(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	// Heartbeats come every 200 ms; the agent works for a second.
 	h.offer("ONS-7", 1, map[string]string{"AGENT_DELAY": "1s"})
@@ -87,6 +88,7 @@ func TestAgainstAFakeControlPlane(t *testing.T) {
 // agent's stdio in frames ending with X, usage, then the result with
 // pr, each with its own token, and the report last.
 func TestOneJobEndToEnd(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, nil)
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -217,6 +219,7 @@ func resultOf(t *testing.T, h *harness) fakecp.Result {
 // A run that adds no commit returns the issue branch's tip alone, the
 // smallest bundle git makes of it.
 func TestResultWithoutNewCommits(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_GIT": "none"})
 	res := resultOf(t, h)
@@ -239,6 +242,7 @@ func TestResultWithoutNewCommits(t *testing.T) {
 // The bundle part is left out when the machine has no issue branch; the
 // result is still returned, with pr.
 func TestResultWithoutIssueBranch(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_GIT": "no-branch"})
 	res := resultOf(t, h)
@@ -255,6 +259,7 @@ func TestResultWithoutIssueBranch(t *testing.T) {
 // criterion not met in the machine reaches Sortie; a run that wrote
 // neither leaves both parts out.
 func TestResultCarriesTheStatusAndCriteria(t *testing.T) {
+	t.Parallel()
 	const verdict = `{"criteria": [{"criterion": "the chain ends DONE", "verdict": "not-met", "evidence": "seed-vm-recreate timed out"}]}`
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_STATUS": "blocked\nWhich host list?\n", "AGENT_CRITERIA": verdict})
@@ -276,6 +281,7 @@ func TestResultCarriesTheStatusAndCriteria(t *testing.T) {
 // the agent has written, while the agent still runs, so Sortie ends the
 // run after the turn that recorded a status or a criteria verdict.
 func TestSortieFilesBetweenTurns(t *testing.T) {
+	t.Parallel()
 	const verdict = `{"criteria": [{"criterion": "the chain ends DONE", "verdict": "met", "evidence": "steps.tsv ends DONE"}]}`
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, map[string]string{"AGENT_MODE": "wait-input", "AGENT_CRITERIA": verdict}, func(j *fakecp.Job) {
@@ -297,6 +303,7 @@ func TestSortieFilesBetweenTurns(t *testing.T) {
 // The X frame carries the agent's exit status, a failure too, and the
 // result is still returned before the failure report.
 func TestExitStatusOnTheStream(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_EXIT": "9"})
 	resultOf(t, h)
@@ -311,6 +318,7 @@ func TestExitStatusOnTheStream(t *testing.T) {
 // I frames are the agent's standard input and C closes it: an agent that
 // copies its input until the end exits once C comes.
 func TestInputClosedEndsTheInput(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	self, _ := os.Executable()
 	h.fake.Offer(fakecp.Job{
@@ -332,6 +340,7 @@ func TestInputClosedEndsTheInput(t *testing.T) {
 // Scenario: Memory below the reserve. With a 16 GiB reserve and 20 GiB
 // available, the daemon declares free.mem_gib as 4.
 func TestMemoryBelowTheReserve(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.reserveMem = 16
 	s.host.MemAvailableGiB = 20
@@ -354,6 +363,7 @@ func TestMemoryBelowTheReserve(t *testing.T) {
 // of each check-in, so a host that loses memory declares fewer at its
 // next check-in; free memory is still the host's MemAvailable.
 func TestSlotsFollowTheHost(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.autoSlots = true
 	s.reserveMem = 8
@@ -373,6 +383,7 @@ func TestSlotsFollowTheHost(t *testing.T) {
 }
 
 func TestFreeNeverNegative(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.host.MemAvailableGiB = 10
 	s.host.DiskAvailableGiB = 5
@@ -387,6 +398,7 @@ func TestFreeNeverNegative(t *testing.T) {
 // The daemon does not poll while what it would declare is below the
 // smallest configured job.
 func TestNoPollBelowTheSmallestJob(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.host.MemAvailableGiB = 20 // 4 GiB above the reserve
 	s.smallest = config.Size{MemGiB: 8}
@@ -407,6 +419,7 @@ func TestNoPollBelowTheSmallestJob(t *testing.T) {
 // The daemon does not start a job that would take the host below its
 // reserve or floor; it reports the attempt failed, with no machine.
 func TestNoStartBelowTheReserve(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		mem, disk float64
 		want      string
@@ -436,6 +449,7 @@ func TestNoStartBelowTheReserve(t *testing.T) {
 // machine's environment, files or command line; and none in the
 // daemon's log or on its disk.
 func TestTheGuestSeesNoJobToken(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_DELAY": "300ms"})
 	var tokens map[string]string
@@ -499,6 +513,7 @@ func readTree(t *testing.T, dir string) string {
 // ONS-7, attempt 1, answers 409: the daemon stops ONS-7's machine
 // within one heartbeat interval and sends no report for attempt 1.
 func TestALostLeaseStopsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_MODE": "sleep"})
 	h.waitFor("the agent to run", 20*time.Second, func() bool {
@@ -562,6 +577,7 @@ func usageBody(t *testing.T, h *harness) map[string]any {
 
 // The usage body has exactly the fields the usage flow takes.
 func TestUsageBodyFields(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, nil)
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -579,6 +595,7 @@ func TestUsageBodyFields(t *testing.T) {
 // Scenario: Unknown amount. A run made model requests and its usage
 // cannot be read: the worker posts "measured": false.
 func TestUsageUnreadable(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"fail", "garbled"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t, defaults())
@@ -605,6 +622,7 @@ func TestUsageUnreadable(t *testing.T) {
 // A run that made no model request and whose usage cannot be read spent
 // nothing: zero, measured.
 func TestUsageNoModelRequests(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.noUsage = true
 	h := newHarness(t, s)
@@ -621,6 +639,7 @@ func TestUsageNoModelRequests(t *testing.T) {
 }
 
 func TestUsageReadable(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, nil)
 	u := usageOf(t, h)
@@ -632,6 +651,7 @@ func TestUsageReadable(t *testing.T) {
 // A daemon that stops leaves its running jobs to its next start: their
 // machines keep running and nothing is reported.
 func TestShutdownLeavesRunningJobs(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_MODE": "sleep"})
 	h.waitFor("the agent to run", 20*time.Second, func() bool {
@@ -650,6 +670,7 @@ func TestShutdownLeavesRunningJobs(t *testing.T) {
 }
 
 func TestDeclarationWithoutBackend(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.noStart = true
 	h := newHarness(t, s)

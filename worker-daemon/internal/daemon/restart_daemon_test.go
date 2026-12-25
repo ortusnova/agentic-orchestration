@@ -38,6 +38,7 @@ func holding(t *testing.T, h *harness) {
 // starts the agent again in the same machine, and the job reaches its
 // report once.
 func TestADaemonRestartKeepsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	holding(t, h)
 	m := h.machine("ONS-7", 1)
@@ -105,6 +106,7 @@ func TestADaemonRestartKeepsTheJob(t *testing.T) {
 // The adopted job cannot get its tokens back: the daemon deletes the
 // machine and reports the attempt failed once.
 func TestADaemonRestartWithoutResumeReportsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	holding(t, h)
 	m := h.machine("ONS-7", 1)
@@ -126,6 +128,7 @@ func TestADaemonRestartWithoutResumeReportsTheJob(t *testing.T) {
 // daemon adopts it, its heartbeat answers 410, and it releases the job:
 // the machine is deleted and nothing is reported.
 func TestADaemonRestartReleasesAJobSortieDropped(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	holding(t, h)
 	m := h.machine("ONS-7", 1)
@@ -145,6 +148,7 @@ func TestADaemonRestartReleasesAJobSortieDropped(t *testing.T) {
 // after a host reboot. The daemon reports the attempt failed once and
 // forgets it.
 func TestADaemonRestartWithTheMachineGoneReportsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	holding(t, h)
 	m := h.machine("ONS-7", 1)
@@ -169,6 +173,7 @@ func TestADaemonRestartWithTheMachineGoneReportsTheJob(t *testing.T) {
 // when its state directory was removed. The daemon deletes it at start;
 // a machine of another worker, or one no daemon started, is left alone.
 func TestADaemonRestartDeletesAMachineWithoutState(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	ctx := context.Background()
 	create := func(name string, labels map[string]string) machine.Machine {
@@ -194,6 +199,7 @@ func TestADaemonRestartDeletesAMachineWithoutState(t *testing.T) {
 // A new machine carries the worker's name, so the daemon knows its own;
 // with no machine_prefix or machine_label configured, as before.
 func TestAMachineNamesItsWorker(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_MODE": "sleep"})
 	h.waitFor("the machine", 20*time.Second, func() bool { return h.machine("ONS-7", 1) != nil })
@@ -217,6 +223,7 @@ func environment(env string, machines *fakemachine.Backend) setup {
 // With deploy_env set, each check-in declares it; with none, the
 // declaration carries no deploy_env at all, as before.
 func TestTheCheckInDeclaresTheEnvironment(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, environment("test-a", nil))
 	h.waitFor("a check-in", 10*time.Second, func() bool { _, ok := h.fake.Declaration("worker-gpu-1"); return ok })
 	if d, _ := h.fake.Declaration("worker-gpu-1"); d.DeployEnv != "test-a" {
@@ -236,6 +243,7 @@ func TestTheCheckInDeclaresTheEnvironment(t *testing.T) {
 // restart: each adopts its own machine and leaves the other's running,
 // and a machine with its own label that no record names is deleted.
 func TestTwoEnvironmentsOnOneHost(t *testing.T) {
+	t.Parallel()
 	host := &fakemachine.Backend{Dir: t.TempDir()}
 	a := newHarness(t, environment("test-a", host))
 	b := newHarness(t, environment("test-b", host))

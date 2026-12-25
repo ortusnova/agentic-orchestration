@@ -15,6 +15,7 @@ import (
 // 1 + 0.5*(8-1) = 4.5 (4 vCPUs), {2..16} GiB mem scales to 2 + 0.5*(24-2)
 // = 13 GiB (13312 MiB), and {4..40} GiB disk scales to cap 40 GiB.
 func TestRequiresBoundsDynamicSizing(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Requires = protocol.Requires{
@@ -38,6 +39,7 @@ func TestRequiresBoundsDynamicSizing(t *testing.T) {
 // A job whose bounds are invalid never starts: the daemon refuses it
 // before a machine exists, and says which axis is malformed.
 func TestRequiresInvalidBoundsRefused(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Requires.CPU = protocol.Range(8, 2)
@@ -56,6 +58,7 @@ func TestRequiresInvalidBoundsRefused(t *testing.T) {
 // A job requiring nested via structured Predicates starts its machine
 // with Nested enabled when the host supports it.
 func TestRequiresPredicatesNestedStartsNestedMachine(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	s.host.Nested = true
 	h := newHarness(t, s)
@@ -85,6 +88,7 @@ func TestRequiresPredicatesNestedStartsNestedMachine(t *testing.T) {
 // A job whose Predicates do not match the worker is refused before a
 // machine exists.
 func TestRequiresUnmatchedPredicatesRefused(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, nil, func(j *fakecp.Job) {
 		j.Requires.Predicates = &protocol.CapabilityPredicates{GPU: new(true)}

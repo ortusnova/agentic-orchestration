@@ -432,17 +432,16 @@ func newHarness(t *testing.T, s setup) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	pack := s.pack
 	if pack == "" {
 		pack = "/packs/agent.smolmachine"
 	}
 	usage := s.usage
 	if usage == nil {
-		usage = []string{self, "fake-usage"}
+		// Use a lightweight POSIX shell snippet instead of re-execing the
+		// -race-instrumented test binary a second time per job; keeps exact
+		// USAGE_MODE semantics while cutting ~1s per job under -race.
+		usage = []string{"/bin/sh", "-c", `case "$USAGE_MODE" in fail) echo "usage: no session data" >&2; exit 3;; garbled) echo "tokens: lots"; exit 0;; esac; echo '{"input_tokens":1200,"output_tokens":300,"cache_read_tokens":50,"model":"claude-test"}'`}
 	}
 	workerID := s.workerID
 	if workerID == "" {
@@ -589,10 +588,23 @@ func (h *harness) describe() string {
 	return b.String()
 }
 
+var (
+	seedBundleMu    sync.Mutex
+	seedBundleCache = map[string][]byte{}
+)
+
 // seedBundle builds a repository with branch on top of main, checked
-// out, and returns its bundle.
+// out, and returns its bundle. Bundles are deterministic per branch name and
+// cached in memory to avoid spawning git subprocesses on every test offer.
 func seedBundle(t *testing.T, branch string) []byte {
 	t.Helper()
+	seedBundleMu.Lock()
+	if cached, ok := seedBundleCache[branch]; ok {
+		seedBundleMu.Unlock()
+		return append([]byte(nil), cached...)
+	}
+	seedBundleMu.Unlock()
+
 	dir := t.TempDir()
 	git := func(args ...string) {
 		t.Helper()
@@ -615,6 +627,9 @@ func seedBundle(t *testing.T, branch string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedBundleMu.Lock()
+	seedBundleCache[branch] = append([]byte(nil), b...)
+	seedBundleMu.Unlock()
 	return b
 }
 

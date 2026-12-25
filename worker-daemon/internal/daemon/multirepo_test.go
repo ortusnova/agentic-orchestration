@@ -106,6 +106,7 @@ func cloneBundleFiles(t *testing.T, baseSeed, resultBundle []byte, branch string
 // with strict per-repo read/write enforcement, scenario:
 // Sibling read-only homelab checkout seeds cleanly alongside writable estate (smolvm/fakemachine).
 func TestMultiRepoSmolvmSeedingHomelabAndFleetCheck(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	h := newHarness(t, s)
 
@@ -214,6 +215,7 @@ printf 'verified:%s\n' "$result"
 // with strict per-repo read/write enforcement, scenario:
 // Sibling read-only homelab checkout seeds cleanly alongside writable estate (k8s-sandbox).
 func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
 
@@ -461,6 +463,7 @@ git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s mul
 }
 
 func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	h := newHarness(t, s)
 
@@ -518,6 +521,7 @@ func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
 }
 
 func TestMultiRepoTraversalRejectedBeforeMachineStart(t *testing.T) {
+	t.Parallel()
 	s := defaults()
 	h := newHarness(t, s)
 
@@ -562,6 +566,7 @@ func TestMultiRepoTraversalRejectedBeforeMachineStart(t *testing.T) {
 }
 
 func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
 

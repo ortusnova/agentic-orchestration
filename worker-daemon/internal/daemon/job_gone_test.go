@@ -48,6 +48,7 @@ func released(t *testing.T, h *harness) {
 // heartbeat or stdio dial answers 410. The daemon stops the agent,
 // deletes the machine, frees what the job reserved and reports nothing.
 func TestAJobCancelledAcrossARestartIsReleased(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, map[string]string{"AGENT_MODE": "hold-first"}, func(j *fakecp.Job) { j.KeepInputOpen = true })
 	h.waitFor("the agent to hold its turn", 20*time.Second, func() bool {
@@ -66,6 +67,7 @@ func TestAJobCancelledAcrossARestartIsReleased(t *testing.T) {
 // daemon releases the job within a heartbeat interval and reports
 // nothing.
 func TestAJobCancelledWhileItRunsIsReleased(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, map[string]string{"AGENT_MODE": "sleep"})
 	h.waitFor("the agent to run", 20*time.Second, func() bool {
@@ -105,6 +107,7 @@ func waitLeases(t *testing.T, h *harness, n int) {
 // as many leases as it takes; once Sortie serves the stream the job goes
 // on and succeeds, reported once.
 func TestASlowReadoptionKeepsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	streamUnserved(t, h)
 	waitLeases(t, h, 5)
@@ -127,6 +130,7 @@ func TestASlowReadoptionKeepsTheJob(t *testing.T) {
 // stream: the 410 releases it, the machine is deleted and nothing is
 // reported.
 func TestACancelWhileRedialingReleasesTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	streamUnserved(t, h)
 	waitLeases(t, h, 2)
@@ -139,6 +143,7 @@ func TestACancelWhileRedialingReleasesTheJob(t *testing.T) {
 // renewed, so the daemon ends the job, deletes the machine and reports
 // the attempt failed once.
 func TestHeartbeatsRefusedPastTheLeaseFailTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	streamUnserved(t, h)
 	h.fake.AnswerHeartbeat("ONS-7", 1, http.StatusServiceUnavailable)
@@ -158,6 +163,7 @@ func TestHeartbeatsRefusedPastTheLeaseFailTheJob(t *testing.T) {
 // longer than a lease, so Sortie can no longer hold the job: the daemon
 // stops the agent and deletes the machine instead of keeping it.
 func TestAControlPlaneAwayForALeaseEndsTheJob(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-7", 1, map[string]string{"AGENT_MODE": "hold-first"}, func(j *fakecp.Job) { j.KeepInputOpen = true })
 	h.waitFor("the agent to hold its turn", 20*time.Second, func() bool {

@@ -144,6 +144,7 @@ func (scmStub) MergePullRequest(context.Context, engineering.StorySpec, engineer
 // and wires the four engineering steps onto the worker beside Sortie
 // polling.
 func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	cfg := parseConfig(t, hatchetConfig(engine, dir))
@@ -239,6 +240,7 @@ func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 // configuration names no Hatchet and explicitly enables legacy Sortie polling:
 // it builds no Hatchet runtime, and its Sortie check-in runs as opted in.
 func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
+	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	cfg := parseConfig(t, map[string]any{
@@ -291,6 +293,7 @@ func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
 // worker-daemon mode runs Hatchet as the single orchestrator and issues zero
 // legacy Sortie /api/v1/workers/checkin or /api/v1/workers/poll calls.
 func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
+	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	engine := newHatchetEngine(t)
@@ -377,6 +380,7 @@ func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
 // when Hatchet is omitted, default mode does not poll Sortie unless
 // enable_sortie_polling is explicitly enabled.
 func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
+	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	cfg := parseConfig(t, map[string]any{
@@ -433,6 +437,7 @@ func (noopFleetSCM) OpenRollbackPR(context.Context, releasesteward.RollbackPRReq
 // steward.Runner registers its Hatchet actions alongside the engineering and
 // interactive actions without altering the unconfigured default.
 func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	cfg := parseConfig(t, hatchetConfig(engine, t.TempDir()))
 
@@ -494,6 +499,7 @@ func TestNewHatchetRuntimeRegistersStewardSteps(t *testing.T) {
 // steward.Runner in NewDefaultHatchetRuntime and refuses deploy_env mismatches
 // fail-closed.
 func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	rsPath := filepath.Join(dir, "release-steward.json")
@@ -539,6 +545,7 @@ func TestNewDefaultHatchetRuntimeLoadsReleaseStewardConfig(t *testing.T) {
 // unified worker-daemon Hatchet worker, supports capability/role filtering via
 // hatchet.steward_roles, and rejects deploy_env mismatches fail-closed.
 func TestNewDefaultHatchetRuntimeLoadsStewardWorkflowsAndRoles(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	rsPath := filepath.Join(dir, "release-steward.json")
@@ -616,6 +623,7 @@ workflows:
 }
 
 func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
+	t.Parallel()
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 	cfg := parseConfig(t, hatchetConfig(engine, dir))
@@ -688,6 +696,7 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 }
 
 func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
+	t.Parallel()
 	baseCfg := config.Config{
 		WorkerID:  "w-forge",
 		DeployEnv: "dev",

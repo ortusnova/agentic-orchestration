@@ -20,6 +20,7 @@ import (
 // offer does not declare the llm flow: no llm socket forward is created and
 // WORKER_LLM_URL is not injected into the guest environment.
 func TestWithoutLLMFlowIsUnchanged(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offer("ONS-7", 1, nil)
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -43,6 +44,7 @@ func TestWithoutLLMFlowIsUnchanged(t *testing.T) {
 // llm token injected, exposes neither tokens nor upstream URLs to the guest,
 // and counts llm requests in usage measurement.
 func TestLLMFlowEndToEndAndGuestIsolation(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, defaults())
 	var mu sync.Mutex
 	var authHeaders []string
@@ -174,6 +176,7 @@ func TestLLMFlowEndToEndAndGuestIsolation(t *testing.T) {
 // restarts mid-job, the adopted job keeps its llm socket forward, receives
 // the fresh llm flow token on resume, and serves llm requests in the restarted agent.
 func TestLLMFlowAdoptedAcrossRestart(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, restartSetup())
 	h.offerJob("ONS-7", 1, map[string]string{
 		"AGENT_MODE":         "hold-first",

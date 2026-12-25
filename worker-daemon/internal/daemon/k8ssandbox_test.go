@@ -35,6 +35,7 @@ import (
 )
 
 func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
+	t.Parallel()
 	host := hostinfo.Snapshot{
 		OS:               "linux",
 		Arch:             "amd64",
@@ -111,6 +112,7 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 }
 
 func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
+	t.Parallel()
 	nestedTrue := true
 	cases := map[string]protocol.Requires{
 		"CapabilityNested": {
@@ -204,6 +206,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 }
 
 func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T) {
+	t.Parallel()
 	// 1. Default smolvm daemon with no pack refuses an unpacked image.
 	s := defaults()
 	smol := newHarness(t, s)
@@ -307,6 +310,7 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 // /run/worker seed/result file copy, /workspace exec, forwarder routing with
 // zero raw credentials in the pod, and sandbox deletion on completion.
 func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
+	t.Parallel()
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
 

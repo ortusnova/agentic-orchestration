@@ -3,6 +3,7 @@ package daemon
 import "testing"
 
 func TestParseHeads(t *testing.T) {
+	t.Parallel()
 	const a, b = "aaaa", "bbbb"
 	for name, tc := range map[string]struct {
 		out, branch, tip string

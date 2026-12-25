@@ -61,6 +61,7 @@ func baseDoc(stateDir string, extra map[string]any) map[string]any {
 // Hatchet block builds no runtime and no worker, so Sortie polling is all
 // the daemon runs.
 func TestRuntimeWithoutHatchetIsNil(t *testing.T) {
+	t.Parallel()
 	cfg := parse(t, baseDoc(t.TempDir(), nil))
 	r, err := daemon.NewHatchetRuntime(cfg, daemon.EngineeringOptions{}, nil, quiet())
 	if r != nil || err != nil {
@@ -75,6 +76,7 @@ func TestRuntimeWithoutHatchetIsNil(t *testing.T) {
 // TestRuntimeWiresEngineeringSteps checks that a Hatchet-configured daemon
 // binds the engineering adapter's four steps.
 func TestRuntimeWiresEngineeringSteps(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	token := dir + "/hatchet-token"
 	if err := os.WriteFile(token, []byte("token\n"), 0o600); err != nil {
@@ -134,6 +136,7 @@ func TestRuntimeWiresEngineeringSteps(t *testing.T) {
 // Hatchet token enables the worker, and one that is not leaves Sortie
 // polling alone with the configuration untouched.
 func TestHatchetConfiguredFollowsTheHostsToken(t *testing.T) {
+	t.Parallel()
 	cfg := parse(t, baseDoc(t.TempDir(), map[string]any{"deploy_env": "prod"}))
 	old := daemon.HatchetTokenFilePath()
 	t.Cleanup(func() { daemon.SetHatchetTokenFile(old) })
@@ -172,6 +175,7 @@ func TestHatchetConfiguredFollowsTheHostsToken(t *testing.T) {
 // host-local /etc/worker-daemon/github-token dependency and never leaks
 // Pomerium mTLS credentials onto the inner GitHub HTTP transport.
 func TestDefaultHatchetRuntimeWiresAllProductionCollaborators(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	hatchetTok := filepath.Join(dir, "hatchet-token")
 	if err := os.WriteFile(hatchetTok, []byte("hatchet-secret\n"), 0o600); err != nil {
@@ -295,6 +299,7 @@ func TestDefaultHatchetRuntimeWiresAllProductionCollaborators(t *testing.T) {
 }
 
 func TestDefaultHatchetRuntimeMachineFactoryAndInvalidOverlayFailClosed(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	hatchetTok := filepath.Join(dir, "hatchet-token")
 	if err := os.WriteFile(hatchetTok, []byte("hatchet-secret\n"), 0o600); err != nil {
@@ -343,6 +348,7 @@ func TestDefaultHatchetRuntimeMachineFactoryAndInvalidOverlayFailClosed(t *testi
 }
 
 func TestHatchetRuntimeWiresACPGatewayExecutor(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	hatTok := filepath.Join(dir, "hatchet-tok")
 	gwTok := filepath.Join(dir, "gw-tok")
