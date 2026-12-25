@@ -68,8 +68,27 @@ resolve_nono_binary() {
   fi
 
   log "Downloading and SHA256-verifying pinned nono v${NONO_VERSION}"
-  nono_install "$out_dir"
+  nono_install "$out_dir" || return 1
+  [[ -x "${out_dir}/nono" ]] || return 1
   printf '%s' "${out_dir}/nono"
+}
+
+WORKDIR=""
+LIVE_PIDS=()
+
+cleanup_procs() {
+  local p
+  for p in "${LIVE_PIDS[@]}"; do
+    kill "$p" >/dev/null 2>&1 || true
+  done
+  LIVE_PIDS=()
+}
+
+cleanup_all() {
+  cleanup_procs
+  if [[ -n "${WORKDIR:-}" ]]; then
+    rm -rf "$WORKDIR"
+  fi
 }
 
 run_offline_live_nono_proof() {
@@ -163,13 +182,7 @@ EOF
 }
 EOF
 
-  local pids=()
-  cleanup_procs() {
-    local p
-    for p in "${pids[@]}"; do
-      kill "$p" >/dev/null 2>&1 || true
-    done
-  }
+  LIVE_PIDS=()
   trap cleanup_procs RETURN
 
   # 2. Start local HTTPS upstream LLM mock + local introspection control-plane mock.
@@ -258,7 +271,7 @@ t = threading.Thread(target=cp_srv.serve_forever, daemon=True)
 t.start()
 up_srv.serve_forever()
 PY
-  pids+=("$!")
+  LIVE_PIDS+=("$!")
 
   # 3. Start unmodified upstream nono proxy.
   NONO_PROXY_PASS="$nono_pass" \
@@ -272,7 +285,7 @@ PY
     --profile "$workdir/nono-profile.json" \
     --proxy-ca-cert "$workdir/ca.crt" \
     --proxy-ca-key "$workdir/ca.key" > "$workdir/nono.log" 2>&1 &
-  pids+=("$!")
+  LIVE_PIDS+=("$!")
 
   # 4. Start ao-control --role=egress chained in front of nono with tight token quota (100 tokens).
   SSL_CERT_FILE="$workdir/ca.crt" \
@@ -290,7 +303,7 @@ PY
     -llm-gateway-config="$workdir/gateway-config.json" \
     -llm-gateway-internal-token-file="$workdir/control-token" \
     -llm-job-max-tokens=100 > "$workdir/egress.log" 2>&1 &
-  pids+=("$!")
+  LIVE_PIDS+=("$!")
 
   # Wait for nono and ao-egress readiness.
   python3 - "$nono_port" "$egress_port" <<'PY'
@@ -379,17 +392,16 @@ PY
 }
 
 main() {
-  local workdir
-  workdir="$(mktemp -d)"
-  chmod 700 "$workdir"
-  trap 'rm -rf "$workdir"' EXIT
+  WORKDIR="$(mktemp -d)"
+  chmod 700 "$WORKDIR"
+  trap cleanup_all EXIT
 
-  mkdir -p "$workdir/bin" "$workdir/nono-home"
-  local nono_bin
-  nono_bin="$(resolve_nono_binary "$workdir/bin")"
+  mkdir -p "$WORKDIR/bin" "$WORKDIR/nono-home"
+  local nono_bin=""
+  nono_bin="$(resolve_nono_binary "$WORKDIR/bin")"
   log "Using real nono binary: ${nono_bin}"
 
-  run_offline_live_nono_proof "$nono_bin" "$workdir"
+  run_offline_live_nono_proof "$nono_bin" "$WORKDIR"
 
   if [[ "${RUN_GO_LIVE_TESTS:-0}" == "1" || -n "${CP_EGRESS_ANTHROPIC:-}" ]]; then
     log "Running Go live nono tests (TestLive*)"
