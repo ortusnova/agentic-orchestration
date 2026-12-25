@@ -136,6 +136,10 @@ type IntakeConfig struct {
 	// AllowedMTLSIdentities optionally restricts verified client certificates to
 	// specific DNS SANs, URI SANs, or CommonNames. Empty allows any verified cert.
 	AllowedMTLSIdentities []string
+	// MTLSTenantMap optionally maps verified client certificate identities (DNS
+	// SAN, URI SAN, CommonName, or OrganizationalUnit) to an authoritative tenant
+	// identifier for mTLS-only multi-tenant event intake.
+	MTLSTenantMap map[string]string
 
 	// Cooldown sets the per-(source, fingerprint) duplicate suppression window.
 	// Zero defaults to DefaultIntakeCooldown (5m).
@@ -202,6 +206,7 @@ type IntakeHandler struct {
 	requireMTLS     bool
 	clientCAs       *x509.CertPool
 	allowedMTLSIDs  []string
+	mtlsTenantMap   map[string]string
 	cooldown        time.Duration
 	maxDedupe       int
 	maxBodyBytes    int64
@@ -261,6 +266,17 @@ func NewIntakeHandler(cfg IntakeConfig) (*IntakeHandler, error) {
 			allowedIDs = append(allowedIDs, trimmed)
 		}
 	}
+	var mtlsTenantMap map[string]string
+	if len(cfg.MTLSTenantMap) > 0 {
+		mtlsTenantMap = make(map[string]string, len(cfg.MTLSTenantMap))
+		for k, v := range cfg.MTLSTenantMap {
+			ck := strings.TrimSpace(k)
+			cv := strings.TrimSpace(v)
+			if ck != "" && validMTLSTenantID(cv) {
+				mtlsTenantMap[ck] = cv
+			}
+		}
+	}
 
 	var secretsToScrub []string
 	secretsToScrub = append(secretsToScrub, rawTokens...)
@@ -274,10 +290,11 @@ func NewIntakeHandler(cfg IntakeConfig) (*IntakeHandler, error) {
 		allowedFlows:    slices.Clone(cfg.AllowedFlows),
 		multiTenant:     cfg.MultiTenant,
 		defaultTenantID: strings.TrimSpace(cfg.DefaultTenantID),
-		allowMTLS:       cfg.AllowMTLS || cfg.RequireMTLS || cfg.ClientCAs != nil || len(allowedIDs) > 0,
+		allowMTLS:       cfg.AllowMTLS || cfg.RequireMTLS || cfg.ClientCAs != nil || len(allowedIDs) > 0 || len(mtlsTenantMap) > 0,
 		requireMTLS:     cfg.RequireMTLS,
 		clientCAs:       cfg.ClientCAs,
 		allowedMTLSIDs:  allowedIDs,
+		mtlsTenantMap:   mtlsTenantMap,
 		cooldown:        cooldown,
 		maxDedupe:       maxDedupe,
 		maxBodyBytes:    maxBody,
@@ -427,7 +444,7 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 		}
 	}
 
-	mtlsPrincipal, mtlsValid := h.verifyMTLS(r)
+	mtlsPrincipal, mtlsTenant, mtlsValid := h.verifyMTLS(r)
 
 	if h.requireMTLS {
 		if !mtlsValid {
@@ -437,25 +454,31 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 			return "", "", newTypedError(http.StatusUnauthorized, ErrCodeUnauthorized, "valid bearer token is required alongside mTLS")
 		}
 		if bearerValid {
+			if mtlsTenant != "" && mtlsTenant != bearerTenant {
+				return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS client certificate tenant does not match bearer token tenant")
+			}
 			return "mtls:" + mtlsPrincipal, bearerTenant, nil
 		}
-		tid, tidOK := resolveTenantID(ctxTenant, h.multiTenant, h.defaultTenantID)
+		tid, tidOK := resolveTenantID(firstNonEmpty(mtlsTenant, ctxTenant), h.multiTenant, h.defaultTenantID)
 		if !tidOK {
-			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant context in multi-tenant mode")
+			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant identity in multi-tenant mode")
 		}
 		return "mtls:" + mtlsPrincipal, tid, nil
 	}
 
 	if bearerValid {
 		if mtlsValid {
+			if mtlsTenant != "" && mtlsTenant != bearerTenant {
+				return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS client certificate tenant does not match bearer token tenant")
+			}
 			return bearerPrincipal + "+mtls:" + mtlsPrincipal, bearerTenant, nil
 		}
 		return bearerPrincipal, bearerTenant, nil
 	}
 	if h.allowMTLS && mtlsValid {
-		tid, tidOK := resolveTenantID(ctxTenant, h.multiTenant, h.defaultTenantID)
+		tid, tidOK := resolveTenantID(firstNonEmpty(mtlsTenant, ctxTenant), h.multiTenant, h.defaultTenantID)
 		if !tidOK {
-			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant context in multi-tenant mode")
+			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant identity in multi-tenant mode")
 		}
 		return "mtls:" + mtlsPrincipal, tid, nil
 	}
@@ -471,9 +494,9 @@ func (h *IntakeHandler) matchTokenConstantTime(candidate string) bool {
 	return matched == 1
 }
 
-func (h *IntakeHandler) verifyMTLS(r *http.Request) (string, bool) {
+func (h *IntakeHandler) verifyMTLS(r *http.Request) (string, string, bool) {
 	if !h.allowMTLS || r.TLS == nil {
-		return "", false
+		return "", "", false
 	}
 	var leaf *x509.Certificate
 	if len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
@@ -495,24 +518,119 @@ func (h *IntakeHandler) verifyMTLS(r *http.Request) (string, bool) {
 		}
 	}
 	if leaf == nil {
-		return "", false
+		return "", "", false
 	}
 
 	identities := certIdentities(leaf)
+	certTenant := extractMTLSTenant(leaf, identities, h.mtlsTenantMap)
 	if len(h.allowedMTLSIDs) > 0 {
 		for _, id := range identities {
 			for _, allowed := range h.allowedMTLSIDs {
 				if constantTimeStringEqual(id, allowed) {
-					return id, true
+					return id, certTenant, true
 				}
 			}
 		}
-		return "", false
+		return "", "", false
 	}
 	if len(identities) > 0 {
-		return identities[0], true
+		return identities[0], certTenant, true
 	}
-	return leaf.Subject.String(), true
+	return leaf.Subject.String(), certTenant, true
+}
+
+func extractMTLSTenant(cert *x509.Certificate, identities []string, tenantMap map[string]string) string {
+	if cert == nil {
+		return ""
+	}
+	// 1. Explicit operator-configured identity -> tenant mapping takes precedence.
+	if len(tenantMap) > 0 {
+		for _, id := range identities {
+			if tid, ok := tenantMap[id]; ok && validMTLSTenantID(tid) {
+				return tid
+			}
+		}
+		for _, ou := range cert.Subject.OrganizationalUnit {
+			if tid, ok := tenantMap[strings.TrimSpace(ou)]; ok && validMTLSTenantID(tid) {
+				return tid
+			}
+		}
+	}
+	// 2. Structured URI SANs (e.g. spiffe://<domain>/tenant/<id>/..., ao://tenant/<id>, urn:ortus:tenant:<id>).
+	for _, u := range cert.URIs {
+		raw := strings.TrimSpace(u.String())
+		if raw == "" {
+			continue
+		}
+		if strings.EqualFold(u.Scheme, "urn") {
+			lower := strings.ToLower(raw)
+			if strings.HasPrefix(lower, "urn:ortus:tenant:") {
+				cand := strings.TrimSpace(raw[len("urn:ortus:tenant:"):])
+				cand, _, _ = strings.Cut(cand, ":")
+				if validMTLSTenantID(cand) {
+					return cand
+				}
+			}
+			continue
+		}
+		if strings.EqualFold(u.Scheme, "ao") && strings.EqualFold(u.Host, "tenant") {
+			cand := strings.Trim(u.Path, "/")
+			cand, _, _ = strings.Cut(cand, "/")
+			if validMTLSTenantID(cand) {
+				return cand
+			}
+		}
+		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+		for i := 0; i+1 < len(segs); i++ {
+			if strings.EqualFold(segs[i], "tenant") && validMTLSTenantID(segs[i+1]) {
+				return segs[i+1]
+			}
+		}
+	}
+	// 3. Subject OrganizationalUnit (e.g. OU=tenant:acme or OU=tenant=acme).
+	for _, ou := range cert.Subject.OrganizationalUnit {
+		if tid := parseTenantTag(ou); tid != "" {
+			return tid
+		}
+	}
+	// 4. Subject CommonName (e.g. CN=tenant:acme or CN=tenant:acme/service).
+	if tid := parseTenantTag(cert.Subject.CommonName); tid != "" {
+		return tid
+	}
+	return ""
+}
+
+func parseTenantTag(raw string) string {
+	s := strings.TrimSpace(raw)
+	lower := strings.ToLower(s)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "tenant:"):
+		rest = s[len("tenant:"):]
+	case strings.HasPrefix(lower, "tenant="):
+		rest = s[len("tenant="):]
+	default:
+		return ""
+	}
+	rest, _, _ = strings.Cut(rest, "/")
+	rest = strings.TrimSpace(rest)
+	if validMTLSTenantID(rest) {
+		return rest
+	}
+	return ""
+}
+
+func validMTLSTenantID(s string) bool {
+	if s == "" || len(s) > 128 || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func certIdentities(cert *x509.Certificate) []string {

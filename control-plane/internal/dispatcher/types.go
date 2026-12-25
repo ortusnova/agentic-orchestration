@@ -30,6 +30,11 @@ const (
 	DefaultBaseBranch   = "main"
 	DefaultMergeStrat   = "squash"
 	DefaultPollInterval = 15 * time.Second
+	DefaultTenantID     = "default"
+
+	// DefaultAdvisoryLockKey is the default PostgreSQL advisory lock key used
+	// to serialize HA story-dispatcher ticks across control-plane replicas.
+	DefaultAdvisoryLockKey int64 = 0x616f646973706174 // "aodispat"
 
 	// NumericLabelScale matches worker-daemon's fixed-point x100 encoding for
 	// fractional Hatchet DesiredWorkerLabels (e.g. gpu_vram_gib).
@@ -41,6 +46,28 @@ const (
 	ComparatorGreaterThanOrEqual = "GREATER_THAN_OR_EQUAL"
 	ComparatorLessThanOrEqual    = "LESS_THAN_OR_EQUAL"
 )
+
+type tenantContextKey struct{}
+
+// ContextWithTenantID attaches a verified tenant identifier to ctx for
+// downstream ledger, metrics, and callback implementations.
+func ContextWithTenantID(ctx context.Context, tenantID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tenantContextKey{}, strings.TrimSpace(tenantID))
+}
+
+// TenantIDFromContext retrieves the verified tenant identifier attached to ctx.
+func TenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if tid, ok := ctx.Value(tenantContextKey{}).(string); ok {
+		return strings.TrimSpace(tid)
+	}
+	return ""
+}
 
 var (
 	// ErrInvalidStory indicates a malformed story record or dispatch input.
@@ -159,6 +186,7 @@ func (r RunRepository) Clone() RunRepository {
 // StorySpec is the exact JSON wire payload expected by
 // worker-daemon/internal/deliverable/engineering.Adapter.
 type StorySpec struct {
+	TenantID           string               `json:"tenant_id,omitempty"`
 	StoryID            string               `json:"story_id"`
 	Repository         string               `json:"repository"`
 	BaseBranch         string               `json:"base_branch"`
@@ -386,6 +414,7 @@ func (r StepRequirements) DesiredWorkerLabels() map[string]DesiredWorkerLabel {
 // StoryRecord is one candidate story returned by StoryLedger.ListDispatchable
 // (backed by ao-control's CNPG Postgres ledger in production).
 type StoryRecord struct {
+	TenantID           string               `json:"tenant_id,omitempty"`
 	StoryID            string               `json:"story_id"`
 	WorkstreamID       string               `json:"workstream_id,omitempty"`
 	Title              string               `json:"title"`
@@ -442,6 +471,19 @@ type StoryGetter interface {
 	GetStory(ctx context.Context, storyID string) (StoryRecord, bool, error)
 }
 
+// TenantStoryGetter is an optional tenant-scoped extension of StoryLedger used
+// by in-flight reconciliation when stories across multiple tenants are active.
+type TenantStoryGetter interface {
+	GetStoryForTenant(ctx context.Context, tenantID, storyID string) (StoryRecord, bool, error)
+}
+
+// AdvisoryLocker provides non-blocking distributed leader election (such as
+// PostgreSQL pg_try_advisory_lock) so HA control-plane replicas never overlap
+// dispatch ticks.
+type AdvisoryLocker interface {
+	TryAdvisoryLock(ctx context.Context, key int64) (release func(), acquired bool, err error)
+}
+
 // WorkClassMetrics reports live concurrency, open PR, and spend figures used
 // by pkg/workclass PolicyEvaluator.CheckSpawn.
 type WorkClassMetrics struct {
@@ -470,6 +512,7 @@ var _ TokenMinter = (*tokens.Service)(nil)
 // payload, including the exact StorySpec, StepRequirements, DesiredWorkerLabels,
 // and minted per-attempt token.
 type TriggerRequest struct {
+	TenantID            string                        `json:"tenant_id,omitempty"`
 	WorkflowName        string                        `json:"workflow_name"`
 	WorkstreamID        string                        `json:"workstream_id"`
 	StoryID             string                        `json:"story_id"`
@@ -497,6 +540,7 @@ type HatchetTrigger interface {
 
 // DispatchOutcome summarizes the result of evaluating and dispatching one story.
 type DispatchOutcome struct {
+	TenantID      string                 `json:"tenant_id,omitempty"`
 	StoryID       string                 `json:"story_id"`
 	WorkstreamID  string                 `json:"workstream_id,omitempty"`
 	WorkClassID   string                 `json:"work_class_id,omitempty"`
