@@ -412,6 +412,9 @@ func (c *inProcessACPClient) ListProviders(ctx context.Context, req apihttp.Gate
 		"X-Ortus-Groups":       strings.Join(req.Groups, ","),
 		"X-Ortus-Session-Mode": req.SessionMode,
 	}
+	if d := strings.TrimSpace(req.DelegatedBy); d != "" {
+		hdrs["X-Ortus-Delegated-By"] = d
+	}
 	tid := strings.TrimSpace(req.TenantID)
 	if tid == "" {
 		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {

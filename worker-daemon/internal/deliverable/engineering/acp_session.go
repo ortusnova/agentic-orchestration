@@ -38,12 +38,18 @@ const (
 	acpSessionProtocol = "acp-gateway-stdio/1"
 	acpSessionPath     = "/v1/acp/session"
 
-	headerWorkstreamID = "X-Ortus-Workstream-ID"
-	headerPolicy       = "X-Ortus-Policy"
-	headerWorker       = "X-Ortus-Worker"
-	headerRole         = "X-Ortus-Role"
-	headerHarness      = "X-Ortus-Harness"
-	headerStopCause    = "X-ACP-Stop-Cause"
+	headerWorkstreamID    = "X-Ortus-Workstream-ID"
+	headerPolicy          = "X-Ortus-Policy"
+	headerProvider        = "X-Ortus-Provider"
+	headerModelRequest    = "X-Ortus-Model"
+	headerPrincipal       = "X-Ortus-Principal"
+	headerDelegatedBy     = "X-Ortus-Delegated-By"
+	headerPrincipalGroups = "X-Ortus-Groups"
+	headerSessionMode     = "X-Ortus-Session-Mode"
+	headerWorker          = "X-Ortus-Worker"
+	headerRole            = "X-Ortus-Role"
+	headerHarness         = "X-Ortus-Harness"
+	headerStopCause       = "X-ACP-Stop-Cause"
 
 	defaultACPDialTimeout = 20 * time.Second
 	defaultACPTurnTimeout = 30 * time.Minute
@@ -599,8 +605,28 @@ func (e *ACPGatewayExecutor) runGatewaySession(ctx context.Context, authToken, t
 	if tenantID != "" {
 		h.Set(cp.HeaderTenantID, tenantID)
 	}
-	if pol := firstNonEmpty(ws.Labels["acp_policy"], ws.Labels["policy"], e.Policy); pol != "" {
+	if pol := firstNonEmpty(spec.ACPPolicy, ws.Labels["acp_policy"], ws.Labels["policy"], e.Policy); pol != "" {
 		h.Set(headerPolicy, pol)
+	}
+	if prov := firstNonEmpty(spec.Provider, ws.Labels["provider"]); prov != "" {
+		h.Set(headerProvider, prov)
+	}
+	if mod := firstNonEmpty(spec.Model, ws.Labels["model"]); mod != "" {
+		h.Set(headerModelRequest, mod)
+	}
+	if principal := firstNonEmpty(spec.Principal, ws.Labels["principal"]); principal != "" {
+		h.Set(headerPrincipal, principal)
+	}
+	if delegatedBy := firstNonEmpty(spec.DelegatedBy, ws.Labels["delegated_by"]); delegatedBy != "" {
+		h.Set(headerDelegatedBy, delegatedBy)
+	}
+	if len(spec.PrincipalGroups) > 0 {
+		h.Set(headerPrincipalGroups, strings.Join(spec.PrincipalGroups, ","))
+	} else if groups := strings.TrimSpace(ws.Labels["principal_groups"]); groups != "" {
+		h.Set(headerPrincipalGroups, groups)
+	}
+	if spec.Principal != "" || spec.DelegatedBy != "" || spec.Provider != "" {
+		h.Set(headerSessionMode, "autonomous")
 	}
 	if worker := firstNonEmpty(ws.WorkerID, e.WorkerID); worker != "" {
 		h.Set(headerWorker, worker)
@@ -817,6 +843,9 @@ func buildEngineeringPrompt(ws deliverable.WorkstreamContext, spec StorySpec) st
 	}
 	if ws.WorkstreamID != "" {
 		fmt.Fprintf(&b, "Workstream: %s\n", ws.WorkstreamID)
+	}
+	if prompt := strings.TrimSpace(spec.Prompt); prompt != "" && prompt != strings.TrimSpace(spec.AcceptanceCriteria) {
+		fmt.Fprintf(&b, "\nTask Instructions:\n%s\n", prompt)
 	}
 	if strings.TrimSpace(spec.AcceptanceCriteria) != "" {
 		fmt.Fprintf(&b, "\nAcceptance Criteria:\n%s\n", strings.TrimSpace(spec.AcceptanceCriteria))

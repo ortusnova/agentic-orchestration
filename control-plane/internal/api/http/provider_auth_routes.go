@@ -23,10 +23,13 @@ import (
 
 const (
 	headerOrtusPrincipal   = "X-Ortus-Principal"
+	headerOrtusDelegatedBy = "X-Ortus-Delegated-By"
 	headerOrtusGroups      = "X-Ortus-Groups"
 	headerOrtusSessionMode = "X-Ortus-Session-Mode"
 	headerOrtusTenantID    = "X-Ortus-Tenant-ID"
 	headerTenantID         = "X-Tenant-ID"
+
+	sessionModeAutonomous = "autonomous"
 
 	maxGatewayResponseBytes = 1 << 20
 )
@@ -37,6 +40,7 @@ var providerSlugRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 type GatewayProvidersRequest struct {
 	TenantID    string
 	Principal   string
+	DelegatedBy string
 	Groups      []string
 	SessionMode string
 }
@@ -155,6 +159,9 @@ func (c *HTTPACPGatewayClient) ListProviders(ctx context.Context, req GatewayPro
 	httpReq.Header.Set("Accept", "application/json")
 	if p := strings.TrimSpace(req.Principal); p != "" {
 		httpReq.Header.Set(headerOrtusPrincipal, p)
+	}
+	if d := strings.TrimSpace(req.DelegatedBy); d != "" {
+		httpReq.Header.Set(headerOrtusDelegatedBy, d)
 	}
 	if len(req.Groups) > 0 {
 		httpReq.Header.Set(headerOrtusGroups, strings.Join(req.Groups, ","))

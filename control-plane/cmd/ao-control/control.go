@@ -391,7 +391,16 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("work ledger router: %w", err)
 	}
 
-	// 11. RemoteTaskService (/api/v1/remote-tasks*, /mcp/remote, /mcp/workstream).
+	// 11. Egress + ACP clients (in-process in --role=all; HTTP adapters in --role=control).
+	egressClient, acpStatusClient, acpGatewayClient, budgetProvider, egressUsageProvider, tenantEgressUsageProvider, err := buildCrossRoleClients(
+		cfg, st, defaultTenantID, resolvedControlToken, egressGate, acpGW,
+	)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+
+	// 12. RemoteTaskService (/api/v1/remote-tasks*, /mcp/remote, /mcp/workstream).
 	remoteTaskDisp, err := buildRemoteTaskDispatcher(cfg)
 	if err != nil {
 		cleanupOnErr()
@@ -403,6 +412,7 @@ func buildControlRuntime(
 		Catalog:           catalog,
 		WorkClassResolver: wcResolver.ResolveCatalog,
 		Dispatcher:        remoteTaskDisp,
+		ProviderCatalog:   acpGatewayClient,
 		SpanEmitter:       spanEmitter,
 		Redactor:          redactor,
 		DeployEnv:         cfg.DeployEnv,
@@ -410,15 +420,6 @@ func buildControlRuntime(
 		DefaultTenantID:   defaultTenantID,
 		Logger:            log,
 	})
-
-	// 12. Egress + ACP clients (in-process in --role=all; HTTP adapters in --role=control).
-	egressClient, acpStatusClient, acpGatewayClient, budgetProvider, egressUsageProvider, tenantEgressUsageProvider, err := buildCrossRoleClients(
-		cfg, st, defaultTenantID, resolvedControlToken, egressGate, acpGW,
-	)
-	if err != nil {
-		cleanupOnErr()
-		return nil, err
-	}
 
 	// 13. Hatchet lease client, InteractiveSessionManager & IdleSessionReaper.
 	hatchetLease, err := buildHatchetLeaseClient(cfg)

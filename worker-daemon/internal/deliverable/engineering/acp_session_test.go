@@ -25,14 +25,15 @@ import (
 )
 
 type fakeEngGateway struct {
-	srv         *httptest.Server
-	token       string
-	mu          sync.Mutex
-	tunnels     map[string]*flows.TunnelMux
-	httpReg     map[string]struct{ url, tok string }
-	deregisters int
-	onPrompt    func(t *testing.T, client *http.Client, endpointURL, sandboxToken string) (updates []string, fallbackCause string)
-	breakerStop string
+	srv            *httptest.Server
+	token          string
+	mu             sync.Mutex
+	tunnels        map[string]*flows.TunnelMux
+	httpReg        map[string]struct{ url, tok string }
+	deregisters    int
+	sessionHeaders []http.Header
+	onPrompt       func(t *testing.T, client *http.Client, endpointURL, sandboxToken string) (updates []string, fallbackCause string)
+	breakerStop    string
 }
 
 func startFakeEngGateway(t *testing.T, controlToken string) *fakeEngGateway {
@@ -107,6 +108,7 @@ func (g *fakeEngGateway) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	case acpSessionPath:
 		g.mu.Lock()
+		g.sessionHeaders = append(g.sessionHeaders, r.Header.Clone())
 		stop := g.breakerStop
 		g.mu.Unlock()
 		if stop != "" {
@@ -622,4 +624,86 @@ type execInterceptMachine struct {
 
 func (m *execInterceptMachine) Exec(ctx context.Context, call machine.Exec) (int, error) {
 	return m.onExec(ctx, call)
+}
+
+func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		model     string
+		acpPolicy string
+	}{
+		{name: "antigravity_acp_sub", provider: "antigravity", model: "gemini-4-neon-high", acpPolicy: "review"},
+		{name: "anthropic_pi_http", provider: "anthropic", model: "claude-opus-5-5", acpPolicy: "build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := startFakeEngGateway(t, "test-control-token")
+			gw.onPrompt = func(t *testing.T, client *http.Client, endpointURL, sandboxToken string) ([]string, string) {
+				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
+					t.Errorf("write status: %v", err)
+				}
+				return []string{"subagent completed on " + tc.provider}, ""
+			}
+
+			_, spec, space := prepareStoryRepo(t)
+			spec.Provider = tc.provider
+			spec.Model = tc.model
+			spec.ACPPolicy = tc.acpPolicy
+			spec.Principal = "bot:rtask-subagent-1"
+			spec.DelegatedBy = "user:alice"
+			spec.PrincipalGroups = []string{"engineering", "ops"}
+			spec.Prompt = "Review the workspace and summarize findings."
+
+			fb := &fakemachine.Backend{Dir: t.TempDir()}
+			exec := &ACPGatewayExecutor{
+				GatewayURL:   gw.srv.URL,
+				ControlToken: "test-control-token",
+				SandboxMode:  "tunnel",
+				MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, _ StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
+					m, err := fb.Create(ctx, machine.Spec{Name: "subagent-" + tc.name})
+					if err != nil {
+						return nil, nil, err
+					}
+					return m, func() {
+						_ = m.Stop(context.Background())
+						_ = m.Delete(context.Background())
+					}, nil
+				},
+			}
+
+			out, err := exec.RunSession(context.Background(), deliverable.WorkstreamContext{
+				TenantID:     "tenant-a",
+				WorkstreamID: "rtask-subagent-1",
+				Attempt:      1,
+			}, spec, space)
+			if err != nil {
+				t.Fatalf("RunSession(%s): %v", tc.name, err)
+			}
+			if !strings.Contains(out.Transcript, "subagent completed on "+tc.provider) {
+				t.Fatalf("unexpected transcript: %q", out.Transcript)
+			}
+
+			gw.mu.Lock()
+			hdrs := append([]http.Header(nil), gw.sessionHeaders...)
+			gw.mu.Unlock()
+			if len(hdrs) != 1 {
+				t.Fatalf("expected 1 session dial, got %d", len(hdrs))
+			}
+			h := hdrs[0]
+			checks := map[string]string{
+				headerProvider:        tc.provider,
+				headerModelRequest:    tc.model,
+				headerPolicy:          tc.acpPolicy,
+				headerPrincipal:       "bot:rtask-subagent-1",
+				headerDelegatedBy:     "user:alice",
+				headerPrincipalGroups: "engineering,ops",
+				headerSessionMode:     "autonomous",
+			}
+			for k, want := range checks {
+				if got := h.Get(k); got != want {
+					t.Errorf("header %s = %q, want %q", k, got, want)
+				}
+			}
+		})
+	}
 }

@@ -88,7 +88,7 @@ ao attach <id>                                       # attach interactively to a
 ao session list                                      # interactive sandboxes (create, list, get, checkpoint, stop, delete, grant, attach, models)
 ao auth status                                       # personal LLM provider custody via OpenBao (connect, revoke, status)
 ao acp-proxy                                         # stdio-to-WebSocket ACP shim for editors
-ao mcp-serve                                         # stdio JSON-RPC 2.0 MCP bridge forwarding to /mcp/remote
+ao mcp-serve                                         # stdio JSON-RPC 2.0 MCP bridge forwarding to /mcp/remote (list_providers, dispatch_task with provider/model/acp_policy, task_status, task_events, cancel_task, list_tasks)
 ```
 
 Global flags: `--url` (`AO_URL`, `AO_CONTROL_PLANE_URL`), `--token` (`AO_TOKEN`,
