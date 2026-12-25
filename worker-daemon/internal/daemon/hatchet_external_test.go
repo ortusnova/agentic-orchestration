@@ -94,32 +94,15 @@ func TestRuntimeWiresEngineeringSteps(t *testing.T) {
 		t.Fatal("a Hatchet-configured daemon builds the worker")
 	}
 	got := sortedCopy(r.Worker.Actions())
-	for _, wantAction := range []string{
-		"engineering:prepare_workspace",
+	want := []string{
 		"engineering:execute_session",
-		"engineering:verify_gate",
+		"engineering:prepare_workspace",
 		"engineering:ship_deliverable",
-		"content:prepare_workspace",
-		"content:execute_session",
-		"content:verify_gate",
-		"content:ship_deliverable",
-		"support:prepare_workspace",
-		"support:execute_session",
-		"support:verify_gate",
-		"support:ship_deliverable",
-		"ops-triage:prepare_workspace",
-		"ops-triage:execute_session",
-		"ops-triage:verify_gate",
-		"ops-triage:ship_deliverable",
-		"ops-repair:prepare_workspace",
-		"ops-repair:execute_session",
-		"ops-repair:verify_gate",
-		"ops-repair:ship_deliverable",
+		"engineering:verify_gate",
 		"interactive:sandbox-lease",
-	} {
-		if !slices.Contains(got, wantAction) {
-			t.Fatalf("missing expected action %q in %v", wantAction, got)
-		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Worker.Actions() = %v, want %v (no unconfigured empty shells)", got, want)
 	}
 	if r.Worker.Labels().DeployEnv != "dev" {
 		t.Fatalf("the worker advertises its deploy_env: %+v", r.Worker.Labels())
