@@ -53,10 +53,15 @@ var all5AppendOnlyTables = []string{
 }
 
 // startTestPostgres returns (adminURL, runtimeURL) against either
-// AO_TEST_POSTGRES_URL or an ephemeral local PostgreSQL instance booted via
-// initdb/pg_ctl on a Unix domain socket.
+// AO_TEST_POSTGRES_ADMIN_URL (preferred when AO_TEST_POSTGRES_URL points to a
+// strict NOSUPERUSER NOBYPASSRLS runtime role), AO_TEST_POSTGRES_URL, or an
+// ephemeral local PostgreSQL instance booted via initdb/pg_ctl on a Unix domain
+// socket.
 func startTestPostgres(t *testing.T) (adminURL, runtimeURL string) {
 	t.Helper()
+	if envURL := strings.TrimSpace(os.Getenv("AO_TEST_POSTGRES_ADMIN_URL")); envURL != "" {
+		return setupPostgresRuntimeRole(t, envURL)
+	}
 	if envURL := strings.TrimSpace(os.Getenv("AO_TEST_POSTGRES_URL")); envURL != "" {
 		return setupPostgresRuntimeRole(t, envURL)
 	}

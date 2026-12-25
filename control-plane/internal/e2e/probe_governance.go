@@ -150,12 +150,12 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 
 	// 4. When k8s-sandbox, fake-fixtures, and direct Hatchet credentials are active,
 	//    prove live protected-path escalation fail-closed in verify_gate:
-	//    an approved autonomous-feature story touching pkg/workclass/** MUST be
+	//    an approved autonomous-feature story touching .github/workflows/** MUST be
 	//    refused at verify_gate with arch-boundary escalation and zero PRs opened.
 	escalatedRunID := ""
 	if r.HasCapability("k8s-sandbox") && r.HasCapability("fake-fixtures") &&
 		r.cfg.HatchetURL != "" && r.cfg.HatchetTenant != "" && r.hatchetToken != "" {
-		protectedTarget := "pkg/workclass/" + r.runID + "-blocked.json"
+		protectedTarget := ".github/workflows/" + r.runID + "-blocked.yml"
 		stStatus, stDoc, rawSt, serr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories", approver, nil, map[string]any{
 			"change_name":      r.runID + "-protected",
 			"story_key":        "protected-path-escalation",

@@ -316,6 +316,30 @@ class TestCIChanges(unittest.TestCase):
         self.assertFalse(plan["org-context"]["run"])
         self.assertFalse(plan["repo"]["run"])
 
+    def test_egress_live_harness_edit_triggers_control_plane_live_and_deploy(self) -> None:
+        for rel in ("deploy/test-egress-live.sh", "deploy/nono-version.sh"):
+            with self.subTest(path=rel):
+                branch = "pr/" + pathlib.Path(rel).stem
+                git(str(self.repo), "checkout", "-b", branch, self.main_sha)
+                write(self.repo / rel, "#!/usr/bin/env bash\n")
+                git(str(self.repo), "add", "-A")
+                git(str(self.repo), "commit", "-m", f"update {rel}")
+                head_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+                plan = ci_changes.build_plan(
+                    repo_dir=str(self.repo),
+                    event_name="pull_request",
+                    base_sha=self.main_sha,
+                    head_sha=head_sha,
+                    gh_api_fn=lambda _: {"workflow_runs": []},
+                )
+                self.assertTrue(plan["control-plane-live"]["run"])
+                self.assertTrue(plan["deploy"]["run"])
+                self.assertFalse(plan["control-plane"]["run"])
+                self.assertFalse(plan["worker-daemon"]["run"])
+                self.assertFalse(plan["org-context"]["run"])
+                self.assertFalse(plan["workbench"]["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

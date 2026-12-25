@@ -165,6 +165,99 @@ onto.Layout(ref.component("openspec")) {
     ]
 }
 
+onto.Layout(ref.component("cp_ports")) {
+    follows = "anti_sprawl"
+    naming_policy = "ao_go_canonical_naming"
+    strict_tree = True
+    forbid_paths = ["**/utils/**", "**/helpers/**", "**/misc/**", "**/common/**"]
+    slots = [
+        onto.Slot {
+            id = "control_plane_port_contracts"
+            archetypes = [onto.arch_ref("pure_leaf_library")]
+            path_template = "control-plane/internal/ports/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+                "github.com/hatchet-dev/hatchet",
+            ]
+        }
+    ]
+}
+
+onto.Layout(ref.component("cp_forge")) {
+    follows = "anti_sprawl"
+    naming_policy = "ao_go_canonical_naming"
+    strict_tree = True
+    forbid_paths = ["**/utils/**", "**/helpers/**", "**/misc/**"]
+    slots = [
+        onto.Slot {
+            id = "forge_provider_adapters"
+            archetypes = [onto.arch_ref("control_plane_feature")]
+            path_template = "control-plane/internal/forge/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+                "github.com/hatchet-dev/hatchet",
+            ]
+        }
+    ]
+}
+
+onto.Layout(ref.component("cp_orchestrator")) {
+    follows = "anti_sprawl"
+    naming_policy = "ao_go_canonical_naming"
+    strict_tree = True
+    forbid_paths = ["**/utils/**", "**/helpers/**", "**/misc/**"]
+    slots = [
+        onto.Slot {
+            id = "orchestrator_adapters"
+            archetypes = [onto.arch_ref("control_plane_feature")]
+            path_template = "control-plane/internal/orchestrator/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+            ]
+        }
+    ]
+}
+
+onto.Layout(ref.component("worker_protocol")) {
+    follows = "anti_sprawl"
+    naming_policy = "ao_go_canonical_naming"
+    forbid_paths = ["**/utils/**", "**/helpers/**", "**/misc/**"]
+    slots = [
+        onto.Slot {
+            id = "worker_fabric_contracts"
+            archetypes = [onto.arch_ref("pure_leaf_library")]
+            path_template = "worker-daemon/internal/fabric/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+                "github.com/ortusnova/agentic-orchestration/pkg/workclass",
+            ]
+        }
+        onto.Slot {
+            id = "worker_protocol_leaf"
+            archetypes = [onto.arch_ref("pure_leaf_library")]
+            path_template = "worker-daemon/internal/protocol/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+            ]
+        }
+    ]
+}
+
 # ============================================================================
 # 3. Go Stack Realizations (Binding Archetypes & Traits to Concrete Code Checks)
 # ============================================================================
@@ -215,7 +308,7 @@ onto.Realization("go_ao_append_only_mapper") {
     target_archetype = onto.arch_ref("tenant_repository_store")
     when_traits = [onto.trait_ref("append_only")]
     in_component = ref.component("api_store_tenant")
-    statement = "Append-only audit repositories (`approval_audit`, `ao_gate_audit`, `forge_webhook_events`, `interactive_session_events`) forbid Update/Delete methods."
+    statement = "Append-only audit and metering repositories (`approval_audit`, `ao_gate_audit`, `forge_webhook_events`, `interactive_session_events`, `usage_records`) forbid Update/Delete methods."
     slot = onto.Slot {
         path_template = "control-plane/internal/api/store/tenant/{repo:snake}.go"
         forbid_methods = ["Update*", "Delete*", "Remove*", "Mutate*"]

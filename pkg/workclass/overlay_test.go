@@ -149,7 +149,7 @@ func TestParseOverlayValidMergeAndCustomWorkClass(t *testing.T) {
 
 	// Check AllProtectedPaths includes global, per-workclass, and mandatory patterns.
 	allProtected := cat.AllProtectedPaths()
-	for _, wantPath := range []string{"db/migrations/**", "deploy/prod/**", "pkg/workclass/**", "pkg/openspec/**", ".ael/**", ".ael/ael.lock", "control-plane/cmd/ao-control/**"} {
+	for _, wantPath := range []string{"db/migrations/**", "deploy/prod/**", ".github/CODEOWNERS", ".github/workflows/**", "**/secrets/**", "**/sops/**", "**/*.age", "**/.env*"} {
 		if !slices.Contains(allProtected, wantPath) {
 			t.Errorf("AllProtectedPaths missing %q", wantPath)
 		}
@@ -205,14 +205,16 @@ func TestParseOverlayProtectedPathsUnionSemantics(t *testing.T) {
 
 	for _, id := range []string{PresetAutonomousFeature, PresetOpsRepair} {
 		for _, p := range []string{
-			"pkg/workclass/schema.go",
-			"pkg/openspec/validate.go",
-			".ael/system.k",
-			".ael/ael.lock",
-			"control-plane/cmd/ao-control/main.go",
+			".github/CODEOWNERS",
+			".github/workflows/ci.yml",
+			".github/scripts/gate.py",
+			".env.production",
+			"secrets/db.yaml",
+			"deploy/sops/prod.yaml",
+			"config/secret.age",
 			"k8s/dev/NetworkPolicy.yaml",
 			"BOUNDARIES.md",
-			"deploy/environments/metal.yml",
+			"flux/prod/kustomization.yaml",
 		} {
 			d := ev.CheckPaths(PathCheckRequest{
 				WorkClassID: id,
@@ -403,7 +405,7 @@ func TestParseOverlayInvalidFailsClosed(t *testing.T) {
 		},
 		{
 			name:    "remove_mandatory_protected_path_case_insensitive",
-			json:    `{"workclasses":{"autonomous-feature":{"scope":{"remove_protected_paths":[".AEL/**"]}}}}`,
+			json:    `{"workclasses":{"autonomous-feature":{"scope":{"remove_protected_paths":[".GITHUB/CODEOWNERS"]}}}}`,
 			wantErr: "hard invariant violation: cannot remove mandatory protected_paths",
 		},
 		{

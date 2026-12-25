@@ -77,10 +77,10 @@ func TestPresetsIncludeMandatoryProtectedPaths(t *testing.T) {
 	for _, want := range []string{
 		".github/CODEOWNERS",
 		".github/scripts/**",
-		"control-plane/internal/api/domain/**",
-		"control-plane/internal/api/http/**",
-		"control-plane/internal/tokens/**",
-		"control-plane/internal/filespolicy/**",
+		"**/secrets/**",
+		"**/sops/**",
+		"**/*.age",
+		"**/.env*",
 	} {
 		if !slices.Contains(security, want) {
 			t.Errorf("MandatorySecurityBoundaryPaths() missing required path %q", want)
@@ -169,7 +169,7 @@ func TestPresetsAndDefaultsContainZeroDeploymentHardcoding(t *testing.T) {
 
 func TestHardBlockedSecurityComponentsAndGoalWorkClasses(t *testing.T) {
 	comps := HardBlockedSecurityComponents()
-	for _, want := range []string{"ao-control", "cp-egress", "nono", "auth", "rbac", "workclass"} {
+	for _, want := range []string{"ao-control", "egress", "nono", "auth", "rbac", "workclass"} {
 		if !slices.Contains(comps, want) {
 			t.Errorf("HardBlockedSecurityComponents() missing %q", want)
 		}

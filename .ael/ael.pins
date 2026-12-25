@@ -1,5 +1,42 @@
 {
   "entities": {
+    "constraint.ao_runtime_tool_agnostic": {
+      "verifier_symbols": {
+        "pkg::workclass::overlay_tenant_and_lifecycle_test::TestOpsRepairPresetSingleSourceOfTruthAndRepoToolAgnosticism": {
+          "file": "pkg/workclass/overlay_tenant_and_lifecycle_test.go",
+          "signature_hash": "3218b1155c08832bca781cff00fc68abee27bf500fac559ef94a041b7af314cf",
+          "body_hash": "bbfe60d65240dafb50f30e6031be5709222c4f2118826aa086b042c560e7420d"
+        }
+      }
+    },
+    "constraint.deployment_agnostic_platform": {
+      "verifier_symbols": {
+        "pkg::workclass::presets_test::TestPresetsAndDefaultsContainZeroDeploymentHardcoding": {
+          "file": "pkg/workclass/presets_test.go",
+          "signature_hash": "ec15b32e1feecc86f91ad90d99affa0e03fa16798444f5f79733ae2e41ae2df1",
+          "body_hash": "0ce517a894e1c9d734829e20b53db5764c97625cd89cacb898e3b68e0a15ff18"
+        }
+      }
+    },
+    "invariant.cirehearsal_execution_logs_captured": {
+      "verifier_symbols": {
+        "control-plane::internal::cirehearsal::cirehearsal_test::TestPollerStreamsLiveProgressAndHatchetLogsToCheckRun": {
+          "file": "control-plane/internal/cirehearsal/cirehearsal_test.go",
+          "signature_hash": "9c65f10aad7e24e645f3b1f2d414b35e6c9ed721d4f00d922a6b385d7116e9e1",
+          "body_hash": "8ab56fc3f10aae3cf585d0093b82340697aa3a760742af7bb16be013b7473378"
+        },
+        "worker-daemon::internal::deliverable::cirehearsal::cirehearsal_test::TestFormatLogDetailsAndTailOutput": {
+          "file": "worker-daemon/internal/deliverable/cirehearsal/cirehearsal_test.go",
+          "signature_hash": "112e9f135b9325413ac6d9e37ab35fee263e45bc0da52b61f3a09bb42740740c",
+          "body_hash": "4f0578eb0887fbc4913a475f9e405226129b04dd7831a79e4e3a1a6ffbb1d986"
+        },
+        "worker-daemon::internal::deliverable::cirehearsal::cirehearsal_test::TestRunnerStreamsLiveLogsToSink": {
+          "file": "worker-daemon/internal/deliverable/cirehearsal/cirehearsal_test.go",
+          "signature_hash": "4bf64a6e5bbfef690e0fdb396e58c51c597c3d1301210d7911821d2ded6bb13c",
+          "body_hash": "832d3436ae3ca902062ed0c4e843a62d40e9bb903e4930f91bb49efcb6857c82"
+        }
+      }
+    },
     "invariant.egress_fail_closed_through_nono": {
       "verifier_symbols": {
         "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
@@ -30,6 +67,11 @@
     },
     "invariant.tenant_data_isolation": {
       "verifier_symbols": {
+        "control-plane::internal::api::store::postgres_rls_all_tables_test::TestPostgresRLSAll24TenantTablesAndImmutability": {
+          "file": "control-plane/internal/api/store/postgres_rls_all_tables_test.go",
+          "signature_hash": "e30066ebf5a1bf9f5b126afdb8295226440b5d714fb2a32c37649b8b3f036cb8",
+          "body_hash": "1ebcba85b57231b82f80fc0a6de525a317ad075bca99a327aa48044dbfcfce1d"
+        },
         "control-plane::internal::api::store::store_test::TestCrossTenantIsolation": {
           "file": "control-plane/internal/api/store/store_test.go",
           "signature_hash": "b26ac0f263471e37dc21741566ab30f18318a669c8784d88e12224cc4bdabba3",
@@ -304,7 +346,7 @@
         "pkg::workclass::evaluator_test::TestCheckPathsProtectedRenamesAndTraversal": {
           "file": "pkg/workclass/evaluator_test.go",
           "signature_hash": "68105a58f8fa2dc8bdfb80932209b7b8eb4ed8a03a9d2d0f194908866ff4fe90",
-          "body_hash": "d33a64510b80f9d9bbf46d1fdbb3ab4396cb42a4b4c243da3109b0ce760081a9"
+          "body_hash": "80e2758c9fc9910a1edcf032a37fb6ac13641210452aebcb107f1b5708335c7f"
         }
       }
     },
@@ -319,7 +361,7 @@
         "pkg::workclass::overlay_test::TestParseOverlayInvalidFailsClosed": {
           "file": "pkg/workclass/overlay_test.go",
           "signature_hash": "2357770372ca114e6883ab05cb3b2ac1cc440f4abb7ccb1919ea300049e58e70",
-          "body_hash": "f23969d65befdbd5300d577d0d85c31acd6e70198c4977d2d990296ba93ce32e"
+          "body_hash": "8d6f756e6a7a9f2c91d3f11e2d0bb2a9a8f5d802948a402545715c11c2b2d761"
         }
       }
     },
@@ -354,7 +396,7 @@
         "worker-daemon::internal::deliverable::engineering::workclass_test::TestWorkClassProtectedPathsEscalateFailClosed": {
           "file": "worker-daemon/internal/deliverable/engineering/workclass_test.go",
           "signature_hash": "4a5d8c80860237bac5b6e6d78f0ecf5d7ed43eb80c93f495c433921c27e3d347",
-          "body_hash": "86d4e7dba4260f6d58f52ac789c66498a0cda05d93236d5dcf6959620f53aa35"
+          "body_hash": "b1aac170d74d866c875ac0c661678a5f742ff17ff140436773c9a8b922841518"
         }
       }
     }

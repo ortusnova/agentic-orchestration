@@ -219,7 +219,7 @@ onto.Datum("boundary_proposal_review") {
 # 5. Per-Tenant PostgreSQL Domain Models (`Repos` -> `tenant_ledger`, RLS)
 # ============================================================================
 
-# --- ProjectRepo (`005_multi_tenant.sql`) ---
+# --- CatalogRepo (`006_domain_entities.sql` + `007_immutability_and_runtime_wiring.sql`) ---
 
 onto.Datum("project") {
     title = "Project"
@@ -266,7 +266,7 @@ onto.Datum("work_class") {
     relates = [
         onto.Relation { verb = "belongs_to", target = onto.datum_ref("tenant"), cardinality = "1" }
     ]
-    overrides = { has_disk_format = { table = "work_classes", pk = "(tenant_id, id)" } }
+    overrides = { has_disk_format = { table = "workclasses", pk = "(tenant_id, id)" } }
 }
 
 # --- WorkRepo (`003_work_and_approvals.sql`) ---
@@ -578,7 +578,7 @@ onto.Datum("usage_record") {
         onto.Relation { verb = "attributed_to", target = onto.datum_ref("execution_attempt"), cardinality = "0..1" }
         onto.Relation { verb = "routed_via", target = onto.datum_ref("provider_route"), cardinality = "1" }
     ]
-    overrides = { has_disk_format = { table = "llm_usage_records", pk = "(tenant_id, id)" } }
+    overrides = { has_disk_format = { table = "usage_records", pk = "(tenant_id, id)" } }
 }
 
 onto.Datum("quota_window") {
@@ -626,11 +626,12 @@ onto.Datum("worker_config") {
 
 onto.Datum("execution_attempt") {
     title = "Execution Attempt (Run / Lease)"
-    statement = "Concrete scheduled Hatchet workflow run or interactive lease tracking what Workstream or Session is executing on which Worker, with attempt number, desired capability labels, and step status."
+    statement = "Concrete scheduled Hatchet workflow run or interactive lease persisted in `execution_attempts` (`007_immutability_and_runtime_wiring.sql`) tracking what Workstream, Story, or Session is executing on which Worker, with attempt number, sandbox runtime, and status."
     avoid = ["untracked_job", "raw_pod"]
     owner = ref.component("worker_deliverables")
+    state = ref.component("api_store_tenant").state("tenant_ledger")
     roles = [onto.arch_ref("domain_datum")]
-    traits = [onto.trait_ref("hatchet_backed"), onto.trait_ref("tenant_scoped")]
+    traits = [onto.trait_ref("hatchet_backed"), onto.trait_ref("rls_enforced")]
     relates = [
         onto.Relation { verb = "executes", target = onto.datum_ref("workstream"), cardinality = "0..1" }
         onto.Relation { verb = "hosts_session", target = onto.datum_ref("session"), cardinality = "0..1" }
@@ -638,6 +639,7 @@ onto.Datum("execution_attempt") {
         onto.Relation { verb = "provisions", target = onto.datum_ref("sandbox"), cardinality = "1" }
         onto.Relation { verb = "authenticated_by", target = onto.datum_ref("control_token"), cardinality = "1" }
     ]
+    overrides = { has_disk_format = { table = "execution_attempts", pk = "(tenant_id, id)" } }
 }
 
 onto.Datum("sandbox") {
@@ -748,11 +750,16 @@ onto.Datum("session_profile") {
 
 onto.Datum("provider_route") {
     title = "LLM / ACP Provider Route"
-    statement = "Configured LLM/ACP provider catalog entry, model alias, pricing schedule, and circuit-breaker health state managed by acp_gateway and cp_egress."
+    statement = "Tenant-scoped LLM/ACP provider route entry persisted in `provider_routes` (`007_immutability_and_runtime_wiring.sql`) and layered onto gateway routing configuration (alias, provider, model, billing mode, priority, fallback alias)."
     avoid = ["hardcoded_api_url"]
     owner = ref.component("acp_gateway")
+    state = ref.component("api_store_tenant").state("tenant_ledger")
     roles = [onto.arch_ref("domain_datum")]
-    traits = [onto.trait_ref("config_backed")]
+    traits = [onto.trait_ref("config_backed"), onto.trait_ref("rls_enforced")]
+    relates = [
+        onto.Relation { verb = "belongs_to", target = onto.datum_ref("tenant"), cardinality = "1" }
+    ]
+    overrides = { has_disk_format = { table = "provider_routes", pk = "(tenant_id, id)" } }
 }
 
 onto.Datum("forge_credential_grant") {

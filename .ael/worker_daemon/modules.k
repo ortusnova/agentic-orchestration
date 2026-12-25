@@ -25,11 +25,14 @@ ext.Module("worker_sandbox") {
     title = "Sandbox, Flows & Workspace Engine"
     statement = "Provisions smolvm microVMs or gVisor k8s-sandboxes, manages outbound egress/stdio flows, sandboxmcp, and pluggable Workspaces (git://, scratch://, files://)."
     runtime = "in_process_go_package"
+    implements = [ref.interface("sandbox_runtime")]
     uses = [
         ael.Use(ref.component("worker_protocol")) { purpose = "Read typed job specs, hostinfo, and secret handles." }
     ]
     forbids = [
         ael.Forbid(ref.component("worker_runtime")) { reason = "Sandbox/workspace primitives stay reusable and never import the top-level daemon loop." }
+        ael.Forbid(ref.component("worker_deliverables")) { reason = "Compute-fabric sandbox/workspace layer stays cleanly separated from domain Deliverable Adapters and stewards (Invariant 5)." }
+        ael.Forbid(ref.component("workclass_policy")) { reason = "Low-level sandbox/workspace runtime stays domain- and policy-agnostic; WorkClass evaluation belongs above the compute boundary (Invariant 5)." }
     ]
 }
 
@@ -56,6 +59,7 @@ ext.Module("worker_runtime") {
     title = "Unified Worker Daemon Runtime"
     statement = "Top-level worker-daemon binary, PSI admission controller, and Hatchet worker registration."
     runtime = "in_process_go_package"
+    implements = [ref.interface("compute_fabric")]
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
         ael.Use(ref.component("workclass_policy")) { purpose = "Share canonical WorkClass policy types across worker runtime and deliverables." }

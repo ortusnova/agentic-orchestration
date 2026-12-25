@@ -158,9 +158,9 @@ func TestValidateMutablePlanningPathGuardsProtectedFiles(t *testing.T) {
 		"nested/dir/keys.yml",
 		"openspec/allowed_signers",
 		"some/dir/decision.json",
-		".ael/system.k",
-		"pkg/workclass/schema.go",
-		"pkg/openspec/validate.go",
+		".github/CODEOWNERS",
+		".github/workflows/ci.yml",
+		"secrets/db.yaml",
 		"workclasses.json",
 	}
 	for _, p := range forbidden {

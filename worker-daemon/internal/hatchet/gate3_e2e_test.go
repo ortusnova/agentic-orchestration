@@ -907,11 +907,11 @@ func (e *gate3SessionExecutor) RunSession(ctx context.Context, ws deliverable.Wo
 			return engineering.ExecutionOutput{}, err
 		}
 	case 3:
-		// Protected-path test: modify .ael/system.k to prove fail-closed CheckPaths.
-		if err := os.MkdirAll(filepath.Join(space.RootDir, ".ael"), 0o700); err != nil {
+		// Protected-path test: modify .github/CODEOWNERS to prove fail-closed CheckPaths.
+		if err := os.MkdirAll(filepath.Join(space.RootDir, ".github"), 0o700); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.WriteFile(filepath.Join(space.RootDir, ".ael", "system.k"), []byte("# unauthorized edit\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(space.RootDir, ".github", "CODEOWNERS"), []byte("* @rogue\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
 		if err := os.MkdirAll(filepath.Join(space.RootDir, ".sortie"), 0o700); err != nil {
@@ -1318,7 +1318,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	var wsProt deliverable.Workspace
 	_ = json.Unmarshal([]byte(prepProt.GetEventPayload()), &wsProt)
 	// Push branch and open PR through the real egress-routed SCM so GitHub CI
-	// and InspectPRDiff inspect the real changed-file list (.ael/system.k).
+	// and InspectPRDiff inspect the real changed-file list (.github/CODEOWNERS).
 	if _, err := workerB.scm.EnsurePullRequest(context.Background(), engineering.StorySpec{
 		StoryID:    "ONS-PROT",
 		Repository: repoName,
@@ -1329,7 +1329,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	}, resProt.Metadata["head_sha"], "protected path change"); err != nil {
 		t.Fatalf("open protected PR: %v", err)
 	}
-	// Even with ALL green Check Runs on head, touching .ael/system.k MUST fail closed!
+	// Even with ALL green Check Runs on head, touching .github/CODEOWNERS MUST fail closed!
 	githubAPI.setCheckRuns(resProt.Metadata["head_sha"], []engineering.CheckRun{
 		{Name: "warm-vm", Status: "completed", Conclusion: "success"},
 		{Name: "tests", Status: "completed", Conclusion: "success"},
@@ -1348,8 +1348,8 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	}
 	if !gateProt.GetShouldNotRetry() ||
 		!strings.Contains(gateProt.GetEventPayload(), workclass.PresetArchBoundary) ||
-		!strings.Contains(gateProt.GetEventPayload(), ".ael/system.k") {
-		t.Fatalf("protected path escalation = ShouldNotRetry=%v payload=%s, want non-retryable arch-boundary escalation naming .ael/system.k",
+		!strings.Contains(gateProt.GetEventPayload(), ".github/CODEOWNERS") {
+		t.Fatalf("protected path escalation = ShouldNotRetry=%v payload=%s, want non-retryable arch-boundary escalation naming .github/CODEOWNERS",
 			gateProt.GetShouldNotRetry(), gateProt.GetEventPayload())
 	}
 

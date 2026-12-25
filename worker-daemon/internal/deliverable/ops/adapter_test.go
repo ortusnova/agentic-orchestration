@@ -796,7 +796,7 @@ func TestFailClosedEscalationOnProtectedPaths(t *testing.T) {
 				SHA:        "f00ba71234567890",
 				Repository: "ortusnova/agentic-orchestration",
 				Subject:    "chore: update prod manifest",
-				Files:      []string{"deploy/environments/metal.yml"},
+				Files:      []string{"deploy/environments/prod.yml"},
 			},
 		}
 		spawner := &mockSpawner{}
@@ -820,7 +820,7 @@ func TestFailClosedEscalationOnProtectedPaths(t *testing.T) {
 				Workflow:   WorkflowTriage,
 				EventKind:  EventAlertFired,
 				Repository: "ortusnova/agentic-orchestration",
-				Alert:      &AlertInput{AlertName: "MetalEnvDrift", Service: "flux", Namespace: "flux-system", Summary: "drift on deploy/environments/metal.yml"},
+				Alert:      &AlertInput{AlertName: "ProdEnvDrift", Service: "flux", Namespace: "flux-system", Summary: "drift on deploy/environments/prod.yml"},
 			}),
 		}
 		if _, err := deliverable.Run(context.Background(), reg, ws, nil); !errors.Is(err, deliverable.ErrHumanWait) {
@@ -832,8 +832,8 @@ func TestFailClosedEscalationOnProtectedPaths(t *testing.T) {
 		if len(inbox.items) != 1 || inbox.items[0].EscalationKind != EscalationProtectedPaths {
 			t.Fatalf("expected protected_paths inbox escalation, got %+v", inbox.items)
 		}
-		if !slices.Contains(inbox.items[0].BlockedPaths, "deploy/environments/metal.yml") {
-			t.Fatalf("BlockedPaths = %v, want deploy/environments/metal.yml", inbox.items[0].BlockedPaths)
+		if !slices.Contains(inbox.items[0].BlockedPaths, "deploy/environments/prod.yml") {
+			t.Fatalf("BlockedPaths = %v, want deploy/environments/prod.yml", inbox.items[0].BlockedPaths)
 		}
 	})
 
@@ -881,8 +881,8 @@ func TestFailClosedEscalationOnProtectedPaths(t *testing.T) {
 				SessionID:    "acp-repair-sneaky",
 				HeadSHA:      "1122334455667788",
 				Branch:       "ops-repair/inc-sneaky",
-				ChangedPaths: []string{"worker-daemon/internal/flows/forward.go", "control-plane/internal/pki/pki.go"},
-				Plan:         RemediationPlan{Summary: "Touched PKI alongside forward.go"},
+				ChangedPaths: []string{"worker-daemon/internal/flows/forward.go", "deploy/signing/root-ca.pem"},
+				Plan:         RemediationPlan{Summary: "Touched signing material alongside forward.go"},
 			},
 		}
 		scm := &mockSCM{}
@@ -916,8 +916,8 @@ func TestFailClosedEscalationOnProtectedPaths(t *testing.T) {
 		if len(scm.reqs) != 0 {
 			t.Fatalf("SCM must never open PR when diff touches protected path")
 		}
-		if len(inbox.items) != 1 || !slices.Contains(inbox.items[0].BlockedPaths, "control-plane/internal/pki/pki.go") {
-			t.Fatalf("expected inbox escalation naming control-plane/internal/pki/pki.go, got %+v", inbox.items)
+		if len(inbox.items) != 1 || !slices.Contains(inbox.items[0].BlockedPaths, "deploy/signing/root-ca.pem") {
+			t.Fatalf("expected inbox escalation naming deploy/signing/root-ca.pem, got %+v", inbox.items)
 		}
 	})
 

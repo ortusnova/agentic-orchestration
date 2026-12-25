@@ -50,6 +50,7 @@ ael.Component("idp") {
     external = True
     title = "Identity Provider (OIDC / Forward-Auth)"
     statement = "Authenticates human operators and supplies RBAC groups/roles and optional WebAuthn/MFA step-up (e.g., Authentik) to ao-control."
+    implements = [ref.interface("identity_provider")]
 }
 
 ael.Component("forge_and_specs") {
@@ -96,6 +97,38 @@ ael.Interface("nono_proxy") {
 ael.Interface("org_context_mcp") {
     title = "Org Context Retrieval MCP"
     statement = "Optional hybrid FTS + pgvector knowledge search MCP interface."
+    mechanism = "api"
+}
+
+ael.Interface("identity_provider") {
+    title = "Identity & Access Provider Contract"
+    statement = "Pluggable OIDC, forward-auth, and mTLS authentication interface decoupling Control Plane identity resolution from any specific IdP implementation."
+    mechanism = "api"
+    preserves = [ref.invariant("rbac_approvals_authoritative")]
+}
+
+ael.Interface("compute_fabric") {
+    title = "Compute Fabric Job & Cache Interface"
+    statement = "Least-privilege job execution, capability advertisement, and tiered artifact cache interface separating pure compute execution from domain Deliverable Adapters."
+    mechanism = "api"
+    preserves = [ref.invariant("worker_capability_admission")]
+}
+
+ael.Interface("sandbox_runtime") {
+    title = "Pluggable Sandbox Runtime Interface"
+    statement = "Ephemeral isolated execution runtime contract (smolvm microVMs, gVisor k8s-sandbox, or future backends) with zero credentials and validated workspace mounts."
+    mechanism = "api"
+}
+
+ael.Interface("sandbox_factory_target") {
+    title = "Sandbox Factory Build Target Interface"
+    statement = "Offline image-compiler target contract allowing smol-builder to target reproducible sandbox rootfs images across pluggable sandbox backends."
+    mechanism = "api"
+}
+
+ael.Interface("forge_provider") {
+    title = "Git Forge Provider & Webhook Interface"
+    statement = "Vendor-neutral Git forge client and fail-closed webhook verifier contract supporting GitHub, Forgejo, or custom forges."
     mechanism = "api"
 }
 
@@ -149,6 +182,7 @@ ext.Deployable("worker_daemon") {
     placement = "worker_host"
     binary = "worker-daemon"
     runtime = "go_single_binary"
+    implements = [ref.interface("compute_fabric")]
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, security boundaries, and protected_paths fail-closed across adapters and stewards." }
@@ -197,6 +231,7 @@ ext.Deployable("smol_builder") {
     placement = "build_tool"
     binary = "smol-builder"
     runtime = "go_cli"
+    implements = [ref.interface("sandbox_factory_target")]
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "Build tool never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "Build tool never imports worker-daemon packages." }
@@ -666,6 +701,27 @@ impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
 impl.Bind(ref.invariant("tenant_data_isolation")) {
     verified_by = [
         impl.symbol("TestCrossTenantIsolation"),
+        impl.symbol("TestPostgresRLSAll24TenantTablesAndImmutability"),
+    ]
+}
+
+impl.Bind(ref.invariant("cirehearsal_execution_logs_captured")) {
+    verified_by = [
+        impl.symbol("TestPollerStreamsLiveProgressAndHatchetLogsToCheckRun"),
+        impl.symbol("TestFormatLogDetailsAndTailOutput"),
+        impl.symbol("TestRunnerStreamsLiveLogsToSink"),
+    ]
+}
+
+impl.Bind(ref.constraint("deployment_agnostic_platform")) {
+    verified_by = [
+        impl.symbol("TestPresetsAndDefaultsContainZeroDeploymentHardcoding"),
+    ]
+}
+
+impl.Bind(ref.constraint("ao_runtime_tool_agnostic")) {
+    verified_by = [
+        impl.symbol("TestOpsRepairPresetSingleSourceOfTruthAndRepoToolAgnosticism"),
     ]
 }
 

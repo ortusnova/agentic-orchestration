@@ -417,10 +417,10 @@ func TestValidateBindingsACLsProtectedPathsAndMultiScheme(t *testing.T) {
 	// pkg/workclass protected_paths refusal on files:// subpaths.
 	for _, protURI := range []string{
 		"files://team-eng/.github/workflows/ci.yml",
-		"files://team-eng/pkg/workclass/schema.go",
-		"files://team-eng/.ael/system.k",
+		"files://team-eng/.github/CODEOWNERS",
+		"files://team-eng/secrets/db.yaml",
 		"files://team-eng/workclasses.json",
-		"files://team-eng/deploy/environments/metal.yml",
+		"files://team-eng/flux/prod/kustomization.yaml",
 	} {
 		_, err = eng.ValidateBindings(ValidateBindingsRequest{
 			Caller:    carol,

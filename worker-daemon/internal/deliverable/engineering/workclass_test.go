@@ -547,28 +547,28 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 		wantRsn workclass.DenialReason
 	}{
 		{
-			name:    "cp_egress_quota_rules",
-			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/internal/egress/quota.go"}},
+			name:    "egress_quota_rules",
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/quotas/llm.yaml"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
 			name:    "nono_config",
-			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/nono/policy.json"}},
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/nono/policy.json"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
-			name:    "egress_allowlist",
-			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "control-plane/egress/allowlist.yaml"}},
+			name:    "sandbox_egress_allowlist",
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".sandbox/egress.yaml"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
-			name:    "repo_sortie_egress_allowlist",
-			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".sortie/egress.yaml"}},
+			name:    "sandbox_forge_auth",
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".sandbox/forge.yaml"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
-			name:    "repo_sortie_forge_auth",
-			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".sortie/forge.yaml"}},
+			name:    "github_codeowners",
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: ".github/CODEOWNERS"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
@@ -592,13 +592,13 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
-			name:    "metal_prod_flux_pin",
+			name:    "prod_flux_pin",
 			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "clusters/prod/flux-system/gotk-sync.yaml"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
-			name:    "metal_env_manifest",
-			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "deploy/environments/metal.yml"}},
+			name:    "secrets_age_file",
+			entries: []workclass.DiffEntry{{Operation: workclass.DiffModify, Path: "secrets/prod.age"}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
 		{
@@ -610,8 +610,8 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 			name: "rename_bypass_protected_old_path_to_harmless_new_path",
 			entries: []workclass.DiffEntry{{
 				Operation: workclass.DiffRename,
-				OldPath:   "control-plane/internal/egress/egress.go",
-				NewPath:   "worker-daemon/internal/deliverable/engineering/renamed.go",
+				OldPath:   ".github/workflows/ci.yml",
+				NewPath:   "worker-daemon/internal/deliverable/engineering/renamed.yml",
 			}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
@@ -620,7 +620,7 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 			entries: []workclass.DiffEntry{{
 				Operation: workclass.DiffRename,
 				OldPath:   "worker-daemon/internal/deliverable/engineering/harmless.go",
-				NewPath:   "control-plane/nono/injected.json",
+				NewPath:   "deploy/nono/injected.json",
 			}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
@@ -628,8 +628,8 @@ func TestWorkClassProtectedPathsEscalateFailClosed(t *testing.T) {
 			name: "copy_bypass_from_protected_path",
 			entries: []workclass.DiffEntry{{
 				Operation: workclass.DiffCopy,
-				OldPath:   "openspec/decisions/ONS-1/decision.json",
-				NewPath:   "worker-daemon/copied.json",
+				OldPath:   "deploy/sops/secrets.yaml",
+				NewPath:   "worker-daemon/copied.yaml",
 			}},
 			wantRsn: workclass.ReasonProtectedPath,
 		},
@@ -1019,16 +1019,16 @@ func TestGitHubSCMInspectPRDiffAndLocalGitRenameIntegration(t *testing.T) {
 	t.Run("real_git_mv_rename_protected_file_escalates_fail_closed", func(t *testing.T) {
 		repoDir := t.TempDir()
 		git(t, repoDir, "init", "--quiet", "-b", "main")
-		writeFile(t, filepath.Join(repoDir, "control-plane", "internal", "egress", "rules.go"), "package egress\n")
+		writeFile(t, filepath.Join(repoDir, "deploy", "auth", "rules.yaml"), "allow: []\n")
 		git(t, repoDir, "add", "-A")
 		git(t, repoDir, "commit", "--quiet", "-m", "initial")
 		baseSHA := strings.TrimSpace(git(t, repoDir, "rev-parse", "HEAD"))
 
 		git(t, repoDir, "checkout", "--quiet", "-b", "feat/rename-bypass")
 		writeFile(t, filepath.Join(repoDir, "worker-daemon", "safe.go"), "package safe\n")
-		git(t, repoDir, "mv", "control-plane/internal/egress/rules.go", "worker-daemon/moved_rules.go")
+		git(t, repoDir, "mv", "deploy/auth/rules.yaml", "worker-daemon/moved_rules.yaml")
 		git(t, repoDir, "add", "-A")
-		git(t, repoDir, "commit", "--quiet", "-m", "rename egress rules")
+		git(t, repoDir, "commit", "--quiet", "-m", "rename auth rules")
 		headSHA := strings.TrimSpace(git(t, repoDir, "rev-parse", "HEAD"))
 
 		diff, err := InspectLocalGitDiff(context.Background(), "", repoDir, baseSHA, headSHA, 0)
@@ -1037,7 +1037,7 @@ func TestGitHubSCMInspectPRDiffAndLocalGitRenameIntegration(t *testing.T) {
 		}
 		foundRename := false
 		for _, e := range diff.Files {
-			if e.Operation == workclass.DiffRename && e.OldPath == "control-plane/internal/egress/rules.go" && e.NewPath == "worker-daemon/moved_rules.go" {
+			if e.Operation == workclass.DiffRename && e.OldPath == "deploy/auth/rules.yaml" && e.NewPath == "worker-daemon/moved_rules.yaml" {
 				foundRename = true
 			}
 		}

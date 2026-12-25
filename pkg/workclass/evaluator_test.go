@@ -488,7 +488,7 @@ func TestEvaluateInlineWorkClass(t *testing.T) {
 	if dec := EvaluateGate(wc, GateRequest{Phase: GatePhaseShip, ShipAction: GateAutoMergeMain, VerificationPassed: false}); dec.Allowed || dec.Reason != ReasonVerificationFailed {
 		t.Fatalf("EvaluateGate unverified ship = %+v, want denied/%s", dec, ReasonVerificationFailed)
 	}
-	if dec := EvaluatePaths(wc, PathCheckRequest{Entries: []DiffEntry{{Path: ".ael/system.k"}}}); dec.Allowed || dec.Reason != ReasonProtectedPath {
+	if dec := EvaluatePaths(wc, PathCheckRequest{Entries: []DiffEntry{{Path: ".github/CODEOWNERS"}}}); dec.Allowed || dec.Reason != ReasonProtectedPath {
 		t.Fatalf("EvaluatePaths mandatory boundary = %+v, want denied/%s", dec, ReasonProtectedPath)
 	}
 
@@ -539,18 +539,19 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 			"config/workclass-prod.json",
 			"config/WORKCLASS.YAML",
 			"config/workclass.yml",
-			"pkg/workclass/schema.go",
-			"./PKG/WorkClass/evaluator.go",
-			"pkg/openspec/validate.go",
-			".ael/system.k",
-			".ael/ael.lock",
-			"control-plane/internal/workclass/schema.go",
-			"control-plane/internal/egress/quota.go",
-			"control-plane/cmd/ao-control/main.go",
-			"control-plane/cmd/cp-egress/main.go",
+			".github/CODEOWNERS",
+			"./.GITHUB/CodeOwners",
+			".github/scripts/gate.py",
 			".github/workflows/ci.yml",
 			"./.forgejo/workflows/release.yaml",
-			"control-plane/nono/egress-profile.json",
+			".env",
+			"config/.env.production",
+			"secrets/db.yaml",
+			"deploy/secrets/api.yaml",
+			"sops/prod.yaml",
+			"deploy/sops/keys.yaml",
+			"config/prod.age",
+			"deploy/nono/egress-profile.json",
 			"k8s/dev/NetworkPolicy.yaml",
 			"k8s/rbac/ClusterRole.yaml",
 			"deploy/auth/oidc.yaml",
@@ -564,7 +565,6 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 			"boundaries.md",
 			"flux/prod/kustomization.yaml",
 			"clusters/prod/flux-system/gotk-sync.yaml",
-			"deploy/environments/metal.yml",
 			"deploy/prod/values.yaml",
 			"security/keys/signing.pem",
 		}
@@ -595,7 +595,7 @@ func TestCheckPathsProtectedRenamesAndTraversal(t *testing.T) {
 			WorkClassID: PresetAutonomousFeature,
 			Entries: []DiffEntry{{
 				Operation: DiffRename,
-				OldPath:   "pkg/workclass/schema.go",
+				OldPath:   ".github/CODEOWNERS",
 				NewPath:   "docs/moved.txt",
 			}},
 		})
@@ -734,10 +734,10 @@ func TestCheckSecurityBoundaries(t *testing.T) {
 	blocked, rules := CheckSecurityBoundaries([]string{
 		"worker-daemon/internal/flows/forward.go",
 		"k8s/dev/NetworkPolicy.yaml",
-		".ael/ael.lock",
+		".github/CODEOWNERS",
 		"../escape.go",
 	})
-	for _, want := range []string{"k8s/dev/NetworkPolicy.yaml", ".ael/ael.lock", "../escape.go"} {
+	for _, want := range []string{"k8s/dev/NetworkPolicy.yaml", ".github/CODEOWNERS", "../escape.go"} {
 		if !slices.Contains(blocked, want) {
 			t.Errorf("CheckSecurityBoundaries missing blocked path %q in %v", want, blocked)
 		}

@@ -2,7 +2,8 @@
 # and AEL-locked security/safety verifiers require explicit human architect
 # review. Autonomous agents must not self-approve changes to these paths.
 
-# AEL architecture model and pinfile (.ael/ael.pins)
+# Architecture constitution, AEL model, and pinfile (.ael/ael.pins)
+/PRODUCT.md @briancappello
 /.ael/ @briancappello
 
 # Repository governance, CI gates, and enforcement scripts
@@ -10,7 +11,12 @@
 /.github/workflows/architecture.yml @briancappello
 /.github/workflows/ci.yml @briancappello
 /.github/workflows/e2e-kind.yml @briancappello
+/.github/workflows/release.yml @briancappello
+/.github/workflows/dependabot-auto-merge.yml @briancappello
 /.github/scripts/ @briancappello
+
+# Production container images and base-image digest pins
+/control-plane/images/ @briancappello
 
 # Canonical WorkClass security boundary and presets
 /pkg/workclass/ @briancappello
@@ -27,6 +33,7 @@
 /control-plane/internal/api/http/hatchet_lease_test.go @briancappello
 /control-plane/internal/api/http/ao_routes_test.go @briancappello
 /control-plane/internal/api/store/store_test.go @briancappello
+/control-plane/internal/api/store/postgres_rls_all_tables_test.go @briancappello
 /control-plane/internal/aocli/boundary_proposals_contract_test.go @briancappello
 /worker-daemon/internal/daemon/adaptive_test.go @briancappello
 /worker-daemon/internal/deliverable/engineering/workclass_test.go @briancappello

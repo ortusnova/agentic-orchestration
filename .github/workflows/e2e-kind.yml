@@ -19,6 +19,8 @@ concurrency:
 env:
   KIND_VERSION: v0.29.0
   KIND_SHA256_LINUX_AMD64: c72eda46430f065fb45c5f70e7c957cc9209402ef309294821978677c8fb3284
+  KUBECTL_VERSION: v1.33.1
+  KUBECTL_SHA256_LINUX_AMD64: 5de4e9f2266738fd112b721265a0c1cd7f4e5208b670f811861f699474a100a3
   WARM_POOL_REPLICAS: "1"
   HATCHET_UI_REPLICAS: "0"
   CONTAINER_ENGINE: docker
@@ -126,7 +128,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/kind" version
           if ! command -v kubectl >/dev/null 2>&1; then
-            curl -fsSL "https://dl.k8s.io/release/v1.33.1/bin/linux/amd64/kubectl" -o "$HOME/.local/bin/kubectl"
+            curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" -o "$HOME/.local/bin/kubectl"
+            echo "${KUBECTL_SHA256_LINUX_AMD64}  ${HOME}/.local/bin/kubectl" | sha256sum -c -
             chmod 0755 "$HOME/.local/bin/kubectl"
           fi
           kubectl version --client
@@ -152,8 +155,20 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/e2e-artifacts
           make e2e E2E_ARGS="--json" | tee /tmp/e2e-artifacts/e2e-report.json
-          python3 -m json.tool /tmp/e2e-artifacts/e2e-report.json >/dev/null
-          make e2e
+          python3 - /tmp/e2e-artifacts/e2e-report.json <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              r = json.load(fh)
+          print(
+              f"E2E summary: env={r.get('env')} passed={r.get('passed')} "
+              f"covered={r.get('covered')}/{r.get('applicable')} "
+              f"failed={r.get('failed')} coverage={r.get('coverage_pct', 0):.1f}% "
+              f"ratchet_floor={r.get('ratchet_floor', 0):.1f}% "
+              f"ratchet_passed={r.get('ratchet_passed')}"
+          )
+          if r.get("failed", 0) or not r.get("ratchet_passed", False):
+              sys.exit(1)
+          PY
 
       - name: Collect failure diagnostics
         if: always()
