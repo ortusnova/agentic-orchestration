@@ -21,11 +21,13 @@ import (
 // telemetryConfig is the validated telemetry configuration, nil when no
 // endpoint is set.
 type telemetryConfig struct {
-	endpoint    string
-	headers     http.Header
-	content     bool
-	contentMax  int
-	sessionMode string
+	endpoint        string
+	headers         http.Header
+	bearerToken     string
+	bearerTokenFile string
+	content         bool
+	contentMax      int
+	sessionMode     string
 }
 
 // telemetryFromFlags validates the telemetry flags. It reads the headers
@@ -45,11 +47,25 @@ func telemetryFromFlags(f brokerFlags) (*telemetryConfig, error) {
 	if f.telemetryContentMax <= 0 {
 		return nil, fmt.Errorf("-telemetry-content-max %d: want a positive number of bytes", f.telemetryContentMax)
 	}
-	cfg := &telemetryConfig{endpoint: f.otlpEndpoint, headers: http.Header{}, content: f.telemetryContent, contentMax: f.telemetryContentMax}
+	cfg := &telemetryConfig{
+		endpoint:        f.otlpEndpoint,
+		headers:         http.Header{},
+		bearerToken:     strings.TrimSpace(os.Getenv(sessionclient.EnvOTLPBearerToken)),
+		bearerTokenFile: strings.TrimSpace(os.Getenv(sessionclient.EnvOTLPBearerTokenFile)),
+		content:         f.telemetryContent,
+		contentMax:      f.telemetryContentMax,
+	}
 	if f.otlpHeadersFile != "" {
 		if cfg.headers, err = readHeaders(f.otlpHeadersFile); err != nil {
 			return nil, fmt.Errorf("-otlp-headers-file: %w", err)
 		}
+	}
+	if cfg.bearerToken == "" && cfg.bearerTokenFile != "" {
+		raw, err := os.ReadFile(cfg.bearerTokenFile) //nolint:gosec // operator-configured OTLP bearer token file
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", sessionclient.EnvOTLPBearerTokenFile, err)
+		}
+		cfg.bearerToken = strings.TrimSpace(string(raw))
 	}
 	return cfg, nil
 }
@@ -93,12 +109,21 @@ type telemetryPipeline struct {
 // startTelemetry registers the secrets the export must never carry and
 // starts the exporter. The recorder it returns feeds that exporter.
 func startTelemetry(cfg *telemetryConfig, session sessionclient.Session, logger *slog.Logger) *telemetryPipeline {
-	otlp.RegisterSecrets(session.Token, os.Environ(), cfg.headers)
+	maskHeaders := cfg.headers.Clone()
+	if maskHeaders == nil {
+		maskHeaders = http.Header{}
+	}
+	if cfg.bearerToken != "" && maskHeaders.Get("Authorization") == "" {
+		maskHeaders.Set("Authorization", "Bearer "+cfg.bearerToken)
+	}
+	otlp.RegisterSecrets(session.Token, os.Environ(), maskHeaders)
 	exporter := otlp.New(otlp.Config{
-		Endpoint: cfg.endpoint,
-		Headers:  cfg.headers,
-		Encoder:  otlp.Encoder{ServiceVersion: serviceVersion(), ContentMax: cfg.contentMax},
-		Logger:   logger,
+		Endpoint:        cfg.endpoint,
+		Headers:         cfg.headers,
+		BearerToken:     cfg.bearerToken,
+		BearerTokenFile: cfg.bearerTokenFile,
+		Encoder:         otlp.Encoder{ServiceVersion: serviceVersion(), ContentMax: cfg.contentMax},
+		Logger:          logger,
 	})
 	ctx, stop := context.WithCancel(context.Background())
 	p := &telemetryPipeline{exporter: exporter, stop: stop, stopped: make(chan struct{})}
@@ -108,13 +133,21 @@ func startTelemetry(cfg *telemetryConfig, session sessionclient.Session, logger 
 	}()
 	p.recorder = telemetry.NewRecorder(telemetry.Options{
 		Labels: telemetry.Labels{
-			Issue: session.Identifier, Rule: session.Rule, ChainID: session.ChainID,
-			DispatchID: session.DispatchID, Attempt: session.Attempt,
-			SessionMode: cfg.sessionMode,
+			WorkstreamID: session.WorkstreamID,
+			JobID:        session.JobID,
+			DeployEnv:    session.DeployEnv,
+			TenantID:     session.TenantID,
+			Issue:        session.Identifier,
+			Rule:         session.Rule,
+			ChainID:      session.ChainID,
+			DispatchID:   session.DispatchID,
+			Attempt:      session.Attempt,
+			SessionMode:  cfg.sessionMode,
 		},
-		Content:    cfg.content,
-		ContentMax: cfg.contentMax,
-		Emit:       exporter.Enqueue,
+		TraceParent: session.TraceParent,
+		Content:     cfg.content,
+		ContentMax:  cfg.contentMax,
+		Emit:        exporter.Enqueue,
 	})
 	logger.Info("exporting telemetry", slog.String("endpoint", cfg.endpoint), slog.Bool("content", cfg.content))
 	return p

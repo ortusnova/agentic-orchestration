@@ -19,7 +19,7 @@ var (
 	t0      = time.Date(2026, 10, 11, 21, 0, 0, 0, time.UTC)
 	traceA  = [16]byte{0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36}
 	turnA   = [8]byte{0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7}
-	labels  = telemetry.Labels{Issue: "LIVE-1", Rule: "implement", ChainID: "c-42", DispatchID: "D1", Attempt: "2"}
+	labels  = telemetry.Labels{WorkstreamID: "ws-live-1", JobID: "LIVE-1", DeployEnv: "staging", TenantID: "tenant-a", Issue: "LIVE-1", Rule: "implement", ChainID: "c-42", DispatchID: "D1", Attempt: "2"}
 	session = telemetry.Session{ID: "s1", AgentName: "opencode", AgentVersion: "1.18.29", Labels: labels}
 )
 
@@ -180,10 +180,13 @@ func TestEncode_TitleAndContentLimits(t *testing.T) {
 		t.Errorf("title has %d runes, want %d and an ellipsis", len([]rune(title)), maxTitleRunes)
 	}
 	// 101 bytes of two-byte runes cut to 100, without splitting a rune.
-	if in := get(got[0], "langfuse.observation.input"); in != long[:100]+truncatedMarker {
+	if in := get(got[0], "acp.observation.input"); in != long[:100]+truncatedMarker {
 		t.Errorf("input = %q, want the first 50 runes and the cut marker", in)
 	}
-	if out := get(got[1], "langfuse.observation.output"); out != "short but cut"+truncatedMarker {
+	if out := get(got[1], "acp.observation.output"); out != "short but cut"+truncatedMarker {
 		t.Errorf("output = %q, want the kept text marked as cut", out)
+	}
+	if bytes.Contains(raw, []byte("langfuse.")) {
+		t.Errorf("encoded OTLP must not contain vendor-specific langfuse.* attributes: %s", string(raw))
 	}
 }

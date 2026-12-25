@@ -4,6 +4,8 @@ package telemetry
 
 import (
 	"crypto/rand"
+	"encoding/hex"
+	"strings"
 	"time"
 )
 
@@ -43,12 +45,16 @@ const (
 // Labels are the session labels the broker's supervisor gives it in its
 // environment. An empty field is a label that is not set.
 type Labels struct {
-	Issue       string
-	Rule        string
-	ChainID     string
-	DispatchID  string
-	Attempt     string
-	SessionMode string
+	WorkstreamID string
+	JobID        string
+	DeployEnv    string
+	TenantID     string
+	Issue        string
+	Rule         string
+	ChainID      string
+	DispatchID   string
+	Attempt      string
+	SessionMode  string
 }
 
 // Session is what every span says about the session it belongs to.
@@ -132,4 +138,40 @@ func newTraceID() (id [16]byte) {
 func newSpanID() (id [8]byte) {
 	_, _ = rand.Read(id[:])
 	return id
+}
+
+// ParseTraceParent parses a W3C Trace Context traceparent string
+// ("00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>"), rejecting
+// malformed headers and all-zero trace or parent span IDs.
+func ParseTraceParent(raw string) (traceID [16]byte, parentID [8]byte, ok bool) {
+	parts := strings.Split(strings.TrimSpace(raw), "-")
+	if len(parts) != 4 {
+		return traceID, parentID, false
+	}
+	if len(parts[0]) != 2 || strings.EqualFold(parts[0], "ff") {
+		return traceID, parentID, false
+	}
+	if _, err := hex.DecodeString(parts[0]); err != nil {
+		return traceID, parentID, false
+	}
+	if len(parts[3]) != 2 {
+		return traceID, parentID, false
+	}
+	if _, err := hex.DecodeString(parts[3]); err != nil {
+		return traceID, parentID, false
+	}
+	tb, err := hex.DecodeString(parts[1])
+	if err != nil || len(tb) != 16 {
+		return traceID, parentID, false
+	}
+	pb, err := hex.DecodeString(parts[2])
+	if err != nil || len(pb) != 8 {
+		return traceID, parentID, false
+	}
+	copy(traceID[:], tb)
+	copy(parentID[:], pb)
+	if traceID == ([16]byte{}) || parentID == ([8]byte{}) {
+		return [16]byte{}, [8]byte{}, false
+	}
+	return traceID, parentID, true
 }

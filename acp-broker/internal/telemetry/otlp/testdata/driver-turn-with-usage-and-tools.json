@@ -34,57 +34,33 @@
               "endTimeUnixNano": "1791752402000000000",
               "attributes": [
                 {
-                  "key": "langfuse.session.id",
+                  "key": "tenant.id",
                   "value": {
-                    "stringValue": "D1"
+                    "stringValue": "tenant-a"
                   }
                 },
                 {
-                  "key": "langfuse.trace.name",
+                  "key": "workstream.id",
                   "value": {
-                    "stringValue": "agent turn (driver)"
+                    "stringValue": "ws-live-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.issue",
+                  "key": "job.id",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.rule",
-                  "value": {
-                    "stringValue": "implement"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.chain_id",
-                  "value": {
-                    "stringValue": "c-42"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.dispatch_id",
-                  "value": {
-                    "stringValue": "D1"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.attempt",
+                  "key": "attempt",
                   "value": {
                     "stringValue": "2"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.origin",
+                  "key": "deploy.env",
                   "value": {
-                    "stringValue": "driver"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.agent",
-                  "value": {
-                    "stringValue": "opencode"
+                    "stringValue": "staging"
                   }
                 },
                 {
@@ -136,7 +112,7 @@
                   }
                 },
                 {
-                  "key": "langfuse.observation.type",
+                  "key": "acp.span.type",
                   "value": {
                     "stringValue": "tool"
                   }
@@ -177,57 +153,33 @@
               "endTimeUnixNano": "1791752404000000000",
               "attributes": [
                 {
-                  "key": "langfuse.session.id",
+                  "key": "tenant.id",
                   "value": {
-                    "stringValue": "D1"
+                    "stringValue": "tenant-a"
                   }
                 },
                 {
-                  "key": "langfuse.trace.name",
+                  "key": "workstream.id",
                   "value": {
-                    "stringValue": "agent turn (driver)"
+                    "stringValue": "ws-live-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.issue",
+                  "key": "job.id",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.rule",
-                  "value": {
-                    "stringValue": "implement"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.chain_id",
-                  "value": {
-                    "stringValue": "c-42"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.dispatch_id",
-                  "value": {
-                    "stringValue": "D1"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.attempt",
+                  "key": "attempt",
                   "value": {
                     "stringValue": "2"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.origin",
+                  "key": "deploy.env",
                   "value": {
-                    "stringValue": "driver"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.agent",
-                  "value": {
-                    "stringValue": "opencode"
+                    "stringValue": "staging"
                   }
                 },
                 {
@@ -279,7 +231,7 @@
                   }
                 },
                 {
-                  "key": "langfuse.observation.type",
+                  "key": "acp.span.type",
                   "value": {
                     "stringValue": "tool"
                   }
@@ -323,57 +275,33 @@
               "endTimeUnixNano": "1791752405000000000",
               "attributes": [
                 {
-                  "key": "langfuse.session.id",
+                  "key": "tenant.id",
                   "value": {
-                    "stringValue": "D1"
+                    "stringValue": "tenant-a"
                   }
                 },
                 {
-                  "key": "langfuse.trace.name",
+                  "key": "workstream.id",
                   "value": {
-                    "stringValue": "agent turn (driver)"
+                    "stringValue": "ws-live-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.issue",
+                  "key": "job.id",
                   "value": {
                     "stringValue": "LIVE-1"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.rule",
-                  "value": {
-                    "stringValue": "implement"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.chain_id",
-                  "value": {
-                    "stringValue": "c-42"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.dispatch_id",
-                  "value": {
-                    "stringValue": "D1"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.attempt",
+                  "key": "attempt",
                   "value": {
                     "stringValue": "2"
                   }
                 },
                 {
-                  "key": "langfuse.trace.metadata.origin",
+                  "key": "deploy.env",
                   "value": {
-                    "stringValue": "driver"
-                  }
-                },
-                {
-                  "key": "langfuse.trace.metadata.agent",
-                  "value": {
-                    "stringValue": "opencode"
+                    "stringValue": "staging"
                   }
                 },
                 {
@@ -425,7 +353,7 @@
                   }
                 },
                 {
-                  "key": "langfuse.observation.type",
+                  "key": "acp.span.type",
                   "value": {
                     "stringValue": "generation"
                   }
@@ -443,21 +371,15 @@
                   }
                 },
                 {
+                  "key": "gen_ai.system",
+                  "value": {
+                    "stringValue": "anthropic"
+                  }
+                },
+                {
                   "key": "gen_ai.request.model",
                   "value": {
                     "stringValue": "anthropic/claude-haiku-5-5"
-                  }
-                },
-                {
-                  "key": "langfuse.observation.model.name",
-                  "value": {
-                    "stringValue": "anthropic/claude-haiku-5-5"
-                  }
-                },
-                {
-                  "key": "langfuse.observation.usage_details",
-                  "value": {
-                    "stringValue": "{\"cache_creation_input_tokens\":307,\"cache_read_input_tokens\":53643,\"input\":4,\"output\":102,\"total\":54056}"
                   }
                 },
                 {
@@ -470,6 +392,24 @@
                   "key": "gen_ai.usage.output_tokens",
                   "value": {
                     "intValue": "102"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.cache_read_input_tokens",
+                  "value": {
+                    "intValue": "53643"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.cache_creation_input_tokens",
+                  "value": {
+                    "intValue": "307"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.total_tokens",
+                  "value": {
+                    "intValue": "54056"
                   }
                 }
               ],

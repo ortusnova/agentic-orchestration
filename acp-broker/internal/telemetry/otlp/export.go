@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,8 +40,17 @@ type Config struct {
 	Endpoint string
 
 	// Headers are sent with every request, for example credentials for
-	// the Collector.
+	// the Control Plane telemetry forwarder or OTLP collector.
 	Headers http.Header
+
+	// BearerToken optionally supplies a Bearer token sent as
+	// "Authorization: Bearer <token>" when Headers does not already define
+	// Authorization (used when forwarding telemetry through Control Plane).
+	BearerToken string
+
+	// BearerTokenFile optionally points to a file containing a Bearer token
+	// read when BearerToken is empty and Headers lacks Authorization.
+	BearerTokenFile string
 
 	Encoder Encoder
 
@@ -257,6 +267,11 @@ func (e *Exporter) send(ctx context.Context, batch []telemetry.Span) (time.Durat
 			req.Header.Add(name, v)
 		}
 	}
+	if req.Header.Get("Authorization") == "" {
+		if tok := e.bearerToken(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := e.cfg.HTTP.Do(req)
 	if err != nil {
@@ -272,6 +287,19 @@ func (e *Exporter) send(ctx context.Context, batch []telemetry.Span) (time.Durat
 	default:
 		return 0, fmt.Errorf("endpoint answered %d: %w: %s", resp.StatusCode, errPermanent, strings.TrimSpace(string(msg)))
 	}
+}
+
+func (e *Exporter) bearerToken() string {
+	if tok := strings.TrimSpace(e.cfg.BearerToken); tok != "" {
+		return tok
+	}
+	if path := strings.TrimSpace(e.cfg.BearerTokenFile); path != "" {
+		b, err := os.ReadFile(path) //nolint:gosec // operator-configured OTLP bearer token file
+		if err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return ""
 }
 
 func (e *Exporter) nextBackoff(current, asked time.Duration) time.Duration {
