@@ -85,21 +85,16 @@ CREATE TRIGGER stories_tenant_epic_fk
   AFTER INSERT OR UPDATE ON stories
   FOR EACH ROW EXECUTE FUNCTION stories_tenant_epic_fk_check();
 
--- story_dependencies: blocker_id and blocked_id must belong to the same tenant
--- (stories or epics) and must not self-reference.
-CREATE OR REPLACE FUNCTION story_dependencies_tenant_fk_check() RETURNS trigger AS $$
+-- story_dependencies: blocked_id must belong to NEW.tenant_id (stories or
+-- epics), must not self-reference, and blocker_id must not reference another
+-- tenant's story/epic without belonging to NEW.tenant_id (allowing forward
+-- references on native story creation while blocking cross-tenant links).
+CREATE OR REPLACE FUNCTION story_dependencies_tenant_fk_check() RETURNS trigger
+SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
   IF NEW.blocker_id = '' OR NEW.blocked_id = '' OR NEW.blocker_id = NEW.blocked_id THEN
     RAISE EXCEPTION 'story_dependencies invalid edge (% -> %)', NEW.blocker_id, NEW.blocked_id
       USING ERRCODE = 'check_violation';
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
-    UNION ALL
-    SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
-  ) THEN
-    RAISE EXCEPTION 'story_dependencies composite tenant FK violation: blocker (%, %) not found', NEW.tenant_id, NEW.blocker_id
-      USING ERRCODE = 'foreign_key_violation';
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocked_id
@@ -107,6 +102,18 @@ BEGIN
     SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocked_id
   ) THEN
     RAISE EXCEPTION 'story_dependencies composite tenant FK violation: blocked (%, %) not found', NEW.tenant_id, NEW.blocked_id
+      USING ERRCODE = 'foreign_key_violation';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
+    UNION ALL
+    SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
+  ) AND EXISTS (
+    SELECT 1 FROM stories WHERE tenant_id <> NEW.tenant_id AND id = NEW.blocker_id
+    UNION ALL
+    SELECT 1 FROM epics WHERE tenant_id <> NEW.tenant_id AND id = NEW.blocker_id
+  ) THEN
+    RAISE EXCEPTION 'story_dependencies cross-tenant blocker violation: blocker % belongs to another tenant', NEW.blocker_id
       USING ERRCODE = 'foreign_key_violation';
   END IF;
   RETURN NEW;

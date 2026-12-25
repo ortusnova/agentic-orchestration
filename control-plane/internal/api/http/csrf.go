@@ -97,9 +97,10 @@ func (a *Authenticator) checkOrigin(r *http.Request) string {
 		return ""
 	}
 
-	// Cookie-authenticated mutations with neither Origin nor Referer fail closed.
-	if isCookieAuth {
-		return "missing Origin or Referer header on cookie-authenticated mutation"
+	// Cookie- and forward-auth-proxy-authenticated mutations with neither
+	// Origin nor Referer fail closed to prevent ambient browser CSRF.
+	if isCookieAuth || isProxyAuth {
+		return "missing Origin or Referer header on browser-authenticated mutation"
 	}
 
 	return ""

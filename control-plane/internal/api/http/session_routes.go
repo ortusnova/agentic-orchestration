@@ -90,9 +90,18 @@ func callbackServicePrincipal(sessionID string, tenantID domain.TenantID) domain
 		Issuer:     TokenIssuer,
 		Subject:    "session-callback:" + sessionID,
 		Username:   "session-callback",
-		Roles:      []domain.Role{domain.RoleOperator, domain.RoleApprover},
+		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodBearerToken,
 	}
+}
+
+func isSessionCallbackPrincipal(principal domain.Principal, sessionID string) bool {
+	if !principal.IsAuthenticated() || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	return principal.Issuer == TokenIssuer &&
+		principal.AuthMethod == domain.AuthMethodBearerToken &&
+		principal.Subject == "session-callback:"+strings.TrimSpace(sessionID)
 }
 
 // InteractiveSessionRouteDeps supplies dependencies for RegisterInteractiveSessionRoutes.

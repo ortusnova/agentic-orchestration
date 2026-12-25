@@ -516,7 +516,7 @@ func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal
 	if err != nil {
 		return domain.Session{}, "", mapPolicyOrStoreErr(err)
 	}
-	if sess.OwnerPrincipal != principal.CanonicalID() && !principal.CanApprove() {
+	if sess.OwnerPrincipal != principal.CanonicalID() && !principal.CanApprove() && !isSessionCallbackPrincipal(principal, sid) {
 		return domain.Session{}, "", newSessionError(http.StatusForbidden, "session_forbidden", fmt.Sprintf("principal %q cannot access session %q", principal.CanonicalID(), sid))
 	}
 	return sess, tenantID, nil

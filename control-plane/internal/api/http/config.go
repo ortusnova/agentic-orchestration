@@ -374,6 +374,10 @@ func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
 		}
 	}
 
+	if nc.trustProxyHeaders && len(nc.trustedProxyNets) == 0 {
+		return nil, fmt.Errorf("apihttp: TrustedProxyCIDRs must not be empty when TrustProxyHeaders is enabled")
+	}
+
 	for _, rawOrigin := range cfg.AllowedOrigins {
 		norm, ok := normalizeOrigin(rawOrigin)
 		if !ok {

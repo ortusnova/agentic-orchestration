@@ -168,6 +168,11 @@ type ListTasksFilter struct {
 	Limit     int
 }
 
+type tenantTaskKey struct {
+	tenantID domain.TenantID
+	taskID   string
+}
+
 // RemoteTaskService implements fail-closed WorkClass admission, deterministic
 // capability routing, durable CNPG/SQLite task persistence, and live SSE event
 // streaming shared by `/api/v1/remote-tasks*`, `/mcp/remote`, and `/mcp/workstream`.
@@ -187,8 +192,9 @@ type RemoteTaskService struct {
 	now              func() time.Time
 	log              *slog.Logger
 
+	// subMu guards subscribers for live SSE fanout, strictly scoped by (tenantID, taskID).
 	subMu       sync.RWMutex
-	subscribers map[string]map[chan TaskEvent]struct{}
+	subscribers map[tenantTaskKey]map[chan TaskEvent]struct{}
 }
 
 // NewRemoteTaskService constructs a RemoteTaskService from cfg.
@@ -238,7 +244,7 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 		sseHeartbeat:     hb,
 		now:              clock,
 		log:              log,
-		subscribers:      make(map[string]map[chan TaskEvent]struct{}),
+		subscribers:      make(map[tenantTaskKey]map[chan TaskEvent]struct{}),
 	}
 }
 
@@ -250,14 +256,30 @@ func (s *RemoteTaskService) Redactor() *SecretRedactor {
 	return s.redactor
 }
 
-// PublishEvent fans out a redacted event to active SSE subscribers of taskID.
+func (s *RemoteTaskService) tenantIDFromCtx(ctx context.Context) (domain.TenantID, error) {
+	return tenantIDFromContext(ctx, s.defaultTenantID)
+}
+
+// PublishEvent fans out a redacted event to active SSE subscribers of taskID
+// in the service's default tenant. Multi-tenant callers should prefer
+// PublishEventForTenant.
 func (s *RemoteTaskService) PublishEvent(taskID string, ev TaskEvent) {
 	if s == nil {
 		return
 	}
+	s.PublishEventForTenant(s.defaultTenantID, taskID, ev)
+}
+
+// PublishEventForTenant fans out a redacted event strictly to active SSE
+// subscribers bound to (tenantID, taskID).
+func (s *RemoteTaskService) PublishEventForTenant(tenantID domain.TenantID, taskID string, ev TaskEvent) {
+	if s == nil {
+		return
+	}
+	key := tenantTaskKey{tenantID: tenantID.Normalized(), taskID: taskID}
 	clean := s.scrubEvent(ev)
 	s.subMu.RLock()
-	subs := s.subscribers[taskID]
+	subs := s.subscribers[key]
 	for ch := range subs {
 		select {
 		case ch <- clean:
@@ -268,20 +290,21 @@ func (s *RemoteTaskService) PublishEvent(taskID string, ev TaskEvent) {
 	s.subMu.RUnlock()
 }
 
-func (s *RemoteTaskService) subscribe(taskID string) (chan TaskEvent, func()) {
+func (s *RemoteTaskService) subscribe(tenantID domain.TenantID, taskID string) (chan TaskEvent, func()) {
+	key := tenantTaskKey{tenantID: tenantID.Normalized(), taskID: taskID}
 	ch := make(chan TaskEvent, 64)
 	s.subMu.Lock()
-	if s.subscribers[taskID] == nil {
-		s.subscribers[taskID] = make(map[chan TaskEvent]struct{})
+	if s.subscribers[key] == nil {
+		s.subscribers[key] = make(map[chan TaskEvent]struct{})
 	}
-	s.subscribers[taskID][ch] = struct{}{}
+	s.subscribers[key][ch] = struct{}{}
 	s.subMu.Unlock()
 	return ch, func() {
 		s.subMu.Lock()
-		if subs, ok := s.subscribers[taskID]; ok {
+		if subs, ok := s.subscribers[key]; ok {
 			delete(subs, ch)
 			if len(subs) == 0 {
-				delete(s.subscribers, taskID)
+				delete(s.subscribers, key)
 			}
 		}
 		s.subMu.Unlock()
@@ -547,7 +570,7 @@ func (s *RemoteTaskService) DispatchTask(
 		return nil, err
 	}
 
-	s.PublishEvent(taskID, dispatchedEvent)
+	s.PublishEventForTenant(tenantID, taskID, dispatchedEvent)
 	s.emitSpan(ctx, "remote_mcp.dispatch_task", trace, start, map[string]any{
 		"workstream.id":           workstreamID,
 		"workclass.id":            wc.ID,
@@ -639,7 +662,7 @@ func (s *RemoteTaskService) TaskStatus(
 			if upErr == nil {
 				ws = updated
 				if statusEv != nil {
-					s.PublishEvent(ws.ID, *statusEv)
+					s.PublishEventForTenant(tenantID, ws.ID, *statusEv)
 				}
 			}
 		}
@@ -804,7 +827,7 @@ func (s *RemoteTaskService) CancelTask(
 		return nil, err
 	}
 
-	s.PublishEvent(ws.ID, cancelEv)
+	s.PublishEventForTenant(tenantID, ws.ID, cancelEv)
 	s.emitSpan(ctx, "remote_mcp.cancel_task", trace, start, map[string]any{
 		"workstream.id":           ws.ID,
 		"hatchet.workflow_run_id": runID,

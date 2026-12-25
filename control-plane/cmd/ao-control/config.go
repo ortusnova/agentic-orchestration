@@ -429,6 +429,9 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.OperatorTokenRoles = opRoles
 
 	cfg.TrustedProxyCIDRs = splitCSV(trustedCIDRsCSV)
+	if cfg.TrustProxyHeaders && len(cfg.TrustedProxyCIDRs) == 0 {
+		return Config{}, fmt.Errorf("-trusted-proxy-cidrs must not be empty when -trust-proxy-headers is enabled")
+	}
 	cfg.ProxyApproverGroups = splitCSV(proxyApproverCSV)
 	cfg.ProxyPlannerGroups = splitCSV(proxyPlannerCSV)
 	cfg.ProxyOperatorGroups = splitCSV(proxyOperatorCSV)

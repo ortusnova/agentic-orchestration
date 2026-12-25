@@ -18,6 +18,7 @@ func newTestSessionAuthenticator(t *testing.T) *Authenticator {
 	t.Helper()
 	auth, err := NewAuthenticator(AuthConfig{
 		TrustProxyHeaders: true,
+		TrustedProxyCIDRs: []string{"192.0.2.0/24", "127.0.0.1/32"},
 		Proxy: ProxyAuthConfig{
 			Enabled:        true,
 			ApproverGroups: []string{"approvers"},

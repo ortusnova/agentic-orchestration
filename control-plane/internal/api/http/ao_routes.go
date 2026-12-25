@@ -37,6 +37,7 @@ type AORouteDeps struct {
 	Relay                  WorkstreamRelay
 	RemoteTasks            *RemoteTaskService
 	RequireMFAForApprovals bool
+	RequireReasonOnReject  bool
 	OnGateResolved         func(ctx context.Context, res store.GateResolution)
 	Redactor               *SecretRedactor
 	SSEHeartbeat           time.Duration
@@ -59,13 +60,15 @@ func RegisterAORoutes(mux *http.ServeMux, auth *Authenticator, deps AORouteDeps)
 		log = slog.New(slog.DiscardHandler)
 	}
 	h := &aoHandler{
-		store:          deps.Store,
-		relay:          deps.Relay,
-		remoteTasks:    deps.RemoteTasks,
-		onGateResolved: deps.OnGateResolved,
-		redactor:       redactor,
-		sseHeartbeat:   hb,
-		log:            log,
+		store:                 deps.Store,
+		relay:                 deps.Relay,
+		remoteTasks:           deps.RemoteTasks,
+		requireMFA:            deps.RequireMFAForApprovals,
+		requireReasonOnReject: deps.RequireReasonOnReject,
+		onGateResolved:        deps.OnGateResolved,
+		redactor:              redactor,
+		sseHeartbeat:          hb,
+		log:                   log,
 	}
 
 	mux.Handle("GET /api/ao/goals", auth.RequireOperator(http.HandlerFunc(h.handleListGoals)))
@@ -80,13 +83,15 @@ func RegisterAORoutes(mux *http.ServeMux, auth *Authenticator, deps AORouteDeps)
 }
 
 type aoHandler struct {
-	store          AOStore
-	relay          WorkstreamRelay
-	remoteTasks    *RemoteTaskService
-	onGateResolved func(ctx context.Context, res store.GateResolution)
-	redactor       *SecretRedactor
-	sseHeartbeat   time.Duration
-	log            *slog.Logger
+	store                 AOStore
+	relay                 WorkstreamRelay
+	remoteTasks           *RemoteTaskService
+	requireMFA            bool
+	requireReasonOnReject bool
+	onGateResolved        func(ctx context.Context, res store.GateResolution)
+	redactor              *SecretRedactor
+	sseHeartbeat          time.Duration
+	log                   *slog.Logger
 }
 
 type goalDTO struct {
@@ -497,14 +502,18 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		hitlApproval domain.HITLApproval
 		hitlRec      domain.ApprovalRecord
 	)
+	policy := store.ApprovalPolicy{
+		RequireMFA:            h.requireMFA,
+		RequireReasonOnReject: h.requireReasonOnReject,
+	}
 	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
 		var txErr error
-		res, txErr = repos.Approvals.ResolveGate(r.Context(), gateID, principal, action, body.Reason, body.Comment)
+		res, txErr = repos.Approvals.ResolveGate(r.Context(), gateID, principal, action, body.Reason, body.Comment, policy)
 		if txErr == nil {
 			return nil
 		}
 		if domain.IsCode(txErr, domain.ErrCodeNotFound) {
-			hItem, rec, hitlErr := repos.Approvals.ResolveHITLApproval(r.Context(), gateID, principal, action, body.Reason)
+			hItem, rec, hitlErr := repos.Approvals.ResolveHITLApproval(r.Context(), gateID, principal, action, body.Reason, policy)
 			if hitlErr == nil {
 				directHITL = true
 				hitlApproval = hItem
@@ -523,6 +532,16 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if directHITL {
+		if h.onGateResolved != nil {
+			h.onGateResolved(ContextWithTenantID(r.Context(), tenantID), store.GateResolution{
+				ApprovalAuditID: hitlRec.ID,
+				GateID:          hitlApproval.ID,
+				ItemID:          hitlApproval.ID,
+				Decision:        action,
+				Approval:        hitlRec,
+				HITLSettled:     true,
+			})
+		}
 		resolvedEpoch := timeToEpochFloat(hitlRec.CreatedAt)
 		if hitlApproval.ResolvedAt != nil {
 			resolvedEpoch = timeToEpochFloat(*hitlApproval.ResolvedAt)
@@ -553,7 +572,7 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 
 	hitlSettled := res.HITLSettled
 	if h.onGateResolved != nil {
-		h.onGateResolved(r.Context(), res)
+		h.onGateResolved(ContextWithTenantID(r.Context(), tenantID), res)
 	}
 
 	h.log.Info("ao gate resolved",
@@ -688,7 +707,7 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 	var subCh chan TaskEvent
 	var unsub func()
 	if follow && h.remoteTasks != nil && !domain.IsTerminalWorkstreamStatus(ws.Status) {
-		subCh, unsub = h.remoteTasks.subscribe(ws.ID)
+		subCh, unsub = h.remoteTasks.subscribe(tenantID, ws.ID)
 		defer unsub()
 	}
 

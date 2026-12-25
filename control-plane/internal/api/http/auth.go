@@ -609,22 +609,25 @@ func (a *Authenticator) listActiveMemberships(ctx context.Context, issuer, subje
 	return out, err
 }
 
-func (a *Authenticator) checkClaimTenantWithoutMembership(ctx context.Context, issuer, subject string, claimTenant domain.TenantID) (hasAnyMembership bool, tenantNotSuspended bool, err error) {
-	tenantNotSuspended = true
+func (a *Authenticator) checkClaimTenantWithoutMembership(ctx context.Context, issuer, subject string, claimTenant domain.TenantID) (hasAnyMembership bool, tenantActive bool, err error) {
 	err = a.cfg.systemStore.System(ctx, func(sys system.Repos) error {
 		all, listErr := sys.Tenants.ListMembershipsForPrincipal(ctx, issuer, subject)
 		if listErr != nil {
 			return listErr
 		}
 		hasAnyMembership = len(all) > 0
-		if t, getErr := sys.Tenants.GetTenant(ctx, claimTenant); getErr == nil {
-			tenantNotSuspended = t.Status == domain.TenantStatusActive
-		} else if !domain.IsCode(getErr, domain.ErrCodeNotFound) {
+		t, getErr := sys.Tenants.GetTenant(ctx, claimTenant)
+		if getErr != nil {
+			if domain.IsCode(getErr, domain.ErrCodeNotFound) {
+				tenantActive = false
+				return nil
+			}
 			return getErr
 		}
+		tenantActive = t.Status == domain.TenantStatusActive
 		return nil
 	})
-	return hasAnyMembership, tenantNotSuspended, err
+	return hasAnyMembership, tenantActive, err
 }
 
 func (a *Authenticator) matchStaticBearerToken(candidate string) (domain.Principal, bool) {
@@ -718,11 +721,8 @@ func parseAMRHeader(raw string) []string {
 }
 
 func (a *Authenticator) isTrustedProxyRequest(r *http.Request) bool {
-	if !a.cfg.trustProxyHeaders {
+	if !a.cfg.trustProxyHeaders || len(a.cfg.trustedProxyNets) == 0 {
 		return false
-	}
-	if len(a.cfg.trustedProxyNets) == 0 {
-		return true
 	}
 	peerIP, ok := parseRemoteIP(r.RemoteAddr)
 	if !ok {

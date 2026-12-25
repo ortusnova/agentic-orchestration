@@ -128,9 +128,17 @@ func (rt *AuthRouter) handleAbout(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, aboutResponse(rt.auth.cfg.about))
 }
 
+type tenantOptionDTO struct {
+	ID     domain.TenantID     `json:"id"`
+	Slug   string              `json:"slug,omitempty"`
+	Name   string              `json:"name,omitempty"`
+	Status domain.TenantStatus `json:"status,omitempty"`
+}
+
 type principalIdentityDTO struct {
 	ID         string            `json:"id"`
 	TenantID   domain.TenantID   `json:"tenant_id,omitempty"`
+	Tenants    []tenantOptionDTO `json:"tenants,omitempty"`
 	Name       string            `json:"name"`
 	Email      string            `json:"email"`
 	Username   string            `json:"username"`
@@ -151,6 +159,7 @@ type meResponse struct {
 	Mode       string               `json:"mode"`
 	ID         string               `json:"id"`
 	TenantID   domain.TenantID      `json:"tenant_id,omitempty"`
+	Tenants    []tenantOptionDTO    `json:"tenants,omitempty"`
 	Issuer     string               `json:"issuer"`
 	Subject    string               `json:"subject"`
 	Username   string               `json:"username"`
@@ -186,9 +195,12 @@ func (rt *AuthRouter) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	amr := p.NormalizedAMR()
 
+	accessibleTenants := rt.auth.accessibleTenantsForPrincipal(r.Context(), p)
+
 	idDTO := principalIdentityDTO{
 		ID:         p.Key(),
 		TenantID:   p.TenantID,
+		Tenants:    accessibleTenants,
 		Name:       p.DisplayName(),
 		Email:      p.Email,
 		Username:   p.Username,
@@ -209,6 +221,7 @@ func (rt *AuthRouter) handleMe(w http.ResponseWriter, r *http.Request) {
 		Mode:       uiModeForAuthMethod(p.AuthMethod),
 		ID:         idDTO.ID,
 		TenantID:   p.TenantID,
+		Tenants:    accessibleTenants,
 		Issuer:     p.Issuer,
 		Subject:    p.Subject,
 		Username:   p.Username,

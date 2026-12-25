@@ -112,17 +112,21 @@ CREATE TRIGGER IF NOT EXISTS story_dependencies_tenant_fk_ins
 BEGIN
   SELECT RAISE(ABORT, 'story_dependencies invalid edge')
   WHERE NEW.blocker_id = '' OR NEW.blocked_id = '' OR NEW.blocker_id = NEW.blocked_id;
-  SELECT RAISE(ABORT, 'story_dependencies composite tenant FK violation: blocker not found')
-  WHERE NOT EXISTS (
-    SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
-    UNION ALL
-    SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
-  );
   SELECT RAISE(ABORT, 'story_dependencies composite tenant FK violation: blocked not found')
   WHERE NOT EXISTS (
     SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocked_id
     UNION ALL
     SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocked_id
+  );
+  SELECT RAISE(ABORT, 'story_dependencies cross-tenant blocker violation')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
+    UNION ALL
+    SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
+  ) AND EXISTS (
+    SELECT 1 FROM stories WHERE tenant_id <> NEW.tenant_id AND id = NEW.blocker_id
+    UNION ALL
+    SELECT 1 FROM epics WHERE tenant_id <> NEW.tenant_id AND id = NEW.blocker_id
   );
 END;
 
@@ -131,17 +135,21 @@ CREATE TRIGGER IF NOT EXISTS story_dependencies_tenant_fk_upd
 BEGIN
   SELECT RAISE(ABORT, 'story_dependencies invalid edge')
   WHERE NEW.blocker_id = '' OR NEW.blocked_id = '' OR NEW.blocker_id = NEW.blocked_id;
-  SELECT RAISE(ABORT, 'story_dependencies composite tenant FK violation: blocker not found')
-  WHERE NOT EXISTS (
-    SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
-    UNION ALL
-    SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
-  );
   SELECT RAISE(ABORT, 'story_dependencies composite tenant FK violation: blocked not found')
   WHERE NOT EXISTS (
     SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocked_id
     UNION ALL
     SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocked_id
+  );
+  SELECT RAISE(ABORT, 'story_dependencies cross-tenant blocker violation')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM stories WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
+    UNION ALL
+    SELECT 1 FROM epics WHERE tenant_id = NEW.tenant_id AND id = NEW.blocker_id
+  ) AND EXISTS (
+    SELECT 1 FROM stories WHERE tenant_id <> NEW.tenant_id AND id = NEW.blocker_id
+    UNION ALL
+    SELECT 1 FROM epics WHERE tenant_id <> NEW.tenant_id AND id = NEW.blocker_id
   );
 END;
 

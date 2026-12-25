@@ -64,19 +64,27 @@ func RegisterCatalogRoutes(mux *http.ServeMux, auth *Authenticator, deps Catalog
 	mux.Handle("GET /api/v1/catalog/projects", protect(h.handleListProjects, domain.RoleOperator, false, false, "catalog.project.list"))
 	mux.Handle("POST /api/v1/catalog/projects", protect(h.handleCreateProject, domain.RolePlanner, false, true, "catalog.project.create"))
 	mux.Handle("GET /api/v1/catalog/projects/{id}", protect(h.handleGetProject, domain.RoleOperator, false, false, "catalog.project.get"))
+	mux.Handle("PUT /api/v1/catalog/projects/{id}", protect(h.handleUpdateProject, domain.RolePlanner, false, true, "catalog.project.update"))
 	mux.Handle("DELETE /api/v1/catalog/projects/{id}", protect(h.handleDeleteProject, domain.RolePlanner, false, true, "catalog.project.delete"))
 
 	// Catalog repository routes: operator read, planner write.
 	mux.Handle("GET /api/v1/catalog/repositories", protect(h.handleListRepositories, domain.RoleOperator, false, false, "catalog.repository.list"))
 	mux.Handle("POST /api/v1/catalog/repositories", protect(h.handleCreateRepository, domain.RolePlanner, false, true, "catalog.repository.create"))
 	mux.Handle("GET /api/v1/catalog/repositories/{id}", protect(h.handleGetRepository, domain.RoleOperator, false, false, "catalog.repository.get"))
+	mux.Handle("PUT /api/v1/catalog/repositories/{id}", protect(h.handleUpdateRepository, domain.RolePlanner, false, true, "catalog.repository.update"))
 	mux.Handle("DELETE /api/v1/catalog/repositories/{id}", protect(h.handleDeleteRepository, domain.RolePlanner, false, true, "catalog.repository.delete"))
 
 	// Catalog workclass routes: operator read, approver write.
 	mux.Handle("GET /api/v1/catalog/workclasses", protect(h.handleListWorkClasses, domain.RoleOperator, false, false, "catalog.workclass.list"))
 	mux.Handle("POST /api/v1/catalog/workclasses", protect(h.handleCreateWorkClass, domain.RoleApprover, deps.RequireMFA, true, "catalog.workclass.create"))
 	mux.Handle("GET /api/v1/catalog/workclasses/{id}", protect(h.handleGetWorkClass, domain.RoleOperator, false, false, "catalog.workclass.get"))
+	mux.Handle("PUT /api/v1/catalog/workclasses/{id}", protect(h.handleUpdateWorkClass, domain.RoleApprover, deps.RequireMFA, true, "catalog.workclass.update"))
 	mux.Handle("DELETE /api/v1/catalog/workclasses/{id}", protect(h.handleDeleteWorkClass, domain.RoleApprover, deps.RequireMFA, true, "catalog.workclass.delete"))
+
+	// Catalog provider-route routes: operator read, approver write.
+	mux.Handle("GET /api/v1/catalog/provider-routes", protect(h.handleListProviderRoutes, domain.RoleOperator, false, false, "catalog.provider_route.list"))
+	mux.Handle("POST /api/v1/catalog/provider-routes", protect(h.handleCreateProviderRoute, domain.RoleApprover, deps.RequireMFA, true, "catalog.provider_route.create"))
+	mux.Handle("DELETE /api/v1/catalog/provider-routes/{id}", protect(h.handleDeleteProviderRoute, domain.RoleApprover, deps.RequireMFA, true, "catalog.provider_route.delete"))
 
 	// Metering usage & quota routes: operator read, approver write.
 	mux.Handle("GET /api/v1/metering/usage", protect(h.handleListUsage, domain.RoleOperator, false, false, "metering.usage.list"))
@@ -353,6 +361,44 @@ func (h *catalogHandler) handleGetProject(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"project": proj})
 }
 
+func (h *catalogHandler) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureStore(w) {
+		return
+	}
+	_, tid, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "validation_error", "project id is required")
+		return
+	}
+	var req projectPayload
+	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	var updated domain.ProjectRecord
+	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Catalog.UpdateProject(r.Context(), domain.ProjectRecord{
+			ID:            id,
+			Slug:          strings.TrimSpace(req.Slug),
+			Name:          strings.TrimSpace(req.Name),
+			Description:   strings.TrimSpace(req.Description),
+			DefaultBranch: strings.TrimSpace(req.DefaultBranch),
+			SpecStorePath: strings.TrimSpace(req.SpecStorePath),
+			Metadata:      req.Metadata,
+		})
+		return txErr
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"project": updated})
+}
+
 func (h *catalogHandler) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	if !h.ensureStore(w) {
 		return
@@ -474,6 +520,43 @@ func (h *catalogHandler) handleGetRepository(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"repository": rec})
 }
 
+func (h *catalogHandler) handleUpdateRepository(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureStore(w) {
+		return
+	}
+	_, tid, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "validation_error", "repository id is required")
+		return
+	}
+	var req repositoryPayload
+	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	var updated domain.RepositoryRecord
+	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Catalog.UpdateRepository(r.Context(), domain.RepositoryRecord{
+			ID:            id,
+			ProjectID:     strings.TrimSpace(req.ProjectID),
+			ForgeKind:     req.ForgeKind,
+			Slug:          strings.TrimSpace(req.Slug),
+			DefaultBranch: strings.TrimSpace(req.DefaultBranch),
+			Metadata:      req.Metadata,
+		})
+		return txErr
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repository": updated})
+}
+
 func (h *catalogHandler) handleDeleteRepository(w http.ResponseWriter, r *http.Request) {
 	if !h.ensureStore(w) {
 		return
@@ -549,6 +632,10 @@ func (h *catalogHandler) handleCreateWorkClass(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if err := ValidateWorkClassRecordPolicy(req.Name, req.ConfigJSON); err != nil {
+		writeDomainError(w, err)
+		return
+	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -596,6 +683,50 @@ func (h *catalogHandler) handleGetWorkClass(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"workclass": rec})
 }
 
+func (h *catalogHandler) handleUpdateWorkClass(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureStore(w) {
+		return
+	}
+	_, tid, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "validation_error", "workclass id is required")
+		return
+	}
+	var req workClassPayload
+	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := ValidateWorkClassRecordPolicy(req.Name, req.ConfigJSON); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	var updated domain.WorkClassRecord
+	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
+		var txErr error
+		updated, txErr = repos.Catalog.UpdateWorkClass(r.Context(), domain.WorkClassRecord{
+			ID:          id,
+			Name:        strings.TrimSpace(req.Name),
+			Description: strings.TrimSpace(req.Description),
+			ConfigJSON:  strings.TrimSpace(req.ConfigJSON),
+			Enabled:     enabled,
+		})
+		return txErr
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workclass": updated})
+}
+
 func (h *catalogHandler) handleDeleteWorkClass(w http.ResponseWriter, r *http.Request) {
 	if !h.ensureStore(w) {
 		return
@@ -620,6 +751,113 @@ func (h *catalogHandler) handleDeleteWorkClass(w http.ResponseWriter, r *http.Re
 	}
 	if !deleted {
 		writeError(w, http.StatusNotFound, "not_found", "workclass not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+type providerRoutePayload struct {
+	ID            string         `json:"id"`
+	Alias         string         `json:"alias"`
+	Provider      string         `json:"provider"`
+	Model         string         `json:"model"`
+	BillingMode   string         `json:"billing_mode"`
+	Priority      int            `json:"priority"`
+	Enabled       *bool          `json:"enabled"`
+	FallbackAlias string         `json:"fallback_alias"`
+	Metadata      map[string]any `json:"metadata"`
+}
+
+func (h *catalogHandler) handleListProviderRoutes(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureStore(w) {
+		return
+	}
+	_, tid, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	filter := store.ProviderRouteFilter{
+		Alias:       strings.TrimSpace(q.Get("alias")),
+		Provider:    strings.TrimSpace(q.Get("provider")),
+		EnabledOnly: strings.EqualFold(strings.TrimSpace(q.Get("enabled")), "true"),
+		Limit:       parseQueryLimit(q.Get("limit")),
+	}
+	var routes []domain.ProviderRoute
+	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
+		var txErr error
+		routes, txErr = repos.Catalog.ListProviderRoutes(r.Context(), filter)
+		return txErr
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"provider_routes": routes})
+}
+
+func (h *catalogHandler) handleCreateProviderRoute(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureStore(w) {
+		return
+	}
+	_, tid, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	var req providerRoutePayload
+	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	var created domain.ProviderRoute
+	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
+		var txErr error
+		created, txErr = repos.Catalog.CreateProviderRoute(r.Context(), domain.ProviderRoute{
+			ID:            strings.TrimSpace(req.ID),
+			Alias:         strings.TrimSpace(req.Alias),
+			Provider:      strings.TrimSpace(req.Provider),
+			Model:         strings.TrimSpace(req.Model),
+			BillingMode:   strings.TrimSpace(req.BillingMode),
+			Priority:      req.Priority,
+			Enabled:       enabled,
+			FallbackAlias: strings.TrimSpace(req.FallbackAlias),
+			Metadata:      req.Metadata,
+		})
+		return txErr
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"provider_route": created})
+}
+
+func (h *catalogHandler) handleDeleteProviderRoute(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureStore(w) {
+		return
+	}
+	_, tid, ok := requirePrincipalTenant(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "validation_error", "provider route id is required")
+		return
+	}
+	var deleted bool
+	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
+		var txErr error
+		deleted, txErr = repos.Catalog.DeleteProviderRoute(r.Context(), id)
+		return txErr
+	}); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if !deleted {
+		writeError(w, http.StatusNotFound, "not_found", "provider route not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})

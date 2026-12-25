@@ -63,6 +63,7 @@ type (
 	EpicFilter               = tenant.EpicFilter
 	StoryFilter              = tenant.StoryFilter
 	ApprovalAuditFilter      = tenant.ApprovalAuditFilter
+	ApprovalPolicy           = tenant.ApprovalPolicy
 	HITLApprovalFilter       = tenant.HITLApprovalFilter
 	GateResolution           = tenant.GateResolution
 	DeliveryFilter           = tenant.DeliveryFilter
