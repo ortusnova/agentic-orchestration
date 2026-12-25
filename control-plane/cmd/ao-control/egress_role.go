@@ -16,6 +16,10 @@ import (
 // ForgeTokens hydration run in-process without loopback HTTP hops.
 func buildEgressGate(cfg Config, tokenSvc *tokens.Service, log *slog.Logger) (*egress.Gate, error) {
 	egCfg := cfg.Egress
+	egCfg.MultiTenant = cfg.MultiTenant
+	if strings.TrimSpace(egCfg.DefaultTenantID) == "" {
+		egCfg.DefaultTenantID = cfg.DefaultTenantID
+	}
 	if tokenSvc != nil {
 		egCfg.IntrospectFunc = inProcessIntrospectFn(tokenSvc)
 		egCfg.ForgeTokenFunc = inProcessForgeTokenFn(tokenSvc)

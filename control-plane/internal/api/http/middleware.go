@@ -1,6 +1,9 @@
 package apihttp
 
 import (
+	"bufio"
+	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"time"
@@ -114,6 +117,20 @@ func (w *statusCaptureWriter) WriteHeader(code int) {
 
 func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijacking not supported by underlying response writer")
+	}
+	return hj.Hijack()
 }
 
 // WithObservabilityAudit records a correlated ports.AuditEvent and emits a

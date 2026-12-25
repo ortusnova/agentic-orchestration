@@ -58,11 +58,14 @@ func TestHTTPhatchetTaskDispatcherBackendRoutingAndV1RESTPaths(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := &httpHatchetTaskDispatcher{
-		baseURL: srv.URL,
-		tenant:  "tenant-1",
-		token:   "secret-tok",
-		client:  srv.Client(),
+	d, err := apihttp.NewHatchetTaskDispatcher(apihttp.HatchetClientConfig{
+		BaseURL:    srv.URL,
+		Tenant:     "tenant-1",
+		Token:      "secret-tok",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHatchetTaskDispatcher: %v", err)
 	}
 	ctx := context.Background()
 

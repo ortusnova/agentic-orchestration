@@ -536,6 +536,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 		"-operator-token=all-operator-token",
 		"-operator-token-roles=operator,planner,approver",
 		"-trust-proxy-headers",
+		"-trusted-proxy-cidrs=127.0.0.1/32",
 		"-proxy-auth-enable",
 		"-proxy-operator-groups=operators",
 		"-proxy-approver-groups=approvers",
@@ -620,6 +621,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	}
 	// Approver proxy user succeeds and records append-only approval_audit!
 	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/stories/story-e2e-1/approve", map[string]string{
+		"Origin":               ctrlBase,
 		"X-authentik-username": "bob",
 		"X-authentik-groups":   "operators|approvers",
 	}, map[string]any{"reason": "approved in e2e test"})
@@ -739,6 +741,7 @@ func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
 		"-sqlite-path=" + filepath.Join(dir, "rbac.db"),
 		"-operator-token=default-op-token",
 		"-trust-proxy-headers",
+		"-trusted-proxy-cidrs=127.0.0.1/32",
 		"-proxy-auth-enable",
 		"-proxy-planner-groups=planners",
 	})
@@ -747,6 +750,7 @@ func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
 
 	// Create a story as a planner so we can test approval denial against it.
 	status, raw := httpDoJSON(t, http.MethodPost, base+"/api/v1/stories", map[string]string{
+		"Origin":               base,
 		"X-authentik-username": "planner-user",
 		"X-authentik-groups":   "planners",
 	}, map[string]any{

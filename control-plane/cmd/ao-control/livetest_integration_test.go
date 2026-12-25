@@ -289,6 +289,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"-operator-token=" + operatorToken,
 		"-operator-token-roles=operator,planner",
 		"-trust-proxy-headers",
+		"-trusted-proxy-cidrs=127.0.0.1/32",
 		"-proxy-auth-enable",
 		"-proxy-operator-groups=operators",
 		"-proxy-planner-groups=planners",

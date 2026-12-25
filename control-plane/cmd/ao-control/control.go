@@ -21,6 +21,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/dispatcher"
@@ -131,11 +132,19 @@ func buildControlRuntime(
 	var interactiveOTLP apihttp.OTLPSpanExporter
 	if ep := strings.TrimSpace(cfg.OTLPEndpoint); ep != "" {
 		spanEmitter = apihttp.NewOTLPHTTPExporter(apihttp.OTLPHTTPExporterConfig{
-			Endpoint: ep,
-			Logger:   log,
+			Endpoint:  ep,
+			DeployEnv: cfg.DeployEnv,
+			Redactor:  redactor,
+			Logger:    log,
 		})
 		interactiveOTLP = apihttp.NewHTTPOTLPInteractiveExporter(ep, nil, nil, log)
 	}
+	obsMW, closeObs := apihttp.NewObservabilityMiddleware(cfg.OTLPEndpoint, nil, "ao-control", cfg.DeployEnv, log)
+	rt.closeFns = append(rt.closeFns, func() { _ = closeObs() })
+
+	// Tenant-aware DB WorkClass catalog resolver shared across dispatcher,
+	// remote tasks, and workstream spawner.
+	wcResolver := apihttp.NewTenantWorkClassResolver(st, catalog)
 
 	// 5. Files policy engine (optional files-policy.json + signing secret).
 	fpEngine, err := buildFilesPolicyEngine(cfg, catalog, resolvedControlToken)
@@ -174,6 +183,22 @@ func buildControlRuntime(
 			return nil, fmt.Errorf("tokens service: %w", err)
 		}
 		rt.tokenSvc = tokenSvc
+		rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
+			ticker := time.NewTicker(5 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-ticker.C:
+					if removed, serr := tokenSvc.SweepExpired(bgCtx); serr != nil && bgCtx.Err() == nil {
+						log.Warn("token sweep failed", slog.String("error", serr.Error()))
+					} else if removed > 0 {
+						log.Debug("swept expired attempt tokens", slog.Int("removed", removed))
+					}
+				}
+			}
+		})
 	}
 
 	// 7. Declarative ProjectRegistry + internal pkg/openspec PlanSyncer goroutine.
@@ -207,36 +232,103 @@ func buildControlRuntime(
 			cleanupOnErr()
 			return nil, fmt.Errorf("resolve spec-store forge token: %w", err)
 		}
-		planSyncTenant := defaultTenantID
-		if planSyncTenant.IsEmpty() {
-			planSyncTenant = domain.DefaultTenantID
-		}
-		syncer, sErr := store.NewPlanSyncer(st, store.PlanSyncConfig{
-			TenantID:     planSyncTenant,
-			Project:      projSlug,
-			StoreRoot:    cfg.SpecStorePath,
-			RepoURL:      specRepoURL,
-			RepoBranch:   specRepoBranch,
-			GitToken:     gitToken,
-			PollInterval: cfg.PlanSyncInterval,
-			OnSynced: func(summary store.PlanSyncSummary) {
-				rebuildTenant := summary.TenantID.Normalized()
-				if rebuildTenant.IsEmpty() {
-					rebuildTenant = planSyncTenant
-				}
-				_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(context.Background(), rebuildTenant), projSlug)
-			},
-			Logger: log,
-		})
-		if sErr != nil {
-			cleanupOnErr()
-			return nil, fmt.Errorf("plan syncer: %w", sErr)
-		}
-		rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
-			if runErr := syncer.RunLoop(bgCtx); runErr != nil && bgCtx.Err() == nil {
-				log.Warn("plan syncer stopped", slog.String("error", runErr.Error()))
+		if !cfg.MultiTenant {
+			planSyncTenant := defaultTenantID
+			if planSyncTenant.IsEmpty() {
+				planSyncTenant = domain.DefaultTenantID
 			}
-		})
+			syncer, sErr := store.NewPlanSyncer(st, store.PlanSyncConfig{
+				TenantID:     planSyncTenant,
+				Project:      projSlug,
+				StoreRoot:    cfg.SpecStorePath,
+				RepoURL:      specRepoURL,
+				RepoBranch:   specRepoBranch,
+				GitToken:     gitToken,
+				PollInterval: cfg.PlanSyncInterval,
+				OnSynced: func(summary store.PlanSyncSummary) {
+					rebuildTenant := summary.TenantID.Normalized()
+					if rebuildTenant.IsEmpty() {
+						rebuildTenant = planSyncTenant
+					}
+					_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(context.Background(), rebuildTenant), projSlug)
+				},
+				Logger: log,
+			})
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("plan syncer: %w", sErr)
+			}
+			rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
+				if runErr := syncer.RunLoop(bgCtx); runErr != nil && bgCtx.Err() == nil {
+					log.Warn("plan syncer stopped", slog.String("error", runErr.Error()))
+				}
+			})
+		} else {
+			interval := cfg.PlanSyncInterval
+			if interval <= 0 {
+				interval = 60 * time.Second
+			}
+			rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
+				syncAllTenants := func() {
+					var tenants []domain.Tenant
+					if err := st.System(bgCtx, func(sys system.Repos) error {
+						var lerr error
+						tenants, lerr = sys.Tenants.ListTenants(bgCtx)
+						return lerr
+					}); err != nil {
+						return
+					}
+					for _, t := range tenants {
+						if t.Status != domain.TenantStatusActive {
+							continue
+						}
+						var dbProjects []domain.ProjectRecord
+						_ = st.Read(bgCtx, t.ID, func(repos store.Repos) error {
+							var perr error
+							dbProjects, perr = repos.Catalog.ListProjects(bgCtx, store.ProjectFilter{})
+							return perr
+						})
+						slugs := make([]string, 0, max(1, len(dbProjects)))
+						for _, p := range dbProjects {
+							if strings.TrimSpace(p.Slug) != "" {
+								slugs = append(slugs, p.Slug)
+							}
+						}
+						if len(slugs) == 0 {
+							slugs = []string{projSlug}
+						}
+						for _, slug := range slugs {
+							syncer, serr := store.NewPlanSyncer(st, store.PlanSyncConfig{
+								TenantID:   t.ID,
+								Project:    slug,
+								StoreRoot:  cfg.SpecStorePath,
+								RepoURL:    specRepoURL,
+								RepoBranch: specRepoBranch,
+								GitToken:   gitToken,
+								Logger:     log,
+							})
+							if serr != nil {
+								continue
+							}
+							if _, serr := syncer.SyncOnce(bgCtx); serr == nil {
+								_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(bgCtx, t.ID), slug)
+							}
+						}
+					}
+				}
+				syncAllTenants()
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-bgCtx.Done():
+						return
+					case <-ticker.C:
+						syncAllTenants()
+					}
+				}
+			})
+		}
 	}
 
 	// 8. Optional EscalationEmitter.
@@ -252,7 +344,7 @@ func buildControlRuntime(
 		cleanupOnErr()
 		return nil, fmt.Errorf("forge sync: %w", err)
 	}
-	if forgeSyncSvc != nil && len(forgeSyncSvc.ConfiguredRepositories()) > 0 {
+	if forgeSyncSvc != nil && forgeSyncSvc.HasDynamicTargets() {
 		interval := cfg.ForgeSyncInterval
 		if interval <= 0 {
 			interval = 60 * time.Second
@@ -295,21 +387,22 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("remote task dispatcher: %w", err)
 	}
 	remoteTasks := apihttp.NewRemoteTaskService(apihttp.RemoteTaskConfig{
-		Store:           st,
-		Evaluator:       policyEval,
-		Catalog:         catalog,
-		Dispatcher:      remoteTaskDisp,
-		SpanEmitter:     spanEmitter,
-		Redactor:        redactor,
-		DeployEnv:       cfg.DeployEnv,
-		MultiTenant:     cfg.MultiTenant,
-		DefaultTenantID: defaultTenantID,
-		Logger:          log,
+		Store:             st,
+		Evaluator:         policyEval,
+		Catalog:           catalog,
+		WorkClassResolver: wcResolver.ResolveCatalog,
+		Dispatcher:        remoteTaskDisp,
+		SpanEmitter:       spanEmitter,
+		Redactor:          redactor,
+		DeployEnv:         cfg.DeployEnv,
+		MultiTenant:       cfg.MultiTenant,
+		DefaultTenantID:   defaultTenantID,
+		Logger:            log,
 	})
 
 	// 12. Egress + ACP clients (in-process in --role=all; HTTP adapters in --role=control).
-	egressClient, acpStatusClient, acpGatewayClient, budgetProvider, egressUsageProvider, err := buildCrossRoleClients(
-		cfg, resolvedControlToken, egressGate, acpGW,
+	egressClient, acpStatusClient, acpGatewayClient, budgetProvider, egressUsageProvider, tenantEgressUsageProvider, err := buildCrossRoleClients(
+		cfg, st, defaultTenantID, resolvedControlToken, egressGate, acpGW,
 	)
 	if err != nil {
 		cleanupOnErr()
@@ -345,7 +438,7 @@ func buildControlRuntime(
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive session manager: %w", err)
 	}
-	if promptRunner, prErr := buildInteractivePromptRunner(cfg, resolvedControlToken, egressGate, sessMgr); prErr != nil {
+	if promptRunner, prErr := buildInteractivePromptRunner(cfg, st, defaultTenantID, resolvedControlToken, egressGate, sessMgr); prErr != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive prompt runner: %w", prErr)
 	} else if promptRunner != nil {
@@ -364,8 +457,8 @@ func buildControlRuntime(
 		_ = reaper.Run(bgCtx)
 	})
 
-	// 14. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*).
-	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
+	// 14. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*, /v1/workstreams/*/sessions*, /v1/snapshots*).
+	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, defaultTenantID, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("bundles handler: %w", err)
@@ -386,7 +479,7 @@ func buildControlRuntime(
 	}
 
 	// 16. Optional Story Dispatcher (/api/v1/dispatcher/*).
-	disp, dispHandler, err := buildStoryDispatcher(cfg, catalog, st, tokenSvc, defaultTenantID, resolvedControlToken, log)
+	disp, dispHandler, err := buildStoryDispatcher(cfg, catalog, wcResolver, st, tokenSvc, defaultTenantID, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("story dispatcher: %w", err)
@@ -406,7 +499,7 @@ func buildControlRuntime(
 		defaultTenantID: defaultTenantID,
 	}
 	intakeHandler, wsSpawnMCP, err := buildWorkstreamHandlers(
-		cfg, policyEval, budgetProvider, approvalStore, tokenSvc, defaultTenantID, resolvedControlToken, log,
+		cfg, st, policyEval, wcResolver, budgetProvider, approvalStore, tokenSvc, defaultTenantID, resolvedControlToken, log,
 	)
 	if err != nil {
 		cleanupOnErr()
@@ -419,7 +512,7 @@ func buildControlRuntime(
 		multiTenant:     cfg.MultiTenant,
 		defaultTenantID: defaultTenantID,
 	}
-	roRouter, err := buildROMCPRouter(cfg, planningAdapter, egressUsageProvider, tokenSvc, defaultTenantID, resolvedControlToken, log)
+	roRouter, err := buildROMCPRouter(cfg, st, planningAdapter, egressUsageProvider, tenantEgressUsageProvider, tokenSvc, defaultTenantID, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("readonly mcp: %w", err)
@@ -458,6 +551,11 @@ func buildControlRuntime(
 	})
 
 	auth.RegisterAuthRoutes(mux)
+	apihttp.RegisterTenantRoutes(mux, auth, apihttp.TenantRouteDeps{
+		SystemStore: st,
+		RequireMFA:  cfg.RequireMFA,
+		Logger:      log,
+	})
 	workLedger.RegisterRoutes(mux)
 	apihttp.RegisterCatalogRoutes(mux, auth, apihttp.CatalogRouteDeps{
 		Store:      st,
@@ -470,24 +568,68 @@ func buildControlRuntime(
 		Relay:                  newHTTPWorkstreamRelay(st, cfg.MultiTenant, defaultTenantID),
 		RemoteTasks:            remoteTasks,
 		RequireMFAForApprovals: cfg.RequireMFA,
+		RequireReasonOnReject:  cfg.RequireReasonOnReject,
+		OnGateResolved:         newOnGateResolvedHandler(st, cfg.MultiTenant, defaultTenantID, log),
 		Redactor:               redactor,
 		Logger:                 log,
 	})
 	apihttp.RegisterEgressRoutes(mux, auth, apihttp.EgressRouteDeps{
 		Egress: egressClient,
 		ACP:    acpStatusClient,
-		CheckProject: func(_ context.Context, slug string) (bool, bool, error) {
+		CheckProject: func(pCtx context.Context, slug string) (bool, bool, error) {
+			if p, ok := apihttp.PrincipalFromContext(pCtx); ok && !p.TenantID.IsEmpty() {
+				_, found := projReg.ResolveForTenant(pCtx, p.TenantID, slug)
+				return found, false, nil
+			}
 			_, ok := projReg.GetConfig(slug)
 			return ok, false, nil
 		},
-		Redactor: redactor,
-		Logger:   log,
+		RequireApproverForOverrides: true,
+		RequireMFA:                  cfg.RequireMFA,
+		Redactor:                    redactor,
+		Logger:                      log,
 	})
+	var wsWorkerHandler http.Handler
+	if wsSpawnMCP != nil && wsSpawnMCP.RoutePath() == "/mcp/workstream" {
+		wsWorkerHandler = wsSpawnMCP
+	}
 	apihttp.RegisterMCPRoutes(mux, auth, apihttp.MCPRouteDeps{
-		RemoteTasks: remoteTasks,
-		SpanEmitter: spanEmitter,
-		Redactor:    redactor,
-		Logger:      log,
+		RemoteTasks:             remoteTasks,
+		WorkstreamWorkerHandler: wsWorkerHandler,
+		WorkerIdentityHeader:    cfg.Egress.IdentityHeader,
+		SpanEmitter:             spanEmitter,
+		Redactor:                redactor,
+		Logger:                  log,
+	})
+	var otlpControlTokens []string
+	if resolvedControlToken != "" {
+		otlpControlTokens = []string{resolvedControlToken}
+	}
+	var otlpIntrospect func(ctx context.Context, tok string) (*apihttp.OTLPRelayGrant, error)
+	if tokenSvc != nil {
+		otlpIntrospect = func(iCtx context.Context, tok string) (*apihttp.OTLPRelayGrant, error) {
+			g, iErr := tokenSvc.Introspect(iCtx, tok)
+			if iErr != nil || g == nil {
+				return nil, iErr
+			}
+			return &apihttp.OTLPRelayGrant{
+				TenantID:     g.TenantID,
+				WorkstreamID: g.WorkstreamID,
+				Job:          g.Job,
+				Attempt:      g.Attempt,
+				Flow:         g.Flow,
+			}, nil
+		}
+	}
+	apihttp.RegisterOTLPRelayRoutes(mux, apihttp.OTLPRelayConfig{
+		UpstreamEndpoint: cfg.OTLPEndpoint,
+		DeployEnv:        cfg.DeployEnv,
+		ControlTokens:    otlpControlTokens,
+		IntrospectGrant:  otlpIntrospect,
+		MultiTenant:      cfg.MultiTenant,
+		DefaultTenantID:  defaultTenantID,
+		Redactor:         redactor,
+		Logger:           log,
 	})
 	apihttp.RegisterInteractiveSessionRoutes(mux, auth, apihttp.InteractiveSessionRouteDeps{
 		Manager:     sessMgr,
@@ -529,7 +671,7 @@ func buildControlRuntime(
 	if intakeHandler != nil {
 		mux.Handle(workstream.EventIntakePath, intakeHandler)
 	}
-	if wsSpawnMCP != nil {
+	if wsSpawnMCP != nil && wsSpawnMCP.RoutePath() != "/mcp/workstream" {
 		mux.Handle(wsSpawnMCP.RoutePath(), wsSpawnMCP)
 	}
 	if roRouter != nil {
@@ -558,7 +700,7 @@ func buildControlRuntime(
 	// SPA fallback at /
 	mux.Handle("/", webUIHandler)
 
-	rt.handler = mux
+	rt.handler = obsMW(mux)
 	return rt, nil
 }
 
@@ -641,13 +783,14 @@ func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectReg
 		forgeTenantID = defaultTenantID
 	}
 	svc, err := apihttp.NewForgeSyncService(apihttp.ForgeSyncConfig{
-		Store:         st,
-		Client:        forgeClient,
-		ForgeKind:     fk,
-		WebhookSecret: cfg.ForgeWebhookSecret,
-		Repositories:  cfg.ForgeRepos,
-		TenantID:      forgeTenantID,
-		MultiTenant:   cfg.MultiTenant,
+		Store:            st,
+		Client:           forgeClient,
+		ForgeKind:        fk,
+		WebhookSecret:    cfg.ForgeWebhookSecret,
+		Repositories:     cfg.ForgeRepos,
+		TenantID:         forgeTenantID,
+		MultiTenant:      cfg.MultiTenant,
+		UseTenantCatalog: cfg.MultiTenant,
 		OnDeliveriesChanged: func(_ []string) {
 			if cfg.MultiTenant {
 				return
@@ -667,6 +810,8 @@ func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectReg
 
 func buildCrossRoleClients(
 	cfg Config,
+	st *store.Store,
+	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	egressGate *egress.Gate,
 	acpGW *acpgateway.Gateway,
@@ -676,39 +821,76 @@ func buildCrossRoleClients(
 	apihttp.ACPGatewayClient,
 	workstream.BudgetProvider,
 	romcp.EgressUsageProvider,
+	romcp.TenantEgressUsageProvider,
 	error,
 ) {
 	var (
-		egClient     apihttp.EgressUsageClient
-		acpStatus    apihttp.ACPStatusClient
-		acpGWClient  apihttp.ACPGatewayClient
-		budgetProv   workstream.BudgetProvider
-		roEgressProv romcp.EgressUsageProvider
+		egClient           apihttp.EgressUsageClient
+		acpStatus          apihttp.ACPStatusClient
+		acpGWClient        apihttp.ACPGatewayClient
+		budgetProv         workstream.BudgetProvider
+		roEgressProv       romcp.EgressUsageProvider
+		roTenantEgressProv romcp.TenantEgressUsageProvider
 	)
 
 	if egressGate != nil {
-		egClient = &inProcessEgressClient{gate: egressGate}
-		budgetProv = &inProcessBudgetProvider{gate: egressGate}
-		roEgressProv = func(_ context.Context, job, workstreamID string) (any, error) {
-			return egressGate.UsageSnapshot(job, workstreamID), nil
+		egClient = &inProcessEgressClient{
+			gate:            egressGate,
+			multiTenant:     cfg.MultiTenant,
+			defaultTenantID: defaultTenantID,
+		}
+		budgetProv = &inProcessBudgetProvider{
+			gate:            egressGate,
+			store:           st,
+			multiTenant:     cfg.MultiTenant,
+			defaultTenantID: defaultTenantID,
+		}
+		roTenantEgressProv = func(_ context.Context, tenantID, job, workstreamID string) (any, error) {
+			return egressGate.UsageSnapshotForTenant(tenantID, job, workstreamID), nil
+		}
+		roEgressProv = func(ctx context.Context, job, workstreamID string) (any, error) {
+			tid := strings.TrimSpace(romcp.TenantIDFromContext(ctx))
+			if tid == "" && !cfg.MultiTenant {
+				tid = string(defaultTenantID)
+			}
+			return egressGate.UsageSnapshotForTenant(tid, job, workstreamID), nil
 		}
 	} else if strings.TrimSpace(cfg.SplitEgressURL) != "" {
 		tok := resolvedControlToken
 		if strings.TrimSpace(cfg.SplitEgressTokenFile) != "" {
 			s, err := readTrimmedSecret(cfg.SplitEgressTokenFile)
 			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("read egress token file: %w", err)
+				return nil, nil, nil, nil, nil, nil, fmt.Errorf("read egress token file: %w", err)
 			}
 			tok = s
 		}
 		hc, err := apihttp.NewHTTPEgressUsageClient(cfg.SplitEgressURL, tok, nil)
 		if err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("split egress client: %w", err)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("split egress client: %w", err)
 		}
 		egClient = hc
-		budgetProv = &httpBudgetProvider{baseURL: cfg.SplitEgressURL, token: tok}
+		budgetProv = &httpBudgetProvider{
+			baseURL:         cfg.SplitEgressURL,
+			token:           tok,
+			store:           st,
+			multiTenant:     cfg.MultiTenant,
+			defaultTenantID: defaultTenantID,
+		}
+		roTenantEgressProv = func(ctx context.Context, tenantID, job, workstreamID string) (any, error) {
+			return hc.Usage(apihttp.ContextWithTenantID(ctx, domain.TenantID(tenantID)), job, workstreamID)
+		}
 		roEgressProv = func(ctx context.Context, job, workstreamID string) (any, error) {
+			tid := strings.TrimSpace(romcp.TenantIDFromContext(ctx))
+			if tid != "" {
+				ctx = apihttp.ContextWithTenantID(ctx, domain.TenantID(tid))
+			}
 			return hc.Usage(ctx, job, workstreamID)
+		}
+	} else if st != nil {
+		budgetProv = &inProcessBudgetProvider{
+			store:           st,
+			multiTenant:     cfg.MultiTenant,
+			defaultTenantID: defaultTenantID,
 		}
 	}
 
@@ -721,34 +903,37 @@ func buildCrossRoleClients(
 		if strings.TrimSpace(cfg.SplitACPTokenFile) != "" {
 			s, err := readTrimmedSecret(cfg.SplitACPTokenFile)
 			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("read acp token file: %w", err)
+				return nil, nil, nil, nil, nil, nil, fmt.Errorf("read acp token file: %w", err)
 			}
 			tok = s
 		}
 		stClient, err := apihttp.NewHTTPACPStatusClient(cfg.SplitACPURL, tok, nil)
 		if err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("split acp status client: %w", err)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("split acp status client: %w", err)
 		}
 		gwClient, err := apihttp.NewHTTPACPGatewayClient(apihttp.HTTPACPGatewayConfig{
 			BaseURL:      cfg.SplitACPURL,
 			ControlToken: tok,
 		})
 		if err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("split acp gateway client: %w", err)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("split acp gateway client: %w", err)
 		}
 		acpStatus = stClient
 		acpGWClient = gwClient
 	}
 
-	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, nil
+	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, roTenantEgressProv, nil
 }
 
 // buildInteractivePromptRunner wires live interactive prompt execution so
 // ExecutePrompt forwards to the session's registered acp-broker when available
 // and executes real LLM inference through ao-egress (/v1/llm/chat/completions)
-// without ever silently falling back to a synthetic echo stub.
+// with verified tenant/session/principal/traceparent headers, QuotaWindow
+// enforcement, and durable UsageRecord metering.
 func buildInteractivePromptRunner(
 	cfg Config,
+	st *store.Store,
+	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	egressGate *egress.Gate,
 	sessMgr *apihttp.InteractiveSessionManager,
@@ -768,6 +953,23 @@ func buildInteractivePromptRunner(
 	httpClient := &http.Client{Timeout: 2 * time.Minute}
 
 	return func(ctx context.Context, sess domain.Session, promptText string, onUpdate func(map[string]any)) (map[string]any, error) {
+		tenantIDStr, terr := resolveEgressTenant(ctx, "", cfg.MultiTenant, defaultTenantID)
+		if terr != nil {
+			return nil, terr
+		}
+		tenantID := domain.TenantID(tenantIDStr)
+
+		// Enforce DB QuotaWindow caps fail-closed before issuing LLM inference.
+		if st != nil {
+			var snap workstream.BudgetSnapshot
+			if qErr := applyQuotaWindowsToBudget(ctx, st, tenantID, firstNonEmpty(sess.WorkstreamID, sess.ID), sess.ID, &snap); qErr != nil {
+				return nil, fmt.Errorf("interactive prompt quota check failed: %w", qErr)
+			}
+			if snap.Blocked {
+				return nil, fmt.Errorf("quota_exceeded: active quota window exceeded (%s)", snap.StopReason)
+			}
+		}
+
 		if strings.TrimSpace(sess.BrokerURL) != "" && sessMgr != nil {
 			brokerRes, brokerErr := sessMgr.ForwardPromptToBroker(ctx, sess, promptText, onUpdate)
 			if brokerErr == nil && hasPositiveUsage(brokerRes["usage"]) {
@@ -798,6 +1000,42 @@ func buildInteractivePromptRunner(
 			return nil, err
 		}
 
+		traceparent := ""
+		if sess.Metadata != nil {
+			if tp, ok := sess.Metadata["traceparent"].(string); ok {
+				traceparent = strings.TrimSpace(tp)
+			}
+		}
+		if traceparent == "" {
+			traceparent = apihttp.ResolveTraceContext("", sess.ID, sess.ID).Traceparent()
+		}
+
+		applyHeaders := func(req *http.Request) {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			modeStr := string(sess.Mode)
+			if modeStr == "" {
+				modeStr = apihttp.SessionModeInteractive
+			}
+			req.Header.Set("X-Ortus-Session-Mode", modeStr)
+			if tenantIDStr != "" {
+				req.Header.Set("X-Tenant-ID", tenantIDStr)
+				req.Header.Set("X-Ortus-Tenant-ID", tenantIDStr)
+			}
+			if strings.TrimSpace(sess.ID) != "" {
+				req.Header.Set("X-Ortus-Session-ID", strings.TrimSpace(sess.ID))
+			}
+			if strings.TrimSpace(sess.OwnerPrincipal) != "" {
+				req.Header.Set("X-Ortus-Principal", strings.TrimSpace(sess.OwnerPrincipal))
+			}
+			if traceparent != "" {
+				req.Header.Set("traceparent", traceparent)
+			}
+			if egressTok != "" {
+				req.Header.Set("Authorization", "Bearer "+egressTok)
+			}
+		}
+
 		var statusCode int
 		var rawResp []byte
 		if egressGate != nil {
@@ -805,12 +1043,7 @@ func buildInteractivePromptRunner(
 			if err != nil {
 				return nil, err
 			}
-			httpReq.Header.Set("Content-Type", "application/json")
-			httpReq.Header.Set("Accept", "application/json")
-			httpReq.Header.Set("X-Ortus-Session-Mode", apihttp.SessionModeInteractive)
-			if egressTok != "" {
-				httpReq.Header.Set("Authorization", "Bearer "+egressTok)
-			}
+			applyHeaders(httpReq)
 			rec := newInProcessResponseRecorder()
 			egressGate.ServeHTTP(rec, httpReq)
 			statusCode = rec.status
@@ -824,12 +1057,7 @@ func buildInteractivePromptRunner(
 			if err != nil {
 				return nil, err
 			}
-			httpReq.Header.Set("Content-Type", "application/json")
-			httpReq.Header.Set("Accept", "application/json")
-			httpReq.Header.Set("X-Ortus-Session-Mode", apihttp.SessionModeInteractive)
-			if egressTok != "" {
-				httpReq.Header.Set("Authorization", "Bearer "+egressTok)
-			}
+			applyHeaders(httpReq)
 			resp, err := httpClient.Do(httpReq) // #nosec G704 -- operator-configured split egress URL
 			if err != nil {
 				return nil, fmt.Errorf("interactive prompt egress request failed: %w", err)
@@ -864,10 +1092,49 @@ func buildInteractivePromptRunner(
 		if len(parsed.Choices) > 0 {
 			reply = parsed.Choices[0].Message.Content
 		}
+		totalTok := parsed.Usage.PromptTokens + parsed.Usage.CompletionTokens
+		if st != nil && totalTok > 0 {
+			prov := firstNonEmpty(strings.TrimSpace(sess.Provider), "egress")
+			if p, _, ok := strings.Cut(model, "/"); ok && p != "" {
+				prov = p
+			}
+			_ = st.WithTx(ctx, tenantID, func(repos store.Repos) error {
+				_, recErr := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
+					WorkstreamID: sess.WorkstreamID,
+					SessionID:    sess.ID,
+					Provider:     prov,
+					Model:        model,
+					BillingMode:  "api",
+					InputTokens:  parsed.Usage.PromptTokens,
+					OutputTokens: parsed.Usage.CompletionTokens,
+					RecordedAt:   time.Now().UTC(),
+				})
+				if recErr != nil {
+					return recErr
+				}
+				now := time.Now().UTC()
+				windows, wErr := repos.Metering.ListQuotaWindows(ctx, store.QuotaWindowFilter{})
+				if wErr != nil {
+					return nil
+				}
+				for _, qw := range windows {
+					if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
+						continue
+					}
+					if (qw.Scope == "tenant" && (qw.ScopeID == "" || qw.ScopeID == tenantIDStr)) ||
+						(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID) ||
+						(qw.Scope == "session" && qw.ScopeID == sess.ID) {
+						qw.SpentTokens += totalTok
+						_, _ = repos.Metering.UpsertQuotaWindow(ctx, qw)
+					}
+				}
+				return nil
+			})
+		}
 		usageMap := map[string]any{
 			"inputTokens":  parsed.Usage.PromptTokens,
 			"outputTokens": parsed.Usage.CompletionTokens,
-			"totalTokens":  parsed.Usage.PromptTokens + parsed.Usage.CompletionTokens,
+			"totalTokens":  totalTok,
 		}
 		if onUpdate != nil {
 			onUpdate(map[string]any{
@@ -1051,7 +1318,7 @@ func buildHatchetLeaseClient(cfg Config) (apihttp.HatchetLeaseClient, error) {
 	})
 }
 
-func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
+func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, defaultTenantID domain.TenantID, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
 	var bStore bundles.Store
 	var err error
 	switch {
@@ -1062,35 +1329,57 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 			Region:          cfg.BundlesS3Region,
 			AccessKeyID:     cfg.BundlesS3Access,
 			SecretAccessKey: cfg.BundlesS3Secret,
+			RequireTenant:   cfg.MultiTenant,
 		})
 	case strings.TrimSpace(cfg.BundlesDir) != "":
-		bStore, err = bundles.NewLocalStore(bundles.LocalStoreConfig{RootDir: cfg.BundlesDir})
+		bStore, err = bundles.NewLocalStore(bundles.LocalStoreConfig{
+			RootDir:       cfg.BundlesDir,
+			RequireTenant: cfg.MultiTenant,
+		})
 	default:
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var introspect func(ctx context.Context, tok string) (bool, error)
+	var introspectGrant func(ctx context.Context, tok string) (bundles.GrantInfo, error)
 	if tokenSvc != nil {
-		introspect = func(ctx context.Context, tok string) (bool, error) {
+		introspectGrant = func(ctx context.Context, tok string) (bundles.GrantInfo, error) {
 			g, iErr := tokenSvc.Introspect(ctx, tok)
-			return g != nil, iErr
+			if iErr != nil || g == nil {
+				return bundles.GrantInfo{}, iErr
+			}
+			return bundles.GrantInfo{
+				Active:    true,
+				TenantID:  g.TenantID,
+				Job:       g.Job,
+				SessionID: g.SessionID,
+			}, nil
 		}
 	}
 	var authTokens []string
 	if resolvedControlToken != "" {
 		authTokens = []string{resolvedControlToken}
 	}
-	if len(authTokens) == 0 && introspect == nil {
+	if len(authTokens) == 0 && introspectGrant == nil {
 		return nil, nil
 	}
+	staticTenant := ""
+	if !cfg.MultiTenant {
+		staticTenant = string(defaultTenantID)
+		if staticTenant == "" {
+			staticTenant = string(domain.DefaultTenantID)
+		}
+	}
 	return bundles.NewHandler(bundles.HandlerConfig{
-		Store:        bStore,
-		AuthTokens:   authTokens,
-		Introspect:   introspect,
-		SeedOnDemand: newOnDemandBundleSeeder(cfg, st, bStore, log),
-		Logger:       log,
+		Store:               bStore,
+		AuthTokens:          authTokens,
+		IntrospectGrant:     introspectGrant,
+		MultiTenant:         cfg.MultiTenant,
+		DefaultTenantID:     string(defaultTenantID),
+		StaticTokenTenantID: staticTenant,
+		SeedOnDemand:        newOnDemandBundleSeeder(cfg, st, bStore, log),
+		Logger:              log,
 	})
 }
 
@@ -1110,13 +1399,7 @@ func buildCIRehearsalPoller(cfg Config, st *store.Store, resolvedControlToken st
 	if err != nil {
 		return nil, err
 	}
-	hatchetDisp, err := cirehearsal.NewHTTPHatchetDispatcher(cirehearsal.HatchetDispatcherConfig{
-		BaseURL:    cfg.HatchetURL,
-		Tenant:     cfg.HatchetTenant,
-		Token:      cfg.HatchetToken,
-		TokenFile:  cfg.HatchetTokenFile,
-		RunURLBase: cfg.CIRehearsalRunURLBase,
-	})
+	hatchetDisp, err := newCanonicalCIRehearsalHatchetAdapter(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -1193,6 +1476,7 @@ func (l *storePollLocker) TryLock(ctx context.Context) (func(), bool, error) {
 func buildStoryDispatcher(
 	cfg Config,
 	catalog *workclass.Catalog,
+	wcResolver *apihttp.TenantWorkClassResolver,
 	st *store.Store,
 	tokenSvc *tokens.Service,
 	defaultTenantID domain.TenantID,
@@ -1215,14 +1499,56 @@ func buildStoryDispatcher(
 		return nil, nil, err
 	}
 	ledger := newStoreStoryLedgerAdapter(st, cfg.MultiTenant, defaultTenantID)
+	var wcResolveFn func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
+	if wcResolver != nil {
+		wcResolveFn = func(ctx context.Context, tenantID string) (*workclass.Catalog, error) {
+			return wcResolver.ResolveCatalog(ctx, domain.TenantID(tenantID))
+		}
+	}
 	disp, err := dispatcher.New(dispatcher.Config{
-		DeployEnv:    cfg.DeployEnv,
-		Catalog:      catalog,
-		Ledger:       ledger,
-		Tokens:       &tenantAwareTokenMinter{tokens: tokenSvc, ledger: ledger, multiTenant: cfg.MultiTenant, defaultTenantID: defaultTenantID},
-		Hatchet:      hatchetTrig,
-		PollInterval: cfg.DispatcherInterval,
-		Logger:       log,
+		DeployEnv:         cfg.DeployEnv,
+		Catalog:           catalog,
+		WorkClassResolver: wcResolveFn,
+		Ledger:            ledger,
+		Tokens:            &tenantAwareTokenMinter{tokens: tokenSvc, ledger: ledger, multiTenant: cfg.MultiTenant, defaultTenantID: defaultTenantID},
+		Hatchet:           hatchetTrig,
+		Locker:            st,
+		MultiTenant:       cfg.MultiTenant,
+		DefaultTenantID:   string(defaultTenantID),
+		PollInterval:      cfg.DispatcherInterval,
+		OnAttemptDispatched: func(ctx context.Context, tenantID string, story dispatcher.StoryRecord, outcome dispatcher.DispatchOutcome) {
+			if st == nil || strings.TrimSpace(tenantID) == "" {
+				return
+			}
+			now := time.Now().UTC()
+			_ = st.WithTx(ctx, domain.TenantID(tenantID), func(repos store.Repos) error {
+				_, _ = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+					ID:         outcome.WorkstreamID,
+					Kind:       "engineering",
+					Status:     domain.WorkstreamStatusRunning,
+					Repository: story.Repository,
+					Branch:     story.Branch,
+					GoalID:     story.GoalID,
+					StoryID:    story.StoryID,
+					Metadata: map[string]any{
+						"workclass_id":    outcome.WorkClassID,
+						"workflow_run_id": outcome.WorkflowRunID,
+						"attempt":         outcome.Attempt,
+					},
+				})
+				_, err := repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+					WorkstreamID:  outcome.WorkstreamID,
+					StoryID:       story.StoryID,
+					AttemptNumber: max(1, outcome.Attempt),
+					WorkflowRunID: outcome.WorkflowRunID,
+					WorkClass:     outcome.WorkClassID,
+					Status:        domain.ExecutionAttemptRunning,
+					StartedAt:     now,
+				})
+				return err
+			})
+		},
+		Logger: log,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1240,7 +1566,9 @@ func buildStoryDispatcher(
 
 func buildWorkstreamHandlers(
 	cfg Config,
+	st *store.Store,
 	policyEval *workclass.PolicyEvaluator,
+	wcResolver *apihttp.TenantWorkClassResolver,
 	budgetProv workstream.BudgetProvider,
 	approvalStore workstream.PendingApprovalStore,
 	tokenSvc *tokens.Service,
@@ -1284,16 +1612,60 @@ func buildWorkstreamHandlers(
 		}
 	}
 
+	var wsWCResolveFn func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
+	if wcResolver != nil {
+		wsWCResolveFn = func(ctx context.Context, tenantID string) (*workclass.Catalog, error) {
+			return wcResolver.ResolveCatalog(ctx, domain.TenantID(tenantID))
+		}
+	}
+
 	var wsSpawnMCP *workstream.MCPServer
 	if path := strings.TrimSpace(cfg.WorkstreamSpawnMCPPath); path != "" && tokenSvc != nil {
 		spawnerCfg := workstream.SpawnerConfig{
-			Policy:          policyEval,
-			Budget:          budgetProv,
-			Approvals:       approvalStore,
-			MultiTenant:     cfg.MultiTenant,
-			DefaultTenantID: string(defaultTenantID),
-			DeployEnv:       cfg.DeployEnv,
-			Logger:          log,
+			Policy:            policyEval,
+			WorkClassResolver: wsWCResolveFn,
+			Budget:            budgetProv,
+			Approvals:         approvalStore,
+			MultiTenant:       cfg.MultiTenant,
+			DefaultTenantID:   string(defaultTenantID),
+			DeployEnv:         cfg.DeployEnv,
+			OnWorkstreamSpawned: func(ctx context.Context, resp workstream.SpawnWorkstreamResponse, req workstream.SpawnWorkstreamRequest) {
+				if st == nil || strings.TrimSpace(resp.TenantID) == "" {
+					return
+				}
+				now := time.Now().UTC()
+				_ = st.WithTx(ctx, domain.TenantID(resp.TenantID), func(repos store.Repos) error {
+					_, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+						ID:                 resp.WorkstreamID,
+						Kind:               firstNonEmpty(resp.DeliverableAdapter, resp.WorkClassID),
+						Status:             domain.WorkstreamStatusQueued,
+						Repository:         req.Repo,
+						ParentWorkstreamID: resp.ParentWorkstreamID,
+						GoalID:             req.GoalID,
+						Metadata: map[string]any{
+							"workclass_id":    resp.WorkClassID,
+							"workflow_name":   resp.WorkflowName,
+							"workflow_run_id": resp.WorkflowRunID,
+							"spawn_depth":     resp.SpawnDepth,
+							"title":           req.Title,
+							"change_id":       req.ChangeID,
+						},
+					})
+					if err != nil {
+						return err
+					}
+					_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+						WorkstreamID:  resp.WorkstreamID,
+						AttemptNumber: 1,
+						WorkflowRunID: resp.WorkflowRunID,
+						WorkClass:     resp.WorkClassID,
+						Status:        domain.ExecutionAttemptQueued,
+						StartedAt:     now,
+					})
+					return err
+				})
+			},
+			Logger: log,
 		}
 		if hatchetClient != nil {
 			spawnerCfg.Submitter = hatchetClient
@@ -1341,7 +1713,13 @@ func buildWorkstreamHandlers(
 			intakeCfg.Emitter = hatchetClient
 		}
 		if wsSpawnMCP != nil {
-			if rec, ok := wsSpawnMCP.Spawner().RuntimeState().(workstream.SpawnRecorder); ok {
+			if trec, ok := wsSpawnMCP.Spawner().RuntimeState().(workstream.TenantSpawnRecorder); ok {
+				intakeCfg.OnEvent = func(_ context.Context, ev workstream.NormalizedEvent) {
+					if (ev.EventType == workstream.EventWorkstreamCompleted || ev.EventType == workstream.EventWorkstreamFailed) && ev.WorkstreamID != "" {
+						trec.RecordCompleteForTenant(ev.TenantID, ev.WorkstreamID)
+					}
+				}
+			} else if rec, ok := wsSpawnMCP.Spawner().RuntimeState().(workstream.SpawnRecorder); ok {
 				intakeCfg.OnEvent = func(_ context.Context, ev workstream.NormalizedEvent) {
 					if (ev.EventType == workstream.EventWorkstreamCompleted || ev.EventType == workstream.EventWorkstreamFailed) && ev.WorkstreamID != "" {
 						rec.RecordComplete(ev.WorkstreamID)
@@ -1361,8 +1739,10 @@ func buildWorkstreamHandlers(
 
 func buildROMCPRouter(
 	cfg Config,
+	st *store.Store,
 	planningProvider romcp.PlanningStateProvider,
 	egressUsageProvider romcp.EgressUsageProvider,
+	tenantEgressUsageProvider romcp.TenantEgressUsageProvider,
 	tokenSvc *tokens.Service,
 	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
@@ -1378,17 +1758,61 @@ func buildROMCPRouter(
 	roCfg.MultiTenant = cfg.MultiTenant
 	roCfg.DefaultTenantID = string(defaultTenantID)
 	roCfg.FactoryState.PlanningProvider = planningProvider
+	if roCfg.FactoryState.TenantEgressUsageProvider == nil && tenantEgressUsageProvider != nil {
+		roCfg.FactoryState.TenantEgressUsageProvider = tenantEgressUsageProvider
+	}
 	if roCfg.FactoryState.EgressUsageProvider == nil && egressUsageProvider != nil {
 		roCfg.FactoryState.EgressUsageProvider = egressUsageProvider
 	} else if roCfg.FactoryState.EgressUsageURL == "" && strings.TrimSpace(cfg.SplitEgressURL) != "" {
 		roCfg.FactoryState.EgressUsageURL = strings.TrimRight(cfg.SplitEgressURL, "/") + egress.UsagePath
 		roCfg.FactoryState.EgressUsageToken = resolvedControlToken
 	}
+	if roCfg.FactoryState.TenantRepoAllowFn == nil && st != nil {
+		roCfg.FactoryState.TenantRepoAllowFn = func(ctx context.Context, tenantID, repo string) (bool, error) {
+			tid := domain.TenantID(tenantID).Normalized()
+			if err := tid.Validate(); err != nil {
+				return false, nil
+			}
+			var repos []domain.RepositoryRecord
+			if err := st.Read(ctx, tid, func(r store.Repos) error {
+				var lerr error
+				repos, lerr = r.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
+				return lerr
+			}); err != nil {
+				return false, err
+			}
+			want := strings.ToLower(strings.TrimSpace(repo))
+			for _, rec := range repos {
+				if strings.ToLower(strings.TrimSpace(rec.Slug)) == want {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+	}
 	if roCfg.FactoryState.HatchetURL == "" && strings.TrimSpace(cfg.HatchetURL) != "" {
 		roCfg.FactoryState.HatchetURL = cfg.HatchetURL
 		roCfg.FactoryState.HatchetTenant = cfg.HatchetTenant
 		roCfg.FactoryState.HatchetToken = cfg.HatchetToken
 		roCfg.FactoryState.HatchetTokenFile = cfg.HatchetTokenFile
+	}
+	if roCfg.FactoryState.ListHatchetRunsFn == nil && strings.TrimSpace(roCfg.FactoryState.HatchetURL) != "" &&
+		(strings.TrimSpace(roCfg.FactoryState.HatchetToken) != "" || strings.TrimSpace(roCfg.FactoryState.HatchetTokenFile) != "") {
+		if lister, lerr := apihttp.NewHatchetRunsLister(apihttp.HatchetClientConfig{
+			BaseURL:   roCfg.FactoryState.HatchetURL,
+			Tenant:    roCfg.FactoryState.HatchetTenant,
+			Token:     roCfg.FactoryState.HatchetToken,
+			TokenFile: roCfg.FactoryState.HatchetTokenFile,
+		}); lerr == nil {
+			roCfg.FactoryState.ListHatchetRunsFn = lister
+		}
+	}
+	if roCfg.FactoryState.ListPRsFn == nil && strings.TrimSpace(cfg.ForgeURL) != "" && strings.TrimSpace(cfg.ForgeKind) != "" {
+		if tok, terr := resolveForgeToken(cfg); terr == nil {
+			if lister, lerr := apihttp.NewForgePRsLister(domain.ForgeKind(strings.ToLower(strings.TrimSpace(cfg.ForgeKind))), cfg.ForgeURL, tok, nil); lerr == nil {
+				roCfg.FactoryState.ListPRsFn = lister
+			}
+		}
 	}
 	if roCfg.Authenticator == nil {
 		var internalTokens []string
