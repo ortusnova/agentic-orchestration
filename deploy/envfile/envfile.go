@@ -26,42 +26,46 @@ var dnsLabel = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // Env is one environment file, valid against its schema.
 type Env struct {
-	Name    string `json:"-"`
-	Path    string `json:"-"`
-	Version int    `json:"version"`
-	// Stage0Names binds the hosts installed under the stage-0 names to
-	// this environment until they are migrated.
-	Stage0Names bool            `json:"stage0_names"`
-	Hosts       map[string]Host `json:"hosts"`
-	Control     struct {
-		FrontPort int `json:"front_port"`
+	Name    string          `json:"-"`
+	Path    string          `json:"-"`
+	Version int             `json:"version"`
+	Hosts   map[string]Host `json:"hosts"`
+	Control struct {
+		Role        string `json:"role"`
+		FrontPort   int    `json:"front_port"`
+		MultiTenant bool   `json:"multi_tenant"`
 	} `json:"control"`
 	Ports struct {
-		Sortie        int `json:"sortie"`
-		Workbench     int `json:"workbench"`
-		Nono          int `json:"nono"`
-		NonoLiveProof int `json:"nono_live_proof"`
-		EgressGate    int `json:"egress_gate"`
-		PreviewsFrom  int `json:"previews_from"`
+		Control      int `json:"control"`
+		Egress       int `json:"egress"`
+		ACP          int `json:"acp"`
+		Nono         int `json:"nono"`
+		PreviewsFrom int `json:"previews_from"`
 	} `json:"ports"`
-	Tracker struct {
-		URL       string `json:"url"`
-		Workspace string `json:"workspace"`
-		Project   string `json:"project"`
-	} `json:"tracker"`
-	Plan struct {
-		RootKey string `json:"root_key"`
-	} `json:"plan"`
+	Database struct {
+		Kind       string `json:"kind"`
+		URL        string `json:"url"`
+		SQLitePath string `json:"sqlite_path"`
+	} `json:"database"`
+	Orchestrator struct {
+		Kind    string `json:"kind"`
+		APIURL  string `json:"api_url"`
+		GRPCURL string `json:"grpc_url"`
+	} `json:"orchestrator"`
+	IdP struct {
+		Issuer         string `json:"issuer"`
+		ClientID       string `json:"client_id"`
+		DeviceClientID string `json:"device_client_id"`
+	} `json:"idp"`
 	LocalNames struct {
-		Workbench string `json:"workbench"`
+		Control string `json:"control"`
 	} `json:"local_names"`
 }
 
 // Host is what one host of an environment runs.
 type Host struct {
 	Runs []string `json:"runs"`
-	// SSH is the destination the control host reaches the host by; the
-	// machine id when empty.
+	// SSH is the destination used to reach the host; defaults to the machine id.
 	SSH string `json:"ssh"`
 }
 
@@ -169,8 +173,6 @@ func schemaEntries(e *jsonschema.ValidationError, doc any) []string {
 			}
 			return
 		case *kind.PropertyNames:
-			// The validator gives a propertyNames error a location it
-			// later reuses, so find the key's object in the document.
 			for _, obj := range objectsHolding(doc, k.Property, nil) {
 				out = append(out, pointer(append(obj, k.Property))+": the key is not a DNS label ([a-z][a-z0-9-]*)")
 			}
@@ -189,7 +191,6 @@ func schemaEntries(e *jsonschema.ValidationError, doc any) []string {
 	return slices.Compact(out)
 }
 
-// objectsHolding lists the paths of the objects in doc that have key.
 func objectsHolding(doc any, key string, at []string) [][]string {
 	var out [][]string
 	switch v := doc.(type) {
@@ -220,18 +221,41 @@ func pointer(tokens []string) string {
 	return b.String()
 }
 
-// rules are the checks the schema cannot say: one control host, and no
-// port used twice within the file.
+// rules are the checks the schema cannot say: single control host (via 'all' or
+// 'control'), valid database config for kind, and no port used twice.
 func (e *Env) rules() []string {
 	var out []string
-	control := e.HostsRunning("control")
-	switch len(control) {
-	case 0:
-		out = append(out, "/hosts: no host runs control; exactly one must")
-	case 1:
-	default:
-		out = append(out, fmt.Sprintf("/hosts: %s run control; exactly one must", strings.Join(control, " and ")))
+	allHosts := e.HostsRunning("all")
+	ctrlHosts := e.HostsRunning("control")
+
+	switch {
+	case len(allHosts) > 0 && len(ctrlHosts) > 0:
+		out = append(out, "/hosts: cannot mix unified 'all' role and split 'control' role in the same environment")
+	case len(allHosts)+len(ctrlHosts) == 0:
+		out = append(out, "/hosts: no host runs control or all; exactly one must")
+	case len(allHosts)+len(ctrlHosts) > 1:
+		both := append(slices.Clone(allHosts), ctrlHosts...)
+		sort.Strings(both)
+		out = append(out, fmt.Sprintf("/hosts: %s run control/all; exactly one must", strings.Join(both, " and ")))
 	}
+
+	switch e.Database.Kind {
+	case "postgres":
+		if strings.TrimSpace(e.Database.URL) == "" {
+			out = append(out, "/database/url: required when database.kind is postgres")
+		}
+		if strings.TrimSpace(e.Database.SQLitePath) != "" {
+			out = append(out, "/database/sqlite_path: must be empty when database.kind is postgres")
+		}
+	case "sqlite":
+		if strings.TrimSpace(e.Database.SQLitePath) == "" {
+			out = append(out, "/database/sqlite_path: required when database.kind is sqlite")
+		}
+		if strings.TrimSpace(e.Database.URL) != "" {
+			out = append(out, "/database/url: must be empty when database.kind is sqlite")
+		}
+	}
+
 	seen := map[int]string{}
 	for _, p := range e.PortEntries() {
 		if first, ok := seen[p.Port]; ok {
@@ -241,6 +265,17 @@ func (e *Env) rules() []string {
 		seen[p.Port] = p.Path
 	}
 	return out
+}
+
+// ControlHost returns the single host running 'all' or 'control'.
+func (e *Env) ControlHost() string {
+	if h := e.HostsRunning("all"); len(h) > 0 {
+		return h[0]
+	}
+	if h := e.HostsRunning("control"); len(h) > 0 {
+		return h[0]
+	}
+	return ""
 }
 
 // HostNames lists the environment's machine ids, sorted.
@@ -264,15 +299,11 @@ func (e *Env) HostsRunning(part string) []string {
 	return out
 }
 
-// ControlURL is the control plane's address, which every worker dials:
-// Pomerium on the control host, by the name every host of the
-// environment knows it by, its machine id.
+// ControlURL is the control plane's TLS front URL.
 func (e *Env) ControlURL() string {
-	return fmt.Sprintf("https://%s:%d", e.HostsRunning("control")[0], e.Control.FrontPort)
+	return fmt.Sprintf("https://%s:%d", e.ControlHost(), e.Control.FrontPort)
 }
 
-// destinations lists each host and its SSH destination, NAME=DEST, by
-// machine id.
 func (e *Env) destinations() string {
 	var out []string
 	for _, n := range e.HostNames() {
@@ -291,11 +322,10 @@ type PortEntry struct {
 func (e *Env) PortEntries() []PortEntry {
 	return []PortEntry{
 		{"/control/front_port", e.Control.FrontPort},
-		{"/ports/sortie", e.Ports.Sortie},
-		{"/ports/workbench", e.Ports.Workbench},
+		{"/ports/control", e.Ports.Control},
+		{"/ports/egress", e.Ports.Egress},
+		{"/ports/acp", e.Ports.ACP},
 		{"/ports/nono", e.Ports.Nono},
-		{"/ports/nono_live_proof", e.Ports.NonoLiveProof},
-		{"/ports/egress_gate", e.Ports.EgressGate},
 		{"/ports/previews_from", e.Ports.PreviewsFrom},
 	}
 }
@@ -312,41 +342,45 @@ func (e *NotHostError) Error() string {
 }
 
 // Assignments are the environment's values as shell assignments, one per
-// line, each value quoted for the shell. With host set, they add what that
-// host runs, and a host the file does not declare is refused.
+// line, each value quoted for the shell.
 func (e *Env) Assignments(host string) (string, error) {
 	path, err := filepath.Abs(e.Path)
 	if err != nil {
 		return "", err
 	}
 	vars := [][2]string{
-		{"ORTUS_NOVA_ENV", e.Name},
-		{"ORTUS_NOVA_ENV_FILE", path},
-		{"ORTUS_NOVA_ENV_HOSTS", strings.Join(e.HostNames(), " ")},
-		{"ORTUS_NOVA_ENV_CONTROL_HOST", e.HostsRunning("control")[0]},
-		{"ORTUS_NOVA_ENV_WORKER_HOSTS", strings.Join(e.HostsRunning("worker"), " ")},
-		{"ORTUS_NOVA_ENV_HOST_SSH", e.destinations()},
-		{"ORTUS_NOVA_ENV_FRONT_PORT", fmt.Sprint(e.Control.FrontPort)},
-		{"ORTUS_NOVA_ENV_CONTROL_URL", e.ControlURL()},
-		{"ORTUS_NOVA_ENV_SORTIE_PORT", fmt.Sprint(e.Ports.Sortie)},
-		{"ORTUS_NOVA_ENV_WORKBENCH_PORT", fmt.Sprint(e.Ports.Workbench)},
-		{"ORTUS_NOVA_ENV_NONO_PORT", fmt.Sprint(e.Ports.Nono)},
-		{"ORTUS_NOVA_ENV_NONO_LIVE_PROOF_PORT", fmt.Sprint(e.Ports.NonoLiveProof)},
-		{"ORTUS_NOVA_ENV_EGRESS_GATE_PORT", fmt.Sprint(e.Ports.EgressGate)},
-		{"ORTUS_NOVA_ENV_PREVIEW_FIRST_PORT", fmt.Sprint(e.Ports.PreviewsFrom)},
-		{"ORTUS_NOVA_ENV_TRACKER_URL", e.Tracker.URL},
-		{"ORTUS_NOVA_ENV_TRACKER_WORKSPACE", e.Tracker.Workspace},
-		{"ORTUS_NOVA_ENV_TRACKER_PROJECT", e.Tracker.Project},
-		{"ORTUS_NOVA_ENV_PLAN_ROOT_KEY", e.Plan.RootKey},
-		{"ORTUS_NOVA_ENV_WORKBENCH_LOCAL_NAME", e.LocalNames.Workbench},
-		{"ORTUS_NOVA_ENV_STAGE0_NAMES", fmt.Sprint(e.Stage0Names)},
+		{"AO_ENV", e.Name},
+		{"AO_ENV_FILE", path},
+		{"AO_ENV_HOSTS", strings.Join(e.HostNames(), " ")},
+		{"AO_ENV_CONTROL_HOST", e.ControlHost()},
+		{"AO_ENV_WORKER_HOSTS", strings.Join(e.HostsRunning("worker"), " ")},
+		{"AO_ENV_HOST_SSH", e.destinations()},
+		{"AO_ENV_CONTROL_ROLE", e.Control.Role},
+		{"AO_ENV_FRONT_PORT", fmt.Sprint(e.Control.FrontPort)},
+		{"AO_ENV_CONTROL_URL", e.ControlURL()},
+		{"AO_ENV_MULTI_TENANT", fmt.Sprint(e.Control.MultiTenant)},
+		{"AO_ENV_CONTROL_PORT", fmt.Sprint(e.Ports.Control)},
+		{"AO_ENV_EGRESS_PORT", fmt.Sprint(e.Ports.Egress)},
+		{"AO_ENV_ACP_PORT", fmt.Sprint(e.Ports.ACP)},
+		{"AO_ENV_NONO_PORT", fmt.Sprint(e.Ports.Nono)},
+		{"AO_ENV_PREVIEW_FIRST_PORT", fmt.Sprint(e.Ports.PreviewsFrom)},
+		{"AO_ENV_DATABASE_KIND", e.Database.Kind},
+		{"AO_ENV_DATABASE_URL", e.Database.URL},
+		{"AO_ENV_SQLITE_PATH", e.Database.SQLitePath},
+		{"AO_ENV_ORCHESTRATOR_KIND", e.Orchestrator.Kind},
+		{"AO_ENV_HATCHET_API_URL", e.Orchestrator.APIURL},
+		{"AO_ENV_HATCHET_GRPC_URL", e.Orchestrator.GRPCURL},
+		{"AO_ENV_OIDC_ISSUER", e.IdP.Issuer},
+		{"AO_ENV_OIDC_CLIENT_ID", e.IdP.ClientID},
+		{"AO_ENV_OIDC_DEVICE_CLIENT_ID", e.IdP.DeviceClientID},
+		{"AO_ENV_CONTROL_LOCAL_NAME", e.LocalNames.Control},
 	}
 	if host != "" {
 		h, ok := e.Hosts[host]
 		if !ok {
 			return "", &NotHostError{Host: host, Env: e}
 		}
-		vars = append(vars, [2]string{"ORTUS_NOVA_ENV_HOST", host}, [2]string{"ORTUS_NOVA_ENV_HOST_RUNS", strings.Join(h.Runs, " ")})
+		vars = append(vars, [2]string{"AO_ENV_HOST", host}, [2]string{"AO_ENV_HOST_RUNS", strings.Join(h.Runs, " ")})
 	}
 	var b strings.Builder
 	for _, v := range vars {
@@ -365,8 +399,7 @@ func shellQuote(s string) string {
 }
 
 // CheckDir loads every environment file in dir and refuses a port or a
-// local name that two of them share, naming both files and the value, so
-// environments can coexist on one host.
+// local name that two of them share, naming both files and the value.
 func CheckDir(dir string) ([]*Env, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.yml"))
 	if err != nil {
@@ -388,7 +421,6 @@ func CheckDir(dir string) ([]*Env, error) {
 	}
 	type owner struct{ file, path string }
 	ports := map[int]owner{}
-	stage0 := ""
 	names := map[string]owner{}
 	for _, env := range envs {
 		for _, p := range env.PortEntries() {
@@ -398,18 +430,12 @@ func CheckDir(dir string) ([]*Env, error) {
 			}
 			ports[p.Port] = owner{env.Path, p.Path}
 		}
-		if env.Stage0Names {
-			if stage0 != "" {
-				problems = append(problems, fmt.Sprintf("/stage0_names is set in %s and %s; at most one environment holds the stage-0 installs", stage0, env.Path))
-			}
-			stage0 = env.Path
-		}
-		if n := env.LocalNames.Workbench; n != "" {
+		if n := env.LocalNames.Control; n != "" {
 			if o, ok := names[n]; ok {
-				problems = append(problems, fmt.Sprintf("local name %s is %s in %s and /local_names/workbench in %s", n, o.path, o.file, env.Path))
+				problems = append(problems, fmt.Sprintf("local name %s is %s in %s and /local_names/control in %s", n, o.path, o.file, env.Path))
 				continue
 			}
-			names[n] = owner{env.Path, "/local_names/workbench"}
+			names[n] = owner{env.Path, "/local_names/control"}
 		}
 	}
 	if len(problems) > 0 {
