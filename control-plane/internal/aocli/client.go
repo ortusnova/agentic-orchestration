@@ -592,6 +592,99 @@ func (c *ControlPlaneClient) RevokeAuthProvider(ctx context.Context, provider st
 	})
 }
 
+// Logout calls POST /api/logout on the control plane to clear any server-side session.
+func (c *ControlPlaneClient) Logout(ctx context.Context) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/logout", nil, map[string]any{})
+}
+
+// Workstreams
+
+func (c *ControlPlaneClient) ListWorkstreams(ctx context.Context, status, project string) (map[string]any, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if project != "" {
+		q.Set("project", project)
+	}
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/workstreams", q, nil)
+}
+
+func (c *ControlPlaneClient) GetWorkstream(ctx context.Context, workstreamID string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/workstreams/"+url.PathEscape(workstreamID), nil, nil)
+}
+
+func (c *ControlPlaneClient) CreateWorkstream(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/workstreams", nil, payload)
+}
+
+func (c *ControlPlaneClient) CancelWorkstream(ctx context.Context, workstreamID, reason string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/workstreams/"+url.PathEscape(workstreamID)+"/cancel", nil, map[string]any{
+		"reason": reason,
+	})
+}
+
+// Budget Overrides
+
+func (c *ControlPlaneClient) ApplyBudgetOverride(ctx context.Context, project string, payload map[string]any) (map[string]any, error) {
+	path := "/api/egress/budget-override"
+	if project != "" {
+		path = "/api/projects/" + url.PathEscape(project) + "/egress/budget-override"
+	}
+	return c.doJSON(ctx, http.MethodPost, path, nil, payload)
+}
+
+// Tenant Catalog (flows, workclasses, projects, repositories, quotas)
+
+func catalogResourceEndpoints(resource string) (basePath, createMethod string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(resource)) {
+	case "flows", "flow":
+		return "/api/v1/flows", http.MethodPost, true
+	case "workclasses", "workclass":
+		return "/api/v1/catalog/workclasses", http.MethodPost, true
+	case "projects", "project":
+		return "/api/v1/catalog/projects", http.MethodPost, true
+	case "repos", "repo", "repositories", "repository":
+		return "/api/v1/catalog/repositories", http.MethodPost, true
+	case "quotas", "quota":
+		return "/api/v1/metering/quotas", http.MethodPut, true
+	default:
+		return "", "", false
+	}
+}
+
+func (c *ControlPlaneClient) ListCatalog(ctx context.Context, resource string, query url.Values) (map[string]any, error) {
+	base, _, ok := catalogResourceEndpoints(resource)
+	if !ok {
+		return nil, fmt.Errorf("unknown catalog resource %q", resource)
+	}
+	return c.doJSON(ctx, http.MethodGet, base, query, nil)
+}
+
+func (c *ControlPlaneClient) GetCatalog(ctx context.Context, resource, id string) (map[string]any, error) {
+	base, _, ok := catalogResourceEndpoints(resource)
+	if !ok {
+		return nil, fmt.Errorf("unknown catalog resource %q", resource)
+	}
+	return c.doJSON(ctx, http.MethodGet, base+"/"+url.PathEscape(id), nil, nil)
+}
+
+func (c *ControlPlaneClient) CreateCatalog(ctx context.Context, resource string, payload map[string]any) (map[string]any, error) {
+	base, method, ok := catalogResourceEndpoints(resource)
+	if !ok {
+		return nil, fmt.Errorf("unknown catalog resource %q", resource)
+	}
+	return c.doJSON(ctx, method, base, nil, payload)
+}
+
+func (c *ControlPlaneClient) DeleteCatalog(ctx context.Context, resource, id string) (map[string]any, error) {
+	base, _, ok := catalogResourceEndpoints(resource)
+	if !ok {
+		return nil, fmt.Errorf("unknown catalog resource %q", resource)
+	}
+	return c.doJSON(ctx, http.MethodDelete, base+"/"+url.PathEscape(id), nil, nil)
+}
+
 func (c *ControlPlaneClient) streamSSE(
 	ctx context.Context,
 	path string,

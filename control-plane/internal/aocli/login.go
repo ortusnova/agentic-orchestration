@@ -400,7 +400,7 @@ func RunOIDCPKCELogin(ctx context.Context, opts LoginOptions) (Credentials, erro
 		code = strings.TrimSpace(opts.ManualCode)
 		gotState = strings.TrimSpace(opts.ManualState)
 		if gotState == "" {
-			gotState = state
+			return Credentials{}, &OIDCError{Message: "OIDC PKCE manual --code requires matching --state"}
 		}
 	default:
 		timer := time.NewTimer(180 * time.Second)
@@ -513,6 +513,8 @@ func finalizeLoginTokens(
 		Flow:            flow,
 		Issuer:          cleanIssuer,
 		ClientID:        clientID,
+		TokenEndpoint:   strings.TrimSpace(doc.TokenEndpoint),
+		JWKSURI:         strings.TrimSpace(doc.JWKSURI),
 		IDToken:         idToken,
 		AccessToken:     accessToken,
 		RefreshToken:    stringField(tokBody, "refresh_token", ""),
@@ -530,6 +532,112 @@ func finalizeLoginTokens(
 		return Credentials{}, fmt.Errorf("save credentials: %w", err)
 	}
 	return creds, nil
+}
+
+// RefreshStoredCredentials exchanges a stored OAuth2 refresh_token at the
+// provider's token_endpoint, verifies any returned ID token fail-closed via
+// JWKS, and atomically persists the updated credentials to credsPath.
+func RefreshStoredCredentials(ctx context.Context, hc *http.Client, credsPath string, creds Credentials, nowFn func() time.Time) (Credentials, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: DefaultTimeout}
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	refreshTok := strings.TrimSpace(creds.RefreshToken)
+	if refreshTok == "" {
+		return Credentials{}, &OIDCError{Message: "no refresh_token available"}
+	}
+	tokenEndpoint := strings.TrimSpace(creds.TokenEndpoint)
+	jwksURI := strings.TrimSpace(creds.JWKSURI)
+	cleanIssuer := strings.TrimRight(strings.TrimSpace(creds.Issuer), "/")
+	if (tokenEndpoint == "" || jwksURI == "") && cleanIssuer != "" {
+		if doc, err := fetchDiscovery(ctx, hc, cleanIssuer); err == nil {
+			if tokenEndpoint == "" {
+				tokenEndpoint = strings.TrimSpace(doc.TokenEndpoint)
+			}
+			if jwksURI == "" {
+				jwksURI = strings.TrimSpace(doc.JWKSURI)
+			}
+		}
+	}
+	if tokenEndpoint == "" {
+		return Credentials{}, &OIDCError{Message: "token_endpoint is required for OAuth2 refresh"}
+	}
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshTok},
+	}
+	if strings.TrimSpace(creds.ClientID) != "" {
+		form.Set("client_id", strings.TrimSpace(creds.ClientID))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return Credentials{}, &OIDCError{Message: fmt.Sprintf("build refresh request: %v", err)}
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return Credentials{}, &OIDCError{Message: fmt.Sprintf("refresh token exchange failed: %v", err)}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return Credentials{}, &OIDCError{Message: fmt.Sprintf("refresh token exchange failed (%d)", resp.StatusCode)}
+	}
+	var tokBody map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tokBody); err != nil {
+		return Credentials{}, &OIDCError{Message: "refresh token exchange returned invalid JSON"}
+	}
+	newIDToken := strings.TrimSpace(stringField(tokBody, "id_token", ""))
+	newAccessToken := strings.TrimSpace(stringField(tokBody, "access_token", ""))
+	if newIDToken == "" && newAccessToken == "" {
+		return Credentials{}, &OIDCError{Message: "refresh token response returned neither id_token nor access_token"}
+	}
+
+	var claims map[string]any
+	if newIDToken != "" {
+		claims, err = verifyAndParseIDToken(ctx, hc, jwksURI, newIDToken, cleanIssuer, creds.ClientID, "", nowFn)
+		if err != nil {
+			return Credentials{}, err
+		}
+	}
+
+	nowSec := float64(nowFn().Unix())
+	expiresIn := float64(3600)
+	if rawExpIn, ok := asOptFloat(tokBody["expires_in"]); ok && rawExpIn > 0 {
+		expiresIn = rawExpIn
+	}
+	expiresAt := nowSec + expiresIn
+	if expClaim, ok := asOptFloat(claims["exp"]); ok && expClaim > 0 {
+		expiresAt = expClaim
+	}
+
+	updated := creds
+	updated.TokenEndpoint = tokenEndpoint
+	updated.JWKSURI = jwksURI
+	updated.IDToken = newIDToken
+	if newAccessToken != "" {
+		updated.AccessToken = newAccessToken
+	}
+	if newRefresh := strings.TrimSpace(stringField(tokBody, "refresh_token", "")); newRefresh != "" {
+		updated.RefreshToken = newRefresh
+	}
+	if tt := strings.TrimSpace(stringField(tokBody, "token_type", "")); tt != "" {
+		updated.TokenType = tt
+	}
+	updated.ExpiresAt = expiresAt
+	updated.SavedAt = nowSec
+
+	if strings.TrimSpace(credsPath) != "" {
+		if err := SaveCredentials(credsPath, updated); err != nil {
+			return Credentials{}, fmt.Errorf("save refreshed credentials: %w", err)
+		}
+	}
+	return updated, nil
 }
 
 func verifyAndParseIDToken(
@@ -566,11 +674,15 @@ func verifyAndParseIDToken(
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
 		return nil, &OIDCError{Message: "ID token header is invalid JSON"}
 	}
-
-	if strings.TrimSpace(jwksURI) != "" {
-		if err := verifyJWTSignature(ctx, hc, jwksURI, header.Alg, header.Kid, parts[0]+"."+parts[1], sigBytes); err != nil {
-			return nil, err
-		}
+	alg := strings.TrimSpace(header.Alg)
+	if alg == "" || strings.EqualFold(alg, "none") {
+		return nil, &OIDCError{Message: fmt.Sprintf("unsupported JWT signing algorithm %q", header.Alg)}
+	}
+	if strings.TrimSpace(jwksURI) == "" {
+		return nil, &OIDCError{Message: "identity provider discovery missing jwks_uri; refusing unverified ID token"}
+	}
+	if err := verifyJWTSignature(ctx, hc, jwksURI, alg, header.Kid, parts[0]+"."+parts[1], sigBytes); err != nil {
+		return nil, err
 	}
 
 	var claims map[string]any

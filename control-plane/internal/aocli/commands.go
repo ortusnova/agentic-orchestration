@@ -107,13 +107,15 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 
 	if statusOnly {
 		creds, _ := LoadCredentials(credsPath)
-		summary := creds.SafeSummary(credsPath)
+		summary := creds.SafeSummaryAt(credsPath, opts.Now())
 		if g.JSON {
 			_ = writeJSON(opts.Stdout, summary)
 		} else if auth, _ := summary["authenticated"].(bool); auth {
 			who := stringField(summary, "username", stringField(summary, "sub", "user"))
 			_, _ = fmt.Fprintf(opts.Stdout, "Signed in as %s (issuer=%s, flow=%s)\n",
 				who, stringField(summary, "issuer", "-"), stringField(summary, "flow", "-"))
+		} else if expired, _ := summary["expired"].(bool); expired {
+			_, _ = fmt.Fprintln(opts.Stdout, "Session expired. Run `ao login` to sign in again.")
 		} else {
 			_, _ = fmt.Fprintln(opts.Stdout, "Not signed in.")
 		}
