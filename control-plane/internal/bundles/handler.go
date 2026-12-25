@@ -14,10 +14,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // HandlerConfig configures the authenticated HTTP handler serving
-// /api/v1/bundles/{key} and /api/v1/checkpoints/{key} in ao-control.
+// /api/v1/bundles/{key}, /api/v1/checkpoints/{key}, and tenant-scoped
+// acp-broker cross-worker transcript & snapshot endpoints in ao-control.
 type HandlerConfig struct {
 	// Store is the backing LocalStore or S3Store (required).
 	Store Store
@@ -25,10 +27,23 @@ type HandlerConfig struct {
 	AuthTokens []string
 	// AuthTokenFile optionally loads an additional control bearer secret.
 	AuthTokenFile string
+	// StaticTokenTenantID optionally pins static AuthTokens/AuthTokenFile to a
+	// specific tenant. Defaults to DefaultTenantID when MultiTenant is false.
+	// In MultiTenant mode, static tokens without StaticTokenTenantID fail closed.
+	StaticTokenTenantID string
+	// IntrospectGrant validates dynamic worker attempt/session bearer tokens
+	// and returns verified grant metadata including TenantID.
+	IntrospectGrant func(ctx context.Context, token string) (GrantInfo, error)
 	// Introspect optionally validates dynamic worker attempt/session bearer
-	// tokens (returning true when the token is live and authorized). At least
-	// one of AuthTokens, AuthTokenFile, or Introspect must be configured.
+	// tokens (returning true when the token is live and authorized). Preserved
+	// for single-tenant backward compatibility; MultiTenant mode requires
+	// IntrospectGrant with a non-empty verified TenantID.
 	Introspect func(ctx context.Context, token string) (bool, error)
+	// MultiTenant enforces fail-closed tenant binding on every request.
+	MultiTenant bool
+	// DefaultTenantID is used when MultiTenant is false and a credential has no
+	// explicit tenant binding (defaults to DefaultTenantID).
+	DefaultTenantID string
 	// MaxUploadBytes bounds HTTP request upload size (defaults to DefaultMaxObjectBytes).
 	MaxUploadBytes int64
 	// SeedOnDemand optionally materializes a missing bundle object (such as
@@ -40,15 +55,29 @@ type HandlerConfig struct {
 	Logger *slog.Logger
 }
 
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Handler serves authenticated PUT/GET/HEAD/DELETE operations under
-// /api/v1/bundles/ and /api/v1/checkpoints/.
+// /api/v1/bundles/ and /api/v1/checkpoints/, as well as tenant-scoped
+// acp-broker cross-worker transcript (/v1/workstreams/*) and snapshot
+// (/v1/snapshots*) routes.
 type Handler struct {
-	store          Store
-	authDigests    [][sha256.Size]byte
-	introspect     func(ctx context.Context, token string) (bool, error)
-	maxUploadBytes int64
-	seedOnDemand   func(ctx context.Context, key string, query url.Values) (bool, error)
-	log            *slog.Logger
+	store               Store
+	authDigests         [][sha256.Size]byte
+	staticTokenTenantID string
+	introspectGrant     func(ctx context.Context, token string) (GrantInfo, error)
+	introspect          func(ctx context.Context, token string) (bool, error)
+	multiTenant         bool
+	defaultTenantID     string
+	maxUploadBytes      int64
+	seedOnDemand        func(ctx context.Context, key string, query url.Values) (bool, error)
+	log                 *slog.Logger
+
+	txLocksMu sync.Mutex
+	txLocks   map[string]*refCountedMutex
 }
 
 // NewHandler validates cfg and returns a ready Handler. Fails closed when Store
@@ -74,8 +103,25 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		}
 		digests = append(digests, sha256.Sum256([]byte(tok)))
 	}
-	if len(digests) == 0 && cfg.Introspect == nil {
+	if len(digests) == 0 && cfg.Introspect == nil && cfg.IntrospectGrant == nil {
 		return nil, errors.New("bundles: at least one auth token, auth_token_file, or introspect hook is required")
+	}
+	defaultTenant := strings.TrimSpace(cfg.DefaultTenantID)
+	if !cfg.MultiTenant && defaultTenant == "" {
+		defaultTenant = DefaultTenantID
+	}
+	if defaultTenant != "" {
+		if _, err := SanitizeTenantID(defaultTenant); err != nil {
+			return nil, fmt.Errorf("bundles: invalid default_tenant_id: %w", err)
+		}
+	}
+	staticTenant := strings.TrimSpace(cfg.StaticTokenTenantID)
+	if staticTenant != "" {
+		if _, err := SanitizeTenantID(staticTenant); err != nil {
+			return nil, fmt.Errorf("bundles: invalid static_token_tenant_id: %w", err)
+		}
+	} else if !cfg.MultiTenant {
+		staticTenant = defaultTenant
 	}
 	maxBytes := cfg.MaxUploadBytes
 	if maxBytes <= 0 {
@@ -86,27 +132,36 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Handler{
-		store:          cfg.Store,
-		authDigests:    digests,
-		introspect:     cfg.Introspect,
-		maxUploadBytes: maxBytes,
-		seedOnDemand:   cfg.SeedOnDemand,
-		log:            log,
+		store:               cfg.Store,
+		authDigests:         digests,
+		staticTokenTenantID: staticTenant,
+		introspectGrant:     cfg.IntrospectGrant,
+		introspect:          cfg.Introspect,
+		multiTenant:         cfg.MultiTenant,
+		defaultTenantID:     defaultTenant,
+		maxUploadBytes:      maxBytes,
+		seedOnDemand:        cfg.SeedOnDemand,
+		log:                 log,
+		txLocks:             make(map[string]*refCountedMutex),
 	}, nil
 }
 
-// RegisterRoutes mounts /api/v1/bundles/ and /api/v1/checkpoints/ on mux.
+// RegisterRoutes mounts /api/v1/bundles/, /api/v1/checkpoints/, and the
+// tenant-scoped acp-broker cross-worker transcript & snapshot routes on mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle(BundlesPrefix, h)
 	mux.Handle(CheckpointsPrefix, h)
+	h.RegisterACPRoutes(mux)
 }
 
 // ServeHTTP authenticates and dispatches requests under /api/v1/bundles/ and
 // /api/v1/checkpoints/.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.authenticate(w, r) {
+	tenantID, ok := h.authenticate(w, r)
+	if !ok {
 		return
 	}
+	r = r.WithContext(ContextWithTenant(r.Context(), tenantID))
 	ns, key, ok := parseRouteKey(r)
 	if !ok {
 		writeHandlerError(w, http.StatusBadRequest, "invalid_key", "invalid bundle or checkpoint path")
@@ -128,12 +183,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) bool {
+func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
 	tok := parseBearer(r.Header.Get("Authorization"))
 	if tok == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="control-plane"`)
 		writeHandlerError(w, http.StatusUnauthorized, "unauthorized", "bearer token required")
-		return false
+		return "", false
 	}
 	if len(h.authDigests) > 0 {
 		got := sha256.Sum256([]byte(tok))
@@ -142,7 +197,48 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) bool {
 			matched |= subtle.ConstantTimeCompare(got[:], want[:])
 		}
 		if matched == 1 {
-			return true
+			tid := h.staticTokenTenantID
+			if tid == "" && !h.multiTenant {
+				tid = h.defaultTenantID
+			}
+			if h.multiTenant && tid == "" {
+				writeHandlerError(w, http.StatusForbidden, "tenant_required", "static bearer token is not bound to a verified tenant in multi-tenant mode")
+				return "", false
+			}
+			if tid != "" {
+				if _, err := SanitizeTenantID(tid); err != nil {
+					writeHandlerError(w, http.StatusForbidden, "invalid_tenant", "invalid tenant binding")
+					return "", false
+				}
+			}
+			return tid, true
+		}
+	}
+	if h.introspectGrant != nil {
+		grant, err := h.introspectGrant(r.Context(), tok)
+		if err != nil {
+			w.Header().Set("Retry-After", "1")
+			writeHandlerError(w, http.StatusServiceUnavailable, "auth_unavailable", "token introspection unavailable")
+			return "", false
+		}
+		if grant.Active {
+			tid := strings.TrimSpace(grant.TenantID)
+			if tid == "" && !h.multiTenant {
+				tid = h.defaultTenantID
+			}
+			if h.multiTenant && tid == "" {
+				writeHandlerError(w, http.StatusForbidden, "tenant_required", "token grant missing verified tenant_id in multi-tenant mode")
+				return "", false
+			}
+			if tid != "" {
+				clean, err := SanitizeTenantID(tid)
+				if err != nil {
+					writeHandlerError(w, http.StatusForbidden, "invalid_tenant", "token grant carries invalid tenant_id")
+					return "", false
+				}
+				tid = clean
+			}
+			return tid, true
 		}
 	}
 	if h.introspect != nil {
@@ -150,15 +246,19 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) bool {
 		if err != nil {
 			w.Header().Set("Retry-After", "1")
 			writeHandlerError(w, http.StatusServiceUnavailable, "auth_unavailable", "token introspection unavailable")
-			return false
+			return "", false
 		}
 		if ok {
-			return true
+			if h.multiTenant {
+				writeHandlerError(w, http.StatusForbidden, "tenant_required", "tenant-unaware introspect hook cannot authorize multi-tenant requests")
+				return "", false
+			}
+			return h.defaultTenantID, true
 		}
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer realm="control-plane"`)
 	writeHandlerError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired bearer token")
-	return false
+	return "", false
 }
 
 func parseRouteKey(r *http.Request) (Namespace, string, bool) {

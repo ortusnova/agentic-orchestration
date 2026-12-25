@@ -22,6 +22,9 @@ type LocalStoreConfig struct {
 	RootDir string
 	// MaxBytes bounds a single uploaded object (defaults to DefaultMaxObjectBytes).
 	MaxBytes int64
+	// RequireTenant fails closed with ErrInvalidKey when ContextWithTenant is
+	// missing or empty on Store operations.
+	RequireTenant bool
 	// Now optionally overrides the clock for deterministic tests.
 	Now func() time.Time
 }
@@ -30,10 +33,11 @@ type LocalStoreConfig struct {
 // filesystem using os.Root for kernel-enforced directory containment, sidecar
 // SHA-256 metadata, and atomic rename commits.
 type LocalStore struct {
-	rootDir  string
-	root     *os.Root
-	maxBytes int64
-	nowFn    func() time.Time
+	rootDir       string
+	root          *os.Root
+	maxBytes      int64
+	requireTenant bool
+	nowFn         func() time.Time
 }
 
 // NewLocalStore validates cfg, creates RootDir (0700), opens an os.Root handle,
@@ -63,10 +67,11 @@ func NewLocalStore(cfg LocalStoreConfig) (*LocalStore, error) {
 		nowFn = time.Now
 	}
 	return &LocalStore{
-		rootDir:  absRoot,
-		root:     root,
-		maxBytes: maxBytes,
-		nowFn:    nowFn,
+		rootDir:       absRoot,
+		root:          root,
+		maxBytes:      maxBytes,
+		requireTenant: cfg.RequireTenant,
+		nowFn:         nowFn,
 	}, nil
 }
 
@@ -78,7 +83,7 @@ func (s *LocalStore) Close() error {
 	return s.root.Close()
 }
 
-func (s *LocalStore) objectRelPaths(ns Namespace, rawKey string) (cleanKey, dataRel, metaRel string, err error) {
+func (s *LocalStore) objectRelPaths(ctx context.Context, ns Namespace, rawKey string) (cleanKey, dataRel, metaRel string, err error) {
 	if err := ValidateNamespace(ns); err != nil {
 		return "", "", "", err
 	}
@@ -87,6 +92,13 @@ func (s *LocalStore) objectRelPaths(ns Namespace, rawKey string) (cleanKey, data
 		return "", "", "", err
 	}
 	base := string(ns) + "/" + key
+	if rawTenant, hasTenant := TenantFromContext(ctx); hasTenant || s.requireTenant {
+		cleanTenant, terr := SanitizeTenantID(rawTenant)
+		if terr != nil {
+			return "", "", "", terr
+		}
+		base = "tenants/" + cleanTenant + "/" + base
+	}
 	return key, base + ".blob", base + ".meta.json", nil
 }
 
@@ -113,7 +125,7 @@ func (s *LocalStore) Put(ctx context.Context, ns Namespace, key string, r io.Rea
 	if r == nil {
 		return ObjectMeta{}, errors.New("bundles: reader is nil")
 	}
-	cleanKey, dataRel, metaRel, err := s.objectRelPaths(ns, key)
+	cleanKey, dataRel, metaRel, err := s.objectRelPaths(ctx, ns, key)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -199,7 +211,7 @@ func (s *LocalStore) Get(ctx context.Context, ns Namespace, key string) (io.Read
 	if err := ctx.Err(); err != nil {
 		return nil, ObjectMeta{}, err
 	}
-	cleanKey, dataRel, metaRel, err := s.objectRelPaths(ns, key)
+	cleanKey, dataRel, metaRel, err := s.objectRelPaths(ctx, ns, key)
 	if err != nil {
 		return nil, ObjectMeta{}, err
 	}
@@ -223,7 +235,7 @@ func (s *LocalStore) Head(ctx context.Context, ns Namespace, key string) (Object
 	if err := ctx.Err(); err != nil {
 		return ObjectMeta{}, err
 	}
-	cleanKey, dataRel, metaRel, err := s.objectRelPaths(ns, key)
+	cleanKey, dataRel, metaRel, err := s.objectRelPaths(ctx, ns, key)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -241,7 +253,7 @@ func (s *LocalStore) Delete(ctx context.Context, ns Namespace, key string) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, dataRel, metaRel, err := s.objectRelPaths(ns, key)
+	_, dataRel, metaRel, err := s.objectRelPaths(ctx, ns, key)
 	if err != nil {
 		return err
 	}

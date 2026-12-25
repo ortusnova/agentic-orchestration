@@ -17,13 +17,17 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
 )
 
 var (
 	seedRepoSlugRE = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 )
+
+type seedKeyLock struct {
+	mu   sync.Mutex
+	refs int
+}
 
 type onDemandBundleSeeder struct {
 	cfg        Config
@@ -33,8 +37,8 @@ type onDemandBundleSeeder struct {
 	gitBin     string
 	cloneURLFn func(cfg Config, repo string) string
 
-	keyMu   sync.Mutex
-	keyLock map[string]*sync.Mutex
+	keyMu    sync.Mutex
+	keyLocks map[string]*seedKeyLock
 }
 
 func newOnDemandBundleSeeder(cfg Config, workStore *store.Store, bStore bundles.Store, log *slog.Logger) func(ctx context.Context, key string, query url.Values) (bool, error) {
@@ -51,7 +55,7 @@ func newOnDemandBundleSeeder(cfg Config, workStore *store.Store, bStore bundles.
 		log:        log,
 		gitBin:     "git",
 		cloneURLFn: forgeGitCloneURL,
-		keyLock:    make(map[string]*sync.Mutex),
+		keyLocks:   make(map[string]*seedKeyLock),
 	}
 	return s.Seed
 }
@@ -77,15 +81,54 @@ func forgeGitCloneURL(c Config, repo string) string {
 	return "https://github.com/" + slug + ".git"
 }
 
-func (s *onDemandBundleSeeder) lockForKey(key string) *sync.Mutex {
+func (s *onDemandBundleSeeder) acquireKeyLock(lockKey string) func() {
 	s.keyMu.Lock()
-	defer s.keyMu.Unlock()
-	m := s.keyLock[key]
-	if m == nil {
-		m = &sync.Mutex{}
-		s.keyLock[key] = m
+	if s.keyLocks == nil {
+		s.keyLocks = make(map[string]*seedKeyLock)
 	}
-	return m
+	entry := s.keyLocks[lockKey]
+	if entry == nil {
+		entry = &seedKeyLock{}
+		s.keyLocks[lockKey] = entry
+	}
+	entry.refs++
+	s.keyMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.keyMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(s.keyLocks, lockKey)
+		}
+		s.keyMu.Unlock()
+	}
+}
+
+func (s *onDemandBundleSeeder) verifiedTenantID(ctx context.Context) (domain.TenantID, bool) {
+	if tidStr, ok := bundles.TenantFromContext(ctx); ok && strings.TrimSpace(tidStr) != "" {
+		tid := domain.TenantID(tidStr).Normalized()
+		if tid.Validate() == nil {
+			return tid, true
+		}
+		return "", false
+	}
+	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
+		tid := p.TenantID.Normalized()
+		if tid.Validate() == nil {
+			return tid, true
+		}
+		return "", false
+	}
+	if !s.cfg.MultiTenant {
+		tid := domain.TenantID(s.cfg.DefaultTenantID).Normalized()
+		if tid.IsEmpty() {
+			tid = domain.DefaultTenantID
+		}
+		return tid, true
+	}
+	return "", false
 }
 
 // Seed materializes "<workstream>/seed.bundle" or
@@ -93,7 +136,11 @@ func (s *onDemandBundleSeeder) lockForKey(key string) *sync.Mutex {
 // Git forge into bStore. Returns (false, nil) for non-seed keys or when no
 // repository can be resolved so standard 404 handling is preserved.
 func (s *onDemandBundleSeeder) Seed(ctx context.Context, key string, query url.Values) (bool, error) {
-	repo, baseBranch, fromLedger, ok := s.resolveTarget(ctx, key, query)
+	tenantID, hasTenant := s.verifiedTenantID(ctx)
+	if !hasTenant {
+		return false, fmt.Errorf("verified tenant context is required for on-demand bundle seeding")
+	}
+	repo, baseBranch, fromLedger, ok := s.resolveTarget(ctx, tenantID, key, query)
 	if !ok {
 		return false, nil
 	}
@@ -103,13 +150,12 @@ func (s *onDemandBundleSeeder) Seed(ctx context.Context, key string, query url.V
 	if !validSeedBranch(baseBranch) {
 		return false, fmt.Errorf("invalid seed branch %q", baseBranch)
 	}
-	if !fromLedger && !s.repoAllowed(repo) {
-		return false, fmt.Errorf("repository %q is outside configured forge_repos allowlist", repo)
+	if !fromLedger && !s.repoAllowed(ctx, tenantID, repo) {
+		return false, fmt.Errorf("repository %q is not allowed for tenant %q", repo, tenantID)
 	}
 
-	mu := s.lockForKey(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.acquireKeyLock(string(tenantID) + ":" + key)
+	defer unlock()
 
 	// Another replica request may have populated the object while we waited.
 	if _, err := s.bStore.Head(ctx, bundles.NamespaceBundles, key); err == nil {
@@ -135,6 +181,7 @@ func (s *onDemandBundleSeeder) Seed(ctx context.Context, key string, query url.V
 	}
 	if s.log != nil {
 		s.log.Info("generated on-demand git seed bundle",
+			slog.String("tenant_id", string(tenantID)),
 			slog.String("key", key),
 			slog.String("repo", repo),
 			slog.String("base_branch", baseBranch),
@@ -143,75 +190,39 @@ func (s *onDemandBundleSeeder) Seed(ctx context.Context, key string, query url.V
 	return true, nil
 }
 
-func (s *onDemandBundleSeeder) lookupWorkstream(ctx context.Context, wsID string) (domain.Workstream, bool) {
-	if s.workStore == nil || strings.TrimSpace(wsID) == "" {
+func (s *onDemandBundleSeeder) lookupWorkstream(ctx context.Context, tenantID domain.TenantID, wsID string) (domain.Workstream, bool) {
+	if s.workStore == nil || strings.TrimSpace(wsID) == "" || tenantID.IsEmpty() {
 		return domain.Workstream{}, false
 	}
-	readOne := func(tid domain.TenantID) (domain.Workstream, bool) {
-		var ws domain.Workstream
-		err := s.workStore.Read(ctx, tid, func(repos store.Repos) error {
-			var getErr error
-			ws, getErr = repos.Execution.GetWorkstream(ctx, wsID)
-			return getErr
-		})
-		if err != nil {
-			return domain.Workstream{}, false
-		}
-		return ws, true
-	}
-
-	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
-		return readOne(p.TenantID.Normalized())
-	}
-	if !s.cfg.MultiTenant {
-		tid := domain.TenantID(s.cfg.DefaultTenantID).Normalized()
-		if tid.IsEmpty() {
-			tid = domain.DefaultTenantID
-		}
-		return readOne(tid)
-	}
-
-	var tenants []domain.Tenant
-	if err := s.workStore.System(ctx, func(sys system.Repos) error {
-		var listErr error
-		tenants, listErr = sys.Tenants.ListTenants(ctx)
-		return listErr
-	}); err != nil {
+	var ws domain.Workstream
+	err := s.workStore.Read(ctx, tenantID, func(repos store.Repos) error {
+		var getErr error
+		ws, getErr = repos.Execution.GetWorkstream(ctx, wsID)
+		return getErr
+	})
+	if err != nil {
 		return domain.Workstream{}, false
 	}
-	var matched domain.Workstream
-	matchCount := 0
-	for _, t := range tenants {
-		if t.Status != domain.TenantStatusActive {
-			continue
-		}
-		if ws, ok := readOne(t.ID); ok {
-			matched = ws
-			matchCount++
-			if matchCount > 1 {
-				// Fail closed on ambiguous workstream ID across tenants.
-				return domain.Workstream{}, false
-			}
-		}
-	}
-	return matched, matchCount == 1
+	return ws, true
 }
 
-func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, key string, query url.Values) (repo, baseBranch string, fromLedger, ok bool) {
+func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, tenantID domain.TenantID, key string, query url.Values) (repo, baseBranch string, fromLedger, ok bool) {
 	parts := strings.Split(key, "/")
 	switch {
 	case len(parts) == 2 && parts[1] == "seed.bundle":
 		wsID := parts[0]
 		qRepo := strings.TrimSpace(query.Get("repo"))
 		qBranch := strings.TrimSpace(query.Get("base_branch"))
-		if ws, found := s.lookupWorkstream(ctx, wsID); found {
+		if ws, found := s.lookupWorkstream(ctx, tenantID, wsID); found {
 			wsRepo := firstNonEmpty(
+				ws.Repository,
 				stringMetaVal(ws.Metadata, "repository"),
 				stringMetaVal(ws.Metadata, "repo"),
 			)
 			wsBranch := firstNonEmpty(
 				stringMetaVal(ws.Metadata, "base_branch"),
 				stringMetaVal(ws.Metadata, "branch"),
+				ws.Branch,
 			)
 			if wsRepo != "" {
 				repo = wsRepo
@@ -239,16 +250,46 @@ func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, key string, qu
 	}
 }
 
-func (s *onDemandBundleSeeder) repoAllowed(repo string) bool {
-	if len(s.cfg.ForgeRepos) == 0 {
-		return true
-	}
-	for _, raw := range s.cfg.ForgeRepos {
-		if strings.EqualFold(strings.TrimSpace(raw), repo) {
-			return true
+func (s *onDemandBundleSeeder) repoAllowed(ctx context.Context, tenantID domain.TenantID, repo string) bool {
+	if len(s.cfg.ForgeRepos) > 0 {
+		for _, raw := range s.cfg.ForgeRepos {
+			if strings.EqualFold(strings.TrimSpace(raw), repo) {
+				return true
+			}
 		}
 	}
-	return false
+	// Fail closed unless repo is explicitly registered in the verified tenant's
+	// DB repositories catalog. Never return true unconditionally.
+	if s.workStore == nil || tenantID.IsEmpty() {
+		return false
+	}
+	var allowed bool
+	_ = s.workStore.Read(ctx, tenantID, func(repos store.Repos) error {
+		recs, err := repos.Catalog.ListRepositories(ctx, store.RepositoryFilter{Limit: 1000})
+		if err != nil {
+			return err
+		}
+		for _, rec := range recs {
+			if strings.EqualFold(strings.TrimSpace(rec.Slug), repo) {
+				allowed = true
+				return nil
+			}
+		}
+		return nil
+	})
+	return allowed
+}
+
+func (s *onDemandBundleSeeder) resolveForgeToken() string {
+	if tok := strings.TrimSpace(s.cfg.ForgeToken); tok != "" {
+		return tok
+	}
+	if path := strings.TrimSpace(s.cfg.ForgeTokenFile); path != "" {
+		if raw, err := os.ReadFile(path); err == nil { // #nosec G304 -- operator-configured forge token file
+			return strings.TrimSpace(string(raw))
+		}
+	}
+	return ""
 }
 
 func (s *onDemandBundleSeeder) createBundle(ctx context.Context, repo, baseBranch string) (string, func(), error) {
@@ -266,7 +307,7 @@ func (s *onDemandBundleSeeder) createBundle(ctx context.Context, repo, baseBranc
 	defer cancel()
 
 	cloneArgs := []string{"-c", "core.askPass="}
-	if tok := strings.TrimSpace(s.cfg.ForgeToken); tok != "" && (strings.HasPrefix(cloneURL, "https://") || strings.HasPrefix(cloneURL, "http://")) {
+	if tok := s.resolveForgeToken(); tok != "" && (strings.HasPrefix(cloneURL, "https://") || strings.HasPrefix(cloneURL, "http://")) {
 		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
 		cloneArgs = append(cloneArgs, "-c", "http.extraHeader=Authorization: Basic "+basic)
 	}
