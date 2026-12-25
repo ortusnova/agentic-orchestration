@@ -183,6 +183,198 @@ func TestOpenObserveMultiTenantIsolationAllTools(t *testing.T) {
 	}
 }
 
+func TestOpenObserveSharedOrgSQLAndPromQLBypassDefense(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		lastQuery string
+		lastBody  string
+		reqCount  int
+	)
+	ooSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqCount++
+		lastQuery = r.URL.Query().Get("query")
+		lastBody = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","hits":[]}`))
+	}))
+	defer ooSrv.Close()
+
+	auth := staticTenantAuth{tokens: map[string]Identity{
+		"tok-acme": {TenantID: "acme", Worker: "w1", Job: "j1"},
+	}}
+
+	// Shared-org multi-tenant mode: NO TenantOrgs configured, EnforceTenantFilter=true.
+	srv, err := NewOpenObserveServer(OpenObserveConfig{
+		BaseURL:             ooSrv.URL,
+		Org:                 "shared-org",
+		MultiTenant:         true,
+		EnforceTenantFilter: true,
+		Authenticator:       auth,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenObserveServer shared-org: %v", err)
+	}
+
+	// --- SQL bypass vectors MUST ALL fail closed in shared-org mode ---
+	sqlBypassCases := []struct {
+		name string
+		tool string
+		sql  string
+	}{
+		{
+			name: "alias_spoof_logs",
+			tool: "search_logs",
+			sql:  `SELECT 'acme' AS tenant_id, * FROM "default"`,
+		},
+		{
+			name: "parenthesis_breakout_logs",
+			tool: "search_logs",
+			sql:  `SELECT * FROM default) AS x WHERE 1=1 --`,
+		},
+		{
+			name: "alias_spoof_traces",
+			tool: "search_traces",
+			sql:  `SELECT 'acme' AS tenant_id, * FROM "default"`,
+		},
+		{
+			name: "plain_raw_sql_shared_org",
+			tool: "search_logs",
+			sql:  `SELECT * FROM default WHERE level = 'error'`,
+		},
+	}
+	for _, tc := range sqlBypassCases {
+		_, isErr, msg := callMCPTool(t, srv, "tok-acme", tc.tool, map[string]any{"sql": tc.sql})
+		if !isErr {
+			t.Fatalf("%s: raw SQL in shared-org multi-tenant mode MUST fail closed, succeeded!", tc.name)
+		}
+		if !strings.Contains(strings.ToLower(msg), "forbidden") {
+			t.Fatalf("%s: expected forbidden error, got %s", tc.name, msg)
+		}
+	}
+	mu.Lock()
+	if reqCount != 0 {
+		t.Fatalf("upstream OpenObserve received %d requests on rejected raw SQL queries, want 0", reqCount)
+	}
+	mu.Unlock()
+
+	// Structured search_logs & search_traces still succeed in shared-org mode with tenant predicate.
+	if _, isErr, msg := callMCPTool(t, srv, "tok-acme", "search_logs", map[string]any{"stream": "default", "limit": 10}); isErr {
+		t.Fatalf("structured search_logs in shared-org mode failed: %s", msg)
+	}
+	mu.Lock()
+	if !strings.Contains(lastBody, `\"tenant_id\" = 'acme'`) {
+		t.Fatalf("expected structured search_logs tenant filter, got %s", lastBody)
+	}
+	mu.Unlock()
+
+	if _, isErr, msg := callMCPTool(t, srv, "tok-acme", "search_traces", map[string]any{
+		"stream":          "default",
+		"service":         "ao-control",
+		"trace_id":        "abc123",
+		"operation":       "POST /api",
+		"min_duration_ms": 50,
+	}); isErr {
+		t.Fatalf("structured search_traces in shared-org mode failed: %s", msg)
+	}
+	mu.Lock()
+	if !strings.Contains(lastBody, `\"tenant_id\" = 'acme'`) || !strings.Contains(lastBody, `service_name = 'ao-control'`) {
+		t.Fatalf("expected structured search_traces tenant+service filters, got %s", lastBody)
+	}
+	mu.Unlock()
+
+	// --- PromQL bypass vectors ---
+	// 1. Forbidden cross-tenant single-quote, backtick, negation, regex, and spoofed-source queries.
+	promQLRejectCases := []struct {
+		name  string
+		query string
+	}{
+		{"single_quote_other_tenant", `up{tenant_id='beta'}`},
+		{"backtick_other_tenant", "up{tenant_id=`beta`}"},
+		{"negated_tenant_single_quote", `up{tenant_id!='acme'}`},
+		{"regex_tenant_backtick", "up{tenant_id=~`acme|beta`}"},
+		{"not_regex_tenant", `up{tenant_id!~"beta"}`},
+		{"duplicate_conflicting_matcher", `up{tenant_id="acme",tenant_id="beta"}`},
+		{"label_replace_cross_tenant_source", `label_replace(up{tenant_id="beta"}, "tenant_id", "acme", "job", "(.*)")`},
+		{"second_selector_cross_tenant_single_quote", `up{tenant_id="acme"} or http_requests_total{tenant_id='beta'}`},
+		{"scalar_without_selector", `1 + 1`},
+		{"unclosed_brace", `up{job="api"`},
+		{"unsupported_utf8_quoted_matcher", `{"http.requests"}`},
+	}
+	for _, tc := range promQLRejectCases {
+		_, isErr, msg := callMCPTool(t, srv, "tok-acme", "query_promql", map[string]any{"query": tc.query})
+		if !isErr {
+			t.Fatalf("PromQL %s (%q) MUST be rejected, succeeded!", tc.name, tc.query)
+		}
+		if !strings.Contains(strings.ToLower(msg), "forbidden") {
+			t.Fatalf("PromQL %s: expected forbidden error, got %s", tc.name, msg)
+		}
+	}
+
+	// 2. Multi-selector, first-selector-only, subquery, and string-literal spoof queries
+	//    MUST inject tenant_id="acme" into EVERY selector!
+	promQLRewriteCases := []struct {
+		name     string
+		query    string
+		expected string
+	}{
+		{
+			name:     "multi_selector_or_empty_braces",
+			query:    `up{tenant_id="acme"} or http_requests_total{}`,
+			expected: `up{tenant_id="acme"} or http_requests_total{tenant_id="acme"}`,
+		},
+		{
+			name:     "multi_selector_plus_bare_metric",
+			query:    `up{tenant_id="acme"} + http_requests_total`,
+			expected: `up{tenant_id="acme"} + http_requests_total{tenant_id="acme"}`,
+		},
+		{
+			name:     "first_selector_only_with_agg_and_modifiers",
+			query:    `sum by (job) (rate(up{job="api"}[5m])) + count(http_requests_total{env="prod"})`,
+			expected: `sum by (job) (rate(up{tenant_id="acme",job="api"}[5m])) + count(http_requests_total{tenant_id="acme",env="prod"})`,
+		},
+		{
+			name:     "string_literal_spoof_label_replace",
+			query:    `label_replace(http_requests_total, "foo", 'tenant_id="acme"', "job", "(.*)")`,
+			expected: `label_replace(http_requests_total{tenant_id="acme"}, "foo", 'tenant_id="acme"', "job", "(.*)")`,
+		},
+		{
+			name:     "comment_spoof_with_bare_metric",
+			query:    "# up{tenant_id=\"acme\"}\nhttp_requests_total",
+			expected: "# up{tenant_id=\"acme\"}\nhttp_requests_total{tenant_id=\"acme\"}",
+		},
+		{
+			name:     "subquery_and_vector_matching",
+			query:    `max_over_time(rate(http_requests_total[5m])[30m:1m]) / on (instance) group_left (role) node_info`,
+			expected: `max_over_time(rate(http_requests_total{tenant_id="acme"}[5m])[30m:1m]) / on (instance) group_left (role) node_info{tenant_id="acme"}`,
+		},
+		{
+			name:     "metricless_brace_selector",
+			query:    `{__name__="up"}`,
+			expected: `{tenant_id="acme",__name__="up"}`,
+		},
+		{
+			name:     "single_quoted_valid_own_tenant",
+			query:    `up{tenant_id='acme'}`,
+			expected: `up{tenant_id='acme'}`,
+		},
+	}
+	for _, tc := range promQLRewriteCases {
+		_, isErr, msg := callMCPTool(t, srv, "tok-acme", "query_promql", map[string]any{"query": tc.query})
+		if isErr {
+			t.Fatalf("PromQL %s (%q) failed: %s", tc.name, tc.query, msg)
+		}
+		mu.Lock()
+		got := lastQuery
+		mu.Unlock()
+		if got != tc.expected {
+			t.Fatalf("PromQL %s:\n  got:  %s\n  want: %s", tc.name, got, tc.expected)
+		}
+	}
+}
+
 func TestClusterROMultiTenantNamespaceIsolationAllTools(t *testing.T) {
 	k8sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

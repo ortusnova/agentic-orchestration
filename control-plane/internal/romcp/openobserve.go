@@ -511,49 +511,492 @@ func (c *openObserveClient) resolveStream(id Identity, defaultStream string, arg
 	return stream, nil
 }
 
-// enforcePromQLTenantPredicate injects or enforces a tenant label predicate on
-// PromQL queries in multi-tenant mode, rejecting explicit cross-tenant label
-// selectors fail-closed.
+// enforcePromQLTenantPredicate parses and rewrites PromQL queries in
+// multi-tenant mode so EVERY vector selector (metric{...}, {...}, and bare
+// metric names) is bound to exact `<tenantLabelField>="<tenantID>"` and any
+// conflicting/cross-tenant/regex/negated matcher (including single-quoted and
+// backtick strings) is rejected fail-closed.
 func (c *openObserveClient) enforcePromQLTenantPredicate(query, tenantID string) (string, error) {
 	if !c.multiTenant || tenantID == "" {
 		return query, nil
 	}
-	// Reject any existing tenant label matcher targeting another tenant or regex negation.
-	reExistingTenant := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(c.tenantLabelField) + `\s*(=~|!=|!~|=)\s*"([^"]*)"`)
-	matches := reExistingTenant.FindAllStringSubmatch(query, -1)
-	for _, m := range matches {
-		op, val := m[1], m[2]
-		if op != "=" || val != tenantID {
-			return "", fmt.Errorf("%w: PromQL query attempts to select %s outside tenant %q", ErrForbidden, c.tenantLabelField, tenantID)
+	tokens, err := tokenizePromQL(query)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid PromQL in multi-tenant mode: %v", ErrForbidden, err)
+	}
+	if len(tokens) == 0 {
+		return "", fmt.Errorf("%w: empty PromQL query", ErrBadArgs)
+	}
+
+	type promEdit struct {
+		start int
+		end   int
+		text  string
+	}
+	var edits []promEdit
+	selectorCount := 0
+	parenDepth := 0
+	matcherText := fmt.Sprintf(`%s="%s"`, c.tenantLabelField, tenantID)
+
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch tok.kind {
+		case promTokLParen:
+			parenDepth++
+		case promTokRParen:
+			parenDepth--
+			if parenDepth < 0 {
+				return "", fmt.Errorf("%w: unbalanced ')' in PromQL query", ErrForbidden)
+			}
+		case promTokLBrack:
+			// Range vector or subquery duration: [5m] or [30m:1m]. Only durations,
+			// numbers, and ':' are allowed inside brackets.
+			j := i + 1
+			for j < len(tokens) && tokens[j].kind != promTokRBrack {
+				if tokens[j].kind != promTokNumber && (tokens[j].kind != promTokOp || tokens[j].raw != ":") {
+					return "", fmt.Errorf("%w: unsupported token %q inside PromQL range/subquery brackets", ErrForbidden, tokens[j].raw)
+				}
+				j++
+			}
+			if j >= len(tokens) {
+				return "", fmt.Errorf("%w: unclosed '[' in PromQL query", ErrForbidden)
+			}
+			i = j
+		case promTokRBrack:
+			return "", fmt.Errorf("%w: unexpected ']' in PromQL query", ErrForbidden)
+		case promTokRBrace:
+			return "", fmt.Errorf("%w: unexpected '}' in PromQL query", ErrForbidden)
+		case promTokLBrace:
+			endIdx := i + 1
+			for endIdx < len(tokens) && tokens[endIdx].kind != promTokRBrace {
+				if tokens[endIdx].kind == promTokLBrace {
+					return "", fmt.Errorf("%w: nested '{' inside PromQL selector", ErrForbidden)
+				}
+				endIdx++
+			}
+			if endIdx >= len(tokens) {
+				return "", fmt.Errorf("%w: unclosed '{' in PromQL selector", ErrForbidden)
+			}
+			inner := tokens[i+1 : endIdx]
+			hasExactTenant, matcherCount, err := validatePromQLLabelMatchers(inner, c.tenantLabelField, tenantID)
+			if err != nil {
+				return "", err
+			}
+			selectorCount++
+			if !hasExactTenant {
+				if matcherCount == 0 {
+					edits = append(edits, promEdit{start: tok.start, end: tok.end, text: "{" + matcherText})
+				} else {
+					edits = append(edits, promEdit{start: tok.start, end: tok.end, text: "{" + matcherText + ","})
+				}
+			}
+			i = endIdx
+		case promTokIdent:
+			lower := strings.ToLower(tok.raw)
+			// Skip modifier clauses that carry a parenthesized label list:
+			// by (...), without (...), on (...), ignoring (...), group_left (...), group_right (...).
+			if isPromQLModifierKeyword(lower) {
+				if i+1 < len(tokens) && tokens[i+1].kind == promTokLParen {
+					j := i + 2
+					for j < len(tokens) && tokens[j].kind != promTokRParen {
+						if tokens[j].kind != promTokIdent && tokens[j].kind != promTokComma {
+							return "", fmt.Errorf("%w: invalid token %q inside PromQL %s(...) label list", ErrForbidden, tokens[j].raw, lower)
+						}
+						j++
+					}
+					if j >= len(tokens) {
+						return "", fmt.Errorf("%w: unclosed '(' in PromQL %s(...) label list", ErrForbidden, lower)
+					}
+					i = j
+				}
+				continue
+			}
+			if isPromQLKeyword(lower) {
+				continue
+			}
+			// Aggregation operator followed by "by"/"without" (e.g. "sum by (job) (...)").
+			if isPromQLAggOperator(lower) && i+1 < len(tokens) && tokens[i+1].kind == promTokIdent {
+				nextLower := strings.ToLower(tokens[i+1].raw)
+				if nextLower == "by" || nextLower == "without" {
+					continue
+				}
+			}
+			// Function or aggregation call: ident(...)
+			if i+1 < len(tokens) && tokens[i+1].kind == promTokLParen {
+				continue
+			}
+			// Metric name with explicit brace selector: ident{...} (handled on next token).
+			if i+1 < len(tokens) && tokens[i+1].kind == promTokLBrace {
+				continue
+			}
+			// Bare metric vector selector: rewrite ident -> ident{tenant_id="<tid>"}.
+			selectorCount++
+			edits = append(edits, promEdit{
+				start: tok.start,
+				end:   tok.end,
+				text:  tok.raw + "{" + matcherText + "}",
+			})
 		}
 	}
-	if len(matches) > 0 {
+	if parenDepth != 0 {
+		return "", fmt.Errorf("%w: unbalanced '(' in PromQL query", ErrForbidden)
+	}
+	if selectorCount == 0 {
+		return "", fmt.Errorf("%w: PromQL query in multi-tenant mode must include at least one metric selector scoped to %s", ErrForbidden, matcherText)
+	}
+	if len(edits) == 0 {
 		return query, nil
 	}
-	// Inject tenant matcher into the first selector block if present, or wrap
-	// bare metric name selectors with {tenant_id="<tid>"}.
-	matcher := fmt.Sprintf(`%s="%s"`, c.tenantLabelField, tenantID)
-	if idx := strings.IndexByte(query, '{'); idx >= 0 {
-		if idx+1 < len(query) && query[idx+1] == '}' {
-			return query[:idx+1] + matcher + query[idx+1:], nil
+	var b strings.Builder
+	cursor := 0
+	for _, ed := range edits {
+		b.WriteString(query[cursor:ed.start])
+		b.WriteString(ed.text)
+		cursor = ed.end
+	}
+	b.WriteString(query[cursor:])
+	return b.String(), nil
+}
+
+type promTokenKind int
+
+const (
+	promTokIdent promTokenKind = iota
+	promTokString
+	promTokNumber
+	promTokLBrace
+	promTokRBrace
+	promTokLParen
+	promTokRParen
+	promTokLBrack
+	promTokRBrack
+	promTokComma
+	promTokOp
+)
+
+type promToken struct {
+	kind  promTokenKind
+	raw   string
+	val   string
+	start int
+	end   int
+}
+
+func tokenizePromQL(src string) ([]promToken, error) {
+	var out []promToken
+	n := len(src)
+	i := 0
+	for i < n {
+		ch := src[i]
+		// Skip whitespace.
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
 		}
-		return query[:idx+1] + matcher + "," + query[idx+1:], nil
+		// Skip PromQL line comments (# ...).
+		if ch == '#' {
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Double-quoted string literal.
+		if ch == '"' {
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < n {
+				c := src[i]
+				i++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated double-quoted string at offset %d", start)
+			}
+			raw := src[start:i]
+			val, err := strconv.Unquote(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid double-quoted string at offset %d: %w", start, err)
+			}
+			out = append(out, promToken{kind: promTokString, raw: raw, val: val, start: start, end: i})
+			continue
+		}
+		// Single-quoted string literal.
+		if ch == '\'' {
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < n {
+				c := src[i]
+				i++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '\'' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated single-quoted string at offset %d", start)
+			}
+			raw := src[start:i]
+			val, err := unquotePromSingleString(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid single-quoted string at offset %d: %w", start, err)
+			}
+			out = append(out, promToken{kind: promTokString, raw: raw, val: val, start: start, end: i})
+			continue
+		}
+		// Backtick raw string literal (no escape processing).
+		if ch == '`' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if src[i] == '`' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated backtick string at offset %d", start)
+			}
+			raw := src[start:i]
+			out = append(out, promToken{kind: promTokString, raw: raw, val: raw[1 : len(raw)-1], start: start, end: i})
+			continue
+		}
+		// Number or duration literal (starts with digit, or '.' followed by digit).
+		if (ch >= '0' && ch <= '9') || (ch == '.' && i+1 < n && src[i+1] >= '0' && src[i+1] <= '9') {
+			start := i
+			if ch == '0' && i+1 < n && (src[i+1] == 'x' || src[i+1] == 'X') {
+				i += 2
+				for i < n && isHexDigit(src[i]) {
+					i++
+				}
+			} else {
+				for i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] == '.' || src[i] == '_') {
+					i++
+				}
+				if i < n && (src[i] == 'e' || src[i] == 'E') {
+					i++
+					if i < n && (src[i] == '+' || src[i] == '-') {
+						i++
+					}
+					for i < n && src[i] >= '0' && src[i] <= '9' {
+						i++
+					}
+				} else {
+					// Optional compound PromQL duration suffix such as 5m, 1h30m, 500ms.
+					for i < n && ((src[i] >= '0' && src[i] <= '9') || (src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+						i++
+					}
+				}
+			}
+			out = append(out, promToken{kind: promTokNumber, raw: src[start:i], start: start, end: i})
+			continue
+		}
+		// Identifier / metric name (may include ':' for recording rules, except
+		// standalone ':' or ':1m' subquery step where ':' is an operator).
+		if isPromIdentStart(ch) {
+			start := i
+			if ch == ':' && (i+1 >= n || !isPromIdentStart(src[i+1])) {
+				i++
+				out = append(out, promToken{kind: promTokOp, raw: ":", start: start, end: i})
+				continue
+			}
+			i++
+			for i < n && isPromIdentContinue(src[i]) {
+				i++
+			}
+			out = append(out, promToken{kind: promTokIdent, raw: src[start:i], start: start, end: i})
+			continue
+		}
+		// Two-character operators.
+		if i+1 < n {
+			two := src[i : i+2]
+			switch two {
+			case "=~", "!~", "!=", "==", "<=", ">=":
+				out = append(out, promToken{kind: promTokOp, raw: two, start: i, end: i + 2})
+				i += 2
+				continue
+			}
+		}
+		// Single-character delimiters and operators.
+		start := i
+		i++
+		switch ch {
+		case '{':
+			out = append(out, promToken{kind: promTokLBrace, raw: "{", start: start, end: i})
+		case '}':
+			out = append(out, promToken{kind: promTokRBrace, raw: "}", start: start, end: i})
+		case '(':
+			out = append(out, promToken{kind: promTokLParen, raw: "(", start: start, end: i})
+		case ')':
+			out = append(out, promToken{kind: promTokRParen, raw: ")", start: start, end: i})
+		case '[':
+			out = append(out, promToken{kind: promTokLBrack, raw: "[", start: start, end: i})
+		case ']':
+			out = append(out, promToken{kind: promTokRBrack, raw: "]", start: start, end: i})
+		case ',':
+			out = append(out, promToken{kind: promTokComma, raw: ",", start: start, end: i})
+		case '=', '<', '>', '+', '-', '*', '/', '%', '^', '@':
+			out = append(out, promToken{kind: promTokOp, raw: string(ch), start: start, end: i})
+		default:
+			return nil, fmt.Errorf("unexpected character %q at offset %d", ch, start)
+		}
 	}
-	if reSafeIdent.MatchString(strings.TrimSpace(query)) {
-		return strings.TrimSpace(query) + "{" + matcher + "}", nil
+	return out, nil
+}
+
+func unquotePromSingleString(raw string) (string, error) {
+	if len(raw) < 2 || raw[0] != '\'' || raw[len(raw)-1] != '\'' {
+		return "", fmt.Errorf("malformed single-quoted string")
 	}
-	return "", fmt.Errorf("%w: PromQL query in multi-tenant mode must include %s selector", ErrForbidden, matcher)
+	inner := raw[1 : len(raw)-1]
+	// Convert single-quoted PromQL literal to Go double-quoted literal so
+	// strconv.Unquote decodes all escapes (\n, \xNN, \uNNNN, \UNNNNNNNN, octal)
+	// identically to PromQL.
+	var b strings.Builder
+	b.Grow(len(inner) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' && i+1 < len(inner) {
+			next := inner[i+1]
+			if next == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			b.WriteByte('\\')
+			b.WriteByte(next)
+			i++
+			continue
+		}
+		if c == '"' {
+			b.WriteString(`\"`)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	return strconv.Unquote(b.String())
+}
+
+func isPromIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == ':'
+}
+
+func isPromIdentContinue(ch byte) bool {
+	return isPromIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+func isHexDigit(ch byte) bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+func isPromQLModifierKeyword(lower string) bool {
+	switch lower {
+	case "by", "without", "on", "ignoring", "group_left", "group_right":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPromQLKeyword(lower string) bool {
+	switch lower {
+	case "and", "or", "unless", "bool", "offset", "atan2", "inf", "nan":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPromQLAggOperator(lower string) bool {
+	switch lower {
+	case "sum", "min", "max", "avg", "group", "stddev", "stdvar", "count",
+		"count_values", "bottomk", "topk", "quantile", "limitk", "limit_ratio":
+		return true
+	default:
+		return false
+	}
+}
+
+func validatePromQLLabelMatchers(inner []promToken, tenantLabelField, tenantID string) (hasExactTenant bool, matcherCount int, err error) {
+	i := 0
+	for i < len(inner) {
+		if inner[i].kind != promTokIdent || strings.Contains(inner[i].raw, ":") {
+			return false, 0, fmt.Errorf("%w: unsupported PromQL label matcher starting with %q", ErrForbidden, inner[i].raw)
+		}
+		if i+2 >= len(inner) {
+			return false, 0, fmt.Errorf("%w: incomplete PromQL label matcher for %q", ErrForbidden, inner[i].raw)
+		}
+		labelName := inner[i].raw
+		opTok := inner[i+1]
+		valTok := inner[i+2]
+		if opTok.kind != promTokOp || (opTok.raw != "=" && opTok.raw != "!=" && opTok.raw != "=~" && opTok.raw != "!~") {
+			return false, 0, fmt.Errorf("%w: unsupported PromQL matcher operator %q", ErrForbidden, opTok.raw)
+		}
+		if valTok.kind != promTokString {
+			return false, 0, fmt.Errorf("%w: PromQL matcher value for %q must be a string literal", ErrForbidden, labelName)
+		}
+		if strings.EqualFold(labelName, tenantLabelField) {
+			if opTok.raw != "=" || valTok.val != tenantID {
+				return false, 0, fmt.Errorf("%w: PromQL query attempts to select %s outside tenant %q", ErrForbidden, tenantLabelField, tenantID)
+			}
+			hasExactTenant = true
+		}
+		matcherCount++
+		i += 3
+		if i < len(inner) {
+			if inner[i].kind != promTokComma {
+				return false, 0, fmt.Errorf("%w: expected ',' between PromQL label matchers, got %q", ErrForbidden, inner[i].raw)
+			}
+			i++
+		}
+	}
+	return hasExactTenant, matcherCount, nil
 }
 
 func (c *openObserveClient) enforceSQLTenantPredicate(sqlQuery, tenantID string) (string, error) {
 	if !c.multiTenant || tenantID == "" {
 		return sqlQuery, nil
 	}
+	// In multi-tenant shared-org mode, arbitrary raw SQL cannot be safely
+	// isolated via subquery wrapping (e.g. alias spoofing `SELECT 'tenant-a' AS
+	// tenant_id, * FROM default` or parenthesis breakouts). Fail closed and
+	// require structured search parameters or dedicated per-tenant OpenObserve
+	// orgs configured via TenantOrgs.
+	if len(c.tenantOrgs[tenantID]) == 0 {
+		return "", fmt.Errorf("%w: raw SQL queries are forbidden in multi-tenant shared-org mode; use structured search parameters or configure dedicated per-tenant orgs", ErrForbidden)
+	}
 	if regexp.MustCompile(`(?i)\bunion\b`).MatchString(sqlQuery) {
 		return "", fmt.Errorf("%w: UNION SQL queries are forbidden in multi-tenant mode", ErrForbidden)
 	}
-	// Wrap the read-only SELECT so the tenant predicate ALWAYS filters the
-	// result set even if caller SQL contains complex OR clauses.
+	// Wrap the read-only SELECT inside the tenant's dedicated org so the tenant
+	// predicate filters results consistently.
 	return fmt.Sprintf(`SELECT * FROM (%s) AS _ao_tenant_scope WHERE "%s" = '%s'`,
 		strings.TrimSpace(sqlQuery),
 		strings.ReplaceAll(c.tenantLabelField, `"`, `""`),
