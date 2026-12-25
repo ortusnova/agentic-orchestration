@@ -74,6 +74,8 @@ spec:
             - --port
             - "8090"
             - --multi-tenant
+            - --index-config
+            - /etc/org-context/sources.json
           env:
             - name: ORG_CONTEXT_MULTI_TENANT
               value: "true"
