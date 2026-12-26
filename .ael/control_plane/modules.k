@@ -431,8 +431,9 @@ ext.Module("ao_cli") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "Standalone Go Operator CLI (ao)"
-    statement = "Thin operator HTTP/SSE/WS/stdio CLI client (login, goal, inbox, spec-prs, usage, approve/reject, attach, session, auth, acp-proxy, and mcp-serve) talking strictly to control_api and OIDC IdP over the wire."
+    statement = "Thin operator HTTP/SSE/WS/stdio CLI client (login, goal, inbox, spec-prs, usage, approve/reject, attach, session, auth, acp-proxy, mcp-serve, telemetry-proxy, doctor, config) reading declarative defaults from $XDG_CONFIG_HOME/ao/config.yml and talking strictly to control_api and OIDC IdP over the wire."
     runtime = "go_cli"
+    preserves = [ref.invariant("always_multitenant_single_config_plane")]
     uses = [
         ael.Use(ref.component("idp")) { purpose = "Authenticate human operators via RFC 8628 OIDC Device Authorization Grant or PKCE." }
     ]
@@ -454,8 +455,12 @@ ext.Module("ao_control_cli") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "Unified Control-Plane Binary (ao-control)"
-    statement = "Modular-monolith composition binary uniting control (:8793), pure egress (:7691), and ACP gateway (:7692) roles via --role=all|control|egress|acp, with pre-flag egress.CredentialCommand and probe fast-paths."
+    statement = "Modular-monolith composition binary uniting control (:8793), pure egress (:7691), and ACP gateway (:7692) roles via --role=all|control|egress|acp, with in-process pre-HTTP server admin commands (install, migrate, probe) and egress.CredentialCommand fast-paths."
     runtime = "go_binary"
+    preserves = [
+        ref.invariant("injectable_core_services_and_pre_http_install"),
+        ref.invariant("always_multitenant_single_config_plane"),
+    ]
     implements = [
         ref.interface("control_api"),
         ref.interface("egress_proxy"),

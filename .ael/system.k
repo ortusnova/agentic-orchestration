@@ -404,6 +404,29 @@ ael.Invariant("write_to_effect_control_plane_wiring") {
     ]
 }
 
+ael.Invariant("injectable_core_services_and_pre_http_install") {
+    title = "Injectable Core Domain Services, DDL-Only Migrations & Pre-HTTP Install"
+    statement = "Domain business logic lives in DI-injectable, transport-agnostic core services shared by both thin api_http controllers and in-process ao_control_cli install/admin commands (zero HTTP calls from server/install CLI). SQL migrations are strictly DDL-only (zero seeded tenant/user rows); pre-network ao-control install atomically creates the sole immutable is_platform_admin=true superadmin platform tenant (DB partial unique index + immutability trigger); and ao-control fails closed on HTTP startup if no superadmin platform tenant exists."
+    category = "security"
+    scope = [
+        ref.component("ao_control_cli"),
+        ref.component("api_http"),
+        ref.component("api_store_system"),
+        ref.component("api_store_tenant"),
+    ]
+}
+
+ael.Invariant("always_multitenant_single_config_plane") {
+    title = "Always Multi-Tenant & Single Configuration Plane"
+    statement = "ao executes one always-multi-tenant code path with zero single-tenant mode toggle or if !MultiTenant static-flag/ConfigMap fallbacks; all tenant/domain configuration lives strictly in the database, and remote ao workstation CLIs read installation defaults from $XDG_CONFIG_HOME/ao/config.yml with zero infrastructure-repo coupling."
+    category = "consistency"
+    scope = [
+        ref.component("ao_control_cli"),
+        ref.component("api_http"),
+        ref.component("ao_cli"),
+    ]
+}
+
 # ============================================================================
 # Core States & End-to-End Flows
 # ============================================================================
@@ -592,6 +615,25 @@ ael.Decision("multi_tenant_uow_store") {
     }
 }
 
+ael.Decision("injectable_core_services_and_always_multitenant_install") {
+    title = "Injectable Core Domain Services, Always Multi-Tenant & Pre-HTTP Install"
+    statement = "Extract tenant, onboarding, and catalog business logic out of HTTP handlers into DI-injectable transport-agnostic core services shared by both thin api_http controllers and in-process ao-control install/admin commands; keep SQL migrations strictly DDL-only (no seeded default tenant); enforce a single immutable is_platform_admin=true superadmin platform tenant via DB partial unique index + trigger and fail-closed HTTP startup; and delete the MultiTenant bool mode toggle."
+    rationale = "Eliminates split-brain if !MultiTenant branches (299 references across 59 files), removes HTTP chicken-and-egg install races before network exposure, keeps migrations pure DDL, and upholds the invisible_core / di_boundaries ontology."
+    governs = [
+        ref.component("ao_control_cli"),
+        ref.component("api_http"),
+        ref.component("api_store_system"),
+        ref.component("api_store_tenant"),
+        ref.component("ao_cli"),
+    ]
+    rejected_alternatives = {
+        business_logic_in_http_handlers = "Embedding tenant/catalog/onboarding transactions directly in net/http handlers forces admin/install CLIs to duplicate logic or make HTTP calls."
+        http_based_install_cli = "Bootstrapping the first superadmin tenant over live HTTP creates an unauthenticated first-caller hijack race before the database is initialized."
+        seed_default_tenant_in_sql_migration = "Seeding tenant rows inside SQL schema migrations conflates DDL with environment data and silently claims the first-tenant slot."
+        single_tenant_mode_flag = "Maintaining a MultiTenant bool flag breeds divergent if !MultiTenant auth and static-flag bypasses; a single-org install is simply a multi-tenant deployment with one superadmin platform tenant."
+    }
+}
+
 # ============================================================================
 # External Package Bindings (Enforce External Forbids Mechanically)
 # ============================================================================
@@ -748,6 +790,26 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
     unverified = [
         impl.Gap {
             reason = "provider_routes: table and /api/v1/catalog/provider-routes CRUD exist in api_store_tenant/api_http, but neither cp_egress nor acp_gateway consumes provider_routes at runtime yet (tracked for Part 2 via an explicit ports contract respecting Invariant 11)."
+        }
+    ]
+}
+
+impl.Bind(ref.invariant("injectable_core_services_and_pre_http_install")) {
+    unverified = [
+        impl.Gap {
+            reason = "Stage 2: extract injectable control-plane/internal/api/service (TenantService, CatalogService, OnboardingService) shared by thin api_http controllers and in-process ao-control install, remove 'default' tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
+        }
+    ]
+}
+
+impl.Bind(ref.invariant("always_multitenant_single_config_plane")) {
+    verified_by = [
+        impl.symbol("TestSingleConfigurationPlaneContract"),
+        impl.symbol("TestLoadClientConfig_XDGAndPrecedence"),
+    ]
+    unverified = [
+        impl.Gap {
+            reason = "Stage 2: delete the legacy MultiTenant bool toggle and remaining if !MultiTenant branches across control-plane/ and switch homelab-estate to always-multi-tenant."
         }
     ]
 }

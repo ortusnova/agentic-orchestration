@@ -18,6 +18,20 @@
         }
       }
     },
+    "invariant.always_multitenant_single_config_plane": {
+      "verifier_symbols": {
+        "control-plane::cmd::ao-control::single_config_plane_test::TestSingleConfigurationPlaneContract": {
+          "file": "control-plane/cmd/ao-control/single_config_plane_test.go",
+          "signature_hash": "d91f5c626720c1e16cdf09488e06221a8a3d399ca605c42e4111ffe4ae13ab13",
+          "body_hash": "5d076f2cf3f29154bf226ccf215a0d939122b4771d09b0d7593b1e283ed697d6"
+        },
+        "control-plane::internal::aocli::config_test::TestLoadClientConfig_XDGAndPrecedence": {
+          "file": "control-plane/internal/aocli/config_test.go",
+          "signature_hash": "825719f5605d0338e29ec9b6c10cef8c7b5b80fb0a4b13905efe8bf6b6c1dc15",
+          "body_hash": "0f2ab2625f48205f8c673febc54544d4629fc9653fe2828261e2c4ec480da335"
+        }
+      }
+    },
     "invariant.cirehearsal_execution_logs_captured": {
       "verifier_symbols": {
         "control-plane::internal::cirehearsal::cirehearsal_test::TestPollerStreamsLiveProgressAndHatchetLogsToCheckRun": {
