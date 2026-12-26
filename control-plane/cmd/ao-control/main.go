@@ -280,7 +280,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			return err
 		}
 		egCfg := cfg
-		egCfg.Egress.MultiTenant = cfg.MultiTenant
+		egCfg.Egress.MultiTenant = true
 		if strings.TrimSpace(egCfg.Egress.DefaultTenantID) == "" {
 			egCfg.Egress.DefaultTenantID = cfg.DefaultTenantID
 		}

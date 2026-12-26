@@ -397,6 +397,10 @@ func findRuntimeRepoMethodConsumers(pkgs []*packages.Package) map[string]map[str
 //     (internal/admin) must never import or reference net/http or api/http.
 //   - ForgeSync must never wire deprecated static ForgeRepos or gate tenant
 //     catalog polling on MultiTenant.
+//   - cmd/ao-control must execute one always-multi-tenant code path: zero
+//     MultiTenant/multiTenant/ForgeRepos fields or parameters, and every wired
+//     config struct with a MultiTenant or RequireTenant bool field must set it
+//     to constant true.
 func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 
@@ -422,6 +426,7 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 	for _, pkg := range pkgs {
 		isStorePkg := pkg.PkgPath == apiStorePkgPath
 		isRepoPkg := pkg.PkgPath == tenantStorePath || pkg.PkgPath == systemStorePath
+		isAOControlPkg := pkg.PkgPath == aoControlPkg
 		isCoreServiceOrAdmin := pkg.PkgPath == apiServicePath ||
 			strings.HasPrefix(pkg.PkgPath, apiServicePath+"/") ||
 			pkg.PkgPath == adminPkgPath ||
@@ -462,6 +467,29 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 				if p == "net/http" || strings.HasPrefix(p, "net/http/") || p == apiHTTPPkgPath {
 					pos := pkg.Fset.Position(id.Pos())
 					violations = append(violations, pos.String()+": forbidden transport type/symbol reference "+p+"."+obj.Name())
+				}
+			}
+		}
+
+		// 2b. Enforce always-multi-tenant in cmd/ao-control: forbid any struct
+		// field named MultiTenant/multiTenant/ForgeRepos.
+		if isAOControlPkg {
+			for _, name := range pkg.Types.Scope().Names() {
+				obj := pkg.Types.Scope().Lookup(name)
+				tn, ok := obj.(*types.TypeName)
+				if !ok {
+					continue
+				}
+				st, ok := tn.Type().Underlying().(*types.Struct)
+				if !ok {
+					continue
+				}
+				for f := range st.Fields() {
+					switch f.Name() {
+					case "MultiTenant", "multiTenant", "ForgeRepos":
+						pos := pkg.Fset.Position(f.Pos())
+						violations = append(violations, pos.String()+": always-multi-tenant violation: "+name+"."+f.Name()+" is forbidden in cmd/ao-control")
+					}
 				}
 			}
 		}
@@ -522,12 +550,84 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 						}
 					}
 
+					// 5b. Always-multi-tenant guard in cmd/ao-control: any populated wired
+					// config struct containing MultiTenant or RequireTenant bool fields
+					// MUST set them explicitly to constant true.
+					if isAOControlPkg && len(node.Elts) > 0 {
+						if named, ok := namedStructType(pkg.TypesInfo.TypeOf(node)); ok {
+							if st, ok := named.Underlying().(*types.Struct); ok {
+								requiredTrue := make(map[string]bool)
+								for f := range st.Fields() {
+									if (f.Name() == "MultiTenant" || f.Name() == "RequireTenant") && isBoolType(f.Type()) {
+										requiredTrue[f.Name()] = false
+									}
+								}
+								if len(requiredTrue) > 0 {
+									for _, elt := range node.Elts {
+										kv, ok := elt.(*ast.KeyValueExpr)
+										if !ok {
+											continue
+										}
+										keyIdent, ok := kv.Key.(*ast.Ident)
+										if !ok {
+											continue
+										}
+										if _, tracked := requiredTrue[keyIdent.Name]; tracked {
+											if evalBoolConstantTrue(pkg.TypesInfo, kv.Value) {
+												requiredTrue[keyIdent.Name] = true
+											} else {
+												pos := pkg.Fset.Position(kv.Pos())
+												violations = append(violations, pos.String()+": always-multi-tenant violation: "+named.Obj().Name()+"."+keyIdent.Name+" must be constant true")
+												requiredTrue[keyIdent.Name] = true
+											}
+										}
+									}
+									for _, fieldName := range sortedKeys(requiredTrue) {
+										if !requiredTrue[fieldName] {
+											pos := pkg.Fset.Position(node.Pos())
+											violations = append(violations, pos.String()+": always-multi-tenant violation: "+named.Obj().Name()+" omits "+fieldName+": true")
+										}
+									}
+								}
+							}
+						}
+					}
+
+				case *ast.AssignStmt:
+					// 5c. Any assignment to .MultiTenant / .RequireTenant in cmd/ao-control
+					// must assign constant true.
+					if isAOControlPkg && len(node.Lhs) == len(node.Rhs) {
+						for i, lhs := range node.Lhs {
+							sel, ok := lhs.(*ast.SelectorExpr)
+							if !ok {
+								continue
+							}
+							if sel.Sel.Name == "MultiTenant" || sel.Sel.Name == "RequireTenant" {
+								if !evalBoolConstantTrue(pkg.TypesInfo, node.Rhs[i]) {
+									pos := pkg.Fset.Position(node.Pos())
+									violations = append(violations, pos.String()+": always-multi-tenant violation: assignment to ."+sel.Sel.Name+" must be constant true")
+								}
+							}
+						}
+					}
+
 				case *ast.FuncDecl:
 					// 6. ForgeSyncService.HasDynamicTargets must not gate on multiTenant.
 					if pkg.PkgPath == apiHTTPPkgPath && node.Name.Name == "HasDynamicTargets" && node.Body != nil {
 						if referencesFieldNamed(node.Body, "multiTenant") {
 							pos := pkg.Fset.Position(node.Pos())
 							violations = append(violations, pos.String()+": ForgeSyncService.HasDynamicTargets must not gate DB tenant catalog on multiTenant")
+						}
+					}
+					// 6b. Forbid multiTenant/MultiTenant parameters in cmd/ao-control.
+					if isAOControlPkg && node.Type != nil && node.Type.Params != nil {
+						for _, field := range node.Type.Params.List {
+							for _, ident := range field.Names {
+								if ident.Name == "multiTenant" || ident.Name == "MultiTenant" {
+									pos := pkg.Fset.Position(ident.Pos())
+									violations = append(violations, pos.String()+": always-multi-tenant violation: parameter "+ident.Name+" is forbidden in cmd/ao-control")
+								}
+							}
 						}
 					}
 				}
@@ -657,6 +757,19 @@ func evalStringConstant(info *types.Info, expr ast.Expr) (string, bool) {
 		return "", false
 	}
 	return constant.StringVal(tv.Value), true
+}
+
+func evalBoolConstantTrue(info *types.Info, expr ast.Expr) bool {
+	tv, ok := info.Types[expr]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+		return false
+	}
+	return constant.BoolVal(tv.Value)
+}
+
+func isBoolType(t types.Type) bool {
+	basic, ok := t.Underlying().(*types.Basic)
+	return ok && basic.Kind() == types.Bool
 }
 
 func extractReferencedHandlers(info *types.Info, expr ast.Expr) []*types.Func {

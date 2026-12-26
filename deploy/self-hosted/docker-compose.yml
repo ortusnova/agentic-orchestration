@@ -53,7 +53,6 @@ services:
       - -egress-listen=0.0.0.0:7691
       - -acp-listen=0.0.0.0:7692
       - -deploy-env=self-hosted
-      - -multi-tenant=${AO_MULTI_TENANT:-true}
       - -default-tenant-id=${AO_DEFAULT_TENANT_ID:-default}
       - -sqlite-path=/var/lib/ao-control/ao.db
       - -bundles-dir=/var/lib/ao-control/bundles

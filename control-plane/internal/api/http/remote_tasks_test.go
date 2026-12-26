@@ -70,6 +70,7 @@ func newTestStore(t *testing.T) *store.Store {
 		t.Fatalf("store.Open failed: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 	return st
 }
 

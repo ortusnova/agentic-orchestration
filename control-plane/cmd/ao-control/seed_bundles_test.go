@@ -76,9 +76,10 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	}
 
 	h, err := bundles.NewHandler(bundles.HandlerConfig{
-		Store:        bStore,
-		AuthTokens:   []string{"test-bundle-tok"},
-		SeedOnDemand: seeder.Seed,
+		Store:               bStore,
+		AuthTokens:          []string{"test-bundle-tok"},
+		StaticTokenTenantID: string(domain.DefaultTenantID),
+		SeedOnDemand:        seeder.Seed,
 	})
 	if err != nil {
 		t.Fatalf("bundles.NewHandler: %v", err)
@@ -124,19 +125,20 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	runTestGit(t, dstRepo, "fetch", "-q", "--update-head-ok", bundleFile, "+refs/*:refs/*")
 
 	// 2. Query-param repo not registered in tenant DB catalog is refused fail-closed.
+	tenantCtx := bundles.ContextWithTenant(ctx, string(domain.DefaultTenantID))
 	q := url.Values{"repo": {"evil/repo"}, "base_branch": {"main"}}
-	if _, err := seeder.Seed(ctx, "ws-unlisted/seed.bundle", q); err == nil {
+	if _, err := seeder.Seed(tenantCtx, "ws-unlisted/seed.bundle", q); err == nil {
 		t.Fatal("expected unregistered repo to fail closed")
 	}
 
 	// 3. Non-seed snapshot key returns (false, nil) so 404 is preserved.
-	if seeded, err := seeder.Seed(ctx, "rtask-demo-1/snapshots/s1.bundle", nil); err != nil || seeded {
+	if seeded, err := seeder.Seed(tenantCtx, "rtask-demo-1/snapshots/s1.bundle", nil); err != nil || seeded {
 		t.Fatalf("snapshot key Seed = (%v, %v), want (false, nil)", seeded, err)
 	}
 
-	// 4. Unregistered repo FAILS CLOSED in both single-tenant and multi-tenant modes.
+	// 4. Unregistered repo FAILS CLOSED unconditionally.
 	emptyAllowSeeder := &onDemandBundleSeeder{
-		cfg:       Config{MultiTenant: true},
+		cfg:       Config{},
 		workStore: st,
 		bStore:    bStore,
 		gitBin:    "git",
@@ -144,9 +146,8 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 			return "file://" + srcRepo
 		},
 	}
-	tenantCtx := bundles.ContextWithTenant(ctx, string(domain.DefaultTenantID))
 	if _, err := emptyAllowSeeder.Seed(tenantCtx, "ws-unregistered/seed.bundle", url.Values{"repo": {"evil/unregistered"}}); err == nil {
-		t.Fatal("expected empty ForgeRepos with unregistered repo to fail closed")
+		t.Fatal("expected unregistered repo to fail closed")
 	}
 
 	// Register repo in DB catalog -> now allowed for that tenant, still denied for another tenant.

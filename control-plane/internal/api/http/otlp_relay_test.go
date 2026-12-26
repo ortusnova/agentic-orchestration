@@ -462,6 +462,7 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 	cat, err := workclass.LoadPresets()
 	if err != nil {
 		t.Fatalf("LoadPresets: %v", err)

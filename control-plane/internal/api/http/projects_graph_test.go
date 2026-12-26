@@ -107,6 +107,7 @@ func TestProjectsGraph_DeclarativeReadOnlyMergedGraphRequirementsAndSSE(t *testi
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	started := float64(time.Date(2026, 6, 1, 11, 55, 0, 0, time.UTC).Unix())
 	hatchet := &fakeHatchetReader{

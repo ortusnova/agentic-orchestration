@@ -279,6 +279,11 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 	}))
 	defer fakeForge.Close()
 
+	seedProxyMembershipsForTest(t, dbPath, domain.DefaultTenantID, map[string][]domain.Role{
+		"uid-dana":          {domain.RoleOperator, domain.RoleApprover},
+		"uid-live-approver": {domain.RoleApprover},
+	})
+
 	addrs := startRole(t, []string{
 		"-role=all",
 		"-control-listen=127.0.0.1:0",
@@ -641,16 +646,28 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 			t.Fatalf("merged usage missing acp_breaker field: %s", string(raw))
 		}
 
-		// Egress and ACP internal endpoints enforce control bearer token fail-closed.
-		for name, target := range map[string]string{
-			"egress /v1/usage":   egBase + egress.UsagePath,
-			"acp /v1/acp/status": acpBase + "/v1/acp/status",
+		// Egress and ACP internal endpoints enforce control bearer token + tenant context fail-closed.
+		for name, tc := range map[string]struct {
+			url  string
+			hdrs map[string]string
+		}{
+			"egress /v1/usage": {
+				url:  egBase + egress.UsagePath + "?tenant_id=default",
+				hdrs: ctrlAuth,
+			},
+			"acp /v1/acp/status": {
+				url: acpBase + "/v1/acp/status",
+				hdrs: map[string]string{
+					"Authorization":     "Bearer " + controlSecret,
+					"X-Ortus-Tenant-ID": "default",
+				},
+			},
 		} {
-			s, _ := httpDoJSON(t, http.MethodGet, target, nil, nil)
+			s, _ := httpDoJSON(t, http.MethodGet, tc.url, nil, nil)
 			if s != http.StatusUnauthorized {
 				t.Fatalf("unauthenticated GET %s = %d, want 401", name, s)
 			}
-			s, _ = httpDoJSON(t, http.MethodGet, target, ctrlAuth, nil)
+			s, _ = httpDoJSON(t, http.MethodGet, tc.url, tc.hdrs, nil)
 			if s != http.StatusOK {
 				t.Fatalf("authenticated GET %s = %d, want 200", name, s)
 			}
@@ -1041,10 +1058,30 @@ deliverables:
 		t.Fatalf("GET workstream events = %d %s, want 200 with live-from-broker", status, string(raw))
 	}
 
-	// Assert split-role romcp factory-state get_egress_spend calls --role=egress over HTTP.
-	mcpAuth := map[string]string{
+	// Assert split-role romcp factory-state get_egress_spend calls --role=egress over HTTP
+	// using a minted tenant-scoped MCP attempt token.
+	status, mintRaw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", map[string]string{
 		"Authorization": "Bearer " + ctrlToken,
-		"Content-Type":  "application/json",
+	}, map[string]any{
+		"tenant_id":   "default",
+		"job":         "job-split-romcp",
+		"attempt":     1,
+		"flow":        "mcp",
+		"allowed_mcp": []string{"factory-state"},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("mint split-role romcp token = %d %s, want 201", status, string(mintRaw))
+	}
+	var minted struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(mintRaw, &minted); err != nil || minted.Token == "" {
+		t.Fatalf("decode minted romcp token: %v %s", err, string(mintRaw))
+	}
+	mcpAuth := map[string]string{
+		"Authorization":              "Bearer " + minted.Token,
+		egress.DefaultIdentityHeader: "worker-split",
+		"Content-Type":               "application/json",
 	}
 	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/ro/factory-state", mcpAuth, map[string]any{
 		"jsonrpc": "2.0",

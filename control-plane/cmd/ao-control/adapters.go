@@ -35,12 +35,10 @@ import (
 // ---------------------------------------------------------------------------
 
 type inProcessEgressClient struct {
-	gate            *egress.Gate
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	gate *egress.Gate
 }
 
-func resolveEgressTenant(ctx context.Context, explicit string, multiTenant bool, defaultTenant domain.TenantID) (string, error) {
+func resolveEgressTenant(ctx context.Context, explicit string) (string, error) {
 	if tid := strings.TrimSpace(explicit); tid != "" {
 		return tid, nil
 	}
@@ -50,20 +48,14 @@ func resolveEgressTenant(ctx context.Context, explicit string, multiTenant bool,
 	if tid := strings.TrimSpace(workstream.TenantIDFromContext(ctx)); tid != "" {
 		return tid, nil
 	}
-	if multiTenant {
-		return "", &apihttp.UpstreamClientError{Status: http.StatusForbidden, Code: "tenant_required", Message: "verified tenant context is required"}
-	}
-	if !defaultTenant.IsEmpty() {
-		return string(defaultTenant.Normalized()), nil
-	}
-	return string(domain.DefaultTenantID), nil
+	return "", &apihttp.UpstreamClientError{Status: http.StatusForbidden, Code: "tenant_required", Message: "verified tenant context is required"}
 }
 
 func (c *inProcessEgressClient) Usage(ctx context.Context, job, workstreamID string) (map[string]any, error) {
 	if c == nil || c.gate == nil {
 		return nil, &apihttp.UpstreamClientError{Status: http.StatusServiceUnavailable, Code: "egress_unavailable", Message: "egress gate is not active"}
 	}
-	tenantID, err := resolveEgressTenant(ctx, "", c.multiTenant, c.defaultTenantID)
+	tenantID, err := resolveEgressTenant(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +75,7 @@ func (c *inProcessEgressClient) BudgetOverride(ctx context.Context, req apihttp.
 	if c == nil || c.gate == nil {
 		return nil, &apihttp.UpstreamClientError{Status: http.StatusServiceUnavailable, Code: "egress_unavailable", Message: "egress gate is not active"}
 	}
-	tenantID, err := resolveEgressTenant(ctx, req.TenantID, c.multiTenant, c.defaultTenantID)
+	tenantID, err := resolveEgressTenant(ctx, req.TenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -116,14 +108,12 @@ func (c *inProcessEgressClient) BudgetOverride(ctx context.Context, req apihttp.
 }
 
 type inProcessBudgetProvider struct {
-	gate            *egress.Gate
-	store           *store.Store
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	gate  *egress.Gate
+	store *store.Store
 }
 
 func (p *inProcessBudgetProvider) WorkstreamBudget(ctx context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
-	tenantID, err := resolveEgressTenant(ctx, "", p.multiTenant, p.defaultTenantID)
+	tenantID, err := resolveEgressTenant(ctx, "")
 	if err != nil {
 		return workstream.BudgetSnapshot{}, err
 	}
@@ -142,16 +132,14 @@ func (p *inProcessBudgetProvider) WorkstreamBudget(ctx context.Context, workstre
 // httpBudgetProvider queries `--role=egress` GET /v1/usage over HTTP when
 // running in split `--role=control` mode, and checks DB QuotaWindow caps.
 type httpBudgetProvider struct {
-	baseURL         string
-	token           string
-	store           *store.Store
-	multiTenant     bool
-	defaultTenantID domain.TenantID
-	client          *http.Client
+	baseURL string
+	token   string
+	store   *store.Store
+	client  *http.Client
 }
 
 func (p *httpBudgetProvider) WorkstreamBudget(ctx context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
-	tenantID, err := resolveEgressTenant(ctx, "", p.multiTenant, p.defaultTenantID)
+	tenantID, err := resolveEgressTenant(ctx, "")
 	if err != nil {
 		return workstream.BudgetSnapshot{}, err
 	}
@@ -629,9 +617,7 @@ func inProcessACPProviderRouteLookup(st *store.Store) func(ctx context.Context, 
 var _ romcp.PlanningStateProvider = (*romcpPlanningStateAdapter)(nil)
 
 type romcpPlanningStateAdapter struct {
-	provider        romcp.PlanningStateProvider
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	provider romcp.PlanningStateProvider
 }
 
 func (a *romcpPlanningStateAdapter) scopedContext(ctx context.Context) (context.Context, error) {
@@ -643,13 +629,7 @@ func (a *romcpPlanningStateAdapter) scopedContext(ctx context.Context) (context.
 	}
 	tid := domain.TenantID(romcp.TenantIDFromContext(ctx)).Normalized()
 	if tid.IsEmpty() {
-		if a.multiTenant {
-			return nil, domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
-		}
-		tid = a.defaultTenantID.Normalized()
-		if tid.IsEmpty() {
-			tid = domain.DefaultTenantID
-		}
+		return nil, domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
 	}
 	if err := tid.Validate(); err != nil {
 		return nil, err
@@ -680,57 +660,33 @@ func (a *romcpPlanningStateAdapter) GetPlanStatus(ctx context.Context, changeFil
 var _ apihttp.CallbackTokenVerifier = (*sessionCallbackTokenVerifier)(nil)
 
 type sessionCallbackTokenVerifier struct {
-	tokens          *tokens.Service
-	sharedToken     string
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	tokens *tokens.Service
 }
 
 func (v *sessionCallbackTokenVerifier) VerifySessionCallbackToken(ctx context.Context, sessionID, rawToken string) (apihttp.SessionCallbackIdentity, bool) {
-	if v == nil {
+	if v == nil || v.tokens == nil {
 		return apihttp.SessionCallbackIdentity{}, false
 	}
 	cand := strings.TrimSpace(rawToken)
 	if cand == "" {
 		return apihttp.SessionCallbackIdentity{}, false
 	}
-	if v.tokens != nil {
-		if grant, err := v.tokens.Introspect(ctx, cand); err == nil && grant != nil {
-			if sid := strings.TrimSpace(grant.SessionID); sid != "" && sid != sessionID {
-				return apihttp.SessionCallbackIdentity{}, false
-			}
-			tid := domain.TenantID(grant.TenantID).Normalized()
-			if tid.IsEmpty() {
-				if v.multiTenant {
-					return apihttp.SessionCallbackIdentity{}, false
-				}
-				tid = v.defaultTenantID.Normalized()
-				if tid.IsEmpty() {
-					tid = domain.DefaultTenantID
-				}
-			}
-			if err := tid.Validate(); err != nil {
-				return apihttp.SessionCallbackIdentity{}, false
-			}
-			return apihttp.SessionCallbackIdentity{
-				TenantID:  tid,
-				SessionID: sessionID,
-				WorkerID:  strings.TrimSpace(grant.Job),
-			}, true
-		}
-	}
-	// Static unscoped shared tokens are permitted only in single-tenant mode.
-	if v.multiTenant || strings.TrimSpace(v.sharedToken) == "" {
+	grant, err := v.tokens.Introspect(ctx, cand)
+	if err != nil || grant == nil {
 		return apihttp.SessionCallbackIdentity{}, false
 	}
-	tid := v.defaultTenantID.Normalized()
-	if tid.IsEmpty() {
-		tid = domain.DefaultTenantID
+	if sid := strings.TrimSpace(grant.SessionID); sid != "" && sid != sessionID {
+		return apihttp.SessionCallbackIdentity{}, false
 	}
-	return apihttp.StaticCallbackTokenVerifier{
-		TenantID:    tid,
-		SharedToken: v.sharedToken,
-	}.VerifySessionCallbackToken(ctx, sessionID, cand)
+	tid := domain.TenantID(grant.TenantID).Normalized()
+	if tid.IsEmpty() || tid.Validate() != nil {
+		return apihttp.SessionCallbackIdentity{}, false
+	}
+	return apihttp.SessionCallbackIdentity{
+		TenantID:  tid,
+		SessionID: sessionID,
+		WorkerID:  strings.TrimSpace(grant.Job),
+	}, true
 }
 
 // ---------------------------------------------------------------------------
@@ -740,9 +696,7 @@ func (v *sessionCallbackTokenVerifier) VerifySessionCallbackToken(ctx context.Co
 var _ workstream.PendingApprovalStore = (*storeApprovalAdapter)(nil)
 
 type storeApprovalAdapter struct {
-	store           *store.Store
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	store *store.Store
 }
 
 func (a *storeApprovalAdapter) resolveTenant(ctx context.Context, explicit string) (domain.TenantID, error) {
@@ -756,13 +710,7 @@ func (a *storeApprovalAdapter) resolveTenant(ctx context.Context, explicit strin
 		tid = expTid
 	}
 	if tid.IsEmpty() {
-		if a != nil && a.multiTenant {
-			return "", domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
-		}
-		tid = domain.DefaultTenantID
-		if a != nil && !a.defaultTenantID.IsEmpty() {
-			tid = a.defaultTenantID.Normalized()
-		}
+		return "", domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
 	}
 	if err := tid.Validate(); err != nil {
 		return "", err
@@ -934,28 +882,17 @@ func hitlToWorkstreamApproval(tenantID domain.TenantID, r domain.HITLApproval) w
 // ---------------------------------------------------------------------------
 
 type storeStoryLedgerAdapter struct {
-	store           *store.Store
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	store *store.Store
 
 	mu             sync.RWMutex
 	storyTenantMap map[string]domain.TenantID
 }
 
-func newStoreStoryLedgerAdapter(st *store.Store, multiTenant bool, defaultTenantID domain.TenantID) *storeStoryLedgerAdapter {
+func newStoreStoryLedgerAdapter(st *store.Store) *storeStoryLedgerAdapter {
 	return &storeStoryLedgerAdapter{
-		store:           st,
-		multiTenant:     multiTenant,
-		defaultTenantID: defaultTenantID.Normalized(),
-		storyTenantMap:  make(map[string]domain.TenantID),
+		store:          st,
+		storyTenantMap: make(map[string]domain.TenantID),
 	}
-}
-
-func (a *storeStoryLedgerAdapter) effectiveDefaultTenant() domain.TenantID {
-	if a != nil && !a.defaultTenantID.IsEmpty() {
-		return a.defaultTenantID
-	}
-	return domain.DefaultTenantID
 }
 
 func (a *storeStoryLedgerAdapter) rememberStoryTenant(storyID string, tenantID domain.TenantID) {
@@ -988,13 +925,6 @@ func (a *storeStoryLedgerAdapter) tenantsToScan(ctx context.Context) ([]domain.T
 		}
 		return []domain.TenantID{tid}, nil
 	}
-	if !a.multiTenant {
-		tid := a.effectiveDefaultTenant()
-		if err := tid.Validate(); err != nil {
-			return nil, err
-		}
-		return []domain.TenantID{tid}, nil
-	}
 	var tenants []domain.Tenant
 	if err := a.store.System(ctx, func(sys system.Repos) error {
 		var listErr error
@@ -1022,9 +952,6 @@ func (a *storeStoryLedgerAdapter) resolveStoryTenant(ctx context.Context, storyI
 	}
 	if tid, ok := a.lookupStoryTenant(storyID); ok && !tid.IsEmpty() {
 		return tid, nil
-	}
-	if !a.multiTenant {
-		return a.effectiveDefaultTenant(), nil
 	}
 	tenants, err := a.tenantsToScan(ctx)
 	if err != nil {
@@ -1091,10 +1018,7 @@ func (a *storeStoryLedgerAdapter) ListDispatchable(ctx context.Context) ([]dispa
 func (a *storeStoryLedgerAdapter) GetStoryForTenant(ctx context.Context, tenantID, storyID string) (dispatcher.StoryRecord, bool, error) {
 	tid := domain.TenantID(tenantID).Normalized()
 	if tid.IsEmpty() {
-		if a.multiTenant {
-			return dispatcher.StoryRecord{}, false, nil
-		}
-		tid = a.effectiveDefaultTenant()
+		return dispatcher.StoryRecord{}, false, nil
 	}
 	var (
 		st     domain.Story
@@ -1233,10 +1157,8 @@ func domainStoryToDispatcherRecord(tenantID domain.TenantID, s domain.Story, aud
 // tenantAwareTokenMinter binds dispatcher story attempt tokens to the owning
 // story's verified TenantID so multi-tenant token mint/revoke stays fail-closed.
 type tenantAwareTokenMinter struct {
-	tokens          dispatcher.TokenMinter
-	ledger          *storeStoryLedgerAdapter
-	multiTenant     bool
-	defaultTenantID domain.TenantID
+	tokens dispatcher.TokenMinter
+	ledger *storeStoryLedgerAdapter
 }
 
 func (m *tenantAwareTokenMinter) resolveTenantForJob(ctx context.Context, job string) string {
@@ -1247,12 +1169,6 @@ func (m *tenantAwareTokenMinter) resolveTenantForJob(ctx context.Context, job st
 		if tid, ok := m.ledger.lookupStoryTenant(job); ok && !tid.IsEmpty() {
 			return string(tid)
 		}
-	}
-	if !m.multiTenant {
-		if !m.defaultTenantID.IsEmpty() {
-			return string(m.defaultTenantID)
-		}
-		return string(domain.DefaultTenantID)
 	}
 	return ""
 }
@@ -1565,8 +1481,6 @@ func (a *canonicalCIRehearsalHatchetAdapter) WaitCIRehearsalWithProgress(
 
 func newOnGateResolvedHandler(
 	st *store.Store,
-	multiTenant bool,
-	defaultTenantID domain.TenantID,
 	log *slog.Logger,
 ) func(ctx context.Context, res store.GateResolution) {
 	return func(ctx context.Context, res store.GateResolution) {
@@ -1576,11 +1490,6 @@ func newOnGateResolvedHandler(
 		var tenantID domain.TenantID
 		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
 			tenantID = p.TenantID.Normalized()
-		} else if !multiTenant {
-			tenantID = defaultTenantID.Normalized()
-			if tenantID.IsEmpty() {
-				tenantID = domain.DefaultTenantID
-			}
 		}
 		if tenantID.IsEmpty() {
 			return
@@ -1749,33 +1658,20 @@ func mapString(m map[string]any, key string) string {
 // ---------------------------------------------------------------------------
 
 type httpWorkstreamRelay struct {
-	store           *store.Store
-	multiTenant     bool
-	defaultTenantID domain.TenantID
-	client          *http.Client
+	store  *store.Store
+	client *http.Client
 }
 
-func newHTTPWorkstreamRelay(st *store.Store, multiTenant bool, defaultTenantID domain.TenantID) *httpWorkstreamRelay {
+func newHTTPWorkstreamRelay(st *store.Store) *httpWorkstreamRelay {
 	return &httpWorkstreamRelay{
-		store:           st,
-		multiTenant:     multiTenant,
-		defaultTenantID: defaultTenantID.Normalized(),
-		client:          &http.Client{Timeout: 30 * time.Second},
+		store:  st,
+		client: &http.Client{Timeout: 30 * time.Second},
 	}
 }
 
 func (r *httpWorkstreamRelay) resolveTenantID(ctx context.Context) (domain.TenantID, bool) {
 	if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
 		tid := p.TenantID.Normalized()
-		if tid.Validate() == nil {
-			return tid, true
-		}
-	}
-	if r != nil && !r.multiTenant {
-		tid := r.defaultTenantID.Normalized()
-		if tid.IsEmpty() {
-			tid = domain.DefaultTenantID
-		}
 		if tid.Validate() == nil {
 			return tid, true
 		}

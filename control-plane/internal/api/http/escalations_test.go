@@ -21,6 +21,7 @@ func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	var hits atomic.Int32
 	var seenTitle, seenPriority, seenAuth string

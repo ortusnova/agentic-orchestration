@@ -25,6 +25,11 @@
         }
       },
       "verifier_symbols": {
+        "control-plane::cmd::ao-control::multi_tenant_test::TestMultiTenantCLIFlagsAndValidation": {
+          "file": "control-plane/cmd/ao-control/multi_tenant_test.go",
+          "signature_hash": "4b561f263022524656c4c0fe6751c0802d67e3341bb3f864356e94edb275fb0d",
+          "body_hash": "385c09b2c38cd3bda685298d817a7c94a8e84def682010b0feda7f9a56a9965a"
+        },
         "control-plane::features::godog_test::TestControlPlaneBehavioralFeatures": {
           "file": "control-plane/features/godog_test.go",
           "signature_hash": "1517ae6f00e9619f2859851d014f0b86cf2965331afbac5c316233a730b6d2a6",
@@ -38,7 +43,7 @@
         "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
           "file": "control-plane/internal/archtest/arch_test.go",
           "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
-          "body_hash": "6342d6385c3d36dbdef81dda5763e2b78934d68c60c8b10a723161a68db3eab9"
+          "body_hash": "400102370bb807ea0013e46bca19b11077706391c6b5481fb04caa2913fc04d4"
         }
       }
     },
@@ -90,7 +95,7 @@
         "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
           "file": "control-plane/internal/archtest/arch_test.go",
           "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
-          "body_hash": "6342d6385c3d36dbdef81dda5763e2b78934d68c60c8b10a723161a68db3eab9"
+          "body_hash": "400102370bb807ea0013e46bca19b11077706391c6b5481fb04caa2913fc04d4"
         }
       }
     },
@@ -133,7 +138,7 @@
         "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
           "file": "control-plane/internal/archtest/arch_test.go",
           "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
-          "body_hash": "6342d6385c3d36dbdef81dda5763e2b78934d68c60c8b10a723161a68db3eab9"
+          "body_hash": "400102370bb807ea0013e46bca19b11077706391c6b5481fb04caa2913fc04d4"
         }
       }
     },

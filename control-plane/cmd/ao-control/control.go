@@ -100,10 +100,7 @@ func buildControlRuntime(
 	}
 
 	defaultTenantID := domain.TenantID(cfg.DefaultTenantID).Normalized()
-	if !cfg.MultiTenant && defaultTenantID.IsEmpty() {
-		defaultTenantID = domain.DefaultTenantID
-	}
-	if !cfg.MultiTenant || !defaultTenantID.IsEmpty() {
+	if !defaultTenantID.IsEmpty() {
 		if err := defaultTenantID.Validate(); err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("default tenant id: %w", err)
@@ -128,7 +125,7 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("auth config: %w", err)
 	}
 	authCfg.SystemStore = st
-	authCfg.MultiTenant = cfg.MultiTenant
+	authCfg.MultiTenant = true
 	authCfg.DefaultTenantID = defaultTenantID
 	auth, err := apihttp.NewAuthenticator(authCfg)
 	if err != nil {
@@ -195,7 +192,7 @@ func buildControlRuntime(
 			WorkerTokens:    workerTokens,
 			Store:           tokens.NewSQLStore(st),
 			ForgeMinter:     forgeMinter,
-			MultiTenant:     cfg.MultiTenant,
+			MultiTenant:     true,
 			DefaultTenantID: string(defaultTenantID),
 			Logger:          log,
 		})
@@ -234,7 +231,7 @@ func buildControlRuntime(
 		Store:         st,
 		PlanSyncStore: st,
 		TenantID:      defaultTenantID,
-		MultiTenant:   cfg.MultiTenant,
+		MultiTenant:   true,
 		Hatchet:       hatchetReader,
 		Logger:        log,
 	})
@@ -346,7 +343,7 @@ func buildControlRuntime(
 	}
 
 	// 9. Optional ForgeSyncService & SpecPRClient.
-	forgeSyncSvc, specPRClient, err := buildForgeServices(cfg, st, projReg, defaultTenantID, log)
+	forgeSyncSvc, specPRClient, err := buildForgeServices(cfg, st, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("forge sync: %w", err)
@@ -371,7 +368,7 @@ func buildControlRuntime(
 		SpecPRClient:          specPRClient,
 		Escalations:           escalations,
 		InternalToken:         resolvedControlToken,
-		MultiTenant:           cfg.MultiTenant,
+		MultiTenant:           true,
 		DefaultTenantID:       defaultTenantID,
 		RequireMFA:            cfg.RequireMFA,
 		RequireReasonOnReject: cfg.RequireReasonOnReject,
@@ -384,7 +381,7 @@ func buildControlRuntime(
 
 	// 11. Egress + ACP clients (in-process in --role=all; HTTP adapters in --role=control).
 	egressClient, acpStatusClient, acpGatewayClient, budgetProvider, egressUsageProvider, tenantEgressUsageProvider, err := buildCrossRoleClients(
-		cfg, st, defaultTenantID, resolvedControlToken, egressGate, acpGW,
+		cfg, st, resolvedControlToken, egressGate, acpGW,
 	)
 	if err != nil {
 		cleanupOnErr()
@@ -407,7 +404,7 @@ func buildControlRuntime(
 		SpanEmitter:       spanEmitter,
 		Redactor:          redactor,
 		DeployEnv:         cfg.DeployEnv,
-		MultiTenant:       cfg.MultiTenant,
+		MultiTenant:       true,
 		DefaultTenantID:   defaultTenantID,
 		Logger:            log,
 	})
@@ -433,7 +430,7 @@ func buildControlRuntime(
 		DisableEchoFallback: liveInteractive,
 		DeployEnv:           cfg.DeployEnv,
 		DefaultModel:        cfg.DefaultInteractiveModel,
-		MultiTenant:         cfg.MultiTenant,
+		MultiTenant:         true,
 		DefaultTenantID:     defaultTenantID,
 		Logger:              log,
 	})
@@ -441,7 +438,7 @@ func buildControlRuntime(
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive session manager: %w", err)
 	}
-	if promptRunner, prErr := buildInteractivePromptRunner(cfg, st, defaultTenantID, resolvedControlToken, egressGate, sessMgr); prErr != nil {
+	if promptRunner, prErr := buildInteractivePromptRunner(cfg, st, resolvedControlToken, egressGate, sessMgr); prErr != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive prompt runner: %w", prErr)
 	} else if promptRunner != nil {
@@ -497,9 +494,7 @@ func buildControlRuntime(
 
 	// 17. Workstream event intake (/v1/events/intake) & durable HITL approval store.
 	approvalStore := &storeApprovalAdapter{
-		store:           st,
-		multiTenant:     cfg.MultiTenant,
-		defaultTenantID: defaultTenantID,
+		store: st,
 	}
 	intakeHandler, wsSpawnMCP, err := buildWorkstreamHandlers(
 		cfg, st, policyEval, wcResolver, budgetProvider, approvalStore, tokenSvc, defaultTenantID, resolvedControlToken, log,
@@ -511,9 +506,7 @@ func buildControlRuntime(
 
 	// 18. Read-only MCP (romcp) wired in-process to WorkLedgerRouter via tenant-bridging PlanningStateProvider.
 	planningAdapter := &romcpPlanningStateAdapter{
-		provider:        workLedger,
-		multiTenant:     cfg.MultiTenant,
-		defaultTenantID: defaultTenantID,
+		provider: workLedger,
 	}
 	roRouter, err := buildROMCPRouter(cfg, st, planningAdapter, egressUsageProvider, tenantEgressUsageProvider, tokenSvc, defaultTenantID, resolvedControlToken, log)
 	if err != nil {
@@ -614,11 +607,11 @@ func buildControlRuntime(
 	apihttp.RegisterRemoteTaskRoutes(mux, auth, remoteTasks)
 	apihttp.RegisterAORoutes(mux, auth, apihttp.AORouteDeps{
 		Store:                  st,
-		Relay:                  newHTTPWorkstreamRelay(st, cfg.MultiTenant, defaultTenantID),
+		Relay:                  newHTTPWorkstreamRelay(st),
 		RemoteTasks:            remoteTasks,
 		RequireMFAForApprovals: cfg.RequireMFA,
 		RequireReasonOnReject:  cfg.RequireReasonOnReject,
-		OnGateResolved:         newOnGateResolvedHandler(st, cfg.MultiTenant, defaultTenantID, log),
+		OnGateResolved:         newOnGateResolvedHandler(st, log),
 		Redactor:               redactor,
 		Logger:                 log,
 	})
@@ -680,7 +673,7 @@ func buildControlRuntime(
 		ControlTokens:    otlpControlTokens,
 		IntrospectGrant:  otlpIntrospect,
 		Authenticator:    auth,
-		MultiTenant:      cfg.MultiTenant,
+		MultiTenant:      true,
 		DefaultTenantID:  defaultTenantID,
 		Redactor:         redactor,
 		Logger:           log,
@@ -689,10 +682,7 @@ func buildControlRuntime(
 		Manager:     sessMgr,
 		FilesPolicy: fpEngine,
 		CallbackTokens: &sessionCallbackTokenVerifier{
-			tokens:          tokenSvc,
-			sharedToken:     resolvedControlToken,
-			multiTenant:     cfg.MultiTenant,
-			defaultTenantID: defaultTenantID,
+			tokens: tokenSvc,
 		},
 		Logger: log,
 	})
@@ -701,7 +691,7 @@ func buildControlRuntime(
 		ACPGateway:      acpGatewayClient,
 		FilesPolicy:     fpEngine,
 		DefaultModel:    cfg.DefaultInteractiveModel,
-		MultiTenant:     cfg.MultiTenant,
+		MultiTenant:     true,
 		DefaultTenantID: defaultTenantID,
 		Logger:          log,
 	})
@@ -805,7 +795,7 @@ func buildEscalationEmitter(cfg Config, log *slog.Logger) (*apihttp.EscalationEm
 	})
 }
 
-func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectRegistry, defaultTenantID domain.TenantID, log *slog.Logger) (*apihttp.ForgeSyncService, apihttp.SpecPRClient, error) {
+func buildForgeServices(cfg Config, st *store.Store, log *slog.Logger) (*apihttp.ForgeSyncService, apihttp.SpecPRClient, error) {
 	tok := strings.TrimSpace(cfg.ForgeToken)
 	if tok == "" && strings.TrimSpace(cfg.ForgeTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.ForgeTokenFile)
@@ -829,34 +819,17 @@ func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectReg
 		}
 		specPRClient = sc
 	}
-	if len(cfg.ForgeRepos) > 0 {
-		log.Warn("-forge-repos / AO_FORGE_REPOS is deprecated and ignored; register repositories in the database tenant catalog via the Control API")
-	}
 	if forgeClient == nil && strings.TrimSpace(cfg.ForgeWebhookSecret) == "" {
 		return nil, specPRClient, nil
-	}
-	var forgeTenantID domain.TenantID
-	if !cfg.MultiTenant {
-		forgeTenantID = defaultTenantID
 	}
 	svc, err := apihttp.NewForgeSyncService(apihttp.ForgeSyncConfig{
 		Store:            st,
 		Client:           forgeClient,
 		ForgeKind:        fk,
 		WebhookSecret:    cfg.ForgeWebhookSecret,
-		TenantID:         forgeTenantID,
-		MultiTenant:      cfg.MultiTenant,
+		MultiTenant:      true,
 		UseTenantCatalog: true,
-		OnDeliveriesChanged: func(_ []string) {
-			if cfg.MultiTenant {
-				return
-			}
-			rebuildCtx := apihttp.ContextWithTenantID(context.Background(), defaultTenantID)
-			for _, slug := range projReg.ValidateProjectSlugs() {
-				_, _ = projReg.Rebuild(rebuildCtx, slug)
-			}
-		},
-		Logger: log,
+		Logger:           log,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -867,7 +840,6 @@ func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectReg
 func buildCrossRoleClients(
 	cfg Config,
 	st *store.Store,
-	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	egressGate *egress.Gate,
 	acpGW *acpgateway.Gateway,
@@ -891,24 +863,17 @@ func buildCrossRoleClients(
 
 	if egressGate != nil {
 		egClient = &inProcessEgressClient{
-			gate:            egressGate,
-			multiTenant:     cfg.MultiTenant,
-			defaultTenantID: defaultTenantID,
+			gate: egressGate,
 		}
 		budgetProv = &inProcessBudgetProvider{
-			gate:            egressGate,
-			store:           st,
-			multiTenant:     cfg.MultiTenant,
-			defaultTenantID: defaultTenantID,
+			gate:  egressGate,
+			store: st,
 		}
 		roTenantEgressProv = func(_ context.Context, tenantID, job, workstreamID string) (any, error) {
 			return egressGate.UsageSnapshotForTenant(tenantID, job, workstreamID), nil
 		}
 		roEgressProv = func(ctx context.Context, job, workstreamID string) (any, error) {
 			tid := strings.TrimSpace(romcp.TenantIDFromContext(ctx))
-			if tid == "" && !cfg.MultiTenant {
-				tid = string(defaultTenantID)
-			}
 			return egressGate.UsageSnapshotForTenant(tid, job, workstreamID), nil
 		}
 	} else if strings.TrimSpace(cfg.SplitEgressURL) != "" {
@@ -926,11 +891,9 @@ func buildCrossRoleClients(
 		}
 		egClient = hc
 		budgetProv = &httpBudgetProvider{
-			baseURL:         cfg.SplitEgressURL,
-			token:           tok,
-			store:           st,
-			multiTenant:     cfg.MultiTenant,
-			defaultTenantID: defaultTenantID,
+			baseURL: cfg.SplitEgressURL,
+			token:   tok,
+			store:   st,
 		}
 		roTenantEgressProv = func(ctx context.Context, tenantID, job, workstreamID string) (any, error) {
 			return hc.Usage(apihttp.ContextWithTenantID(ctx, domain.TenantID(tenantID)), job, workstreamID)
@@ -944,9 +907,7 @@ func buildCrossRoleClients(
 		}
 	} else if st != nil {
 		budgetProv = &inProcessBudgetProvider{
-			store:           st,
-			multiTenant:     cfg.MultiTenant,
-			defaultTenantID: defaultTenantID,
+			store: st,
 		}
 	}
 
@@ -989,7 +950,6 @@ func buildCrossRoleClients(
 func buildInteractivePromptRunner(
 	cfg Config,
 	st *store.Store,
-	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	egressGate *egress.Gate,
 	sessMgr *apihttp.InteractiveSessionManager,
@@ -1009,7 +969,7 @@ func buildInteractivePromptRunner(
 	httpClient := &http.Client{Timeout: 2 * time.Minute}
 
 	return func(ctx context.Context, sess domain.Session, promptText string, onUpdate func(map[string]any)) (map[string]any, error) {
-		tenantIDStr, terr := resolveEgressTenant(ctx, "", cfg.MultiTenant, defaultTenantID)
+		tenantIDStr, terr := resolveEgressTenant(ctx, "")
 		if terr != nil {
 			return nil, terr
 		}
@@ -1385,12 +1345,12 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 			Region:          cfg.BundlesS3Region,
 			AccessKeyID:     cfg.BundlesS3Access,
 			SecretAccessKey: cfg.BundlesS3Secret,
-			RequireTenant:   cfg.MultiTenant,
+			RequireTenant:   true,
 		})
 	case strings.TrimSpace(cfg.BundlesDir) != "":
 		bStore, err = bundles.NewLocalStore(bundles.LocalStoreConfig{
 			RootDir:       cfg.BundlesDir,
-			RequireTenant: cfg.MultiTenant,
+			RequireTenant: true,
 		})
 	default:
 		return nil, nil
@@ -1420,22 +1380,14 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 	if len(authTokens) == 0 && introspectGrant == nil {
 		return nil, nil
 	}
-	staticTenant := ""
-	if !cfg.MultiTenant {
-		staticTenant = string(defaultTenantID)
-		if staticTenant == "" {
-			staticTenant = string(domain.DefaultTenantID)
-		}
-	}
 	return bundles.NewHandler(bundles.HandlerConfig{
-		Store:               bStore,
-		AuthTokens:          authTokens,
-		IntrospectGrant:     introspectGrant,
-		MultiTenant:         cfg.MultiTenant,
-		DefaultTenantID:     string(defaultTenantID),
-		StaticTokenTenantID: staticTenant,
-		SeedOnDemand:        newOnDemandBundleSeeder(cfg, st, bStore, log),
-		Logger:              log,
+		Store:           bStore,
+		AuthTokens:      authTokens,
+		IntrospectGrant: introspectGrant,
+		MultiTenant:     true,
+		DefaultTenantID: string(defaultTenantID),
+		SeedOnDemand:    newOnDemandBundleSeeder(cfg, st, bStore, log),
+		Logger:          log,
 	})
 }
 
@@ -1554,7 +1506,7 @@ func buildStoryDispatcher(
 	if err != nil {
 		return nil, nil, err
 	}
-	ledger := newStoreStoryLedgerAdapter(st, cfg.MultiTenant, defaultTenantID)
+	ledger := newStoreStoryLedgerAdapter(st)
 	var wcResolveFn func(ctx context.Context, tenantID string) (*workclass.Catalog, error)
 	if wcResolver != nil {
 		wcResolveFn = func(ctx context.Context, tenantID string) (*workclass.Catalog, error) {
@@ -1566,10 +1518,10 @@ func buildStoryDispatcher(
 		Catalog:           catalog,
 		WorkClassResolver: wcResolveFn,
 		Ledger:            ledger,
-		Tokens:            &tenantAwareTokenMinter{tokens: tokenSvc, ledger: ledger, multiTenant: cfg.MultiTenant, defaultTenantID: defaultTenantID},
+		Tokens:            &tenantAwareTokenMinter{tokens: tokenSvc, ledger: ledger},
 		Hatchet:           hatchetTrig,
 		Locker:            st,
-		MultiTenant:       cfg.MultiTenant,
+		MultiTenant:       true,
 		DefaultTenantID:   string(defaultTenantID),
 		PollInterval:      cfg.DispatcherInterval,
 		OnAttemptDispatched: func(ctx context.Context, tenantID string, story dispatcher.StoryRecord, outcome dispatcher.DispatchOutcome) {
@@ -1682,7 +1634,7 @@ func buildWorkstreamHandlers(
 			WorkClassResolver: wsWCResolveFn,
 			Budget:            budgetProv,
 			Approvals:         approvalStore,
-			MultiTenant:       cfg.MultiTenant,
+			MultiTenant:       true,
 			DefaultTenantID:   string(defaultTenantID),
 			DeployEnv:         cfg.DeployEnv,
 			OnWorkstreamSpawned: func(ctx context.Context, resp workstream.SpawnWorkstreamResponse, req workstream.SpawnWorkstreamRequest) {
@@ -1729,14 +1681,14 @@ func buildWorkstreamHandlers(
 		srv, err := workstream.NewMCPServer(workstream.MCPConfig{
 			RoutePath:       path,
 			AllowedFlows:    cfg.WorkstreamSpawnAllowedFlow,
-			MultiTenant:     cfg.MultiTenant,
+			MultiTenant:     true,
 			DefaultTenantID: string(defaultTenantID),
 			SpawnerConfig:   spawnerCfg,
 			Authenticator: &workstream.IntrospectAuthenticator{
 				IdentityHeader:  cfg.Egress.IdentityHeader,
 				AllowedFlows:    cfg.WorkstreamSpawnAllowedFlow,
 				Introspect:      wsIntrospect,
-				MultiTenant:     cfg.MultiTenant,
+				MultiTenant:     true,
 				DefaultTenantID: string(defaultTenantID),
 			},
 			Logger: log,
@@ -1753,7 +1705,7 @@ func buildWorkstreamHandlers(
 			TokenFile:             cfg.EventIntakeTokenFile,
 			UseControlToken:       cfg.EventIntakeTokenFile == "" && !cfg.EventIntakeAllowMTLS && !cfg.EventIntakeRequireMTLS && len(cfg.EventIntakeMTLSIDs) == 0,
 			Introspect:            wsIntrospect,
-			MultiTenant:           cfg.MultiTenant,
+			MultiTenant:           true,
 			DefaultTenantID:       string(defaultTenantID),
 			AllowMTLS:             cfg.EventIntakeAllowMTLS,
 			RequireMTLS:           cfg.EventIntakeRequireMTLS,
@@ -1811,7 +1763,7 @@ func buildROMCPRouter(
 	if roCfg.Logger == nil {
 		roCfg.Logger = log
 	}
-	roCfg.MultiTenant = cfg.MultiTenant
+	roCfg.MultiTenant = true
 	roCfg.DefaultTenantID = string(defaultTenantID)
 	roCfg.FactoryState.PlanningProvider = planningProvider
 	if roCfg.FactoryState.TenantEgressUsageProvider == nil && tenantEgressUsageProvider != nil {
@@ -1897,7 +1849,7 @@ func buildROMCPRouter(
 			AllowedFlows:    roCfg.AllowedFlows,
 			InternalTokens:  internalTokens,
 			Introspect:      introspectFn,
-			MultiTenant:     cfg.MultiTenant,
+			MultiTenant:     true,
 			DefaultTenantID: string(defaultTenantID),
 		}
 	}
@@ -1912,13 +1864,11 @@ func writeProbeJSON(w http.ResponseWriter, status int, payload map[string]any) {
 }
 
 // buildPlatformAdminCheck authorizes cross-tenant platform administration
-// (provisioning new tenants or bootstrapping other tenants). In multi-tenant
-// mode, an empty -platform-admin-groups list fails closed.
+// (provisioning new tenants or bootstrapping other tenants). An empty
+// -platform-admin-groups list fails closed (approvers on the immutable
+// is_platform_admin=true platform tenant are authorized via TenantService).
 func buildPlatformAdminCheck(cfg Config) func(domain.Principal) bool {
 	if len(cfg.PlatformAdminGroups) == 0 {
-		if !cfg.MultiTenant {
-			return func(p domain.Principal) bool { return p.CanApprove() }
-		}
 		return nil
 	}
 	allowed := make(map[string]struct{}, len(cfg.PlatformAdminGroups))

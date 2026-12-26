@@ -136,6 +136,7 @@ func openTestInteractiveManager(t *testing.T, clk *testSessionClock, hatchet Hat
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 	eng := newTestFilesPolicyEngine(t, clk.Now)
 	cat, err := workclass.LoadPresets()
 	if err != nil {
@@ -488,6 +489,7 @@ func TestDisableEchoFallbackAndAuthenticatedBrokerSSEForwarding(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	fpEngine := newTestFilesPolicyEngine(t, clk.Now)
 

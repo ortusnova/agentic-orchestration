@@ -516,7 +516,7 @@ func (s *ForgeSyncService) webhookProvider(kind domain.ForgeKind) (ports.ForgePr
 	return forge.WebhookProvider(kind)
 }
 
-func (s *ForgeSyncService) verifyWebhookTenant(rawBody []byte, headers http.Header, forgeHint string) (domain.TenantID, domain.ForgeKind, map[string]struct{}, error) {
+func (s *ForgeSyncService) verifyWebhookTenant(ctx context.Context, rawBody []byte, headers http.Header, forgeHint string) (domain.TenantID, domain.ForgeKind, map[string]struct{}, error) {
 	if len(s.tenantBindings) > 0 {
 		var lastErr error
 		hint := domain.ForgeKind(strings.ToLower(strings.TrimSpace(forgeHint)))
@@ -546,13 +546,98 @@ func (s *ForgeSyncService) verifyWebhookTenant(rawBody []byte, headers http.Head
 		return "", "", nil, err
 	}
 	tid := s.tenantID.Normalized()
-	if err := tid.Validate(); err != nil {
-		return "", "", nil, &WebhookAuthError{
-			Code:    "webhook_not_configured",
-			Message: "forge webhook tenant binding is not configured",
+	if !tid.IsEmpty() {
+		if err := tid.Validate(); err != nil {
+			return "", "", nil, &WebhookAuthError{
+				Code:    "webhook_not_configured",
+				Message: "forge webhook tenant binding is not configured",
+			}
+		}
+		return tid, fk, nil, nil
+	}
+	if s.useTenantCatalog {
+		if sysStore, ok := s.store.(SystemStore); ok {
+			resolved, repoSet, rErr := s.resolveWebhookTenantFromCatalog(ctx, sysStore, fk, rawBody, headers)
+			if rErr != nil {
+				return "", "", nil, rErr
+			}
+			return resolved, fk, repoSet, nil
 		}
 	}
-	return tid, fk, nil, nil
+	return "", "", nil, &WebhookAuthError{
+		Code:    "webhook_not_configured",
+		Message: "forge webhook tenant binding is not configured",
+	}
+}
+
+func (s *ForgeSyncService) resolveWebhookTenantFromCatalog(
+	ctx context.Context,
+	sysStore SystemStore,
+	forgeKind domain.ForgeKind,
+	rawBody []byte,
+	headers http.Header,
+) (domain.TenantID, map[string]struct{}, error) {
+	provider, err := s.webhookProvider(forgeKind)
+	if err != nil {
+		return "", nil, err
+	}
+	ev, _, _ := provider.ParsePullRequestWebhook(headers, rawBody)
+	repo := strings.TrimSpace(ev.Repository)
+	if repo == "" {
+		return "", nil, &WebhookAuthError{
+			Code:    "repository_not_bound",
+			Message: "webhook payload missing repository slug for tenant catalog routing",
+		}
+	}
+	var tenants []domain.Tenant
+	if err := sysStore.System(ctx, func(sys system.Repos) error {
+		var listErr error
+		tenants, listErr = sys.Tenants.ListTenants(ctx)
+		return listErr
+	}); err != nil {
+		return "", nil, err
+	}
+	var matched domain.TenantID
+	for _, t := range tenants {
+		if t.Status != domain.TenantStatusActive {
+			continue
+		}
+		found := false
+		if err := s.store.Read(ctx, t.ID, func(repos store.Repos) error {
+			recs, listErr := repos.Catalog.ListRepositories(ctx, store.RepositoryFilter{Limit: 1000})
+			if listErr != nil {
+				return listErr
+			}
+			for _, rec := range recs {
+				if rec.ForgeKind != "" && rec.ForgeKind != forgeKind {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(rec.Slug), repo) {
+					found = true
+					return nil
+				}
+			}
+			return nil
+		}); err != nil {
+			return "", nil, err
+		}
+		if found {
+			if !matched.IsEmpty() {
+				return "", nil, &WebhookAuthError{
+					Code:    "ambiguous_webhook_tenant",
+					Message: fmt.Sprintf("repository %q is registered under multiple tenants; configure per-tenant webhook secrets", repo),
+				}
+			}
+			matched = t.ID
+		}
+	}
+	if matched.IsEmpty() {
+		return "", nil, &WebhookAuthError{
+			Code:    "repository_not_bound",
+			Message: fmt.Sprintf("repository %q is not registered in any active tenant catalog", repo),
+		}
+	}
+	return matched, map[string]struct{}{repo: {}}, nil
 }
 
 func (s *ForgeSyncService) resolvePollTenant(ctx context.Context, repository string) (domain.TenantID, error) {
@@ -586,7 +671,7 @@ func (s *ForgeSyncService) HandleWebhook(
 	headers http.Header,
 	forgeHint string,
 ) (WebhookResult, error) {
-	tenantID, forgeKind, allowedRepos, err := s.verifyWebhookTenant(rawBody, headers, forgeHint)
+	tenantID, forgeKind, allowedRepos, err := s.verifyWebhookTenant(ctx, rawBody, headers, forgeHint)
 	if err != nil {
 		return WebhookResult{}, err
 	}

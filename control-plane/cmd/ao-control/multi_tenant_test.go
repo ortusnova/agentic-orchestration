@@ -40,33 +40,29 @@ func seedTestTenants(t *testing.T, st *store.Store, tenantIDs ...domain.TenantID
 }
 
 func TestMultiTenantCLIFlagsAndValidation(t *testing.T) {
-	t.Setenv("AO_MULTI_TENANT", "")
 	t.Setenv("AO_DEFAULT_TENANT_ID", "")
 
-	// Default: single-tenant compatibility mode with "default" tenant.
+	// Always multi-tenant by default; DefaultTenantID defaults to "default".
 	cfg, err := parseFlags(nil, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags(nil): %v", err)
 	}
-	if cfg.MultiTenant {
-		t.Fatal("default MultiTenant = true, want false")
-	}
 	if cfg.DefaultTenantID != string(domain.DefaultTenantID) {
 		t.Fatalf("default DefaultTenantID = %q, want %q", cfg.DefaultTenantID, domain.DefaultTenantID)
 	}
-	if cfg.ACP.MultiTenant || cfg.ACP.DefaultTenantID != string(domain.DefaultTenantID) {
-		t.Fatalf("ACP tenant propagation mismatch: MultiTenant=%v DefaultTenantID=%q", cfg.ACP.MultiTenant, cfg.ACP.DefaultTenantID)
+	if !cfg.Egress.MultiTenant || !cfg.ACP.MultiTenant || cfg.ACP.DefaultTenantID != string(domain.DefaultTenantID) {
+		t.Fatalf("always-multi-tenant propagation mismatch: Egress.MultiTenant=%v ACP.MultiTenant=%v DefaultTenantID=%q",
+			cfg.Egress.MultiTenant, cfg.ACP.MultiTenant, cfg.ACP.DefaultTenantID)
 	}
 
-	// Env vars populate MultiTenant and DefaultTenantID.
-	t.Setenv("AO_MULTI_TENANT", "true")
+	// Env var populates DefaultTenantID while MultiTenant remains unconditionally true.
 	t.Setenv("AO_DEFAULT_TENANT_ID", "acme-corp")
 	cfg, err = parseFlags(nil, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags(env): %v", err)
 	}
-	if !cfg.MultiTenant || cfg.DefaultTenantID != "acme-corp" {
-		t.Fatalf("env config = (MultiTenant=%v, DefaultTenantID=%q), want (true, acme-corp)", cfg.MultiTenant, cfg.DefaultTenantID)
+	if cfg.DefaultTenantID != "acme-corp" {
+		t.Fatalf("env DefaultTenantID = %q, want acme-corp", cfg.DefaultTenantID)
 	}
 	authCfg, err := cfg.buildAuthConfig()
 	if err != nil {
@@ -79,13 +75,14 @@ func TestMultiTenantCLIFlagsAndValidation(t *testing.T) {
 		t.Fatalf("ACP env propagation = (MultiTenant=%v, DefaultTenantID=%q), want (true, acme-corp)", cfg.ACP.MultiTenant, cfg.ACP.DefaultTenantID)
 	}
 
-	// Invalid -default-tenant-id fails closed in both modes.
-	t.Setenv("AO_MULTI_TENANT", "")
+	// Invalid -default-tenant-id and removed legacy flags fail closed.
 	t.Setenv("AO_DEFAULT_TENANT_ID", "")
 	for _, args := range [][]string{
 		{"-default-tenant-id=bad/tenant"},
 		{"-default-tenant-id="},
-		{"-multi-tenant=true", "-default-tenant-id=invalid tenant"},
+		{"-multi-tenant=true"},
+		{"-multi-tenant=false"},
+		{"-forge-repos=org/repo"},
 	} {
 		if _, err := parseFlags(args, io.Discard); err == nil {
 			t.Fatalf("parseFlags(%v) succeeded, want validation error", args)
@@ -103,22 +100,20 @@ func TestStoreApprovalAdapterTenantIsolationAndFailClosed(t *testing.T) {
 	seedTestTenants(t, st, domain.DefaultTenantID, "tenant-a", "tenant-b")
 
 	mtAdapter := &storeApprovalAdapter{
-		store:           st,
-		multiTenant:     true,
-		defaultTenantID: domain.DefaultTenantID,
+		store: st,
 	}
 
-	// Missing tenant in multi-tenant mode fails closed.
+	// Missing tenant always fails closed.
 	if _, err := mtAdapter.Create(ctx, workstream.PendingApproval{
 		ID:                 "apr-no-tenant",
 		RequestedWorkClass: "arch-boundary",
 		CallerWorkClass:    "planner-steward",
 		ParentWorkstreamID: "ws-1",
 	}); err == nil {
-		t.Fatal("Create without tenant in multi-tenant mode succeeded, want error")
+		t.Fatal("Create without tenant succeeded, want error")
 	}
 	if got := mtAdapter.List(ctx); len(got) != 0 {
-		t.Fatalf("List without tenant in multi-tenant mode returned %d rows, want 0", len(got))
+		t.Fatalf("List without tenant returned %d rows, want 0", len(got))
 	}
 
 	// Create approvals in distinct tenants and verify strict isolation.
@@ -156,25 +151,6 @@ func TestStoreApprovalAdapterTenantIsolationAndFailClosed(t *testing.T) {
 	gotB, ok := mtAdapter.Get(ctxB, "apr-b1")
 	if !ok || gotB.TenantID != "tenant-b" {
 		t.Fatalf("Get(tenant-b, apr-b1) = (%+v, %v), want found", gotB, ok)
-	}
-
-	// Single-tenant mode falls back to DefaultTenantID.
-	stAdapter := &storeApprovalAdapter{
-		store:           st,
-		multiTenant:     false,
-		defaultTenantID: domain.DefaultTenantID,
-	}
-	createdDef, err := stAdapter.Create(ctx, workstream.PendingApproval{
-		ID:                 "apr-def-1",
-		RequestedWorkClass: "arch-boundary",
-		CallerWorkClass:    "planner-steward",
-		ParentWorkstreamID: "ws-def",
-	})
-	if err != nil || createdDef.TenantID != string(domain.DefaultTenantID) {
-		t.Fatalf("single-tenant Create = (%+v, %v)", createdDef, err)
-	}
-	if got, ok := stAdapter.Get(ctx, "apr-def-1"); !ok || got.ID != "apr-def-1" {
-		t.Fatalf("single-tenant Get = (%+v, %v), want found", got, ok)
 	}
 }
 
@@ -220,7 +196,7 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 	seedApprovedStory("tenant-a", "story-a1", "Tenant A story")
 	seedApprovedStory("tenant-b", "story-b1", "Tenant B story")
 
-	ledger := newStoreStoryLedgerAdapter(st, true, domain.DefaultTenantID)
+	ledger := newStoreStoryLedgerAdapter(st)
 	stories, err := ledger.ListDispatchable(ctx)
 	if err != nil {
 		t.Fatalf("ListDispatchable: %v", err)
@@ -271,10 +247,8 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 		t.Fatalf("tokens.NewService: %v", err)
 	}
 	minter := &tenantAwareTokenMinter{
-		tokens:          tokenSvc,
-		ledger:          ledger,
-		multiTenant:     true,
-		defaultTenantID: domain.DefaultTenantID,
+		tokens: tokenSvc,
+		ledger: ledger,
 	}
 	minted, err := minter.Mint(ctx, tokens.MintRequest{
 		Job:     "story-a1",
@@ -323,10 +297,7 @@ func TestSessionCallbackTokenVerifierPopulatesTenantFromIntrospect(t *testing.T)
 	}
 
 	mtVerifier := &sessionCallbackTokenVerifier{
-		tokens:          tokenSvc,
-		sharedToken:     "ctrl-cb-secret",
-		multiTenant:     true,
-		defaultTenantID: domain.DefaultTenantID,
+		tokens: tokenSvc,
 	}
 
 	// Valid introspected session token populates TenantID from Grant.TenantID.
@@ -338,21 +309,9 @@ func TestSessionCallbackTokenVerifierPopulatesTenantFromIntrospect(t *testing.T)
 	if _, ok := mtVerifier.VerifySessionCallbackToken(ctx, "isess-other", minted.Token); ok {
 		t.Fatal("VerifySessionCallbackToken accepted token for different session_id")
 	}
-	// Static unscoped shared token fails closed in multi-tenant mode.
+	// Static unscoped shared token always fails closed.
 	if _, ok := mtVerifier.VerifySessionCallbackToken(ctx, "isess-cb-1", "ctrl-cb-secret"); ok {
-		t.Fatal("VerifySessionCallbackToken accepted unscoped shared token in multi-tenant mode")
-	}
-
-	// Single-tenant mode still allows static shared token bound to DefaultTenantID.
-	stVerifier := &sessionCallbackTokenVerifier{
-		tokens:          tokenSvc,
-		sharedToken:     "ctrl-cb-secret",
-		multiTenant:     false,
-		defaultTenantID: domain.DefaultTenantID,
-	}
-	cbStatic, ok := stVerifier.VerifySessionCallbackToken(ctx, "isess-cb-1", "ctrl-cb-secret")
-	if !ok || cbStatic.TenantID != domain.DefaultTenantID {
-		t.Fatalf("single-tenant static callback = (%+v, %v), want default tenant", cbStatic, ok)
+		t.Fatal("VerifySessionCallbackToken accepted unscoped shared token")
 	}
 }
 
@@ -406,7 +365,6 @@ func TestControlRoleMultiTenantEndToEndIsolation(t *testing.T) {
 		"-role=control",
 		"-control-listen=127.0.0.1:0",
 		"-sqlite-path=" + dbPath,
-		"-multi-tenant=true",
 		"-control-token=" + ctrlToken,
 		"-hatchet-url=" + fakeHatchet.URL,
 		"-hatchet-tenant=hatchet-tenant-1",
@@ -511,11 +469,9 @@ func TestControlRoleMultiTenantEndToEndIsolation(t *testing.T) {
 		t.Fatalf("tenant-scoped token on /v1/events/intake = %d %s, want 202", status, string(raw))
 	}
 
-	// 5. romcpPlanningStateAdapter fails closed directly when multiTenant=true and no romcp tenant in ctx.
+	// 5. romcpPlanningStateAdapter fails closed directly when no romcp tenant in ctx.
 	adapter := &romcpPlanningStateAdapter{
-		provider:        noopPlanningProvider{},
-		multiTenant:     true,
-		defaultTenantID: domain.DefaultTenantID,
+		provider: noopPlanningProvider{},
 	}
 	if _, err := adapter.GetGoals(context.Background(), "", 10); err == nil {
 		t.Fatal("romcpPlanningStateAdapter.GetGoals without tenant succeeded in multi-tenant mode, want error")

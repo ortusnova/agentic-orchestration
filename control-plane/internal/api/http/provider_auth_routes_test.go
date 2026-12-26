@@ -21,6 +21,7 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
+	seedTenants(t, st, domain.DefaultTenantID)
 	eng := newTestFilesPolicyEngine(t, clk.Now)
 	auth := newTestSessionAuthenticator(t)
 

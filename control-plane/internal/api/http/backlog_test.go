@@ -18,6 +18,7 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	// Create 4 stories:
 	// s1 (delivered via CNPG delivery) -> unblocks s2

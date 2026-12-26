@@ -243,7 +243,6 @@ func TestUnifiedAllRoleLiveE2EWithOIDCAndCLI(t *testing.T) {
 	var procLogs bytes.Buffer
 	proc := exec.CommandContext(procCtx, aoControlBin,
 		"--role=all",
-		"-multi-tenant=true",
 		"-default-tenant-id=tenant-a",
 		"-deploy-env=self-hosted-e2e",
 		"-control-listen="+controlAddr,

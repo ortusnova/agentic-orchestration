@@ -128,7 +128,6 @@ spec:
             - --role=acp
             - -acp-listen=:7692
             - -deploy-env=dev
-            - -multi-tenant=true
             - -default-tenant-id=tenant-a
             - -acp-gateway-config=/etc/ao-acp/acp-gateway.json
             - -control-plane=http://ao-control.ao-dev.svc:8793

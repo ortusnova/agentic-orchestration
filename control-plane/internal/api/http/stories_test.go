@@ -22,6 +22,7 @@ func newTestStoriesEnv(t *testing.T, requireMFA bool) (*http.ServeMux, *store.St
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		TrustProxyHeaders: true,

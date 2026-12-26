@@ -151,6 +151,7 @@ func TestSecurityRegression_ApprovalPolicyMFAAndRejectReasonEnforced(t *testing.
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		TrustProxyHeaders: true,
@@ -279,6 +280,7 @@ func TestSecurityRegression_WorkClassCatalogValidationAndPUTEndpoints(t *testing
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{

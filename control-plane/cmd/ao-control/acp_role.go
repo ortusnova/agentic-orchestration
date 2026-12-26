@@ -18,7 +18,7 @@ import (
 func buildACPGateway(cfg Config, controlURL, resolvedControlToken string, log *slog.Logger) (*acpgateway.Gateway, http.Handler, error) {
 	acpCfg := cfg.ACP
 	acpCfg.RequireStatusAuth = true
-	acpCfg.MultiTenant = cfg.MultiTenant
+	acpCfg.MultiTenant = true
 	if strings.TrimSpace(acpCfg.DefaultTenantID) == "" {
 		acpCfg.DefaultTenantID = cfg.DefaultTenantID
 	}

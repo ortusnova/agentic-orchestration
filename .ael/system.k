@@ -806,15 +806,11 @@ impl.Bind(ref.invariant("injectable_core_services")) {
 
 impl.Bind(ref.invariant("always_multitenant_single_config_plane")) {
     verified_by = [
-        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit enforcing single-configuration-plane ForgeSync wiring (zero static ForgeRepos or MultiTenant gating)"),
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit enforcing single-configuration-plane ForgeSync wiring and always-multi-tenant cmd/ao-control composition (zero MultiTenant/ForgeRepos fields or toggles)"),
+        impl.symbol("TestMultiTenantCLIFlagsAndValidation", file="control-plane/cmd/ao-control/multi_tenant_test.go", purpose="Verifies ao-control is always multi-tenant and rejects removed -multi-tenant and -forge-repos flags fail-closed"),
         impl.file("control-plane/features/ao_config.feature", purpose="Executable Gherkin scenarios for declarative $XDG_CONFIG_HOME/ao/config.yml defaults and override precedence"),
         impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner"),
         impl.symbol("TestLoadClientConfig_XDGAndPrecedence"),
-    ]
-    unverified = [
-        impl.Gap {
-            reason = "Stage 2: delete the legacy MultiTenant bool toggle and remaining if !MultiTenant branches across control-plane/ and switch homelab-estate to always-multi-tenant."
-        }
     ]
 }
 

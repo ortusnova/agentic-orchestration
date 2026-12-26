@@ -25,6 +25,7 @@ func TestBoundaryProposalsHTTPAndInboxSurfaceE2E(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	// Seed Stage 1 contract story and two Stage 2 dependent stories waiting on Stage 1 merge.
 	var stage1 domain.Story

@@ -61,8 +61,7 @@ type Config struct {
 	ACPListen     string
 	DeployEnv     string
 
-	// Multi-tenant isolation settings
-	MultiTenant         bool
+	// Multi-tenant isolation settings (ao-control is always multi-tenant).
 	DefaultTenantID     string
 	PlatformAdminGroups []string
 
@@ -137,7 +136,6 @@ type Config struct {
 	ForgeToken         string
 	ForgeTokenFile     string
 	ForgeWebhookSecret string
-	ForgeRepos         []string
 	ForgeSyncInterval  time.Duration
 
 	CIRehearsalEnable             bool
@@ -198,8 +196,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.ACPListen, "acp-listen", firstNonEmpty(os.Getenv("AO_ACP_LISTEN"), DefaultACPListen), "ACP gateway HTTP listen address (env: AO_ACP_LISTEN)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", firstNonEmpty(os.Getenv("DEPLOY_ENV"), "dev"), "deployment environment tag (env: DEPLOY_ENV)")
 	var platformAdminGroupsCSV string
-	fs.BoolVar(&cfg.MultiTenant, "multi-tenant", parseBoolEnv("AO_MULTI_TENANT"), "enforce strict fail-closed multi-tenant isolation (env: AO_MULTI_TENANT)")
-	fs.StringVar(&cfg.DefaultTenantID, "default-tenant-id", firstNonEmpty(os.Getenv("AO_DEFAULT_TENANT_ID"), string(domain.DefaultTenantID)), "default tenant ID bound in single-tenant compatibility mode (env: AO_DEFAULT_TENANT_ID)")
+	fs.StringVar(&cfg.DefaultTenantID, "default-tenant-id", firstNonEmpty(os.Getenv("AO_DEFAULT_TENANT_ID"), string(domain.DefaultTenantID)), "default tenant ID for static -operator-token when -operator-token-tenant is omitted (env: AO_DEFAULT_TENANT_ID)")
 	fs.StringVar(&platformAdminGroupsCSV, "platform-admin-groups", os.Getenv("AO_PLATFORM_ADMIN_GROUPS"), "comma-separated IdP groups granted cross-tenant platform admin privileges for tenant onboarding (env: AO_PLATFORM_ADMIN_GROUPS)")
 
 	// Shared policy & internal tokens
@@ -274,13 +271,12 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.HatchetToken, "hatchet-token", os.Getenv("HATCHET_TOKEN"), "Hatchet API bearer token")
 	fs.StringVar(&cfg.HatchetTokenFile, "hatchet-token-file", firstNonEmpty(os.Getenv("CP_HATCHET_TOKEN_FILE"), os.Getenv("HATCHET_TOKEN_FILE")), "file containing Hatchet bearer token")
 
-	var forgeReposCSV, ciRehearsalReposCSV, ciRehearsalBoundaryPathsRaw string
+	var ciRehearsalReposCSV, ciRehearsalBoundaryPathsRaw string
 	fs.StringVar(&cfg.ForgeKind, "forge-kind", os.Getenv("AO_FORGE_KIND"), "forge kind: github or forgejo")
 	fs.StringVar(&cfg.ForgeURL, "forge-url", os.Getenv("AO_FORGE_URL"), "GitHub or Forgejo API base URL")
 	fs.StringVar(&cfg.ForgeToken, "forge-token", os.Getenv("AO_FORGE_TOKEN"), "forge API bearer token")
 	fs.StringVar(&cfg.ForgeTokenFile, "forge-token-file", os.Getenv("AO_FORGE_TOKEN_FILE"), "file containing forge API token")
 	fs.StringVar(&cfg.ForgeWebhookSecret, "forge-webhook-secret", os.Getenv("AO_FORGE_WEBHOOK_SECRET"), "HMAC secret verifying /api/v1/webhooks/{forge}")
-	fs.StringVar(&forgeReposCSV, "forge-repos", os.Getenv("AO_FORGE_REPOS"), "deprecated no-op (register repositories in the tenant DB catalog via Control API)")
 	fs.DurationVar(&cfg.ForgeSyncInterval, "forge-sync-interval", 60*time.Second, "forge sync background poll interval")
 
 	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnv("AO_CI_REHEARSAL_ENABLE"), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")
@@ -417,10 +413,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.Role = role
 
 	defaultTenant := domain.TenantID(cfg.DefaultTenantID).Normalized()
-	if !cfg.MultiTenant || !defaultTenant.IsEmpty() {
-		if err := defaultTenant.Validate(); err != nil {
-			return Config{}, fmt.Errorf("-default-tenant-id: %w", err)
-		}
+	if err := defaultTenant.Validate(); err != nil {
+		return Config{}, fmt.Errorf("-default-tenant-id: %w", err)
 	}
 	cfg.DefaultTenantID = string(defaultTenant)
 
@@ -452,7 +446,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.OIDCAllowedAudiences = splitCSV(oidcAudiencesCSV)
 	cfg.AllowedOrigins = splitCSV(allowedOriginsCSV)
 	cfg.PlatformAdminGroups = splitCSV(platformAdminGroupsCSV)
-	cfg.ForgeRepos = splitCSV(forgeReposCSV)
 	cfg.CIRehearsalRepos = splitCSV(ciRehearsalReposCSV)
 	if strings.TrimSpace(ciRehearsalBoundaryPathsRaw) != "" {
 		boundaries, berr := parseBoundaryPathsJSON(ciRehearsalBoundaryPathsRaw)
@@ -472,6 +465,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Egress.AllowSessionTokens = allowSess
+	cfg.Egress.MultiTenant = true
+	cfg.Egress.DefaultTenantID = cfg.DefaultTenantID
 	cfg.Egress.ControlToken = cfg.ControlToken
 	cfg.Egress.ControlTokenFile = cfg.ControlTokenFile
 	cfg.Egress.ControlPlane = cfg.ControlPlaneURL
@@ -519,7 +514,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.ACP.EgressURL = cfg.SplitEgressURL
 	cfg.ACP.EgressTokenFile = cfg.SplitEgressTokenFile
 	cfg.ACP.RequireStatusAuth = true
-	cfg.ACP.MultiTenant = cfg.MultiTenant
+	cfg.ACP.MultiTenant = true
 	cfg.ACP.DefaultTenantID = cfg.DefaultTenantID
 
 	// Control-only features (NEVER parsed/mounted in --role=egress or --role=acp!)
@@ -648,7 +643,7 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 		},
 		BearerTokens:    bearerTokens,
 		AllowedOrigins:  c.AllowedOrigins,
-		MultiTenant:     c.MultiTenant,
+		MultiTenant:     true,
 		DefaultTenantID: domain.TenantID(c.DefaultTenantID).Normalized(),
 	}, nil
 }

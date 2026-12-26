@@ -293,7 +293,6 @@ PY
   "$ao_control_bin" \
     --role=egress \
     -egress-listen="127.0.0.1:${egress_port}" \
-    -multi-tenant=true \
     -control-plane="http://127.0.0.1:${cp_port}" \
     -control-token-file="$workdir/control-token" \
     -nono="127.0.0.1:${nono_port}" \

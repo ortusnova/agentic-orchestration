@@ -860,7 +860,7 @@ func TestMultiTenantFailClosedAndSingleTenantCompat(t *testing.T) {
 
 	t.Run("single_tenant compatibility defaults to default tenant", func(t *testing.T) {
 		ctx := t.Context()
-		sqlStore := openTestSQLStore(t, "tenant-b")
+		sqlStore := openTestSQLStore(t, string(domain.DefaultTenantID), "tenant-b")
 		svc, err := NewService(Config{
 			ControlTokens: []string{"ctrl"},
 			Store:         sqlStore,

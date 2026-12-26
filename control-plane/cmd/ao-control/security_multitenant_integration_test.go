@@ -172,7 +172,6 @@ func TestSecurityMultiTenantAllRoleIntegration(t *testing.T) {
 
 	addrs := startRole(t, []string{
 		"-role=all",
-		"-multi-tenant",
 		"-deploy-env=staging-mt",
 		"-control-listen=127.0.0.1:0",
 		"-egress-listen=127.0.0.1:0",
@@ -503,7 +502,6 @@ func TestSplitRoleMultiTenantEgressAndACPIsolation(t *testing.T) {
 
 	egAddrs := startRole(t, []string{
 		"-role=egress",
-		"-multi-tenant",
 		"-egress-listen=127.0.0.1:0",
 		"-control-plane=http://127.0.0.1:18793",
 		"-control-token=" + ctrlTok,
@@ -515,7 +513,6 @@ func TestSplitRoleMultiTenantEgressAndACPIsolation(t *testing.T) {
 	})
 	acpAddrs := startRole(t, []string{
 		"-role=acp",
-		"-multi-tenant",
 		"-acp-listen=127.0.0.1:0",
 		"-control-plane=http://127.0.0.1:18793",
 		"-control-token=" + ctrlTok,

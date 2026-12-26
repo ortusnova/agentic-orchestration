@@ -80,7 +80,6 @@ func TestOperatorTokenTenantAndWorkerTokenLeastPrivilege(t *testing.T) {
 
 	addrs := startRole(t, []string{
 		"-role=all",
-		"-multi-tenant=true",
 		"-default-tenant-id=tenant-a",
 		"-deploy-env=test-lp",
 		"-control-listen=127.0.0.1:0",

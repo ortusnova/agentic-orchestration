@@ -56,6 +56,7 @@ func TestPlanningStoreSnapshot_StewardSourcesContract(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
@@ -139,6 +140,7 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
 
 	// Seed goals, synced OpenSpec stories, delivery, workstream, and attention item.
 	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {

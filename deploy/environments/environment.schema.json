@@ -46,7 +46,7 @@
           "$ref": "#/$defs/port"
         },
         "multi_tenant": {
-          "description": "Enable strict fail-closed multi-tenant isolation (-multi-tenant=true).",
+          "description": "Legacy compatibility marker (ao-control is always multi-tenant).",
           "type": "boolean"
         }
       }

@@ -89,7 +89,7 @@ make dev-reload COMPONENT=config
   - `openbao` (`2.2.0`, digest-pinned, non-root) provides isolated per-user provider credential custody strictly to `ao-acp`.
   - `dex` (`v2.45.1`), `hatchet-engine` + `hatchet-api` + `hatchet-frontend` (`v0.124.6`), `fake-llm` (TLS `:8443` + HTTP `:8090`), `fake-git` (`:8091` + TLS `:8444`).
   - Unmodified upstream `nono` (`v0.84.0`, digest-pinned, trusting the combined system + disposable dev CA bundle).
-  - Multi-tenant split-role `ao-egress` (`--role=egress -multi-tenant=true`), `ao-acp` (`--role=acp -multi-tenant=true`, zero DB credentials; isolated OpenBao custody vault access), `ao-control` (`--role=control -multi-tenant=true`, least-privilege `ao-cluster-ro` RBAC without Secrets), and `org-context` (`--multi-tenant`).
+  - Always-multi-tenant split-role `ao-egress` (`--role=egress`), `ao-acp` (`--role=acp`, zero DB credentials; isolated OpenBao custody vault access), `ao-control` (`--role=control`, least-privilege `ao-cluster-ro` RBAC without Secrets), and `org-context` (`--multi-tenant`).
 - **`agent-sandbox-system` namespace (`PodSecurity: restricted`):** official `kubernetes-sigs/agent-sandbox` controller (`v1.0.13`).
 - **`agent-sandboxes` namespace (`PodSecurity: restricted`):**
   - `SandboxTemplate/ao-sandbox-dev` (`readOnlyRootFilesystem: true`, UID/GID `1000`, `drop: [ALL]`, `automountServiceAccountToken: false`, `RuntimeDefault` seccomp, `NO_PROXY` limited strictly to loopback + `ao-egress`/`ao-acp`).
