@@ -458,7 +458,7 @@ ext.Module("ao_control_cli") {
     statement = "Modular-monolith composition binary uniting control (:8793), pure egress (:7691), and ACP gateway (:7692) roles via --role=all|control|egress|acp, with in-process pre-HTTP server admin commands (install, migrate, probe) and egress.CredentialCommand fast-paths."
     runtime = "go_binary"
     preserves = [
-        ref.invariant("injectable_core_services_and_pre_http_install"),
+        ref.invariant("injectable_core_services"),
         ref.invariant("always_multitenant_single_config_plane"),
     ]
     implements = [

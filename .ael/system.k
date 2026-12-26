@@ -404,10 +404,10 @@ ael.Invariant("write_to_effect_control_plane_wiring") {
     ]
 }
 
-ael.Invariant("injectable_core_services_and_pre_http_install") {
-    title = "Injectable Core Domain Services, DDL-Only Migrations & Pre-HTTP Install"
-    statement = "Domain business logic lives in DI-injectable, transport-agnostic core services shared by both thin api_http controllers and in-process ao_control_cli install/admin commands (zero HTTP calls from server/install CLI). SQL migrations are strictly DDL-only (zero seeded tenant/user rows); pre-network ao-control install atomically creates the sole immutable is_platform_admin=true superadmin platform tenant (DB partial unique index + immutability trigger); and ao-control fails closed on HTTP startup if no superadmin platform tenant exists."
-    category = "security"
+ael.Invariant("injectable_core_services") {
+    title = "Injectable Core Domain Services Shared Across HTTP & Server CLI"
+    statement = "Domain business logic lives in DI-injectable, transport-agnostic core services shared by both thin api_http controllers and in-process ao_control_cli server/admin commands (zero business logic in HTTP handlers; zero HTTP calls from the server/admin CLI)."
+    category = "consistency"
     scope = [
         ref.component("ao_control_cli"),
         ref.component("api_http"),
@@ -615,21 +615,20 @@ ael.Decision("multi_tenant_uow_store") {
     }
 }
 
-ael.Decision("injectable_core_services_and_always_multitenant_install") {
-    title = "Injectable Core Domain Services, Always Multi-Tenant & Pre-HTTP Install"
-    statement = "Extract tenant, onboarding, and catalog business logic out of HTTP handlers into DI-injectable transport-agnostic core services shared by both thin api_http controllers and in-process ao-control install/admin commands; keep SQL migrations strictly DDL-only (no seeded default tenant); enforce a single immutable is_platform_admin=true superadmin platform tenant via DB partial unique index + trigger and fail-closed HTTP startup; and delete the MultiTenant bool mode toggle."
-    rationale = "Eliminates split-brain if !MultiTenant branches (299 references across 59 files), removes HTTP chicken-and-egg install races before network exposure, keeps migrations pure DDL, and upholds the invisible_core / di_boundaries ontology."
+ael.Decision("pre_http_superadmin_tenant_install") {
+    title = "Pre-HTTP Superadmin Platform Tenant Install via Injected Core Services"
+    statement = "Onboarding the initial superadmin platform tenant uses a pre-network server command (`ao-control install`) wired directly to DI-injectable core services (zero HTTP calls) to atomically create the sole immutable `is_platform_admin=true` tenant (enforced by a DB partial unique index and immutability trigger) and initial admin identity binding before HTTP is ever exposed; `ao-control` fails closed on HTTP startup if no superadmin platform tenant exists."
+    rationale = "Prevents unauthenticated first-caller hijack on fresh deployments, keeps first-tenant onboarding data out of SQL migrations (while leaving migrations free for legitimate schema changes, backfills, and data manipulations), and ensures single-org self-hosted installs use the exact same always-multi-tenant model as multi-org deployments."
     governs = [
         ref.component("ao_control_cli"),
         ref.component("api_http"),
         ref.component("api_store_system"),
         ref.component("api_store_tenant"),
-        ref.component("ao_cli"),
     ]
     rejected_alternatives = {
         business_logic_in_http_handlers = "Embedding tenant/catalog/onboarding transactions directly in net/http handlers forces admin/install CLIs to duplicate logic or make HTTP calls."
-        http_based_install_cli = "Bootstrapping the first superadmin tenant over live HTTP creates an unauthenticated first-caller hijack race before the database is initialized."
-        seed_default_tenant_in_sql_migration = "Seeding tenant rows inside SQL schema migrations conflates DDL with environment data and silently claims the first-tenant slot."
+        http_based_first_tenant_install = "Creating the first superadmin tenant over live HTTP introduces an unauthenticated first-caller hijack race before the database is initialized."
+        seed_first_tenant_in_migration = "Migrations may legitimately perform data manipulations or reference backfills, but onboarding the first tenant is installation-specific identity/config data that belongs in `ao-control install`, not in a SQL migration."
         single_tenant_mode_flag = "Maintaining a MultiTenant bool flag breeds divergent if !MultiTenant auth and static-flag bypasses; a single-org install is simply a multi-tenant deployment with one superadmin platform tenant."
     }
 }
@@ -794,10 +793,10 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
     ]
 }
 
-impl.Bind(ref.invariant("injectable_core_services_and_pre_http_install")) {
+impl.Bind(ref.invariant("injectable_core_services")) {
     unverified = [
         impl.Gap {
-            reason = "Stage 2: extract injectable control-plane/internal/api/service (TenantService, CatalogService, OnboardingService) shared by thin api_http controllers and in-process ao-control install, remove 'default' tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
+            reason = "Stage 2: extract injectable control-plane/internal/api/service (TenantService, CatalogService, OnboardingService) shared by thin api_http controllers and in-process ao-control install/admin commands, remove first-tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
         }
     ]
 }
