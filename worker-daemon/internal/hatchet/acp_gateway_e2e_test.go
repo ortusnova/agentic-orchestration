@@ -397,6 +397,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		Sessions: &engineering.ACPGatewayExecutor{
 			GatewayURL:      gwURL,
 			TokenFile:       tokFile,
+			TenantID:        "tenant-a",
 			WorkerID:        "worker-gpu-1-hatchet",
 			Policy:          "build",
 			SandboxMode:     "tunnel",
@@ -468,6 +469,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 			t.Fatal(rerr)
 		}
 		req.Header.Set("Authorization", "Bearer hatchet-gw-secret")
+		req.Header.Set("X-Ortus-Tenant-ID", "tenant-a")
 		resp, gerr := http.DefaultClient.Do(req)
 		if gerr != nil {
 			t.Fatal(gerr)
@@ -486,11 +488,21 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 			Breaker struct {
 				State string `json:"state"`
 			} `json:"breaker"`
+			ScopedBreakers map[string]struct {
+				State string `json:"state"`
+			} `json:"scoped_breakers"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		return payload.Policy.Version, payload.Policy.Policies["build"].Model, payload.Breaker.State
+		state := payload.Breaker.State
+		for _, sb := range payload.ScopedBreakers {
+			if sb.State == "open" {
+				state = sb.State
+				break
+			}
+		}
+		return payload.Policy.Version, payload.Policy.Policies["build"].Model, state
 	}
 
 	waitStep := func(idx int, label string, wantCompleted int) {
@@ -506,7 +518,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	runFourSteps := func(idx int, workstreamID, title string) (spaceRoot string) {
 		t.Helper()
 		baseCompleted := len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED))
-		baseInput := fmt.Sprintf(`{"deploy_env":"prod","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
+		baseInput := fmt.Sprintf(`{"deploy_env":"prod","tenant_id":"tenant-a","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
 
 		p1 := `{"input":` + baseInput + `,"parents":{}}`
 		e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), p1))
