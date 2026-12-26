@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -173,7 +174,14 @@ func (h *tenantHandler) handleUpsertTenant(w http.ResponseWriter, r *http.Reques
 	}
 
 	platformAdmin := h.isPlatformAdmin(p)
-	if h.auth.MultiTenant() && !platformAdmin {
+	if !h.auth.MultiTenant() {
+		singleTenant := h.auth.DefaultTenantID()
+		if tid != singleTenant {
+			writeError(w, http.StatusConflict, "single_tenant_mode",
+				fmt.Sprintf("single-tenant mode allows only tenant %q; enable -multi-tenant to provision additional tenants", singleTenant))
+			return
+		}
+	} else if !platformAdmin {
 		if p.TenantID.Normalized() != tid {
 			writeError(w, http.StatusForbidden, "tenant_forbidden", "tenant approver cannot create, modify, or suspend another tenant; platform admin is required")
 			return
@@ -230,10 +238,18 @@ func (h *tenantHandler) requireTenantAdminScope(w http.ResponseWriter, r *http.R
 		writeDomainError(w, err)
 		return "", false
 	}
+	// In single-tenant mode, enforce the single-tenant-row invariant.
 	// In multi-tenant mode, a non-platform-admin approver may only manage
 	// memberships of their active verified tenant (preventing cross-tenant
 	// privilege escalation).
-	if h.auth.MultiTenant() && !h.isPlatformAdmin(p) && p.TenantID.Normalized() != target {
+	if !h.auth.MultiTenant() {
+		singleTenant := h.auth.DefaultTenantID()
+		if target != singleTenant {
+			writeError(w, http.StatusConflict, "single_tenant_mode",
+				fmt.Sprintf("single-tenant mode allows only tenant %q; enable -multi-tenant to manage additional tenants", singleTenant))
+			return "", false
+		}
+	} else if !h.isPlatformAdmin(p) && p.TenantID.Normalized() != target {
 		writeError(w, http.StatusForbidden, "tenant_forbidden", "approver can only manage memberships for their active verified tenant")
 		return "", false
 	}

@@ -175,7 +175,6 @@ spec:
             - -forge-kind=github
             - -forge-url=http://fake-git.ao-dev.svc:8091
             - -forge-token-file=/run/secrets/ao/forge-token
-            - -forge-repos=demo/sample-app,demo/sample-specs
             - -forge-sync-interval=15s
             - -spec-store=/var/lib/ao-control/spec-store
             - -spec-store-repo=http://fake-git.ao-dev.svc:8091/demo/sample-specs.git

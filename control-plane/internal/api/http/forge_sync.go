@@ -1053,12 +1053,18 @@ func (s *ForgeSyncService) PollRepository(ctx context.Context, repository string
 	}, nil
 }
 
-// PollAll runs incremental poll sync across repositories (or all configured
-// repositories when repositories is nil).
+// PollAll runs incremental poll sync across repositories (or all DB catalog
+// repositories for the verified tenant when repositories is empty).
 func (s *ForgeSyncService) PollAll(ctx context.Context, repositories []string) ([]PollResult, error) {
 	repos := repositories
-	if repos == nil {
-		repos = s.repositories
+	if len(repos) == 0 {
+		if s.useTenantCatalog {
+			if tid, err := s.resolvePollTenant(ctx, ""); err == nil && !tid.IsEmpty() {
+				repos = s.tenantDBRepositories(ctx, tid)
+			}
+		} else {
+			repos = s.repositories
+		}
 	}
 	results := make([]PollResult, 0, len(repos))
 	for _, repo := range repos {
@@ -1133,9 +1139,51 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 		}
 		return
 	}
+	if s.useTenantCatalog {
+		if sys, ok := s.store.(SystemStore); ok {
+			var tenants []domain.Tenant
+			if err := sys.System(ctx, func(sysRepos system.Repos) error {
+				var listErr error
+				tenants, listErr = sysRepos.Tenants.ListTenants(ctx)
+				return listErr
+			}); err != nil {
+				s.log.Warn("forge poll failed to enumerate tenants", slog.String("error", err.Error()))
+				return
+			}
+			for _, t := range tenants {
+				if t.Status != domain.TenantStatusActive {
+					continue
+				}
+				tenantRepos := s.tenantDBRepositories(ctx, t.ID)
+				if len(tenantRepos) == 0 {
+					continue
+				}
+				results, err := s.PollAll(ContextWithTenantID(ctx, t.ID), tenantRepos)
+				if err != nil {
+					s.log.Warn("forge poll cycle failed",
+						slog.String("tenant_id", string(t.ID)),
+						slog.String("error", err.Error()),
+					)
+					continue
+				}
+				created := 0
+				for _, r := range results {
+					created += r.CreatedCount
+				}
+				if created > 0 {
+					s.log.Info("forge poll cycle recorded deliveries",
+						slog.String("tenant_id", string(t.ID)),
+						slog.Int("repositories", len(results)),
+						slog.Int("created_count", created),
+					)
+				}
+			}
+			return
+		}
+	}
 	if !s.tenantID.IsEmpty() {
 		repos := s.repositories
-		if len(repos) == 0 && s.useTenantCatalog {
+		if s.useTenantCatalog {
 			repos = s.tenantDBRepositories(ctx, s.tenantID)
 		}
 		if len(repos) == 0 {
@@ -1160,7 +1208,7 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 		return
 	}
 	if sys, ok := s.store.(SystemStore); ok {
-		if len(s.repositories) == 0 && !s.useTenantCatalog {
+		if len(s.repositories) == 0 {
 			return
 		}
 		var tenants []domain.Tenant
@@ -1177,12 +1225,6 @@ func (s *ForgeSyncService) runPollPass(ctx context.Context) {
 				continue
 			}
 			tenantRepos := s.tenantDBRepositories(ctx, t.ID)
-			if len(tenantRepos) == 0 {
-				if s.multiTenant {
-					continue
-				}
-				tenantRepos = s.repositories
-			}
 			if len(tenantRepos) == 0 {
 				continue
 			}
@@ -1239,7 +1281,7 @@ func (s *ForgeSyncService) tenantDBRepositories(ctx context.Context, tenantID do
 }
 
 // HasDynamicTargets reports whether the service has static repositories,
-// tenant bindings, or a multi-tenant DB catalog store to poll.
+// tenant bindings, or a DB tenant catalog store to poll.
 func (s *ForgeSyncService) HasDynamicTargets() bool {
 	if s == nil || s.client == nil {
 		return false
@@ -1248,7 +1290,7 @@ func (s *ForgeSyncService) HasDynamicTargets() bool {
 		return true
 	}
 	_, hasSys := s.store.(SystemStore)
-	return s.multiTenant && s.useTenantCatalog && hasSys
+	return s.useTenantCatalog && hasSys
 }
 
 // ---------------------------------------------------------------------------

@@ -332,7 +332,14 @@ func (h *onboardingHandler) handleBootstrap(w http.ResponseWriter, r *http.Reque
 	}
 
 	platformAdmin := h.isPlatformAdmin(p)
-	if h.auth.MultiTenant() && !platformAdmin && targetTID != activeTID {
+	if !h.auth.MultiTenant() {
+		singleTenant := h.auth.DefaultTenantID()
+		if targetTID != singleTenant {
+			writeError(w, http.StatusConflict, "single_tenant_mode",
+				fmt.Sprintf("single-tenant mode allows only tenant %q; enable -multi-tenant to bootstrap additional tenants", singleTenant))
+			return
+		}
+	} else if !platformAdmin && targetTID != activeTID {
 		writeError(w, http.StatusForbidden, "tenant_forbidden", "only platform admins may bootstrap another tenant")
 		return
 	}

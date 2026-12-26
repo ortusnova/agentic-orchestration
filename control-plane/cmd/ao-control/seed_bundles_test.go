@@ -59,7 +59,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 		t.Fatalf("NewLocalStore: %v", err)
 	}
 	seeder := &onDemandBundleSeeder{
-		cfg:       Config{ForgeRepos: []string{"example/demo"}},
+		cfg:       Config{},
 		workStore: st,
 		bStore:    bStore,
 		gitBin:    "git",
@@ -116,10 +116,10 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	runTestGit(t, "", "init", "-q", dstRepo)
 	runTestGit(t, dstRepo, "fetch", "-q", "--update-head-ok", bundleFile, "+refs/*:refs/*")
 
-	// 2. Query-param repo outside ForgeRepos allowlist is refused fail-closed.
+	// 2. Query-param repo not registered in tenant DB catalog is refused fail-closed.
 	q := url.Values{"repo": {"evil/repo"}, "base_branch": {"main"}}
 	if _, err := seeder.Seed(ctx, "ws-unlisted/seed.bundle", q); err == nil {
-		t.Fatal("expected unlisted repo outside ForgeRepos allowlist to fail closed")
+		t.Fatal("expected unregistered repo to fail closed")
 	}
 
 	// 3. Non-seed snapshot key returns (false, nil) so 404 is preserved.
@@ -127,7 +127,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 		t.Fatalf("snapshot key Seed = (%v, %v), want (false, nil)", seeded, err)
 	}
 
-	// 4. Empty ForgeRepos FAILS CLOSED unless repository is registered in tenant DB catalog.
+	// 4. Unregistered repo FAILS CLOSED in both single-tenant and multi-tenant modes.
 	emptyAllowSeeder := &onDemandBundleSeeder{
 		cfg:       Config{MultiTenant: true},
 		workStore: st,

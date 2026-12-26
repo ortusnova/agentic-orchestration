@@ -280,7 +280,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.ForgeToken, "forge-token", os.Getenv("AO_FORGE_TOKEN"), "forge API bearer token")
 	fs.StringVar(&cfg.ForgeTokenFile, "forge-token-file", os.Getenv("AO_FORGE_TOKEN_FILE"), "file containing forge API token")
 	fs.StringVar(&cfg.ForgeWebhookSecret, "forge-webhook-secret", os.Getenv("AO_FORGE_WEBHOOK_SECRET"), "HMAC secret verifying /api/v1/webhooks/{forge}")
-	fs.StringVar(&forgeReposCSV, "forge-repos", os.Getenv("AO_FORGE_REPOS"), "comma-separated owner/repo list for forge sync polling")
+	fs.StringVar(&forgeReposCSV, "forge-repos", os.Getenv("AO_FORGE_REPOS"), "deprecated no-op (register repositories in the tenant DB catalog via Control API)")
 	fs.DurationVar(&cfg.ForgeSyncInterval, "forge-sync-interval", 60*time.Second, "forge sync background poll interval")
 
 	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnv("AO_CI_REHEARSAL_ENABLE"), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")

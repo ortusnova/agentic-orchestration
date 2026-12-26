@@ -251,19 +251,10 @@ func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, tenantID domai
 }
 
 func (s *onDemandBundleSeeder) repoAllowed(ctx context.Context, tenantID domain.TenantID, repo string) bool {
-	// In single-tenant mode, static -forge-repos allowlists permitted repos.
-	// In multi-tenant mode, NEVER allow global ForgeRepos to authorize cross-tenant
-	// cloning; allow strictly repos registered in the verified tenant's DB
-	// repositories catalog (or the tenant's own workstream ledger record via fromLedger).
-	if !s.cfg.MultiTenant && len(s.cfg.ForgeRepos) > 0 {
-		for _, raw := range s.cfg.ForgeRepos {
-			if strings.EqualFold(strings.TrimSpace(raw), repo) {
-				return true
-			}
-		}
-	}
-	// Fail closed unless repo is explicitly registered in the verified tenant's
-	// DB repositories catalog. Never return true unconditionally.
+	// Single configuration plane: both single-tenant (1 tenant row) and
+	// multi-tenant (N tenant rows) authorize strictly against repositories
+	// registered in the verified tenant's DB catalog (or the tenant's own
+	// workstream ledger record via fromLedger). Fail closed otherwise.
 	if s.workStore == nil || tenantID.IsEmpty() {
 		return false
 	}

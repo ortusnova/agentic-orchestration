@@ -243,103 +243,89 @@ func buildControlRuntime(
 			cleanupOnErr()
 			return nil, fmt.Errorf("resolve spec-store forge token: %w", err)
 		}
-		if !cfg.MultiTenant {
-			planSyncTenant := defaultTenantID
-			if planSyncTenant.IsEmpty() {
-				planSyncTenant = domain.DefaultTenantID
+		// Single configuration plane: both single-tenant (1 tenant row) and
+		// multi-tenant (N tenant rows) execute the exact same active-tenant
+		// DB catalog plan-sync loop, reusing per-(tenant, project) PlanSyncer
+		// instances so git-clone/fetch and digest-skip state work identically.
+		interval := cfg.PlanSyncInterval
+		if interval <= 0 {
+			interval = 60 * time.Second
+		}
+		rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
+			type syncKey struct {
+				tenantID domain.TenantID
+				slug     string
 			}
-			syncer, sErr := store.NewPlanSyncer(st, store.PlanSyncConfig{
-				TenantID:     planSyncTenant,
-				Project:      projSlug,
-				StoreRoot:    cfg.SpecStorePath,
-				RepoURL:      specRepoURL,
-				RepoBranch:   specRepoBranch,
-				GitToken:     gitToken,
-				PollInterval: cfg.PlanSyncInterval,
-				OnSynced: func(summary store.PlanSyncSummary) {
-					rebuildTenant := summary.TenantID.Normalized()
-					if rebuildTenant.IsEmpty() {
-						rebuildTenant = planSyncTenant
-					}
-					_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(context.Background(), rebuildTenant), projSlug)
-				},
-				Logger: log,
-			})
-			if sErr != nil {
-				cleanupOnErr()
-				return nil, fmt.Errorf("plan syncer: %w", sErr)
-			}
-			rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
-				if runErr := syncer.RunLoop(bgCtx); runErr != nil && bgCtx.Err() == nil {
-					log.Warn("plan syncer stopped", slog.String("error", runErr.Error()))
+			syncers := make(map[syncKey]*store.PlanSyncer)
+			syncAllTenants := func() {
+				var tenants []domain.Tenant
+				if err := st.System(bgCtx, func(sys system.Repos) error {
+					var lerr error
+					tenants, lerr = sys.Tenants.ListTenants(bgCtx)
+					return lerr
+				}); err != nil {
+					return
 				}
-			})
-		} else {
-			interval := cfg.PlanSyncInterval
-			if interval <= 0 {
-				interval = 60 * time.Second
-			}
-			rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
-				syncAllTenants := func() {
-					var tenants []domain.Tenant
-					if err := st.System(bgCtx, func(sys system.Repos) error {
-						var lerr error
-						tenants, lerr = sys.Tenants.ListTenants(bgCtx)
-						return lerr
-					}); err != nil {
-						return
+				for _, t := range tenants {
+					if t.Status != domain.TenantStatusActive {
+						continue
 					}
-					for _, t := range tenants {
-						if t.Status != domain.TenantStatusActive {
-							continue
+					var dbProjects []domain.ProjectRecord
+					_ = st.Read(bgCtx, t.ID, func(repos store.Repos) error {
+						var perr error
+						dbProjects, perr = repos.Catalog.ListProjects(bgCtx, store.ProjectFilter{})
+						return perr
+					})
+					slugs := make([]string, 0, max(1, len(dbProjects)))
+					for _, p := range dbProjects {
+						if strings.TrimSpace(p.Slug) != "" {
+							slugs = append(slugs, p.Slug)
 						}
-						var dbProjects []domain.ProjectRecord
-						_ = st.Read(bgCtx, t.ID, func(repos store.Repos) error {
-							var perr error
-							dbProjects, perr = repos.Catalog.ListProjects(bgCtx, store.ProjectFilter{})
-							return perr
-						})
-						slugs := make([]string, 0, max(1, len(dbProjects)))
-						for _, p := range dbProjects {
-							if strings.TrimSpace(p.Slug) != "" {
-								slugs = append(slugs, p.Slug)
-							}
-						}
-						if len(slugs) == 0 {
-							slugs = []string{projSlug}
-						}
-						for _, slug := range slugs {
-							syncer, serr := store.NewPlanSyncer(st, store.PlanSyncConfig{
-								TenantID:   t.ID,
-								Project:    slug,
-								StoreRoot:  cfg.SpecStorePath,
-								RepoURL:    specRepoURL,
-								RepoBranch: specRepoBranch,
-								GitToken:   gitToken,
-								Logger:     log,
+					}
+					if len(slugs) == 0 {
+						slugs = []string{projSlug}
+					}
+					for _, slug := range slugs {
+						k := syncKey{tenantID: t.ID, slug: slug}
+						syncer, ok := syncers[k]
+						if !ok {
+							tid := t.ID
+							projectSlug := slug
+							var serr error
+							syncer, serr = store.NewPlanSyncer(st, store.PlanSyncConfig{
+								TenantID:     tid,
+								Project:      projectSlug,
+								StoreRoot:    cfg.SpecStorePath,
+								RepoURL:      specRepoURL,
+								RepoBranch:   specRepoBranch,
+								GitToken:     gitToken,
+								PollInterval: interval,
+								OnSynced: func(_ store.PlanSyncSummary) {
+									_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(context.Background(), tid), projectSlug)
+								},
+								Logger: log,
 							})
 							if serr != nil {
 								continue
 							}
-							if _, serr := syncer.SyncOnce(bgCtx); serr == nil {
-								_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(bgCtx, t.ID), slug)
-							}
+							syncers[k] = syncer
 						}
+						syncer.RunPass(bgCtx)
 					}
 				}
-				syncAllTenants()
-				ticker := time.NewTicker(interval)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-bgCtx.Done():
-						return
-					case <-ticker.C:
-						syncAllTenants()
-					}
+			}
+			syncAllTenants()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-ticker.C:
+					syncAllTenants()
 				}
-			})
-		}
+			}
+		})
 	}
 
 	// 8. Optional EscalationEmitter.
@@ -363,11 +349,6 @@ func buildControlRuntime(
 		rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
 			_ = forgeSyncSvc.RunPollLoop(bgCtx, interval)
 		})
-	} else if strings.TrimSpace(cfg.ForgeURL) != "" && strings.TrimSpace(cfg.ForgeKind) != "" {
-		log.Warn("forge sync configured without repositories; pass -forge-repos to enable PR delivery polling",
-			slog.String("forge_kind", cfg.ForgeKind),
-			slog.String("forge_url", cfg.ForgeURL),
-		)
 	}
 
 	// 10. WorkLedgerRouter (stories, forge sync, spec-prs, planning snapshot, goals, inbox, projects graph + SSE).
@@ -803,7 +784,10 @@ func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectReg
 		}
 		specPRClient = sc
 	}
-	if forgeClient == nil && strings.TrimSpace(cfg.ForgeWebhookSecret) == "" && len(cfg.ForgeRepos) == 0 {
+	if len(cfg.ForgeRepos) > 0 {
+		log.Warn("-forge-repos / AO_FORGE_REPOS is deprecated and ignored; register repositories in the database tenant catalog via the Control API")
+	}
+	if forgeClient == nil && strings.TrimSpace(cfg.ForgeWebhookSecret) == "" {
 		return nil, specPRClient, nil
 	}
 	var forgeTenantID domain.TenantID
@@ -815,10 +799,9 @@ func buildForgeServices(cfg Config, st *store.Store, projReg *apihttp.ProjectReg
 		Client:           forgeClient,
 		ForgeKind:        fk,
 		WebhookSecret:    cfg.ForgeWebhookSecret,
-		Repositories:     cfg.ForgeRepos,
 		TenantID:         forgeTenantID,
 		MultiTenant:      cfg.MultiTenant,
-		UseTenantCatalog: cfg.MultiTenant,
+		UseTenantCatalog: true,
 		OnDeliveriesChanged: func(_ []string) {
 			if cfg.MultiTenant {
 				return
