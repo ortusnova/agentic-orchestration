@@ -394,7 +394,7 @@ ael.Invariant("tenant_scoped_provider_routing_and_credentials") {
 
 ael.Invariant("write_to_effect_control_plane_wiring") {
     title = "Write-to-Effect Control-Plane Wiring (No Dead-End Catalog/Policy Tables)"
-    statement = "Every persisted tenant catalog, routing, credential, quota, or policy record exposed via control_api must be consumed by its runtime dataplane and proven by behavioral two-tenant tests showing API mutations alter live execution (or explicitly tracked as an architecture-reviewed impl.Gap)."
+    statement = "Every persisted tenant catalog, routing, credential, quota, or policy record exposed via control_api must be consumed by its runtime dataplane and proven end-to-end by behavioral two-tenant tests showing API mutations alter live execution."
     category = "consistency"
     scope = [
         ref.component("api_http"),
