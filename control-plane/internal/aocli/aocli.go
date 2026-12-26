@@ -39,6 +39,8 @@ Commands:
   workstream       manage durable workstreams (list, get, create, cancel)
   budget-override  grant additional USD/token budget or reset runaway lock
   catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas)
+  tenant           manage tenants and user RBAC memberships (list, create, members)
+  onboard          inspect readiness or declaratively bootstrap a tenant (status, bootstrap)
   inbox            show unified ranked human-attention & backlog inbox
   spec-prs         list open spec-store PRs
   usage            show LLM billing modes, token totals, API spend, and subscription quotas (alias: quotas)
@@ -129,6 +131,10 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runBudgetOverrideCmd(ctx, cmdArgs, g, opts)
 	case "catalog":
 		return runCatalogCmd(ctx, cmdArgs, g, opts)
+	case "tenant", "tenants":
+		return runTenantCmd(ctx, cmdArgs, g, opts)
+	case "onboard", "onboarding":
+		return runOnboardCmd(ctx, cmdArgs, g, opts)
 	case "inbox":
 		return runInboxCmd(ctx, cmdArgs, g, opts)
 	case "spec-prs":

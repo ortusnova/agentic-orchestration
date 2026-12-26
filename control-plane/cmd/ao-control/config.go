@@ -62,8 +62,9 @@ type Config struct {
 	DeployEnv     string
 
 	// Multi-tenant isolation settings
-	MultiTenant     bool
-	DefaultTenantID string
+	MultiTenant         bool
+	DefaultTenantID     string
+	PlatformAdminGroups []string
 
 	// Shared policy & internal tokens
 	WorkClassConfigFile string
@@ -196,8 +197,10 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.EgressListen, "egress-listen", firstNonEmpty(os.Getenv("AO_EGRESS_LISTEN"), DefaultEgressListen), "egress proxy HTTP listen address (env: AO_EGRESS_LISTEN)")
 	fs.StringVar(&cfg.ACPListen, "acp-listen", firstNonEmpty(os.Getenv("AO_ACP_LISTEN"), DefaultACPListen), "ACP gateway HTTP listen address (env: AO_ACP_LISTEN)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", firstNonEmpty(os.Getenv("DEPLOY_ENV"), "dev"), "deployment environment tag (env: DEPLOY_ENV)")
+	var platformAdminGroupsCSV string
 	fs.BoolVar(&cfg.MultiTenant, "multi-tenant", parseBoolEnv("AO_MULTI_TENANT"), "enforce strict fail-closed multi-tenant isolation (env: AO_MULTI_TENANT)")
 	fs.StringVar(&cfg.DefaultTenantID, "default-tenant-id", firstNonEmpty(os.Getenv("AO_DEFAULT_TENANT_ID"), string(domain.DefaultTenantID)), "default tenant ID bound in single-tenant compatibility mode (env: AO_DEFAULT_TENANT_ID)")
+	fs.StringVar(&platformAdminGroupsCSV, "platform-admin-groups", os.Getenv("AO_PLATFORM_ADMIN_GROUPS"), "comma-separated IdP groups granted cross-tenant platform admin privileges for tenant onboarding (env: AO_PLATFORM_ADMIN_GROUPS)")
 
 	// Shared policy & internal tokens
 	fs.StringVar(&cfg.WorkClassConfigFile, "workclass-config", os.Getenv("AO_WORKCLASS_CONFIG"), "optional declarative JSON WorkClass deployment overlay config (fail-closed on invalid overlay)")
@@ -448,6 +451,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.OIDCOperatorGroups = splitCSV(oidcOperatorCSV)
 	cfg.OIDCAllowedAudiences = splitCSV(oidcAudiencesCSV)
 	cfg.AllowedOrigins = splitCSV(allowedOriginsCSV)
+	cfg.PlatformAdminGroups = splitCSV(platformAdminGroupsCSV)
 	cfg.ForgeRepos = splitCSV(forgeReposCSV)
 	cfg.CIRehearsalRepos = splitCSV(ciRehearsalReposCSV)
 	if strings.TrimSpace(ciRehearsalBoundaryPathsRaw) != "" {
