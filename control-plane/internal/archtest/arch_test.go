@@ -2,8 +2,8 @@ package archtest_test
 
 import (
 	"go/ast"
-	"go/constant"
 	"go/types"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -26,20 +26,31 @@ const (
 )
 
 // trackedWriteToEffectGaps is intentionally empty: every persisted Control API
-// catalog/flow/metering resource now has a live non-CRUD runtime consumer.
+// resource exposed via /api/v1/* now has a live non-CRUD runtime consumer.
 // Any newly added dead-end resource fails closed immediately.
 var trackedWriteToEffectGaps = map[string]string{}
 
+// appendOnlyLedgerResources lists Control API resources backed by append-only
+// runtime-written ledgers (e.g. metering usage records written by egress
+// metering and queried via reporting APIs), where a live non-CRUD runtime
+// writer proves dataplane wiring. Every other persisted resource MUST have a
+// live non-CRUD runtime READ/enforcement consumer.
+var appendOnlyLedgerResources = map[string]bool{
+	"usage": true,
+}
+
 // explicitPublicOrCustomAuthRoutes is the CODEOWNERS-reviewed allowlist of
 // HTTP routes in control-plane/internal/api/http that intentionally do not use
-// Authenticator.Protect / Authenticator.Require* middleware at mux registration
-// time because they are public auth discovery/login endpoints, fail-closed 503
-// stubs, or perform route-specific cryptographic/token verification internally.
+// a blocking *Authenticator middleware at mux registration time because they
+// are public auth discovery/login/logout endpoints, fail-closed 405/503 stubs,
+// or perform route-specific cryptographic/token verification internally.
 var explicitPublicOrCustomAuthRoutes = map[string]string{
 	"GET /api/auth/mode":                     "public auth mode discovery",
 	"GET /api/about":                         "public version/about metadata",
 	"GET /api/auth/login":                    "public OIDC login initiation",
 	"GET /api/auth/callback":                 "public OIDC authorization code callback",
+	"POST /api/login":                        "public password login endpoint (RequireOrigin CSRF enforced)",
+	"POST /api/logout":                       "public session logout endpoint (RequireOrigin CSRF enforced)",
 	"GET /api/v1/acp":                        "503 disabled-gateway stub branch (enabled branch uses RequireOrigin+RequireOperator)",
 	"POST /api/v1/webhooks/forge":            "fail-closed HMAC webhook signature verification in ForgeSyncService",
 	"POST /api/v1/webhooks/{forge}":          "fail-closed HMAC webhook signature verification in ForgeSyncService",
@@ -47,10 +58,91 @@ var explicitPublicOrCustomAuthRoutes = map[string]string{
 	"POST /api/v1/sessions/{id}/commands":    "dual human CSRF+RBAC and worker session-token verification in handler",
 	"POST /api/v1/sessions/{id}/escalate":    "dual human CSRF+RBAC and worker session-token verification in handler",
 	"POST /api/v1/sessions/{id}/broker":      "dual human CSRF+RBAC and acp-broker session-token verification in handler",
-	"POST /mcp/workstream":                   "worker identity / Authenticator dispatch wrapper in RegisterMCPRoutes",
+	"POST /mcp/remote":                       "custom JSON-RPC principal + CSRF verification in handleRemotePost",
+	"GET /mcp/remote":                        "405 method-not-allowed stub for GET /mcp/remote",
+	"POST /mcp/workstream":                   "worker identity / JSON-RPC principal + CSRF verification in RegisterMCPRoutes",
+	"GET /mcp/workstream":                    "405 method-not-allowed stub for GET /mcp/workstream",
 	"POST /api/v1/telemetry/otlp/v1/traces":  "control-token / attempt-grant / Authenticator verification in OTLP relay",
 	"POST /api/v1/telemetry/otlp/v1/metrics": "control-token / attempt-grant / Authenticator verification in OTLP relay",
 	"POST /api/v1/telemetry/otlp/v1/logs":    "control-token / attempt-grant / Authenticator verification in OTLP relay",
+}
+
+// explicitNonCookieCSRFRoutes lists mutating routes in api/http that never
+// accept browser session cookies (e.g. inbound forge HMAC webhooks).
+var explicitNonCookieCSRFRoutes = map[string]string{
+	"POST /api/v1/webhooks/forge":   "non-browser inbound forge HMAC webhook",
+	"POST /api/v1/webhooks/{forge}": "non-browser inbound forge HMAC webhook",
+}
+
+// explicitInternalCSRFRoutes lists mutating routes in api/http that intentionally
+// perform CSRF origin verification inside their handler (for example dual
+// human-cookie + worker-bearer routes). The audit mechanically verifies via
+// go/types + AST that each handler transitively invokes RequireOrigin,
+// RequireCSRF, or checkOrigin.
+var explicitInternalCSRFRoutes = map[string]string{
+	"POST /api/v1/sessions/{id}/commands": "dual-auth handler invokes auth.RequireOrigin for human callers",
+	"POST /api/v1/sessions/{id}/escalate": "dual-auth handler invokes auth.RequireOrigin for human callers",
+	"POST /api/v1/sessions/{id}/broker":   "dual-auth handler invokes auth.RequireOrigin for human callers",
+	"POST /mcp/remote":                    "JSON-RPC handler invokes auth.checkOrigin for browser/cookie callers",
+	"POST /mcp/workstream":                "dual worker/human handler invokes auth.checkOrigin for human callers",
+}
+
+// trackedCSRFGaps is a fail-closed burn-down ratchet of mutating cookie-capable
+// routes in api/http currently missing CSRF origin checks. Adding any new gap
+// fails immediately, and fixing any tracked route without removing it from this
+// map fails immediately so Phase 1 tightens it monotonically to 0.
+var trackedCSRFGaps = map[string]string{
+	"POST /api/v1/telemetry/otlp/v1/traces":  "Phase 1.2: otlp_relay.go authenticateViaPrincipal omits checkOrigin/RequireOrigin",
+	"POST /api/v1/telemetry/otlp/v1/metrics": "Phase 1.2: otlp_relay.go authenticateViaPrincipal omits checkOrigin/RequireOrigin",
+	"POST /api/v1/telemetry/otlp/v1/logs":    "Phase 1.2: otlp_relay.go authenticateViaPrincipal omits checkOrigin/RequireOrigin",
+}
+
+// explicitNonAPIHTTPRoutes is the strict fail-closed exact allowlist of every
+// (*http.ServeMux).Handle / HandleFunc registration across all control-plane
+// packages outside internal/api/http. Adding any unreviewed route anywhere in
+// control-plane fails immediately, and removing a route requires removing its
+// entry here.
+var explicitNonAPIHTTPRoutes = map[string]string{
+	"cmd/ao-control:GET /healthz":                                        "public liveness probe",
+	"cmd/ao-control:GET /readyz":                                         "public DB readiness probe",
+	"cmd/ao-control:GET /api/v1/internal/provider-routes":                "constant-time control-token auth inside handler",
+	"cmd/ao-control:/v1/events/intake":                                   "EventIntakeHandler enforces auth/signature verification inside ServeHTTP",
+	"cmd/ao-control:wsSpawnMCP.RoutePath()":                              "workstream MCPServer enforces worker/control auth inside ServeHTTP",
+	`cmd/ao-control:prefix + "/"`:                                        "romcp.Router enforces bearer/tenant auth inside ServeHTTP",
+	"cmd/ao-control:/":                                                   "public embedded web_ui SPA static assets",
+	"internal/aocli:/callback":                                           "ephemeral localhost OIDC loopback callback server in ao CLI",
+	"internal/aocli:GET /healthz":                                        "localhost-only CLI telemetry proxy health probe",
+	"internal/aocli:POST /v1/traces":                                     "localhost-only CLI OTLP relay forwarding with operator token",
+	"internal/aocli:POST /v1/metrics":                                    "localhost-only CLI OTLP relay forwarding with operator token",
+	"internal/aocli:POST /v1/logs":                                       "localhost-only CLI OTLP relay forwarding with operator token",
+	"internal/bundles:GET /v1/workstreams/{ws}/sessions":                 "wrapped in h.withTenantAuth",
+	"internal/bundles:GET /v1/workstreams/{ws}/sessions/{sess}":          "wrapped in h.withTenantAuth",
+	"internal/bundles:PUT /v1/workstreams/{ws}/sessions/{sess}/metadata": "wrapped in h.withTenantAuth",
+	"internal/bundles:POST /v1/workstreams/{ws}/sessions/{sess}/events":  "wrapped in h.withTenantAuth",
+	"internal/bundles:POST /v1/snapshots":                                "wrapped in h.withTenantAuth",
+	"internal/bundles:GET /v1/snapshots/{ws}/{sess}/{snap}":              "wrapped in h.withTenantAuth",
+	"internal/bundles:/api/v1/bundles/":                                  "bundles.Handler enforces token/tenant auth in ServeHTTP",
+	"internal/bundles:/api/v1/checkpoints/":                              "bundles.Handler enforces token/tenant auth in ServeHTTP",
+	"internal/cirehearsal:/api/v1/ci/rehearse":                           "wrapped in p.AuthMiddleware",
+	"internal/dispatcher:/api/v1/dispatcher/tick":                        "wrapped in h.AuthMiddleware",
+	"internal/dispatcher:/api/v1/dispatcher/stories/":                    "wrapped in h.AuthMiddleware",
+	"internal/filespolicy:/api/v1/sessions/validate-bindings":            "filespolicy.HTTPHandler enforces h.authenticate fail-closed",
+	"internal/filespolicy:/api/v1/sessions/capability-grants":            "filespolicy.HTTPHandler enforces h.authenticate fail-closed",
+	"internal/tokens:/api/v1/tokens/mint":                                "wrapped in s.MintAuthMiddleware",
+	"internal/tokens:/api/v1/tokens/revoke":                              "wrapped in s.AuthMiddleware",
+	"internal/tokens:/api/v1/tokens/introspect":                          "wrapped in s.AuthMiddleware",
+	"internal/tokens:/api/v1/tokens/forge-token":                         "wrapped in s.AuthMiddleware",
+}
+
+// trackedAOControlZeroValueMultiTenantVars is a strict fail-closed ratchet for
+// pre-existing zero-value config struct variables in cmd/ao-control/config.go
+// whose MultiTenant field is set downstream in buildROMCPRouter rather than at
+// declaration time. Phase 2.1 deletes MultiTenant globally and burns this map
+// down to empty; adding any new zero-value config struct fails immediately, and
+// cleaning up either entry without removing it here fails immediately.
+var trackedAOControlZeroValueMultiTenantVars = map[string]string{
+	"cmd/ao-control/config.go:roMCP":  "Phase 2.1: CLI flag scratch romcp.Config; MultiTenant set in control.go:buildROMCPRouter",
+	"cmd/ao-control/config.go:merged": "Phase 2.1: resolved romcp.Config; MultiTenant set in control.go:buildROMCPRouter",
 }
 
 var (
@@ -105,67 +197,130 @@ func loadControlPlanePackages(t *testing.T) []*packages.Package {
 }
 
 // TestArch_WriteToEffectNoDeadEndCatalogResources enforces PRODUCT.md Invariant #9
-// using full Go type resolution: every persisted catalog, flow, or metering
-// resource exposed via Control API HTTP routes must have at least one non-CRUD
-// runtime consumer in control-plane/ (or be explicitly tracked as an open gap,
-// failing closed if a new dead-end is added or a tracked gap becomes stale).
+// using full Go type resolution across ALL *Repo types in store/tenant and ALL
+// mutating /api/v1/* Control API routes:
+//   - Follows multi-hop calls transitively within api/http and api/service
+//     (including interface implementations, guarded by a visited set).
+//   - Excludes CRUD route handlers and pure CRUD service methods structurally
+//     rather than by hardcoded filenames.
+//   - Distinguishes runtime read/enforcement consumers from write-only callers
+//     so every persisted control/catalog/policy/routing/quota resource must
+//     have a live runtime reader/enforcer outside CRUD.
 func TestArch_WriteToEffectNoDeadEndCatalogResources(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 
-	var httpPkg, svcPkg *packages.Package
+	var httpPkg, svcPkg, tenantPkg *packages.Package
 	for _, p := range pkgs {
 		switch p.PkgPath {
 		case apiHTTPPkgPath:
 			httpPkg = p
 		case apiServicePath:
 			svcPkg = p
+		case tenantStorePath:
+			tenantPkg = p
 		}
 	}
 	if httpPkg == nil {
 		t.Fatalf("package %s not found", apiHTTPPkgPath)
 	}
+	if tenantPkg == nil {
+		t.Fatalf("package %s not found", tenantStorePath)
+	}
 
-	funcDecls := indexFuncDecls(httpPkg)
-	svcFuncDecls := map[*types.Func]*ast.FuncDecl{}
-	var svcInfo *types.Info
+	knownRepoMethods := indexTenantRepoMethods(tenantPkg)
+	if len(knownRepoMethods) == 0 {
+		t.Fatal("discovered 0 exported *Repo methods in store/tenant")
+	}
+
+	traversalPkgs := []*packages.Package{httpPkg}
 	if svcPkg != nil {
-		svcFuncDecls = indexFuncDecls(svcPkg)
-		svcInfo = svcPkg.TypesInfo
+		traversalPkgs = append(traversalPkgs, svcPkg)
 	}
-	discovered := discoverCatalogResourceMethods(httpPkg, funcDecls, svcInfo, svcFuncDecls)
+	allDecls := make(map[*types.Func]*ast.FuncDecl)
+	pkgByPath := make(map[string]*packages.Package)
+	for _, p := range traversalPkgs {
+		pkgByPath[p.PkgPath] = p
+		maps.Copy(allDecls, indexFuncDecls(p))
+	}
+	ifaceImpls := buildInterfaceMethodImpls(pkgs, traversalPkgs)
+
+	discovered := discoverAPIv1WriteResources(httpPkg, pkgByPath, allDecls, ifaceImpls, knownRepoMethods)
 	if len(discovered) == 0 {
-		t.Fatal("discovered 0 catalog/metering/flow resources in api/http; route discovery failed")
+		t.Fatal("discovered 0 write-capable /api/v1/* tenant resources in api/http; route discovery failed")
 	}
 
-	// Find all live runtime consumers of tenant repo methods across non-test
-	// control-plane packages, excluding store implementations, CRUD handlers,
-	// wire CLI clients, and E2E probe clients.
-	consumersByMethod := findRuntimeRepoMethodConsumers(pkgs)
+	// Verify core catalog, metering, flow, and persisted tenant API resources
+	// are all discovered dynamically across /api/v1/* and all *Repo types.
+	for _, required := range []string{
+		"auth",
+		"flows",
+		"inbox",
+		"onboarding",
+		"projects",
+		"provider_routes",
+		"quotas",
+		"remote_tasks",
+		"repositories",
+		"sessions",
+		"stories",
+		"usage",
+		"workclasses",
+	} {
+		if _, ok := discovered[required]; !ok {
+			t.Fatalf("expected /api/v1 resource %q to be discovered (got %v)", required, sortedKeys(discovered))
+		}
+	}
+
+	// Build structural map of CRUD handler functions per resource so CRUD
+	// plumbing for resource R can never count as a runtime consumer of R.
+	consumersByMethod := findRuntimeRepoMethodConsumers(pkgs, httpPkg, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, discovered)
 
 	var violations []string
 	for _, resource := range sortedKeys(discovered) {
-		methods := discovered[resource]
-		if len(methods) == 0 {
+		res := discovered[resource]
+		if len(res.methods) == 0 {
 			violations = append(violations, "resource "+resource+" has no discovered repository method calls")
 			continue
 		}
-		consumerSet := make(map[string]struct{})
-		for m := range methods {
+		readConsumerSet := make(map[string]struct{})
+		writeConsumerSet := make(map[string]struct{})
+		for m := range res.methods {
+			info := knownRepoMethods[m]
 			for loc := range consumersByMethod[m] {
-				consumerSet[loc] = struct{}{}
+				if res.crudHandlerLocs[loc] {
+					continue
+				}
+				if info.isWrite {
+					writeConsumerSet[loc] = struct{}{}
+				} else {
+					readConsumerSet[loc] = struct{}{}
+				}
 			}
 		}
-		consumers := sortedKeys(consumerSet)
+		readConsumers := sortedKeys(readConsumerSet)
+		writeConsumers := sortedKeys(writeConsumerSet)
+		effectiveConsumers := readConsumers
+		if appendOnlyLedgerResources[resource] {
+			merged := make(map[string]struct{}, len(readConsumerSet)+len(writeConsumerSet))
+			maps.Copy(merged, readConsumerSet)
+			maps.Copy(merged, writeConsumerSet)
+			effectiveConsumers = sortedKeys(merged)
+		}
+
 		_, isTrackedGap := trackedWriteToEffectGaps[resource]
 		switch {
-		case len(consumers) == 0 && !isTrackedGap:
+		case len(effectiveConsumers) == 0 && !isTrackedGap:
+			detail := "ZERO non-CRUD runtime read/enforcement consumers"
+			if len(writeConsumers) > 0 && !appendOnlyLedgerResources[resource] {
+				detail = "ONLY write-only runtime callers (" + strings.Join(writeConsumers, ", ") + ") and ZERO non-CRUD runtime read/enforcement consumers"
+			}
 			violations = append(violations,
-				"dead-end Control API resource "+resource+" calls "+strings.Join(sortedKeys(methods), ", ")+
-					" in CRUD handlers but has ZERO non-CRUD runtime consumers under control-plane/")
-		case len(consumers) > 0 && isTrackedGap:
+				"dead-end Control API resource "+resource+" calls "+strings.Join(sortedKeys(res.methods), ", ")+
+					" in CRUD handlers but has "+detail+" under control-plane/")
+		case len(effectiveConsumers) > 0 && isTrackedGap:
 			violations = append(violations,
 				"stale trackedWriteToEffectGaps entry "+resource+": live runtime consumers now exist ("+
-					strings.Join(consumers, ", ")+"); remove it from trackedWriteToEffectGaps and .ael/system.k")
+					strings.Join(effectiveConsumers, ", ")+"); remove it from trackedWriteToEffectGaps and .ael/system.k")
 		}
 	}
 
@@ -218,172 +373,337 @@ func evaluateWriteToEffectAudit(consumersByResource map[string][]string, tracked
 	return errs
 }
 
-func discoverCatalogResourceMethods(
+type discoveredAPIResource struct {
+	hasMutatingRoute bool
+	methods          map[string]struct{}
+	crudHandlers     map[*types.Func]bool
+	crudHandlerLocs  map[string]bool
+}
+
+func discoverAPIv1WriteResources(
 	httpPkg *packages.Package,
-	funcDecls map[*types.Func]*ast.FuncDecl,
-	svcInfo *types.Info,
-	svcFuncDecls map[*types.Func]*ast.FuncDecl,
-) map[string]map[string]struct{} {
-	resources := make(map[string]map[string]struct{})
-	for _, file := range httpPkg.Syntax {
+	pkgByPath map[string]*packages.Package,
+	allDecls map[*types.Func]*ast.FuncDecl,
+	ifaceImpls map[*types.Func][]*types.Func,
+	knownRepoMethods map[string]repoMethodInfo,
+) map[string]*discoveredAPIResource {
+	allResources := make(map[string]*discoveredAPIResource)
+
+	for i, file := range httpPkg.Syntax {
+		base := ""
+		if i < len(httpPkg.CompiledGoFiles) {
+			base = filepath.Base(httpPkg.CompiledGoFiles[i])
+		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			if !isServeMuxRegistration(httpPkg.TypesInfo, call) || len(call.Args) < 2 {
+			if !ok || !isServeMuxRegistration(httpPkg.TypesInfo, call) || len(call.Args) < 2 {
 				return true
 			}
 			pattern, ok := evalStringConstant(httpPkg.TypesInfo, call.Args[0])
 			if !ok {
 				return true
 			}
-			resource, tracked := classifyCatalogResource(pattern)
+			resource, tracked := classifyAPIv1Resource(pattern)
 			if !tracked {
 				return true
 			}
-			methods := resources[resource]
-			if methods == nil {
-				methods = make(map[string]struct{})
-				resources[resource] = methods
-			}
-			for _, fn := range extractReferencedHandlers(httpPkg.TypesInfo, call.Args[1]) {
-				decl := funcDecls[fn]
-				if decl == nil || decl.Body == nil {
-					continue
+			res := allResources[resource]
+			if res == nil {
+				res = &discoveredAPIResource{
+					methods:         make(map[string]struct{}),
+					crudHandlers:    make(map[*types.Func]bool),
+					crudHandlerLocs: make(map[string]bool),
 				}
-				collectTenantRepoMethodsInBlock(httpPkg.TypesInfo, decl.Body, methods, svcInfo, svcFuncDecls)
+				allResources[resource] = res
+			}
+			if isMutatingHTTPPattern(pattern) {
+				res.hasMutatingRoute = true
+			}
+
+			// Collect handlers directly referenced in mux.Handle(..., handlerExpr)
+			// and walk transitively across api/http and api/service (multi-hop +
+			// interface implementations) with a visited set.
+			visited := make(map[*types.Func]bool)
+			for _, fn := range extractReferencedAPIHTTPFuncs(httpPkg.TypesInfo, call.Args[1]) {
+				res.crudHandlers[fn] = true
+				res.crudHandlerLocs[apiHTTPPkgPath+":"+funcLocationTag(httpPkg, fn)] = true
+				collectTenantRepoMethodsTransitive(fn, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, res.methods)
+			}
+			// Also inspect inline func literals directly inside the route registration.
+			collectTenantRepoMethodsInNode(httpPkg.TypesInfo, call.Args[1], pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, res.methods)
+			if base != "" {
+				res.crudHandlerLocs[apiHTTPPkgPath+":"+base+":<inline>"] = true
 			}
 			return true
 		})
 	}
-	return resources
+
+	// Keep only /api/v1/* resources that have at least one mutating route AND
+	// actually touch a persisted tenant *Repo (ignoring read-only views and
+	// non-tenant-store endpoints like /api/v1/tenants or /api/v1/telemetry/*).
+	out := make(map[string]*discoveredAPIResource)
+	for name, res := range allResources {
+		if res.hasMutatingRoute && len(res.methods) > 0 {
+			out[name] = res
+		}
+	}
+	return out
 }
 
-func classifyCatalogResource(pattern string) (string, bool) {
+func classifyAPIv1Resource(pattern string) (string, bool) {
 	fields := strings.Fields(pattern)
 	path := pattern
 	if len(fields) >= 2 {
 		path = fields[1]
 	}
-	var rest string
-	switch {
-	case strings.HasPrefix(path, "/api/v1/catalog/"):
-		rest = strings.TrimPrefix(path, "/api/v1/catalog/")
-	case strings.HasPrefix(path, "/api/v1/metering/"):
-		rest = strings.TrimPrefix(path, "/api/v1/metering/")
-	case path == "/api/v1/flows" || strings.HasPrefix(path, "/api/v1/flows/"):
-		return "flows", true
-	default:
+	if !strings.HasPrefix(path, "/api/v1/") {
 		return "", false
 	}
-	seg, _, _ := strings.Cut(strings.Trim(rest, "/"), "/")
+	rest := strings.Trim(strings.TrimPrefix(path, "/api/v1/"), "/")
+	if rest == "" {
+		return "", false
+	}
+	seg, sub, hasSub := strings.Cut(rest, "/")
 	if seg == "" || strings.HasPrefix(seg, "{") {
 		return "", false
+	}
+	if (seg == "catalog" || seg == "metering") && hasSub {
+		subSeg, _, _ := strings.Cut(sub, "/")
+		if subSeg == "" || strings.HasPrefix(subSeg, "{") {
+			return "", false
+		}
+		return strings.ReplaceAll(subSeg, "-", "_"), true
 	}
 	return strings.ReplaceAll(seg, "-", "_"), true
 }
 
-func collectTenantRepoMethodsInBlock(
-	info *types.Info,
-	node ast.Node,
-	out map[string]struct{},
-	svcInfo *types.Info,
-	svcFuncDecls map[*types.Func]*ast.FuncDecl,
-) {
-	ast.Inspect(node, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if key, ok := resolvedTenantRepoMethod(info, call); ok {
-			out[key] = struct{}{}
-			return true
-		}
-		// Follow 1 hop from thin api_http controllers into injectable api_service methods.
-		if svcInfo != nil {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-				if selection := info.Selections[sel]; selection != nil {
-					if fn, ok := selection.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiServicePath {
-						if decl := svcFuncDecls[fn]; decl != nil && decl.Body != nil {
-							collectTenantRepoMethodsInBlock(svcInfo, decl.Body, out, nil, nil)
-						}
+func extractReferencedAPIHTTPFuncs(info *types.Info, expr ast.Expr) []*types.Func {
+	var out []*types.Func
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if sel := info.Selections[node]; sel != nil {
+				if fn, ok := sel.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
+					if _, isAuth := authenticatorMethodName(info, node); isAuth {
+						return true
 					}
+					out = append(out, fn)
 				}
+			}
+		case *ast.Ident:
+			if fn, ok := info.Uses[node].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
+				out = append(out, fn)
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func collectTenantRepoMethodsTransitive(
+	fn *types.Func,
+	pkgByPath map[string]*packages.Package,
+	allDecls map[*types.Func]*ast.FuncDecl,
+	ifaceImpls map[*types.Func][]*types.Func,
+	knownRepoMethods map[string]repoMethodInfo,
+	visited map[*types.Func]bool,
+	out map[string]struct{},
+) {
+	if fn == nil || visited[fn] {
+		return
+	}
+	visited[fn] = true
+	decl := allDecls[fn]
+	if decl == nil || decl.Body == nil || fn.Pkg() == nil {
+		return
+	}
+	pkg := pkgByPath[fn.Pkg().Path()]
+	if pkg == nil {
+		return
+	}
+	collectTenantRepoMethodsInNode(pkg.TypesInfo, decl.Body, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+}
+
+func collectTenantRepoMethodsInNode(
+	info *types.Info,
+	root ast.Node,
+	pkgByPath map[string]*packages.Package,
+	allDecls map[*types.Func]*ast.FuncDecl,
+	ifaceImpls map[*types.Func][]*types.Func,
+	knownRepoMethods map[string]repoMethodInfo,
+	visited map[*types.Func]bool,
+	out map[string]struct{},
+) {
+	if info == nil || root == nil {
+		return
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			if key, ok := resolvedTenantRepoMethod(info, node, knownRepoMethods); ok {
+				out[key] = struct{}{}
+				return true
+			}
+		case *ast.SelectorExpr:
+			// Handles both direct method calls and method values (e.g. wcResolver.ResolveCatalog).
+			if sel := info.Selections[node]; sel != nil {
+				if callee, ok := sel.Obj().(*types.Func); ok {
+					followCalleeFunc(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+				}
+			} else if callee, ok := info.Uses[node.Sel].(*types.Func); ok {
+				followCalleeFunc(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+			}
+		case *ast.Ident:
+			if callee, ok := info.Uses[node].(*types.Func); ok {
+				followCalleeFunc(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 			}
 		}
 		return true
 	})
 }
 
-func resolvedTenantRepoMethod(info *types.Info, call *ast.CallExpr) (string, bool) {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return "", false
+func followCalleeFunc(
+	callee *types.Func,
+	pkgByPath map[string]*packages.Package,
+	allDecls map[*types.Func]*ast.FuncDecl,
+	ifaceImpls map[*types.Func][]*types.Func,
+	knownRepoMethods map[string]repoMethodInfo,
+	visited map[*types.Func]bool,
+	out map[string]struct{},
+) {
+	if callee == nil || callee.Pkg() == nil {
+		return
 	}
-	selection := info.Selections[sel]
-	if selection == nil {
-		return "", false
+	if _, inTarget := pkgByPath[callee.Pkg().Path()]; inTarget {
+		collectTenantRepoMethodsTransitive(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 	}
-	fn, ok := selection.Obj().(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != tenantStorePath {
-		return "", false
-	}
-	recv := selection.Recv()
-	if ptr, ok := recv.(*types.Pointer); ok {
-		recv = ptr.Elem()
-	}
-	named, ok := recv.(*types.Named)
-	if !ok {
-		return "", false
-	}
-	repoName := named.Obj().Name()
-	switch repoName {
-	case "CatalogRepo", "MeteringRepo", "ConnectionRepo":
-		return repoName + "." + fn.Name(), true
-	default:
-		return "", false
+	if impls := ifaceImpls[callee]; len(impls) > 0 {
+		for _, implFn := range impls {
+			collectTenantRepoMethodsTransitive(implFn, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+		}
 	}
 }
 
-func findRuntimeRepoMethodConsumers(pkgs []*packages.Package) map[string]map[string]struct{} {
+func funcLocationTag(pkg *packages.Package, fn *types.Func) string {
+	pos := pkg.Fset.Position(fn.Pos())
+	return filepath.Base(pos.Filename) + ":" + fn.Name()
+}
+
+// findRuntimeRepoMethodConsumers discovers live non-CRUD runtime consumers of
+// tenant repo methods across all control-plane packages:
+//   - Non-CRUD runtime packages (cmd/ao-control, egress, acpgateway, workstream,
+//     dispatcher, cirehearsal, romcp, bundles, tokens, etc.) are walked
+//     transitively through api/service and api/http helpers and interfaces.
+//   - api/service methods are NOT standalone roots (so pure CRUD services like
+//     CatalogService/OnboardingService never count unless called from a live
+//     non-CRUD runtime caller).
+//   - Inside api/http itself, every top-level function/method is attributed by
+//     its exact symbol location; each resource excludes its own registered CRUD
+//     handlers structurally (zero hardcoded filenames).
+func findRuntimeRepoMethodConsumers(
+	pkgs []*packages.Package,
+	httpPkg *packages.Package,
+	pkgByPath map[string]*packages.Package,
+	allDecls map[*types.Func]*ast.FuncDecl,
+	ifaceImpls map[*types.Func][]*types.Func,
+	knownRepoMethods map[string]repoMethodInfo,
+	discovered map[string]*discoveredAPIResource,
+) map[string]map[string]struct{} {
 	consumers := make(map[string]map[string]struct{})
+	addConsumer := func(methodKey, loc string) {
+		locs := consumers[methodKey]
+		if locs == nil {
+			locs = make(map[string]struct{})
+			consumers[methodKey] = locs
+		}
+		locs[loc] = struct{}{}
+	}
+
+	// Build set of ALL api/http route registration functions (Register*Routes)
+	// so route-wiring boilerplate itself never counts as a consumer.
+	routeRegistrars := make(map[*types.Func]bool)
+	for _, file := range httpPkg.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			hasMuxReg := false
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if hasMuxReg {
+					return false
+				}
+				if call, ok := n.(*ast.CallExpr); ok && isServeMuxRegistration(httpPkg.TypesInfo, call) {
+					hasMuxReg = true
+					return false
+				}
+				return true
+			})
+			if hasMuxReg {
+				if fn, ok := httpPkg.TypesInfo.Defs[fd.Name].(*types.Func); ok {
+					routeRegistrars[fn] = true
+				}
+			}
+		}
+	}
+
+	// Build a set of all CRUD handlers across ALL discovered /api/v1/* resources
+	// so a CRUD handler on one resource (e.g. onboarding bootstrap) does not
+	// accidentally act as a runtime consumer of catalog tables.
+	allCRUDHandlers := make(map[*types.Func]bool)
+	for _, res := range discovered {
+		for fn := range res.crudHandlers {
+			allCRUDHandlers[fn] = true
+		}
+	}
+
 	for _, pkg := range pkgs {
 		if pkg.PkgPath == apiStorePkgPath ||
 			strings.HasPrefix(pkg.PkgPath, apiStorePkgPath+"/") ||
+			pkg.PkgPath == apiServicePath ||
+			strings.HasPrefix(pkg.PkgPath, apiServicePath+"/") ||
 			pkg.PkgPath == cpModulePath+"/internal/e2e" ||
 			pkg.PkgPath == cpModulePath+"/internal/aocli" {
 			continue
 		}
-		for i, file := range pkg.Syntax {
-			filePath := ""
-			if i < len(pkg.CompiledGoFiles) {
-				filePath = pkg.CompiledGoFiles[i]
-			}
-			base := filepath.Base(filePath)
-			// Exclude pure CRUD route registration & CRUD service files so CRUD
-			// plumbing never counts as a runtime consumer of its own tables.
-			if pkg.PkgPath == apiHTTPPkgPath && (base == "catalog_routes.go" || base == "onboarding_routes.go") {
-				continue
-			}
-			if pkg.PkgPath == apiServicePath && (base == "catalog_service.go" || base == "onboarding_service.go") {
-				continue
-			}
-			ast.Inspect(file, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				if methodKey, ok := resolvedTenantRepoMethod(pkg.TypesInfo, call); ok {
-					locs := consumers[methodKey]
-					if locs == nil {
-						locs = make(map[string]struct{})
-						consumers[methodKey] = locs
+
+		if pkg.PkgPath == apiHTTPPkgPath {
+			for _, file := range pkg.Syntax {
+				for _, decl := range file.Decls {
+					fd, ok := decl.(*ast.FuncDecl)
+					if !ok || fd.Body == nil {
+						continue
 					}
-					locs[pkg.PkgPath+":"+base] = struct{}{}
+					fn, ok := pkg.TypesInfo.Defs[fd.Name].(*types.Func)
+					if !ok || routeRegistrars[fn] || allCRUDHandlers[fn] {
+						continue
+					}
+					reached := make(map[string]struct{})
+					visited := map[*types.Func]bool{fn: true}
+					collectTenantRepoMethodsInNode(pkg.TypesInfo, fd.Body, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, reached)
+					loc := pkg.PkgPath + ":" + funcLocationTag(pkg, fn)
+					for m := range reached {
+						addConsumer(m, loc)
+					}
 				}
-				return true
-			})
+			}
+			continue
+		}
+
+		// Non-CRUD runtime packages (cmd/ao-control, egress, acpgateway,
+		// workstream, dispatcher, cirehearsal, romcp, bundles, tokens, etc.).
+		for i, file := range pkg.Syntax {
+			base := ""
+			if i < len(pkg.CompiledGoFiles) {
+				base = filepath.Base(pkg.CompiledGoFiles[i])
+			}
+			reached := make(map[string]struct{})
+			visited := make(map[*types.Func]bool)
+			collectTenantRepoMethodsInNode(pkg.TypesInfo, file, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, reached)
+			loc := pkg.PkgPath + ":" + base
+			for m := range reached {
+				addConsumer(m, loc)
+			}
 		}
 	}
 	return consumers
@@ -399,8 +719,8 @@ func findRuntimeRepoMethodConsumers(pkgs []*packages.Package) map[string]map[str
 //     catalog polling on MultiTenant.
 //   - cmd/ao-control must execute one always-multi-tenant code path: zero
 //     MultiTenant/multiTenant/ForgeRepos fields or parameters, and every wired
-//     config struct with a MultiTenant or RequireTenant bool field must set it
-//     to constant true.
+//     config struct (including zero-value composite literals and var cfg ...)
+//     with a MultiTenant or RequireTenant bool field must set it to constant true.
 func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 
@@ -422,6 +742,7 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 
 	var violations []string
 	verifiedDBTX := make(map[string]bool)
+	seenZeroValueMultiTenantVars := make(map[string]bool)
 
 	for _, pkg := range pkgs {
 		isStorePkg := pkg.PkgPath == apiStorePkgPath
@@ -495,6 +816,9 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 		}
 
 		for _, file := range pkg.Syntax {
+			if isAOControlPkg {
+				violations = append(violations, auditAOControlMultiTenantStructWiring(pkg, file, seenZeroValueMultiTenantVars)...)
+			}
 			ast.Inspect(file, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.CallExpr:
@@ -550,49 +874,6 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 						}
 					}
 
-					// 5b. Always-multi-tenant guard in cmd/ao-control: any populated wired
-					// config struct containing MultiTenant or RequireTenant bool fields
-					// MUST set them explicitly to constant true.
-					if isAOControlPkg && len(node.Elts) > 0 {
-						if named, ok := namedStructType(pkg.TypesInfo.TypeOf(node)); ok {
-							if st, ok := named.Underlying().(*types.Struct); ok {
-								requiredTrue := make(map[string]bool)
-								for f := range st.Fields() {
-									if (f.Name() == "MultiTenant" || f.Name() == "RequireTenant") && isBoolType(f.Type()) {
-										requiredTrue[f.Name()] = false
-									}
-								}
-								if len(requiredTrue) > 0 {
-									for _, elt := range node.Elts {
-										kv, ok := elt.(*ast.KeyValueExpr)
-										if !ok {
-											continue
-										}
-										keyIdent, ok := kv.Key.(*ast.Ident)
-										if !ok {
-											continue
-										}
-										if _, tracked := requiredTrue[keyIdent.Name]; tracked {
-											if evalBoolConstantTrue(pkg.TypesInfo, kv.Value) {
-												requiredTrue[keyIdent.Name] = true
-											} else {
-												pos := pkg.Fset.Position(kv.Pos())
-												violations = append(violations, pos.String()+": always-multi-tenant violation: "+named.Obj().Name()+"."+keyIdent.Name+" must be constant true")
-												requiredTrue[keyIdent.Name] = true
-											}
-										}
-									}
-									for _, fieldName := range sortedKeys(requiredTrue) {
-										if !requiredTrue[fieldName] {
-											pos := pkg.Fset.Position(node.Pos())
-											violations = append(violations, pos.String()+": always-multi-tenant violation: "+named.Obj().Name()+" omits "+fieldName+": true")
-										}
-									}
-								}
-							}
-						}
-					}
-
 				case *ast.AssignStmt:
 					// 5c. Any assignment to .MultiTenant / .RequireTenant in cmd/ao-control
 					// must assign constant true.
@@ -641,17 +922,314 @@ func TestArch_PersistenceAndTransportBoundaries(t *testing.T) {
 			violations = append(violations, "did not verify DBTX interface in "+required)
 		}
 	}
+	for _, key := range sortedKeys(trackedAOControlZeroValueMultiTenantVars) {
+		if !seenZeroValueMultiTenantVars[key] {
+			violations = append(violations, "stale trackedAOControlZeroValueMultiTenantVars entry: "+key+" (var now sets MultiTenant=true or MultiTenant was removed; delete this ratchet entry)")
+		}
+	}
 
 	if len(violations) > 0 {
 		t.Fatalf("persistence/transport boundary violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }
 
-// TestArch_HTTPRoutesAuthCoverage inspects every (*http.ServeMux).Handle and
-// HandleFunc registration in control-plane/internal/api/http using go/types
-// and fails closed if any route lacks auth middleware and is not in the
-// CODEOWNERS-reviewed public/custom-auth allowlist (or if an allowlist entry
-// becomes stale).
+// requiredMultiTenantFields returns any bool fields named MultiTenant or
+// RequireTenant on t (when t or *t is a named struct).
+func requiredMultiTenantFields(t types.Type) (*types.Named, []string) {
+	named, ok := namedStructType(t)
+	if !ok {
+		return nil, nil
+	}
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return nil, nil
+	}
+	var fields []string
+	for f := range st.Fields() {
+		if (f.Name() == "MultiTenant" || f.Name() == "RequireTenant") && isBoolType(f.Type()) {
+			fields = append(fields, f.Name())
+		}
+	}
+	sort.Strings(fields)
+	return named, fields
+}
+
+// auditAOControlMultiTenantStructWiring implements check 5b in cmd/ao-control:
+// every composite literal (both populated AND zero-value `T{}` outside error
+// returns `return T{}, err`) AND every zero-value `var cfg T` of a struct
+// containing MultiTenant or RequireTenant bool fields MUST set every such
+// field to constant true (either inside the literal or via explicit
+// `v.<Field> = true` in the enclosing function body).
+func auditAOControlMultiTenantStructWiring(pkg *packages.Package, file *ast.File, seenTracked map[string]bool) []string {
+	var violations []string
+
+	// Index unconditional constant-true field assignments within the same block
+	// as each declaration (assignments inside if/for/switch branches do NOT
+	// satisfy always-multi-tenant), plus zero-value literal targets and
+	// idiomatic error-return zero values (`return T{}, err`).
+	assignedTrue := make(map[*types.Var]map[string]bool)
+	zeroLitAssignedVar := make(map[*ast.CompositeLit]*types.Var)
+	errorReturnZeroLits := make(map[*ast.CompositeLit]bool)
+
+	recordLitTarget := func(rhs ast.Expr, target *types.Var) {
+		if lit := unwrapCompositeLit(rhs); lit != nil && len(lit.Elts) == 0 {
+			zeroLitAssignedVar[lit] = target
+		}
+	}
+
+	recordUnconditionalAssigns := func(stmts []ast.Stmt) {
+		for _, stmt := range stmts {
+			assign, ok := stmt.(*ast.AssignStmt)
+			if !ok || len(assign.Lhs) != len(assign.Rhs) {
+				continue
+			}
+			for i, lhs := range assign.Lhs {
+				target, ok := lhs.(*ast.SelectorExpr)
+				if !ok || (target.Sel.Name != "MultiTenant" && target.Sel.Name != "RequireTenant") {
+					continue
+				}
+				if !evalBoolConstantTrue(pkg.TypesInfo, assign.Rhs[i]) {
+					continue
+				}
+				if baseIdent, ok := unwrapParens(target.X).(*ast.Ident); ok {
+					if v := resolvedVar(pkg.TypesInfo, baseIdent); v != nil {
+						if assignedTrue[v] == nil {
+							assignedTrue[v] = make(map[string]bool)
+						}
+						assignedTrue[v][target.Sel.Name] = true
+					}
+				}
+			}
+		}
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.BlockStmt:
+			// Only direct statements in the same block where a variable is
+			// declared (or in an enclosing unconditional block) count as
+			// unconditional assignments; conditional branches inside if/for/switch
+			// belong to their own nested BlockStmt and are ignored for outer vars.
+			declaredHere := make(map[*types.Var]bool)
+			for _, stmt := range node.List {
+				switch s := stmt.(type) {
+				case *ast.DeclStmt:
+					if gd, ok := s.Decl.(*ast.GenDecl); ok {
+						for _, spec := range gd.Specs {
+							if vs, ok := spec.(*ast.ValueSpec); ok {
+								for _, name := range vs.Names {
+									if v := resolvedVar(pkg.TypesInfo, name); v != nil {
+										declaredHere[v] = true
+									}
+								}
+							}
+						}
+					}
+				case *ast.AssignStmt:
+					for _, lhs := range s.Lhs {
+						if ident, ok := lhs.(*ast.Ident); ok {
+							if v, ok := pkg.TypesInfo.Defs[ident].(*types.Var); ok {
+								declaredHere[v] = true
+							}
+						}
+					}
+				}
+			}
+			// Record unconditional assignments to variables declared in this block.
+			for _, stmt := range node.List {
+				assign, ok := stmt.(*ast.AssignStmt)
+				if !ok || len(assign.Lhs) != len(assign.Rhs) {
+					continue
+				}
+				for i, lhs := range assign.Lhs {
+					target, ok := lhs.(*ast.SelectorExpr)
+					if !ok || (target.Sel.Name != "MultiTenant" && target.Sel.Name != "RequireTenant") {
+						continue
+					}
+					if !evalBoolConstantTrue(pkg.TypesInfo, assign.Rhs[i]) {
+						continue
+					}
+					if baseIdent, ok := unwrapParens(target.X).(*ast.Ident); ok {
+						if v := resolvedVar(pkg.TypesInfo, baseIdent); v != nil && declaredHere[v] {
+							if assignedTrue[v] == nil {
+								assignedTrue[v] = make(map[string]bool)
+							}
+							assignedTrue[v][target.Sel.Name] = true
+						}
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if node.Body != nil {
+				recordUnconditionalAssigns(node.Body.List)
+			}
+		case *ast.ReturnStmt:
+			// `return T{}, err` where last result is a non-nil error expression.
+			if len(node.Results) >= 2 && !isNilIdent(node.Results[len(node.Results)-1]) {
+				lastType := pkg.TypesInfo.TypeOf(node.Results[len(node.Results)-1])
+				if lastType != nil && lastType.String() == "error" {
+					for _, res := range node.Results[:len(node.Results)-1] {
+						if lit := unwrapCompositeLit(res); lit != nil && len(lit.Elts) == 0 {
+							errorReturnZeroLits[lit] = true
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if len(node.Lhs) != len(node.Rhs) {
+				return true
+			}
+			for i, lhs := range node.Lhs {
+				if target, ok := lhs.(*ast.Ident); ok {
+					if v := resolvedVar(pkg.TypesInfo, target); v != nil {
+						recordLitTarget(node.Rhs[i], v)
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(node.Names) == len(node.Values) {
+				for i, name := range node.Names {
+					if v := resolvedVar(pkg.TypesInfo, name); v != nil {
+						recordLitTarget(node.Values[i], v)
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			if errorReturnZeroLits[node] {
+				return true
+			}
+			named, reqFields := requiredMultiTenantFields(pkg.TypesInfo.TypeOf(node))
+			if len(reqFields) == 0 {
+				return true
+			}
+			requiredTrue := make(map[string]bool, len(reqFields))
+			for _, f := range reqFields {
+				requiredTrue[f] = false
+			}
+			if len(node.Elts) > 0 {
+				for _, elt := range node.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					keyIdent, ok := kv.Key.(*ast.Ident)
+					if !ok {
+						continue
+					}
+					if _, tracked := requiredTrue[keyIdent.Name]; tracked {
+						if evalBoolConstantTrue(pkg.TypesInfo, kv.Value) {
+							requiredTrue[keyIdent.Name] = true
+						} else {
+							pos := pkg.Fset.Position(kv.Pos())
+							violations = append(violations, pos.String()+": always-multi-tenant violation: "+named.Obj().Name()+"."+keyIdent.Name+" must be constant true")
+							requiredTrue[keyIdent.Name] = true
+						}
+					}
+				}
+				for _, fieldName := range sortedKeys(requiredTrue) {
+					if !requiredTrue[fieldName] {
+						pos := pkg.Fset.Position(node.Pos())
+						violations = append(violations, pos.String()+": always-multi-tenant violation: "+named.Obj().Name()+" omits "+fieldName+": true")
+					}
+				}
+				return true
+			}
+
+			// Zero-value composite literal (len(node.Elts) == 0): fail unless
+			// assigned to a variable that explicitly sets every required field
+			// to constant true.
+			targetVar := zeroLitAssignedVar[node]
+			for _, fieldName := range reqFields {
+				if targetVar == nil || !assignedTrue[targetVar][fieldName] {
+					pos := pkg.Fset.Position(node.Pos())
+					violations = append(violations, pos.String()+": always-multi-tenant violation: zero-value "+named.Obj().Name()+"{} never assigns "+fieldName+" = true")
+				}
+			}
+
+		case *ast.ValueSpec:
+			if len(node.Values) != 0 {
+				return true
+			}
+			for _, name := range node.Names {
+				if name.Name == "_" {
+					continue
+				}
+				v := resolvedVar(pkg.TypesInfo, name)
+				if v == nil {
+					continue
+				}
+				named, reqFields := requiredMultiTenantFields(v.Type())
+				if len(reqFields) == 0 {
+					continue
+				}
+				missing := false
+				for _, fieldName := range reqFields {
+					if !assignedTrue[v][fieldName] {
+						missing = true
+						break
+					}
+				}
+				if !missing {
+					continue
+				}
+				pos := pkg.Fset.Position(name.Pos())
+				key := "cmd/ao-control/" + filepath.Base(pos.Filename) + ":" + name.Name
+				if _, tracked := trackedAOControlZeroValueMultiTenantVars[key]; tracked {
+					seenTracked[key] = true
+					continue
+				}
+				for _, fieldName := range reqFields {
+					if !assignedTrue[v][fieldName] {
+						violations = append(violations, pos.String()+": always-multi-tenant violation: var "+name.Name+" ("+named.Obj().Name()+") never assigns "+fieldName+" = true")
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	return violations
+}
+
+func isNilIdent(expr ast.Expr) bool {
+	ident, ok := unwrapParens(expr).(*ast.Ident)
+	return ok && ident.Name == "nil"
+}
+
+func unwrapCompositeLit(expr ast.Expr) *ast.CompositeLit {
+	expr = unwrapParens(expr)
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.X != nil {
+		expr = unwrapParens(u.X)
+	}
+	lit, _ := expr.(*ast.CompositeLit)
+	return lit
+}
+
+// TestArch_HTTPRoutesAuthCoverage inspects EVERY (*http.ServeMux).Handle and
+// HandleFunc registration across ALL non-test packages in control-plane/...
+// using go/types + AST resolution (zero untyped wrapper string heuristics):
+//  1. In internal/api/http:
+//     - Every route pattern must be a string constant.
+//     - Every route must be wrapped in a real blocking *Authenticator middleware
+//     (Protect, RequireAuthenticated, RequireRole, RequireOperator,
+//     RequirePlanner, RequireApprover, RequireTenantContext,
+//     RequirePlatformAdmin) — resolved transitively through local variables
+//     and closures — or appear in explicitPublicOrCustomAuthRoutes.
+//     (Non-blocking Authenticate and CSRF-only RequireOrigin do NOT count.)
+//     - Every mutating route (POST/PUT/PATCH/DELETE) must enforce CSRF origin
+//     validation (RequireOrigin, RequireCSRF, or Protect(..., RequireCSRF: true)),
+//     or be verified to call internal CSRF checks, or be an explicit non-cookie
+//     webhook, or be tracked in the fail-closed trackedCSRFGaps burn-down map.
+//  2. Outside internal/api/http:
+//     - Every ServeMux registration across all other control-plane packages
+//     must appear in explicitNonAPIHTTPRoutes (fail-closed on additions and
+//     stale entries).
 func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 
@@ -666,10 +1244,18 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 		t.Fatalf("package %s not found", apiHTTPPkgPath)
 	}
 
-	seenAllowlisted := make(map[string]bool)
-	totalRoutes := 0
+	httpIdx := newPkgExprIndex(httpPkg)
+	seenAllowlistedAuth := make(map[string]bool)
+	seenNonCookieCSRF := make(map[string]bool)
+	seenInternalCSRF := make(map[string]bool)
+	seenTrackedCSRFGap := make(map[string]bool)
+	seenNonAPIHTTP := make(map[string]bool)
+
+	totalAPIHTTPRoutes := 0
+	totalNonAPIHTTPRoutes := 0
 	var violations []string
 
+	// 1. Audit every ServeMux route in internal/api/http (Auth + CSRF).
 	for _, file := range httpPkg.Syntax {
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -679,220 +1265,125 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 			pattern, ok := evalStringConstant(httpPkg.TypesInfo, call.Args[0])
 			if !ok {
 				pos := httpPkg.Fset.Position(call.Pos())
-				violations = append(violations, pos.String()+": mux route pattern must be a statically resolvable string constant")
+				violations = append(violations, pos.String()+": mux route pattern in api/http must be a statically resolvable string constant")
 				return true
 			}
-			totalRoutes++
-			if exprHasAuthWrapper(httpPkg.TypesInfo, call.Args[1]) {
-				return true
-			}
-			if _, allowed := explicitPublicOrCustomAuthRoutes[pattern]; allowed {
-				seenAllowlisted[pattern] = true
-				return true
-			}
+			totalAPIHTTPRoutes++
 			pos := httpPkg.Fset.Position(call.Pos())
-			violations = append(violations, pos.String()+": HTTP route "+pattern+" registered without Authenticator middleware and not in explicitPublicOrCustomAuthRoutes")
+
+			// 1a. Auth coverage (blocking *Authenticator middleware only).
+			if !exprHasBlockingAuth(httpIdx, call.Args[1], nil, nil) {
+				if _, allowed := explicitPublicOrCustomAuthRoutes[pattern]; allowed {
+					seenAllowlistedAuth[pattern] = true
+				} else {
+					violations = append(violations, pos.String()+": HTTP route "+pattern+" registered without blocking Authenticator middleware and not in explicitPublicOrCustomAuthRoutes")
+				}
+			}
+
+			// 1b. CSRF coverage for mutating routes (POST/PUT/PATCH/DELETE).
+			if isMutatingHTTPPattern(pattern) {
+				hasMuxCSRF := exprHasCSRFWrapper(httpIdx, call.Args[1], nil, nil)
+				hasInternalCSRF := !hasMuxCSRF && handlerCallsInternalCSRF(httpIdx, call.Args[1])
+				_, isNonCookie := explicitNonCookieCSRFRoutes[pattern]
+				_, isInternalAllow := explicitInternalCSRFRoutes[pattern]
+				_, isTrackedGap := trackedCSRFGaps[pattern]
+
+				switch {
+				case hasMuxCSRF:
+					if isTrackedGap {
+						violations = append(violations, pos.String()+": stale trackedCSRFGaps entry "+pattern+": route now enforces mux-level CSRF; remove it from trackedCSRFGaps")
+					}
+					if isInternalAllow {
+						violations = append(violations, pos.String()+": stale explicitInternalCSRFRoutes entry "+pattern+": route now enforces mux-level CSRF; remove it")
+					}
+					if isNonCookie {
+						violations = append(violations, pos.String()+": stale explicitNonCookieCSRFRoutes entry "+pattern+": route now enforces mux-level CSRF; remove it")
+					}
+				case hasInternalCSRF:
+					if isTrackedGap {
+						violations = append(violations, pos.String()+": stale trackedCSRFGaps entry "+pattern+": handler now calls internal CSRF check; remove it from trackedCSRFGaps")
+					} else if isInternalAllow {
+						seenInternalCSRF[pattern] = true
+					} else {
+						violations = append(violations, pos.String()+": mutating route "+pattern+" checks CSRF internally rather than at mux registration and is not listed in explicitInternalCSRFRoutes")
+					}
+				case isNonCookie:
+					seenNonCookieCSRF[pattern] = true
+				case isTrackedGap:
+					seenTrackedCSRFGap[pattern] = true
+				case isInternalAllow:
+					violations = append(violations, pos.String()+": explicitInternalCSRFRoutes entry "+pattern+" does not call RequireOrigin/RequireCSRF/checkOrigin in its handler call graph")
+				default:
+					violations = append(violations, pos.String()+": mutating HTTP route "+pattern+" registered without CSRF middleware (RequireOrigin/RequireCSRF/Protect{RequireCSRF:true})")
+				}
+			}
 			return true
 		})
 	}
 
-	if totalRoutes == 0 {
+	// 2. Audit every ServeMux route across ALL non-api/http control-plane packages.
+	for _, pkg := range pkgs {
+		if pkg.PkgPath == apiHTTPPkgPath {
+			continue
+		}
+		relPkg := strings.TrimPrefix(pkg.PkgPath, cpModulePath+"/")
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || !isServeMuxRegistration(pkg.TypesInfo, call) || len(call.Args) < 2 {
+					return true
+				}
+				totalNonAPIHTTPRoutes++
+				pattern, ok := evalStringConstant(pkg.TypesInfo, call.Args[0])
+				if !ok {
+					pattern = types.ExprString(call.Args[0])
+				}
+				key := relPkg + ":" + pattern
+				if _, allowed := explicitNonAPIHTTPRoutes[key]; allowed {
+					seenNonAPIHTTP[key] = true
+				} else {
+					pos := pkg.Fset.Position(call.Pos())
+					violations = append(violations, pos.String()+": unregistered non-api/http ServeMux route "+key+" (add auth verification and review before adding to explicitNonAPIHTTPRoutes)")
+				}
+				return true
+			})
+		}
+	}
+
+	if totalAPIHTTPRoutes == 0 {
 		t.Fatal("discovered 0 HTTP routes in control-plane/internal/api/http")
+	}
+	if totalNonAPIHTTPRoutes == 0 {
+		t.Fatal("discovered 0 non-api/http HTTP routes across control-plane/...")
 	}
 
 	for _, pattern := range sortedKeys(explicitPublicOrCustomAuthRoutes) {
-		if !seenAllowlisted[pattern] {
-			violations = append(violations, "stale explicitPublicOrCustomAuthRoutes entry: "+pattern+" (route no longer registered unwrapped)")
+		if !seenAllowlistedAuth[pattern] {
+			violations = append(violations, "stale explicitPublicOrCustomAuthRoutes entry: "+pattern+" (route no longer registered without blocking auth)")
+		}
+	}
+	for _, pattern := range sortedKeys(explicitNonCookieCSRFRoutes) {
+		if !seenNonCookieCSRF[pattern] {
+			violations = append(violations, "stale explicitNonCookieCSRFRoutes entry: "+pattern)
+		}
+	}
+	for _, pattern := range sortedKeys(explicitInternalCSRFRoutes) {
+		if !seenInternalCSRF[pattern] {
+			violations = append(violations, "stale explicitInternalCSRFRoutes entry: "+pattern)
+		}
+	}
+	for _, pattern := range sortedKeys(trackedCSRFGaps) {
+		if !seenTrackedCSRFGap[pattern] {
+			violations = append(violations, "stale trackedCSRFGaps entry: "+pattern+" (remove it now that CSRF is enforced)")
+		}
+	}
+	for _, key := range sortedKeys(explicitNonAPIHTTPRoutes) {
+		if !seenNonAPIHTTP[key] {
+			violations = append(violations, "stale explicitNonAPIHTTPRoutes entry: "+key+" (route no longer registered)")
 		}
 	}
 
 	if len(violations) > 0 {
-		t.Fatalf("HTTP route auth coverage audit failed:\n- %s", strings.Join(violations, "\n- "))
+		t.Fatalf("HTTP route auth/CSRF coverage audit failed:\n- %s", strings.Join(violations, "\n- "))
 	}
-}
-
-func indexFuncDecls(pkg *packages.Package) map[*types.Func]*ast.FuncDecl {
-	out := make(map[*types.Func]*ast.FuncDecl)
-	for _, file := range pkg.Syntax {
-		for _, decl := range file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			if fn, ok := pkg.TypesInfo.Defs[fd.Name].(*types.Func); ok {
-				out[fn] = fd
-			}
-		}
-	}
-	return out
-}
-
-func isServeMuxRegistration(info *types.Info, call *ast.CallExpr) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	selection := info.Selections[sel]
-	if selection == nil {
-		return false
-	}
-	fn, ok := selection.Obj().(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" {
-		return false
-	}
-	if fn.Name() != "Handle" && fn.Name() != "HandleFunc" {
-		return false
-	}
-	recv := selection.Recv()
-	if ptr, ok := recv.(*types.Pointer); ok {
-		recv = ptr.Elem()
-	}
-	named, ok := recv.(*types.Named)
-	return ok && named.Obj().Name() == "ServeMux"
-}
-
-func evalStringConstant(info *types.Info, expr ast.Expr) (string, bool) {
-	tv, ok := info.Types[expr]
-	if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
-		return "", false
-	}
-	return constant.StringVal(tv.Value), true
-}
-
-func evalBoolConstantTrue(info *types.Info, expr ast.Expr) bool {
-	tv, ok := info.Types[expr]
-	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
-		return false
-	}
-	return constant.BoolVal(tv.Value)
-}
-
-func isBoolType(t types.Type) bool {
-	basic, ok := t.Underlying().(*types.Basic)
-	return ok && basic.Kind() == types.Bool
-}
-
-func extractReferencedHandlers(info *types.Info, expr ast.Expr) []*types.Func {
-	var out []*types.Func
-	ast.Inspect(expr, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			if sel := info.Selections[node]; sel != nil {
-				if fn, ok := sel.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
-					out = append(out, fn)
-				}
-			}
-		case *ast.Ident:
-			if fn, ok := info.Uses[node].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
-				out = append(out, fn)
-			}
-		}
-		return true
-	})
-	return out
-}
-
-func exprHasAuthWrapper(info *types.Info, expr ast.Expr) bool {
-	authMethods := map[string]struct{}{
-		"Protect":              {},
-		"RequireOperator":      {},
-		"RequirePlanner":       {},
-		"RequireApprover":      {},
-		"RequireAuthenticated": {},
-		"Authenticate":         {},
-		"RequireOrigin":        {},
-	}
-	localWrappers := map[string]struct{}{
-		"protect":         {},
-		"requireRead":     {},
-		"requireMutation": {},
-		"wsPost":          {},
-	}
-	found := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		// Never descend into inline func literals — auth must wrap the route
-		// handler itself, not appear inside one branch of a closure.
-		if _, isFuncLit := n.(*ast.FuncLit); isFuncLit {
-			return false
-		}
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			if sel := info.Selections[node]; sel != nil {
-				if fn, ok := sel.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
-					recv := sel.Recv()
-					if ptr, ok := recv.(*types.Pointer); ok {
-						recv = ptr.Elem()
-					}
-					if named, ok := recv.(*types.Named); ok && named.Obj().Name() == "Authenticator" {
-						if _, ok := authMethods[fn.Name()]; ok {
-							found = true
-							return false
-						}
-					}
-				}
-			}
-		case *ast.Ident:
-			if _, ok := localWrappers[node.Name]; ok {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
-}
-
-func resolvedPackageFunc(info *types.Info, call *ast.CallExpr) (string, bool) {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return "", false
-	}
-	fn, ok := info.Uses[sel.Sel].(*types.Func)
-	if !ok || fn.Pkg() == nil {
-		return "", false
-	}
-	return fn.Pkg().Path() + "." + fn.Name(), true
-}
-
-func namedStructType(t types.Type) (*types.Named, bool) {
-	if t == nil {
-		return nil, false
-	}
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := t.(*types.Named)
-	return named, ok
-}
-
-func referencesFieldNamed(node ast.Node, name string) bool {
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func hasKey(m map[string]struct{}, k string) bool {
-	_, ok := m[k]
-	return ok
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
