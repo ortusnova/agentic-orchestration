@@ -62,13 +62,15 @@ func IsValidTenantStatus(s TenantStatus) bool {
 }
 
 // Tenant is an isolated company/organization account stored in the global
-// system registry (`tenants`).
+// system registry (`tenants`). Exactly one immutable tenant may hold
+// IsPlatformAdmin=true (provisioned pre-HTTP via `ao-control install`).
 type Tenant struct {
-	ID        TenantID     `json:"id"`
-	Slug      string       `json:"slug"`
-	Name      string       `json:"name"`
-	Status    TenantStatus `json:"status"`
-	CreatedAt time.Time    `json:"created_at"`
+	ID              TenantID     `json:"id"`
+	Slug            string       `json:"slug"`
+	Name            string       `json:"name"`
+	Status          TenantStatus `json:"status"`
+	IsPlatformAdmin bool         `json:"is_platform_admin"`
+	CreatedAt       time.Time    `json:"created_at"`
 }
 
 // TenantMembership maps a verified IdP `(Issuer, Subject)` identity to a

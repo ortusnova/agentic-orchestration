@@ -30,8 +30,8 @@ func openTestDB(t *testing.T) *sql.DB {
 		t.Fatalf("enable foreign_keys: %v", err)
 	}
 
-	// Apply the real versioned SQLite migrations (001 through 005) so
-	// control_tokens (004) and multi-tenant system tables/FKs (005) match
+	// Apply all versioned SQLite migrations (001 through 008) so
+	// control_tokens, multi-tenant FKs, and platform admin triggers match
 	// production schema constraints exactly.
 	migDir := filepath.Join("..", "migrations", "sqlite")
 	migs := []string{
@@ -40,6 +40,9 @@ func openTestDB(t *testing.T) *sql.DB {
 		"003_work_and_approvals.sql",
 		"004_control_tokens.sql",
 		"005_multi_tenant.sql",
+		"006_domain_entities.sql",
+		"007_immutability_and_runtime_wiring.sql",
+		"008_platform_admin_tenant.sql",
 	}
 	for _, name := range migs {
 		raw, err := os.ReadFile(filepath.Join(migDir, name))
@@ -70,13 +73,48 @@ func TestTenantRepoCRUDAndValidation(t *testing.T) {
 	now := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
 	repos := NewRepos(db, DialectSQLite, func() time.Time { return now })
 
-	// Seeded default tenant from 005_multi_tenant.sql must exist.
-	def, err := repos.Tenants.GetTenant(ctx, domain.DefaultTenantID)
-	if err != nil {
-		t.Fatalf("GetTenant(default): %v", err)
+	// Fresh database must start with zero seeded tenants.
+	if list, err := repos.Tenants.ListTenants(ctx); err != nil {
+		t.Fatalf("ListTenants(fresh): %v", err)
+	} else if len(list) != 0 {
+		t.Fatalf("fresh DB seeded %d tenant(s), want 0: %+v", len(list), list)
 	}
-	if def.ID != domain.DefaultTenantID || def.Status != domain.TenantStatusActive {
-		t.Fatalf("unexpected default tenant: %+v", def)
+	if _, err := repos.Tenants.GetPlatformAdminTenant(ctx); !domain.IsCode(err, domain.ErrCodeNotFound) {
+		t.Fatalf("GetPlatformAdminTenant(fresh) err = %v, want ErrCodeNotFound", err)
+	}
+
+	// Provisioning the sole immutable platform admin tenant succeeds once.
+	adminTenant, err := repos.Tenants.ProvisionPlatformAdminTenant(ctx, domain.Tenant{
+		ID:   "platform",
+		Slug: "platform",
+		Name: "Platform Admin",
+	}, &domain.TenantMembership{
+		Issuer:  "https://idp.example.test",
+		Subject: "root-admin",
+	})
+	if err != nil {
+		t.Fatalf("ProvisionPlatformAdminTenant: %v", err)
+	}
+	if !adminTenant.IsPlatformAdmin || adminTenant.Status != domain.TenantStatusActive {
+		t.Fatalf("unexpected platform admin tenant: %+v", adminTenant)
+	}
+	// Second platform admin tenant fails closed with ErrCodeConflict.
+	if _, err := repos.Tenants.ProvisionPlatformAdminTenant(ctx, domain.Tenant{ID: "platform-2"}, nil); !domain.IsCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("second ProvisionPlatformAdminTenant err = %v, want ErrCodeConflict", err)
+	}
+	// DB triggers reject flipping is_platform_admin, suspending, or deleting it.
+	if _, err := db.ExecContext(ctx, `UPDATE tenants SET is_platform_admin = 0 WHERE id = 'platform'`); err == nil {
+		t.Fatal("expected trigger error when demoting is_platform_admin, got nil")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tenants SET status = 'suspended' WHERE id = 'platform'`); err == nil {
+		t.Fatal("expected trigger error when suspending platform admin tenant, got nil")
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM tenants WHERE id = 'platform'`); err == nil {
+		t.Fatal("expected trigger error when deleting platform admin tenant, got nil")
+	}
+	// Partial unique index rejects raw SQL insertion of a second platform admin tenant.
+	if _, err := db.ExecContext(ctx, `INSERT INTO tenants (id, slug, name, status, is_platform_admin, created_at) VALUES ('rogue', 'rogue', 'Rogue', 'active', 1, 1)`); err == nil {
+		t.Fatal("expected unique index violation on second is_platform_admin=1 tenant, got nil")
 	}
 
 	// Missing tenant returns ErrCodeNotFound.
@@ -139,7 +177,7 @@ func TestTenantRepoCRUDAndValidation(t *testing.T) {
 	for _, item := range list {
 		ids = append(ids, item.ID)
 	}
-	wantIDs := []domain.TenantID{"acme", "beta", "default"}
+	wantIDs := []domain.TenantID{"acme", "beta", "platform"}
 	if !slices.Equal(ids, wantIDs) {
 		t.Fatalf("ListTenants ids = %v, want %v", ids, wantIDs)
 	}

@@ -218,13 +218,13 @@ func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 		t.Fatalf("expected NOSUPERUSER NOBYPASSRLS role, got super=%v bypassrls=%v", isSuper, canBypass)
 	}
 
-	// 2. Confirm all 7 migrations applied.
+	// 2. Confirm all 8 migrations applied.
 	applied, err := st.AppliedMigrations(ctx)
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) < 7 || applied[len(applied)-1].Version != 7 {
-		t.Fatalf("expected migrations 1..7 applied, got %+v", applied)
+	if len(applied) < 8 || applied[len(applied)-1].Version != 8 {
+		t.Fatalf("expected migrations 1..8 applied, got %+v", applied)
 	}
 
 	// 3. Confirm EVERY SINGLE ONE of the 24 tenant tables has ENABLE + FORCE ROW LEVEL SECURITY.

@@ -82,10 +82,11 @@ func openTestRunner(t *testing.T, clock *time.Time) *testRunner {
 		}
 	}
 
-	// Seed additional test tenants alongside the default tenant seeded by 005.
+	// Provision test tenants explicitly (fresh migrations seed zero tenants).
 	for _, tc := range []struct {
 		id, slug, name string
 	}{
+		{"default", "default", "Default Test Tenant"},
 		{"tenant-a", "tenant-a", "Tenant A"},
 		{"tenant-b", "tenant-b", "Tenant B"},
 	} {

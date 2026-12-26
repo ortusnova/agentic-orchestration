@@ -53,10 +53,10 @@ func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 7 {
-		t.Fatalf("applied migrations = %d, want 7: %+v", len(applied), applied)
+	if len(applied) != 8 {
+		t.Fatalf("applied migrations = %d, want 8: %+v", len(applied), applied)
 	}
-	for i, want := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for i, want := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
 		if applied[i].Version != want {
 			t.Fatalf("applied[%d].Version = %d, want %d", i, applied[i].Version, want)
 		}
@@ -70,17 +70,18 @@ func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 		t.Fatalf("Ping: %v", err)
 	}
 
-	// Verify default tenant is seeded by 005_multi_tenant.sql.
-	var def domain.Tenant
+	// Fresh installations must NOT seed a default tenant in migrations;
+	// the sole superadmin platform tenant is provisioned pre-HTTP via `ao-control install`.
+	var tenants []domain.Tenant
 	if err := st.System(ctx, func(sys system.Repos) error {
-		var getErr error
-		def, getErr = sys.Tenants.GetTenant(ctx, domain.DefaultTenantID)
-		return getErr
+		var listErr error
+		tenants, listErr = sys.Tenants.ListTenants(ctx)
+		return listErr
 	}); err != nil {
-		t.Fatalf("GetTenant(default): %v", err)
+		t.Fatalf("ListTenants: %v", err)
 	}
-	if def.ID != domain.DefaultTenantID || def.Status != domain.TenantStatusActive {
-		t.Fatalf("unexpected default tenant: %+v", def)
+	if len(tenants) != 0 {
+		t.Fatalf("fresh DB seeded %d tenant(s) in migrations, want 0: %+v", len(tenants), tenants)
 	}
 }
 
@@ -89,8 +90,8 @@ func TestPostgresMigrationsParseAndIncludeRLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(postgres): %v", err)
 	}
-	if len(migs) != 7 {
-		t.Fatalf("postgres migration count = %d, want 7", len(migs))
+	if len(migs) != 8 {
+		t.Fatalf("postgres migration count = %d, want 8", len(migs))
 	}
 	var mig5, mig6 Migration
 	for _, m := range migs {
@@ -244,6 +245,12 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
+	if err := st.System(ctx, func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: domain.DefaultTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		return err
+	}); err != nil {
+		t.Fatalf("provision test tenant: %v", err)
+	}
 
 	// Empty TenantID fails closed without opening a transaction.
 	if err := st.Read(ctx, "", func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
