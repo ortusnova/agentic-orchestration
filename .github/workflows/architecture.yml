@@ -146,6 +146,15 @@ jobs:
             ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
           fi
 
+      - name: Run Opengrep AST architecture rules
+        run: make opengrep
+
+      - name: Run Godog behavioral acceptance features
+        run: make features
+
+      - name: Check deployment-agnostic personal hostname ratchet
+        run: python3 .github/scripts/check-no-personal-hostnames.py
+
       - name: Run monotonic ratchet & base-branch CODEOWNERS guard
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
@@ -172,12 +181,3 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --pr "$PR_NUMBER"
           fi
-
-      - name: Run Opengrep AST architecture rules
-        run: make opengrep
-
-      - name: Run Godog behavioral acceptance features
-        run: make features
-
-      - name: Check deployment-agnostic personal hostname ratchet
-        run: python3 .github/scripts/check-no-personal-hostnames.py
