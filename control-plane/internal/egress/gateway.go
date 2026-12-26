@@ -2,14 +2,34 @@ package egress
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 )
+
+const internalProviderRoutesPath = "/api/v1/internal/provider-routes"
+
+// TenantProviderRoute is a transport-level projection of a persisted tenant
+// `provider_routes` entry consumed by cp_egress without importing SQL stores
+// (PRODUCT.md Invariant 11).
+type TenantProviderRoute struct {
+	Alias         string `json:"alias"`
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	BillingMode   string `json:"billing_mode,omitempty"`
+	Priority      int    `json:"priority"`
+	Enabled       bool   `json:"enabled"`
+	FallbackAlias string `json:"fallback_alias,omitempty"`
+}
 
 // gatewayErrorBody is the OpenAI-compatible error envelope.
 type gatewayErrorBody struct {
@@ -234,9 +254,14 @@ func (g *Gate) serveGatewayModels(w http.ResponseWriter, r *http.Request) {
 // undeclared alias or raw upstream model ID before an upstream or nono is
 // dialed. An unconfigured gateway refuses every model the same way.
 func (g *Gate) gatewayRefusal(w http.ResponseWriter, r *http.Request, model string) (*GatewayAlias, *GatewayTarget, bool) {
+	return g.gatewayRefusalForTenant(w, r, "", model)
+}
+
+func (g *Gate) gatewayRefusalForTenant(w http.ResponseWriter, r *http.Request, tenantID, model string) (*GatewayAlias, *GatewayTarget, bool) {
 	refuse := func(err *GatewayError) (*GatewayAlias, *GatewayTarget, bool) {
 		g.log.Info("egress gateway refused",
 			slog.String("worker", r.Header.Get(g.identityHeader)),
+			slog.String("tenant_id", tenantID),
 			slog.String("path", r.URL.Path),
 			slog.String("model", model),
 			slog.String("reason", err.Message))
@@ -260,6 +285,16 @@ func (g *Gate) gatewayRefusal(w http.ResponseWriter, r *http.Request, model stri
 			Message: fmt.Sprintf("the model %q is not a configured alias: the gateway has no aliases configured", model),
 		})
 	}
+	if strings.TrimSpace(tenantID) != "" {
+		if tAlias, tTarget, found, err := g.resolveTenantGatewayAlias(r.Context(), tenantID, model); err != nil {
+			g.log.Warn("tenant provider_routes lookup failed; falling back to static gateway alias",
+				slog.String("tenant_id", tenantID),
+				slog.String("alias", model),
+				slog.Any("err", err))
+		} else if found {
+			return tAlias, tTarget, true
+		}
+	}
 	alias, target, err := g.cfg.LLMGateway.Resolve(model)
 	if err != nil {
 		ge := &GatewayError{Status: http.StatusInternalServerError, Type: "server_error", Message: err.Error()}
@@ -269,6 +304,126 @@ func (g *Gate) gatewayRefusal(w http.ResponseWriter, r *http.Request, model stri
 		return refuse(ge)
 	}
 	return &alias, &target, true
+}
+
+func (g *Gate) lookupTenantProviderRoutes(ctx context.Context, tenantID, alias string) ([]TenantProviderRoute, error) {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return nil, nil
+	}
+	if g.cfg.ProviderRouteLookupFunc != nil {
+		return g.cfg.ProviderRouteLookupFunc(ctx, tid, alias)
+	}
+	if g.controlPlane == nil || g.controlToken == "" {
+		return nil, nil
+	}
+	endpoint := g.controlPlane.JoinPath(internalProviderRoutesPath)
+	q := url.Values{}
+	q.Set("tenant_id", tid)
+	if strings.TrimSpace(alias) != "" {
+		q.Set("alias", strings.TrimSpace(alias))
+	}
+	endpoint.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("internal provider-routes HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		ProviderRoutes []TenantProviderRoute `json:"provider_routes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.ProviderRoutes, nil
+}
+
+func (g *Gate) resolveTenantGatewayAlias(ctx context.Context, tenantID, model string) (*GatewayAlias, *GatewayTarget, bool, error) {
+	routes, err := g.lookupTenantProviderRoutes(ctx, tenantID, model)
+	if err != nil || len(routes) == 0 {
+		return nil, nil, false, err
+	}
+	enabled := make([]TenantProviderRoute, 0, len(routes))
+	for _, r := range routes {
+		if r.Enabled && strings.EqualFold(strings.TrimSpace(r.Alias), model) {
+			enabled = append(enabled, r)
+		}
+	}
+	if len(enabled) == 0 {
+		return nil, nil, false, nil
+	}
+	slices.SortFunc(enabled, func(a, b TenantProviderRoute) int {
+		if c := cmp.Compare(a.Priority, b.Priority); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Provider, b.Provider); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Model, b.Model)
+	})
+	targets := make([]GatewayTarget, 0, len(enabled))
+	seen := make(map[string]bool)
+	appendRoute := func(r TenantProviderRoute) {
+		prov := strings.TrimSpace(r.Provider)
+		mdl := strings.TrimSpace(r.Model)
+		if prov == "" || mdl == "" {
+			return
+		}
+		if _, ok := g.cfg.LLMGateway.Lookup(prov); !ok {
+			return
+		}
+		k := prov + "\x00" + mdl
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		targets = append(targets, GatewayTarget{Backend: prov, Model: mdl})
+	}
+	var fallbackAliases []string
+	for _, r := range enabled {
+		appendRoute(r)
+		if fb := strings.TrimSpace(r.FallbackAlias); fb != "" && !strings.EqualFold(fb, model) {
+			fallbackAliases = append(fallbackAliases, fb)
+		}
+	}
+	for _, fb := range fallbackAliases {
+		if fbRoutes, fbErr := g.lookupTenantProviderRoutes(ctx, tenantID, fb); fbErr == nil {
+			for _, r := range fbRoutes {
+				if r.Enabled && strings.EqualFold(strings.TrimSpace(r.Alias), fb) {
+					appendRoute(r)
+				}
+			}
+		}
+		if fbAlias, _, fbErr := g.cfg.LLMGateway.Resolve(fb); fbErr == nil {
+			for _, t := range fbAlias.Targets {
+				k := t.Backend + "\x00" + t.Model
+				if !seen[k] {
+					seen[k] = true
+					targets = append(targets, t)
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil, nil, false, nil
+	}
+	alias := GatewayAlias{
+		Name:    model,
+		Targets: targets,
+	}
+	first := targets[0]
+	return &alias, &first, true, nil
 }
 
 // rewriteGatewayModel rewrites a gateway request body's model to the upstream

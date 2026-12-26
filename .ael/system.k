@@ -781,11 +781,7 @@ impl.Bind(ref.invariant("tenant_scoped_provider_routing_and_credentials")) {
     verified_by = [
         impl.symbol("TestOpenBaoMultiTenantPathIsolationAndFailClosed"),
         impl.symbol("TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation"),
-    ]
-    unverified = [
-        impl.Gap {
-            reason = "cp_egress still resolves routes from global static LLMGatewayConfig, static oauth_refresh/sigv4/nono credential bindings, and global gatewayBreakers; Part 2 wires tenant-scoped provider_routes and per-tenant/per-user credential & breaker isolation into cp_egress with two-tenant behavioral tests."
-        }
+        impl.symbol("TestEgressTenantScopedProviderRoutesAndBreakerIsolation", file="control-plane/internal/egress/security_multitenant_test.go", purpose="Verifies tenant-scoped provider_routes routing and per-tenant circuit breaker isolation in cp_egress"),
     ]
 }
 
@@ -793,14 +789,9 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
     verified_by = [
         impl.symbol("TestWorkClassConfigFlagInvalidOverlayFailsClosed"),
         impl.symbol("TestArch_WriteToEffectNoDeadEndCatalogResources", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit verifying every Control API catalog/metering/flow resource has a live non-CRUD runtime consumer"),
-        impl.file("control-plane/features/write_to_effect_catalog.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving Control API catalog/workclass/quota writes alter live runtime behavior"),
-        impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, real-WorkClassEvaluator, and real-Spawner Godog step harness"),
+        impl.file("control-plane/features/write_to_effect_catalog.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving Control API catalog/workclass/quota/provider_routes writes alter live runtime behavior"),
+        impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, real-WorkClassEvaluator, real-Spawner, and real-EgressGate Godog step harness"),
         impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner (Strict: true)"),
-    ]
-    unverified = [
-        impl.Gap {
-            reason = "provider_routes: table and /api/v1/catalog/provider-routes CRUD exist in api_store_tenant/api_http, but neither cp_egress nor acp_gateway consumes provider_routes at runtime yet (tracked for Part 2 via an explicit ports contract respecting Invariant 11)."
-        }
     ]
 }
 

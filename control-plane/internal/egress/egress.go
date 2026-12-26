@@ -140,6 +140,11 @@ type Config struct {
 	// ao-control --role=all to avoid loopback HTTP hops). When nil, HTTP
 	// hydration against ControlPlane is used.
 	ForgeTokenFunc func(ctx context.Context, rawToken string) (reg *ForgeRegistration, expiresAt time.Time, found bool, err error)
+	// ProviderRouteLookupFunc optionally resolves enabled tenant-scoped model
+	// alias routes from the Control Plane catalog (`provider_routes`) in-process
+	// (used by ao-control --role=all or tests). When nil and ControlPlane is set,
+	// split --role=egress queries GET /api/v1/internal/provider-routes over HTTP.
+	ProviderRouteLookupFunc func(ctx context.Context, tenantID, alias string) ([]TenantProviderRoute, error)
 	// MultiTenant enforces fail-closed multi-tenant isolation: every admitted
 	// grant, forge registration, usage snapshot, and budget override MUST carry
 	// a non-empty TenantID.

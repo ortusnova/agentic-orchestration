@@ -110,7 +110,15 @@ const gatewayBreakerCooldown = 30 * time.Second
 // on its way upstream, so cp-egress never holds, stores or logs the key.
 const PlaceholderCredential = "cp-egress-placeholder" // #nosec G101 -- a placeholder, not a credential
 
-// gatewayBreakers tracks each backend's circuit breaker.
+func gatewayBreakerKey(tenantID, backend string) string {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return backend
+	}
+	return tid + "\x00" + backend
+}
+
+// gatewayBreakers tracks each backend's circuit breaker isolated per tenant.
 type gatewayBreakers struct {
 	mu    sync.Mutex
 	state map[string]*gatewayBreaker
@@ -324,7 +332,7 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedroc
 	if requested == "" {
 		requested, _ = fields["model"].(string)
 	}
-	alias, target, ok := g.gatewayRefusal(w, r, requested)
+	alias, target, ok := g.gatewayRefusalForTenant(w, r, grant.TenantID, requested)
 	if !ok {
 		return
 	}
@@ -623,7 +631,7 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 			writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 			return nil
 		}
-		key := target.Backend
+		key := gatewayBreakerKey(grant.TenantID, target.Backend)
 		allowed, probing := g.breakers.acquire(key)
 		if !allowed {
 			if st := g.breakers.lastFailureStatus(key); st != 0 {

@@ -148,6 +148,11 @@
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "56bf9477843a4d269a542916a3469f0110d11f3f03ad5b8072251eaec092e6e3",
           "body_hash": "52418e02baa1d6ee25517af80bb7cac8eae82d14fae641f4d185d5dbf237d1bf"
+        },
+        "control-plane::internal::egress::security_multitenant_test::TestEgressTenantScopedProviderRoutesAndBreakerIsolation": {
+          "file": "control-plane/internal/egress/security_multitenant_test.go",
+          "signature_hash": "61f0ffe4a9d83288d2e91d823f2500b50984874f412e9e4b2b7928ac6d05d498",
+          "body_hash": "d23c3a0d3fdc2b96c74987999fa3e776c7260faad4f67537b783e0c5055e24a7"
         }
       }
     },
@@ -182,10 +187,10 @@
     "invariant.write_to_effect_control_plane_wiring": {
       "verifier_files": {
         "control-plane/features/steps_harness_test.go": {
-          "content_hash": "4446ecedb448b0e41145c911d1710cb67939c22eb0c4359fc1d125719e712eae"
+          "content_hash": "2e7bbca36d034530a28151d0361c5a77c8436ee6a797197c394acdfa2c674f2e"
         },
         "control-plane/features/write_to_effect_catalog.feature": {
-          "content_hash": "3a2732e4806b84ec281c42132dfffc7589989edaa9f82a45fa2825201b59bbe5"
+          "content_hash": "680de8ba1cdf30ed54063ee31f8903215d3c9ee3ffb59feef1559aeb505682f0"
         }
       },
       "verifier_symbols": {

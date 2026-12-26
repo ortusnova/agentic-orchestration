@@ -71,6 +71,10 @@ type Config struct {
 	OTLPEndpoint string
 	// DeployEnv tags all OTLP telemetry (deploy.env).
 	DeployEnv string
+	// ProviderRouteLookupFunc optionally resolves enabled tenant-scoped
+	// provider_routes entries from the Control Plane catalog without importing
+	// SQL stores (PRODUCT.md Invariant 11).
+	ProviderRouteLookupFunc func(ctx context.Context, tenantID string) ([]TenantProviderRoute, error)
 	// WorkBaseDir is the base directory for per-session empty workdirs.
 	// Defaults to os.TempDir().
 	WorkBaseDir string
@@ -143,39 +147,40 @@ type UsageSnapshot struct {
 
 // Gateway is the centralized control-plane ACP gateway HTTP service.
 type Gateway struct {
-	policy            *PolicyStore
-	drivers           *DriverRegistry
-	proxy             *ConnectProxy
-	sandboxes         *SandboxRegistry
-	breaker           *CircuitBreaker
-	scopedBreakers    *ScopedBreakerRegistry
-	acpSubPool        *ACPSubPool
-	openBaoMu         sync.RWMutex
-	openBao           *OpenBaoCredentialStore
-	custodian         ProviderSecretCustodian
-	requireStatusAuth bool
-	multiTenant       bool
-	defaultTenantID   string
-	egressURL         string
-	egressToken       string
-	egressHTTPClient  *http.Client
-	credBaseDir       string
-	otlp              *otlpExporter
-	introspector      *TokenIntrospector
-	pricing           *billing.PricingConfig
-	estimator         *QuotaEstimator
-	usageMu           sync.Mutex
-	jobUsage          map[string]*billing.SubjectUsage
-	wsUsage           map[string]*billing.SubjectUsage
-	billingModes      map[BillingMode]*BillingModeUsageSummary
-	billingModeJobs   map[BillingMode]map[string]struct{}
-	controlDigest     [sha256.Size]byte
-	workerDigest      [sha256.Size]byte
-	hasWorkerToken    bool
-	identityHeader    string
-	workBaseDir       string
-	now               func() time.Time
-	log               *slog.Logger
+	policy              *PolicyStore
+	drivers             *DriverRegistry
+	proxy               *ConnectProxy
+	sandboxes           *SandboxRegistry
+	breaker             *CircuitBreaker
+	scopedBreakers      *ScopedBreakerRegistry
+	acpSubPool          *ACPSubPool
+	openBaoMu           sync.RWMutex
+	openBao             *OpenBaoCredentialStore
+	custodian           ProviderSecretCustodian
+	requireStatusAuth   bool
+	multiTenant         bool
+	defaultTenantID     string
+	egressURL           string
+	egressToken         string
+	egressHTTPClient    *http.Client
+	credBaseDir         string
+	otlp                *otlpExporter
+	introspector        *TokenIntrospector
+	pricing             *billing.PricingConfig
+	estimator           *QuotaEstimator
+	usageMu             sync.Mutex
+	jobUsage            map[string]*billing.SubjectUsage
+	wsUsage             map[string]*billing.SubjectUsage
+	billingModes        map[BillingMode]*BillingModeUsageSummary
+	billingModeJobs     map[BillingMode]map[string]struct{}
+	controlDigest       [sha256.Size]byte
+	workerDigest        [sha256.Size]byte
+	hasWorkerToken      bool
+	identityHeader      string
+	workBaseDir         string
+	providerRouteLookup func(ctx context.Context, tenantID string) ([]TenantProviderRoute, error)
+	now                 func() time.Time
+	log                 *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -320,38 +325,39 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	}
 
 	g := &Gateway{
-		policy:            store,
-		drivers:           drivers,
-		proxy:             proxy,
-		sandboxes:         NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
-		breaker:           NewCircuitBreaker(nowFn),
-		scopedBreakers:    NewScopedBreakerRegistry(nowFn),
-		openBao:           openBaoStore,
-		custodian:         custodian,
-		requireStatusAuth: cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
-		multiTenant:       cfg.MultiTenant,
-		defaultTenantID:   strings.TrimSpace(cfg.DefaultTenantID),
-		egressURL:         strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
-		egressToken:       egressToken,
-		egressHTTPClient:  cfg.EgressHTTPClient,
-		credBaseDir:       strings.TrimSpace(cfg.CredentialBaseDir),
-		otlp:              newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
-		introspector:      introspector,
-		pricing:           pricing,
-		estimator:         estimator,
-		jobUsage:          map[string]*billing.SubjectUsage{},
-		wsUsage:           map[string]*billing.SubjectUsage{},
-		billingModes:      map[BillingMode]*BillingModeUsageSummary{},
-		billingModeJobs:   map[BillingMode]map[string]struct{}{},
-		controlDigest:     sha256.Sum256([]byte(controlToken)),
-		workerDigest:      workerDigest,
-		hasWorkerToken:    hasWorkerToken,
-		identityHeader:    cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
-		workBaseDir:       workBase,
-		now:               nowFn,
-		log:               log,
-		baseCtx:           baseCtx,
-		baseCancel:        baseCancel,
+		policy:              store,
+		drivers:             drivers,
+		proxy:               proxy,
+		sandboxes:           NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
+		breaker:             NewCircuitBreaker(nowFn),
+		scopedBreakers:      NewScopedBreakerRegistry(nowFn),
+		openBao:             openBaoStore,
+		custodian:           custodian,
+		requireStatusAuth:   cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
+		multiTenant:         cfg.MultiTenant,
+		defaultTenantID:     strings.TrimSpace(cfg.DefaultTenantID),
+		egressURL:           strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
+		egressToken:         egressToken,
+		egressHTTPClient:    cfg.EgressHTTPClient,
+		credBaseDir:         strings.TrimSpace(cfg.CredentialBaseDir),
+		otlp:                newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
+		introspector:        introspector,
+		pricing:             pricing,
+		estimator:           estimator,
+		jobUsage:            map[string]*billing.SubjectUsage{},
+		wsUsage:             map[string]*billing.SubjectUsage{},
+		billingModes:        map[BillingMode]*BillingModeUsageSummary{},
+		billingModeJobs:     map[BillingMode]map[string]struct{}{},
+		controlDigest:       sha256.Sum256([]byte(controlToken)),
+		workerDigest:        workerDigest,
+		hasWorkerToken:      hasWorkerToken,
+		identityHeader:      cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
+		workBaseDir:         workBase,
+		providerRouteLookup: cfg.ProviderRouteLookupFunc,
+		now:                 nowFn,
+		log:                 log,
+		baseCtx:             baseCtx,
+		baseCancel:          baseCancel,
 	}
 	g.acpSubPool = NewACPSubPool(baseCtx, workBase, g.openBaoStore, nowFn, log)
 	return g, nil

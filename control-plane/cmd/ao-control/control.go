@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -580,6 +581,35 @@ func buildControlRuntime(
 		WorkClassCatalog: catalog,
 		RequireMFA:       cfg.RequireMFA,
 		Logger:           log,
+	})
+	// Internal control-token-authenticated provider_routes lookup for split
+	// --role=egress and --role=acp pods (zero DB credentials on egress/acp).
+	mux.HandleFunc("GET /api/v1/internal/provider-routes", func(w http.ResponseWriter, r *http.Request) {
+		if resolvedControlToken == "" {
+			http.Error(w, `{"error":"control token not configured"}`, http.StatusServiceUnavailable)
+			return
+		}
+		authz := strings.TrimSpace(r.Header.Get("Authorization"))
+		gotTok, ok := strings.CutPrefix(authz, "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(gotTok)), []byte(resolvedControlToken)) != 1 {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		tid := domain.TenantID(r.URL.Query().Get("tenant_id")).Normalized()
+		if err := tid.Validate(); err != nil {
+			http.Error(w, `{"error":"valid tenant_id query param is required"}`, http.StatusBadRequest)
+			return
+		}
+		routes, err := catalogSvc.ListProviderRoutes(r.Context(), tid, store.ProviderRouteFilter{
+			Alias:       strings.TrimSpace(r.URL.Query().Get("alias")),
+			EnabledOnly: true,
+		})
+		if err != nil {
+			http.Error(w, `{"error":"provider routes lookup failed"}`, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"provider_routes": routes})
 	})
 	apihttp.RegisterRemoteTaskRoutes(mux, auth, remoteTasks)
 	apihttp.RegisterAORoutes(mux, auth, apihttp.AORouteDeps{

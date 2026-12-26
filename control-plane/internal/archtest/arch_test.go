@@ -25,13 +25,10 @@ const (
 	aoControlPkg    = cpModulePath + "/cmd/ao-control"
 )
 
-// trackedWriteToEffectGaps enumerates Control API catalog/policy/metering
-// resources whose dataplane consumer is explicitly tracked as an open AEL
-// impl.Gap. Any newly added dead-end resource fails closed immediately, and
-// any gap listed here fails closed as stale once a live runtime consumer lands.
-var trackedWriteToEffectGaps = map[string]string{
-	"provider_routes": "tracked in .ael/system.k impl.Gap for Part 2 cp_egress/acp_gateway consumption",
-}
+// trackedWriteToEffectGaps is intentionally empty: every persisted Control API
+// catalog/flow/metering resource now has a live non-CRUD runtime consumer.
+// Any newly added dead-end resource fails closed immediately.
+var trackedWriteToEffectGaps = map[string]string{}
 
 // explicitPublicOrCustomAuthRoutes is the CODEOWNERS-reviewed allowlist of
 // HTTP routes in control-plane/internal/api/http that intentionally do not use

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1041,5 +1042,147 @@ func TestMultiTenantInternalGatewayTenantHeaders(t *testing.T) {
 	// Conflicting X-Tenant-ID vs X-Ortus-Tenant-ID MUST fail closed 400.
 	if st := callInternal(map[string]string{"X-Tenant-ID": "tenant-a", "X-Ortus-Tenant-ID": "tenant-b"}); st != http.StatusBadRequest {
 		t.Fatalf("internal call with conflicting tenant headers = %d, want 400", st)
+	}
+}
+
+func TestEgressTenantScopedProviderRoutesAndBreakerIsolation(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		hits     = map[string]string{} // backend -> last requested upstream model
+		failBack bool
+	)
+	newBackend := func(name string, failFlag *bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mdl, _ := body["model"].(string)
+			mu.Lock()
+			hits[name] = mdl
+			shouldFail := failFlag != nil && *failFlag
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":"backend unavailable"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chat-1","model":"`+mdl+`","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`)
+		}))
+	}
+
+	beA := newBackend("backend-a", nil)
+	t.Cleanup(beA.Close)
+	beB := newBackend("backend-b", nil)
+	t.Cleanup(beB.Close)
+	beShared := newBackend("backend-shared", &failBack)
+	t.Cleanup(beShared.Close)
+
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "backend-a": {"base_url": "`+beA.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"},
+	    "backend-b": {"base_url": "`+beB.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"},
+	    "backend-shared": {"base_url": "`+beShared.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  },
+	  "aliases": {
+	    "shared": [{"backend": "backend-shared", "model": "shared-v1"}]
+	  }
+	}`)
+
+	tenantRoutes := map[string][]TenantProviderRoute{
+		"tenant-a": {{Alias: "smart", Provider: "backend-a", Model: "model-a", Priority: 1, Enabled: true}},
+		"tenant-b": {{Alias: "smart", Provider: "backend-b", Model: "model-b", Priority: 1, Enabled: true}},
+	}
+
+	_, srv := newTestGateMultiTenant(t, Config{
+		MultiTenant: true,
+		LLMGateway:  gwCfg,
+		LLMMetering: &LLMMetering{},
+		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {
+			switch tok {
+			case "tok-a":
+				return &Grant{TenantID: "tenant-a", Job: "job-a", Attempt: 1, Flow: GatewayFlow}, nil
+			case "tok-b":
+				return &Grant{TenantID: "tenant-b", Job: "job-b", Attempt: 1, Flow: GatewayFlow}, nil
+			case "tok-c":
+				return &Grant{TenantID: "tenant-c", Job: "job-c", Attempt: 1, Flow: GatewayFlow}, nil
+			default:
+				return nil, nil
+			}
+		},
+		ProviderRouteLookupFunc: func(_ context.Context, tenantID, alias string) ([]TenantProviderRoute, error) {
+			var out []TenantProviderRoute
+			for _, rt := range tenantRoutes[tenantID] {
+				if alias == "" || rt.Alias == alias {
+					out = append(out, rt)
+				}
+			}
+			return out, nil
+		},
+	})
+
+	callChat := func(tok, alias, prompt string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+GatewayChatPath,
+			strings.NewReader(`{"model":"`+alias+`","messages":[{"role":"user","content":"`+prompt+`"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(DefaultIdentityHeader, "worker-1")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Tenant-scoped provider_routes steer alias "smart" independently per tenant.
+	if st := callChat("tok-a", "smart", "p1"); st != http.StatusOK {
+		t.Fatalf("tenant-a smart = %d, want 200", st)
+	}
+	if st := callChat("tok-b", "smart", "p2"); st != http.StatusOK {
+		t.Fatalf("tenant-b smart = %d, want 200", st)
+	}
+	// Tenant C has no "smart" route -> fails closed 400 (never borrows Tenant A/B routes).
+	if st := callChat("tok-c", "smart", "p3"); st != http.StatusBadRequest {
+		t.Fatalf("tenant-c unconfigured smart = %d, want 400", st)
+	}
+	mu.Lock()
+	gotA, gotB := hits["backend-a"], hits["backend-b"]
+	mu.Unlock()
+	if gotA != "model-a" || gotB != "model-b" {
+		t.Fatalf("tenant route mismatch: backend-a=%q (want model-a), backend-b=%q (want model-b)", gotA, gotB)
+	}
+
+	// 2. Circuit breaker isolation: Tenant A tripping backend-shared 3 times opens
+	// Tenant A's breaker, while Tenant B's breaker for backend-shared remains CLOSED.
+	mu.Lock()
+	failBack = true
+	mu.Unlock()
+	for i := range gatewayBreakerThreshold {
+		if st := callChat("tok-a", "shared", fmt.Sprintf("fail-%d", i)); st != http.StatusBadGateway {
+			t.Fatalf("tenant-a failing call %d = %d, want 502", i, st)
+		}
+	}
+	// Now heal backend-shared: Tenant A is still breaker-open (502 without dialing),
+	// whereas Tenant B's breaker is independent and succeeds immediately (200).
+	mu.Lock()
+	failBack = false
+	hits["backend-shared"] = ""
+	mu.Unlock()
+	if st := callChat("tok-a", "shared", "after-trip-a"); st != http.StatusBadGateway {
+		t.Fatalf("tenant-a during open breaker = %d, want 502", st)
+	}
+	mu.Lock()
+	if hits["backend-shared"] != "" {
+		mu.Unlock()
+		t.Fatal("tenant-a dialed backend-shared while its breaker was open")
+	}
+	mu.Unlock()
+	if st := callChat("tok-b", "shared", "after-trip-b"); st != http.StatusOK {
+		t.Fatalf("tenant-b must NOT be impacted by tenant-a breaker trip; got %d, want 200", st)
 	}
 }

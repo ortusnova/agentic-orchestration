@@ -26,3 +26,9 @@ Feature: Write-to-Effect control-plane catalog wiring and multi-tenant isolation
     When tenant "tenant-a" sets an exhausted monthly quota of 42.5 USD via the Control API
     Then live workstream spawn admission for tenant "tenant-a" is blocked with reason "quota_window_exceeded"
     And live workstream spawn admission for tenant "tenant-b" is allowed
+
+  Scenario: Provider route configured via Control API steers live egress LLM routing for that tenant only
+    When tenant "tenant-a" creates a provider route for alias "smart" targeting provider "backend-a" model "model-a" via the Control API
+    And tenant "tenant-b" creates a provider route for alias "smart" targeting provider "backend-b" model "model-b" via the Control API
+    Then live egress LLM routing for alias "smart" by tenant "tenant-a" hits backend "backend-a" with model "model-a"
+    And live egress LLM routing for alias "smart" by tenant "tenant-b" hits backend "backend-b" with model "model-b"

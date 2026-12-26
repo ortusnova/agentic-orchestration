@@ -30,6 +30,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 )
@@ -262,17 +263,22 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		// Modular monolith: wire ACP & Egress first, then compose Control with
 		// direct in-process adapters (tokens, usage, budget override, ACP status).
 		controlBaseURL := "http://" + addrs.Control
-		acpGW, acpHandler, err = buildACPGateway(cfg, controlBaseURL, resolvedControlToken, log)
+		var (
+			tokenSvcRef *tokens.Service
+			storeRef    *store.Store
+		)
+		acpCfg := cfg
+		acpCfg.ACP.ProviderRouteLookupFunc = func(iCtx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
+			if storeRef == nil {
+				return nil, nil
+			}
+			return inProcessACPProviderRouteLookup(storeRef)(iCtx, tenantID)
+		}
+		acpGW, acpHandler, err = buildACPGateway(acpCfg, controlBaseURL, resolvedControlToken, log)
 		if err != nil {
 			cleanupAll()
 			return err
 		}
-		// Build control runtime first? We want egressGate wired with in-process
-		// tokens.Service AND controlRuntime wired with in-process egressGate!
-		// Solve cleanly: construct egressGate with a deferred IntrospectFunc
-		// pointing to ctrlRT.tokenSvc once built (no requests served before
-		// servers start listening!).
-		var tokenSvcRef *tokens.Service
 		egCfg := cfg
 		egCfg.Egress.MultiTenant = cfg.MultiTenant
 		if strings.TrimSpace(egCfg.Egress.DefaultTenantID) == "" {
@@ -299,6 +305,12 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			}
 			return inProcessForgeTokenFn(tokenSvcRef)(iCtx, tok)
 		}
+		egCfg.Egress.ProviderRouteLookupFunc = func(iCtx context.Context, tenantID, alias string) ([]egress.TenantProviderRoute, error) {
+			if storeRef == nil {
+				return nil, nil
+			}
+			return inProcessEgressProviderRouteLookup(storeRef)(iCtx, tenantID, alias)
+		}
 		egGate, err = egress.New(egCfg.Egress, log)
 		if err != nil {
 			cleanupAll()
@@ -311,6 +323,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			return err
 		}
 		tokenSvcRef = ctrlRT.tokenSvc
+		storeRef = ctrlRT.store
 
 		ctrlRT.startBackground(runCtx, &bgWG)
 		bgWG.Go(func() { runEgressBackground(runCtx, egGate) })

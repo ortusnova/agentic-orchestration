@@ -553,6 +553,75 @@ func inProcessForgeTokenFn(svc *tokens.Service) func(ctx context.Context, rawTok
 	}
 }
 
+func inProcessEgressProviderRouteLookup(st *store.Store) func(ctx context.Context, tenantID, alias string) ([]egress.TenantProviderRoute, error) {
+	return func(ctx context.Context, tenantID, alias string) ([]egress.TenantProviderRoute, error) {
+		if st == nil {
+			return nil, nil
+		}
+		tid := domain.TenantID(tenantID).Normalized()
+		if err := tid.Validate(); err != nil {
+			return nil, err
+		}
+		var rows []domain.ProviderRoute
+		if err := st.Read(ctx, tid, func(repos store.Repos) error {
+			var err error
+			rows, err = repos.Catalog.ListProviderRoutes(ctx, store.ProviderRouteFilter{
+				Alias:       strings.TrimSpace(alias),
+				EnabledOnly: true,
+			})
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		out := make([]egress.TenantProviderRoute, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, egress.TenantProviderRoute{
+				Alias:         r.Alias,
+				Provider:      r.Provider,
+				Model:         r.Model,
+				BillingMode:   r.BillingMode,
+				Priority:      r.Priority,
+				Enabled:       r.Enabled,
+				FallbackAlias: r.FallbackAlias,
+			})
+		}
+		return out, nil
+	}
+}
+
+func inProcessACPProviderRouteLookup(st *store.Store) func(ctx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
+	return func(ctx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
+		if st == nil {
+			return nil, nil
+		}
+		tid := domain.TenantID(tenantID).Normalized()
+		if err := tid.Validate(); err != nil {
+			return nil, err
+		}
+		var rows []domain.ProviderRoute
+		if err := st.Read(ctx, tid, func(repos store.Repos) error {
+			var err error
+			rows, err = repos.Catalog.ListProviderRoutes(ctx, store.ProviderRouteFilter{EnabledOnly: true})
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		out := make([]acpgateway.TenantProviderRoute, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, acpgateway.TenantProviderRoute{
+				Alias:         r.Alias,
+				Provider:      r.Provider,
+				Model:         r.Model,
+				BillingMode:   r.BillingMode,
+				Priority:      r.Priority,
+				Enabled:       r.Enabled,
+				FallbackAlias: r.FallbackAlias,
+			})
+		}
+		return out, nil
+	}
+}
+
 // ---------------------------------------------------------------------------
 // romcp PlanningStateProvider tenant-context adapter
 // ---------------------------------------------------------------------------

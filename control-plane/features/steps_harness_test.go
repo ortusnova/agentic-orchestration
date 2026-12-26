@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	tenantstore "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -72,6 +74,11 @@ type realHarness struct {
 	forgeSync   *apihttp.ForgeSyncService
 	wcResolver  *apihttp.TenantWorkClassResolver
 	spawner     *workstream.Spawner
+	egressGate  *egress.Gate
+	egressSrv   *httptest.Server
+	llmBackends []*httptest.Server
+	llmHitsMu   sync.Mutex
+	llmHits     map[string]string // backend -> last upstream model
 	tokens      map[string]string
 	projectIDs  map[string]string // "tenant:slug" -> id
 	polledMu    sync.Mutex
@@ -94,6 +101,18 @@ func newRealHarness() *realHarness {
 }
 
 func (h *realHarness) cleanup() {
+	if h.egressSrv != nil {
+		h.egressSrv.Close()
+		h.egressSrv = nil
+	}
+	if h.egressGate != nil {
+		h.egressGate.Close()
+		h.egressGate = nil
+	}
+	for _, srv := range h.llmBackends {
+		srv.Close()
+	}
+	h.llmBackends = nil
 	if h.forgeSrv != nil {
 		h.forgeSrv.Close()
 		h.forgeSrv = nil
@@ -207,7 +226,91 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		MultiTenant:      true,
 		UseTenantCatalog: true,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Real egress.Gate wired to tenant-scoped DB provider_routes and two distinct
+	// fake LLM upstream servers ("backend-a", "backend-b").
+	h.llmHits = make(map[string]string)
+	newLLMBackend := func(name string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mdl, _ := body["model"].(string)
+			h.llmHitsMu.Lock()
+			h.llmHits[name] = mdl
+			h.llmHitsMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chat-1","model":"`+mdl+`","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`)
+		}))
+		h.llmBackends = append(h.llmBackends, srv)
+		return srv
+	}
+	beA := newLLMBackend("backend-a")
+	beB := newLLMBackend("backend-b")
+	gwCfg, err := egress.ParseLLMGatewayConfig([]byte(`{
+	  "backends": {
+	    "backend-a": {"base_url": "` + beA.URL + `/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"},
+	    "backend-b": {"base_url": "` + beB.URL + `/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"}
+	  }
+	}`))
+	if err != nil {
+		return err
+	}
+	h.egressGate, err = egress.New(egress.Config{
+		MultiTenant:  true,
+		ControlToken: "godog-ctrl-tok",
+		Nono:         "127.0.0.1:1",
+		NonoPass:     "unused-direct",
+		LLMGateway:   gwCfg,
+		LLMMetering:  &egress.LLMMetering{},
+		IntrospectFunc: func(_ context.Context, tok string) (*egress.Grant, error) {
+			for tenantID, expected := range h.tokens {
+				if tok == expected {
+					return &egress.Grant{
+						TenantID: tenantID,
+						Job:      "job-" + tenantID,
+						Attempt:  1,
+						Flow:     egress.GatewayFlow,
+					}, nil
+				}
+			}
+			return nil, nil
+		},
+		ProviderRouteLookupFunc: func(ctx context.Context, tenantID, alias string) ([]egress.TenantProviderRoute, error) {
+			var rows []domain.ProviderRoute
+			if err := h.st.Read(ctx, domain.TenantID(tenantID), func(repos store.Repos) error {
+				var listErr error
+				rows, listErr = repos.Catalog.ListProviderRoutes(ctx, store.ProviderRouteFilter{
+					Alias:       alias,
+					EnabledOnly: true,
+				})
+				return listErr
+			}); err != nil {
+				return nil, err
+			}
+			out := make([]egress.TenantProviderRoute, 0, len(rows))
+			for _, r := range rows {
+				out = append(out, egress.TenantProviderRoute{
+					Alias:         r.Alias,
+					Provider:      r.Provider,
+					Model:         r.Model,
+					BillingMode:   r.BillingMode,
+					Priority:      r.Priority,
+					Enabled:       r.Enabled,
+					FallbackAlias: r.FallbackAlias,
+				})
+			}
+			return out, nil
+		},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	h.egressSrv = httptest.NewServer(h.egressGate)
+	return nil
 }
 
 func (h *realHarness) apiCall(method, path, tenant string, body any) (int, map[string]any, error) {
@@ -439,6 +542,56 @@ func (h *realHarness) assertListProjectsContains(tenant, slug string, wantPresen
 	return nil
 }
 
+func (h *realHarness) tenantCreatesProviderRoute(tenant, alias, provider, model string) error {
+	code, doc, err := h.apiCall(http.MethodPost, "/api/v1/catalog/provider-routes", tenant, map[string]any{
+		"alias":        alias,
+		"provider":     provider,
+		"model":        model,
+		"billing_mode": "local",
+		"priority":     1,
+		"enabled":      true,
+	})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusCreated && code != http.StatusOK {
+		return fmt.Errorf("create provider route for %s: HTTP %d (%v)", tenant, code, doc)
+	}
+	return nil
+}
+
+func (h *realHarness) assertEgressRoutesToBackend(ctx context.Context, alias, tenant, wantBackend, wantModel string) error {
+	h.llmHitsMu.Lock()
+	clear(h.llmHits)
+	h.llmHitsMu.Unlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.egressSrv.URL+egress.GatewayChatPath,
+		strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello %s"}]}`, alias, tenant)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(egress.DefaultIdentityHeader, "worker-1")
+	req.Header.Set("Authorization", "Bearer "+h.tokens[tenant])
+	resp, err := h.egressSrv.Client().Do(req)
+	if err != nil {
+		return err
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("egress gateway request for %s alias %q returned HTTP %d: %s", tenant, alias, resp.StatusCode, string(raw))
+	}
+	h.llmHitsMu.Lock()
+	gotModel := h.llmHits[wantBackend]
+	allHits := fmt.Sprintf("%v", h.llmHits)
+	h.llmHitsMu.Unlock()
+	if gotModel != wantModel {
+		return fmt.Errorf("tenant %s alias %q expected backend %q model %q, got hits %s", tenant, alias, wantBackend, wantModel, allHits)
+	}
+	return nil
+}
+
 // XDG ao config.yml steps
 
 func (h *realHarness) givenXDGConfig(url, tenant, listen string) error {
@@ -606,6 +759,8 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	})
 	sc.Step(`^live workstream spawn admission for tenant "([^"]*)" is blocked with reason "([^"]*)"$`, h.assertWorkstreamSpawnBlockedByQuota)
 	sc.Step(`^live workstream spawn admission for tenant "([^"]*)" is allowed$`, h.assertWorkstreamSpawnAllowed)
+	sc.Step(`^tenant "([^"]*)" creates a provider route for alias "([^"]*)" targeting provider "([^"]*)" model "([^"]*)" via the Control API$`, h.tenantCreatesProviderRoute)
+	sc.Step(`^live egress LLM routing for alias "([^"]*)" by tenant "([^"]*)" hits backend "([^"]*)" with model "([^"]*)"$`, h.assertEgressRoutesToBackend)
 
 	sc.Step(`^an XDG ao config\.yml with control_plane_url "([^"]*)", tenant "([^"]*)", and telemetry listen "([^"]*)"$`, h.givenXDGConfig)
 	sc.Step(`^I run "([^"]*)" with no URL or tenant flags$`, func(ctx context.Context, cmdLine string) error {
