@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 )
@@ -61,6 +62,20 @@ func main() {
 				return
 			}
 			fmt.Fprintln(os.Stderr, "ao-control probe:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Pre-flag fast-path 3: pre-HTTP in-process superadmin platform tenant install.
+	if len(os.Args) > 1 && os.Args[1] == "install" {
+		installCtx, cancelInstall := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancelInstall()
+		if err := admin.RunInstall(installCtx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, "ao-control install:", err)
 			os.Exit(1)
 		}
 		return

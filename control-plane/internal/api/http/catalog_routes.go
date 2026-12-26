@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
@@ -18,6 +19,7 @@ const maxCatalogBodyBytes = 128 << 10 // 128 KiB
 // CatalogRouteDeps configures the catalog, WorkstreamFlow, and metering REST routes.
 type CatalogRouteDeps struct {
 	Store            store.TenantTxRunner
+	CatalogService   *service.CatalogService
 	WorkClassCatalog *workclass.Catalog
 	Observability    ports.ObservabilityProvider
 	RequireMFA       bool
@@ -25,26 +27,28 @@ type CatalogRouteDeps struct {
 }
 
 type catalogHandler struct {
-	store            store.TenantTxRunner
-	workClassCatalog *workclass.Catalog
-	log              *slog.Logger
+	svc *service.CatalogService
+	log *slog.Logger
 }
 
 // RegisterCatalogRoutes mounts the tenant-isolated WorkstreamFlow, catalog
-// (projects, repositories, workclasses), and metering (usage, quotas) REST
-// endpoints on mux using the composable auth.Protect middleware pipeline.
+// (projects, repositories, workclasses, provider-routes), and metering
+// (usage, quotas) REST endpoints as thin HTTP controllers over CatalogService.
 func RegisterCatalogRoutes(mux *http.ServeMux, auth *Authenticator, deps CatalogRouteDeps) {
 	if mux == nil || auth == nil {
 		return
+	}
+	svc := deps.CatalogService
+	if svc == nil && deps.Store != nil {
+		svc = service.NewCatalogService(deps.Store, deps.WorkClassCatalog)
 	}
 	log := deps.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	h := &catalogHandler{
-		store:            deps.Store,
-		workClassCatalog: deps.WorkClassCatalog,
-		log:              log,
+		svc: svc,
+		log: log,
 	}
 
 	protect := func(fn http.HandlerFunc, role domain.Role, requireMFA, requireCSRF bool, action string) http.Handler {
@@ -97,8 +101,8 @@ func RegisterCatalogRoutes(mux *http.ServeMux, auth *Authenticator, deps Catalog
 	mux.Handle("PUT /api/v1/metering/quotas", protect(h.handleUpsertQuota, domain.RoleApprover, deps.RequireMFA, true, "metering.quota.upsert"))
 }
 
-func (h *catalogHandler) ensureStore(w http.ResponseWriter) bool {
-	if h.store == nil {
+func (h *catalogHandler) ensureService(w http.ResponseWriter) bool {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "catalog store not configured")
 		return false
 	}
@@ -138,7 +142,7 @@ func (p flowPayload) toDomain(defaultEnabled bool) domain.WorkstreamFlow {
 }
 
 func (h *catalogHandler) handleListFlows(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -146,17 +150,12 @@ func (h *catalogHandler) handleListFlows(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	q := r.URL.Query()
-	filter := store.WorkstreamFlowFilter{
+	flows, err := h.svc.ListFlows(r.Context(), tid, store.WorkstreamFlowFilter{
 		EnabledOnly: strings.EqualFold(strings.TrimSpace(q.Get("enabled")), "true"),
 		WorkClass:   strings.TrimSpace(q.Get("workclass")),
 		Limit:       parseQueryLimit(q.Get("limit")),
-	}
-	var flows []domain.WorkstreamFlow
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		flows, txErr = repos.Catalog.ListFlows(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -164,7 +163,7 @@ func (h *catalogHandler) handleListFlows(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *catalogHandler) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -176,12 +175,8 @@ func (h *catalogHandler) handleCreateFlow(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var created domain.WorkstreamFlow
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Catalog.CreateFlow(r.Context(), req.toDomain(true))
-		return txErr
-	}); err != nil {
+	created, err := h.svc.CreateFlow(r.Context(), tid, req.toDomain(true))
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -189,24 +184,15 @@ func (h *catalogHandler) handleCreateFlow(w http.ResponseWriter, r *http.Request
 }
 
 func (h *catalogHandler) handleGetFlow(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "flow id is required")
-		return
-	}
-	var flow domain.WorkstreamFlow
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		flow, txErr = repos.Catalog.GetFlow(r.Context(), id)
-		return txErr
-	}); err != nil {
+	flow, err := h.svc.GetFlow(r.Context(), tid, r.PathValue("id"))
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -214,16 +200,11 @@ func (h *catalogHandler) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *catalogHandler) handleUpdateFlow(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "flow id is required")
 		return
 	}
 	var req flowPayload
@@ -232,13 +213,9 @@ func (h *catalogHandler) handleUpdateFlow(w http.ResponseWriter, r *http.Request
 		return
 	}
 	flow := req.toDomain(true)
-	flow.ID = id
-	var updated domain.WorkstreamFlow
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Catalog.UpdateFlow(r.Context(), flow)
-		return txErr
-	}); err != nil {
+	flow.ID = strings.TrimSpace(r.PathValue("id"))
+	updated, err := h.svc.UpdateFlow(r.Context(), tid, flow)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -246,7 +223,7 @@ func (h *catalogHandler) handleUpdateFlow(w http.ResponseWriter, r *http.Request
 }
 
 func (h *catalogHandler) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -254,16 +231,8 @@ func (h *catalogHandler) handleDeleteFlow(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "flow id is required")
-		return
-	}
-	var deleted bool
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		deleted, txErr = repos.Catalog.DeleteFlow(r.Context(), id)
-		return txErr
-	}); err != nil {
+	deleted, err := h.svc.DeleteFlow(r.Context(), tid, id)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -285,22 +254,17 @@ type projectPayload struct {
 }
 
 func (h *catalogHandler) handleListProjects(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
-	filter := store.ProjectFilter{
+	projects, err := h.svc.ListProjects(r.Context(), tid, store.ProjectFilter{
 		Limit: parseQueryLimit(r.URL.Query().Get("limit")),
-	}
-	var projects []domain.ProjectRecord
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		projects, txErr = repos.Catalog.ListProjects(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -308,7 +272,7 @@ func (h *catalogHandler) handleListProjects(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *catalogHandler) handleCreateProject(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -320,20 +284,16 @@ func (h *catalogHandler) handleCreateProject(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var created domain.ProjectRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Catalog.CreateProject(r.Context(), domain.ProjectRecord{
-			ID:            strings.TrimSpace(req.ID),
-			Slug:          strings.TrimSpace(req.Slug),
-			Name:          strings.TrimSpace(req.Name),
-			Description:   strings.TrimSpace(req.Description),
-			DefaultBranch: strings.TrimSpace(req.DefaultBranch),
-			SpecStorePath: strings.TrimSpace(req.SpecStorePath),
-			Metadata:      req.Metadata,
-		})
-		return txErr
-	}); err != nil {
+	created, err := h.svc.CreateProject(r.Context(), tid, domain.ProjectRecord{
+		ID:            strings.TrimSpace(req.ID),
+		Slug:          strings.TrimSpace(req.Slug),
+		Name:          strings.TrimSpace(req.Name),
+		Description:   strings.TrimSpace(req.Description),
+		DefaultBranch: strings.TrimSpace(req.DefaultBranch),
+		SpecStorePath: strings.TrimSpace(req.SpecStorePath),
+		Metadata:      req.Metadata,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -341,24 +301,15 @@ func (h *catalogHandler) handleCreateProject(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *catalogHandler) handleGetProject(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "project id is required")
-		return
-	}
-	var proj domain.ProjectRecord
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		proj, txErr = repos.Catalog.GetProject(r.Context(), id)
-		return txErr
-	}); err != nil {
+	proj, err := h.svc.GetProject(r.Context(), tid, r.PathValue("id"))
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -366,16 +317,11 @@ func (h *catalogHandler) handleGetProject(w http.ResponseWriter, r *http.Request
 }
 
 func (h *catalogHandler) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "project id is required")
 		return
 	}
 	var req projectPayload
@@ -383,20 +329,16 @@ func (h *catalogHandler) handleUpdateProject(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var updated domain.ProjectRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Catalog.UpdateProject(r.Context(), domain.ProjectRecord{
-			ID:            id,
-			Slug:          strings.TrimSpace(req.Slug),
-			Name:          strings.TrimSpace(req.Name),
-			Description:   strings.TrimSpace(req.Description),
-			DefaultBranch: strings.TrimSpace(req.DefaultBranch),
-			SpecStorePath: strings.TrimSpace(req.SpecStorePath),
-			Metadata:      req.Metadata,
-		})
-		return txErr
-	}); err != nil {
+	updated, err := h.svc.UpdateProject(r.Context(), tid, domain.ProjectRecord{
+		ID:            strings.TrimSpace(r.PathValue("id")),
+		Slug:          strings.TrimSpace(req.Slug),
+		Name:          strings.TrimSpace(req.Name),
+		Description:   strings.TrimSpace(req.Description),
+		DefaultBranch: strings.TrimSpace(req.DefaultBranch),
+		SpecStorePath: strings.TrimSpace(req.SpecStorePath),
+		Metadata:      req.Metadata,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -404,7 +346,7 @@ func (h *catalogHandler) handleUpdateProject(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *catalogHandler) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -412,16 +354,8 @@ func (h *catalogHandler) handleDeleteProject(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "project id is required")
-		return
-	}
-	var deleted bool
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		deleted, txErr = repos.Catalog.DeleteProject(r.Context(), id)
-		return txErr
-	}); err != nil {
+	deleted, err := h.svc.DeleteProject(r.Context(), tid, id)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -442,7 +376,7 @@ type repositoryPayload struct {
 }
 
 func (h *catalogHandler) handleListRepositories(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -450,17 +384,12 @@ func (h *catalogHandler) handleListRepositories(w http.ResponseWriter, r *http.R
 		return
 	}
 	q := r.URL.Query()
-	filter := store.RepositoryFilter{
+	repos, err := h.svc.ListRepositories(r.Context(), tid, store.RepositoryFilter{
 		ProjectID: strings.TrimSpace(q.Get("project_id")),
 		ForgeKind: domain.ForgeKind(strings.ToLower(strings.TrimSpace(q.Get("forge_kind")))),
 		Limit:     parseQueryLimit(q.Get("limit")),
-	}
-	var repos []domain.RepositoryRecord
-	if err := h.store.Read(r.Context(), tid, func(txRepos store.Repos) error {
-		var txErr error
-		repos, txErr = txRepos.Catalog.ListRepositories(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -468,7 +397,7 @@ func (h *catalogHandler) handleListRepositories(w http.ResponseWriter, r *http.R
 }
 
 func (h *catalogHandler) handleCreateRepository(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -480,19 +409,15 @@ func (h *catalogHandler) handleCreateRepository(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var created domain.RepositoryRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Catalog.CreateRepository(r.Context(), domain.RepositoryRecord{
-			ID:            strings.TrimSpace(req.ID),
-			ProjectID:     strings.TrimSpace(req.ProjectID),
-			ForgeKind:     req.ForgeKind,
-			Slug:          strings.TrimSpace(req.Slug),
-			DefaultBranch: strings.TrimSpace(req.DefaultBranch),
-			Metadata:      req.Metadata,
-		})
-		return txErr
-	}); err != nil {
+	created, err := h.svc.CreateRepository(r.Context(), tid, domain.RepositoryRecord{
+		ID:            strings.TrimSpace(req.ID),
+		ProjectID:     strings.TrimSpace(req.ProjectID),
+		ForgeKind:     req.ForgeKind,
+		Slug:          strings.TrimSpace(req.Slug),
+		DefaultBranch: strings.TrimSpace(req.DefaultBranch),
+		Metadata:      req.Metadata,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -500,24 +425,15 @@ func (h *catalogHandler) handleCreateRepository(w http.ResponseWriter, r *http.R
 }
 
 func (h *catalogHandler) handleGetRepository(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "repository id is required")
-		return
-	}
-	var rec domain.RepositoryRecord
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		rec, txErr = repos.Catalog.GetRepository(r.Context(), id)
-		return txErr
-	}); err != nil {
+	rec, err := h.svc.GetRepository(r.Context(), tid, r.PathValue("id"))
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -525,16 +441,11 @@ func (h *catalogHandler) handleGetRepository(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *catalogHandler) handleUpdateRepository(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "repository id is required")
 		return
 	}
 	var req repositoryPayload
@@ -542,19 +453,15 @@ func (h *catalogHandler) handleUpdateRepository(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var updated domain.RepositoryRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Catalog.UpdateRepository(r.Context(), domain.RepositoryRecord{
-			ID:            id,
-			ProjectID:     strings.TrimSpace(req.ProjectID),
-			ForgeKind:     req.ForgeKind,
-			Slug:          strings.TrimSpace(req.Slug),
-			DefaultBranch: strings.TrimSpace(req.DefaultBranch),
-			Metadata:      req.Metadata,
-		})
-		return txErr
-	}); err != nil {
+	updated, err := h.svc.UpdateRepository(r.Context(), tid, domain.RepositoryRecord{
+		ID:            strings.TrimSpace(r.PathValue("id")),
+		ProjectID:     strings.TrimSpace(req.ProjectID),
+		ForgeKind:     req.ForgeKind,
+		Slug:          strings.TrimSpace(req.Slug),
+		DefaultBranch: strings.TrimSpace(req.DefaultBranch),
+		Metadata:      req.Metadata,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -562,7 +469,7 @@ func (h *catalogHandler) handleUpdateRepository(w http.ResponseWriter, r *http.R
 }
 
 func (h *catalogHandler) handleDeleteRepository(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -570,16 +477,8 @@ func (h *catalogHandler) handleDeleteRepository(w http.ResponseWriter, r *http.R
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "repository id is required")
-		return
-	}
-	var deleted bool
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		deleted, txErr = repos.Catalog.DeleteRepository(r.Context(), id)
-		return txErr
-	}); err != nil {
+	deleted, err := h.svc.DeleteRepository(r.Context(), tid, id)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -599,7 +498,7 @@ type workClassPayload struct {
 }
 
 func (h *catalogHandler) handleListWorkClasses(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -607,16 +506,11 @@ func (h *catalogHandler) handleListWorkClasses(w http.ResponseWriter, r *http.Re
 		return
 	}
 	q := r.URL.Query()
-	filter := store.WorkClassFilter{
+	items, err := h.svc.ListWorkClasses(r.Context(), tid, store.WorkClassFilter{
 		EnabledOnly: strings.EqualFold(strings.TrimSpace(q.Get("enabled")), "true"),
 		Limit:       parseQueryLimit(q.Get("limit")),
-	}
-	var items []domain.WorkClassRecord
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		items, txErr = repos.Catalog.ListWorkClasses(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -624,7 +518,7 @@ func (h *catalogHandler) handleListWorkClasses(w http.ResponseWriter, r *http.Re
 }
 
 func (h *catalogHandler) handleCreateWorkClass(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -636,26 +530,18 @@ func (h *catalogHandler) handleCreateWorkClass(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := ValidateWorkClassRecordPolicy(h.workClassCatalog, req.Name, req.ConfigJSON); err != nil {
-		writeDomainError(w, err)
-		return
-	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	var created domain.WorkClassRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Catalog.CreateWorkClass(r.Context(), domain.WorkClassRecord{
-			ID:          strings.TrimSpace(req.ID),
-			Name:        strings.TrimSpace(req.Name),
-			Description: strings.TrimSpace(req.Description),
-			ConfigJSON:  strings.TrimSpace(req.ConfigJSON),
-			Enabled:     enabled,
-		})
-		return txErr
-	}); err != nil {
+	created, err := h.svc.CreateWorkClass(r.Context(), tid, domain.WorkClassRecord{
+		ID:          strings.TrimSpace(req.ID),
+		Name:        strings.TrimSpace(req.Name),
+		Description: strings.TrimSpace(req.Description),
+		ConfigJSON:  strings.TrimSpace(req.ConfigJSON),
+		Enabled:     enabled,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -663,24 +549,15 @@ func (h *catalogHandler) handleCreateWorkClass(w http.ResponseWriter, r *http.Re
 }
 
 func (h *catalogHandler) handleGetWorkClass(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "workclass id is required")
-		return
-	}
-	var rec domain.WorkClassRecord
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		rec, txErr = repos.Catalog.GetWorkClass(r.Context(), id)
-		return txErr
-	}); err != nil {
+	rec, err := h.svc.GetWorkClass(r.Context(), tid, r.PathValue("id"))
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -688,16 +565,11 @@ func (h *catalogHandler) handleGetWorkClass(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *catalogHandler) handleUpdateWorkClass(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
 	if !ok {
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "workclass id is required")
 		return
 	}
 	var req workClassPayload
@@ -705,26 +577,18 @@ func (h *catalogHandler) handleUpdateWorkClass(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if err := ValidateWorkClassRecordPolicy(h.workClassCatalog, req.Name, req.ConfigJSON); err != nil {
-		writeDomainError(w, err)
-		return
-	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	var updated domain.WorkClassRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Catalog.UpdateWorkClass(r.Context(), domain.WorkClassRecord{
-			ID:          id,
-			Name:        strings.TrimSpace(req.Name),
-			Description: strings.TrimSpace(req.Description),
-			ConfigJSON:  strings.TrimSpace(req.ConfigJSON),
-			Enabled:     enabled,
-		})
-		return txErr
-	}); err != nil {
+	updated, err := h.svc.UpdateWorkClass(r.Context(), tid, domain.WorkClassRecord{
+		ID:          strings.TrimSpace(r.PathValue("id")),
+		Name:        strings.TrimSpace(req.Name),
+		Description: strings.TrimSpace(req.Description),
+		ConfigJSON:  strings.TrimSpace(req.ConfigJSON),
+		Enabled:     enabled,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -732,7 +596,7 @@ func (h *catalogHandler) handleUpdateWorkClass(w http.ResponseWriter, r *http.Re
 }
 
 func (h *catalogHandler) handleDeleteWorkClass(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -740,16 +604,8 @@ func (h *catalogHandler) handleDeleteWorkClass(w http.ResponseWriter, r *http.Re
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "workclass id is required")
-		return
-	}
-	var deleted bool
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		deleted, txErr = repos.Catalog.DeleteWorkClass(r.Context(), id)
-		return txErr
-	}); err != nil {
+	deleted, err := h.svc.DeleteWorkClass(r.Context(), tid, id)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -773,7 +629,7 @@ type providerRoutePayload struct {
 }
 
 func (h *catalogHandler) handleListProviderRoutes(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -781,18 +637,13 @@ func (h *catalogHandler) handleListProviderRoutes(w http.ResponseWriter, r *http
 		return
 	}
 	q := r.URL.Query()
-	filter := store.ProviderRouteFilter{
+	routes, err := h.svc.ListProviderRoutes(r.Context(), tid, store.ProviderRouteFilter{
 		Alias:       strings.TrimSpace(q.Get("alias")),
 		Provider:    strings.TrimSpace(q.Get("provider")),
 		EnabledOnly: strings.EqualFold(strings.TrimSpace(q.Get("enabled")), "true"),
 		Limit:       parseQueryLimit(q.Get("limit")),
-	}
-	var routes []domain.ProviderRoute
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		routes, txErr = repos.Catalog.ListProviderRoutes(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -800,7 +651,7 @@ func (h *catalogHandler) handleListProviderRoutes(w http.ResponseWriter, r *http
 }
 
 func (h *catalogHandler) handleCreateProviderRoute(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -816,22 +667,18 @@ func (h *catalogHandler) handleCreateProviderRoute(w http.ResponseWriter, r *htt
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	var created domain.ProviderRoute
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Catalog.CreateProviderRoute(r.Context(), domain.ProviderRoute{
-			ID:            strings.TrimSpace(req.ID),
-			Alias:         strings.TrimSpace(req.Alias),
-			Provider:      strings.TrimSpace(req.Provider),
-			Model:         strings.TrimSpace(req.Model),
-			BillingMode:   strings.TrimSpace(req.BillingMode),
-			Priority:      req.Priority,
-			Enabled:       enabled,
-			FallbackAlias: strings.TrimSpace(req.FallbackAlias),
-			Metadata:      req.Metadata,
-		})
-		return txErr
-	}); err != nil {
+	created, err := h.svc.CreateProviderRoute(r.Context(), tid, domain.ProviderRoute{
+		ID:            strings.TrimSpace(req.ID),
+		Alias:         strings.TrimSpace(req.Alias),
+		Provider:      strings.TrimSpace(req.Provider),
+		Model:         strings.TrimSpace(req.Model),
+		BillingMode:   strings.TrimSpace(req.BillingMode),
+		Priority:      req.Priority,
+		Enabled:       enabled,
+		FallbackAlias: strings.TrimSpace(req.FallbackAlias),
+		Metadata:      req.Metadata,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -839,7 +686,7 @@ func (h *catalogHandler) handleCreateProviderRoute(w http.ResponseWriter, r *htt
 }
 
 func (h *catalogHandler) handleDeleteProviderRoute(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -847,16 +694,8 @@ func (h *catalogHandler) handleDeleteProviderRoute(w http.ResponseWriter, r *htt
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "validation_error", "provider route id is required")
-		return
-	}
-	var deleted bool
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		deleted, txErr = repos.Catalog.DeleteProviderRoute(r.Context(), id)
-		return txErr
-	}); err != nil {
+	deleted, err := h.svc.DeleteProviderRoute(r.Context(), tid, id)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -883,7 +722,7 @@ type usagePayload struct {
 }
 
 func (h *catalogHandler) handleListUsage(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -891,27 +730,15 @@ func (h *catalogHandler) handleListUsage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	q := r.URL.Query()
-	filter := store.UsageFilter{
+	records, agg, err := h.svc.ListUsage(r.Context(), tid, store.UsageFilter{
 		WorkstreamID: strings.TrimSpace(q.Get("workstream_id")),
 		SessionID:    strings.TrimSpace(q.Get("session_id")),
 		Provider:     strings.TrimSpace(q.Get("provider")),
 		Model:        strings.TrimSpace(q.Get("model")),
 		BillingMode:  strings.TrimSpace(q.Get("billing_mode")),
 		Limit:        parseQueryLimit(q.Get("limit")),
-	}
-	var (
-		records []domain.UsageRecord
-		agg     store.UsageAggregate
-	)
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		records, txErr = repos.Metering.ListUsage(r.Context(), filter)
-		if txErr != nil {
-			return txErr
-		}
-		agg, txErr = repos.Metering.AggregateUsage(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -922,7 +749,7 @@ func (h *catalogHandler) handleListUsage(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *catalogHandler) handleRecordUsage(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -934,25 +761,21 @@ func (h *catalogHandler) handleRecordUsage(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var created domain.UsageRecord
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Metering.RecordUsage(r.Context(), domain.UsageRecord{
-			ID:           strings.TrimSpace(req.ID),
-			WorkstreamID: strings.TrimSpace(req.WorkstreamID),
-			SessionID:    strings.TrimSpace(req.SessionID),
-			Provider:     strings.TrimSpace(req.Provider),
-			Model:        strings.TrimSpace(req.Model),
-			BillingMode:  strings.TrimSpace(req.BillingMode),
-			InputTokens:  req.InputTokens,
-			OutputTokens: req.OutputTokens,
-			CachedTokens: req.CachedTokens,
-			CostUSD:      req.CostUSD,
-			RecordedAt:   req.RecordedAt,
-			Metadata:     req.Metadata,
-		})
-		return txErr
-	}); err != nil {
+	created, err := h.svc.RecordUsage(r.Context(), tid, domain.UsageRecord{
+		ID:           strings.TrimSpace(req.ID),
+		WorkstreamID: strings.TrimSpace(req.WorkstreamID),
+		SessionID:    strings.TrimSpace(req.SessionID),
+		Provider:     strings.TrimSpace(req.Provider),
+		Model:        strings.TrimSpace(req.Model),
+		BillingMode:  strings.TrimSpace(req.BillingMode),
+		InputTokens:  req.InputTokens,
+		OutputTokens: req.OutputTokens,
+		CachedTokens: req.CachedTokens,
+		CostUSD:      req.CostUSD,
+		RecordedAt:   req.RecordedAt,
+		Metadata:     req.Metadata,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -973,7 +796,7 @@ type quotaWindowPayload struct {
 }
 
 func (h *catalogHandler) handleListQuotas(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -981,18 +804,13 @@ func (h *catalogHandler) handleListQuotas(w http.ResponseWriter, r *http.Request
 		return
 	}
 	q := r.URL.Query()
-	filter := store.QuotaWindowFilter{
+	quotas, err := h.svc.ListQuotas(r.Context(), tid, store.QuotaWindowFilter{
 		Scope:   strings.TrimSpace(q.Get("scope")),
 		ScopeID: strings.TrimSpace(q.Get("scope_id")),
 		Period:  strings.TrimSpace(q.Get("period")),
 		Limit:   parseQueryLimit(q.Get("limit")),
-	}
-	var quotas []domain.QuotaWindow
-	if err := h.store.Read(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		quotas, txErr = repos.Metering.ListQuotaWindows(r.Context(), filter)
-		return txErr
-	}); err != nil {
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -1000,7 +818,7 @@ func (h *catalogHandler) handleListQuotas(w http.ResponseWriter, r *http.Request
 }
 
 func (h *catalogHandler) handleUpsertQuota(w http.ResponseWriter, r *http.Request) {
-	if !h.ensureStore(w) {
+	if !h.ensureService(w) {
 		return
 	}
 	_, tid, ok := requirePrincipalTenant(w, r)
@@ -1012,23 +830,19 @@ func (h *catalogHandler) handleUpsertQuota(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	var saved domain.QuotaWindow
-	if err := h.store.WithTx(r.Context(), tid, func(repos store.Repos) error {
-		var txErr error
-		saved, txErr = repos.Metering.UpsertQuotaWindow(r.Context(), domain.QuotaWindow{
-			ID:          strings.TrimSpace(req.ID),
-			Scope:       strings.TrimSpace(req.Scope),
-			ScopeID:     strings.TrimSpace(req.ScopeID),
-			Period:      strings.TrimSpace(req.Period),
-			LimitUSD:    req.LimitUSD,
-			SpentUSD:    req.SpentUSD,
-			LimitTokens: req.LimitTokens,
-			SpentTokens: req.SpentTokens,
-			WindowStart: req.WindowStart,
-			WindowEnd:   req.WindowEnd,
-		})
-		return txErr
-	}); err != nil {
+	saved, err := h.svc.UpsertQuota(r.Context(), tid, domain.QuotaWindow{
+		ID:          strings.TrimSpace(req.ID),
+		Scope:       strings.TrimSpace(req.Scope),
+		ScopeID:     strings.TrimSpace(req.ScopeID),
+		Period:      strings.TrimSpace(req.Period),
+		LimitUSD:    req.LimitUSD,
+		SpentUSD:    req.SpentUSD,
+		LimitTokens: req.LimitTokens,
+		SpentTokens: req.SpentTokens,
+		WindowStart: req.WindowStart,
+		WindowEnd:   req.WindowEnd,
+	})
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}

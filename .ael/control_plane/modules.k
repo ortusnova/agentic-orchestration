@@ -154,6 +154,35 @@ ext.Module("cp_orchestrator") {
     ]
 }
 
+ext.Module("api_service") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Injectable Core Domain Services"
+    statement = "Transport-agnostic, DI-injectable core domain services (TenantService, CatalogService, OnboardingService, TenantWorkClassResolver) shared by thin api_http controllers and in-process ao_admin commands (zero net/http, zero api_http, zero raw SQL drivers)."
+    runtime = "in_process_go_package"
+    preserves = [
+        ref.invariant("injectable_core_services"),
+        ref.invariant("tenant_data_isolation"),
+        ref.invariant("write_to_effect_control_plane_wiring"),
+    ]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Enforce canonical domain validation, tenant scoping, and RBAC rules." }
+        ael.Use(ref.component("api_store_system")) { purpose = "Execute global tenant, membership, and platform-admin bootstrap transactions via SystemStore." }
+        ael.Use(ref.component("api_store_tenant")) { purpose = "Execute tenant-scoped catalog, WorkClass, and metering transactions via Store.Read/WithTx." }
+        ael.Use(ref.component("workclass_policy")) { purpose = "Validate and merge tenant WorkClass overlays fail-closed." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("api_http")) { reason = "Core domain services stay completely decoupled from HTTP transport controllers." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Core domain services stay decoupled from egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Core domain services stay decoupled from ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Core domain services never import read-only observability MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Core domain services never import workstream dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Core domain services never import optional external chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Core domain services never import embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Core domain services persist exclusively through api_store_system and api_store_tenant, never database/sql or SQL drivers." }
+    ]
+}
+
 ext.Module("api_http") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -168,6 +197,7 @@ ext.Module("api_http") {
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
+        ael.Use(ref.component("api_service")) { purpose = "Delegate tenant, catalog, WorkClass policy, and onboarding business logic to DI-injectable core domain services." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on pluggable Orchestrator, IdentityProvider, ForgeProvider, and ObservabilityProvider interfaces." }
         ael.Use(ref.component("cp_forge")) { purpose = "Delegate GitHub/Forgejo API clients and HMAC webhook verification to internal/forge providers." }
         ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate interactive sandbox lease Hatchet REST calls to the canonical internal/orchestrator adapter." }
@@ -462,6 +492,33 @@ ext.Module("ao_cli") {
     ]
 }
 
+ext.Module("ao_admin") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Pre-HTTP Server Admin Commands (ao-control install)"
+    statement = "Transport-free in-process server administration commands (`ao-control install`, bootstrap verification) wired directly to injectable api_service and api_store_system with zero net/http or api_http coupling."
+    runtime = "in_process_go_package"
+    preserves = [
+        ref.invariant("injectable_core_services"),
+        ref.invariant("always_multitenant_single_config_plane"),
+    ]
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Validate canonical Tenant, TenantID, Role, and TenantMembership types." }
+        ael.Use(ref.component("api_service")) { purpose = "Invoke DI-injectable TenantService in-process for pre-HTTP superadmin installation and bootstrap checks." }
+        ael.Use(ref.component("api_store_system")) { purpose = "Open CNPG PostgreSQL or SQLite store and apply embedded migrations before HTTP starts." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("api_http")) { reason = "Pre-HTTP admin commands never depend on HTTP transport controllers." }
+        ael.Forbid(ref.component("cp_egress")) { reason = "Pre-HTTP admin commands never import egress proxy internals." }
+        ael.Forbid(ref.component("acp_gateway")) { reason = "Pre-HTTP admin commands never import ACP gateway internals." }
+        ael.Forbid(ref.component("romcp")) { reason = "Pre-HTTP admin commands never import read-only observability MCP handlers." }
+        ael.Forbid(ref.component("workstream_dispatch")) { reason = "Pre-HTTP admin commands never import workstream dispatchers." }
+        ael.Forbid(ref.component("channel_adapters")) { reason = "Pre-HTTP admin commands never import optional chat adapters." }
+        ael.Forbid(ref.component("web_ui")) { reason = "Pre-HTTP admin commands never import embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Pre-HTTP admin commands persist strictly through api_store_system/api_service, never database/sql or SQL drivers." }
+    ]
+}
+
 ext.Module("ao_control_cli") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -479,6 +536,8 @@ ext.Module("ao_control_cli") {
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Compose canonical domain types and RBAC role definitions across control-plane handlers and adapters." }
+        ael.Use(ref.component("api_service")) { purpose = "Compose injectable core domain services across HTTP controllers and in-process admin commands." }
+        ael.Use(ref.component("ao_admin")) { purpose = "Dispatch pre-HTTP `ao-control install` and verify platform-admin bootstrap before serving HTTP." }
         ael.Use(ref.component("api_store_system")) { purpose = "Open CNPG Postgres or SQLite store, run embedded migrations, and expose System/Read/WithTx/Ping/TryAdvisoryLock in control/all roles." }
         ael.Use(ref.component("api_store_tenant")) { purpose = "Run tenant-scoped PlanSyncer and repositories in control/all roles." }
         ael.Use(ref.component("api_http")) { purpose = "Mount auth, work ledger, forge sync, projects graph, remote tasks, ao, egress, MCP, interactive sessions, provider auth, and ACP WebSocket routes." }
@@ -552,6 +611,15 @@ impl.Bind(ref.component("cp_orchestrator")) {
     owns = [impl.glob("control-plane/internal/orchestrator/*.go")]
 }
 
+impl.Bind(ref.component("api_service")) {
+    owns = [impl.glob("control-plane/internal/api/service/*.go")]
+    code = [
+        impl.symbol("NewTenantService", file="control-plane/internal/api/service/tenant_service.go"),
+        impl.symbol("NewCatalogService", file="control-plane/internal/api/service/catalog_service.go"),
+        impl.symbol("NewOnboardingService", file="control-plane/internal/api/service/onboarding_service.go"),
+    ]
+}
+
 impl.Bind(ref.component("api_http")) {
     owns = [impl.glob("control-plane/internal/api/http/*.go")]
 }
@@ -618,6 +686,14 @@ impl.Bind(ref.component("ao_cli")) {
         impl.glob("control-plane/cmd/ao/*.go"),
         impl.glob("control-plane/internal/aocli/*.go"),
         impl.glob("control-plane/internal/e2e/*.go"),
+    ]
+}
+
+impl.Bind(ref.component("ao_admin")) {
+    owns = [impl.glob("control-plane/internal/admin/*.go")]
+    code = [
+        impl.symbol("RunInstall", file="control-plane/internal/admin/install.go"),
+        impl.symbol("VerifyBootstrapped", file="control-plane/internal/admin/install.go"),
     ]
 }
 

@@ -180,7 +180,21 @@ func TestUnifiedAllRoleLiveE2EWithOIDCAndCLI(t *testing.T) {
 	}))
 	t.Cleanup(otlpSrv.Close)
 
-	// 3. Seed multi-tenant SQLite registry & OIDC principal memberships.
+	// 3. Provision the sole immutable superadmin platform tenant pre-HTTP via
+	// the real compiled `ao-control install` subcommand, then seed sibling tenants.
+	installOut, err := exec.CommandContext(ctx, aoControlBin,
+		"install",
+		"-sqlite-path", dbPath,
+		"-tenant-id", "platform",
+		"-tenant-name", "Platform Admin",
+		"-admin-issuer", oidc.server.URL,
+		"-admin-subject", "sub-platform-admin",
+		"-json",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ao-control install failed: %v\noutput:\n%s", err, string(installOut))
+	}
+
 	st, err := store.Open(ctx, store.Config{SQLitePath: dbPath})
 	if err != nil {
 		t.Fatalf("seed store.Open: %v", err)

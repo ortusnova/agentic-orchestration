@@ -138,6 +138,7 @@ spec:
             - |
               set -eu
               mkdir -p /var/lib/ao-control/spec-store /var/lib/ao-control/bundles
+              /usr/local/bin/ao-control install -if-not-exists -tenant-id=tenant-a -tenant-name="Tenant A"
               exec /usr/local/bin/ao-control "$@"
             - ao-control
           args:

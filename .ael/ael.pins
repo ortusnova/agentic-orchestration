@@ -71,7 +71,22 @@
       }
     },
     "invariant.injectable_core_services": {
+      "verifier_files": {
+        "control-plane/features/install_and_admin.feature": {
+          "content_hash": "d0cc9b9d9b3d636563cbc81c57964d1a8b5b32bbac967d777776d8b8ede218d9"
+        }
+      },
       "verifier_symbols": {
+        "control-plane::cmd::ao-control::main_test::TestControlRoleStartupFailsClosedWhenUnbootstrapped": {
+          "file": "control-plane/cmd/ao-control/main_test.go",
+          "signature_hash": "799f68d6a5273ace8ecf07b984c30a852bd49b359bb3eb359f9fe625148ce060",
+          "body_hash": "36ace8238b1010e80ff43973679628396414877de0b180fa8f882a3495582243"
+        },
+        "control-plane::internal::admin::install_test::TestRunInstall_PreHTTPPlatformAdminAndFailClosedVerify": {
+          "file": "control-plane/internal/admin/install_test.go",
+          "signature_hash": "33848e8716afaf32fe1651f95c46e87d78293f0d615b5d9a3f8693b21809a236",
+          "body_hash": "8cce2aeaebc38cbde4614b4a6af4fb3b3c9365b84cadfd3bc954a03e42753089"
+        },
         "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
           "file": "control-plane/internal/archtest/arch_test.go",
           "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
@@ -167,7 +182,7 @@
     "invariant.write_to_effect_control_plane_wiring": {
       "verifier_files": {
         "control-plane/features/steps_harness_test.go": {
-          "content_hash": "f31c9c36da7f1818da1214d49aaa182bba5cc1254d0bceea52f078c866e4399d"
+          "content_hash": "4446ecedb448b0e41145c911d1710cb67939c22eb0c4359fc1d125719e712eae"
         },
         "control-plane/features/write_to_effect_catalog.feature": {
           "content_hash": "3a2732e4806b84ec281c42132dfffc7589989edaa9f82a45fa2825201b59bbe5"
@@ -187,7 +202,7 @@
         "control-plane::internal::archtest::arch_test::TestArch_WriteToEffectNoDeadEndCatalogResources": {
           "file": "control-plane/internal/archtest/arch_test.go",
           "signature_hash": "e7139386c90ab5897add57596a35a5a45ab0281fe62f978e32ea12873238b2b5",
-          "body_hash": "3a8ab1ffc95c8a1ecedf895d4dc0f1bfb14a12c12a0b727a295e95773007a61e"
+          "body_hash": "6dd5e02c589cd913a7c5766a0be83147bb567c2e5ac51219e17ee065f2411cca"
         }
       }
     },
@@ -196,6 +211,34 @@
         "control-plane::internal::acpgateway::gateway::Gateway::ServeHTTP": {
           "file": "control-plane/internal/acpgateway/gateway.go",
           "signature_hash": "39e01dd62af9ea9ee497b63f647563427e9fd3d114013c982fe87f881a4df407"
+        }
+      }
+    },
+    "component.ao_admin": {
+      "signatures": {
+        "control-plane::internal::admin::install::RunInstall": {
+          "file": "control-plane/internal/admin/install.go",
+          "signature_hash": "2a719b14b2fb97aa5f73009527789c1fb3d7764e000d67b176c9e1e7940b67e1"
+        },
+        "control-plane::internal::admin::install::VerifyBootstrapped": {
+          "file": "control-plane/internal/admin/install.go",
+          "signature_hash": "3fa68e4a2c22794f0b5f485117836dedba2afec0bb2bf4e3743a41d3bd42c568"
+        }
+      }
+    },
+    "component.api_service": {
+      "signatures": {
+        "control-plane::internal::api::service::catalog_service::NewCatalogService": {
+          "file": "control-plane/internal/api/service/catalog_service.go",
+          "signature_hash": "71c979ed1a82bfdfdedd93693122d1d671379681775ed9cea14a39b6be51f012"
+        },
+        "control-plane::internal::api::service::onboarding_service::NewOnboardingService": {
+          "file": "control-plane/internal/api/service/onboarding_service.go",
+          "signature_hash": "770f13f33593f88f3d8b475e66397526dbb783a57128fb6ed11e216dbcdc0736"
+        },
+        "control-plane::internal::api::service::tenant_service::NewTenantService": {
+          "file": "control-plane/internal/api/service/tenant_service.go",
+          "signature_hash": "1c68f5109a123ebbd1d2ae0485c7a211775c42db6a0cbddaa1159ea37a7b5545"
         }
       }
     },

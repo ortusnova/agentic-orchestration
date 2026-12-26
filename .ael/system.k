@@ -807,11 +807,9 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
 impl.Bind(ref.invariant("injectable_core_services")) {
     verified_by = [
         impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit forbidding net/http and api/http imports or references in internal/api/service and internal/admin"),
-    ]
-    unverified = [
-        impl.Gap {
-            reason = "Stage 2: extract injectable control-plane/internal/api/service (api_service) and pre-HTTP control-plane/internal/admin (ao_admin), migrate api_http handlers to api_service (forbidding direct api_http -> api_store_* imports), remove first-tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
-        }
+        impl.symbol("TestRunInstall_PreHTTPPlatformAdminAndFailClosedVerify", file="control-plane/internal/admin/install_test.go", purpose="In-process pre-HTTP ao-control install and bootstrap verification test"),
+        impl.symbol("TestControlRoleStartupFailsClosedWhenUnbootstrapped", file="control-plane/cmd/ao-control/main_test.go", purpose="Fail-closed HTTP startup test when no superadmin platform tenant is installed"),
+        impl.file("control-plane/features/install_and_admin.feature", purpose="Executable Godog feature proving unbootstrapped fail-closed startup and in-process ao-control install"),
     ]
 }
 

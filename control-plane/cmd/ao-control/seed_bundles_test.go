@@ -12,6 +12,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
 )
 
@@ -39,6 +40,12 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	if err := st.System(ctx, func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: domain.DefaultTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		return err
+	}); err != nil {
+		t.Fatalf("provision default tenant: %v", err)
+	}
 	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
 		_, upErr := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
 			ID:     "rtask-demo-1",

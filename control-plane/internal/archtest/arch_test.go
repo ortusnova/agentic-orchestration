@@ -115,11 +115,13 @@ func loadControlPlanePackages(t *testing.T) []*packages.Package {
 func TestArch_WriteToEffectNoDeadEndCatalogResources(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 
-	var httpPkg *packages.Package
+	var httpPkg, svcPkg *packages.Package
 	for _, p := range pkgs {
-		if p.PkgPath == apiHTTPPkgPath {
+		switch p.PkgPath {
+		case apiHTTPPkgPath:
 			httpPkg = p
-			break
+		case apiServicePath:
+			svcPkg = p
 		}
 	}
 	if httpPkg == nil {
@@ -127,7 +129,13 @@ func TestArch_WriteToEffectNoDeadEndCatalogResources(t *testing.T) {
 	}
 
 	funcDecls := indexFuncDecls(httpPkg)
-	discovered := discoverCatalogResourceMethods(httpPkg, funcDecls)
+	svcFuncDecls := map[*types.Func]*ast.FuncDecl{}
+	var svcInfo *types.Info
+	if svcPkg != nil {
+		svcFuncDecls = indexFuncDecls(svcPkg)
+		svcInfo = svcPkg.TypesInfo
+	}
+	discovered := discoverCatalogResourceMethods(httpPkg, funcDecls, svcInfo, svcFuncDecls)
 	if len(discovered) == 0 {
 		t.Fatal("discovered 0 catalog/metering/flow resources in api/http; route discovery failed")
 	}
@@ -213,7 +221,12 @@ func evaluateWriteToEffectAudit(consumersByResource map[string][]string, tracked
 	return errs
 }
 
-func discoverCatalogResourceMethods(httpPkg *packages.Package, funcDecls map[*types.Func]*ast.FuncDecl) map[string]map[string]struct{} {
+func discoverCatalogResourceMethods(
+	httpPkg *packages.Package,
+	funcDecls map[*types.Func]*ast.FuncDecl,
+	svcInfo *types.Info,
+	svcFuncDecls map[*types.Func]*ast.FuncDecl,
+) map[string]map[string]struct{} {
 	resources := make(map[string]map[string]struct{})
 	for _, file := range httpPkg.Syntax {
 		ast.Inspect(file, func(n ast.Node) bool {
@@ -242,7 +255,7 @@ func discoverCatalogResourceMethods(httpPkg *packages.Package, funcDecls map[*ty
 				if decl == nil || decl.Body == nil {
 					continue
 				}
-				collectTenantRepoMethodsInBlock(httpPkg.TypesInfo, decl.Body, methods)
+				collectTenantRepoMethodsInBlock(httpPkg.TypesInfo, decl.Body, methods, svcInfo, svcFuncDecls)
 			}
 			return true
 		})
@@ -274,7 +287,13 @@ func classifyCatalogResource(pattern string) (string, bool) {
 	return strings.ReplaceAll(seg, "-", "_"), true
 }
 
-func collectTenantRepoMethodsInBlock(info *types.Info, node ast.Node, out map[string]struct{}) {
+func collectTenantRepoMethodsInBlock(
+	info *types.Info,
+	node ast.Node,
+	out map[string]struct{},
+	svcInfo *types.Info,
+	svcFuncDecls map[*types.Func]*ast.FuncDecl,
+) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -282,6 +301,19 @@ func collectTenantRepoMethodsInBlock(info *types.Info, node ast.Node, out map[st
 		}
 		if key, ok := resolvedTenantRepoMethod(info, call); ok {
 			out[key] = struct{}{}
+			return true
+		}
+		// Follow 1 hop from thin api_http controllers into injectable api_service methods.
+		if svcInfo != nil {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+				if selection := info.Selections[sel]; selection != nil {
+					if fn, ok := selection.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiServicePath {
+						if decl := svcFuncDecls[fn]; decl != nil && decl.Body != nil {
+							collectTenantRepoMethodsInBlock(svcInfo, decl.Body, out, nil, nil)
+						}
+					}
+				}
+			}
 		}
 		return true
 	})
@@ -332,9 +364,12 @@ func findRuntimeRepoMethodConsumers(pkgs []*packages.Package) map[string]map[str
 				filePath = pkg.CompiledGoFiles[i]
 			}
 			base := filepath.Base(filePath)
-			// Exclude pure CRUD route registration files so CRUD handlers never
-			// count as runtime consumers of their own tables.
+			// Exclude pure CRUD route registration & CRUD service files so CRUD
+			// plumbing never counts as a runtime consumer of its own tables.
 			if pkg.PkgPath == apiHTTPPkgPath && (base == "catalog_routes.go" || base == "onboarding_routes.go") {
+				continue
+			}
+			if pkg.PkgPath == apiServicePath && (base == "catalog_service.go" || base == "onboarding_service.go") {
 				continue
 			}
 			ast.Inspect(file, func(n ast.Node) bool {

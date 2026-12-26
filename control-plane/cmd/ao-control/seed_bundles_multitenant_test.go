@@ -108,6 +108,17 @@ func TestOnDemandBundleSeederMultiTenantBlocksGlobalForgeReposAndCrossTenantRepo
 
 	// 5. Single-tenant mode uses the exact same DB-only configuration plane:
 	// static ForgeRepos MUST be ignored, while DB-registered repos on default tenant are allowed.
+	if err := st.System(ctx, func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{
+			ID:     domain.DefaultTenantID,
+			Slug:   string(domain.DefaultTenantID),
+			Name:   "Default Test Tenant",
+			Status: domain.TenantStatusActive,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("provision default tenant: %v", err)
+	}
 	seedRepo(domain.DefaultTenantID, "acme/default-repo")
 	stSeeder := &onDemandBundleSeeder{
 		cfg: Config{

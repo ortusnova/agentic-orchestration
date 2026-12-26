@@ -21,6 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -86,8 +89,63 @@ func writeTempSecret(t *testing.T, dir, name, value string) string {
 	return p
 }
 
+func ensureBootstrappedSQLiteForTest(t *testing.T, args []string) {
+	t.Helper()
+	var sqlitePath string
+	for i := range len(args) {
+		if args[i] == "-sqlite-path" || args[i] == "--sqlite-path" {
+			if i+1 < len(args) {
+				sqlitePath = args[i+1]
+			}
+		} else if after, ok := strings.CutPrefix(args[i], "-sqlite-path="); ok {
+			sqlitePath = after
+		} else if after, ok := strings.CutPrefix(args[i], "--sqlite-path="); ok {
+			sqlitePath = after
+		}
+	}
+	if sqlitePath == "" || sqlitePath == ":memory:" {
+		return
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{SQLitePath: sqlitePath})
+	if err != nil {
+		t.Fatalf("bootstrap check store.Open(%s): %v", sqlitePath, err)
+	}
+	_, verifyErr := admin.VerifyBootstrapped(ctx, st)
+	_ = st.Close()
+	if verifyErr == nil {
+		return
+	}
+	var out, errBuf bytes.Buffer
+	if err := admin.RunInstall(ctx, []string{
+		"-sqlite-path", sqlitePath,
+		"-tenant-id", string(domain.DefaultTenantID),
+	}, &out, &errBuf); err != nil && !domain.IsCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("bootstrap test sqlite %s via admin.RunInstall: %v (%s)", sqlitePath, err, errBuf.String())
+	}
+}
+
+func TestControlRoleStartupFailsClosedWhenUnbootstrapped(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "unbootstrapped.db")
+	ctrlTok := writeTempSecret(t, dir, "ctrl-tok", "test-ctrl-tok")
+	sessSec := writeTempSecret(t, dir, "sess-sec", "test-sess-sec-1234567890")
+	var logBuf bytes.Buffer
+	err := run(context.Background(), []string{
+		"-role=control",
+		"-control-listen=127.0.0.1:0",
+		"-sqlite-path=" + dbPath,
+		"-control-token-file=" + ctrlTok,
+		"-session-secret-file=" + sessSec,
+	}, &logBuf, nil, nil)
+	if !domain.IsCode(err, domain.ErrCodeFailedPrecondition) {
+		t.Fatalf("unbootstrapped ao-control run err = %v, want ErrCodeFailedPrecondition", err)
+	}
+}
+
 func startRole(t *testing.T, args []string) readyAddrs {
 	t.Helper()
+	ensureBootstrappedSQLiteForTest(t, args)
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan readyAddrs, 1)
 	errCh := make(chan error, 1)

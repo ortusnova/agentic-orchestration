@@ -9,6 +9,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 )
 
@@ -24,6 +25,12 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 		t.Fatalf("open replica A store: %v", err)
 	}
 	defer func() { _ = stA.Close() }()
+	if err := stA.System(ctx, func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: domain.DefaultTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		return err
+	}); err != nil {
+		t.Fatalf("provision default tenant: %v", err)
+	}
 
 	stB, err := store.Open(ctx, store.Config{SQLitePath: dbPath, Now: func() time.Time { return now }})
 	if err != nil {

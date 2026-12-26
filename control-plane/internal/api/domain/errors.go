@@ -10,14 +10,15 @@ import (
 type ErrorCode string
 
 const (
-	ErrCodeValidation        ErrorCode = "validation_error"
-	ErrCodeNotFound          ErrorCode = "not_found"
-	ErrCodeConflict          ErrorCode = "conflict"
-	ErrCodeUnauthorized      ErrorCode = "unauthorized"
-	ErrCodeForbidden         ErrorCode = "forbidden"
-	ErrCodeInvalidTransition ErrorCode = "invalid_transition"
-	ErrCodeImmutableAudit    ErrorCode = "immutable_audit"
-	ErrCodeStoreClosed       ErrorCode = "store_closed"
+	ErrCodeValidation         ErrorCode = "validation_error"
+	ErrCodeNotFound           ErrorCode = "not_found"
+	ErrCodeConflict           ErrorCode = "conflict"
+	ErrCodeUnauthorized       ErrorCode = "unauthorized"
+	ErrCodeForbidden          ErrorCode = "forbidden"
+	ErrCodeInvalidTransition  ErrorCode = "invalid_transition"
+	ErrCodeImmutableAudit     ErrorCode = "immutable_audit"
+	ErrCodeStoreClosed        ErrorCode = "store_closed"
+	ErrCodeFailedPrecondition ErrorCode = "failed_precondition"
 )
 
 // Error is a structured domain error carrying a stable machine code.

@@ -100,7 +100,7 @@ func TestStoreApprovalAdapterTenantIsolationAndFailClosed(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	seedTestTenants(t, st, "tenant-a", "tenant-b")
+	seedTestTenants(t, st, domain.DefaultTenantID, "tenant-a", "tenant-b")
 
 	mtAdapter := &storeApprovalAdapter{
 		store:           st,
@@ -185,7 +185,7 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	seedTestTenants(t, st, "tenant-a", "tenant-b")
+	seedTestTenants(t, st, domain.DefaultTenantID, "tenant-a", "tenant-b")
 
 	// Seed an approved story in tenant-a and another in tenant-b.
 	seedApprovedStory := func(tid domain.TenantID, storyID, title string) {

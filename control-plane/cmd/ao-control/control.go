@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
@@ -87,6 +89,13 @@ func buildControlRuntime(
 
 	cleanupOnErr := func() {
 		rt.Close()
+	}
+
+	// Fail closed before serving HTTP if no immutable is_platform_admin=true
+	// superadmin platform tenant has been provisioned via `ao-control install`.
+	if _, err := admin.VerifyBootstrapped(ctx, st); err != nil {
+		cleanupOnErr()
+		return nil, err
 	}
 
 	defaultTenantID := domain.TenantID(cfg.DefaultTenantID).Normalized()
@@ -544,9 +553,13 @@ func buildControlRuntime(
 	})
 
 	platformAdminCheck := buildPlatformAdminCheck(cfg)
+	tenantSvc := service.NewTenantService(st, platformAdminCheck)
+	catalogSvc := service.NewCatalogService(st, catalog)
+	onboardingSvc := service.NewOnboardingService(st, st, catalog, tenantSvc)
 	auth.RegisterAuthRoutes(mux)
 	apihttp.RegisterTenantRoutes(mux, auth, apihttp.TenantRouteDeps{
 		SystemStore:        st,
+		TenantService:      tenantSvc,
 		RequireMFA:         cfg.RequireMFA,
 		PlatformAdminCheck: platformAdminCheck,
 		Logger:             log,
@@ -554,6 +567,7 @@ func buildControlRuntime(
 	apihttp.RegisterOnboardingRoutes(mux, auth, apihttp.OnboardingRouteDeps{
 		Store:              st,
 		SystemStore:        st,
+		OnboardingService:  onboardingSvc,
 		WorkClassCatalog:   catalog,
 		RequireMFA:         cfg.RequireMFA,
 		PlatformAdminCheck: platformAdminCheck,
@@ -562,6 +576,7 @@ func buildControlRuntime(
 	workLedger.RegisterRoutes(mux)
 	apihttp.RegisterCatalogRoutes(mux, auth, apihttp.CatalogRouteDeps{
 		Store:            st,
+		CatalogService:   catalogSvc,
 		WorkClassCatalog: catalog,
 		RequireMFA:       cfg.RequireMFA,
 		Logger:           log,

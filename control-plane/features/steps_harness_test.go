@@ -16,6 +16,7 @@ import (
 
 	"github.com/cucumber/godog"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/aocli"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
@@ -80,6 +81,9 @@ type realHarness struct {
 	xdgDir     string
 	homeDir    string
 	lastConfig map[string]any
+
+	// Pre-HTTP install state
+	installDBPath string
 }
 
 func newRealHarness() *realHarness {
@@ -507,6 +511,76 @@ func (h *realHarness) assertResolvedTelemetryField(key, want string) error {
 	return nil
 }
 
+// Pre-HTTP in-process install steps
+
+func (h *realHarness) givenFreshUnbootstrappedDB(ctx context.Context) error {
+	if h.tmpDir == "" {
+		var err error
+		h.tmpDir, err = os.MkdirTemp("", "ao-godog-install-*")
+		if err != nil {
+			return err
+		}
+	}
+	h.installDBPath = filepath.Join(h.tmpDir, "fresh.db")
+	st, err := store.Open(ctx, store.Config{SQLitePath: h.installDBPath})
+	if err != nil {
+		return err
+	}
+	return st.Close()
+}
+
+func (h *realHarness) assertBootstrapFailsClosed(ctx context.Context) error {
+	st, err := store.Open(ctx, store.Config{SQLitePath: h.installDBPath})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	_, verifyErr := admin.VerifyBootstrapped(ctx, st)
+	if !domain.IsCode(verifyErr, domain.ErrCodeFailedPrecondition) {
+		return fmt.Errorf("expected ErrCodeFailedPrecondition on unbootstrapped DB, got %v", verifyErr)
+	}
+	return nil
+}
+
+func (h *realHarness) runInProcessInstall(ctx context.Context, tenantID, issuer, subject string) error {
+	var stdout, stderr bytes.Buffer
+	return admin.RunInstall(ctx, []string{
+		"-sqlite-path", h.installDBPath,
+		"-tenant-id", tenantID,
+		"-admin-issuer", issuer,
+		"-admin-subject", subject,
+		"-json",
+	}, &stdout, &stderr)
+}
+
+func (h *realHarness) assertBootstrapSucceeds(ctx context.Context, wantTenant string) error {
+	st, err := store.Open(ctx, store.Config{SQLitePath: h.installDBPath})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	got, err := admin.VerifyBootstrapped(ctx, st)
+	if err != nil {
+		return fmt.Errorf("VerifyBootstrapped: %w", err)
+	}
+	if string(got.ID) != wantTenant || !got.IsPlatformAdmin || got.Status != domain.TenantStatusActive {
+		return fmt.Errorf("unexpected platform admin tenant: %+v", got)
+	}
+	return nil
+}
+
+func (h *realHarness) assertSecondInstallConflicts(ctx context.Context, tenantID string) error {
+	var stdout, stderr bytes.Buffer
+	err := admin.RunInstall(ctx, []string{
+		"-sqlite-path", h.installDBPath,
+		"-tenant-id", tenantID,
+	}, &stdout, &stderr)
+	if !domain.IsCode(err, domain.ErrCodeConflict) {
+		return fmt.Errorf("expected ErrCodeConflict on second install, got %v", err)
+	}
+	return nil
+}
+
 func InitializeScenario(sc *godog.ScenarioContext) {
 	h := newRealHarness()
 	sc.After(func(ctx context.Context, _ *godog.Scenario, _ error) (context.Context, error) {
@@ -547,4 +621,10 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^the resolved ao config has telemetry proxy_url "([^"]*)"$`, func(want string) error {
 		return h.assertResolvedTelemetryField("proxy_url", want)
 	})
+
+	sc.Step(`^a fresh unbootstrapped control-plane database$`, h.givenFreshUnbootstrappedDB)
+	sc.Step(`^verifying control-plane bootstrap fails closed$`, h.assertBootstrapFailsClosed)
+	sc.Step(`^I run in-process ao-control install for platform tenant "([^"]*)" with admin issuer "([^"]*)" and subject "([^"]*)"$`, h.runInProcessInstall)
+	sc.Step(`^verifying control-plane bootstrap succeeds with platform admin tenant "([^"]*)"$`, h.assertBootstrapSucceeds)
+	sc.Step(`^running in-process ao-control install again for tenant "([^"]*)" fails with conflict$`, h.assertSecondInstallConflicts)
 }
