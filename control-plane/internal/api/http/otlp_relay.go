@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,14 +27,17 @@ const (
 	OTLPRelayTracesPath = "/api/v1/telemetry/otlp/v1/traces"
 	// OTLPRelayMetricsPath is the authenticated control-plane OTLP/HTTP metrics relay.
 	OTLPRelayMetricsPath = "/api/v1/telemetry/otlp/v1/metrics"
+	// OTLPRelayLogsPath is the authenticated control-plane OTLP/HTTP logs relay.
+	OTLPRelayLogsPath = "/api/v1/telemetry/otlp/v1/logs"
 
 	defaultOTLPRelayMaxBodyBytes int64 = 4 << 20 // 4 MiB
 )
 
 // OTLPRelayGrant carries the verified token grant identity resolved by
-// OTLPRelayConfig.IntrospectGrant.
+// OTLPRelayConfig.IntrospectGrant or OTLPRelayConfig.Authenticator.
 type OTLPRelayGrant struct {
 	TenantID     string
+	Principal    string
 	WorkstreamID string
 	Job          string
 	Attempt      uint64
@@ -46,6 +51,7 @@ type OTLPRelayConfig struct {
 	DeployEnv        string
 	ControlTokens    []string
 	IntrospectGrant  func(ctx context.Context, token string) (*OTLPRelayGrant, error)
+	Authenticator    *Authenticator
 	MultiTenant      bool
 	DefaultTenantID  domain.TenantID
 	Redactor         *SecretRedactor
@@ -60,6 +66,7 @@ type otlpRelayHandler struct {
 	deployEnv       string
 	controlDigests  [][sha256.Size]byte
 	introspect      func(ctx context.Context, token string) (*OTLPRelayGrant, error)
+	auth            *Authenticator
 	multiTenant     bool
 	defaultTenantID domain.TenantID
 	redactor        *SecretRedactor
@@ -68,10 +75,11 @@ type otlpRelayHandler struct {
 	log             *slog.Logger
 }
 
-// RegisterOTLPRelayRoutes mounts authenticated OTLP/HTTP trace and metric relay
-// endpoints on mux:
+// RegisterOTLPRelayRoutes mounts authenticated OTLP/HTTP trace, metric, and log
+// relay endpoints on mux:
 //   - POST /api/v1/telemetry/otlp/v1/traces
 //   - POST /api/v1/telemetry/otlp/v1/metrics
+//   - POST /api/v1/telemetry/otlp/v1/logs
 func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 	if mux == nil {
 		return
@@ -113,6 +121,7 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 		deployEnv:       strings.TrimSpace(cfg.DeployEnv),
 		controlDigests:  digests,
 		introspect:      cfg.IntrospectGrant,
+		auth:            cfg.Authenticator,
 		multiTenant:     cfg.MultiTenant,
 		defaultTenantID: defTenant,
 		redactor:        redactor,
@@ -126,6 +135,9 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 	}))
 	mux.Handle("POST "+OTLPRelayMetricsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "metrics", "resourceMetrics", "/v1/metrics")
+	}))
+	mux.Handle("POST "+OTLPRelayLogsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.serveSignal(w, r, "logs", "resourceLogs", "/v1/logs")
 	}))
 }
 
@@ -149,11 +161,15 @@ func normalizeOTLPBaseEndpoint(raw string) string {
 }
 
 func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, string, string) {
-	if len(h.controlDigests) == 0 && h.introspect == nil {
+	if len(h.controlDigests) == 0 && h.introspect == nil && h.auth == nil {
 		return OTLPRelayGrant{}, http.StatusUnauthorized, "unauthorized", "telemetry relay authentication is not configured"
 	}
-	scheme, rawTok, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
-	if !ok || !strings.EqualFold(scheme, "bearer") || strings.TrimSpace(rawTok) == "" {
+	scheme, rawTok, hasSep := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+	hasBearer := hasSep && strings.EqualFold(scheme, "bearer") && strings.TrimSpace(rawTok) != ""
+	if !hasBearer {
+		if h.auth != nil {
+			return h.authenticateViaPrincipal(r)
+		}
 		return OTLPRelayGrant{}, http.StatusUnauthorized, "unauthorized", "bearer token is required"
 	}
 	tok := strings.TrimSpace(rawTok)
@@ -192,14 +208,10 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 		if err := tid.Validate(); err != nil {
 			return OTLPRelayGrant{}, http.StatusBadRequest, "invalid_tenant", "invalid tenant identifier"
 		}
-		attempt := uint64(0)
-		if rawAtt := strings.TrimSpace(r.Header.Get("X-Attempt")); rawAtt != "" {
-			if n, err := strconv.ParseUint(rawAtt, 10, 64); err == nil {
-				attempt = n
-			}
-		}
+		attempt := parseHeaderAttempt(r)
 		return OTLPRelayGrant{
 			TenantID:     string(tid),
+			Principal:    strings.TrimSpace(r.Header.Get("X-Ortus-Principal")),
 			WorkstreamID: strings.TrimSpace(r.Header.Get("X-Workstream-ID")),
 			Job:          strings.TrimSpace(r.Header.Get("X-Job-ID")),
 			Attempt:      attempt,
@@ -207,7 +219,61 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 		}, 0, "", ""
 	}
 
+	if h.auth != nil {
+		return h.authenticateViaPrincipal(r)
+	}
+
 	return OTLPRelayGrant{}, http.StatusUnauthorized, "unauthorized", "invalid bearer token"
+}
+
+func (h *otlpRelayHandler) authenticateViaPrincipal(r *http.Request) (OTLPRelayGrant, int, string, string) {
+	authedReq := h.auth.ensureAuthenticated(r)
+	res, _ := authResultFromContext(authedReq.Context())
+	if !res.principal.IsAuthenticated() {
+		status := res.errStatus
+		if status == 0 {
+			status = http.StatusUnauthorized
+		}
+		code := res.errCode
+		if code == "" {
+			code = "unauthorized"
+		}
+		msg := res.errMsg
+		if msg == "" {
+			msg = "invalid bearer token"
+		}
+		return OTLPRelayGrant{}, status, code, msg
+	}
+	if !res.principal.CanOperate() {
+		return OTLPRelayGrant{}, http.StatusForbidden, "role_required", "telemetry relay requires operator role"
+	}
+	tid := res.principal.TenantID.Normalized()
+	if tid.IsEmpty() {
+		if h.multiTenant {
+			return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "principal lacks verified tenant_id"
+		}
+		tid = h.defaultTenantID
+	}
+	if err := tid.Validate(); err != nil {
+		return OTLPRelayGrant{}, http.StatusForbidden, "invalid_tenant", "principal carries invalid tenant_id"
+	}
+	return OTLPRelayGrant{
+		TenantID:     string(tid),
+		Principal:    res.principal.CanonicalID(),
+		WorkstreamID: strings.TrimSpace(r.Header.Get("X-Workstream-ID")),
+		Job:          strings.TrimSpace(r.Header.Get("X-Job-ID")),
+		Attempt:      parseHeaderAttempt(r),
+		Flow:         "operator",
+	}, 0, "", ""
+}
+
+func parseHeaderAttempt(r *http.Request) uint64 {
+	if rawAtt := strings.TrimSpace(r.Header.Get("X-Attempt")); rawAtt != "" {
+		if n, err := strconv.ParseUint(rawAtt, 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
 }
 
 func (h *otlpRelayHandler) matchesControlToken(tok string) bool {
@@ -232,6 +298,14 @@ func (h *otlpRelayHandler) serveSignal(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || !strings.EqualFold(mediaType, "application/json") {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "OTLP/HTTP JSON (application/json) is required; set OTEL_EXPORTER_OTLP_PROTOCOL=http/json")
+			return
+		}
+	}
+
 	raw, err := readLimitedBody(w, r, h.maxBodyBytes)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
@@ -240,6 +314,28 @@ func (h *otlpRelayHandler) serveSignal(w http.ResponseWriter, r *http.Request, s
 		}
 		writeError(w, http.StatusBadRequest, "invalid_request", "failed to read telemetry payload")
 		return
+	}
+	if ce := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
+		if ce != "gzip" {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_encoding", "unsupported Content-Encoding; expected gzip or identity")
+			return
+		}
+		gz, gzErr := gzip.NewReader(bytes.NewReader(raw))
+		if gzErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_gzip", "invalid gzip telemetry payload")
+			return
+		}
+		decompressed, dErr := io.ReadAll(io.LimitReader(gz, h.maxBodyBytes+1))
+		_ = gz.Close()
+		if dErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_gzip", "failed to decompress gzip telemetry payload")
+			return
+		}
+		if int64(len(decompressed)) > h.maxBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "decompressed telemetry payload exceeds maximum size")
+			return
+		}
+		raw = decompressed
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "telemetry payload must not be empty")
@@ -330,6 +426,9 @@ func enrichOTLPResourceAttributes(payload map[string]any, topKey string, grant O
 	if deployEnv != "" {
 		overrides["deploy.env"] = otlpStringAttr("deploy.env", deployEnv)
 	}
+	if grant.Principal != "" {
+		overrides["ao.principal"] = otlpStringAttr("ao.principal", grant.Principal)
+	}
 	if grant.WorkstreamID != "" {
 		overrides["workstream.id"] = otlpStringAttr("workstream.id", grant.WorkstreamID)
 	}
@@ -342,7 +441,7 @@ func enrichOTLPResourceAttributes(payload map[string]any, topKey string, grant O
 			"value": map[string]any{"intValue": strconv.FormatUint(grant.Attempt, 10)},
 		}
 	}
-	orderedKeys := []string{"tenant.id", "ao.tenant_id", "deploy.env", "workstream.id", "job.id", "attempt"}
+	orderedKeys := []string{"tenant.id", "ao.tenant_id", "deploy.env", "ao.principal", "workstream.id", "job.id", "attempt"}
 
 	for _, rawItem := range items {
 		itemMap, ok := rawItem.(map[string]any)
@@ -445,6 +544,27 @@ func enrichOTLPResourceAttributes(payload map[string]any, topKey string, grant O
 									}
 								}
 							}
+						}
+					}
+				}
+			}
+		}
+
+		if scopeLogs, ok := itemMap["scopeLogs"].([]any); ok {
+			for _, rl := range scopeLogs {
+				sm, ok := rl.(map[string]any)
+				if !ok || sm == nil {
+					continue
+				}
+				scrubOTLPScopeMap(sm, overrides, orderedKeys)
+				if records, ok := sm["logRecords"].([]any); ok {
+					for _, rawRec := range records {
+						lr, ok := rawRec.(map[string]any)
+						if !ok || lr == nil {
+							continue
+						}
+						if _, has := lr["attributes"]; has {
+							lr["attributes"] = overwriteOTLPAttributes(lr["attributes"], overrides, orderedKeys, false)
 						}
 					}
 				}

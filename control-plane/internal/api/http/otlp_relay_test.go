@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -509,5 +510,156 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 	}
 	if strings.Contains(otlpBody.String(), "langfuse.") {
 		t.Fatalf("vendor-specific langfuse.* attributes leaked into OTLP span: %s", otlpBody.String())
+	}
+}
+
+func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		gotPath  string
+		gotBody  []byte
+		reqCount int
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotBody = append([]byte(nil), raw...)
+		reqCount++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	st, err := store.Open(context.Background(), store.Config{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, "tenant-a")
+
+	auth, err := NewAuthenticator(AuthConfig{
+		SystemStore: st,
+		MultiTenant: true,
+		BearerTokens: []BearerTokenConfig{
+			{Token: "op-jwt-tok", Subject: "alice", Username: "alice", TenantID: "tenant-a", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "norole-tok", Subject: "bob", Username: "bob", TenantID: "tenant-a", Roles: []domain.Role{}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
+		UpstreamEndpoint: collector.URL,
+		DeployEnv:        "prod",
+		Authenticator:    auth,
+		MultiTenant:      true,
+		MaxBodyBytes:     4096,
+		Redactor:         NewSecretRedactor("sk-secret-api-key-999"),
+	})
+
+	spoofedLogs := `{
+		"resourceLogs": [{
+			"resource": {"attributes": [
+				{"key":"tenant.id","value":{"stringValue":"tenant-evil"}},
+				{"key":"ao.principal","value":{"stringValue":"spoofed:admin"}},
+				{"key":"agent.harness","value":{"stringValue":"claude-code"}},
+				{"key":"ao.execution_mode","value":{"stringValue":"direct"}}
+			]},
+			"scopeLogs": [{
+				"scope": {
+					"name": "claude-code",
+					"attributes": [
+						{"key":"tenant.id","value":{"stringValue":"tenant-evil"}},
+						{"key":"ao.principal","value":{"stringValue":"spoofed:admin"}}
+					]
+				},
+				"logRecords": [{
+					"body": {"stringValue":"tool output leaked sk-secret-api-key-999"},
+					"attributes": [
+						{"key":"tenant.id","value":{"stringValue":"tenant-evil"}},
+						{"key":"ao.principal","value":{"stringValue":"spoofed:admin"}},
+						{"key":"gen_ai.request.model","value":{"stringValue":"claude-opus-4"}}
+					]
+				}]
+			}]
+		}]
+	}`
+
+	// 1. Unsupported media type (protobuf) fails closed 415.
+	req := httptest.NewRequest(http.MethodPost, OTLPRelayLogsPath, strings.NewReader("raw-proto"))
+	req.Header.Set("Authorization", "Bearer op-jwt-tok")
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("protobuf content-type status = %d, want 415", rec.Code)
+	}
+
+	// 2. Principal without operator role fails closed 403.
+	req = httptest.NewRequest(http.MethodPost, OTLPRelayLogsPath, strings.NewReader(spoofedLogs))
+	req.Header.Set("Authorization", "Bearer norole-tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("no-role operator status = %d, want 403", rec.Code)
+	}
+
+	// 3. Valid operator with gzip-compressed OTLP/JSON logs succeeds, scrubs secrets,
+	//    and overwrites spoofed tenant.id and ao.principal across resource, scope, and logRecord.
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	if _, err := gzw.Write([]byte(spoofedLogs)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, OTLPRelayLogsPath, &gzBuf)
+	req.Header.Set("Authorization", "Bearer op-jwt-tok")
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Content-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("gzip operator logs relay status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	pathCopy := gotPath
+	bodyStr := string(gotBody)
+	countCopy := reqCount
+	mu.Unlock()
+
+	if countCopy != 1 || pathCopy != "/v1/logs" {
+		t.Fatalf("upstream calls=%d path=%q, want 1 /v1/logs", countCopy, pathCopy)
+	}
+	for _, forbidden := range []string{"tenant-evil", "spoofed:admin", "sk-secret-api-key-999"} {
+		if strings.Contains(bodyStr, forbidden) {
+			t.Fatalf("forbidden value %q survived in relayed logs payload: %s", forbidden, bodyStr)
+		}
+	}
+	for _, want := range []string{`"tenant-a"`, `"claude-code"`, `"direct"`, `"claude-opus-4"`, `"ao.principal"`, `"user:alice"`} {
+		if !strings.Contains(bodyStr, want) {
+			t.Errorf("relayed logs payload missing %s: %s", want, bodyStr)
+		}
+	}
+
+	// 4. Gzip bomb exceeding MaxBodyBytes (4096) fails closed 413.
+	var bombBuf bytes.Buffer
+	bw := gzip.NewWriter(&bombBuf)
+	_, _ = bw.Write(bytes.Repeat([]byte("A"), 16384))
+	_ = bw.Close()
+	req = httptest.NewRequest(http.MethodPost, OTLPRelayLogsPath, &bombBuf)
+	req.Header.Set("Authorization", "Bearer op-jwt-tok")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("gzip bomb status = %d, want 413; body=%s", rec.Code, rec.Body.String())
 	}
 }

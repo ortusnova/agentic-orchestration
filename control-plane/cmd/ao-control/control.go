@@ -630,6 +630,7 @@ func buildControlRuntime(
 			}
 			return &apihttp.OTLPRelayGrant{
 				TenantID:     g.TenantID,
+				Principal:    g.Principal,
 				WorkstreamID: g.WorkstreamID,
 				Job:          g.Job,
 				Attempt:      g.Attempt,
@@ -642,6 +643,7 @@ func buildControlRuntime(
 		DeployEnv:        cfg.DeployEnv,
 		ControlTokens:    otlpControlTokens,
 		IntrospectGrant:  otlpIntrospect,
+		Authenticator:    auth,
 		MultiTenant:      cfg.MultiTenant,
 		DefaultTenantID:  defaultTenantID,
 		Redactor:         redactor,
