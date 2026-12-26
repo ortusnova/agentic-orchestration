@@ -3,10 +3,12 @@ package archtest_test
 import (
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -102,7 +104,6 @@ var blockingAuthMethods = map[string]struct{}{
 	"RequirePlanner":       {},
 	"RequireApprover":      {},
 	"RequireTenantContext": {},
-	"RequirePlatformAdmin": {},
 }
 
 func authenticatorMethodName(info *types.Info, expr ast.Expr) (string, bool) {
@@ -245,8 +246,8 @@ func exprHasBlockingAuth(
 
 		// 5. Local wrapper closure or helper function call like protect(h, ...),
 		// requireRead(h), requireMutation(h): resolve its body and verify every
-		// return path either wraps with blocking auth or fails closed without
-		// invoking the wrapped handler parameter.
+		// return path either wraps with blocking auth or returns a self-contained
+		// fail-closed rejection literal that never references any handler param.
 		if wrapperReturnsSatisfy(idx, node, env, visited, exprHasBlockingAuth) {
 			return true
 		}
@@ -397,8 +398,10 @@ type exprPredicate func(idx *pkgExprIndex, expr ast.Expr, env map[*types.Var]ast
 // helper function and verifies that:
 //  1. Every binding / function body has at least one return statement.
 //  2. At least one return statement satisfies pred.
-//  3. Every remaining return statement is fail-closed (never references any
-//     handler-typed parameter passed to the wrapper).
+//  3. Every remaining return statement is a self-contained fail-closed
+//     rejection literal (http.HandlerFunc(func(...) { ... })) that never
+//     references any handler-typed parameter, directly or via local variable
+//     aliases.
 func wrapperReturnsSatisfy(
 	idx *pkgExprIndex,
 	call *ast.CallExpr,
@@ -509,13 +512,26 @@ func funcBodyReturnsSatisfy(
 			matchedAny = true
 			continue
 		}
-		// Allow fail-closed rejection branches (e.g. if auth == nil { return 401 handler })
-		// ONLY when the returned expression does NOT reference any handler parameter.
-		if exprReferencesAnyVar(idx.info, resExpr, handlerParams) {
+		// Only allow a self-contained fail-closed rejection literal of the form
+		// `http.HandlerFunc(func(...) { ... })` that never references any
+		// handler-typed parameter (even through local variable aliases).
+		if !isSelfContainedFailClosedHandlerLiteral(idx, resExpr, handlerParams) {
 			return false
 		}
 	}
 	return matchedAny
+}
+
+func isSelfContainedFailClosedHandlerLiteral(idx *pkgExprIndex, expr ast.Expr, handlerParams map[*types.Var]bool) bool {
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok || !isHTTPHandlerFuncConversion(idx.info, call) || len(call.Args) != 1 {
+		return false
+	}
+	fl, ok := unwrapParens(call.Args[0]).(*ast.FuncLit)
+	if !ok || fl.Body == nil {
+		return false
+	}
+	return !exprReferencesAnyVar(idx, fl.Body, handlerParams)
 }
 
 func collectTopLevelReturns(body *ast.BlockStmt) []*ast.ReturnStmt {
@@ -540,30 +556,74 @@ func isHTTPHandlerParamType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
-	s := t.String()
-	return strings.HasSuffix(s, "net/http.Handler") ||
-		strings.HasSuffix(s, "net/http.HandlerFunc") ||
-		strings.Contains(s, "func(net/http.ResponseWriter, *net/http.Request)")
+	for _, cand := range []types.Type{t, t.Underlying()} {
+		if cand == nil {
+			continue
+		}
+		s := cand.String()
+		if strings.HasSuffix(s, "net/http.Handler") ||
+			strings.HasSuffix(s, "net/http.HandlerFunc") ||
+			strings.Contains(s, "func(net/http.ResponseWriter, *net/http.Request)") {
+			return true
+		}
+		if sig, ok := cand.(*types.Signature); ok && sig.Params().Len() == 2 && sig.Results().Len() == 0 {
+			p0 := sig.Params().At(0).Type().String()
+			p1 := sig.Params().At(1).Type().String()
+			if strings.HasSuffix(p0, "net/http.ResponseWriter") && strings.HasSuffix(p1, "*net/http.Request") {
+				return true
+			}
+		}
+		if iface, ok := cand.(*types.Interface); ok {
+			for m := range iface.Methods() {
+				if m.Name() == "ServeHTTP" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
-func exprReferencesAnyVar(info *types.Info, node ast.Node, vars map[*types.Var]bool) bool {
+// exprReferencesAnyVar reports whether node references any variable in vars
+// directly OR transitively through local variable bindings (e.g. unwrapped := fn).
+func exprReferencesAnyVar(idx *pkgExprIndex, node ast.Node, vars map[*types.Var]bool) bool {
 	if len(vars) == 0 {
 		return true
 	}
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		if ident, ok := n.(*ast.Ident); ok {
-			if v, ok := info.Uses[ident].(*types.Var); ok && vars[v] {
+	visited := make(map[*types.Var]bool)
+	var walk func(ast.Node) bool
+	walk = func(root ast.Node) bool {
+		found := false
+		ast.Inspect(root, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			ident, ok := n.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			v, ok := idx.info.Uses[ident].(*types.Var)
+			if !ok {
+				return true
+			}
+			if vars[v] {
 				found = true
 				return false
 			}
-		}
-		return true
-	})
-	return found
+			if !visited[v] {
+				visited[v] = true
+				for _, b := range idx.varBindings[v] {
+					if walk(b) {
+						found = true
+						return false
+					}
+				}
+			}
+			return true
+		})
+		return found
+	}
+	return walk(node)
 }
 
 // handlerCallsInternalCSRF walks the call graph within api/http starting from
@@ -645,40 +705,53 @@ func cloneVisited(in map[types.Object]bool) map[types.Object]bool {
 	return out
 }
 
+// isServeMuxRegistration matches BOTH (*net/http.ServeMux).Handle/HandleFunc
+// AND package-level net/http.Handle/HandleFunc (http.DefaultServeMux).
 func isServeMuxRegistration(info *types.Info, call *ast.CallExpr) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return false
+	switch fun := unwrapParens(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		if selection := info.Selections[fun]; selection != nil {
+			fn, ok := selection.Obj().(*types.Func)
+			if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" {
+				return false
+			}
+			if fn.Name() != "Handle" && fn.Name() != "HandleFunc" {
+				return false
+			}
+			recv := selection.Recv()
+			if ptr, ok := recv.(*types.Pointer); ok {
+				recv = ptr.Elem()
+			}
+			named, ok := recv.(*types.Named)
+			return ok && named.Obj().Name() == "ServeMux"
+		}
+		// Package-level http.Handle / http.HandleFunc (DefaultServeMux).
+		if fn, ok := info.Uses[fun.Sel].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "net/http" {
+			return fn.Name() == "Handle" || fn.Name() == "HandleFunc"
+		}
+	case *ast.Ident:
+		// Dot-imported Handle / HandleFunc from net/http.
+		if fn, ok := info.Uses[fun].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "net/http" {
+			return fn.Name() == "Handle" || fn.Name() == "HandleFunc"
+		}
 	}
-	selection := info.Selections[sel]
-	if selection == nil {
-		return false
-	}
-	fn, ok := selection.Obj().(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" {
-		return false
-	}
-	if fn.Name() != "Handle" && fn.Name() != "HandleFunc" {
-		return false
-	}
-	recv := selection.Recv()
-	if ptr, ok := recv.(*types.Pointer); ok {
-		recv = ptr.Elem()
-	}
-	named, ok := recv.(*types.Named)
-	return ok && named.Obj().Name() == "ServeMux"
+	return false
 }
 
+// isMutatingHTTPPattern reports whether a Go 1.22+ ServeMux pattern can match
+// state-changing HTTP methods. Methodless patterns (e.g. "/api/v1/foo") match
+// ALL methods (including POST/PUT/PATCH/DELETE) and therefore return true
+// fail-closed; only explicit GET, HEAD, and OPTIONS patterns return false.
 func isMutatingHTTPPattern(pattern string) bool {
 	fields := strings.Fields(pattern)
 	if len(fields) < 2 {
-		return false
+		return true
 	}
 	switch strings.ToUpper(fields[0]) {
-	case "POST", "PUT", "PATCH", "DELETE":
-		return true
-	default:
+	case "GET", "HEAD", "OPTIONS":
 		return false
+	default:
+		return true
 	}
 }
 
@@ -759,15 +832,19 @@ func sortedKeys[V any](m map[string]V) []string {
 type repoMethodInfo struct {
 	key     string // e.g. "CatalogRepo.ListProviderRoutes"
 	repo    string // e.g. "CatalogRepo"
-	isWrite bool   // true if method (or its helpers) invokes DBTX.ExecContext
+	isWrite bool   // true if method invokes ExecContext OR Query*Context with SQL DML
 }
 
 // indexTenantRepoMethods dynamically discovers ALL *Repo struct types in
-// control-plane/internal/api/store/tenant and classifies each exported method
-// structurally as read vs write by inspecting whether it transitively invokes
-// DBTX.ExecContext.
+// store/tenant (or a synthetic tenant store package in unit tests) and
+// classifies each exported method structurally as read vs write by inspecting
+// whether it transitively invokes DBTX.ExecContext OR invokes
+// QueryRowContext/QueryContext with DML SQL (INSERT INTO, UPDATE, DELETE FROM).
 func indexTenantRepoMethods(tenantPkg *packages.Package) map[string]repoMethodInfo {
-	decls := indexFuncDecls(tenantPkg)
+	idx := newPkgExprIndex(tenantPkg)
+	decls := idx.funcDecls
+	tenantPkgPath := tenantPkg.PkgPath
+
 	repoTypes := make(map[string]bool)
 	for _, name := range tenantPkg.Types.Scope().Names() {
 		if !strings.HasSuffix(name, "Repo") {
@@ -814,11 +891,17 @@ func indexTenantRepoMethods(tenantPkg *packages.Package) map[string]repoMethodIn
 			if !ok {
 				return true
 			}
-			if callee.Name() == "ExecContext" {
+			switch callee.Name() {
+			case "ExecContext":
 				writes = true
 				return false
+			case "QueryRowContext", "QueryContext":
+				if len(call.Args) >= 2 && sqlExprContainsDML(idx, call.Args[1], make(map[*types.Var]bool)) {
+					writes = true
+					return false
+				}
 			}
-			if callee.Pkg() != nil && callee.Pkg().Path() == tenantStorePath {
+			if callee.Pkg() != nil && callee.Pkg().Path() == tenantPkgPath {
 				if fnWrites(callee, visited) {
 					writes = true
 					return false
@@ -852,9 +935,78 @@ func indexTenantRepoMethods(tenantPkg *packages.Package) map[string]repoMethodIn
 	return out
 }
 
+// sqlExprContainsDML reports whether any string constant or literal reachable
+// from a SQL query expression (including through local variables and helper
+// wrappers such as r.rebind(query)) contains SQL DML (INSERT INTO, UPDATE,
+// DELETE FROM).
+func sqlExprContainsDML(idx *pkgExprIndex, expr ast.Expr, visited map[*types.Var]bool) bool {
+	if expr == nil {
+		return false
+	}
+	if s, ok := evalStringConstant(idx.info, expr); ok && sqlStringContainsDML(s) {
+		return true
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.BasicLit:
+			if node.Kind == token.STRING {
+				if unq, err := strconv.Unquote(node.Value); err == nil && sqlStringContainsDML(unq) {
+					found = true
+					return false
+				}
+			}
+		case *ast.Ident:
+			if v, ok := idx.info.Uses[node].(*types.Var); ok && !visited[v] {
+				visited[v] = true
+				for _, b := range idx.varBindings[v] {
+					if sqlExprContainsDML(idx, b, visited) {
+						found = true
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func sqlStringContainsDML(raw string) bool {
+	// Collapse arbitrary whitespace/newlines to single spaces and uppercase so
+	// multi-line raw string SQL like "INSERT\n\tINTO foo ... RETURNING id"
+	// matches reliably.
+	fields := strings.Fields(strings.ToUpper(raw))
+	for i, tok := range fields {
+		switch tok {
+		case "INSERT":
+			if i+1 < len(fields) && fields[i+1] == "INTO" {
+				return true
+			}
+		case "DELETE":
+			if i+1 < len(fields) && fields[i+1] == "FROM" {
+				return true
+			}
+		case "UPDATE":
+			// Distinguish SQL `UPDATE <table> SET ...` from column names or
+			// `ON CONFLICT ... DO UPDATE` (both are writes anyway; ignore
+			// `FOR UPDATE` row locking on SELECT).
+			if i == 0 || fields[i-1] != "FOR" {
+				if i+1 < len(fields) && fields[i+1] != "AT" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // resolvedTenantRepoMethod returns "<RepoType>.<Method>" for any call targeting
-// a discovered *Repo struct in store/tenant.
-func resolvedTenantRepoMethod(info *types.Info, call *ast.CallExpr, knownMethods map[string]repoMethodInfo) (string, bool) {
+// a discovered *Repo struct in tenantPkgPath.
+func resolvedTenantRepoMethod(info *types.Info, call *ast.CallExpr, tenantPkgPath string, knownMethods map[string]repoMethodInfo) (string, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return "", false
@@ -864,7 +1016,7 @@ func resolvedTenantRepoMethod(info *types.Info, call *ast.CallExpr, knownMethods
 		return "", false
 	}
 	fn, ok := selection.Obj().(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != tenantStorePath {
+	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != tenantPkgPath {
 		return "", false
 	}
 	named, ok := namedStructType(selection.Recv())
@@ -878,9 +1030,9 @@ func resolvedTenantRepoMethod(info *types.Info, call *ast.CallExpr, knownMethods
 	return key, true
 }
 
-// buildInterfaceMethodImpls maps each interface method in control-plane
-// packages to all concrete *types.Func implementations in targetPkgs so
-// multi-hop traversal can cross narrow DI interfaces (e.g., romcp.PlanningStateProvider,
+// buildInterfaceMethodImpls maps each interface method in module packages to
+// all concrete *types.Func implementations in targetPkgs so multi-hop traversal
+// can cross narrow DI interfaces (e.g., romcp.PlanningStateProvider,
 // store/service interfaces).
 func buildInterfaceMethodImpls(allPkgs []*packages.Package, targetPkgs []*packages.Package) map[*types.Func][]*types.Func {
 	var concreteTypes []types.Type

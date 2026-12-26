@@ -320,7 +320,8 @@ func evaluateFileListRatchet(actual, allowlist []string, listName string) []stri
 // TestArch_AuthAndCSRFLoopholeRejection proves via go/types + AST on synthetic
 // route registrations that the auth/CSRF resolver rejects every previously
 // exploitable loophole (Authenticate, RequireOrigin-only, spoofed local
-// wrapper names, partial bypass branches, Protect{RequireCSRF: false}) while
+// wrapper names, partial bypass branches, local variable aliasing, methodless
+// patterns, package-level http.HandleFunc, Protect{RequireCSRF: false}) while
 // accepting genuine typed wrappers.
 func TestArch_AuthAndCSRFLoopholeRejection(t *testing.T) {
 	const src = `package apihttp
@@ -341,13 +342,39 @@ func (*Authenticator) RequireApprover(bool) func(http.Handler) http.Handler {
 }
 func (*Authenticator) Protect(next http.Handler, _ RouteSecurityOptions) http.Handler { return next }
 
-func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.HandlerFunc) {
+type customHandler func(http.ResponseWriter, *http.Request)
+
+func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.HandlerFunc, ch customHandler) {
 	fakeProtect := func(fn http.HandlerFunc) http.Handler { return fn }
 	partialBypass := func(fn http.HandlerFunc) http.Handler {
 		if devMode {
 			return fn
 		}
 		return auth.RequireOperator(fn)
+	}
+	aliasBypass := func(fn http.HandlerFunc) http.Handler {
+		if devMode {
+			unwrapped := fn
+			return unwrapped
+		}
+		return auth.RequireOperator(fn)
+	}
+	aliasClosureBypass := func(fn http.HandlerFunc) http.Handler {
+		if devMode {
+			unwrapped := fn
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				unwrapped(w, r)
+			})
+		}
+		return auth.RequireOperator(fn)
+	}
+	customAliasBypass := func(fn customHandler) http.Handler {
+		if devMode {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fn(w, r)
+			})
+		}
+		return auth.RequireOperator(http.HandlerFunc(fn))
 	}
 	realProtect := func(fn http.HandlerFunc, csrf bool) http.Handler {
 		return auth.Protect(fn, RouteSecurityOptions{RequireCSRF: csrf})
@@ -367,8 +394,13 @@ func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.Hand
 	mux.Handle("POST /loophole/origin-only", auth.RequireOrigin(h))
 	mux.Handle("POST /loophole/fake-protect", fakeProtect(h))
 	mux.Handle("POST /loophole/partial-bypass", partialBypass(h))
+	mux.Handle("POST /loophole/alias-bypass", aliasBypass(h))
+	mux.Handle("POST /loophole/alias-closure-bypass", aliasClosureBypass(h))
+	mux.Handle("POST /loophole/custom-alias-bypass", customAliasBypass(ch))
 	mux.Handle("POST /loophole/wspost", wsPost)
 	mux.Handle("POST /loophole/protect-no-csrf", realProtect(h, false))
+	mux.Handle("/loophole/methodless", auth.RequireOperator(h))
+	http.HandleFunc("POST /loophole/default-mux", h)
 	mux.Handle("POST /valid/protect-csrf", realProtect(h, true))
 	mux.Handle("POST /valid/mutation", realMutation(h))
 	mux.Handle("POST /valid/curried-override", auth.RequireOrigin(overrideRole(h)))
@@ -400,18 +432,24 @@ func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.Hand
 	idx := newPkgExprIndex(pkg)
 
 	want := map[string]struct {
-		auth bool
-		csrf bool
+		auth     bool
+		csrf     bool
+		mutating bool
 	}{
-		"POST /loophole/authenticate":    {auth: false, csrf: false},
-		"POST /loophole/origin-only":     {auth: false, csrf: true},
-		"POST /loophole/fake-protect":    {auth: false, csrf: false},
-		"POST /loophole/partial-bypass":  {auth: false, csrf: false},
-		"POST /loophole/wspost":          {auth: false, csrf: false},
-		"POST /loophole/protect-no-csrf": {auth: true, csrf: false},
-		"POST /valid/protect-csrf":       {auth: true, csrf: true},
-		"POST /valid/mutation":           {auth: true, csrf: true},
-		"POST /valid/curried-override":   {auth: true, csrf: true},
+		"POST /loophole/authenticate":         {auth: false, csrf: false, mutating: true},
+		"POST /loophole/origin-only":          {auth: false, csrf: true, mutating: true},
+		"POST /loophole/fake-protect":         {auth: false, csrf: false, mutating: true},
+		"POST /loophole/partial-bypass":       {auth: false, csrf: false, mutating: true},
+		"POST /loophole/alias-bypass":         {auth: false, csrf: false, mutating: true},
+		"POST /loophole/alias-closure-bypass": {auth: false, csrf: false, mutating: true},
+		"POST /loophole/custom-alias-bypass":  {auth: false, csrf: false, mutating: true},
+		"POST /loophole/wspost":               {auth: false, csrf: false, mutating: true},
+		"POST /loophole/protect-no-csrf":      {auth: true, csrf: false, mutating: true},
+		"/loophole/methodless":                {auth: true, csrf: false, mutating: true},
+		"POST /loophole/default-mux":          {auth: false, csrf: false, mutating: true},
+		"POST /valid/protect-csrf":            {auth: true, csrf: true, mutating: true},
+		"POST /valid/mutation":                {auth: true, csrf: true, mutating: true},
+		"POST /valid/curried-override":        {auth: true, csrf: true, mutating: true},
 	}
 
 	seen := 0
@@ -431,13 +469,219 @@ func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.Hand
 		seen++
 		gotAuth := exprHasBlockingAuth(idx, call.Args[1], nil, nil)
 		gotCSRF := exprHasCSRFWrapper(idx, call.Args[1], nil, nil)
-		if gotAuth != exp.auth || gotCSRF != exp.csrf {
-			t.Errorf("route %s: got (auth=%v, csrf=%v), want (auth=%v, csrf=%v)", pat, gotAuth, gotCSRF, exp.auth, exp.csrf)
+		gotMut := isMutatingHTTPPattern(pat)
+		if gotAuth != exp.auth || gotCSRF != exp.csrf || gotMut != exp.mutating {
+			t.Errorf("route %s: got (auth=%v, csrf=%v, mutating=%v), want (auth=%v, csrf=%v, mutating=%v)",
+				pat, gotAuth, gotCSRF, gotMut, exp.auth, exp.csrf, exp.mutating)
 		}
 		return true
 	})
 	if seen != len(want) {
 		t.Fatalf("inspected %d synthetic routes, want %d", seen, len(want))
+	}
+}
+
+type syntheticImporter struct {
+	base types.Importer
+	pkgs map[string]*types.Package
+}
+
+func (s *syntheticImporter) Import(path string) (*types.Package, error) {
+	if p, ok := s.pkgs[path]; ok {
+		return p, nil
+	}
+	return s.base.Import(path)
+}
+
+// TestArch_WriteToEffectDeadEndRejection proves via synthetic multi-package
+// type-checked Go code that:
+//  1. Mounting a dead-end /api/v1/widgets resource via a transitive route
+//     registrar in cmd/ao-control (RegisterWidgetRoutes -> rt.RegisterRoutes)
+//     does NOT count cmd/ao-control as a runtime consumer.
+//  2. Delegating CRUD handlers to 2nd-hop helpers inside api/http does NOT
+//     count those helpers as runtime consumers.
+//  3. Reading CatalogRepo.GetWorkClass inside POST /api/v1/widgets does NOT
+//     allow dead-end WidgetRepo to piggyback on CatalogRepo's live consumer.
+//  4. QueryRowContext("INSERT INTO ... RETURNING id") is classified as a write
+//     method so a dead-end INSERT...RETURNING resource also fails closed.
+func TestArch_WriteToEffectDeadEndRejection(t *testing.T) {
+	const (
+		synTenantPath = cpModulePath + "/internal/synth/store/tenant"
+		synHTTPPath   = cpModulePath + "/internal/synth/api/http"
+		synCmdPath    = cpModulePath + "/cmd/synth-control"
+	)
+
+	const tenantSrc = `package tenant
+
+import (
+	"context"
+	"database/sql"
+)
+
+type DBTX interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type WidgetRepo struct{ dbtx DBTX }
+
+func (r *WidgetRepo) CreateWidget(ctx context.Context) error {
+	_, err := r.dbtx.ExecContext(ctx, "INSERT INTO widgets (id) VALUES ($1)", "w1")
+	return err
+}
+
+func (r *WidgetRepo) ListWidgets(ctx context.Context) error {
+	rows, err := r.dbtx.QueryContext(ctx, "SELECT id FROM widgets")
+	if rows != nil {
+		_ = rows.Close()
+	}
+	return err
+}
+
+func (r *WidgetRepo) InsertWidgetAudit(ctx context.Context) error {
+	q := "INSERT INTO widget_audit (id) VALUES ($1) RETURNING id"
+	var id string
+	return r.dbtx.QueryRowContext(ctx, q, "a1").Scan(&id)
+}
+
+type CatalogRepo struct{ dbtx DBTX }
+
+func (r *CatalogRepo) GetWorkClass(ctx context.Context) error {
+	var id string
+	return r.dbtx.QueryRowContext(ctx, "SELECT id FROM workclasses").Scan(&id)
+}
+`
+
+	httpSrc := fmt.Sprintf(`package apihttp
+
+import (
+	"context"
+	"net/http"
+
+	tenant %q
+)
+
+type WidgetRouter struct {
+	widgets *tenant.WidgetRepo
+	catalog *tenant.CatalogRepo
+}
+
+func RegisterWidgetRoutes(mux *http.ServeMux, w *tenant.WidgetRepo, c *tenant.CatalogRepo) {
+	rt := &WidgetRouter{widgets: w, catalog: c}
+	rt.RegisterRoutes(mux)
+}
+
+func (rt *WidgetRouter) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v1/widgets", rt.handleCreateWidget)
+	mux.HandleFunc("GET /api/v1/widgets", rt.handleListWidgets)
+	mux.HandleFunc("POST /api/v1/widget-audits", rt.handleInsertAudit)
+}
+
+func (rt *WidgetRouter) handleCreateWidget(_ http.ResponseWriter, r *http.Request) {
+	rt.createWidgetHelper(r.Context())
+}
+
+// 2nd-hop helper inside api/http: MUST NOT count as a non-CRUD consumer.
+func (rt *WidgetRouter) createWidgetHelper(ctx context.Context) {
+	_ = rt.catalog.GetWorkClass(ctx)
+	_ = rt.widgets.CreateWidget(ctx)
+}
+
+func (rt *WidgetRouter) handleListWidgets(_ http.ResponseWriter, r *http.Request) {
+	rt.listWidgetsHelper(r.Context())
+}
+
+// 2nd-hop helper inside api/http: MUST NOT count as a non-CRUD consumer.
+func (rt *WidgetRouter) listWidgetsHelper(ctx context.Context) {
+	_ = rt.widgets.ListWidgets(ctx)
+}
+
+func (rt *WidgetRouter) handleInsertAudit(_ http.ResponseWriter, r *http.Request) {
+	_ = rt.widgets.InsertWidgetAudit(r.Context())
+}
+`, synTenantPath)
+
+	cmdSrc := fmt.Sprintf(`package main
+
+import (
+	"context"
+	"net/http"
+
+	apihttp %q
+	tenant %q
+)
+
+func wire(mux *http.ServeMux, w *tenant.WidgetRepo, c *tenant.CatalogRepo) {
+	apihttp.RegisterWidgetRoutes(mux, w, c)
+	_ = c.GetWorkClass(context.Background())
+}
+`, synHTTPPath, synTenantPath)
+
+	fset := token.NewFileSet()
+	imp := &syntheticImporter{
+		base: importer.Default(),
+		pkgs: make(map[string]*types.Package),
+	}
+	compile := func(pkgPath, filename, src string) *packages.Package {
+		t.Helper()
+		file, err := parser.ParseFile(fset, filename, src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filename, err)
+		}
+		info := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		}
+		conf := types.Config{Importer: imp}
+		tp, err := conf.Check(pkgPath, fset, []*ast.File{file}, info)
+		if err != nil {
+			t.Fatalf("typecheck %s: %v", filename, err)
+		}
+		imp.pkgs[pkgPath] = tp
+		return &packages.Package{
+			PkgPath:         pkgPath,
+			Fset:            fset,
+			Syntax:          []*ast.File{file},
+			CompiledGoFiles: []string{filename},
+			Types:           tp,
+			TypesInfo:       info,
+		}
+	}
+
+	tenantPkg := compile(synTenantPath, "tenant.go", tenantSrc)
+	httpPkg := compile(synHTTPPath, "widgets_routes.go", httpSrc)
+	cmdPkg := compile(synCmdPath, "control.go", cmdSrc)
+
+	known := indexTenantRepoMethods(tenantPkg)
+	if !known["WidgetRepo.InsertWidgetAudit"].isWrite {
+		t.Fatal("expected WidgetRepo.InsertWidgetAudit (QueryRowContext INSERT...RETURNING) to be classified as isWrite=true")
+	}
+	if known["WidgetRepo.ListWidgets"].isWrite {
+		t.Fatal("expected WidgetRepo.ListWidgets (SELECT) to be classified as isWrite=false")
+	}
+
+	discovered, violations := runWriteToEffectAudit(
+		[]*packages.Package{tenantPkg, httpPkg, cmdPkg},
+		httpPkg, nil, tenantPkg,
+		known,
+		map[string]string{},
+	)
+	if _, ok := discovered["widgets"]; !ok {
+		t.Fatalf("expected synthetic resource 'widgets' to be discovered, got %v", sortedKeys(discovered))
+	}
+	if _, ok := discovered["widget_audits"]; !ok {
+		t.Fatalf("expected synthetic resource 'widget_audits' to be discovered, got %v", sortedKeys(discovered))
+	}
+
+	joined := strings.Join(violations, "\n")
+	if !strings.Contains(joined, "dead-end Control API resource widgets") {
+		t.Fatalf("expected dead-end rejection for 'widgets' (despite RegisterWidgetRoutes in cmd, 2nd-hop helpers, and CatalogRepo.GetWorkClass), got violations:\n%s", joined)
+	}
+	if !strings.Contains(joined, "dead-end Control API resource widget_audits") {
+		t.Fatalf("expected dead-end rejection for 'widget_audits' (INSERT...RETURNING via QueryRowContext), got violations:\n%s", joined)
 	}
 }
 

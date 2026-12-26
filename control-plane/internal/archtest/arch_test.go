@@ -232,19 +232,7 @@ func TestArch_WriteToEffectNoDeadEndCatalogResources(t *testing.T) {
 		t.Fatal("discovered 0 exported *Repo methods in store/tenant")
 	}
 
-	traversalPkgs := []*packages.Package{httpPkg}
-	if svcPkg != nil {
-		traversalPkgs = append(traversalPkgs, svcPkg)
-	}
-	allDecls := make(map[*types.Func]*ast.FuncDecl)
-	pkgByPath := make(map[string]*packages.Package)
-	for _, p := range traversalPkgs {
-		pkgByPath[p.PkgPath] = p
-		maps.Copy(allDecls, indexFuncDecls(p))
-	}
-	ifaceImpls := buildInterfaceMethodImpls(pkgs, traversalPkgs)
-
-	discovered := discoverAPIv1WriteResources(httpPkg, pkgByPath, allDecls, ifaceImpls, knownRepoMethods)
+	discovered, violations := runWriteToEffectAudit(pkgs, httpPkg, svcPkg, tenantPkg, knownRepoMethods, trackedWriteToEffectGaps)
 	if len(discovered) == 0 {
 		t.Fatal("discovered 0 write-capable /api/v1/* tenant resources in api/http; route discovery failed")
 	}
@@ -271,65 +259,6 @@ func TestArch_WriteToEffectNoDeadEndCatalogResources(t *testing.T) {
 		}
 	}
 
-	// Build structural map of CRUD handler functions per resource so CRUD
-	// plumbing for resource R can never count as a runtime consumer of R.
-	consumersByMethod := findRuntimeRepoMethodConsumers(pkgs, httpPkg, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, discovered)
-
-	var violations []string
-	for _, resource := range sortedKeys(discovered) {
-		res := discovered[resource]
-		if len(res.methods) == 0 {
-			violations = append(violations, "resource "+resource+" has no discovered repository method calls")
-			continue
-		}
-		readConsumerSet := make(map[string]struct{})
-		writeConsumerSet := make(map[string]struct{})
-		for m := range res.methods {
-			info := knownRepoMethods[m]
-			for loc := range consumersByMethod[m] {
-				if res.crudHandlerLocs[loc] {
-					continue
-				}
-				if info.isWrite {
-					writeConsumerSet[loc] = struct{}{}
-				} else {
-					readConsumerSet[loc] = struct{}{}
-				}
-			}
-		}
-		readConsumers := sortedKeys(readConsumerSet)
-		writeConsumers := sortedKeys(writeConsumerSet)
-		effectiveConsumers := readConsumers
-		if appendOnlyLedgerResources[resource] {
-			merged := make(map[string]struct{}, len(readConsumerSet)+len(writeConsumerSet))
-			maps.Copy(merged, readConsumerSet)
-			maps.Copy(merged, writeConsumerSet)
-			effectiveConsumers = sortedKeys(merged)
-		}
-
-		_, isTrackedGap := trackedWriteToEffectGaps[resource]
-		switch {
-		case len(effectiveConsumers) == 0 && !isTrackedGap:
-			detail := "ZERO non-CRUD runtime read/enforcement consumers"
-			if len(writeConsumers) > 0 && !appendOnlyLedgerResources[resource] {
-				detail = "ONLY write-only runtime callers (" + strings.Join(writeConsumers, ", ") + ") and ZERO non-CRUD runtime read/enforcement consumers"
-			}
-			violations = append(violations,
-				"dead-end Control API resource "+resource+" calls "+strings.Join(sortedKeys(res.methods), ", ")+
-					" in CRUD handlers but has "+detail+" under control-plane/")
-		case len(effectiveConsumers) > 0 && isTrackedGap:
-			violations = append(violations,
-				"stale trackedWriteToEffectGaps entry "+resource+": live runtime consumers now exist ("+
-					strings.Join(effectiveConsumers, ", ")+"); remove it from trackedWriteToEffectGaps and .ael/system.k")
-		}
-	}
-
-	for gap := range trackedWriteToEffectGaps {
-		if _, ok := discovered[gap]; !ok {
-			violations = append(violations, "orphan trackedWriteToEffectGaps entry "+gap+" does not match any Control API resource")
-		}
-	}
-
 	if len(violations) > 0 {
 		t.Fatalf("Write-to-Effect structural audit failed:\n- %s", strings.Join(violations, "\n- "))
 	}
@@ -352,6 +281,165 @@ func TestArch_WriteToEffectNoDeadEndCatalogResources(t *testing.T) {
 			t.Fatalf("expected 3 audit violations (dead_end, stale now_wired, orphan_gap), got %d: %v", len(errs), errs)
 		}
 	})
+
+	t.Run("DMLReturningClassifiedAsWrite", func(t *testing.T) {
+		for _, wantWrite := range []string{
+			"ApprovalRepo.InsertApprovalAudit",
+			"SessionRepo.AppendSessionEvent",
+			"ApprovalRepo.ResolveGate",
+		} {
+			info, ok := knownRepoMethods[wantWrite]
+			if !ok {
+				t.Fatalf("expected tenant repo method %s to be discovered", wantWrite)
+			}
+			if !info.isWrite {
+				t.Errorf("%s uses QueryRowContext INSERT...RETURNING and MUST be classified as isWrite=true", wantWrite)
+			}
+		}
+		for _, wantRead := range []string{
+			"CatalogRepo.ListProviderRoutes",
+			"CatalogRepo.GetFlow",
+			"ApprovalRepo.ListApprovalAudit",
+			"SessionRepo.ListSessionEvents",
+		} {
+			info, ok := knownRepoMethods[wantRead]
+			if !ok {
+				t.Fatalf("expected tenant repo method %s to be discovered", wantRead)
+			}
+			if info.isWrite {
+				t.Errorf("%s is a pure SELECT query and MUST be classified as isWrite=false", wantRead)
+			}
+		}
+	})
+}
+
+func runWriteToEffectAudit(
+	pkgs []*packages.Package,
+	httpPkg, svcPkg, tenantPkg *packages.Package,
+	knownRepoMethods map[string]repoMethodInfo,
+	trackedGaps map[string]string,
+) (map[string]*discoveredAPIResource, []string) {
+	traversalPkgs := []*packages.Package{httpPkg}
+	if svcPkg != nil {
+		traversalPkgs = append(traversalPkgs, svcPkg)
+	}
+	allDecls := make(map[*types.Func]*ast.FuncDecl)
+	pkgByPath := make(map[string]*packages.Package)
+	for _, p := range traversalPkgs {
+		pkgByPath[p.PkgPath] = p
+		maps.Copy(allDecls, indexFuncDecls(p))
+	}
+	ifaceImpls := buildInterfaceMethodImpls(pkgs, traversalPkgs)
+
+	routeRegistrars := detectRouteRegistrars(httpPkg)
+	discovered, nonCRUDRouteHandlers := discoverAPIv1WriteResources(httpPkg, tenantPkg.PkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods)
+
+	consumersByMethod := findRuntimeRepoMethodConsumers(
+		pkgs, httpPkg, svcPkg, tenantPkg,
+		pkgByPath, allDecls, ifaceImpls, knownRepoMethods,
+		routeRegistrars, discovered, nonCRUDRouteHandlers,
+	)
+
+	var violations []string
+	for _, resource := range sortedKeys(discovered) {
+		res := discovered[resource]
+		if len(res.methods) == 0 {
+			violations = append(violations, "resource "+resource+" has no discovered repository method calls")
+			continue
+		}
+
+		// Determine every *Repo type mutated by this resource's routes so a
+		// dead-end resource cannot piggyback on a read-only validation call
+		// against another repo (e.g. CatalogRepo.GetWorkClass).
+		mutatedRepos := make(map[string]bool)
+		for m := range res.methods {
+			if info, ok := knownRepoMethods[m]; ok && info.isWrite {
+				mutatedRepos[info.repo] = true
+			}
+		}
+
+		var missingRepos []string
+		var anyEffectiveConsumers []string
+		for _, repoName := range sortedKeys(mutatedRepos) {
+			readConsumerSet := make(map[string]struct{})
+			writeConsumerSet := make(map[string]struct{})
+
+			// Collect methods on repoName called by this resource.
+			hasReadMethodInResource := false
+			for m := range res.methods {
+				info := knownRepoMethods[m]
+				if info.repo != repoName {
+					continue
+				}
+				if !info.isWrite {
+					hasReadMethodInResource = true
+				}
+				for loc := range consumersByMethod[m] {
+					if res.crudHandlerLocs[loc] {
+						continue
+					}
+					if info.isWrite {
+						writeConsumerSet[loc] = struct{}{}
+					} else {
+						readConsumerSet[loc] = struct{}{}
+					}
+				}
+			}
+			// If a resource only calls write methods on repoName (e.g.
+			// POST /api/v1/sessions/{id}/escalate -> ExecutionRepo.CreateAttentionItem
+			// without its own GET attention_items route), check if ANY read
+			// method on repoName has a live non-CRUD runtime consumer.
+			if !hasReadMethodInResource && len(readConsumerSet) == 0 {
+				for m, info := range knownRepoMethods {
+					if info.repo != repoName || info.isWrite {
+						continue
+					}
+					for loc := range consumersByMethod[m] {
+						if !res.crudHandlerLocs[loc] {
+							readConsumerSet[loc] = struct{}{}
+						}
+					}
+				}
+			}
+
+			effectiveSet := readConsumerSet
+			if appendOnlyLedgerResources[resource] {
+				merged := make(map[string]struct{}, len(readConsumerSet)+len(writeConsumerSet))
+				maps.Copy(merged, readConsumerSet)
+				maps.Copy(merged, writeConsumerSet)
+				effectiveSet = merged
+			}
+			if len(effectiveSet) == 0 {
+				detail := repoName + " (ZERO non-CRUD runtime read/enforcement consumers)"
+				if len(writeConsumerSet) > 0 && !appendOnlyLedgerResources[resource] {
+					detail = repoName + " (ONLY write-only runtime callers: " + strings.Join(sortedKeys(writeConsumerSet), ", ") + ")"
+				}
+				missingRepos = append(missingRepos, detail)
+			} else {
+				anyEffectiveConsumers = append(anyEffectiveConsumers, sortedKeys(effectiveSet)...)
+			}
+		}
+
+		_, isTrackedGap := trackedGaps[resource]
+		switch {
+		case len(missingRepos) > 0 && !isTrackedGap:
+			violations = append(violations,
+				"dead-end Control API resource "+resource+" calls "+strings.Join(sortedKeys(res.methods), ", ")+
+					" in CRUD handlers but lacks live runtime consumer for mutated repo(s): "+strings.Join(missingRepos, "; "))
+		case len(missingRepos) == 0 && len(anyEffectiveConsumers) > 0 && isTrackedGap:
+			violations = append(violations,
+				"stale trackedWriteToEffectGaps entry "+resource+": live runtime consumers now exist ("+
+					strings.Join(anyEffectiveConsumers, ", ")+"); remove it from trackedWriteToEffectGaps and .ael/system.k")
+		}
+	}
+
+	for gap := range trackedGaps {
+		if _, ok := discovered[gap]; !ok {
+			violations = append(violations, "orphan trackedWriteToEffectGaps entry "+gap+" does not match any Control API resource")
+		}
+	}
+
+	return discovered, violations
 }
 
 func evaluateWriteToEffectAudit(consumersByResource map[string][]string, trackedGaps map[string]string) []string {
@@ -380,14 +468,98 @@ type discoveredAPIResource struct {
 	crudHandlerLocs  map[string]bool
 }
 
+// detectRouteRegistrars discovers ALL route registration functions in httpPkg,
+// including both direct ServeMux callers (e.g. RegisterCatalogRoutes,
+// router.RegisterRoutes) and transitive wrapper registrars (e.g.
+// RegisterInteractiveSessionRoutes, RegisterProviderAuthRoutes,
+// Authenticator.RegisterAuthRoutes).
+func detectRouteRegistrars(httpPkg *packages.Package) map[*types.Func]bool {
+	registrars := make(map[*types.Func]bool)
+	for _, file := range httpPkg.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			hasMuxReg := false
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if hasMuxReg {
+					return false
+				}
+				if call, ok := n.(*ast.CallExpr); ok && isServeMuxRegistration(httpPkg.TypesInfo, call) {
+					hasMuxReg = true
+					return false
+				}
+				return true
+			})
+			if hasMuxReg {
+				if fn, ok := httpPkg.TypesInfo.Defs[fd.Name].(*types.Func); ok {
+					registrars[fn] = true
+				}
+			}
+		}
+	}
+
+	// Fixed-point expand: any function in httpPkg calling a route registrar is
+	// itself a route registrar (e.g. RegisterInteractiveSessionRoutes ->
+	// rt.RegisterRoutes).
+	for {
+		changed := false
+		for _, file := range httpPkg.Syntax {
+			for _, decl := range file.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Body == nil {
+					continue
+				}
+				fn, ok := httpPkg.TypesInfo.Defs[fd.Name].(*types.Func)
+				if !ok || registrars[fn] {
+					continue
+				}
+				callsRegistrar := false
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					if callsRegistrar {
+						return false
+					}
+					switch node := n.(type) {
+					case *ast.SelectorExpr:
+						if sel := httpPkg.TypesInfo.Selections[node]; sel != nil {
+							if callee, ok := sel.Obj().(*types.Func); ok && registrars[callee] {
+								callsRegistrar = true
+								return false
+							}
+						}
+					case *ast.Ident:
+						if callee, ok := httpPkg.TypesInfo.Uses[node].(*types.Func); ok && registrars[callee] {
+							callsRegistrar = true
+							return false
+						}
+					}
+					return true
+				})
+				if callsRegistrar {
+					registrars[fn] = true
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return registrars
+}
+
 func discoverAPIv1WriteResources(
 	httpPkg *packages.Package,
+	tenantPkgPath string,
 	pkgByPath map[string]*packages.Package,
 	allDecls map[*types.Func]*ast.FuncDecl,
 	ifaceImpls map[*types.Func][]*types.Func,
 	knownRepoMethods map[string]repoMethodInfo,
-) map[string]*discoveredAPIResource {
+) (map[string]*discoveredAPIResource, map[*types.Func]bool) {
 	allResources := make(map[string]*discoveredAPIResource)
+	allRouteHandlers := make(map[*types.Func]bool)
+	httpPkgPath := httpPkg.PkgPath
 
 	for i, file := range httpPkg.Syntax {
 		base := ""
@@ -402,6 +574,10 @@ func discoverAPIv1WriteResources(
 			pattern, ok := evalStringConstant(httpPkg.TypesInfo, call.Args[0])
 			if !ok {
 				return true
+			}
+			handlers := extractReferencedPkgFuncs(httpPkg.TypesInfo, httpPkgPath, call.Args[1])
+			for _, fn := range handlers {
+				allRouteHandlers[fn] = true
 			}
 			resource, tracked := classifyAPIv1Resource(pattern)
 			if !tracked {
@@ -424,30 +600,48 @@ func discoverAPIv1WriteResources(
 			// and walk transitively across api/http and api/service (multi-hop +
 			// interface implementations) with a visited set.
 			visited := make(map[*types.Func]bool)
-			for _, fn := range extractReferencedAPIHTTPFuncs(httpPkg.TypesInfo, call.Args[1]) {
+			for _, fn := range handlers {
 				res.crudHandlers[fn] = true
-				res.crudHandlerLocs[apiHTTPPkgPath+":"+funcLocationTag(httpPkg, fn)] = true
-				collectTenantRepoMethodsTransitive(fn, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, res.methods)
+				res.crudHandlerLocs[httpPkgPath+":"+funcLocationTag(httpPkg, fn)] = true
+				collectTenantRepoMethodsTransitive(fn, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, res.methods)
 			}
 			// Also inspect inline func literals directly inside the route registration.
-			collectTenantRepoMethodsInNode(httpPkg.TypesInfo, call.Args[1], pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, res.methods)
+			collectTenantRepoMethodsInNode(httpPkg.TypesInfo, call.Args[1], tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, res.methods)
 			if base != "" {
-				res.crudHandlerLocs[apiHTTPPkgPath+":"+base+":<inline>"] = true
+				res.crudHandlerLocs[httpPkgPath+":"+base+":<inline>"] = true
 			}
 			return true
 		})
 	}
 
 	// Keep only /api/v1/* resources that have at least one mutating route AND
-	// actually touch a persisted tenant *Repo (ignoring read-only views and
+	// actually mutate a persisted tenant *Repo (ignoring read-only views and
 	// non-tenant-store endpoints like /api/v1/tenants or /api/v1/telemetry/*).
 	out := make(map[string]*discoveredAPIResource)
+	crudHandlers := make(map[*types.Func]bool)
 	for name, res := range allResources {
-		if res.hasMutatingRoute && len(res.methods) > 0 {
+		hasWriteMethod := false
+		for m := range res.methods {
+			if info, ok := knownRepoMethods[m]; ok && info.isWrite {
+				hasWriteMethod = true
+				break
+			}
+		}
+		if res.hasMutatingRoute && hasWriteMethod {
 			out[name] = res
+			for fn := range res.crudHandlers {
+				crudHandlers[fn] = true
+			}
 		}
 	}
-	return out
+
+	nonCRUDRouteHandlers := make(map[*types.Func]bool)
+	for fn := range allRouteHandlers {
+		if !crudHandlers[fn] {
+			nonCRUDRouteHandlers[fn] = true
+		}
+	}
+	return out, nonCRUDRouteHandlers
 }
 
 func classifyAPIv1Resource(pattern string) (string, bool) {
@@ -477,13 +671,13 @@ func classifyAPIv1Resource(pattern string) (string, bool) {
 	return strings.ReplaceAll(seg, "-", "_"), true
 }
 
-func extractReferencedAPIHTTPFuncs(info *types.Info, expr ast.Expr) []*types.Func {
+func extractReferencedPkgFuncs(info *types.Info, targetPkgPath string, expr ast.Expr) []*types.Func {
 	var out []*types.Func
 	ast.Inspect(expr, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.SelectorExpr:
 			if sel := info.Selections[node]; sel != nil {
-				if fn, ok := sel.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
+				if fn, ok := sel.Obj().(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == targetPkgPath {
 					if _, isAuth := authenticatorMethodName(info, node); isAuth {
 						return true
 					}
@@ -491,7 +685,7 @@ func extractReferencedAPIHTTPFuncs(info *types.Info, expr ast.Expr) []*types.Fun
 				}
 			}
 		case *ast.Ident:
-			if fn, ok := info.Uses[node].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == apiHTTPPkgPath {
+			if fn, ok := info.Uses[node].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == targetPkgPath {
 				out = append(out, fn)
 			}
 		}
@@ -502,6 +696,7 @@ func extractReferencedAPIHTTPFuncs(info *types.Info, expr ast.Expr) []*types.Fun
 
 func collectTenantRepoMethodsTransitive(
 	fn *types.Func,
+	tenantPkgPath string,
 	pkgByPath map[string]*packages.Package,
 	allDecls map[*types.Func]*ast.FuncDecl,
 	ifaceImpls map[*types.Func][]*types.Func,
@@ -521,12 +716,13 @@ func collectTenantRepoMethodsTransitive(
 	if pkg == nil {
 		return
 	}
-	collectTenantRepoMethodsInNode(pkg.TypesInfo, decl.Body, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+	collectTenantRepoMethodsInNode(pkg.TypesInfo, decl.Body, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 }
 
 func collectTenantRepoMethodsInNode(
 	info *types.Info,
 	root ast.Node,
+	tenantPkgPath string,
 	pkgByPath map[string]*packages.Package,
 	allDecls map[*types.Func]*ast.FuncDecl,
 	ifaceImpls map[*types.Func][]*types.Func,
@@ -540,7 +736,7 @@ func collectTenantRepoMethodsInNode(
 	ast.Inspect(root, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CallExpr:
-			if key, ok := resolvedTenantRepoMethod(info, node, knownRepoMethods); ok {
+			if key, ok := resolvedTenantRepoMethod(info, node, tenantPkgPath, knownRepoMethods); ok {
 				out[key] = struct{}{}
 				return true
 			}
@@ -548,14 +744,14 @@ func collectTenantRepoMethodsInNode(
 			// Handles both direct method calls and method values (e.g. wcResolver.ResolveCatalog).
 			if sel := info.Selections[node]; sel != nil {
 				if callee, ok := sel.Obj().(*types.Func); ok {
-					followCalleeFunc(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+					followCalleeFunc(callee, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 				}
 			} else if callee, ok := info.Uses[node.Sel].(*types.Func); ok {
-				followCalleeFunc(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+				followCalleeFunc(callee, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 			}
 		case *ast.Ident:
 			if callee, ok := info.Uses[node].(*types.Func); ok {
-				followCalleeFunc(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+				followCalleeFunc(callee, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 			}
 		}
 		return true
@@ -564,6 +760,7 @@ func collectTenantRepoMethodsInNode(
 
 func followCalleeFunc(
 	callee *types.Func,
+	tenantPkgPath string,
 	pkgByPath map[string]*packages.Package,
 	allDecls map[*types.Func]*ast.FuncDecl,
 	ifaceImpls map[*types.Func][]*types.Func,
@@ -575,11 +772,11 @@ func followCalleeFunc(
 		return
 	}
 	if _, inTarget := pkgByPath[callee.Pkg().Path()]; inTarget {
-		collectTenantRepoMethodsTransitive(callee, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+		collectTenantRepoMethodsTransitive(callee, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 	}
 	if impls := ifaceImpls[callee]; len(impls) > 0 {
 		for _, implFn := range impls {
-			collectTenantRepoMethodsTransitive(implFn, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
+			collectTenantRepoMethodsTransitive(implFn, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, out)
 		}
 	}
 }
@@ -591,23 +788,28 @@ func funcLocationTag(pkg *packages.Package, fn *types.Func) string {
 
 // findRuntimeRepoMethodConsumers discovers live non-CRUD runtime consumers of
 // tenant repo methods across all control-plane packages:
-//   - Non-CRUD runtime packages (cmd/ao-control, egress, acpgateway, workstream,
-//     dispatcher, cirehearsal, romcp, bundles, tokens, etc.) are walked
-//     transitively through api/service and api/http helpers and interfaces.
-//   - api/service methods are NOT standalone roots (so pure CRUD services like
-//     CatalogService/OnboardingService never count unless called from a live
-//     non-CRUD runtime caller).
-//   - Inside api/http itself, every top-level function/method is attributed by
-//     its exact symbol location; each resource excludes its own registered CRUD
-//     handlers structurally (zero hardcoded filenames).
+//   - Route registrars (including transitive wrapper registrars like
+//     RegisterInteractiveSessionRoutes / RegisterProviderAuthRoutes) and ALL
+//     CRUD route handlers are pre-seeded in a blocked set so walking
+//     cmd/ao-control NEVER descends through route registration into CRUD
+//     handlers or 2nd-hop CRUD helpers.
+//   - api/service methods are NOT standalone roots (pure CRUD services only
+//     count when called from a live non-CRUD runtime caller).
+//   - Inside api/http itself, ONLY verified non-CRUD entrypoints (non-CRUD
+//     read-only routes like GET /api/v1/models or GET /api/v1/deliveries, plus
+//     background/runtime methods reachable from non-CRUD packages) are walked,
+//     and any 2nd/N-th-hop helper whose callers are exclusively CRUD handlers
+//     never counts as a runtime consumer.
 func findRuntimeRepoMethodConsumers(
 	pkgs []*packages.Package,
-	httpPkg *packages.Package,
+	httpPkg, svcPkg, tenantPkg *packages.Package,
 	pkgByPath map[string]*packages.Package,
 	allDecls map[*types.Func]*ast.FuncDecl,
 	ifaceImpls map[*types.Func][]*types.Func,
 	knownRepoMethods map[string]repoMethodInfo,
+	routeRegistrars map[*types.Func]bool,
 	discovered map[string]*discoveredAPIResource,
+	nonCRUDRouteHandlers map[*types.Func]bool,
 ) map[string]map[string]struct{} {
 	consumers := make(map[string]map[string]struct{})
 	addConsumer := func(methodKey, loc string) {
@@ -619,93 +821,80 @@ func findRuntimeRepoMethodConsumers(
 		locs[loc] = struct{}{}
 	}
 
-	// Build set of ALL api/http route registration functions (Register*Routes)
-	// so route-wiring boilerplate itself never counts as a consumer.
-	routeRegistrars := make(map[*types.Func]bool)
-	for _, file := range httpPkg.Syntax {
-		for _, decl := range file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			hasMuxReg := false
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				if hasMuxReg {
-					return false
-				}
-				if call, ok := n.(*ast.CallExpr); ok && isServeMuxRegistration(httpPkg.TypesInfo, call) {
-					hasMuxReg = true
-					return false
-				}
-				return true
-			})
-			if hasMuxReg {
-				if fn, ok := httpPkg.TypesInfo.Defs[fd.Name].(*types.Func); ok {
-					routeRegistrars[fn] = true
-				}
-			}
-		}
-	}
-
-	// Build a set of all CRUD handlers across ALL discovered /api/v1/* resources
-	// so a CRUD handler on one resource (e.g. onboarding bootstrap) does not
-	// accidentally act as a runtime consumer of catalog tables.
-	allCRUDHandlers := make(map[*types.Func]bool)
+	// Build the blocked set: every route registrar + every CRUD handler across
+	// all discovered write-capable /api/v1/* resources.
+	blocked := make(map[*types.Func]bool, len(routeRegistrars))
+	maps.Copy(blocked, routeRegistrars)
 	for _, res := range discovered {
 		for fn := range res.crudHandlers {
-			allCRUDHandlers[fn] = true
+			blocked[fn] = true
 		}
 	}
 
+	newSeededVisited := func() map[*types.Func]bool {
+		v := make(map[*types.Func]bool, len(blocked))
+		maps.Copy(v, blocked)
+		return v
+	}
+
+	tenantPkgPath := tenantPkg.PkgPath
+	httpPkgPath := httpPkg.PkgPath
+	svcPkgPath := ""
+	if svcPkg != nil {
+		svcPkgPath = svcPkg.PkgPath
+	}
+
+	// 1. Walk non-CRUD runtime packages (cmd/ao-control, egress, acpgateway,
+	// workstream, dispatcher, cirehearsal, romcp, bundles, tokens, etc.),
+	// blocking descent into all route registrars and CRUD handlers.
 	for _, pkg := range pkgs {
 		if pkg.PkgPath == apiStorePkgPath ||
 			strings.HasPrefix(pkg.PkgPath, apiStorePkgPath+"/") ||
-			pkg.PkgPath == apiServicePath ||
-			strings.HasPrefix(pkg.PkgPath, apiServicePath+"/") ||
+			pkg.PkgPath == tenantPkgPath ||
+			pkg.PkgPath == httpPkgPath ||
+			(svcPkgPath != "" && (pkg.PkgPath == svcPkgPath || strings.HasPrefix(pkg.PkgPath, svcPkgPath+"/"))) ||
 			pkg.PkgPath == cpModulePath+"/internal/e2e" ||
 			pkg.PkgPath == cpModulePath+"/internal/aocli" {
 			continue
 		}
-
-		if pkg.PkgPath == apiHTTPPkgPath {
-			for _, file := range pkg.Syntax {
-				for _, decl := range file.Decls {
-					fd, ok := decl.(*ast.FuncDecl)
-					if !ok || fd.Body == nil {
-						continue
-					}
-					fn, ok := pkg.TypesInfo.Defs[fd.Name].(*types.Func)
-					if !ok || routeRegistrars[fn] || allCRUDHandlers[fn] {
-						continue
-					}
-					reached := make(map[string]struct{})
-					visited := map[*types.Func]bool{fn: true}
-					collectTenantRepoMethodsInNode(pkg.TypesInfo, fd.Body, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, reached)
-					loc := pkg.PkgPath + ":" + funcLocationTag(pkg, fn)
-					for m := range reached {
-						addConsumer(m, loc)
-					}
-				}
-			}
-			continue
-		}
-
-		// Non-CRUD runtime packages (cmd/ao-control, egress, acpgateway,
-		// workstream, dispatcher, cirehearsal, romcp, bundles, tokens, etc.).
 		for i, file := range pkg.Syntax {
 			base := ""
 			if i < len(pkg.CompiledGoFiles) {
 				base = filepath.Base(pkg.CompiledGoFiles[i])
 			}
 			reached := make(map[string]struct{})
-			visited := make(map[*types.Func]bool)
-			collectTenantRepoMethodsInNode(pkg.TypesInfo, file, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, reached)
+			visited := newSeededVisited()
+			collectTenantRepoMethodsInNode(pkg.TypesInfo, file, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, reached)
 			loc := pkg.PkgPath + ":" + base
 			for m := range reached {
 				addConsumer(m, loc)
 			}
 		}
 	}
+
+	// 2. Walk verified non-CRUD read-only route handlers inside api/http
+	// (e.g. GET /api/v1/models -> ConnectionRepo.ListProviderConnections,
+	// GET /api/v1/deliveries -> ForgeRepo.ListForgeSyncStates,
+	// GET /api/projects/{slug}/graph -> WorkRepo/ExecutionRepo/CatalogRepo),
+	// still blocking descent into any route registrar or CRUD handler.
+	for fn := range nonCRUDRouteHandlers {
+		if blocked[fn] {
+			continue
+		}
+		decl := allDecls[fn]
+		if decl == nil || decl.Body == nil {
+			continue
+		}
+		reached := make(map[string]struct{})
+		visited := newSeededVisited()
+		visited[fn] = true
+		collectTenantRepoMethodsInNode(httpPkg.TypesInfo, decl.Body, tenantPkgPath, pkgByPath, allDecls, ifaceImpls, knownRepoMethods, visited, reached)
+		loc := httpPkgPath + ":" + funcLocationTag(httpPkg, fn)
+		for m := range reached {
+			addConsumer(m, loc)
+		}
+	}
+
 	return consumers
 }
 
