@@ -10,6 +10,21 @@ Read [`PRODUCT.md`](PRODUCT.md) before designing, implementing, or reviewing cha
 - **Write-to-Effect / No Dead-End Control Tables:** Only mark a persisted control-plane catalog, routing, credential, quota, or policy entity (`provider_routes`, `user_provider_connections`, `workclasses`, `quotas`, `flows`, etc.) as complete when both the typed whole-program Go AST dead-end detector (`make arch-test`, `control-plane/internal/archtest/arch_test.go`) confirms a live non-CRUD runtime consumer **and** a behavioral two-tenant Godog feature scenario (`control-plane/features/*.feature`, `make features`) proves that mutating it through the Control API changes live execution (`cp_egress`, `acp_gateway`, `workstream`, `ForgeSync`, `worker-daemon`) and stays isolated across tenants (never CRUD-read-back-only checks; both architecture tests and feature specs are `CODEOWNERS`-gated and BLAKE3-pinned in `.ael/ael.pins`).
 - **Injectable Core Services, In-Process Admin & Always Multi-Tenant:** Domain business logic belongs in DI-injectable core services (`control-plane/internal/api/service`, forbidding `net/http` and `api_http`) shared by thin HTTP controllers (`control-plane/internal/api/http`) and dedicated in-process server admin commands (`control-plane/internal/admin` for `ao-control install`, forbidding `net/http` and `api_http`). The platform is always multi-tenant (no `MultiTenant` mode toggle or `if !MultiTenant` static fallbacks); the sole immutable `is_platform_admin = TRUE` superadmin platform tenant is created pre-HTTP via `ao-control install` (never seeded in migrations); and the remote `ao` CLI reads defaults from `$XDG_CONFIG_HOME/ao/config.yml`.
 - Both coding and review agents must check changes against those 12 invariants (framework-first extensibility, clean decoupled interfaces, DRY/injectable core services/single configuration plane, always multi-tenant & self-hostable neutrality, compute vs. domain separation, zero-credential sandboxes & Credential Proxy egress, separated Identity & Credential Provider, defense-in-depth multi-tenant isolation across persistence and dataplane, fail-closed policy & write-to-effect wiring & custody split, single durable orchestrator & capability placement, lean modular-monolith role isolation, and headless API-first / provider & tool agnosticism / correlated observability) before proposing or approving work.
+- **Adversarial Review Counterpart:** Reviewing agents MUST execute the rubric in [`docs/REVIEW_BASELINE.md`](docs/REVIEW_BASELINE.md) (`CODEOWNERS`-protected) in addition to CI checks.
+
+## Coding Agent Golden Paths
+
+Never invent a parallel pattern when one of these canonical paths applies:
+
+| Task | Golden Path (Do This) | Never Do This |
+|---|---|---|
+| **New feature or HTTP endpoint** | Put domain logic and persistence orchestration in `control-plane/internal/api/service` (DI-injectable, zero `net/http`, zero `api_http`). Expose a thin controller in `control-plane/internal/api/http` wrapped in verified auth + CSRF middleware (`Authenticator.Protect(...)` / typed tenant router), bounded JSON decoding returning `413` on overflow, and the single domain error mapper. Put pre-HTTP server admin commands in `control-plane/internal/admin` calling `api/service` directly. | Direct `store.Read`/`store.WithTx` or business rules in `api/http`; unauthenticated or CSRF-exempt mutating cookie routes; returning raw `err.Error()` on HTTP `500`; importing `net/http` from `api/service` or `internal/admin`. |
+| **Outbound HTTP call** | Use `pkg/httpx.NewOutboundClient` (or, before Phase 1 lands, an explicit `http.Transport` with post-DNS `DialContext` IP filtering blocking loopback/RFC1918/link-local/metadata unless explicitly allowlisted, explicit `CheckRedirect` policy, TLS `MinVersion >= 1.2`, and explicit timeouts). | `http.DefaultClient`, `http.DefaultTransport`, `http.Get`/`http.Post`, bare `&http.Client{}`, IP-literal-only SSRF checks vulnerable to DNS rebinding, or default redirect following on credentialed requests. |
+| **Secrets, tokens, API keys, passwords** | Store in `pkg/secret.Secret` (self-redacting `slog.LogValuer`/`Stringer`/`Marshaler` with explicit `.Expose()`) and scrub upstream errors through the shared redactor. Keep raw credentials strictly behind Control Plane Egress → unmodified `nono`. | Bare `string` credential fields, logging raw tokens/headers/upstream error bodies, or passing raw secrets into Workers or Sandboxes. |
+| **New DB table or SQL migration** | Add paired Postgres + SQLite migrations with `tenant_id NOT NULL`, composite `(tenant_id, ...)` PK/FKs, `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` (verified under a `NOSUPERUSER NOBYPASSRLS` role), and `BEFORE UPDATE`/`BEFORE DELETE`/`BEFORE TRUNCATE` triggers for append-only tables. Wire a live non-CRUD runtime consumer and a two-tenant Godog scenario (`control-plane/features/*.feature`) proving Write-to-Effect. | Dead-end CRUD tables with no runtime consumer, missing RLS or `BEFORE TRUNCATE`, `SECURITY DEFINER` cross-tenant existence oracles, or CRUD-read-back-only "proofs". |
+| **Multi-tenant caches, locks, breakers & config** | Key every map, cache, pool, semaphore, OAuth/SigV4 cache, and circuit breaker by `tenantID` (plus `principal` for `personal` scope). Release mutexes before DB/network I/O. Keep one always-multi-tenant DB-backed config path. | `MultiTenant`/`RequireTenant`/`DefaultTenantID` toggles, `if !MultiTenant` fallbacks, global cross-tenant breakers/semaphores, or holding a global mutex across tenant network I/O. |
+| **Async / background goroutines** | Bind every goroutine to a parent shutdown `context.Context`, track it with `errgroup.Group` or `sync.WaitGroup`, and include panic recovery and bounded drain on shutdown. | Untracked `go func()` inside HTTP handlers, `context.WithoutCancel`, or unbounded lock/map growth without eviction. |
+| **Lint & test hygiene** | Fix root causes cleanly. If a `//nolint` is genuinely unavoidable, specify the exact linter and rule ID (e.g., `//nolint:gosec // G204: ...`) with a concise justification. | Blanket `//nolint`, `_ =` swallowing meaningful errors, weakening `.golangci.yml`/`arch_test.go`, or un-gated `t.Skip` hiding missing DB/integration tests. |
 
 ## Repository Boundaries
 
@@ -30,10 +45,35 @@ Follow the canonical four-repository boundary contract in `ortus-nova-specs/BOUN
 make test
 make lint                          # includes make arch-test + make ael-check (set AEL_ALLOW_SPEC_EDIT=1 on Stage 1 .ael/ PRs)
 make -C control-plane test
-make ael-check                     # ael check --strict + ael vet --fail-on all + diff-coverage ratchet
+make ael-check                     # ael check --strict + ael vet --fail-on all + diff-coverage ratchet (fails closed without git base)
 make arch-test                     # Typed Go AST architecture tests (dead-end resources, boundaries, HTTP route auth)
 make features                      # Godog executable behavioral specs against real control-plane + ao CLI
+make golangci-parity               # Verify unified strict .golangci.yml settings across all 11 Go modules
 python3 .github/scripts/check-no-personal-hostnames.py
+actionlint                         # Validate all .github/workflows/*.yml files
+```
+
+### Mandatory Local PostgreSQL & FORCE RLS Verification (`AO_REQUIRE_POSTGRES_TESTS=1`)
+
+Never treat a skipped Postgres test as green. Whenever you touch `control-plane/internal/api/store/`, migrations, RLS policies, `org-context/`, or tenant isolation, run tests against a real PostgreSQL instance under a `NOSUPERUSER NOBYPASSRLS` role with `AO_REQUIRE_POSTGRES_TESTS=1` (so any skip fails closed):
+
+```bash
+# Example ephemeral local PostgreSQL instance (zero host state left behind)
+PGDATA="$(mktemp -d)"
+trap 'pg_ctl -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$PGDATA"' EXIT
+initdb -D "$PGDATA" -U postgres --auth=trust >/dev/null
+pg_ctl -D "$PGDATA" -o "-k $PGDATA -h 127.0.0.1 -p 55432" -l "$PGDATA/pg.log" start
+psql "postgres://postgres@127.0.0.1:55432/postgres?sslmode=disable" -v ON_ERROR_STOP=1 <<'SQL'
+CREATE ROLE ao_app LOGIN PASSWORD 'ao_test_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+CREATE DATABASE ao_control OWNER ao_app;
+SQL
+psql "postgres://postgres@127.0.0.1:55432/ao_control?sslmode=disable" -v ON_ERROR_STOP=1 \
+  -c "GRANT ALL ON SCHEMA public TO ao_app;"
+
+AO_REQUIRE_POSTGRES_TESTS=1 \
+AO_TEST_POSTGRES_URL="postgres://ao_app:ao_test_pass@127.0.0.1:55432/ao_control?sslmode=disable" \
+AO_TEST_POSTGRES_ADMIN_URL="postgres://postgres@127.0.0.1:55432/postgres?sslmode=disable" \
+  go -C control-plane test -race -count=1 ./internal/api/store/...
 ```
 
 ## Architecture Guardrails (AEL)
