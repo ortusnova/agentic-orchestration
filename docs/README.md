@@ -36,6 +36,8 @@ egress through `ao-control --role=egress` into unmodified upstream `nono`.
 | Guide | What it covers |
 |---|---|
 | [Product overview & design invariants](../PRODUCT.md) | Executive summary, component/domain glossary, 12 Design Invariants, and Agent & Architect Review Checklist. |
+| [Customer & user onboarding](onboarding.md) | API-first tenant and user onboarding (declarative YAML/JSON bootstrap, `ao tenant`, `ao onboard`, `ao doctor`, and agent runbook). |
+| [Local harness integration & 3-mode workflow](local-harnesses.md) | Always-on localhost OTLP telemetry (`ao telemetry-proxy`) and running `claude`, `codex`, `opencode`, `pi`, and `agy` in `direct`, `delegated`, or `sandbox` mode. |
 | [Control plane operator guide](../control-plane/docs/operator-guide.md) | Run `ao-control` (`--role=all\|control\|egress\|acp`), configure auth/RBAC, OpenAI-compatible LLM gateway, per-attempt forge tokens, `romcp`, event intake, `ao` CLI, and the 5 lean OCI images. |
 | [Worker daemon operator guide](../worker-daemon/docs/operator-guide.md) | Configure and run `worker-daemon` (`-config` execution and `-workflows` steward modes), reserves/floors/PSI cgroup protection, `smolvm` egress rules, and centralized ACP gateway tunneling. |
 | [Hatchet worker mode](../worker-daemon/docs/hatchet.md) | Hatchet v1 gRPC registration, scalar capability/pack/baseline/PSI labels, two-phase placement, `engineering`, `ci-rehearsal`, `release-steward`, and steward workflows. |

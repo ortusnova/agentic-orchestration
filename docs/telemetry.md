@@ -12,7 +12,9 @@ All factory components (`ao-control` control, egress, and ACP roles; `worker-dae
 | `job.id` | Span / Metric | Yes (per-job) | Active job, story, or workflow run identifier |
 | `attempt` | Span / Metric | Yes (per-attempt) | Attempt counter for the active job |
 | `deploy.env` | Resource & Span | Yes | Deployment environment tag (e.g., `dev`, `vm`, `prod`) |
-| `agent.harness` | Resource | Recommended | Harness emitting the span (`acp-broker`, `acp-gateway`, `claude-code`, `opencode`, `codex`, `pi`) |
+| `ao.principal` | Resource & Span | Yes (relay) | Authoritative authenticated human or service principal stamped by `ao-control` |
+| `ao.execution_mode` | Resource | Recommended | Execution mode (`direct` for native localhost harness, `delegated` for local + AO MCP/gateway, `sandbox` for remote AO sandbox) |
+| `agent.harness` | Resource | Recommended | Harness emitting the span (`acp-broker`, `acp-gateway`, `claude-code`, `opencode`, `codex`, `pi`, `antigravity`) |
 | `gen_ai.system` | Span (LLM/tool) | Yes (LLM spans) | Provider name per OpenTelemetry GenAI semantic conventions (`anthropic`, `openai`, etc.) |
 | `gen_ai.request.model` | Span (LLM/tool) | Yes (LLM spans) | Requested model identifier or logical alias |
 | `gen_ai.usage.input_tokens` | Span (LLM/tool) | Yes (LLM spans) | Input token count |
@@ -47,14 +49,26 @@ Requests served by the OpenAI-compatible gateway (`/v1/llm/chat/completions`, `/
 
 `gen_ai.usage.*`, `egress.llm.cost.usd`, and correlation attributes (`workstream.id`, `job.id`, `attempt`, `deploy.env`) apply uniformly. Cost is priced at the serving backend's configured model, so a fallback is billed at its own rate. A `local` or `subscription` backend's marginal USD cost is `$0.00` while its tokens still count against quota and runaway limits. No attribute carries a backend URL or a credential.
 
-## Remote Worker Forwarding Path
+## Remote Worker & Localhost Workstation Forwarding Path
 
-Remote worker hosts never connect directly to the cluster's OTel Collector (ports `4317`/`4318` remain strictly cluster-internal):
+Remote worker hosts and developer workstations never connect directly to the cluster's OTel Collector (ports `4317`/`4318` remain strictly cluster-internal). `ao-control` exposes authenticated OTLP/HTTP JSON relay endpoints (supporting optional `Content-Encoding: gzip`):
+
+- `POST /api/v1/telemetry/otlp/v1/traces`
+- `POST /api/v1/telemetry/otlp/v1/metrics`
+- `POST /api/v1/telemetry/otlp/v1/logs`
+
+`ao-control` verifies the caller (scoped attempt token, worker/control token, or human OIDC/operator principal via `Authenticator`), recursively scrubs secrets, overwrites spoofable identity attributes (`tenant.id`, `ao.tenant_id`, `ao.principal`, `deploy.env`, `workstream.id`, `job.id`, `attempt`) across all resource, scope, span, event, link, metric data point, exemplar, and log record containers, and forwards upstream to `otel-collector`:
 
 ```text
 worker-daemon (remote worker host)
   ──▶ Pomerium mTLS
-  ──▶ ao-control (control / egress / acp roles)
-  ──▶ otel-collector.observability.svc.cluster.local:4317 / :4318
+  ──▶ ao-control (/api/v1/telemetry/otlp/v1/{traces,metrics,logs})
+  ──▶ otel-collector.observability.svc.cluster.local:4318
+  ──▶ openobserve.observability.svc.cluster.local:5080
+
+Localhost harness (claude, codex, opencode, pi, agy — direct OR delegated)
+  ──▶ ao telemetry-proxy (loopback 127.0.0.1:4318; refreshes OIDC login, buffers offline)
+  ──▶ ao-control (/api/v1/telemetry/otlp/v1/{traces,metrics,logs})
+  ──▶ otel-collector.observability.svc.cluster.local:4318
   ──▶ openobserve.observability.svc.cluster.local:5080
 ```
