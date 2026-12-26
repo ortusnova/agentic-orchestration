@@ -230,8 +230,9 @@ func (h *tenantHandler) requireTenantAdminScope(w http.ResponseWriter, r *http.R
 		writeDomainError(w, err)
 		return "", false
 	}
-	// A non-platform-admin approver may only manage memberships of their active
-	// verified tenant (preventing cross-tenant privilege escalation).
+	// In multi-tenant mode, a non-platform-admin approver may only manage
+	// memberships of their active verified tenant (preventing cross-tenant
+	// privilege escalation).
 	if h.auth.MultiTenant() && !h.isPlatformAdmin(p) && p.TenantID.Normalized() != target {
 		writeError(w, http.StatusForbidden, "tenant_forbidden", "approver can only manage memberships for their active verified tenant")
 		return "", false
