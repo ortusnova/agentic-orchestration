@@ -1,0 +1,101 @@
+rules:
+  - id: ao-no-single-tenant-forgerepos-bypass
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Single-configuration-plane violation (PRODUCT.md Invariant #3/#4):
+      never gate DB tenant catalog behavior on MultiTenant or wire deprecated static ForgeRepos.
+    paths:
+      include:
+        - control-plane/
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: |
+          if !$CFG.MultiTenant && len($CFG.ForgeRepos) > 0 { ... }
+      - pattern: |
+          apihttp.ForgeSyncConfig{
+            ...,
+            UseTenantCatalog: $CFG.MultiTenant,
+            ...
+          }
+      - pattern: |
+          apihttp.ForgeSyncConfig{
+            ...,
+            Repositories: $CFG.ForgeRepos,
+            ...
+          }
+      - pattern: |
+          $S.multiTenant && $S.useTenantCatalog
+
+  - id: ao-no-tx-lifecycle-in-repos
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Unit-of-Work violation (PRODUCT.md Invariant #8):
+      per-entity repositories execute on their injected DBTX and must never call BeginTx/Begin/Commit/Rollback directly.
+    paths:
+      include:
+        - control-plane/internal/api/store/tenant/
+        - control-plane/internal/api/store/system/
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: $DB.BeginTx(...)
+      - pattern: $DB.Begin(...)
+      - pattern: $TX.Commit()
+      - pattern: $TX.Rollback()
+
+  - id: ao-no-direct-sql-open-outside-store
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Persistence boundary violation (PRODUCT.md Invariant #8):
+      only control-plane/internal/api/store/ may open raw SQL database pools.
+    paths:
+      include:
+        - control-plane/
+      exclude:
+        - control-plane/internal/api/store/
+        - "*_test.go"
+    pattern-either:
+      - pattern: sql.Open(...)
+      - pattern: pgxpool.New(...)
+      - pattern: pgxpool.NewWithConfig(...)
+
+  - id: ao-no-http-in-core-services
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Injectable core-service violation (PRODUCT.md Invariant #3):
+      core domain services under control-plane/internal/api/service/ must stay transport-agnostic (zero net/http).
+    paths:
+      include:
+        - control-plane/internal/api/service/
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: |
+          import "net/http"
+      - pattern: |
+          func $FN(..., $W http.ResponseWriter, ...) { ... }
+      - pattern: |
+          func $FN(..., $R *http.Request, ...) { ... }
+
+  - id: ao-no-http-calls-in-server-install-cli
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Pre-HTTP install violation (decision.pre_http_superadmin_tenant_install):
+      server install/bootstrap CLI commands must call injected core services in-process, never HTTP clients.
+    paths:
+      include:
+        - control-plane/cmd/ao-control/install*.go
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: http.Get(...)
+      - pattern: http.Post(...)
+      - pattern: http.NewRequest(...)
+      - pattern: http.NewRequestWithContext(...)
+      - pattern: $CLIENT.Do(...)

@@ -19,11 +19,19 @@
       }
     },
     "invariant.always_multitenant_single_config_plane": {
+      "verifier_files": {
+        ".opengrep/architecture.yaml": {
+          "content_hash": "1a4d020c1948838458a8597fb9bd7ad55ccf1fb73868d50cbba840139019322a"
+        },
+        "control-plane/features/ao_config.feature": {
+          "content_hash": "efc1b8df42870d2e6fdef7050f41bdfaa3607b9cdcc9f53ff82a8cd28fe25301"
+        }
+      },
       "verifier_symbols": {
-        "control-plane::cmd::ao-control::single_config_plane_test::TestSingleConfigurationPlaneContract": {
-          "file": "control-plane/cmd/ao-control/single_config_plane_test.go",
-          "signature_hash": "d91f5c626720c1e16cdf09488e06221a8a3d399ca605c42e4111ffe4ae13ab13",
-          "body_hash": "5d076f2cf3f29154bf226ccf215a0d939122b4771d09b0d7593b1e283ed697d6"
+        "control-plane::features::godog_test::TestControlPlaneBehavioralFeatures": {
+          "file": "control-plane/features/godog_test.go",
+          "signature_hash": "1517ae6f00e9619f2859851d014f0b86cf2965331afbac5c316233a730b6d2a6",
+          "body_hash": "1bd32867d8d31c4c397378fb4d8053ca87e5639c39d7e66716f0bf467c066028"
         },
         "control-plane::internal::aocli::config_test::TestLoadClientConfig_XDGAndPrecedence": {
           "file": "control-plane/internal/aocli/config_test.go",
@@ -60,6 +68,13 @@
         }
       }
     },
+    "invariant.injectable_core_services": {
+      "verifier_files": {
+        ".opengrep/architecture.yaml": {
+          "content_hash": "1a4d020c1948838458a8597fb9bd7ad55ccf1fb73868d50cbba840139019322a"
+        }
+      }
+    },
     "invariant.rbac_approvals_authoritative": {
       "verifier_symbols": {
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
@@ -80,6 +95,11 @@
       }
     },
     "invariant.tenant_data_isolation": {
+      "verifier_files": {
+        ".opengrep/architecture.yaml": {
+          "content_hash": "1a4d020c1948838458a8597fb9bd7ad55ccf1fb73868d50cbba840139019322a"
+        }
+      },
       "verifier_symbols": {
         "control-plane::internal::api::store::postgres_rls_all_tables_test::TestPostgresRLSAll24TenantTablesAndImmutability": {
           "file": "control-plane/internal/api/store/postgres_rls_all_tables_test.go",
@@ -136,11 +156,24 @@
       }
     },
     "invariant.write_to_effect_control_plane_wiring": {
+      "verifier_files": {
+        "control-plane/features/steps_harness_test.go": {
+          "content_hash": "72fb0acc89d1beaa8a4ee1413cbb3d4337bf6094f874bc563a5a89ae7cf36c5f"
+        },
+        "control-plane/features/write_to_effect_catalog.feature": {
+          "content_hash": "67b3b107ff107a28f6a3e8ac89a3166e9156ae83076907e77a89bf8774cca156"
+        }
+      },
       "verifier_symbols": {
         "control-plane::cmd::ao-control::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
           "file": "control-plane/cmd/ao-control/main_test.go",
           "signature_hash": "37c3a296a8e51f6ed537ac485ad9446f97c129a63be132b2aa2987437fec80a4",
           "body_hash": "18b81c365b5b1d80dc1f2943728023628b12654d47abd206fb668bd3043670bd"
+        },
+        "control-plane::features::godog_test::TestControlPlaneBehavioralFeatures": {
+          "file": "control-plane/features/godog_test.go",
+          "signature_hash": "1517ae6f00e9619f2859851d014f0b86cf2965331afbac5c316233a730b6d2a6",
+          "body_hash": "1bd32867d8d31c4c397378fb4d8053ca87e5639c39d7e66716f0bf467c066028"
         }
       }
     },

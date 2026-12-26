@@ -22,4 +22,6 @@ track_assets = [
     "deploy/**",
     "control-plane/images/**",
     "pkg/workclass/presets/*.json",
+    ".opengrep/**",
+    "**/*.feature",
 ]

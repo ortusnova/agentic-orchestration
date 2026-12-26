@@ -732,6 +732,10 @@ impl.Bind(ref.component("repo_tooling")) {
         impl.glob("deploy/**"),
         impl.glob("e2e/*.yaml"),
         impl.glob(".github/**"),
+        impl.glob(".opengrep/*.yaml"),
+        impl.glob(".opengrep/*.go"),
+        impl.glob("control-plane/features/*.feature"),
+        impl.glob("control-plane/features/*.go"),
     ]
 }
 
@@ -767,6 +771,7 @@ impl.Bind(ref.invariant("tenant_data_isolation")) {
     verified_by = [
         impl.symbol("TestCrossTenantIsolation"),
         impl.symbol("TestPostgresRLSAll24TenantTablesAndImmutability"),
+        impl.file(".opengrep/architecture.yaml", purpose="Opengrep AST rules ao-no-tx-lifecycle-in-repos and ao-no-direct-sql-open-outside-store"),
     ]
 }
 
@@ -785,6 +790,9 @@ impl.Bind(ref.invariant("tenant_scoped_provider_routing_and_credentials")) {
 impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
     verified_by = [
         impl.symbol("TestWorkClassConfigFlagInvalidOverlayFailsClosed"),
+        impl.file("control-plane/features/write_to_effect_catalog.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving Control API catalog/workclass/quota writes alter live runtime behavior"),
+        impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, and real-WorkClassEvaluator Godog step harness (zero core mocks)"),
+        impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner (Strict: true)"),
     ]
     unverified = [
         impl.Gap {
@@ -794,6 +802,9 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
 }
 
 impl.Bind(ref.invariant("injectable_core_services")) {
+    verified_by = [
+        impl.file(".opengrep/architecture.yaml", purpose="Opengrep AST rules ao-no-http-in-core-services and ao-no-http-calls-in-server-install-cli"),
+    ]
     unverified = [
         impl.Gap {
             reason = "Stage 2: extract injectable control-plane/internal/api/service (TenantService, CatalogService, OnboardingService) shared by thin api_http controllers and in-process ao-control install/admin commands, remove first-tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
@@ -803,7 +814,9 @@ impl.Bind(ref.invariant("injectable_core_services")) {
 
 impl.Bind(ref.invariant("always_multitenant_single_config_plane")) {
     verified_by = [
-        impl.symbol("TestSingleConfigurationPlaneContract"),
+        impl.file(".opengrep/architecture.yaml", purpose="Opengrep AST rule ao-no-single-tenant-forgerepos-bypass"),
+        impl.file("control-plane/features/ao_config.feature", purpose="Executable Gherkin scenarios for declarative $XDG_CONFIG_HOME/ao/config.yml defaults and override precedence"),
+        impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner"),
         impl.symbol("TestLoadClientConfig_XDGAndPrecedence"),
     ]
     unverified = [
