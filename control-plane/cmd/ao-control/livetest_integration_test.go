@@ -303,7 +303,6 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"-forge-url=" + fakeForge.URL,
 		"-forge-token=" + forgeSecret,
 		"-forge-webhook-secret=" + webhookSecret,
-		"-forge-repos=example-org/demo",
 		"-forge-sync-interval=10m",
 		"-acp-gateway-config=" + acpCfgPath,
 		"-event-intake-enable",
@@ -418,8 +417,33 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 	})
 
 	t.Run("ForgeWebhookDedupAndCursorInvariant", func(t *testing.T) {
+		// 0. Register example-org/demo in the single-tenant DB catalog via the Control API
+		// (one configuration plane: single-tenant and multi-tenant both read DB repositories).
+		approverHdrs := map[string]string{
+			"Origin":               ctrlBase,
+			"X-authentik-username": "live-approver",
+			"X-authentik-groups":   "approvers",
+			"X-authentik-uid":      "uid-live-approver",
+		}
+		status, raw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/onboarding/bootstrap", approverHdrs, map[string]any{
+			"projects": []map[string]any{{
+				"slug":           "demo",
+				"name":           "Demo",
+				"default_branch": "main",
+			}},
+			"repositories": []map[string]any{{
+				"project_slug":   "demo",
+				"forge_kind":     "github",
+				"slug":           "example-org/demo",
+				"default_branch": "main",
+			}},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST /api/v1/onboarding/bootstrap = %d %s, want 200", status, string(raw))
+		}
+
 		// 1. Poll sync advances cursor to PR #10 (2026-06-01T10:00:00Z).
-		status, raw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/forge/sync", opAuth, map[string]any{})
+		status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/forge/sync", opAuth, map[string]any{})
 		if status != http.StatusOK {
 			t.Fatalf("POST /api/v1/forge/sync = %d %s, want 200", status, string(raw))
 		}

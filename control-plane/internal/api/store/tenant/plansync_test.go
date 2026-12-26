@@ -338,7 +338,7 @@ func TestPlanSyncerRunPassSkipsDBWritesWhenUnchangedAndResyncsOnChange(t *testin
 		t.Fatalf("NewPlanSyncer: %v", err)
 	}
 
-	syncer.runPass(ctx)
+	syncer.RunPass(ctx)
 	writesAfterFirst := writeCount()
 	if writesAfterFirst == 0 || onSyncedCalls != 1 {
 		t.Fatalf("initial runPass: writes=%d onSynced=%d", writesAfterFirst, onSyncedCalls)
@@ -348,7 +348,7 @@ func TestPlanSyncerRunPassSkipsDBWritesWhenUnchangedAndResyncsOnChange(t *testin
 	logBuf.Reset()
 	for i := range 3 {
 		now = now.Add(30 * time.Second)
-		syncer.runPass(ctx)
+		syncer.RunPass(ctx)
 		if got := writeCount(); got != writesAfterFirst {
 			t.Fatalf("unchanged runPass #%d executed %d DB writes, want 0", i+2, got-writesAfterFirst)
 		}
@@ -373,15 +373,15 @@ func TestPlanSyncerRunPassSkipsDBWritesWhenUnchangedAndResyncsOnChange(t *testin
 	if err != nil {
 		t.Fatalf("NewPlanSyncer replica: %v", err)
 	}
-	replica.runPass(ctx)
-	replica.runPass(ctx)
+	replica.RunPass(ctx)
+	replica.RunPass(ctx)
 	if got := writeCount(); got != writesAfterFirst || replicaSynced != 1 {
 		t.Fatalf("replica: writes=%d (want %d) synced=%d (want 1)", got, writesAfterFirst, replicaSynced)
 	}
 
 	// Spec change triggers fresh DB sync.
 	writeSpecFile(t, specRoot, "openspec/changes/core-ledger/proposal.md", "# Change: Core Ledger\n\n## Why\n\nUpdated description.\n")
-	syncer.runPass(ctx)
+	syncer.RunPass(ctx)
 	if got := writeCount(); got <= writesAfterFirst || onSyncedCalls != 2 {
 		t.Fatalf("post-change sync: writes=%d (prev=%d) onSynced=%d", got, writesAfterFirst, onSyncedCalls)
 	}

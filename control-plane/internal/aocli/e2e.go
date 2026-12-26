@@ -85,6 +85,7 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		probeTimeoutFlag     = durationOrSecondsFlag{val: 2 * time.Minute}
 	)
 
+	fs.StringVar(&g.ConfigFile, "config", g.ConfigFile, "path to declarative ao config.yml (default: $AO_CONFIG or $XDG_CONFIG_HOME/ao/config.yml)")
 	fs.StringVar(&envProfile, "env", "local", "target E2E profile name from flows.yaml/overlays (default: local)")
 	fs.StringVar(&deployEnv, "deploy-env", "", "deploy_env payload value for steward workflow triggers (env: AO_E2E_DEPLOY_ENV; default: dev)")
 	fs.StringVar(&flowsPath, "flows", "", "path to base e2e/flows.yaml (auto-discovered if omitted)")
@@ -129,12 +130,16 @@ func runE2ECmd(ctx context.Context, args []string, g *globalFlags, opts Options)
 		return ExitUsage
 	}
 
+	clientCfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
+	}
+
 	resolvedControlURL := firstNonEmpty(
 		controlURL,
 		urlAlias,
 		opts.Env("AO_E2E_CONTROL_URL"),
-		opts.Env("AO_URL"),
-		opts.Env("AO_CONTROL_PLANE_URL"),
+		resolveBaseURLWithConfig(g, opts.Env, clientCfg),
 		e2e.DefaultControlURL,
 	)
 

@@ -67,7 +67,7 @@ provider_routes:
 Apply idempotently (safe to re-run whenever repos, memberships, or quotas change):
 
 ```bash
-ao --url https://ao.example.com onboard bootstrap --file customer-acme.yaml
+ao onboard bootstrap --file customer-acme.yaml
 ```
 
 This invokes `POST /api/v1/onboarding/bootstrap` atomically:
@@ -93,17 +93,31 @@ Every step is also available individually via `ao` or direct REST calls:
 
 ## 2. Onboard a Developer / User Workstation
 
-Once a user's IdP identity has an active tenant membership (or IdP group mapping), onboarding their workstation takes four steps:
+Once a user's IdP identity has an active tenant membership (or IdP group mapping), onboarding their workstation takes five declarative steps:
 
-### Step 1: Sign in with OIDC Device Flow (or PKCE)
+### Step 1: Declare `~/.config/ao/config.yml` (Single Source of Truth)
 
-```bash
-ao --url https://ao.example.com login
+Create `$XDG_CONFIG_HOME/ao/config.yml` (default `~/.config/ao/config.yml`, overridable via `--config` or `AO_CONFIG`) with your installation's non-secret coordinates:
+
+```yaml
+control_plane_url: https://ao.example.com
+tenant: default
+telemetry:
+  listen: 127.0.0.1:4318
+  execution_mode: direct
 ```
 
-`ao login` discovers OIDC endpoints from `GET /api/auth/mode`, authenticates via RFC 8628 Device Flow (or `--flow pkce`), and persists `0600` credentials (including `refresh_token` and the control-plane URL) to `~/.config/ao/credentials.json`. All subsequent `ao` commands automatically reuse the stored URL and refresh expired tokens transparently.
+Every `ao` command (`login`, `doctor`, `telemetry-proxy`, `mcp-serve`, `acp-proxy`, `launch`, `session`, `onboard`, `tenant`, `catalog`, etc.) reads this file automatically with strict precedence: CLI flag > environment variable > `config.yml` > `credentials.json` > built-in defaults. Inspect the effective config at any time with `ao config path` and `ao config show`.
 
-### Step 2: (Optional) Connect Personal LLM Provider Custody
+### Step 2: Sign in with OIDC Device Flow (or PKCE)
+
+```bash
+ao login
+```
+
+`ao login` reads `control_plane_url` from `~/.config/ao/config.yml`, discovers OIDC endpoints from `GET /api/auth/mode`, authenticates via RFC 8628 Device Flow (or `--flow pkce`), and persists `0600` credentials (including `refresh_token`) to `~/.config/ao/credentials.json`. All subsequent `ao` commands automatically refresh expired tokens transparently.
+
+### Step 3: (Optional) Connect Personal LLM Provider Custody
 
 For interactive sessions using a user's own LLM provider subscription or key stored in OpenBao:
 
@@ -112,17 +126,17 @@ ao auth connect anthropic --credential-file ~/.secrets/anthropic.key
 ao auth status
 ```
 
-### Step 3: Start Always-On Local Telemetry Proxy
+### Step 4: Start Always-On Local Telemetry Proxy
 
-Run `ao telemetry-proxy` on loopback (`127.0.0.1:4318`) so **all** localhost harnesses emit OTLP traces, metrics, and logs into your homelab/control-plane observability backend without storing raw collector credentials on disk:
+Run `ao telemetry-proxy` on loopback (`127.0.0.1:4318`) so **all** localhost harnesses emit OTLP traces, metrics, and logs into your control-plane observability backend without storing raw collector credentials on disk:
 
 ```bash
-ao telemetry-proxy --listen 127.0.0.1:4318
+ao telemetry-proxy
 ```
 
 See [Local Harness Integration & 3-Mode Workflow](local-harnesses.md) for systemd user service setup and per-harness configuration (`claude`, `codex`, `opencode`, `pi`, `agy`).
 
-### Step 4: Verify Everything End-to-End (`ao doctor`)
+### Step 5: Verify Everything End-to-End (`ao doctor`)
 
 ```bash
 ao doctor

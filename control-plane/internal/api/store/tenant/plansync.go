@@ -456,7 +456,7 @@ func (p *PlanSyncer) dbMatchesGraph(ctx context.Context, graph *openspec.Graph) 
 // RunLoop executes an initial sync pass and then periodically re-syncs the
 // OpenSpec store on PollInterval until ctx is canceled.
 func (p *PlanSyncer) RunLoop(ctx context.Context) error {
-	p.runPass(ctx)
+	p.RunPass(ctx)
 
 	ticker := time.NewTicker(p.pollInterval)
 	defer ticker.Stop()
@@ -466,12 +466,14 @@ func (p *PlanSyncer) RunLoop(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			p.runPass(ctx)
+			p.RunPass(ctx)
 		}
 	}
 }
 
-func (p *PlanSyncer) runPass(ctx context.Context) {
+// RunPass executes a single git-fetch (when RepoURL is configured) followed by
+// OpenSpec validation and idempotent ledger reconciliation.
+func (p *PlanSyncer) RunPass(ctx context.Context) {
 	p.mu.Lock()
 	hadInitialSync := p.lastSyncedDigest != ""
 	p.mu.Unlock()

@@ -61,7 +61,30 @@ func (b *boolTargetFlag) Set(s string) error {
 	return nil
 }
 
+type trackedFloat64Flag struct {
+	target *float64
+	set    *bool
+}
+
+func (f *trackedFloat64Flag) String() string {
+	if f == nil || f.target == nil {
+		return "0"
+	}
+	return strconv.FormatFloat(*f.target, 'f', -1, 64)
+}
+
+func (f *trackedFloat64Flag) Set(s string) error {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return err
+	}
+	*f.target = v
+	*f.set = true
+	return nil
+}
+
 type globalFlags struct {
+	ConfigFile      string
 	URL             string
 	Token           string
 	TokenFile       string
@@ -69,21 +92,23 @@ type globalFlags struct {
 	Cookie          string
 	Headers         stringSliceFlag
 	Timeout         float64
+	TimeoutSet      bool
 	Project         string
 	Tenant          string
 	JSON            bool
 }
 
 func (g *globalFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&g.URL, "url", g.URL, "control-plane base URL (default: $AO_URL or $AO_CONTROL_PLANE_URL)")
+	fs.StringVar(&g.ConfigFile, "config", g.ConfigFile, "path to declarative ao config.yml (default: $AO_CONFIG or $XDG_CONFIG_HOME/ao/config.yml)")
+	fs.StringVar(&g.URL, "url", g.URL, "control-plane base URL (default: $AO_URL, $AO_CONTROL_PLANE_URL, or config.yml)")
 	fs.StringVar(&g.Token, "token", g.Token, "bearer API token (default: $AO_TOKEN or $AO_API_TOKEN)")
 	fs.StringVar(&g.TokenFile, "token-file", g.TokenFile, "file containing bearer API token (default: $AO_API_TOKEN_FILE)")
 	fs.StringVar(&g.CredentialsFile, "credentials-file", g.CredentialsFile, "path to ao OIDC credentials.json (default: ~/.config/ao/credentials.json)")
 	fs.StringVar(&g.Cookie, "cookie", g.Cookie, "workbench_session cookie value (default: $AO_SESSION_COOKIE)")
 	fs.Var(&g.Headers, "header", "extra HTTP header NAME:VALUE (repeatable)")
-	fs.Float64Var(&g.Timeout, "timeout", g.Timeout, "HTTP request timeout in seconds")
+	fs.Var(&trackedFloat64Flag{target: &g.Timeout, set: &g.TimeoutSet}, "timeout", "HTTP request timeout in seconds")
 	fs.StringVar(&g.Project, "project", g.Project, "optional project slug filter/scope")
-	fs.StringVar(&g.Tenant, "tenant", g.Tenant, "optional tenant ID sent as X-Tenant-ID (default: $AO_TENANT or $AO_TENANT_ID)")
+	fs.StringVar(&g.Tenant, "tenant", g.Tenant, "optional tenant ID sent as X-Tenant-ID (default: $AO_TENANT, $AO_TENANT_ID, or config.yml)")
 	fs.BoolVar(&g.JSON, "json", g.JSON, "emit machine-readable JSON output")
 }
 

@@ -106,7 +106,9 @@ func TestOnDemandBundleSeederMultiTenantBlocksGlobalForgeReposAndCrossTenantRepo
 		t.Fatalf("Seed(beta/repo-b) err = %v, want not allowed", err)
 	}
 
-	// 5. Single-tenant mode STILL respects static ForgeRepos allowlist.
+	// 5. Single-tenant mode uses the exact same DB-only configuration plane:
+	// static ForgeRepos MUST be ignored, while DB-registered repos on default tenant are allowed.
+	seedRepo(domain.DefaultTenantID, "acme/default-repo")
 	stSeeder := &onDemandBundleSeeder{
 		cfg: Config{
 			MultiTenant: false,
@@ -119,8 +121,11 @@ func TestOnDemandBundleSeederMultiTenantBlocksGlobalForgeReposAndCrossTenantRepo
 		cloneURLFn: forgeGitCloneURL,
 		keyLocks:   make(map[string]*seedKeyLock),
 	}
-	if !stSeeder.repoAllowed(ctx, domain.DefaultTenantID, "org/global-secret") {
-		t.Fatal("single-tenant repoAllowed should allow static ForgeRepos entry")
+	if stSeeder.repoAllowed(ctx, domain.DefaultTenantID, "org/global-secret") {
+		t.Fatal("single-tenant repoAllowed MUST ignore deprecated static ForgeRepos entry")
+	}
+	if !stSeeder.repoAllowed(ctx, domain.DefaultTenantID, "acme/default-repo") {
+		t.Fatal("single-tenant repoAllowed should allow DB-registered default tenant repo")
 	}
 	if stSeeder.repoAllowed(ctx, domain.DefaultTenantID, "org/unlisted") {
 		t.Fatal("single-tenant repoAllowed should reject unlisted repo")
