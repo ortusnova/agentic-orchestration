@@ -108,3 +108,35 @@ func TestMCPStdioBridgeRoundTripJSONSSEAndRedaction(t *testing.T) {
 		t.Fatalf("expected redacted JSON-RPC error object, got %+v", resp4)
 	}
 }
+
+func TestMCPStdioBridgeDynamicAuthRefresh(t *testing.T) {
+	var seenAuths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+	}))
+	defer srv.Close()
+
+	calls := 0
+	var stdout bytes.Buffer
+	err := RunMCPStdioBridge(context.Background(), MCPBridgeOptions{
+		URL:        srv.URL,
+		HTTPClient: srv.Client(),
+		ResolveAuth: func(_ context.Context) (resolvedClientAuth, error) {
+			calls++
+			if calls == 1 {
+				return resolvedClientAuth{Token: "tok-v1"}, nil
+			}
+			return resolvedClientAuth{Token: "tok-v2"}, nil
+		},
+		Stdin:  strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"),
+		Stdout: &stdout,
+	})
+	if err != nil {
+		t.Fatalf("RunMCPStdioBridge: %v", err)
+	}
+	if len(seenAuths) != 2 || seenAuths[0] != "Bearer tok-v1" || seenAuths[1] != "Bearer tok-v2" {
+		t.Fatalf("expected dynamic refreshed bearer tokens, got %v", seenAuths)
+	}
+}

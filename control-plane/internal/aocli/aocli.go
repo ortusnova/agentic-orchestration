@@ -39,6 +39,8 @@ Commands:
   workstream       manage durable workstreams (list, get, create, cancel)
   budget-override  grant additional USD/token budget or reset runaway lock
   catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas)
+  tenant           manage tenants and user RBAC memberships (list, create, members)
+  onboard          inspect readiness or declaratively bootstrap a tenant (status, bootstrap)
   inbox            show unified ranked human-attention & backlog inbox
   spec-prs         list open spec-store PRs
   usage            show LLM billing modes, token totals, API spend, and subscription quotas (alias: quotas)
@@ -49,6 +51,9 @@ Commands:
   auth             manage personal LLM provider connections (connect, revoke, status)
   acp-proxy        bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
   mcp-serve        stdio JSON-RPC 2.0 MCP bridge forwarding to ao-control (/mcp/remote)
+  launch           start a local harness or remote AO sandbox session (direct|delegated|sandbox)
+  telemetry-proxy  loopback OTLP/HTTP proxy forwarding local harness telemetry to ao-control
+  doctor           verify control-plane auth, OTLP relay, local telemetry proxy, MCP, and sessions
   e2e              run portable behavioral E2E flow suite and evaluate coverage ratchet
 
 Global Flags:
@@ -127,6 +132,10 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runBudgetOverrideCmd(ctx, cmdArgs, g, opts)
 	case "catalog":
 		return runCatalogCmd(ctx, cmdArgs, g, opts)
+	case "tenant", "tenants":
+		return runTenantCmd(ctx, cmdArgs, g, opts)
+	case "onboard", "onboarding":
+		return runOnboardCmd(ctx, cmdArgs, g, opts)
 	case "inbox":
 		return runInboxCmd(ctx, cmdArgs, g, opts)
 	case "spec-prs":
@@ -145,6 +154,12 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runACPProxyCmd(ctx, cmdArgs, g, opts)
 	case "mcp-serve":
 		return runMCPServeCmd(ctx, cmdArgs, g, opts)
+	case "launch":
+		return runLaunchCmd(ctx, cmdArgs, g, opts)
+	case "telemetry-proxy":
+		return runTelemetryProxyCmd(ctx, cmdArgs, g, opts)
+	case "doctor":
+		return runDoctorCmd(ctx, cmdArgs, g, opts)
 	case "e2e":
 		return runE2ECmd(ctx, cmdArgs, g, opts)
 	default:
@@ -163,12 +178,19 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func resolveBaseURL(g *globalFlags, getenv func(string) string) string {
-	return strings.TrimRight(firstNonEmpty(
+	if u := strings.TrimRight(firstNonEmpty(
 		g.URL,
 		getenv("AO_URL"),
 		getenv("AO_CONTROL_PLANE_URL"),
 		getenv("WORKBENCH_URL"),
-	), "/")
+	), "/"); u != "" {
+		return u
+	}
+	credsPath := resolveCredentialsPath(getenv, g.CredentialsFile)
+	if stored, ok := LoadCredentials(credsPath); ok {
+		return strings.TrimRight(strings.TrimSpace(stored.ControlPlaneURL), "/")
+	}
+	return ""
 }
 
 func resolveTokenWithRefresh(ctx context.Context, hc *http.Client, g *globalFlags, getenv func(string) string, nowFn func() time.Time) (string, error) {

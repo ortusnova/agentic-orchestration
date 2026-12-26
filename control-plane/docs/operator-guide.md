@@ -40,6 +40,7 @@ make -C control-plane build    # writes control-plane/bin/ao-control and control
   2. **OIDC (PKCE browser login, JWKS, RFC 8628 Device Flow for `ao login`):** `-oidc-issuer`, `-oidc-client-id`, `-oidc-client-secret`, `-oidc-redirect-url`, `-oidc-device-client-id`, `-oidc-roles-claim`, `-oidc-approver-groups`, `-oidc-planner-groups`, `-oidc-operator-groups`, `-oidc-allowed-audiences`.
   3. **Local dev password login:** `-local-auth-enable`, `-local-password-hash`, `-local-username` (default `operator`).
   4. **Static Bearer operator token:** `-operator-token` / `-operator-token-file`. Defaults strictly to least-privilege `operator` role unless explicitly granted additional canonical roles via `-operator-token-roles` (`AO_OPERATOR_TOKEN_ROLES`, values: `operator`, `planner`, `approver`).
+  - Multi-tenancy & onboarding: `-multi-tenant` (`AO_MULTI_TENANT`), `-default-tenant-id` (`AO_DEFAULT_TENANT_ID`), `-platform-admin-groups` (`AO_PLATFORM_ADMIN_GROUPS` — IdP groups authorized to provision new tenants via `POST /api/v1/tenants` and `POST /api/v1/onboarding/bootstrap`).
   - Session signing & safety: `-session-secret` / `-session-secret-file`, `-cookie-secure`, `-allowed-origins`, `-require-mfa` (require MFA `amr` claim on approver actions), `-require-reason-on-reject`.
 - **Hatchet, Dispatcher & CI Rehearsal:**
   - `-hatchet-url` (`CP_HATCHET_URL` / `HATCHET_URL`), `-hatchet-grpc-url` (`CP_HATCHET_GRPC_URL`), `-hatchet-tenant` (`CP_HATCHET_TENANT` / `HATCHET_TENANT`), `-hatchet-token` / `-hatchet-token-file`.
@@ -79,6 +80,11 @@ APIs:
 
 ```sh
 ao --url https://ao.example.org login               # OIDC Device Flow (RFC 8628) or PKCE
+ao doctor                                            # verify auth, onboarding, OTLP relay, local proxy, MCP, and sessions
+ao tenant list / ao tenant create / ao tenant members # manage tenants and user RBAC memberships
+ao onboard status / ao onboard bootstrap --file ...  # inspect readiness or declaratively bootstrap a tenant
+ao telemetry-proxy --listen 127.0.0.1:4318           # loopback OTLP/HTTP proxy forwarding local harness telemetry to ao-control
+ao launch --mode direct|delegated|sandbox -- <cmd>   # start a local harness or remote AO sandbox session
 ao goal list                                         # manage goals (list, add, pause, resume, reprioritize)
 ao inbox                                             # unified ranked human-attention & backlog inbox
 ao spec-prs                                          # list open spec-store PRs
@@ -204,23 +210,25 @@ an owner such as `/graphql` or `/user`) and writes it to stdout so tokens refres
 atomically without restarting `nono`. Attempt directories (including `nono`'s
 `XDG_STATE_HOME` trust bundle) are removed when the attempt finishes.
 
-## The 4 Lean OCI Images & Digest Pinning
+## The 5 Lean OCI Images & Digest Pinning
 
-`control-plane/images/` defines the four production container images, all built
-from the repository root context (`context: .`), running non-root (`10001:10001`,
-`PodSecurity: restricted`, `readOnlyRootFilesystem`-ready):
+`control-plane/images/` defines the five production container images, all built
+from the repository root context (`context: .`), running non-root (`10001:10001`
+for control/worker/context services, `1000:1000` for `ao-sandbox`),
+`PodSecurity: restricted`, `readOnlyRootFilesystem`-ready:
 
 | Image (`localhost/ortus-nova/<name>:<TAG>`) | Dockerfile | Contents | Ports |
 |---|---|---|---|
 | `ao-control` | `images/ao-control.Dockerfile` | Static `ao-control` with embedded pruned Svelte SPA, `ca-certificates`, `git`, unmodified `nono` | `8793`, `7691` |
 | `ao-acp` | `images/ao-acp.Dockerfile` | Static `ao-control` (`CMD ["--role=acp"]`) + pinned Node.js + `@earendil-works/pi-coding-agent` | `7692` |
 | `worker-daemon` | `images/worker-daemon.Dockerfile` | Static `worker-daemon`, `ca-certificates`, `git` | — |
-| `org-context` | `images/org-context.Dockerfile` | Python 3.12 `org-context` MCP service, `ca-certificates`, `git` | `8090` |
+| `org-context` | `images/org-context.Dockerfile` | Static Go `org-context` MCP service (`pgvector` + FTS), `ca-certificates`, `git` | `8090` |
+| `ao-sandbox` | `images/ao-sandbox.Dockerfile` | gVisor sandbox runtime image (`acp-broker`, `sandboxmcp`, developer toolchain) | — |
 
 Build and verify pins:
 
 ```sh
-make -C control-plane images          # builds all 4 images with podman (alias: lean-images)
+make -C control-plane images          # builds all 5 images with podman (alias: lean-images)
 make -C control-plane pins            # verifies every FROM base image has a @sha256 digest
 control-plane/pin-images.sh           # resolves and updates digests via skopeo after tag bumps
 make -C control-plane check-latest    # checks pinned nono version against GitHub releases

@@ -562,11 +562,21 @@ func buildControlRuntime(
 		})
 	})
 
+	platformAdminCheck := buildPlatformAdminCheck(cfg)
 	auth.RegisterAuthRoutes(mux)
 	apihttp.RegisterTenantRoutes(mux, auth, apihttp.TenantRouteDeps{
-		SystemStore: st,
-		RequireMFA:  cfg.RequireMFA,
-		Logger:      log,
+		SystemStore:        st,
+		RequireMFA:         cfg.RequireMFA,
+		PlatformAdminCheck: platformAdminCheck,
+		Logger:             log,
+	})
+	apihttp.RegisterOnboardingRoutes(mux, auth, apihttp.OnboardingRouteDeps{
+		Store:              st,
+		SystemStore:        st,
+		WorkClassCatalog:   catalog,
+		RequireMFA:         cfg.RequireMFA,
+		PlatformAdminCheck: platformAdminCheck,
+		Logger:             log,
 	})
 	workLedger.RegisterRoutes(mux)
 	apihttp.RegisterCatalogRoutes(mux, auth, apihttp.CatalogRouteDeps{
@@ -630,6 +640,7 @@ func buildControlRuntime(
 			}
 			return &apihttp.OTLPRelayGrant{
 				TenantID:     g.TenantID,
+				Principal:    g.Principal,
 				WorkstreamID: g.WorkstreamID,
 				Job:          g.Job,
 				Attempt:      g.Attempt,
@@ -642,6 +653,7 @@ func buildControlRuntime(
 		DeployEnv:        cfg.DeployEnv,
 		ControlTokens:    otlpControlTokens,
 		IntrospectGrant:  otlpIntrospect,
+		Authenticator:    auth,
 		MultiTenant:      cfg.MultiTenant,
 		DefaultTenantID:  defaultTenantID,
 		Redactor:         redactor,
@@ -1869,4 +1881,33 @@ func writeProbeJSON(w http.ResponseWriter, status int, payload map[string]any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// buildPlatformAdminCheck authorizes cross-tenant platform administration
+// (provisioning new tenants or bootstrapping other tenants). In multi-tenant
+// mode, an empty -platform-admin-groups list fails closed.
+func buildPlatformAdminCheck(cfg Config) func(domain.Principal) bool {
+	if len(cfg.PlatformAdminGroups) == 0 {
+		if !cfg.MultiTenant {
+			return func(p domain.Principal) bool { return p.CanApprove() }
+		}
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(cfg.PlatformAdminGroups))
+	for _, g := range cfg.PlatformAdminGroups {
+		if norm := strings.ToLower(strings.TrimSpace(g)); norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	return func(p domain.Principal) bool {
+		if !p.CanApprove() {
+			return false
+		}
+		for _, g := range p.Groups {
+			if _, ok := allowed[strings.ToLower(strings.TrimSpace(g))]; ok {
+				return true
+			}
+		}
+		return false
+	}
 }

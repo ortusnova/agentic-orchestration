@@ -290,6 +290,16 @@ func (c *ControlPlaneClient) AuthMode(ctx context.Context) (map[string]any, erro
 	return c.doJSON(ctx, http.MethodGet, "/api/auth/mode", nil, nil)
 }
 
+// Me fetches GET /api/me for verified operator identity, tenant, and roles.
+func (c *ControlPlaneClient) Me(ctx context.Context) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/me", nil, nil)
+}
+
+// OnboardingStatus fetches GET /api/v1/onboarding/status for tenant readiness.
+func (c *ControlPlaneClient) OnboardingStatus(ctx context.Context) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/onboarding/status", nil, nil)
+}
+
 // Goals
 
 func (c *ControlPlaneClient) ListGoals(ctx context.Context, status, project string) (map[string]any, error) {

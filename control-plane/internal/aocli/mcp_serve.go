@@ -21,14 +21,15 @@ const (
 
 // MCPBridgeOptions configures RunMCPStdioBridge.
 type MCPBridgeOptions struct {
-	URL        string
-	Token      string
-	Cookie     string
-	Headers    map[string]string
-	Timeout    time.Duration
-	HTTPClient *http.Client
-	Stdin      io.Reader
-	Stdout     io.Writer
+	URL         string
+	Token       string
+	Cookie      string
+	Headers     map[string]string
+	ResolveAuth func(ctx context.Context) (resolvedClientAuth, error)
+	Timeout     time.Duration
+	HTTPClient  *http.Client
+	Stdin       io.Reader
+	Stdout      io.Writer
 }
 
 // ResolveMCPEndpoint normalizes a base ao-control URL or explicit MCP endpoint
@@ -66,7 +67,7 @@ func RunMCPStdioBridge(ctx context.Context, opts MCPBridgeOptions) error {
 	}
 	tok := strings.TrimSpace(opts.Token)
 	ck := strings.TrimSpace(opts.Cookie)
-	secrets := []string{tok, ck}
+	hdrs := opts.Headers
 
 	br := bufio.NewReader(opts.Stdin)
 	sessionID := ""
@@ -76,8 +77,23 @@ func RunMCPStdioBridge(ctx context.Context, opts MCPBridgeOptions) error {
 		if line != "" {
 			stripped := strings.TrimSpace(line)
 			if stripped != "" {
+				reqTok, reqCookie, reqHdrs := tok, ck, hdrs
+				if opts.ResolveAuth != nil {
+					if dynamic, aerr := opts.ResolveAuth(ctx); aerr == nil {
+						if dynamic.Token != "" {
+							reqTok = strings.TrimSpace(dynamic.Token)
+						}
+						if dynamic.Cookie != "" {
+							reqCookie = strings.TrimSpace(dynamic.Cookie)
+						}
+						if len(dynamic.Headers) > 0 {
+							reqHdrs = dynamic.Headers
+						}
+					}
+				}
+				secrets := []string{reqTok, reqCookie}
 				var err2 error
-				sessionID, err2 = forwardMCPMessage(ctx, hc, endpoint, stripped, tok, ck, opts.Headers, sessionID, secrets, opts.Stdout)
+				sessionID, err2 = forwardMCPMessage(ctx, hc, endpoint, stripped, reqTok, reqCookie, reqHdrs, sessionID, secrets, opts.Stdout)
 				if err2 != nil {
 					return err2
 				}
