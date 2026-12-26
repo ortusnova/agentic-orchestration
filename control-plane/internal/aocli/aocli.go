@@ -54,18 +54,20 @@ Commands:
   launch           start a local harness or remote AO sandbox session (direct|delegated|sandbox)
   telemetry-proxy  loopback OTLP/HTTP proxy forwarding local harness telemetry to ao-control
   doctor           verify control-plane auth, OTLP relay, local telemetry proxy, MCP, and sessions
+  config           inspect declarative ao client configuration (path, show)
   e2e              run portable behavioral E2E flow suite and evaluate coverage ratchet
 
 Global Flags:
-  --url               control-plane base URL (env: AO_URL, AO_CONTROL_PLANE_URL)
+  --config            declarative config path (default: $AO_CONFIG or $XDG_CONFIG_HOME/ao/config.yml)
+  --url               control-plane base URL (env: AO_URL, AO_CONTROL_PLANE_URL, or config.yml)
   --token             bearer API token (env: AO_TOKEN, AO_API_TOKEN)
   --token-file        file containing bearer API token (env: AO_API_TOKEN_FILE)
   --credentials-file  path to OIDC credentials.json (default: ~/.config/ao/credentials.json)
   --cookie            workbench_session cookie value (env: AO_SESSION_COOKIE)
   --header            extra HTTP header NAME:VALUE (repeatable)
   --timeout           HTTP request timeout in seconds (default: 15)
-  --project           optional project slug filter/scope (env: AO_PROJECT)
-  --tenant            optional tenant ID sent as X-Tenant-ID (env: AO_TENANT, AO_TENANT_ID)
+  --project           optional project slug filter/scope (env: AO_PROJECT, or config.yml)
+  --tenant            optional tenant ID sent as X-Tenant-ID (env: AO_TENANT, AO_TENANT_ID, or config.yml)
   --json              emit machine-readable JSON output
 `
 
@@ -160,6 +162,8 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runTelemetryProxyCmd(ctx, cmdArgs, g, opts)
 	case "doctor":
 		return runDoctorCmd(ctx, cmdArgs, g, opts)
+	case "config":
+		return runConfigCmd(ctx, cmdArgs, g, opts)
 	case "e2e":
 		return runE2ECmd(ctx, cmdArgs, g, opts)
 	default:
@@ -178,19 +182,8 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func resolveBaseURL(g *globalFlags, getenv func(string) string) string {
-	if u := strings.TrimRight(firstNonEmpty(
-		g.URL,
-		getenv("AO_URL"),
-		getenv("AO_CONTROL_PLANE_URL"),
-		getenv("WORKBENCH_URL"),
-	), "/"); u != "" {
-		return u
-	}
-	credsPath := resolveCredentialsPath(getenv, g.CredentialsFile)
-	if stored, ok := LoadCredentials(credsPath); ok {
-		return strings.TrimRight(strings.TrimSpace(stored.ControlPlaneURL), "/")
-	}
-	return ""
+	cfg, _, _, _ := LoadClientConfig(getenv, g.ConfigFile)
+	return resolveBaseURLWithConfig(g, getenv, cfg)
 }
 
 func resolveTokenWithRefresh(ctx context.Context, hc *http.Client, g *globalFlags, getenv func(string) string, nowFn func() time.Time) (string, error) {
@@ -208,7 +201,12 @@ func resolveTokenWithRefresh(ctx context.Context, hc *http.Client, g *globalFlag
 	if tok := firstNonEmpty(getenv("AO_TOKEN"), getenv("AO_API_TOKEN"), getenv("WORKBENCH_OPERATOR_TOKEN")); tok != "" {
 		return tok, nil
 	}
-	return LoadOrRefreshStoredToken(ctx, hc, getenv, g.CredentialsFile, nowFn), nil
+	cfg, _, _, err := LoadClientConfig(getenv, g.ConfigFile)
+	if err != nil {
+		return "", err
+	}
+	credsPath := resolveCredentialsPathWithConfig(getenv, g.CredentialsFile, cfg)
+	return LoadOrRefreshStoredToken(ctx, hc, getenv, credsPath, nowFn), nil
 }
 
 type resolvedClientAuth struct {
@@ -218,9 +216,14 @@ type resolvedClientAuth struct {
 }
 
 // resolveClientAuth resolves the bearer token (with automatic OAuth2 refresh
-// when expired), session cookie, extra headers, and X-Tenant-ID from flags/env
-// in one shared choke point used by HTTP API commands, ao acp-proxy, and ao mcp-serve.
+// when expired), session cookie, extra headers, and X-Tenant-ID from flags/env/
+// declarative config.yml in one shared choke point used by HTTP API commands,
+// ao acp-proxy, ao mcp-serve, and ao telemetry-proxy.
 func resolveClientAuth(ctx context.Context, g *globalFlags, opts Options) (resolvedClientAuth, int) {
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return resolvedClientAuth{}, rc
+	}
 	token, err := resolveTokenWithRefresh(ctx, opts.HTTPClient, g, opts.Env, opts.Now)
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
@@ -231,7 +234,7 @@ func resolveClientAuth(ctx context.Context, g *globalFlags, opts Options) (resol
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
 		return resolvedClientAuth{}, ExitUsage
 	}
-	tenant := firstNonEmpty(g.Tenant, opts.Env("AO_TENANT"), opts.Env("AO_TENANT_ID"))
+	tenant := resolveTenantWithConfig(g, opts.Env, cfg)
 	if tenant != "" {
 		hasTenantHeader := false
 		for k := range extraHeaders {
@@ -253,21 +256,21 @@ func resolveClientAuth(ctx context.Context, g *globalFlags, opts Options) (resol
 }
 
 func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return nil, "", rc
+	}
 	auth, rc := resolveClientAuth(context.Background(), g, opts)
 	if rc != ExitOK {
 		return nil, "", rc
 	}
-	baseURL := resolveBaseURL(g, opts.Env)
+	baseURL := resolveBaseURLWithConfig(g, opts.Env, cfg)
 	if baseURL == "" {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: control-plane URL is required (pass --url or set AO_URL / AO_CONTROL_PLANE_URL)")
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: control-plane URL is required (set control_plane_url in ~/.config/ao/config.yml, AO_URL, or --url)")
 		return nil, "", ExitUsage
 	}
-	project := firstNonEmpty(g.Project, opts.Env("AO_PROJECT"))
-
-	timeout := time.Duration(g.Timeout * float64(time.Second))
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
+	project := resolveProjectWithConfig(g, opts.Env, cfg)
+	timeout := resolveTimeoutWithConfig(g, cfg)
 	client, err := NewControlPlaneClient(ClientConfig{
 		BaseURL:    baseURL,
 		Token:      auth.Token,

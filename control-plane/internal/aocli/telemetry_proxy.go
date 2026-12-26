@@ -532,10 +532,10 @@ func runTelemetryProxyCmd(ctx context.Context, args []string, g *globalFlags, op
 		syncMode         bool
 		retryInterval    time.Duration
 	)
-	fs.StringVar(&listenAddr, "listen", firstNonEmpty(opts.Env("AO_TELEMETRY_LISTEN"), defaultTelemetryListenAddr), "loopback listen address (default 127.0.0.1:4318)")
+	fs.StringVar(&listenAddr, "listen", "", "loopback listen address (default: config.yml telemetry.listen or 127.0.0.1:4318)")
 	fs.BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding to non-loopback interfaces")
-	fs.StringVar(&executionMode, "execution-mode", firstNonEmpty(opts.Env("AO_EXECUTION_MODE"), "direct"), "default ao.execution_mode attribute stamped when absent (direct|delegated|sandbox)")
-	fs.StringVar(&hostName, "host-name", opts.Env("AO_TELEMETRY_HOST_NAME"), "default host.name attribute stamped when absent (defaults to OS hostname)")
+	fs.StringVar(&executionMode, "execution-mode", "", "default ao.execution_mode attribute stamped when absent (direct|delegated|sandbox)")
+	fs.StringVar(&hostName, "host-name", "", "default host.name attribute stamped when absent (defaults to OS hostname)")
 	fs.IntVar(&queueSize, "queue-size", defaultTelemetryQueueSize, "bounded in-memory retry queue capacity")
 	fs.BoolVar(&syncMode, "sync", false, "forward each OTLP request synchronously instead of async buffering")
 	fs.DurationVar(&retryInterval, "retry-interval", 2*time.Second, "base retry delay for transient upstream failures")
@@ -548,15 +548,17 @@ func runTelemetryProxyCmd(ctx context.Context, args []string, g *globalFlags, op
 		return ExitUsage
 	}
 
-	baseURL := resolveBaseURL(g, opts.Env)
-	if baseURL == "" {
-		credsPath := resolveCredentialsPath(opts.Env, g.CredentialsFile)
-		if stored, ok := LoadCredentials(credsPath); ok {
-			baseURL = strings.TrimRight(strings.TrimSpace(stored.ControlPlaneURL), "/")
-		}
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
 	}
+	listenAddr = firstNonEmpty(listenAddr, opts.Env("AO_TELEMETRY_LISTEN"), cfg.EffectiveTelemetryListen())
+	executionMode = firstNonEmpty(executionMode, opts.Env("AO_EXECUTION_MODE"), cfg.EffectiveExecutionMode())
+	hostName = firstNonEmpty(hostName, opts.Env("AO_TELEMETRY_HOST_NAME"), cfg.Telemetry.HostName)
+
+	baseURL := resolveBaseURLWithConfig(g, opts.Env, cfg)
 	if baseURL == "" {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: control-plane URL is required (pass --url, set AO_URL, or run `ao login --url ...` first)")
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: control-plane URL is required (set control_plane_url in ~/.config/ao/config.yml, AO_URL, or --url)")
 		return ExitUsage
 	}
 
@@ -568,8 +570,8 @@ func runTelemetryProxyCmd(ctx context.Context, args []string, g *globalFlags, op
 	resolveAuth := func(rctx context.Context) (resolvedClientAuth, error) {
 		authMu.Lock()
 		defer authMu.Unlock()
-		res, rc := resolveClientAuth(rctx, &flagCopy, opts)
-		if rc != ExitOK {
+		res, code := resolveClientAuth(rctx, &flagCopy, opts)
+		if code != ExitOK {
 			return resolvedClientAuth{}, errors.New("failed to resolve ao client auth")
 		}
 		out := resolvedClientAuth{
@@ -581,10 +583,7 @@ func runTelemetryProxyCmd(ctx context.Context, args []string, g *globalFlags, op
 		return out, nil
 	}
 
-	timeout := time.Duration(g.Timeout * float64(time.Second))
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
+	timeout := resolveTimeoutWithConfig(g, cfg)
 	hc := opts.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}

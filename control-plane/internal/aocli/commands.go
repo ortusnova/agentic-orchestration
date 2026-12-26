@@ -100,10 +100,11 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		return ExitUsage
 	}
 
-	credsPath := DefaultCredentialsPath(opts.Env)
-	if strings.TrimSpace(g.CredentialsFile) != "" {
-		credsPath = ExpandHome(g.CredentialsFile, opts.Env)
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
 	}
+	credsPath := resolveCredentialsPathWithConfig(opts.Env, g.CredentialsFile, cfg)
 
 	if statusOnly {
 		creds, _ := LoadCredentials(credsPath)
@@ -122,7 +123,7 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		return ExitOK
 	}
 
-	controlPlaneURL := resolveBaseURL(g, opts.Env)
+	controlPlaneURL := resolveBaseURLWithConfig(g, opts.Env, cfg)
 	issuer = strings.TrimRight(strings.TrimSpace(firstNonEmpty(issuer, opts.Env("AO_OIDC_ISSUER"))), "/")
 	clientID = strings.TrimSpace(firstNonEmpty(clientID, opts.Env("AO_OIDC_CLIENT_ID")))
 	clientSecret = strings.TrimSpace(firstNonEmpty(clientSecret, opts.Env("AO_OIDC_CLIENT_SECRET")))
@@ -148,7 +149,7 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 	if (issuer == "" || clientID == "" || scopes == "" || rolesClaim == "" || orgIDClaim == "") && controlPlaneURL != "" {
 		if cpClient, err := NewControlPlaneClient(ClientConfig{
 			BaseURL:    controlPlaneURL,
-			Timeout:    time.Duration(g.Timeout * float64(time.Second)),
+			Timeout:    resolveTimeoutWithConfig(g, cfg),
 			HTTPClient: opts.HTTPClient,
 		}); err == nil {
 			if modeDoc, err := cpClient.AuthMode(ctx); err == nil {
@@ -1680,6 +1681,10 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		return ExitUsage
 	}
 
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
+	}
 	auth, rc := resolveClientAuth(ctx, g, opts)
 	if rc != ExitOK {
 		return rc
@@ -1689,10 +1694,10 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 	rawTarget := strings.TrimSpace(firstNonEmpty(
 		wsURLFlag,
 		opts.Env("AO_ACP_WS_URL"),
-		resolveBaseURL(g, opts.Env),
+		resolveBaseURLWithConfig(g, opts.Env, cfg),
 	))
 	if rawTarget == "" {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: --ws-url or --url (or AO_URL / AO_CONTROL_PLANE_URL) is required for `ao acp-proxy`")
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: --ws-url or control_plane_url in ~/.config/ao/config.yml (or AO_URL / --url) is required for `ao acp-proxy`")
 		return ExitUsage
 	}
 	wsURL, err := DeriveACPWSURL(rawTarget)
@@ -1716,7 +1721,7 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		WSURL:        wsURL,
 		Headers:      hdrs,
 		Secrets:      []string{token, cookie},
-		Timeout:      time.Duration(g.Timeout * float64(time.Second)),
+		Timeout:      resolveTimeoutWithConfig(g, cfg),
 		DrainTimeout: opts.DrainTimeout,
 		Stdin:        opts.Stdin,
 		Stdout:       opts.Stdout,
@@ -1758,12 +1763,17 @@ func runMCPServeCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		return ExitUsage
 	}
 
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
+	}
+
 	targetURL := strings.TrimSpace(firstNonEmpty(
 		workbenchURL,
-		resolveBaseURL(g, opts.Env),
+		resolveBaseURLWithConfig(g, opts.Env, cfg),
 	))
 	if targetURL == "" {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: mcp-serve requires --url (or AO_URL / AO_CONTROL_PLANE_URL / stored `ao login` URL)")
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: mcp-serve requires control_plane_url in ~/.config/ao/config.yml (or AO_URL / --url)")
 		return ExitUsage
 	}
 
@@ -1786,8 +1796,8 @@ func runMCPServeCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		return res, nil
 	}
 
-	timeout := time.Duration(g.Timeout * float64(time.Second))
-	if timeout <= 0 {
+	timeout := resolveTimeoutWithConfig(g, cfg)
+	if !g.TimeoutSet && cfg.TimeoutSeconds <= 0 {
 		timeout = 30 * time.Second
 	}
 

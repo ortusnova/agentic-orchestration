@@ -33,7 +33,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		skipMCP       bool
 		skipSessions  bool
 	)
-	fs.StringVar(&proxyURL, "proxy-url", firstNonEmpty(opts.Env("AO_TELEMETRY_PROXY_URL"), "http://"+defaultTelemetryListenAddr), "local ao telemetry-proxy URL to probe")
+	fs.StringVar(&proxyURL, "proxy-url", "", "local ao telemetry-proxy URL to probe (default: config.yml telemetry.proxy_url or http://127.0.0.1:4318)")
 	fs.BoolVar(&requireProxy, "require-proxy", false, "fail if the local ao telemetry-proxy is not running")
 	fs.BoolVar(&skipTelemetry, "no-telemetry-probe", false, "skip live OTLP trace probe to /api/v1/telemetry/otlp/v1/traces")
 	fs.BoolVar(&skipMCP, "no-mcp-probe", false, "skip live /mcp/remote initialize/tools probe")
@@ -47,15 +47,11 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		return ExitUsage
 	}
 
-	// Fall back to ControlPlaneURL stored in credentials.json if --url / AO_URL unset.
-	savedURL := g.URL
-	if resolveBaseURL(g, opts.Env) == "" {
-		credsPath := resolveCredentialsPath(opts.Env, g.CredentialsFile)
-		if stored, ok := LoadCredentials(credsPath); ok && strings.TrimSpace(stored.ControlPlaneURL) != "" {
-			g.URL = strings.TrimRight(strings.TrimSpace(stored.ControlPlaneURL), "/")
-		}
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
 	}
-	defer func() { g.URL = savedURL }()
+	proxyURL = firstNonEmpty(proxyURL, opts.Env("AO_TELEMETRY_PROXY_URL"), cfg.EffectiveTelemetryProxyURL())
 
 	client, _, rc := newClientFromFlags(g, opts)
 	if rc != ExitOK {
@@ -71,7 +67,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 			Name:        "control_plane",
 			Status:      "fail",
 			Detail:      err.Error(),
-			Remediation: "Verify --url / AO_URL, WireGuard/network connectivity, and TLS trust.",
+			Remediation: "Verify control_plane_url in ~/.config/ao/config.yml (or --url / AO_URL), WireGuard/network connectivity, and TLS trust.",
 		})
 	} else {
 		checks = append(checks, doctorCheckResult{
@@ -88,7 +84,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 			Name:        "identity",
 			Status:      "fail",
 			Detail:      meErr.Error(),
-			Remediation: fmt.Sprintf("Run `ao --url %s login` to authenticate.", client.BaseURL()),
+			Remediation: "Run `ao login` to authenticate.",
 		})
 	} else {
 		who := firstNonEmpty(stringField(meDoc, "username", ""), stringField(meDoc, "email", ""), stringField(meDoc, "id", "operator"))
@@ -184,7 +180,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 				Name:        "local_telemetry_proxy",
 				Status:      st,
 				Detail:      fmt.Sprintf("not reachable at %s (%v)", proxyURL, proxyErr),
-				Remediation: fmt.Sprintf("Start `ao --url %s telemetry-proxy` (or enable the ao-telemetry-proxy user service).", client.BaseURL()),
+				Remediation: "Start `ao telemetry-proxy` (or enable the ao-telemetry-proxy user service).",
 			})
 		} else {
 			checks = append(checks, doctorCheckResult{

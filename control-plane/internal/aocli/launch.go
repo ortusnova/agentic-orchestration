@@ -44,8 +44,8 @@ func runLaunchCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		noAttach     bool
 		printEnvOnly bool
 	)
-	fs.StringVar(&mode, "mode", firstNonEmpty(opts.Env("AO_EXECUTION_MODE"), "direct"), "session mode: direct, delegated, or sandbox")
-	fs.StringVar(&telemetryURL, "telemetry-url", firstNonEmpty(opts.Env("AO_TELEMETRY_PROXY_URL"), "http://"+defaultTelemetryListenAddr), "local OTLP/HTTP endpoint for harness telemetry")
+	fs.StringVar(&mode, "mode", "", "session mode: direct, delegated, or sandbox (default: config.yml telemetry.execution_mode or direct)")
+	fs.StringVar(&telemetryURL, "telemetry-url", "", "local OTLP/HTTP endpoint for harness telemetry (default: config.yml telemetry.proxy_url or http://127.0.0.1:4318)")
 	fs.StringVar(&workspaceURI, "workspace", "", "sandbox workspace URI (auto-detected from git remote or scratch:// when omitted)")
 	fs.StringVar(&profile, "profile", "standard", "sandbox session profile (sandbox mode)")
 	fs.StringVar(&model, "model", "", "initial model alias (sandbox mode)")
@@ -63,10 +63,16 @@ func runLaunchCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		return ExitUsage
 	}
 
-	mode = strings.ToLower(strings.TrimSpace(mode))
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
+	}
+	mode = strings.ToLower(strings.TrimSpace(firstNonEmpty(mode, opts.Env("AO_EXECUTION_MODE"), cfg.EffectiveExecutionMode())))
+	telemetryURL = firstNonEmpty(telemetryURL, opts.Env("AO_TELEMETRY_PROXY_URL"), cfg.EffectiveTelemetryProxyURL())
+
 	switch mode {
 	case "direct", "delegated":
-		return runLaunchLocalHarness(ctx, mode, telemetryURL, printEnvOnly, fs.Args(), g, opts)
+		return runLaunchLocalHarness(ctx, mode, telemetryURL, printEnvOnly, fs.Args(), g, cfg, opts)
 	case "sandbox":
 		return runLaunchSandboxSession(ctx, workspaceURI, profile, model, nested, acpMode, noAttach, g, opts)
 	default:
@@ -82,6 +88,7 @@ func runLaunchLocalHarness(
 	printEnvOnly bool,
 	cmdArgs []string,
 	g *globalFlags,
+	cfg ClientConfigFile,
 	opts Options,
 ) int {
 	if len(cmdArgs) == 0 && !printEnvOnly {
@@ -93,7 +100,7 @@ func runLaunchLocalHarness(
 	if len(cmdArgs) > 0 {
 		harnessName = normalizeHarnessName(cmdArgs[0])
 	}
-	baseURL := resolveBaseURL(g, opts.Env)
+	baseURL := resolveBaseURLWithConfig(g, opts.Env, cfg)
 	envOverrides := buildLocalHarnessEnv(mode, harnessName, telemetryURL, baseURL, opts.Env)
 
 	if printEnvOnly {

@@ -29,13 +29,12 @@ func runLogoutCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		return ExitUsage
 	}
 
-	credsPath := resolveCredentialsPath(opts.Env, g.CredentialsFile)
-	stored, _ := LoadCredentials(credsPath)
-
-	baseURL := resolveBaseURL(g, opts.Env)
-	if baseURL == "" {
-		baseURL = strings.TrimRight(strings.TrimSpace(stored.ControlPlaneURL), "/")
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
 	}
+	credsPath := resolveCredentialsPathWithConfig(opts.Env, g.CredentialsFile, cfg)
+	baseURL := resolveBaseURLWithConfig(g, opts.Env, cfg)
 
 	serverLoggedOut := false
 	serverErr := ""

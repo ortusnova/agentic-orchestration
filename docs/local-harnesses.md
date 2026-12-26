@@ -24,7 +24,17 @@ Any local harness (claude, codex, opencode, pi, agy)
 
 ### Run as a `systemd --user` Service
 
-Create `~/.config/systemd/user/ao-telemetry-proxy.service`:
+First declare your control-plane URL and loopback listen address once in `$XDG_CONFIG_HOME/ao/config.yml` (`~/.config/ao/config.yml`):
+
+```yaml
+control_plane_url: https://ao.example.com
+tenant: default
+telemetry:
+  listen: 127.0.0.1:4318
+  execution_mode: direct
+```
+
+Then create `~/.config/systemd/user/ao-telemetry-proxy.service` (zero duplicated URLs or flags — `ao telemetry-proxy` reads `~/.config/ao/config.yml` directly):
 
 ```ini
 [Unit]
@@ -33,7 +43,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/ao telemetry-proxy --listen 127.0.0.1:4318
+ExecStart=%h/.local/bin/ao telemetry-proxy
 Restart=on-failure
 RestartSec=3
 
@@ -55,11 +65,9 @@ curl -fsS http://127.0.0.1:4318/healthz
 
 ## 2. Shell Environment Defaults (Always-On Telemetry)
 
-Export these variables in your shell profile so every OTel-capable harness automatically reports to the local proxy in Mode 1 (`direct`) out of the box:
+Export standard OpenTelemetry variables in your shell profile so every OTel-capable harness automatically reports to the local proxy in Mode 1 (`direct`) out of the box (no need to duplicate `AO_URL` — `ao` reads `control_plane_url` from `~/.config/ao/config.yml`):
 
 ```bash
-export AO_URL="https://ao.example.com"
-export AO_TELEMETRY_PROXY_URL="http://127.0.0.1:4318"
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/json"
 export OTEL_TRACES_EXPORTER="otlp"
