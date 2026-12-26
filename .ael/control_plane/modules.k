@@ -75,7 +75,7 @@ ext.Module("api_store_system") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "System Registry Store, Root Store UoW & Embedded Migrations"
-    statement = "Root Store lifecycle (Open, System, Read, WithTx, Ping, TryAdvisoryLock), embedded versioned SQL migrations (001-007), and SystemRepos for global tenants, tenant_memberships, and tenant-bound control_tokens."
+    statement = "Root Store lifecycle (Open, System, Read, WithTx, Ping, TryAdvisoryLock), embedded versioned SQL migrations (001-008), and SystemRepos for global tenants, tenant_memberships, and tenant-bound control_tokens."
     runtime = "in_process_go_package"
     preserves = [ref.invariant("tenant_data_isolation")]
     uses = [
