@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +54,30 @@ var all5AppendOnlyTables = []string{
 	"usage_records",
 }
 
+var explicitPublicSystemTables = map[string]bool{
+	"schema_migrations":  true,
+	"tenants":            true,
+	"tenant_memberships": true,
+	"control_tokens":     true,
+}
+
+func requirePostgresTestsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AO_REQUIRE_POSTGRES_TESTS"))) {
+	case "1", "true":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipOrFatalPostgresUnavailable(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if requirePostgresTestsEnabled() {
+		t.Fatalf("AO_REQUIRE_POSTGRES_TESTS is enabled: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // startTestPostgres returns (adminURL, runtimeURL) against either
 // AO_TEST_POSTGRES_ADMIN_URL (preferred when AO_TEST_POSTGRES_URL points to a
 // strict NOSUPERUSER NOBYPASSRLS runtime role), AO_TEST_POSTGRES_URL, or an
@@ -68,11 +94,11 @@ func startTestPostgres(t *testing.T) (adminURL, runtimeURL string) {
 
 	initdbBin, err := exec.LookPath("initdb")
 	if err != nil {
-		t.Skipf("AO_TEST_POSTGRES_URL not set and initdb not on PATH: %v", err)
+		skipOrFatalPostgresUnavailable(t, "AO_TEST_POSTGRES_URL not set and initdb not on PATH: %v", err)
 	}
 	pgCtlBin, err := exec.LookPath("pg_ctl")
 	if err != nil {
-		t.Skipf("AO_TEST_POSTGRES_URL not set and pg_ctl not on PATH: %v", err)
+		skipOrFatalPostgresUnavailable(t, "AO_TEST_POSTGRES_URL not set and pg_ctl not on PATH: %v", err)
 	}
 
 	// Use a short directory under /tmp so Unix socket sun_path stays well under 107 bytes.
@@ -227,19 +253,88 @@ func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 		t.Fatalf("expected migrations 1..8 applied, got %+v", applied)
 	}
 
-	// 3. Confirm EVERY SINGLE ONE of the 24 tenant tables has ENABLE + FORCE ROW LEVEL SECURITY.
-	for _, tbl := range all24TenantTables {
-		var rlsEnabled, rlsForced bool
-		if err := st.db.QueryRowContext(
-			ctx,
-			"SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = $1 AND relnamespace = 'public'::regnamespace",
-			tbl,
-		).Scan(&rlsEnabled, &rlsForced); err != nil {
-			t.Fatalf("check pg_class RLS for %s: %v", tbl, err)
+	// 3. Dynamically inspect EVERY table in schema 'public' via pg_tables/pg_class/
+	// pg_attribute/pg_policies so any newly added table lacking tenant_id NOT NULL,
+	// ENABLE/FORCE RLS, or an active RLS policy fails closed immediately.
+	rows, err := st.db.QueryContext(ctx, `
+		SELECT
+			t.tablename,
+			c.relrowsecurity,
+			c.relforcerowsecurity,
+			EXISTS (
+				SELECT 1
+				FROM pg_attribute a
+				WHERE a.attrelid = c.oid
+				  AND a.attname = 'tenant_id'
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				  AND a.attnotnull
+			) AS has_not_null_tenant_id,
+			(
+				SELECT COUNT(*)
+				FROM pg_policies p
+				WHERE p.schemaname = t.schemaname
+				  AND p.tablename = t.tablename
+			) AS policy_count
+		FROM pg_tables t
+		JOIN pg_namespace n ON n.nspname = t.schemaname
+		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename
+		WHERE t.schemaname = 'public'
+		ORDER BY t.tablename
+	`)
+	if err != nil {
+		t.Fatalf("query public tables for dynamic RLS audit: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	seenSystem := make(map[string]bool, len(explicitPublicSystemTables))
+	var dynamicTenantTables []string
+	var rlsViolations []string
+	for rows.Next() {
+		var (
+			tbl                string
+			rlsEnabled         bool
+			rlsForced          bool
+			hasNotNullTenantID bool
+			policyCount        int
+		)
+		if err := rows.Scan(&tbl, &rlsEnabled, &rlsForced, &hasNotNullTenantID, &policyCount); err != nil {
+			t.Fatalf("scan public table RLS metadata: %v", err)
+		}
+		if explicitPublicSystemTables[tbl] {
+			seenSystem[tbl] = true
+			continue
+		}
+		dynamicTenantTables = append(dynamicTenantTables, tbl)
+		if !hasNotNullTenantID {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s missing NOT NULL tenant_id column", tbl))
 		}
 		if !rlsEnabled || !rlsForced {
-			t.Fatalf("table %s missing ENABLE/FORCE RLS: enabled=%v forced=%v", tbl, rlsEnabled, rlsForced)
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s missing ENABLE/FORCE RLS: enabled=%v forced=%v", tbl, rlsEnabled, rlsForced))
 		}
+		if policyCount < 1 {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s has 0 active RLS policies in pg_policies", tbl))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate public table RLS metadata: %v", err)
+	}
+	for sysTbl := range explicitPublicSystemTables {
+		if !seenSystem[sysTbl] {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("allowlisted system table %s not found in schema public", sysTbl))
+		}
+	}
+	if len(rlsViolations) > 0 {
+		t.Fatalf("dynamic PostgreSQL RLS schema audit failed:\n- %s", strings.Join(rlsViolations, "\n- "))
+	}
+
+	// Ensure the explicit seed/test list all24TenantTables stays strictly in sync
+	// with the dynamically discovered tenant tables so nothing can drift silently.
+	expectedTenantTables := slices.Clone(all24TenantTables)
+	sort.Strings(expectedTenantTables)
+	sort.Strings(dynamicTenantTables)
+	if !slices.Equal(dynamicTenantTables, expectedTenantTables) {
+		t.Fatalf("all24TenantTables drifted from dynamic public tenant tables:\n  dynamic = %v\n  listed  = %v", dynamicTenantTables, expectedTenantTables)
 	}
 
 	// 4. Seed two tenants via Store.System.
