@@ -8,7 +8,7 @@
 Every review MUST conclude with an explicit verdict:
 
 - **`VERDICT: APPROVE`** — Zero unresolved defects across all 6 audit sections below AND all relevant adversarial verification commands passed with zero skips.
-- **`VERDICT: REJECT`** — Any security defect, multi-tenant isolation gap, guardrail bypass, dead-end control table, or unverified claim. Cite exact `file:line`, concrete exploit/failure path, and required fix.
+- **`VERDICT: REQUEST_CHANGES`** — Any security defect, multi-tenant isolation gap, guardrail bypass, dead-end control table, or unverified claim. Cite exact `file:line`, concrete exploit/failure path, and required fix.
 
 ---
 
@@ -110,9 +110,11 @@ AO_REQUIRE_POSTGRES_TESTS=1 go -C control-plane test -race -count=1 ./...
 # (Set AO_TEST_POSTGRES_URL & AO_TEST_POSTGRES_ADMIN_URL to a real NOSUPERUSER NOBYPASSRLS Postgres instance;
 #  see AGENTS.md "Mandatory Local PostgreSQL & FORCE RLS Verification" for the ephemeral initdb/pg_ctl snippet.)
 
-# 2. Linters + parity across all touched Go modules
-golangci-lint run ./...
-make golangci-parity
+# 2. Linters across touched Go modules (never run `golangci-lint` at repo root — it skips sub-modules)
+make lint
+# Or per-module:
+# make -C control-plane lint LINTER=golangci-lint
+# make -C worker-daemon lint LINTER=golangci-lint
 
 # 3. Typed Go AST architecture rules & Godog behavioral specs
 make arch-test
