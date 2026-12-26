@@ -1688,11 +1688,8 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 
 	rawTarget := strings.TrimSpace(firstNonEmpty(
 		wsURLFlag,
-		g.URL,
 		opts.Env("AO_ACP_WS_URL"),
-		opts.Env("AO_URL"),
-		opts.Env("AO_CONTROL_PLANE_URL"),
-		opts.Env("WORKBENCH_URL"),
+		resolveBaseURL(g, opts.Env),
 	))
 	if rawTarget == "" {
 		_, _ = fmt.Fprintln(opts.Stderr, "ao: --ws-url or --url (or AO_URL / AO_CONTROL_PLANE_URL) is required for `ao acp-proxy`")
@@ -1762,14 +1759,11 @@ func runMCPServeCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 	}
 
 	targetURL := strings.TrimSpace(firstNonEmpty(
-		g.URL,
 		workbenchURL,
-		opts.Env("AO_URL"),
-		opts.Env("AO_CONTROL_PLANE_URL"),
-		opts.Env("WORKBENCH_URL"),
+		resolveBaseURL(g, opts.Env),
 	))
 	if targetURL == "" {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: mcp-serve requires --url (or AO_URL / AO_CONTROL_PLANE_URL)")
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: mcp-serve requires --url (or AO_URL / AO_CONTROL_PLANE_URL / stored `ao login` URL)")
 		return ExitUsage
 	}
 
@@ -1779,20 +1773,34 @@ func runMCPServeCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 	}
 	token, cookie, extraHeaders := auth.Token, auth.Cookie, auth.Headers
 
+	flagCopy := *g
+	flagCopy.Headers = append([]string(nil), g.Headers...)
+	var authMu sync.Mutex
+	resolveAuth := func(rctx context.Context) (resolvedClientAuth, error) {
+		authMu.Lock()
+		defer authMu.Unlock()
+		res, code := resolveClientAuth(rctx, &flagCopy, opts)
+		if code != ExitOK {
+			return resolvedClientAuth{}, errors.New("failed to resolve client auth")
+		}
+		return res, nil
+	}
+
 	timeout := time.Duration(g.Timeout * float64(time.Second))
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 
 	err := RunMCPStdioBridge(ctx, MCPBridgeOptions{
-		URL:        targetURL,
-		Token:      token,
-		Cookie:     cookie,
-		Headers:    extraHeaders,
-		Timeout:    timeout,
-		HTTPClient: opts.HTTPClient,
-		Stdin:      opts.Stdin,
-		Stdout:     opts.Stdout,
+		URL:         targetURL,
+		Token:       token,
+		Cookie:      cookie,
+		Headers:     extraHeaders,
+		ResolveAuth: resolveAuth,
+		Timeout:     timeout,
+		HTTPClient:  opts.HTTPClient,
+		Stdin:       opts.Stdin,
+		Stdout:      opts.Stdout,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
