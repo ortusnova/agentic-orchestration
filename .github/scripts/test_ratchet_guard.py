@@ -193,6 +193,7 @@ class CodeownersParsingTests(unittest.TestCase):
             "AGENTS.md",
             "PRODUCT.md",
             "docs/REVIEW_BASELINE.md",
+            "docs/architecture-review-and-cleanup-plan.md",
             "control-plane/internal/archtest/arch_test.go",
             "control-plane/features/write_to_effect_catalog.feature",
             "control-plane/.golangci.yml",

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import hashlib
 import json
@@ -138,6 +139,7 @@ E2E_KIND_PATHS: list[str] = [
     "deploy/test-egress-live.sh",
     "e2e",
     ".github/workflows/e2e-kind.yml",
+    ".github/scripts/ci-changes.py",
 ]
 
 CHECK_NAME_TO_KEY = {
@@ -145,9 +147,30 @@ CHECK_NAME_TO_KEY = {
 }
 
 
-def e2e_kind_should_run(changed_files: list[str]) -> bool:
-    """Return True when any changed file triggers the Portable E2E (kind) workflow."""
-    return any(path_matches(f, E2E_KIND_PATHS) for f in changed_files)
+def e2e_kind_matched_paths(changed_files: list[str]) -> list[str]:
+    """Return changed files that trigger the Portable E2E (kind) workflow."""
+    return [f for f in changed_files if path_matches(f, E2E_KIND_PATHS)]
+
+
+def build_e2e_kind_decision(
+    *,
+    repo_dir: str,
+    event_name: str,
+    base_sha: str = "",
+    head_sha: str = "HEAD",
+) -> tuple[bool, list[str], str]:
+    """Compute whether Portable E2E (kind) should run for the given event/diff."""
+    if event_name != "pull_request":
+        return True, [], f"Non-PR event ({event_name}): running Portable E2E (kind)."
+
+    changed_files = pr_changed_files(repo_dir, base_sha, head_sha)
+    if changed_files is None:
+        return True, [], "Diff unavailable; running Portable E2E (kind)."
+
+    matched = e2e_kind_matched_paths(changed_files)
+    if matched:
+        return True, matched, "Runtime paths changed — running Portable E2E (kind):"
+    return False, [], "Zero runtime paths changed — skipping heavy kind boot."
 
 
 def path_matches(changed_file: str, dep_paths: list[str]) -> bool:
@@ -398,9 +421,42 @@ def build_plan(
     return plan
 
 
-def main() -> int:
-    repo_dir = os.getcwd()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Compute path-gated CI execution plans.")
+    parser.add_argument(
+        "--e2e-kind",
+        action="store_true",
+        help="Evaluate Portable E2E (kind) runtime path triggers and emit run=true|false.",
+    )
+    parser.add_argument("--base", default="", help="Base commit SHA for PR diff (overrides PR_BASE_SHA).")
+    parser.add_argument("--head", default="", help="Head commit SHA/ref for PR diff (overrides PR_HEAD_SHA).")
+    parser.add_argument("--repo-dir", default="", help="Repository root directory (defaults to cwd).")
+    args = parser.parse_args(argv)
+
+    repo_dir = args.repo_dir or os.getcwd()
     event_name = os.environ.get("GITHUB_EVENT_NAME", "pull_request")
+    base_sha = args.base or os.environ.get("PR_BASE_SHA", "")
+    head_sha = args.head or os.environ.get("PR_HEAD_SHA", "")
+
+    if args.e2e_kind:
+        should_run, matched, reason = build_e2e_kind_decision(
+            repo_dir=repo_dir,
+            event_name=event_name,
+            base_sha=base_sha,
+            head_sha=head_sha or "HEAD",
+        )
+        run_val = "true" if should_run else "false"
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as fh:
+                fh.write(f"run={run_val}\n")
+        else:
+            print(f"run={run_val}")
+        print(reason)
+        for rel in matched:
+            print(rel)
+        return 0
+
     pr_num_raw = os.environ.get("PR_NUMBER", "").strip()
     pr_number = int(pr_num_raw) if pr_num_raw.isdigit() else None
 
@@ -410,8 +466,8 @@ def main() -> int:
         repo=os.environ.get("GITHUB_REPOSITORY", ""),
         current_run_id=os.environ.get("GITHUB_RUN_ID", ""),
         pr_number=pr_number,
-        base_sha=os.environ.get("PR_BASE_SHA", ""),
-        head_sha=os.environ.get("PR_HEAD_SHA", ""),
+        base_sha=base_sha,
+        head_sha=head_sha,
         head_ref=os.environ.get("PR_HEAD_REF", ""),
         head_repo=os.environ.get("PR_HEAD_REPO", ""),
     )

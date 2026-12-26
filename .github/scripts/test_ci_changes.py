@@ -364,36 +364,106 @@ class TestCIChanges(unittest.TestCase):
                 self.assertFalse(plan["org-context"]["run"])
                 self.assertFalse(plan["workbench"]["run"])
 
-    def test_e2e_kind_triggers_and_workflow_parity(self) -> None:
-        for rel in (
-            "deploy/envfile/validate.go",
-            "deploy/workflow/check.go",
-            "deploy/nono-version.sh",
-            "deploy/test-egress-live.sh",
-            "acp-broker/cmd/acp-broker/main.go",
-            "deploy/kind/dev.sh",
-        ):
-            self.assertTrue(
-                ci_changes.e2e_kind_should_run([rel]),
-                f"expected {rel} to trigger e2e-kind",
+    def test_e2e_kind_cli_and_workflow_single_source_of_truth(self) -> None:
+        for idx, rel in enumerate(
+            (
+                "deploy/envfile/validate.go",
+                "deploy/workflow/check.go",
+                "deploy/nono-version.sh",
+                "deploy/test-egress-live.sh",
+                "acp-broker/cmd/acp-broker/main.go",
+                "deploy/kind/dev.sh",
             )
-        self.assertFalse(ci_changes.e2e_kind_should_run(["README.md", "docs/README.md"]))
+        ):
+            with self.subTest(path=rel):
+                git(str(self.repo), "checkout", "-b", f"pr/e2e-{idx}", self.main_sha)
+                write(self.repo / rel, "// changed\n")
+                git(str(self.repo), "add", "-A")
+                git(str(self.repo), "commit", "-m", f"change {rel}")
+                head_sha = git(str(self.repo), "rev-parse", "HEAD")
 
+                out_file = self.repo / f"gh_out_{idx}.txt"
+                prev_out = os.environ.get("GITHUB_OUTPUT")
+                prev_ev = os.environ.get("GITHUB_EVENT_NAME")
+                try:
+                    os.environ["GITHUB_OUTPUT"] = str(out_file)
+                    os.environ["GITHUB_EVENT_NAME"] = "pull_request"
+                    rc = ci_changes.main(
+                        [
+                            "--e2e-kind",
+                            "--repo-dir",
+                            str(self.repo),
+                            "--base",
+                            self.main_sha,
+                            "--head",
+                            head_sha,
+                        ]
+                    )
+                finally:
+                    if prev_out is None:
+                        os.environ.pop("GITHUB_OUTPUT", None)
+                    else:
+                        os.environ["GITHUB_OUTPUT"] = prev_out
+                    if prev_ev is None:
+                        os.environ.pop("GITHUB_EVENT_NAME", None)
+                    else:
+                        os.environ["GITHUB_EVENT_NAME"] = prev_ev
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "run=true")
+
+        # Docs-only PR skips e2e-kind cleanly.
+        git(str(self.repo), "checkout", "-b", "pr/e2e-docs-only", self.main_sha)
+        write(self.repo / "docs" / "README.md", "# docs\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "docs only")
+        docs_head = git(str(self.repo), "rev-parse", "HEAD")
+        should_run, matched, _ = ci_changes.build_e2e_kind_decision(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            base_sha=self.main_sha,
+            head_sha=docs_head,
+        )
+        self.assertFalse(should_run)
+        self.assertEqual(matched, [])
+
+        # Workflow delegates directly to ci-changes.py --e2e-kind (single source of truth).
         workflow_path = pathlib.Path(__file__).resolve().parents[1] / "workflows" / "e2e-kind.yml"
         workflow_text = workflow_path.read_text(encoding="utf-8")
-        for expected in (
-            "deploy/kind/",
-            "deploy/envfile/",
-            "deploy/workflow/",
-            "deploy/nono-version.sh",
-            "deploy/test-egress-live.sh",
-            "acp-broker/",
+        self.assertIn("python3 .github/scripts/ci-changes.py --e2e-kind", workflow_text)
+
+
+class TestNoPersonalHostnames(unittest.TestCase):
+    def test_checked_suffixes_and_prefixes_case_insensitive(self) -> None:
+        script = pathlib.Path(__file__).resolve().with_name("check-no-personal-hostnames.py")
+        spec = importlib.util.spec_from_file_location("check_no_personal_hostnames", script)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for checked in (
+            ".ael/ontology.k",
+            "control-plane/features/ao_config.feature",
+            ".ael/external-deps-allowlist.txt",
+            "deploy/caddy.conf",
+            "deploy/sample.env",
+            "control-plane/images/ao-control.Dockerfile",
+            "control-plane/images/ao-control.dockerfile",
+            "deploy/kind/fixtures/fake-git/Dockerfile",
+            "deploy/kind/fixtures/fake-git/dockerfile.dev",
+            "Makefile",
+            "control-plane/makefile",
+            "docs/REVIEW_BASELINE.MD",
         ):
-            self.assertIn(
-                expected,
-                workflow_text,
-                f"expected {expected} in .github/workflows/e2e-kind.yml trigger paths",
-            )
+            self.assertTrue(mod._is_checked_file(checked), f"expected {checked} to be checked")
+
+        for skipped in (
+            ".github/CODEOWNERS",
+            ".github/scripts/check-no-personal-hostnames.py",
+            "specs/openspec/specs/foo.md",
+            "assets/logo.png",
+        ):
+            self.assertFalse(mod._is_checked_file(skipped), f"expected {skipped} to be skipped")
 
 
 if __name__ == "__main__":

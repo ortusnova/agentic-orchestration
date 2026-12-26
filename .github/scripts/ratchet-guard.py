@@ -67,6 +67,7 @@ DEFAULT_PROTECTED_PATTERNS: tuple[str, ...] = (
     "/AGENTS.md",
     "/Makefile",
     "/docs/REVIEW_BASELINE.md",
+    "/docs/architecture-review-and-cleanup-plan.md",
     "/control-plane/internal/archtest/",
     "/control-plane/features/",
     ".golangci.yml",

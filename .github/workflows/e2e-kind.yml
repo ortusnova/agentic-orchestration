@@ -59,31 +59,7 @@ jobs:
             exit 1
           fi
 
-          changed="$(git diff --name-only "${base}...HEAD" -- \
-            Makefile \
-            go.work \
-            go.work.sum \
-            pkg/ \
-            control-plane/ \
-            worker-daemon/ \
-            acp-broker/ \
-            workbench/ \
-            org-context/ \
-            deploy/kind/ \
-            deploy/envfile/ \
-            deploy/workflow/ \
-            deploy/nono-version.sh \
-            deploy/test-egress-live.sh \
-            e2e/ \
-            .github/workflows/e2e-kind.yml)"
-          if [ -n "$changed" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "Runtime paths changed — running Portable E2E (kind):"
-            echo "$changed"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Zero runtime paths changed — skipping heavy kind boot."
-          fi
+          python3 .github/scripts/ci-changes.py --e2e-kind --base "$base" --head HEAD
 
   e2e-kind-run:
     name: Portable E2E (kind) — Run
