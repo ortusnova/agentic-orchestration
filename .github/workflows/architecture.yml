@@ -153,5 +153,10 @@ jobs:
               --pr "$PR_NUMBER"
           fi
 
+      - name: Check write-to-effect control-plane wiring
+        run: |
+          python3 .github/scripts/test_write_to_effect.py
+          python3 .github/scripts/check-write-to-effect.py
+
       - name: Check deployment-agnostic personal hostname ratchet
         run: python3 .github/scripts/check-no-personal-hostnames.py

@@ -79,6 +79,20 @@
         }
       }
     },
+    "invariant.tenant_scoped_provider_routing_and_credentials": {
+      "verifier_symbols": {
+        "control-plane::internal::acpgateway::multitenant_isolation_test::TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation": {
+          "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
+          "signature_hash": "d4661adc4f12239bdae60f520d49ae7eaaedb719baa9aefeb4ca3345f3d13b62",
+          "body_hash": "02350114761e59a0869ab27c0274c23ba05373096963eb21186722d353463f65"
+        },
+        "control-plane::internal::acpgateway::multitenant_isolation_test::TestOpenBaoMultiTenantPathIsolationAndFailClosed": {
+          "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
+          "signature_hash": "56bf9477843a4d269a542916a3469f0110d11f3f03ad5b8072251eaec092e6e3",
+          "body_hash": "52418e02baa1d6ee25517af80bb7cac8eae82d14fae641f4d185d5dbf237d1bf"
+        }
+      }
+    },
     "invariant.workclass_fail_closed": {
       "verifier_symbols": {
         "control-plane::cmd::ao-control::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
@@ -104,6 +118,15 @@
           "file": "worker-daemon/internal/daemon/adaptive_test.go",
           "signature_hash": "62e9d82ef050600278af2673365eebaf13e086bc8f110f3bd9cf7db74036e54f",
           "body_hash": "b6fe25d7251a57db9b295cbf3aeb48cb31f1060747ced1bf5daecdf7647e7eb9"
+        }
+      }
+    },
+    "invariant.write_to_effect_control_plane_wiring": {
+      "verifier_symbols": {
+        "control-plane::cmd::ao-control::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
+          "file": "control-plane/cmd/ao-control/main_test.go",
+          "signature_hash": "37c3a296a8e51f6ed537ac485ad9446f97c129a63be132b2aa2987437fec80a4",
+          "body_hash": "18b81c365b5b1d80dc1f2943728023628b12654d47abd206fb668bd3043670bd"
         }
       }
     },

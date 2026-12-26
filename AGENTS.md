@@ -7,7 +7,8 @@ Instructions for coding agents working in `agentic-orchestration`.
 Read [`PRODUCT.md`](PRODUCT.md) before designing, implementing, or reviewing changes. It is the canonical product overview, component/domain glossary, and architectural constitution for `agentic-orchestration`.
 
 - Every design doc, RFC, OpenSpec proposal, refactor, and pull request MUST uphold all **12 Design Invariants** in [`PRODUCT.md` §4](PRODUCT.md#4-major-design-invariants-architecture--review-constitution) and pass the **Agent & Architect Review Checklist** in [`PRODUCT.md` §5](PRODUCT.md#5-agent--architect-review-checklist).
-- Both coding and review agents must check changes against those 12 invariants (framework-first extensibility, clean decoupled interfaces, DRY/SRP, hosted & self-hostable neutrality, compute vs. domain separation, zero-credential sandboxes & Credential Proxy egress, separated Identity & Credential Provider, defense-in-depth multi-tenant isolation, fail-closed policy & custody split, single durable orchestrator & capability placement, lean modular-monolith role isolation, and headless API-first / provider & tool agnosticism / correlated observability) before proposing or approving work.
+- **Write-to-Effect / No Dead-End Control Tables:** Never mark a persisted control-plane catalog, routing, credential, quota, or policy entity (`provider_routes`, `user_provider_connections`, `workclasses`, `quotas`, `flows`, etc.) as complete based solely on migrations, CRUD handlers, RLS tests, or single-mock accounting tests. Either prove via a behavioral two-tenant test that mutating it through the Control API changes live dataplane execution (`cp_egress`, `acp_gateway`, `worker-daemon`), or record an explicit architecture-reviewed `.ael/` `impl.Gap` (enforced mechanically by `python3 .github/scripts/check-write-to-effect.py`).
+- Both coding and review agents must check changes against those 12 invariants (framework-first extensibility, clean decoupled interfaces, DRY/SRP, hosted & self-hostable neutrality, compute vs. domain separation, zero-credential sandboxes & Credential Proxy egress, separated Identity & Credential Provider, defense-in-depth multi-tenant isolation across persistence and dataplane, fail-closed policy & write-to-effect wiring & custody split, single durable orchestrator & capability placement, lean modular-monolith role isolation, and headless API-first / provider & tool agnosticism / correlated observability) before proposing or approving work.
 
 ## Repository Boundaries
 
@@ -29,6 +30,7 @@ make test
 make lint                          # includes make ael-check (set AEL_ALLOW_SPEC_EDIT=1 on Stage 1 .ael/ PRs)
 make -C control-plane test
 make ael-check                     # ael check --strict + ael vet --fail-on all + diff-coverage ratchet
+python3 .github/scripts/check-write-to-effect.py
 python3 .github/scripts/check-no-personal-hostnames.py
 ```
 
